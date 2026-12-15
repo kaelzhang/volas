@@ -33,14 +33,27 @@ impl DataFrame {
     ) -> Result<DataFrame> {
         let kept = crate::bounds::check_range(start, end, self.height, "frame row range")?;
         if mode == SliceMode::ReadOnly && start == 0 && end == self.height {
-            return self.same_schema(self.columns.clone(), Arc::clone(&self.index));
+            let mut plan = crate::MaterializationPlan::new("frame slice bytes", kept);
+            let slot = plan.push(
+                super::derive::slice_columns_kind(self.width()),
+                crate::SharingMode::Owned,
+                crate::Lifetime::Persistent,
+            );
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope)?;
+            let columns = admitted.alloc_vec(slot, self.width())?;
+            let frame = self.clone_into_vec(columns);
+            admitted.finish();
+            scope.commit();
+            return Ok(frame);
         }
         let spare = match mode {
             SliceMode::ReadOnly => 0,
             SliceMode::LiveAppend => kept,
         };
+        let directory = super::derive::slice_columns_kind(self.width());
         let col_index_bytes = self.slice_footprint(start, end, spare, false);
-        budget.check_transient(kept, col_index_bytes, "frame slice bytes")?;
+        budget.check_transient(kept, col_index_bytes.saturating_add(directory.bytes()), "frame slice bytes")?;
 
         let use_float_slab = mode == SliceMode::ReadOnly
             && kept > 0
@@ -57,6 +70,11 @@ impl DataFrame {
             crate::Lifetime::Persistent,
         );
 
+        let vector_slot = mat.push(
+            directory,
+            crate::SharingMode::Owned,
+            crate::Lifetime::Persistent,
+        );
         if use_float_slab {
             let total = kept
                 .checked_mul(self.width())
@@ -76,23 +94,17 @@ impl DataFrame {
                 values.extend_from_slice(&col.as_f64().expect("checked floats")[start..end]);
             }
             let owner = Arc::new(values);
-            let columns: Vec<Column> = self
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(i, col)| {
-                    let range = i * kept..(i + 1) * kept;
-                    let buffer = crate::buffer::Buffer::from_shared_known_range(
-                        Arc::clone(&owner),
-                        range,
-                        col.known_has_nan() == Some(false),
-                        col.known_input_fact(),
-                    )
-                    .expect("copied slab range");
-                    Column::from_f64_buffer(buffer, crate::Validity::dense())
-                        .expect("copied slab column")
-                })
-                .collect();
+            let mut columns = admitted.alloc_vec(vector_slot, self.width())?;
+            for (i, col) in self.columns.iter().enumerate() {
+                let range = i * kept..(i + 1) * kept;
+                let buffer = crate::buffer::Buffer::from_shared_known_range(
+                    Arc::clone(&owner),
+                    range,
+                    col.known_has_nan() == Some(false),
+                    col.known_input_fact(),
+                ).expect("copied slab range");
+                columns.push(Column::from_f64_buffer(buffer, crate::Validity::dense())?);
+            }
             let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
             admitted.finish();
             let df = self.same_schema(columns, index)?;
@@ -112,14 +124,12 @@ impl DataFrame {
         }
         let mut scope = budget.scope();
         let mut admitted = mat.admit(&mut scope)?;
-        let columns: Vec<Column> = self
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                c.slice_with_spare_admitted(start, end, spare, &mut admitted, first_col_slot.offset(i))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut columns = admitted.alloc_vec(vector_slot, self.width())?;
+        for (i, column) in self.columns.iter().enumerate() {
+            columns.push(column.slice_with_spare_admitted(
+                start, end, spare, &mut admitted, first_col_slot.offset(i),
+            )?);
+        }
         let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
         admitted.finish();
         let df = self.same_schema(columns, index)?;
@@ -135,25 +145,6 @@ impl DataFrame {
         self.columns
             .iter()
             .all(|c| c.can_compact_in_place(start, end, spare))
-    }
-
-    /// Fast zero-allocation in-place compaction when all columns compact in place and
-    /// index slicing needs no buffer copy.
-    #[doc(hidden)]
-    pub fn compact_in_place_fast(&mut self, start: usize, end: usize) -> Result<()> {
-        let kept = crate::bounds::check_range(start, end, self.height, "compact slice")?;
-        let index = self.index.try_slice(start, end)?;
-        for column in &mut self.columns {
-            column.compact_in_place(start, end);
-        }
-        match Arc::get_mut(&mut self.index) {
-            Some(current) => *current = index,
-            None => self.index = Arc::new(index),
-        }
-        self.height = kept;
-        #[cfg(debug_assertions)]
-        self.debug_check();
-        Ok(())
     }
 
     /// Plan index and column storage for compacting `[start, end)` with `spare` capacity.
@@ -387,7 +378,8 @@ mod tests_budget_rollback {
         let df_general =
             DataFrame::new(vec!["a".into()], vec![Column::i64(vec![1, 2, 3])], None).unwrap();
         {
-            let _guard = fail_next_alloc_vec(0);
+            // The descriptor is admitted first. Refuse the following values buffer.
+            let _guard = fail_next_alloc_vec(1);
             let err = df_general
                 .slice_rows_in_budget(0, 2, SliceMode::LiveAppend, &mut budget)
                 .unwrap_err();

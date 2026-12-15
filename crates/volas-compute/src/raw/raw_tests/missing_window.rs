@@ -188,7 +188,8 @@ fn a_missing_mavp_period_selects_no_average() {
 fn rsv_and_kdj_share_one_rsv_with_their_own_warm_up() {
     let opt = prop_options();
     let (high, low, close) = ohlc(30);
-    let rsv = values(prod::rsv(&col(&high), &col(&low), &col(&close), 9, 0, opt, &mut budget()).unwrap());
+    let rsv = values(crate::IndicatorCodec::new(crate::IndicatorKernel::Rsv { period: 9 }, opt)
+        .unwrap().column(&[&col(&high), &col(&low), &col(&close)], 0, &mut budget()).unwrap());
     assert!(rsv[..8].iter().all(|v| v.is_nan()) && rsv[8..].iter().all(|v| v.is_finite()));
     let partial = |i: usize| {
         let lo = low[..=i].iter().copied().fold(f64::INFINITY, f64::min);
@@ -206,6 +207,7 @@ fn rsv_and_kdj_share_one_rsv_with_their_own_warm_up() {
     h[3] = NAN;
     let k = values(prod::kdj_k(&col(&h), &col(&low), &col(&close), 9, 3, 50.0, opt, &mut budget()).unwrap());
     assert!(k[..3].iter().all(|v| v.is_finite()) && k[3..].iter().all(|v| v.is_nan()));
-    let r = values(prod::rsv(&col(&h), &col(&low), &col(&close), 4, 0, opt, &mut budget()).unwrap());
+    let r = values(crate::IndicatorCodec::new(crate::IndicatorKernel::Rsv { period: 4 }, opt)
+        .unwrap().column(&[&col(&h), &col(&low), &col(&close)], 0, &mut budget()).unwrap());
     assert!(r[3..7].iter().all(|v| v.is_nan()) && r[7].is_finite());
 }

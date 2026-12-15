@@ -19,7 +19,7 @@ use volas_arrow::{
     ArrowInput, FFI_ArrowArray,
     FFI_ArrowArrayStream, FFI_ArrowSchema, ImportOptions,
 };
-use volas_core::{text_cast_price, Column, ColumnView, DType, Result, TextCastCell, VolasError};
+use volas_core::{text_cast_price, Column, ColumnView, DType, FloatNaNMode, Result, TextCastCell, VolasError};
 
 const BATCH_ROWS: [usize; 3] = [257, 509, 1021];
 const ROWS: usize = BATCH_ROWS[0] + BATCH_ROWS[1] + BATCH_ROWS[2];
@@ -43,10 +43,20 @@ struct Trace {
 }
 
 thread_local! {
+    static STREAM_COUNTS: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
     static TRACE: Cell<Option<Trace>> = const { Cell::new(None) };
 }
 
 fn record(event: Event) {
+    let _ = STREAM_COUNTS.try_with(|counts| {
+        let (pulls, batches, streams) = counts.get();
+        match event {
+            Event::Next => counts.set((pulls + 1, batches, streams)),
+            Event::BatchReleased(_) => counts.set((pulls, batches + 1, streams)),
+            Event::StreamReleased => counts.set((pulls, batches, streams + 1)),
+            _ => {}
+        }
+    });
     let _ = TRACE.try_with(|trace| {
         if let Some(mut log) = trace.get() {
             if let Some(slot) = log.events.get_mut(log.count) {
@@ -233,7 +243,7 @@ fn only_the_current_arrow_batch_owns_realigned_buffers() {
     let masks = 2 * ROWS.div_ceil(64) * 8;
     let retained = ROWS * size_of::<f64>() + (ROWS + 1) * 8 + present_rows * LONG.len() + masks;
     let scratch = 2 * WORD * BATCH_ROWS[2];
-    let peak = retained + scratch;
+    let peak = retained + scratch + ffi_helpers::stream_directory_bytes(4, 3, 2);
 
     for copy in [false, true] {
         let (result, events) = traced_import(copy, peak, None);
@@ -295,6 +305,59 @@ fn only_the_current_arrow_batch_owns_realigned_buffers() {
             assert_eq!(events.iter().filter(|event| matches!(event, Event::Free(_))).count(), expected_copies, "{events:?}");
             assert_eq!(events.last(), Some(&Event::StreamReleased));
         }
+    }
+}
+
+#[test]
+fn stream_directories_stop_fragmented_ingest_at_the_first_unfunded_batch() {
+    const ROWS: usize = 128;
+    let value_at = |row| 3 * row as i32 - 71;
+    let make_batches = |batch_rows| {
+        (0..ROWS).step_by(batch_rows).enumerate().map(|(i, start)| {
+            let native = Int32Array::from_iter_values((start..start + batch_rows).map(value_at));
+            let array = native.to_data();
+            let buffer = array.buffers()[0].clone();
+            let ptr = NonNull::new(buffer.as_ptr() as *mut u8).unwrap();
+            let owner = Arc::new(ProducerBuffer { _buffer: buffer.clone(), batch: i });
+            // SAFETY: the owner retains the original immutable Arrow allocation.
+            let watched = unsafe { Buffer::from_custom_allocation(ptr, buffer.len(), owner) };
+            batch(vec![replace_values(array, watched)])
+        }).collect::<Vec<_>>()
+    };
+    let run = |batch_rows, cap| {
+        STREAM_COUNTS.set((0, 0, 0));
+        let result = import_stream(make_batches(batch_rows), ImportOptions {
+            copy: true, max_bytes: Some(cap as u64), ..ImportOptions::default()
+        });
+        (result, STREAM_COUNTS.get())
+    };
+    #[cfg(target_pointer_width = "64")]
+    // Keep the Python stream-cap fixture pinned to this independent C layout.
+    assert_eq!(ffi_helpers::stream_directory_bytes(0, 1, 1), 176);
+    let two_entries = ffi_helpers::stream_directory_bytes(2, 2, 1);
+    let cap = two_entries + 2 * size_of::<i32>();
+    let (result, counts) = run(1, cap);
+    assert!(matches!(result, Err(VolasError::Value(message))
+        if message.contains(&format!("over max_bytes={cap}"))));
+    assert_eq!(counts, (3, ROWS, 1));
+
+    for batch_rows in [1, ROWS] {
+        let count = ROWS / batch_rows;
+        let peak = ffi_helpers::stream_directory_bytes(count.next_power_of_two(), count, 1) + ROWS * size_of::<i32>();
+        let (error, failed_counts) = run(batch_rows, peak - 1);
+        assert!(matches!(error, Err(VolasError::Value(message))
+            if message.contains(&format!("would materialize {peak} bytes, over max_bytes={}", peak - 1))));
+        assert_eq!(failed_counts, (count, count, 1));
+        let (result, counts) = run(batch_rows, peak);
+        let (names, columns, rows) = result.unwrap();
+        assert_eq!(counts, (count + 1, count, 1));
+        assert_eq!(names, ["0"]);
+        assert_eq!(rows, ROWS);
+        let volas_core::ColumnView::I32(values, validity) = columns[0].view() else {
+            panic!("expected int32 stream values");
+        };
+        assert_eq!(values.as_slice(), (0..ROWS).map(value_at).collect::<Vec<_>>());
+        assert!(!validity.has_nulls());
     }
 }
 
@@ -385,7 +448,7 @@ fn arrow_leaf_dispatch_is_shared_by_both_import_shapes() {
             if dtype == DType::Utf8 {
                 let input = read_input(&data).unwrap();
                 let (_, retained) = volas_arrow::column_import_budget(
-                    &[input], volas_arrow::BudgetImportOptions { copy, nan_to_na: false },
+                    &[input], volas_arrow::BudgetImportOptions { copy, nan_to_na: FloatNaNMode::Preserve },
                 ).unwrap();
                 assert_eq!(retained, single.storage_bytes(), "{label}");
             }

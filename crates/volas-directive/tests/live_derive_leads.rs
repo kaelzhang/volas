@@ -135,11 +135,7 @@ fn lead(df: &LiveFrame) -> Vec<f64> {
 fn a_multi_column_float_lead_keeps_copied_history_after_writes_and_drops() {
     for rows in [0, 5] {
         let mut df = frame(100);
-        df.set_data_column_in(
-            "open",
-            Column::f64((0..100).map(|i| 1000.0 + i as f64).collect()),
-            0,
-         &mut volas_core::MemoryBudget::host_default())
+        df.assign_column_with_tf("open", Column::f64((0..100).map(|i| 1000.0 + i as f64).collect()), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
         let ma_open = (*parse("ma:3@open").unwrap()).clone();
         checkpoints::publish_fixture(&mut df, "ma", ma_open, reach(2, 3, 2, History::Window))
@@ -160,10 +156,10 @@ fn a_multi_column_float_lead_keeps_copied_history_after_writes_and_drops() {
         let n = tail.lead_rows();
         assert_eq!(&lead(&tail)[n - 3..], &[87.0, 88.0, 89.0]);
         assert_eq!(&lead_of(&tail, "open")[n - 3..], &[1087.0, 1088.0, 1089.0]);
-        df.set_data_column_in("open", Column::f64(vec![0.0; 100]), 0, &mut volas_core::MemoryBudget::host_default())
+        df.assign_column_with_tf("open", Column::f64(vec![0.0; 100]), None, &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         drop(df);
-        tail.set_data_column_in("open", Column::f64(vec![7.0; rows]), 0, &mut volas_core::MemoryBudget::host_default())
+        tail.assign_column_with_tf("open", Column::f64(vec![7.0; rows]), None, &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         let dropped = tail.drop_columns(&["close"], &mut volas_core::MemoryBudget::host_default()).unwrap();
         let dn = dropped.lead_rows();
@@ -334,7 +330,7 @@ fn a_tail_keeps_every_cached_column_with_its_states_and_lead() {
 #[test]
 fn a_recursion_without_a_state_keeps_its_whole_history() {
     let mut df = frame(10);
-    df.set_data_column_in("kcw", Column::f64(vec![0.0; 10]), 0, &mut volas_core::MemoryBudget::host_default())
+    df.assign_column_with_tf("kcw", Column::f64(vec![0.0; 10]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     checkpoints::publish_fixture(&mut df, "kcw", ema_ast(), reach(1, 0, 1, History::Recursive))
         .unwrap();
@@ -350,18 +346,14 @@ fn a_recursion_without_a_state_keeps_its_whole_history() {
 #[test]
 fn a_lead_keeps_its_history_whatever_dtype_a_column_takes() {
     let mut df = frame(10);
-    df.set_data_column_in(
-        "close",
-        Column::f64((0..10).map(|i| i as f64 + 0.123456789).collect()),
-        0,
-     &mut volas_core::MemoryBudget::host_default())
+    df.assign_column_with_tf("close", Column::f64((0..10).map(|i| i as f64 + 0.123456789).collect()), None, &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     checkpoints::publish_fixture(&mut df, "ma", ma_ast(), reach(2, 3, 2, History::Window))
         .unwrap();
     let tail = df.slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     for col in [Column::i64(vec![7, 8, 9]), Column::f32(vec![7.5, 8.5, 9.5])] {
         let mut written = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-        written.set_data_column_in("close", col, 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
+        written.assign_column_with_tf("close", col, None, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let led = written.led_in(&written, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let close = led.frame().column("close").unwrap();
         assert_eq!(
@@ -372,7 +364,7 @@ fn a_lead_keeps_its_history_whatever_dtype_a_column_takes() {
     let mut text = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = text.frame().column("close").unwrap().clone();
     assert!(matches!(
-        text.set_data_column_in("close", Column::str(vec!["a".into(); 3]), 0, &mut volas_core::MemoryBudget::host_default()),
+        text.assign_column_with_tf("close", Column::str(vec!["a".into(); 3]), None, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::DType(_))
     ));
     assert!(text.frame().column("close").unwrap().equals(&before));
@@ -392,7 +384,7 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
         .unwrap();
     df.install_computed("ema:5", ema_ast(), IndicatorOptions::default(), &mut budget)
         .unwrap();
-    df.set_data_column_in("kcw", Column::f64(vec![0.0; 100]), 0, &mut volas_core::MemoryBudget::host_default())
+    df.assign_column_with_tf("kcw", Column::f64(vec![0.0; 100]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     checkpoints::publish_fixture(&mut df, "kcw", ema_ast(), reach(1, 0, 1, History::Recursive))
         .unwrap();
@@ -434,11 +426,9 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
     assert_eq!(bare.lead_rows(), 0);
     // A data column the lead does not hold takes any dtype.
     let mut added = bare.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    added
-        .set_data_column_in("x", Column::f64(vec![0.0; 10]), 0, &mut volas_core::MemoryBudget::host_default())
+    added.assign_column_with_tf("x", Column::f64(vec![0.0; 10]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    added
-        .set_data_column_in("x", Column::str(vec!["a".into(); 10]), 0, &mut volas_core::MemoryBudget::host_default())
+    added.assign_column_with_tf("x", Column::str(vec!["a".into(); 10]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 }
 
@@ -541,7 +531,7 @@ fn a_selection_of_a_selection_takes_its_lead_from_both() {
     assert_eq!(again.origin(), 7);
     assert_eq!(lead(&again), vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let mut wide = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    wide.set_data_column_in("x", Column::f64(vec![1.0; 4]), 0, &mut volas_core::MemoryBudget::host_default())
+    wide.assign_column_with_tf("x", Column::f64(vec![1.0; 4]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let led = wide.slice_rows(1, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let x = lead_of(&led, "x");

@@ -1,6 +1,6 @@
 //! Indicator values projected from the window summary and retained samples.
 
-use super::{ExactMath, AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Numerator, PowerSums, Reduction,
+use super::{AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Numerator, PowerSums, Reduction,
     Result, Sample, Wide, WindowKind, WindowSpec, Words, extrema, invalid_state, previous_position};
 use volas_numeric::exact::{Csum, certified_comoment};
 use crate::raw::{exact_average::average_factors, indicators::FiniteKind};
@@ -133,15 +133,16 @@ impl WindowSpec {
             if !this.full_window(math, newest, clock, || get(0).row) {
                 return Ok(None);
             }
-            if let WindowKind::Reduction(reduction) = this.kind {
-                if math.len < reduction.minimum_observations() { return Ok(None); }
+            let mathematical = match this.kind {
+                WindowKind::Reduction(reduction) => reduction.minimum_observations(),
+                WindowKind::StandardDeviation { ddof, .. } => Reduction::Std { ddof }.minimum_observations(),
+                _ => 1,
+            };
+            if let Some(special) = crate::window::classify::float_special(
+                math.len, false, math.nans != 0, volas_core::ReductionOptions::default(), mathematical,
+            )? {
+                return Ok(special);
             }
-            if let WindowKind::StandardDeviation { ddof, .. } = this.kind {
-                if math.len < (Reduction::Std { ddof }).minimum_observations() {
-                    return Ok(None);
-                }
-            }
-            if math.nans != 0 { return Ok(Some(f64::NAN)); }
             let rows = || (0..math.len).map(|i| get(i).values[0].expect("full window"));
             let count = math.len as f64;
             let nonfinite = math.positive != 0 || math.negative != 0;
@@ -160,7 +161,7 @@ impl WindowSpec {
                 else if this.exact_width != 0 { math.numerators()[0].mean([math.len, 1]) }
                 else { crate::raw::indicators::exact_linear_window(rows().map(|value| (value, 1)), [math.len, 1]) }
             };
-            let pair_moments = |correlation| {
+            let pair_moments = || {
                 let x = math.sums[0].words();
                 let y = math.sums[2].words();
                 if math.sums.iter().all(Csum::is_exact) {
@@ -177,18 +178,7 @@ impl WindowSpec {
                         }
                     }
                 }
-                if let ExactMath::Pair(moments) = &math.exact {
-                    return moments.fixed_comoments(math.len, correlation);
-                }
-                let pairs = (0..math.len).map(|i| {
-                    let values = get(i).values;
-                    (values[0].expect("full pair"), values[1].expect("full pair"))
-                });
-                if correlation {
-                    crate::raw::indicators::exact_pair_moments::<true>(pairs, math.len)
-                } else {
-                    crate::raw::indicators::exact_pair_moments::<false>(pairs, math.len)
-                }
+                math.pair_moments().fixed_comoments(math.len, true)
             };
             Ok(Some(match this.kind {
                 WindowKind::CommodityChannel | WindowKind::RelativeVigor { .. } => unreachable!("price bar window"),
@@ -215,13 +205,12 @@ impl WindowSpec {
                     let sums = [math.sums[0], math.sums[1], math.sums[5]];
                     crate::raw::kernels::read_scaled_deviation(
                         &sums, math.len, ddof, multiplier,
-                        || math.dispersion().try_readout(math.len, budget).map(|(_, moment)| moment)
-                            .map_err(|_| crate::admission::spill_error(workspace, "deviation recovery")),
+                        || Ok::<_, volas_core::VolasError>(math.dispersion().readout(math.len).1),
                     )?
                 }
                 WindowKind::Correlation => {
                     if nonfinite { return Ok(Some(f64::NAN)); }
-                    let moments = pair_moments(true);
+                    let moments = pair_moments();
                     if moments[0].is_zero() || moments[1].is_zero() { 0.0 }
                     else { volas_numeric::moments::correlation_wide(moments) }
                 }
@@ -316,8 +305,7 @@ impl WindowSpec {
                     let mut cached = None;
                     let mut recover = || {
                         if let Some(moment) = cached { return Ok(moment); }
-                        let moment = math.dispersion().try_readout(math.len, budget)
-                            .map_err(|_| crate::admission::spill_error(workspace, "Bollinger recovery"))?;
+                        let moment = math.dispersion().readout(math.len);
                         cached = Some(moment);
                         Ok(moment)
                     };
@@ -347,12 +335,7 @@ impl WindowSpec {
                         let degree = if matches!(reduction, Reduction::Var { .. }) { 2 } else { 1 };
                         crate::raw::kernels::read_variance_statistic(
                             &sums, math.len, ddof, degree, &finish,
-                            || Ok::<_, volas_core::VolasError>(
-                                match &math.exact {
-                                    ExactMath::Dispersion(moments) => moments.fixed_comoment(math.len),
-                                    _ => crate::raw::indicators::exact_window_moment(rows(), math.len).1,
-                                },
-                            ),
+                            || Ok::<_, volas_core::VolasError>(math.dispersion().readout(math.len).1),
                         )?
                     }
                     Reduction::Cov { ddof } => {
@@ -369,21 +352,13 @@ impl WindowSpec {
                                     }
                                 }
                             }
-                            let xy = if let ExactMath::Pair(moments) = &math.exact {
-                                moments.fixed_comoments(math.len, false)[2]
-                            } else {
-                                let pairs = (0..math.len).map(|i| {
-                                    let values = get(i).values;
-                                    (values[0].expect("full pair"), values[1].expect("full pair"))
-                                });
-                                crate::raw::indicators::exact_pair_moments::<false>(pairs, math.len)[2]
-                            };
+                            let xy = math.pair_moments().fixed_comoments(math.len, false)[2];
                             (xy / Wide::of(count) / Wide::of((math.len - ddof) as f64)).value()
                         }
                     }
                     Reduction::Corr => {
                         if nonfinite { f64::NAN } else {
-                            volas_numeric::moments::correlation_wide(pair_moments(true))
+                            volas_numeric::moments::correlation_wide(pair_moments())
                         }
                     }
                     Reduction::Skew | Reduction::Kurt => {
@@ -457,7 +432,7 @@ mod standard_deviation_tests {
             ddof: 0,
         });
         let row = |i| Sample::new(i, &[Some(f64::MAX)]);
-        let mut math = Math { len: 2, seen: 2, flat: 2, exact: ExactMath::for_window(spec, true), ..Math::default() };
+        let mut math = Math { len: 2, seen: 2, flat: 2, exact: super::super::ExactMath::for_window(spec), ..Math::default() };
         math.account(row(0), spec, true);
         math.account(row(1), spec, true);
         let budget = volas_numeric::SpillBudget::new(0);

@@ -128,7 +128,7 @@ fn accband_small_sum(high: f64, low: f64) -> f64 {
 }
 
 #[inline]
-fn accband_edge<const BOUNDED: bool>(high: f64, low: f64, upper: bool) -> f64 {
+pub(crate) fn accband_edge<const BOUNDED: bool>(high: f64, low: f64, upper: bool) -> f64 {
     let (base, factor) = accband_base_factor::<BOUNDED>(high, low, upper);
     base * factor
 }

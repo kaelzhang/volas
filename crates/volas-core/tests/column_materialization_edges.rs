@@ -186,7 +186,7 @@ fn string_gather_returns_a_reservation_error_for_refused_payload() {
     drop(scope);
     assert!(fired);
     assert!(
-        matches!(result, Err(VolasError::Memory(message)) if message.starts_with("cannot reserve 1 strings of 5 bytes"))
+        matches!(result, Err(VolasError::Memory(message)) if message == "cannot reserve 5 string bytes")
     );
     assert_eq!(column.str_at(0), Some("é"));
 }
@@ -203,4 +203,22 @@ fn validity_mask_returns_memory_error_when_allocation_is_refused() {
         assert!(fired, "expected validity_mask({present}) allocation to hit refusal");
         assert!(matches!(result, Err(VolasError::Memory(_))));
     }
+}
+
+#[test]
+fn string_reservation_reports_the_actual_offset_count() {
+    let column = Column::str(vec!["é".into()]);
+    let rows = [0].into_iter();
+    let kind = column.gather_buffer_kind(rows.clone(), 0, 3).unwrap();
+    let (plan, slot) = MaterializationPlan::single("gathered text", 1, kind);
+    let mut budget = MemoryBudget::with_cap(Some(21));
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
+    let (result, fired) = allocation::refuse_next_layout(16, align_of::<i64>(), || {
+        column.gather_admitted(rows, 0, 3, &mut admitted, slot)
+    });
+    assert!(fired);
+    assert!(matches!(result, Err(VolasError::Memory(message)) if message == "cannot reserve 2 string offsets"));
+    drop(scope);
+    assert_eq!(budget.committed(), 0);
 }

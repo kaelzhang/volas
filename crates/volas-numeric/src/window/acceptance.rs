@@ -143,17 +143,14 @@ fn quotient_windows<const WEIGHTED: bool>(
     read: bool,
     emit: &mut impl FnMut(usize, &str, Vec<u64>),
 ) {
-    let mut sum = SlidingQuotientSum::<WEIGHTED>::new(period);
     let unit = WideSum::of(1.0);
     let budget = crate::SpillBudget::new(1 << 20);
+    let mut sum = SlidingQuotientSum::<WEIGHTED, _>::new(period, &budget);
     for i in 0..data.len() {
-        sum.try_step_in(i, &budget, |j| {
+        sum.try_step_in(i, |j, budget| {
             let mut term = QuotientSum::default();
             term.try_add_weighted_ratio_in(
-                Wide::of(data[j]),
-                Wide::of([3.0, -5.0, 7.0][j % 3]),
-                Wide::of(1.0),
-                &budget,
+                Wide::of(data[j]), Wide::of([3.0, -5.0, 7.0][j % 3]), Wide::of(1.0), budget,
             )?;
             Ok(Some(term))
         }).unwrap();
@@ -163,7 +160,7 @@ fn quotient_windows<const WEIGHTED: bool>(
             "unweighted quotient sum"
         };
         if read {
-            emit(i, label, vec![sum.try_divided_by_in(&unit, &budget).unwrap().unwrap().to_bits()]);
+            emit(i, label, vec![sum.try_divided_by_in(&unit).unwrap().unwrap().to_bits()]);
         }
     }
 }

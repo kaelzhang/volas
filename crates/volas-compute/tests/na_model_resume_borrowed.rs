@@ -166,7 +166,7 @@ impl RingHarness {
             after: pass.after,
             before: has_before.then_some(pass.before),
             ring: None,
-            state_ws: StateWorkspace::admit_host("ring harness", 0, 1 << 24).unwrap(),
+            state_ws: StateWorkspace::admit("ring harness", 0, 1 << 24, &mut volas_core::MemoryBudget::host_default()).unwrap(),
         }
     }
 
@@ -793,7 +793,10 @@ fn borrowed_lag_only_converts_the_selected_endpoints() {
     let options = IndicatorOptions { window_clock: Clock::Positions, ..IndicatorOptions::default() };
     let codec = IndicatorCodec::new(IndicatorKernel::LaggedMomentum { period: 2, metric: Momentum::Mom }, options).unwrap();
     let prices = Column::i64(vec![1, i64::MAX, 3]);
-    let complete = codec.column(&[&prices], 0, &mut MemoryBudget::host_default()).unwrap();
+    let error = codec.column(&[&prices], 0, &mut MemoryBudget::host_default()).unwrap_err();
+    assert!(matches!(&error, VolasError::PrecisionLoss(message) if message.contains("row 1")));
+    let admissible = Column::i64(vec![1, 2, 3]);
+    let complete = codec.column(&[&admissible], 0, &mut MemoryBudget::host_default()).unwrap();
     assert!(!complete.is_valid(1));
     assert_eq!(complete.get_f64(2), 2.0);
     let source = Column::f64(vec![1.0]);

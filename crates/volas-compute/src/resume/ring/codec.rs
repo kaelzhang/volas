@@ -1,12 +1,13 @@
 //! Map a mathematical checkpoint's stages to the core ring transaction.
 
+use volas_numeric::state_words::decode_unsigned;
 use std::ops::Range;
 
 use crate::ring::{RingLayout, RingNode, RingSeed, RingSnapshot, RingStep, RingTail};
 
 use super::{
     AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Result, SUMMARY,
-    Class, ExactMath, Reduction, Rolling, Sample, WindowKind, WindowSpec, capacity_error, extrema, invalid_state, read_position, write_payload,
+    Class, ExactMath, Rolling, Sample, WindowKind, WindowSpec, capacity_error, extrema, invalid_state, write_payload,
 };
 use crate::resume::{
     BINDING, HEADER, IndicatorCodec, SCHEMA, StageSpec, StageSpecs, StepOutcome, StepResult,
@@ -77,13 +78,11 @@ impl<'a> NodeSpec<'a> {
 
 fn seed_moments(seed: RingSeed<'_>, suffix: &mut [f64]) {
     let slots = seed.tails.iter().take_while(|tail| tail.is_some()).count();
-    let kind = if slots == 1 {
-        WindowKind::Reduction(Reduction::Var { ddof: 0 })
+    let mut exact = if slots == 1 {
+        ExactMath::Dispersion(Default::default())
     } else {
-        WindowKind::Correlation
+        ExactMath::Pair(Default::default())
     };
-    let spec = WindowSpec::new(seed.positions.len(), slots, kind);
-    let mut exact = ExactMath::for_window(spec, true);
     for i in 0..seed.positions.len() {
         let sample = borrowed_sample(&seed.tails, seed.positions, i, slots).expect("authenticated retained row");
         if matches!(sample.class(slots), Class::Finite) {
@@ -488,7 +487,9 @@ impl IndicatorCodec {
 }
 
 fn borrowed_sample(tails: &[Option<RingTail<'_>>; 8], positions: &[f64], index: usize, slots: usize) -> Option<Sample> {
-    let row = read_position(*positions.get(index)?)?;
+    #[cfg(volas_test_work)]
+    crate::resume::work::count_retained_ring_read();
+    let row = decode_unsigned(*positions.get(index)?)?;
     let mut sample = Sample::new(row, &[]);
     for (slot, value) in sample.values[..slots].iter_mut().enumerate() {
         *value = tails[slot].as_ref()?.get(index)?;
@@ -498,23 +499,31 @@ fn borrowed_sample(tails: &[Option<RingTail<'_>>; 8], positions: &[f64], index: 
 
 fn snapshot_window(
     node: &RingNode<'_>, header: usize, prefix: usize, kernel_width: usize, tag: u32,
-) -> Result<(WindowSpec, usize, usize)> {
-    if node.kernel.len() < kernel_width {
-        return Err(invalid_state());
-    }
-    let kind = if tag == kernel::TAG_LINEAR_REGRESSION {
-        WindowKind::LinearRegression(crate::raw::indicators::LinregLine::Value)
+) -> Result<(usize, usize)> {
+    let minimum = if tag == kernel::TAG_LINEAR_REGRESSION {
+        super::COUNTS + 2 * super::Numerator::WORDS
     } else {
-        WindowKind::Composition
+        SUMMARY
     };
-    let spec = WindowSpec::new(node.layout.reach, usize::from(node.layout.slots), kind).for_prefix(prefix);
-    let width = kernel_width.checked_sub(header).filter(|&width| width >= spec.math_width(None))
+    let body = node.kernel.get(header..kernel_width).filter(|words| words.len() >= minimum)
         .ok_or_else(invalid_state)?;
-    let math = Math::from_slice(spec, node.kernel.get(header..kernel_width).ok_or_else(invalid_state)?)
-        .ok_or_else(invalid_state)?;
-    let start = node.count.checked_sub(math.len).ok_or_else(invalid_state)?;
-    if math.len > spec.extent || node.positions.len() != node.count { return Err(invalid_state()); }
-    Ok((spec, width, start))
+    let at = |i| body[i];
+    let words = Words { at: &at, start: 0, len: body.len() };
+    let [len, ..] = Math::read_counts(words).ok_or_else(invalid_state)?;
+    if tag == kernel::TAG_LINEAR_REGRESSION {
+        for i in 0..2 {
+            super::Numerator::read(words.sub(super::COUNTS + i * super::Numerator::WORDS, super::Numerator::WORDS))
+                .ok_or_else(invalid_state)?;
+        }
+    } else {
+        for i in 0..super::SUMS {
+            Math::read_narrow(words.array(super::COUNTS + 3 * i)).ok_or_else(invalid_state)?;
+        }
+    }
+    let extent = node.layout.reach.min(prefix);
+    let start = node.count.checked_sub(len).ok_or_else(invalid_state)?;
+    if len > extent || node.positions.len() != node.count { return Err(invalid_state()); }
+    Ok((extent, start))
 }
 
 pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: &mut [f64]) -> Result<()> {
@@ -582,16 +591,17 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
             }
             node.kernel.len()
         } else {
-            let (spec, width, start) = snapshot_window(&node, header, prefix, kernel_width, tag)?;
+            let (extent, start) = snapshot_window(&node, header, prefix, kernel_width, tag)?;
+            let slots = usize::from(node.layout.slots);
             for j in start..node.count {
-                borrowed_sample(&node.tails, node.positions, j, spec.slots).ok_or_else(invalid_state)?;
+                borrowed_sample(&node.tails, node.positions, j, slots).ok_or_else(invalid_state)?;
             }
-            (spec.word_len(None)? - spec.math_width(None)).checked_add(width + header).ok_or_else(capacity_error)?
+            WindowSpec::payload_words(extent, slots)?.checked_add(kernel_width).ok_or_else(capacity_error)?
         };
         expected = expected.checked_add(width).ok_or_else(capacity_error)?;
     }
     if expected != words.len() { return Err(invalid_state()); }
-    let mut remaining = words;
+    let mut remaining = &mut *words;
     for (i, index) in nodes.enumerate() {
         let node = snapshot.node(index).ok_or_else(invalid_state)?;
         let header = local + if i == 0 { HEADER } else { 0 };
@@ -601,14 +611,25 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
         remaining = if node.layout.slots == 0 {
             tail
         } else {
-            let (spec, _, start) = snapshot_window(&node, header, prefix, kernel_width, tag)?;
-            let payload_width = spec.word_len(None)?.checked_sub(spec.math_width(None)).ok_or_else(invalid_state)?;
+            let (extent, start) = snapshot_window(&node, header, prefix, kernel_width, tag)?;
+            let slots = usize::from(node.layout.slots);
+            let payload_width = WindowSpec::payload_words(extent, slots)?;
             let (payload, tail) = tail.split_at_mut(payload_width);
-            write_payload(spec, |i| {
-                borrowed_sample(&node.tails, node.positions, start + i, spec.slots).unwrap_or_else(|| Sample::new(0, &[]))
+            write_payload(extent, slots, |i| {
+                borrowed_sample(&node.tails, node.positions, start + i, slots).unwrap_or_else(|| Sample::new(0, &[]))
             }, node.count - start, payload);
             tail
         };
+    }
+    if tag == kernel::TAG_BETA {
+        let period = kernel::binding_arg(binding, 0).filter(|&value| value != 0).ok_or_else(invalid_state)?;
+        let clock = match read_u32(binding[3]) {
+            Some(0) => Clock::Observations,
+            Some(1) => Clock::Positions,
+            _ => return Err(invalid_state()),
+        };
+        let spec = Rolling::Beta(period).window().ok_or_else(invalid_state)?.for_prefix(prefix);
+        spec.canonicalize_beta(cursor, clock, &mut words[HEADER..])?;
     }
     Ok(())
 }

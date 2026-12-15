@@ -1,31 +1,20 @@
 //! Resume a bound directive from an admitted checkpoint.
 
+#[cfg(test)]
 use std::ops::Range;
 
+#[cfg(test)]
 use crate::live::Checkpoint;
 use crate::operands::Frame;
 use crate::types::Ast;
-use volas_core::{Column, DataFrame, MemoryBudget, Result};
-use volas_compute::IndicatorOptions;
+use volas_core::{Column, Result};
+#[cfg(test)]
+use volas_core::MemoryBudget;
 
 use super::bound;
 
-/// Resume `node` from a checkpoint over the frame-relative half-open range `rows`.
-/// `since` is the absolute start of the column's history. On success, the returned
-/// checkpoint covers the last output row. `None` lets the caller replay the history.
-pub fn execute_resume(
-    df: &DataFrame,
-    node: &Ast,
-    state: &Checkpoint,
-    rows: Range<usize>,
-    since: usize,
-    options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-) -> Result<Option<(Column, Checkpoint)>> {
-    let ws = budget.workspace("directive resume");
-    execute_resume_in(Frame::new(df, &ws).with_options(options), node, state, rows, since, budget)
-}
-
+/// Exercise range admission for an explicit carried record in isolation.
+#[cfg(test)]
 pub(crate) fn execute_resume_in(
     frame: Frame<'_>,
     node: &Ast,
@@ -123,6 +112,8 @@ pub(super) fn resume_carried(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use volas_compute::IndicatorOptions;
+    use volas_core::DataFrame;
 
     fn frame(open: Vec<f64>) -> DataFrame {
         DataFrame::new(vec!["open".into()], vec![Column::f64(open)], None).unwrap()
@@ -141,9 +132,24 @@ mod tests {
             let df = frame(open);
             let state = crate::session_fixtures::capture(&df, &node, 20, options).unwrap().unwrap();
             let mut budget = MemoryBudget::host_default();
-            let (tail, next) = execute_resume(&df, &node, &state, 20..49, 0, options, &mut budget).unwrap().unwrap();
-            let (final_row, last) = execute_resume(&df, &node, &next, 49..50, 0, options, &mut budget).unwrap().unwrap();
-            let (empty, end) = execute_resume(&df, &node, &last, 50..50, 0, options, &mut budget).unwrap().unwrap();
+            let (tail, next) = {
+                let budget = &mut budget;
+                let workspace = budget.workspace("directive resume");
+                let frame = crate::operands::Frame::new(&df, &workspace).with_options(options);
+                crate::exec_resume::resume::execute_resume_in(frame, &node, &state, 20..49, 0, budget)
+            }.unwrap().unwrap();
+            let (final_row, last) = {
+                let budget = &mut budget;
+                let workspace = budget.workspace("directive resume");
+                let frame = crate::operands::Frame::new(&df, &workspace).with_options(options);
+                crate::exec_resume::resume::execute_resume_in(frame, &node, &next, 49..50, 0, budget)
+            }.unwrap().unwrap();
+            let (empty, end) = {
+                let budget = &mut budget;
+                let workspace = budget.workspace("directive resume");
+                let frame = crate::operands::Frame::new(&df, &workspace).with_options(options);
+                crate::exec_resume::resume::execute_resume_in(frame, &node, &last, 50..50, 0, budget)
+            }.unwrap().unwrap();
             let mut out = vec![-0.0, f64::from_bits(0x7ff8_0000_0000_1234)];
             out.extend(tail.to_f64_vec().unwrap());
             out.extend(final_row.to_f64_vec().unwrap());
@@ -171,7 +177,12 @@ mod tests {
         let options = IndicatorOptions::default();
         let state = crate::session_fixtures::capture(&df, &node, 4, options).unwrap().unwrap();
         let mut budget = MemoryBudget::with_cap(Some((100 * size_of::<f64>()) as u64));
-        let result = execute_resume(&df, &node, &state, 4..36, 0, options, &mut budget);
+        let result = {
+            let budget = &mut budget;
+            let workspace = budget.workspace("directive resume");
+            let frame = crate::operands::Frame::new(&df, &workspace).with_options(options);
+            crate::exec_resume::resume::execute_resume_in(frame, &node, &state, 4..36, 0, budget)
+        };
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
         assert_eq!(budget.committed(), 0);
         assert_eq!(state.at, 3);
@@ -192,7 +203,12 @@ mod tests {
                 state.binding().clone(),
                 volas_compute::StateWords::from_vec_in(words.clone(), &mut MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
             let mut budget = MemoryBudget::host_default();
-            assert!(execute_resume(&source, &node, &invalid, 30..source.height(), 0, options, &mut budget).unwrap().is_none());
+            assert!({
+                let budget = &mut budget;
+                let workspace = budget.workspace("directive resume");
+                let frame = crate::operands::Frame::new(&source, &workspace).with_options(options);
+                crate::exec_resume::resume::execute_resume_in(frame, &node, &invalid, 30..source.height(), 0, budget)
+            }.unwrap().is_none());
             assert_eq!(invalid.state.as_deref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 words.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
             assert_eq!(budget.committed(), 0);
@@ -207,7 +223,12 @@ mod tests {
         let point = crate::session_fixtures::capture(&df, &node, 2, options).unwrap().unwrap();
         let prior = point.state.as_deref().unwrap().to_vec();
         let mut budget = MemoryBudget::with_cap(Some(size_of_val(prior.as_slice()) as u64));
-        let result = execute_resume(&df, &node, &point, 2..3, 0, options, &mut budget);
+        let result = {
+            let budget = &mut budget;
+            let workspace = budget.workspace("directive resume");
+            let frame = crate::operands::Frame::new(&df, &workspace).with_options(options);
+            crate::exec_resume::resume::execute_resume_in(frame, &node, &point, 2..3, 0, budget)
+        };
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
         assert_eq!(budget.committed(), 0);
         assert_eq!(point.state.as_deref().unwrap(), prior);
@@ -221,7 +242,12 @@ mod tests {
         let options = IndicatorOptions::default();
         let point = crate::session_fixtures::capture(&df, &node, 7, options).unwrap().unwrap();
         let mut budget = MemoryBudget::with_cap(Some((5 * size_of::<f64>()) as u64));
-        let result = execute_resume(&df, &node, &point, 7..8, 0, options, &mut budget);
+        let result = {
+            let budget = &mut budget;
+            let workspace = budget.workspace("directive resume");
+            let frame = crate::operands::Frame::new(&df, &workspace).with_options(options);
+            crate::exec_resume::resume::execute_resume_in(frame, &node, &point, 7..8, 0, budget)
+        };
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
         assert_eq!(budget.committed(), 0);
         assert_eq!(point.at, 6);
@@ -235,7 +261,12 @@ mod tests {
         let options = IndicatorOptions::default();
         let point = crate::session_fixtures::capture(&source, &node, 1, options).unwrap().unwrap();
         let mut budget = MemoryBudget::host_default();
-        assert!(execute_resume(&df, &node, &point, 0..(1usize << 53), 0, options, &mut budget).is_err());
+        assert!({
+            let budget = &mut budget;
+            let workspace = budget.workspace("directive resume");
+            let frame = crate::operands::Frame::new(&df, &workspace).with_options(options);
+            crate::exec_resume::resume::execute_resume_in(frame, &node, &point, 0..(1usize << 53), 0, budget)
+        }.is_err());
         assert_eq!(budget.committed(), 0);
         assert_eq!(point.at, 0);
     }

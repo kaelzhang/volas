@@ -37,9 +37,8 @@ impl KernelPoints {
             .saturating_add((words as u128).saturating_mul(std::mem::size_of::<f64>() as u128))
     }
 
-    pub fn uniform_capture_bytes(count: usize, width: usize) -> (u128, u128) {
-        let bytes = Self::storage_bytes(count, count.saturating_mul(width));
-        (bytes, bytes)
+    pub fn uniform_capture_bytes(count: usize, width: usize) -> u128 {
+        Self::storage_bytes(count, count.saturating_mul(width))
     }
 
     /// Reserve metadata and all words once for a fixed-width producing pass.

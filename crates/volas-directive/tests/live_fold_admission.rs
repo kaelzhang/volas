@@ -364,12 +364,12 @@ fn fold_append_in_budget_enforces_budget_and_retains_forming_bar_state() {
         .unwrap();
     let min_fine_strings = 50_u128 * 4096;
     assert!(
-        ok_budget.committed() >= live.retained_bytes() + min_fine_strings,
+        ok_budget.committed() >= live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap() + min_fine_strings,
         "committed {} must retain live {} + fine strings {min_fine_strings}",
         ok_budget.committed(),
-        live.retained_bytes()
+        live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap()
     );
-    assert_eq!(ok_budget.committed(), live.retained_bytes() + tf.retained_bytes());
+    assert_eq!(ok_budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap() + tf.retained_bytes_in_budget(&mut volas_core::MemoryBudget::host_default()).unwrap());
     drop(tf);
     drop(live);
     assert_eq!(ok_budget.committed(), 0);

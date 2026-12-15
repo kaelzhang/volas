@@ -47,8 +47,10 @@ fn a_zero_period_is_a_column_of_missing_values() {
 }
 
 #[test]
-fn mavp_limits_out_of_order_select_no_period() {
-    assert_eq!(ind::mavp_period(5.0, 10, 2), None);
+fn mavp_rejects_reversed_bounds_and_clamps_admitted_selectors() {
+    assert!(crate::IndicatorCodec::new(crate::IndicatorKernel::Mavp {
+        min_period: 10, max_period: 2, matype: crate::resume::MaKind::from_matype(0).unwrap(),
+    }, crate::IndicatorOptions::default()).is_err());
     assert_eq!(ind::mavp_period(5.0, 2, 10), Some(5));
     assert_eq!(ind::mavp_period(50.0, 2, 10), Some(10));
     assert_eq!(ind::mavp_period(f64::NAN, 2, 10), None);
@@ -350,7 +352,9 @@ fn mavp_period_keeps_unsigned_bounds() {
     assert_eq!(ind::mavp_period(f64::NAN, 2, 10), None);
     assert_eq!(ind::mavp_period(f64::INFINITY, 2, 10), Some(10));
     assert_eq!(ind::mavp_period(f64::NEG_INFINITY, 2, 10), Some(2));
-    assert_eq!(ind::mavp_period(5.0, p, p - 1), None);
+    assert!(crate::IndicatorCodec::new(crate::IndicatorKernel::Mavp {
+        min_period: p, max_period: p - 1, matype: crate::resume::MaKind::from_matype(0).unwrap(),
+    }, crate::IndicatorOptions::default()).is_err());
 }
 
 fn bad_sarext_param_sets() -> Vec<(&'static str, [f64; 8])> {

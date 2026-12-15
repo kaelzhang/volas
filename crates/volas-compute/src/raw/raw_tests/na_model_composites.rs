@@ -138,7 +138,7 @@ fn percentage_checkpoint_preflight_and_borrowed_step_share_the_full_projection()
     let mut layouts = [RingLayout::default()];
     codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     let required = RingBuffer::required_bytes(&layouts).unwrap();
-    let mut state_ws = StateWorkspace::admit_host("percentage test endpoints", 0, required * 2).unwrap();
+    let mut state_ws = StateWorkspace::admit("percentage test endpoints", 0, required * 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut reservation = state_ws.claim(1, required).unwrap();
     let mut ring = RingBuffer::open(
         &layouts,
@@ -564,7 +564,7 @@ fn borrowed_mixed_signal_rolls_back_all_stages_on_internal_raise() {
     let mut layouts = vec![RingLayout::default(); nodes];
     codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     let required = RingBuffer::required_bytes(&layouts).unwrap();
-    let mut state_ws = StateWorkspace::admit_host("signal endpoints", 0, required * 2).unwrap();
+    let mut state_ws = StateWorkspace::admit("signal endpoints", 0, required * 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut reservation = state_ws.claim(1, required).unwrap();
     let mut seeds = vec![RingSeed::default(); nodes];
     codec.seed_ring(&pass.after, &mut seeds).unwrap();

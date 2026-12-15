@@ -520,13 +520,13 @@ impl<'a> SlidingReduction<'a> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
         fn current(this: &SlidingReduction<'_>) -> Result<Scalar> {
-            let minimum = super::classify::reduction_minimum(this.reduction, this.options.min_count);
-            if this.present < minimum || (!this.options.skipna && this.gaps != 0) {
-                return Ok(Scalar::NA(this.result_dtype));
+            let mathematical = this.reduction.minimum_observations();
+            if let Some(value) = volas_core::column::reduce::reduction_special(
+                this.result_dtype, this.present, this.gaps != 0, this.nans != 0, this.options, mathematical,
+            )? {
+                return Ok(value);
             }
-            if this.nans != 0 {
-                return Ok(this.float(f64::NAN));
-            }
+            let minimum = mathematical.max(this.options.min_count);
             if this.positive != 0 || this.negative != 0 {
                 match this.reduction {
                     Reduction::Min | Reduction::Max => {}

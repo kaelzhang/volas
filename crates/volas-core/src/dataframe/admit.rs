@@ -38,12 +38,6 @@ impl DataFrame {
     /// already are exactly this frame's columns in order (the live bar), so the
     /// per-bar path allocates nothing.
     #[doc(hidden)]
-    pub fn admit_data_rows<'a>(&self, rows: &'a DataFrame) -> Result<Cow<'a, DataFrame>> {
-        self.admit_data_rows_in_budget(rows, &mut crate::MemoryBudget::host_default())
-    }
-
-    /// [`admit_data_rows`](Self::admit_data_rows) admitted against `budget`.
-    #[doc(hidden)]
     pub fn admit_data_rows_in_budget<'a>(
         &self,
         rows: &'a DataFrame,
@@ -180,11 +174,7 @@ impl DataFrame {
         shown: usize,
         budget: &mut MemoryBudget,
     ) -> Result<(Cow<'a, DataFrame>, bool, RowPlan<'a>)> {
-        if from > shown || shown > self.height {
-            return Err(VolasError::Shape(
-                "retained rows must satisfy from <= shown <= frame height".into(),
-            ));
-        }
+        self.index.check_append_window(from, shown)?;
         let mut scope = budget.scope();
         let Admitted { rows, leads, index } = self.admit_rows(other, &mut scope)?;
         let plan = index.row_plan(from, shown)?;
@@ -203,15 +193,9 @@ impl DataFrame {
         shown: usize,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        if from > shown || shown > self.height {
-            return Err(VolasError::Shape(
-                "retained rows must satisfy from <= shown <= frame height".into(),
-            ));
-        }
         let mut scope = budget.scope();
-        let Admitted { rows, leads, index } = self.admit_rows(other, &mut scope)?;
+        let (rows, leads, plan) = self.plan_append_in_window(other, from, shown, &mut scope)?;
         scope.mark_transient();
-        let plan = index.row_plan(from, shown)?;
         let compact = plan.compact_from();
         if compact == 0 {
             self.commit_rows(&rows, leads, plan, &mut scope)?;

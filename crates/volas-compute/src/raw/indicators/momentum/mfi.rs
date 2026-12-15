@@ -285,7 +285,7 @@ fn mfi_flow(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], j: usize) 
     )
 }
 
-fn mfi_flow_at(cur: [f64; 3], prev: [f64; 3], vol: f64) -> [f64; 2] {
+pub(crate) fn mfi_flow_at(cur: [f64; 3], prev: [f64; 3], vol: f64) -> [f64; 2] {
     if missing::any_of(&cur) || missing::any_of(&prev) || missing::is_nan(vol) {
         return [f64::NAN; 2];
     }

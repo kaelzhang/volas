@@ -173,7 +173,6 @@ pub fn chop(
     crate::column_kernel::batch::evaluate_with_support(
         [high, low, close], n, [support.as_slice(), support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
-            workspace.check(close.len(), raw_lines(close.len(), 6).peak_bytes)?;
             raw::chop_with_workspace(high, low, close, n, None, &workspace)
         },
     )
@@ -210,7 +209,6 @@ pub fn coppock(
     ];
     crate::column_kernel::batch::evaluate_with_support([close], lookback, [lags.as_slice()], origin, options, budget,
         |[close], workspace| {
-            workspace.check(close.len(), raw_lines(close.len(), 4).peak_bytes)?;
             raw::coppock_pass(close, w, roc_long, roc_short, &workspace)
         })
 }
@@ -290,7 +288,6 @@ pub fn imi(
 ) -> Result<Column> {
     validate_period(period)?;
     evaluate([open, close], warmup(period), origin, options, budget, |[open, close], workspace| {
-        workspace.check(close.len(), raw_lines(close.len(), 3).peak_bytes)?;
         raw::imi_pass(open, close, period, origin, &workspace)
     })
 }
@@ -298,7 +295,6 @@ pub fn kst(
     close: &Column, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     evaluate([close], 44, origin, options, budget, |[close], workspace| {
-        workspace.check(close.len(), raw_lines(close.len(), 6).peak_bytes)?;
         raw::kst_pass(close, &workspace)
     })
 }
@@ -449,7 +445,6 @@ pub fn relative_vigor(
     validate_period(n)?;
     evaluate([open, high, low, close], n.saturating_add(2), origin, options, budget,
         |[open, high, low, close], workspace| {
-            workspace.check(close.len(), raw_lines(close.len(), 7).peak_bytes)?;
             raw::relative_vigor_pass(open, high, low, close, n, &workspace)
         })
 }
@@ -461,20 +456,8 @@ pub fn relative_vigor_signal(
     validate_period(n)?;
     evaluate([open, high, low, close], n.saturating_add(5), origin, options, budget,
         |[open, high, low, close], workspace| {
-            workspace.check(close.len(), raw_lines(close.len(), 8).peak_bytes)?;
             raw::relative_vigor_signal_pass(open, high, low, close, n, &workspace)
         })
-}
-#[allow(clippy::too_many_arguments)]
-pub fn rsv(
-    high: &Column, low: &Column, close: &Column, period: usize, origin: usize,
-    options: IndicatorOptions, budget: &mut MemoryBudget,
-) -> Result<Column> {
-    validate_period(period)?;
-    evaluate([high, low, close], warmup(period), origin, options, budget, |[high, low, close], workspace| {
-        workspace.check(close.len(), raw_lines(close.len(), 4).peak_bytes)?;
-        raw::rsv_with_workspace(high, low, close, period, &workspace)
-    })
 }
 pub fn sar(
     high: &Column, low: &Column, acceleration: f64, maximum: f64,
@@ -604,7 +587,6 @@ pub fn vortex(
         [high, low, close], n,
         [high_support.as_slice(), low_support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
-            workspace.check(close.len(), raw_lines(close.len(), 8).peak_bytes)?;
             raw::vortex_with_workspace([high, low, close], n, plus, false, &workspace)
         },
     )
@@ -641,7 +623,6 @@ pub fn wvad(
     validate_period(n)?;
     evaluate([open, high, low, close, volume], warmup(n), origin, options, budget,
         |[open, high, low, close, volume], workspace| {
-            workspace.check(close.len(), raw_lines(close.len(), 3).peak_bytes)?;
             raw::wvad_pass(open, high, low, close, volume, n, &workspace)
         })
 }
@@ -650,5 +631,6 @@ fn volatility(
     inputs: [&Column; 3], codec: raw::VolatilityCodec, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     use crate::resume::{IndicatorCodec, IndicatorKernel};
+    codec.parameters()?;
     IndicatorCodec::new(IndicatorKernel::Volatility(codec), options)?.column(&inputs, 0, budget)
 }

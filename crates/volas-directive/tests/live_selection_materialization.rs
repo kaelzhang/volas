@@ -239,5 +239,5 @@ fn a_failed_final_list_slice_does_not_install_the_new_cache() {
     assert_eq!(projected.height(), 2);
     assert_eq!(projected.column(&names[0]).unwrap().as_bool().unwrap(), &[false, true]);
     assert!(projected.column("tag").unwrap().equals(&Column::str(labels[2..].to_vec())));
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
 }

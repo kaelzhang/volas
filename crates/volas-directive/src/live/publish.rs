@@ -87,27 +87,6 @@ impl LiveFrame {
         }
         let (candidate, ()) = self.stage_mutation_in(budget, |candidate, budget| {
             let mut scope = budget.scope();
-            let rows = match &publication {
-                CachePublication::Rows { from, tail, .. } | CachePublication::RebindWindow { from, tail, .. } => Some((*from, *tail)),
-                _ => None,
-            };
-            if let Some((from, tail)) = rows.filter(|(from, tail)| {
-                !tail.is_empty() && tail.dtype() != DType::Utf8
-                    && from.checked_add(tail.len()).is_some_and(|end| end <= candidate.height())
-            }) {
-                let pos = candidate.frame.column_pos(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?;
-                let output = &candidate.frame.columns()[pos];
-                if output.dtype() == tail.dtype() {
-                    let growth = output.scatter_growth_bytes(from, tail.has_missing())?;
-                    let workspace = scope.workspace("cache tail copy");
-                    scope.charge_persistent(tail.len(), growth, "cache tail copy")?;
-                    if growth > 0 && output.dtype() != DType::Datetime {
-                        candidate.frame.prepare_column_scatter(
-                            pos, from, tail.has_missing(), 0, &workspace, "cache tail copy",
-                        )?;
-                    }
-                }
-            }
             candidate.publish_candidate_in(name, publication, &mut scope)
         })?;
         self.commit_staged_candidate(candidate, None, budget)
@@ -360,20 +339,18 @@ impl LiveFrame {
             .computed
             .get_mut(name)
             .expect("validated cached column");
-        let was_raw = meta.has_raw_checkpoint();
         meta.binding_key = binding_key;
         meta.since = since;
-        meta.checkpoint = None;
-        meta.checkpoint_lead_rows = 0;
+        Self::publish_active_checkpoint(&mut self.raw_checkpoints, meta, |meta| {
+            meta.land_active_checkpoint(Err(None), 0);
+        });
         meta.pending = None;
-        meta.lost = None;
         meta.first_present = None;
         meta.anchors = history;
         meta.forked_anchors = false;
         meta.attach_endpoints(states, bindings);
         meta.valid_rows = height;
         meta.note_written(&self.frame.columns()[pos], origin, 0, height);
-        self.adjust_raw_checkpoints(was_raw, false);
         self.note_append();
         Ok(())
     }
@@ -429,15 +406,13 @@ impl LiveFrame {
             .computed
             .get_mut(name)
             .expect("validated cached column");
-        let was_raw = meta.has_raw_checkpoint();
         let first_present = meta.first_present_before(origin + from);
-        meta.restart_history(since);
+        Self::publish_active_checkpoint(&mut self.raw_checkpoints, meta, |meta| meta.restart_history(since));
         meta.binding_key = Arc::clone(key);
         meta.restore_first_present(first_present);
         meta.attach_endpoints(states, bindings);
         meta.valid_rows = height;
         meta.note_written(&self.frame.columns()[pos], origin, from, height);
-        self.adjust_raw_checkpoints(was_raw, false);
         self.note_append();
         Ok(())
     }
@@ -543,19 +518,16 @@ impl LiveFrame {
             .computed
             .get_mut(name)
             .expect("validated cached column");
-        let was_raw = meta.has_raw_checkpoint();
         meta.binding_key = key;
-        meta.checkpoint = Some(checkpoint);
-        meta.checkpoint_lead_rows = 0;
-        meta.lost = None;
+        Self::publish_active_checkpoint(&mut self.raw_checkpoints, meta, |meta| {
+            meta.land_active_checkpoint(Ok(checkpoint), 0);
+        });
         meta.pending = pending;
         meta.anchors = history;
         meta.forked_anchors = false;
         meta.attach_endpoints(states, bindings);
         meta.valid_rows = height;
         meta.note_written(&self.frame.columns()[pos], origin, 0, height);
-        let has_raw = meta.has_raw_checkpoint();
-        self.adjust_raw_checkpoints(was_raw, has_raw);
         budget.commit();
         Ok(())
     }
@@ -805,7 +777,7 @@ impl LiveFrame {
         } else {
             meta.valid_rows.max(end)
         };
-        let growth = if matches!(&states, CacheStates::Replay { .. })
+        let growth = if !matches!(&states, CacheStates::Unchanged)
             && self.frame.columns()[pos].dtype() == tail.dtype()
             && tail.dtype() != DType::Utf8
         {
@@ -835,10 +807,8 @@ impl LiveFrame {
                 other => other,
             })?;
         let meta = self.computed.get_mut(name).expect("tracked above");
-        let mut cleared_raw_checkpoint = false;
         if restarts && meta.since != origin {
-            cleared_raw_checkpoint = meta.has_raw_checkpoint();
-            meta.restart_history(origin);
+            Self::publish_active_checkpoint(&mut self.raw_checkpoints, meta, |meta| meta.restart_history(origin));
             meta.note_written(&self.frame.columns()[pos], origin, 0, valid);
         } else {
             meta.note_written(&self.frame.columns()[pos], origin, from, end);
@@ -859,9 +829,6 @@ impl LiveFrame {
         }
         if let Some(point) = pending {
             meta.pending = point;
-        }
-        if cleared_raw_checkpoint {
-            self.adjust_raw_checkpoints(true, false);
         }
         self.note_append();
         Ok(())
@@ -890,23 +857,27 @@ impl LiveFrame {
     > {
         let resident = meta.state_bytes();
         let end = self.origin + valid;
+        let own_proofs = |bindings: [Option<CheckpointBinding>; 2], budget: &MemoryBudget| {
+            if bindings.iter().all(Option::is_none) {
+                return Ok(None);
+            }
+            let publication = budget.workspace("computed endpoint proofs")
+                .sub_budget(1, tail.allocated_bytes().saturating_add(growth))?;
+            super::state_binding::own_state_proofs_in(bindings, &publication)
+        };
         Ok(Some(match states {
             CacheStates::Unchanged => return Ok(None),
             CacheStates::Endpoints(states) => {
                 Self::check_endpoint_slots(&states, valid)?;
-                let bindings = super::state_binding::own_state_proofs_in(
-                    self.endpoint_bindings(&meta.binding_key, meta.options, since, end, &states)?,
-                    budget,
-                )?;
+                let bindings = self.endpoint_bindings(&meta.binding_key, meta.options, since, end, &states)?;
+                let bindings = own_proofs(bindings, budget)?;
                 (states, None, bindings)
             }
             CacheStates::Words(words) => {
                 Self::check_endpoint_slots(&words, valid)?;
                 let states = StateBuffer::word_pair_in_budget(words, resident, budget)?;
-                let bindings = super::state_binding::own_state_proofs_in(
-                    self.endpoint_bindings(&meta.binding_key, meta.options, since, end, &states)?,
-                    budget,
-                )?;
+                let bindings = self.endpoint_bindings(&meta.binding_key, meta.options, since, end, &states)?;
+                let bindings = own_proofs(bindings, budget)?;
                 (states, None, bindings)
             }
             CacheStates::Replay {
@@ -919,10 +890,8 @@ impl LiveFrame {
                 } else {
                     0
                 };
-                let bindings = super::state_binding::own_state_proofs_in(
-                    self.endpoint_bindings(&meta.binding_key, meta.options, since, end, &states)?,
-                    budget,
-                )?;
+                let bindings = self.endpoint_bindings(&meta.binding_key, meta.options, since, end, &states)?;
+                let bindings = own_proofs(bindings, budget)?;
                 let (states, staged_pending) = super::history::stage_replay(
                     states,
                     pending,

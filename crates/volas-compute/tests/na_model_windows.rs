@@ -463,7 +463,7 @@ fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
     let mut layouts = [RingLayout::default()];
     codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     let required = RingBuffer::required_bytes(&layouts).unwrap();
-    let mut state_ws = StateWorkspace::admit_host("test endpoints", 0, required * 2).unwrap();
+    let mut state_ws = StateWorkspace::admit("test endpoints", 0, required * 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut reservation = state_ws.claim(1, required).unwrap();
     let mut seeds = [RingSeed::default()];
     codec.seed_ring(&full.after, &mut seeds).unwrap();

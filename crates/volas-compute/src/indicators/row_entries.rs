@@ -1,6 +1,6 @@
 use super::*;
 use crate::column_kernel::{admit, output, run};
-use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, classify_row, validate_inputs, validate_row_at};
+use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, classify_row, validate_inputs_at, validate_nan_row_at};
 use volas_core::NanPolicy;
 use crate::Clock;
 
@@ -15,9 +15,9 @@ fn validate_lagged_pairs<const N: usize>(
         if previous == KernelRow::Gap || (current_blocks_gap && current == KernelRow::Gap) {
             return Ok(());
         }
-        validate_row_at(&inputs, prior, origin + prior, options.nan_policy)?;
+        validate_nan_row_at(&inputs, prior, origin + prior, options.nan_policy)?;
         if reads_current {
-            validate_row_at(&inputs, row, origin + row, options.nan_policy)?;
+            validate_nan_row_at(&inputs, row, origin + row, options.nan_policy)?;
         }
         Ok(())
     };
@@ -35,7 +35,7 @@ pub(crate) fn lagged<const N: usize>(
     evaluate: impl Fn([f64; N], [f64; N]) -> f64,
 ) -> Result<Column> {
     let len = inputs[0].len();
-    validate_inputs(&inputs, &(0..0), KernelClock::Pointwise, NanPolicy::Propagate)?;
+    validate_inputs_at(&inputs, &(0..0), origin, KernelClock::Pointwise, NanPolicy::Propagate)?;
     if origin.checked_add(len).is_none() {
         return Err(VolasError::Value("indicator range overflows".into()));
     }
@@ -43,8 +43,7 @@ pub(crate) fn lagged<const N: usize>(
     // Intermediate rows can advance the clock. Only the active endpoints are
     // operands of the expression.
     let current_blocks_gap = reads_current || options.window_clock == Clock::Observations;
-    let integers = inputs.iter().any(|input| input.dtype() == volas_core::DType::I64);
-    if options.nan_policy == NanPolicy::Raise || integers {
+    if options.nan_policy == NanPolicy::Raise {
         validate_lagged_pairs(inputs, lag, reads_current, current_blocks_gap, origin, options, classify)?;
     }
     let eval_pair = |row: usize, current_class: KernelRow, prior: usize, prior_class: KernelRow| {

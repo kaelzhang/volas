@@ -105,9 +105,11 @@ fn reductions_distinguish_empty_identity_nan_and_exact_integer_results() {
     assert!(matches!(nans.reduce(Reduction::Sum, None, raise, &mut budget), Err(VolasError::Value(_))));
     let mut fold = NumericFold::new(DType::F64, Reduction::Sum, raise, &mut budget).unwrap();
     fold.push(Scalar::F64(3.0), &mut budget).unwrap();
-    assert!(fold.push(Scalar::F64(f64::NAN), &mut budget).is_err());
     assert_eq!(fold.count(), 1);
     assert_eq!(fold.finish_in_budget(&budget).unwrap(), Scalar::F64(3.0));
+    fold.push(Scalar::F64(f64::NAN), &mut budget).unwrap();
+    assert_eq!(fold.count(), 2);
+    assert!(matches!(fold.finish_in_budget(&budget), Err(VolasError::Value(_))));
 }
 
 #[test]

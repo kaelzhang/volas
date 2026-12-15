@@ -380,13 +380,13 @@ fn an_arrow_input_prices_its_import_and_its_text_cast_before_reading() {
     let retained = 8 * 3 + 8;
     let peak = 16 * 3 + retained;
     for copy in [false, true] {
-        let options = BudgetImportOptions { copy, nan_to_na: false };
+        let options = BudgetImportOptions { copy, nan_to_na: volas_core::FloatNaNMode::Preserve };
         assert_eq!(
             crate::column_import_budget(std::slice::from_ref(&decimal), options).unwrap(),
             (u128::from(peak), u128::from(retained)),
         );
     }
-    assert_eq!(decimal.dtype(), volas_core::DType::F64);
+    assert_eq!(decimal.schema().dtype(), volas_core::DType::F64);
     let cells = [Cell::Missing, Cell::F64(-0.25), Cell::F64(0.07)];
     assert_eq!(decimal.text_cast_price(volas_core::FloatNaNMode::Preserve).unwrap(), Some(text_cast_price(cells)));
     let column = decimal.into_column(ImportOptions { max_bytes: Some(peak), ..ImportOptions::default() }).unwrap();
@@ -420,12 +420,9 @@ fn an_arrow_input_prices_its_import_and_its_text_cast_before_reading() {
     assert!(over.to_string().contains("exceeds i64::MAX"), "{over}");
 }
 
-/// Every admitted Arrow format — flat or dictionary-encoded — must produce the
-/// exact same volas `DType` from `format_spec`, `schema_dtype`, `ArrowInput::dtype`,
-/// and the materialized `Column::dtype`, and dictionary-key eligibility must come
-/// from `FormatSpec::dictionary_key`.
+/// Schema-only and array capsules use the same validated Arrow leaf mapping.
 #[test]
-fn schema_dtype_matches_arrow_input_and_imported_column_for_every_admitted_format() {
+fn schema_classification_matches_materialized_dtype_for_every_admitted_format() {
     use arrow_schema::TimeUnit;
 
     let admitted = [
@@ -461,7 +458,7 @@ fn schema_dtype_matches_arrow_input_and_imported_column_for_every_admitted_forma
         ] {
             let empty = arrow_array::new_empty_array(&wrapped);
             let (mut array, schema) = to_ffi(&empty.to_data()).unwrap();
-            let from_schema = unsafe { crate::schema_dtype(&schema) }.unwrap();
+            let from_schema = unsafe { crate::ColumnSchema::from_c_schema(&schema) }.unwrap().dtype();
             let input = unsafe {
                 ArrowInput::from_c_capsules(
                     (&mut array as *mut FFI_ArrowArray).cast(),
@@ -469,7 +466,7 @@ fn schema_dtype_matches_arrow_input_and_imported_column_for_every_admitted_forma
                 )
             }
             .unwrap();
-            let from_input = input.dtype();
+            let from_input = input.schema().dtype();
             let column = input
                 .into_column(ImportOptions {
                     copy: true,

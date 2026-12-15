@@ -3,10 +3,12 @@
 use crate::live::{Checkpoint, StateBuffer};
 use volas_compute::ring::RingLayout;
 use volas_compute::StateWords;
-use volas_core::{Column, DataFrame, Result};
+use volas_core::{Column, Result};
+#[cfg(test)]
+use volas_core::DataFrame;
 use volas_compute::IndicatorOptions;
 
-use super::plan::{AdmittedDirective, AnchorSchedule, DirectiveExecPlan, ExecMode};
+use super::plan::{AnchorSchedule, DirectiveExecPlan, ExecMode};
 use crate::exec::operands::Operands;
 use crate::operands::Frame;
 use crate::types::{Ast, Continuation};
@@ -70,16 +72,6 @@ fn cache_plan<'a>(
     (plan, marks)
 }
 
-fn scheduled_marks(
-    df: Frame<'_>,
-    node: &Ast,
-    want_anchors: bool,
-    budget: &mut MemoryBudget,
-) -> Result<AdmittedDirective> {
-    let (plan, marks) = cache_plan(df, node, want_anchors, 0);
-    plan.admit(budget, Some(marks))
-}
-
 /// The full computation of `node` over `df` and its carried states: the state as of the
 /// last row and the one before (`None` for a directive with no resume).
 #[cfg(test)]
@@ -97,34 +89,6 @@ pub fn execute_with_states(
     let (state, before) = super::mavp::seal_endpoints(frame, &node, df.height(), state, before)?;
     let (state, before) = freeze_endpoints(frame, state, before)?;
     Ok((column, state, before))
-}
-
-/// Compute and capture checkpoints within the caller's materialization budget.
-pub fn execute_with_states_and_anchors_in(
-    df: &DataFrame,
-    node: &Ast,
-    options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-) -> Result<WithCheckpoints> {
-    let node = crate::bind::bind_for_execution(df, node)?;
-    let mut scope = budget.scope();
-    let ws = scope.workspace("directive states");
-    let frame = Frame::new(df, &ws).with_options(options);
-    crate::exec::validate_clocks(frame, node.node())?;
-    if df.width() == 0 {
-        DirectiveExecPlan::check_unbacked_values(frame, &node)?;
-    }
-    let requested = scheduled_marks(frame, &node, true, &mut scope)?;
-    let frame = frame.with_storage(&requested.storage);
-    let (column, state, before, points) = execute_planned(frame, &node, &requested.marks, true)?;
-    drop(requested.marks);
-    let live = publication_inputs(&column, state.as_ref(), before.as_ref());
-    let (anchors, anchor_bytes) =
-        super::history::publish_checkpoints(frame.with_resident(live), &node, points)?;
-    let frame = frame.with_resident(column.allocated_bytes() + anchor_bytes);
-    let (state, before) = freeze_endpoints(frame, state, before)?;
-    scope.commit();
-    Ok((column, state, before, anchors))
 }
 
 pub(crate) fn execute_for_live_cache_in(
@@ -191,7 +155,7 @@ pub(crate) fn execute_for_live_cache_in(
         frame,
         &node,
         resident,
-        headers,
+        (crate::lookback::history(&node).recursive(), headers),
         &mut workspace,
         |frame, after, before| {
             if let (true, Some(after)) = (inline, after.as_ref()) {
@@ -259,16 +223,15 @@ pub(crate) fn freeze_endpoints(
     Ok((after, before))
 }
 
-fn cache_pass_in_budget<T>(
+pub(crate) fn cache_pass_in_budget<T>(
     frame: Frame<'_>,
     node: &Ast,
     resident: u128,
-    endpoint_headers: u128,
+    (want_anchors, endpoint_headers): (bool, u128),
     budget: &mut MemoryBudget,
     endpoints: impl FnOnce(Frame<'_>, Option<Vec<f64>>, Option<Vec<f64>>) -> Result<[Option<T>; 2]>,
 ) -> Result<WithCheckpoints<T>> {
     frame.check_computed_positions()?;
-    let want_anchors = crate::lookback::history(node).recursive();
     crate::exec::validate_clocks(frame, node.node())?;
     let (plan, marks) = cache_plan(
         frame,

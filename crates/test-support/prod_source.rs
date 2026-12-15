@@ -253,6 +253,20 @@ pub fn prod_source(content: &str) -> String {
     out
 }
 
+/// Reject the capacity-overflow diagnostic being routed through allocation failure.
+pub fn capacity_error_violations(path: &str, production: &str) -> Vec<String> {
+    const CONSTRUCTOR: &str = "VolasError::Memory";
+    production.match_indices(CONSTRUCTOR).filter_map(|(offset, _)| {
+        let argument = production[offset + CONSTRUCTOR.len()..].trim_start().strip_prefix('(')?;
+        let (message, _) = argument.trim_start().strip_prefix('"')?.split_once('"')?;
+        if !message.to_ascii_lowercase().contains("overflow") {
+            return None;
+        }
+        let line = production[..offset].bytes().filter(|&byte| byte == b'\n').count() + 1;
+        Some(format!("{path}:{line}: capacity overflow must use capacity_overflow"))
+    }).collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Token<'a> {
     Ident(&'a str),
@@ -370,7 +384,7 @@ pub fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-pub fn is_test_file(path: &Path) -> bool {
+fn is_test_file(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let in_test_dir = path.components().any(|c| {
         c.as_os_str().to_str().is_some_and(|s| {
@@ -380,11 +394,12 @@ pub fn is_test_file(path: &Path) -> bool {
     name == "tests.rs" || name.ends_with("_tests.rs") || name.starts_with("tests_") || in_test_dir
 }
 
-/// All Rust production modules below a crate's source root.
+/// Sorted Rust production modules below `src`, including module files beside
+/// their subdirectories. Test paths are classified relative to `src`.
 pub fn production_rs_files(src: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     collect_rs_files(src, &mut files);
-    files.retain(|path| !is_test_file(path));
+    files.retain(|path| !is_test_file(path.strip_prefix(src).expect("source-relative path")));
     files.sort();
     files
 }
@@ -751,7 +766,37 @@ pub fn check_materialization_admission_signatures(rel: &str, source: &str) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use super::check_forged_with_cap;
+    use super::{check_forged_with_cap, collect_rs_files, production_rs_files};
+    use std::path::Path;
+
+    #[test]
+    fn production_walk_keeps_sibling_modules_and_ignores_test_sources() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../volas-numeric/src");
+        let production = production_rs_files(&src);
+        let mut all = Vec::new();
+        collect_rs_files(&src, &mut all);
+
+        for path in ["partials.rs", "partials/budget.rs", "exact.rs", "exact/running.rs"] {
+            assert!(production.contains(&src.join(path)), "missing {path}");
+        }
+        for path in ["exact/tests.rs", "exact/running_tests.rs"] {
+            assert!(all.contains(&src.join(path)), "missing test fixture {path}");
+            assert!(!production.contains(&src.join(path)), "scanned {path}");
+        }
+        assert!(production.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn production_walk_applies_test_directory_names_only_inside_the_source_root() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../volas-core/src/column/tests/../..");
+        let production = production_rs_files(&src);
+        let nested_test = src.join("column/tests/mutations.rs");
+        assert!(nested_test.is_file());
+        assert!(!production.contains(&nested_test));
+        assert!(production.contains(&src.join("column/cast.rs")));
+    }
 
     #[test]
     fn check_forged_with_cap_flags_direct_and_bound_local_headroom() {

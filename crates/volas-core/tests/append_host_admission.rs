@@ -18,7 +18,7 @@ fn shared_wide_frame(nrows: usize, ncols: usize) -> DataFrame {
 }
 
 #[test]
-fn single_column_padding_admits_host_memory_in_append_and_admit_data_rows() {
+fn single_column_padding_checks_host_memory_in_both_append_routes() {
     let huge_rows = usize::try_from(host_memory() / 8)
         .unwrap_or(MAX_ROWS - 2)
         .saturating_add(2)
@@ -27,7 +27,7 @@ fn single_column_padding_admits_host_memory_in_append_and_admit_data_rows() {
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], None).unwrap();
     let before = target.clone();
 
-    let err = target.admit_data_rows(&empty_cols).unwrap_err();
+    let err = target.admit_data_rows_in_budget(&empty_cols, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
     assert!(Arc::ptr_eq(target.index(), before.index()));
@@ -121,13 +121,15 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
 }
 
 #[test]
-fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
-    // Empty scatter positions leave the column unchanged.
+fn empty_scatter_leaves_cells_unchanged() {
     let mut col = Column::i64(vec![1, 2, 3]);
     col.scatter(&[], &Column::i64(vec![9])).unwrap();
     assert_eq!(col.as_i64().unwrap(), &[1, 2, 3]);
 
-    // Dense string cell write introducing NA and duplicate fixed-width column writes in one batch.
+}
+
+#[test]
+fn a_batch_can_write_missing_text_and_repeat_a_fixed_width_column() {
     let mut df = DataFrame::new(
         vec!["i".into(), "s".into()],
         vec![Column::i64(vec![10, 20, 30]), Column::str(vec!["a".into(), "b".into(), "c".into()])],
@@ -145,13 +147,18 @@ fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
     assert_eq!(df.column("i").unwrap().as_i64().unwrap()[2], 99);
     assert!(!df.column("s").unwrap().is_valid(1));
 
-    // (Note: `FoldLayout` / `check_forming_fold` moved to `volas-time`.)
+}
 
-    // Empty Range, empty Int64, Range append_new, and empty Datetime / Str index extensions.
+#[test]
+fn appending_empty_positional_rows_leaves_the_height_unchanged() {
     let mut range_df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], None).unwrap();
     let empty_range = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], None).unwrap();
     range_df.append(&empty_range).unwrap();
     assert_eq!(range_df.height(), 1);
+}
+
+#[test]
+fn append_new_extends_a_negative_start_positional_index() {
     let mut neg_range = DataFrame::new(
         vec!["x".into()],
         vec![Column::f64(vec![1.0])],
@@ -163,6 +170,10 @@ fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
     neg_range.append_new_with_budget(&more_range, &mut budget).unwrap();
     assert_eq!(neg_range.height(), 2);
 
+}
+
+#[test]
+fn appending_empty_explicit_integer_rows_leaves_the_height_unchanged() {
     let mut int_df = DataFrame::new(
         vec!["x".into()],
         vec![Column::f64(vec![1.0])],
@@ -178,6 +189,10 @@ fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
     int_df.append(&empty_int).unwrap();
     assert_eq!(int_df.height(), 1);
 
+}
+
+#[test]
+fn extending_datetime_and_text_indexes_with_no_labels_preserves_their_length() {
     let mut dt = Index::new(None, IndexKind::Datetime(vec![1].into(), volas_core::Tz::Utc)).unwrap();
     let empty_dt = Index::new(None, IndexKind::Datetime(vec![].into(), volas_core::Tz::Utc)).unwrap();
     dt.extend(&empty_dt).unwrap();

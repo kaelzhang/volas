@@ -440,6 +440,27 @@ impl<T: Element + Clone> Buffer<T> {
             None => self.as_slice().to_vec(),
         }
     }
+
+    /// Move a sole buffer into its Vec, or admit and copy a shared buffer.
+    #[doc(hidden)]
+    pub fn into_vec_in_budget(
+        mut self,
+        budget: &crate::MemoryBudget,
+        role: &'static str,
+    ) -> crate::Result<Vec<T>> {
+        if let Some(values) = self.with_sole_vec(std::mem::take) {
+            return Ok(values);
+        }
+        let len = self.len();
+        let bytes = std::alloc::Layout::array::<T>(len)
+            .map_err(|_| crate::materialization::capacity_overflow(role))?
+            .size() as u128;
+        budget.check_transient(len, bytes, role)?;
+        let mut result = Vec::new();
+        crate::reserve_row_storage(len, role, |n| result.try_reserve_exact(n))?;
+        result.extend_from_slice(self.as_slice());
+        Ok(result)
+    }
 }
 
 /// A float element: one that can be NaN.

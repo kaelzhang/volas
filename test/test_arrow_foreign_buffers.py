@@ -200,13 +200,15 @@ def test_a_null_array_too_long_to_hold_is_refused(copy, length):
 
 @pytest.mark.parametrize("copy", [False, True])
 def test_a_stream_of_null_columns_too_long_to_hold_is_refused(copy):
+    from test.test_arrow_import_budget import _stream_directory_bytes
+
     # as many rows as a frame holds (2**60 - 1): more missing values than memory holds
     def huge(struct):
         struct.length = (1 << 60) - 1
         child = ctypes.cast(struct.children, ctypes.POINTER(ctypes.POINTER(_CArray)))[0].contents
         child.length = child.null_count = (1 << 60) - 1
     batch = pa.record_batch({"n": pa.array([None], type=pa.null())})
-    size = 8 * ((1 << 60) - 1) + (1 << 57)
+    size = 8 * ((1 << 60) - 1) + (1 << 57) + _stream_directory_bytes(1)
     with pytest.raises(ValueError, match=f"would materialize {size} bytes"):
         volas.DataFrame.from_arrow(_OneBatchStream(batch, huge), copy=copy)
 

@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 
 use volas_compute::ring::{RingLayout, RingSeed, RingStep};
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{DType, MemoryBudget, Result, Scalar, VolasError};
+use volas_core::{DType, DataFrame, MemoryBudget, Result, Scalar, VolasError};
 
 use crate::exec_resume::state::inline::InlineRecurrence;
 
@@ -287,11 +287,13 @@ impl LiveFrame {
     /// let options = volas_compute::IndicatorOptions::default();
     /// let binding_key = Arc::from("sum:x");
     /// let source_binding = Some(df.checkpoint_binding(Arc::clone(&binding_key), options, 0, 2)?);
+    /// let mut budget = MemoryBudget::host_default();
+    /// let state = volas_directive::live::StateBuffer::try_from_in(&[3.0], &mut budget)?;
     /// df.publish_computed_in("sum", CachePublication::Install {
     ///     values: Column::f64(vec![1.0, 3.0]), directive: (*ast).clone(), reach,
-    ///     states: [Some(vec![3.0].try_into()?), None], anchors: Vec::new(),
+    ///     states: [Some(state), None], anchors: Vec::new(),
     ///     options, binding_key, source_binding,
-    /// }, &mut MemoryBudget::host_default())?;
+    /// }, &mut budget)?;
     /// let _ = df.frame();
     /// # Ok(()) }
     /// ```
@@ -468,7 +470,8 @@ impl LiveFrame {
             let data_before = self.frame.columns()[pos].allocated_bytes();
             self.publish_next(name, (pos, row), value, session, candidate, bindings);
             if self.frame.columns()[pos].allocated_bytes() < data_before {
-                self.refund_released_state(budget);
+                let released = data_before - self.frame.columns()[pos].allocated_bytes();
+                self.reservation.shrink_to(self.reservation.covered_bytes(budget).saturating_sub(released));
             }
             return Ok(Some(value));
         }
@@ -486,9 +489,16 @@ impl LiveFrame {
             0
         };
         let prepared = (|| -> Result<_> {
-            let resident = self.retained_bytes();
+            let storage_bytes = |frame: &DataFrame, budget: &mut MemoryBudget| {
+                DataFrame::allocated_storage_bytes_in_budget(
+                    frame.columns().iter().chain(self.lead.iter().flat_map(super::lead::Lead::columns)),
+                    Some(frame.index()),
+                    budget,
+                )
+            };
+            let held = storage_bytes(&self.frame, budget)?;
             if self.frame.columns()[pos].scatter_growth_bytes(row, missing)? == 0 {
-                return Ok((None, None, resident));
+                return Ok((None, None, held, held));
             }
             let copied = match &candidate {
                 Candidate::Exclusive(_) => 0,
@@ -500,18 +510,17 @@ impl LiveFrame {
             if let Some((validity, bytes)) = self.frame.stage_scalar_validity(
                 pos, row, missing, live, &session.workspace,
             )? {
-                return Ok((None, Some(validity), resident.saturating_add(bytes)));
+                let retained = self.frame.storage_with_validity_in_budget(
+                    pos, &validity, self.lead.iter().flat_map(super::lead::Lead::columns), budget,
+                )?;
+                return Ok((None, Some(validity), held.saturating_add(bytes), retained));
             }
             let mut data = self.frame.try_clone()?;
             data.prepare_column_scatter(pos, row, missing, live, &session.workspace, role)?;
-            // Both endpoints are still in the loan. Measure the replacement
-            // with the source directory, anchors and other columns.
-            std::mem::swap(&mut self.frame, &mut data);
-            let resident = self.retained_bytes();
-            std::mem::swap(&mut self.frame, &mut data);
-            Ok((Some(data), None, resident))
+            let storage = storage_bytes(&data, budget)?;
+            Ok((Some(data), None, storage, storage))
         })();
-        let (data, validity, resident) = match prepared {
+        let (data, validity, peak_storage, storage) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 drop(candidate);
@@ -519,11 +528,13 @@ impl LiveFrame {
                 return Err(error);
             }
         };
-        let peak = resident.saturating_add(proof_delta).saturating_add(next_bytes.saturating_sub(credited));
-        let final_bytes = peak.saturating_sub(self.budget_owned_state_bytes(budget));
+        let resident = Self::retained_from_storage(storage, self.lead.as_ref(), &self.source, &self.computed);
+        let additional = proof_delta.saturating_add(next_bytes.saturating_sub(credited));
+        let peak = resident.saturating_add(additional).saturating_add(peak_storage.saturating_sub(storage));
+        let settled = resident.saturating_add(additional).saturating_sub(self.budget_owned_state_bytes(budget));
         let mut prepared = Some((data, validity, session, candidate, bindings));
         let result = self.with_staged_reservation(
-            budget, (1, peak, final_bytes), role, |_, _| Ok(()),
+            budget, (1, peak, settled), role, |_, _| Ok(()),
             |frame, ()| {
                 let (data, validity, session, candidate, bindings) = prepared.take().expect("prepared cache row");
                 if let Some(data) = data {
@@ -532,23 +543,18 @@ impl LiveFrame {
                 if let Some(validity) = validity {
                     frame.frame.publish_scalar_validity(pos, validity);
                 }
+                let before = frame.frame.columns()[pos].allocated_bytes();
                 frame.publish_next(name, (pos, row), value, session, candidate, bindings);
+                let released = before.saturating_sub(frame.frame.columns()[pos].allocated_bytes());
+                frame.reservation.shrink_to(settled.saturating_sub(released));
                 Some(value)
             },
         );
         if let Some((_, _, session, candidate, _)) = prepared {
             drop(candidate);
             self.hand_back(name, session);
-        } else {
-            self.refund_released_state(budget);
         }
         result
-    }
-
-    pub(super) fn refund_released_state(&mut self, budget: &MemoryBudget) {
-        let owed = self.retained_bytes().saturating_sub(self.budget_owned_state_bytes(budget));
-        debug_assert!(owed <= self.reservation.bytes());
-        self.reservation.shrink_to(owed);
     }
 
     fn publish_next(

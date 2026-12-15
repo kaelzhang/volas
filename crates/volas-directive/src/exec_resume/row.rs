@@ -36,7 +36,7 @@ pub(super) fn evaluate(
             let slot = continued!(cmd.args.slot);
             let value = continued!(slots(slot, row));
             if cmd.name == "increase" {
-                Value::Bool(value.map(|v| v != 0.0))
+                Value::Bool(value.map(volas_compute::resume::decode_bool_word))
             } else {
                 value.map_or(Value::NA, Value::Float)
             }

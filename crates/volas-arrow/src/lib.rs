@@ -59,9 +59,9 @@ pub use import::{column_from_inputs_in_budget, column_import_budget, BudgetImpor
 #[cfg(test)]
 pub(crate) use import::{column_from_arrow, column_from_arrow_with};
 pub use request::{check_column_request, check_frame_request};
-pub use schema::{schema_dtype, ColumnSchema};
+pub use schema::ColumnSchema;
 pub use stream::{
-    column_from_c_stream, column_from_c_stream_in_budget, frame_from_c_stream, frame_to_c_stream, frame_to_c_stream_in_budget,
+    column_from_c_stream, column_from_c_stream_in_budget, frame_from_c_stream, frame_to_c_stream_in_budget,
     take_c_stream,
 };
 #[cfg(test)]
@@ -450,7 +450,7 @@ mod tests {
             Column::i64_with(vec![1, 2, 3], na_at(3, &[1])).unwrap(),
             Column::str_with(vec!["x".into(), "y".into(), "z".into()], Validity::dense()).unwrap(),
         ];
-        let mut stream = frame_to_c_stream(&names, &cols, 3).unwrap();
+        let mut stream = frame_to_c_stream_in_budget(&names, &cols, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
         // SAFETY: `stream` is a fresh, valid C-Stream; the import moves it out.
         let (got_names, got_cols, got_height) = unsafe {
             frame_from_c_stream_with(
@@ -467,9 +467,9 @@ mod tests {
     #[test]
     fn c_stream_export_rejects_names_it_cannot_carry() {
         let cols = vec![Column::f64(vec![1.0])];
-        let err = frame_to_c_stream(&["a\0b".to_string()], &cols, 1).err().unwrap();
+        let err = frame_to_c_stream_in_budget(&["a\0b".to_string()], &cols, 1, &mut volas_core::MemoryBudget::host_default()).err().unwrap();
         assert!(err.to_string().contains("NUL"), "{err}");
-        let err = frame_to_c_stream(&[], &cols, 1).err().unwrap();
+        let err = frame_to_c_stream_in_budget(&[], &cols, 1, &mut volas_core::MemoryBudget::host_default()).err().unwrap();
         assert!(err.to_string().contains("0 names for 1 columns"), "{err}");
     }
 

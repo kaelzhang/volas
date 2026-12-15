@@ -147,7 +147,7 @@ pub(super) fn capture(
     workspace: &AdmittedWorkspace,
     packed: Option<&Ast>,
 ) -> Result<volas_compute::resume::KernelPass> {
-    workspace.check(rows.len(), codec.planning_scratch_bytes(rows.len(), rows.len())?)?;
+    workspace.check(rows.len(), codec.mavp_quote_scratch_bytes(rows.len())?)?;
     let quote = codec.quote_mavp(source, rows.clone(), marks, workspace)?;
     if let Some(node) = packed {
         require_packed_prices(node, quote.after_retained_prices)?;
@@ -162,8 +162,11 @@ pub(super) fn packed_price_limit(node: &Ast) -> usize {
 }
 
 fn require_packed_prices(node: &Ast, prices: usize) -> Result<()> {
-    if prices > packed_price_limit(node) {
-        return Err(super::window_context::missing_observation_history(&crate::stringify(node)));
+    let limit = packed_price_limit(node);
+    if prices > limit {
+        return Err(super::window_context::dormant_mavp_history_error(
+            &crate::stringify(node), &format!("the covered MAVP stage needs {prices} retained prices and the replay reach allows {limit}"),
+        ));
     }
     Ok(())
 }
@@ -487,9 +490,9 @@ mod tests {
         let cmd = super::super::bound(command);
         let (codec, _) = super::super::recurrence::typed_codec(&cmd, options).unwrap().unwrap();
         let prefix = data.slice_data(0, 1).unwrap();
-        let (_, before, _, _) = crate::exec::execute_with_states_and_anchors_in(&prefix, &ast, options, &mut budget).unwrap();
+        let (_, before, _, _) = crate::owner_cases::PeriodicCapture::new(&prefix, &ast, options).run(&mut budget).unwrap();
         let before = before.unwrap();
-        let (_, expected, _, _) = crate::exec::execute_with_states_and_anchors_in(&data, &ast, options, &mut budget).unwrap();
+        let (_, expected, _, _) = crate::owner_cases::PeriodicCapture::new(&data, &ast, options).run(&mut budget).unwrap();
         let expected = expected.unwrap();
         let workspace = budget.workspace("MAVP warm-up");
         let frame = Frame::new(&data, &workspace).with_options(options);
@@ -550,7 +553,7 @@ mod tests {
         let after = after.unwrap();
         let before = before.unwrap();
         let math_words = |state: &[f64]| super::super::state::typed_words(state).unwrap().len();
-        assert_eq!((math_words(&after), math_words(&before)), (69, 69));
+        assert_eq!((math_words(&after), math_words(&before)), (71, 71));
         let (mark, words) = points.iter().next().unwrap();
         assert_eq!(mark, 3100);
         assert_eq!(

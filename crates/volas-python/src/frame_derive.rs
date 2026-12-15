@@ -34,7 +34,16 @@ impl RowSel {
         }
     }
 
-    fn selection(&self) -> RowSelection<'_> {
+    pub(crate) fn checked_positions(self, budget: &MemoryBudget) -> PyResult<Vec<usize>> {
+        if let Self::Stride(stride) = &self {
+            let (_, count, _) = stride.parts();
+            budget.check_transient(count, count as u128 * size_of::<usize>() as u128, "selected row positions")
+                .map_err(pyerr)?;
+        }
+        self.positions()
+    }
+
+    pub(crate) fn selection(&self) -> RowSelection<'_> {
         match self {
             RowSel::Stride(stride) => RowSelection::Stride(*stride),
             RowSel::Positions(p) => RowSelection::Positions(p),
@@ -160,11 +169,7 @@ impl PyDataFrame {
         let range = selection.contiguous_range();
         let mut scope = budget.scope();
         if let RowSel::Positions(positions) = sel {
-            scope.charge_persistent(
-                positions.len(),
-                positions.capacity() as u128 * size_of::<usize>() as u128,
-                "selected row positions",
-            ).map_err(pyerr)?;
+            crate::frame_index::fund_positions(positions, "selected row positions", &mut scope)?;
         }
         scope.mark_transient();
         let (inner, mode) = match (range, selection) {
@@ -172,14 +177,15 @@ impl PyDataFrame {
             (None, RowSelection::Stride(stride)) => {
                 let (first, len, step) = stride.parts();
                 let physical = RowStride::new(view.range().0 + first, len, step);
-                let df = scope.transient(|budget| view.physical().take_data_stride_in_budget(physical, budget))
-                    .map_err(pyerr)?;
-                (LiveFrame::from_projected_in(df, None, &mut scope).map_err(pyerr)?, Derivation::NewSeries)
+                let inner = gather_live_in(&mut scope, |budget| {
+                    view.physical().take_data_stride_in_budget(physical, budget)
+                })?;
+                (inner, Derivation::NewSeries)
             }
             (None, RowSelection::Positions(positions)) => {
                 let start = view.range().0;
-                let df = if start == 0 {
-                    scope.transient(|budget| view.physical().take_data_in_budget(positions, budget))
+                let inner = if start == 0 {
+                    gather_live_in(&mut scope, |budget| view.physical().take_data_in_budget(positions, budget))?
                 } else {
                     scope.charge_persistent(
                         positions.len(), positions.len() as u128 * size_of::<usize>() as u128,
@@ -189,9 +195,9 @@ impl PyDataFrame {
                     let mut physical = volas_core::reserve_rows(positions.len(), "derived row positions")
                         .map_err(pyerr)?;
                     physical.extend(positions.iter().map(|&i| start + i));
-                    scope.transient(|budget| view.physical().take_data_in_budget(&physical, budget))
-                }.map_err(pyerr)?;
-                (LiveFrame::from_projected_in(df, None, &mut scope).map_err(pyerr)?, Derivation::NewSeries)
+                    gather_live_in(&mut scope, |budget| view.physical().take_data_in_budget(&physical, budget))?
+                };
+                (inner, Derivation::NewSeries)
             }
         };
         let ends_forming = range.is_some_and(|(a, b)| b > a && b == view.rows());
@@ -200,6 +206,19 @@ impl PyDataFrame {
         scope.commit();
         Ok(result)
     }
+}
+
+/// Transfer the Core gather's settled census to the Python result on the same ledger.
+fn gather_live_in(
+    budget: &mut MemoryBudget,
+    gather: impl FnOnce(&mut MemoryBudget) -> volas_core::Result<DataFrame>,
+) -> PyResult<LiveFrame> {
+    budget.transient(|scope| {
+        let frame = gather(scope).map_err(pyerr)?;
+        let bytes = scope.added_bytes();
+        let credit = MemoryReservation::hold_plan_bytes(scope, bytes, "gathered frame bytes").map_err(pyerr)?;
+        LiveFrame::from_projected_in(frame, Some(credit), scope).map_err(pyerr)
+    })
 }
 
 /// The error of a 2-D selection of rows that are not contiguous naming cached column

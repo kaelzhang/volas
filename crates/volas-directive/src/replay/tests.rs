@@ -27,7 +27,7 @@ mod cache_policy_tests {
             let node = crate::parse(text).unwrap();
             let (_, cached_state, cached_before, cached_anchors) = crate::session_fixtures::execute_for_cache(source.frame(), &node, Default::default()).unwrap();
             assert!(cached_anchors.is_empty(), "finite cache: {text}");
-            let (_, state, before, anchors) = crate::exec::execute_with_states_and_anchors_in(source.frame(), &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+            let (_, state, before, anchors) = crate::owner_cases::PeriodicCapture::new(source.frame(), &node, Default::default()).run(&mut volas_core::MemoryBudget::host_default()).unwrap();
             assert_eq!(anchors.len(), 3, "explicit anchor request: {text}");
             assert_eq!(cached_state.as_deref().map(bits), state.as_deref().map(bits));
             assert_eq!(cached_before.as_deref().map(bits), before.as_deref().map(bits));
@@ -118,7 +118,7 @@ mod cache_policy_tests {
         let text = "mavp:2,16,1@close,p";
         let node = crate::parse(text).unwrap();
         let mut source = closes(1600, 17);
-        source.set_data_column_in("p", Column::f64(vec![3.0; 1600]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
+        source.assign_column_with_tf("p", Column::f64(vec![3.0; 1600]), None, &mut volas_core::MemoryBudget::host_default()).unwrap();
         crate::frame_runtime::PreparedCache::prepare_in(&source, &node, text, 0, Default::default(), &mut volas_core::MemoryBudget::host_default())
             .unwrap().publish_in(&mut source, &mut volas_core::MemoryBudget::host_default()).unwrap();
 
@@ -184,7 +184,10 @@ mod checkpoint_sharing_tests {
             .unwrap().publish_in(&mut bounded, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let previous = bounded.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().computed.remove(0).state_before_last.unwrap();
         let point = Checkpoint::with_state_in(previous.binding, volas_compute::StateWords::from_vec_in(previous.words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        bounded.set_computed_checkpoint(text, Ok(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
+        {
+            let boundary = point;
+            crate::live::active_boundary_fixtures::seed(&mut bounded, text, boundary, &mut volas_core::MemoryBudget::host_default())
+        }.unwrap();
         let snapshot = bounded.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let restored = crate::bind_frame(&crate::parse(text).unwrap(),
             &|name| bounded.frame().has_column(name) && !bounded.is_computed(name)).unwrap();
@@ -192,7 +195,10 @@ mod checkpoint_sharing_tests {
         let plain = LiveFrame::new(DataFrame::new(bounded.frame().names().to_vec(), bounded.frame().columns().to_vec(), None).unwrap()).unwrap();
         let mut bounded = plain.with_continuation(snapshot, |_| Ok((restored.clone(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         let sealed = checkpoint_for_retention(&bounded, text, 238, 205).unwrap().unwrap();
-        bounded.set_computed_checkpoint(text, Ok(sealed), &mut volas_core::MemoryBudget::host_default()).unwrap();
+        {
+            let boundary = sealed;
+            crate::live::active_boundary_fixtures::seed(&mut bounded, text, boundary, &mut volas_core::MemoryBudget::host_default())
+        }.unwrap();
         bounded.compact_to(35, &mut MemoryBudget::host_default()).unwrap();
         bounded
             .append_rows(&full.slice_data(240, 241).unwrap(), &mut MemoryBudget::host_default())
@@ -215,14 +221,17 @@ mod checkpoint_sharing_tests {
             Column::f64((0..640).map(|row| 100.0 + f64::from(row).sin()).collect()),
             Column::f64(vec![3.0; 640]),
         ], None).unwrap();
-        let (values, _, _, mut anchors) = crate::exec::execute_with_states_and_anchors_in(&full, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+        let (values, _, _, mut anchors) = crate::owner_cases::PeriodicCapture::new(&full, &node, Default::default()).run(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let anchor = anchors.pop().unwrap();
         assert_eq!(anchor.at, 511);
         let mut source = LiveFrame::new(full.clone()).unwrap();
         let anchor = Checkpoint::with_state_in(binding(&source, &node, 0, anchor.at + 1), anchor.state.unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         let reach = crate::lookback::reach(&node);
         crate::checkpoint_fixtures::install_words(&mut source, text, &node, values, [None, None], Vec::new());
-        source.set_computed_checkpoint(text, Ok(anchor), &mut volas_core::MemoryBudget::host_default()).unwrap();
+        {
+            let boundary = anchor;
+            crate::live::active_boundary_fixtures::seed(&mut source, text, boundary, &mut volas_core::MemoryBudget::host_default())
+        }.unwrap();
         let pending = checkpoint_for_retention(&source, text, 511, 60).unwrap().unwrap();
         assert_eq!(checkpoint_raw_start(source.computed_directive(text).unwrap(), &pending).unwrap(), Some(60));
 
@@ -271,7 +280,10 @@ mod checkpoint_sharing_tests {
         let saved = Checkpoint::with_state_in(binding(&frame, &node, 0, 512), saved.state.unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         let values = Column::f64(vec![1.0; frame.height()]);
         crate::checkpoint_fixtures::install_words(&mut frame, "ema:5", &node, values, [None, None], Vec::new());
-        frame.set_computed_checkpoint("ema:5", Ok(saved), &mut volas_core::MemoryBudget::host_default()).unwrap();
+        {
+            let boundary = saved;
+            crate::live::active_boundary_fixtures::seed(&mut frame, "ema:5", boundary, &mut volas_core::MemoryBudget::host_default())
+        }.unwrap();
         MemoryBudget::host_default().transient(|budget| -> volas_core::Result<()> {
             frame.admit_current_in(budget)?;
             let history = History::for_column(&frame, "ema:5").unwrap();
@@ -334,7 +346,10 @@ mod checkpoint_sharing_tests {
             .try_clone(&mut volas_core::MemoryBudget::host_default())
             .unwrap();
         let point_binding = bad.computed_checkpoint(text).unwrap().binding().clone();
-        bad.set_computed_checkpoint(text, Ok(Checkpoint::with_raw_in(point_binding, vec![], &mut volas_core::MemoryBudget::host_default()).unwrap()), &mut volas_core::MemoryBudget::host_default()).unwrap();
+        {
+            let boundary = Checkpoint::with_raw_in(point_binding, vec![], &mut volas_core::MemoryBudget::host_default()).unwrap();
+            crate::live::active_boundary_fixtures::seed(&mut bad, text, boundary, &mut volas_core::MemoryBudget::host_default())
+        }.unwrap();
         assert!(checkpoint_at(&bad, text, 603).unwrap().is_none());
     }
 
@@ -414,7 +429,10 @@ mod checkpoint_sharing_tests {
             .collect();
         assert!(matches!(states_at(&missing_col, dep_text, 2), Err(VolasError::Directive(message)) if message.contains(r#""p""#)));
         let point_binding = complete.checkpoint_binding(complete.computed_binding_key(dep_text).unwrap().into(), Default::default(), 0, 1).unwrap();
-        complete.set_computed_checkpoint(dep_text, Ok(Checkpoint::with_state_in(point_binding, volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()), &mut volas_core::MemoryBudget::host_default()).unwrap();
+        {
+            let boundary = Checkpoint::with_state_in(point_binding, volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+            crate::live::active_boundary_fixtures::seed(&mut complete, dep_text, boundary, &mut volas_core::MemoryBudget::host_default())
+        }.unwrap();
         missing_col.computed = std::mem::take(&mut complete.computed);
         assert!(matches!(states_at(&missing_col, dep_text, 2), Err(VolasError::Directive(message)) if message.contains(r#""p""#)));
     }
@@ -532,7 +550,13 @@ fn unanchored_staging_declines_a_span_beyond_the_anchor_interval() {
     let text = "ema:5";
     let node = crate::bind_live_frame(&frame, &crate::parse(text).unwrap()).unwrap();
     let values = crate::execute(&raw, &node, Default::default()).unwrap();
-    frame.set_data_column_in(text, values, 0, &mut budget).unwrap();
+    {
+        let values = values;
+        let budget = &mut budget;
+        frame.stage_mutation_in(budget, |candidate, scope| {
+            candidate.stage_data_column_in(text, values, 0, scope)
+        }).and_then(|(candidate, ())| frame.commit_staged_candidate(candidate, None, budget))
+    }.unwrap();
     let reach = crate::lookback::reach(&node);
     let position = frame.frame().column_pos(text).unwrap();
     frame.replace_column_role(

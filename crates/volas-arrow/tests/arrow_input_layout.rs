@@ -352,7 +352,8 @@ fn eight_aligned_view_imports_with_and_without_copy() {
         Some("second batch, past twelve bytes"),
         None,
     ];
-    let peak = 16 * std::cmp::max(5u128, 2) + str_column_bytes(&expected);
+    let peak = 16 * std::cmp::max(5u128, 2) + str_column_bytes(&expected)
+        + ffi_helpers::stream_directory_bytes(2, 2, 1) as u128;
     for copy in [false, true] {
         let options = |max_bytes| ImportOptions { copy, max_bytes, ..COPY };
         let batches = || vec![batch(first.clone()), batch(second.clone())];

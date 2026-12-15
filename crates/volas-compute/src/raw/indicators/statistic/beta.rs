@@ -498,10 +498,95 @@ pub(crate) const BETA_STATE: usize = Slide::<4>::STATE + 1;
 
 /// Whether `state` has exactly the layout [`beta_state`] writes: the exact-sum
 /// [`Slide`] words followed by a non-negative largest squared y deviation.
-pub fn beta_state_admits(period: usize, state: &[f64]) -> bool {
+fn beta_state_admits(period: usize, state: &[f64]) -> bool {
     state.len() == BETA_STATE
         && state.split_last().is_some_and(|(&peak, words)| {
             peak >= 0.0 && Slide::<4>::from_state_for(Order::AddReadDrop, period, words).is_some()
+        })
+}
+
+/// The returns still held between steps and their absolute block anchor.
+fn checkpoint_returns(
+    period: usize, seen: usize, retained: usize, history_start: usize, clock: crate::Clock,
+    at: &impl Fn(usize) -> (usize, [f64; 2]),
+) -> (std::ops::Range<usize>, (f64, f64)) {
+    if seen < 2 {
+        return (0..0, (0.0, 0.0));
+    }
+    let first = seen - retained;
+    let last = seen - 1;
+    let last_row = at(last).0;
+    let mut run = first;
+    if clock == crate::Clock::Positions {
+        run = (first..last).rev().find(|&row| {
+            last_row.checked_sub(last - row) != Some(at(row).0)
+        }).map_or(first, |row| row + 1);
+    }
+    let held = last.saturating_sub(period - 1).max(run)..last;
+    if held.is_empty() {
+        return (held, (0.0, 0.0));
+    }
+    let absolute = last_row.saturating_sub(1);
+    let boundary = (absolute - absolute % period).max(history_start);
+    let anchor = (run..last).find(|&row| at(row + 1).0 > boundary)
+        .unwrap_or(last - 1);
+    (held, checkpoint_return(at, anchor).0)
+}
+
+fn checkpoint_return(
+    at: &impl Fn(usize) -> (usize, [f64; 2]), row: usize,
+) -> ((f64, f64), bool) {
+    let (_, [x0, y0]) = at(row);
+    let (_, [x1, y1]) = at(row + 1);
+    let returns = (beta_return::<true>([x0, x1]), beta_return::<true>([y0, y1]));
+    (returns, [x0, y0, x1, y1].into_iter().all(f64::is_finite))
+}
+
+/// Replace the live conservative bound with a value proved by the held returns.
+pub(crate) fn beta_checkpoint_peak(
+    period: usize, seen: usize, retained: usize, history_start: usize, clock: crate::Clock,
+    at: impl Fn(usize) -> (usize, [f64; 2]),
+) -> f64 {
+    let (held, shift) = checkpoint_returns(period, seen, retained, history_start, clock, &at);
+    held.fold(0.0_f64, |peak, row| {
+        peak.max(beta_terms(checkpoint_return(&at, row).0, shift).1)
+    })
+}
+
+/// Verify the shifted channels and the serialized bound over the held returns.
+pub(crate) fn beta_checkpoint_matches(
+    period: usize, seen: usize, retained: usize, history_start: usize, clock: crate::Clock,
+    at: impl Fn(usize) -> (usize, [f64; 2]), state: &[f64],
+) -> bool {
+    if !beta_state_admits(period, state) { return false; }
+    if seen < 2 { return crate::state_words::zero(state); }
+    let (&peak, sums) = state.split_last().expect("checked Beta layout");
+    let (held, shift) = checkpoint_returns(period, seen, retained, history_start, clock, &at);
+    let mut channels = [crate::raw::exact_average::Numerator::default(); 4];
+    let mut finite = [true; 4];
+    let mut expected_peak = 0.0_f64;
+    let mut bad = 0;
+    for row in held {
+        let (returns, participates) = checkpoint_return(&at, row);
+        let (terms, square) = beta_terms(returns, shift);
+        expected_peak = expected_peak.max(square);
+        if participates {
+            for ((sum, finite), term) in channels.iter_mut().zip(&mut finite).zip(terms) {
+                *finite &= term.is_finite();
+                if term.is_finite() {
+                    sum.add_product(term, 1);
+                }
+            }
+        } else {
+            bad += 1;
+        }
+    }
+    peak.to_bits() == expected_peak.to_bits()
+        && crate::guard::decode_state_count(sums[4 * Csum::STATE]) == Some(bad)
+        && crate::guard::decode_state_count(sums[4 * Csum::STATE + 1]) == Some(seen - 1)
+        && channels.iter().zip(finite).zip(sums.chunks_exact(Csum::STATE)).all(|((sum, finite), words)| {
+            let carried = Csum::from_state(words).expect("checked Beta channel");
+            if carried.is_exact() { finite && sum.matches_sum(carried) } else { true }
         })
 }
 

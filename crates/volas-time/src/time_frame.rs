@@ -1,5 +1,6 @@
 //! Time frames and their period grid.
 
+use volas_core::datetime::{format_ns, NAT, NS_PER_SEC, SECS_PER_DAY};
 use volas_core::{DataFrame, Index, IndexKind, Result, Tz, VolasError};
 
 /// An OHLCV sampling period.
@@ -158,7 +159,7 @@ impl TimeFrame {
     /// day-and-longer (calendar) frames.
     fn sub_day_ns(self) -> Option<i64> {
         match self.duration_secs() {
-            Some(secs) if secs < 86_400 => Some(secs * 1_000_000_000),
+            Some(secs) if secs < SECS_PER_DAY => Some(secs * NS_PER_SEC),
             _ => None,
         }
     }
@@ -167,9 +168,11 @@ impl TimeFrame {
     fn out_of_range(self, ns: i64) -> VolasError {
         VolasError::Overflow(format!(
             "the {} period holding {} starts outside the datetime64[ns] range \
-             (1677-09-21 00:12:43.145224193 .. 2262-04-11 23:47:16.854775807)",
+             ({} .. {})",
             self.label(),
-            volas_core::datetime::format_ns(ns)
+            format_ns(ns),
+            format_ns(NAT + 1),
+            format_ns(i64::MAX),
         ))
     }
 
@@ -177,12 +180,11 @@ impl TimeFrame {
     /// i.e. every `dst` bucket boundary is also a boundary of `self`, so each
     /// `dst` bar is a whole number of `self` bars with none straddling.
     ///
-    /// Fixed-duration frames (≤ `Week1`) nest by duration divisibility on the
-    /// epoch grid. The calendar frames need care: a sub-day / 1-day frame nests
-    /// into a week / month / year (its boundaries fall on every UTC midnight,
-    /// hence on Monday week-starts and on the 1st), and a month nests into a year
-    /// — but a **week or a 3-day bar does NOT nest into a month or year** (ISO
-    /// weeks and epoch-anchored 3-day bars straddle calendar boundaries).
+    /// Sub-day frames nest by duration divisibility on the local grid anchored
+    /// at midnight. Day and longer frames follow the local civil calendar.
+    /// Sub-day and one-day bars nest into weeks, months, and years. Months nest
+    /// into years. Weeks and epoch-anchored three-day bars can straddle a month
+    /// or year boundary.
     pub fn can_coarsen(self, dst: TimeFrame) -> bool {
         use TimeFrame::*;
         if self == dst {
@@ -245,8 +247,8 @@ impl TimeFrame {
     fn duration_secs(self) -> Option<i64> {
         match self.span() {
             Span::Seconds(s) => Some(s),
-            Span::Days(k) => Some(k * 86400),
-            Span::Weeks(k) => Some(k * 604800),
+            Span::Days(k) => Some(k * SECS_PER_DAY),
+            Span::Weeks(k) => Some(k * 7 * SECS_PER_DAY),
             Span::Months(_) | Span::Years(_) => None,
         }
     }
@@ -476,11 +478,28 @@ mod tests {
             let err = tf.period_start(first, &Tz::Utc).unwrap_err();
             assert!(matches!(err, VolasError::Overflow(_)), "{tf:?}: {err}");
             assert!(err.to_string().contains(&format!("the {} period holding", tf.label())), "{err}");
+            assert!(err.to_string().contains(
+                "1677-09-21 00:12:43.145224193 .. 2262-04-11 23:47:16.854775807"
+            ), "{err}");
         }
         let ny = Tz::parse("America/New_York").unwrap();
         assert!(TimeFrame::Hour1.period_start(first, &ny).is_err());
         // the last instant still has a representable start
         assert!(TimeFrame::Year1.period_start(i64::MAX, &Tz::Utc).is_ok());
+    }
+
+    #[test]
+    fn local_calendar_boundaries_align_with_sub_day_buckets() {
+        let tz = Tz::parse("+08:00").unwrap();
+        let midnight = volas_core::datetime::parse_ns("2024-01-31 16:00:00").unwrap();
+        let hour_before = midnight - 3_600_000_000_000;
+        for tf in [TimeFrame::Min5, TimeFrame::Day1, TimeFrame::Month1] {
+            assert_eq!(tf.period_start(midnight, &tz).unwrap(), midnight);
+            assert!(tf.period_start(hour_before, &tz).unwrap() < midnight);
+        }
+        assert!(TimeFrame::Min5.can_coarsen(TimeFrame::Day1));
+        assert!(TimeFrame::Day1.can_coarsen(TimeFrame::Month1));
+        assert!(!TimeFrame::Week1.can_coarsen(TimeFrame::Month1));
     }
 
     #[test]

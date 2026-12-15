@@ -7,7 +7,7 @@ use volas_directive::live::{
 };
 use volas_directive::types::Ast;
 
-use super::checkpoints;
+use crate::checkpoint_fixtures as checkpoints;
 
 #[allow(dead_code)]
 pub(super) fn state(carried: &LiveContinuation, at: usize, words: Vec<f64>) -> Checkpoint {
@@ -30,7 +30,11 @@ pub(super) fn continued() -> LiveFrame {
             None,
         ).unwrap(),
     ).unwrap();
-    let states = StateBuffer::word_pair([Some(vec![1.0, 2.0]), Some(vec![0.5])], 0).unwrap();
+    let states = StateBuffer::word_pair_in_budget(
+        [Some(vec![1.0, 2.0]), Some(vec![0.5])],
+        0,
+        &mut volas_core::MemoryBudget::host_default(),
+    ).unwrap();
     checkpoints::publish_fixture(&mut df, "m", directive(), reach(2)).unwrap();
     let key: Arc<str> = Arc::from("m");
     let source_binding = df.checkpoint_binding(key.clone(), Default::default(), 0, 8).unwrap();

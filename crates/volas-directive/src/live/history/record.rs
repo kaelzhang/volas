@@ -2,18 +2,15 @@
 
 use super::*;
 
-/// Coordinate order shared by sealing, serialization and proof validation.
-fn checkpoint_coordinates<'a>(
-    positions: &'a [usize], stages: &'a [StageHistory],
-) -> impl Iterator<Item = usize> + 'a {
-    positions.iter().chain(stages.iter().flat_map(|stage| &stage.positions)).copied()
-}
-
 impl Checkpoint {
-    pub(crate) fn observation_coordinates<'a>(
-        positions: &'a [usize], stages: &'a [StageHistory],
-    ) -> impl Iterator<Item = usize> + 'a {
-        checkpoint_coordinates(positions, stages)
+    /// Coordinate order shared by sealing, serialization and proof validation.
+    #[doc(hidden)]
+    pub fn observation_coordinates<'a>(
+        positions: &'a [usize],
+        stages: impl Iterator<Item = &'a [usize]> + Clone + 'a,
+    ) -> impl Iterator<Item = usize> + Clone + 'a
+    {
+        positions.iter().copied().chain(stages.flatten().copied())
     }
 
     pub(crate) fn binding_storage_for_batch(count: usize) -> u128 {
@@ -66,7 +63,7 @@ impl Checkpoint {
     }
 
     fn state_record(binding: proof::Proof, state: StateWords) -> Self {
-        Self { at: binding.covered.end - 1, binding, state: Some(state), raw_rows: 0, raw: Box::default(), observations: None }
+        Self { at: binding.covered.end - 1, binding, state: Some(state), raw_rows: 0, raw: Box::default(), observations: None, raw_storage_bytes: 0 }
     }
 
     /// Lead rows before `self.at + 1` that a stateful checkpoint requires retained in the lead.
@@ -143,6 +140,7 @@ impl Checkpoint {
             exact.append(&mut raw);
             raw = exact;
         }
+        let raw_storage_bytes = Self::measure_raw_storage(&raw, observations.as_ref(), budget)?;
         Ok(Self {
             at: binding.covered.end - 1,
             binding: proof::Proof::new_in(binding, budget)?,
@@ -150,7 +148,25 @@ impl Checkpoint {
             raw_rows,
             raw: raw.into_boxed_slice(),
             observations,
+            raw_storage_bytes,
         })
+    }
+
+    fn measure_raw_storage(
+        raw: &[(String, Column)],
+        observations: Option<&StateShare<WindowHistory>>,
+        budget: &mut MemoryBudget,
+    ) -> Result<u64> {
+        let leaves = raw.iter().map(|(_, column)| column);
+        let stages = observations.into_iter().flat_map(|history| history.get().stages.iter().map(StageHistory::input));
+        let bytes = volas_core::DataFrame::allocated_storage_bytes_in_budget(leaves.chain(stages), None, budget)?;
+        u64::try_from(bytes).map_err(|_| volas_core::materialization::capacity_overflow("raw checkpoint storage"))
+    }
+
+    /// Reprice a detached record before adopting it from a public continuation.
+    pub(in crate::live) fn measure_detached_storage_in(&mut self, budget: &mut MemoryBudget) -> Result<()> {
+        self.raw_storage_bytes = Self::measure_raw_storage(&self.raw, self.observations.as_ref(), budget)?;
+        Ok(())
     }
 
     pub fn binding(&self) -> &CheckpointBinding { &self.binding }
@@ -201,7 +217,7 @@ impl Checkpoint {
                     row == binding.history_start || !history.stages.is_empty() && row >= binding.history_start
                 }) && fits(&history.positions)
                     && history.generations.last().is_some_and(|run| {
-                        run.end == checkpoint_coordinates(&history.positions, &history.stages).count()
+                        run.end == Self::observation_coordinates(&history.positions, history.stages.iter().map(StageHistory::positions)).count()
                     })
                     && history.generations[0].end > 0
                     && history.generations.windows(2).all(|pair| {
@@ -209,10 +225,13 @@ impl Checkpoint {
                     })
                     && (!raw.is_empty() || !history.stages.is_empty())
                     && history.stages.iter().all(|stage| {
-                        let aligned = stage.input.len() == stage.positions.len();
-                        let state = stage.positions.is_empty() && stage.input.as_f64().is_some()
-                            && stage.input.null_count() == 0;
-                        (aligned || state) && stage.input.check_layout().is_ok() && fits(&stage.positions)
+                        let valid = match stage {
+                            StageHistory::Input { positions, column } => {
+                                column.len() == positions.len() && fits(positions)
+                            }
+                            StageHistory::State(column) => column.as_f64().is_some() && column.null_count() == 0,
+                        };
+                        valid && stage.input().check_layout().is_ok()
                     })
             })
     }
@@ -226,8 +245,8 @@ impl Checkpoint {
         } else {
             self.at..self.binding.covered.end
         };
-        std::iter::once(range).chain(checkpoint_coordinates(
-            packed.unwrap_or_default(), self.stage_history(),
+        std::iter::once(range).chain(Self::observation_coordinates(
+            packed.unwrap_or_default(), self.stage_history().iter().map(StageHistory::positions),
         ).map(|row| row..row.saturating_add(1)))
     }
 
@@ -239,7 +258,7 @@ impl Checkpoint {
         match self.observation_positions() {
             Some(rows) => ObservationGeneration::matches(
                 self.observation_generations(),
-                checkpoint_coordinates(rows, self.stage_history()),
+                Self::observation_coordinates(rows, self.stage_history().iter().map(StageHistory::positions)),
                 generation_at,
             ),
             None => self.source_ranges().all(covers),
@@ -303,25 +322,24 @@ impl Checkpoint {
             + self.raw_allocated_bytes()
     }
 
-    pub(crate) fn observation_allocated_bytes(&self) -> u128 {
+    fn observation_metadata_bytes(&self) -> u128 {
         self.observations.as_ref().map_or(0, |history| {
             let history = history.get();
             Self::OBSERVATION_OWNER_BYTES + history.positions.capacity() as u128 * size_of::<usize>() as u128
                 + history.stages.capacity() as u128 * size_of::<StageHistory>() as u128
                 + history.generations.capacity() as u128 * size_of::<ObservationGeneration>() as u128
-                + history.stages.iter().map(StageHistory::allocated_bytes).sum::<u128>()
+                + history.stages.iter().map(StageHistory::coordinate_bytes).sum::<u128>()
         })
     }
 
     pub(super) fn raw_allocated_bytes(&self) -> u128 {
-        let metadata = self.observation_allocated_bytes()
+        self.staged_raw_bytes()
             + self.raw.len() as u128 * size_of::<(String, Column)>() as u128
-            + self.raw.iter().map(|(name, _)| name.capacity() as u128).sum::<u128>();
-        metadata.saturating_add(volas_core::DataFrame::allocated_storage_bytes_in_budget(
-                self.raw.iter().map(|(_, column)| column),
-                None,
-                &mut MemoryBudget::host_default(),
-            ).unwrap_or(u128::MAX))
+            + self.raw.iter().map(|(name, _)| name.capacity() as u128).sum::<u128>()
+    }
+
+    pub(crate) fn staged_raw_bytes(&self) -> u128 {
+        self.observation_metadata_bytes() + u128::from(self.raw_storage_bytes)
     }
 
     #[doc(hidden)]
@@ -345,7 +363,7 @@ impl Checkpoint {
             name.extend_from_slice(source.as_bytes());
             raw.push((String::from_utf8(name).expect("copied a UTF-8 name"), column.clone()));
         }
-        Ok(Self { at: self.at, binding: self.binding.clone(), state: self.state.clone(), raw_rows: self.raw_rows, raw: raw.into_boxed_slice(), observations: self.observations.clone() })
+        Ok(Self { at: self.at, binding: self.binding.clone(), state: self.state.clone(), raw_rows: self.raw_rows, raw: raw.into_boxed_slice(), observations: self.observations.clone(), raw_storage_bytes: self.raw_storage_bytes })
     }
 }
 
@@ -367,7 +385,7 @@ impl LiveFrame {
             self.validate_checkpoint(meta, point)?;
             self.check_anchor_endpoint(point)?;
         }
-        self.publish_anchor_directory(name, anchors.len(), budget, |owner, workspace, settle| {
+        self.publish_anchor_directory(name, anchors.len(), anchors.len(), budget, |owner, workspace, settle| {
             owner.keep_all_with_growth(anchors, workspace, settle)
         })
     }
@@ -380,31 +398,59 @@ impl LiveFrame {
         let meta = self.require_computed(name)?;
         self.validate_checkpoint(meta, &point)?;
         self.check_anchor_endpoint(&point)?;
-        self.publish_anchor_directory(name, 1, budget, |owner, workspace, settle| {
+        let points = point.points.get().slice().len();
+        self.publish_anchor_directory(name, 1, points, budget, |owner, workspace, settle| {
             owner.keep_ref_after(point, workspace, true, settle)
         })
     }
 
     fn publish_anchor_directory(
-        &mut self, name: &str, count: usize, budget: &mut MemoryBudget,
+        &mut self, name: &str, count: usize, incoming_points: usize, budget: &mut MemoryBudget,
         publish: impl FnOnce(&Anchors, &mut MemoryBudget, &mut dyn FnMut(u128) -> Result<()>) -> Result<()>,
     ) -> Result<()> {
         let role = "live anchor publication";
-        let resident = self.checked_retained_bytes(budget)?.saturating_sub(self.budget_owned_state_bytes(budget));
-        let owner = &self.computed.get(name).expect("validated anchor column").anchors;
+        let storage = self.storage_bytes_in(budget)?;
+        let resident = Self::retained_from_storage(storage, self.lead.as_ref(), &self.source, &self.computed)
+            .saturating_sub(self.budget_owned_state_bytes(budget));
+        let meta = self.computed.get(name).expect("validated anchor column");
+        let owner = &meta.anchors;
         let uncovered = if self.reservation.is_tracked_by(budget) {
             0
         } else {
             resident.saturating_sub(owner.resident_bytes()?)
         };
+        let mut census = CheckpointMemory::new(None);
+        meta.visit_checkpoints(&mut census, |_| true);
+        let before = census.total()?;
+        let before_credited = meta.checkpoint_bytes(Some(budget));
+        // Each incoming record can introduce a bank, proof, and word owner.
+        // The active directory can add its memo and one shared store.
+        let additional = incoming_points.checked_add(2)
+            .ok_or_else(|| volas_core::materialization::capacity_overflow(role))?;
         let mut workspace = budget.workspace(role).sub_budget(count, uncovered)?;
+        census.prepare_growth(additional, &workspace)?;
+        let scratch = census.allocation_bytes();
+        workspace = workspace.workspace(role).sub_budget(count, scratch)?;
+        let mut published = false;
         publish(owner, &mut workspace, &mut |growth| {
             let peak = resident.checked_add(growth)
+                .and_then(|bytes| bytes.checked_add(scratch))
                 .ok_or_else(|| volas_core::materialization::capacity_overflow(role))?;
             let stage = self.reservation.stage_growth(budget, count, peak, role)?;
-            self.reservation.commit_stage(stage, peak, count, role)
+            self.reservation.commit_stage(stage, peak, count, role)?;
+            published = true;
+            Ok(())
         })?;
-        self.reservation.shrink_to(self.retained_bytes().saturating_sub(self.budget_owned_state_bytes(budget)));
+        if published {
+            meta.visit_checkpoints(&mut census, |_| true);
+            let after = census.total().expect("preallocated anchor census");
+            let mut credited = census.reuse(Some(budget));
+            meta.visit_checkpoints(&mut credited, |_| true);
+            let after_credited = credited.total().expect("preallocated anchor credit census");
+            drop(credited);
+            let unrelated = resident.saturating_add(before_credited).saturating_sub(before);
+            self.reservation.shrink_to(unrelated.saturating_add(after).saturating_sub(after_credited));
+        }
         Ok(())
     }
 
@@ -426,63 +472,8 @@ impl LiveFrame {
         self.validate_checkpoint_lineage(meta, point).ok().map(|()| point)
     }
 
-    #[doc(hidden)]
-    pub fn set_computed_checkpoint(
-        &mut self,
-        name: &str,
-        checkpoint: std::result::Result<Checkpoint, Option<VolasError>>,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        let Some(meta) = self.computed.get(name) else { return Ok(()); };
-        let is_raw = checkpoint.as_ref().is_ok_and(Checkpoint::has_raw_rows);
-        let checkpoint = match checkpoint {
-            Ok(point) => Ok(self.prepare_boundary(meta, point, budget)?),
-            Err(error) => Err(error),
-        };
-        let mut candidate = meta.clone();
-        let was_raw = candidate.record_checkpoint(checkpoint)?;
-        self.publish_boundary(name, candidate, budget)?;
-        self.adjust_raw_checkpoints(was_raw, is_raw);
-        Ok(())
-    }
-
     #[doc(hidden)] pub fn computed_history_lost(&self, name: &str) -> Option<&VolasError> {
         self.computed.get(name)?.lost.as_ref()
-    }
-
-    fn prepare_boundary(
-        &self, meta: &ComputedMeta, mut point: Checkpoint, budget: &mut MemoryBudget,
-    ) -> Result<CheckpointRef> {
-        self.validate_checkpoint(meta, &point)?;
-        budget.transient(|scope| {
-            self.admit_current_in(scope)?;
-            let uncovered = point.allocated_bytes().saturating_sub(point.state.as_ref().map_or(0, |words| words.charged_state_bytes(scope)));
-            let mut workspace = scope.workspace("computed checkpoint publication").sub_budget(1, uncovered)?;
-            if let Some(words) = &mut point.state {
-                words.own_shared_credit_in(&mut workspace)?;
-            }
-            CheckpointRef::admit_staged(point, &mut workspace)
-        })
-    }
-
-    fn publish_boundary(&mut self, name: &str, mut candidate: ComputedMeta, budget: &mut MemoryBudget) -> Result<()> {
-        let current = self.require_computed(name)?;
-        let target = self.checked_retained_bytes(budget)?.saturating_sub(current.retained_bytes());
-        let other_credits = self.budget_owned_state_bytes(budget).saturating_sub(current.charged_state_bytes(budget));
-        let endpoints = current.charged_state_bytes(budget).saturating_sub(current.checkpoint_bytes(Some(budget)));
-        let coexisting_credits = other_credits + endpoints + current.checkpoint_bytes_with(Some(&candidate), Some(budget));
-        let peak = target.saturating_add(current.retained_with(&candidate)).saturating_sub(coexisting_credits);
-        let after = target.saturating_add(candidate.retained_bytes())
-            .saturating_sub(other_credits + candidate.charged_state_bytes(budget));
-        let count = self.height();
-        let role = "computed checkpoint publication";
-        let stage = self.reservation.stage_growth(budget, count, peak.max(after), role)?;
-        self.reservation.commit_stage(stage, after, count, role)?;
-        for point in candidate.checkpoint.iter_mut().chain(candidate.pending.iter_mut()) {
-            point.settle_boundary_credit(&mut self.reservation);
-        }
-        *self.computed.get_mut(name).expect("validated computed column") = candidate;
-        Ok(())
     }
 
     pub(in crate::live) fn install_computed_anchors(&mut self, name: &str, anchors: Anchors) {

@@ -207,14 +207,16 @@ fn import_two_batches(max_bytes: u64) -> (String, (usize, bool)) {
 fn stream_refusal_reports_the_whole_total_before_allocating_values() {
     // Both columns are dense. The 268-byte float destination and the 536-byte integer
     // destination must be admitted together before any value allocation or conversion.
-    let (error, state_at_release) = import_two_batches(803);
-    assert!(error.contains("would materialize 804 bytes, over max_bytes=803"), "{error}");
+    let peak = 804 + ffi_helpers::stream_directory_bytes(2, 2, 2) as u64;
+    let (error, state_at_release) = import_two_batches(peak - 1);
+    assert!(error.contains(&format!("would materialize {peak} bytes, over max_bytes={}", peak - 1)), "{error}");
     assert_eq!(state_at_release, (0, false));
 }
 
 #[test]
 fn stream_releases_the_first_batch_before_copying_the_second() {
-    let (error, (address, live)) = import_two_batches(804);
+    let peak = 804 + ffi_helpers::stream_directory_bytes(2, 2, 2) as u64;
+    let (error, (address, live)) = import_two_batches(peak);
     assert!(error.contains("exceeds i64::MAX"), "{error}");
     assert_ne!(address, 0, "the admitted value buffers were reserved");
     assert!(live, "the first producer batch was held until the later conversion failed");
@@ -241,7 +243,7 @@ fn refused_plan_bookkeeping_is_a_memory_error_within_budget() {
     let imported = unsafe {
         frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve,
             copy: true,
-            max_bytes: Some(80),
+            max_bytes: Some(80 + ffi_helpers::stream_directory_bytes(1, 1, 10) as u64),
         })
     };
     REFUSED.set(0);

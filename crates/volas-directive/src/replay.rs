@@ -283,7 +283,8 @@ impl<'a> History<'a> {
             lead => {
                 let frame = self.frame.led_in(self.frame, lead, budget)?;
                 let mut scope = budget.scope();
-                scope.charge_persistent(frame.height(), frame.materialized_lead_bytes(), "replay lead")?;
+                let bytes = frame.materialized_lead_bytes(&mut scope)?;
+                scope.charge_persistent(frame.height(), bytes, "replay lead")?;
                 scope.commit();
                 Ok(FrameRows::Owned(Box::new(frame)))
             }

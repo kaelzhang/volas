@@ -3,7 +3,7 @@
 //! bit-identical to recomputing the column. The per-bar terms are shared with the full
 //! computations in the parent module.
 
-use crate::admission::QuotientRecovery;
+use volas_numeric::window::SlidingQuotientSum;
 use crate::guard::{ring_push, Slide};
 use crate::missing;
 use crate::raw::indicators::{wma_row_in, WMA_STATE};
@@ -110,13 +110,19 @@ pub(super) fn wvad_wide(
     let spill = crate::admission::admit_wide_spill(1, workspace, live)?;
     let memory = |_| crate::admission::spill_error(workspace, "wvad quotient recovery");
     let mut term = volas_numeric::quotient::QuotientSum::default();
-    let mut location = volas_numeric::wide::WideSum::of(c);
-    let mut range = volas_numeric::wide::WideSum::of(h);
-    location.add_f64(-o);
-    range.add_f64(-l);
+    let (location, range) = wvad_exact_terms(o, h, l, c);
     term.try_add_weighted_expansion_ratio_in(&location, &range, Wide::of(v), &spill)
         .map_err(memory)?;
-    term.divided_by(Wide::of(1.0), &spill).map_err(memory)
+    term.try_total_in(&spill).map_err(memory)
+}
+
+fn wvad_exact_terms(o: f64, h: f64, l: f64, c: f64) -> (volas_numeric::wide::WideSum, volas_numeric::wide::WideSum) {
+    use volas_numeric::wide::WideSum;
+    let mut location = WideSum::of(c);
+    let mut range = WideSum::of(h);
+    location.add_f64(-o);
+    range.add_f64(-l);
+    (location, range)
 }
 
 /// VR's per-bar `(up, down, flat)` volumes at `i` (NaN at the first bar). They read the
@@ -161,11 +167,12 @@ pub(super) fn coppock_row<const COMPLETE: bool>(
     row: usize,
     state: &[f64],
     next: &mut [f64],
-    recovery: &mut Option<QuotientRecovery<true>>,
+    recovery: &mut Option<SlidingQuotientSum<true>>,
     workspace: &AdmittedWorkspace,
     live: u128,
 ) -> volas_core::Result<Option<f64>> {
-    if w == 0 || row >= close.len() || state.len() != WMA_STATE || next.len() != WMA_STATE {
+    crate::column_kernel::period(w)?;
+    if row >= close.len() || state.len() != WMA_STATE || next.len() != WMA_STATE {
         return Ok(None);
     }
     coppock_step_from(
@@ -200,15 +207,7 @@ pub(crate) fn coppock_step_at(
         next,
         workspace,
         live,
-        |lag, j| {
-            j.checked_sub(lag).map_or(f64::NAN, |prior| {
-                let [current, prior] = [close(j), close(prior)];
-                missing::term(
-                    &[current, prior],
-                    super::super::momentum::unguarded_roc_value(current, prior),
-                )
-            })
-        },
+        |lag, j| coppock_roc(&close, lag, j),
         || {
             // The exact quotient owner takes a contiguous source. Materialize only
             // its current operand window, and only after the WMA detects recovery.
@@ -220,6 +219,44 @@ pub(crate) fn coppock_step_at(
             super::coppock_recover(&retained, w, lags, span - 1, &mut None, workspace, live)
         },
     )
+}
+
+fn coppock_roc(close: &impl Fn(usize) -> f64, lag: usize, row: usize) -> f64 {
+    row.checked_sub(lag).map_or(f64::NAN, |prior| {
+        let [current, prior] = [close(row), close(prior)];
+        missing::term(&[current, prior], super::super::momentum::unguarded_roc_value(current, prior))
+    })
+}
+
+fn coppock_term(roc: &impl Fn(usize, usize) -> f64, lags: [usize; 2], row: usize) -> f64 {
+    let value = roc(lags[0], row) + roc(lags[1], row);
+    if value.is_finite() { value } else { f64::NAN }
+}
+
+pub(crate) fn coppock_checkpoint_matches(
+    period: usize, lags: [usize; 2], seen: usize, close: impl Fn(usize) -> f64, state: &[f64],
+) -> bool {
+    let Some((sum, weighted, bad, count)) = crate::raw::indicators::read_wma_state(period, state)
+    else { return false; };
+    let age = seen.saturating_sub(lags[0].max(lags[1]));
+    if count > age { return false; }
+    let term = |row| coppock_term(&|lag, j| coppock_roc(&close, lag, j), lags, row);
+    if (seen.saturating_sub(period)..seen - count).any(|row| term(row).is_finite()) {
+        return false;
+    }
+    let mut expected = crate::raw::exact_average::Numerator::default();
+    let mut expected_weighted = crate::raw::exact_average::Numerator::default();
+    let mut gaps = 0;
+    for (i, row) in (seen - count..seen).enumerate() {
+        let value = term(row);
+        if value.is_finite() {
+            expected.add_product(value, 1);
+            expected_weighted.add_product(value, i + 1);
+        } else {
+            gaps += 1;
+        }
+    }
+    gaps == bad && expected.matches_sum(sum) && expected_weighted.matches_sum(weighted)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,14 +271,7 @@ fn coppock_step_from(
     roc: impl Fn(usize, usize) -> f64,
     recover: impl FnOnce() -> volas_core::Result<f64>,
 ) -> volas_core::Result<Option<f64>> {
-    let sum = |j| {
-        let value = roc(lags[0], j) + roc(lags[1], j);
-        if value.is_finite() {
-            value
-        } else {
-            f64::NAN
-        }
-    };
+    let sum = |j| coppock_term(&roc, lags, j);
     let mut staged = [0.0; WMA_STATE];
     let budget = crate::admission::admit_wide_spill(1, workspace, live)?;
     let value = wma_row_in(w, row, &sum, state, &mut staged, &budget)
@@ -364,11 +394,7 @@ pub(crate) fn vr_step_at(
     use volas_numeric::wide::Wide;
     use crate::admission::admit_wide_rings;
 
-    let bar = |j: usize| {
-        if j == 0 { return [f64::NAN; 3]; }
-        let [close, volume] = at(j);
-        vr_bar::<false>(close, at(j - 1)[0], volume)
-    };
+    let bar = |j| vr_term_at(&at, j);
     let mut means = [0.0; 3];
     for (channel, (mean, destination)) in means.iter_mut().zip(next.chunks_exact_mut(SMA_STATE)).enumerate() {
         let source = &state[channel * SMA_STATE..(channel + 1) * SMA_STATE];
@@ -393,9 +419,31 @@ pub(crate) fn vr_step_at(
 }
 }
 
-pub fn wvad_state_admits(n: usize, state: &[f64]) -> bool {
-    Slide::<1>::from_state_for(crate::guard::Order::AddReadDrop, n, state).is_some()
+pub(crate) fn vr_term_at(at: impl Fn(usize) -> [f64; 2], row: usize) -> [f64; 3] {
+    if row == 0 { return [f64::NAN; 3]; }
+    let [close, volume] = at(row);
+    vr_bar::<false>(close, at(row - 1)[0], volume)
 }
+
+pub(crate) fn wvad_checkpoint_matches(
+    period: usize, seen: usize, bar: impl Fn(usize) -> [f64; 5], state: &[f64],
+) -> bool {
+    use volas_numeric::{quotient::QuotientSum, wide::Wide};
+    crate::resume::ring::rolling::matches_fallible_slide(
+        state, crate::guard::Order::AddReadDrop, period, seen, |row| {
+            let reads @ [o, h, l, c, v] = bar(row);
+            let value = wvad_plain::<false>(reads);
+            if value.is_finite() {
+                return Some([missing::term(&reads, value)]);
+            }
+            if missing::any_of(&reads) { return Some([f64::NAN]); }
+            if h <= l { return Some([0.0]); }
+            let (location, range) = wvad_exact_terms(o, h, l, c);
+            QuotientSum::try_project_weighted_ratio(&location, &range, Wide::of(v), &crate::admission::INLINE_SPILL).ok().map(|term| [term])
+        },
+    )
+}
+
 pub fn vr_state_admits(n: usize, state: &[f64]) -> bool {
     state.len() == 3 * SMA_STATE
         && state

@@ -38,9 +38,7 @@ fn mavp_tail_refresh_keeps_linear_recovery_work() {
     }
     let batch = crate::exec::execute(&rows(0, N), &node, Default::default()).unwrap();
     assert!(values.equals(&batch));
-    let (_, state, _, _) = crate::exec::execute_with_states_and_anchors_in(
-        &rows(0, N), &node, Default::default(), &mut budget,
-    ).unwrap();
+    let (_, state, _, _) = crate::owner_cases::PeriodicCapture::new(&rows(0, N), &node, Default::default()).run(&mut budget).unwrap();
     let saved = budget.transient(|scope| live.continuation(scope)).unwrap();
     let after = saved.computed[0].state.as_ref().unwrap();
     assert_eq!(after.binding.covered.end, N);

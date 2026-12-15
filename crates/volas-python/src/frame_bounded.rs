@@ -36,18 +36,11 @@ impl<'py> FromPyObject<'_, 'py> for LookbackBound {
 }
 
 pub(crate) fn format_bound_rejection(rejection: BoundRejection) -> PyErr {
-    let reason = match rejection.kind {
+    let reason = match &rejection.kind {
         BoundRejectionKind::WindowLookback { required, kept } => format!(
             "it reads {required} rows before each row, more than the {kept} it keeps (max_lookback)"
-        ),
-        BoundRejectionKind::Accumulating => {
-            "it carries a running accumulator (a class-2 directive)".to_string()
-        }
-        BoundRejectionKind::Counted => "it counts a run of rows (a class-3 directive)".to_string(),
-        BoundRejectionKind::Recursive { capacity } => format!(
-            "each of its values depends on every row before it, and the frame keeps only its \
-             last {capacity} rows"
-        ),
+        ).into(),
+        kind => kind.reason(),
     };
     if rejection.is_declared {
         return crate::errors::val_err(format!(
@@ -73,6 +66,10 @@ pub(crate) fn format_service_error(err: ServiceError) -> PyErr {
 
 pub(crate) fn format_bounded_error(err: BoundedError) -> PyErr {
     match err {
+        BoundedError::EmptyDirectives => crate::errors::val_err(
+            "max_lookback=[] declares no directive — pass the directives the frame \
+             computes, or an int (max_lookback=0 for none)",
+        ),
         BoundedError::DeclarableConflict(conflict) => {
             if conflict.data_column == conflict.canonical {
                 crate::errors::val_err(format!(
@@ -133,9 +130,9 @@ pub(crate) fn bounds(
         crate::convert::PyCount::Negative => 0,
         count => count.into_non_negative("window")?,
     };
+    volas_directive::live::WindowState::check_positive(w).map_err(pyerr)?;
     let lookback = match max_lookback {
         None => {
-            BoundedOptions::new(w, BoundedLookback::Count(0), options).map_err(pyerr)?;
             return Err(crate::errors::val_err(
                 "a windowed frame needs its lookback bound — pass max_lookback= \
                  (an int, or a list of directives to derive it from)",
@@ -148,15 +145,7 @@ pub(crate) fn bounds(
     };
     BoundedOptions::new(w, lookback, options)
         .map(Some)
-        .map_err(|err| match err {
-            volas_core::VolasError::Value(message) if message == "window lookback directives must not be empty" => {
-                crate::errors::val_err(
-                    "max_lookback=[] declares no directive — pass the directives the frame \
-                     computes, or an int (max_lookback=0 for none)",
-                )
-            }
-            err => pyerr(err),
-        })
+        .map_err(format_bounded_error)
 }
 
 impl PyDataFrame {

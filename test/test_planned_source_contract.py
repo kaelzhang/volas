@@ -337,6 +337,7 @@ BITMAP = ((PRECISION_ROWS + 63) // 64) * 8
 GATHER = PRECISION_ROWS * 2 * calcsize('P')  # Option<usize> for each output row
 F32 = 4 * PRECISION_ROWS
 I64 = 8 * PRECISION_ROWS
+ARROW_INPUT_DESCRIPTOR = 192  # one retained chunk, including its schema and alignment padding
 
 
 @pytest.mark.parametrize(('values', 'peak', 'produced'), [
@@ -344,8 +345,8 @@ I64 = 8 * PRECISION_ROWS
     ('pd.arrays.SparseArray(np.zeros(n, bool))', 2 * PRECISION_ROWS + BITMAP, 'bool'),
     # A categorical keeps its three native category cells and gathers into a nullable column.
     ('pd.Categorical(np.arange(n, dtype=np.float32) % 3)', GATHER + F32 + BITMAP + 3 * 4, 'float32'),
-    # A dense Arrow backing shares its input, and the owned output needs only one F32 payload.
-    ('pd.array(np.arange(n, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32()))', F32, 'float32'),
+    # A dense Arrow backing shares its input. Its descriptor and the F32 output coexist.
+    ('pd.array(np.arange(n, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32()))', F32 + ARROW_INPUT_DESCRIPTOR, 'float32'),
     ('pd.arrays.SparseArray(np.zeros(n, np.int8))', 2 * I64 + BITMAP, 'int64'),
     ('pd.Categorical(np.arange(n, dtype=np.int8) % 3)', GATHER + I64 + BITMAP + 3 * 8, 'int8'),
     # With a missing fill, the packed sparse values, their i32 indices, and the result

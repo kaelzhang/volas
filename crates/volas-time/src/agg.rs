@@ -372,6 +372,7 @@ mod tests {
         assert_eq!(Agg::Max.as_combine_op(), CombineOp::Max);
         assert_eq!(Agg::Min.as_combine_op(), CombineOp::Min);
         assert_eq!(Agg::Sum.as_combine_op(), CombineOp::Sum);
+        assert_eq!(Agg::Count.as_combine_op(), CombineOp::Count);
     }
 
     #[test]
@@ -392,6 +393,7 @@ mod tests {
         assert_eq!(Agg::from_name("min").unwrap(), Agg::Min);
         assert_eq!(Agg::from_name("last").unwrap(), Agg::Last);
         assert_eq!(Agg::from_name("sum").unwrap(), Agg::Sum);
+        assert_eq!(Agg::from_name("count").unwrap(), Agg::Count);
         assert!(Agg::from_name("median").is_err());
     }
 
@@ -477,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn the_batch_reduce_is_the_fold() {
+    fn batch_reductions_and_fine_ticks_apply_each_aggregator() {
         use crate::{Cumulator, TimeFrame};
         use volas_core::{Index, IndexKind, Tz, Validity};
         let cols = [
@@ -497,8 +499,8 @@ mod tests {
             )
             .unwrap()
         };
-        for col in &cols {
-            for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
+        for (col, count) in cols.iter().zip([4, 4, 4, 3, 4, 3]) {
+            for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum, Agg::Count] {
                 let batch = agg.reduce(col, &[0, 1, 2, 3], ReductionOptions::default());
                 let mut budget = volas_core::MemoryBudget::host_default();
                 let folded = (0..4).try_fold(
@@ -518,6 +520,10 @@ mod tests {
                             .columns()[0]
                             .clone();
                         assert!(b.equals(&fold), "{agg:?} {}", col.dtype());
+                        if agg == Agg::Count {
+                            assert_eq!(b.as_i64().unwrap(), [count]);
+                            assert_eq!(fold.as_i64().unwrap(), [count]);
+                        }
                     }
                     Err(_) => assert!(folded.is_err(), "{agg:?} {}", col.dtype()),
                 }

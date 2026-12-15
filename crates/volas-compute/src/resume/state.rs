@@ -107,7 +107,13 @@ impl IndicatorState {
             return;
         }
         wire::write_standard_header(&self.binding, self.cursor, words);
-        self.body.write(&self.kernel, &mut words[HEADER..], self.cursor);
+        let body = &mut words[HEADER..];
+        self.body.write(&self.kernel, body, self.cursor);
+        if let Some(spec) = self.kernel.window() {
+            spec.for_prefix(self.cursor.range().len())
+                .canonicalize_beta(self.cursor, self.kernel.clock(self.options), body)
+                .expect("owned state has an admitted Beta window");
+        }
     }
 }
 

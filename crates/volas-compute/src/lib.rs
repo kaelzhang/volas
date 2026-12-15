@@ -17,6 +17,9 @@ mod missing;
 mod options;
 mod pass;
 mod raw;
+#[cfg(test)]
+#[path = "raw/indicator_boundary_tests.rs"]
+mod indicator_boundary_tests;
 mod state_words;
 
 #[cfg(test)]
@@ -47,3 +50,5 @@ pub use state_words::{StateWordArena, StateWordWriter, StateWords};
 mod window_scale_tests;
 #[cfg(all(test, volas_test_work))]
 mod window_work;
+#[cfg(all(test, volas_test_work))]
+mod window_edge_contracts;

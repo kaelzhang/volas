@@ -182,7 +182,7 @@ fn rolling_mean_std_each[const BOLLINGER: bool]::[BOLLINGER](
             if x.is_finite() { moments.update(x, true); }
         }
         let full = i + 1 >= period;
-        if full
+        if !BOLLINGER && full
             && !bad.has_any()
             && run != period
             && overflow_count == 0
@@ -211,7 +211,7 @@ fn rolling_mean_std_each[const BOLLINGER: bool]::[BOLLINGER](
                     }
                     moments
                 });
-                moments.try_readout(period, spill)
+                Ok(moments.readout(period))
             } else {
                 let variance = amort.get_or_insert_with(|| UnanchoredVariance::with_budget(spill));
                 variance.try_advance(i, period, n, &|j| data[j])

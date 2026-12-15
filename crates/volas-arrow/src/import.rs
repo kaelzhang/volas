@@ -29,7 +29,8 @@ pub struct ImportOptions {
     /// `true` takes an owned snapshot. Layout conversion allocates new buffers.
     pub copy: bool,
     /// The materialization peak includes final column storage, any masks built for
-    /// borrowed columns, and the largest batch's alignment copies. `None` sets the
+    /// borrowed columns, and the largest batch's alignment copies. Stream imports
+    /// also include their owned batch and column directories. `None` sets the
     /// budget to the host's physical memory, which a larger value does not raise.
     pub max_bytes: Option<u64>,
     /// Whether to mark present floating-point NaNs as missing.
@@ -50,7 +51,7 @@ impl ImportOptions {
     pub(crate) fn data_options(self) -> BudgetImportOptions {
         BudgetImportOptions {
             copy: self.copy,
-            nan_to_na: self.nan_to_na == FloatNaNMode::AsNA,
+            nan_to_na: self.nan_to_na,
         }
     }
 }
@@ -61,22 +62,36 @@ pub struct BudgetImportOptions {
     /// Whether to take an owned snapshot of buffers that could otherwise be borrowed.
     pub copy: bool,
     /// Whether to mark present floating-point NaNs as missing.
-    pub nan_to_na: bool,
-}
-
-impl BudgetImportOptions {
-    fn nan_mode(self) -> FloatNaNMode {
-        if self.nan_to_na {
-            FloatNaNMode::AsNA
-        } else {
-            FloatNaNMode::Preserve
-        }
-    }
+    pub nan_to_na: FloatNaNMode,
 }
 
 pub(crate) enum ImportBudget<'a> {
     Standalone(Option<u64>),
     Caller(&'a mut MemoryBudget),
+}
+
+impl ImportBudget<'_> {
+    pub(crate) fn run<T>(
+        self,
+        run: impl FnOnce(&mut MemoryBudget, bool) -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Standalone(max_bytes) => run(&mut MemoryBudget::with_cap(max_bytes), true),
+            Self::Caller(budget) => run(budget, false),
+        }
+    }
+}
+
+/// Admit one peak using the public standalone error or the caller ledger's error.
+pub(crate) fn check_import_peak(
+    budget: &MemoryBudget, standalone: bool, rows: usize, peak: u128, role: &'static str,
+) -> Result<()> {
+    if standalone {
+        if let Some(message) = budget.over_budget_message(peak, "the Arrow import", "max_bytes") {
+            return Err(VolasError::Value(message));
+        }
+    }
+    budget.check_transient(rows, peak, role)
 }
 
 /// Import immutable Arrow data, borrowing matching buffers by default.
@@ -101,6 +116,7 @@ pub(crate) fn column_from_arrow_with(src: &ArrayRef, options: ImportOptions) -> 
 }
 
 /// One column of Arrow data an import reads.
+#[repr(C)]
 pub(crate) enum Imported {
     /// Validated, with every buffer where Rust borrows it.
     Readable(ArrayRef),
@@ -184,13 +200,21 @@ pub(crate) fn materialize_column(
     options: BudgetImportOptions,
     budget: ImportBudget<'_>,
 ) -> Result<Column> {
-    if let Some((src, layout)) = borrowable(&column, true, options) {
-        if !options.nan_to_na && src.null_count() == 0 && matches!(layout, Shared::F64 | Shared::F32) {
-            return borrow_values(src, layout, Validity::dense());
-        }
+    if let Some(borrowed) = dense_float_borrow(&column, options) {
+        return borrowed;
     }
-    materialize_batches(vec![vec![column]], 0, options, budget)
-        .map(|mut cols| cols.swap_remove(0))
+    let rows = column.len();
+    budget.run(|budget, standalone| {
+        materialize_batches([[column]], rows, options, budget, standalone, "Arrow import")
+            .map(|mut cols| cols.swap_remove(0))
+    })
+}
+
+fn dense_float_borrow(column: &Imported, options: BudgetImportOptions) -> Option<Result<Column>> {
+    let (src, layout) = borrowable(column, true, options)?;
+    (options.nan_to_na == FloatNaNMode::Preserve
+        && src.null_count() == 0 && matches!(layout, Shared::F64 | Shared::F32))
+        .then(|| borrow_values(src, layout, Validity::dense()))
 }
 
 /// Exact `(peak, retained)` bytes for one column, including all chunks and
@@ -202,9 +226,9 @@ pub fn column_import_budget(
     if inputs.is_empty() {
         return Ok((0, 0));
     }
-    check_column_chunks(inputs)?;
-    let batches = inputs.iter().map(|input| std::slice::from_ref(input.imported()));
-    let planned = plan_import(batches, 0, options)?;
+    let rows = check_column_chunks(inputs)?;
+    let batches = inputs.iter().map(AsRef::as_ref);
+    let planned = plan_import(batches, rows, options, "Arrow import")?;
     Ok((planned.buffers.peak_bytes(), planned.buffers.persistent_bytes()))
 }
 
@@ -213,59 +237,65 @@ pub fn column_from_inputs_in_budget(
     inputs: Vec<crate::ArrowInput>,
     options: BudgetImportOptions,
     budget: &mut MemoryBudget,
+    role: &'static str,
 ) -> Result<Column> {
-    check_column_chunks(&inputs)?;
-    let mut batches = reserved(inputs.len())?;
-    for input in inputs {
-        batches.push([input.into_imported()]);
+    import_column_inputs(inputs, options, budget, role)
+}
+
+pub(crate) fn import_column_inputs(
+    inputs: impl AsRef<[crate::ArrowInput]> + IntoIterator<Item = crate::ArrowInput>,
+    options: BudgetImportOptions,
+    budget: &mut MemoryBudget,
+    role: &'static str,
+) -> Result<Column> {
+    let rows = check_column_chunks(inputs.as_ref())?;
+    if let [input] = inputs.as_ref() {
+        if let Some(borrowed) = dense_float_borrow(input.imported(), options) {
+            return borrowed;
+        }
     }
-    materialize_batches(batches, 0, options, ImportBudget::Caller(budget))
+    materialize_batches(inputs, rows, options, budget, false, role)
         .map(|mut cols| cols.swap_remove(0))
 }
 
-fn check_column_chunks(inputs: &[crate::ArrowInput]) -> Result<()> {
-    if let Some(first) = inputs.first() {
-        if inputs.iter().skip(1).any(|input| {
-            input.schema() != first.schema()
-                || input.imported().data_type() != first.imported().data_type()
-        }) {
+fn check_column_chunks(inputs: &[crate::ArrowInput]) -> Result<usize> {
+    let Some(first) = inputs.first() else { return Ok(0) };
+    inputs.iter().try_fold(0usize, |rows, input| {
+        if first.schema() != input.schema() || first.imported().data_type() != input.imported().data_type() {
             return Err(VolasError::DType("Arrow chunks must share a column schema".into()));
         }
-    }
-    Ok(())
+        rows.checked_add(input.rows())
+            .ok_or_else(|| volas_core::materialization::capacity_overflow("Arrow chunk row count"))
+    })
 }
 
-/// Plan at least one batch, then check the standalone limit before admission.
+impl AsRef<[Imported]> for crate::ArrowInput {
+    fn as_ref(&self) -> &[Imported] {
+        std::slice::from_ref(self.imported())
+    }
+}
+
+/// Plan the import and admit it while its input directory is still funded.
 pub(crate) fn materialize_batches<B: AsRef<[Imported]>>(
-    batches: Vec<B>,
+    batches: impl AsRef<[B]> + IntoIterator<Item = B>,
     rows: usize,
     options: BudgetImportOptions,
-    budget: ImportBudget<'_>,
+    budget: &mut MemoryBudget,
+    standalone: bool,
+    role: &'static str,
 ) -> Result<Vec<Column>> {
-    let planned = plan_import(batches.iter().map(AsRef::as_ref), rows, options)?;
-    let mut standalone;
-    let budget = match budget {
-        ImportBudget::Standalone(max_bytes) => {
-            standalone = standalone_import_budget(max_bytes, planned.buffers.peak_bytes())?;
-            &mut standalone
-        }
-        ImportBudget::Caller(budget) => budget,
-    };
-    admit_and_materialize(batches, planned, options.nan_mode(), budget)
-}
-
-fn standalone_import_budget(max_bytes: Option<u64>, peak: u128) -> Result<MemoryBudget> {
-    let budget = MemoryBudget::with_cap(max_bytes);
-    if let Some(message) = budget.over_budget_message(peak, "the Arrow import", "max_bytes") {
-        return Err(VolasError::Value(message));
+    let planned = plan_import(batches.as_ref().iter().map(AsRef::as_ref), rows, options, role)?;
+    // Caller refusals use MaterializationPlan's original row-count diagnostic.
+    if standalone {
+        check_import_peak(budget, true, rows, planned.buffers.peak_bytes(), role)?;
     }
-    Ok(budget)
+    admit_and_materialize(batches, planned, options.nan_to_na, budget)
 }
 
 /// Admit final storage and the largest batch's alignment copies, then write and
 /// release one producer batch at a time.
 fn admit_and_materialize<B: AsRef<[Imported]>>(
-    batches: Vec<B>,
+    batches: impl IntoIterator<Item = B>,
     planned: Planned,
     mode: FloatNaNMode,
     budget: &mut MemoryBudget,
@@ -278,7 +308,7 @@ fn admit_and_materialize<B: AsRef<[Imported]>>(
         Some(slot) => admitted.workspace(slot)?,
         None => fallback_workspace,
     };
-    let mut builds = reserved(columns.len())?;
+    let mut builds = reserve_entries(columns.len(), "Arrow import entries")?;
     for (storage, slot) in columns {
         builds.push(match storage {
             Storage::Borrow { src, layout, mask } => {
@@ -291,7 +321,7 @@ fn admit_and_materialize<B: AsRef<[Imported]>>(
         // Scratch and producer references fall out of scope before the next batch.
         let mut live = 0;
         let batch = batch.as_ref();
-        let mut readable = reserved(batch.len())?;
+        let mut readable = reserve_entries(batch.len(), "Arrow import entries")?;
         for column in batch {
             readable.push(column.readable(&scratch, &mut live)?);
         }
@@ -301,7 +331,7 @@ fn admit_and_materialize<B: AsRef<[Imported]>>(
             }
         }
     }
-    let mut output = reserved(builds.len())?;
+    let mut output = reserve_entries(builds.len(), "Arrow import entries")?;
     for build in builds {
         output.push(match build {
             Build::Borrowed(column) => column,
@@ -313,13 +343,11 @@ fn admit_and_materialize<B: AsRef<[Imported]>>(
     Ok(output)
 }
 
-fn reserved<T>(len: usize) -> Result<Vec<T>> {
-    const ROLE: &str = "Arrow import entries";
+pub(crate) fn reserve_entries<T>(len: usize, role: &'static str) -> Result<Vec<T>> {
     std::alloc::Layout::array::<T>(len)
-        .map_err(|_| volas_core::materialization::capacity_overflow(ROLE))?;
+        .map_err(|_| volas_core::materialization::capacity_overflow(role))?;
     let mut values = Vec::new();
-    values.try_reserve_exact(len)
-        .map_err(|_| volas_core::materialization::reservation_error(len, ROLE))?;
+    volas_core::reserve_row_storage(len, role, |n| values.try_reserve_exact(n))?;
     Ok(values)
 }
 
@@ -351,14 +379,15 @@ fn plan_import<'a>(
     batches: impl ExactSizeIterator<Item = &'a [Imported]> + Clone,
     rows: usize,
     options: BudgetImportOptions,
+    role: &'static str,
 ) -> Result<Planned> {
     let first = batches.clone().next().ok_or_else(|| {
         VolasError::Value("expected at least one Arrow batch".into())
     })?;
     let single = batches.len() == 1;
-    let mode = options.nan_mode();
-    let mut buffers = MaterializationPlan::new("Arrow import", rows);
-    let mut columns = reserved(first.len())?;
+    let mode = options.nan_to_na;
+    let mut buffers = MaterializationPlan::new(role, rows);
+    let mut columns = reserve_entries(first.len(), "Arrow import entries")?;
     for (i, column) in first.iter().enumerate() {
         let (storage, kind, sharing) = if let Some((src, layout)) = borrowable(column, single, options) {
             let mask = column.needs_validity(mode)?;
@@ -366,8 +395,7 @@ fn plan_import<'a>(
             (Storage::Borrow { src: src.clone(), layout, mask }, kind, sharing)
         } else {
             let chunks = || batches.clone().map(move |batch| &batch[i]);
-            let height = chunks().fold(0usize, |rows, chunk| rows.saturating_add(chunk.len()));
-            let owned = Owned::plan(column.data_type(), height, chunks(), mode)?;
+            let owned = Owned::plan(column.data_type(), rows, chunks(), mode)?;
             let kind = owned.storage();
             (Storage::Own(owned), kind, SharingMode::Owned)
         };
@@ -408,12 +436,16 @@ fn borrowable(
     options: BudgetImportOptions,
 ) -> Option<(&ArrayRef, Shared)> {
     column.array().filter(|_| single && !options.copy)
-        .and_then(|src| shared(src).map(|layout| (src, layout)))
+        .and_then(|src| shared(src.data_type()).map(|layout| (src, layout)))
 }
 
 /// Matching values can be borrowed while validity is rebuilt independently.
-fn shared(src: &ArrayRef) -> Option<Shared> {
-    match src.data_type() {
+pub(crate) fn can_borrow_type(dtype: &DataType) -> bool {
+    shared(dtype).is_some()
+}
+
+fn shared(dtype: &DataType) -> Option<Shared> {
+    match dtype {
         DataType::Float64 => Some(Shared::F64),
         DataType::Float32 => Some(Shared::F32),
         DataType::Int64 => Some(Shared::I64),
@@ -463,14 +495,20 @@ mod tests {
         let host = volas_core::host_memory();
         let host_peak = u128::from(host);
         let limit = |max_bytes| ImportOptions { max_bytes, ..ImportOptions::default() };
-        assert_eq!(standalone_import_budget(None, host_peak).unwrap().limit(), host_peak);
-        let error = standalone_import_budget(None, host_peak + 1).unwrap_err();
+        let guard = |cap, peak| {
+            ImportBudget::Standalone(cap).run(|budget, standalone| {
+                check_import_peak(budget, standalone, 0, peak, "Arrow import")?;
+                Ok(budget.limit())
+            })
+        };
+        assert_eq!(guard(None, host_peak).unwrap(), host_peak);
+        let error = guard(None, host_peak + 1).unwrap_err();
         let expected = format!("would materialize {} bytes, over the host's physical memory of {host} bytes", host_peak + 1);
         assert!(matches!(&error, VolasError::Value(msg) if msg.contains(&expected)), "{error}");
-        let error = standalone_import_budget(Some(u64::MAX), host_peak + 1).unwrap_err();
+        let error = guard(Some(u64::MAX), host_peak + 1).unwrap_err();
         assert!(matches!(&error, VolasError::Value(msg) if msg.contains("physical memory")), "{error}");
-        assert_eq!(standalone_import_budget(Some(10), 10).unwrap().limit(), 10);
-        let error = standalone_import_budget(Some(10), 11).unwrap_err();
+        assert_eq!(guard(Some(10), 10).unwrap(), 10);
+        let error = guard(Some(10), 11).unwrap_err();
         assert!(matches!(&error, VolasError::Value(msg) if msg.contains("would materialize 11 bytes, over max_bytes=10")), "{error}");
         assert_eq!(ImportOptions::default(), limit(None));
     }

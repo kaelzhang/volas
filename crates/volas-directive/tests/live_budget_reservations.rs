@@ -79,7 +79,7 @@ fn try_clone_cow_divergence_never_exceeds_cap_and_refunds_on_drop() {
         &mut budget,
     )
     .unwrap();
-    let base_bytes = base.retained_bytes();
+    let base_bytes = base.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(budget.committed(), base_bytes);
     let mut clones = Vec::new();
     let mut hit_cap = false;
@@ -114,7 +114,7 @@ fn try_clone_cow_divergence_never_exceeds_cap_and_refunds_on_drop() {
     assert!(hit_cap, "forking beyond cap must return VolasError::Memory");
     // Dropping all clones restores budget to exactly base's retained footprint.
     drop(clones);
-    assert_eq!(budget.committed(), base.retained_bytes());
+    assert_eq!(budget.committed(), base.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     drop(base);
     assert_eq!(budget.committed(), 0);
 }
@@ -132,7 +132,7 @@ fn repeated_slice_rows_drop_refunds_without_leaking() {
         &mut budget,
     )
     .unwrap();
-    let baseline = live.retained_bytes();
+    let baseline = live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(budget.committed(), baseline);
     for _ in 0..500 {
         let sliced = live.slice_rows(0, live.height(), &mut budget).unwrap();
@@ -160,7 +160,7 @@ fn append_rows_and_append_folded_compaction_oom_are_atomic() {
             let h_before = live.height();
             let c_before = budget.committed();
             match live.append_rows(&close_df(&[(100 + step) as f64]), &mut budget) {
-                Ok(()) => assert_eq!(budget.committed(), live.retained_bytes()),
+                Ok(()) => assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap()),
                 Err(VolasError::Memory(_)) => {
                     saw_oom = true;
                     assert_eq!(live.height(), h_before, "OOM append_rows must not mutate height (cap={cap})");
@@ -191,7 +191,7 @@ fn append_rows_and_append_folded_compaction_oom_are_atomic() {
             match live.append_folded(&batch, true, &mut budget) {
                 Ok(()) => {
                     next_label += 1;
-                    assert_eq!(budget.committed(), live.retained_bytes());
+                    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
                 }
                 Err(VolasError::Memory(_)) => {
                     saw_folded_oom = true;
@@ -249,7 +249,7 @@ fn cell_writes_assign_column_with_tf_and_replay_cached_track_reservations() {
     let ast = bind_live_frame(&live, &parse("ema:2").unwrap()).unwrap();
     live.install_computed("ema:2", ast.clone(), IndicatorOptions::default(), &mut budget)
         .unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     live.apply_cell_writes(
         vec![CellWrite {
             col: 0,
@@ -259,7 +259,7 @@ fn cell_writes_assign_column_with_tf_and_replay_cached_track_reservations() {
         &mut budget,
     )
     .unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let mut tf = Box::new(FormingBar::seeded(TimeFrame::Min1, AggSpec::ohlcv(), &df, &mut budget).unwrap());
     live.assign_column_with_tf(
         "extra",
@@ -268,16 +268,16 @@ fn cell_writes_assign_column_with_tf_and_replay_cached_track_reservations() {
         &mut budget,
     )
     .unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes() + tf.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap() + tf.retained_bytes_in_budget(&mut volas_core::MemoryBudget::host_default()).unwrap());
     drop(tf);
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     live.refresh_cached(Some("ema:2"), &mut budget).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     live.compact_to(2, &mut budget).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     checkpoints::revisit_close_from(&mut live, 0, &mut budget);
     live.refresh_cached(Some("ema:2"), &mut budget).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     drop(live);
     assert_eq!(budget.committed(), 0);
 }
@@ -297,7 +297,7 @@ fn retained_bytes_is_bounded_by_independent_global_alloc_delta() {
     )
     .unwrap();
     let after_heap = thread_live_bytes();
-    let retained = live.retained_bytes();
+    let retained = live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(budget.committed(), retained);
     let min_expected = (3 * n * std::mem::size_of::<f64>()) as u128;
     assert!(
@@ -326,27 +326,27 @@ fn streaming_mutations_refund_the_entire_shared_budget_on_drop() {
     )
     .unwrap();
     assert_eq!(budget.committed(), live.reservation_bytes() + budget.state_committed());
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     live.append_rows(&indexed_close_df(&[6], &[16.0]), &mut budget).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     live.append_folded(&indexed_close_df(&[6, 7], &[16.5, 17.0]), true, &mut budget).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     live.refresh_cached(None, &mut budget).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let expr_ast = bind_live_frame(&live, &parse("close + 1").unwrap()).unwrap();
     live.install_computed("close + 1", expr_ast, opts, &mut budget).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let mom_ast = bind_live_frame(&live, &parse("mom:1").unwrap()).unwrap();
     let _ = live.cache_new("mom:1", &mom_ast, opts, &mut budget).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let _ = live.materialize_refresh_with("ema:3", &mut budget, |_, cached, _| Ok(cached), |error| error).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let _ = live
         .project_columns(&["close".into(), "ema:3".into()], None, &mut budget)
         .unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
-    let _ = live.evaluate_visible_in("close + 1", opts, &mut budget).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
+    let _ = live.with_evaluated_visible_in("close + 1", None, opts, &mut budget, |column, _| Ok(column), |error| error).unwrap();
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     live.apply_cell_writes(
         vec![CellWrite {
             col: 0,
@@ -356,7 +356,7 @@ fn streaming_mutations_refund_the_entire_shared_budget_on_drop() {
         &mut budget,
     )
     .unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     live.assign_column_with_tf(
         "tag",
         Column::f64(vec![1.0; live.logical_range().1]),
@@ -364,11 +364,11 @@ fn streaming_mutations_refund_the_entire_shared_budget_on_drop() {
         &mut budget,
     )
     .unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let _ = live.maybe_compact_in(&mut budget).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     live.compact_to(live.height().saturating_sub(1), &mut budget).unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let cloned = live.try_clone(&mut budget).unwrap();
     let sliced = live.slice_rows(0, live.height(), &mut budget).unwrap();
     assert_eq!(
@@ -380,7 +380,7 @@ fn streaming_mutations_refund_the_entire_shared_budget_on_drop() {
     );
     drop(sliced);
     drop(cloned);
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     drop(live);
     assert_eq!(budget.committed(), 0);
 }
@@ -407,7 +407,7 @@ fn global_alloc_resident_heap_is_bounded_by_committed_after_appends_and_compacti
     let after_append_heap = thread_live_bytes();
     let append_delta = (after_append_heap - before_heap).max(0) as u128;
     let committed_append = budget.committed();
-    assert_eq!(committed_append, live.retained_bytes());
+    assert_eq!(committed_append, live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     assert!(
         append_delta <= committed_append.saturating_add(8 * 1024),
         "live heap delta {append_delta} exceeded committed {committed_append} + slack after appends"
@@ -416,7 +416,7 @@ fn global_alloc_resident_heap_is_bounded_by_committed_after_appends_and_compacti
     let after_compact_heap = thread_live_bytes();
     let compact_delta = (after_compact_heap - before_heap).max(0) as u128;
     let committed_compact = budget.committed();
-    assert_eq!(committed_compact, live.retained_bytes());
+    assert_eq!(committed_compact, live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     assert!(
         compact_delta <= committed_compact.saturating_add(8 * 1024),
         "live heap delta {compact_delta} exceeded committed {committed_compact} + slack after compact_to"
@@ -443,7 +443,7 @@ fn shared_budget_multi_frame_and_forked_clones_never_under_count() {
         match LiveFrame::bounded(close_df(&ma_seed), 100, &["ma:4000"], opts, &mut budget) {
             Ok(f) => {
                 frames.push(f);
-                let sum_retained: u128 = frames.iter().map(LiveFrame::retained_bytes).sum();
+                let sum_retained: u128 = frames.iter().map(|frame| frame.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap()).sum();
                 assert!(
                     budget.committed() >= sum_retained,
                     "committed {} < sum_retained {sum_retained}",
@@ -478,8 +478,8 @@ fn shared_budget_multi_frame_and_forked_clones_never_under_count() {
                     break;
                 }
                 clones.push(forked);
-                let sum_retained = base.retained_bytes()
-                    + clones.iter().map(LiveFrame::retained_bytes).sum::<u128>();
+                let sum_retained = base.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap()
+                    + clones.iter().map(|frame| frame.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap()).sum::<u128>();
                 assert!(
                     clone_budget.committed() >= sum_retained,
                     "forked committed {} < sum_retained {sum_retained}",
@@ -496,7 +496,7 @@ fn shared_budget_multi_frame_and_forked_clones_never_under_count() {
     }
     assert!(hit_clone_cap, "forking clones must hit 64KiB cap");
     drop(base);
-    let remaining_retained: u128 = clones.iter().map(LiveFrame::retained_bytes).sum();
+    let remaining_retained: u128 = clones.iter().map(|frame| frame.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap()).sum();
     assert!(
         clone_budget.committed() >= remaining_retained,
         "after dropping base, committed {} < remaining_retained {remaining_retained}",
@@ -510,10 +510,10 @@ fn shared_budget_multi_frame_and_forked_clones_never_under_count() {
     let mut cross = LiveFrame::bounded(close_df(&ema_seed), 6, &["ema:10"], opts, &mut budget_a).unwrap();
     cross.append_rows(&close_df(&[99.0]), &mut budget_b).unwrap();
     assert!(
-        budget_b.committed() >= cross.retained_bytes(),
+        budget_b.committed() >= cross.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap(),
         "cross-budget committed {} < retained {}",
         budget_b.committed(),
-        cross.retained_bytes()
+        cross.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap()
     );
     drop(cross);
     assert_eq!(budget_a.committed(), 0);
@@ -591,7 +591,7 @@ fn untracked_and_cross_budget_cap_sweep_atomicity_across_live_entries() {
             assert_eq!(b.committed(), 0);
             assert_eq!(b_old.committed(), 0);
         }
-        // assign_column_with_tf (routes through set_data_column_in)
+        // Whole-column assignment.
         {
             let mut live = LiveFrame::new(close_df(&seed)).unwrap();
             let before = live.frame().try_clone().unwrap();
@@ -713,7 +713,7 @@ fn recursive_install_refunds_capacity_at_and_above_the_first_anchor() {
                 let ast = bind_live_frame(&live, &parse(expr).unwrap()).unwrap();
                 live.install_computed(expr, ast, IndicatorOptions::default(), &mut budget).unwrap();
                 let bytes = budget.committed();
-                assert_eq!(bytes, live.retained_bytes(), "{expr}, {n} rows");
+                assert_eq!(bytes, live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap(), "{expr}, {n} rows");
                 assert!(bytes >= (2 * n * size_of::<f64>()) as u128);
                 assert!((thread_live_bytes() - baseline) as u128 <= bytes + 8 * 1024);
                 assert_eq!(live.frame().column(expr).unwrap().get_f64(n - 1), 8.0);

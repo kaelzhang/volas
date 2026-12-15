@@ -232,6 +232,12 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     /// Assignment/append conversion with a fixed target dtype.
     #[inline]
     pub(crate) fn write(&self, target: DType) -> PyResult<Column> {
+        self.write_in_budget(target, &mut volas_core::MemoryBudget::host_default())
+    }
+
+    pub(crate) fn write_in_budget(
+        &self, target: DType, budget: &mut volas_core::MemoryBudget,
+    ) -> PyResult<Column> {
         if self.is_missing_symbol() {
             self.require_missing_operand_dtype(target)?;
             return Column::na_of(target, 1).map_err(pyerr);
@@ -253,16 +259,20 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                         None => return Err(pyerr(VolasError::DType("expected a number".into()))),
                     },
                 };
-                source
-                    .convert_lossless(target, &mut volas_core::MemoryBudget::host_default())
-                    .map_err(pyerr)
+                if source.dtype() == target {
+                    return Ok(source);
+                }
+                let mut scope = budget.scope();
+                scope.charge_persistent(1, source.allocated_bytes(), "assignment scalar source")
+                    .map_err(pyerr)?;
+                source.convert_lossless(target, &mut scope).map_err(pyerr)
             }
             DType::Bool => self.bool_cell(),
             DType::Utf8 => {
                 let s = self
                     .text()?
                     .ok_or_else(|| pyerr(VolasError::DType("expected a string".into())))?;
-                crate::sequence::repeated_str_column(s, 1, None)
+                crate::sequence::repeated_str_column_in(s, 1, None, budget)
             }
             DType::Datetime => Self::datetime_cell(self.datetime()?),
         }

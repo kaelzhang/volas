@@ -100,7 +100,7 @@ impl AdmittedWorkspace {
     ) -> Result<&super::state::StateShare<super::state::Capacity>> {
         self.state_capacity
             .as_ref()
-            .ok_or_else(|| reservation_error(1, role))
+            .ok_or_else(|| super::state::state_protocol_error(role, "workspace has no state ledger"))
     }
 
     pub(super) fn state_budget(&self) -> Option<&super::state::StateShare<super::state::Capacity>> {
@@ -506,7 +506,8 @@ impl AdmittedPlan {
             .checked_add(additional)
             .ok_or_else(|| crate::materialization::capacity_overflow(self.role))?;
         let charged = if needed > vec.capacity() {
-            (needed as u128).saturating_mul(std::mem::size_of::<T>() as u128)
+            std::alloc::Layout::array::<T>(needed)
+                .map_err(|_| super::capacity_overflow(self.role))?.size() as u128
         } else {
             0
         };

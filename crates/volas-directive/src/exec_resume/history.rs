@@ -14,8 +14,8 @@ use volas_compute::IndicatorOptions;
 
 mod binding;
 mod retention;
-use retention::{bounded_raw_history, join_raw, RawInputs, RawMarks};
-pub use retention::raw_checkpoint_extent_is_valid;
+use retention::{bounded_raw_history, join_raw, RawMarks};
+pub use retention::{checkpoint_raw_row_limit, raw_checkpoint_extent_is_valid};
 pub(crate) use retention::{
     checkpoint_in, checkpoint_retained_window, checkpoint_since, replay_anchored_prefix,
     replay_raw_anchors, replay_raw_in, replay_raw_states, replay_rebound_raw,
@@ -35,7 +35,7 @@ pub use binding::{
 
 /// Propagate schema, policy and allocation errors through checkpoint replay.
 #[inline]
-pub(crate) fn propagate_memory<T>(result: Result<T>) -> Result<Option<T>> {
+pub(crate) fn replay_or_decline<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(
@@ -254,23 +254,6 @@ fn checkpoint_words<'a>(
     })
 }
 
-/// Replay through the frame's row `end - 1` and preserve its boundary state.
-/// `since` is the absolute first row of the directive's history.
-#[doc(hidden)]
-pub fn replay_in_budget(
-    df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: usize, budget: &mut MemoryBudget,
-) -> Result<Option<(Column, Checkpoint)>> {
-    let node = crate::bind::bind_for_execution(df, node)?;
-    let ws = budget.workspace("directive replay");
-    let frame = Frame::new(df, &ws).with_options(cp.binding().options);
-    let frame = if cp.state.is_some() { frame.with_resident(checkpoint_bytes(cp)) } else { frame };
-    let (values, point) = continued!(replay_in(frame, &node, cp, end, since)?);
-    let raw_bytes = if cp.state.is_none() { checkpoint_bytes(cp) } else { 0 };
-    let frame = frame.with_resident(values.allocated_bytes() + raw_bytes);
-    let point = retain_checkpoint(frame, &node, point, frame.origin() + end)?;
-    Ok(Some((values, point)))
-}
-
 pub(crate) fn replay_in(df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, since: usize) -> Result<Option<(Column, Checkpoint)>> {
     Ok(replay_for(df, node, cp, end, since, 0)?
         .map(|replayed| (replayed.values, replayed.point)))
@@ -333,7 +316,7 @@ pub(crate) fn replay_live_in(
             }
         };
         let Some(before) = to_live(before, values.allocated_bytes())? else { return Ok(None); };
-        let before_bytes = before.as_ref().map_or(0, Vec::capacity) as u128 * 8;
+        let before_bytes = before.as_ref().map_or(0, Vec::capacity) as u128 * size_of::<f64>() as u128;
         let Some(after) = to_live(after, values.allocated_bytes() + before_bytes)? else { return Ok(None); };
         return Ok(Some((values, after, before)));
     }
@@ -349,7 +332,7 @@ pub(crate) fn replay_live_in(
             }
             None => None,
         };
-        let live = before.as_ref().map_or(0, Vec::capacity) as u128 * 8;
+        let live = before.as_ref().map_or(0, Vec::capacity) as u128 * size_of::<f64>() as u128;
         let Some(replayed_end) = replay_for(initial, node, cp, end, since, live)? else {
             return Ok(None);
         };
@@ -375,7 +358,7 @@ pub(crate) fn replay_live_in(
         None => None,
     };
     let live = values.allocated_bytes()
-        + before.as_ref().map_or(0, Vec::capacity) as u128 * 8
+        + before.as_ref().map_or(0, Vec::capacity) as u128 * size_of::<f64>() as u128
         + checkpoint_bytes(&prev_point);
     let Some(replayed_last) = replay_for(initial, node, &prev_point, end, since, live)? else {
         return Ok(None);
@@ -387,7 +370,7 @@ pub(crate) fn replay_live_in(
         }
         None => None,
     };
-    let after_bytes = after.as_ref().map_or(0, Vec::capacity) as u128 * 8;
+    let after_bytes = after.as_ref().map_or(0, Vec::capacity) as u128 * size_of::<f64>() as u128;
     let resident = live - values.allocated_bytes()
         + after_bytes + replayed_last.values.allocated_bytes() + checkpoint_bytes(&replayed_last.point);
     let mut budget = df.with_resident(resident).sub_budget(end)?;
@@ -442,14 +425,13 @@ fn replay_for(
         let ws = df.storage();
         let (empty, bytes) = df.slice_data_for_execution(first, first, &ws, live_bytes)?;
         let frame = df.sliced(&empty, first).with_resident(bytes.saturating_add(live_bytes));
-        let values = continued!(propagate_memory(crate::exec::evaluate_node(frame, node.node()))?);
+        let values = continued!(replay_or_decline(crate::exec::evaluate_node(frame, node.node()))?);
         let copy_workspace = frame.with_resident(values.allocated_bytes()).storage();
         let copy = frame.with_resident(values.allocated_bytes());
+        let point = clone_checkpoint_in(copy, cp)?;
         if cp.observation_positions().is_some() {
-            let point = clone_checkpoint_in(copy, cp)?;
             return Ok(Some(Replayed { values, point, copy_workspace }));
         }
-        let point = clone_checkpoint_in(copy, cp)?;
         let binding = source_binding(df, node, cp.binding().history_start, end)?;
         let mut proof_budget = frame.with_resident(values.allocated_bytes()).sub_budget(1)?;
         let point = match point.state {
@@ -487,21 +469,21 @@ fn replay_for(
     }
     let raw_resident = if df.proof().is_none() { checkpoint_bytes(cp) } else { 0 };
     let mut budget = df.with_resident(raw_resident).sub_budget(end)?;
-    let Some(RawInputs { frame: joined, origin, held, admitted, resident, .. }) = join_raw(df, node, cp, end, RawMarks::None, live_bytes, &mut budget)?
+    let Some(inputs) = join_raw(df, node, cp, end, RawMarks::None, live_bytes, &mut budget)?
     else { return Ok(None); };
-    let frame = Frame::new(&joined, &admitted.storage).with_origin(origin).with_proof_opt(df.proof()).with_resident(resident).with_options(df.options());
+    let frame = inputs.execution_frame(df);
     if cp.observation_positions().is_some() {
-        let (values, point) = window_history::replay(frame, node, cp, Some(joined.height()))?;
+        let (values, point) = window_history::replay(frame, node, cp, Some(inputs.frame.height()))?;
         let point = point.expect("requested window checkpoint");
-        let copy_workspace = admitted.storage.with_resident(live_bytes + values.allocated_bytes() + checkpoint_bytes(&point));
+        let copy_workspace = inputs.admitted.storage.with_resident(live_bytes + values.allocated_bytes() + checkpoint_bytes(&point));
         return Ok(Some(Replayed { values, point, copy_workspace }));
     }
-    let Some((values, state, _, _)) = propagate_memory(super::states::execute_marked(frame, node, &[]))?
+    let Some((values, state, _, _)) = replay_or_decline(super::states::execute_marked(frame, node, &[]))?
     else { return Ok(None); };
     let frame = frame.with_resident(values.allocated_bytes());
-    let Some(point) = checkpoint_in(frame, node, state, joined.height(), true)? else { return Ok(None); };
-    let tail = slice_column(frame.with_resident(checkpoint_bytes(&point)), &values, held, joined.height())?;
-    let copy_workspace = admitted.storage.with_resident(live_bytes + tail.allocated_bytes() + checkpoint_bytes(&point));
+    let Some(point) = checkpoint_in(frame, node, state, inputs.frame.height(), true)? else { return Ok(None); };
+    let tail = slice_column(frame.with_resident(checkpoint_bytes(&point)), &values, inputs.held, inputs.frame.height())?;
+    let copy_workspace = inputs.admitted.storage.with_resident(live_bytes + tail.allocated_bytes() + checkpoint_bytes(&point));
     Ok(Some(Replayed { values: tail, point, copy_workspace }))
 }
 

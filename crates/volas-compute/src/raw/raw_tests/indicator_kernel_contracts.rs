@@ -17,7 +17,9 @@ fn ordinary_and_settled_means_share_the_quotient() {
 fn uniform_capture_does_not_reallocate_each_mark() {
     for count in [32, 64, 256] {
         let width = 120;
-        let (retained, peak) = KernelPoints::uniform_capture_bytes(count, width);
+        let quoted = KernelPoints::uniform_capture_bytes(count, width);
+        let expected = (count * (size_of::<(usize, std::ops::Range<usize>)>() + width * size_of::<f64>())) as u128;
+        assert_eq!(quoted, expected);
         let ws = || crate::raw::codec_test_support::workspace();
         let mut points = KernelPoints::try_with_uniform_workspace(count, width, ws()).unwrap();
         let mut allocated = points.allocated_bytes();
@@ -34,9 +36,9 @@ fn uniform_capture_does_not_reallocate_each_mark() {
             }
             previous = bytes;
         }
-        assert_eq!(allocated, retained);
+        assert_eq!(allocated, quoted);
         assert_eq!(copied, 0);
-        assert!(observed <= peak);
+        assert!(observed <= quoted);
         for (index, (end, words)) in points.iter().enumerate() {
             assert_eq!(end, index + 1);
             assert_eq!(words, &[end as f64; 120]);

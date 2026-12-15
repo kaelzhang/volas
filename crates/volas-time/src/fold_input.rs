@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use volas_core::materialization::state::{share_bytes, StateShare};
 use volas_core::{
     dataframe::PreparedRowAppend, index::RowPlan, reserve_rows, AdmittedPlan, BufferKind, Column,
     CombineOp, DType, DataFrame, FoldPlan, Index, Lifetime, MaterializationPlan, MemoryBudget,
@@ -11,7 +12,6 @@ use volas_core::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SourceColumn {
-    name: String,
     dtype: DType,
     op: CombineOp,
 }
@@ -20,7 +20,7 @@ struct SourceColumn {
 #[derive(Clone, Debug)]
 pub(crate) struct FoldLayout {
     raw: Arc<Vec<String>>,
-    source: Arc<Vec<SourceColumn>>,
+    source: StateShare<Vec<SourceColumn>>,
     options: ReductionOptions,
 }
 
@@ -94,38 +94,41 @@ impl BarReduction<'_> {
 
 impl FoldLayout {
     /// Bind the aggregation to the raw schema. Projection checks output dtypes.
-    pub(crate) fn new(
+    pub(crate) fn new_in_budget(
         raw: &DataFrame,
         operation: impl Fn(&str) -> CombineOp,
         options: ReductionOptions,
+        budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        let mut source = reserve_rows(raw.width(), "fold source columns")?;
+        const ROLE: &str = "fold source columns";
+        let mut scope = budget.scope();
+        scope.charge_persistent(raw.width(), Self::directory_bytes(raw.width()), ROLE)?;
+        let mut source = reserve_rows(raw.width(), ROLE)?;
         for (name, col) in raw.names().iter().zip(raw.columns()) {
             let op = operation(name);
             let dtype = col.dtype();
-            if !op.supports(dtype) {
-                return Err(op.unsupported(dtype));
-            }
-            source.push(SourceColumn {
-                name: name.clone(),
-                dtype,
-                op,
-            });
+            crate::agg::check_aggregation_dtype(op, name, dtype)?;
+            source.push(SourceColumn { dtype, op });
         }
-        Ok(Self {
-            raw: Arc::clone(raw.names_arc()),
-            source: Arc::new(source),
-            options,
-        })
+        let source = StateShare::try_new(source, None, ROLE)?;
+        scope.commit();
+        Ok(Self { raw: Arc::clone(raw.names_arc()), source, options })
+    }
+
+    fn directory_bytes(capacity: usize) -> u128 {
+        capacity as u128 * size_of::<SourceColumn>() as u128
+            + share_bytes::<Vec<SourceColumn>>() as u128
+    }
+
+    fn retained_bytes(&self) -> u128 {
+        Self::directory_bytes(self.source.get().capacity())
     }
 
     fn check_schema(&self, frame: &DataFrame) -> Result<()> {
-        let mut schema = self.source.iter();
-        for (name, col) in frame.names().iter().zip(frame.columns()) {
-            let expected = schema
-                .next()
-                .filter(|column| &column.name == name)
-                .ok_or_else(schema_error)?;
+        if !Arc::ptr_eq(&self.raw, frame.names_arc()) && self.raw.as_slice() != frame.names() {
+            return Err(schema_error());
+        }
+        for ((name, col), expected) in frame.names().iter().zip(frame.columns()).zip(self.source.get()) {
             if col.dtype() != expected.dtype {
                 return Err(VolasError::DType(format!(
                     "fold column {name:?} requires {}, got {}",
@@ -134,9 +137,6 @@ impl FoldLayout {
                 )));
             }
         }
-        if schema.next().is_some() {
-            return Err(schema_error());
-        }
         Ok(())
     }
 
@@ -144,6 +144,17 @@ impl FoldLayout {
     #[cfg(test)]
     pub(crate) fn matches(&self, frame: &DataFrame) -> bool {
         Arc::ptr_eq(&self.raw, frame.names_arc()) && self.check_schema(frame).is_ok()
+    }
+
+    pub(crate) fn applies_to(
+        &self,
+        raw: &DataFrame,
+        operation: impl Fn(&str) -> CombineOp,
+        options: ReductionOptions,
+    ) -> bool {
+        self.options == options
+            && self.check_schema(raw).is_ok()
+            && self.raw.iter().zip(self.source.get()).all(|(name, col)| operation(name) == col.op)
     }
 
     /// Admit rows against the raw schema, reusing `cache` when the schema and
@@ -156,33 +167,16 @@ impl FoldLayout {
         options: ReductionOptions,
         budget: &mut MemoryBudget,
     ) -> Result<AdmittedBars<'a, 'p>> {
-        let reuse = cache.as_ref().is_some_and(|p| {
-            p.options == options
-                && p.source.iter().all(|col| operation(&col.name) == col.op)
-                && Arc::ptr_eq(&p.raw, raw.names_arc())
-                && p.check_schema(raw).is_ok()
-        });
-        let rows = raw.admit_data_rows_in_budget(rows, budget)?;
+        let reuse = cache.as_ref().is_some_and(|layout| layout.applies_to(raw, &operation, options));
+        let mut scope = budget.scope();
+        let rows = raw.admit_data_rows_in_budget(rows, &mut scope)?;
         if !reuse {
-            *cache = Some(Self::new(raw, operation, options)?);
+            *cache = Some(Self::new_in_budget(raw, operation, options, &mut scope)?);
         }
+        scope.commit();
         Ok(AdmittedBars {
             rows,
             layout: cache.as_ref().expect("checked fold layout"),
-        })
-    }
-
-    /// Admit schema, values and labels against the raw frame.
-    #[cfg(test)]
-    pub(crate) fn admit<'a, 'p>(
-        &'p self,
-        raw: &DataFrame,
-        rows: &'a DataFrame,
-    ) -> Result<AdmittedBars<'a, 'p>> {
-        self.check_schema(raw)?;
-        Ok(AdmittedBars {
-            rows: raw.admit_data_rows(rows)?,
-            layout: self,
         })
     }
 }
@@ -190,6 +184,10 @@ impl FoldLayout {
 impl AdmittedBar<'_, '_> {
     pub(crate) fn rows(&self) -> &DataFrame {
         self.rows.as_ref()
+    }
+
+    pub(crate) fn layout(&self) -> &FoldLayout {
+        self.layout
     }
 
     /// Include the first-bar result buffers in a larger materialization plan.
@@ -205,7 +203,7 @@ impl AdmittedBar<'_, '_> {
             Lifetime::Persistent,
         );
         let mut folds = reserve_rows(rows.width(), "bar fold plans")?;
-        for (source, col) in self.layout.source.iter().zip(rows.columns()) {
+        for (source, col) in self.layout.source.get().iter().zip(rows.columns()) {
             folds.push(
                 groups
                     .plan_fold(mat, col, source.op, self.layout.options, 0, 0)
@@ -220,7 +218,7 @@ impl AdmittedBar<'_, '_> {
     }
 
     pub(crate) fn operation(&self, column: usize) -> Option<CombineOp> {
-        self.layout.source.get(column).map(|column| column.op)
+        self.layout.source.get().get(column).map(|column| column.op)
     }
 
     /// Bind an admitted bar to a raw row landing.

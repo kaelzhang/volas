@@ -71,7 +71,7 @@ impl PreparedCache {
         let ws = budget.workspace("cache install");
         let (values, state, before, anchors) = if let Some(led) = lead {
             let values = budget.transient(|scope| {
-                let resident = led.materialized_lead_bytes();
+                let resident = led.materialized_lead_bytes(scope)?;
                 let values = execute_at_in(&led, led.frame(), 0, &bound, options, resident, scope)?;
                 let offset = input.origin() - led.origin();
                 let workspace = scope.workspace("cache lead output").with_resident(resident);

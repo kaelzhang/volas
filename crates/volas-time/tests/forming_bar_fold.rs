@@ -1,3 +1,8 @@
+#[path = "support/forming_bar.rs"]
+mod forming_bar;
+
+use forming_bar::{capture_checked, restore_raw_period};
+
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_time::{Agg, AggSpec, FoldOutcome, FormingBar, TimeFrame};
 
@@ -216,8 +221,7 @@ fn prepared_fold_checks_each_destination_before_reducing_the_next() {
                     .unwrap_err();
                 if names[0] == "close" {
                     assert!(
-                        matches!(err, VolasError::PrecisionLoss(ref m) if m.contains("close"))
-                            || matches!(err, VolasError::Overflow(_)),
+                        matches!(err, VolasError::PrecisionLoss(ref m) if m.contains("close")),
                         "{err}"
                     );
                 } else {
@@ -294,38 +298,4 @@ fn defer_non_memory_propagates_memory_and_defers_other_errors() {
         volas_core::DType::F64
     );
     assert_eq!(fb_ok.bars().unwrap().column("x").unwrap().get_f64(0), 1.0);
-}
-
-fn restore_raw_period(
-    timeframe: TimeFrame,
-    spec: AggSpec,
-    data: &DataFrame,
-    budget: &mut MemoryBudget,
-) -> volas_core::Result<FormingBar> {
-    let key = match data.index().kind() {
-        IndexKind::Datetime(labels, tz) if !labels.is_empty() => timeframe.period_start(labels[0], tz)?,
-        _ => 0,
-    };
-    FormingBar::from_restored(timeframe, spec, data.try_clone()?, key, None, budget)
-}
-
-fn capture_checked(
-    bar: &mut FormingBar,
-    fine: &DataFrame,
-    tz: &Tz,
-    index_name: Option<&str>,
-    budget: &mut MemoryBudget,
-    mut check: impl FnMut(&str, i64) -> volas_core::Result<()>,
-) -> volas_core::Result<(DataFrame, bool)> {
-    let mut result = None;
-    bar.fold_batch_into(
-        &mut result, fine, tz, index_name, budget,
-        |_, name, value| check(name, value),
-        |result, rows, replaces, _| {
-            *result = Some((rows.try_clone()?, replaces));
-            Ok(())
-        },
-        |error| error,
-    )?;
-    Ok(result.expect("a nonempty fine batch publishes rows"))
 }

@@ -251,7 +251,8 @@ impl Column {
     ///
     /// # Errors
     ///
-    /// Returns [`VolasError::Memory`] if the column exceeds host physical memory.
+    /// Returns [`VolasError::Overflow`] if the column layout cannot be represented
+    /// or [`VolasError::Memory`] if it exceeds host physical memory.
     pub fn na_of(dtype: DType, len: usize) -> Result<Self> {
         crate::materialization::with_single_admitted(
             "missing column values",

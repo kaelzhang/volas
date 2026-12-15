@@ -41,7 +41,7 @@ fn an_expansion_past_what_the_host_holds_is_an_import_error() {
     for column in columns {
         for copy in [false, true] {
             let error = ffi_helpers::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None }).unwrap_err().to_string();
-            assert!(error.contains("cannot reserve 2048 strings of 2147483648 bytes"), "{error}");
+            assert!(error.contains("cannot reserve 2147483648 string bytes"), "{error}");
         }
     }
     // Within what the host holds, the same expansion imports.

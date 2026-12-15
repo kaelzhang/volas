@@ -173,6 +173,34 @@ impl BufferKind {
         Some(owner + bitmap)
     }
 
+    fn layout_fits(self) -> bool {
+        let limit = isize::MAX as u128;
+        match self {
+            Self::FixedColumn { dtype, rows, spare, validity } => {
+                (rows as u128 + spare as u128) * fixed_elem_bytes(dtype) as u128 <= limit
+                    && validity.bytes() <= limit
+            }
+            Self::StrColumn { rows, spare_rows, payload_bytes, spare_bytes, validity } => {
+                (rows as u128 + spare_rows as u128 + 1) * size_of::<i64>() as u128 <= limit
+                    && payload_bytes.saturating_add(spare_bytes) <= limit
+                    && validity.bytes() <= limit
+            }
+            Self::IndexStorage { rows, spare_rows, elem_bytes, str_payload, str_spare } => {
+                (rows as u128 + spare_rows as u128).saturating_mul(elem_bytes as u128) <= limit
+                    && str_payload.saturating_add(str_spare) <= limit
+            }
+            Self::TextBuffer { text_bytes, cell_slots } => {
+                text_bytes <= limit && cell_slots as u128 * size_of::<String>() as u128 <= limit
+            }
+            Self::Overhead { .. } => true, // May describe several allocations.
+            kind => kind.bytes() <= limit,
+        }
+    }
+
+    pub(crate) fn check_layout(self, role: &str) -> Result<()> {
+        if self.layout_fits() { Ok(()) } else { Err(super::capacity_overflow(role)) }
+    }
+
     /// Exact byte cost of this buffer specification.
     #[inline]
     pub const fn bytes(self) -> u128 {
@@ -314,6 +342,7 @@ pub struct MaterializationPlan {
     #[cfg(debug_assertions)]
     slots: SmallSlots<8>,
     allocation_failed: bool,
+    layout_overflow: bool,
     shared: SharedKeySet,
     persistent_bytes: u128,
     stage_transient: [u128; 4],
@@ -330,6 +359,7 @@ impl MaterializationPlan {
             #[cfg(debug_assertions)]
             slots: SmallSlots::new(),
             allocation_failed: false,
+            layout_overflow: false,
             shared: SharedKeySet::new(),
             persistent_bytes: 0,
             stage_transient: [0; 4],
@@ -372,6 +402,7 @@ impl MaterializationPlan {
             SharingMode::Owned => (kind.bytes(), false),
         };
         if bytes > 0 {
+            self.layout_overflow |= !kind.layout_fits();
             match lifetime {
                 Lifetime::Persistent => {
                     self.persistent_bytes = self.persistent_bytes.saturating_add(bytes);
@@ -433,17 +464,18 @@ impl MaterializationPlan {
     /// all plan charges made within it with zero heap allocation.
     #[inline]
     pub fn admit(self, scope: &mut BudgetScope<'_>) -> Result<AdmittedPlan> {
+        if self.layout_overflow {
+            return Err(super::capacity_overflow(self.role));
+        }
         if self.allocation_failed {
             return Err(super::reservation_error(self.row_count, self.role));
         }
         let peak = self.peak_bytes();
         let persistent = self.persistent_bytes;
-        if peak > 0 {
-            if persistent > 0 {
-                scope.admit_peak_and_commit(self.row_count, peak, persistent, self.role)?;
-            } else {
-                scope.check_transient(self.row_count, peak, self.role)?;
-            }
+        if persistent > 0 {
+            scope.admit_peak_and_commit(self.row_count, peak, persistent, self.role)?;
+        } else if peak > 0 {
+            scope.check_transient(self.row_count, peak, self.role)?;
         }
         Ok(self.into_admitted(scope.limit(), scope.cap_source()))
     }
@@ -452,6 +484,9 @@ impl MaterializationPlan {
     /// the call.
     #[inline]
     pub(super) fn admit_host_ephemeral(self) -> Result<AdmittedPlan> {
+        if self.layout_overflow {
+            return Err(super::capacity_overflow(self.role));
+        }
         if self.allocation_failed {
             return Err(super::reservation_error(self.row_count, self.role));
         }
@@ -479,6 +514,9 @@ impl MaterializationPlan {
 
     /// Redeem the complete peak of a child plan from a previously admitted workspace.
     pub fn admit_in_workspace(self, workspace: &super::AdmittedWorkspace, live_bytes: u128) -> Result<AdmittedPlan> {
+        if self.layout_overflow {
+            return Err(super::capacity_overflow(self.role));
+        }
         if self.allocation_failed {
             return Err(super::reservation_error(self.row_count, self.role));
         }

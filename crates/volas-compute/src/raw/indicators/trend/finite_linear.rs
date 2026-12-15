@@ -17,7 +17,7 @@ mod polynomial;
 mod trima;
 
 use integer::{Coeff, Divisor, Dyadic, Uint, SUM_BITS, SUM_WORDS};
-pub(crate) use moments::{exact_pair_moments, exact_window_moment, PowerSums};
+pub(crate) use moments::PowerSums;
 use polynomial::{Kernel, Polynomial};
 pub(super) use trima::TrimaNumerator;
 

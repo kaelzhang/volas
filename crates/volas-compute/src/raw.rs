@@ -18,8 +18,6 @@ pub use working_set::KernelWorkset;
 #[cfg(test)]
 pub(crate) mod codec_test_support;
 #[cfg(test)]
-mod coverage_edges_tests;
-#[cfg(test)]
 pub(crate) mod raw_tests;
 #[cfg(all(test, volas_test_work))]
 mod read_work;

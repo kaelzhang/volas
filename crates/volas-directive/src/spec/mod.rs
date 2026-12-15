@@ -378,6 +378,8 @@ pub struct CommandSpec {
     projected_difference: bool,
     /// Fixed position-clock window (ignores `Clock::Observations`).
     position_clock: bool,
+    packed_window: bool,
+    packed_ma: bool,
     bounded_batch: bool,
     /// Subset of `series` slots actually read by this sub-command (`None` = all slots).
     read_slots: Option<(u8, std::num::NonZeroU8)>,
@@ -406,6 +408,8 @@ impl CommandSpec {
             resume: Resume::Recompute,
             projected_difference: false,
             position_clock: false,
+            packed_window: false,
+            packed_ma: false,
             bounded_batch: false,
             read_slots: None,
             runs_as: None,
@@ -522,26 +526,28 @@ impl CommandSpec {
         self.bounded_batch
     }
 
+    pub(crate) fn packed_window(mut self) -> Self {
+        self.packed_window = true;
+        self
+    }
+
+    pub(crate) fn packed_ma(mut self) -> Self {
+        self.packed_ma = true;
+        self
+    }
+
     /// Whether a batch output is exact from the trailing participating inputs.
-    pub(crate) fn bounded_window(&self, name: &str, args: &[ArgValue]) -> bool {
-        if self.has_bounded_batch() {
-            return true;
-        }
-        if self.history(args) != History::Window {
-            return match name {
-                "ma" => matches!(volas_compute::generic_ma_type(args[0].as_usize(), args[1].as_usize()), 0 | 2 | 5),
-                "wma" | "trima" => true,
-                _ => false,
-            };
-        }
-        self.emits_position() || self.uses_position_clock() || self.lookback_of(args) == 0
-            || matches!(name,
-                "cdp" | "pivot_points" | "tr" | "hhv" | "llv" | "minmax" | "donchian"
-                | "change" | "mom" | "roc" | "rocp" | "rocr" | "rocr100" | "willr"
-                | "alma" | "swma" | "aroon" | "aroonosc" | "midpoint" | "midprice"
-                | "psy" | "rci" | "pivothigh" | "pivotlow" | "chop" | "vortex"
-                | "brar" | "ichimoku" | "mike" | "rsv" | "stochf" | "style"
+    pub(crate) fn bounded_window(&self, args: &[ArgValue]) -> bool {
+        use volas_compute::resume::MaKind;
+
+        self.has_bounded_batch()
+            || self.packed_window
+            || self.packed_ma && matches!(
+                MaKind::from_matype(volas_compute::generic_ma_type(args[0].as_usize(), args[1].as_usize())),
+                Some(MaKind::Finite(_)),
             )
+            || self.history(args) == History::Window
+                && (self.emits_position() || self.uses_position_clock() || self.lookback_of(args) == 0)
     }
 
     pub(crate) fn uses_position_clock(&self) -> bool {

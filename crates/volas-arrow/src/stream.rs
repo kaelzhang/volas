@@ -14,17 +14,8 @@ use volas_core::{Column, MemoryBudget, Result, VolasError};
 use crate::arrow_error;
 use crate::{BudgetImportOptions, ImportOptions};
 use crate::export::export_stream;
-use crate::import::{materialize_batches, ImportBudget, Imported};
+use crate::import::{check_import_peak, materialize_batches, reserve_entries, ImportBudget, Imported};
 use crate::ffi::{aligned_struct, check_array, check_schema, stream_fields, SchemaKind};
-
-/// Export a frame with an explicit row count, including zero-column frames.
-pub fn frame_to_c_stream(
-    names: &[String],
-    cols: &[Column],
-    height: usize,
-) -> Result<FFI_ArrowArrayStream> {
-    frame_to_c_stream_in_budget(names, cols, height, &mut MemoryBudget::host_default())
-}
 
 /// Export a frame on the caller's budget.
 pub fn frame_to_c_stream_in_budget(
@@ -142,9 +133,21 @@ unsafe fn materialize_single_column_stream(
 /// # Safety
 /// `stream` must satisfy [`frame_from_c_stream`]'s safety conditions.
 unsafe fn materialize_stream(
+    stream: FFI_ArrowArrayStream,
+    options: BudgetImportOptions,
+    admission: ImportBudget<'_>,
+    single_column: bool,
+) -> Result<(Vec<String>, Vec<Column>, usize)> {
+    admission.run(|budget, standalone| {
+        unsafe { consume_batches(stream, options, budget, standalone, single_column) }
+    })
+}
+
+unsafe fn consume_batches(
     mut stream: FFI_ArrowArrayStream,
     options: BudgetImportOptions,
-    budget: ImportBudget<'_>,
+    budget: &mut MemoryBudget,
+    standalone: bool,
     single_column: bool,
 ) -> Result<(Vec<String>, Vec<Column>, usize)> {
     // Drive the stream by hand rather than through arrow-rs's reader, which builds each
@@ -172,6 +175,7 @@ unsafe fn materialize_stream(
     }
     let row_type = DataType::Struct(fields.clone());
     let mut batches = Vec::new();
+    let mut directory = budget.scope();
     let mut height = 0usize;
     loop {
         let mut array = FFI_ArrowArray::empty();
@@ -198,32 +202,75 @@ unsafe fn materialize_stream(
                 "a stream batch cannot hold null rows (a top-level struct with nulls is not a record batch)".into(),
             ));
         }
-        // A zero-column batch has no buffers, so nothing backs its length: the rows
-        // are admitted against the frame's capacity as they arrive. The sum saturates
-        // rather than wraps (on a 32-bit target two batch lengths can pass `usize::MAX`),
-        // and a saturated sum is past the capacity.
-        height = height.saturating_add(data.len());
+        height = height.checked_add(data.len())
+            .ok_or_else(|| volas_core::materialization::capacity_overflow("Arrow stream row count"))?;
         volas_core::admit_rows(height)?;
         if !fields.is_empty() {
+            let must_copy = options.copy || !batches.is_empty();
+            let lower = fields.iter().try_fold(0u128, |bytes, field| {
+                let dtype = field.data_type();
+                if must_copy || !crate::import::can_borrow_type(dtype) {
+                    Ok::<_, VolasError>(bytes + crate::chunks::owned_lower_bound(dtype, height)?)
+                } else {
+                    Ok(bytes)
+                }
+            })?;
+            reserve_batch_directory(&mut batches, fields.len(), height, lower, standalone, &mut directory)?;
             let columns = batch_columns(&data)?;
-            let role = "Arrow stream batches";
-            let count = batches.len().checked_add(1)
-                .ok_or_else(|| volas_core::materialization::capacity_overflow(role))?;
-            std::alloc::Layout::array::<Vec<Imported>>(count)
-                .map_err(|_| volas_core::materialization::capacity_overflow(role))?;
-            batches.try_reserve(1)
-                .map_err(|_| volas_core::materialization::reservation_error(count, role))?;
             batches.push(columns);
         }
     }
+    if fields.is_empty() {
+        return Ok((Vec::new(), Vec::new(), height));
+    }
     let names: Vec<String> = fields.iter().map(|f| f.name().clone()).collect();
-    let batches = if batches.is_empty() {
-        vec![fields.iter().map(|f| Imported::Readable(new_empty_array(f.data_type()))).collect()]
+    let cols = if batches.is_empty() {
+        let bytes = fields.len() as u128 * size_of::<Imported>() as u128;
+        check_import_peak(&directory, standalone, height, bytes, "Arrow stream columns")?;
+        directory.charge_persistent(height, bytes, "Arrow stream columns")?;
+        let mut columns = reserve_entries(fields.len(), "Arrow stream columns")?;
+        columns.extend(fields.iter().map(|f| Imported::Readable(new_empty_array(f.data_type()))));
+        directory.mark_transient();
+        materialize_batches([columns], height, options, &mut directory, standalone, "Arrow import")?
     } else {
-        batches
+        directory.mark_transient();
+        materialize_batches(batches, height, options, &mut directory, standalone, "Arrow import")?
     };
-    let cols = materialize_batches(batches, height, options, budget)?;
+    directory.commit();
     Ok((names, cols, height))
+}
+
+/// Price the next directory growth before allocating any entries for this batch.
+/// A growing outer vector may need its old allocation while acquiring the new one.
+fn reserve_batch_directory(
+    batches: &mut Vec<Vec<Imported>>,
+    width: usize,
+    rows: usize,
+    lower: u128,
+    standalone: bool,
+    budget: &mut MemoryBudget,
+) -> Result<()> {
+    const ROLE: &str = "Arrow stream batches";
+    let count = batches.len().checked_add(1)
+        .ok_or_else(|| volas_core::materialization::capacity_overflow(ROLE))?;
+    let old = batches.capacity();
+    let new = old.max(volas_core::materialization::growth_capacity(old, count));
+    let step = size_of::<Vec<Imported>>() as u128;
+    let inner = width as u128 * size_of::<Imported>() as u128;
+    let resize = if new > old { new as u128 * step } else { 0 };
+    let extra = (new - old) as u128 * step + inner;
+    std::alloc::Layout::array::<Vec<Imported>>(new)
+        .map_err(|_| volas_core::materialization::capacity_overflow(ROLE))?;
+    check_import_peak(budget, standalone, rows, resize.max(extra + lower), ROLE)?;
+    if new > old {
+        let extra = new - batches.len();
+        volas_core::reserve_row_storage(count, ROLE, |_| batches.try_reserve_exact(extra))?;
+    }
+    let actual = (batches.capacity() - old) as u128 * step + inner;
+    let mut charge = budget.scope();
+    charge.charge_persistent(rows, actual, ROLE)?;
+    charge.commit();
+    Ok(())
 }
 
 /// Take ownership of a live stream capsule payload and consume it with explicit options.
@@ -241,7 +288,7 @@ pub(crate) unsafe fn frame_from_c_stream_with(
 /// A stream batch's columns, each the batch's window of its child, admitted as a
 /// column of its own (the batch's top-level null count was already checked).
 fn batch_columns(batch: &ArrayData) -> Result<Vec<Imported>> {
-    let mut columns = volas_core::reserve_rows(batch.child_data().len(), "Arrow stream columns")?;
+    let mut columns = reserve_entries(batch.child_data().len(), "Arrow stream columns")?;
     for column in batch.child_data() {
         // `check_array` admitted the batch's window inside every column
         columns.push(Imported::foreign(column.slice(batch.offset(), batch.len()))?);
@@ -319,7 +366,7 @@ mod tests {
 
     #[test]
     fn zero_column_stream_keeps_rows_in_both_directions() {
-        let mut stream = frame_to_c_stream(&[], &[], 3).unwrap();
+        let mut stream = frame_to_c_stream_in_budget(&[], &[], 3, &mut MemoryBudget::host_default()).unwrap();
         // SAFETY: a fresh stream owned by this test.
         let (names, cols, height) = unsafe {
             frame_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions::default())
@@ -331,7 +378,7 @@ mod tests {
 
     #[test]
     fn frame_stream_rejects_row_count_mismatching_its_columns() {
-        assert!(frame_to_c_stream(&["x".into()], &[Column::i64(vec![1])], 2).is_err());
+        assert!(frame_to_c_stream_in_budget(&["x".into()], &[Column::i64(vec![1])], 2, &mut MemoryBudget::host_default()).is_err());
     }
 
     #[test]
@@ -359,7 +406,7 @@ mod tests {
         fn assert_send<T: Send>() {}
         assert_send::<FFI_ArrowArrayStream>();
 
-        let mut raw = frame_to_c_stream(&["a".into()], &[Column::i64(vec![10, 20])], 2).unwrap();
+        let mut raw = frame_to_c_stream_in_budget(&["a".into()], &[Column::i64(vec![10, 20])], 2, &mut MemoryBudget::host_default()).unwrap();
         let ptr = (&mut raw as *mut FFI_ArrowArrayStream).cast::<c_void>();
         // SAFETY: `raw` is a fresh stream owned by this test.
         let owned = unsafe { take_c_stream(ptr) }.unwrap();

@@ -1,15 +1,4 @@
-"""Coverage of the pandas-compatible method surface.
-
-The surface differential `pub(pd.X) − pub(volas.X)` is dispositioned in
-the supported pandas surface. Here the `align` backlog (what volas
-SHOULD have — owner-confirmed B-cluster + datetime + DataFrame reductions) is
-pinned as strict-xfail so implementing any one flips loudly; a coarse drift
-tripwire forces re-disposition when pandas's surface or volas's changes.
-
-`out-of-scope` (IO / viz / MultiIndex / method-arithmetic aliases / rolling-ewm
--apply-groupby) is deliberately NOT enumerated as gaps — see the disposition doc.
-Timestamp's surface is fully name-frozen in test_timestamp_surface_contracts.py.
-"""
+"""Supported pandas-compatible methods and changes to the public name sets."""
 
 from __future__ import annotations
 
@@ -24,10 +13,8 @@ _pub = lambda o: {n for n in dir(o) if not n.startswith("_")}
 _S = volas.DataFrame({"x": [1.0, 2.0, 3.0]})["x"]
 _DF = volas.DataFrame({"x": [1.0, 2.0, 3.0], "y": [4.0, 5.0, 6.0]})
 
-# supported pandas-compatible methods.
-# Note: `pct_change` is NOT here — owner ruled it out-of-scope (the `change`
-# directive already computes it; one indicator path). `dt` is implemented
-# pandas-aligned and Series-only (owner ruling 2026-06-12).
+# Supported pandas-compatible methods. The `change` directive computes
+# percentage change. The pandas-compatible `dt` accessor belongs to Series.
 _SERIES_IMPLEMENTED = {
     "tz_localize", "tz_convert",                                # Datetime timezone methods
     "value_counts", "mode", "isin", "between", "replace",
@@ -57,9 +44,7 @@ def test_dataframe_align_implemented(m):
 
 
 def test_datetime_component_access_implemented():
-    """`dt` is implemented pandas-aligned and Series-only (owner ruling
-    2026-06-12, superseding the earlier symmetric-shape idea) — full
-    differential coverage lives in test_series_dt_accessor_contracts.py."""
+    """Series exposes `dt`. Its components are compared with pandas separately."""
     assert "dt" in _pub(_S)
 
 

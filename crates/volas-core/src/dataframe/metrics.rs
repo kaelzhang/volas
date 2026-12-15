@@ -141,6 +141,24 @@ impl DataFrame {
         distinct_bytes(parts, budget)
     }
 
+    /// Retained storage after replacing one column's prepared validity.
+    #[doc(hidden)]
+    pub fn storage_with_validity_in_budget<'a>(
+        &'a self, pos: usize, validity: &crate::Validity, other: impl IntoIterator<Item = &'a Column>,
+        budget: &mut MemoryBudget,
+    ) -> Result<u128> {
+        crate::bounds::check_pos(pos, self.width(), "column position")?;
+        let columns = self.columns.iter().enumerate().flat_map(|(at, column)| {
+            if at == pos {
+                resident_parts(|visit| column.visit_allocations_with_validity(validity, visit))
+            } else {
+                column_parts(column)
+            }
+        });
+        let parts = columns.chain(other.into_iter().flat_map(column_parts)).chain(index_parts(&self.index));
+        distinct_bytes(parts, budget)
+    }
+
     /// Backing allocations coexisting across unpublished versions of one holder.
     #[doc(hidden)]
     pub fn allocated_union_bytes_in_budget<'a>(

@@ -134,7 +134,9 @@ mod sealed {
     impl Sealed for crate::types::Form {}
 }
 
-/// The two published directive representations accepted by the canonical renderer.
+/// The sealed input trait for [`stringify`]. The `volas` facade renders the
+/// validated [`Ast`](crate::types::Ast) returned by `volas::directive::parse`.
+/// The directive engine also uses this renderer for its lenient intermediate form.
 pub trait Render: sealed::Sealed {
     /// Render with the shared payload-generic node renderer.
     fn render(&self) -> String;
@@ -146,7 +148,8 @@ impl Render for crate::types::Form {
     fn render(&self) -> String { stringify_node(self) }
 }
 
-/// Canonical spelling of a validated directive or a lenient directive form.
+/// Return the canonical spelling of a validated directive. Pass the [`Ast`](crate::types::Ast)
+/// returned by `volas::directive::parse` when using the facade.
 pub fn stringify(tree: &(impl Render + ?Sized)) -> String { tree.render() }
 
 #[cfg(test)]

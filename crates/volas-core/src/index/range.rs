@@ -177,15 +177,23 @@ impl RangeLabels {
             && (self.len <= 1 || self.step == other.step)
     }
 
-    pub(super) fn materialize(self, capacity: usize) -> Result<Vec<i64>> {
-        let mut labels = reserve_rows(capacity, "integer index labels")?;
+    pub(super) fn materialize(self, budget: &mut crate::MemoryBudget) -> Result<Vec<i64>> {
+        let role = "integer index labels";
+        let (plan, slot) = crate::MaterializationPlan::single(
+            role, self.len, crate::BufferKind::RawWords { count: self.len, elem_bytes: size_of::<i64>() },
+        );
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        let mut labels = admitted.alloc_vec(slot, self.len)?;
+        admitted.finish();
         // A plain integer range avoids adding its first label in each SIMD chunk.
         // The last i64 label can exist even when its exclusive end cannot.
         if let Some(end) = self.first.checked_add(self.len as i64).filter(|_| self.step == 1) {
             labels.extend(self.first..end);
-            return Ok(labels);
+        } else {
+            self.extend_at(&mut labels, 0..self.len);
         }
-        self.extend_at(&mut labels, 0..self.len);
+        scope.commit();
         Ok(labels)
     }
 

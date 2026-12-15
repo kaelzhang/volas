@@ -893,6 +893,7 @@ pub(crate) fn render_frame_html(df: &DataFrame) -> PyResult<String> {
             }
         }
     }
+    let mut last_text = None;
     for i in rows.iter() {
         idx_fmt.write_cell(df.index(), i, &mut scratch);
         total = total
@@ -901,7 +902,18 @@ pub(crate) fn render_frame_html(df: &DataFrame) -> PyResult<String> {
             .saturating_add(10);
         for (col, &fmt) in df.columns().iter().zip(&col_fmts) {
             let cell_bytes = match col.view() {
-                ColumnView::Str(buf, valid) if valid.is_valid(i) => html_escaped_len(buf.get(i)),
+                ColumnView::Str(buf, valid) if valid.is_valid(i) => {
+                    let text = buf.get(i);
+                    // Adjacent columns can share the same immutable string buffer.
+                    match last_text {
+                        Some((previous, bytes)) if std::ptr::eq(previous, text) => bytes,
+                        _ => {
+                            let bytes = html_escaped_len(text);
+                            last_text = Some((text, bytes));
+                            bytes
+                        }
+                    }
+                }
                 _ => {
                     fmt.write_cell(col, i, NA_REPR, false, &mut scratch);
                     html_escaped_len(&scratch)

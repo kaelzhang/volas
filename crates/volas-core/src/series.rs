@@ -108,6 +108,13 @@ impl Series {
         self.data.scatter(positions, values)
     }
 
+    #[doc(hidden)]
+    pub fn scatter_in_budget(
+        &mut self, positions: &[usize], values: &Column, budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        self.data.scatter_in_budget(positions, values, budget)
+    }
+
     /// Drop missing values and preserve the labels at the retained positions.
     #[doc(hidden)]
     pub fn drop_missing(&self, budget: &mut MemoryBudget) -> Result<Self> {

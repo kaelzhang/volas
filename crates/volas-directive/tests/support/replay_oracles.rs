@@ -1,5 +1,5 @@
 use volas_core::DataFrame;
-use super::checkpoints;
+use crate::checkpoint_fixtures as checkpoints;
 
 pub(super) fn stored_anchors(anchors: volas_directive::live::AnchorView<'_>, end: usize) -> Vec<volas_directive::live::Checkpoint> {
     let mut out = Vec::new();

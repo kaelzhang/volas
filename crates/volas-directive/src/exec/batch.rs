@@ -626,7 +626,7 @@ mod tests {
         assert!(evaluate_node(Frame::new(&df, &ws), &Node::Name(String::new())).is_err());
     }
 
-    /// `initial_state` / `execute_resume` decline (return `None`, so the engine keeps the
+    /// `initial_state` / `resume` decline (return `None`, so the engine keeps the
     /// full-recompute fallback) on malformed states, a `*_resume` that returns `None`
     /// (from below its warm-up), and a directive
     /// with no resume kernel at all (the `_ => None` catch-all).
@@ -646,8 +646,12 @@ mod tests {
             // At the beginning of history there can be no incoming checkpoint.
             let binding = live.checkpoint_binding(key, options, 0, first.max(1)).unwrap();
             let point = crate::live::Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-            assert!(execute_resume(&df, &node, &point, first..df.height(), 0, options,
-                &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(), "{text}");
+            assert!({
+                let budget = &mut volas_core::MemoryBudget::host_default();
+                let workspace = budget.workspace("directive resume");
+                let frame = crate::operands::Frame::new(&df, &workspace).with_options(options);
+                crate::exec_resume::resume::execute_resume_in(frame, &node, &point, first..df.height(), 0, budget)
+            }.unwrap().is_none(), "{text}");
         };
         decline("sar", vec![1.0, 0.02, 8.0, 6.0, 9.0, 7.0], 1);
         decline("sarext", vec![1.0, 0.02, 0.02, 8.0, 6.0, 9.0, 7.0], 1);
@@ -667,8 +671,12 @@ mod tests {
             let options = IndicatorOptions::default();
             let binding = live.checkpoint_binding(key, options, 0, 5).unwrap();
             let malformed = crate::live::Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-            assert!(execute_resume(&df, &node, &malformed, 5..6, 0, options,
-                &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
+            assert!({
+                let budget = &mut volas_core::MemoryBudget::host_default();
+                let workspace = budget.workspace("directive resume");
+                let frame = crate::operands::Frame::new(&df, &workspace).with_options(options);
+                crate::exec_resume::resume::execute_resume_in(frame, &node, &malformed, 5..6, 0, budget)
+            }.unwrap().is_none());
         }
     }
 }

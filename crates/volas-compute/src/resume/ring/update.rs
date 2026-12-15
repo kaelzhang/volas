@@ -26,6 +26,34 @@ impl WindowSpec {
         (1..math.len).take_while(|&i| get(i).row < left).count() + 1
     }
 
+    pub(super) fn narrow_terms(self, sample: Sample) -> [f64; 8] {
+        let x = sample.values[0].expect("finite first operand");
+        let mut terms = [0.0; 8];
+        terms[0] = x;
+        if self.kind.has_pair_reduction() || self.kind.has_dispersion_moments() || self.kind.has_univariate_reduction() {
+            let [_, square, residual] = square_terms(x);
+            terms[1] = square;
+            terms[5] = residual;
+        }
+        if self.kind.has_pair_reduction() {
+            let y = sample.values[1].expect("finite pair");
+            let [_, square, residual] = square_terms(y);
+            let product = x * y;
+            terms[2] = y;
+            terms[3] = square;
+            terms[4] = product;
+            terms[6] = residual;
+            terms[7] = x.mul_add(y, -product);
+        } else if matches!(self.kind, WindowKind::VolumeWeightedAverage) {
+            let volume = sample.values[1].expect("finite volume");
+            let product = volas_numeric::algebra::checked_product(x, volume);
+            terms[0] = 0.0;
+            terms[2] = volume;
+            if product.is_finite() { terms[4] = product; } else { terms[6] = 1.0; }
+        }
+        terms
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(self, math: Math, cursor: IndicatorCursor, newest: Sample, clock: Clock, recursive_clock: Clock,
         get: impl Fn(usize) -> Sample, push: bool, budget: &volas_numeric::SpillBudget,
@@ -58,8 +86,7 @@ impl WindowSpec {
             let last_equal = remaining > 0 && is_adjacent && this.same(get(math.len - 1), newest);
             if expired == math.len {
                 let seen = math.seen;
-                let cache_reductions = matches!(math.exact, ExactMath::Dispersion(_) | ExactMath::Pair(_));
-                let exact = ExactMath::for_window(this, cache_reductions);
+                let exact = ExactMath::for_window(this);
                 math = Math { seen, exact, ..Math::default() };
             } else {
                 if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) | WindowKind::CenterOfGravity) && expired == 1 {
@@ -143,78 +170,6 @@ impl WindowSpec {
                 if let Some(value) = newest.values[0].filter(|value| value.is_finite()) {
                     sum_y.add_product(value, 1);
                 }
-            } else if matches!(
-                this.kind,
-                WindowKind::Boll(..)
-                    | WindowKind::StandardDeviation { .. }
-                    | WindowKind::Reduction(Reduction::Var { .. } | Reduction::Std { .. } | Reduction::Sem { .. })
-            ) {
-                let newest_abs = newest.values[0].filter(|v| v.is_finite()).map_or(0.0, f64::abs);
-                let old_finite = old.sums[0].is_finite() && old.sums[1].is_finite();
-                let maintained = this.kind.has_dispersion_moments();
-                let leaving_overflow = !maintained && !old_finite
-                    && (0..expired).any(|i| {
-                        get(i).values[0].filter(|v| v.is_finite()).is_some_and(|v| !(v * v).is_finite())
-                    })
-                    && (expired..old.len).all(|i| {
-                        get(i).values[0].filter(|v| v.is_finite()).is_none_or(|v| (v * v).is_finite())
-                    });
-                if math.flat < this.period
-                    && (newest_abs * newest_abs).is_finite()
-                    && (block_anchor || (!maintained && expired > 0 && old_finite) || leaving_overflow)
-                    && (!math.sums[0].is_exact() || !math.sums[1].is_exact() || !math.sums[5].is_exact())
-                {
-                    let values = (expired..old.len)
-                        .map(&get)
-                        .chain(std::iter::once(newest))
-                        .filter_map(|row| row.values[0].filter(|x| x.is_finite()))
-                        .map(square_terms);
-                    let [x, square, residual] = Csum::try_of_rows(values, budget)?;
-                    math.sums[0] = x;
-                    math.sums[1] = square;
-                    math.sums[5] = residual;
-                }
-            } else if matches!(
-                this.kind,
-                WindowKind::Correlation | WindowKind::Reduction(Reduction::Corr | Reduction::Cov { .. })
-            ) {
-                let nx = newest.values[0].filter(|v| v.is_finite()).map_or(0.0, f64::abs);
-                let ny = newest.values[1].filter(|v| v.is_finite()).map_or(0.0, f64::abs);
-                let newest_finite = (nx * nx).is_finite() && (ny * ny).is_finite() && (nx * ny).is_finite();
-                let leaving_exceeds = (0..expired).any(|i| {
-                    let row = get(i);
-                    row.values[0].filter(|v| v.is_finite()).is_some_and(|v| v.abs() > nx)
-                        || row.values[1].filter(|v| v.is_finite()).is_some_and(|v| v.abs() > ny)
-                });
-                let old_finite = old.sums[1].is_finite()
-                    && old.sums[3].is_finite()
-                    && old.sums[4].is_finite();
-                let pair_overflows = |row: Sample| {
-                    let lx = row.values[0].filter(|v| v.is_finite()).unwrap_or(0.0);
-                    let ly = row.values[1].filter(|v| v.is_finite()).unwrap_or(0.0);
-                    !(lx * lx).is_finite() || !(ly * ly).is_finite() || !(lx * ly).is_finite()
-                };
-                let leaving_overflow = !old_finite
-                    && (0..expired).any(|i| pair_overflows(get(i)))
-                    && (expired..old.len).all(|i| !pair_overflows(get(i)));
-                if newest_finite
-                    && (block_anchor || (old_finite && leaving_exceeds) || leaving_overflow)
-                    && !math.sums.iter().all(Csum::is_exact)
-                {
-                    let pairs = (expired..old.len)
-                        .map(&get)
-                        .chain(std::iter::once(newest))
-                        .filter_map(|row| {
-                            let x = row.values[0].filter(|v| v.is_finite())?;
-                            let y = row.values[1].filter(|v| v.is_finite())?;
-                            let [_, sx, rx] = square_terms(x);
-                            let [_, sy, ry] = square_terms(y);
-                            let p = x * y;
-                            let rp = x.mul_add(y, -p);
-                            Some([x, sx, y, sy, p, rx, ry, rp])
-                        });
-                    math.sums = Csum::try_of_rows(pairs, budget)?;
-                }
             } else if matches!(this.kind, WindowKind::VolumeWeightedAverage) {
                 if heal
                     && (!math.sums[2].is_exact() || !math.sums[4].is_exact() || !math.sums[6].is_exact())
@@ -223,14 +178,9 @@ impl WindowSpec {
                         .map(&get)
                         .chain(std::iter::once(newest))
                         .filter_map(|row| {
-                            let price = row.values[0].filter(|v| v.is_finite())?;
-                            let volume = row.values[1].filter(|v| v.is_finite())?;
-                            let product = volas_numeric::algebra::checked_product(price, volume);
-                            if product.is_finite() {
-                                Some([volume, product, 0.0])
-                            } else {
-                                Some([volume, 0.0, 1.0])
-                            }
+                            if row.class(this.slots) != Class::Finite { return None; }
+                            let terms = this.narrow_terms(row);
+                            Some([terms[2], terms[4], terms[6]])
                         });
                     let [volume, term, overflow] = Csum::try_of_rows(rows, budget)?;
                     math.sums[2] = volume;
@@ -472,16 +422,14 @@ impl Math {
                 Class::Mixed => { update(&mut this.positive); update(&mut this.negative); }
                 Class::Finite if spec.kind.has_extrema_queue() || spec.kind.bar_window()
                     || matches!(spec.kind, WindowKind::LaggedPair | WindowKind::Rolling(_) | WindowKind::LinearRegression(_)) => {}
-                Class::Finite if matches!(spec.kind, WindowKind::VolumeWeightedAverage) => {
-                    let price = sample.values[0].expect("finite price");
-                    let volume = sample.values[1].expect("finite volume");
+                Class::Finite if matches!(spec.kind, WindowKind::VolumeWeightedAverage)
+                    || spec.kind.has_dispersion_moments() || spec.kind.has_univariate_reduction()
+                    || spec.kind.has_pair_reduction() =>
+                {
+                    this.exact.account(sample, entering);
                     let sign = if entering { 1.0 } else { -1.0 };
-                    this.sums[2].add(sign * volume);
-                    let product = volas_numeric::algebra::checked_product(price, volume);
-                    if product.is_finite() {
-                        this.sums[4].add(sign * product);
-                    } else {
-                        this.sums[6].add(sign);
+                    for (sum, term) in this.sums.iter_mut().zip(spec.narrow_terms(sample)) {
+                        sum.add(sign * term);
                     }
                 }
                 Class::Finite if spec.signal_terms() && spec.exact_width != 0 => {
@@ -502,21 +450,8 @@ impl Math {
                     if spec.slots == 2 {
                         let y = sample.values[1].expect("finite pair");
                         this.sums[2].add(sign * y);
-                        if matches!(
-                            spec.kind,
-                            WindowKind::Correlation
-                                | WindowKind::Reduction(Reduction::Corr | Reduction::Cov { .. })
-                        ) {
-                            let [_, square, residual] = square_terms(y);
-                            let product = x * y;
-                            this.sums[3].add(sign * square);
-                            this.sums[6].add(sign * residual);
-                            this.sums[4].add(sign * product);
-                            this.sums[7].add(sign * x.mul_add(y, -product));
-                        } else {
-                            this.sums[3].add_prod(sign * y, y);
-                            this.sums[4].add_prod(sign * x, y);
-                        }
+                        this.sums[3].add_prod(sign * y, y);
+                        this.sums[4].add_prod(sign * x, y);
                     }
 
                 }

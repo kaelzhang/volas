@@ -162,6 +162,9 @@ pub(crate) fn admit_static_fill(
                 "na_value for {elem} must be bytes or an ASCII str"
             ))));
         }
+        NumpyKind::Bytes if fill.is_instance_of::<PyString>() => {
+            super::check_ascii_bytes(fill.cast::<PyString>()?.to_str()?, None, &elem, None)?;
+        }
         kind @ (NumpyKind::Instant | NumpyKind::Duration) => {
             let duration = kind == NumpyKind::Duration;
             let python_scalar = if duration {

@@ -149,6 +149,15 @@ pub(crate) fn extract_exact_int<T: IntegerArgument>(obj: &Bound<'_, PyAny>, name
     T::from_py_int(&int)
 }
 
+pub(crate) fn integer_epoch_ns(integer: &Bound<'_, PyInt>) -> PyResult<i64> {
+    let ns = try_py_int_i64(integer).ok_or_else(|| {
+        pyerr(volas_core::VolasError::Overflow(format!(
+            "epoch {integer} ns is outside the datetime64[ns] range",
+        )))
+    })?;
+    datetime::instant(Some(ns)).map_err(pyerr)
+}
+
 /// Read a `PyInt` as `i64` without raising or allocating a Python `OverflowError`.
 pub(crate) fn try_py_int_i64(int: &Bound<'_, PyInt>) -> Option<i64> {
     match crate::array_like::py_int_range(int) {
@@ -775,13 +784,7 @@ fn parse_ts_with(
         return Err(masked_label_error().into());
     }
     if let Some(integer) = read_int(key)? {
-        // Reject the NaT sentinel and integers outside the representable epoch range.
-        let i = try_py_int_i64(&integer).ok_or_else(|| {
-            crate::pyerr(volas_core::VolasError::Overflow(format!(
-                "epoch {integer} ns is outside the datetime64[ns] range",
-            )))
-        })?;
-        return datetime::instant(Some(i)).map_err(|err| pyerr(err).into());
+        return integer_epoch_ns(&integer).map_err(Into::into);
     }
     // A numpy datetime64 scalar (any unit): its native-unit value scaled by the core
     // unit owner (checked; NumPy's own ns cast would wrap). This lets a Timestamp cell

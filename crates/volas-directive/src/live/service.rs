@@ -267,62 +267,77 @@ impl LiveFrame {
         )
     }
 
-    /// Evaluate `directive` over this frame's visible rows within `budget` without
-    /// mutating the frame (enforcing bounded-window admission and cached options).
+    /// Present a visible evaluation while its result and temporary inputs remain
+    /// funded by the caller's scope.
     #[doc(hidden)]
-    pub fn evaluate_visible_in(
+    pub fn with_evaluated_visible_in<T, E>(
         &self,
         directive: &str,
+        bound: Option<&crate::Ast>,
         options: IndicatorOptions,
         budget: &mut MemoryBudget,
-    ) -> std::result::Result<Column, ServiceError> {
-        let node = crate::parse(directive)?;
-        let bound = super::bind_live_frame(self, &node)?;
-        self.evaluate_bound_visible_in(directive, &bound, options, budget)
-    }
-
-    #[doc(hidden)]
-    pub fn evaluate_bound_visible_in(
-        &self,
-        directive: &str,
-        bound: &crate::Ast,
-        options: IndicatorOptions,
-        budget: &mut MemoryBudget,
-    ) -> std::result::Result<Column, ServiceError> {
+        present: impl FnOnce(Column, &mut MemoryBudget) -> std::result::Result<T, E>,
+        mut map_err: impl FnMut(ServiceError) -> E,
+    ) -> std::result::Result<T, E> {
+        let owned;
+        let bound = match bound {
+            Some(bound) => bound,
+            None => {
+                let parsed = crate::parse(directive).map_err(|error| map_err(error.into()))?;
+                owned = super::bind_live_frame(self, &parsed).map_err(|error| map_err(error.into()))?;
+                &owned
+            }
+        };
         let storage = crate::stringify(bound);
         if self.is_computed(&storage) {
-            self.require_cached_options(&storage, options)?;
+            self.require_cached_options(&storage, options).map_err(|error| map_err(error.into()))?;
         }
-        self.check_bound_admission(bound, directive)?;
+        self.check_bound_admission(bound, directive).map_err(|error| map_err(error.into()))?;
         budget.transient(|scope| {
-            self.admit_current_in(scope)?;
-            let lead = self.exact_visible_lead(bound, options, scope)?;
-            let input = lead.as_ref().unwrap_or(self);
-            let resident = lead.as_ref().map_or(0, LiveFrame::materialized_lead_bytes);
-            let (start, len) = self.logical_range();
-            let visible = start + self.origin() - input.origin();
-            let offset = if self.window().is_some() {
-                input.visible_suffix_start(bound, visible, options, scope)?
-            } else {
-                0
-            };
-            let slice = if offset == 0 {
-                None
-            } else {
-                let workspace = scope.workspace("visible directive inputs");
-                Some(input.frame().slice_data_for_execution(offset, input.height(), &workspace, resident)?)
-            };
-            let (data, bytes) = slice.as_ref().map_or((input.frame(), 0), |(data, bytes)| (data, *bytes));
-            let resident = resident.saturating_add(bytes);
-            let col = crate::frame_runtime::execute_at_in(
-                input, data, offset, bound, options, resident, scope,
-            )?;
-            let start = visible - offset;
-            if start == 0 && len == col.len() {
-                return Ok(col);
-            }
-            let workspace = scope.workspace("visible directive output").with_resident(resident);
-            Ok(crate::exec::slice_operand(&col, start, start + len, &workspace)?)
+            self.admit_current_in(scope).map_err(|error| map_err(error.into()))?;
+            let (col, bytes) = scope.transient(|scope| -> Result<(Column, u128)> {
+                let (start, len) = self.logical_range();
+                if self.window().is_some() {
+                    crate::exec::validate_visible_indicator_inputs(
+                        self.frame(), bound.node(), start..start + len, self.origin(),
+                    )?;
+                }
+                let lead = self.exact_visible_lead(bound, options, scope)?;
+                let input = lead.as_ref().unwrap_or(self);
+                let resident = lead.as_ref().map_or(Ok(0), |lead| lead.materialized_lead_bytes(scope))?;
+                let visible = start + self.origin() - input.origin();
+                let offset = if self.window().is_some() {
+                    input.visible_suffix_start(bound, visible, options, scope)?
+                } else {
+                    0
+                };
+                let slice = if offset == 0 {
+                    None
+                } else {
+                    let workspace = scope.workspace("visible directive inputs");
+                    Some(input.frame().slice_data_for_execution(offset, input.height(), &workspace, resident)?)
+                };
+                let (data, bytes) = slice.as_ref().map_or((input.frame(), 0), |(data, bytes)| (data, *bytes));
+                let resident = resident.saturating_add(bytes);
+                scope.charge_persistent(data.height(), resident, "visible directive inputs")?;
+                let mut output = scope.scope();
+                let col = crate::frame_runtime::execute_at_in(input, data, offset, bound, options, 0, &mut output)?;
+                let mut output_bytes = output.added_bytes();
+                if output_bytes == 0 && resident != 0 {
+                    output_bytes = col.allocated_bytes();
+                }
+                let start = visible - offset;
+                if start == 0 && len == col.len() {
+                    return Ok((col, output_bytes));
+                }
+                let workspace = output.workspace("visible directive output");
+                let result = crate::exec::slice_operand(&col, start, start + len, &workspace)?;
+                let bytes = result.allocated_bytes();
+                Ok((result, bytes))
+            }).map_err(|error| map_err(error.into()))?;
+            scope.charge_persistent(col.len(), bytes, "visible directive output")
+                .map_err(|error| map_err(error.into()))?;
+            present(col, scope)
         })
     }
 
@@ -418,7 +433,7 @@ impl LiveFrame {
         M: FnMut(ServiceError) -> E,
     {
         let role = "live column projection";
-        let covered = if self.reservation.is_tracked_by(budget) { self.reservation.bytes() } else { 0 };
+        let covered = self.reservation.covered_bytes(budget);
         let peak = covered + budget.remaining();
         let stage = self.reservation.stage_growth(budget, self.height(), peak, role)
             .map_err(|e| map_err(e.into()))?;

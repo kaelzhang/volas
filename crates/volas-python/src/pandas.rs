@@ -483,7 +483,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 }
                 crate::arrow::column_from_arrow_obj_in_budget(
                     &current,
-                    volas_arrow::BudgetImportOptions { copy: true, nan_to_na: contract.mode() == FloatNaNMode::AsNA },
+                    volas_arrow::BudgetImportOptions { copy: true, nan_to_na: contract.mode() },
                     &mut budget,
                 )
             }

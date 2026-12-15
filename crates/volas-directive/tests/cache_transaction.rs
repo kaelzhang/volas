@@ -57,13 +57,13 @@ fn a_warm_step_advances_one_session_in_place() {
     let mut df = LiveFrame::new(bars(vec![2.0, 4.0, 6.0, 8.0])).unwrap();
     cache(&mut df, name);
     // Both endpoints of the first cache are one allocation.
-    assert_eq!(df.computed_state_bytes(name), resident(&df, name));
+    assert_eq!(session::endpoint_storage(&df, name), resident(&df, name));
     for (row, close, value) in [(4, 10.0, 8.0), (5, 12.0, 10.0), (6, 14.0, 12.0)] {
         df.append_rows(&bars(vec![close]), &mut volas_core::MemoryBudget::host_default()).unwrap();
         let (stepped, calls, _) = allocation::measure(|| advance_cached_session(&mut df, None, name, &node, (row, 0)));
         assert_eq!(stepped.unwrap(), Some(value));
         assert_eq!(calls, 0, "a warm exclusive step allocates nothing");
-        assert_eq!(df.computed_state_bytes(name), resident(&df, name));
+        assert_eq!(session::endpoint_storage(&df, name), resident(&df, name));
     }
     // The previous row is the session's record: closes 2..12 leave EMA 10.
     let continuation = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -96,7 +96,7 @@ fn a_chain_advances_one_word_session_in_place() {
                 assert_eq!(calls, 0, "{name}: a warm exclusive step allocates nothing");
             }
             let state = df.computed_resume_buffer(name).unwrap();
-            assert_eq!(df.computed_state_bytes(name), state.allocated_bytes(), "{name}: one session; the row before is its record");
+            assert_eq!(session::endpoint_storage(&df, name), state.allocated_bytes(), "{name}: one session; the row before is its record");
         }
         let continuation = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let column = &continuation.computed[0];
@@ -131,7 +131,7 @@ fn a_refreshed_chain_steps_one_word_session_in_place() {
                 assert_eq!(calls, 0, "{name}: a warm exclusive refresh allocates nothing");
             }
             let state = df.computed_resume_buffer(name).unwrap();
-            assert_eq!(df.computed_state_bytes(name), state.allocated_bytes(), "{name}: one session; the row before is its record");
+            assert_eq!(session::endpoint_storage(&df, name), state.allocated_bytes(), "{name}: one session; the row before is its record");
         }
     }
 }
@@ -190,7 +190,7 @@ fn an_unseeded_recurrence_keeps_one_live_session() {
             assert_eq!(calls, 0, "{name} row {row}: an unseeded step allocates nothing");
             let state = df.computed_resume_buffer(name).unwrap();
             assert!(state.words().is_none(), "{name} row {row}: one live session");
-            assert_eq!(df.computed_state_bytes(name), state.allocated_bytes(), "{name}: the row before is its record");
+            assert_eq!(session::endpoint_storage(&df, name), state.allocated_bytes(), "{name}: the row before is its record");
         }
         let continuation = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let column = &continuation.computed[0];
@@ -230,7 +230,7 @@ fn a_recurrence_keeps_one_live_session_through_its_warm_up() {
     }
 }
 
-/// A recurrence carried as frozen words, as a replay_in_budget or an unpickled frame leaves it,
+/// A recurrence carried as frozen words, as a replay or an unpickled frame leaves it,
 /// becomes one live session at its first step, seeded or in its warm-up; its next step
 /// advances that session in place and allocates nothing.
 #[test]

@@ -202,65 +202,7 @@ impl Column {
     /// write after a refresh. A `str` tail is rewritten by rebuilding from `from`.
     #[doc(hidden)]
     pub fn write_rows(&mut self, from: usize, src: &Column, budget: &crate::MemoryBudget) -> Result<()> {
-        let n = self.len();
-        crate::bounds::check_start(from, n, "column write start")?;
-        if self.dtype() != src.dtype() {
-            return Err(VolasError::DType(format!(
-                "cannot write {} rows into a {} column",
-                src.dtype(),
-                self.dtype()
-            )));
-        }
-        let k = src.len().min(n - from);
-        if k == 0 {
-            return Ok(());
-        }
-        let presence = |val: &mut Validity, sv: &Validity| {
-            for i in 0..k {
-                val.set_in_bounds(from + i, n, sv.is_valid(i));
-            }
-        };
-        if let (ColumnValues::Str(a), ColumnValues::Str(b)) = (&mut self.data, &src.data) {
-            let replaced = a.slice_payload_bytes(from, from + k);
-            let incoming = b.slice_payload_bytes(0, k);
-            let payload_bytes = a.slice_payload_bytes(0, n) - replaced + incoming;
-            let output = crate::BufferKind::StrColumn {
-                rows: n,
-                spare_rows: 0,
-                payload_bytes,
-                spare_bytes: 0,
-                validity: crate::ValiditySpec::None,
-            };
-            let validity = self.validity.scatter_growth_bytes(n, from, src.has_missing())?;
-            let bytes = output.bytes().checked_add(validity)
-                .ok_or_else(|| crate::materialization::capacity_overflow("cached string scatter"))?;
-            budget.check_transient(k, bytes, "cached string scatter")?;
-            let rebuilt = StrBuffer::try_from_slices((0..n).map(|i| {
-                if i >= from && i < from + k {
-                    b.get(i - from)
-                } else {
-                    a.get(i)
-                }
-            }))?;
-            self.validity.prepare_scatter(n, from, src.validity.has_nulls())?;
-            *a = rebuilt;
-            presence(&mut self.validity, &src.validity);
-            self.validity.finish_growth();
-            return Ok(());
-        }
-        self.prepare_scatter(from, src.has_missing())?;
-        match (&mut self.data, &src.data) {
-            (ColumnValues::F64(a), ColumnValues::F64(b)) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
-            (ColumnValues::F32(a), ColumnValues::F32(b)) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
-            (ColumnValues::Datetime(a), ColumnValues::Datetime(b)) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
-            (ColumnValues::I64(a), ColumnValues::I64(b)) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
-            (ColumnValues::I32(a), ColumnValues::I32(b)) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
-            (ColumnValues::Bool(a), ColumnValues::Bool(b)) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
-            _ => unreachable!("dtypes matched above"), // LCOV_EXCL_LINE
-        }
-        presence(&mut self.validity, &src.validity);
-        self.validity.finish_growth();
-        Ok(())
+        self.write_tail_in_budget(from, src, budget)
     }
 
     /// `values` as this column stores them: converted to its dtype — the source rule of
@@ -319,12 +261,23 @@ impl Column {
     /// if `values.len() != 1 && values.len() != positions.len()`, or an error if `values`
     /// cannot be converted to `self`'s dtype or allocation fails.
     pub fn scatter(&mut self, positions: &[usize], values: &Column) -> Result<()> {
-        crate::bounds::check_positions(positions.iter().copied(), self.len(), "Series assignment position")?;
+        self.scatter_in_budget(positions, values, &mut MemoryBudget::host_default())
+    }
+
+    #[doc(hidden)]
+    pub fn scatter_in_budget(
+        &mut self, positions: &[usize], values: &Column, budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        crate::bounds::check_positions(
+            positions.iter().copied(), self.len(), "Series assignment position",
+        )?;
         if values.len() != 1 && values.len() != positions.len() {
             return Err(VolasError::Shape("Series assignment values length != selected rows".into()));
         }
-        let src = self.assignable(values, &mut MemoryBudget::host_default())?;
-        self.scatter_assignable(positions, &src)
+        budget.transient(|scope| {
+            let source = self.assignable(values, scope)?;
+            self.scatter_assignable(positions, &source, scope)
+        })
     }
 
     /// [`scatter`](Self::scatter) on a copy, returned (tests compare whole columns).
@@ -340,15 +293,14 @@ impl Column {
     /// sequence of single writes would. String scatter admits the rebuilt byte count,
     /// transient cell-slot vector, and validity bitmap copy before allocating, leaving
     /// `self` unchanged on refusal.
-    pub(crate) fn scatter_assignable(&mut self, positions: &[usize], src: &Column) -> Result<()> {
+    pub(crate) fn scatter_assignable(&mut self, positions: &[usize], src: &Column, budget: &mut MemoryBudget) -> Result<()> {
         if self.dtype() == DType::Utf8 {
             if positions.is_empty() {
                 return Ok(());
             }
             let writes = [(positions, src)];
-            let mut budget = MemoryBudget::host_default();
             let len = self.len();
-            let payload_bytes = self.scatter_str_payload_bytes(&writes, &budget)?;
+            let payload_bytes = self.scatter_str_payload_bytes(&writes, budget)?;
             let from = positions.iter().copied().min().unwrap();
             let val_bytes = self.validity.scatter_growth_bytes_after_clone(len, from, src.has_missing())?;
             let mut mat = crate::MaterializationPlan::new("string scatter bytes", len);
@@ -382,7 +334,15 @@ impl Column {
             return Ok(());
         }
         if let Some(from) = positions.iter().copied().min() {
-            self.prepare_scatter(from, src.has_missing())?;
+            let bytes = self.scatter_staging_bytes(from, src.has_missing())?;
+            let (plan, slot) = crate::MaterializationPlan::single(
+                "column write bytes", self.len(), crate::BufferKind::Overhead { bytes: bytes.0 + bytes.1 },
+            );
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope)?;
+            let staged = self.stage_fixed_scatter(from, src.has_missing(), bytes, &mut admitted, slot)?;
+            admitted.finish();
+            self.install_fixed_scatter(staged);
             self.scatter_fixed(positions, src);
             self.finish_growth();
         }

@@ -128,7 +128,11 @@ and live folding use the same participation rules. By default, each column skips
 NA and returns NA when it has too few participating cells. A valid NaN propagates
 unless `nan_policy="omit"` or `"raise"` is selected. Infinity participates as a
 numeric value. The `count` aggregator counts valid cells, including NaN and
-infinity. The constructor accepts the same options for live folding.
+infinity. `DataFrame(data, time_frame=...)` accepts the same options for later
+folds. Its input rows are already aggregated and are displayed as supplied.
+Appending a fresh fine bar or re-sending the latest bar applies the fold options.
+For example, a preaggregated `volume=2.0` seed displays `2.0` with `min_count=2`.
+Re-sending that lone bar folds one observation and displays `NA`.
 
 The `time_frame` may be a string label or a `TimeFrame` constant — see
 [TimeFrame](#timeframe) for the full list.
@@ -185,8 +189,9 @@ loop is then just:
 ### Watch the forming bar grow
 
 Build the 5-minute frame from the 1-minute `df` above one bar at a time. Seed it
-with the `00:00` bar (`DataFrame(df.iloc[0:1], time_frame='5m')` seeds it the same
-way: its last row is the forming bar), then fold in `00:01`. Both fall in the same `00:00`–`00:05`
+with the `00:00` bar, then fold in `00:01`. For this OHLCV row and the default
+options, `DataFrame(df.iloc[0:1], time_frame='5m')` displays the same starting
+bar. Both observations fall in the same `00:00`–`00:05`
 window, so the frame still holds **one** row — the forming bar — now updated
 (`high` rose to `332.0`, `close` to `331.0`, `volume` summed):
 
@@ -252,7 +257,8 @@ Two properties make this safe for a live feed:
   bar, matching exchanges that revise their most recent bar. An earlier timestamp
   raises and leaves the frame unchanged. Re-sending a bar of the frame's own time
   frame (`5m` here, stamped `00:05`) replaces the whole forming row while that bar
-  is the only one held in the period.
+  is the only one held in the period. The replacement is a fold and can change
+  the displayed values of a preaggregated seed under the selected fold options.
 
 Batch cumulation computes period boundaries once and builds each output column
 directly, preserving each period's input fold order. Live cumulation keeps the
@@ -524,8 +530,10 @@ schema for admission even when an aggregation changes the displayed dtype.
 For example, `count` displays `int64` for a `float32` source column.
 
 In Rust, live forming-bar state is owned by `volas::time::FormingBar` (`fold_bar`,
-`rollover`, `refold`). `Cumulator::from_frame` and `Cumulator::from_frame_in_budget`
-accept a valid zero-row datetime batch as the raw schema seed.
+`rollover`, `refold`). Use `Cumulator::from_frame_in_budget(&fine, tf, spec, &mut budget)`
+to ingest the initial datetime batch and reserve retained storage on the caller's
+ledger. `Cumulator::from_frame` uses the host physical memory limit. Both accept a
+valid zero-row datetime batch as the raw schema seed.
 `Cumulator::append` validates the incoming schema and index before rejecting
 an empty batch. Once a schema is bound, appends may omit data columns. The
 omitted cells take the target column's dtype and are filled with `NA`.

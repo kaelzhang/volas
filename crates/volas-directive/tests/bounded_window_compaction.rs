@@ -42,7 +42,7 @@ fn bounded_live_frame_ten_thousand_appends_and_refreshes_track_resident_bytes() 
         &mut budget,
     )
     .unwrap();
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
 
     let mut max_committed = budget.committed();
     let mut saw_refund = false;
@@ -50,12 +50,12 @@ fn bounded_live_frame_ten_thousand_appends_and_refreshes_track_resident_bytes() 
         let before = budget.committed();
         let row = close_df(&[(30 + step) as f64]);
         live.append_rows(&row, &mut budget).unwrap();
-        assert_eq!(budget.committed(), live.retained_bytes());
+        assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
         if budget.committed() < before {
             saw_refund = true;
         }
         live.refresh_cached(None, &mut budget).unwrap();
-        assert_eq!(budget.committed(), live.retained_bytes());
+        assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
         max_committed = max_committed.max(budget.committed());
     }
     assert!(saw_refund, "bounded compaction must refund dropped rows");
@@ -89,7 +89,7 @@ fn append_rows_fast_path_tracks_cached_columns_bitmap_index_and_widening_with_ze
         let ast = bind_live_frame(&live, &parse(expr).unwrap()).unwrap();
         live.install_computed(expr, ast, options, &mut budget).unwrap();
     }
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
 
     // 1. Append 1000 rows with i32 -> f64 widening, NA-bitmap materialization,
     //    IntRange -> Int64 index materialization, and 5 cached columns.
@@ -106,7 +106,7 @@ fn append_rows_fast_path_tracks_cached_columns_bitmap_index_and_widening_with_ze
     assert!(matches!(live.frame().index().kind(), volas_core::IndexKind::Int64(_)));
     assert_eq!(
         budget.committed(),
-        live.retained_bytes(),
+        live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap(),
         "append_rows fast path must have zero reservation shortfall"
     );
     // Independent lower-bound oracle: 6 f64 columns (1 data + 5 cached) * 1064 * 8 + 1064 * 8 index.
@@ -151,7 +151,7 @@ fn append_folded_tight_budget_cow_split_and_cross_budget_rollback() {
     )
     .unwrap();
     live.append_folded(&fold_row, true, &mut exact_budget).unwrap();
-    assert_eq!(exact_budget.committed(), live.retained_bytes());
+    assert_eq!(exact_budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     assert_eq!(live.frame().column("close").unwrap().get_f64(n - 1), 999_999.0);
     drop(live);
     assert_eq!(exact_budget.committed(), 0);
@@ -181,7 +181,7 @@ fn append_folded_tight_budget_cow_split_and_cross_budget_rollback() {
     )
     .unwrap();
     cow_live.append_folded(&fold_4, true, &mut cow_budget).unwrap();
-    assert_eq!(cow_budget.committed(), cow_live.retained_bytes(), "4-column CoW split must have 0 shortfall");
+    assert_eq!(cow_budget.committed(), cow_live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap(), "4-column CoW split must have 0 shortfall");
     assert!(
         cow_budget.committed() >= before_split + 3 * 256 * 8,
         "4 split f64 columns must charge at least 3 newly split buffers"
@@ -267,15 +267,14 @@ fn unbounded_and_sliced_recursive_rebind_preserves_proofs_and_siblings() {
 
     // Also test a slice (meta.since < origin) before modifying the source frame.
     let mut sliced = live.slice_rows(7, 12, &mut budget).unwrap();
-    sliced
-        .set_data_column_in("close", Column::f64(f64_vals[7..12].to_vec()), 0, &mut budget)
+    sliced.assign_column_with_tf("close", Column::f64(f64_vals[7..12].to_vec()), None, &mut budget)
         .unwrap();
     sliced.refresh_cached(None, &mut budget).unwrap();
     assert!(!sliced.has_stale_computed(), "single refresh on sliced frame must leave 0 stale columns");
     assert!(sliced.continuation(&mut budget).is_ok(), "sliced continuation() must succeed after rebind");
 
     // Unbounded frame with both ema:3 and ma:3 after close i64 -> f64.
-    live.set_data_column_in("close", Column::f64(f64_vals.clone()), 0, &mut budget)
+    live.assign_column_with_tf("close", Column::f64(f64_vals.clone()), None, &mut budget)
         .unwrap();
     live.refresh_cached(None, &mut budget).unwrap();
     assert!(!live.has_stale_computed(), "single refresh_cached(None) must leave 0 stale columns");
@@ -298,7 +297,7 @@ fn unbounded_and_sliced_recursive_rebind_preserves_proofs_and_siblings() {
 }
 
 #[test]
-fn set_data_column_apply_cell_writes_and_drop_columns_are_budget_atomic() {
+fn column_assignment_cell_writes_and_drop_columns_are_budget_atomic() {
     let base = DataFrame::new(
         vec!["close".into(), "aux".into()],
         vec![Column::f64((1..=64).map(|i| i as f64).collect()), Column::f64(vec![1.0; 64])],
@@ -308,9 +307,8 @@ fn set_data_column_apply_cell_writes_and_drop_columns_are_budget_atomic() {
     let mut live = LiveFrame::new(base).unwrap();
     let mut zero = MemoryBudget::with_cap(Some(0));
 
-    let err = live
-        .set_data_column_in("tag", Column::f64(vec![9.0; 64]), 0, &mut zero)
-        .expect_err("zero cap must refuse set_data_column_in on untracked frame");
+    let err = live.assign_column_with_tf("tag", Column::f64(vec![9.0; 64]), None, &mut zero)
+        .expect_err("zero cap must refuse column assignment on an untracked frame");
     assert!(matches!(err, VolasError::Memory(_)));
     assert_eq!(zero.committed(), 0);
     assert!(!live.frame().has_column("tag"));
@@ -334,7 +332,7 @@ fn set_data_column_apply_cell_writes_and_drop_columns_are_budget_atomic() {
 
     let mut budget = MemoryBudget::with_cap(Some(64 * 1024));
     let dropped = live.drop_columns(&["aux"], &mut budget).unwrap();
-    assert_eq!(budget.committed(), dropped.retained_bytes());
+    assert_eq!(budget.committed(), dropped.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     assert!(!dropped.frame().has_column("aux"));
     drop(dropped);
     assert_eq!(budget.committed(), 0);
@@ -361,7 +359,7 @@ fn on_demand_windows_refuse_when_required_observations_were_discarded() {
     let is_history_error = |err| matches!(
         err, Err(ServiceError::Core(VolasError::Shape(message))) if message.contains("prior observations"),
     );
-    assert!(is_history_error(live.evaluate_visible_in(name, Default::default(), &mut budget).map(drop)));
+    assert!(is_history_error(live.with_evaluated_visible_in(name, None, Default::default(), &mut budget, |column, _| Ok(column), |error| error).map(drop)));
     assert!(is_history_error(live.materialize_refresh_with(name, &mut budget, |_, cached, _| Ok(cached), |error| error).map(drop)));
     assert!(is_history_error(live.project_columns(&[name.to_owned()], None, &mut budget).map(drop)));
     // The last full-history window contains [1, 2, 3, 47], whose median is 2.5.
@@ -411,7 +409,7 @@ fn on_demand_windows_recover_observations_from_the_retained_lead() {
     let mut selected = restored(&mut budget);
     let mut projected = restored(&mut budget);
     let text = "median:4@close";
-    let direct = selected.evaluate_visible_in(text, options, &mut budget).unwrap();
+    let direct = selected.with_evaluated_visible_in(text, None, options, &mut budget, |column, _| Ok(column), |error| error).unwrap();
     // The last four present closes are [2, 3, 10, 12].
     assert_eq!(col_opt_f64(&direct), vec![Some(6.5)]);
     let (slot, changed) = selected.materialize_refresh_with(text, &mut budget, |_, cached, _| Ok(cached), |error| error).unwrap();
@@ -509,8 +507,8 @@ fn nested_medians_keep_their_own_observations_when_the_inner_median_emits_nan() 
     let point = continued.computed_checkpoint(text).unwrap();
     assert!(point.raw_rows <= 4, "retained {} input rows", point.raw_rows);
     let [outer] = point.stage_history() else { panic!("expected one derived stage") };
-    assert_eq!(outer.positions, [1024, 2048]);
-    assert_eq!(col_opt_f64(&outer.input), vec![Some(1.0), Some(f64::NEG_INFINITY)]);
+    assert_eq!(outer.positions(), &[1024, 2048]);
+    assert_eq!(col_opt_f64(outer.input()), vec![Some(1.0), Some(f64::NEG_INFINITY)]);
 
     live.compact_to(1, &mut budget).unwrap();
     live.append_rows(&close_df(&[4.0, 6.0]), &mut budget).unwrap();

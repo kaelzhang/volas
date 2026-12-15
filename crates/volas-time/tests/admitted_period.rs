@@ -1,4 +1,9 @@
 //! Composed period folds retain the checked entry's timestamp/spec rules.
+#[path = "support/forming_bar.rs"]
+mod forming_bar;
+
+use forming_bar::restore_raw_period;
+
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz};
 use volas_time::{Agg, AggSpec, FoldOutcome, FormingBar, TimeFrame};
 const MIN: i64 = 60_000_000_000;
@@ -146,17 +151,4 @@ fn checking_a_restart_retains_the_aggregates_index_name() {
     let rolled = forming.rollover(&rows, 0, &mut budget).unwrap();
     assert_eq!(rolled.index().name(), Some("aggregate"));
     assert_eq!(forming.bars().unwrap().index().name(), Some("aggregate"));
-}
-
-fn restore_raw_period(
-    timeframe: TimeFrame,
-    spec: AggSpec,
-    data: &DataFrame,
-    budget: &mut MemoryBudget,
-) -> volas_core::Result<FormingBar> {
-    let key = match data.index().kind() {
-        IndexKind::Datetime(labels, tz) if !labels.is_empty() => timeframe.period_start(labels[0], tz)?,
-        _ => 0,
-    };
-    FormingBar::from_restored(timeframe, spec, data.try_clone()?, key, None, budget)
 }

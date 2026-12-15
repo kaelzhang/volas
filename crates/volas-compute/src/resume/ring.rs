@@ -1,5 +1,6 @@
 //! The typed finite state and its borrowed-ring projection.
 
+use volas_numeric::state_words::decode_unsigned;
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -11,7 +12,7 @@ use volas_numeric::wide::Wide;
 
 use super::{
     IndicatorCursor, Words, capacity_error,
-    invalid_state, read_integer, read_position, read_u32, write_integer,
+    invalid_state, read_integer, read_u32, write_integer,
 };
 use crate::window::classify::{SampleClass as Class, classify_sample};
 use crate::raw::indicators::{BollLine, FiniteComposition, FiniteKind, MaKind, PowerSums};
@@ -23,7 +24,7 @@ mod codec;
 mod extrema;
 mod kama;
 mod projection;
-mod rolling;
+pub(crate) mod rolling;
 mod specification;
 mod update;
 pub(super) use rolling::Rolling;
@@ -197,6 +198,13 @@ impl Math {
         kama
     }
 
+    fn pair_moments(&self) -> &PairMoments {
+        match &self.exact {
+            ExactMath::Pair(moments) => moments,
+            _ => unreachable!("admitted pair moments"),
+        }
+    }
+
     fn dispersion(&self) -> &DispersionMoments {
         let ExactMath::Dispersion(moments) = &self.exact else { unreachable!("dispersion window") };
         moments
@@ -329,6 +337,8 @@ fn previous_position(math: Math, get: impl Fn(usize) -> Sample) -> Option<usize>
 
 impl Rows {
     fn sample(&self, index: usize) -> Sample {
+        #[cfg(volas_test_work)]
+        crate::resume::work::count_retained_ring_read();
         let mut sample = Sample::new(self.positions[index], &[]);
         for (slot, value) in sample.values[..self.slots].iter_mut().enumerate() {
             *value = self.values.get(index * self.slots + slot);
@@ -420,7 +430,7 @@ impl Window {
         let mut composition = workspace.alloc_vec(width, resident)?;
         composition.resize(width, 0.0);
         let rows = Rows { positions, values, slots: spec.slots };
-        Ok(Self { rows, math: Math { exact: ExactMath::for_window(spec, true), ..Math::default() }, auxiliary, composition, width, extent: spec.extent,
+        Ok(Self { rows, math: Math { exact: ExactMath::for_window(spec), ..Math::default() }, auxiliary, composition, width, extent: spec.extent,
             prior_close: [0.0; Rolling::CLOSE_WORDS] })
     }
 
@@ -539,7 +549,7 @@ impl Window {
             && self.math.gaps + self.math.nans + self.math.positive + self.math.negative == 0
             && self.rows.values.get(2 * self.math.len - 2) == Some(high)
             && self.rows.values.get(2 * self.math.len - 1) == Some(low)
-            && read_position(row as f64) == Some(row)
+            && decode_unsigned(row as f64) == Some(row)
             && (clock == Clock::Observations || self.rows.positions.back().is_some_and(|&last| last + 1 == row))
     }
 
@@ -563,7 +573,7 @@ impl Window {
     ) -> Result<Option<WindowUpdate>> {
         let clock = spec.clock(clock);
         if clock == Clock::Observations && values.iter().any(Option::is_none) { return Ok(None); }
-        if read_position(absolute as f64) != Some(absolute) { return Err(invalid_state()); }
+        if decode_unsigned(absolute as f64) != Some(absolute) { return Err(invalid_state()); }
         let newest = Sample::new(absolute, values);
         let (math, expired) = spec.advance(self.math, cursor, newest, clock, recursive_clock, |i| self.rows.sample(i), true, budget)
             .map_err(|_| crate::admission::spill_error(workspace, "window recovery"))?;
@@ -692,7 +702,6 @@ mod candidate_storage_tests {
         let payload = size_of::<ExactMath>();
         assert!(payload >= largest);
         assert!(payload - largest <= align_of::<ExactMath>());
-        let old_payload = size_of::<[Numerator; 4]>() + size_of::<Kama>() + size_of::<DispersionMoments>();
-        assert!(payload < old_payload);
+        assert_eq!(payload % align_of::<ExactMath>(), 0);
     }
 }

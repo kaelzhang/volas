@@ -61,7 +61,7 @@ impl LiveFrame {
     pub(super) fn stage_carried_checkpoints(
         &self,
         budget: &mut MemoryBudget,
-    ) -> Result<Vec<(String, std::result::Result<CheckpointRef, Option<VolasError>>, bool)>> {
+    ) -> Result<Vec<(String, std::result::Result<CheckpointRef, Option<VolasError>>, usize)>> {
         let origin = self.origin;
         let held = origin.saturating_sub(self.lead_rows());
         let mut staged = Vec::new();
@@ -72,16 +72,16 @@ impl LiveFrame {
                 continue;
             }
             let cp = crate::exec_resume::history::checkpoint_cached(self, name.as_ref(), budget)?;
-            let is_raw = cp.as_ref().is_some_and(super::Checkpoint::has_raw_rows);
+            let mut lead_rows = 0;
             let record = match cp {
                 Some(point) => {
                     self.validate_checkpoint(meta, &point)?;
-                    let _ = point.lead_rows_required(&meta.directive)?;
+                    lead_rows = point.lead_rows_required(&meta.directive)?;
                     Ok(CheckpointRef::admit_owned(point, 0, budget)?)
                 }
                 None => Err(None),
             };
-            staged.push((name.as_ref().to_owned(), record, is_raw));
+            staged.push((name.as_ref().to_owned(), record, lead_rows));
         }
         Ok(staged)
     }
@@ -89,12 +89,13 @@ impl LiveFrame {
     #[allow(clippy::type_complexity)]
     pub(super) fn commit_carried_checkpoints(
         &mut self,
-        staged: Vec<(String, std::result::Result<CheckpointRef, Option<VolasError>>, bool)>,
+        staged: Vec<(String, std::result::Result<CheckpointRef, Option<VolasError>>, usize)>,
     ) -> Result<()> {
-        for (name, checkpoint, is_raw) in staged {
+        for (name, checkpoint, lead_rows) in staged {
             if let Some(meta) = self.computed.get_mut(name.as_str()) {
-                let was_raw = meta.record_checkpoint(checkpoint)?;
-                self.adjust_raw_checkpoints(was_raw, is_raw);
+                Self::publish_active_checkpoint(&mut self.raw_checkpoints, meta, |meta| {
+                    meta.land_active_checkpoint(checkpoint, lead_rows);
+                });
             }
         }
         Ok(())
@@ -133,7 +134,7 @@ impl LiveFrame {
         let head = origin + start;
         let col_index_bytes = self.frame.slice_footprint(start, height, kept, true);
         let carried = if settle && !self.reservation.is_tracked_by(budget) {
-            self.retained_bytes().saturating_sub(self.budget_owned_state_bytes(budget))
+            self.retained_bytes_in(budget)?.saturating_sub(self.budget_owned_state_bytes(budget))
         } else {
             0
         };
@@ -153,7 +154,8 @@ impl LiveFrame {
                 })?
                 .with_live_tail();
             let index = self.frame.index().try_slice_in_budget(start, height, budget)?;
-            let peak = self.retained_bytes().saturating_add(source.allocated_bytes());
+            let resident = if carried != 0 { carried } else { self.retained_bytes_in(budget)? };
+            let peak = resident.saturating_add(source.allocated_bytes());
             let final_bytes = Self::retained_components(
                 self.frame.columns(), &index, None, &source, &self.computed, budget,
             )?;
@@ -384,7 +386,7 @@ impl LiveFrame {
                 .map(|m| m.charged_state_bytes(budget))
                 .fold(0u128, u128::saturating_add);
             let final_bytes = exact_after.saturating_sub(next_owned);
-            let peak = self.retained_bytes().max(final_bytes.saturating_add(old_owned));
+            let peak = self.retained_bytes_in(budget)?.max(final_bytes.saturating_add(old_owned));
             Some((peak, final_bytes))
         } else {
             None

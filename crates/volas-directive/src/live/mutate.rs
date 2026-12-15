@@ -154,6 +154,16 @@ impl LiveFrame {
         Err(VolasError::value_conflict(ValueConflict::AppendIncludesCachedDirectiveColumns { cached, data }))
     }
 
+    fn validate_append_rows(&self, rows: &DataFrame) -> Result<()> {
+        self.check_data_rows(rows)?;
+        if self.has_retained_inputs() {
+            for (name, col) in rows.names().iter().zip(rows.columns()) {
+                self.check_lead_values(name, col, 0, col.len())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit_staged_candidate(
         &mut self,
         mut candidate: Self,
@@ -164,9 +174,9 @@ impl LiveFrame {
         candidate.reservation.release();
         let retained = if let Some(stage) = &stage {
             let mut workspace = stage.mutation_budget(budget, 0);
-            candidate.checked_retained_bytes(&mut workspace)?
+            candidate.retained_bytes_in(&mut workspace)?
         } else {
-            candidate.checked_retained_bytes(budget)?
+            candidate.retained_bytes_in(budget)?
         };
         let target = retained.saturating_sub(candidate.budget_owned_state_bytes(budget));
         let count = candidate.height();
@@ -184,7 +194,7 @@ impl LiveFrame {
         if self.reservation.is_tracked_by(budget) {
             Ok(0)
         } else {
-            Ok(self.checked_retained_bytes(budget)?.saturating_sub(self.budget_owned_state_bytes(budget)))
+            Ok(self.retained_bytes_in(budget)?.saturating_sub(self.budget_owned_state_bytes(budget)))
         }
     }
 
@@ -268,12 +278,7 @@ impl LiveFrame {
         rows: &DataFrame,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        self.check_data_rows(rows)?;
-        if self.has_retained_inputs() {
-            for (name, col) in rows.names().iter().zip(rows.columns()) {
-                self.check_lead_values(name, col, 0, col.len())?;
-            }
-        }
+        self.validate_append_rows(rows)?;
         let (from, shown) = (self.retained_start(), self.logical_range().0);
         let (admitted_rows, leads, plan, converted_bytes) = budget.transient(|scope| {
             self.admit_current_in(scope)?;
@@ -335,7 +340,7 @@ impl LiveFrame {
             (layout.peak_bytes, layout.retained_bytes)
         };
         let source_bytes = self.source.append_allocation_bytes(&prepared_source)?;
-        let resident = self.checked_retained_bytes(budget)?;
+        let resident = self.retained_bytes_in(budget)?;
         let frame_bytes = DataFrame::allocated_storage_bytes_in_budget(
             self.frame.columns(), Some(self.frame.index()), budget,
         )?;
@@ -345,17 +350,24 @@ impl LiveFrame {
             .and_then(|bytes| bytes.checked_add(source_bytes))
             .ok_or_else(|| capacity_overflow(role))?;
         let final_source = if source_bytes == 0 { self.source.allocated_bytes() } else { source_bytes };
+        let reobserve_last = plan.replaces() && prev_height > 0 && added == 0;
+        let released = if rows.height() != 0 && (last_changed || reobserve_last) {
+            let row = prev_height - 1;
+            let at = self.origin + row;
+            self.computed.values().map(|meta| meta.released_by_forming_row(at, row, last_changed, budget)).sum()
+        } else {
+            0
+        };
+        let owned = self.budget_owned_state_bytes(budget);
         let final_bytes = other.saturating_sub(self.source.allocated_bytes())
             .saturating_add(final_source)
             .saturating_add(layout_final)
-            .saturating_sub(self.budget_owned_state_bytes(budget));
-        let owned = self.budget_owned_state_bytes(budget);
+            .saturating_sub(owned);
         let stage = self.reservation.stage_growth(budget, new_height, peak.saturating_sub(owned), role)?;
         let mut workspace = stage.mutation_budget(budget, resident.saturating_sub(owned));
         let mut scope = workspace.scope();
         scope.charge_persistent(rows.height(), converted_bytes, "lossless append conversion")?;
         self.source.reserve_append(&mut prepared_source, &mut scope)?;
-        let reobserve_last = plan.replaces() && prev_height > 0 && added == 0;
         let prepared = if unchanged_replacement {
             None
         } else {
@@ -367,8 +379,8 @@ impl LiveFrame {
         }
         if rows.height() != 0 {
             self.publish_row_metadata(prev_height, reobserve_last, prepared_source, last_changed);
-            if last_changed || reobserve_last {
-                self.refund_released_state(budget);
+            if released != 0 {
+                self.reservation.shrink_to(final_bytes.saturating_sub(released));
             }
         }
         drop(admitted_rows);
@@ -425,12 +437,7 @@ impl LiveFrame {
         if rows.height() == 0 || !replaces_forming || prev_height == 0 {
             return self.append_rows(rows, budget);
         }
-        self.check_data_rows(rows)?;
-        if self.has_retained_inputs() {
-            for (name, col) in rows.names().iter().zip(rows.columns()) {
-                self.check_lead_values(name, col, 0, col.len())?;
-            }
-        }
+        self.validate_append_rows(rows)?;
         let last = prev_height - 1;
         let unlabelled = rows.index().is_unlabelled();
         let positional = unlabelled
@@ -527,7 +534,7 @@ impl LiveFrame {
         };
 
         if tail_plan.is_none() && drop_bound_keep.is_none() && !last_changed {
-            let retained = self.checked_retained_bytes(budget)?;
+            let retained = self.retained_bytes_in(budget)?;
             let final_bytes = retained.saturating_sub(self.budget_owned_state_bytes(budget));
             let peak = retained.checked_add(folded_bytes)
                 .ok_or_else(|| capacity_overflow("folded append"))?;
@@ -571,26 +578,9 @@ impl LiveFrame {
         self.commit_staged_candidate(candidate, None, budget)
     }
 
-    /// Add or replace a data column on this live frame, preserving any valid prefix
-    /// up to `preserved_prefix` rows, removing computed status if `name` was cached,
-    /// and marking surviving computed columns stale from the first changed row.
-    #[doc(hidden)]
-    pub fn set_data_column_in(
-        &mut self,
-        name: &str,
-        col: Column,
-        preserved_prefix: usize,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        let (candidate, ()) = self.stage_mutation_in(budget, |this, budget| {
-            this.stage_data_column_in(name, col, preserved_prefix, budget)
-        })?;
-        self.commit_staged_candidate(candidate, None, budget)
-    }
-
     /// Apply an assignment to a candidate whose existing allocations have
     /// already been admitted by the enclosing mutation.
-    pub(super) fn stage_data_column_in(
+    pub(crate) fn stage_data_column_in(
         &mut self,
         name: &str,
         col: Column,
@@ -763,7 +753,8 @@ impl LiveFrame {
         let apply = |this: &mut Self, budget: &mut MemoryBudget| {
             let mut scope = budget.scope();
             if in_place && !this.reservation.is_tracked_by(&scope) {
-                scope.charge_persistent(this.height(), this.retained_bytes(), "live frame")?;
+                let resident = this.retained_bytes_in(&mut scope)?;
+                scope.charge_persistent(this.height(), resident, "live frame")?;
             }
             let earliest_changed: Option<usize> = scope.transient(|conv_scope| -> Result<_> {
                 let mut touches_computed = false;
@@ -858,7 +849,7 @@ impl LiveFrame {
 
             if in_place {
                 let role = "live cell write";
-                let resident = this.retained_bytes();
+                let resident = this.retained_bytes_in(&mut scope)?;
                 let next_source = changed.as_ref().map_or(
                     this.source.allocated_bytes(), |(_, source, _)| source.allocated_bytes(),
                 );

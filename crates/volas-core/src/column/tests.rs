@@ -230,8 +230,12 @@ fn per_variant_get_slice_take() {
 }
 
 #[test]
-fn bool_get_false_branch_and_bool_append() {
-    assert_eq!(Column::bool(vec![true, false]).get_f64(1), 0.0); // the `else { 0.0 }` arm
+fn a_false_cell_reads_as_zero() {
+    assert_eq!(Column::bool(vec![true, false]).get_f64(1), 0.0);
+}
+
+#[test]
+fn boolean_append_keeps_cells_in_input_order() {
     let mut a = Column::bool(vec![true]);
     a.append(&Column::bool(vec![false, true])).unwrap();
     assert_eq!(a.as_bool().unwrap(), &[true, false, true]);
@@ -504,35 +508,39 @@ fn binary_and_div_dtype() {
 fn reductions_carry_result_dtype() {
     use Scalar::{Bool as SB, F64, I64};
     // sum / prod: float -> F64; int / bool -> I64; non-numeric -> F64 (f64 fallback)
-    assert_eq!(nullable_f64([Some(1.), None, Some(2.)]).sum().unwrap(), F64(3.0));
-    assert!(matches!(Column::f64(vec![1., f64::NAN, 2.]).sum().unwrap(), F64(value) if value.is_nan()));
-    assert_eq!(Column::i64(vec![1, 2, 3]).sum().unwrap(), I64(6));
-    assert_eq!(Column::bool(vec![true, false, true]).sum().unwrap(), I64(2));
-    assert!(Column::str(vec!["a".into()]).sum().is_err());
-    assert_eq!(Column::f64(vec![2.0, 3.0]).prod().unwrap(), F64(6.0));
-    assert_eq!(Column::i64(vec![2, 3, 4]).prod().unwrap(), I64(24));
-    assert_eq!(Column::bool(vec![true, true]).prod().unwrap(), I64(1));
-    assert!(Column::str(vec!["a".into()]).prod().is_err());
+    assert_eq!(nullable_f64([Some(1.), None, Some(2.)]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), F64(3.0));
+    assert!(matches!(Column::f64(vec![1., f64::NAN, 2.]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), F64(value) if value.is_nan()));
+    assert_eq!(Column::i64(vec![1, 2, 3]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), I64(6));
+    assert_eq!(Column::bool(vec![true, false, true]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), I64(2));
+    assert!(Column::str(vec!["a".into()]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).is_err());
+    assert_eq!(Column::f64(vec![2.0, 3.0]).reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), F64(6.0));
+    assert_eq!(Column::i64(vec![2, 3, 4]).reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), I64(24));
+    assert_eq!(Column::bool(vec![true, true]).reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), I64(1));
+    assert!(Column::str(vec!["a".into()]).reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default()).is_err());
     // min / max keep dtype: int -> I64, bool -> Bool, float -> F64
-    assert_eq!(Column::i64(vec![3, 1, 2]).extreme(false), I64(1));
-    assert_eq!(Column::i64(vec![3, 1, 2]).extreme(true), I64(3));
+    assert_eq!(Column::i64(vec![3, 1, 2]).reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), I64(1));
+    assert_eq!(Column::i64(vec![3, 1, 2]).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), I64(3));
     assert_eq!(
-        Column::bool(vec![true, false, true]).extreme(false),
+        Column::bool(vec![true, false, true]).reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(),
         SB(false)
     ); // AND
     assert_eq!(
-        Column::bool(vec![true, false, true]).extreme(true),
+        Column::bool(vec![true, false, true]).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(),
         SB(true)
     ); // OR
-    assert_eq!(Column::f64(vec![3.0, 1.0]).extreme(false), F64(1.0));
+    assert_eq!(Column::f64(vec![3.0, 1.0]).reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), F64(1.0));
     assert!(matches!(
-        Column::str(vec!["a".into()]).extreme(true),
-        Scalar::NA(DType::Utf8)
+        Column::str(vec!["a".into()]).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()),
+        Err(VolasError::DType(_))
     ));
+    assert_eq!(
+        Column::str(vec![]).reduce_extreme(true, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(),
+        Column::str_from_options([None]),
+    );
     // Empty extrema retain their dtype in the missing scalar.
-    assert!(matches!(Column::i64(vec![]).extreme(false), Scalar::NA(DType::I64)));
-    assert!(matches!(Column::bool(vec![]).extreme(true), Scalar::NA(DType::Bool)));
-    assert!(matches!(Column::f64(vec![]).extreme(true), Scalar::NA(DType::F64)));
+    assert!(matches!(Column::i64(vec![]).reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::NA(DType::I64)));
+    assert!(matches!(Column::bool(vec![]).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::NA(DType::Bool)));
+    assert!(matches!(Column::f64(vec![]).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::NA(DType::F64)));
 }
 
 #[test]
@@ -567,11 +575,11 @@ fn f32_i32_columns() {
         Column::f64(vec![1.5, 2.5, 3.5])
     );
     // reductions: f32 -> F32; i32 sum -> I64 (promotes), min -> I32
-    assert_eq!(f.sum().unwrap(), F32(7.5));
-    assert_eq!(f.extreme(false), F32(1.5));
-    assert_eq!(i.sum().unwrap(), I64(8));
-    assert_eq!(i.prod().unwrap(), I64(12));
-    assert_eq!(i.extreme(true), I32(4));
+    assert_eq!(f.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), F32(7.5));
+    assert_eq!(f.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), F32(1.5));
+    assert_eq!(i.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), I64(8));
+    assert_eq!(i.reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), I64(12));
+    assert_eq!(i.reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), I32(4));
     // round / clip preserve dtype
     assert_eq!(
         Column::f32(vec![1.4, 2.6]).round(0).unwrap(),
@@ -631,8 +639,8 @@ fn f32_i32_columns() {
     assert_eq!(i.slice(1, 3).unwrap(), Column::i32(vec![1, 4]));
     assert_eq!(f.take(&[2, 0]).unwrap(), Column::f32(vec![3.5, 1.5]));
     assert_eq!(f.to_string_vec(), vec!["1.5", "2.5", "3.5"]);
-    assert_eq!(f.prod().unwrap(), F32(13.125));
-    assert!(matches!(Column::i32(vec![]).extreme(false), Scalar::NA(DType::I32)));
+    assert_eq!(f.reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), F32(13.125));
+    assert!(matches!(Column::i32(vec![]).reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::NA(DType::I32)));
     assert_eq!(
         f.binary(&f, BinOp::Sub).unwrap(),
         Column::f32(vec![0.0, 0.0, 0.0])
@@ -840,4 +848,18 @@ fn history_join_rejects_the_first_inexact_integer_above_the_float_boundary() {
         exact_check,
         Err(crate::VolasError::PrecisionLoss(message)) if message == "9007199254740993 is not exactly representable as float64",
     ));
+}
+
+#[test]
+fn scalar_reduction_materialization_rejects_text_and_datetime_dtypes_even_when_missing() {
+    for dtype in [DType::Utf8, DType::Datetime] {
+        let mut budget = crate::MemoryBudget::with_cap(Some(0));
+        for parts in [
+            vec![(dtype, Scalar::NA(dtype))],
+            vec![(DType::I64, Scalar::I64(1)), (dtype, Scalar::NA(dtype))],
+        ] {
+            assert!(matches!(Column::from_scalars_in_budget(&parts, &mut budget), Err(VolasError::DType(_))));
+            assert_eq!(budget.committed(), 0);
+        }
+    }
 }

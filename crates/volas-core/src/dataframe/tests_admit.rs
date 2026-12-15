@@ -390,7 +390,7 @@ fn zero_rows_pad_the_columns_they_lack_with_canonical_empty_columns() {
         Some(Index::new(None, crate::IndexKind::Int64(Vec::new().into())).unwrap()),
     )
     .unwrap();
-    let admitted = target.admit_data_rows(&rows).unwrap();
+    let admitted = target.admit_data_rows_in_budget(&rows, &mut crate::MemoryBudget::host_default()).unwrap();
     assert_eq!(admitted.names(), target.names());
     for (name, col) in admitted.names().iter().zip(admitted.columns()) {
         assert_eq!(col.len(), 0, "{name}");

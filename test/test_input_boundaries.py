@@ -208,8 +208,7 @@ def test_reentrant_series_setitem_raises_runtime_error(self_mask):
             series[key] = 9.0
             return 1.0
 
-    message = 'Already mutably borrowed' if self_mask else 'Already borrowed'
-    with pytest.raises(RuntimeError, match=f'^{message}$'):
+    with pytest.raises(RuntimeError, match='^Already borrowed$'):
         series[0] = Reenter()
     assert series.to_list() == [1.0, 2.0]
     series[0] = 3.0

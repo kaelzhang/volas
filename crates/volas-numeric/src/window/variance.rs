@@ -291,14 +291,6 @@ impl<'a> UnanchoredVariance<'a> {
         moment(self)
     }
 
-    /// Project reversible first and second sums carried by a caller's checkpoint.
-    #[doc(hidden)]
-    pub fn try_read_wide_sums(
-        sum: &WideExpansion<'_>, squared: &WideExpansion<'_>, count: usize,
-    ) -> Result<(Wide, Wide), SpillExhausted> {
-        Ok((sum.try_mean(count)?, squared.try_comoment_wide_bounded(sum, sum, count as f64)?))
-    }
-
     /// Mean and comoment without narrowing their exponents.
     pub fn try_mean_and_moment(&self) -> Result<(Wide, Wide), SpillExhausted> {
         crate::fma_dispatch! {

@@ -216,6 +216,7 @@ pub(super) enum PipelineSpec {
         period: usize,
         stages: [Option<MaStage>; 2],
         rsi_period: Option<usize>,
+        rsv: bool,
     },
     Kdj {
         period_rsv: usize,

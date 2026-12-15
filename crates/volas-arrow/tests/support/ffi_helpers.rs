@@ -43,3 +43,21 @@ pub fn column_to_arrow(col: &Column) -> Result<ArrayRef> {
     let (array, schema) = column_to_c_data(col)?;
     Ok(make_array(unsafe { from_ffi(array, &schema) }.unwrap()))
 }
+
+
+// Match the C-represented descriptor's largest variant using its constituent
+// layouts. The test supplies the batch-directory capacity independently.
+pub fn stream_directory_bytes(batch_capacity: usize, batches: usize, width: usize) -> usize {
+    #[repr(C)]
+    struct UnalignedColumn {
+        data: arrow_data::ArrayData,
+        alignment_bytes: u128,
+    }
+    #[repr(C)]
+    struct ColumnEntry {
+        tag: std::ffi::c_int,
+        payload: UnalignedColumn,
+    }
+
+    batch_capacity * size_of::<Vec<ColumnEntry>>() + batches * width * size_of::<ColumnEntry>()
+}

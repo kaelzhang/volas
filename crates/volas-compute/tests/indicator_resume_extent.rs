@@ -119,7 +119,8 @@ fn flow_state_reads_first_price_without_its_volume() {
     let high = Column::f64(vec![3.0, 4.0, 3.0]);
     let low = Column::f64(vec![1.0, 2.0, 1.0]);
     let close = Column::f64(vec![2.0, 3.0, 2.0]);
-    let volume = Column::i64(vec![i64::MAX, 10, 10]);
+    let wide_volume = Column::i64(vec![i64::MAX, 10, 10]);
+    let volume = Column::f64(vec![f64::NAN, 10.0, 10.0]);
     let options = volas_compute::IndicatorOptions { nan_policy: volas_core::NanPolicy::Raise, ..Default::default() };
     let storage = workspace(1 << 16);
     let mfi = [&high, &low, &close, &volume];
@@ -129,6 +130,12 @@ fn flow_state_reads_first_price_without_its_volume() {
         (IndicatorKernel::VolumeRatio { period: 2 }, vr.as_slice(), 100.0),
     ] {
         let codec = IndicatorCodec::new(kernel, options).unwrap();
+        let mut wide = inputs.to_vec();
+        *wide.last_mut().unwrap() = &wide_volume;
+        let error = codec.capture_pass(&wide, 0, 0..3, &[1], &storage)
+            .err().expect("the whole input column must fit the arithmetic domain");
+        assert!(matches!(error, volas_core::VolasError::PrecisionLoss(message)
+            if message.ends_with(" at row 0")));
         let output = codec.capture_pass(inputs, 0, 0..3, &[1], &storage).unwrap();
         assert_eq!(output.values.null_count(), 2);
         assert_eq!(output.values.get_f64(2).to_bits(), f64::to_bits(value));
@@ -299,7 +306,7 @@ fn activated_mavp_keeps_fixed_checkpoint_and_resident_capacity() {
                 if row > 1 {
                     // Removing the only active lane leaves a dormant period
                     // whose displaced prices are absent from the record.
-                    let missing_lane = &record[..39];
+                    let missing_lane = &record[..31 + 2 * 5];
                     assert!(matches!(codec.restore(missing_lane, &room), Err(VolasError::Value(_))));
                 }
                 state = codec.restore(&record, &room).unwrap();
@@ -378,4 +385,83 @@ fn visible_observations_displace_evicted_prices_before_a_finite_period_is_select
         codec.advance_mavp(&mut state, &tail, &room).unwrap(),
         Some((105.0 + 107.0 + 108.0) / 3.0)
     );
+}
+
+#[cfg(volas_test_work)]
+#[test]
+fn sparse_mavp_counts_visible_observations_once_across_the_whole_pass() {
+    use volas_compute::resume::{work::measure_mavp_source_reads, MaKind, MavpSource};
+
+    let storage = workspace(1 << 20);
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::Mavp { min_period: 2, max_period: 30, matype: MaKind::from_matype(0).unwrap() },
+        Default::default(),
+    ).unwrap();
+    for spacing in [16, 64, 256] {
+        let rows = 29 * spacing + 1;
+        let prices = Column::f64_with(
+            (0..rows).map(|row| (row / spacing + 1) as f64).collect(),
+            volas_core::Validity::from_valid_iter(rows, (0..rows).map(|row| row % spacing == 0)).unwrap(),
+        ).unwrap();
+        let selectors = Column::f64(vec![30.0; rows]);
+        let marks = [spacing, 13 * spacing, rows];
+        let source = MavpSource { prices: &prices, selectors: &selectors, coverage: 0..rows, keep_from: 1 };
+        let (quote, quote_reads) = measure_mavp_source_reads(|| codec.quote_mavp(&source, 0..rows, &marks, &storage));
+        let quote = quote.unwrap();
+        assert_eq!(quote_reads, rows);
+        let (pass, reads) = measure_mavp_source_reads(|| codec.capture_mavp_pass(&source, 0..rows, &marks, &storage));
+        let pass = pass.unwrap();
+        assert!(reads <= 4 * rows + 8, "{reads} reads for {rows} rows");
+        assert_eq!(pass.after.len(), quote.after_words);
+        assert_eq!(pass.before.len(), quote.before_words);
+        assert_eq!(pass.points.iter().map(|(_, record)| record.len()).sum::<usize>(), quote.point_words);
+        assert_eq!(quote.after_retained_prices, 0);
+        assert_eq!((0..rows).filter(|&row| pass.values.is_valid(row)).collect::<Vec<_>>(), [rows - 1]);
+        // The thirty participating prices are the consecutive integers 1 through 30.
+        assert_eq!(pass.values.get_f64(rows - 1).to_bits(), 15.5_f64.to_bits());
+    }
+}
+
+#[cfg(volas_test_work)]
+#[test]
+fn mavp_carries_exact_remaining_observations_across_advancing_cuts_and_restore() {
+    use volas_compute::resume::{work::measure_mavp_source_reads, MaKind, MavpSource};
+
+    const ROWS: usize = 80;
+    let storage = workspace(1 << 20);
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::Mavp { min_period: 2, max_period: 6, matype: MaKind::from_matype(0).unwrap() },
+        Default::default(),
+    ).unwrap();
+    let prices = Column::f64((0..ROWS).map(|row| row as f64).collect());
+    let period_at = |row| match row {
+        37..=39 => row - 34,
+        40.. => 6,
+        _ => 2,
+    };
+    // Select each smaller period before the last dormant period is first used.
+    let selectors = Column::f64((0..ROWS).map(|row| period_at(row) as f64).collect());
+    let source = MavpSource { prices: &prices, selectors: &selectors, coverage: 0..ROWS, keep_from: 9 };
+    let pass = codec.capture_mavp_pass(&source, 0..12, &[8, 10], &storage).unwrap();
+    let mut state = codec.restore(&pass.after, &storage).unwrap();
+    let ((), reads) = measure_mavp_source_reads(|| {
+        for row in 12..ROWS {
+            let cut = MavpSource { keep_from: row - 2, coverage: source.coverage.clone(), ..source };
+            let quote = codec.quote_mavp_step(&state, &cut).unwrap();
+            let output = codec.advance_mavp(&mut state, &cut, &storage).unwrap().unwrap();
+            let period = period_at(row);
+            // Consecutive prices average to the midpoint of the two ends.
+            assert_eq!(output.to_bits(), (row as f64 - (period - 1) as f64 / 2.0).to_bits());
+            assert_eq!(state.word_len(), quote.words);
+            assert_eq!(codec.mavp_retained_prices(&state).unwrap(), if row < 40 { 2 } else { 0 });
+            if row == 24 || row == 41 {
+                let mut record = vec![0.0; state.word_len()];
+                codec.write_words(&state, &mut record).unwrap();
+                let first_required = if row < 40 { row - 2 } else { row + 1 };
+                assert_eq!(codec.mavp_retained_to(record.len(), |i| record[i]).unwrap(), first_required);
+                state = codec.restore(&record, &storage).unwrap();
+            }
+        }
+    });
+    assert!(reads <= 10 * (ROWS - 12), "{reads} source reads");
 }

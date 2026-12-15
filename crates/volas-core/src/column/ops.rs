@@ -23,6 +23,131 @@ macro_rules! with_float_binop {
 }
 pub(super) use with_float_binop;
 
+impl Column {
+    /// Layout of the new value buffer and validity storage needed to scatter.
+    pub(crate) fn scatter_staging_bytes(&self, from: usize, missing: bool) -> Result<(u128, u128)> {
+        let values = self.scatter_value_growth_bytes(from)?;
+        let mut validity = self.validity.scatter_growth_bytes(self.len(), from, missing)?;
+        if validity != 0 {
+            validity = self.validity.scatter_growth_bytes_after_clone(self.len(), from, missing)?;
+        }
+        Ok((values, validity))
+    }
+
+    /// Stage validity without copying a value buffer or editing the original mask.
+    pub(crate) fn stage_scatter_validity(
+        &self, from: usize, missing: bool, bytes: u128,
+        admitted: &mut crate::AdmittedPlan, slot: crate::PlanSlot,
+    ) -> Result<Option<Validity>> {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let mut validity = self.validity.clone();
+        let staged = validity.stage_scatter_admitted(self.len(), from, missing, admitted, slot)?;
+        validity.install_staged(staged);
+        Ok(Some(validity))
+    }
+
+    pub(crate) fn stage_fixed_scatter(
+        &self, from: usize, missing: bool, (values, validity): (u128, u128),
+        admitted: &mut crate::AdmittedPlan, slot: crate::PlanSlot,
+    ) -> Result<(Option<Column>, Option<Validity>)> {
+        let data = if values != 0 {
+            let mut staged = Column { data: self.data.clone(), validity: Validity::dense() };
+            staged.stage_scatter_admitted(from, false, admitted, slot)?;
+            Some(staged)
+        } else {
+            None
+        };
+        let validity = self.stage_scatter_validity(from, missing, validity, admitted, slot)?;
+        Ok((data, validity))
+    }
+
+    pub(crate) fn install_fixed_scatter(&mut self, (data, validity): (Option<Column>, Option<Validity>)) {
+        if let Some(staged) = data {
+            self.data = staged.data;
+        }
+        if let Some(staged) = validity {
+            self.validity = staged;
+        } else {
+            self.validity.install_staged(None);
+        }
+    }
+
+    /// Prepare all replacement storage on the operation's workspace and then
+    /// overwrite the in-bounds prefix of a cached tail.
+    pub(crate) fn write_tail_in_budget(&mut self, from: usize, src: &Column, budget: &MemoryBudget) -> Result<()> {
+        let len = self.len();
+        crate::bounds::check_start(from, len, "column write start")?;
+        if self.dtype() != src.dtype() {
+            return Err(VolasError::DType(format!(
+                "cannot write {} rows into a {} column", src.dtype(), self.dtype(),
+            )));
+        }
+        let count = src.len().min(len - from);
+        if count == 0 {
+            return Ok(());
+        }
+
+        if let (ColumnValues::Str(old), ColumnValues::Str(tail)) = (&self.data, &src.data) {
+            let role = "cached string scatter";
+            let end = from + count;
+            let payload = old.slice_payload_bytes(0, len) - old.slice_payload_bytes(from, end)
+                + tail.slice_payload_bytes(0, count);
+            let payload_len = usize::try_from(payload)
+                .map_err(|_| crate::materialization::capacity_overflow(role))?;
+            let validity_bytes = self.validity.scatter_growth_bytes(len, from, src.has_missing())?;
+            let validity_bytes = if validity_bytes > 0 {
+                self.validity.scatter_growth_bytes_after_clone(len, from, src.has_missing())?
+            } else {
+                0
+            };
+            let (mut plan, data_slot) = crate::MaterializationPlan::single(role, count, crate::BufferKind::StrColumn {
+                rows: len, spare_rows: 0, payload_bytes: payload, spare_bytes: 0,
+                validity: crate::ValiditySpec::None,
+            });
+            let validity_slot = plan.push(crate::BufferKind::Overhead { bytes: validity_bytes },
+                crate::SharingMode::Owned, crate::Lifetime::Persistent);
+            let mut admitted = plan.admit_in_workspace(&budget.workspace(role), 0)?;
+            let mut text = admitted.alloc_str_builder(data_slot, len, 0, payload_len, 0)?;
+            for row in 0..len {
+                text.push(if (from..end).contains(&row) { tail.get(row - from) } else { old.get(row) });
+            }
+            let validity = self.stage_scatter_validity(from, src.has_missing(), validity_bytes, &mut admitted, validity_slot)?;
+            admitted.finish();
+            let text = text.finish();
+            self.install_fixed_scatter((None, validity));
+            self.data = ColumnValues::Str(text);
+        } else {
+            let role = "column write bytes";
+            let bytes = self.scatter_staging_bytes(from, src.has_missing())?;
+            let (plan, slot) = crate::MaterializationPlan::single(
+                role, count, crate::BufferKind::Overhead { bytes: bytes.0 + bytes.1 },
+            );
+            let mut admitted = plan.admit_in_workspace(&budget.workspace(role), 0)?;
+            let staged = self.stage_fixed_scatter(from, src.has_missing(), bytes, &mut admitted, slot)?;
+            admitted.finish();
+            self.install_fixed_scatter(staged);
+            macro_rules! copy_tail {
+                ($($variant:ident),+) => {
+                    match (&mut self.data, &src.data) {
+                        $((ColumnValues::$variant(dst), ColumnValues::$variant(src)) => {
+                            dst.tail_mut(from)[..count].copy_from_slice(&src[..count]);
+                        })+
+                        _ => unreachable!("tail dtype checked before preparation"),
+                    }
+                };
+            }
+            copy_tail!(F64, F32, Datetime, I64, I32, Bool);
+        }
+        for row in 0..count {
+            self.validity.set_in_bounds(from + row, len, src.is_valid_in_bounds(row));
+        }
+        self.validity.finish_growth();
+        Ok(())
+    }
+}
+
 impl ArithOp {
     pub(super) fn float_domain_name(self) -> &'static str {
         match self {
@@ -399,6 +524,14 @@ impl Column {
         parts: &[(DType, Scalar)],
         budget: &mut MemoryBudget,
     ) -> Result<Column> {
+        if let Some((dtype, _)) = parts.iter().find(|(dtype, value)| {
+            matches!(dtype, DType::Utf8 | DType::Datetime)
+                || matches!(value.dtype(), DType::Utf8 | DType::Datetime)
+        }) {
+            return Err(VolasError::DType(format!(
+                "cannot materialize {dtype} as a numeric or bool reduction result"
+            )));
+        }
         let target = if !parts.is_empty() && parts.iter().all(|p| p.0 == DType::Bool) {
             DType::Bool // bool min / max stay bool (pandas)
         } else {
@@ -411,21 +544,11 @@ impl Column {
         } else {
             crate::ValiditySpec::None
         };
-        let kind = if target == DType::Utf8 {
-            crate::BufferKind::StrColumn {
-                rows: n,
-                spare_rows: 0,
-                payload_bytes: 0,
-                spare_bytes: 0,
-                validity: validity_spec,
-            }
-        } else {
-            crate::BufferKind::FixedColumn {
-                dtype: target,
-                rows: n,
-                spare: 0,
-                validity: validity_spec,
-            }
+        let kind = crate::BufferKind::FixedColumn {
+            dtype: target,
+            rows: n,
+            spare: 0,
+            validity: validity_spec,
         };
         let (plan, slot) = crate::MaterializationPlan::single("scalar reduction column", n, kind);
         let mut scope = budget.scope();
@@ -516,26 +639,7 @@ impl Column {
                 }
                 Column::bool_with(values, validity)?
             }
-            DType::Utf8 | DType::Datetime => {
-                for &(_, s) in parts {
-                    if !matches!(s, Scalar::NA(_)) {
-                        return Err(VolasError::DType(format!(
-                            "cannot store {} values in a {target} column",
-                            s.dtype()
-                        )));
-                    }
-                }
-                if target == DType::Utf8 {
-                    let mut builder = admitted.alloc_str_builder(slot, n, 0, 0, 0)?;
-                    for _ in 0..n {
-                        builder.push("");
-                    }
-                    Column { data: ColumnValues::Str(builder.finish()), validity }
-                } else {
-                    let values = admitted.alloc_repeat(slot, 0i64, n)?;
-                    Column::datetime_with(values, validity)?
-                }
-            }
+            DType::Utf8 | DType::Datetime => unreachable!("reduction result dtype checked above"),
         };
         admitted.finish();
         scope.commit();
@@ -604,22 +708,7 @@ impl Column {
         })
     }
 
-    #[doc(hidden)]
-    pub fn sum(&self) -> Result<Scalar> {
-        self.reduce(reduce::Reduction::Sum, None, Default::default(), &mut MemoryBudget::host_default())
-    }
 
-    #[doc(hidden)]
-    pub fn prod(&self) -> Result<Scalar> {
-        self.reduce(reduce::Reduction::Prod, None, Default::default(), &mut MemoryBudget::host_default())
-    }
-
-    #[doc(hidden)]
-    pub fn extreme(&self, want_max: bool) -> Scalar {
-        let operation = if want_max { reduce::Reduction::Max } else { reduce::Reduction::Min };
-        self.reduce(operation, None, Default::default(), &mut MemoryBudget::host_default())
-            .unwrap_or(Scalar::NA(self.dtype()))
-    }
 }
 
 

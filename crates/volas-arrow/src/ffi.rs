@@ -13,7 +13,7 @@ use volas_core::{Column, MemoryBudget, Result, TextCastPrice, VolasError};
 
 use crate::align::{present, View};
 use crate::arrow_error;
-use crate::schema::{column_schema, ColumnSchema};
+use crate::schema::ColumnSchema;
 use crate::import::{materialize_column, ImportBudget, Imported};
 use crate::{BudgetImportOptions, ImportOptions};
 
@@ -34,23 +34,19 @@ pub fn column_to_c_schema(col: &Column) -> Result<FFI_ArrowSchema> {
 
 /// Static layout properties for an admitted Arrow C-Data format string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FormatSpec {
+struct FormatSpec {
     pub item_bits: usize,
-    pub dtype: Option<volas_core::DType>,
     pub is_var_len: bool,
     pub dictionary_key: bool,
 }
 
 /// Single authoritative table mapping an Arrow C-Data format string to its
-/// item width (for buffer-extent checks), target volas `DType` (`None` for the
-/// stream struct envelope `"+s"`), whether it is variable-length text, and
+/// item width (for buffer-extent checks), whether it is variable-length text, and
 /// whether it is admitted as a dictionary key format.
-pub(crate) fn format_spec(format: &[u8]) -> Option<FormatSpec> {
-    use volas_core::DType;
-    let fixed = |item_bits, dtype, dictionary_key| {
+fn format_spec(format: &[u8]) -> Option<FormatSpec> {
+    let fixed = |item_bits, dictionary_key| {
         Some(FormatSpec {
             item_bits,
-            dtype: Some(dtype),
             is_var_len: false,
             dictionary_key,
         })
@@ -58,46 +54,42 @@ pub(crate) fn format_spec(format: &[u8]) -> Option<FormatSpec> {
     match format {
         b"+s" => Some(FormatSpec {
             item_bits: 1,
-            dtype: None,
             is_var_len: false,
             dictionary_key: false,
         }),
-        b"n" => fixed(1, DType::F64, false),
-        b"b" => fixed(1, DType::Bool, false),
-        b"c" | b"C" => fixed(8, DType::I64, true),
-        b"s" | b"S" => fixed(16, DType::I64, true),
-        b"i" => fixed(32, DType::I32, true),
-        b"I" => fixed(32, DType::I64, true),
-        b"l" | b"L" => fixed(64, DType::I64, true),
-        b"f" => fixed(32, DType::F32, false),
-        b"g" => fixed(64, DType::F64, false),
+        b"n" => fixed(1, false),
+        b"b" => fixed(1, false),
+        b"c" | b"C" => fixed(8, true),
+        b"s" | b"S" => fixed(16, true),
+        b"i" => fixed(32, true),
+        b"I" => fixed(32, true),
+        b"l" | b"L" => fixed(64, true),
+        b"f" => fixed(32, false),
+        b"g" => fixed(64, false),
         b"u" => Some(FormatSpec {
             item_bits: 32,
-            dtype: Some(DType::Utf8),
             is_var_len: true,
             dictionary_key: false,
         }),
         b"U" => Some(FormatSpec {
             item_bits: 64,
-            dtype: Some(DType::Utf8),
             is_var_len: true,
             dictionary_key: false,
         }),
         b"vu" => Some(FormatSpec {
             item_bits: 128,
-            dtype: Some(DType::Utf8),
             is_var_len: true,
             dictionary_key: false,
         }),
-        b"tdD" => fixed(32, DType::Datetime, false),
-        b"tdm" => fixed(64, DType::Datetime, false),
-        [b't', b's', b's' | b'm' | b'u' | b'n', b':', ..] => fixed(64, DType::Datetime, false),
+        b"tdD" => fixed(32, false),
+        b"tdm" => fixed(64, false),
+        [b't', b's', b's' | b'm' | b'u' | b'n', b':', ..] => fixed(64, false),
         [b'd', b':', rest @ ..] => {
             let mut parts = rest.splitn(3, |&b| b == b',');
             let width = parts.nth(2);
             match width {
-                None | Some(b"128") => fixed(128, DType::F64, false),
-                Some(b"256") => fixed(256, DType::F64, false),
+                None | Some(b"128") => fixed(128, false),
+                Some(b"256") => fixed(256, false),
                 Some(_) => None,
             }
         }
@@ -303,11 +295,11 @@ fn buffer_count(format: &[u8], spec: FormatSpec, n: usize) -> Result<()> {
             malformed(format!("a 'vu' array has at least 3 buffers, got {n}"))
         };
     }
-    let want = match (format, spec.is_var_len, spec.dtype) {
-        (b"n", _, _) => 0,
-        (_, _, None) => 1, // "+s"
-        (_, true, _) => 3, // "u", "U"
-        (_, false, Some(_)) => 2,
+    let want = match (format, spec.is_var_len) {
+        (b"n", _) => 0,
+        (b"+s", _) => 1,
+        (_, true) => 3,
+        (_, false) => 2,
     };
     if n != want {
         let format = String::from_utf8_lossy(format);
@@ -575,9 +567,8 @@ pub(crate) unsafe fn column_from_c_capsules_with(
 
 /// An Arrow array taken out of the two PyCapsule payload pointers of the
 /// `__arrow_c_array__` protocol and admitted, nothing of it materialized yet. Arrow
-/// data is immutable, so what an import of it materializes ([`ArrowInput::import_bytes`])
-/// and what casting the result to `str` writes ([`ArrowInput::text_cast_price`]) are
-/// known, exactly, before anything is allocated.
+/// data is immutable. [`crate::column_import_budget`] quotes the storage and
+/// alignment copies, and [`ArrowInput::text_cast_price`] prices a cast to text.
 pub struct ArrowInput {
     imported: Imported,
     schema: ColumnSchema,
@@ -608,7 +599,7 @@ impl ArrowInput {
         if array.is_null() || (*array).is_released() {
             return Err(released("array"));
         }
-        let classification = column_schema(schema)?;
+        let classification = ColumnSchema::from_c_schema(schema)?;
         let (at, to) = (array as usize, schema as usize);
         if at < to.saturating_add(size_of::<FFI_ArrowSchema>())
             && to < at.saturating_add(size_of::<FFI_ArrowArray>())
@@ -633,21 +624,9 @@ impl ArrowInput {
         self.imported.len()
     }
 
-    /// The volas dtype this admitted Arrow column imports as (derived from `format_spec`).
-    pub fn dtype(&self) -> volas_core::DType {
-        self.schema.dtype()
-    }
-
+    /// The validated import schema of this column.
     pub fn schema(&self) -> ColumnSchema {
         self.schema
-    }
-
-    /// Validate a schema-only capsule by the same rules as an imported array.
-    ///
-    /// # Safety
-    /// See [`crate::schema_dtype`].
-    pub unsafe fn classify_schema(schema: *const FFI_ArrowSchema) -> Result<ColumnSchema> {
-        column_schema(schema)
     }
 
     /// Read unsigned comparison probes without applying the signed storage bound.
@@ -663,10 +642,6 @@ impl ArrowInput {
 
     pub(crate) fn imported(&self) -> &Imported {
         &self.imported
-    }
-
-    pub(crate) fn into_imported(self) -> Imported {
-        self.imported
     }
 
     /// The exact price of casting the imported column to `str`, read from the Arrow
@@ -694,8 +669,9 @@ impl ArrowInput {
         self,
         options: BudgetImportOptions,
         budget: &mut MemoryBudget,
+        role: &'static str,
     ) -> Result<Column> {
-        materialize_column(self.imported, options, ImportBudget::Caller(budget))
+        crate::import::import_column_inputs([self], options, budget, role)
     }
 }
 
@@ -907,7 +883,7 @@ fn is_column_format(format: &str, dictionary: bool) -> bool {
         if dictionary {
             spec.dictionary_key
         } else {
-            spec.dtype.is_some()
+            format != "+s"
         }
     })
 }

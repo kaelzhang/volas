@@ -81,7 +81,7 @@ impl AnchorPlan {
         };
         let output_bytes = output.bytes() + output.vec_column_owner_bytes().expect("MAVP output");
         let endpoints = (quote.after_words as u128 + quote.before_words as u128 + 2) * 8;
-        let math_points = volas_compute::resume::KernelPoints::uniform_capture_bytes(count, 0).1
+        let math_points = volas_compute::resume::KernelPoints::uniform_capture_bytes(count, 0)
             + quote.point_words as u128 * 8;
         let width = quote.point_words as u128 + count as u128;
         let framed = width * 8 + super::state::FramedPoints::metadata_bytes(count);

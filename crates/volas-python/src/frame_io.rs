@@ -10,7 +10,7 @@ use volas_compute::IndicatorOptions;
 use crate::convert::borrowed;
 use crate::errors::pyerr;
 use crate::frame::PyDataFrame;
-use crate::numpy_export::{column_into_numpy, column_to_numpy_with, ExplicitTarget};
+use crate::numpy_export::{column_into_numpy, column_to_numpy_in, ExplicitTarget};
 use crate::pandas_export::PandasBackend;
 use crate::parse_ff;
 use crate::series::PySeries;
@@ -258,19 +258,20 @@ impl PyDataFrame {
         let target = dtype.as_ref().map(|dtype| {
             self.prepare_exec_target(py, directive, dtype, na_value.as_ref())
         }).transpose()?;
-        if let Some((target, bound)) = target {
-            let col = self.evaluate_export(py, directive, Some(&bound), options, &mut budget)?;
-            target.check_dtype(col.dtype())?;
-            let names = crate::numpy_export::ColumnNames::Single(Some(directive));
-            let cols = std::slice::from_ref(&col);
-            return target.plan(py, cols, names, col.len(), false)?
-                .build_in(py, cols, names, col.len(), &budget);
-        }
-        let col = self.evaluate_export(py, directive, None, options, &mut budget)?;
-        if na_value.is_none() {
-            return column_into_numpy(py, col);
-        }
-        column_to_numpy_with(py, &col, Some(directive), None, na_value.as_ref())
+        let (target, bound) = target.map_or((None, None), |(target, bound)| (Some(target), Some(bound)));
+        self.with_export(directive, bound.as_ref(), options, &mut budget, |col, scope| {
+            if let Some(target) = target {
+                target.check_dtype(col.dtype())?;
+                let names = crate::numpy_export::ColumnNames::Single(Some(directive));
+                let cols = std::slice::from_ref(&col);
+                target.plan(py, cols, names, col.len(), false)?
+                    .build_in(py, cols, names, scope)
+            } else if na_value.is_none() {
+                column_into_numpy(py, col, scope)
+            } else {
+                column_to_numpy_in(py, &col, na_value.as_ref(), scope)
+            }
+        })
     }
 
     /// Gets a column from the frame by name, as a Series. A column read: a stale cached
@@ -342,25 +343,33 @@ impl PyDataFrame {
         columns: Option<&Bound<'_, PyAny>>,
         float_format: Option<&str>,
     ) -> PyResult<Option<String>> {
-        let columns =
-            crate::sequence::optional_argument_strings(columns, "columns", "column labels")?;
-        // Windowed: emit only the logical M rows (a zero-cost borrow when unbounded)
-        // — the CSV never carries the hidden margin.
         let mut budget = MemoryBudget::host_default();
-        let view = self.data_view(&mut budget)?;
-        let df = view.as_ref();
-        let ff = parse_ff(float_format)?;
-        let sep_byte = crate::readers::csv_delimiter(sep)?;
-        let positions: Option<Vec<usize>> = match &columns {
-            Some(cols) => {
-                let mut pos = Vec::with_capacity(cols.len());
-                for n in cols {
-                    pos.push(Self::column_position(df, n)?);
+        let (view, positions, ff, sep_byte) = {
+            let mut prep = budget.scope();
+            let columns = columns.map(|cols| {
+                crate::sequence::argument_strings_in(cols, "columns", "column labels", &mut prep)
+            }).transpose()?;
+            prep.mark_transient();
+            // CSV emits only the visible rows. Names, positions and a copied
+            // window coexist during selection.
+            let view = self.data_view(&mut prep)?;
+            let ff = parse_ff(float_format)?;
+            let sep_byte = crate::readers::csv_delimiter(sep)?;
+            let positions = columns.as_ref().map(|cols| {
+                prep.charge_persistent(
+                    cols.len(), cols.len() as u128 * size_of::<usize>() as u128, "CSV column positions",
+                ).map_err(pyerr)?;
+                let mut positions = volas_core::reserve_rows(cols.len(), "CSV column positions").map_err(pyerr)?;
+                for name in cols {
+                    positions.push(Self::column_position(&view, name)?);
                 }
-                Some(pos)
-            }
-            None => None,
+                Ok::<_, PyErr>(positions)
+            }).transpose()?;
+            drop(columns);
+            prep.commit();
+            (view, positions, ff, sep_byte)
         };
+        let df = view.as_ref();
         let opts = volas_io::WriteCsvOptions {
             sep: sep_byte,
             na_rep,
@@ -371,7 +380,7 @@ impl PyDataFrame {
         };
         py.detach(|| match path {
             Some(p) => {
-                volas_io::write_csv_path(df, &p, &opts).map_err(pyerr)?;
+                opts.write_path_in_budget(df, &p, &budget).map_err(pyerr)?;
                 Ok(None)
             }
             None => {
@@ -517,17 +526,19 @@ impl PyDataFrame {
                 } else {
                     Some(self.prepare_exec_target(py, directive, &typed, fill)?)
                 };
-                let bound = target.as_ref().map(|(_, bound)| bound);
-                let col = self.evaluate_export(py, directive, bound, IndicatorOptions::default(), &mut budget)?;
-                return match target {
-                    Some((target, _)) => {
-                        target.check_dtype(col.dtype())?;
-                        let names = crate::numpy_export::ColumnNames::Single(Some(directive));
-                        let cols = std::slice::from_ref(&col);
-                        target.plan(py, cols, names, col.len(), false)?.peak(cols, names)
-                    }
-                    None => Ok(crate::numpy_export::default_plan(py, &col, fill)?.peak()),
-                };
+                let (target, bound) = target.map_or((None, None), |(target, bound)| (Some(target), Some(bound)));
+                return self.with_export(
+                    directive, bound.as_ref(), IndicatorOptions::default(), &mut budget,
+                    |col, _| match target {
+                        Some(target) => {
+                            target.check_dtype(col.dtype())?;
+                            let names = crate::numpy_export::ColumnNames::Single(Some(directive));
+                            let cols = std::slice::from_ref(&col);
+                            target.plan(py, cols, names, col.len(), false)?.peak(cols, names)
+                        }
+                        None => Ok(crate::numpy_export::default_plan(py, &col, fill)?.peak()),
+                    },
+                );
             }
             _ => {}
         }
@@ -706,6 +717,8 @@ impl PyDataFrame {
         dtype: Option<&Bound<'py, PyAny>>,
         na_value: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        #[cfg(test)]
+        crate::entry_budget::record_native_matrix_start();
         let visible = self.read()?;
         let mut budget = MemoryBudget::host_default();
         let target = dtype.map(|dtype| {
@@ -717,7 +730,7 @@ impl PyDataFrame {
         if let Some(target) = target {
             let names = crate::numpy_export::ColumnNames::Frame(df.names());
             return target.plan(py, cols, names, df.height(), true)?
-                .build_in(py, cols, names, df.height(), &budget);
+                .build_in(py, cols, names, &budget);
         }
         crate::numpy_export::matrix_to_numpy(py, cols, df.height(), na_value.as_ref(), &budget)
     }
@@ -741,18 +754,18 @@ impl PyDataFrame {
         Ok((ExplicitTarget::prepare(py, dtype, fill, declared)?, bound))
     }
 
-    fn evaluate_export(
+    fn with_export<T>(
         &self,
-        py: Python<'_>,
         directive: &str,
         bound: Option<&volas_directive::Ast>,
         options: IndicatorOptions,
         budget: &mut MemoryBudget,
-    ) -> PyResult<Column> {
-        py.detach(|| match bound {
-            Some(bound) => self.inner.evaluate_bound_visible_in(directive, bound, options, budget),
-            None => self.inner.evaluate_visible_in(directive, options, budget),
-        }).map_err(crate::frame_bounded::format_service_error)
+        present: impl FnOnce(Column, &mut MemoryBudget) -> PyResult<T>,
+    ) -> PyResult<T> {
+        self.inner.with_evaluated_visible_in(
+            directive, bound, options, budget, present,
+            crate::frame_bounded::format_service_error,
+        )
     }
 }
 

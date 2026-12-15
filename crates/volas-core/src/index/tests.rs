@@ -269,14 +269,16 @@ fn label_accessors_and_numeric_label_at() {
 }
 
 #[test]
-fn index_kind_branch_coverage() {
-    // tz() / with_tz() are no-ops on a non-datetime index.
+fn positional_index_ignores_datetime_timezone_metadata() {
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().tz(), Tz::Naive);
     assert!(matches!(
         Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().with_tz(Tz::Utc).kind,
         IndexKind::Range { start: 0, len: 3 }
     ));
-    // slice over the non-range kinds.
+}
+
+#[test]
+fn slices_keep_the_selected_integer_datetime_and_text_labels() {
     assert_eq!(
         Index::new(None, crate::IndexKind::Int64(vec![1, 2, 3].into())).unwrap().try_slice(0, 2).unwrap(),
         Index::new(None, crate::IndexKind::Int64(vec![1, 2].into())).unwrap()
@@ -289,12 +291,18 @@ fn index_kind_branch_coverage() {
         Index::new(None, crate::IndexKind::Str(["a", "b"].into_iter().collect())).unwrap().try_slice(1, 2).unwrap(),
         Index::new(None, crate::IndexKind::Str(["b"].into_iter().collect())).unwrap()
     );
-    // argsort lexicographically over a string index.
+}
+
+#[test]
+fn string_index_argsort_is_lexicographic() {
     assert_eq!(
         Index::new(None, crate::IndexKind::Str(["b", "a"].into_iter().collect())).unwrap().argsort(true).unwrap(),
         vec![1, 0]
     );
-    // to_column over every kind.
+}
+
+#[test]
+fn exporting_index_cells_keeps_their_row_count() {
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().to_column().unwrap().len(), 2);
     assert_eq!(Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap().to_column().unwrap().len(), 1);
     assert_eq!(Index::new(None, crate::IndexKind::Str(["x"].into_iter().collect())).unwrap().to_column().unwrap().len(), 1);
@@ -351,4 +359,21 @@ fn a_sliced_range_keeps_its_start_and_its_labels() {
 #[should_panic(expected = "index position out of bounds")]
 fn range_label_rejects_the_first_out_of_bounds_position() {
     Index::positional(2).unwrap().label_at(2);
+}
+
+#[test]
+fn label_lookup_in_a_window_returns_physical_positions_and_excludes_hidden_rows() {
+    for index in [
+        Index::positional(4).unwrap(),
+        Index::new(None, IndexKind::Int64(vec![0, 1, 2, 3].into())).unwrap(),
+        Index::new(None, IndexKind::Datetime(vec![0, 1, 2, 3].into(), Tz::Utc)).unwrap(),
+    ] {
+        assert_eq!(index.position_in(&Label::I64(2), 1..3), Some(2));
+        assert_eq!(index.position_in(&Label::I64(0), 1..3), None);
+        assert_eq!(index.position_in(&Label::I64(3), 1..3), None);
+    }
+    let text = Index::new(None, IndexKind::Str(["c", "a", "b", "d"].into_iter().collect())).unwrap();
+    assert_eq!(text.position_in(&Label::Str("b".into()), 1..3), Some(2));
+    assert_eq!(text.position_in(&Label::Str("c".into()), 1..3), None);
+    assert_eq!(text.position_in(&Label::Str("d".into()), 1..3), None);
 }

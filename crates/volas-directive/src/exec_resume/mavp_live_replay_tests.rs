@@ -84,7 +84,7 @@ fn check_terminal_replay(name: &str, start: usize) {
     });
     #[cfg(volas_test_work)]
     let actual = {
-        let (states, work) = volas_numeric::exact::work::measure_unselected_mavp_work(0, replay);
+        let (states, work) = volas_compute::resume::work::measure_unselected_mavp_work(0, replay);
         assert_eq!(work, 0, "{name} at cut {start}");
         states
     };
@@ -92,9 +92,7 @@ fn check_terminal_replay(name: &str, start: usize) {
     let actual = { let mut replay = replay; replay() };
 
     let full = rows.slice_data(0, 700).unwrap();
-    let (_, last, before_last, _) = crate::exec::execute_with_states_and_anchors_in(
-        &full, &ast, Default::default(), &mut budget,
-    ).unwrap();
+    let (_, last, before_last, _) = crate::owner_cases::PeriodicCapture::new(&full, &ast, Default::default()).run(&mut budget).unwrap();
     for (actual, expected) in [(actual.last, last), (actual.before_last, before_last)] {
         let actual = actual.unwrap();
         let expected = expected.unwrap();

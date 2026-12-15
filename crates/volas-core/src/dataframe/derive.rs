@@ -39,6 +39,10 @@ impl FrameSlicePlan<'_> {
     }
 }
 
+pub(super) fn slice_columns_kind(width: usize) -> crate::BufferKind {
+    crate::BufferKind::RawWords { count: width, elem_bytes: size_of::<Column>() }
+}
+
 struct SliceStorage<'a> {
     columns: &'a [Column],
     index: &'a Index,
@@ -57,16 +61,9 @@ impl<'a> SliceStorage<'a> {
         end: usize,
         mat: &mut crate::MaterializationPlan,
     ) -> Self {
-        use crate::{BufferKind, Lifetime::Persistent, SharingMode::Owned};
+        use crate::{Lifetime::Persistent, SharingMode::Owned};
         let index_slot = mat.push(index.slice_buffer_kind(start, end), Owned, Persistent);
-        let vector_slot = mat.push(
-            BufferKind::RawWords {
-                count: columns.len(),
-                elem_bytes: std::mem::size_of::<Column>(),
-            },
-            Owned,
-            Persistent,
-        );
+        let vector_slot = mat.push(slice_columns_kind(columns.len()), Owned, Persistent);
         let column_slots = mat.next_slot();
         for col in columns {
             mat.push(col.slice_buffer_kind(start, end, 0), Owned, Persistent);
@@ -143,19 +140,6 @@ impl DataFrame {
         col_bytes.saturating_add(self.index.slice_bytes(start, end))
     }
 
-    /// Admit the cumulative byte footprint of materializing rows `[start, end)`
-    /// across all columns and the index before any slice allocates.
-    #[doc(hidden)]
-    pub fn admit_slice_bytes(&self, start: usize, end: usize) -> Result<()> {
-        let start = start.min(self.height);
-        let end = end.max(start).min(self.height);
-        crate::admit_bytes(
-            end - start,
-            self.slice_footprint(start, end, 0, false),
-            "frame slice bytes",
-        )
-    }
-
     /// Contiguous row slice `[start, end)` sharing column and index storage when
     /// covering the full height.
     #[doc(hidden)]
@@ -163,7 +147,7 @@ impl DataFrame {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
         let (columns, index) = if start == 0 && end == self.height {
-            (self.columns.clone(), Arc::clone(&self.index))
+            return self.try_clone();
         } else {
             let (columns, index) = self.slice_columns_and_index(&self.columns, start, end)?;
             (columns, Arc::new(index))
@@ -240,11 +224,6 @@ impl DataFrame {
     /// Gather a positional stride. A range index carries its labels without a
     /// gather buffer, even when there are no columns or rows.
     #[doc(hidden)]
-    pub fn take_data_stride(&self, stride: crate::index::RowStride) -> Result<DataFrame> {
-        self.take_data_stride_in_budget(stride, &mut MemoryBudget::host_default())
-    }
-
-    #[doc(hidden)]
     pub fn take_data_stride_in_budget(
         &self,
         stride: crate::index::RowStride,
@@ -253,28 +232,47 @@ impl DataFrame {
         stride.check(self.height)?;
         let count = stride.iter().len();
         let role = "gathered frame bytes";
-        if let Some(index) = self.index.strided_range(stride)? {
-            let (names, columns) = self.data_parts();
-            budget.check_transient(count, gather_columns_lower_bytes(&columns, count), role)?;
+        if let Some(index) = self.strided_index_without_label_storage(stride)? {
+            let columns = self.columns();
+            budget.check_transient(count, gather_columns_lower_bytes(columns, count), role)?;
             let mut mat = crate::MaterializationPlan::new(role, count);
-            let first_slot = plan_gather_columns(&columns, stride.iter(), &mut mat)?;
+            let first_slot = plan_gather_columns(columns, stride.iter(), &mut mat)?;
             let mut scope = budget.scope();
             let mut admitted = mat.admit(&mut scope)?;
-            let out = gather_columns_admitted(&columns, stride.iter(), &mut admitted, first_slot)?;
+            let out = gather_columns_admitted(columns, stride.iter(), &mut admitted, first_slot)?;
             admitted.finish();
-            let frame = DataFrame::new_series(names, out, index)?;
-            scope.commit();
+            let frame = self.settle_gather(out, index, scope)?;
             Ok(frame)
         } else {
             let mut scope = budget.scope();
             scope.charge_persistent(count, count as u128 * size_of::<usize>() as u128, "gather positions")?;
-            let mut positions = crate::reserve_rows(count, "gather positions")?;
+            let mut positions = Vec::new();
+            crate::materialization::reserve_row_storage(count, "gather positions", |count| {
+                positions.try_reserve_exact(count)
+            })?;
             positions.extend(stride.iter());
+            scope.mark_transient();
             let frame = self.take_in_budget(&positions, &mut scope)?;
             drop(positions);
-            scope.commit_net(count, frame.allocated_bytes(), role)?;
+            scope.commit();
             Ok(frame)
         }
+    }
+
+    // If the selected step does not fit i64, the label buffer must be
+    // materialized inside the same budgeted gather as the columns.
+    fn strided_index_without_label_storage(&self, stride: crate::index::RowStride) -> Result<Option<Index>> {
+        let Some((_, step, _)) = self.index.range_parameters() else {
+            return Ok(None);
+        };
+        let mut positions = stride.iter();
+        if let (Some(first), Some(second)) = (positions.next(), positions.next()) {
+            let step = (second as i128 - first as i128) * i128::from(step);
+            if i64::try_from(step).is_err() {
+                return Ok(None);
+            }
+        }
+        self.index.strided_range(stride)
     }
 
     #[doc(hidden)]
@@ -285,16 +283,7 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn take_in_budget(&self, positions: &[usize], budget: &mut MemoryBudget) -> Result<DataFrame> {
         self.index.validate_take(positions, budget)?;
-        let (columns, index) = self.gather_columns_and_index(&self.columns, positions, budget)?;
-        self.same_schema(columns, index)
-    }
-
-    fn gather_columns_and_index(
-        &self,
-        columns: &[Column],
-        positions: &[usize],
-        budget: &mut MemoryBudget,
-    ) -> Result<(Vec<Column>, Index)> {
+        let columns = self.columns();
         let role = "gathered frame bytes";
         let count = positions.len();
         let labels = self
@@ -307,10 +296,8 @@ impl DataFrame {
             labels.saturating_add(gather_columns_lower_bytes(columns, count)),
             role,
         )?;
-        let index_kind = self
-            .index
-            .take_layout(positions.iter().copied())
-            .buffer_kind();
+        let labels = self.index.take_layout(positions.iter().copied());
+        let index_kind = labels.buffer_kind();
         let mut mat = crate::MaterializationPlan::new(role, count);
         let index_slot = mat.push(
             index_kind,
@@ -320,13 +307,19 @@ impl DataFrame {
         let first_slot = plan_gather_columns(columns, positions.iter().copied(), &mut mat)?;
         let mut scope = budget.scope();
         let mut admitted = mat.admit(&mut scope)?;
-        let index = self
-            .index
-            .take_admitted(positions, &mut admitted, index_slot)?;
+        let index = Index::take_prepriced_admitted(positions, labels, &mut admitted, index_slot)?;
         let out = gather_columns_admitted(columns, positions.iter().copied(), &mut admitted, first_slot)?;
         admitted.finish();
-        scope.commit();
-        Ok((out, index))
+        self.settle_gather(out, index, scope)
+    }
+
+    fn settle_gather(
+        &self, columns: Vec<Column>, index: Index, mut scope: crate::BudgetScope<'_>,
+    ) -> Result<DataFrame> {
+        let bytes = Self::allocated_storage_bytes_in_budget(&columns, Some(&index), &mut scope)?;
+        let frame = self.same_schema(columns, index)?;
+        scope.commit_net(frame.height(), bytes, "gathered frame bytes")?;
+        Ok(frame)
     }
 
     // --- column projections ----------------------------------------------------------------
@@ -490,7 +483,7 @@ impl DataFrame {
         }
         let mut columns = self.columns().to_vec();
         for (idx, &(pos, target)) in targets.iter().enumerate() {
-            let out = columns[pos].cast_to(target)?;
+            let out = columns[pos].cast_to(target, &scope)?;
             admitted.record_output(idx, &columns[pos], &out);
             columns[pos] = out;
         }
@@ -594,6 +587,14 @@ impl DataFrame {
     /// discard it (`None`) — under a fresh `RangeIndex`.
     #[doc(hidden)]
     pub fn reset_index(&self, label: Option<&str>) -> Result<DataFrame> {
+        self.reset_index_in_budget(label, &mut MemoryBudget::host_default())
+    }
+
+    #[doc(hidden)]
+    pub fn reset_index_in_budget(
+        &self, label: Option<&str>, budget: &mut MemoryBudget,
+    ) -> Result<DataFrame> {
+        let mut scope = budget.scope();
         let (mut names, mut columns) = self.data_parts();
         if let Some(label) = label {
             if self.has_column(label) {
@@ -602,9 +603,9 @@ impl DataFrame {
                 )));
             }
             names.insert(0, label.to_string());
-            columns.insert(0, self.index.to_column()?);
+            columns.insert(0, self.index.to_column_in_budget(&mut scope)?);
         }
-        DataFrame::new_series(
+        let result = DataFrame::new_series(
             names,
             columns,
             Index::new(
@@ -614,7 +615,9 @@ impl DataFrame {
                     len: self.height,
                 },
             )?,
-        )
+        )?;
+        scope.commit();
+        Ok(result)
     }
 
     /// Change the DatetimeIndex's **display / matching** timezone without moving any
@@ -682,9 +685,12 @@ fn gather_columns_admitted(
     admitted: &mut crate::AdmittedPlan,
     first_slot: crate::PlanSlot,
 ) -> Result<Vec<Column>> {
-    columns
-        .iter()
-        .enumerate()
-        .map(|(i, col)| col.gather_admitted(positions.clone(), 0, 0, admitted, first_slot.offset(i)))
-        .collect()
+    let mut output = Vec::new();
+    crate::materialization::reserve_row_storage(columns.len(), "gathered frame columns", |count| {
+        output.try_reserve_exact(count)
+    })?;
+    for (i, column) in columns.iter().enumerate() {
+        output.push(column.gather_admitted(positions.clone(), 0, 0, admitted, first_slot.offset(i))?);
+    }
+    Ok(output)
 }

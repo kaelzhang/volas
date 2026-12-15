@@ -19,9 +19,9 @@ pub struct IndexInput<'target, 'rows> {
 }
 /// Checked positional continuation, consumed only by the frame's append owner.
 #[doc(hidden)]
-pub struct RangeStep { len: usize, added: usize }
+pub struct RangeStep { start: i64, len: usize, added: usize }
 #[doc(hidden)]
-pub struct Replacement { _private: () }
+pub struct Replacement { target_len: usize }
 
 /// The minimal proof for a row operation: replacements have no appended labels
 /// or capacity work. Only a genuine appended tail needs the general plan.
@@ -68,6 +68,40 @@ impl RowPlan<'_> {
             _ => 0,
         }
     }
+
+    /// Check the original geometry and revalidate label admission on the
+    /// actual target, including a candidate with the planned prefix removed.
+    pub(crate) fn validate_target(&self, target: &Index, rows: &Index) -> Result<()> {
+        let incompatible = || VolasError::Shape("row append plan does not match the target or rows".into());
+        let input = target.admit_input(rows)?;
+        let valid = match self {
+            Self::Range(step) => input.range_step()?.is_some_and(|actual| {
+                (actual.start, actual.len, actual.added) == (step.start, step.len, step.added)
+            }),
+            Self::Replacement(proof) => {
+                target.len() == proof.target_len && rows.len() == 1 && input.same_last()
+            }
+            Self::Append(tail) => {
+                let plan = tail.as_plan();
+                if target.len() != plan.target_len - plan.compact
+                    || !std::ptr::eq(rows, plan.source)
+                {
+                    return Err(incompatible());
+                }
+                let mode = match plan.mode {
+                    AppendMode::Rows { from, shown } => AppendMode::Rows {
+                        from: from.saturating_sub(plan.compact),
+                        shown: shown.saturating_sub(plan.compact),
+                    },
+                    mode => mode,
+                };
+                let actual = target.plan_routed(rows, mode, plan.replaces && input.same_last())?;
+                actual.replaces == plan.replaces && actual.compact == 0
+                    && (actual.next == plan.next || (plan.compact != 0 && target.is_empty()))
+            }
+        };
+        if valid { Ok(()) } else { Err(incompatible()) }
+    }
 }
 impl<'rows> IndexInput<'_, 'rows> {
     pub(crate) fn range_step(&self) -> Result<Option<RangeStep>> {
@@ -75,7 +109,7 @@ impl<'rows> IndexInput<'_, 'rows> {
         // admitted lengths: their sum cannot wrap
         let total = len + added;
         validate_range(*start, total)?;
-        Ok(Some(RangeStep { len: total, added: *added }))
+        Ok(Some(RangeStep { start: *start, len: total, added: *added }))
     }
 
     #[inline]
@@ -86,10 +120,11 @@ impl<'rows> IndexInput<'_, 'rows> {
 
     #[doc(hidden)]
     pub fn row_plan(self, from: usize, shown: usize) -> Result<RowPlan<'rows>> {
+        self.target.check_append_window(from, shown)?;
         if let Some(step) = self.range_step()? { return Ok(RowPlan::Range(step)); }
         if self.rows.len() == 1 {
             let replaces = self.same_last();
-            if replaces { return Ok(RowPlan::Replacement(Replacement { _private: () })); }
+            if replaces { return Ok(RowPlan::Replacement(Replacement { target_len: self.target.len() })); }
             return self.target.plan_routed(self.rows, AppendMode::Rows { from, shown }, false).map(|plan| RowPlan::Append(AppendTail { plan }));
         }
         self.target.plan_compatible(self.rows, AppendMode::Rows { from, shown }).map(|plan| RowPlan::Append(AppendTail { plan }))
@@ -105,6 +140,9 @@ impl<'rows> IndexInput<'_, 'rows> {
 /// it never re-routes or rechecks individual labels after writing values.
 #[doc(hidden)]
 pub struct AppendPlan<'a> {
+    source: &'a Index,
+    target_len: usize,
+    mode: AppendMode,
     labels: ValidatedSlice<'a>,
     replaces: bool,
     compact: usize,
@@ -121,6 +159,15 @@ impl AppendPlan<'_> {
 }
 
 impl Index {
+    pub(crate) fn check_append_window(&self, from: usize, shown: usize) -> Result<()> {
+        if from > shown || shown > self.len() {
+            return Err(VolasError::Shape(
+                "retained rows must satisfy from <= shown <= frame height".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_range_step(&mut self, step: RangeStep) {
         let IndexKind::Range { len, .. } = &mut self.kind else { unreachable!("range admission binds the target kind") }; // LCOV_EXCL_LINE
         *len = step.len;
@@ -165,7 +212,10 @@ impl Index {
 
     fn plan_routed<'a>(&self, other: &'a Index, mode: AppendMode, replaces: bool) -> Result<AppendPlan<'a>> {
         let (from, shown) = match mode {
-            AppendMode::Rows { from, shown } => (from, shown),
+            AppendMode::Rows { from, shown } => {
+                self.check_append_window(from, shown)?;
+                (from, shown)
+            }
             _ => (0, 0),
         };
         // Checked datetime sources already prove their internal order. Every
@@ -174,7 +224,7 @@ impl Index {
             self.check_new_rows(other)?;
         }
         let labels = other.validated_slice(usize::from(replaces), other.len());
-        let mut plan = AppendPlan { labels, replaces, compact: 0, next: None };
+        let mut plan = AppendPlan { source: other, target_len: self.len(), mode, labels, replaces, compact: 0, next: None };
         let added = plan.appended();
         let mut compact = 0;
         // The rows after the append are a height a frame can have (both counts are
@@ -423,9 +473,7 @@ impl Index {
             (IndexKind::Datetime(a, _), Labels::Datetime(_, _)) => {
                 if added > 0 {
                     a.try_reserve_from_admitted(a.len(), added, admitted, slot)
-                        .map_err(|_| {
-                            crate::materialization::reservation_error(added, "datetime index labels")
-                        })?;
+                        .map_err(|err| index_reservation_error(err, added, "datetime index labels"))?;
                 }
                 Ok(PreparedIndex::InPlace)
             }
@@ -433,18 +481,14 @@ impl Index {
             | (IndexKind::Int64(a), Labels::Range { .. }) => {
                 if added > 0 {
                     a.try_reserve_from_admitted(a.len(), added, admitted, slot)
-                        .map_err(|_| {
-                            crate::materialization::reservation_error(added, "integer index labels")
-                        })?;
+                        .map_err(|err| index_reservation_error(err, added, "integer index labels"))?;
                 }
                 Ok(PreparedIndex::InPlace)
             }
             (IndexKind::Str(a), Labels::Str(b)) => {
                 if added > 0 {
                     a.prepare_growth_admitted(added, b.byte_len(), false, admitted, slot)
-                        .map_err(|_| {
-                            crate::materialization::reservation_error(added, "string index labels")
-                        })?;
+                        .map_err(|err| index_reservation_error(err, added, "string index labels"))?;
                 }
                 Ok(PreparedIndex::InPlace)
             }
@@ -453,9 +497,7 @@ impl Index {
                 let cap = self.materialized_range_capacity(added)?;
                 let mut values = admitted
                     .alloc_vec::<i64>(slot, cap)
-                    .map_err(|_| {
-                    crate::materialization::reservation_error(cap, "integer index labels")
-                })?;
+                    .map_err(|err| index_reservation_error(err, cap, "integer index labels"))?;
                 values.extend(held.iter());
                 Ok(PreparedIndex::Materialized(values))
             }

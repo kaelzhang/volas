@@ -89,7 +89,7 @@ pub(in crate::column) enum ColumnValues {
     Datetime(Buffer<i64>),
 }
 
-/// The result of a dtype-preserving scalar reduction ([`Column::sum`] etc.),
+/// The result of a dtype-preserving scalar reduction ([`Column::reduce`]),
 /// carrying the value in its pandas result dtype so the binding can box it as the
 /// matching numpy scalar (`np.int64` / `np.float64` / `np.bool_`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -218,7 +218,8 @@ pub mod join;
 mod mutate;
 mod order;
 pub use order::DuplicateKeep;
-pub(crate) mod reduce;
+#[doc(hidden)]
+pub mod reduce;
 pub mod selection;
 mod transform;
 pub use transform::{neg_numeric, ClipBound};

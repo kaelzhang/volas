@@ -12,7 +12,13 @@ fn a_narrowed_window_rebinds_after_an_append_before_refresh() {
     let node = crate::bind_frame(&parsed, &|name| df.frame().has_column(name)).unwrap();
     PreparedCache::prepare_in(&df, &node, name, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut df, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let old_key = df.computed_binding_key(name).unwrap().to_owned();
-    df.set_data_column_in("close", Column::f32(vec![0.5, 1.5, 2.5, 3.5, 7.5]), 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    {
+        let values = Column::f32(vec![0.5, 1.5, 2.5, 3.5, 7.5]);
+        let budget = &mut volas_core::MemoryBudget::host_default();
+        df.stage_mutation_in(budget, |candidate, scope| {
+            candidate.stage_data_column_in("close", values, 4, scope)
+        }).and_then(|(candidate, ())| df.commit_staged_candidate(candidate, None, budget))
+    }.unwrap();
     df.append_rows(
         &DataFrame::new(vec!["close".into()], vec![Column::f32(vec![8.5])], None).unwrap(),
         &mut volas_core::MemoryBudget::host_default(),
@@ -44,7 +50,13 @@ fn a_narrowed_window_rebinds_when_its_lead_uses_the_old_dtype() {
         .slice_rows(6, 9, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(tail.lead_rows() >= 2);
-    tail.set_data_column_in("close", Column::f32(vec![6.5, 57.5, 58.5]), 1, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    {
+        let values = Column::f32(vec![6.5, 57.5, 58.5]);
+        let budget = &mut volas_core::MemoryBudget::host_default();
+        tail.stage_mutation_in(budget, |candidate, scope| {
+            candidate.stage_data_column_in("close", values, 1, scope)
+        }).and_then(|(candidate, ())| tail.commit_staged_candidate(candidate, None, budget))
+    }.unwrap();
 
     let (published, result) = refresh_cached(&mut tail, Some(name), None, &mut MemoryBudget::host_default());
     result.unwrap();
@@ -233,7 +245,7 @@ fn a_cold_column_with_a_lost_history_is_not_observed() {
     let node = crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close").unwrap();
     PreparedCache::prepare_in(&frame, &node, "ema:3", 0, volas_compute::IndicatorOptions::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut frame, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let why = VolasError::Value("an input past 2^53".into());
-    frame.set_computed_checkpoint("ema:3", Err(Some(why.clone())), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    crate::live::active_boundary_fixtures::transition(&mut frame, "ema:3", Some(why.clone()), &mut volas_core::MemoryBudget::host_default()).unwrap();
     REFRESH_ROWS.with(|count| count.set(0));
     STAGED_PREFIXES.with(|count| count.set(0));
     for _ in 0..8 {
@@ -369,8 +381,10 @@ fn staged_prefix_rephases_raw_checkpoint_without_changing_its_source() {
         closed.clone(),
         vec![("x".into(), Column::f64(vec![1.0, 2.0, 3.0]))], &mut volas_core::MemoryBudget::host_default())
     .unwrap();
-    frame
-        .set_computed_checkpoint("y", Ok(point.clone()), &mut volas_core::MemoryBudget::host_default())
+    {
+        let boundary = point.clone();
+        crate::live::active_boundary_fixtures::seed(&mut frame, "y", boundary, &mut volas_core::MemoryBudget::host_default())
+    }
         .unwrap();
     crate::checkpoint_fixtures::publish_pending(&mut frame, "y", point, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let selected = frame

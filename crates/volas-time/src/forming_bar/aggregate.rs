@@ -61,6 +61,7 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute(
         self,
         admitted: &mut AdmittedPlan,
@@ -68,6 +69,7 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         tf: TimeFrame,
         tz: &Tz,
         last_ts: i64,
+        layout: Option<&FoldLayout>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<RunningAggregate, FrameFoldError> {
         let width = self.bars.width();
@@ -81,12 +83,13 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
                 .enumerate()
                 .map(|(i, name)| (i, i, spec.op_for(name))),
         );
-        let layout = FoldLayout::new(
-            self.bars,
-            |name| spec.op_for(name),
-            spec.reduction_options(),
-        )?;
-        let checkpoint = layout.seed_checkpoint(self.bars, self.positions, budget)?;
+        let operation = |name: &str| spec.op_for(name);
+        let options = spec.reduction_options();
+        let checkpoint = match layout.filter(|layout| layout.applies_to(self.bars, operation, options)) {
+            Some(layout) => layout.seed_checkpoint(self.bars, self.positions, budget)?,
+            None => FoldLayout::new_in_budget(self.bars, operation, options, budget)?
+                .seed_checkpoint(self.bars, self.positions, budget)?,
+        };
         Ok(RunningAggregate {
             current,
             ops,
@@ -150,6 +153,7 @@ impl RunningAggregate {
         spec: &AggSpec,
         tf: TimeFrame,
         tz: &Tz,
+        layout: Option<&FoldLayout>,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let key = [period_key(bars, tf, tz)?];
@@ -160,7 +164,7 @@ impl RunningAggregate {
         let mut mat = MaterializationPlan::new(ROLE, 1);
         let plan = RunningAggregatePlan::new(&mut mat, bars, &positions, &key, spec)?;
         let mut admitted = mat.admit(&mut scope)?;
-        let aggregate = plan.execute(&mut admitted, spec, tf, tz, last_ts, &mut scope)?;
+        let aggregate = plan.execute(&mut admitted, spec, tf, tz, last_ts, layout, &mut scope)?;
         admitted.finish();
         drop(positions);
         scope.commit();
@@ -209,7 +213,11 @@ impl RunningAggregate {
         &self.current
     }
 
-    pub(super) fn ops_bytes(&self) -> u128 {
+    pub(super) fn layout(&self) -> &FoldLayout {
+        &self.checkpoint.layout
+    }
+
+    fn ops_bytes(&self) -> u128 {
         self.ops.capacity() as u128 * size_of::<(usize, usize, CombineOp)>() as u128
     }
 
@@ -229,11 +237,6 @@ impl RunningAggregate {
             tf: self.tf,
             last_ts: self.last_ts,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_previous(&self) -> bool {
-        self.checkpoint.has_previous()
     }
 
     pub(super) fn publish_bar_checked<E: From<VolasError>>(
@@ -261,7 +264,7 @@ impl RunningAggregate {
         scope.mark_transient();
         let publishes = landing.publishes();
         if let CheckpointLanding::Reserved(account, _) = &mut landing {
-            account.fixed += self.ops.capacity() as u128 * size_of::<(usize, usize, CombineOp)>() as u128;
+            account.fixed += self.ops_bytes();
         }
         let (raw_peak, raw_retained) = append.quote(&mut scope)?;
         let plan = timed.bar.prepare_checkpoint(
@@ -365,6 +368,10 @@ impl<E> CheckpointLanding<'_, E> {
     pub(crate) fn publishes(&self) -> bool {
         matches!(self, Self::Reserved(_, Some(_)))
     }
+
+    fn retains_enclosing_plan(&self) -> bool {
+        matches!(self, Self::Draft) || self.publishes()
+    }
 }
 
 enum FoldLanding<'a, E> {
@@ -385,17 +392,24 @@ impl FormingBar {
         self.reservation.commit_stage(stage, after, rows, FORMING_ROLE)
     }
 
-    /// Attach prepared state before making it visible.
-    pub(super) fn commit_state(
+    /// Fund the old and proposed state through the publication callback.
+    pub(super) fn publish_state_checked<E: From<VolasError>>(
         &mut self,
-        next_state: FormingState,
+        next: FormingState,
+        output: Option<&DataFrame>,
         budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        let rows = next_state.rows();
-        let after = next_state.allocation_bytes(None, None, budget)?;
-        let peak = self.state.allocation_bytes(Some(&next_state), None, budget)?;
-        self.reserve_state(budget, rows, after, peak)?;
-        self.state = next_state;
+        publish: impl FnOnce(&mut MemoryBudget) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let rows = next.rows();
+        let peak = self.state.allocation_bytes(Some(&next), output, budget)?;
+        let retained = next.allocation_bytes(None, None, budget)?;
+        let mut scope = budget.scope();
+        let stage = self.reservation.stage_growth(&mut scope, rows, peak, FORMING_ROLE)?;
+        let settlement = self.reservation.preflight_stage(stage, retained, rows, FORMING_ROLE)?;
+        publish(&mut scope)?;
+        settlement.publish();
+        self.state = next;
+        scope.commit();
         Ok(())
     }
 
@@ -463,18 +477,13 @@ impl FormingBar {
                     reservation, budget,
                 )?;
             }
-            FoldLanding::Forming | FoldLanding::Batch(_) => {
-                let rows = next.rows();
-                let peak = self.state.allocation_bytes(Some(&next), Some(row), budget)?;
-                let retained = next.allocation_bytes(None, None, budget)?;
-                let mut scope = budget.scope();
-                let stage = self.reservation.stage_growth(&mut scope, rows, peak, FORMING_ROLE)?;
-                let settlement = self.reservation.preflight_stage(stage, retained, rows, FORMING_ROLE)?;
-                if let FoldLanding::Batch(publish) = landing {
-                    publish(row, replaces, &mut scope)?;
-                }
-                settlement.publish();
-                scope.commit();
+            FoldLanding::Forming => {
+                return self.publish_state_checked(next, Some(row), budget, |_| Ok(()));
+            }
+            FoldLanding::Batch(publish) => {
+                return self.publish_state_checked(next, Some(row), budget, |scope| {
+                    publish(row, replaces, scope)
+                });
             }
         }
         self.state = next;
@@ -497,12 +506,12 @@ impl FormingBar {
             FoldLanding::Cumulator { reservation, closed } => {
                 let resident = self.state.allocation_bytes(None, closed.iter(), budget)?;
                 let closed_bytes = DataFrame::allocated_union_bytes_in_budget(closed.iter(), budget)?;
-                let covered = if reservation.is_tracked_by(budget) { reservation.bytes() } else { 0 };
+                let covered = reservation.covered_bytes(budget);
                 (resident, closed_bytes, covered)
             }
             FoldLanding::Forming | FoldLanding::Batch(_) => {
                 let resident = self.state.allocation_bytes(None, None, budget)?;
-                let covered = if self.reservation.is_tracked_by(budget) { self.reservation.bytes() } else { 0 };
+                let covered = self.reservation.covered_bytes(budget);
                 (resident, 0, covered)
             }
             FoldLanding::Draft => (0, 0, 0),
@@ -515,7 +524,7 @@ impl FormingBar {
         }
         let single = single_row_slice(bar, row, &mut scope)?;
         let FormingState::Open {
-            bars, key: open_key, aggregate, layout: held_layout,
+            bars, key: open_key, aggregate,
         } = &self.state else {
             scope.charge_persistent(1, untracked_resident, FORMING_ROLE)?;
             scope.mark_transient();
@@ -530,7 +539,7 @@ impl FormingBar {
         let open_key = *open_key;
         let tz = bars.index().tz();
         let last_ts = last_timestamp(bars)?;
-        let mut layout = held_layout.clone();
+        let mut layout = aggregate.as_ref().map(|agg| agg.layout().clone());
         let admitted = FoldLayout::admit_cached(
             &mut layout, bars, &single, |n| self.spec.op_for(n),
             self.spec.reduction_options(), &mut scope,
@@ -551,7 +560,7 @@ impl FormingBar {
                 materialize_new_period(&proof, &timed, index_name, &mut scope)?;
             check_row_i64(&new_row, check_i64)?;
             let next_state = FormingState::Open {
-                bars: next_open, key: timed.key(), aggregate: Some(next_agg), layout: None,
+                bars: next_open, key: timed.key(), aggregate: Some(next_agg),
             };
             drop(admitted);
             drop(single);
@@ -572,14 +581,14 @@ impl FormingBar {
             let (agg, out_row) = if replaced_last_fine {
                 append.prepare(&mut scope)?.land();
                 let agg = RunningAggregate::new_in_budget(
-                    &corrected, &self.spec, self.time_frame, &tz, &mut scope,
+                    &corrected, &self.spec, self.time_frame, &tz, Some(proof.layout()), &mut scope,
                 )?;
                 let out = clone_frame(agg.current(), &mut scope, "frame columns")?;
                 check_row_i64(&out, check_i64)?;
                 (agg, out)
             } else {
                 let mut agg = RunningAggregate::new_in_budget(
-                    bars, &self.spec, self.time_frame, &tz, &mut scope,
+                    bars, &self.spec, self.time_frame, &tz, Some(proof.layout()), &mut scope,
                 )?;
                 let out = agg.publish_bar_checked(
                     append, &timed, last_ts, &mut scope, CheckpointLanding::<E>::Draft, check_i64,
@@ -587,7 +596,7 @@ impl FormingBar {
                 (agg, out)
             };
             let next_state = FormingState::Open {
-                bars: corrected, key: open_key, aggregate: Some(agg), layout: None,
+                bars: corrected, key: open_key, aggregate: Some(agg),
             };
             drop(admitted);
             drop(single);
@@ -596,7 +605,7 @@ impl FormingBar {
             return Ok(FoldOutcome::Updated { row: out_row, replaced_last_fine });
         }
 
-        let FormingState::Open { bars, aggregate, layout: held, .. } = &mut self.state else {
+        let FormingState::Open { bars, aggregate, .. } = &mut self.state else {
             unreachable!("same-period landing requires an open period");
         };
         let rows = bars.height();
@@ -604,7 +613,6 @@ impl FormingBar {
         let replaced_last_fine = append.replaces();
         let rows = rows.checked_add(usize::from(!replaced_last_fine))
             .ok_or_else(|| capacity_overflow(FORMING_ROLE))?;
-        let keeps_charges = matches!(&landing, FoldLanding::Draft | FoldLanding::Batch(_));
         let mut publish_row;
         let checkpoint_landing = match landing {
             FoldLanding::Cumulator { reservation, .. } => {
@@ -623,12 +631,12 @@ impl FormingBar {
             }
             FoldLanding::Draft => CheckpointLanding::Draft,
         };
+        let keeps_charges = checkpoint_landing.retains_enclosing_plan();
         let row = aggregate.as_mut().expect("checkpoint was initialized").publish_bar_checked(
             append, &timed, last_ts, &mut scope, checkpoint_landing, check_i64,
         )?;
         drop(admitted);
         drop(single);
-        *held = layout;
         if keeps_charges {
             scope.commit();
         }

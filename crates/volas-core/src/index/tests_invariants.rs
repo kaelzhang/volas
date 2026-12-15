@@ -300,7 +300,7 @@ fn completing_partial_rows_admits_missing_column_capacity() {
     let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
     let target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap();
     let before = target.clone();
-    assert!(matches!(target.admit_data_rows(&rows), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+    assert!(matches!(target.admit_data_rows_in_budget(&rows, &mut crate::MemoryBudget::host_default()), Err(VolasError::Memory(m)) if m.contains("physical memory")));
     assert!(target.equals(&before));
     assert!(std::sync::Arc::ptr_eq(target.index(), before.index()));
 }

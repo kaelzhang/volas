@@ -122,6 +122,25 @@ pub(crate) fn validate_inputs_at(
     if matches!(clock, KernelClock::Window { span: 0 }) {
         return Err(VolasError::Value(ROLLING_WINDOW_ERR.into()));
     }
+    validate_numeric_shapes(inputs, rows, origin)?;
+    for input in inputs {
+        if let Some(values) = input.as_i64() {
+            for (row, &value) in values.iter().enumerate() {
+                if input.is_valid(row) {
+                    validate_integer(value).map_err(|error| input_error_at_row(error, origin.saturating_add(row)))?;
+                }
+            }
+        }
+    }
+    if policy == NanPolicy::Raise {
+        for row in rows.clone() {
+            validate_nan_row_at(inputs, row, origin + row, policy)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_numeric_shapes(inputs: &[&Column], rows: &Range<usize>, origin: usize) -> Result<()> {
     if rows.start > rows.end || inputs.iter().any(|input| {
         input.len() != inputs[0].len() || rows.end > input.len()
     }) {
@@ -133,40 +152,26 @@ pub(crate) fn validate_inputs_at(
     for input in inputs {
         input.require_numeric()?;
     }
-    let integers = inputs.iter().any(|input| input.dtype() == volas_core::DType::I64);
-    if integers || policy == NanPolicy::Raise {
-        for row in rows.clone() {
-            validate_row_at(inputs, row, origin + row, policy)?;
-        }
-    }
     Ok(())
 }
 
-pub(crate) fn validate_row_at(
+pub(crate) fn validate_integer(value: i64) -> Result<()> {
+    if volas_core::numeric::in_f64_domain(value) {
+        Ok(())
+    } else {
+        Err(volas_core::numeric::outside_f64_domain(value, "an indicator"))
+    }
+}
+
+pub(crate) fn validate_nan_row_at(
     inputs: &[&Column],
     row: usize,
     report_row: usize,
     policy: NanPolicy,
 ) -> Result<()> {
-    let class = admit_participation(
-        inputs.iter().map(|input| WindowClass::column(input, row)),
-        policy,
-    ).map_err(|error| input_error_at_row(error, report_row))?;
-    if class == KernelRow::Gap {
-        return Ok(());
-    }
-    for input in inputs {
-        if let Some(values) = input.as_i64() {
-            let value = values[row];
-            if !volas_core::numeric::in_f64_domain(value) {
-                return Err(input_error_at_row(
-                    volas_core::numeric::outside_f64_domain(value, "an indicator"),
-                    report_row,
-                ));
-            }
-        }
-    }
-    Ok(())
+    admit_participation(inputs.iter().map(|input| WindowClass::column(input, row)), policy)
+        .map(|_| ())
+        .map_err(|error| input_error_at_row(error, report_row))
 }
 
 fn is_row_input_error(error: &VolasError) -> bool {

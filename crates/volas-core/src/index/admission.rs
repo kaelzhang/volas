@@ -6,6 +6,13 @@ mod growth;
 pub use growth::{AppendMode, AppendPlan, AppendTail, IndexInput, RangeStep, Replacement, RowPlan};
 pub(crate) use growth::PreparedIndex;
 
+fn index_reservation_error(error: VolasError, rows: usize, role: &str) -> VolasError {
+    match error {
+        VolasError::Memory(_) => crate::materialization::reservation_error(rows, role),
+        other => other,
+    }
+}
+
 pub(super) struct ValidatedLabels {
     kind: IndexKind,
     order: LabelOrder,
@@ -104,58 +111,6 @@ impl ValidatedSlice<'_> {
         }
     }
 
-    pub(super) fn to_index_in_budget(
-        &self,
-        name: Option<String>,
-        budget: &mut crate::MemoryBudget,
-    ) -> Result<Index> {
-        let (plan, slot) = crate::MaterializationPlan::single(
-            self.role(),
-            self.len(),
-            self.buffer_kind(),
-        );
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let out = self.to_index_admitted(name, &mut admitted, slot)?;
-        admitted.finish();
-        scope.commit();
-        Ok(out)
-    }
-
-    pub(super) fn role(&self) -> &'static str {
-        match &self.labels {
-            Labels::Datetime(_, _) => "datetime index labels",
-            Labels::Str(_) => "string index labels",
-            Labels::Range { .. } | Labels::Int64(_) => "integer index labels",
-        }
-    }
-
-    pub(super) fn buffer_kind(&self) -> crate::BufferKind {
-        match &self.labels {
-            Labels::Range { .. } => crate::BufferKind::IndexStorage {
-                rows: 0,
-                spare_rows: 0,
-                elem_bytes: 0,
-                str_payload: 0,
-                str_spare: 0,
-            },
-            Labels::Int64(v) | Labels::Datetime(v, _) => crate::BufferKind::IndexStorage {
-                rows: v.len(),
-                spare_rows: 0,
-                elem_bytes: std::mem::size_of::<i64>(),
-                str_payload: 0,
-                str_spare: 0,
-            },
-            Labels::Str(v) => crate::BufferKind::IndexStorage {
-                rows: v.len().saturating_add(1),
-                spare_rows: 0,
-                elem_bytes: std::mem::size_of::<i64>(),
-                str_payload: v.byte_len() as u128,
-                str_spare: 0,
-            },
-        }
-    }
-
     pub(super) fn to_index_admitted(
         &self,
         name: Option<String>,
@@ -233,6 +188,9 @@ impl Index {
     ) -> Result<Index> {
         self.validated_slice(start, end)
             .to_index_admitted(self.name.clone(), admitted, slot)
+            .map_err(|error| index_reservation_error(
+                error, end.min(self.len()).saturating_sub(start), self.growth_role(),
+            ))
     }
 
     /// Fallible `[start, end)` slice admitted against `budget`.
@@ -243,8 +201,17 @@ impl Index {
         end: usize,
         budget: &mut crate::MemoryBudget,
     ) -> Result<Index> {
-        self.validated_slice(start, end)
-            .to_index_in_budget(self.name.clone(), budget)
+        let start = start.min(self.len());
+        let end = end.max(start).min(self.len());
+        let (plan, slot) = crate::MaterializationPlan::single(
+            self.growth_role(), end - start, self.slice_buffer_kind(start, end),
+        );
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        let index = self.try_slice_admitted(start, end, &mut admitted, slot)?;
+        admitted.finish();
+        scope.commit();
+        Ok(index)
     }
 
     /// Fallible `[start, end)` slice admitted against host physical memory.
@@ -326,16 +293,6 @@ impl Index {
         IndexTakeLayout { name: &self.name, rows, labels: self.kind.labels(), str_payload: 0 }
     }
 
-    /// Materialize an already-validated [`Self::validate_take`] selection from `admitted`.
-    pub(crate) fn take_admitted(
-        &self,
-        idx: &[usize],
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
-    ) -> Result<Index> {
-        Self::take_prepriced_admitted(idx, self.take_layout(idx.iter().copied()), admitted, slot)
-    }
-
     /// Materialize the same positions that were used to price `layout`.
     pub(crate) fn take_prepriced_admitted(
         idx: &[usize],
@@ -348,9 +305,7 @@ impl Index {
             IndexLabels::Range(range) => {
                 let mut labels = admitted
                     .alloc_vec::<i64>(slot, rows)
-                    .map_err(|_| {
-                    crate::materialization::reservation_error(rows, "integer index labels")
-                })?;
+                    .map_err(|err| index_reservation_error(err, rows, "integer index labels"))?;
                 range.extend_at(&mut labels, idx.iter().copied());
                 let order = LabelOrder::of(labels.as_slice());
                 (IndexKind::Int64(labels.into()), order)
@@ -358,9 +313,7 @@ impl Index {
             IndexLabels::Int64(v) => {
                 let mut labels = admitted
                     .alloc_vec::<i64>(slot, rows)
-                    .map_err(|_| {
-                    crate::materialization::reservation_error(rows, "integer index labels")
-                })?;
+                    .map_err(|err| index_reservation_error(err, rows, "integer index labels"))?;
                 labels.extend(idx.iter().map(|&i| v[i]));
                 let order = LabelOrder::of(labels.as_slice());
                 (IndexKind::Int64(labels.into()), order)
@@ -368,9 +321,7 @@ impl Index {
             IndexLabels::Datetime(v, tz) => {
                 let mut labels = admitted
                     .alloc_vec::<i64>(slot, rows)
-                    .map_err(|_| {
-                    crate::materialization::reservation_error(rows, "datetime index labels")
-                })?;
+                    .map_err(|err| index_reservation_error(err, rows, "datetime index labels"))?;
                 labels.extend(idx.iter().map(|&i| v[i]));
                 let order = LabelOrder::ascending(labels.len());
                 (IndexKind::Datetime(labels.into(), tz.clone()), order)
@@ -435,4 +386,24 @@ fn has_duplicate_positions(idx: &[usize], domain: usize, budget: &crate::MemoryB
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_reservation_context_preserves_other_error_categories() {
+        for error in [
+            crate::materialization::capacity_overflow("label layout"),
+            VolasError::Value("invalid range".into()),
+        ] {
+            assert_eq!(index_reservation_error(error.clone(), 2, "datetime index labels"), error);
+        }
+        let refused = crate::materialization::reservation_error(2, "buffer values");
+        assert_eq!(
+            index_reservation_error(refused, 2, "datetime index labels"),
+            VolasError::Memory("cannot reserve 2 datetime index labels".into()),
+        );
+    }
 }

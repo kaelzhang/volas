@@ -3,8 +3,7 @@ use crate::raw::exact_average::Numerator;
 
 mod beta;
 pub(crate) mod linreg_recovery;
-pub use beta::beta_state_admits;
-pub(crate) use beta::{beta_step_at, BETA_STATE};
+pub(crate) use beta::{beta_checkpoint_matches, beta_checkpoint_peak, beta_step_at, BETA_STATE};
 // ---------------------------------------------------------------------------
 // Statistic — rolling regression
 // ---------------------------------------------------------------------------

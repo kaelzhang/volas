@@ -1,4 +1,4 @@
-//! Static ownership gates for `volas-python` production sources.
+//! Ownership gates for Python bindings and embedded interpreter initialization.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -650,8 +650,24 @@ fn static_gate_flexible_text_write_precedes_view_creation() {
     );
 }
 
+fn bare_python_initialization_lines(source: &str) -> Vec<usize> {
+    use Token::{Ident as I, Punct as P};
+    let tokens = tokenize_rust(source);
+    let mut python_types = vec!["Python"];
+    for triple in tokens.windows(3) {
+        if let [(_, I("Python")), (_, I("as")), (_, I(alias))] = triple {
+            python_types.push(alias);
+        }
+    }
+    tokens.windows(5).filter_map(|call| match call {
+        [(line, I(ty)), (_, P(b':')), (_, P(b':')), (_, I("initialize")), (_, P(b'('))]
+            if python_types.contains(ty) => Some(*line),
+        _ => None,
+    }).collect()
+}
+
 #[test]
-fn static_gate_lib_tests_use_entry_budget_initialize() {
+fn embedded_interpreter_initialization_uses_the_entry_budget() {
     let src = python_src_dir();
     let mut files = Vec::new();
     collect_rs_files(&src, &mut files);
@@ -660,12 +676,8 @@ fn static_gate_lib_tests_use_entry_budget_initialize() {
     for path in files {
         let rel = path.strip_prefix(&src).unwrap().display().to_string();
         let text = fs::read_to_string(&path).expect("read");
-        for (idx, line) in text.lines().enumerate() {
-            let code = line.split("//").next().unwrap_or(line);
-            if code.contains("Python::initialize(") {
-                offenders.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
-            }
-        }
+        offenders.extend(bare_python_initialization_lines(&text).into_iter()
+            .map(|line| format!("{rel}:{line}")));
     }
     assert!(
         offenders.is_empty(),
@@ -673,6 +685,19 @@ fn static_gate_lib_tests_use_entry_budget_initialize() {
          crate::entry_budget::initialize(), never bare Python::initialize():\n{}",
         offenders.join("\n")
     );
+}
+
+#[test]
+fn bare_initialization_is_detected_in_test_items_with_alternate_imports() {
+    for source in [
+        "use pyo3::prelude::*; #[cfg(test)] fn f() { Python::initialize(); }",
+        "#[cfg(test)] fn f() { ::pyo3::Python :: initialize (); }",
+        "use pyo3::{Python as Interpreter}; #[cfg(test)] fn f() { Interpreter::initialize(); }",
+    ] {
+        assert_eq!(bare_python_initialization_lines(source), [1], "{source}");
+    }
+    let allowed = "// Python::initialize()\n#[cfg(test)] fn f() { crate::entry_budget::initialize(); }";
+    assert!(bare_python_initialization_lines(allowed).is_empty());
 }
 
 fn check_masked_array_output_dtype(source: &str) -> Vec<String> {
@@ -888,88 +913,5 @@ fn text_membership_never_creates_a_cached_python_utf8_view() {
     assert!(call_lines(&isin, "to_str").is_empty());
 }
 
-fn projection_uses_one_budget(body: &str, stages: &[(&str, &[Token<'_>])]) -> bool {
-    use Token::{Ident as I, Punct as P};
-    let tokens: Vec<_> = tokenize_rust(body).into_iter().map(|(_, token)| token).collect();
-    let init = [P(b'='), I("MemoryBudget"), P(b':'), P(b':'), I("host_default")];
-    let Some(at) = tokens.windows(init.len()).position(|window| window == init) else {
-        return false;
-    };
-    let Some(I(ledger)) = at.checked_sub(1).and_then(|at| tokens.get(at)).copied() else {
-        return false;
-    };
-    if at < 3 || tokens[at - 3..at - 1] != [I("let"), I("mut")]
-        || call_lines(body, "host_default").len() != 1
-        || tokens.windows(2).filter(|window| *window == [I(ledger), P(b'=')]).count() != 1
-    {
-        return false;
-    }
-    stages.iter().all(|&(stage, expected)| {
-        let mut calls = tokens.windows(2).enumerate().filter(|(_, pair)| *pair == [I(stage), P(b'(')]);
-        let Some((at, _)) = calls.next() else { return false; };
-        if calls.next().is_some() {
-            return false;
-        }
-        let mut depth = 0;
-        let arguments = &tokens[at + 2..];
-        let end = arguments.iter().position(|token| match token {
-            P(b'(' | b'[' | b'{') => { depth += 1; false }
-            P(b')') if depth == 0 => true,
-            P(b')' | b']' | b'}') => { depth -= 1; false }
-            _ => false,
-        });
-        end.is_some_and(|end| {
-            let expected: Vec<_> = expected.iter().map(|token| match token {
-                I("budget") => I(ledger),
-                other => *other,
-            }).collect();
-            arguments[..end].ends_with(&expected)
-        })
-    })
-}
-
-#[test]
-fn frame_projection_entries_pass_one_budget_to_each_stage() {
-    use Token::{Ident as I, Punct as P};
-    let borrow = &[P(b'&'), I("mut"), I("budget")][..];
-    let common = [("copy_in", borrow), ("project_staged", borrow), ("derive_new_series_in", borrow)];
-    let source = fs::read_to_string(python_src_dir().join("frame_access.rs")).unwrap();
-    let source = prod_source(&source);
-    let body = source.split_once("fn project(").unwrap().1.split_once("\n    }").unwrap().0;
-    assert!(projection_uses_one_budget(body, &common));
-
-    let source = fs::read_to_string(python_src_dir().join("frame_construct.rs")).unwrap();
-    let source = prod_source(&source);
-    let body = source.split_once("fn from_frame_projection(").unwrap().1.split_once("\n    }").unwrap().0;
-    let mut stages = common.to_vec();
-    stages.extend([
-        ("remask_for_construction", borrow),
-        ("try_clone", borrow),
-        ("assemble", &[I("budget"), P(b','), I("reservation")][..]),
-    ]);
-    assert!(projection_uses_one_budget(body, &stages));
-}
-
-#[test]
-fn projection_gate_rejects_a_separate_ledger_at_each_stage() {
-    use Token::{Ident as I, Punct as P};
-    let borrow = &[P(b'&'), I("mut"), I("budget")][..];
-    let stages = [("copy_in", borrow), ("project_staged", borrow), ("derive_new_series_in", borrow)];
-    let valid = "let mut budget = MemoryBudget::host_default();
-        source.copy_in(&mut budget)?;
-        next.project_staged(list, None, &mut budget)?;
-        next.derive_new_series_in(data, TfDerivation::Project, &mut budget)?;";
-    assert!(projection_uses_one_budget(valid, &stages));
-    let renamed = valid.replace("mut budget", "mut room").replace("host_default()", "host_default
-()");
-    assert!(projection_uses_one_budget(&renamed, &stages));
-    let second = valid.replace("next.project_staged", "let more = MemoryBudget::host_default(); next.project_staged");
-    assert!(!projection_uses_one_budget(&second, &stages));
-    let shadow = valid.replace("next.project_staged", "let mut budget = other; next.project_staged");
-    assert!(!projection_uses_one_budget(&shadow, &stages));
-    for (stage, _) in stages {
-        let (before, after) = valid.split_once(stage).unwrap();
-        let invalid = format!("{before}{stage}{}", after.replacen("&mut budget", "&mut other", 1));
-        assert!(!projection_uses_one_budget(&invalid, &stages));
-    }
-}
+#[path = "owner_gates/projection.rs"]
+mod projection;

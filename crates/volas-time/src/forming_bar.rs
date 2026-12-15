@@ -1,6 +1,6 @@
 //! Single aggregate root for a forming (still-open) OHLCV period: owns the
-//! open period's fine bars, running aggregate checkpoint, cached fold layout,
-//! open period key, and two-phase serialization admission.
+//! open period's fine bars, running checkpoint and fold layout, period key,
+//! and two-phase serialization admission.
 
 use volas_core::materialization::MemoryReservation;
 #[cfg(test)]
@@ -10,7 +10,6 @@ use volas_core::{
 };
 
 use crate::agg::AggSpec;
-use crate::fold_input::FoldLayout;
 use crate::time_frame::{require_datetime, TimeFrame};
 
 /// Outcome of folding a single fine bar into a [`FormingBar`].
@@ -74,7 +73,6 @@ pub(super) enum FormingState {
         bars: DataFrame,
         key: i64,
         aggregate: Option<RunningAggregate>,
-        layout: Option<FoldLayout>,
     },
 }
 
@@ -92,15 +90,6 @@ impl FormingState {
             Self::EmptySeed(seed) => (Some(seed), None),
             Self::Open { bars, aggregate, .. } => (Some(bars), aggregate.as_ref()),
         }
-    }
-
-    pub(super) fn retained_bytes(&self) -> u128 {
-        self.retained_with_closed(None)
-    }
-
-    fn retained_with_closed(&self, closed: Option<&DataFrame>) -> u128 {
-        self.allocation_bytes(None, closed, &mut MemoryBudget::host_default())
-            .expect("forming bar storage census")
     }
 
     /// Count each backing allocation across the original, a possible draft,
@@ -144,11 +133,10 @@ impl FormingState {
         Ok(match self {
             Self::Unseeded => Self::Unseeded,
             Self::EmptySeed(frame) => Self::EmptySeed(clone_frame(frame, budget, "frame columns")?),
-            Self::Open { bars, key, aggregate, layout } => Self::Open {
+            Self::Open { bars, key, aggregate } => Self::Open {
                 bars: clone_frame(bars, budget, "frame columns")?,
                 key: *key,
                 aggregate: aggregate.as_ref().map(|agg| agg.try_stage(budget)).transpose()?,
-                layout: layout.clone(),
             },
         })
     }
@@ -159,7 +147,7 @@ impl FormingState {
 ///
 /// Owns the target [`TimeFrame`], per-column [`AggSpec`], and a closed
 /// three-state lifecycle (`Unseeded`, `EmptySeed`, or `Open` with fine bars,
-/// period key, running aggregate checkpoint, and cached fold layout).
+/// period key and running aggregate checkpoint).
 pub struct FormingBar {
     time_frame: TimeFrame,
     spec: AggSpec,
@@ -213,6 +201,20 @@ impl FormingBar {
     }
 
     /// Bytes currently reserved by this forming bar on its budget ledger.
+    ///
+    /// A default or untracked Core reservation has no funded bytes. Attaching
+    /// credit requires the serving reservation settlement.
+    ///
+    /// ```compile_fail
+    /// use volas_core::materialization::{MemoryReservation, ReservationCommit};
+    /// use volas_core::MemoryBudget;
+    ///
+    /// let mut budget = MemoryBudget::host_default();
+    /// let mut reservation = MemoryReservation::default();
+    /// let stage = reservation.stage_growth(&mut budget, 1, 0, "forming bar").unwrap();
+    /// let forged = ReservationCommit { reservation: &mut reservation, stage, final_bytes: 8 };
+    /// forged.publish();
+    /// ```
     #[doc(hidden)]
     pub fn reservation_bytes(&self) -> u128 {
         self.reservation.bytes()
@@ -225,8 +227,8 @@ impl FormingBar {
     /// Measured retained allocated bytes of the open forming period (fine bars and
     /// running aggregate), or the empty schema seed when unopen.
     #[doc(hidden)]
-    pub fn retained_bytes(&self) -> u128 {
-        self.state.retained_bytes()
+    pub fn retained_bytes_in_budget(&self, budget: &mut MemoryBudget) -> Result<u128> {
+        self.state.allocation_bytes(None, None, budget)
     }
 
     pub(crate) fn state(&self) -> &FormingState {
@@ -241,38 +243,33 @@ impl FormingBar {
         self.state.allocation_bytes(None, closed, budget)
     }
 
-    pub(crate) fn retained_with_closed(&self, closed: Option<&DataFrame>) -> u128 {
-        self.state.retained_with_closed(closed)
-    }
-
     /// Re-aggregate the open period's fine bars from scratch within `budget`.
     /// Resizes this forming bar's reservation on `budget` before publishing.
     ///
     /// # Errors
     /// Returns an error if no period is open, aggregation fails, or `budget` refuses allocation.
     pub fn refold(&mut self, budget: &mut MemoryBudget) -> Result<DataFrame> {
-        let FormingState::Open { bars, key, .. } = &self.state else {
+        let FormingState::Open { bars, aggregate, .. } = &self.state else {
             return Err(VolasError::Value("cumulation period has no bars".into()));
         };
         let rows = bars.height();
-        let next_key = *key;
         let (next_agg, row, after, peak) = budget.transient(|scope| {
             if !self.reservation.is_tracked_by(scope) {
                 let resident = self.state.allocation_bytes(None, None, scope)?;
                 scope.charge_persistent(rows, resident, "forming bar")?;
             }
             let next = RunningAggregate::new_in_budget(
-                bars, &self.spec, self.time_frame, &bars.index().tz(), scope,
+                bars, &self.spec, self.time_frame, &bars.index().tz(),
+                aggregate.as_ref().map(RunningAggregate::layout), scope,
             )?;
             let row = clone_frame(next.current(), scope, "frame columns")?;
             let (after, peak) = self.state.refold_bytes(&next, &row, scope)?;
             Ok::<_, VolasError>((next, row, after, peak))
         })?;
         self.reserve_state(budget, rows, after, peak)?;
-        let FormingState::Open { key, aggregate, .. } = &mut self.state else {
+        let FormingState::Open { aggregate, .. } = &mut self.state else {
             unreachable!("refold requires an open period");
         };
-        *key = next_key;
         *aggregate = Some(next_agg);
         Ok(row)
     }

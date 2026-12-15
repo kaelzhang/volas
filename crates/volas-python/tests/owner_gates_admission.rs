@@ -106,9 +106,9 @@ fn arrow_schema_has_one_classifier(source: &str) -> bool {
     let source = prod_source(source);
     let tokens = tokens(&source);
     !has_dtype_string_probe(&source)
-        && prod_source::call_lines(&source, "classify_schema").len() == 1
+        && prod_source::call_lines(&source, "from_c_schema").len() == 1
         && body(&tokens, "arrow_probe_schema").is_some_and(|probe| {
-            probe.windows(2).any(|w| w == [I("classify_schema"), P(b'(')])
+            probe.windows(2).any(|w| w == [I("from_c_schema"), P(b'(')])
         })
 }
 
@@ -191,13 +191,118 @@ fn stream_lookup_must_be_inside_the_capsule_owner() {
 
 #[test]
 fn arrow_schema_probe_rejects_extra_classification_and_dtype_strings() {
-    let valid = "fn arrow_probe_schema(dtype: Input) { with_arrow_schema(dtype, |ptr| ArrowInput::classify_schema(ptr)) }";
+    let valid = "fn arrow_probe_schema(dtype: Input) { with_arrow_schema(dtype, |ptr| ColumnSchema::from_c_schema(ptr)) }";
     assert!(arrow_schema_has_one_classifier(valid));
     assert!(!arrow_schema_has_one_classifier(
-        &valid.replace("ArrowInput::classify_schema(ptr)",
-            "{ let _ = ArrowInput::classify_schema(ptr); ArrowInput::classify_schema(ptr) }")
+        &valid.replace("ColumnSchema::from_c_schema(ptr)",
+            "{ let _ = ColumnSchema::from_c_schema(ptr); ColumnSchema::from_c_schema(ptr) }")
     ));
     assert!(!arrow_schema_has_one_classifier(
         &format!("{valid}\nfn dtype_probe(dtype: &str) -> bool {{ dtype == \"L\" }}")
     ));
+}
+
+
+fn entry_uses_owners(source: &str, entry: &str, owners: &[&str], bypasses: &[&str]) -> bool {
+    use Token::{Ident as I, Punct as P};
+    let stripped = prod_source(source);
+    let all = tokens(&stripped);
+    let Some(entry) = body(&all, entry) else { return false };
+    let calls = |name| entry.windows(2).any(|w| w == [I(name), P(b'(')]);
+    owners.iter().all(|owner| calls(owner)) && bypasses.iter().all(|bypass| !calls(bypass))
+}
+
+#[test]
+fn selection_gather_and_writes_use_the_same_budget_owners() {
+    let load = |file| fs::read_to_string(python_src_dir().join(file)).unwrap();
+    for (file, entry, owners, bypasses) in [
+        ("frame_index.rs", "select_2d", &["fund_positions", "projection_names", "derive_rows_in", "gather_series_in"][..], &["derive_rows", "take", "host_default"][..]),
+        ("frame_index.rs", "read_cell", &["cells", "np_scalar_to_py"], &["frame_in", "host_default"]),
+        ("frame_index.rs", "assign_columns", &["fund_positions", "resolve_assignment", "write_cells"], &["admit_bytes", "host_default"]),
+        ("frame_reshape.rs", "astype", &["derive_data_in", "cast_columns"], &["derive_data"]),
+        ("series_index.rs", "read_rows", &["select_series_in"], &["reindexed", "take", "host_default"]),
+        ("series_support.rs", "slice_series", &["select_series_in"], &["take", "host_default"]),
+        ("series_support.rs", "select_series_in", &["slice_rows_in_budget", "take_data_stride_in_budget", "checked_positions", "fund_positions", "gather_series_in"], &["take", "host_default"]),
+        ("series_support.rs", "gather_series_in", &["take_in_budget"], &["take", "host_default"]),
+        ("series_ops.rs", "__setitem__", &["write_rows"], &["try_borrow_mut", "scatter"]),
+    ] {
+        let source = load(file);
+        assert!(entry_uses_owners(&source, entry, owners, bypasses), "{file} {entry}");
+    }
+}
+
+#[test]
+fn exports_consume_the_caller_plan_and_present_scoped_evaluations() {
+    let load = |file| fs::read_to_string(python_src_dir().join(file)).unwrap();
+    let numpy = load("numpy_export.rs");
+    let explicit = load("numpy_export/explicit.rs");
+    let pandas = load("pandas_export.rs");
+    let frame = load("frame_io.rs");
+    assert!(entry_uses_owners(&numpy, "to_masked_in", &["admit_in"], &["admit", "host_default"]));
+    assert!(entry_uses_owners(&pandas, "frame_to_pandas", &["admit_in"], &["admit", "host_default"]));
+    assert!(entry_uses_owners(&explicit, "build_in", &["admit_in"], &["admit", "host_default"]));
+    assert!(entry_uses_owners(&frame, "exec", &["with_export", "build_in", "column_into_numpy", "column_to_numpy_in"], &["evaluate_visible_in"]));
+    assert!(entry_uses_owners(&frame, "with_export", &["with_evaluated_visible_in"], &["evaluate_visible_in"]));
+}
+
+#[test]
+fn a_sibling_using_a_fresh_budget_or_a_host_wrapper_fails_the_owner_gate() {
+    let selection = "fn select_series_in(selected: Rows, ledger: Scope) {
+        if let Some(range) = selected.range() { return frame.slice_rows_in_budget(range, ledger); }
+        if let Some(stride) = selected.stride() { return frame.take_data_stride_in_budget(stride, ledger); }
+        let chosen = selected.checked_positions(ledger);
+        fund_positions(chosen, ledger); gather_series_in(chosen, ledger);
+    }";
+    let check = |source: &str| entry_uses_owners(source, "select_series_in",
+        &["slice_rows_in_budget", "take_data_stride_in_budget", "checked_positions", "fund_positions", "gather_series_in"],
+        &["take", "host_default"]);
+    assert!(check(&selection.replace("chosen", "indices").replace("ledger", "operation")));
+    assert!(!check(&selection.replace("gather_series_in(chosen, ledger)", "target.take(chosen)")));
+    assert!(!check(&selection.replace("gather_series_in(chosen, ledger)",
+        "gather_series_in(chosen, MemoryBudget::host_default())")));
+
+    assert!(!check(&selection.replace("slice_rows_in_budget(range, ledger)", "slice_rows(range)")));
+    assert!(!check(&selection.replace("take_data_stride_in_budget(stride, ledger)",
+        "take_data_stride_in_budget(stride, MemoryBudget::host_default())")));
+
+    let export = "fn build_in(plan: Plan, renamed: Ledger) { plan.admit_in(role, renamed); }";
+    let check = |source: &str| entry_uses_owners(source, "build_in", &["admit_in"], &["admit", "host_default"]);
+    assert!(check(export));
+    assert!(!check(&export.replace("admit_in(role, renamed)", "admit(role)")));
+}
+
+#[test]
+fn csv_and_epoch_adapters_use_their_shared_owners() {
+    let load = |file| fs::read_to_string(python_src_dir().join(file)).unwrap();
+    let read = load("readers.rs");
+    let write = load("frame_io.rs");
+    let scalar = load("scalar.rs");
+    assert!(entry_uses_owners(&read, "parse_index_col_option", &["string_items_in_budget"], &["copy_option"]));
+    assert!(entry_uses_owners(&write, "to_csv", &["argument_strings_in", "write_path_in_budget", "frame_to_csv_string"], &["optional_argument_strings", "write_csv_path"]));
+    assert_eq!(prod_source::call_lines(&scalar, "integer_epoch_ns").len(), 1);
+    assert_eq!(prod_source::call_lines(&load("convert.rs"), "integer_epoch_ns").len(), 1);
+
+    let input = "fn parse_index_col_option(option: Arg, scope: Ledger) { string_items_in_budget(option, scope); }";
+    assert!(!entry_uses_owners(&input.replace("string_items_in_budget(option, scope)", "copy_option(option)"),
+        "parse_index_col_option", &["string_items_in_budget"], &["copy_option"]));
+}
+
+
+#[test]
+fn pickle_prices_explicit_overrides_before_cloning_them() {
+    use Token::{Ident as I, Punct as P};
+    let check = |source: &str| {
+        let prod = prod_source(source);
+        let code = tokens(&prod);
+        let Some(entry) = body(&code, "pickle_state_in") else { return false };
+        let first = |name| entry.windows(2).position(|w| w == [I(name), P(b'(')]);
+        matches!(
+            (first("aggregation_copy_bytes"), first("charge_persistent"), first("assignments")),
+            (Some(quote), Some(admit), Some(clone)) if quote < admit && admit < clone
+        )
+    };
+    let source = fs::read_to_string(python_src_dir().join("pickle.rs")).unwrap();
+    assert!(check(&source));
+    assert!(check(&source.replace("name_bytes", "total_name_storage")));
+    assert!(!check(&source.replace("aggregation_copy_bytes(snapshot.spec)", "unpriced_override_entries()")));
 }

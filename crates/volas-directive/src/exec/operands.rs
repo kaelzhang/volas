@@ -15,7 +15,7 @@ pub(crate) struct Operands<'a> {
     series: &'a [BoundNode],
     start: usize,
     end: usize,
-    window: OnceCell<DataFrame>,
+    window: OnceCell<(DataFrame, u128)>,
 }
 
 impl<'a> Operands<'a> {
@@ -58,15 +58,15 @@ impl<'a> Operands<'a> {
             return Ok(self.df.inherit_storage(budgeted));
         }
         if self.window.get().is_none() {
-            let (window, _) = self.df.slice_data_for_execution(
+            let window = self.df.slice_data_for_execution(
                 self.start, self.end, &budgeted.storage(), 0,
             )?;
             let _ = self.window.set(window);
         }
-        let window = self.window.get().expect("operand range initialized");
+        let (window, bytes) = self.window.get().expect("operand range initialized");
         Ok(self.df.sliced(window, self.start)
             .inherit_storage(budgeted)
-            .with_resident(window.allocated_bytes()))
+            .with_resident(*bytes))
     }
 
     pub(crate) fn column(&self, slot: usize, default: &str) -> Result<Cow<'_, Column>> {
@@ -79,7 +79,7 @@ impl<'a> Operands<'a> {
         if start == 0 && end == input.len() {
             return Ok(input);
         }
-        let window_bytes = self.window.get().map_or(0, DataFrame::allocated_bytes);
+        let window_bytes = self.window.get().map_or(0, |(_, bytes)| *bytes);
         let workspace = self.df.with_resident(resident.saturating_add(window_bytes)).storage();
         crate::exec::slice_operand(&input, start, end, &workspace).map(Cow::Owned)
     }

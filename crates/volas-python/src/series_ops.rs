@@ -5,14 +5,13 @@ use pyo3::prelude::*;
 use pyo3::types::PySlice;
 use volas_core::{BinOp, BoolOp, CmpOp, Column};
 
-use crate::cell_scalar::scalar_to_column;
-use crate::convert::{norm_idx, np_scalar_to_py, position_key, scalar_to_py};
 use crate::errors::pyerr;
+use crate::convert::{norm_idx, np_scalar_to_py, position_key, scalar_to_py};
 use crate::scalar::parse_label;
 use crate::series::PySeries;
 use crate::series_support::{
     bool_mask_key, col_to_series, series_arith, series_cmp, series_div, series_floordiv,
-    series_logical, slice_series, snapshot_self_alias,
+    series_logical, slice_series,
 };
 
 /// Iteration keeps the column snapshot alive and boxes only the next scalar.
@@ -185,14 +184,19 @@ impl PySeries {
                     )
                     .into());
                 }
-                return Ok(Py::new(py, this.reindexed(&mask.positions(false, &mut budget)?)?)?.into_any());
+                let rows = mask.positions(false, &mut budget)?;
+                drop(mask);
+                let mut scope = budget.scope();
+                crate::frame_index::fund_positions(&rows, "selected row positions", &mut scope)?;
+                let result = crate::series_support::gather_series_in(&this.inner, &rows, &mut scope)?;
+                return Ok(Py::new(py, result)?.into_any());
             }
             if let Some(i) = position_key(key)? {
                 let i = norm_idx(i, this.inner.len())?;
                 return Ok(np_scalar_to_py(py, this.inner.data(), i)?);
             }
             if let Ok(slice) = key.cast::<PySlice>() {
-                return Ok(Py::new(py, slice_series(&this.inner, slice)?)?.into_any());
+                return Ok(Py::new(py, slice_series(&this.inner, slice, &mut budget)?)?.into_any());
             }
             // label lookup
             let label = parse_label(key, this.inner.index())?;
@@ -220,40 +224,24 @@ impl PySeries {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        // `s[s] = v` / `s[k] = s`: key or value aliases this series, which the write
-        // below borrows exclusively — snapshot it first (sharing its buffers).
-        let py = slf.py();
-        let (own_key, own_value) = snapshot_self_alias(slf, key, value, PySeries::copy)?;
-        let key = own_key.as_ref().map_or(key, |mask| mask.bind(py).as_any());
-        let value = own_value
-            .as_ref()
-            .map_or(value, |val| val.bind(py).as_any());
-        let mut this = slf.try_borrow_mut()?;
-        let this = &mut *this;
-        let n = this.inner.len();
-        let mut budget = volas_core::MemoryBudget::host_default();
-        let positions: Vec<usize> = if let Some(mask) =
-            bool_mask_key(key, &mut budget, |_| Ok(std::borrow::Cow::Borrowed(this.inner.index())))?
-        {
-            if mask.len() != n {
-                return Err(crate::errors::val_err(format!(
-                    "boolean mask length {} != series length {n}",
-                    mask.len()
-                )));
+        crate::series_index::write_rows(slf, value, |this, budget| {
+            let n = this.inner.len();
+            if let Some(mask) = bool_mask_key(key, budget, |_| {
+                Ok(std::borrow::Cow::Borrowed(this.inner.index()))
+            })? {
+                if mask.len() != n {
+                    return Err(crate::errors::val_err(format!(
+                        "boolean mask length {} != series length {n}", mask.len()
+                    )).into());
+                }
+                return Ok(mask.positions(true, budget)?);
             }
-            mask.positions(true, &mut budget)?
-        } else if let Some(i) = position_key(key)? {
-            vec![norm_idx(i, n)?]
-        } else {
-            return Err(crate::errors::type_err(
+            if let Some(i) = position_key(key)? {
+                return Ok(vec![norm_idx(i, n)?]);
+            }
+            Err(crate::errors::type_err(
                 "Series assignment takes a boolean mask or an integer position",
-            ));
-        };
-        // One assignment path for every value kind (number, bool, string, datetime
-        // string, None/NaN): convert to a typed single-cell column for this dtype
-        // and scatter it — identical rules to the DataFrame indexers and mask
-        // assignment (keep dtype, update validity, lossy values error).
-        let values = scalar_to_column(value, this.inner.dtype())?;
-        this.inner.scatter(&positions, &values).map_err(pyerr)
+            ).into())
+        }, true)
     }
 }

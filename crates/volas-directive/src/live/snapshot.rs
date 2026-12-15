@@ -472,6 +472,18 @@ impl LiveFrame {
                     if point.binding().covered.end < held_end {
                         point.set_phase_in(CheckpointPhase::Closed, &mut workspace)?;
                     }
+                    if !preadmitted {
+                        point.measure_detached_storage_in(&mut workspace)?;
+                    }
+                    let source_bytes = point.allocated_bytes();
+                    if let Some(words) = &mut point.state {
+                        let resident = if preadmitted {
+                            0
+                        } else {
+                            source_bytes.saturating_sub(words.charged_state_bytes(budget))
+                        };
+                        words.own_shared_credit_in(resident, &mut workspace)?;
+                    }
                     let payload = point.allocated_bytes();
                     let credit = point.state.as_ref().map_or(0, |words| words.charged_state_bytes(budget));
                     let (point, added) = if preadmitted {
@@ -520,6 +532,9 @@ impl LiveFrame {
             self.lead = Some(Lead::holding(self.frame.name_to_idx_arc(), held, lead_rows));
         }
         self.sync_reservation(budget)?;
+        for point in self.computed.values_mut().filter_map(|meta| meta.checkpoint.as_mut()) {
+            point.settle_boundary_credit(&mut self.reservation);
+        }
         self.validate_restored_windows(budget)?;
         Ok(self)
     }

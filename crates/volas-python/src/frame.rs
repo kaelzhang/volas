@@ -402,11 +402,13 @@ impl PyDataFrame {
     /// On a time-frame frame the writes go through [`FormingBar::follow`]: the open
     /// period follows the forming cells they leave — or the writes are refused, the
     /// frame unchanged.
-    pub(crate) fn write_cells(&mut self, writes: Vec<(usize, Vec<usize>, Column)>) -> PyResult<()> {
+    pub(crate) fn write_cells(
+        &mut self, writes: Vec<(usize, Vec<usize>, Column)>, budget: &mut MemoryBudget,
+    ) -> PyResult<()> {
         self.require_fresh()?;
         let has_rows = self
             .inner
-            .write_cells_with_tf(writes, self.tf.as_mut(), &mut MemoryBudget::host_default())
+            .write_cells_with_tf(writes, self.tf.as_mut(), budget)
             .map_err(pyerr)?;
         if has_rows {
             self.record_write();
@@ -418,7 +420,9 @@ impl PyDataFrame {
     /// column's dtype (pandas' whole-row boolean assignment). Every column's typed fill
     /// is resolved first (a lossy fill fails before any write), then written through
     /// `write_cells`.
-    pub(crate) fn assign_row_mask(&mut self, mask: &[bool], value: &Bound<'_, PyAny>) -> PyResult<()> {
+    pub(crate) fn assign_row_mask(
+        &mut self, mask: &[bool], value: &Bound<'_, PyAny>, budget: &mut MemoryBudget,
+    ) -> PyResult<()> {
         let len = self.logical_range().1;
         if mask.len() != len {
             return Err(crate::errors::val_err(format!(
@@ -428,32 +432,12 @@ impl PyDataFrame {
             )));
         }
         let count = mask.iter().filter(|&&m| m).count();
+        let mut scope = budget.scope();
+        scope.check_transient(count, count as u128 * size_of::<usize>() as u128, "mask row positions")
+            .map_err(pyerr)?;
         let mut rows = volas_core::reserve_rows(count, "mask row positions").map_err(pyerr)?;
         rows.extend(mask.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)));
-        let width = self.inner.frame().width();
-        let writes = if rows.is_empty() || width == 0 {
-            CellScalar::of(value)?.require_supported()?;
-            Vec::new()
-        } else {
-            let pos_bytes = (width as u128)
-                .saturating_mul(rows.len() as u128)
-                .saturating_mul(std::mem::size_of::<usize>() as u128);
-            volas_core::admit_bytes(width, pos_bytes, "cell-write positions")
-                .map_err(pyerr)?;
-            let mut scalar_cache = crate::frame_index::CachedScalar::new();
-            let mut writes = Vec::with_capacity(width);
-            for (j, c) in self.inner.frame().columns().iter().enumerate() {
-                let values = scalar_cache.get(value, c.dtype())?;
-                let target = if j + 1 == width {
-                    std::mem::take(&mut rows)
-                } else {
-                    crate::frame_index::clone_positions(&rows)?
-                };
-                writes.push((j, target, values));
-            }
-            writes
-        };
-        self.write_cells(writes)
+        self.assign_columns(crate::frame_index::AssignmentColumns::All, rows, value, &mut scope)
     }
 
     /// `df[bool_frame] = v`: per-cell assignment where the mask is True, keeping
@@ -463,7 +447,9 @@ impl PyDataFrame {
     /// with the rows by the one alignment rule.
     pub(crate) fn assign_cell_mask(&mut self, cond: &PyDataFrame, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let len = self.logical_range().1;
-        let cview = cond.data_view(&mut MemoryBudget::host_default())?;
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        let cview = cond.data_view(&mut scope)?;
         let frame = self.inner.frame();
         if cview.width() != frame.width() || cview.height() != len {
             return Err(crate::errors::val_err(
@@ -484,7 +470,9 @@ impl PyDataFrame {
             }
             cview.select(frame.names()).map_err(pyerr)?
         };
-        self.meta().labels().index()?.require_aligned(cond_df.index()).map_err(pyerr)?;
+        scope.transient(|budget| {
+            self.meta().labels().index_in(budget)?.require_aligned(cond_df.index()).map_err(pyerr)
+        })?;
         if let Some(cc) = cond_df.columns().iter().find(|c| !matches!(c.view(), ColumnView::Bool(..))) {
             return Err(pyerr(volas_core::VolasError::DType(format!(
                 "df[mask] = v: `mask` must be a boolean frame, got a {} column",
@@ -509,8 +497,7 @@ impl PyDataFrame {
         }
         let pos_bytes = total_true.saturating_mul(std::mem::size_of::<usize>() as u128);
         let frame = self.inner.frame();
-        volas_core::admit_bytes(frame.width(), pos_bytes, "cell-write positions")
-            .map_err(pyerr)?;
+        scope.charge_persistent(frame.width(), pos_bytes, "cell-write positions").map_err(pyerr)?;
         let mut scalar_cache = crate::frame_index::CachedScalar::new();
         let mut writes = Vec::new();
         for (j, (col, cond_col)) in frame.columns().iter().zip(cond_df.columns()).enumerate() {
@@ -521,10 +508,10 @@ impl PyDataFrame {
             if col_true > 0 {
                 let mut rows = volas_core::reserve_rows(col_true, "cell-write positions").map_err(pyerr)?;
                 rows.extend(vals.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)));
-                writes.push((j, rows, scalar_cache.get(value, col.dtype())?));
+                writes.push((j, rows, scalar_cache.get(value, col.dtype(), &mut scope)?));
             }
         }
-        self.write_cells(writes)
+        self.write_cells(writes, &mut scope)
     }
     /// Per-cell missing mask -> a bool frame; backs `isna` (want_na=true) /
     /// `notna`. Reads the column validity (every dtype), so an int/bool/str NA
@@ -673,7 +660,8 @@ mod tests {
             assert_eq!(original.columns()[0].storage_identity(), identity);
             let visible = frame.data_view(&mut budget).unwrap();
             assert_eq!(visible.columns()[0].as_f64().unwrap()[0], 3921.0);
-            assert_eq!(budget.committed(), 32_632);
+            let descriptor = size_of::<Column>() as u128;
+            assert_eq!(budget.committed(), 32_632 + descriptor);
         });
     }
 
@@ -715,7 +703,7 @@ mod tests {
             .unwrap();
             let base_rows: Vec<usize> = (0..n).collect();
             let (_, _, write_bytes) = crate::entry_budget::measure(|| {
-                df_base.write_cells(vec![(0, base_rows, Column::i64(vec![5]))]).unwrap();
+                df_base.write_cells(vec![(0, base_rows, Column::i64(vec![5]))], &mut MemoryBudget::host_default()).unwrap();
             });
 
             let mut df = PyDataFrame::plain(
@@ -724,7 +712,7 @@ mod tests {
             .unwrap();
             let mask = vec![true; n];
             let val = 5i64.into_pyobject(py).unwrap().into_any();
-            let (res, _, mask_bytes) = crate::entry_budget::measure(|| df.assign_row_mask(&mask, &val));
+            let (res, _, mask_bytes) = crate::entry_budget::measure(|| df.assign_row_mask(&mask, &val, &mut MemoryBudget::host_default()));
             res.unwrap();
             // Only the single positions vector (n * usize) should be added over write_cells;
             // no second redundant clone of positions.

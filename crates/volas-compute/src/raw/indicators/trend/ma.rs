@@ -504,9 +504,9 @@ pub(crate) fn wma_row_in(
 /// is missing — the row reads no average and is missing (the per-row term rule, see
 /// [`crate::missing`]); a cast would read it as `0` and clamp it to `min_period`.
 #[inline]
-pub fn mavp_period(value: f64, min_period: usize, max_period: usize) -> Option<usize> {
-    if missing::is_nan(value) || min_period > max_period {
-        return None; // limits out of order hold no period
+pub(crate) fn mavp_period(value: f64, min_period: usize, max_period: usize) -> Option<usize> {
+    if missing::is_nan(value) {
+        return None;
     }
     Some((value as usize).clamp(min_period, max_period))
 }

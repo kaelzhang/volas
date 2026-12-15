@@ -213,7 +213,8 @@ pub(crate) fn record_unique_column_key(
 /// Build the OHLCV specification from the caller's explicit overrides. Python
 /// resolves override spellings to existing data columns, rejects aliases of
 /// the same column and rejects cached directive columns. Time supplies the
-/// implicit OHLCV defaults and checks the explicit overrides on each batch.
+/// implicit OHLCV defaults and validates overrides when binding the raw schema.
+/// Later batches are admitted against that bound schema.
 pub(crate) fn build_agg_spec_for(
     cumulators: Option<&Bound<'_, PyDict>>,
     frame: &volas_core::DataFrame,

@@ -6,7 +6,7 @@ use volas_core::{
     VolasError,
 };
 
-use super::{FormingBar, FormingState};
+use super::{FoldOutcome, FormingBar, FormingState};
 use crate::{Agg, AggSpec, TimeFrame};
 
 const HOUR_NS: i64 = 3_600_000_000_000;
@@ -111,7 +111,7 @@ fn fold_batch_into_tight_budget_failure_leaves_target_bar_and_budget_unchanged()
 #[test]
 fn fold_batch_into_same_period_batch_commits_exact_final_retained_bytes() {
     let spec = make_spec();
-    let mut fb = FormingBar::from_parts(TimeFrame::Hour1, spec, None, None, None).unwrap();
+    let mut fb = FormingBar::from_admitted(TimeFrame::Hour1, spec, FormingState::Unseeded);
 
     let n = 40_i64;
     let mut batch = make_bar(MIN_NS, 1.0, &"m".repeat(4096), &"k".repeat(1024));
@@ -145,7 +145,7 @@ fn fold_batch_into_same_period_batch_commits_exact_final_retained_bytes() {
     assert_eq!(target, 1);
     assert_eq!(
         budget.committed(),
-        fb.retained_bytes(),
+        fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(),
         "same-period batch must leave committed() equal to final retained_bytes (not O(N) intermediates)"
     );
 
@@ -177,7 +177,7 @@ fn fold_batch_into_same_period_batch_commits_exact_final_retained_bytes() {
     .unwrap();
     assert_eq!(
         budget.committed(),
-        fb.retained_bytes(),
+        fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(),
         "subsequent same-period batch on the same budget must telescope to final retained_bytes"
     );
 }
@@ -242,31 +242,52 @@ fn retained_bytes_matches_direct_measurement_after_rollover_and_update() {
         panic!("expected Open state with RunningAggregate");
     };
 
-    let bars_bytes = bars.allocated_bytes();
-    let current_bytes = agg.current().allocated_bytes();
-    assert!(agg.has_previous(), "update in new period creates previous checkpoint branch");
+    let bars_bytes = DataFrame::allocated_storage_bytes_in_budget(
+        bars.columns(), Some(bars.index()), &mut budget,
+    ).unwrap();
+    let current_bytes = DataFrame::allocated_storage_bytes_in_budget(
+        agg.current().columns(), Some(agg.current().index()), &mut budget,
+    ).unwrap();
     let ops_bytes = (bars.width() as u128) * (std::mem::size_of::<(usize, usize, CombineOp)>() as u128);
     // Checkpoint has 2 branches (current + previous), each with 1 float Sum accumulator (Box<SliceSum>),
     // plus 3 distinct FoldText strings:
     // - tag in previous: 2048 bytes
     // - tag in current: 3072 bytes
     // - first_tag shared between previous and current: 1024 bytes (counted once!)
-    let expected_checkpoint = 2 * crate::fold_input::CheckpointFold::branch_storage_bytes(bars.width())
+    // The branch carries one fold state and an optional retained text owner per field.
+    use volas_core::materialization::state::StateShare;
+    type Text = StateShare<String>;
+    type Entry = (ColumnFold<Text>, Option<Text>);
+    let branch = (bars.width() * size_of::<Entry>() + share_bytes::<Vec<Entry>>()) as u128;
+    let directory = (bars.width() * size_of::<(DType, CombineOp)>()
+        + share_bytes::<Vec<(DType, CombineOp)>>()) as u128;
+    let expected_checkpoint = 2 * branch + directory
         + 2 * sum_acc_bytes
         + (2048 + 3072 + 1024)
         + 3 * (share_bytes::<String>() as u128);
     let expected_total = bars_bytes + current_bytes + ops_bytes + expected_checkpoint;
 
     assert_eq!(
-        fb.retained_bytes(),
+        fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(),
         expected_total,
         "retained_bytes must equal direct measurement: bars ({bars_bytes}) + current ({current_bytes}) + ops ({ops_bytes}) + checkpoint ({expected_checkpoint})",
     );
     assert_eq!(
         budget.committed(),
-        fb.retained_bytes(),
+        fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(),
         "rollover + update must commit exact retained_bytes"
     );
+    // The preserved prefix contains the first 10.0 bar. A resend replaces
+    // the final 20.0 contribution with 7.0 and keeps the original first tag.
+    let revised = fb.fold_bar(
+        &make_bar(HOUR_NS + MIN_NS, 7.0, "revision", "ignored"),
+        0, &mut budget,
+    ).unwrap();
+    let FoldOutcome::Updated { row, replaced_last_fine: true } = revised else {
+        panic!("expected a same-period resend");
+    };
+    assert_eq!(row.column("volume").unwrap().as_f64().unwrap(), [17.0]);
+    assert_eq!(row.column("first_tag").unwrap().str_at(0), Some(&*"f".repeat(1024)));
 }
 
 #[test]
@@ -280,7 +301,7 @@ fn forming_bar_ten_thousand_updates_on_capped_budget_track_retained_bytes() {
         &mut budget,
     )
     .unwrap();
-    assert_eq!(budget.committed(), fb.retained_bytes());
+    assert_eq!(budget.committed(), fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
 
     let mut max_committed = budget.committed();
     for step in 1_i64..=10_000 {
@@ -292,7 +313,7 @@ fn forming_bar_ten_thousand_updates_on_capped_budget_track_retained_bytes() {
             .unwrap_or_else(|e| panic!("step {step} failed under 1 MiB budget (committed={}): {e:?}", budget.committed()));
         assert_eq!(
             budget.committed(),
-            fb.retained_bytes(),
+            fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(),
             "step {step}: committed() must equal retained_bytes()"
         );
         max_committed = max_committed.max(budget.committed());
@@ -301,4 +322,57 @@ fn forming_bar_ten_thousand_updates_on_capped_budget_track_retained_bytes() {
         max_committed <= 64 * 1024,
         "10_000 updates across 10-bar periods should stay well under 64 KiB, peaked at {max_committed}"
     );
+}
+
+#[test]
+fn replacing_the_latest_tick_keeps_one_layout_and_two_funded_branches() {
+    use volas_core::materialization::state::StateShare;
+
+    // Two columns plus their datetime index, all with independently prepared
+    // four-word capacities. Integer Count owns no heap behind its state.
+    const CAPACITY: usize = 4;
+    let seed = DataFrame::new(
+        vec!["left".into(), "right".into()],
+        (0..2).map(|_| {
+            let mut words = Vec::with_capacity(CAPACITY);
+            words.extend([1_i64, 2]);
+            Column::i64(words)
+        }).collect(),
+        Some(Index::new(None, IndexKind::Datetime({
+            let mut labels = Vec::with_capacity(CAPACITY);
+            labels.extend([0_i64, 1]);
+            labels.into()
+        }, Tz::Utc)).unwrap()),
+    ).unwrap();
+    let revision = DataFrame::new(
+        vec!["left".into(), "right".into()],
+        vec![Column::i64(vec![6]), Column::i64(vec![7])],
+        Some(Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap()),
+    ).unwrap();
+
+    type Text = StateShare<String>;
+    type Entry = (ColumnFold<Text>, Option<Text>);
+    type Layout = (DType, CombineOp);
+    let directory = 2 * size_of::<Layout>() + share_bytes::<Vec<Layout>>();
+    let branches = 2 * (2 * size_of::<Entry>() + share_bytes::<Vec<Entry>>());
+    let operations = 2 * size_of::<(usize, usize, CombineOp)>();
+    let payload = (3 * CAPACITY + 3) * size_of::<i64>();
+    let expected = (directory + branches + operations + payload) as u128;
+
+    let mut budget = MemoryBudget::host_default();
+    let mut forming = FormingBar::from_bars(
+        seed, TimeFrame::Min1, AggSpec::new(Agg::Count, []), &mut budget,
+    ).unwrap();
+    assert_eq!(forming.reservation_bytes(), expected);
+    let FoldOutcome::Updated { row, replaced_last_fine: true } =
+        forming.fold_bar(&revision, 0, &mut budget).unwrap()
+    else { panic!("expected a same-period resend"); };
+    assert_eq!(row.columns()[0].as_i64().unwrap(), [2]);
+    assert_eq!(row.columns()[1].as_i64().unwrap(), [2]);
+    assert_eq!(forming.bars().unwrap().columns()[0].as_i64().unwrap(), [1, 6]);
+    assert_eq!(forming.bars().unwrap().columns()[1].as_i64().unwrap(), [1, 7]);
+    assert_eq!(forming.last_ts(), Some(1));
+    assert_eq!(budget.committed(), expected);
+    drop(forming);
+    assert_eq!(budget.committed(), 0);
 }

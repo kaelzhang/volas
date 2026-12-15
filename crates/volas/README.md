@@ -147,6 +147,10 @@ be unique (their order is unrestricted). `DataFrame::new` validates its index to
 `Index::take`, `extend` and frame row selection return an error if the resulting
 labels violate these rules. Sorting a datetime index backwards therefore fails.
 
+`IndexKind::IntRange` is the compact stepped-integer representation that volas
+can produce through row selection. Inspect it via `RangeLabels::parts` and use
+`IndexKind::Int64` to supply explicit integer labels.
+
 ```rust
 use std::sync::Arc;
 use volas::{Column, Index, IndexKind, Series, Tz};
@@ -298,7 +302,8 @@ for all directives are in
 [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md).
 
 `volas::directive::parse` returns a validated, opaque `volas::directive::Ast`.
-`execute`, `lookback`, and `stringify` all accept `&Ast`.
+`execute`, `lookback`, and `stringify` all accept `&Ast`. `Render` is the sealed
+input trait used by `stringify`.
 
 A directive's lookback is available without executing it. Bounded frames use
 it to size their retained history margin. For a 20-period SMA on complete data
@@ -471,16 +476,47 @@ Aggregate finer bars into a coarser `TimeFrame` (the source must have a
 `DatetimeIndex`). The default OHLCV spec is `open`=first, `high`=max, `low`=min,
 `close`=last, `volume`=sum.
 
-```rust,no_run
-use volas::{Column, DataFrame, TimeFrame};
-use volas::time::{cumulate, AggSpec};
+Four one-minute OHLCV bars yield two five-minute bars labeled with the UTC
+period starts, `00:00` and `00:05` on 1970-01-01. Both the one-shot call and
+the budgeted constructor fold the input rows.
 
-// In practice `df` has a 1-minute DatetimeIndex; this is a placeholder frame.
-let df = DataFrame::new(vec!["close".to_string()], vec![Column::f64(vec![1.0])], None).unwrap();
+```rust
+use volas::{Column, DataFrame, Index, IndexKind, MemoryBudget, TimeFrame, Tz};
+use volas::time::{cumulate, AggSpec, Cumulator};
 
-// Resample to 5-minute bars.
-let five_min = cumulate(&df, TimeFrame::Min5, &AggSpec::ohlcv()).unwrap();
-let _ = five_min;
+let index = Index::new(
+    Some("time".into()),
+    IndexKind::Datetime(vec![0, 60_000_000_000, 300_000_000_000, 360_000_000_000].into(), Tz::Utc),
+).unwrap();
+let fine = DataFrame::new(
+    vec!["open".into(), "high".into(), "low".into(), "close".into(), "volume".into()],
+    vec![
+        Column::f64(vec![10.0, 11.0, 20.0, 21.0]),
+        Column::f64(vec![12.0, 15.0, 24.0, 23.0]),
+        Column::f64(vec![9.0, 8.0, 19.0, 18.0]),
+        Column::f64(vec![11.0, 14.0, 22.0, 21.0]),
+        Column::f64(vec![2.0, 3.0, 5.0, 7.0]),
+    ],
+    Some(index),
+).unwrap();
+
+let spec = AggSpec::ohlcv();
+let batch = cumulate(&fine, TimeFrame::Min5, &spec).unwrap();
+let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+let live = Cumulator::from_frame_in_budget(&fine, TimeFrame::Min5, spec, &mut budget).unwrap();
+let streamed = live.into_frame(&mut budget).unwrap();
+
+for bars in [batch, streamed] {
+    let IndexKind::Datetime(labels, Tz::Utc) = bars.index().kind() else {
+        panic!("expected a UTC DatetimeIndex");
+    };
+    assert_eq!(labels.as_slice(), &[0, 300_000_000_000]);
+    assert_eq!(bars.column("open").unwrap().as_f64().unwrap(), &[10.0, 20.0]);
+    assert_eq!(bars.column("high").unwrap().as_f64().unwrap(), &[15.0, 24.0]);
+    assert_eq!(bars.column("low").unwrap().as_f64().unwrap(), &[8.0, 18.0]);
+    assert_eq!(bars.column("close").unwrap().as_f64().unwrap(), &[14.0, 21.0]);
+    assert_eq!(bars.column("volume").unwrap().as_f64().unwrap(), &[5.0, 12.0]);
+}
 ```
 
 `TimeFrame` is an enum (`Min1`, `Min5`, `Hour1`, `Day1`, …) and also parses a label via
@@ -496,12 +532,19 @@ detached frame, and `into_parts` additionally returns the open `FormingBar`
 with its own retained reservation on the supplied budget. `FormingBar` exposes
 `fold_bar`, `rollover`, `refold`, and `try_clone` for live forming-bar updates.
 
+For streaming construction, use
+`Cumulator::from_frame_in_budget(fine: &DataFrame, tf: TimeFrame, spec: AggSpec, budget: &mut MemoryBudget) -> Result<Self>`.
+It ingests the initial batch and charges retained storage to the caller's ledger.
 One-shot entries (`Cumulator::from_frame(&fine, tf, spec)`, `cumulate`, and
-`aggregate_period`) use the host physical memory limit. `Cumulator::from_frame`
-constructs and ingests an initial batch with output capacity for consuming
-materialization and the first live append. A valid empty datetime batch seeds
-the schema without opening a period. `append` requires a nonempty batch. Errors
-in the still-open aggregate can be deferred until it is requested or closed.
+`aggregate_period`) use the host physical memory limit. Both constructors prepare
+output capacity for consuming materialization and the first live append. A valid
+empty datetime batch seeds the schema without opening a period. `append` requires
+a nonempty batch. Errors in the open aggregate can be deferred until it is
+requested or closed.
+
+Python's `DataFrame(data, time_frame=...)` displays already aggregated rows as
+supplied. Folding a fresh or re-sent observation applies the aggregation options.
+See [live cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#live-cumulation-api).
 
 `time::Agg::reduce` rejects out-of-range positions. An empty selection yields
 `NA` by default. `Agg::Count` returns `0`, and `Agg::Sum` returns `0` when

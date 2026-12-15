@@ -180,9 +180,9 @@ impl Column {
             }
         }
         let mut participation = Participation::default();
-        let policy = observed_nan_policy(options.nan_policy);
+        let policy = options.nan_policy;
         for row in 0..self.len() {
-            participation.add(classify_row(self, other, row, policy)?);
+            participation.add(classify_row(self, other, row, policy));
         }
         if let Some(other) = other {
             if let Some(result) = participation.special(dtype, operation, options)? {
@@ -193,7 +193,7 @@ impl Column {
                     && (self.dtype() == DType::I64 || other.dtype() == DType::I64)
                 {
                     for row in 0..self.len() {
-                        if matches!(classify_row(self, Some(other), row, policy)?, Row::Value | Row::Infinite) {
+                        if matches!(classify_row(self, Some(other), row, policy), Row::Value | Row::Infinite) {
                             as_f64(self.numeric_scalar_at(row)?)?;
                             as_f64(other.numeric_scalar_at(row)?)?;
                         }
@@ -207,7 +207,7 @@ impl Column {
                 let mut left = crate::reserve_rows(count, "paired reduction values")?;
                 let mut right = crate::reserve_rows(count, "paired reduction values")?;
                 for row in 0..self.len() {
-                    if matches!(classify_row(self, Some(other), row, policy)?, Row::Value | Row::Infinite) {
+                    if matches!(classify_row(self, Some(other), row, policy), Row::Value | Row::Infinite) {
                         left.push(as_f64(self.numeric_scalar_at(row)?)?);
                         right.push(as_f64(other.numeric_scalar_at(row)?)?);
                     }
@@ -248,7 +248,7 @@ impl Column {
         let mut participation = Participation::default();
         let mut best = None;
         for row in 0..self.len() {
-            let class = classify_row(self, None, row, observed_nan_policy(options.nan_policy))?;
+            let class = classify_row(self, None, row, options.nan_policy);
             participation.add(class);
             if matches!(class, Row::Value | Row::Infinite) {
                 self.update_extreme(&mut best, row, want_max);
@@ -290,11 +290,6 @@ impl Column {
         let known_mask = self.cumulative_known_mask(options);
         budget.check_transient(rows, fixed_maybe_masked(dtype, rows, known_mask).bytes() + scratch, ROLE)?;
 
-        if options.nan_policy == NanPolicy::Raise && dtype.is_float() && self.known_has_nan() != Some(false) {
-            for row in 0..rows {
-                classify_row(self, None, row, NanPolicy::Raise)?;
-            }
-        }
         let masked = self.cumulative_mask(options);
         let kind = fixed_maybe_masked(dtype, rows, masked);
         let mut scope = budget.scope();
@@ -315,7 +310,7 @@ impl Column {
                 let mut values = admitted.alloc_vec::<$ty>(slot, rows)?;
                 for row in 0..rows {
                     let value = self.numeric_scalar_at(row)?;
-                    let class = classify(value, options.nan_policy)?;
+                    let class = classify(value, options.nan_policy);
                     fold.push(value, &mut scope)?;
                     let result = if matches!(class, Row::NA | Row::Omitted) {
                         Scalar::NA(dtype)
@@ -446,7 +441,8 @@ fn reduction_values_bytes(count: usize) -> u128 {
 
 mod participation;
 pub(super) use participation::{classify, Row};
-use participation::{classify_row, observed_nan_policy, Participation};
+pub use participation::reduction_special;
+use participation::{classify_row, Participation};
 
 fn check_operation(operation: Reduction) -> Result<()> {
     if let Reduction::Quantile { q, .. } = operation {
@@ -497,7 +493,7 @@ pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: Reductio
     let mut source = None;
     let mut empty_source = None;
     for &value in values {
-        let row = classify(value, observed_nan_policy(options.nan_policy))?;
+        let row = classify(value, options.nan_policy);
         participation.add(row);
         let dtype = value.dtype();
         if matches!(row, Row::NA | Row::Omitted) {
@@ -570,7 +566,7 @@ fn finish_unpaired_reduction(
     let mut fold = FoldAccumulator::temporary(source, operation, options, &mut sum)?;
     for value in values {
         let value = value?;
-        if matches!(classify(value, options.nan_policy)?, Row::Value | Row::Infinite) {
+        if matches!(classify(value, options.nan_policy), Row::Value | Row::Infinite) {
             fold.accumulate(value, &mut scope)?;
         }
     }

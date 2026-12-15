@@ -19,60 +19,62 @@ pub(in crate::column) enum Row {
     Value,
 }
 
-pub(in crate::column) fn classify(value: Scalar, policy: NanPolicy) -> Result<Row> {
-    let float = match value {
-        Scalar::NA(_) => return Ok(Row::NA),
-        Scalar::F64(value) => value,
-        Scalar::F32(value) => f64::from(value),
-        _ => return Ok(Row::Value),
-    };
-    classify_float(float, policy)
-}
-
-/// Record a present NaN during a whole-input scan so its error or value can
-/// be decided after the explicit validity and count checks.
-pub(super) fn observed_nan_policy(policy: NanPolicy) -> NanPolicy {
-    match policy {
-        NanPolicy::Raise => NanPolicy::Propagate,
-        policy => policy,
+pub(in crate::column) fn classify(value: Scalar, policy: NanPolicy) -> Row {
+    match value {
+        Scalar::NA(_) => Row::NA,
+        Scalar::F64(value) => classify_float(value, policy),
+        Scalar::F32(value) => classify_float(f64::from(value), policy),
+        _ => Row::Value,
     }
 }
 
-fn nan_reduction_error() -> VolasError {
-    VolasError::Value("reduction input contains NaN".into())
-}
-
-fn classify_float(float: f64, policy: NanPolicy) -> Result<Row> {
+fn classify_float(float: f64, policy: NanPolicy) -> Row {
     if float.is_nan() {
-        match policy {
-            NanPolicy::Propagate => Ok(Row::NaN),
-            NanPolicy::Omit => Ok(Row::Omitted),
-            NanPolicy::Raise => Err(nan_reduction_error()),
-        }
+        if policy == NanPolicy::Omit { Row::Omitted } else { Row::NaN }
     } else if float.is_infinite() {
-        Ok(Row::Infinite)
+        Row::Infinite
     } else {
-        Ok(Row::Value)
+        Row::Value
     }
 }
 
-pub(super) fn classify_row(source: &Column, other: Option<&Column>, row: usize, policy: NanPolicy) -> Result<Row> {
+pub(super) fn classify_row(source: &Column, other: Option<&Column>, row: usize, policy: NanPolicy) -> Row {
     if !source.is_valid_in_bounds(row) || other.is_some_and(|col| !col.is_valid_in_bounds(row)) {
-        return Ok(Row::NA);
+        return Row::NA;
     }
-    let classify_present = |col: &Column| match col.valid_float_at(row) {
-        Some(value) => classify_float(value, policy),
-        None => Ok(Row::Value),
+    let classify_present = |col: &Column| {
+        col.valid_float_at(row).map_or(Row::Value, |value| classify_float(value, policy))
     };
-    let left = classify_present(source)?;
-    let Some(other) = other else { return Ok(left) };
-    let right = classify_present(other)?;
-    Ok(match (left, right) {
+    let left = classify_present(source);
+    let Some(other) = other else { return left };
+    match (left, classify_present(other)) {
         (Row::Omitted, _) | (_, Row::Omitted) => Row::Omitted,
         (Row::NaN, _) | (_, Row::NaN) => Row::NaN,
         (Row::Infinite, _) | (_, Row::Infinite) => Row::Infinite,
         _ => Row::Value,
-    })
+    }
+}
+
+/// Decide the result after missing and omitted rows have been classified.
+/// Explicit availability precedes the NaN policy and the mathematical minimum.
+pub fn reduction_special(
+    dtype: DType,
+    present: usize,
+    has_na: bool,
+    has_nan: bool,
+    options: ReductionOptions,
+    mathematical_minimum: usize,
+) -> Result<Option<Scalar>> {
+    if (!options.skipna && has_na) || present < options.min_count {
+        return Ok(Some(Scalar::NA(dtype)));
+    }
+    if has_nan {
+        if options.nan_policy == NanPolicy::Raise {
+            return Err(VolasError::Value("reduction input contains NaN".into()));
+        }
+        return Ok(Some(if dtype == DType::F32 { Scalar::F32(f32::NAN) } else { Scalar::F64(f64::NAN) }));
+    }
+    Ok((present < mathematical_minimum).then_some(Scalar::NA(dtype)))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -94,17 +96,7 @@ impl Participation {
     pub(super) fn special(
         &self, dtype: DType, operation: Reduction, options: ReductionOptions,
     ) -> Result<Option<Scalar>> {
-        if (!options.skipna && self.na) || self.count < options.min_count {
-            return Ok(Some(Scalar::NA(dtype)));
-        }
-        if self.nan {
-            if options.nan_policy == NanPolicy::Raise {
-                return Err(nan_reduction_error());
-            }
-            let nan = if dtype == DType::F32 { Scalar::F32(f32::NAN) } else { Scalar::F64(f64::NAN) };
-            return Ok(Some(nan));
-        }
-        Ok((self.count < operation.minimum_observations()).then_some(Scalar::NA(dtype)))
+        reduction_special(dtype, self.count, self.na, self.nan, options, operation.minimum_observations())
     }
 
     pub(super) fn undefined_moment(&self, operation: Reduction) -> bool {
@@ -243,7 +235,7 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         if dtype != self.source {
             return Err(VolasError::DType(format!("expected a {} reduction value, got {dtype}", self.source)));
         }
-        let class = classify(value, self.options.nan_policy)?;
+        let class = classify(value, self.options.nan_policy);
         if matches!(class, Row::Value | Row::Infinite) && !self.participation.nan {
             self.accumulate(value, budget)?;
         }

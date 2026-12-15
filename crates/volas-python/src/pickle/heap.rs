@@ -138,7 +138,7 @@ impl PickleHeap {
                     if !stages.is_empty() {
                         count += 1;
                         bytes += self.list(stages.len()) + stages.iter().map(|stage| {
-                            self.tuple(2) + self.coordinates(&stage.positions) + self.column(&stage.input)
+                            self.tuple(2) + self.coordinates(stage.positions()) + self.column(stage.input())
                         }).sum::<u128>();
                     }
                     bytes += self.dict(&keys[..count]);

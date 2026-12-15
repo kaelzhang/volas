@@ -2,22 +2,10 @@
 
 use volas_numeric::ieee::finite_parts;
 use volas_numeric::wide::Wide;
-use super::integer::{Coeff, Dyadic, Int, Uint, wide_ratio};
+use super::integer::{Dyadic, Int, Uint, wide_ratio};
 
 const MOMENT_WORDS: usize = (4196 + 2 * usize::BITS as usize + 64).div_ceil(64);
 type Moment = Int<MOMENT_WORDS>;
-
-fn accumulate_product(total: &mut Moment, x: f64, y: f64) {
-    let parts = |value: f64| {
-        debug_assert!(value.is_finite());
-        let (mantissa, exponent) = finite_parts(value);
-        (u128::from(mantissa), (exponent + 1074) as usize)
-    };
-    let (x_mantissa, x_shift) = parts(x);
-    let (y_mantissa, y_shift) = parts(y);
-    let product = Uint::<2>::from_double_word(x_mantissa * y_mantissa);
-    total.add(&Moment::new(product.shifted(x_shift + y_shift), x.is_sign_negative() != y.is_sign_negative()));
-}
 
 fn center_product(mut total: Moment, x: Dyadic, y: Dyadic, count: usize) -> Wide {
     total.magnitude.mul_word(count as u64);
@@ -43,10 +31,12 @@ fn signed_words<const N: usize, const M: usize>(words: &[u64; N]) -> Int<M> {
 }
 
 impl crate::raw::exact_average::DispersionMoments {
-    pub(crate) fn fixed_comoment(&self, count: usize) -> Wide {
+    pub(crate) fn readout(&self, count: usize) -> (Wide, Wide) {
         let (sum, square) = self.limbs();
         let sum = signed_words(sum);
-        center_product(signed_words(square), sum, sum, count)
+        let mean = wide_ratio(sum.magnitude, count as u64, -1074);
+        let mean = if sum.negative { -mean } else { mean };
+        (mean, center_product(signed_words(square), sum, sum, count))
     }
 }
 
@@ -60,45 +50,6 @@ impl crate::raw::exact_average::PairMoments {
         } else {
             [Wide::of(0.0), Wide::of(0.0), cross]
         }
-    }
-}
-
-/// Recover the exact first and second moments of finite binary64 prices.
-#[cold]
-pub(crate) fn exact_window_moment(rows: impl Iterator<Item = f64>, count: usize) -> (Wide, Wide) {
-    let mut sum = Dyadic::ZERO;
-    let mut squared = Moment::ZERO;
-    for value in rows {
-        #[cfg(volas_test_work)]
-        volas_numeric::exact::work::count_work(1);
-        sum.add_product(value, &Coeff::ONE);
-        accumulate_product(&mut squared, value, value);
-    }
-    let mean = wide_ratio(sum.magnitude, count as u64, -1074);
-    (if sum.negative { -mean } else { mean }, center_product(squared, sum, sum, count))
-}
-
-#[cold]
-pub(crate) fn exact_pair_moments<const CORRELATION: bool>(
-    rows: impl Iterator<Item = (f64, f64)>, count: usize,
-) -> [Wide; 3] {
-    let [mut x, mut y] = [Dyadic::ZERO; 2];
-    let [mut xx, mut yy, mut xy] = [Moment::ZERO; 3];
-    for (a, b) in rows {
-        #[cfg(volas_test_work)]
-        volas_numeric::exact::work::count_work(1);
-        x.add_product(a, &Coeff::ONE);
-        y.add_product(b, &Coeff::ONE);
-        accumulate_product(&mut xy, a, b);
-        if CORRELATION {
-            accumulate_product(&mut xx, a, a);
-            accumulate_product(&mut yy, b, b);
-        }
-    }
-    if CORRELATION {
-        [center_product(xx, x, x, count), center_product(yy, y, y, count), center_product(xy, x, y, count)]
-    } else {
-        [Wide::of(0.0), Wide::of(0.0), center_product(xy, x, y, count)]
     }
 }
 
@@ -208,8 +159,6 @@ impl PowerSums {
         fourth.add(&self.first.scaled(&middle.magnitude, !middle.negative));
         let nw = Wide::of(nf);
         let higher = wide_ratio(fourth.magnitude, count as u64, -4296) / nw / nw / nw;
-        let (v, exponent) = variance.parts();
-        let m2 = if exponent & 1 == 0 { v } else { v * 2.0 };
-        Ok(volas_numeric::window::read_kurt(nf, m2, higher.at(exponent.div_euclid(2) * 4)))
+        Ok(volas_numeric::moments::read_wide_kurt(variance, higher, count))
     }
 }

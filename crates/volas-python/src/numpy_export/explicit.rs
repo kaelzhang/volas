@@ -384,18 +384,6 @@ impl<'py> ExplicitExport<'py> {
         Ok(())
     }
 
-    pub(crate) fn build_in(
-        self,
-        py: Python<'py>,
-        cols: &[Column],
-        names: ColumnNames<'_>,
-        height: usize,
-        budget: &volas_core::MemoryBudget,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        budget.check_transient(height, self.plan.peak(), self.capacity_role()).map_err(crate::pyerr)?;
-        self.build(py, cols, names)
-    }
-
     fn capacity_role(&self) -> &'static str {
         match self.explicit {
             Explicit::Objects => "NumPy object array cells",
@@ -404,17 +392,16 @@ impl<'py> ExplicitExport<'py> {
         }
     }
 
-    /// Admit the plan, then build the export of `cols` by it, `na_value` at
-    /// each missing cell.
-    pub(crate) fn build(
+    pub(crate) fn build_in(
         self,
         py: Python<'py>,
         cols: &[Column],
         names: ColumnNames<'_>,
+        budget: &volas_core::MemoryBudget,
     ) -> PyResult<Bound<'py, PyAny>> {
         let na_value = self.fill.as_ref();
         let role = self.capacity_role();
-        let mut build = self.plan.admit(role)?;
+        let mut build = self.plan.admit_in(role, budget)?;
         Self::validate_values(
             &self.explicit,
             &self.requested,
@@ -470,7 +457,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
     na_value: Option<&Bound<'py, PyAny>>,
     frame: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    explicit_export(py, cols, names, height, dtype, na_value, frame)?.build(py, cols, names)
+    explicit_export(py, cols, names, height, dtype, na_value, frame)?.build_in(py, cols, names, &volas_core::MemoryBudget::host_default())
 }
 
 /// A native-target export: the typed pass, then a fill written through one

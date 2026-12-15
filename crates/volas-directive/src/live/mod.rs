@@ -16,6 +16,9 @@ pub(crate) mod computed;
 mod derive;
 mod generation;
 mod history;
+#[cfg(test)]
+#[path = "active_boundary_tests.rs"]
+pub(crate) mod active_boundary_fixtures;
 mod lead;
 mod mutate;
 pub mod namespace;
@@ -183,19 +186,18 @@ impl LiveFrame {
     /// (distinct underlying and retained lead columns, index, source directory,
     /// and per-column continuation state, checkpoints, and anchors).
     #[doc(hidden)]
-    pub fn retained_bytes(&self) -> u128 {
-        self.checked_retained_bytes(&mut MemoryBudget::host_default()).unwrap_or(u128::MAX)
+    pub fn retained_bytes_in(&self, budget: &mut MemoryBudget) -> Result<u128> {
+        let data = self.storage_bytes_in(budget)?;
+        Ok(Self::retained_from_storage(data, self.lead.as_ref(), &self.source, &self.computed))
     }
 
-    pub(crate) fn materialized_lead_bytes(&self) -> u128 {
-        self.retained_bytes().saturating_add(lead::lead_frame_metadata_bytes(self.width()))
+    fn storage_bytes_in(&self, budget: &mut MemoryBudget) -> Result<u128> {
+        let columns = self.frame.columns().iter().chain(self.lead.iter().flat_map(lead::Lead::columns));
+        DataFrame::allocated_storage_bytes_in_budget(columns, Some(self.frame.index()), budget)
     }
 
-    fn checked_retained_bytes(&self, budget: &mut MemoryBudget) -> Result<u128> {
-        Self::retained_components(
-            self.frame.columns(), self.frame.index(), self.lead.as_ref(),
-            &self.source, &self.computed, budget,
-        )
+    pub(crate) fn materialized_lead_bytes(&self, budget: &mut MemoryBudget) -> Result<u128> {
+        Ok(self.retained_bytes_in(budget)?.saturating_add(lead::lead_frame_metadata_bytes(self.width())))
     }
 
     fn retained_components<'a>(
@@ -208,11 +210,20 @@ impl LiveFrame {
     ) -> Result<u128> {
         let columns = columns.into_iter().chain(lead.into_iter().flat_map(lead::Lead::columns));
         let data = DataFrame::allocated_storage_bytes_in_budget(columns, Some(index), budget)?;
-        Ok(computed.values().fold(
+        Ok(Self::retained_from_storage(data, lead, source, computed))
+    }
+
+    fn retained_from_storage(
+        data: u128,
+        lead: Option<&lead::Lead>,
+        source: &generation::SourceDirectory,
+        computed: &SeededHashMap<Arc<str>, ComputedMeta>,
+    ) -> u128 {
+        computed.values().fold(
             data.saturating_add(source.allocated_bytes())
                 .saturating_add(lead.map_or(0, lead::Lead::metadata_bytes)),
             |bytes, meta| bytes.saturating_add(meta.retained_bytes()),
-        ))
+        )
     }
 
     /// Bytes currently reserved by this live frame's RAII reservation handle
@@ -242,7 +253,7 @@ impl LiveFrame {
         publish: impl FnOnce(&mut Self, P) -> T,
     ) -> Result<T> {
         let owned = self.budget_owned_state_bytes(budget);
-        let resident = self.checked_retained_bytes(budget)?.saturating_sub(owned);
+        let resident = self.retained_bytes_in(budget)?.saturating_sub(owned);
         let stage = self.reservation.stage_growth(
             budget, count, peak_bytes.saturating_sub(owned), role,
         )?;
@@ -271,9 +282,9 @@ impl LiveFrame {
             }
             self.reservation = incoming;
         }
-        let owed = self.checked_retained_bytes(budget)?.saturating_sub(self.budget_owned_state_bytes(budget));
+        let owed = self.retained_bytes_in(budget)?.saturating_sub(self.budget_owned_state_bytes(budget));
         let bytes = if self.reservation.is_tracked_by(budget) {
-            owed.max(self.reservation.bytes())
+            owed.max(self.reservation.covered_bytes(budget))
         } else {
             owed
         };
@@ -281,7 +292,7 @@ impl LiveFrame {
     }
 
     pub(super) fn sync_reservation(&mut self, budget: &mut MemoryBudget) -> Result<()> {
-        let owed = self.checked_retained_bytes(budget)?.saturating_sub(self.budget_owned_state_bytes(budget));
+        let owed = self.retained_bytes_in(budget)?.saturating_sub(self.budget_owned_state_bytes(budget));
         self.reservation.try_resize(budget, self.height(), owed, "live frame")
     }
 
@@ -605,23 +616,20 @@ impl LiveFrame {
                             },
                         };
                         if let Some(point) = promoted {
-                            record.checkpoint_lead_rows = point.lead_rows_required(&meta.directive)?;
-                            record.checkpoint = Some(point);
+                            let lead_rows = point.lead_rows_required(&meta.directive)?;
+                            record.land_active_checkpoint(Ok(point), lead_rows);
                             record.pending = None;
-                            record.lost = None;
                         }
                     }
                     CompactionCheckpoint::Set(Ok(cp)) => {
-                        record.checkpoint_lead_rows = cp.lead_rows_required(&meta.directive)?;
-                        record.checkpoint = Some(CheckpointRef::admit_staged(cp, budget)?);
+                        let lead_rows = cp.lead_rows_required(&meta.directive)?;
+                        let point = CheckpointRef::admit_staged(cp, budget)?;
+                        record.land_active_checkpoint(Ok(point), lead_rows);
                         record.pending = None;
-                        record.lost = None;
                     }
                     CompactionCheckpoint::Set(Err(why)) => {
-                        record.checkpoint = None;
-                        record.checkpoint_lead_rows = 0;
+                        record.land_active_checkpoint(Err(why), 0);
                         record.pending = None;
-                        record.lost = why;
                     }
                 }
             } else if start > 0
@@ -669,10 +677,8 @@ impl LiveFrame {
                         }
                         Ok(None) => {}
                         Err(error) if crate::frame_runtime::error_allows_retained_restart(&error) => {
-                            record.checkpoint = None;
-                            record.checkpoint_lead_rows = 0;
+                            record.land_active_checkpoint(Err(Some(error)), 0);
                             record.pending = None;
-                            record.lost = Some(error);
                         }
                         Err(error) => return Err(error),
                     }

@@ -17,7 +17,7 @@ use crate::spec::History;
 use crate::types::{Ast, Bound, BoundNode, Command, Node};
 
 use super::history::{all_columns, slice_column, source_binding};
-use super::window_context::{CommandParticipation, copy_input_name, kernel_uses_observations, uses_observations};
+use super::window_context::{CommandParticipation, copy_input_name, kernel_uses_observations, squeeze_observation_period, uses_observations};
 
 #[cfg(test)]
 mod tests;
@@ -32,7 +32,7 @@ enum StageKind {
 fn stage_kind(cmd: &Command<Bound>, options: IndicatorOptions) -> Option<StageKind> {
     let spec = &cmd.args.spec;
     let args = &cmd.args.values;
-    if spec.bounded_window(&cmd.name, args)
+    if spec.bounded_window(args)
         || (spec.history(args) == History::Window
             && (!uses_observations(cmd, options)
                 || crate::exec::special::window_request(&cmd.name, args, options).is_some()))
@@ -140,11 +140,36 @@ fn invalid_history() -> VolasError {
     VolasError::Value("invalid checkpoint window history".into())
 }
 
+fn window_row_limit(cmd: &Command<Bound>, options: IndicatorOptions, closes: usize) -> usize {
+    squeeze_observation_period(cmd, options).map_or(closes, |period| {
+        volas_compute::resume::SqueezeObservations::frontier_limit(period, closes)
+    })
+}
+
+pub(super) fn leaf_row_limit(node: &Ast, options: IndicatorOptions) -> usize {
+    let closes = crate::lookback::lookback(node).max(1);
+    let mut limit = closes;
+    visit_windows(node.node(), options, &mut |_, cmd, kind| {
+        if kind == StageKind::Window {
+            limit = window_row_limit(&cmd, options, closes);
+        }
+        false
+    });
+    limit
+}
+
 fn select(
     frame: Frame<'_>, cmd: &Command<Bound>, inputs: &[&Column], end: usize, count: usize,
 ) -> Result<Vec<usize>> {
     let count = count.min(end);
-    let mut rows = frame.alloc(count, "checkpoint stage coordinates", 0)?;
+    let limit = window_row_limit(cmd, frame.options(), count).min(end);
+    let mut rows = frame.alloc(limit, "checkpoint stage coordinates", 0)?;
+    if let (Some(period), &[high, low, close]) = (squeeze_observation_period(cmd, frame.options()), inputs) {
+        let observations = volas_compute::resume::SqueezeObservations::new([high, low, close], period);
+        observations.frontier(0..end, count, |row| rows.push(row));
+        rows.reverse();
+        return Ok(rows);
+    }
     let kernel = super::recurrence::kernel(&super::bound(cmd))?;
     if !kernel_uses_observations(kernel.as_ref(), cmd, frame.options()) {
         rows.extend(end - count..end);
@@ -210,7 +235,7 @@ fn stage_inputs(
             active.with_resident(absolute_rows.capacity() as u128 * size_of::<usize>() as u128),
             input, &positions,
         )?;
-        let stage = StageHistory { positions: absolute_rows, input };
+        let stage = StageHistory::Input { positions: absolute_rows, column: input };
         resident += stage.allocated_bytes();
         stages.push(stage);
     }
@@ -225,7 +250,7 @@ fn typed_history(frame: Frame<'_>, words: Vec<f64>) -> Result<StageHistory> {
         validity: volas_core::ValiditySpec::None,
     };
     frame.storage().check(words.len(), layout.bytes() + layout.vec_column_owner_bytes().expect("typed words"))?;
-    Ok(StageHistory { positions: Vec::new(), input: Column::f64(words) })
+    Ok(StageHistory::State(Column::f64(words)))
 }
 
 fn record_width(kind: StageKind, first: bool, cmd: &Command<Bound>) -> usize {
@@ -320,13 +345,14 @@ fn seal_leaf(
     let resident = resident + raw.capacity() as u128 * size_of::<(String, Column)>() as u128;
     let mut budget = frame.with_resident(resident).sub_budget(selected.len())?;
     let packed = !stages.is_empty()
-        || !contiguous(&selected, binding.covered.end);
+        || !contiguous(&selected, binding.covered.end)
+        || !super::history::raw_checkpoint_extent_is_valid(node, frame.options(), selected.len(), false);
     if !super::history::raw_checkpoint_extent_is_valid(node, frame.options(), selected.len(), packed) {
         return Err(invalid_history());
     }
     if packed {
         let mut generations = Vec::<ObservationGeneration>::new();
-        for (slot, row) in Checkpoint::observation_coordinates(&selected, &stages).enumerate() {
+        for (slot, row) in Checkpoint::observation_coordinates(&selected, stages.iter().map(StageHistory::positions)).enumerate() {
             let token = match frame.proof() {
                 Some(proof) => proof.source_generation_at(row).ok_or_else(invalid_history)?,
                 None => binding.source,
@@ -447,7 +473,8 @@ pub(super) fn replay(
         let ops = Operands::new(input_frame, &series);
         if *kind != StageKind::Window {
             let codec = typed_codec(cmd, frame.options()).ok_or_else(invalid_history)?;
-            let words = saved[0].input.as_f64().ok_or_else(invalid_history)?;
+            let StageHistory::State(words) = &saved[0] else { return Err(invalid_history()); };
+            let words = words.as_f64().ok_or_else(invalid_history)?;
             let mut bound = super::bound(cmd);
             bound.series = &series;
             let mark = seal_end.map(|end| end - held);
@@ -470,24 +497,25 @@ pub(super) fn replay(
             done.push(*stage);
             continue;
         }
-        let prefix = saved[0].positions.len();
+        let prefix = saved[0].positions().len();
         let (inputs, operand_bytes) = inputs_in(&ops, cmd)?;
         let active = active.with_resident(operand_bytes);
         let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
         let mut cols = active.alloc(saved.len(), "checkpoint input columns", 0)?;
-        let schema_bytes = saved.len() as u128 * (size_of::<String>() + 2) as u128
-            + slots.end as u128 * size_of::<BoundNode>() as u128
+        let arity = cmd.args.spec.series.len();
+        let schema_bytes = saved.len() as u128 * (size_of::<String>() + 1) as u128
+            + arity as u128 * (size_of::<BoundNode>() + 1) as u128
             + cols.capacity() as u128 * size_of::<Column>() as u128
             + volas_core::materialization::hashmap_table_bytes::<String, usize>(saved.len());
         active.storage().check(prefix + data.height(), schema_bytes)?;
         let mut input_bytes = schema_bytes;
         for (history, new) in saved.iter().zip(inputs.iter().flatten()) {
-            let col = history.input.clone().join_lossless_in(new, &active.with_resident(input_bytes).storage(), 0)?;
+            let col = history.input().clone().join_lossless_in(new, &active.with_resident(input_bytes).storage(), 0)?;
             input_bytes += col.allocated_bytes();
             cols.push(col);
         }
         let active = active.with_resident(input_bytes);
-        let absolute = |row: usize| saved[0].positions.get(row).copied().unwrap_or_else(|| next + (row - prefix));
+        let absolute = |row: usize| saved[0].positions().get(row).copied().unwrap_or_else(|| next + (row - prefix));
         let mut added = 0;
         if let Some(end) = seal_end {
             let mut refs = [&cols[0]; crate::operands::SLOTS];
@@ -501,9 +529,13 @@ pub(super) fn replay(
             cols,
             prefix + data.height(),
         )?;
-        let source: Vec<_> = (0..slots.end).map(|slot| {
-            Node::Data(names[slot.saturating_sub(slots.start)].into())
-        }).collect();
+        // Dispatch still takes the full declaration. Unread slots borrow an
+        // existing input of the correct length and numeric type.
+        let mut source = volas_core::reserve_rows(arity, "checkpoint dispatch operands")?;
+        for slot in 0..arity {
+            let column = if slots.contains(&slot) { slot - slots.start } else { 0 };
+            source.push(Node::Data(names[column].into()));
+        }
         let stage_frame = Frame::new(&joined, active.storage_ref())
             .inherit_storage(active).with_resident(added).with_origin(next - prefix);
         let result = crate::exec::execute_inputs(&Operands::new(stage_frame, &source), &super::bound(cmd))?;
@@ -539,13 +571,14 @@ pub(super) fn validate(node: &Ast, options: IndicatorOptions, point: &Checkpoint
         if kind != StageKind::Window {
             let Some((saved, rest)) = stages.split_first() else { return false; };
             stages = rest;
-            if !saved.positions.is_empty() || saved.input.null_count() != 0 {
+            let StageHistory::State(column) = saved else { return false; };
+            if column.null_count() != 0 {
                 return false;
             }
             if first && point.observation_positions() != Some(&[end - 1][..]) {
                 return false;
             }
-            let Some(words) = saved.input.as_f64() else { return false; };
+            let Some(words) = column.as_f64() else { return false; };
             if kind == StageKind::Covered {
                 return covered_stage(node, &cmd, options).is_some_and(|layout| {
                     layout.accepts(point.binding().covered.clone(), words.len(), |i| words[i])
@@ -570,16 +603,18 @@ pub(super) fn validate(node: &Ast, options: IndicatorOptions, point: &Checkpoint
         }
         let (inputs, rest) = stages.split_at(width);
         stages = rest;
-        let rows = &inputs[0].positions;
-        let limit = cmd.args.spec.lookback_of(&cmd.args.values).min(point.binding().covered.len());
+        let rows = inputs[0].positions();
+        let limit = window_row_limit(&cmd, options, cmd.args.spec.lookback_of(&cmd.args.values))
+            .min(point.binding().covered.len());
         let valid_positions = if observes {
             rows.len() <= limit
         } else {
             rows.len() == limit && contiguous(rows, end)
         };
         valid_positions && inputs.iter().all(|stage| {
-            stage.positions.as_slice() == rows.as_slice() && stage.input.len() == rows.len()
-                && crate::operands::require_numeric(&stage.input).is_ok()
+            matches!(stage, StageHistory::Input { positions, column }
+                if positions.as_slice() == rows && column.len() == rows.len()
+                    && crate::operands::require_numeric(column).is_ok())
         })
     }) && stages.is_empty()
 }
@@ -645,7 +680,7 @@ pub fn checkpoint_stage_lookbacks<E>(
             let count = record_width(kind, std::mem::take(&mut first), &cmd);
             result = match kind {
                 StageKind::Window => {
-                    let limit = cmd.args.spec.lookback_of(&cmd.args.values).min(covered);
+                    let limit = window_row_limit(&cmd, options, cmd.args.spec.lookback_of(&cmd.args.values)).min(covered);
                     (0..count).try_for_each(|_| entry(CheckpointStageLayout::Window(limit)))
                 }
                 StageKind::Typed => {

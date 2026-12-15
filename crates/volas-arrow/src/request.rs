@@ -179,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_dtype_rejects_misaligned_and_null_pointers() {
+    fn column_schema_rejects_misaligned_and_null_pointers() {
         let schema = FFI_ArrowSchema::try_from(&DataType::Float64).unwrap();
         let mut block = vec![0u64; std::mem::size_of::<FFI_ArrowSchema>() / 8 + 2];
         let misaligned = (block.as_mut_ptr() as *mut u8)
@@ -196,15 +196,15 @@ mod tests {
             );
         }
         // SAFETY: `misaligned` points to a bitwise copy of a live schema at a 1-byte offset;
-        // `schema_dtype` must reject it before dereferencing.
-        let err = unsafe { crate::schema_dtype(misaligned) }.unwrap_err();
+        // `ColumnSchema::from_c_schema` must reject it before dereferencing.
+        let err = unsafe { crate::ColumnSchema::from_c_schema(misaligned) }.unwrap_err();
         assert!(err.to_string().contains("not aligned"), "{err}");
 
         // SAFETY: a null schema pointer is rejected before any read.
-        let err = unsafe { crate::schema_dtype(std::ptr::null()) }.unwrap_err();
+        let err = unsafe { crate::ColumnSchema::from_c_schema(std::ptr::null()) }.unwrap_err();
         assert!(err.to_string().contains("released"), "{err}");
 
         // SAFETY: `&schema` is an aligned live schema owned by this test.
-        assert_eq!(unsafe { crate::schema_dtype(&schema) }.unwrap(), DType::F64);
+        assert_eq!(unsafe { crate::ColumnSchema::from_c_schema(&schema) }.unwrap().dtype(), DType::F64);
     }
 }

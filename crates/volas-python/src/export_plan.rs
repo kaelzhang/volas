@@ -86,6 +86,12 @@ enum Step {
     Release(usize),
 }
 
+#[cfg(test)]
+pub(crate) fn one_buffer_plan_metadata() -> (usize, usize) {
+    // The first Vec::push reserves four Steps and admission collects one Buffer.
+    (2, 4 * size_of::<Step>() + size_of::<Buffer>())
+}
+
 /// The buffers an export builds, in order, and the most it holds at once.
 pub(crate) struct ExportPlan {
     steps: Vec<Step>,
@@ -163,14 +169,14 @@ impl ExportPlan {
     /// Admit the same plan against the caller's export budget.
     pub(crate) fn admit_in(self, role: &'static str, budget: &volas_core::MemoryBudget) -> PyResult<Build> {
         budget.check_transient(self.cells, self.peak(), role).map_err(crate::pyerr)?;
-        let listed: Vec<Buffer> = self
-            .steps
-            .into_iter()
-            .filter_map(|step| match step {
-                Step::Build(buffer, _) => Some(buffer),
-                Step::Release(_) => None,
-            })
-            .collect();
+        let count = self.steps.iter().filter(|step| matches!(step, Step::Build(..))).count();
+        let mut listed = Vec::new();
+        volas_core::reserve_row_storage(count, "export plan entries", |n| listed.try_reserve_exact(n))
+            .map_err(crate::pyerr)?;
+        listed.extend(self.steps.into_iter().filter_map(|step| match step {
+            Step::Build(buffer, _) => Some(buffer),
+            Step::Release(_) => None,
+        }));
         Ok(Build { listed, next: 0 })
     }
 }

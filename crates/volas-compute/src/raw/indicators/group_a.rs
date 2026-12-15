@@ -93,7 +93,7 @@ fn cmf_recovery_horizon(bar: [f64; 4], n: usize, previous: usize) -> usize {
 #[inline(never)]
 fn cmf_wide(
     [high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: f64,
-    wide: &mut Option<(crate::admission::QuotientRecovery<false>, SlidingWideSum)>,
+    wide: &mut Option<(volas_numeric::window::SlidingQuotientSum<false>, SlidingWideSum)>,
     workspace: &volas_core::materialization::AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<f64> {
     cmf_wide_at(|row| [high[row], low[row], close[row], volume[row]], n, i, value, wide, workspace, live)
@@ -102,10 +102,11 @@ fn cmf_wide(
 #[allow(clippy::too_many_arguments)]
 fn cmf_wide_at(
     bar: impl Fn(usize) -> [f64; 4], n: usize, i: usize, value: f64,
-    wide: &mut Option<(crate::admission::QuotientRecovery<false>, SlidingWideSum)>,
+    wide: &mut Option<(volas_numeric::window::SlidingQuotientSum<false>, SlidingWideSum)>,
     workspace: &volas_core::materialization::AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<f64> {
-    use crate::admission::{admit_wide_rings, QuotientRecovery};
+    use crate::admission::admit_wide_rings;
+    use volas_numeric::window::SlidingQuotientSum;
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::Wide;
 
@@ -113,14 +114,14 @@ fn cmf_wide_at(
     if let Some((flow, total_volume)) = wide.as_mut() {
         let resident = live.saturating_add(total_volume.storage_bytes() as u128);
         let limit = workspace.remaining_for(n, resident)?;
-        flow.budget.set_limit(limit).map_err(failure)?;
+        flow.budget().set_limit(limit).map_err(failure)?;
     } else {
         let ([ring], bytes) = admit_wide_rings::<1>(n, workspace, live, "money flow recovery")?;
         let spill = crate::admission::admit_wide_spill(n, workspace, live.saturating_add(bytes))?;
-        *wide = Some((QuotientRecovery::new(n, spill), ring));
+        *wide = Some((SlidingQuotientSum::new(n, spill), ring));
     }
     let (flow, total_volume) = wide.as_mut().expect("admitted recovery workspaces");
-    flow.sum.try_step_in(i, &flow.budget, |j| {
+    flow.try_step_in(i, |j, budget| {
         let [h, l, c, v] = bar(j);
         if missing::any_of(&[h, l, c, v]) {
             return Ok(None);
@@ -129,7 +130,7 @@ fn cmf_wide_at(
         if h > l && v != 0.0 {
             if [h, l, c, v].iter().any(|value| !value.is_finite()) { return Ok(None); }
             let location = super::volume::exact_flow_location(h, l, c);
-            super::volume::add_money_flow_quotient_in(&mut term, location, h, l, v, &flow.budget)?;
+            super::volume::add_money_flow_quotient_in(&mut term, location, h, l, v, budget)?;
         }
         Ok(Some(term))
     }).map_err(failure)?;
@@ -137,7 +138,7 @@ fn cmf_wide_at(
         .map_err(|err| crate::admission::wide_window_error(workspace, "money flow recovery", err))?;
     if !total_volume.total().is_finite() { return Ok(value); }
     let divisor = total_volume.finite_expansion().expect("compact input domain");
-    Ok(flow.sum.try_divided_by_in(divisor, &flow.budget).map_err(failure)?.unwrap_or(value))
+    Ok(flow.try_divided_by_in(divisor).map_err(failure)?.unwrap_or(value))
 }
 
 /// Batch computation admitted under `workspace`.
@@ -230,12 +231,10 @@ pub use emv::*;
 
 mod crsi;
 mod efi;
-mod mass_index;
 mod trends;
 mod tsi;
 pub(crate) use crsi::*;
 pub(crate) use efi::*;
-pub use mass_index::*;
 pub(crate) use trends::{index_advance, pvt_add};
 pub(crate) use tsi::*;
 
@@ -346,11 +345,7 @@ pub(crate) fn kst_step_at<const COMPLETE: bool>(
     let mut legs = [0.0; 4];
     for (k, (roc, sma)) in KST_LEGS.into_iter().enumerate() {
         let range = k * S..(k + 1) * S;
-        let term = |j: usize| {
-            j.checked_sub(roc).map_or(f64::NAN, |prior| {
-            kst_roc::<COMPLETE>(close(j), close(prior))
-        })
-        };
+        let term = |j| kst_term::<COMPLETE>(&close, roc, j);
         let budget = get_spill()?;
         let Some(leg) = kernels::sma_step(sma, row, term, &state[range.clone()], &mut staged[range], budget)
             .map_err(|_| crate::admission::spill_error(workspace, "KST recovery"))?
@@ -372,6 +367,49 @@ pub(crate) fn kst_step_at<const COMPLETE: bool>(
 }
 
 pub const CMF_STATE_WORDS: usize = 2 * super::SUM_STATE + 1;
+
+pub(crate) fn cmf_checkpoint_matches(
+    period: usize, seen: usize, bar: impl Fn(usize) -> [f64; 4], state: &[f64],
+) -> bool {
+    use crate::guard::Order::AddReadDrop;
+    use crate::resume::ring::rolling::{matches_fallible_slide, matches_slide};
+    const S: usize = super::SUM_STATE;
+    if !cmf_state_admits(period, state) { return false; }
+    let first = seen.saturating_sub(period);
+    let mut horizon = if seen >= period {
+        cmf_recovery_horizon(bar(first), period, 0).saturating_sub(period - 1)
+    } else {
+        0
+    };
+    // The flow certificate already derives whether each held bar needed
+    // recovery. Use that same classification to verify the carried horizon.
+    matches_slide(&state[S..2 * S], AddReadDrop, period, seen, |row| [bar(row)[3]])
+        && matches_fallible_slide(&state[..S], AddReadDrop, period, seen, |row| {
+            use volas_numeric::{quotient::QuotientSum, wide::{Wide, WideSum}};
+            let [h, l, c, v] = bar(row);
+            let (plain, wide) = super::volume::money_flow_checked(h, l, c, v);
+            if !wide { return Some([plain]); }
+            horizon = period - (seen - row - 1);
+            let location = super::volume::exact_flow_location(h, l, c);
+            if v == 0.0 { return Some([if location.is_negative() { -v } else { v }]); }
+            let mut range = WideSum::of(h);
+            range.add_f64(-l);
+            QuotientSum::try_project_weighted_ratio(&location, &range, Wide::of(v), &crate::admission::INLINE_SPILL).ok().map(|term| [term])
+        })
+        && state[2 * S] == horizon as f64
+}
+
+pub(crate) fn kst_checkpoint_matches(seen: usize, close: impl Fn(usize) -> f64, state: &[f64]) -> bool {
+    kst_state_admits(state) && state.chunks_exact(kernels::SMA_STATE).zip(KST_LEGS).all(|(words, (lag, period))| {
+        crate::resume::ring::rolling::matches_slide(words, crate::guard::Order::AddDrop, period, seen, |row| {
+            [kst_term::<false>(&close, lag, row)]
+        })
+    })
+}
+
+fn kst_term<const COMPLETE: bool>(close: &impl Fn(usize) -> f64, lag: usize, row: usize) -> f64 {
+    row.checked_sub(lag).map_or(f64::NAN, |prior| kst_roc::<COMPLETE>(close(row), close(prior)))
+}
 
 pub fn cmf_state_admits(n: usize, state: &[f64]) -> bool {
     state.len() == CMF_STATE_WORDS

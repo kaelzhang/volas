@@ -8,7 +8,8 @@ use crate::{guard::Slide, missing};
 use volas_numeric::ieee::ratio_operands_need_tail_recovery;
 use volas_numeric::wide::Wide;
 use volas_numeric::window::SlidingWideSum;
-use crate::admission::{QuotientRecovery, admit_wide_rings};
+use crate::admission::admit_wide_rings;
+use volas_numeric::window::SlidingQuotientSum;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_numeric::scale::Total;
 use crate::raw::kernels;
@@ -17,7 +18,7 @@ mod resume;
 mod rvi;
 mod levels;
 mod swing;
-mod squeeze;
+pub(crate) mod squeeze;
 mod channels;
 pub use levels::*;
 pub(crate) use swing::*;
@@ -420,36 +421,36 @@ pub fn coppock_pass_with(close: &[f64], w: usize, roc_long: usize, roc_short: us
 #[inline(never)]
 fn coppock_recover(
     close: &[f64], w: usize, lags: [usize; 2], row: usize,
-    recovery: &mut Option<QuotientRecovery<true>>, workspace: &AdmittedWorkspace, live: u128,
+    recovery: &mut Option<SlidingQuotientSum<true>>, workspace: &AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<f64> {
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::WideSum;
 
     let memory = |_| crate::admission::spill_error(workspace, "weighted change recovery");
     if let Some(active) = recovery.as_mut() {
-        active.budget.set_limit(workspace.remaining_for(w, live)?).map_err(memory)?;
+        active.budget().set_limit(workspace.remaining_for(w, live)?).map_err(memory)?;
     } else {
         let spill = crate::admission::admit_wide_spill(w, workspace, live)?;
-        *recovery = Some(QuotientRecovery::new(w, spill));
+        *recovery = Some(SlidingQuotientSum::new(w, spill));
     }
     let recovery = recovery.as_mut().expect("admitted weighted change recovery");
-    recovery.sum.try_step_in(row, &recovery.budget, |bar| {
+    recovery.try_step_in(row, |bar, budget| {
         let mut terms = QuotientSum::default();
         let one = Wide::of(1.0);
         for lag in lags {
             let (current, prior) = (close[bar], close[bar - lag]);
             let value = missing::term(&[current, prior], super::momentum::unguarded_roc_value(current, prior));
             if value.is_infinite() && current.is_finite() && prior.is_finite() && prior != 0.0 {
-                terms.try_add_weighted_ratio_in(Wide::of(current), Wide::of(prior), Wide::of(100.0), &recovery.budget)?;
-                terms.try_add_weighted_ratio_in(Wide::of(-100.0), one, one, &recovery.budget)?;
+                terms.try_add_weighted_ratio_in(Wide::of(current), Wide::of(prior), Wide::of(100.0), budget)?;
+                terms.try_add_weighted_ratio_in(Wide::of(-100.0), one, one, budget)?;
             } else {
-                terms.try_add_weighted_ratio_in(Wide::of(value), one, one, &recovery.budget)?;
+                terms.try_add_weighted_ratio_in(Wide::of(value), one, one, budget)?;
             }
         }
         Ok(Some(terms))
     }).map_err(memory)?;
     let w = w as f64;
-    Ok(recovery.sum.try_divided_by_in(WideSum::of(w * (w + 1.0) * 0.5), &recovery.budget)
+    Ok(recovery.try_divided_by_in(WideSum::of(w * (w + 1.0) * 0.5))
         .map_err(memory)?.unwrap_or(f64::NAN))
 }
 

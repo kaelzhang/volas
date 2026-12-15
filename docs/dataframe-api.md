@@ -91,8 +91,10 @@ Which gets the 2-period simple moving average on column `"close"`.
   **tf-aware** (cumulating) DataFrame at this bar interval: the given rows are bars
   at that frame, each labelled with its **period start**, and the last one is the
   **forming** bar — a later `append` of a finer bar in its period folds into it
-  (the last row must not already contain that bar). Requires a `DatetimeIndex` whose
-  labels are distinct period starts. Use `df.cumulate(tf)` to resample finer rows.
+  (the last row must not already contain that bar). The constructor displays the
+  preaggregated rows as supplied. Appending a fresh or re-sent bar applies the
+  configured `skipna`, `min_count`, and `nan_policy`. Requires a `DatetimeIndex`
+  whose labels are distinct period starts. Use `df.cumulate(tf)` to resample finer rows.
   See [Live cumulation](#live-cumulation--a-tf-aware-dataframe).
 - **cumulators** `Optional[dict[str, str]] = None` Per-column aggregator overrides
   used when folding (e.g. `{'amount': 'sum'}`). Overrides name data columns and

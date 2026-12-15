@@ -60,12 +60,6 @@ pub fn hashmap_table_bytes<K, V>(count: usize) -> u128 {
     plan::hashtable_bytes(count, std::mem::size_of::<(K, V)>())
 }
 
-/// Admit a `HashSet<K>` of up to `count` entries against host physical memory.
-#[inline]
-pub fn admit_hashset<K>(count: usize, storage: &str) -> Result<()> {
-    admit_bytes(count, hashset_table_bytes::<K>(count), storage)
-}
-
 /// Progressively admit against `budget` (including `existing_transient` bytes
 /// held in sibling containers) and fallibly reserve the next chunk of slots in
 /// `set` toward `total` entries.
@@ -92,17 +86,6 @@ pub fn grow_hashset_with_base<K: Eq + std::hash::Hash>(
     check_hash_growth(budget, base_bytes, capacity, target, storage, hashset_table_bytes::<K>)?;
     let additional = target.saturating_sub(set.len());
     reserve_row_storage(target, storage, |_| set.try_reserve(additional))
-}
-
-/// Progressively admit against host physical memory and fallibly reserve the
-/// next chunk of slots in `set` toward `total` entries.
-#[inline]
-pub fn grow_hashset<K: Eq + std::hash::Hash>(
-    set: &mut crate::SeededHashSet<K>,
-    total: usize,
-    storage: &'static str,
-) -> Result<()> {
-    grow_hashset_in_budget(&MemoryBudget::host_default(), set, total, storage)
 }
 
 /// Progressively admit against `budget` (accounting for `base_bytes` already
@@ -296,22 +279,22 @@ mod tests {
         assert_eq!(hashset_table_bytes::<&str>(4096), 8192 * 17 + 16);
         assert_eq!(hashmap_table_bytes::<i64, usize>(0), 0);
         assert_eq!(hashmap_table_bytes::<i64, usize>(4096), 8192 * 17 + 16);
-        assert!(admit_hashset::<&i64>(4096, "index label uniqueness table").is_ok());
+        assert!(MemoryBudget::host_default().check_transient(4096, hashset_table_bytes::<&i64>(4096), "index label uniqueness table").is_ok());
         let host = host_memory();
         let over = usize::try_from(host / 9).unwrap_or(usize::MAX).saturating_add(1);
         assert!(matches!(
-            admit_hashset::<&i64>(over, "index label uniqueness table"),
+            MemoryBudget::host_default().check_transient(over, hashset_table_bytes::<&i64>(over), "index label uniqueness table"),
             Err(VolasError::Memory(m)) if m.contains("physical memory")
         ));
 
         let mut seen = crate::SeededHashSet::<usize>::default();
-        grow_hashset(&mut seen, 10_000, "index label uniqueness table").unwrap();
+        grow_hashset_in_budget(&MemoryBudget::host_default(), &mut seen, 10_000, "index label uniqueness table").unwrap();
         let first_cap = seen.capacity();
         assert!((INITIAL_HASH_CAP..10_000).contains(&first_cap));
         for i in 0..first_cap {
             assert!(seen.insert(i));
         }
-        grow_hashset(&mut seen, 10_000, "index label uniqueness table").unwrap();
+        grow_hashset_in_budget(&MemoryBudget::host_default(), &mut seen, 10_000, "index label uniqueness table").unwrap();
         assert!(seen.capacity() >= 10_000);
 
         let mut map = crate::SeededHashMap::<usize, usize>::default();

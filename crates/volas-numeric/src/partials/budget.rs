@@ -101,6 +101,11 @@ impl SpillBudget {
         self.with_usage(|usage| usage.peak)
     }
 
+    #[doc(hidden)]
+    pub fn reset_peak(&self) {
+        self.with_usage(|usage| usage.peak = usage.live);
+    }
+
     pub(crate) fn hold(&self, bytes: u128) -> Result<Charge<'_>, SpillExhausted> {
         self.charge(bytes)?;
         Ok(Charge { budget: self, bytes })

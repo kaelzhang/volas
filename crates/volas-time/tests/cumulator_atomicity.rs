@@ -7,6 +7,7 @@ use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, MemoryBudget, 
 use volas_time::{Agg, AggSpec, Cumulator, TimeFrame};
 
 thread_local! {
+    static FAIL_CENSUS: Cell<bool> = const { Cell::new(false) };
     static FAIL_LARGE: Cell<usize> = const { Cell::new(0) };
     static FAIL_SIZE: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -14,6 +15,9 @@ thread_local! {
 struct FailReservation;
 
 fn should_fail(size: usize) -> bool {
+    if FAIL_CENSUS.try_with(|armed| armed.replace(false)).unwrap_or(false) {
+        return true;
+    }
     if size < 65536 || FAIL_SIZE.try_with(Cell::get).ok().flatten().is_some_and(|expected| size != expected) {
         return false;
     }
@@ -107,6 +111,7 @@ fn open_period_index_reservation_failure_does_not_mutate_aggregate_or_double_cou
     )
     .unwrap();
 
+    let committed = budget.committed();
     // Open-period volume column growth succeeds first; open-period datetime index growth fails second.
     FAIL_LARGE.with(|n| n.set(2));
     let error = cum.append(&next, &mut budget).unwrap_err();
@@ -118,6 +123,7 @@ fn open_period_index_reservation_failure_does_not_mutate_aggregate_or_double_cou
     );
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 8192);
     assert_eq!(cum.forming_bar().unwrap().last_ts().unwrap(), last_ts_before);
+    assert_eq!(budget.committed(), committed);
     assert_eq!(
         cum.last(&mut budget).unwrap().unwrap().column("volume").unwrap().get_f64(0),
         8192.0,
@@ -238,4 +244,30 @@ fn count_uses_validity_for_empty_selections_and_omitted_rows() {
     cum.append(&input(&[3], None), &mut budget).unwrap();
     assert!(!cum.forming_bar().unwrap().bars().unwrap().column("samples").unwrap().is_valid(3));
     assert_eq!(cum.last(&mut budget).unwrap().unwrap().column("samples").unwrap().as_i64().unwrap(), [2]);
+}
+
+#[test]
+fn a_wide_resident_census_reports_allocator_refusal_without_releasing_credit() {
+    const WIDTH: usize = 40;
+    let seed = DataFrame::new(
+        (0..WIDTH).map(|column| format!("price_{column}")).collect(),
+        (0..WIDTH).map(|column| Column::i64(vec![column as i64])).collect(),
+        Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap()),
+    ).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let holder = volas_time::FormingBar::from_bars(
+        seed.clone(), TimeFrame::Sec1, AggSpec::new(Agg::Last, []), &mut budget,
+    ).unwrap();
+    let committed = budget.committed();
+    FAIL_CENSUS.with(|armed| armed.set(true));
+    let result = holder.retained_bytes_in_budget(&mut budget);
+    let hit_allocator = FAIL_CENSUS.with(|armed| !armed.replace(false));
+    assert!(hit_allocator, "the wide identity census must allocate");
+    assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains("frame storage identities")));
+    assert!(holder.bars().unwrap().equals(&seed));
+    assert_eq!(holder.last_ts(), Some(0));
+    assert_eq!(holder.reservation_bytes(), committed);
+    assert_eq!(budget.committed(), committed);
+    assert_eq!(holder.retained_bytes_in_budget(&mut budget).unwrap(), committed);
+    assert_eq!(budget.committed(), committed);
 }

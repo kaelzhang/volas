@@ -1,6 +1,9 @@
 //! Retained inputs and the mathematical checkpoints of the rolling volume and ROC kernels.
 
-use super::{Math, Sample, WindowKind, WindowSpec, Words, read_position};
+use volas_numeric::state_words::decode_unsigned;
+use super::{Math, Numerator, Sample, WindowKind, WindowSpec, Words};
+use crate::guard::{Order, Slide};
+use volas_numeric::exact::Csum;
 use crate::raw::indicators as raw;
 use crate::raw::kernels::clock;
 use crate::resume::activity::{Deferred, RowInput, read_deferred};
@@ -135,38 +138,75 @@ impl Rolling {
         }
     }
 
-    pub(super) fn inspect(self, words: Words<'_>, math: Math) -> bool {
+    pub(super) fn inspect(self, words: Words<'_>, math: Math, cursor: IndicatorCursor, clock: Clock, get: impl Fn(usize) -> Sample) -> bool {
         let mut buffer = [0.0; Self::MAX_WORDS];
         let state = &mut buffer[..words.len];
         words.copy(state);
         if math.seen == 0 { return super::super::zero(state); }
-        let sum_words = crate::guard::Slide::<1>::STATE;
-        let positioned = |state: &[f64], seen| read_position(state[state.len() - 1]) == Some(seen);
-        match self {
-            Self::Chaikin(period) => raw::cmf_state_admits(period, state)
-                && state[..2 * sum_words].chunks_exact(sum_words).all(|sum| positioned(sum, math.seen)),
-            Self::VolumeRatio(period) => raw::vr_state_admits(period, state)
-                && state.chunks_exact(sum_words).all(|sum| positioned(sum, math.seen)),
-            Self::Coppock { period, lags } => {
-                let observed = math.seen.saturating_sub(lags[0].max(lags[1]));
-                raw::read_wma_state(period, state).is_some_and(|(_, _, _, seen)| seen <= observed)
+        let sum_words = Slide::<1>::STATE;
+        let first = math.seen - math.len;
+        let bar = |j| {
+            if (first..math.seen).contains(&j) {
+                get(j - first).values.map(|value| value.unwrap_or(f64::NAN))
+            } else {
+                [f64::NAN; 8]
             }
-            Self::Kst => raw::kst_state_admits(state)
-                && state.chunks_exact(sum_words).all(|sum| positioned(sum, math.seen)),
+        };
+        let close = |j| bar(j)[0];
+        let seen = math.seen;
+        let full = Order::AddDrop;
+        let trailing = Order::AddReadDrop;
+        match self {
+            Self::Chaikin(period) => {
+                let bar = |j| { let [a, b, c, d, ..] = bar(j); [a, b, c, d] };
+                raw::cmf_checkpoint_matches(period, seen, bar, state)
+            }
+            Self::VolumeRatio(period) => raw::vr_state_admits(period, state)
+                && state.chunks_exact(sum_words).enumerate().all(|(channel, sum)| {
+                    matches_slide::<1>(sum, full, period, seen, |j| {
+                        [raw::vr_term_at(|i| { let [c, v, ..] = bar(i); [c, v] }, j)[channel]]
+                    })
+                }),
+            Self::Coppock { period, lags } => raw::coppock_checkpoint_matches(period, lags, seen, close, state),
+            Self::Kst => raw::kst_checkpoint_matches(seen, close, state),
             Self::MoneyFlow(period) => raw::mfi_state_admits(period, state)
-                && positioned(state, math.seen - 1),
-            Self::AccelerationBand { period, .. } => raw::accbands_band_state_admits(period, state)
-                && positioned(state, math.seen),
+                && matches_slide::<2>(state, full, period, seen - 1, |j| {
+                    let [h, l, c, v, ..] = bar(j + 1);
+                    let [ph, pl, pc, ..] = bar(j);
+                    raw::mfi_flow_at([h, l, c], [ph, pl, pc], v)
+                }),
+            Self::AccelerationBand { period, upper } => raw::accbands_band_state_admits(period, state)
+                && matches_slide::<1>(state, full, period, seen, |j| {
+                    let [high, low, ..] = bar(j);
+                    [raw::accband_edge::<false>(high, low, upper)]
+                }),
             Self::IntradayMomentum(period) => raw::imi_state_admits(period, state)
-                && positioned(state, math.seen),
+                && matches_slide::<2>(state, trailing, period, seen, |j| {
+                    let [open, close, ..] = bar(j);
+                    raw::imi_term(open, close)
+                }),
             Self::EaseOfMovement(period) => raw::emv_state_admits(period, state)
-                && positioned(state, math.seen),
+                && matches_slide::<1>(state, full, period, seen, |j| {
+                    if j == 0 { return [f64::NAN]; }
+                    let [high, low, volume, ..] = bar(j);
+                    let [prior_high, prior_low, ..] = bar(j - 1);
+                    [raw::emv_term_at([high, low, prior_high, prior_low, volume])]
+                }),
             Self::UltimateOscillator(periods) => raw::ultosc_state_admits(periods, state)
-                && state.chunks_exact(crate::guard::Slide::<2>::STATE).all(|leg| positioned(leg, math.seen)),
-            Self::WilliamsVariableAccumulationDistribution(period) => raw::wvad_state_admits(period, state)
-                && positioned(state, math.seen),
-            Self::Beta(period) => raw::beta_state_admits(period, state)
-                && positioned(&state[..state.len() - 1], math.seen - 1),
+                && state.chunks_exact(Slide::<2>::STATE).zip(periods).all(|(leg, period)| {
+                    matches_slide::<2>(leg, trailing, period, seen, |j| {
+                        let [high, low, close, prior, ..] = bar(j);
+                        raw::ultosc_term_at([high, low, close, prior])
+                    })
+                }),
+            Self::WilliamsVariableAccumulationDistribution(period) => raw::wvad_checkpoint_matches(period, seen, |j| {
+                let [o, h, l, c, v, ..] = bar(j);
+                [o, h, l, c, v]
+            }, state),
+            Self::Beta(period) => raw::beta_checkpoint_matches(period, seen, math.len, cursor.history_start, clock, |i| {
+                let [x, y, ..] = bar(i);
+                (get(i - first).row, [x, y])
+            }, state),
         }
     }
 
@@ -282,6 +322,40 @@ impl Rolling {
         }
         step_rolling(self, spec, previous, next, newest, clock, history_start, get, current, candidate, workspace, resident)
     }
+}
+
+/// Authenticate the count and every exact channel from the terms held between steps.
+pub(crate) fn matches_slide<const K: usize>(
+    words: &[f64], order: Order, period: usize, seen: usize, term: impl Fn(usize) -> [f64; K],
+) -> bool {
+    matches_fallible_slide(words, order, period, seen, |row| Some(term(row)))
+}
+
+pub(crate) fn matches_fallible_slide<const K: usize>(
+    words: &[f64], order: Order, period: usize, seen: usize, mut term: impl FnMut(usize) -> Option<[f64; K]>,
+) -> bool {
+    if Slide::<K>::from_state_for(order, period, words).is_none()
+        || decode_unsigned(words[K * Csum::STATE + 1]) != Some(seen)
+    {
+        return false;
+    }
+    let held = if matches!(order, Order::AddReadDrop) { period - 1 } else { period };
+    let mut expected = [Numerator::default(); K];
+    let mut bad = 0;
+    for row in seen.saturating_sub(held)..seen {
+        let Some(values) = term(row) else { return false; };
+        if values.iter().all(|value| value.is_finite()) {
+            for (total, value) in expected.iter_mut().zip(values) {
+                total.add_product(value, 1);
+            }
+        } else {
+            bad += 1;
+        }
+    }
+    decode_unsigned(words[K * Csum::STATE]) == Some(bad)
+        && expected.iter().zip(words.chunks_exact(Csum::STATE)).all(|(total, words)| {
+            total.matches_sum(Csum::from_state(words).expect("validated slide channel"))
+        })
 }
 
 fn first_matching(mut lo: usize, mut hi: usize, matches: impl Fn(usize) -> bool) -> usize {

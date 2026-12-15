@@ -48,13 +48,19 @@ impl PyDataFrame {
         if let Some(cond) = borrowed::<PyDataFrame>(key)? {
             return this.assign_cell_mask(&cond, value);
         }
-        if let Some(mask) = bool_mask_key(key, &mut MemoryBudget::host_default(), |_| this.meta().labels().index())? {
+        let mut mask_budget = MemoryBudget::host_default();
+        if let Some(mask) = mask_budget.transient(|scope| {
+            bool_mask_key(key, scope, |scope| this.meta().labels().index_in(scope))
+        })? {
             if mask.len() != this.logical_range().1 {
                 return Err(crate::errors::val_err(
                     "boolean mask must match the frame height",
                 ));
             }
-            return this.assign_row_mask(mask.write_values()?, value);
+            let mut scope = mask_budget.scope();
+            scope.charge_persistent(mask.len(), mask.scratch_bytes(), "boolean selection")
+                .map_err(pyerr)?;
+            return this.assign_row_mask(mask.write_values()?, value, &mut scope);
         }
         // Column assignment: df[name] = value
         let name: String = key.extract().map_err(|_| {
@@ -168,8 +174,11 @@ impl PyDataFrame {
             crate::sequence::probe(crate::sequence::string_items(key, "column labels"))?
         {
             let this = &mut *this;
-            let df = py.detach(|| this.project(&list))?;
-            return Ok(Py::new(py, df)?.into_any());
+            let frame = py.detach(|| {
+                let mut budget = MemoryBudget::host_default();
+                this.project_with(&list, &mut budget, |frame| Python::attach(|py| Py::new(py, frame)))
+            })?;
+            return Ok(frame.into_any());
         }
         Err(crate::errors::key_err(
             "key must be a column name, directive, list, boolean mask, or slice",
@@ -337,42 +346,36 @@ impl PyDataFrame {
         name: &str,
         budget: &mut MemoryBudget,
     ) -> PyResult<Py<PySeries>> {
-        let (series, changed) = self.inner.materialize_series_with(
-            name,
-            budget,
-            || {
-                let inner = volas_core::Series::from_column(None, Column::f64(Vec::new())).map_err(pyerr)?;
-                Python::attach(|py| Py::new(py, PySeries { inner }))
-            },
-            |holder, inner| Python::attach(|py| holder.borrow_mut(py).inner = inner),
-            crate::frame_bounded::format_service_error,
-        )?;
+        self.read_column_object_with(name, budget, || {
+            let inner = volas_core::Series::from_column(None, Column::f64(Vec::new())).map_err(pyerr)?;
+            Python::attach(|py| Py::new(py, PySeries { inner }))
+        })
+    }
+
+    fn read_column_object_with(
+        &mut self,
+        name: &str,
+        budget: &mut MemoryBudget,
+        prepare: impl FnOnce() -> PyResult<Py<PySeries>>,
+    ) -> PyResult<Py<PySeries>> {
+        let set_series = |holder: &mut Py<PySeries>, inner| {
+            Python::attach(|py| holder.borrow_mut(py).inner = inner);
+        };
+        let format = crate::frame_bounded::format_service_error;
+        let (series, changed) = if self.logical_range() == (0, self.inner.height()) {
+            self.inner.materialize_series_with(name, budget, prepare, set_series, format)?
+        } else {
+            self.inner.materialize_refresh_with(name, budget, |live, cached, scope| {
+                let inner = live.present_series(cached, scope).map_err(pyerr)?;
+                let mut holder = prepare()?;
+                set_series(&mut holder, inner);
+                Ok(holder)
+            }, format)?
+        };
         if changed {
             self.record_write();
         }
         Ok(series)
-    }
-
-    #[cfg(test)]
-    fn read_column_with<T>(
-        &mut self,
-        name: &str,
-        budget: &mut MemoryBudget,
-        present: impl FnOnce(PySeries) -> PyResult<T>,
-    ) -> PyResult<T> {
-        let (result, mutated) = self.inner.materialize_refresh_with(
-            name,
-            budget,
-            |live, cached, budget| {
-                let inner = live.present_series(cached, budget).map_err(pyerr)?;
-                present(PySeries { inner })
-            },
-            crate::frame_bounded::format_service_error,
-        )?;
-        if mutated {
-            self.record_write();
-        }
-        Ok(result)
     }
 
     #[cfg(test)]
@@ -395,11 +398,16 @@ impl PyDataFrame {
 
     /// `df[[...]]` (and the constructor's `columns=`): delegates resolution, caching,
     /// refresh, and projection to [`LiveFrame`].
-    pub(crate) fn project(&mut self, list: &[String]) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::host_default();
-        let mut next = self.copy_in(&mut budget)?;
-        let (data, credit) = next.project_staged(list, None, &mut budget)?;
-        let result = next.derive_new_series_in(data, TfDerivation::Project, credit, &mut budget)?;
+    fn project_with<T>(
+        &mut self,
+        list: &[String],
+        budget: &mut MemoryBudget,
+        present: impl FnOnce(PyDataFrame) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let mut next = self.copy_in(budget)?;
+        let (data, credit) = next.project_staged(list, None, budget)?;
+        let result = next.derive_new_series_in(data, TfDerivation::Project, credit, budget)?;
+        let result = present(result)?;
         if let Some(cache) = next.into_projection_cache() {
             self.install_projection_cache(cache);
         }
@@ -459,18 +467,18 @@ mod tests {
             let mut frame = PyDataFrame::plain(base).unwrap();
             let mut budget = MemoryBudget::host_default();
             let cached = "ema:2";
-            let refuse = |_| Err::<PySeries, _>(PyMemoryError::new_err("refused result"));
+            let refuse = || Err(PyMemoryError::new_err("refused result"));
             let identity = frame.inner.frame().columns()[0].storage_identity();
 
-            let error = frame.read_column_with(cached, &mut budget, refuse).err().unwrap();
+            let error = frame.read_column_object_with(cached, &mut budget, refuse).err().unwrap();
             assert!(error.is_instance_of::<PyMemoryError>(py));
             assert_eq!(frame.revision(), 0);
             assert!(!frame.inner.frame().has_column(cached));
             assert_eq!(budget.committed(), 0);
             assert_eq!(frame.inner.frame().columns()[0].storage_identity(), identity);
 
-            let series = frame.read_column_with(cached, &mut budget, Ok).unwrap();
-            let prior = series.inner.data().as_f64().unwrap()[3];
+            let series = frame.read_column_object_in(cached, &mut budget).unwrap();
+            let prior = series.borrow(py).inner.data().as_f64().unwrap()[3];
             assert!((prior - 115.0 / 9.0).abs() < 1e-12);
             let rows = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![32.])], None).unwrap();
             frame.append_rows_in(&rows, &mut budget).unwrap();
@@ -478,15 +486,15 @@ mod tests {
             let used = budget.committed();
             let retained = frame.inner.frame().allocated_bytes();
             let before = frame.inner.frame().column(cached).unwrap().storage_identity();
-            let error = frame.read_column_with(cached, &mut budget, refuse).err().unwrap();
+            let error = frame.read_column_object_with(cached, &mut budget, refuse).err().unwrap();
             assert!(error.is_instance_of::<PyMemoryError>(py));
             assert_eq!(frame.revision(), revision);
             assert_eq!(frame.inner.frame().allocated_bytes(), retained);
             assert_eq!(budget.committed(), used);
             assert_eq!(frame.inner.frame().column(cached).unwrap().storage_identity(), before);
             assert!(frame.require_fresh().is_err());
-            let series = frame.read_column_with(cached, &mut budget, Ok).unwrap();
-            let last = series.inner.data().as_f64().unwrap()[4];
+            let series = frame.read_column_object_in(cached, &mut budget).unwrap();
+            let last = series.borrow(py).inner.data().as_f64().unwrap()[4];
             assert!((last - 691.0 / 27.0).abs() < 1e-12);
         });
     }
@@ -502,17 +510,19 @@ mod tests {
         let mut frame = PyDataFrame::plain(data).unwrap();
         let mut budget = MemoryBudget::host_default();
         let name = "ma:2";
-        frame.read_column_with(name, &mut budget, Ok).unwrap();
+        crate::entry_budget::initialize();
+        Python::attach(|_| frame.read_column_object_in(name, &mut budget)).unwrap();
         frame.append_rows_in(&rows, &mut budget).unwrap();
         let revision = frame.revision();
         let committed = budget.committed();
         let mut retained = None;
         crate::entry_budget::initialize();
         Python::attach(|_| {
-            let error = frame.read_column_with(name, &mut budget, |series| {
-                retained = Some(series);
+            let error = frame.inner.materialize_refresh_with(name, &mut budget, |live, cached, scope| {
+                let inner = live.present_series(cached, scope).map_err(pyerr)?;
+                retained = Some(PySeries { inner });
                 Err::<(), _>(pyo3::exceptions::PyMemoryError::new_err("presentation refused"))
-            });
+            }, crate::frame_bounded::format_service_error);
             assert!(error.is_err());
         });
         assert_eq!(frame.revision(), revision);
@@ -527,6 +537,41 @@ mod tests {
         frame.refresh_computed(None).unwrap();
         assert_eq!(frame.inner.frame().column(name).unwrap().get_f64(5), 48.0);
         assert_eq!(retained.unwrap().inner.data().get_f64(4), 24.0);
+    }
+
+    #[test]
+    fn list_result_object_refusal_preserves_cache_revision_and_debit() {
+        use pyo3::exceptions::PyMemoryError;
+
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let data = DataFrame::new(
+                vec!["close".into()], vec![Column::f64(vec![2.0, 4.0, 8.0, 16.0])], None,
+            ).unwrap();
+            let mut frame = PyDataFrame::plain(data).unwrap();
+            let mut budget = MemoryBudget::host_default();
+            let names = ["ema:2".to_owned()];
+            let refuse = |_: PyDataFrame| Err::<Py<PyDataFrame>, _>(PyMemoryError::new_err("refused result"));
+            for (row, want) in [(3, 115.0 / 9.0), (4, 691.0 / 27.0)] {
+                let before = frame.inner.try_clone(&mut budget).unwrap();
+                let revision = frame.revision();
+                let committed = budget.committed();
+                let error = frame.project_with(&names, &mut budget, refuse).unwrap_err();
+                assert!(error.is_instance_of::<PyMemoryError>(py));
+                assert_eq!(frame.revision(), revision);
+                assert_eq!(budget.committed(), committed);
+                assert!(frame.inner.frame().equals(before.frame()));
+
+                let projected = frame.project_with(&names, &mut budget, |result| Py::new(py, result)).unwrap();
+                let projected = projected.borrow(py);
+                let got = projected.inner.frame().column("ema:2").unwrap().get_f64(row);
+                assert!((got - want).abs() < 1e-12);
+                if row == 3 {
+                    let rows = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![32.0])], None).unwrap();
+                    frame.append_rows_in(&rows, &mut budget).unwrap();
+                }
+            }
+        });
     }
 
     #[test]
@@ -559,7 +604,7 @@ mod tests {
             let mut source =
                 PyDataFrame::from_parts(LiveFrame::new(inner).unwrap(), Some(Box::new(tf)));
             let names = ["ema:2", "close>0"];
-            source.project(&names.map(str::to_owned)).unwrap();
+            source.project_with(&names.map(str::to_owned), &mut MemoryBudget::host_default(), Ok).unwrap();
             source
                 .append_rows(&bars(
                     (0..FINE_ROWS as i64).map(|i| (900 + i) * SECOND).collect(),
@@ -580,7 +625,7 @@ mod tests {
             );
 
             let mut control = source.copy().unwrap();
-            control.project(&names.map(str::to_owned)).unwrap();
+            control.project_with(&names.map(str::to_owned), &mut MemoryBudget::host_default(), Ok).unwrap();
             assert!(control
                 .inner
                 .continuation(&mut MemoryBudget::host_default())
@@ -648,6 +693,44 @@ mod tests {
                     .unwrap()
                     .equals(&original_open));
             }
+        });
+    }
+
+    #[test]
+    fn hidden_history_cast_memory_error_keeps_its_message_and_retries() {
+        use pyo3::exceptions::PyMemoryError;
+        use pyo3::types::PyString;
+        use std::mem::{align_of, size_of};
+
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            const HIDDEN: usize = 131;
+            let data = DataFrame::new(
+                vec!["close".into()], vec![Column::f64(vec![1.0; HIDDEN + 2])], None,
+            ).unwrap();
+            let window = volas_directive::live::WindowState::new(2, HIDDEN).unwrap();
+            let live = LiveFrame::with_window(data, window).unwrap();
+            let frame = Py::new(py, PyDataFrame::from_parts(live, None)).unwrap();
+            let frame = frame.bind(py);
+            let values = crate::numpy_array::from_vec(py, vec![2.0f32, 3.0]).unwrap();
+            let key = PyString::new(py, "close");
+            let (result, fired) = crate::entry_budget::refuse_next_layout(
+                HIDDEN * size_of::<f32>(), align_of::<f32>(),
+                || PyDataFrame::__setitem__(frame, key.as_any(), values.as_any()),
+            );
+            assert!(fired);
+            let error = result.unwrap_err();
+            assert!(error.is_instance_of::<PyMemoryError>(py));
+            assert!(!error.to_string().contains("cannot hold exactly"), "{error}");
+            assert!(error.to_string().contains("lossless cast bytes"), "{error}");
+            assert_eq!(frame.borrow().revision(), 0);
+            PyDataFrame::__setitem__(frame, key.as_any(), values.as_any()).unwrap();
+            let frame = frame.borrow();
+            let volas_core::ColumnView::F32(values, _) = frame.inner.frame().column("close").unwrap().view() else {
+                panic!("expected float32 close values");
+            };
+            assert!(values[..HIDDEN].iter().all(|&value| value == 1.0));
+            assert_eq!(&values[HIDDEN..], &[2.0, 3.0]);
         });
     }
 

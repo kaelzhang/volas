@@ -16,7 +16,7 @@ fn stream_export_reuses_shared_boolean_value_and_null_bitmaps() {
     };
     let shared = bools();
     let names = ["first".into(), "alias".into(), "separate".into()];
-    let stream = volas_arrow::frame_to_c_stream(&names, &[shared.clone(), shared, bools()], 2).unwrap();
+    let stream = volas_arrow::frame_to_c_stream_in_budget(&names, &[shared.clone(), shared, bools()], 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let batch = ArrowArrayStreamReader::try_new(stream).unwrap().next().unwrap().unwrap();
     let bitmaps = |i| {
         use arrow_array::Array;

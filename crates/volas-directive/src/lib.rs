@@ -40,7 +40,7 @@ pub use types::{Ast, Continuation, Op};
 extern crate self as volas_directive;
 #[cfg(test)]
 #[path = "../tests/support/checkpoints.rs"]
-mod checkpoint_fixtures;
+pub(crate) mod checkpoint_fixtures;
 
 #[cfg(test)]
 #[path = "../tests/support/session.rs"]
@@ -57,3 +57,27 @@ mod replay_staging_tests;
 #[cfg(test)]
 #[path = "../tests/support/pending_records.rs"]
 mod pending_record_tests;
+
+#[cfg(test)]
+#[path = "../tests/owner_cases/mod.rs"]
+mod owner_cases;
+
+#[cfg(test)]
+#[path = "../tests/matrix/mod.rs"]
+mod fixture_matrix;
+
+#[cfg(test)]
+#[path = "../tests/support/memory_subprocess.rs"]
+mod memory_subprocess;
+
+#[cfg(test)]
+#[path = "../tests/support/replay_oracles.rs"]
+mod replay_oracles;
+
+#[cfg(test)]
+#[path = "../tests/support/snapshot_fixtures.rs"]
+mod snapshot_fixtures;
+
+#[cfg(test)]
+#[path = "../tests/support/truncated_rows.rs"]
+mod truncated_rows;

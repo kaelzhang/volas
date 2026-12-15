@@ -73,9 +73,9 @@ fn column_export_and_compact_reject_reversed_and_oob_ranges() {
         Err(VolasError::Index(_))
     ));
 
-    let mut df = DataFrame::from_columns(vec!["a".into()], vec![Column::i64(vec![1, 2, 3])], 3).unwrap();
-    assert!(matches!(df.compact_in_place_fast(2, 1), Err(VolasError::Index(_))));
-    assert!(matches!(df.compact_in_place_fast(0, 4), Err(VolasError::Index(_))));
+    let df = DataFrame::from_columns(vec!["a".into()], vec![Column::i64(vec![1, 2, 3])], 3).unwrap();
+    assert!(matches!(df.slice_rows_in_budget(2, 1, volas_core::SliceMode::ReadOnly, &mut MemoryBudget::host_default()), Err(VolasError::Index(_))));
+    assert!(matches!(df.slice_rows_in_budget(0, 4, volas_core::SliceMode::ReadOnly, &mut MemoryBudget::host_default()), Err(VolasError::Index(_))));
 }
 
 #[test]
@@ -264,8 +264,10 @@ fn class_a_table_driven_checked_positions_and_ranges_never_panic() {
         cases.push(("Column::selected_string_bytes", Box::new(move || {
             sc.selected_string_bytes(CombineOp::Keep, start..end, ReductionOptions::default()).is_err()
         })));
-        let mut d = df.clone();
-        cases.push(("DataFrame::compact_in_place_fast", Box::new(move || d.compact_in_place_fast(start, end).is_err())));
+        let d = df.clone();
+        cases.push(("DataFrame::slice_rows_in_budget", Box::new(move || {
+            d.slice_rows_in_budget(start, end, volas_core::SliceMode::ReadOnly, &mut MemoryBudget::host_default()).is_err()
+        })));
         let d = df.clone();
         cases.push(("DataFrame::prepare_compact_tail", Box::new(move || {
             let mut budget = MemoryBudget::host_default();
@@ -496,7 +498,7 @@ fn impossible_capacity_and_actual_reservation_refusals_are_distinct() {
         Err(VolasError::Overflow(message)) if message.contains("matrix cells")
     ));
 
-    let mut workspace = StateWorkspace::admit_host("state cells", 0, 8).unwrap();
+    let mut workspace = StateWorkspace::admit("state cells", 0, 8, &mut MemoryBudget::host_default()).unwrap();
     let mut reservation = workspace.claim(1, 8).unwrap();
     assert!(matches!(
         reservation.alloc_vec::<u64>(isize::MAX as usize / size_of::<u64>() + 1),
@@ -568,9 +570,7 @@ fn capacity_error_scan_distinguishes_arithmetic_from_allocator_refusal() {
 #[test]
 fn production_capacity_arithmetic_uses_the_overflow_variant() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    prod_source::collect_rs_files(&root, &mut files);
-    for path in files.into_iter().filter(|path| !prod_source::is_test_file(path)) {
+    for path in prod_source::production_rs_files(&root) {
         let source = prod_source::prod_source(&std::fs::read_to_string(&path).unwrap());
         let relative = path.strip_prefix(&root).unwrap();
         let shared_owner = matches!(
@@ -580,4 +580,36 @@ fn production_capacity_arithmetic_uses_the_overflow_variant() {
         let wrong_errors = capacity_arithmetic_bypasses(&source, shared_owner);
         assert!(wrong_errors.is_empty(), "{path:?}: capacity arithmetic bypasses the error owner on {wrong_errors:?}");
     }
+}
+
+#[test]
+fn an_unrepresentable_group_output_reports_overflow_before_consulting_host_capacity() {
+    let groups = RowGroups::single(&[0], 1).unwrap();
+    let source = Column::i64(vec![5]);
+    let spare = isize::MAX as usize / size_of::<i64>();
+    assert!(matches!(
+        groups.reduce_with_spare(&source, CombineOp::Keep, spare, 0),
+        Err((0, VolasError::Overflow(message))) if message == "cannot reserve column values: capacity overflow",
+    ));
+    assert_eq!(groups.reduce_with_spare(&source, CombineOp::Keep, 1, 0).unwrap().as_i64().unwrap(), [5]);
+}
+
+#[test]
+fn datetime_index_slicing_labels_refuse_budget_and_allocator_separately() {
+    let index = Index::new(None, volas_core::IndexKind::Datetime(vec![10, 20, 30].into(), Tz::Utc)).unwrap();
+    let mut short = MemoryBudget::with_cap(Some(15));
+    assert!(matches!(
+        index.try_slice_in_budget(1, 3, &mut short),
+        Err(VolasError::Memory(message)) if message.contains("2 datetime index labels") && message.contains("memory budget"),
+    ));
+    assert_eq!(short.committed(), 0);
+    let mut exact = MemoryBudget::with_cap(Some(16));
+    let (error, fired) = allocation::refuse_next_layout(16, align_of::<i64>(), || {
+        index.try_slice_in_budget(1, 3, &mut exact)
+    });
+    assert!(fired);
+    assert!(matches!(error, Err(VolasError::Memory(message)) if message == "cannot reserve 2 datetime index labels"));
+    assert_eq!(exact.committed(), 0);
+    assert_eq!(index.try_slice_in_budget(1, 3, &mut exact).unwrap().to_i64_labels().unwrap(), [20, 30]);
+    assert_eq!(exact.committed(), 16);
 }

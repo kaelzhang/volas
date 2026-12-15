@@ -1,5 +1,5 @@
 use crate::exec::execute;
-use crate::exec_resume::{execute_resume, execute_with_states};
+use crate::exec_resume::{execute_with_states};
 use crate::session_fixtures::capture;
 use crate::frame_runtime::{advance_cached_in_budget, PreparedCache};
 use crate::live::LiveFrame;
@@ -84,15 +84,12 @@ fn trima_signal_preserves_bits_with_linear_window_work() {
     // The previous checkpoint is obtained independently of the measured resume.
     let seed = capture(&frame, &node, CUT, options).unwrap().unwrap();
     let ((resumed, state), reads) = measure_projection_reads(|| {
-        execute_resume(
-            &frame,
-            &node,
-            &seed,
-            CUT..ROWS,
-            0,
-            options,
-            &mut MemoryBudget::host_default(),
-        )
+        {
+            let budget = &mut MemoryBudget::host_default();
+            let workspace = budget.workspace("directive resume");
+            let frame = crate::operands::Frame::new(&frame, &workspace).with_options(options);
+            crate::exec_resume::resume::execute_resume_in(frame, &node, &seed, CUT..ROWS, 0, budget)
+        }
         .unwrap()
         .unwrap()
     });

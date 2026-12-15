@@ -43,8 +43,7 @@ type FoldBranch = StateShare<Vec<BranchEntry>>;
 /// Cloning shares immutable branches. A candidate only copies the selected branch.
 #[derive(Clone)]
 pub(crate) struct CheckpointFold {
-    source: Arc<Vec<SourceColumn>>,
-    options: ReductionOptions,
+    pub(crate) layout: FoldLayout,
     current: FoldBranch,
     previous: Option<FoldBranch>,
 }
@@ -63,13 +62,13 @@ impl FoldLayout {
         }
         let (&last, prefix) = positions.split_last().ok_or_else(schema_error)?;
         let mut budget = budget.scope();
-        let mut current = reserve_branch(self.source.len(), &mut budget)?;
+        let mut current = reserve_branch(self.source.get().len(), &mut budget)?;
         let mut previous = if prefix.is_empty() {
             None
         } else {
-            Some(reserve_branch(self.source.len(), &mut budget)?)
+            Some(reserve_branch(self.source.get().len(), &mut budget)?)
         };
-        for (source, col) in self.source.iter().zip(rows.columns()) {
+        for (source, col) in self.source.get().iter().zip(rows.columns()) {
             let mut state = ColumnFold::new(source.dtype, source.op, self.options, &mut budget)?;
             for &row in prefix {
                 state.push(col.fold_value_at(row), &mut budget, |text, _| {
@@ -103,8 +102,7 @@ impl FoldLayout {
         let previous = previous.map(own_branch).transpose()?;
         budget.commit();
         Ok(CheckpointFold {
-            source: self.source.clone(),
-            options: self.options,
+            layout: self.clone(),
             current,
             previous,
         })
@@ -112,49 +110,36 @@ impl FoldLayout {
 }
 
 impl CheckpointFold {
-    #[cfg(test)]
-    pub(crate) fn has_previous(&self) -> bool {
-        self.previous.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn branch_storage_bytes(width: usize) -> u128 {
-        (width as u128).saturating_mul(std::mem::size_of::<BranchEntry>() as u128)
-            .saturating_add(share_bytes::<Vec<BranchEntry>>() as u128)
-    }
-
-    /// Heap used by the branches and their deduplicated text payloads.
+    /// Heap used by the layout, branches and their deduplicated text payloads.
     pub(crate) fn coexisting_bytes(&self, other: Option<&Self>) -> u128 {
         checkpoint_bytes([
-            Some((&self.source[..], &self.current)),
-            self.previous.as_ref().map(|branch| (&self.source[..], branch)),
-            other.map(|fold| (&fold.source[..], &fold.current)),
-            other.and_then(|fold| fold.previous.as_ref().map(|branch| (&fold.source[..], branch))),
+            Some((&self.layout, &self.current)),
+            self.previous.as_ref().map(|branch| (&self.layout, branch)),
+            other.map(|fold| (&fold.layout, &fold.current)),
+            other.and_then(|fold| fold.previous.as_ref().map(|branch| (&fold.layout, branch))),
         ])
     }
 
     /// Check the admitted bar's raw schema and effective aggregation identity.
     pub(crate) fn check_bar(&self, bar: &AdmittedBar<'_, '_>) -> Result<()> {
-        if !Arc::ptr_eq(&self.source, &bar.layout.source) {
-            if self.source.len() != bar.layout.source.len() {
+        let expected = &self.layout;
+        let incoming = bar.layout;
+        if expected.source.identity() != incoming.source.identity() {
+            if expected.raw != incoming.raw {
                 return Err(schema_error());
             }
-            for (expected, incoming) in self.source.iter().zip(bar.layout.source.iter()) {
-                if expected.name != incoming.name {
-                    return Err(schema_error());
-                }
+            for ((name, expected), incoming) in expected.raw.iter()
+                .zip(expected.source.get()).zip(incoming.source.get())
+            {
                 if expected.dtype != incoming.dtype {
-                    return Err(VolasError::DType(format!(
-                        "fold raw dtype differs for {:?}",
-                        expected.name
-                    )));
+                    return Err(VolasError::DType(format!("fold raw dtype differs for {name:?}")));
                 }
                 if expected.op != incoming.op {
                     return Err(spec_error());
                 }
             }
         }
-        if self.options != bar.layout.options {
+        if expected.options != incoming.options {
             return Err(spec_error());
         }
         Ok(())
@@ -167,7 +152,8 @@ impl CheckpointFold {
         ops: &'r [(usize, usize, CombineOp)],
         replace: bool,
     ) -> Result<PreparedCheckpoint<'f, 'r>> {
-        let width = self.source.len();
+        let source = self.layout.source.get();
+        let width = source.len();
         if current.height() != 1 || raw.height() != 1 {
             return Err(VolasError::Shape(
                 "fold requires the last target row and an in-bounds source row".into(),
@@ -176,11 +162,12 @@ impl CheckpointFold {
         if ops.len() != width || raw.width() != width || current.width() != width {
             return Err(schema_error());
         }
-        for (i, (&(dst, from, op), source)) in ops.iter().zip(self.source.iter()).enumerate() {
+        for (i, (&(dst, from, op), source)) in ops.iter().zip(source).enumerate() {
+            let name = &self.layout.raw[i];
             if dst != i
                 || from != i
-                || raw.names()[i] != source.name
-                || current.names()[i] != source.name
+                || &raw.names()[i] != name
+                || &current.names()[i] != name
                 || op != source.op
             {
                 return Err(schema_error());
@@ -190,8 +177,7 @@ impl CheckpointFold {
                 || current.columns()[i].dtype() != output
             {
                 return Err(VolasError::DType(format!(
-                    "fold checkpoint dtypes differ for {:?}",
-                    source.name
+                    "fold checkpoint dtypes differ for {name:?}"
                 )));
             }
         }
@@ -222,20 +208,21 @@ impl CheckpointFold {
         } else {
             Some(self.current.get())
         };
-        let width = self.source.len();
+        let source = self.layout.source.get();
+        let width = source.len();
         let mut scope = budget.scope();
         let value_bytes = width as u128 * size_of::<FoldCellValue<FoldText>>() as u128;
         scope.charge_persistent(width, value_bytes, "fold candidate values")?;
         let mut values = reserve_rows(width, "fold candidate values")?;
         let mut candidate = reserve_branch(width, &mut scope)?;
-        for (i, (source, &(dst, from, _))) in self.source.iter().zip(ops).enumerate() {
+        for (i, (source, &(dst, from, _))) in source.iter().zip(ops).enumerate() {
             let (mut state, mut text) = match base {
                 Some(base) => (
                     base[i].state.try_clone_in(&mut scope)?,
                     base[i].text.clone(),
                 ),
                 None => (
-                    ColumnFold::new(source.dtype, source.op, self.options, &mut scope)?,
+                    ColumnFold::new(source.dtype, source.op, self.layout.options, &mut scope)?,
                     None,
                 ),
             };
@@ -301,9 +288,10 @@ impl PreparedCheckpoint<'_, '_> {
         let Self { checkpoint, current, raw, ops, replace } = self;
         let mut resident = budget.scope();
         if let CheckpointLanding::Reserved(account, _) = &landing {
-            if !account.reservation.is_tracked_by(&resident) {
-                resident.charge_persistent(account.rows, account.resident, ROLE)?;
-            }
+            let covered = account.reservation.covered_bytes(&resident);
+            resident.charge_persistent(
+                account.rows, account.resident.saturating_sub(covered), ROLE,
+            )?;
         }
         let mut scope = resident.scope();
         let (candidate, values) = checkpoint.candidate(
@@ -332,7 +320,7 @@ impl PreparedCheckpoint<'_, '_> {
         }
         let current_bytes = if matches!(landing, CheckpointLanding::Reserved(..)) {
             let candidate = staged.as_ref().unwrap_or(current);
-            DataFrame::allocated_union_bytes_in_budget([candidate], &mut scope)?
+            DataFrame::allocated_storage_bytes_in_budget(candidate.columns(), Some(candidate.index()), &mut scope)?
         } else {
             0
         };
@@ -349,8 +337,8 @@ impl PreparedCheckpoint<'_, '_> {
                 Some(&checkpoint.current)
             };
             let branch_after = checkpoint_bytes([
-                Some((&checkpoint.source[..], &candidate)),
-                previous.map(|branch| (&checkpoint.source[..], branch)),
+                Some((&checkpoint.layout, &candidate)),
+                previous.map(|branch| (&checkpoint.layout, branch)),
             ]);
             let after = account.fixed + raw_bytes + current_bytes + branch_after;
             let growth = scope.added_bytes();
@@ -383,21 +371,23 @@ impl PreparedCheckpoint<'_, '_> {
     }
 }
 
-fn checkpoint_bytes<const N: usize>(branches: [Option<(&[SourceColumn], &FoldBranch)>; N]) -> u128 {
+fn checkpoint_bytes<const N: usize>(branches: [Option<(&FoldLayout, &FoldBranch)>; N]) -> u128 {
     let mut total = 0;
     for (pos, branch) in branches.iter().enumerate() {
-        let Some((source, branch)) = branch else { continue };
-        let earlier = || branches[..pos].iter().flatten().map(|(_, branch)| *branch);
-        if earlier().any(|other| other.identity() == branch.identity()) {
+        let Some((layout, branch)) = branch else { continue };
+        let earlier = || branches[..pos].iter().flatten();
+        if !earlier().any(|(other, _)| other.source.identity() == layout.source.identity()) {
+            total += layout.retained_bytes();
+        }
+        if earlier().any(|(_, other)| other.identity() == branch.identity()) {
             continue;
         }
         let entries = branch.get();
-        total += entries.capacity() as u128 * std::mem::size_of::<BranchEntry>() as u128
-            + share_bytes::<Vec<BranchEntry>>() as u128;
-        for (index, (column, entry)) in source.iter().zip(entries).enumerate() {
+        total += branch_directory_bytes(entries.capacity());
+        for (index, (column, entry)) in layout.source.get().iter().zip(entries).enumerate() {
             total += ColumnFold::<()>::heap_bytes(column.dtype, column.op);
             if let Some(text) = &entry.text {
-                let reused = earlier().any(|other| {
+                let reused = earlier().any(|(_, other)| {
                     other.get().get(index).and_then(|entry| entry.text.as_ref())
                         .is_some_and(|other| text.identity() == other.identity())
                 });
@@ -410,13 +400,16 @@ fn checkpoint_bytes<const N: usize>(branches: [Option<(&[SourceColumn], &FoldBra
     total
 }
 
+fn branch_directory_bytes(capacity: usize) -> u128 {
+    capacity as u128 * size_of::<BranchEntry>() as u128
+        + share_bytes::<Vec<BranchEntry>>() as u128
+}
+
 fn reserve_branch(
     width: usize,
     scope: &mut volas_core::BudgetScope<'_>,
 ) -> Result<Vec<BranchEntry>> {
-    let bytes = width as u128 * std::mem::size_of::<BranchEntry>() as u128
-        + share_bytes::<Vec<BranchEntry>>() as u128;
-    scope.charge_persistent(width, bytes, "fold checkpoint state")?;
+    scope.charge_persistent(width, branch_directory_bytes(width), "fold checkpoint state")?;
     reserve_rows(width, "fold checkpoint state")
 }
 
@@ -480,8 +473,10 @@ mod tests {
             None,
         )
         .unwrap();
-        let layout = FoldLayout::new(&rows, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
         let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
+        let layout = FoldLayout::new_in_budget(
+            &rows, |_| CombineOp::Sum, ReductionOptions::default(), &mut budget,
+        ).unwrap();
         let before = budget.committed();
         FAIL_OWN_BRANCH.with(|flag| flag.set(true));
         let _guard = FailOwnBranchGuard;

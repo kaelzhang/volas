@@ -108,7 +108,7 @@ impl StageSpecs {
                 for index in 0..self.len() {
                     #[cfg(volas_test_work)]
                     if index != selected {
-                        volas_numeric::exact::work::count_unselected_mavp_work();
+                        crate::resume::work::count_unselected_mavp_work();
                     }
                     let output = step(index, self.at(index), value)?;
                     ready &= output.is_some();
@@ -209,10 +209,8 @@ impl StageSpecs {
                 (0..stages.len()).all(|i| self.at(i).supports_recursive_position_clock())
             }
             Self::Mavp {
-                min_period,
-                max_period,
-                matype,
-            } => !(matype.is_mama() && min_period <= max_period && max_period > 1),
+                max_period, matype, ..
+            } => !(matype.is_mama() && max_period > 1),
         }
     }
 
@@ -415,7 +413,7 @@ impl StageSpec {
 
     pub(super) fn inspect(self, words: Words<'_>, cursor: IndicatorCursor) -> bool {
         match self {
-            Self::Window(spec) => spec.inspect(words, cursor, None),
+            Self::Window(spec) => spec.inspect(words, cursor, None, crate::Clock::Observations),
             _ => self.decode_fixed(words, cursor).is_ok(),
         }
     }
@@ -428,7 +426,7 @@ impl StageSpec {
     ) -> Result<StageState> {
         match self {
             Self::Window(spec) => {
-                let window = Window::decode(spec, None, words, cursor, workspace)?;
+                let window = Window::decode(spec, None, words, cursor, crate::Clock::Observations, workspace)?;
                 Ok(StageState::Window(window))
             }
             _ => self.decode_fixed(words, cursor),

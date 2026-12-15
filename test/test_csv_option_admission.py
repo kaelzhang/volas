@@ -76,3 +76,32 @@ def test_short_non_ascii_options_are_read(csv_file, container):
 def test_parse_dates_given_one_label_is_refused_as_a_label_list(csv_file):
     with pytest.raises(TypeError, match='str'):
         volas.read_csv(csv_file, parse_dates='time')
+
+
+def test_index_name_is_priced_before_encoding_or_opening_the_csv(host_cap_library, tmp_path):
+    from test.host_cap import run_capped
+
+    missing = tmp_path / "absent.csv"
+    status, _, errors, _, killed = run_capped(f"""
+        import sys
+        import pytest
+
+        label = "é" * (cap // 2)
+        unencoded = sys.getsizeof(label)
+        with pytest.raises(MemoryError, match="CSV index label"):
+            volas.read_csv({str(missing)!r}, index_col=label)
+        assert sys.getsizeof(label) == unencoded
+    """, host_cap_library)
+    assert status == 0 and not killed, errors
+
+
+@pytest.mark.parametrize("index", ["time", 0, -3])
+def test_positional_and_named_indexes_share_date_and_na_rules(csv_file, index):
+    import numpy as np
+
+    frame = volas.read_csv(csv_file, index_col=index, tz="UTC", na_values=["ééé"])
+    assert list(frame.columns) == ["close", "flag"]
+    assert frame.tz == "UTC"
+    np.testing.assert_array_equal(frame.index, np.array(["2024-01-02", "2024-01-03"], dtype="datetime64[ns]"))
+    assert frame["close"].to_list() == [1.5, 2.5]
+    assert frame["flag"].to_list() == [volas.NA, "x"]

@@ -25,17 +25,19 @@ INTERNAL_REFERENCE = re.compile(
         | (?i:contract)(?:\s*\#\s*|\s+line\s+)\d+ | (?<=\()\#\d+(?=\))
         | [Dd]ecision\s*(?:\(?\d+[A-Z]?\)?|[①-⑨])
         | (?:findings-ledger|review-\d+|(?:CG|NF)-[A-Z0-9]+|tasks/04/)
-        | L\d+-[a-z][a-z0-9-]*                                                                   # internal lane ids (e.g. L4-core-facade)
+        | L\d+-[a-z][a-z0-9-]*
     )
     (?!\w)
     | (?<![A-Za-z0-9])
       (?:
-          r\d+(?:_|-(?=[a-z]{2,}))                                                               # round/rule-numbered test prefixes (r12_*, test_r40_*)
-          | (?i:cor)\d+[_-]
+          r\d+(?:_|-(?=[a-z]{2,}))
+          | (?i:f?cor)[_-]?\d+(?![A-Za-z0-9])
           | (?i:ar)\d+(?:[_-][A-Za-z][A-Za-z0-9]*)+[_-]\d+(?![A-Za-z0-9])
+          | (?i:pass)[ _-]*\d{2,}(?![A-Za-z0-9])
+          | (?i:owner[ _-]+rulings?)(?![A-Za-z0-9])
           | (?i:overhaul)[_-]                                                                    # overhaul_* process-named test suites
           | (?i:cn)[_-]regressions(?![A-Za-z0-9])                                                # lane-abbreviated regression suite
-          | (?i:round)[- _]?\d+[a-z]?(?![A-Za-z0-9])                                             # round 14j, Round-12, directive_round11_regression
+          | (?i:round)[- _]?\d+[a-z]?(?![A-Za-z0-9])
           | (?i:test)[_-]review[_-]                                                              # test_review_*
           | (?i:ledger)[_-][a-z]\d+(?![A-Za-z0-9])                                               # ledger_b6 (allows test/harness/ledger.py)
           | (?i:ex)[_-]fixes(?![A-Za-z0-9])                                                      # test_ex_fixes
@@ -139,19 +141,19 @@ def test_public_source_and_docs_have_no_private_tracking_references():
 @pytest.mark.parametrize(
     "sample",
     [
-        "crates/volas-core/tests/r12_core_regressions.rs",
-        "test/test_r40_shadow.py",
-        "crates/volas-core/tests/overhaul_core_storage.rs",
-        "test/test_overhaul_py_api.py",
+        "crates/volas-core/tests/r731_scalar_regressions.rs",
+        "test/test_r732_shadow.py",
+        "crates/volas-core/tests/overhaul_label_buffer.rs",
+        "test/test_overhaul_text_cast.py",
         "crates/volas-compute/tests/cn_regressions.rs",
-        "crates/volas-directive/tests/directive_round11_regression.rs",
-        "test/test_review_mavp_cost.py",
-        "fn r12_33_bounded_append_rows() {",
-        "fn p1_bounded_live_frame() {",
-        "# --- round 14j: strict admission",
-        "//! Round-12 regression tests (L4-core-facade)",
-        "test/test_ledger_b6.py",
-        "mod ledger_b6_tests {",
+        "crates/volas-directive/tests/literal_round733_regression.rs",
+        "test/test_review_label_order.py",
+        "fn r734_22_merges_scattered_keys() {",
+        "fn p731_sorted_labels() {",
+        "# round 735j: text ordering",
+        "//! Round-736 scalar tests (L731-text-labels)",
+        "test/test_ledger_b732.py",
+        "mod ledger_b732_tests {",
         "test/test_ex_fixes.py",
         "test/test_audit_astype.py",
         "test/audit_dims.py",
@@ -170,13 +172,13 @@ def test_public_source_and_docs_have_no_private_tracking_references():
         "crates/volas-core/tests/materialization_regressions.rs",
         "test/test_admission_followups.py",
         "test/test_release_residuals.py",
-        "//! COR16-FIXTURE-630",
-        "def test_cor16_example_probe():",
-        "test/test_r42_example_probe.py",
+        "//! COR737-FIXTURE-630",
+        "def test_cor738_example_probe():",
+        "test/test_r739_example_probe.py",
         "test/test_consolidation_contracts.py",
     ],
 )
-def test_internal_reference_rejects_private_process_and_round_names(sample):
+def test_internal_reference_rejects_private_tracking_names(sample):
     assert INTERNAL_REFERENCE.search(sample) is not None, f"expected INTERNAL_REFERENCE to reject {sample!r}"
 
 
@@ -202,6 +204,9 @@ def test_internal_reference_rejects_private_process_and_round_names(sample):
         "let ar1 = coefficient * prior;",
         "def test_ar1_process_reaches_equilibrium():",
         "test/test_ar1_forecast.py",
+        "rolling(window=5, min_periods=2, center=True)",
+        "pass-1 scans the input shape",
+        "def test_pass2_sees_a_mutated_string():",
     ],
 )
 def test_internal_reference_allows_ordinary_domain_and_math_identifiers(sample):
@@ -235,20 +240,33 @@ def test_wording_scan_checks_test_and_fixture_sources(tmp_path):
 @pytest.mark.parametrize(
     ("reference", "flagged"),
     [
-        ("COR12-FIXTURE-730", True),
-        ("COR17-FIXTURE-731", True),
-        ("COR107-FIXTURE-732", True),
-        ("AR17-FIXTURE-733", True),
-        ("AR4-FIXTURE-734", True),
-        ("AR107-FIXTURE-735", True),
+        ("COR0-FIXTURE-730", True),
+        ("COR740-FIXTURE-731", True),
+        ("COR741_FIXTURE_732", True),
+        ("COR742", True),
+        ("FCOR0-FIXTURE-733", True),
+        ("FCOR743_FIXTURE_734", True),
+        ("FCOR744", True),
+        ("AR0-FIXTURE-735", True),
+        ("AR745-FIXTURE-736", True),
+        ("AR746_FIXTURE_737", True),
+        ("pass747", True),
+        ("pass750-fixture-738", True),
+        ("pass-748-fixture-739", True),
+        ("pass_749_fixture_740", True),
+        ("owner ruling 2099-07-26", True),
+        ("owner-ruling", True),
+        ("owner_rulings", True),
         ("ar1", False),
         ("ar1_forecast", False),
+        ("rolling_window_min_periods", False),
+        ("centered_window", False),
     ],
 )
-def test_wording_scan_checks_complete_tracking_ids_in_paths_declarations_and_comments(
+def test_wording_scan_checks_tracking_references_in_paths_declarations_and_comments(
     tmp_path, reference, flagged
 ):
-    identifier = reference.lower().replace("-", "_")
+    identifier = re.sub(r"[- ]", "_", reference.lower())
     rust = f"tests/test_{identifier}.rs"
     python = f"test/test_{identifier}.py"
     rust_lines = [f"fn test_{identifier}() {{}}", f"// {reference}"]

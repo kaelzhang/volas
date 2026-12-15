@@ -40,8 +40,8 @@ fn packed_mavp_replay_matches_full_capture_at_an_interior_cut() {
         assert_eq!(saved.observation_positions(), full.observation_positions());
         assert_eq!(saved.stage_history().len(), full.stage_history().len());
         for (restored, captured) in saved.stage_history().iter().zip(full.stage_history()) {
-            assert_eq!(restored.positions, captured.positions);
-            assert_eq!(bits(&restored.input), bits(&captured.input));
+            assert_eq!(restored.positions(), captured.positions());
+            assert_eq!(bits(restored.input()), bits(captured.input()));
         }
 
         let expected = crate::execute(&data, &node, frame.options()).unwrap();

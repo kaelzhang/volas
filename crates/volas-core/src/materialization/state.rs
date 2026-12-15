@@ -122,6 +122,11 @@ impl Capacity {
         self.plan_committed.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    pub(super) fn plan_to_reservation(&self, bytes: u64) {
+        self.plan_committed.fetch_sub(bytes, Ordering::Relaxed);
+        self.reservation_committed.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     fn state_to_reservation(&self, bytes: u64) {
         self.reservation_committed.fetch_add(bytes, Ordering::Relaxed);
     }
@@ -238,18 +243,26 @@ impl MemoryBudget {
     fn share_state_bytes<T>(
         &mut self, role: &'static str, resident: u128, payload_bytes: u128, value: T,
     ) -> Result<StateShare<T>> {
-        let cold = self.state_capacity.is_none() && self.cold_bytes() == 0;
-        let header = StateShare::<T>::header_bytes(cold);
-        let bytes = payload_bytes + header as u128;
+        if self.state_capacity.is_some() || self.cold_bytes() != 0 {
+            return self.adopt_state(role, resident, payload_bytes, value);
+        }
+        let bytes = payload_bytes.saturating_add(StateShare::<T>::header_bytes(true) as u128);
         self.check_transient(1, resident.saturating_add(bytes), role)?;
         let bytes = u64::try_from(bytes).map_err(|_| super::capacity_overflow(role))?;
-        if cold {
-            let ticket = Ticket::new();
-            let state = StateShare::try_cold(value, ticket, bytes, role)?;
-            self.cold_state = Some(ticket);
-            return Ok(state);
-        }
+        let ticket = Ticket::new();
+        let state = StateShare::try_cold(value, ticket, bytes, role)?;
+        self.cold_state = Some(ticket);
+        Ok(state)
+    }
 
+    /// Move an existing payload directly onto the caller's state ledger.
+    #[doc(hidden)]
+    pub fn adopt_state<T>(
+        &mut self, role: &'static str, resident: u128, payload_bytes: u128, value: T,
+    ) -> Result<StateShare<T>> {
+        let bytes = payload_bytes.saturating_add(share_bytes::<T>() as u128);
+        self.check_transient(1, resident.saturating_add(bytes), role)?;
+        let bytes = u64::try_from(bytes).map_err(|_| super::capacity_overflow(role))?;
         // Allocate the candidate before promoting a cold credit. A refusal of
         // either allocation leaves the old credit and physical owner in place.
         let state = StateShare::try_new(value, None, role)?;
@@ -304,6 +317,10 @@ impl StateCredit {
     }
 }
 
+pub(super) fn state_protocol_error(role: &str, detail: &str) -> crate::VolasError {
+    crate::VolasError::Value(format!("{role}: {detail}"))
+}
+
 /// An exclusive share of a plan for simultaneously resident state buffers.
 #[doc(hidden)]
 pub struct StateWorkspace {
@@ -322,7 +339,6 @@ impl StateWorkspace {
         parent_limit: u128,
         cap_source: CapSource,
         budget: Option<StateShare<Capacity>>,
-        upstream: Option<StateShare<Credit>>,
     ) -> Result<Self> {
         let bytes = u64::try_from(bytes).map_err(|_| {
             cap_source.workspace_exhausted(1, role)
@@ -335,18 +351,10 @@ impl StateWorkspace {
                 role,
             )?,
             budget,
-            upstream,
+            upstream: None,
             local_resident: 0,
             budget_resident: 0,
         })
-    }
-
-    /// Admit a standalone operation whose state owners only share this ledger.
-    /// The caller includes existing allocations that coexist with the workspace.
-    pub fn admit_host(role: &'static str, resident: u128, bytes: u128) -> Result<Self> {
-        let budget = MemoryBudget::with_cap(None);
-        budget.check_transient(1, resident.saturating_add(bytes), role)?;
-        Self::new(role, bytes, budget.limit(), budget.cap_source(), None, None)
     }
 
     /// Admit the simultaneous peak. The budget is charged as buffers are allocated.
@@ -365,7 +373,6 @@ impl StateWorkspace {
             parent_limit,
             cap_source,
             Some(budget.state_capacity(role)?),
-            None,
         )?;
         workspace.budget_resident = resident;
         Ok(workspace)
@@ -374,22 +381,21 @@ impl StateWorkspace {
     /// Redeem one upstream grant. A spent grant cannot be used again, even
     /// after all its buffers have been released.
     pub fn admit_in(grant: &mut StateCredit) -> Result<Self> {
-        let credit = grant
-            .credit
-            .take()
-            .ok_or_else(|| reservation_error(1, grant.role))?;
-        let bytes = u128::from(credit.bytes);
-        let parent_limit = credit.capacity.get().parent_limit();
-        let cap_source = credit.capacity.get().cap_source();
-        let upstream = StateShare::try_new(credit, None, grant.role)?;
-        Self::new(
+        let credit = grant.credit.as_ref().ok_or_else(|| {
+            state_protocol_error(grant.role, "state grant already redeemed")
+        })?;
+        let mut workspace = Self::new(
             grant.role,
-            bytes,
-            parent_limit,
-            cap_source,
-            grant.budget.take(),
-            Some(upstream),
-        )
+            u128::from(credit.bytes),
+            credit.capacity.get().parent_limit(),
+            credit.capacity.get().cap_source(),
+            None,
+        )?;
+        workspace.upstream = Some(StateShare::try_new_with(
+            || grant.credit.take().expect("state grant was checked"), None, grant.role,
+        )?);
+        workspace.budget = grant.budget.take();
+        Ok(workspace)
     }
 
     /// Share the upstream accounting for a phased operation whose earlier
@@ -417,7 +423,7 @@ impl StateWorkspace {
     #[doc(hidden)]
     pub fn set_phase(&mut self, workspace: &AdmittedWorkspace) -> Result<()> {
         if self.capacity.identity() != workspace.state_capacity(self.role)?.identity() {
-            return Err(reservation_error(1, self.role));
+            return Err(state_protocol_error(self.role, "phase belongs to a different state ledger"));
         }
         self.local_resident =
             u128::from(self.capacity.get().limit).saturating_sub(workspace.capacity());
@@ -482,11 +488,23 @@ pub struct StateReservation<'a> {
 }
 
 impl StateReservation<'_> {
+    /// Preflight an entire owner before it begins allocating from this claim.
+    #[doc(hidden)]
+    pub fn check_capacity(&self, count: usize, bytes: u128) -> Result<()> {
+        if bytes > u128::from(self.unused) {
+            let capacity = self.workspace.capacity.get();
+            return Err(capacity.over_budget_error(
+                count, self.workspace.role, capacity.used(), bytes - u128::from(self.unused),
+            ));
+        }
+        Ok(())
+    }
+
     fn hold(&mut self, bytes: u64) -> Result<()> {
         self.unused = self
             .unused
             .checked_sub(bytes)
-            .ok_or_else(|| reservation_error(1, self.workspace.role))?;
+            .ok_or_else(|| state_protocol_error(self.workspace.role, "allocation exceeds the state claim"))?;
         Ok(())
     }
 
@@ -558,17 +576,22 @@ impl StateReservation<'_> {
 
 #[doc(hidden)]
 pub fn try_box<T>(value: T, role: &'static str) -> Result<Box<T>> {
+    try_box_with(|| value, role)
+}
+
+fn try_box_with<T>(value: impl FnOnce() -> T, role: &'static str) -> Result<Box<T>> {
     let layout = Layout::new::<T>();
     if layout.size() == 0 {
-        return Ok(Box::new(value));
+        return Ok(Box::new(value()));
     }
     // SAFETY: Layout::new describes T exactly. After initialization Box
     // owns the value and frees it with the same global allocator and layout.
     unsafe {
         let ptr =
             NonNull::new(alloc(layout).cast::<T>()).ok_or_else(|| reservation_error(1, role))?;
-        ptr.as_ptr().write(value);
-        Ok(Box::from_raw(ptr.as_ptr()))
+        let mut storage = Box::from_raw(ptr.cast::<std::mem::MaybeUninit<T>>().as_ptr());
+        storage.write(value());
+        Ok(storage.assume_init())
     }
 }
 
@@ -643,12 +666,12 @@ const COLD: usize = 1;
 impl<T> StateShare<T> {
     #[doc(hidden)]
     pub fn try_new(value: T, charge: Option<StateCharge>, role: &'static str) -> Result<Self> {
-        let block = try_box(
-            SharedBlock {
-                refs: AtomicUsize::new(1),
-                value,
-                charge,
-            },
+        Self::try_new_with(|| value, charge, role)
+    }
+
+    fn try_new_with(value: impl FnOnce() -> T, charge: Option<StateCharge>, role: &'static str) -> Result<Self> {
+        let block = try_box_with(
+            || SharedBlock { refs: AtomicUsize::new(1), value: value(), charge },
             role,
         )?;
         Ok(Self(NonNull::from(Box::leak(block))))
@@ -770,9 +793,9 @@ impl<T> StateShare<T> {
                 return Err(self);
             }
             let ptr = self.block().as_ptr();
-            #[cfg(any(test, volas_test_work))]
-            let id = ptr.addr();
             let cold = self.cold_block();
+            #[cfg(any(test, volas_test_work))]
+            self.observe_release();
             std::mem::forget(self);
             let SharedBlock { value, .. } = if let Some(block) = cold {
                 block.as_ref().credit.ticket().detach();
@@ -781,8 +804,6 @@ impl<T> StateShare<T> {
             } else {
                 *Box::from_raw(ptr)
             };
-            #[cfg(any(test, volas_test_work))]
-            release_watch::notify(id);
             Ok(value)
         }
     }
@@ -814,6 +835,11 @@ impl<T> StateShare<T> {
         move || release.load(Ordering::Acquire)
     }
 
+    #[cfg(any(test, volas_test_work))]
+    fn observe_release(&self) {
+        release_watch::notify(self.identity());
+    }
+
     #[doc(hidden)]
     pub fn identity(&self) -> usize {
         self.block().as_ptr().addr()
@@ -840,7 +866,7 @@ impl<T> Drop for StateShare<T> {
             if block.as_ref().refs.fetch_sub(1, Ordering::Release) == 1 {
                 fence(Ordering::Acquire);
                 #[cfg(any(test, volas_test_work))]
-                release_watch::notify(block.addr().get());
+                self.observe_release();
                 if let Some(cold) = self.cold_block() {
                     cold.as_ref().credit.ticket().detach();
                     drop(Box::from_raw(cold.as_ptr()));

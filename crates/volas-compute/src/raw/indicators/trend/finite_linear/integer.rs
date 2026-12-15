@@ -151,8 +151,7 @@ impl<const N: usize> Uint<N> {
     }
 
     pub(super) fn narrow(&self) -> Option<f64> {
-        const EXACT: u64 = 1 << f64::MANTISSA_DIGITS;
-        (self.0[0] <= EXACT && self.0[1..].iter().all(|&word| word == 0)).then_some(self.0[0] as f64)
+        (self.0[0] <= volas_core::numeric::F64_EXACT_INT && self.0[1..].iter().all(|&word| word == 0)).then_some(self.0[0] as f64)
     }
 }
 

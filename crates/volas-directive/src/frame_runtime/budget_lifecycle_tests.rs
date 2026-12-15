@@ -242,8 +242,7 @@ fn compact_to_does_not_leak_discarded_execute_probe_budget() {
 
     // Baseline: same frame but with history_lost already recorded, so compact_to skips execute_in.
     let mut with_lost = sliced.try_clone(&mut MemoryBudget::host_default()).unwrap();
-    with_lost
-        .set_computed_checkpoint("ema5", Err(Some(VolasError::Overflow("lost".into()))), &mut volas_core::MemoryBudget::host_default())
+    crate::live::active_boundary_fixtures::transition(&mut with_lost, "ema5", Some(VolasError::Overflow("lost".into())), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let _pin_lost = with_lost.try_clone(&mut MemoryBudget::host_default()).unwrap();
     let mut lost_budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
@@ -386,7 +385,7 @@ fn compact_to_counts_staged_checkpoints_across_multiple_recursive_columns() {
 
     let keep = 16;
     let head = 4096 - keep;
-    let starting_resident = one_unanchored.retained_bytes().max(both_unanchored.retained_bytes());
+    let starting_resident = one_unanchored.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap().max(both_unanchored.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let min_cap = |frame: &LiveFrame| -> u64 {
         let mut lo = 0_u64;
         let mut hi = 4 * 1024 * 1024_u64;
@@ -396,7 +395,7 @@ fn compact_to_counts_staged_checkpoints_across_multiple_recursive_columns() {
             let mut b = MemoryBudget::with_cap(Some(mid));
             // The preseeded fixture holds its original anchors and endpoint
             // storage during replay. Match that starting footprint in both probes.
-            let extra = starting_resident.saturating_sub(probe.retained_bytes());
+            let extra = starting_resident.saturating_sub(probe.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
             let baseline = volas_core::materialization::MemoryReservation::try_reserve(&mut b, 1, extra, "comparison source");
             if baseline.is_ok() && probe.compact_to(keep, &mut b).is_ok() {
                 hi = mid;
@@ -481,7 +480,7 @@ fn slice_rows_in_budget_counts_staged_checkpoints_across_multiple_recursive_colu
         frame
     };
 
-    let starting_resident = make_one_unanchored().retained_bytes().max(make_both_unanchored().retained_bytes());
+    let starting_resident = make_one_unanchored().retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap().max(make_both_unanchored().retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let min_cap = |make_frame: &dyn Fn() -> LiveFrame| -> u64 {
         let mut lo = 0_u64;
         let mut hi = 4 * 1024 * 1024_u64;
@@ -491,7 +490,7 @@ fn slice_rows_in_budget_counts_staged_checkpoints_across_multiple_recursive_colu
             let mut b = MemoryBudget::with_cap(Some(mid));
             // A foreign-ledger slice admits its source. Compare the two
             // replay peaks with the same initial resident allowance.
-            let extra = starting_resident.saturating_sub(frame.retained_bytes());
+            let extra = starting_resident.saturating_sub(frame.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
             let baseline = volas_core::materialization::MemoryReservation::try_reserve(&mut b, 1, extra, "comparison source");
             if baseline.is_ok() && frame.slice_rows(head, rows, &mut b).is_ok() {
                 hi = mid;
@@ -564,11 +563,17 @@ fn compact_to_counts_live_checkpoints_during_final_slice_admission() {
     assert!(staged_two > 0);
 
     let mut pre_checkpointed = unanchored.try_clone(&mut MemoryBudget::host_default()).unwrap();
-    pre_checkpointed.set_computed_checkpoint("ema5", Ok(cp1), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    pre_checkpointed.set_computed_checkpoint("ema5_b", Ok(cp2), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    {
+        let boundary = cp1;
+        crate::live::active_boundary_fixtures::seed(&mut pre_checkpointed, "ema5", boundary, &mut volas_core::MemoryBudget::host_default())
+    }.unwrap();
+    {
+        let boundary = cp2;
+        crate::live::active_boundary_fixtures::seed(&mut pre_checkpointed, "ema5_b", boundary, &mut volas_core::MemoryBudget::host_default())
+    }.unwrap();
 
     let min_headroom = |frame: &LiveFrame| -> u64 {
-        let base = u64::try_from(frame.retained_bytes()).unwrap();
+        let base = u64::try_from(frame.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
         let mut lo = 0_u64;
         let mut hi = 4 * 1024 * 1024_u64;
         while lo < hi {

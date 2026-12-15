@@ -1,11 +1,8 @@
 """Rolling, expanding, and exponentially weighted window methods checked against pandas.
 
-Owner rulings 2026-06-12: the window API is pandas-aligned COMPATIBILITY surface
-(directives are the recommended path; results do not join the directive cache).
-`center=True` IS supported (labeling legitimately reads future bars). Time-window
-rolling (`rolling('5min')`) is backlogged and must NOT be restarted without an
-explicit owner confirmation — multi-timeframe work should run two tf-aware
-frames (Cumulator), not window tricks.
+The pandas-compatible window methods return results outside the directive cache.
+Centered windows can read later rows when assigning results to the center.
+Rolling windows take a row count. Time-frame cumulation groups bars by time.
 
 Differential method: every method × window/min_periods/center × NA patterns is
 compared against pandas 3 on well-conditioned data. Pinned divergences (volas
@@ -139,7 +136,7 @@ def test_ewm_decay_param_exclusivity():
             VS.ewm(**bad)
 
 
-# --- dtype rules (owner ruling: count/nunique int64, first/last dtype-kept) --
+# Count and nunique return int64. First and last preserve the source dtype.
 def test_count_nunique_are_int64():
     assert VS.rolling(5).count().dtype == "int64"
     assert VS.expanding().nunique().dtype == "int64"
@@ -241,14 +238,14 @@ def test_skew_survives_na_gap_with_low_min_periods():
     assert dense_tail.all() and not np.isnan(got[-1])
 
 
-# --- waived pandas members (recorded; restart needs explicit confirmation) ----
+# Public method sets after excluding unsupported pandas methods.
 def test_window_surface_set_equality():
     """Window surface differential: pandas's window-class member set
     minus the waived members minus pandas's config-echo attributes must EQUAL
     the volas member set — so a pandas addition, a volas addition, or a waiver
     drift all trip this single set equation (no per-name hasattr hunting)."""
     waived = {"apply", "agg", "aggregate", "pipe",   # arbitrary-Python-per-window
-              "win_type", "step", "on", "method", "closed"}  # owner waiver 2026-06-12
+              "win_type", "step", "on", "method", "closed"}
     cfg_echo = {"center", "min_periods", "window", "obj", "ndim", "exclusions"}
     pub = lambda o: {m for m in dir(o) if not m.startswith("_")}
     pr = pub(pd.Series(dtype="float64").rolling(2))
@@ -279,12 +276,22 @@ def test_new_directive_append_refresh_and_entries(directive):
     assert same_exact(head[directive].to_numpy(), want)  # incremental fold
 
 
-def test_time_window_rolling_backlogged():
-    """`rolling('5min')` / timedelta windows are BACKLOG by owner ruling —
-    restarting them requires explicit confirmation. Multi-timeframe work should
-    maintain two tf-aware frames (Cumulator), not window tricks."""
+def test_rolling_rejects_a_time_window_string():
     with pytest.raises(TypeError):
         VS.rolling("5min")
+
+
+def test_resending_a_preaggregated_seed_applies_the_fold_min_count():
+    seed = volas.DataFrame({
+        "ts": np.array(["2024-01-01T00:00"], dtype="datetime64[ns]"),
+        "volume": [2.0],
+    }).set_index("ts")
+    live = volas.DataFrame(seed, time_frame="5m", min_count=2)
+    assert live["volume"].iat[0] == 2.0
+
+    live.append(seed)
+    assert len(live) == 1
+    assert live["volume"].iat[0] is volas.NA
 
 
 def test_first_last_all_dtypes():

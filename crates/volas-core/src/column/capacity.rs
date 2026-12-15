@@ -438,7 +438,13 @@ impl Column {
         self.planned_growth_bytes(added, str_bytes, has_missing, replacement, true)
     }
 
-    pub(crate) fn visit_resident_allocations(&self, mut visit: impl FnMut(ResidentAllocation, u128)) {
+    pub(crate) fn visit_resident_allocations(&self, visit: impl FnMut(ResidentAllocation, u128)) {
+        self.visit_allocations_with_validity(&self.validity, visit);
+    }
+
+    pub(crate) fn visit_allocations_with_validity(
+        &self, validity: &Validity, mut visit: impl FnMut(ResidentAllocation, u128),
+    ) {
         dispatch_fixed_buffer!(
             &self.data,
             buffer => {
@@ -447,7 +453,7 @@ impl Column {
             },
             Str(buffer) => visit_string_allocations(buffer, &mut visit)
         );
-        if let Some((tail, words, tail_bytes, _)) = self.validity.resident_words() {
+        if let Some((tail, words, tail_bytes, _)) = validity.resident_words() {
             let (id, bytes) = resident_buffer(words);
             visit(id, bytes);
             visit(ResidentAllocation::ValidityTail(tail), tail_bytes);
@@ -632,7 +638,7 @@ impl Column {
         self.validity.prepare_growth_admitted(len, added, has_missing, replacement, admitted, slot)
     }
 
-    /// Bytes [`prepare_scatter`](Self::prepare_scatter) will require to make rows
+    /// Bytes required to make rows
     /// from `from` on (and their validity mask) exclusively writable.
     #[doc(hidden)]
     pub fn scatter_growth_bytes(&self, from: usize, has_missing: bool) -> Result<u128> {
@@ -647,18 +653,6 @@ impl Column {
             &self.data,
             b => b.growth_bytes(from, 0),
             Str(_s) => Err(VolasError::DType("cannot scatter in place into a string column".into()))
-        )
-    }
-
-    /// Fallibly make rows `[from, len)` exclusively writable without publishing
-    /// an all-valid bitmap on `self`, returning any staged bitmap for commit.
-    pub(crate) fn stage_scatter(&mut self, from: usize, has_missing: bool) -> Result<Option<Arc<crate::Bitmap>>> {
-        let bytes = self.scatter_growth_bytes(from, has_missing)?;
-        crate::materialization::with_single_admitted(
-            "column write bytes",
-            self.len(),
-            crate::BufferKind::Overhead { bytes },
-            |admitted, slot| self.stage_scatter_admitted(from, has_missing, admitted, slot),
         )
     }
 
@@ -680,21 +674,6 @@ impl Column {
 
     pub(crate) fn install_scalar_validity(&mut self, validity: crate::Validity) {
         self.validity = validity;
-    }
-
-    pub(crate) fn install_staged_validity(&mut self, staged: Option<Arc<crate::Bitmap>>) {
-        if !matches!(self.data, ColumnValues::Str(_)) {
-            debug_assert!(staged.as_ref().is_none_or(|b| b.len() >= self.len()));
-            self.validity.install_staged(staged);
-        }
-    }
-
-    /// Fallibly make rows `[from, len)` and their validity writable before an
-    /// immediate in-place scatter or tail write.
-    pub(crate) fn prepare_scatter(&mut self, from: usize, has_missing: bool) -> Result<()> {
-        let staged = self.stage_scatter(from, has_missing)?;
-        self.install_staged_validity(staged);
-        Ok(())
     }
 
     pub(crate) fn finish_growth(&mut self) {

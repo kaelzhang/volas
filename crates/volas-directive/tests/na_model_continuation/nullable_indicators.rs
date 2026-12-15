@@ -52,9 +52,12 @@ fn assert_indicator_continuation_with_clocks(expressions: &[&str], position_recu
             for cut in [1, 2, 37, 41, 42, 43, 89, 92, 93] {
                 let prior = capture(&data, &node, cut, options).unwrap().expect("typed seed or active state");
                 assert!(prior.state.is_some(), "{expression} used raw replay at {cut}");
-                let (tail, point) = execute_resume(
-                    &data, &node, &prior, cut..end, since, options, &mut MemoryBudget::host_default(),
-                ).unwrap_or_else(|error| panic!("{expression} at {cut}: {error}")).expect("range continuation");
+                let (tail, point) = {
+                    let budget = &mut MemoryBudget::host_default();
+                    let workspace = budget.workspace("directive resume");
+                    let frame = crate::operands::Frame::new(&data, &workspace).with_options(options);
+                    crate::exec_resume::resume::execute_resume_in(frame, &node, &prior, cut..end, since, budget)
+                }.unwrap_or_else(|error| panic!("{expression} at {cut}: {error}")).expect("range continuation");
                 assert_eq!(float_bits(&tail), float_bits(&full.slice(cut, end).unwrap()), "{expression} at {cut}");
                 assert_eq!(words_bits(point.state.as_deref().unwrap()), after, "{expression} state at {cut}");
             }
@@ -125,11 +128,15 @@ fn cumulative_lines_resume_across_independent_na_gaps() {
 fn raw_stochastic_lines_keep_typed_warmup_and_remain_stateless() {
     let data = nullable_bars();
     let options = IndicatorOptions::default();
-    let expected = eval(&data, "stochf.d:3,1,0");
-    for expression in ["rsv:3", "stochf.k:3"] {
+    let [high, low, close] = ["high", "low", "close"].map(|name| data.column(name).unwrap());
+    let rsv = volas_compute::IndicatorCodec::new(
+        volas_compute::IndicatorKernel::Rsv { period: 3 }, options,
+    ).unwrap().column(&[high, low, close], 0, &mut MemoryBudget::host_default()).unwrap();
+    let stochastic = eval(&data, "stochf.d:3,1,0");
+    for (expression, expected) in [("rsv:3", &rsv), ("stochf.k:3", &stochastic)] {
         let node = directive(expression);
         let (values, after, before) = execute_with_states(&data, &node, options).unwrap();
-        assert_same(&values, &expected);
+        assert_same(&values, expected);
         assert!(after.is_none() && before.is_none());
     }
 }
@@ -206,12 +213,20 @@ fn state_kernels_resume_with_priced_nullable_columns() {
             assert_eq!(point.raw_rows, 0, "{text}");
             let mut budget = MemoryBudget::with_cap(Some(1));
             let remaining = budget.remaining();
-            let result = execute_resume(&data, &node, &point, cut..end, since, options, &mut budget);
+            let result = {
+                let budget = &mut budget;
+                let workspace = budget.workspace("directive resume");
+                let frame = crate::operands::Frame::new(&data, &workspace).with_options(options);
+                crate::exec_resume::resume::execute_resume_in(frame, &node, &point, cut..end, since, budget)
+            };
             assert!(matches!(result, Err(VolasError::Memory(_))), "{text}");
             assert_eq!(budget.remaining(), remaining);
-            let (tail, next) = execute_resume(
-                &data, &node, &point, cut..end, since, options, &mut MemoryBudget::host_default(),
-            ).unwrap().unwrap();
+            let (tail, next) = {
+                let budget = &mut MemoryBudget::host_default();
+                let workspace = budget.workspace("directive resume");
+                let frame = crate::operands::Frame::new(&data, &workspace).with_options(options);
+                crate::exec_resume::resume::execute_resume_in(frame, &node, &point, cut..end, since, budget)
+            }.unwrap().unwrap();
             assert_eq!(float_bits(&tail), float_bits(&full.slice(cut, end).unwrap()), "{text}");
             assert!(next.state.is_some(), "{text}");
             assert_eq!(next.at, since + end - 1, "{text}");
@@ -228,25 +243,41 @@ fn momentum_converts_only_the_endpoints_it_reads() {
     let options = IndicatorOptions::default();
     let text = "mom:2";
     let node = directive(text);
-    let good = data.slice_data(0, 3).unwrap();
+    let prefix = data.slice_data(0, 3).unwrap();
+    assert!(matches!(execute(&prefix, &node, options), Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 1")));
+    let clean = DataFrame::new(
+        vec!["close".into()], vec![Column::i64(vec![1, 2, 4, large])], None,
+    ).unwrap();
+    let good = clean.slice_data(0, 3).unwrap();
     assert_eq!(float_bits(&execute(&good, &node, options).unwrap()), [None, None, Some(3.0f64.to_bits())]);
 
-    let prior = capture(&data, &node, 2, options).unwrap().unwrap();
-    let (ok, next) = resume(&data, &node, &prior, 2..3, 0);
+    let prior = capture(&good, &node, 2, options).unwrap().unwrap();
+    let (ok, next) = resume(&good, &node, &prior, 2..3, 0);
     assert_eq!(float_bits(&ok), [Some(3.0f64.to_bits())]);
-    let bad = execute_resume(&data, &node, &next, 3..4, 0, options, &mut MemoryBudget::host_default()).unwrap_err();
+    let bad = {
+        let budget = &mut MemoryBudget::host_default();
+        let workspace = budget.workspace("directive resume");
+        let frame = crate::operands::Frame::new(&clean, &workspace).with_options(options);
+        crate::exec_resume::resume::execute_resume_in(frame, &node, &next, 3..4, 0, budget)
+    }.unwrap_err();
     assert!(matches!(bad, VolasError::PrecisionLoss(ref message) if message.ends_with("at row 3")));
 
-    let mut cached = LiveFrame::new(data.slice_data(0, 2).unwrap()).unwrap();
+    let live_input = DataFrame::new(
+        vec!["close".into()], vec![Column::i64_from_options([None, Some(1), Some(large), Some(4), Some(8)])], None,
+    ).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let mut cached = LiveFrame::new(live_input.slice_data(0, 2).unwrap()).unwrap();
     let bound = install_for_step(&mut cached, text, options);
-    cached.append_rows(&data.slice_data(2, 3).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert!(matches!(advance_one(&mut cached, &bound).unwrap(), Some(Scalar::F64(value)) if value == 3.0));
+    cached.append_rows(&live_input.slice_data(2, 3).unwrap(), &mut budget).unwrap();
+    assert!(matches!(advance_one(&mut cached, &bound).unwrap(), Some(Scalar::NA(_))));
+    cached.append_rows(&live_input.slice_data(3, 4).unwrap(), &mut budget).unwrap();
+    assert_eq!(advance_one(&mut cached, &bound).unwrap(), Some(Scalar::F64(3.0)));
     let mut saved = cached.computed_state_binding(CACHE, false).unwrap().clone();
     assert_eq!(saved.phase, CheckpointPhase::Forming);
-    cached.append_rows(&data.slice_data(3, 4).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    cached.append_rows(&live_input.slice_data(4, 5).unwrap(), &mut budget).unwrap();
     saved.phase = CheckpointPhase::Closed;
     let bad = advance_one(&mut cached, &bound).unwrap_err();
-    assert!(matches!(bad, VolasError::PrecisionLoss(ref message) if message.ends_with("at row 3")));
+    assert!(matches!(bad, VolasError::PrecisionLoss(ref message) if message.ends_with("at row 4")));
     assert_eq!(cached.computed_state_binding(CACHE, false), Some(&saved));
 }
 
@@ -258,27 +289,31 @@ fn true_range_reads_the_previous_complete_bars_close() {
     for (first_close, expected_last) in [(large, None), (2, Some(5.0_f64)), (1, Some(6.0))] {
         let data = DataFrame::new(
             vec!["high".into(), "low".into(), "close".into()],
-            vec![Column::i64_from_options([Some(large), None, Some(7)]),
-                Column::i64(vec![large, 1, 3]), Column::i64(vec![first_close, 2, 5])],
+            vec![Column::i64_from_options([Some(8), Some(7), None, Some(7)]),
+                Column::i64(vec![0, 1, 1, 3]), Column::i64(vec![4, first_close, 2, 5])],
             None,
         ).unwrap();
         let mut cached = LiveFrame::new(data.slice_data(0, 1).unwrap()).unwrap();
         let node = install_for_step(&mut cached, text, options);
-        cached.append_rows(&data.slice_data(1, 2).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        assert!(advance_one(&mut cached, &node).unwrap().is_some());
-        assert_eq!(float_bits(cached.frame().column(CACHE).unwrap()), [None, None]);
+        let mut budget = MemoryBudget::host_default();
+        for row in 1..3 {
+            cached.append_rows(&data.slice_data(row, row + 1).unwrap(), &mut budget).unwrap();
+            assert!(advance_one(&mut cached, &node).unwrap().is_some());
+        }
+        let known = [None, Some(6.0f64.to_bits()), None];
+        assert_eq!(float_bits(cached.frame().column(CACHE).unwrap()), known);
 
-        cached.append_rows(&data.slice_data(2, 3).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+        cached.append_rows(&data.slice_data(3, 4).unwrap(), &mut budget).unwrap();
         let batch = execute(&data, &node, options);
         let step = advance_one(&mut cached, &node);
         if let Some(value) = expected_last {
-            let expected = [None, None, Some(value.to_bits())];
+            let expected = [known[0], known[1], known[2], Some(value.to_bits())];
             assert_eq!(float_bits(&batch.unwrap()), expected);
             assert!(step.unwrap().is_some());
             assert_eq!(float_bits(cached.frame().column(CACHE).unwrap()), expected);
         } else {
-            assert!(matches!(batch, Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 2")));
-            assert!(matches!(step, Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 2")));
+            assert!(matches!(batch, Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 1")));
+            assert!(matches!(step, Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 3")));
         }
     }
 }
@@ -323,11 +358,13 @@ fn cached_tr_and_willr_refresh_require_complete_hlc_observations() {
     )).unwrap();
     let tr_node = directive("tr");
     install(&mut cached_tr, &tr_node, options);
-    cached_tr.set_data_column_in(
-        "high",
-        f64_col(&[Some(10.0), None, None, None, None, Some(13.0), Some(14.0)]),
-        5,
-     &mut volas_core::MemoryBudget::host_default()).unwrap();
+    {
+        let values = f64_col(&[Some(10.0), None, None, None, None, Some(13.0), Some(14.0)]);
+        let budget = &mut volas_core::MemoryBudget::host_default();
+        cached_tr.stage_mutation_in(budget, |candidate, scope| {
+            candidate.stage_data_column_in("high", values, 5, scope)
+        }).and_then(|(candidate, ())| cached_tr.commit_staged_candidate(candidate, None, budget))
+    }.unwrap();
     refresh(&mut cached_tr);
     let tr_expected = [None, None, None, None, None, Some(4.0f64.to_bits()), Some(3.0f64.to_bits())];
     assert_eq!(float_bits(cached_tr.frame().column(CACHE).unwrap()), tr_expected);
@@ -342,11 +379,13 @@ fn cached_tr_and_willr_refresh_require_complete_hlc_observations() {
     )).unwrap();
     let willr_node = directive("willr:3");
     install(&mut cached_willr, &willr_node, options);
-    cached_willr.set_data_column_in(
-        "high",
-        f64_col(&[Some(10.0), Some(12.0), Some(11.0), Some(11.0), Some(11.0), Some(11.0), Some(11.0), Some(16.0), Some(16.0)]),
-        7,
-     &mut volas_core::MemoryBudget::host_default()).unwrap();
+    {
+        let values = f64_col(&[Some(10.0), Some(12.0), Some(11.0), Some(11.0), Some(11.0), Some(11.0), Some(11.0), Some(16.0), Some(16.0)]);
+        let budget = &mut volas_core::MemoryBudget::host_default();
+        cached_willr.stage_mutation_in(budget, |candidate, scope| {
+            candidate.stage_data_column_in("high", values, 7, scope)
+        }).and_then(|(candidate, ())| cached_willr.commit_staged_candidate(candidate, None, budget))
+    }.unwrap();
     refresh(&mut cached_willr);
     assert_eq!(float_bits(cached_willr.frame().column(CACHE).unwrap())[7], Some((-50.0f64).to_bits()));
     assert_same(cached_willr.frame().column(CACHE).unwrap(), &eval(cached_willr.frame(), "willr:3"));
@@ -425,9 +464,12 @@ fn efi_directive_honors_recursive_clock_positions_on_batch_resume_and_step() {
         assert_eq!(float_bits(&batch), expected, "{recursive_clock:?} batch");
 
         let prior = capture(&data, &node, 4, options).unwrap().expect("efi checkpoint before NA gap");
-        let (tail, _) = execute_resume(
-            &data, &node, &prior, 4..data.height(), 0, options, &mut MemoryBudget::host_default(),
-        ).unwrap().expect("efi range resume");
+        let (tail, _) = {
+            let budget = &mut MemoryBudget::host_default();
+            let workspace = budget.workspace("directive resume");
+            let frame = crate::operands::Frame::new(&data, &workspace).with_options(options);
+            crate::exec_resume::resume::execute_resume_in(frame, &node, &prior, 4..data.height(), 0, budget)
+        }.unwrap().expect("efi range resume");
         assert_eq!(float_bits(&tail), expected[4..], "{recursive_clock:?} resume");
 
         let mut cached = LiveFrame::new(data.slice_data(0, 4).unwrap()).unwrap();

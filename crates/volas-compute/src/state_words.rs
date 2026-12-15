@@ -42,13 +42,13 @@ impl StateWords {
     }
 
     /// Preserve the other owner's credit when this range enters a holder.
-    /// The caller has already accounted for the source block in the workspace.
+    /// `resident` accounts for the source storage still outside the budget.
     #[doc(hidden)]
-    pub fn own_shared_credit_in(&mut self, budget: &mut MemoryBudget) -> Result<()> {
+    pub fn own_shared_credit_in(&mut self, resident: u128, budget: &mut MemoryBudget) -> Result<()> {
         if self.block.has_shared_budget_credit() {
             let len = self.len();
             let bytes = Self::OWNED_HEADER_BYTES + len as u128 * 8;
-            let mut workspace = StateWorkspace::admit("checkpoint snapshots", 0, bytes, budget)?;
+            let mut workspace = StateWorkspace::admit("checkpoint snapshots", resident, bytes, budget)?;
             let mut reservation = workspace.claim(len, bytes)?;
             let mut words = reservation.alloc_vec(len)?;
             words.extend_from_slice(self);
@@ -243,6 +243,7 @@ pub struct StateWordArena {
     ranges: Vec<(usize, Range<usize>)>,
     allocated_words: usize,
     max_words: usize,
+    uniform_width: Option<usize>,
     workspace: StateWorkspace,
     _metadata_charge: StateCharge,
 }
@@ -285,7 +286,7 @@ impl StateWordArena {
         let bytes = Self::metadata_bytes(states).saturating_add(words as u128 * 8);
         workspace.check(states, bytes)?;
         let workspace = StateWorkspace::within("checkpoint snapshots", &workspace)?;
-        Self::new(states, words, states, workspace)
+        Self::new(states, words, states, None, workspace)
     }
 
     /// Start the arena for a pass whose checkpoint width is fixed.
@@ -297,7 +298,7 @@ impl StateWordArena {
         validate_checkpoint_layout::<f64>(width)?;
         workspace.check(states, Self::uniform_bytes(states, width).0)?;
         let workspace = StateWorkspace::within("checkpoint snapshots", &workspace)?;
-        Self::new(states, words, chunks, workspace)
+        Self::new(states, words, chunks, Some(width), workspace)
     }
 
     fn validate_directory(states: usize, chunks: usize) -> Result<()> {
@@ -305,13 +306,13 @@ impl StateWordArena {
         validate_checkpoint_layout::<StateShare<Vec<f64>>>(chunks)
     }
 
-    fn new(states: usize, words: usize, chunks: usize, mut workspace: StateWorkspace) -> Result<Self> {
+    fn new(states: usize, words: usize, chunks: usize, uniform_width: Option<usize>, mut workspace: StateWorkspace) -> Result<Self> {
         let mut reservation = workspace.claim(states, Self::directory_bytes(states, chunks))?;
         let ranges = reservation.alloc_vec(states)?;
         let chunks = reservation.alloc_vec(chunks)?;
         let charge = reservation.charge();
         drop(reservation);
-        Ok(Self { ranges, chunks, allocated_words: 0, max_words: words, workspace, _metadata_charge: charge })
+        Ok(Self { ranges, chunks, allocated_words: 0, max_words: words, uniform_width, workspace, _metadata_charge: charge })
     }
 
     /// Existing arena bytes that the destination workspace has not already funded.
@@ -345,6 +346,9 @@ impl StateWordArena {
     /// every allocation made for that range is released.
     pub fn try_write(&mut self, width: usize, write: impl FnOnce(&mut StateWordWriter<'_>) -> Result<bool>) -> Result<bool> {
         validate_checkpoint_layout::<f64>(width)?;
+        if self.uniform_width.is_some_and(|maximum| width > maximum) {
+            return Err(VolasError::Value("checkpoint width exceeds the uniform plan".into()));
+        }
         if self.ranges.len() == self.ranges.capacity() {
             return Err(VolasError::Value("checkpoint rows exceed the directive plan".into()));
         }
@@ -551,8 +555,30 @@ mod arena_tests {
             }
             let available = bytes.saturating_add(Self::WORDS as u128 * 8).min(budget.limit());
             let workspace = StateWorkspace::admit("checkpoint snapshots", 0, available, &mut budget)?;
-            Self::new(states, words, states, workspace)
+            Self::new(states, words, states, None, workspace)
         }
+    }
+
+    #[test]
+    fn uniform_arena_checks_each_record_before_encoding() {
+        let mut budget = MemoryBudget::with_cap(Some(1 << 12));
+        let mut plan = volas_core::MaterializationPlan::new("uniform records", 2);
+        let publication = (2 * size_of::<StateWords>()) as u128;
+        let slot = plan.push_workspace(0, StateWordArena::uniform_bytes(2, 2).0 + publication);
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        let workspace = admitted.workspace(slot).unwrap();
+        admitted.finish();
+        let mut arena = StateWordArena::try_with_uniform_workspace(2, 2, workspace).unwrap();
+        let before = arena.allocated_bytes();
+        assert!(matches!(arena.try_write(3, |_| panic!("a wide record reached its encoder")), Err(VolasError::Value(_))));
+        assert_eq!(arena.allocated_bytes(), before);
+        assert_eq!(arena.iter().count(), 0);
+        assert!(arena.try_write(2, |writer| { writer.push(5.0)?; Ok(true) }).unwrap());
+        assert!(arena.try_write(2, |writer| { writer.extend([6.0, 7.0])?; Ok(true) }).unwrap());
+        let states = arena.finish().unwrap();
+        assert_eq!(&*states[0], &[5.0]);
+        assert_eq!(&*states[1], &[6.0, 7.0]);
     }
 
     #[cfg(volas_test_work)]

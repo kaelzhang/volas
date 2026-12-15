@@ -82,7 +82,7 @@ fn adxr_ring_snapshot_roundtrip_with_na_rows() {
     codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     let mut seeds = vec![RingSeed::default(); layouts.len()];
     codec.seed_ring(&prefix.after, &mut seeds).unwrap();
-    let mut state_ws = StateWorkspace::admit_host("adxr na ring", 0, 1 << 20).unwrap();
+    let mut state_ws = StateWorkspace::admit("adxr na ring", 0, 1 << 20, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut res = state_ws
         .claim(1, RingBuffer::required_bytes(&layouts).unwrap())
         .unwrap();

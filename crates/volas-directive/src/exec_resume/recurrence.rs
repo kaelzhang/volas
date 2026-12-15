@@ -201,7 +201,8 @@ pub(crate) fn kernel(cmd: &super::BoundCommand<'_>) -> Result<Option<IndicatorKe
                 IndicatorKernel::FiniteComposition(composition)
             }
         }
-        ("rsv" | "stoch" | "stochf" | "stochrsi", sub) => {
+        ("rsv", _) => IndicatorKernel::Rsv { period: p(0) },
+        ("stoch" | "stochf" | "stochrsi", sub) => {
             let (period, stages, rsi_period) = match (cmd.name, sub) {
                 ("stoch", Some("d")) => {
                     (p(0), [Some(ma(p(1), p(2))?), Some(ma(p(3), p(4))?)], None)
@@ -644,7 +645,7 @@ pub(super) fn collect_rows(
     }
     let valid = Validity::from_valid_iter(values.len(), valid)?;
     if dtype == DType::Bool {
-        let bools: Vec<bool> = values.into_iter().map(|v| v != 0.0).collect();
+        let bools: Vec<bool> = values.into_iter().map(volas_compute::resume::decode_bool_word).collect();
         Column::bool_with(bools, valid).map(Some)
     } else {
         Column::f64_with(values, valid).map(Some)
@@ -803,7 +804,7 @@ pub(super) fn finish_cache_resume<S>(
     drop(state);
     let valid = Validity::from_valid_iter(rows.len(), valid)?;
     let output = if dtype == DType::Bool {
-        let bools: Vec<bool> = values.into_iter().map(|v| v != 0.0).collect();
+        let bools: Vec<bool> = values.into_iter().map(volas_compute::resume::decode_bool_word).collect();
         Column::bool_with(bools, valid)?
     } else {
         Column::f64_with(values, valid)?

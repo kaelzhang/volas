@@ -31,7 +31,10 @@ fn a_declined_replay_publication_keeps_the_cached_column() {
     let pending = checkpoints::raw_state(&df, &node, 0, 2, &[10.0]);
     checkpoints::install_words(&mut df, name, &node, Column::f64(vec![-10.0; 8]),
         [Some(volas_compute::StateWords::from_vec_in(vec![12.0], &mut volas_core::MemoryBudget::host_default()).unwrap()), Some(volas_compute::StateWords::from_vec_in(vec![11.0], &mut volas_core::MemoryBudget::host_default()).unwrap())], Vec::new());
-    df.set_computed_checkpoint(name, Ok(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    {
+        let boundary = point;
+        crate::live::active_boundary_fixtures::seed(&mut df, name, boundary, &mut volas_core::MemoryBudget::host_default())
+    }.unwrap();
     checkpoints::publish_pending(&mut df, name, pending, &mut volas_core::MemoryBudget::host_default()).unwrap();
     df.install_window(volas_directive::live::WindowState::new(3, 2).unwrap(), &mut MemoryBudget::host_default()).unwrap();
     checkpoints::revisit_close_from(&mut df, 3, &mut MemoryBudget::host_default());
@@ -112,7 +115,10 @@ fn cached_replay_frame() -> (LiveFrame, Ast) {
         &mut MemoryBudget::host_default(),
     )
     .unwrap();
-    live.set_computed_checkpoint(NAME, Ok(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    {
+        let boundary = point;
+        crate::live::active_boundary_fixtures::seed(&mut live, NAME, boundary, &mut volas_core::MemoryBudget::host_default())
+    }.unwrap();
     checkpoints::publish_pending(&mut live, NAME, pending, &mut volas_core::MemoryBudget::host_default()).unwrap();
     live.install_window(volas_directive::live::WindowState::new(3, 2).unwrap(), &mut MemoryBudget::host_default()).unwrap();
     checkpoints::revisit_close_from(&mut live, 3, &mut MemoryBudget::host_default());

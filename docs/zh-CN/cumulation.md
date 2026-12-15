@@ -119,7 +119,7 @@ with_amount.cumulate('1h', cumulators={'amount': 'sum'})
 
 #### 看着正在形成的 bar 长大
 
-从上面的 1 分钟 `df` 出发，一根一根构建 5 分钟 frame。先用 `00:00` bar 播种（`DataFrame(df.iloc[0:1], time_frame='5m')` 也以同样方式播种：它的最后一行就是正在形成的 bar），再折叠进 `00:01`。两者都落在同一个 `00:00`–`00:05` 窗口内，所以 frame 仍然只有**一** 行，也就是那根正在形成的 bar；它已经被更新（`high` 涨到 `332.0`，`close` 到 `331.0`，`volume` 已求和）：
+从上面的 1 分钟 `df` 出发，一根一根构建 5 分钟 frame。先用 `00:00` bar 播种，再折叠进 `00:01`。对这根 OHLCV bar 和默认选项，`DataFrame(df.iloc[0:1], time_frame='5m')` 显示相同的初始 bar。两根细 bar 都落在同一个 `00:00`–`00:05` 窗口内，所以 frame 仍然只有**一**行，也就是那根正在形成的 bar（`high` 涨到 `332.0`，`close` 到 `331.0`，`volume` 已求和）：
 
 ```py
 cum = df.iloc[0:1].cumulate('5m')   # 用 00:00 bar 播种 5m frame
@@ -167,13 +167,15 @@ date
 下面两个性质让它适合实时数据流：
 
 - **指标是惰性的，并且读取时保持最新。** `append` 不做任何重算，只把依赖的 directive 列标记为过期（它们的有效行游标落后于 frame 高度）。真正的重算发生在你 **读取** `cum['ema:9']`（或任何 directive）时：只刷新过期尾部，即 `O(lookback)`，不是整列重算；计算对象包含正在形成的那一行，结果与一次性「先累积再计算」逐位相同。（`to_numpy()` 这类批量读取不会自动刷新；请先调用 `cum.fulfill()`，或者直接读取一次 directive。）
-- **重发最新一根细 bar 会替换该 bar。**如果时间戳早于最新一根细 bar，`append` 抛出 `ValueError`，frame 保持原状。重发一根与 frame 自身时间框相同的 bar（这里是 `5m`，时间戳为 `00:05`），在未收口周期仅保留这一根 bar 时会替换整行正在形成的 bar。
+- **重发最新一根细 bar 会替换该 bar。**如果时间戳早于最新一根细 bar，`append` 抛出 `ValueError`，frame 保持原状。重发一根与 frame 自身时间框相同的 bar（这里是 `5m`，时间戳为 `00:05`），在未收口周期仅保留这一根 bar 时会替换整行正在形成的 bar。替换时应用折叠选项，因此原样重发也可能改变预聚合种子行的显示值。
 
 API 概览见[实时累积](../../README.zh-CN.md#实时累积一个-tf-aware-dataframe)。
 
 目标周期与源 frame 相同时，`cumulate` 比较每个数据列的有效聚合规则：相同则复制数据列并保留未收口周期的细 bar，不同则在任何变更前报错。省略覆盖项仍使用 OHLCV 默认规则；缓存指标列不携带到结果。
 
 `cumulate` 和实时折叠默认跳过 NA。当参与数低于 `min_count=1` 时输出 NA。有效 NaN 默认传播，也可用 `nan_policy="omit"` 排除，或用 `"raise"` 报错。正负无穷作为有效值参与。 `count` 统计有效位，包含有效 NaN 和无穷。构造实时框架时也可传入 `skipna`、`min_count` 和 `nan_policy`。
+
+`DataFrame(data, time_frame=...)` 的输入是预聚合行，构造时按传入值显示。追加新细 bar 或重发最新 bar 时才应用折叠选项。例如，预聚合种子行的 `volume=2.0` 在 `min_count=2` 时仍显示 `2.0`。原样重发这根唯一的 bar 后，该周期只有一个参与值，因此显示 `NA`。
 
 批量累积会在分配缓冲区前，一并检查已收口结果、未收口的细 bar 和两份聚合检查点所需的内存。无法预留时抛出 `MemoryError`。实时翻期若无法预留新周期行，也会在改变正在形成的周期前抛出 `MemoryError`。
 
@@ -215,7 +217,7 @@ df.cumulate(TimeFrame.m5)     # 与 df.cumulate('5m') 相同
 
 Rust 的 `volas::time::aggregate_period` 要求非空 frame，其受检 DatetimeIndex 严格递增且不含 NaT，所有 bar 须属于同一网格周期。无效周期输入返回 `VolasError::Value`。`Agg::reduce` 拒绝越界位置。空选择默认返回 `NA`，`Agg::Count` 返回 `0`，`Agg::Sum` 在 `min_count=0` 时也返回 `0`。
 
-`Cumulator::from_frame` 接受带合法 DatetimeIndex 的空批次，用来保留初始 schema，等待首个周期。增量 `Cumulator::append` 要求非空输入。`into_frame` 返回独立的聚合结果，`into_parts` 还返回开放周期的细 bar 持有者，后者在调用方账本上保有驻留预留。 [Rust 累积接口](../../crates/volas/README.zh-CN.md#时间框架累积ohlcv-重采样)
+`Cumulator::from_frame_in_budget(&fine, tf, spec, &mut budget)` 摄入初始 datetime 批次，并在调用方账本上预留驻留存储。`Cumulator::from_frame` 使用宿主机物理内存上限。两个构造器均接受带合法 DatetimeIndex 的空批次，用来保留初始 schema，等待首个周期。增量 `Cumulator::append` 要求非空输入。`into_frame` 返回独立的聚合结果，`into_parts` 还返回开放周期的细 bar 持有者，后者在调用方账本上保有驻留预留。 [Rust 累积接口](../../crates/volas/README.zh-CN.md#时间框架累积ohlcv-重采样)
 
 空的时间帧在派生及 pickle 往返后仍保留细 bar 的列序、dtype 和时间索引。首次追加按原始 schema 准入，例如源列为 `float32` 时，`count` 的显示列为 `int64`，追加值仍须满足 `float32` 的范围。
 

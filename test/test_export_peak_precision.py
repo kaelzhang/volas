@@ -82,14 +82,18 @@ def test_narrow_text_export_models_the_actual_boxing_stage(target, host_cap_libr
         got = oversized.to_numpy(dtype=target)
         expected = np.full(NARROW_ROWS, b"0" if target == "S1" else "0", dtype=target)
         np.testing.assert_array_equal(got, expected)
-    plan, peak = _plan_and_peak(
-        _narrow_setup(NARROW_ROWS, True, width) + f"\nkw = {kwargs}",
-        f"s._export_plan({export!r}, **kw)",
-        "s.to_numpy(**kw)",
+    measure_export = dict(
+        setup=_narrow_setup(NARROW_ROWS, True, width) + f"\nkw = {kwargs}",
+        plan=f"s._export_plan({export!r}, **kw)",
+        statement="s.to_numpy(**kw)",
         warmup='volas.Series.from_arrow(pa.array(["1"])).to_numpy(**kw)',
-        repeats=1024 if not boxed else 1,
     )
+    plan, peak = _plan_and_peak(**measure_export, repeats=1 if boxed else 1024)
     assert within_plan(peak, plan), (target, plan, peak, peak / plan)
+    if boxed:
+        repeated_plan, average = _plan_and_peak(**measure_export, repeats=3)
+        assert repeated_plan == plan
+        assert within_plan(average, plan), (target, plan, average, average / plan)
     # A direct write holds only its output; a boxed conversion holds the
     # 1041-byte boxes, far past its narrow output.
     if boxed:

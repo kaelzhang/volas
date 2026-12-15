@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "../../volas-core/tests/support/allocation.rs"]
+mod allocation;
+
 use volas_compute::IndicatorOptions;
 use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
 use volas_directive::live::{ANCHOR_CHUNK_POINTS, ANCHOR_SPACING};
@@ -262,4 +266,75 @@ fn try_clone_under_tiny_budget_errors_and_leaves_frame_unchanged() {
     assert_eq!(live.height(), rows);
     assert_eq!(f64_slice(live.frame(), "close", 0, rows), values);
     assert_eq!(f64_slice(live.frame(), "ema:3", 0, rows), expected_ema);
+}
+
+#[test]
+fn bounded_options_classify_empty_declarations_after_the_window_check() {
+    use volas_directive::live::{BoundedError, BoundedLookback, BoundedOptions};
+
+    assert!(matches!(
+        BoundedOptions::new(4, BoundedLookback::Directives(Vec::new()), Default::default()),
+        Err(BoundedError::EmptyDirectives)
+    ));
+    assert!(matches!(
+        BoundedOptions::new(0, BoundedLookback::Directives(Vec::new()), Default::default()),
+        Err(BoundedError::Core(VolasError::Value(message))) if message == "window must be a positive integer"
+    ));
+}
+
+#[test]
+fn evaluated_output_remains_funded_until_presentation_returns() {
+    let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+    let live = LiveFrame::new(close_frame(&[2.0, 4.0, 8.0, 16.0])).unwrap();
+    let before = budget.committed();
+    let result = live.with_evaluated_visible_in(
+        "close+1", None, Default::default(), &mut budget,
+        |column, scope| {
+            assert_eq!(column.as_f64().unwrap(), &[3.0, 5.0, 9.0, 17.0]);
+            assert!(scope.committed() >= before + 2 * 4 * 8);
+            scope.check_transient(4, scope.remaining() + 1, "result presentation")
+        },
+        VolasError::from,
+    );
+    assert!(matches!(result, Err(VolasError::Memory(_))));
+    assert_eq!(budget.committed(), before);
+    assert_eq!(live.frame().column("close").unwrap().as_f64().unwrap(), &[2.0, 4.0, 8.0, 16.0]);
+    let len = live.with_evaluated_visible_in(
+        "close+1", None, Default::default(), &mut budget,
+        |column, _| {
+            assert_eq!(column.as_f64().unwrap(), &[3.0, 5.0, 9.0, 17.0]);
+            Ok(column.len())
+        },
+        VolasError::from,
+    ).unwrap();
+    assert_eq!(len, 4);
+    assert_eq!(budget.committed(), before);
+}
+
+#[test]
+fn hidden_history_cast_refusal_preserves_the_memory_diagnostic_and_rows() {
+    use volas_directive::live::WindowState;
+
+    let mut live = LiveFrame::with_window(
+        close_frame(&vec![1.0; 130]), WindowState::new(2, 128).unwrap(),
+    ).unwrap();
+    let original = live.frame().column("close").unwrap().storage_identity();
+    assert_eq!(live.logical_range(), (128, 2));
+    let mut tight = MemoryBudget::with_cap(Some(8_000));
+    let (result, fired) = allocation::refuse_next_layout(
+        128 * size_of::<f32>(), align_of::<f32>(),
+        || live.assign_column_with_tf("close", Column::f32(vec![2.0, 3.0]), None, &mut tight),
+    );
+    assert!(fired, "the hidden cast must reach its output allocation");
+    assert!(matches!(&result, Err(VolasError::Memory(message))
+        if message.contains("lossless cast bytes") && !message.contains("cannot hold exactly")), "{result:?}");
+    assert_eq!(live.frame().column("close").unwrap().storage_identity(), original);
+    assert_eq!(tight.committed(), 0);
+    let mut budget = MemoryBudget::host_default();
+    live.assign_column_with_tf("close", Column::f32(vec![2.0, 3.0]), None, &mut budget).unwrap();
+    let volas_core::ColumnView::F32(values, _) = live.frame().column("close").unwrap().view() else {
+        panic!("expected float32 close values");
+    };
+    assert!(values[..128].iter().all(|&value| value == 1.0));
+    assert_eq!(&values[128..], &[2.0, 3.0]);
 }

@@ -588,7 +588,8 @@ def test_materialization_admission_edges_and_mixed_dtypes():
         assert len(all7[name].unique()) == 2
 
 
-def test_visible_window_allocation_refusal_reaches_every_value_reader(tmp_path, host_cap_library):
+@pytest.mark.parametrize("irregular", [False, True], ids=["range", "irregular"])
+def test_scalar_window_reads_do_not_consume_the_bulk_copy_refusal(tmp_path, host_cap_library, irregular):
     import os
     import platform
     import shlex
@@ -609,6 +610,10 @@ static _Thread_local size_t hits;
 void refuse_size(size_t bytes) {
     rejected_size = bytes;
     hits = 0;
+}
+
+size_t armed_refusal_size(void) {
+    return rejected_size;
 }
 
 size_t refusal_hits(void) {
@@ -664,15 +669,46 @@ void *PROBE(size_t size) {
 
             fault = ctypes.CDLL({str(library)!r})
             fault.refuse_size.argtypes = [ctypes.c_size_t]
+            fault.armed_refusal_size.restype = ctypes.c_size_t
             fault.refusal_hits.restype = ctypes.c_size_t
-            frame = volas.DataFrame(
-                {{"close": np.arange(8000, dtype=np.float64)}}, window=4079, max_lookback=3921,
+            irregular = {irregular!r}
+            index_options = (
+                {{"index": 100 + 4 * np.arange(8000) + np.arange(8000) % 3}}
+                if irregular else {{}}
             )
-            assert frame.iat[0, 0] == frame.at[3921, "close"] == 3921.0
+            first, hidden = (15784, 100) if irregular else (3921, 0)
+            frame = volas.DataFrame(
+                {{"close": np.arange(8000, dtype=np.float64)}},
+                window=4079, max_lookback=3921, **index_options,
+            )
+            import pytest
+            assert frame.iat[0, 0] == frame.at[first, "close"] == 3921.0
             before = pickle.dumps(frame)
+            fault.refuse_size(32_632)
+            assert frame.iat[0, 0] == 3921.0
+            assert frame.at[first, "close"] == 3921.0
+            assert fault.armed_refusal_size() == 32_632
+            with pytest.raises(IndexError):
+                frame.iat[4079, 0]
+            with pytest.raises(IndexError):
+                frame.iat[0, 1]
+            with pytest.raises(KeyError):
+                frame.at[hidden, "close"]
+            with pytest.raises(MemoryError, match="frame slice bytes"):
+                frame.to_numpy()
+            assert fault.refusal_hits() == 1
+            assert pickle.dumps(frame) == before
+            if irregular:
+                for labels, expected in (
+                    ([15784], [3922.0, 3923.0]),
+                    ([15789], [3921.0, 3923.0]),
+                    (frame.index.tolist() + [frame.index[0]], []),
+                ):
+                    fault.refuse_size(32_632)
+                    selected = frame.drop(labels)
+                    assert fault.refusal_hits() == 0
+                    assert selected["close"].to_list()[:2] == expected
             readers = {{
-                "at": lambda: frame.at[3921, "close"],
-                "iat": lambda: frame.iat[0, 0],
                 "csv": frame.to_csv,
                 "arrow": frame.__arrow_c_stream__,
                 "pandas": frame.to_pandas,
@@ -691,5 +727,6 @@ void *PROBE(size_t size) {
                     assert fault.refusal_hits() == 1, reader
                 assert pickle.dumps(frame) == before, reader
                 assert frame.iat[0, 0] == 3921.0, reader
+                assert frame.at[first, "close"] == 3921.0, reader
         """, host_cap_library, pages=1_048_576 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]

@@ -226,7 +226,7 @@ pub(crate) fn write_computed<'py>(
                 }
                 if !point.stage_history().is_empty() {
                     let stages = point.stage_history().iter().map(|stage| {
-                        Ok((PyList::new(py, stage.positions.iter().copied())?, column_state(py, &stage.input)?))
+                        Ok((PyList::new(py, stage.positions().iter().copied())?, column_state(py, stage.input())?))
                     }).collect::<PyResult<Vec<_>>>()?;
                     record.set_item("stages", stages)?;
                 }
@@ -502,7 +502,26 @@ impl<'py> LeadPlan<'py> {
     }
 }
 
-type StagePlan<'py> = (Vec<usize>, ColumnPlan<'py>);
+enum StagePlan<'py> {
+    Input(Vec<usize>, ColumnPlan<'py>),
+    State(ColumnPlan<'py>),
+}
+
+impl StagePlan<'_> {
+    fn positions(&self) -> &[usize] {
+        match self {
+            Self::Input(positions, _) => positions,
+            Self::State(_) => &[],
+        }
+    }
+
+    fn materialize(self) -> PyResult<StageHistory> {
+        Ok(match self {
+            Self::Input(positions, plan) => StageHistory::Input { positions, column: plan.materialize()? },
+            Self::State(plan) => StageHistory::State(plan.materialize()?),
+        })
+    }
+}
 
 fn admit_positions(
     value: &Bound<'_, PyAny>, budget: &mut PickleBudget,
@@ -562,6 +581,7 @@ fn admit_stages<'py>(
         };
         let positions = admit_positions(&positions, budget, limit, binding.covered.clone())?;
         let plan = budget.admit_live(|budget| ColumnPlan::inspect(&input, budget))?;
+        let raw = matches!(&layout, CheckpointStageLayout::Window(_));
         let valid = match layout {
             CheckpointStageLayout::Window(_) => plan.len() == positions.len(),
             CheckpointStageLayout::State(width) => {
@@ -573,7 +593,7 @@ fn admit_stages<'py>(
             })?,
         };
         if !valid { return Err(invalid()); }
-        stages.push((positions, plan));
+        stages.push(if raw { StagePlan::Input(positions, plan) } else { StagePlan::State(plan) });
         Ok::<_, PyErr>(())
     })?;
     Ok(stages)
@@ -609,8 +629,8 @@ impl CheckpointPlan<'_> {
                 match positions {
                     Some(positions) => {
                         let mut inputs = volas_core::reserve_rows(stages.len(), "checkpoint window stages").map_err(pyerr)?;
-                        for (positions, input) in stages {
-                            inputs.push(StageHistory { positions, input: input.materialize()? });
+                        for stage in stages {
+                            inputs.push(stage.materialize()?);
                         }
                         Checkpoint::with_window_history_in(binding, columns, positions, inputs, generations, budget)
                     }
@@ -790,7 +810,7 @@ impl<'py> ComputedPlan<'py> {
                         let positions = if packed {
                             Some(admit_positions(
                                 &entry(point, "positions")?, budget,
-                                volas_directive::lookback::lookback(node).max(1), binding.covered.clone(),
+                                volas_directive::exec::checkpoint_raw_row_limit(node, binding.options, true), binding.covered.clone(),
                             )?)
                         } else {
                             None
@@ -807,7 +827,7 @@ impl<'py> ComputedPlan<'py> {
                         let generations = if let Some(positions) = &positions {
                             let items = entry(point, "generations")?;
                             let items = items.cast_exact::<PyList>()?;
-                            let coordinates = positions.iter().chain(stages.iter().flat_map(|(rows, _)| rows));
+                            let coordinates = Checkpoint::observation_coordinates(positions, stages.iter().map(StagePlan::positions));
                             let count = items.len();
                             if count == 0 || count > coordinates.clone().count() {
                                 return Err(field("checkpoint.generations"));
@@ -827,7 +847,7 @@ impl<'py> ComputedPlan<'py> {
                                 let token = read_source(&run.get_item(1)?)?;
                                 generations.push(ObservationGeneration { end, token });
                             }
-                            if !ObservationGeneration::matches(&generations, coordinates.copied(), |row| {
+                            if !ObservationGeneration::matches(&generations, coordinates, |row| {
                                 source_history.generation_at(row)
                             }) {
                                 return Err(field("checkpoint.generations"));

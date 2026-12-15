@@ -135,7 +135,36 @@ impl<'a> QuotientSum<'a> {
         if self.special != 0.0 || self.terms().is_empty() {
             return Ok(self.special);
         }
-        self.try_into_limb_rational(budget)?.try_round(budget)
+        match self.terms() {
+            [ExactTerm::WeightedRatio { num, den, weight }] => {
+                Self::try_project_weighted_ratio(&WideSum::from_wide(*num), &WideSum::from_wide(*den), *weight, budget)
+            }
+            [ExactTerm::WeightedSumRatio { parts, weight }]
+                if 2 * parts.0.word_count() + 4 * parts.1.word_count() <= WideSum::INLINE_WORDS =>
+            {
+                let _terms = self.projection_charge(budget)?;
+                Self::try_project_weighted_ratio(&parts.0, &parts.1, *weight, budget)
+            }
+            _ => self.try_into_limb_rational(budget)?.try_round(budget),
+        }
+    }
+
+    /// Round a single weighted exact ratio. Small input expansions need no spill.
+    #[doc(hidden)]
+    pub fn try_project_weighted_ratio(
+        numerator: &WideExpansion<'_>, denominator: &WideExpansion<'_>,
+        weight: Wide, budget: &SpillBudget,
+    ) -> Result<f64, SpillExhausted> {
+        if denominator.is_empty() || !numerator.is_finite() || !denominator.is_finite() || !weight.is_finite() {
+            return Ok((numerator.sign_f64() / denominator.sign_f64()) * weight.parts().0);
+        }
+        if numerator.is_empty() || weight.is_zero() { return Ok(0.0); }
+        let mut weighted = WideExpansion::with_budget(budget);
+        let mut factor = WideExpansion::with_budget(budget);
+        factor.try_add_bounded(weight)?;
+        weighted.try_add_product(numerator, &factor, 1.0)?;
+        weighted.compress();
+        QuotientSum::try_ratio_of_expansions(&weighted, denominator.try_copy_in(budget)?)
     }
 
     fn try_push_term(
@@ -328,22 +357,40 @@ impl<'a> CenteredQuotientSums<'a> {
         }
     }
 
+    pub(crate) fn try_clone(&self) -> Result<Self, SpillExhausted> {
+        Ok(Self {
+            sx: self.sx.try_clone()?,
+            sy: self.sy.try_clone()?,
+            sxx: self.sxx.try_clone()?,
+            sxy: self.sxy.try_clone()?,
+            mx: self.mx.try_clone()?,
+            my: self.my.try_clone()?,
+            ex: self.ex.try_clone()?,
+            ey: self.ey.try_clone()?,
+        })
+    }
+
     /// Add `(x, y)` to the window.
-    #[cold]
-    #[inline]
     pub fn try_add(&mut self, x: Quotient, y: Quotient) -> Result<(), SpillExhausted> {
         self.try_update(x, y, 1.0)
     }
 
     /// Remove a previously added `(x, y)` from the window.
-    #[cold]
-    #[inline]
+    #[cfg(test)]
     pub fn try_sub(&mut self, x: Quotient, y: Quotient) -> Result<(), SpillExhausted> {
         self.try_update(x, y, -1.0)
     }
 
-    #[cold]
     fn try_update(&mut self, x: Quotient, y: Quotient, sign: f64) -> Result<(), SpillExhausted> {
+        let mut candidate = self.try_clone()?;
+        candidate.stage_terms(x, y, sign)?;
+        *self = candidate;
+        Ok(())
+    }
+
+    // Used only on a candidate whose owning transaction can discard it.
+    #[cold]
+    pub(crate) fn stage_terms(&mut self, x: Quotient, y: Quotient, sign: f64) -> Result<(), SpillExhausted> {
         let signed = |w: Wide| Wide::new(w.parts().0 * sign, w.parts().1);
         let (xw, xe, xa) = x.expand();
         let (yw, ye, ya) = y.expand();

@@ -73,44 +73,48 @@ fn term(row: usize, budget: &SpillBudget) -> Result<Option<QuotientSum<'_>>, Spi
 #[test]
 fn exact_division_admits_live_limbs_before_mutation() {
     let divisor = WideSum::of(7.0);
-    let ample = SpillBudget::new(u128::MAX);
-    let prepare = || {
-        let mut sum = SlidingQuotientSum::<true>::new(6);
+    fn prepare(budget: &SpillBudget) -> SlidingQuotientSum<true, &SpillBudget> {
+        let mut sum = SlidingQuotientSum::new(6, budget);
         for row in 0..4 {
-            sum.try_step_in(row, &ample, |i| term(i, &ample)).unwrap();
+            sum.try_step_in(row, term).unwrap();
         }
         sum
-    };
-    let mut exact = prepare();
-    let mut retry = prepare();
-    let before_bytes = retry.resident_bytes();
-    let before = retry.try_divided_by_in(&divisor, &ample).unwrap().unwrap().to_bits();
+    }
 
     let step = SpillBudget::new(u128::MAX);
-    let (success, measured) = measure(before_bytes, || exact.try_step_in(4, &step, |i| term(i, &step)));
+    let mut exact = prepare(&step);
+    let before_bytes = exact.resident_bytes();
+    let before = exact.try_divided_by_in(&divisor).unwrap().unwrap().to_bits();
+    let (success, measured) = measure(before_bytes, || exact.try_step_in(4, term));
     success.unwrap();
     let peak = step.peak_bytes();
     assert!(peak > before_bytes);
     assert!(measured <= peak && peak * 10 <= measured * 11, "authorized {peak}, measured {measured}");
 
-    let short = SpillBudget::new(peak - 1);
-    let (refused, measured) = measure(before_bytes, || retry.try_step_in(4, &short, |i| term(i, &short)));
+    let short_step = SpillBudget::new(u128::MAX);
+    let mut retry = prepare(&short_step);
+    short_step.set_limit(peak - 1).unwrap();
+    let (refused, measured) = measure(before_bytes, || retry.try_step_in(4, term));
     assert_eq!(refused, Err(SpillExhausted));
     assert!(measured < peak, "refusal allocated {measured} bytes");
     assert_eq!(retry.resident_bytes(), before_bytes);
-    assert_eq!(retry.try_divided_by_in(&divisor, &ample).unwrap().unwrap().to_bits(), before);
+    short_step.set_limit(u128::MAX).unwrap();
+    assert_eq!(retry.try_divided_by_in(&divisor).unwrap().unwrap().to_bits(), before);
 
-    let just_enough = SpillBudget::new(peak);
-    retry.try_step_in(4, &just_enough, |i| term(i, &just_enough)).unwrap();
-    let read = SpillBudget::new(u128::MAX);
-    let (projected, measured) = measure(exact.resident_bytes(), || exact.try_divided_by_in(&divisor, &read));
+    short_step.set_limit(peak).unwrap();
+    retry.try_step_in(4, term).unwrap();
+    short_step.set_limit(u128::MAX).unwrap();
+
+    step.reset_peak();
+    let (projected, measured) = measure(exact.resident_bytes(), || exact.try_divided_by_in(&divisor));
     let bits = projected.unwrap().unwrap().to_bits();
-    assert!(measured <= read.peak_bytes());
-    let short = SpillBudget::new(read.peak_bytes() - 1);
-    let (refused, measured) = measure(retry.resident_bytes(), || retry.try_divided_by_in(&divisor, &short));
+    assert!(measured <= step.peak_bytes());
+    short_step.set_limit(step.peak_bytes() - 1).unwrap();
+    let (refused, observed) = measure(retry.resident_bytes(), || retry.try_divided_by_in(&divisor));
     assert_eq!(refused, Err(SpillExhausted));
-    assert!(measured < read.peak_bytes());
-    assert_eq!(bits, retry.try_divided_by_in(&divisor, &read).unwrap().unwrap().to_bits());
+    assert!(observed < step.peak_bytes());
+    short_step.set_limit(u128::MAX).unwrap();
+    assert_eq!(bits, retry.try_divided_by_in(&divisor).unwrap().unwrap().to_bits());
 
     let oracle_budget = SpillBudget::new(1 << 20);
     let mut oracle = QuotientSum::default();

@@ -83,8 +83,8 @@ pub fn rebind(frame: &LiveFrame, node: &Ast, point: Checkpoint) -> Checkpoint {
     if let Some(positions) = point.observation_positions() {
         use volas_directive::live::ObservationGeneration;
         let mut generations = Vec::<ObservationGeneration>::new();
-        let coordinates = positions.iter().chain(point.stage_history().iter().flat_map(|stage| &stage.positions));
-        for (slot, &row) in coordinates.enumerate() {
+        let coordinates = Checkpoint::observation_coordinates(positions, point.stage_history().iter().map(|stage| stage.positions()));
+        for (slot, row) in coordinates.enumerate() {
             let token = frame.source_generation_at(row).unwrap();
             if let Some(run) = generations.last_mut().filter(|run| run.token == token) {
                 run.end = slot + 1;
@@ -126,7 +126,7 @@ pub fn install_words(
         values,
         directive: node.clone(),
         reach: volas_directive::lookback::reach(node),
-        states: endpoints.map(|words| words.map(|words| words.to_vec().try_into().unwrap())),
+        states: endpoints.map(|words| words.map(|words| volas_directive::live::StateBuffer::try_from_in(&words, &mut volas_core::MemoryBudget::host_default()).unwrap())),
         anchors,
         options: Default::default(),
         binding_key,
@@ -156,7 +156,7 @@ pub fn write_changed_input(live: &mut LiveFrame, name: &str) -> volas_core::Resu
     let mut budget = volas_core::MemoryBudget::host_default();
     let source = live.frame().column(name)?;
     if live.is_computed(name) {
-        return live.set_data_column_in(name, source.clone(), 0, &mut budget);
+        return live.assign_column_with_tf(name, source.clone(), None, &mut budget);
     }
     let value = match source.dtype() {
         volas_core::DType::F64 => Column::f64(vec![if source.get_f64(0) == 0.0 { 1.0 } else { 0.0 }]),
@@ -183,7 +183,9 @@ pub fn revisit_close_from(frame: &mut LiveFrame, from: usize, budget: &mut volas
     };
     let col = frame.frame().column_pos("close").unwrap();
     frame.apply_cell_writes(vec![volas_core::CellWrite { col, rows: vec![from], values: changed }], budget).unwrap();
-    frame.set_data_column_in("close", values, from, budget).unwrap();
+    frame.apply_cell_writes(vec![volas_core::CellWrite {
+        col, rows: vec![from], values: values.slice(from, from + 1).unwrap(),
+    }], budget).unwrap();
 }
 
 /// Attach a deliberately constructed pending point through cache publication.

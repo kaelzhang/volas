@@ -3,7 +3,7 @@ use volas_compute::metadata::{
     Momentum, SmoothingCodec, VolatilityCodec,
 };
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel as K, StepOutcome};
-use volas_compute::{indicators, kernels, Clock, IndicatorOptions};
+use volas_compute::{kernels, Clock, IndicatorOptions};
 use volas_core::{Column, MemoryBudget, Reduction};
 
 fn workspace(bytes: u64) -> volas_core::materialization::AdmittedWorkspace {
@@ -234,7 +234,7 @@ fn period_one_identity_oracle_all_kernels() {
                 check_codec_vs_oracle(&format!("{name}@pos={pos},val={special}"), kernel, &inputs, &expected);
             }
 
-            // Direct kernel entry points without IndicatorKernel variants (ewma_with_init dense + non-dense, rsv)
+            // Compare initialized EWM and RSV to their period-one identities.
             let col_c = Column::f64(c.clone());
             let col_h = Column::f64(h.clone());
             let col_l = Column::f64(l.clone());
@@ -245,7 +245,8 @@ fn period_one_identity_oracle_all_kernels() {
                     assert_row_eq(&format!("ewma_with_init(1,{init})"), "batch", row, got.is_valid(row).then(|| got.get_f64(row)), want);
                 }
             }
-            let rsv_col = indicators::rsv(&col_h, &col_l, &col_c, 1, 0, IndicatorOptions::default(), &mut budget).unwrap();
+            let rsv_col = IndicatorCodec::new(K::Rsv { period: 1 }, IndicatorOptions::default()).unwrap()
+                .column(&[&col_h, &col_l, &col_c], 0, &mut budget).unwrap();
             for (row, &want) in rsv.iter().enumerate() {
                 assert_row_eq("rsv(1)", "batch", row, rsv_col.is_valid(row).then(|| rsv_col.get_f64(row)), want);
             }

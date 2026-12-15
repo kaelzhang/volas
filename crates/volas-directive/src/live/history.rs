@@ -15,6 +15,8 @@ use volas_compute::IndicatorOptions;
 use super::{ComputedMeta, LiveFrame, ObservationGeneration, SourceGeneration, StateBuffer};
 
 mod anchors;
+#[cfg(test)]
+mod observation_tests;
 mod proof;
 mod record;
 mod role;
@@ -70,14 +72,34 @@ impl CheckpointBinding {
 /// its cursor and kernel words in a dense float column with no row coordinates.
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
-pub struct StageHistory {
-    pub positions: Vec<usize>,
-    pub input: Column,
+pub enum StageHistory {
+    Input { positions: Vec<usize>, column: Column },
+    State(Column),
 }
 
 impl StageHistory {
+    pub fn positions(&self) -> &[usize] {
+        match self {
+            Self::Input { positions, .. } => positions,
+            Self::State(_) => &[],
+        }
+    }
+
+    pub fn input(&self) -> &Column {
+        match self {
+            Self::Input { column, .. } | Self::State(column) => column,
+        }
+    }
+
+    fn coordinate_bytes(&self) -> u128 {
+        match self {
+            Self::Input { positions, .. } => positions.capacity() as u128 * size_of::<usize>() as u128,
+            Self::State(_) => 0,
+        }
+    }
+
     pub(crate) fn allocated_bytes(&self) -> u128 {
-        self.positions.capacity() as u128 * size_of::<usize>() as u128 + self.input.allocated_bytes()
+        self.coordinate_bytes() + self.input().allocated_bytes()
     }
 }
 
@@ -96,6 +118,7 @@ pub struct Checkpoint {
     pub raw_rows: usize,
     pub raw: Box<[(String, Column)]>,
     observations: Option<StateShare<WindowHistory>>,
+    raw_storage_bytes: u64,
 }
 
 impl PartialEq for Checkpoint {
@@ -135,6 +158,7 @@ struct AllocationIdentities {
     len: usize,
     overflow: Vec<usize>,
     exhausted: bool,
+    fixed_capacity: bool,
 }
 
 impl AllocationIdentities {
@@ -146,13 +170,37 @@ impl AllocationIdentities {
             self.inline[self.len] = id;
             self.len += 1;
         } else {
-            if self.exhausted || self.overflow.try_reserve(1).is_err() {
+            if self.exhausted || self.overflow.len() == self.overflow.capacity()
+                && (self.fixed_capacity || self.overflow.try_reserve(1).is_err())
+            {
                 self.exhausted = true;
                 return false;
             }
             self.overflow.push(id);
         }
         true
+    }
+
+    fn allocation_bytes(&self) -> u128 {
+        self.overflow.capacity() as u128 * size_of::<usize>() as u128
+    }
+
+    fn prepare_growth(&mut self, additional: usize, live: u128, budget: &MemoryBudget) -> Result<()> {
+        let count = (self.len + self.overflow.len()).checked_add(additional)
+            .ok_or_else(|| volas_core::materialization::capacity_overflow("checkpoint allocation identities"))?;
+        let overflow = count.saturating_sub(self.inline.len());
+        if overflow > self.overflow.capacity() {
+            self.overflow = budget.workspace("checkpoint allocation identities").alloc_vec(overflow, live)?;
+        }
+        self.fixed_capacity = true;
+        self.clear();
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.overflow.clear();
+        self.exhausted = false;
     }
 }
 
@@ -183,6 +231,29 @@ impl<'a> CheckpointMemory<'a> {
             distinct_proofs: false,
             bytes: 0,
         }
+    }
+
+    fn allocation_bytes(&self) -> u128 {
+        self.seen.allocation_bytes() + self.seen_proofs.allocation_bytes() + self.seen_words.allocation_bytes()
+    }
+
+    fn prepare_growth(&mut self, additional: usize, budget: &MemoryBudget) -> Result<()> {
+        let live = self.allocation_bytes();
+        self.seen.prepare_growth(additional, live, budget)?;
+        let live = self.allocation_bytes();
+        self.seen_proofs.prepare_growth(additional, live, budget)?;
+        let live = self.allocation_bytes();
+        self.seen_words.prepare_growth(additional, live, budget)?;
+        self.bytes = 0;
+        Ok(())
+    }
+
+    fn reuse(self, budget: Option<&MemoryBudget>) -> CheckpointMemory<'_> {
+        let Self { mut seen, mut seen_proofs, mut seen_words, .. } = self;
+        seen.clear();
+        seen_proofs.clear();
+        seen_words.clear();
+        CheckpointMemory { budget, seen, seen_proofs, seen_words, distinct_proofs: false, bytes: 0 }
     }
 
     fn resident(&mut self, bytes: u128) {
@@ -272,7 +343,7 @@ impl CheckpointRef {
 
     pub(super) fn position(&self) -> usize { self.cached_position }
 
-    fn settle_boundary_credit(&mut self, reservation: &mut volas_core::materialization::MemoryReservation) {
+    pub(super) fn settle_boundary_credit(&mut self, reservation: &mut volas_core::materialization::MemoryReservation) {
         let Some(CheckpointBank::One(point)) = self.points.get_mut() else { return; };
         if let Some(words) = &mut point.state {
             words.settle_state_credit(reservation);
@@ -350,18 +421,15 @@ impl PartialEq for CheckpointRef {
 }
 
 impl ComputedMeta {
-    pub(super) fn record_checkpoint(
+    pub(super) fn land_active_checkpoint(
         &mut self, checkpoint: std::result::Result<CheckpointRef, Option<VolasError>>,
-    ) -> Result<bool> {
-        let was_raw = self.has_raw_checkpoint();
-        self.checkpoint_lead_rows = match &checkpoint {
-            Ok(point) => point.lead_rows_required(&self.directive)?,
-            Err(_) => 0,
-        };
+        lead_rows: usize,
+    ) {
+        self.checkpoint_lead_rows = lead_rows;
         (self.checkpoint, self.lost) = match checkpoint {
-            Ok(cp) => (Some(cp), None), Err(why) => (None, why),
+            Ok(point) => (Some(point), None),
+            Err(lost) => (None, lost),
         };
-        Ok(was_raw)
     }
 
     fn with_anchors(&self, anchors: Anchors) -> Self {
@@ -412,19 +480,30 @@ impl ComputedMeta {
     pub(super) fn checkpoint_bytes_with(
         &self, also: Option<&Self>, budget: Option<&MemoryBudget>,
     ) -> u128 {
+        self.checkpoint_bytes_where(also, budget, |_| true)
+    }
+
+    pub(super) fn checkpoint_bytes_where(
+        &self, also: Option<&Self>, budget: Option<&MemoryBudget>,
+        keep: impl Fn(&CheckpointRef) -> bool,
+    ) -> u128 {
         let mut memory = CheckpointMemory::new(budget);
         for meta in std::iter::once(self).chain(also) {
-            for point in meta.checkpoint.iter().chain(&meta.pending) {
-                if budget.is_none() || !point.forked {
-                    memory.bank(&point.points);
-                }
-            }
-            meta.anchors.visit_allocations(&mut memory, budget.is_some() && meta.forked_anchors);
+            meta.visit_checkpoints(&mut memory, &keep);
         }
         // A capacity quote that cannot finish must refuse admission. A failed
         // credit lookup must leave all of the bytes payable by the holder.
         memory.total().unwrap_or(if budget.is_none() { u128::MAX } else { 0 })
     }
+    fn visit_checkpoints(&self, memory: &mut CheckpointMemory<'_>, keep: impl Fn(&CheckpointRef) -> bool) {
+        for point in self.checkpoint.iter().chain(&self.pending) {
+            if keep(point) && (memory.budget.is_none() || !point.forked) {
+                memory.bank(&point.points);
+            }
+        }
+        self.anchors.visit_allocations(memory, memory.budget.is_some() && self.forked_anchors);
+    }
+
 }
 
 impl Clone for ComputedMeta {

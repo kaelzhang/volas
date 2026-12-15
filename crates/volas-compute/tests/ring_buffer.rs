@@ -70,7 +70,7 @@ fn open_ring(
         return Ok(None);
     }
     let bytes = RingBuffer::required_bytes(layouts)?;
-    let mut workspace = StateWorkspace::admit_host("ring test", 0, bytes)?;
+    let mut workspace = StateWorkspace::admit("ring test", 0, bytes, &mut volas_core::MemoryBudget::host_default())?;
     let mut reservation = workspace.claim(layouts.len(), bytes)?;
     RingBuffer::open(layouts, &seeds, words.len(), encode_fn, &mut reservation)
 }

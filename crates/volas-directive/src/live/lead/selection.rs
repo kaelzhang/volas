@@ -1,4 +1,5 @@
 use super::*;
+use volas_core::DataFrame;
 
 impl LiveFrame {
     #[doc(hidden)]
@@ -91,7 +92,8 @@ impl LiveFrame {
         let frame = target.frame.same_schema(columns, Index::positional(out_rows)?)?;
         drop(casts);
         drop(cast_scope);
-        scope.charge_persistent(out_rows, frame.allocated_bytes() + metadata_bytes, "lead history bytes")?;
+        let bytes = DataFrame::allocated_storage_bytes_in_budget(frame.columns(), Some(frame.index()), &mut scope)?;
+        scope.charge_persistent(out_rows, bytes + metadata_bytes, "lead history bytes")?;
         Ok(LiveFrame {
             frame,
             computed: SeededHashMap::default(),

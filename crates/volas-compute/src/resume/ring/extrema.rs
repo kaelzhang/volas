@@ -1,8 +1,9 @@
 //! The monotone deque stored with a rolling minimum or maximum checkpoint.
 
+use volas_numeric::state_words::decode_unsigned;
 use crate::ring::RingStep;
 
-use super::{Clock, Math, Reduction, Result, Sample, WindowKind, WindowSpec, Words, read_position};
+use super::{Clock, Math, Reduction, Result, Sample, WindowKind, WindowSpec, Words};
 
 impl WindowKind {
     pub(super) fn has_extrema_pair(self) -> bool {
@@ -97,15 +98,15 @@ impl QueueWords<'_, '_> {
     fn advance_entries(&mut self, width: usize, period: usize, minimum: bool, first: usize,
         row: usize, value: Option<f64>, read: impl Fn(&Self, usize) -> f64,
     ) -> Result<()> {
-        let mut head = read_position(self.read(0))
+        let mut head = decode_unsigned(self.read(0))
             .filter(|&head| head < period.max(1))
             .ok_or_else(super::super::invalid_state)?;
-        let mut len = read_position(self.read(1))
+        let mut len = decode_unsigned(self.read(1))
             .filter(|&len| len <= period)
             .ok_or_else(super::super::invalid_state)?;
         while len != 0 {
             let at = index(width, period, head, 0);
-            let pos = read_position(self.read(at)).ok_or_else(super::super::invalid_state)?;
+            let pos = decode_unsigned(self.read(at)).ok_or_else(super::super::invalid_state)?;
             if pos >= first { break; }
             self.write_slot(width, at, 0.0, 0.0)?;
             head = (head + 1) % period;
@@ -149,7 +150,7 @@ pub(super) fn project(
     if math.nans != 0 { return Some(f64::NAN); }
     let field = if matches!(spec.kind, WindowKind::ExtremeIndex(_)) { 2 } else { 3 };
     debug_assert!(word(1) > 0.0);
-    debug_assert!(read_position(word(0)).is_some_and(|head| head < spec.period.max(1)));
+    debug_assert!(decode_unsigned(word(0)).is_some_and(|head| head < spec.period.max(1)));
     let value = word(field + 2 * word(0) as usize);
     Some(if field == 2 { value } else { crate::raw::kernels::canonical_zero(value) })
 }
@@ -158,8 +159,8 @@ pub(super) fn inspect(
     words: Words<'_>, period: usize, minimum: bool, count: usize, slot: usize,
     get: impl Fn(usize) -> Sample,
 ) -> bool {
-    let Some(head) = read_position(words.get(0)).filter(|&head| head < period.max(1)) else { return false; };
-    let Some(mut len) = read_position(words.get(1)).filter(|&len| len <= count) else { return false; };
+    let Some(head) = decode_unsigned(words.get(0)).filter(|&head| head < period.max(1)) else { return false; };
+    let Some(mut len) = decode_unsigned(words.get(1)).filter(|&len| len <= count) else { return false; };
     for offset in len..period {
         if !words.sub(index(2, period, head, offset), 2).is_zero() { return false; }
     }
@@ -170,7 +171,7 @@ pub(super) fn inspect(
         if best.is_some_and(|old| better(old, value, minimum)) { continue; }
         let Some(last) = len.checked_sub(1) else { return false; };
         let at = index(2, period, head, last);
-        if read_position(words.get(at)) != Some(sample.row) || words.get(at + 1).to_bits() != value.to_bits() {
+        if decode_unsigned(words.get(at)) != Some(sample.row) || words.get(at + 1).to_bits() != value.to_bits() {
             return false;
         }
         len = last;
@@ -207,13 +208,13 @@ pub(super) fn project_pair(
 
 pub(super) fn front(word: impl Fn(usize) -> f64) -> f64 {
     debug_assert!(word(1) > 0.0);
-    debug_assert!(read_position(word(0)).is_some());
+    debug_assert!(decode_unsigned(word(0)).is_some());
     word(3 + 2 * word(0) as usize)
 }
 
 pub(super) fn indexed_front(word: impl Fn(usize) -> f64) -> usize {
     debug_assert!(word(1) > 0.0);
-    debug_assert!(read_position(word(0)).is_some());
+    debug_assert!(decode_unsigned(word(0)).is_some());
     word(2 + word(0) as usize) as usize
 }
 
@@ -221,15 +222,15 @@ pub(super) fn preview_front(words: &[f64], period: usize, first: usize, incoming
     indexed_value: Option<impl Fn(usize) -> f64>,
 ) -> f64 {
     let width = entry_width(indexed_value.is_some());
-    let Some(head) = read_position(words[0]).filter(|&head| head < period.max(1)) else {
+    let Some(head) = decode_unsigned(words[0]).filter(|&head| head < period.max(1)) else {
         return incoming;
     };
-    let Some(len) = read_position(words[1]).filter(|&len| len <= period) else {
+    let Some(len) = decode_unsigned(words[1]).filter(|&len| len <= period) else {
         return incoming;
     };
     for offset in 0..len {
         let at = index(width, period, head, offset);
-        let Some(position) = read_position(words[at]) else { return incoming; };
+        let Some(position) = decode_unsigned(words[at]) else { return incoming; };
         if position >= first {
             let old = indexed_value.as_ref().map_or_else(|| words[at + 1], |value| value(position));
             return if better(incoming, old, minimum) { incoming } else { old };

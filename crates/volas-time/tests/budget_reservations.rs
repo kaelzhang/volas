@@ -1,6 +1,11 @@
 //! RAII memory-reservation, streaming-budget, and index-bounds tests for
 //! `FormingBar` and `Cumulator`.
 
+#[path = "support/forming_bar.rs"]
+mod forming_bar;
+
+use forming_bar::{capture_batch, capture_checked, restore_raw_period};
+
 #[path = "../../test-support/prod_source.rs"]
 mod prod_source;
 
@@ -235,7 +240,7 @@ fn forming_bar_out_of_bounds_row_returns_index_error() {
         matches!(err_roll, VolasError::Index(_)),
         "expected VolasError::Index from rollover OOB, got {err_roll:?}"
     );
-    assert_eq!(budget.committed(), fb.retained_bytes());
+    assert_eq!(budget.committed(), fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
     drop(fb);
     assert_eq!(budget.committed(), 0);
 }
@@ -252,9 +257,9 @@ fn forming_bar_shared_budget_across_all_streaming_entries_and_drop_refund() {
     let check_sum = |b: &MemoryBudget, a: &FormingBar, c: &FormingBar, d: &FormingBar| {
         let sum = a.reservation_bytes() + c.reservation_bytes() + d.reservation_bytes();
         assert_eq!(b.committed(), sum);
-        assert_eq!(a.reservation_bytes(), a.retained_bytes());
-        assert_eq!(c.reservation_bytes(), c.retained_bytes());
-        assert_eq!(d.reservation_bytes(), d.retained_bytes());
+        assert_eq!(a.reservation_bytes(), a.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
+        assert_eq!(c.reservation_bytes(), c.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
+        assert_eq!(d.reservation_bytes(), d.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
     };
     check_sum(&budget, &fb_single, &fb_batch, &fb_into);
 
@@ -290,7 +295,7 @@ fn forming_bar_shared_budget_across_all_streaming_entries_and_drop_refund() {
     let projected = fb_single.projected(&subset, &mut budget).unwrap();
     assert_eq!(
         budget.committed(),
-        fb_single.retained_bytes() + fb_batch.retained_bytes() + fb_into.retained_bytes() + projected.retained_bytes()
+        fb_single.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap() + fb_batch.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap() + fb_into.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap() + projected.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap()
     );
     drop(projected);
     check_sum(&budget, &fb_single, &fb_batch, &fb_into);
@@ -318,9 +323,9 @@ fn cumulator_repeated_frame_and_last_polling_does_not_leak_budget() {
 
     for i in 0..100_i64 {
         cum.append(&ohlcv_bars(&[i * 30 * SEC]), &mut budget).unwrap();
-        assert_eq!(budget.committed(), cum.retained_bytes());
+        assert_eq!(budget.committed(), cum.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
     }
-    let baseline = cum.retained_bytes();
+    let baseline = cum.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap();
 
     for _ in 0..1000 {
         let last = cum.last(&mut budget).unwrap().expect("open period");
@@ -349,7 +354,7 @@ fn cumulator_from_frame_into_parts_rollover_never_undercharges_sibling_object() 
         &mut budget,
     )
     .unwrap();
-    let sibling_bytes = sibling.retained_bytes();
+    let sibling_bytes = sibling.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap();
     assert_eq!(budget.committed(), sibling_bytes);
 
     let fine = ohlcv_bars(&(0..50).map(|i| i * SEC).collect::<Vec<_>>());
@@ -358,7 +363,7 @@ fn cumulator_from_frame_into_parts_rollover_never_undercharges_sibling_object() 
     let mut forming = forming.expect("open forming bar");
     assert_eq!(
         budget.committed(),
-        sibling_bytes + forming.retained_bytes(),
+        sibling_bytes + forming.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(),
         "into_parts must reserve the handed-off FormingBar on budget"
     );
 
@@ -368,7 +373,7 @@ fn cumulator_from_frame_into_parts_rollover_never_undercharges_sibling_object() 
         .unwrap();
     assert_eq!(
         budget.committed(),
-        sibling_bytes + forming.retained_bytes(),
+        sibling_bytes + forming.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(),
         "rollover must never under-charge sibling objects"
     );
 
@@ -527,7 +532,7 @@ fn cumulator_frame_snapshot_uses_exact_capacity_and_checks_transient() {
 }
 
 #[test]
-fn time_mutations_use_core_reservations() {
+fn time_row_mutations_use_the_shared_preparation_owner() {
     // Compile-time negative trait bound: if `FormingBar` ever implements `Clone`,
     // this associated item call becomes ambiguous and fails to compile.
     trait AmbiguousIfImpl<A> {
@@ -555,47 +560,6 @@ fn time_mutations_use_core_reservations() {
         })
     }
 
-    fn bypasses_reservation(path: &str, tokens: &[(usize, prod_source::Token<'_>)]) -> bool {
-        let mut types = std::collections::BTreeSet::from(["MemoryReservation"]);
-        for window in tokens.windows(4) {
-            match window {
-                [(_, Ident("MemoryReservation")), (_, Ident("as")), (_, Ident(alias)), ..]
-                | [(_, Ident("type")), (_, Ident(alias)), (_, Punct(b'=')), (_, Ident("MemoryReservation"))] => {
-                    types.insert(alias);
-                }
-                _ => {}
-            }
-        }
-        for (at, window) in tokens.windows(8).enumerate() {
-            if matches!(window, [
-                (_, Punct(b'<')), (_, Ident(ty)), (_, Ident("as")), (_, Ident("Default")),
-                (_, Punct(b'>')), (_, Punct(b':')), (_, Punct(b':')), (_, Ident("default")),
-            ] if types.contains(ty))
-                && !matches!((path, function_at(tokens, at)), ("cumulate.rs", Some("new")))
-            {
-                return true;
-            }
-        }
-        for (at, window) in tokens.windows(4).enumerate() {
-            let [(_, Ident(ty)), (_, Punct(b':')), (_, Punct(b':')), (_, Ident(method))] = window
-            else { continue; };
-            let explicitly_typed_default = *ty == "Default" && *method == "default"
-                && tokens[..at].iter().rev().take_while(|(_, token)| {
-                    !matches!(token, Punct(b';' | b'{' | b'}'))
-                }).any(|(_, token)| matches!(token, Ident(name) if types.contains(name)));
-            let reservation_constructor =
-                types.contains(ty) && matches!(*method, "untracked" | "default");
-            if (reservation_constructor || explicitly_typed_default)
-                && !matches!((path, function_at(tokens, at)),
-                    ("forming_bar/derive.rs", Some("stage_shared_state" | "from_admitted" | "from_restored"))
-                    | ("cumulate.rs", Some("new")))
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     fn bypasses_row_landing(path: &str, tokens: &[(usize, prod_source::Token<'_>)]) -> bool {
         tokens.iter().enumerate().any(|(at, (_, token))| {
             *token == Ident("prepare_row_append")
@@ -603,32 +567,6 @@ fn time_mutations_use_core_reservations() {
         })
     }
 
-    for (file, owner) in [
-        ("forming_bar/derive.rs", "from_admitted"),
-        ("forming_bar/derive.rs", "stage_shared_state"),
-        ("forming_bar/derive.rs", "from_restored"),
-        ("cumulate.rs", "new"),
-    ] {
-        let code = format!("fn {owner}() {{ MemoryReservation :: untracked (); }}");
-        let tokens = prod_source::tokenize_rust(&code);
-        assert!(!bypasses_reservation(file, &tokens), "{file}::{owner}");
-        assert!(bypasses_reservation("other.rs", &tokens), "{owner}");
-    }
-    for fixture in [
-        "fn live_append() { MemoryReservation :: untracked (); }",
-        "fn live_append() { MemoryReservation :: default (); }",
-        "fn live_append() { let open = MemoryReservation::untracked; open(); }",
-        "fn live_append() { let renamed: MemoryReservation = Default::default(); }",
-        "fn live_append() { let renamed = <MemoryReservation as Default>::default; renamed(); }",
-        "use library::MemoryReservation as Credit; fn live_append() { let open = Credit::untracked; open(); }",
-        "type Credit = MemoryReservation; fn live_append() { Credit::default(); }",
-        "fn from_admitted() {} const R: MemoryReservation = MemoryReservation::untracked();",
-    ] {
-        assert!(bypasses_reservation("forming_bar/derive.rs", &prod_source::tokenize_rust(fixture)), "{fixture}");
-    }
-    assert!(!bypasses_reservation("other.rs", &prod_source::tokenize_rust(
-        "fn live_append() { MemoryReservation :: try_reserve (); }"
-    )));
     let tokens = prod_source::tokenize_rust("fn prepare() { frame.prepare_row_append(); }");
     assert!(!bypasses_row_landing("fold_input.rs", &tokens));
     assert!(bypasses_row_landing("forming_bar/follow.rs", &tokens));
@@ -637,13 +575,8 @@ fn time_mutations_use_core_reservations() {
     )));
 
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    prod_source::collect_rs_files(&src_dir, &mut files);
     let mut violations = Vec::new();
-    for path in files {
-        if prod_source::is_test_file(&path) {
-            continue;
-        }
+    for path in prod_source::production_rs_files(&src_dir) {
         let rel = path
             .strip_prefix(&src_dir)
             .unwrap_or(&path)
@@ -654,10 +587,8 @@ fn time_mutations_use_core_reservations() {
         }
         let content = fs::read_to_string(&path).expect("read volas-time source");
         let prod = prod_source::prod_source(&content);
+        violations.extend(prod_source::capacity_error_violations(&rel, &prod));
         let tokens = prod_source::tokenize_rust(&prod);
-        if bypasses_reservation(&rel, &tokens) {
-            violations.push(format!("{rel}: live path creates untracked credit"));
-        }
         if bypasses_row_landing(&rel, &tokens) {
             violations.push(format!("{rel}: row preparation bypasses the shared landing"));
         }
@@ -674,14 +605,6 @@ fn time_mutations_use_core_reservations() {
                 }
             }
         }
-        for (offset, _) in prod.match_indices("VolasError::Memory(") {
-            let argument = prod[offset + "VolasError::Memory(".len()..].trim_start();
-            let message = argument.strip_prefix('"').and_then(|literal| literal.split('"').next());
-            if message.is_some_and(|literal| literal.to_ascii_lowercase().contains("overflow")) {
-                let line = prod[..offset].lines().count();
-                violations.push(format!("{rel}:{line}: capacity overflow uses Memory"));
-            }
-        }
     }
     assert!(
         violations.is_empty(),
@@ -690,48 +613,15 @@ fn time_mutations_use_core_reservations() {
     );
 }
 
-fn restore_raw_period(
-    timeframe: TimeFrame,
-    spec: AggSpec,
-    data: &DataFrame,
-    budget: &mut MemoryBudget,
-) -> volas_core::Result<FormingBar> {
-    let key = match data.index().kind() {
-        IndexKind::Datetime(labels, tz) if !labels.is_empty() => timeframe.period_start(labels[0], tz)?,
-        _ => 0,
-    };
-    FormingBar::from_restored(timeframe, spec, data.try_clone()?, key, None, budget)
-}
-
-fn capture_checked(
-    bar: &mut FormingBar,
-    fine: &DataFrame,
-    tz: &Tz,
-    index_name: Option<&str>,
-    budget: &mut MemoryBudget,
-    mut check: impl FnMut(&str, i64) -> volas_core::Result<()>,
-) -> volas_core::Result<(DataFrame, bool)> {
-    let mut result = None;
-    bar.fold_batch_into(
-        &mut result, fine, tz, index_name, budget,
-        |_, name, value| check(name, value),
-        |result, rows, replaces, _| {
-            *result = Some((rows.try_clone()?, replaces));
-            Ok(())
-        },
-        |error| error,
-    )?;
-    Ok(result.expect("a nonempty fine batch publishes rows"))
-}
-
-fn capture_batch(
-    bar: &mut FormingBar,
-    fine: &DataFrame,
-    tz: &Tz,
-    index_name: Option<&str>,
-    budget: &mut MemoryBudget,
-) -> volas_core::Result<(DataFrame, bool)> {
-    capture_checked(bar, fine, tz, index_name, budget, |_, _| Ok(()))
+#[test]
+fn time_capacity_gate_distinguishes_overflow_from_allocator_refusal() {
+    let source = r#"
+        let capacity = VolasError::Memory("fold capacity overflow".into());
+        let allocator = VolasError::Memory("allocator refused the fold buffer".into());
+    "#;
+    let violations = prod_source::capacity_error_violations("forming_bar.rs", source);
+    assert_eq!(violations.len(), 1);
+    assert!(violations[0].starts_with("forming_bar.rs:2:"));
 }
 
 #[test]
@@ -794,4 +684,115 @@ fn consuming_count_only_imports_raw_text_when_returning_the_forming_bar() {
     assert!((MIB as u128..MIB as u128 + 4096).contains(&foreign.committed()));
     drop(forming);
     assert_eq!(foreign.committed(), 0);
+}
+
+#[test]
+fn reservations_only_cover_bytes_on_the_ledger_that_funded_them() {
+    fn no_funding() -> volas_core::materialization::MemoryReservation {
+        MemoryReservation::default()
+    }
+    fn returned_default() -> MemoryReservation {
+        Default::default()
+    }
+    struct Slot {
+        credit: MemoryReservation,
+    }
+    type Credit = volas_core::materialization::MemoryReservation;
+    let alias = Credit::default;
+    let typed_default = <Credit as Default>::default;
+    let mut slot = Slot { credit: Default::default() };
+    let taken = std::mem::take(&mut slot.credit);
+    let mut first = MemoryBudget::with_cap(Some(64));
+    let mut other = MemoryBudget::with_cap(Some(64));
+    let zero = MemoryReservation::try_reserve(&mut first, 1, 0, "tracked zero").unwrap();
+    assert!(zero.is_tracked_by(&first));
+    assert!(!zero.is_tracked_by(&other));
+    assert_eq!(zero.covered_bytes(&first), 0);
+    for empty in [
+        no_funding(), alias(), returned_default(), typed_default(), taken, slot.credit,
+    ] {
+        assert!(!empty.is_tracked_by(&first));
+        assert_eq!(empty.covered_bytes(&first), 0);
+        assert_eq!(empty.covered_bytes(&other), 0);
+        assert_eq!(empty.bytes(), 0);
+    }
+    let mut vacant = alias();
+    let empty_stage = vacant.stage_growth(&mut other, 1, 0, "empty mutation").unwrap();
+    assert!(vacant.preflight_stage(empty_stage, 1, 1, "empty mutation").is_err());
+    assert_eq!(other.committed(), 0);
+
+    let credit = MemoryReservation::try_reserve(&mut first, 1, 64, "same ledger").unwrap();
+    assert_eq!(credit.covered_bytes(&first), 64);
+    assert_eq!(credit.covered_bytes(&other), 0);
+    let unrelated = MemoryReservation::try_reserve(&mut other, 1, 64, "foreign ledger").unwrap();
+    assert_eq!(unrelated.covered_bytes(&other), 64);
+    assert_eq!(unrelated.covered_bytes(&first), 0);
+    assert_eq!((first.committed(), other.committed()), (64, 64));
+    drop((credit, unrelated, zero));
+    assert_eq!((first.committed(), other.committed()), (0, 0));
+}
+
+#[test]
+fn same_period_callback_refusal_keeps_the_published_row_and_both_ledgers() {
+    let make = |seconds: &[i64], values: Vec<i64>| {
+        DataFrame::new(
+            vec!["volume".into()],
+            vec![Column::i64(values)],
+            Some(Index::new(
+                None, IndexKind::Datetime(seconds.iter().map(|&s| s * SEC).collect(), Tz::Utc),
+            ).unwrap()),
+        ).unwrap()
+    };
+    let input = make(&[0, 1], vec![10, 20]);
+    // The new tick at 2s appends. The first incoming tick overwrites the
+    // existing fine row at 1s and the only coarse row must be replaced.
+    let replacement = make(&[1, 2], vec![4, 7]);
+    let mut original = MemoryBudget::host_default();
+    let mut foreign = MemoryBudget::host_default();
+    for same in [true, false] {
+        let mut bar = FormingBar::from_bars(input.clone(), TimeFrame::Min1, AggSpec::ohlcv(), &mut original).unwrap();
+        let mut target = make(&[0], vec![30]);
+        let previous = target.clone();
+        let source_bytes = original.committed();
+        let ledger = if same { &mut original } else { &mut foreign };
+        let committed = ledger.committed();
+        let refusal = bar.fold_batch_into(
+            &mut target, &replacement, &Tz::Utc, None, ledger,
+            |_, _, _| Ok(()),
+            |published, rows, replaces, callback_budget| {
+                assert!(replaces);
+                assert!(rows.equals(&make(&[0], vec![21])));
+                assert!(published.equals(&previous));
+                let mut attempted = callback_budget.scope();
+                attempted.charge_persistent(1, 17, "callback buffer")?;
+                attempted.commit();
+                Err(VolasError::Value("publication refused".into()))
+            },
+            |error| error,
+        );
+        assert!(matches!(refusal, Err(VolasError::Value(message)) if message == "publication refused"));
+        assert!(target.equals(&previous));
+        assert!(bar.bars().unwrap().equals(&input));
+        assert_eq!(bar.open_key(), Some(0));
+        assert_eq!(bar.last_ts(), Some(SEC));
+        assert_eq!(bar.reservation_bytes(), source_bytes);
+        assert_eq!(ledger.committed(), committed);
+        bar.fold_batch_into(
+            &mut target, &replacement, &Tz::Utc, None, ledger,
+            |_, _, _| Ok(()),
+            |published, rows, replaces, _| {
+                assert!(replaces);
+                assert!(rows.equals(&make(&[0], vec![21])));
+                *published = rows.try_clone()?;
+                Ok(())
+            },
+            |error| error,
+        ).unwrap();
+        assert!(target.equals(&make(&[0], vec![21])));
+        assert!(previous.equals(&make(&[0], vec![30])));
+        assert!(bar.bars().unwrap().equals(&make(&[0, 1, 2], vec![10, 4, 7])));
+        assert_eq!(ledger.committed(), bar.reservation_bytes());
+        drop(bar);
+        assert_eq!((original.committed(), foreign.committed()), (0, 0));
+    }
 }

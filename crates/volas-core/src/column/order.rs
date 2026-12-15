@@ -456,25 +456,6 @@ impl Column {
         }
     }
 
-    /// Cumulative running extreme (pandas `cummax` if `want_max`, else `cummin`),
-    /// dtype-aware and dtype-preserving via [`cmp_at`](Self::cmp_at): numeric by
-    /// value, `str` lexically, `datetime` by instant. A present cell takes the
-    /// running extreme of the present values seen so far; a missing cell stays
-    /// missing (skipped, not filled — pandas `cummax([3, NA, 5]) == [3, NA, 5]`).
-    /// Built by gathering the running extreme of each valid row.
-    #[doc(hidden)]
-    pub fn cum_extreme(&self, want_max: bool) -> Result<Column> {
-        let operation = if want_max {
-            crate::Reduction::Max
-        } else {
-            crate::Reduction::Min
-        };
-        self.cumulatively_reduce(
-            operation,
-            crate::ReductionOptions::default(),
-            &mut MemoryBudget::host_default(),
-        )
-    }
 
     pub(super) fn rank_kernel(
         &self,

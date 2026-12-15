@@ -93,12 +93,11 @@ impl Cumulator {
     /// Measured retained allocated bytes currently held by this cumulator
     /// (closed rows plus the open forming period).
     #[doc(hidden)]
-    pub fn retained_bytes(&self) -> u128 {
-        let closed = self.closed.as_ref();
-        self.forming.as_ref().map_or_else(
-            || closed.map_or(0, DataFrame::allocated_bytes),
-            |forming| forming.retained_with_closed(closed),
-        )
+    pub fn retained_bytes_in_budget(&self, budget: &mut MemoryBudget) -> Result<u128> {
+        match &self.forming {
+            Some(forming) => forming.measure_with_closed(self.closed.as_ref(), budget),
+            None => DataFrame::allocated_union_bytes_in_budget(&self.closed, budget),
+        }
     }
 
     /// Bytes currently reserved by this cumulator on its budget ledger.
@@ -109,6 +108,8 @@ impl Cumulator {
 
     fn validate_append_input(&self, fine: &DataFrame, budget: &mut MemoryBudget) -> Result<()> {
         let raw = self.forming.as_ref().and_then(FormingBar::raw_bars_or_seed);
+        // The first input binds the aggregation spec. A seeded cumulator admits
+        // later inputs against the raw schema, with absent columns filled as NA.
         if raw.is_none() {
             self.spec.check(fine)?;
         }
@@ -146,7 +147,7 @@ impl Cumulator {
             Err(error) => return Err(error),
         }
 
-        let resident = self.measure_resident(budget)?;
+        let resident = self.retained_bytes_in_budget(budget)?;
         let (closing, next_forming) = budget.transient(|scope| {
             if !self.reservation.is_tracked_by(scope) {
                 scope.charge_persistent(fine.height(), resident, ROLE)?;
@@ -193,7 +194,7 @@ impl Cumulator {
         let key = *runs.keys.last().expect("non-empty cumulation has a period");
         let next_forming = FormingBar::from_admitted(
             self.tf, self.spec.clone(),
-            FormingState::Open { bars: open_bars, key, aggregate, layout: None },
+            FormingState::Open { bars: open_bars, key, aggregate },
         );
         drop(runs);
         drop(raw);
@@ -312,13 +313,6 @@ impl Cumulator {
         })
     }
 
-    fn measure_resident(&self, budget: &mut MemoryBudget) -> Result<u128> {
-        match &self.forming {
-            Some(forming) => forming.measure_with_closed(self.closed.as_ref(), budget),
-            None => DataFrame::allocated_union_bytes_in_budget(&self.closed, budget),
-        }
-    }
-
     /// Same-ledger readers already cover their resident inputs. Import only the
     /// source buffers read by the output operation on a foreign ledger.
     fn admit_output_inputs(
@@ -362,8 +356,9 @@ impl Cumulator {
         Ok(Some(result))
     }
 
-    /// The still-open period's [`FormingBar`] (`None` before any batch or
-    /// empty seed).
+    /// The forming holder, if seeded. A new cumulator returns `None`.
+    /// An empty datetime batch returns `Some` with its raw schema seed.
+    /// When a period is open, the holder carries its fine bars.
     pub fn forming_bar(&self) -> Option<&FormingBar> {
         self.forming.as_ref()
     }
@@ -387,7 +382,7 @@ pub(crate) fn publish_cumulation(
         Some(original) => original.allocation_bytes(Some(next), output, &mut scope)?,
         None => next.allocation_bytes(None, output, &mut scope)?,
     };
-    let covered = if reservation.is_tracked_by(&scope) { reservation.bytes() } else { 0 };
+    let covered = reservation.covered_bytes(&scope);
     scope.charge_persistent(count, present.saturating_sub(covered), ROLE)?;
 
     if let (Some(target), Some(incoming)) = (&mut *closed, closing_frame) {
@@ -664,7 +659,7 @@ impl<'g, 's> CumulatePlan<'g, 's> {
         };
         let aggregate = self
             .aggregate
-            .execute(&mut admitted, spec, tf, tz, last_ts, &mut budget);
+            .execute(&mut admitted, spec, tf, tz, last_ts, None, &mut budget);
         let aggregate = defer_overflow(aggregate)?;
         if aggregate.is_some() {
             admitted.finish();
@@ -677,9 +672,8 @@ impl<'g, 's> CumulatePlan<'g, 's> {
 /// Aggregate one period's raw bars into a single coarse row (1-row frame) on the
 /// period grid of `tz` — the zone that owns the grid (a tf frame's own zone, never
 /// an incoming bar's). The index label is the period's grid **start**,
-/// [`TimeFrame::period_start`] of the first raw timestamp (every TimeFrame has a
-/// fixed grid origin and a bar's label is origin + n·delta, e.g. a 15-minute bar labels :00/:15/:30/:45 — never the first
-/// raw timestamp, which can sit anywhere inside the period), in `tz`.
+/// [`TimeFrame::period_start`] of the first raw timestamp, in `tz`. Sub-day
+/// labels follow the local grid and longer periods follow the local calendar.
 ///
 /// # Errors
 ///

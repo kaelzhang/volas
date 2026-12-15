@@ -17,16 +17,22 @@ fn one_period_aggregator_rejects_multiple_periods() {
 
 #[test]
 fn reduction_rejects_out_of_range_positions_for_every_aggregator() {
-    for agg in [Agg::First, Agg::Last, Agg::Min, Agg::Max, Agg::Sum] {
-        let col = Column::i64(vec![1,2]);
-        assert!(!agg.reduce(&col, &[], ReductionOptions::default()).unwrap().is_valid(0));
+    for agg in [Agg::First, Agg::Last, Agg::Min, Agg::Max, Agg::Sum, Agg::Count] {
+        let col = Column::i64(vec![1, 2]);
+        let empty = agg.reduce(&col, &[], ReductionOptions::default()).unwrap();
+        if agg == Agg::Count {
+            assert!(empty.is_valid(0));
+            assert_eq!(empty.as_i64().unwrap(), [0]);
+        } else {
+            assert!(!empty.is_valid(0));
+        }
         assert!(agg.reduce(&col, &[0,2], ReductionOptions::default()).is_err());
         assert!(agg.reduce(&col, &[usize::MAX], ReductionOptions::default()).is_err());
     }
 }
 
 #[test]
-fn one_period_aggregator_rejects_unordered_and_missing_timestamps() {
+fn datetime_index_rejects_unordered_and_missing_timestamps() {
     for ts in [vec![60_000_000_000, 0], vec![0, i64::MIN]] {
         assert!(Index::new(None, volas_core::IndexKind::Datetime(ts.into(), Tz::Utc)).is_err());
     }

@@ -63,7 +63,7 @@ impl PreparedRowAppend<'_, '_> {
 }
 
 /// A weak observer can prevent mutable Arc access even with one strong reference.
-/// Read weak count first so an upgrade cannot race a successful uniqueness check.
+/// Used only for estimates. Preparation proves uniqueness with Arc::get_mut.
 pub(super) fn index_arc_is_exclusive(index: &Arc<Index>) -> bool {
     Arc::weak_count(index) == 0 && Arc::strong_count(index) == 1
 }
@@ -163,17 +163,26 @@ impl DataFrame {
     ///
     /// A prepared append can only land on the target it borrowed.
     ///
-    /// ```compile_fail
+    /// ```
     /// use volas_core::{Column, DataFrame, MemoryBudget};
     /// let mut target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
-    /// let mut other = target.clone();
     /// let rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2])], None).unwrap();
     /// let mut budget = MemoryBudget::host_default();
     /// let (rows, leads, plan) = target.plan_append_in_window(&rows, 0, 0, &mut budget).unwrap();
     /// let prepared = target.prepare_row_append(&rows, leads, plan, &mut budget).unwrap();
-    /// let (foreign_rows, foreign_leads, foreign_plan) =
-    ///     other.plan_append_in_window(&rows, 0, 0, &mut budget).unwrap();
-    /// other.commit_prepared_rows(&foreign_rows, foreign_leads, foreign_plan, prepared);
+    /// prepared.land();
+    /// assert_eq!(target.height(), 2);
+    /// ```
+    ///
+    /// ```compile_fail,E0502
+    /// use volas_core::{Column, DataFrame, MemoryBudget};
+    /// let mut target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
+    /// let rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2])], None).unwrap();
+    /// let mut budget = MemoryBudget::host_default();
+    /// let (rows, leads, plan) = target.plan_append_in_window(&rows, 0, 0, &mut budget).unwrap();
+    /// let prepared = target.prepare_row_append(&rows, leads, plan, &mut budget).unwrap();
+    /// assert_eq!(target.height(), 1);
+    /// prepared.land();
     /// ```
     #[doc(hidden)]
     pub fn prepare_row_append<'frame, 'rows>(
@@ -183,6 +192,15 @@ impl DataFrame {
         plan: RowPlan<'rows>,
         budget: &mut MemoryBudget,
     ) -> Result<PreparedRowAppend<'frame, 'rows>> {
+        plan.validate_target(&self.index, &rows.index)?;
+        if leads != self.leads_with(rows)
+            || rows.names.iter().zip(&rows.columns).enumerate().any(|(pos, (name, column))| {
+                let dst = if leads { Some(pos) } else { self.column_pos(name) };
+                dst.is_none_or(|dst| self.columns[dst].dtype() != column.dtype())
+            })
+        {
+            return Err(crate::VolasError::Shape("row append plan does not match the frame schema".into()));
+        }
         let added = plan.appended();
         let replaces = plan.replaces();
         let append = match &plan {
@@ -196,7 +214,7 @@ impl DataFrame {
 
     #[allow(clippy::too_many_arguments)]
     fn prepare_row_storage(
-        &self,
+        &mut self,
         rows: &DataFrame,
         leads: bool,
         added: usize,
@@ -210,22 +228,24 @@ impl DataFrame {
         let stage_index = append.is_some_and(|plan| {
             !self.index.is_growth_prepared(plan)
         });
-        let shared_index = !index_arc_is_exclusive(&self.index);
+        // Once this succeeds the mutable frame borrow excludes new handles.
+        // A failed check always uses a separate index, even if observers retire.
+        let shared_index = (append.is_some() || extends_range) && Arc::get_mut(&mut self.index).is_none();
         let cols_ready = !writes_columns || self.columns.iter().enumerate().all(|(pos, col)| {
             col.growth_is_prepared(added, replaces)
                 && Self::source_of(&self.names[pos], pos, rows, leads)
                     .is_some_and(|source| !rows.columns[source].has_missing())
         });
-        let mut index = match (append, extends_range) {
+        let finish_index = |index: &Arc<Index>| match (append, extends_range) {
             (Some(_), _) => PreparedFrameIndex::InPlace(PreparedIndex::InPlace),
             (None, true) => PreparedFrameIndex::Range(
-                shared_index.then(|| Arc::new((*self.index).clone())),
+                shared_index.then(|| Arc::new((**index).clone())),
             ),
             (None, false) => PreparedFrameIndex::Unchanged,
         };
         if cols_ready && !stage_index && !(shared_index && append.is_some()) {
             return Ok(PreparedRowStorage {
-                index, columns: Vec::new(), credit: MemoryReservation::untracked(),
+                index: finish_index(&self.index), columns: Vec::new(), credit: MemoryReservation::default(),
             });
         }
 
@@ -255,7 +275,7 @@ impl DataFrame {
         let mut admitted = mat.admit(&mut local)?;
         let bytes = local.added_bytes();
         let credit = if bytes == 0 {
-            MemoryReservation::untracked()
+            MemoryReservation::default()
         } else {
             MemoryReservation::try_reserve(budget, count, bytes, role)?
         };
@@ -273,10 +293,12 @@ impl DataFrame {
                 }
             }
         }
-        if let (Some(mut candidate), Some(plan)) = (candidate, append) {
+        let index = if let (Some(mut candidate), Some(plan)) = (candidate, append) {
             let prepared = candidate.prepare_append_admitted(plan, &mut admitted, index_slot)?;
-            index = PreparedFrameIndex::Staged(Arc::new(candidate), prepared);
-        }
+            PreparedFrameIndex::Staged(Arc::new(candidate), prepared)
+        } else {
+            finish_index(&self.index)
+        };
         admitted.finish();
         Ok(PreparedRowStorage { index, columns, credit })
     }

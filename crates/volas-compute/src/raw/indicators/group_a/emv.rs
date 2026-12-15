@@ -132,7 +132,7 @@ fn emv_term(high: &[f64], low: &[f64], volume: &[f64], i: usize) -> f64 {
     emv_term_at([high[i], low[i], high[i - 1], low[i - 1], volume[i]])
 }
 
-fn emv_term_at(bar: [f64; 5]) -> f64 {
+pub(crate) fn emv_term_at(bar: [f64; 5]) -> f64 {
     let (distance, resolved, range, scaled_volume, box_size) = emv_parts(bar);
     let value = distance / box_size;
     if value.is_finite() && (range == 0.0 || (resolved && rounded_box(scaled_volume, box_size))) {

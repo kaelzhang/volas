@@ -66,16 +66,25 @@ pub(crate) fn seal_retained_checkpoint_in(
     Checkpoint::with_state_in(point.binding().clone(), state, &mut proof_budget).map(Some)
 }
 
+/// Capacity bound for the physical leaf image independently of the stage directory.
+#[doc(hidden)]
+pub fn checkpoint_raw_row_limit(node: &Ast, options: IndicatorOptions, packed: bool) -> usize {
+    if !raw_checkpoint_supported(node, options) {
+        return 0;
+    }
+    if packed {
+        if window_history::supported(node, options) { window_history::leaf_row_limit(node, options) } else { 0 }
+    } else {
+        crate::lookback::reach(node).lead()
+    }
+}
+
 /// Common extent proof for sealing, preflight, and restore.
 #[doc(hidden)]
 pub fn raw_checkpoint_extent_is_valid(
     node: &Ast, options: IndicatorOptions, rows: usize, packed: bool,
 ) -> bool {
-    raw_checkpoint_supported(node, options) && rows != 0 && if packed {
-        window_history::supported(node, options) && rows <= crate::lookback::lookback(node).max(1)
-    } else {
-        rows <= crate::lookback::reach(node).lead()
-    }
+    rows != 0 && rows <= checkpoint_raw_row_limit(node, options, packed)
 }
 
 pub(super) fn bounded_raw_history(node: &Ast) -> bool {
@@ -129,7 +138,9 @@ pub(super) fn seal_checkpoint(
     } else {
         if !raw_checkpoint_extent_is_valid(node, df.options(), end, false) {
             if dormant_mavp {
-                return Err(super::super::window_context::missing_observation_history(&crate::stringify(node)));
+                return Err(super::super::window_context::dormant_mavp_history_error(
+                    &crate::stringify(node), "a dormant recursive MAVP period can still require the entire price prefix",
+                ));
             }
             let carried = match node.continuation() {
                 crate::types::Continuation::Chain(plan)
@@ -162,7 +173,7 @@ pub(super) fn seal_checkpoint(
         result = save(name);
         result.is_ok()
     });
-    continued!(propagate_memory(result)?);
+    continued!(replay_or_decline(result)?);
     let bytes = resident + raw.capacity() as u128 * size_of::<(String, Column)>() as u128;
     df.storage().check(end, bytes)?;
     let binding = source_binding(df, node, since + start, end)?;
@@ -185,6 +196,16 @@ pub(super) struct RawInputs {
     pub(super) pending: Option<usize>,
     pub(super) admitted: AdmittedDirective,
     pub(super) resident: u128,
+}
+
+impl RawInputs {
+    pub(super) fn execution_frame<'a>(&'a self, source: Frame<'a>) -> Frame<'a> {
+        Frame::new(&self.frame, &self.admitted.storage)
+            .with_origin(self.origin)
+            .with_proof_opt(source.proof())
+            .with_resident(self.resident)
+            .with_options(source.options())
+    }
 }
 
 /// Join the retained prefix and admit the same pass's output and snapshots
@@ -262,7 +283,7 @@ pub(super) fn join_raw(
         let frame_col = crate::operands::input_column(&df, n)?;
         let active = df.with_storage(&admitted.storage).with_resident(resident);
         let tail = slice_column(active, frame_col, first, end)?;
-        let Some(col) = propagate_memory(c.clone().join_lossless_in(&tail, &admitted.storage, resident + tail.allocated_bytes()))?
+        let Some(col) = replay_or_decline(c.clone().join_lossless_in(&tail, &admitted.storage, resident + tail.allocated_bytes()))?
         else { return Ok(None); };
         drop(tail);
         let name = copy_input_name(active, n, col.allocated_bytes())?;
@@ -271,7 +292,7 @@ pub(super) fn join_raw(
         cols.push(col);
     }
     admitted.storage.check(total, resident)?;
-    let frame = continued!(propagate_memory(DataFrame::from_columns(names, cols, total))?);
+    let frame = continued!(replay_or_decline(DataFrame::from_columns(names, cols, total))?);
     Ok(Some(RawInputs { frame, origin: raw_start, held, pending, admitted, resident }))
 }
 
@@ -316,23 +337,23 @@ fn replay_raw_pass(
 ) -> Result<Option<RawReplayPass>> {
     if !raw_checkpoint_supported(node, df.options()) || cp.state.is_some() { return Ok(None); }
     let mut budget = df.sub_budget(end)?;
-    let Some(RawInputs { frame: joined, origin, held, pending: pending_end, admitted, resident }) =
+    let Some(inputs) =
         join_raw(df, node, cp, end, marks, 0, &mut budget)?
     else { return Ok(None); };
-    let frame = Frame::new(&joined, &admitted.storage).with_origin(origin).with_proof_opt(df.proof()).with_resident(resident).with_options(df.options());
+    let frame = inputs.execution_frame(df);
     if cp.observation_positions().is_some() {
-        let (tail, kept) = window_history::replay(frame, node, cp, pending_end)?;
+        let (tail, kept) = window_history::replay(frame, node, cp, inputs.pending)?;
         return Ok(Some(RawReplayPass {
             replay: (tail, None, None, kept), anchors: Vec::new(), anchor_bytes: 0,
         }));
     }
     let periodic = matches!(marks, RawMarks::Rebind(_));
     let Some((values, last, before, snapshots)) =
-        propagate_memory(super::super::states::execute_planned(frame, node, &admitted.marks, periodic))?
+        replay_or_decline(super::super::states::execute_planned(frame, node, &inputs.admitted.marks, periodic))?
     else { return Ok(None); };
-    let kept = if let Some(end) = pending_end {
+    let kept = if let Some(end) = inputs.pending {
         let live = values.allocated_bytes()
-            + (last.as_ref().map_or(0, Vec::capacity) as u128 + before.as_ref().map_or(0, Vec::capacity) as u128) * 8
+            + (last.as_ref().map_or(0, Vec::capacity) as u128 + before.as_ref().map_or(0, Vec::capacity) as u128) * size_of::<f64>() as u128
             + snapshots.allocated_bytes();
         let frame = frame.with_resident(live);
         let copy = |words: &[f64]| -> Result<Vec<f64>> {
@@ -340,9 +361,9 @@ fn replay_raw_pass(
             state.extend_from_slice(words);
             Ok(state)
         };
-        let state = if end == joined.height() {
+        let state = if end == inputs.frame.height() {
             last.as_deref().map(copy).transpose()?
-        } else if end + 1 == joined.height() {
+        } else if end + 1 == inputs.frame.height() {
             before.as_deref().map(copy).transpose()?
         } else {
             match snapshots.iter().find(|(at, _)| *at == end) {
@@ -360,12 +381,12 @@ fn replay_raw_pass(
         drop(snapshots);
         (Vec::new(), 0)
     };
-    let tail = slice_column(frame.with_resident(live + anchor_bytes), &values, held, joined.height())?;
+    let tail = slice_column(frame.with_resident(live + anchor_bytes), &values, inputs.held, inputs.frame.height())?;
     Ok(Some(RawReplayPass { replay: (tail, last, before, kept), anchors, anchor_bytes }))
 }
 
 fn replay_values_bytes(values: &Column, after: Option<&Vec<f64>>, before: Option<&Vec<f64>>) -> u128 {
-    values.allocated_bytes() + (after.map_or(0, Vec::capacity) as u128 + before.map_or(0, Vec::capacity) as u128) * 8
+    values.allocated_bytes() + (after.map_or(0, Vec::capacity) as u128 + before.map_or(0, Vec::capacity) as u128) * size_of::<f64>() as u128
 }
 
 /// Advance a raw warm-up checkpoint through absolute row `at` in one pass, publishing
@@ -381,11 +402,11 @@ pub(crate) fn replay_raw_anchors(
     let Some(end) = at.checked_add(1).and_then(|n| n.checked_sub(df.origin())) else { return Ok(None); };
     let keep_raw = bounded_raw_history(node) || cp.observation_positions().is_some();
     let marks = if keep_raw { RawMarks::None } else { RawMarks::Periodic { at, last_row } };
-    let Some(RawInputs { frame: joined, origin, admitted, resident, .. }) = join_raw(df, node, cp, end, marks, 0, budget)?
+    let Some(inputs) = join_raw(df, node, cp, end, marks, 0, budget)?
     else { return Ok(None); };
-    let frame = Frame::new(&joined, &admitted.storage).with_origin(origin).with_proof_opt(df.proof()).with_resident(resident).with_options(df.options());
+    let frame = inputs.execution_frame(df);
     if cp.observation_positions().is_some() {
-        let (_, point) = window_history::replay(frame, node, cp, Some(joined.height()))?;
+        let (_, point) = window_history::replay(frame, node, cp, Some(inputs.frame.height()))?;
         return Ok(point.map(|point| (point, Vec::new())));
     }
     if keep_raw {
@@ -396,9 +417,9 @@ pub(crate) fn replay_raw_anchors(
     }
     let schedule = AnchorSchedule::new(node);
     let Some((_, after, _, snapshots)) =
-        propagate_memory(super::super::states::execute_planned(frame, node, &admitted.marks, true))?
+        replay_or_decline(super::super::states::execute_planned(frame, node, &inputs.admitted.marks, true))?
     else { return Ok(None); };
-    let (anchors, retained) = publish_checkpoints(frame.with_resident(after.as_ref().map_or(0, Vec::capacity) as u128 * 8), node, snapshots)?;
+    let (anchors, retained) = publish_checkpoints(frame.with_resident(after.as_ref().map_or(0, Vec::capacity) as u128 * size_of::<f64>() as u128), node, snapshots)?;
     finish_anchor_replay(frame, node, anchors, retained, after, last_row, schedule)
 }
 
@@ -415,11 +436,11 @@ pub(crate) fn replay_raw_states(
     if cp.observation_positions().is_some() { return Ok(None); }
     let end = last + 1 - df.origin();
     let mut budget = df.sub_budget(end)?;
-    let Some(RawInputs { frame: joined, origin, admitted, resident, .. }) =
+    let Some(inputs) =
         join_raw(df, node, cp, end, RawMarks::None, 0, &mut budget)?
     else { return Ok(None); };
-    let frame = Frame::new(&joined, &admitted.storage).with_origin(origin).with_proof_opt(df.proof()).with_resident(resident).with_options(df.options());
-    let Some((_, after, before, _)) = propagate_memory(super::super::states::execute_marked(frame, node, &[]))?
+    let frame = inputs.execution_frame(df);
+    let Some((_, after, before, _)) = replay_or_decline(super::super::states::execute_marked(frame, node, &[]))?
     else { return Ok(None); };
     Ok(after.map(|after| (after, before.filter(|_| keep_before))))
 }
@@ -445,7 +466,7 @@ pub(crate) fn replay_anchored_prefix(
         let frame = input.with_storage(&admitted.storage)
             .with_resident(admitted.marks.capacity() as u128 * size_of::<usize>() as u128);
         let (_, after, _, states) = super::super::states::execute_planned(frame, node, &admitted.marks, true)?;
-        let (anchors, retained) = publish_checkpoints(frame.with_resident(after.as_ref().map_or(0, Vec::capacity) as u128 * 8), node, states)?;
+        let (anchors, retained) = publish_checkpoints(frame.with_resident(after.as_ref().map_or(0, Vec::capacity) as u128 * size_of::<f64>() as u128), node, states)?;
         finish_anchor_replay(frame, node, anchors, retained, after, last_row, schedule)
     })
 }

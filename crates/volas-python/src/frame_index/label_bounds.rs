@@ -188,7 +188,7 @@ fn label_sequence_positions<'py>(
 /// Resolve a `loc` row selector over `labels`: a single label reduces the axis
 /// (`RowAxis::One`); a label slice, a year / month string (its period), any 1-D
 /// label sequence or a boolean mask keeps it (`RowAxis::Rows`).
-pub(super) fn loc_row_axis_labels<'py>(
+pub(crate) fn loc_row_axis_labels<'py>(
     sel: &Bound<'py, PyAny>,
     labels: &Labels<'_>,
     height: usize,
@@ -216,19 +216,10 @@ pub(crate) fn loc_positions<'py>(
     sel: &Bound<'py, PyAny>,
     labels: &Labels<'_>,
     height: usize,
+    budget: &mut MemoryBudget,
 ) -> Result<Vec<usize>, crate::array_like::DeferredError<'py>> {
-    Ok(selection_positions(loc_row_axis_labels(sel, labels, height, true, &mut MemoryBudget::host_default())?)?)
-}
-
-/// Resolve a `loc` row axis over `index`: a single label reduces the axis
-/// (`RowAxis::One`); a label slice, a year / month string (its period), any 1-D
-/// label sequence or a boolean mask keeps it (`RowAxis::Rows`).
-pub(crate) fn loc_row_axis<'py>(
-    sel: &Bound<'py, PyAny>,
-    index: &Index,
-    height: usize,
-) -> Result<RowAxis, crate::array_like::DeferredError<'py>> {
-    loc_row_axis_labels(sel, &Labels::whole(index), height, false, &mut MemoryBudget::host_default())
+    let row = loc_row_axis_labels(sel, labels, height, true, budget)?;
+    Ok(selection_positions(row, budget)?)
 }
 
 /// The rows a year or a month string selects among `labels` on a datetime index — its

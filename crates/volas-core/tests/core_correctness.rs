@@ -43,7 +43,7 @@ fn cast_str_to_numeric_reports_overflow_and_invalid_cast_value() {
 }
 
 #[test]
-fn selection_bool_runtime_value_failure_reports_invalid_cast_value() {
+fn boolean_selection_rejects_non_boolean_numeric_replacements() {
     let src = Column::bool(vec![true, false]);
     let cond = Column::bool(vec![true, false]);
     let mut budget = MemoryBudget::host_default();
@@ -69,6 +69,14 @@ fn selection_bool_runtime_value_failure_reports_invalid_cast_value() {
             "expected DType, got {err:?}"
         );
     }
+
+    let valid = Column::bool(vec![true]);
+    let replaced = Selection::new(
+        &src,
+        Keep::Condition { values: &cond, keep_on_true: true },
+        Replacement::Cell(&valid),
+    ).and_then(|selection| selection.execute(&mut budget)).unwrap();
+    assert_eq!(replaced, Column::bool(vec![true, true]));
 }
 
 #[test]

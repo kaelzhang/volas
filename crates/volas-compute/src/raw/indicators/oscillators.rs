@@ -1,5 +1,4 @@
 use crate::missing;
-use crate::raw::kernels::{self};
 use volas_numeric::algebra::fit;
 use volas_numeric::exact::{Accumulator, Csum};
 
@@ -7,51 +6,11 @@ use volas_numeric::exact::{Accumulator, Csum};
 // Overbought / oversold
 // ---------------------------------------------------------------------------
 
-/// Fallible workspace-admitted version of [`rsv`].
-pub(crate) fn rsv_with_workspace(
-    high: &[f64], low: &[f64], close: &[f64], period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
-) -> volas_core::Result<Vec<f64>> {
-    let Some(n) = crate::missing::same_len(&[high, low, close]).then_some(close.len()) else {
-        return Ok(Vec::new());
-    };
-    let start = period.saturating_sub(1);
-    if start >= n {
-        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
-    }
-    let llv = kernels::rolling_min_in(low, period, workspace)?;
-    let llv_live = llv.capacity() as u128 * size_of::<f64>() as u128;
-    let hhv = kernels::rolling_max_in(high, period, &workspace.with_resident(llv_live))?;
-    let both_live = llv_live + hhv.capacity() as u128 * size_of::<f64>() as u128;
-    let mut out = workspace.alloc_vec(n, both_live)?;
-    out.resize(start, f64::NAN);
-    let mut recover = false;
-    for ((&c, &hh), &ll) in close[start..].iter().zip(&hhv[start..n]).zip(&llv[start..n]) {
-        let (delta, width) = (c - ll, hh - ll);
-        let value = if width != 0.0 { delta / width * 100.0 } else { 0.0 };
-        let normal = delta.is_finite()
-            && width.is_finite()
-            && value.is_finite()
-            && (value == 0.0 || value.abs() >= f64::MIN_POSITIVE);
-        recover |= !normal;
-        out.push(if normal { value } else { f64::NAN });
-    }
-    if recover {
-        for (i, slot) in out[start..].iter_mut().enumerate() {
-            if slot.is_nan() {
-                let row = start + i;
-                *slot = rsv_value(close[row], hhv[row], llv[row]);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The raw stochastic value of `close` in a window whose highest high is `hh` and
+/// The raw RSV value of `close` in a window whose highest high is `hh` and
 /// lowest low `ll`: `100·(close − ll)/(hh − ll)`, `0` for a flat range (`hh − ll == 0`,
 /// exactly, as TA-Lib's STOCHF tests it — an absolute threshold would zero the real
 /// ranges of a tiny-priced series). The one
-/// owner of the RSV formula — [`rsv`] and KDJ both evaluate it. Missing when any of the
+/// owner of the RSV formula shared by RSV and KDJ. Missing when any of the
 /// three is (the per-row term rule, [`missing::term`]): a missing range would otherwise
 /// fall to the flat-range `0`.
 #[inline]

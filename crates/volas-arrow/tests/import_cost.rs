@@ -80,7 +80,7 @@ fn default_dense_import_allocation_is_independent_of_row_count() {
         assert_eq!(column.as_f64().unwrap().as_ptr(), ptr);
         assert!(bytes < 1024, "{n} rows allocated {bytes} bytes");
         let names = vec!["close".into()];
-        let mut stream = volas_arrow::frame_to_c_stream(&names, &[column], n).unwrap();
+        let mut stream = volas_arrow::frame_to_c_stream_in_budget(&names, &[column], n, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let ((_, columns, height), _, bytes) = allocation::measure(|| {
             // SAFETY: a fresh stream backed by immutable Arrow storage.
             unsafe {

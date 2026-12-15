@@ -6,6 +6,8 @@ use crate::{Clock, IndicatorOptions};
 
 use crate::column_kernel::gain_loss::{GainLossActivity, GainLossCodec};
 use crate::column_kernel::hilbert::HilbertActivity;
+pub use crate::raw::indicators::group_b::squeeze::SqueezeObservations;
+
 pub use crate::missing::{input_error_at_row, observation_end};
 pub use crate::pass::{KernelPass, KernelPoints};
 pub use crate::raw::indicators::{FiniteKind, MaKind, RecursiveKind};
@@ -28,13 +30,20 @@ mod kernel;
 mod mavp;
 pub use mavp::{MavpQuote, MavpSource, MavpStepQuote};
 mod pipeline;
-mod ring;
+pub(crate) mod ring;
 mod smoothing;
 mod stage;
 mod state;
 mod stochastic_momentum;
 use state::StageSpecs;
 mod volatility;
+#[cfg(volas_test_work)]
+pub mod work;
+
+/// Interpret a Boolean projection word. Its validity is represented separately.
+#[doc(hidden)]
+pub fn decode_bool_word(word: f64) -> bool { word != 0.0 }
+
 use activity::{Activity, RowInput};
 use borrowed::classify;
 use classic::Streak;
@@ -88,7 +97,7 @@ pub(super) mod wire {
 
     pub(super) const SCHEMA_GENERAL: f64 = 764_544.0;
     pub(super) const SCHEMA_MAVP_WARMUP_BASE: u32 = 765_000;
-    pub(super) const SCHEMA_MAVP_COVERED: f64 = 765_216.0;
+    pub(super) const SCHEMA_MAVP_COVERED: f64 = 765_217.0;
 
     pub(super) fn options_code(options: IndicatorOptions) -> u32 {
         u32::from(options.nan_policy.code()) * 4
@@ -128,6 +137,7 @@ pub enum IndicatorKernel {
     Hilbert { line: HilbertLine, second: bool },
     CumulativeVolume(CumulativeVolume),
     MovingAverageDifference { fast: MaStage, slow: MaStage, signal: Option<MaStage>, histogram: bool },
+    Rsv { period: usize },
     Stochastic { period: usize, stages: [Option<MaStage>; 2], rsi_period: Option<usize> },
     StochasticMomentum { period: usize, smoothing: usize, signal: Option<usize> },
     Tillson { period: usize, vfactor: f64 },
@@ -201,7 +211,10 @@ pub struct IndicatorState {
 pub use crate::column_kernel::row_input::IndicatorCursor;
 pub use kernel::RetentionPolicy;
 
-fn mass_cascade() -> SmoothingCodec { SmoothingCodec::ema(crate::raw::indicators::MASS_EMA_PERIOD) }
+fn mass_cascade() -> SmoothingCodec {
+    const MASS_EMA_PERIOD: usize = 9;
+    SmoothingCodec::ema(MASS_EMA_PERIOD)
+}
 
 const MAMA_STAGE: HilbertLine = HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 };
 
@@ -254,11 +267,6 @@ fn capacity_error() -> VolasError {
 
 fn clock_word(clock: Clock) -> f64 {
     f64::from(clock.code())
-}
-
-fn read_position(word: f64) -> Option<usize> {
-    // The core ring's position track uses canonical, exactly representable positions.
-    crate::decode_state_count(word).filter(|&n| (n as f64).to_bits() == word.to_bits())
 }
 
 impl IndicatorCodec {
@@ -350,7 +358,7 @@ impl IndicatorCodec {
             Body::Direction(Direction::decode(line, period, body, cursor, workspace)?)
         } else if let Some(spec) = self.kernel.window() {
             let spec = spec.for_prefix(cursor.range().len());
-            Body::Window(Window::decode(spec, self.kernel.composition(), body, cursor, workspace)?)
+            Body::Window(Window::decode(spec, self.kernel.composition(), body, cursor, self.clock(), workspace)?)
         } else if let Some(codec) = self.kernel.volatility() {
             Body::Volatility(VolatilityActivity::decode(codec, body, cursor, workspace)?)
         } else {
@@ -422,7 +430,7 @@ impl IndicatorCodec {
         } else if let IndicatorKernel::Directional { line, period } = self.kernel {
             Direction::inspect(line, period, body, cursor)
         } else if let Some(spec) = self.kernel.window() {
-            spec.for_prefix(cursor.range().len()).inspect(body, cursor, self.kernel.composition())
+            spec.for_prefix(cursor.range().len()).inspect(body, cursor, self.kernel.composition(), self.clock())
         } else if let Some(codec) = self.kernel.volatility() {
             VolatilityActivity::inspect(codec, body, cursor)
         } else {
@@ -491,7 +499,7 @@ impl IndicatorCodec {
         into_step_outcome(state.step(absolute, values, clock, workspace))
     }
 
-    /// Advance from native numeric slots, validating a slot only when the kernel reads it.
+    /// Advance from native numeric slots after validating their integer domains.
     pub fn advance_scalar_row(
         &self, state: &mut IndicatorState, absolute: usize, values: &[Scalar],
         clock: Clock, workspace: &AdmittedWorkspace,

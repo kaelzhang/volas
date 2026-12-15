@@ -352,10 +352,12 @@ raises `ValueError` naming the size (`the Arrow import would materialize N bytes
 lowers it to `n` bytes; a larger `n` does not raise it. An allocation within the
 budget that the host still refuses raises `MemoryError`.
 
-A multi-batch import reads and retains the producer's existing buffers while it
-computes the materialization peak. Those buffers are already allocated by the
-producer. After admission the import allocates the final columns, then aligns,
-validates and writes each batch and releases its buffers before processing the next.
+A stream import includes the allocated capacity of its batch and per-batch column
+directories in the same limit. It stops requesting batches once the directories
+and a lower bound on materialized data exceed the budget. The producer's existing
+buffers stay live during planning and are outside this limit. After admission the
+import allocates the final columns, then aligns, validates and writes each batch
+and releases its buffers before processing the next.
 
 **What the producer guarantees.** Each buffer really holds the bytes that the array's
 `length` and `offset`, its string offsets and its string view sizes declare. An array

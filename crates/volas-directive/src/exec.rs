@@ -57,6 +57,49 @@ pub fn execute_with_resident_in(
     execute_frame_in(Frame::new(df, &ws).with_options(options), &node, resident, budget)
 }
 
+/// Validate the integer domain of visible indicator operands before narrowing
+/// the execution range. Unread declaration slots do not participate.
+pub(crate) fn validate_visible_indicator_inputs(
+    df: &DataFrame, node: &BoundNode, rows: std::ops::Range<usize>, origin: usize,
+) -> Result<()> {
+    use volas_core::numeric::{in_f64_domain, outside_f64_domain};
+
+    match node {
+        Node::Unary { operand, .. } => validate_visible_indicator_inputs(df, operand, rows, origin),
+        Node::Binary { left, right, .. } => {
+            validate_visible_indicator_inputs(df, left, rows.clone(), origin)?;
+            validate_visible_indicator_inputs(df, right, rows, origin)
+        }
+        _ => {
+            let Some(cmd) = crate::exec_resume::as_command(node) else { return Ok(()); };
+            for slot in cmd.args.spec.read_slots_range() {
+                let name = match operand(&cmd.series, slot) {
+                    Some(Node::Data(name)) => name.as_str(),
+                    Some(input) => {
+                        validate_visible_indicator_inputs(df, input, rows.clone(), origin)?;
+                        continue;
+                    }
+                    None => cmd.args.spec.series[slot],
+                };
+                let column = crate::operands::input_column(df, name)?;
+                if cmd.name == "increase" {
+                    continue;
+                }
+                if let Some(values) = column.as_i64() {
+                    for row in rows.clone() {
+                        if column.is_valid(row) && !in_f64_domain(values[row]) {
+                            return Err(volas_compute::resume::input_error_at_row(
+                                outside_f64_domain(values[row], "an indicator"), origin + row,
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Check clock capabilities for the normalized commands before admission.
 pub(crate) fn validate_clocks(df: Frame<'_>, node: &BoundNode) -> Result<()> {
     match node {
@@ -269,7 +312,7 @@ pub(crate) use batch::execute_inputs;
 pub use crate::exec_resume::{
     checkpoint_cached, checkpoint_history_start_is_valid, checkpoint_history_start_matches,
     checkpoint_key, checkpoint_raw_columns,
-    execute_resume, execute_with_states_and_anchors_in, replay_in_budget, replay_live_in_budget,
+    replay_live_in_budget,
     WithCheckpoints, WithStates,
 };
 #[doc(hidden)]
@@ -277,6 +320,8 @@ pub use crate::exec_resume::history::same_binding_lineage;
 pub use crate::exec_resume::{validate_checkpoint_record, validate_state_record_by};
 #[doc(hidden)]
 pub use crate::exec_resume::window_history::checkpoint_stage_lookbacks;
+#[doc(hidden)]
+pub use crate::exec_resume::history::checkpoint_raw_row_limit;
 
 /// `hv`'s annualization factor √(bars per year), from its bound arguments
 /// `[period, time_frame, trading_days, session_minutes]` — the one owner of the rule,

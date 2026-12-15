@@ -150,6 +150,99 @@ fn squeeze_momentum_fit(
     Ok(out)
 }
 
+/// Whether a generated range advances the observation-clock ATR under Omit.
+fn range_participates(range: f64) -> bool {
+    !range.is_nan()
+}
+
+/// The raw observation and generated-range clocks of Squeeze containment.
+#[doc(hidden)]
+pub struct SqueezeObservations<'a> {
+    inputs: [&'a volas_core::Column; 3],
+    period: usize,
+}
+
+impl<'a> SqueezeObservations<'a> {
+    pub fn new(inputs: [&'a volas_core::Column; 3], period: usize) -> Self {
+        Self { inputs, period }
+    }
+
+    fn rows(&self, rows: std::ops::Range<usize>) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        rows.filter(|&row| {
+            crate::missing::classify_row(&self.inputs, row, volas_core::NanPolicy::Omit)
+                != crate::missing::KernelRow::Gap
+        })
+    }
+
+    fn range_at(&self, row: usize, previous: usize) -> bool {
+        let [high, low, close] = self.inputs;
+        range_participates(ind::projected_true_range([
+            high.get_f64(row), low.get_f64(row), close.get_f64(previous),
+        ]))
+    }
+
+    /// Upper bound for close observations, prior true ranges and their witnesses.
+    pub fn frontier_limit(period: usize, closes: usize) -> usize {
+        closes.saturating_add(period.saturating_sub(1).saturating_mul(2))
+    }
+
+    /// First position after a prefix that supplies both warm-up clocks.
+    pub fn earliest(&self, rows: std::ops::Range<usize>, closes: usize) -> usize {
+        let need_ranges = closes.saturating_sub(1).max(self.period.saturating_sub(1));
+        let mut previous = None;
+        let mut ranges = 0;
+        for (index, row) in self.rows(rows).enumerate() {
+            if previous.is_some_and(|previous| self.range_at(row, previous)) {
+                ranges += 1;
+            }
+            if index + 1 >= closes && ranges >= need_ranges {
+                return row + 1;
+            }
+            previous = Some(row);
+        }
+        usize::MAX
+    }
+
+    /// Emit a bounded raw-coordinate representation in reverse order.
+    ///
+    /// Keep each participating range together with its immediate close witness.
+    /// A hole inside this range suffix can contain only omitted ranges. Such a
+    /// range has equal infinite high and low and remains omitted for every
+    /// preceding close. This makes the retained raw rows equivalent on replay.
+    pub fn frontier(
+        &self, rows: std::ops::Range<usize>, closes: usize, mut push: impl FnMut(usize),
+    ) {
+        let mut closes = closes;
+        let mut ranges = self.period.saturating_sub(1);
+        let mut newer = None;
+        let mut last = None;
+        let mut keep = |row| {
+            if last != Some(row) {
+                push(row);
+                last = Some(row);
+            }
+        };
+        for row in self.rows(rows).rev() {
+            let mut witness = false;
+            if ranges != 0 {
+                if let Some(newer) = newer.filter(|&newer| self.range_at(newer, row)) {
+                    keep(newer);
+                    ranges -= 1;
+                    witness = true;
+                }
+            }
+            if witness || closes != 0 {
+                keep(row);
+            }
+            closes = closes.saturating_sub(1);
+            if closes == 0 && ranges == 0 {
+                break;
+            }
+            newer = Some(row);
+        }
+    }
+}
+
 /// Calculate containment using the generated true range admitted for this row.
 pub(crate) fn ttm_squeeze_on_projected(
     [high, low, close]: [&[f64]; 3],
@@ -170,16 +263,16 @@ pub(crate) fn ttm_squeeze_on_projected(
     let mut tr = workspace.alloc_vec(len, 0)?;
     tr.push(f64::NAN);
     for j in 1..len {
-        tr.push(true_range(j, ind::tr_wide(raw_prices(j)).value())?);
+        tr.push(true_range(j, ind::projected_true_range(raw_prices(j)))?);
     }
     let mut tr_bytes = tr.capacity() as u128 * 8;
     let mut selected_ranges = Vec::new();
-    if omit_range_observations && tr[1..].iter().any(|range| range.is_nan()) {
-        let present = tr[1..].iter().filter(|range| !range.is_nan()).count();
+    if omit_range_observations && tr[1..].iter().any(|&range| !range_participates(range)) {
+        let present = tr[1..].iter().filter(|&&range| range_participates(range)).count();
         selected_ranges = workspace.alloc_vec(present + 1, tr_bytes)?;
         selected_ranges.push(0);
         for row in 1..len {
-            if !tr[row].is_nan() {
+            if range_participates(tr[row]) {
                 tr[selected_ranges.len()] = tr[row];
                 selected_ranges.push(row);
             }

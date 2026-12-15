@@ -492,3 +492,5 @@ pub(crate) mod tests {
     }
 
 }
+
+mod composite_window_work;

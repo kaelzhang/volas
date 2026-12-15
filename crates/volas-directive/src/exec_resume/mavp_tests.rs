@@ -3,7 +3,7 @@
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, IndicatorState, MaKind, MavpSource};
 use volas_core::{Column, DataFrame, MemoryBudget, Validity, VolasError};
 
-const RECORD_WORDS: usize = 39;
+const RECORD_WORDS: usize = 31 + 2 * 5;
 const INPUT_WORDS: usize = 3;
 
 fn codec(lo: usize, hi: usize, kind: usize) -> IndicatorCodec {
@@ -357,7 +357,12 @@ fn warm_mavp_output_refusal_preserves_the_original_checkpoint() {
     let before = point.state.as_ref().unwrap().iter().map(|word| word.to_bits()).collect::<Vec<_>>();
     let mut output = vec![-0.0_f64];
     let mut budget = MemoryBudget::with_cap(Some(2 * size_of::<f64>() as u64));
-    let result = crate::exec::execute_resume(&frame, &ast, &point, 1..3, 0, Default::default(), &mut budget);
+    let result = {
+        let budget = &mut budget;
+        let workspace = budget.workspace("directive resume");
+        let frame = crate::operands::Frame::new(&frame, &workspace).with_options(Default::default());
+        crate::exec_resume::resume::execute_resume_in(frame, &ast, &point, 1..3, 0, budget)
+    };
     if let Ok(Some((values, _))) = &result {
         output.extend_from_slice(values.as_f64().unwrap());
     }
@@ -365,9 +370,12 @@ fn warm_mavp_output_refusal_preserves_the_original_checkpoint() {
     assert_eq!(budget.committed(), 0);
     assert_eq!(output.iter().map(|word| word.to_bits()).collect::<Vec<_>>(), [(-0.0_f64).to_bits()]);
     assert!(point.state.as_ref().unwrap().iter().map(|word| word.to_bits()).eq(before));
-    let retry = |point, rows| crate::exec::execute_resume(
-        &frame, &ast, point, rows, 0, Default::default(), &mut MemoryBudget::host_default(),
-    ).unwrap().unwrap();
+    let retry = |point, rows| {
+        let budget = &mut MemoryBudget::host_default();
+        let workspace = budget.workspace("directive resume");
+        let frame = crate::operands::Frame::new(&frame, &workspace).with_options(Default::default());
+        crate::exec_resume::resume::execute_resume_in(frame, &ast, point, rows, 0, budget)
+    }.unwrap().unwrap();
     let (values, next) = retry(&point, 1..3);
     assert_eq!(values.null_count(), 2);
     assert_eq!(next.binding().covered, 0..3);
@@ -421,7 +429,12 @@ fn a_truncated_finite_mavp_checkpoint_preserves_the_previous_output() {
 
     let mut budget = MemoryBudget::host_default();
     let mut output = vec![-0.0_f64, 42.0];
-    let result = crate::exec::execute_resume(&frame, &node, &invalid, 5..7, 0, options, &mut budget).unwrap();
+    let result = {
+        let budget = &mut budget;
+        let workspace = budget.workspace("directive resume");
+        let frame = crate::operands::Frame::new(&frame, &workspace).with_options(options);
+        crate::exec_resume::resume::execute_resume_in(frame, &node, &invalid, 5..7, 0, budget)
+    }.unwrap();
     if let Some((tail, _)) = &result {
         output.extend_from_slice(tail.as_f64().unwrap());
     }
@@ -430,7 +443,12 @@ fn a_truncated_finite_mavp_checkpoint_preserves_the_previous_output() {
     assert!(invalid.state.as_deref().unwrap().iter().map(|word| word.to_bits()).eq(words.iter().map(|word| word.to_bits())));
     assert_eq!(budget.committed(), 0);
 
-    let (tail, next) = crate::exec::execute_resume(&frame, &node, &point, 5..7, 0, options, &mut budget).unwrap().unwrap();
+    let (tail, next) = {
+        let budget = &mut budget;
+        let workspace = budget.workspace("directive resume");
+        let frame = crate::operands::Frame::new(&frame, &workspace).with_options(options);
+        crate::exec_resume::resume::execute_resume_in(frame, &node, &point, 5..7, 0, budget)
+    }.unwrap().unwrap();
     assert_eq!(tail.as_f64().unwrap(), &[55.0, 65.0]);
     assert_eq!(next.binding().covered, 0..7);
 }

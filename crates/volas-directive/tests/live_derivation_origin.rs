@@ -61,7 +61,7 @@ fn derive_slice_and_columns_obey_continue_versus_new_series_coordinates() {
         (2, true, false)
     );
     // Trigger stale_by_write on a plain write to verify Continue preserves it while NewSeries clears it.
-    tail.set_data_column_in("close", Column::f64(vec![31.0, 40.0, 50.0, 60.0]), 0, &mut volas_core::MemoryBudget::host_default())
+    tail.assign_column_with_tf("close", Column::f64(vec![31.0, 40.0, 50.0, 60.0]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(tail.is_stale_by_write());
 
@@ -165,7 +165,7 @@ fn derive_data_handles_cached_and_plain_frames_under_both_modes() {
 #[test]
 fn derive_new_series_columns_resets_coordinates_retires_schema_and_validates_shape() {
     let mut base = sliced_cached_frame();
-    base.set_data_column_in("close", Column::f64(vec![31.0, 40.0, 50.0, 60.0]), 0, &mut volas_core::MemoryBudget::host_default())
+    base.assign_column_with_tf("close", Column::f64(vec![31.0, 40.0, 50.0, 60.0]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!((base.origin(), base.is_stale_by_write()), (2, true));
 

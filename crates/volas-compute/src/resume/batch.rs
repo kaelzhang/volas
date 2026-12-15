@@ -10,7 +10,7 @@ use super::{
     BINDING, HEADER,
 };
 use crate::column_kernel::directional::DirectionalStage;
-use crate::missing::{validate_inputs, KernelClock};
+use crate::missing::{validate_inputs_at, KernelClock};
 use crate::pass::{KernelPass, KernelPoints};
 use crate::raw::indicators::MaStage;
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
@@ -92,7 +92,7 @@ impl IndicatorCodec {
         } else {
             marks.len().checked_mul(width).ok_or_else(capacity_error)?
         };
-        let points_bytes = KernelPoints::uniform_capture_bytes(marks.len(), 0).1 + point_words as u128 * 8;
+        let points_bytes = KernelPoints::uniform_capture_bytes(marks.len(), 0) + point_words as u128 * 8;
         let before_width = self.state_words_for_prefix(rows.len().saturating_sub(1))?;
         let terminals = (width as u128 + before_width as u128) * size_of::<f64>() as u128;
         let out_dtype = self.kernel.output_dtype();
@@ -143,7 +143,7 @@ impl IndicatorCodec {
         let mut track = |row, value: Option<f64>| {
             for observe in observers.iter_mut().flatten() { observe(row); }
             if out_dtype == volas_core::DType::Bool {
-                bool_values.push(value.is_some_and(|v| v != 0.0));
+                bool_values.push(value.is_some_and(super::decode_bool_word));
             } else {
                 f64_values.push(value.unwrap_or_default());
             }
@@ -277,7 +277,7 @@ impl IndicatorCodec {
                     let mut values = admitted.alloc_vec(slot, len)?;
                     for row in 0..len {
                         let value = state.step_columns(inputs, origin, row, workspace)?;
-                        values.push(value.is_some_and(|v| v != 0.0));
+                        values.push(value.is_some_and(super::decode_bool_word));
                         validity.extend([value.is_some()]);
                     }
                     Column::bool_with(values, validity.finish())
@@ -564,16 +564,15 @@ impl IndicatorCodec {
         if let Some(spec) = PipelineSpec::of(&self.kernel) {
             return spec.validate_inputs(inputs, origin, rows, self.options);
         }
+        if matches!(self.kernel, IndicatorKernel::Increase { .. }) {
+            return crate::missing::validate_numeric_shapes(inputs, rows, origin);
+        }
         let validation = self.kernel.row_validation();
         if validation != RowValidation::Batch {
-            // Stage-local reads validate the actual operands during the one pass.
-            // Only the unpublished output and state are changed before success.
-            validate_inputs(inputs, &(0..0), KernelClock::Pointwise, NanPolicy::Propagate)?;
-            if rows.start > rows.end || rows.end > inputs[0].len() {
-                return Err(VolasError::Shape("invalid indicator observation range".into()));
-            }
+            // Validate the integer domain before stage-local participation.
+            validate_inputs_at(inputs, rows, origin, KernelClock::Pointwise, NanPolicy::Propagate)?;
             if validation == RowValidation::UltimateOscillator
-                && (self.options.nan_policy == NanPolicy::Raise || inputs.iter().any(|input| input.as_i64().is_some()))
+                && self.options.nan_policy == NanPolicy::Raise
             {
                 let mut close = [0.0; Rolling::CLOSE_WORDS];
                 for row in rows.clone() {
@@ -585,7 +584,7 @@ impl IndicatorCodec {
             }
             return Ok(());
         }
-        crate::missing::validate_inputs_at(inputs, rows, origin, KernelClock::Recursive, self.options.nan_policy)
+        validate_inputs_at(inputs, rows, origin, KernelClock::Recursive, self.options.nan_policy)
     }
 }
 

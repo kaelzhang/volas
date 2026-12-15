@@ -26,6 +26,7 @@ fn kernel_variant_name(kernel: &IndicatorKernel) -> &'static str {
         IndicatorKernel::Hilbert { .. } => "Hilbert",
         IndicatorKernel::CumulativeVolume(_) => "CumulativeVolume",
         IndicatorKernel::MovingAverageDifference { .. } => "MovingAverageDifference",
+        IndicatorKernel::Rsv { .. } => "Rsv",
         IndicatorKernel::Stochastic { .. } => "Stochastic",
         IndicatorKernel::StochasticMomentum { .. } => "StochasticMomentum",
         IndicatorKernel::Tillson { .. } => "Tillson",
@@ -97,6 +98,7 @@ fn all_indicator_kernels() -> Vec<(IndicatorKernel, bool)> {
             signal: None,
             histogram: false,
         }, false),
+        (IndicatorKernel::Rsv { period: 3 }, false),
         (IndicatorKernel::Stochastic { period: 3, stages: [None, None], rsi_period: None }, false),
         (IndicatorKernel::StochasticMomentum { period: 3, smoothing: 2, signal: None }, false),
         (IndicatorKernel::Tillson { period: 3, vfactor: 0.7 }, false),
@@ -152,6 +154,7 @@ fn kernel_input_count(kernel: &IndicatorKernel) -> usize {
     match kernel {
         IndicatorKernel::Directional { line, .. } => if matches!(line, DirectionalLine::PlusMovement | DirectionalLine::MinusMovement) { 2 } else { 3 },
         IndicatorKernel::Volatility(_)
+        | IndicatorKernel::Rsv { .. }
         | IndicatorKernel::Stochastic { rsi_period: None, .. }
         | IndicatorKernel::StochasticMomentum { .. }
         | IndicatorKernel::TrueRange

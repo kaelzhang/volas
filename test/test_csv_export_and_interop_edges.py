@@ -365,3 +365,35 @@ def test_assign_zero_columns_still_checks_freshness():
     target = DataFrame({'a': [1, 2], 'b': [3, 4]})
     target.iloc[:, [False, False]] = 1
     assert target['a'].to_list() == [1, 2]
+
+
+def test_csv_write_positions_and_names_coexist_with_the_visible_view(host_cap_library, tmp_path):
+    import os
+
+    from test.host_cap import run_capped
+
+    path = tmp_path / "out.csv"
+    status, _, errors, _, killed = run_capped(f"""
+        import numpy as np
+        import pytest
+        from pathlib import Path
+
+        frame = volas.DataFrame({{"close": np.arange(8000, dtype=np.float64)}},
+                                window=4079, max_lookback=3921)
+        names = ["close"] * 1800
+        positions_bytes = 1800 * np.dtype(np.intp).itemsize
+        name_bytes = 1800 * (3 * np.dtype(np.intp).itemsize + len("close"))
+        assert name_bytes + positions_bytes < cap < name_bytes + positions_bytes + 4079 * 8
+        path = Path({str(path)!r})
+        path.write_bytes(b"unchanged")
+        for dest in (None, path):
+            with pytest.raises(MemoryError, match="CSV column positions"):
+                frame.to_csv(dest, columns=names)
+        assert path.read_bytes() == b"unchanged"
+        control = volas.DataFrame({{"close": [2.5, 7.5], "flag": [True, None]}}, index=[11, 29])
+        expected = b",flag,close\\n11,True,2.5\\n29,missing,7.5\\n"
+        assert control.to_csv(columns=["flag", "close"], na_rep="missing").encode() == expected
+        assert control.to_csv(path, columns=["flag", "close"], na_rep="missing") is None
+        assert path.read_bytes() == expected
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert status == 0 and not killed, errors

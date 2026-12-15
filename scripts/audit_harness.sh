@@ -49,7 +49,10 @@ esac
 
 echo ">> [$MODE] Rust resume-vs-full matrix..."
 "$PYTHON" scripts/build_env.py ${OWNED_ARGS[@]+"${OWNED_ARGS[@]}"} \
-    -- cargo test -p volas-directive --test resume_matrix --release
+    -- cargo test -p volas-directive --lib --release -- \
+    owner_cases::resume_matrix:: \
+    matrix::catalogue_matrix_executes_a_registered_candle_output \
+    matrix::tail_comparison_distinguishes_missing_values_from_valid_nan_and_checks_lengths
 echo ">> [$MODE] building the extension..."
 if [ "$MODE" = release ]; then
     "$PYTHON" scripts/build_release.py --mode normal --artifacts "$PWD/target/harness-release-$(date +%Y%m%d-%H%M%S)" --install

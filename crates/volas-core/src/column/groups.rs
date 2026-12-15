@@ -112,7 +112,9 @@ impl<'a> RowGroups<'a> {
         let mut budget = MemoryBudget::host_default();
         if source.len() == self.source_len && op.supports(source.dtype()) && op.result_dtype(source.dtype()) == DType::Utf8 {
             let lower = capacity.text_storage(count, 0, false).map_err(|error| (0, error))?;
-            budget.check_transient(count, lower.buffer_kind(DType::Utf8).bytes(), role).map_err(|error| (0, error))?;
+            let kind = lower.buffer_kind(DType::Utf8);
+            kind.check_layout(role).map_err(|error| (0, error))?;
+            budget.check_transient(count, kind.bytes(), role).map_err(|error| (0, error))?;
         }
         let mut mat = MaterializationPlan::new(role, count);
         let fold = self.plan_fold_inner(&mut mat, source, op, ReductionOptions::default(), capacity)?;

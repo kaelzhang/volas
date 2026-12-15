@@ -2,7 +2,7 @@
 //! and `volas_core::column::plan`.
 
 use volas_core::{
-    ClipBound, grow_hashset, grow_hashset_in_budget, grow_vec_with_base,
+    ClipBound, grow_hashset_in_budget, grow_vec_with_base,
     plan_column_op, AdmittedPlan, BufferKind, Column, ColumnOp, ColumnOpAction, ColumnOpPlan,
     DType, Lifetime, MaterializationPlan, MemoryBudget, RankMethod, ShareKey, SharingMode,
     UnaryOp, Validity, ValiditySpec, VolasError,
@@ -453,7 +453,7 @@ fn progressive_hash_and_order_growth_respect_tight_memory_budget() {
         grow_hashset_in_budget(&MemoryBudget::with_cap(Some(8)), &mut set, 1024, "tiny set"),
         Err(VolasError::Memory(_))
     ));
-    grow_hashset(&mut set, 16, "host set").unwrap();
+    grow_hashset_in_budget(&MemoryBudget::host_default(), &mut set, 16, "host set").unwrap();
     set.insert(1);
 
     let mut vec: Vec<u64> = Vec::new();

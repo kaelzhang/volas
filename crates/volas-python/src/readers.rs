@@ -1,10 +1,10 @@
 //! `volas.read_csv` — the CSV reader binding.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyString};
 
-use volas_core::{reserve_row_storage, FloatNaNMode, MemoryBudget, Tz};
-use volas_io::{CsvTable, DateParse};
+use volas_core::{FloatNaNMode, MemoryBudget, Tz};
+use volas_io::DateParse;
 
 use crate::convert::norm_idx;
 use crate::errors::pyerr;
@@ -99,11 +99,10 @@ pub fn read_csv(
     nan_to_na: Option<bool>,
 ) -> PyResult<PyDataFrame> {
     let mut budget = MemoryBudget::host_default();
-    let reserve_date = usize::from(tz.is_some() || date_unit.is_some());
     let as_date = |name| (name, DateParse::Text(Tz::Naive));
     // Every option string is counted from its code points, admitted against the reader's
     // budget beside the slots it reserves, and copied once — the one string intake.
-    let mut dates = match parse_dates {
+    let dates = match parse_dates {
         // a column label list, never one label's characters
         Some(obj) if obj.is_instance_of::<PyString>() => {
             let error = crate::errors::type_err("Can't extract `str` to `Vec`");
@@ -113,20 +112,14 @@ pub fn read_csv(
             return Err(error);
         }
         Some(obj) => {
-            string_items_in_budget(obj, &mut budget, reserve_date, "column labels", as_date)
+            string_items_in_budget(obj, &mut budget, 0, "column labels", as_date)
                 .inspect_err(|error| {
                     let _ = error
                         .value(obj.py())
                         .call_method1("add_note", ("while processing 'parse_dates'",));
                 })?
         }
-        None => string_items_in_budget(
-            &PyTuple::empty(py).into_any(),
-            &mut budget,
-            reserve_date,
-            "column labels",
-            as_date,
-        )?,
+        None => Vec::new(),
     };
     let delim = csv_delimiter(delimiter.or(sep).unwrap_or(","))?;
     let na_list = match na_values {
@@ -162,7 +155,7 @@ pub fn read_csv(
             }
             None
         }
-        Some(ic) => Some(parse_index_col_option(&ic)?),
+        Some(ic) => Some(parse_index_col_option(&ic, &mut budget)?),
         None => None,
     };
     let tzv = tz
@@ -198,42 +191,23 @@ pub fn read_csv(
     };
     let table = py.detach(|| volas_io::read_csv_table_in(&path, &opts, budget).map_err(pyerr))?;
 
-    // index_col: a column name or position (resolved against the header).
-    let index_name = index_col
-        .map(|arg| resolve_index_option(arg, &table))
-        .transpose()?;
-
-    // Declared date columns are parsed from their own tokens, before inference:
-    // parse_dates as datetime text, and the index column with tz (naive text read
-    // in tz) or date_unit (an exact epoch number).
-    if let Some(name) = index_name
-        .as_ref()
-        .filter(|_| tzv.is_some() || date_unit.is_some())
-    {
-        let parse = match epoch_unit {
+    let index = match &index_col {
+        Some(IndexColArg::Name(name)) => Some(volas_io::CsvIndex::Name(name)),
+        Some(IndexColArg::Position(i)) => {
+            Some(volas_io::CsvIndex::Position(norm_idx(*i, table.names().len())?))
+        }
+        None => None,
+    };
+    // Index-specific epoch or timezone settings take precedence over parse_dates.
+    let index_parse = index.as_ref().filter(|_| tzv.is_some() || date_unit.is_some()).map(|_| {
+        match epoch_unit {
             Some(unit) => DateParse::Epoch(unit),
             None => DateParse::Text(tzv.clone().unwrap_or_default()),
-        };
-        if let Some((_, entry)) = dates.iter_mut().find(|(label, _)| label == name) {
-            *entry = parse;
-        } else {
-            dates.push((copy_option(name, "CSV date label")?, parse));
         }
-    }
-    // Date parsing already produces UTC instants. The zone on the labels is
-    // their display zone, while the header's origin determines the index name.
-    let index = index_name
-        .as_deref()
-        .map(|name| (name, tzv.unwrap_or_default()));
-    let frame = py.detach(|| table.into_frame(&dates, index).map_err(pyerr))?;
+    });
+    let index = index.map(|pos| (pos, tzv.unwrap_or_default()));
+    let frame = py.detach(|| table.into_frame_with_index(&dates, index, index_parse.as_ref()).map_err(pyerr))?;
     PyDataFrame::plain(frame)
-}
-
-fn copy_option(text: &str, role: &'static str) -> PyResult<String> {
-    let mut out = String::new();
-    reserve_row_storage(text.len(), role, |n| out.try_reserve_exact(n)).map_err(pyerr)?;
-    out.push_str(text);
-    Ok(out)
 }
 
 enum IndexColArg {
@@ -241,10 +215,16 @@ enum IndexColArg {
     Position(isize),
 }
 
-fn parse_index_col_option(obj: &Bound<'_, PyAny>) -> PyResult<IndexColArg> {
-    const ROLE: &str = "CSV index label";
-    if let Ok(value) = obj.cast::<PyString>() {
-        return Ok(IndexColArg::Name(copy_option(value.to_str()?, ROLE)?));
+fn parse_index_col_option(obj: &Bound<'_, PyAny>, budget: &mut MemoryBudget) -> PyResult<IndexColArg> {
+    if obj.is_instance_of::<PyString>() {
+        let mut names = budget.transient(|scope| {
+            crate::sequence::string_items_in_budget(obj, scope, 0, "CSV index label", |s| s)
+        })?;
+        let name = names.pop().expect("one CSV index name");
+        let mut scope = budget.scope();
+        scope.charge_persistent(1, name.capacity() as u128, "CSV index label").map_err(pyerr)?;
+        scope.commit();
+        return Ok(IndexColArg::Name(name));
     }
     if let Some(i) = crate::convert::position_key(obj)? {
         return Ok(IndexColArg::Position(i));
@@ -252,15 +232,4 @@ fn parse_index_col_option(obj: &Bound<'_, PyAny>) -> PyResult<IndexColArg> {
     Err(crate::errors::type_err(
         "index_col must be a column name or an integer position",
     ))
-}
-
-fn resolve_index_option(arg: IndexColArg, table: &CsvTable) -> PyResult<String> {
-    const ROLE: &str = "CSV index label";
-    match arg {
-        IndexColArg::Name(name) => Ok(name),
-        IndexColArg::Position(i) => {
-            let pos = norm_idx(i, table.names().len())?;
-            copy_option(&table.names()[pos], ROLE)
-        }
-    }
 }

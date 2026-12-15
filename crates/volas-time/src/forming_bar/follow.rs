@@ -58,7 +58,7 @@ impl FormingBar {
         budget: &mut MemoryBudget,
     ) -> Result<()> {
         match self.follow_state(before, after, empty_next, budget)? {
-            Some(state) => self.commit_state(state, budget),
+            Some(state) => self.publish_state_checked(state, None, budget, |_| Ok(())),
             None => {
                 let rows = self.state.rows();
                 let retained = self.state.allocation_bytes(None, None, budget)?;
@@ -101,7 +101,6 @@ impl FormingBar {
                 bars: cloned,
                 key,
                 aggregate: None,
-                layout: None,
             }));
         };
         let open_key = *open_key;
@@ -234,7 +233,6 @@ impl FormingBar {
             bars,
             key: open_key,
             aggregate: None,
-            layout: None,
         }))
     }
 
@@ -249,11 +247,7 @@ impl FormingBar {
         budget.transient(|scope| {
             let (fine_ts, fine_tz) = self.validate_fine_batch(fine, target_tz, scope)?;
             self.check_batch_order(fine_ts)?;
-            let covered = if self.reservation.is_tracked_by(scope) {
-                self.reservation.bytes()
-            } else {
-                0
-            };
+            let covered = self.reservation.covered_bytes(scope);
             let mut staged = scope.transient(|prepare| {
                 let original = self.state.allocation_bytes(None, None, prepare)?;
                 prepare.charge_persistent(
@@ -418,6 +412,10 @@ impl FormingBar {
         };
         check_tz_awareness(fine_tz, &grid_tz)?;
         let run_key = self.time_frame.period_start(run_ts[0], &grid_tz)?;
+        let layout = match &self.state {
+            FormingState::Open { aggregate: Some(aggregate), .. } => Some(aggregate.layout().clone()),
+            _ => None,
+        };
 
         if open_key == Some(run_key) {
             let FormingState::Open { bars, .. } = &mut self.state else {
@@ -433,16 +431,16 @@ impl FormingBar {
                 &self.spec,
                 self.time_frame,
                 &grid_tz,
+                layout.as_ref(),
                 &mut scope,
             )?;
             let row = super::clone_frame(agg.current(), &mut scope, "frame columns")?;
             check_row_i64(&row, check_i64)?;
             if let FormingState::Open {
-                aggregate, layout, ..
+                aggregate, ..
             } = &mut self.state
             {
                 *aggregate = Some(agg);
-                *layout = None;
             }
             scope.commit();
             return Ok((row, true));
@@ -491,6 +489,7 @@ impl FormingBar {
             &self.spec,
             self.time_frame,
             &grid_tz,
+            layout.as_ref(),
             &mut scope,
         )?;
         let row = super::clone_frame(agg.current(), &mut scope, "frame columns")?;
@@ -499,7 +498,6 @@ impl FormingBar {
             bars: next_open,
             key: run_key,
             aggregate: Some(agg),
-            layout: None,
         };
         scope.commit();
         Ok((row, false))
@@ -557,21 +555,12 @@ impl FormingBar {
             fine, target_tz, target_index_name, budget,
             |name, value| check_i64(target, name, value),
         ).map_err(&mut map_err)?;
-        let retained = state.allocation_bytes(None, None, budget).map_err(&mut map_err)?;
-        let peak = self.state.allocation_bytes(Some(&state), Some(&rows), budget)
-            .map_err(&mut map_err)?;
-        let count = state.rows();
-        let mut scope = budget.scope();
-        let stage = self.reservation.stage_growth(&mut scope, count, peak, FORMING_ROLE)
-            .map_err(&mut map_err)?;
-        let settlement = self.reservation.preflight_stage(stage, retained, count, FORMING_ROLE)
-            .map_err(&mut map_err)?;
-        publish(target, &rows, replaces, &mut scope)?;
-        drop(rows);
-        settlement.publish();
-        self.state = state;
-        scope.commit();
-        Ok(())
+        self.publish_state_checked(state, Some(&rows), budget, |scope| {
+            publish(target, &rows, replaces, scope).map_err(BatchFoldError::Publish)
+        }).map_err(|error| match error {
+            BatchFoldError::Fold(error) => map_err(error),
+            BatchFoldError::Publish(error) => error,
+        })
     }
 
     pub(super) fn stage_first_bar_inner(
@@ -621,7 +610,6 @@ impl FormingBar {
             bars: next_open,
             key,
             aggregate: Some(next_agg),
-            layout,
         };
         scope.commit();
         Ok((next_state, new_row))

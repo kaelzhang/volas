@@ -8,7 +8,7 @@ use volas_core::{Column, DataFrame};
 use volas_directive::spec::{canon_sub, command_spec, Arg, ArgBound, ArgDefault, CommandSpec, COMMANDS};
 
 #[path = "../support/spec_inventory.rs"]
-mod spec_inventory;
+pub(crate) mod spec_inventory;
 
 /// One output line: its head (`ma`, `macd.signal`, `style.doji`) and argument slots.
 pub struct Line {
@@ -49,16 +49,53 @@ fn matrix_line(
 }
 
 #[test]
-fn integration_matrix_discovers_a_newly_accepted_line() {
-    let mut seen = BTreeSet::new();
-    const EXTRA_OUTPUT: &str = "new_output";
-    let lines = spec_inventory::discover(volas_directive::spec::canonical_outputs().chain([("ema", Some(EXTRA_OUTPUT))]), COMMANDS, |name, sub| {
-        matrix_line(name, sub, |name, sub| match (name, sub) {
-            ("ema", Some(EXTRA_OUTPUT)) => command_spec("ema", None),
-            _ => command_spec(name, sub),
-        }, &mut seen)
-    });
-    assert!(lines.iter().any(|line| line.head == "ema.new_output"));
+fn catalogue_matrix_executes_a_registered_candle_output() {
+    let line = lines().into_iter().find(|line| line.head == "style.doji").expect("registered candle output");
+    let fixture = classes(32).remove(0);
+    for text in variants(&line) {
+        let node = volas_directive::parse(&text).unwrap();
+        let output = volas_directive::exec::execute(&fixture.frame, &node, Default::default()).unwrap();
+        assert_eq!(output.len(), 32, "{text}");
+    }
+}
+
+/// Compare the complete typed tail, including validity and NaN payload bits.
+pub fn output_diff(got: &Column, want: &Column, rows: std::ops::Range<usize>) -> Option<String> {
+    use volas_core::Scalar;
+
+    if got.dtype() != want.dtype() || got.len() != rows.len() || rows.end > want.len() {
+        return Some(format!("got {:?}/{} expected {:?} at {rows:?} of {}", got.dtype(), got.len(), want.dtype(), want.len()));
+    }
+    for (out, row) in rows.enumerate() {
+        if got.is_valid(out) != want.is_valid(row) {
+            return Some(format!("row {row}: different validity"));
+        }
+        if !got.is_valid(out) {
+            continue;
+        }
+        let actual = got.numeric_scalar_at(out).unwrap();
+        let expected = want.numeric_scalar_at(row).unwrap();
+        let equal = match (actual, expected) {
+            (Scalar::F64(a), Scalar::F64(b)) => a.to_bits() == b.to_bits(),
+            (Scalar::F32(a), Scalar::F32(b)) => a.to_bits() == b.to_bits(),
+            _ => actual == expected,
+        };
+        if !equal {
+            return Some(format!("row {row}: {actual:?} != {expected:?}"));
+        }
+    }
+    None
+}
+
+#[test]
+fn tail_comparison_distinguishes_missing_values_from_valid_nan_and_checks_lengths() {
+    let valid_nan = Column::f64(vec![f64::NAN]);
+    let missing = Column::na_of(volas_core::DType::F64, 1).unwrap();
+    assert!(output_diff(&missing, &valid_nan, 0..1).is_some());
+    assert!(output_diff(&Column::f64(Vec::new()), &valid_nan, 0..1).is_some());
+    let other_nan = Column::f64(vec![f64::from_bits(0x7ff8_0000_0000_0001)]);
+    assert!(output_diff(&other_nan, &valid_nan, 0..1).is_some());
+    assert!(output_diff(&valid_nan, &valid_nan, 0..1).is_none());
 }
 
 /// An in-domain token for one slot: the default when there is one (`""`), else a

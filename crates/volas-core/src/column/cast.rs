@@ -140,8 +140,7 @@ impl DType {
                  use astype('int64') for the exact epoch nanoseconds"
                     .to_string(),
             )),
-            // str -> bool has no parse policy (owner ruling: error), and a datetime
-            // has no truthiness.
+            // Text has no boolean parse policy and datetimes have no truth value.
             (DType::Utf8 | DType::Datetime, DType::Bool) => {
                 Err(VolasError::DType(format!("cannot cast a {self} column to bool")))
             }
@@ -186,23 +185,28 @@ impl Column {
     /// shared back (cheap). Errors on an unparseable cell or an unsupported dtype.
     pub(crate) fn to_datetime_in(&self, tz: &crate::tz::Tz) -> Result<Column> {
         self.dtype().check_cast(DType::Datetime)?;
-        self.parse_datetime(None, tz, DatetimeParseErrors::Raise)
+        self.parse_datetime(None, tz, DatetimeParseErrors::Raise, &MemoryBudget::host_default())
     }
 
-    fn parse_datetime(&self, format: Option<&str>, tz: &Tz, errors: DatetimeParseErrors) -> Result<Column> {
+    fn parse_datetime(&self, format: Option<&str>, tz: &Tz, errors: DatetimeParseErrors, budget: &MemoryBudget) -> Result<Column> {
         let ColumnValues::Str(values) = &self.data else {
             return Ok(self.clone());
         };
-        let parser = format.map(datetime::Strptime::new);
+        let mut parser = None;
         self.convert_datetime_cells(|row| {
             let text = values.get(row);
             if text.trim().is_empty() || datetime::is_nat_text(text) {
                 return Ok(None);
             }
-            errors.cell(match &parser {
-                Some(parser) => parser.parse(text, tz),
-                None => datetime::parse_ns_in_tz(text, tz),
-            })
+            let parsed = if let Some(format) = format {
+                if parser.is_none() {
+                    parser = Some(datetime::Strptime::new_in_budget(format, budget)?);
+                }
+                parser.as_ref().expect("compiled explicit format").parse_in_budget(text, tz, budget)
+            } else {
+                datetime::parse_ns_in_tz(text, tz)
+            };
+            errors.cell(parsed)
         })
     }
 
@@ -229,7 +233,7 @@ impl Column {
     }
 
     /// Share the source mask until conversion introduces a new missing cell.
-    fn convert_datetime_cells(&self, convert: impl Fn(usize) -> Result<Option<i64>>) -> Result<Column> {
+    fn convert_datetime_cells(&self, mut convert: impl FnMut(usize) -> Result<Option<i64>>) -> Result<Column> {
         let rows = self.len();
         let mut values = crate::reserve_rows(rows, "datetime values")?;
         let mut mask = None;
@@ -264,7 +268,13 @@ impl Column {
         let lower = layout.preflight();
         budget.check_transient(self.len(), lower.persistent_bytes() + lower.transient_bytes(), target.role())?;
         let plan = super::plan::ColumnOpPlan::for_action(self.len(), layout.for_column(self), target.role());
-        self.admitted_plan(plan, budget, |col| col.cast_to(target))
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        let output = self.cast_to(target, &scope)?;
+        admitted.record_output(0, self, &output);
+        admitted.finish();
+        scope.commit();
+        Ok(output)
     }
 
     /// [`astype_in_budget`](Self::astype_in_budget) against the host's physical memory.
@@ -274,12 +284,12 @@ impl Column {
     }
 
     /// The cast kernel of [`astype`](Self::astype), run inside an admission.
-    pub(crate) fn cast_to(&self, target: CastTarget<'_>) -> Result<Column> {
+    pub(crate) fn cast_to(&self, target: CastTarget<'_>, budget: &MemoryBudget) -> Result<Column> {
         match (target, &self.data) {
             (CastTarget::DType(dtype), _) => self.cast(dtype),
             (CastTarget::Datetime { .. }, ColumnValues::Datetime(_) | ColumnValues::Str(_)) => self.to_datetime_in(&crate::tz::Tz::Utc),
             (CastTarget::Ingest { format, tz, errors, .. }, ColumnValues::Datetime(_) | ColumnValues::Str(_)) => {
-                self.parse_datetime(format, tz, errors)
+                self.parse_datetime(format, tz, errors, budget)
             }
             (CastTarget::Datetime { unit }, _) => self.epoch_to_datetime(unit),
             (CastTarget::Ingest { unit, errors, nan_to_na, .. }, _) => self.ingest_epoch(unit, errors, nan_to_na),

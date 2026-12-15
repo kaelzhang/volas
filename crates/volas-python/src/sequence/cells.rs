@@ -632,7 +632,9 @@ impl<'py> CellLayout<'py> {
                 None => return Ok(None),
             }
         }
-        let mut builder = admit_str_column_builder(self.rows, data, nulls, planned)?;
+        let mut builder = admit_str_column_builder(
+            self.rows, data, nulls, planned, &volas_core::MemoryBudget::host_default(),
+        )?;
         let mut held = self.held.iter().peekable();
         for (at, item) in cells.iter().enumerate() {
             match self.text_of(item, at, &mut held) {

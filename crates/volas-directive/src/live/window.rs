@@ -28,9 +28,7 @@ pub struct WindowState {
 impl WindowState {
     /// Construct the retention of a `window`-row frame with a `lookback`-row margin.
     pub fn new(window: usize, lookback: usize) -> Result<Self> {
-        if window == 0 {
-            return Err(VolasError::Value("window must be a positive integer".into()));
-        }
+        Self::check_positive(window)?;
         let too_large = || {
             VolasError::Value(format!(
                 "window={window} with lookback={lookback} is too large: the frame could not \
@@ -48,6 +46,13 @@ impl WindowState {
         })
     }
 
+    pub fn check_positive(window: usize) -> Result<()> {
+        if window == 0 {
+            return Err(VolasError::Value("window must be a positive integer".into()));
+        }
+        Ok(())
+    }
+
     /// Construct a restored retention with its `declared` columns.
     pub fn restored(window: usize, lookback: usize, declared: Vec<String>) -> Result<Self> {
         let mut state = Self::new(window, lookback)?;
@@ -60,7 +65,7 @@ impl WindowState {
     pub fn from_directives<'a>(
         window: usize,
         directives: impl IntoIterator<Item = &'a str>,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, BoundedError> {
         let _ = Self::new(window, 0)?;
         let mut max = 0usize;
         let mut any = false;
@@ -70,11 +75,9 @@ impl WindowState {
             max = max.max(Self::declared_margin(&node));
         }
         if !any {
-            return Err(VolasError::Value(
-                "window lookback directives must not be empty".into(),
-            ));
+            return Err(BoundedError::EmptyDirectives);
         }
-        Self::new(window, max)
+        Ok(Self::new(window, max)?)
     }
 
     /// Lookback margin derived from a declared directive at bounded-frame construction
@@ -161,12 +164,6 @@ impl WindowState {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
-    }
-
-    /// The physical row count that triggers head compaction.
-    #[inline]
-    pub fn drop_bound(&self) -> usize {
-        self.bound
     }
 
     pub(super) fn compaction_keep(&self, height: usize) -> Option<usize> {
@@ -296,7 +293,7 @@ impl BoundedOptions {
         window: usize,
         lookback: BoundedLookback,
         options: IndicatorOptions,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, BoundedError> {
         let (state, declared) = match lookback {
             BoundedLookback::Count(count) => (WindowState::new(window, count)?, Vec::new()),
             BoundedLookback::Directives(inds) => {
@@ -324,7 +321,7 @@ impl BoundedOptions {
             window,
             BoundedLookback::Directives(declared.iter().map(|s| (*s).to_owned()).collect()),
             options,
-        )
+        ).map_err(VolasError::from)
     }
 
     /// Enforce that at least one declared entry binds to a computed directive
@@ -368,23 +365,27 @@ pub struct BoundRejection {
     pub window: usize,
 }
 
-impl From<BoundRejection> for VolasError {
-    fn from(rejection: BoundRejection) -> Self {
-        let reason = match rejection.kind {
-            BoundRejectionKind::WindowLookback { required, kept } => format!(
+impl BoundRejectionKind {
+    /// The common domain reason, before an entry point adds its calling syntax.
+    #[doc(hidden)]
+    pub fn reason(&self) -> std::borrow::Cow<'static, str> {
+        match *self {
+            Self::WindowLookback { required, kept } => format!(
                 "it reads {required} rows before each row, more than the {kept} rows kept"
-            ),
-            BoundRejectionKind::Accumulating => {
-                "it carries a running accumulator (a class-2 directive)".to_string()
-            }
-            BoundRejectionKind::Counted => {
-                "it counts a run of rows (a class-3 directive)".to_string()
-            }
-            BoundRejectionKind::Recursive { capacity } => format!(
+            ).into(),
+            Self::Accumulating => "it carries a running accumulator (a class-2 directive)".into(),
+            Self::Counted => "it counts a run of rows (a class-3 directive)".into(),
+            Self::Recursive { capacity } => format!(
                 "each of its values depends on every row before it, and the frame keeps only its \
                  last {capacity} rows"
-            ),
-        };
+            ).into(),
+        }
+    }
+}
+
+impl From<BoundRejection> for VolasError {
+    fn from(rejection: BoundRejection) -> Self {
+        let reason = rejection.kind.reason();
         if rejection.is_declared {
             VolasError::Value(format!(
                 "cannot compute '{}' from this windowed frame's rows: {reason}. It is declared — \
@@ -435,6 +436,7 @@ impl From<DeclarableConflict> for VolasError {
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum BoundedError {
+    EmptyDirectives,
     DeclarableConflict(DeclarableConflict),
     KeptMarginExceeded {
         text: String,
@@ -460,6 +462,9 @@ impl From<DeclarableConflict> for BoundedError {
 impl From<BoundedError> for VolasError {
     fn from(err: BoundedError) -> Self {
         match err {
+            BoundedError::EmptyDirectives => VolasError::Value(
+                "window lookback directives must not be empty".into(),
+            ),
             BoundedError::DeclarableConflict(conflict) => conflict.into(),
             BoundedError::KeptMarginExceeded {
                 text,
@@ -700,7 +705,7 @@ impl LiveFrame {
         if self.lead_rows() != 0 {
             let led = self.led_in(self, self.lead_rows(), budget)?;
             let offset = self.origin() - led.origin();
-            if led.origin() == 0 || exact(&led, offset, led.materialized_lead_bytes(), budget)? {
+            if led.origin() == 0 || exact(&led, offset, led.materialized_lead_bytes(budget)?, budget)? {
                 return Ok(Some(led));
             }
         }
@@ -771,7 +776,10 @@ impl LiveFrame {
                 let hidden = crate::exec::slice_operand(old, 0, start, &workspace)?;
                 let kept = hidden
                     .convert_lossless(dtype, budget)
-                    .map_err(|e| e.with_message(hidden_msg()))?;
+                    .map_err(|error| match error {
+                        VolasError::Memory(_) => error,
+                        _ => error.with_message(hidden_msg()),
+                    })?;
                 let preserves_raw = if hidden.dtype().is_numeric() && kept.dtype().is_numeric() {
                     if !super::computed::same_indicator_f64_prefix(&hidden, &kept, start) {
                         return Err(VolasError::PrecisionLoss(hidden_msg()));
@@ -819,11 +827,11 @@ mod tests {
         assert_eq!(state.lookback(), 10);
         assert!(matches!(
             WindowState::from_directives(5, std::iter::empty::<&str>()),
-            Err(VolasError::Value(_))
+            Err(BoundedError::EmptyDirectives)
         ));
         assert!(matches!(
             WindowState::from_directives(0, ["ma:3"]),
-            Err(VolasError::Value(_))
+            Err(BoundedError::Core(VolasError::Value(_)))
         ));
     }
 
@@ -844,14 +852,17 @@ mod tests {
         let acc = bind_ast(&live, "ma:4");
         let rej = live.check_bound_admission(&acc, "ma:4").unwrap_err();
         assert_eq!(rej.kind, BoundRejectionKind::Accumulating);
+        assert_eq!(rej.kind.reason(), "it carries a running accumulator (a class-2 directive)");
 
         let counted = bind_ast(&live, "increase:3");
         let rej = live.check_bound_admission(&counted, "increase:3").unwrap_err();
         assert_eq!(rej.kind, BoundRejectionKind::Counted);
+        assert_eq!(rej.kind.reason(), "it counts a run of rows (a class-3 directive)");
 
         let carried = bind_ast(&live, "ema:5");
         let rej = live.check_bound_admission(&carried, "ema:5").unwrap_err();
         assert_eq!(rej.kind, BoundRejectionKind::Recursive { capacity: 9 });
+        assert_eq!(rej.kind.reason(), "each of its values depends on every row before it, and the frame keeps only its last 9 rows");
         let err = VolasError::from(rej);
         assert!(matches!(
             err,

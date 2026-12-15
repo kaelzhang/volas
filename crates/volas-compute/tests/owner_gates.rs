@@ -372,10 +372,9 @@ fn production_sources_declare_no_cfg_test_functions_outside_test_modules() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if rel == "window_edge_contracts.rs" {
-            continue;
-        }
-        if rel == "raw/read_work.rs" || rel.starts_with("window_work") || rel == "window_edge_contracts.rs" {
+        if matches!(rel.as_str(), "raw/read_work.rs" | "window_work.rs" | "window_edge_contracts.rs")
+            || rel.starts_with("window_work/")
+        {
             continue;
         }
         let source = fs::read_to_string(&path).expect("read production source");
@@ -519,17 +518,7 @@ fn check_compute_admission_owners(rel: &str, source: &str) -> Vec<String> {
             violations.push(format!("{rel}:{line}: recursive stages must propagate spill exhaustion"));
         }
     }
-    for (pos, _) in source.match_indices("VolasError::Memory") {
-        let rest = &source[pos + "VolasError::Memory".len()..];
-        if let Some(message) = rest.trim_start().strip_prefix('(').and_then(|arg| arg.trim_start().strip_prefix('"'))
-            .and_then(|arg| arg.split_once('"').map(|(message, _)| message))
-        {
-            if message.to_ascii_lowercase().contains("overflow") {
-                let line = source[..pos].bytes().filter(|&byte| byte == b'\n').count() + 1;
-                violations.push(format!("{rel}:{line}: capacity overflow must use capacity_overflow"));
-            }
-        }
-    }
+    violations.extend(prod_source::capacity_error_violations(rel, source));
     violations
 }
 
@@ -555,6 +544,7 @@ mod tests {
 "#);
     let violations = check_compute_admission_owners("example.rs", &source);
     assert_eq!(violations.len(), 6, "{violations:?}");
+    assert!(violations.iter().any(|entry| entry.contains("capacity overflow")));
 }
 
 #[test]
@@ -694,29 +684,65 @@ fn reads_current_close(seed: bool) {}", "reads_current_close"), 0);
 #[test]
 fn variance_entries_share_the_certified_readout() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let delegates = [
+        ("window.rs", "present_var", "read_certified_variance"),
+        ("window/range.rs", "finish_var", "read_variance_statistic"),
+        ("window/sliding_reduction.rs", "variance", "read_variance_statistic"),
+        ("raw/kernels/dispersion.rs", "read_scaled_deviation", "read_certified_variance"),
+        ("raw/kernels/dispersion.rs", "read_variance_statistic", "read_certified_variance"),
+        ("raw/kernels/dispersion.rs", "read_certified_mean_std", "read_variance_statistic"),
+        ("raw/kernels/dispersion.rs", "rolling_mean_std_each", "read_certified_mean_std"),
+        ("resume/ring/projection.rs", "project", "read_variance_statistic"),
+        ("resume/ring/projection.rs", "project", "read_certified_mean_std"),
+        ("resume/ring/projection.rs", "project", "read_scaled_deviation"),
+    ];
+    let owners = ["read_certified_variance", "read_variance_statistic", "read_certified_mean_std", "read_scaled_deviation"];
+    let mut checked_entries = 0;
     for path in production_rs_files(&src).iter().filter(|path| !path.ends_with("window_edge_contracts.rs")) {
+        let file = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
         let source = fs::read_to_string(path).expect("read moment source");
-        assert_eq!(call_count(&source, "comoment"), 0, "{} must use the certified readout", path.display());
-    }
-    for (file, calls) in [
-        ("window.rs", &[("read_certified_variance", 1)][..]),
-        ("window/range.rs", &[("read_variance_statistic", 1)]),
-        ("window/sliding_reduction.rs", &[("read_variance_statistic", 1)]),
-        ("raw/kernels/dispersion.rs", &[("read_certified_variance", 2), ("read_variance_statistic", 1), ("read_certified_mean_std", 1)]),
-        ("resume/ring/projection.rs", &[("read_variance_statistic", 1), ("read_certified_mean_std", 1), ("read_scaled_deviation", 1)]),
-    ] {
-        let source = fs::read_to_string(src.join(file)).expect("read variance entry");
-        for &(call, count) in calls {
-            assert_eq!(call_count(&source, call), count, "{file} must delegate through {call}");
+        let entries = delegates.iter().filter(|(path, _, _)| *path == file);
+        for &(_, entry, owner) in entries.clone() {
+            assert!(function_delegates(&source, entry, owner), "{file}::{entry} must delegate through {owner}");
+            checked_entries += 1;
+        }
+        assert_eq!(call_count(&source, "comoment"), 0, "{file} must use the certified readout");
+        for owner in owners {
+            let expected = entries.clone().filter(|(_, _, call)| *call == owner).count();
+            assert!(delegates_exactly(&source, owner, expected), "{file} must call {owner} {expected} times");
         }
     }
+    assert_eq!(checked_entries, delegates.len(), "every variance entry must be examined");
     let squeeze = fs::read_to_string(src.join("raw/indicators/group_b/squeeze.rs")).expect("read Squeeze variance entry");
     assert!(squeeze_delegates_widths_once(&squeeze));
+}
+
+fn delegates_exactly(source: &str, owner: &str, count: usize) -> bool {
+    call_count(source, owner) == count
+}
+
+#[test]
+fn variance_gate_rejects_a_second_delegate_call() {
+    let owner = "read_certified_variance";
+    let one = "fn present_var() { read_certified_variance(values); }";
+    let twice = "fn present_var() { read_certified_variance(values); read_certified_variance(values); }";
+    assert!(delegates_exactly(one, owner, 1));
+    assert!(function_delegates(twice, "present_var", owner));
+    assert!(!delegates_exactly(twice, owner, 1));
+    assert!(!delegates_exactly(one, owner, 0));
 }
 
 fn squeeze_delegates_widths_once(source: &str) -> bool {
     ["rolling_population_deviation", "try_compare_population_width"]
         .into_iter().all(|call| call_count(source, call) == 1)
+}
+
+#[test]
+fn variance_gate_rejects_a_bypassed_entry_even_when_its_sibling_delegates() {
+    let fixture = "fn present_var(values: Values) { read_certified_variance(values); }
+                   fn finish_var(remainder: Values) { reread_window(remainder); }";
+    assert!(function_delegates(fixture, "present_var", "read_certified_variance"));
+    assert!(!function_delegates(fixture, "finish_var", "read_certified_variance"));
 }
 
 #[test]
@@ -793,4 +819,51 @@ fn ppo_serving_and_checkpoint_steps_share_recursive_leg_arithmetic() {
     assert!(!ppo_storage_paths_share_the_leg_transition(bypass));
     let shared = bypass.replace("unrelated_step(candidate)", "crate::stage::advance_leg (candidate)");
     assert!(ppo_storage_paths_share_the_leg_transition(&shared));
+}
+
+fn function_delegates(source: &str, entry: &str, owner: &str) -> bool {
+    use Token::{Ident as I, Punct as P};
+    let production = prod_source(source);
+    let tokens = tokenize_rust(&production);
+    tokens.split(|(_, token)| *token == I("fn")).skip(1).any(|function| {
+        matches!(function.first(), Some((_, I(name))) if *name == entry)
+            && function.windows(2).any(|pair| matches!(pair,
+                [(_, I(name)), (_, P(b'('))] if *name == owner))
+    })
+}
+
+#[test]
+fn numeric_windows_delegate_participation_before_projection() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for (file, entry, owner) in [
+        ("window/classify.rs", "float_special", "reduction_special"),
+        ("window/sliding_reduction.rs", "current", "reduction_special"),
+        ("window/ewm.rs", "evaluate", "float_special"),
+        ("window/operation.rs", "execute", "float_special"),
+        ("resume/ring/projection.rs", "project", "float_special"),
+    ] {
+        let source = fs::read_to_string(src.join(file)).unwrap();
+        assert!(function_delegates(&source, entry, owner), "{file}::{entry} must call {owner}");
+    }
+    let fixture = "fn evaluate(samples: Samples) { crate::window::classify::float_special(samples) }";
+    assert!(function_delegates(fixture, "evaluate", "float_special"));
+    assert!(!function_delegates(&fixture.replace("float_special", "mathematical_gate"), "evaluate", "float_special"));
+}
+
+#[test]
+fn column_admission_precedes_stage_specific_reads() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for (file, entry, owner) in [
+        ("missing.rs", "validate_inputs_at", "validate_integer"),
+        ("column_kernel/row_input.rs", "joint", "validate_integer"),
+        ("column_kernel/batch.rs", "evaluate_projected", "validate_inputs_at"),
+        ("resume/pipeline/spec.rs", "validate_inputs", "validate_inputs_at"),
+        ("resume/batch.rs", "validate_column_inputs", "validate_inputs_at"),
+        ("resume/mavp/covered.rs", "validate", "validate_inputs_at"),
+    ] {
+        let source = fs::read_to_string(src.join(file)).unwrap();
+        assert!(function_delegates(&source, entry, owner), "{file}::{entry} must call {owner}");
+    }
+    let fixture = "fn validate(values: &[Column]) { validate_lag_only(values); } fn other(v: &[Column]) { validate_inputs_at(v); }";
+    assert!(!function_delegates(fixture, "validate", "validate_inputs_at"));
 }

@@ -6,8 +6,7 @@ use crate::operands::Frame;
 use crate::replay::{stage_checkpoint_for_retention_in, usable_boundary};
 use crate::test_allocation::{measure, refuse_nth_allocation};
 
-#[path = "snapshot_fixtures.rs"]
-mod snapshot_fixtures;
+use crate::snapshot_fixtures;
 use snapshot_fixtures::{admit, continued, directive, full_source, raw, reach, rebuilt, round_trip_role_change};
 
 #[test]

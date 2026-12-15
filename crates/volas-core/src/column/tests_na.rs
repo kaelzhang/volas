@@ -46,28 +46,28 @@ fn na_is_valid_and_null_count() {
 #[test]
 fn na_reductions_skip_missing() {
     let c = na_i64(&[1, 0, 3], &[true, false, true]); // 1, NA, 3
-    assert_eq!(c.sum().unwrap(), Scalar::I64(4));
-    assert_eq!(c.prod().unwrap(), Scalar::I64(3));
-    assert_eq!(c.extreme(false), Scalar::I64(1));
-    assert_eq!(c.extreme(true), Scalar::I64(3));
+    assert_eq!(c.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(4));
+    assert_eq!(c.reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(3));
+    assert_eq!(c.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(1));
+    assert_eq!(c.reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(3));
     // all-NA int -> NaN
-    assert!(matches!(na_i64(&[0, 0], &[false, false]).extreme(true), Scalar::NA(DType::I64)));
+    assert!(matches!(na_i64(&[0, 0], &[false, false]).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::NA(DType::I64)));
     // i32 / bool skip NA, promote to i64
     let i = Column::i32_masked(
         vec![5, 0, 7],
         Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
-    assert_eq!(i.sum().unwrap(), Scalar::I64(12));
-    assert_eq!(i.extreme(false), Scalar::I32(5));
+    assert_eq!(i.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(12));
+    assert_eq!(i.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I32(5));
     let b = Column::bool_masked(
         vec![true, false, false],
         Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
-    assert_eq!(b.sum().unwrap(), Scalar::I64(1)); // present trues: pos0
-    assert_eq!(b.extreme(true), Scalar::Bool(true)); // any present
-    assert_eq!(b.extreme(false), Scalar::Bool(false)); // all present (true && false)
+    assert_eq!(b.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(1)); // present trues: pos0
+    assert_eq!(b.reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::Bool(true)); // any present
+    assert_eq!(b.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::Bool(false)); // all present (true && false)
     assert!(matches!(
-        Column::bool_masked(vec![false], Validity::from_valid_iter(1, [false]).unwrap()).extreme(true),
+        Column::bool_masked(vec![false], Validity::from_valid_iter(1, [false]).unwrap()).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(),
         Scalar::NA(DType::Bool)
     ));
     // the f64-funnel (mean / std / …) skips NA because to_f64_vec maps it to
@@ -640,9 +640,8 @@ fn na_of_and_repeat_first_admit_combined_bytes_across_all_dtypes() {
         assert_eq!((zero.dtype(), zero.len(), zero.null_count()), (dtype, 0, 0));
         let two = Column::na_of(dtype, 2).unwrap();
         assert_eq!((two.dtype(), two.len(), two.null_count()), (dtype, 2, 2));
-        for huge in [over_u8, usize::MAX] {
-            assert!(matches!(Column::na_of(dtype, huge), Err(VolasError::Memory(m)) if m.contains("physical memory")), "{dtype} {huge}");
-        }
+        assert!(matches!(Column::na_of(dtype, over_u8), Err(VolasError::Memory(m)) if m.contains("physical memory")), "{dtype} {over_u8}");
+        assert!(matches!(Column::na_of(dtype, usize::MAX), Err(VolasError::Overflow(m)) if m == "cannot reserve missing column values: capacity overflow"), "{dtype}");
     }
     // Nullable value + validity combined bytes: values alone fit host_memory(), validity pushes past it.
     assert!(matches!(Column::na_of(DType::I64, exact_i64), Err(VolasError::Memory(m)) if m.contains("physical memory")));
@@ -714,4 +713,54 @@ fn fillna_rejects_non_numeric_columns_even_without_missing_cells() {
 
     let stamps = Column::datetime(vec![1_000, 2_000]).unwrap();
     assert!(matches!(fill_missing_cells(&stamps, &Column::f64(vec![0.0])), Err(VolasError::DType(_))));
+}
+
+#[test]
+fn cumulative_raise_waits_until_a_nan_participates_in_an_emitted_prefix() {
+    let options = crate::ReductionOptions {
+        skipna: true, min_count: 3, nan_policy: crate::NanPolicy::Raise,
+    };
+    let mut budget = crate::MemoryBudget::with_cap(Some(4096));
+    for operation in [crate::Reduction::Sum, crate::Reduction::Prod, crate::Reduction::Min, crate::Reduction::Max] {
+        let below = nullable_f64([Some(7.0), Some(f64::NAN), None]);
+        let out = below.cumulatively_reduce(operation, options, &mut budget).unwrap();
+        assert_eq!(out.null_count(), 3);
+        let before = budget.committed();
+        let qualifies = nullable_f64([Some(7.0), Some(f64::NAN), Some(8.0)]);
+        assert!(matches!(
+            qualifies.cumulatively_reduce(operation, options, &mut budget),
+            Err(crate::VolasError::Value(message)) if message == "reduction input contains NaN",
+        ));
+        assert_eq!(budget.committed(), before);
+        let blocked = nullable_f64([None, Some(f64::NAN), Some(8.0), Some(9.0)]);
+        let strict = crate::ReductionOptions { skipna: false, ..options };
+        assert_eq!(blocked.cumulatively_reduce(operation, strict, &mut budget).unwrap().null_count(), 4);
+    }
+}
+
+#[test]
+fn all_numeric_and_endpoint_folds_defer_nan_until_their_count_qualifies() {
+    let values = nullable_f64([Some(5.0), Some(f64::NAN), None, Some(7.0)]);
+    for op in [CombineOp::Sum, CombineOp::Min, CombineOp::Max, CombineOp::Keep, CombineOp::Replace] {
+        let below = crate::ReductionOptions {
+            skipna: true, min_count: 3, nan_policy: crate::NanPolicy::Raise,
+        };
+        assert!(!values.reduce_selection(op, &[0, 1], below).unwrap().is_valid(0));
+        assert!(matches!(values.reduce_selection(op, &[0, 1, 3], below),
+            Err(crate::VolasError::Value(message)) if message == "reduction input contains NaN"));
+        let strict = crate::ReductionOptions { skipna: false, min_count: 1, ..below };
+        for rows in [[1, 2], [2, 1]] {
+            assert!(!values.reduce_selection(op, &rows, strict).unwrap().is_valid(0));
+        }
+        let omit = crate::ReductionOptions { nan_policy: crate::NanPolicy::Omit, min_count: 2, ..below };
+        let out = values.reduce_selection(op, &[0, 1, 3], omit).unwrap();
+        assert!(out.is_valid(0));
+        let expected = match op {
+            CombineOp::Sum => 12.0,
+            CombineOp::Min | CombineOp::Keep => 5.0,
+            CombineOp::Max | CombineOp::Replace => 7.0,
+            _ => unreachable!(),
+        };
+        assert_eq!(out.get_f64(0), expected);
+    }
 }

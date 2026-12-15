@@ -1,7 +1,7 @@
 //! Unified memory admission and spill-budget helpers for compute kernels.
 
 use volas_core::{Result, VolasError, materialization::{AdmittedWorkspace, capacity_overflow, reservation_error}};
-use volas_numeric::{SpillBudget, window::{SlidingQuotientSum, SlidingWideSum, WideWindowError}};
+use volas_numeric::{SpillBudget, window::{SlidingWideSum, WideWindowError}};
 
 /// Map a spill-budget exhaustion failure to a [`VolasError::Memory`] reporting the
 /// workspace's real parent budget cap and cap source.
@@ -69,6 +69,8 @@ pub(crate) fn admit_wide_rings<const N: usize>(
     Ok((rings.map(|ring| ring.expect("initialized ring")), allocated))
 }
 
+pub(crate) static INLINE_SPILL: SpillBudget = SpillBudget::new(0);
+
 /// Reserve a `SpillBudget` for `SlidingWideSums` / `WideExpansion` recovery under `workspace`.
 pub(crate) fn admit_wide_spill(
     rows: usize,
@@ -76,19 +78,4 @@ pub(crate) fn admit_wide_spill(
     live: u128,
 ) -> Result<SpillBudget> {
     Ok(SpillBudget::new(workspace.remaining_for(rows, live)?))
-}
-
-
-pub(crate) struct QuotientRecovery<const WEIGHTED: bool> {
-    pub(crate) sum: SlidingQuotientSum<WEIGHTED>,
-    pub(crate) budget: SpillBudget,
-}
-
-impl<const WEIGHTED: bool> QuotientRecovery<WEIGHTED> {
-    pub(crate) fn new(window: usize, budget: SpillBudget) -> Self {
-        Self {
-            sum: SlidingQuotientSum::new(window),
-            budget,
-        }
-    }
 }

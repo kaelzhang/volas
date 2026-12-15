@@ -584,8 +584,10 @@ impl PyDataFrame {
                 let rebind = df.reservation_bytes() != 0;
                 drop(df);
                 if rebind {
-                    credit.try_resize(&mut budget, labelled.height(), labelled.allocated_bytes(), "frame input bytes")
-                        .map_err(pyerr)?;
+                    let bytes = DataFrame::allocated_storage_bytes_in_budget(
+                        labelled.columns(), Some(labelled.index().as_ref()), &mut budget,
+                    ).map_err(pyerr)?;
+                    credit.try_resize(&mut budget, labelled.height(), bytes, "frame input bytes").map_err(pyerr)?;
                 }
                 LiveFrame::new(labelled).map_err(pyerr)?
             }
@@ -596,15 +598,21 @@ impl PyDataFrame {
                 let base = df.data_frame().map_err(pyerr)?;
                 let targets: Vec<(usize, volas_core::CastTarget)> =
                     (0..base.width()).map(|pos| (pos, target)).collect();
-                let cast = budget.transient(|scope| base.cast_columns(&targets, scope)).map_err(pyerr)?;
+                let (cast, bytes) = budget.transient(|scope| {
+                    let cast = base.cast_columns(&targets, scope)?;
+                    let bytes = DataFrame::allocated_storage_bytes_in_budget(
+                        cast.columns(), Some(cast.index().as_ref()), scope,
+                    )?;
+                    Ok::<_, VolasError>((cast, bytes))
+                }).map_err(pyerr)?;
                 drop(base);
                 drop(df);
                 if let Some(credit) = &mut reservation {
-                    credit.try_resize(&mut budget, cast.height(), cast.allocated_bytes(), "cast frame bytes")
+                    credit.try_resize(&mut budget, cast.height(), bytes, "cast frame bytes")
                         .map_err(pyerr)?;
                 } else {
                     reservation = Some(MemoryReservation::try_reserve(
-                        &mut budget, cast.height(), cast.allocated_bytes(), "cast frame bytes",
+                        &mut budget, cast.height(), bytes, "cast frame bytes",
                     ).map_err(pyerr)?);
                 }
                 LiveFrame::new(cast).map_err(pyerr)?

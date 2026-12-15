@@ -237,6 +237,27 @@ fn epoch_unit_parse_accepts_documented_units_and_rejects_others() {
 }
 
 #[test]
+fn csv_resolved_index_uses_the_supplied_parser_and_keeps_the_header_name() {
+    let csv = b"qty,elapsed,flag\n2,1.250,NA\n3,2.500,ok\n";
+    let table = read_csv_table_from_reader(
+        Cursor::new(csv), &ReadCsvOptions::default(), MemoryBudget::host_default(),
+    ).unwrap();
+    let frame = table.into_frame_with_index(
+        &[("elapsed".into(), DateParse::Text(Tz::Naive))],
+        Some((volas_io::CsvIndex::Position(1), Tz::Utc)),
+        Some(&DateParse::Epoch(EpochUnit::parse("s").unwrap())),
+    ).unwrap();
+    assert_eq!(frame.names(), ["qty", "flag"]);
+    assert_eq!(frame.index().name(), Some("elapsed"));
+    let IndexKind::Datetime(labels, zone) = frame.index().kind() else { panic!("expected datetime labels") };
+    assert_eq!(labels.as_slice(), &[1_250_000_000, 2_500_000_000]);
+    assert_eq!(*zone, Tz::Utc);
+    assert_eq!(frame.columns()[0].as_i64().unwrap(), &[2, 3]);
+    assert!(!frame.columns()[1].is_valid(0));
+    assert_eq!(frame.columns()[1].str_at(1), Some("ok"));
+}
+
+#[test]
 fn csv_epoch_columns_decode_all_four_units_exactly() {
     let csv = concat!(
         "sec,ms,us,ns\n",

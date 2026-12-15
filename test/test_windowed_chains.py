@@ -192,6 +192,19 @@ def test_sparse_mixed_window_refuses_a_dormant_recursive_period_without_bounded_
     with pytest.raises(ValueError, match='no longer holds enough prior observations'):
         DataFrame(source, window=5, max_lookback=[mixed])
 
+    bounded_mixed = DataFrame(
+        {'close': prices[:10], 'period': [2.0] * 10}, window=5, max_lookback=[mixed],
+    )
+    for price in prices[10:27]:
+        bounded_mixed.append(DataFrame({'close': [price], 'period': [2.0]}))
+    assert bounded_mixed[mixed].iloc[-1] == 324.5
+    before = list(bounded_mixed['close'].to_numpy())
+    for _ in range(2):
+        with pytest.raises(ValueError, match='history cut.*MAVP'):
+            bounded_mixed.append(DataFrame({'close': [327.0], 'period': [2.0]}))
+        assert list(bounded_mixed['close'].to_numpy()) == before
+        assert bounded_mixed[mixed].iloc[-1] == 324.5
+
     carried = 'ema:2@(mavp:2,8,1@close,period)'
     bounded = DataFrame(source, window=5, max_lookback=[carried])
     assert bounded[carried].iloc[-1] == 1498.0

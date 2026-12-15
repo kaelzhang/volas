@@ -141,7 +141,7 @@ fn prepare_arrow_isin_source<'py>(
 ) -> PyResult<IsInSource<'py>> {
     let options = volas_arrow::BudgetImportOptions {
         copy: true,
-        nan_to_na: mode == volas_core::FloatNaNMode::AsNA,
+        nan_to_na: mode,
     };
     if let Some(method) = values.getattr_opt("__arrow_c_array__")? {
         let input = crate::arrow::arrow_input(&method)?;
@@ -152,16 +152,14 @@ fn prepare_arrow_isin_source<'py>(
         if input.schema().is_uint64() {
             return Ok(IsInSource::ArrowUInt64 { inputs: vec![input], rows });
         }
-        let (peak, _) = volas_arrow::column_import_budget(std::slice::from_ref(&input), options).map_err(pyerr)?;
-        budget.check_transient(rows, peak, VALUES).map_err(pyerr)?;
-        let col = values.py().detach(|| input.into_column_in_budget(options, budget)).map_err(pyerr)?;
+        let col = values.py().detach(|| input.into_column_in_budget(options, budget, VALUES)).map_err(pyerr)?;
         return Ok(IsInSource::TypedColumn(col));
     }
     let rows = values.len()?;
     let expected_schema = crate::arrow::arrow_probe_schema(&values.getattr("type")?)?
         .ok_or_else(|| crate::errors::type_err("isin values must provide an Arrow column schema"))?;
     if expected_schema.is_untyped_null() || expected_schema.is_uint64() {
-        let inputs = crate::arrow::arrow_chunks(values, rows)?;
+        let inputs = crate::arrow::arrow_chunks(values, rows, budget)?;
         if !inputs.iter().all(|input| {
             let schema = input.schema();
             schema == expected_schema
@@ -174,16 +172,17 @@ fn prepare_arrow_isin_source<'py>(
             IsInSource::ArrowUInt64 { inputs, rows }
         });
     }
-    let inputs = crate::arrow::arrow_chunks(values, rows)?;
-    let (peak, _) = volas_arrow::column_import_budget(&inputs, options).map_err(pyerr)?;
-    budget.check_transient(rows, peak, VALUES).map_err(pyerr)?;
+    let mut scope = budget.scope();
+    let inputs = crate::arrow::arrow_chunks(values, rows, &mut scope)?;
+    scope.mark_transient();
     let col = if inputs.is_empty() {
-        crate::arrow::column_from_arrow_obj_in_budget(values, options, budget)?
+        crate::arrow::column_from_arrow_obj_in_budget(values, options, &mut scope)?
     } else {
-        values.py().detach(move || {
-            volas_arrow::column_from_inputs_in_budget(inputs, options, budget)
+        values.py().detach(|| {
+            volas_arrow::column_from_inputs_in_budget(inputs, options, &mut scope, VALUES)
         }).map_err(pyerr)?
     };
+    scope.commit();
     Ok(IsInSource::TypedColumn(col))
 }
 

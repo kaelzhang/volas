@@ -177,9 +177,10 @@ pub(crate) fn matrix_from_vec<'py, T: Element + Send + Sync>(
     }
     admit_shape(&[rows, cols], size_of::<T>())?;
     let mut dims = [rows as npy_intp, cols as npy_intp];
+    let array = wrap_owned_vec::<T, Ix2>(py, data, &mut dims);
     #[cfg(test)]
     crate::entry_budget::record_native_matrix_end();
-    wrap_owned_vec::<T, Ix2>(py, data, &mut dims)
+    array
 }
 
 fn wrap_owned_vec<'py, T: Element + Send + Sync, D: Dimension>(

@@ -836,12 +836,7 @@ pub(crate) fn parse_timestamp_arg<'py>(
         return Err(crate::convert::masked_label_error());
     }
     if let Some(integer) = crate::convert::index_integer(obj)? {
-        let i = crate::convert::try_py_int_i64(&integer).ok_or_else(|| {
-            pyerr(volas_core::VolasError::Overflow(format!(
-                "epoch {integer} ns is outside the datetime64[ns] range",
-            )))
-        })?;
-        return datetime::instant(Some(i)).map_err(pyerr);
+        return crate::convert::integer_epoch_ns(&integer);
     }
     if let Some(value) = numpy_time_value(obj, "M") {
         let (unit, count, raw) = value?;

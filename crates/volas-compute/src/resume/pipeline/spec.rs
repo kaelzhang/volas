@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::{LOCAL, MAX_STAGES, PipelineSpec, PipelineStage, Projection, local_cursor};
-use crate::missing::{KernelClock, validate_inputs};
+use crate::missing::{KernelClock, validate_inputs_at};
 use crate::resume::activity::{RowInput, read_deferred};
 use crate::resume::ring::{WindowKind, WindowSpec};
 use crate::resume::{AdmittedWorkspace, GainLossCodec, HilbertActivity, IndicatorCursor,
@@ -26,6 +26,9 @@ impl PipelineSpec {
                 signal,
                 histogram,
             }),
+            IndicatorKernel::Rsv { period } => Some(Self::Stochastic {
+                period, stages: [None; 2], rsi_period: None, rsv: true,
+            }),
             IndicatorKernel::Stochastic {
                 period,
                 stages,
@@ -34,6 +37,7 @@ impl PipelineSpec {
                 period,
                 stages,
                 rsi_period,
+                rsv: false,
             }),
             IndicatorKernel::StochasticMomentum {
                 period,
@@ -142,6 +146,7 @@ impl PipelineSpec {
                 period,
                 stages,
                 rsi_period,
+                ..
             } => {
                 let first_window = usize::from(rsi_period.is_some());
                 if index < first_window {
@@ -420,7 +425,7 @@ impl PipelineSpec {
                 };
                 Ok((prices.is_some(), result.map(|result| result.value)))
             }
-            Self::Stochastic { rsi_period, .. } => {
+            Self::Stochastic { rsi_period, rsv, .. } => {
                 let mut window = 0;
                 let (high, low, price, observed) = if rsi_period.is_some() {
                     let price = input.read([0], options.nan_policy)?.map(|[price]| price);
@@ -442,11 +447,9 @@ impl PipelineSpec {
                 let extremes = step(window, self.at(window), &operands[..slots])?;
                 let mut output = if let Some(extremes) = extremes {
                     price.map(|price| {
-                        Projection::value(crate::raw::indicators::stochastic_value(
-                            price,
-                            extremes.value,
-                            extremes.low,
-                        ))
+                        let read = if rsv { crate::raw::indicators::rsv_value }
+                            else { crate::raw::indicators::stochastic_value };
+                        Projection::value(read(price, extremes.value, extremes.low))
                     })
                 } else {
                     None
@@ -475,16 +478,12 @@ impl PipelineSpec {
             | Self::StochasticMomentum { period, .. }
             | Self::Kdj { period_rsv: period, .. }
             | Self::WilliamsR { period } => {
-                crate::missing::validate_inputs_at(inputs, rows, origin, KernelClock::Window { span: period }, options.nan_policy)
+                validate_inputs_at(inputs, rows, origin, KernelClock::Window { span: period }, options.nan_policy)
             }
             Self::LaggedMomentum { .. } | Self::HistoricalVolatility { .. } => {
                 let period = if let Self::LaggedMomentum { period, .. } = self { period } else { 1 };
-                let source = inputs[0];
-                validate_inputs(inputs, &(0..0), KernelClock::Pointwise, options.nan_policy)?;
-                if rows.start > rows.end || rows.end > source.len() {
-                    return Err(volas_core::VolasError::Shape("invalid lagged observation range".into()));
-                }
-                if options.nan_policy == volas_core::NanPolicy::Raise || source.as_i64().is_some() {
+                validate_inputs_at(inputs, rows, origin, KernelClock::Pointwise, volas_core::NanPolicy::Propagate)?;
+                if options.nan_policy == volas_core::NanPolicy::Raise {
                     let value = |row| RowInput::Columns { inputs, row }.deferred(0, options.nan_policy);
                     let check = |(prior, current)| {
                         read_deferred([value(current), value(prior)], options.nan_policy)
@@ -500,7 +499,7 @@ impl PipelineSpec {
                 }
                 Ok(())
             }
-            _ => crate::missing::validate_inputs_at(inputs, rows, origin, KernelClock::Pointwise, options.nan_policy),
+            _ => validate_inputs_at(inputs, rows, origin, KernelClock::Pointwise, options.nan_policy),
         }
     }
 

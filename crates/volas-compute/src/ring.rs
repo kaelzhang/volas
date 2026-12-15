@@ -3,6 +3,7 @@
 use volas_core::materialization::capacity_overflow;
 use volas_core::materialization::state::StateReservation;
 use volas_core::{Result, VolasError};
+use volas_numeric::state_words::decode_unsigned;
 
 #[cfg(volas_test_work)]
 thread_local! {
@@ -158,11 +159,6 @@ fn set_bit(words: &mut [u32], at: usize, present: bool) {
     record_traffic(1, 1);
 }
 
-fn position(word: f64) -> Option<usize> {
-    let row = word as usize;
-    (word <= (1u64 << f64::MANTISSA_DIGITS) as f64 && (row as f64).to_bits() == word.to_bits()).then_some(row)
-}
-
 pub struct RingOperands<'a> {
     pub tails: [Option<RingTail<'a>>; 8],
     pub positions: &'a [f64],
@@ -186,7 +182,7 @@ impl RingSeed<'_> {
     fn fits(self, layout: RingLayout) -> bool {
         let count = self.positions.len();
         self.kernel.len() <= layout.kernel_words && count <= layout.reach
-            && self.positions.iter().all(|&word| position(word).is_some())
+            && self.positions.iter().all(|&word| decode_unsigned(word).is_some())
             && self.positions.windows(2).all(|rows| rows[0] < rows[1])
             && self.tails.iter().enumerate().all(|(slot, tail)| {
                 if slot < usize::from(layout.slots) {
@@ -623,7 +619,7 @@ impl RingStep<'_> {
         let prior = node.cursor(self.row);
         if let Some((absolute, values)) = entry {
             let last = node.positions(&self.buffer.words, prior).last().copied();
-            if position(absolute as f64) != Some(absolute)
+            if decode_unsigned(absolute as f64) != Some(absolute)
                 || last.is_some_and(|last| last >= absolute as f64)
                 || values[usize::from(node.layout.slots)..].iter().any(Option::is_some)
             {
@@ -770,7 +766,7 @@ impl RingStep<'_> {
         let word = *positions.get(positions.len().checked_sub(back)?.checked_sub(1)?)?;
         #[cfg(volas_test_work)]
         record_traffic(1, 0);
-        position(word)
+        decode_unsigned(word)
     }
 
     /// Size of the admitted kernel at the selected endpoint.
@@ -812,6 +808,11 @@ impl RingCapacity {
             capacity.bitmap = capacity.bitmap.checked_add(layout.bitmap_words()?).ok_or_else(overflow)?;
             capacity.edits = capacity.edits.checked_add(layout.journal_words()?).ok_or_else(overflow)?;
         }
+        use std::alloc::Layout;
+        Layout::array::<Node>(layouts.len()).map_err(|_| overflow())?;
+        Layout::array::<f64>(capacity.words).map_err(|_| overflow())?;
+        Layout::array::<u32>(capacity.bitmap).map_err(|_| overflow())?;
+        Layout::array::<u32>(capacity.edits).map_err(|_| overflow())?;
         Ok(capacity)
     }
 
@@ -823,6 +824,7 @@ impl RingCapacity {
         encode: RingEncode,
         reservation: &mut StateReservation<'_>,
     ) -> Result<RingBuffer> {
+        reservation.check_capacity(layouts.len(), self.bytes)?;
         let mut nodes = reservation.alloc_vec(layouts.len())?;
         let mut storage = reservation.alloc_vec(self.words)?;
         storage.resize(self.words, 0.0);

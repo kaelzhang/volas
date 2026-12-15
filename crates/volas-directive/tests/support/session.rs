@@ -26,47 +26,29 @@ pub fn advance_cached_session(
 pub fn capture(
     frame: &volas_core::DataFrame, node: &Ast, end: usize, options: volas_compute::IndicatorOptions,
 ) -> Result<Option<Checkpoint>> {
-    use volas_directive::{Continuation, exec::execute_with_states_and_anchors_in};
+    use volas_directive::{Continuation, exec::checkpoint_cached};
     let node = volas_directive::bind_frame(node, &|name| frame.has_column(name))?;
     if end == 0 || end > frame.height() || matches!(node.continuation(), Continuation::None) {
         return Ok(None);
     }
     let mut budget = MemoryBudget::host_default();
+    let name = "_cached";
     let prefix = frame.slice_data(0, end)?;
-    let (_, after, _, _) = execute_with_states_and_anchors_in(&prefix, &node, options, &mut budget)?;
-    match after {
-        Some(state) => {
-            let binding = standalone_binding(frame, &node, end, options)?;
-            let checkpoint = Checkpoint::with_state_in(binding, state, &mut budget)?;
-            if !matches!(node.node(), volas_directive::types::Node::Command(cmd) if cmd.name == "mavp") {
-                return Ok(Some(checkpoint));
-            }
-            // A standalone checkpoint must cover the source rows that can disappear.
-            // An empty replay seals the captured endpoint without advancing the kernel.
-            volas_directive::exec::replay_in_budget(frame, &node, &checkpoint, end, 0, &mut budget)
-                .map(|result| result.map(|(_, point)| point))
-        }
-        None => capture_window(frame, &node, prefix, end, options, &mut budget),
-    }
-}
-
-fn capture_window(
-    frame: &volas_core::DataFrame, node: &Ast, prefix: volas_core::DataFrame, end: usize,
-    options: volas_compute::IndicatorOptions, budget: &mut MemoryBudget,
-) -> Result<Option<Checkpoint>> {
-    let point = if let Some(seed) = raw_prefix(&prefix, node, 1, options)? {
-        volas_directive::exec::replay_in_budget(&prefix, node, &seed, end, 0, budget)?
-            .map(|(_, point)| point)
+    let mut live = LiveFrame::new(prefix)?;
+    live.install_computed(name, node.clone(), options, &mut budget)?;
+    let carried = checkpoint_cached(&live, name, &mut budget)?;
+    let mavp = matches!(node.node(), volas_directive::types::Node::Command(cmd) if cmd.name == "mavp");
+    let point = if carried.is_some() && !mavp {
+        carried
     } else {
-        let mut live = LiveFrame::new(prefix)?;
-        live.install_computed("_cached", node.clone(), options, budget)?;
-        volas_directive::exec::checkpoint_cached(&live, "_cached", budget)?
+        live.compact_to(0, &mut budget)?;
+        live.computed_checkpoint(name).cloned().or(carried)
     };
     let Some(point) = point else {
         return Ok(None);
     };
     let mut binding = point.binding().clone();
-    let standalone = standalone_binding(frame, node, end, options)?;
+    let standalone = standalone_binding(frame, &node, end, options)?;
     binding.source = standalone.source;
     binding.phase = standalone.phase;
     if let Some(positions) = point.observation_positions() {
@@ -75,12 +57,12 @@ fn capture_window(
             token: binding.source,
         }];
         return Checkpoint::with_window_history_in(
-            binding, point.raw.to_vec(), positions.to_vec(), point.stage_history().to_vec(), generations, budget,
+            binding, point.raw.to_vec(), positions.to_vec(), point.stage_history().to_vec(), generations, &mut budget,
         ).map(Some);
     }
     match point.state {
-        Some(words) => Checkpoint::with_state_in(binding, words, budget),
-        None => Checkpoint::with_raw_in(binding, point.raw.into_vec(), budget),
+        Some(words) => Checkpoint::with_state_in(binding, words, &mut budget),
+        None => Checkpoint::with_raw_in(binding, point.raw.into_vec(), &mut budget),
     }.map(Some)
 }
 
@@ -192,9 +174,7 @@ pub fn checkpoint(
             if volas_directive::raw_checkpoint_extent_is_valid(&node, options, end, false) {
                 raw_prefix(frame, &node, end, options)
             } else {
-                capture_window(
-                    frame, &node, frame.slice_data(0, end)?, end, options, &mut MemoryBudget::host_default(),
-                )
+                capture(frame, &node, end, options)
             }
         }
         _ => Ok(None),
@@ -216,4 +196,31 @@ impl TestFrameExecution for LiveFrame {
     ) -> Result<volas_core::Column> {
         volas_directive::execute_at_in(self, input, offset, node, options, resident, &mut MemoryBudget::host_default())
     }
+}
+
+/// Check the serving snapshot cap against the distinct backing of both endpoints.
+#[allow(dead_code)]
+pub fn endpoint_storage(frame: &LiveFrame, name: &str) -> u128 {
+    use volas_compute::StateWords;
+    use volas_core::VolasError;
+    use volas_directive::live::StateBuffer;
+
+    let (_, meta) = frame.computed_columns().into_iter()
+        .find(|(column, _)| column == name).expect("installed computed column");
+    let after = meta.state.as_ref().expect("published terminal endpoint");
+    let physical = StateBuffer::resident_bytes([Some(after), meta.state_before_last.as_ref()]);
+    let expected = after.snapshot(0, &mut MemoryBudget::host_default()).unwrap();
+    let peak = physical + StateWords::OWNED_HEADER_BYTES + size_of_val(&*expected) as u128;
+    let cap = u64::try_from(peak).unwrap();
+    let mut short = MemoryBudget::with_cap(Some(cap - 1));
+    assert!(matches!(
+        frame.copy_computed_checkpoint_words_in(name, &mut short),
+        Err(VolasError::Memory(_))
+    ), "{name}: a copy must include both retained endpoints in its peak");
+    assert_eq!(short.committed(), 0);
+    let mut exact = MemoryBudget::with_cap(Some(cap));
+    let copied = frame.copy_computed_checkpoint_words_in(name, &mut exact).unwrap().unwrap();
+    assert!(copied.iter().map(|word| word.to_bits()).eq(expected.iter().map(|word| word.to_bits())));
+    assert_eq!(exact.committed(), 0);
+    physical
 }

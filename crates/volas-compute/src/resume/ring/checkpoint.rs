@@ -1,8 +1,9 @@
 //! Encoding, validation, and restoration of finite window checkpoints.
 
+use volas_numeric::state_words::decode_unsigned;
 use super::{COUNTS, SUMMARY, SUMS, Class, Csum, DispersionMoments, ExactMath, FiniteComposition, IndicatorCursor, Kama,
     Math, Numerator, PairMoments, PowerSums, Reduction, Rolling, Sample, Window, WindowKind, WindowSpec, Words, extrema,
-    read_integer, read_position, read_u32, write_integer};
+    read_integer, read_u32, write_integer};
 
 impl Math {
     pub(super) fn write(self, spec: WindowSpec, words: &mut [f64]) {
@@ -36,24 +37,12 @@ impl Math {
     }
 
     pub(super) fn read(spec: WindowSpec, words: Words<'_>) -> Option<Self> {
-        let len = read_integer(&words.array::<2>(0))?;
-        let seen = read_integer(&words.array::<2>(2))?;
-        let gaps = read_integer(&words.array::<2>(4))?;
-        let nans = read_integer(&words.array::<2>(6))?;
-        let positive = read_integer(&words.array::<2>(8))?;
-        let negative = read_integer(&words.array::<2>(10))?;
-        let flat = read_integer(&words.array::<2>(12))?;
+        let [len, seen, gaps, nans, positive, negative, flat] = Self::read_counts(words)?;
         let mut sums = [Csum::default(); SUMS];
         for (i, &index) in spec.sum_indices().iter().enumerate() {
-            let [hi, lo, exact] = words.array::<3>(COUNTS + 3 * i);
-            let exact = match read_u32(exact)? {
-                0 if hi.to_bits() == f64::NAN.to_bits() && lo.to_bits() == 0 => false,
-                1 if hi.is_finite() && lo.is_finite() => true,
-                _ => return None,
-            };
-            sums[index] = Csum::from_parts(hi, lo, exact);
+            sums[index] = Self::read_narrow(words.array::<3>(COUNTS + 3 * i))?;
         }
-        let mut exact = ExactMath::for_window(spec, false);
+        let mut exact = ExactMath::for_window(spec);
         match &mut exact {
             ExactMath::Numerators(numerators) => {
                 for (i, sum) in numerators.iter_mut().take(spec.exact_width / Numerator::WORDS).enumerate() {
@@ -61,13 +50,32 @@ impl Math {
                 }
             }
             ExactMath::Kama(kama) => *kama = Kama::read(words.sub(SUMMARY, Kama::WORDS))?,
-            ExactMath::Dispersion(dispersion) => {
+            ExactMath::Dispersion(dispersion) if spec.kind.has_dispersion_moments() => {
                 *dispersion = DispersionMoments::read(words.sub(SUMMARY, DispersionMoments::WORDS))?;
             }
             _ => {}
         }
+        Some(Self { len, seen, gaps, nans, positive, negative, flat, sums, exact })
+    }
+
+    pub(super) fn read_counts(words: Words<'_>) -> Option<[usize; 7]> {
+        if words.len < COUNTS { return None; }
+        let mut counts = [0; 7];
+        for (i, count) in counts.iter_mut().enumerate() {
+            *count = read_integer(&words.array::<2>(2 * i))?;
+        }
+        let [len, seen, gaps, nans, positive, negative, flat] = counts;
         (len <= seen && gaps.checked_add(nans)? <= len && positive <= len && negative <= len && flat <= len)
-            .then_some(Self { len, seen, gaps, nans, positive, negative, flat, sums, exact })
+            .then_some(counts)
+    }
+
+    pub(super) fn read_narrow([hi, lo, exact]: [f64; 3]) -> Option<Csum> {
+        let exact = match read_u32(exact)? {
+            0 if hi.to_bits() == f64::NAN.to_bits() && lo.to_bits() == 0 => false,
+            1 if hi.is_finite() && lo.is_finite() => true,
+            _ => return None,
+        };
+        Some(Csum::from_parts(hi, lo, exact))
     }
 
     pub(super) fn from_ring(spec: WindowSpec, width: usize, words: &[f64]) -> Option<Self> {
@@ -102,7 +110,7 @@ impl WindowSpec {
         }
     }
 
-    pub(in crate::resume) fn inspect(self, words: Words<'_>, cursor: IndicatorCursor, composition: Option<&FiniteComposition>) -> bool {
+    pub(in crate::resume) fn inspect(self, words: Words<'_>, cursor: IndicatorCursor, composition: Option<&FiniteComposition>, clock: super::Clock) -> bool {
         let Some(math) = Math::read(self, words) else { return false; };
         let Some(physical) = cursor.next_row.checked_sub(cursor.history_start) else { return false; };
         if math.len > self.extent || math.seen > physical || (math.len == 0 && math.seen != 0) { return false; }
@@ -110,7 +118,7 @@ impl WindowSpec {
         let positions = words.sub(width, self.extent);
         let mut last = None;
         for i in 0..math.len {
-            let Some(row) = read_position(positions.get(i)) else { return false; };
+            let Some(row) = decode_unsigned(positions.get(i)) else { return false; };
             if !cursor.range().contains(&row) || last.is_some_and(|prior| prior >= row) { return false; }
             last = Some(row);
         }
@@ -131,8 +139,11 @@ impl WindowSpec {
         let mut classes = [0; 4];
         let mut exact = [Numerator::default(); 4];
         let mut dispersion = DispersionMoments::default();
-        let mut narrow_dispersion = [Numerator::default(); 3];
-        let dispersion_indices = [0, 1, 5];
+        let mut narrow = [Numerator::default(); SUMS];
+        let narrow_indices = self.narrow_indices();
+        let triangle = matches!(self.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Trima))
+            && !self.signal_terms();
+        let mut inner = Numerator::default();
         let mut latest = None;
         let mut flat = 0;
         let mut prev = None;
@@ -162,42 +173,57 @@ impl WindowSpec {
                     if self.kind.has_dispersion_moments() {
                         let value = sample.values[0].expect("finite dispersion price");
                         dispersion.update(value, true);
-                        for ((total, index), term) in narrow_dispersion.iter_mut()
-                            .zip(dispersion_indices).zip(volas_numeric::exact::square_terms(value))
-                        {
-                            if math.sums[index].is_exact() {
-                                if !term.is_finite() { return false; }
-                                total.add_product(term, 1);
-                            }
-                        }
                     }
+                }
+            }
+            if triangle {
+                let half = self.period.div_ceil(2);
+                let x = sample.values[0].filter(|x| x.is_finite()).unwrap_or_default();
+                narrow[0].add_product(x, 1);
+                if i >= math.len.saturating_sub(half) { narrow[1].add_product(x, 1); }
+                if i < half {
+                    narrow[2].add_product(x, 1);
+                    narrow[5].add_product(x, 1);
+                }
+                if i >= self.period - (half - 1) { narrow[6].add_product(x, 1); }
+                narrow[7].add_product(x, (i + 1).min(self.period - i));
+                if math.sums[3].is_exact() {
+                    inner.add_product(x, 1);
+                    if i + 1 >= half {
+                        narrow[3].add_product(inner.mean([half, 1]), 1);
+                        let oldest = self.read_sample(words, width, i + 1 - half);
+                        inner.add_product(-oldest.values[0].filter(|x| x.is_finite()).unwrap_or_default(), 1);
+                    }
+                }
+            } else if class == Class::Finite && !narrow_indices.is_empty() {
+                let terms = self.narrow_terms(sample);
+                for &index in narrow_indices {
+                    if !math.sums[index].is_exact() { continue; }
+                    let term = if index == 7 && matches!(self.kind,
+                        WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) | WindowKind::CenterOfGravity)
+                    {
+                        narrow[index].add_product(terms[0], i + 1);
+                        continue;
+                    } else { terms[index] };
+                    if !term.is_finite() { return false; }
+                    narrow[index].add_product(term, 1);
                 }
             }
             if !matches!(class, Class::Gap) { latest = Some(sample.row); }
             flat = if prev.is_some_and(|previous| self.same(previous, sample)) { flat + 1 } else { 1 };
             prev = Some(sample);
         }
-        if self.kind.has_dispersion_moments() {
-            for (expected, index) in narrow_dispersion.into_iter().zip(dispersion_indices) {
-                let sum = math.sums[index];
-                if sum.is_exact() {
-                    let (high, low) = sum.words();
-                    if !high.is_finite() || !low.is_finite() { return false; }
-                    let mut claimed = Numerator::default();
-                    claimed.add_product(high, 1);
-                    claimed.add_product(low, 1);
-                    if claimed != expected { return false; }
-                }
-            }
+        if !narrow_indices.iter().all(|&index| narrow[index].matches_sum(math.sums[index])) {
+            return false;
         }
         if classes != [math.gaps, math.nans, math.positive, math.negative]
             || matches!(math.exact, ExactMath::Numerators(numerators) if exact != numerators)
-            || matches!(math.exact, ExactMath::Dispersion(moments) if dispersion != moments)
+            || (self.kind.has_dispersion_moments() && dispersion != *math.dispersion())
             || math.flat > flat || (math.len > 0 && math.flat == 0)
             || latest.is_some_and(|latest| Some(latest) != cursor.last_observation)
             || cursor.last_observation.zip(last).is_some_and(|(observed, last)| observed > last)
             || (latest.is_none() && math.len != 0
-                && cursor.last_observation.zip(read_position(positions.get(0))).is_some_and(|(observed, first)| observed >= first))
+                && cursor.last_observation.zip(decode_unsigned(positions.get(0))).is_some_and(|(observed, first)| observed >= first))
             || (math.len == 0 && cursor.last_observation.is_some())
         {
             return false;
@@ -205,7 +231,7 @@ impl WindowSpec {
         let auxiliary = words.sub(self.auxiliary_offset(), if self.kind.indexed_extrema() { 0 } else { self.auxiliary_width() });
         match self.kind {
             WindowKind::Rolling(rolling) => {
-                if !rolling.inspect(auxiliary, math) { return false; }
+                if !rolling.inspect(auxiliary, math, cursor, clock, |i| self.read_sample(words, width, i)) { return false; }
                 if matches!(rolling, Rolling::UltimateOscillator(_))
                     && !Rolling::inspect_close(words.array(words.len - Rolling::CLOSE_WORDS), cursor)
                 {
@@ -260,6 +286,20 @@ impl WindowSpec {
         true
     }
 
+    fn narrow_indices(self) -> &'static [usize] {
+        use crate::raw::indicators::FiniteKind::{Sma, Trima, Wma};
+        match self.kind {
+            kind if kind.has_dispersion_moments() || kind.has_univariate_reduction() => &[0, 1, 5],
+            kind if kind.has_pair_reduction() => &[0, 1, 2, 3, 4, 5, 6, 7],
+            WindowKind::VolumeWeightedAverage => &[2, 4, 6],
+            WindowKind::Average(Wma) | WindowKind::CenterOfGravity if !self.signal_terms() => &[0, 7],
+            WindowKind::Average(Sma) if !self.signal_terms() => &[0],
+            WindowKind::Average(Trima) if !self.signal_terms() => &[0, 1, 2, 3, 5, 6, 7],
+            WindowKind::Reduction(Reduction::Sum | Reduction::Mean) => &[0],
+            _ => &[],
+        }
+    }
+
     fn inspect_numerators(self, exact: &mut [Numerator; 4], sample: Sample, index: usize, len: usize) {
         self.add_exact(&mut exact[0], sample, 1.0, 1);
         match self.kind {
@@ -277,8 +317,31 @@ impl WindowSpec {
         }
     }
 
+    pub(in crate::resume) fn canonicalize_beta(
+        self, cursor: IndicatorCursor, clock: super::Clock, words: &mut [f64],
+    ) -> super::Result<()> {
+        let WindowKind::Rolling(Rolling::Beta(period)) = self.kind else { return Ok(()); };
+        let at = |i| words[i];
+        let reader = Words { at: &at, start: 0, len: words.len() };
+        let [retained, seen, ..] = Math::read_counts(reader).ok_or_else(super::invalid_state)?;
+        if retained > self.extent || (retained == 0 && seen != 0) || words.len() != self.word_len(None)? {
+            return Err(super::invalid_state());
+        }
+        let width = self.math_width(None);
+        let first = seen.checked_sub(retained).ok_or_else(super::invalid_state)?;
+        let peak = crate::raw::indicators::beta_checkpoint_peak(
+            period, seen, retained, cursor.history_start, clock, |row| {
+                let sample = self.read_sample(reader, width, row - first);
+                let [x, y, ..] = sample.values.map(|value| value.unwrap_or(f64::NAN));
+                (sample.row, [x, y])
+            },
+        );
+        words[width - 1] = peak;
+        Ok(())
+    }
+
     pub(super) fn try_read_sample(self, words: Words<'_>, width: usize, i: usize) -> Option<Sample> {
-        let row = read_position(words.get(width + i))?;
+        let row = decode_unsigned(words.get(width + i))?;
         let mut sample = Sample::new(row, &[]);
         for (slot, target) in sample.values[..self.slots].iter_mut().enumerate() {
             let base = self.payload(width, slot);
@@ -315,7 +378,7 @@ impl Window {
         words[spec.math_width(None)..width].copy_from_slice(&self.composition);
         let payload_width = words.len() - width - spec.close_words();
         let (payload, close) = words[width..].split_at_mut(payload_width);
-        write_payload(spec, |i| self.rows.sample(i), self.rows.positions.len(), payload);
+        write_payload(spec.extent, spec.slots, |i| self.rows.sample(i), self.rows.positions.len(), payload);
         if !close.is_empty() { close.copy_from_slice(&self.prior_close); }
     }
 
@@ -324,9 +387,10 @@ impl Window {
         composition: Option<&FiniteComposition>,
         words: Words<'_>,
         cursor: IndicatorCursor,
+        clock: super::Clock,
         workspace: &super::AdmittedWorkspace,
     ) -> super::Result<Self> {
-        if !spec.inspect(words, cursor, composition) {
+        if !spec.inspect(words, cursor, composition, clock) {
             return Err(super::invalid_state());
         }
         let mut window = Self::new(spec, composition, workspace)?;
@@ -340,7 +404,7 @@ impl Window {
             window.rows.push(spec.try_read_sample(words, summary + window.width, i).ok_or_else(super::invalid_state)?);
         }
         if spec.kind.has_univariate_reduction() || spec.kind.has_pair_reduction() {
-            let mut exact = ExactMath::for_window(spec, true);
+            let mut exact = ExactMath::for_window(spec);
             for i in 0..window.math.len {
                 let sample = window.rows.sample(i);
                 if matches!(sample.class(spec.slots), Class::Finite) {
@@ -372,16 +436,16 @@ impl Window {
     }
 }
 
-pub(super) fn write_payload(spec: WindowSpec, get: impl Fn(usize) -> Sample, count: usize, words: &mut [f64]) {
+pub(super) fn write_payload(extent: usize, slots: usize, get: impl Fn(usize) -> Sample, count: usize, words: &mut [f64]) {
     words.fill(0.0);
     for i in 0..count {
         let sample = get(i);
         words[i] = sample.row as f64;
-        for (slot, value) in sample.values[..spec.slots].iter().enumerate() {
+        for (slot, value) in sample.values[..slots].iter().enumerate() {
             if let Some(value) = value {
-                let base = spec.payload(0, slot);
+                let base = WindowSpec::payload_start(extent, slot);
                 words[base + i] = *value;
-                let word = &mut words[base + spec.extent + i / 32];
+                let word = &mut words[base + extent + i / 32];
                 *word = f64::from((*word as u32) | (1 << (i % 32)));
             }
         }

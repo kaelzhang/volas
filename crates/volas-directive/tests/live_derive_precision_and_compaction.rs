@@ -183,12 +183,12 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
     let before = tail.frame().try_clone().unwrap();
     let replacement = Column::i64(vec![1 << 60, (1 << 53) + 1]);
     assert!(matches!(
-        tail.set_data_column_in("close", replacement, 0, &mut volas_core::MemoryBudget::host_default()),
+        tail.assign_column_with_tf("close", replacement, None, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::PrecisionLoss(_))
     ));
     assert!(tail.frame().equals(&before));
     // Sparse exact integers outside the contiguous math domain remain valid storage.
-    tail.set_data_column_in("close", Column::i64(vec![1 << 60, -(1 << 60)]), 0, &mut volas_core::MemoryBudget::host_default())
+    tail.assign_column_with_tf("close", Column::i64(vec![1 << 60, -(1 << 60)]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let joined = tail.led_in(&tail, tail.lead_rows(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
@@ -200,8 +200,7 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
         (1u64 << 60) as f64
     );
     // A missing integer payload cannot make a lossless join fail.
-    source
-        .set_data_column_in("close", Column::f32(vec![0.0, 1.0, 2.0, 3.0]), 0, &mut volas_core::MemoryBudget::host_default())
+    source.assign_column_with_tf("close", Column::f32(vec![0.0, 1.0, 2.0, 3.0]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut narrow = source.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let values = Column::i64_with(
@@ -209,7 +208,7 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
         Validity::from_valid_iter(2, [false, true]).unwrap(),
     )
     .unwrap();
-    narrow.set_data_column_in("close", values, 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    narrow.assign_column_with_tf("close", values, None, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let joined = narrow.led_in(&narrow, narrow.lead_rows(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!joined
         .frame()
@@ -221,7 +220,7 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
 #[test]
 fn incoming_integer_rows_and_cells_must_remain_lossless_with_the_lead() {
     let mut tail = frame(4).slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    tail.set_data_column_in("close", Column::i64(vec![2, 3]), 0, &mut volas_core::MemoryBudget::host_default())
+    tail.assign_column_with_tf("close", Column::i64(vec![2, 3]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let before = tail.frame().try_clone().unwrap();
     let bad = (1 << 53) + 1;
@@ -271,7 +270,7 @@ fn incoming_integer_rows_and_cells_must_remain_lossless_with_the_lead() {
 #[test]
 fn an_integer_fold_cannot_make_the_float_lead_join_inexact() {
     let mut tail = frame(4).slice_rows(3, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    tail.set_data_column_in("close", Column::i64(vec![1 << 53]), 0, &mut volas_core::MemoryBudget::host_default())
+    tail.assign_column_with_tf("close", Column::i64(vec![1 << 53]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let before = tail.frame().try_clone().unwrap();
     // Checking an inexact integer (2^53 + 1) against a float lead fails with PrecisionLoss.
@@ -295,7 +294,7 @@ fn an_integer_fold_cannot_make_the_float_lead_join_inexact() {
 #[test]
 fn exact_integer_folds_with_float_history_succeed_and_inexact_folds_are_atomic() {
     let mut tail = frame(4).slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    tail.set_data_column_in("close", Column::i64(vec![4, 3]), 0, &mut volas_core::MemoryBudget::host_default())
+    tail.assign_column_with_tf("close", Column::i64(vec![4, 3]), None, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     // Folding 3 + 10 = 13 succeeds and joins cleanly with the float lead.
     tail.check_history_integer("close", 13).unwrap();

@@ -121,11 +121,10 @@ impl ComputedMeta {
         self.state = None;
         self.state_before_last = None;
         self.state_bindings = None;
-        self.checkpoint = None;
+        self.land_active_checkpoint(Err(None), 0);
         self.pending = None;
         self.anchors = Anchors::default();
         self.forked_anchors = false;
-        self.lost = None;
     }
 
     fn rewind_endpoint(&mut self, at: usize, row: usize) {
@@ -137,6 +136,34 @@ impl ComputedMeta {
         if self.state.is_none() {
             self.state_bindings = None;
         }
+    }
+
+    pub(super) fn released_by_forming_row(
+        &self, at: usize, row: usize, invalidates: bool, budget: &MemoryBudget,
+    ) -> u128 {
+        let mut released = 0;
+        if row < self.valid_rows {
+            let current = self.state_bytes();
+            let own_state = |state: &StateBuffer| state.charged_state_bytes(budget);
+            let owned = self.state.as_ref().map_or(0, own_state)
+                + self.state_before_last.as_ref().filter(|before| {
+                    self.state.as_ref().is_none_or(|state| !state.same_allocation(before))
+                }).map_or(0, own_state);
+            let before = self.state_before_last.as_ref().filter(|_| row > 0 && self.proof_at(at, false).is_some());
+            let retained = before.map_or(0, |state| state.allocated_bytes().saturating_sub(own_state(state)));
+            released += current.saturating_sub(owned).saturating_sub(retained);
+            if before.is_none() && self.state_bindings.is_some() {
+                released += super::state_binding::STATE_PROOF_BYTES;
+            }
+        }
+        if invalidates && self.checkpoint.iter().chain(&self.pending).any(|point| point.position() >= at) {
+            let keep = |point: &super::CheckpointRef| point.position() < at;
+            let held = self.checkpoint_bytes(None).saturating_sub(self.checkpoint_bytes(Some(budget)));
+            let retained = self.checkpoint_bytes_where(None, None, keep)
+                .saturating_sub(self.checkpoint_bytes_where(None, Some(budget), keep));
+            released += held.saturating_sub(retained);
+        }
+        released
     }
 
     pub(super) fn matches_binding(&self, binding: &CheckpointBinding) -> bool {
@@ -165,15 +192,17 @@ fn stale_snapshot<Name>(name: Name, meta: &ComputedMeta, origin: usize) -> Stale
 }
 
 impl LiveFrame {
-    #[inline]
-    pub(super) fn adjust_raw_checkpoints(&mut self, was_raw: bool, is_raw: bool) {
-        if was_raw != is_raw {
-            if is_raw {
-                self.raw_checkpoints += 1;
-            } else {
-                self.raw_checkpoints -= 1;
-            }
-        }
+    fn settle_raw_checkpoints(count: &mut usize, was_raw: bool, is_raw: bool) {
+        *count = *count - usize::from(was_raw) + usize::from(is_raw);
+    }
+
+    pub(super) fn publish_active_checkpoint(
+        count: &mut usize, meta: &mut ComputedMeta,
+        publish: impl FnOnce(&mut ComputedMeta),
+    ) {
+        let was_raw = meta.has_raw_checkpoint();
+        publish(meta);
+        Self::settle_raw_checkpoints(count, was_raw, meta.has_raw_checkpoint());
     }
 
     pub(super) fn replace_computed(&mut self, computed: SeededHashMap<Arc<str>, ComputedMeta>) {
@@ -189,7 +218,7 @@ impl LiveFrame {
 
     pub(super) fn on_computed_removed(&mut self, removed: ComputedMeta) {
         self.note_append();
-        self.adjust_raw_checkpoints(removed.has_raw_checkpoint(), false);
+        Self::settle_raw_checkpoints(&mut self.raw_checkpoints, removed.has_raw_checkpoint(), false);
         self.refresh_first_computed();
     }
 
@@ -388,7 +417,7 @@ impl LiveFrame {
                 first_present: None,
             },
         ) {
-            self.adjust_raw_checkpoints(old.has_raw_checkpoint(), false);
+            Self::settle_raw_checkpoints(&mut self.raw_checkpoints, old.has_raw_checkpoint(), false);
         }
         let origin = self.origin;
         if let (Some(pos), Some(meta)) = (self.frame.column_pos(name), self.computed.get_mut(name)) {
@@ -458,11 +487,6 @@ impl LiveFrame {
             return Err(VolasError::Value("checkpoint does not match the computed column or its source".into()));
         }
         Ok(())
-    }
-
-    #[doc(hidden)]
-    pub fn computed_state_bytes(&self, name: &str) -> u128 {
-        self.computed.get(name).map_or(0, |meta| meta.state_bytes())
     }
 
     #[doc(hidden)]
@@ -686,18 +710,18 @@ impl LiveFrame {
             StaleCause::Write => self.note_write(),
         }
         let row = at.saturating_sub(self.origin);
-        let mut removed_raw = 0;
         for meta in self.computed.values_mut() {
             if meta.checkpoint.as_ref().is_some_and(|point| point.position() >= at) {
-                removed_raw += usize::from(meta.has_raw_checkpoint());
-                meta.checkpoint = None;
+                Self::publish_active_checkpoint(&mut self.raw_checkpoints, meta, |meta| {
+                    let lost = meta.lost.take();
+                    meta.land_active_checkpoint(Err(lost), 0);
+                });
             }
             if meta.pending.as_ref().is_some_and(|point| point.position() >= at) {
                 meta.pending = None;
             }
             meta.rewind_endpoint(at, row);
         }
-        self.raw_checkpoints -= removed_raw;
     }
 
     pub(super) fn revisit_computed_forming_row(&mut self) {

@@ -99,6 +99,19 @@ impl<'a> SlidingBetaState<'a> {
         }
     }
 
+    fn try_candidate(&self) -> Result<Self, SpillExhausted> {
+        let mode = match &self.mode {
+            BetaMode::Scaled { ex, ey, sums } => BetaMode::Scaled { ex: *ex, ey: *ey, sums: *sums },
+            BetaMode::Wide(sums) => BetaMode::Wide(RecoveryBox::try_new(sums.try_clone()?, self.budget)?),
+            BetaMode::Exact(exact) => {
+                let [x, y, xx, xy] = &exact.sums;
+                let sums = [x.try_clone()?, y.try_clone()?, xx.try_clone()?, xy.try_clone()?];
+                BetaMode::Exact(RecoveryBox::try_new(ExactPairMoments { sums }, self.budget)?)
+            }
+        };
+        Ok(Self { budget: self.budget, mode, next_j: self.next_j, seg_end: self.seg_end })
+    }
+
     /// Advance to window `[j + 1 - period ..= j]` and read its slope as cross-deviation
     /// divided by the first series’ squared deviation, bounded by the caller's spill allowance.
     pub fn try_step(
@@ -109,15 +122,18 @@ impl<'a> SlidingBetaState<'a> {
         plain_return: &impl Fn(usize) -> (f64, f64, bool),
         wide_return: &impl Fn(usize) -> (Quotient, Quotient),
     ) -> Result<f64, SpillExhausted> {
-        if self.next_j < j && j - self.next_j < period {
-            for row in self.next_j..j {
-                self.try_advance(row, period, n_returns, plain_return, wide_return)?;
+        let mut candidate = self.try_candidate()?;
+        if candidate.next_j < j && j - candidate.next_j < period {
+            for row in candidate.next_j..j {
+                candidate.try_advance(row, period, n_returns, plain_return, wide_return)?;
             }
         }
-        if self.next_j != j + 1 {
-            self.try_advance(j, period, n_returns, plain_return, wide_return)?;
+        if candidate.next_j != j + 1 {
+            candidate.try_advance(j, period, n_returns, plain_return, wide_return)?;
         }
-        self.try_read(j, period, wide_return)
+        let value = candidate.try_read(j, period, wide_return)?;
+        *self = candidate;
+        Ok(value)
     }
 
     /// Maintain a previously activated recovery through an ordinary clean row.
@@ -130,7 +146,9 @@ impl<'a> SlidingBetaState<'a> {
         wide_return: &impl Fn(usize) -> (Quotient, Quotient),
     ) -> Result<(), SpillExhausted> {
         if self.next_j == j {
-            self.try_advance(j, period, n_returns, plain_return, wide_return)?;
+            let mut candidate = self.try_candidate()?;
+            candidate.try_advance(j, period, n_returns, plain_return, wide_return)?;
+            *self = candidate;
         }
         Ok(())
     }
@@ -233,9 +251,9 @@ impl<'a> SlidingBetaState<'a> {
                 BetaMode::Wide(wb) => {
                     charge(1);
                     let (rx, ry) = wide_return(j);
-                    wb.try_add(rx, ry)?;
+                    wb.stage_terms(rx, ry, 1.0)?;
                     let (rx, ry) = wide_return(j - period);
-                    wb.try_sub(rx, ry)?;
+                    wb.stage_terms(rx, ry, -1.0)?;
                 }
                 BetaMode::Exact(exact) => {
                     charge(2);
@@ -331,7 +349,7 @@ impl<'a> SlidingBetaState<'a> {
         for t in start..=j {
             if plain_return(t).2 {
                 let (rx, ry) = wide_return(t);
-                wb.try_add(rx, ry)?;
+                wb.stage_terms(rx, ry, 1.0)?;
             }
         }
         wb.compress();
@@ -406,7 +424,9 @@ impl<'a> SlidingBetaState<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SlidingBetaState, SpillBudget};
+    use std::cell::Cell;
+
+    use super::{BetaMode, SlidingBetaState, SpillBudget, SpillExhausted};
     use crate::exact::work::measure_work;
     use crate::quotient::Quotient;
     use crate::wide::Wide;
@@ -466,5 +486,95 @@ mod tests {
             let got = beta.try_step(i, 3, x.len(), &|_| (f64::INFINITY, 1.0, true), &returns).unwrap();
             assert_eq!(got.to_bits(), expected, "row {i}");
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum RefusedPhase {
+        Expiry,
+        Addition,
+        Readout,
+    }
+
+    fn check_refused_beta_phase(phase: RefusedPhase) {
+        const CAP: u128 = 1 << 20;
+        const PERIOD: usize = 3;
+        const ROW: usize = PERIOD;
+        const X: [(f64, f64); 5] = [(1., 3.), (1., 3.), (1., 3.), (2., 7.), (-3., 5.)];
+        const Y: [(f64, f64); 5] = [(3., 5.), (1., 7.), (-2., 3.), (5., 9.), (3., 5.)];
+        let plain = |_| (f64::INFINITY, 1.0, true);
+        let ratio = |(n, d)| Quotient::ratio_offset(Wide::of(n), Wide::of(d), 0.0);
+        let returns = |row: usize| (ratio(X[row]), ratio(Y[row]));
+        let budget = SpillBudget::new(CAP);
+        let mut beta = SlidingBetaState::with_budget(&budget);
+        assert_eq!(beta.try_step(ROW - 1, PERIOD, X.len(), &plain, &returns), Ok(0.0));
+        let resident = budget.live_bytes();
+        assert!(resident > 0);
+
+        let snapshot = |state: &SlidingBetaState<'_>| {
+            let BetaMode::Exact(exact) = &state.mode else {
+                panic!("constant nondyadic returns must enter exact recovery");
+            };
+            // This includes every channel's limbs, sign, exponent, factors, and debit.
+            (state.next_j, state.seg_end, std::ptr::from_ref(&**exact).cast::<()>(), format!("{:?}", exact.sums))
+        };
+        budget.reset_peak();
+        let before = snapshot(&beta);
+
+        let readout_limit = if matches!(phase, RefusedPhase::Readout) {
+            let mut candidate = beta.try_candidate().unwrap();
+            candidate.try_advance(ROW, PERIOD, X.len(), &plain, &returns).unwrap();
+            let before_read = budget.peak_bytes();
+            assert_eq!(candidate.try_read(ROW, PERIOD, &returns), Ok(-103.0 / 6.0));
+            assert!(budget.peak_bytes() > before_read);
+            before_read
+        } else {
+            CAP
+        };
+
+        let visited = Cell::new(0);
+        let restrict_at_operand = |row| {
+            let seen = visited.get();
+            assert_eq!(row, [ROW - PERIOD, ROW][seen]);
+            visited.set(seen + 1);
+            match (phase, row) {
+                (RefusedPhase::Expiry, 0) | (RefusedPhase::Addition, ROW) => {
+                    // The candidate and any preceding phase are already live.
+                    assert!(budget.live_bytes() > resident);
+                    budget.set_limit(budget.live_bytes()).unwrap();
+                }
+                (RefusedPhase::Readout, ROW) => budget.set_limit(readout_limit).unwrap(),
+                _ => (),
+            }
+            returns(row)
+        };
+        assert_eq!(beta.try_step(ROW, PERIOD, X.len(), &plain, &restrict_at_operand), Err(SpillExhausted));
+        assert_eq!(visited.get(), if matches!(phase, RefusedPhase::Expiry) { 1 } else { 2 });
+        assert_eq!(budget.live_bytes(), resident);
+        budget.set_limit(CAP).unwrap();
+        budget.reset_peak();
+        assert_eq!(snapshot(&beta), before);
+        assert_eq!(beta.try_read(ROW - 1, PERIOD, &returns), Ok(0.0));
+        assert_eq!(beta.try_step(ROW, PERIOD, X.len(), &plain, &returns), Ok(-103.0 / 6.0));
+        assert_eq!(
+            beta.try_step(ROW + 1, PERIOD, X.len(), &plain, &returns).unwrap().to_bits(),
+            0xbfe8_b3cc_6bc0_8b3d,
+        );
+        drop(beta);
+        assert_eq!(budget.live_bytes(), 0);
+    }
+
+    #[test]
+    fn refused_beta_expiry_keeps_the_published_window() {
+        check_refused_beta_phase(RefusedPhase::Expiry);
+    }
+
+    #[test]
+    fn refused_beta_addition_keeps_the_published_window() {
+        check_refused_beta_phase(RefusedPhase::Addition);
+    }
+
+    #[test]
+    fn refused_beta_readout_keeps_the_published_window() {
+        check_refused_beta_phase(RefusedPhase::Readout);
     }
 }

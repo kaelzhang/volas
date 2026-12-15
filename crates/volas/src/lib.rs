@@ -86,7 +86,7 @@ pub mod compute {
             macd_histogram, macd_signal, mama, mama_line, mass_index, maxindex, medprice, mfi,
             midpoint, midprice, mike, minindex, minus_di, minus_dm, mom, natr, nvi, obv, pivot,
             pivot_points, plus_di, plus_dm, psy, pvi, pvt, rci, relative_vigor,
-            relative_vigor_signal, roc, rocp, rocr, rocr100, rsi, rsv, sar, sarext, stddev,
+            relative_vigor_signal, roc, rocp, rocr, rocr100, rsi, sar, sarext, stddev,
             stoch_fastk, stoch_momentum, stoch_momentum_signal, stochrsi_d_default_from_rsi,
             stochrsi_d_default_sma, stochrsi_d_sma, stochrsi_fastk, stochrsi_from_rsi, sum,
             supertrend, swma, t3, tema, tr, trima, trix, tsf, tsi, ttm_squeeze_momentum,

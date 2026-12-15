@@ -213,8 +213,7 @@ fn validate_positional_support<const N: usize>(
     nan_policy: volas_core::NanPolicy,
 ) -> Result<()> {
     let len = inputs[0].len();
-    let integers = inputs.iter().any(|input| input.dtype() == volas_core::DType::I64);
-    if (nan_policy != volas_core::NanPolicy::Raise && !integers) || lookback >= len {
+    if nan_policy != volas_core::NanPolicy::Raise || lookback >= len {
         return Ok(());
     }
     let has_gap = |i: usize| {
@@ -228,7 +227,7 @@ fn validate_positional_support<const N: usize>(
     };
     for j in 0..len {
         for (slot, input) in inputs.iter().enumerate() {
-            let Err(err) = crate::missing::validate_row_at(&[input], j, origin + j, nan_policy) else {
+            let Err(err) = crate::missing::validate_nan_row_at(&[input], j, origin + j, nan_policy) else {
                 continue;
             };
             let used = ranges_by_slot[slot].iter().any(|&(nearest, farthest)| {

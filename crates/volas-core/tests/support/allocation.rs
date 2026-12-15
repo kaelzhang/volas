@@ -5,6 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 thread_local! {
+    static FIXTURE_ALLOCATOR: Cell<Option<&'static dyn GlobalAlloc>> = const { Cell::new(None) };
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static TOTAL: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static LAYOUT_COUNT: Cell<Option<(usize, usize, usize)>> = const { Cell::new(None) };
@@ -58,6 +59,9 @@ fn refuse(size: usize, align: usize) -> bool {
 }
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if let Some(allocator) = FIXTURE_ALLOCATOR.try_with(Cell::get).ok().flatten() {
+            return allocator.alloc(layout);
+        }
         record(layout.size(), layout.align());
         if refuse(layout.size(), layout.align()) { return std::ptr::null_mut(); }
         let ptr = System.alloc(layout);
@@ -65,6 +69,9 @@ unsafe impl GlobalAlloc for Counting {
         ptr
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if let Some(allocator) = FIXTURE_ALLOCATOR.try_with(Cell::get).ok().flatten() {
+            return allocator.alloc_zeroed(layout);
+        }
         record(layout.size(), layout.align());
         if refuse(layout.size(), layout.align()) { return std::ptr::null_mut(); }
         let ptr = System.alloc_zeroed(layout);
@@ -72,6 +79,9 @@ unsafe impl GlobalAlloc for Counting {
         ptr
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if let Some(allocator) = FIXTURE_ALLOCATOR.try_with(Cell::get).ok().flatten() {
+            return allocator.realloc(ptr, layout, size);
+        }
         record(size, layout.align());
         if refuse(size, layout.align()) { return std::ptr::null_mut(); }
         let out = System.realloc(ptr, layout, size);
@@ -83,12 +93,29 @@ unsafe impl GlobalAlloc for Counting {
         out
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if let Some(allocator) = FIXTURE_ALLOCATOR.try_with(Cell::get).ok().flatten() {
+            allocator.dealloc(ptr, layout);
+            return;
+        }
         shift_live(-(layout.size() as isize));
         System.dealloc(ptr, layout)
     }
 }
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+/// Mount a fixture's original measurement or fault allocator for its test thread.
+#[allow(dead_code, reason = "only tests sharing a binary need a scoped allocator")]
+pub fn with_allocator<T>(allocator: &'static dyn GlobalAlloc, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<&'static dyn GlobalAlloc>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FIXTURE_ALLOCATOR.set(self.0);
+        }
+    }
+    let _reset = Reset(FIXTURE_ALLOCATOR.replace(Some(allocator)));
+    run()
+}
 
 #[allow(dead_code, reason = "some fixtures only inject allocation refusals")]
 pub fn measure<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {

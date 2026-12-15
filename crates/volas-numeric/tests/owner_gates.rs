@@ -6,7 +6,7 @@ use std::path::Path;
 #[path = "../../test-support/prod_source.rs"]
 mod prod_source;
 
-use prod_source::{collect_rs_files, is_test_file, prod_source, tokenize_rust, Token};
+use prod_source::{production_rs_files, prod_source, tokenize_rust, Token};
 
 fn check_partials_no_unwind_or_tls(rel: &str, source: &str) -> Vec<String> {
     let stripped = prod_source(source);
@@ -32,17 +32,10 @@ fn check_partials_no_unwind_or_tls(rel: &str, source: &str) -> Vec<String> {
 #[test]
 fn partials_contain_no_thread_local_or_unwind_machinery() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = vec![src.join("partials.rs")];
-    let partials_dir = src.join("partials");
-    if partials_dir.is_dir() {
-        collect_rs_files(&partials_dir, &mut files);
-    }
-    files.sort();
     let mut violations = Vec::new();
-    for path in files {
-        if is_test_file(&path) {
-            continue;
-        }
+    for path in production_rs_files(&src).into_iter()
+        .filter(|path| path == &src.join("partials.rs") || path.starts_with(src.join("partials")))
+    {
         let rel = path.strip_prefix(&src).unwrap_or(&path).display().to_string();
         let content = fs::read_to_string(&path).expect("read partials source");
         violations.extend(check_partials_no_unwind_or_tls(&rel, &content));
@@ -160,13 +153,10 @@ fn unbudgeted_exact_calls(rel: &str, source: &str) -> Vec<String> {
 #[test]
 fn exact_recovery_threads_the_spill_budget() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = vec![src.join("exact.rs")];
-    collect_rs_files(&src.join("exact"), &mut files);
     let mut violations = Vec::new();
-    for path in files {
-        if is_test_file(&path) {
-            continue;
-        }
+    for path in production_rs_files(&src).into_iter()
+        .filter(|path| path == &src.join("exact.rs") || path.starts_with(src.join("exact")))
+    {
         let rel = path.strip_prefix(&src).unwrap().display().to_string();
         let source = fs::read_to_string(path).expect("read exact source");
         violations.extend(unbudgeted_exact_calls(&rel, &source));
@@ -194,17 +184,12 @@ fn spill_budget_gate_handles_nested_and_multiline_calls() {
 #[test]
 fn certified_variance_has_one_readout_owner() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src, &mut files);
     let owner = src.join("exact/running.rs");
     let scaled = src.join("window/variance.rs");
     let mut certificates = Vec::new();
     let mut readouts = Vec::new();
     let mut certificate_calls = Vec::new();
-    for path in files {
-        if is_test_file(&path) {
-            continue;
-        }
+    for path in production_rs_files(&src) {
         let source = prod_source(&fs::read_to_string(&path).expect("read numeric source"));
         let tokens = tokenize_rust(&source);
         for triple in tokens.windows(3) {
@@ -243,9 +228,7 @@ fn binary64_helpers_live_in_numeric_and_indicator_policy_lives_with_callers() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace crates");
     let mut violations = Vec::new();
     for name in ["volas-core", "volas-compute", "volas-directive", "volas-numeric"] {
-        let mut files = Vec::new();
-        collect_rs_files(&crates.join(name).join("src"), &mut files);
-        for path in files.into_iter().filter(|path| !is_test_file(path)) {
+        for path in production_rs_files(&crates.join(name).join("src")) {
             let raw = fs::read_to_string(&path).expect("read crate source");
             let source = prod_source(&raw);
             let tokens = tokenize_rust(&source);
@@ -292,4 +275,22 @@ fn binary64_helpers_live_in_numeric_and_indicator_policy_lives_with_callers() {
         }
     }
     assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+fn delegates_wide_kurtosis(source: &str) -> bool {
+    use Token::{Ident as I, Punct as P};
+    let source = prod_source(source);
+    tokenize_rust(&source).windows(3).any(|window| matches!(window,
+        [(_, prior), (_, I("read_wide_kurt")), (_, P(b'('))] if *prior != I("fn")))
+}
+
+#[test]
+fn exact_power_windows_share_the_wide_kurtosis_normalization() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let power = fs::read_to_string(src.join("window/power.rs")).unwrap();
+    let finite = fs::read_to_string(src.join("../../volas-compute/src/raw/indicators/trend/finite_linear/moments.rs")).unwrap();
+    assert!(delegates_wide_kurtosis(&power));
+    assert!(delegates_wide_kurtosis(&finite));
+    assert!(!delegates_wide_kurtosis("fn read(value: Wide) -> f64 { value.parts().0 }"));
+    assert!(delegates_wide_kurtosis("fn project(v: Wide, m: Wide, n: usize) { crate::moments::read_wide_kurt(v, m, n); }"));
 }

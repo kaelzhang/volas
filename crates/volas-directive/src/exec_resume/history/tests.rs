@@ -180,7 +180,7 @@ fn a_checkpoint_whose_row_and_rows_disagree_is_not_replayed() {
     let sealed = crate::session_fixtures::capture(&df, &node, 10, Default::default())
         .unwrap()
         .unwrap();
-    assert!(sealed.state.is_some() && replay_in_budget(&df, &node, &sealed, 20, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
+    assert!(sealed.state.is_some() && crate::owner_cases::CarriedReplay::new(&df, &node, &sealed).through(20, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
     assert!(live
         .checkpoint_binding(own.binding().key.clone(), Default::default(), 0, usize::MAX)
         .is_err());
@@ -193,7 +193,7 @@ fn a_checkpoint_whose_row_and_rows_disagree_is_not_replayed() {
     wrong_row_count.at = 2;
     for cp in [raw_off_end, state_off_end, wrong_row_count] {
         assert!(
-            replay_in_budget(&df, &node, &cp, 20, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(),
+            crate::owner_cases::CarriedReplay::new(&df, &node, &cp).through(20, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(),
             "at {}",
             cp.at
         );
@@ -509,7 +509,7 @@ fn replay_raw_seals_pending_checkpoint_for_deferred_prefix_directives() {
         assert_eq!(kept.at, pending);
         let (after, _) = replay_in(Frame::live(&tail, &ws), &node, &kept, tail.height(), 0)
             .unwrap()
-            .expect("sealed pending checkpoint must replay_in_budget newly selected period 8");
+            .expect("sealed pending checkpoint must replay newly selected period 8");
         assert_eq!(after.to_f64_vec().unwrap(), expected[pending + 1..]);
     }
 }

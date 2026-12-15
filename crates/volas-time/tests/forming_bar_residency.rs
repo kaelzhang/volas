@@ -1,5 +1,10 @@
 //! Resident storage and account rollback across budget ceilings.
 
+#[path = "support/forming_bar.rs"]
+mod forming_bar;
+
+use forming_bar::{capture_checked, restore_raw_period};
+
 #[path = "support/allocation.rs"]
 mod allocation;
 
@@ -50,7 +55,7 @@ fn streaming_cap_sweep_preserves_state_and_committed_on_error() {
         let seed = ohlcv_bars(&(0..6).map(|i| i * 10 * SEC).collect::<Vec<_>>());
         let incoming = ohlcv_bars(&[51 * SEC]);
         let mut cum = Cumulator::from_frame(&seed, TimeFrame::Min1, spec.clone()).unwrap();
-        let retained = cum.retained_bytes() as u64;
+        let retained = cum.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap() as u64;
         let before_bars = cum.forming_bar().unwrap().bars().unwrap().try_clone().unwrap();
         let before_last_ts = cum.forming_bar().unwrap().last_ts();
 
@@ -66,7 +71,7 @@ fn streaming_cap_sweep_preserves_state_and_committed_on_error() {
                     assert!(cum.forming_bar().unwrap().bars().unwrap().equals(&before_bars));
                 }
                 Ok(()) => {
-                    assert_eq!(tight.committed(), cum.retained_bytes());
+                    assert_eq!(tight.committed(), cum.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
                     break;
                 }
                 Err(other) => panic!("unexpected error at cap={cap}: {other:?}"),
@@ -81,7 +86,7 @@ fn streaming_cap_sweep_preserves_state_and_committed_on_error() {
         let mut source = MemoryBudget::host_default();
         let mut fb =
             restore_raw_period(TimeFrame::Min1, spec.clone(), &seed, &mut source).unwrap();
-        let retained = fb.retained_bytes() as u64;
+        let retained = fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap() as u64;
         let before_bars = fb.bars().unwrap().try_clone().unwrap();
         let before_key = fb.open_key();
         let before_last_ts = fb.last_ts();
@@ -112,7 +117,7 @@ fn streaming_cap_sweep_preserves_state_and_committed_on_error() {
                     assert!(fb.bars().unwrap().equals(&before_bars));
                 }
                 Ok(()) => {
-                    assert_eq!(tight.committed(), fb.retained_bytes());
+                    assert_eq!(tight.committed(), fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
                     break;
                 }
                 Err(other) => panic!("{entry} unexpected error at cap={cap}: {other:?}"),
@@ -139,7 +144,7 @@ fn streaming_cap_sweep_preserves_state_and_committed_on_error() {
             let mut probe_b = MemoryBudget::with_cap(Some(1 << 20));
             let mut probe = fb.try_clone(&mut probe_b).unwrap();
             probe.rollover(&roll, 0, &mut probe_b).unwrap();
-            probe.retained_bytes() as u64
+            probe.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap() as u64
         };
         for cap in [0u64, 64, (b1_before as u64).saturating_sub(1), b1_before as u64] {
             let mut b2 = MemoryBudget::with_cap(Some(cap));
@@ -264,10 +269,10 @@ fn empty_text_fold_releases_payload_after_a_refused_batch() {
         bar.fold_bar(&bars(&[0], &[len], &[3]), 0, &mut budget).unwrap();
     }
     let before_capacity = bar.bars().unwrap().columns()[0].allocated_bytes();
-    let before_resident = bar.retained_bytes();
+    let before_resident = bar.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap();
     let before_raw = bars(&[0], &[0], &[3]);
     let incoming = bars(&[20, 31, 48, 66, 78], &[5000, 40, 0, 40, 700], &[700, 40, 0, 0, 0]);
-    let mut other_holder = volas_core::materialization::MemoryReservation::untracked();
+    let mut other_holder = volas_core::materialization::MemoryReservation::default();
     // The first incoming text alone needs 5000 bytes. Keep the budget cap
     // and leave one byte fewer available while a second holder is active.
     other_holder.try_resize(&mut budget, 1, 22_764 - before_resident - 4_999, "live text holder").unwrap();
@@ -290,7 +295,7 @@ fn empty_text_fold_releases_payload_after_a_refused_batch() {
     assert_eq!(before_capacity - raw.columns()[0].allocated_bytes(), 5000);
     assert_eq!(raw.columns()[0].str_at(1), Some(""));
     assert_eq!(raw.index().label_at(1), volas_core::Label::I64(21));
-    let settled = bar.retained_bytes();
+    let settled = bar.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap();
     assert_eq!(bar.reservation_bytes(), settled);
     assert_eq!(budget.committed(), settled);
 
@@ -303,40 +308,6 @@ fn empty_text_fold_releases_payload_after_a_refused_batch() {
     assert_eq!(budget.committed(), settled);
 }
 
-fn restore_raw_period(
-    timeframe: TimeFrame,
-    spec: AggSpec,
-    data: &DataFrame,
-    budget: &mut MemoryBudget,
-) -> volas_core::Result<FormingBar> {
-    let key = match data.index().kind() {
-        IndexKind::Datetime(labels, tz) if !labels.is_empty() => timeframe.period_start(labels[0], tz)?,
-        _ => 0,
-    };
-    FormingBar::from_restored(timeframe, spec, data.try_clone()?, key, None, budget)
-}
-
-fn capture_checked(
-    bar: &mut FormingBar,
-    fine: &DataFrame,
-    tz: &Tz,
-    index_name: Option<&str>,
-    budget: &mut MemoryBudget,
-    mut check: impl FnMut(&str, i64) -> volas_core::Result<()>,
-) -> volas_core::Result<(DataFrame, bool)> {
-    let mut result = None;
-    bar.fold_batch_into(
-        &mut result, fine, tz, index_name, budget,
-        |_, name, value| check(name, value),
-        |result, rows, replaces, _| {
-            *result = Some((rows.try_clone()?, replaces));
-            Ok(())
-        },
-        |error| error,
-    )?;
-    Ok(result.expect("a nonempty fine batch publishes rows"))
-}
-
 #[test]
 fn one_shot_cumulator_owns_returned_buffer_capacity_on_the_host_ledger() {
     let labels: Vec<i64> = Vec::with_capacity(16);
@@ -347,13 +318,13 @@ fn one_shot_cumulator_owns_returned_buffer_capacity_on_the_host_ledger() {
     ).unwrap();
     let cumulator = Cumulator::from_frame(&empty, TimeFrame::Min1, AggSpec::ohlcv()).unwrap();
     // The closed empty frame and its raw seed share the same backing allocations.
-    assert_eq!(cumulator.retained_bytes(), 6 * 16 * 8);
+    assert_eq!(cumulator.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(), 6 * 16 * 8);
     assert_eq!(cumulator.reservation_bytes(), 6 * 16 * 8);
 
     let two_periods = ohlcv_bars(&[0, MIN]);
     let cumulator = Cumulator::from_frame(&two_periods, TimeFrame::Min1, AggSpec::ohlcv()).unwrap();
-    assert!(cumulator.retained_bytes() >= 3 * 6 * 8);
-    assert_eq!(cumulator.reservation_bytes(), cumulator.retained_bytes());
+    assert!(cumulator.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap() >= 3 * 6 * 8);
+    assert_eq!(cumulator.reservation_bytes(), cumulator.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
     let mut budget = MemoryBudget::host_default();
     let (display, forming) = cumulator.into_parts(&mut budget).unwrap();
     assert_eq!(display.height(), 2);
@@ -388,7 +359,7 @@ fn refolding_shared_text_counts_the_raw_and_coarse_backing_once() {
     assert_eq!(pointer(&coarse), raw_ptr);
     assert_eq!(pointer(forming.bars().unwrap()), raw_ptr);
     assert_eq!(forming.bars().unwrap().allocated_bytes(), raw_capacity);
-    assert_eq!(forming.retained_bytes(), held);
+    assert_eq!(forming.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(), held);
     assert_eq!((forming.reservation_bytes(), budget.committed()), (held, held));
 
     let filler_bytes = budget.remaining() - (MIB / 2) as u128;
@@ -398,7 +369,7 @@ fn refolding_shared_text_counts_the_raw_and_coarse_backing_once() {
     assert_eq!(forming.open_key(), Some(0));
     assert_eq!(pointer(forming.bars().unwrap()), raw_ptr);
     assert_eq!(forming.bars().unwrap().allocated_bytes(), raw_capacity);
-    assert_eq!((forming.retained_bytes(), forming.reservation_bytes()), (held, held));
+    assert_eq!((forming.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(), forming.reservation_bytes()), (held, held));
     assert_eq!(budget.committed(), before);
     drop(coarse);
     drop(forming);

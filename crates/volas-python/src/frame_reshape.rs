@@ -156,12 +156,13 @@ impl PyDataFrame {
     #[pyo3(signature = (drop = false))]
     pub(crate) fn reset_index(&self, drop: bool) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let base = view.derive_data(Derivation::NewSeries)?.into_frame();
-        // Restore the index's name as the new column label (pandas parity); an unnamed
-        // index falls back to "index". A new series of the data columns.
-        let label = (!drop).then(|| base.index().name().unwrap_or("index").to_string());
-        let inner = base.reset_index(label.as_deref()).map_err(pyerr)?;
-        self.derive_new_series(inner, TfDerivation::Relabel)
+        let mut budget = MemoryBudget::host_default();
+        let inner = budget.transient(|scope| {
+            let base = view.derive_data_in(Derivation::NewSeries, scope)?.into_frame();
+            let label = (!drop).then(|| base.index().name().unwrap_or("index"));
+            base.reset_index_in_budget(label, scope).map_err(pyerr)
+        })?;
+        self.derive_new_series_in(inner, TfDerivation::Relabel, None, &mut budget)
     }
 
     /// Drop rows by index label (`axis=0`) or columns by name (`axis=1`) —
@@ -233,58 +234,64 @@ impl PyDataFrame {
                 )?);
             }
             let view = pf.read()?;
-            let df = view.frame_in(&mut MemoryBudget::host_default())?;
-            let index = df.index();
-            // every label must exist in the index, else KeyError — unless errors='ignore'.
-            let mut pending: Option<crate::array_like::DeferredError<'py>> = None;
-            let row = |label: Bound<'py, PyAny>| -> PyResult<std::ops::ControlFlow<(), Option<usize>>> {
-                let position = match parse_label(&label, index) {
-                    Ok(target) => index.position_of(&target),
-                    Err(LabelError::Missing(_)) if ignore_missing => None,
-                    Err(LabelError::Missing(err)) => {
-                        pending = Some(err);
-                        return Ok(std::ops::ControlFlow::Break(()));
+            let labels_view = pf.meta().labels();
+            let height = view.rows();
+            let mut budget = MemoryBudget::host_default();
+            let selection = budget.transient(|scope| -> Result<RowSel, crate::array_like::DeferredError<'py>> {
+                // Resolve only visible labels. Hidden rows cannot satisfy the drop.
+                let mut pending = None;
+                let row = |label: Bound<'py, PyAny>| -> PyResult<std::ops::ControlFlow<(), Option<usize>>> {
+                    let position = match parse_label(&label, labels_view.physical_index()) {
+                        Ok(target) => labels_view.position(&target),
+                        Err(LabelError::Missing(_)) if ignore_missing => None,
+                        Err(LabelError::Missing(err)) => {
+                            pending = Some(err);
+                            return Ok(std::ops::ControlFlow::Break(()));
+                        }
+                        Err(LabelError::Conversion(err)) => return Err(err),
+                    };
+                    match position {
+                        None if !ignore_missing => Err(crate::errors::key_err("label not found in axis")),
+                        position => Ok(std::ops::ControlFlow::Continue(position)),
                     }
-                    Err(LabelError::Conversion(err)) => return Err(err),
                 };
-                match position {
-                    None if !ignore_missing => Err(crate::errors::key_err("label not found in axis")),
-                    position => Ok(std::ops::ControlFlow::Continue(position)),
+                let mut dropped = crate::sequence::argument_with_in(labels, "labels", "labels", scope, row)?;
+                if let Some(err) = pending {
+                    return Err(err);
                 }
-            };
-            let mut dropped = crate::sequence::argument_with(labels, "labels", "labels", row)?;
-            if let Some(err) = pending {
-                return Err(err);
-            }
-            dropped.sort_unstable();
-            dropped.dedup();
-            let remaining = df.height() - dropped.len();
-            if remaining == 0 {
-                return Ok(pf.derive_rows(&view, &RowSel::Positions(Vec::new()))?);
-            }
-            let mut first = 0;
-            let mut end = df.height();
-            let mut middle = dropped.as_slice();
-            while let [i, rest @ ..] = middle {
-                if *i != first { break; }
-                first += 1;
-                middle = rest;
-            }
-            while let [rest @ .., i] = middle {
-                if *i + 1 != end { break; }
-                end -= 1;
-                middle = rest;
-            }
-            if middle.is_empty() {
-                return Ok(pf.derive_rows(&view, &RowSel::range(first, end))?);
-            }
-            let mut positions = reserve_rows(remaining, "remaining row positions").map_err(pyerr)?;
-            for &i in middle {
-                positions.extend(first..i);
-                first = i + 1;
-            }
-            positions.extend(first..end);
-            Ok(pf.derive_rows(&view, &RowSel::Positions(positions))?)
+                dropped.sort_unstable();
+                dropped.dedup();
+                let remaining = height - dropped.len();
+                if remaining == 0 {
+                    return Ok(RowSel::Positions(Vec::new()));
+                }
+                let mut first = 0;
+                let mut end = height;
+                let mut middle = dropped.as_slice();
+                while let [i, rest @ ..] = middle {
+                    if *i != first { break; }
+                    first += 1;
+                    middle = rest;
+                }
+                while let [rest @ .., i] = middle {
+                    if *i + 1 != end { break; }
+                    end -= 1;
+                    middle = rest;
+                }
+                if middle.is_empty() {
+                    return Ok(RowSel::range(first, end));
+                }
+                let position_bytes = (remaining as u128 + dropped.capacity() as u128) * size_of::<usize>() as u128;
+                scope.check_transient(remaining, position_bytes, "remaining row positions").map_err(pyerr)?;
+                let mut positions = reserve_rows(remaining, "remaining row positions").map_err(pyerr)?;
+                for &i in middle {
+                    positions.extend(first..i);
+                    first = i + 1;
+                }
+                positions.extend(first..end);
+                Ok(RowSel::Positions(positions))
+            })?;
+            Ok(pf.derive_rows_in(&view, &selection, &mut budget)?)
         })();
         out.map_err(|err| err.into_pyerr(py))
     }
@@ -363,11 +370,14 @@ impl PyDataFrame {
             let cum = Cumulator::from_frame_in_budget(&base, target, spec, &mut budget).map_err(pyerr)?;
             drop(base);
             let (frame, forming) = cum.into_parts(&mut budget).map_err(pyerr)?;
-            Ok::<_, PyErr>((frame, forming.map(Box::new)))
+            let forming = forming.ok_or_else(|| crate::errors::runtime_err(
+                "a cumulator constructed from a frame must carry its forming state",
+            ))?;
+            Ok::<_, PyErr>((frame, Box::new(forming)))
         })?;
         self.derive_new_series_in(
             frame,
-            tf.map_or(TfDerivation::Drop, TfDerivation::Replace),
+            TfDerivation::Replace(tf),
             None,
             &mut budget,
         )
@@ -419,11 +429,21 @@ impl PyDataFrame {
     #[pyo3(signature = (keys))]
     pub(crate) fn set_index(&self, keys: &str) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let base = view.derive_data(Derivation::NewSeries)?.into_frame();
-        let pos = Self::column_position(&base, keys)?;
-        let name = base.names()[pos].as_str();
-        let inner = base.set_index(name).map_err(pyerr)?;
-        self.derive_new_series(inner, TfDerivation::Relabel)
+        let mut budget = MemoryBudget::host_default();
+        let inner = budget.transient(|scope| {
+            let base = view.derive_data_in(Derivation::NewSeries, scope)?.into_frame();
+            let pos = Self::column_position(&base, keys)?;
+            let name = base.names()[pos].clone();
+            let labels = &base.columns()[pos];
+            let index = volas_core::Index::from_column_tz_in_budget(labels, volas_core::Tz::Naive, scope)
+                .map_err(pyerr)?.with_name(Some(name));
+            let names = base.names().iter().enumerate()
+                .filter(|(j, _)| *j != pos).map(|(_, name)| name.clone()).collect();
+            let columns = base.columns().iter().enumerate()
+                .filter(|(j, _)| *j != pos).map(|(_, col)| col.clone()).collect();
+            DataFrame::new(names, columns, Some(index)).map_err(pyerr)
+        })?;
+        self.derive_new_series_in(inner, TfDerivation::Relabel, None, &mut budget)
     }
 
     /// Cast columns to new dtypes (pandas `astype({col: dtype})`), returning a
@@ -431,22 +451,24 @@ impl PyDataFrame {
     /// recomputed from the cast columns when it is asked for again.
     pub(crate) fn astype(&self, dtypes: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let base = view.derive_data(Derivation::NewSeries)?.into_frame();
-        let items = crate::sequence::dict_items(dtypes);
-        let mut targets = Vec::with_capacity(items.len());
-        let mut seen: volas_core::SeededHashMap<usize, String> =
-            volas_core::SeededHashMap::with_capacity_and_hasher(items.len(), Default::default());
-        for entry in items {
-            let (k, v) = entry?;
-            let name = k.extract::<String>()?;
-            let dt = v.extract::<String>()?;
-            let pos = Self::column_position(&base, &name)?;
-            let actual = base.names()[pos].as_str();
-            record_unique_column_key(&mut seen, pos, name, actual, "astype")?;
-            targets.push((pos, parse_cast_target(&dt)?));
-        }
         let mut budget = MemoryBudget::host_default();
-        let inner = budget.transient(|scope| base.cast_columns(&targets, scope)).map_err(pyerr)?;
+        let inner = budget.transient(|scope| {
+            let base = view.derive_data_in(Derivation::NewSeries, scope)?.into_frame();
+            let items = crate::sequence::dict_items(dtypes);
+            let mut targets = Vec::with_capacity(items.len());
+            let mut seen: volas_core::SeededHashMap<usize, String> =
+                volas_core::SeededHashMap::with_capacity_and_hasher(items.len(), Default::default());
+            for entry in items {
+                let (k, v) = entry?;
+                let name = k.extract::<String>()?;
+                let dt = v.extract::<String>()?;
+                let pos = Self::column_position(&base, &name)?;
+                let actual = base.names()[pos].as_str();
+                record_unique_column_key(&mut seen, pos, name, actual, "astype")?;
+                targets.push((pos, parse_cast_target(&dt)?));
+            }
+            base.cast_columns(&targets, scope).map_err(pyerr)
+        })?;
         self.derive_new_series_in(inner, TfDerivation::Relabel, None, &mut budget)
     }
 }

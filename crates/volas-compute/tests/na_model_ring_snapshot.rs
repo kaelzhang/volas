@@ -61,7 +61,7 @@ fn production_encoder_accepts_the_same_ring_snapshot_twice() {
     let mut layouts = [RingLayout::default()];
     codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     let required = RingBuffer::required_bytes(&layouts).unwrap();
-    let mut state_ws = StateWorkspace::admit_host("ring snapshot state", 0, required * 2).unwrap();
+    let mut state_ws = StateWorkspace::admit("ring snapshot state", 0, required * 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut reservation = state_ws.claim(1, required).unwrap();
     let mut seeds = [RingSeed::default()];
     codec.seed_ring(&after, &mut seeds).unwrap();
@@ -144,7 +144,7 @@ fn acceleration_bands_admit_ring_storage_for_the_next_physical_prefix() {
         };
 
         let mut ring: Option<RingBuffer> = None;
-        let mut state_ws = StateWorkspace::admit_host("accel band ring", 0, 1 << 16).unwrap();
+        let mut state_ws = StateWorkspace::admit("accel band ring", 0, 1 << 16, &mut volas_core::MemoryBudget::host_default()).unwrap();
 
         for row in 10..13 {
             let mut layouts = [RingLayout::default()];

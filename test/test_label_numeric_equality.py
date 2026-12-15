@@ -1,4 +1,4 @@
-"""Purpose-built regressions for integer-index numeric label equality and slicing.
+"""Numeric label equality and slicing for integer indexes.
 
 Integer indexes (Range, ascending/descending IntRange, ascending/descending/unsorted
 Int64) match Python/NumPy integer and finite integral float keys by exact value equality
@@ -16,7 +16,7 @@ import pytest
 from volas import DataFrame, to_datetime
 
 
-def test_pass88_minimal_repro():
+def test_integer_labels_use_numeric_equality_for_lookup_slicing_and_drop():
     df = DataFrame({"x": [10, 20, 30]}, index=[10, 20, 30])
     assert df.loc[20.0, "x"] == 20
     assert df.loc[[20.0], "x"].to_list() == [20]

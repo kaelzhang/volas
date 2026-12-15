@@ -78,17 +78,6 @@ fn admit_layout(name: &str, col: &Column) -> Result<()> {
     col.check_layout().map_err(|e| e.with_column(name))
 }
 
-/// Recover the first repeated name only after the successful-path count check failed.
-#[cold]
-fn duplicate_name(names: &[String]) -> VolasError {
-    let mut seen = std::collections::HashSet::with_capacity(names.len());
-    let name = names
-        .iter()
-        .find(|name| !seen.insert(name.as_str()))
-        .expect("name count found a duplicate");
-    VolasError::Value(format!("duplicate column name \"{name}\""))
-}
-
 impl DataFrame {
     /// Construct a frame from parallel `names` / `columns`, validating shape.
     ///
@@ -177,13 +166,22 @@ impl DataFrame {
                 None => Index::positional(height)?,
             },
         };
-        let mut name_to_idx =
-            SeededHashMap::with_capacity_and_hasher(names.len(), Default::default());
-        for (i, n) in names.iter().enumerate() {
-            name_to_idx.insert(n.clone(), i);
-        }
-        if name_to_idx.len() != names.len() {
-            return Err(duplicate_name(&names));
+        let mut name_to_idx = SeededHashMap::default();
+        crate::materialization::reserve_row_storage(names.len(), "frame schema directory", |count| {
+            name_to_idx.try_reserve(count)
+        })?;
+        for (i, name) in names.iter().enumerate() {
+            let mut key = String::new();
+            crate::materialization::reserve_row_storage(name.len(), "frame schema key bytes", |count| {
+                key.try_reserve_exact(count)
+            })?;
+            key.push_str(name);
+            match name_to_idx.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(i); }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    return Err(VolasError::Value(format!("duplicate column name \"{name}\"")));
+                }
+            }
         }
         let df = DataFrame {
             names: Arc::new(names),
@@ -296,7 +294,7 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn write_column_rows(&mut self, pos: usize, from: usize, tail: &Column, budget: &MemoryBudget) -> Result<()> {
         crate::bounds::check_pos(pos, self.columns.len(), "column position")?;
-        self.columns[pos].write_rows(from, tail, budget)?;
+        self.columns[pos].write_tail_in_budget(from, tail, budget)?;
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())
@@ -324,19 +322,19 @@ impl DataFrame {
                 column.dtype()
             )));
         }
-        let bytes = column.scatter_growth_bytes(row, has_missing)?;
-        if bytes == 0 {
+        let bytes = column.scatter_staging_bytes(row, has_missing)?;
+        if bytes == (0, 0) {
             return Ok(());
         }
         let (plan, slot) = crate::MaterializationPlan::single(
             role,
             1,
-            crate::BufferKind::Overhead { bytes },
+            crate::BufferKind::Overhead { bytes: bytes.0 + bytes.1 },
         );
         let mut admitted = plan.admit_in_workspace(workspace, resident)?;
-        let validity = column.stage_scatter_admitted(row, has_missing, &mut admitted, slot)?;
+        let staged = column.stage_fixed_scatter(row, has_missing, bytes, &mut admitted, slot)?;
         admitted.finish();
-        column.install_staged_validity(validity);
+        column.install_fixed_scatter(staged);
         Ok(())
     }
 
@@ -363,6 +361,8 @@ impl DataFrame {
         let staged = validity.stage_scatter_admitted(self.height, row, missing, &mut admitted, slot)?;
         validity.install_staged(staged);
         admitted.finish();
+        validity.set_in_bounds(row, self.height, !missing);
+        validity.finish_growth();
         Ok(Some((validity, bytes)))
     }
 

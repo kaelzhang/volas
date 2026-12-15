@@ -157,7 +157,7 @@ fn advance_cached_with(
         let workspace = budget.workspace("cache row advance");
         let binding = history::source_binding(Frame::live(frame, &workspace).with_options(options), node, since, frame.height())?;
         let resident = frame.uncovered_resident_in(budget)?
-            + led.map_or(0, LiveFrame::materialized_lead_bytes);
+            + led.map_or(Ok(0), |lead| lead.materialized_lead_bytes(budget))?;
         let span = ResumeSpan {
             rows: row..row + 1, since, mark: None, resident, replay_only: false,
         };
@@ -226,20 +226,8 @@ pub(super) fn error_allows_retained_restart(error: &VolasError) -> bool {
     matches!(error, VolasError::Overflow(_) | VolasError::PrecisionLoss(_))
 }
 
-fn can_restart_retained(
-    reach: Reach,
-    origin: usize,
-    since: usize,
-    vr: usize,
-    retained: usize,
-) -> bool {
-    matches!(reach.history, History::Window | History::Accumulating)
-        && since < origin.saturating_add(retained)
-        && vr < retained.saturating_add(reach.lead())
-}
-
 /// Single owner for retained-window restart eligibility and exactness:
-/// checks structural restart bounds (`can_restart_retained`) and proves
+/// checks structural restart bounds and proves
 /// `window_context_is_exact` over `[retained, height)` from `vr.max(visible_start)`
 /// onward so NA gaps in the retained margin cannot silently swallow errors or
 /// produce wrong `NA` values.
@@ -257,7 +245,10 @@ pub(super) fn retained_window_is_exact(
     options: IndicatorOptions,
     budget: &mut MemoryBudget,
 ) -> Result<bool> {
-    if !can_restart_retained(reach, input.origin(), since, vr, retained) {
+    if !(matches!(reach.history, History::Window | History::Accumulating)
+        && since < input.origin().saturating_add(retained)
+        && vr < retained.saturating_add(reach.lead()))
+    {
         return Ok(false);
     }
     let df = input.frame();

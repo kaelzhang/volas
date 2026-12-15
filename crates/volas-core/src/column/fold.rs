@@ -1,7 +1,7 @@
 //! Typed aggregation over checked column positions.
 
 use super::*;
-use crate::column::reduce::{classify, NumericFold, Reduction as NumericReduction, ReductionOptions, Row};
+use crate::column::reduce::{classify, reduction_special, NumericFold, Reduction as NumericReduction, ReductionOptions, Row};
 use crate::{
     AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, PlanSlot, SharingMode, ValiditySpec,
 };
@@ -163,22 +163,23 @@ impl Column {
     ) -> Option<usize> {
         debug_assert!(matches!(op, CombineOp::Keep | CombineOp::Replace));
         let required = options.min_count.max(1);
-        if rows.len() < required {
+        let available = rows.len();
+        let mut present = available;
+        let mut has_na = false;
+        if available >= required && self.has_missing() {
+            if options.skipna {
+                present = rows.clone().filter(|&row| self.is_valid_in_bounds(row)).take(required).count();
+            } else {
+                has_na = rows.clone().any(|row| !self.is_valid_in_bounds(row));
+            }
+        }
+        if reduction_special(DType::Utf8, present, has_na, false, options, 1)
+            .expect("string endpoint has no NaN").is_some()
+        {
             return None;
         }
-        let row = if !self.has_missing() || !options.skipna {
-            if self.has_missing() && rows.clone().any(|row| !self.is_valid_in_bounds(row)) {
-                return None;
-            }
-            if op == CombineOp::Keep { rows.next()? } else { rows.next_back()? }
-        } else {
-            let mut valid = rows.filter(|&row| self.is_valid_in_bounds(row));
-            let row = if op == CombineOp::Keep { valid.next()? } else { valid.next_back()? };
-            if required > 1 {
-                valid.nth(required - 2)?;
-            }
-            row
-        };
+        let mut valid = rows.by_ref().filter(|&row| self.is_valid_in_bounds(row));
+        let row = if op == CombineOp::Keep { valid.next()? } else { valid.next_back()? };
         self.str_at(row).map(str::len)
     }
 
@@ -365,6 +366,7 @@ pub enum ColumnFold<T> {
 pub struct Selection<T> {
     op: CombineOp,
     options: ReductionOptions,
+    dtype: DType,
     observed: usize,
     missing: bool,
     nan: Option<Scalar>,
@@ -388,7 +390,7 @@ impl<T> ColumnFold<T> {
         } else if let Some(operation) = op.numeric_reduction().filter(|_| dtype.is_numeric()) {
             Self::Numeric { dtype, fold: NumericFold::new(dtype, operation, options, budget)? }
         } else {
-            Self::Selection(Selection { op, options, observed: 0, missing: false, nan: None, selected: FoldCellValue::Missing })
+            Self::Selection(Selection { op, options, dtype, observed: 0, missing: false, nan: None, selected: FoldCellValue::Missing })
         })
     }
 
@@ -422,6 +424,7 @@ impl<T> ColumnFold<T> {
             Self::Selection(state) => Self::Selection(Selection {
                 op: state.op,
                 options: state.options,
+                dtype: state.dtype,
                 observed: state.observed,
                 missing: state.missing,
                 nan: state.nan,
@@ -439,12 +442,12 @@ impl<T> ColumnFold<T> {
             Self::Count(count) => FoldCellValue::Number(Scalar::I64(*count)),
             Self::Numeric { dtype, fold } => numeric_result(*dtype, fold.finish_in_budget(budget)?)?,
             Self::Selection(state) => {
-                if (!state.options.skipna && state.missing) || state.observed < state.options.min_count {
-                    FoldCellValue::Missing
-                } else if let Some(nan) = state.nan {
-                    FoldCellValue::Number(nan)
-                } else {
-                    state.selected.clone()
+                match reduction_special(
+                    state.dtype, state.observed, state.missing, state.nan.is_some(), state.options, 1,
+                )? {
+                    Some(Scalar::NA(_)) => FoldCellValue::Missing,
+                    Some(nan) => FoldCellValue::Number(state.nan.unwrap_or(nan)),
+                    None => state.selected.clone(),
                 }
             }
         })
@@ -459,6 +462,7 @@ impl<T> ColumnFold<T> {
             Self::Selection(state) => ColumnFold::Selection(Selection {
                 op: state.op,
                 options: state.options,
+                dtype: state.dtype,
                 observed: state.observed,
                 missing: state.missing,
                 nan: state.nan,
@@ -472,7 +476,7 @@ impl<T> Selection<T> {
     fn push<U>(&mut self, value: FoldCellValue<U>, convert: impl FnOnce(U) -> Result<T>) -> Result<()> {
         let class = match &value {
             FoldCellValue::Missing => Row::NA,
-            FoldCellValue::Number(scalar) => classify(*scalar, self.options.nan_policy)?,
+            FoldCellValue::Number(scalar) => classify(*scalar, self.options.nan_policy),
             FoldCellValue::Datetime(_) | FoldCellValue::Text(_) => Row::Value,
         };
         match class {
@@ -560,7 +564,7 @@ impl FoldOutput<'_> {
             DType::Datetime => fixed!(FoldValue::Datetime(value) => value, Datetime),
             DType::Utf8 => {
                 let FoldStorage { rows, spare_rows, payload_bytes, spare_bytes, .. } = self.capacity;
-                let capacity_error = |_| (0, crate::materialization::reservation_error(rows, "string bytes"));
+                let capacity_error = |_| (0, crate::materialization::capacity_overflow("string bytes"));
                 let mut builder = self.admitted.alloc_str_builder(
                     self.slot, rows, spare_rows,
                     usize::try_from(payload_bytes).map_err(capacity_error)?,

@@ -1,7 +1,8 @@
 //! Shared warm-up activity for the MAVP stage bank.
 
+use volas_numeric::state_words::decode_unsigned;
 use super::{
-    capacity_error, invalid_state, read_integer, read_position, wire, write_integer,
+    capacity_error, invalid_state, read_integer, wire, write_integer,
     AdmittedWorkspace, Body, Clock, Column, IndicatorCursor, IndicatorOptions, MaStage, NanPolicy,
     Result, Stage, StageSpecs, StageState, StepResult, Words, BINDING,
 };
@@ -298,7 +299,7 @@ impl Warmup {
             let seen = observation(body, rows.start, sparse, i).ok_or_else(invalid_state)?;
             if !rows.contains(&seen.row)
                 || last_observation.is_some_and(|last| last >= seen.row)
-                || (needs_position(specs) && read_position(seen.row as f64) != Some(seen.row))
+                || (needs_position(specs) && decode_unsigned(seen.row as f64) != Some(seen.row))
                 || (seen.value.is_nan() && options.nan_policy != NanPolicy::Propagate)
                 || (seen.value.is_infinite() && can_seed_early(specs, options))
             {
@@ -392,7 +393,7 @@ impl Warmup {
         let position = needs_position(specs);
         if position
             && (observed || options.window_clock == Clock::Positions)
-            && read_position(row as f64) != Some(row)
+            && decode_unsigned(row as f64) != Some(row)
         {
             return Err(invalid_state().into());
         }

@@ -1,10 +1,11 @@
 //! Directional Wilder activity and the ADXR output lag.
 
+use volas_numeric::state_words::decode_unsigned;
 use crate::ring::{RingLayout, RingNode, RingSeed, RingStep, RingTail};
 
 use super::activity::RowInput;
 use super::{
-    capacity_error, invalid_state, read_integer, read_position, write_integer, AdmittedWorkspace,
+    capacity_error, invalid_state, read_integer, write_integer, AdmittedWorkspace,
     Clock, IndicatorCodec, IndicatorCursor, IndicatorOptions, Result, Words, BINDING, HEADER,
 };
 use crate::column_kernel::directional::DirectionalStage;
@@ -131,7 +132,7 @@ impl Direction {
     ) -> Result<()> {
         let mut prior = None;
         for i in 0..count {
-            let row = read_position(lag_view.get(COUNT + i)).ok_or_else(invalid_state)?;
+            let row = decode_unsigned(lag_view.get(COUNT + i)).ok_or_else(invalid_state)?;
             if !cursor.range().contains(&row)
                 || prior.is_some_and(|previous| row <= previous)
                 || cursor.last_observation.is_none_or(|last| row > last)
@@ -183,7 +184,7 @@ impl Direction {
         let mut core = self.core;
         let (observed, mut value) = core.advance(absolute, input, options)?;
         if let Some(adx) = value.filter(|_| self.period != 0) {
-            if read_position(absolute as f64) != Some(absolute) {
+            if decode_unsigned(absolute as f64) != Some(absolute) {
                 return Err(invalid_state());
             }
             if self.lag.len() < self.period {
@@ -335,7 +336,7 @@ impl Direction {
         }
         let values = lag.tails[0].ok_or_else(invalid_state)?;
         if (0..lag.count)
-            .any(|i| values.get(i).flatten().is_none() || read_position(lag.positions[i]).is_none())
+            .any(|i| values.get(i).flatten().is_none() || decode_unsigned(lag.positions[i]).is_none())
         {
             return Err(invalid_state());
         }

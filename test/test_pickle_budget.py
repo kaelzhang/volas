@@ -1,10 +1,4 @@
-"""Cumulative materialization budget and pre-allocation admission for ``_unpickle``.
-
-Every channel a pickled payload carries — frame columns, index labels, carried states,
-raw checkpoints, lead rows, open time-frame bars, Series and Row payloads — validates
-structure and charges one shared host-memory budget before copying or allocating any
-payload buffer, so memo sharing cannot amplify a small pickle past physical memory.
-"""
+"""Pickle admission covers every payload buffer on a shared memory budget."""
 
 from inspect import getsource
 import pickle
@@ -514,6 +508,12 @@ def test_legal_non_regular_layouts_and_str_validity_round_trip():
         },
     }
     assert volas_rs._unpickle(tf_st).equals(tf_df)
+    explicit = DataFrame({"close": [1.0, 2.0]}, index=ts[:2]).cumulate("5m", cumulators={"close": "last"})
+    assert tf_df.__reduce__()[1][0]["time_frame"]["by_name"] == []
+    assert explicit.__reduce__()[1][0]["time_frame"]["by_name"] == [("close", "last")]
+    restored_explicit = pickle.loads(pickle.dumps(explicit))
+    assert restored_explicit.__reduce__()[1][0]["time_frame"]["by_name"] == [("close", "last")]
+    assert restored_explicit["close"].to_list() == [1.0, 2.0]
 
 
 def test_unpickle_malformed_and_mutated_edge_cases():
@@ -996,4 +996,3 @@ print(f'PEAK_MIB={peak_mib():.1f}')
     assert not killed, f'killed for exceeding RSS cap (peak={peak:.1f} MiB)'
     assert rc == 0, f'rc={rc}, stdout={stdout!r}, stderr={stderr[-400:]!r}'
     assert peak < 220.0, f'peak RSS {peak:.1f} MiB exceeded guard'
-

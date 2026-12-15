@@ -435,9 +435,7 @@ pub fn epoch_value_to_ns(value: i64, unit: TimeUnit) -> Result<i64> {
 }
 
 fn epoch_out_of_range(value: impl std::fmt::Display, unit: &str) -> VolasError {
-    VolasError::Overflow(format!(
-        "epoch {value} {unit} is outside the datetime64[ns] range"
-    ))
+    super::text_range_error(format_args!("epoch {value} {unit}"))
 }
 
 /// Scale a **floating-point** epoch `value` to nanoseconds — the ONE float-epoch
@@ -486,13 +484,24 @@ pub fn epoch_text_to_ns(text: &str, unit: EpochUnit) -> Result<i64> {
         let (preview, suffix) = text_preview(t);
         VolasError::Value(format!("could not parse epoch {preview:?}{suffix} (a decimal number)"))
     };
+    let range = || {
+        let (preview, suffix) = text_preview(t);
+        epoch_out_of_range(format_args!("{preview}{suffix}"), unit)
+    };
     let (neg, body) = match t.as_bytes().first() {
         Some(b'-') => (true, &t[1..]),
         Some(b'+') => (false, &t[1..]),
         _ => (false, t),
     };
     let (mantissa, exp_res) = match body.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i64>()),
+        Some((m, e)) => {
+            // Integer parsing can report overflow before reaching a malformed tail.
+            let digits = e.strip_prefix(['+', '-']).unwrap_or(e);
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(bad());
+            }
+            (m, e.parse::<i64>())
+        }
         None => (body, Ok(0)),
     };
     let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -526,10 +535,7 @@ pub fn epoch_text_to_ns(text: &str, unit: EpochUnit) -> Result<i64> {
                 if d == 0 {
                     return Ok(0);
                 }
-                let (preview, suffix) = text_preview(t);
-                return Err(VolasError::Overflow(format!(
-                    "epoch {preview}{suffix} {unit} is outside the datetime64[ns] range"
-                )));
+                return Err(range());
             }
             std::num::IntErrorKind::NegOverflow => {
                 if d == 0 {
@@ -556,10 +562,7 @@ pub fn epoch_text_to_ns(text: &str, unit: EpochUnit) -> Result<i64> {
         .map(|v| if neg { -v } else { v })
         .ok_or_else(out_of_range)
         .and_then(instant_wide)
-        .map_err(|_| {
-            let (preview, suffix) = text_preview(t);
-            epoch_out_of_range(format_args!("{preview}{suffix}"), unit)
-        })
+        .map_err(|_| range())
 }
 
 /// `p / 2^k` rounded half to even, for `0 ≤ p < 2^83`.

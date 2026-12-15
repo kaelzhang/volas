@@ -58,7 +58,10 @@ fn batch_publication_requires_room_for_all_coarse_rows() {
         .unwrap();
     assert!(!replaces);
     assert_eq!(combined.height(), 4);
-    assert_eq!(generous.committed(), forming.retained_bytes());
+    assert_eq!(
+        generous.committed(),
+        forming.retained_bytes_in_budget(&mut generous).unwrap(),
+    );
     drop(forming);
     assert_eq!(generous.committed(), 0);
 }
@@ -68,9 +71,11 @@ fn single_row_batch_publication_and_resends_keep_amortized_growth() {
     use crate::{Agg, AggSpec, TimeFrame};
     use volas_core::{Column, Index, IndexKind, Tz};
 
-    let mut bar = FormingBar::from_parts(
-        TimeFrame::from_label("1D").unwrap(), AggSpec::new(Agg::Sum, []), None, None, None,
-    ).unwrap();
+    let mut bar = FormingBar::from_admitted(
+        TimeFrame::from_label("1D").unwrap(),
+        AggSpec::new(Agg::Sum, []),
+        FormingState::Unseeded,
+    );
     let mut budget = MemoryBudget::host_default();
     let mut published = None;
     let mut previous = None;

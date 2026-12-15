@@ -376,7 +376,7 @@ fn index_take_rejects_duplicate_and_misordered_positions_before_materializing() 
 }
 
 #[test]
-fn strftime_min_output_bytes_is_sound_across_format_tokens() {
+fn strftime_output_matches_the_exact_admitted_size_for_each_format() {
     let specs = [
         "%+",
         "%Y-%m-%d %H:%M:%S",
@@ -388,20 +388,18 @@ fn strftime_min_output_bytes_is_sound_across_format_tokens() {
     let mut out = String::new();
     for fmt in specs {
         let f = Strftime::new(fmt);
-        let min = f.min_output_bytes().unwrap();
         for ns in [0i64, 1_704_067_200_123_456_789] {
             f.format_into(ns, &Tz::DATETIME_COLUMN, &mut out).unwrap();
-            assert!(
-                out.len() as u128 >= min,
-                "{fmt}: {} < {min} ({out:?})",
-                out.len()
+            assert_eq!(
+                out.len() as u128, f.output_bytes(ns, &Tz::DATETIME_COLUMN).unwrap(),
+                "{fmt}: {out:?}",
             );
         }
     }
     let f = Strftime::new("%Y");
     f.format_into(NAT, &Tz::DATETIME_COLUMN, &mut out).unwrap();
     assert_eq!(out, "NaT");
-    assert!(Strftime::new("%Q").min_output_bytes().is_none());
+    assert!(Strftime::new("%Q").output_bytes(0, &Tz::DATETIME_COLUMN).is_err());
 }
 
 #[test]
@@ -619,7 +617,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     assert!(matches!(df.slice_data(0, 2), Err(VolasError::Memory(_))));
     assert!(matches!(df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Memory(_))));
     assert!(matches!(
-        df.admit_slice_bytes(0, 2),
+        df.slice_data_for_execution(0, 2, &volas_core::MemoryBudget::host_default().workspace("frame slice"), 0),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
@@ -633,7 +631,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     ));
     assert!(matches!(df.take(&[1, 0]), Err(VolasError::Memory(_))));
     assert!(matches!(
-        df.take_data_stride(RowStride::new(1, 2, -1)),
+        df.take_data_stride_in_budget(RowStride::new(1, 2, -1), &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(

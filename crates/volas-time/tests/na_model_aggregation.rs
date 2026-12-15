@@ -160,11 +160,17 @@ fn count_plans_its_own_type_for_batch_and_live() {
     let make = |time: i64, present: bool| bars(&[time], vec![
         ("text", Column::str_from_options([present.then(|| "trade".to_owned())])),
         ("price", masked(vec![f64::INFINITY], &[present])),
+        ("nan_price", masked(vec![f64::NAN], &[present])),
         ("condition", Column::bool_from_options([present.then_some(false)])),
     ]);
     let spec = AggSpec::new(Agg::Count, []);
     let first = make(0, true);
-    let second = make(1, true);
+    let second = bars(&[1], vec![
+        ("text", Column::str(vec!["trade".into()])),
+        ("price", Column::f64(vec![f64::INFINITY])),
+        ("nan_price", Column::f64(vec![f64::NAN])),
+        ("condition", Column::bool(vec![false])),
+    ]);
     let third = make(5, false);
     let mut budget = MemoryBudget::host_default();
     let mut live = Cumulator::from_frame(&first, FRAME, spec.clone()).unwrap();
@@ -174,10 +180,17 @@ fn count_plans_its_own_type_for_batch_and_live() {
     let mut raw = first;
     raw.append(&second).unwrap();
     raw.append(&third).unwrap();
-    let expected = bars(&[0, 5], ["text", "price", "condition"].into_iter()
+    let expected = bars(&[0, 5], ["text", "price", "nan_price", "condition"].into_iter()
         .map(|name| (name, Column::i64(vec![2, 0]))).collect());
     assert_same_values(&cumulate(&raw, FRAME, &spec).unwrap(), &expected);
     assert_same_values(&live.into_frame(&mut budget).unwrap(), &expected);
+    let selections = [vec![0, 1], vec![2]];
+    let groups = volas_core::RowGroups::new(&selections, 3).unwrap();
+    for source in raw.columns() {
+        let count = groups.reduce(source, CombineOp::Count).unwrap();
+        assert_eq!(count.as_i64().unwrap(), [2, 0]);
+        assert!(count.is_valid(0) && count.is_valid(1));
+    }
 }
 
 #[test]
@@ -187,7 +200,10 @@ fn into_parts_preserves_empty_raw_schema() {
         vec![("price", Column::f32(vec![])), ("lots", Column::i32(vec![]))],
     );
     let mut budget = MemoryBudget::host_default();
-    let cumulator = Cumulator::from_frame(&raw, FRAME, AggSpec::new(Agg::Count, [])).unwrap();
+    let spec = AggSpec::new(Agg::Count, []);
+    assert!(Cumulator::new(FRAME, spec.clone()).forming_bar().is_none());
+    let cumulator = Cumulator::from_frame(&raw, FRAME, spec).unwrap();
+    assert!(cumulator.forming_bar().unwrap().empty_raw_seed().is_some());
     let (output, forming) = cumulator.into_parts(&mut budget).unwrap();
 
     let forming = forming.expect("empty input should retain its FormingBar seed");
@@ -448,10 +464,27 @@ fn valid_nan_payloads_match_before_and_after_resend() {
     let mut live = Cumulator::from_frame(&start, FRAME, spec.clone()).unwrap();
     assert!(live.last(&mut budget).unwrap().unwrap().columns().iter().all(|col| col.is_valid(0)));
     let nan = f64::from_bits(0x7ff8_0000_0000_0042);
-    for revised in [same_columns(&[2], &[nan]), same_columns(&[2], &[7.]), same_columns(&[5], &[2.])] {
+    for (phase, revised) in [same_columns(&[2], &[nan]), same_columns(&[2], &[7.]), same_columns(&[5], &[2.])].into_iter().enumerate() {
         live.append(&revised, &mut budget).unwrap();
         raw.append(&revised).unwrap();
-        assert_same_values(&live.frame(&mut budget).unwrap(), &cumulate(&raw, FRAME, &spec).unwrap());
+        let got = live.frame(&mut budget).unwrap();
+        assert_same_values(&got, &cumulate(&raw, FRAME, &spec).unwrap());
+        let expected = if phase == 0 {
+            [nan, nan, f64::NAN, f64::NAN]
+        } else {
+            [f64::INFINITY, 7., f64::NEG_INFINITY, f64::INFINITY]
+        };
+        for (column, expected) in got.columns()[..4].iter().zip(expected) {
+            assert!(column.is_valid(0));
+            assert_eq!(column.get_f64(0).to_bits(), expected.to_bits());
+        }
+        assert!(got.columns()[4].is_valid(0) && got.columns()[4].get_f64(0).is_nan());
+        if phase == 0 {
+            assert_eq!(got.columns()[4].get_f64(0).to_bits(), f64::NAN.to_bits());
+        }
+        if phase == 2 {
+            assert_same_values(&live.last(&mut budget).unwrap().unwrap(), &same_columns(&[5], &[2.]));
+        }
     }
 }
 
@@ -563,4 +596,123 @@ fn failed_displayed_fold_preserves_raw_current_previous_and_target() {
     assert_same_values(&target, &forming.refold(&mut budget).unwrap());
     assert_eq!(target.columns()[0].as_f64(), Some(&[6.][..]));
     assert_eq!(target.columns()[1].as_f64(), Some(&[9.][..]));
+}
+
+#[test]
+fn grouped_and_batch_folds_apply_availability_before_nan_raise() {
+    use volas_core::{MaterializationPlan, RowGroups};
+
+    let reduce_groups = |source: &Column, agg: Agg, options, selections: &[Vec<usize>]| {
+        let groups = RowGroups::new(selections, source.len()).unwrap();
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        let mut allocation = MaterializationPlan::new("aggregate fixture", selections.len());
+        let fold = groups.plan_fold(&mut allocation, source, agg.as_combine_op(), options, 0, 0)?;
+        let mut admitted = allocation.admit(&mut scope).unwrap();
+        let output = fold.execute(&mut admitted)?;
+        admitted.finish();
+        Ok::<_, (usize, VolasError)>(output)
+    };
+    let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+    let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
+    for agg in [Agg::Sum, Agg::First, Agg::Last] {
+        let minimum = ReductionOptions { min_count: 2, ..raise };
+        let strict = ReductionOptions { skipna: false, ..raise };
+        for (options, open) in [
+            (minimum, volume(&[5], vec![nan], &[true])),
+            (strict, volume(&[5, 6], vec![0.0, nan], &[false, true])),
+        ] {
+            let mut input = volume(&[0, 1], vec![2., 3.], &[true; 2]);
+            input.append(&open).unwrap();
+            let rows = (2..input.height()).collect::<Vec<_>>();
+            let selected = agg.reduce(&input.columns()[0], &rows, options).unwrap();
+            assert!(!selected.is_valid(0), "{agg:?}");
+            let grouped = reduce_groups(&input.columns()[0], agg, options, &[vec![0, 1], rows]).unwrap();
+            let expected = match agg { Agg::Sum => 5., Agg::First => 2., Agg::Last => 3., _ => unreachable!() };
+            assert!(grouped.is_valid(0));
+            assert_eq!(grouped.get_f64(0), expected);
+            assert!(!grouped.is_valid(1), "{agg:?}");
+
+            let spec = AggSpec::new(agg, []).with_reduction_options(options);
+            let batch = cumulate(&input, FRAME, &spec).unwrap();
+            let literal = volume(&[0, 5], vec![expected, 0.], &[true, false]);
+            assert_same_values(&batch, &literal);
+            let period = aggregate_period(&open, &spec, FRAME, &open.index().tz()).unwrap();
+            assert_same_values(&period, &volume(&[5], vec![0.], &[false]));
+
+            let mut budget = MemoryBudget::host_default();
+            let mut live = Cumulator::from_frame_in_budget(&input, FRAME, spec, &mut budget).unwrap();
+            assert_same_values(&live.frame(&mut budget).unwrap(), &literal);
+            if options.skipna {
+                input.append(&volume(&[6], vec![4.], &[true])).unwrap();
+                assert!(matches!(cumulate(&input, FRAME, &AggSpec::new(agg, []).with_reduction_options(options)), Err(VolasError::Value(_))));
+                let rows = [vec![0, 1], vec![2, 3]];
+                assert!(matches!(
+                    reduce_groups(&input.columns()[0], agg, options, &rows),
+                    Err((1, VolasError::Value(_)))
+                ));
+            } else {
+                live.append(&volume(&[7], vec![4.], &[true]), &mut budget).unwrap();
+                assert_same_values(&live.frame(&mut budget).unwrap(), &literal);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_finite_tick_that_qualifies_a_pending_nan_refuses_without_publishing() {
+    let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+    let options = ReductionOptions { min_count: 2, nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
+    let open = volume(&[5], vec![nan], &[true]);
+    let finite = volume(&[6], vec![4.], &[true]);
+    for agg in [Agg::Sum, Agg::First, Agg::Last] {
+        let spec = AggSpec::new(agg, []).with_reduction_options(options);
+        let mut budget = MemoryBudget::host_default();
+        let mut live = Cumulator::new(FRAME, spec);
+        live.append(&volume(&[0, 1], vec![2., 3.], &[true; 2]), &mut budget).unwrap();
+        live.append(&open, &mut budget).unwrap();
+        let closed = match agg { Agg::Sum => 5., Agg::First => 2., Agg::Last => 3., _ => unreachable!() };
+        let before = volume(&[0, 5], vec![closed, 0.], &[true, false]);
+        let snapshot = live.frame(&mut budget).unwrap();
+        assert_same_values(&snapshot, &before);
+        let committed = budget.committed();
+        assert!(matches!(live.append(&finite, &mut budget), Err(VolasError::Value(message))
+            if message == "reduction input contains NaN"));
+        assert_eq!(budget.committed(), committed);
+        assert_eq!(live.forming_bar().unwrap().last_ts(), Some(5 * MINUTE));
+        assert_eq!(live.forming_bar().unwrap().open_key(), Some(5 * MINUTE));
+        assert_same_values(live.forming_bar().unwrap().bars().unwrap(), &open);
+        assert_same_values(&live.frame(&mut budget).unwrap(), &before);
+        assert_same_values(&snapshot, &before);
+        assert_eq!(budget.committed(), committed);
+
+        live.append(&volume(&[5], vec![-0.], &[true]), &mut budget).unwrap();
+        live.append(&finite, &mut budget).unwrap();
+        let value = if agg == Agg::First { -0. } else { 4. };
+        let expected = volume(&[0, 5], vec![closed, value], &[true; 2]);
+        assert_same_values(&live.frame(&mut budget).unwrap(), &expected);
+    }
+}
+
+#[test]
+fn streaming_missing_cells_suppress_nan_raise_in_the_same_bucket() {
+    let options = ReductionOptions {
+        skipna: false, nan_policy: NanPolicy::Raise, ..ReductionOptions::default()
+    };
+    let missing = volume(&[0], vec![0.], &[false]);
+    let nan = volume(&[1], vec![f64::from_bits(0x7ff8_0000_0000_0042)], &[true]);
+    for agg in [Agg::Sum, Agg::First, Agg::Last] {
+        let spec = AggSpec::new(agg, []).with_reduction_options(options);
+        let mut budget = MemoryBudget::host_default();
+        let mut bar = FormingBar::from_bars(missing.clone(), FRAME, spec, &mut budget).unwrap();
+        let FoldOutcome::Updated { row, replaced_last_fine } = bar.fold_bar(&nan, 0, &mut budget).unwrap() else {
+            panic!("expected same-period fold");
+        };
+        assert!(!replaced_last_fine);
+        assert_same_values(&row, &missing);
+        assert_eq!(bar.last_ts(), Some(MINUTE));
+        assert_eq!(bar.bars().unwrap().height(), 2);
+        assert!(bar.bars().unwrap().columns()[0].is_valid(1));
+        assert_eq!(bar.bars().unwrap().columns()[0].get_f64(1).to_bits(), 0x7ff8_0000_0000_0042);
+    }
 }

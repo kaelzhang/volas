@@ -150,6 +150,30 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
         }
     }
 
+    pub(crate) fn try_clone(&self) -> Result<Self, SpillExhausted> {
+        let mut cloned = Self::with_budget(self.budget);
+        let (denominator, bytes) = copy(self.budget, &self.denominator)?.into_vec_charged();
+        cloned.denominator = denominator;
+        cloned.charged += bytes;
+        for (target, (words, negative, exponent)) in cloned.numerators.iter_mut().zip(&self.numerators) {
+            let (words, bytes) = copy(self.budget, words)?.into_vec_charged();
+            *target = (words, *negative, *exponent);
+            cloned.charged += bytes;
+        }
+        let mut entries = Buffer::new(self.budget, self.factors.entries.len())?;
+        for (key, count) in &self.factors.entries {
+            let (key, bytes) = copy(self.budget, key)?.into_vec_charged();
+            cloned.charged += bytes;
+            cloned.factors.key_bytes += bytes;
+            entries.push((key, *count));
+        }
+        let (entries, bytes) = entries.into_vec_charged();
+        cloned.factors.entries = entries;
+        cloned.charged += bytes;
+        debug_assert_eq!(cloned.charged, cloned.resident_bytes());
+        Ok(cloned)
+    }
+
     fn resident_bytes(&self) -> u128 {
         let num_cap: usize = self.numerators.iter().map(|(w, _, _)| w.capacity()).sum();
         storage::<u64>(self.denominator.capacity() + num_cap) + self.factors.bytes()

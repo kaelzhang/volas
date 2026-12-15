@@ -413,7 +413,9 @@ impl WindowRequest {
                 Column::f64_with(values, validity.finish())
             }
             Self::Trailing { window, min_periods, metric, options,.. } => {
-                let minimum = metric.minimum(min_periods.max(options.min_count));
+                let options = ReductionOptions { min_count: min_periods.max(options.min_count), ..options };
+                let mathematical = metric.mathematical_minimum();
+                let minimum = mathematical.max(options.min_count);
                 let dense_output = matches!(layout.output, BufferKind::FixedColumn { validity: ValiditySpec::None,..});
                 let validity = (!dense_output).then(|| admitted.alloc_validity_builder(slot, n)).transpose()?;
                 let centered = (forward != 0).then(|| admitted.alloc_vec(slot, n)).transpose()?;
@@ -453,9 +455,17 @@ impl WindowRequest {
                         start += 1;
                     }
                     let rank_gap = matches!(metric, WindowMetric::Rank { .. }) && rows.row(end - 1) == KernelRow::Gap;
-                    let present = samples.present >= minimum && (options.skipna || samples.gaps == 0) && !rank_gap;
-                    if present { *value = samples.read(metric, *value); }
-                    valid.extend([present]);
+                    let result = if rank_gap {
+                        None
+                    } else if let Some(special) = super::classify::float_special(
+                        samples.present, samples.gaps != 0, samples.nans != 0 && !matches!(metric, WindowMetric::Rank { .. }), options, mathematical,
+                    )? {
+                        special
+                    } else {
+                        Some(samples.read(metric, *value))
+                    };
+                    if let Some(result) = result { *value = result; }
+                    valid.extend([result.is_some()]);
                 }
                 let validity = valid.finish();
                 drop(rows);
@@ -490,7 +500,7 @@ impl WindowRequest {
         let Self::Trailing { window, min_periods, metric, options,.. } = self
         else { unreachable!("borrowed trailing statistic"); };
         let n = data.len();
-        let minimum = metric.minimum(min_periods.max(options.min_count));
+        let minimum = metric.mathematical_minimum().max(min_periods).max(options.min_count);
         let (mut plan, slot) = MaterializationPlan::single(role, n, layout.output);
         let scratch = layout.workspace;
         let scratch_slot = plan.push(BufferKind::Overhead { bytes: scratch }, SharingMode::Owned, Lifetime::Transient { stage: 0 });
@@ -546,7 +556,7 @@ fn dense_reduction(
 ) -> Result<Column> {
     let n = source.len();
     let padded = n + forward;
-    let minimum = metric.minimum(minimum);
+    let minimum = metric.mathematical_minimum().max(minimum);
     let mut live = 0;
     let x = dense_input(source, forward, workspace, &mut live)?;
     let y = (!std::ptr::eq(source, right)).then(|| dense_input(right, forward, workspace, &mut live)).transpose()?;
@@ -658,7 +668,6 @@ impl Samples {
     fn read(&self, metric: WindowMetric, finite: f64) -> f64 {
         use WindowMetric::*;
         if matches!(metric, Rank { .. }) { return finite; }
-        if self.nans != 0 { return f64::NAN; }
         match (self.positive_infinity != 0, self.negative_infinity != 0) {
             (false, false) => finite,
             (pos, neg) => match metric {
@@ -783,9 +792,8 @@ impl WindowMetric {
         })
     }
 
-    fn minimum(self, minimum: usize) -> usize {
-        if let Some(reduction) = self.reduction() { return super::classify::reduction_minimum(reduction, minimum); }
-        match self { Self::Nunique => minimum, _ => minimum.max(1), }
+    fn mathematical_minimum(self) -> usize {
+        self.reduction().map_or(usize::from(!matches!(self, Self::Nunique)), Reduction::minimum_observations)
     }
 
     #[allow(clippy::too_many_arguments)]

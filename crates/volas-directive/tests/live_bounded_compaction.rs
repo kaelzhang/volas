@@ -220,7 +220,7 @@ fn bounded_and_anchor_publish_enforce_tight_budget_with_real_cap() {
     live.install_computed("ema:2", node, options, &mut host).unwrap();
     let installed = host.committed();
     let derived = live.drop_columns(&[], &mut host).unwrap();
-    assert_eq!(host.committed() - installed, derived.retained_bytes());
+    assert_eq!(host.committed() - installed, derived.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
     drop(derived);
     assert_eq!(host.committed(), installed);
     live.compact_to(550, &mut host).unwrap();
@@ -444,17 +444,17 @@ fn append_folded_tail_failure_leaves_last_row_unchanged() {
 }
 
 #[test]
-fn set_data_column_rejects_mismatched_length_without_panic_or_mutation() {
+fn column_assignment_rejects_mismatched_length_without_panic_or_mutation() {
     let base = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0])], None).unwrap();
     let mut live = LiveFrame::new(base).unwrap();
     let mut host = MemoryBudget::host_default();
-    let err = live.set_data_column_in("close", Column::f64(vec![2.0, 4.0]), 0, &mut host).expect_err("short data column must be rejected");
+    let err = live.assign_column_with_tf("close", Column::f64(vec![2.0, 4.0]), None, &mut host).expect_err("short data column must be rejected");
     assert!(matches!(err, VolasError::Shape(_)), "expected Shape, got {err:?}");
     assert_eq!(live.frame().column("close").unwrap().get_f64(3), 8.0);
     let ast = (*parse("ema:3").unwrap()).clone();
     live.install_computed("ema:3", ast, IndicatorOptions::default(), &mut host).unwrap();
     assert!(live.is_computed("ema:3"));
-    let err = live.set_data_column_in("ema:3", Column::f64(vec![1.0, 2.0]), 0, &mut host).expect_err("short replacement of computed column must be rejected");
+    let err = live.assign_column_with_tf("ema:3", Column::f64(vec![1.0, 2.0]), None, &mut host).expect_err("short replacement of computed column must be rejected");
     assert!(matches!(err, VolasError::Shape(_)), "expected Shape, got {err:?}");
     assert!(live.is_computed("ema:3"));
 }
@@ -617,7 +617,7 @@ fn cell_writes_admit_the_source_directory_and_preserve_refused_batches() {
             let start = live.logical_range().0;
             let before_values = col_opt_f64(&live.frame().columns()[col]);
             let before_data = live.frame().allocated_bytes();
-            let before = live.retained_bytes();
+            let before = live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap();
             assert_eq!(budget.committed(), before);
             let ballast = leave_headroom(&mut budget, free);
             let result = if bounded {
@@ -630,7 +630,7 @@ fn cell_writes_admit_the_source_directory_and_preserve_refused_batches() {
                     refused = true;
                     assert_eq!(col_opt_f64(&live.frame().columns()[col]), before_values);
                     assert_eq!(live.frame().allocated_bytes(), before_data);
-                    assert_eq!(live.retained_bytes(), before);
+                    assert_eq!(live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
                     assert_eq!(budget.committed(), before + ballast.bytes());
                 }
                 Ok(()) => {
@@ -639,7 +639,7 @@ fn cell_writes_admit_the_source_directory_and_preserve_refused_batches() {
                     expected[row] = Some(777.0);
                     assert_eq!(col_opt_f64(&live.frame().columns()[col]), expected);
                     let bytes = live.frame().allocated_bytes() + (before - before_data) + directory;
-                    assert_eq!(live.retained_bytes(), bytes);
+                    assert_eq!(live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap(), bytes);
                     assert_eq!(budget.committed(), bytes + ballast.bytes());
                     break;
                 }
@@ -679,7 +679,7 @@ fn tracked_growth_and_assignment_charge_only_coexisting_new_buffers() {
             assert_eq!(col.allocated_bytes(), words);
             assert_eq!(col.get_f64(N), (N + i) as f64);
         }
-        assert_eq!(budget.committed(), live.retained_bytes() + ballast.bytes());
+        assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap() + ballast.bytes());
         drop(ballast);
         let before = budget.committed();
         let assignment_bytes = ((N + 1) * size_of::<f64>()) as u128;

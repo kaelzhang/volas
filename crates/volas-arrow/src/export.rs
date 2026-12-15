@@ -16,7 +16,7 @@ use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use volas_core::{
     AdmittedPlan, Buffer, BufferKind, Column, ColumnIdentity, ColumnView, DType, Lifetime,
-    MaterializationPlan, MemoryBudget, PlanSlot, Result, ShareKey, SharingMode, StrBuffer, Tz,
+    MaterializationPlan, MemoryBudget, PlanSlot, Result, SharingMode, StrBuffer, Tz,
     Validity,
 };
 
@@ -62,7 +62,6 @@ struct ArrowExportPlan {
     arrays: PlanSlot,
     fields: PlanSlot,
     bookkeeping: (PlanSlot, u128),
-    cache: (PlanSlot, BufferKind),
     unique: HashMap<ColumnIdentity, UniqueColumn>,
 }
 
@@ -73,7 +72,9 @@ struct UniqueColumn {
 }
 
 impl ArrowExportPlan {
-    fn new(names: &[String], cols: &[Column], height: usize) -> Result<Self> {
+    fn new(
+        names: &[String], cols: &[Column], height: usize, budget: &mut MemoryBudget,
+    ) -> Result<Self> {
         let mut buffers = MaterializationPlan::new("Arrow export", height);
         let mut owned = |kind| buffers.push(kind, SharingMode::Owned, Lifetime::Persistent);
         let arrays = owned(BufferKind::RawWords {
@@ -94,16 +95,30 @@ impl ArrowExportPlan {
             bytes: bookkeeping_bytes,
         });
         let mut unique = HashMap::new();
+        let mut map_bytes = 0;
+        let bytes_for = |entries| volas_core::materialization::hashtable_bytes(
+            entries, size_of::<(ColumnIdentity, UniqueColumn)>(),
+        );
         for (first, col) in cols.iter().enumerate() {
             let identity = col.storage_identity();
             if unique.contains_key(&identity) {
                 continue;
             }
-            volas_core::reserve_row_storage(1, "Arrow export identities", |n| unique.try_reserve(n))?;
+            if unique.len() == unique.capacity() {
+                let entries = unique.len() + 1;
+                let predicted = bytes_for(entries);
+                budget.check_transient(entries, predicted, "Arrow export identities")?;
+                volas_core::reserve_row_storage(1, "Arrow export identities", |n| unique.try_reserve(n))?;
+                let bytes = bytes_for(unique.capacity());
+                let mut charge = budget.scope();
+                charge.charge_persistent(entries, bytes.saturating_sub(map_bytes), "Arrow export identities")?;
+                charge.commit();
+                map_bytes = bytes;
+            }
             let layout = ColumnExportPlan::new(col);
             let slot = buffers.push(
                 layout.kind(),
-                SharingMode::Shared(ShareKey::Column(identity)),
+                SharingMode::Owned,
                 Lifetime::Persistent,
             );
             unique.insert(
@@ -115,18 +130,11 @@ impl ArrowExportPlan {
                 },
             );
         }
-        let cache = BufferKind::HashTable {
-            entries: unique.len(),
-            slot_bytes: size_of::<(ColumnIdentity, UniqueColumn)>(),
-        };
-        // The cache is live from planning through the array construction.
-        let cache_slot = buffers.push(cache, SharingMode::Owned, Lifetime::Transient { stage: 0 });
         Ok(Self {
             buffers,
             arrays,
             fields,
             bookkeeping: (bookkeeping, bookkeeping_bytes),
-            cache: (cache_slot, cache),
             unique,
         })
     }
@@ -143,7 +151,6 @@ impl ArrowExportPlan {
         let mut arrays: Vec<ArrayRef> = admitted.alloc_vec(self.arrays, cols.len())?;
         let mut fields = admitted.alloc_vec(self.fields, cols.len())?;
         admitted.claim_external(self.bookkeeping.0, self.bookkeeping.1);
-        admitted.claim_external(self.cache.0, self.cache.1.bytes());
         for (i, (name, col)) in names.iter().zip(cols).enumerate() {
             let entry = &self.unique[&col.storage_identity()];
             let array = if i == entry.first {
@@ -184,7 +191,12 @@ pub(crate) fn export_stream(
     height: usize,
     budget: &mut MemoryBudget,
 ) -> Result<FFI_ArrowArrayStream> {
-    ArrowExportPlan::new(names, cols, height)?.build(names, cols, height, budget)
+    let mut scope = budget.scope();
+    let plan = ArrowExportPlan::new(names, cols, height, &mut scope)?;
+    scope.mark_transient();
+    let stream = plan.build(names, cols, height, &mut scope)?;
+    scope.commit();
+    Ok(stream)
 }
 
 /// The bitmap allocations required by a single Arrow column export.
@@ -352,15 +364,17 @@ mod tests {
         let names = [String::from("first"), String::from("second")];
         let first = col();
         let shared = [first.clone(), first];
-        let shared_plan = ArrowExportPlan::new(&names, &shared, 2).unwrap();
-        let limit = u64::try_from(shared_plan.buffers.peak_bytes()).unwrap();
+        let limit = {
+            let mut quote = MemoryBudget::host_default();
+            let plan = ArrowExportPlan::new(&names, &shared, 2, &mut quote).unwrap();
+            u64::try_from(quote.committed() + plan.buffers.peak_bytes()).unwrap()
+        };
         let mut budget = MemoryBudget::with_cap(Some(limit));
-        assert!(shared_plan.build(&names, &shared, 2, &mut budget).is_ok());
+        assert!(export_stream(&names, &shared, 2, &mut budget).is_ok());
 
         let distinct = [col(), col()];
-        let distinct_plan = ArrowExportPlan::new(&names, &distinct, 2).unwrap();
         let mut budget = MemoryBudget::with_cap(Some(limit));
-        let result = distinct_plan.build(&names, &distinct, 2, &mut budget);
+        let result = export_stream(&names, &distinct, 2, &mut budget);
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))));
         assert_eq!(budget.committed(), 0);
     }

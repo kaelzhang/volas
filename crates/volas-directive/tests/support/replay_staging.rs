@@ -3,7 +3,6 @@ use volas_core::materialization::state::share_bytes;
 use volas_compute::IndicatorOptions;
 
 use crate::{execute, parse, Ast, PreparedCache};
-use crate::exec::execute_with_states_and_anchors_in;
 use crate::live::{Checkpoint, CheckpointBinding, CheckpointRef, LiveFrame, ANCHOR_SPACING};
 use crate::operands::Frame;
 use crate::replay::{stage_checkpoint_at_in, stage_checkpoint_for_retention_in, stage_states_at_in, StagedCheckpoint};
@@ -11,10 +10,8 @@ use crate::test_allocation::{measure, measure_layout, refuse_next_layout, refuse
 use crate::checkpoint_fixtures as checkpoints;
 use crate::session_fixtures::{capture, TestFrameExecution};
 
-#[path = "replay_oracles.rs"]
-mod replay_oracles;
-#[path = "truncated_rows.rs"]
-mod truncated_rows;
+use crate::replay_oracles;
+use crate::truncated_rows;
 
 use replay_oracles::{state_words_at_origin, stored_anchors};
 use truncated_rows::{frame, CUT, ROWS};
@@ -51,7 +48,10 @@ fn a_replayed_boundary_allocates_no_checkpoint_reference_until_publication() {
     let values = execute(&raw, &node, Default::default()).unwrap();
     checkpoints::install_words(&mut frame, text, &node, values, [None, None], Vec::new());
     let retained = checkpoints::rebind(&frame, &node, seed.clone());
-    frame.set_computed_checkpoint(text, Ok(retained), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    {
+        let boundary = retained;
+        crate::live::active_boundary_fixtures::seed(&mut frame, text, boundary, &mut volas_core::MemoryBudget::host_default())
+    }.unwrap();
     let replay = || {
         let mut budget = MemoryBudget::host_default();
         let workspace = budget.workspace("checkpoint staging");
@@ -98,14 +98,16 @@ fn a_replayed_boundary_allocates_no_checkpoint_reference_until_publication() {
     assert!(matches!(published, Err(VolasError::Memory(_))));
     assert_eq!(budget.committed(), 0);
 
-    let _ledger = volas_core::materialization::MemoryReservation::try_reserve(
-        &mut budget, 1, 0, "checkpoint publication ledger",
-    ).unwrap();
+    let ledger = budget.share_state("checkpoint publication ledger", 0, ()).unwrap();
+    let held = budget.committed();
+    assert!(held > 0);
     let ((published, pub_fired), pub_matches, _) = measure_layout(header.0, header.1, || {
         refuse_next_layout(header.0, header.1, || CheckpointRef::admit_owned(staged, 0, &mut budget))
     });
     assert!(pub_fired && pub_matches == 1, "publication must allocate the CheckpointRef header");
     assert!(matches!(published, Err(VolasError::Memory(_))));
+    assert_eq!(budget.committed(), held);
+    drop(ledger);
     assert_eq!(budget.committed(), 0);
 }
 
@@ -196,7 +198,7 @@ fn same_pass_anchors_match_prefix_continuations() {
                 let expected = base.execute_from(base.frame(), 0, &node, Default::default(), 0).unwrap();
                 if origin == 0 {
                     let (col, state, before, anchors) =
-                        execute_with_states_and_anchors_in(&df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+                        crate::owner_cases::PeriodicCapture::new(&df, &node, Default::default()).run(&mut volas_core::MemoryBudget::host_default()).unwrap();
                     assert!(
                         col.to_f64_vec().unwrap().iter().zip(expected.to_f64_vec().unwrap())
                             .all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()),
@@ -278,7 +280,7 @@ fn truncation_and_compaction_keep_absolute_anchors() {
     let mut cached = data.try_clone(&mut budget).unwrap();
     let node = directive("ema:2");
     let opts = IndicatorOptions::default();
-    let (full, _, _, _) = execute_with_states_and_anchors_in(&raw, &node, opts, &mut budget).unwrap();
+    let (full, _, _, _) = crate::owner_cases::PeriodicCapture::new(&raw, &node, opts).run(&mut budget).unwrap();
     install(&mut cached, &node, opts);
     assert!(cached.computed_anchors_ref(CACHE).unwrap().nearest(1023).is_some_and(|a| a.at == 1023));
     let mut retained = cached.slice_rows(500, 1300, &mut budget).unwrap();
@@ -313,8 +315,8 @@ fn staging_checkpoints_rebinds_without_publishing_anchors() {
     assert!(cached.computed_anchors_ref(CACHE).unwrap().nearest(at).is_none());
 
     let mut budget = MemoryBudget::host_default();
-    cached.set_data_column_in("close", Column::i64(vec![2; end]), 0, &mut budget).unwrap();
-    let retained = cached.retained_bytes();
+    cached.assign_column_with_tf("close", Column::i64(vec![2; end]), None, &mut budget).unwrap();
+    let retained = cached.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let workspace = budget.workspace("checkpoint staging");
     let StagedCheckpoint { point, anchors, .. } =
         stage_checkpoint_at_in(&cached, CACHE, Frame::live(&cached, &workspace), at, &mut budget)
@@ -328,9 +330,9 @@ fn staging_checkpoints_rebinds_without_publishing_anchors() {
     assert_eq!(actual.binding(), point.binding());
     assert!(actual.binding().key.contains("int64"));
     assert!(cached.computed_anchors_ref(CACHE).unwrap().nearest(at).is_none());
-    assert_eq!(cached.retained_bytes(), retained);
+    assert_eq!(cached.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap(), retained);
 
-    cached.set_data_column_in("close", Column::f64(vec![2.0; end]), 0, &mut budget).unwrap();
+    cached.assign_column_with_tf("close", Column::f64(vec![2.0; end]), None, &mut budget).unwrap();
     let workspace = budget.workspace("checkpoint staging");
     let StagedCheckpoint { point, anchors, .. } =
         stage_checkpoint_at_in(&cached, CACHE, Frame::live(&cached, &workspace), at, &mut budget)
@@ -341,7 +343,7 @@ fn staging_checkpoints_rebinds_without_publishing_anchors() {
     assert!(cached.computed_anchors_ref(CACHE).unwrap().nearest(at).is_none());
     cached.keep_computed_anchors_in(CACHE, anchors, &mut budget).unwrap();
     assert_eq!(cached.computed_anchors_ref(CACHE).unwrap().nearest(at).unwrap().binding(), point.binding());
-    assert!(budget.committed() >= cached.retained_bytes());
+    assert!(budget.committed() >= cached.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
 }
 
 /// The history of a cached column in a frame without rows has no checkpoint — and
@@ -391,8 +393,7 @@ fn a_checkpoint_of_an_empty_or_later_history_is_none() {
     assert_eq!(boundary.at, CUT + 10);
 }
 
-#[path = "memory_subprocess.rs"]
-mod memory_subprocess;
+use crate::memory_subprocess;
 use memory_subprocess::{assert_memory_error, run_in_subprocess};
 
 fn zero_col_frame(height: usize) -> DataFrame {

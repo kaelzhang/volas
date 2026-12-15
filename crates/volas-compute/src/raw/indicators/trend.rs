@@ -8,7 +8,7 @@ mod cascade;
 pub(crate) mod finite_linear;
 pub use finite_linear::FiniteComposition;
 pub(crate) use finite_linear::{
-    exact_linear_window, exact_pair_moments, exact_window_moment, PowerSums,
+    exact_linear_window, PowerSums,
 };
 pub(crate) use finite_linear::{mixed_average_difference, wide_window_sum};
 mod generic;

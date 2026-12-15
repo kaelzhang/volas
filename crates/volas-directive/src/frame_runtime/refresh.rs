@@ -58,7 +58,8 @@ impl CacheRefresh<'_> {
         {
             return Err(error);
         }
-        self.refresh_column(name, node, stale, height, false, options)?;
+        let window = self.window.expect("a retained restart has a window");
+        self.refresh_retained_window(name, node, stale.vr, window.retained_start, height, options)?;
         *published = true;
         Ok(())
     }
@@ -309,7 +310,7 @@ impl CacheRefresh<'_> {
             Frame::live(self.inner, &ws).with_options(options), node, since, height, from_row,
         )?;
         let resident = self.inner.uncovered_resident_in(self.budget)?
-            + led.map_or(0, LiveFrame::materialized_lead_bytes)
+            + led.map_or(Ok(0), |lead| lead.materialized_lead_bytes(self.budget))?
             + if replayed { prior.uncredited_bytes(self.budget) } else { 0 }
             + history::anchors_bytes(&anchors, anchors.capacity());
         let mark = pending.map(|row| row + 1 - input.origin());
@@ -443,7 +444,7 @@ impl CacheRefresh<'_> {
     ) -> Result<()> {
         let Stale { reach, vr, since, warm, rebind_window, .. } = stale;
         let off = led.height() - height;
-        let bytes = led.materialized_lead_bytes();
+        let bytes = led.materialized_lead_bytes(self.budget)?;
         let resident = bytes.saturating_add(self.inner.uncovered_resident_in(self.budget)?);
         if since < led.origin() {
             if !reach.history.recursive() {

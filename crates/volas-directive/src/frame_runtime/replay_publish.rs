@@ -69,7 +69,7 @@ pub(super) fn replay_column_in(
         let (plan, workspace) = plan.admit_with_conditional_workspace(budget, slot)?;
         plan.finish();
         let led = (lead > 0).then(|| crate::live::lead_frame_in(base, lead, &workspace, owner + source_resident)).transpose()?;
-        let led_bytes = led.as_ref().map_or(0, LiveFrame::materialized_lead_bytes);
+        let led_bytes = led.as_ref().map_or(Ok(0), |lead| lead.materialized_lead_bytes(budget))?;
         let df = led.as_ref().unwrap_or(base);
         let off = origin.checked_sub(df.origin()).ok_or_else(position_error)?;
         let end = absolute_end.checked_sub(df.origin()).ok_or_else(position_error)?;
@@ -206,12 +206,7 @@ fn publish_raw_replay_in(
     budget: &mut MemoryBudget,
 ) -> Result<()> {
     budget.transient(|publication| {
-        let raw_resident = match kept.as_ref() {
-            Some(point) => volas_core::DataFrame::allocated_storage_bytes_in_budget(
-                point.raw.iter().map(|(_, col)| col), None, publication,
-            )?.saturating_add(point.observation_allocated_bytes()),
-            None => 0,
-        };
+        let raw_resident = kept.as_ref().map_or(0, Checkpoint::staged_raw_bytes);
         publication.charge_persistent(tail.len(), raw_resident, "staged replay checkpoints")?;
         inner.publish_computed_in(name, CachePublication::Rows {
             from, tail: &tail, continues: true,

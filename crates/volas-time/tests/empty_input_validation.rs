@@ -1,6 +1,11 @@
 //! Table tests verifying that schema/dtype/spec validation runs before any
 //! empty-input short-circuit across every public `volas-time` entry point.
 
+#[path = "support/forming_bar.rs"]
+mod forming_bar;
+
+use forming_bar::{capture_batch, capture_checked, restore_raw_period};
+
 use volas_core::{
     datetime, Column, DataFrame, Index, IndexKind, MemoryBudget, ReductionOptions, Tz, VolasError,
 };
@@ -363,50 +368,6 @@ fn restoration_rejects_invalid_empty_raw_schemas() {
 
 }
 
-fn restore_raw_period(
-    timeframe: TimeFrame,
-    spec: AggSpec,
-    data: &DataFrame,
-    budget: &mut MemoryBudget,
-) -> volas_core::Result<FormingBar> {
-    let key = match data.index().kind() {
-        IndexKind::Datetime(labels, tz) if !labels.is_empty() => timeframe.period_start(labels[0], tz)?,
-        _ => 0,
-    };
-    FormingBar::from_restored(timeframe, spec, data.try_clone()?, key, None, budget)
-}
-
-fn capture_checked(
-    bar: &mut FormingBar,
-    fine: &DataFrame,
-    tz: &Tz,
-    index_name: Option<&str>,
-    budget: &mut MemoryBudget,
-    mut check: impl FnMut(&str, i64) -> volas_core::Result<()>,
-) -> volas_core::Result<(DataFrame, bool)> {
-    let mut result = None;
-    bar.fold_batch_into(
-        &mut result, fine, tz, index_name, budget,
-        |_, name, value| check(name, value),
-        |result, rows, replaces, _| {
-            *result = Some((rows.try_clone()?, replaces));
-            Ok(())
-        },
-        |error| error,
-    )?;
-    Ok(result.expect("a nonempty fine batch publishes rows"))
-}
-
-fn capture_batch(
-    bar: &mut FormingBar,
-    fine: &DataFrame,
-    tz: &Tz,
-    index_name: Option<&str>,
-    budget: &mut MemoryBudget,
-) -> volas_core::Result<(DataFrame, bool)> {
-    capture_checked(bar, fine, tz, index_name, budget, |_, _| Ok(()))
-}
-
 #[test]
 fn rust_aggregation_entries_reject_explicit_unknown_columns() {
     let frame = |labels: &[i64]| {
@@ -527,4 +488,45 @@ fn empty_bound_append_validates_without_padding_a_missing_column() {
     assert_eq!(held.height(), 2);
     assert_eq!(held.column("label").unwrap().dtype(), volas_core::DType::Utf8);
     assert_eq!(held.column("label").unwrap().null_count(), 2);
+}
+
+#[test]
+fn resent_rows_clear_omitted_columns_and_reject_additional_columns() {
+    let raw = DataFrame::new(
+        vec!["close".into(), "volume".into()],
+        vec![Column::f64(vec![1., 2.]), Column::f64(vec![5., 7.])],
+        Some(dt_index(&[0, 1], Tz::Utc)),
+    ).unwrap();
+    let resend = DataFrame::new(
+        vec!["close".into()], vec![Column::f64(vec![4.])], Some(dt_index(&[1], Tz::Utc)),
+    ).unwrap();
+    for bulk in [false, true] {
+        let mut budget = MemoryBudget::host_default();
+        let mut forming = FormingBar::from_bars(raw.clone(), TF, AggSpec::ohlcv(), &mut budget).unwrap();
+        let row = if bulk {
+            let mut incoming = resend.clone();
+            incoming.append(&f64_frame("close", &[2], Tz::Utc)).unwrap();
+            let (row, replaces) = capture_batch(&mut forming, &incoming, &Tz::Utc, None, &mut budget).unwrap();
+            assert!(replaces);
+            row
+        } else {
+            let volas_time::FoldOutcome::Updated { row, replaced_last_fine: true } =
+                forming.fold_bar(&resend, 0, &mut budget).unwrap()
+            else { panic!("expected a same-period resend"); };
+            row
+        };
+        let held = forming.bars().unwrap();
+        assert_eq!(held.height(), if bulk { 3 } else { 2 });
+        assert_eq!(held.index().label_at(1), volas_core::Label::I64(1));
+        assert_eq!(held.column("close").unwrap().get_f64(1), 4.);
+        assert!(!held.column("volume").unwrap().is_valid(1));
+        assert_eq!(row.column("volume").unwrap().as_f64().unwrap(), [5.]);
+        let before = held.clone();
+        let committed = budget.committed();
+        let extra = f64_frame("extra", &[2], Tz::Utc);
+        assert!(matches!(forming.fold_bar(&extra, 0, &mut budget), Err(VolasError::Value(message))
+            if message.contains("not in the target frame")));
+        assert!(forming.bars().unwrap().equals(&before));
+        assert_eq!(budget.committed(), committed);
+    }
 }

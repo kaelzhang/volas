@@ -46,6 +46,8 @@ def test_bufferless_operations_reserve_or_use_the_range(height, operation, expec
     # Larger direct reservations are outside the address space, or are denied by
     # the tighter Linux limit. The virtual timer counts CPU time, including Rust.
     expected_name = expected.__name__ if isinstance(expected, type) else None
+    if height == MAX_ROWS and operation == "df.__setitem__('x', 'one')":
+        expected_name = "OutOfBoundsError"
     script = textwrap.dedent(f'''
         import os
         import signal
@@ -77,6 +79,8 @@ def test_bufferless_operations_reserve_or_use_the_range(height, operation, expec
             assert type(error).__name__ == expected, repr(error)
             if isinstance(error, MemoryError):
                 assert 'cannot ' in str(error) and 'reserve' in str(error), str(error)
+            if type(error).__name__ == 'OutOfBoundsError':
+                assert str(error) == 'cannot reserve string bytes: capacity overflow'
             assert df.shape == (n, 0)
         else:
             if timer is not None:

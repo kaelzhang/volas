@@ -1,11 +1,3 @@
-#[path = "../exec_resume/mavp_tests.rs"]
-mod mavp_activity;
-#[path = "../exec_resume/mavp_live_replay_tests.rs"]
-mod mavp_selection;
-#[cfg(volas_test_work)]
-#[path = "../exec_resume/mavp_work_tests.rs"]
-mod mavp_tail_work;
-
 use super::*;
 use volas_core::materialization::MemoryReservation;
 
@@ -32,7 +24,7 @@ fn wide_acceleration_bands_refresh_from_short_rings() {
         PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
         data.append_rows(&bars(1), &mut MemoryBudget::host_default())
             .unwrap();
-        let mut tight = MemoryBudget::with_cap(Some((data.retained_bytes() + 16_384) as u64));
+        let mut tight = MemoryBudget::with_cap(Some((data.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap() + 16_384) as u64));
         assert!(advance_cached_in_budget(&mut data, CACHE, &node, (10, 0), None, &mut tight)
             .unwrap().is_some(), "{text}");
 
@@ -78,7 +70,7 @@ fn adaptive_cache_steps_in_its_ring_without_owned_restore_capacity() {
     // Leave room for the candidate and borrowed scratch, below the owned restore peak.
     let bytes = state.allocated_bytes() + codec.state_words_for_prefix(usize::MAX).unwrap() as u128 * 8
         + codec.peak_state_bytes().unwrap() - period as u128 * 8;
-    let mut tight = MemoryBudget::with_cap(Some((data.retained_bytes() + bytes) as u64));
+    let mut tight = MemoryBudget::with_cap(Some((data.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap() + bytes) as u64));
     assert!(advance_cached_in_budget(&mut data, CACHE, &node, (row, 0), None, &mut tight)
         .unwrap().is_some());
     let (values, after, before) = crate::exec_resume::execute_with_states(data.frame(), &node, options).unwrap();
@@ -813,7 +805,9 @@ fn concurrent_wide_word_scratch_does_not_starve_other_thread_advance() {
         values: Column::f64(vec![1.0; wide.height()]),
         directive: wide_node,
         reach: crate::live::Reach { lookback: 0, resume: 0, continuation: 0, history: crate::live::History::Recursive },
-        states: [Some(big_state.try_into().unwrap()), None],
+        states: crate::live::StateBuffer::word_pair_in_budget(
+            [Some(big_state), None], 0, &mut MemoryBudget::host_default(),
+        ).unwrap(),
         anchors: Vec::new(),
         options,
         binding_key,
@@ -910,5 +904,5 @@ fn a_chain_reuses_its_funded_endpoints_when_refreshing_a_tail() {
     let out = live.frame().column(CACHE).unwrap();
     assert_eq!(out.null_count(), 4);
     assert_eq!(&out.as_f64().unwrap()[end as usize..], &[2_408.0, 2_409.0, 2_410.0]);
-    assert_eq!(budget.committed(), live.retained_bytes());
+    assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
 }

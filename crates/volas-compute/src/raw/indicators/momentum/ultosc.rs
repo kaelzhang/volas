@@ -84,7 +84,7 @@ fn ultosc_terms(high: &[f64], low: &[f64], close: &[f64], terms: &mut Vec<[f64; 
 /// per-row term rule, [`missing::term`]): `f64::min` would step over a missing prior
 /// close.
 #[inline]
-fn ultosc_term_at([h, l, c, prev]: [f64; 4]) -> [f64; 2] {
+pub(crate) fn ultosc_term_at([h, l, c, prev]: [f64; 4]) -> [f64; 2] {
     let values = ultosc_values([h, l, c, prev]);
     // Any missing input makes this witness non-finite. Finite-input overflow
     // can do so too: only the cold path checks admission, preserving IEEE terms.

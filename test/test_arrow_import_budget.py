@@ -78,6 +78,35 @@ assert table.num_rows == 2**40 and len(ipc) < 64 * 1024
 """
 
 
+# The 64-bit C descriptor layout is pinned against the independent Rust
+# constituent-layout oracle in arrow_stream_working_set.rs.
+_STREAM_ENTRY_BYTES = 176
+_VECTOR_HEADER_BYTES = 3 * np.dtype(np.intp).itemsize
+
+
+def _stream_directory_bytes(width, batches=1):
+    slots = 1 << (batches - 1).bit_length()
+    return slots * _VECTOR_HEADER_BYTES + batches * width * _STREAM_ENTRY_BYTES
+
+
+def test_a_single_borrowed_stream_column_prices_its_directory():
+    source = pa.table({"one": [1.0]})
+    peak = _stream_directory_bytes(1)
+    with pytest.raises(ValueError, match=f"would materialize {peak} bytes, over max_bytes=0"):
+        volas.DataFrame.from_arrow(source, max_bytes=0)
+    assert volas.DataFrame.from_arrow(source, max_bytes=peak)["one"].to_list() == [1.0]
+
+
+def _check_early_null_stream_refusal(output):
+    for pulls in range(1, 514):
+        rows = min(pulls * (2**31 - 1), 2**40)
+        peak = 8 * rows + 8 * ((rows + 63) // 64) + _stream_directory_bytes(1, pulls)
+        if peak > _host_memory():
+            assert "refused:" in output and _over_host(peak) in output, output
+            return
+    pytest.fail("expected the complete stream to exceed physical memory")
+
+
 def _over_host(size):
     return f"would materialize {size} bytes, over the host's physical memory of {_host_memory()} bytes"
 
@@ -87,13 +116,13 @@ def _over_host(size):
 def test_an_ipc_null_table_of_2_40_rows_is_refused(copy, source):
     data = "table" if source == "table" else "pa.ipc.open_stream(ipc)"
     out = _guarded(_PRELUDE + _IPC_NULLS + f"refused(lambda: volas.DataFrame.from_arrow({data}, copy={copy}))")
-    assert "refused:" in out and _over_host(_NULL_BYTES) in out, out
+    _check_early_null_stream_refusal(out)
 
 
 @pytest.mark.parametrize("copy", [False, True])
 def test_a_raised_max_bytes_never_lifts_the_host_budget(copy):
     out = _guarded(_PRELUDE + _IPC_NULLS + f"refused(lambda: volas.DataFrame.from_arrow(table, copy={copy}, max_bytes=2**64 - 1))")
-    assert "refused:" in out and _over_host(_NULL_BYTES) in out, out
+    _check_early_null_stream_refusal(out)
 
 
 @pytest.mark.parametrize("copy", [False, True])
@@ -124,6 +153,8 @@ def test_a_small_dictionary_expanding_past_the_host_is_refused(copy, call, missi
     mask = 'np.arange(2**20) == 0' if missing else 'None'
     out = _guarded(_PRELUDE + f"\nmask = {mask}\n" + _DICTIONARY + f"refused(lambda: {call.format(copy=copy)})")
     expected = _EXPANDED - (1 << 20) + (1 << 17) if missing else _EXPANDED
+    if call.startswith("volas.DataFrame"):
+        expected += _stream_directory_bytes(1)
     assert "refused:" in out and _over_host(expected) in out, out
 
 
@@ -144,24 +175,24 @@ def test_an_ordinary_table_under_the_budget_imports(copy):
     assert df["i"].to_list() == [1, volas.NA, 3] and len(df["n"].dropna()) == 0
 
 
-def test_max_bytes_counts_every_materialized_byte():
+def test_max_bytes_counts_stream_directories_values_and_masks():
     floats = pa.table({"x": pa.array(np.arange(1000, dtype=np.float64))})
-    # an owned snapshot holds 8 bytes per float; borrowing materializes nothing
-    with pytest.raises(ValueError, match="would materialize 8000 bytes, over max_bytes=7999"):
-        volas.DataFrame.from_arrow(floats, copy=True, max_bytes=7999)
-    assert len(volas.DataFrame.from_arrow(floats, copy=True, max_bytes=8000)) == 1000
-    assert len(volas.DataFrame.from_arrow(floats, max_bytes=0)) == 1000
-    # all columns count together: a borrowed int column with nulls still builds its
-    # mask (one bit per cell, in 8-byte words)
+    directory = _stream_directory_bytes(1)
+    wide_directory = _stream_directory_bytes(2)
     two = floats.append_column("i", pa.array([None] + list(range(999))))
-    with pytest.raises(ValueError, match="would materialize 128 bytes, over max_bytes=127"):
-        volas.DataFrame.from_arrow(two, max_bytes=127)
-    with pytest.raises(ValueError, match="would materialize 16128 bytes, over max_bytes=16127"):
-        volas.DataFrame.from_arrow(two, copy=True, max_bytes=16127)
-    # many batches share no buffer to borrow: each column is materialized
     batches = pa.Table.from_batches(floats.to_batches(max_chunksize=500))
-    with pytest.raises(ValueError, match="would materialize 8000 bytes, over max_bytes=7999"):
-        volas.DataFrame.from_arrow(batches, max_bytes=7999)
+    for table, copy, peak in [
+        (floats, True, directory + 8000),
+        (floats, False, directory),
+        (two, False, wide_directory + 128),
+        (two, True, wide_directory + 16128),
+        (batches, False, _stream_directory_bytes(1, 2) + 8000),
+    ]:
+        with pytest.raises(ValueError, match=f"would materialize {peak} bytes, over max_bytes={peak - 1}"):
+            volas.DataFrame.from_arrow(table, copy=copy, max_bytes=peak - 1)
+        frame = volas.DataFrame.from_arrow(table, copy=copy, max_bytes=peak)
+        assert len(frame) == 1000
+        assert (frame.iat[0, 0], frame.iat[-1, 0]) == (0., 999.)
 
 
 def test_series_max_bytes_counts_offsets_text_and_mask():
@@ -200,9 +231,10 @@ _IMPORTS = {
 @pytest.mark.parametrize("count", [15, np.int64(15), np.uint8(15), np.array(15), _Bytes(15)],
                          ids=["int", "int64", "uint8", "0-d", "__index__"])
 def test_max_bytes_is_read_by_the_integer_protocol(entry, count):
-    with pytest.raises(ValueError, match="would materialize 16 bytes, over max_bytes=15"):
+    peak = 16 + (_stream_directory_bytes(1) if entry == "frame" else 0)
+    with pytest.raises(ValueError, match=f"would materialize {peak} bytes, over max_bytes=15"):
         _IMPORTS[entry](count)
-    assert len(_IMPORTS[entry](16)) == 2
+    assert len(_IMPORTS[entry](peak)) == 2
 
 
 @pytest.mark.parametrize("entry", sorted(_IMPORTS))
@@ -225,3 +257,28 @@ def test_max_bytes_is_a_byte_count(entry):
     # past what a byte count can name is past the host's memory: it lowers nothing
     for huge in (2**64 - 1, 2**64, 2**100, np.uint64(2**64 - 1)):
         assert len(_IMPORTS[entry](huge)) == 2
+
+
+
+def test_arrow_null_dictionary_promotions_and_temporal_values():
+    from decimal import Decimal
+
+    table = pa.table({
+        "null": pa.nulls(3),
+        "dict": pa.DictionaryArray.from_arrays(pa.array([1, None, 0], pa.int8()), pa.array([7, 12], pa.uint16())),
+        "unsigned": pa.array([0, 255, 11], pa.uint8()),
+        "decimal": pa.array([Decimal("1.25"), None, Decimal("-2.50")], pa.decimal128(8, 2)),
+        "time": pa.array([1, None, -2], pa.timestamp("ms")),
+    })
+    for copy in (False, True):
+        frame = volas.DataFrame.from_arrow(table, copy=copy)
+        assert frame.dtypes == {
+            "null": "float64", "dict": "int64", "unsigned": "int64",
+            "decimal": "float64", "time": "datetime64[ns]",
+        }
+        assert frame["null"].to_list() == [volas.NA] * 3
+        assert frame["dict"].to_list() == [12, volas.NA, 7]
+        assert frame["unsigned"].to_list() == [0, 255, 11]
+        assert frame["decimal"].to_list() == [1.25, volas.NA, -2.5]
+        times = frame["time"].to_numpy().view("int64")
+        np.testing.assert_array_equal(times, [1_000_000, -(1 << 63), -2_000_000])

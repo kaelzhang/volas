@@ -3,7 +3,7 @@
 //! A recursive indicator's whole history compresses into a small fixed-size state (a
 //! `Vec<f64>`); a finite-window one carrying a running accumulator keeps its running
 //! sums; a formula of its own row keeps nothing. `initial_state` captures that state
-//! after a full compute; `execute_resume` continues over the requested new rows.
+//! after a full compute and replay advances it through new rows.
 //! Which of them a command line has is its spec's fact ([`Resume`]); a line without one
 //! without a continuation returns `None`, and the caller recomputes.
 //!
@@ -46,34 +46,36 @@ mod mavp;
 pub(crate) mod window_context;
 pub(crate) mod window_history;
 pub(crate) use mavp::{required_raw_from, values as mavp_values};
+#[cfg(test)]
+mod mavp_live_replay_tests;
+#[cfg(test)]
+mod mavp_tests;
+#[cfg(all(test, volas_test_work))]
+mod mavp_work_tests;
 #[cfg(all(test, volas_test_work))]
 mod projection_read_tests;
 pub(crate) mod recurrence;
 pub(crate) mod resume;
 mod row;
 pub(crate) mod state;
-mod states;
+pub(crate) mod states;
 #[cfg(test)]
 mod working_set_tests;
 mod workset;
-pub(crate) use history::propagate_memory;
+pub(crate) use history::replay_or_decline;
 pub use history::{
     checkpoint_cached, checkpoint_history_start_is_valid, checkpoint_history_start_matches, checkpoint_key, checkpoint_raw_columns,
-    replay_in_budget, replay_live_in_budget, validate_checkpoint_record,
+    replay_live_in_budget, validate_checkpoint_record,
 };
 #[cfg(test)]
 pub use initial_state::initial_state;
 pub(crate) use recurrence::typed_values;
 pub use recurrence::{resume_cache_in, uses_resume_cache, CacheResume};
-pub use resume::execute_resume;
 pub use state::validate_state_record_by;
 pub(crate) use states::execute_for_live_cache_in;
 #[cfg(test)]
 pub use states::execute_with_states;
-pub use states::{
-    execute_with_states_and_anchors_in,
-    WithCheckpoints, WithStates,
-};
+pub use states::{WithCheckpoints, WithStates};
 pub(crate) use states::{freeze_endpoints, publication_endpoints};
 
 /// True when any continuation stage in `node` uses a covered-prefix retention policy.
@@ -89,7 +91,7 @@ pub(crate) fn uses_covered_prefix(node: &Ast) -> bool {
 }
 
 /// The bound command run by a continuation, including a bare command name.
-fn as_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
+pub(crate) fn as_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
     match node {
         Node::Command(cmd) if cmd.args.slot.is_none() => Some(Cow::Borrowed(cmd)),
         Node::Name(name) if !name.is_empty() => Some(Cow::Owned(bind_bare(name).ok()?)),

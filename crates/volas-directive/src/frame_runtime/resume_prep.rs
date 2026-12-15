@@ -390,7 +390,7 @@ pub(crate) fn validate_restored_window(
         let led = (lead > 0).then(|| live.led_in(live, lead, scope)).transpose()?;
         let source = led.as_ref().unwrap_or(live);
         let workspace = scope.workspace("restored checkpoint replay");
-        let resident = led.as_ref().map_or(0, LiveFrame::materialized_lead_bytes);
+        let resident = led.as_ref().map_or(Ok(0), |lead| lead.materialized_lead_bytes(scope))?;
         let frame = Frame::live(source, &workspace)
             .with_proof(live).with_options(options).with_resident(resident);
         history::replay_raw_in(frame, node, point, source.height(), None)?

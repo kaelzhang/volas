@@ -54,7 +54,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
         Err(VolasError::Memory(_))
     ));
 
-    // Unbacked zero-column frame over working-set budget refuses direct execution and state replay_in_budget without allocating.
+    // Unbacked zero-column frame over working-set budget refuses direct execution and state replay without allocating.
     let huge = DataFrame::from_columns(vec![], vec![], over_work).unwrap();
     assert!(matches!(
         crate::execute(&huge, &ema, Default::default()),
@@ -68,23 +68,20 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
         .unwrap()
         .unwrap();
     assert!(matches!(
-        crate::exec_resume::execute_resume(
-            &huge,
-            &ema,
-            &state_cp,
-            1..over_work,
-            0,
-            Default::default(),
-            &mut MemoryBudget::host_default()
-        ),
+        {
+            let budget = &mut MemoryBudget::host_default();
+            let workspace = budget.workspace("directive resume");
+            let frame = crate::operands::Frame::new(&huge, &workspace).with_options(Default::default());
+            crate::exec_resume::resume::execute_resume_in(frame, &ema, &state_cp, 1..over_work, 0, budget)
+        },
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        replay_in_budget(&huge, &ema, &state_cp, over_work, 0, &mut volas_core::MemoryBudget::host_default()),
+        crate::owner_cases::CarriedReplay::new(&huge, &ema, &state_cp).through(over_work, 0, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
 
-    // Semantic failures in join_raw / replay_in_budget still decline cleanly as Ok(None).
+    // Semantic failures in join_raw / replay still decline cleanly as Ok(None).
     let df_f64 = LiveFrame::new(
         DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0; 5])], None).unwrap(),
     )
@@ -239,7 +236,7 @@ fn known_checkpoint_batches_allocate_only_their_proof_slots() {
             #[cfg(target_pointer_width = "64")]
             assert_eq!(
                 std::mem::size_of::<Checkpoint>(),
-                8 * std::mem::size_of::<usize>()
+                9 * std::mem::size_of::<usize>()
             );
         }
         for (at, point) in points.iter().enumerate() {

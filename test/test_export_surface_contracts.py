@@ -2,16 +2,14 @@
 
   Series.to_list / Series.to_numpy / __array__ / DataFrame.to_numpy
 
-These leave the volas type-system, so the internal "no object dtype" lock
-does NOT bind here — an object array at the boundary is legitimate (owner ruling,
-to_numpy/to_pandas exist to produce system-external objects). Oracle is
-`# pandas` for the export shape/values.
+Exports can represent values in NumPy object arrays. The shape and value checks
+use pandas as the reference.
 
   * to_list — fully contract-clear: a python list, missing -> the volas.NA
     singleton, length preserved. Asserted across the whole D×N matrix.
   * to_numpy / __array__ — typed array, values preserved, for the no-NA states;
-    the NA *representation* (object-with-NA vs float-with-NaN per source dtype)
-    is an un-ruled boundary design choice -> backlog meta-test, not guessed.
+    the missing-value representation depends on the source dtype and is checked
+    separately.
 
 Cell IDs:  TOLIST:<dtype>/N=<n> · TONUMPY:<dtype>/N=<n> · TONUMPY.frame/F=<f>
 """

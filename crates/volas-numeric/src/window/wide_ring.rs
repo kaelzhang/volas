@@ -19,7 +19,7 @@ use sparse::{SparseSum, EXPONENT_MARGIN};
 
 const COMPACT_TERMS: usize = 64;
 const WORK_TERMS: usize = COMPACT_TERMS + 1;
-const MAX_COUNT: u64 = 1 << f64::MANTISSA_DIGITS;
+use crate::state_words::MAX_EXACT_COUNT as MAX_COUNT;
 const COMPACT_BYTES: usize = WORK_TERMS * size_of::<Wide>();
 
 /// A numeric state could not be admitted or its storage could not be reserved.

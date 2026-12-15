@@ -726,12 +726,13 @@ fn admit_str_column_builder(
     data_bytes: u128,
     has_nulls: bool,
     planned: Planned,
+    budget: &volas_core::MemoryBudget,
 ) -> PyResult<StrBufferBuilder> {
     let total = str_column_bytes(len, data_bytes, has_nulls);
     if let Some(planned) = planned {
         planned.admit_text(len, total)?;
     }
-    volas_core::admit_bytes(len, total, "str values").map_err(crate::pyerr)?;
+    budget.check_transient(len, total, "str values").map_err(crate::pyerr)?;
     StrBufferBuilder::try_with_total(len, data_bytes).map_err(crate::pyerr)
 }
 
@@ -760,7 +761,7 @@ pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>, planned
             missing = true;
         }
     }
-    let mut builder = admit_str_column_builder(rows, data_bytes, missing, planned)?;
+    let mut builder = admit_str_column_builder(rows, data_bytes, missing, planned, &volas_core::MemoryBudget::host_default())?;
     for cell in list.iter() {
         builder.push(if present(&cell) { cell.cast::<PyString>()?.to_str()? } else { "" });
     }
@@ -776,8 +777,14 @@ pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>, planned
 /// UTF-8 bytes (as [`numpy_str_column`] admits them) before copying once into a
 /// fallibly reserved `StrBuffer`.
 pub(crate) fn repeated_str_column(s: &Bound<'_, PyString>, count: usize, planned: Planned) -> PyResult<Column> {
+    repeated_str_column_in(s, count, planned, &volas_core::MemoryBudget::host_default())
+}
+
+pub(crate) fn repeated_str_column_in(
+    s: &Bound<'_, PyString>, count: usize, planned: Planned, budget: &volas_core::MemoryBudget,
+) -> PyResult<Column> {
     let data_bytes = (Utf8Counter::default().count(s)? as u128).saturating_mul(count as u128);
-    let mut builder = admit_str_column_builder(count, data_bytes, false, planned)?;
+    let mut builder = admit_str_column_builder(count, data_bytes, false, planned, budget)?;
     let text = s.to_str()?;
     for _ in 0..count {
         builder.push(text);
@@ -788,18 +795,33 @@ pub(crate) fn repeated_str_column(s: &Bound<'_, PyString>, count: usize, planned
 /// [`string_items`] of the method argument `argument`, its error noted the way PyO3
 /// notes an argument it could not extract (`while processing 'columns'`).
 pub(crate) fn argument_strings(obj: &Bound<'_, PyAny>, argument: &str, storage: &'static str) -> PyResult<Vec<String>> {
-    noted(string_items(obj, storage), obj, argument)
+    argument_strings_in(obj, argument, storage, &mut volas_core::MemoryBudget::host_default())
 }
 
 /// [`sequence_with`] of the method argument `argument`, noted as [`argument_strings`]
 /// notes it; `read` keeps or skips each item (it never finds the argument no such sequence).
-pub(crate) fn argument_with<'py, T: Copy>(
+pub(crate) fn argument_with_in<'py, T: Copy>(
     obj: &Bound<'py, PyAny>,
     argument: &str,
     storage: &'static str,
+    budget: &volas_core::MemoryBudget,
     read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
 ) -> PyResult<Vec<T>> {
-    noted(sequence_with(obj, storage, read).map(Option::unwrap_or_default), obj, argument)
+    noted(sequence_with_in(obj, storage, budget, read).map(Option::unwrap_or_default), obj, argument)
+}
+
+pub(crate) fn argument_strings_in(
+    obj: &Bound<'_, PyAny>,
+    argument: &str,
+    storage: &'static str,
+    budget: &mut volas_core::MemoryBudget,
+) -> PyResult<Vec<String>> {
+    noted((|| {
+        if obj.is_instance_of::<PyString>() {
+            sequence_check(obj)?;
+        }
+        string_items_in_budget(obj, budget, 0, storage, |text| text)
+    })(), obj, argument)
 }
 
 fn noted<T>(read: PyResult<T>, obj: &Bound<'_, PyAny>, argument: &str) -> PyResult<T> {

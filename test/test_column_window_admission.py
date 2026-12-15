@@ -44,10 +44,11 @@ for name, run in operations.items():
 _FRAME_SELECTION = """
 import numpy as np
 import pyarrow as pa
+from test.test_arrow_import_budget import _stream_directory_bytes
 
 n = cap // 12
 values = np.arange(n, dtype=np.float64)
-df = volas.DataFrame.from_arrow(pa.table({"a": values, "b": values.copy()}), copy=False, max_bytes=0)
+df = volas.DataFrame.from_arrow(pa.table({"a": values, "b": values.copy()}), copy=False, max_bytes=_stream_directory_bytes(2))
 mask = np.arange(n) % 2 == 0
 cond = volas.DataFrame({"a": mask, "b": ~mask})
 reversed_cond = volas.DataFrame({"b": ~mask, "a": mask})
@@ -70,6 +71,7 @@ for name, run in (("where", df.where), ("mask", df.mask)):
 _FRAME_FILLNA = """
 import numpy as np
 import pyarrow as pa
+from test.test_arrow_import_budget import _stream_directory_bytes
 
 # One column fits easily inside `cap`, while two columns together exceed `cap`
 # when filled under a single shared DataFrame.fillna budget.
@@ -80,12 +82,12 @@ mask[0] = True
 bitmap_bytes = ((n + 63) // 64) * 8
 col_a = pa.array(values, mask=mask)
 col_b = pa.array(values.copy(), mask=mask)
-single = volas.DataFrame.from_arrow(pa.table({"a": col_a}), copy=False, max_bytes=bitmap_bytes)
+single = volas.DataFrame.from_arrow(pa.table({"a": col_a}), copy=False, max_bytes=bitmap_bytes + _stream_directory_bytes(1))
 assert single.fillna(0.0)["a"].iloc[0] == 0.0
 pair = volas.DataFrame.from_arrow(
     pa.table({"a": col_a, "b": col_b}),
     copy=False,
-    max_bytes=2 * bitmap_bytes,
+    max_bytes=2 * bitmap_bytes + _stream_directory_bytes(2),
 )
 try:
     pair.fillna(0.0)
@@ -99,9 +101,10 @@ else:
 _WINDOWS = """
 import numpy as np
 import pyarrow as pa
+from test.test_arrow_import_budget import _stream_directory_bytes
 
 n = cap // 16
-df = volas.DataFrame.from_arrow(pa.table({"x": np.arange(n, dtype=np.float64)}), copy=False, max_bytes=0)
+df = volas.DataFrame.from_arrow(pa.table({"x": np.arange(n, dtype=np.float64)}), copy=False, max_bytes=_stream_directory_bytes(1))
 operations = {}
 for name, data in (("series", df["x"]), ("frame", df)):
     operations[name + ".median"] = data.expanding().median

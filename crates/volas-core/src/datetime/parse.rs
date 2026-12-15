@@ -519,12 +519,20 @@ fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> std::result::Resul
 /// A numeric offset can have several valid prefixes. Resume at the next token
 /// with the next candidate after a mismatch, using a stack independent of the
 /// call stack for arbitrarily long formats.
-fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Option<i64>> {
+fn read_tokens(
+    input: &str,
+    mut tokens: &[Token<'_>],
+    tz: &Tz,
+    budget: &crate::MemoryBudget,
+) -> Result<Option<i64>> {
+    let mut text = input;
+    const ROLE: &str = "strptime offset candidates";
     let mut fields = Fields::default();
     let mut alternatives = Vec::new();
     let mut explored = None;
     let mut deferred_err = None;
     loop {
+        let mut allocation_error = None;
         let parsed = (|| -> Option<Result<i64>> {
             while let Some((token, tail)) = tokens.split_first() {
                 tokens = tail;
@@ -548,14 +556,40 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
                             // Earlier alternatives can converge here. The lengths
                             // identify suffixes of the original inputs, and the
                             // fields capture everything read before this offset.
-                            if (!alternatives.is_empty() || explored.is_some())
-                                && !explored.get_or_insert_with(SeededHashSet::default)
-                                    .insert((text.len(), tokens.len(), fields.clone()))
-                            {
-                                return None;
+                            if !alternatives.is_empty() || explored.is_some() {
+                                let explored = explored.get_or_insert_with(SeededHashSet::default);
+                                let key = (text.len(), tokens.len(), fields.clone());
+                                if explored.contains(&key) {
+                                    return None;
+                                }
+                                if explored.len() == explored.capacity() {
+                                    let stack_bytes = vec_bytes(&alternatives);
+                                    let target = explored.len().saturating_mul(2).max(4);
+                                    if let Err(error) = crate::materialization::grow_hashset_with_base(
+                                        budget, stack_bytes, explored, target, ROLE,
+                                    ) {
+                                        allocation_error = Some(error);
+                                        return None;
+                                    }
+                                }
+                                explored.insert(key);
                             }
                             let start = alternatives.len();
                             for (rest, offset) in std::iter::once(second).chain(candidates) {
+                                if alternatives.len() == alternatives.capacity() {
+                                    let capacity = alternatives.capacity().max(2).saturating_mul(2);
+                                    let live = vec_bytes(&alternatives) + explored.as_ref().map_or(0, hashset_bytes);
+                                    match budget.workspace(ROLE).alloc_vec(capacity, live) {
+                                        Ok(mut stack) => {
+                                            stack.append(&mut alternatives);
+                                            alternatives = stack;
+                                        }
+                                        Err(error) => {
+                                            allocation_error = Some(error);
+                                            return None;
+                                        }
+                                    }
+                                }
                                 let mut option = fields.clone();
                                 option.offset = Some(offset);
                                 alternatives.push((rest, tokens, option));
@@ -584,30 +618,89 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
             };
             Some(floor.and_then(|floor| super::exact_text_instant(floor, fields.sub_ns)))
         })();
+        if let Some(error) = allocation_error {
+            return Err(error);
+        }
         match parsed {
             Some(Ok(ns)) => return Ok(Some(ns)),
             Some(Err(err)) => deferred_err = Some(err),
             None => {},
         }
         let Some(alternative) = alternatives.pop() else {
-            return deferred_err.map_or(Ok(None), Err);
+            return deferred_err.map_or(Ok(None), |error| {
+                Err(match error {
+                    VolasError::Value(_) | VolasError::PrecisionLoss(_) => error,
+                    _ => super::text_range_error(format_args!("\"{input}\"")),
+                })
+            });
         };
         (text, tokens, fields) = alternative;
+    }
+}
+
+fn vec_bytes<T>(values: &Vec<T>) -> u128 {
+    values.capacity() as u128 * size_of::<T>() as u128
+}
+
+fn hashset_bytes<T>(set: &SeededHashSet<T>) -> u128 {
+    crate::hashset_table_bytes::<T>(set.capacity())
+}
+
+const INLINE_TOKENS: usize = 8;
+
+struct ParseTokens<'a> {
+    inline: [Token<'a>; INLINE_TOKENS],
+    len: usize,
+    heap: Option<Vec<Token<'a>>>,
+}
+
+impl<'a> ParseTokens<'a> {
+    fn compile(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Option<Self>> {
+        let mut inline = [Token::Literal(""); INLINE_TOKENS];
+        let mut len = 0;
+        if format::tokenize(fmt, &mut |token| {
+            if let Some(slot) = inline.get_mut(len) {
+                *slot = token;
+            }
+            len += 1;
+        }).is_none() {
+            return Ok(None);
+        }
+        let heap = if len > INLINE_TOKENS {
+            format::tokens_in_budget(fmt, budget, "strptime format tokens")?
+        } else {
+            None
+        };
+        Ok(Some(Self { inline, len, heap }))
+    }
+
+    fn as_slice(&self) -> &[Token<'a>] {
+        self.heap.as_deref().unwrap_or_else(|| &self.inline[..self.len])
     }
 }
 
 /// An explicit format compiled once for a scalar or a batch of text values.
 pub struct Strptime<'a> {
     fmt: &'a str,
-    tokens: Option<Vec<Token<'a>>>,
+    tokens: Result<Option<ParseTokens<'a>>>,
     zone_name: bool,
 }
 
 impl<'a> Strptime<'a> {
     /// Compile without changing validation timing for an empty or all-missing batch.
     pub fn new(fmt: &'a str) -> Self {
-        let tokens = format::tokens(fmt);
-        let zone_name = tokens.as_ref().is_some_and(|tokens| tokens.iter().any(|t| matches!(t, Token::Field(Spec { code: 'Z', .. }))));
+        Self::compiled(fmt, ParseTokens::compile(fmt, &crate::MemoryBudget::host_default()))
+    }
+
+    pub(crate) fn new_in_budget(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Self> {
+        let tokens = ParseTokens::compile(fmt, budget)?;
+        Ok(Self::compiled(fmt, Ok(tokens)))
+    }
+
+    fn compiled(fmt: &'a str, tokens: Result<Option<ParseTokens<'a>>>) -> Self {
+        let zone_name = tokens.as_ref().ok().and_then(Option::as_ref).is_some_and(|tokens| {
+            tokens.as_slice().iter().any(|t| matches!(t, Token::Field(Spec { code: 'Z', .. })))
+        });
         Self { fmt, tokens, zone_name }
     }
 
@@ -615,20 +708,21 @@ impl<'a> Strptime<'a> {
     /// mismatch and range errors; a wall clock `tz` skips or repeats is a `Value`
     /// error.
     pub fn parse(&self, s: &str, tz: &Tz) -> Result<i64> {
+        self.parse_in_budget(s, tz, &crate::MemoryBudget::host_default())
+    }
+
+    pub(crate) fn parse_in_budget(&self, s: &str, tz: &Tz, budget: &crate::MemoryBudget) -> Result<i64> {
         let fmt = self.fmt;
         let mismatch = || VolasError::Value(format!("\"{s}\" does not match format \"{fmt}\""));
-        let tokens = self.tokens.as_ref().ok_or_else(mismatch)?;
+        let tokens = self.tokens.as_ref().map_err(Clone::clone)?.as_ref().ok_or_else(mismatch)?;
         if self.zone_name {
             return Err(VolasError::Value(format!(
                 "format \"{fmt}\": %Z (a time-zone name) is not supported — use a numeric \
                  offset (%z / %:z), or parse without format= and localize"
             )));
         }
-        read_tokens(s, tokens, tz)
-            .map_err(|error| match error {
-                VolasError::Value(_) | VolasError::PrecisionLoss(_) => error,
-                _ => super::text_range_error(format_args!("\"{s}\"")),
-            })?
-            .ok_or_else(mismatch)
+        let scratch = budget.workspace("strptime format tokens")
+            .sub_budget(1, tokens.heap.as_ref().map_or(0, vec_bytes))?;
+        read_tokens(s, tokens.as_slice(), tz, &scratch)?.ok_or_else(mismatch)
     }
 }

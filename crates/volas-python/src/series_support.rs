@@ -46,14 +46,51 @@ where
     Ok((own_key, own_value))
 }
 
-pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<PySeries> {
-    let len = s.len();
-    let info = slice_indices(slice, len)?;
-    let positions = crate::frame_index::positional_slice(&info).positions()?;
-    let index = Arc::new(s.index().take(&positions).map_err(pyerr)?);
-    let data = s.data().take(&positions).map_err(pyerr)?;
+pub(crate) fn slice_series(
+    s: &Series, slice: &Bound<'_, PySlice>, budget: &mut MemoryBudget,
+) -> PyResult<PySeries> {
+    let info = slice_indices(slice, s.len())?;
+    select_series_in(s, crate::frame_index::positional_slice(&info), budget)
+}
+
+pub(crate) fn select_series_in(
+    series: &Series, rows: crate::frame_derive::RowSel, budget: &mut MemoryBudget,
+) -> PyResult<PySeries> {
+    use crate::frame_derive::RowSel;
+
+    if let RowSel::Stride(stride) = &rows {
+        let source = series_frame(series)?;
+        if let Some((start, end)) = rows.selection().contiguous_range() {
+            let frame = source.slice_rows_in_budget(start, end, volas_core::SliceMode::ReadOnly, budget)
+                .map_err(pyerr)?;
+            return series_from_frame(series, &frame);
+        }
+        let frame = source.take_data_stride_in_budget(*stride, budget).map_err(pyerr)?;
+        return series_from_frame(series, &frame);
+    }
+    let positions = rows.checked_positions(budget)?;
+    let mut scope = budget.scope();
+    crate::frame_index::fund_positions(&positions, "selected row positions", &mut scope)?;
+    gather_series_in(series, &positions, &mut scope)
+}
+
+/// Gather the data and index together using the table's row materialization owner.
+pub(crate) fn gather_series_in(s: &Series, rows: &[usize], budget: &mut MemoryBudget) -> PyResult<PySeries> {
+    let source = series_frame(s)?;
+    let gathered = source.take_in_budget(rows, budget).map_err(pyerr)?;
+    series_from_frame(s, &gathered)
+}
+
+fn series_frame(series: &Series) -> PyResult<volas_core::DataFrame> {
+    volas_core::DataFrame::new(
+        vec![String::new()], vec![series.data().clone()], Some(series.index().as_ref().clone()),
+    ).map_err(pyerr)
+}
+
+fn series_from_frame(series: &Series, frame: &volas_core::DataFrame) -> PyResult<PySeries> {
     Ok(PySeries {
-        inner: Series::new(s.name().map(str::to_owned), data, index).map_err(pyerr)?,
+        inner: Series::new(series.name().map(str::to_owned), frame.columns()[0].clone(), frame.index().clone())
+            .map_err(pyerr)?,
     })
 }
 
@@ -255,6 +292,13 @@ impl BoolMask {
         }
     }
 
+    pub(crate) fn scratch_bytes(&self) -> u128 {
+        match self {
+            Self::Plain(bits) => bits.capacity() as u128,
+            Self::Column { scratch, .. } => *scratch,
+        }
+    }
+
     pub(crate) fn write_values(&self) -> PyResult<&[bool]> {
         match self {
             Self::Plain(bits) => Ok(bits),
@@ -285,10 +329,7 @@ impl BoolMask {
             }
         }
         let bits = self.write_values()?;
-        let scratch = match self {
-            Self::Plain(bits) => bits.capacity() as u128,
-            Self::Column { scratch, .. } => *scratch,
-        };
+        let scratch = self.scratch_bytes();
         let hits = bits.iter().filter(|&&bit| bit).count();
         budget.check_transient(hits, hits as u128 * size_of::<usize>() as u128 + scratch, ROLE)
             .map_err(pyerr)?;

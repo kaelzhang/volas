@@ -1,7 +1,5 @@
 //! The `volas.Series` pyclass and its positional `.iloc` accessor.
 
-use std::sync::Arc;
-
 use pyo3::prelude::*;
 use volas_core::Series;
 
@@ -35,28 +33,22 @@ impl PySeries {
     /// A new Series whose data and index are gathered by `idx` (backs
     /// `sort_values` and any fancy-index reorder).
     pub(crate) fn reindexed(&self, idx: &[usize]) -> PyResult<PySeries> {
-        let index = Arc::new(self.inner.index().take(idx).map_err(pyerr)?);
-        Ok(PySeries {
-            inner: Series::new(
-                self.inner.name().map(str::to_owned),
-                self.inner.data().take(idx).map_err(pyerr)?,
-                index,
-            )
-            .map_err(pyerr)?,
-        })
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        scope.charge_persistent(
+            idx.len(), std::mem::size_of_val(idx) as u128, "selected row positions",
+        ).map_err(pyerr)?;
+        crate::series_support::gather_series_in(&self.inner, idx, &mut scope)
     }
 
     /// A new Series with the `[start, end)` row slice of both data and index
     /// (backs `head` / `tail`).
     pub(crate) fn sliced(&self, start: usize, end: usize) -> PyResult<PySeries> {
-        Ok(PySeries {
-            inner: Series::new(
-                self.inner.name().map(str::to_owned),
-                self.inner.data().slice(start, end).map_err(pyerr)?,
-                Arc::new(self.inner.index().try_slice(start, end).map_err(pyerr)?),
-            )
-            .map_err(pyerr)?,
-        })
+        crate::series_support::select_series_in(
+            &self.inner,
+            crate::frame_derive::RowSel::range(start, end),
+            &mut volas_core::MemoryBudget::host_default(),
+        )
     }
 
     /// Directional fill (`forward` = ffill, else bfill), dtype-aware over every

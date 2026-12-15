@@ -105,7 +105,7 @@ def _refused(code, count, size, storage, held=0):
     ("outcome(lambda: df.to_csv(columns=Lying('a')))", 24, "column labels", 1),
     ("outcome(lambda: df.fill_into(np.zeros((3, 1)), columns=Lying('a')))", 24, "column labels", 1),
     ("outcome(lambda: df[Lying('a')])", 24, "column labels", 1),
-    ("outcome(lambda: df.loc[:, Lying('a')])", 24, "column labels", 1),
+    ("outcome(lambda: df.loc[:, Lying('a')])", 8, "column positions", 0),
     ("outcome(lambda: df.drop(Lying('a'), axis=1))", 24, "labels", 1),
     ("outcome(lambda: df.iloc[Lying(0)])", 8, "row positions", 0),
     ("outcome(lambda: df.iloc[Lying(True)])", 1, "mask values", 0),

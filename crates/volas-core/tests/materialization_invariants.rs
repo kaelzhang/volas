@@ -9,7 +9,7 @@ use std::path::Path;
 mod prod_source;
 
 use volas_core::{
-    host_memory, Column, ColumnView, DType, DataFrame, Index, IndexKind, MemoryBudget,
+    host_memory, Column, ColumnView, DType, DataFrame, Index, IndexKind, MaterializationPlan, MemoryBudget,
     Validity, VolasError,
 };
 
@@ -322,7 +322,7 @@ fn exact_column_sums_allocate_no_expansion_storage() {
     let huge = 2f64.powi(1023);
     for (values, expected) in [(separated, 2f64.powi(960)), (vec![huge; 2], f64::INFINITY)] {
         let col = Column::f64(values.clone());
-        let (sum, sum_calls, sum_bytes, _) = measure_allocs(|| col.sum());
+        let (sum, sum_calls, sum_bytes, _) = measure_allocs(|| col.reduce(volas_core::Reduction::Sum, None, Default::default(), &mut MemoryBudget::host_default()));
         let (cumulative, cum_calls, cum_bytes, _) = measure_allocs(|| col.cumsum());
         let (_, output_calls, output_bytes, _) = measure_allocs(|| Column::f64(values.clone()));
         assert!(matches!(sum.unwrap(), volas_core::Scalar::F64(value) if value == expected));
@@ -546,7 +546,7 @@ fn state_workspace_and_admitted_workspace_exhaustion_report_real_caller_cap() {
     );
     assert_eq!(budget.committed(), 0);
 
-    let mut host_ws = StateWorkspace::admit_host("host state", 0, 64).unwrap();
+    let mut host_ws = StateWorkspace::admit("host state", 0, 64, &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(
         host_ws.claim(1, 128).err().unwrap(),
         memory(&format!(
@@ -749,15 +749,35 @@ fn adopting_a_cold_vec_charges_spare_slots_and_its_physical_owner() {
     assert_eq!(budget.committed(), 0);
 }
 
+fn uses_host_frame_census(source: &str) -> bool {
+    prod_source::tokenize_rust(source).iter().any(|(_, token)| {
+        matches!(token, prod_source::Token::Ident("allocated_bytes"))
+    })
+}
+
+#[test]
+fn a_frame_census_gate_detects_method_and_qualified_host_calls() {
+    for bypass in [
+        "fn gather(result: Frame) { result.allocated_bytes(); }",
+        "fn stride(output: Frame) { let size = DataFrame::allocated_bytes; size(&output); }",
+    ] {
+        assert!(uses_host_frame_census(bypass), "{bypass}");
+    }
+    assert!(!uses_host_frame_census(
+        "DataFrame::allocated_storage_bytes_in_budget(cols, Some(index), caller)?;",
+    ));
+}
+
 #[test]
 fn materialization_error_formatters_own_cap_sources_and_overflow() {
-    use prod_source::{collect_rs_files, is_test_file, prod_source};
+    use prod_source::{production_rs_files, prod_source};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&root, &mut files);
-    for path in files.into_iter().filter(|path| !is_test_file(path)) {
+    for path in production_rs_files(&root) {
         let relative = path.strip_prefix(&root).unwrap();
         let source = prod_source(&fs::read_to_string(&path).unwrap());
+        if relative == Path::new("dataframe/derive.rs") {
+            assert!(!uses_host_frame_census(&source), "{relative:?}");
+        }
         if relative != Path::new("materialization/budget.rs") {
             assert!(!source.contains("CapSource::HostPhysical("), "{relative:?}");
         }
@@ -832,4 +852,59 @@ fn promotion_retains_the_first_credit_but_does_not_pin_the_first_allocation() {
     drop(state);
     drop(holder);
     assert_eq!(target.committed(), 0);
+}
+
+#[test]
+fn dropping_shared_words_frees_the_header_and_payload_while_unwrapping_transfers_the_payload() {
+    use volas_core::materialization::state::StateShare;
+    let header = StateShare::<Vec<u64>>::cold_allocation_layout().size();
+    let payload = 7 * size_of::<u64>();
+    for unwrap in [false, true] {
+        let mut words = Vec::with_capacity(7);
+        words.extend([23u64, 29]);
+        let mut budget = MemoryBudget::host_default();
+        let share = budget.adopt_state_vec("state words", words).unwrap();
+        assert_eq!(budget.committed(), (header + payload) as u128);
+        if unwrap {
+            let (words, _, _, _) = measure_allocs(|| share.try_unwrap().unwrap());
+            assert_eq!(NET_LIVE.with(Cell::get), -(header as isize));
+            assert_eq!(words, [23, 29]);
+            assert_eq!(words.capacity(), 7);
+            measure_allocs(|| drop(words));
+            assert_eq!(NET_LIVE.with(Cell::get), -(payload as isize));
+        } else {
+            measure_allocs(|| drop(share));
+            assert_eq!(NET_LIVE.with(Cell::get), -((header + payload) as isize));
+        }
+        assert_eq!(budget.committed(), 0);
+    }
+}
+
+#[test]
+fn an_expended_grant_and_foreign_phase_report_protocol_errors() {
+    use volas_core::materialization::StateWorkspace;
+    let phase = || {
+        let mut plan = MaterializationPlan::new("continuation", 1);
+        let slot = plan.push_workspace(0, 128);
+        let mut budget = MemoryBudget::with_cap(Some(128));
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        let phase = admitted.workspace(slot).unwrap();
+        admitted.finish();
+        scope.commit();
+        phase
+    };
+    let first = phase();
+    let other = phase();
+    let mut grant = first.state_credit("continuation", 0, 128).unwrap();
+    let redeemed = StateWorkspace::admit_in(&mut grant).unwrap();
+    assert!(matches!(StateWorkspace::admit_in(&mut grant), Err(VolasError::Value(message))
+        if message == "continuation: state grant already redeemed"));
+    assert!(matches!(first.state_credit("continuation", 0, 128), Err(VolasError::Memory(_))));
+    drop(redeemed);
+    assert!(first.state_credit("continuation", 0, 128).is_ok());
+    let mut bound = StateWorkspace::within("continuation", &first).unwrap();
+    assert!(matches!(bound.set_phase(&other), Err(VolasError::Value(message))
+        if message == "continuation: phase belongs to a different state ledger"));
+    bound.set_phase(&first).unwrap();
 }

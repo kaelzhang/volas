@@ -211,7 +211,7 @@ fn words_for_prefix(codec: &IndicatorCodec, prefix: usize) -> Result<usize> {
 
 fn scalar(value: Option<f64>, dtype: DType) -> Scalar {
     match (dtype, value) {
-        (DType::Bool, Some(v)) => Scalar::Bool(v != 0.0),
+        (DType::Bool, Some(v)) => Scalar::Bool(volas_compute::resume::decode_bool_word(v)),
         (DType::Bool, None) => Scalar::NA(DType::Bool),
         (_, Some(v)) => Scalar::F64(v),
         (_, None) => Scalar::NA(DType::F64),

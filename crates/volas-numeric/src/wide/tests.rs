@@ -65,7 +65,7 @@ fn wide_parts_always_returns_normalized_significand_and_exponent() {
     assert_eq!(deep.parts(), (1.0, -max_scale - 800));
     assert_eq!(deep.at(-max_scale - 800), 1.0);
 
-    // Equivalent comoment check replacing the former exact_centered_cross helper.
+    // The centered cross-product uses the exact carried first and cross sums.
     let (mut xs, mut ys, mut sxy) = (WideSum::default(), WideSum::default(), WideSum::default());
     for (x, y) in [(1.0, 2.0), (3.0, 6.0)] {
         xs.add_f64(x);
@@ -511,7 +511,7 @@ fn bounded_comoment_resolves_exact_half_ulp_tie_from_omitted_tail() {
 }
 
 #[test]
-fn wide_and_widesum_auxiliary_operations_cover_all_paths() {
+fn wide_and_widesum_preserve_order_and_quotient_signs() {
     use crate::exact::Compensated;
     use std::cmp::Ordering;
 

@@ -193,7 +193,7 @@ impl DirectiveExecPlan {
         };
         let terminal = words(prefix);
         let before = words(prefix.saturating_sub(1));
-        let raw_points = volas_compute::resume::KernelPoints::uniform_capture_bytes(count, 0).0
+        let raw_points = volas_compute::resume::KernelPoints::uniform_capture_bytes(count, 0)
             .saturating_add(capture_bytes.saturating_sub(count as u128 * 8));
         let activity = codec.planning_scratch_bytes(rows, prefix).unwrap_or(u128::MAX);
         let terminal_pair = terminal.saturating_add(before);

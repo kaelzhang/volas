@@ -13,6 +13,7 @@ def test_frame_missing_fill_shares_columns_under_the_cap(host_cap_library):
 
         import numpy as np
         import pyarrow as pa
+        from test.test_arrow_import_budget import _stream_directory_bytes
 
         n = cap // 10
         floats = np.arange(n, dtype=np.float64)
@@ -26,7 +27,7 @@ def test_frame_missing_fill_shares_columns_under_the_cap(host_cap_library):
         batch = pa.record_batch({"f": pa.array(floats, mask=float_mask), "i": pa.array(ints, mask=mask)})
         source_reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
         bitmap_bytes = ((n + 63) // 64) * 8
-        frame = volas.DataFrame.from_arrow(source_reader, copy=False, max_bytes=2 * bitmap_bytes)
+        frame = volas.DataFrame.from_arrow(source_reader, copy=False, max_bytes=2 * bitmap_bytes + _stream_directory_bytes(2))
         source = frame.to_arrow()
 
         tracemalloc.start()

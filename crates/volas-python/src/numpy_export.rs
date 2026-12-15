@@ -25,12 +25,20 @@ pub(crate) use explicit::{
 pub(super) type Instant = Datetime<Nanoseconds>;
 
 /// Move a fresh result into NumPy, encoding missing float cells in its owned buffer.
-pub(crate) fn column_into_numpy<'py>(py: Python<'py>, col: Column) -> PyResult<Bound<'py, PyAny>> {
-    if col.has_missing() && !col.dtype().is_float() {
-        return column_to_numpy(py, &col, None);
+pub(crate) fn column_into_numpy<'py>(
+    py: Python<'py>, col: Column, budget: &volas_core::MemoryBudget,
+) -> PyResult<Bound<'py, PyAny>> {
+    let dtype = col.dtype();
+    if dtype == DType::Utf8 || col.has_missing() && !dtype.is_float() {
+        return column_to_numpy_in(py, &col, None, budget);
     }
-    let mut build = default_plan(py, &col, None)?.admit("NumPy array cells")?;
-    let out = col.into_export(NumpyExport(py, &mut build))?;
+    let cells = col.len();
+    let mut plan = ExportPlan::new(cells);
+    // Moving a sole allocation needs no second buffer. The buffer owner checks
+    // the caller's remaining budget if another view makes the move a copy.
+    plan.priced(Buffer::Values { cells, itemsize: source_dtype_size(dtype) }, 0);
+    let mut build = plan.admit_in("NumPy array cells", budget)?;
+    let out = col.into_export(NumpyExport(py, &mut build, budget))?;
     build.finish()?;
     Ok(out)
 }
@@ -40,11 +48,20 @@ pub(crate) fn column_to_numpy<'py>(
     col: &Column,
     fill: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    column_to_numpy_in(py, col, fill, &volas_core::MemoryBudget::host_default())
+}
+
+pub(crate) fn column_to_numpy_in<'py>(
+    py: Python<'py>,
+    col: &Column,
+    fill: Option<&Bound<'py, PyAny>>,
+    budget: &volas_core::MemoryBudget,
+) -> PyResult<Bound<'py, PyAny>> {
     let cols = std::slice::from_ref(col);
     let target = DefaultTarget::resolve(cols, fill, BareAdmission::Check)?;
     let mut plan = ExportPlan::new(col.len());
     target.plan(&mut plan, py, cols, col.len())?;
-    let mut build = plan.admit("NumPy array cells")?;
+    let mut build = plan.admit_in("NumPy array cells", budget)?;
     let out = target.build_column(py, &mut build, col)?;
     build.finish()?;
     Ok(out)
@@ -573,8 +590,6 @@ pub(crate) fn matrix_to_numpy<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let MatrixPlan { target, cells, buffers } = MatrixPlan::new(py, cols, height, fill, false)?;
     let mut build = buffers.admit_in("NumPy matrix cells", budget)?;
-    #[cfg(test)]
-    crate::entry_budget::record_native_matrix_start();
     let out = target.build_matrix(py, &mut build, cols, height, cells)?;
     build.finish()?;
     Ok(out)
@@ -621,8 +636,7 @@ pub(crate) fn to_masked_in<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let (data, mask) = if frame {
         let MatrixPlan { target, cells, buffers } = MatrixPlan::new(py, cols, height, None, true)?;
-        budget.check_transient(cells, buffers.peak(), "masked array cells").map_err(pyerr)?;
-        let mut build = buffers.admit("masked array cells")?;
+        let mut build = buffers.admit_in("masked array cells", budget)?;
         let data = target.build_matrix(py, &mut build, cols, height, cells)?;
         let mask = build.values_matrix(
             py,
@@ -635,8 +649,7 @@ pub(crate) fn to_masked_in<'py>(
     } else {
         let col = &cols[0];
         let plan = masked_plan(py, cols, height, false)?;
-        budget.check_transient(height, plan.peak(), "masked array cells").map_err(pyerr)?;
-        let mut build = plan.admit("masked array cells")?;
+        let mut build = plan.admit_in("masked array cells", budget)?;
         let data = build_default(py, &mut build, col, None)?;
         let mask = build.mask(py, col)?;
         build.finish()?;
@@ -760,8 +773,7 @@ pub(crate) fn array_dtype<'py>(
         .transpose()
 }
 
-/// Transfer owned storage to the admitted NumPy array.
-struct NumpyExport<'py, 'a>(Python<'py>, &'a mut Build);
+struct NumpyExport<'py, 'a>(Python<'py>, &'a mut Build, &'a volas_core::MemoryBudget);
 
 impl<'py> ColumnExport for NumpyExport<'py, '_> {
     type Output = PyResult<Bound<'py, PyAny>>;
@@ -800,7 +812,7 @@ impl<'py> NumpyExport<'py, '_> {
         self.1.values(
             self.0,
             || {
-                let mut values = v.into_vec();
+                let mut values = v.into_vec_in_budget(self.2, "NumPy array cells").map_err(pyerr)?;
                 valid.fill_missing(&mut values, nan);
                 Ok(values)
             },
@@ -813,7 +825,7 @@ impl<'py> NumpyExport<'py, '_> {
         v: ColumnBuffer<T>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let n = v.len();
-        self.1.values(self.0, || Ok(v.into_vec()), n)
+        self.1.values(self.0, || v.into_vec_in_budget(self.2, "NumPy array cells").map_err(pyerr), n)
     }
 }
 
@@ -847,12 +859,14 @@ mod tests {
         crate::entry_budget::initialize();
         Python::attach(|py| {
             let n = 30_000;
-            let cols = [Column::f64(vec![1.0; n]), Column::f64(vec![-0.0; n])];
-            let budget = volas_core::MemoryBudget::host_default();
-            let _ = matrix_to_numpy(py, &cols, n, None, &budget).unwrap();
+            let cols = vec![Column::f64(vec![1.0; n]), Column::f64(vec![-0.0; n])];
+            let source = volas_core::DataFrame::new(vec!["high".into(), "low".into()], cols, None).unwrap();
+            let frame = crate::frame::PyDataFrame::plain(source).unwrap();
+            let export = || frame.to_numpy(py, None, None).unwrap();
+            let _ = export();
             let (array, calls, bytes) = crate::entry_budget::measure_layout(
                 n * 2 * size_of::<f64>(), align_of::<f64>(),
-                || matrix_to_numpy(py, &cols, n, None, &budget).unwrap(),
+                export,
             );
             assert_eq!((calls, bytes), (1, 480_000));
             let array = array.cast::<numpy::PyArray2<f64>>().unwrap();
@@ -864,10 +878,10 @@ mod tests {
             assert_eq!(size_of_val(values), 480_000);
             assert!(values.chunks_exact(2).all(|row| row[0] == 1.0 && row[1].to_bits() == (-0.0f64).to_bits()));
 
-            let (_, allocations) = crate::entry_budget::measure_native_matrix(|| {
-                matrix_to_numpy(py, &cols, n, None, &budget).unwrap()
-            });
-            assert_eq!(allocations, (1, 480_000));
+            let (_, allocations) = crate::entry_budget::measure_native_matrix(export);
+            let metadata = crate::export_plan::one_buffer_plan_metadata();
+            assert_eq!(allocations.0, 1 + metadata.0);
+            assert_eq!(allocations.1, 480_000 + metadata.1);
         });
     }
 

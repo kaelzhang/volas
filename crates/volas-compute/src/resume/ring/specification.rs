@@ -92,7 +92,7 @@ impl WindowSpec {
             .map_err(|_| crate::admission::spill_error(workspace, "window recovery"))?;
         let retained = |i| if push && i + 1 == math.len { newest } else { get(expired + i) };
         math.write(spec, next);
-        write_payload(spec, retained, math.len, &mut next[SUMMARY..]);
+        write_payload(spec.extent, spec.slots, retained, math.len, &mut next[SUMMARY..]);
         if !push { return Ok(None); }
         Ok(spec.project_scalar_tail(math, newest, clock, cursor.history_start, retained))
     }
@@ -164,10 +164,8 @@ impl WindowSpec {
     }
 
     pub(in crate::resume) fn word_len(self, composition: Option<&FiniteComposition>) -> Result<usize> {
-        self.extent.checked_add(self.extent.div_ceil(32))
-            .and_then(|span| span.checked_mul(self.slots))
-            .and_then(|tails| tails.checked_add(self.extent))
-            .and_then(|tails| tails.checked_add(self.math_width(composition)))
+        Self::payload_words(self.extent, self.slots)?
+            .checked_add(self.math_width(composition))
             .and_then(|width| width.checked_add(self.close_words()))
             .ok_or_else(capacity_error)
     }
@@ -186,8 +184,19 @@ impl WindowSpec {
             + composition.map_or(0, |kernel| kernel.state_words() as u128 * size_of::<f64>() as u128)
     }
 
+    pub(super) fn payload_words(extent: usize, slots: usize) -> Result<usize> {
+        extent.checked_add(extent.div_ceil(32))
+            .and_then(|span| span.checked_mul(slots))
+            .and_then(|tails| tails.checked_add(extent))
+            .ok_or_else(capacity_error)
+    }
+
+    pub(super) fn payload_start(extent: usize, slot: usize) -> usize {
+        extent + slot * (extent + extent.div_ceil(32))
+    }
+
     pub(super) fn payload(self, math_width: usize, slot: usize) -> usize {
-        math_width + self.extent + slot * (self.extent + self.extent.div_ceil(32))
+        math_width + Self::payload_start(self.extent, slot)
     }
 
 }
@@ -214,16 +223,14 @@ impl ExactMath {
     }
 
 
-    pub(super) fn for_window(spec: WindowSpec, cache_reductions: bool) -> Self {
+    pub(super) fn for_window(spec: WindowSpec) -> Self {
         if spec.exact_width != 0 {
             Self::Numerators([Numerator::default(); 4])
         } else if matches!(spec.kind, WindowKind::Kama) {
             Self::Kama(Kama::default())
-        } else if spec.kind.has_dispersion_moments()
-            || cache_reductions && spec.kind.has_univariate_reduction()
-        {
+        } else if spec.kind.has_dispersion_moments() || spec.kind.has_univariate_reduction() {
             Self::Dispersion(DispersionMoments::default())
-        } else if cache_reductions && spec.kind.has_pair_reduction() {
+        } else if spec.kind.has_pair_reduction() {
             Self::Pair(PairMoments::default())
         } else {
             Self::None

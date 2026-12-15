@@ -367,7 +367,7 @@ fn imi_updown(o: f64, c: f64) -> [f64; 2] {
 
 /// Admit the original prices; a generated up/down infinity remains IEEE.
 #[inline]
-fn imi_term(o: f64, c: f64) -> [f64; 2] {
+pub(crate) fn imi_term(o: f64, c: f64) -> [f64; 2] {
     missing::terms(&[o, c], imi_updown(o, c))
 }
 

@@ -96,6 +96,12 @@ pub struct CsvTable {
     live: Live,
 }
 
+/// The column that supplies a CSV table's index labels.
+pub enum CsvIndex<'a> {
+    Name(&'a str),
+    Position(usize),
+}
+
 impl CsvTable {
     /// The column names, in file order.
     pub fn names(&self) -> &[String] {
@@ -107,9 +113,19 @@ impl CsvTable {
     /// inference. An optional index selects a column as labels. A blank header
     /// gives the index no name.
     pub fn into_frame(
-        mut self,
+        self,
         dates: &[(String, DateParse)],
         index: Option<(&str, Tz)>,
+    ) -> Result<DataFrame> {
+        self.into_frame_with_index(dates, index.map(|(name, tz)| (CsvIndex::Name(name), tz)), None)
+    }
+
+    /// Type a table with a named or positional index and an optional parser for it.
+    pub fn into_frame_with_index(
+        mut self,
+        dates: &[(String, DateParse)],
+        index: Option<(CsvIndex<'_>, Tz)>,
+        index_parse: Option<&DateParse>,
     ) -> Result<DataFrame> {
         let live = &mut self.live;
         for (name, _) in dates {
@@ -117,28 +133,37 @@ impl CsvTable {
                 return Err(VolasError::ColumnNotFound(live.copy(name, "CSV date label")?));
             }
         }
-        let index_pos = if let Some((name, _)) = index {
-            match self.headers.iter().position(|header| header == name) {
-                Some(pos) => Some(pos),
-                None => return Err(VolasError::ColumnNotFound(live.copy(name, "CSV index label")?)),
+        let index = match index {
+            Some((CsvIndex::Name(name), tz)) => {
+                let pos = match self.headers.iter().position(|header| header == name) {
+                    Some(pos) => pos,
+                    None => return Err(VolasError::ColumnNotFound(live.copy(name, "CSV index label")?)),
+                };
+                Some((pos, tz))
             }
-        } else {
-            None
+            Some((CsvIndex::Position(pos), _)) if pos >= self.headers.len() => {
+                return Err(VolasError::Index(format!("CSV index column position {pos} is out of bounds")));
+            }
+            Some((CsvIndex::Position(pos), tz)) => Some((pos, tz)),
+            None => None,
         };
+        let index_pos = index.as_ref().map(|(pos, _)| *pos);
         let mut columns = live.vec(self.headers.len(), "CSV typed columns")?;
         let builders_bytes = vec_bytes(&self.cells);
-        for (name, builder) in self.headers.iter().zip(self.cells) {
+        for (pos, (name, builder)) in self.headers.iter().zip(self.cells).enumerate() {
             live.retain(2, 2 * BUFFER_OWNER_BYTES, "CSV string buffer owners")?;
             let raw_bytes = builder.capacity_bytes() + 2 * BUFFER_OWNER_BYTES;
             let cells = builder.finish();
-            let column = match dates.iter().find(|(n, _)| n == name) {
-                Some((_, parse)) => {
+            let date = index_parse.filter(|_| index_pos == Some(pos))
+                .or_else(|| dates.iter().find(|(n, _)| n == name).map(|(_, parse)| parse));
+            let column = match date {
+                Some(parse) => {
                     let column = date_column(&cells, parse, &self.na, live)?;
                     drop(cells);
                     live.release(raw_bytes)?;
                     column
                 }
-                None if cells.is_empty() && index.as_ref().is_some_and(|(n, _)| *n == name.as_str()) => {
+                None if cells.is_empty() && index_pos == Some(pos) => {
                     drop(cells);
                     live.release(raw_bytes)?;
                     live.retain(1, BUFFER_OWNER_BYTES, "CSV empty index labels")?;
@@ -152,7 +177,7 @@ impl CsvTable {
         drop(self.na);
         live.release(builders_bytes + vocabulary_bytes)?;
 
-        let index = if let (Some(pos), Some((_, tz))) = (index_pos, index) {
+        let index = if let Some((pos, tz)) = index {
             let header = self.headers.remove(pos);
             let labels = columns.remove(pos);
             let index_budget = live

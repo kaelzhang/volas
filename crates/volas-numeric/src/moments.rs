@@ -303,6 +303,14 @@ pub fn try_read_wide_skew(
     Ok(value)
 }
 
+/// Bias-corrected excess kurtosis from a wide variance and fourth centered moment.
+#[doc(hidden)]
+pub fn read_wide_kurt(variance: Wide, higher: Wide, count: usize) -> f64 {
+    let (v, exponent) = variance.parts();
+    let m2 = if exponent & 1 == 0 { v } else { v * 2.0 };
+    crate::window::read_kurt(count as f64, m2, higher.at(exponent.div_euclid(2) * 4))
+}
+
 /// Round a subnormal or near-subnormal asymmetry only after the variance and bias correction.
 #[cold]
 #[inline(never)]

@@ -1,6 +1,10 @@
+#[path = "../../tests/support/forming_bar.rs"]
+mod fixtures;
+
+pub(super) use fixtures::{capture_batch, capture_checked};
 use super::*;
 use volas_core::IndexKind;
-use crate::cumulate_fold_invariants::{land_checkpoint, reduce_first_bar};
+use crate::cumulate_fold_invariants::{admit_fold_rows, land_checkpoint, layout_for, reduce_first_bar};
 use volas_core::{CombineOp, ReductionOptions};
 
 const MIN: i64 = 60_000_000_000;
@@ -17,30 +21,46 @@ pub(super) fn vol_bar(t: i64, v: f64) -> DataFrame {
 #[test]
 fn timed_bar_rejects_non_datetime_and_awareness_mismatch() {
     let ranged = DataFrame::new(vec!["volume".into()], vec![Column::f64(vec![1.])], None).unwrap();
-    let ranged_layout = FoldLayout::new(&ranged, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
-    let admitted = ranged_layout.admit(&ranged, &ranged).unwrap();
+    let ranged_layout = layout_for(&ranged, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
+    let mut cache = Some(ranged_layout.clone());
+    let admitted = admit_fold_rows(&mut cache, &ranged, &ranged, CombineOp::Sum, ReductionOptions::default()).unwrap();
     let proof = admitted.bar().unwrap();
     assert!(TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).is_err());
 
     let utc = vol_bar(0, 2.);
-    let layout = FoldLayout::new(&utc, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
-    let admitted = layout.admit(&utc, &utc).unwrap();
+    let layout = layout_for(&utc, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
+    let mut cache = Some(layout.clone());
+    let admitted = admit_fold_rows(&mut cache, &utc, &utc, CombineOp::Sum, ReductionOptions::default()).unwrap();
     let proof = admitted.bar().unwrap();
     assert!(TimedBar::new(&proof, TimeFrame::Min5, &Tz::Naive).is_err());
     assert!(reduce_first_bar(&proof, Index::positional(0).unwrap(), &mut MemoryBudget::host_default()).is_err());
 }
 
 #[test]
-fn running_aggregate_prefix_and_publish_bar_guards() {
+fn running_aggregate_rejects_a_foreign_grid_and_replaces_only_the_latest_tick() {
     let mut open = vol_bar(0, 1.);
     let spec = AggSpec::ohlcv();
     let mut budget = MemoryBudget::host_default();
-    let mut agg = RunningAggregate::new_in_budget(&open, &spec, TimeFrame::Min5, &Tz::Utc, &mut budget).unwrap();
-    assert!(!agg.has_previous());
+    let mut agg = RunningAggregate::new_in_budget(&open, &spec, TimeFrame::Min5, &Tz::Utc, None, &mut budget).unwrap();
+    let first_revision = vol_bar(0, 4.);
+    let mut first_layout = None;
+    let first = admit_fold_rows(&mut first_layout, &open, &first_revision, CombineOp::Sum, ReductionOptions::default()).unwrap();
+    let first = first.bar().unwrap();
+    let timed = TimedBar::new(&first, TimeFrame::Min5, &Tz::Utc).unwrap();
+    let append = first.prepare_append(&mut open).unwrap();
+    assert!(append.replaces());
+    let revised = agg.publish_bar_checked(
+        append, &timed, 0, &mut budget, CheckpointLanding::<VolasError>::Draft,
+        &mut |_, _| Ok(()),
+    ).unwrap();
+    assert_eq!(revised.columns()[0].get_f64(0), 4.);
+    let mut open = vol_bar(0, 1.);
+    let mut agg = RunningAggregate::new_in_budget(&open, &spec, TimeFrame::Min5, &Tz::Utc, None, &mut budget).unwrap();
 
-    let layout = FoldLayout::new(&open, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
+    let layout = layout_for(&open, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
     let rows = vol_bar(MIN, 2.);
-    let admitted = layout.admit(&open, &rows).unwrap();
+    let mut cache = Some(layout.clone());
+    let admitted = admit_fold_rows(&mut cache, &open, &rows, CombineOp::Sum, ReductionOptions::default()).unwrap();
     let proof = admitted.bar().unwrap();
     let wrong_grid = TimedBar::new(&proof, TimeFrame::Min1, &Tz::Utc).unwrap();
     let append = proof.prepare_append(&mut open).unwrap();
@@ -57,8 +77,19 @@ fn running_aggregate_prefix_and_publish_bar_guards() {
         append, &timed, 0, &mut budget, CheckpointLanding::<VolasError>::Draft,
         &mut |_, _| Ok(()),
     ).unwrap();
-    assert!(agg.has_previous());
     assert_eq!(agg.current().columns()[0].get_f64(0), 3.);
+    let revision = vol_bar(MIN, 8.);
+    let mut next_layout = None;
+    let next = admit_fold_rows(&mut next_layout, &open, &revision, CombineOp::Sum, ReductionOptions::default()).unwrap();
+    let next = next.bar().unwrap();
+    let timed = TimedBar::new(&next, TimeFrame::Min5, &Tz::Utc).unwrap();
+    let append = next.prepare_append(&mut open).unwrap();
+    assert!(append.replaces());
+    let revised = agg.publish_bar_checked(
+        append, &timed, MIN, &mut budget, CheckpointLanding::<VolasError>::Draft,
+        &mut |_, _| Ok(()),
+    ).unwrap();
+    assert_eq!(revised.columns()[0].get_f64(0), 9.);
 }
 
 #[test]
@@ -69,10 +100,11 @@ fn prepare_checkpoint_rejects_mismatched_previous_or_ops() {
     let before = target.clone();
     let op = CombineOp::Replace;
     let ops = [(0, 0, op)];
-    let layout = FoldLayout::new(&before, |_| op, ReductionOptions::default()).unwrap();
+    let layout = layout_for(&before, |_| op, ReductionOptions::default()).unwrap();
     let mut budget = MemoryBudget::host_default();
     let mut checkpoint = layout.seed_checkpoint(&before, &[0], &mut budget).unwrap();
-    let input = layout.admit(&before, &src).unwrap();
+    let mut cache = Some(layout.clone());
+    let input = admit_fold_rows(&mut cache, &before, &src, op, ReductionOptions::default()).unwrap();
     let bar = input.bar().unwrap();
     for mut bad_target in [make("y", vec![1]), make("x", vec![1, 2])] {
         assert!(bar.prepare_checkpoint(&mut bad_target, &ops, &mut checkpoint, false).is_err());
@@ -92,8 +124,9 @@ fn from_current_respects_passed_budget_for_ops_storage() {
         Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    let layout = FoldLayout::new(&bar, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
-    let admitted = layout.admit(&bar, &bar).unwrap();
+    let layout = layout_for(&bar, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
+    let mut cache = Some(layout.clone());
+    let admitted = admit_fold_rows(&mut cache, &bar, &bar, CombineOp::Sum, ReductionOptions::default()).unwrap();
     let proof = admitted.bar().unwrap();
     let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
 
@@ -155,11 +188,12 @@ fn check_mapped_fold_checkpoint(replace: bool) {
     .unwrap();
 
     let raw = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![3, 7])], None).unwrap();
-    let layout = FoldLayout::new(&raw, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
+    let layout = layout_for(&raw, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
     let mut budget = MemoryBudget::host_default();
     let mut checkpoint = layout.seed_checkpoint(&raw, &[0, 1], &mut budget).unwrap();
     let selected = source.select(&["x".into()]).unwrap();
-    let admitted = layout.admit(&current, &selected).unwrap();
+    let mut cache = Some(layout.clone());
+    let admitted = admit_fold_rows(&mut cache, &current, &selected, CombineOp::Sum, ReductionOptions::default()).unwrap();
     let bar = admitted.bar().unwrap();
     let plan = bar
         .prepare_checkpoint(
@@ -217,13 +251,14 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
         skipna: false,
         ..Default::default()
     };
-    let layout = FoldLayout::new(&raw, |_| CombineOp::Replace, options).unwrap();
+    let layout = layout_for(&raw, |_| CombineOp::Replace, options).unwrap();
     let mut checkpoint = layout
         .seed_checkpoint(&raw, &[0, 1], &mut MemoryBudget::host_default())
         .unwrap();
 
     // Replacing a short string with another short string must never admit or copy `before`'s 64 KiB payload.
-    let admitted = layout.admit(&current, &src_short).unwrap();
+    let mut cache = Some(layout.clone());
+    let admitted = admit_fold_rows(&mut cache, &current, &src_short, CombineOp::Replace, options).unwrap();
     let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
@@ -238,7 +273,8 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
     assert_eq!(current.column("s").unwrap().str_at(0).unwrap(), "y");
 
     // Replacing with <NA> must clear `current`'s stored payload rather than copying `before`.
-    let admitted = layout.admit(&current, &src_na).unwrap();
+    let mut cache = Some(layout.clone());
+    let admitted = admit_fold_rows(&mut cache, &current, &src_na, CombineOp::Replace, options).unwrap();
     let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
@@ -273,12 +309,13 @@ fn refold_keep_new_bar_does_not_overreserve_incoming_string() {
     .unwrap();
     let ops = [(0, 0, CombineOp::Keep)];
     let layout =
-        FoldLayout::new(&current, |_| CombineOp::Keep, ReductionOptions::default()).unwrap();
+        layout_for(&current, |_| CombineOp::Keep, ReductionOptions::default()).unwrap();
     let mut checkpoint = layout
         .seed_checkpoint(&current, &[0], &mut MemoryBudget::host_default())
         .unwrap();
 
-    let admitted = layout.admit(&current, &incoming).unwrap();
+    let mut cache = Some(layout.clone());
+    let admitted = admit_fold_rows(&mut cache, &current, &incoming, CombineOp::Keep, ReductionOptions::default()).unwrap();
     let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
@@ -310,8 +347,9 @@ fn checkpoint_refold_publishes_target_without_second_admission_or_dead_payload()
     )
     .unwrap();
     let layout =
-        FoldLayout::new(&target, |_| CombineOp::Replace, ReductionOptions::default()).unwrap();
-    let admitted = layout.admit(&target, &incoming).unwrap();
+        layout_for(&target, |_| CombineOp::Replace, ReductionOptions::default()).unwrap();
+    let mut cache = Some(layout.clone());
+    let admitted = admit_fold_rows(&mut cache, &target, &incoming, CombineOp::Replace, ReductionOptions::default()).unwrap();
     let bar = admitted.bar().unwrap();
     let mut checkpoint = layout
         .seed_checkpoint(&current, &[0], &mut MemoryBudget::host_default())
@@ -341,13 +379,14 @@ fn refused_fold_range_append_preserves_source_history_and_refunds_budget() {
     let make = |values| DataFrame::new(vec!["x".into()], vec![Column::f64(values)], None).unwrap();
     let incoming = make(vec![3.0]);
     let mut unedited = make(vec![1.0; 64]);
-    let layout = FoldLayout::new(
+    let layout = layout_for(
         &unedited,
         |_| CombineOp::Replace,
         ReductionOptions::default(),
     )
     .unwrap();
-    let bars = layout.admit(&unedited, &incoming).unwrap();
+    let mut cache = Some(layout.clone());
+    let bars = admit_fold_rows(&mut cache, &unedited, &incoming, CombineOp::Replace, ReductionOptions::default()).unwrap();
     let bar = bars.bar().unwrap();
     let mut column_budget = MemoryBudget::host_default();
     bar.prepare_append(&mut unedited)
@@ -386,8 +425,9 @@ fn dropping_a_reserved_raw_append_leaves_the_directory_unpublished() {
     let mut raw = make().try_clone().unwrap();
     let incoming = make();
     let layout =
-        FoldLayout::new(&raw, |_| CombineOp::Replace, ReductionOptions::default()).unwrap();
-    let bars = layout.admit(&raw, &incoming).unwrap();
+        layout_for(&raw, |_| CombineOp::Replace, ReductionOptions::default()).unwrap();
+    let mut cache = Some(layout.clone());
+    let bars = admit_fold_rows(&mut cache, &raw, &incoming, CombineOp::Replace, ReductionOptions::default()).unwrap();
     let bar = bars.bar().unwrap();
     let mut budget = MemoryBudget::host_default();
 
@@ -435,7 +475,7 @@ fn follow_preserves_raw_dtype_for_count_and_rejects_count_overwrite() {
         Some(idx2),
     )
     .unwrap();
-    let mut fb2 = FormingBar::from_parts(tf, spec.clone(), Some(open2), None, None).unwrap();
+    let mut fb2 = FormingBar::from_restored(tf, spec.clone(), open2, 0, None, &mut MemoryBudget::host_default()).unwrap();
     let idx_disp = Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap();
     let disp2 = DataFrame::new(
         vec!["s".into(), "f".into(), "v".into()],
@@ -468,7 +508,7 @@ fn follow_preserves_raw_dtype_for_count_and_rejects_count_overwrite() {
         Some(idx1),
     )
     .unwrap();
-    let mut fb1 = FormingBar::from_parts(tf, spec, Some(open1), None, None).unwrap();
+    let mut fb1 = FormingBar::from_restored(tf, spec, open1, 0, None, &mut MemoryBudget::host_default()).unwrap();
     let disp1 = DataFrame::new(
         vec!["s".into(), "f".into(), "v".into()],
         vec![
@@ -513,7 +553,7 @@ fn fold_bar_streaming_with_resends_keeps_amortized_growth() {
 
     let tf = TimeFrame::from_label("1D").unwrap();
     let spec = AggSpec::new(Agg::Sum, []);
-    let mut fb = FormingBar::from_parts(tf, spec, None, None, None).unwrap();
+    let mut fb = FormingBar::from_admitted(tf, spec, FormingState::Unseeded);
     let mut budget = MemoryBudget::host_default();
 
     let mut last_ptr: Option<*const f64> = None;
@@ -586,7 +626,7 @@ fn fold_bar_and_follow_are_atomic_on_error() {
     .unwrap();
 
     // Case 1a: fold_bar_checked failure in check_i64 must leave empty FormingBar unchanged.
-    let mut fb = FormingBar::from_parts(tf, spec.clone(), None, None, None).unwrap();
+    let mut fb = FormingBar::from_admitted(tf, spec.clone(), FormingState::Unseeded);
     let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
     let err = fb
         .fold_bar_checked(&bar, 0, &mut budget, &mut |_, _| {
@@ -609,7 +649,7 @@ fn fold_bar_and_follow_are_atomic_on_error() {
     );
 
     // Case 1b: fold_batch_into failure in check_i64 must leave empty FormingBar unchanged.
-    let mut fb_batch = FormingBar::from_parts(tf, spec.clone(), None, None, None).unwrap();
+    let mut fb_batch = FormingBar::from_admitted(tf, spec.clone(), FormingState::Unseeded);
     let err = capture_checked(&mut fb_batch, &bar, &Tz::Utc, None, &mut budget, |_, _| {
             Err(VolasError::PrecisionLoss("too wide".into()))
         })
@@ -630,7 +670,7 @@ fn fold_bar_and_follow_are_atomic_on_error() {
         Index::new(None, IndexKind::Datetime(Vec::<i64>::new().into(), Tz::Utc)).unwrap();
     let seed =
         DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], Some(empty_idx)).unwrap();
-    let mut fb_follow = FormingBar::from_parts(tf, spec, None, Some(seed), None).unwrap();
+    let mut fb_follow = FormingBar::from_restored(tf, spec, seed, 0, None, &mut MemoryBudget::host_default()).unwrap();
     let bad_after = DataFrame::new(
         vec!["x".into()],
         vec![Column::str(vec!["bad".into()])],
@@ -658,7 +698,7 @@ fn prepared_checkpoint_commit_retains_persistent_budget_charge() {
 
     let tf = TimeFrame::from_label("1D").unwrap();
     let spec = AggSpec::new(Agg::Sum, []);
-    let mut fb = FormingBar::from_parts(tf, spec, None, None, None).unwrap();
+    let mut fb = FormingBar::from_admitted(tf, spec, FormingState::Unseeded);
     let mut budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
 
     let mk = |ts: i64, v: f64| {
@@ -701,8 +741,8 @@ fn from_bars_releases_row_positions_and_rolls_back_on_failure() {
     let fb10 = FormingBar::from_bars(make_bars(10), TimeFrame::Min1, spec.clone(), &mut b10).unwrap();
     let mut b1000 = MemoryBudget::host_default();
     let fb1000 = FormingBar::from_bars(make_bars(1000), TimeFrame::Min1, spec, &mut b1000).unwrap();
-    assert_eq!(b10.committed(), fb10.retained_bytes(), "committed() must equal retained_bytes()");
-    assert_eq!(b1000.committed(), fb1000.retained_bytes(), "transient row_positions must not remain in committed()");
+    assert_eq!(b10.committed(), fb10.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(), "committed() must equal retained_bytes()");
+    assert_eq!(b1000.committed(), fb1000.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(), "transient row_positions must not remain in committed()");
 }
 
 #[test]
@@ -734,7 +774,7 @@ fn fold_bar_rollover_and_projected_enforce_caller_budget_on_admit_and_slice() {
 
     // EmptySeed start_first_bar path must also enforce budget on admit_cached.
     let empty_seed = DataFrame::new(names.clone(), (0..width).map(|_| Column::f64(vec![])).collect(), dt(vec![])).unwrap();
-    let mut seeded = FormingBar::from_parts(TimeFrame::Min1, spec, None, Some(empty_seed), None).unwrap();
+    let mut seeded = FormingBar::from_restored(TimeFrame::Min1, spec, empty_seed, 0, None, &mut MemoryBudget::host_default()).unwrap();
     let mut tiny = MemoryBudget::with_cap(Some(512));
     let err = seeded.fold_bar(&wide_same, 0, &mut tiny).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "start_first_bar must enforce budget on admit_cached, got {err}");
@@ -754,35 +794,4 @@ fn fold_bar_rollover_and_projected_enforce_caller_budget_on_admit_and_slice() {
     let err = str_fb.projected(&multi, &mut tiny).err().expect("projected must enforce budget on slice_rows");
     assert!(matches!(err, VolasError::Memory(_)), "projected must enforce budget on slice_rows, got {err}");
     assert_eq!(tiny.committed(), 0);
-}
-
-pub(super) fn capture_checked(
-    bar: &mut FormingBar,
-    fine: &DataFrame,
-    tz: &Tz,
-    index_name: Option<&str>,
-    budget: &mut MemoryBudget,
-    mut check: impl FnMut(&str, i64) -> volas_core::Result<()>,
-) -> volas_core::Result<(DataFrame, bool)> {
-    let mut result = None;
-    bar.fold_batch_into(
-        &mut result, fine, tz, index_name, budget,
-        |_, name, value| check(name, value),
-        |result, rows, replaces, _| {
-            *result = Some((rows.try_clone()?, replaces));
-            Ok(())
-        },
-        |error| error,
-    )?;
-    Ok(result.expect("a nonempty fine batch publishes rows"))
-}
-
-pub(super) fn capture_batch(
-    bar: &mut FormingBar,
-    fine: &DataFrame,
-    tz: &Tz,
-    index_name: Option<&str>,
-    budget: &mut MemoryBudget,
-) -> volas_core::Result<(DataFrame, bool)> {
-    capture_checked(bar, fine, tz, index_name, budget, |_, _| Ok(()))
 }

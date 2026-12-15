@@ -1,5 +1,5 @@
 mod aroon_reference;
-mod candidate_coverage;
+mod candidate_selection;
 pub(crate) mod kernel_contract_matrix;
 
 pub(super) fn col_to_f64(col: volas_core::Column) -> Vec<f64> {
@@ -111,5 +111,3 @@ mod stochrsi_storage;
 mod true_range_nonfinite;
 mod wide_arithmetic_edges;
 mod window_recovery_admission;
-
-

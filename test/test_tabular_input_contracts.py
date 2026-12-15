@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from test.test_arrow_import_budget import _stream_directory_bytes
+
 import volas
 
 
@@ -175,9 +177,10 @@ def test_pandas_object_numpy_nan_is_missing_before_column_inference():
 def test_arrow_chunked_series_obeys_the_import_budget():
     pa = pytest.importorskip("pyarrow")
     chunks = pa.chunked_array([[1.0], [2.0]])
-    with pytest.raises(ValueError, match="max_bytes=15"):
-        volas.Series.from_arrow(chunks, max_bytes=15)
-    assert volas.Series.from_arrow(chunks, max_bytes=16).to_list() == [1.0, 2.0]
+    peak = 16 + _stream_directory_bytes(1, 2)
+    with pytest.raises(ValueError, match=f"would materialize {peak} bytes, over max_bytes={peak - 1}"):
+        volas.Series.from_arrow(chunks, max_bytes=peak - 1)
+    assert volas.Series.from_arrow(chunks, max_bytes=peak).to_list() == [1.0, 2.0]
 
 
 def test_a_missing_int32_label_is_rejected():

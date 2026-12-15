@@ -49,13 +49,21 @@ pub(super) enum Token<'a> {
     Field(Spec),
 }
 
-pub(super) fn tokens(fmt: &str) -> Option<Vec<Token<'_>>> {
-    let mut out = Vec::new();
-    tokenize(fmt, &mut |token| out.push(token))?;
-    Some(out)
+pub(super) fn tokens_in_budget<'a>(
+    fmt: &'a str,
+    budget: &crate::MemoryBudget,
+    role: &'static str,
+) -> Result<Option<Vec<Token<'a>>>> {
+    let mut count = 0;
+    if tokenize(fmt, &mut |_| count += 1).is_none() {
+        return Ok(None);
+    }
+    let mut tokens = budget.workspace(role).alloc_vec(count, 0)?;
+    tokenize(fmt, &mut |token| tokens.push(token)).expect("validated datetime format");
+    Ok(Some(tokens))
 }
 
-fn tokenize<'a>(fmt: &'a str, emit: &mut impl FnMut(Token<'a>)) -> Option<()> {
+pub(super) fn tokenize<'a>(fmt: &'a str, emit: &mut impl FnMut(Token<'a>)) -> Option<()> {
     let mut at = 0;
     while at < fmt.len() {
         let ch = fmt[at..].chars().next()?;
@@ -187,7 +195,6 @@ const VAR_SLOTS: usize = 23;
 /// each variable-width directive so [`Strftime::output_bytes`] is exact in O(1).
 struct OutputWidth {
     fixed_bytes: u128,
-    min_bytes: u128,
     var_mask: u32,
     counts: [usize; VAR_SLOTS],
     has_alternate: bool,
@@ -197,7 +204,6 @@ impl OutputWidth {
     fn from_tokens(tokens: &[Token<'_>]) -> Self {
         let mut width = Self {
             fixed_bytes: 0,
-            min_bytes: 0,
             var_mask: 0,
             counts: [0; VAR_SLOTS],
             has_alternate: false,
@@ -207,21 +213,18 @@ impl OutputWidth {
                 Token::Literal(s) | Token::Space(s) => {
                     let n = s.len() as u128;
                     width.fixed_bytes = width.fixed_bytes.saturating_add(n);
-                    width.min_bytes = width.min_bytes.saturating_add(n);
                 }
                 Token::Field(spec) => {
                     if spec.alternate {
                         width.has_alternate = true;
                         continue;
                     }
-                    if let Some((slot, min)) = var_slot(spec) {
+                    if let Some(slot) = var_slot(spec) {
                         width.var_mask |= 1u32 << slot;
                         width.counts[slot] = width.counts[slot].saturating_add(1);
-                        width.min_bytes = width.min_bytes.saturating_add(min as u128);
                     } else {
                         let n = fixed_field_bytes(spec) as u128;
                         width.fixed_bytes = width.fixed_bytes.saturating_add(n);
-                        width.min_bytes = width.min_bytes.saturating_add(n);
                     }
                 }
             }
@@ -230,16 +233,16 @@ impl OutputWidth {
     }
 }
 
-fn var_slot(spec: Spec) -> Option<(usize, usize)> {
+fn var_slot(spec: Spec) -> Option<usize> {
     Some(match spec.code {
-        '+' => (0, 25),
-        'A' => (1, 6),
-        'B' => (2, 3),
-        'f' if spec.dot && spec.digits == 0 => (3, 0),
-        'f' if spec.pad == Some('-') => (4, 1),
-        'z' => (5 + spec.colons, 0),
-        'Z' => (9, 0),
-        's' => (10, 1),
+        '+' => 0,
+        'A' => 1,
+        'B' => 2,
+        'f' if spec.dot && spec.digits == 0 => 3,
+        'f' if spec.pad == Some('-') => 4,
+        'z' => 5 + spec.colons,
+        'Z' => 9,
+        's' => 10,
         c if spec.pad == Some('-') => {
             let norm = match c {
                 'e' => 'd',
@@ -248,7 +251,7 @@ fn var_slot(spec: Spec) -> Option<(usize, usize)> {
                 other => other,
             };
             let pos = UNPADDED_CODES.iter().position(|&k| k == norm)?;
-            (11 + pos, 1)
+            11 + pos
         }
         _ => return None,
     })
@@ -282,17 +285,11 @@ pub struct Strftime<'a> {
 impl<'a> Strftime<'a> {
     /// Compile once. Validation stays at the first non-NaT value, as on the scalar path.
     pub fn new(fmt: &'a str) -> Self {
-        Self::compiled(fmt, tokens(fmt))
+        Self::new_in_budget(fmt, &crate::MemoryBudget::host_default()).expect("strftime format tokens")
     }
 
     pub(crate) fn new_in_budget(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Self> {
-        let mut count = 0;
-        if tokenize(fmt, &mut |_| count += 1).is_none() {
-            return Ok(Self::compiled(fmt, None));
-        }
-        let mut tokens = budget.workspace("strftime format tokens").alloc_vec(count, 0)?;
-        tokenize(fmt, &mut |token| tokens.push(token)).expect("validated strftime format");
-        Ok(Self::compiled(fmt, Some(tokens)))
+        Ok(Self::compiled(fmt, tokens_in_budget(fmt, budget, "strftime format tokens")?))
     }
 
     fn compiled(fmt: &'a str, tokens: Option<Vec<Token<'a>>>) -> Self {
@@ -304,13 +301,6 @@ impl<'a> Strftime<'a> {
 
     pub(crate) fn token_bytes(&self) -> u128 {
         self.tokens.as_ref().map_or(0, |tokens| tokens.capacity() as u128 * size_of::<Token<'_>>() as u128)
-    }
-
-    /// Sound lower bound on UTF-8 bytes emitted for each formatted non-NaT instant
-    /// when the format compiled cleanly (`None` for an invalid format).
-    #[inline]
-    pub fn min_output_bytes(&self) -> Option<u128> {
-        (self.tokens.is_some() && !self.width.has_alternate).then_some(self.width.min_bytes)
     }
 
     /// Whether every non-NaT instant in any valid zone produces the same byte length.

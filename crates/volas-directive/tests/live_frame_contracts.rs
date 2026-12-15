@@ -428,7 +428,7 @@ fn empty_positions_and_masks_continue_from_the_first_row() {
 #[test]
 fn first_column_cannot_grow_an_empty_frame_past_the_absolute_limit() {
     let mut frame = checkpoints::with_origin(DataFrame::new(Vec::new(), Vec::new(), None).unwrap(), usize::MAX);
-    let result = frame.set_data_column_in("x", Column::i64(vec![1]), 0, &mut volas_core::MemoryBudget::host_default());
+    let result = frame.assign_column_with_tf("x", Column::i64(vec![1]), None, &mut volas_core::MemoryBudget::host_default());
     assert!(matches!(result, Err(VolasError::Overflow(_))), "{result:?}");
     assert_eq!((frame.height(), frame.width(), frame.origin()), (0, 0, usize::MAX));
 }

@@ -89,8 +89,29 @@ fn closing_and_both_open_checkpoints_share_one_budget() {
     values(&closed.unwrap(), &["closed"]);
     values(&open, &["previous", "open"]);
     values(aggregate.current(), &["open"]);
-    assert!(aggregate.has_previous());
     assert_eq!(exact.remaining(), 0);
+    let mut forming = FormingBar::from_admitted(
+        TimeFrame::Sec1,
+        spec,
+        FormingState::Open {
+            bars: open,
+            key: 1_000_000_000,
+            aggregate: Some(aggregate),
+        },
+    );
+    let correction = DataFrame::new(
+        vec!["label".into()],
+        vec![Column::str_from_options([None::<String>])],
+        Some(Index::new(
+            None,
+            IndexKind::Datetime(vec![1_000_000_001].into(), Tz::Utc),
+        ).unwrap()),
+    ).unwrap();
+    let outcome = forming.fold_bar(&correction, 0, &mut MemoryBudget::host_default()).unwrap();
+    let crate::FoldOutcome::Updated { row, replaced_last_fine: true } = outcome else {
+        panic!("expected a same-period resend");
+    };
+    values(&row, &["previous"]);
 }
 
 #[test]

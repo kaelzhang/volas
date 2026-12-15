@@ -538,12 +538,15 @@ impl StrBufferBuilder {
         let offsets_len = n
             .checked_add(1)
             .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-        let refused = |e| VolasError::Memory(format!("cannot reserve {n} strings of {data_len} bytes: {e}"));
         let mut offsets = Vec::new();
-        offsets.try_reserve_exact(offsets_len).map_err(refused)?;
+        crate::materialization::reserve_row_storage(offsets_len, "string offsets", |count| {
+            offsets.try_reserve_exact(count)
+        })?;
         offsets.push(0);
         let mut data = Vec::new();
-        data.try_reserve_exact(data_len).map_err(refused)?;
+        crate::materialization::reserve_row_storage(data_len, "string bytes", |count| {
+            data.try_reserve_exact(count)
+        })?;
         Ok(StrBufferBuilder { offsets, data })
     }
     /// Reserve exactly `n` cells of `bytes` UTF-8 bytes, or fail — never abort — when
@@ -766,7 +769,7 @@ mod tests {
         let host = crate::host_memory();
         let over = usize::try_from(host / 8).unwrap();
         assert!(matches!(empty_cells(over), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-        assert!(matches!(empty_cells(usize::MAX), Err(VolasError::Memory(_))));
+        assert!(matches!(empty_cells(usize::MAX), Err(VolasError::Overflow(message)) if message.contains("capacity overflow")));
         assert!(empty_cells(0).unwrap().is_empty());
         assert_eq!(empty_cells(2).unwrap().to_vec(), vec![String::new(), String::new()]);
     }

@@ -139,7 +139,7 @@ fn slice_with_spare_and_in_place_compaction_reject_overflow_and_shared_views() {
     };
     assert!(matches!(
         try_slice(usize::MAX),
-        Err(crate::VolasError::Memory(_))
+        Err(crate::VolasError::Overflow(message)) if message == "cannot reserve buffer slice values: capacity overflow"
     ));
     let over_host = (crate::host_memory() / 8 + 2) as usize;
     assert!(matches!(

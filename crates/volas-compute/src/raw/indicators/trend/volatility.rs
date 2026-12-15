@@ -345,6 +345,11 @@ pub(crate) fn tr_wide(reads: [f64; 3]) -> volas_numeric::wide::Wide {
     Wide::difference(upper, lower)
 }
 
+/// The projected true-range word shared by batch and observation retention.
+pub(crate) fn projected_true_range(reads: [f64; 3]) -> f64 {
+    tr_wide(reads).value()
+}
+
 /// The selected true range as two original binary64 prices. Finite prices
 /// are never subtracted until the caller chooses a projection.
 pub(crate) fn tr_endpoints(reads @ [h, l, prev]: [f64; 3]) -> [f64; 2] {

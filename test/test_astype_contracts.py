@@ -13,8 +13,8 @@ Expected conversions:
   * numeric -> bool (unambiguous conversion rule) — nonzero -> True (including
     infinity), zero -> False, NA stays NA; valid float NaN raises
     InvalidCastValueError.
-  * str -> bool (owner ruling) — no parse policy: raises.
-  * datetime <-> numeric (owner-approved disposition) — the exact-ns channels
+  * str -> bool raises because the conversion has no text truth-value syntax.
+  * datetime <-> numeric — the exact-ns channels
     are kept (i64 -> datetime epoch-ns and datetime -> i64 exact ns). Float
     epochs use to_datetime. Every lossy/ambiguous pair raises (i32/f32/bool <->
     datetime, datetime -> f64/f32/i32/bool).
@@ -114,8 +114,7 @@ def test_astype_matrix(src, dst, n):
         return
 
     if kind[0] == "boolify":
-        # pandas-nullable truthiness (# pandas-nullable / owner ruling): the
-        # basis values 1/2/3 (or True/False/True) -> nonzero, NA stays NA.
+        # The numeric basis values map to their nonzero truth values. NA stays NA.
         assert out.dtype == "bool"
         for sv, ov, m in zip(s.to_list(), out.to_list(), out.isna().to_list()):
             if not m:
@@ -149,8 +148,6 @@ def test_astype_matrix(src, dst, n):
 
 
 def test_astype_oracle_resolved():
-    """Every astype cell now has an oracle (owner rulings 2026-06-12) — the
-    rejected_no_oracle backlog is EMPTY. A new deferral cannot reappear without
-    failing here."""
+    """Every source and target dtype pair has a defined expected outcome."""
     kinds = {_astype_oracle(a, b)[0] for a in A.DTYPES for b in A.DTYPES}
     assert kinds == {"identity", "ok", "boolify", "epoch", "raise", "stringify"}

@@ -13,7 +13,7 @@ use crate::resume::{
 };
 
 const SCHEMA: f64 = crate::resume::wire::SCHEMA_MAVP_COVERED;
-const RECORD: usize = HEADER + 8;
+const RECORD: usize = HEADER + 10;
 const OBSERVATION_WORDS: usize = 3;
 
 /// Raw MAVP operands in a common absolute coordinate space. Rows before
@@ -28,8 +28,6 @@ pub struct MavpSource<'a> {
 
 impl MavpSource<'_> {
     fn validate(&self) -> Result<()> {
-        self.prices.require_numeric()?;
-        self.selectors.require_numeric()?;
         if self.coverage.start > self.coverage.end
             || self.keep_from < self.coverage.start
             || self.keep_from > self.coverage.end
@@ -38,10 +36,15 @@ impl MavpSource<'_> {
         {
             return Err(invalid_state());
         }
-        Ok(())
+        crate::missing::validate_inputs_at(
+            &[self.prices, self.selectors], &(0..self.prices.len()), self.coverage.start,
+            crate::missing::KernelClock::Pointwise, NanPolicy::Propagate,
+        )
     }
 
     fn observation(&self, row: usize, policy: NanPolicy) -> Result<Option<[f64; 2]>> {
+        #[cfg(volas_test_work)]
+        crate::resume::work::count_mavp_source_read();
         if !self.coverage.contains(&row) {
             return Err(invalid_state());
         }
@@ -103,8 +106,13 @@ fn evicted_lookback(trailing: usize, visible: usize) -> usize {
     trailing.saturating_sub(visible)
 }
 
+fn positional_cutoff(end: usize, trailing: usize) -> usize {
+    end.saturating_sub(trailing)
+}
+
 struct Retention {
     end: usize,
+    visible: usize,
     discard: usize,
     append: Range<usize>,
     count: usize,
@@ -125,6 +133,7 @@ pub(in crate::resume) struct Covered {
     count: usize,
     run: usize,
     retained_to: usize,
+    visible: usize,
     prefix: Vec<Observation>,
     lanes: Vec<Lane>,
     candidates: Vec<Update>,
@@ -136,6 +145,7 @@ impl Covered {
             count: 0,
             run: 0,
             retained_to: start,
+            visible: 0,
             prefix: Vec::new(),
             lanes: Vec::new(),
             candidates: Vec::new(),
@@ -202,32 +212,36 @@ impl Covered {
         cursor: IndicatorCursor,
         policy: NanPolicy,
         history: History,
+        entering: bool,
     ) -> Result<Retention> {
         let cursor_end = cursor.next_row;
         if source.coverage.start > self.retained_to || cursor_end > source.coverage.end {
             return Err(invalid_state());
         }
         let end = source.keep_from.min(cursor_end).max(self.retained_to);
+        if matches!(history, History::Complete) {
+            return Ok(Retention {
+                end: cursor_end, visible: 0, discard: self.prefix.len(), append: end..end,
+                count: 0, release: true,
+            });
+        }
+        let mut visible = self.visible.checked_add(usize::from(entering)).ok_or_else(invalid_state)?;
         let mut append = self.retained_to..end;
+        for row in append.clone() {
+            visible = visible.checked_sub(usize::from(source.observation(row, policy)?.is_some()))
+                .ok_or_else(invalid_state)?;
+        }
+
         let mut discard = 0;
         let mut added = 0;
         match history {
-            History::Complete => {
-                return Ok(Retention { end: cursor_end, discard: self.prefix.len(), append: end..end, count: 0, release: true });
-            }
+            History::Complete => unreachable!("released covered history"),
             History::FinitePositions(trailing) => {
-                let first = cursor_end.saturating_sub(trailing);
+                let first = positional_cutoff(cursor_end, trailing);
                 discard = self.prefix.partition_point(|seen| seen.row < first);
                 append.start = append.start.max(first.min(end));
             }
-            History::FiniteObservations(_) if self.prefix.is_empty() && append.is_empty() => {}
             History::FiniteObservations(trailing) => {
-                let mut visible = 0;
-                let latest = cursor.last_observation.map_or(end, |row| row + 1);
-                for row in (end..latest).rev() {
-                    if visible == trailing { break; }
-                    visible += usize::from(source.observation(row, policy)?.is_some());
-                }
                 let needed = evicted_lookback(trailing, visible);
                 let mut first = end;
                 for row in append.clone().rev() {
@@ -247,7 +261,7 @@ impl Covered {
                 added += usize::from(source.observation(row, policy)?.is_some());
             }
         }
-        Ok(Retention { end, discard, append, count: self.prefix.len() - discard + added, release: false })
+        Ok(Retention { end, visible, discard, append, count: self.prefix.len() - discard + added, release: false })
     }
 
     fn install_retention(
@@ -271,6 +285,7 @@ impl Covered {
         }
         debug_assert_eq!(self.prefix.len(), plan.count);
         self.retained_to = plan.end;
+        self.visible = plan.visible;
     }
 
     fn successor(
@@ -321,7 +336,7 @@ impl Covered {
         let new_bytes = new_lane.as_ref().map_or(0, |(_, _, bytes)| *bytes);
         let lane_count = self.lanes.len() + usize::from(new_lane.is_some());
         let history = History::for_lanes(specs, options, lane_count);
-        let retain = self.retention(source, step.cursor, options.nan_policy, history)?;
+        let retain = self.retention(source, step.cursor, options.nan_policy, history, step.price.is_some())?;
         let mut resident = resident + new_bytes;
         let next_prefix = Self::stage_growth(
             &self.prefix, retain.count, &workspace.with_role("MAVP retained observations"), resident,
@@ -344,7 +359,7 @@ impl Covered {
                 {
                     volas_numeric::exact::work::count_work(1);
                     if step.selection != Some(lane.index) {
-                        volas_numeric::exact::work::count_unselected_mavp_work();
+                        crate::resume::work::count_unselected_mavp_work();
                     }
                 }
                 let spec = specs.at(lane.index);
@@ -410,7 +425,7 @@ impl Covered {
         let skip = alignment(specs, index);
         let mut count = 0usize;
         let first = match History::for_lanes(specs, options, self.lanes.len()) {
-            History::FinitePositions(trailing) => cursor.next_row.saturating_sub(trailing).max(cursor.history_start),
+            History::FinitePositions(trailing) => positional_cutoff(cursor.next_row, trailing).max(cursor.history_start),
             History::FiniteObservations(trailing) => {
                 let mut remaining = trailing;
                 let mut first = cursor.next_row;
@@ -471,7 +486,7 @@ impl Covered {
         words[..super::super::BINDING].copy_from_slice(binding);
         words[0] = SCHEMA;
         cursor.write(&mut words[super::super::BINDING..HEADER]);
-        for (value, slot) in [self.count, self.run, self.retained_to, self.prefix.len()]
+        for (value, slot) in [self.count, self.run, self.retained_to, self.prefix.len(), self.visible]
             .into_iter()
             .zip(words[HEADER..RECORD].chunks_exact_mut(2))
         {
@@ -505,13 +520,14 @@ impl Covered {
         run: usize,
         retained_to: usize,
         kept: usize,
+        visible: usize,
         history: History,
         mut on_obs: impl FnMut(Observation),
     ) -> Result<()> {
         let mut previous = None;
         let finite_run_start = match history {
             History::FinitePositions(trailing) => {
-                cursor.next_row.saturating_sub(run.min(trailing)).max(cursor.history_start)
+                positional_cutoff(cursor.next_row, run.min(trailing)).max(cursor.history_start)
             }
             _ => retained_to,
         };
@@ -519,7 +535,7 @@ impl Covered {
         for i in 0..kept {
             let seen = read_observation(words, i).ok_or_else(invalid_state)?;
             if !(cursor.history_start..retained_to).contains(&seen.row)
-                || matches!(history, History::FinitePositions(trailing) if seen.row < cursor.next_row.saturating_sub(trailing))
+                || matches!(history, History::FinitePositions(trailing) if seen.row < positional_cutoff(cursor.next_row, trailing))
                 || previous.is_some_and(|row| row >= seen.row)
                 || cursor.last_observation.is_none_or(|row| seen.row > row)
                 || (codec.options.nan_policy != NanPolicy::Propagate && seen.value.is_nan())
@@ -530,24 +546,18 @@ impl Covered {
             retained_run += usize::from(seen.row >= finite_run_start);
             on_obs(seen);
         }
-        let missing_history = count - kept > cursor.next_row - retained_to
-            || (cursor.last_observation.is_some_and(|row| row < retained_to)
-                && (count != kept || previous != cursor.last_observation));
         let invalid_history = match history {
-            History::Complete => kept != 0,
-            History::DormantRecursive => missing_history,
+            History::Complete => kept != 0 || visible != 0 || retained_to != cursor.next_row,
+            History::DormantRecursive => kept + visible != count
+                || (visible == 0 && previous != cursor.last_observation),
             History::FiniteObservations(trailing) => {
-                let visible_upper_bound = cursor.last_observation.map_or(0, |last| {
-                    (last + 1).saturating_sub(retained_to)
-                });
-                kept > trailing || kept < evicted_lookback(trailing.min(count), visible_upper_bound)
-                    || (trailing != 0 && cursor.last_observation.is_some_and(|row| row < retained_to)
-                        && previous != cursor.last_observation)
+                kept != evicted_lookback(trailing.min(count), visible)
+                    || (trailing != 0 && visible == 0 && previous != cursor.last_observation)
             }
             History::FinitePositions(trailing) => kept > trailing
                 || retained_run != retained_to.saturating_sub(finite_run_start)
                 || cursor.last_observation.is_some_and(|row| {
-                    (cursor.next_row.saturating_sub(trailing)..retained_to).contains(&row)
+                    (positional_cutoff(cursor.next_row, trailing)..retained_to).contains(&row)
                         && previous != Some(row)
                 }),
         };
@@ -591,12 +601,12 @@ impl Covered {
         specs: StageSpecs,
         words: Words<'_>,
     ) -> Result<(IndicatorCursor, usize)> {
-        let (cursor, count, run, retained_to, kept) = read_header(codec, words)?;
+        let (cursor, count, run, retained_to, kept, visible) = read_header(codec, words)?;
         let lane_count = Self::walk_lanes(specs, cursor, words, kept, count, |_, spec, lane| {
             spec.inspect(lane, cursor).then_some(()).ok_or_else(invalid_state)
         })?;
         let history = History::for_lanes(specs, codec.options, lane_count);
-        Self::walk_prefix(codec, words, cursor, count, run, retained_to, kept, history, |_| {})?;
+        Self::walk_prefix(codec, words, cursor, count, run, retained_to, kept, visible, history, |_| {})?;
         Ok((cursor, retained_to))
     }
 
@@ -607,11 +617,12 @@ impl Covered {
         workspace: &AdmittedWorkspace,
     ) -> Result<(IndicatorCursor, Self)> {
         Self::inspect(codec, specs, words)?;
-        let (cursor, count, run, retained_to, kept) = read_header(codec, words)?;
+        let (cursor, count, run, retained_to, kept, visible) = read_header(codec, words)?;
         let mut state = Self::new(cursor.history_start);
         state.count = count;
         state.run = run;
         state.retained_to = retained_to;
+        state.visible = visible;
         state.prefix = workspace.alloc_vec(kept, 0)?;
         for i in 0..kept {
             state.prefix.push(read_observation(words, i).ok_or_else(invalid_state)?);
@@ -675,7 +686,7 @@ fn record_words(
 fn read_header(
     codec: &IndicatorCodec,
     words: Words<'_>,
-) -> Result<(IndicatorCursor, usize, usize, usize, usize)> {
+) -> Result<(IndicatorCursor, usize, usize, usize, usize, usize)> {
     use crate::resume::BINDING;
     if words.len < RECORD
         || !Covered::is_record(words)
@@ -689,9 +700,9 @@ fn read_header(
         return Err(invalid_state());
     }
     let cursor = IndicatorCursor::read(&words.array::<7>(BINDING)).ok_or_else(invalid_state)?;
-    let [count, run, retained_to, kept] =
+    let [count, run, retained_to, kept, visible] =
         std::array::from_fn(|i| read_integer(&words.array::<2>(HEADER + 2 * i)));
-    let (Some(count), Some(run), Some(retained_to), Some(kept)) = (count, run, retained_to, kept)
+    let (Some(count), Some(run), Some(retained_to), Some(kept), Some(visible)) = (count, run, retained_to, kept, visible)
     else {
         return Err(invalid_state());
     };
@@ -706,13 +717,15 @@ fn read_header(
                 .last_observation
                 .is_some_and(|row| row + 1 == cursor.next_row)
         || !(cursor.history_start..=cursor.next_row).contains(&retained_to)
-        || kept > count
+        || visible > cursor.last_observation.map_or(0, |last| (last + 1).saturating_sub(retained_to))
+        || (visible == 0) != cursor.last_observation.is_none_or(|last| last < retained_to)
+        || kept.checked_add(visible).is_none_or(|known| known > count)
         || kept > retained_to - cursor.history_start
         || kept > (words.len - RECORD) / OBSERVATION_WORDS
     {
         return Err(invalid_state());
     }
-    Ok((cursor, count, run, retained_to, kept))
+    Ok((cursor, count, run, retained_to, kept, visible))
 }
 
 fn read_observation(words: Words<'_>, i: usize) -> Option<Observation> {

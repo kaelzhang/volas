@@ -61,6 +61,8 @@ assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // 借用切片（仅
 
 列构造器：`Column::f64`、`Column::i64`、`Column::bool`、`Column::str`。取值用 `Column::to_f64_vec`（拥有所有权，按 `float64` 精确表示检查整数与 datetime 纪元纳秒值：`±2**53` 内均精确，范围外如 `2**60` 被接受、`2**53 + 1` 返回 `VolasError::PrecisionLoss`）、`Column::as_f64`（借用，非 `f64` 返回 `None`）、`Column::is_valid`（逐单元格 NA 检查）、`Column::len`、`Column::dtype`。
 
+`IndexKind::IntRange` 是 volas 在选择行时可能产生的紧凑等步长整数索引。用 `RangeLabels::parts` 读取其参数，用 `IndexKind::Int64` 提供显式整数标签。
+
 原点追踪与缓存指令位于 `volas::directive::LiveFrame`（也在顶层重导出为 `volas::LiveFrame`），`DataFrame` 保持纯列式表格。使用 `LiveFrame::new` 创建无界实时帧，或使用 `LiveFrame::bounded(frame, window, declared, options, budget)` 创建固定滚动窗口帧；通过 `LiveFrame::install_computed` 安装缓存指令列，通过 `LiveFrame::append_rows` 或 `LiveFrame::append_folded` 追加实时行，并通过 `LiveFrame::refresh_cached` 刷新过期缓存列。只读与派生访问通过 `frame`、`into_frame`、`data_frame`、`height`、`width`、`origin`、`logical_range`、`is_warmed`、`has_computed`、`is_computed`、`has_stale_computed`、`slice_rows` 和 `try_clone` 完成。
 
 实时流式入口（`bounded`、`install_computed`、`append_rows`、`append_folded`、`refresh_cached`、`slice_rows`、`try_clone`）接收调用方的 `&mut MemoryBudget`，在每一步实时操作中统一执行内存上限；一次性构造和编辑操作则使用宿主机物理内存上限。开区间终点 `origin + height` 必须能由 `usize` 表示，带缓存指令的帧还要求 `origin + height <= 2^53`：`LiveFrame::append_rows` 与 `LiveFrame::append_folded` 若超出该上限会在发布任何行变更前返回 `VolasError::Overflow`，`LiveFrame::install_computed` 在 `origin + height` 超出 `2^53` 时同样返回 `VolasError::Overflow`。
@@ -192,7 +194,7 @@ assert_eq!(stringify(&*ast), "ma:20");
 
 directive 的形态是 `name:arg0,arg1,...@col0,col1,...`——`name` 是指标，`:` 后是它的参数，`@` 后是输入列（各有合理默认，例如 `close`）。多输出指标把每条线暴露为 `name.subcommand`（`macd.signal`、`boll.upper`、`kdj.k`）。所有 directive 的确切参数、默认值与 sub-command 见 [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md)。
 
-`volas::directive::parse` 返回经过校验、不可变更内部表示的 `volas::directive::Ast`。`execute`、`lookback` 与 `stringify` 都接受 `&Ast`。
+`volas::directive::parse` 返回经过校验、不可变更内部表示的 `volas::directive::Ast`。`execute`、`lookback` 与 `stringify` 都接受 `&Ast`。`Render` 是 `stringify` 使用的密封输入 trait。
 
 无需执行指令即可获得其回看行数。有界帧用它来确定应保留的历史余量。对输入完整的 20 周期 SMA，回看行数恰好也是 19 行预热期。默认 KDJ 的回看行数为 27，但从第一根 bar 起就可以产出值。
 
@@ -307,16 +309,47 @@ assert_eq!(String::from_utf8(buf).unwrap(), "close\n1.25\n2.50\n");
 
 把更细的 bar 聚合到更粗的 `TimeFrame`（源必须带 `DatetimeIndex`）。默认 OHLCV 规则：`open`=first、`high`=max、`low`=min、`close`=last、`volume`=sum。
 
-```rust,no_run
-use volas::{Column, DataFrame, TimeFrame};
-use volas::time::{cumulate, AggSpec};
+四根 1 分钟 OHLCV bar 聚合成两根 5 分钟 bar，标签为 1970-01-01 UTC 的周期起点 `00:00` 和 `00:05`。流式构造请使用 `Cumulator::from_frame_in_budget(fine: &DataFrame, tf: TimeFrame, spec: AggSpec, budget: &mut MemoryBudget) -> Result<Self>`。它摄入初始批次，并在调用方账本上预留驻留存储。一次性入口（`Cumulator::from_frame(&fine, tf, spec)`、`cumulate`、`aggregate_period`）使用宿主机物理内存上限。两个构造器都为消费式输出和首次实时追加预留容量。合法的空 datetime 批次会保留 schema，等待首个周期。`append` 要求非空批次。开放周期的聚合错误可延迟到读取结果或结束该周期时报告。
 
-// 实际中 `df` 带 1 分钟 DatetimeIndex;这里用一个占位 frame。
-let df = DataFrame::new(vec!["close".to_string()], vec![Column::f64(vec![1.0])], None).unwrap();
+Python 的 `DataFrame(data, time_frame=...)` 按传入值显示预聚合行。折叠新行或重发的观测行时会应用聚合选项。参见[累积说明](../../docs/zh-CN/cumulation.md)。
 
-// 重采样到 5 分钟 bar。
-let five_min = cumulate(&df, TimeFrame::Min5, &AggSpec::ohlcv()).unwrap();
-let _ = five_min;
+```rust
+use volas::{Column, DataFrame, Index, IndexKind, MemoryBudget, TimeFrame, Tz};
+use volas::time::{cumulate, AggSpec, Cumulator};
+
+let index = Index::new(
+    Some("time".into()),
+    IndexKind::Datetime(vec![0, 60_000_000_000, 300_000_000_000, 360_000_000_000].into(), Tz::Utc),
+).unwrap();
+let fine = DataFrame::new(
+    vec!["open".into(), "high".into(), "low".into(), "close".into(), "volume".into()],
+    vec![
+        Column::f64(vec![10.0, 11.0, 20.0, 21.0]),
+        Column::f64(vec![12.0, 15.0, 24.0, 23.0]),
+        Column::f64(vec![9.0, 8.0, 19.0, 18.0]),
+        Column::f64(vec![11.0, 14.0, 22.0, 21.0]),
+        Column::f64(vec![2.0, 3.0, 5.0, 7.0]),
+    ],
+    Some(index),
+).unwrap();
+
+let spec = AggSpec::ohlcv();
+let batch = cumulate(&fine, TimeFrame::Min5, &spec).unwrap();
+let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+let live = Cumulator::from_frame_in_budget(&fine, TimeFrame::Min5, spec, &mut budget).unwrap();
+let streamed = live.into_frame(&mut budget).unwrap();
+
+for bars in [batch, streamed] {
+    let IndexKind::Datetime(labels, Tz::Utc) = bars.index().kind() else {
+        panic!("expected a UTC DatetimeIndex");
+    };
+    assert_eq!(labels.as_slice(), &[0, 300_000_000_000]);
+    assert_eq!(bars.column("open").unwrap().as_f64().unwrap(), &[10.0, 20.0]);
+    assert_eq!(bars.column("high").unwrap().as_f64().unwrap(), &[15.0, 24.0]);
+    assert_eq!(bars.column("low").unwrap().as_f64().unwrap(), &[8.0, 18.0]);
+    assert_eq!(bars.column("close").unwrap().as_f64().unwrap(), &[14.0, 21.0]);
+    assert_eq!(bars.column("volume").unwrap().as_f64().unwrap(), &[5.0, 12.0]);
+}
 ```
 
 `TimeFrame` 是一个枚举（`Min1`、`Min5`、`Hour1`、`Day1` …），也可用 `TimeFrame::from_label("5m")` 从标签解析。

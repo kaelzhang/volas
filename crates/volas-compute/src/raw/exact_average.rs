@@ -85,13 +85,7 @@ impl DispersionMoments {
         }
     }
 
-    pub(crate) fn try_readout(
-        self, count: usize, budget: &volas_numeric::SpillBudget,
-    ) -> Result<(Wide, Wide), volas_numeric::SpillExhausted> {
-        let sum = expand_signed_words(&self.sum, -1074, budget)?;
-        let squared = expand_signed_words(&self.square, -2148, budget)?;
-        volas_numeric::window::UnanchoredVariance::try_read_wide_sums(&sum, &squared, count)
-    }
+
 }
 
 /// Exact removable first moments, squares, and cross-products of finite pairs.
@@ -188,6 +182,16 @@ impl Numerator {
         &self, budget: &'a volas_numeric::SpillBudget,
     ) -> Result<volas_numeric::wide::WideExpansion<'a>, volas_numeric::SpillExhausted> {
         expand_signed_words(&self.0, -1074 - REMAINDER_BITS as i64, budget)
+    }
+
+    pub(crate) fn matches_sum(&self, sum: volas_numeric::exact::Csum) -> bool {
+        if !sum.is_exact() { return true; }
+        let (high, low) = sum.words();
+        if !high.is_finite() || !low.is_finite() { return false; }
+        let mut claimed = Self::default();
+        claimed.add_product(high, 1);
+        claimed.add_product(low, 1);
+        *self == claimed
     }
 
     pub(crate) fn add_product(&mut self, value: f64, weight: usize) {

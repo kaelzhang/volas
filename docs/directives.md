@@ -171,7 +171,9 @@ states and the displaced jointly participating prices, up to the expression's
 declared replay reach. A finite average only needs its trailing prices. A
 dormant recursive period may need the whole participating prefix. If that
 prefix exceeds the bound, the head-dropping operation raises a history error.
-A frame holding the full input history can still evaluate the expression.
+A short bounded seed can evaluate normally until the first append that would
+drop required input rows. A seed that already needs a head cut can raise the same
+error during construction. A refused append preserves the prior rows and cache.
 
 Window frames, head-dropping slices, and their pickle round-trips produce the
 same float64 values bit for bit as `exec` on the full history, including finite

@@ -372,9 +372,9 @@ pub(super) fn resume(
                 values.extend(
                     stored
                         .clone()
-                        .map(|row| ring.tail.get(row).flatten().is_some_and(|v| v != 0.0)),
+                        .map(|row| ring.tail.get(row).flatten().is_some_and(volas_compute::resume::decode_bool_word)),
                 );
-                values.extend((0..col.len()).map(|row| col.is_valid(row) && col.get_f64(row) != 0.0));
+                values.extend((0..col.len()).map(|row| col.is_valid(row) && volas_compute::resume::decode_bool_word(col.get_f64(row))));
                 let frame = df.with_resident(resident + values.capacity() as u128);
                 frame.storage().check(total, total.div_ceil(64) as u128 * 8)?;
                 Column::bool_with(values, valid)?
@@ -436,7 +436,7 @@ pub(super) fn resume(
             return Err(super::window_context::missing_observation_history(&crate::stringify(node)));
         }
     }
-    let top = continued!(super::propagate_memory(crate::exec::evaluate_node(
+    let top = continued!(super::replay_or_decline(crate::exec::evaluate_node(
         frame, &plan.top
     ))?);
     drop(slots);

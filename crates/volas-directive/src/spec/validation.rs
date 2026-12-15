@@ -105,12 +105,9 @@ fn ascii_lowercase(token: &str) -> Cow<'_, str> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/support/spec_inventory.rs"]
-mod spec_inventory;
-
-#[cfg(test)]
 mod tests {
-    use super::{super::*, spec_inventory};
+    use super::super::*;
+    use crate::fixture_matrix::spec_inventory;
 
     fn spec_line(name: &str, sub: Option<&str>, spec: CommandSpec) -> (String, Option<String>, CommandSpec) {
         (name.to_owned(), sub.map(str::to_owned), spec)
@@ -123,15 +120,12 @@ mod tests {
     }
 
     #[test]
-    fn spec_matrix_discovers_a_newly_accepted_line() {
-        const EXTRA_OUTPUT: &str = "new_output";
-        let lines = spec_inventory::discover(canonical_outputs().chain([("ema", Some(EXTRA_OUTPUT))]), COMMANDS, |name, sub| {
-            match (name, sub) {
-                ("ema", Some(EXTRA_OUTPUT)) => command_spec("ema", None),
-                _ => command_spec(name, sub),
-            }.map(|spec| spec_line(name, sub, spec))
-        });
-        assert!(lines.iter().any(|(name, sub, _)| name == "ema" && sub.as_deref() == Some("new_output")));
+    fn catalogue_lists_a_registered_candle_output_with_its_operands() {
+        let lines = every_line();
+        let (_, _, spec) = lines.iter().find(|(name, sub, _)| {
+            name == "style" && sub.as_deref() == Some("doji")
+        }).expect("registered doji output");
+        assert_eq!(spec.series, &["open", "high", "low", "close"]);
     }
 
     /// The bound default arguments of a line (a required argument at its bound's

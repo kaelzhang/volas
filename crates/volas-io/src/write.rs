@@ -142,11 +142,25 @@ pub fn write_csv(
 /// `opts.columns` contains an out-of-bounds position, or [`VolasError::Io`] if creating or
 /// writing `path` fails.
 pub fn write_csv_path(frame: &DataFrame, path: &Path, opts: &WriteCsvOptions<'_>) -> Result<()> {
-    validate_write_options(frame, opts)?;
-    let file = File::create(path).map_err(|error| VolasError::io(&error, path))?;
-    let mut writer = BufWriter::new(file);
-    write_csv_rows(frame, &mut writer, opts, path)?;
-    writer.flush().map_err(|error| VolasError::io(&error, path))
+    opts.write_path_in_budget(frame, path, &MemoryBudget::host_default())
+}
+
+impl WriteCsvOptions<'_> {
+    /// Stream CSV to a path while the caller's selection and visible frame stay funded.
+    pub fn write_path_in_budget(
+        &self,
+        frame: &DataFrame,
+        path: &Path,
+        budget: &MemoryBudget,
+    ) -> Result<()> {
+        validate_write_options(frame, self)?;
+        let col_count = self.columns.map_or(frame.width(), |cols| cols.len());
+        budget.check_transient(col_count, precision_bytes(col_count), "CSV column precisions")?;
+        let file = File::create(path).map_err(|error| VolasError::io(&error, path))?;
+        let mut writer = BufWriter::new(file);
+        write_csv_rows(frame, &mut writer, self, path)?;
+        writer.flush().map_err(|error| VolasError::io(&error, path))
+    }
 }
 
 /// Serialize `frame` into a CSV `String` admitted against `budget`.
@@ -163,7 +177,7 @@ pub fn frame_to_csv_string(
     }
     let col_count = opts.columns.map_or(frame.width(), |cols| cols.len());
     let field_count = col_count + usize::from(opts.index);
-    let prec_bytes = (col_count as u128).saturating_mul(size_of::<FractionalSeconds>() as u128);
+    let prec_bytes = precision_bytes(col_count);
     let minimum = (frame.height() as u128).saturating_mul(field_count as u128);
     budget.check_transient(frame.height(), prec_bytes.saturating_add(minimum), "CSV bytes")?;
     let mut out = String::new();
@@ -190,6 +204,10 @@ pub fn frame_to_csv_string(
         scope.commit();
     }
     Ok(out)
+}
+
+fn precision_bytes(columns: usize) -> u128 {
+    columns as u128 * size_of::<FractionalSeconds>() as u128
 }
 
 fn validate_write_options(frame: &DataFrame, opts: &WriteCsvOptions<'_>) -> Result<()> {

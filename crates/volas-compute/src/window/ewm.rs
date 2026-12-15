@@ -534,10 +534,16 @@ impl EwmMetric {
         matches!(self, Self::Cov { .. } | Self::Corr)
     }
 
-    pub(super) fn first_present(self, minimum: usize, alpha: f64) -> Option<usize> {
+    fn mathematical_minimum(self, alpha: f64) -> usize {
         let unbiased = matches!(self, Self::Cov { bias: false } | Self::Var { bias: false } | Self::Std { bias: false });
-        let required = if unbiased || matches!(self, Self::Corr) { 2 } else { 1 };
-        (!unbiased || alpha != 1.0).then_some(minimum.max(required) - 1)
+        if unbiased && alpha == 1.0 { usize::MAX }
+        else if unbiased || matches!(self, Self::Corr) { 2 }
+        else { 1 }
+    }
+
+    pub(super) fn first_present(self, minimum: usize, alpha: f64) -> Option<usize> {
+        let required = self.mathematical_minimum(alpha);
+        (required != usize::MAX).then_some(minimum.max(required) - 1)
     }
 }
 
@@ -563,7 +569,9 @@ pub(super) fn evaluate(
         minimum, metric, &mut out[..finite],
     )?;
     let moment = !matches!(metric, EwmMetric::Mean | EwmMetric::Sum);
-    let first_present = metric.first_present(minimum, alpha);
+    let mathematical = metric.mathematical_minimum(alpha);
+    let options = volas_core::ReductionOptions { min_count: minimum.max(1), ..Default::default() };
+    let mut has_nan = false;
     let mut count = 0;
     let mut special = f64::NAN;
     let mut poisoned = false;
@@ -572,6 +580,7 @@ pub(super) fn evaluate(
         if class != KernelRow::Gap {
             count += 1;
         }
+        has_nan |= class == KernelRow::NaN;
         if row >= finite {
             if class == KernelRow::NaN || (moment && class != KernelRow::Gap) {
                 poisoned = true;
@@ -589,7 +598,9 @@ pub(super) fn evaluate(
             }
             *slot = if poisoned { f64::NAN } else { special };
         }
-        validity.extend([first_present.is_some_and(|first| count > first)]);
+        let result = super::classify::float_special(count, false, has_nan, options, mathematical)?;
+        if let Some(Some(value)) = result { *slot = value; }
+        validity.extend([result != Some(None)]);
     }
     Ok(())
 }

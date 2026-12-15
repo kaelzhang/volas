@@ -46,7 +46,7 @@ fn install(last: StateBuffer, before: StateBuffer) -> LiveFrame {
 }
 
 fn frozen(last: Vec<f64>, before: Vec<f64>) -> LiveFrame {
-    install(last.try_into().unwrap(), before.try_into().unwrap())
+    install(volas_directive::live::StateBuffer::try_from_in(&last, &mut volas_core::MemoryBudget::host_default()).unwrap(), volas_directive::live::StateBuffer::try_from_in(&before, &mut volas_core::MemoryBudget::host_default()).unwrap())
 }
 
 fn endpoints(frame: &LiveFrame) -> ComputedContinuation {
@@ -93,7 +93,7 @@ fn repeated_same_label_append_republishes_one_row_with_both_source_proofs() {
                     continuation: 0,
                     history: History::Recursive,
                 },
-                states: StateBuffer::word_pair([Some(vec![3.0]), Some(vec![1.0])], 0).unwrap(),
+                states: StateBuffer::word_pair_in_budget([Some(vec![3.0]), Some(vec![1.0])], 0, &mut volas_core::MemoryBudget::host_default()).unwrap(),
                 anchors: Vec::new(),
                 options,
                 binding_key: key.clone(),

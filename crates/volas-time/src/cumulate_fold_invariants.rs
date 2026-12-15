@@ -46,7 +46,7 @@ fn columns() -> Vec<Column> {
 
 #[test]
 fn column_builders_match_the_period_fold_for_every_dtype_and_aggregator() {
-    for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
+    for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum, Agg::Count] {
         for col in columns() {
             let kept = col.take(&[1, 3, 4, 5, 6, 7]).unwrap();
             let df = frame(
@@ -174,17 +174,48 @@ fn overflow_priority_is_period_then_column_and_open_errors_stay_deferred() {
 }
 
 #[test]
-fn float_fold_order_nan_payloads_and_signed_zeros_are_unchanged() {
+fn float_folds_preserve_zero_signs_nan_payloads_and_exact_cancellation() {
     let nan = f64::from_bits(0x7ff8_0000_0000_0042);
-    for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
-        for values in [vec![-0., 0., -0.], vec![1e20, 1., -1e20], vec![f64::INFINITY, f64::NEG_INFINITY, nan], vec![nan, 2., 3.]] {
-            let raw = frame(&[0, MINUTE, 2 * MINUTE], vec![Column::f32(values.iter().map(|&x| x as f32).collect()), Column::f64(values)]);
+    let infinity = f64::INFINITY;
+    let indeterminate = f64::NAN;
+    let ops = [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum];
+    for (values, prefixes) in [
+        ([-0.0, 0.0, -0.0], [
+            [-0.0; 3], [-0.0, 0.0, -0.0], [-0.0; 3], [-0.0; 3], [-0.0, 0.0, 0.0],
+        ]),
+        ([1e20, 1.0, -1e20], [
+            [1e20; 3], [1e20, 1.0, -1e20], [1e20; 3], [1e20, 1.0, -1e20], [1e20, 1e20, 1.0],
+        ]),
+        ([infinity, -infinity, nan], [
+            [infinity, infinity, nan], [infinity, -infinity, nan], [infinity, infinity, indeterminate],
+            [infinity, -infinity, indeterminate], [infinity, indeterminate, indeterminate],
+        ]),
+        ([nan, 2.0, 3.0], [[nan; 3], [nan; 3], [indeterminate; 3], [indeterminate; 3], [indeterminate; 3]]),
+    ] {
+        let raw = frame(&[0, MINUTE, 2 * MINUTE], vec![
+            Column::f32(values.map(|x| x as f32).to_vec()),
+            Column::f64(values.to_vec()),
+        ]);
+        for (agg, expected) in ops.into_iter().zip(prefixes) {
             let spec = spec(agg, 2);
             let mut budget = MemoryBudget::host_default();
             let mut live = Cumulator::new(TimeFrame::Day1, spec.clone());
-            for i in 0..3 {
+            for (i, value) in expected.into_iter().enumerate() {
                 live.append(&raw.slice_rows(i, i + 1, SliceMode::ReadOnly).unwrap(), &mut budget).unwrap();
-                same_bits(&live.last(&mut budget).unwrap().unwrap(), &aggregate_period(&raw.slice_rows(0, i + 1, SliceMode::ReadOnly).unwrap(), &spec, TimeFrame::Day1, &Tz::Utc).unwrap());
+                let last = live.last(&mut budget).unwrap().unwrap();
+                let rebuilt = aggregate_period(&raw.slice_rows(0, i + 1, SliceMode::ReadOnly).unwrap(), &spec, TimeFrame::Day1, &Tz::Utc).unwrap();
+                same_bits(&last, &rebuilt);
+                assert_eq!(last.index().label_at(0), volas_core::Label::I64(0));
+                let ColumnView::F32(narrow, _) = last.columns()[0].view() else { panic!("expected float32"); };
+                let wide = last.columns()[1].as_f64().unwrap()[0];
+                assert!(last.columns().iter().all(|column| column.is_valid(0)));
+                // Opposing infinities produce a valid NaN. Its sign is platform dependent.
+                if agg == Agg::Sum && values[0].is_infinite() && i == 1 {
+                    assert!(wide.is_nan() && narrow[0].is_nan());
+                } else {
+                    assert_eq!(wide.to_bits(), value.to_bits(), "{agg:?} prefix {i}");
+                    assert_eq!(narrow[0].to_bits(), (value as f32).to_bits(), "{agg:?} prefix {i}");
+                }
             }
         }
     }
@@ -289,6 +320,28 @@ pub(crate) fn reduce_first_bar(
     Ok(row)
 }
 
+pub(crate) fn layout_for(
+    frame: &DataFrame,
+    operation: impl Fn(&str) -> volas_core::CombineOp,
+    options: volas_core::ReductionOptions,
+) -> volas_core::Result<crate::fold_input::FoldLayout> {
+    crate::fold_input::FoldLayout::new_in_budget(
+        frame, operation, options, &mut MemoryBudget::host_default(),
+    )
+}
+
+pub(crate) fn admit_fold_rows<'a, 'p>(
+    cache: &'p mut Option<crate::fold_input::FoldLayout>,
+    raw: &DataFrame,
+    rows: &'a DataFrame,
+    op: volas_core::CombineOp,
+    options: volas_core::ReductionOptions,
+) -> volas_core::Result<crate::fold_input::AdmittedBars<'a, 'p>> {
+    crate::fold_input::FoldLayout::admit_cached(
+        cache, raw, rows, |_| op, options, &mut MemoryBudget::host_default(),
+    )
+}
+
 mod fold_layout_admission {
     use super::{land_checkpoint, reduce_first_bar};
     use std::cell::Cell;
@@ -298,6 +351,7 @@ mod fold_layout_admission {
     };
 
     use crate::fold_input::{AdmittedBar, CheckpointFold, FoldLayout};
+    use super::{layout_for, admit_fold_rows};
 
     const SUM: [(usize, usize, CombineOp); 1] = [(0, 0, CombineOp::Sum)];
 
@@ -327,22 +381,29 @@ mod fold_layout_admission {
     #[test]
     fn schema_changes_retire_proofs_but_value_writes_keep_them() {
         let mut target = f64_frame(vec![1.]);
-        let plan = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
+        let plan = layout_for(&target, |_| CombineOp::Sum, Default::default()).unwrap();
         target.set_column("x", Column::f64(vec![2.])).unwrap();
         assert!(plan.matches(&target));
+        let original = target.clone();
+        let incoming = f64_frame(vec![1.]);
+        let mut cache = Some(plan.clone());
+        let rows = admit_fold_rows(&mut cache, &original, &incoming, CombineOp::Sum, Default::default()).unwrap();
+        let proof = rows.bar().unwrap();
         target.set_column("x", Column::i64(vec![2])).unwrap();
         assert!(!plan.matches(&target));
-        assert!(plan.admit(&target, &f64_frame(vec![1.])).is_err());
+        assert!(proof.prepare_append(&mut target).is_err());
     }
 
     #[test]
     fn admitted_bar_updates_without_allocating_or_rechecking_positions() {
         let mut target = f64_frame(vec![2.]);
-        let plan = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
+        let plan = layout_for(&target, |_| CombineOp::Sum, Default::default()).unwrap();
         let rows = f64_frame(vec![3.]);
-        let batch = plan.admit(&target, &rows).unwrap();
+        let mut cache = Some(plan.clone());
+        let batch = admit_fold_rows(&mut cache, &target, &rows, CombineOp::Sum, Default::default()).unwrap();
         let two = f64_frame(vec![3., 4.]);
-        assert!(plan.admit(&target, &two).unwrap().bar().is_err());
+        let mut multiple = Some(plan.clone());
+        assert!(admit_fold_rows(&mut multiple, &target, &two, CombineOp::Sum, Default::default()).unwrap().bar().is_err());
         let bar = batch.bar().unwrap();
         let mut current = f64_frame(vec![2.]);
         let mut fold = seed(&plan, &current, &[0]);
@@ -371,9 +432,10 @@ mod fold_layout_admission {
     #[test]
     fn foreign_and_retired_layouts_are_rejected_before_writing() {
         let target = f64_frame(vec![1.]);
-        let plan = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
+        let plan = layout_for(&target, |_| CombineOp::Sum, Default::default()).unwrap();
         let rows = f64_frame(vec![2.]);
-        let batch = plan.admit(&target, &rows).unwrap();
+        let mut cache = Some(plan.clone());
+        let batch = admit_fold_rows(&mut cache, &target, &rows, CombineOp::Sum, Default::default()).unwrap();
         let bar = batch.bar().unwrap();
         let mut foreign = f64_frame(vec![9.]);
         let mut current = target.clone();
@@ -391,7 +453,7 @@ mod fold_layout_admission {
         assert!(append_raw(&mut foreign, &bar).is_err());
         let unsupported =
             DataFrame::new(vec!["x".into()], vec![Column::str(vec!["s".into()])], None).unwrap();
-        assert!(FoldLayout::new(&unsupported, |_| CombineOp::Sum, Default::default()).is_err());
+        assert!(layout_for(&unsupported, |_| CombineOp::Sum, Default::default()).is_err());
     }
 
     #[test]
@@ -399,9 +461,10 @@ mod fold_layout_admission {
         let target =
             DataFrame::new(vec!["x".into()], vec![Column::i64(vec![i64::MAX])], None).unwrap();
         let mut current = target.clone();
-        let plan = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
+        let plan = layout_for(&target, |_| CombineOp::Sum, Default::default()).unwrap();
         let rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
-        let batch = plan.admit(&target, &rows).unwrap();
+        let mut cache = Some(plan.clone());
+        let batch = admit_fold_rows(&mut cache, &target, &rows, CombineOp::Sum, Default::default()).unwrap();
         let bar = batch.bar().unwrap();
         let mut fold = seed(&plan, &target, &[0]);
         assert!(land_checkpoint(
@@ -416,8 +479,9 @@ mod fold_layout_admission {
         let make = |a, b| DataFrame::new(vec!["a".into(), "b".into()], vec![a, b], None).unwrap();
         let target = make(Column::f32(vec![2.]), Column::f64(vec![3.]));
         let rows = make(Column::f32(vec![4.]), Column::f64(vec![5.]));
-        let plan = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
-        let batch = plan.admit(&target, &rows).unwrap();
+        let plan = layout_for(&target, |_| CombineOp::Sum, Default::default()).unwrap();
+        let mut cache = Some(plan.clone());
+        let batch = admit_fold_rows(&mut cache, &target, &rows, CombineOp::Sum, Default::default()).unwrap();
         let bar = batch.bar().unwrap();
         let mut current = target.clone();
         let ops = [SUM[0], (1, 1, CombineOp::Sum)];
@@ -433,8 +497,9 @@ mod fold_layout_admission {
         let target = make(Column::f64(vec![2.]), Column::i64(vec![i64::MAX]));
         let snapshot = target.clone();
         let rows = make(Column::f64(vec![4.]), Column::i64(vec![1]));
-        let plan = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
-        let batch = plan.admit(&target, &rows).unwrap();
+        let plan = layout_for(&target, |_| CombineOp::Sum, Default::default()).unwrap();
+        let mut cache = Some(plan.clone());
+        let batch = admit_fold_rows(&mut cache, &target, &rows, CombineOp::Sum, Default::default()).unwrap();
         let bar = batch.bar().unwrap();
         let mut current = target.clone();
         let mut fold = seed(&plan, &target, &[0]);
@@ -451,11 +516,11 @@ mod fold_layout_admission {
     #[test]
     fn schema_preserving_derivation_reuses_proof_and_coercion_retires_it() {
         let source = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![3, 4])], None).unwrap();
-        let proof = FoldLayout::new(&source, |_| CombineOp::Sum, Default::default()).unwrap();
+        let proof = layout_for(&source, |_| CombineOp::Sum, Default::default()).unwrap();
         assert!(proof.matches(&source.take(&[1]).unwrap()));
         assert!(proof.matches(&source.slice_rows(1, 2, SliceMode::ReadOnly).unwrap()));
         let target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![0.])], None).unwrap();
-        let converted = target.admit_data_rows(&source).unwrap();
+        let converted = target.admit_data_rows_in_budget(&source, &mut MemoryBudget::host_default()).unwrap();
         assert_eq!(converted.columns()[0].as_f64().unwrap(), &[3., 4.]);
         assert!(!proof.matches(&converted));
         assert!(proof.matches(&source));
@@ -479,7 +544,7 @@ mod fold_layout_admission {
         let bar = bars.bar().unwrap();
         let mut current = f64_frame(vec![2.]);
         let mut checkpoint = seed(
-            &FoldLayout::new(&current, |_| CombineOp::Sum, Default::default()).unwrap(),
+            &layout_for(&current, |_| CombineOp::Sum, Default::default()).unwrap(),
             &current,
             &[0],
         );
@@ -518,7 +583,7 @@ mod fold_layout_admission {
         let bar = bars.bar().unwrap();
         let mut current = target.clone();
         let mut checkpoint = seed(
-            &FoldLayout::new(&current, |_| CombineOp::Sum, Default::default()).unwrap(),
+            &layout_for(&current, |_| CombineOp::Sum, Default::default()).unwrap(),
             &current,
             &[0],
         );
@@ -540,13 +605,14 @@ mod fold_layout_admission {
             |value| DataFrame::new(vec!["x".into()], vec![Column::i64(vec![value])], None).unwrap();
         let target = make(i64::MAX);
         let source = make(1);
-        let layout = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
-        let bars = layout.admit(&target, &source).unwrap();
+        let layout = layout_for(&target, |_| CombineOp::Sum, Default::default()).unwrap();
+        let mut cache = Some(layout.clone());
+        let bars = admit_fold_rows(&mut cache, &target, &source, CombineOp::Sum, Default::default()).unwrap();
         let bar = bars.bar().unwrap();
         let mut current = target.clone();
         let snapshot = current.clone();
         let mut checkpoint = seed(
-            &FoldLayout::new(&current, |_| CombineOp::Sum, Default::default()).unwrap(),
+            &layout_for(&current, |_| CombineOp::Sum, Default::default()).unwrap(),
             &current,
             &[0],
         );
@@ -567,8 +633,9 @@ mod fold_layout_admission {
             None,
         )
         .unwrap();
-        let layout = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
-        let bars = layout.admit(&target, &rows).unwrap();
+        let layout = layout_for(&target, |_| CombineOp::Sum, Default::default()).unwrap();
+        let mut cache = Some(layout.clone());
+        let bars = admit_fold_rows(&mut cache, &target, &rows, CombineOp::Sum, Default::default()).unwrap();
         let bar = bars.bar().unwrap();
         let snapshot = target.clone();
         let plan = bar.prepare_append(&mut target).unwrap();
@@ -584,8 +651,9 @@ mod fold_layout_admission {
     fn operation_admission_is_cached_only_after_its_owner_accepts_it() {
         let target = f64_frame(vec![2.]);
         let rows = f64_frame(vec![3.]);
-        let layout = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
-        let bars = layout.admit(&target, &rows).unwrap();
+        let layout = layout_for(&target, |_| CombineOp::Sum, Default::default()).unwrap();
+        let mut cache = Some(layout.clone());
+        let bars = admit_fold_rows(&mut cache, &target, &rows, CombineOp::Sum, Default::default()).unwrap();
         let bar = bars.bar().unwrap();
         let mut current = target.clone();
         let mut checkpoint = seed(&layout, &current, &[0]);
@@ -597,7 +665,11 @@ mod fold_layout_admission {
                 Err::<(), _>(VolasError::Value("operation rejected".into()))
             });
         assert!(rejected.is_err());
-        assert!(!checkpoint.has_previous());
+        let mut correction = checkpoint.clone();
+        let mut corrected = current.clone();
+        land_checkpoint(bar.prepare_checkpoint(&mut corrected, &SUM, &mut correction, true)
+            .unwrap(), &mut MemoryBudget::host_default(), |_| Ok(())).unwrap();
+        assert_eq!(corrected.column("x").unwrap().get_f64(0), 3.);
         land_checkpoint(bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
             .unwrap(), &mut MemoryBudget::host_default(), |_| {
                 checks.set(checks.get() + 1);
@@ -609,6 +681,33 @@ mod fold_layout_admission {
             .unwrap();
         assert_eq!(checks.get(), 2);
         assert_eq!(current.column("x").unwrap().get_f64(0), 8.);
+    }
+
+    #[test]
+    fn a_rebound_operation_or_option_cannot_update_a_foreign_checkpoint() {
+        let raw = f64_frame(vec![2.]);
+        let incoming = f64_frame(vec![3.]);
+        let plan = layout_for(&raw, |_| CombineOp::Sum, Default::default()).unwrap();
+        let mut checkpoint = seed(&plan, &raw, &[0]);
+        let mut current = raw.clone();
+        let mut cache = Some(plan);
+        for (operation, options) in [
+            (CombineOp::Keep, ReductionOptions::default()),
+            (CombineOp::Sum, ReductionOptions { min_count: 2, ..ReductionOptions::default() }),
+        ] {
+            let admitted = admit_fold_rows(&mut cache, &raw, &incoming, operation, options).unwrap();
+            let proof = admitted.bar().unwrap();
+            let rejected = proof.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false);
+            assert!(matches!(rejected, Err(VolasError::Value(message))
+                if message == "period aggregate bar must keep its aggregation spec"));
+            assert_eq!(current.columns()[0].get_f64(0), 2.);
+        }
+
+        let admitted = admit_fold_rows(&mut cache, &raw, &incoming, CombineOp::Sum, Default::default()).unwrap();
+        let proof = admitted.bar().unwrap();
+        land_checkpoint(proof.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false).unwrap(),
+            &mut MemoryBudget::host_default(), |_| Ok(())).unwrap();
+        assert_eq!(current.columns()[0].get_f64(0), 5.);
     }
 
     #[test]
@@ -626,7 +725,7 @@ mod fold_layout_admission {
             None,
         )
         .unwrap();
-        let layout = FoldLayout::new(
+        let layout = layout_for(
             &target,
             |_| CombineOp::Replace,
             ReductionOptions {
@@ -636,7 +735,8 @@ mod fold_layout_admission {
         )
         .unwrap();
         let mut checkpoint = seed(&layout, &target, &[0]);
-        let bars = layout.admit(&target, &incoming).unwrap();
+        let mut cache = Some(layout.clone());
+        let bars = admit_fold_rows(&mut cache, &target, &incoming, CombineOp::Replace, ReductionOptions { skipna: false, ..Default::default() }).unwrap();
         land_checkpoint(bars.bar()
             .unwrap()
             .prepare_checkpoint(
@@ -662,8 +762,9 @@ mod fold_layout_admission {
         let names: Vec<String> = (0..over_cols).map(|i| format!("c_{i}")).collect();
         let idx = Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap();
         let bar_df = DataFrame::new(names, vec![col; over_cols], Some(idx.clone())).unwrap();
-        let layout = FoldLayout::new(&bar_df, |_| CombineOp::Replace, Default::default()).unwrap();
-        let batch = layout.admit(&bar_df, &bar_df).unwrap();
+        let layout = layout_for(&bar_df, |_| CombineOp::Replace, Default::default()).unwrap();
+        let mut cache = Some(layout.clone());
+        let batch = admit_fold_rows(&mut cache, &bar_df, &bar_df, CombineOp::Replace, Default::default()).unwrap();
         let bar = batch.bar().unwrap();
         assert!(matches!(reduce_first_bar(&bar, idx, &mut MemoryBudget::host_default()), Err(VolasError::Memory(_))));
     }

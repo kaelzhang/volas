@@ -268,9 +268,14 @@ impl VolatilityCodec {
         self.atr_period.saturating_add(1).max(self.ema_period)
     }
 
-    pub(crate) fn parameters(self) -> Option<(usize, usize, usize, f64)> {
+    pub(crate) fn parameters(self) -> volas_core::Result<(usize, usize, usize, f64)> {
+        crate::column_kernel::period(self.atr_period)?;
+        if self.channel() { crate::column_kernel::period(self.ema_period)?; }
         let [kind, _, _, mult] = self.binding();
-        (self.valid() && mult.is_finite()).then_some((kind as usize, self.atr_period, self.ema_period, mult))
+        if !mult.is_finite() {
+            return Err(volas_core::VolasError::Value("indicator parameters must be finite".into()));
+        }
+        Ok((kind as usize, self.atr_period, self.ema_period, mult))
     }
 
     pub(crate) fn project(self, state: VolatilityState, close: f64) -> f64 {
@@ -304,7 +309,7 @@ impl VolatilityCodec {
         let ema = self.ema();
         match &mut state.live {
             Live::Band(_, _, average) | Live::Width(_, average) => {
-                ema.advance_across_gap(average, close, 2.0 / (self.ema_period as f64 + 1.0), elapsed);
+                ema.advance_across_gap(average, close, crate::raw::smoothing::ema_k(self.ema_period), elapsed);
             }
             Live::Trend(mult, _, bands) => *bands = bands.advance(atr, [high, low], *mult, state.prior, close),
             _ => {}

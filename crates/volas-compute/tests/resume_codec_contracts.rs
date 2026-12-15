@@ -342,7 +342,7 @@ fn ring_step_drop_without_prepare_rolls_back_and_commit_publishes() {
         kernel_words: 2,
     }];
     let required = RingBuffer::required_bytes(&layouts).unwrap();
-    let mut state_ws = StateWorkspace::admit_host("ring rollback test", 0, required * 2).unwrap();
+    let mut state_ws = StateWorkspace::admit("ring rollback test", 0, required * 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut reservation = state_ws.claim(1, required).unwrap();
 
     let vals = [10.0, 20.0];
@@ -592,7 +592,7 @@ mod checkpoint_validation {
             RingSeed::default(),
         ];
         let required = RingBuffer::required_bytes(&layouts).unwrap();
-        let mut state_ws = StateWorkspace::admit_host("ring test", 0, required * 2).unwrap();
+        let mut state_ws = StateWorkspace::admit("ring test", 0, required * 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let mut reservation = state_ws.claim(1, required).unwrap();
         fn noop_encode(_: volas_compute::ring::RingSnapshot<'_>, _: &mut [f64]) -> volas_core::Result<()> { Ok(()) }
         let ring = RingBuffer::open(&layouts, &seeds, header_len, noop_encode, &mut reservation)

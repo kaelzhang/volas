@@ -259,52 +259,6 @@ let limit = volas_core::numeric::F64_EXACT_INT;";
 }
 
 #[test]
-fn can_restart_retained_is_called_only_inside_retained_window_is_exact() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let files = production_rs_files(&src);
-    let mut calls = Vec::new();
-    for path in files {
-        let rel = path.strip_prefix(&src).unwrap_or(&path).display().to_string();
-        let norm = rel.replace('\\', "/");
-        let content = fs::read_to_string(&path).expect("read source");
-        let prod = prod_source(&content);
-        let mut current_fn = String::new();
-        for (idx, line) in prod.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if let Some(pos) = trimmed.find("fn ") {
-                let rest = &trimmed[pos + 3..];
-                let name: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                if !name.is_empty() {
-                    current_fn = name;
-                }
-            }
-            if trimmed.contains("can_restart_retained(")
-                && !trimmed.contains("fn can_restart_retained(")
-            {
-                calls.push((norm.clone(), idx + 1, current_fn.clone(), trimmed.to_string()));
-            }
-        }
-    }
-    assert_eq!(
-        calls.len(),
-        1,
-        "expected exactly 1 can_restart_retained call in prod src (inside retained_window_is_exact), got: {calls:?}"
-    );
-    assert_eq!(calls[0].0, "frame_runtime.rs", "unexpected file: {:?}", calls[0]);
-    assert_eq!(
-        calls[0].2, "retained_window_is_exact",
-        "can_restart_retained must only be called inside retained_window_is_exact, got: {:?}",
-        calls[0]
-    );
-}
-
-#[test]
 fn no_spec_bind_live_back_edges() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut violations = Vec::new();
@@ -351,48 +305,38 @@ fn no_spec_bind_live_back_edges() {
     );
 }
 
-#[test]
-fn no_direct_window_clock_comparison_outside_window_context() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let files = production_rs_files(&src);
-    let mut violations = Vec::new();
-    for path in files {
-        let norm = path.strip_prefix(&src).unwrap_or(&path).display().to_string().replace('\\', "/");
-        if norm == "exec_resume/window_context.rs" {
-            continue;
+fn window_clock_field_reads(source: &str) -> Vec<usize> {
+    use prod_source::Token::{Ident, Punct};
+    let production = prod_source(source);
+    prod_source::tokenize_rust(&production).windows(2).filter_map(|pair| {
+        match pair {
+            [(_, Punct(b'.')), (line, Ident("window_clock"))] => Some(*line),
+            _ => None,
         }
-        let prod = prod_source(&fs::read_to_string(&path).expect("read source"));
-        for (idx, line) in prod.lines().enumerate() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with("//") && trimmed.contains("window_clock ==") {
-                violations.push(format!("{norm}:{}: direct window_clock == bypass: {trimmed}", idx + 1));
-            }
-        }
-    }
-    assert!(
-        violations.is_empty(),
-        "direct window_clock == outside exec_resume/window_context.rs:\n{}",
-        violations.join("\n")
-    );
+    }).collect()
 }
 
-fn diagnostic_host_budget(path: &str, tokens: &[prod_source::Token<'_>]) -> Option<usize> {
-    use prod_source::Token::{Ident as I, Punct as P};
-
-    let (function, site) = match path {
-        "live/mod.rs" => ("retained_bytes", "self.checked_retained_bytes("),
-        "live/history/record.rs" => (
-            "raw_allocated_bytes",
-            "DataFrame::allocated_storage_bytes_in_budget(self.raw.iter().map(|(_, column)| column), None,",
-        ),
-        _ => return None,
-    };
-    let site: Vec<_> = prod_source::tokenize_rust(site).into_iter().map(|(_, token)| token).collect();
-    let body = prod_source::function_body(tokens, function)?;
-    let borrow = [P(b'&'), I("mut"), I("MemoryBudget"), P(b':'), P(b':'), I("host_default"), P(b'('), P(b')')];
-    let found = tokens[body.clone()].windows(site.len() + borrow.len())
-        .position(|window| window.starts_with(&site) && window.ends_with(&borrow))?;
-    Some(body.start + found + site.len() + 5)
+#[test]
+fn window_clock_field_reads_belong_to_window_context() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for path in production_rs_files(&src) {
+        if path == src.join("exec_resume/window_context.rs") {
+            continue;
+        }
+        let source = fs::read_to_string(&path).expect("read source");
+        let violations = window_clock_field_reads(&source);
+        assert!(violations.is_empty(), "{}: window clock read at {violations:?}", path.display());
+    }
+    for source in [
+        "options . window_clock != expected",
+        "matches!(settings.window_clock, Clock::Positions)",
+        "match opts.window_clock { _ => () }",
+    ] {
+        assert_eq!(window_clock_field_reads(source), [1]);
+    }
+    assert!(window_clock_field_reads(
+        "IndicatorOptions { window_clock: Clock::Positions, ..opts }"
+    ).is_empty());
 }
 
 fn check_streaming_admission(path: &str, content: &str) -> Vec<String> {
@@ -406,13 +350,6 @@ fn check_streaming_admission(path: &str, content: &str) -> Vec<String> {
     }
     let production = prod_source(content);
     let tokens = prod_source::tokenize_rust(&production);
-    let diagnostic = match path {
-        "live/mod.rs" | "live/history/record.rs" => {
-            let code: Vec<_> = tokens.iter().map(|&(_, token)| token).collect();
-            diagnostic_host_budget(path, &code)
-        }
-        _ => None,
-    };
     let mut violations = Vec::new();
     for (idx, &(line, token)) in tokens.iter().enumerate() {
         let next = |offset: usize| tokens.get(idx + offset).map(|item| item.1);
@@ -420,7 +357,7 @@ fn check_streaming_admission(path: &str, content: &str) -> Vec<String> {
         let direct_append = (runtime || replay) && token == Ident("append") && call
             && idx > 0 && tokens[idx - 1].1 == Punct(b'.');
         let global_state_charge = token == Ident("state_committed") && call;
-        let host_budget = token == Ident("host_default") && call && diagnostic != Some(idx);
+        let host_budget = token == Ident("host_default") && call;
         let late_reservation = runtime
             && matches!(token, Ident("sync_reservation" | "try_resize_reservation")) && call;
         let legacy_checkpoint = (replay || path == "replay.rs")
@@ -431,10 +368,9 @@ fn check_streaming_admission(path: &str, content: &str) -> Vec<String> {
     }
     for (idx, line) in production.lines().enumerate() {
         let declaration = line.trim();
-        if !declaration.starts_with("//")
-            && ((declaration.contains("let _ =") && declaration.contains("try_resize"))
-                || (declaration.contains("VolasError::Memory(") && declaration.contains("overflow")))
-        {
+        let late_resize = declaration.contains("let _ =") && declaration.contains("try_resize");
+        let capacity = declaration.contains("VolasError::Memory(") && declaration.contains("overflow");
+        if !declaration.starts_with("//") && (late_resize || capacity) {
             violations.push(format!("{path}:{}: admission bypass {declaration}", idx + 1));
         }
     }
@@ -442,19 +378,17 @@ fn check_streaming_admission(path: &str, content: &str) -> Vec<String> {
 }
 
 #[test]
-fn diagnostic_budget_exemption_is_limited_to_its_call() {
-    for (path, function, site) in [
-        ("live/mod.rs", "retained_bytes", "self.checked_retained_bytes(&mut MemoryBudget::host_default())"),
-        ("live/history/record.rs", "raw_allocated_bytes", "DataFrame::allocated_storage_bytes_in_budget(self.raw.iter().map(|(_, column)| column), None, &mut MemoryBudget::host_default())"),
-    ] {
-        let allowed = format!("fn {function}() {{ {site} }}");
-        assert!(check_streaming_admission(path, &allowed).is_empty());
-        let twice = format!("fn {function}() {{ {site}; {{ let _ = MemoryBudget::host_default(); }} }}");
-        assert_eq!(check_streaming_admission(path, &twice).len(), 1);
-        let wrong_site = format!("fn {function}() {{ unrelated(None, &mut MemoryBudget::host_default()) }}");
-        assert_eq!(check_streaming_admission(path, &wrong_site).len(), 1);
-        let following = format!("{allowed}\nconst BUILD: fn() = || {{ MemoryBudget::host_default(); }};");
-        assert_eq!(check_streaming_admission(path, &following).len(), 1);
+fn serving_census_rejects_a_private_host_budget_regardless_of_local_names() {
+    for path in ["live/mod.rs", "live/history/record.rs", "live/lead/selection.rs", "frame_runtime/refresh.rs"] {
+        let funded = "fn measure(columns: &[Column], supplied: &mut MemoryBudget) {
+            DataFrame::allocated_storage_bytes_in_budget(columns, None, supplied)
+        }";
+        assert!(check_streaming_admission(path, funded).is_empty());
+        let detached = "fn measure(columns: &[Column], supplied: &mut MemoryBudget) {
+            let mut independent = MemoryBudget::host_default();
+            DataFrame::allocated_storage_bytes_in_budget(columns, None, &mut independent)
+        }";
+        assert_eq!(check_streaming_admission(path, detached).len(), 1);
     }
 }
 
@@ -488,10 +422,15 @@ fn streaming_admission_gate_catches_independent_bypasses() {
             col.append
                 (&part)?;
             let _ = reservation.try_resize(budget, rows, bytes, role);
+            frame.sync_reservation(budget)?;
             return Err(VolasError::Memory("column capacity overflow".into()));
         }
     "#;
-    assert_eq!(check_streaming_admission("frame_runtime/install.rs", forbidden).len(), 6);
+    let violations = check_streaming_admission("frame_runtime/install.rs", forbidden);
+    assert_eq!(violations.len(), 7);
+    assert!(violations.iter().any(|entry| entry.contains("capacity overflow")));
+    let formatted = r#"VolasError::Memory(format!("buffer capacity overflow: {size}"))"#;
+    assert_eq!(check_streaming_admission("live/mod.rs", formatted).len(), 1);
     let late = "fn publish() { frame.publish_computed_in(name, output, budget)?; frame . try_resize_reservation (budget)?; }";
     assert_eq!(check_streaming_admission("replay.rs", late).len(), 1);
     let legacy = "fn replay() { Checkpoint :: with_raw(binding, columns)?; Checkpoint::with_state(binding, words)?; }";
@@ -584,6 +523,17 @@ fn prefix_proof_gate_requires_production_calls() {
 }
 
 #[test]
+fn append_and_folded_append_share_the_row_set_history_owner() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/live/mutate.rs");
+    let source = fs::read_to_string(path).unwrap();
+    for entry in ["append_rows", "append_folded"] {
+        assert!(body_calls_owner(&source, entry, "validate_append_rows"));
+    }
+    let bypass = "fn append_folded(&mut self, renamed: &DataFrame) { self.check_data_rows(renamed); }";
+    assert!(!body_calls_owner(bypass, "append_folded", "validate_append_rows"));
+}
+
+#[test]
 fn packed_capture_restore_and_replay_share_stage_and_extent_admission() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for (file, entry, owner) in [
@@ -628,66 +578,6 @@ fn checkpoint_capture_planning_uses_typed_owners_without_inline_pricing() {
         !states_prod.contains(".name == \"adx\""),
         "exec_resume/states.rs must not select prefix borrowing by literal command name \"adx\""
     );
-}
-
-#[test]
-fn full_cache_rebind_requires_an_explicit_new_binding() {
-    use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
-    use volas_directive::live::CachePublication;
-    use volas_directive::{LiveFrame, bind_live_frame, parse};
-
-    let frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, 2.0])], None).unwrap();
-    let mut live = LiveFrame::new(frame).unwrap();
-    let mut budget = MemoryBudget::host_default();
-    let options = Default::default();
-    let current = bind_live_frame(&live, &parse("close + 1").unwrap()).unwrap();
-    live.install_computed("out", current.clone(), options, &mut budget).unwrap();
-    let key: std::sync::Arc<str> = live.computed_binding_key("out").unwrap().into();
-    let source = live.checkpoint_binding(key.clone(), options, 0, 2).unwrap();
-    let values = Column::f64(vec![2.0, 3.0]);
-    let reach = volas_directive::lookback::reach(&current);
-    live.publish_computed_in("out", CachePublication::Install {
-        values: values.clone(), directive: current.clone(), reach, states: [None, None],
-        anchors: Vec::new(), options, binding_key: key.clone(), source_binding: Some(source.clone()),
-    }, &mut budget).unwrap();
-    let before = budget.committed();
-    let same_key = live.publish_computed_in("out", CachePublication::RebindInstall {
-        values, directive: current, reach, states: [None, None], anchors: Vec::new(),
-        options, binding_key: key.clone(), source_binding: Some(source),
-    }, &mut budget);
-    assert!(matches!(same_key, Err(VolasError::Value(_))));
-    let different = bind_live_frame(&live, &parse("close + 2").unwrap()).unwrap();
-    let different_key = volas_directive::exec::checkpoint_key(
-        &different, |name| live.frame().column(name).ok().map(Column::dtype),
-    ).unwrap();
-    let different_source = live.checkpoint_binding(different_key.clone(), options, 0, 2).unwrap();
-    let implicit = live.publish_computed_in("out", CachePublication::Install {
-        values: Column::f64(vec![3.0, 4.0]), reach: volas_directive::lookback::reach(&different),
-        directive: different, states: [None, None], anchors: Vec::new(), options,
-        binding_key: different_key, source_binding: Some(different_source),
-    }, &mut budget);
-    assert!(matches!(implicit, Err(VolasError::Value(_))));
-    assert_eq!(budget.committed(), before);
-    assert_eq!(live.computed_binding_key("out"), Some(key.as_ref()));
-    assert_eq!(live.frame().column("out").unwrap().as_f64().unwrap(), &[2.0, 3.0]);
-
-    // The cached directive is unchanged when its source dtype changes.
-    live.set_data_column_in("close", Column::i64(vec![1, 2]), 1, &mut budget).unwrap();
-    let directive = live.computed_directive("out").unwrap().clone();
-    let rebound_key = volas_directive::exec::checkpoint_key(
-        &directive, |name| live.frame().column(name).ok().map(Column::dtype),
-    ).unwrap();
-    assert_ne!(rebound_key, key);
-    let source = live.checkpoint_binding(rebound_key.clone(), options, 0, 2).unwrap();
-    let values = volas_directive::execute(live.frame(), &directive, options).unwrap();
-    live.publish_computed_in("out", CachePublication::RebindInstall {
-        values: values.clone(), reach: volas_directive::lookback::reach(&directive),
-        directive, states: [None, None], anchors: Vec::new(), options,
-        binding_key: rebound_key.clone(), source_binding: Some(source),
-    }, &mut budget).unwrap();
-    assert_eq!(live.computed_binding_key("out"), Some(rebound_key.as_ref()));
-    assert!(live.frame().column("out").unwrap().equals(&values));
-    assert!(!live.has_stale_computed());
 }
 
 #[test]

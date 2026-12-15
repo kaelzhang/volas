@@ -11,6 +11,9 @@ use volas_directive::live::{
 };
 use volas_directive::types::Ast;
 
+#[path = "support/session.rs"]
+mod session;
+
 fn directive() -> Ast {
     (*volas_directive::parse("x").unwrap()).clone()
 }
@@ -83,7 +86,7 @@ fn replaced(column: Column) -> LiveFrame {
         history: History::Recursive,
     };
     role_fixtures::publish_fixture(&mut df, "c", directive(), reach).unwrap();
-    let states = StateBuffer::word_pair([Some(vec![7.0]), Some(vec![3.0])], 0).unwrap();
+    let states = StateBuffer::word_pair_in_budget([Some(vec![7.0]), Some(vec![3.0])], 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let source_binding = df
         .checkpoint_binding("c".into(), Default::default(), 0, 3)
         .unwrap();
@@ -196,7 +199,10 @@ fn a_replaced_row_resumes_in_place_from_the_session_record() {
             .map(|record| record.words.as_slice()),
         Some(&[3.0][..])
     );
-    assert_eq!(df.computed_state_bytes("c"), state.allocated_bytes());
+    assert_eq!(
+        session::endpoint_storage(&df, "c"),
+        state.allocated_bytes(),
+    );
 }
 
 #[test]

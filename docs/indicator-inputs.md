@@ -20,13 +20,20 @@ one-shot batch evaluation, and through `volas::LiveFrame`
 (`volas::directive::LiveFrame`) for cached incremental continuation across
 appends and bounded windows.
 
-`volas::directive::parse` and `volas::directive::execute` validate input
-columns, positive periods (the `linearreg` family — `linearreg`,
-`linearreg_slope`, `linearreg_intercept`, `linearreg_angle`, `tsf` — requires
-`period >= 2`), and options, returning `VolasError::Shape` or
-`VolasError::Value` on invalid inputs. A valid `NaN` supplied to an already
-seeded recursive stage participates in its IEEE arithmetic according to
-`IndicatorOptions::nan_policy`.
+`volas::directive::parse` returns `VolasError::Parse` for invalid syntax such
+as `ma:)`. It returns `VolasError::Directive` for an unknown command or invalid
+arguments, including a missing period in `ma:`. Periods must be positive.
+`linearreg`, `linearreg_slope`, `linearreg_intercept`, `linearreg_angle`, and
+`tsf` require `period >= 2`.
+
+`volas::directive::execute` returns `VolasError::Directive` for an unresolved
+operand such as a missing `close` column in `ma:5`, `VolasError::DType` for an
+unsupported input dtype, and `VolasError::PrecisionLoss` for a valid int64 value
+outside the exact input domain `±2**53`. A valid NaN encountered with
+`IndicatorOptions::nan_policy = NanPolicy::Raise` returns `VolasError::Value`.
+An already seeded recursive stage handles valid NaN according to that policy.
+For a cached continuation, `LiveFrame::refresh_cached` returns
+`VolasError::Shape` if the frame lacks the history required to recompute exactly.
 
 EMA, SMMA, `ma` with EMA, and the Keltner middle line retain their activity
 as a significand and a binary exponent. Each output is a binary64 projection.

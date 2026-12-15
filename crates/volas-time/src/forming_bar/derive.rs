@@ -50,7 +50,7 @@ impl FormingBar {
             time_frame: self.time_frame,
             spec: self.spec.clone(),
             state: self.state.try_stage(budget)?,
-            reservation: MemoryReservation::untracked(),
+            reservation: MemoryReservation::default(),
         })
     }
 
@@ -72,13 +72,12 @@ impl FormingBar {
             budget, bars.height(), resident, "forming bar",
         )?;
         let aggregate = budget.transient(|scope| {
-            RunningAggregate::new_in_budget(&bars, &spec, tf, &tz, scope)
+            RunningAggregate::new_in_budget(&bars, &spec, tf, &tz, None, scope)
         })?;
         let state = FormingState::Open {
             bars,
             key,
             aggregate: Some(aggregate),
-            layout: None,
         };
         let count = state.rows();
         let bytes = state.allocation_bytes(None, None, budget)?;
@@ -93,40 +92,7 @@ impl FormingBar {
         spec: AggSpec,
         state: FormingState,
     ) -> Self {
-        Self { time_frame, spec, state, reservation: MemoryReservation::untracked() }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_parts(
-        tf: TimeFrame,
-        spec: AggSpec,
-        open_bars: Option<DataFrame>,
-        empty_raw_seed: Option<DataFrame>,
-        aggregate: Option<RunningAggregate>,
-    ) -> Result<Self> {
-        let state = match (open_bars, empty_raw_seed) {
-            (Some(_), Some(_)) => {
-                return Err(VolasError::Value(
-                    "forming bar cannot have both open bars and an empty raw seed".into(),
-                ));
-            }
-            (Some(bars), None) => {
-                let tz = validate_open_bars_input(&bars, &spec)?;
-                let key = period_key(&bars, tf, &tz)?;
-                FormingState::Open {
-                    bars,
-                    key,
-                    aggregate,
-                    layout: None,
-                }
-            }
-            (None, Some(seed)) => {
-                validate_empty_raw_seed_input(&seed, &spec)?;
-                FormingState::EmptySeed(seed)
-            }
-            (None, None) => FormingState::Unseeded,
-        };
-        Ok(Self::from_admitted(tf, spec, state))
+        Self { time_frame, spec, state, reservation: MemoryReservation::default() }
     }
 
     /// Validate that every label of a strict `DatetimeIndex` is an exact
@@ -243,9 +209,9 @@ impl FormingBar {
                     "open-period bars do not match the forming period of its data columns",
                 ));
             }
-            FormingState::Open { bars, key, aggregate: None, layout: None }
+            FormingState::Open { bars, key, aggregate: None }
         };
-        let mut reservation = reservation.unwrap_or_else(MemoryReservation::untracked);
+        let mut reservation = reservation.unwrap_or_default();
         let bytes = state.allocation_bytes(None, None, budget)?;
         reservation.try_resize(budget, state.rows(), bytes, "forming bar")?;
         Ok(Self { time_frame: tf, spec, state, reservation })
@@ -277,7 +243,7 @@ impl FormingBar {
                 let bars = budget.transient(|scope| {
                     data.slice_rows_in_budget(end - 1, end, SliceMode::LiveAppend, scope)
                 })?;
-                FormingState::Open { bars, key, aggregate: None, layout: None }
+                FormingState::Open { bars, key, aggregate: None }
             }
         };
         Self::from_state(tf, spec, state, budget)
@@ -343,7 +309,7 @@ impl FormingBar {
                 let renamed = bars.rename(mapping)?;
                 let spec = self.spec.renamed(bars.names(), renamed.names());
                 (FormingState::Open {
-                    bars: renamed, key: *key, aggregate: None, layout: None,
+                    bars: renamed, key: *key, aggregate: None,
                 }, spec)
             }
         };
@@ -392,7 +358,6 @@ impl FormingBar {
                         bars: moved,
                         key,
                         aggregate: None,
-                        layout: None,
                     }))
                 }
             }
@@ -429,7 +394,7 @@ mod raw_part_validation {
     }
 
     #[test]
-    fn raw_seed_parts_require_empty_datetime_schema_and_exclude_open_bars() {
+    fn raw_seeds_require_empty_datetime_schema_and_exclude_open_bars() {
         let tf = TimeFrame::Min5;
         let spec = AggSpec::ohlcv();
         let empty_text = frame(&[], Column::str(vec![]));
@@ -442,23 +407,23 @@ mod raw_part_validation {
         let empty = frame(&[], Column::f64(vec![]));
 
         assert!(matches!(
-            FormingBar::from_parts(tf, spec.clone(), None, Some(empty_text), None),
+            FormingBar::from_restored(tf, spec.clone(), empty_text, 0, None, &mut MemoryBudget::host_default()),
             Err(VolasError::DType(_)),
         ));
         assert!(matches!(
-            FormingBar::from_parts(tf, spec.clone(), None, Some(empty_range), None),
+            FormingBar::from_restored(tf, spec.clone(), empty_range, 0, None, &mut MemoryBudget::host_default()),
             Err(VolasError::Value(_)),
         ));
         assert!(matches!(
-            FormingBar::from_parts(tf, spec.clone(), None, Some(open.clone()), None),
+            validate_empty_raw_seed_input(&open, &spec),
             Err(VolasError::Value(_)),
         ));
         assert!(
-            FormingBar::from_parts(tf, spec.clone(), None, Some(nonempty_range_text), None)
+            validate_empty_raw_seed_input(&nonempty_range_text, &spec)
                 .is_err(),
         );
         assert!(matches!(
-            FormingBar::from_parts(tf, spec, Some(open), Some(empty), None),
+            FormingBar::admit_restored_header(false, Some(&Tz::Utc), None, &empty, tf, &spec, true),
             Err(VolasError::Value(_)),
         ));
     }

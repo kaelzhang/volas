@@ -28,7 +28,7 @@ fn admit_restored_open_meta_rejects_empty_open_ts_and_empty_fine_does_not_panic(
     .unwrap_err();
     assert!(matches!(err, VolasError::Value(_)));
 
-    let mut fb = FormingBar::from_parts(tf, spec, None, None, None).unwrap();
+    let mut fb = FormingBar::from_admitted(tf, spec, FormingState::Unseeded);
     let empty_idx =
         Index::new(None, IndexKind::Datetime(Vec::<i64>::new().into(), Tz::Utc)).unwrap();
     let empty_fine =
@@ -89,7 +89,11 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
         .unwrap()
     };
 
-    let mut fb = FormingBar::from_parts(TimeFrame::Day1, AggSpec::new(Agg::Sum, []), None, None, None).unwrap();
+    let mut fb = FormingBar::from_admitted(
+        TimeFrame::Day1,
+        AggSpec::new(Agg::Sum, []),
+        FormingState::Unseeded,
+    );
     let mut budget = MemoryBudget::host_default();
 
     let err = capture_batch(&mut fb, &empty(Tz::Naive), &Tz::Utc, None, &mut budget)

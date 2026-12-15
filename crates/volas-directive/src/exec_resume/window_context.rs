@@ -27,10 +27,19 @@ pub(super) fn uses_observations(cmd: &Command<Bound>, options: IndicatorOptions)
     kernel_uses_observations(kernel.as_ref(), cmd, options)
 }
 
+pub(super) fn squeeze_observation_period(cmd: &Command<Bound>, options: IndicatorOptions) -> Option<usize> {
+    (cmd.name == "ttm_squeeze"
+        && cmd.sub.as_deref() == Some("on")
+        && options.window_clock == Clock::Observations
+        && options.nan_policy == volas_core::NanPolicy::Omit)
+        .then(|| cmd.args.values[0].as_usize())
+}
+
 pub(super) struct CommandParticipation<'a> {
     kernel: Option<&'a volas_compute::resume::IndicatorKernel>,
     options: IndicatorOptions,
     nan_policy: volas_core::NanPolicy,
+    squeeze_period: Option<usize>,
 }
 
 impl<'a> CommandParticipation<'a> {
@@ -39,12 +48,16 @@ impl<'a> CommandParticipation<'a> {
     ) -> Self {
         let nan_policy = crate::exec::special::window_request(&cmd.name, &cmd.args.values, options)
             .map_or(options.nan_policy, volas_compute::window::WindowRequest::effective_nan_policy);
-        Self { kernel, options, nan_policy }
+        Self { kernel, options, nan_policy, squeeze_period: squeeze_observation_period(cmd, options) }
     }
 
     pub(super) fn earliest(
         &self, inputs: &[&Column], rows: std::ops::Range<usize>, count: usize, budget: &mut MemoryBudget,
     ) -> Result<usize> {
+        if let (Some(period), &[high, low, close]) = (self.squeeze_period, inputs) {
+            return Ok(volas_compute::resume::SqueezeObservations::new([high, low, close], period)
+                .earliest(rows, count));
+        }
         match self.kernel {
             Some(kernel) => kernel.earliest_exact_row(inputs, rows, count, self.options, budget),
             None => Ok(volas_compute::resume::observation_end(inputs, rows, count, self.nan_policy)),
@@ -267,4 +280,12 @@ pub(crate) fn missing_observation_history(name: &str) -> volas_core::VolasError 
     volas_core::VolasError::Shape(format!(
         "cannot compute '{name}' exactly: this frame no longer holds enough prior observations to reconstruct its window. Use a frame that still holds the required history.",
     ))
+}
+
+
+pub(super) fn dormant_mavp_history_error(name: &str, detail: &str) -> volas_core::VolasError {
+    let volas_core::VolasError::Shape(reason) = missing_observation_history(name) else {
+        unreachable!("observation history is a shape error");
+    };
+    volas_core::VolasError::Shape(format!("{reason} At this history cut, {detail}."))
 }

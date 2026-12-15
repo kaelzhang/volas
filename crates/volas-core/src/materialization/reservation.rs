@@ -15,8 +15,19 @@ use super::MemoryBudget;
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct MemoryReservation {
-    capacity: Option<StateShare<Capacity>>,
+    debit: Option<ReservationDebit>,
+}
+
+#[derive(Debug)]
+struct ReservationDebit {
+    capacity: StateShare<Capacity>,
     bytes: u64,
+}
+
+impl Drop for ReservationDebit {
+    fn drop(&mut self) {
+        self.capacity.get().refund_reservation(self.bytes);
+    }
 }
 
 /// Additional capacity admitted for one mutation. Dropping an abandoned stage
@@ -44,7 +55,9 @@ impl ReservationCommit<'_> {
     /// Publish the settled credit after all fallible work has succeeded.
     pub fn publish(mut self) {
         if self.stage.same_budget {
-            self.reservation.bytes += std::mem::take(&mut self.stage.extra.bytes);
+            let extra = self.stage.extra.debit.as_mut().expect("stages hold a ledger debit");
+            let current = self.reservation.debit.as_mut().expect("same-ledger reservation");
+            current.bytes += std::mem::take(&mut extra.bytes);
         } else {
             std::mem::swap(self.reservation, &mut self.stage.extra);
         }
@@ -66,26 +79,38 @@ impl ReservationStage {
 impl MemoryReservation {
     /// Empty untracked reservation (zero heap allocation, zero budget charges).
     #[inline]
-    pub const fn untracked() -> Self { Self { capacity: None, bytes: 0 } }
+    pub const fn untracked() -> Self { Self { debit: None } }
 
     /// Bytes currently reserved by this handle.
     #[inline]
-    pub fn bytes(&self) -> u128 { u128::from(self.bytes) }
+    pub fn bytes(&self) -> u128 {
+        self.debit.as_ref().map_or(0, |debit| u128::from(debit.bytes))
+    }
+
+    fn ledger(&self) -> Option<&StateShare<Capacity>> {
+        self.debit.as_ref().map(|debit| &debit.capacity)
+    }
 
     /// Take over the credit for a newly published state after settling the
     /// reservation. Its same-ledger credit must already be excluded from this
     /// reservation, while a credit from another ledger must already be covered.
     #[doc(hidden)]
     pub fn settle_state_credit<T>(&mut self, state: &mut StateShare<T>) {
-        if let Some(capacity) = &self.capacity {
-            self.bytes += state.settle_budget_credit(capacity);
+        if let Some(debit) = &mut self.debit {
+            debit.bytes += state.settle_budget_credit(&debit.capacity);
         }
     }
 
     /// Whether this reservation is attached to `budget`'s shared ledger.
     #[inline]
     pub fn is_tracked_by(&self, budget: &MemoryBudget) -> bool {
-        matches!((&self.capacity, &budget.state_capacity), (Some(a), Some(b)) if a.identity() == b.identity())
+        matches!((self.ledger(), &budget.state_capacity), (Some(a), Some(b)) if a.identity() == b.identity())
+    }
+
+    /// Funded bytes available to an operation on this same ledger.
+    #[inline]
+    pub fn covered_bytes(&self, budget: &MemoryBudget) -> u128 {
+        if self.is_tracked_by(budget) { self.bytes() } else { 0 }
     }
 
     /// Use the sole holder's existing ledger for a fresh equivalent budget.
@@ -97,11 +122,12 @@ impl MemoryReservation {
         {
             return false;
         }
-        let Some(capacity) = &mut self.capacity else { return false; };
-        if !capacity.get_mut().is_some_and(|ledger| ledger.can_adopt_reservation(budget, self.bytes)) {
+        let Some(debit) = &mut self.debit else { return false; };
+        let bytes = debit.bytes;
+        if !debit.capacity.get_mut().is_some_and(|ledger| ledger.can_adopt_reservation(budget, bytes)) {
             return false;
         }
-        budget.state_capacity = Some(capacity.clone());
+        budget.state_capacity = Some(debit.capacity.clone());
         true
     }
 
@@ -130,8 +156,7 @@ impl MemoryReservation {
                 .map_err(|used| budget.over_limit(count, role, u128::from(used).saturating_add(bytes)))?;
         }
         Ok(Self {
-            capacity: Some(capacity),
-            bytes: bytes as u64,
+            debit: Some(ReservationDebit { capacity, bytes: bytes as u64 }),
         })
     }
 
@@ -165,13 +190,13 @@ impl MemoryReservation {
         role: &'static str,
     ) -> Result<ReservationStage> {
         let same_budget = self.is_tracked_by(budget);
-        let already_reserved = if same_budget { self.bytes() } else { 0 };
+        let already_reserved = self.covered_bytes(budget);
         let extra = Self::try_reserve(budget, count, peak_bytes.saturating_sub(already_reserved), role)?;
         Ok(ReservationStage {
             extra,
             peak_bytes,
-            previous_bytes: self.bytes,
-            previous_ledger: self.capacity.clone(),
+            previous_bytes: self.bytes() as u64,
+            previous_ledger: self.ledger().cloned(),
             same_budget,
             cap_source: budget.cap_source(),
         })
@@ -202,8 +227,8 @@ impl MemoryReservation {
         if final_bytes > stage.peak_bytes {
             return Err(stage.cap_source.workspace_exhausted(count, role));
         }
-        if self.bytes != stage.previous_bytes
-            || self.capacity.as_ref().map(StateShare::identity)
+        if self.bytes() != u128::from(stage.previous_bytes)
+            || self.ledger().map(StateShare::identity)
                 != stage.previous_ledger.as_ref().map(StateShare::identity)
         {
             return Err(crate::VolasError::Value("reservation changed before stage commit".into()));
@@ -211,42 +236,53 @@ impl MemoryReservation {
         Ok(ReservationCommit { reservation: self, stage, final_bytes })
     }
 
+    pub(crate) fn active_plan_bytes(budget: &MemoryBudget) -> u128 {
+        budget.state_capacity.as_ref().map_or(budget.inline_plan_committed, |capacity| {
+            u128::from(capacity.get().plan_committed())
+        })
+    }
+
+    /// Keep already-admitted temporary storage charged after its plan scope
+    /// ends. Total resident bytes stay charged throughout the transfer.
+    #[doc(hidden)]
+    pub fn hold_plan_bytes(
+        budget: &mut MemoryBudget, bytes: u128, role: &'static str,
+    ) -> Result<Self> {
+        if bytes == 0 {
+            return Ok(Self::default());
+        }
+        let capacity = budget.state_capacity(role)?;
+        let bytes = u64::try_from(bytes).map_err(|_| super::capacity_overflow(role))?;
+        if bytes > capacity.get().plan_committed() {
+            return Err(super::state::state_protocol_error(role, "temporary plan charge is unavailable"));
+        }
+        capacity.get().plan_to_reservation(bytes);
+        Ok(Self { debit: Some(ReservationDebit { capacity, bytes }) })
+    }
+
     /// Keep an admitted allocation charged to the enclosing plan on publication.
     pub(crate) fn commit_to_plan(mut self) {
-        if let Some(capacity) = &self.capacity {
-            capacity.get().reservation_to_plan(std::mem::take(&mut self.bytes));
+        if let Some(debit) = &mut self.debit {
+            debit.capacity.get().reservation_to_plan(std::mem::take(&mut debit.bytes));
         }
     }
 
     /// Infallibly shrink this reservation to `new_bytes` if smaller than current.
     #[inline]
     pub fn shrink_to(&mut self, new_bytes: u128) {
-        let old = u128::from(self.bytes);
-        if new_bytes < old {
-            if let Some(cap) = &self.capacity {
-                cap.get().refund_reservation((old - new_bytes) as u64);
+        if let Some(debit) = &mut self.debit {
+            let old = u128::from(debit.bytes);
+            if new_bytes < old {
+                debit.capacity.get().refund_reservation((old - new_bytes) as u64);
+                debit.bytes = new_bytes as u64;
             }
-            self.bytes = new_bytes as u64;
         }
     }
 
     /// Infallibly refund all reserved bytes and detach from the ledger.
     #[inline]
     pub fn release(&mut self) {
-        if self.bytes > 0 {
-            if let Some(cap) = &self.capacity {
-                cap.get().refund_reservation(self.bytes);
-            }
-            self.bytes = 0;
-        }
-        self.capacity = None;
-    }
-}
-
-impl Drop for MemoryReservation {
-    #[inline]
-    fn drop(&mut self) {
-        self.release();
+        self.debit = None;
     }
 }
 
@@ -255,6 +291,27 @@ mod tests {
     use super::*;
     use crate::materialization::state::{share_bytes, StateWorkspace};
     use crate::VolasError;
+
+    #[test]
+    fn covered_credit_requires_a_debit_on_the_callers_ledger() {
+        let mut first = MemoryBudget::with_cap(Some(128));
+        let mut other = MemoryBudget::with_cap(Some(128));
+        let empty = MemoryReservation::default();
+        let zero = MemoryReservation::try_reserve(&mut first, 1, 0, "empty frame").unwrap();
+        let funded = MemoryReservation::try_reserve(&mut first, 1, 24, "frame").unwrap();
+        let foreign = MemoryReservation::try_reserve(&mut other, 1, 24, "frame").unwrap();
+        assert_eq!(first.committed(), 24);
+        assert_eq!(other.committed(), 24);
+        assert!(!empty.is_tracked_by(&first));
+        assert!(zero.is_tracked_by(&first));
+        assert_eq!(empty.covered_bytes(&first), 0);
+        assert_eq!(zero.covered_bytes(&first), 0);
+        assert_eq!(funded.covered_bytes(&first), 24);
+        assert_eq!(foreign.covered_bytes(&first), 0);
+        drop(funded);
+        assert_eq!(first.committed(), 0);
+        assert_eq!(other.committed(), 24);
+    }
 
     #[test]
     fn memory_reservation_grows_shrinks_rebinds_and_refunds_on_drop() {

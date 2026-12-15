@@ -1,6 +1,6 @@
 """Datetime properties and methods on the Series.dt accessor.
 
-Owner ruling 2026-06-12: fully pandas-aligned, Series-only (no DataFrame.dt).
+The Series-only accessor follows pandas for datetime properties and methods.
 Every member is differential-tested against pandas on the same instants; the
 NaT row pins volas's one deliberate divergence — a missing element yields NA in
 EVERY component, where numpy-backed pandas degrades (float64 + NaN for

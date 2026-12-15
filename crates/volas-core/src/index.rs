@@ -498,7 +498,7 @@ impl Index {
     #[doc(hidden)] pub fn to_i64_labels(&self) -> Result<Vec<i64>> {
         use admission::IndexLabels;
         match self.kind.labels() {
-            IndexLabels::Range(labels) => labels.materialize(labels.len()),
+            IndexLabels::Range(labels) => labels.materialize(&mut crate::MemoryBudget::host_default()),
             IndexLabels::Int64(v) | IndexLabels::Datetime(v, _) => {
                 let mut out = crate::reserve_rows(v.len(), "index labels")?;
                 out.extend_from_slice(v);
@@ -588,8 +588,15 @@ impl Index {
 
     /// Materialize the labels as a [`Column`] (for `reset_index`).
     #[doc(hidden)] pub fn to_column(&self) -> Result<Column> {
+        self.to_column_in_budget(&mut crate::MemoryBudget::host_default())
+    }
+
+    pub(crate) fn to_column_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
         Ok(match &self.kind {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => Column::i64(self.to_i64_labels()?),
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
+                let labels = self.range_labels().expect("range index labels");
+                Column::i64(labels.materialize(budget)?)
+            }
             IndexKind::Int64(v) => Column::from_dense_i64_buffer(v.clone()),
             IndexKind::Datetime(v, _) => Column::from_dense_datetime_buffer(v.clone()),
             IndexKind::Str(v) => Column::from_dense_str_buffer(v.clone()),

@@ -117,6 +117,16 @@ impl Source {
     }
 }
 
+pub(crate) fn target_dtype(dtype: &DataType) -> Result<DType> {
+    Ok(Source::of(dtype)?.dtype())
+}
+
+pub(crate) fn owned_lower_bound(dtype: &DataType, rows: usize) -> Result<u128> {
+    let source = Source::of(dtype)?;
+    let mask = rows != 0 && matches!(source, Source::Value(CellSource::Null));
+    Ok(Owned { rows, source, text: 0, mask, mode: FloatNaNMode::Preserve }.storage().bytes())
+}
+
 impl CellSource {
     fn text_cell(
         self,

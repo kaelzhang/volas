@@ -364,7 +364,7 @@ fn an_arena_can_publish_under_a_later_phase_of_its_plan() {
     let arena = StateWordArena::try_with_uniform_workspace(1, 2, space).unwrap();
     assert!(matches!(
         arena.finish_in(&workspace(1024)),
-        Err(VolasError::Memory(_))
+        Err(VolasError::Value(message)) if message == "checkpoint snapshots: phase belongs to a different state ledger"
     ));
 }
 

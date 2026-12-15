@@ -28,7 +28,7 @@ fn str_bar(ts: i64, value: &str) -> DataFrame {
 }
 
 #[test]
-fn warm_admitted_float_fold_has_no_per_bar_allocation() {
+fn warm_float_resends_allocate_only_bounded_checkpoint_and_row_storage() {
     let mut budget = MemoryBudget::host_default();
     let spec = AggSpec::new(Agg::Sum, std::iter::empty::<(String, Agg)>());
     let mut fb =
@@ -55,11 +55,19 @@ fn warm_admitted_float_fold_has_no_per_bar_allocation() {
         }
         FoldOutcome::RolledOver { .. } => panic!("expected same-period update"),
     }
-    // Each call returns a 1-row DataFrame snapshot; verify no runaway growth.
     assert!(
         calls < 200 && bytes < 64_000,
         "unexpected warm fold allocation: {calls} calls, {bytes} bytes"
     );
+    // The whole fold measured 5 requests and 664 bytes per resend in the
+    // verifier. Keep headroom for one small preparation request per tick.
+    assert!(
+        calls <= 60 && bytes <= 8_192,
+        "unexpected warm fold allocation: {calls} calls, {bytes} bytes"
+    );
+    assert_eq!(fb.bars().unwrap().height(), 1);
+    assert_eq!(fb.bars().unwrap().column("x").unwrap().as_f64().unwrap(), [3.0]);
+    assert_eq!(fb.last_ts(), Some(0));
 }
 
 #[test]

@@ -1,8 +1,4 @@
-"""Timestamp methods checked against pandas.
-
-The 43 align-backlog methods landed; each is value-diffed against pandas on a
-fixed instant (behavior as well as availability).
-"""
+"""Timestamp methods checked against pandas on a fixed instant."""
 
 from __future__ import annotations
 

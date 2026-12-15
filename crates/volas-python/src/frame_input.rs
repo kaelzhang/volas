@@ -270,7 +270,7 @@ impl<'py> Inspected<'py> {
             let input = crate::arrow::arrow_input(&method)?;
             let options = BudgetImportOptions {
                 copy: true,
-                nan_to_na: native_mode == FloatNaNMode::AsNA,
+                nan_to_na: native_mode,
             };
             let (peak, retained) =
                 volas_arrow::column_import_budget(std::slice::from_ref(&input), options)
@@ -495,7 +495,7 @@ impl<'py> PyColumnPlan<'py> {
                 ..
             } => {
                 *text = input
-                    .text_cast_price(if options.nan_to_na { FloatNaNMode::AsNA } else { FloatNaNMode::Preserve })
+                    .text_cast_price(options.nan_to_na)
                     .map_err(pyerr)?;
             }
             Self::Sequence {
@@ -566,7 +566,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 ..
             } => ColumnBudget {
                 text: *text,
-                ..ColumnBudget::owned(input.rows(), *peak, *retained, Materializes::To(input.dtype()))
+                ..ColumnBudget::owned(input.rows(), *peak, *retained, Materializes::To(input.schema().dtype()))
             },
             Self::Range { len, .. } => {
                 let bytes = (*len as u128).saturating_mul(8);
@@ -667,7 +667,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
             }
             Self::Pandas(plan) => (*plan).materialize(budget, column_name),
             Self::Arrow { py, input, options, .. } => py
-                .detach(|| input.into_column_in_budget(options, &mut budget))
+                .detach(|| input.into_column_in_budget(options, &mut budget, "Arrow import"))
                 .map_err(pyerr),
             Self::ChunkedArrow {
                 value, contract, ..
@@ -675,7 +675,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 &value,
                 BudgetImportOptions {
                     copy: true,
-                    nan_to_na: contract.mode() == FloatNaNMode::AsNA,
+                    nan_to_na: contract.mode(),
                 },
                 &mut budget,
             ),

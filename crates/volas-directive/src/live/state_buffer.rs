@@ -344,31 +344,27 @@ impl StateBuffer {
     }
 
     #[doc(hidden)]
-    pub fn word_pair(words: [Option<Vec<f64>>; 2], resident: u128) -> Result<[Option<Self>; 2]> {
-        Self::place_word_pair(words, |bytes| {
-            StateWorkspace::admit_host("frozen continuation state", resident, bytes)
-        })
-    }
-
-    pub(crate) fn word_pair_in_budget(
+    pub fn word_pair_in_budget(
         words: [Option<Vec<f64>>; 2],
         resident: u128,
         budget: &mut MemoryBudget,
     ) -> Result<[Option<Self>; 2]> {
-        Self::place_word_pair(words, |bytes| {
-            StateWorkspace::admit("frozen continuation state", resident, bytes, budget)
-        })
-    }
-
-    fn place_word_pair(
-        words: [Option<Vec<f64>>; 2],
-        admit: impl FnOnce(u128) -> Result<StateWorkspace>,
-    ) -> Result<[Option<Self>; 2]> {
-        let bytes = Self::word_pair_bytes(words.each_ref().map(Option::as_ref));
-        if bytes == 0 {
-            return Ok([None, None]);
+        let [last, previous] = words;
+        let only_previous = last.is_none();
+        let words = match (last, previous) {
+            (Some(last), previous) => WordRows { last, previous },
+            (None, Some(last)) => WordRows { last, previous: None },
+            (None, None) => return Ok([None, None]),
+        };
+        let payload = words.bytes() - Self::FROZEN_HEADER_BYTES as u128;
+        let share = budget.adopt_state("frozen continuation state", resident, payload, StateStorage::Words(words))?;
+        let state = Self(share, RingRow::Last, false);
+        if only_previous {
+            Ok([None, Some(state)])
+        } else {
+            let before = state.previous();
+            Ok([Some(state), before])
         }
-        Self::word_pair_in_workspace(words, &mut admit(bytes)?)
     }
 
     pub(crate) fn word_pair_bytes(words: [Option<&Vec<f64>>; 2]) -> u128 {
@@ -402,7 +398,8 @@ impl StateBuffer {
         Ok([Some(state), before])
     }
 
-    pub(crate) fn from_words_in(words: Vec<f64>, workspace: &mut StateWorkspace) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn from_words_in(words: Vec<f64>, workspace: &mut StateWorkspace) -> Result<Self> {
         Self::own_words(
             WordRows {
                 last: words,
@@ -812,19 +809,6 @@ impl StateBuffer {
     }
 }
 
-impl TryFrom<Vec<f64>> for StateBuffer {
-    type Error = VolasError;
-
-    fn try_from(words: Vec<f64>) -> Result<Self> {
-        let mut workspace = StateWorkspace::admit_host(
-            "frozen continuation state",
-            0,
-            Self::FROZEN_HEADER_BYTES as u128 + vec_bytes(&words),
-        )?;
-        Self::from_words_in(words, &mut workspace)
-    }
-}
-
 #[cfg(test)]
 #[cfg(volas_test_work)]
 mod tests {
@@ -832,10 +816,11 @@ mod tests {
 
     #[test]
     fn inline_state_buffer_releases_and_projects_previous() {
-        let mut workspace = StateWorkspace::admit_host(
+        let mut workspace = StateWorkspace::admit(
             "inline state test",
             0,
             StateBuffer::INLINE_HEADER_BYTES * 2,
+            &mut MemoryBudget::host_default(),
         )
         .unwrap();
         let mut slot = None;
@@ -857,7 +842,7 @@ mod tests {
     #[test]
     fn word_pair_shares_allocation_and_releases_when_both_drop() {
         let [last, prev] =
-            StateBuffer::word_pair([Some(vec![3.0, 4.0]), Some(vec![1.0, 2.0])], 0).unwrap();
+            StateBuffer::word_pair_in_budget([Some(vec![3.0, 4.0]), Some(vec![1.0, 2.0])], 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let last = last.unwrap();
         let prev = prev.unwrap();
         assert!(last.same_allocation(&prev));

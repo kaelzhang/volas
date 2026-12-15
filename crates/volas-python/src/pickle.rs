@@ -309,7 +309,7 @@ fn pickle_checkpoint_words(
                 bytes = bytes.saturating_add(std::mem::size_of_val(&**words) as u128);
             }
             resident = resident.saturating_add(volas_core::sum_column_bytes(
-                cp.raw.iter().map(|(_, col)| col).chain(cp.stage_history().iter().map(|stage| &stage.input)),
+                cp.raw.iter().map(|(_, col)| col).chain(cp.stage_history().iter().map(volas_directive::live::StageHistory::input)),
                 encoded_column_bytes,
             ));
         }
@@ -340,23 +340,34 @@ fn pickle_checkpoint_words(
     Ok(copies)
 }
 
+fn aggregation_copy_bytes(spec: &volas_time::AggSpec) -> (usize, u128) {
+    spec.override_names().fold((0, 0), |(count, bytes), name| {
+        (count + 1, bytes + (size_of::<(String, volas_time::Agg)>() + name.len()) as u128)
+    })
+}
+
 impl PyDataFrame {
     fn pickle_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.pickle_state_in(py, &mut MemoryBudget::host_default())
     }
 
     fn pickle_state_in<'py>(&self, py: Python<'py>, budget: &mut MemoryBudget) -> PyResult<Bound<'py, PyDict>> {
+        let mut scope = budget.scope();
         let frame = self.inner.frame();
-        let continuation = self.inner.continuation(budget).map_err(pyerr)?;
-        let tf = self.tf.as_ref().map(|tf| {
+        let continuation = self.inner.continuation(&mut scope).map_err(pyerr)?;
+        let tf = if let Some(tf) = &self.tf {
             let snapshot = tf.snapshot();
+            let (count, bytes) = aggregation_copy_bytes(snapshot.spec);
+            scope.charge_persistent(count, bytes, "pickle aggregation override copies").map_err(pyerr)?;
             let spec = snapshot.spec.assignments();
-            (snapshot, spec)
-        });
+            Some((snapshot, spec))
+        } else {
+            None
+        };
         let heap = PickleHeap::new(py)?;
         let metadata = heap.frame(frame, &continuation, tf.as_ref().map(|(tf, spec)| (tf, spec)), self.inner.window())?;
         let open_bars = tf.as_ref().and_then(|(snapshot, _)| snapshot.open_bars);
-        let checkpoint_words = pickle_checkpoint_words(frame, &continuation, (open_bars, metadata), heap.layout(), budget)?;
+        let checkpoint_words = pickle_checkpoint_words(frame, &continuation, (open_bars, metadata), heap.layout(), &mut scope)?;
         let LiveContinuation {
             origin,
             stale_by_write,
@@ -400,10 +411,7 @@ impl PyDataFrame {
                 held.set_item("ohlcv_defaults", ohlcv_defaults)?;
                 held.set_item(
                     "by_name",
-                    by_name
-                        .into_iter()
-                        .map(|(name, agg)| (name, agg.name()))
-                        .collect::<Vec<_>>(),
+                    PyList::new(py, by_name.into_iter().map(|(name, agg)| (name, agg.name())))?,
                 )?;
                 held.set_item("skipna", options.skipna)?;
                 held.set_item("min_count", options.min_count)?;
@@ -938,6 +946,16 @@ mod tests;
 #[cfg(test)]
 mod resident_credit {
     use super::*;
+
+    #[test]
+    fn pickle_quotes_only_explicit_aggregation_name_copies() {
+        let mut spec = volas_time::AggSpec::ohlcv();
+        assert_eq!(aggregation_copy_bytes(&spec), (0, 0));
+        spec.set("volume", volas_time::Agg::Sum);
+        let bytes = size_of::<(String, volas_time::Agg)>() + 6;
+        assert_eq!(aggregation_copy_bytes(&spec), (1, bytes as u128));
+        assert_eq!(spec.assignments().by_name, [("volume".into(), volas_time::Agg::Sum)]);
+    }
 
     #[test]
     fn restored_frame_owns_the_decoded_column_charge_until_drop() {

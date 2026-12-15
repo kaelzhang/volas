@@ -9,6 +9,7 @@ use crate::raw::smoothing::SmoothingCodec;
 use volas_core::{NanPolicy, Reduction, Result, VolasError};
 use crate::{Clock, IndicatorOptions};
 
+pub(super) const TAG_BETA: u32 = 55;
 pub(super) const TAG_WINDOW_REDUCTION: u32 = 5;
 pub(super) const TAG_CORRELATION: u32 = 27;
 pub(super) const TAG_RECURSIVE_PPO: u32 = 7;
@@ -109,6 +110,7 @@ impl IndicatorKernel {
     fn static_meta(&self) -> KernelMeta {
         let inputs = match self {
             Self::Volatility(_)
+            | Self::Rsv { .. }
             | Self::Stochastic { rsi_period: None, .. }
             | Self::StochasticMomentum { .. }
             | Self::Kdj { .. }
@@ -490,7 +492,10 @@ impl IndicatorKernel {
                 (1.0, 0.0)
             }
             Self::Volatility(codec) => {
-                let (kind, atr, ema, mult) = codec.parameters().ok_or_else(invalid_state)?;
+                let (kind, atr, ema, mult) = codec.parameters().map_err(|error| match error {
+                    VolasError::Value(ref message) if message == crate::missing::ROLLING_WINDOW_ERR => invalid_state(),
+                    error => error,
+                })?;
                 args[..3].copy_from_slice(&[kind, atr, ema]);
                 (2.0, mult)
             }
@@ -557,6 +562,12 @@ impl IndicatorKernel {
                 args[..7].copy_from_slice(&[fast_period, fast_kind, slow_period, slow_kind,
                     signal_period, signal_kind, usize::from(histogram)]);
                 (12.0, 0.0)
+            }
+            Self::Rsv { period } => {
+                crate::column_kernel::period(period)?;
+                args[0] = period;
+                args[8] = 1;
+                (13.0, 0.0)
             }
             Self::Stochastic { period, stages, rsi_period } => {
                 crate::column_kernel::period(period)?;
@@ -781,7 +792,7 @@ impl IndicatorKernel {
                     Self::IntradayMomentum { .. } => 51.0,
                     Self::EaseOfMovement { .. } => 52.0,
                     Self::WilliamsVariableAccumulationDistribution { .. } => 54.0,
-                    _ => 55.0,
+                    _ => f64::from(TAG_BETA),
                 };
                 (tag, 0.0)
             }

@@ -254,7 +254,7 @@ fn bollinger_extreme_windows_advance_moments_with_linear_work() {
     let mut seeds = [RingSeed::default()];
     codec.seed_ring(&pass.after, &mut seeds).unwrap();
     let bytes = RingBuffer::required_bytes(&layouts).unwrap();
-    let mut ring_workspace = StateWorkspace::admit_host("wide Bollinger ring", 0, bytes).unwrap();
+    let mut ring_workspace = StateWorkspace::admit("wide Bollinger ring", 0, bytes, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut admitted = ring_workspace.claim(1, bytes).unwrap();
     let write = |snapshot: RingSnapshot<'_>, words: &mut [f64]| {
         volas_compute::write_ring_state(snapshot, 0..1, words)

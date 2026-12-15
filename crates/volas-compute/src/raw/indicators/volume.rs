@@ -23,11 +23,8 @@ impl CumulativeVolume {
         Ok(match self {
             Self::Ad => (0, 0, 0),
             Self::AdOsc { fast, slow } => {
-                if fast == 0 || slow == 0 {
-                    return Err(volas_core::VolasError::Value(
-                        "window must be at least 1".into(),
-                    ));
-                }
+                crate::column_kernel::period(fast)?;
+                crate::column_kernel::period(slow)?;
                 (1, fast, slow)
             }
             Self::Obv => (2, 0, 0),
