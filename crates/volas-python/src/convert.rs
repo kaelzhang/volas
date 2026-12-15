@@ -15,7 +15,6 @@ use volas_core::{
 
 use crate::array_like::NumpyKind;
 use crate::cell_scalar::{try_real_parameter, CellScalar, RealParameter};
-use crate::coerce::applies;
 use crate::errors::pyerr;
 use crate::scalar::{na, LabelError, PyTimestamp};
 use crate::series::PySeries;
@@ -316,34 +315,6 @@ pub(crate) fn borrowed<'py, T: pyo3::PyClass>(v: &Bound<'py, PyAny>) -> PyResult
 /// The error for a masked NumPy scalar used as a position.
 fn masked_position() -> PyErr {
     crate::errors::type_err("a masked value is not a position; a missing value names no row")
-}
-
-/// A list of integer positions ([`position_key`], element by element), `None` when
-/// `key` is no sequence of integers. A plain int64 NumPy array is read by its own
-/// layout, without a Python object per element.
-pub(crate) fn position_list(key: &Bound<'_, PyAny>) -> PyResult<Option<Vec<isize>>> {
-    if key.is_exact_instance_of::<numpy::PyUntypedArray>() {
-        if let Some(a) = crate::numpy_input::numpy_input::<i64>(key)? {
-            // a position past `isize` saturates: it is out of range, as `norm_idx` says
-            let saturate = |i: i64| isize::try_from(i).unwrap_or(if i < 0 { isize::MIN } else { isize::MAX });
-            return a.map("row positions", saturate).map(Some);
-        }
-    }
-    // Each item is converted as it is read: no Python object is kept per position. An
-    // item's own error (a bool, a masked scalar) is the caller's, never "no positions".
-    let mut refused = None;
-    let read = |item: Bound<'_, PyAny>| {
-        Ok(match position_key(&item) {
-            Ok(Some(i)) => std::ops::ControlFlow::Continue(Some(i)),
-            Ok(None) => std::ops::ControlFlow::Break(()),
-            Err(error) => {
-                refused = Some(error);
-                std::ops::ControlFlow::Break(())
-            }
-        })
-    };
-    let positions = applies(crate::sequence::sequence_with(key, "row positions", read))?.flatten();
-    refused.map_or(Ok(positions), Err)
 }
 
 /// A positional slice resolved over `len` items, its bounds read through

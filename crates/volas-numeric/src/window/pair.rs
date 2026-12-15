@@ -14,8 +14,7 @@ pub enum PairStatistic {
     Correlation,
 }
 
-/// Pair sums with optional request-owned spill storage.
-#[derive(Default)]
+/// Pair sums with request-owned spill storage.
 pub struct SlidingPairState<'a> {
     n: usize,
     inf_count: usize,
@@ -27,8 +26,8 @@ pub struct SlidingPairState<'a> {
 }
 
 impl<'a> SlidingPairState<'a> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
-        let empty = || WideExpansion::with_budget(budget);
+    pub fn with_budget(budget: &'a SpillBudget) -> Self {
+        let empty = || WideExpansion::with_budget(Some(budget));
         Self {
             n: 0,
             inf_count: 0,
@@ -51,29 +50,39 @@ impl<'a> SlidingPairState<'a> {
         if row.0.is_nan() || row.1.is_nan() {
             return Ok(());
         }
-        self.n = if enter { self.n + 1 } else { self.n - 1 };
+        let next_count = if enter { self.n + 1 } else { self.n - 1 };
         if !row.0.is_finite() || !row.1.is_finite() {
+            self.n = next_count;
             self.inf_count = if enter { self.inf_count + 1 } else { self.inf_count - 1 };
             return Ok(());
         }
         let (x, y) = row;
         let signed_x = Wide::of(if enter { x } else { -x });
         let signed_y = Wide::of(if enter { y } else { -y });
-        self.sx.try_add_bounded(signed_x)?;
-        self.sy.try_add_bounded(signed_y)?;
-        self.sxy
-            .try_add_float_product_bounded(signed_x, Wide::of(y))?;
+        let x = Some(Wide::of(x));
+        let y = Some(Wide::of(y));
+        let sx = self.sx.prepare_accumulation(signed_x, None)?;
+        let sy = self.sy.prepare_accumulation(signed_y, None)?;
+        let sxy = self.sxy.prepare_accumulation(signed_x, y)?;
         if correlation {
-            self.sxx
-                .try_add_float_product_bounded(signed_x, Wide::of(x))?;
-            self.syy
-                .try_add_float_product_bounded(signed_y, Wide::of(y))?;
+            let sxx = self.sxx.prepare_accumulation(signed_x, x)?;
+            let syy = self.syy.prepare_accumulation(signed_y, y)?;
+            self.sxx.commit_accumulation(sxx, signed_x, x);
+            self.syy.commit_accumulation(syy, signed_y, y);
         }
+        self.sx.commit_accumulation(sx, signed_x, None);
+        self.sy.commit_accumulation(sy, signed_y, None);
+        self.sxy.commit_accumulation(sxy, signed_x, y);
+        self.n = next_count;
         Ok(())
     }
 
     pub fn try_read(&self, statistic: PairStatistic) -> Result<f64, SpillExhausted> {
-        if self.inf_count != 0 {
+        let enough = match statistic {
+            PairStatistic::Covariance(ddof) => self.n > ddof,
+            PairStatistic::Correlation => self.n >= 2,
+        };
+        if self.inf_count != 0 || !enough {
             return Ok(f64::NAN);
         }
         charge_statistic(
@@ -145,7 +154,7 @@ mod tests {
 
     fn correlation(x: &[f64], y: &[f64]) -> f64 {
         let budget = SpillBudget::new(1 << 20);
-        let mut pair = SlidingPairState::with_budget(Some(&budget));
+        let mut pair = SlidingPairState::with_budget(&budget);
         for (&x, &y) in x.iter().zip(y) {
             pair.try_update((x, y), true, true).unwrap();
         }

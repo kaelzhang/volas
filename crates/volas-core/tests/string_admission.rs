@@ -274,7 +274,7 @@ fn compare_str_scalar_and_check_writes_string_atomicity() {
         Err(VolasError::DType(_))
     ));
 
-    // Multiple writes to the same Str column in one batch + data_row_after + land.
+    // Multiple writes to the same string column keep the final cell value.
     let mut df = DataFrame::new(
         vec!["s".into(), "x".into()],
         vec![
@@ -298,12 +298,12 @@ fn compare_str_scalar_and_check_writes_string_atomicity() {
             },
         ], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    let after = batch.data_row_after(1).unwrap();
+    batch.land();
+    let after = df.slice_rows(1, 2, volas_core::SliceMode::ReadOnly).unwrap();
     assert!(after
         .column("s")
         .unwrap()
         .equals(&Column::str(vec!["q".into()])));
-    batch.land();
     assert!(df
         .column("s")
         .unwrap()
@@ -617,7 +617,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(df.slice_data(0, 2), Err(VolasError::Memory(_))));
-    assert!(matches!(df.data_rows(0, 2), Err(VolasError::Memory(_))));
+    assert!(matches!(df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Memory(_))));
     assert!(matches!(
         df.admit_slice_bytes(0, 2),
         Err(VolasError::Memory(_))

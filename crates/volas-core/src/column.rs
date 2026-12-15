@@ -210,7 +210,6 @@ mod groups;
 pub use groups::{FoldPlan, RowGroups};
 mod export;
 pub use export::ColumnExport;
-pub(crate) use export::F64Export;
 mod ops;
 pub use ops::{arith_f64, bitwise_dtype_error};
 mod gather;

@@ -156,8 +156,13 @@ impl ExportPlan {
 
     /// Admit the peak against the host under `role`, before any buffer exists;
     /// then build by the plan.
-    pub(crate) fn admit(self, role: &str) -> PyResult<Build> {
-        crate::pyheap::admit_objects(self.cells, self.peak(), role)?;
+    pub(crate) fn admit(self, role: &'static str) -> PyResult<Build> {
+        self.admit_in(role, &volas_core::MemoryBudget::host_default())
+    }
+
+    /// Admit the same plan against the caller's export budget.
+    pub(crate) fn admit_in(self, role: &'static str, budget: &volas_core::MemoryBudget) -> PyResult<Build> {
+        budget.check_transient(self.cells, self.peak(), role).map_err(crate::pyerr)?;
         let listed: Vec<Buffer> = self
             .steps
             .into_iter()

@@ -15,12 +15,6 @@ fn sample() -> DataFrame {
 }
 
 #[test]
-fn matrix_shape_overflow_is_refused_before_allocation() {
-    let error = reserve_matrix(0i64, usize::MAX, 2).unwrap_err();
-    assert!(matches!(error, VolasError::Memory(message) if message.contains("matrix cells")));
-}
-
-#[test]
 fn build_and_access() {
     let df = sample();
     assert_eq!(df.height(), 3);
@@ -111,11 +105,11 @@ fn set_index_moves_column_out() {
 }
 
 #[test]
-fn row_major_export() {
+fn float64_column_export_preserves_frame_values_and_missing_cells() {
     let df = sample();
-    let (data, h, w) = df.to_row_major_f64().unwrap();
-    assert_eq!((h, w), (3, 2));
-    assert_eq!(data, vec![1.0, 10.0, 2.0, 20.0, 3.0, 30.0]);
+    assert_eq!((df.height(), df.width()), (3, 2));
+    assert_eq!(df.columns()[0].to_f64_vec().unwrap(), [1.0, 2.0, 3.0]);
+    assert_eq!(df.columns()[1].to_f64_vec().unwrap(), [10.0, 20.0, 30.0]);
     let na_df = DataFrame::new(
         vec!["i".into(), "b".into(), "t".into()],
         vec![
@@ -140,10 +134,10 @@ fn row_major_export() {
         None,
     )
     .unwrap();
-    let (d2, _, _) = na_df.to_row_major_f64().unwrap();
-    assert_eq!(d2[0], 1.0);
-    assert!(d2[3].is_nan() && d2[4].is_nan() && d2[5].is_nan());
-    assert_eq!(d2[6], 3.0);
+    let numeric = na_df.columns().iter().map(Column::to_f64_vec).collect::<Result<Vec<_>>>().unwrap();
+    assert_eq!(numeric[0][0], 1.0);
+    assert!(numeric.iter().all(|column| column[1].is_nan()));
+    assert_eq!(numeric[0][2], 3.0);
 }
 
 #[test]

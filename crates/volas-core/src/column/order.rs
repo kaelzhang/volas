@@ -206,15 +206,6 @@ impl Column {
         Ok(out)
     }
 
-    /// Dense boolean membership mask: `true` where the cell matches any entry in `values`.
-    ///
-    /// Exact integer values match across numeric widths and `Bool`; `NA` matches
-    /// only when `values` contains `NA`, and valid `NaN` matches valid `NaN`.
-    #[doc(hidden)]
-    pub fn isin(&self, values: &Column, budget: &mut MemoryBudget) -> Result<Column> {
-        self.isin_many(std::slice::from_ref(values), budget)
-    }
-
     /// Element-wise membership across one or more probe columns, sharing one
     /// deduplicated [`CellKey`] lookup set.
     #[doc(hidden)]
@@ -688,7 +679,7 @@ mod tests_order_admission {
         let probe = Column::i64((0..64).collect());
         let data = Column::i64((0..4000).collect());
         let mut isin_budget = MemoryBudget::with_cap(Some(4100));
-        let err = data.isin(&probe, &mut isin_budget).unwrap_err();
+        let err = data.isin_many(std::slice::from_ref(&probe), &mut isin_budget).unwrap_err();
         assert!(
             matches!(err, VolasError::Memory(_)),
             "isin should fail: {err:?}"
@@ -785,7 +776,7 @@ mod tests_order_admission {
 
         {
             let _guard = fail_next_alloc_vec(0);
-            let err = col.isin(&probe, &mut budget).unwrap_err();
+            let err = col.isin_many(std::slice::from_ref(&probe), &mut budget).unwrap_err();
             assert!(matches!(err, VolasError::Memory(_)));
         }
         assert_eq!(budget.committed(), 0, "isin leaked committed budget");

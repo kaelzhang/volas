@@ -75,6 +75,24 @@ def test_a_declared_date_column_reads_blank_cells_as_missing(tmp_path):
         volas.read_csv(csv(tmp_path, 't\n NA\n'), parse_dates=['t'])
 
 
+@pytest.mark.parametrize(
+    ("fractional", "whole", "options"),
+    [
+        (b"2262-04-11 23:47:16.8547758085", b"2262-04-11 23:47:16.8547758080", {"parse_dates": ["t"]}),
+        (b"9223372036854775808.5", b"9223372036854775808.0", {"index_col": 0, "date_unit": "ns"}),
+    ],
+)
+def test_csv_datetime_text_prioritizes_subnanosecond_precision_past_range(tmp_path, fractional, whole, options):
+    path = tmp_path / "timestamps.csv"
+    path.write_bytes(b"t,value\n" + fractional + b",7\n")
+    with pytest.raises(volas.PrecisionLossError):
+        volas.read_csv(path, **options)
+
+    path.write_bytes(b"t,value\n" + whole + b",7\n")
+    with pytest.raises(volas.OutOfBoundsError):
+        volas.read_csv(path, **options)
+
+
 def test_tz_takes_a_tzinfo(tmp_path):
     path = csv(tmp_path, 'date,close\n2024-01-01,10.0\n')
     by_name = volas.read_csv(path, index_col='date', tz='Asia/Shanghai')

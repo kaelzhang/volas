@@ -3,6 +3,8 @@
 //! across `frame_construct` / `frame_reduce` / `frame_transform` / `frame_reshape`
 //! / `frame_io` / `frame_repr` / `frame_access` / `frame_index` / `frame_window`.
 
+use std::borrow::Cow;
+
 use volas_core::ColumnView;
 
 use pyo3::prelude::*;
@@ -18,7 +20,6 @@ use crate::coerce::pyany_to_column;
 use crate::convert::borrowed;
 use crate::errors::pyerr;
 use crate::frame_index::Labels;
-use crate::series::PySeries;
 use crate::series_support::{
     needs_replacement, require_aligned, select_output_bytes, select_with_budget, FillScalar,
 };
@@ -42,43 +43,12 @@ pub(crate) struct Fresh<'a> {
     /// The visible rows `[start, start + len)`; the whole frame when not windowed.
     start: usize,
     len: usize,
-    /// The visible rows as their own frame, sliced on first use (windowed only).
-    view: std::sync::OnceLock<DataFrame>,
 }
 
-impl std::ops::Deref for Fresh<'_> {
-    type Target = DataFrame;
-    fn deref(&self) -> &DataFrame {
-        let physical = self.frame.frame();
-        if self.start == 0 && self.len == physical.height() {
-            return physical;
-        }
-        self.view.get_or_init(|| {
-            physical
-                .slice_rows(self.start, self.start + self.len, SliceMode::ReadOnly)
-                .expect("visible window admitted in PyDataFrame::read")
-        })
-    }
-}
-
-impl AsRef<DataFrame> for Fresh<'_> {
-    fn as_ref(&self) -> &DataFrame {
-        self
-    }
-}
-
-impl Fresh<'_> {
-    /// The visible rows as an owned frame.
-    pub(crate) fn into_owned(self) -> DataFrame {
-        let physical = self.frame.frame();
-        let whole = self.start == 0 && self.len == physical.height();
-        match self.view.into_inner() {
-            Some(view) => view,
-            None if whole => physical.clone(),
-            None => physical
-                .slice_rows(self.start, self.start + self.len, SliceMode::ReadOnly)
-                .expect("visible window admitted in PyDataFrame::read"),
-        }
+impl<'a> Fresh<'a> {
+    /// Borrow the whole frame or materialize its visible rows on the caller's ledger.
+    pub(crate) fn frame_in(&self, budget: &mut MemoryBudget) -> PyResult<Cow<'a, DataFrame>> {
+        visible_frame_in(self.frame.frame(), self.range(), budget)
     }
 
     /// The physical live frame the visible rows are part of (a windowed frame's hidden
@@ -102,6 +72,21 @@ impl Fresh<'_> {
     /// The number of visible rows.
     pub(crate) fn rows(&self) -> usize {
         self.len
+    }
+}
+
+/// The common materialization boundary for a borrowed row window.
+pub(crate) fn visible_frame_in<'a>(
+    frame: &'a DataFrame,
+    (start, len): (usize, usize),
+    budget: &mut MemoryBudget,
+) -> PyResult<Cow<'a, DataFrame>> {
+    if start == 0 && len == frame.height() {
+        Ok(Cow::Borrowed(frame))
+    } else {
+        frame.slice_rows_in_budget(start, start + len, SliceMode::ReadOnly, budget)
+            .map(Cow::Owned)
+            .map_err(pyerr)
     }
 }
 
@@ -266,11 +251,7 @@ impl PyDataFrame {
     pub(crate) fn read(&self) -> PyResult<Fresh<'_>> {
         self.require_fresh()?;
         let (start, len) = self.logical_range();
-        let frame = self.inner.frame();
-        if start != 0 || len != frame.height() {
-            frame.admit_slice_bytes(start, start + len).map_err(pyerr)?;
-        }
-        Ok(Fresh { frame: &self.inner, start, len, view: std::sync::OnceLock::new() })
+        Ok(Fresh { frame: &self.inner, start, len })
     }
 
     /// The freshness rule shared by the read gate and the write paths.
@@ -293,28 +274,16 @@ impl PyDataFrame {
         Meta(self)
     }
 
-    /// Extract the final logical extent from its frame owner, carrying its shape.
-    pub(crate) fn present_series(&self, name: String) -> PyResult<PySeries> {
-        let frame = self.inner.frame();
-        let inner = match self.inner.window() {
-            Some(_) => {
-                let (start, len) = self.logical_range();
-                frame.series_rows(name, start, start + len).map_err(pyerr)?
-            }
-            None => frame.series(name).map_err(pyerr)?,
-        };
-        Ok(PySeries { inner })
-    }
-
     /// Element-wise comparison backing `__eq__` / `__ne__`: against another
     /// DataFrame (identical column names + shared index) or a scalar (broadcast),
     /// producing a bool DataFrame. Compared by position; never auto-aligned.
     pub(crate) fn compare(&self, other: &Bound<'_, PyAny>, op: CmpOp) -> PyResult<PyDataFrame> {
         // Compare the logical M views (zero-cost borrow when unbounded) so the
         // result and the operand both span only the visible window.
-        let df = &self.data_view()?;
+        let mut budget = MemoryBudget::host_default();
+        let df = &self.data_view(&mut budget)?;
         if let Some(o) = borrowed::<PyDataFrame>(other)? {
-            let odf = &o.data_view()?;
+            let odf = &o.data_view(&mut budget)?;
             if df.names() != odf.names() {
                 return Err(crate::errors::val_err(
                     "cannot compare DataFrames with different columns",
@@ -325,6 +294,7 @@ impl PyDataFrame {
                 df,
                 volas_core::ColumnOp::Compare,
                 "compared frame bytes",
+                &mut budget,
                 |pos, a| a.compare(&odf.columns()[pos], op).map_err(pyerr),
             )
         } else {
@@ -335,6 +305,7 @@ impl PyDataFrame {
                 df,
                 volas_core::ColumnOp::Compare,
                 "compared frame bytes",
+                &mut budget,
                 |_, c| scalar.compare_column(c, op),
             )
         }
@@ -345,13 +316,8 @@ impl PyDataFrame {
     /// directive column's values as plain data, never continued, as a projection
     /// gives them. Read through the gate; the hidden margin of a windowed frame never
     /// reaches it.
-    pub(crate) fn data_view(&self) -> PyResult<DataFrame> {
-        let view = self.read()?;
-        let (start, len) = view.range();
-        view.physical()
-            .frame()
-            .slice_rows(start, start + len, SliceMode::ReadOnly)
-            .map_err(pyerr)
+    pub(crate) fn data_view(&self, budget: &mut MemoryBudget) -> PyResult<Cow<'_, DataFrame>> {
+        self.read()?.frame_in(budget)
     }
 
     /// Directional fill (`forward` = ffill, else bfill) over every column,
@@ -359,11 +325,13 @@ impl PyDataFrame {
     /// bool / str holes carry directionally too (like the Series version), not
     /// only float NaN. Backs `ffill` / `bfill`.
     pub(crate) fn fill_dir(&self, forward: bool) -> PyResult<PyDataFrame> {
-        let df = &self.data_view()?;
+        let mut budget = MemoryBudget::host_default();
+        let df = &self.data_view(&mut budget)?;
         crate::frame_transform::apply_column_op(
             df,
             volas_core::ColumnOp::Unary(volas_core::UnaryOp::FillDir { forward }),
             "filled frame bytes",
+            &mut budget,
             |_, c| c.fill_dir(forward).map_err(pyerr),
         )
     }
@@ -380,8 +348,9 @@ impl PyDataFrame {
         // Operate on the logical M view (zero-cost borrow when unbounded) so a
         // windowed frame's `cond` is matched against — and the result built from —
         // the visible rows, never the hidden margin.
-        let base = &self.data_view()?;
-        let cond_df = &cond.data_view()?;
+        let mut budget = MemoryBudget::host_default();
+        let base = &self.data_view(&mut budget)?;
+        let cond_df = &cond.data_view(&mut budget)?;
         if cond_df.width() != base.width() || cond_df.height() != base.height() {
             return Err(crate::errors::val_err(
                 "where/mask: `cond` must have the same shape as the frame",
@@ -413,7 +382,6 @@ impl PyDataFrame {
         for (col, keep, fill) in selections() {
             total_bytes = total_bytes.saturating_add(select_output_bytes(col, keep, fill)?);
         }
-        let mut budget = volas_core::MemoryBudget::host_default();
         budget.check_transient(base.height(), total_bytes, "masked frame bytes").map_err(pyerr)?;
         let cols = selections().map(|(col, keep, fill)| {
             select_with_budget(col, keep, fill, &mut budget)
@@ -495,7 +463,7 @@ impl PyDataFrame {
     /// with the rows by the one alignment rule.
     pub(crate) fn assign_cell_mask(&mut self, cond: &PyDataFrame, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let len = self.logical_range().1;
-        let cview = cond.read()?;
+        let cview = cond.data_view(&mut MemoryBudget::host_default())?;
         let frame = self.inner.frame();
         if cview.width() != frame.width() || cview.height() != len {
             return Err(crate::errors::val_err(
@@ -562,11 +530,13 @@ impl PyDataFrame {
     /// `notna`. Reads the column validity (every dtype), so an int/bool/str NA
     /// and a datetime NaT are detected, not just a float NaN.
     pub(crate) fn mask_na(&self, want_na: bool) -> PyResult<PyDataFrame> {
-        let df = &self.data_view()?;
+        let mut budget = MemoryBudget::host_default();
+        let df = &self.data_view(&mut budget)?;
         crate::frame_transform::apply_column_op(
             df,
             volas_core::ColumnOp::Unary(volas_core::UnaryOp::NaMask { present: !want_na }),
             "missing-mask frame bytes",
+            &mut budget,
             |_, c| c.na_mask(!want_na).map_err(pyerr),
         )
     }
@@ -676,6 +646,37 @@ impl PyDataFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_slice_refusal_preserves_data_capacity_and_budget() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let frame = DataFrame::new(
+                vec!["close".into()],
+                vec![Column::f64((0..8000).map(|i| i as f64).collect())],
+                None,
+            ).unwrap();
+            let window = volas_directive::live::WindowState::new(4079, 3921).unwrap();
+            let frame = PyDataFrame::from_parts(LiveFrame::with_window(frame, window).unwrap(), None);
+            let mut budget = MemoryBudget::host_default();
+            let original = frame.inner.frame();
+            let identity = original.columns()[0].storage_identity();
+            let retained = original.allocated_bytes();
+            let (result, fired) = crate::entry_budget::refuse_next_layout(
+                32_632, std::mem::align_of::<f64>(), || frame.data_view(&mut budget),
+            );
+            assert!(fired);
+            assert!(result.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+            assert_eq!(budget.committed(), 0);
+            assert_eq!(frame.revision(), 0);
+            assert_eq!(original.allocated_bytes(), retained);
+            assert_eq!(original.columns()[0].storage_identity(), identity);
+            let visible = frame.data_view(&mut budget).unwrap();
+            assert_eq!(visible.columns()[0].as_f64().unwrap()[0], 3921.0);
+            assert_eq!(budget.committed(), 32_632);
+        });
+    }
+
     use pyo3::exceptions::PyMemoryError;
 
     #[test]

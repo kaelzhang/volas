@@ -30,10 +30,10 @@ fn columns(new_york: bool) -> Vec<Column> {
 fn ingest_layout_has_one_fallible_owner() {
     let new_york = Tz::parse("America/New_York").unwrap();
     let targets = [
-        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc },
-        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "ms", format: None, tz: &new_york },
-        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "ns", format: Some("%Y-%m-%d %H:%M"), tz: &new_york },
-        CastTarget::Datetime { unit: "ms" },
+        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc },
+        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Milliseconds, format: None, tz: &new_york },
+        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Nanoseconds, format: Some("%Y-%m-%d %H:%M"), tz: &new_york },
+        CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Milliseconds },
         CastTarget::DType(DType::Datetime),
     ];
     for target in targets {
@@ -78,23 +78,25 @@ fn ingest_layout_has_one_fallible_owner() {
         let unknown = plan_cast_unbuilt(target, None, 7).unwrap();
         assert_eq!(unknown.persistent_bytes(), 7 * 8 + volas_core::ValiditySpec::Bitmap { rows: 7 }.bytes(), "{target:?}");
     }
-    // Invalid epoch unit is rejected identically by unbuilt planning, target action, and execution.
-    let bad_unit = CastTarget::Ingest {
+    // Unit spelling is checked before an unbuilt or materialized cast target exists.
+    assert!(matches!(volas_core::datetime::EpochUnit::parse("bogus"), Err(VolasError::Value(message))
+        if message.contains("unknown epoch unit")));
+    let target = CastTarget::Ingest {
         errors: volas_core::DatetimeParseErrors::Raise,
         nan_to_na: volas_core::FloatNaNMode::Preserve,
-        unit: "bogus",
+        unit: volas_core::datetime::EpochUnit::Nanoseconds,
         format: None,
         tz: &Tz::Utc,
     };
-    let ints = Column::i64(vec![1, 2]);
-    let planned_err = plan_cast_unbuilt(bad_unit, Some(DType::I64), ints.len()).unwrap_err();
-    let built_err = ints.astype(bad_unit).unwrap_err();
+    let flags = Column::bool(vec![true, false]);
+    let planned_err = plan_cast_unbuilt(target, Some(DType::Bool), flags.len()).unwrap_err();
+    let built_err = flags.astype(target).unwrap_err();
+    assert!(matches!(&built_err, VolasError::DType(_)));
     assert_eq!(planned_err, built_err);
-    assert_eq!(bad_unit.action(&ints).unwrap_err(), built_err);
-    assert_eq!(
-        ints.astype_in_budget(bad_unit, &mut MemoryBudget::with_cap(Some(0))).unwrap_err(),
-        built_err
-    );
+    assert_eq!(target.action(&flags).unwrap_err(), built_err);
+    let mut budget = MemoryBudget::with_cap(Some(0));
+    assert_eq!(flags.astype_in_budget(target, &mut budget).unwrap_err(), built_err);
+    assert_eq!(budget.committed(), 0);
 }
 
 /// Columns holding text-width edge values: halves, negative zero, subnormals, extremes,

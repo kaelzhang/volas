@@ -5,6 +5,28 @@ import os
 from test.host_cap import run_capped
 
 
+def test_pickle_prices_compact_unicode_payload_at_its_widest_character(host_cap_library):
+    result = run_capped("""
+        import sys
+
+        from volas import DataFrame
+
+        small = 'a' * 30_000
+        wide = small + '\U0001f34e'
+        assert len(wide.encode()) < cap < sys.getsizeof(wide)
+        assert DataFrame({'text': [small]}).__reduce__()[1][0]['columns'][0][1] == [small]
+        frame = DataFrame({'text': [wide]})
+        try:
+            frame.__reduce__()
+        except MemoryError as error:
+            assert 'pickle state bytes' in str(error) and str(cap) in str(error)
+        else:
+            raise AssertionError('pickle admitted a Unicode object wider than the host cap')
+        assert frame.iat[0, 0] == wide
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]
+
+
 def test_packed_observations_restore_without_expanding_gaps(host_cap_library):
     result = run_capped("""
         import volas_rs
@@ -94,3 +116,61 @@ def test_nested_windows_restore_independent_observations_and_coordinates():
     restored.append(DataFrame({"close": [6.0]}))
     # The next outer window is [-inf, +inf, 5].
     assert restored[name].to_list() == [5.0]
+
+
+def test_pickle_restores_both_non_default_clocks_and_keeps_absolute_endpoints():
+    import numpy as np
+    import volas_rs
+    from volas import DataFrame
+
+    name = "ema:2"
+    frame = DataFrame({"close": [2., 4., 8., 16.]}, window=2, max_lookback=[name],
+                      ignore_na=False, window_basis="rows", nan_policy="omit")
+    frame[name]
+    _, (state,) = frame.__reduce__()
+    cached, = state["computed"]
+    expected_options = {
+        "recursive_clock": "positions", "window_clock": "positions", "nan_policy": "omit",
+    }
+    assert cached["options"] == expected_options
+    assert cached["state"]["binding"]["covered"][1] == 4
+    assert cached["state"]["binding"]["options"] == expected_options
+
+    restored = volas_rs._unpickle(state)
+    np.testing.assert_allclose(restored[name].to_list(), [19. / 3., 115. / 9.], rtol=1e-15)
+    restored.append(DataFrame({"close": [32.]}))
+    np.testing.assert_allclose(restored[name].to_list(), [115. / 9., 691. / 27.], rtol=1e-15)
+    _, (advanced,) = restored.__reduce__()
+    end = advanced["computed"][0]["state"]["binding"]
+    assert end["covered"][1] == 5
+    assert end["options"] == expected_options
+
+
+def test_pickle_rejects_a_narrow_dispersion_sum_inconsistent_with_its_samples():
+    import numpy as np
+    import pytest
+    import volas_rs
+    from volas import DataFrame
+    from test.harness.continuation import endpoint_with_words, kernel_words
+
+    frame = DataFrame({"close": [1., 3., 5., 7.]})
+    frame["stddev:3"]
+    _, (state,) = frame.__reduce__()
+    cached, = state["computed"]
+    endpoint = cached["state"]
+    assert endpoint["binding"]["covered"] == (0, 4)
+    words = endpoint["words"].copy()
+    body = kernel_words(words)
+    # After the seven two-word counters, the first narrow sum has a high
+    # word, a low word and an exact bit. Its three samples are 3, 5 and 7.
+    np.testing.assert_array_equal(body[14:17].view(np.uint64),
+                                  np.array([15., 0., 1.]).view(np.uint64))
+    body[14] = 16.
+    forged = dict(state, computed=[dict(cached, state=endpoint_with_words(endpoint, words))])
+    with pytest.raises(ValueError, match=r'continuation is not its own.*"state"'):
+        volas_rs._unpickle(forged)
+
+    restored = volas_rs._unpickle(state)
+    restored.append(DataFrame({"close": [9.]}))
+    # The population standard deviation of 5, 7, 9 is sqrt(8 / 3).
+    np.testing.assert_allclose(restored["stddev:3"].to_list()[-1], np.sqrt(8. / 3.), rtol=1e-15)

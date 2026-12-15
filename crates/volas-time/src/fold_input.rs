@@ -79,13 +79,8 @@ pub(crate) struct BarReduction<'a> {
     columns: PlanSlot,
 }
 
-/// A bar reduced to the output schema and labelled on the aggregate's grid.
-pub(crate) struct ReducedBar {
-    rows: DataFrame,
-}
-
 impl BarReduction<'_> {
-    pub(crate) fn execute(self, index: Index, admitted: &mut AdmittedPlan) -> Result<ReducedBar> {
+    pub(crate) fn execute(self, index: Index, admitted: &mut AdmittedPlan) -> Result<DataFrame> {
         if index.len() != 1 {
             return Err(schema_error());
         }
@@ -93,9 +88,7 @@ impl BarReduction<'_> {
         for fold in self.folds {
             columns.push(fold.execute(admitted).map_err(|(_, e)| e)?);
         }
-        Ok(ReducedBar {
-            rows: self.rows.same_schema(columns, index)?,
-        })
+        self.rows.same_schema(columns, index)
     }
 }
 
@@ -226,49 +219,17 @@ impl AdmittedBar<'_, '_> {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn reduced(&self, index: Index) -> Result<ReducedBar> {
-        let mut mat = MaterializationPlan::new("cumulated frame bytes", 1);
-        let plan = self.plan_reduction(&mut mat)?;
-        let mut budget = MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope)?;
-        let bar = plan.execute(index, &mut admitted)?;
-        admitted.finish();
-        scope.commit();
-        Ok(bar)
-    }
-
     pub(crate) fn operation(&self, column: usize) -> Option<CombineOp> {
         self.layout.source.get(column).map(|column| column.op)
     }
 
-    /// Prepare raw row growth against `frame`.
+    /// Bind an admitted bar to a raw row landing.
     pub(crate) fn prepare_append<'f, 'r>(
         &'r self,
         frame: &'f mut DataFrame,
-    ) -> Result<AdmittedAppend<'f, 'r>> {
+    ) -> Result<RowLanding<'f, 'r>> {
         self.layout.check_schema(frame)?;
-        let plan = frame
-            .index()
-            .admit_input(self.rows.index())?
-            .row_plan(0, 0)?;
-        Ok(AdmittedAppend {
-            frame,
-            rows: &self.rows,
-            plan,
-        })
-    }
-}
-
-impl ReducedBar {
-    #[cfg(test)]
-    pub(crate) fn rows(&self) -> &DataFrame {
-        &self.rows
-    }
-
-    pub(crate) fn into_frame(self) -> DataFrame {
-        self.rows
+        RowLanding::for_raw(frame, &self.rows)
     }
 }
 
@@ -276,42 +237,39 @@ fn schema_error() -> VolasError {
     VolasError::Shape("fold admission schema no longer matches its target".into())
 }
 
-/// A checked raw row boundary tied to its bar and destination.
-pub(crate) struct AdmittedAppend<'f, 'r> {
+/// An admitted row sequence bound to its target and index layout.
+pub(crate) struct RowLanding<'f, 'r> {
     frame: &'f mut DataFrame,
     rows: &'r DataFrame,
     plan: RowPlan<'r>,
 }
 
-impl<'f, 'r> AdmittedAppend<'f, 'r> {
+impl<'f, 'r> RowLanding<'f, 'r> {
+    pub(crate) fn for_raw(frame: &'f mut DataFrame, rows: &'r DataFrame) -> Result<Self> {
+        let plan = frame.index().admit_input(rows.index())?.row_plan(0, 0)?;
+        Ok(Self { frame, rows, plan })
+    }
+
     pub(crate) fn replaces(&self) -> bool {
         self.plan.replaces()
     }
 
-    pub(crate) fn reserve(self, budget: &mut MemoryBudget) -> Result<ReservedAppend<'f, 'r>> {
-        let Self { frame, rows, plan } = self;
-        let prepared = frame.prepare_row_append(rows, true, &plan, budget)?;
-        Ok(ReservedAppend {
-            frame,
-            rows,
-            prepared: (plan, prepared),
-        })
+    /// Additional allocation at preparation, and total retained target capacity.
+    pub(crate) fn quote(&self, budget: &mut MemoryBudget) -> Result<(u128, u128)> {
+        let layout = self.frame.row_growth_layout_in_budget(self.rows, self.replaces(), budget)?;
+        let current = DataFrame::allocated_union_bytes_in_budget([&*self.frame], budget)?;
+        Ok((layout.peak_bytes.saturating_sub(current), layout.retained_bytes))
     }
-}
 
-/// A raw row whose storage and index growth have been reserved.
-pub(crate) struct ReservedAppend<'f, 'r> {
-    frame: &'f mut DataFrame,
-    rows: &'r DataFrame,
-    prepared: (RowPlan<'r>, PreparedRowAppend),
-}
-
-impl ReservedAppend<'_, '_> {
-    pub(crate) fn land(self) {
-        let (plan, prepared) = self.prepared;
-        self.frame.commit_prepared_rows(self.rows, true, plan, prepared);
+    pub(crate) fn prepare(
+        self,
+        budget: &mut MemoryBudget,
+    ) -> Result<PreparedRowAppend<'f, 'r>> {
+        self.frame.prepare_row_append(self.rows, true, self.plan, budget)
     }
 }
 
 mod bound;
 pub(crate) use bound::CheckpointFold;
+#[cfg(test)]
+pub(crate) use bound::PreparedCheckpoint;

@@ -561,34 +561,11 @@ fn t3_pass_with<const TESTED: bool, const BOUNDED: bool>(
     Ok(out)
 }
 
-/// Final DEMA state `[e0, e1]` (the two cascaded EMAs as of the last row), or `None` if
-/// unseeded.
-pub(crate) fn dema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
-    let e = kernels::ema_cascade_final::<2>(data, period)?;
-    Some(e.to_vec())
-}
-
-/// Final TEMA state `[e0, e1, e2]`, or `None` if unseeded.
-pub(crate) fn tema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
-    let e = kernels::ema_cascade_final::<3>(data, period)?;
-    Some(e.to_vec())
-}
-
 pub(super) fn t3_of(period: usize, vfactor: f64, e: &[f64; 6]) -> f64 {
     T3::new(period, vfactor).combine(e)
 }
 
 /// Final T3 state `[e0..e5]`, or `None` if unseeded.
-pub(crate) fn t3_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
-    let stage = t3_stage(period);
-    let e = if smoothing::weighted_prices_in_range(data.iter().copied()) {
-        kernels::cascade_final::<6>(data, period, move |p, x| stage.plain(p, x))
-    } else {
-        kernels::cascade_final::<6>(data, period, move |p, x| stage.step(p, x))
-    }?;
-    Some(e.to_vec())
-}
-
 /// Scalar single-row DEMA step: the value at `row` from `state = [e0, e1]`,
 /// zero-alloc and bit-identical to one Vec-kernel iteration (same `ema_cascade_step`
 /// lattice + `2·e0 − e1` combine). The carried `state` is as-of `row-1`; the cascade as

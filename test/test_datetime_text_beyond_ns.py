@@ -166,3 +166,38 @@ def test_creating_an_instant_just_outside_the_axis_reports_precision_loss(text, 
     path.write_text(f"stamp\n{text}\n")
     with pytest.raises(PrecisionLossError):
         read_csv(path, parse_dates=["stamp"])
+
+
+@pytest.mark.parametrize("text,epoch", [
+    ("2262-04-11T23:47:16.8547758085", "9223372036854775808.5"),
+    ("1677-09-21T00:12:43.1452241915", "-9223372036854775808.5"),
+    ("2400-01-01T00:00:00.0000000001", "13569465600000000000.1"),
+])
+def test_fractional_calendar_and_epoch_text_report_precision_before_range(text, epoch, tmp_path):
+    for format in (None, "%Y-%m-%dT%H:%M:%S%.f"):
+        with pytest.raises(PrecisionLossError):
+            to_datetime([text], format=format, errors="raise")
+        assert to_datetime([text], format=format, errors="coerce").to_list() == [NA]
+
+    path = tmp_path / "date.csv"
+    path.write_text(f"stamp,value\n{text},1\n")
+    with pytest.raises(PrecisionLossError):
+        read_csv(path, parse_dates=["stamp"])
+    path.write_text(f"stamp,value\n{epoch},1\n")
+    with pytest.raises(PrecisionLossError):
+        read_csv(path, index_col="stamp", date_unit="ns")
+
+
+@pytest.mark.parametrize("text,epoch", [
+    ("1677-09-21T00:12:43.1452241920", "-9223372036854775808.0"),
+    ("2262-04-11T23:47:16.8547758080", "9223372036854775808.0"),
+])
+def test_exact_sentinel_and_out_of_range_instants_raise_overflow(text, epoch, tmp_path):
+    for format in (None, "%Y-%m-%dT%H:%M:%S%.f"):
+        for errors in ("raise", "coerce"):
+            with pytest.raises(OverflowError):
+                to_datetime([text], format=format, errors=errors)
+    path = tmp_path / "date.csv"
+    path.write_text(f"stamp,value\n{epoch},1\n")
+    with pytest.raises(OverflowError):
+        read_csv(path, index_col="stamp", date_unit="ns")

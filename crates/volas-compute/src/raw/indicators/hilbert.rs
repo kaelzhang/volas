@@ -192,34 +192,6 @@ impl TrendModeRun {
 
 }
 
-/// Final state for `MAMA`/`FAMA`: core ‖ `[mama, fama, prev_phase, scale]`. The adaptive
-/// `alpha` is a pure function of the (carried) core's `i1`/`q1`, so only the two
-/// running averages and the previous phase are carried. `None` under the warm-up.
-pub(crate) fn mama_final_state(price: &[f64], fast_limit: f64, slow_limit: f64) -> Option<Vec<f64>> {
-    let n = price.len();
-    if n <= PERIOD_START {
-        return None;
-    }
-    let mut core = HtCoreState::seed(price, PERIOD_START);
-    let mut average = MamaState::default();
-    for today in PERIOD_START..n {
-        let b = core.step(price, today);
-        mama_step(
-            &b,
-            price[today],
-            fast_limit,
-            slow_limit,
-            &mut average,
-        );
-    }
-    Some(core.serialize_with_tail(&average.words()))
-}
-
-/// Extract the unscaled MAMA value from a serialized MAMA state.
-pub(crate) fn mama_value_from_state(state: &[f64]) -> Option<f64> {
-    Some(MamaState::read_in::<false>(state.get(CORE_STATE_LEN..)?)?.value(false))
-}
-
 /// Dimensionless adaptive smoothing factor `alpha` from the Hilbert core's
 /// `q1 / i1` ratio and previous phase; never depends on the price scale.
 #[inline(always)]

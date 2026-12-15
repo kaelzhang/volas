@@ -177,6 +177,9 @@ pub struct RingSeed<'a> {
     pub tails: [Option<RingTail<'a>>; 8],
     pub positions: &'a [f64],
     pub kernel: &'a [f64],
+    /// Rebuild an admitted kernel suffix from authenticated retained rows.
+    #[doc(hidden)]
+    pub initialize_suffix: Option<fn(RingSeed<'_>, &mut [f64])>,
 }
 
 impl RingSeed<'_> {
@@ -311,7 +314,11 @@ impl Node {
     fn seed(&mut self, seed: RingSeed<'_>, words: &mut [f64], validity: &mut [u32]) {
         self.last.count = seed.positions.len();
         self.last.next = self.last.count;
-        self.kernel_len = seed.kernel.len();
+        self.kernel_len = if seed.initialize_suffix.is_some() {
+            self.layout.kernel_words
+        } else {
+            seed.kernel.len()
+        };
         let span = self.layout.span();
         for (slot, tail) in seed.tails.iter().enumerate() {
             if let Some(tail) = tail {
@@ -334,9 +341,12 @@ impl Node {
         let kernel = self.kernel_at();
         words[kernel..][..seed.kernel.len()].copy_from_slice(seed.kernel);
         let previous = self.kernel_slot(self.previous.kernel);
-        words[previous..][..seed.kernel.len()].copy_from_slice(seed.kernel);
+        if let Some(initialize) = seed.initialize_suffix {
+            initialize(seed, &mut words[kernel + seed.kernel.len()..kernel + self.kernel_len]);
+        }
+        words.copy_within(kernel..kernel + self.kernel_len, previous);
         #[cfg(volas_test_work)]
-        record_traffic(seed.positions.len() + 2 * seed.kernel.len(), 2 * seed.positions.len() + 2 * seed.kernel.len());
+        record_traffic(seed.positions.len() + 2 * self.kernel_len, 2 * seed.positions.len() + 2 * self.kernel_len);
     }
 
     fn track(&self, slot: usize) -> usize {

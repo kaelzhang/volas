@@ -17,11 +17,10 @@
 
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use pyo3::PyTypeInfo;
 use volas_core::{Column, ColumnView, Index, IndexKind, StrBuffer, Validity};
 
-use crate::errors::pyerr;
 use crate::scalar::PyTimestamp;
 
 /// One pointer slot of a list or an object array.
@@ -190,20 +189,22 @@ struct Sizes {
     digit_bits: u32,
     ascii_header: u128,
     compact_header: u128,
+    list_header: u128,
     tuple_pair: u128,
     gc_header: u128,
     timestamp: u128,
     dict_header: u128,
+    dict_object: u128,
     dict_entry: u128,
     dict_unicode_entry: u128,
 }
 
 #[derive(Clone, Copy)]
-struct Layout { alloc: Allocator, sizes: Sizes }
+pub(crate) struct Layout { alloc: Allocator, sizes: Sizes }
 
 static LAYOUT: PyOnceLock<Layout> = PyOnceLock::new();
 
-fn layout(py: Python<'_>) -> PyResult<Layout> {
+pub(crate) fn layout(py: Python<'_>) -> PyResult<Layout> {
     if let Some(cached) = LAYOUT.get(py) {
         return Ok(*cached);
     }
@@ -249,10 +250,12 @@ impl Sizes {
             digit_bits: sys.getattr("int_info")?.getattr("bits_per_digit")?.extract()?,
             ascii_header: size(PyString::new(py, "").as_any())?.saturating_sub(1),
             compact_header: size(&latin)?.saturating_sub(3),
+            list_header: size(PyList::empty(py).as_any())?,
             tuple_pair,
             gc_header,
             timestamp: ts_basic + ts_gc,
             dict_header,
+            dict_object,
             dict_entry,
             dict_unicode_entry: unicode.saturating_sub(8).saturating_sub(dict_header) / 5,
         })
@@ -260,6 +263,39 @@ impl Sizes {
 }
 
 impl Layout {
+    pub(crate) fn pickle_dict(&self, keys: &[&str]) -> u128 {
+        whole(self.alloc.object(self.sizes.dict_object))
+            + self.dict_peak(keys.len(), keys.iter().map(|key| self.pickle_text(key)).sum(), true)
+    }
+
+    pub(crate) fn pickle_tuple(&self, count: usize) -> u128 {
+        if count == 0 { return 0; }
+        let bytes = self.sizes.tuple_pair - 2 * POINTER + count as u128 * POINTER;
+        whole(self.alloc.object(bytes))
+    }
+
+    pub(crate) fn pickle_list(&self, count: usize) -> u128 {
+        let slots = if count == 0 { 0 } else { self.alloc.object(count as u128 * POINTER) };
+        whole(self.alloc.object(self.sizes.list_header) + slots)
+    }
+
+    pub(crate) fn pickle_text(&self, value: &str) -> u128 {
+        whole(self.str_object(value))
+    }
+
+    pub(crate) fn pickle_integer(&self, value: i128) -> u128 {
+        if (-5..=256).contains(&value) { return 0; }
+        let bits = 128 - value.unsigned_abs().leading_zeros();
+        whole(self.int_of(bits.div_ceil(self.sizes.digit_bits)))
+    }
+
+    pub(crate) fn pickle_typed_object(&self, ty: &Bound<'_, pyo3::types::PyType>) -> PyResult<u128> {
+        let base: u128 = ty.getattr("__basicsize__")?.extract()?;
+        let flags: u64 = ty.getattr("__flags__")?.extract()?;
+        let gc = if flags & HAVE_GC != 0 { self.sizes.gc_header } else { 0 };
+        Ok(whole(self.alloc.object(base + gc)))
+    }
+
     #[inline]
     fn int_of(&self, digits: u32) -> u128 {
         self.alloc.object(self.sizes.int_base + self.sizes.int_digit * u128::from(digits))
@@ -280,6 +316,12 @@ impl Layout {
         if chars == 1 && widest < 256 { return 0; }
         let unit = match widest { 0..=0xFF => 1, 0x100..=0xFFFF => 2, _ => 4, };
         self.alloc.object(self.sizes.compact_header + unit * (chars + 1))
+    }
+
+    pub(crate) fn text_list_bytes<'a>(&self, len: usize, values: impl Iterator<Item = &'a str>) -> u128 {
+        let slots = if len == 0 { 0 } else { self.alloc.object(len as u128 * POINTER) };
+        let payload = values.map(|value| self.str_object(value)).sum::<u128>();
+        whole(self.alloc.object(self.sizes.list_header) + slots + payload)
     }
 
     /// Bytes (in [`SHARE`]s) of the int objects `first, first + step, ...` (`len` of them),
@@ -396,11 +438,6 @@ pub(crate) fn dict_peak(py: Python<'_>, n: usize, objects: u128, unicode: bool) 
     Ok(layout(py)?.dict_peak(n, objects, unicode))
 }
 
-/// Admit `bytes` of Python objects and containers for `n` cells under `role`.
-pub(crate) fn admit_objects(n: usize, bytes: u128, role: &str) -> PyResult<()> {
-    volas_core::admit_bytes(n, bytes, role).map_err(pyerr)
-}
-
 /// The heap of boxing each of `names` as a str object ([`text_object`]).
 pub(crate) fn name_objects(py: Python<'_>, names: &[String]) -> PyResult<u128> {
     let layout = layout(py)?;
@@ -484,10 +521,12 @@ mod tests {
         digit_bits: 30,
         ascii_header: 40,
         compact_header: 56,
+        list_header: 56,
         tuple_pair: 56,
         gc_header: 16,
         timestamp: 48,
         dict_header: 32,
+        dict_object: 64,
         dict_entry: 24,
         dict_unicode_entry: 16,
     };

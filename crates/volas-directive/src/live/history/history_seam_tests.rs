@@ -170,7 +170,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         // 4. Restarting one column's history from row 0 on a non-zero-origin frame clears its raw
         // checkpoint in O(1) without rescanning the other state-checkpointed columns.
         let shifted_seed = build_cached(count + 1, 2, 3);
-        let mut carried = shifted_seed.continuation().unwrap();
+        let mut carried = shifted_seed.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         carried.source_history.spans[0].rows.start = 0;
         for meta in &mut carried.computed {
             meta.since = 0;
@@ -320,7 +320,7 @@ fn installing_a_computed_role_releases_only_its_raw_lead() {
     source
         .set_data_column_in("peer", Column::f64(vec![20.0, 21.0, 22.0, 23.0]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    let mut carried: LiveContinuation = continued.continuation().unwrap();
+    let mut carried: LiveContinuation = continued.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let peer = Column::f64(vec![17.0, 18.0, 19.0]);
     carried.lead.push(("peer".into(), peer.clone()));
     carried.source_history.spans[0].rows.start = 0;
@@ -348,14 +348,14 @@ fn installing_a_computed_role_releases_only_its_raw_lead() {
         &mut MemoryBudget::host_default(),
     )
     .unwrap();
-    let saved = df.continuation().unwrap();
+    let saved = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(df.is_computed("x") && df.is_computed("m"));
     assert_eq!(saved.lead, [("peer".into(), peer.clone())]);
     assert_eq!(df.computed_checkpoint("m"), Some(&checkpoint));
 
     df.set_data_column_in("x", Column::f64(vec![30.0, 31.0, 32.0, 33.0]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    let saved = df.continuation().unwrap();
+    let saved = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!df.is_computed("x") && df.is_computed("m"));
     assert_eq!(saved.lead, [("peer".into(), peer)]);
     assert_eq!(df.computed_checkpoint("m"), Some(&checkpoint));

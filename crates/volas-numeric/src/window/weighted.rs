@@ -2,7 +2,6 @@
 
 use crate::exact::{Csum, RecoveryBox};
 use crate::ieee::shift;
-use crate::partials::BudgetRef;
 use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
@@ -21,23 +20,17 @@ enum WmaMode<'a> {
     Wide { sum: RecoveryBox<'a, WideExpansion<'a>>, wsum: RecoveryBox<'a, WideExpansion<'a>> },
 }
 
-/// Sliding WMA with an optional request-owned expansion allowance.
+/// Sliding WMA with a request-owned expansion allowance.
 pub struct SlidingWmaState<'a> {
-    budget: Option<&'a SpillBudget>,
+    budget: &'a SpillBudget,
     mode: WmaMode<'a>,
     nonfinite: NonFinite,
     next_row: usize,
     seg_end: usize,
 }
 
-impl Default for SlidingWmaState<'_> {
-    fn default() -> Self {
-        Self::with_budget(None)
-    }
-}
-
 impl<'a> SlidingWmaState<'a> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+    pub fn with_budget(budget: &'a SpillBudget) -> Self {
         Self {
             budget,
             mode: WmaMode::Scaled { exp: 0, sum: Csum::default(), wsum: Csum::default() },
@@ -164,8 +157,8 @@ impl<'a> SlidingWmaState<'a> {
     #[inline(never)]
     fn promote_wide(&mut self, i: usize, period: usize, data: &[f64]) -> Result<(), SpillExhausted> {
         let start = i + 1 - period;
-        let mut sum = WideExpansion::with_budget(self.budget);
-        let mut wsum = WideExpansion::with_budget(self.budget);
+        let mut sum = WideExpansion::with_budget(Some(self.budget));
+        let mut wsum = WideExpansion::with_budget(Some(self.budget));
         let mut nonfinite = NonFinite::default();
         charge(period);
         for (offset, &x) in data[start..=i].iter().enumerate() {
@@ -223,32 +216,16 @@ enum LinregMode<'a> {
     Wide { sum_y: RecoveryBox<'a, WideExpansion<'a>>, sum_xy: RecoveryBox<'a, WideExpansion<'a>> },
 }
 
-/// Sliding linear regression sums with an optional request-owned expansion allowance.
+/// Sliding linear regression sums with a request-owned expansion allowance.
 pub struct SlidingLinearState<'a> {
-    budget: Option<BudgetRef<'a>>,
+    budget: &'a SpillBudget,
     mode: LinregMode<'a>,
     next_row: usize,
     seg_end: usize,
 }
 
-impl Default for SlidingLinearState<'_> {
-    fn default() -> Self {
-        Self::with_budget(None)
-    }
-}
-
-impl SlidingLinearState<'static> {
-    pub fn with_shared_budget(budget: std::sync::Arc<SpillBudget>) -> Self {
-        Self::with_budget_ref(Some(BudgetRef::Shared(budget)))
-    }
-}
-
 impl<'a> SlidingLinearState<'a> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
-        Self::with_budget_ref(budget.map(BudgetRef::Borrowed))
-    }
-
-    fn with_budget_ref(budget: Option<BudgetRef<'a>>) -> Self {
+    pub fn with_budget(budget: &'a SpillBudget) -> Self {
         Self {
             budget,
             mode: LinregMode::Scaled { exp: 0, sum_y: Csum::default(), sum_xy: Csum::default() },
@@ -406,8 +383,8 @@ impl<'a> SlidingLinearState<'a> {
         seg_end: usize,
         window: &impl Fn(usize) -> f64,
     ) -> Result<(), SpillExhausted> {
-        let mut sum_y = WideExpansion::with_budget_ref(self.budget.clone());
-        let mut sum_xy = WideExpansion::with_budget_ref(self.budget.clone());
+        let mut sum_y = WideExpansion::with_budget(Some(self.budget));
+        let mut sum_xy = WideExpansion::with_budget(Some(self.budget));
         charge(period);
         for j in 0..period {
             let y = window(j);
@@ -419,8 +396,8 @@ impl<'a> SlidingLinearState<'a> {
         }
         sum_y.compress();
         sum_xy.compress();
-        let sum_y = RecoveryBox::try_new_ref(sum_y, self.budget.clone())?;
-        let sum_xy = RecoveryBox::try_new_ref(sum_xy, self.budget.clone())?;
+        let sum_y = RecoveryBox::try_new(sum_y, self.budget)?;
+        let sum_xy = RecoveryBox::try_new(sum_xy, self.budget)?;
         self.mode = LinregMode::Wide { sum_y, sum_xy };
         self.seg_end = seg_end;
         self.next_row = i + 1;
@@ -432,7 +409,7 @@ impl<'a> SlidingLinearState<'a> {
         match &self.mode {
             LinregMode::Scaled { exp, sum_y, sum_xy } => {
                 let to_wide = |sum: Csum| {
-                    let mut out = WideExpansion::with_budget_ref(self.budget.clone());
+                    let mut out = WideExpansion::with_budget(Some(self.budget));
                     let (hi, lo) = sum.words();
                     let _ = out.try_add_bounded(Wide::new(hi, i64::from(*exp)));
                     if lo != 0.0 {

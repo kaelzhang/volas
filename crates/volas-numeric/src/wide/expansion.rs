@@ -19,29 +19,64 @@ pub(super) fn product_words(a: Wide, b: Wide) -> [Wide; 2] {
 pub(crate) fn grow_product(
     terms: &mut Partials<'_, Wide>, a: Wide, b: Wide,
 ) -> Result<(), SpillExhausted> {
+    match preview_product(terms, a, b) {
+        ProductGrowth::Single(term) => grow_wide(terms, term),
+        ProductGrowth::Inline(words, len) => terms.try_replace(&words[..len]),
+        ProductGrowth::Two(hi, lo) => {
+            terms.try_grow_to(terms.len() + 2)?;
+            grow_wide(terms, hi)?;
+            grow_wide(terms, lo)
+        }
+    }
+}
+
+#[expect(clippy::large_enum_variant, reason = "staging inline terms must not allocate before spill admission")]
+enum ProductGrowth {
+    Single(Wide),
+    Inline([Wide; partials::INLINE + 2], usize),
+    Two(Wide, Wide),
+}
+
+fn preview_product(terms: &Partials<'_, Wide>, a: Wide, b: Wide) -> ProductGrowth {
     let [hi, lo] = product_words(a, b);
     if terms.last().is_some_and(|word| !word.is_finite()) {
-        return grow_wide(terms, hi);
+        return ProductGrowth::Single(hi);
     }
     if hi.is_zero() || lo.is_zero() {
-        return grow_wide(terms, if hi.is_zero() { lo } else { hi });
+        return ProductGrowth::Single(if hi.is_zero() { lo } else { hi });
     }
     let len = terms.len();
-    if len + 2 > terms.capacity() {
-        if len <= partials::INLINE {
-            let mut staged = [Wide::default(); partials::INLINE + 2];
-            staged[..len].copy_from_slice(terms);
-            let (len, tail) = grow_wide_prefix(&mut staged[..len], hi);
-            staged[len] = tail;
-            let len = len + usize::from(!tail.is_zero());
-            let (len, tail) = grow_wide_prefix(&mut staged[..len], lo);
-            staged[len] = tail;
-            return terms.try_replace(&staged[..len + usize::from(!tail.is_zero())]);
-        }
-        terms.try_grow_to(len + 2)?;
+    if len + 2 > terms.capacity() && len <= partials::INLINE {
+        let mut staged = [Wide::default(); partials::INLINE + 2];
+        staged[..len].copy_from_slice(terms);
+        let (len, tail) = grow_wide_prefix(&mut staged[..len], hi);
+        staged[len] = tail;
+        let len = len + usize::from(!tail.is_zero());
+        let (len, tail) = grow_wide_prefix(&mut staged[..len], lo);
+        staged[len] = tail;
+        ProductGrowth::Inline(staged, len + usize::from(!tail.is_zero()))
+    } else {
+        ProductGrowth::Two(hi, lo)
     }
-    grow_wide(terms, hi)?;
-    grow_wide(terms, lo)
+}
+
+pub(super) fn product_capacity(terms: &mut Partials<'_, Wide>, a: Wide, b: Wide) -> usize {
+    match preview_product(terms, a, b) {
+        ProductGrowth::Single(term) => single_capacity(terms, term),
+        ProductGrowth::Inline(_, len) => len,
+        ProductGrowth::Two(..) => terms.len() + 2,
+    }
+}
+
+pub(super) fn single_capacity(terms: &mut Partials<'_, Wide>, term: Wide) -> usize {
+    if term.is_zero() || !term.is_finite() || terms.last().is_some_and(|word| !word.is_finite()) {
+        return terms.len();
+    }
+    if terms.len() < terms.capacity() {
+        return terms.len() + 1;
+    }
+    let (len, tail) = update_wide_prefix(terms, term, false);
+    len + usize::from(!tail.is_zero())
 }
 
 pub(crate) fn grow_wide(partials: &mut Partials<'_, Wide>, term: Wide) -> Result<(), SpillExhausted> {
@@ -59,8 +94,8 @@ pub(crate) fn grow_wide(partials: &mut Partials<'_, Wide>, term: Wide) -> Result
         return partials.try_replace(&[term]);
     }
     if partials.len() == partials.capacity() {
-        let (len, tail) = update_wide_prefix(partials, term, false);
-        partials.try_grow_to(len + usize::from(!tail.is_zero()))?;
+        let capacity = single_capacity(partials, term);
+        partials.try_grow_to(capacity)?;
     }
     let (len, tail) = grow_wide_prefix(partials, term);
     partials.truncate(len);

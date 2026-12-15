@@ -81,11 +81,6 @@ impl KamaState {
         out[1..3].copy_from_slice(&self.sum_roc1.state());
     }
 
-    fn to_vec(self) -> Vec<f64> {
-        let mut v = vec![0.0; KAMA_STATE];
-        self.write_state(&mut v);
-        v
-    }
 }
 
 /// The 1-bar change `|price[j] − price[j−1]|` KAMA sums.
@@ -260,7 +255,7 @@ fn kama_sc_ratio(er: f64) -> f64 {
 /// never seeds (`period+1 > n`, or a leading-NaN prefix leaves too few finite values).
 pub(crate) fn kama_final_state(
     data: &[f64], period: usize, budget: &SpillBudget,
-) -> Result<Option<Vec<f64>>, SpillExhausted> {
+) -> Result<Option<[f64; KAMA_STATE]>, SpillExhausted> {
     let n = data.len();
     if period == 0 || period >= n {
         return Ok(None);
@@ -274,7 +269,9 @@ pub(crate) fn kama_final_state(
     for today in period..n {
         kama_bar::<false>(data, period, today, &mut k, budget)?;
     }
-    Ok(Some(k.to_vec()))
+    let mut words = [0.0; KAMA_STATE];
+    k.write_state(&mut words);
+    Ok(Some(words))
 }
 
 /// Single new-row [`kama`] resume: the KAMA value at `row` from `state` (as of
@@ -315,24 +312,46 @@ fn kama_window_step(
     Ok(Some((k, sc)))
 }
 
+fn kama_seed_window(
+    prior: &[f64], newest: f64, budget: &SpillBudget,
+) -> Result<Option<(KamaState, f64)>, SpillExhausted> {
+    let (Some(&start), Some(&seed_price)) = (prior.first(), prior.last()) else { return Ok(None); };
+    let newest_change = price_change(seed_price, newest);
+    let mut sum_roc1 = Csum::default();
+    advance_volatility(&mut sum_roc1, None, || {
+        prior.array_windows().map(|&[a, b]| price_change(a, b)).chain(std::iter::once(newest_change))
+    }, budget)?;
+    let sc = kama_sc_for::<false>(newest, start, sum_roc1.value(), || {
+        kama_sc_wide_by(prior.len() + 1, |i| prior.get(i).copied().unwrap_or(newest))
+    });
+    Ok(Some((KamaState { kama: seed_price, sum_roc1 }, sc)))
+}
+
+/// Advance a PPO price leg in native units using the same change sum as its scaled path.
+pub(super) fn kama_step_plain(
+    prior: &[f64], newest: f64, state: Option<&[f64]>, next: &mut [f64], budget: &SpillBudget,
+) -> Result<Option<f64>, SpillExhausted> {
+    let activity = match state {
+        Some(state) => kama_window_step(prior, newest, state, budget)?,
+        None => kama_seed_window(prior, newest, budget)?,
+    };
+    let Some((mut activity, sc)) = activity else { return Ok(None); };
+    activity.kama = smoothing::ema_blend(activity.kama, newest, sc);
+    activity.write_state(next);
+    Ok(Some(activity.kama))
+}
+
 /// Seed KAMA with its volatility window in raw price units and `kama` under `ScalePower`.
 #[cold]
 #[inline(never)]
 pub(super) fn kama_seed_scaled(
-    seed_prior: &[f64], newest: f64, kernel: &mut [f64; KAMA_STATE], budget: &SpillBudget,
+    prior: &[f64], newest: f64, kernel: &mut [f64; KAMA_STATE], budget: &SpillBudget,
 ) -> Result<Option<(f64, ScalePower)>, SpillExhausted> {
-    let (Some(&start), Some(&seed_price)) = (seed_prior.first(), seed_prior.last()) else { return Ok(None); };
-    let newest_change = price_change(seed_price, newest);
-    let mut sum_roc1 = Csum::default();
-    advance_volatility(&mut sum_roc1, None, || {
-        seed_prior.array_windows().map(|&[a, b]| price_change(a, b)).chain(std::iter::once(newest_change))
-    }, budget)?;
-    let sc = kama_sc_for::<false>(newest, start, sum_roc1.value(), || {
-        kama_sc_wide_by(seed_prior.len() + 1, |i| seed_prior.get(i).copied().unwrap_or(newest))
-    });
-    let (kama, desired) = kama_step_scaled(seed_price, ScalePower::PLAIN, newest, sc, 1);
-    KamaState { kama, sum_roc1 }.write_state(kernel);
-    Ok(Some((kama, desired)))
+    let Some((mut activity, sc)) = kama_seed_window(prior, newest, budget)? else { return Ok(None); };
+    let (value, scale) = kama_step_scaled(activity.kama, ScalePower::PLAIN, newest, sc, 1);
+    activity.kama = value;
+    activity.write_state(kernel);
+    Ok(Some((value, scale)))
 }
 
 /// Step one KAMA row with the volatility window in raw price units and `kama` under `ScalePower`.

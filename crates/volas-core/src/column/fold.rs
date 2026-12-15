@@ -85,6 +85,11 @@ impl CombineOp {
     }
 }
 
+fn add_valid_count(count: i64, valid: usize) -> Result<i64> {
+    i64::try_from(valid).ok().and_then(|valid| count.checked_add(valid))
+        .ok_or_else(|| crate::numeric::overflow(DType::I64, "a time-frame count"))
+}
+
 impl Column {
     #[inline]
     pub(crate) fn check_row(&self, row: usize) -> Result<()> {
@@ -128,9 +133,7 @@ impl Column {
     ) -> Result<FoldValue<'_>> {
         if op == CombineOp::Count {
             let count = rows.filter(|&row| self.is_valid_in_bounds(row)).count();
-            return i64::try_from(count)
-                .map(|count| FoldValue::Number(Scalar::I64(count)))
-                .map_err(|_| crate::numeric::overflow(DType::I64, "a time-frame count"));
+            return add_valid_count(0, count).map(|count| FoldValue::Number(Scalar::I64(count)));
         }
         let mut rows = rows;
         reduce_cells(self.dtype(), op, options, |_| rows.next().map(|row| Ok(self.fold_value_at(row))), budget)
@@ -398,10 +401,7 @@ impl<T> ColumnFold<T> {
     ) -> Result<()> {
         match self {
             Self::Count(count) => {
-                if value.is_valid() {
-                    *count = count.checked_add(1)
-                        .ok_or_else(|| crate::numeric::overflow(DType::I64, "a time-frame count"))?;
-                }
+                *count = add_valid_count(*count, usize::from(value.is_valid()))?;
                 Ok(())
             }
             Self::Numeric { dtype, fold } => {

@@ -34,7 +34,7 @@ fn cache(df: &mut LiveFrame, name: &str) {
 
 /// Debug text compares NaN state words by their spelling.
 fn carried(df: &LiveFrame) -> String {
-    format!("{:?}", df.continuation().unwrap())
+    format!("{:?}", df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap())
 }
 
 fn resident(df: &LiveFrame, name: &str) -> u128 {
@@ -66,7 +66,7 @@ fn a_warm_step_advances_one_session_in_place() {
         assert_eq!(df.computed_state_bytes(name), resident(&df, name));
     }
     // The previous row is the session's record: closes 2..12 leave EMA 10.
-    let continuation = df.continuation().unwrap();
+    let continuation = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let column = &continuation.computed[0];
     assert_eq!(column.state.as_ref().unwrap().binding.covered.end - 1, 6);
     let previous = capture(&df.data_frame().unwrap(), &node, 6, Default::default()).unwrap().unwrap().state.unwrap();
@@ -98,7 +98,7 @@ fn a_chain_advances_one_word_session_in_place() {
             let state = df.computed_resume_buffer(name).unwrap();
             assert_eq!(df.computed_state_bytes(name), state.allocated_bytes(), "{name}: one session; the row before is its record");
         }
-        let continuation = df.continuation().unwrap();
+        let continuation = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let column = &continuation.computed[0];
         let fresh = |end| capture(&close(0..46), &node, end, Default::default()).unwrap().unwrap().state.unwrap();
         let bits = |words: &[f64]| words.iter().map(|word| word.to_bits()).collect::<Vec<_>>();
@@ -221,7 +221,7 @@ fn an_unseeded_recurrence_keeps_one_live_session() {
             assert!(state.words().is_none(), "{name} row {row}: one live session");
             assert_eq!(df.computed_state_bytes(name), state.allocated_bytes(), "{name}: the row before is its record");
         }
-        let continuation = df.continuation().unwrap();
+        let continuation = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let column = &continuation.computed[0];
         let fresh = |end| capture(&bars(closes.clone()), &node, end, Default::default()).unwrap().unwrap().state.unwrap();
         let bits = |words: &[f64]| words.iter().map(|word| word.to_bits()).collect::<Vec<_>>();

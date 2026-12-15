@@ -201,12 +201,12 @@ fn beta_careful_with(
     let memory = || {
         crate::admission::spill_error(workspace, "beta recovery")
     };
-    let mut shifted = volas_numeric::window::SlidingShiftedSums::<4>::with_budget(Some(&spill));
+    let mut shifted = volas_numeric::window::SlidingShiftedSums::<4>::with_budget(&spill);
     let mut y_peak = 0.0_f64;
     let mut bad = 0usize;
     let mut anchors = Anchors::from(origin, period);
     let mut k = beta_returns::<true>(x, y, 0);
-    let mut peak_win = volas_numeric::window::PeakWindow::with_budget(Some(&spill));
+    let mut peak_win = volas_numeric::window::PeakWindow::with_budget(&spill);
     let mut amort = volas_numeric::window::SlidingBetaState::with_budget(&spill);
     let plain_ret = |t: usize| {
         let ok = complete(x, y, t);
@@ -219,7 +219,7 @@ fn beta_careful_with(
     };
     let wide_ret = |t: usize| (wide_return([x[t], x[t + 1]]), wide_return([y[t], y[t + 1]]));
     for j in 0..n_ret {
-        let anchor = super::block_anchor_at(origin, period, j, positions, &mut anchors);
+        let anchor = block_anchor_at(origin, period, j, positions, &mut anchors);
         if anchor {
             k = beta_returns::<true>(x, y, j);
             y_peak = 0.0;
@@ -548,4 +548,26 @@ pub(crate) fn beta_step_at(
     slide.write_state(words);
     tail[0] = y_peak;
     Ok(Some(out))
+}
+
+/// Shared cross-block anchor predicate for dense (`positions == None`) and
+/// position-indexed (`positions == Some(...)`) sliding passes.
+#[inline(always)]
+fn block_anchor_at(
+    origin: usize,
+    period: usize,
+    i: usize,
+    positions: Option<&[usize]>,
+    anchors: &mut Anchors,
+) -> bool {
+    match positions {
+        Some(pos) => {
+            if i == 0 {
+                volas_numeric::exact::anchors_at(origin + pos[0], period)
+            } else {
+                (origin + pos[i - 1]) / period != (origin + pos[i]) / period
+            }
+        }
+        None => anchors.step(),
+    }
 }

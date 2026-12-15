@@ -245,13 +245,19 @@ pub fn variance_from_moment(
     degree: u8,
     read: &impl Fn(f64, usize) -> f64,
 ) -> f64 {
-    let (sig, exp) = moment.parts();
-    if sig <= 0.0 {
+    if moment <= Wide::of(0.0) {
         return read(0.0, n);
     }
+    let (variance, power) = normalized_variance_moment(moment, n, ddof);
+    Wide::new(read(variance, n), power * i64::from(degree)).value()
+}
+
+/// Variance in squared binary units and the exponent of its root's units.
+#[inline]
+pub fn normalized_variance_moment(moment: Wide, n: usize, ddof: usize) -> (f64, i64) {
+    let (sig, exp) = moment.parts();
     let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
-    let variance = norm / (n as f64 * (n - ddof) as f64);
-    Wide::new(read(variance, n), exp.div_euclid(2) * i64::from(degree)).value()
+    (norm / (n as f64 * (n - ddof) as f64), exp.div_euclid(2))
 }
 
 // --- Monotonic exponent tracker (O(1) amortized exact window min/max exp) -------

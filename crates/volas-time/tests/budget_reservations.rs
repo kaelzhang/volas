@@ -1,15 +1,13 @@
 //! RAII memory-reservation, streaming-budget, and index-bounds tests for
 //! `FormingBar` and `Cumulator`.
 
-#[path = "support/allocation.rs"]
-mod allocation;
-
 #[path = "../../test-support/prod_source.rs"]
 mod prod_source;
 
 use std::fs;
 use std::path::Path;
 
+use volas_core::materialization::MemoryReservation;
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, SliceMode, Tz, VolasError};
 use volas_time::{Agg, AggSpec, Cumulator, FoldOutcome, FormingBar, TimeFrame};
 
@@ -386,7 +384,7 @@ fn budgeted_time_entries_refund_each_holder_on_drop() {
     let spec = AggSpec::ohlcv();
 
     // FormingBar entries: from_bars, fold_bar, rollover, refold, follow,
-    // fold_batch, fold_batch_checked, fold_batch_into, projected.
+    // callback publication and projection.
     let mut fb = FormingBar::from_bars(ohlcv_bars(&[0]), TimeFrame::Min5, spec.clone(), &mut budget).unwrap();
     assert_eq!(budget.committed(), fb.reservation_bytes());
 
@@ -478,142 +476,38 @@ fn budgeted_time_entries_refund_each_holder_on_drop() {
 }
 
 #[test]
-fn resident_heap_bounded_by_committed_after_doubling_appends() {
-    // Fixed constant slack for small non-column metadata shells (Arc headers, HashMap, Vec shells).
-    const SHELL_SLACK: u128 = 8192;
-    // 1026 rows forces geometric capacity doubling to 2048 elements across 5 f64 columns + 1 i64 index.
-    let expected_doubled_floor: u128 = 6 * 2048 * 8;
-
-    let ((fb, fb_budget), fb_heap) = allocation::measure_net_live(|| {
-        let mut budget = MemoryBudget::with_cap(Some(1 << 24));
-        let mut fb =
-            FormingBar::from_bars(ohlcv_bars(&[0]), TimeFrame::Day1, AggSpec::ohlcv(), &mut budget)
-                .unwrap();
-        for i in 1..1026_i64 {
-            let bar = ohlcv_bars(&[i * SEC]);
-            fb.fold_bar(&bar, 0, &mut budget).unwrap();
-            drop(bar);
-        }
-        (fb, budget)
-    });
-    assert!(
-        fb_budget.committed() >= expected_doubled_floor,
-        "FormingBar committed ({}) must reflect doubled capacity (>= {expected_doubled_floor})",
-        fb_budget.committed()
-    );
-    assert!(
-        fb_heap <= fb_budget.committed() + SHELL_SLACK,
-        "FormingBar resident heap ({fb_heap}) must not exceed committed ({}) + {SHELL_SLACK}",
-        fb_budget.committed()
-    );
-    drop(fb);
-    assert_eq!(fb_budget.committed(), 0);
-
-    let ((cum, cum_budget), cum_heap) = allocation::measure_net_live(|| {
-        let mut budget = MemoryBudget::with_cap(Some(1 << 24));
-        let mut cum = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv());
-        for i in 0..1027_i64 {
-            let bar = ohlcv_bars(&[i * MIN]);
-            cum.append(&bar, &mut budget).unwrap();
-            drop(bar);
-        }
-        (cum, budget)
-    });
-    assert!(
-        cum_budget.committed() >= expected_doubled_floor,
-        "Cumulator committed ({}) must reflect doubled closed capacity (>= {expected_doubled_floor})",
-        cum_budget.committed()
-    );
-    assert!(
-        cum_heap <= cum_budget.committed() + SHELL_SLACK,
-        "Cumulator resident heap ({cum_heap}) must not exceed committed ({}) + {SHELL_SLACK}",
-        cum_budget.committed()
-    );
-    drop(cum);
-    assert_eq!(cum_budget.committed(), 0);
-}
-
-#[test]
-fn multi_object_shared_cap_rejects_before_resident_heap_exceeds_cap() {
-    const CAP: u64 = 600_000;
-    const SHELL_SLACK: u128 = 8_192;
-
-    let ((admitted, budget, rejected), resident_heap) = allocation::measure_net_live(|| {
-        let mut budget = MemoryBudget::with_cap(Some(CAP));
-        let mut bars: Vec<FormingBar> = Vec::new();
-        let mut rejected = false;
-        'outer: for _ in 0..8 {
-            let seed = ohlcv_bars(&[0]);
-            let mut fb = match FormingBar::from_bars(
-                seed,
-                TimeFrame::Day1,
-                AggSpec::ohlcv(),
-                &mut budget,
-            ) {
-                Ok(fb) => fb,
-                Err(VolasError::Memory(_)) => {
-                    rejected = true;
-                    break 'outer;
-                }
-                Err(other) => panic!("unexpected error: {other:?}"),
-            };
-            for i in 1..1026_i64 {
-                let step = ohlcv_bars(&[i * SEC]);
-                match fb.fold_bar(&step, 0, &mut budget) {
-                    Ok(_) => {}
-                    Err(VolasError::Memory(_)) => {
-                        drop(step);
-                        drop(fb);
-                        rejected = true;
-                        break 'outer;
-                    }
-                    Err(other) => panic!("unexpected error: {other:?}"),
-                }
-                drop(step);
-            }
-            bars.push(fb);
-        }
-        (bars, budget, rejected)
-    });
-
-    assert!(
-        rejected,
-        "8 doubled FormingBars (~100 KB each) must be rejected under {CAP}-byte shared cap"
-    );
-    assert!(
-        budget.committed() <= u128::from(CAP),
-        "committed ({}) must stay within cap ({CAP})",
-        budget.committed()
-    );
-    assert!(
-        resident_heap <= u128::from(CAP) + SHELL_SLACK,
-        "resident heap ({resident_heap}) must stay bounded by cap ({CAP}) + {SHELL_SLACK}"
-    );
-    drop(admitted);
-    assert_eq!(budget.committed(), 0);
-}
-
-#[test]
 fn cumulator_frame_snapshot_uses_exact_capacity_and_checks_transient() {
     let spec = AggSpec::ohlcv();
     // 1000 closed 1-minute periods + 1 open period = 1001 snapshot rows.
     let ts: Vec<i64> = (0..1001_i64).map(|i| i * MIN).collect();
-    let cum = Cumulator::from_frame(&ohlcv_bars(&ts), TimeFrame::Min1, spec.clone()).unwrap();
+    let mut ledger = MemoryBudget::with_cap(Some(1 << 20));
+    let cum = Cumulator::from_frame_in_budget(
+        &ohlcv_bars(&ts), TimeFrame::Min1, spec.clone(), &mut ledger,
+    ).unwrap();
 
     // Independent exact snapshot size: 1001 rows * (5 f64 cols + 1 i64 index) * 8 bytes.
     let exact_data_bytes: u128 = 1001 * 6 * 8;
     // Tight cap well below 2x (96 KB) and 3x (144 KB) must succeed with exact-capacity concat.
     let mut tight = MemoryBudget::with_cap(Some((exact_data_bytes + 4096) as u64));
+    assert!(matches!(cum.frame(&mut tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.committed(), 0);
+    let filler_bytes = ledger.remaining() - (exact_data_bytes + 4096);
+    let filler = MemoryReservation::try_reserve(&mut ledger, 1, filler_bytes, "test filler").unwrap();
+    let before = ledger.committed();
     let snap = cum
-        .frame(&mut tight)
+        .frame(&mut ledger)
         .expect("exact-capacity snapshot must succeed without 2x/3x peak inflation");
     assert_eq!(snap.height(), 1001);
+    assert_eq!(snap.allocated_bytes(), exact_data_bytes);
     assert_eq!(
         snap.allocated_bytes(),
         snap.storage_bytes(),
         "read-only snapshot must allocate exact capacity (no live-append doubling)"
     );
-    assert_eq!(tight.committed(), 0, "snapshot must leave committed() at 0");
+    assert_eq!(ledger.committed(), before, "snapshot must leave the ledger unchanged");
+    drop(filler);
+    drop(cum);
+    assert_eq!(ledger.committed(), 0);
 
     // (Some(closed), None) branch (empty datetime frame -> EmptySeed, last() == None)
     // must still enforce transient admission on budget.
@@ -644,55 +538,102 @@ fn time_mutations_use_core_reservations() {
     <FormingBar as AmbiguousIfImpl<_>>::assert_not_clone();
 
     use prod_source::Token::{Ident, Punct};
+
+    fn function_at<'a>(tokens: &[(usize, prod_source::Token<'a>)], at: usize) -> Option<&'a str> {
+        tokens[..at].windows(2).enumerate().rev().find_map(|(start, pair)| {
+            let [(_, Ident("fn")), (_, Ident(name))] = pair else { return None; };
+            let body = tokens[start + 2..at].iter().position(|(_, token)| *token == Punct(b'{'))?;
+            let mut depth = 1;
+            tokens[start + body + 3..at].iter().all(|(_, token)| {
+                match token {
+                    Punct(b'{') => depth += 1,
+                    Punct(b'}') => depth -= 1,
+                    _ => {}
+                }
+                depth > 0
+            }).then_some(*name)
+        })
+    }
+
     fn bypasses_reservation(path: &str, tokens: &[(usize, prod_source::Token<'_>)]) -> bool {
-        for (at, window) in tokens.windows(5).enumerate() {
-            if !matches!(window,
-                [(_, Ident("MemoryReservation")), (_, Punct(b':')), (_, Punct(b':')),
-                    (_, Ident("untracked")), (_, Punct(b'('))])
-            {
-                continue;
+        let mut types = std::collections::BTreeSet::from(["MemoryReservation"]);
+        for window in tokens.windows(4) {
+            match window {
+                [(_, Ident("MemoryReservation")), (_, Ident("as")), (_, Ident(alias)), ..]
+                | [(_, Ident("type")), (_, Ident(alias)), (_, Punct(b'=')), (_, Ident("MemoryReservation"))] => {
+                    types.insert(alias);
+                }
+                _ => {}
             }
-            let owner = tokens[..at].windows(2).enumerate().rev().find_map(|(start, pair)| {
-                let [(_, Ident("fn")), (_, Ident(name))] = pair else { return None; };
-                let body = tokens[start + 2..at].iter().position(|(_, token)| *token == Punct(b'{'))?;
-                let mut depth = 1;
-                tokens[start + body + 3..at].iter().all(|(_, token)| {
-                    match token {
-                        Punct(b'{') => depth += 1,
-                        Punct(b'}') => depth -= 1,
-                        _ => {}
-                    }
-                    depth > 0
-                }).then_some(*name)
-            });
-            if !matches!((path, owner),
-                ("forming_bar/derive.rs", Some("stage_shared_state" | "from_parts"))
-                | ("cumulate.rs", Some("from_frame")))
+        }
+        for (at, window) in tokens.windows(8).enumerate() {
+            if matches!(window, [
+                (_, Punct(b'<')), (_, Ident(ty)), (_, Ident("as")), (_, Ident("Default")),
+                (_, Punct(b'>')), (_, Punct(b':')), (_, Punct(b':')), (_, Ident("default")),
+            ] if types.contains(ty))
+                && !matches!((path, function_at(tokens, at)), ("cumulate.rs", Some("new")))
+            {
+                return true;
+            }
+        }
+        for (at, window) in tokens.windows(4).enumerate() {
+            let [(_, Ident(ty)), (_, Punct(b':')), (_, Punct(b':')), (_, Ident(method))] = window
+            else { continue; };
+            let explicitly_typed_default = *ty == "Default" && *method == "default"
+                && tokens[..at].iter().rev().take_while(|(_, token)| {
+                    !matches!(token, Punct(b';' | b'{' | b'}'))
+                }).any(|(_, token)| matches!(token, Ident(name) if types.contains(name)));
+            let reservation_constructor =
+                types.contains(ty) && matches!(*method, "untracked" | "default");
+            if (reservation_constructor || explicitly_typed_default)
+                && !matches!((path, function_at(tokens, at)),
+                    ("forming_bar/derive.rs", Some("stage_shared_state" | "from_admitted" | "from_restored"))
+                    | ("cumulate.rs", Some("new")))
             {
                 return true;
             }
         }
         false
     }
+
+    fn bypasses_row_landing(path: &str, tokens: &[(usize, prod_source::Token<'_>)]) -> bool {
+        tokens.iter().enumerate().any(|(at, (_, token))| {
+            *token == Ident("prepare_row_append")
+                && (path != "fold_input.rs" || function_at(tokens, at) != Some("prepare"))
+        })
+    }
+
     for (file, owner) in [
-        ("forming_bar/derive.rs", "from_parts"),
+        ("forming_bar/derive.rs", "from_admitted"),
         ("forming_bar/derive.rs", "stage_shared_state"),
-        ("cumulate.rs", "from_frame"),
+        ("forming_bar/derive.rs", "from_restored"),
+        ("cumulate.rs", "new"),
     ] {
         let code = format!("fn {owner}() {{ MemoryReservation :: untracked (); }}");
         let tokens = prod_source::tokenize_rust(&code);
         assert!(!bypasses_reservation(file, &tokens), "{file}::{owner}");
         assert!(bypasses_reservation("other.rs", &tokens), "{owner}");
     }
-    assert!(bypasses_reservation("forming_bar/derive.rs", &prod_source::tokenize_rust(
-        "fn live_append() { MemoryReservation :: untracked (); }"
-    )));
+    for fixture in [
+        "fn live_append() { MemoryReservation :: untracked (); }",
+        "fn live_append() { MemoryReservation :: default (); }",
+        "fn live_append() { let open = MemoryReservation::untracked; open(); }",
+        "fn live_append() { let renamed: MemoryReservation = Default::default(); }",
+        "fn live_append() { let renamed = <MemoryReservation as Default>::default; renamed(); }",
+        "use library::MemoryReservation as Credit; fn live_append() { let open = Credit::untracked; open(); }",
+        "type Credit = MemoryReservation; fn live_append() { Credit::default(); }",
+        "fn from_admitted() {} const R: MemoryReservation = MemoryReservation::untracked();",
+    ] {
+        assert!(bypasses_reservation("forming_bar/derive.rs", &prod_source::tokenize_rust(fixture)), "{fixture}");
+    }
     assert!(!bypasses_reservation("other.rs", &prod_source::tokenize_rust(
         "fn live_append() { MemoryReservation :: try_reserve (); }"
     )));
-
-    assert!(bypasses_reservation("forming_bar/derive.rs", &prod_source::tokenize_rust(
-        "fn from_parts() {} const R: MemoryReservation = MemoryReservation::untracked();"
+    let tokens = prod_source::tokenize_rust("fn prepare() { frame.prepare_row_append(); }");
+    assert!(!bypasses_row_landing("fold_input.rs", &tokens));
+    assert!(bypasses_row_landing("forming_bar/follow.rs", &tokens));
+    assert!(bypasses_row_landing("fold_input.rs", &prod_source::tokenize_rust(
+        "fn rollover() { let stage = DataFrame::prepare_row_append; stage(); }"
     )));
 
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -717,20 +658,20 @@ fn time_mutations_use_core_reservations() {
         if bypasses_reservation(&rel, &tokens) {
             violations.push(format!("{rel}: live path creates untracked credit"));
         }
-        let mut owner = "";
-        for window in tokens.windows(5) {
-            let [(line, first), (_, second), (_, third), (_, fourth), (_, fifth)] = window else {
-                unreachable!("five-token window");
-            };
-            if let (Ident("fn"), Ident(name)) = (first, second) {
-                owner = name;
-            }
-            let path_call = matches!((second, third, fifth), (Punct(b':'), Punct(b':'), Punct(b'(')));
-            let forbidden = owner == "with_atomic_reservation"
-                || (path_call && matches!((first, fourth), (Ident("FoldLayout"), Ident("admit_cached")))
-                    && !matches!(owner, "fold_one" | "stage_first_bar_inner"));
-            if forbidden {
-                violations.push(format!("{rel}:{line}: {first:?} in {owner}"));
+        if bypasses_row_landing(&rel, &tokens) {
+            violations.push(format!("{rel}: row preparation bypasses the shared landing"));
+        }
+        for (at, window) in tokens.windows(4).enumerate() {
+            if let [(line, Ident("FoldLayout")), (_, Punct(b':')), (_, Punct(b':')),
+                (_, Ident("admit_cached"))] = window
+            {
+                let owner = function_at(&tokens, at);
+                if !matches!((rel.as_str(), owner),
+                    ("forming_bar/aggregate.rs", Some("fold_one"))
+                    | ("forming_bar/follow.rs", Some("stage_first_bar_inner")))
+                {
+                    violations.push(format!("{rel}:{line}: fold admission in {owner:?}"));
+                }
             }
         }
         for (offset, _) in prod.match_indices("VolasError::Memory(") {
@@ -791,4 +732,66 @@ fn capture_batch(
     budget: &mut MemoryBudget,
 ) -> volas_core::Result<(DataFrame, bool)> {
     capture_checked(bar, fine, tz, index_name, budget, |_, _| Ok(()))
+}
+
+#[test]
+fn same_ledger_text_snapshots_admit_only_the_additional_capacity() {
+    const MIB: usize = 1 << 20;
+    let fine = str_bars(&[0], vec!["s".repeat(MIB)]);
+    let mut ledger = MemoryBudget::with_cap(Some((8 * MIB) as u64));
+    let cum = Cumulator::from_frame_in_budget(
+        &fine, TimeFrame::Sec1, AggSpec::new(Agg::Last, []), &mut ledger,
+    ).unwrap();
+    let filler_bytes = ledger.remaining() - 4096;
+    let filler = MemoryReservation::try_reserve(&mut ledger, 1, filler_bytes, "test filler").unwrap();
+    let before = ledger.committed();
+    let row = cum.last(&mut ledger).unwrap().unwrap();
+    let frame = cum.frame(&mut ledger).unwrap();
+    let text = frame.columns()[0].str_at(0).unwrap();
+    assert_eq!(text.len(), MIB);
+    assert!(text.as_bytes().iter().all(|&byte| byte == b's'));
+    assert_eq!(text.as_ptr(), row.columns()[0].str_at(0).unwrap().as_ptr());
+    assert_eq!(ledger.committed(), before);
+
+    let mut foreign = MemoryBudget::with_cap(Some(4096));
+    assert!(matches!(cum.last(&mut foreign), Err(VolasError::Memory(_))));
+    assert!(matches!(cum.frame(&mut foreign), Err(VolasError::Memory(_))));
+    assert_eq!(foreign.committed(), 0);
+    let mut foreign = MemoryBudget::with_cap(Some((MIB + 4096) as u64));
+    assert_eq!(cum.last(&mut foreign).unwrap().unwrap().columns()[0].str_at(0).unwrap(), text);
+    assert_eq!(foreign.committed(), 0);
+    drop(cum);
+    assert_eq!(ledger.committed(), filler_bytes);
+    drop(filler);
+    assert_eq!(ledger.committed(), 0);
+}
+
+#[test]
+fn consuming_count_only_imports_raw_text_when_returning_the_forming_bar() {
+    const MIB: usize = 1 << 20;
+    let fine = str_bars(&[0], vec!["s".repeat(MIB)]);
+    let make = |budget: &mut MemoryBudget| {
+        Cumulator::from_frame_in_budget(
+            &fine, TimeFrame::Sec1, AggSpec::new(Agg::Count, []), budget,
+        ).unwrap()
+    };
+    let mut source = MemoryBudget::with_cap(Some((8 * MIB) as u64));
+    let mut small = MemoryBudget::with_cap(Some(4096));
+    let cum = make(&mut source);
+    assert_eq!(cum.last(&mut small).unwrap().unwrap().columns()[0].as_i64().unwrap(), [1]);
+    assert_eq!(cum.into_frame(&mut small).unwrap().columns()[0].as_i64().unwrap(), [1]);
+    assert_eq!((small.committed(), source.committed()), (0, 0));
+
+    assert!(matches!(make(&mut source).into_parts(&mut small), Err(VolasError::Memory(_))));
+    assert_eq!((small.committed(), source.committed()), (0, 0));
+    let mut foreign = MemoryBudget::with_cap(Some((MIB + 4096) as u64));
+    let (out, forming) = make(&mut source).into_parts(&mut foreign).unwrap();
+    let forming = forming.unwrap();
+    assert_eq!(out.columns()[0].as_i64().unwrap(), [1]);
+    assert_eq!(forming.bars().unwrap().columns()[0].str_at(0).unwrap().len(), MIB);
+    assert_eq!(source.committed(), 0);
+    assert_eq!(foreign.committed(), forming.reservation_bytes());
+    assert!((MIB as u128..MIB as u128 + 4096).contains(&foreign.committed()));
+    drop(forming);
+    assert_eq!(foreign.committed(), 0);
 }

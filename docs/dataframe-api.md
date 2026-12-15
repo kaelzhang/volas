@@ -203,15 +203,22 @@ highest class among its parts.
   `'ema:2@(maxindex:2)'` and `'close-ma:5+obv'` stay exact across appends, compaction
   and visible writes, including on time-frame frames. CRSI, stochastic momentum,
   and composite averages at every MA type also carry their states and can be declared.
-  A cached recursive `mavp` keeps one shared input tail plus the state for every
-  possible recursion. At each head drop, the checkpoint advances over the newly
-  discarded complete rows, with work proportional to their count times the declared
-  period range. Large ranges advance in parallel. See
+  Declared observation windows keep the observations their stages need as rows
+  leave the retained frame. Gaps can put those observations farther back than
+  the lookback measured in rows.
+  A cached recursive `mavp` keeps state for selected periods. While another period
+  can still be selected for the first time, the checkpoint holds its displaced
+  complete inputs once. First selection replays those inputs for that period.
+  The checkpoint releases the shared prefix when every declared period is initialized. See
   [directive refresh costs](directives.md#refresh-cost).
 - **A directive requested later** (`wf[d]`, `wf[[...]]`, `wf.exec(d)`) is computed only
-  when it is of class 1 and reads at most `max_lookback` rows before each row. Classes 2
-  and 3 must be declared; a later request raises, naming the two correct paths (for a
-  directive already declared, `exec` points to its column instead):
+  for class 1 with a lookback within `max_lookback`. In observation mode, a sparse
+  column can need an older observation even when its lookback fits that limit.
+  The request uses observations available in the retained rows and their retained
+  leading history. If compaction discarded an observation the directive needs,
+  it raises `ValueError`. Declare the directive at construction or evaluate it on
+  an unbounded frame with the required history. Classes 2 and 3 require declaration
+  on a bounded frame. For an already declared directive, `exec` points to its column.
 
 ```text
 ValueError: cannot compute 'ema:10' on this windowed frame: each of its values depends on every row before it, and the frame keeps only its last 50 rows. Declare it when constructing the frame — DataFrame(data, window=30, max_lookback=[..., 'ema:10']) — and read its column df['ema:10'], or compute it on an unbounded frame.
@@ -716,8 +723,8 @@ the data, the cached directive columns (still cached, still refreshed incrementa
 and the time-frame / window state. Buffers are copy-on-write, so a copy costs
 O(columns) until one side is written.
 
-`pickle` carries the same across a process boundary — `multiprocessing`, `joblib`, a
-cache on disk. The unpickled frame has the same data, dtypes, index (its kind, name
+`pickle` carries supported state across a process boundary, for example through
+`multiprocessing`, `joblib` or a cache on disk. The unpickled frame has the same data, dtypes, index (its kind, name
 and zone), time frame (the open period's fine bars included), window and cached
 directive columns, and it continues like the copy: appending the same bars to both
 gives the same values, bit for bit. A `Series`, a `Row` and a `Timestamp` pickle with
@@ -739,11 +746,15 @@ assert clone.equals(df) and copy.deepcopy(df).equals(df)
 assert pickle.loads(pickle.dumps(volas.NA)) is volas.NA
 ```
 
-Pickles preserve dtype, validity, options and the typed state of cached
-directives. Loading checks that cached state matches the frame, each bound
-directive and the valid row ranges before restoring it. Invalid state raises
-`ValueError`. Recreate persisted data and caches from their source after
-upgrading to 4.0.0.
+After Python decodes the pickle, volas validates the current record format,
+column payloads and the typed state of cached directives before restoring them.
+Wrong Python field types can raise `TypeError`. Invalid record fields, unknown
+stored dtype tags and schema-version mismatches raise `ValueError`. A dtype
+refusal from the library retains its specific `DTypeError` or
+`UnsupportedDTypeError` class. Layout arithmetic overflow raises
+`OutOfBoundsError` (`OverflowError`). Restoration that exceeds the memory budget
+or encounters an allocator refusal raises `MemoryError`. Recreate persisted data
+and caches from their source after upgrading to 4.0.0. [Exception classes](functions.md#errors)
 
 ### df.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
@@ -861,8 +872,21 @@ choose exactly what to write — e.g. the raw columns only. Like every bulk read
 `to_csv` first requires the frame to be fresh: call `fulfill()` after an `append`,
 or it raises while a cached column is stale.
 
-An export can include zero, one, or more data columns. Use `index_col=0` when
-reading back a written index. A blank index name is preserved.
+#### CSV round trips
+
+An export can include zero, one, or more data columns when it writes an index.
+Read with the same separator and header setting. Use `index_col=0` to use the
+first field as the row index. With a header, a blank index name is preserved.
+The inferred labels must be unique and present, with strictly increasing
+datetime labels. If every label reads as missing, an undeclared index column
+can infer `float64` and raise `DTypeError` during index dtype validation.
+
+CSV stores text and `read_csv` infers dtypes. For example, string labels `"001"`
+and `"2"` can come back as integers `1` and `2`, while `"001"` and `"1"` can
+become duplicate labels. Use `parse_dates` to recover datetime columns and `tz`
+to restore the display zone of an aware datetime index. Its CSV labels retain
+their numeric UTC offsets. Narrow numeric dtypes and the original dtype of an
+empty or all-missing column can be lost, and `float_format` can round values.
 
 `read_csv` always treats empty fields as missing, including quoted empty strings.
 It also matches `na_values` and, with `keep_default_na=True` (the default), the
@@ -872,7 +896,7 @@ example, use `read_csv(path, na_values=["MISSING"])` after writing with
 token become `volas.NA`. A string index label that becomes missing causes
 `ValueError`. Disable default tokens with `keep_default_na=False` or omit a custom
 token from `na_values` to preserve those labels. Empty labels always become
-missing. [CSV read options](functions.md)
+missing. [CSV read options](functions.md#read_csv)
 
 The writer encodes a record of one empty field as `""` so the reader counts it
 as a record. This includes a missing cell in a one-column `index=False` export

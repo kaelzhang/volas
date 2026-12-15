@@ -165,14 +165,21 @@ fn reduction_scalars_keep_bool_and_missing() {
 
 #[test]
 fn concatenated_cells_keep_a_shared_dtype_or_take_the_supertype_exactly() {
-    let bools = Column::concat(&[&Column::bool(vec![true]), &Column::bool_from_options([None, Some(false)])]).unwrap();
+    let workspace = crate::MemoryBudget::host_default().workspace("test joined column bytes");
+    let bools = Column::bool(vec![true])
+        .join_lossless_in(&Column::bool_from_options([None, Some(false)]), &workspace, 0).unwrap();
     assert_eq!((bools.dtype(), bools.len(), bools.is_valid(1)), (DType::Bool, 3, false));
-    let mixed = Column::concat(&[&Column::i64(vec![1 << 53]), &Column::bool(vec![true])]).unwrap();
+    let mixed = Column::i64(vec![1 << 53]).join_lossless_in(&Column::bool(vec![true]), &workspace, 0).unwrap();
     assert_eq!(mixed, Column::i64(vec![1 << 53, 1]));
-    let floats = Column::concat(&[&Column::f64(vec![0.5]), &Column::i64(vec![2])]).unwrap();
+    let floats = Column::f64(vec![0.5]).join_lossless_in(&Column::i64(vec![2]), &workspace, 0).unwrap();
     assert_eq!(floats, Column::f64(vec![0.5, 2.0]));
-    assert!(Column::concat(&[&Column::f64(vec![0.5]), &Column::i64(vec![(1 << 53) + 1])]).is_err());
-    let none = Column::concat(&[]).unwrap();
+    assert!(Column::f64(vec![0.5]).join_lossless_in(&Column::i64(vec![(1 << 53) + 1]), &workspace, 0).is_err());
+    let segments = [];
+    let join = Column::plan_join_segments(&segments, DType::F64).unwrap();
+    let none = crate::materialization::with_single_admitted(
+        "joined column bytes", 0, join.buffer_kind(),
+        |admitted, slot| Column::join_segments_admitted(&segments, join, admitted, slot),
+    ).unwrap();
     assert_eq!((none.dtype(), none.len()), (DType::F64, 0));
 }
 
@@ -406,7 +413,7 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
     }
     {
         let _g = fail_next_alloc_vec(0);
-        assert!(matches!(Column::concat(&[&i64_col, &i64_col]), Err(VolasError::Memory(_))), "ops concat");
+        assert!(matches!(i64_col.clone().join_lossless_in(&i64_col, &crate::MemoryBudget::host_default().workspace("joined column bytes"), 0), Err(VolasError::Memory(_))), "lossless join");
     }
 
     // 8. column/transform.rs: neg, diff, fillna, ffill

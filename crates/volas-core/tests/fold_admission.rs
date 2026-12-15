@@ -425,3 +425,35 @@ fn timed_append_releases_its_budget_when_column_growth_is_refused() {
     assert!(target.equals(&snapshot));
     assert!(Arc::ptr_eq(target.index(), snapshot.index()));
 }
+
+#[test]
+fn count_uses_validity_for_native_values_in_batch_and_incremental_folds() {
+    use volas_core::column::fold::{ColumnFold, FoldValue};
+    use volas_core::{NanPolicy, Scalar};
+
+    let options = ReductionOptions { skipna: false, min_count: 4, nan_policy: NanPolicy::Raise };
+    let sources = [
+        Column::f64_with(
+            vec![f64::NAN, 0.0, f64::INFINITY, -0.0],
+            volas_core::Validity::from_valid_iter(4, [true, false, true, true]).unwrap(),
+        ).unwrap(),
+        Column::bool_from_options([Some(false), None, Some(true), Some(false)]),
+        Column::str_from_options([Some("".into()), None, Some("abc".into()), Some("".into())]),
+    ];
+    let mut budget = MemoryBudget::with_cap(Some(0));
+    for source in sources {
+        let result = source.reduce_selection(CombineOp::Count, &[0, 1, 2, 3], options).unwrap();
+        assert_eq!(result.as_i64().unwrap(), [3]);
+        let empty = source.reduce_selection(CombineOp::Count, &[], options).unwrap();
+        assert_eq!(empty.as_i64().unwrap(), [0]);
+        let mut fold = ColumnFold::<&str>::new(source.dtype(), CombineOp::Count, options, &mut budget).unwrap();
+        for (row, expected) in [1, 1, 2, 3].into_iter().enumerate() {
+            fold.push(source.fold_value_at(row), &mut budget, |text, _| Ok(text)).unwrap();
+            assert!(matches!(
+                fold.finish_in_budget(&budget).unwrap(),
+                FoldValue::Number(Scalar::I64(count)) if count == expected
+            ));
+        }
+    }
+    assert_eq!(budget.committed(), 0);
+}

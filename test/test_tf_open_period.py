@@ -524,3 +524,26 @@ def test_explicit_cumulator_names_must_exist_with_optional_defaults():
     with pytest.raises(ValueError, match='column "missing" does not exist'):
         DataFrame(raw, time_frame="5m", cumulators={"missing": "sum"})
     assert raw.cumulate("5m")["close"].to_list() == [2.0, 3.0]
+
+
+def test_restored_empty_schema_handles_rollover_and_latest_fine_row_replacement():
+    import pickle
+
+    empty = DataFrame(
+        frame([], close=np.array([], dtype=float), volume=np.array([], dtype=float)),
+        time_frame="5m",
+        cumulators={"volume": "sum"},
+    )
+    restored = pickle.loads(pickle.dumps(empty))
+    restored.append(frame([0], close=[1.0], volume=[5.0]))
+    assert rows(restored) == [[1.0, 5.0]]
+    restored.append(frame([1, 5], close=[2.0, 3.0]))
+    assert rows(restored)[0] == [2.0, 5.0]
+    assert rows(restored)[1][0] == 3.0
+    assert restored["volume"].isna().to_list() == [False, True]
+
+    restored = pickle.loads(pickle.dumps(restored))
+    restored.append(frame([5], close=[4.0], volume=[7.0]))
+    assert rows(restored) == [[2.0, 5.0], [4.0, 7.0]]
+    restored.append(frame([6], close=[5.0], volume=[2.0]))
+    assert rows(restored) == [[2.0, 5.0], [5.0, 9.0]]

@@ -98,7 +98,7 @@ fn proof(carried: &LiveContinuation, at: usize) -> CheckpointBinding {
 }
 
 fn with_checkpoint(at: usize, raw_cols: Vec<(String, Column)>) -> LiveContinuation {
-    let mut carried = continued().continuation().unwrap();
+    let mut carried = continued().continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     carried.source_history.spans[0].rows.start = 0;
     let raw_rows = raw_cols.first().map_or(0, |(_, column)| column.len());
     let mut point = Checkpoint::with_raw_in(proof(&carried, at), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -122,7 +122,16 @@ fn raw_warmup_frame() -> LiveFrame {
     let mut history = with_checkpoint(3, vec![("x".into(), Column::i64(vec![0, 1, 2, 3]))]);
     history.lead_rows = 0;
     history.lead.clear();
-    history.computed[0].first_present = None;
+    let column = &mut history.computed[0];
+    column.first_present = None;
+    column.state = None;
+    column.state_before_last = None;
+    column.binding_key = volas_directive::exec::checkpoint_key(&node, |_| Some(DType::I64)).unwrap();
+    let point = column.checkpoint.take().unwrap();
+    let binding = CheckpointBinding { key: column.binding_key.clone(), ..point.binding().clone() };
+    column.checkpoint = Some(Checkpoint::with_raw_in(
+        binding, point.raw.into_vec(), &mut MemoryBudget::host_default(),
+    ).unwrap());
     frame
         .with_continuation(history, |_| Ok((node.clone(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap()
@@ -361,7 +370,7 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
     };
     let anchor = Checkpoint::with_state_in(key_at(5), states[1].clone(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let pending = Checkpoint::with_state_in(key_at(6), states[1].clone(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let before = frame.continuation().unwrap();
+    let before = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let old_values = frame.frame().column("m").unwrap().clone();
     let candidate =
         |binding, raw| Checkpoint::with_raw_in(binding, vec![("x".into(), Column::f64(raw))], &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -434,7 +443,7 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
         let mut budget = MemoryBudget::with_cap(limit);
         assert!(publish(&mut frame, old, boundary, source, &mut budget).is_err());
         assert_eq!(budget.committed(), 0);
-        assert_eq!(frame.continuation().unwrap(), before);
+        assert_eq!(frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
         assert!(frame.frame().column("m").unwrap().equals(&old_values));
         assert!(frame.has_computed_pending("m", 2));
         assert_eq!(

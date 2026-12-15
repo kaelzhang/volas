@@ -733,7 +733,7 @@ impl LiveFrame {
                 .iter()
                 .chain(&meta.pending)
                 .filter(|point| point.position() < end_at)
-                .map(|point| point.source_rows()),
+                .flat_map(|point| point.source_ranges()),
             budget,
         )?;
         let mut staged = LiveFrame {

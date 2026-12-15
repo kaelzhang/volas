@@ -27,6 +27,31 @@ pub(super) fn uses_observations(cmd: &Command<Bound>, options: IndicatorOptions)
     kernel_uses_observations(kernel.as_ref(), cmd, options)
 }
 
+pub(super) struct CommandParticipation<'a> {
+    kernel: Option<&'a volas_compute::resume::IndicatorKernel>,
+    options: IndicatorOptions,
+    nan_policy: volas_core::NanPolicy,
+}
+
+impl<'a> CommandParticipation<'a> {
+    pub(super) fn new(
+        cmd: &Command<Bound>, kernel: Option<&'a volas_compute::resume::IndicatorKernel>, options: IndicatorOptions,
+    ) -> Self {
+        let nan_policy = crate::exec::special::window_request(&cmd.name, &cmd.args.values, options)
+            .map_or(options.nan_policy, volas_compute::window::WindowRequest::effective_nan_policy);
+        Self { kernel, options, nan_policy }
+    }
+
+    pub(super) fn earliest(
+        &self, inputs: &[&Column], rows: std::ops::Range<usize>, count: usize, budget: &mut MemoryBudget,
+    ) -> Result<usize> {
+        match self.kernel {
+            Some(kernel) => kernel.earliest_exact_row(inputs, rows, count, self.options, budget),
+            None => Ok(volas_compute::resume::observation_end(inputs, rows, count, self.nan_policy)),
+        }
+    }
+}
+
 pub(crate) fn needs_observation_prefix(node: &BoundNode, options: IndicatorOptions) -> bool {
     match node {
         Node::Unary { operand, .. } => needs_observation_prefix(operand, options),
@@ -140,20 +165,9 @@ fn command_exact_from(
         *dst = src.as_ref().expect("materialized command operand").as_ref();
     }
     let refs = &refs[..slice.len()];
-    if let Some(kernel) = kernel {
-        let mut sub = budget
-            .workspace("window context")
-            .sub_budget(end.saturating_sub(first), resident)?;
-        return kernel.earliest_exact_row(refs, first..end, prior, options, &mut sub);
-    }
-    let nan_policy = crate::exec::special::window_request(&cmd.name, &cmd.args.values, options)
-        .map_or(options.nan_policy, volas_compute::window::WindowRequest::effective_nan_policy);
-    Ok(first.max(volas_compute::resume::observation_end(
-        refs,
-        first..end,
-        prior,
-        nan_policy,
-    )))
+    let mut sub = budget.workspace("window context").sub_budget(end.saturating_sub(first), resident)?;
+    CommandParticipation::new(cmd, kernel.as_ref(), options)
+        .earliest(refs, first..end, prior, &mut sub).map(|row| first.max(row))
 }
 
 pub(crate) fn window_context_is_exact(
@@ -249,9 +263,8 @@ pub(super) fn copy_input_name(frame: Frame<'_>, name: &str, resident: u128) -> R
     Ok(String::from_utf8(bytes).expect("copied UTF-8 column name"))
 }
 
-pub(crate) fn bounded_history_error(node: &Ast) -> volas_core::VolasError {
+pub(crate) fn missing_observation_history(name: &str) -> volas_core::VolasError {
     volas_core::VolasError::Shape(format!(
-        "cannot compute '{}' exactly: this frame no longer holds enough prior observations to reconstruct its window. Declare it when constructing the frame, or compute it on an unbounded frame.",
-        crate::stringify(node),
+        "cannot compute '{name}' exactly: this frame no longer holds enough prior observations to reconstruct its window. Use a frame that still holds the required history.",
     ))
 }

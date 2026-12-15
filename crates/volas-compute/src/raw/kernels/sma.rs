@@ -239,7 +239,7 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
     let memory = |_| crate::admission::spill_error(workspace, "indicator sum recovery");
     let row = |j: usize| data[j];
     let live = out.capacity() as u128 * 8;
-    let recovery = || crate::admission::lazy_sum_recovery(&scratch, period, workspace, live).map(Some);
+    let recovery = || crate::admission::lazy_sum_recovery(&scratch, period, workspace, live);
     for i in 0..n {
         let x = data[i];
         if x.is_finite() {
@@ -269,7 +269,7 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
                         .iter()
                         .copied()
                         .filter(|&v| v.is_finite()),
-                    budget,
+                    Some(budget),
                 )
                 .map_err(memory)?;
                 if !sum.is_exact() {

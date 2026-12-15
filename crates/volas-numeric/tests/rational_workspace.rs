@@ -63,7 +63,7 @@ fn inputs(row: usize) -> (Wide, Wide) {
     (num, Wide::of(PRIMES[row]))
 }
 
-fn term(row: usize, budget: &SpillBudget) -> Result<Option<QuotientSum>, SpillExhausted> {
+fn term(row: usize, budget: &SpillBudget) -> Result<Option<QuotientSum<'_>>, SpillExhausted> {
     let (num, den) = inputs(row);
     let mut sum = QuotientSum::default();
     sum.try_add_weighted_ratio_in(num, den, Wide::of(1.0), budget)?;

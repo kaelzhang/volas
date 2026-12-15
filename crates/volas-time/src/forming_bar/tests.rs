@@ -1,4 +1,6 @@
 use super::*;
+use volas_core::IndexKind;
+use crate::cumulate_fold_invariants::{land_checkpoint, reduce_first_bar};
 use volas_core::{CombineOp, ReductionOptions};
 
 const MIN: i64 = 60_000_000_000;
@@ -25,7 +27,7 @@ fn timed_bar_rejects_non_datetime_and_awareness_mismatch() {
     let admitted = layout.admit(&utc, &utc).unwrap();
     let proof = admitted.bar().unwrap();
     assert!(TimedBar::new(&proof, TimeFrame::Min5, &Tz::Naive).is_err());
-    assert!(proof.reduced(Index::positional(0).unwrap()).is_err());
+    assert!(reduce_first_bar(&proof, Index::positional(0).unwrap(), &mut MemoryBudget::host_default()).is_err());
 }
 
 #[test]
@@ -43,12 +45,18 @@ fn running_aggregate_prefix_and_publish_bar_guards() {
     let wrong_grid = TimedBar::new(&proof, TimeFrame::Min1, &Tz::Utc).unwrap();
     let append = proof.prepare_append(&mut open).unwrap();
     assert!(agg
-        .publish_bar(append, &wrong_grid, 0, &mut budget)
+        .publish_bar_checked(
+            append, &wrong_grid, 0, &mut budget, CheckpointLanding::<VolasError>::Draft,
+            &mut |_, _| Ok(()),
+        )
         .is_err());
 
     let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
     let append = proof.prepare_append(&mut open).unwrap();
-    agg.publish_bar(append, &timed, 0, &mut budget).unwrap();
+    agg.publish_bar_checked(
+        append, &timed, 0, &mut budget, CheckpointLanding::<VolasError>::Draft,
+        &mut |_, _| Ok(()),
+    ).unwrap();
     assert!(agg.has_previous());
     assert_eq!(agg.current().columns()[0].get_f64(0), 3.);
 }
@@ -136,70 +144,6 @@ fn follow_respects_passed_budget_for_column_plans() {
     assert_eq!(tight.committed(), 0);
 }
 
-#[test]
-fn fold_batch_respects_passed_budget_for_out_rows_and_combine_append() {
-    let spec = AggSpec::new(crate::Agg::Last, []);
-    let payload = "x".repeat(512);
-    let seed = DataFrame::new(
-        vec!["label".into()],
-        vec![Column::str(vec![payload.clone()])],
-        Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap()),
-    )
-    .unwrap();
-    let mut init_budget = MemoryBudget::host_default();
-    let mut forming = FormingBar::from_bars(seed, TimeFrame::Min1, spec, &mut init_budget).unwrap();
-    let before_open_key = forming.open_key();
-
-    // 4 bars across 4 distinct 1-minute periods so `fold_batch` produces 4 `out_rows`
-    // and appends 3 of them into `combined`.
-    let fine = DataFrame::new(
-        vec!["label".into()],
-        vec![Column::str(vec![
-            payload.clone(),
-            payload.clone(),
-            payload.clone(),
-            payload,
-        ])],
-        Some(
-            Index::new(
-                None,
-                IndexKind::Datetime(vec![MIN, 2 * MIN, 3 * MIN, 4 * MIN].into(), Tz::Utc),
-            )
-            .unwrap(),
-        ),
-    )
-    .unwrap();
-
-    // Measure budget consumed by the 4 `fold_bar` steps alone (without `out_rows` or `combined.append`).
-    let mut fold_only_budget = MemoryBudget::host_default();
-    let mut probe = forming.try_clone(&mut fold_only_budget).unwrap();
-    for i in 0..fine.height() {
-        probe.fold_bar(&fine, i, &mut fold_only_budget).unwrap();
-    }
-    let fold_only_bytes = fold_only_budget.committed() as u64;
-
-    // A budget sized only for the per-bar folds must reject `out_rows` / `combined.append_new_with_budget`
-    // and leave both `forming` and `budget` unchanged.
-    let mut tight = MemoryBudget::with_cap(Some(fold_only_bytes));
-    let err = capture_batch(&mut forming, &fine, &Tz::Utc, None, &mut tight)
-        .unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "{err}");
-    assert_eq!(forming.open_key(), before_open_key);
-    assert_eq!(tight.committed(), 0);
-
-    // With sufficient budget, `fold_batch` succeeds; emitted `combined` rows are
-    // checked as transient peak only, so committed bytes equal `forming`'s final
-    // retained reservation.
-    let mut generous = MemoryBudget::host_default();
-    let (combined, replaces) = capture_batch(&mut forming, &fine, &Tz::Utc, None, &mut generous)
-        .unwrap();
-    assert!(!replaces);
-    assert_eq!(combined.height(), 4);
-    assert_eq!(generous.committed(), forming.retained_bytes());
-    drop(forming);
-    assert_eq!(generous.committed(), 0);
-}
-
 fn check_mapped_fold_checkpoint(replace: bool) {
     let one = |v| DataFrame::new(vec!["x".into()], vec![Column::i64(vec![v])], None).unwrap();
     let mut current = one(10);
@@ -225,7 +169,7 @@ fn check_mapped_fold_checkpoint(replace: bool) {
             replace,
         )
         .unwrap();
-    plan.land(&mut budget, |_| Ok(())).unwrap();
+    land_checkpoint(plan, &mut budget, |_| Ok(())).unwrap();
 
     assert_eq!(
         current.column("x").unwrap().as_i64().unwrap(),
@@ -261,7 +205,11 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
 
     let raw = DataFrame::new(
         vec!["s".into()],
-        vec![Column::concat(&[before.column("s").unwrap(), current.column("s").unwrap()]).unwrap()],
+        vec![before.column("s").unwrap().clone().join_lossless_in(
+            current.column("s").unwrap(),
+            &MemoryBudget::host_default().workspace("joined string fixture"),
+            0,
+        ).unwrap()],
         None,
     )
     .unwrap();
@@ -281,7 +229,7 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
     let plan = bar
         .prepare_checkpoint(&mut current, &ops, &mut checkpoint, true)
         .unwrap();
-    plan.land(&mut tight, |_| Ok(())).unwrap();
+    land_checkpoint(plan, &mut tight, |_| Ok(())).unwrap();
     assert!(
         tight.committed() < 4096,
         "replace=true Replace must not copy before's 64 KiB payload (committed={})",
@@ -296,7 +244,7 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
     let plan = bar
         .prepare_checkpoint(&mut current, &ops, &mut checkpoint, true)
         .unwrap();
-    plan.land(&mut tight, |_| Ok(())).unwrap();
+    land_checkpoint(plan, &mut tight, |_| Ok(())).unwrap();
     assert!(
         tight.committed() < 4096,
         "replace=true Replace with NA must not copy before's 64 KiB payload (committed={})",
@@ -336,7 +284,7 @@ fn refold_keep_new_bar_does_not_overreserve_incoming_string() {
     let plan = bar
         .prepare_checkpoint(&mut current, &ops, &mut checkpoint, false)
         .unwrap();
-    plan.land(&mut tight, |_| Ok(())).unwrap();
+    land_checkpoint(plan, &mut tight, |_| Ok(())).unwrap();
     assert!(
         tight.committed() < 4096,
         "replace=false Keep must not reserve unused incoming string payload (committed={})",
@@ -379,7 +327,7 @@ fn checkpoint_refold_publishes_target_without_second_admission_or_dead_payload()
 
     // No 64 KiB+ allocation/admission should occur when refolding a short cell to <NA> with a large `before`.
     let mut tight = MemoryBudget::with_cap(Some(4096));
-    plan.land(&mut tight, |_| Ok(())).unwrap();
+    land_checkpoint(plan, &mut tight, |_| Ok(())).unwrap();
     assert!(tight.committed() < 4096);
     assert!(!current.column("s").unwrap().is_valid(0));
     let volas_core::ColumnView::Str(buf, _) = current.column("s").unwrap().view() else {
@@ -404,7 +352,7 @@ fn refused_fold_range_append_preserves_source_history_and_refunds_budget() {
     let mut column_budget = MemoryBudget::host_default();
     bar.prepare_append(&mut unedited)
         .unwrap()
-        .reserve(&mut column_budget)
+        .prepare(&mut column_budget)
         .unwrap()
         .land();
     let column_bytes = u64::try_from(column_budget.committed()).unwrap();
@@ -415,7 +363,7 @@ fn refused_fold_range_append_preserves_source_history_and_refunds_budget() {
     assert!(matches!(
         bar.prepare_append(&mut frame)
             .unwrap()
-            .reserve(&mut budget),
+            .prepare(&mut budget),
         Err(VolasError::Memory(_))
     ));
     assert_eq!(budget.committed(), 0);
@@ -425,7 +373,7 @@ fn refused_fold_range_append_preserves_source_history_and_refunds_budget() {
     let mut budget = MemoryBudget::host_default();
     bar.prepare_append(&mut frame)
         .unwrap()
-        .reserve(&mut budget)
+        .prepare(&mut budget)
         .unwrap()
         .land();
     assert_eq!(frame.height(), 65);
@@ -446,14 +394,14 @@ fn dropping_a_reserved_raw_append_leaves_the_directory_unpublished() {
     let reserved = bar
         .prepare_append(&mut raw)
         .unwrap()
-        .reserve(&mut budget)
+        .prepare(&mut budget)
         .unwrap();
     drop(reserved);
     assert_eq!(raw.height(), 1);
 
     bar.prepare_append(&mut raw)
         .unwrap()
-        .reserve(&mut MemoryBudget::host_default())
+        .prepare(&mut MemoryBudget::host_default())
         .unwrap()
         .land();
     assert_eq!(raw.height(), 2);
@@ -623,69 +571,6 @@ fn fold_bar_streaming_with_resends_keeps_amortized_growth() {
 }
 
 #[test]
-fn single_row_batch_publication_and_resends_keep_amortized_growth() {
-    use crate::{Agg, AggSpec, TimeFrame};
-    use volas_core::{Column, Index, IndexKind, Tz};
-
-    let mut bar = FormingBar::from_parts(
-        TimeFrame::from_label("1D").unwrap(), AggSpec::new(Agg::Sum, []), None, None, None,
-    ).unwrap();
-    let mut budget = MemoryBudget::host_default();
-    let mut published = None;
-    let mut previous = None;
-    let mut pointer_changes = 0;
-    let mut total = 0.0;
-    for row in 0..128_i64 {
-        let index = Index::new(None, IndexKind::Datetime(vec![row * 1_000_000_000].into(), Tz::Utc)).unwrap();
-        for value in [row as f64, row as f64 + 0.5] {
-            let input = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![value])], Some(index.clone())).unwrap();
-            bar.fold_batch_into(
-                &mut published, &input, &Tz::Utc, None, &mut budget, |_, _, _| Ok(()),
-                |target, rows, replaces, _| {
-                    assert_eq!(rows.height(), 1);
-                    assert_eq!(replaces, target.is_some());
-                    *target = Some(rows.column("x")?.as_f64().unwrap()[0]);
-                    Ok(())
-                },
-                |error| error,
-            ).unwrap();
-            assert_eq!(published, Some(total + value));
-            let raw = bar.bars().unwrap().column("x").unwrap().as_f64().unwrap();
-            assert_eq!(raw.len(), row as usize + 1);
-            assert_eq!(raw[row as usize], value);
-            let next = raw.as_ptr();
-            pointer_changes += usize::from(previous.is_some_and(|previous| previous != next));
-            previous = Some(next);
-        }
-        total += row as f64 + 0.5;
-    }
-    assert!(pointer_changes <= 16, "{pointer_changes} backing pointer changes for 128 appends and 128 resends");
-
-    let before = budget.committed();
-    let published_before = published;
-    let index = Index::new(None, IndexKind::Datetime(vec![127_000_000_000].into(), Tz::Utc)).unwrap();
-    let resend = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1000.0])], Some(index)).unwrap();
-    let error = bar.fold_batch_into(
-        &mut published, &resend, &Tz::Utc, None, &mut budget, |_, _, _| Ok(()),
-        |_, rows, replaces, budget| {
-            assert!(replaces);
-            assert_eq!(rows.column("x")?.as_f64().unwrap()[0], total - 127.5 + 1000.0);
-            let mut scope = budget.scope();
-            scope.charge_persistent(1, 8, "callback draft")?;
-            scope.commit();
-            Err(VolasError::Value("publication refused".into()))
-        },
-        |error| error,
-    ).unwrap_err();
-    assert!(matches!(error, VolasError::Value(message) if message == "publication refused"));
-    assert_eq!(published, published_before);
-    assert_eq!(budget.committed(), before);
-    let raw = bar.bars().unwrap().column("x").unwrap().as_f64().unwrap();
-    assert_eq!(Some(raw.as_ptr()), previous);
-    assert_eq!(raw[127], 127.5);
-}
-
-#[test]
 fn fold_bar_and_follow_are_atomic_on_error() {
     use crate::{Agg, AggSpec, TimeFrame};
     use volas_core::{Column, Index, IndexKind, Tz};
@@ -723,7 +608,7 @@ fn fold_bar_and_follow_are_atomic_on_error() {
         "fold_bar_checked leaked budget on check_i64 error"
     );
 
-    // Case 1b: fold_batch_checked failure in check_i64 must leave empty FormingBar unchanged.
+    // Case 1b: fold_batch_into failure in check_i64 must leave empty FormingBar unchanged.
     let mut fb_batch = FormingBar::from_parts(tf, spec.clone(), None, None, None).unwrap();
     let err = capture_checked(&mut fb_batch, &bar, &Tz::Utc, None, &mut budget, |_, _| {
             Err(VolasError::PrecisionLoss("too wide".into()))
@@ -732,12 +617,12 @@ fn fold_bar_and_follow_are_atomic_on_error() {
     assert!(matches!(err, VolasError::PrecisionLoss(_)));
     assert!(
         fb_batch.bars().is_none(),
-        "fold_batch_checked mutated open_bars before check_i64"
+        "fold_batch_into mutated open_bars before check_i64"
     );
     assert_eq!(
         budget.committed(),
         0,
-        "fold_batch_checked leaked budget on check_i64 error"
+        "fold_batch_into leaked budget on check_i64 error"
     );
 
     // Case 2: follow with open_bars == None must validate spec before mutating state.

@@ -50,7 +50,7 @@ fn frozen(last: Vec<f64>, before: Vec<f64>) -> LiveFrame {
 }
 
 fn endpoints(frame: &LiveFrame) -> ComputedContinuation {
-    frame.continuation().unwrap().computed.remove(0)
+    frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().computed.remove(0)
 }
 
 fn sum_step(
@@ -64,7 +64,7 @@ fn sum_step(
 }
 
 fn advance(frame: &mut LiveFrame) -> Result<Option<Scalar>> {
-    frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    frame.advance_computed_in("total", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         session.step_words(frame, sum_step).map(drop)
     })
 }
@@ -141,7 +141,7 @@ fn total_step(frame: &mut LiveFrame) -> Result<Option<Scalar>> {
         out[0] = snapshot.node(0).unwrap().kernel[0];
         Ok(())
     }
-    frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    frame.advance_computed_in("total", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         session
             .step_ring_words(
                 frame,
@@ -173,7 +173,7 @@ fn publication_requires_a_decided_source() {
     frame.append_rows(&input(vec![4.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Declining a staged ring step leaves endpoints unchanged; a subsequent step commits cleanly.
     let before_ring = endpoints(&frame);
-    let declined_ring = frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    let declined_ring = frame.advance_computed_in("total", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         const LAYOUT: RingLayout = RingLayout {
             reach: 0,
             slots: 0,
@@ -235,7 +235,7 @@ fn publication_requires_a_decided_source() {
     let before = endpoints(&frame);
     assert_eq!(
         frame
-            .advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+            .advance_computed_in("total", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
                 assert_eq!(
                     session.step_words(frame, |_, _, _, next| {
                         next[0] = 99.0;
@@ -249,7 +249,7 @@ fn publication_requires_a_decided_source() {
         None
     );
     assert_eq!(endpoints(&frame), before);
-    let error = frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    let error = frame.advance_computed_in("total", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         assert_eq!(
             session.step_words(frame, sum_step)?,
             Some(Scalar::F64(25.0))
@@ -259,7 +259,7 @@ fn publication_requires_a_decided_source() {
     assert!(matches!(error, Err(VolasError::Value(_))));
     assert_eq!(endpoints(&frame), before);
     let panic = catch_unwind(AssertUnwindSafe(|| {
-        frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+        frame.advance_computed_in("total", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
             assert_eq!(
                 session.step_words(frame, sum_step)?,
                 Some(Scalar::F64(25.0))
@@ -274,7 +274,7 @@ fn publication_requires_a_decided_source() {
     nested.append_rows(&input(vec![8.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         frame
-            .advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+            .advance_computed_in("total", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
                 session
                     .step_words(frame, |_, prior, _, next| {
                         next[0] = prior[0] + 7.0;
@@ -296,7 +296,7 @@ fn publication_requires_a_decided_source() {
     frame.append_folded(&input(vec![10.0]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         frame
-            .advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+            .advance_computed_in("total", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
                 std::thread::scope(|scope| {
                     scope
                         .spawn(move || session.step_words(frame, sum_step).map(drop))
@@ -365,7 +365,7 @@ fn staged_tape(frame: &mut LiveFrame, width: usize, decline: bool) -> Result<Opt
         slots: 0,
         kernel_words: width,
     };
-    frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    frame.advance_computed_in("total", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         session.step_ring_words(
             frame,
             &[layout],
@@ -535,4 +535,68 @@ fn frozen_state_seeds_every_storage_word() {
         Some(Scalar::F64(8.0))
     );
     assert!(endpoints(&frame).state.unwrap().words.is_empty());
+}
+
+#[test]
+fn single_column_projection_refusal_preserves_both_new_and_stale_cache_state() {
+    use volas_core::materialization::MemoryReservation;
+    use volas_directive::live::{CachedColumn, ServiceError};
+
+    let rows = |from: usize, to: usize, price| {
+        let labels = (from..to).map(|row| format!("{row:03}{}", "x".repeat(2048))).collect();
+        let index = Index::from_column(&Column::str(labels)).unwrap();
+        DataFrame::new(
+            vec!["close".into()], vec![Column::f64(vec![price; to - from])], Some(index),
+        ).unwrap()
+    };
+    for (name, stale) in [("close+1", false), ("median:3", true)] {
+        let mut budget = MemoryBudget::with_cap(Some(2 << 20));
+        let mut live = LiveFrame::bounded(rows(0, 100, 5.0), 64, &["median:3"], Default::default(), &mut budget).unwrap();
+        if stale {
+            live.append_rows(&rows(100, 103, 7.0), &mut budget).unwrap();
+        }
+        let saved = budget.transient(|scope| live.continuation(scope)).unwrap();
+        let origin = live.origin();
+        let committed = budget.committed();
+        let old = live.frame().column("median:3").unwrap();
+        assert_eq!(old.get_f64(99), 5.0);
+        let old = old.clone();
+        let mut reached = false;
+        let present = |frame: &LiveFrame, cached: CachedColumn, budget: &mut MemoryBudget| {
+            let CachedColumn::Frame(name) = cached else { panic!("expected a cached column"); };
+            let (start, len) = frame.logical_range();
+            frame.project(&[name], start, start + len, budget).map_err(ServiceError::from)
+        };
+        let refused = live.materialize_refresh_with(
+            name, &mut budget,
+            |staged, cached, workspace| {
+                reached = true;
+                let CachedColumn::Frame(ref slot) = cached else { panic!("expected staged cache"); };
+                let col = staged.frame().column(slot).unwrap();
+                assert_eq!(col.get_f64(col.len() - 1), if stale { 7.0 } else { 6.0 });
+                let ballast = workspace.remaining().checked_sub(32).unwrap();
+                let _held = MemoryReservation::try_reserve(workspace, 1, ballast, "projection test headroom")?;
+                present(staged, cached, workspace)
+            },
+            |error| error,
+        );
+        assert!(reached);
+        assert!(matches!(refused, Err(ServiceError::Core(VolasError::Memory(_)))));
+        assert_eq!(live.origin(), origin);
+        assert_eq!(budget.committed(), committed);
+        let current = live.frame().column("median:3").unwrap();
+        assert_eq!(current.validity(), old.validity());
+        assert!(current.as_f64().unwrap().iter().zip(old.as_f64().unwrap())
+            .all(|(left, right)| left.to_bits() == right.to_bits()));
+        assert_eq!(budget.transient(|scope| live.continuation(scope)).unwrap(), saved);
+        assert_eq!(live.has_stale_computed(), stale);
+
+        let (presented, changed) = live.materialize_refresh_with(name, &mut budget, present, |e| e).unwrap();
+        assert!(changed);
+        assert_eq!(presented.height(), 64);
+        let col = &presented.columns()[0];
+        assert_eq!(col.get_f64(0), if stale { 5.0 } else { 6.0 });
+        assert_eq!(col.get_f64(63), if stale { 7.0 } else { 6.0 });
+        assert!(!live.has_stale_computed());
+    }
 }

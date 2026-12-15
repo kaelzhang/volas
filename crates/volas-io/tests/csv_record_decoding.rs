@@ -2,8 +2,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::{self, Read};
 
-use volas_core::{datetime::{epoch_text_to_ns, EpochUnit}, DataFrame, MemoryBudget, VolasError};
-use volas_io::{read_csv_table_from_reader, ReadCsvOptions};
+use volas_core::{datetime::{epoch_text_to_ns, EpochUnit}, DataFrame, MemoryBudget, Tz, VolasError};
+use volas_io::{read_csv_table_from_reader, DateParse, ReadCsvOptions};
 
 thread_local! {
     static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -225,5 +225,56 @@ fn quote_errors_report_the_start_of_the_record_across_reads() {
         assert_eq!(values.str_at(2), Some("last"));
         let empty = read(b"\xef\xbb\xbf", false).unwrap();
         assert_eq!((empty.height(), empty.width()), (0, 0));
+    }
+}
+
+#[test]
+fn missing_markers_apply_after_record_boundaries_and_unescaping() {
+    let input = concat!(
+        "\u{feff}MISSING;t;e\r\n",
+        "\"MISS\"\"ING\";\"MISS\"\"ING\";\"MISS\"\"ING\"\r\n",
+        "\"line\r\n\"\"value\"\"\";1970-01-01T00:00:00.000000001Z;2\r\n",
+    );
+    let dates = [
+        ("t".to_owned(), DateParse::Text(Tz::Utc)),
+        ("e".to_owned(), DateParse::Epoch(EpochUnit::Nanoseconds)),
+    ];
+    for max_bytes in [1, 2, 7, 8192] {
+        for enabled in [false, true] {
+            let na_values = if enabled {
+                vec!["MISSING".into(), "MISS\"ING".into()]
+            } else {
+                Vec::new()
+            };
+            let options = ReadCsvOptions { delimiter: b';', na_values, ..Default::default() };
+            let read = |remaining: &[u8]| {
+                read_csv_table_from_reader(
+                    ShortReads { remaining, max_bytes },
+                    &options,
+                    MemoryBudget::host_default(),
+                )
+            };
+            let table = read(input.as_bytes()).unwrap();
+            assert_eq!(table.names(), &["MISSING", "t", "e"]);
+            let frame = table.into_frame(if enabled { &dates } else { &[] }, None).unwrap();
+            assert_eq!((frame.height(), frame.width()), (2, 3));
+            let text = frame.column("MISSING").unwrap();
+            assert_eq!(text.is_valid(0), !enabled);
+            assert_eq!(text.str_at(0), Some(if enabled { "" } else { "MISS\"ING" }));
+            assert_eq!(text.str_at(1), Some("line\r\n\"value\""));
+            if enabled {
+                for (name, ns) in [("t", 1), ("e", 2)] {
+                    let column = frame.column(name).unwrap();
+                    assert!(!column.is_valid(0) && column.is_valid(1));
+                    assert_eq!(column.as_datetime().unwrap(), &[0, ns]);
+                }
+            }
+            let wrong_width = format!("{input}only;two\r\n");
+            assert!(matches!(
+                read(wrong_width.as_bytes()),
+                Err(VolasError::Value(message))
+                    if message == "bad CSV record: record 4 (line 5): found 2 fields, expected 3"
+            ));
+        }
     }
 }

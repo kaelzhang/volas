@@ -453,7 +453,7 @@ impl LiveFrame {
         if !point.valid_record() || binding.options != meta.options
             || !crate::exec_resume::history::same_binding_lineage(&meta.binding_key, &binding.key)
             || !crate::exec_resume::history::checkpoint_history_start_matches(&meta.directive, point, meta.since)
-            || !self.proves_checkpoint(binding)
+            || !self.proves_checkpoint_record(point)
         {
             return Err(VolasError::Value("checkpoint does not match the computed column or its source".into()));
         }
@@ -508,6 +508,7 @@ impl LiveFrame {
         meta.state.as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn resume_prior_resident(
         &self, name: &str, prior: &StateBuffer, budget: &MemoryBudget,
     ) -> u128 {
@@ -523,6 +524,7 @@ impl LiveFrame {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn resume_state_resident(
         &self, name: &str, prior: &StateBuffer, budget: &MemoryBudget,
     ) -> u128 {
@@ -633,7 +635,7 @@ impl LiveFrame {
     }
 
     pub(super) fn invalidate_computed_forming_row(&mut self, last_row: usize) {
-        debug_assert_eq!(last_row + 1, self.frame.height());
+        debug_assert!(last_row < self.frame.height());
         self.invalidate_cached_suffix(self.origin + last_row, StaleCause::Append);
     }
 

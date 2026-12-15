@@ -1,4 +1,4 @@
-//! Core storage, admission, bounds, write-domain, datetime, and reduction invariants.
+//! Core admission, bounds, write-domain, datetime, and reduction invariants.
 
 #[path = "support/replacement_row.rs"]
 mod replacement_row;
@@ -16,12 +16,12 @@ use volas_core::datetime::{
     locate_ns_in_tz, parse_freq_ns, parse_ns, parse_ns_format, rescale_exact, TimeUnit,
 };
 use volas_core::{
-    explicit_infinity, f16_bits_to_f64, frame_shell_bytes, hashtable_bytes,
+    explicit_infinity, f16_bits_to_f64,
     reduce_bool_scalars, reduce_scalars, validate_quantile, BoolReduction, CastTarget, CellWrite,
     CmpOp, Column, CombineOp, DType, DataFrame, DuplicateKeep, Index, IndexKind, Lifetime,
     MaterializationPlan, MemoryBudget, PeriodGranularity, Reduction, ReductionOptions, Replacement,
-    RowGroups, Scalar, Series, SliceMode, StrBufferBuilder, TextInstant, TextInstantCmp, Tz,
-    Validity, VolasError, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
+    RowGroups, Scalar, Series, TextInstant, TextInstantCmp, Tz,
+    Validity, VolasError,
 };
 
 fn sample_column(dtype: DType) -> Column {
@@ -483,18 +483,6 @@ fn cast_float_to_i64_rejects_fractional_values_with_precision_loss() {
 }
 
 #[test]
-fn strbuf_try_push_admits_doubling_reallocation_peak() {
-    let mut builder = StrBufferBuilder::with_capacity(0);
-    // A tight budget large enough for the first small push, too small for a huge
-    // doubling reallocation peak.
-    let tight = MemoryBudget::with_cap(Some(64));
-    assert!(builder.try_push_in_budget("ab", &tight, builder.capacity_bytes()).is_ok());
-    let huge = "x".repeat(128);
-    let err = builder.try_push_in_budget(&huge, &tight, builder.capacity_bytes());
-    assert!(matches!(err, Err(VolasError::Memory(_))));
-}
-
-#[test]
 fn reduction_any_and_all_follow_kleene_three_valued_logic() {
     let tf_na = Column::bool_with(
         vec![true, false, false],
@@ -599,7 +587,7 @@ fn column_value_counts_mode_and_isin() {
         Validity::from_valid_iter(2, [true, false]).unwrap(),
     )
     .unwrap();
-    let mask = col.isin(&probe, &mut budget).unwrap();
+    let mask = col.isin_many(std::slice::from_ref(&probe), &mut budget).unwrap();
     assert_eq!(mask.as_bool(), Some(&[false, true, false, true, true, false][..]));
 }
 
@@ -679,48 +667,6 @@ fn series_tz_localize_and_tz_convert() {
 }
 
 #[test]
-fn hashtable_bytes_and_owner_pricing_constants() {
-    assert_eq!(hashtable_bytes(0, 16), 0);
-    // 1 entry -> minimum 4 buckets (1B ctrl + 16B slot each = 68B) + 16B SwissTable control tail = 84B
-    assert_eq!(hashtable_bytes(1, 16), 4 * (16 + 1) + 16);
-    const {
-        assert!(BUFFER_OWNER_BYTES > 0);
-        assert!(VALIDITY_OWNER_BYTES > 0);
-    }
-
-    let idx = Index::new(None, IndexKind::Int64(vec![1, 2, 3].into())).unwrap();
-    assert!(idx.slice_bytes(0, idx.len()) >= 24);
-    assert!(frame_shell_bytes(3, 12) >= 12);
-}
-
-#[test]
-fn dataframe_slice_rows_supports_read_only_and_live_append_modes() {
-    let df = DataFrame::new(
-        vec!["a".into(), "b".into()],
-        vec![Column::f64(vec![1.0, 2.0, 3.0, 4.0]), Column::f64(vec![10.0, 20.0, 30.0, 40.0])],
-        None,
-    )
-    .unwrap();
-
-    let ro = df.slice_rows(1, 3, SliceMode::ReadOnly).unwrap();
-    assert_eq!(ro.height(), 2);
-    assert_eq!(ro.column("a").unwrap().as_f64(), Some(&[2.0, 3.0][..]));
-    assert_eq!(ro.column("b").unwrap().as_f64(), Some(&[20.0, 30.0][..]));
-
-    let mut live = df.slice_rows(1, 3, SliceMode::LiveAppend).unwrap();
-    assert_eq!(live.height(), 2);
-    let extra = DataFrame::new(
-        vec!["a".into(), "b".into()],
-        vec![Column::f64(vec![5.0]), Column::f64(vec![50.0])],
-        Some(Index::new(None, IndexKind::Int64(vec![3].into())).unwrap()),
-    )
-    .unwrap();
-    live.append(&extra).unwrap();
-    assert_eq!(live.height(), 3);
-    assert_eq!(live.column("a").unwrap().as_f64(), Some(&[2.0, 3.0, 5.0][..]));
-}
-
-#[test]
 fn fractional_text_just_outside_the_axis_has_mathematical_bounds() {
     use CmpOp::*;
     let cases = [
@@ -746,7 +692,7 @@ fn fractional_text_just_outside_the_axis_has_mathematical_bounds() {
     for format in [None, Some("%Y-%m-%d %H:%M:%S%.f")] {
         use volas_core::{CastTarget, DatetimeParseErrors, FloatNaNMode};
         let target = CastTarget::Ingest {
-            unit: "ns", format, tz: &Tz::Utc, errors: DatetimeParseErrors::Coerce,
+            unit: volas_core::datetime::EpochUnit::Nanoseconds, format, tz: &Tz::Utc, errors: DatetimeParseErrors::Coerce,
             nan_to_na: FloatNaNMode::AsNA,
         };
         let coerced = source.astype(target).unwrap();

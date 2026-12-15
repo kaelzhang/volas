@@ -4,7 +4,7 @@ mod budget;
 use std::ops::{Deref, DerefMut};
 
 pub use budget::{SpillBudget, SpillExhausted};
-pub(crate) use budget::{BudgetRef, ordinary, try_box};
+pub(crate) use budget::{BudgetRef, Charge, ordinary, try_box};
 
 pub(crate) const INLINE: usize = 16;
 
@@ -134,12 +134,25 @@ impl<'a, T: Copy> Partials<'a, T> {
         self.spill.as_ref().map_or(INLINE, Vec::capacity)
     }
 
+    /// Stage only an allocation this update actually needs, keeping the
+    /// current words and their capacity charged until the caller commits.
+    pub(crate) fn stage_growth(&self, len: usize) -> Result<Option<Self>, SpillExhausted> {
+        if len <= self.capacity() { return Ok(None); }
+        let capacity = Self::growth_capacity(len)?;
+        let mut words = self.allocate(capacity)?;
+        words.extend_from_slice(self);
+        Ok(Some(Self { inline: self.inline, len: self.len, spill: Some(words), budget: self.budget.clone() }))
+    }
+
+    fn growth_capacity(len: usize) -> Result<usize, SpillExhausted> {
+        Ok(len.checked_next_power_of_two().ok_or(SpillExhausted)?.max(INLINE * 2))
+    }
+
     pub(crate) fn try_grow_to(&mut self, len: usize) -> Result<(), SpillExhausted> {
         if len <= self.capacity() {
             return Ok(());
         }
-        let capacity = len.checked_next_power_of_two().ok_or(SpillExhausted)?.max(INLINE * 2);
-        self.try_reserve(capacity)
+        self.try_reserve(Self::growth_capacity(len)?)
     }
 
     pub(crate) fn try_reserve(&mut self, capacity: usize) -> Result<(), SpillExhausted> {

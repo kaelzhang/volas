@@ -586,3 +586,110 @@ def test_materialization_admission_edges_and_mixed_dtypes():
     for name in all7.columns:
         assert len(all7[name].mode()) == 2
         assert len(all7[name].unique()) == 2
+
+
+def test_visible_window_allocation_refusal_reaches_every_value_reader(tmp_path, host_cap_library):
+    import os
+    import platform
+    import shlex
+    import subprocess
+    import sys
+
+    from test.host_cap import run_capped
+
+    source = tmp_path / "refuse_window.c"
+    source.write_text(r"""
+#include <errno.h>
+#include <stddef.h>
+#include <stdlib.h>
+
+static _Thread_local size_t rejected_size;
+static _Thread_local size_t hits;
+
+void refuse_size(size_t bytes) {
+    rejected_size = bytes;
+    hits = 0;
+}
+
+size_t refusal_hits(void) {
+    rejected_size = 0;
+    return hits;
+}
+
+#ifdef __APPLE__
+static void *probe_malloc(size_t size);
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { void *(*replacement)(size_t); void *(*original)(size_t); }
+    interpose_malloc = {probe_malloc, malloc};
+#define PROBE probe_malloc
+#define ALLOC malloc
+#else
+extern void *__libc_malloc(size_t);
+#define PROBE malloc
+#define ALLOC __libc_malloc
+#endif
+
+void *PROBE(size_t size) {
+    if (rejected_size && size == rejected_size) {
+        hits++;
+        rejected_size = 0;
+        errno = ENOMEM;
+        return NULL;
+    }
+    return ALLOC(size);
+}
+""")
+    if sys.platform == "darwin":
+        flags = ["-dynamiclib", "-arch", platform.machine()]
+        library = tmp_path / "refuse_window.dylib"
+    elif platform.libc_ver()[0] == "glibc":
+        flags = ["-shared", "-fPIC"]
+        library = tmp_path / "refuse_window.so"
+    else:
+        pytest.skip("allocation interposition requires macOS or glibc")
+    compiler = shlex.split(os.environ.get("CC") or "cc")
+    subprocess.run([*compiler, *flags, str(source), "-o", str(library)], check=True)
+
+    preload = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+    from pytest import MonkeyPatch
+
+    with MonkeyPatch.context() as patch:
+        prior = os.environ.get(preload)
+        patch.setenv(preload, os.pathsep.join(filter(None, [str(library), prior])))
+        result = run_capped(f"""
+            import ctypes
+            import numpy as np
+            import pandas
+            import pickle
+
+            fault = ctypes.CDLL({str(library)!r})
+            fault.refuse_size.argtypes = [ctypes.c_size_t]
+            fault.refusal_hits.restype = ctypes.c_size_t
+            frame = volas.DataFrame(
+                {{"close": np.arange(8000, dtype=np.float64)}}, window=4079, max_lookback=3921,
+            )
+            assert frame.iat[0, 0] == frame.at[3921, "close"] == 3921.0
+            before = pickle.dumps(frame)
+            readers = {{
+                "at": lambda: frame.at[3921, "close"],
+                "iat": lambda: frame.iat[0, 0],
+                "csv": frame.to_csv,
+                "arrow": frame.__arrow_c_stream__,
+                "pandas": frame.to_pandas,
+                "numpy": frame.to_numpy,
+                "rolling": lambda: frame.rolling(2),
+            }}
+            for reader, read in readers.items():
+                fault.refuse_size(32_632)
+                try:
+                    read()
+                except MemoryError as error:
+                    assert "frame slice bytes" in str(error), (reader, error)
+                else:
+                    raise AssertionError(reader)
+                finally:
+                    assert fault.refusal_hits() == 1, reader
+                assert pickle.dumps(frame) == before, reader
+                assert frame.iat[0, 0] == 3921.0, reader
+        """, host_cap_library, pages=1_048_576 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]

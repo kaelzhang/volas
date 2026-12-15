@@ -209,3 +209,173 @@ fn five_typed_indicators_restore_from_every_anchor_and_match_their_original_kern
         }
     }
 }
+
+
+mod retained_mavp_checkpoint {
+    use volas_compute::resume::MavpSource;
+    use volas_compute::{IndicatorCodec, IndicatorKernel};
+    use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
+    use volas_core::{Column, MemoryBudget};
+    use volas_compute::IndicatorOptions;
+
+    fn budget() -> MemoryBudget {
+        MemoryBudget::host_default()
+    }
+
+    fn ample_workspace() -> AdmittedWorkspace {
+        let mut plan = MaterializationPlan::new("resume window test", 1);
+        let slot = plan.push_workspace(0, 0);
+        let mut b = MemoryBudget::with_cap(Some(64 * 1024 * 1024));
+        let mut scope = b.scope();
+        let (admitted, ws) = plan.admit_with_conditional_workspace(&mut scope, slot).unwrap();
+        admitted.finish();
+        scope.commit();
+        ws
+    }
+
+    #[test]
+    fn mavp_covered_decode_state_admits_retained_prefix_memory() {
+        let b = budget();
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype: volas_compute::resume::MaKind::from_matype(1).unwrap() },
+            IndicatorOptions::default(),
+        )
+        .unwrap();
+        let n = 600;
+        let prices = Column::f64((0..n).map(|i| 100.0 + i as f64).collect());
+        let selectors = Column::f64(vec![2.0; n]);
+        let source = MavpSource {
+            prices: &prices,
+            selectors: &selectors,
+            coverage: 0..n,
+            keep_from: 500,
+        };
+        let ws = ample_workspace();
+        let pass = codec.capture_mavp_pass(&source, 0..n, &[], &ws).unwrap();
+        let original = MavpSource { keep_from: 0, coverage: 0..n, ..source };
+        let base = codec.quote_mavp(&original, 0..n, &[], &ws).unwrap();
+        assert_eq!(pass.after.len(), base.after_words + 3 * 500);
+        let decoded = codec.restore(&pass.after, &b.workspace("indicator checkpoint"));
+        assert!(
+            decoded.is_ok(),
+            "MAVP covered checkpoint must decode under host budget: {:?}",
+            decoded.err()
+        );
+    }
+}
+
+#[test]
+fn activated_mavp_keeps_fixed_checkpoint_and_resident_capacity() {
+    use volas_compute::resume::{MaKind, MavpSource};
+    use volas_compute::IndicatorOptions;
+
+    let room = workspace(1 << 20);
+    for clock in [Clock::Observations, Clock::Positions] {
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::Mavp { min_period: 2, max_period: 2, matype: MaKind::from_matype(1).unwrap() },
+            IndicatorOptions { window_clock: clock, recursive_clock: clock, ..Default::default() },
+        ).unwrap();
+        let initial_price = Column::f64(vec![]);
+        let initial = MavpSource { prices: &initial_price, selectors: &initial_price, coverage: 0..0, keep_from: 0 };
+        let pass = codec.capture_mavp_pass(&initial, 0..0, &[], &room).unwrap();
+        let mut state = codec.restore(&pass.after, &room).unwrap();
+        let mut plateau = None;
+        for row in 0_usize..128 {
+            let start = (row + 1).saturating_sub(3);
+            let price = Column::f64((start..=row).map(|i| 100.0 + i as f64).collect());
+            let periods = Column::f64(vec![2.0; row + 1 - start]);
+            let source = MavpSource { prices: &price, selectors: &periods, coverage: start..row + 1, keep_from: start };
+            let value = codec.advance_mavp(&mut state, &source, &room).unwrap();
+            assert_eq!(value, (row > 0).then_some(99.5 + row as f64));
+            let quote = codec.quote_mavp_retention(&state, &source).unwrap();
+            let extent = (quote.words, quote.peak_state_bytes, quote.retained_price_bytes);
+            if row > 1 {
+                assert_eq!(extent, *plateau.get_or_insert(extent));
+                assert_eq!(quote.retained_price_bytes, 0);
+            }
+            if row % 7 == 0 {
+                let mut record = vec![0.0; state.word_len()];
+                codec.write_words(&state, &mut record).unwrap();
+                if row > 1 {
+                    // Removing the only active lane leaves a dormant period
+                    // whose displaced prices are absent from the record.
+                    let missing_lane = &record[..39];
+                    assert!(matches!(codec.restore(missing_lane, &room), Err(VolasError::Value(_))));
+                }
+                state = codec.restore(&record, &room).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn dormant_finite_mavp_reads_the_original_trailing_observations_after_eviction() {
+    use volas_compute::resume::{MaKind, MavpSource};
+    use volas_compute::IndicatorOptions;
+    use volas_core::Validity;
+
+    let room = workspace(1 << 20);
+    let price = Column::f64_with(
+        vec![100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 0.0, 108.0, 109.0, 110.0],
+        Validity::from_valid_iter(11, (0..11).map(|i| i != 7)).unwrap(),
+    ).unwrap();
+    let periods = Column::f64((0..11).map(|i| if i < 9 { 2.0 } else { 3.0 }).collect());
+    for clock in [Clock::Observations, Clock::Positions] {
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype: MaKind::from_matype(0).unwrap() },
+            IndicatorOptions { window_clock: clock, ..Default::default() },
+        ).unwrap();
+        let source = MavpSource { prices: &price, selectors: &periods, coverage: 0..11, keep_from: 9 };
+        let initial = codec.capture_mavp_pass(&source, 0..9, &[], &room).unwrap();
+        let mut state = codec.restore(&initial.after, &room).unwrap();
+        let tail_price = Column::f64(vec![109.0, 110.0]);
+        let tail_periods = Column::f64(vec![3.0; 2]);
+        let tail = MavpSource { prices: &tail_price, selectors: &tail_periods, coverage: 9..11, keep_from: 9 };
+        let quote = codec.quote_mavp_retention(&state, &tail).unwrap();
+        let observations = if clock == Clock::Observations { 2 } else { 1 };
+        // The retained entries encode absolute row coordinates and payload in three words.
+        let no_retention = MavpSource { keep_from: 0, coverage: 0..11, ..source };
+        let uncompressed = codec.quote_mavp(&no_retention, 0..9, &[], &room).unwrap();
+        assert_eq!(quote.words, uncompressed.after_words + observations * 3);
+        let expected = if clock == Clock::Observations { Some((106.0 + 108.0 + 109.0) / 3.0) } else { None };
+        assert_eq!(codec.advance_mavp(&mut state, &tail, &room).unwrap(), expected);
+        assert_eq!(codec.advance_mavp(&mut state, &tail, &room).unwrap(), Some(109.0));
+    }
+}
+
+#[test]
+fn visible_observations_displace_evicted_prices_before_a_finite_period_is_selected() {
+    use volas_compute::resume::{MaKind, MavpSource};
+    use volas_core::Validity;
+
+    let room = workspace(1 << 20);
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype: MaKind::from_matype(0).unwrap() },
+        volas_compute::IndicatorOptions { window_clock: Clock::Observations, ..Default::default() },
+    ).unwrap();
+    let prices = Column::f64_with(
+        vec![100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 0.0, 107.0, 108.0],
+        Validity::from_valid_iter(9, (0..9).map(|row| row != 6)).unwrap(),
+    ).unwrap();
+    let selectors = Column::f64(vec![2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 3.0]);
+    let source = MavpSource { prices: &prices, selectors: &selectors, coverage: 0..9, keep_from: 5 };
+    let no_eviction = MavpSource { prices: &prices, selectors: &selectors, coverage: 0..9, keep_from: 0 };
+    let marks = [5, 6, 7, 8];
+    let evicted = codec.capture_mavp_pass(&source, 0..8, &marks, &room).unwrap();
+    let original = codec.capture_mavp_pass(&no_eviction, 0..8, &marks, &room).unwrap();
+    // Period 3 needs two earlier observations. At the marks, respectively zero,
+    // one, one and two of those observations remain visible.
+    for (end, retained) in [(5, 2), (6, 1), (7, 1), (8, 0)] {
+        let words = evicted.points.at(end).unwrap();
+        assert_eq!(words.len(), original.points.at(end).unwrap().len() + 3 * retained);
+        assert_eq!(codec.restore(words, &room).unwrap().cursor().next_row, end);
+    }
+    let mut state = codec.restore(&evicted.after, &room).unwrap();
+    let tail_prices = prices.slice(5, 9).unwrap();
+    let tail_selectors = selectors.slice(5, 9).unwrap();
+    let tail = MavpSource { prices: &tail_prices, selectors: &tail_selectors, coverage: 5..9, keep_from: 5 };
+    assert_eq!(
+        codec.advance_mavp(&mut state, &tail, &room).unwrap(),
+        Some((105.0 + 107.0 + 108.0) / 3.0)
+    );
+}

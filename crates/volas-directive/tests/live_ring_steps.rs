@@ -74,7 +74,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
                 .len(),
             2 * row + 1
         );
-        frame.advance_computed_in(&key, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |data, session| {
+        frame.advance_computed_in(&key, &mut volas_core::MemoryBudget::host_default(), |data, session| {
             session.step_ring_words(
                 data,
                 &[LAYOUT],
@@ -224,7 +224,7 @@ fn borrowed_ring_snapshot_can_be_encoded_twice() {
 
     frame.append_rows(&make(2.0), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let published = frame
-        .advance_computed_in("y", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |data, session| {
+        .advance_computed_in("y", &mut volas_core::MemoryBudget::host_default(), |data, session| {
             session
                 .step_ring_words(
                     data,
@@ -275,7 +275,7 @@ fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
         update: impl FnOnce(&mut RingStep<'_>) -> volas_core::Result<Option<Scalar>>,
         reject: bool,
     ) -> volas_core::Result<Option<Scalar>> {
-        frame.advance_computed_in("queue", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |data, session| {
+        frame.advance_computed_in("queue", &mut volas_core::MemoryBudget::host_default(), |data, session| {
             session.step_ring_words(
                 data,
                 &[LAYOUT],

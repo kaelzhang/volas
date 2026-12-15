@@ -2,7 +2,7 @@
 //! Standalone and period-bank MAs still publish values in their own price units.
 
 use super::super::generic::percent_oscillator_rows;
-use super::super::kama::{kama_seed_scaled, kama_step_one_scaled, KAMA_STATE};
+use super::super::kama::{kama_seed_scaled, kama_step_one_scaled, kama_step_plain};
 use super::super::{oscillator_order, percent_oscillator};
 use super::{MaKind, MaStage, RecursiveKind};
 use crate::raw::indicators::hilbert::{
@@ -98,35 +98,26 @@ impl RecursivePpo {
     ) -> VolasResult<Vec<f64>> {
         let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
         let out_bytes = out.capacity() as u128 * size_of::<f64>() as u128;
-        let Some((mut state, mut next)) = self.buffers(data.len(), origin, workspace, out_bytes)? else {
+        if origin.checked_add(data.len()).is_none()
+            || !self.fast.can_capture(data.len())
+            || !self.slow.can_capture(data.len())
+        {
             return Ok(out);
-        };
-        let live = out_bytes + (state.capacity() as u128 + next.capacity() as u128) * size_of::<f64>() as u128;
+        }
+        let mut fast = PpoLeg::new(self.fast, workspace, out_bytes)?;
+        let mut slow = PpoLeg::new(self.slow, workspace, out_bytes + fast.allocated_bytes())?;
+        let live = out_bytes + fast.allocated_bytes() + slow.allocated_bytes();
         let spill = crate::admission::admit_wide_spill(data.len(), workspace, live)?;
-        for (offset, &input) in data.iter().enumerate() {
-            let value = self.step(input, origin + offset, &state, &mut next, &spill)
-                .map_err(|_| crate::admission::spill_error(workspace, "PPO stage recovery"))?;
-            if let Some(value) = value {
-                out[offset] = value;
-                std::mem::swap(&mut state, &mut next);
-            }
+        let spill_error = |_| crate::admission::spill_error(workspace, "PPO stage recovery");
+        for (&price, output) in data.iter().zip(&mut out) {
+            let Some(a) = fast.preview(price, &spill).map_err(spill_error)? else { continue; };
+            let Some(b) = slow.preview(price, &spill).map_err(spill_error)? else { continue; };
+            let Some(value) = project(self.fast, a.result(), self.slow, b.result(), price) else { continue; };
+            fast.commit(a, price);
+            slow.commit(b, price);
+            *output = value;
         }
         Ok(out)
-    }
-
-    fn buffers(
-        self, rows: usize, origin: usize, workspace: &AdmittedWorkspace, resident: u128,
-    ) -> VolasResult<Option<(Vec<f64>, Vec<f64>)>> {
-        if origin.checked_add(rows).is_none() || !self.fast.can_capture(rows) || !self.slow.can_capture(rows) {
-            return Ok(None);
-        }
-        // Recursive MA state and the plain scale both have an all-zero initial encoding.
-        let width = self.state_len();
-        workspace.check(rows, resident + 2 * width as u128 * size_of::<f64>() as u128)?;
-        let state = crate::pass::alloc_filled(workspace, width, 0.0, resident)?;
-        let resident = resident + state.capacity() as u128 * size_of::<f64>() as u128;
-        let next = crate::pass::alloc_filled(workspace, width, 0.0, resident)?;
-        Ok(Some((state, next)))
     }
 
     /// Exact word length of a persisted recursive PPO state.
@@ -182,27 +173,14 @@ impl RecursivePpo {
         let Some((fast, slow, [f, s])) = self.parts(state) else { return Ok(None); };
         let (n_fast, rest) = next.split_at_mut(fast.len());
         let (n_slow, next_scales) = rest.split_at_mut(slow.len());
-        let mut run_slow = |fast_val: f64, f_scale: ScalePower| {
-            Ok(advance(self.slow, (row, input), slow, s, n_slow, spill, None)?
-                .map(|(slow_val, _, s_scale, _)| (fast_val, slow_val, f_scale, s_scale)))
-        };
-        let Some((fast_val, slow_val, f, s)) =
-            advance(self.fast, (row, input), fast, f, n_fast, spill, Some(&mut run_slow))?
-        else {
-            return Ok(None);
-        };
-        let value = if fast_val.is_infinite() || slow_val.is_infinite() {
-            let Some(value) = read_overshoot(
-                self.fast, n_fast, fast_val, f, self.slow, n_slow, slow_val, s,
-            ) else { return Ok(None); };
-            value
-        } else {
-            read(fast_val, slow_val, f, s)
-        };
+        let Some(a) = preview_words(self.fast, input, fast, f, n_fast, spill)? else { return Ok(None); };
+        let Some(b) = preview_words(self.slow, input, slow, s, n_slow, spill)? else { return Ok(None); };
+        let Some(value) = project(self.fast, a.result(), self.slow, b.result(), input) else { return Ok(None); };
+        a.write(self.fast, fast, n_fast, input);
+        b.write(self.slow, slow, n_slow, input);
         let mut scales = next_scales.chunks_exact_mut(ScalePower::WORDS);
-        for (stage, scale) in [(self.fast, f), (self.slow, s)] {
+        for (stage, scale) in [(self.fast, a.scale), (self.slow, b.scale)] {
             if !has_own_scale(stage) {
-                // parts has already validated the number of scale words.
                 scales.next().unwrap().copy_from_slice(&scale.encode());
             }
         }
@@ -210,14 +188,101 @@ impl RecursivePpo {
     }
 }
 
-type Advanced = Result<Option<(f64, f64, ScalePower, ScalePower)>, SpillExhausted>;
-type After<'a> = Option<&'a mut dyn FnMut(f64, ScalePower) -> Advanced>;
+const HEAD_WORDS: usize = 1 + MAMA_STATE_LEN;
 
-#[inline(always)]
-fn finish(value: f64, scale: ScalePower, after: After<'_>) -> Advanced {
-    match after {
-        Some(f) => f(value, scale),
-        None => Ok(Some((value, 0.0, scale, scale))),
+struct LegUpdate {
+    words: [f64; HEAD_WORDS],
+    head_len: usize,
+    value: f64,
+    scale: ScalePower,
+}
+
+impl LegUpdate {
+    fn result(&self) -> (f64, ScalePower, &[f64]) {
+        (self.value, self.scale, &self.words[..self.head_len])
+    }
+
+    fn write(&self, stage: MaStage, previous: &[f64], next: &mut [f64], input: f64) {
+        if crate::missing::is_nan(input) {
+            next.copy_from_slice(previous);
+        } else {
+            let (own, tail) = next.split_at_mut(self.head_len);
+            own.copy_from_slice(&self.words[..self.head_len]);
+            let previous = &previous[self.head_len..];
+            tail[..previous.len() - 1].copy_from_slice(&previous[1..]);
+            tail[previous.len() - 1] = input;
+            debug_assert_eq!(next.len(), stage.state_len());
+        }
+    }
+}
+
+/// A mirrored price ring gives the ordinary seed and the adaptive transition
+/// contiguous views with only two writes per observation.
+struct PpoLeg {
+    stage: MaStage,
+    kind: RecursiveKind,
+    prices: Vec<f64>,
+    head: usize,
+    own: [f64; HEAD_WORDS],
+    scale: ScalePower,
+    finite_tail: bool,
+}
+
+impl PpoLeg {
+    fn new(stage: MaStage, workspace: &AdmittedWorkspace, resident: u128) -> VolasResult<Self> {
+        let MaKind::Recursive(kind) = stage.kind else { unreachable!("recursive PPO stage"); };
+        let prices = if stage.period == 1 {
+            Vec::new()
+        } else {
+            let span = kind.seed_len(stage.period).checked_add(2)
+                .and_then(|span| span.checked_mul(2))
+                .ok_or_else(|| volas_core::materialization::capacity_overflow("PPO price tail"))?;
+            crate::pass::alloc_filled(workspace, span, 0.0, resident)?
+        };
+        Ok(Self {
+            stage, kind, prices, head: 0, own: [0.0; HEAD_WORDS],
+            scale: ScalePower::PLAIN, finite_tail: true,
+        })
+    }
+
+    fn allocated_bytes(&self) -> u128 {
+        self.prices.capacity() as u128 * size_of::<f64>() as u128
+    }
+
+    fn preview(&mut self, input: f64, spill: &SpillBudget) -> Result<Option<LegUpdate>, SpillExhausted> {
+        let own = &self.own[..1 + self.kind.kernel_len()];
+        let Some(count) = self.kind.admit_own(self.stage.period, own) else { return Ok(None); };
+        if !self.finite_tail || !admits_scale(self.stage, self.kind, count, self.scale) {
+            return Ok(None);
+        }
+        let span = self.prices.len() / 2;
+        if span == 0 || crate::missing::is_nan(input) {
+            return advance_leg(self.stage, self.kind, count, own, &[], input, self.scale, spill,
+                |next| self.kind.advance(self.stage.period, count, own, &[input], next, spill));
+        }
+
+        // The scratch slot belongs to neither the currently admitted price
+        // tail nor the cursor. A declined preview can leave its bits there.
+        let newest = (self.head + span - 1) % span;
+        self.prices[newest] = input;
+        self.prices[newest + span] = input;
+        #[cfg(volas_test_work)]
+        volas_numeric::exact::work::count_work(2);
+        let previous = &self.prices[self.head..self.head + span - 1];
+        let tail = &self.prices[self.head + 1..self.head + span];
+        advance_leg(self.stage, self.kind, count, own, previous, input, self.scale, spill,
+            |next| self.kind.advance(self.stage.period, count, own, tail, next, spill))
+    }
+
+    fn commit(&mut self, update: LegUpdate, input: f64) {
+        if !crate::missing::is_nan(input) {
+            if !self.prices.is_empty() {
+                self.head = (self.head + 1) % (self.prices.len() / 2);
+            }
+            self.finite_tail = input.is_finite();
+            self.own = update.words;
+            self.scale = update.scale;
+        }
     }
 }
 
@@ -225,248 +290,160 @@ fn has_own_scale(stage: MaStage) -> bool {
     matches!(stage.kind, MaKind::Recursive(RecursiveKind::Mama))
 }
 
-fn admits_stage(stage: MaStage, state: &[f64], scale: ScalePower) -> bool {
-    if !stage.admits_chained(state) {
-        return false;
-    }
-    let MaKind::Recursive(kind) = stage.kind else {
-        return false;
-    };
-    let seen = kind.seen(stage.period, state[0]);
-    if stage.period == 1 || seen != Some(kind.seed_len(stage.period)) {
+fn admits_scale(stage: MaStage, kind: RecursiveKind, count: usize, scale: ScalePower) -> bool {
+    if stage.period == 1 || count != kind.seed_len(stage.period) {
         return scale == ScalePower::PLAIN;
     }
-    // MAMA carries its scale inside the stage codec, validated by admits_chained.
-    kind == RecursiveKind::Mama
-        || scale.is_decay()
+    kind == RecursiveKind::Mama || scale.is_decay()
         || (kind != RecursiveKind::Kama && scale == ScalePower::LOWERED)
 }
 
-#[inline(never)]
-fn advance(
-    stage: MaStage,
-    (row, input): (usize, f64),
-    state: &[f64],
-    scale: ScalePower,
-    next: &mut [f64],
+fn admits_stage(stage: MaStage, state: &[f64], scale: ScalePower) -> bool {
+    let MaKind::Recursive(kind) = stage.kind else { return false; };
+    stage.admits_chained(state) && kind.seen(stage.period, state[0])
+        .is_some_and(|count| admits_scale(stage, kind, count, scale))
+}
+
+fn preview_words(
+    stage: MaStage, input: f64, previous: &[f64], scale: ScalePower, scratch: &mut [f64],
     spill: &SpillBudget,
-    after: After<'_>,
-) -> Advanced {
-    let MaKind::Recursive(kind) = stage.kind else {
-        return Ok(None);
-    };
-    if !admits_stage(stage, state, scale) {
-        return Ok(None);
-    }
-    if stage.period == 1 {
-        return stage.step_then(
-            row,
-            |_| input,
-            state,
-            next,
-            spill,
-            |value| finish(value, scale, after),
-        );
-    }
-    if kind == RecursiveKind::Kama {
-        return advance_kama(stage, (row, input), state, scale, next, spill, after);
-    }
-    if kind == RecursiveKind::Mama {
-        return advance_mama(stage, (row, input), state, scale, next, spill, after);
-    }
+) -> Result<Option<LegUpdate>, SpillExhausted> {
+    let MaKind::Recursive(kind) = stage.kind else { return Ok(None); };
+    if !admits_stage(stage, previous, scale) { return Ok(None); }
+    let head_len = 1 + kind.kernel_len();
+    let (own, prior) = previous.split_at(head_len);
+    let count = own[0] as usize;
     let seed = kind.seed_len(stage.period);
-    let Some(count) = kind.seen(stage.period, state[0]) else { return Ok(None); };
-    if crate::missing::is_nan(input) || count + 1 < seed {
-        return stage.step_then(
-            row,
-            |_| input,
-            state,
-            next,
-            spill,
-            |value| finish(value, scale, after),
-        );
-    }
-    let (own, prior) = state.split_at(1 + kind.kernel_len());
-    if count < seed {
-        let warmup = &prior[2..];
-        if !near_decay(input) && !warmup.iter().copied().any(near_decay) {
-            return stage.step_then(
-                row,
-                |_| input,
-                state,
-                next,
-                spill,
-                |value| finish(value, scale, after),
-            );
+    advance_leg(stage, kind, count, own, prior, input, scale, spill, |next| {
+        if count + 1 < seed || kind.is_ema_identity(stage.period) || count >= seed
+        {
+            return kind.advance(stage.period, count, own, &[input], next, spill);
         }
-        let mut staged = [0.0; 7];
-        let staged = &mut staged[..own.len()];
-        let Some((value, desired)) = stage.seed_wide_ppo(kind, warmup, input, &mut staged[1..]) else { return Ok(None); };
-        staged[0] = seed as f64;
-        let Some(result) = finish(value, desired, after)? else { return Ok(None); };
-        write_stage(next, staged, prior, input);
-        return Ok(Some(result));
-    }
-    let mut words = [0.0; 6];
-    if kind == RecursiveKind::Ema {
-        let Some(ema) = stage.ema_activity(state) else { return Ok(None); };
-        words[0] = ema.value();
-    } else {
-        words[..kind.kernel_len()].copy_from_slice(&own[1..]);
-    }
-    let mut carry = ScaledState::scaled(words, scale);
-    carry.adopt_scale(carry.decay_step_scale(&[input]), &[input]);
-    let desired = carry.scale();
-    if desired == ScalePower::PLAIN && scale == desired {
-        return stage.step_then(
-            row,
-            |_| input,
-            state,
-            next,
-            spill,
-            |value| finish(value, scale, after),
-        );
-    }
-    let mut converted = [0.0; 7];
-    let converted = &mut converted[..own.len()];
-    converted.copy_from_slice(own);
-    if kind == RecursiveKind::Ema {
-        if stage.rebase_ema(converted, scale, desired).is_none() { return Ok(None); }
-    } else {
-        converted[1..].copy_from_slice(&carry.words()[..kind.kernel_len()]);
-    }
-    let mut staged = [0.0; 7];
-    let staged = &mut staged[..own.len()];
-    let Some(value) = kind.advance(stage.period, count, converted, &[desired.input(input)], staged, spill)?
-    else { return Ok(None); };
-    let Some(result) = finish(value, desired, after)? else { return Ok(None); };
-    write_stage(next, staged, prior, input);
-    Ok(Some(result))
+        let mut small = [0.0; 64];
+        let tail = if prior.len() <= small.len() {
+            &mut small[..prior.len()]
+        } else {
+            &mut scratch[head_len..]
+        };
+        tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
+        tail[prior.len() - 1] = input;
+        kind.advance(stage.period, count, own, tail, next, spill)
+    })
 }
 
-fn write_stage(next: &mut [f64], own: &[f64], prior: &[f64], input: f64) {
-    let (head, tail) = next.split_at_mut(own.len());
-    head.copy_from_slice(own);
-    tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
-    tail[prior.len() - 1] = input;
-}
-
-#[inline(never)]
-fn advance_kama(
-    stage: MaStage,
-    (row, input): (usize, f64),
-    state: &[f64],
-    scale: ScalePower,
-    next: &mut [f64],
-    spill: &SpillBudget,
-    after: After<'_>,
-) -> Advanced {
-    let seed = RecursiveKind::Kama.seed_len(stage.period);
-    let Some(count) = RecursiveKind::Kama.seen(stage.period, state[0]) else { return Ok(None); };
-    if crate::missing::is_nan(input) {
-        let Some(result) = finish(f64::NAN, scale, after)? else { return Ok(None); };
-        next.copy_from_slice(state);
-        return Ok(Some(result));
-    }
-    if count + 1 < seed || (scale == ScalePower::PLAIN && ScalePower::ordinary_input(input)) {
-        return stage.step_then(
-            row,
-            |_| input,
-            state,
-            next,
-            spill,
-            |value| finish(value, scale, after),
-        );
-    }
-    let head_len = 1 + KAMA_STATE;
-    let (own, prior) = state.split_at(head_len);
-    let mut staged = [0.0; 1 + KAMA_STATE];
-    let recovered = if count < seed {
-        kama_seed_scaled(&prior[2..], input, (&mut staged[1..]).try_into().unwrap(), spill)?
+/// Advance arithmetic independently of the storage used for the price history.
+#[allow(clippy::too_many_arguments)]
+fn advance_leg(
+    stage: MaStage, kind: RecursiveKind, count: usize, own: &[f64], prior: &[f64],
+    input: f64, scale: ScalePower, spill: &SpillBudget,
+    plain: impl FnOnce(&mut [f64]) -> Result<Option<f64>, SpillExhausted>,
+) -> Result<Option<LegUpdate>, SpillExhausted> {
+    let mut words = [0.0; HEAD_WORDS];
+    let next = &mut words[..own.len()];
+    let seed = kind.seed_len(stage.period);
+    let result = if crate::missing::is_nan(input) {
+        next.copy_from_slice(own);
+        Some((f64::NAN, scale))
+    } else if count + 1 < seed || stage.period == 1 {
+        plain(next)?.map(|value| (value, scale))
+    } else if kind == RecursiveKind::Mama {
+        advance_mama(count, input, own, prior, next)
+    } else if kind == RecursiveKind::Kama {
+        if scale == ScalePower::PLAIN && ScalePower::ordinary_input(input) {
+            let (prices, state) = if count < seed {
+                (&prior[2..], None)
+            } else {
+                (&prior[1..], Some(&own[1..]))
+            };
+            next[0] = seed as f64;
+            kama_step_plain(prices, input, state, &mut next[1..], spill)?.map(|value| (value, scale))
+        } else {
+            let recovered = if count < seed {
+                kama_seed_scaled(&prior[2..], input, (&mut next[1..]).try_into().unwrap(), spill)?
+            } else {
+                kama_step_one_scaled(&prior[1..], input, &own[1..], scale, &mut next[1..], spill)?
+            };
+            next[0] = seed as f64;
+            recovered
+        }
+    } else if count < seed {
+        let warmup = &prior[2..];
+        if near_decay(input) || warmup.iter().copied().any(near_decay) {
+            next[0] = seed as f64;
+            stage.seed_wide_ppo(kind, warmup, input, &mut next[1..], spill)?
+        } else {
+            plain(next)?.map(|value| (value, scale))
+        }
     } else {
-        kama_step_one_scaled(&prior[1..], input, &own[1..], scale, &mut staged[1..], spill)?
+        let mut carried = [0.0; 6];
+        if kind == RecursiveKind::Ema {
+            let Some(ema) = stage.ema_activity(own) else { return Ok(None); };
+            carried[0] = ema.value();
+        } else {
+            carried[..kind.kernel_len()].copy_from_slice(&own[1..]);
+        }
+        let mut carry = ScaledState::scaled(carried, scale);
+        carry.adopt_scale(carry.decay_step_scale(&[input]), &[input]);
+        let desired = carry.scale();
+        if desired == ScalePower::PLAIN && scale == desired {
+            plain(next)?.map(|value| (value, scale))
+        } else {
+            let mut converted = [0.0; 7];
+            let converted = &mut converted[..own.len()];
+            converted.copy_from_slice(own);
+            if kind == RecursiveKind::Ema {
+                if stage.rebase_ema(converted, scale, desired).is_none() { return Ok(None); }
+            } else {
+                converted[1..].copy_from_slice(&carry.words()[..kind.kernel_len()]);
+            }
+            kind.advance(stage.period, count, converted, &[desired.input(input)], next, spill)?
+                .map(|value| (value, desired))
+        }
     };
-    let Some((value, next_scale)) = recovered else { return Ok(None); };
-    staged[0] = seed as f64;
-    let Some(result) = finish(value, next_scale, after)? else { return Ok(None); };
-    let (head, tail) = next.split_at_mut(head_len);
-    head.copy_from_slice(&staged);
-    tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
-    tail[prior.len() - 1] = input;
-    Ok(Some(result))
+    Ok(result.map(|(value, scale)| LegUpdate { words, head_len: own.len(), value, scale }))
 }
 
-#[inline(never)]
 fn advance_mama(
-    stage: MaStage,
-    (row, input): (usize, f64),
-    state: &[f64],
-    scale: ScalePower,
-    next: &mut [f64],
-    spill: &SpillBudget,
-    after: After<'_>,
-) -> Advanced {
+    count: usize, input: f64, own: &[f64], prior: &[f64], next: &mut [f64],
+) -> Option<(f64, ScalePower)> {
     let seed = MAMA_LOOKBACK + 1;
-    let Some(count) = RecursiveKind::Mama.seen(stage.period, state[0]) else { return Ok(None); };
-    if crate::missing::is_nan(input) {
-        let Some(result) = finish(f64::NAN, scale, after)? else { return Ok(None); };
-        next.copy_from_slice(state);
-        return Ok(Some(result));
-    }
-    if count + 1 < seed {
-        return stage.step_then(
-            row,
-            |_| input,
-            state,
-            next,
-            spill,
-            |value| finish(value, scale, after),
-        );
-    }
-    let head_len = 1 + MAMA_STATE_LEN;
-    let (own, prior) = state.split_at(head_len);
-    let mut staged = [0.0; 1 + MAMA_STATE_LEN];
-    let (value, next_scale) = if count < seed {
-        let mut prices = [0.0; MAMA_LOOKBACK + 1];
+    let mut prices = [0.0; MAMA_LOOKBACK + 2];
+    let result = if count < seed {
+        let prices: &mut [f64; MAMA_LOOKBACK + 1] = (&mut prices[..seed]).try_into().unwrap();
         prices[..MAMA_LOOKBACK].copy_from_slice(&prior[2..]);
         prices[MAMA_LOOKBACK] = input;
-        let kernel: &mut [f64; MAMA_STATE_LEN] = (&mut staged[1..]).try_into().unwrap();
-        mama_seed_scaled(&prices, 0.5, 0.05, kernel)
+        mama_seed_scaled(prices, 0.5, 0.05, (&mut next[1..]).try_into().unwrap())
     } else {
-        let mut prices = [0.0; MAMA_LOOKBACK + 2];
         prices[..seed].copy_from_slice(&prior[1..]);
         prices[seed] = input;
-        let Some(recovered) = mama_step_one_scaled(&prices, 0.5, 0.05, seed, &own[1..], &mut staged[1..])
-        else { return Ok(None); };
-        recovered
+        mama_step_one_scaled(&prices, 0.5, 0.05, seed, &own[1..], &mut next[1..])?
     };
-    staged[0] = seed as f64;
-    let Some(result) = finish(value, next_scale, after)? else { return Ok(None); };
-    let (head, tail) = next.split_at_mut(head_len);
-    head.copy_from_slice(&staged);
-    tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
-    tail[prior.len() - 1] = input;
-    Ok(Some(result))
+    next[0] = seed as f64;
+    Some(result)
 }
 
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn read_overshoot(
-    fast_stage: MaStage,
-    n_fast: &[f64],
-    fast: f64,
-    f: ScalePower,
-    slow_stage: MaStage,
-    n_slow: &[f64],
-    slow: f64,
-    s: ScalePower,
+fn project(
+    fast_stage: MaStage, (fast, f, fast_words): (f64, ScalePower, &[f64]),
+    slow_stage: MaStage, (slow, s, slow_words): (f64, ScalePower, &[f64]), input: f64,
 ) -> Option<f64> {
+    if !(fast.is_infinite() || slow.is_infinite()) {
+        return Some(read(fast, slow, f, s));
+    }
     if fast.is_nan() || slow.is_nan() {
         return Some(f64::NAN);
     }
-    let wf = fast_stage.read_wide(n_fast, fast)? * f.to_wide(1.0);
-    let ws = slow_stage.read_wide(n_slow, slow)? * s.to_wide(1.0);
+    if !input.is_finite() {
+        return None;
+    }
+    let admit = |stage: MaStage, words: &[f64]| {
+        let MaKind::Recursive(kind) = stage.kind else { return false; };
+        kind.admit_own(stage.period, words).is_some()
+    };
+    if !admit(fast_stage, fast_words) || !admit(slow_stage, slow_words) {
+        return None;
+    }
+    let wf = fast_stage.read_wide_admitted(fast_words, fast) * f.to_wide(1.0);
+    let ws = slow_stage.read_wide_admitted(slow_words, slow) * s.to_wide(1.0);
     if ws.is_zero() {
         return Some(0.0);
     }
@@ -495,8 +472,7 @@ mod tests {
     #[test]
     fn ppo_refuses_a_scale_on_its_identity_stage() {
         let ppo = RecursivePpo::new(1, 2, 1).unwrap();
-        let workspace = crate::raw::codec_test_support::workspace();
-        let (mut state, _) = ppo.buffers(2, 0, &workspace, 0).unwrap().unwrap();
+        let mut state = vec![0.0; ppo.state_len()];
         assert!(ppo.admits(&state));
         let fast_scale = state.len() - 2 * ScalePower::WORDS;
         state[fast_scale..fast_scale + ScalePower::WORDS]
@@ -537,5 +513,43 @@ mod tests {
         let out = ppo.pass(&data, 0, false, &workspace);
         assert!(matches!(out, Err(VolasError::Memory(_))));
         admitted.finish();
+    }
+
+    #[cfg(volas_test_work)]
+    #[test]
+    fn wide_ema_ppo_uses_constant_tail_work_after_seeding() {
+        use crate::raw::codec_test_support::workspace;
+        use crate::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
+        use volas_core::Column;
+        use volas_numeric::exact::work::measure_work;
+
+        const ROWS: usize = 768;
+        let storage = workspace();
+        let prices: Vec<_> = (0..ROWS).map(|row| (100.0 + row as f64) * 2.0_f64.powi(-920)).collect();
+        let input = Column::f64(prices.clone());
+        for period in [32, 256] {
+            let ppo = RecursivePpo::new(2, period, 1).unwrap();
+            let codec = IndicatorCodec::new(IndicatorKernel::RecursivePpo(ppo), Default::default()).unwrap();
+            let (output, visits) = measure_work(4 * ROWS, || ppo.pass(&prices, 0, false, &storage).unwrap());
+            assert_eq!(visits, 4 * ROWS);
+            assert!(output[period - 2].is_nan());
+            let expected = |row: usize| {
+                let fast = 100.0 + row as f64 - 0.5;
+                let slow = 100.0 + row as f64 - (period - 1) as f64 / 2.0;
+                (fast - slow) / slow * 100.0
+            };
+            for row in [period - 1, ROWS - 1] {
+                assert!((output[row] - expected(row)).abs() < 1e-12);
+            }
+            let mut state = codec.capture(&[&input], 0, 0..period, &storage).unwrap();
+            let mut words = vec![0.0; state.word_len()];
+            codec.write_words(&state, &mut words).unwrap();
+            state = codec.restore(&words, &storage).unwrap();
+            let outcome = codec.advance_row(
+                &mut state, period, &[Some(prices[period])], codec.clock(), &storage,
+            ).unwrap();
+            let StepOutcome::Value(Some(actual)) = outcome else { panic!("{outcome:?}"); };
+            assert!((actual - expected(period)).abs() < 1e-12);
+        }
     }
 }

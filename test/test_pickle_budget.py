@@ -379,7 +379,7 @@ run_expect(cover_source(st), MemoryError, 'physical memory')
 arr = np.zeros(4_000_000, dtype=np.float64)  # 32 MB; each atr:k reads 3 cols (96 MB)
 n_cached = host_bytes() // (3 * arr.nbytes) + 2
 base = volas.DataFrame({'high': [2.0], 'low': [0.5], 'close': [1.0]})
-cached_names = [f'atr:{k}' for k in range(2, 2 + n_cached)]
+cached_names = [f'atr:{len(arr) + k}' for k in range(1, 1 + n_cached)]
 for name in cached_names:
     base[name]
 st = dict(base.__reduce__()[1][0])
@@ -877,6 +877,8 @@ def test_empty_strings_round_trip_and_lengthless_payloads_are_refused():
 # --- 4. Zero-column raw warm-up checkpoints and unbacked working-set budgets --
 
 RAW_WARMUP_PRELUDE = CHILD_PRELUDE + """
+def zero_ema(raw_n, offset=1): return f'ema:{raw_n + offset}@(1)'
+
 def raw_cp_state(exprs, raw_n, raw=()):
     df = volas.DataFrame({'close': [1.0]})
     for expr in exprs:
@@ -893,20 +895,20 @@ def raw_cp_state(exprs, raw_n, raw=()):
 """
 
 ZERO_COL_RAW_CASES = [
-    ('zero_col_raw_over_host_bytes', "run_expect(raw_cp_state(['ema:5@(1)'], host_bytes() // 8 + 1), MemoryError, 'checkpoint raw rows')"),
-    # raw_rows * 8 is ~50% of host RAM, while ema:5@(1) needs 3 * 8 * raw_rows (~150% > RAM).
-    ('zero_col_raw_working_set_over_host', "run_expect(raw_cp_state(['ema:5@(1)'], host_bytes() // 16 + 1), MemoryError, 'checkpoint raw rows')"),
-    ('zero_col_raw_deferred_prefix_mavp', "run_expect(raw_cp_state(['ma:550@(mavp:2,3,1@(1),(2))'], host_bytes() // 16 + 1), MemoryError, 'checkpoint raw rows')"),
+    ('zero_col_raw_over_host_bytes', "n = host_bytes() // 8 + 1; run_expect(raw_cp_state([zero_ema(n)], n), MemoryError, 'checkpoint raw rows')"),
+    # raw_rows * 8 is ~50% of host RAM, while the literal EMA needs 3 * 8 * raw_rows (~150% > RAM).
+    ('zero_col_raw_working_set_over_host', "n = host_bytes() // 16 + 1; run_expect(raw_cp_state([zero_ema(n)], n), MemoryError, 'checkpoint raw rows')"),
+    ('zero_col_raw_deferred_prefix_mavp', "n = host_bytes() // 16 + 1; run_expect(raw_cp_state([f'ma:{n + 1}@(mavp:2,3,1@(1),(2))'], n), MemoryError, 'checkpoint raw rows')"),
     # Each zero-column checkpoint alone is ~60% working-set RAM; together ~120% > RAM.
-    ('multi_zero_col_raw_cumulative', "run_expect(raw_cp_state(['ema:5@(1)', 'ema:6@(1)'], (host_bytes() * 3) // (5 * 24) + 2), MemoryError, 'checkpoint raw rows')"),
+    ('multi_zero_col_raw_cumulative', "n = (host_bytes() * 3) // (5 * 24) + 2; run_expect(raw_cp_state([zero_ema(n), zero_ema(n, 2)], n), MemoryError, 'checkpoint raw rows')"),
     (
         'cross_channel_columns_plus_zero_col_raw',
         """
 arr = np.zeros(4_000_000, dtype=np.float64)  # 32 MB
 n_cols = (host_bytes() * 3) // (5 * arr.nbytes) + 2  # ~60% RAM
-raw_n = host_bytes() // (2 * 24) + 2                 # ~50% RAM working set for ema:5@(1)
-st = raw_cp_state(['ema:5@(1)'], raw_n)
-st['names'] = ['close'] + [f'c{i}' for i in range(n_cols - 1)] + ['ema:5@(1)']
+raw_n = host_bytes() // (2 * 24) + 2                 # ~50% RAM working set for the literal EMA
+st = raw_cp_state([zero_ema(raw_n)], raw_n)
+st['names'] = ['close'] + [f'c{i}' for i in range(n_cols - 1)] + [zero_ema(raw_n)]
 st['columns'] = [('float64', arr, None)] * len(st['names'])
 st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': len(arr)}
 st['computed'][0]['valid_rows'] = len(arr)
@@ -918,10 +920,10 @@ run_expect(cover_source(st), MemoryError, 'checkpoint raw rows')
         """
 from numpy.lib.stride_tricks import as_strided
 df = volas.DataFrame({'x': np.array([1.0], dtype=np.float32)})
-df['ema:5@x']
+raw_n = host_bytes() // 16 + 1
+df[f'ema:{raw_n + 1}@x']
 st = dict(df.__reduce__()[1][0])
 # 4 B/row raw column is ~25% RAM (fits), while 16 B/row working set brings total to ~125% > RAM.
-raw_n = host_bytes() // 16 + 1
 raw_arr = as_strided(np.array([1.0], dtype=np.float32), (raw_n,), (0,))
 st['origin'] = raw_n
 cover_source(st)

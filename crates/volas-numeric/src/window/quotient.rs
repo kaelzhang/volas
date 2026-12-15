@@ -15,7 +15,7 @@ enum Row {
 }
 
 impl Row {
-    fn try_new(term: Option<QuotientSum>, budget: &SpillBudget) -> Result<Self, SpillExhausted> {
+    fn try_new(term: Option<QuotientSum<'_>>, budget: &SpillBudget) -> Result<Self, SpillExhausted> {
         let Some(term) = term else { return Ok(Self::Missing); };
         if let Some(value) = term.special() {
             return Ok(Self::Special(value));
@@ -82,9 +82,9 @@ impl<const WEIGHTED: bool> SlidingQuotientSum<WEIGHTED> {
 
     /// Advance to `row` under the caller’s budget, holding the previous endpoint
     /// live until the new row, exact limbs, and table growth succeed.
-    pub fn try_step_in(
-        &mut self, row: usize, budget: &SpillBudget,
-        mut at: impl FnMut(usize) -> Result<Option<QuotientSum>, SpillExhausted>,
+    pub fn try_step_in<'a>(
+        &mut self, row: usize, budget: &'a SpillBudget,
+        mut at: impl FnMut(usize) -> Result<Option<QuotientSum<'a>>, SpillExhausted>,
     ) -> Result<(), SpillExhausted> {
         let end = row.checked_add(1).ok_or(SpillExhausted)?;
         let start = end.saturating_sub(self.window);

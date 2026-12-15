@@ -257,7 +257,7 @@ fn arena_never_gives_a_writer_room_to_overredeem() {
         assert!(overflow.is_err());
         Ok(true)
     });
-    assert!(matches!(result, Err(VolasError::Memory(_))));
+    assert!(matches!(result, Err(VolasError::Value(_))));
     assert_eq!(written.get(), 1);
     assert_eq!(arena.allocated_words(), 0);
     assert!(arena
@@ -328,7 +328,7 @@ fn an_oversize_copy_cannot_publish_an_arena_range() {
             writer.extend_from_slice(&[0.0, -0.0])?;
             Ok(true)
         }),
-        Err(VolasError::Memory(_)),
+        Err(VolasError::Value(_)),
     ));
     assert_eq!(arena.iter().count(), 0);
     assert_eq!(arena.allocated_words(), 0);

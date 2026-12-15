@@ -288,16 +288,6 @@ impl MemoryBudget {
     }
 
     #[doc(hidden)]
-    pub fn owns_state<T>(&self, share: &StateShare<T>) -> bool {
-        if let Some(ticket) = self.cold_state {
-            return share.cold_ticket() == Some(ticket);
-        }
-        self.state_capacity
-            .as_ref()
-            .is_some_and(|capacity| share.is_charged_to(capacity))
-    }
-
-    #[doc(hidden)]
     pub fn state_bytes<T>(&self, share: &StateShare<T>) -> u128 {
         if let Some(ticket) = self.cold_state {
             return if share.cold_ticket() == Some(ticket) { u128::from(ticket.bytes()) } else { 0 };

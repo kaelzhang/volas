@@ -14,9 +14,9 @@ enum SumMode<'a> {
     Wide { sum: RecoveryBox<'a, WideExpansion<'a>> },
 }
 
-/// Sliding sum with an optional request-owned expansion allowance.
+/// Sliding sum with a request-owned expansion allowance.
 pub struct SlidingSumState<'a> {
-    budget: Option<&'a SpillBudget>,
+    budget: &'a SpillBudget,
     mode: SumMode<'a>,
     next_row: usize,
     seg_end: usize,
@@ -25,14 +25,8 @@ pub struct SlidingSumState<'a> {
     neg_inf: usize,
 }
 
-impl Default for SlidingSumState<'_> {
-    fn default() -> Self {
-        Self::with_budget(None)
-    }
-}
-
 impl<'a> SlidingSumState<'a> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+    pub fn with_budget(budget: &'a SpillBudget) -> Self {
         Self {
             budget,
             mode: SumMode::Scaled { exp: 0, sum: Csum::default() },
@@ -149,7 +143,7 @@ impl<'a> SlidingSumState<'a> {
     #[inline(never)]
     fn promote_wide(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
         let start = win_start(i, window);
-        let mut sum = WideExpansion::with_budget(self.budget);
+        let mut sum = WideExpansion::with_budget(Some(self.budget));
         let mut count = 0usize;
         let (mut pos_inf, mut neg_inf) = (0usize, 0usize);
         charge(i + 1 - start);

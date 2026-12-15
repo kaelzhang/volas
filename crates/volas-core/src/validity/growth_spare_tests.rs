@@ -5,7 +5,7 @@ fn inline_prefix_growth_reserves_the_quoted_word_capacity() {
     let mut validity = Validity::missing_prefix(2, 1);
     let snapshot = validity.clone();
     let bytes = Buffer::<u64>::VEC_OWNER_BYTES + Bitmap::SHARED_BYTES + size_of::<u64>();
-    assert_eq!(validity.growth_bytes(2, 1, true).unwrap(), bytes as u128);
+    assert_eq!(validity.growth_bytes_for_edit(2, 1, true, None).unwrap(), bytes as u128);
     validity.prepare_growth(2, 1, true).unwrap();
     assert_eq!(validity.packed().unwrap().full.capacity(), 1);
     validity.extend_missing(2, 1);

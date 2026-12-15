@@ -187,31 +187,39 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
     let col = execute(&small, &node, Default::default()).unwrap();
     let mut cached = LiveFrame::new(small.clone()).unwrap();
     checkpoints::install_words(&mut cached, expr, &node, col.clone(), [None, None], Vec::new());
-    let mut carried = cached.continuation().unwrap();
+    let mut carried = cached.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     carried.origin = origin;
     carried.computed[0].since = 0;
     carried.computed[0].valid_rows = 10;
     carried.computed[0].state = None;
     carried.computed[0].state_before_last = None;
     let full = LiveFrame::new(zero_col_frame(origin + 10)).unwrap();
-    carried.source_history = full.continuation().unwrap().source_history;
+    carried.source_history = full.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
     carried.computed[0].checkpoint = Some(Checkpoint::with_raw_in(checkpoints::binding(&full, &node, 0, origin), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap());
 
     let base = LiveFrame::new(DataFrame::new(vec![expr.to_string()], vec![col.clone()], None).unwrap()).unwrap();
-    assert_memory_error(
-        base.with_continuation(
-            carried.clone(),
-            |_| Ok(((*node).clone(), reach)),
-            |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
-        ),
-        "oversized zero-column raw checkpoint refused at continuation restore",
+    let malformed = base.with_continuation(
+        carried.clone(),
+        |_| Ok(((*node).clone(), reach)),
+        |_, _| true,
+        volas_core::materialization::MemoryReservation::untracked(),
+        &mut volas_core::MemoryBudget::host_default(),
     );
+    assert!(matches!(malformed, Err(VolasError::Value(message)) if message.contains("checkpoint.raw")));
 
+    // A valid, still-warming record fits its raw extent and resident storage.
+    // Replaying it would materialize the literal operand and output together.
     let over_work = usize::try_from(volas_core::host_memory()).unwrap() / 24 + 16;
+    let node = parse(&format!("ema:{}@(1)", over_work + 8)).unwrap();
+    let reach = volas_directive::lookback::reach(&node);
     carried.origin = over_work;
     let full = LiveFrame::new(zero_col_frame(over_work + 10)).unwrap();
-    carried.source_history = full.continuation().unwrap().source_history;
-    carried.computed[0].checkpoint = Some(Checkpoint::with_raw_in(checkpoints::binding(&full, &node, 0, over_work), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap());
+    carried.source_history = full.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
+    let binding = checkpoints::binding(&full, &node, 0, over_work);
+    carried.computed[0].binding_key = binding.key.clone();
+    carried.computed[0].checkpoint = Some(Checkpoint::with_raw_in(
+        binding, Vec::new(), &mut volas_core::MemoryBudget::host_default(),
+    ).unwrap());
     let base2 = LiveFrame::new(DataFrame::new(vec![expr.to_string()], vec![col], None).unwrap()).unwrap();
     let frame = base2
         .with_continuation(

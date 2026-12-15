@@ -1,6 +1,10 @@
 //! Logical footprints and physical backing capacity of frames.
 
+use std::hash::Hash;
+
 use super::{Column, DataFrame, Index, Result};
+use crate::materialization::grow_hashmap_with_base;
+use crate::{MemoryBudget, SeededHashMap};
 use crate::column::capacity::{AllocationGrowth, ResidentAllocation};
 
 /// Resident and peak buffer capacities for a prepared row mutation.
@@ -10,75 +14,66 @@ pub struct RowGrowthLayout {
     pub retained_bytes: u128,
 }
 
-/// Keep identity records on the stack in chunks. Complete chunks are sorted
-/// so a wide frame can find earlier owners without rescanning their columns.
-struct Seen<'a, K> {
-    previous: Option<&'a Self>,
-    entries: [Option<(K, u8)>; 64],
-    len: usize,
-}
+// The inline array covers the usual narrow frame without any heap allocation.
+// Wider frames use the same growth admission as other Core identity tables.
+const INLINE_IDENTITIES: usize = 32;
+const CENSUS_ROLE: &str = "frame storage identities";
 
-impl<K: Copy + Ord> Seen<'_, K> {
-    fn flags(&self, key: K) -> u8 {
-        let mut flags = self.entries[..self.len].iter().flatten()
-            .filter(|(stored, _)| *stored == key)
-            .fold(0, |flags, (_, stored)| flags | *stored);
-        let mut section = self.previous;
-        while let Some(seen) = section {
-            if let Ok(index) = seen.entries.binary_search_by_key(&Some(key), |entry| entry.map(|(id, _)| id)) {
-                flags |= seen.entries[index].expect("complete identity block").1;
-            }
-            section = seen.previous;
-        }
-        flags
-    }
-}
+type GrowthPart<K> = (K, u128, Option<u128>, u128);
 
-fn accumulate<K: Copy + Ord>(
-    previous: Option<&Seen<'_, K>>,
-    parts: &mut impl Iterator<Item = Result<(K, u128, Option<u128>, u128)>>,
-    layout: &mut RowGrowthLayout,
-) -> Result<()> {
-    let mut seen = Seen { previous, entries: [None; 64], len: 0 };
-    for part in parts.by_ref() {
+fn accumulate<K: Copy + Eq + Hash>(
+    parts: impl IntoIterator<Item = Result<GrowthPart<K>>>,
+    budget: &MemoryBudget,
+) -> Result<RowGrowthLayout> {
+    let mut inline = [None; INLINE_IDENTITIES];
+    let mut len = 0;
+    let mut table: SeededHashMap<K, u8> = Default::default();
+    let mut layout = RowGrowthLayout::default();
+    for part in parts {
         let (id, current, replacement, temporary) = part?;
         layout.peak_bytes += temporary;
         layout.retained_bytes += replacement.unwrap_or(0);
         if current == 0 {
             continue;
         }
+        let flags = if table.capacity() != 0 {
+            if !table.contains_key(&id) && table.len() == table.capacity() {
+                grow_hashmap_with_base(budget, 0, &mut table, usize::MAX, CENSUS_ROLE)?;
+            }
+            table.entry(id).or_default()
+        } else if let Some(pos) = inline[..len]
+            .iter()
+            .position(|entry| entry.is_some_and(|(key, _)| key == id))
+        {
+            &mut inline[pos].as_mut().expect("occupied identity").1
+        } else if len < INLINE_IDENTITIES {
+            len += 1;
+            &mut inline[len - 1].insert((id, 0)).1
+        } else {
+            grow_hashmap_with_base(budget, 0, &mut table, len + 1, CENSUS_ROLE)?;
+            table.extend(inline.into_iter().flatten());
+            table.entry(id).or_default()
+        };
+
         let needed = if replacement.is_some() { 1 } else { 3 };
-        let flags = seen.flags(id);
-        if needed & !flags == 0 {
-            continue;
-        }
-        if flags & 1 == 0 {
+        if *flags & 1 == 0 {
             layout.peak_bytes += current;
         }
-        if needed & !flags & 2 != 0 {
+        if needed & !*flags & 2 != 0 {
             layout.retained_bytes += current;
         }
-        // Merge the two phases into the same entry before sorting. That makes
-        // a single match sufficient in each complete chunk.
-        if let Some(existing) = seen.entries[..seen.len].iter_mut().flatten().find(|(key, _)| *key == id) {
-            existing.1 |= needed;
-            continue;
-        }
-        seen.entries[seen.len] = Some((id, needed));
-        seen.len += 1;
-        if seen.len == seen.entries.len() {
-            seen.entries.sort_unstable_by_key(|entry| entry.map(|(key, _)| key));
-            return accumulate(Some(&seen), parts, layout);
-        }
+        *flags |= needed;
     }
-    Ok(())
+    layout.peak_bytes = layout.peak_bytes.max(layout.retained_bytes);
+    Ok(layout)
 }
 
-pub(crate) fn distinct_bytes<K: Copy + Ord>(parts: impl IntoIterator<Item = (K, u128)>) -> u128 {
-    let mut layout = RowGrowthLayout::default();
-    accumulate(None, &mut parts.into_iter().map(|(id, bytes)| Ok((id, bytes, None, 0))), &mut layout)
-        .expect("resident capacity measurement is infallible");
-    layout.retained_bytes
+pub(crate) fn distinct_bytes<K: Copy + Eq + Hash>(
+    parts: impl IntoIterator<Item = (K, u128)>,
+    budget: &MemoryBudget,
+) -> Result<u128> {
+    let parts = parts.into_iter().map(|(id, bytes)| Ok((id, bytes, None, 0)));
+    Ok(accumulate(parts, budget)?.retained_bytes)
 }
 
 fn parts(
@@ -131,28 +126,41 @@ impl DataFrame {
     /// are outside this measurement.
     #[doc(hidden)]
     pub fn allocated_bytes(&self) -> u128 {
-        Self::allocated_storage_bytes(&self.columns, Some(&self.index))
+        Self::allocated_storage_bytes_in_budget(
+            &self.columns, Some(&self.index), &mut MemoryBudget::host_default(),
+        ).expect("frame storage census")
     }
 
     #[doc(hidden)]
-    pub fn allocated_storage_bytes<'a>(
+    pub fn allocated_storage_bytes_in_budget<'a>(
         columns: impl IntoIterator<Item = &'a Column>,
         index: Option<&Index>,
-    ) -> u128 {
-        distinct_bytes(columns.into_iter().flat_map(column_parts).chain(index.into_iter().flat_map(index_parts)))
+        budget: &mut MemoryBudget,
+    ) -> Result<u128> {
+        let parts = columns.into_iter().flat_map(column_parts).chain(index.into_iter().flat_map(index_parts));
+        distinct_bytes(parts, budget)
     }
 
     /// Backing allocations coexisting across unpublished versions of one holder.
     #[doc(hidden)]
-    pub fn allocated_union_bytes<'a>(frames: impl IntoIterator<Item = &'a Self>) -> u128 {
-        distinct_bytes(frames.into_iter().flat_map(|frame| {
+    pub fn allocated_union_bytes_in_budget<'a>(
+        frames: impl IntoIterator<Item = &'a Self>,
+        budget: &mut MemoryBudget,
+    ) -> Result<u128> {
+        let parts = frames.into_iter().flat_map(|frame| {
             frame.columns.iter().flat_map(column_parts).chain(index_parts(&frame.index))
-        }))
+        });
+        distinct_bytes(parts, budget)
     }
 
     /// Capacity at preparation and after appending validated incoming rows.
     #[doc(hidden)]
-    pub fn row_growth_layout(&self, incoming: &Self, replaces_last: bool) -> Result<RowGrowthLayout> {
+    pub fn row_growth_layout_in_budget(
+        &self,
+        incoming: &Self,
+        replaces_last: bool,
+        budget: &mut MemoryBudget,
+    ) -> Result<RowGrowthLayout> {
         let added = incoming.height.saturating_sub(usize::from(replaces_last));
         let replaces = replaces_last && incoming.height != 0 && self.height != 0;
         let len = self.height.checked_add(added)
@@ -172,11 +180,8 @@ impl DataFrame {
             })
         });
         let index = parts(|visit| self.index.visit_frame_growth(
-            incoming.index(), added, replaces, std::sync::Arc::strong_count(&self.index) > 1, visit,
+            incoming.index(), added, replaces, !super::admit_prepare::index_arc_is_exclusive(&self.index), visit,
         ));
-        let mut layout = RowGrowthLayout::default();
-        accumulate(None, &mut columns.chain(index), &mut layout)?;
-        layout.peak_bytes = layout.peak_bytes.max(layout.retained_bytes);
-        Ok(layout)
+        accumulate(columns.chain(index), budget)
     }
 }

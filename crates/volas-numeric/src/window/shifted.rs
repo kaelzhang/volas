@@ -68,26 +68,20 @@ impl NonFinite {
 }
 
 pub struct SlidingShiftedSums<'a, const K: usize> {
-    budget: Option<&'a SpillBudget>,
+    budget: &'a SpillBudget,
     active: bool,
     sums: [Csum; K],
     wide: [WideExpansion<'a>; K],
     nonfinite: [NonFinite; K],
 }
 
-impl<const K: usize> Default for SlidingShiftedSums<'_, K> {
-    fn default() -> Self {
-        Self::with_budget(None)
-    }
-}
-
 impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+    pub fn with_budget(budget: &'a SpillBudget) -> Self {
         Self {
             budget,
             active: false,
             sums: [Csum::default(); K],
-            wide: std::array::from_fn(|_| WideExpansion::with_budget(budget)),
+            wide: std::array::from_fn(|_| WideExpansion::with_budget(Some(budget))),
             nonfinite: [NonFinite::default(); K],
         }
     }
@@ -244,7 +238,7 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
         row_terms: impl Fn(usize) -> Option<[f64; K]>,
     ) -> Result<Option<[Csum; K]>, SpillExhausted> {
         let mut wide: [WideExpansion<'a>; K] =
-            std::array::from_fn(|_| WideExpansion::with_budget(self.budget));
+            std::array::from_fn(|_| WideExpansion::with_budget(Some(self.budget)));
         let mut nonfinite = [NonFinite::default(); K];
         let mut visited = 0usize;
         for j in range {

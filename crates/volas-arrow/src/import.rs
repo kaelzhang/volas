@@ -3,7 +3,7 @@
 //! buffer Rust cannot read where it lies, copied before the column is read — is counted
 //! and admitted against the import's shared memory budget before any of it is allocated.
 
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type, TimestampNanosecondType};
@@ -184,48 +184,65 @@ pub(crate) fn materialize_column(
     options: BudgetImportOptions,
     budget: ImportBudget<'_>,
 ) -> Result<Column> {
-    if let Some(src) = column.array().filter(|src| !options.copy && !options.nan_to_na && src.null_count() == 0) {
-        match src.data_type() {
-            DataType::Float64 => return Column::from_f64_buffer(borrow_primitive(src.as_primitive::<Float64Type>().values()), Validity::dense()),
-            DataType::Float32 => return Column::from_f32_buffer(borrow_primitive(src.as_primitive::<Float32Type>().values()), Validity::dense()),
-            _ => {}
+    if let Some((src, layout)) = borrowable(&column, true, options) {
+        if !options.nan_to_na && src.null_count() == 0 && matches!(layout, Shared::F64 | Shared::F32) {
+            return borrow_values(src, layout, Validity::dense());
         }
     }
     materialize_batches(vec![vec![column]], 0, options, budget)
         .map(|mut cols| cols.swap_remove(0))
 }
 
-/// What importing `columns` (one batch) under `options` takes: `(peak, retained)`.
-pub(crate) fn import_bytes(columns: &[Imported], options: ImportOptions) -> Result<(u128, u128)> {
-    let batches = [columns];
-    let planned = plan_import(&batches, 0, options.data_options())?;
-    Ok((planned.buffers.peak_bytes(), planned.buffers.persistent_bytes()))
-}
-
-/// Exact `(peak, retained)` byte budget for one owned column, including all
-/// chunks and the largest chunk's alignment scratch.
-pub fn owned_column_budget(
+/// Exact `(peak, retained)` bytes for one column, including all chunks and
+/// the largest chunk's alignment workspace.
+pub fn column_import_budget(
     inputs: &[crate::ArrowInput],
-    mode: FloatNaNMode,
+    options: BudgetImportOptions,
 ) -> Result<(u128, u128)> {
     if inputs.is_empty() {
         return Ok((0, 0));
     }
-    let mut batches = reserved(inputs.len())?;
-    batches.extend(inputs.iter().map(|input| [input.imported()]));
-    let options = BudgetImportOptions { copy: true, nan_to_na: mode == FloatNaNMode::AsNA };
-    let planned = plan_import(&batches, 0, options)?;
+    check_column_chunks(inputs)?;
+    let batches = inputs.iter().map(|input| std::slice::from_ref(input.imported()));
+    let planned = plan_import(batches, 0, options)?;
     Ok((planned.buffers.peak_bytes(), planned.buffers.persistent_bytes()))
 }
 
+/// Import the already validated chunks used by the caller's column quote.
+pub fn column_from_inputs_in_budget(
+    inputs: Vec<crate::ArrowInput>,
+    options: BudgetImportOptions,
+    budget: &mut MemoryBudget,
+) -> Result<Column> {
+    check_column_chunks(&inputs)?;
+    let mut batches = reserved(inputs.len())?;
+    for input in inputs {
+        batches.push([input.into_imported()]);
+    }
+    materialize_batches(batches, 0, options, ImportBudget::Caller(budget))
+        .map(|mut cols| cols.swap_remove(0))
+}
+
+fn check_column_chunks(inputs: &[crate::ArrowInput]) -> Result<()> {
+    if let Some(first) = inputs.first() {
+        if inputs.iter().skip(1).any(|input| {
+            input.schema() != first.schema()
+                || input.imported().data_type() != first.imported().data_type()
+        }) {
+            return Err(VolasError::DType("Arrow chunks must share a column schema".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Plan at least one batch, then check the standalone limit before admission.
-pub(crate) fn materialize_batches(
-    batches: Vec<Vec<Imported>>,
+pub(crate) fn materialize_batches<B: AsRef<[Imported]>>(
+    batches: Vec<B>,
     rows: usize,
     options: BudgetImportOptions,
     budget: ImportBudget<'_>,
 ) -> Result<Vec<Column>> {
-    let planned = plan_import(&batches, rows, options)?;
+    let planned = plan_import(batches.iter().map(AsRef::as_ref), rows, options)?;
     let mut standalone;
     let budget = match budget {
         ImportBudget::Standalone(max_bytes) => {
@@ -247,8 +264,8 @@ fn standalone_import_budget(max_bytes: Option<u64>, peak: u128) -> Result<Memory
 
 /// Admit final storage and the largest batch's alignment copies, then write and
 /// release one producer batch at a time.
-fn admit_and_materialize(
-    batches: Vec<Vec<Imported>>,
+fn admit_and_materialize<B: AsRef<[Imported]>>(
+    batches: Vec<B>,
     planned: Planned,
     mode: FloatNaNMode,
     budget: &mut MemoryBudget,
@@ -273,8 +290,9 @@ fn admit_and_materialize(
     for batch in batches {
         // Scratch and producer references fall out of scope before the next batch.
         let mut live = 0;
+        let batch = batch.as_ref();
         let mut readable = reserved(batch.len())?;
-        for column in &batch {
+        for column in batch {
             readable.push(column.readable(&scratch, &mut live)?);
         }
         for (build, src) in builds.iter_mut().zip(&readable) {
@@ -329,26 +347,25 @@ struct Planned {
 }
 
 /// Plan the import of `batches` (at least one, all with the first's columns).
-fn plan_import<I: Borrow<Imported>, B: AsRef<[I]>>(
-    batches: &[B],
+fn plan_import<'a>(
+    batches: impl ExactSizeIterator<Item = &'a [Imported]> + Clone,
     rows: usize,
     options: BudgetImportOptions,
 ) -> Result<Planned> {
-    let first = batches[0].as_ref();
+    let first = batches.clone().next().ok_or_else(|| {
+        VolasError::Value("expected at least one Arrow batch".into())
+    })?;
     let single = batches.len() == 1;
     let mode = options.nan_mode();
     let mut buffers = MaterializationPlan::new("Arrow import", rows);
     let mut columns = reserved(first.len())?;
     for (i, column) in first.iter().enumerate() {
-        let column: &Imported = column.borrow();
-        let (storage, kind, sharing) = if let Some((src, layout)) =
-            column.array().filter(|_| single && !options.copy).and_then(|src| shared(src).map(|layout| (src, layout)))
-        {
+        let (storage, kind, sharing) = if let Some((src, layout)) = borrowable(column, single, options) {
             let mask = column.needs_validity(mode)?;
             let (kind, sharing) = borrowed_storage(src.len(), mask);
             (Storage::Borrow { src: src.clone(), layout, mask }, kind, sharing)
         } else {
-            let chunks = || batches.iter().map(move |batch| -> &Imported { batch.as_ref()[i].borrow() });
+            let chunks = || batches.clone().map(move |batch| &batch[i]);
             let height = chunks().fold(0usize, |rows, chunk| rows.saturating_add(chunk.len()));
             let owned = Owned::plan(column.data_type(), height, chunks(), mode)?;
             let kind = owned.storage();
@@ -357,8 +374,8 @@ fn plan_import<I: Borrow<Imported>, B: AsRef<[I]>>(
         let slot = buffers.push(kind, sharing, Lifetime::Persistent);
         columns.push((storage, slot));
     }
-    let copies = batches.iter().filter_map(|batch| {
-        batch.as_ref().iter().filter_map(|column| match <I as Borrow<Imported>>::borrow(column) {
+    let copies = batches.filter_map(|batch| {
+        batch.iter().filter_map(|column| match column {
             Imported::Readable(_) => None,
             Imported::Unaligned { copies, .. } => Some(*copies),
         }).reduce(u128::saturating_add)
@@ -385,6 +402,15 @@ enum Shared {
     Instant,
 }
 
+fn borrowable(
+    column: &Imported,
+    single: bool,
+    options: BudgetImportOptions,
+) -> Option<(&ArrayRef, Shared)> {
+    column.array().filter(|_| single && !options.copy)
+        .and_then(|src| shared(src).map(|layout| (src, layout)))
+}
+
 /// Matching values can be borrowed while validity is rebuilt independently.
 fn shared(src: &ArrayRef) -> Option<Shared> {
     match src.data_type() {
@@ -408,6 +434,10 @@ fn borrow(
     } else {
         Validity::dense()
     };
+    borrow_values(src, layout, validity)
+}
+
+fn borrow_values(src: &ArrayRef, layout: Shared, validity: Validity) -> Result<Column> {
     match layout {
         Shared::F64 => Column::from_f64_buffer(borrow_primitive(src.as_primitive::<Float64Type>().values()), validity),
         Shared::F32 => Column::from_f32_buffer(borrow_primitive(src.as_primitive::<Float32Type>().values()), validity),

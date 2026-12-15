@@ -5,7 +5,7 @@ use crate::raw::exact_average::DispersionMoments;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::Result as VolasResult;
 use volas_numeric::exact::{anchors_at, read_certified_variance, square_terms, Csum};
-use volas_numeric::window::{variance_from_moment, UnanchoredVariance};
+use volas_numeric::window::{normalized_variance_moment, variance_from_moment, UnanchoredVariance};
 use volas_numeric::wide::Wide;
 
 /// Apply a dispersion projection while the input window is available for recovery.
@@ -37,10 +37,8 @@ pub(crate) fn read_scaled_deviation(
     recover: impl FnOnce() -> VolasResult<Wide>,
 ) -> VolasResult<f64> {
     let from_moment = |moment: Wide| {
-        let (sig, exponent) = moment.parts();
-        let significand = if exponent & 1 == 0 { sig } else { 2.0 * sig };
-        let normalized = significand / (n as f64 * (n - ddof) as f64);
-        Wide::new(normalized.sqrt(), exponent.div_euclid(2))
+        let (variance, power) = normalized_variance_moment(moment, n, ddof);
+        Wide::new(variance.sqrt(), power)
     };
     let mut recover = Some(recover);
     let mut wide = None;
@@ -58,7 +56,7 @@ pub(crate) fn read_scaled_deviation(
         None if variance.is_normal() => Wide::of(variance.sqrt()),
         None => from_moment(recover.expect("moment not recovered")()?),
     };
-    Ok((deviation * multiplier).value())
+    Ok(deviation.product_value(Wide::of(multiplier)))
 }
 
 volas_numeric::fma_dispatch! {
@@ -142,7 +140,7 @@ fn rolling_mean_std_each[const BOLLINGER: bool]::[BOLLINGER](
 ) -> VolasResult<()> {
     let mut emit = emit;
     let n = data.len();
-    if period == 0 || period > n || period <= ddof {
+    if period > n || period < (volas_core::Reduction::Std { ddof }).minimum_observations() {
         return Ok(());
     }
     let memory = || crate::admission::spill_error(workspace, "dispersion recovery");
@@ -215,7 +213,7 @@ fn rolling_mean_std_each[const BOLLINGER: bool]::[BOLLINGER](
                 });
                 moments.try_readout(period, spill)
             } else {
-                let variance = amort.get_or_insert_with(|| UnanchoredVariance::with_budget(Some(spill)));
+                let variance = amort.get_or_insert_with(|| UnanchoredVariance::with_budget(spill));
                 variance.try_advance(i, period, n, &|j| data[j])
                     .and_then(|()| variance.try_mean_and_moment())
             }.map_err(|_| memory())?;

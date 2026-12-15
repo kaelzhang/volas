@@ -73,6 +73,31 @@ impl Wide {
         Self::of(a) * Self::of(b)
     }
 
+    /// Project the exact product of two significands directly into binary64.
+    pub fn product_value(self, other: Self) -> f64 {
+        let power = self.power.saturating_add(other.power);
+        if !(self.is_finite() && other.is_finite()) || self.is_zero() || other.is_zero()
+            || power >= -1022
+        {
+            return (self * other).value();
+        }
+
+        // The product is an integer of up to 106 bits. In units of the
+        // least positive subnormal its exponent is power + 1074 - 104.
+        let sign = (self.significand.to_bits() ^ other.significand.to_bits()) & (1 << 63);
+        let shift = power.saturating_add(970).saturating_neg();
+        if shift > 106 {
+            return f64::from_bits(sign);
+        }
+        let significand = |value: f64| u128::from((value.to_bits() & ((1 << 52) - 1)) | (1 << 52));
+        let product = significand(self.significand) * significand(other.significand);
+        let units = product >> shift;
+        let remainder = product - (units << shift);
+        let half = 1_u128 << (shift - 1);
+        let up = remainder > half || (remainder == half && units & 1 != 0);
+        f64::from_bits(sign | (units as u64 + u64::from(up)))
+    }
+
     /// Base-10 logarithm with the exponent retained when conversion would
     /// overflow or round into the subnormal range.
     pub fn log10(self) -> f64 {
@@ -613,15 +638,14 @@ impl<'a> WideExpansion<'a> {
         }
     }
 
-    pub(crate) fn try_to_wide_sum_and_spill_bytes(&self) -> Result<(WideSum, u128), SpillExhausted> {
-        let copy = self.0.try_clone_in(None)?;
-        let bytes = if copy.len() > crate::partials::INLINE {
-            copy.len() as u128 * size_of::<Wide>() as u128
-        } else {
-            0
-        };
-        Ok((WideExpansion(copy), bytes))
+    pub(crate) fn try_copy_in<'b>(&self, budget: &'b SpillBudget) -> Result<WideExpansion<'b>, SpillExhausted> {
+        Ok(WideExpansion(self.0.try_clone_in(Some(budget))?))
     }
+
+    pub(crate) fn charged_bytes(&self) -> u128 {
+        self.budget().map_or(0, |_| self.spill_bytes())
+    }
+
 }
 
 impl WideSum {

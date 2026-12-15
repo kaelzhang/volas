@@ -1,19 +1,18 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 
-use crate::partials::BudgetRef;
 use crate::{SpillBudget, SpillExhausted};
 
 use super::charge;
 
 struct BudgetedDeque<'a, T> {
     deque: VecDeque<T>,
-    budget: Option<BudgetRef<'a>>,
+    budget: &'a SpillBudget,
     charged: u128,
 }
 
 impl<'a, T> BudgetedDeque<'a, T> {
-    fn new(budget: Option<BudgetRef<'a>>) -> Self {
+    fn new(budget: &'a SpillBudget) -> Self {
         Self { deque: VecDeque::new(), budget, charged: 0 }
     }
 
@@ -55,26 +54,20 @@ impl<'a, T> BudgetedDeque<'a, T> {
     fn grow(&mut self) -> Result<(), SpillExhausted> {
         let next_cap = self.deque.capacity().checked_mul(2).ok_or(SpillExhausted)?.max(4);
         let next_bytes = next_cap as u128 * size_of::<T>() as u128;
-        let guard = self.budget.as_deref().map(|b| b.hold(next_bytes)).transpose()?;
+        let guard = self.budget.hold(next_bytes)?;
         let mut grown = VecDeque::new();
         grown.try_reserve_exact(next_cap).map_err(|_| SpillExhausted)?;
         let actual_bytes = grown.capacity() as u128 * size_of::<T>() as u128;
         let extra = actual_bytes.saturating_sub(next_bytes);
-        let extra_guard = if extra > 0 {
-            self.budget.as_deref().map(|b| b.hold(extra)).transpose()?
-        } else {
-            None
-        };
+        let extra_guard = self.budget.hold(extra)?;
         grown.extend(self.deque.drain(..));
         let old = std::mem::replace(&mut self.deque, grown);
         drop(old);
         std::mem::forget(guard);
         std::mem::forget(extra_guard);
-        if let Some(budget) = self.budget.as_deref() {
-            let old_charged = self.charged;
-            self.charged = actual_bytes;
-            budget.release(old_charged);
-        }
+        let old_charged = self.charged;
+        self.charged = actual_bytes;
+        self.budget.release(old_charged);
         Ok(())
     }
 }
@@ -82,10 +75,7 @@ impl<'a, T> BudgetedDeque<'a, T> {
 impl<T> Drop for BudgetedDeque<'_, T> {
     fn drop(&mut self) {
         self.deque = VecDeque::new();
-        if let Some(budget) = self.budget.as_deref() {
-            budget.release(self.charged);
-            self.charged = 0;
-        }
+        self.budget.release(self.charged);
     }
 }
 
@@ -94,15 +84,9 @@ pub struct PeakWindow<'a> {
     deque: BudgetedDeque<'a, (usize, f64)>,
 }
 
-impl Default for PeakWindow<'_> {
-    fn default() -> Self {
-        Self::with_budget(None)
-    }
-}
-
 impl<'a> PeakWindow<'a> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
-        Self { deque: BudgetedDeque::new(budget.map(BudgetRef::Borrowed)) }
+    pub fn with_budget(budget: &'a SpillBudget) -> Self {
+        Self { deque: BudgetedDeque::new(budget) }
     }
 
     pub fn try_rebuild(

@@ -42,32 +42,40 @@ pub(super) fn replay_column_in(
                      Recompute it on the frame that holds its whole history."
                 ))
             } else {
-                VolasError::Shape(format!(
-                    "cannot recompute '{name}' exactly: this frame no longer holds enough prior \
-                     observations to reconstruct its window without carried state. \
-                     Recompute it on a frame that holds the required history."
-                ))
+                crate::exec_resume::window_context::missing_observation_history(name)
             }
         };
         // over the frame's lead too, when it keeps one: an operand of the recursion reads
         // the rows before row 0 (a checkpoint at a selection's boundary replays from row 0)
         let base = &*inner;
+        let source_resident = base.uncovered_resident_in(budget)?;
         let origin = base.origin();
         let absolute_end = origin.checked_add(height).ok_or_else(position_error)?;
-        let lead = base.lead_rows();
+        let target_key = history::key_for(base, node)?;
+        let packed = base.computed_checkpoint(name).filter(|point| {
+            point.observation_positions().is_some()
+                && point.binding().options == options
+                && point.binding().covered.end <= absolute_end
+                && point.binding().key == target_key
+                && base.proves_checkpoint_record(point)
+                && history::checkpoint_history_start_matches(node, point, since)
+        });
+        let lead = packed.map_or_else(|| base.lead_rows(), |point| {
+            origin.saturating_sub(point.binding().covered.end).min(base.lead_rows())
+        });
         let mut plan = MaterializationPlan::new("checkpoint replay publication", height.saturating_add(lead));
         let owner = AdmittedWorkspace::owner_bytes();
-        let slot = plan.push_workspace(0, owner);
+        let slot = plan.push_workspace(0, owner + source_resident);
         let (plan, workspace) = plan.admit_with_conditional_workspace(budget, slot)?;
         plan.finish();
-        let led = (lead > 0).then(|| crate::live::lead_frame_in(base, lead, &workspace, owner)).transpose()?;
+        let led = (lead > 0).then(|| crate::live::lead_frame_in(base, lead, &workspace, owner + source_resident)).transpose()?;
         let led_bytes = led.as_ref().map_or(0, LiveFrame::materialized_lead_bytes);
         let df = led.as_ref().unwrap_or(base);
         let off = origin.checked_sub(df.origin()).ok_or_else(position_error)?;
         let end = absolute_end.checked_sub(df.origin()).ok_or_else(position_error)?;
         work(end);
-        workspace.check(end, owner + led_bytes)?;
-        let frame = Frame::live(df, &workspace).with_proof(base).with_resident(owner + led_bytes).with_options(options);
+        workspace.check(end, owner + source_resident + led_bytes)?;
+        let frame = Frame::live(df, &workspace).with_proof(base).with_resident(owner + source_resident + led_bytes).with_options(options);
         // an input the directive cannot read (an int64 past 2^53) is its own error — in the
         // rows the frame holds, or in those dropped without a checkpoint
         let fail = || match inner.computed_history_lost(name) {
@@ -78,27 +86,30 @@ pub(super) fn replay_column_in(
             },
         };
         let vouched = vr.max(window.map_or(0, |w| w.visible_start));
-        let target = Frame::live(base, &workspace).with_options(options).with_resident(owner + led_bytes);
-        let target_key = history::key_for(base, node)?;
+        let target = Frame::live(base, &workspace).with_options(options).with_resident(owner + source_resident + led_bytes);
         let schema_changed = base.computed_binding_key(name) != Some(target_key.as_ref());
         if schema_changed {
             if let Some(old) = base.computed_checkpoint(name).filter(|cp| cp.at < origin + vouched) {
-                let input = frame.with_resident(checkpoint_bytes(old));
+                let input = frame;
                 if let Some(boundary) = crate::replay::usable_boundary(input, node, since, old)? {
+                    let boundary_bytes = match &boundary {
+                        Cow::Borrowed(_) => 0,
+                        Cow::Owned(point) => point.rebound_bytes_in(old, &mut input.sub_budget(1)?)?,
+                    };
                     let from_off = boundary.binding().covered.end - df.origin();
                     let from = from_off.saturating_sub(off);
                     let pending = pending.or_else(|| pending_boundary_in(base, window, crate::lookback::reach(node), from));
                     if boundary.state.is_none() {
-                        let prepared = prepare_raw_rebind(target, input, name, node, old, &boundary, since, pending, &fail)?;
+                        let prepared = prepare_raw_rebind(target, input, name, node, old, &boundary, boundary_bytes, since, pending, &fail)?;
                         drop((boundary, led, workspace));
                         return publish_raw_rebind_in(inner, name, prepared, budget);
                     }
                     let source_binding = history::source_binding(target, node, since, height)?;
                     let (tail, points, sealed) = prepare_stateful_replay(
-                        input.with_resident(checkpoint_bytes(&boundary)),
+                        input.with_resident(boundary_bytes),
                         node, &boundary, (df.origin(), from_off, end, since), pending, &fail,
                     )?;
-                    let resident = checkpoint_bytes(&boundary)
+                    let resident = boundary_bytes
                         + points.iter().flatten().map(checkpoint_bytes).sum::<u128>()
                         + sealed.as_ref().map_or(0, checkpoint_bytes);
                     let target = target.with_resident(resident);
@@ -109,7 +120,7 @@ pub(super) fn replay_column_in(
                         Cow::Borrowed(point) => history::clone_checkpoint_in(target, point)?,
                         Cow::Owned(point) => point,
                     };
-                    let target = target.with_resident(checkpoint_bytes(&boundary));
+                    let target = target.with_resident(boundary.rebound_bytes_in(old, &mut target.sub_budget(1)?)?);
                     let kept = sealed.as_ref().or(pending.and_then(|at| {
                         points.iter().flatten().find(|point| point.at == at)
                     }));
@@ -139,19 +150,25 @@ pub(super) fn replay_column_in(
         let checkpoint = candidate
             .map(|point| crate::replay::usable_boundary(frame, node, since, point))
             .transpose()?.flatten();
-        let (checkpoint, anchors) = match checkpoint {
-            Some(point) => (point, Vec::new()),
+        let (checkpoint, anchors, boundary_resident) = match checkpoint {
+            Some(point) => {
+                let resident = match &point {
+                    Cow::Borrowed(_) => 0,
+                    Cow::Owned(point) => point.rebound_bytes_in(candidate.expect("rebound checkpoint"), &mut frame.sub_budget(1)?)?,
+                };
+                (point, Vec::new(), resident)
+            }
             None => {
                 let at = origin.checked_sub(1).ok_or_else(fail)?;
                 let (point, anchors) = crate::replay::stage_checkpoint_at_in(base, name, frame, at, budget)?.ok_or_else(fail)?;
-                (Cow::Owned(point), anchors)
+                let resident = checkpoint_bytes(&point);
+                (Cow::Owned(point), anchors, resident)
             }
         };
         let from = checkpoint.binding().covered.end.checked_sub(origin).ok_or_else(fail)?;
         let source_binding = publication_binding(target, node, since, height, from)?;
         let anchors = history::checkpoints_for_target(target, node, since, anchors)?;
         let anchor_resident = anchors_bytes(&anchors, anchors.capacity());
-        let boundary_resident = checkpoint_bytes(checkpoint.as_ref());
         let frame = frame.with_resident(anchor_resident + boundary_resident);
         if checkpoint.state.is_none() {
             let (tail, after, before, kept) =
@@ -190,9 +207,12 @@ fn publish_raw_replay_in(
     budget: &mut MemoryBudget,
 ) -> Result<()> {
     budget.transient(|publication| {
-        let raw_resident = kept.as_ref().map_or(0, |point| {
-            volas_core::DataFrame::allocated_storage_bytes(point.raw.iter().map(|(_, col)| col), None)
-        });
+        let raw_resident = match kept.as_ref() {
+            Some(point) => volas_core::DataFrame::allocated_storage_bytes_in_budget(
+                point.raw.iter().map(|(_, col)| col), None, publication,
+            )?.saturating_add(point.observation_allocated_bytes()),
+            None => 0,
+        };
         publication.charge_persistent(tail.len(), raw_resident, "staged replay checkpoints")?;
         inner.publish_computed_in(name, CachePublication::Rows {
             from, tail: &tail, continues: true,

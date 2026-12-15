@@ -82,7 +82,7 @@ pub(super) fn naive_wall(text: &str) -> std::result::Result<ParsedWall, ParseFai
     match year {
         ParsedInt::Value(y) => match Civil::try_new(y, month, day, hour, minute, second.min(59), nano) {
             Ok(civil) => Ok(ParsedWall::new(civil, second == 60, sub_ns)),
-            Err(CivilError::Overflow) => Err(ParseFailure::Overflow),
+            Err(CivilError::Overflow) => Err(ParseFailure::Overflow { sub_ns }),
             Err(CivilError::Invalid) => Err(ParseFailure::Invalid),
         },
         ParsedInt::Overflow { leap } => {
@@ -91,7 +91,7 @@ pub(super) fn naive_wall(text: &str) -> std::result::Result<ParsedWall, ParseFai
             if !(1..=max_day).contains(&day) {
                 return Err(ParseFailure::Invalid);
             }
-            Err(ParseFailure::Overflow)
+            Err(ParseFailure::Overflow { sub_ns })
         }
     }
 }
@@ -245,7 +245,9 @@ impl Fields {
 
     fn wall(&self) -> Option<Result<ParsedWall>> {
         let nano = self.nano.unwrap_or(0) as u32;
-        let overflow = || VolasError::Overflow("timestamp is outside the datetime64[ns] range".into());
+        let overflow = || {
+            super::require_whole_nanoseconds(self.sub_ns).err().unwrap_or_else(super::out_of_range)
+        };
         let from_days = |days: i64| -> std::result::Result<Civil, CivilError> {
             let (y, m, d) = civil::civil_from_days(days);
             Civil::try_new(y, m, d, 0, 0, 0, 0)
@@ -580,9 +582,7 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
                 (None, None) => tz.localize_text_floor(wall.civil, wall.carry),
                 (offset, _) => Ok(wall.offset_floor(offset.unwrap_or(0) as i32)),
             };
-            Some(floor.and_then(|floor| {
-                super::TextInstant::from_floor(floor, fields.sub_ns)?.require_exact()
-            }))
+            Some(floor.and_then(|floor| super::exact_text_instant(floor, fields.sub_ns)))
         })();
         match parsed {
             Some(Ok(ns)) => return Ok(Some(ns)),
@@ -627,7 +627,7 @@ impl<'a> Strptime<'a> {
         read_tokens(s, tokens, tz)
             .map_err(|error| match error {
                 VolasError::Value(_) | VolasError::PrecisionLoss(_) => error,
-                _ => VolasError::Overflow(format!("\"{s}\" is outside the datetime64[ns] range")),
+                _ => super::text_range_error(format_args!("\"{s}\"")),
             })?
             .ok_or_else(mismatch)
     }

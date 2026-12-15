@@ -4,7 +4,7 @@ use volas_numeric::window::{PairStatistic, SlidingPairState, SlidingShiftedSums}
 
 fn correlation(x: &[f64], y: &[f64]) -> f64 {
     let budget = volas_numeric::SpillBudget::new(1 << 20);
-    let mut pair = SlidingPairState::with_budget(Some(&budget));
+    let mut pair = SlidingPairState::with_budget(&budget);
     for (&x, &y) in x.iter().zip(y) {
         pair.try_update((x, y), true, true).unwrap();
     }
@@ -37,7 +37,8 @@ fn doubled_minus_midpoint_propagates_signed_infinities() {
 fn sliding_shifted_sums_try_retire_refreshes_state_sums_when_wide_active() {
     let data = [1e200, 1e100, 1.0];
     let terms = |x: f64| [x, 0.0];
-    let mut shifted = SlidingShiftedSums::<2>::default();
+    let spill = volas_numeric::SpillBudget::new(1 << 20);
+    let mut shifted = SlidingShiftedSums::<2>::with_budget(&spill);
     for i in 0..data.len() {
         let _ = shifted
             .try_step(false, i == 2, 0..=i, None, Some(terms(data[i])), |j| Some(terms(data[j])))
@@ -118,7 +119,7 @@ fn sliding_linear_state_wide_promotion_updates_bounds() {
     use volas_numeric::window::SlidingLinearState;
 
     let spill = volas_numeric::SpillBudget::new(1 << 20);
-    let mut state = SlidingLinearState::with_budget(Some(&spill));
+    let mut state = SlidingLinearState::with_budget(&spill);
     let w3 = [1e-300, 1e-300, 1e-300, 1e-300];
     let w4 = [1e-300, 1e-300, 1e-300, 1e308];
     let w5 = [1e-300, 1e-300, 1e308, 1.0];
@@ -197,13 +198,14 @@ fn window_accumulators_propagate_infinities_and_skip_missing_pairs() {
     };
 
     // SlidingWmaState
-    let mut wma = SlidingWmaState::default();
+    let spill = volas_numeric::SpillBudget::new(1 << 20);
+    let mut wma = SlidingWmaState::with_budget(&spill);
     let d_wma = [1.0, f64::INFINITY, 2.0];
     wma.try_step(2, 3, &d_wma).unwrap();
     assert_eq!(wma.try_mean(6.0).unwrap(), f64::INFINITY);
 
     // SlidingSumState
-    let mut sum = SlidingSumState::default();
+    let mut sum = SlidingSumState::with_budget(&spill);
     let d_sum = [1.0, f64::INFINITY, 2.0];
     sum.try_step(2, 3, d_sum.len(), &|j| d_sum[j]).unwrap();
     assert_eq!(sum.count(), 3);
@@ -211,7 +213,7 @@ fn window_accumulators_propagate_infinities_and_skip_missing_pairs() {
     assert_eq!(sum.try_mean_value(3.0).unwrap(), f64::INFINITY);
 
     // SlidingPairState
-    let mut pair = SlidingPairState::default();
+    let mut pair = SlidingPairState::with_budget(&spill);
     for row in [(1.0, 1.0), (2.0, 2.0), (3.0, 3.0), (f64::INFINITY, 4.0)] {
         pair.try_update(row, true, true).unwrap();
     }
@@ -220,7 +222,7 @@ fn window_accumulators_propagate_infinities_and_skip_missing_pairs() {
     assert!(pair.try_read(PairStatistic::Covariance(1)).unwrap().is_nan());
 
     // SlidingPowerState
-    let mut power = SlidingPowerState::default();
+    let mut power = SlidingPowerState::with_budget(&spill);
     for x in [1.0, 2.0, 3.0, 4.0, f64::INFINITY] {
         power.try_update::<true>(x, true).unwrap();
     }
@@ -228,7 +230,7 @@ fn window_accumulators_propagate_infinities_and_skip_missing_pairs() {
     assert!(power.try_read::<true>().unwrap().is_nan());
 
     // UnanchoredVariance
-    let mut var = UnanchoredVariance::with_budget(None);
+    let mut var = UnanchoredVariance::with_budget(&spill);
     let d_var = [1.0, f64::INFINITY, 2.0, 3.0];
     var.try_advance(3, 4, d_var.len(), &|j| d_var[j]).unwrap();
     assert_eq!(var.count(), 4);

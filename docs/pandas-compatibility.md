@@ -545,10 +545,11 @@ assert s.sum(nan_policy='omit') == 1.5
 ```
 
 Numeric reductions default to `skipna=True`, `min_count=1` and
-`nan_policy="propagate"`. `skipna` controls NA and `nan_policy` controls valid
-NaN. With too few participants they return NA. With
-`nan_policy="omit"` valid NaN is skipped, and with `"raise"` a participating
-NaN raises `ValueError`. `min_count=0` allows the sum and product identities
+`nan_policy="propagate"`. After the `skipna` and `min_count` checks, a
+participating NaN propagates as a valid NaN even when the statistic needs more
+observations for a finite result. With `nan_policy="omit"`, valid NaN is
+skipped. With `"raise"`, a participating NaN raises `ValueError`. A statistic
+with no propagated NaN returns NA when its observation minimum is unmet. `min_count=0` allows the sum and product identities
 when no values participate. NA also propagates through arithmetic. Boolean
 operators use Kleene logic, so `False & NA` is false and `True | NA` is true.
 The truth of an entire Series or DataFrame raises `ValueError`.

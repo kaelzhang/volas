@@ -41,7 +41,7 @@ fn datetime_to_integer_plans_share_values_and_validity() {
 #[test]
 fn epoch_cast_admits_values_and_validity_before_committing() {
     let to_int = CastTarget::DType(DType::I64);
-    let to_datetime = CastTarget::Datetime { unit: "ns" };
+    let to_datetime = CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Nanoseconds };
     for epochs in [vec![], vec![0, -7, 12], vec![0, NAT, 12]] {
         let values_bytes = (epochs.len() * size_of::<i64>()) as u64;
         let want_valid = epochs.iter().map(|&epoch| epoch != NAT).collect::<Vec<_>>();
@@ -71,7 +71,7 @@ fn epoch_cast_admits_values_and_validity_before_committing() {
 #[test]
 fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
     let invalid = Column::i64(vec![i64::MAX]);
-    let target = CastTarget::Datetime { unit: "s" };
+    let target = CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Seconds };
     for (cap, exceeds_cap) in [(15, true), (16, false)] {
         let mut budget = MemoryBudget::with_cap(Some(cap));
         { let mut scope = budget.scope(); scope.charge_persistent(1, 8, "resident values").unwrap(); scope.commit(); }
@@ -114,7 +114,7 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
         vec![Column::i64_from_options([Some(1), None]), Column::i64(vec![2, i64::MAX])],
         None,
     ).unwrap();
-    let target = CastTarget::Datetime { unit: "s" };
+    let target = CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Seconds };
     let targets = [(0, target), (1, target)];
     let peak = ColumnOpPlan::for_astype(epochs.columns(), &targets, 0, "cast frame bytes").peak_bytes() as u64;
     let mut tight = MemoryBudget::with_cap(Some(peak - 1));
@@ -256,6 +256,6 @@ fn unbuilt_cast_entry_names_the_generic_contract() {
     assert!(matches!(out.view(), ColumnView::I64(values, _) if values.as_slice() == [1, 2]));
     assert_eq!(budget.committed(), planned.persistent_bytes());
 
-    let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc };
+    let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc };
     assert!(matches!(plan_cast_unbuilt(ingest, Some(DType::Bool), 2), Err(VolasError::DType(_))));
 }

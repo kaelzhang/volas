@@ -159,17 +159,22 @@ MAMA, the ignored smoothing period does not enlarge the retained input tail.
 `ma` at a recursive
 MA type continues as that average does. `ttm_squeeze` still recomputes its column.
 
-When a frame discards the head of a cached recursive `mavp`, its checkpoint keeps
-the complete prices read so far in one shared seed tail during warm-up. At the
-lookback boundary it allocates the period states, with at most one per complete
-row already read. A period can first be selected after the drop.
-Window frames, head-dropping slices and their pickle round-trips produce the same
-float64 values bit for bit as `exec` on the full history, including finite prices
-whose intermediate seed sums, differences or volatility exceed float64.
-On ordinary inputs, checkpoint work scales with the newly discarded complete rows
-times the size of the declared period range. Large banks advance their independent
-periods in parallel. MAMA shares a single recursion across all periods greater
-than one. See [bounded rolling windows](dataframe-api.md#bounded-rolling-window).
+A covered `mavp` checkpoint keeps the displaced prices that future period
+selections can read. Finite averages keep a bounded trailing window. During
+warm-up and while a recursive period can still be selected for the first time,
+the checkpoint shares the displaced prices among the period states. Selecting
+a dormant recursive period may replay that shared history. Once every required
+recursive state is initialized, the checkpoint releases those prices. MAMA
+shares a single recursion across periods greater than one.
+When a mixed expression needs a packed checkpoint and a dormant recursive
+MAVP period could require an unbounded displaced price history, a head-dropping
+operation that needs that checkpoint raises a history error. A frame holding
+the full input history can still evaluate the expression.
+
+Window frames, head-dropping slices, and their pickle round-trips produce the
+same float64 values bit for bit as `exec` on the full history, including finite
+prices whose intermediate seed sums, differences, or volatility exceed float64.
+See [bounded rolling windows](dataframe-api.md#bounded-rolling-window).
 
 Cached recursions record periodic checkpoints once their states are seeded.
 Small states use 512-row spacing. Wider states increase the spacing to bound

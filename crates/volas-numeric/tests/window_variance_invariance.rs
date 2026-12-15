@@ -36,14 +36,14 @@ fn unanchored_variance_full_series_matches_standalone_window_bit_for_bit() {
     ];
     let window = 5;
     let budget = SpillBudget::new(u128::MAX);
-    let mut full = UnanchoredVariance::with_budget(Some(&budget));
+    let mut full = UnanchoredVariance::with_budget(&budget);
 
     for i in (window - 1)..series.len() {
         full.try_advance(i, window, series.len(), &|j| series[j]).unwrap();
         let full_moment = full.try_moment().unwrap();
 
         let slice = &series[i + 1 - window..=i];
-        let mut solo = UnanchoredVariance::with_budget(Some(&budget));
+        let mut solo = UnanchoredVariance::with_budget(&budget);
         solo.try_advance(window - 1, window, slice.len(), &|j| slice[j]).unwrap();
         let solo_moment = solo.try_moment().unwrap();
 
@@ -85,13 +85,13 @@ fn unanchored_variance_full_series_matches_standalone_window_bit_for_bit() {
             let scale = scales[(k + (bits as usize)) % scales.len()];
             data.push(frac * scale);
         }
-        let mut full = UnanchoredVariance::with_budget(Some(&budget));
+        let mut full = UnanchoredVariance::with_budget(&budget);
         for i in (window - 1)..data.len() {
             full.try_advance(i, window, data.len(), &|j| data[j]).unwrap();
             let full_moment = full.try_moment().unwrap();
 
             let slice = &data[i + 1 - window..=i];
-            let mut solo = UnanchoredVariance::with_budget(Some(&budget));
+            let mut solo = UnanchoredVariance::with_budget(&budget);
             solo.try_advance(window - 1, window, slice.len(), &|j| slice[j]).unwrap();
             let solo_moment = solo.try_moment().unwrap();
 
@@ -151,7 +151,7 @@ fn shifted_csum_and_residual_words_single_round_subnormals() {
         1.75 * 2.0_f64.powi(-500),
         -2.0_f64.powi(-555),
     ];
-    let mut state = SlidingSumState::with_budget(Some(&budget));
+    let mut state = SlidingSumState::with_budget(&budget);
     state.try_step(3, 4, csum_rows.len(), &|i| csum_rows[i]).unwrap();
     let center = state.try_scaled_center_at(573, 1.0).unwrap();
     assert_eq!(center.high().to_bits(), 3);
@@ -164,7 +164,7 @@ fn shifted_csum_and_residual_words_single_round_subnormals() {
         1.75 * 2.0_f64.powi(-573),
         -2.0_f64.powi(-628),
     ];
-    let mut rem_state = SlidingSumState::with_budget(Some(&budget));
+    let mut rem_state = SlidingSumState::with_budget(&budget);
     rem_state.try_step(2, 3, residual_rows.len(), &|i| residual_rows[i]).unwrap();
     let rem_center = rem_state.try_scaled_center_at(500, 1.0).unwrap();
     assert_eq!(rem_center.high(), 1.0);
@@ -205,7 +205,8 @@ fn sliding_wide_sums_try_csum_states_reports_nan_when_channel_has_missing_rows()
 #[test]
 fn sliding_sum_state_try_scaled_center_at_propagates_infinities() {
     let rows_pos = [1.0, f64::INFINITY];
-    let mut pos = SlidingSumState::with_budget(None);
+    let spill = volas_numeric::SpillBudget::new(1 << 20);
+    let mut pos = SlidingSumState::with_budget(&spill);
     pos.try_step(1, 2, rows_pos.len(), &|i| rows_pos[i]).unwrap();
     let c_pos = pos.try_scaled_center_at(0, 2.0).unwrap();
     assert_eq!(c_pos.high(), f64::INFINITY);
@@ -213,7 +214,7 @@ fn sliding_sum_state_try_scaled_center_at_propagates_infinities() {
     assert_eq!(c_pos.deviation(0.5), f64::NEG_INFINITY);
 
     let rows_neg = [1.0, f64::NEG_INFINITY];
-    let mut neg = SlidingSumState::with_budget(None);
+    let mut neg = SlidingSumState::with_budget(&spill);
     neg.try_step(1, 2, rows_neg.len(), &|i| rows_neg[i]).unwrap();
     let c_neg = neg.try_scaled_center_at(0, 2.0).unwrap();
     assert_eq!(c_neg.high(), f64::NEG_INFINITY);
@@ -221,7 +222,7 @@ fn sliding_sum_state_try_scaled_center_at_propagates_infinities() {
     assert_eq!(c_neg.deviation(0.5), f64::INFINITY);
 
     let rows_both = [f64::INFINITY, f64::NEG_INFINITY];
-    let mut both = SlidingSumState::with_budget(None);
+    let mut both = SlidingSumState::with_budget(&spill);
     both.try_step(1, 2, rows_both.len(), &|i| rows_both[i]).unwrap();
     let c_both = both.try_scaled_center_at(0, 2.0).unwrap();
     assert!(c_both.high().is_nan());
@@ -348,7 +349,7 @@ fn certified_variance_matches_exact_wide_through_rounding_and_overflow() {
             let mut recovered = false;
             let got = read_certified_variance(n, ddof, sum.is_exact(), sum.words(), sum.words(), &squares, || {
                 recovered = true;
-                let mut variance = UnanchoredVariance::with_budget(Some(&budget));
+                let mut variance = UnanchoredVariance::with_budget(&budget);
                 variance.try_advance(n - 1, n, n, &|j| rows[j])?;
                 variance.try_moment()
             })
@@ -431,7 +432,7 @@ fn certified_comoment_matches_exact_wide_and_rejects_ambiguous_inputs() {
         if let Some(got) = certified_comoment(n, sa.words(), sb.words(), &sab) {
             assert_eq!(got.to_bits(), expected.to_bits(), "window {idx}: certified mismatch");
         }
-        let mut pair = SlidingPairState::with_budget(Some(&budget));
+        let mut pair = SlidingPairState::with_budget(&budget);
         for (&x, &y) in xs.iter().zip(ys) {
             pair.try_update((x, y), true, false).unwrap();
         }

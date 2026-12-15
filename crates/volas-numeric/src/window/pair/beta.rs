@@ -26,7 +26,7 @@ struct ExactPairMoments<'a> {
 }
 
 impl<'a> ExactPairMoments<'a> {
-    fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+    fn with_budget(budget: &'a SpillBudget) -> Self {
         Self {
             sums: std::array::from_fn(|_| RollingLimbRationals::with_budget(budget)),
         }
@@ -46,9 +46,9 @@ impl<'a> ExactPairMoments<'a> {
         let xy = limb_product(&x, &y, budget)?;
         for (sum, term) in self.sums.iter_mut().zip([x, y, xx, xy]) {
             if entering {
-                sum.try_add(&term, [1], budget)?;
+                sum.try_add(&term, [1])?;
             } else {
-                sum.try_remove(&term, [1], budget)?;
+                sum.try_remove(&term, [1])?;
             }
         }
         Ok(())
@@ -326,7 +326,7 @@ impl<'a> SlidingBetaState<'a> {
     ) -> Result<(), SpillExhausted> {
         let start = j + 1 - period;
         let mut wb =
-            RecoveryBox::try_new(CenteredQuotientSums::with_budget(Some(self.budget)), Some(self.budget))?;
+            RecoveryBox::try_new(CenteredQuotientSums::with_budget(self.budget), self.budget)?;
         charge(period);
         for t in start..=j {
             if plain_return(t).2 {
@@ -393,7 +393,7 @@ impl<'a> SlidingBetaState<'a> {
     ) -> Result<f64, SpillExhausted> {
         let budget = self.budget;
         let mut exact =
-            RecoveryBox::try_new(ExactPairMoments::with_budget(Some(self.budget)), Some(self.budget))?;
+            RecoveryBox::try_new(ExactPairMoments::with_budget(self.budget), self.budget)?;
         charge(period);
         for j in row + 1 - period..=row {
             exact.try_update(wide_return(j), true, budget)?;

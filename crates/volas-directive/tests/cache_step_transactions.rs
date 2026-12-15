@@ -82,7 +82,7 @@ fn values_bits(frame: &LiveFrame) -> Vec<u64> {
 }
 
 fn endpoints(frame: &LiveFrame) -> ComputedContinuation {
-    frame.continuation().unwrap().computed.into_iter().find(|state| state.name == CACHE).unwrap()
+    frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().computed.into_iter().find(|state| state.name == CACHE).unwrap()
 }
 
 fn assert_endpoints(left: &ComputedContinuation, right: &ComputedContinuation) {
@@ -291,7 +291,7 @@ fn cache_transaction_contracts_have_independent_behavioral_checks() {
     cached.append_rows(&frame(64, 65, None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&cached);
     let value = values_bits(&cached);
-    let error = cached.advance_computed_in(CACHE, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |_, _| Err(VolasError::Value("discard candidate".into())));
+    let error = cached.advance_computed_in(CACHE, &mut volas_core::MemoryBudget::host_default(), |_, _| Err(VolasError::Value("discard candidate".into())));
     assert!(matches!(error, Err(VolasError::Value(_))));
     assert_endpoints(&endpoints(&cached), &before);
     assert_eq!(values_bits(&cached), value);
@@ -314,15 +314,15 @@ fn declined_prepare_cannot_publish_partially_written_words() {
     assert_eq!(advance_cached_in_budget(&mut cached, CACHE, &node, (128, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap(), None);
     let mut cap = MemoryBudget::with_cap(Some(1));
     WIDE_ALLOCS.set(Some((32 * size_of::<f64>(), 0)));
-    let result = cached.replay_cached(CACHE, &node, (128, 136, 0), None, &mut cap);
+    let result = cached.refresh_cached(Some(CACHE), &mut cap);
     let (_, allocations) = WIDE_ALLOCS.replace(None).unwrap();
     assert!(matches!(result, Err(VolasError::Memory(_))));
-    assert_eq!(allocations, 0, "a replay_in_budget outside the cap allocated a staged tail");
+    assert_eq!(allocations, 0, "a refresh outside the cap allocated a staged tail");
     assert_eq!(cap.committed(), 0);
     assert_eq!(cached.height(), 136);
     assert_endpoints(&endpoints(&cached), &before);
     assert_eq!(values_bits(&cached), values);
-    cached.replay_cached(CACHE, &node, (128, 136, 0), None, &mut MemoryBudget::host_default()).unwrap();
+    cached.refresh_cached(Some(CACHE), &mut MemoryBudget::host_default()).unwrap();
     assert_fresh(&cached, &frame(0, 136, None), &node);
 }
 
@@ -353,7 +353,7 @@ fn framed_tail_slots_are_validated_without_renumbering() {
     cached.append_rows(&frame(2, 3, None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&cached);
     let attempt = |cached: &mut LiveFrame, malformed: bool| -> Result<Option<volas_core::Scalar>> {
-        cached.advance_computed_in(CACHE, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |data, session| {
+        cached.advance_computed_in(CACHE, &mut volas_core::MemoryBudget::host_default(), |data, session| {
             session.step_ring_words(data, &[LAYOUT], 6, |words, seeds| {
                 seeds[0].positions = &[0.0, 1.0];
                 for (slot, tail) in words.chunks_exact(2).enumerate() {

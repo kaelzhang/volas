@@ -207,6 +207,8 @@ def test_continuation_lead_refusal_has_no_variant_prefix():
 
 
 def test_check_lead_dtype_and_checkpoint_error_have_no_variant_prefix():
+    from test.harness.continuation import raw_checkpoint_for
+
     # check_lead_dtype -> check_join_lossless branch (str write over float64 lead)
     df = DataFrame({"close": [1.0, 2.0, 3.0, 4.0]}, window=2, max_lookback=["ma:2"])
     _ = df["ma:2"]
@@ -220,15 +222,14 @@ def test_check_lead_dtype_and_checkpoint_error_have_no_variant_prefix():
 
     # checkpoint_error branch: frame with a raw checkpoint on float64 "close" and no lead
     close = np.arange(1.0, 120.0)
-    full = DataFrame({"close": close}, window=20, max_lookback=["ema:5"])
-    _ = full["ema:5"]
-    state = full.__reduce_ex__(4)[1][0]
+    full = DataFrame({"close": close})
+    _ = full["ema:144"]
+    state = full.iloc[99:].__reduce_ex__(4)[1][0]
     col_state = dict(state["computed"][0])
-    binding = col_state["checkpoint"]["binding"]
-    since, end = binding["covered"]
-    raw_rows = ("float64", close[since:end].copy(), None)
-    col_state["checkpoint"] = dict(binding=binding, kind="raw", columns=[("close", raw_rows)])
-    restored = volas_rs._unpickle({**state, "lead": [], "computed": [col_state]})
+    end = state["origin"]
+    raw_rows = ("float64", close[:end].copy(), None)
+    col_state["checkpoint"] = raw_checkpoint_for(state, col_state, end, [("close", raw_rows)])
+    restored = volas_rs._unpickle({**state, "lead": [], "lead_rows": 0, "computed": [col_state]})
     with pytest.raises(errors.PrecisionLossError) as ei:
         restored["close"] = [2**53 + 1] * len(restored)
     msg = str(ei.value)

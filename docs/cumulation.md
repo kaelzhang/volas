@@ -506,9 +506,10 @@ stays UTC (matching pandas `.values`).
 
 Rust callers of `volas::time::aggregate_period` must supply a non-empty frame
 with a checked, strictly increasing, NaT-free DatetimeIndex and every bar in the
-same grid period. Invalid period inputs return `VolasError::Value`; `Agg::reduce`
-yields `NA` (`0` for `Agg::Count`) for an empty row selection and rejects
-out-of-range row positions.
+same grid period. Invalid period inputs return `VolasError::Value`. For an empty
+row selection, `Agg::reduce` returns a valid zero for `Agg::Count` and for
+`Agg::Sum` with `min_count=0`. Other empty selections produce `NA`.
+Out-of-range row positions are errors.
 
 ## Live cumulation API
 
@@ -523,7 +524,11 @@ schema for admission even when an aggregation changes the displayed dtype.
 For example, `count` displays `int64` for a `float32` source column.
 
 In Rust, live forming-bar state is owned by `volas::time::FormingBar` (`fold_bar`,
-`rollover`, `refold`).
+`rollover`, `refold`). `Cumulator::from_frame` and `Cumulator::from_frame_in_budget`
+accept a valid zero-row datetime batch as the raw schema seed.
+`Cumulator::append` validates the incoming schema and index before rejecting
+an empty batch. Once a schema is bound, appends may omit data columns. The
+omitted cells take the target column's dtype and are filled with `NA`.
 
 The frame keeps the bars of the **open period** in a small DataFrame of their own;
 its last row is their cumulation. On a tf-aware frame:

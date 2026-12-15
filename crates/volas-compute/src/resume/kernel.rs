@@ -9,6 +9,8 @@ use crate::raw::smoothing::SmoothingCodec;
 use volas_core::{NanPolicy, Reduction, Result, VolasError};
 use crate::{Clock, IndicatorOptions};
 
+pub(super) const TAG_WINDOW_REDUCTION: u32 = 5;
+pub(super) const TAG_CORRELATION: u32 = 27;
 pub(super) const TAG_RECURSIVE_PPO: u32 = 7;
 pub(super) const TAG_MAVP: u32 = 8;
 pub(super) const TAG_MA_DIFF: u32 = 12;
@@ -388,11 +390,8 @@ impl IndicatorKernel {
         }
         match *self {
             Self::HistoricalVolatility { period, .. } if options.nan_policy == NanPolicy::Omit => {
-                // A log return participates only when both neighboring participating
-                // prices are strictly positive and not both +inf (+inf - +inf = NaN).
                 let close = inputs[0];
-                let mut prev_pos = false;
-                let mut prev_inf = false;
+                let mut previous = None;
                 let mut remaining = period.saturating_sub(1);
                 if remaining == 0 {
                     return Ok(rows.start);
@@ -402,16 +401,15 @@ impl IndicatorKernel {
                         continue;
                     }
                     let price = close.get_f64(row);
-                    let positive = price > 0.0;
-                    let is_inf = price.is_infinite();
-                    if prev_pos && positive && !(prev_inf && is_inf) {
+                    if previous.is_some_and(|prior| {
+                        !crate::raw::indicators::log_return_value(price, prior).is_nan()
+                    }) {
                         remaining = remaining.saturating_sub(1);
                     }
                     if remaining == 0 {
                         return Ok((row + 1).max(rows.start));
                     }
-                    prev_pos = positive;
-                    prev_inf = positive && is_inf;
+                    previous = Some(price);
                 }
                 Ok(usize::MAX)
             }
@@ -515,7 +513,7 @@ impl IndicatorKernel {
                     VolasError::Value("unsupported indicator window reduction".into())
                 })?;
                 args[..3].copy_from_slice(&[period, operation, parameter]);
-                (5.0, 0.0)
+                (f64::from(TAG_WINDOW_REDUCTION), 0.0)
             }
             Self::FiniteComposition(ref composition) => {
                 args = composition.parameters();
@@ -631,7 +629,7 @@ impl IndicatorKernel {
             Self::Correlation { period } => {
                 crate::column_kernel::period(period)?;
                 args[0] = period;
-                (27.0, 0.0)
+                (f64::from(TAG_CORRELATION), 0.0)
             }
             Self::StandardDeviation { period, multiplier } => {
                 crate::column_kernel::period(period)?;
@@ -695,7 +693,7 @@ impl IndicatorKernel {
             }
             Self::LinearRegression { period, line } => {
                 use crate::raw::indicators::LinregLine;
-                if period < 2 {
+                if period < crate::LINEAR_REGRESSION_MIN_PERIOD {
                     return Err(VolasError::Value("linear regression period must be >= 2".into()));
                 }
                 let line = match line {

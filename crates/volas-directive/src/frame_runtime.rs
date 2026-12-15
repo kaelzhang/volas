@@ -156,7 +156,8 @@ fn advance_cached_with(
         let Some(prior) = frame.computed_resume_buffer(name) else { return Ok((None, StepOutcome::NotApplicable)); };
         let workspace = budget.workspace("cache row advance");
         let binding = history::source_binding(Frame::live(frame, &workspace).with_options(options), node, since, frame.height())?;
-        let resident = frame.resume_state_resident(name, prior, budget) + led.map_or(0, LiveFrame::materialized_lead_bytes);
+        let resident = frame.uncovered_resident_in(budget)?
+            + led.map_or(0, LiveFrame::materialized_lead_bytes);
         let span = ResumeSpan {
             rows: row..row + 1, since, mark: None, resident, replay_only: false,
         };
@@ -180,7 +181,7 @@ fn advance_cached_with(
         outcome = scalar::advance(session, led.unwrap_or(frame), node, position, options)?;
         Ok(())
     };
-    let value = frame.advance_computed_reserved_in(name, budget, advance)?;
+    let value = frame.advance_computed_in(name, budget, advance)?;
     debug_assert_eq!(value.is_some(), matches!(outcome, StepOutcome::Stepped));
     Ok((value, outcome))
 }
@@ -378,6 +379,7 @@ mod replay_publish;
 use replay_publish::replay_column_in;
 
 mod resume_prep;
+pub(crate) use resume_prep::validate_restored_window;
 use resume_prep::{
     position_error, prepare_resume, publication_binding, recomputed_binding,
     window_history_lost, ResumeSpan,

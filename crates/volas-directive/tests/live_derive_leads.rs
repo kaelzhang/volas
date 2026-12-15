@@ -461,7 +461,7 @@ fn anchors_follow_the_rows_and_a_write_drops_them() {
     let mut sub = df.slice_rows(4, 9, &mut MemoryBudget::host_default()).unwrap();
     let shared = sub.computed_anchors_ref("ema").unwrap();
     assert_eq!(shared.nearest(7).map(|cp| cp.at), Some(5));
-    let point = raw_at(&df, "ema", 6);
+    let point = state_at(&df, "ema", 6, vec![6.0]);
     sub.keep_computed_anchors_in("ema", vec![point], &mut MemoryBudget::host_default()).unwrap();
     let shared = sub.computed_anchors_ref("ema").unwrap();
     let snapshot = shared.snapshot_in(&mut MemoryBudget::host_default()).unwrap();
@@ -699,7 +699,7 @@ fn a_selection_shares_immutable_states_and_continues_independently() {
              &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         selected
-            .advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+            .advance_computed_in("ema", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
                 session.step_words(frame, |_, prior, _, next| {
                     next.copy_from_slice(prior);
                     next[0] += 1.0;

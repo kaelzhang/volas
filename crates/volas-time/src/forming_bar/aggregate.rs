@@ -1,4 +1,3 @@
-use volas_core::index::RowPlan;
 use volas_core::materialization::{capacity_overflow, MemoryReservation};
 use volas_core::{
     AdmittedPlan, BufferKind, CombineOp, DataFrame, IndexKind, MaterializationPlan, MemoryBudget,
@@ -6,11 +5,11 @@ use volas_core::{
 };
 
 use crate::agg::AggSpec;
-use crate::fold_input::{single_row_slice, AdmittedAppend, AdmittedBar, CheckpointFold, FoldLayout};
+use crate::fold_input::{single_row_slice, AdmittedBar, CheckpointFold, FoldLayout, RowLanding};
 use crate::fold_plan::{
     frame_output_floor, row_positions, words, FrameFold, FrameFoldError, GridLabels, ROLE,
 };
-use crate::time_frame::{period_key, TimeFrame};
+use crate::time_frame::{period_key, require_datetime, TimeFrame};
 
 use super::{check_row_i64, check_tz_awareness, last_timestamp, FoldOutcome, FormingBar, FormingState};
 
@@ -109,9 +108,9 @@ pub(crate) struct TimedBar<'b, 'a, 'p, 'z> {
 
 impl<'b, 'a, 'p, 'z> TimedBar<'b, 'a, 'p, 'z> {
     pub(crate) fn new(bar: &'b AdmittedBar<'a, 'p>, tf: TimeFrame, tz: &'z Tz) -> Result<Self> {
-        let IndexKind::Datetime(ts, zone) = bar.rows().index().kind() else {
-            return Err(VolasError::Value("a timed bar requires a DatetimeIndex".into()));
-        };
+        let (ts, zone) = require_datetime(
+            bar.rows().index(), false, "a timed bar requires a DatetimeIndex",
+        )?;
         check_tz_awareness(zone, tz)?;
         let timestamp = ts[0];
         let key = tf.period_start(timestamp, tz)?;
@@ -210,10 +209,6 @@ impl RunningAggregate {
         &self.current
     }
 
-    pub(crate) fn retained_bytes(&self) -> u128 {
-        self.current.allocated_bytes() + self.state_bytes(None)
-    }
-
     pub(super) fn ops_bytes(&self) -> u128 {
         self.ops.capacity() as u128 * size_of::<(usize, usize, CombineOp)>() as u128
     }
@@ -228,7 +223,7 @@ impl RunningAggregate {
         let mut ops = volas_core::reserve_rows(self.ops.capacity(), "forming operations")?;
         ops.extend_from_slice(&self.ops);
         Ok(Self {
-            current: clone_frame_for_fold(&self.current, budget)?,
+            current: clone_frame(&self.current, budget, "frame columns")?,
             ops,
             checkpoint: self.checkpoint.clone(),
             tf: self.tf,
@@ -241,28 +236,14 @@ impl RunningAggregate {
         self.checkpoint.has_previous()
     }
 
-    #[cfg(test)]
-    pub(crate) fn publish_bar(
+    pub(super) fn publish_bar_checked<E: From<VolasError>>(
         &mut self,
-        append: AdmittedAppend<'_, '_>,
+        append: RowLanding<'_, '_>,
         timed: &TimedBar<'_, '_, '_, '_>,
         previous: i64,
         budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        self.publish_bar_checked(
-            append, timed, previous, budget, None, (&mut |_, _| Ok(()), None::<RowPublisher<'_, VolasError>>),
-        )?;
-        Ok(())
-    }
-
-    fn publish_bar_checked<E: From<VolasError>>(
-        &mut self,
-        append: AdmittedAppend<'_, '_>,
-        timed: &TimedBar<'_, '_, '_, '_>,
-        previous: i64,
-        budget: &mut MemoryBudget,
-        account: Option<FoldAccount<'_>>,
-        (check_i64, publish): (&mut impl FnMut(&str, i64) -> Result<()>, Option<RowPublisher<'_, E>>),
+        mut landing: CheckpointLanding<'_, E>,
+        check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
     ) -> std::result::Result<DataFrame, E> {
         if timed.tf != self.tf
             || timed.tz != self.grid().1
@@ -278,13 +259,11 @@ impl RunningAggregate {
         scope.charge_persistent(self.current.width(), row_buf_bytes, "frame columns")?;
         let row_buf = volas_core::reserve_rows(self.current.width(), "frame columns")?;
         scope.mark_transient();
-        let publishes = publish.is_some();
-        let mut account = account;
-        if let Some(account) = &mut account {
+        let publishes = landing.publishes();
+        if let CheckpointLanding::Reserved(account, _) = &mut landing {
             account.fixed += self.ops.capacity() as u128 * size_of::<(usize, usize, CombineOp)>() as u128;
         }
-        let landing = append.into_landing()?;
-        let raw_peak = landing.peak_bytes();
+        let (raw_peak, raw_retained) = append.quote(&mut scope)?;
         let plan = timed.bar.prepare_checkpoint(
             &mut self.current,
             &self.ops,
@@ -295,13 +274,16 @@ impl RunningAggregate {
             &mut scope,
             raw_peak,
             |budget| {
-                let prepared = landing.prepare(budget)?;
-                let bytes = prepared.retained_bytes();
-                Ok((prepared, bytes))
+                let mut scope = budget.scope();
+                let mut prepared = append.prepare(&mut scope)?;
+                prepared.retain_prepared_charge();
+                let used = scope.added_bytes();
+                scope.charge_persistent(1, raw_peak.saturating_sub(used), ROLE)?;
+                scope.commit();
+                Ok((prepared, raw_retained))
             },
-            account,
+            landing,
             check_i64,
-            publish,
         )?;
         raw.land();
         self.last_ts = timestamp;
@@ -340,71 +322,21 @@ pub(crate) fn materialize_new_period(
         .execute(
             labels.execute(name.as_deref(), tz, &mut admitted)?,
             &mut admitted,
-        )?
-        .into_frame();
-    let new_row = current.try_clone()?;
+        )?;
+    let new_row = clone_frame(&current, &mut scope, "frame columns")?;
     let next_agg = RunningAggregate::from_current(current, timed, &mut scope)?;
     admitted.finish();
     scope.commit();
     Ok((next_open, new_row, next_agg))
 }
 
-/// Price and prepare a raw or closed row landing before publishing it.
-pub(crate) struct RowLanding<'f, 'r> {
-    frame: &'f mut DataFrame,
-    rows: &'r DataFrame,
-    plan: RowPlan<'r>,
-    peak: u128,
-    retained: u128,
-}
-
-impl<'f, 'r> RowLanding<'f, 'r> {
-    pub(crate) fn new(
-        frame: &'f mut DataFrame,
-        rows: &'r DataFrame,
-        plan: RowPlan<'r>,
-    ) -> Result<Self> {
-        let layout = frame.row_growth_layout(rows, plan.replaces())?;
-        let peak = layout.peak_bytes.saturating_sub(frame.allocated_bytes());
-        Ok(Self { frame, rows, plan, peak, retained: layout.retained_bytes })
-    }
-
-    pub(crate) fn peak_bytes(&self) -> u128 {
-        self.peak
-    }
-
-    pub(crate) fn prepare(self, budget: &mut MemoryBudget) -> Result<PreparedLanding<'f, 'r>> {
-        let count = self.frame.height().saturating_add(self.plan.appended());
-        budget.check_transient(count, self.peak, ROLE)?;
-        let mut scope = budget.scope();
-        let mut prepared = self.frame.prepare_row_append(self.rows, true, &self.plan, &mut scope)?;
-        prepared.retain_prepared_charge();
-        let used = scope.added_bytes();
-        scope.charge_persistent(count, self.peak.saturating_sub(used), ROLE)?;
-        scope.commit();
-        Ok(PreparedLanding { landing: self, prepared })
-    }
-}
-
-pub(crate) struct PreparedLanding<'f, 'r> {
-    landing: RowLanding<'f, 'r>,
-    prepared: volas_core::dataframe::PreparedRowAppend,
-}
-
-impl PreparedLanding<'_, '_> {
-    pub(crate) fn retained_bytes(&self) -> u128 {
-        self.landing.retained
-    }
-
-    pub(crate) fn land(self) {
-        let RowLanding { frame, rows, plan, .. } = self.landing;
-        frame.commit_prepared_rows(rows, true, plan, self.prepared);
-    }
-}
-
-pub(super) fn clone_frame_for_fold(frame: &DataFrame, budget: &mut volas_core::BudgetScope<'_>) -> Result<DataFrame> {
+pub(crate) fn clone_frame(
+    frame: &DataFrame,
+    budget: &mut volas_core::BudgetScope<'_>,
+    role: &'static str,
+) -> Result<DataFrame> {
     let width = frame.width();
-    budget.charge_persistent(width, width as u128 * size_of::<volas_core::Column>() as u128, "frame columns")?;
+    budget.charge_persistent(width, width as u128 * size_of::<volas_core::Column>() as u128, role)?;
     frame.try_clone()
 }
 
@@ -421,8 +353,19 @@ pub(super) fn period_order_error() -> VolasError {
     )
 }
 
-type RowPublisher<'a, E> = &'a mut dyn FnMut(&DataFrame, &mut MemoryBudget) -> std::result::Result<(), E>;
+pub(crate) type RowPublisher<'a, E> = &'a mut dyn FnMut(&DataFrame, &mut MemoryBudget) -> std::result::Result<(), E>;
 type BatchPublisher<'a, E> = &'a mut dyn FnMut(&DataFrame, bool, &mut MemoryBudget) -> std::result::Result<(), E>;
+
+pub(crate) enum CheckpointLanding<'a, E> {
+    Draft,
+    Reserved(FoldAccount<'a>, Option<RowPublisher<'a, E>>),
+}
+
+impl<E> CheckpointLanding<'_, E> {
+    pub(crate) fn publishes(&self) -> bool {
+        matches!(self, Self::Reserved(_, Some(_)))
+    }
+}
 
 enum FoldLanding<'a, E> {
     Forming,
@@ -449,17 +392,11 @@ impl FormingBar {
         budget: &mut MemoryBudget,
     ) -> Result<()> {
         let rows = next_state.rows();
-        let after = next_state.retained_bytes();
-        self.reserve_state(budget, rows, after, self.state.coexisting_bytes(&next_state, None))?;
+        let after = next_state.allocation_bytes(None, None, budget)?;
+        let peak = self.state.allocation_bytes(Some(&next_state), None, budget)?;
+        self.reserve_state(budget, rows, after, peak)?;
         self.state = next_state;
         Ok(())
-    }
-
-    pub(super) fn current_aggregate_bytes(&self) -> u128 {
-        match &self.state {
-            FormingState::Open { aggregate: Some(aggregate), .. } => aggregate.retained_bytes(),
-            _ => 0,
-        }
     }
 
     pub(super) fn fold_single(
@@ -517,20 +454,31 @@ impl FormingBar {
         landing: FoldLanding<'_, E>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<(), E> {
-        if let FoldLanding::Batch(publish) = landing {
-            let rows = next.rows();
-            let peak = self.state.coexisting_bytes(&next, Some(row));
-            let mut scope = budget.scope();
-            let stage = self.reservation.stage_growth(&mut scope, rows, peak, FORMING_ROLE)?;
-            let settlement = self.reservation.preflight_stage(stage, next.retained_bytes(), rows, FORMING_ROLE)?;
-            publish(row, replaces, &mut scope)?;
-            settlement.publish();
-            self.state = next;
-            scope.commit();
-            Ok(())
-        } else {
-            self.commit_state(next, budget).map_err(E::from)
+        match landing {
+            FoldLanding::Draft => {}
+            FoldLanding::Cumulator { reservation, closed } => {
+                let previous = if replaces { None } else { self.current_row() };
+                crate::cumulate::publish_cumulation(
+                    closed, previous.map(std::borrow::Cow::Borrowed), &next, Some(&self.state),
+                    reservation, budget,
+                )?;
+            }
+            FoldLanding::Forming | FoldLanding::Batch(_) => {
+                let rows = next.rows();
+                let peak = self.state.allocation_bytes(Some(&next), Some(row), budget)?;
+                let retained = next.allocation_bytes(None, None, budget)?;
+                let mut scope = budget.scope();
+                let stage = self.reservation.stage_growth(&mut scope, rows, peak, FORMING_ROLE)?;
+                let settlement = self.reservation.preflight_stage(stage, retained, rows, FORMING_ROLE)?;
+                if let FoldLanding::Batch(publish) = landing {
+                    publish(row, replaces, &mut scope)?;
+                }
+                settlement.publish();
+                scope.commit();
+            }
         }
+        self.state = next;
+        Ok(())
     }
 
     /// Resolve the grid and schema once, then carry the admitted bar to its landing.
@@ -545,14 +493,21 @@ impl FormingBar {
         budget: &mut MemoryBudget,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
     ) -> std::result::Result<FoldOutcome, E> {
-        let resident = self.retained_bytes();
-        let untracked_resident = match &landing {
-            FoldLanding::Cumulator { reservation, closed } if !reservation.is_tracked_by(budget) => {
-                resident + closed.as_ref().map_or(0, DataFrame::allocated_bytes)
+        let (resident, closed_bytes, covered) = match &landing {
+            FoldLanding::Cumulator { reservation, closed } => {
+                let resident = self.state.allocation_bytes(None, closed.iter(), budget)?;
+                let closed_bytes = DataFrame::allocated_union_bytes_in_budget(closed.iter(), budget)?;
+                let covered = if reservation.is_tracked_by(budget) { reservation.bytes() } else { 0 };
+                (resident, closed_bytes, covered)
             }
-            FoldLanding::Forming | FoldLanding::Batch(_) if !self.reservation.is_tracked_by(budget) => resident,
-            _ => 0,
+            FoldLanding::Forming | FoldLanding::Batch(_) => {
+                let resident = self.state.allocation_bytes(None, None, budget)?;
+                let covered = if self.reservation.is_tracked_by(budget) { self.reservation.bytes() } else { 0 };
+                (resident, 0, covered)
+            }
+            FoldLanding::Draft => (0, 0, 0),
         };
+        let untracked_resident = resident.saturating_sub(covered);
         let mut scope = budget.scope();
         if row >= bar.height() {
             self.validate_fine_bar(bar, &mut scope)?;
@@ -567,13 +522,8 @@ impl FormingBar {
             let (next_state, new_row) =
                 self.stage_first_bar_inner(&single, grid, &mut scope, check_i64)?;
             drop(single);
-            if matches!(landing, FoldLanding::Draft) {
-                scope.commit();
-                self.state = next_state;
-            } else {
-                drop(scope);
-                self.publish_fold_state(next_state, (&new_row, false), landing, budget)?;
-            }
+            drop(scope);
+            self.publish_fold_state(next_state, (&new_row, false), landing, budget)?;
             return Ok(FoldOutcome::Updated { row: new_row, replaced_last_fine: false });
         };
 
@@ -605,22 +555,8 @@ impl FormingBar {
             };
             drop(admitted);
             drop(single);
-            if let FoldLanding::Cumulator { reservation, closed } = landing {
-                let previous = self.current_row().expect("cumulator fast path has a current row");
-                let resident = resident + closed.as_ref().map_or(0, DataFrame::allocated_bytes);
-                drop(scope);
-                crate::cumulate::publish_cumulation(
-                    closed, Some(std::borrow::Cow::Borrowed(previous)), next_state.retained_bytes(),
-                    resident, reservation, budget,
-                )?;
-                self.state = next_state;
-            } else if matches!(landing, FoldLanding::Draft) {
-                scope.commit();
-                self.state = next_state;
-            } else {
-                drop(scope);
-                self.publish_fold_state(next_state, (&new_row, false), landing, budget)?;
-            }
+            drop(scope);
+            self.publish_fold_state(next_state, (&new_row, false), landing, budget)?;
             return Ok(FoldOutcome::RolledOver { closed_key: open_key, new_row });
         }
         if timed.key() != open_key {
@@ -630,15 +566,15 @@ impl FormingBar {
             scope.charge_persistent(bars.height(), untracked_resident, FORMING_ROLE)?;
             // A derived or restored period has no checkpoint yet. Seed from the
             // corrected raw bars so a resend does not reduce the displaced row.
-            let mut corrected = clone_frame_for_fold(bars, &mut scope)?;
+            let mut corrected = clone_frame(bars, &mut scope, "frame columns")?;
             let append = proof.prepare_append(&mut corrected)?;
             let replaced_last_fine = append.replaces();
             let (agg, out_row) = if replaced_last_fine {
-                append.reserve(&mut scope)?.land();
+                append.prepare(&mut scope)?.land();
                 let agg = RunningAggregate::new_in_budget(
                     &corrected, &self.spec, self.time_frame, &tz, &mut scope,
                 )?;
-                let out = agg.current().try_clone()?;
+                let out = clone_frame(agg.current(), &mut scope, "frame columns")?;
                 check_row_i64(&out, check_i64)?;
                 (agg, out)
             } else {
@@ -646,7 +582,7 @@ impl FormingBar {
                     bars, &self.spec, self.time_frame, &tz, &mut scope,
                 )?;
                 let out = agg.publish_bar_checked(
-                    append, &timed, last_ts, &mut scope, None, (check_i64, None::<RowPublisher<'_, E>>),
+                    append, &timed, last_ts, &mut scope, CheckpointLanding::<E>::Draft, check_i64,
                 )?;
                 (agg, out)
             };
@@ -655,13 +591,8 @@ impl FormingBar {
             };
             drop(admitted);
             drop(single);
-            if matches!(landing, FoldLanding::Draft) {
-                scope.commit();
-                self.state = next_state;
-            } else {
-                drop(scope);
-                self.publish_fold_state(next_state, (&out_row, true), landing, budget)?;
-            }
+            drop(scope);
+            self.publish_fold_state(next_state, (&out_row, true), landing, budget)?;
             return Ok(FoldOutcome::Updated { row: out_row, replaced_last_fine });
         }
 
@@ -675,22 +606,26 @@ impl FormingBar {
             .ok_or_else(|| capacity_overflow(FORMING_ROLE))?;
         let keeps_charges = matches!(&landing, FoldLanding::Draft | FoldLanding::Batch(_));
         let mut publish_row;
-        let (account, publish): (_, Option<RowPublisher<'_, E>>) = match landing {
-            FoldLanding::Cumulator { reservation, closed } => {
-                let closed_bytes = closed.as_ref().map_or(0, DataFrame::allocated_bytes);
-                (Some(FoldAccount { reservation, resident: resident + closed_bytes, fixed: closed_bytes, rows }), None)
+        let checkpoint_landing = match landing {
+            FoldLanding::Cumulator { reservation, .. } => {
+                CheckpointLanding::Reserved(FoldAccount { reservation, resident, fixed: closed_bytes, rows }, None)
             }
             FoldLanding::Forming => {
-                (Some(FoldAccount { reservation: &mut self.reservation, resident, fixed: 0, rows }), None)
+                let reservation = &mut self.reservation;
+                CheckpointLanding::Reserved(FoldAccount { reservation, resident, fixed: 0, rows }, None)
             }
             FoldLanding::Batch(publish) => {
+                let reservation = &mut self.reservation;
                 publish_row = |row: &DataFrame, budget: &mut MemoryBudget| publish(row, true, budget);
-                (Some(FoldAccount { reservation: &mut self.reservation, resident, fixed: 0, rows }), Some(&mut publish_row))
+                CheckpointLanding::Reserved(
+                    FoldAccount { reservation, resident, fixed: 0, rows }, Some(&mut publish_row),
+                )
             }
-            FoldLanding::Draft => (None, None),
+            FoldLanding::Draft => CheckpointLanding::Draft,
         };
-        let row = aggregate.as_mut().expect("checkpoint was initialized")
-            .publish_bar_checked(append, &timed, last_ts, &mut scope, account, (check_i64, publish))?;
+        let row = aggregate.as_mut().expect("checkpoint was initialized").publish_bar_checked(
+            append, &timed, last_ts, &mut scope, checkpoint_landing, check_i64,
+        )?;
         drop(admitted);
         drop(single);
         *held = layout;

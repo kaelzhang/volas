@@ -147,7 +147,7 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     assert!(!uses_resume_cache(&other, Default::default()));
     let mut df = cached_after_append("ema:3");
     // Debug text compares NaN words by their spelling.
-    let continuation = format!("{:?}", df.continuation().unwrap());
+    let continuation = format!("{:?}", df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap());
     assert_eq!(
         advance_cached_session(&mut df, None, "ema:3", &ema, (4, 0)).unwrap(),
         None
@@ -160,7 +160,7 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
         advance_cached_session(&mut df, None, "ema:3", &other, (3, 0)).unwrap(),
         None
     );
-    assert_eq!(format!("{:?}", df.continuation().unwrap()), continuation);
+    assert_eq!(format!("{:?}", df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap()), continuation);
     assert_eq!(
         advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(),
         Some(6.0)
@@ -529,9 +529,9 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
         Vec::new(),
     );
     if case == 1 {
-        let mut carried = frame.continuation().unwrap();
+        let mut carried = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         carried.computed[0].since = 0;
-        carried.source_history = full.continuation().unwrap().source_history;
+        carried.source_history = full.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
         carried.computed[0].checkpoint =
             Some(Checkpoint::with_raw_in(point_binding, Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap());
         let base = LiveFrame::new(

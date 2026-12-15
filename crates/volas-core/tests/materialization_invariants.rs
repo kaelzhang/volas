@@ -9,7 +9,7 @@ use std::path::Path;
 mod prod_source;
 
 use volas_core::{
-    host_memory, Column, ColumnView, DType, DataFrame, Index, IndexKind, MemoryBudget, SliceMode, Tz,
+    host_memory, Column, ColumnView, DType, DataFrame, Index, IndexKind, MemoryBudget,
     Validity, VolasError,
 };
 
@@ -520,83 +520,6 @@ fn plan_admit_and_scope_rollback_perform_zero_heap_allocations() {
 }
 
 #[test]
-fn dataframe_and_index_allocated_bytes_cover_doubled_capacity_after_appends() {
-    const SHELL_ALLOWANCE: u128 = 4096;
-
-    // 1. DataFrame with Datetime index and 3 columns appended past a power-of-two boundary
-    //    (1026 rows -> geometric doubling to capacity 2048).
-    let (df, resident_heap) = measure_resident_heap(|| {
-        let idx = Index::from_column_tz(&Column::datetime(vec![0]).unwrap(), Tz::Utc).unwrap();
-        let mut df = DataFrame::new(
-            vec!["a".into(), "b".into(), "s".into()],
-            vec![
-                Column::f64(vec![1.0]),
-                Column::i64(vec![10]),
-                Column::str(vec!["x".into()]),
-            ],
-            Some(idx),
-        )
-        .unwrap();
-        for i in 1..1026i64 {
-            let step_idx =
-                Index::from_column_tz(&Column::datetime(vec![i * 1_000_000_000]).unwrap(), Tz::Utc)
-                    .unwrap();
-            let row = DataFrame::new(
-                vec!["a".into(), "b".into(), "s".into()],
-                vec![
-                    Column::f64(vec![i as f64]),
-                    Column::i64(vec![i]),
-                    Column::str(vec![format!("r{i}")]),
-                ],
-                Some(step_idx),
-            )
-            .unwrap();
-            df.append(&row).unwrap();
-        }
-        df
-    });
-
-    let allocated = df.allocated_bytes();
-    let logical = df.storage_bytes();
-    let idx_alloc = df.index().allocated_bytes();
-    let idx_logical = df.index().slice_bytes(0, df.height());
-    assert_eq!(idx_alloc, 2048 * size_of::<i64>() as u128);
-    assert!(
-        idx_alloc > idx_logical,
-        "index allocated_bytes ({idx_alloc}) must exceed logical storage_bytes ({idx_logical}) after doubling"
-    );
-    assert!(
-        allocated > logical,
-        "dataframe allocated_bytes ({allocated}) must exceed logical storage_bytes ({logical}) after doubling"
-    );
-    assert!(
-        resident_heap <= allocated + SHELL_ALLOWANCE,
-        "resident heap ({resident_heap}) must be bounded by allocated_bytes ({allocated}) + shell ({SHELL_ALLOWANCE}); logical was {logical}"
-    );
-    drop(df);
-
-    // 2. Range, Int64, and Str indexes: Range holds 0 backing buffer bytes; Int64 and Str cover doubled capacity.
-    let range_idx = Index::positional(1026).unwrap();
-    assert_eq!(range_idx.allocated_bytes(), 0);
-    assert_eq!(range_idx.slice_bytes(0, range_idx.len()), 0);
-
-    let (str_idx, str_resident) = measure_resident_heap(|| {
-        let mut idx = Index::from_column(&Column::str(vec!["k0".into()])).unwrap();
-        for i in 1..1026usize {
-            let next = Index::from_column(&Column::str(vec![format!("k{i}")])).unwrap();
-            idx.extend(&next).unwrap();
-        }
-        idx
-    });
-    assert!(str_idx.allocated_bytes() > str_idx.slice_bytes(0, str_idx.len()));
-    assert!(
-        str_resident <= str_idx.allocated_bytes() + SHELL_ALLOWANCE,
-        "str index resident heap ({str_resident}) exceeds allocated_bytes ({}) + shell",
-        str_idx.allocated_bytes()
-    );
-}
-
-#[test]
 fn state_workspace_and_admitted_workspace_exhaustion_report_real_caller_cap() {
     use volas_core::materialization::StateWorkspace;
     use volas_core::MaterializationPlan;
@@ -648,48 +571,6 @@ fn state_workspace_and_admitted_workspace_exhaustion_report_real_caller_cap() {
         workspace.over_budget_for_spill("spill buffer"),
         memory("cannot reserve 1 spill buffer: exceeds the memory budget of 1000 bytes"),
     );
-}
-
-#[test]
-fn readonly_float_slab_charges_its_data_once() {
-    const WIDTH: usize = 20;
-    const ROWS: usize = 500;
-    const BYTES: u128 = 84_000;
-    let frame = DataFrame::new(
-        (0..WIDTH).map(|col| format!("value{col}")).collect(),
-        (0..WIDTH)
-            .map(|col| Column::f64((0..2 * ROWS).map(|row| (col + row) as f64).collect()))
-            .collect(),
-        Some(Index::new(None, IndexKind::Datetime(
-            (0..2 * ROWS as i64).collect::<Vec<_>>().into(),
-            Tz::Utc,
-        )).unwrap()),
-    ).unwrap();
-    let sliced = frame.slice_rows(0, ROWS, SliceMode::ReadOnly).unwrap();
-    assert_eq!(sliced.storage_bytes(), BYTES);
-    assert_eq!(sliced.allocated_bytes(), BYTES);
-    assert_eq!(sliced.column("value19").unwrap().as_f64().unwrap()[499], 518.0);
-}
-
-#[test]
-fn foreign_guard_counts_each_distinct_range() {
-    use std::ptr::NonNull;
-    use std::sync::Arc;
-    const ROWS: usize = 500;
-    const WIDTH: usize = 20;
-
-    // All ranges share the box guard but expose independent parts of memory.
-    let guard = Arc::new(vec![2.0f64; WIDTH * ROWS].into_boxed_slice());
-    let columns = (0..WIDTH).map(|col| {
-        let data = &guard[col * ROWS..(col + 1) * ROWS];
-        // SAFETY: The guard keeps all ranges initialized and immutable.
-        let buffer = unsafe {
-            volas_core::Buffer::from_foreign(NonNull::from(&data[0]), data.len(), guard.clone())
-        };
-        Column::from_f64_buffer(buffer, Validity::dense()).unwrap()
-    }).collect();
-    let frame = DataFrame::new((0..WIDTH).map(|i| format!("foreign{i}")).collect(), columns, None).unwrap();
-    assert_eq!(frame.allocated_bytes(), 80_000);
 }
 
 #[test]
@@ -798,7 +679,7 @@ fn frame_growth_prices_new_buffers_while_old_buffers_are_live() {
     let mut target = frame(10, 1.0);
     let incoming = frame(11, 2.0);
     // Each old allocation holds one 8-byte element, and each new allocation holds four.
-    let layout = target.row_growth_layout(&incoming, false).unwrap();
+    let layout = target.row_growth_layout_in_budget(&incoming, false, &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(layout.retained_bytes, 64);
     assert_eq!(layout.peak_bytes, 80);
 
@@ -825,18 +706,46 @@ fn frame_growth_prices_new_buffers_while_old_buffers_are_live() {
 }
 
 #[test]
-fn persistent_shared_state_refunds_on_last_owner_drop() {
-    use volas_core::materialization::state::share_bytes;
-    let cost = share_bytes::<u64>() as u128;
-    let mut budget = MemoryBudget::with_cap(Some(cost as u64));
-    let state = budget.share_state("state owner", 0, 17u64).unwrap();
-    assert_eq!(budget.committed(), cost);
-    assert!(budget.owns_state(&state));
-    let copy = state.clone();
+fn cold_state_prices_one_allocation_and_releases_it_while_the_budget_survives() {
+    let mut control = MemoryBudget::host_default();
+    let (state, calls, allocated, _) = measure_allocs(|| control.share_state("state owner", 0, 17u64).unwrap());
+    assert_eq!(calls, 1);
+    assert_eq!(state.allocated_header_bytes(), allocated);
+    assert_eq!(control.state_bytes(&state), allocated as u128);
+    assert_eq!(control.committed(), allocated as u128);
     drop(state);
-    assert_eq!(budget.committed(), cost);
+    assert_eq!(control.committed(), 0);
+
+    let mut short = MemoryBudget::with_cap(Some(allocated as u64 - 1));
+    assert!(matches!(short.share_state("state owner", 0, 17u64), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+    let mut budget = MemoryBudget::with_cap(Some(allocated as u64));
+    let (state, live) = measure_resident_heap(|| budget.share_state("state owner", 0, 17u64).unwrap());
+    assert_eq!(live, allocated as u128);
+    assert_eq!(budget.state_committed(), live);
+    let copy = state.clone();
+    measure_allocs(|| drop(state));
+    assert_eq!(NET_LIVE.with(Cell::get), 0);
+    assert_eq!(budget.committed(), live);
     assert_eq!(*copy.get(), 17);
-    drop(copy);
+    measure_allocs(|| drop(copy));
+    assert_eq!(NET_LIVE.with(Cell::get), -(live as isize));
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn adopting_a_cold_vec_charges_spare_slots_and_its_physical_owner() {
+    let mut budget = MemoryBudget::host_default();
+    let mut values = Vec::with_capacity(7);
+    values.push(23u64);
+    let payload = 7 * size_of::<u64>();
+    let (state, calls, header, _) = measure_allocs(|| budget.adopt_state_vec("state values", values).unwrap());
+    assert_eq!(calls, 1);
+    assert_eq!(state.get().as_slice(), [23]);
+    assert_eq!(state.get().capacity(), 7);
+    assert_eq!(budget.committed(), (header + payload) as u128);
+    measure_allocs(|| drop(state));
+    assert_eq!(NET_LIVE.with(Cell::get), -((header + payload) as isize));
     assert_eq!(budget.committed(), 0);
 }
 
@@ -877,50 +786,50 @@ fn materialization_error_formatters_own_cap_sources_and_overflow() {
 }
 
 #[test]
-fn a_shared_state_has_a_budget_credit_on_cold_and_warm_admission() {
-    use volas_core::materialization::state::share_bytes;
-    let expected = share_bytes::<u64>() as u128;
-    let mut budget = MemoryBudget::with_cap(Some((expected * 2) as u64));
+fn promotion_retains_the_first_credit_but_does_not_pin_the_first_allocation() {
+    use volas_core::{materialization::state::StateShare, MemoryReservation};
+
+    let (control, warm_header) = measure_resident_heap(|| StateShare::try_new(23u64, None, "warm state").unwrap());
+    drop(control);
+    let mut budget = MemoryBudget::host_default();
+    let (cold, old_bytes) = measure_resident_heap(|| budget.share_state("state", 0, 17u64).unwrap());
+    let (warm, calls, allocated, _) = measure_allocs(|| budget.share_state("state", 0, 23u64).unwrap());
+    assert_eq!(calls, 2);
+    assert!(allocated as u128 > warm_header); // promotion also allocates the shared ledger
+    assert_eq!(budget.state_bytes(&cold), old_bytes);
+    assert_eq!(budget.state_bytes(&warm), warm_header);
+    assert_eq!(budget.committed(), old_bytes + warm_header);
+    measure_allocs(|| drop(cold));
+    assert_eq!(NET_LIVE.with(Cell::get), -(old_bytes as isize));
+    assert_eq!(budget.committed(), warm_header);
+    assert_eq!(*warm.get(), 23);
+    measure_allocs(|| drop(warm));
+    assert_eq!(NET_LIVE.with(Cell::get), -(warm_header as isize));
+    assert_eq!(budget.committed(), 0);
+
+    let mut budget = MemoryBudget::with_cap(Some((old_bytes + warm_header) as u64));
     let cold = budget.share_state("state", 0, 17u64).unwrap();
     let warm = budget.share_state("state", 0, 23u64).unwrap();
-    assert_eq!(budget.state_bytes(&cold), expected);
-    assert_eq!(budget.state_bytes(&warm), expected);
-    assert_eq!(budget.committed(), 2 * expected);
     assert!(matches!(budget.share_state("state", 0, 5u64), Err(VolasError::Memory(_))));
+    assert_eq!(budget.committed(), old_bytes + warm_header);
     drop(cold);
-    assert_eq!(budget.committed(), expected);
-    assert_eq!(*warm.get(), 23);
     drop(warm);
     assert_eq!(budget.committed(), 0);
-}
 
-#[test]
-fn wide_resident_capacity_counts_each_backing_without_heap_scratch() {
-    for width in [32, 33, 65] {
-        let columns: Vec<_> = (0..width).map(|i| Column::f64(vec![i as f64])).collect();
-        let names = (0..width).map(|i| format!("value_{i}")).collect();
-        let frame = DataFrame::new(names, columns, None).unwrap();
-        let holder = frame.try_clone().unwrap();
-        for (left, right) in frame.columns().iter().zip(holder.columns()) {
-            assert_eq!(left.as_f64().unwrap().as_ptr(), right.as_f64().unwrap().as_ptr());
-        }
-        let (bytes, allocations, allocated, _) = measure_allocs(|| {
-            (
-                frame.allocated_bytes(),
-                holder.allocated_bytes(),
-                DataFrame::allocated_union_bytes([&frame, &holder]),
-            )
-        });
-        assert_eq!((allocations, allocated), (0, 0));
-        let expected = width as u128 * 8;
-        assert_eq!(bytes, (expected, expected, expected));
-        let mut budget = MemoryBudget::with_cap(Some((expected * 2) as u64));
-        let first = volas_core::MemoryReservation::try_reserve(&mut budget, 1, expected, "first holder").unwrap();
-        let second = volas_core::MemoryReservation::try_reserve(&mut budget, 1, expected, "second holder").unwrap();
-        assert_eq!(budget.committed(), expected * 2);
-        drop(first);
-        assert_eq!(budget.committed(), expected);
-        drop(second);
-        assert_eq!(budget.committed(), 0);
-    }
+    let mut source = MemoryBudget::host_default();
+    let mut target = MemoryBudget::with_cap(Some(old_bytes as u64));
+    let mut state = source.share_state("state", 0, 31u64).unwrap();
+    let mut holder = MemoryReservation::try_reserve(&mut target, 1, old_bytes, "target").unwrap();
+    let alias = state.clone();
+    holder.settle_state_credit(&mut state);
+    assert_eq!(source.state_bytes(&state), old_bytes);
+    drop(alias);
+    holder.settle_state_credit(&mut state);
+    assert_eq!(source.state_bytes(&state), 0);
+    assert_eq!(source.committed(), 0);
+    assert_eq!(target.committed(), old_bytes);
+    assert_eq!(*state.get(), 31);
+    drop(state);
+    drop(holder);
+    assert_eq!(target.committed(), 0);
 }

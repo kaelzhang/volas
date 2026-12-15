@@ -24,87 +24,144 @@ use crate::sequence::{declared_len, sequence_iter, Utf8Counter};
 mod index;
 pub(crate) use index::IndexPlan;
 
-/// Cumulative byte budget for one `_unpickle` call, backed by [`volas_core::MemoryBudget`].
-pub(crate) struct PickleBudget {
-    budget: volas_core::MemoryBudget,
-    workspace: u128,
-    transfer: Option<volas_core::MemoryReservation>,
-    continuation: volas_core::MemoryReservation,
+use volas_core::{MemoryBudget, MemoryReservation};
+
+/// A standalone restore owns its budget. A resident admission borrows the same
+/// ledger and receives the reservation it is preparing explicitly.
+enum Ledger<'a> {
+    Owned(MemoryBudget),
+    Borrowed(&'a mut MemoryBudget),
 }
 
-impl PickleBudget {
-    pub(crate) fn new() -> Self {
-        Self {
-            budget: volas_core::MemoryBudget::host_default(),
-            workspace: 0,
-            transfer: None,
-            continuation: volas_core::MemoryReservation::untracked(),
+impl Ledger<'_> {
+    fn get(&self) -> &MemoryBudget {
+        match self {
+            Self::Owned(budget) => budget,
+            Self::Borrowed(budget) => budget,
         }
+    }
+
+    fn get_mut(&mut self) -> &mut MemoryBudget {
+        match self {
+            Self::Owned(budget) => budget,
+            Self::Borrowed(budget) => budget,
+        }
+    }
+}
+
+enum Admission<'a> {
+    Temporary,
+    Resident(&'a mut MemoryReservation),
+}
+
+/// Cumulative byte budget for one pickle restore.
+pub(crate) struct PickleBudget<'a> {
+    ledger: Ledger<'a>,
+    admission: Admission<'a>,
+    workspace: u128,
+    continuation: MemoryReservation,
+}
+
+impl PickleBudget<'static> {
+    pub(crate) fn new() -> Self {
+        Self::with_budget(MemoryBudget::host_default())
     }
 
     #[cfg(test)]
     pub(crate) fn with_cap(cap: u64) -> Self {
-        Self {
-            budget: volas_core::MemoryBudget::with_cap(Some(cap)),
-            workspace: 0,
-            transfer: None,
-            continuation: volas_core::MemoryReservation::untracked(),
-        }
+        Self::with_budget(MemoryBudget::with_cap(Some(cap)))
     }
 
+    fn with_budget(budget: MemoryBudget) -> Self {
+        Self {
+            ledger: Ledger::Owned(budget),
+            admission: Admission::Temporary,
+            workspace: 0,
+            continuation: MemoryReservation::untracked(),
+        }
+    }
+}
+
+impl PickleBudget<'_> {
     #[cfg(test)]
     pub(crate) fn committed(&self) -> u128 {
-        self.budget.committed()
+        self.ledger.get().committed()
     }
 
-    /// Charge `bytes` for `count` items of `storage`, refusing past physical memory
-    /// before anything is allocated.
-    pub(crate) fn charge(
-        &mut self,
-        count: usize,
-        bytes: u128,
-        storage: &'static str,
-    ) -> PyResult<()> {
-        self.budget
-            .check_transient(count, bytes.saturating_add(self.workspace), storage)
-            .map_err(pyerr)?;
-        if let Some(transfer) = &mut self.transfer {
-            let total = transfer.bytes().checked_add(bytes).ok_or_else(|| {
-                pyerr(volas_core::materialization::capacity_overflow(storage))
-            })?;
-            return transfer.try_resize(&mut self.budget, count, total, storage).map_err(pyerr);
+    /// Admit one payload on the shared restore ledger.
+    pub(crate) fn charge(&mut self, count: usize, bytes: u128, storage: &'static str) -> PyResult<()> {
+        let budget = self.ledger.get_mut();
+        let peak = bytes.checked_add(self.workspace)
+            .ok_or_else(|| pyerr(volas_core::materialization::capacity_overflow(storage)))?;
+        budget.check_transient(count, peak, storage).map_err(pyerr)?;
+        match &mut self.admission {
+            Admission::Temporary => {
+                let mut scope = budget.scope();
+                scope.charge_persistent(count, bytes, storage).map_err(pyerr)?;
+                scope.commit();
+                Ok(())
+            }
+            Admission::Resident(credit) => {
+                let total = credit.bytes().checked_add(bytes)
+                    .ok_or_else(|| pyerr(volas_core::materialization::capacity_overflow(storage)))?;
+                credit.try_resize(budget, count, total, storage).map_err(pyerr)
+            }
         }
-        let mut scope = self.budget.scope();
-        scope.charge_persistent(count, bytes, storage).map_err(pyerr)?;
-        scope.commit();
-        Ok(())
     }
 
     pub(crate) fn admit_transfer<T>(
         &mut self,
-        admit: impl FnOnce(&mut Self) -> PyResult<T>,
-    ) -> PyResult<(T, volas_core::MemoryReservation)> {
-        self.admit_reserved(volas_core::MemoryReservation::untracked(), admit)
+        admit: impl FnOnce(&mut PickleBudget<'_>) -> PyResult<T>,
+    ) -> PyResult<(T, MemoryReservation)> {
+        let mut reservation = MemoryReservation::untracked();
+        let plan = self.admit_resident(&mut reservation, admit)?;
+        Ok((plan, reservation))
     }
 
-    fn admit_reserved<T>(
+    fn admit_resident<T>(
         &mut self,
-        reservation: volas_core::MemoryReservation,
-        admit: impl FnOnce(&mut Self) -> PyResult<T>,
-    ) -> PyResult<(T, volas_core::MemoryReservation)> {
-        assert!(self.transfer.is_none(), "pickle preflight transfers cannot nest");
-        self.transfer = Some(reservation);
-        let result = admit(self);
-        let reservation = self.transfer.take().expect("active pickle preflight transfer");
-        result.map(|plan| (plan, reservation))
+        reservation: &mut MemoryReservation,
+        admit: impl FnOnce(&mut PickleBudget<'_>) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let before = reservation.bytes();
+        let mut priced = PickleBudget {
+            ledger: Ledger::Borrowed(self.ledger.get_mut()),
+            admission: Admission::Resident(reservation),
+            workspace: self.workspace,
+            continuation: MemoryReservation::untracked(),
+        };
+        let result = admit(&mut priced);
+        drop(priced);
+        if result.is_err() {
+            reservation.shrink_to(before);
+        }
+        result
     }
 
     /// Add the preflight charge for buffers that will move into the live frame.
-    pub(crate) fn admit_live<T>(&mut self, admit: impl FnOnce(&mut Self) -> PyResult<T>) -> PyResult<T> {
-        let reservation = std::mem::take(&mut self.continuation);
-        let (plan, reservation) = self.admit_reserved(reservation, admit)?;
+    pub(crate) fn admit_live<T>(
+        &mut self,
+        admit: impl FnOnce(&mut PickleBudget<'_>) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let mut reservation = std::mem::take(&mut self.continuation);
+        let result = self.admit_resident(&mut reservation, admit);
         self.continuation = reservation;
-        Ok(plan)
+        result
+    }
+
+    /// Keep decode workspace charged for the operation that owns it.
+    pub(crate) fn restore<T>(
+        &mut self,
+        decode: impl FnOnce(&mut PickleBudget<'_>) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let mut scope = self.ledger.get_mut().scope();
+        let mut restore = PickleBudget {
+            ledger: Ledger::Borrowed(&mut scope),
+            admission: Admission::Temporary,
+            workspace: 0,
+            continuation: MemoryReservation::untracked(),
+        };
+        decode(&mut restore)
     }
 
     pub(crate) fn finish_live<T>(
@@ -114,7 +171,7 @@ impl PickleBudget {
         let reservation = std::mem::take(&mut self.continuation);
         // The replay workspace is a preflight ceiling, and restore itself admits
         // the specific state/lead allocations it uses.
-        restore(reservation, &mut self.budget)
+        restore(reservation, self.ledger.get_mut())
     }
 
     pub(crate) fn materialize_live_words<T>(
@@ -123,17 +180,15 @@ impl PickleBudget {
         bytes: u128,
         build: impl FnOnce(&mut volas_core::MemoryBudget) -> PyResult<T>,
     ) -> PyResult<T> {
-        let live_bytes = self.continuation.bytes();
-        let reduced = live_bytes.checked_sub(bytes)
-            .ok_or_else(|| pyerr(volas_core::VolasError::Value("missing checkpoint word credit".into())))?;
-        self.continuation.shrink_to(reduced);
+        let credit = self.continuation.bytes();
+        credit.checked_sub(bytes)
+            .ok_or_else(|| pyerr(VolasError::Value("missing checkpoint word credit".into())))?;
         let role = "checkpoint state words";
-        let result = self.materialize(|budget| {
-            let mut workspace = budget.workspace(role).sub_budget(count, 0).map_err(pyerr)?;
-            build(&mut workspace)
-        });
-        self.continuation.try_resize(&mut self.budget, count, live_bytes, role).map_err(pyerr)?;
-        result
+        let budget = self.ledger.get_mut();
+        // This stage is same-ledger and fits entirely inside the existing credit.
+        let stage = self.continuation.stage_growth(budget, count, credit, role).map_err(pyerr)?;
+        let mut workspace = stage.mutation_budget(budget, credit - bytes);
+        build(&mut workspace)
     }
 
     pub(crate) fn materialize<T>(
@@ -141,7 +196,7 @@ impl PickleBudget {
         build: impl FnOnce(&mut volas_core::MemoryBudget) -> PyResult<T>,
     ) -> PyResult<T> {
         let workspace = self.workspace;
-        self.budget.transient(|scope| {
+        self.ledger.get_mut().transient(|scope| {
             scope.charge_persistent(1, workspace, "pickle replay workspace").map_err(pyerr)?;
             build(scope)
         })
@@ -155,7 +210,7 @@ impl PickleBudget {
         bytes: u128,
         storage: &'static str,
     ) -> PyResult<()> {
-        self.budget
+        self.ledger.get()
             .check_transient(count, bytes, storage)
             .map_err(pyerr)
     }
@@ -890,105 +945,4 @@ impl<'py> FramePlan<'py> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn admit_open_rejects_extra_record_fields() {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let state = PyDict::new(py);
-            state
-                .set_item("names", PyList::new(py, ["close"]).unwrap())
-                .unwrap();
-            let col = PyDict::new(py);
-            col.set_item("dtype", "float64").unwrap();
-            col.set_item(
-                "values",
-                crate::numpy_array::from_vec(py, vec![1.0_f64]).unwrap(),
-            )
-            .unwrap();
-            col.set_item("na", py.None()).unwrap();
-            state
-                .set_item("columns", PyList::new(py, [col]).unwrap())
-                .unwrap();
-            let idx = PyDict::new(py);
-            idx.set_item("name", py.None()).unwrap();
-            idx.set_item("kind", "datetime").unwrap();
-            idx.set_item("tz", py.None()).unwrap();
-            idx.set_item(
-                "labels",
-                crate::numpy_array::from_vec(py, vec![0_i64]).unwrap(),
-            )
-            .unwrap();
-            state.set_item("index", idx).unwrap();
-            state.set_item("unexpected", 1_i64).unwrap();
-
-            let spec = AggSpec::default();
-            let names = vec!["close".to_string()];
-            let dtypes = vec![DType::F64];
-            let tf = volas_time::TimeFrame::from_label("1h").unwrap();
-            let mut budget = PickleBudget::new();
-
-            let err = FramePlan::admit_open(
-                &state,
-                &spec,
-                &names,
-                &dtypes,
-                &Tz::Naive,
-                tf,
-                Some(0),
-                &mut budget,
-            )
-            .err()
-            .expect("open time frame record with extra fields must be rejected");
-            assert!(
-                err.to_string()
-                    .contains("invalid open time frame record fields"),
-                "unexpected error: {err}"
-            );
-        });
-    }
-
-    #[test]
-    fn inspect_bools_rejects_unaddressable_stride() {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let np = py.import("numpy").unwrap();
-            let base = np.call_method1("array", (vec![false],)).unwrap();
-            let stride_tricks = np.getattr("lib").unwrap().getattr("stride_tricks").unwrap();
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("shape", (3usize,)).unwrap();
-            kwargs.set_item("strides", (1_isize << 62,)).unwrap();
-            let strided = stride_tricks
-                .call_method("as_strided", (base,), Some(&kwargs))
-                .unwrap();
-
-            let err = inspect_bools(&strided)
-                .expect_err("unaddressable bool stride must be rejected");
-            assert!(
-                err.to_string().contains("stride exceeds the addressable range"),
-                "unexpected error: {err}"
-            );
-
-            let values = crate::numpy_array::from_vec(py, vec![0_i64, 1, 2]).unwrap();
-            let col_state = PyTuple::new(
-                py,
-                [
-                    PyString::new(py, "int64").into_any(),
-                    values.into_any(),
-                    strided,
-                ],
-            )
-            .unwrap();
-            let mut budget = PickleBudget::new();
-            let err = ColumnPlan::inspect(col_state.as_any(), &mut budget)
-                .err()
-                .expect("ColumnPlan::inspect must reject unaddressable NA bitmap stride");
-            assert!(
-                err.to_string().contains("stride exceeds the addressable range"),
-                "unexpected error: {err}"
-            );
-        });
-    }
-}
+mod credit_tests;

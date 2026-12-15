@@ -132,7 +132,7 @@ impl IndicatorCodec {
         };
         let point_workspace = workspace.with_resident(state_bytes + publish + terminals);
         let mut points = if variable {
-            KernelPoints::try_with_reserved_workspace(marks.len(), point_words, point_workspace)?
+            KernelPoints::try_with_workspace(marks.len(), point_words, point_workspace)?
         } else {
             KernelPoints::try_with_uniform_workspace(marks.len(), width, point_workspace)?
         };

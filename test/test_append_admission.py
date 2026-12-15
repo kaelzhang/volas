@@ -342,3 +342,19 @@ def test_a_row_an_indicator_cannot_compute_never_fails_a_windowed_append():
                 w['vr:1']  # the bad row is still retained
     want = volas.DataFrame({'close': [20.0, 21.0], 'volume': np.array([19, 20], 'int64')}).exec('vr:1')
     assert same_exact(w['vr:1'].to_numpy()[-1:], want[-1:])  # it has left
+
+
+@pytest.mark.parametrize("time_frame", [None, "1h"])
+def test_latest_row_replacement_pads_known_columns_and_refuses_extra_columns(time_frame):
+    raw = bars(["2024-01-01 00:00", "2024-01-01 01:00"], close=[1.0, 2.0],
+               volume=[5.0, 7.0])
+    df = volas.DataFrame(raw, time_frame=time_frame)
+    before = state(df)
+    with pytest.raises(ValueError):
+        df.append(bars(["2024-01-01 01:00"], close=[3.0], extra=[2.0]))
+    assert state(df) == before
+
+    df.append(bars(["2024-01-01 01:00"], close=[3.0]))
+    assert df["close"].to_list() == [1.0, 3.0]
+    assert df["volume"].isna().to_list() == [False, True]
+    assert df["volume"].to_list()[0] == 5.0

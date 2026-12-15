@@ -76,20 +76,22 @@ impl Mavp {
     }
 }
 
-/// Direct inputs remain available as raw frame rows. Derived operands and
-/// chain slots can disappear when their evaluation window moves.
+/// A stage may read its operands directly even when the chain's checkpoint
+/// must carry the prices for a later replay without those frame rows.
 fn holds_raw_operands(
     frame: Frame<'_>, series: &[crate::types::BoundNode], defaults: &[&str],
 ) -> bool {
-    !frame.is_chain_stage()
-        && defaults.iter().enumerate().all(|(slot, default)| {
-            match crate::exec::operand(series, slot) {
-                None => frame.has_column(default),
-                Some(Node::Data(_) | Node::Scalar(_)) => true,
-                Some(Node::Name(name)) => frame.has_column(name),
-                _ => false,
-            }
-        })
+    defaults.iter().enumerate().all(|(slot, default)| match crate::exec::operand(series, slot) {
+        None => frame.has_column(default),
+        Some(Node::Data(_) | Node::Scalar(_)) => true,
+        Some(Node::Name(name)) => frame.has_column(name),
+        _ => false,
+    })
+}
+
+pub(super) fn reads_raw(frame: Frame<'_>, node: &Ast) -> bool {
+    let Plan::Own(cmd) = node.continuation() else { return false; };
+    cmd.name == "mavp" && holds_raw_operands(frame, &cmd.series, cmd.args.spec.series)
 }
 
 pub(super) fn keep_from(
@@ -98,7 +100,7 @@ pub(super) fn keep_from(
     start: usize,
     end: usize,
 ) -> usize {
-    if holds_raw_operands(frame, cmd.series, cmd.spec.series) {
+    if !frame.retains_stage_inputs() && holds_raw_operands(frame, cmd.series, cmd.spec.series) {
         start
     } else {
         end
@@ -319,6 +321,16 @@ impl<'a, 'input> Continuation<'a, 'input> {
         )
     }
 
+    pub(super) fn resume_rows(&mut self, rows: Range<usize>) -> Result<Option<(Column, Vec<f64>)>> {
+        self.admit_output(rows.len())?;
+        let workspace = self.workspace.clone();
+        let values = continued!(super::recurrence::collect_rows(rows, volas_core::DType::F64, &workspace,
+            |_, workspace| self.advance(workspace).map(Some),
+        )?);
+        let words = self.write(&workspace, values.allocated_bytes())?;
+        Ok(Some((values, words)))
+    }
+
     pub(super) fn advance(&mut self, workspace: &AdmittedWorkspace) -> Result<Option<f64>> {
         let [prices, selectors, ..] = self.inputs.columns();
         let source = MavpSource {
@@ -411,6 +423,55 @@ fn word_bytes(words: Option<&Vec<f64>>) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use volas_core::{DataFrame, MemoryBudget};
+
+    #[test]
+    fn a_restored_warm_checkpoint_survives_output_allocation_refusal() {
+        let data = DataFrame::new(
+            vec!["close".into(), "p".into()],
+            vec![Column::f64(vec![10.0, 20.0, 30.0]), Column::f64(vec![2.0; 3])],
+            None,
+        ).unwrap();
+        let mut budget = MemoryBudget::host_default();
+        let options = IndicatorOptions::default();
+        let ast = crate::parse("mavp:2,8,1@close,p").unwrap();
+        let node = crate::bind::bind_for_execution(&data, &ast).unwrap();
+        let Plan::Own(command) = node.continuation() else { panic!("expected a covered indicator"); };
+        let cmd = super::super::bound(command);
+        let (codec, _) = super::super::recurrence::typed_codec(&cmd, options).unwrap().unwrap();
+        let prefix = data.slice_data(0, 1).unwrap();
+        let (_, before, _, _) = crate::exec::execute_with_states_and_anchors_in(&prefix, &ast, options, &mut budget).unwrap();
+        let before = before.unwrap();
+        let (_, expected, _, _) = crate::exec::execute_with_states_and_anchors_in(&data, &ast, options, &mut budget).unwrap();
+        let expected = expected.unwrap();
+        let workspace = budget.workspace("MAVP warm-up");
+        let frame = Frame::new(&data, &workspace).with_options(options);
+        let ops = Operands::rows(frame, cmd.series, 0, 3);
+        let words = super::super::state::typed_words(&before).unwrap();
+        let mut work = Continuation::restore(frame, &cmd, &codec, words, &ops, 0).unwrap().unwrap();
+        let committed = budget.committed();
+        let cursor = work.state.cursor();
+        let mut output = vec![-0.0_f64];
+        let (result, fired) = crate::test_allocation::refuse_next_layout(
+            2 * size_of::<f64>(), align_of::<f64>(), || work.resume_rows(1..3),
+        );
+        if let Ok(Some((values, _))) = &result {
+            output.extend_from_slice(values.as_f64().unwrap());
+        }
+        assert!(fired, "expected both output words to reach their allocation");
+        assert!(matches!(result, Err(VolasError::Memory(message))
+            if message == "cannot reserve 2 directive continuation output values"));
+        assert_eq!(budget.committed(), committed);
+        assert_eq!(work.state.cursor(), cursor);
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].to_bits(), (-0.0_f64).to_bits());
+        let after_refusal = work.write(&workspace, 0).unwrap();
+        assert!(after_refusal.iter().map(|word| word.to_bits()).eq(before.iter().map(|word| word.to_bits())));
+
+        let (values, after) = work.resume_rows(1..3).unwrap().unwrap();
+        assert_eq!(values.null_count(), 2);
+        assert!(after.iter().map(|word| word.to_bits()).eq(expected.iter().map(|word| word.to_bits())));
+    }
 
     #[test]
     fn compact_endpoints_and_marks_use_absolute_operand_coverage() {

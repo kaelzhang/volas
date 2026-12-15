@@ -16,8 +16,8 @@ pub struct RecoveryBox<'a, T> {
 }
 
 impl<'a, T> RecoveryBox<'a, T> {
-    pub fn try_new(value: T, budget: Option<&'a SpillBudget>) -> Result<Self, SpillExhausted> {
-        Self::try_new_ref(value, budget.map(BudgetRef::Borrowed))
+    pub fn try_new(value: T, budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
+        Self::try_new_ref(value, Some(BudgetRef::Borrowed(budget)))
     }
 
     pub(crate) fn try_new_ref(value: T, budget: Option<BudgetRef<'a>>) -> Result<Self, SpillExhausted> {

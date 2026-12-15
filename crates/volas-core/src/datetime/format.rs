@@ -51,11 +51,11 @@ pub(super) enum Token<'a> {
 
 pub(super) fn tokens(fmt: &str) -> Option<Vec<Token<'_>>> {
     let mut out = Vec::new();
-    tokenize(fmt, &mut out)?;
+    tokenize(fmt, &mut |token| out.push(token))?;
     Some(out)
 }
 
-fn tokenize<'a>(fmt: &'a str, out: &mut Vec<Token<'a>>) -> Option<()> {
+fn tokenize<'a>(fmt: &'a str, emit: &mut impl FnMut(Token<'a>)) -> Option<()> {
     let mut at = 0;
     while at < fmt.len() {
         let ch = fmt[at..].chars().next()?;
@@ -69,7 +69,7 @@ fn tokenize<'a>(fmt: &'a str, out: &mut Vec<Token<'a>>) -> Option<()> {
                 }
                 at += ch.len_utf8();
             }
-            out.push(if space {
+            emit(if space {
                 Token::Space(&fmt[start..at])
             } else {
                 Token::Literal(&fmt[start..at])
@@ -130,9 +130,9 @@ fn tokenize<'a>(fmt: &'a str, out: &mut Vec<Token<'a>>) -> Option<()> {
             _ => None,
         };
         if let Some(fmt) = expanded {
-            tokenize(fmt, out)?;
+            tokenize(fmt, emit)?;
         } else {
-            out.push(match code {
+            emit(match code {
                 '%' => Token::Literal("%"),
                 't' => Token::Space("\t"),
                 'n' => Token::Space("\n"),
@@ -282,11 +282,28 @@ pub struct Strftime<'a> {
 impl<'a> Strftime<'a> {
     /// Compile once. Validation stays at the first non-NaT value, as on the scalar path.
     pub fn new(fmt: &'a str) -> Self {
-        let tokens = tokens(fmt);
+        Self::compiled(fmt, tokens(fmt))
+    }
+
+    pub(crate) fn new_in_budget(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Self> {
+        let mut count = 0;
+        if tokenize(fmt, &mut |_| count += 1).is_none() {
+            return Ok(Self::compiled(fmt, None));
+        }
+        let mut tokens = budget.workspace("strftime format tokens").alloc_vec(count, 0)?;
+        tokenize(fmt, &mut |token| tokens.push(token)).expect("validated strftime format");
+        Ok(Self::compiled(fmt, Some(tokens)))
+    }
+
+    fn compiled(fmt: &'a str, tokens: Option<Vec<Token<'a>>>) -> Self {
         let width = tokens
             .as_deref()
             .map_or_else(|| OutputWidth::from_tokens(&[]), OutputWidth::from_tokens);
         Self { fmt, tokens, width }
+    }
+
+    pub(crate) fn token_bytes(&self) -> u128 {
+        self.tokens.as_ref().map_or(0, |tokens| tokens.capacity() as u128 * size_of::<Token<'_>>() as u128)
     }
 
     /// Sound lower bound on UTF-8 bytes emitted for each formatted non-NaT instant
@@ -356,15 +373,23 @@ impl<'a> Strftime<'a> {
     /// its exact byte length against host memory before reserving.
     pub fn format_into(&self, ns: i64, tz: &Tz, out: &mut String) -> Result<()> {
         out.clear();
-        if ns == NAT {
-            out.push_str("NaT");
-            return Ok(());
-        }
         let exact = self.output_bytes(ns, tz)?;
         crate::admit_bytes(1, exact, "strftime bytes")?;
-        let need = usize::try_from(exact).unwrap_or(usize::MAX);
+        let need = usize::try_from(exact).map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
         if out.capacity() < need {
             crate::reserve_row_storage(need, "strftime bytes", |n| out.try_reserve_exact(n))?;
+        }
+        self.write_prepared(ns, tz, out);
+        debug_assert_eq!(out.len() as u128, exact);
+        Ok(())
+    }
+
+    /// Write into scratch sized for the already validated format and instant.
+    pub(crate) fn write_prepared(&self, ns: i64, tz: &Tz, out: &mut String) {
+        out.clear();
+        if ns == NAT {
+            out.push_str("NaT");
+            return;
         }
         let tokens = self.tokens.as_ref().expect("validated by output_bytes");
         let off = tz.offset_secs_at(ns);
@@ -424,8 +449,6 @@ impl<'a> Strftime<'a> {
                 }
             }
         }
-        debug_assert_eq!(out.len() as u128, exact);
-        Ok(())
     }
 }
 

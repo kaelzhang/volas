@@ -77,14 +77,25 @@ impl Bitmap {
     }
 
     /// Buffer range and spare needed to grow after moving the final word inline.
-    fn growth_range(&self, total: usize) -> Option<(usize, usize)> {
+    fn growth_range(&self, total: usize, replacement: Option<bool>) -> Option<(usize, usize)> {
         let prefix = if self.len.is_multiple_of(64) {
             self.full.len()
         } else {
             self.len / 64
         };
         let target = words_for(total).saturating_sub(1);
-        (target > prefix).then(|| (prefix, target.saturating_sub(self.full.len())))
+        let append = (target > prefix).then_some(prefix);
+        let edit = replacement.and_then(|valid| {
+            let row = self.len.checked_sub(1)?;
+            let word = row / 64;
+            (word < self.full.len() && self.get_in_bounds(row) != valid).then_some(word)
+        });
+        let from = match (append, edit) {
+            (Some(append), Some(edit)) => append.min(edit),
+            (Some(from), None) | (None, Some(from)) => from,
+            (None, None) => return None,
+        };
+        Some((from, target.saturating_sub(self.full.len())))
     }
 
     /// An all-present mask of `len` bits (every value valid), admitted against
@@ -419,6 +430,9 @@ impl Validity {
                 }
             }
             ValidityStorage::Packed(arc) => {
+                if arc.get_in_bounds(i) == valid {
+                    return;
+                }
                 // Filling the last hole empties the mask, so it re-collapses to
                 // dense — preserving the "Some ⇒ has a missing value" invariant that
                 // `has_nulls` / `null_count` / `PartialEq` / the NA-aware export paths
@@ -452,14 +466,14 @@ impl Validity {
         self.packed().is_some_and(|bits| bits.keep_capacity)
     }
 
-    pub(crate) fn growth_needs_staging(&self, len: usize, added: usize, missing: bool) -> Result<bool> {
+    pub(crate) fn growth_needs_staging(&self, len: usize, added: usize, missing: bool, replacement: Option<bool>) -> Result<bool> {
         if let Some(bits) = self.packed() {
             let total = len.checked_add(added)
                 .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
-            return Ok(Arc::strong_count(bits) != 1 || bits.growth_range(total)
+            return Ok(Arc::strong_count(bits) != 1 || bits.growth_range(total, replacement)
                 .is_some_and(|(from, spare)| !bits.full.is_reserved_from(from, spare)));
         }
-        Ok(self.growth_bytes(len, added, missing)? != 0)
+        Ok(self.growth_bytes_for_edit(len, added, missing, replacement)? != 0)
     }
 
     pub(crate) fn mark_growth_prepared(&mut self) {
@@ -470,7 +484,9 @@ impl Validity {
 
     /// Bytes [`prepare_growth`](Self::prepare_growth) will require for its full-word
     /// storage (`0` when no bitmap allocation or growth is needed).
-    pub(crate) fn growth_bytes(&self, len: usize, added: usize, missing: bool) -> Result<u128> {
+    pub(crate) fn growth_bytes_for_edit(
+        &self, len: usize, added: usize, missing: bool, replacement: Option<bool>,
+    ) -> Result<u128> {
         if self.is_unmasked_storage() && !missing {
             return Ok(0);
         }
@@ -478,7 +494,7 @@ impl Validity {
             .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
         let full = words_for(total).saturating_sub(1);
         if let Some(arc) = self.packed() {
-            let Some((from, add)) = arc.growth_range(total) else { return Ok(0); };
+            let Some((from, add)) = arc.growth_range(total, replacement) else { return Ok(0); };
             if Arc::strong_count(arc) > 1 {
                 // `Arc::make_mut` will clone `arc.full`, so the allocation will no longer
                 // be uniquely owned even if `arc.full` currently has a single owner.
@@ -602,12 +618,12 @@ impl Validity {
     }
     #[cfg(test)]
     pub(crate) fn prepare_growth(&mut self, len: usize, added: usize, missing: bool) -> Result<()> {
-        let bytes = self.growth_bytes(len, added, missing)?;
+        let bytes = self.growth_bytes_for_edit(len, added, missing, None)?;
         crate::materialization::with_single_admitted(
             "validity words",
             len.saturating_add(added),
             crate::BufferKind::Overhead { bytes },
-            |admitted, slot| self.prepare_growth_admitted(len, added, missing, admitted, slot),
+            |admitted, slot| self.prepare_growth_admitted(len, added, missing, None, admitted, slot),
         )
     }
 
@@ -619,6 +635,7 @@ impl Validity {
         len: usize,
         added: usize,
         missing: bool,
+        replacement: Option<bool>,
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<()> {
@@ -628,7 +645,7 @@ impl Validity {
         let full = words_for(total).saturating_sub(1);
         if let Some(arc) = self.packed_mut() {
             let bitmap = Arc::make_mut(arc);
-            if let Some((from, add)) = bitmap.growth_range(total) {
+            if let Some((from, add)) = bitmap.growth_range(total, replacement) {
                 bitmap.full.try_reserve_from_admitted(from, add, admitted, slot)?;
             }
             bitmap.prepared = true;

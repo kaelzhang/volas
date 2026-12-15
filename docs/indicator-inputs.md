@@ -7,6 +7,11 @@ These rules hold on every path that computes an indicator: a full computation, a
 from carried state, a live append, a `time_frame` frame's forming bar and a bounded
 (`window=`) frame.
 
+Indicator admission checks each entire int64 input column before evaluation. A
+present integer outside `±2**53` raises `PrecisionLossError` in Python
+(`VolasError::PrecisionLoss` in Rust), even when the indicator's lookback or
+positional window would leave that row unread.
+
 ## Rust indicator continuations
 
 In Rust, compute indicators through the directive engine

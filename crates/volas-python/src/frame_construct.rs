@@ -118,10 +118,13 @@ impl PyDataFrame {
     pub(crate) fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tzv = tz_from_py(tz)?;
         let mut budget = volas_core::MemoryBudget::host_default();
-        let inner = self.read()?.tz_localize(Some(tzv.clone()), &mut budget).map_err(pyerr)?;
+        let inner = budget.transient(|budget| {
+            self.data_view(budget)?.tz_localize(Some(tzv.clone()), budget).map_err(pyerr)
+        })?;
         self.derive_new_series_in(
             inner,
             TfDerivation::Rezone(&|bars, budget| bars.tz_localize(Some(tzv.clone()), budget)),
+            None,
             &mut budget,
         )
     }
@@ -131,17 +134,20 @@ impl PyDataFrame {
     /// attached without the naive-guard that protects user-facing `tz_convert`.
     pub(crate) fn _set_index_tz(&self, py: Python<'_>, tz: &str) -> PyResult<PyDataFrame> {
         let tzv = crate::timezone::parse(py, tz)?;
-        self.derive_new_series(self.read()?.set_index_tz(tzv).map_err(pyerr)?, TfDerivation::Drop)
+        self.derive_new_series(self.data_view(&mut volas_core::MemoryBudget::host_default())?.set_index_tz(tzv).map_err(pyerr)?, TfDerivation::Drop)
     }
 
     /// Change the index display / matching tz without moving any instant (pandas
     /// `tz_convert`). Returns a new frame.
     pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tzv = tz_from_py(tz)?;
-        let inner = self.read()?.tz_convert(tzv.clone()).map_err(pyerr)?;
-        self.derive_new_series(
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let inner = self.data_view(&mut budget)?.tz_convert(tzv.clone()).map_err(pyerr)?;
+        self.derive_new_series_in(
             inner,
             TfDerivation::Rezone(&|bars, _| bars.tz_convert(tzv.clone())),
+            None,
+            &mut budget,
         )
     }
 
@@ -405,7 +411,7 @@ impl PyDataFrame {
                 },
             )
         };
-        let (inner, reservation) = staged.project_staged(cols, Some(indicator_options), &mut budget)?;
+        let (inner, mut reservation) = staged.project_staged(cols, Some(indicator_options), &mut budget)?;
         if require_directive && !inner.names().iter().any(|name| staged.inner.is_computed(name)) {
             crate::frame_bounded::require_directive_declaration(&mut spec.bounds)?;
         }
@@ -423,7 +429,9 @@ impl PyDataFrame {
             };
             (live, tf)
         } else {
-            let projected = staged.derive_new_series_in(inner, TfDerivation::Project, &mut budget)?;
+            let projected = staged.derive_new_series_in(
+                inner, TfDerivation::Project, reservation.take(), &mut budget
+            )?;
             (projected.inner, projected.tf)
         };
         let cache = staged.into_projection_cache().zip(revision);
@@ -456,7 +464,7 @@ impl PyDataFrame {
             }
             let (df, reservation) = if spec.index.is_some() || spec.dtype.is_some() {
                 let view = source.read()?;
-                let live = view.derive_data_in(Derivation::NewSeries, &mut budget)?;
+                let live = budget.transient(|scope| view.derive_data_in(Derivation::NewSeries, scope))?;
                 let credit = crate::frame_budget::hold_visible_slice(
                     live.frame(), view.range(), source.inner.frame().height(), &mut budget,
                 )?;
@@ -505,20 +513,18 @@ impl PyDataFrame {
         if !remask.iter().any(|&has_nan| has_nan) {
             return Ok(None);
         }
-        let data = view.derive_data_in(Derivation::NewSeries, budget)?.into_frame();
-        let _source_credit = crate::frame_budget::hold_visible_slice(
-            &data, view.range(), frame.height(), budget,
-        )?;
-        let columns = data.columns().iter().zip(remask).map(|(col, has_nan)| {
-            if has_nan {
-                col.fill_nan_in_budget(volas_core::Replacement::Missing, budget).map_err(pyerr)
-            } else {
-                Ok(col.clone())
-            }
-        }).collect::<PyResult<Vec<_>>>()?;
-        let inner = DataFrame::new(data.names().to_vec(), columns, Some(data.index().as_ref().clone()))
-            .map_err(pyerr)?;
-        self.derive_new_series_in(inner, TfDerivation::Relabel, budget).map(Some)
+        let inner = budget.transient(|budget| {
+            let data = view.derive_data_in(Derivation::NewSeries, budget)?.into_frame();
+            let columns = data.columns().iter().zip(remask).map(|(col, has_nan)| {
+                if has_nan {
+                    col.fill_nan_in_budget(volas_core::Replacement::Missing, budget).map_err(pyerr)
+                } else {
+                    Ok(col.clone())
+                }
+            }).collect::<PyResult<Vec<_>>>()?;
+            DataFrame::new(data.names().to_vec(), columns, Some(data.index().as_ref().clone())).map_err(pyerr)
+        })?;
+        self.derive_new_series_in(inner, TfDerivation::Relabel, None, budget).map(Some)
     }
 
     /// Assemble a derived frame with explicit labels, dtype and lifecycle settings.

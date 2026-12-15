@@ -18,6 +18,7 @@ use volas_core::{
     Column, ColumnView, DataFrame, Index, IndexKind, Series, StrBuffer, Tz, Validity,
 };
 
+use crate::errors::pyerr;
 use crate::export_plan::{Buffer, Build, ExportPlan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -647,9 +648,11 @@ pub(crate) fn frame_to_pandas<'py>(
     py: Python<'py>,
     df: &DataFrame,
     dtype_backend: &str,
+    budget: &mut volas_core::MemoryBudget,
 ) -> PyResult<Bound<'py, PyAny>> {
     let pandas = Pandas::new(py, parse_backend(dtype_backend)?, df.columns(), df.index())?;
     let plan = pandas.frame_plan(py, df)?;
+    budget.check_transient(df.height(), plan.peak(), "pandas export cells").map_err(pyerr)?;
     let mut build = plan.admit("pandas export cells")?;
     let data = PyDict::new(py);
     for (name, col) in df.names().iter().zip(df.columns()) {

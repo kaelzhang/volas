@@ -379,11 +379,13 @@ fn an_arrow_input_prices_its_import_and_its_text_cast_before_reading() {
     // The window's three values are copied, then three floats and a validity word are retained.
     let retained = 8 * 3 + 8;
     let peak = 16 * 3 + retained;
-    assert_eq!(decimal.import_bytes(ImportOptions::default()).unwrap(), (u128::from(peak), u128::from(retained)));
-    assert_eq!(
-        crate::request::owned_column_budget(std::slice::from_ref(&decimal), volas_core::FloatNaNMode::Preserve).unwrap(),
-        (u128::from(peak), u128::from(retained)),
-    );
+    for copy in [false, true] {
+        let options = BudgetImportOptions { copy, nan_to_na: false };
+        assert_eq!(
+            crate::column_import_budget(std::slice::from_ref(&decimal), options).unwrap(),
+            (u128::from(peak), u128::from(retained)),
+        );
+    }
     assert_eq!(decimal.dtype(), volas_core::DType::F64);
     let cells = [Cell::Missing, Cell::F64(-0.25), Cell::F64(0.07)];
     assert_eq!(decimal.text_cast_price(volas_core::FloatNaNMode::Preserve).unwrap(), Some(text_cast_price(cells)));

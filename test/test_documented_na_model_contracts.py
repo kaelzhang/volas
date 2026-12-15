@@ -104,7 +104,7 @@ def test_window_count_counts_non_na_including_nan_and_inf_in_docs():
 
 def test_pickle_wire_format_docs_match_current_version():
     unpickle, (state,) = volas.DataFrame({"a": [1.0]}).__reduce__()
-    assert state["version"] == 7
+    assert state["version"] == 8
     stale = dict(state, version=4)
     with pytest.raises(
         ValueError,

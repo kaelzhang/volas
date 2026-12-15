@@ -11,7 +11,7 @@ use volas_core::{
     reserve_rows, Column, ColumnView, DataFrame, DuplicateKeep, MemoryBudget, Series,
 };
 use volas_directive::live::{Derivation, TfDerivation};
-use volas_time::{Cumulator, FormingBar};
+use volas_time::Cumulator;
 
 use crate::coerce::parse_cast_target;
 use crate::convert::head_tail_window;
@@ -31,7 +31,7 @@ impl PyDataFrame {
     #[pyo3(signature = (n = 5))]
     pub(crate) fn head(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let (a, b) = head_tail_window(n, view.height(), true);
+        let (a, b) = head_tail_window(n, view.rows(), true);
         self.derive_rows(&view, &RowSel::range(a, b))
     }
 
@@ -40,7 +40,7 @@ impl PyDataFrame {
     #[pyo3(signature = (n = 5))]
     pub(crate) fn tail(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let (a, b) = head_tail_window(n, view.height(), false);
+        let (a, b) = head_tail_window(n, view.rows(), false);
         self.derive_rows(&view, &RowSel::range(a, b))
     }
     /// The `n` rows with the largest values in `column` (pandas `nlargest`).
@@ -69,18 +69,19 @@ impl PyDataFrame {
     /// `drop_duplicates(keep='first')`, over all columns).
     #[pyo3(signature = (keep = "first"))]
     pub(crate) fn drop_duplicates(&self, py: Python<'_>, keep: &str) -> PyResult<PyDataFrame> {
-        let df = self.read()?;
+        let view = self.read()?;
         let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
+            let mut budget = MemoryBudget::host_default();
+            let df = view.frame_in(&mut budget)?;
             if df.width() == 0 {
                 let i = match dup_keep {
                     DuplicateKeep::Last => df.height().saturating_sub(1),
                     DuplicateKeep::First => 0,
                     DuplicateKeep::None => unreachable!("parse_duplicate_keep only returns First or Last"),
                 };
-                return self.derive_rows(&df, &RowSel::range(i, (i + 1).min(df.height())));
+                return self.derive_rows_in(&view, &RowSel::range(i, (i + 1).min(df.height())), &mut budget);
             }
-            let mut budget = MemoryBudget::host_default();
             let dup = df.row_duplicated(None, dup_keep, &mut budget).map_err(pyerr)?;
             let ColumnView::Bool(flags, _) = dup.view() else {
                 unreachable!("row_duplicated returns a bool column"); // LCOV_EXCL_LINE
@@ -88,16 +89,17 @@ impl PyDataFrame {
             let kept = flags.iter().filter(|&&d| !d).count();
             let mut positions = reserve_rows(kept, "unique row positions").map_err(pyerr)?;
             positions.extend((0..df.height()).filter(|&i| !flags[i]));
-            self.derive_rows(&df, &RowSel::Positions(positions))
+            self.derive_rows_in(&view, &RowSel::Positions(positions), &mut budget)
         })
     }
     /// True per row for a later duplicate of an earlier row (pandas `duplicated`).
     #[pyo3(signature = (keep = "first"))]
     pub(crate) fn duplicated(&self, py: Python<'_>, keep: &str) -> PyResult<PySeries> {
-        let df = self.read()?;
+        let view = self.read()?;
         let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
             let mut budget = MemoryBudget::host_default();
+            let df = view.frame_in(&mut budget)?;
             let dup = df.row_duplicated(None, dup_keep, &mut budget).map_err(pyerr)?;
             Ok(PySeries {
                 inner: Series::new(None, dup, Arc::clone(df.index())).map_err(pyerr)?,
@@ -110,15 +112,15 @@ impl PyDataFrame {
         let view = self.read()?;
         py.detach(|| {
             let mut budget = MemoryBudget::host_default();
-            Self::mode_frame_in_budget(view.as_ref(), &mut budget)
+            let df = view.frame_in(&mut budget)?;
+            Self::mode_frame_in_budget(&df, &mut budget)
         })
     }
     /// Counts of unique values (pandas `df.value_counts()`); volas has no
     /// MultiIndex, so only a single-column frame is supported — call it on the
     /// column (`df[col].value_counts()`) otherwise.
     pub(crate) fn value_counts(&self, py: Python<'_>) -> PyResult<PySeries> {
-        let view = self.read()?;
-        let df = view.as_ref();
+        let df = self.data_view(&mut MemoryBudget::host_default())?;
         if df.width() != 1 {
             return Err(crate::errors::type_err(
                 "DataFrame.value_counts needs a single column (volas has no MultiIndex); \
@@ -134,17 +136,18 @@ impl PyDataFrame {
     pub(crate) fn sort_index(&self, py: Python<'_>, ascending: bool) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         py.detach(|| {
-            let df = view.as_ref();
+            let mut budget = MemoryBudget::host_default();
+            let df = view.frame_in(&mut budget)?;
             if let Some((_, step, len)) = df.index().range_parameters() {
                 let rows = if len <= 1 || (step > 0) == ascending {
                     RowSel::range(0, len)
                 } else {
                     RowSel::Stride(RowStride::new(len - 1, len, -1))
                 };
-                return self.derive_rows(&view, &rows);
+                return self.derive_rows_in(&view, &rows, &mut budget);
             }
             let perm = df.index().argsort(ascending).map_err(pyerr)?;
-            self.derive_rows(&view, &RowSel::Positions(perm))
+            self.derive_rows_in(&view, &RowSel::Positions(perm), &mut budget)
         })
     }
 
@@ -229,7 +232,7 @@ impl PyDataFrame {
                 )?);
             }
             let view = pf.read()?;
-            let df = view.as_ref();
+            let df = view.frame_in(&mut MemoryBudget::host_default())?;
             let index = df.index();
             // every label must exist in the index, else KeyError — unless errors='ignore'.
             let mut pending: Option<crate::array_like::DeferredError<'py>> = None;
@@ -339,7 +342,7 @@ impl PyDataFrame {
         // The data columns only, starting a new series: a cached directive column is not
         // data of the coarse frame — requested there, it is computed over the coarse bars.
         let mut budget = MemoryBudget::host_default();
-        let base = view.derive_data_in(Derivation::NewSeries, &mut budget)?.into_frame();
+        let base = budget.transient(|scope| view.derive_data_in(Derivation::NewSeries, scope))?.into_frame();
         let spec = build_agg_spec_for(cumulators, view.physical().frame(), |n| view.physical().is_computed(n))?
             .with_reduction_options(options);
         if let Some(tfs) = &self.tf {
@@ -349,21 +352,24 @@ impl PyDataFrame {
                         "cannot cumulate to the same time frame with different cumulators",
                     ));
                 }
-                return self.derive_new_series_in(base, TfDerivation::Keep, &mut budget);
+                let credit = crate::frame_budget::hold_visible_slice(
+                    &base, view.range(), view.physical().height(), &mut budget,
+                )?;
+                return self.derive_new_series_in(base, TfDerivation::Keep, credit, &mut budget);
             }
         }
         let (frame, tf) = py.detach(|| {
-            let cum = Cumulator::from_frame(&base, target, spec.clone()).map_err(pyerr)?;
+            let cum = Cumulator::from_frame_in_budget(&base, target, spec, &mut budget).map_err(pyerr)?;
+            drop(base);
             let (frame, forming) = cum.into_parts(&mut budget).map_err(pyerr)?;
-            // The result is a fresh frame (no cached directive columns -> cursor 0)
-            // that carries the open period's fine bars so further appends fold in.
-            let tf = match forming {
-                Some(bar) => Box::new(bar),
-                None => Box::new(FormingBar::seeded(target, spec, &frame, &mut budget).map_err(pyerr)?),
-            };
-            Ok::<_, PyErr>((frame, tf))
+            Ok::<_, PyErr>((frame, forming.map(Box::new)))
         })?;
-        self.derive_new_series_in(frame, TfDerivation::Replace(tf), &mut budget)
+        self.derive_new_series_in(
+            frame,
+            tf.map_or(TfDerivation::Drop, TfDerivation::Replace),
+            None,
+            &mut budget,
+        )
     }
 
     /// Rename columns (pandas `rename(columns={old: new})`), returning a new
@@ -439,8 +445,8 @@ impl PyDataFrame {
             targets.push((pos, parse_cast_target(&dt)?));
         }
         let mut budget = MemoryBudget::host_default();
-        let inner = base.cast_columns(&targets, &mut budget).map_err(pyerr)?;
-        self.derive_new_series_in(inner, TfDerivation::Relabel, &mut budget)
+        let inner = budget.transient(|scope| base.cast_columns(&targets, scope)).map_err(pyerr)?;
+        self.derive_new_series_in(inner, TfDerivation::Relabel, None, &mut budget)
     }
 }
 
@@ -497,9 +503,11 @@ impl PyDataFrame {
 
     /// The `n` extreme rows by `column` (ascending for nsmallest).
     fn extreme_rows(&self, df: &Fresh<'_>, n: usize, column: &str, ascending: bool) -> PyResult<PyDataFrame> {
-        let pos = Self::column_position(df, column)?;
-        let order = df.columns()[pos].top_positions(n, ascending).map_err(pyerr)?;
-        self.derive_rows(df, &RowSel::Positions(order))
+        let mut budget = MemoryBudget::host_default();
+        let visible = df.frame_in(&mut budget)?;
+        let pos = Self::column_position(&visible, column)?;
+        let order = visible.columns()[pos].top_positions(n, ascending).map_err(pyerr)?;
+        self.derive_rows_in(df, &RowSel::Positions(order), &mut budget)
     }
 }
 

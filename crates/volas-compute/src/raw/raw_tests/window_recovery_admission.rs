@@ -1,16 +1,16 @@
-use crate::{indicators as prod, raw::indicators as raw, IndicatorCodec, IndicatorKernel};
-use crate::raw::indicators::test_support::{budget as host_budget, col, prop_options, values as col_values};
+use crate::{raw::indicators as raw, IndicatorCodec, IndicatorKernel};
+use crate::raw::indicators::test_support::values as col_values;
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
-use volas_core::{Reduction, VolasError};
-use crate::{Clock, IndicatorOptions};
+use volas_core::VolasError;
+use crate::IndicatorOptions;
 
-fn encode_words(codec: &IndicatorCodec, state: &crate::IndicatorState) -> Vec<f64> {
+pub(super) fn encode_words(codec: &IndicatorCodec, state: &crate::IndicatorState) -> Vec<f64> {
     let mut words = vec![0.0; state.word_len()];
     codec.write_words(state, &mut words).unwrap();
     words
 }
 
-fn workspace(cap: u64) -> AdmittedWorkspace {
+pub(super) fn workspace(cap: u64) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("kernel recovery", 1);
     let slot = plan.push_workspace(0, 0);
     let mut budget = MemoryBudget::with_cap(Some(cap));
@@ -21,119 +21,11 @@ fn workspace(cap: u64) -> AdmittedWorkspace {
     workspace
 }
 
-fn check_bits(actual: &[f64], expected: &[f64]) {
+pub(super) fn check_bits(actual: &[f64], expected: &[f64]) {
     assert_eq!(actual.len(), expected.len());
     for (row, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
         assert!(actual.is_nan() && expected.is_nan() || actual.to_bits() == expected.to_bits(), "row {row}");
     }
-}
-
-#[test]
-fn restoring_a_window_pass_reports_refusal_and_captures_points() {
-    let prices = (0..72).map(|i| 2.0_f64.powi(-1020 + (i % 35) * 60)).collect::<Vec<_>>();
-    let period = 36;
-    let rows = prices.len();
-    let result_bytes = rows as u128 * size_of::<f64>() as u128;
-    let pc = col(&prices);
-    let codec = IndicatorCodec::new(
-        IndicatorKernel::WindowReduction { period, reduction: Reduction::Sum },
-        prop_options(),
-    ).unwrap();
-    let expected = col_values(codec.column(&[&pc], 0, &mut host_budget()).unwrap());
-
-    let tight = workspace(result_bytes as u64 + 512);
-    assert!(matches!(codec.capture_pass(&[&pc], 0, 0..rows, &[period], &tight), Err(VolasError::Memory(_))));
-
-    let ample = workspace(1 << 20);
-    let capture = codec.capture_pass(&[&pc], 0, 0..rows, &[period], &ample).unwrap();
-    check_bits(&col_values(capture.values), &expected);
-    assert!(capture.points.iter().any(|(end, _)| end == period));
-}
-
-#[test]
-fn cmf_step_reports_memory_separately_from_state_decline() {
-    let high = [2.0; 4];
-    let low = [0.0; 4];
-    let close = [0.5, 1.25, 1.5, 0.5];
-    let volume = [f64::MAX; 4];
-    let period = 3;
-    let row = 2;
-    let cols = [col(&high), col(&low), col(&close), col(&volume)];
-    let refs = [&cols[0], &cols[1], &cols[2], &cols[3]];
-    let codec = IndicatorCodec::new(IndicatorKernel::ChaikinMoneyFlow { period }, prop_options()).unwrap();
-    let ample = workspace(1 << 20);
-    let mut state = codec.capture(&refs, 0, 0..row, &ample).unwrap();
-    let short = workspace(512);
-    let bar = [Some(high[row]), Some(low[row]), Some(close[row]), Some(volume[row])];
-    assert!(matches!(codec.advance_row(&mut state, row, &bar, Clock::Observations, &short), Err(VolasError::Memory(_))));
-    assert!(matches!(codec.restore(&[], &short), Err(VolasError::Value(_))));
-
-    let actual = super::unwrap_step(
-        codec.advance_row(&mut state, row, &bar, Clock::Observations, &ample).unwrap(),
-    ).unwrap();
-    let expected = col_values(prod::cmf(&cols[0], &cols[1], &cols[2], &cols[3], period, 0, prop_options(), &mut host_budget()).unwrap());
-    assert_eq!(actual.to_bits(), expected[row].to_bits());
-}
-
-#[test]
-fn ordinary_warmup_can_publish_missing_values_and_terminal_states() {
-    let close = [1.0, 2.0, 1.0, 2.0];
-    let volume = [1.0; 4];
-    let cc = col(&close);
-    let vc = col(&volume);
-    let codec = IndicatorCodec::new(IndicatorKernel::VolumeRatio { period: 3 }, prop_options()).unwrap();
-    let captured = codec.capture_pass(&[&cc, &vc], 0, 0..4, &[], &workspace(1 << 20)).unwrap();
-    let vals = col_values(captured.values);
-    assert!(vals[..3].iter().all(|value| value.is_nan()));
-    assert!(vals[3].is_finite());
-    let expected = col_values(prod::vr(&cc, &vc, 3, 0, prop_options(), &mut host_budget()).unwrap());
-    check_bits(&vals, &expected);
-    assert!(!captured.after.is_empty());
-}
-
-#[test]
-fn cmf_partial_window_admits_the_money_flow_term_before_publishing() {
-    let high = [f64::MAX; 2];
-    let low = [-f64::MAX; 2];
-    let close = [1.0; 2];
-    let volume = [f64::MAX; 2];
-    let period = 2;
-    let cols = [col(&high), col(&low), col(&close), col(&volume)];
-    let refs = [&cols[0], &cols[1], &cols[2], &cols[3]];
-    let codec = IndicatorCodec::new(IndicatorKernel::ChaikinMoneyFlow { period }, prop_options()).unwrap();
-    let ample = workspace(1 << 20);
-    let mut state = codec.capture(&refs, 0, 0..0, &ample).unwrap();
-    let bar0 = [Some(high[0]), Some(low[0]), Some(close[0]), Some(volume[0])];
-    assert!(matches!(codec.advance_row(&mut state, 0, &bar0, Clock::Observations, &workspace(0)), Err(VolasError::Memory(_))));
-    assert!(super::unwrap_step(codec.advance_row(&mut state, 0, &bar0, Clock::Observations, &ample).unwrap()).is_none());
-    let reference = codec.capture(&refs, 0, 0..1, &ample).unwrap();
-    check_bits(&encode_words(&codec, &state), &encode_words(&codec, &reference));
-
-    // Three structural columns fit, and no full window reaches the ratio ring.
-    let cap = 3 * high.len() as u64 * size_of::<f64>() as u64;
-    let output = prod::cmf(&cols[0], &cols[1], &cols[2], &cols[3], period + 1, 0, prop_options(), &mut MemoryBudget::with_cap(Some(cap)));
-    assert!(matches!(output, Err(VolasError::Memory(_))));
-}
-
-#[test]
-fn vr_step_admits_its_sma_recovery_before_publishing() {
-    let close = [0.0, 1.0, 0.0, 0.0, 1.0];
-    let volume = [0.0, f64::MAX, f64::MAX / 4.0, f64::MAX / 4.0, f64::MAX];
-    let period = 4;
-    let row = 4;
-    let cc = col(&close);
-    let vc = col(&volume);
-    let codec = IndicatorCodec::new(IndicatorKernel::VolumeRatio { period }, prop_options()).unwrap();
-    let ample = workspace(1 << 20);
-    let mut state = codec.capture(&[&cc, &vc], 0, 0..row, &ample).unwrap();
-    let bar = [Some(close[row]), Some(volume[row])];
-    assert!(matches!(codec.advance_row(&mut state, row, &bar, Clock::Observations, &workspace(0)), Err(VolasError::Memory(_))));
-    let actual = super::unwrap_step(
-        codec.advance_row(&mut state, row, &bar, Clock::Observations, &ample).unwrap(),
-    ).unwrap();
-    let expected = col_values(prod::vr(&cc, &vc, period, 0, prop_options(), &mut host_budget()).unwrap());
-    assert!(expected[row].is_finite());
-    assert_eq!(actual.to_bits(), expected[row].to_bits());
 }
 
 #[test]
@@ -168,7 +60,7 @@ fn promoted_sum_and_variance_boxes_stay_charged_until_drop() {
     let row = |i| values[i];
     let box_bytes = size_of::<WideExpansion<'_>>() as u128;
     let budget = SpillBudget::new(box_bytes - 1);
-    let mut sum = SlidingSumState::with_budget(Some(&budget));
+    let mut sum = SlidingSumState::with_budget(&budget);
     assert_eq!(sum.try_step(1, 2, 2, &row), Err(SpillExhausted));
     assert_eq!(budget.live_bytes(), 0);
     budget.set_limit(box_bytes).unwrap();
@@ -177,7 +69,7 @@ fn promoted_sum_and_variance_boxes_stay_charged_until_drop() {
     drop(sum);
     assert_eq!(budget.live_bytes(), 0);
 
-    let mut variance = UnanchoredVariance::with_budget(Some(&budget));
+    let mut variance = UnanchoredVariance::with_budget(&budget);
     budget.set_limit(2 * box_bytes - 1).unwrap();
     assert_eq!(variance.try_advance(1, 2, 2, &row), Err(SpillExhausted));
     assert_eq!(budget.live_bytes(), 0);
@@ -189,7 +81,7 @@ fn promoted_sum_and_variance_boxes_stay_charged_until_drop() {
     assert_eq!(budget.live_bytes(), 0);
 }
 
-fn minimal_admitted_cap(
+pub(super) fn minimal_admitted_cap(
     mut run: impl FnMut(&mut MemoryBudget) -> volas_core::Result<volas_core::Column>,
 ) -> u64 {
     let (mut low, mut high) = (0u64, 64 * 1024);
@@ -635,287 +527,6 @@ fn pass_output_respects_workspace_cap() {
         raw::wma_pass(&data, 4, &tight()),
         Err(VolasError::Memory(_))
     ));
-}
-
-#[test]
-fn squeeze_selected_residuals_respect_workspace_cap() {
-    let len = 32usize;
-    let period = 4usize;
-    let high: Vec<f64> = (0..len).map(|i| 105.0 + i as f64).collect();
-    let low: Vec<f64> = (0..len).map(|i| 95.0 + i as f64).collect();
-    let close: Vec<f64> = (0..len).map(|i| 100.0 + i as f64).collect();
-    let positions: Vec<usize> = (0..len).map(|i| i * 2).collect();
-    let scatter = |source: &[f64]| {
-        let mut values = vec![0.0; 2 * len];
-        for (&row, &value) in positions.iter().zip(source) {
-            values[row] = value;
-        }
-        let validity = volas_core::Validity::from_valid_iter(2 * len, (0..2 * len).map(|row| row % 2 == 0)).unwrap();
-        volas_core::Column::f64_with(values, validity).unwrap()
-    };
-    let selected = [scatter(&high), scatter(&low), scatter(&close)];
-    let gathered = selected.each_ref().map(|column| {
-        positions.iter().map(|&row| {
-            assert!(column.is_valid(row));
-            column.get_f64(row)
-        }).collect::<Vec<_>>()
-    });
-    let bars = gathered.each_ref().map(Vec::as_slice);
-    let cap = (3 * len * size_of::<f64>() + 16) as u64;
-    let budget = MemoryBudget::with_cap(Some(cap));
-    let tight = budget.workspace("selected Squeeze residuals");
-    // Both extrema fit under the same headroom before residual admission begins.
-    let high_max = crate::raw::kernels::rolling_max_in(bars[0], period, &tight).unwrap();
-    let low_min = crate::raw::kernels::rolling_min_in(bars[1], period,
-        &tight.with_resident(high_max.capacity() as u128 * 8)).unwrap();
-    let resident = (high_max.capacity() + low_min.capacity()) as u128 * 8;
-    tight.check(len, resident + len as u128 * 8).unwrap();
-    drop((high_max, low_min));
-    let error = raw::ttm_squeeze_momentum_with_workspace(bars, period, &tight).unwrap_err();
-    assert!(matches!(error, VolasError::Memory(message) if message == format!("cannot reserve {period} selected Squeeze residuals: exceeds the memory budget of {cap} bytes")));
-    assert_eq!(budget.committed(), 0);
-
-    let expected = raw::ttm_squeeze_momentum_with_workspace(bars, period, &workspace(1 << 20)).unwrap();
-    assert!(expected[2 * (period - 1)..].iter().all(|value| value.is_finite()));
-    let output = crate::indicators::ttm_squeeze_momentum(
-        &selected[0], &selected[1], &selected[2], period, 0,
-        crate::IndicatorOptions::default(), &mut MemoryBudget::with_cap(Some(1 << 20)),
-    ).unwrap();
-    for (observation, (&row, &value)) in positions.iter().zip(&expected).enumerate() {
-        assert!(!output.is_valid(row + 1));
-        if observation >= 2 * (period - 1) {
-            assert!(output.is_valid(row));
-            assert_eq!(output.get_f64(row).to_bits(), value.to_bits());
-        }
-    }
-}
-
-#[test]
-fn van_herk_respects_workspace_cap() {
-    let data: Vec<f64> = (0..64).map(|i| 10.0 + i as f64).collect();
-    let period = 16usize;
-    let out_only = (data.len() * size_of::<f64>()) as u64;
-    let tight = workspace(out_only + 8);
-    assert!(matches!(
-        crate::raw::kernels::rolling_max_in(&data, period, &tight),
-        Err(VolasError::Memory(_))
-    ));
-    assert!(matches!(
-        crate::raw::kernels::rolling_min_in(&data, period, &tight),
-        Err(VolasError::Memory(_))
-    ));
-    let sufficient = workspace(out_only + (period * size_of::<f64>()) as u64 + 64);
-    assert!(crate::raw::kernels::rolling_max_in(&data, period, &sufficient).is_ok());
-    assert!(crate::raw::kernels::rolling_min_in(&data, period, &sufficient).is_ok());
-}
-
-#[test]
-fn squeeze_wide_recovery_respects_spill_budget() {
-    use volas_numeric::wide::WideExpansion;
-    use volas_numeric::window::SlidingWideSum;
-
-    let len = 48usize;
-    let period = 20usize;
-    // 20 distinct exponent buckets 60 bits apart (> INLINE_WORDS=16), with top bucket
-    // near 2^1020 so 4*n*close overflows f64 and triggers squeeze_momentum_wide.
-    let close: Vec<f64> = (0..len)
-        .map(|i| 2.0_f64.powi(1020 - 60 * ((i % period) as i32)))
-        .collect();
-    let high: Vec<f64> = close.to_vec();
-    let low: Vec<f64> = close.iter().map(|&c| c * 0.5).collect();
-
-    // Compute exact floor before WideExpansion heap spills:
-    // hh + ll + delta + linreg out (4 * len * 8) + deque slots + close_sum compact ring + 64 bytes slack.
-    let base_live = (4 * len * size_of::<f64>()) as u64;
-    let deque_bytes = (period * size_of::<Option<WideExpansion<'static>>>()) as u64;
-    let ring_bytes = SlidingWideSum::compact_storage(period).unwrap() as u64;
-    let tight = workspace(base_live + deque_bytes + ring_bytes + 64);
-    assert!(
-        matches!(
-            raw::ttm_squeeze_momentum_with_workspace([&high, &low, &close], period, &tight),
-            Err(VolasError::Memory(_))
-        ),
-        "squeeze_momentum_wide must enforce SpillBudget on residual/total/ages heap spills"
-    );
-
-    let generous = workspace(1 << 20);
-    let out =
-        raw::ttm_squeeze_momentum_with_workspace([&high, &low, &close], period, &generous)
-            .expect("generous workspace must succeed");
-    assert_eq!(out.len(), len);
-    assert!(out[len - 1].is_finite());
-}
-
-#[test]
-fn beta_recovery_respects_spill_budget() {
-    let len = 48usize;
-    let period = 20usize;
-    let x: Vec<f64> = (0..len)
-        .map(|i| if i % 2 == 0 { 1.0 } else { 1e308 })
-        .collect();
-    let y: Vec<f64> = (0..len).map(|i| 1.0 + i as f64 * 0.25).collect();
-
-    let out_bytes = (len * size_of::<f64>()) as u64;
-    let tight = workspace(out_bytes + 1024);
-    assert!(
-        matches!(
-            raw::beta_pass(&x, &y, period, 0, &tight),
-            Err(VolasError::Memory(_))
-        ),
-        "beta_pass recovery must enforce SpillBudget on SlidingBetaState"
-    );
-
-    let generous = workspace(1 << 20);
-    let out = raw::beta_pass(&x, &y, period, 0, &generous)
-        .expect("generous workspace must succeed");
-    assert_eq!(out.len(), len);
-    assert!(out[len - 1].is_finite());
-}
-
-#[test]
-fn linreg_nonfinite_recovery_respects_spill_budget() {
-    let len = 48usize;
-    let period = 20usize;
-    let data: Vec<f64> = (0..len)
-        .map(|i| 2.0_f64.powi(1020 - 60 * ((i % period) as i32)))
-        .collect();
-
-    let out_bytes = (len * size_of::<f64>()) as u64;
-    let tight = workspace(out_bytes + 64);
-    assert!(
-        matches!(
-            raw::linreg_pass_with(&data, period, raw::LinregLine::Value, false, &tight),
-            Err(VolasError::Memory(_))
-        ),
-        "linreg_nonfinite must enforce SpillBudget on SlidingLinearState"
-    );
-
-    let generous = workspace(1 << 20);
-    let out = raw::linreg_pass_with(&data, period, raw::LinregLine::Value, false, &generous)
-        .expect("generous workspace must succeed");
-    assert_eq!(out.len(), len);
-    assert!(out[len - 1].is_finite());
-}
-
-#[test]
-fn recursive_ppo_identity_stage_admits_value_pass_against_workspace() {
-    let ppo = raw::RecursivePpo::new(1, 2, 1).unwrap();
-    let ([fast, _slow], _) = ppo.stages();
-    let prices: Vec<f64> = (1..=16).map(|i| i as f64 * 1.25).collect();
-    let line_bytes = (prices.len() * size_of::<f64>()) as u64;
-
-    assert!(
-        matches!(
-            fast.pass(&prices, &workspace(line_bytes - 1)),
-            Err(VolasError::Memory(_))
-        ),
-        "identity stage in value-only pass must admit its copy against workspace"
-    );
-    let admitted = fast.pass(&prices, &workspace(line_bytes))
-        .expect("exact workspace must admit identity stage")
-        .unwrap();
-    check_bits(&admitted, &prices);
-
-    let expected = ppo.pass(&prices, 0, true, &workspace(1 << 20)).unwrap();
-    let got = ppo.pass(&prices, 0, true, &workspace(2 * line_bytes))
-        .expect("two-line workspace must admit RecursivePpo(1, 2, 1)");
-    check_bits(&got, &expected);
-}
-
-#[test]
-fn recursive_value_pass_admits_nan_rows_gather_and_scatter() {
-    // Leading NaN prefix with a kernel that does not skip leading NaNs (KAMA):
-    // compute_in allocates only the suffix (4 * 8 = 32 B), while scatter grows to full length (6 * 8 = 48 B).
-    let leading = [f64::NAN, f64::NAN, 10.0, 12.0, 11.0, 14.0];
-    let kama = raw::MaStage::new(2, 6).unwrap();
-    let suffix_bytes = (4 * size_of::<f64>()) as u64;
-    let full_bytes = (leading.len() * size_of::<f64>()) as u64;
-    assert!(
-        matches!(
-            kama.pass(&leading, &workspace(suffix_bytes)),
-            Err(VolasError::Memory(_))
-        ),
-        "value-only pass must admit try_scatter growth against workspace"
-    );
-    let expected_leading = kama.pass(&leading, &workspace(1 << 20)).unwrap().unwrap();
-    let got_leading = kama.pass(&leading, &workspace(full_bytes))
-        .expect("full-length workspace must admit leading-NaN scatter")
-        .unwrap();
-    check_bits(&got_leading, &expected_leading);
-
-    // Interior NaN forces NaNRows::Kept (try_of + try_gather + try_scatter).
-    let sparse = [10.0, f64::NAN, 12.0, 13.0, f64::NAN, 15.0, 16.0, 17.0];
-    let ema = raw::MaStage::new(2, 1).unwrap();
-    assert!(
-        matches!(
-            ema.pass(&sparse, &workspace(0)),
-            Err(VolasError::Memory(_))
-        ),
-        "value-only pass must admit NaNRows::try_of against workspace"
-    );
-    let expected_sparse = ema.pass(&sparse, &workspace(1 << 20)).unwrap().unwrap();
-    let got_sparse = ema.pass(&sparse, &workspace(4096))
-        .expect("generous workspace must admit sparse value-only pass")
-        .unwrap();
-    check_bits(&got_sparse, &expected_sparse);
-}
-
-#[test]
-fn ichimoku_senkou_admits_suffix_buffer_against_budget() {
-    use volas_core::{Column, MemoryBudget};
-    let n = 64;
-    let high_v: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.3).sin() * 5.0 + 2.0).collect();
-    let low_v: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.3).sin() * 5.0 - 2.0).collect();
-    let close_v: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.3).sin() * 5.0).collect();
-    let (high, low, close) = (
-        Column::f64(high_v.clone()),
-        Column::f64(low_v.clone()),
-        Column::f64(close_v.clone()),
-    );
-    let opts = IndicatorOptions::default();
-
-    // Measure exact budget consumed by SenkouB with small senkou_b (suffix = 32 B)
-    // vs large senkou_b = w (suffix = w * 16 = 512 B) while keeping lookback < n.
-    let w = 32;
-    let mut probe = MemoryBudget::with_cap(Some(1 << 20));
-    let _ = crate::indicators::ichimoku(&high, &low, &close, 8, 16, w, crate::indicators::IchimokuLine::SenkouB, 0, opts, &mut probe).unwrap();
-    let base_output = probe.limit() - probe.remaining();
-
-    // Budget that covers output + 1 * n * 8 + overhead (single-allocation `dense_output`),
-    // but NOT the w * 16 = 512 B van Herk suffix buffer.
-    let line = (n * size_of::<f64>()) as u64;
-    let tight_b = base_output as u64 + line + 256;
-    let mut budget_b = MemoryBudget::with_cap(Some(tight_b));
-    assert!(
-        matches!(
-            crate::indicators::ichimoku(&high, &low, &close, 8, 16, w, crate::indicators::IchimokuLine::SenkouB, 0, opts, &mut budget_b),
-            Err(VolasError::Memory(_))
-        ),
-        "ichimoku SenkouB must admit van Herk suffix buffer against budget"
-    );
-
-    // Same for SenkouA with kijun = w (3 scratch lines + output + w * 16 suffix).
-    let tight_a = base_output as u64 + 3 * line + 256;
-    let mut budget_a = MemoryBudget::with_cap(Some(tight_a));
-    assert!(
-        matches!(
-            crate::indicators::ichimoku(&high, &low, &close, 8, w, w, crate::indicators::IchimokuLine::SenkouA, 0, opts, &mut budget_a),
-            Err(VolasError::Memory(_))
-        ),
-        "ichimoku SenkouA must admit van Herk suffix buffer against budget"
-    );
-
-    // Generous budget must succeed and match raw::ichimoku_with_workspace bit-for-bit.
-    for (line_kind, tenkan, kijun, sb) in [
-        (crate::indicators::IchimokuLine::SenkouA, 8, 16, 32),
-        (crate::indicators::IchimokuLine::SenkouB, 8, 16, 32),
-    ] {
-        let mut generous = MemoryBudget::with_cap(Some(1 << 20));
-        let col = crate::indicators::ichimoku(&high, &low, &close, tenkan, kijun, sb, line_kind, 0, opts, &mut generous).unwrap();
-        let got: Vec<f64> = (0..n).map(|i| if col.is_valid(i) { col.get_f64(i) } else { f64::NAN }).collect();
-        let expected = raw::ichimoku_with_workspace(&high_v, &low_v, &close_v, tenkan, kijun, sb, line_kind, false, &workspace(1 << 20)).unwrap();
-        check_bits(&got, &expected);
-    }
 }
 
 #[test]

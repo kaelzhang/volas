@@ -192,12 +192,6 @@ pub(crate) fn resolve_time_frame(obj: &Bound<'_, PyAny>) -> PyResult<TimeFrame> 
     ))
 }
 
-/// Build an aggregation spec from the OHLCV defaults plus optional overrides
-/// (`{'volume': 'sum', 'open': 'first', ...}`).
-/// Build the aggregation spec, validating that every cumulator key
-/// names an existing column when the target frame's names are known — a
-/// misspelled key would otherwise be SILENTLY ignored, leaving the user
-/// convinced they overrode an aggregation they did not.
 /// Record a column key in `seen`, rejecting two distinct dict keys that alias
 /// the same column position.
 pub(crate) fn record_unique_column_key(
@@ -216,6 +210,10 @@ pub(crate) fn record_unique_column_key(
     Ok(())
 }
 
+/// Build the OHLCV specification from the caller's explicit overrides. Python
+/// resolves override spellings to existing data columns, rejects aliases of
+/// the same column and rejects cached directive columns. Time supplies the
+/// implicit OHLCV defaults and checks the explicit overrides on each batch.
 pub(crate) fn build_agg_spec_for(
     cumulators: Option<&Bound<'_, PyDict>>,
     frame: &volas_core::DataFrame,

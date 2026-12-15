@@ -17,7 +17,7 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use volas_core::{
     AdmittedPlan, Buffer, BufferKind, Column, ColumnIdentity, ColumnView, DType, Lifetime,
     MaterializationPlan, MemoryBudget, PlanSlot, Result, ShareKey, SharingMode, StrBuffer, Tz,
-    Validity, VolasError,
+    Validity,
 };
 
 use crate::{arrow_buffer_of, arrow_error};
@@ -99,9 +99,7 @@ impl ArrowExportPlan {
             if unique.contains_key(&identity) {
                 continue;
             }
-            unique
-                .try_reserve(1)
-                .map_err(|err| VolasError::Memory(err.to_string()))?;
+            volas_core::reserve_row_storage(1, "Arrow export identities", |n| unique.try_reserve(n))?;
             let layout = ColumnExportPlan::new(col);
             let slot = buffers.push(
                 layout.kind(),
@@ -159,9 +157,9 @@ impl ArrowExportPlan {
                 arrays[entry.first].clone()
             };
             let mut field_name = String::new();
-            field_name
-                .try_reserve_exact(name.len())
-                .map_err(|err| VolasError::Memory(err.to_string()))?;
+            volas_core::reserve_row_storage(name.len(), "Arrow field name bytes", |n| {
+                field_name.try_reserve_exact(n)
+            })?;
             field_name.push_str(name);
             fields.push(Field::new(field_name, array.data_type().clone(), true));
             arrays.push(array);
@@ -184,13 +182,9 @@ pub(crate) fn export_stream(
     names: &[String],
     cols: &[Column],
     height: usize,
+    budget: &mut MemoryBudget,
 ) -> Result<FFI_ArrowArrayStream> {
-    ArrowExportPlan::new(names, cols, height)?.build(
-        names,
-        cols,
-        height,
-        &mut MemoryBudget::host_default(),
-    )
+    ArrowExportPlan::new(names, cols, height)?.build(names, cols, height, budget)
 }
 
 /// The bitmap allocations required by a single Arrow column export.
@@ -367,7 +361,7 @@ mod tests {
         let distinct_plan = ArrowExportPlan::new(&names, &distinct, 2).unwrap();
         let mut budget = MemoryBudget::with_cap(Some(limit));
         let result = distinct_plan.build(&names, &distinct, 2, &mut budget);
-        assert!(matches!(result, Err(VolasError::Memory(_))));
+        assert!(matches!(result, Err(volas_core::VolasError::Memory(_))));
         assert_eq!(budget.committed(), 0);
     }
 

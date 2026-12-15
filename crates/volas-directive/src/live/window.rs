@@ -169,6 +169,10 @@ impl WindowState {
         self.bound
     }
 
+    pub(super) fn compaction_keep(&self, height: usize) -> Option<usize> {
+        (height >= self.bound).then_some(self.capacity)
+    }
+
     /// The window and its margin, `window + lookback` rows.
     #[inline]
     pub fn window_and_margin(&self) -> usize {
@@ -700,7 +704,7 @@ impl LiveFrame {
                 return Ok(Some(led));
             }
         }
-        Err(crate::exec_resume::window_context::bounded_history_error(node))
+        Err(crate::exec_resume::window_context::missing_observation_history(&crate::stringify(node)))
     }
 
     /// Start a finite evaluation at the most recent complete physical warm-up.
@@ -751,6 +755,9 @@ impl LiveFrame {
                 values.len()
             )));
         }
+        let mut input = budget.scope();
+        self.admit_column_input(&values, &mut input)?;
+        let budget = &mut *input;
         let dtype = values.dtype();
         let hidden_msg = || {
             format!(
@@ -777,8 +784,7 @@ impl LiveFrame {
             }
             Err(_) => {
                 let total_rows = start.saturating_add(values.len());
-                let total_bytes = volas_core::na_storage_bytes(dtype, start)
-                    .saturating_add(values.storage_bytes());
+                let total_bytes = volas_core::na_storage_bytes(dtype, start);
                 budget.check_transient(total_rows, total_bytes, "window column values")?;
                 (Column::na_of(dtype, start)?, 0)
             }

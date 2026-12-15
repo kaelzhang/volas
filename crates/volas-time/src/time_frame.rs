@@ -1,6 +1,6 @@
 //! Time frames and their period grid.
 
-use volas_core::{DataFrame, IndexKind, Result, Tz, VolasError};
+use volas_core::{DataFrame, Index, IndexKind, Result, Tz, VolasError};
 
 /// An OHLCV sampling period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,18 +281,26 @@ impl PeriodCursor<'_> {
     }
 }
 
+pub(crate) fn require_datetime<'a>(
+    index: &'a Index,
+    strict: bool,
+    diagnostic: &'static str,
+) -> Result<(&'a [i64], &'a Tz)> {
+    if let IndexKind::Datetime(labels, tz) = index.kind() {
+        if !strict || index.is_strict_datetime() {
+            return Ok((labels.as_slice(), tz));
+        }
+    }
+    Err(VolasError::Value(diagnostic.into()))
+}
+
 pub(crate) fn period_key(period: &DataFrame, tf: TimeFrame, tz: &Tz) -> Result<i64> {
-    let ts: &[i64] = match period.index().kind() {
-        IndexKind::Datetime(v, _) if !v.is_empty() => v,
-        IndexKind::Datetime(..) => {
-            return Err(VolasError::Value("cumulation period has no bars".into()))
-        }
-        _ => {
-            return Err(VolasError::Value(
-                "cumulation period must have a DatetimeIndex".into(),
-            ))
-        }
-    };
+    let (ts, _) = require_datetime(
+        period.index(), false, "cumulation period must have a DatetimeIndex",
+    )?;
+    if ts.is_empty() {
+        return Err(VolasError::Value("cumulation period has no bars".into()));
+    }
     let mut cursor = tf.period_cursor(tz);
     let start_ns = cursor.period_start(ts[0])?;
     for &ns in &ts[1..] {

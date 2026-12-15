@@ -18,7 +18,7 @@ impl PyDataFrame {
     /// (`display.max_rows` / `min_rows`) with a `[N rows x M columns]` footer.
     /// `str` and `repr` are identical.
     pub(crate) fn __repr__(&self) -> PyResult<String> {
-        let view = self.read()?;
+        let view = self.data_view(&mut volas_core::MemoryBudget::host_default())?;
         let df = view.as_ref();
         let truncate = crate::format::repr_row_truncation(df.height());
         let opts = DisplayOpts {
@@ -58,7 +58,7 @@ impl PyDataFrame {
         let columns = crate::sequence::optional_argument_strings(columns, "columns", "column labels")?;
         let max_rows = max_rows.map(|n| n.into_non_negative("max_rows")).transpose()?;
         let min_rows = min_rows.map(|n| n.into_non_negative("min_rows")).transpose()?;
-        let view = self.read()?;
+        let view = self.data_view(&mut volas_core::MemoryBudget::host_default())?;
         let df = view.as_ref();
         let ff = parse_ff(float_format)?;
         let col_pos: Vec<usize> = match &columns {
@@ -88,6 +88,6 @@ impl PyDataFrame {
     /// DataFrame — a Series falls back to its text repr — so volas matches and
     /// exposes it on DataFrame alone.
     pub(crate) fn _repr_html_(&self) -> PyResult<String> {
-        render_frame_html(&*self.read()?)
+        render_frame_html(self.data_view(&mut volas_core::MemoryBudget::host_default())?.as_ref())
     }
 }

@@ -49,13 +49,13 @@ fn check_cast_refuses_what_cast_refuses_by_dtype() {
 fn check_epoch_cast_refuses_what_an_epoch_cast_refuses() {
     for from in DType::ALL {
         let rule = from.check_epoch_cast().err().map(|e| e.to_string());
-        assert_eq!(rule, dtype_error(sample(from).epoch_to_datetime("s")), "{from}");
+        assert_eq!(rule, dtype_error(sample(from).epoch_to_datetime(crate::datetime::EpochUnit::Seconds)), "{from}");
     }
     // ingestion reads 32-bit numbers too, and names the wider set when it refuses
-    assert!(sample(DType::I32).astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve }).is_ok());
-    assert!(sample(DType::F32).astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve }).is_ok());
+    assert!(sample(DType::I32).astype(crate::CastTarget::Ingest { unit: crate::datetime::EpochUnit::Seconds, format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve }).is_ok());
+    assert!(sample(DType::F32).astype(crate::CastTarget::Ingest { unit: crate::datetime::EpochUnit::Seconds, format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve }).is_ok());
     assert_eq!(
-        dtype_error(sample(DType::Bool).astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })),
+        dtype_error(sample(DType::Bool).astype(crate::CastTarget::Ingest { unit: crate::datetime::EpochUnit::Seconds, format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })),
         Some(VolasError::DType(
             "cannot read a bool column as an epoch timestamp (need int32 / int64 / float32 / float64)".into()
         ).to_string())

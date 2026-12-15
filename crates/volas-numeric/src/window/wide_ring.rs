@@ -15,8 +15,6 @@ use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{charge, shifted::NonFinite};
-#[cfg(any(test, volas_test_work))]
-use sparse::node_limit;
 use sparse::{SparseSum, EXPONENT_MARGIN};
 
 const COMPACT_TERMS: usize = 64;
@@ -101,20 +99,9 @@ pub struct SlidingWideSum {
     cursor: Cursor,
     sum: WideSum,
     sparse: SparseSum,
-    growth_limit: Option<usize>,
 }
 
 impl SlidingWideSum {
-    /// Create a window for unbudgeted test consumers. The compact domain
-    /// needs no sparse allocation. First use of a wider value may grow the slab.
-    #[cfg(any(test, volas_test_work))]
-    pub fn new(window: usize) -> Self {
-        let compact = Self::compact_storage(window).expect("wide window capacity");
-        let mut ring = Self::try_new(window, compact).expect("wide window storage");
-        ring.growth_limit = node_limit(window);
-        ring
-    }
-
     /// Maximum additional heap storage, including a sparse update's temporary
     /// nodes. Undo records have fixed inline size and are priced separately.
     pub fn max_storage(window: usize) -> Option<usize> {
@@ -162,13 +149,12 @@ impl SlidingWideSum {
             sum,
             sparse,
             cursor: Cursor::default(),
-            growth_limit: None,
         })
     }
 
     /// Heap bytes retained by the FIFO, expansion and sparse slab.
     pub fn storage_bytes(&self) -> usize {
-        self.values.capacity() * size_of::<Wide>() + COMPACT_BYTES + self.sparse.capacity_bytes()
+        self.values.capacity() * size_of::<Wide>() + self.sum.spill_bytes() as usize + self.sparse.capacity_bytes()
     }
 
     /// Add one value under the storage limit, leaving the active state unchanged on error.
@@ -209,13 +195,13 @@ impl SlidingWideSum {
     #[cold]
     fn promote(&mut self) -> Result<(), WideWindowError> {
         for &term in self.sum.words_slice() {
-            if let Err(error) = prepare_sparse(&mut self.sparse, self.growth_limit) {
+            if let Err(error) = self.sparse.prepare().map_err(WideWindowError::from) {
                 self.sparse.discard_promotion();
                 return Err(error);
             }
             self.sparse.add(term);
         }
-        if let Err(error) = prepare_sparse(&mut self.sparse, self.growth_limit) {
+        if let Err(error) = self.sparse.prepare().map_err(WideWindowError::from) {
             self.sparse.discard_promotion();
             return Err(error);
         }
@@ -228,7 +214,7 @@ impl SlidingWideSum {
             return Err(WideWindowError::Invalid);
         }
         if self.sparse.is_active() {
-            prepare_sparse(&mut self.sparse, self.growth_limit)
+            self.sparse.prepare().map_err(WideWindowError::from)
         } else if !fits_compact(value) {
             self.promote()
         } else {
@@ -350,12 +336,4 @@ impl SlidingWideSum {
         self.sum.restore_words(&[]);
         self.sparse.clear();
     }
-}
-
-fn prepare_sparse(
-    sparse: &mut SparseSum,
-    growth_limit: Option<usize>,
-) -> Result<(), WideWindowError> {
-    sparse.prepare(growth_limit)?;
-    Ok(())
 }

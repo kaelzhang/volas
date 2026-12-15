@@ -13,7 +13,7 @@ fn bits(words: &[f64]) -> Vec<u64> {
 
 #[test]
 fn exact_frames_preserve_fifo_position_and_ieee_bits() {
-    let mut ring = SlidingWideSum::new(3);
+    let mut ring = SlidingWideSum::try_new(3, SlidingWideSum::compact_storage(3).unwrap()).unwrap();
     let empty = snapshot(&ring);
     assert!(SlidingWideSum::decode(3, &empty, usize::MAX).unwrap().is_empty());
 
@@ -41,7 +41,7 @@ fn exact_frames_preserve_fifo_position_and_ieee_bits() {
 
 #[test]
 fn malformed_compact_frames_are_refused_before_advance() {
-    let mut ring = SlidingWideSum::new(1);
+    let mut ring = SlidingWideSum::try_new(1, SlidingWideSum::compact_storage(1).unwrap()).unwrap();
     ring.try_push(Wide::of(2.0)).unwrap();
     let frame = snapshot(&ring);
     for (index, forged) in [
@@ -82,7 +82,7 @@ fn reservation_failure_leaves_the_live_frame_identical() {
 
 #[test]
 fn sparse_borrow_cancellation_preserves_exact_magnitude() {
-    let mut ring = SlidingWideSum::new(3);
+    let mut ring = SlidingWideSum::try_new(3, SlidingWideSum::max_storage(3).unwrap()).unwrap();
     let big = Wide::new(1.0, i64::MAX - 4096);
     let tiny = Wide::new(1.5, i64::MIN + 4097);
     ring.try_push(tiny).unwrap();
@@ -99,7 +99,7 @@ fn sparse_borrow_cancellation_preserves_exact_magnitude() {
 
 #[test]
 fn sparse_rounding_resolves_an_even_midpoint_and_a_bit_below_it() {
-    let mut ring = SlidingWideSum::new(3);
+    let mut ring = SlidingWideSum::try_new(3, SlidingWideSum::max_storage(3).unwrap()).unwrap();
     let initial = Wide::new(1.0, 2000);
     let half_ulp = Wide::new(1.0, 1947);
     ring.try_push(initial).unwrap();
@@ -119,7 +119,7 @@ fn sparse_rounding_resolves_an_even_midpoint_and_a_bit_below_it() {
 
 #[test]
 fn compact_mean_keeps_a_low_bit_beyond_its_two_readout_words() {
-    let mut ring = SlidingWideSum::new(3);
+    let mut ring = SlidingWideSum::try_new(3, SlidingWideSum::compact_storage(3).unwrap()).unwrap();
     ring.try_push(Wide::of(3.0)).unwrap();
     ring.try_push(Wide::of(3.0 * 2.0_f64.powi(-53))).unwrap();
     ring.try_push(Wide::of(2.0_f64.powi(-160))).unwrap();
@@ -129,7 +129,7 @@ fn compact_mean_keeps_a_low_bit_beyond_its_two_readout_words() {
 
 #[test]
 fn reset_clears_state_and_reuses_storage() {
-    let mut ring = SlidingWideSum::new(2);
+    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::max_storage(2).unwrap()).unwrap();
     let large = Wide::new(1.0, 4000);
     ring.try_push(large).unwrap();
     ring.try_push(-large).unwrap();
@@ -143,8 +143,8 @@ fn reset_clears_state_and_reuses_storage() {
 
 #[test]
 fn compact_and_sparse_means_agree_after_the_wide_term_leaves() {
-    let mut compact = SlidingWideSum::new(3);
-    let mut sparse = SlidingWideSum::new(3);
+    let mut compact = SlidingWideSum::try_new(3, SlidingWideSum::compact_storage(3).unwrap()).unwrap();
+    let mut sparse = SlidingWideSum::try_new(3, SlidingWideSum::max_storage(3).unwrap()).unwrap();
     sparse.try_push(Wide::new(1.0, 4000)).unwrap();
     for term in [3.0, 3.0 * 2.0_f64.powi(-53), 2.0_f64.powi(-160)] {
         compact.try_push(Wide::of(term)).unwrap();
@@ -164,7 +164,7 @@ fn compact_and_sparse_means_agree_after_the_wide_term_leaves() {
 fn restored_advance_touches_one_fifo_slot_per_update_at_every_window_width() {
     use crate::exact::work::measure_work;
     for window in [1, 16, 125, 500, 2000, 8000] {
-        let mut ring = SlidingWideSum::new(window);
+        let mut ring = SlidingWideSum::try_new(window, SlidingWideSum::compact_storage(window).unwrap()).unwrap();
         for _ in 0..window {
             ring.try_push(Wide::of(1.0)).unwrap();
         }
@@ -189,13 +189,14 @@ fn sparse_restoration_keeps_node_records_and_advance_work_bounded() {
     let high = Wide::new(1.0, 1_i64 << 61);
     let low = Wide::new(1.0, -(1_i64 << 61));
     for window in [2, 16, 125, 500, 2000, 8000] {
-        let mut ring = SlidingWideSum::new(window);
+        let mut ring = SlidingWideSum::try_new(window, SlidingWideSum::max_storage(window).unwrap()).unwrap();
         for i in 0..window {
             ring.try_push(if i % 2 == 0 { high } else { -low }).unwrap();
         }
         let saved = snapshot(&ring);
         assert!(saved.len() <= SlidingWideSum::max_words(window, false).unwrap());
         assert!(saved[7] as usize <= record_limit(window).unwrap());
+        drop(ring);
         let mut restored = SlidingWideSum::decode(window, &saved, usize::MAX).unwrap();
         let (_, work) = measure_work(128 * 4096, || {
             for i in 0..128 {
@@ -211,7 +212,7 @@ fn sparse_restoration_keeps_node_records_and_advance_work_bounded() {
 
 #[test]
 fn compact_frame_keeps_disjoint_binary_terms_at_both_exponent_limits() {
-    let mut ring = SlidingWideSum::new(50);
+    let mut ring = SlidingWideSum::try_new(50, SlidingWideSum::compact_storage(50).unwrap()).unwrap();
     // Each term has one bit and is 53 places from the next. The last
     // term has its top bit at 1197, still in the compact input domain.
     for power in (-1400..=1200).step_by(53) {
@@ -227,7 +228,7 @@ fn compact_frame_keeps_disjoint_binary_terms_at_both_exponent_limits() {
 
 #[test]
 fn compact_admission_rejects_an_out_of_domain_term_and_overlapping_partials() {
-    let mut ring = SlidingWideSum::new(2);
+    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::compact_storage(2).unwrap()).unwrap();
     ring.try_push(Wide::of(1.0)).unwrap();
     ring.try_push(Wide::of(2.0_f64.powi(-53))).unwrap();
     let frame = snapshot(&ring);
@@ -246,7 +247,7 @@ fn a_full_compact_expansion_compacts_before_adding_one_more_term() {
         .map(|i| Wide::new(1.0, -1399 + 40 * i as i64))
         .collect();
     let window = terms.len() + 1;
-    let mut ring = SlidingWideSum::new(window);
+    let mut ring = SlidingWideSum::try_new(window, SlidingWideSum::compact_storage(window).unwrap()).unwrap();
     for &term in &terms {
         ring.try_push(term).unwrap();
     }
@@ -263,7 +264,7 @@ fn a_full_compact_expansion_compacts_before_adding_one_more_term() {
 
 #[test]
 fn a_native_compact_expansion_round_trips_at_an_even_midpoint() {
-    let mut ring = SlidingWideSum::new(3);
+    let mut ring = SlidingWideSum::try_new(3, SlidingWideSum::compact_storage(3).unwrap()).unwrap();
     // The low bit moves 1 + half an ulp across the rounding boundary.
     ring.try_push(Wide::of(1.0)).unwrap();
     ring.try_push(Wide::of(2.0_f64.powi(-53))).unwrap();

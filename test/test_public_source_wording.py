@@ -31,7 +31,8 @@ INTERNAL_REFERENCE = re.compile(
     | (?<![A-Za-z0-9])
       (?:
           r\d+(?:_|-(?=[a-z]{2,}))                                                               # round/rule-numbered test prefixes (r12_*, test_r40_*)
-          | (?i:cor1[3-6])[_-]
+          | (?i:cor)\d+[_-]
+          | (?i:ar)\d+(?:[_-][A-Za-z][A-Za-z0-9]*)+[_-]\d+(?![A-Za-z0-9])
           | (?i:overhaul)[_-]                                                                    # overhaul_* process-named test suites
           | (?i:cn)[_-]regressions(?![A-Za-z0-9])                                                # lane-abbreviated regression suite
           | (?i:round)[- _]?\d+[a-z]?(?![A-Za-z0-9])                                             # round 14j, Round-12, directive_round11_regression
@@ -169,9 +170,9 @@ def test_public_source_and_docs_have_no_private_tracking_references():
         "crates/volas-core/tests/materialization_regressions.rs",
         "test/test_admission_followups.py",
         "test/test_release_residuals.py",
-        "//! COR16-PY-04",
-        "def test_cor16_arrow_probe():",
-        "test/test_r16_arrow_probe.py",
+        "//! COR16-FIXTURE-630",
+        "def test_cor16_example_probe():",
+        "test/test_r42_example_probe.py",
         "test/test_consolidation_contracts.py",
     ],
 )
@@ -198,6 +199,9 @@ def test_internal_reference_rejects_private_process_and_round_names(sample):
         "def test_audit_shell_initializes_owned_inputs(tmp_path, mode):",
         "test/test_astype_contracts.py",
         "test/test_domain_rule_contracts.py",
+        "let ar1 = coefficient * prior;",
+        "def test_ar1_process_reaches_equilibrium():",
+        "test/test_ar1_forecast.py",
     ],
 )
 def test_internal_reference_allows_ordinary_domain_and_math_identifiers(sample):
@@ -226,6 +230,40 @@ def test_wording_scan_checks_test_and_fixture_sources(tmp_path):
             'test/test_window_contracts.py:1: """Systematic audit of windows."""',
         ],
     )
+
+
+@pytest.mark.parametrize(
+    ("reference", "flagged"),
+    [
+        ("COR12-FIXTURE-730", True),
+        ("COR17-FIXTURE-731", True),
+        ("COR107-FIXTURE-732", True),
+        ("AR17-FIXTURE-733", True),
+        ("AR4-FIXTURE-734", True),
+        ("AR107-FIXTURE-735", True),
+        ("ar1", False),
+        ("ar1_forecast", False),
+    ],
+)
+def test_wording_scan_checks_complete_tracking_ids_in_paths_declarations_and_comments(
+    tmp_path, reference, flagged
+):
+    identifier = reference.lower().replace("-", "_")
+    rust = f"tests/test_{identifier}.rs"
+    python = f"test/test_{identifier}.py"
+    rust_lines = [f"fn test_{identifier}() {{}}", f"// {reference}"]
+    python_lines = [f"def test_{identifier}():", f"    pass  # {reference}"]
+    for name, lines in [(rust, rust_lines), (python, python_lines)]:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    expected = []
+    if flagged:
+        for name, lines in [(python, python_lines), (rust, rust_lines)]:
+            expected.append(name)
+            expected.extend(f"{name}:{line}: {text.strip()}" for line, text in enumerate(lines, 1))
+    assert _wording_findings(tmp_path, [rust, python]) == (2, expected)
 
 
 @pytest.mark.parametrize(("name", "heading"), [("README.md", "License"), ("README.zh-CN.md", "许可证")])

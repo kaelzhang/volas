@@ -375,3 +375,49 @@ fn datetime_csv_preserves_fractional_precision_errors_at_range_edges() {
         ));
     }
 }
+
+#[test]
+fn csv_date_text_reports_subnanosecond_precision_before_range() {
+    for (parse, fractional, whole) in [
+        (DateParse::Text(Tz::Utc), "2262-04-11 23:47:16.8547758085", "2262-04-11 23:47:16.8547758080"),
+        (DateParse::Epoch(EpochUnit::Nanoseconds), "9223372036854775808.5", "9223372036854775808.0"),
+        (DateParse::Text(Tz::Utc), "1677-09-21 00:12:43.1452241915", "1677-09-21 00:12:43.1452241920"),
+        (DateParse::Epoch(EpochUnit::Nanoseconds), "-9223372036854775808.5", "-9223372036854775808.0"),
+    ] {
+        let dates = [("t".to_owned(), parse)];
+        let read = |token: &str| {
+            let input = format!("t\n{token}\n");
+            read_csv_table_from_reader(
+                input.as_bytes(), &ReadCsvOptions::default(), MemoryBudget::host_default(),
+            )?.into_frame(&dates, None)
+        };
+        assert!(matches!(read(fractional), Err(VolasError::PrecisionLoss(_))), "{fractional}");
+        assert!(matches!(read(whole), Err(VolasError::Overflow(_))), "{whole}");
+    }
+}
+
+#[test]
+fn csv_missing_marker_storage_overlaps_record_buffers() {
+    const CAP: u64 = 16 * 1024;
+    const TOKEN_BYTES: usize = 12 * 1024;
+    let opts = ReadCsvOptions {
+        keep_default_na: false,
+        na_values: vec!["x".repeat(TOKEN_BYTES)],
+        ..Default::default()
+    };
+    let read = |options: &ReadCsvOptions, cap| {
+        read_csv_table_from_reader(&b"level\n7\n"[..], options, MemoryBudget::with_cap(Some(cap)))?
+            .into_frame(&[], None)
+    };
+    let control = read(&ReadCsvOptions::default(), CAP).unwrap();
+    assert_eq!(control.column("level").unwrap().as_i64().unwrap(), &[7]);
+    assert!(matches!(
+        read(&opts, CAP),
+        Err(VolasError::Memory(message)) if message.contains("CSV input bytes")
+    ));
+
+    let (result, peak) = measure(|| read(&opts, 2 * CAP));
+    assert!(peak >= TOKEN_BYTES + 8 * 1024, "measured peak was only {peak} bytes");
+    let frame = result.unwrap();
+    assert_eq!(frame.column("level").unwrap().as_i64().unwrap(), &[7]);
+}

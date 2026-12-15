@@ -123,36 +123,24 @@ impl AggSpec {
         }
     }
 
-    /// Restore the snapshot returned by [`assignments`](Self::assignments).
-    /// An OHLCV snapshot must include an effective assignment for each OHLCV name.
+    /// Restore explicit overrides and derive the OHLCV baseline from its flag.
     #[doc(hidden)]
     pub fn from_assignments(snapshot: AggSpecSnapshot) -> Result<Self> {
         let AggSpecSnapshot { default, ohlcv_defaults, by_name, options } = snapshot;
-        let mut by_name: HashMap<_, _> = by_name.into_iter().collect();
-        if ohlcv_defaults {
-            for (name, _) in OHLCV_DEFAULTS {
-                if !by_name.contains_key(name) {
-                    return Err(VolasError::Value(format!("aggregation spec: missing OHLCV assignment for {name:?}")));
-                }
+        let mut overrides = HashMap::new();
+        for (name, op) in by_name {
+            if overrides.insert(name, op).is_some() {
+                return Err(VolasError::Value("aggregation spec: duplicate override".into()));
             }
         }
-        if ohlcv_defaults {
-            by_name.retain(|name, op| !OHLCV_DEFAULTS.contains(&(name.as_str(), *op)));
-        }
-        Ok(AggSpec { default, ohlcv_defaults, by_name, options })
+        Ok(AggSpec { default, ohlcv_defaults, by_name: overrides, options })
     }
 
-    /// The complete snapshot: the fallback aggregator, whether removed OHLCV names
-    /// revert to the OHLCV baseline, assignments sorted by name, and reduction options.
+    /// Snapshot the fallback, OHLCV flag, sorted explicit overrides and reduction options.
     #[doc(hidden)]
     pub fn assignments(&self) -> AggSpecSnapshot {
         let mut by_name: Vec<(String, Agg)> =
             self.by_name.iter().map(|(name, &op)| (name.clone(), op)).collect();
-        if self.ohlcv_defaults {
-            by_name.extend(OHLCV_DEFAULTS.into_iter()
-                .filter(|(name, _)| !self.by_name.contains_key(*name))
-                .map(|(name, op)| (name.to_owned(), op)));
-        }
         by_name.sort_by(|a, b| a.0.cmp(&b.0));
         AggSpecSnapshot {
             default: self.default,
@@ -173,25 +161,19 @@ impl AggSpec {
     }
 
     /// Project a 0-row raw frame to its aggregated output dtypes.
-    pub(crate) fn empty_aggregate_frame(&self, source: &DataFrame) -> Result<DataFrame> {
-        let columns = source
-            .names()
-            .iter()
-            .zip(source.columns())
-            .map(|(name, column)| {
-                let dtype = self.result_dtype(name, column.dtype());
-                if dtype == column.dtype() {
-                    Ok(column.clone())
-                } else {
-                    Column::na_of(dtype, 0)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        DataFrame::new(
-            source.names().to_vec(),
-            columns,
-            Some((**source.index()).clone()),
-        )
+    pub(crate) fn empty_aggregate_frame(
+        &self,
+        source: &DataFrame,
+        scope: &mut volas_core::BudgetScope<'_>,
+    ) -> Result<DataFrame> {
+        let mut output = crate::forming_bar::clone_frame(source, scope, crate::fold_plan::ROLE)?;
+        for (name, column) in source.names().iter().zip(source.columns()) {
+            let dtype = self.result_dtype(name, column.dtype());
+            if dtype != column.dtype() {
+                output.set_column(name, Column::na_of(dtype, 0)?)?;
+            }
+        }
+        Ok(output)
     }
 
     /// Explicit per-column assignments.
@@ -200,13 +182,14 @@ impl AggSpec {
         self.by_name.keys().map(String::as_str)
     }
 
-    /// This spec for columns renamed by `mapping` (old name -> new name): each renamed
-    /// column keeps the aggregator it had under its old name.
-    #[doc(hidden)]
-    pub fn renamed(&self, mapping: &HashMap<String, String>) -> AggSpec {
+    /// Preserve the source operation for each column the data rename changed.
+    pub(crate) fn renamed(&self, before: &[String], after: &[String]) -> AggSpec {
+        let changed = || before.iter().zip(after).filter(|(old, new)| old != new);
         let mut spec = self.clone();
-        spec.retain_overrides(|name| !mapping.contains_key(name));
-        for (old, new) in mapping {
+        for (old, _) in changed() {
+            spec.by_name.remove(old);
+        }
+        for (old, new) in changed() {
             spec.set(new.clone(), self.agg_for(old));
         }
         spec
@@ -260,17 +243,37 @@ impl AggSpec {
             )));
         }
         for (name, col) in df.names().iter().zip(df.columns()) {
-            let op = self.op_for(name);
-            if !op.supports(col.dtype()) {
-                return Err(VolasError::DType(format!(
-                    "aggregation spec: cannot {} the {} column {name:?}",
-                    op.name(),
-                    col.dtype()
-                )));
-            }
+            check_aggregation_dtype(self.op_for(name), name, col.dtype())?;
         }
         Ok(())
     }
+}
+
+pub(crate) fn check_aggregation_dtype(op: CombineOp, name: &str, dtype: DType) -> Result<()> {
+    if !op.supports(dtype) {
+        return Err(VolasError::DType(format!(
+            "aggregation spec: cannot {} the {dtype} column {name:?}",
+            op.name()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_display_dtype(
+    op: CombineOp,
+    name: &str,
+    raw: DType,
+    display: DType,
+) -> Result<()> {
+    check_aggregation_dtype(op, name, raw)?;
+    let expected = op.result_dtype(raw);
+    if display != expected {
+        return Err(VolasError::DType(format!(
+            "aggregation spec: {} column {name:?} requires {expected}, got {display}",
+            op.name()
+        )));
+    }
+    Ok(())
 }
 
 impl Default for AggSpec {
@@ -316,7 +319,10 @@ mod tests {
                     for name in names.into_iter().chain(["renamed", "unlisted"]) {
                         assert_eq!(restored_projected.agg_for(name), original_projected.agg_for(name), "project {dropped}: {name}");
                     }
-                    let (original_renamed, restored_renamed) = (original.renamed(&mapping), restored.renamed(&mapping));
+                    let from = names.map(str::to_owned);
+                    let to = from.clone().map(|name| mapping.get(&name).cloned().unwrap_or(name));
+                    let original_renamed = original.renamed(&from, &to);
+                    let restored_renamed = restored.renamed(&from, &to);
                     for name in names.into_iter().chain(["renamed", "unlisted"]) {
                         assert_eq!(restored_renamed.agg_for(name), original_renamed.agg_for(name), "rename {dropped}: {name}");
                     }

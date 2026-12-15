@@ -261,7 +261,7 @@ fn window_context_reports_missing_input_as_directive_error() {
         let node = crate::bind_frame(&parsed, &|name| df.frame().has_column(name)).unwrap();
         PreparedCache::prepare_in(&df, &node, expr, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut df, &mut volas_core::MemoryBudget::host_default()).unwrap();
 
-        let snapshot = df.continuation().unwrap();
+        let snapshot = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let reach = crate::lookback::reach(&node);
         let reduced = df.frame().select(&["other".to_string(), expr.to_string()]).unwrap();
         let mut df = LiveFrame::new(reduced).unwrap()
@@ -478,7 +478,7 @@ fn lead_materialization_spends_the_workspace_on_the_retained_directory() {
     let fragmented = keep_lead(fragmented);
     let contiguous = keep_lead(LiveFrame::new(make(0, 64)).unwrap());
     let expected = fragmented.led_in(&fragmented, 32, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let snapshot = expected.continuation().unwrap();
+    let snapshot = expected.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let directory = (std::mem::size_of_val(snapshot.source_history.spans.as_slice())
         + std::mem::size_of_val(&snapshot.source_history.spans)
         + 2 * std::mem::size_of::<usize>()) as u128;
@@ -494,8 +494,8 @@ fn lead_materialization_spends_the_workspace_on_the_retained_directory() {
     let led = lead_frame_in(&fragmented, 32, &ample, 0).unwrap();
     assert!(led.frame().equals(expected.frame()));
     assert_eq!(
-        led.continuation().unwrap().source_history,
-        expected.continuation().unwrap().source_history
+        led.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history,
+        expected.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history
     );
 }
 

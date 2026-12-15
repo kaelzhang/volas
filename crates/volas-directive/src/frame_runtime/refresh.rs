@@ -127,7 +127,7 @@ impl CacheRefresh<'_> {
     /// [`retained_window_is_exact`].
     fn retained_window_is_exact(
         &mut self,
-        name: &str,
+        _name: &str,
         node: &Ast,
         Stale { reach, vr, since, .. }: Stale,
         options: IndicatorOptions,
@@ -135,7 +135,7 @@ impl CacheRefresh<'_> {
         let Some(window) = self.window else {
             return Ok(false);
         };
-        let resident = self.inner.computed_state_bytes(name);
+        let resident = self.inner.uncovered_resident_in(self.budget)?;
         retained_window_is_exact(
             self.inner,
             node,
@@ -218,7 +218,7 @@ impl CacheRefresh<'_> {
             } else {
                 needed.saturating_sub(vr).min(origin - since)
             };
-            (rows > 0).then(|| self.inner.led_in(self.inner, rows, self.budget)).transpose()?
+            (rows > 0).then(|| refresh_lead(self.inner, rows, self.budget)).transpose()?
         } else {
             None
         };
@@ -297,8 +297,10 @@ impl CacheRefresh<'_> {
         let source_binding = publication_binding(
             Frame::live(self.inner, &ws).with_options(options), node, since, height, from_row,
         )?;
-        let resident = self.inner.resume_state_resident(name, &prior, self.budget)
-            + led.map_or(0, LiveFrame::materialized_lead_bytes);
+        let resident = self.inner.uncovered_resident_in(self.budget)?
+            + led.map_or(0, LiveFrame::materialized_lead_bytes)
+            + if replayed { prior.uncredited_bytes(self.budget) } else { 0 }
+            + history::anchors_bytes(&anchors, anchors.capacity());
         let mark = pending.map(|row| row + 1 - input.origin());
         let span = ResumeSpan {
             rows, since, mark, resident, replay_only,
@@ -318,7 +320,7 @@ impl CacheRefresh<'_> {
     }
 
     fn refresh_retained_window(&mut self, name: &str, node: &Ast, vr: usize, start: usize, height: usize, options: IndicatorOptions) -> Result<()> {
-        let resident = self.inner.computed_state_bytes(name);
+        let resident = self.inner.uncovered_resident_in(self.budget)?;
         let since = self.inner.computed_since(name).ok_or_else(position_error)?;
         let ws = self.budget.workspace("retained window");
         let source_binding = publication_binding(Frame::live(self.inner, &ws).with_options(options), node, since, height, vr)?;
@@ -348,12 +350,16 @@ impl CacheRefresh<'_> {
         let Stale { reach, vr, since, warm, rebind_window, .. } = stale;
         let df = &*self.inner;
         let held = since >= df.origin();
+        if !held && df.computed_checkpoint(name).is_some_and(|point| point.observation_positions().is_some()) {
+            let pending = self.pending_row(name, reach, 0);
+            return replay_column_in(self.inner, self.window, name, node, (vr, height, since), pending, options, self.budget);
+        }
         let lb = reach.lookback;
         // Try a short execution slice first. Its physical span is only a planning
         // hint: a gapped observation window can need more rows.
         let win = crate::lookback::warm_span(lb);
         if vr > win && crate::lookback::evaluates_on_a_window(node) {
-            let resident = df.computed_state_bytes(name);
+            let resident = df.uncovered_resident_in(self.budget)?;
             let ws = self.budget.workspace("frame slice bytes");
             let (window, bytes) = df.frame().slice_data_for_execution(vr - win, height, &ws, resident)?;
             if window_context_is_exact(&window, node, (df.origin() + vr - win, win, 0), options, bytes.saturating_add(resident), self.budget)? {
@@ -362,12 +368,12 @@ impl CacheRefresh<'_> {
         }
         if !held {
             if !reach.history.recursive() {
-                if window_context_is_exact(df.frame(), node, (df.origin(), vr, 0), options, df.computed_state_bytes(name), self.budget)? {
+                if window_context_is_exact(df.frame(), node, (df.origin(), vr, 0), options, df.uncovered_resident_in(self.budget)?, self.budget)? {
                     return self.publish_window(name, node, None, (stale, vr), options, 0);
                 }
                 let rows = df.lead_rows().min(df.origin() - since);
                 if rows > 0 {
-                    let led = df.led_in(df, rows, self.budget)?;
+                    let led = refresh_lead(df, rows, self.budget)?;
                     return self.refresh_led(name, node, led, stale, height, options);
                 }
             }
@@ -395,10 +401,14 @@ impl CacheRefresh<'_> {
         work(df.height());
         let (recomputed, state, before, anchors) =
             crate::exec_resume::execute_for_live_cache_in(
-                frame, node, df.computed_state_bytes(name),
+                frame, node, df.uncovered_resident_in(self.budget)?,
                 self.budget,
             )?;
-        let ws = self.budget.workspace("cache tail");
+        let ws = self.budget.workspace("cache tail").with_resident(
+            recomputed.allocated_bytes() + df.uncovered_resident_in(self.budget)?
+                + crate::exec_resume::history::anchors_bytes(&anchors, anchors.capacity())
+                + StateBuffer::resident_bytes([state.as_ref(), before.as_ref()]),
+        );
         let tail = crate::exec::slice_operand(&recomputed, from, recomputed.len(), &ws)?;
         let (states, anchors) = if publication_since == df.origin() { ([state, before], anchors) } else { ([None, None], Vec::new()) };
         self.publish_recomputed(name, node, (from, &tail, false), CacheStates::Endpoints(states), anchors, source_binding)
@@ -423,7 +433,7 @@ impl CacheRefresh<'_> {
         let Stale { reach, vr, since, warm, rebind_window, .. } = stale;
         let off = led.height() - height;
         let bytes = led.materialized_lead_bytes();
-        let resident = bytes.saturating_add(self.inner.computed_state_bytes(name));
+        let resident = bytes.saturating_add(self.inner.uncovered_resident_in(self.budget)?);
         if since < led.origin() {
             if !reach.history.recursive() {
                 if window_context_is_exact(led.frame(), node, (led.origin(), vr + off, 0), options, resident, self.budget)? {
@@ -433,7 +443,7 @@ impl CacheRefresh<'_> {
                 let rows = base.lead_rows().min(base.origin() - since);
                 if rows > off {
                     drop(led);
-                    let extended = base.led_in(base, rows, self.budget)?;
+                    let extended = refresh_lead(base, rows, self.budget)?;
                     return self.refresh_led(name, node, extended, stale, height, options);
                 }
             }
@@ -456,7 +466,11 @@ impl CacheRefresh<'_> {
                 frame, node, resident,
                 self.budget,
             )?;
-        let ws = self.budget.workspace("led cache tail");
+        let ws = self.budget.workspace("led cache tail").with_resident(
+            resident + recomputed.allocated_bytes()
+                + crate::exec_resume::history::anchors_bytes(&anchors, anchors.capacity())
+                + StateBuffer::resident_bytes([state.as_ref(), before.as_ref()]),
+        );
         let tail = crate::exec::slice_operand(&recomputed, off + from, recomputed.len(), &ws)?;
         let anchors = if since == led.origin() {
             history::checkpoints_for_target(target, node, since, anchors)?
@@ -477,8 +491,10 @@ impl CacheRefresh<'_> {
         let frame = Frame::new(input, &ws).with_origin(input_origin).with_proof(self.inner).with_options(options);
         let source_binding = recomputed_binding(frame, node, since, input_from..input.height(), rebind_window)?;
         work(input.height());
-        let output = crate::exec::execute_frame_in(frame, node, bytes.saturating_add(self.inner.computed_state_bytes(name)), self.budget)?;
-        let ws = self.budget.workspace("window cache tail");
+        let output = crate::exec::execute_frame_in(frame, node, bytes.saturating_add(self.inner.uncovered_resident_in(self.budget)?), self.budget)?;
+        let ws = self.budget.workspace("window cache tail").with_resident(
+            bytes + output.allocated_bytes() + self.inner.uncovered_resident_in(self.budget)?,
+        );
         let tail = crate::exec::slice_operand(&output, input_from, output.len(), &ws)?;
         self.publish_recomputed(name, node, (from, &tail, !restarts), CacheStates::Unchanged, Vec::new(), source_binding)
     }
@@ -530,4 +546,11 @@ impl CacheRefresh<'_> {
     fn pending_boundary(&self, reach: Reach, from: usize) -> Option<usize> {
         pending_boundary_in(self.inner, self.window, reach, from)
     }
+}
+
+fn refresh_lead(source: &LiveFrame, rows: usize, budget: &mut MemoryBudget) -> Result<LiveFrame> {
+    budget.transient(|scope| {
+        source.admit_current_in(scope)?;
+        source.led_in(source, rows, scope)
+    })
 }

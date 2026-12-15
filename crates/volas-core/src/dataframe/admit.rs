@@ -19,7 +19,7 @@ use crate::error::{Result, VolasError};
 use crate::index::{AppendMode, AppendPlan, IndexInput, RowPlan};
 use crate::MemoryBudget;
 
-use super::admit_prepare::{PreparedFrameIndex, PreparedRowAppend};
+use super::admit_prepare::{PreparedFrameIndex};
 use super::DataFrame;
 
 /// Rows admitted for a frame (`DataFrame::admit_rows`), with whether they carry its
@@ -237,22 +237,19 @@ impl DataFrame {
         plan: RowPlan<'_>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        let prepared = self.prepare_row_append(rows, leads, &plan, budget)?;
-        self.commit_prepared_rows(rows, leads, plan, prepared);
+        self.prepare_row_append(rows, leads, plan, budget)?.land();
         Ok(())
     }
 
     /// Consume the Column and Index owners' capacity preparation without allocating.
-    #[doc(hidden)]
-    pub fn commit_prepared_rows(
+    pub(super) fn land_rows(
         &mut self,
         rows: &DataFrame,
         leads: bool,
         plan: RowPlan<'_>,
-        prepared: PreparedRowAppend,
+        index: PreparedFrameIndex,
     ) {
         let added = plan.appended();
-        let index = prepared.publish(self, added != 0 || plan.replaces());
         match plan {
             RowPlan::Range(step) => {
                 if let PreparedFrameIndex::Range(staged) = index {
@@ -311,10 +308,7 @@ impl DataFrame {
         plan: AppendPlan<'_>,
         budget: &mut crate::MemoryBudget,
     ) -> Result<()> {
-        let prepared = self.prepare_plan_append_with_budget(rows, leads, &plan, budget)?;
-        let index = prepared.publish(self, plan.appended() != 0);
-        self.commit_prepared_plan::<0>(rows, leads, plan, index);
-        Ok(())
+        self.commit_rows(rows, leads, crate::index::AppendTail::new_rows(plan), budget)
     }
 
     fn commit_prepared_plan<const START: usize>(

@@ -22,7 +22,7 @@ pub(super) fn ttm_squeeze_on_f64(
     h: &[f64], l: &[f64], c: &[f64], n: usize, bb_mult: f64, kc_mult: f64,
 ) -> Vec<f64> {
     let ws = test_ws(1 << 20);
-    crate::raw::indicators::ttm_squeeze_on_with_workspace([h, l, c], n, [bb_mult, kc_mult], &ws).unwrap()
+    crate::raw::indicators::ttm_squeeze_on_projected([h, l, c], n, [bb_mult, kc_mult], &ws, false, |_, range| Ok(range)).unwrap()
 }
 
 pub(super) fn ttm_squeeze_momentum_f64(
@@ -103,6 +103,7 @@ mod raw_ieee_state_admission;
 mod raw_state_atomicity;
 mod recursive_kernel_edges;
 mod scale_invariance;
+mod selected_window_recovery;
 mod smoothing_state;
 mod stage_period_bounds;
 mod stage_step_paths;

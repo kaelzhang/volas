@@ -17,7 +17,7 @@ pub(super) fn position_error() -> VolasError {
 
 pub(super) fn window_history_lost(frame: &LiveFrame, name: &str) -> VolasError {
     frame.computed_history_lost(name).cloned().unwrap_or_else(|| {
-        VolasError::Shape(format!("cannot recompute '{name}' exactly: the frame no longer holds its required window context"))
+        crate::exec_resume::window_context::missing_observation_history(name)
     })
 }
 
@@ -247,6 +247,7 @@ pub(super) fn prepare_raw_rebind(
     node: &Ast,
     old: &Checkpoint,
     execution_boundary: &Checkpoint,
+    boundary_bytes: u128,
     since: usize,
     pending: Option<usize>,
     fail: &impl Fn() -> VolasError,
@@ -256,7 +257,6 @@ pub(super) fn prepare_raw_rebind(
 
     let end = target.origin().checked_add(target.height()).and_then(|end| end.checked_sub(input.origin()))
         .ok_or_else(position_error)?;
-    let boundary_bytes = checkpoint_bytes(execution_boundary);
     let live = input.with_resident(boundary_bytes);
     let history::RawReplayPass {
         replay: (values, after, before, kept),
@@ -270,7 +270,7 @@ pub(super) fn prepare_raw_rebind(
     let endpoint_bytes: u128 = [&after, &before]
         .into_iter()
         .flatten()
-        .map(|words| size_of_val(words.as_ref()) as u128 + StateWords::OWNED_HEADER_BYTES)
+        .map(StateWords::allocated_bytes)
         .sum();
     let target = target.with_resident(boundary_bytes + replay_resident - values.allocated_bytes() + endpoint_bytes);
     let next = execution_boundary.binding().covered.end;
@@ -282,7 +282,7 @@ pub(super) fn prepare_raw_rebind(
         std::borrow::Cow::Borrowed(point) => history::clone_checkpoint_in(target, point)?,
         std::borrow::Cow::Owned(point) => point,
     };
-    let target = target.with_resident(checkpoint_bytes(&boundary));
+    let target = target.with_resident(boundary.rebound_bytes_in(old, &mut target.sub_budget(1)?)?);
     let kept = kept.map(|point| history::checkpoint_for_target(target, node, since, point)).transpose()?;
     let anchors = history::checkpoints_for_target(target, node, since, anchors)?;
     let source_binding = history::source_binding(target, node, since, target.height())?;
@@ -379,4 +379,22 @@ pub(super) fn prepare_stateful_replay(
         .flatten();
     let tail = tail.expect("a replay advances rows");
     Ok((tail, points, sealed))
+}
+
+pub(crate) fn validate_restored_window(
+    live: &LiveFrame, node: &Ast, point: &Checkpoint, options: IndicatorOptions,
+    budget: &mut MemoryBudget,
+) -> Result<()> {
+    budget.transient(|scope| {
+        let lead = live.origin().saturating_sub(point.binding().covered.end);
+        let led = (lead > 0).then(|| live.led_in(live, lead, scope)).transpose()?;
+        let source = led.as_ref().unwrap_or(live);
+        let workspace = scope.workspace("restored checkpoint replay");
+        let resident = led.as_ref().map_or(0, LiveFrame::materialized_lead_bytes);
+        let frame = Frame::live(source, &workspace)
+            .with_proof(live).with_options(options).with_resident(resident);
+        history::replay_raw_in(frame, node, point, source.height(), None)?
+            .ok_or_else(|| VolasError::Value("invalid checkpoint window history".into()))?;
+        Ok(())
+    })
 }

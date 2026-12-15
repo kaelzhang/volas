@@ -252,9 +252,7 @@ pub(crate) fn freeze_endpoints(
     let after = after
         .map(|words| super::history::freeze_in(frame.with_resident(before_bytes), words))
         .transpose()?;
-    let after_bytes = after.as_deref().map_or(0, |words| {
-        size_of_val(words) as u128 + StateWords::OWNED_HEADER_BYTES
-    });
+    let after_bytes = after.as_ref().map_or(0, StateWords::allocated_bytes);
     let before = before
         .map(|words| super::history::freeze_in(frame.with_resident(after_bytes), words))
         .transpose()?;

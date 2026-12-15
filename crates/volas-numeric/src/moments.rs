@@ -43,16 +43,16 @@ pub fn sorted_median(sorted: &[f64]) -> f64 {
 /// squared deviations over `n - ddof`. Read out of range moments at their
 /// sample's binary scale and restore that scale after the division. Exact-sum
 /// recovery is bounded by `budget`.
-pub fn try_var_ddof(v: &[f64], ddof: usize, budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+pub fn try_var_ddof(v: &[f64], ddof: usize, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     let (value, scale) = try_variance_at_scale(v, ddof, budget)?;
     Ok(if scale == 1.0 { value } else { restore_product_scale(value, scale, scale) })
 }
 
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 fn try_squared_deviations(
-    xs: impl Iterator<Item = f64> + Clone, budget: Option<&SpillBudget>,
+    xs: impl Iterator<Item = f64> + Clone, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
-    let center = Center::try_of(xs.clone(), budget)?;
+    let center = Center::try_of(xs.clone(), Some(budget))?;
     Ok(xs.map(|x| {
         let delta = center.deviation(x);
         delta * delta
@@ -61,7 +61,7 @@ fn try_squared_deviations(
 
 crate::fma_dispatch! {
 fn try_variance_iter(
-    xs: impl Iterator<Item = f64> + Clone, n: usize, ddof: usize, budget: Option<&SpillBudget>,
+    xs: impl Iterator<Item = f64> + Clone, n: usize, ddof: usize, budget: &SpillBudget,
 ) -> Result<(f64, f64), SpillExhausted> {
     if n <= ddof {
         return Ok((f64::NAN, 1.0));
@@ -80,7 +80,7 @@ fn try_variance_iter(
 /// The ordinary sum is read at scale 1. Otherwise normalize the same sample
 /// before computing its center or squaring any deviations.
 fn try_variance_at_scale(
-    v: &[f64], ddof: usize, budget: Option<&SpillBudget>,
+    v: &[f64], ddof: usize, budget: &SpillBudget,
 ) -> Result<(f64, f64), SpillExhausted> {
     if !v.iter().any(|x| x.is_nan()) {
         return try_variance_iter(v.iter().copied(), v.len(), ddof, budget);
@@ -93,7 +93,7 @@ fn try_variance_at_scale(
 #[cold]
 #[inline(never)]
 fn try_scaled_variance(
-    xs: impl Iterator<Item = f64> + Clone, dof: f64, budget: Option<&SpillBudget>,
+    xs: impl Iterator<Item = f64> + Clone, dof: f64, budget: &SpillBudget,
 ) -> Result<(f64, f64), SpillExhausted> {
     let scale = sample_scale(xs.clone());
     Ok((try_squared_deviations(xs.map(|x| x / scale), budget)? / dof, scale))
@@ -127,19 +127,26 @@ fn mean_wide(v: &[f64]) -> f64 {
 }
 
 /// Standard deviation with `ddof` delta degrees of freedom: the root of [`try_var_ddof`],
-/// a number wherever that variance leaves the `f64` range ([`try_root_of_var`]).
+/// a number wherever the root fits `f64`, even if the variance does not.
 /// Exact-sum recovery is bounded by `budget`.
-pub fn try_std_ddof(v: &[f64], ddof: usize, budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
-    try_root_of_var(v, ddof, 1.0, budget)
+pub fn try_std_ddof(v: &[f64], ddof: usize, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
+    let (root, scale) = try_std_at_scale(v, ddof, budget)?;
+    Ok(root * scale)
 }
 
-/// Take the root before restoring the sample's scale. The root can fit even
-/// when the variance itself overflows or underflows.
-fn try_root_of_var(
-    v: &[f64], ddof: usize, over: f64, budget: Option<&SpillBudget>,
-) -> Result<f64, SpillExhausted> {
+/// Standard error of the mean with the standard deviation's ordinary rounding.
+/// At the float range boundaries, apply the sample-size divisor before restoring scale.
+pub fn try_sem_ddof(v: &[f64], ddof: usize, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
+    let count = v.iter().filter(|x| !x.is_nan()).count();
+    let (root, scale) = try_std_at_scale(v, ddof, budget)?;
+    let divisor = (count as f64).sqrt();
+    let std = root * scale;
+    Ok(if std.is_normal() { std / divisor } else { (root / divisor) * scale })
+}
+
+fn try_std_at_scale(v: &[f64], ddof: usize, budget: &SpillBudget) -> Result<(f64, f64), SpillExhausted> {
     let (value, scale) = try_variance_at_scale(v, ddof, budget)?;
-    Ok((value / over).sqrt() * scale)
+    Ok((value.sqrt(), scale))
 }
 
 /// The power of two used to normalize a sample before taking its moments.
@@ -195,13 +202,13 @@ fn trusted_third_moment(third: f64, magnitude: f64) -> bool {
 /// Adjusted Fisher-Pearson sample skewness (pandas `skew`) without O(rows) copies.
 /// NaN with fewer than three finite values; 0.0 for a zero-variance sample.
 /// Exact/wide recovery is bounded by `budget`.
-pub fn try_skew(v: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+pub fn try_skew(v: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     if !v.iter().any(|x| x.is_nan()) {
-        return try_skew_present(v, budget);
+        return try_skew_present(v, Some(budget));
     }
     let xs = v.iter().copied().filter(|x| !x.is_nan());
     let n = xs.clone().count();
-    try_skew_iter(xs, n, budget)
+    try_skew_iter(xs, n, Some(budget))
 }
 
 /// Sample skewness of a NaN-free slice (`len >= 3`), shared by whole-column
@@ -314,13 +321,13 @@ fn read_exact_skew(cube: WideExpansion<'_>, n: f64, m2: f64, scale: Wide) -> Res
 /// Bias-corrected excess kurtosis (pandas `kurt`, Fisher's definition) without O(rows) copies.
 /// NaN with fewer than four finite values; 0.0 for a zero-variance sample.
 /// Exact-sum recovery is bounded by `budget`.
-pub fn try_kurt(v: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+pub fn try_kurt(v: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     if !v.iter().any(|x| x.is_nan()) {
-        return try_kurt_iter(v.iter().copied(), v.len(), budget);
+        return try_kurt_iter(v.iter().copied(), v.len(), Some(budget));
     }
     let xs = v.iter().copied().filter(|x| !x.is_nan());
     let n = xs.clone().count();
-    try_kurt_iter(xs, n, budget)
+    try_kurt_iter(xs, n, Some(budget))
 }
 
 crate::fma_dispatch! {
@@ -362,16 +369,16 @@ fn recover_kurt(
 /// If the product sum leaves its useful range, retain a separate exponent for each product,
 /// bounding exact/wide recovery by `budget`.
 pub fn try_cov(
-    x: &[f64], y: &[f64], ddof: usize, budget: Option<&SpillBudget>,
+    x: &[f64], y: &[f64], ddof: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     let len = x.len().min(y.len());
     let (x, y) = (&x[..len], &y[..len]);
     if !x.iter().any(|a| a.is_nan()) && !y.iter().any(|b| b.is_nan()) {
-        return try_cov_iter(x.iter().copied().zip(y.iter().copied()), len, ddof, budget);
+        return try_cov_iter(x.iter().copied().zip(y.iter().copied()), len, ddof, Some(budget));
     }
     let rows = x.iter().copied().zip(y.iter().copied()).filter(|(a, b)| !a.is_nan() && !b.is_nan());
     let n = rows.clone().count();
-    try_cov_iter(rows, n, ddof, budget)
+    try_cov_iter(rows, n, ddof, Some(budget))
 }
 
 fn try_cov_iter(
@@ -474,15 +481,15 @@ fn wide_comoments<const CORRELATION: bool>(
 /// Pairwise Pearson correlation (pandas `corr`) without O(rows) copies; NaN with fewer than
 /// two finite pairs or a zero-variance input. `x` / `y` are aligned positionally. Exact/wide
 /// recovery is bounded by `budget`.
-pub fn try_corr(x: &[f64], y: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+pub fn try_corr(x: &[f64], y: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     let len = x.len().min(y.len());
     let (x, y) = (&x[..len], &y[..len]);
     if !x.iter().any(|a| a.is_nan()) && !y.iter().any(|b| b.is_nan()) {
-        return try_corr_iter(x.iter().copied().zip(y.iter().copied()), len, budget);
+        return try_corr_iter(x.iter().copied().zip(y.iter().copied()), len, Some(budget));
     }
     let rows = x.iter().copied().zip(y.iter().copied()).filter(|(a, b)| !a.is_nan() && !b.is_nan());
     let n = rows.clone().count();
-    try_corr_iter(rows, n, budget)
+    try_corr_iter(rows, n, Some(budget))
 }
 
 fn try_corr_iter(
@@ -577,22 +584,22 @@ mod tests {
     use super::*;
 
     fn var_ddof(v: &[f64], ddof: usize) -> f64 {
-        try_var_ddof(v, ddof, None).unwrap()
+        try_var_ddof(v, ddof, &SpillBudget::new(1 << 20)).unwrap()
     }
     fn std_ddof(v: &[f64], ddof: usize) -> f64 {
-        try_std_ddof(v, ddof, None).unwrap()
+        try_std_ddof(v, ddof, &SpillBudget::new(1 << 20)).unwrap()
     }
     fn skew(v: &[f64]) -> f64 {
-        try_skew(v, None).unwrap()
+        try_skew(v, &SpillBudget::new(1 << 20)).unwrap()
     }
     fn kurt(v: &[f64]) -> f64 {
-        try_kurt(v, None).unwrap()
+        try_kurt(v, &SpillBudget::new(1 << 20)).unwrap()
     }
     fn cov(x: &[f64], y: &[f64], ddof: usize) -> f64 {
-        try_cov(x, y, ddof, None).unwrap()
+        try_cov(x, y, ddof, &SpillBudget::new(1 << 20)).unwrap()
     }
     fn corr(x: &[f64], y: &[f64]) -> f64 {
-        try_corr(x, y, None).unwrap()
+        try_corr(x, y, &SpillBudget::new(1 << 20)).unwrap()
     }
 
     #[test]
@@ -639,7 +646,7 @@ mod tests {
             assert_eq!(corr(&sx, &sx), 1.0, "{kx}");
             assert_eq!(corr(&sx, &scaled(&sx, -1.0)), -1.0, "{kx}");
         }
-        // the review's cases: an overflowed product was 0.0, an underflowed one ±1.0
+        // the extreme-magnitude cases: an overflowed product was 0.0, an underflowed one ±1.0
         assert_eq!(corr(&[1e100, 2e100, 3e100], &[1e100, 2e100, 3e100]), 1.0);
         assert_eq!(corr(&[1e-100, 2e-100, 3e-100], &[1e-100, 3e-100, 2e-100]), 0.5);
         // a constant side has no correlation at any magnitude; an ordinary one keeps its bits
@@ -779,26 +786,26 @@ mod tests {
         let wide_gap: Vec<f64> = (-18..18).map(|k| shift(1.0, k * 54)).collect();
         let zero = SpillBudget::new(0);
         let ample = SpillBudget::new(1 << 20);
-        assert!(matches!(try_var_ddof(&wide_gap, 1, Some(&zero)), Err(SpillExhausted)));
-        assert!(matches!(try_std_ddof(&wide_gap, 1, Some(&zero)), Err(SpillExhausted)));
-        assert!(matches!(try_kurt(&wide_gap, Some(&zero)), Err(SpillExhausted)));
-        assert!(matches!(try_skew(&wide_gap, Some(&zero)), Err(SpillExhausted)));
+        assert!(matches!(try_var_ddof(&wide_gap, 1, &zero), Err(SpillExhausted)));
+        assert!(matches!(try_std_ddof(&wide_gap, 1, &zero), Err(SpillExhausted)));
+        assert!(matches!(try_kurt(&wide_gap, &zero), Err(SpillExhausted)));
+        assert!(matches!(try_skew(&wide_gap, &zero), Err(SpillExhausted)));
         assert!(matches!(try_skew_present(&wide_gap, Some(&zero)), Err(SpillExhausted)));
-        assert_eq!(try_var_ddof(&wide_gap, 1, Some(&ample)).unwrap().to_bits(), var_ddof(&wide_gap, 1).to_bits());
-        assert_eq!(try_std_ddof(&wide_gap, 1, Some(&ample)).unwrap().to_bits(), std_ddof(&wide_gap, 1).to_bits());
-        assert_eq!(try_kurt(&wide_gap, Some(&ample)).unwrap().to_bits(), kurt(&wide_gap).to_bits());
-        assert_eq!(try_skew(&wide_gap, Some(&ample)).unwrap().to_bits(), skew(&wide_gap).to_bits());
+        assert_eq!(try_var_ddof(&wide_gap, 1, &ample).unwrap().to_bits(), var_ddof(&wide_gap, 1).to_bits());
+        assert_eq!(try_std_ddof(&wide_gap, 1, &ample).unwrap().to_bits(), std_ddof(&wide_gap, 1).to_bits());
+        assert_eq!(try_kurt(&wide_gap, &ample).unwrap().to_bits(), kurt(&wide_gap).to_bits());
+        assert_eq!(try_skew(&wide_gap, &ample).unwrap().to_bits(), skew(&wide_gap).to_bits());
         assert_eq!(try_skew_present(&wide_gap, Some(&ample)).unwrap().to_bits(), skew(&wide_gap).to_bits());
 
         let wide_rev: Vec<f64> = wide_gap.iter().rev().copied().collect();
-        assert!(matches!(try_cov(&wide_gap, &wide_rev, 1, Some(&zero)), Err(SpillExhausted)));
-        assert!(matches!(try_corr(&wide_gap, &wide_rev, Some(&zero)), Err(SpillExhausted)));
-        assert_eq!(try_cov(&wide_gap, &wide_rev, 1, Some(&ample)).unwrap().to_bits(), cov(&wide_gap, &wide_rev, 1).to_bits());
-        assert_eq!(try_corr(&wide_gap, &wide_rev, Some(&ample)).unwrap().to_bits(), corr(&wide_gap, &wide_rev).to_bits());
+        assert!(matches!(try_cov(&wide_gap, &wide_rev, 1, &zero), Err(SpillExhausted)));
+        assert!(matches!(try_corr(&wide_gap, &wide_rev, &zero), Err(SpillExhausted)));
+        assert_eq!(try_cov(&wide_gap, &wide_rev, 1, &ample).unwrap().to_bits(), cov(&wide_gap, &wide_rev, 1).to_bits());
+        assert_eq!(try_corr(&wide_gap, &wide_rev, &ample).unwrap().to_bits(), corr(&wide_gap, &wide_rev).to_bits());
 
         // Cancellation also triggers wide_skew / wide_comoments under SpillBudget.
         let cancelled = [1.0, -1.0, 1e-16];
-        assert_eq!(try_skew(&cancelled, Some(&ample)).unwrap().to_bits(), skew(&cancelled).to_bits());
+        assert_eq!(try_skew(&cancelled, &ample).unwrap().to_bits(), skew(&cancelled).to_bits());
         assert_eq!(try_skew_present(&cancelled, Some(&ample)).unwrap().to_bits(), skew(&cancelled).to_bits());
 
         // NaN-filtered and extreme-scale paths match present-only slices bit-for-bit.
@@ -806,11 +813,11 @@ mod tests {
         let clean_x = [shift(1.0, 600), shift(2.0, 600), shift(5.0, 600), shift(9.0, 600)];
         let with_nan_y = [shift(9.0, 600), 1.0, shift(5.0, 600), shift(2.0, 600), shift(1.0, 600)];
         let clean_y = [shift(9.0, 600), shift(5.0, 600), shift(2.0, 600), shift(1.0, 600)];
-        assert_eq!(try_var_ddof(&with_nan_x, 1, Some(&ample)).unwrap().to_bits(), var_ddof(&clean_x, 1).to_bits());
-        assert_eq!(try_std_ddof(&with_nan_x, 1, Some(&ample)).unwrap().to_bits(), std_ddof(&clean_x, 1).to_bits());
-        assert_eq!(try_skew(&with_nan_x, Some(&ample)).unwrap().to_bits(), skew(&clean_x).to_bits());
-        assert_eq!(try_kurt(&with_nan_x, Some(&ample)).unwrap().to_bits(), kurt(&clean_x).to_bits());
-        assert_eq!(try_cov(&with_nan_x, &with_nan_y, 1, Some(&ample)).unwrap().to_bits(), cov(&clean_x, &clean_y, 1).to_bits());
-        assert_eq!(try_corr(&with_nan_x, &with_nan_y, Some(&ample)).unwrap().to_bits(), corr(&clean_x, &clean_y).to_bits());
+        assert_eq!(try_var_ddof(&with_nan_x, 1, &ample).unwrap().to_bits(), var_ddof(&clean_x, 1).to_bits());
+        assert_eq!(try_std_ddof(&with_nan_x, 1, &ample).unwrap().to_bits(), std_ddof(&clean_x, 1).to_bits());
+        assert_eq!(try_skew(&with_nan_x, &ample).unwrap().to_bits(), skew(&clean_x).to_bits());
+        assert_eq!(try_kurt(&with_nan_x, &ample).unwrap().to_bits(), kurt(&clean_x).to_bits());
+        assert_eq!(try_cov(&with_nan_x, &with_nan_y, 1, &ample).unwrap().to_bits(), cov(&clean_x, &clean_y, 1).to_bits());
+        assert_eq!(try_corr(&with_nan_x, &with_nan_y, &ample).unwrap().to_bits(), corr(&clean_x, &clean_y).to_bits());
     }
 }

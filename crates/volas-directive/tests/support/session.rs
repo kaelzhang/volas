@@ -65,8 +65,36 @@ pub fn capture(
             volas_directive::exec::replay_in_budget(frame, &node, &checkpoint, end, 0, &mut budget)
                 .map(|result| result.map(|(_, point)| point))
         }
-        None => raw_prefix(frame, &node, end, options),
+        None => capture_window(frame, &node, prefix, end, options, &mut budget),
     }
+}
+
+fn capture_window(
+    frame: &volas_core::DataFrame, node: &Ast, prefix: volas_core::DataFrame, end: usize,
+    options: volas_compute::IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Option<Checkpoint>> {
+    let mut live = LiveFrame::new(prefix)?;
+    live.install_computed("_cached", node.clone(), options, budget)?;
+    let Some(point) = volas_directive::checkpoint_at_in(&live, "_cached", end - 1, budget)? else {
+        return Ok(None);
+    };
+    let mut binding = point.binding().clone();
+    let standalone = standalone_binding(frame, node, end, options)?;
+    binding.source = standalone.source;
+    binding.phase = standalone.phase;
+    if let Some(positions) = point.observation_positions() {
+        let generations = vec![volas_directive::live::ObservationGeneration {
+            end: point.observation_generations().last().unwrap().end,
+            token: binding.source,
+        }];
+        return Checkpoint::with_window_history_in(
+            binding, point.raw.to_vec(), positions.to_vec(), point.stage_history().to_vec(), generations, budget,
+        ).map(Some);
+    }
+    match point.state {
+        Some(words) => Checkpoint::with_state_in(binding, words, budget),
+        None => Checkpoint::with_raw_in(binding, point.raw.into_vec(), budget),
+    }.map(Some)
 }
 
 #[allow(dead_code)]
@@ -173,7 +201,15 @@ pub fn checkpoint(
             let words = volas_compute::StateWords::from_vec_in(words, &mut budget)?;
             Checkpoint::with_state_in(binding, words, &mut budget).map(Some)
         }
-        None if whole => raw_prefix(frame, &node, end, options),
+        None if whole => {
+            if volas_directive::raw_checkpoint_extent_is_valid(&node, options, end, false) {
+                raw_prefix(frame, &node, end, options)
+            } else {
+                capture_window(
+                    frame, &node, frame.slice_data(0, end)?, end, options, &mut MemoryBudget::host_default(),
+                )
+            }
+        }
         _ => Ok(None),
     }
 }

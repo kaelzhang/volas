@@ -229,7 +229,7 @@ fn compact_to_does_not_leak_discarded_execute_probe_budget() {
     let mut sliced = full
         .slice_rows(50, 200, &mut MemoryBudget::host_default())
         .unwrap();
-    let mut cont = sliced.continuation().unwrap();
+    let mut cont = sliced.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     cont.computed[0].checkpoint = None;
     cont.lead.clear();
     cont.lead_rows = 0;
@@ -481,6 +481,7 @@ fn slice_rows_in_budget_counts_staged_checkpoints_across_multiple_recursive_colu
         frame
     };
 
+    let starting_resident = make_one_unanchored().retained_bytes().max(make_both_unanchored().retained_bytes());
     let min_cap = |make_frame: &dyn Fn() -> LiveFrame| -> u64 {
         let mut lo = 0_u64;
         let mut hi = 4 * 1024 * 1024_u64;
@@ -488,7 +489,11 @@ fn slice_rows_in_budget_counts_staged_checkpoints_across_multiple_recursive_colu
             let mid = lo + (hi - lo) / 2;
             let frame = make_frame();
             let mut b = MemoryBudget::with_cap(Some(mid));
-            if frame.slice_rows(head, rows, &mut b).is_ok() {
+            // A foreign-ledger slice admits its source. Compare the two
+            // replay peaks with the same initial resident allowance.
+            let extra = starting_resident.saturating_sub(frame.retained_bytes());
+            let baseline = volas_core::materialization::MemoryReservation::try_reserve(&mut b, 1, extra, "comparison source");
+            if baseline.is_ok() && frame.slice_rows(head, rows, &mut b).is_ok() {
                 hi = mid;
             } else {
                 lo = mid + 1;

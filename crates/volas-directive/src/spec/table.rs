@@ -47,69 +47,68 @@ fn ma_runs_as(a: &[ArgValue]) -> Option<(&'static str, Vec<ArgValue>)> {
     })
 }
 
-/// The spec for a command given its (already-canonicalized) sub. `None` for an
-/// unknown command **or an invalid sub-command** (the match is sub-strict, so it
-/// also drives sub validation).
-pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
-    let line = CommandSpec::line;
-    Some(match (name, sub) {
+// Dispatch and enumerate the same canonical output declarations.
+macro_rules! command_outputs {
+    ($owner:ident, $name:ident, $sub:ident) => {
+        $owner! { ($name, $sub);
+
         // ma: period, matype.
-        ("ma", None) => line(const { &[p_req(), matype()] }, &["close"])
+        ("ma", &[None]) => { CommandSpec::line(const { &[p_req(), matype()] }, &["close"])
             .averages(&[(0, 1)])
             .step()
 
             .runs_as(ma_runs_as)
-            .lookback(|a| gml(a, 0, 1)),
-        ("ema" | "smma", None) => line(const { &[p_req()] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| m1(n(a, 0))),
+            .lookback(|a| gml(a, 0, 1)) }
+        ("ema" | "smma", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| m1(n(a, 0))) }
         // apo / ppo: fast period, slow period, matype — the later of the two averages.
-        ("apo" | "ppo", None) => {
-            let spec = line(const { &[p(12), p(26), matype()] }, &["close"])
+        ("apo" | "ppo", &[None]) => {
+            let spec = CommandSpec::line(const { &[p(12), p(26), matype()] }, &["close"])
                 .averages(&[(0, 2), (1, 2)])
                 .rows()
                 .resume_inputs(|a| ma_input_reach(a, 0, 2).max(ma_input_reach(a, 1, 2)))
                 .lookback(|a| gml(a, 0, 2).max(gml(a, 1, 2)));
-            if name == "apo" { spec.projected_difference() } else { spec }
+            if $name == "apo" { spec.projected_difference() } else { spec }
         }
         // macdext: fast, fastmatype, slow, slowmatype[, signal, signalmatype]. Matypes
         // default to SMA (0), unlike macd's fixed EMA.
-        ("macdext", None) => line(const { &[p(12), matype(), p(26), matype()] }, &["close"])
+        ("macdext", &[None]) => { CommandSpec::line(const { &[p(12), matype(), p(26), matype()] }, &["close"])
             .averages(&[(0, 1), (2, 3)])
             .rows()
             .projected_difference()
             .resume_inputs(|a| ma_input_reach(a, 0, 1).max(ma_input_reach(a, 2, 3)))
-            .lookback(|a| gml(a, 0, 1).max(gml(a, 2, 3))),
-        ("macdext", Some("signal" | "histogram")) => {
-            line(const { &[p(12), matype(), p(26), matype(), p(9), matype()] }, &["close"])
+            .lookback(|a| gml(a, 0, 1).max(gml(a, 2, 3))) }
+        ("macdext", &[Some("signal"), Some("histogram")]) => {
+            CommandSpec::line(const { &[p(12), matype(), p(26), matype(), p(9), matype()] }, &["close"])
                 .averages(&[(0, 1), (2, 3), (4, 5)])
                 .rows()
                 .projected_difference()
                 .lookback(|a| gml(a, 0, 1).max(gml(a, 2, 3)) + gml(a, 4, 5))
         }
-        ("wma" | "trima", None) => line(const { &[p_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("dema", None) => line(const { &[p_req()] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| 2 * m1(n(a, 0))),
-        ("tema", None) => line(const { &[p_req()] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| 3 * m1(n(a, 0))),
+        ("wma" | "trima", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
+        ("dema", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| 2 * m1(n(a, 0))) }
+        ("tema", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| 3 * m1(n(a, 0))) }
         // TradingView moving averages.
-        ("vwma", None) => line(const { &[p_req()] }, &["close", "volume"]).accumulating().step().lookback(|a| m1(n(a, 0))),
+        ("vwma", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close", "volume"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
         // alma: period, offset (Gaussian peak position, [0,1]), sigma (>0, width).
-        ("alma", None) => line(const { &[p_req(), frange(0.85, 0.0, 1.0), fgt(6.0, 0.0)] }, &["close"])
-            .lookback(|a| m1(n(a, 0))),
+        ("alma", &[None]) => { CommandSpec::line(const { &[p_req(), frange(0.85, 0.0, 1.0), fgt(6.0, 0.0)] }, &["close"])
+            .lookback(|a| m1(n(a, 0))) }
         // hma = wma(…, round(√n)) over a series valid from n-1: n + round(√n) - 2.
-        ("hma", None) => line(const { &[p_req()] }, &["close"]).accumulating().step().lookback(|a| {
+        ("hma", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"]).accumulating().step().lookback(|a| {
             let p = n(a, 0);
             m1(p) + m1(Rows((p.0 as f64).sqrt().round() as usize))
-        }),
-        ("swma", None) => line(&[], &["close"]).fixed_lookback(3),
+        }) }
+        ("swma", &[None]) => { CommandSpec::line(&[], &["close"]).fixed_lookback(3) }
         // t3: period, vfactor (volume factor, TA-Lib domain [0, 1]).
-        ("t3", None) => line(const { &[p_req(), frange(0.7, 0.0, 1.0)] }, &["close"])
+        ("t3", &[None]) => { CommandSpec::line(const { &[p_req(), frange(0.7, 0.0, 1.0)] }, &["close"])
             .recursive().resume_rows(0)
             .step()
-            .lookback(|a| 6 * m1(n(a, 0))),
-        ("kama", None) => line(const { &[p_req()] }, &["close"]).recursive().step().reads_past_lookback()
-            .lookback(|a| Rows(ind::generic_ma_lookback(n(a, 0).0, 6))),
+            .lookback(|a| 6 * m1(n(a, 0))) }
+        ("kama", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"]).recursive().step().reads_past_lookback()
+            .lookback(|a| Rows(ind::generic_ma_lookback(n(a, 0).0, 6))) }
         // mavp: min_period, max_period (each period value is clamped into this range),
         // matype; real defaults to close, periods is the required second series. min <=
         // max is cross-checked when binding. It warms up over the maximum period's MA.
-        ("mavp", None) => line(const { &[prange_req(), prange_req(), matype()] }, &["close", ""])
+        ("mavp", &[None]) => { CommandSpec::line(const { &[prange_req(), prange_req(), matype()] }, &["close", ""])
             .averages(&[(1, 2)])
             .rows()
             .resume_inputs(|a| {
@@ -119,17 +118,17 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
                     gml(a, 1, 2) + 1
                 }
             })
-            .lookback(|a| gml(a, 1, 2)),
+            .lookback(|a| gml(a, 1, 2)) }
         // sar: acceleration factor, maximum factor — both non-negative (a negative
         // factor walks the stop away from price, producing garbage).
-        ("sar", None) => line(const { &[fmin(0.02, 0.0), fmin(0.2, 0.0)] }, &["high", "low"])
+        ("sar", &[None]) => { CommandSpec::line(const { &[fmin(0.02, 0.0), fmin(0.2, 0.0)] }, &["high", "low"])
             .recursive()
             .step()
             .reads_past_lookback()
-            .fixed_lookback(1),
+            .fixed_lookback(1) }
         // sarext: start (signed — negative means start short), offset_on_reverse
         // (>= 0), then long (init/step/max) + short (init/step/max), all >= 0.
-        ("sarext", None) => line(
+        ("sarext", &[None]) => { CommandSpec::line(
             const { &[
                 mult(0.0),
                 fmin(0.0, 0.0),
@@ -145,41 +144,41 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         .recursive()
         .step()
         .reads_past_lookback()
-        .fixed_lookback(1),
+        .fixed_lookback(1) }
         // macd: fast period, slow period[, signal period].
-        ("macd", None) => line(const { &[p(12), p(26)] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| m1(n(a, 0).max(n(a, 1)))),
-        ("macd", Some("signal" | "histogram")) => line(const { &[p(12), p(26), p(9)] }, &["close"])
+        ("macd", &[None]) => { CommandSpec::line(const { &[p(12), p(26)] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| m1(n(a, 0).max(n(a, 1)))) }
+        ("macd", &[Some("signal"), Some("histogram")]) => { CommandSpec::line(const { &[p(12), p(26), p(9)] }, &["close"])
             .recursive().resume_rows(0)
             .step()
-            .lookback(|a| n(a, 0).max(n(a, 1)) + n(a, 2) - 2),
+            .lookback(|a| n(a, 0).max(n(a, 1)) + n(a, 2) - 2) }
         // macdfix: fast/slow fixed at 12/26; the line takes no args, the signal/histogram
         // take only the signal period.
-        ("macdfix", None) => line(&[], &["close"]).recursive().resume_rows(0).step().fixed_lookback(25),
-        ("macdfix", Some("signal" | "histogram")) => {
-            line(const { &[p(9)] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| 24 + n(a, 0))
+        ("macdfix", &[None]) => { CommandSpec::line(&[], &["close"]).recursive().resume_rows(0).step().fixed_lookback(25) }
+        ("macdfix", &[Some("signal"), Some("histogram")]) => {
+            CommandSpec::line(const { &[p(9)] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| 24 + n(a, 0))
         }
         // boll: period[, deviation multiplier (sign-free, TA-Lib nbdev)].
-        ("boll", None) => line(const { &[p(20)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("boll", Some("upper" | "lower")) => {
-            line(const { &[p2(20), mult(2.0)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0)))
+        ("boll", &[None]) => { CommandSpec::line(const { &[p(20)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
+        ("boll", &[Some("upper"), Some("lower")]) => {
+            CommandSpec::line(const { &[p2(20), mult(2.0)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0)))
         }
-        ("bbw", None) => line(const { &[p2(20)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("accbands", None) => line(const { &[p(20)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("accbands", Some("upper" | "lower")) => {
-            line(const { &[p(20)] }, &["high", "low"]).accumulating().step().lookback(|a| m1(n(a, 0)))
+        ("bbw", &[None]) => { CommandSpec::line(const { &[p2(20)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
+        ("accbands", &[None]) => { CommandSpec::line(const { &[p(20)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
+        ("accbands", &[Some("upper"), Some("lower")]) => {
+            CommandSpec::line(const { &[p(20)] }, &["high", "low"]).accumulating().step().lookback(|a| m1(n(a, 0)))
         }
-        ("rsv", None) => line(const { &[p_req()] }, &["high", "low", "close"]).lookback(|a| m1(n(a, 0))),
+        ("rsv", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high", "low", "close"]).lookback(|a| m1(n(a, 0))) }
         // kdj: rsv period, K smoothing[, D smoothing], seed (a %K/%D percentage, so its
         // domain is [0, 100]).
-        ("kdj", Some("k")) => {
-            line(const { &[p(9), p(3), frange(50.0, 0.0, 100.0)] }, &["high", "low", "close"])
+        ("kdj", &[Some("k")]) => {
+            CommandSpec::line(const { &[p(9), p(3), frange(50.0, 0.0, 100.0)] }, &["high", "low", "close"])
                 .recursive()
                 .resume_inputs(|a| m1(n(a, 0)).max(Rows(1)))
                 .rows()
                 .lookback(|a| n(a, 0) * 3)
         }
-        ("kdj", Some("d" | "j")) => {
-            line(const { &[p(9), p(3), p(3), frange(50.0, 0.0, 100.0)] }, &["high", "low", "close"])
+        ("kdj", &[Some("d"), Some("j")]) => {
+            CommandSpec::line(const { &[p(9), p(3), p(3), frange(50.0, 0.0, 100.0)] }, &["high", "low", "close"])
                 .recursive()
                 .resume_inputs(|a| m1(n(a, 0)).max(Rows(1)))
                 .rows()
@@ -187,25 +186,25 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         }
         // rsi: required period — 14 is Wilder's original, but 2 / 9 / 21 / 25 are all
         // common, so there is no single dominant default.
-        ("rsi", None) => line(const { &[p_req()] }, &["close"]).recursive().step().lookback(|a| n(a, 0)),
+        ("rsi", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"]).recursive().step().lookback(|a| n(a, 0)) }
         // bbi = the mean of four SMAs: first value where the longest SMA's is.
-        ("bbi", None) => line(const { &[p(3), p(6), p(12), p(24)] }, &["close"])
+        ("bbi", &[None]) => { CommandSpec::line(const { &[p(3), p(6), p(12), p(24)] }, &["close"])
             .accumulating()
             .step()
-            .lookback(|a| m1(n(a, 0).max(n(a, 1)).max(n(a, 2)).max(n(a, 3)))),
-        ("tr", None) => line(&[], &["high", "low", "close"]).step().fixed_lookback(1),
-        ("atr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)),
-        ("llv", None) => line(const { &[p_req()] }, &["low"]).step().lookback(|a| m1(n(a, 0))),
-        ("hhv", None) => line(const { &[p_req()] }, &["high"]).step().lookback(|a| m1(n(a, 0))),
+            .lookback(|a| m1(n(a, 0).max(n(a, 1)).max(n(a, 2)).max(n(a, 3)))) }
+        ("tr", &[None]) => { CommandSpec::line(&[], &["high", "low", "close"]).step().fixed_lookback(1) }
+        ("atr", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)) }
+        ("llv", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["low"]).step().lookback(|a| m1(n(a, 0))) }
+        ("hhv", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high"]).step().lookback(|a| m1(n(a, 0))) }
         // donchian: required period — 20 (Turtle) is common, but so are 10 / 55, so no
         // single dominant default.
-        ("donchian", None) => line(const { &[p_req()] }, &["high", "low"]).lookback(|a| m1(n(a, 0))),
-        ("donchian", Some("upper")) => line(const { &[p_req()] }, &["high"]).step().lookback(|a| m1(n(a, 0))),
-        ("donchian", Some("lower")) => line(const { &[p_req()] }, &["low"]).step().lookback(|a| m1(n(a, 0))),
+        ("donchian", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high", "low"]).lookback(|a| m1(n(a, 0))) }
+        ("donchian", &[Some("upper")]) => { CommandSpec::line(const { &[p_req()] }, &["high"]).step().lookback(|a| m1(n(a, 0))) }
+        ("donchian", &[Some("lower")]) => { CommandSpec::line(const { &[p_req()] }, &["low"]).step().lookback(|a| m1(n(a, 0))) }
         // hv: window (stddev of log returns — needs >= 2), bar time frame, trading days
         // per year (>= 1: 0/negative puts 0/NaN under sqrt), and minutes of trading per
         // day (1440: a 24 h market). The annualization is `exec::hv_annualization`.
-        ("hv", None) => line(
+        ("hv", &[None]) => { CommandSpec::line(
             const {
                 &[
                     p2_req(),
@@ -218,102 +217,102 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         )
         .accumulating()
         .step()
-        .lookback(|a| n(a, 0)),
+        .lookback(|a| n(a, 0)) }
         // increase: run length (>= 1), direction (+1 rising / -1 falling); k steps, each
         // reading a value and its predecessor.
-        ("increase", None) => line(const { &[p(1), one_of(1, &[-1, 1])] }, &["close"]).counted().step().lookback(|a| n(a, 0)),
+        ("increase", &[None]) => { CommandSpec::line(const { &[p(1), one_of(1, &[-1, 1])] }, &["close"]).counted().step().lookback(|a| n(a, 0)) }
         // Group A non-TA-Lib indicators.
         // psy averages `n` rising flags, each reading a close and the one before it
-        ("psy", None) => line(const { &[p(12)] }, &["close"]).lookback(|a| n(a, 0)),
+        ("psy", &[None]) => { CommandSpec::line(const { &[p(12)] }, &["close"]).lookback(|a| n(a, 0)) }
         // pvt / nvi / pvi are cumulative (lookback 0), carrying a running line.
-        ("pvt" | "nvi" | "pvi", None) => line(&[], &["close", "volume"]).recursive().step(),
+        ("pvt" | "nvi" | "pvi", &[None]) => { CommandSpec::line(&[], &["close", "volume"]).recursive().step() }
         // dpo reads the SMA (n−1) and the close n/2+1 bars back: the later of the two.
-        ("dpo", None) => line(const { &[p_req()] }, &["close"])
+        ("dpo", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"])
             .accumulating()
             .step()
-            .lookback(|a| m1(n(a, 0)).max(n(a, 0) / 2 + 1)),
-        ("cmf", None) => line(const { &[p(20)] }, &["high", "low", "close", "volume"])
+            .lookback(|a| m1(n(a, 0)).max(n(a, 0) / 2 + 1)) }
+        ("cmf", &[None]) => { CommandSpec::line(const { &[p(20)] }, &["high", "low", "close", "volume"])
             .accumulating()
             .step()
 
-            .lookback(|a| m1(n(a, 0))),
+            .lookback(|a| m1(n(a, 0))) }
         // chop's TR sum needs one prior close, so it warms up one bar past the window.
-        ("chop", None) => line(const { &[p2_req()] }, &["high", "low", "close"]).lookback(|a| n(a, 0)),
+        ("chop", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["high", "low", "close"]).lookback(|a| n(a, 0)) }
         // kst's slowest term is SMA15 over ROC30: 30 + 15 - 1.
-        ("kst", None) => line(&[], &["close"]).accumulating().step().fixed_lookback(44),
-        ("emv", None) => line(const { &[p_req()] }, &["high", "low", "volume"]).accumulating().step().lookback(|a| n(a, 0)),
+        ("kst", &[None]) => { CommandSpec::line(&[], &["close"]).accumulating().step().fixed_lookback(44) }
+        ("emv", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high", "low", "volume"]).accumulating().step().lookback(|a| n(a, 0)) }
         // mass_index: EMA9 of EMA9 warms up at 2*(9-1)=16, then the n-sum adds n-1.
-        ("mass_index", None) => line(const { &[p(25)] }, &["high", "low"]).recursive().resume_inputs(|a| n(a, 0)).step().lookback(|a| 15 + n(a, 0)),
-        ("efi", None) => line(const { &[p(13)] }, &["close", "volume"]).recursive().step().lookback(|a| n(a, 0)),
-        ("tsi", None) => line(const { &[p(25), p(13)] }, &["close"]).recursive().step().lookback(|a| n(a, 0) + n(a, 1) - 1),
+        ("mass_index", &[None]) => { CommandSpec::line(const { &[p(25)] }, &["high", "low"]).recursive().resume_inputs(|a| n(a, 0)).step().lookback(|a| 15 + n(a, 0)) }
+        ("efi", &[None]) => { CommandSpec::line(const { &[p(13)] }, &["close", "volume"]).recursive().step().lookback(|a| n(a, 0)) }
+        ("tsi", &[None]) => { CommandSpec::line(const { &[p(25), p(13)] }, &["close"]).recursive().step().lookback(|a| n(a, 0) + n(a, 1) - 1) }
         // crsi averages RSI(close) (rsi_len), RSI(streak) (streak_len; the streak starts
         // at bar 0) and the percent rank of ROC1 over rank_len prior values (rank_len+1).
-        ("crsi", None) => line(const { &[p(3), p(2), p(100)] }, &["close"])
+        ("crsi", &[None]) => { CommandSpec::line(const { &[p(3), p(2), p(100)] }, &["close"])
             .recursive().step().reads_past_lookback()
-            .lookback(|a| n(a, 0).max(n(a, 1)).max(n(a, 2) + 1)),
+            .lookback(|a| n(a, 0).max(n(a, 1)).max(n(a, 2) + 1)) }
         // Group E formula-equivalent wrappers (China-market names): bias ≡ ppo:1,N,0 (the
         // slow SMA_N gates it); dma's DDD line = SMA(fast) − SMA(slow), positional as 通达信
         // (≡ apo:fast,slow,0 for fast ≤ slow), with AMA = the M-period SMA of that line.
-        ("bias", None) => line(const { &[p(6)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("dma", None) => line(const { &[p(10), p(50)] }, &["close"])
+        ("bias", &[None]) => { CommandSpec::line(const { &[p(6)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
+        ("dma", &[None]) => { CommandSpec::line(const { &[p(10), p(50)] }, &["close"])
             .accumulating()
             .step()
             .projected_difference()
-            .lookback(|a| m1(n(a, 0).max(n(a, 1)))),
-        ("dma", Some("ama")) => line(const { &[p(10), p(50), p(10)] }, &["close"])
+            .lookback(|a| m1(n(a, 0).max(n(a, 1)))) }
+        ("dma", &[Some("ama")]) => { CommandSpec::line(const { &[p(10), p(50), p(10)] }, &["close"])
             .accumulating()
             .step()
             .projected_difference()
-            .lookback(|a| m1(n(a, 0).max(n(a, 1))) + m1(n(a, 2))),
+            .lookback(|a| m1(n(a, 0).max(n(a, 1))) + m1(n(a, 2))) }
         // Group B convention-sensitive indicators. +VM/−VM/TR each need
         // one prior bar, so the n-sum warms up at bar n.
-        ("vortex", Some("plus" | "minus")) => line(const { &[p(14)] }, &["high", "low", "close"]).lookback(|a| n(a, 0)),
+        ("vortex", &[Some("plus"), Some("minus")]) => { CommandSpec::line(const { &[p(14)] }, &["high", "low", "close"]).lookback(|a| n(a, 0)) }
         // brar AR (H−O, O−L) has no prior-bar term (n−1); BR (vs prior close) has one (n).
-        ("brar", Some("ar")) => line(const { &[p(26)] }, &["open", "high", "low"]).lookback(|a| m1(n(a, 0))),
-        ("brar", Some("br")) => line(const { &[p(26)] }, &["high", "low", "close"]).lookback(|a| n(a, 0)),
+        ("brar", &[Some("ar")]) => { CommandSpec::line(const { &[p(26)] }, &["open", "high", "low"]).lookback(|a| m1(n(a, 0))) }
+        ("brar", &[Some("br")]) => { CommandSpec::line(const { &[p(26)] }, &["high", "low", "close"]).lookback(|a| n(a, 0)) }
         // up/down/flat volume is classified vs the prior close, so the n-sum warms up at n.
-        ("vr", None) => line(const { &[p(26)] }, &["close", "volume"]).accumulating().step().lookback(|a| n(a, 0)),
+        ("vr", &[None]) => { CommandSpec::line(const { &[p(26)] }, &["close", "volume"]).accumulating().step().lookback(|a| n(a, 0)) }
         // coppock: wma_period, roc_long, roc_short — the longer ROC plus the WMA warm-up.
-        ("coppock", None) => line(const { &[p(10), p(14), p(11)] }, &["close"])
+        ("coppock", &[None]) => { CommandSpec::line(const { &[p(10), p(14), p(11)] }, &["close"])
             .accumulating()
             .step()
 
-            .lookback(|a| n(a, 1).max(n(a, 2)) + m1(n(a, 0))),
+            .lookback(|a| n(a, 1).max(n(a, 2)) + m1(n(a, 0))) }
         // relative_vigor: swma4 (3) + SMAₙ (n−1) = n+2; the signal adds another swma4 (3).
-        ("relative_vigor", None) => line(const { &[p(10)] }, &["open", "high", "low", "close"])
+        ("relative_vigor", &[None]) => { CommandSpec::line(const { &[p(10)] }, &["open", "high", "low", "close"])
             .accumulating()
             .step()
-            .lookback(|a| n(a, 0) + 2),
-        ("relative_vigor", Some("signal")) => line(const { &[p(10)] }, &["open", "high", "low", "close"])
+            .lookback(|a| n(a, 0) + 2) }
+        ("relative_vigor", &[Some("signal")]) => { CommandSpec::line(const { &[p(10)] }, &["open", "high", "low", "close"])
             .accumulating()
             .step()
-            .lookback(|a| n(a, 0) + 5),
+            .lookback(|a| n(a, 0) + 5) }
         // dkx's DKX line is a fixed 20-period weighted MA (no args, 19); the MADKX signal
         // adds SMA_m (m−1).
-        ("dkx", None) => line(&[], &["open", "high", "low", "close"]).accumulating().step().fixed_lookback(19),
-        ("dkx", Some("ma")) => line(const { &[p(10)] }, &["open", "high", "low", "close"])
+        ("dkx", &[None]) => { CommandSpec::line(&[], &["open", "high", "low", "close"]).accumulating().step().fixed_lookback(19) }
+        ("dkx", &[Some("ma")]) => { CommandSpec::line(const { &[p(10)] }, &["open", "high", "low", "close"])
             .accumulating()
             .step()
-            .lookback(|a| 18 + n(a, 0)),
-        ("wvad", None) => line(const { &[p(24)] }, &["open", "high", "low", "close", "volume"])
+            .lookback(|a| 18 + n(a, 0)) }
+        ("wvad", &[None]) => { CommandSpec::line(const { &[p(24)] }, &["open", "high", "low", "close", "volume"])
             .accumulating()
             .step()
-            .lookback(|a| m1(n(a, 0))),
+            .lookback(|a| m1(n(a, 0))) }
         // cdp: five intraday levels from the prior bar (no window parameter).
-        ("cdp", None | Some("ah" | "nh" | "nl" | "al")) => line(&[], &["high", "low", "close"]).fixed_lookback(1),
+        ("cdp", &[None, Some("ah"), Some("nh"), Some("nl"), Some("al")]) => { CommandSpec::line(&[], &["high", "low", "close"]).fixed_lookback(1) }
         // mike: six support/resistance lines — all required sub-commands, no primary line;
         // TYP±range is gated by the n-day HH/LL; strongr/strongs depend only on high and low.
-        ("mike", Some("weakr" | "midr" | "weaks" | "mids")) => {
-            line(const { &[p_req()] }, &["high", "low", "close"]).lookback(|a| m1(n(a, 0)))
+        ("mike", &[Some("weakr"), Some("midr"), Some("weaks"), Some("mids")]) => {
+            CommandSpec::line(const { &[p_req()] }, &["high", "low", "close"]).lookback(|a| m1(n(a, 0)))
         }
-        ("mike", Some("strongr" | "strongs")) => {
-            line(const { &[p_req()] }, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 0)))
+        ("mike", &[Some("strongr"), Some("strongs")]) => {
+            CommandSpec::line(const { &[p_req()] }, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 0)))
         }
         // keltner: middle = EMA(close) (ema_period only); bands add atr_period + multiplier
         // and also wait for the ATR.
-        ("keltner", None) => line(const { &[p(20)] }, &["close"]).recursive().step().lookback(|a| m1(n(a, 0))),
-        ("keltner", Some("upper" | "lower")) => {
-            line(const { &[p(20), p(10), mult(2.0)] }, &["high", "low", "close"])
+        ("keltner", &[None]) => { CommandSpec::line(const { &[p(20)] }, &["close"]).recursive().step().lookback(|a| m1(n(a, 0))) }
+        ("keltner", &[Some("upper"), Some("lower")]) => {
+            CommandSpec::line(const { &[p(20), p(10), mult(2.0)] }, &["high", "low", "close"])
                 .recursive()
                 .step()
             .resume_inputs(|_| Rows(0))
@@ -321,247 +320,276 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         }
         // stoch_momentum: k (HH/LL), d (double-EMA smoothing), signal (EMA of SMI): HH/LL
         // (k−1) + the double EMA_d (2·(d−1)); the signal adds EMA_signal.
-        ("stoch_momentum", None) => line(const { &[p(10), p(3), p(3)] }, &["high", "low", "close"])
+        ("stoch_momentum", &[None]) => { CommandSpec::line(const { &[p(10), p(3), p(3)] }, &["high", "low", "close"])
             .recursive().rows().reads_past_lookback()
             .resume_inputs(|a| m1(n(a, 0)))
-            .lookback(|a| m1(n(a, 0)) + 2 * m1(n(a, 1))),
-        ("stoch_momentum", Some("signal")) => line(const { &[p(10), p(3), p(3)] }, &["high", "low", "close"])
+            .lookback(|a| m1(n(a, 0)) + 2 * m1(n(a, 1))) }
+        ("stoch_momentum", &[Some("signal")]) => { CommandSpec::line(const { &[p(10), p(3), p(3)] }, &["high", "low", "close"])
             .recursive().rows().reads_past_lookback()
             .resume_inputs(|a| m1(n(a, 0)))
-            .lookback(|a| m1(n(a, 0)) + 2 * m1(n(a, 1)) + m1(n(a, 2))),
+            .lookback(|a| m1(n(a, 0)) + 2 * m1(n(a, 1)) + m1(n(a, 2))) }
         // ttm_squeeze: period, Bollinger σ-multiplier, Keltner range-multiplier. The
         // momentum's linreg over the n-bar delta (itself gated at n−1) warms up at
         // 2·(n−1); the squeeze flag waits for SMAₙ(TR) (n).
-        ("ttm_squeeze", None) => line(const { &[p2(20), mult(2.0), mult(1.5)] }, &["high", "low", "close"])
-            .accumulating()
-            .lookback(|a| 2 * m1(n(a, 0))),
-        ("ttm_squeeze", Some("on")) => line(const { &[p2(20), mult(2.0), mult(1.5)] }, &["high", "low", "close"])
-            .accumulating()
-            .lookback(|a| n(a, 0)),
+        ("ttm_squeeze", &[None]) => { CommandSpec::line(const { &[p2(20), mult(2.0), mult(1.5)] }, &["high", "low", "close"])
+            .accumulating().bounded_batch()
+            .lookback(|a| 2 * m1(n(a, 0))) }
+        ("ttm_squeeze", &[Some("on")]) => { CommandSpec::line(const { &[p2(20), mult(2.0), mult(1.5)] }, &["high", "low", "close"])
+            .accumulating().bounded_batch()
+            .lookback(|a| n(a, 0)) }
         // pivot_points: PP plus the R1/R2/R3 / S1/S2/S3 levels, all from the prior bar.
-        ("pivot_points", None | Some("r1" | "r2" | "r3" | "s1" | "s2" | "s3")) => {
-            line(&[], &["high", "low", "close"]).fixed_lookback(1)
+        ("pivot_points", &[None, Some("r1"), Some("r2"), Some("r3"), Some("s1"), Some("s2"), Some("s3")]) => {
+            CommandSpec::line(&[], &["high", "low", "close"]).fixed_lookback(1)
         }
         // ichimoku: tenkan / kijun / senkou_b periods (the displacement is the kijun
         // period): midpoint lines warm up at period−1; the leading spans add the kijun
         // displacement; the lagging span (chikou = close) has none.
-        ("ichimoku", Some("tenkan")) => line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 0))),
-        ("ichimoku", Some("kijun")) => line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 1))),
+        ("ichimoku", &[Some("tenkan")]) => { CommandSpec::line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 0))) }
+        ("ichimoku", &[Some("kijun")]) => { CommandSpec::line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 1))) }
         // senkou_a averages tenkan and kijun: the longer of the two, displaced.
-        ("ichimoku", Some("senkou_a")) => {
-            line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 0).max(n(a, 1))) + n(a, 1))
+        ("ichimoku", &[Some("senkou_a")]) => {
+            CommandSpec::line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 0).max(n(a, 1))) + n(a, 1))
         }
-        ("ichimoku", Some("senkou_b")) => {
-            line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 2)) + n(a, 1))
+        ("ichimoku", &[Some("senkou_b")]) => {
+            CommandSpec::line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 2)) + n(a, 1))
         }
-        ("ichimoku", Some("chikou")) => line(ICHIMOKU, &["high", "low", "close"]).read_slots(2..3),
+        ("ichimoku", &[Some("chikou")]) => { CommandSpec::line(ICHIMOKU, &["high", "low", "close"]).read_slots(2..3) }
         // wad: cumulative, no parameters. asi: Wilder's limit-move scaling `t` — the
         // formula divides by it, so it must be strictly positive. Both cumulative
         // (lookback 0), carrying a running line.
-        ("wad", None) => line(&[], &["high", "low", "close"]).recursive().step(),
-        ("asi", None) => line(const { &[fgt(3.0, 0.0)] }, &["open", "high", "low", "close"]).recursive().step(),
+        ("wad", &[None]) => { CommandSpec::line(&[], &["high", "low", "close"]).recursive().step() }
+        ("asi", &[None]) => { CommandSpec::line(const { &[fgt(3.0, 0.0)] }, &["open", "high", "low", "close"]).recursive().step() }
         // supertrend: ATR period + band multiplier (shared by the line and direction);
         // it seeds with its ATR.
-        ("supertrend", None | Some("direction")) => line(const { &[p(10), mult(3.0)] }, &["high", "low", "close"])
+        ("supertrend", &[None, Some("direction")]) => { CommandSpec::line(const { &[p(10), mult(3.0)] }, &["high", "low", "close"])
             .recursive()
             .step()
             .resume_inputs(|_| Rows(0))
-            .lookback(|a| n(a, 0)),
-        ("style", Some("bullish" | "bearish")) => line(&[], &["open", "close"]),
-        // Candlestick patterns (style.<pattern> / cdl.<pattern>) — validated against the
-        // compute layer's pattern registry, so new patterns need no change here; each
-        // warms up over its candle-settings average period. Patterns taking a
-        // `penetration` ratio accept one optional Float arg (default 0.5, non-negative —
-        // TA-Lib's domain).
-        ("style", Some(pat)) => {
-            // One registry lookup: an unknown pattern is a `None` spec (a "no such
-            // sub-command" error). `bullish`/`bearish` are handled by the arm above.
-            let (pattern, lookback) = candle_column_pattern(pat)?;
-            let args = match pattern {
-                CandleColumnPattern::Penetration { default, .. } => vec![fmin(default, 0.0)],
-                CandleColumnPattern::Plain(_) => vec![],
-            };
-            CommandSpec::owned(Cow::Owned(args), &["open", "high", "low", "close"]).fixed_lookback(lookback)
-        }
+            .lookback(|a| n(a, 0)) }
+        ("style", &[Some("bullish"), Some("bearish")]) => { CommandSpec::line(&[], &["open", "close"]) }
         // repeat: consecutive-True run length (>= 1; 0 underflowed the kernel) of its
         // required condition operand.
-        ("repeat", None) => line(const { &[p(1)] }, &[""]).position_clock().lookback(|a| m1(n(a, 0))),
+        ("repeat", &[None]) => { CommandSpec::line(const { &[p(1)] }, &[""]).position_clock().lookback(|a| m1(n(a, 0))) }
         // change: % change over a window spanning `period` bars — `period` 2 compares with
         // the previous bar; 1 compares a bar with itself (identically 0), 0 underflowed
         // the kernel, so the domain is >= 2.
-        ("change", None) => line(const { &[p2(2)] }, &["close"]).step().lookback(|a| m1(n(a, 0))),
-        ("mom" | "roc" | "rocp" | "rocr" | "rocr100", None) => {
-            line(const { &[p_req()] }, &["close"]).step().lookback(|a| n(a, 0))
+        ("change", &[None]) => { CommandSpec::line(const { &[p2(2)] }, &["close"]).step().lookback(|a| m1(n(a, 0))) }
+        ("mom" | "roc" | "rocp" | "rocr" | "rocr100", &[None]) => {
+            CommandSpec::line(const { &[p_req()] }, &["close"]).step().lookback(|a| n(a, 0))
         }
-        ("midpoint", None) => line(const { &[p_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
-        ("midprice", None) => line(const { &[p_req()] }, &["high", "low"]).lookback(|a| m1(n(a, 0))),
-        ("willr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).step().lookback(|a| m1(n(a, 0))),
-        ("cmo", None) => line(const { &[p_req()] }, &["close"]).recursive().step().lookback(|a| n(a, 0)),
+        ("midpoint", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"]).lookback(|a| m1(n(a, 0))) }
+        ("midprice", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high", "low"]).lookback(|a| m1(n(a, 0))) }
+        ("willr", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high", "low", "close"]).step().lookback(|a| m1(n(a, 0))) }
+        ("cmo", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"]).recursive().step().lookback(|a| n(a, 0)) }
         // cci: window >= 2 — at 1 the numerator (TP - SMA(TP,1)) is identically zero, a
         // constant no-signal column.
-        ("cci", None) => line(const { &[p2_req()] }, &["high", "low", "close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("imi", None) => line(const { &[p_req()] }, &["open", "close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("trix", None) => line(const { &[p_req()] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| 3 * m1(n(a, 0)) + 1),
-        ("mfi", None) => line(const { &[p_req()] }, &["high", "low", "close", "volume"])
+        ("cci", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["high", "low", "close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
+        ("imi", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["open", "close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
+        ("trix", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| 3 * m1(n(a, 0)) + 1) }
+        ("mfi", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high", "low", "close", "volume"])
             .accumulating()
             .step()
-            .lookback(|a| n(a, 0)),
-        ("ultosc", None) => line(const { &[p(7), p(14), p(28)] }, &["high", "low", "close"])
+            .lookback(|a| n(a, 0)) }
+        ("ultosc", &[None]) => { CommandSpec::line(const { &[p(7), p(14), p(28)] }, &["high", "low", "close"])
             .accumulating()
             .step()
-            .lookback(|a| n(a, 0).max(n(a, 1)).max(n(a, 2))),
+            .lookback(|a| n(a, 0).max(n(a, 1)).max(n(a, 2))) }
         // stoch: fastk_period, slowk_period, slowk_matype, slowd_period, slowd_matype — %K
         // (fastk-1) then the matype-MA smoothing stage(s); each line reads its own stages.
-        ("stoch", Some("k")) => line(STOCH, &["high", "low", "close"])
+        ("stoch", &[Some("k")]) => { CommandSpec::line(STOCH, &["high", "low", "close"])
             .averages(&[(1, 2)])
             .rows()
             .resume_inputs(|a| m1(n(a, 0)) + ma_input_reach(a, 1, 2))
-            .lookback(|a| m1(n(a, 0)) + gml(a, 1, 2)),
-        ("stoch", Some("d")) => line(STOCH, &["high", "low", "close"])
+            .lookback(|a| m1(n(a, 0)) + gml(a, 1, 2)) }
+        ("stoch", &[Some("d")]) => { CommandSpec::line(STOCH, &["high", "low", "close"])
             .averages(&[(1, 2), (3, 4)])
             .rows()
             .resume_inputs(|a| m1(n(a, 0)) + ma_input_reach(a, 1, 2))
-            .lookback(|a| m1(n(a, 0)) + gml(a, 1, 2) + gml(a, 3, 4)),
+            .lookback(|a| m1(n(a, 0)) + gml(a, 1, 2) + gml(a, 3, 4)) }
         // stochf: fastk_period, fastd_period, fastd_matype. %K is a pure window (its D
         // smoothing is not its input); %D averages it.
-        ("stochf", Some("k")) => line(STOCHF, &["high", "low", "close"]).lookback(|a| m1(n(a, 0))),
-        ("stochf", Some("d")) => line(STOCHF, &["high", "low", "close"])
+        ("stochf", &[Some("k")]) => { CommandSpec::line(STOCHF, &["high", "low", "close"]).lookback(|a| m1(n(a, 0))) }
+        ("stochf", &[Some("d")]) => { CommandSpec::line(STOCHF, &["high", "low", "close"])
             .averages(&[(1, 2)])
             .rows()
             .resume_inputs(|a| m1(n(a, 0)) + ma_input_reach(a, 1, 2))
-            .lookback(|a| m1(n(a, 0)) + gml(a, 1, 2)),
+            .lookback(|a| m1(n(a, 0)) + gml(a, 1, 2)) }
         // stochrsi: rsi_period, fastk_period, fastd_period, fastd_matype — the RSI lookback
         // plus the %K window, then the d-line MA. Every MA type resumes.
-        ("stochrsi", Some("k")) => line(STOCHRSI, &["close"])
+        ("stochrsi", &[Some("k")]) => { CommandSpec::line(STOCHRSI, &["close"])
             .recursive()
             .resume_rows(1)
             .rows()
-            .lookback(|a| n(a, 0) + m1(n(a, 1))),
-        ("stochrsi", Some("d")) => line(STOCHRSI, &["close"])
+            .lookback(|a| n(a, 0) + m1(n(a, 1))) }
+        ("stochrsi", &[Some("d")]) => { CommandSpec::line(STOCHRSI, &["close"])
             .recursive()
             .resume_inputs(|a| {
                 let d = ind::MaStage::new(n(a, 2).0, n(a, 3).0).expect("bound %D average");
                 (m1(n(a, 1)) + Rows(d.reach())).max(Rows(1))
             })
             .rows()
-            .lookback(|a| n(a, 0) + m1(n(a, 1)) + gml(a, 2, 3)),
+            .lookback(|a| n(a, 0) + m1(n(a, 1)) + gml(a, 2, 3)) }
         // ±DM seed at bar `period - 1`, but never bar 0 (period 1 seeds at bar 1).
-        ("plus_dm" | "minus_dm", None) => line(const { &[p_req()] }, &["high", "low"])
+        ("plus_dm" | "minus_dm", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high", "low"])
             .recursive()
             .step()
-            .lookback(|a| Rows(ind::wilder_seed_bar(a[0].as_usize()).unwrap_or(0))),
-        ("plus_di" | "minus_di" | "dx", None) => {
-            line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().lookback(|a| n(a, 0))
+            .lookback(|a| Rows(ind::wilder_seed_bar(a[0].as_usize()).unwrap_or(0))) }
+        ("plus_di" | "minus_di" | "dx", &[None]) => {
+            CommandSpec::line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().lookback(|a| n(a, 0))
         }
-        ("adx", None) => line(const { &[p_req()] }, &["high", "low", "close"])
-            .recursive().resume_rows(1).step().lookback(|a| 2 * n(a, 0) - 1),
-        ("adxr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().lookback(|a| 3 * n(a, 0) - 2),
+        ("adx", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high", "low", "close"])
+            .recursive().resume_rows(1).step().lookback(|a| 2 * n(a, 0) - 1) }
+        ("adxr", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().lookback(|a| 3 * n(a, 0) - 2) }
         // aroon / aroonosc: window >= 2 — at 1 the lines are identically 100 (the extreme
         // is always "this bar"), a constant no-signal column.
-        ("aroon", Some("up" | "down")) => line(const { &[p2_req()] }, &["high", "low"]).lookback(|a| n(a, 0)),
-        ("aroonosc", None) => line(const { &[p2_req()] }, &["high", "low"]).lookback(|a| n(a, 0)),
-        ("sum", None) => line(const { &[p_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
+        ("aroon", &[Some("up"), Some("down")]) => { CommandSpec::line(const { &[p2_req()] }, &["high", "low"]).lookback(|a| n(a, 0)) }
+        ("aroonosc", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["high", "low"]).lookback(|a| n(a, 0)) }
+        ("sum", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
         // The index family emits absolute positions, from an incremental extreme tracker.
-        ("maxindex" | "minindex", None) => line(const { &[p_req()] }, &["close"])
+        ("maxindex" | "minindex", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["close"])
             .position()
             .reads_past_lookback()
             .step()
-            .lookback(|a| m1(n(a, 0))),
-        ("minmaxindex", Some("min" | "max")) => line(const { &[p_req()] }, &["close"])
+            .lookback(|a| m1(n(a, 0))) }
+        ("minmaxindex", &[Some("min"), Some("max")]) => { CommandSpec::line(const { &[p_req()] }, &["close"])
             .position()
             .reads_past_lookback()
             .step()
-            .lookback(|a| m1(n(a, 0))),
-        ("minmax", Some("min" | "max")) => line(const { &[p_req()] }, &["close"])
-            .lookback(|a| m1(n(a, 0))).step(),
-        ("natr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)),
-        ("bop", None) => line(&[], &["open", "high", "low", "close"]).step(),
+            .lookback(|a| m1(n(a, 0))) }
+        ("minmax", &[Some("min"), Some("max")]) => { CommandSpec::line(const { &[p_req()] }, &["close"])
+            .lookback(|a| m1(n(a, 0))).step() }
+        ("natr", &[None]) => { CommandSpec::line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)) }
+        ("bop", &[None]) => { CommandSpec::line(&[], &["open", "high", "low", "close"]).step() }
         // Linear-regression family: window >= 2 (a regression slope requires at least two points).
-        (
-            "linearreg" | "linearreg_slope" | "linearreg_intercept" | "linearreg_angle" | "tsf",
-            None,
-        ) => line(const { &[p2_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
+        ("linearreg" | "linearreg_slope" | "linearreg_intercept" | "linearreg_angle" | "tsf", &[None]) => { CommandSpec::line(const { &[min_req(volas_compute::LINEAR_REGRESSION_MIN_PERIOD)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
         // correl / beta: correlation / regression over >= 2 samples (the single-sample
         // variance is zero, so the statistic is 0/0). The first series defaults to close;
         // the second is required.
-        ("correl", None) => line(const { &[p2_req()] }, &["close", ""]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("beta", None) => line(const { &[p2_req()] }, &["close", ""]).accumulating().step().lookback(|a| n(a, 0)),
+        ("correl", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close", ""]).accumulating().step().lookback(|a| m1(n(a, 0))) }
+        ("beta", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close", ""]).accumulating().step().lookback(|a| n(a, 0)) }
         // var / stddev: window >= 2 — the (population) variance of one sample is
         // identically zero, a constant no-signal column. (TA-Lib allows var:1; volas
         // rejects it because no output can be computed.) stddev's second arg is the
         // sign-free deviation multiplier.
-        ("var", None) => line(const { &[p2_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("stddev", None) => line(const { &[p2_req(), mult(1.0)] }, &["close"])
+        ("var", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
+        ("stddev", &[None]) => { CommandSpec::line(const { &[p2_req(), mult(1.0)] }, &["close"])
             .accumulating()
             .step()
-            .lookback(|a| m1(n(a, 0))),
+            .lookback(|a| m1(n(a, 0))) }
         // Rolling statistics promoted to directives (single kernel source with the
         // rolling API; observation clock by default, positional when window_basis="rows").
-        ("median" | "rank" | "sem", None) => line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))),
+        ("median" | "rank" | "sem", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))) }
         // quantile: window, then the quantile level in [0, 1].
-        ("quantile", None) => line(const { &[p2_req(), frange(0.5, 0.0, 1.0)] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))),
+        ("quantile", &[None]) => { CommandSpec::line(const { &[p2_req(), frange(0.5, 0.0, 1.0)] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))) }
         // skew / kurt are undefined below 3 / 4 samples (no all-NA columns).
-        ("skew", None) => line(
+        ("skew", &[None]) => { CommandSpec::line(
             const { &[Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(3) }] },
             &["close"],
         )
         .rows()
         .resume_rows(0)
-        .lookback(|a| m1(n(a, 0))),
-        ("kurt", None) => line(
+        .lookback(|a| m1(n(a, 0))) }
+        ("kurt", &[None]) => { CommandSpec::line(
             const { &[Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(4) }] },
             &["close"],
         )
         .rows()
         .resume_rows(0)
-        .lookback(|a| m1(n(a, 0))),
+        .lookback(|a| m1(n(a, 0))) }
         // TradingView oscillators / dispersion. cog / rci / dev / mode follow the
         // windowed-stat family (period required, >= 2). iii is pointwise (no arg).
-        ("cog", None) => line(const { &[p2_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("rci", None) => line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))),
-        ("dev" | "mode", None) => line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))),
-        ("iii", None) => line(&[], &["high", "low", "close", "volume"]),
+        ("cog", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
+        ("rci", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))) }
+        ("dev" | "mode", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))) }
+        ("iii", &[None]) => { CommandSpec::line(&[], &["high", "low", "close", "volume"]) }
         // kcw = 2·mult·ATR/EMA, mirroring the keltner band parameters: the EMA warms up at
         // ema_period−1, the ATR at atr_period; it continues their pair of states.
-        ("kcw", None) => line(const { &[p(20), p(10), mult(2.0)] }, &["high", "low", "close"])
+        ("kcw", &[None]) => { CommandSpec::line(const { &[p(20), p(10), mult(2.0)] }, &["high", "low", "close"])
             .recursive()
             .step()
             .resume_inputs(|_| Rows(0))
-            .lookback(|a| m1(n(a, 0)).max(n(a, 1))),
+            .lookback(|a| m1(n(a, 0)).max(n(a, 1))) }
         // fractal pivots: leftbars, rightbars (both required, >= 1) — a pivot is confirmed
         // `rightbars` after a point needing `leftbars` of history.
-        ("pivothigh", None) => line(const { &[p_req(), p_req()] }, &["high"]).lookback(|a| n(a, 0) + n(a, 1)),
-        ("pivotlow", None) => line(const { &[p_req(), p_req()] }, &["low"]).lookback(|a| n(a, 0) + n(a, 1)),
-        ("obv", None) => line(&[], &["close", "volume"]).recursive().step(),
-        ("ad", None) => line(&[], &["high", "low", "close", "volume"]).recursive().resume_rows(0).step(),
+        ("pivothigh", &[None]) => { CommandSpec::line(const { &[p_req(), p_req()] }, &["high"]).lookback(|a| n(a, 0) + n(a, 1)) }
+        ("pivotlow", &[None]) => { CommandSpec::line(const { &[p_req(), p_req()] }, &["low"]).lookback(|a| n(a, 0) + n(a, 1)) }
+        ("obv", &[None]) => { CommandSpec::line(&[], &["close", "volume"]).recursive().step() }
+        ("ad", &[None]) => { CommandSpec::line(&[], &["high", "low", "close", "volume"]).recursive().resume_rows(0).step() }
         // adosc: fast EMA period, slow EMA period.
-        ("adosc", None) => line(const { &[p(3), p(10)] }, &["high", "low", "close", "volume"])
+        ("adosc", &[None]) => { CommandSpec::line(const { &[p(3), p(10)] }, &["high", "low", "close", "volume"])
             .recursive()
             .resume_inputs(|a| m1(n(a, 0).max(n(a, 1))))
             .rows()
-            .lookback(|a| m1(n(a, 0).max(n(a, 1)))),
-        ("avgprice", None) => line(&[], &["open", "high", "low", "close"]).step(),
-        ("medprice", None) => line(&[], &["high", "low"]).step(),
-        ("typprice" | "wclprice", None) => line(&[], &["high", "low", "close"]).step(),
+            .lookback(|a| m1(n(a, 0).max(n(a, 1)))) }
+        ("avgprice", &[None]) => { CommandSpec::line(&[], &["open", "high", "low", "close"]).step() }
+        ("medprice", &[None]) => { CommandSpec::line(&[], &["high", "low"]).step() }
+        ("typprice" | "wclprice", &[None]) => { CommandSpec::line(&[], &["high", "low", "close"]).step() }
         // Hilbert-transform cycle suite: a single price series, no numeric args (MAMA
         // takes fast/slow limits); fixed warm-up — DCPERIOD / PHASOR / MAMA 32, the
         // phase-dependent DCPHASE / SINE / TRENDLINE / TRENDMODE 63.
-        ("ht_dcperiod", None) => line(&[], &["close"]).recursive().resume_rows(32).step().fixed_lookback(32),
-        ("ht_phasor", None | Some("quadrature")) => {
-            line(&[], &["close"]).recursive().resume_rows(32).rows().fixed_lookback(32)
+        ("ht_dcperiod", &[None]) => { CommandSpec::line(&[], &["close"]).recursive().resume_rows(32).step().fixed_lookback(32) }
+        ("ht_phasor", &[None, Some("quadrature")]) => {
+            CommandSpec::line(&[], &["close"]).recursive().resume_rows(32).rows().fixed_lookback(32)
         }
-        ("ht_dcphase" | "ht_trendline" | "ht_trendmode", None) | ("ht_sine", None | Some("leadsine")) => {
-            line(&[], &["close"]).recursive().resume_rows(63).rows().fixed_lookback(63)
+        ("ht_dcphase" | "ht_trendline" | "ht_trendmode", &[None]) => {
+            CommandSpec::line(&[], &["close"]).recursive().resume_rows(63).rows().fixed_lookback(63)
+        }
+        ("ht_sine", &[None, Some("leadsine")]) => {
+            CommandSpec::line(&[], &["close"]).recursive().resume_rows(63).rows().fixed_lookback(63)
         }
         // mama: fast limit, slow limit — TA-Lib's domain [0.01, 0.99]; outside it the
         // adaptive alpha degenerates and the output is all-NaN.
-        ("mama", None | Some("fama")) => line(const { &[frange(0.5, 0.01, 0.99), frange(0.05, 0.01, 0.99)] }, &["close"])
+        ("mama", &[None, Some("fama")]) => { CommandSpec::line(const { &[frange(0.5, 0.01, 0.99), frange(0.05, 0.01, 0.99)] }, &["close"])
             .recursive()
             .resume_rows(32)
             .step()
-            .fixed_lookback(32),
-        _ => return None,
-    })
+            .fixed_lookback(32) }
+        }
+    };
+}
+
+macro_rules! resolve_specs {
+    (($name:ident, $sub:ident); $(($($key:literal)|+, $outputs:expr) => $spec:block)*) => {{
+        match $name {
+            $($($key)|+ if $outputs.contains(&$sub) => Some($spec),)*
+            "style" => $sub.and_then(candle_spec),
+            _ => None,
+        }
+    }};
+}
+
+macro_rules! output_groups {
+    (($name:ident, $sub:ident); $(($($key:literal)|+, $outputs:expr) => $spec:block)*) => {
+        &[$((&[$($key),+] as &[&str], $outputs as &[Option<&str>])),*]
+    };
+}
+
+/// Look up a canonical output. Binding uses this same dispatch to reject unknown outputs.
+pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
+    command_outputs!(resolve_specs, name, sub)
+}
+
+/// Enumerable canonical outputs, including Compute's candle pattern registry.
+#[doc(hidden)]
+pub fn canonical_outputs() -> impl Iterator<Item = (&'static str, Option<&'static str>)> {
+    const GROUPS: &[(&[&str], &[Option<&str>])] = command_outputs!(output_groups, name, sub);
+    GROUPS.iter().flat_map(|(names, outputs)| {
+        names.iter().flat_map(move |&name| outputs.iter().map(move |&sub| (name, sub)))
+    }).chain(volas_compute::metadata::CANDLE_PATTERNS.iter().map(|&sub| ("style", Some(sub))))
+}
+
+// Candlestick patterns (style.<pattern> / cdl.<pattern>) — validated against the
+// compute layer's pattern registry, so new patterns need no change here; each
+// warms up over its candle-settings average period. Patterns taking a
+// `penetration` ratio accept one optional Float arg (default 0.5, non-negative —
+// TA-Lib's domain).
+fn candle_spec(pat: &str) -> Option<CommandSpec> {
+    let (pattern, lookback) = candle_column_pattern(pat)?;
+    let args = match pattern {
+        CandleColumnPattern::Penetration { default, .. } => vec![fmin(default, 0.0)],
+        CandleColumnPattern::Plain(_) => vec![],
+    };
+    Some(CommandSpec::owned(Cow::Owned(args), &["open", "high", "low", "close"]).fixed_lookback(lookback))
 }
 
 /// ichimoku's tenkan / kijun / senkou_b periods.

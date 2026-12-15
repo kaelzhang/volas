@@ -4,6 +4,8 @@ This page covers the CSV reader, datetime parser, directive helpers, and timezon
 database lookup. The classes are documented in the
 [DataFrame API](dataframe-api.md) and the [Series API](series-api.md).
 
+<a id="read_csv"></a>
+
 ## read_csv(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None, *, nan_to_na=None) -> DataFrame
 
 A top-level function that reads a CSV file into a `DataFrame`, inferring per-column
@@ -24,7 +26,9 @@ dtypes — a fast, pandas-subset CSV reader.
   third column. Empty fields get `Unnamed: {position}` (zero-based) after the
   explicit names are resolved, with a suffix if needed.
 - **parse_dates?** `list[str] | None = None` column names to parse into datetime
-  columns. The text `NaT` is case-insensitive and gives a missing cell.
+  columns. The text `NaT` is case-insensitive and gives a missing cell. Calendar
+  and decimal epoch text with a nonzero sub-nanosecond fraction raises
+  `PrecisionLossError`, even outside the representable range.
 - **index_col?** `str | int | None = None` a column name or integer position to move
   into the row index; applied *after* `parse_dates`, so naming a parsed date column
   yields a `DatetimeIndex`. `False`, like `None`, keeps every column as data (the
@@ -33,7 +37,8 @@ dtypes — a fast, pandas-subset CSV reader.
   to type the index by: its index is an empty integer index (an empty datetime
   index when the column is parsed as dates). An index selected from a blank
   header is unnamed. A literal header such as `Unnamed: 0` stays the index name.
-  A label that reads as missing raises `ValueError`.
+  A missing label in a supported index dtype raises `ValueError`. An undeclared
+  all-missing label column can infer `float64` and raise `DTypeError`.
 - **na_values?** `str | list[str] | None = None` extra missing-value tokens. A token
   matches a cell exactly as it is written, as in pandas: surrounding whitespace is
   data, so a `" "` cell is the string `" "` (and makes its column text) unless `' '`
@@ -65,6 +70,8 @@ A file the operating system refuses raises the matching `OSError` subclass, as
 `open` does — `FileNotFoundError` for a missing file, `PermissionError`,
 `IsADirectoryError` — with its `errno` and `filename` (so does `df.to_csv(path)`);
 malformed content raises `ValueError`.
+
+For reading files written by volas, see [CSV round trips](dataframe-api.md#csv-round-trips).
 
 <!-- doc-example: illustrative -->
 ```py
@@ -114,9 +121,11 @@ remains NA. Use `to_datetime` to parse floating epochs. A native floating
 - **errors?** `'raise'` raises `InvalidCastValueError` (a `ValueError`) on valid
   NaN, `PrecisionLossError` (a `ValueError`) on fractional seconds with nonzero
   digits beyond nanosecond precision, and `ValueError` on a failed parse;
-  `'coerce'` marks only those three cases NA. Out-of-range epochs (including
-  `±inf`) raise `OutOfBoundsError` (an `OverflowError`) under both modes. Option
-  validation precedes cell parsing.
+  `'coerce'` marks only those three cases NA. For calendar and decimal epoch
+  text, sub-nanosecond precision takes precedence even beyond the timestamp
+  range. Otherwise, an out-of-range epoch (including `±inf`) raises
+  `OutOfBoundsError` (an `OverflowError`) under both modes. Option validation
+  precedes cell parsing.
 - **nan_to_na?** With `True`, valid input NaN becomes NA before parsing.
 
 Case-insensitive `NaT` text gives a missing cell. Datetime index labels
@@ -251,7 +260,7 @@ class (or `except VolasError`):
 | `VolasError` | `Exception` | Base class for all volas domain exceptions. |
 | `DTypeError` | `TypeError`, `VolasError` | Static dtype, schema or argument-type mismatch decided before reading rows: e.g. exporting a string column to a numeric, bool, or temporal target, exporting a datetime column to `timedelta64`, exporting a float or bool column to `datetime64` or `timedelta64`, passing an incompatible Arrow `requested_schema` to `Series.__arrow_c_array__` / `DataFrame.__arrow_c_stream__`, bare NumPy export of nullable int or bool without `na_value`, passing an incompatible `na_value` (such as `str` for a numeric or temporal target, `int` for a temporal target, or calendar/fixed `timedelta64` unit mismatches including cross-family `NaT`), casting float columns with `astype('datetime64[...]')` or datetime columns with `astype('float64')` / `astype('float32')`, or unsupported scalar/column kinds. |
 | `UnsupportedDTypeError` | `DTypeError` (`TypeError`, `VolasError`) | An unsupported external or requested dtype/schema type, such as an unsupported Arrow column type in `from_arrow` (e.g. `duration('s')`, `w:64`) or an unrecognized dtype specifier. |
-| `OutOfBoundsError` | `OverflowError`, `VolasError` | A present value's magnitude exceeds the target's fixed-width range: `±inf` to integer, fixed-width integer overflow (`int32` / `int64`), integers exceeding the `float16` finite range (`±65504`), finite float past `float16` / `float32` range, or Arrow/datetime timestamp unit conversion overflow or hitting the `i64::MIN` `NaT` sentinel. |
+| `OutOfBoundsError` | `OverflowError`, `VolasError` | A row count, capacity or storage layout exceeds representable bounds, or a present value exceeds its target's range. Examples include `±inf` to integer, fixed-width integer overflow (`int32` / `int64`), integers exceeding the `float16` finite range (`±65504`), finite floats past the `float16` / `float32` range, and timestamp unit conversion overflow or collision with the `i64::MIN` `NaT` sentinel. |
 | `PrecisionLossError` | `ValueError`, `VolasError` | A present value cannot be represented losslessly in the target dtype: an in-range integer goes into a float target (across `astype`, cell writes, `to_numpy`, `fill_into`, `exec(dtype=)` and default exports) and a datetime epoch nanosecond count goes into a float export (`to_numpy`, `fill_into`, default exports; `astype` rejects datetime → float with `DTypeError`) only if the target holds it exactly (every integer within `±2**53` for `float64`, `±2**24` for `float32`, `±2**11` for `float16` is exact; within the target's finite range, values needing more than 53 / 24 / 11 significant bits raise, e.g. `2**60` → `float64` is accepted while `2**53 + 1` raises, whereas integers past `±65504` in `float16` raise `OutOfBoundsError`), or a non-integer float (such as `1.5`) converted to an exact integer target, or a time-unit conversion with a sub-unit remainder (on input ingestion or temporal export / `na_value`). Finite floats past `float32` / `float16` range raise `OutOfBoundsError` (`OverflowError`), in-range floats narrowed to a smaller float dtype keep IEEE nearest rounding, and `-0.0` converts to integer `0`. |
 | `InvalidCastValueError` | `ValueError`, `VolasError` | A present value is illegal in the target domain for a non-magnitude, non-precision reason, such as converting a valid floating-point `NaN` to an integer or `bool` dtype (`astype('bool')` and `to_numpy(dtype='bool')` agree), or writing non-ASCII text to a NumPy `S` byte-string target. |
 | `DirectiveError` | `ValueError`, `VolasError` | Base class for directive errors (`DirectiveSyntaxError` for malformed syntax and `DirectiveValueError` for unknown commands/columns or invalid arguments). See [Directive error handling](directives.md#error-handling). |

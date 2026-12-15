@@ -210,7 +210,7 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
         open_fb.relabelled(&on_grid_utf8, &mut MemoryBudget::host_default()).map(|_| ()),
     );
 
-    // 9. FormingBar::fold_batch / fold_batch_checked / fold_batch_into across all 3 states
+    // Batch publication across unseeded, empty-seed and open states.
     type StateBuilder = (&'static str, fn() -> FormingBar);
     let states: [StateBuilder; 3] = [
         ("Unseeded", make_unseeded),
@@ -240,13 +240,13 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
             let mut b3 = MemoryBudget::host_default();
             let mut b4 = MemoryBudget::host_default();
             assert_same_error(
-                &format!("fold_batch_checked({tag})"),
+                &format!("batch callback validation ({tag})"),
                 capture_checked(&mut make_fb(), empty_df, &Tz::Utc, Some("t"), &mut b3, |_, _| Ok(()))
                     .map(|_| ()),
                 capture_checked(&mut make_fb(), non_empty_df, &Tz::Utc, Some("t"), &mut b4, |_, _| Ok(()))
                     .map(|_| ()),
             );
-            assert_eq!(b3.committed(), 0, "fold_batch_checked({tag}) empty failure leaked budget");
+            assert_eq!(b3.committed(), 0, "batch callback validation ({tag}) empty failure leaked budget");
 
             let mut b5 = MemoryBudget::host_default();
             let mut b6 = MemoryBudget::host_default();
@@ -448,4 +448,83 @@ fn an_explicit_override_for_an_absent_column_is_rejected_at_every_time_entry() {
             assert_eq!(budget.committed(), 0);
     }
     }
+}
+
+#[test]
+fn bound_append_pads_omitted_overrides_and_casts_before_aggregation() {
+    use volas_core::DType;
+
+    let start = DataFrame::new(
+        vec!["close".into(), "volume".into()],
+        vec![Column::f64(vec![1.0]), Column::f64(vec![5.0])],
+        Some(dt_index(&[0], Tz::Utc)),
+    ).unwrap();
+    let mut spec = AggSpec::ohlcv();
+    spec.set("volume", Agg::Sum);
+    for ticks in [&[1][..], &[1, 2][..]] {
+        let mut budget = MemoryBudget::host_default();
+        let mut cum = Cumulator::from_frame_in_budget(&start, TF, spec.clone(), &mut budget).unwrap();
+        let narrow = f64_frame("close", ticks, Tz::Utc);
+        cum.append(&narrow, &mut budget).unwrap();
+        let open = cum.forming_bar().unwrap().bars().unwrap();
+        let volume = open.column("volume").unwrap();
+        assert_eq!(volume.dtype(), DType::F64);
+        assert_eq!(open.height(), 1 + ticks.len());
+        assert!((1..open.height()).all(|row| !volume.is_valid(row)));
+        assert_eq!(cum.last(&mut budget).unwrap().unwrap().column("volume").unwrap().get_f64(0), 5.0);
+
+        let incoming = DataFrame::new(
+            vec!["close".into(), "volume".into()],
+            vec![Column::f64(vec![4.0]), Column::bool(vec![true])],
+            Some(dt_index(&[3], Tz::Utc)),
+        ).unwrap();
+        cum.append(&incoming, &mut budget).unwrap();
+        let row = cum.last(&mut budget).unwrap().unwrap();
+        assert_eq!(row.column("close").unwrap().get_f64(0), 4.0);
+        assert_eq!(row.column("volume").unwrap().get_f64(0), 6.0);
+        let before = budget.committed();
+        let extra = f64_frame("extra", &[4], Tz::Utc);
+        assert!(matches!(
+            cum.append(&extra, &mut budget),
+            Err(VolasError::Value(message)) if message.contains("not in the target frame")
+        ));
+        assert_eq!(budget.committed(), before);
+        assert_eq!(cum.forming_bar().unwrap().last_ts(), Some(3));
+    }
+
+    let empty = start.slice_rows(0, 0, volas_core::SliceMode::ReadOnly).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let mut cum = Cumulator::from_frame_in_budget(&empty, TF, spec, &mut budget).unwrap();
+    assert!(cum.forming_bar().unwrap().empty_raw_seed().unwrap().equals(&empty));
+    cum.append(&f64_frame("close", &[1, 2], Tz::Utc), &mut budget).unwrap();
+    let raw = cum.forming_bar().unwrap().bars().unwrap();
+    assert_eq!(raw.column("volume").unwrap().dtype(), DType::F64);
+    assert_eq!(raw.column("volume").unwrap().null_count(), 2);
+    assert!(!cum.last(&mut budget).unwrap().unwrap().column("volume").unwrap().is_valid(0));
+
+}
+
+#[test]
+fn empty_bound_append_validates_without_padding_a_missing_column() {
+    let raw = DataFrame::new(
+        vec!["close".into(), "label".into()],
+        vec![Column::f64(vec![]), Column::str(vec![])],
+        Some(dt_index(&[], Tz::Utc)),
+    ).unwrap();
+    let mut source = MemoryBudget::host_default();
+    let mut cum = Cumulator::from_frame_in_budget(&raw, TF, AggSpec::ohlcv(), &mut source).unwrap();
+    let mut zero = MemoryBudget::with_cap(Some(0));
+    let narrow = f64_frame("close", &[], Tz::Utc);
+    assert!(matches!(
+        cum.append(&narrow, &mut zero),
+        Err(VolasError::Value(message)) if message == "the data frame to be appended is empty"
+    ));
+    assert_eq!(zero.committed(), 0);
+    assert!(cum.forming_bar().unwrap().empty_raw_seed().unwrap().equals(&raw));
+    let narrow = f64_frame("close", &[1, 2], Tz::Utc);
+    cum.append(&narrow, &mut source).unwrap();
+    let held = cum.forming_bar().unwrap().bars().unwrap();
+    assert_eq!(held.height(), 2);
+    assert_eq!(held.column("label").unwrap().dtype(), volas_core::DType::Utf8);
+    assert_eq!(held.column("label").unwrap().null_count(), 2);
 }

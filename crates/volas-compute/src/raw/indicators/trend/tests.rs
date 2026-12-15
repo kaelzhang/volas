@@ -103,7 +103,7 @@ fn sar_guards_decline() {
 #[test]
 fn ma_family_state_guards() {
     let data = series(60);
-    assert!(ema_final_state(&data, 0).is_none());
+    assert!(SmoothingCodec::ema(0).capture(&data).is_none());
 
     let budget = volas_numeric::SpillBudget::new(1 << 20);
     assert!(kama_final_state(&data, 0, &budget).unwrap().is_none());

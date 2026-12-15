@@ -16,12 +16,12 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use prod_source::{call_lines, collect_rs_files, prod_source, production_rs_files, tokenize_rust, Token};
+use prod_source::{call_lines, prod_source, production_rs_files, tokenize_rust, Token};
 use volas_arrow::{
-    column_from_c_stream_in_budget, frame_from_c_stream, owned_column_budget, schema_dtype,
+    column_from_c_stream_in_budget, frame_from_c_stream, column_import_budget, schema_dtype,
     ArrowInput, BudgetImportOptions, ImportOptions,
 };
-use volas_core::{DType, FloatNaNMode, MemoryBudget, VolasError};
+use volas_core::{DType, MemoryBudget, VolasError};
 
 #[repr(C)]
 struct RawSchema {
@@ -108,15 +108,16 @@ fn schema_dtype_maps_supported_types_and_rejects_decimal32_and_decimal64() {
 }
 
 #[test]
-fn owned_column_budget_prices_single_and_multi_chunk_inputs() {
-    assert_eq!(owned_column_budget(&[], FloatNaNMode::Preserve).unwrap(), (0, 0));
+fn column_import_budget_prices_single_and_multi_chunk_inputs() {
+    let owned = BudgetImportOptions { copy: true, nan_to_na: false };
+    assert_eq!(column_import_budget(&[], owned).unwrap(), (0, 0));
 
     // Multi-chunk Int64: 2 chunks of 3 rows (one with a null) -> 6 * 8 + 8 = 56 bytes.
     let c1: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), Some(2), Some(3)]));
     let c2: ArrayRef = Arc::new(Int64Array::from(vec![Some(4), None, Some(6)]));
     let inputs = [make_arrow_input(&c1), make_arrow_input(&c2)];
     assert_eq!(inputs[0].dtype(), DType::I64);
-    let (peak, retained) = owned_column_budget(&inputs, FloatNaNMode::Preserve).unwrap();
+    let (peak, retained) = column_import_budget(&inputs, owned).unwrap();
     assert_eq!(retained, 6 * 8 + 8);
     assert_eq!(peak, retained);
 
@@ -125,21 +126,21 @@ fn owned_column_budget_prices_single_and_multi_chunk_inputs() {
     let s2: ArrayRef = Arc::new(StringArray::from(vec!["cde", ""]));
     let s_inputs = [make_arrow_input(&s1), make_arrow_input(&s2)];
     assert_eq!(s_inputs[0].dtype(), DType::Utf8);
-    let (s_peak, s_retained) = owned_column_budget(&s_inputs, FloatNaNMode::Preserve).unwrap();
+    let (s_peak, s_retained) = column_import_budget(&s_inputs, owned).unwrap();
     assert_eq!(s_retained, 4 * 8 + 5);
     assert_eq!(s_peak, s_retained);
 
-    // FloatNaNMode::AsNA charges validity bitmap when a chunk contains NaN.
+    // Remasking charges a validity bitmap when a chunk contains NaN.
     let f1: ArrayRef = Arc::new(Float64Array::from(vec![1.0, f64::NAN]));
     let f_input = [make_arrow_input(&f1)];
-    let (_, retained_preserve) = owned_column_budget(
+    let (_, retained_preserve) = column_import_budget(
         &f_input,
-        FloatNaNMode::Preserve,
+        owned,
     )
     .unwrap();
-    let (_, retained_as_na) = owned_column_budget(
+    let (_, retained_as_na) = column_import_budget(
         &f_input,
-        FloatNaNMode::AsNA,
+        BudgetImportOptions { nan_to_na: true, ..owned },
     )
     .unwrap();
     assert_eq!(retained_preserve, 16);
@@ -150,7 +151,7 @@ fn owned_column_budget_prices_single_and_multi_chunk_inputs() {
     let d_arr: ArrayRef = Arc::new(dict);
     let d_input = [make_arrow_input(&d_arr)];
     assert_eq!(d_input[0].dtype(), DType::Utf8);
-    let (_, d_retained) = owned_column_budget(&d_input, FloatNaNMode::Preserve).unwrap();
+    let (_, d_retained) = column_import_budget(&d_input, owned).unwrap();
     assert_eq!(d_retained, 4 * 8 + 7);
 
     // Decimal128 and Decimal256 report F64 dtype.
@@ -469,14 +470,101 @@ fn single_column_stream_refuses_two_columns_before_requesting_batches() {
 }
 
 #[test]
-fn pricing_and_materialization_use_the_same_arrow_layout_plan() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let owners: Vec<_> = production_rs_files(&src).into_iter().filter_map(|file| {
-        let content = fs::read_to_string(&file).expect("read Arrow source");
-        let count = call_lines(&content, "plan_import").len();
-        (count != 0).then(|| (file.file_name().unwrap().to_owned(), count))
-    }).collect();
-    assert_eq!(owners, [(std::ffi::OsString::from("import.rs"), 3)]);
+fn array_chunk_and_dictionary_materialization_obey_their_priced_layouts() {
+    let dictionary: DictionaryArray<Int32Type> =
+        [Some("aa"), None, Some("bbb")].into_iter().collect();
+    let cases: [(Vec<ArrayRef>, u64); 3] = [
+        (vec![Arc::new(Int64Array::from(vec![Some(4), None, Some(8)]))], 3 * 8 + 8),
+        (vec![
+            Arc::new(Int64Array::from(vec![Some(4)])),
+            Arc::new(Int64Array::from(vec![None, Some(8)])),
+        ], 3 * 8 + 8),
+        (vec![Arc::new(dictionary)], 4 * 8 + 2 + 3 + 8),
+    ];
+    for (arrays, bytes) in cases {
+        let options = BudgetImportOptions { copy: true, nan_to_na: false };
+        let inputs: Vec<_> = arrays.iter().map(make_arrow_input).collect();
+        assert_eq!(column_import_budget(&inputs, options).unwrap(), (bytes.into(), bytes.into()));
+        let schema = Arc::new(Schema::new(vec![Field::new("v", arrays[0].data_type().clone(), true)]));
+        let stream = || {
+            let batches: Vec<_> = arrays.iter().map(|array| RecordBatch::try_new(schema.clone(), vec![array.clone()])).collect();
+            FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(batches, schema.clone())))
+        };
+        let import = |budget: &mut MemoryBudget| {
+            if arrays.len() == 1 {
+                make_arrow_input(&arrays[0]).into_column_in_budget(options, budget)
+            } else {
+                // SAFETY: the reader owns immutable batches with the declared schema.
+                unsafe { column_from_c_stream_in_budget(stream(), options, budget) }
+            }
+        };
+        let mut tight = MemoryBudget::with_cap(Some(bytes - 1));
+        assert!(matches!(import(&mut tight), Err(VolasError::Memory(_))));
+        assert_eq!(tight.committed(), 0);
+        let mut exact = MemoryBudget::with_cap(Some(bytes));
+        let column = import(&mut exact).unwrap();
+        assert_eq!(column.storage_bytes(), bytes as u128);
+        assert_eq!(exact.committed(), bytes as u128);
+        assert!(!column.is_valid(1));
+        if let Some(values) = column.as_i64() {
+            assert_eq!((values[0], values[2]), (4, 8));
+        } else if let volas_core::ColumnView::Str(values, _) = column.view() {
+            assert_eq!((values.get(0), values.get(2)), ("aa", "bbb"));
+        } else {
+            panic!("expected integers or decoded strings");
+        }
+    }
+}
+
+thread_local! {
+    static REFUSE_NAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+const NAME_BYTES: usize = 4_093;
+
+struct FieldNameAllocator;
+
+unsafe impl std::alloc::GlobalAlloc for FieldNameAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if layout.size() == NAME_BYTES && layout.align() == 1
+            && REFUSE_NAME.try_with(|armed| armed.replace(false)).unwrap_or(false)
+        {
+            std::ptr::null_mut()
+        } else {
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: FieldNameAllocator = FieldNameAllocator;
+
+#[test]
+fn arrow_export_field_name_refusal_preserves_the_ledger_and_reports_the_reservation() {
+    use arrow_array::ffi_stream::ArrowArrayStreamReader;
+
+    let names = ["x".repeat(NAME_BYTES)];
+    let columns = [volas_core::Column::i64(vec![42])];
+    let mut budget = MemoryBudget::host_default();
+    REFUSE_NAME.with(|armed| armed.set(true));
+    let result = volas_arrow::frame_to_c_stream_in_budget(&names, &columns, 1, &mut budget);
+    assert!(!REFUSE_NAME.with(std::cell::Cell::get), "the field-name refusal did not fire");
+    assert!(matches!(result, Err(VolasError::Memory(message))
+        if message == "cannot reserve 4093 Arrow field name bytes"));
+    assert_eq!(budget.committed(), 0);
+
+    let stream = volas_arrow::frame_to_c_stream_in_budget(&names, &columns, 1, &mut budget).unwrap();
+    let batch = ArrowArrayStreamReader::try_new(stream).unwrap().next().unwrap().unwrap();
+    assert_eq!(batch.schema().field(0).name(), &names[0]);
+    assert_eq!(batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 42);
+    assert!(matches!(
+        volas_core::materialization::capacity_overflow("Arrow stream batches"),
+        VolasError::Overflow(_)
+    ));
 }
 
 #[test]
@@ -497,10 +585,8 @@ fn source_call_scan_ignores_declarations_literals_comments_and_test_items() {
 
 #[test]
 fn arrow_import_budget_refusal_does_not_parse_error_messages() {
-    let mut files = Vec::new();
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    collect_rs_files(&src, &mut files);
-    for file in files {
+    for file in production_rs_files(&src) {
         let source = fs::read_to_string(&file).expect("read Arrow source");
         assert!(!source.contains("map_max_bytes_error"), "{} contains an Arrow budget error mapper", file.display());
         let parses_arrow_error = source.match_indices("split_once").any(|(offset, name)| {

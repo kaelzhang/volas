@@ -66,9 +66,55 @@ pub struct SourceHistory {
     pub spans: Vec<GenerationSpan>,
 }
 
+/// A run of equal tokens in the packed checkpoint's coordinate order.
+/// The start is the preceding run's end, or zero for the first run.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservationGeneration {
+    pub end: usize,
+    pub token: SourceGeneration,
+}
+
+impl ObservationGeneration {
+    /// Check each coordinate against the independently retained generation.
+    #[doc(hidden)]
+    pub fn matches(
+        runs: &[Self],
+        mut coordinates: impl Iterator<Item = usize>,
+        mut generation_at: impl FnMut(usize) -> Option<SourceGeneration>,
+    ) -> bool {
+        let mut start = 0;
+        let mut previous = None;
+        for run in runs {
+            if run.end <= start || previous == Some(run.token) {
+                return false;
+            }
+            for _ in start..run.end {
+                if coordinates.next().and_then(&mut generation_at) != Some(run.token) {
+                    return false;
+                }
+            }
+            start = run.end;
+            previous = Some(run.token);
+        }
+        coordinates.next().is_none()
+    }
+}
+
 fn generation_at(spans: &[GenerationSpan], absolute: usize) -> Option<SourceGeneration> {
     let span = spans.get(spans.partition_point(|span| span.rows.end <= absolute))?;
     span.rows.contains(&absolute).then_some(span.generation)
+}
+
+fn covers(spans: &[GenerationSpan], rows: Range<usize>) -> bool {
+    let mut next = rows.start;
+    for span in &spans[spans.partition_point(|span| span.rows.end <= next)..] {
+        if next >= rows.end || span.rows.start > next {
+            break;
+        }
+        next = span.rows.end;
+    }
+    next >= rows.end
 }
 
 impl SourceHistory {
@@ -98,6 +144,13 @@ impl SourceHistory {
         binding.valid_extent()
             && self.generation_at(binding.covered.end - 1) == Some(binding.source)
     }
+
+    pub(crate) fn proves_record(&self, point: &super::Checkpoint) -> bool {
+        self.proves(point.binding()) && point.source_matches(
+            |rows| covers(&self.spans, rows), |at| self.generation_at(at),
+        )
+    }
+
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +211,16 @@ impl SourceDirectory {
             .or_else(|| generation_at(self.sealed(), at))
     }
 
+    fn covers(&self, rows: Range<usize>) -> bool {
+        let mut end = rows.end;
+        for span in self.forming.iter().chain(&self.tail) {
+            if span.rows.start < end && end <= span.rows.end {
+                end = span.rows.start;
+            }
+        }
+        end <= rows.start || covers(self.sealed(), rows.start..end)
+    }
+
     pub(super) fn allocated_bytes(&self) -> u128 {
         self.sealed.as_ref().map_or(0, |spans| Self::span_buffer_bytes(spans.capacity()))
     }
@@ -167,8 +230,10 @@ impl SourceDirectory {
             + (size_of::<Vec<GenerationSpan>>() + 2 * size_of::<usize>()) as u128
     }
 
-    pub(super) fn snapshot(&self) -> Result<SourceHistory> {
-        let mut spans = volas_core::reserve_rows(self.spans().count(), "source history")?;
+    pub(super) fn snapshot_in(&self, budget: &mut MemoryBudget) -> Result<SourceHistory> {
+        let count = self.spans().count();
+        budget.check_transient(count, count as u128 * size_of::<GenerationSpan>() as u128, "source history")?;
+        let mut spans = volas_core::reserve_rows(count, "source history")?;
         spans.extend(self.spans());
         Ok(SourceHistory { spans })
     }
@@ -192,7 +257,7 @@ impl SourceDirectory {
             for range in hidden.chain(std::iter::once(retained.clone())).filter(|range| !range.is_empty()) {
                 if ranges.len() == ranges.capacity() {
                     let next = ranges.len().checked_add(1)
-                        .ok_or_else(|| VolasError::Overflow("retained source ranges".into()))?;
+                        .ok_or_else(|| capacity_overflow("retained source ranges"))?;
                     let count = volas_core::materialization::growth_capacity(ranges.capacity(), next);
                     let peak = (count as u128 + ranges.capacity() as u128) * size_of::<Range<usize>>() as u128;
                     budget.check_transient(count, peak, "retained source ranges")?;
@@ -406,6 +471,17 @@ impl LiveFrame {
             key, options, source, history_start, covered: history_start..covered_end,
             phase: if height > 0 && covered_end == end { CheckpointPhase::Forming } else { CheckpointPhase::Closed },
         })
+    }
+
+    pub(crate) fn proves_checkpoint_record(&self, point: &super::Checkpoint) -> bool {
+        self.proves_checkpoint(point.binding()) && point.source_matches(
+            |rows| self.source.covers(rows), |at| self.source.generation_at(at),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn source_generation_at(&self, at: usize) -> Option<SourceGeneration> {
+        self.source.generation_at(at)
     }
 
     #[doc(hidden)]

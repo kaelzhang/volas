@@ -7,6 +7,7 @@ thread_local! {
     static RECOVERY: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     static STATISTIC: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     static PROJECTION_READS: Cell<Option<usize>> = const { Cell::new(None) };
+    static UNSELECTED_MAVP: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
 #[inline]
@@ -50,6 +51,16 @@ pub fn count_work(visits: usize) {
 /// Run the recovery under a strict operation budget.
 pub fn measure_work<T>(limit: usize, f: impl FnOnce() -> T) -> (T, usize) {
     measure(&RECOVERY, limit, f)
+}
+
+/// Count actual MAVP advances for periods other than the current selector.
+pub fn count_unselected_mavp_work() {
+    charge(&UNSELECTED_MAVP, 1);
+}
+
+/// Measure the work spent advancing MAVP periods other than the current selector.
+pub fn measure_unselected_mavp_work<T>(limit: usize, f: impl FnOnce() -> T) -> (T, usize) {
+    measure(&UNSELECTED_MAVP, limit, f)
 }
 
 /// Charge rows or expansion-word operations in rolling statistics.

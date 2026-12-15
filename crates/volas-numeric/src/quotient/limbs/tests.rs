@@ -134,13 +134,13 @@ fn rolling_limb_rationals_refusal_preserves_state_on_add_and_remove() {
     // Resident bytes stay charged in the owner budget until drop.
     let resident_budget = SpillBudget::new(1 << 20);
     {
-        let mut tracked = RollingLimbRationals::<1>::with_budget(Some(&resident_budget));
-        tracked.try_add(&r1, [1], &resident_budget).unwrap();
+        let mut tracked = RollingLimbRationals::<1>::with_budget(&resident_budget);
+        tracked.try_add(&r1, [1]).unwrap();
         assert!(
             resident_budget.live_bytes() > 0,
             "resident limbs must stay charged"
         );
-        tracked.try_remove(&r1, [1], &resident_budget).unwrap();
+        tracked.try_remove(&r1, [1]).unwrap();
     }
     assert_eq!(
         resident_budget.live_bytes(),
@@ -149,8 +149,8 @@ fn rolling_limb_rationals_refusal_preserves_state_on_add_and_remove() {
     );
 
     // Measure peak bytes for adding a second distinct factor, then sweep smaller budgets.
-    let mut base = RollingLimbRationals::<1>::default();
-    base.try_add(&r1, [1], &ample).unwrap();
+    let mut base = RollingLimbRationals::<1>::with_budget(&ample);
+    base.try_add(&r1, [1]).unwrap();
     let before = base
         .try_value(0, &ample)
         .unwrap()
@@ -158,16 +158,20 @@ fn rolling_limb_rationals_refusal_preserves_state_on_add_and_remove() {
         .unwrap();
 
     let probe = SpillBudget::new(1 << 20);
-    let mut measure = RollingLimbRationals::<1>::default();
-    measure.try_add(&r1, [1], &ample).unwrap();
-    measure.try_add(&r2, [1], &probe).unwrap();
-    let add_peak = probe.peak_bytes();
+    let mut measure = RollingLimbRationals::<1>::with_budget(&probe);
+    measure.try_add(&r1, [1]).unwrap();
+    let add_live = probe.live_bytes();
+    measure.try_add(&r2, [1]).unwrap();
+    let add_peak = probe.peak_bytes() - add_live;
 
     for limit in (0..add_peak).step_by(8) {
-        let mut r = RollingLimbRationals::<1>::default();
-        r.try_add(&r1, [1], &ample).unwrap();
-        let tight = SpillBudget::new(limit);
-        if r.try_add(&r2, [1], &tight).is_err() {
+        let tight = SpillBudget::new(1 << 20);
+        let mut r = RollingLimbRationals::<1>::with_budget(&tight);
+        r.try_add(&r1, [1]).unwrap();
+        let resident = tight.live_bytes();
+        tight.set_limit(resident + limit).unwrap();
+        if r.try_add(&r2, [1]).is_err() {
+            assert_eq!(tight.live_bytes(), resident);
             let after_val = r.try_value(0, &ample).unwrap();
             assert_eq!(
                 after_val.denominator(),
@@ -185,23 +189,27 @@ fn rolling_limb_rationals_refusal_preserves_state_on_add_and_remove() {
 
     // Same for try_remove: failure while dividing out a factor must not corrupt state.
     let probe_rm = SpillBudget::new(1 << 20);
-    let mut measure_rm = RollingLimbRationals::<1>::default();
-    measure_rm.try_add(&r1, [1], &ample).unwrap();
-    measure_rm.try_add(&r2, [1], &ample).unwrap();
+    let mut measure_rm = RollingLimbRationals::<1>::with_budget(&probe_rm);
+    measure_rm.try_add(&r1, [1]).unwrap();
+    measure_rm.try_add(&r2, [1]).unwrap();
     let before_rm = measure_rm
         .try_value(0, &ample)
         .unwrap()
         .try_round(&ample)
         .unwrap();
-    measure_rm.try_remove(&r1, [1], &probe_rm).unwrap();
-    let rm_peak = probe_rm.peak_bytes();
+    let rm_live = probe_rm.live_bytes();
+    measure_rm.try_remove(&r1, [1]).unwrap();
+    let rm_peak = probe_rm.peak_bytes() - rm_live;
 
     for limit in (0..rm_peak).step_by(8) {
-        let mut r = RollingLimbRationals::<1>::default();
-        r.try_add(&r1, [1], &ample).unwrap();
-        r.try_add(&r2, [1], &ample).unwrap();
-        let tight = SpillBudget::new(limit);
-        if r.try_remove(&r1, [1], &tight).is_err() {
+        let tight = SpillBudget::new(1 << 20);
+        let mut r = RollingLimbRationals::<1>::with_budget(&tight);
+        r.try_add(&r1, [1]).unwrap();
+        r.try_add(&r2, [1]).unwrap();
+        let resident = tight.live_bytes();
+        tight.set_limit(resident + limit).unwrap();
+        if r.try_remove(&r1, [1]).is_err() {
+            assert_eq!(tight.live_bytes(), resident);
             let after = r.try_value(0, &ample).unwrap().try_round(&ample).unwrap();
             assert_eq!(
                 after.to_bits(),

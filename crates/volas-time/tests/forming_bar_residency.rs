@@ -1,5 +1,8 @@
 //! Resident storage and account rollback across budget ceilings.
 
+#[path = "support/allocation.rs"]
+mod allocation;
+
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_time::{Agg, AggSpec, Cumulator, FormingBar, TimeFrame};
 
@@ -264,6 +267,10 @@ fn empty_text_fold_releases_payload_after_a_refused_batch() {
     let before_resident = bar.retained_bytes();
     let before_raw = bars(&[0], &[0], &[3]);
     let incoming = bars(&[20, 31, 48, 66, 78], &[5000, 40, 0, 40, 700], &[700, 40, 0, 0, 0]);
+    let mut other_holder = volas_core::materialization::MemoryReservation::untracked();
+    // The first incoming text alone needs 5000 bytes. Keep the budget cap
+    // and leave one byte fewer available while a second holder is active.
+    other_holder.try_resize(&mut budget, 1, 22_764 - before_resident - 4_999, "live text holder").unwrap();
     let result = bar.fold_batch_into(
         &mut (), &incoming, &Tz::Utc, None, &mut budget,
         |_, _, _| Ok(()),
@@ -271,6 +278,7 @@ fn empty_text_fold_releases_payload_after_a_refused_batch() {
         |error| error,
     );
     assert!(matches!(result, Err(VolasError::Memory(_))));
+    drop(other_holder);
     assert!(bar.bars().unwrap().equals(&before_raw));
     assert_eq!(bar.bars().unwrap().columns()[0].allocated_bytes(), before_capacity);
     assert_eq!(bar.reservation_bytes(), before_resident);
@@ -353,5 +361,164 @@ fn one_shot_cumulator_owns_returned_buffer_capacity_on_the_host_ledger() {
     let forming = forming.unwrap();
     assert_eq!(budget.committed(), forming.reservation_bytes());
     drop(forming);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn refolding_shared_text_counts_the_raw_and_coarse_backing_once() {
+    use volas_core::materialization::MemoryReservation;
+
+    const MIB: usize = 1 << 20;
+    let cap = (3 * MIB + 4096) as u64;
+    let mut budget = MemoryBudget::with_cap(Some(cap));
+    let mut forming = FormingBar::from_bars(
+        str_bars(&[0], vec!["r".repeat(MIB)]),
+        TimeFrame::Sec1,
+        AggSpec::new(Agg::First, []),
+        &mut budget,
+    ).unwrap();
+    let pointer = |raw: &DataFrame| raw.columns()[0].str_at(0).unwrap().as_ptr();
+    let raw_ptr = pointer(forming.bars().unwrap());
+    let raw_capacity = forming.bars().unwrap().allocated_bytes();
+    let held = budget.committed();
+    // One raw payload and one checkpoint payload, plus their headers and offsets.
+    assert!((2 * MIB as u128..2 * MIB as u128 + 4096).contains(&held));
+    let coarse = forming.refold(&mut budget).unwrap();
+    assert_eq!(coarse.columns()[0].str_at(0).unwrap().len(), MIB);
+    assert_eq!(pointer(&coarse), raw_ptr);
+    assert_eq!(pointer(forming.bars().unwrap()), raw_ptr);
+    assert_eq!(forming.bars().unwrap().allocated_bytes(), raw_capacity);
+    assert_eq!(forming.retained_bytes(), held);
+    assert_eq!((forming.reservation_bytes(), budget.committed()), (held, held));
+
+    let filler_bytes = budget.remaining() - (MIB / 2) as u128;
+    let filler = MemoryReservation::try_reserve(&mut budget, 1, filler_bytes, "test filler").unwrap();
+    let before = budget.committed();
+    assert!(matches!(forming.refold(&mut budget), Err(VolasError::Memory(_))));
+    assert_eq!(forming.open_key(), Some(0));
+    assert_eq!(pointer(forming.bars().unwrap()), raw_ptr);
+    assert_eq!(forming.bars().unwrap().allocated_bytes(), raw_capacity);
+    assert_eq!((forming.retained_bytes(), forming.reservation_bytes()), (held, held));
+    assert_eq!(budget.committed(), before);
+    drop(coarse);
+    drop(forming);
+    assert_eq!(budget.committed(), filler_bytes);
+    drop(filler);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn resident_heap_bounded_by_committed_after_doubling_appends() {
+    // Fixed constant slack for small non-column metadata shells (Arc headers, HashMap, Vec shells).
+    const SHELL_SLACK: u128 = 8192;
+    // 1026 rows forces geometric capacity doubling to 2048 elements across 5 f64 columns + 1 i64 index.
+    let expected_doubled_floor: u128 = 6 * 2048 * 8;
+
+    let ((fb, fb_budget), fb_heap) = allocation::measure_net_live(|| {
+        let mut budget = MemoryBudget::with_cap(Some(1 << 24));
+        let mut fb =
+            FormingBar::from_bars(ohlcv_bars(&[0]), TimeFrame::Day1, AggSpec::ohlcv(), &mut budget)
+                .unwrap();
+        for i in 1..1026_i64 {
+            let bar = ohlcv_bars(&[i * SEC]);
+            fb.fold_bar(&bar, 0, &mut budget).unwrap();
+            drop(bar);
+        }
+        (fb, budget)
+    });
+    assert!(
+        fb_budget.committed() >= expected_doubled_floor,
+        "FormingBar committed ({}) must reflect doubled capacity (>= {expected_doubled_floor})",
+        fb_budget.committed()
+    );
+    assert!(
+        fb_heap <= fb_budget.committed() + SHELL_SLACK,
+        "FormingBar resident heap ({fb_heap}) must not exceed committed ({}) + {SHELL_SLACK}",
+        fb_budget.committed()
+    );
+    drop(fb);
+    assert_eq!(fb_budget.committed(), 0);
+
+    let ((cum, cum_budget), cum_heap) = allocation::measure_net_live(|| {
+        let mut budget = MemoryBudget::with_cap(Some(1 << 24));
+        let mut cum = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv());
+        for i in 0..1027_i64 {
+            let bar = ohlcv_bars(&[i * MIN]);
+            cum.append(&bar, &mut budget).unwrap();
+            drop(bar);
+        }
+        (cum, budget)
+    });
+    assert!(
+        cum_budget.committed() >= expected_doubled_floor,
+        "Cumulator committed ({}) must reflect doubled closed capacity (>= {expected_doubled_floor})",
+        cum_budget.committed()
+    );
+    assert!(
+        cum_heap <= cum_budget.committed() + SHELL_SLACK,
+        "Cumulator resident heap ({cum_heap}) must not exceed committed ({}) + {SHELL_SLACK}",
+        cum_budget.committed()
+    );
+    drop(cum);
+    assert_eq!(cum_budget.committed(), 0);
+}
+
+#[test]
+fn multi_object_shared_cap_rejects_before_resident_heap_exceeds_cap() {
+    const CAP: u64 = 600_000;
+    const SHELL_SLACK: u128 = 8_192;
+
+    let ((admitted, budget, rejected), resident_heap) = allocation::measure_net_live(|| {
+        let mut budget = MemoryBudget::with_cap(Some(CAP));
+        let mut bars: Vec<FormingBar> = Vec::new();
+        let mut rejected = false;
+        'outer: for _ in 0..8 {
+            let seed = ohlcv_bars(&[0]);
+            let mut fb = match FormingBar::from_bars(
+                seed,
+                TimeFrame::Day1,
+                AggSpec::ohlcv(),
+                &mut budget,
+            ) {
+                Ok(fb) => fb,
+                Err(VolasError::Memory(_)) => {
+                    rejected = true;
+                    break 'outer;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            };
+            for i in 1..1026_i64 {
+                let step = ohlcv_bars(&[i * SEC]);
+                match fb.fold_bar(&step, 0, &mut budget) {
+                    Ok(_) => {}
+                    Err(VolasError::Memory(_)) => {
+                        drop(step);
+                        drop(fb);
+                        rejected = true;
+                        break 'outer;
+                    }
+                    Err(other) => panic!("unexpected error: {other:?}"),
+                }
+                drop(step);
+            }
+            bars.push(fb);
+        }
+        (bars, budget, rejected)
+    });
+
+    assert!(
+        rejected,
+        "8 doubled FormingBars (~100 KB each) must be rejected under {CAP}-byte shared cap"
+    );
+    assert!(
+        budget.committed() <= u128::from(CAP),
+        "committed ({}) must stay within cap ({CAP})",
+        budget.committed()
+    );
+    assert!(
+        resident_heap <= u128::from(CAP) + SHELL_SLACK,
+        "resident heap ({resident_heap}) must stay bounded by cap ({CAP}) + {SHELL_SLACK}"
+    );
+    drop(admitted);
     assert_eq!(budget.committed(), 0);
 }

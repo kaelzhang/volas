@@ -603,12 +603,13 @@ and missing-input rules.
   `ValueError` (`invalid volas pickle: format or schema version does not match`).
   Keep the original history if you need to rebuild the same indicators.
   See [Copying and pickling](dataframe-api.md#copying-and-pickling).
-- The current pickle wire format (version 7) stores the live EMA and SMMA significands and their
+- The current pickle wire format (version 8) stores the live EMA and SMMA significands and their
   binary scales, including the EMA choice of `ma`, the Keltner middle line
   and EFI's force average.
   The binary scale occupies two 32-bit words. ATR, NATR, Keltner rails and
   width, and Supertrend snapshots also record their exact indicator parameters
-  and the prior close used by true range.
+  and the prior close used by true range. Time-frame snapshots record explicit
+  aggregation overrides and the OHLCV defaults flag.
   Load older pickles with the version that wrote them and export the source
   columns before upgrading. The new reader raises `ValueError` for older formats.
 - A pickled state is read like any other NumPy input: its arrays may arrive at any

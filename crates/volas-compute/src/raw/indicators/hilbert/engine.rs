@@ -553,15 +553,6 @@ impl HtCoreState {
         }
     }
 
-    /// Serialise into a buffer that also holds a derived indicator's state.
-    pub(crate) fn serialize_with_tail(&self, tail: &[f64]) -> Vec<f64> {
-        let mut v = vec![0.0; CORE_STATE_LEN + tail.len()];
-        let (core, rest) = v.split_at_mut(CORE_STATE_LEN);
-        self.write_state(core);
-        rest.copy_from_slice(tail);
-        v
-    }
-
     pub(crate) fn write_state(&self, v: &mut [f64]) {
         v[..5].copy_from_slice(&[self.wma.sub, self.wma.sum, self.wma.trailing,
             self.hilbert_idx as f64, if self.even { 1.0 } else { 0.0 }]);

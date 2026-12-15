@@ -97,7 +97,7 @@ impl Column {
             };
             total_len = total_len
                 .checked_add(seg_len)
-                .ok_or_else(|| VolasError::Overflow("joined column length overflow".into()))?;
+                .ok_or_else(|| crate::materialization::capacity_overflow("joined column length"))?;
         }
         let dtype = common.unwrap_or(fallback_dtype);
         if dtype == DType::F64 {

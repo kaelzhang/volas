@@ -459,19 +459,19 @@ impl IncreasePrev {
     }
 
     fn matches_direction(self, previous: Self, direction: i32) -> bool {
-        use std::cmp::Ordering;
-        let desired = match direction.signum() {
-            1 => Some(Ordering::Greater),
-            -1 => Some(Ordering::Less),
-            _ => None,
+        use volas_core::{CmpOp, Scalar, compare_numeric};
+
+        let op = match direction.signum() {
+            1 => CmpOp::Gt,
+            -1 => CmpOp::Lt,
+            _ => return false,
         };
-        let order = match (self, previous) {
-            (Self::I64(a), Self::I64(b)) => Some(a.cmp(&b)),
-            (Self::F64(a), Self::F64(b)) => a.partial_cmp(&b),
-            (Self::I64(a), Self::F64(b)) => (a as f64).partial_cmp(&b),
-            (Self::F64(a), Self::I64(b)) => a.partial_cmp(&(b as f64)),
+        let scalar = |value| match value {
+            Self::I64(value) => Scalar::I64(value),
+            Self::F64(value) => Scalar::F64(value),
         };
-        desired.is_some_and(|want| order == Some(want))
+        compare_numeric(scalar(self), scalar(previous), op)
+            .expect("increase operands are numeric") == Some(true)
     }
 }
 

@@ -11,8 +11,9 @@ Python built-in exception, following the first-principles taxonomy:
   ``requested_schema``).
 * :class:`UnsupportedDTypeError` (:class:`DTypeError`): unrecognised dtype
   specifier or unsupported external schema type (e.g. Arrow column format).
-* :class:`OutOfBoundsError` (``OverflowError``): a present value's magnitude
-  exceeds the target's fixed-width range (fixed-width integer overflow,
+* :class:`OutOfBoundsError` (``OverflowError``): a count, capacity or storage
+  layout exceeds representable bounds, or a present value's magnitude exceeds
+  the target's fixed-width range (fixed-width integer overflow,
   ``±inf`` to integer, finite float or integer past the ``float16`` finite
   range ``±65504``, finite float past the ``float32`` range, timestamp unit
   overflow or the ``i64::MIN`` ``NaT`` sentinel).
@@ -33,6 +34,8 @@ Python built-in exception, following the first-principles taxonomy:
   (:class:`DirectiveSyntaxError`) and binding/argument
   (:class:`DirectiveValueError`) errors; errors raised while computing a
   bound directive keep their own class.
+
+Memory budget and allocator refusals raise the built-in ``MemoryError``.
 """
 
 
@@ -49,7 +52,7 @@ class UnsupportedDTypeError(DTypeError):
 
 
 class OutOfBoundsError(OverflowError, VolasError):
-    """A present value's magnitude exceeds the target's fixed-width range."""
+    """A value, count, capacity or storage layout exceeds representable bounds."""
 
 
 class PrecisionLossError(ValueError, VolasError):

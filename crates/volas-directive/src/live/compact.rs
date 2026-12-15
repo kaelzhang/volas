@@ -10,12 +10,12 @@ impl LiveFrame {
         &self, origin: usize, rows: usize, node: &crate::types::Ast,
     ) -> Option<usize> {
         let window = self.window()?;
-        if origin != self.origin || rows != self.height() || rows < window.drop_bound()
+        if origin != self.origin || rows != self.height()
             || !crate::exec_resume::uses_covered_prefix(node)
         {
             return None;
         }
-        let cut = rows - window.capacity();
+        let cut = rows - window.compaction_keep(rows)?;
         let mark = compaction_checkpoint_target(cut, rows - 1, crate::lookback::reach(node).resume) + 1;
         (mark < rows).then_some(mark)
     }
@@ -152,11 +152,11 @@ impl LiveFrame {
                     self.source_for_selection(&self.computed, head, kept, 0, scope)
                 })?
                 .with_live_tail();
-            let index = self.frame.index().try_slice(start, height)?;
+            let index = self.frame.index().try_slice_in_budget(start, height, budget)?;
             let peak = self.retained_bytes().saturating_add(source.allocated_bytes());
             let final_bytes = Self::retained_components(
-                self.frame.columns(), &index, None, &source, &self.computed,
-            );
+                self.frame.columns(), &index, None, &source, &self.computed, budget,
+            )?;
             let publish = |frame: &mut Self| {
                 frame.frame.commit_compact_tail(
                     start, height, index, CompactReplacements::Inline { len: 0, items: [None, None, None, None] },
@@ -307,7 +307,7 @@ impl LiveFrame {
                 }
 
                 let mut next_computed =
-                    self.prepare_continued_columns(start, height, false, updates, scope)?;
+                    self.prepare_continued_columns(start, height, false, updates, 0, scope)?;
                 for (name, anchors) in staged_anchors {
                     if let (Some(meta), Some(record)) =
                         (self.computed.get(name.as_str()), next_computed.get_mut(name.as_str()))
@@ -377,7 +377,7 @@ impl LiveFrame {
                 .iter()
                 .enumerate()
                 .map(|(pos, col)| replacement_for(pos).unwrap_or(col));
-            let exact_after = Self::retained_components(next_cols, &index, lead.as_ref(), &source, &next_computed);
+            let exact_after = Self::retained_components(next_cols, &index, lead.as_ref(), &source, &next_computed, budget)?;
             let old_owned = self.budget_owned_state_bytes(budget);
             let next_owned = next_computed
                 .values()

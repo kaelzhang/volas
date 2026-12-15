@@ -3,7 +3,7 @@ use crate::indicators as prod;
 use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, workspace};
 use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 use crate::raw::indicators::{
-    t3_final_state, t3_pass, t3_resume_one, CumulativeVolume, KdjLine,
+    t3_activity, t3_pass, t3_resume_one, CumulativeVolume, KdjLine,
 };
 use crate::IndicatorKernel;
 
@@ -41,7 +41,7 @@ fn t3_stages_preserve_subnormal_constants_in_batch_and_resume() {
         let batch = t3_pass(&close, 3, 0.0, &ws).unwrap();
         assert_eq!(&batch[12..], &[q; 4]);
 
-        let state = t3_final_state(&close[..13], 3).unwrap();
+        let state = t3_activity(&close[..13], 3).unwrap();
         assert_eq!(state, [q; 6]);
         let mut next = [0.0; 6];
         assert_eq!(t3_resume_one(&close, 3, 0.0, 13, &state, &mut next), Some(q));

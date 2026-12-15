@@ -20,8 +20,6 @@ pub(crate) enum WindowError {
     Rank(String),
     /// Paired window inputs had different lengths.
     Shape,
-    /// Centered window padding overflowed `usize` or rank padding was invalid.
-    Padding,
 }
 
 impl fmt::Display for WindowError {
@@ -37,9 +35,6 @@ impl fmt::Display for WindowError {
                 "rank method must be 'average', 'min' or 'max', got {s:?}"
             ),
             Self::Shape => f.write_str("window inputs must have equal lengths"),
-            Self::Padding => {
-                f.write_str("rank data_len must describe the data before trailing padding")
-            }
         }
     }
 }
@@ -152,4 +147,9 @@ pub fn validate_rank(method: RankMethod) -> Result<()> {
         RankMethod::First => Err(WindowError::Rank("first".into()).into()),
         RankMethod::Dense => Err(WindowError::Rank("dense".into()).into()),
     }
+}
+
+pub(super) fn padded_len(rows: usize, forward: usize) -> Result<usize> {
+    rows.checked_add(forward)
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("centered window"))
 }

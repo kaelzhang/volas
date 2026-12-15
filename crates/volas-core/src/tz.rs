@@ -310,7 +310,7 @@ impl Tz {
         }
     }
 
-    /// Whether this timezone has zero offset from UTC (`Tz::Naive` or `Tz::Utc`).
+    /// Whether this timezone is represented by the `Tz::Naive` or `Tz::Utc` variant.
     pub fn is_utc(&self) -> bool { matches!(self, Tz::Naive | Tz::Utc) }
     /// Whether this timezone is timezone-aware (every variant except `Tz::Naive`).
     pub fn is_aware(&self) -> bool { !matches!(self, Tz::Naive) }

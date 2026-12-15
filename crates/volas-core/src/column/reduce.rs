@@ -120,10 +120,21 @@ impl Column {
         budget: &mut MemoryBudget,
     ) -> Result<Column> {
         if matches!(self.dtype(), DType::Utf8 | DType::Datetime) {
-            return match self.arg_extreme_with_options(want_max, options)? {
-                Some(row) => self.slice(row, row + 1),
-                None => Column::na_of(self.dtype(), 1),
+            let selected = self.arg_extreme_with_options(want_max, options)?;
+            let kind = match selected {
+                Some(row) => self.slice_buffer_kind(row, row + 1, 0),
+                None => Self::na_buffer_kind(self.dtype(), 1),
             };
+            let (plan, slot) = crate::MaterializationPlan::single("extreme column value", 1, kind);
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope)?;
+            let value = match selected {
+                Some(row) => self.slice_admitted(row, row + 1, &mut admitted, slot)?,
+                None => Self::na_of_admitted(self.dtype(), 1, &mut admitted, slot)?,
+            };
+            admitted.finish();
+            scope.commit();
+            return Ok(value);
         }
         let op = if want_max { Reduction::Max } else { Reduction::Min };
         let value = self.reduce(op, None, options, budget)?;
@@ -158,7 +169,7 @@ impl Column {
             let count = self.len() - self.null_count();
             let count = count.saturating_sub(other.map_or(0, Column::null_count));
             let lower = Participation { count, na: self.has_missing() || other.is_some_and(Column::has_missing), ..Participation::default() };
-            if !lower.empty(operation, options) {
+            if lower.special(dtype, operation, options)?.is_none() {
                 if paired {
                     budget.check_transient(count, reduction_values_bytes(count), "paired reduction values")?;
                 } else if matches!(operation, Reduction::Sum) {
@@ -169,11 +180,12 @@ impl Column {
             }
         }
         let mut participation = Participation::default();
+        let policy = observed_nan_policy(options.nan_policy);
         for row in 0..self.len() {
-            participation.add(classify_row(self, other, row, options.nan_policy)?);
+            participation.add(classify_row(self, other, row, policy)?);
         }
         if let Some(other) = other {
-            if let Some(result) = participation.special(dtype, operation, options) {
+            if let Some(result) = participation.special(dtype, operation, options)? {
                 // A missing statistic still requires its participating integers to
                 // be valid inputs to float64 arithmetic.
                 if matches!(result, Scalar::NA(_))
@@ -181,7 +193,7 @@ impl Column {
                     && (self.dtype() == DType::I64 || other.dtype() == DType::I64)
                 {
                     for row in 0..self.len() {
-                        if matches!(classify_row(self, Some(other), row, options.nan_policy)?, Row::Value | Row::Infinite) {
+                        if matches!(classify_row(self, Some(other), row, policy)?, Row::Value | Row::Infinite) {
                             as_f64(self.numeric_scalar_at(row)?)?;
                             as_f64(other.numeric_scalar_at(row)?)?;
                         }
@@ -195,7 +207,7 @@ impl Column {
                 let mut left = crate::reserve_rows(count, "paired reduction values")?;
                 let mut right = crate::reserve_rows(count, "paired reduction values")?;
                 for row in 0..self.len() {
-                    if matches!(classify_row(self, Some(other), row, options.nan_policy)?, Row::Value | Row::Infinite) {
+                    if matches!(classify_row(self, Some(other), row, policy)?, Row::Value | Row::Infinite) {
                         left.push(as_f64(self.numeric_scalar_at(row)?)?);
                         right.push(as_f64(other.numeric_scalar_at(row)?)?);
                     }
@@ -206,8 +218,8 @@ impl Column {
                     // An infinite observation participates. Centering its coordinate produces
                     // NaN, whether its mean is infinite or already NaN from opposite signs.
                     _ if participation.infinity => f64::NAN,
-                    Reduction::Corr => moments::try_corr(&left, &right, Some(&spill)).map_err(spill_err)?,
-                    Reduction::Cov { ddof } => moments::try_cov(&left, &right, ddof, Some(&spill)).map_err(spill_err)?,
+                    Reduction::Corr => moments::try_corr(&left, &right, &spill).map_err(spill_err)?,
+                    Reduction::Cov { ddof } => moments::try_cov(&left, &right, ddof, &spill).map_err(spill_err)?,
                     _ => unreachable!(),
                 };
                 Ok(Scalar::F64(value))
@@ -236,13 +248,13 @@ impl Column {
         let mut participation = Participation::default();
         let mut best = None;
         for row in 0..self.len() {
-            let class = classify_row(self, None, row, options.nan_policy)?;
+            let class = classify_row(self, None, row, observed_nan_policy(options.nan_policy))?;
             participation.add(class);
             if matches!(class, Row::Value | Row::Infinite) {
                 self.update_extreme(&mut best, row, want_max);
             }
         }
-        if participation.empty(operation, options) || participation.nan {
+        if participation.special(self.dtype(), operation, options)?.is_some() {
             Ok(None)
         } else {
             Ok(best)
@@ -419,7 +431,7 @@ impl Column {
             participation.add(if present { Row::Value } else { Row::NA });
             if present {
                 self.update_extreme(&mut best, row, want_max);
-                if !participation.empty(operation, options) {
+                if participation.special(self.dtype(), operation, options).expect("non-numeric extrema have no NaN").is_none() {
                     return best;
                 }
             }
@@ -434,7 +446,7 @@ fn reduction_values_bytes(count: usize) -> u128 {
 
 mod participation;
 pub(super) use participation::{classify, Row};
-use participation::{classify_row, Participation};
+use participation::{classify_row, observed_nan_policy, Participation};
 
 fn check_operation(operation: Reduction) -> Result<()> {
     if let Reduction::Quantile { q, .. } = operation {
@@ -485,7 +497,7 @@ pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: Reductio
     let mut source = None;
     let mut empty_source = None;
     for &value in values {
-        let row = classify(value, options.nan_policy)?;
+        let row = classify(value, observed_nan_policy(options.nan_policy))?;
         participation.add(row);
         let dtype = value.dtype();
         if matches!(row, Row::NA | Row::Omitted) {
@@ -532,7 +544,7 @@ fn finish_unpaired_reduction(
     budget: &mut MemoryBudget,
 ) -> Result<Scalar> {
     let dtype = result_dtype(source, operation);
-    if let Some(result) = participation.special(dtype, operation, options) {
+    if let Some(result) = participation.special(dtype, operation, options)? {
         // A missing statistic still requires its participating integers to
         // be valid inputs to float64 arithmetic.
         if matches!(result, Scalar::NA(_))

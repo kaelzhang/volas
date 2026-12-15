@@ -6,7 +6,7 @@ import pytest
 from volas import DataFrame
 
 
-def _review_close():
+def _seeded_close_random_walk():
     rng = np.random.default_rng(0)
     return np.abs(64 + np.cumsum(rng.normal(scale=1.5, size=400))) + 1
 
@@ -14,7 +14,7 @@ def _review_close():
 @pytest.mark.parametrize('exponent', [505, -530])
 @pytest.mark.parametrize('ddof', [0, 1, 12])
 def test_whole_column_variance_divides_before_scaling_back(ddof, exponent):
-    close = _review_close()
+    close = _seeded_close_random_walk()
     normal = DataFrame({'close': close})
     large = DataFrame({'close': np.ldexp(close, exponent)})
     want = np.ldexp(normal['close'].var(ddof=ddof), 2 * exponent)

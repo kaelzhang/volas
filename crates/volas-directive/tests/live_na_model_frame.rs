@@ -70,7 +70,7 @@ fn typed_cache_publication_rolls_back_wrong_dtype_and_preserves_valid_nan() {
          &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     frame.append_rows(&source(vec![2.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let wrong = frame.advance_computed_in("y", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    let wrong = frame.advance_computed_in("y", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         session
             .step_words(frame, |_, _, _, next| {
                 next[0] = 99.0;
@@ -81,7 +81,7 @@ fn typed_cache_publication_rolls_back_wrong_dtype_and_preserves_valid_nan() {
     assert!(matches!(wrong, Err(VolasError::DType(_))));
     assert!(!frame.frame().column("y").unwrap().is_valid(1));
     let value = frame
-        .advance_computed_in("y", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+        .advance_computed_in("y", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
             session
                 .step_words(frame, |_, words, _, next| {
                     assert_eq!(words, [1.0]);
@@ -300,9 +300,9 @@ fn continuation_checks_independent_source_records_and_retains_zero_column_warmup
         .unwrap()
         .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
     };
-    let current = left.continuation().unwrap();
+    let current = left.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
-        rebuild(current.clone()).unwrap().continuation().unwrap(),
+        rebuild(current.clone()).unwrap().continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(),
         current
     );
     let mut bad = current.clone();
@@ -549,14 +549,14 @@ fn execution_slice_admits_the_directory_and_reports_it_as_resident() {
         .try_clone(&mut volas_core::MemoryBudget::host_default())
         .unwrap();
     frame.append_rows(&make(1), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let before = frame.continuation().unwrap().source_history;
+    let before = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
 
     // LiveFrame::slice_rows_in_budget admits the multi-span source directory into the caller's budget.
     let mut measure = MemoryBudget::host_default();
     let sliced = frame.slice_rows(0, 2, &mut measure).unwrap();
     let dir_bytes = measure.committed();
     assert!(dir_bytes > 0);
-    assert_eq!(sliced.continuation().unwrap().source_history, before);
+    assert_eq!(sliced.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history, before);
     let mut tight_budget = MemoryBudget::with_cap(Some(dir_bytes as u64 - 1));
     assert!(matches!(
         frame.slice_rows(0, 2, &mut tight_budget),

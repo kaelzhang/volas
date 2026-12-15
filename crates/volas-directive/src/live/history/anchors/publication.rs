@@ -21,7 +21,7 @@ impl Anchors {
         let mut memory = CheckpointMemory::new(Some(budget));
         incoming.index().visit_allocations(&mut memory);
         let uncredited = incoming.index().retained_bytes()?.saturating_sub(memory.total()?);
-        let owner = if self.held.get().is_none() { share_bytes::<StateLock<Publication>>() as u128 } else { 0 };
+        let owner = if self.held.get().is_none() { StateShare::<StateLock<Publication>>::cold_allocation_layout().size() as u128 } else { 0 };
         budget.check_transient(1, uncredited + owner, "anchor publication")?;
         self.publish_after(budget, true, track_live, |_, _| Ok(incoming), |_, growth| commit(growth))
     }
@@ -76,7 +76,7 @@ impl Anchors {
         let _first_publication = self.held.get().is_none()
             .then(|| self.initialize.lock());
         let mut memo = self.memo(budget)?;
-        let memo_growth = if self.held.get().is_none() { share_bytes::<StateLock<Publication>>() as u128 } else { 0 };
+        let memo_growth = if self.held.get().is_none() { StateShare::<StateLock<Publication>>::cold_allocation_layout().size() as u128 } else { 0 };
         let mut locked;
         let held = if single && self.held.get().is_none() {
             memo.get_mut().expect("new memo").get_mut()

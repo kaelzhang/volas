@@ -62,15 +62,15 @@ fn numpy_units_scale_checked_and_exactly() {
 }
 
 #[test]
-fn epochs_pass_the_gate() {
-    assert!(overflow(epoch_to_ns(i64::MIN, "ns")));
-    assert!(overflow(epoch_to_ns(10_000_000_000, "s")));
-    assert!(matches!(epoch_to_ns(1, "D"), Err(VolasError::Value(_))));
-    assert!(overflow(epoch_to_ns_f64(-(2f64.powi(63)), "ns")));
-    assert!(overflow(epoch_to_ns_f64(2f64.powi(63), "ns")));
-    assert!(overflow(epoch_to_ns_f64(f64::INFINITY, "s")));
-    assert!(overflow(epoch_to_ns_f64(f64::NEG_INFINITY, "s")));
-    assert!(matches!(epoch_to_ns_f64(f64::NAN, "s"), Err(VolasError::InvalidCastValue(_))));
+fn epochs_refuse_unknown_units_and_unrepresentable_values() {
+    assert!(overflow(EpochUnit::Nanoseconds.integer_to_ns(i64::MIN)));
+    assert!(overflow(EpochUnit::Seconds.integer_to_ns(10_000_000_000)));
+    assert!(matches!(EpochUnit::parse("D"), Err(VolasError::Value(_))));
+    assert!(overflow(epoch_float_to_ns(-(2f64.powi(63)), EpochUnit::Nanoseconds)));
+    assert!(overflow(epoch_float_to_ns(2f64.powi(63), EpochUnit::Nanoseconds)));
+    assert!(overflow(epoch_float_to_ns(f64::INFINITY, EpochUnit::Seconds)));
+    assert!(overflow(epoch_float_to_ns(f64::NEG_INFINITY, EpochUnit::Seconds)));
+    assert!(matches!(epoch_float_to_ns(f64::NAN, EpochUnit::Seconds), Err(VolasError::InvalidCastValue(_))));
 }
 
 #[test]
@@ -158,22 +158,22 @@ fn parse_ns_format_honors_every_field_or_errors() {
 
 #[test]
 fn epoch_units() {
-    assert_eq!(format_ns(epoch_to_ns(1_577_836_800_000, "ms").unwrap()), "2020-01-01 00:00:00");
-    assert_eq!(epoch_to_ns(1_577_836_800, "s").unwrap(), 1_577_836_800_000_000_000);
-    assert!(epoch_to_ns(1, "weeks").is_err());
+    assert_eq!(format_ns(EpochUnit::Milliseconds.integer_to_ns(1_577_836_800_000).unwrap()), "2020-01-01 00:00:00");
+    assert_eq!(EpochUnit::Seconds.integer_to_ns(1_577_836_800).unwrap(), 1_577_836_800_000_000_000);
+    assert!(EpochUnit::parse("weeks").is_err());
 }
 
 #[test]
 fn epoch_units_f64_preserves_fraction() {
-    assert_eq!(epoch_to_ns_f64(1_577_836_800.0, "s").unwrap(), 1_577_836_800_000_000_000);
-    assert_eq!(epoch_to_ns_f64(1_577_836_800.5, "s").unwrap(), 1_577_836_800_500_000_000);
-    assert_eq!(epoch_to_ns_f64(1.0, "ms").unwrap(), 1_000_000);
-    assert_eq!(epoch_to_ns_f64(1.0, "us").unwrap(), 1_000);
-    assert_eq!(epoch_to_ns_f64(1.0, "ns").unwrap(), 1);
-    assert!(epoch_to_ns_f64(1.0, "weeks").is_err());
-    assert!(epoch_to_ns_f64(f64::NAN, "s").is_err());
-    assert!(epoch_to_ns_f64(f64::INFINITY, "s").is_err());
-    assert!(epoch_to_ns_f64(1e30, "s").is_err());
+    assert_eq!(epoch_float_to_ns(1_577_836_800.0, EpochUnit::Seconds).unwrap(), 1_577_836_800_000_000_000);
+    assert_eq!(epoch_float_to_ns(1_577_836_800.5, EpochUnit::Seconds).unwrap(), 1_577_836_800_500_000_000);
+    assert_eq!(epoch_float_to_ns(1.0, EpochUnit::Milliseconds).unwrap(), 1_000_000);
+    assert_eq!(epoch_float_to_ns(1.0, EpochUnit::Microseconds).unwrap(), 1_000);
+    assert_eq!(epoch_float_to_ns(1.0, EpochUnit::Nanoseconds).unwrap(), 1);
+    assert!(EpochUnit::parse("weeks").is_err());
+    assert!(epoch_float_to_ns(f64::NAN, EpochUnit::Seconds).is_err());
+    assert!(epoch_float_to_ns(f64::INFINITY, EpochUnit::Seconds).is_err());
+    assert!(epoch_float_to_ns(1e30, EpochUnit::Seconds).is_err());
 }
 
 #[test]

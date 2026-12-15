@@ -11,14 +11,13 @@ use crate::missing::is_nan;
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
-#[derive(Default)]
 pub(super) struct Order<'a> {
     values: Vec<f64>,
     leaves: usize,
     counts: Vec<usize>,
     modes: Vec<usize>,
     sums: Vec<Total<'a>>,
-    budget: Option<&'a SpillBudget>,
+    budget: &'a SpillBudget,
 }
 
 /// Two words hold the usual totals. The full expansion is needed only for
@@ -31,7 +30,7 @@ struct Total<'a> {
 
 impl<'a> Total<'a> {
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-    fn repeated(value: f64, count: usize, budget: Option<&'a SpillBudget>) -> std::result::Result<Self, SpillExhausted> {
+    fn repeated(value: f64, count: usize, budget: &'a SpillBudget) -> std::result::Result<Self, SpillExhausted> {
         let mut compact = Csum::default();
         compact.add_prod(value, count as f64);
         if compact.is_exact() && compact.value().is_finite() {
@@ -40,12 +39,12 @@ impl<'a> Total<'a> {
                 extended: None,
             });
         }
-        let mut sum = WideExpansion::with_budget(budget);
+        let mut sum = WideExpansion::with_budget(Some(budget));
         sum.try_add_float_product(Wide::of(value), Wide::of(count as f64))?;
         Self::extended(sum, budget)
     }
 
-    fn join(left: &Self, right: &Self, budget: Option<&'a SpillBudget>) -> std::result::Result<Self, SpillExhausted> {
+    fn join(left: &Self, right: &Self, budget: &'a SpillBudget) -> std::result::Result<Self, SpillExhausted> {
         let mut compact = left.compact;
         compact.add_sum(&right.compact);
         if left.extended.is_none()
@@ -58,13 +57,13 @@ impl<'a> Total<'a> {
                 extended: None,
             });
         }
-        let mut sum = WideExpansion::with_budget(budget);
+        let mut sum = WideExpansion::with_budget(Some(budget));
         left.add_to(&mut sum, 1.0)?;
         right.add_to(&mut sum, 1.0)?;
         Self::extended(sum, budget)
     }
 
-    fn extended(sum: WideExpansion<'a>, budget: Option<&'a SpillBudget>) -> std::result::Result<Self, SpillExhausted> {
+    fn extended(sum: WideExpansion<'a>, budget: &'a SpillBudget) -> std::result::Result<Self, SpillExhausted> {
         let storage = RecoveryBox::try_new(sum, budget)?;
         Ok(Self { compact: Csum::default(), extended: Some(storage) })
     }
@@ -94,7 +93,14 @@ fn order_present(mode: OrderMode, value: f64) -> bool {
     if mode == OrderMode::Dev { value.is_finite() } else { !value.is_nan() }
 }
 
-impl Order<'_> {
+impl<'a> Order<'a> {
+    fn empty(budget: &'a SpillBudget) -> Self {
+        Self {
+            values: Vec::new(), leaves: 0, counts: Vec::new(),
+            modes: Vec::new(), sums: Vec::new(), budget,
+        }
+    }
+
     fn load(&mut self, mode: OrderMode, data: &[f64]) {
         self.values.clear();
         self.values.extend(data.iter().copied().filter(|&x| order_present(mode, x))
@@ -120,7 +126,7 @@ impl Order<'_> {
     }
 
     pub(super) fn admitted(
-        rows: usize, window: usize, mode: bool, workspace: &AdmittedWorkspace, live: u128,
+        rows: usize, window: usize, mode: bool, workspace: &AdmittedWorkspace, live: u128, budget: &'a SpillBudget,
     ) -> Result<Self> {
         let (coordinates, nodes) = scratch_sizes(rows, window);
         let coordinates = usize::try_from(coordinates)
@@ -135,7 +141,7 @@ impl Order<'_> {
         } else {
             Vec::new()
         };
-        Ok(Self { values, counts, modes, ..Self::default() })
+        Ok(Self { values, counts, modes, ..Self::empty(budget) })
     }
 
     #[inline(always)]
@@ -280,10 +286,10 @@ impl Order<'_> {
 
     fn dev(&self) -> std::result::Result<f64, SpillExhausted> {
         let n = self.len();
-        let mut total = WideExpansion::with_budget(self.budget);
+        let mut total = WideExpansion::with_budget(Some(self.budget));
         self.sums[1].add_to(&mut total, 1.0)?;
         let floor = total.try_mean_floor(n)?;
-        let mut prefix = WideExpansion::with_budget(self.budget);
+        let mut prefix = WideExpansion::with_budget(Some(self.budget));
         let below = self.prefix(
             |x| x <= floor,
             |node| self.sums[node].add_to(&mut prefix, 1.0),
@@ -327,7 +333,6 @@ pub(super) fn dev_scratch_bytes(rows: usize, window: usize) -> u128 {
         .saturating_add(nodes.saturating_mul(size_of::<Total<'_>>() as u128))
 }
 
-#[derive(Default)]
 pub(super) struct DevStorage<'a> {
     present: Vec<f64>,
     order: Order<'a>,
@@ -340,11 +345,10 @@ impl<'a> DevStorage<'a> {
         let capacity = dev_present_capacity(rows, window);
         let present = workspace.alloc_vec(capacity, live)?;
         if rows.min(window) <= super::moments::DIRECT_ROWS {
-            return Ok(Self { present, order: Order { budget: Some(budget), ..Order::default() } });
+            return Ok(Self { present, order: Order::empty(budget) });
         }
         let live = live + bytes::<f64>(capacity);
-        let mut order = Order::admitted(rows, window, false, workspace, live)?;
-        order.budget = Some(budget);
+        let mut order = Order::admitted(rows, window, false, workspace, live, budget)?;
         let (_, nodes) = scratch_sizes(rows, window);
         let nodes = usize::try_from(nodes)
             .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;

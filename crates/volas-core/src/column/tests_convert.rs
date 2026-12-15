@@ -125,9 +125,9 @@ fn astype_never_saturates() {
     assert!(precision_err(Column::i64(vec![B]).cast(DType::F64)));
     assert!(overflow_err(Column::f64(vec![1e300]).cast(DType::F32)));
     // a float epoch past int64 is unconvertible, not saturated to i64::MAX
-    assert!(Column::f64(vec![1e30]).epoch_to_datetime("ns").is_err());
+    assert!(Column::f64(vec![1e30]).epoch_to_datetime(crate::datetime::EpochUnit::Nanoseconds).is_err());
     let ingest = CastTarget::Ingest {
-        unit: "ns", format: None, tz: &crate::Tz::Utc,
+        unit: crate::datetime::EpochUnit::Nanoseconds, format: None, tz: &crate::Tz::Utc,
         errors: DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve,
     };
     assert!(overflow_err(Column::f64(vec![9.3e18]).astype(ingest)));

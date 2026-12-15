@@ -98,7 +98,7 @@ pub(super) fn evaluate(
             .with_origin(df.origin())
             .with_proof_opt(df.proof())
             .inherit_storage(live)
-            .in_chain();
+            .with_retained_stage_inputs();
         let Continuation::Own(command) = own.continuation() else {
             unreachable!("chain stage");
         };
@@ -226,7 +226,7 @@ pub(super) fn capture(
             .with_origin(frame.origin())
             .with_proof_opt(frame.proof())
             .inherit_storage(live)
-            .in_chain();
+            .with_retained_stage_inputs();
         let operands = crate::exec::operands::Operands::new(stage_frame, bound.series);
         let Some(state) = super::recurrence::typed_capture(&operands, &bound)? else {
             return Ok(None);
@@ -318,11 +318,13 @@ pub(super) fn resume(
             .with_origin(df.origin() + from - held)
             .with_proof_opt(df.proof())
             .inherit_storage(df.with_resident(resident))
-            .in_chain();
-        let Some((col, state)) = super::resume::resume_for(frame, own, state, held..total, since)?
-        else {
-            return Ok(None);
+            .with_retained_stage_inputs();
+        let replayed = if super::mavp::reads_raw(df, own) {
+            super::resume::resume_for(df.with_resident(resident), own, state, from..end, since)?
+        } else {
+            super::resume::resume_for(frame, own, state, held..total, since)?
         };
+        let (col, state) = continued!(replayed);
         let resident = next.capacity() as u128 * 8
             + col.allocated_bytes()
             + state.capacity() as u128 * 8;
@@ -431,7 +433,7 @@ pub(super) fn resume(
             }
         };
         if !exact(0..held)? || !exact(total.saturating_sub(next_l)..total)? {
-            return Err(super::window_context::bounded_history_error(node));
+            return Err(super::window_context::missing_observation_history(&crate::stringify(node)));
         }
     }
     let top = continued!(super::propagate_memory(crate::exec::evaluate_node(

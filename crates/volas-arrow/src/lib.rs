@@ -46,20 +46,22 @@ mod ffi;
 mod import;
 mod request;
 mod rows;
+mod schema;
 mod stream;
 
 pub use export::ColumnExportPlan;
 #[cfg(test)]
 pub(crate) use export::column_to_arrow;
-pub use ffi::{ArrowInput, column_to_c_data, column_to_c_schema, schema_dtype};
+pub use ffi::{ArrowInput, column_to_c_data, column_to_c_schema};
 #[cfg(test)]
 pub(crate) use ffi::column_from_c_capsules_with;
-pub use import::{BudgetImportOptions, ImportOptions};
+pub use import::{column_from_inputs_in_budget, column_import_budget, BudgetImportOptions, ImportOptions};
 #[cfg(test)]
 pub(crate) use import::{column_from_arrow, column_from_arrow_with};
-pub use request::{check_column_request, check_frame_request, owned_column_budget};
+pub use request::{check_column_request, check_frame_request};
+pub use schema::{schema_dtype, ColumnSchema};
 pub use stream::{
-    column_from_c_stream, column_from_c_stream_in_budget, frame_from_c_stream, frame_to_c_stream,
+    column_from_c_stream, column_from_c_stream_in_budget, frame_from_c_stream, frame_to_c_stream, frame_to_c_stream_in_budget,
     take_c_stream,
 };
 #[cfg(test)]

@@ -5,15 +5,14 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use volas_core::datetime::EpochUnit;
 use volas_core::{
-    datetime, Column, DataFrame, FloatNaNMode, Index, MemoryBudget, Result, StrBuffer,
-    StrBufferBuilder, Tz, VolasError, BUFFER_OWNER_BYTES,
+    datetime, hashtable_bytes, reserve_row_storage, Column, DataFrame, FloatNaNMode, Index,
+    MemoryBudget, Result, StrBuffer, StrBufferBuilder, Tz, VolasError, BUFFER_OWNER_BYTES,
 };
 
 use crate::inference::{infer_column_in_budget, input_validity, token_is_missing};
-use crate::records::{na_bytes, na_tokens, vec_bytes, Live, Records};
-
-pub use volas_core::datetime::EpochUnit;
+use crate::records::{vec_bytes, Live, Records};
 
 /// Default text tokens treated as missing before type inference. Empty fields
 /// are always missing, and floating-point NaN spellings are parsed as values.
@@ -29,9 +28,11 @@ pub struct ReadCsvOptions {
     /// Whether the first row is a header. When `false`, columns are named
     /// `"0".."n-1"` by position.
     pub has_header: bool,
-    /// Additional strings to treat as missing (beyond [`DEFAULT_NA_VALUES`]).
+    /// Custom missing markers matched against the decoded field, without trimming.
+    /// They apply regardless of `keep_default_na`.
     pub na_values: Vec<String>,
-    /// Whether to recognize [`DEFAULT_NA_VALUES`]. Empty fields are always missing.
+    /// Include the built-in missing markers alongside `na_values` (default `true`).
+    /// Empty fields, including quoted empty strings, are always missing.
     pub keep_default_na: bool,
     /// Whether parsed floating-point NaNs become missing.
     pub nan_to_na: FloatNaNMode,
@@ -56,6 +57,12 @@ impl Default for ReadCsvOptions {
 
 /// Read a CSV file into a [`DataFrame`], inferring each column's dtype
 /// (`i64` -> `f64` -> `bool` -> `str`).
+///
+/// The result has a zero-based positional index. The default
+/// [`crate::WriteCsvOptions`] writes index labels as the first field of each row.
+/// The reader infers that field as a data column like any other. To recover the
+/// original index, reconstruct it from that column, parsing timestamp labels
+/// when needed.
 ///
 /// # Errors
 ///
@@ -141,8 +148,9 @@ impl CsvTable {
             };
             columns.push(column);
         }
-        live.release(builders_bytes + na_bytes(&self.na))?;
+        let vocabulary_bytes = na_bytes(&self.na);
         drop(self.na);
+        live.release(builders_bytes + vocabulary_bytes)?;
 
         let index = if let (Some(pos), Some((_, tz))) = (index_pos, index) {
             let header = self.headers.remove(pos);
@@ -227,6 +235,35 @@ pub(crate) fn check_delimiter(delimiter: u8) -> Result<()> {
         return Ok(());
     }
     Err(VolasError::Value("CSV delimiter must be a byte other than a quote or a line break".into()))
+}
+
+fn na_lookup_bytes(capacity: usize) -> u128 {
+    hashtable_bytes(capacity, size_of::<String>())
+}
+
+fn na_tokens(opts: &ReadCsvOptions, live: &mut Live) -> Result<HashSet<String>> {
+    let defaults = if opts.keep_default_na { DEFAULT_NA_VALUES } else { &[] };
+    let mut tokens = HashSet::new();
+    let mut lookup_bytes = 0;
+    for token in defaults.iter().copied().chain(opts.na_values.iter().map(String::as_str)) {
+        if tokens.contains(token) {
+            continue;
+        }
+        if tokens.len() == tokens.capacity() {
+            let count = tokens.len() + 1;
+            live.check(count, na_lookup_bytes(count), "CSV missing-value lookup")?;
+            reserve_row_storage(1, "CSV missing-value lookup", |n| tokens.try_reserve(n))?;
+            let new_bytes = na_lookup_bytes(tokens.capacity());
+            live.bytes += new_bytes - lookup_bytes;
+            lookup_bytes = new_bytes;
+        }
+        tokens.insert(live.copy(token, "CSV missing-value text")?);
+    }
+    Ok(tokens)
+}
+
+fn na_bytes(tokens: &HashSet<String>) -> u128 {
+    na_lookup_bytes(tokens.capacity()) + tokens.iter().map(|token| token.capacity() as u128).sum::<u128>()
 }
 
 fn read_csv_table_at(

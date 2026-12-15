@@ -107,93 +107,71 @@ impl LiveContinuation {
 }
 
 impl LiveFrame {
+    /// Export a continuation on the caller's ledger. The caller can enclose
+    /// export and encoding in one scope to release the exported image together.
     #[doc(hidden)]
-    pub fn continuation(&self) -> Result<LiveContinuation> {
+    pub fn continuation(&self, budget: &mut MemoryBudget) -> Result<LiveContinuation> {
+        let mut scope = budget.scope();
+        self.admit_current_in(&mut scope)?;
+        scope.mark_transient();
         let names = self.frame.names();
         let height = self.frame.height();
         let (lead_rows, lead) = match &self.lead {
-            Some(lead) if lead.len() > 0 => {
-                lead.admit_export(names)?;
-                let mut out = Vec::new();
-                for name in names.iter() {
-                    if let Some(col) = lead.rows_of(name)? {
-                        out.push((name.clone(), col));
-                    }
-                }
-                (lead.len(), out)
-            }
+            Some(lead) if lead.len() > 0 => (lead.len(), lead.export_in(names, &mut scope)?),
             _ => (0, Vec::new()),
         };
-        let states = self
-            .computed
-            .values()
-            .flat_map(|meta| meta.state.iter().chain(&meta.state_before_last));
-        let checkpoint_bytes = self
-            .computed
-            .values()
-            .filter_map(|meta| meta.checkpoint.as_ref())
-            .map(|point| point.raw_copy_bytes())
-            .sum::<u128>();
-        let snapshot_bytes = states
-            .clone()
-            .map(StateBuffer::snapshot_bytes)
-            .sum::<u128>()
-            + checkpoint_bytes;
-        let resident = self
-            .computed
-            .values()
-            .map(ComputedMeta::state_bytes)
-            .sum::<u128>();
-        let mut budget = MemoryBudget::host_default();
-        let mut workspace =
-            StateWorkspace::admit("continuation snapshots", resident, snapshot_bytes, &mut budget)?;
-        let computed: Vec<ComputedContinuation> = names
-            .iter()
-            .filter_map(|name| Some((name, self.computed.get(name.as_str())?)))
-            .map(|(name, meta)| -> Result<_> {
-                Ok(ComputedContinuation {
-                    name: name.clone(),
-                    options: meta.options,
-                    binding_key: meta.binding_key.clone(),
-                    valid_rows: meta.valid_rows,
-                    since: meta.since,
-                    first_present: meta.first_present_row(),
-                    state: self.snapshot_endpoint(
-                        name,
-                        false,
-                        meta.state.as_ref(),
-                        &mut workspace,
-                    )?,
-                    state_before_last: self.snapshot_endpoint(
-                        name,
-                        true,
-                        meta.state_before_last.as_ref(),
-                        &mut workspace,
-                    )?,
-                    checkpoint: self
-                        .computed_checkpoint_ref(name)
-                        .map(|point| {
-                            let mut snapshot = point.copy_in(&mut workspace)?;
-                            if snapshot.binding().covered.end < self.origin + height {
-                                snapshot.set_phase_in(CheckpointPhase::Closed, &mut budget)?;
-                            }
-                            Ok::<_, VolasError>(snapshot)
-                        })
-                        .transpose()?,
-                    lost: meta.lost.clone(),
-                })
-            })
-            .collect::<Result<_>>()?;
+        let role = "continuation snapshot";
+        let count = self.computed.len();
+        scope.charge_persistent(count, count as u128 * size_of::<ComputedContinuation>() as u128, role)?;
+        let mut computed = volas_core::reserve_rows(count, role)?;
+        for name in names.iter() {
+            let Some(meta) = self.computed.get(name.as_str()) else { continue; };
+            scope.charge_persistent(1, name.len() as u128, role)?;
+            let mut endpoint = |previous, state: Option<&StateBuffer>| -> Result<_> {
+                let Some(state) = state else { return Ok(None); };
+                let mut workspace = StateWorkspace::admit(role, 0, state.snapshot_bytes(), &mut scope)?;
+                let record = self.snapshot_endpoint(name, previous, state, &mut workspace)?;
+                scope.charge_persistent(state.snapshot_len(), record.words.capacity() as u128 * size_of::<f64>() as u128, role)?;
+                Ok(Some(record))
+            };
+            let state = endpoint(false, meta.state.as_ref())?;
+            let state_before_last = endpoint(true, meta.state_before_last.as_ref())?;
+            let checkpoint = self.computed_checkpoint_ref(name).map(|point| {
+                let bytes = point.raw_copy_bytes();
+                let mut workspace = StateWorkspace::admit(role, 0, bytes, &mut scope)?;
+                let mut snapshot = point.copy_in(&mut workspace)?;
+                scope.charge_persistent(point.raw.len(), bytes, role)?;
+                if snapshot.binding().covered.end < self.origin + height {
+                    snapshot.set_phase_in(CheckpointPhase::Closed, &mut scope)?;
+                }
+                Ok::<_, VolasError>(snapshot)
+            }).transpose()?;
+            computed.push(ComputedContinuation {
+                name: name.clone(),
+                options: meta.options,
+                binding_key: meta.binding_key.clone(),
+                valid_rows: meta.valid_rows,
+                since: meta.since,
+                first_present: meta.first_present_row(),
+                state,
+                state_before_last,
+                checkpoint,
+                lost: meta.lost.clone(),
+            });
+        }
         let retained = self.origin - lead_rows..self.origin + height;
-        let hidden = computed
-            .iter()
-            .filter_map(|entry| entry.checkpoint.as_ref())
-            .map(Checkpoint::source_rows);
-        let source_history = self
-            .source
-            .select(retained.clone(), hidden, &mut budget)?
-            .snapshot()?;
+        let hidden = computed.iter().filter_map(|entry| entry.checkpoint.as_ref())
+            .flat_map(Checkpoint::source_ranges);
+        let source_history = scope.transient(|budget| {
+            self.source.select(retained.clone(), hidden, budget)?.snapshot_in(budget)
+        })?;
+        scope.charge_persistent(
+            source_history.spans.len(),
+            source_history.spans.capacity() as u128 * size_of::<super::GenerationSpan>() as u128,
+            "source history",
+        )?;
         source_history.validate(retained)?;
+        scope.commit();
         Ok(LiveContinuation {
             origin: self.origin,
             stale_by_write: self.stale_by == StaleCause::Write,
@@ -208,12 +186,9 @@ impl LiveFrame {
         &self,
         name: &str,
         previous: bool,
-        state: Option<&StateBuffer>,
+        state: &StateBuffer,
         workspace: &mut StateWorkspace,
-    ) -> Result<Option<BoundStateWords>> {
-        let Some(state) = state else {
-            return Ok(None);
-        };
+    ) -> Result<BoundStateWords> {
         let mut binding = self
             .computed_state_binding(name, previous)
             .cloned()
@@ -224,7 +199,7 @@ impl LiveFrame {
             binding.phase = CheckpointPhase::Closed;
         }
         let words = state.snapshot_vec(workspace)?.into_owned();
-        Ok(Some(BoundStateWords { binding, words }))
+        Ok(BoundStateWords { binding, words })
     }
 
     #[doc(hidden)]
@@ -358,8 +333,15 @@ impl LiveFrame {
                 if column.first_present.is_some_and(|at| at < column.since || at >= held_end) {
                     return Err(field("first_present"));
                 }
+                let invalid_endpoint = |record: &BoundStateWords| {
+                    !matches!(directive.continuation(), crate::types::Continuation::None)
+                        && crate::exec_resume::state::validate_state_record_by(
+                        &directive, &record.binding.key, column.options, column.since,
+                        &record.binding, record.words.len(), |i| record.words[i],
+                    ).is_err()
+                };
                 if column.state.as_ref().is_some_and(|record| {
-                    !admits(
+                    invalid_endpoint(record) || !admits(
                         &directive,
                         Carried::State {
                             binding: &record.binding,
@@ -370,7 +352,7 @@ impl LiveFrame {
                     return Err(field("state"));
                 }
                 if column.state_before_last.as_ref().is_some_and(|record| {
-                    !admits(
+                    invalid_endpoint(record) || !admits(
                         &directive,
                         Carried::State {
                             binding: &record.binding,
@@ -392,7 +374,7 @@ impl LiveFrame {
                     let matches_checkpoint = same_key
                         && binding.options == column.options
                         && crate::exec_resume::history::checkpoint_history_start_matches(&directive, point, column.since)
-                        && source_history.proves(binding)
+                        && source_history.proves_record(point)
                         && binding.fits_frame(origin, height);
                     if point.at.checked_add(1) != Some(binding.covered.end) || !matches_checkpoint {
                         return Err(field("checkpoint.at"));
@@ -411,7 +393,11 @@ impl LiveFrame {
                     {
                         return Err(field("checkpoint.raw"));
                     }
-                    if !admits(&directive, Carried::Checkpoint(point)) {
+                    let carries = crate::exec_resume::history::raw_checkpoint_supported(&directive, column.options)
+                        || !matches!(directive.continuation(), crate::types::Continuation::None);
+                    if (carries && crate::exec_resume::history::validate_checkpoint_record(
+                        &directive, &binding.key, column.options, column.since, point,
+                    ).is_err()) || !admits(&directive, Carried::Checkpoint(point)) {
                         return Err(field(if point.state.is_some() {
                             "checkpoint.state"
                         } else {
@@ -534,6 +520,33 @@ impl LiveFrame {
             self.lead = Some(Lead::holding(self.frame.name_to_idx_arc(), held, lead_rows));
         }
         self.sync_reservation(budget)?;
+        self.validate_restored_windows(budget)?;
         Ok(self)
+    }
+
+    /// Admit the same work serving refresh will need while the restored holder
+    /// and its checkpoint buffers are live. Keep the saved cache cursor and values.
+    fn validate_restored_windows(&self, budget: &mut MemoryBudget) -> Result<()> {
+        use crate::exec_resume::history;
+        for (name, meta) in self.computed.iter() {
+            let Some(point) = meta.checkpoint.as_deref()
+                .filter(|point| point.observation_positions().is_some()) else { continue; };
+            let next = point.binding().covered.end;
+            let end = self.origin + self.height();
+            // A checkpoint with no successor needs no replay scratch. A write-stale
+            // schema is restored as saved and rebinds on the next caller refresh.
+            if next == end || (self.is_stale_by_write()
+                && history::key_for(self, &meta.directive).ok().as_ref() != Some(&point.binding().key))
+            {
+                continue;
+            }
+            crate::frame_runtime::validate_restored_window(
+                self, &meta.directive, point, meta.options, budget,
+            ).map_err(|error| match error {
+                VolasError::Memory(_) => error,
+                _ => LiveContinuation::refuse(format!("\"checkpoint.raw\" of the cached column \"{name}\"")),
+            })?;
+        }
+        Ok(())
     }
 }

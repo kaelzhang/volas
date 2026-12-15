@@ -5,7 +5,6 @@
 //! [`numpy_str_column`]), and the one snapshot reader for Python dicts
 //! ([`dict_items`]).
 
-use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use pyo3::conversion::FromPyObjectOwned;
@@ -310,58 +309,84 @@ pub(crate) fn sequence_iter<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py,
 /// propagates. Read like PyO3's `Vec<T>` extraction — a `str` is no sequence of
 /// characters, an object failing `PySequence_Check` is no sequence — but never trusting
 /// the declared length with memory:
-/// - the first item is read before anything is reserved, so an object holding other
-///   items than `T` is refused as no such sequence whatever length it declares;
+/// - the first item is read before the output is reserved; an exact list or tuple
+///   is snapshotted so item callbacks cannot change the objects being read;
 /// - a declared length ([`declared_len`]) whose slots would exceed the host's physical
 ///   memory is refused with `MemoryError` before anything is reserved;
-/// - room is reserved fallibly (`MemoryError`), at most [`INITIAL_ITEMS`] up front, and
-///   grows only with the items read, re-admitting on every growth.
+/// - stable snapshots have an exact size; other sequences start with at most
+///   [`INITIAL_ITEMS`] and grow fallibly within the remaining budget.
 pub(crate) fn sequence_with<'py, T: Copy>(
     obj: &Bound<'py, PyAny>,
     storage: &'static str,
-    mut read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
+    read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
+) -> PyResult<Option<Vec<T>>> {
+    sequence_with_in(obj, storage, &volas_core::MemoryBudget::host_default(), read)
+}
+
+/// Read the sequence while admitting its snapshot and output against the caller's
+/// remaining budget. The result's capacity belongs to the caller after the snapshot drops.
+pub(crate) fn sequence_with_in<'py, T: Copy>(
+    obj: &Bound<'py, PyAny>,
+    storage: &'static str,
+    budget: &volas_core::MemoryBudget,
+    read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
 ) -> PyResult<Option<Vec<T>>> {
     sequence_check(obj)?;
-    if let Some(snap) = SequenceSnapshot::try_from_container(obj, "list")? {
-        let items = snap.as_slice();
-        let Some(first_item) = items.first() else { return Ok(Some(Vec::new())) };
-        let ControlFlow::Continue(first) = read(first_item.clone())? else {
-            snap.check_source_unchanged()?;
-            return Ok(None);
-        };
-        admit::<T>(items.len(), 0, storage)?;
-        let mut values = Vec::new();
-        grow(&mut values, items.len().clamp(1, INITIAL_ITEMS), storage)?;
-        values.extend(first);
-        for item in &items[1..] {
-            let ControlFlow::Continue(item) = read(item.clone())? else {
-                snap.check_source_unchanged()?;
-                return Ok(None);
-            };
-            let Some(item) = item else { continue };
-            if values.len() == values.capacity() {
-                admit::<T>(values.len() + 1, 0, storage)?;
-                grow(&mut values, 1, storage)?;
-            }
-            values.push(item);
-        }
-        snap.check_source_unchanged()?;
-        return Ok(Some(values));
+    let snapshot_len = obj.cast_exact::<PyList>().ok().map(|list| list.len())
+        .or_else(|| obj.cast_exact::<PyTuple>().ok().map(|tuple| tuple.len()));
+    if let Some(len) = snapshot_len {
+        budget.check_transient(
+            len, len as u128 * size_of::<Bound<'py, PyAny>>() as u128, "sequence snapshot",
+        ).map_err(crate::pyerr)?;
     }
-    let declared = declared_len(obj)?.unwrap_or(0);
-    let mut items = obj.try_iter()?;
-    let Some(first) = items.next() else { return Ok(Some(Vec::new())) };
-    let ControlFlow::Continue(first) = read(first?)? else { return Ok(None) };
-    admit::<T>(declared, 0, storage)?;
+    if let Some(snapshot) = SequenceSnapshot::try_from_container(obj, "list")? {
+        let held = snapshot.items.capacity() as u128 * size_of::<Bound<'py, PyAny>>() as u128;
+        let result = sequence_values_in(
+            snapshot.items.iter().cloned().map(Ok), snapshot.items.len(), Some(held),
+            storage, budget, read,
+        )?;
+        snapshot.check_source_unchanged()?;
+        Ok(result)
+    } else {
+        let declared = declared_len(obj)?.unwrap_or(0);
+        sequence_values_in(obj.try_iter()?, declared, None, storage, budget, read)
+    }
+}
+
+fn sequence_values_in<'py, T: Copy>(
+    items: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
+    declared: usize,
+    snapshot: Option<u128>,
+    storage: &'static str,
+    budget: &volas_core::MemoryBudget,
+    mut read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
+) -> PyResult<Option<Vec<T>>> {
+    let held = snapshot.unwrap_or(0);
     let mut values = Vec::new();
-    grow(&mut values, declared.clamp(1, INITIAL_ITEMS), storage)?;
-    values.extend(first);
     for item in items {
         let ControlFlow::Continue(item) = read(item?)? else { return Ok(None) };
+        if values.is_empty() && values.capacity() == 0 {
+            let initial = if snapshot.is_some() { declared } else { declared.clamp(1, INITIAL_ITEMS) };
+            budget.check_transient(declared, declared as u128 * size_of::<T>() as u128 + held, storage)
+                .map_err(crate::pyerr)?;
+            values = volas_core::reserve_rows(initial, storage).map_err(crate::pyerr)?;
+        }
         let Some(item) = item else { continue };
         if values.len() == values.capacity() {
-            admit::<T>(values.len() + 1, 0, storage)?;
-            grow(&mut values, 1, storage)?;
+            let old = values.capacity();
+            let min_capacity = old.saturating_add(1);
+            let new_capacity = if snapshot.is_some() {
+                declared.max(min_capacity)
+            } else {
+                let available = budget.remaining().saturating_sub(held) / size_of::<T>().max(1) as u128;
+                let affordable = available.saturating_sub(old as u128).min(usize::MAX as u128) as usize;
+                old.saturating_mul(2).min(affordable).max(min_capacity)
+            };
+            budget.check_transient(
+                min_capacity, (old as u128 + new_capacity as u128) * size_of::<T>() as u128 + held, storage,
+            ).map_err(crate::pyerr)?;
+            volas_core::reserve_row_storage(new_capacity - old, storage, |n| values.try_reserve_exact(n))
+                .map_err(crate::pyerr)?;
         }
         values.push(item);
     }
@@ -521,11 +546,11 @@ pub(crate) fn str_column_bytes(len: usize, data_bytes: u128, has_nulls: bool) ->
 ///
 /// A count costs no more than the text priced: a short string's code points are read;
 /// a long ASCII one's count is its length (`str.isascii`); a long other one is read
-/// once, and counted again from that read wherever it recurs among the strings counted
-/// (a sequence may hold one string any number of times).
+/// from its code points, with a bounded identity cache for repeated strings.
 #[derive(Default)]
 pub(crate) struct Utf8Counter<'py> {
-    long: HashMap<usize, (Bound<'py, PyString>, usize)>,
+    long: [Option<(Bound<'py, PyString>, usize)>; 16],
+    next: usize,
 }
 
 /// The code points past which a string is not read once more for every occurrence.
@@ -549,14 +574,16 @@ impl<'py> Utf8Counter<'py> {
         if matches!(data, PyStringData::Ucs1(_)) && is_ascii(s)? {
             return Ok(units);
         }
-        let key = s.as_ptr() as usize;
-        if let Some((_, bytes)) = self.long.get(&key) {
+        if let Some((_, bytes)) = self.long.iter().flatten().find(|(text, _)| {
+            text.as_ptr() == s.as_ptr()
+        }) {
             return Ok(*bytes);
         }
         // SAFETY: as above; `is_ascii` ran no Python code of the string's own.
         let bytes = utf8_bytes(unsafe { s.data() }?);
         // the string is kept with its count: no other string takes its address meanwhile
-        self.long.insert(key, (s.clone(), bytes));
+        self.long[self.next] = Some((s.clone(), bytes));
+        self.next = (self.next + 1) % self.long.len();
         Ok(bytes)
     }
 }
@@ -756,17 +783,6 @@ pub(crate) fn repeated_str_column(s: &Bound<'_, PyString>, count: usize, planned
         builder.push(text);
     }
     Column::from_str_buffer(builder.finish(), Validity::dense()).map_err(crate::pyerr)
-}
-
-/// Admit `count` slots of `T` and the `held` bytes the items read hold past them.
-fn admit<T>(count: usize, held: u128, storage: &'static str) -> PyResult<()> {
-    let bytes = count as u128 * std::mem::size_of::<T>() as u128 + held;
-    volas_core::admit_bytes(count, bytes, storage).map_err(crate::pyerr)
-}
-
-/// Reserve room for `additional` more values (amortized), `MemoryError` when refused.
-fn grow<T>(values: &mut Vec<T>, additional: usize, storage: &'static str) -> PyResult<()> {
-    volas_core::reserve_row_storage(additional, storage, |n| values.try_reserve(n)).map_err(crate::pyerr)
 }
 
 /// [`string_items`] of the method argument `argument`, its error noted the way PyO3

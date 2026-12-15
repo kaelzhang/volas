@@ -28,12 +28,49 @@ fn center_product(mut total: Moment, x: Dyadic, y: Dyadic, count: usize) -> Wide
     if total.negative { -value } else { value }
 }
 
+fn signed_words<const N: usize, const M: usize>(words: &[u64; N]) -> Int<M> {
+    let negative = words[N - 1] >> 63 != 0;
+    let mut carry = negative;
+    let mut magnitude = Uint::ZERO;
+    for (word, &source) in magnitude.0.iter_mut().zip(words) {
+        if negative {
+            (*word, carry) = (!source).overflowing_add(u64::from(carry));
+        } else {
+            *word = source;
+        }
+    }
+    Int::new(magnitude, negative)
+}
+
+impl crate::raw::exact_average::DispersionMoments {
+    pub(crate) fn fixed_comoment(&self, count: usize) -> Wide {
+        let (sum, square) = self.limbs();
+        let sum = signed_words(sum);
+        center_product(signed_words(square), sum, sum, count)
+    }
+}
+
+impl crate::raw::exact_average::PairMoments {
+    pub(crate) fn fixed_comoments(&self, count: usize, correlation: bool) -> [Wide; 3] {
+        let ([x, y], [xx, yy, xy]) = self.limbs();
+        let (x, y) = (signed_words(x), signed_words(y));
+        let cross = center_product(signed_words(xy), x, y, count);
+        if correlation {
+            [center_product(signed_words(xx), x, x, count), center_product(signed_words(yy), y, y, count), cross]
+        } else {
+            [Wide::of(0.0), Wide::of(0.0), cross]
+        }
+    }
+}
+
 /// Recover the exact first and second moments of finite binary64 prices.
 #[cold]
 pub(crate) fn exact_window_moment(rows: impl Iterator<Item = f64>, count: usize) -> (Wide, Wide) {
     let mut sum = Dyadic::ZERO;
     let mut squared = Moment::ZERO;
     for value in rows {
+        #[cfg(volas_test_work)]
+        volas_numeric::exact::work::count_work(1);
         sum.add_product(value, &Coeff::ONE);
         accumulate_product(&mut squared, value, value);
     }
@@ -48,6 +85,8 @@ pub(crate) fn exact_pair_moments<const CORRELATION: bool>(
     let [mut x, mut y] = [Dyadic::ZERO; 2];
     let [mut xx, mut yy, mut xy] = [Moment::ZERO; 3];
     for (a, b) in rows {
+        #[cfg(volas_test_work)]
+        volas_numeric::exact::work::count_work(1);
         x.add_product(a, &Coeff::ONE);
         y.add_product(b, &Coeff::ONE);
         accumulate_product(&mut xy, a, b);

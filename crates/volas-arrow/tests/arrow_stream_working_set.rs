@@ -383,7 +383,10 @@ fn arrow_leaf_dispatch_is_shared_by_both_import_shapes() {
             let single = read_column(&data, options).unwrap_or_else(|error| panic!("{label}: {error}"));
             check_cells(label, &single, dtype, cells);
             if dtype == DType::Utf8 {
-                let (_, retained) = read_input(&data).unwrap().import_bytes(options).unwrap();
+                let input = read_input(&data).unwrap();
+                let (_, retained) = volas_arrow::column_import_budget(
+                    &[input], volas_arrow::BudgetImportOptions { copy, nan_to_na: false },
+                ).unwrap();
                 assert_eq!(retained, single.storage_bytes(), "{label}");
             }
             let (_, cols, height) = import_stream(vec![batch(vec![data.clone()]), batch(vec![data.clone()])], options)

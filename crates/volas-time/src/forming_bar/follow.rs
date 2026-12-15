@@ -1,12 +1,13 @@
 use std::borrow::Cow;
 
 use volas_core::{
-    grow_vec_with_base, reserve_row_storage, BufferKind, Column, DType, DataFrame,
+    reserve_row_storage, BufferKind, Column, DType, DataFrame,
     Lifetime, LosslessCast, MaterializationPlan, MemoryBudget, PlanSlot, Result, SharingMode,
     SliceMode, Tz, VolasError,
 };
 
-use crate::fold_input::{single_row_slice, FoldLayout};
+use crate::agg::check_display_dtype;
+use crate::fold_input::{single_row_slice, FoldLayout, RowLanding};
 use crate::fold_plan::ROLE;
 use crate::time_frame::period_key;
 
@@ -60,7 +61,7 @@ impl FormingBar {
             Some(state) => self.commit_state(state, budget),
             None => {
                 let rows = self.state.rows();
-                let retained = self.retained_bytes();
+                let retained = self.state.allocation_bytes(None, None, budget)?;
                 self.reserve_state(budget, rows, retained, retained)
             }
         }
@@ -95,7 +96,7 @@ impl FormingBar {
         else {
             let tz = validate_open_bars_input(after, &self.spec)?;
             let key = period_key(after, self.time_frame, &tz)?;
-            let cloned = budget.transient(|scope| super::aggregate::clone_frame_for_fold(after, scope))?;
+            let cloned = budget.transient(|scope| super::clone_frame(after, scope, "frame columns"))?;
             return Ok(Some(FormingState::Open {
                 bars: cloned,
                 key,
@@ -135,19 +136,7 @@ impl FormingBar {
         for (name, cell) in after.names().iter().zip(after.columns()) {
             let dtype = cell.dtype();
             let op = self.spec.op_for(name);
-            if !op.supports(dtype) {
-                return Err(VolasError::DType(format!(
-                    "aggregation spec: cannot {} the {dtype} column {name:?}",
-                    op.name()
-                )));
-            }
-            let expected = op.result_dtype(dtype);
-            if expected != dtype {
-                return Err(VolasError::DType(format!(
-                    "aggregation spec: {} column {name:?} requires {expected}, got {dtype}",
-                    op.name()
-                )));
-            }
+            check_display_dtype(op, name, dtype, dtype)?;
             let action = match held.column(name) {
                 Ok(bars)
                     if op.supports(bars.dtype())
@@ -260,12 +249,21 @@ impl FormingBar {
         budget.transient(|scope| {
             let (fine_ts, fine_tz) = self.validate_fine_batch(fine, target_tz, scope)?;
             self.check_batch_order(fine_ts)?;
-            if !self.reservation.is_tracked_by(scope) {
-                scope.charge_persistent(self.state.rows(), self.retained_bytes(), FORMING_ROLE)?;
-            }
-            let mut staged = self.stage_shared_state(scope)?;
+            let covered = if self.reservation.is_tracked_by(scope) {
+                self.reservation.bytes()
+            } else {
+                0
+            };
+            let mut staged = scope.transient(|prepare| {
+                let original = self.state.allocation_bytes(None, None, prepare)?;
+                prepare.charge_persistent(
+                    self.state.rows(), original.saturating_sub(covered), FORMING_ROLE,
+                )?;
+                self.stage_shared_state(prepare)
+            })?;
             let (rows, replaces) = staged.fold_batch_in_place(
-                fine, fine_ts, fine_tz, target_tz, target_index_name, scope, check_i64,
+                fine, fine_ts, fine_tz, target_tz, target_index_name, &self.state,
+                covered, scope, check_i64,
             )?;
             Ok((staged.state, rows, replaces))
         })
@@ -279,67 +277,53 @@ impl FormingBar {
         fine_tz: &Tz,
         target_tz: &Tz,
         target_index_name: Option<&str>,
+        original: &FormingState,
+        covered: u128,
         budget: &mut MemoryBudget,
         mut check_i64: impl FnMut(&str, i64) -> Result<()>,
     ) -> Result<(DataFrame, bool)> {
-        let had_open = self.bars().is_some();
+        let mut combined: Option<DataFrame> = None;
         let mut replaces_forming = false;
-        let mut scope = budget.scope();
-        let mut out_rows: Vec<DataFrame> = Vec::new();
         let mut start = 0;
         while start < fine.height() {
             let grid_tz = self.grid_tz(target_tz);
             let run_end = self.same_period_run_end(fine_ts, start, &grid_tz);
-            if run_end - start > 1 {
-                let (row, updated_open) = self.fold_same_period_run(
-                    fine,
-                    fine_ts,
-                    fine_tz,
-                    start,
-                    run_end,
-                    target_tz,
-                    target_index_name,
-                    &mut scope,
-                    &mut check_i64,
+            let (row, updated_open) = budget.transient(|scope| {
+                let resident = original.allocation_bytes(Some(&self.state), &combined, scope)?;
+                scope.charge_persistent(
+                    self.state.rows(), resident.saturating_sub(covered), FORMING_ROLE,
                 )?;
-                if start == 0 && had_open && updated_open {
-                    replaces_forming = true;
+                if run_end - start > 1 {
+                    self.fold_same_period_run(
+                        fine, fine_ts, fine_tz, start, run_end, target_tz,
+                        target_index_name, scope, &mut check_i64,
+                    )
+                } else {
+                    match self.fold_staged(
+                        fine, start, (target_tz, target_index_name), scope, &mut check_i64,
+                    )? {
+                        FoldOutcome::Updated { row, .. } => Ok((row, true)),
+                        FoldOutcome::RolledOver { new_row, .. } => Ok((new_row, false)),
+                    }
                 }
-                push_out_row(&mut out_rows, row, fine.height(), &scope)?;
+            })?;
+            if let Some(output) = &mut combined {
+                budget.transient(|scope| {
+                    let resident = original.allocation_bytes(
+                        Some(&self.state), [&*output, &row], scope,
+                    )?;
+                    scope.charge_persistent(
+                        output.height(), resident.saturating_sub(covered), FORMING_ROLE,
+                    )?;
+                    output.append_in_window(&row, 0, 0, scope)
+                })?;
             } else {
-                match self.fold_staged(
-                    fine,
-                    start,
-                    (target_tz, target_index_name),
-                    &mut scope,
-                    &mut check_i64,
-                )? {
-                    FoldOutcome::Updated { row, .. } => {
-                        if start == 0 && had_open {
-                            replaces_forming = true;
-                        }
-                        if let Some(last) = out_rows.last_mut() {
-                            *last = row;
-                        } else {
-                            push_out_row(&mut out_rows, row, fine.height(), &scope)?;
-                        }
-                    }
-                    FoldOutcome::RolledOver { new_row, .. } => {
-                        push_out_row(&mut out_rows, new_row, fine.height(), &scope)?;
-                    }
-                }
+                replaces_forming = original.rows() != 0 && updated_open;
+                combined = Some(row);
             }
             start = run_end;
         }
-        let mut rows = out_rows.into_iter();
-        let mut combined = rows
-            .next()
-            .expect("non-empty batch produces at least one row");
-        for row in rows {
-            combined.append_new_with_budget(&row, &mut scope)?;
-        }
-        scope.commit();
-        Ok((combined, replaces_forming))
+        Ok((combined.expect("non-empty batch produces at least one row"), replaces_forming))
     }
 
     fn check_batch_order(&self, fine_ts: &[i64]) -> Result<()> {
@@ -441,16 +425,7 @@ impl FormingBar {
             };
             let admitted = bars.admit_data_rows_in_budget(&run_slice, &mut scope)?;
             scope.mark_transient();
-            for r in 0..admitted.height() {
-                let mut row_scope = scope.scope();
-                let single = single_row_slice(&admitted, r, &mut row_scope)?;
-                row_scope.mark_transient();
-                let plan = bars.index().admit_input(single.index())?.row_plan(0, 0)?;
-                let prepared = bars.prepare_row_append(&single, true, &plan, &mut row_scope)?;
-                bars.commit_prepared_rows(&single, true, plan, prepared);
-                drop(single);
-                row_scope.commit();
-            }
+            land_raw_run(bars, &admitted, 0, &mut scope)?;
             drop(admitted);
             drop(run_slice);
             let agg = RunningAggregate::new_in_budget(
@@ -460,7 +435,7 @@ impl FormingBar {
                 &grid_tz,
                 &mut scope,
             )?;
-            let row = super::aggregate::clone_frame_for_fold(agg.current(), &mut scope)?;
+            let row = super::clone_frame(agg.current(), &mut scope, "frame columns")?;
             check_row_i64(&row, check_i64)?;
             if let FormingState::Open {
                 aggregate, layout, ..
@@ -507,20 +482,7 @@ impl FormingBar {
             df
         };
         if !strictly_increasing {
-            for r in 1..admitted.height() {
-                let mut row_scope = scope.scope();
-                let single = single_row_slice(&admitted, r, &mut row_scope)?;
-                row_scope.mark_transient();
-                let plan = next_open
-                    .index()
-                    .admit_input(single.index())?
-                    .row_plan(0, 0)?;
-                let prepared =
-                    next_open.prepare_row_append(&single, true, &plan, &mut row_scope)?;
-                next_open.commit_prepared_rows(&single, true, plan, prepared);
-                drop(single);
-                row_scope.commit();
-            }
+            land_raw_run(&mut next_open, &admitted, 1, &mut scope)?;
         }
         drop(admitted);
         drop(run_slice);
@@ -531,7 +493,7 @@ impl FormingBar {
             &grid_tz,
             &mut scope,
         )?;
-        let row = super::aggregate::clone_frame_for_fold(agg.current(), &mut scope)?;
+        let row = super::clone_frame(agg.current(), &mut scope, "frame columns")?;
         check_row_i64(&row, check_i64)?;
         self.state = FormingState::Open {
             bars: next_open,
@@ -595,8 +557,9 @@ impl FormingBar {
             fine, target_tz, target_index_name, budget,
             |name, value| check_i64(target, name, value),
         ).map_err(&mut map_err)?;
-        let retained = state.retained_bytes();
-        let peak = self.state.coexisting_bytes(&state, Some(&rows));
+        let retained = state.allocation_bytes(None, None, budget).map_err(&mut map_err)?;
+        let peak = self.state.allocation_bytes(Some(&state), Some(&rows), budget)
+            .map_err(&mut map_err)?;
         let count = state.rows();
         let mut scope = budget.scope();
         let stage = self.reservation.stage_growth(&mut scope, count, peak, FORMING_ROLE)
@@ -675,20 +638,7 @@ impl FormingBar {
                 .map(Column::dtype)
                 .filter(|&dtype| op.supports(dtype) && op.result_dtype(dtype) == display.dtype())
                 .unwrap_or(display.dtype());
-            if !op.supports(dtype) {
-                return Err(VolasError::DType(format!(
-                    "aggregation spec: cannot {} the {dtype} column {name:?}",
-                    op.name()
-                )));
-            }
-            let expected = self.spec.result_dtype(name, dtype);
-            if expected != display.dtype() {
-                return Err(VolasError::DType(format!(
-                    "aggregation spec: {} column {name:?} requires {expected}, got {}",
-                    op.name(),
-                    display.dtype(),
-                )));
-            }
+            check_display_dtype(op, name, dtype, display.dtype())?;
             let column = if dtype == display.dtype() {
                 display.clone()
             } else {
@@ -708,16 +658,24 @@ impl FormingBar {
     }
 }
 
-fn push_out_row(
-    out_rows: &mut Vec<DataFrame>,
-    row: DataFrame,
-    max_rows: usize,
-    budget: &MemoryBudget,
+fn land_raw_run(
+    bars: &mut DataFrame,
+    incoming: &DataFrame,
+    start: usize,
+    budget: &mut MemoryBudget,
 ) -> Result<()> {
-    if out_rows.len() == out_rows.capacity() {
-        grow_vec_with_base(budget, 0, out_rows, max_rows, "folded period rows")?;
+    if start == 0 && incoming.index().is_strict_datetime() {
+        RowLanding::for_raw(bars, incoming)?.prepare(budget)?.land();
+        return Ok(());
     }
-    out_rows.push(row);
+    for row in start..incoming.height() {
+        let mut scope = budget.scope();
+        let single = single_row_slice(incoming, row, &mut scope)?;
+        scope.mark_transient();
+        RowLanding::for_raw(bars, &single)?.prepare(&mut scope)?.land();
+        drop(single);
+        scope.commit();
+    }
     Ok(())
 }
 

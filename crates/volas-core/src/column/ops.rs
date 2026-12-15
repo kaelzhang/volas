@@ -542,34 +542,6 @@ impl Column {
         Ok(col)
     }
 
-    /// The cells of `parts`, one after another, as one column (a DataFrame reduction
-    /// over every cell, pandas `axis=None`): of their one dtype when they share it,
-    /// else of their supertype. Each conversion must be lossless, including
-    /// integers converted to float. No parts make an empty float64 column.
-    #[doc(hidden)]
-    pub fn concat(parts: &[&Column]) -> Result<Column> {
-        let total_rows = parts
-            .iter()
-            .try_fold(0usize, |acc, part| acc.checked_add(part.len()))
-            .ok_or_else(|| crate::materialization::capacity_overflow("concatenated column bytes"))?;
-        let segments: Vec<super::join::ColumnSegment<'_>> = stats::collect_rows(
-            parts.iter().map(|part| super::join::ColumnSegment::Slice(part, 0..part.len())),
-        )?;
-        let join_plan = Column::plan_join_segments(&segments, DType::F64)?;
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
-            "concatenated column bytes",
-            total_rows,
-            join_plan.buffer_kind(),
-        );
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let out = Column::join_segments_admitted(&segments, join_plan, &mut admitted, slot)?;
-        admitted.finish();
-        scope.commit();
-        Ok(out)
-    }
-
     /// Whether the values are monotonically non-decreasing (`increasing`) or
     /// non-increasing (pandas `is_monotonic_*`), by each dtype's own order through
     /// [`compare`](Self::compare) — exact for int64, lexical for str, by instant for
@@ -585,12 +557,6 @@ impl Column {
         }
         let op = if increasing { CmpOp::Ge } else { CmpOp::Le };
         (1..n).all(|i| op.matches(self.cmp_at(i, i - 1)))
-    }
-
-    /// Check the dtype used by bitwise operations and single-cell truth.
-    #[doc(hidden)]
-    pub fn require_bitwise_dtype(&self) -> Result<()> {
-        self.dtype().bitwise_output(None).map(|_| ())
     }
 
     pub(super) fn checked_bitwise_operand(&self) -> Result<BitwiseOperand<'_>> {

@@ -131,6 +131,12 @@ impl AdmittedWorkspace {
         }
     }
 
+    /// Name the allocation for a refusal while preserving the admitted capacity.
+    #[doc(hidden)]
+    pub fn with_role(&self, role: &'static str) -> Self {
+        Self { role, ..self.clone() }
+    }
+
     /// Check a concurrent allocation against this workspace's admitted capacity.
     pub fn check(&self, count: usize, bytes: u128) -> Result<()> {
         if self.remaining.is_some_and(|remaining| bytes <= u128::from(remaining)) {
@@ -147,8 +153,11 @@ impl AdmittedWorkspace {
         additional: usize,
         live_bytes: u128,
     ) -> Result<()> {
-        let count = values.len().saturating_add(additional);
-        let bytes = (count.max(values.capacity()) as u128).saturating_mul(size_of::<T>() as u128);
+        let count = values.len().checked_add(additional)
+            .ok_or_else(|| super::capacity_overflow(self.role))?;
+        let capacity = count.max(values.capacity());
+        let bytes = std::alloc::Layout::array::<T>(capacity)
+            .map_err(|_| super::capacity_overflow(self.role))?.size() as u128;
         self.check(count, live_bytes.saturating_add(bytes))?;
         values
             .try_reserve_exact(additional)
@@ -394,7 +403,8 @@ impl AdmittedPlan {
     /// Redeem a fixed-width `Vec<T>` with exact capacity `capacity`.
     #[inline]
     pub fn alloc_vec<T>(&mut self, slot: PlanSlot, capacity: usize) -> Result<Vec<T>> {
-        let bytes = (capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128);
+        let bytes = std::alloc::Layout::array::<T>(capacity)
+            .map_err(|_| super::capacity_overflow(self.role))?.size() as u128;
         self.charge_slot(slot, bytes);
         #[cfg(test)]
         if should_fail_alloc_vec() {

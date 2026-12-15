@@ -1,7 +1,30 @@
-//! Observe entry-point work through buffer facts and the allocator, without hooks.
+//! Observe entry-point work through buffer facts and the allocator.
 #[path = "../../../volas-core/tests/support/allocation.rs"]
 mod allocation;
-pub(crate) use allocation::{measure, refuse_next_layout};
+pub(crate) use allocation::{measure, measure_layout, refuse_next_layout};
+
+thread_local! {
+    static NATIVE_MATRIX_START: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    static NATIVE_MATRIX_ALLOCATIONS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn record_native_matrix_start() {
+    NATIVE_MATRIX_START.set(allocation::measured_allocations());
+}
+
+pub(crate) fn record_native_matrix_end() {
+    let totals = NATIVE_MATRIX_START.take().zip(allocation::measured_allocations());
+    NATIVE_MATRIX_ALLOCATIONS.set(totals.map(|((calls, bytes), (end_calls, end_bytes))| {
+        (end_calls - calls, end_bytes - bytes)
+    }));
+}
+
+pub(crate) fn measure_native_matrix<T>(build: impl FnOnce() -> T) -> (T, (usize, usize)) {
+    NATIVE_MATRIX_START.set(None);
+    NATIVE_MATRIX_ALLOCATIONS.set(None);
+    let (result, _, _) = measure(build);
+    (result, NATIVE_MATRIX_ALLOCATIONS.take().expect("native matrix reached the NumPy wrapper"))
+}
 
 mod numpy_import;
 

@@ -8,23 +8,28 @@ use std::cell::Cell;
 use std::ptr;
 use std::sync::Arc;
 use volas_core::{
-    CellWrite, Column, DataFrame, Index, IndexKind, Label, SliceBound, Tz, VolasError,
+    CellWrite, Column, DataFrame, Index, IndexKind, Label, MemoryBudget, SliceBound, Tz, Validity, VolasError,
 };
 thread_local! {
     static FAIL_LARGE: Cell<usize> = const { Cell::new(0) };
     static TRACK: Cell<bool> = const { Cell::new(false) };
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
     static LARGEST: Cell<usize> = const { Cell::new(0) };
+    static WORD_COPIES: Cell<usize> = const { Cell::new(0) };
 }
 fn record(size: usize) {
     if TRACK.try_with(Cell::get).unwrap_or(false) {
         ALLOCATIONS.with(|n| n.set(n.get() + 1));
         LARGEST.with(|n| n.set(n.get().max(size)));
+        if size == SHARED_WORD_BYTES {
+            WORD_COPIES.with(|n| n.set(n.get() + 1));
+        }
     }
 }
 fn start_recording() {
     ALLOCATIONS.with(|n| n.set(0));
     LARGEST.with(|n| n.set(0));
+    WORD_COPIES.with(|n| n.set(0));
     TRACK.with(|n| n.set(true));
 }
 fn stop_recording() -> (usize, usize) {
@@ -664,7 +669,7 @@ fn dropping_prepared_rows_refunds_growth_and_preserves_capacity_and_labels() {
     let old_values = target.columns()[0].as_i64().unwrap().as_ptr();
     let mut budget = volas_core::MemoryBudget::with_cap(Some(128));
     let plan = target.index().admit_input(incoming.index()).unwrap().row_plan(0, 0).unwrap();
-    let prepared = target.prepare_row_append(&incoming, true, &plan, &mut budget).unwrap();
+    let prepared = target.prepare_row_append(&incoming, true, plan, &mut budget).unwrap();
     assert_eq!(budget.committed(), 64);
     drop(prepared);
     assert_eq!(budget.committed(), 0);
@@ -673,8 +678,8 @@ fn dropping_prepared_rows_refunds_growth_and_preserves_capacity_and_labels() {
     assert_eq!(target.columns()[0].as_i64().unwrap(), [15]);
     assert_eq!(target.index().label_at(0), Label::I64(10));
 
-    let prepared = target.prepare_row_append(&incoming, true, &plan, &mut budget).unwrap();
-    target.commit_prepared_rows(&incoming, true, plan, prepared);
+    let plan = target.index().admit_input(incoming.index()).unwrap().row_plan(0, 0).unwrap();
+    target.prepare_row_append(&incoming, true, plan, &mut budget).unwrap().land();
     assert_eq!(target.columns()[0].as_i64().unwrap(), [15, 25]);
     assert_eq!(target.index().label_at(1), Label::I64(20));
     assert_eq!(target.allocated_bytes(), 64);
@@ -696,7 +701,7 @@ fn zero_payload_growth_releases_old_utf8_value_and_label_capacity() {
     drop(sibling);
     let mut draft = source.try_clone().unwrap();
     let incoming = text(1, String::new());
-    let layout = draft.row_growth_layout(&incoming, false).unwrap();
+    let layout = draft.row_growth_layout_in_budget(&incoming, false, &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(layout.retained_bytes, 64);
     assert!(layout.peak_bytes >= 5000 + 64);
     draft.append(&incoming).unwrap();
@@ -720,7 +725,7 @@ fn zero_payload_growth_releases_old_utf8_value_and_label_capacity() {
 
     let incoming = indexed(volas_core::StrBuffer::from_vec(vec![String::new()]), vec![2.0]);
     let mut draft = original.try_clone().unwrap();
-    let layout = draft.row_growth_layout(&incoming, false).unwrap();
+    let layout = draft.row_growth_layout_in_budget(&incoming, false, &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(layout.retained_bytes, 64);
     assert_eq!(layout.peak_bytes, 5000 + 8 + 64);
     draft.append(&incoming).unwrap();
@@ -728,4 +733,102 @@ fn zero_payload_growth_releases_old_utf8_value_and_label_capacity() {
     assert_eq!(draft.allocated_bytes(), 64);
     assert_eq!(original.index().allocated_bytes(), 5008);
     assert_eq!(draft.index().label_at(0), Label::Str(String::new()));
+}
+
+#[test]
+fn weak_index_observers_cannot_block_range_or_datetime_appends() {
+    for datetime in [false, true] {
+        let frame = |mut labels: Vec<i64>, values| {
+            let index = datetime.then(|| {
+                let mut stamps = Vec::with_capacity(16);
+                stamps.append(&mut labels);
+                Index::new(None, IndexKind::Datetime(stamps.into(), Tz::Utc)).unwrap()
+            });
+            DataFrame::new(vec!["value".into()], vec![Column::i64(values)], index).unwrap()
+        };
+        let mut target = frame(vec![10, 20], vec![1, 2]);
+        let incoming = frame(vec![30], vec![3]);
+        let weak = Arc::downgrade(target.index());
+        let old_capacity = target.allocated_bytes();
+        let mut tight = MemoryBudget::with_cap(Some(0));
+        assert!(matches!(target.append_in_window(&incoming, 0, 0, &mut tight), Err(VolasError::Memory(_))));
+        assert_eq!(tight.committed(), 0);
+        assert_eq!(target.allocated_bytes(), old_capacity);
+        assert_eq!(target.columns()[0].as_i64().unwrap(), [1, 2]);
+        assert_eq!(weak.upgrade().unwrap().len(), 2);
+
+        let mut budget = MemoryBudget::with_cap(Some(4096));
+        let layout = target.row_growth_layout_in_budget(&incoming, false, &mut budget).unwrap();
+        target.append_in_window(&incoming, 0, 0, &mut budget).unwrap();
+        assert_eq!(target.columns()[0].as_i64().unwrap(), [1, 2, 3]);
+        assert_eq!(target.index().len(), 3);
+        assert_eq!(target.allocated_bytes(), layout.retained_bytes);
+        assert!(weak.upgrade().is_none());
+    }
+}
+
+const SHARED_WORD_BYTES: usize = 2_056;
+
+#[test]
+fn last_row_replacement_prepares_each_changed_shared_validity_buffer() {
+    const ROWS: usize = 16_385;
+    assert_eq!(SHARED_WORD_BYTES, ROWS.div_ceil(64) * size_of::<u64>());
+    for (width, flip) in [(1usize, false), (1, true), (2, true)] {
+        let mask = Validity::from_valid_iter(ROWS, (0..ROWS).map(|row| row != 1)).unwrap();
+        let source = Column::i64_with(vec![3; ROWS], mask).unwrap();
+        let names: Vec<_> = (0..width).map(|pos| format!("value_{pos}")).collect();
+        let mut target = DataFrame::new(
+            names.clone(), vec![source; width],
+            Some(Index::new(None, IndexKind::Datetime((0..ROWS as i64).collect::<Vec<_>>().into(), Tz::Utc)).unwrap()),
+        ).unwrap();
+        let snapshot = target.try_clone().unwrap();
+        let incoming = DataFrame::new(
+            names, vec![Column::i64_from_options([(!flip).then_some(9)]); width],
+            Some(Index::new(None, IndexKind::Datetime(vec![ROWS as i64 - 1].into(), Tz::Utc)).unwrap()),
+        ).unwrap();
+        let value_bytes = ROWS * size_of::<i64>();
+        let mask_bytes = SHARED_WORD_BYTES;
+        let copies = if flip { width } else { 0 };
+        let growth = (width * value_bytes + copies * mask_bytes) as u64;
+        let initial = (2 * value_bytes + mask_bytes) as u128;
+        let mut short = MemoryBudget::with_cap(Some(growth - 1));
+        let layout = target.row_growth_layout_in_budget(&incoming, true, &mut short).unwrap();
+        assert_eq!(layout.peak_bytes, initial + u128::from(growth));
+        start_recording();
+        let refused = target.append_in_window(&incoming, 0, 0, &mut short);
+        let (_, largest) = stop_recording();
+        assert!(matches!(refused, Err(VolasError::Memory(_))));
+        assert!(largest < SHARED_WORD_BYTES);
+        assert_eq!(short.committed(), 0);
+        assert_eq!(target.allocated_bytes(), initial);
+        assert!(target.equals(&snapshot));
+
+        let mut exact = MemoryBudget::with_cap(Some(growth));
+        let (rows, leads, plan) = target.plan_append_in_window(&incoming, 0, 0, &mut exact).unwrap();
+        start_recording();
+        let prepared = target.prepare_row_append(&rows, leads, plan, &mut exact).unwrap();
+        stop_recording();
+        assert_eq!(WORD_COPIES.with(Cell::get), copies);
+        assert_eq!(exact.committed(), u128::from(growth));
+        start_recording();
+        prepared.land();
+        assert_eq!(stop_recording(), (0, 0));
+        let retained_masks = if flip { width * mask_bytes } else { mask_bytes };
+        let retained = ((width + 1) * value_bytes + retained_masks) as u128;
+        assert_eq!(target.allocated_bytes(), retained);
+        assert_eq!(layout.retained_bytes, retained);
+        assert_eq!(exact.committed(), u128::from(growth));
+        assert_eq!(snapshot.allocated_bytes(), initial);
+        assert_eq!(snapshot.index().label_at(ROWS - 1), target.index().label_at(ROWS - 1));
+        for (old, new) in snapshot.columns().iter().zip(target.columns()) {
+            assert!(old.is_valid(ROWS - 1));
+            assert!(!old.is_valid(1));
+            assert_eq!(old.as_i64().unwrap()[ROWS - 1], 3);
+            assert_eq!(new.is_valid(ROWS - 1), !flip);
+            assert!(!new.is_valid(1));
+            if !flip {
+                assert_eq!(new.as_i64().unwrap()[ROWS - 1], 9);
+            }
+        }
+    }
 }

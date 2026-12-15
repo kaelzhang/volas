@@ -152,31 +152,38 @@ fn prepare_arrow_isin_source<'py>(
         if input.schema().is_uint64() {
             return Ok(IsInSource::ArrowUInt64 { inputs: vec![input], rows });
         }
-        let (peak, _) = volas_arrow::owned_column_budget(std::slice::from_ref(&input), mode).map_err(pyerr)?;
+        let (peak, _) = volas_arrow::column_import_budget(std::slice::from_ref(&input), options).map_err(pyerr)?;
         budget.check_transient(rows, peak, VALUES).map_err(pyerr)?;
         let col = values.py().detach(|| input.into_column_in_budget(options, budget)).map_err(pyerr)?;
         return Ok(IsInSource::TypedColumn(col));
     }
     let rows = values.len()?;
-    let (untyped_null, uint64) = crate::arrow::arrow_probe_schema(&values.getattr("type")?)?
+    let expected_schema = crate::arrow::arrow_probe_schema(&values.getattr("type")?)?
         .ok_or_else(|| crate::errors::type_err("isin values must provide an Arrow column schema"))?;
-    if untyped_null || uint64 {
+    if expected_schema.is_untyped_null() || expected_schema.is_uint64() {
         let inputs = crate::arrow::arrow_chunks(values, rows)?;
         if !inputs.iter().all(|input| {
             let schema = input.schema();
-            schema.is_untyped_null() == untyped_null && schema.is_uint64() == uint64
+            schema == expected_schema
         }) {
             return Err(crate::errors::val_err("isin values changed their Arrow chunk dtype"));
         }
-        return Ok(if untyped_null {
+        return Ok(if expected_schema.is_untyped_null() {
             IsInSource::Missing { nonempty: rows != 0 }
         } else {
             IsInSource::ArrowUInt64 { inputs, rows }
         });
     }
-    let price = crate::arrow::owned_column_budget(values, mode)?;
-    budget.check_transient(rows, price.peak, VALUES).map_err(pyerr)?;
-    let col = crate::arrow::column_from_arrow_obj_in_budget(values, options, budget)?;
+    let inputs = crate::arrow::arrow_chunks(values, rows)?;
+    let (peak, _) = volas_arrow::column_import_budget(&inputs, options).map_err(pyerr)?;
+    budget.check_transient(rows, peak, VALUES).map_err(pyerr)?;
+    let col = if inputs.is_empty() {
+        crate::arrow::column_from_arrow_obj_in_budget(values, options, budget)?
+    } else {
+        values.py().detach(move || {
+            volas_arrow::column_from_inputs_in_budget(inputs, options, budget)
+        }).map_err(pyerr)?
+    };
     Ok(IsInSource::TypedColumn(col))
 }
 
@@ -691,4 +698,36 @@ fn collect_datetime_text(text: &str, instants: &mut Vec<i64>, has_na: &mut bool)
         DatetimeTextEq::Inexact => {}
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod text_pricing_tests {
+    use super::*;
+
+    #[test]
+    fn utf8_pricing_keeps_bounded_storage_for_distinct_and_repeated_probes() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let distinct = PyList::empty(py);
+            let repeated = PyList::empty(py);
+            let one = pyo3::types::PyString::new(py, &"é".repeat(257));
+            for i in 0..9_999 {
+                distinct.append(format!("{}{i}", "é".repeat(257))).unwrap();
+                repeated.append(&one).unwrap();
+            }
+            let oversized = "é".repeat(10_000);
+            distinct.append(&oversized).unwrap();
+            repeated.append(&oversized).unwrap();
+            let budget = MemoryBudget::with_cap(Some(98_304));
+            for values in [distinct, repeated] {
+                let (result, _, bytes) = crate::entry_budget::measure(|| {
+                    price_item_text(DType::Datetime, &values, false, &budget)
+                });
+                assert!(result.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+                assert!(bytes < 16 * 1024, "pricing allocated {bytes} bytes");
+                assert_eq!(budget.committed(), 0);
+            }
+        });
+    }
 }

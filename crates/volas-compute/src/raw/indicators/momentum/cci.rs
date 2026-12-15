@@ -123,7 +123,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &Admit
                 tp[i + 1 - period..=i].iter().copied().filter(|&v| v.is_finite()), Some(&spill),
             ).map_err(memory)?;
             if !sum.is_exact() {
-                let mut a = volas_numeric::window::SlidingSumState::with_budget(Some(&spill));
+                let mut a = volas_numeric::window::SlidingSumState::with_budget(&spill);
                 a.try_step(i, period, n, &row).map_err(memory)?;
                 amort = Some(a);
             }
@@ -135,7 +135,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &Admit
                 let cur_sum = amort.as_ref().map_or(Ok(sum), |a| a.try_csum_state()).map_err(memory)?;
                 out[i] = cci_value_with(prices, period, &cur_sum, &spill, workspace, |unit| {
                     if amort.is_none() {
-                        let mut fresh = volas_numeric::window::SlidingSumState::with_budget(Some(&spill));
+                        let mut fresh = volas_numeric::window::SlidingSumState::with_budget(&spill);
                         fresh.try_step(i, period, n, &row).map_err(memory)?;
                         amort = Some(fresh);
                     }
@@ -304,7 +304,7 @@ pub(crate) fn cci_borrowed(
     let memory = |_| crate::admission::spill_error(workspace, "deviation recovery");
     let sum = Csum::try_of(prices.clone(), Some(budget)).map_err(memory)?;
     cci_value_with(prices, period, &sum, budget, workspace, |unit| {
-        let mut slider = volas_numeric::window::SlidingSumState::with_budget(Some(budget));
+        let mut slider = volas_numeric::window::SlidingSumState::with_budget(budget);
         slider.try_step(period - 1, period, period, &tp).map_err(memory)?;
         slider.try_scaled_center_at(unit, period as f64).map_err(memory)
     }, || cci_exact_window_with(&bar, rows, workspace, || Ok(Some(budget))))

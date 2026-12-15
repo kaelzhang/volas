@@ -30,6 +30,8 @@ pub use self::advance::CacheSession;
 pub use self::computed::StaleComputed;
 pub use self::derive::{Derivation, TfDerivation};
 pub use self::generation::{GenerationSpan, SourceGeneration, SourceHistory};
+#[doc(hidden)]
+pub use self::generation::ObservationGeneration;
 pub use self::history::StageHistory;
 pub use self::history::{
     AnchorView, Anchors, CarriedStates, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef,
@@ -154,6 +156,17 @@ impl LiveFrame {
         Ok(live)
     }
 
+    /// Adopt an independently retained projection and transfer any reservation
+    /// the caller already holds for its storage.
+    #[doc(hidden)]
+    pub fn from_projected_in(
+        frame: DataFrame, credit: Option<MemoryReservation>, budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        let mut live = Self::new(frame)?;
+        live.adopt_reservation(credit, budget)?;
+        Ok(live)
+    }
+
     /// Number of rows currently held by the underlying frame.
     #[inline]
     pub fn height(&self) -> usize {
@@ -171,27 +184,18 @@ impl LiveFrame {
     /// and per-column continuation state, checkpoints, and anchors).
     #[doc(hidden)]
     pub fn retained_bytes(&self) -> u128 {
-        Self::retained_components(
-            self.frame.columns(),
-            self.frame.index().as_ref(),
-            self.lead.as_ref(),
-            &self.source,
-            &self.computed,
-        )
+        self.checked_retained_bytes(&mut MemoryBudget::host_default()).unwrap_or(u128::MAX)
     }
 
     pub(crate) fn materialized_lead_bytes(&self) -> u128 {
         self.retained_bytes().saturating_add(lead::lead_frame_metadata_bytes(self.width()))
     }
 
-    fn checked_retained_bytes(&self) -> Result<u128> {
-        let retained = self.retained_bytes();
-        if retained == u128::MAX {
-            return Err(volas_core::materialization::reservation_error(
-                self.height(), "live frame allocation identities",
-            ));
-        }
-        Ok(retained)
+    fn checked_retained_bytes(&self, budget: &mut MemoryBudget) -> Result<u128> {
+        Self::retained_components(
+            self.frame.columns(), self.frame.index(), self.lead.as_ref(),
+            &self.source, &self.computed, budget,
+        )
     }
 
     fn retained_components<'a>(
@@ -200,14 +204,15 @@ impl LiveFrame {
         lead: Option<&'a lead::Lead>,
         source: &generation::SourceDirectory,
         computed: &SeededHashMap<Arc<str>, ComputedMeta>,
-    ) -> u128 {
+        budget: &mut MemoryBudget,
+    ) -> Result<u128> {
         let columns = columns.into_iter().chain(lead.into_iter().flat_map(lead::Lead::columns));
-        let data = DataFrame::allocated_storage_bytes(columns, Some(index));
-        computed.values().fold(
+        let data = DataFrame::allocated_storage_bytes_in_budget(columns, Some(index), budget)?;
+        Ok(computed.values().fold(
             data.saturating_add(source.allocated_bytes())
                 .saturating_add(lead.map_or(0, lead::Lead::metadata_bytes)),
             |bytes, meta| bytes.saturating_add(meta.retained_bytes()),
-        )
+        ))
     }
 
     /// Bytes currently reserved by this live frame's RAII reservation handle
@@ -237,13 +242,13 @@ impl LiveFrame {
         publish: impl FnOnce(&mut Self, P) -> T,
     ) -> Result<T> {
         let owned = self.budget_owned_state_bytes(budget);
+        let resident = self.checked_retained_bytes(budget)?.saturating_sub(owned);
         let stage = self.reservation.stage_growth(
             budget, count, peak_bytes.saturating_sub(owned), role,
         )?;
-        let resident = self.checked_retained_bytes()?.saturating_sub(owned);
         let mut mutation = stage.mutation_budget(budget, resident);
         let prepared = prepare(self, &mut mutation)?;
-        self.reservation.preflight_stage(stage, final_bytes, count, role)?.publish();
+        self.reservation.commit_stage(stage, final_bytes, count, role)?;
         Ok(publish(self, prepared))
     }
 
@@ -266,7 +271,7 @@ impl LiveFrame {
             }
             self.reservation = incoming;
         }
-        let owed = self.retained_bytes().saturating_sub(self.budget_owned_state_bytes(budget));
+        let owed = self.checked_retained_bytes(budget)?.saturating_sub(self.budget_owned_state_bytes(budget));
         let bytes = if self.reservation.is_tracked_by(budget) {
             owed.max(self.reservation.bytes())
         } else {
@@ -276,7 +281,7 @@ impl LiveFrame {
     }
 
     pub(super) fn sync_reservation(&mut self, budget: &mut MemoryBudget) -> Result<()> {
-        let owed = self.retained_bytes().saturating_sub(self.budget_owned_state_bytes(budget));
+        let owed = self.checked_retained_bytes(budget)?.saturating_sub(self.budget_owned_state_bytes(budget));
         self.reservation.try_resize(budget, self.height(), owed, "live frame")
     }
 
@@ -470,7 +475,7 @@ impl LiveFrame {
         let hidden = computed
             .values()
             .flat_map(|meta| meta.checkpoint.iter().chain(&meta.pending))
-            .map(|point| point.source_rows());
+            .flat_map(|point| point.source_ranges());
         self.source.select(retained, hidden, budget)
     }
 
@@ -498,6 +503,7 @@ impl LiveFrame {
         end: usize,
         independent: bool,
         updates: Vec<(String, CompactionCheckpoint)>,
+        uncovered_source: u128,
         budget: &mut volas_core::BudgetScope<'_>,
     ) -> Result<SeededHashMap<Arc<str>, ComputedMeta>> {
         let new_origin = self.origin + start;
@@ -623,13 +629,13 @@ impl LiveFrame {
                     record.checkpoint_lead_rows = lead_rows;
                     record.checkpoint = Some(point);
                 } else if meta.since < earliest || !meta.reach.history.recursive() {
-                    match crate::replay::stage_checkpoint_for_retention_in(
-                        self,
-                        name,
-                        new_origin - 1,
-                        new_origin,
-                        budget,
-                    ) {
+                    let staged = budget.transient(|scope| {
+                        scope.charge_persistent(self.height(), uncovered_source, "slice checkpoint source")?;
+                        crate::replay::stage_checkpoint_for_retention_in(
+                            self, name, new_origin - 1, new_origin, scope,
+                        )
+                    });
+                    match staged {
                         Ok(Some((cp, mut anchors))) => {
                             self.validate_checkpoint(meta, &cp)?;
                             anchors.retain(|point| point.at >= new_origin && point.at < new_origin + new_height - 1);
@@ -695,10 +701,11 @@ impl LiveFrame {
         let new_origin = self.origin + start;
         let new_height = end - start;
 
+        let uncovered_source = self.uncovered_resident_in(budget)?;
         let mut workspace = budget.workspace("live row selection").sub_budget(new_height, 0)?;
         let mut live = workspace.transient(|scope| -> Result<Self> {
             let next_computed =
-                self.prepare_continued_columns(start, end, true, updates, scope)?;
+                self.prepare_continued_columns(start, end, true, updates, uncovered_source, scope)?;
 
             let use_float_slab = new_height > 0
                 && self.frame.width() > 1

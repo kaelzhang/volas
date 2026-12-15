@@ -72,22 +72,20 @@ fn selection_bool_runtime_value_failure_reports_invalid_cast_value() {
 }
 
 #[test]
-fn cell_writes_data_row_after_rejects_out_of_bounds_and_usize_max() {
+fn frame_row_selection_rejects_out_of_bounds_and_usize_max() {
     let mut budget = MemoryBudget::host_default();
-    let mut df_str = DataFrame::new(
+    let df_str = DataFrame::new(
         vec!["s".into()],
         vec![Column::str(vec!["a".into(), "b".into(), "c".into()])],
         None,
     )
     .unwrap();
-    let writes_str = df_str.check_writes(vec![], &mut budget).unwrap();
-    let err_oob = writes_str.data_row_after(3).unwrap_err();
+    let err_oob = df_str.slice_rows_in_budget(3, 4, volas_core::SliceMode::ReadOnly, &mut budget).unwrap_err();
     assert!(matches!(err_oob, VolasError::Index(_)), "got {err_oob:?}");
 
-    let mut df_i64 =
+    let df_i64 =
         DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1, 2, 3])], None).unwrap();
-    let writes_i64 = df_i64.check_writes(vec![], &mut budget).unwrap();
-    let err_max = writes_i64.data_row_after(usize::MAX).unwrap_err();
+    let err_max = df_i64.slice_rows_in_budget(usize::MAX, usize::MAX, volas_core::SliceMode::ReadOnly, &mut budget).unwrap_err();
     assert!(matches!(err_max, VolasError::Index(_)), "got {err_max:?}");
 }
 
@@ -343,7 +341,7 @@ fn datetime_text_sub_nanosecond_precision_loss_is_uniform_across_all_entries() {
         "2024-01-07 00:00:00.123456789000".into(),
     ]);
     let target = CastTarget::Ingest {
-        unit: "ns",
+        unit: volas_core::datetime::EpochUnit::Nanoseconds,
         format: None,
         tz: &Tz::Utc,
         errors: DatetimeParseErrors::Coerce,

@@ -263,7 +263,34 @@ fn assert_ieee(column: &Column, expected: f64, stage: &str, agg: Agg) {
     }
 }
 
+pub(crate) fn land_checkpoint(
+    plan: crate::fold_input::PreparedCheckpoint<'_, '_>,
+    budget: &mut MemoryBudget,
+    admit_raw: impl FnOnce(&mut MemoryBudget) -> volas_core::Result<()>,
+) -> volas_core::Result<()> {
+    plan.land_checked(
+        budget, 0, |scope| admit_raw(scope).map(|()| ((), 0)),
+        crate::forming_bar::CheckpointLanding::Draft, &mut |_, _| Ok(()),
+    )
+}
+
+pub(crate) fn reduce_first_bar(
+    bar: &crate::fold_input::AdmittedBar<'_, '_>,
+    index: Index,
+    budget: &mut MemoryBudget,
+) -> volas_core::Result<DataFrame> {
+    let mut mat = volas_core::MaterializationPlan::new("cumulated frame bytes", 1);
+    let plan = bar.plan_reduction(&mut mat)?;
+    let mut scope = budget.scope();
+    let mut admitted = mat.admit(&mut scope)?;
+    let row = plan.execute(index, &mut admitted)?;
+    admitted.finish();
+    scope.commit();
+    Ok(row)
+}
+
 mod fold_layout_admission {
+    use super::{land_checkpoint, reduce_first_bar};
     use std::cell::Cell;
     use volas_core::{
         Column, ColumnView, CombineOp, DType, DataFrame, Index, IndexKind, MemoryBudget,
@@ -292,7 +319,7 @@ mod fold_layout_admission {
 
     fn append_raw(frame: &mut DataFrame, bar: &AdmittedBar<'_, '_>) -> Result<()> {
         bar.prepare_append(frame)?
-            .reserve(&mut MemoryBudget::host_default())?
+            .prepare(&mut MemoryBudget::host_default())?
             .land();
         Ok(())
     }
@@ -319,23 +346,20 @@ mod fold_layout_admission {
         let bar = batch.bar().unwrap();
         let mut current = f64_frame(vec![2.]);
         let mut fold = seed(&plan, &current, &[0]);
-        bar.prepare_checkpoint(&mut current, &SUM, &mut fold, false)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| Ok(()))
+        land_checkpoint(bar.prepare_checkpoint(&mut current, &SUM, &mut fold, false)
+            .unwrap(), &mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
         assert_eq!(current.column("x").unwrap().as_f64().unwrap(), &[5.]);
-        bar.prepare_checkpoint(&mut current, &SUM, &mut fold, false)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| Ok(()))
+        land_checkpoint(bar.prepare_checkpoint(&mut current, &SUM, &mut fold, false)
+            .unwrap(), &mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
         assert_eq!(current.column("x").unwrap().as_f64().unwrap(), &[8.]);
-        let reduced = bar.reduced(current.index().as_ref().clone()).unwrap();
-        assert_eq!(reduced.rows().column("x").unwrap().as_f64().unwrap(), &[3.]);
+        let reduced = reduce_first_bar(&bar, current.index().as_ref().clone(), &mut MemoryBudget::host_default()).unwrap();
+        assert_eq!(reduced.column("x").unwrap().as_f64().unwrap(), &[3.]);
         let raw = f64_frame(vec![f64::NAN, 3.]);
         let mut fold = seed(&plan, &raw, &[0, 1]);
-        bar.prepare_checkpoint(&mut current, &SUM, &mut fold, true)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| Ok(()))
+        land_checkpoint(bar.prepare_checkpoint(&mut current, &SUM, &mut fold, true)
+            .unwrap(), &mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
         assert!(current.column("x").unwrap().is_valid(0));
         assert!(current.column("x").unwrap().get_f64(0).is_nan());
@@ -380,11 +404,10 @@ mod fold_layout_admission {
         let batch = plan.admit(&target, &rows).unwrap();
         let bar = batch.bar().unwrap();
         let mut fold = seed(&plan, &target, &[0]);
-        assert!(bar
-            .prepare_checkpoint(&mut current, &SUM, &mut fold, false)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| Ok(()))
-            .is_err());
+        assert!(land_checkpoint(
+            bar.prepare_checkpoint(&mut current, &SUM, &mut fold, false).unwrap(),
+            &mut MemoryBudget::host_default(), |_| Ok(()),
+        ).is_err());
         assert_eq!(current.column("x").unwrap().as_i64().unwrap(), &[i64::MAX]);
     }
 
@@ -399,14 +422,13 @@ mod fold_layout_admission {
         let mut current = target.clone();
         let ops = [SUM[0], (1, 1, CombineOp::Sum)];
         let mut fold = seed(&plan, &target, &[0]);
-        bar.prepare_checkpoint(&mut current, &ops, &mut fold, false)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| Ok(()))
+        land_checkpoint(bar.prepare_checkpoint(&mut current, &ops, &mut fold, false)
+            .unwrap(), &mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
         assert_eq!(current.columns()[0].get_f64(0), 6.);
         assert_eq!(current.columns()[1].get_f64(0), 8.);
-        let reduced = bar.reduced(current.index().as_ref().clone()).unwrap();
-        assert_eq!(reduced.rows().columns()[0].get_f64(0), 4.);
+        let reduced = reduce_first_bar(&bar, current.index().as_ref().clone(), &mut MemoryBudget::host_default()).unwrap();
+        assert_eq!(reduced.columns()[0].get_f64(0), 4.);
 
         let target = make(Column::f64(vec![2.]), Column::i64(vec![i64::MAX]));
         let snapshot = target.clone();
@@ -416,15 +438,14 @@ mod fold_layout_admission {
         let bar = batch.bar().unwrap();
         let mut current = target.clone();
         let mut fold = seed(&plan, &target, &[0]);
-        assert!(bar
+        assert!(land_checkpoint(bar
             .prepare_checkpoint(&mut current, &ops, &mut fold, false)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| Ok(()))
+            .unwrap(), &mut MemoryBudget::host_default(), |_| Ok(()))
             .is_err());
         assert!(current.equals(&snapshot));
-        let reduced = bar.reduced(current.index().as_ref().clone()).unwrap();
-        assert_eq!(reduced.rows().columns()[0].get_f64(0), 4.);
-        assert_eq!(reduced.rows().columns()[1].as_i64().unwrap(), &[1]);
+        let reduced = reduce_first_bar(&bar, current.index().as_ref().clone(), &mut MemoryBudget::host_default()).unwrap();
+        assert_eq!(reduced.columns()[0].get_f64(0), 4.);
+        assert_eq!(reduced.columns()[1].as_i64().unwrap(), &[1]);
     }
 
     #[test]
@@ -462,9 +483,8 @@ mod fold_layout_admission {
             &current,
             &[0],
         );
-        bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| Ok(()))
+        land_checkpoint(bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
+            .unwrap(), &mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
         assert_eq!(current.column("x").unwrap().get_f64(0), 5.);
         target.set_column("x", Column::i64(vec![7])).unwrap();
@@ -510,10 +530,10 @@ mod fold_layout_admission {
             .prepare_checkpoint(&mut empty, &SUM, &mut checkpoint, false)
             .is_err());
         assert!(current.equals(&target));
-        bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| Ok(()))
-            .unwrap();
+        land_checkpoint(
+            bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false).unwrap(),
+            &mut MemoryBudget::host_default(), |_| Ok(()),
+        ).unwrap();
         assert_eq!(current.column("x").unwrap().get_f64(0), 5.);
 
         let make =
@@ -530,10 +550,9 @@ mod fold_layout_admission {
             &current,
             &[0],
         );
-        assert!(bar
+        assert!(land_checkpoint(bar
             .prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| Ok(()))
+            .unwrap(), &mut MemoryBudget::host_default(), |_| Ok(()))
             .is_err());
         assert!(current.equals(&snapshot));
     }
@@ -571,25 +590,22 @@ mod fold_layout_admission {
         let mut current = target.clone();
         let mut checkpoint = seed(&layout, &current, &[0]);
         let checks = Cell::new(0);
-        let rejected = bar
+        let rejected = land_checkpoint(bar
             .prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| {
+            .unwrap(), &mut MemoryBudget::host_default(), |_| {
                 checks.set(checks.get() + 1);
                 Err::<(), _>(VolasError::Value("operation rejected".into()))
             });
         assert!(rejected.is_err());
         assert!(!checkpoint.has_previous());
-        bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| {
+        land_checkpoint(bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
+            .unwrap(), &mut MemoryBudget::host_default(), |_| {
                 checks.set(checks.get() + 1);
                 Ok(())
             })
             .unwrap();
-        bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| Ok(()))
+        land_checkpoint(bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
+            .unwrap(), &mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
         assert_eq!(checks.get(), 2);
         assert_eq!(current.column("x").unwrap().get_f64(0), 8.);
@@ -621,7 +637,7 @@ mod fold_layout_admission {
         .unwrap();
         let mut checkpoint = seed(&layout, &target, &[0]);
         let bars = layout.admit(&target, &incoming).unwrap();
-        bars.bar()
+        land_checkpoint(bars.bar()
             .unwrap()
             .prepare_checkpoint(
                 &mut current,
@@ -629,8 +645,7 @@ mod fold_layout_admission {
                 &mut checkpoint,
                 false,
             )
-            .unwrap()
-            .land(&mut MemoryBudget::host_default(), |_| Ok(()))
+            .unwrap(), &mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
         assert!(!current.columns()[0].is_valid(0));
         let ColumnView::Str(buf, _) = current.columns()[0].view() else {
@@ -640,7 +655,7 @@ mod fold_layout_admission {
     }
 
     #[test]
-    fn admitted_bar_reduced_admits_shared_wide_strings_before_allocating() {
+    fn first_bar_reduction_refuses_wide_text_output_before_allocating() {
         let cell_len = 16_000_000;
         let over_cols = (volas_core::host_memory() as usize) / cell_len + 2;
         let col = Column::str(vec!["x".repeat(cell_len)]);
@@ -650,6 +665,6 @@ mod fold_layout_admission {
         let layout = FoldLayout::new(&bar_df, |_| CombineOp::Replace, Default::default()).unwrap();
         let batch = layout.admit(&bar_df, &bar_df).unwrap();
         let bar = batch.bar().unwrap();
-        assert!(matches!(bar.reduced(idx), Err(VolasError::Memory(_))));
+        assert!(matches!(reduce_first_bar(&bar, idx, &mut MemoryBudget::host_default()), Err(VolasError::Memory(_))));
     }
 }

@@ -25,7 +25,7 @@ impl Layout<'_> {
         }
     }
 
-    fn position(&self, row: usize) -> usize {
+    pub(crate) fn position(&self, row: usize) -> usize {
         match self {
             Self::Positions(rows) => rows.start + row,
             Self::Selected(rows) => rows[row],
@@ -64,9 +64,20 @@ pub(crate) fn evaluate_with_layout<const N: usize>(
     origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
     kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace, &Layout<'_>) -> Result<Vec<f64>>,
 ) -> Result<Column> {
+    evaluate_projected(inputs, lookback, support, origin, options, budget, true, Some, kernel)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_projected<const N: usize>(
+    inputs: [&Column; N], lookback: usize, support: Option<[&[(usize, usize)]; N]>,
+    origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+    preserves_validity: bool,
+    project: impl Fn(f64) -> Option<f64>,
+    kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace, &Layout<'_>) -> Result<Vec<f64>>,
+) -> Result<Column> {
     let len = inputs[0].len();
     let clock = KernelClock::Window { span: lookback.saturating_add(1) };
-    if inputs.iter().all(|input| is_dense_float(input)) {
+    if preserves_validity && inputs.iter().all(|input| is_dense_float(input)) {
         validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
         let staging = contiguous_inputs_bytes(&inputs);
         let payload = volas_core::BufferKind::f64_with_missing_prefix(len).bytes();
@@ -189,7 +200,7 @@ pub(crate) fn evaluate_with_layout<const N: usize>(
                     return Some(f64::NAN);
                 }
             }
-            result.get(i).copied()
+            result.get(i).copied().and_then(&project)
         }))
     })
 }

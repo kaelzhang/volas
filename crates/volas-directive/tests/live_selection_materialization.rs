@@ -222,7 +222,7 @@ fn a_failed_final_list_slice_does_not_install_the_new_cache() {
     let mut live = LiveFrame::new(base.try_clone().unwrap()).unwrap();
     live.install_window(WindowState::new(2, 2).unwrap(), &mut budget).unwrap();
     let before = budget.committed();
-    let history = live.continuation().unwrap();
+    let history = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let payload = labels[2].len() + labels[3].len();
     let (result, fired) = refuse_next_layout(payload, align_of::<u8>(), || {
         live.project_columns(&names, None, &mut budget)
@@ -230,7 +230,7 @@ fn a_failed_final_list_slice_does_not_install_the_new_cache() {
     assert!(fired, "the final string buffer must exercise the allocation refusal");
     assert!(matches!(result, Err(ServiceError::Core(VolasError::Memory(_)))));
     assert!(live.frame().equals(&base));
-    assert_eq!(live.continuation().unwrap(), history);
+    assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), history);
     assert_eq!(budget.committed(), before);
     assert!(!live.is_computed(&names[0]));
 

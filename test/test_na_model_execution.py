@@ -374,9 +374,6 @@ def test_restore_time_frame_accepts_a_count_display_with_float_raw_bars():
 def test_restore_time_frame_rejects_a_display_dtype_inconsistent_with_the_aggregator():
     live = bars([0, 1], [1.25, 2.5]).cumulate("5m")
     restore, (state,) = live.__reduce__()
-    state["time_frame"]["by_name"] = [
-        (name, "count" if name == "volume" else agg)
-        for name, agg in state["time_frame"]["by_name"]
-    ]
+    state["time_frame"]["by_name"].append(("volume", "count"))
     with pytest.raises(ValueError, match="open.*forming period"):
         restore(state)

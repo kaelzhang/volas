@@ -66,3 +66,46 @@ fn refresh_cached_under_tiny_budget_errors_and_leaves_column_unchanged() {
     assert!(live.has_stale_computed());
     assert_eq!(*live.frame().column("ma:2@close").unwrap(), before);
 }
+
+#[test]
+fn refresh_prices_the_source_only_on_a_ledger_that_does_not_hold_it() {
+    let rows = |start: usize, end: usize| {
+        let mut ballast = Vec::with_capacity(16_384);
+        ballast.resize(end - start, 0.0);
+        DataFrame::new(
+            vec!["close".into(), "unused".into()],
+            vec![Column::f64((start..end).map(|row| (row + 1) as f64).collect()), Column::f64(ballast)],
+            None,
+        ).unwrap()
+    };
+    let name = "ema:3";
+    let mut owner = MemoryBudget::with_cap(Some(1 << 20));
+    let mut frame = LiveFrame::new(rows(0, 64)).unwrap();
+    let node = bind_live_frame(&frame, &parse(name).unwrap()).unwrap();
+    frame.install_computed(name, node, Default::default(), &mut owner).unwrap();
+    frame.append_rows(&rows(64, 68), &mut owner).unwrap();
+    let before = owner.transient(|scope| frame.continuation(scope)).unwrap();
+    let old_credit = owner.committed();
+    let old_values = frame.frame().column(name).unwrap().clone();
+    assert!(old_credit >= 16_384 * size_of::<f64>() as u128);
+
+    let mut foreign = MemoryBudget::with_cap(Some(8192));
+    assert!(matches!(frame.refresh_cached(Some(name), &mut foreign), Err(VolasError::Memory(_))));
+    assert_eq!(foreign.committed(), 0);
+    assert_eq!(owner.committed(), old_credit);
+    assert_eq!(owner.transient(|scope| frame.continuation(scope)).unwrap(), before);
+    assert!(frame.frame().column(name).unwrap().equals(&old_values));
+
+    let held = owner.remaining() - 8192;
+    let ballast = volas_core::materialization::MemoryReservation::try_reserve(&mut owner, 1, held, "retained refresh fixture").unwrap();
+    frame.refresh_cached(Some(name), &mut owner).unwrap();
+    let column = frame.frame().column(name).unwrap();
+    for (row, expected) in (64..68).zip([64.0_f64, 65.0, 66.0, 67.0]) {
+        assert!(column.is_valid(row));
+        assert_eq!(column.get_f64(row).to_bits(), expected.to_bits());
+    }
+    assert!(!frame.has_stale_computed());
+    drop(ballast);
+    drop(frame);
+    assert_eq!(owner.committed(), 0);
+}

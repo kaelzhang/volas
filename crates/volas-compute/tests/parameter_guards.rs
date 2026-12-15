@@ -11,7 +11,7 @@ const MIN_PERIODS_ERR: &str = "min_periods must be <= window";
 const ALPHA_ERR: &str = "ewm alpha must satisfy 0 < alpha <= 1";
 const QUANTILE_ERR: &str = "quantile q must be in [0, 1]";
 const SHAPE_ERR: &str = "window inputs must have equal lengths";
-const PADDING_ERR: &str = "rank data_len must describe the data before trailing padding";
+const PADDING_ERR: &str = "cannot reserve centered window: capacity overflow";
 
 fn assert_error<T: std::fmt::Debug>(result: Result<T, VolasError>, expected: &str) {
     let error = result.unwrap_err();
@@ -285,10 +285,10 @@ fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
             },
             options,
         };
-        assert_error(
+        assert!(matches!(
             request.peak_bytes_for_extent(usize::MAX, DType::F64, None),
-            PADDING_ERR,
-        );
+            Err(VolasError::Overflow(message)) if message == PADDING_ERR
+        ));
     }
     let request = WindowRequest::Trailing {
         window: 2,
@@ -324,14 +324,14 @@ fn errors_are_typed_and_display_the_public_contract() {
         w::validate_quantile(2.0).unwrap_err(),
         w::validate_rank(RankMethod::First).unwrap_err(),
         w::cov(&full, &empty, 2, 1, 1, ReductionOptions::default(), &mut budget).unwrap_err(),
-        padding_request
-            .peak_bytes_for_extent(usize::MAX, DType::F64, None)
-            .unwrap_err(),
     ] {
         assert!(matches!(err, VolasError::Value(_)), "{err:?}");
         let typed: &dyn std::error::Error = &err;
         assert!(!typed.to_string().is_empty());
     }
+    let error = padding_request.peak_bytes_for_extent(usize::MAX, DType::F64, None).unwrap_err();
+    assert!(matches!(&error, VolasError::Overflow(message) if message == PADDING_ERR));
+    assert_eq!((&error as &dyn std::error::Error).to_string(), format!("overflow: {PADDING_ERR}"));
 }
 
 #[test]

@@ -63,7 +63,7 @@ struct VarianceRecovery<'a> {
 impl<'a> VarianceRecovery<'a> {
     fn new(spill: &'a volas_numeric::SpillBudget) -> Self {
         Self {
-            moment: UnanchoredVariance::with_budget(Some(spill)),
+            moment: UnanchoredVariance::with_budget(spill),
             spill,
             base: 0,
             first: 0,
@@ -88,7 +88,7 @@ impl<'a> VarianceRecovery<'a> {
                 && (self.first == first
                     || self.first + 1 == first && (borrowed.is_some() || self.removed.is_some()));
             if !continued {
-                self.moment = UnanchoredVariance::with_budget(Some(self.spill));
+                self.moment = UnanchoredVariance::with_budget(self.spill);
                 self.base = first;
             }
             let base = self.base;
@@ -295,11 +295,11 @@ impl<'a> SlidingReduction<'a> {
                 Accumulator::Extreme(queue)
             }
             Reduction::Cov { .. } | Reduction::Corr => Accumulator::Pair(
-                SlidingPairState::with_budget(Some(spill)),
+                SlidingPairState::with_budget(spill),
                 DirectScratch::new(window, workspace, resident)?,
             ),
             Reduction::Skew | Reduction::Kurt => Accumulator::Power(
-                SlidingPowerState::with_budget(Some(spill)),
+                SlidingPowerState::with_budget(spill),
                 DirectScratch::new(window, workspace, resident)?,
             ),
             _ => Accumulator::Variance {
@@ -570,7 +570,7 @@ impl<'a> SlidingReduction<'a> {
                         values.clear();
                         values.extend(this.rows.iter().filter(|entry| entry.class == WindowClass::Finite)
                             .map(|entry| (entry.x, entry.y)));
-                        super::pair::direct_present(values, minimum, statistic, Some(this.spill))
+                        super::pair::direct_present(values, minimum, statistic, this.spill)
                             .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
                     } else {
                         sums.try_read(statistic)
@@ -586,9 +586,9 @@ impl<'a> SlidingReduction<'a> {
                         values.extend(this.rows.iter().filter(|entry| entry.class == WindowClass::Finite)
                             .map(|entry| entry.x));
                         if kurtosis {
-                            super::moments::direct_present::<true>(values, normalized, minimum, Some(this.spill))
+                            super::moments::direct_present::<true>(values, normalized, minimum, this.spill)
                         } else {
-                            super::moments::direct_present::<false>(values, normalized, minimum, Some(this.spill))
+                            super::moments::direct_present::<false>(values, normalized, minimum, this.spill)
                         }.map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
                     } else if kurtosis {
                         sums.try_read::<true>()

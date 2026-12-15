@@ -13,8 +13,7 @@ use volas_core::{Column, MemoryBudget, Result, TextCastPrice, VolasError};
 
 use crate::align::{present, View};
 use crate::arrow_error;
-use crate::request::{column_schema, ColumnSchema};
-pub use crate::request::schema_dtype;
+use crate::schema::{column_schema, ColumnSchema};
 use crate::import::{materialize_column, ImportBudget, Imported};
 use crate::{BudgetImportOptions, ImportOptions};
 
@@ -646,7 +645,7 @@ impl ArrowInput {
     /// Validate a schema-only capsule by the same rules as an imported array.
     ///
     /// # Safety
-    /// See [`schema_dtype`].
+    /// See [`crate::schema_dtype`].
     pub unsafe fn classify_schema(schema: *const FFI_ArrowSchema) -> Result<ColumnSchema> {
         column_schema(schema)
     }
@@ -666,11 +665,8 @@ impl ArrowInput {
         &self.imported
     }
 
-    /// What importing the array under `options` takes: `(peak, retained)`. The peak
-    /// adds to the retained column the live slices of buffers Rust cannot borrow where
-    /// they lie, which the import copies first and releases with the import.
-    pub fn import_bytes(&self, options: ImportOptions) -> Result<(u128, u128)> {
-        crate::import::import_bytes(std::slice::from_ref(&self.imported), options)
+    pub(crate) fn into_imported(self) -> Imported {
+        self.imported
     }
 
     /// The exact price of casting the imported column to `str`, read from the Arrow

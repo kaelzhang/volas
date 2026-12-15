@@ -121,9 +121,7 @@ impl MemoryReservation {
         bytes: u128,
         role: &'static str,
     ) -> Result<Self> {
-        if bytes > budget.ceiling() {
-            return Err(budget.over_limit(count, role, budget.committed().saturating_add(bytes)));
-        }
+        budget.check_transient(count, bytes, role)?;
         let capacity = budget.state_capacity(role)?;
         if bytes > 0 {
             capacity
@@ -218,12 +216,6 @@ impl MemoryReservation {
         if let Some(capacity) = &self.capacity {
             capacity.get().reservation_to_plan(std::mem::take(&mut self.bytes));
         }
-    }
-
-    /// Release the staged charge after a failed mutation.
-    #[doc(hidden)]
-    pub fn rollback_stage(&mut self, stage: ReservationStage) {
-        drop(stage);
     }
 
     /// Infallibly shrink this reservation to `new_bytes` if smaller than current.
@@ -327,7 +319,7 @@ mod tests {
         let stage = reservation.stage_growth(&mut budget, 1, 80, "data").unwrap();
         assert_eq!(budget.committed(), 80);
         assert_eq!(reservation.bytes(), 40);
-        reservation.rollback_stage(stage);
+        drop(stage);
         assert_eq!(budget.committed(), 40);
 
         let stage = reservation.stage_growth(&mut budget, 1, 80, "data").unwrap();
@@ -348,7 +340,7 @@ mod tests {
         let mut reservation = MemoryReservation::try_reserve(&mut first, 1, 40, "data").unwrap();
         let stage = reservation.stage_growth(&mut second, 1, 80, "data").unwrap();
         assert_eq!((first.committed(), second.committed()), (40, 80));
-        reservation.rollback_stage(stage);
+        drop(stage);
         assert_eq!((first.committed(), second.committed()), (40, 0));
 
         let stage = reservation.stage_growth(&mut second, 1, 80, "data").unwrap();

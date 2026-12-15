@@ -38,6 +38,11 @@ pub enum RowPlan<'a> {
 #[repr(transparent)]
 pub struct AppendTail<'a> { plan: AppendPlan<'a> }
 impl<'a> AppendTail<'a> {
+    pub(crate) fn new_rows(plan: AppendPlan<'a>) -> RowPlan<'a> {
+        debug_assert!(!plan.replaces());
+        RowPlan::Append(Self { plan })
+    }
+
     #[inline]
     pub(crate) fn as_plan(&self) -> &AppendPlan<'a> { &self.plan }
     #[inline]

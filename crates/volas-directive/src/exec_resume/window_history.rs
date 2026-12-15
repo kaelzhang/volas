@@ -10,111 +10,132 @@ use volas_compute::IndicatorOptions;
 use volas_core::{Column, DataFrame, Lifetime, MaterializationPlan, Result, SharingMode, VolasError};
 
 use crate::exec::operands::Operands;
-use crate::live::{Checkpoint, StageHistory};
+use crate::live::{Checkpoint, ObservationGeneration, StageHistory};
 use crate::operands::Frame;
 use crate::spec::History;
 use crate::types::{Ast, Bound, BoundNode, Command, Node};
 
 use super::history::{all_columns, slice_column, source_binding};
-use super::window_context::{copy_input_name, kernel_uses_observations, uses_observations};
+use super::window_context::{CommandParticipation, copy_input_name, kernel_uses_observations, uses_observations};
 
-fn pointwise(node: &BoundNode) -> bool {
-    match node {
-        Node::Data(_) | Node::Scalar(_) => true,
-        Node::Name(_) => super::as_command(node).is_none(),
-        Node::Unary { operand, .. } => pointwise(operand),
-        Node::Binary { left, op, right } => op.lookback() == 0 && pointwise(left) && pointwise(right),
-        Node::Command(_) => false,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StageKind {
+    Window,
+    Typed,
 }
 
-/// Follow the sole window operand through row-independent operations.
-fn window_node(node: &BoundNode) -> Option<&BoundNode> {
+fn stage_kind(cmd: &Command<Bound>, options: IndicatorOptions) -> Option<StageKind> {
+    let spec = &cmd.args.spec;
+    let args = &cmd.args.values;
+    if spec.bounded_window(&cmd.name, args)
+        || (spec.history(args) == History::Window
+            && (!uses_observations(cmd, options)
+                || crate::exec::special::window_request(&cmd.name, args, options).is_some()))
+    {
+        return Some(StageKind::Window);
+    }
+    fixed_codec(cmd, options).map(|_| StageKind::Typed)
+}
+
+fn fixed_codec(
+    cmd: &Command<Bound>, options: IndicatorOptions,
+) -> Option<volas_compute::resume::IndicatorCodec> {
+    super::recurrence::typed_codec(&super::bound(cmd), options).ok().flatten()
+        .map(|(codec, _)| codec)
+        .filter(|codec| codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed)
+}
+
+/// Walk command occurrences in source order, with every operand before its
+/// consumer. A window stores one input per read slot with shared participation
+/// coordinates. A typed stage stores a kernel cursor and its bounded activity.
+fn visit_windows<'a>(
+    node: &'a BoundNode,
+    options: IndicatorOptions,
+    visit: &mut impl FnMut(&'a BoundNode, Cow<'a, Command<Bound>>, StageKind) -> bool,
+) -> bool {
     match node {
-        Node::Unary { operand, .. } => window_node(operand),
-        Node::Binary { left, op, right } if op.lookback() == 0 => {
-            if pointwise(right) {
-                window_node(left)
-            } else if pointwise(left) {
-                window_node(right)
-            } else {
-                None
-            }
+        Node::Unary { operand, .. } => visit_windows(operand, options, visit),
+        Node::Binary { left, op, right } => {
+            op.lookback() == 0
+                && visit_windows(left, options, visit)
+                && visit_windows(right, options, visit)
         }
-        _ => super::as_command(node).map(|_| node),
+        _ => super::as_command(node).is_none_or(|cmd| {
+            let Some(kind) = stage_kind(&cmd, options) else { return false; };
+            let spec = &cmd.args.spec;
+            !spec.read_slots_range().is_empty()
+                && spec.read_slots_range().all(|slot| {
+                    let input = match node {
+                        Node::Command(source) => crate::exec::operand(&source.series, slot),
+                        _ => None,
+                    };
+                    input.is_none_or(|input| visit_windows(input, options, visit))
+                })
+                && visit(node, cmd, kind)
+        }),
     }
-}
-
-fn next_stage(node: &BoundNode) -> Option<&BoundNode> {
-    let Node::Command(cmd) = node else { return None; };
-    match cmd.series.as_slice() {
-        [child] if cmd.args.spec.read_slots_range() == (0..1) => window_node(child),
-        _ => None,
-    }
-}
-
-fn local_window(cmd: &Command<Bound>, options: IndicatorOptions) -> bool {
-    let history = cmd.args.spec.history(&cmd.args.values);
-    if history != History::Window && !batch_accumulating_window(cmd) {
-        // SMA's running sum has an exact trailing-window read, even when a
-        // sparse operand emits too few values to seed its typed state.
-        return cmd.name == "ma" && cmd.args.values[1].as_usize() == 0;
-    }
-    if !uses_observations(cmd, options) {
-        return true;
-    }
-    cmd.args.spec.emits_position()
-        || crate::exec::special::window_request(&cmd.name, &cmd.args.values, options).is_some()
-        // These kernels read a bounded suffix of the jointly selected input
-        // stream. Their result does not depend on its discarded leading phase.
-        || matches!(cmd.name.as_str(),
-            "cdp" | "pivot_points" | "tr" | "hhv" | "llv" | "minmax" | "donchian"
-            | "change" | "mom" | "roc" | "rocp" | "rocr" | "rocr100" | "cog" | "willr"
-            | "alma" | "swma" | "aroon" | "aroonosc" | "midpoint" | "midprice"
-            | "psy" | "rci" | "pivothigh" | "pivotlow" | "chop" | "vortex" | "ttm_squeeze"
-            | "brar" | "ichimoku" | "mike" | "rsv" | "stochf" | "style"
-        )
-}
-
-fn depth(node: &BoundNode, options: IndicatorOptions) -> Option<usize> {
-    let cmd = super::as_command(node)?;
-    if !local_window(&cmd, options) { return None; }
-    if let Some(child) = next_stage(node) {
-        return depth(child, options).map(|n| n + 1);
-    }
-    cmd.series.iter().all(pointwise).then_some(1)
-}
-
-fn batch_accumulating_window(cmd: &Command<Bound>) -> bool {
-    // The Squeeze passes carry sliding sums only during the batch. Each
-    // complete output can be recovered from its declared input window.
-    cmd.name == "ttm_squeeze"
 }
 
 pub(super) fn can_trim(node: &Ast) -> bool {
     let history = crate::lookback::history(node);
-    history == History::Window || history == History::Accumulating
-        && window_node(node.node()).and_then(super::as_command).is_some_and(|cmd| batch_accumulating_window(&cmd))
+    history == History::Window || (history == History::Accumulating
+        && super::as_command(node.node()).is_some_and(|cmd| cmd.args.spec.has_bounded_batch()))
 }
 
-pub(super) fn supported(node: &Ast, options: IndicatorOptions) -> bool {
-    window_node(node.node()).and_then(|root| depth(root, options))
-        .is_some_and(|count| count > 1 || can_trim(node))
+fn stage_count(node: &Ast, options: IndicatorOptions) -> Option<usize> {
+    let mut count = 0;
+    let mut typed = false;
+    visit_windows(node.node(), options, &mut |_, _, kind| {
+        count += 1;
+        typed |= kind == StageKind::Typed;
+        true
+    }).then_some(count).filter(|count| {
+        if typed {
+            *count > 1 && !super::states::can_carry(node, options)
+        } else {
+            *count > 1 || *count == 1 && can_trim(node)
+        }
+    })
 }
 
-type Stage<'a> = (&'a BoundNode, Cow<'a, Command<Bound>>);
+pub(crate) fn supported(node: &Ast, options: IndicatorOptions) -> bool {
+    stage_count(node, options).is_some()
+}
+
+/// A dormant recursive MAVP lane can first be selected arbitrarily late. Its
+/// seed requires every prior participating price. The packed stage format
+/// only retains bounded inputs and cannot reconstruct that seed.
+pub(super) fn needs_unbounded_mavp_prices(node: &Ast, options: IndicatorOptions) -> bool {
+    fn contains(node: &BoundNode) -> bool {
+        match node {
+            Node::Unary { operand, .. } => contains(operand),
+            Node::Binary { left, right, .. } => contains(left) || contains(right),
+            _ => super::as_command(node).is_some_and(|cmd| {
+                use volas_compute::resume::IndicatorKernel;
+                matches!(super::recurrence::kernel(&super::bound(&cmd)),
+                    Ok(Some(IndicatorKernel::Mavp { min_period, max_period, matype }))
+                        if min_period < max_period && !matype.is_finite())
+                    || cmd.series.iter().any(contains)
+            }),
+        }
+    }
+    !super::states::can_carry(node, options) && contains(node.node())
+}
+
+type Stage<'a> = (&'a BoundNode, Cow<'a, Command<Bound>>, StageKind);
 
 fn commands<'a>(frame: Frame<'_>, node: &'a Ast) -> Result<Vec<Stage<'a>>> {
-    let mut current = window_node(node.node()).expect("a window expression");
-    let count = depth(current, frame.options()).expect("a staged finite window");
+    let count = stage_count(node, frame.options()).ok_or_else(invalid_history)?;
     let mut commands = frame.alloc(count, "checkpoint stage plan", 0)?;
-    loop {
-        commands.push((current, super::as_command(current).expect("a window stage")));
-        let Some(child) = next_stage(current) else { break; };
-        current = child;
-    }
-    commands.reverse();
+    visit_windows(node.node(), frame.options(), &mut |stage, cmd, kind| {
+        commands.push((stage, cmd, kind));
+        true
+    });
     Ok(commands)
+}
+
+fn invalid_history() -> VolasError {
+    VolasError::Value("invalid checkpoint window history".into())
 }
 
 fn select(
@@ -126,15 +147,10 @@ fn select(
     if !kernel_uses_observations(kernel.as_ref(), cmd, frame.options()) {
         rows.extend(end - count..end);
     } else if count > 0 {
-        let policy = crate::exec::special::window_request(&cmd.name, &cmd.args.values, frame.options())
-            .map_or(frame.options().nan_policy, volas_compute::window::WindowRequest::effective_nan_policy);
+        let participation = CommandParticipation::new(cmd, kernel.as_ref(), frame.options());
         let mut budget = frame.with_resident(rows.capacity() as u128 * size_of::<usize>() as u128).sub_budget(end)?;
         for row in (0..end).rev() {
-            let span = row..row + 1;
-            let next = match &kernel {
-                Some(kernel) => kernel.earliest_exact_row(inputs, span, 1, frame.options(), &mut budget)?,
-                None => volas_compute::resume::observation_end(inputs, span, 1, policy),
-            };
+            let next = participation.earliest(inputs, row..row + 1, 1, &mut budget)?;
             if next != usize::MAX {
                 rows.push(row);
                 if rows.len() == count { break; }
@@ -158,55 +174,117 @@ fn gather(frame: Frame<'_>, column: &Column, rows: &[usize]) -> Result<Column> {
     Ok(result)
 }
 
-fn capture_stage(
-    frame: Frame<'_>, cmd: &Command<Bound>, input: &Column, end: usize,
+fn inputs_in<'a>(
+    ops: &'a Operands<'_>,
+    cmd: &Command<Bound>,
+) -> Result<([Option<Cow<'a, Column>>; crate::operands::SLOTS], u128)> {
+    let mut inputs = [const { None }; crate::operands::SLOTS];
+    let mut bytes = 0;
+    for (index, slot) in cmd.args.spec.read_slots_range().enumerate() {
+        let input = ops.column_in(slot, cmd.args.spec.series[slot], bytes)?;
+        bytes += crate::exec::special::owned_bytes(&input);
+        inputs[index] = Some(input);
+    }
+    Ok((inputs, bytes))
+}
+
+fn stage_inputs(
+    frame: Frame<'_>,
+    cmd: &Command<Bound>,
+    inputs: &[&Column],
+    end: usize,
     absolute: impl Fn(usize) -> usize,
-) -> Result<StageHistory> {
+    stages: &mut Vec<StageHistory>,
+) -> Result<u128> {
     let count = cmd.args.spec.lookback_of(&cmd.args.values);
-    let mut positions = select(frame, cmd, &[input], end, count)?;
-    let input = gather(frame.with_resident(positions.capacity() as u128 * size_of::<usize>() as u128), input, &positions)?;
-    for row in &mut positions { *row = absolute(*row); }
-    Ok(StageHistory { positions, input })
+    let positions = select(frame, cmd, inputs, end, count)?;
+    let mut resident = positions.capacity() as u128 * size_of::<usize>() as u128;
+    let scratch = resident;
+    for input in inputs {
+        let active = frame.with_resident(resident);
+        let mut absolute_rows = active.alloc(positions.len(), "checkpoint stage positions", 0)?;
+        absolute_rows.extend(positions.iter().copied().map(&absolute));
+        let input = gather(
+            active.with_resident(absolute_rows.capacity() as u128 * size_of::<usize>() as u128),
+            input, &positions,
+        )?;
+        let stage = StageHistory { positions: absolute_rows, input };
+        resident += stage.allocated_bytes();
+        stages.push(stage);
+    }
+    Ok(resident - scratch)
+}
+
+fn typed_history(frame: Frame<'_>, words: Vec<f64>) -> Result<StageHistory> {
+    let layout = volas_core::BufferKind::FixedColumn {
+        dtype: volas_core::DType::F64,
+        rows: words.len(),
+        spare: words.capacity() - words.len(),
+        validity: volas_core::ValiditySpec::None,
+    };
+    frame.storage().check(words.len(), layout.bytes() + layout.vec_column_owner_bytes().expect("typed words"))?;
+    Ok(StageHistory { positions: Vec::new(), input: Column::f64(words) })
+}
+
+fn record_width(kind: StageKind, first: bool, cmd: &Command<Bound>) -> usize {
+    match kind {
+        StageKind::Typed => 1,
+        StageKind::Window if first => 0,
+        StageKind::Window => cmd.args.spec.read_slots_range().len(),
+    }
 }
 
 pub(super) fn seal(frame: Frame<'_>, node: &Ast, end: usize) -> Result<Checkpoint> {
     let commands = commands(frame, node)?;
     let frame = frame.with_resident(commands.capacity() as u128 * size_of::<Stage<'_>>() as u128);
-    let mut stages = frame.alloc(commands.len() - 1, "checkpoint window stages", 0)?;
+    let count = commands.iter().enumerate().map(|(i, (_, cmd, kind))| record_width(*kind, i == 0, cmd)).sum();
+    let mut stages = frame.alloc(count, "checkpoint window stages", 0)?;
     let mut resident = stages.capacity() as u128 * size_of::<StageHistory>() as u128;
-    for (_, cmd) in &commands[1..] {
+    for (index, (_, cmd, kind)) in commands.iter().enumerate() {
         let active = frame.with_resident(resident);
         let ops = Operands::rows(active, &cmd.series, 0, end);
-        let input = ops.column(0, cmd.args.spec.series[0])?;
-        let stage = capture_stage(active.with_resident(crate::exec::special::owned_bytes(&input)), cmd, &input, end, |row| frame.origin() + row)?;
-        resident += stage.allocated_bytes();
-        stages.push(stage);
+        if *kind == StageKind::Typed {
+            let words = super::recurrence::typed_capture(&ops, &super::bound(cmd))?.ok_or_else(invalid_history)?;
+            let history = typed_history(active, words)?;
+            resident += history.allocated_bytes();
+            stages.push(history);
+            continue;
+        }
+        if index == 0 { continue; }
+        let (inputs, bytes) = inputs_in(&ops, cmd)?;
+        let mut stored = [inputs[0].as_deref().expect("window input"); crate::operands::SLOTS];
+        for (dst, source) in stored.iter_mut().zip(inputs.iter().flatten()) {
+            *dst = source.as_ref();
+        }
+        resident += stage_inputs(
+            active.with_resident(bytes), cmd, &stored[..cmd.args.spec.read_slots_range().len()],
+            end, |row| frame.origin() + row, &mut stages,
+        )?;
     }
-    seal_leaf(frame, node, &commands[0].1, end, |row| frame.origin() + row, (frame.origin(), stages, resident))
+    seal_leaf(frame, node, &commands[0], end, |row| frame.origin() + row, (frame.origin(), stages, resident))
 }
 
 fn seal_leaf(
-    frame: Frame<'_>, node: &Ast, cmd: &Command<Bound>, end: usize, absolute: impl Fn(usize) -> usize,
+    frame: Frame<'_>, node: &Ast, (_, cmd, kind): &Stage<'_>, end: usize, absolute: impl Fn(usize) -> usize,
     (since, stages, stage_bytes): (usize, Vec<StageHistory>, u128),
 ) -> Result<Checkpoint> {
     // The source row image keeps the composed warm-up allowance. Each derived
     // input has its own, smaller frontier and never relies on that allowance.
     let count = crate::lookback::lookback(node).max(1);
     let frame = frame.with_resident(stage_bytes);
-    let ops = Operands::new(frame, &cmd.series);
-    let slots = cmd.args.spec.read_slots_range();
-    let mut inputs = [const { None }; crate::operands::SLOTS];
-    let mut operand_bytes = 0;
-    for (index, slot) in slots.clone().enumerate() {
-        let input = ops.column_in(slot, cmd.args.spec.series[slot], operand_bytes)?;
-        operand_bytes += crate::exec::special::owned_bytes(&input);
-        inputs[index] = Some(input);
-    }
-    let first = inputs[0].as_deref().expect("observation window reads an input");
-    let mut columns = [first; crate::operands::SLOTS];
-    for (dst, src) in columns.iter_mut().zip(inputs.iter().flatten()) { *dst = src.as_ref(); }
-    let mut selected = select(frame.with_resident(operand_bytes), cmd, &columns[..slots.len()], end, count)?;
-    drop(inputs);
+    let mut selected = if *kind == StageKind::Typed {
+        // The leaf's cursor contains its actual history. The raw row image
+        // supplies the schema and the absolute endpoint for the record.
+        frame.repeat(end - 1, 1, "checkpoint endpoint", 0)?
+    } else {
+        let ops = Operands::rows(frame, &cmd.series, 0, end);
+        let slots = cmd.args.spec.read_slots_range();
+        let (inputs, operand_bytes) = inputs_in(&ops, cmd)?;
+        let first = inputs[0].as_deref().expect("observation window reads an input");
+        let mut columns = [first; crate::operands::SLOTS];
+        for (dst, src) in columns.iter_mut().zip(inputs.iter().flatten()) { *dst = src.as_ref(); }
+        select(frame.with_resident(operand_bytes), cmd, &columns[..slots.len()], end, count)?
+    };
     if selected.is_empty() { selected.push(end - 1); }
 
     let positions_bytes = selected.capacity() as u128 * size_of::<usize>() as u128;
@@ -233,12 +311,30 @@ fn seal_leaf(
     let binding = source_binding(frame, node, binding_start, end)?;
     let resident = resident + raw.capacity() as u128 * size_of::<(String, Column)>() as u128;
     let mut budget = frame.with_resident(resident).sub_budget(selected.len())?;
-    if stages.is_empty() && selected[0].checked_add(selected.len()) == Some(binding.covered.end)
-        && selected.windows(2).all(|pair| pair[0] + 1 == pair[1])
-    {
-        Checkpoint::with_raw_in(binding, raw, &mut budget)
+    let packed = !stages.is_empty()
+        || !contiguous(&selected, binding.covered.end);
+    if !super::history::raw_checkpoint_extent_is_valid(node, frame.options(), selected.len(), packed) {
+        return Err(invalid_history());
+    }
+    if packed {
+        let mut generations = Vec::<ObservationGeneration>::new();
+        for (slot, row) in Checkpoint::observation_coordinates(&selected, &stages).enumerate() {
+            let token = match frame.proof() {
+                Some(proof) => proof.source_generation_at(row).ok_or_else(invalid_history)?,
+                None => binding.source,
+            };
+            if let Some(run) = generations.last_mut().filter(|run| run.token == token) {
+                run.end = slot + 1;
+            } else {
+                frame.reserve(&mut generations, 1, "checkpoint source generations", resident)?;
+                generations.push(ObservationGeneration { end: slot + 1, token });
+            }
+        }
+        let mut budget = frame.with_resident(resident + generations.capacity() as u128
+            * size_of::<ObservationGeneration>() as u128).sub_budget(selected.len())?;
+        Checkpoint::with_window_history_in(binding, raw, selected, stages, generations, &mut budget)
     } else {
-        Checkpoint::with_window_history_in(binding, raw, selected, stages, &mut budget)
+        Checkpoint::with_raw_in(binding, raw, &mut budget)
     }
 }
 
@@ -266,113 +362,242 @@ fn tail(
     Column::f64_with(positions, tail.validity().clone())
 }
 
-fn project_operand(
-    frame: Frame<'_>, expression: &BoundNode, stage: &BoundNode, values: Column, held: usize,
-) -> Result<Column> {
-    if std::ptr::eq(expression, stage) {
-        return Ok(values);
+fn substitution_bytes(node: &BoundNode, cached: &[&BoundNode]) -> u128 {
+    let slot = cached.iter().any(|&stage| std::ptr::eq(stage, node));
+    let command = |cmd: &Command<Bound>| {
+        let series = if slot { &[] } else { cmd.series.as_slice() };
+        cmd.name.len() as u128
+            + cmd.sub.as_ref().map_or(0, |sub| sub.len() as u128)
+            + cmd.args.bare.as_ref().map_or(0, |name| name.len() as u128)
+            + size_of_val(cmd.args.values.as_ref()) as u128
+            + if matches!(&cmd.args.spec.args, Cow::Owned(_)) {
+                size_of_val(cmd.args.spec.args.as_ref()) as u128
+            } else {
+                0
+            }
+            + size_of_val(series) as u128
+            + series.iter().map(|node| substitution_bytes(node, cached)).sum::<u128>()
+    };
+    match node {
+        Node::Data(name) | Node::Name(name) if !slot => name.len() as u128,
+        Node::Name(_) => super::as_command(node).map_or(0, |cmd| command(&cmd)),
+        Node::Command(cmd) => command(cmd),
+        Node::Binary { left, right, .. } => 2 * size_of::<BoundNode>() as u128
+            + substitution_bytes(left, cached) + substitution_bytes(right, cached),
+        Node::Unary { operand, .. } => size_of::<BoundNode>() as u128 + substitution_bytes(operand, cached),
+        Node::Scalar(_) | Node::Data(_) => 0,
     }
-    let source = crate::bind::substitute_slots(expression, &[stage]);
-    let live = frame.with_resident(values.allocated_bytes());
-    let (data, bytes) = frame.data().slice_data_for_execution(held, frame.height(), &live.storage(), 0)?;
-    let slots = [values];
-    let input = Frame::with_slots(&data, &slots, frame.storage_ref())
-        .with_origin(frame.origin() + held).inherit_storage(live).with_resident(bytes);
-    crate::exec::evaluate_node(input, &source)
 }
 
-/// `frame` joins the leaf's saved raw inputs with the new physical rows.
+/// `frame` joins the first stage's raw inputs and the new physical rows.
 pub(super) fn replay(
     frame: Frame<'_>, node: &Ast, point: &Checkpoint, seal_end: Option<usize>,
 ) -> Result<(Column, Option<Checkpoint>)> {
     let commands = commands(frame, node)?;
     let frame = frame.with_resident(commands.capacity() as u128 * size_of::<Stage<'_>>() as u128);
-    if commands.iter().any(|(_, cmd)| cmd.args.spec.emits_position()) {
+    if commands.iter().any(|(_, cmd, _)| cmd.args.spec.emits_position()) {
         frame.check_computed_positions()?;
     }
-    let leaf = &commands[0].1;
-    let values = crate::exec::execute_inputs(&Operands::new(frame, &leaf.series), &super::bound(leaf))?;
     let held = point.raw_rows;
-    let mut values = tail(frame.with_resident(values.allocated_bytes()), leaf, &values, held, |row| position(point, row))?;
-    let count = if seal_end.is_some() { commands.len() - 1 } else { 0 };
-    let mut stages = frame.alloc(count, "checkpoint window stages", values.allocated_bytes())?;
+    let mut values = frame.alloc(commands.len(), "checkpoint output slots", 0)?;
+    let mut done = frame.alloc(
+        commands.len(), "checkpoint stage identities",
+        values.capacity() as u128 * size_of::<Column>() as u128,
+    )?;
+    let next = point.binding().covered.end;
+    let held_values = values.capacity() as u128 * size_of::<Column>() as u128
+        + done.capacity() as u128 * size_of::<&BoundNode>() as u128;
+    let checkpoint_frame = frame;
+    let frame = frame.with_resident(held_values);
+    let (data, data_bytes) = frame.slice_data_for_execution(held, frame.height(), &frame.storage(), 0)?;
+    let frame = frame.with_resident(data_bytes);
+    let mut stages = frame.alloc(
+        if seal_end.is_some() { point.stage_history().len() } else { 0 },
+        "checkpoint window stages", 0,
+    )?;
     let mut resident = stages.capacity() as u128 * size_of::<StageHistory>() as u128;
-    let mut previous = commands[0].0;
-    for ((current, cmd), stage) in commands[1..].iter().zip(point.stage_history()) {
-        values = project_operand(frame.with_resident(resident), &cmd.series[0], previous, values, held)?;
-        previous = current;
-        let active = frame.with_resident(resident + values.allocated_bytes());
-        let prefix = stage.positions.len();
-        let input = stage.input.clone().join_lossless_in(&values, &active.storage(), 0)?;
-        let input_bytes = input.allocated_bytes();
+    let mut prior = point.stage_history();
+    for (index, (stage, cmd, kind)) in commands.iter().enumerate() {
+        let slots = cmd.args.spec.read_slots_range();
+        let (saved, remaining) = prior.split_at(record_width(*kind, index == 0, cmd));
+        prior = remaining;
+        let active = frame.with_resident(resident);
+        if *kind == StageKind::Window && index == 0 {
+            let batch = crate::exec::execute_inputs(&Operands::new(active, &cmd.series), &super::bound(cmd))?;
+            let first = tail(active.with_resident(batch.allocated_bytes()), cmd, &batch, held, |row| position(point, row))?;
+            resident += first.allocated_bytes();
+            values.push(first);
+            done.push(*stage);
+            continue;
+        }
+        let clones = cmd.series.iter().map(|input| substitution_bytes(input, &done)).sum::<u128>();
+        let mut series = active.alloc(cmd.series.len(), "checkpoint operand plan", clones)?;
+        series.extend(cmd.series.iter().map(|input| crate::bind::substitute_slots(input, &done)));
+        let active = active.with_resident(clones + series.capacity() as u128 * size_of::<BoundNode>() as u128);
+        let input_frame = Frame::with_slots(&data, &values, active.storage_ref())
+            .inherit_storage(active).with_origin(next);
+        let ops = Operands::new(input_frame, &series);
+        if *kind == StageKind::Typed {
+            let codec = fixed_codec(cmd, frame.options()).ok_or_else(invalid_history)?;
+            let words = saved[0].input.as_f64().ok_or_else(invalid_history)?;
+            let mut bound = super::bound(cmd);
+            bound.series = &series;
+            let mark = seal_end.map(|end| end - held);
+            let (output, words) = super::recurrence::replay_window_stage(&ops, &bound, &codec, words, mark)?;
+            if let Some(words) = words {
+                let stage = typed_history(active.with_resident(output.allocated_bytes()), words)?;
+                resident += stage.allocated_bytes();
+                stages.push(stage);
+            }
+            resident += output.allocated_bytes();
+            values.push(output);
+            done.push(*stage);
+            continue;
+        }
+        let prefix = saved[0].positions.len();
+        let (inputs, operand_bytes) = inputs_in(&ops, cmd)?;
+        let active = active.with_resident(operand_bytes);
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let mut cols = active.alloc(saved.len(), "checkpoint input columns", 0)?;
+        let schema_bytes = saved.len() as u128 * (size_of::<String>() + 2) as u128
+            + slots.end as u128 * size_of::<BoundNode>() as u128
+            + cols.capacity() as u128 * size_of::<Column>() as u128
+            + volas_core::materialization::hashmap_table_bytes::<String, usize>(saved.len());
+        active.storage().check(prefix + data.height(), schema_bytes)?;
+        let mut input_bytes = schema_bytes;
+        for (history, new) in saved.iter().zip(inputs.iter().flatten()) {
+            let col = history.input.clone().join_lossless_in(new, &active.with_resident(input_bytes).storage(), 0)?;
+            input_bytes += col.allocated_bytes();
+            cols.push(col);
+        }
         let active = active.with_resident(input_bytes);
-        let next = point.binding().covered.end;
-        let absolute = |row: usize| stage.positions.get(row).copied().unwrap_or_else(|| next + (row - prefix));
+        let absolute = |row: usize| saved[0].positions.get(row).copied().unwrap_or_else(|| next + (row - prefix));
         let mut added = 0;
         if let Some(end) = seal_end {
-            let kept = capture_stage(active, cmd, &input, prefix + (end - held), absolute)?;
-            added = kept.allocated_bytes();
-            resident += added;
-            stages.push(kept);
+            let mut refs = [&cols[0]; crate::operands::SLOTS];
+            for (dst, source) in refs.iter_mut().zip(&cols) {
+                *dst = source;
+            }
+            added = stage_inputs(active, cmd, &refs[..cols.len()], prefix + end - held, absolute, &mut stages)?;
         }
-        let origin = next - prefix;
-        let name = "input";
-        let schema = volas_core::materialization::hashmap_table_bytes::<String, usize>(1)
-            + name.len() as u128 + size_of::<(String, Column)>() as u128;
-        active.storage().check(input.len(), schema)?;
-        let len = input.len();
-        let data = DataFrame::from_columns(vec![name.into()], vec![input], len)?;
-        let active = active.with_resident(schema + added);
-        let storage = active.storage();
-        let stage_frame = Frame::new(&data, &storage).with_origin(origin).with_options(frame.options());
-        let source = [Node::Data(name.into())];
+        let joined = DataFrame::from_columns(
+            names[..saved.len()].iter().map(|name| (*name).into()).collect(),
+            cols,
+            prefix + data.height(),
+        )?;
+        let source: Vec<_> = (0..slots.end).map(|slot| {
+            Node::Data(names[slot.saturating_sub(slots.start)].into())
+        }).collect();
+        let stage_frame = Frame::new(&joined, active.storage_ref())
+            .inherit_storage(active).with_resident(added).with_origin(next - prefix);
         let result = crate::exec::execute_inputs(&Operands::new(stage_frame, &source), &super::bound(cmd))?;
-        values = tail(stage_frame.with_resident(result.allocated_bytes()), cmd, &result, prefix, absolute)?;
+        let output = tail(stage_frame.with_resident(result.allocated_bytes()), cmd, &result, prefix, absolute)?;
+        resident += added + output.allocated_bytes();
+        values.push(output);
+        done.push(*stage);
     }
-    let values = project_operand(frame.with_resident(resident), node.node(), previous, values, held)?;
+    let clones = substitution_bytes(node.node(), &done);
+    frame.storage().check(data.height(), resident + clones)?;
+    let source = crate::bind::substitute_slots(node.node(), &done);
+    let input = Frame::with_slots(&data, &values, frame.storage_ref())
+        .inherit_storage(frame).with_resident(resident + clones).with_origin(next);
+    let output = crate::exec::evaluate_node(input, &source)?;
+    drop((source, values, done, data));
+    let stage_bytes = stages.capacity() as u128 * size_of::<StageHistory>() as u128
+        + stages.iter().map(StageHistory::allocated_bytes).sum::<u128>();
     let point = seal_end.map(|end| {
-        seal_leaf(frame.with_resident(values.allocated_bytes()), node, leaf, end, |row| position(point, row),
-            (point.binding().history_start, stages, resident))
+        seal_leaf(
+            checkpoint_frame.with_resident(output.allocated_bytes()), node, &commands[0], end,
+            |row| position(point, row), (point.binding().history_start, stages, stage_bytes),
+        )
     }).transpose()?;
-    Ok((values, point))
+    Ok((output, point))
 }
 
 pub(super) fn validate(node: &Ast, options: IndicatorOptions, point: &Checkpoint) -> bool {
-    let Some(mut current) = window_node(node.node()) else { return false; };
-    let Some(count) = depth(current, options) else { return false; };
-    if count != point.stage_history().len() + 1
-        || point.raw_rows > crate::lookback::lookback(node).max(1)
-    {
-        return false;
-    }
-    for stage in point.stage_history().iter().rev() {
-        let cmd = super::as_command(current).expect("validated window stage plan");
-        if stage.positions.len() > cmd.args.spec.lookback_of(&cmd.args.values)
-            || crate::operands::require_numeric(&stage.input).is_err()
-            || !uses_observations(&cmd, options) && !contiguous(&stage.positions, point.at + 1)
-        {
+    let mut first = true;
+    let mut stages = point.stage_history();
+    let end = point.binding().covered.end;
+    visit_windows(node.node(), options, &mut |_, cmd, kind| {
+        let first = std::mem::replace(&mut first, false);
+        if kind == StageKind::Typed {
+            let Some((saved, rest)) = stages.split_first() else { return false; };
+            stages = rest;
+            if !saved.positions.is_empty() || saved.input.null_count() != 0 {
+                return false;
+            }
+            if first && point.observation_positions() != Some(&[end - 1][..]) {
+                return false;
+            }
+            let Some(words) = saved.input.as_f64().and_then(super::state::typed_words) else { return false; };
+            return fixed_codec(&cmd, options).is_some_and(|codec| {
+                codec.inspect_words(words.len(), |i| words[i]).is_ok_and(|cursor| {
+                    cursor.history_start == point.binding().history_start && cursor.next_row == end
+                })
+            });
+        }
+        let observes = uses_observations(&cmd, options);
+        if first {
+            let limit = crate::lookback::lookback(node).max(1).min(point.binding().covered.len());
+            return observes || point.observation_positions()
+                .is_some_and(|rows| rows.len() == limit && contiguous(rows, end));
+        }
+        let width = cmd.args.spec.read_slots_range().len();
+        if stages.len() < width {
             return false;
         }
-        current = next_stage(current).expect("validated nested window stage");
-    }
-    let leaf = super::as_command(current).expect("validated leaf window");
-    uses_observations(&leaf, options) || point.observation_positions()
-        .is_none_or(|rows| contiguous(rows, point.at + 1))
+        let (inputs, rest) = stages.split_at(width);
+        stages = rest;
+        let rows = &inputs[0].positions;
+        let limit = cmd.args.spec.lookback_of(&cmd.args.values).min(point.binding().covered.len());
+        let valid_positions = if observes {
+            rows.len() <= limit
+        } else {
+            rows.len() == limit && contiguous(rows, end)
+        };
+        valid_positions && inputs.iter().all(|stage| {
+            stage.positions.as_slice() == rows.as_slice() && stage.input.len() == rows.len()
+                && crate::operands::require_numeric(&stage.input).is_ok()
+        })
+    }) && stages.is_empty()
 }
 
 fn contiguous(rows: &[usize], end: usize) -> bool {
-    rows.iter().copied().eq(end - rows.len()..end)
+    end.checked_sub(rows.len()).is_some_and(|start| rows.iter().copied().eq(start..end))
 }
 
-/// Bounds for derived checkpoint inputs, from the consuming stage to its source.
+/// Storage required by one entry of the checkpoint's stage directory.
 #[doc(hidden)]
-pub fn checkpoint_stage_lookbacks(
-    node: &Ast, options: IndicatorOptions,
-) -> impl Iterator<Item = usize> + '_ {
-    let root = window_node(node.node());
-    let stages = root.and_then(|root| depth(root, options)).unwrap_or(1) - 1;
-    std::iter::successors(root, |node| next_stage(node)).take(stages).map(|stage| {
-        let cmd = super::as_command(stage).expect("validated window command");
-        cmd.args.spec.lookback_of(&cmd.args.values)
-    })
+pub enum CheckpointStageLayout {
+    Window(usize),
+    State(usize),
+}
+
+/// Bounds for stage records in the same order used by capture and replay.
+#[doc(hidden)]
+pub fn checkpoint_stage_lookbacks<E>(
+    node: &Ast, options: IndicatorOptions, covered: usize,
+    mut entry: impl FnMut(CheckpointStageLayout) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let mut first = true;
+    let mut result = Ok(());
+    if supported(node, options) {
+        visit_windows(node.node(), options, &mut |_, cmd, kind| {
+            let count = record_width(kind, std::mem::take(&mut first), &cmd);
+            result = match kind {
+                StageKind::Window => {
+                    let limit = cmd.args.spec.lookback_of(&cmd.args.values).min(covered);
+                    (0..count).try_for_each(|_| entry(CheckpointStageLayout::Window(limit)))
+                }
+                StageKind::Typed => {
+                    let width = fixed_codec(&cmd, options)
+                        .and_then(|codec| codec.state_words_for_prefix(covered).ok())
+                        .and_then(|width| width.checked_add(1)).unwrap_or(0);
+                    entry(CheckpointStageLayout::State(width))
+                }
+            };
+            result.is_ok()
+        });
+    }
+    result
 }

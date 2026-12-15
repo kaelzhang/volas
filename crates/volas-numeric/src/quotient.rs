@@ -67,15 +67,15 @@ impl Quotient {
     }
 }
 
-#[derive(Clone, Debug)]
-enum ExactTerm {
+#[derive(Debug)]
+enum ExactTerm<'a> {
     Wide(Wide),
     Product(Wide, Wide),
     WeightedRatio { num: Wide, den: Wide, weight: Wide },
-    WeightedSumRatio { parts: Box<(WideSum, WideSum)>, weight: Wide },
+    WeightedSumRatio { parts: Box<(WideExpansion<'a>, WideExpansion<'a>)>, weight: Wide },
 }
 
-impl ExactTerm {
+impl ExactTerm<'_> {
     fn try_limb_ratio<'a>(&self, budget: &'a SpillBudget) -> Result<LimbRatio<'a>, SpillExhausted> {
         let wide = |value| Dyadic::wide(budget, value);
         match self {
@@ -91,38 +91,39 @@ impl ExactTerm {
 }
 
 /// Exact accumulator for weighted sums of finite binary values and quotients.
-#[derive(Clone, Debug, Default)]
-pub struct QuotientSum {
+#[derive(Debug, Default)]
+pub struct QuotientSum<'a> {
     special: f64,
-    terms: Vec<ExactTerm>,
+    terms: Option<limbs::Buffer<'a, ExactTerm<'a>>>,
+    boxes: Option<crate::partials::Charge<'a>>,
 }
 
-impl QuotientSum {
+impl<'a> QuotientSum<'a> {
     pub(crate) fn special(&self) -> Option<f64> {
         (self.special != 0.0).then_some(self.special)
     }
 
-    fn term_storage(&self) -> u128 {
-        let mut boxes = 0usize;
-        let mut spill = 0u128;
-        for term in &self.terms {
-            if let ExactTerm::WeightedSumRatio { parts, .. } = term {
-                boxes += 1;
-                spill = spill
-                    .saturating_add(parts.0.spill_bytes())
-                    .saturating_add(parts.1.spill_bytes());
-            }
-        }
-        limbs::storage::<ExactTerm>(self.terms.capacity())
-            .saturating_add(limbs::storage::<(WideSum, WideSum)>(boxes))
-            .saturating_add(spill)
+    fn terms(&self) -> &[ExactTerm<'a>] {
+        self.terms.as_deref().unwrap_or_default()
+    }
+
+    fn projection_charge<'b>(&self, budget: &'b SpillBudget) -> Result<crate::partials::Charge<'b>, SpillExhausted> {
+        let bytes = self.terms.as_ref().filter(|terms| !terms.belongs_to(budget)).map_or(0, |terms| {
+            limbs::storage::<ExactTerm<'_>>(terms.capacity())
+                + terms.iter().map(|term| match term {
+                    ExactTerm::WeightedSumRatio { parts, .. } => parts.0.charged_bytes() + parts.1.charged_bytes(),
+                    _ => 0,
+                }).sum::<u128>()
+                + self.boxes.as_ref().map_or(0, crate::partials::Charge::bytes)
+        });
+        budget.hold(bytes)
     }
 
     pub(crate) fn try_into_limb_rational(self, budget: &SpillBudget) -> Result<LimbRational, SpillExhausted> {
         debug_assert_eq!(self.special, 0.0);
-        let _terms = budget.hold(self.term_storage())?;
+        let _terms = self.projection_charge(budget)?;
         let mut result = LimbRatio::integer(Dyadic::wide(budget, Wide::of(0.0))?, budget)?;
-        for term in &self.terms {
+        for term in self.terms() {
             result = result.add(term.try_limb_ratio(budget)?, budget)?;
         }
         Ok(result.into_owned())
@@ -131,29 +132,38 @@ impl QuotientSum {
     /// Round terms built by the fallible quotient path to a single float.
     #[doc(hidden)]
     pub fn try_total_in(self, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
-        if self.special != 0.0 || self.terms.is_empty() {
+        if self.special != 0.0 || self.terms().is_empty() {
             return Ok(self.special);
         }
         self.try_into_limb_rational(budget)?.try_round(budget)
     }
 
     fn try_push_term(
-        &mut self, budget: &SpillBudget, boxed_bytes: u128,
-        term: impl FnOnce() -> Result<ExactTerm, SpillExhausted>,
+        &mut self, budget: &'a SpillBudget, boxed_bytes: u128,
+        term: impl FnOnce() -> Result<ExactTerm<'a>, SpillExhausted>,
     ) -> Result<(), SpillExhausted> {
-        let _old = budget.hold(self.term_storage())?;
-        let _box = budget.hold(boxed_bytes)?;
-        if self.terms.len() == self.terms.capacity() {
-            let target = self.terms.len().checked_add(1).ok_or(SpillExhausted)?;
+        if self.terms.as_ref().is_some_and(|terms| !terms.belongs_to(budget)) {
+            return Err(SpillExhausted);
+        }
+        let new_box = (boxed_bytes != 0).then(|| budget.hold(boxed_bytes)).transpose()?;
+        if let Some(terms) = self.terms.as_mut().filter(|terms| terms.len() < terms.capacity()) {
+            terms.push(term()?);
+        } else {
+            let target = self.terms().len().checked_add(1).ok_or(SpillExhausted)?;
             let mut replacement = limbs::Buffer::new(budget, target)?;
             let term = term()?;
-            for old in self.terms.drain(..) {
-                replacement.push(old);
+            if let Some(old) = &mut self.terms {
+                replacement.append(old);
             }
             replacement.push(term);
-            self.terms = replacement.into_vec();
-        } else {
-            self.terms.push(term()?);
+            self.terms = Some(replacement);
+        }
+        if let Some(new_box) = new_box {
+            if let Some(boxes) = &mut self.boxes {
+                boxes.absorb(new_box);
+            } else {
+                self.boxes = Some(new_box);
+            }
         }
         Ok(())
     }
@@ -161,7 +171,7 @@ impl QuotientSum {
     /// Add a ratio for fallible exact quotient recovery.
     #[doc(hidden)]
     pub fn try_add_weighted_ratio_in(
-        &mut self, num: Wide, den: Wide, weight: Wide, budget: &SpillBudget,
+        &mut self, num: Wide, den: Wide, weight: Wide, budget: &'a SpillBudget,
     ) -> Result<(), SpillExhausted> {
         if !num.is_finite() || !den.is_finite() || !weight.is_finite() || den.is_zero() {
             self.special += (num.parts().0 / den.parts().0) * weight.parts().0;
@@ -179,7 +189,7 @@ impl QuotientSum {
         num: &crate::wide::WideExpansion<'_>,
         den: &crate::wide::WideExpansion<'_>,
         weight: Wide,
-        budget: &SpillBudget,
+        budget: &'a SpillBudget,
     ) -> Result<(), SpillExhausted> {
         if den.is_empty() || !num.is_finite() || !den.is_finite() || !weight.is_finite() {
             self.special += (num.sign_f64() / den.sign_f64()) * weight.parts().0;
@@ -187,12 +197,10 @@ impl QuotientSum {
             if let ([n], [d]) = (num.words_slice(), den.words_slice()) {
                 return self.try_add_weighted_ratio_in(*n, *d, weight, budget);
             }
-            let extra = (size_of::<(WideSum, WideSum)>() as u128)
-                .saturating_add(num.spill_bytes())
-                .saturating_add(den.spill_bytes());
+            let extra = size_of::<(WideSum, WideSum)>() as u128;
             self.try_push_term(budget, extra, || {
-                let (num_sum, _) = num.try_to_wide_sum_and_spill_bytes()?;
-                let (den_sum, _) = den.try_to_wide_sum_and_spill_bytes()?;
+                let num_sum = num.try_copy_in(budget)?;
+                let den_sum = den.try_copy_in(budget)?;
                 let parts = crate::partials::try_box((num_sum, den_sum))?;
                 Ok(ExactTerm::WeightedSumRatio { parts, weight })
             })?;
@@ -201,7 +209,7 @@ impl QuotientSum {
     }
 
     pub fn try_add_weighted_sum_ratio_in(
-        &mut self, num: WideSum, den: WideSum, weight: Wide, budget: &SpillBudget,
+        &mut self, num: WideSum, den: WideSum, weight: Wide, budget: &'a SpillBudget,
     ) -> Result<(), SpillExhausted> {
         if den.is_empty() || !num.is_finite() || !den.is_finite() || !weight.is_finite() {
             self.special += (num.sign_f64() / den.sign_f64()) * weight.parts().0;
@@ -221,7 +229,7 @@ impl QuotientSum {
     }
 
     /// Add a single `Wide` term (finite or IEEE non-finite) under `budget`.
-    pub fn try_add_wide_in(&mut self, value: Wide, budget: &SpillBudget) -> Result<(), SpillExhausted> {
+    pub fn try_add_wide_in(&mut self, value: Wide, budget: &'a SpillBudget) -> Result<(), SpillExhausted> {
         if !value.is_finite() {
             self.special += value.parts().0;
         } else if !value.is_zero() {
@@ -232,7 +240,7 @@ impl QuotientSum {
 
     /// Add `a * b` without rounding the product under `budget`.
     #[cold]
-    pub fn try_add_product_in(&mut self, a: Wide, b: Wide, budget: &SpillBudget) -> Result<(), SpillExhausted> {
+    pub fn try_add_product_in(&mut self, a: Wide, b: Wide, budget: &'a SpillBudget) -> Result<(), SpillExhausted> {
         if !a.is_finite() || !b.is_finite() {
             self.special += a.parts().0 * b.parts().0;
         } else if !a.is_zero() && !b.is_zero() {
@@ -245,7 +253,7 @@ impl QuotientSum {
     /// and signed-denominator semantics.
     #[cold]
     #[inline(never)]
-    pub fn try_ratio_of_expansions<'a>(
+    pub fn try_ratio_of_expansions(
         num: &crate::wide::WideExpansion<'a>,
         mut den: crate::wide::WideExpansion<'a>,
     ) -> Result<f64, SpillExhausted> {
@@ -264,7 +272,7 @@ impl QuotientSum {
     /// bounded by `budget`.
     #[cold]
     #[inline(never)]
-    pub fn divided_by(self, divisor: Wide, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
+    pub fn divided_by(&self, divisor: Wide, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
         self.divided_by_sum(WideSum::from_wide(divisor), budget)
     }
 
@@ -272,12 +280,12 @@ impl QuotientSum {
     #[cold]
     #[inline(never)]
     pub(crate) fn divided_by_sum(
-        self, mut divisor: WideSum, budget: &SpillBudget,
+        &self, mut divisor: WideSum, budget: &SpillBudget,
     ) -> Result<f64, SpillExhausted> {
         if self.special != 0.0 {
             return Ok(self.special / divisor.sign_f64());
         }
-        let _terms = budget.hold(self.term_storage())?;
+        let _terms = self.projection_charge(budget)?;
         if divisor.is_empty() || !divisor.is_finite() {
             return Ok(self.try_exact_sign(budget)? / divisor.sign_f64());
         }
@@ -285,8 +293,8 @@ impl QuotientSum {
         if neg_div {
             divisor.negate_in_place();
         }
-        let mut ratios = limbs::Buffer::new(budget, self.terms.len())?;
-        for term in &self.terms {
+        let mut ratios = limbs::Buffer::new(budget, self.terms().len())?;
+        for term in self.terms() {
             ratios.push(term.try_limb_ratio(budget)?);
         }
         let total = sum_limb_ratios(&ratios, budget)?;
@@ -296,8 +304,8 @@ impl QuotientSum {
     }
 
     fn try_exact_sign(&self, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
-        let mut ratios = limbs::Buffer::new(budget, self.terms.len())?;
-        for term in &self.terms {
+        let mut ratios = limbs::Buffer::new(budget, self.terms().len())?;
+        for term in self.terms() {
             ratios.push(term.try_limb_ratio(budget)?);
         }
         let total = sum_limb_ratios(&ratios, budget)?;
@@ -325,15 +333,9 @@ pub(crate) struct CenteredQuotientSums<'a> {
     ey: WideExpansion<'a>,
 }
 
-impl Default for CenteredQuotientSums<'_> {
-    fn default() -> Self {
-        Self::with_budget(None)
-    }
-}
-
 impl<'a> CenteredQuotientSums<'a> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
-        let empty = || WideExpansion::with_budget(budget);
+    pub fn with_budget(budget: &'a SpillBudget) -> Self {
+        let empty = || WideExpansion::with_budget(Some(budget));
         Self {
             sx: empty(),
             sy: empty(),
@@ -472,7 +474,7 @@ pub fn centered_quotient_ratio(
     for pair in pairs {
         collected.try_push(pair)?;
     }
-    let mut sums = CenteredQuotientSums::with_budget(Some(budget));
+    let mut sums = CenteredQuotientSums::with_budget(budget);
     for &(qx, qy) in &*collected {
         sums.try_add(qx, qy)?;
     }
@@ -626,7 +628,7 @@ mod tests {
         exact.try_add_wide_in(Wide::of(6.0), &budget).unwrap();
         exact.try_add_product_in(Wide::of(0.0), Wide::of(2.0), &budget).unwrap();
         exact.try_add_product_in(Wide::of(3.0), Wide::of(2.0), &budget).unwrap();
-        assert_eq!(exact.clone().divided_by(Wide::of(3.0), &budget).unwrap(), 4.0);
+        assert_eq!(exact.divided_by(Wide::of(3.0), &budget).unwrap(), 4.0);
         assert_eq!(exact.divided_by(Wide::of(-3.0), &budget).unwrap(), -4.0);
 
         let mut bounded = QuotientSum::default();
@@ -684,7 +686,7 @@ mod tests {
 
         let mut s_inf = QuotientSum::default();
         s_inf.try_add_wide_in(Wide::of(f64::INFINITY), &budget).unwrap();
-        assert_eq!(s_inf.clone().divided_by(Wide::of(-2.0), &budget).unwrap(), f64::NEG_INFINITY);
+        assert_eq!(s_inf.divided_by(Wide::of(-2.0), &budget).unwrap(), f64::NEG_INFINITY);
         assert_eq!(s_inf.divided_by_sum(WideSum::default(), &budget).unwrap(), f64::INFINITY);
 
         let mut s_prod = QuotientSum::default();
@@ -760,7 +762,7 @@ mod tests {
             (Quotient::of(0.0), Quotient::of(0.0)),
         ];
         let w = 6usize;
-        let mut sliding = CenteredQuotientSums::default();
+        let mut sliding = CenteredQuotientSums::with_budget(&spill);
         for &(qx, qy) in &stream[..w] {
             sliding.try_add(qx, qy).unwrap();
         }
@@ -814,8 +816,8 @@ mod tests {
 
         let mut finite = QuotientSum::default();
         finite.try_add_wide_in(Wide::of(3.0), &budget).unwrap();
-        assert!(finite.clone().divided_by_sum(WideSum::of(f64::NAN), &budget).unwrap().is_nan());
-        assert_eq!(finite.clone().divided_by_sum(WideSum::of(f64::INFINITY), &budget).unwrap().to_bits(), 0.0_f64.to_bits());
+        assert!(finite.divided_by_sum(WideSum::of(f64::NAN), &budget).unwrap().is_nan());
+        assert_eq!(finite.divided_by_sum(WideSum::of(f64::INFINITY), &budget).unwrap().to_bits(), 0.0_f64.to_bits());
         assert_eq!(finite.divided_by_sum(WideSum::of(f64::NEG_INFINITY), &budget).unwrap().to_bits(), (-0.0_f64).to_bits());
     }
 

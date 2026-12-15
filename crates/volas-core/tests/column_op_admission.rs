@@ -423,7 +423,7 @@ fn an_operation_computed_elsewhere_runs_under_its_own_plan() {
         }
     }
     // A cast and an ingestion name their own storage through the target's action.
-    let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc };
+    let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc };
     assert_eq!(ingest.role(), "datetime values");
     assert_eq!(CastTarget::DType(DType::F32).role(), "cast values");
     let refused = values.astype_in_budget(ingest, &mut MemoryBudget::with_cap(Some(0)));

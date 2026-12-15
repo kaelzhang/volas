@@ -119,9 +119,7 @@ impl WindowRequest {
                 .filter(|_| complete || !converted_pair_types(metric, source, other))
             {
                 let forward = forward_padding(n, window, center);
-                let input_len = n
-                    .checked_add(forward)
-                    .ok_or_else(|| VolasError::from(WindowError::Padding))?;
+                let input_len = super::super::params::padded_len(n, forward)?;
                 if !complete {
                     let workspace =
                         SlidingReduction::workspace_bytes_for(reduction, source, window.min(n));
@@ -202,9 +200,7 @@ impl WindowRequest {
                 true,
             ),
         };
-        let input_len = n
-            .checked_add(forward)
-            .ok_or_else(|| VolasError::from(WindowError::Padding))?;
+        let input_len = super::super::params::padded_len(n, forward)?;
         let mut staged = 0;
         if numeric {
             let complete = source_dense && (!paired || other.is_some_and(dense));

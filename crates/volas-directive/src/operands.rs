@@ -57,7 +57,7 @@ pub(crate) struct Frame<'a> {
     proof: Option<&'a LiveFrame>,
     slots: &'a [Column],
     offset: usize,
-    chain_stage: bool,
+    retain_stage_inputs: bool,
     storage: &'a AdmittedWorkspace,
     resident: u128,
     options: IndicatorOptions,
@@ -83,7 +83,7 @@ impl<'a> Frame<'a> {
             proof: Some(live),
             slots: &[],
             offset: 0,
-            chain_stage: false,
+            retain_stage_inputs: false,
             storage,
             resident: 0,
             options: IndicatorOptions::default(),
@@ -91,12 +91,12 @@ impl<'a> Frame<'a> {
     }
 
     pub(crate) fn with_slots(data: &'a DataFrame, slots: &'a [Column], storage: &'a AdmittedWorkspace) -> Self {
-        Self { data, origin: 0, proof: None, slots, offset: 0, chain_stage: false, storage, resident: 0, options: IndicatorOptions::default() }
+        Self { data, origin: 0, proof: None, slots, offset: 0, retain_stage_inputs: false, storage, resident: 0, options: IndicatorOptions::default() }
     }
 
     pub(crate) fn with_storage<'b>(self, storage: &'b AdmittedWorkspace) -> Frame<'b>
     where 'a: 'b {
-        Frame { data: self.data, origin: self.origin, proof: self.proof, slots: self.slots, offset: self.offset, chain_stage: self.chain_stage, storage, resident: 0, options: self.options }
+        Frame { data: self.data, origin: self.origin, proof: self.proof, slots: self.slots, offset: self.offset, retain_stage_inputs: self.retain_stage_inputs, storage, resident: 0, options: self.options }
     }
 
     pub(crate) fn inherit_storage<'b>(self, source: Frame<'b>) -> Frame<'b>
@@ -157,19 +157,20 @@ impl<'a> Frame<'a> {
             proof: self.proof,
             slots: self.slots,
             offset: self.offset + start,
-            chain_stage: self.chain_stage,
+            retain_stage_inputs: self.retain_stage_inputs,
             storage: self.storage,
             resident: self.resident,
             options: self.options,
         }
     }
 
-    pub(crate) fn in_chain(mut self) -> Self {
-        self.chain_stage = true;
+    /// Keep prices needed by a later selection when a stage's inputs can move out of reach.
+    pub(crate) fn with_retained_stage_inputs(mut self) -> Self {
+        self.retain_stage_inputs = true;
         self
     }
 
-    pub(crate) fn is_chain_stage(self) -> bool { self.chain_stage }
+    pub(crate) fn retains_stage_inputs(self) -> bool { self.retain_stage_inputs }
 
     pub(crate) fn slot(self, slot: usize) -> (&'a Column, usize) {
         (&self.slots[slot], self.offset)

@@ -1,7 +1,7 @@
 //! Encoding, validation, and restoration of finite window checkpoints.
 
-use super::{COUNTS, SUMMARY, SUMS, Class, Csum, DispersionMoments, FiniteComposition, IndicatorCursor, Kama,
-    Math, Numerator, PowerSums, Reduction, Rolling, Sample, Window, WindowKind, WindowSpec, Words, extrema,
+use super::{COUNTS, SUMMARY, SUMS, Class, Csum, DispersionMoments, ExactMath, FiniteComposition, IndicatorCursor, Kama,
+    Math, Numerator, PairMoments, PowerSums, Reduction, Rolling, Sample, Window, WindowKind, WindowSpec, Words, extrema,
     read_integer, read_position, read_u32, write_integer};
 
 impl Math {
@@ -22,14 +22,16 @@ impl Math {
                 target.copy_from_slice(&[f64::NAN, 0.0, 0.0]);
             }
         }
-        for (sum, words) in self.exact.into_iter().zip(words[summary..summary + spec.exact_width].chunks_exact_mut(Numerator::WORDS)) {
-            sum.write(words);
+        if let ExactMath::Numerators(exact) = self.exact {
+            for (sum, words) in exact.into_iter().zip(words[summary..summary + spec.exact_width].chunks_exact_mut(Numerator::WORDS)) {
+                sum.write(words);
+            }
         }
         if matches!(spec.kind, WindowKind::Kama) {
-            self.kama.write(&mut words[SUMMARY..SUMMARY + Kama::WORDS]);
+            self.kama().write(&mut words[SUMMARY..SUMMARY + Kama::WORDS]);
         }
         if spec.kind.has_dispersion_moments() {
-            self.dispersion.write(&mut words[SUMMARY..SUMMARY + DispersionMoments::WORDS]);
+            self.dispersion().write(&mut words[SUMMARY..SUMMARY + DispersionMoments::WORDS]);
         }
     }
 
@@ -51,20 +53,37 @@ impl Math {
             };
             sums[index] = Csum::from_parts(hi, lo, exact);
         }
-        let mut exact = [Numerator::default(); 4];
-        for (i, sum) in exact.iter_mut().take(spec.exact_width / Numerator::WORDS).enumerate() {
-            *sum = Numerator::read(words.sub(spec.summary_words() + i * Numerator::WORDS, Numerator::WORDS))?;
+        let mut exact = ExactMath::for_window(spec, false);
+        match &mut exact {
+            ExactMath::Numerators(numerators) => {
+                for (i, sum) in numerators.iter_mut().take(spec.exact_width / Numerator::WORDS).enumerate() {
+                    *sum = Numerator::read(words.sub(spec.summary_words() + i * Numerator::WORDS, Numerator::WORDS))?;
+                }
+            }
+            ExactMath::Kama(kama) => *kama = Kama::read(words.sub(SUMMARY, Kama::WORDS))?,
+            ExactMath::Dispersion(dispersion) => {
+                *dispersion = DispersionMoments::read(words.sub(SUMMARY, DispersionMoments::WORDS))?;
+            }
+            _ => {}
         }
-        let kama = if matches!(spec.kind, WindowKind::Kama) {
-            Kama::read(words.sub(SUMMARY, Kama::WORDS))?
-        } else { Kama::default() };
-        let dispersion = if spec.kind.has_dispersion_moments() {
-            DispersionMoments::read(words.sub(SUMMARY, DispersionMoments::WORDS))?
-        } else {
-            DispersionMoments::default()
-        };
         (len <= seen && gaps.checked_add(nans)? <= len && positive <= len && negative <= len && flat <= len)
-            .then_some(Self { len, seen, gaps, nans, positive, negative, flat, sums, exact, kama, dispersion })
+            .then_some(Self { len, seen, gaps, nans, positive, negative, flat, sums, exact })
+    }
+
+    pub(super) fn from_ring(spec: WindowSpec, width: usize, words: &[f64]) -> Option<Self> {
+        let summary = words.get(..width)?;
+        if summary.len() < spec.auxiliary_offset() { return None; }
+        let at = |i| summary[i];
+        let mut math = Self::read(spec, Words { at: &at, start: 0, len: width })?;
+        let at = |i| words[width + i];
+        let suffix = Words { at: &at, start: 0, len: words.len() - width };
+        if suffix.len != ExactMath::borrowed_words(spec.kind) { return None; }
+        if spec.kind.has_univariate_reduction() {
+            math.exact = ExactMath::Dispersion(DispersionMoments::read(suffix)?);
+        } else if spec.kind.has_pair_reduction() {
+            math.exact = ExactMath::Pair(PairMoments::read(suffix)?);
+        }
+        Some(math)
     }
 
     pub(super) fn from_slice(spec: WindowSpec, words: &[f64]) -> Option<Self> {
@@ -112,6 +131,8 @@ impl WindowSpec {
         let mut classes = [0; 4];
         let mut exact = [Numerator::default(); 4];
         let mut dispersion = DispersionMoments::default();
+        let mut narrow_dispersion = [Numerator::default(); 3];
+        let dispersion_indices = [0, 1, 5];
         let mut latest = None;
         let mut flat = 0;
         let mut prev = None;
@@ -139,7 +160,16 @@ impl WindowSpec {
                 Class::Mixed => { classes[2] += 1; classes[3] += 1; }
                 Class::Finite => {
                     if self.kind.has_dispersion_moments() {
-                        dispersion.update(sample.values[0].expect("finite dispersion price"), true);
+                        let value = sample.values[0].expect("finite dispersion price");
+                        dispersion.update(value, true);
+                        for ((total, index), term) in narrow_dispersion.iter_mut()
+                            .zip(dispersion_indices).zip(volas_numeric::exact::square_terms(value))
+                        {
+                            if math.sums[index].is_exact() {
+                                if !term.is_finite() { return false; }
+                                total.add_product(term, 1);
+                            }
+                        }
                     }
                 }
             }
@@ -147,9 +177,22 @@ impl WindowSpec {
             flat = if prev.is_some_and(|previous| self.same(previous, sample)) { flat + 1 } else { 1 };
             prev = Some(sample);
         }
+        if self.kind.has_dispersion_moments() {
+            for (expected, index) in narrow_dispersion.into_iter().zip(dispersion_indices) {
+                let sum = math.sums[index];
+                if sum.is_exact() {
+                    let (high, low) = sum.words();
+                    if !high.is_finite() || !low.is_finite() { return false; }
+                    let mut claimed = Numerator::default();
+                    claimed.add_product(high, 1);
+                    claimed.add_product(low, 1);
+                    if claimed != expected { return false; }
+                }
+            }
+        }
         if classes != [math.gaps, math.nans, math.positive, math.negative]
-            || exact != math.exact
-            || dispersion != math.dispersion
+            || matches!(math.exact, ExactMath::Numerators(numerators) if exact != numerators)
+            || matches!(math.exact, ExactMath::Dispersion(moments) if dispersion != moments)
             || math.flat > flat || (math.len > 0 && math.flat == 0)
             || latest.is_some_and(|latest| Some(latest) != cursor.last_observation)
             || cursor.last_observation.zip(last).is_some_and(|(observed, last)| observed > last)
@@ -201,9 +244,9 @@ impl WindowSpec {
         if matches!(self.kind, WindowKind::Kama) {
             let samples = (0..math.len).map(|i| self.read_sample(words, width, i));
             let valid = if self.signal_terms() {
-                math.kama.inspect_signal(self.period, samples.map(Self::signal))
+                math.kama().inspect_signal(self.period, samples.map(Self::signal))
             } else {
-                math.kama.inspect(self.period, samples.map(|sample| sample.values[0]))
+                math.kama().inspect(self.period, samples.map(|sample| sample.values[0]))
             };
             if !valid { return false; }
         }
@@ -295,6 +338,16 @@ impl Window {
         words.sub(summary, window.width).copy(&mut window.composition);
         for i in 0..window.math.len {
             window.rows.push(spec.try_read_sample(words, summary + window.width, i).ok_or_else(super::invalid_state)?);
+        }
+        if spec.kind.has_univariate_reduction() || spec.kind.has_pair_reduction() {
+            let mut exact = ExactMath::for_window(spec, true);
+            for i in 0..window.math.len {
+                let sample = window.rows.sample(i);
+                if matches!(sample.class(spec.slots), Class::Finite) {
+                    exact.account(sample, true);
+                }
+            }
+            window.math.exact = exact;
         }
         if spec.close_words() != 0 {
             window.prior_close = words.array(words.len - Rolling::CLOSE_WORDS);

@@ -2,7 +2,9 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PySlice, PyString};
-use volas_core::{Index, IndexKind, Label, SliceBound};
+use volas_core::{Index, IndexKind, Label, MemoryBudget, SliceBound};
+
+use super::{as_bool_mask, selection_positions, slice_step, stepped, Labels, RowAxis, RowSel};
 
 use crate::errors::pyerr;
 
@@ -155,4 +157,115 @@ pub(super) fn label_bounds<'py>(
         return Ok((0, 0));
     }
     index.label_slice(lower.label(), upper.label()).map_err(pyerr).map_err(Into::into)
+}
+
+/// Resolve a one-dimensional sequence of row labels (list, tuple, 1-D ndarray,
+/// `Series`, pandas `Index`, `range`, ...) to row positions. Returns `None` for
+/// text, bytes, non-sequences, and arrays whose rank is not 1 (0-D scalars and
+/// 2-D+ arrays).
+fn label_sequence_positions<'py>(
+    sel: &Bound<'py, PyAny>,
+    labels: &Labels<'_>,
+    budget: &MemoryBudget,
+) -> Result<Option<Vec<usize>>, crate::array_like::DeferredError<'py>> {
+    if !crate::sequence::is_sequence(sel)? {
+        return Ok(None);
+    }
+    let mut pending: Option<crate::array_like::DeferredError<'py>> = None;
+    let positions = crate::sequence::sequence_with_in(sel, "row labels", budget, |item| match labels.locate(&item) {
+        Ok(pos) => Ok(std::ops::ControlFlow::Continue(Some(pos))),
+        Err(err) => {
+            pending = Some(err);
+            Ok(std::ops::ControlFlow::Break(()))
+        }
+    })?;
+    if let Some(err) = pending {
+        return Err(err);
+    }
+    Ok(positions)
+}
+
+/// Resolve a `loc` row selector over `labels`: a single label reduces the axis
+/// (`RowAxis::One`); a label slice, a year / month string (its period), any 1-D
+/// label sequence or a boolean mask keeps it (`RowAxis::Rows`).
+pub(super) fn loc_row_axis_labels<'py>(
+    sel: &Bound<'py, PyAny>,
+    labels: &Labels<'_>,
+    height: usize,
+    writing: bool,
+    budget: &mut MemoryBudget,
+) -> Result<RowAxis, crate::array_like::DeferredError<'py>> {
+    if let Ok(slice) = sel.cast::<PySlice>() {
+        return Ok(RowAxis::Rows(budget.transient(|scope| label_rows(&*labels.index_in(scope)?, slice))?));
+    }
+    if let Some(positions) = as_bool_mask(sel, height, "row", writing, budget, |scope| labels.index_in(scope))? {
+        return Ok(RowAxis::Rows(RowSel::Positions(positions)));
+    }
+    if let Some(positions) = label_sequence_positions(sel, labels, budget)? {
+        return Ok(RowAxis::Rows(RowSel::Positions(positions)));
+    }
+    if let Some(period) = period_rows(sel, labels)? {
+        return Ok(RowAxis::Rows(period));
+    }
+    Ok(RowAxis::One(labels.locate(sel)?))
+}
+
+/// Resolve a `loc` row selector (bool-mask / label-slice / label / 1-D label
+/// sequence) to row positions.
+pub(crate) fn loc_positions<'py>(
+    sel: &Bound<'py, PyAny>,
+    labels: &Labels<'_>,
+    height: usize,
+) -> Result<Vec<usize>, crate::array_like::DeferredError<'py>> {
+    Ok(selection_positions(loc_row_axis_labels(sel, labels, height, true, &mut MemoryBudget::host_default())?)?)
+}
+
+/// Resolve a `loc` row axis over `index`: a single label reduces the axis
+/// (`RowAxis::One`); a label slice, a year / month string (its period), any 1-D
+/// label sequence or a boolean mask keeps it (`RowAxis::Rows`).
+pub(crate) fn loc_row_axis<'py>(
+    sel: &Bound<'py, PyAny>,
+    index: &Index,
+    height: usize,
+) -> Result<RowAxis, crate::array_like::DeferredError<'py>> {
+    loc_row_axis_labels(sel, &Labels::whole(index), height, false, &mut MemoryBudget::host_default())
+}
+
+/// The rows a year or a month string selects among `labels` on a datetime index — its
+/// whole period (pandas partial-string indexing), as positions among them; `None` for
+/// any other key. A period no row falls in is a `KeyError`. The one reading of a period
+/// key, for every `.loc` read and write.
+pub(crate) fn period_rows(key: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyResult<Option<RowSel>> {
+    let Ok(text) = key.extract::<String>() else {
+        return Ok(None);
+    };
+    let Some(selected) = labels
+        .index
+        .period_rows(&text, volas_core::PeriodGranularity::YearMonth, labels.rows.clone())
+        .map_err(pyerr)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(match selected {
+        volas_core::PeriodRows::Range(range) => RowSel::range(range.start, range.end),
+        volas_core::PeriodRows::Positions(positions) => RowSel::Positions(positions),
+    }))
+}
+
+/// The rows a label slice (`df.loc[lo:hi:step]`, both bounds inclusive) selects — the
+/// one owner of label-slice semantics, for every `.loc` form and `df['a':'b']`. A
+/// negative step reads the slice from its far end: `start` is then the upper bound.
+pub(crate) fn label_rows<'py>(
+    index: &Index,
+    slice: &Bound<'py, PySlice>,
+) -> Result<RowSel, crate::array_like::DeferredError<'py>> {
+    let step = slice_step(slice)?;
+    let (a, b) = match index.kind() {
+        IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
+            integer_label_slice(slice, index, step < 0)?
+        }
+        IndexKind::Str(_) => label_bounds(index, slice, None, step < 0)?,
+        IndexKind::Datetime(_, tz) => label_bounds(index, slice, Some(tz), step < 0)?,
+    };
+    Ok(RowSel::Stride(stepped(a, b, step)))
 }

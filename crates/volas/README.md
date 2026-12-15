@@ -436,6 +436,13 @@ missing markers, and `na_values` adds exact tokens. When writing a custom
 `na_rep`, include it among the reader's active missing tokens to recover NA.
 Floating NaN tokens are valid by default.
 
+`read_csv` assigns a zero-based positional index. The writer defaults to
+`index: true`, which emits the index as the leading CSV column. The reader
+infers that column as data. To recover the original labels, reconstruct an
+`Index` from the fields and supply it to `DataFrame::new`, parsing datetime
+labels and restoring their zone as needed. Set `index: false` when the file
+only needs data columns.
+
 Stream a `DataFrame` to any `std::io::Write` with `volas::write_csv` or directly
 to a file with `volas::write_csv_path`, configured via `volas::WriteCsvOptions`
 and `volas::FloatFormat`:
@@ -484,17 +491,21 @@ retains the open period's fine bars inside a `volas::time::FormingBar`. Its stre
 materialization siblings — `frame(&self, &mut budget)`, `last(&self, &mut budget)`,
 `into_parts(self, &mut budget)`, and `into_frame(self, &mut budget)` — also take the
 caller's `&mut MemoryBudget`: `frame` returns an independent snapshot while the
-cumulator remains usable, and `into_frame` consumes the cumulator and transfers its
-output buffers. `FormingBar` exposes `fold_bar`, `rollover`, `refold`, and
-`try_clone` for live forming-bar updates.
+cumulator remains usable, `into_frame` consumes the cumulator and returns a
+detached frame, and `into_parts` additionally returns the open `FormingBar`
+with its own retained reservation on the supplied budget. `FormingBar` exposes
+`fold_bar`, `rollover`, `refold`, and `try_clone` for live forming-bar updates.
 
 One-shot entries (`Cumulator::from_frame(&fine, tf, spec)`, `cumulate`, and
 `aggregate_period`) use the host physical memory limit. `Cumulator::from_frame`
 constructs and ingests an initial batch with output capacity for consuming
-materialization and the first live append; it validates like `new` followed by
-`append`, including deferred open-period errors.
+materialization and the first live append. A valid empty datetime batch seeds
+the schema without opening a period. `append` requires a nonempty batch. Errors
+in the still-open aggregate can be deferred until it is requested or closed.
 
-`time::Agg::reduce` yields `NA` (`0` for `Agg::Count`) for an empty selection and rejects out-of-range positions.
+`time::Agg::reduce` rejects out-of-range positions. An empty selection yields
+`NA` by default. `Agg::Count` returns `0`, and `Agg::Sum` returns `0` when
+`min_count=0`.
 `time::aggregate_period` requires non-empty, strictly increasing, NaT-free datetime
 bars within one period; ordinary `Index` and `DataFrame` construction always
 enforce unique labels.

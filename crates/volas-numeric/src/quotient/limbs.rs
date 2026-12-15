@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::ops::{Deref, DerefMut};
 
-use crate::wide::{Wide, WideSum};
+use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::{SpillBudget, SpillExhausted};
 
 /// Allocation and its charge travel together until ownership moves to the
@@ -36,6 +36,19 @@ impl<'a, T> Buffer<'a, T> {
     pub(super) fn into_vec_charged(mut self) -> (Vec<T>, u128) {
         let bytes = storage::<T>(self.values.capacity());
         (std::mem::take(&mut self.values), bytes)
+    }
+
+    pub(super) fn belongs_to(&self, budget: &SpillBudget) -> bool {
+        std::ptr::eq(self.budget, budget)
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.values.capacity()
+    }
+
+    pub(super) fn append(&mut self, old: &mut Self) {
+        assert!(old.len() <= self.values.capacity() - self.values.len());
+        self.values.append(&mut old.values);
     }
 
     pub(crate) fn push(&mut self, value: T) {
@@ -362,7 +375,7 @@ impl<'a> Dyadic<'a> {
         })
     }
 
-    pub(super) fn sum(budget: &'a SpillBudget, value: &WideSum) -> Result<Self, SpillExhausted> {
+    pub(super) fn sum(budget: &'a SpillBudget, value: &WideExpansion<'_>) -> Result<Self, SpillExhausted> {
         let mut sum = Self::zero(budget)?;
         for &word in value.words_slice() {
             sum = sum.add(&Self::wide(budget, word)?, budget)?;

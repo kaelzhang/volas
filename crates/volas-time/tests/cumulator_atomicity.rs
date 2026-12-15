@@ -129,3 +129,113 @@ fn open_period_index_reservation_failure_does_not_mutate_aggregate_or_double_cou
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 8193);
     assert_eq!(cum.last(&mut budget).unwrap().unwrap().column("volume").unwrap().get_f64(0), 8202.0);
 }
+
+#[test]
+fn unknown_rename_sources_leave_the_established_aggregator_unchanged() {
+    use std::collections::HashMap;
+    use volas_time::FormingBar;
+
+    let input = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64(vec![2.0, 1.0])],
+        Some(Index::new(None, IndexKind::Datetime(vec![0, 1].into(), Tz::Utc)).unwrap()),
+    ).unwrap();
+    let mut spec = AggSpec::ohlcv();
+    spec.set("close", Agg::First);
+    let mut budget = MemoryBudget::host_default();
+    let original = FormingBar::from_bars(input.clone(), TimeFrame::Sec1, spec, &mut budget).unwrap();
+    for destination in ["x", "close"] {
+        let mapping = HashMap::from([("ghost".to_owned(), destination.to_owned())]);
+        let mut renamed = original.renamed(&mapping, &mut budget).unwrap();
+        assert_eq!(renamed.bars().unwrap().names(), &["close"]);
+        assert_eq!(renamed.spec().override_names().collect::<Vec<_>>(), ["close"]);
+        assert_eq!(renamed.refold(&mut budget).unwrap().columns()[0].as_f64().unwrap(), [2.0]);
+    }
+    let mut renamed = original.renamed(
+        &HashMap::from([("close".to_owned(), "price".to_owned())]), &mut budget,
+    ).unwrap();
+    assert_eq!(renamed.bars().unwrap().names(), &["price"]);
+    assert_eq!(renamed.refold(&mut budget).unwrap().columns()[0].as_f64().unwrap(), [2.0]);
+}
+
+#[test]
+fn snapshot_restores_explicit_overrides_equal_to_the_baseline() {
+    use volas_time::{cumulate, FormingBar};
+
+    let input = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64(vec![2.0, 1.0])],
+        Some(Index::new(None, IndexKind::Datetime(vec![0, 1].into(), Tz::Utc)).unwrap()),
+    ).unwrap();
+    let empty = input.slice_rows(0, 0, volas_core::SliceMode::ReadOnly).unwrap();
+    let tf = TimeFrame::Sec1;
+    let mut explicit = AggSpec::ohlcv();
+    explicit.set("volume", Agg::Sum);
+    let snapshot = explicit.assignments();
+    assert_eq!(snapshot.by_name, [("volume".to_owned(), Agg::Sum)]);
+    let restored = AggSpec::from_assignments(snapshot).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    for spec in [explicit, restored] {
+        let absent_volume = |error: VolasError| {
+            assert_eq!(error, VolasError::Value(
+                "aggregation spec: column \"volume\" is not in the input frame".into(),
+            ));
+        };
+        absent_volume(cumulate(&input, tf, &spec).unwrap_err());
+        absent_volume(FormingBar::from_bars(input.clone(), tf, spec.clone(), &mut budget).err().unwrap());
+        absent_volume(FormingBar::admit_restored_header(
+            false, Some(&Tz::Utc), None, &empty, tf, &spec, false,
+        ).unwrap_err());
+    }
+    let defaults = AggSpec::ohlcv().assignments();
+    assert!(defaults.by_name.is_empty());
+    let implicit = AggSpec::from_assignments(defaults).unwrap();
+    assert_eq!(cumulate(&input, tf, &implicit).unwrap().columns()[0].as_f64().unwrap(), [1.0]);
+    assert_eq!(FormingBar::admit_restored_header(
+        false, Some(&Tz::Utc), None, &empty, tf, &implicit, false,
+    ).unwrap(), None);
+}
+
+#[test]
+fn count_uses_validity_for_empty_selections_and_omitted_rows() {
+    use volas_core::{NanPolicy, ReductionOptions, Validity};
+    use volas_time::aggregate_period;
+
+    let samples = Column::f64_with(
+        vec![0.0, f64::NAN, f64::INFINITY],
+        Validity::from_valid_iter(3, [false, true, true]).unwrap(),
+    ).unwrap();
+    let options = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
+    let result = Agg::Count.reduce(&samples, &[], options).unwrap();
+    assert!(result.is_valid(0));
+    assert_eq!(result.as_i64().unwrap(), [0]);
+    let input = |labels: &[i64], samples: Option<Column>| {
+        let mut names = vec!["close".into()];
+        let mut columns = vec![Column::f64(vec![1.0; labels.len()])];
+        if let Some(samples) = samples {
+            names.push("samples".into());
+            columns.push(samples);
+        }
+        DataFrame::new(
+            names, columns,
+            Some(Index::new(None, IndexKind::Datetime(labels.to_vec().into(), Tz::Utc)).unwrap()),
+        ).unwrap()
+    };
+    let spec = AggSpec::new(Agg::Last, [("samples".into(), Agg::Count)]).with_reduction_options(options);
+    let fine = input(&[0, 1, 2], Some(samples));
+    let coarse = aggregate_period(&fine, &spec, TimeFrame::Sec1, &Tz::Utc).unwrap();
+    assert_eq!(coarse.column("samples").unwrap().as_i64().unwrap(), [2]);
+
+    let mut budget = MemoryBudget::host_default();
+    let mut cum = Cumulator::new(TimeFrame::Sec1, spec);
+    for row in 0..fine.height() {
+        cum.append(
+            &fine.slice_rows(row, row + 1, volas_core::SliceMode::ReadOnly).unwrap(), &mut budget,
+        ).unwrap();
+        let result = cum.last(&mut budget).unwrap().unwrap();
+        assert_eq!(result.column("samples").unwrap().as_i64().unwrap(), [[0, 1, 2][row]]);
+    }
+    cum.append(&input(&[3], None), &mut budget).unwrap();
+    assert!(!cum.forming_bar().unwrap().bars().unwrap().column("samples").unwrap().is_valid(3));
+    assert_eq!(cum.last(&mut budget).unwrap().unwrap().column("samples").unwrap().as_i64().unwrap(), [2]);
+}

@@ -287,32 +287,39 @@ fn a_core_span_outside_the_input_is_refused_before_a_bar_is_read() {
 #[test]
 fn ht_core_rescale_units_rejects_out_of_range_and_overflowing_shifts() {
     let zeros = [0.0; 33];
-    let base = mama_final_state(&zeros, 0.5, 0.05).unwrap();
+    let mut base = [0.0; MAMA_STATE_LEN];
+    mama_seed_scaled(&zeros, 0.5, 0.05, &mut base);
     assert!(mama_state_admits(&base));
 
     // Direct owner check on `HtCoreState::rescale_units`: out-of-range and overflowing
     // shifts return None without mutating serialized core words.
     let raw_core: &[f64; CORE_STATE_LEN] = base[..CORE_STATE_LEN].try_into().unwrap();
     let mut core = HtCoreState::deserialize_in::<true>(raw_core).unwrap();
-    let snapshot = core.serialize_with_tail(&[]);
+    let snapshot_words = |core: &HtCoreState| {
+        let mut words = [0.0; CORE_STATE_LEN];
+        core.write_state(&mut words);
+        words
+    };
+    let snapshot = snapshot_words(&core);
     assert!(core.rescale_units(1101).is_none());
-    assert_eq!(core.serialize_with_tail(&[]), snapshot);
+    assert_eq!(snapshot_words(&core), snapshot);
     assert!(core.rescale_units(-1101).is_none());
-    assert_eq!(core.serialize_with_tail(&[]), snapshot);
+    assert_eq!(snapshot_words(&core), snapshot);
     assert!(core.rescale_units(1).is_some());
-    let after_one = core.serialize_with_tail(&[]);
+    let after_one = snapshot_words(&core);
     let spread_start = CORE_STATE_LEN - 2 * ScalePower::WORDS;
     let spread = ScalePower::decode(&after_one[spread_start..spread_start + ScalePower::WORDS]).unwrap();
     assert_eq!(spread.exponent(), -1, "the discriminator retains the shifted spread");
     assert!(core.rescale_units(i32::MAX).is_none());
-    assert_eq!(core.serialize_with_tail(&[]), after_one);
+    assert_eq!(snapshot_words(&core), after_one);
 }
 
 #[test]
 fn scaled_mama_refuses_a_second_price_scale_before_advancing() {
     let prices = [2.0; MAMA_LOOKBACK + 2];
     let from = prices.len() - 1;
-    let mut state = mama_final_state(&prices[..from], 0.5, 0.05).unwrap();
+    let mut state = [0.0; MAMA_STATE_LEN];
+    mama_seed_scaled(prices[..from].try_into().unwrap(), 0.5, 0.05, &mut state);
     state[MAMA_STATE_LEN - ScalePower::WORDS..].copy_from_slice(&ScalePower::RAISED.encode());
     assert!(mama_state_admits(&state));
 

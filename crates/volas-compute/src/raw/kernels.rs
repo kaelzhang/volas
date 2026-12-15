@@ -13,7 +13,8 @@
 
 use crate::raw::smoothing;
 use std::num::NonZeroUsize;
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::wide::{Wide, WideExpansion};
+use volas_numeric::{SpillBudget, SpillExhausted};
 
 pub(crate) mod clock;
 mod extrema;
@@ -284,16 +285,16 @@ pub(crate) fn ema_seeded_in(
 /// the next one. The seed precision and the smoother's step are supplied by
 /// the caller. A missing input delays an unseeded stage.
 #[inline]
-fn cascade_warmup<const S: usize, V: Copy, A: Default>(
+fn cascade_warmup<const S: usize, V: Copy, A: Default, E>(
     values: impl IntoIterator<Item = V>,
     periods: [usize; S],
     zero: V,
     missing: impl Fn(V) -> bool,
-    seed: impl Fn(&mut A, V, usize, bool) -> V,
-    step: impl Fn(usize, V, V) -> V,
-) -> Option<(usize, [V; S])> {
+    seed: impl Fn(&mut A, V, usize, bool) -> Result<V, E>,
+    step: impl Fn(usize, V, V) -> Result<V, E>,
+) -> Result<Option<(usize, [V; S])>, E> {
     if S == 0 || periods.contains(&0) {
-        return None;
+        return Ok(None);
     }
     let mut stages = [zero; S];
     let mut sums: [A; S] = std::array::from_fn(|_| A::default());
@@ -302,13 +303,13 @@ fn cascade_warmup<const S: usize, V: Copy, A: Default>(
         for i in 0..S {
             let period = periods[i];
             if count[i] == period {
-                stages[i] = step(i, stages[i], x);
+                stages[i] = step(i, stages[i], x)?;
             } else {
                 if missing(x) {
                     break;
                 }
                 count[i] += 1;
-                stages[i] = seed(&mut sums[i], x, period, count[i] == period);
+                stages[i] = seed(&mut sums[i], x, period, count[i] == period)?;
                 if count[i] != period {
                     break;
                 }
@@ -316,10 +317,10 @@ fn cascade_warmup<const S: usize, V: Copy, A: Default>(
             x = stages[i];
         }
         if count[S - 1] == periods[S - 1] {
-            return Some((row, stages));
+            return Ok(Some((row, stages)));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Warm up equal-period stages with the ordinary row-order floating-point
@@ -352,15 +353,15 @@ pub(crate) fn cascade_warmup_f64<const S: usize>(
                 *wide = Some(Wide::of(*sum) + Wide::of(x));
             }
             *sum = next;
-            if ready {
+            Ok::<_, std::convert::Infallible>(if ready {
                 let divisor = period as f64;
                 wide.map_or(*sum / divisor, |sum| (sum / Wide::of(divisor)).value())
             } else {
                 0.0
-            }
+            })
         },
-        |_, previous, x| step(previous, x),
-    )?;
+        |_, previous, x| Ok(step(previous, x)),
+    ).expect("ordinary cascade callbacks are infallible")?;
     Some((start + row, stages))
 }
 
@@ -371,35 +372,36 @@ pub(crate) fn cascade_warmup_wide<const S: usize>(
     values: impl IntoIterator<Item = Wide>,
     periods: [usize; S],
     weighted: bool,
-) -> Option<(usize, [Wide; S])> {
+    budget: &SpillBudget,
+) -> Result<Option<(usize, [Wide; S])>, SpillExhausted> {
     let factors = periods.map(smoothing::ema_k);
     cascade_warmup(
         values,
         periods,
         Wide::of(0.0),
         Wide::is_nan,
-        |(sum, exact): &mut (Wide, WideSum), x, period, ready| {
+        |(sum, exact): &mut (Wide, Option<WideExpansion<'_>>), x, period, ready| {
             *sum = *sum + x;
             if x.is_finite() {
-                exact.add(x);
+                exact.get_or_insert_with(|| WideExpansion::with_budget(Some(budget))).try_add_bounded(x)?;
             }
             if ready && sum.is_zero() {
-                exact.mean(period)
+                exact.as_ref().map_or(Ok(Wide::of(0.0)), |total| total.try_mean(period))
             } else if ready {
-                *sum / period as f64
+                Ok(*sum / period as f64)
             } else {
-                Wide::of(0.0)
+                Ok(Wide::of(0.0))
             }
         },
         |i, previous, x| {
             let k = factors[i];
-            if k == 1.0 {
+            Ok(if k == 1.0 {
                 x + Wide::of(0.0)
             } else if weighted {
                 x * k + previous * (1.0 - k)
             } else {
                 (x - previous) * k + previous
-            }
+            })
         },
     )
 }

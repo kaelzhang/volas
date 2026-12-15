@@ -190,7 +190,7 @@ fn lead_trimmed_continuation_and_led_return_memory_errors_atomically() {
     assert_eq!(sub.frame().column("ma_long").unwrap().get_f64(0), 2.0);
 
     // continuation (Lead::rows_of) on zero-copy shared lead refuses instead of panicking.
-    assert!(matches!(sub.continuation(), Err(VolasError::Memory(_))));
+    assert!(matches!(sub.continuation(&mut MemoryBudget::host_default()), Err(VolasError::Memory(_))));
 
     // LiveFrame::led refuses cumulative lead + frame join before allocating.
     assert!(matches!(

@@ -4,8 +4,7 @@ use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::{SpillBudget, SpillExhausted};
 use super::charge_statistic;
 
-/// Power sums with optional request-owned spill storage.
-#[derive(Default)]
+/// Power sums with request-owned spill storage.
 pub struct SlidingPowerState<'a> {
     n: usize,
     inf_count: usize,
@@ -16,8 +15,8 @@ pub struct SlidingPowerState<'a> {
 }
 
 impl<'a> SlidingPowerState<'a> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
-        let empty = || WideExpansion::with_budget(budget);
+    pub fn with_budget(budget: &'a SpillBudget) -> Self {
+        let empty = || WideExpansion::with_budget(Some(budget));
         Self { n: 0, inf_count: 0, p1: empty(), p2: empty(), p3: empty(), p4: empty() }
     }
 

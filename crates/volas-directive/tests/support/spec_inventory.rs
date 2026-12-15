@@ -1,31 +1,14 @@
-//! Discover candidate line spellings from the production spec and its aliases.
+//! Enumerate command outputs declared by the spec.
 
-use std::collections::BTreeSet;
-
-const SPEC: &str = concat!(
-    include_str!("../../src/spec/table.rs"),
-    include_str!("../../src/spec/validation.rs"),
-);
-
-pub fn discover<T>(
-    spec_source: &str,
+pub fn discover<'a, T>(
+    outputs: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
     commands: &[&str],
     mut accept: impl FnMut(&str, Option<&str>) -> Option<T>,
 ) -> Vec<T> {
-    let tokens: BTreeSet<_> = spec_source.split('"').skip(1).step_by(2)
-        .filter(|token| !token.is_empty()
-            && token.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
-        .collect();
-    let mut lines = Vec::new();
-    for &name in commands {
-        let candle_patterns = if name == "style" { volas_compute::metadata::CANDLE_PATTERNS } else { &[] };
-        for sub in std::iter::once(None).chain(tokens.iter().copied().chain(candle_patterns.iter().copied()).map(Some)) {
-            lines.extend(accept(name, sub));
-        }
-    }
-    lines
+    outputs.into_iter().filter(|(name, _)| commands.contains(name))
+        .filter_map(|(name, sub)| accept(name, sub)).collect()
 }
 
 pub fn accepted<T>(commands: &[&str], accept: impl FnMut(&str, Option<&str>) -> Option<T>) -> Vec<T> {
-    discover(SPEC, commands, accept)
+    discover(volas_directive::spec::canonical_outputs(), commands, accept)
 }

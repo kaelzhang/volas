@@ -86,7 +86,7 @@ impl ComputedMeta {
 #[cfg(test)]
 mod tests {
     use volas_compute::StateWords;
-    use volas_core::{Column, DataFrame, MaterializationPlan, MemoryBudget, Scalar, VolasError};
+    use volas_core::{Column, DataFrame, MemoryBudget, Scalar, VolasError};
     use volas_compute::IndicatorOptions;
 
     use super::STATE_PROOF_BYTES;
@@ -194,7 +194,7 @@ mod tests {
         probe.append_rows(&extra, &mut MemoryBudget::host_default()).unwrap();
         let mut observed_resident = 0u128;
         probe
-            .advance_computed_in("ema", &host.workspace("shared step proof"), |frame, session| {
+            .advance_computed_in("ema", &mut host, |frame, session| {
                 session.step_words_in(frame, |_, words, _, next, _, resident| {
                     observed_resident = resident;
                     next.copy_from_slice(words);
@@ -205,19 +205,16 @@ mod tests {
             .unwrap();
         assert!(observed_resident > 0);
 
-        let mut live = base.try_clone(&mut MemoryBudget::host_default()).unwrap();
-        let _fork = live.try_clone(&mut MemoryBudget::host_default()).unwrap();
-        live.append_rows(&extra, &mut MemoryBudget::host_default()).unwrap();
-        let mut budget = MemoryBudget::with_cap(Some(observed_resident as u64));
-        let mut plan = MaterializationPlan::new("shared step proof", 1);
-        let slot = plan.push_workspace(0, observed_resident);
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
-        scope.commit();
+        let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+        let mut live = base.try_clone(&mut budget).unwrap();
+        let _fork = live.try_clone(&mut budget).unwrap();
+        live.append_rows(&extra, &mut budget).unwrap();
+        let ballast = budget.remaining().checked_sub(observed_resident).unwrap();
+        let _ballast = volas_core::materialization::MemoryReservation::try_reserve(
+            &mut budget, 1, ballast, "shared step proof headroom",
+        ).unwrap();
         let err = live
-            .advance_computed_in("ema", &workspace, |frame, session| {
+            .advance_computed_in("ema", &mut budget, |frame, session| {
                 session.step_words(frame, |_, words, _, next| {
                     next.copy_from_slice(words);
                     Ok(Some(Scalar::F64(13.5)))

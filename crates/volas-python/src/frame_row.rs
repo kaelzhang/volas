@@ -3,7 +3,7 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
-use volas_core::DataFrame;
+use volas_core::{DataFrame, MemoryBudget};
 
 use crate::convert::{borrowed, label_to_py, np_scalar_to_py, scalar_to_py};
 use crate::export_plan::{Buffer, Catalog, ExportPlan, RowExport};
@@ -112,15 +112,7 @@ impl PyRow {
     /// dict, each column name and each value boxed, admitted together before
     /// the dict exists.
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let width = self.inner.width();
-        let mut build = self.dict_plan(py)?.admit("row dict cells")?;
-        let d = build.dict(py, width)?;
-        let (names, cols) = (self.inner.names(), self.inner.columns());
-        build.boxes(&[Buffer::Objects(width), Buffer::Objects(width)], width, |j| {
-            d.set_item(crate::pyheap::text_object(py, &names[j])?, scalar_to_py(py, &cols[j], 0)?)
-        })?;
-        build.finish()?;
-        Ok(d)
+        self.export_dict(py, &MemoryBudget::host_default())
     }
 
     /// The bytes the export named `kind` (one of [`_export_catalog`]:
@@ -172,6 +164,18 @@ impl PyRow {
 }
 
 impl PyRow {
+    fn export_dict<'py>(&self, py: Python<'py>, budget: &MemoryBudget) -> PyResult<Bound<'py, PyDict>> {
+        let width = self.inner.width();
+        let mut build = self.dict_plan(py)?.admit_in("row dict cells", budget)?;
+        let d = build.dict(py, width)?;
+        let (names, cols) = (self.inner.names(), self.inner.columns());
+        build.boxes(&[Buffer::Objects(width), Buffer::Objects(width)], width, |j| {
+            d.set_item(crate::pyheap::text_object(py, &names[j])?, scalar_to_py(py, &cols[j], 0)?)
+        })?;
+        build.finish()?;
+        Ok(d)
+    }
+
     fn export_numpy<'py>(
         &self, py: Python<'py>, dtype: Option<&Bound<'py, PyAny>>, fill: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -186,7 +190,7 @@ impl PyRow {
                 fill,
                 true,
             )?,
-            None => crate::numpy_export::matrix_to_numpy(py, cols, 1, fill)?,
+            None => crate::numpy_export::matrix_to_numpy(py, cols, 1, fill, &volas_core::MemoryBudget::host_default())?,
         };
         matrix.get_item(0)
     }
@@ -209,6 +213,37 @@ static COLLECTIONS_ABC: pyo3::sync::PyOnceLock<Py<pyo3::types::PyModule>> = pyo3
 fn collections_abc<'py>(py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyModule>> {
     let module = COLLECTIONS_ABC.get_or_try_init(py, || Ok::<_, PyErr>(py.import("collections.abc")?.unbind()))?;
     Ok(module.bind(py).clone())
+}
+
+#[cfg(test)]
+#[test]
+fn a_wide_row_with_short_names_fits_as_numbers_but_exceeds_the_dict_budget() {
+    use numpy::PyArrayMethods;
+    use pyo3::exceptions::PyMemoryError;
+    use volas_core::Column;
+
+    crate::entry_budget::initialize();
+    Python::attach(|py| {
+        let page_size: usize = py.import("mmap").unwrap().getattr("PAGESIZE").unwrap().extract().unwrap();
+        let cap = 64 * page_size;
+        let width = cap / 64;
+        let names = (0..width).map(|j| format!("c{j}")).collect();
+        let columns = (0..width).map(|j| Column::f64(vec![j as f64 + 0.5])).collect();
+        let row = PyRow::from_frame(DataFrame::new(names, columns, None).unwrap()).unwrap();
+        let host = MemoryBudget::host_default();
+        let budget = host.workspace("row export").sub_budget(width, host.remaining() - cap as u128).unwrap();
+        assert_eq!(budget.remaining(), cap as u128);
+        assert_eq!(row._export_plan(py, "to_numpy", None, None).unwrap(), 8 * width as u128);
+        let matrix = crate::numpy_export::matrix_to_numpy(py, row.inner.columns(), 1, None, &budget).unwrap();
+        let matrix = matrix.cast::<numpy::PyArray2<f64>>().unwrap().readonly();
+        let values = matrix.as_slice().unwrap();
+        assert_eq!(values.len(), width);
+        assert!(values.iter().enumerate().all(|(j, &value)| value == j as f64 + 0.5));
+        assert!(row._export_plan(py, "to_dict", None, None).unwrap() > cap as u128);
+        let error = row.export_dict(py, &budget).unwrap_err();
+        assert!(error.is_instance_of::<PyMemoryError>(py));
+        assert!(error.to_string().contains("physical memory"), "{error}");
+    });
 }
 
 fn mapping_view(slf: &Bound<'_, PyRow>, class: &str) -> PyResult<Py<PyAny>> {

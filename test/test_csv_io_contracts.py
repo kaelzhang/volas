@@ -121,7 +121,7 @@ _POOL = {"x": [1.5, float("nan"), 3.25], "s": ["p", None, "r"]}
 @pytest.mark.parametrize("index", [True, False])
 @pytest.mark.parametrize("rows", [0, 1, 3])
 @pytest.mark.parametrize("names", [[], ["x"], ["s"], ["x", "s"]])
-def test_to_csv_round_trips_every_shape(tmp_path, names, rows, index, sep):
+def test_csv_preserves_tested_shapes_with_integer_labels_and_default_missing_marker(tmp_path, names, rows, index, sep):
     labels = np.array([10, 20, 30][:rows], dtype="int64")
     df = volas.DataFrame({n: _POOL[n][:rows] for n in names}, index=labels)
     path = tmp_path / "shape.csv"
@@ -137,6 +137,8 @@ def test_to_csv_round_trips_every_shape(tmp_path, names, rows, index, sep):
     assert pd.read_csv(path, sep=sep, index_col=index_col).shape == (rows, len(names))
     if index:
         assert list(back.index) == [10, 20, 30][:rows]
+    else:
+        assert list(back.index) == list(range(rows))
     for n in names:
         assert back[n].isna().to_list() == df[n].isna().to_list()
         if n == "x":
@@ -168,6 +170,67 @@ def test_to_csv_writes_a_lone_empty_field_as_pandas_does(frame, kwargs):
 def test_to_csv_distinguishes_a_valid_nan_from_an_empty_field():
     frame = volas.DataFrame({"close": [1.0, None, float("nan"), 3.0]})
     assert frame.to_csv(index=False).splitlines() == ['close', '1.0', '""', 'NaN', '3.0']
+
+
+@pytest.mark.parametrize(
+    ("keep_default_na", "na_values", "expected"),
+    [
+        (True, None, [volas.NA, volas.NA, volas.NA, "MISSING", " MISSING "]),
+        (True, ["MISSING"], [volas.NA, volas.NA, volas.NA, volas.NA, " MISSING "]),
+        (False, ["MISSING"], [volas.NA, volas.NA, "NA", volas.NA, " MISSING "]),
+        (False, None, [volas.NA, volas.NA, "NA", "MISSING", " MISSING "]),
+    ],
+)
+def test_csv_read_markers_are_additive_and_empty_fields_are_always_missing(
+    tmp_path, keep_default_na, na_values, expected
+):
+    path = tmp_path / "markers.csv"
+    path.write_bytes(b'label,value\na,\nb,""\nc,NA\nd,MISSING\ne," MISSING "\n')
+    frame = volas.read_csv(path, index_col="label", keep_default_na=keep_default_na, na_values=na_values)
+    assert frame.index.tolist() == ["a", "b", "c", "d", "e"]
+    assert frame.columns == ["value"]
+    assert frame["value"].to_list() == expected
+
+
+@pytest.mark.parametrize(
+    ("labels", "wire", "inferred", "dtype"),
+    [
+        (["001", "ok"], b",close\n001,4\nok,7\n", ["001", "ok"], "str"),
+        (["001", "2"], b",close\n001,4\n2,7\n", [1, 2], "int64"),
+        (["001", "1"], b",close\n001,4\n1,7\n", [1, 1], "int64"),
+    ],
+)
+def test_csv_infers_written_labels_before_building_the_index(tmp_path, labels, wire, inferred, dtype):
+    path = tmp_path / "labels.csv"
+    volas.DataFrame({"close": [4, 7]}, index=labels).to_csv(path)
+    assert path.read_bytes() == wire
+
+    frame = volas.read_csv(path)
+    assert frame.index.tolist() == [0, 1]
+    assert frame.columns == ["Unnamed: 0", "close"]
+    assert frame["Unnamed: 0"].dtype == dtype
+    assert frame["Unnamed: 0"].to_list() == inferred
+    if inferred[0] == inferred[1]:
+        with pytest.raises(ValueError, match="duplicate"):
+            volas.read_csv(path, index_col=0)
+    else:
+        indexed = volas.read_csv(path, index_col=0)
+        assert indexed.index.tolist() == inferred
+        assert indexed.to_pandas().index.name is None
+        assert indexed.columns == ["close"]
+        assert indexed["close"].to_list() == [4, 7]
+
+
+def test_csv_index_dtype_is_checked_before_missing_labels(tmp_path):
+    path = tmp_path / "missing_labels.csv"
+    path.write_bytes(b"label,close\nMISSING,4\n")
+    with pytest.raises(volas.DTypeError):
+        volas.read_csv(path, index_col=0, na_values=["MISSING"])
+
+    path.write_bytes(b"label,close\nMISSING,4\nok,7\n")
+    with pytest.raises(ValueError, match="missing") as error:
+        volas.read_csv(path, index_col=0, na_values=["MISSING"])
+    assert type(error.value) is ValueError
 
 
 @pytest.mark.parametrize("sep", ["", ",,", '"', "\n", "\r", "é"])

@@ -77,3 +77,22 @@ def test_csv_whole_second_format_unchanged():
     # whole-second values keep the bare spelling (no spurious '.000')
     df = DataFrame({"t": np.array([1609459200000000000], dtype="datetime64[ns]")})
     assert "2021-01-01 00:00:00\n" in df.to_csv(index=False)
+
+
+def test_fractional_text_beyond_the_instant_range_checks_precision_first(tmp_path):
+    import pytest
+
+    fractional = "2500-01-01 00:00:00.0000000001"
+    with pytest.raises(volas.PrecisionLossError):
+        volas.to_datetime([fractional], errors="raise")
+    assert volas.to_datetime([fractional], errors="coerce").to_list() == [volas.NA]
+    with pytest.raises(volas.OutOfBoundsError):
+        volas.to_datetime(["2500-01-01 00:00:00"], errors="coerce")
+
+    path = tmp_path / "dates.csv"
+    path.write_text("stamp,value\n16725225600000000000.1,1\n")
+    with pytest.raises(volas.PrecisionLossError):
+        volas.read_csv(path, index_col="stamp", date_unit="ns")
+    path.write_text("stamp,value\n16725225600000000000,1\n")
+    with pytest.raises(volas.OutOfBoundsError):
+        volas.read_csv(path, index_col="stamp", date_unit="ns")

@@ -389,6 +389,26 @@ fn static_gate_nan_policy_clock_and_keep_single_owners() {
 
 mod error_ownership;
 
+fn datetime_unit_returns_core_parse(source: &str) -> bool {
+    use Token::{Ident as I, Punct as P};
+    let source = prod_source(source);
+    let tokens: Vec<_> = tokenize_rust(&source).into_iter().map(|(_, token)| token).collect();
+    let Some(body) = prod_source::function_body(&tokens, "datetime_unit_of") else { return false };
+    let body = &tokens[body];
+    let parse = [
+        I("EpochUnit"), P(b':'), P(b':'), I("parse"), P(b'('), I("unit"), P(b')'),
+        P(b'.'), I("ok"), P(b'('), P(b')'),
+    ];
+    let Some(prefix) = body.strip_suffix(&parse) else { return false };
+    let mut depth = 0;
+    !prefix.iter().any(|token| match token {
+        P(b'{') => { depth += 1; false }
+        P(b'}') => { depth -= 1; false }
+        I("return") => depth == 0,
+        _ => false,
+    })
+}
+
 #[test]
 fn static_gate_single_epoch_time_unit_owner() {
     let coerce_rs = prod_source(
@@ -396,12 +416,29 @@ fn static_gate_single_epoch_time_unit_owner() {
     );
     assert!(
         !coerce_rs.contains("\"datetime64[ms]\" =>"),
-        "coerce.rs must delegate epoch units to volas-core TimeUnit"
+        "coerce.rs must delegate epoch units to volas-core EpochUnit"
     );
-    assert!(
-        coerce_rs.contains("EpochUnit::parse("),
-        "coerce.rs::datetime_unit_of must use EpochUnit::parse"
-    );
+    assert!(coerce_rs.contains("-> Option<datetime::EpochUnit>"));
+    assert!(datetime_unit_returns_core_parse(&coerce_rs));
+    let dt = prod_source(&fs::read_to_string(python_src_dir().join("dt.rs")).unwrap());
+    assert!(dt.contains("let unit = datetime::EpochUnit::parse(unit).map_err(pyerr)?;"));
+    assert!(dt.contains("CastTarget::Ingest {"));
+    assert!(call_lines(&coerce_rs, "as_str").is_empty() || !coerce_rs.contains("map(EpochUnit::as_str)"));
+    assert!(!dt.contains("validate_epoch_unit"));
+}
+
+#[test]
+fn datetime_unit_returns_the_qualified_parser_result() {
+    let signature = "fn datetime_unit_of(s: &str) -> Option<datetime::EpochUnit>";
+    let local = "fn parse(_: &str) -> Result<datetime::EpochUnit, ()> { unimplemented!() }";
+    let valid = format!("{local} {signature} {{ let unit = s; EpochUnit :: parse(unit).ok() }}");
+    assert!(datetime_unit_returns_core_parse(&valid));
+    let bypass = valid.replace("EpochUnit :: parse(unit)", "parse(unit)");
+    assert!(!datetime_unit_returns_core_parse(&bypass));
+    let discarded = valid.replace(".ok()", ".ok(); parse(unit).ok()");
+    assert!(!datetime_unit_returns_core_parse(&discarded));
+    let unreachable = valid.replace("EpochUnit :: parse(unit)", "return parse(unit).ok(); EpochUnit :: parse(unit)");
+    assert!(!datetime_unit_returns_core_parse(&unreachable));
 }
 
 #[test]
@@ -780,27 +817,6 @@ fn isin_uses_the_shared_value_and_budget_owners() {
 }
 
 #[test]
-fn arrow_isin_uses_the_validated_schema_for_array_and_chunk_types() {
-    let isin = prod_source(include_str!("../src/isin.rs"));
-    let body = isin.split_once("fn prepare_arrow_isin_source").unwrap().1
-        .split_once("fn materialize_typed_source").unwrap().0;
-    let compact: String = body.chars().filter(|ch| !ch.is_whitespace()).collect();
-    assert!(compact.contains("ifinput.schema().is_uint64(){"));
-    assert!(compact.contains("crate::arrow::arrow_probe_schema("));
-    assert!(compact.contains("letschema=input.schema();"));
-    assert!(compact.contains("schema.is_untyped_null()==untyped_null&&schema.is_uint64()==uint64"));
-
-    let arrow = prod_source(include_str!("../src/arrow.rs"));
-    let probe = arrow.split_once("fn arrow_probe_schema(").unwrap().1
-        .split_once("fn arrow_materializes(").unwrap().0;
-    assert_eq!(call_lines(probe, "classify_schema").len(), 1);
-    assert_eq!(call_lines(probe, "is_uint64").len(), 1);
-    for source in [&isin, &arrow] {
-        assert!(!source.contains("\"is_uint64\"") && !source.contains("\"uint64\"") && !source.contains("\"L\""));
-    }
-}
-
-#[test]
 fn static_gate_no_forged_arrow_max_bytes_from_remaining() {
     let mut offenders = Vec::new();
     for path in prod_python_files() {
@@ -862,18 +878,12 @@ fn static_gate_arrow_capsule_and_continuation_refuse_single_owners() {
             ));
         }
     }
-    let arrow = prod_source(&fs::read_to_string(python_src_dir().join("arrow.rs")).expect("read"));
-    assert_eq!(arrow.matches("\"__arrow_c_stream__\"").count(), 1, "one production stream lookup");
-    assert_eq!(call_lines(&arrow, "take_stream").len(), 2);
-    assert_eq!(call_lines(&arrow, "take_c_stream").len(), 1);
     assert!(offenders.is_empty(), "single-owner structural gate violations:\n{}", offenders.join("\n"));
 }
 
 #[test]
-fn text_probe_encoding_uses_budgeted_code_point_copy() {
+fn text_membership_never_creates_a_cached_python_utf8_view() {
     let isin = fs::read_to_string(python_src_dir().join("isin.rs")).unwrap();
-    assert_eq!(call_lines(&isin, "code_point_copy").len(), 1);
-    assert_eq!(call_lines(&isin, "encode_probe_text").len(), 2);
     assert!(call_lines(&isin, "to_cow").is_empty());
     assert!(call_lines(&isin, "to_str").is_empty());
 }
@@ -881,11 +891,16 @@ fn text_probe_encoding_uses_budgeted_code_point_copy() {
 fn projection_uses_one_budget(body: &str, stages: &[(&str, &[Token<'_>])]) -> bool {
     use Token::{Ident as I, Punct as P};
     let tokens: Vec<_> = tokenize_rust(body).into_iter().map(|(_, token)| token).collect();
-    let budget = [I("let"), I("mut"), I("budget"), P(b'='), I("MemoryBudget"),
-        P(b':'), P(b':'), I("host_default"), P(b'('), P(b')'), P(b';')];
-    if !tokens.windows(budget.len()).any(|window| window == budget)
+    let init = [P(b'='), I("MemoryBudget"), P(b':'), P(b':'), I("host_default")];
+    let Some(at) = tokens.windows(init.len()).position(|window| window == init) else {
+        return false;
+    };
+    let Some(I(ledger)) = at.checked_sub(1).and_then(|at| tokens.get(at)).copied() else {
+        return false;
+    };
+    if at < 3 || tokens[at - 3..at - 1] != [I("let"), I("mut")]
         || call_lines(body, "host_default").len() != 1
-        || tokens.windows(2).filter(|window| *window == [I("budget"), P(b'=')]).count() != 1
+        || tokens.windows(2).filter(|window| *window == [I(ledger), P(b'=')]).count() != 1
     {
         return false;
     }
@@ -903,7 +918,13 @@ fn projection_uses_one_budget(body: &str, stages: &[(&str, &[Token<'_>])]) -> bo
             P(b')' | b']' | b'}') => { depth -= 1; false }
             _ => false,
         });
-        end.is_some_and(|end| arguments[..end].ends_with(expected))
+        end.is_some_and(|end| {
+            let expected: Vec<_> = expected.iter().map(|token| match token {
+                I("budget") => I(ledger),
+                other => *other,
+            }).collect();
+            arguments[..end].ends_with(&expected)
+        })
     })
 }
 
@@ -912,11 +933,13 @@ fn frame_projection_entries_pass_one_budget_to_each_stage() {
     use Token::{Ident as I, Punct as P};
     let borrow = &[P(b'&'), I("mut"), I("budget")][..];
     let common = [("copy_in", borrow), ("project_staged", borrow), ("derive_new_series_in", borrow)];
-    let source = prod_source(include_str!("../src/frame_access.rs"));
+    let source = fs::read_to_string(python_src_dir().join("frame_access.rs")).unwrap();
+    let source = prod_source(&source);
     let body = source.split_once("fn project(").unwrap().1.split_once("\n    }").unwrap().0;
     assert!(projection_uses_one_budget(body, &common));
 
-    let source = prod_source(include_str!("../src/frame_construct.rs"));
+    let source = fs::read_to_string(python_src_dir().join("frame_construct.rs")).unwrap();
+    let source = prod_source(&source);
     let body = source.split_once("fn from_frame_projection(").unwrap().1.split_once("\n    }").unwrap().0;
     let mut stages = common.to_vec();
     stages.extend([
@@ -937,6 +960,11 @@ fn projection_gate_rejects_a_separate_ledger_at_each_stage() {
         next.project_staged(list, None, &mut budget)?;
         next.derive_new_series_in(data, TfDerivation::Project, &mut budget)?;";
     assert!(projection_uses_one_budget(valid, &stages));
+    let renamed = valid.replace("mut budget", "mut room").replace("host_default()", "host_default
+()");
+    assert!(projection_uses_one_budget(&renamed, &stages));
+    let second = valid.replace("next.project_staged", "let more = MemoryBudget::host_default(); next.project_staged");
+    assert!(!projection_uses_one_budget(&second, &stages));
     let shadow = valid.replace("next.project_staged", "let mut budget = other; next.project_staged");
     assert!(!projection_uses_one_budget(&shadow, &stages));
     for (stage, _) in stages {

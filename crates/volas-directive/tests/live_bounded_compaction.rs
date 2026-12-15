@@ -382,7 +382,9 @@ fn rust_bounded_errors_are_language_neutral() {
     let ma8 = bind_live_frame(&live, &parse("ma:8").unwrap()).unwrap();
     assert_neutral(live.check_kept(&ma8, "ma:8").unwrap_err());
 
-    match live.materialize_refresh("ema:5", &mut budget).err().unwrap() {
+    match live.materialize_refresh_with(
+        "ema:5", &mut budget, |_, cached, _| Ok(cached), |error| error,
+    ).err().unwrap() {
         ServiceError::Bound(rej) => {
             assert_eq!(rej.text, "ema:5");
             assert!(matches!(rej.kind, BoundRejectionKind::Recursive { .. }));

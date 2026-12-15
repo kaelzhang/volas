@@ -4,7 +4,7 @@ use std::path::Path;
 #[path = "../../test-support/prod_source.rs"]
 mod prod_source;
 
-use prod_source::{check_duplicate_policy_or_clock_tables, collect_rs_files, is_test_file, prod_source, tokenize_rust, Token};
+use prod_source::{check_duplicate_policy_or_clock_tables, prod_source, production_rs_files, tokenize_rust, Token};
 
 fn check_local_float_key_definitions(rel: &str, source: &str) -> Vec<String> {
     let mut violations = Vec::new();
@@ -80,11 +80,9 @@ pub fn after<'a>(s: &'a str) -> char { '}' }
 #[test]
 fn no_duplicate_nan_policy_or_clock_encoding_tables() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&dir, &mut files);
+    let files = production_rs_files(&dir);
     let mut violations = Vec::new();
     for path in files {
-        if is_test_file(&path) { continue; }
         let rel = path.strip_prefix(&dir).unwrap_or(&path).display().to_string();
         let content = fs::read_to_string(&path).expect("read source");
         violations.extend(check_duplicate_policy_or_clock_tables(&rel, &content));
@@ -106,11 +104,9 @@ fn encoding_table_gate_catches_literal_maps() {
 #[test]
 fn compute_reuses_core_float_key() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&dir, &mut files);
+    let files = production_rs_files(&dir);
     let mut violations = Vec::new();
     for path in files {
-        if is_test_file(&path) { continue; }
         let rel = path.strip_prefix(&dir).unwrap_or(&path).display().to_string();
         let content = fs::read_to_string(&path).expect("read source");
         violations.extend(check_local_float_key_definitions(&rel, &content));
@@ -368,8 +364,7 @@ fn check_no_cfg_test_fn_outside_test_modules(rel: &str, source: &str) -> Vec<Str
 #[test]
 fn production_sources_declare_no_cfg_test_functions_outside_test_modules() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
+    let files = production_rs_files(&src_root);
     let mut violations = Vec::new();
     for path in files {
         let rel = path
@@ -380,7 +375,7 @@ fn production_sources_declare_no_cfg_test_functions_outside_test_modules() {
         if rel == "window_edge_contracts.rs" {
             continue;
         }
-        if is_test_file(&path) || rel == "raw/read_work.rs" || rel.starts_with("window_work") || rel == "window_edge_contracts.rs" {
+        if rel == "raw/read_work.rs" || rel.starts_with("window_work") || rel == "window_edge_contracts.rs" {
             continue;
         }
         let source = fs::read_to_string(&path).expect("read production source");
@@ -443,6 +438,29 @@ fn inline_spill_has_fixed_extent(rel: &str, tokens: &[(usize, Token<'_>)], call:
     call < end && tokens[fun..end].windows(extent.len()).any(|part| matches_tokens(part, extent))
 }
 
+fn has_top_level_none(tokens: &[(usize, Token<'_>)]) -> bool {
+    use Token::{Ident as I, Punct as P};
+    let end = skip_balanced(tokens, 0, b'(', b')').saturating_sub(1);
+    let mut start = 1;
+    let mut cursor = 1;
+    while cursor <= end {
+        match tokens[cursor].1 {
+            P(b'(') => cursor = skip_balanced(tokens, cursor, b'(', b')'),
+            P(b'[') => cursor = skip_balanced(tokens, cursor, b'[', b']'),
+            P(b'{') => cursor = skip_balanced(tokens, cursor, b'{', b'}'),
+            P(b',' | b')') => {
+                if matches!(tokens.get(start..cursor), Some([(_, I("None"))])) {
+                    return true;
+                }
+                start = cursor + 1;
+                cursor += 1;
+            }
+            _ => cursor += 1,
+        }
+    }
+    false
+}
+
 fn check_compute_admission_owners(rel: &str, source: &str) -> Vec<String> {
     use Token::{Ident as I, Punct as P};
     let tokens = tokenize_rust(source);
@@ -453,6 +471,9 @@ fn check_compute_admission_owners(rel: &str, source: &str) -> Vec<String> {
             I("Csum") if matches!(rest.get(1..5), Some([
                 (_, P(b':')), (_, P(b':')), (_, I("of" | "of_rows" | "settle")), (_, P(b'(')),
             ])) => "Csum must use its budgeted try_* entry",
+            I("Csum") if matches!(rest.get(1..5), Some([
+                (_, P(b':')), (_, P(b':')), (_, I("try_of" | "try_of_rows" | "try_settle")), (_, P(b'(')),
+            ])) && has_top_level_none(&rest[4..]) => "Csum requires a caller spill capability",
             I("SpillBudget") if rel != "admission.rs" && matches_tokens(rest, &[I("SpillBudget"), P(b':'), P(b':'), I("new")]) => {
                 if matches_tokens(&rest[4..], &[P(b'('), P(b'0'), P(b')')])
                     && inline_spill_has_fixed_extent(rel, &tokens, i)
@@ -543,15 +564,29 @@ fn cumulative_sum_gate_rejects_unbudgeted_calls() {
 }
 
 #[test]
+fn cumulative_sum_gate_reads_qualified_calls_and_top_level_arguments() {
+    let source = r#"
+        fn run() {
+            exact :: Csum :: try_of (rows, None);
+            Csum :: try_of_rows (
+                rows.map(|row| convert(row, Some(1))),
+                None,
+            );
+            Csum :: try_settle(words, None, |items| update(items));
+            Csum :: try_of(rows.map(|row| test(row, None)), Some(budget));
+            Csum :: try_settle(words, Some(budget), |items| update(items, None));
+        }
+    "#;
+    let violations = check_compute_admission_owners("example.rs", source);
+    assert_eq!(violations.len(), 3, "{violations:?}");
+}
+
+#[test]
 fn compute_uses_shared_admission_and_capacity_owners() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
+    let files = production_rs_files(&src_root);
     let mut violations = Vec::new();
     for path in files {
-        if is_test_file(&path) {
-            continue;
-        }
         let rel = path
             .strip_prefix(&src_root)
             .unwrap()
@@ -563,39 +598,7 @@ fn compute_uses_shared_admission_and_capacity_owners() {
         let source = fs::read_to_string(&path).expect("read production source");
         let stripped = prod_source(&source);
         violations.extend(check_compute_admission_owners(&rel, &stripped));
-        // Reject `Csum::try_of` / `Csum::try_of_rows` / `Csum::try_settle` passed `None`
-        // as the spill budget (including multi-line call expressions).
-        for pat in ["Csum::try_of(", "Csum::try_of_rows(", "Csum::try_settle("] {
-            let mut cursor = 0usize;
-            while let Some(rel_pos) = stripped[cursor..].find(pat) {
-                let start = cursor + rel_pos;
-                let line_no = stripped[..start].bytes().filter(|&b| b == b'\n').count() + 1;
-                let call_open = start + pat.len() - 1;
-                let mut depth = 0usize;
-                let mut end = stripped.len();
-                for (off, ch) in stripped[call_open..].char_indices() {
-                    match ch {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = call_open + off + 1;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let call = &stripped[start..end];
-                let compact: String = call.chars().filter(|c| !c.is_whitespace()).collect();
-                if compact.ends_with(",None)") || compact.contains(",None,") {
-                    violations.push(format!(
-                        "{rel}:{line_no}: unbudgeted `{pat}.., None)` must pass caller `&SpillBudget`"
-                    ));
-                }
-                cursor = end;
-            }
-        }
+
     }
     assert!(
         violations.is_empty(),
@@ -607,13 +610,9 @@ fn compute_uses_shared_admission_and_capacity_owners() {
 #[test]
 fn no_duplicate_nan_input_error_literals_in_production_compute_source() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
+    let files = production_rs_files(&src_root);
     let mut violations = Vec::new();
     for path in files {
-        if is_test_file(&path) {
-            continue;
-        }
         let rel = path
             .strip_prefix(&src_root)
             .unwrap()
@@ -695,9 +694,7 @@ fn reads_current_close(seed: bool) {}", "reads_current_close"), 0);
 #[test]
 fn variance_entries_share_the_certified_readout() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut sources = Vec::new();
-    collect_rs_files(&src, &mut sources);
-    for path in sources.iter().filter(|path| !is_test_file(path) && !path.ends_with("window_edge_contracts.rs")) {
+    for path in production_rs_files(&src).iter().filter(|path| !path.ends_with("window_edge_contracts.rs")) {
         let source = fs::read_to_string(path).expect("read moment source");
         assert_eq!(call_count(&source, "comoment"), 0, "{} must use the certified readout", path.display());
     }
@@ -768,4 +765,32 @@ fn volatility_read_set_gate_rejects_another_receiver_or_a_modified_guard() {
     ] {
         assert!(!uses_codec_close_read_set(&invalid), "{invalid}");
     }
+}
+
+fn ppo_storage_paths_share_the_leg_transition(source: &str) -> bool {
+    let production = prod_source(source);
+    production.split("fn ").any(|item| {
+        item.starts_with("preview_words(") && call_count(item, "advance_leg") == 1
+    }) && production.split("fn ").any(|item| {
+        item.starts_with("preview(") && call_count(item, "advance_leg") == 2
+    })
+}
+
+#[test]
+fn ppo_serving_and_checkpoint_steps_share_recursive_leg_arithmetic() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let path = production_rs_files(&source).into_iter()
+        .find(|path| path.ends_with("raw/indicators/trend/stage/ppo.rs"))
+        .expect("PPO stage source");
+    assert!(ppo_storage_paths_share_the_leg_transition(&fs::read_to_string(path).unwrap()));
+    let bypass = r#"
+        fn preview_words(state: State) { advance_leg(state); }
+        fn preview(candidate: State) {
+            if candidate.is_identity() { return advance_leg(candidate); }
+            unrelated_step(candidate);
+        }
+    "#;
+    assert!(!ppo_storage_paths_share_the_leg_transition(bypass));
+    let shared = bypass.replace("unrelated_step(candidate)", "crate::stage::advance_leg (candidate)");
+    assert!(ppo_storage_paths_share_the_leg_transition(&shared));
 }

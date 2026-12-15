@@ -70,7 +70,8 @@ impl MaKind {
         )
     }
 
-    pub(crate) fn is_finite(self) -> bool {
+    #[doc(hidden)]
+    pub fn is_finite(self) -> bool {
         matches!(self, Self::Finite(_))
     }
 

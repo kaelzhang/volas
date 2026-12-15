@@ -165,7 +165,7 @@ fn restoring_different_computed_roles_retires_fold_proofs() {
         LiveFrame::new(plain.clone())
             .unwrap()
             .with_continuation(
-                cached.continuation().unwrap(),
+                cached.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(),
                 |_| Ok((dummy_ast(), reach())),
                 |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
             )
@@ -294,7 +294,7 @@ fn refused_batch_probe_leaves_frame_unchanged() {
     let mut host = MemoryBudget::host_default();
     let (mut live, mut tf) = make_forming_frame(&mut host);
     let before = live.frame().try_clone().unwrap();
-    let continuation = live.continuation().unwrap();
+    let continuation = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut incoming = bar_row(1, 2.0, "");
     incoming.append(&bar_row(2, 3.0, "")).unwrap();
     let err = live
@@ -302,7 +302,7 @@ fn refused_batch_probe_leaves_frame_unchanged() {
         .unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)));
     assert!(live.frame().equals(&before));
-    assert_eq!(live.continuation().unwrap(), continuation);
+    assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), continuation);
     assert_eq!(tf.last_ts(), Some(0));
 }
 
@@ -323,7 +323,7 @@ fn same_period_append_reservation_and_admission_failures_leave_frame_unchanged()
     let mut host = MemoryBudget::host_default();
     let (mut live, mut tf) = make_forming_frame(&mut host);
     let before = live.frame().try_clone().unwrap();
-    let cont_before = live.continuation().unwrap();
+    let cont_before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let host_before = host.committed();
     let incoming = bar_row(1, 2.0, &"y".repeat(4096));
     let mut saw_oom = false;
@@ -334,7 +334,7 @@ fn same_period_append_reservation_and_admission_failures_leave_frame_unchanged()
         {
             saw_oom = true;
             assert!(live.frame().equals(&before));
-            assert_eq!(live.continuation().unwrap(), cont_before);
+            assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), cont_before);
             assert_eq!(tf.last_ts(), Some(0));
             assert_eq!(tight.committed(), 0);
             assert_eq!(host.committed(), host_before);
@@ -427,4 +427,44 @@ fn rust_cumulator_propagates_same_period_budget_failure() {
     let (output, forming) = cum.into_parts(&mut budget).unwrap();
     assert_eq!(output.height(), 1);
     assert_eq!(forming.unwrap().bars().unwrap().height(), 2);
+}
+
+#[test]
+fn rejected_folded_range_landing_preserves_buffers_and_retries_by_position() {
+    let data = DataFrame::new(
+        vec!["close".into(), "volume".into()],
+        vec![Column::f64(vec![10.0, 20.0]), Column::f64(vec![1.0, 2.0])],
+        Some(Index::new(None, IndexKind::Range { start: 30, len: 2 }).unwrap()),
+    ).unwrap();
+    let rows = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64(vec![26.0, 38.0])],
+        None,
+    ).unwrap();
+    let mut owner = MemoryBudget::with_cap(Some(1 << 20));
+    let mut live = LiveFrame::new(data).unwrap();
+    let node = bind_live_frame(&live, &parse("ema:2").unwrap()).unwrap();
+    live.install_computed("ema:2", node, Default::default(), &mut owner).unwrap();
+    let snapshot = owner.transient(|scope| live.continuation(scope)).unwrap();
+    let before = owner.committed();
+    let buffers = live.frame().columns().iter().map(Column::storage_identity).collect::<Vec<_>>();
+    let mut refused = MemoryBudget::with_cap(Some(0));
+    assert!(matches!(live.append_folded(&rows, true, &mut refused), Err(VolasError::Memory(_))));
+    assert_eq!(refused.committed(), 0);
+    assert_eq!(owner.committed(), before);
+    assert_eq!(owner.transient(|scope| live.continuation(scope)).unwrap(), snapshot);
+    assert_eq!(live.frame().columns().iter().map(Column::storage_identity).collect::<Vec<_>>(), buffers);
+    assert_eq!(live.frame().column("close").unwrap().as_f64().unwrap(), &[10.0, 20.0]);
+
+    live.append_folded(&rows, true, &mut owner).unwrap();
+    live.refresh_cached(Some("ema:2"), &mut owner).unwrap();
+    assert_eq!(live.frame().column("close").unwrap().as_f64().unwrap(), &[10.0, 26.0, 38.0]);
+    assert_eq!(live.frame().column("volume").unwrap().null_count(), 2);
+    assert_eq!(live.frame().index().label_at(2), volas_core::index::Label::I64(32));
+    let ema = live.frame().column("ema:2").unwrap();
+    assert!(ema.is_valid(1) && ema.is_valid(2));
+    assert_eq!(ema.get_f64(1), 18.0);
+    assert!((ema.get_f64(2) - 94.0 / 3.0).abs() < 1e-14);
+    drop(live);
+    assert_eq!(owner.committed(), 0);
 }

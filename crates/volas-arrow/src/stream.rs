@@ -23,6 +23,16 @@ pub fn frame_to_c_stream(
     cols: &[Column],
     height: usize,
 ) -> Result<FFI_ArrowArrayStream> {
+    frame_to_c_stream_in_budget(names, cols, height, &mut MemoryBudget::host_default())
+}
+
+/// Export a frame on the caller's budget.
+pub fn frame_to_c_stream_in_budget(
+    names: &[String],
+    cols: &[Column],
+    height: usize,
+    budget: &mut MemoryBudget,
+) -> Result<FFI_ArrowArrayStream> {
     // Checked here, never inside the stream's `extern "C"` callbacks (a panic there
     // aborts the process): one name per column, none holding a NUL byte (the C
     // interface carries names as NUL-terminated strings).
@@ -32,7 +42,7 @@ pub fn frame_to_c_stream(
             "column name {bad:?} contains a NUL byte, which the Arrow C interface cannot carry"
         )));
     }
-    export_stream(names, cols, height)
+    export_stream(names, cols, height, budget)
 }
 
 /// A frame's columns as an export (or an export request) reads them: one name each.
@@ -196,7 +206,13 @@ unsafe fn materialize_stream(
         volas_core::admit_rows(height)?;
         if !fields.is_empty() {
             let columns = batch_columns(&data)?;
-            batches.try_reserve(1).map_err(|err| VolasError::Memory(err.to_string()))?;
+            let role = "Arrow stream batches";
+            let count = batches.len().checked_add(1)
+                .ok_or_else(|| volas_core::materialization::capacity_overflow(role))?;
+            std::alloc::Layout::array::<Vec<Imported>>(count)
+                .map_err(|_| volas_core::materialization::capacity_overflow(role))?;
+            batches.try_reserve(1)
+                .map_err(|_| volas_core::materialization::reservation_error(count, role))?;
             batches.push(columns);
         }
     }
@@ -225,8 +241,7 @@ pub(crate) unsafe fn frame_from_c_stream_with(
 /// A stream batch's columns, each the batch's window of its child, admitted as a
 /// column of its own (the batch's top-level null count was already checked).
 fn batch_columns(batch: &ArrayData) -> Result<Vec<Imported>> {
-    let mut columns = Vec::new();
-    columns.try_reserve_exact(batch.child_data().len()).map_err(|err| VolasError::Memory(err.to_string()))?;
+    let mut columns = volas_core::reserve_rows(batch.child_data().len(), "Arrow stream columns")?;
     for column in batch.child_data() {
         // `check_array` admitted the batch's window inside every column
         columns.push(Imported::foreign(column.slice(batch.offset(), batch.len()))?);

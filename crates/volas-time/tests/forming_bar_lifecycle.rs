@@ -719,3 +719,83 @@ fn capture_batch(
 ) -> volas_core::Result<(DataFrame, bool)> {
     capture_checked(bar, fine, tz, index_name, budget, |_, _| Ok(()))
 }
+
+#[test]
+fn cross_period_batches_refund_each_released_draft_before_publication() {
+    const MINUTE: i64 = 60_000_000_000;
+    let fixture = |periods: usize, ticks: usize| {
+        let labels = (0..periods).flat_map(|period| {
+            (0..ticks).map(move |tick| period as i64 * MINUTE + tick as i64)
+        }).collect::<Vec<_>>();
+        let values = |offset: f64| {
+            (0..labels.len()).map(|row| (row % ticks) as f64 + offset).collect()
+        };
+        let columns = [
+            Column::f64(values(10.0)),
+            Column::f64(values(20.0)),
+            Column::f64(values(0.0)),
+            Column::f64(values(12.0)),
+            Column::f64(vec![2.0; labels.len()]),
+        ];
+        DataFrame::new(
+            ["open", "high", "low", "close", "volume"].map(str::to_owned).to_vec(),
+            columns.into(),
+            Some(Index::new(None, IndexKind::Datetime(labels.into(), Tz::Utc)).unwrap()),
+        ).unwrap()
+    };
+    let empty = constant_float_bars(vec![]);
+    for (periods, ticks, cap) in [(8, 4096, 1 << 20), (48, 1, 1 << 16)] {
+        let fine = fixture(periods, ticks);
+        for limit in [cap, 256] {
+            let mut source = MemoryBudget::host_default();
+            let mut bar = FormingBar::from_restored(
+                TimeFrame::Min1, AggSpec::ohlcv(), empty.try_clone().unwrap(), 0, None, &mut source,
+            ).unwrap();
+            let prior = source.committed();
+            let mut budget = MemoryBudget::with_cap(Some(limit));
+            let mut published = 0;
+            let (result, peak) = heap::measure_peak(|| bar.fold_batch_into(
+                &mut published, &fine, &Tz::Utc, None, &mut budget,
+                |_, _, _| Ok(()),
+                |calls, output, replaces, budget| {
+                    assert_eq!(*calls, 0);
+                    *calls += 1;
+                    assert!(!replaces);
+                    assert_eq!(output.height(), periods);
+                    let IndexKind::Datetime(labels, _) = output.index().kind() else { panic!() };
+                    for (period, &label) in labels.iter().enumerate() {
+                        assert_eq!(label, period as i64 * MINUTE);
+                        let expected = [10.0, 19.0 + ticks as f64, 0.0, 11.0 + ticks as f64,
+                            2.0 * ticks as f64];
+                        for (column, value) in output.columns().iter().zip(expected) {
+                            assert_eq!(column.get_f64(period), value);
+                        }
+                    }
+                    budget.check_transient(periods, 4096, "publication buffer")?;
+                    Ok(())
+                },
+                |error| error,
+            ));
+            if limit == cap {
+                result.unwrap();
+                assert!(peak > 0 && peak < i128::from(cap), "observed peak {peak}, cap {cap}");
+                assert_eq!(published, 1);
+                assert_eq!(bar.open_key(), Some((periods - 1) as i64 * MINUTE));
+                let raw = bar.bars().unwrap();
+                let start = fine.height() - ticks;
+                assert!(raw.equals(&fine.slice_rows(start, fine.height(), volas_core::SliceMode::ReadOnly).unwrap()));
+                assert_eq!(budget.committed(), bar.retained_bytes());
+                assert_eq!(source.committed(), 0);
+            } else {
+                assert!(matches!(result, Err(VolasError::Memory(_))));
+                assert_eq!(published, 0);
+                assert!(bar.empty_raw_seed().unwrap().equals(&empty));
+                assert_eq!(bar.last_ts(), None);
+                assert_eq!(source.committed(), prior);
+                assert_eq!(budget.committed(), 0);
+            }
+            drop(bar);
+            assert_eq!((source.committed(), budget.committed()), (0, 0));
+        }
+    }
+}

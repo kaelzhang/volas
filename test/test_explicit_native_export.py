@@ -290,3 +290,54 @@ def test_inferred_target_validates_static_fill_before_reading_values(dtype, rows
     for value in (frame, frame["x"]):
         with pytest.raises(DTypeError, match="na_value"):
             value.to_numpy(dtype=dtype, na_value=fill)
+
+
+@pytest.mark.parametrize(("dtype", "fill"), [("U", 123), ("float64", "bad")])
+def test_exec_checks_static_fill_after_binding_before_visiting_nan_rows(dtype, fill):
+    frame = DataFrame({"close": [1.0, float("nan"), 3.0]}, nan_to_na=False)
+    with pytest.raises(errors.DTypeError, match="na_value"):
+        frame.exec("ma:2", dtype=dtype, na_value=fill, nan_policy="raise")
+
+    def syntax_error(**kwargs):
+        with pytest.raises(ValueError) as caught:
+            frame.exec("no_such_command:2", dtype=dtype, **kwargs)
+        return str(caught.value)
+
+    expected = syntax_error()
+    assert syntax_error(na_value=fill) == expected
+
+
+def test_fill_into_rejects_the_fill_before_writing_any_cells():
+    frame = DataFrame({"close": [1.0, float("nan"), 3.0]}, nan_to_na=False,
+                      window=2, max_lookback=1)
+    out = np.full((2, 1), -41.0)
+    with pytest.raises(errors.DTypeError, match="na_value"):
+        frame.fill_into(out, na_value="bad")
+    assert out.tolist() == [[-41.0], [-41.0]]
+    with pytest.raises(errors.DTypeError, match="string"):
+        DataFrame({"word": ["2000-01-01"]}).to_numpy(dtype="datetime64[ns]")
+
+
+def test_row_major_native_export_preserves_wide_integers_and_float_bits():
+    bits = np.array([0x8000000000000000, 0xFFF8000000000024, 0x3FF0000000000000],
+                    dtype=np.uint64)
+    wide = DataFrame({
+        "float": bits.view(np.float64),
+        "int": [2**60, None, -(2**63)],
+        "bool": [None, False, True],
+        "time": np.array([1, NAT, 3], dtype="datetime64[ns]"),
+    }, nan_to_na=False)
+    out = wide.to_numpy(dtype="float64")
+    assert out.shape == (3, 4) and out.flags.c_contiguous
+    np.testing.assert_array_equal(out[:, 0].view(np.uint64), bits)
+    np.testing.assert_array_equal(out[:, 1], [float(2**60), np.nan, float(-(2**63))])
+    np.testing.assert_array_equal(out[:, 2], [np.nan, 0., 1.])
+    np.testing.assert_array_equal(out[:, 3], [1., np.nan, 3.])
+    out[0, 0] = 24.
+    assert np.signbit(wide.iat[0, 0])
+    for integer in (2**53 + 1, 2**60 + 1):
+        for values in ([integer, 3], [integer, None]):
+            with pytest.raises(errors.PrecisionLossError, match=rf'{integer} is not exactly representable as float64'):
+                DataFrame({"trade_id": values}).to_numpy(dtype="float64")
+    with pytest.raises(errors.PrecisionLossError, match=r"when.*9007199254740993"):
+        DataFrame({"when": np.array([2**53 + 1], dtype="datetime64[ns]")}).to_numpy(dtype="float64")

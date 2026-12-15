@@ -495,3 +495,35 @@ def test_bounded_construction_moves_the_admitted_column_to_its_final_holder(stor
     """
     result = run_capped(body, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]
+
+
+def test_label_and_position_lists_share_the_ledger_with_their_gather(host_cap_library):
+    import os
+
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        import numpy as np
+        from volas import DataFrame
+
+        assert cap == 98_304
+        df = DataFrame({"close": np.arange(8000, dtype=np.float64)})
+        large = list(range(6999, -1, -1))
+        assert 56_000 < cap < 56_000 + 56_000
+        for indexer, column in ((df.iloc, 0), (df.loc, "close")):
+            for request in (large, range(6999, -1, -1)):
+                for selected in (slice(None), column):
+                    try:
+                        indexer[request, selected]
+                    except MemoryError:
+                        pass
+                    else:
+                        raise AssertionError("positions and output exceeded the peak cap")
+            rows = [725, 1, 4095]
+            assert indexer[rows, column].to_list() == [725.0, 1.0, 4095.0]
+            assert indexer[rows, :]["close"].to_list() == [725.0, 1.0, 4095.0]
+            assert indexer[725, column] == 725.0
+        assert df.shape == (8000, 1)
+        assert df.iat[7999, 0] == 7999.0
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]

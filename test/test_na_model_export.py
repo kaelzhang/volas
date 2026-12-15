@@ -672,7 +672,7 @@ def test_pickle_bound_endpoints_preserve_words_and_continue_after_same_label_wri
     else:
         assert last_ema == 3.5
     load, (record,) = frame.__reduce__()
-    assert (record["format"], record["version"]) == ("volas", 7)
+    assert (record["format"], record["version"]) == ("volas", 8)
     (cached,) = record["computed"]
     forming = cached["state"]
     closed = cached["state_before_last"]
@@ -783,8 +783,8 @@ def test_pickle_rejects_invalid_source_binding_and_words_without_publishing():
 
     (_, close, mask), *others = record["columns"]
     replacements = [
-        {"version": 6},
-        {"version": 8},
+        {"version": 7},
+        {"version": 9},
         {"format": "unknown"},
         {"source_history": []},
         {"source_history": record["source_history"] * 2},

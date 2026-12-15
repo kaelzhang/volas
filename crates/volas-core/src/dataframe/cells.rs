@@ -41,7 +41,7 @@ enum WriteAction {
     /// Fixed-width in-place scatter (cannot fail once admitted).
     InPlace { rows: Vec<usize>, values: Column },
     /// Pre-admitted and rebuilt string column (swapped in O(1) on land).
-    Replace { rows: Vec<Vec<usize>>, column: Column },
+    Replace { column: Column },
 }
 
 /// A batch of [`CellWrite`]s checked against a frame ([`DataFrame::check_writes`]),
@@ -61,50 +61,6 @@ impl CellWrites<'_> {
         self.frame
     }
 
-    /// Whether these writes touch row `row`. O(cells written).
-    pub fn may_change_data_row(&self, row: usize) -> bool {
-        self.writes.iter().any(|w| match &w.action {
-            WriteAction::InPlace { rows, .. } => rows.contains(&row),
-            WriteAction::Replace { rows, .. } => rows.iter().any(|r| r.contains(&row)),
-        })
-    }
-
-    /// Row `row` of the frame as the writes leave it, before they land: a one-row
-    /// frame at the row's label. O(columns + cells written).
-    pub fn data_row_after(&self, row: usize) -> Result<DataFrame> {
-        let frame = self.frame();
-        crate::bounds::check_pos(row, frame.height(), "row")?;
-        let keep: Vec<usize> = (0..frame.columns.len()).collect();
-        crate::admit_column_bytes(1, frame.columns.iter(), "frame slice bytes", |c| {
-            c.slice_bytes(row, row + 1)
-        })?;
-        let mut cells: Vec<Column> = frame
-            .columns
-            .iter()
-            .map(|c| c.slice(row, row + 1))
-            .collect::<Result<Vec<_>>>()?;
-        for w in &self.writes {
-            match &w.action {
-                WriteAction::InPlace { rows, values } => {
-                    let Some(k) = rows.iter().rposition(|&r| r == row) else {
-                        continue;
-                    };
-                    let value = match values.len() {
-                        1 => values.clone(),
-                        _ => values.slice(k, k + 1)?,
-                    };
-                    cells[w.col].scatter_fixed(&[0], &value);
-                }
-                WriteAction::Replace { rows, column } => {
-                    if rows.iter().any(|r| r.contains(&row)) {
-                        cells[w.col] = column.slice(row, row + 1)?;
-                    }
-                }
-            }
-        }
-        frame.row_frame(&keep, cells, row, row + 1)
-    }
-
     /// Land the writes in place on their frame — the second phase of a cell write;
     /// cannot fail.
     pub fn land(mut self) {
@@ -115,7 +71,7 @@ impl CellWrites<'_> {
         for w in self.writes {
             match w.action {
                 WriteAction::InPlace { rows, values } => frame.columns[w.col].scatter_fixed(&rows, &values),
-                WriteAction::Replace { column, .. } => frame.columns[w.col] = column,
+                WriteAction::Replace { column } => frame.columns[w.col] = column,
             }
         }
         for (col, _) in self.staged_validity {
@@ -246,8 +202,7 @@ impl DataFrame {
                     str_slot,
                     val_slot,
                 )?;
-                let rows: Vec<Vec<usize>> = group.into_iter().map(|(r, _)| r).collect();
-                checked.push(CheckedWrite { col, action: WriteAction::Replace { rows, column: rebuilt } });
+                checked.push(CheckedWrite { col, action: WriteAction::Replace { column: rebuilt } });
             }
             for (col, rows, values) in fixed_writes {
                 checked.push(CheckedWrite { col, action: WriteAction::InPlace { rows, values } });
@@ -300,25 +255,6 @@ impl DataFrame {
         admitted.finish();
         scope.commit();
         Ok(Ok(columns))
-    }
-
-    /// Rows `[start, end)` at their labels. O(columns * rows).
-    #[doc(hidden)]
-    pub fn data_rows(&self, start: usize, end: usize) -> Result<DataFrame> {
-        self.slice_rows(start, end, super::SliceMode::ReadOnly)
-    }
-
-    /// A frame of the columns at positions `keep` holding `cells`, the rows
-    /// `[start, end)` at their labels.
-    fn row_frame(
-        &self,
-        keep: &[usize],
-        cells: Vec<Column>,
-        start: usize,
-        end: usize,
-    ) -> Result<DataFrame> {
-        let names = keep.iter().map(|&j| self.names[j].clone()).collect();
-        DataFrame::new(names, cells, Some(self.index.try_slice(start, end)?))
     }
 }
 

@@ -2,7 +2,7 @@
 //! language-neutral error wording tests for `volas-directive::live`.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, Validity, VolasError};
 use volas_directive::live::{ServiceError, WindowState};
 use volas_directive::{bind_live_frame, execute, parse, LiveFrame};
 
@@ -263,7 +263,7 @@ fn unbounded_and_sliced_recursive_rebind_preserves_proofs_and_siblings() {
         .unwrap();
     sliced.refresh_cached(None, &mut budget).unwrap();
     assert!(!sliced.has_stale_computed(), "single refresh on sliced frame must leave 0 stale columns");
-    assert!(sliced.continuation().is_ok(), "sliced continuation() must succeed after rebind");
+    assert!(sliced.continuation(&mut budget).is_ok(), "sliced continuation() must succeed after rebind");
 
     // Unbounded frame with both ema:3 and ma:3 after close i64 -> f64.
     live.set_data_column_in("close", Column::f64(f64_vals.clone()), 0, &mut budget)
@@ -274,7 +274,7 @@ fn unbounded_and_sliced_recursive_rebind_preserves_proofs_and_siblings() {
         live.stale_computed_columns(None).is_empty(),
         "sibling columns must not be invalidated by rebind"
     );
-    live.continuation()
+    live.continuation(&mut volas_core::MemoryBudget::host_default())
         .expect("continuation() must succeed after rebind (no missing source proof)");
 
     let oracle_df = close_df(&f64_vals);
@@ -347,18 +347,18 @@ fn on_demand_windows_refuse_when_required_observations_were_discarded() {
     let mut budget = MemoryBudget::host_default();
     let mut live = LiveFrame::bounded(full, 1, &["ma:4"], Default::default(), &mut budget).unwrap();
     assert!(live.origin() > 4);
-    let before = live.continuation().unwrap();
+    let before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let credit = budget.committed();
     let is_history_error = |err| matches!(
         err, Err(ServiceError::Core(VolasError::Shape(message))) if message.contains("prior observations"),
     );
     assert!(is_history_error(live.evaluate_visible_in(name, Default::default(), &mut budget).map(drop)));
-    assert!(is_history_error(live.materialize_refresh(name, &mut budget).map(drop)));
+    assert!(is_history_error(live.materialize_refresh_with(name, &mut budget, |_, cached, _| Ok(cached), |error| error).map(drop)));
     assert!(is_history_error(live.project_columns(&[name.to_owned()], None, &mut budget).map(drop)));
     // The last full-history window contains [1, 2, 3, 47], whose median is 2.5.
     // A retained warm-up NA would be an incorrect answer to all three requests.
     assert_eq!(budget.committed(), credit);
-    assert_eq!(live.continuation().unwrap(), before);
+    assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
 }
 
 #[test]
@@ -405,7 +405,7 @@ fn on_demand_windows_recover_observations_from_the_retained_lead() {
     let direct = selected.evaluate_visible_in(text, options, &mut budget).unwrap();
     // The last four present closes are [2, 3, 10, 12].
     assert_eq!(col_opt_f64(&direct), vec![Some(6.5)]);
-    let (slot, changed) = selected.materialize_refresh(text, &mut budget).unwrap();
+    let (slot, changed) = selected.materialize_refresh_with(text, &mut budget, |_, cached, _| Ok(cached), |error| error).unwrap();
     assert!(changed);
     let volas_directive::live::CachedColumn::Frame(name) = slot else { panic!("expected a cached median") };
     let cached = selected.frame().column(&name).unwrap();
@@ -561,4 +561,95 @@ fn a_positional_repeat_keeps_the_missing_row_before_the_checkpoint_boundary() {
     // The first new true still has a missing predecessor. The second new
     // true completes Repeat, and Median then has two participating true values.
     assert_eq!(col_opt_f64(live.frame().column(text).unwrap()), vec![None, None, Some(1.0)]);
+}
+
+fn growing_prices(start: usize, end: usize, missing: Option<usize>, ohlc: bool) -> DataFrame {
+    let column = |offset| {
+        let valid = Validity::from_valid_iter(end - start, (start..end).map(|row| Some(row) != missing)).unwrap();
+        let values = (start..end).map(|row| row as f64 + 1.0 + offset).collect();
+        Column::f64_with(values, valid).unwrap()
+    };
+    if ohlc {
+        DataFrame::new(
+            vec!["high".into(), "low".into(), "close".into()],
+            vec![column(1.0), column(-1.0), column(0.0)],
+            None,
+        ).unwrap()
+    } else {
+        DataFrame::new(vec!["close".into()], vec![column(0.0)], None).unwrap()
+    }
+}
+
+fn last_exact(frame: &mut LiveFrame, name: &str, budget: &mut MemoryBudget) -> Option<f64> {
+    frame.refresh_cached(Some(name), budget).unwrap();
+    let col = frame.frame().column(name).unwrap();
+    let row = col.len() - 1;
+    col.is_valid(row).then(|| col.get_f64(row))
+}
+
+#[test]
+fn forked_midpoint_windows_survive_construction_append_fold_and_slice() {
+    let text = "midpoint:2-midpoint:4";
+    let mut budget = MemoryBudget::with_cap(Some(2 << 20));
+    let mut initial = LiveFrame::bounded(growing_prices(0, 10, Some(3), false), 1, &[text], Default::default(), &mut budget).unwrap();
+    assert!(initial.origin() > 0);
+    assert_eq!(last_exact(&mut initial, text, &mut budget), Some(1.0));
+
+    let mut live = LiveFrame::bounded(growing_prices(0, 4, Some(3), false), 1, &[text], Default::default(), &mut budget).unwrap();
+    live.append_rows(&growing_prices(4, 10, None, false), &mut budget).unwrap();
+    assert!(live.origin() > 0);
+    let first_cut = live.origin();
+    // A folded batch repeats the last unlabelled row, then appends five rows.
+    live.append_folded(&growing_prices(9, 15, None, false), true, &mut budget).unwrap();
+    assert!(live.origin() > first_cut);
+    assert_eq!(last_exact(&mut live, text, &mut budget), Some(1.0));
+
+    let mut sliced = live.slice_rows(live.height() - 1, live.height(), &mut budget).unwrap();
+    sliced.append_rows(&close_df(&[16.0]), &mut budget).unwrap();
+    assert_eq!(last_exact(&mut sliced, text, &mut budget), Some(1.0));
+}
+
+#[test]
+fn forked_medians_keep_branch_specific_gaps_and_clock() {
+    let text = "median:3+median:3@open";
+    let data = |start: usize, end: usize| {
+        let make = |missing_a, missing_b, offset| {
+            let valid = Validity::from_valid_iter(
+                end - start, (start..end).map(|r| r != missing_a && r != missing_b),
+            ).unwrap();
+            Column::f64_with((start..end).map(|r| r as f64 + offset).collect(), valid).unwrap()
+        };
+        DataFrame::new(
+            vec!["close".into(), "open".into()],
+            vec![make(9, 19, 1.0), make(8, 18, 101.0)],
+            None,
+        ).unwrap()
+    };
+    for (clock, expected) in [(volas_compute::Clock::Observations, Some(139.0)), (volas_compute::Clock::Positions, None)] {
+        let mut budget = MemoryBudget::with_cap(Some(2 << 20));
+        let options = IndicatorOptions { window_clock: clock, ..Default::default() };
+        let mut live = LiveFrame::bounded(data(0, 3), 1, &[text], options, &mut budget).unwrap();
+        for row in 3..21 {
+            live.append_rows(&data(row, row + 1), &mut budget).unwrap();
+        }
+        assert!(live.origin() >= 8);
+        // Close at rows 17, 18, 20 has median 19. Open at 17, 19, 20 has median 120.
+        assert_eq!(last_exact(&mut live, text, &mut budget), expected, "{clock:?}");
+    }
+}
+
+#[test]
+fn squeeze_momentum_and_midpoint_keep_independent_windows() {
+    let text = "ttm_squeeze:3-midpoint:4";
+    let mut budget = MemoryBudget::with_cap(Some(2 << 20));
+    let mut live = LiveFrame::bounded(growing_prices(0, 4, None, true), 1, &[text], Default::default(), &mut budget).unwrap();
+    for row in 4..12 {
+        live.append_rows(&growing_prices(row, row + 1, None, true), &mut budget).unwrap();
+    }
+    // On this linear OHLC input the Squeeze regression evaluates a constant
+    // delta of 1. The midpoint of [9, 10, 11, 12] is 10.5.
+    assert_eq!(last_exact(&mut live, text, &mut budget), Some(-9.5));
+    let mut sliced = live.slice_rows(live.height() - 1, live.height(), &mut budget).unwrap();
+    sliced.append_rows(&growing_prices(12, 13, None, true), &mut budget).unwrap();
+    assert_eq!(last_exact(&mut sliced, text, &mut budget), Some(-10.5));
 }

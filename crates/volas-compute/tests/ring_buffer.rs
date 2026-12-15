@@ -36,6 +36,7 @@ fn decode<'a>(words: &'a [f64], seeds: &mut [RingSeed<'a>]) -> Option<()> {
         tails,
         positions: &words[REACH..2 * REACH],
         kernel: &words[WIDTH - 1..],
+        ..RingSeed::default()
     };
     Some(())
 }

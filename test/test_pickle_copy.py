@@ -344,18 +344,22 @@ def test_the_state_states_its_format_and_type():
     df.fulfill()
     state = state_of(df)
     assert state['type'] == 'DataFrame'
+    assert (state['format'], state['version']) == ('volas', 8)
     assert set(state) == {'format', 'version', 'type', 'names', 'columns', 'index', 'origin',
                           'stale_by_write', 'lead_rows', 'lead', 'computed', 'time_frame', 'window',
                           'source_history'}
     assert state['window'] == {'window': 20, 'max_lookback': 14,
                                'declared': ['ema:12', 'atr:14', 'ma:5']}
     assert state['time_frame']['label'] == '5m' and state['time_frame']['default'] == 'last'
-    assert dict(state['time_frame']['by_name'])['volume'] == 'sum'
+    assert state['time_frame']['ohlcv_defaults'] is True and state['time_frame']['by_name'] == []
     assert [c['name'] for c in state['computed']] == ['ema:12', 'atr:14', 'ma:5']
     assert state['origin'] > 0   # rows were dropped: the series position is carried
     assert {state_of(v)['type'] for v in (df['close'], df.iloc[0], Timestamp(0))} == {
         'Series', 'Row', 'Timestamp'}
-    assert volas_rs._unpickle(state).equals(df)
+    restored = volas_rs._unpickle(state)
+    assert restored.equals(df)
+    # The last five-minute bucket contains minutes 997 through 999 of the input.
+    assert restored['volume'].iloc[-1] == sum(range(1_002, 1_005))
 
 
 def test_a_history_checkpoint_and_the_rows_before_the_frame_are_carried():

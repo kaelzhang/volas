@@ -281,6 +281,8 @@ println!("{} rows x {} cols", df.height(), df.width());
 
 `path` 接受任意 `AsRef<Path>`（`&str`、`String`、`PathBuf`）。通过 `ReadCsvOptions`（`delimiter`、`has_header`、`na_values`、`keep_default_na`、`nan_to_na`）调整解析。空字段始终读成缺失。默认启用内置缺失标记，`na_values` 可添加精确匹配的标记。写出自定义 `na_rep` 时，请将它配置为读取端启用的缺失标记，才能读回 NA。默认保留有效 NaN。
 
+`read_csv` 使用从零开始的位置索引。写入端默认 `index: true`，将索引写为 CSV 的第一列。读取时这一列会作为普通数据推断类型。要恢复原标签，可根据字段重建 `Index` 后交给 `DataFrame::new`，按需解析 datetime 标签并恢复时区。只需数据列时，写入端可设置 `index: false`。
+
 写入 CSV 可使用 `volas::write_csv`（流式写入任意 `std::io::Write`）或 `volas::write_csv_path`（写入文件），通过 `volas::WriteCsvOptions` 与 `volas::FloatFormat` 配置格式：
 
 ```rust
@@ -319,11 +321,11 @@ let _ = five_min;
 
 `TimeFrame` 是一个枚举（`Min1`、`Min5`、`Hour1`、`Day1` …），也可用 `TimeFrame::from_label("5m")` 从标签解析。
 
-Rust 增量输入可用 `volas::time::Cumulator::append(&mut self, fine, &mut budget)`，开放周期的细粒度 bar 由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold` / `try_clone`）维护。同族流式入口 `frame(&self, &mut budget)`、`last(&self, &mut budget)`、`into_parts(self, &mut budget)` 与 `into_frame(self, &mut budget)` 同样接收调用方的 `&mut MemoryBudget`：`frame` 返回独立快照且 cumulator 仍可继续使用；完成输入后，`into_frame` 消费 cumulator 并转移输出 buffer。
+Rust 增量输入可用 `volas::time::Cumulator::append(&mut self, fine, &mut budget)`，开放周期的细粒度 bar 由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold` / `try_clone`）维护。同族流式入口 `frame(&self, &mut budget)`、`last(&self, &mut budget)`、`into_parts(self, &mut budget)` 与 `into_frame(self, &mut budget)` 同样接收调用方的 `&mut MemoryBudget`。`frame` 返回独立快照，cumulator 仍可继续使用。`into_frame` 消费 cumulator 并返回独立的 frame。`into_parts` 还返回开放周期的 `FormingBar`，并在传入的预算上保有该对象的驻留预留。
 
-一次性入口（`Cumulator::from_frame(&fine, tf, spec)`、`cumulate`、`aggregate_period`）使用宿主机物理内存上限。`Cumulator::from_frame` 构建并摄入初始批次，为消费式输出和首次实时追加预留容量；验证行为与 `new` 后调用 `append` 一致，仍延迟检查未闭合周期的错误。
+一次性入口（`Cumulator::from_frame(&fine, tf, spec)`、`cumulate`、`aggregate_period`）使用宿主机物理内存上限。`Cumulator::from_frame` 摄入初始批次，为消费式输出和首次实时追加预留容量。合法的空 datetime 批次会保留 schema，等待首个周期。`append` 要求非空批次。开放周期的聚合错误可延迟到读取结果或结束该周期时报告。
 
-`time::Agg::reduce` 对空选择返回 `NA`（`Agg::Count` 返回 `0`），对越界位置返回错误。`time::aggregate_period` 要求同一周期内非空、严格递增且不含 NaT 的 datetime bar；普通 `Index` 与 `DataFrame` 构造始终要求标签唯一。
+`time::Agg::reduce` 拒绝越界位置。空选择默认返回 `NA`，`Agg::Count` 返回 `0`，`Agg::Sum` 在 `min_count=0` 时也返回 `0`。`time::aggregate_period` 要求同一周期内非空、严格递增且不含 NaT 的 datetime bar。普通 `Index` 与 `DataFrame` 构造始终要求标签唯一。
 
 ## 错误处理
 

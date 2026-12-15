@@ -124,9 +124,10 @@ mod tests {
 
     #[test]
     fn spec_matrix_discovers_a_newly_accepted_line() {
-        let lines = spec_inventory::discover(r#"("ema", Some("new_output")) => spec"#, COMMANDS, |name, sub| {
+        const EXTRA_OUTPUT: &str = "new_output";
+        let lines = spec_inventory::discover(canonical_outputs().chain([("ema", Some(EXTRA_OUTPUT))]), COMMANDS, |name, sub| {
             match (name, sub) {
-                ("ema", Some("new_output")) => command_spec("ema", None),
+                ("ema", Some(EXTRA_OUTPUT)) => command_spec("ema", None),
                 _ => command_spec(name, sub),
             }.map(|spec| spec_line(name, sub, spec))
         });

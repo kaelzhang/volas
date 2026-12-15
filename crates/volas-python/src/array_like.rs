@@ -475,7 +475,7 @@ pub(crate) fn is_uint64_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<bool> {
         }
     }
     if let Some(pa_dt) = dtype.getattr_opt("pyarrow_dtype")? {
-        return Ok(crate::arrow::arrow_probe_schema(&pa_dt)?.is_some_and(|(_, uint64)| uint64));
+        return Ok(crate::arrow::arrow_probe_schema(&pa_dt)?.is_some_and(volas_arrow::ColumnSchema::is_uint64));
     }
     Ok(false)
 }

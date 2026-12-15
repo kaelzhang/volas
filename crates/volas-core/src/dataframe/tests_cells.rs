@@ -91,22 +91,23 @@ fn landing_writes_updates_validity_and_last_repeat_wins() {
 }
 
 #[test]
-fn the_row_a_batch_leaves_is_read_without_landing_it() {
-    let mut df = frame();
-    let writes = df
+fn row_selection_after_a_batch_uses_the_final_cell_values() {
+    let df = frame();
+    let mut candidate = df.try_clone().unwrap();
+    let writes = candidate
         .check_writes(vec![
             w(0, &[3, 0, 3], Column::f64(vec![10.0, 11.0, 12.0])),
             w(1, &[3], crate::column::nullable_f64([None])),
             w(2, &[0], Column::f64(vec![99.0])),
         ], &mut crate::MemoryBudget::host_default())
         .unwrap();
-    let row = writes.data_row_after(3).unwrap();
+    writes.land();
+    let row = candidate.slice_rows(3, 4, super::SliceMode::ReadOnly).unwrap();
     assert_eq!(row.names(), ["x", "n", "c"]);
     assert_eq!(row.height(), 1);
     assert_eq!(f64s(&row, "x"), [12.0]);
     assert!(!row.column("n").unwrap().is_valid(0));
     assert_eq!(f64s(&row, "c"), [8.0]);
-    drop(writes); // unlanded: the frame is untouched
     assert_eq!(f64s(&df, "x"), [1.0, 2.0, 3.0, 4.0]);
 }
 
@@ -114,21 +115,25 @@ fn the_row_a_batch_leaves_is_read_without_landing_it() {
 fn data_rows_hold_all_columns_at_their_labels() {
     let df = frame();
     assert_eq!(
-        (df.data_rows(4, 4).unwrap().height(), df.data_rows(4, 4).unwrap().names()),
+        (df.slice_rows(4, 4, super::SliceMode::ReadOnly).unwrap().height(), df.slice_rows(4, 4, super::SliceMode::ReadOnly).unwrap().names()),
         (0, &["x".to_string(), "n".to_string(), "c".to_string()][..])
     );
-    let row = df.data_rows(2, 3).unwrap();
+    let row = df.slice_rows(2, 3, super::SliceMode::ReadOnly).unwrap();
     assert_eq!(row.names(), ["x", "n", "c"]);
     assert_eq!(row.index().label_at(0), Label::I64(2));
     assert_eq!(f64s(&row, "x"), [3.0]);
 }
 
 #[test]
-fn a_batch_may_change_a_data_row_only_through_its_cells() {
-    let mut df = frame();
-    let mut may = |writes| df.check_writes(writes, &mut crate::MemoryBudget::host_default()).unwrap().may_change_data_row(3);
-    assert!(!may(vec![w(0, &[0, 1], Column::f64(vec![9.0]))]));
-    assert!(may(vec![w(0, &[1, 3], Column::f64(vec![9.0]))]));
+fn a_checked_batch_only_changes_the_rows_it_writes() {
+    for (rows, expected) in [([0, 1], 4.0), ([1, 3], 9.0)] {
+        let mut df = frame();
+        df.check_writes(
+            vec![w(0, &rows, Column::f64(vec![9.0]))],
+            &mut crate::MemoryBudget::host_default(),
+        ).unwrap().land();
+        assert_eq!(df.column("x").unwrap().as_f64().unwrap()[3], expected);
+    }
 }
 
 #[test]
@@ -239,12 +244,12 @@ fn utf8_check_writes_merges_repeated_writes_to_same_column() {
         &mut exact,
     ).unwrap();
     assert_eq!(exact.committed(), u128::from(rebuilt_bytes));
-    assert!(batch.may_change_data_row(0));
-    assert!(batch.may_change_data_row(1));
-    assert!(!batch.may_change_data_row(2));
-    assert_eq!(batch.data_row_after(0).unwrap().column("s").unwrap().str_at(0), Some(big.as_str()));
-    assert_eq!(batch.data_row_after(1).unwrap().column("s").unwrap().str_at(0), Some("B"));
+    let tail = batch.frame().column("s").unwrap().str_at(2).map(str::to_owned);
     batch.land();
+    assert_eq!(df.column("s").unwrap().str_at(2), tail.as_deref());
+    let selected = df.slice_rows(0, 2, super::SliceMode::ReadOnly).unwrap();
+    assert_eq!(selected.column("s").unwrap().str_at(0), Some(big.as_str()));
+    assert_eq!(selected.column("s").unwrap().str_at(1), Some("B"));
     assert_eq!(df.column("s").unwrap().str_at(0), Some(big.as_str()));
     assert_eq!(df.column("s").unwrap().str_at(1), Some("B"));
 

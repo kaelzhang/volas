@@ -145,7 +145,7 @@ fn exact_dtype_changes_across_a_cut_keep_the_recursive_boundary_usable() {
     assert!(live.origin() > before);
     let (first, visible) = live.logical_range();
     live.assign_column_with_tf("close", Column::i32(vec![100; visible]), None, &mut budget).unwrap();
-    let continuation = live.continuation().unwrap();
+    let continuation = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let node = bind_live_frame(&live, &parse(name).unwrap()).unwrap();
     let reach = volas_directive::lookback::reach(&node);
     let mut restore_budget = MemoryBudget::host_default();

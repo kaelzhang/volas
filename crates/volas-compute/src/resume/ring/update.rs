@@ -1,12 +1,20 @@
 //! Window expiry and incremental updates to the mathematical summary.
 
-use super::{Clock, IndicatorCursor, Math, Numerator, Reduction, Sample, WindowKind, WindowSpec, previous_position};
+use super::{Class, Clock, ExactMath, IndicatorCursor, Math, Numerator, Reduction, Sample, WindowKind, WindowSpec, previous_position};
 use volas_numeric::exact::{Csum, ExactExpansion, anchors_at, square_terms};
 
 impl WindowKind {
     pub(super) fn has_dispersion_moments(self) -> bool {
         matches!(self, Self::Boll(..) | Self::StandardDeviation { .. })
     }
+    pub(super) fn has_univariate_reduction(self) -> bool {
+        matches!(self, Self::Reduction(Reduction::Var { .. } | Reduction::Std { .. } | Reduction::Sem { .. }))
+    }
+
+    pub(super) fn has_pair_reduction(self) -> bool {
+        matches!(self, Self::Correlation | Self::Reduction(Reduction::Corr | Reduction::Cov { .. }))
+    }
+
 }
 
 impl WindowSpec {
@@ -50,7 +58,9 @@ impl WindowSpec {
             let last_equal = remaining > 0 && is_adjacent && this.same(get(math.len - 1), newest);
             if expired == math.len {
                 let seen = math.seen;
-                math = Math { seen, ..Math::default() };
+                let cache_reductions = matches!(math.exact, ExactMath::Dispersion(_) | ExactMath::Pair(_));
+                let exact = ExactMath::for_window(this, cache_reductions);
+                math = Math { seen, exact, ..Math::default() };
             } else {
                 if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) | WindowKind::CenterOfGravity) && expired == 1 {
                     let out = get(0).values[0].filter(|value| value.is_finite()).unwrap_or(0.0);
@@ -59,16 +69,16 @@ impl WindowSpec {
                     math.sums[7].sub_sum(&removed);
                     math.sums[7].sub(out);
                     if this.exact_width != 0 {
-                        let total = math.exact[0];
-                        math.exact[1].sub(total);
+                        let total = math.numerators()[0];
+                        math.numerators_mut()[1].sub(total);
                     }
                 }
                 if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) | WindowKind::CenterOfGravity) && expired > 1 {
                     math.sums[7] = Csum::from_parts(0.0, 0.0, false);
                     if this.exact_width != 0 {
-                        math.exact[1] = Numerator::default();
+                        math.numerators_mut()[1] = Numerator::default();
                         for i in 0..remaining {
-                            this.add_exact(&mut math.exact[1], get(expired + i), 1.0, i + 1);
+                            this.add_exact(&mut math.numerators_mut()[1], get(expired + i), 1.0, i + 1);
                         }
                     }
                 }
@@ -83,7 +93,10 @@ impl WindowSpec {
             if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) | WindowKind::CenterOfGravity) {
                 if let Some(value) = newest.values[0].filter(|value| value.is_finite()) {
                     math.sums[7].add_prod(value, math.len as f64);
-                    if this.exact_width != 0 { this.add_exact(&mut math.exact[1], newest, 1.0, math.len); }
+                    if this.exact_width != 0 {
+                        let len = math.len;
+                        this.add_exact(&mut math.numerators_mut()[1], newest, 1.0, len);
+                    }
                 }
                 if heal && (!math.sums[0].is_exact() || !math.sums[7].is_exact()) {
                     let rows = (expired..old.len)
@@ -117,7 +130,7 @@ impl WindowSpec {
                 if !this.signal_terms() { this.advance_triangle_means(&old, &mut math, newest, expired, &get, budget)?; }
                 this.advance_triangle(&mut math, newest, expired, get);
             } else if matches!(this.kind, WindowKind::LinearRegression(_)) {
-                let [sum_y, sum_xy, ..] = &mut math.exact;
+                let [sum_y, sum_xy, ..] = math.numerators_mut();
                 if remaining != 0 {
                     sum_xy.add(*sum_y);
                     for i in 0..expired {
@@ -229,10 +242,10 @@ impl WindowSpec {
                     .then(|| get(remaining + expired - 1).row);
                 let elapsed = crate::raw::kernels::clock::elapsed(recursive_clock, newest.row, previous, 1);
                 if this.signal_terms() {
-                    math.kama.advance_signal(this.period, remaining, expired, WindowSpec::signal(newest).expect("admitted KAMA signal"),
+                    math.kama_mut().advance_signal(this.period, remaining, expired, WindowSpec::signal(newest).expect("admitted KAMA signal"),
                         elapsed, |i| WindowSpec::signal(get(i)).expect("retained KAMA signal"));
                 } else {
-                    math.kama.advance(this.period, remaining, expired, newest.values[0].expect("observed KAMA price"),
+                    math.kama_mut().advance(this.period, remaining, expired, newest.values[0].expect("observed KAMA price"),
                         elapsed, |i| get(i).values[0].expect("retained KAMA price"));
                 }
             }
@@ -258,8 +271,13 @@ impl WindowSpec {
             let suffix = this.period - (half - 1);
             let value = |sample: Sample| sample.values[0].filter(|x| x.is_finite()).unwrap_or(0.0);
             let incoming = value(newest);
+            let mut unused = [Numerator::default(); 4];
+            let exact = match &mut math.exact {
+                ExactMath::Numerators(exact) => exact,
+                _ => &mut unused,
+            };
             let [left, right, weighted] = &mut math.sums[5..8] else { unreachable!() };
-            let [_, exact_weighted, exact_left, exact_right] = &mut math.exact;
+            let [_, exact_weighted, exact_left, exact_right] = exact;
             if expired == 1 && math.len == this.period {
                 // A shift lowers the first half's weights by one and raises the
                 // decreasing tail's weights by one. The arriving row has weight one.
@@ -435,5 +453,76 @@ impl WindowSpec {
         }
         let (hi, lo, exact_flag) = exact.try_csum_words()?;
         Ok(Csum::from_parts(hi, lo, exact_flag))
+    }
+}
+
+impl Math {
+    pub(super) fn account(&mut self, sample: Sample, spec: WindowSpec, entering: bool) {
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+        fn account(this: &mut Math, sample: Sample, spec: WindowSpec, entering: bool) {
+            let update = |count: &mut usize| {
+                if entering { *count += 1; } else { *count -= 1; }
+            };
+            match sample.class(spec.slots) {
+                Class::Gap => update(&mut this.gaps),
+                Class::Nan => update(&mut this.nans),
+                Class::Positive => update(&mut this.positive),
+                Class::Negative => update(&mut this.negative),
+                Class::Mixed => { update(&mut this.positive); update(&mut this.negative); }
+                Class::Finite if spec.kind.has_extrema_queue() || spec.kind.bar_window()
+                    || matches!(spec.kind, WindowKind::LaggedPair | WindowKind::Rolling(_) | WindowKind::LinearRegression(_)) => {}
+                Class::Finite if matches!(spec.kind, WindowKind::VolumeWeightedAverage) => {
+                    let price = sample.values[0].expect("finite price");
+                    let volume = sample.values[1].expect("finite volume");
+                    let sign = if entering { 1.0 } else { -1.0 };
+                    this.sums[2].add(sign * volume);
+                    let product = volas_numeric::algebra::checked_product(price, volume);
+                    if product.is_finite() {
+                        this.sums[4].add(sign * product);
+                    } else {
+                        this.sums[6].add(sign);
+                    }
+                }
+                Class::Finite if spec.signal_terms() && spec.exact_width != 0 => {
+                    let sign = if entering { 1.0 } else { -1.0 };
+                    spec.add_exact(&mut this.numerators_mut()[0], sample, sign, 1);
+                }
+                Class::Finite => {
+                    let sign = if entering { 1.0 } else { -1.0 };
+                    let x = sample.values[0].expect("finite input");
+                    this.exact.account(sample, entering);
+                    this.sums[0].add(sign * x);
+                    if spec.exact_width != 0 { this.numerators_mut()[0].add_product(sign * x, 1); }
+                    if !matches!(spec.kind, WindowKind::Average(_) | WindowKind::Extrema | WindowKind::ScalarExtrema | WindowKind::PartialExtrema | WindowKind::ConnorsRank | WindowKind::ExtremeIndex(_) | WindowKind::CenterOfGravity | WindowKind::LinearRegression(_) | WindowKind::Kama | WindowKind::Reduction(Reduction::Sum | Reduction::Mean | Reduction::Min | Reduction::Max | Reduction::Skew | Reduction::Kurt) | WindowKind::Composition) {
+                        let [_, square, residual] = square_terms(x);
+                        this.sums[1].add(sign * square);
+                        this.sums[5].add(sign * residual);
+                    }
+                    if spec.slots == 2 {
+                        let y = sample.values[1].expect("finite pair");
+                        this.sums[2].add(sign * y);
+                        if matches!(
+                            spec.kind,
+                            WindowKind::Correlation
+                                | WindowKind::Reduction(Reduction::Corr | Reduction::Cov { .. })
+                        ) {
+                            let [_, square, residual] = square_terms(y);
+                            let product = x * y;
+                            this.sums[3].add(sign * square);
+                            this.sums[6].add(sign * residual);
+                            this.sums[4].add(sign * product);
+                            this.sums[7].add(sign * x.mul_add(y, -product));
+                        } else {
+                            this.sums[3].add_prod(sign * y, y);
+                            this.sums[4].add_prod(sign * x, y);
+                        }
+                    }
+
+                }
+            }
+        }
+        }
+        account(self, sample, spec, entering)
     }
 }

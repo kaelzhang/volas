@@ -19,7 +19,7 @@ fn ttm_squeeze_on_f64(
     h: &[f64], l: &[f64], c: &[f64], n: usize, bb_mult: f64, kc_mult: f64,
 ) -> Vec<f64> {
     let ws = crate::raw::codec_test_support::workspace();
-    raw::ttm_squeeze_on_with_workspace([h, l, c], n, [bb_mult, kc_mult], &ws).unwrap()
+    raw::ttm_squeeze_on_projected([h, l, c], n, [bb_mult, kc_mult], &ws, false, |_, range| Ok(range)).unwrap()
 }
 
 fn assert_close(got: f64, want: f64, rel: f64, label: &str) {

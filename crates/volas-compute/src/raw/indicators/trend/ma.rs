@@ -26,18 +26,6 @@ pub fn ema_pass(close: &[f64], period: usize, workspace: &AdmittedWorkspace) -> 
     crate::raw::smoothing::ema_values(close, period, workspace)
 }
 
-/// Freeze the final seeded EMA activity for a later Rust continuation.
-pub(crate) fn ema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
-    capture_smoothing(SmoothingCodec::ema(period), data)
-}
-
-fn capture_smoothing(codec: SmoothingCodec, data: &[f64]) -> Option<Vec<f64>> {
-    let live = codec.capture(data)?;
-    let mut snapshot = Vec::with_capacity(SmoothingCodec::WORDS);
-    live.snapshot_into(&mut snapshot);
-    Some(snapshot)
-}
-
 /// Restore, advance and freeze an EMA at an explicit one-row snapshot boundary.
 pub(crate) fn ema_resume_one(data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     step_smoothing(SmoothingCodec::ema(period), *data.get(row)?, state, next)

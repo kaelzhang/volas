@@ -372,7 +372,7 @@ impl Publication {
             Self::Open(store) if store.len == 0 => commit(store, data, 0, budget),
             Self::Open(store) => {
                 let (_, resident) = footprint(&data)?;
-                let header = share_bytes::<AnchorStore>() as u128;
+                let header = StateShare::<AnchorStore>::cold_allocation_layout().size() as u128;
                 let mut directory = budget.share_state("anchor directory", store.index().retained_bytes()? + resident, AnchorStore::default())?;
                 let result = commit(store, data, header, budget)?;
                 *directory.get_mut().expect("prepared anchor directory") = std::mem::take(store);
@@ -386,8 +386,8 @@ impl Publication {
                 let (additional, resident) = footprint(&data)?;
                 let mut replacement = shared.get().copy_directory(additional, resident, budget)?;
                 let old_directory = shared.get().chunks.heap_capacity() as u128 * size_of::<AnchorChunk>() as u128
-                    + share_bytes::<AnchorStore>() as u128;
-                let header = share_bytes::<AnchorStore>() as u128;
+                    + shared.allocated_header_bytes() as u128;
+                let header = StateShare::<AnchorStore>::cold_allocation_layout().size() as u128;
                 let mut directory = budget.share_state("anchor directory", replacement.index().retained_bytes()? + resident + old_directory, AnchorStore::default())?;
                 let result = commit(&mut replacement, data, old_directory + header, budget)?;
                 *directory.get_mut().expect("prepared anchor directory") = replacement;

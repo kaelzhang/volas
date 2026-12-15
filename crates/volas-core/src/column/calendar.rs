@@ -219,25 +219,33 @@ impl Column {
     #[doc(hidden)]
     pub fn dt_strftime(&self, fmt: &str, budget: &mut MemoryBudget) -> Result<Column> {
         let ns = self.datetime_ns()?;
-        let formatter = datetime::Strftime::new(fmt);
         let n = ns.len();
         let source_validity = &self.validity;
         let present = self.count();
-        let total_bytes = if present == 0 {
-            0
-        } else if formatter.is_fixed_width() {
-            let sample = (0..n).find(|&row| source_validity.is_valid(row)).expect("present datetime");
-            let per_row = formatter.output_bytes(ns[sample], &Tz::DATETIME_COLUMN)?;
-            (present as u128).saturating_mul(per_row)
+        let formatter = if present == 0 {
+            None
         } else {
-            let mut sum = 0u128;
-            for (row, &instant) in ns.iter().enumerate() {
-                if source_validity.is_valid(row) {
-                    let each = formatter.output_bytes(instant, &Tz::DATETIME_COLUMN)?;
-                    sum = sum.saturating_add(each);
-                }
+            Some(datetime::Strftime::new_in_budget(fmt, budget)?)
+        };
+        let (total_bytes, scratch_bytes) = match &formatter {
+            None => (0, 0),
+            Some(formatter) if formatter.is_fixed_width() => {
+                let sample = (0..n).find(|&row| source_validity.is_valid(row)).expect("present datetime");
+                let per_row = formatter.output_bytes(ns[sample], &Tz::DATETIME_COLUMN)?;
+                (per_row * present as u128, per_row)
             }
-            sum
+            Some(formatter) => {
+                let mut sum = 0;
+                let mut largest = 0;
+                for (row, &instant) in ns.iter().enumerate() {
+                    if source_validity.is_valid(row) {
+                        let each = formatter.output_bytes(instant, &Tz::DATETIME_COLUMN)?;
+                        sum += each;
+                        largest = largest.max(each);
+                    }
+                }
+                (sum, largest)
+            }
         };
         let kind = BufferKind::StrColumn {
             rows: n,
@@ -246,17 +254,28 @@ impl Column {
             spare_bytes: 0,
             validity: ValiditySpec::None,
         };
-        let mut scope = budget.scope();
-        let (plan, slot) = MaterializationPlan::single("string bytes", n, kind);
-        let mut admitted = plan.admit(&mut scope)?;
         let data_len = usize::try_from(total_bytes).map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
+        let scratch_len = usize::try_from(scratch_bytes).map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
+        let token_bytes = formatter.as_ref().map_or(0, datetime::Strftime::token_bytes);
+        let mut plan = MaterializationPlan::new("string bytes", n);
+        let slot = plan.push(kind, SharingMode::Owned, Lifetime::Persistent);
+        let scratch_slot = plan.push(
+            BufferKind::Overhead { bytes: scratch_bytes + token_bytes },
+            SharingMode::Owned,
+            Lifetime::Transient { stage: 0 },
+        );
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        admitted.claim_external(scratch_slot, token_bytes);
         let mut builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
-        let mut scratch = String::new();
+        let mut scratch = String::from_utf8(admitted.alloc_vec(scratch_slot, scratch_len)?)
+            .expect("empty UTF-8 scratch");
         for (row, &instant) in ns.iter().enumerate() {
             if !source_validity.is_valid(row) {
                 builder.push("");
             } else {
-                formatter.format_into(instant, &Tz::DATETIME_COLUMN, &mut scratch)?;
+                formatter.as_ref().expect("present datetime")
+                    .write_prepared(instant, &Tz::DATETIME_COLUMN, &mut scratch);
                 builder.push(&scratch);
             }
         }

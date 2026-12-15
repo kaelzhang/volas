@@ -79,6 +79,7 @@ fn promote_integers(mut values: Vec<i64>, cells: &StrBuffer, na: &HashSet<String
     unsafe { Vec::from_raw_parts(ptr.cast::<f64>(), len, capacity) }
 }
 
+/// Match a decoded field before trimming it for numeric, boolean or date parsing.
 pub(super) fn token_is_missing(cell: &str, na: &HashSet<String>) -> bool {
     cell.is_empty() || na.contains(cell)
 }

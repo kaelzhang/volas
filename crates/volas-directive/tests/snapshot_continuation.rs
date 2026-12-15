@@ -83,7 +83,7 @@ fn rebuilt(df: &LiveFrame) -> LiveFrame {
 }
 
 fn round_trip_role_change(df: &LiveFrame) -> LiveContinuation {
-    let carried = df.continuation().unwrap();
+    let carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let cols = df.computed_columns();
     let bind = |name: &str| {
         let (_, meta) = cols.iter().find(|(n, _)| n == name).unwrap();
@@ -91,7 +91,7 @@ fn round_trip_role_change(df: &LiveFrame) -> LiveContinuation {
     };
     let back = rebuilt(df).with_continuation(carried.clone(), bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(back.frame().equals(df.frame()));
-    assert_eq!(back.continuation().unwrap(), carried);
+    assert_eq!(back.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), carried);
     carried
 }
 
@@ -118,7 +118,7 @@ fn mark_role_change(df: &mut LiveFrame, install: bool) -> Result<()> {
 
 /// `continued` with a checkpoint of its history up to `at` holding `raw` rows.
 fn with_checkpoint(at: usize, raw_cols: Vec<(String, Column)>) -> LiveContinuation {
-    let mut carried = continued().continuation().unwrap();
+    let mut carried = continued().continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     full_source(&mut carried);
     let raw_rows = raw_cols.first().map_or(0, |(_, column)| column.len());
     let mut point = Checkpoint::with_raw_in(proof(&carried, at), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -131,7 +131,7 @@ fn with_checkpoint(at: usize, raw_cols: Vec<(String, Column)>) -> LiveContinuati
 fn releases_only_its_raw_lead(install: bool) {
     let mut source = rebuilt(&continued());
     source.set_data_column_in("peer", Column::f64(vec![20.0, 21.0, 22.0, 23.0]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let mut carried = continued().continuation().unwrap();
+    let mut carried = continued().continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let peer = Column::f64(vec![17.0, 18.0, 19.0]);
     carried.lead.push(("peer".into(), peer.clone()));
     full_source(&mut carried);
@@ -182,7 +182,7 @@ fn installing_a_computed_role_refuses_a_retained_raw_operand_atomically() {
 #[test]
 fn a_pending_raw_operand_cannot_become_computed_before_its_checkpoint_is_published() {
     let df = continued();
-    let mut carried = df.continuation().unwrap();
+    let mut carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     full_source(&mut carried);
     let point = raw(&carried, 3, vec![("x".into(), Column::f64(vec![0.0, 1.0, 2.0, 3.0]))]);
     let mut df = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -202,7 +202,7 @@ fn anchored_role_frame() -> LiveFrame {
 #[test]
 fn a_raw_anchor_cannot_become_an_invalid_boundary_after_a_role_change() {
     let mut df = anchored_role_frame();
-    let carried = df.continuation().unwrap();
+    let carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let point = raw(&carried, 1, vec![("x".into(), Column::f64(vec![4.0, 5.0]))]);
     df.keep_computed_anchors_in("m", vec![state(&carried, 0, vec![4.0])], &mut MemoryBudget::host_default()).unwrap();
     let first_bank = df.computed_anchors_ref("m").unwrap().nearest(0).unwrap();
@@ -218,7 +218,7 @@ fn a_raw_anchor_cannot_become_an_invalid_boundary_after_a_role_change() {
 #[test]
 fn a_role_change_detaches_anchors_from_the_old_schema() {
     let mut df = anchored_role_frame();
-    let carried = df.continuation().unwrap();
+    let carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let st = state(&carried, 0, vec![4.0]);
     df.keep_computed_anchors_in("m", vec![st.clone()], &mut MemoryBudget::host_default()).unwrap();
     let publisher = df.computed_anchors_ref("m").unwrap().snapshot_in(&mut MemoryBudget::host_default()).unwrap();
@@ -271,14 +271,14 @@ fn dropping_a_directive_or_renaming_its_raw_input_restores_the_resulting_series(
 #[test]
 fn a_continuation_restores_the_origin_lead_cursor_and_states() {
     let df = continued();
-    let carried = df.continuation().unwrap();
+    let carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         (carried.origin, carried.lead_rows, carried.lead.len(), carried.computed.len()),
         (4, df.lead_rows(), 1, 1)
     );
     assert_eq!(carried.lead[0].1.len(), df.lead_rows());
     let back = rebuilt(&df).with_continuation(carried.clone(), |_| Ok((directive(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert_eq!(back.continuation().unwrap(), carried);
+    assert_eq!(back.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), carried);
     assert_eq!((back.origin(), back.lead_rows()), (df.origin(), df.lead_rows()));
     assert!(back.is_computed("m") && !back.is_computed("x"));
     assert_eq!(back.computed_resume_state("m"), df.computed_resume_state("m"));
@@ -289,21 +289,21 @@ fn a_continuation_restores_the_origin_lead_cursor_and_states() {
 fn a_stale_cursor_and_its_cause_are_carried() {
     let mut df = continued();
     df.set_data_column_in("x", Column::f64(vec![9.0; 4]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let carried = df.continuation().unwrap();
+    let carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(carried.stale_by_write);
     let back = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(back.stale_cause(), df.stale_cause());
     assert!(back.stale_cause().is_some());
-    let mut stateless = df.continuation().unwrap();
+    let mut stateless = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     (stateless.computed[0].state, stateless.computed[0].state_before_last) = (None, None);
     let back = rebuilt(&df).with_continuation(stateless.clone(), |_| Ok((directive(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert_eq!((back.continuation().unwrap(), back.computed_resume_state("m")), (stateless, None));
+    assert_eq!((back.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), back.computed_resume_state("m")), (stateless, None));
 }
 
 #[test]
 fn a_continuation_of_another_frame_is_refused() {
     let df = continued();
-    let good = df.continuation().unwrap();
+    let good = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let bind = |_: &str| Ok((directive(), reach(2)));
     let refused = |change: &dyn Fn(&mut LiveContinuation)| {
         let mut bad = good.clone();
@@ -338,7 +338,7 @@ fn a_continuation_of_another_frame_is_refused() {
 #[test]
 fn a_lookback_past_every_row_is_never_warm() {
     let df = continued();
-    let mut carried = df.continuation().unwrap();
+    let mut carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     carried.computed[0].since = 3;
     carried.computed[0].first_present = Some(3);
     let st = carried.computed[0].state.as_mut().unwrap();
@@ -356,7 +356,7 @@ fn a_lookback_past_every_row_is_never_warm() {
 fn state_words_the_directive_does_not_admit_name_their_field() {
     let df = continued();
     let bind = |_: &str| Ok((directive(), reach(2)));
-    let mut carried = df.continuation().unwrap();
+    let mut carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     carried.computed[0].checkpoint = Some(state(&carried, 5, vec![3.0]));
     let admits = |_: &Ast, carried: Carried<'_>| match carried {
         Carried::State { words, .. } => !words.contains(&3.0),
@@ -384,7 +384,7 @@ fn state_words_the_directive_does_not_admit_name_their_field() {
 fn lead_rows_their_column_cannot_follow_are_refused() {
     let df = continued();
     let bind = |_: &str| Ok((directive(), reach(2)));
-    let mut carried = df.continuation().unwrap();
+    let mut carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let rows = carried.lead[0].1.len();
     carried.lead[0].1 = Column::str_with(vec!["a".to_string(); rows], Validity::dense()).unwrap();
     let error = err_of(rebuilt(&df).with_continuation(carried.clone(), bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()));
@@ -397,7 +397,7 @@ fn lead_rows_their_column_cannot_follow_are_refused() {
 fn checkpoint_and_lost_are_mutually_exclusive_and_checkpoint_admits_runs() {
     let df = continued();
     let bind = |_: &str| Ok((directive(), reach(2)));
-    let mut carried = df.continuation().unwrap();
+    let mut carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     carried.computed[0].checkpoint = Some(state(&carried, 5, vec![1.0]));
     carried.computed[0].lost = Some(VolasError::Value("gone".into()));
     let error = err_of(rebuilt(&df).with_continuation(carried.clone(), bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()));
@@ -422,7 +422,7 @@ fn raw_checkpoint_and_lead_are_admitted_together_before_installing_state() {
             ).unwrap(),
         ).unwrap()
     };
-    let mut template = continued().continuation().unwrap();
+    let mut template = continued().continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     full_source(&mut template);
     let mut second = template.computed[0].clone();
     second.name = "n".into();
@@ -486,12 +486,12 @@ fn zero_data_column_continuation_preserves_lead_row_extent() {
     role_fixtures::publish_fixture(&mut df, "m", directive(), reach(2)).unwrap();
     let sliced = df.slice_rows(5, 8, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((sliced.origin(), sliced.lead_rows()), (5, 3));
-    let carried = sliced.continuation().unwrap();
+    let carried = sliced.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(carried.lead_rows, 3);
     assert!(carried.lead.is_empty());
     let restored = rebuilt(&sliced).with_continuation(carried.clone(), |_| Ok((directive(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((restored.origin(), restored.lead_rows()), (5, 3));
-    assert_eq!(restored.continuation().unwrap(), carried);
+    assert_eq!(restored.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), carried);
 
     let mut over = carried;
     over.lead_rows = 6;
@@ -499,12 +499,12 @@ fn zero_data_column_continuation_preserves_lead_row_extent() {
     assert!(matches!(&err, VolasError::Value(why) if why.contains("6 rows before row 0, at position 5")), "{err}");
 
     let with_x = continued();
-    let mut zero_with_col = with_x.continuation().unwrap();
+    let mut zero_with_col = with_x.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     zero_with_col.lead_rows = 0;
     let err = err_of(rebuilt(&with_x).with_continuation(zero_with_col, |_| Ok((directive(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()));
     assert!(matches!(&err, VolasError::Value(why) if why.contains("rows of \"x\" before row 0")), "{err}");
 
-    let mut mismatch = with_x.continuation().unwrap();
+    let mut mismatch = with_x.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     mismatch.lead_rows = 2;
     let err = err_of(rebuilt(&with_x).with_continuation(mismatch, |_| Ok((directive(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()));
     assert!(matches!(&err, VolasError::Value(why) if why.contains("rows of \"x\" before row 0")), "{err}");
@@ -520,7 +520,7 @@ fn unheld_lead_rows_past_host_memory_are_refused() {
     };
 
     let df = continued();
-    let mut unheld = df.continuation().unwrap();
+    let mut unheld = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     unheld.origin = over_f64;
     unheld.source_history = directory(over_f64 + df.height());
     unheld.lead_rows = over_f64;
@@ -535,7 +535,7 @@ fn unheld_lead_rows_past_host_memory_are_refused() {
     let mut zero_data = LiveFrame::new(DataFrame::new(vec!["m".into()], vec![Column::f64(vec![1.0; 2])], None).unwrap())
     .unwrap();
     role_fixtures::publish_fixture(&mut zero_data, "m", directive(), reach(2)).unwrap();
-    let mut zero_cont = zero_data.continuation().unwrap();
+    let mut zero_cont = zero_data.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     zero_cont.origin = over_f64;
     zero_cont.source_history = directory(over_f64 + zero_data.height());
     zero_cont.lead_rows = over_f64;
@@ -565,7 +565,7 @@ fn unheld_lead_rows_past_host_memory_are_refused() {
             None,
         ).unwrap(),
     ).unwrap();
-    let mut two_cont = df.continuation().unwrap();
+    let mut two_cont = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     two_cont.origin = half_plus;
     two_cont.source_history = directory(half_plus + two_cols.height());
     two_cont.lead_rows = half_plus;
@@ -642,7 +642,7 @@ fn raw_checkpoint_rows_and_visible_rows_share_a_lossless_dtype() {
 fn zero_column_raw_checkpoint_preserves_and_validates_row_extent() {
     let df = continued();
     let bind = |_: &str| Ok((directive(), reach(2)));
-    let mut template = df.continuation().unwrap();
+    let mut template = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     full_source(&mut template);
     let read = |cp: Checkpoint| {
         let mut carried = template.clone();
@@ -743,3 +743,222 @@ fn zero_column_raw_checkpoint_exceeding_host_memory_is_refused() {
 
 #[path = "support/checkpoints.rs"]
 mod role_fixtures;
+
+#[test]
+fn restored_bollinger_refuses_a_forged_narrow_square_sum() {
+    let name = "boll.upper:3,2";
+    let mut budget = MemoryBudget::with_cap(Some(2 << 20));
+    let data = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, 2.0, 3.0])], None).unwrap();
+    let mut live = LiveFrame::new(data).unwrap();
+    let parsed = volas_directive::parse(name).unwrap();
+    let node = volas_directive::bind_live_frame(&live, &parsed).unwrap();
+    let reach = volas_directive::lookback::reach(&node);
+    live.install_computed(name, node.clone(), Default::default(), &mut budget).unwrap();
+    let saved = budget.transient(|scope| live.continuation(scope)).unwrap();
+    let mut forged = saved.clone();
+    let state = forged.computed[0].state.as_mut().unwrap();
+    // Framing word, ring cursor fields, narrow statistics, square sum.
+    let square_sum = 1 + 31 + 14 + 3;
+    assert_eq!(state.words[square_sum], 14.0);
+    state.words[square_sum] = 100.0;
+    let bind = |_: &str| Ok((node.clone(), reach));
+    let before = budget.committed();
+    let rejected = rebuilt(&live).with_continuation(
+        forged, bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut budget,
+    );
+    assert!(matches!(rejected, Err(VolasError::Value(message)) if message.contains("\"state\"")));
+    assert_eq!(budget.committed(), before);
+    let mut restored = rebuilt(&live).with_continuation(
+        saved, bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut budget,
+    ).unwrap();
+    let row = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![4.0])], None).unwrap();
+    restored.append_rows(&row, &mut budget).unwrap();
+    restored.refresh_cached(Some(name), &mut budget).unwrap();
+    let col = restored.frame().column(name).unwrap();
+    assert!(col.is_valid(3));
+    let expected = 3.0 + 2.0 * (2.0_f64 / 3.0).sqrt();
+    assert_eq!(col.get_f64(3).to_bits(), expected.to_bits());
+}
+
+#[test]
+fn continuous_checkpoint_extent_uses_the_same_limit_at_capture_and_restore() {
+    let data = DataFrame::new(
+        vec!["high".into(), "low".into(), "close".into()],
+        vec![Column::f64((2..18).map(f64::from).collect()),
+             Column::f64((0..16).map(f64::from).collect()),
+             Column::f64((1..17).map(f64::from).collect())],
+        None,
+    ).unwrap();
+    for name in ["ttm_squeeze:3", "sum:3"] {
+        let mut budget = MemoryBudget::with_cap(Some(2 << 20));
+        let mut live = LiveFrame::new(data.try_clone().unwrap()).unwrap();
+        let parsed = volas_directive::parse(name).unwrap();
+        let node = volas_directive::bind_live_frame(&live, &parsed).unwrap();
+        let reach = volas_directive::lookback::reach(&node);
+        live.install_computed(name, node.clone(), Default::default(), &mut budget).unwrap();
+        let recorded = volas_directive::checkpoint_at_in(&live, name, 10, &mut budget).unwrap().unwrap();
+        if name == "sum:3" {
+            assert!(recorded.state.is_some());
+        } else {
+            assert_eq!(recorded.raw_rows, 4);
+        }
+        let bind = |_: &str| Ok((node.clone(), reach));
+        let saved = budget.transient(|scope| live.continuation(scope)).unwrap();
+        let names = volas_directive::exec::checkpoint_raw_columns(&node, Default::default()).unwrap();
+        for (extent, allowed) in [(reach.lead(), true), (reach.lead() + 1, false)] {
+            let raw = names.iter().map(|name| (name.clone(), data.column(name).unwrap().slice(0, extent).unwrap())).collect();
+            let mut snapshot = saved.clone();
+            let binding = live.checkpoint_binding(snapshot.computed[0].binding_key.clone(), Default::default(), 0, extent).unwrap();
+            let point = Checkpoint::with_raw_in(binding, raw, &mut budget).unwrap();
+            snapshot.computed[0].checkpoint = Some(point);
+            let before = budget.committed();
+            let result = rebuilt(&live).with_continuation(
+                snapshot, bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut budget,
+            );
+            if allowed {
+                drop(result.unwrap());
+            } else {
+                assert!(matches!(result, Err(VolasError::Value(message)) if message.contains("checkpoint.raw")));
+            }
+            assert_eq!(budget.committed(), before);
+        }
+    }
+}
+
+#[test]
+fn long_packed_checkpoint_restores_exactly_and_requires_its_source_coordinates() {
+    let name = "median:3@(median:3)";
+    let mut budget = MemoryBudget::with_cap(Some(4 << 20));
+    let length = 5121;
+    let valid = Validity::from_valid_iter(length, (0..length).map(|i| i % 1024 == 0)).unwrap();
+    let prices = Column::f64_with((0..length).map(|i| (i / 1024) as f64).collect(), valid).unwrap();
+    let data = DataFrame::new(vec!["close".into()], vec![prices], None).unwrap();
+    let mut live = LiveFrame::new(data).unwrap();
+    let node = volas_directive::bind_live_frame(&live, &volas_directive::parse(name).unwrap()).unwrap();
+    let reach = volas_directive::lookback::reach(&node);
+    live.install_computed(name, node.clone(), Default::default(), &mut budget).unwrap();
+    live.compact_to(1, &mut budget).unwrap();
+    let saved = budget.transient(|scope| live.continuation(scope)).unwrap();
+    let point = saved.computed[0].checkpoint.as_ref().unwrap();
+    let selected = point.observation_positions().unwrap();
+    assert_eq!(selected, [1024, 2048, 3072, 4096]);
+    assert_eq!(point.stage_history()[0].positions, [3072, 4096]);
+    let first = selected[0];
+    let forgotten = first + 1;
+    assert!(saved.source_history.generation_at(forgotten).is_none());
+    let bind = |_: &str| Ok((node.clone(), reach));
+
+    let saved_committed = budget.committed();
+    let mut forged = saved.clone();
+    forged.source_history.spans.retain(|span| !span.rows.contains(&first));
+    let rejected = rebuilt(&live).with_continuation(
+        forged, bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut budget,
+    );
+    assert!(matches!(rejected, Err(VolasError::Value(_))));
+    assert_eq!(budget.committed(), saved_committed);
+
+    let mut changed = saved.clone();
+    let endpoint = changed.source_history.spans.iter_mut().find(|span| span.rows.contains(&point.at)).unwrap();
+    endpoint.generation = SourceGeneration::from_words([19, 0, 2]).unwrap();
+    let rejected = rebuilt(&live).with_continuation(
+        changed, bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut budget,
+    );
+    assert!(matches!(rejected, Err(VolasError::Value(_))));
+    assert_eq!(budget.committed(), saved_committed);
+
+    let mut changed = saved.clone();
+    let slot = changed.source_history.spans.iter_mut().find(|span| span.rows.contains(&first)).unwrap();
+    assert!(!slot.rows.contains(&point.at));
+    slot.generation = SourceGeneration::from_words([19, 0, 3]).unwrap();
+    let rejected = rebuilt(&live).with_continuation(
+        changed, bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut budget,
+    );
+    assert!(matches!(rejected, Err(VolasError::Value(_))));
+    assert_eq!(budget.committed(), saved_committed);
+
+    let binding = point.binding().clone();
+    let raw = point.raw.to_vec();
+    let stages = point.stage_history().to_vec();
+    let mut duplicate = selected.to_vec();
+    duplicate[1] = duplicate[0];
+    let mut future = selected.to_vec();
+    future[3] = point.at + 1;
+    for bad in [duplicate, future] {
+        assert!(matches!(
+            Checkpoint::with_window_history_in(
+                binding.clone(), raw.clone(), bad, stages.clone(), point.observation_generations().to_vec(), &mut budget,
+            ),
+            Err(VolasError::Value(_))
+        ));
+    }
+    let mut wrong_width = stages;
+    wrong_width[0].input = Column::f64(vec![1.0]);
+    assert!(matches!(
+        Checkpoint::with_window_history_in(
+            binding, raw, selected.to_vec(), wrong_width, point.observation_generations().to_vec(), &mut budget,
+        ),
+        Err(VolasError::Value(_))
+    ));
+
+    let mut updated = saved;
+    let generation = SourceGeneration::from_words([19, 0, 1]).unwrap();
+    let slot = updated.source_history.spans.partition_point(|span| span.rows.end <= forgotten);
+    updated.source_history.spans.insert(slot, GenerationSpan { rows: forgotten..forgotten + 1, generation });
+    let mut restored = rebuilt(&live).with_continuation(
+        updated, bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut budget,
+    ).unwrap();
+    let row = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![6.0])], None).unwrap();
+    restored.append_rows(&row, &mut budget).unwrap();
+    restored.refresh_cached(Some(name), &mut budget).unwrap();
+    let col = restored.frame().column(name).unwrap();
+    assert_eq!(col.null_count(), 0);
+    assert_eq!(col.as_f64().unwrap(), &[3.0, 4.0]);
+}
+
+#[test]
+fn sparse_rank_restore_and_refresh_fit_the_packed_workspace() {
+    const NAME: &str = "rank:3@(median:512@close)";
+    let seed = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64_with(
+            (0..2049).map(|row| (row / 2) as f64).collect(),
+            Validity::from_valid_iter(2049, (0..2049).map(|row| row % 2 == 0)).unwrap(),
+        ).unwrap()],
+        None,
+    ).unwrap();
+    let mut setup = MemoryBudget::with_cap(Some(4 << 20));
+    let mut live = LiveFrame::new(seed).unwrap();
+    let ast = volas_directive::bind_live_frame(&live, &volas_directive::parse(NAME).unwrap()).unwrap();
+    let bind = |_: &str| Ok((ast.clone(), volas_directive::lookback::reach(&ast)));
+    live.install_computed(NAME, ast.clone(), Default::default(), &mut setup).unwrap();
+    live.compact_to(1, &mut setup).unwrap();
+    live.append_rows(
+        &DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2049.0])], None).unwrap(),
+        &mut setup,
+    ).unwrap();
+    let saved = setup.transient(|scope| live.continuation(scope)).unwrap();
+    let point = saved.computed[0].checkpoint.as_ref().unwrap();
+    assert_eq!(point.raw_rows, 513);
+    assert_eq!(point.stage_history()[0].positions, [2044, 2046]);
+    assert_eq!(point.stage_history()[0].input.as_f64().unwrap(), &[766.5, 767.5]);
+
+    let mut tight = MemoryBudget::with_cap(Some(24 * 1024));
+    let result = rebuilt(&live).with_continuation(
+        saved.clone(), bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut tight,
+    );
+    assert!(matches!(result, Err(VolasError::Memory(_))));
+    assert_eq!(tight.committed(), 0);
+
+    let mut exact = MemoryBudget::with_cap(Some(65_536));
+    let mut restored = rebuilt(&live).with_continuation(
+        saved, bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut exact,
+    ).unwrap();
+    assert!(restored.has_stale_computed());
+    restored.refresh_cached(Some(NAME), &mut exact).unwrap();
+    let rank = restored.frame().column(NAME).unwrap();
+    assert_eq!(rank.null_count(), 0);
+    // The final three medians are 767.5, 768.5 and 769.5.
+    assert_eq!(rank.as_f64().unwrap(), &[1.0, 1.0]);
+    drop(restored);
+    assert_eq!(exact.committed(), 0);
+}

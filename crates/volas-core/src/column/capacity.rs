@@ -9,6 +9,10 @@ fn missing(source: Option<&Column>, cell: Option<usize>) -> bool {
     source.is_none_or(|s| cell.map_or_else(|| s.has_missing(), |row| !s.is_valid(row)))
 }
 
+fn replacement_valid(source: Option<&Column>, cell: Option<usize>, replaces: bool) -> Option<bool> {
+    replaces.then(|| source.is_some_and(|s| s.is_valid(cell.unwrap_or(0))))
+}
+
 #[inline]
 fn str_net_growth(dst: &StrBuffer, bytes: usize, replaces: bool) -> usize {
     let removed = if replaces && !dst.is_empty() { dst.get(dst.len() - 1).len() } else { 0 };
@@ -98,7 +102,8 @@ pub fn distinct_column_bytes<'a>(
 ) -> u128 {
     crate::dataframe::metrics::distinct_bytes(
         cols.into_iter().map(|col| (col.storage_identity(), bytes_of(col))),
-    )
+        &crate::MemoryBudget::host_default(),
+    ).expect("column storage census")
 }
 
 /// Admit cumulative materialized bytes across a multi-column frame operation
@@ -387,24 +392,15 @@ impl Column {
         }
     }
 
-    pub(crate) fn growth_bytes_with(
-        &self,
-        added: usize,
-        str_bytes: usize,
-        has_missing: bool,
-        replaces: bool,
-    ) -> Result<u128> {
-        self.planned_growth_bytes(added, str_bytes, has_missing, replaces, false)
-    }
-
     fn planned_growth_bytes(
         &self,
         added: usize,
         str_bytes: usize,
         has_missing: bool,
-        replaces: bool,
+        replacement: Option<bool>,
         cloned: bool,
     ) -> Result<u128> {
+        let replaces = replacement.is_some();
         let len = self.len();
         let data_bytes = dispatch_fixed_buffer!(
             &self.data,
@@ -414,7 +410,7 @@ impl Column {
         );
         let validity = cloned.then(|| self.validity.clone());
         let validity = validity.as_ref().unwrap_or(&self.validity);
-        Ok(data_bytes + validity.growth_bytes(len, added, has_missing)?)
+        Ok(data_bytes + validity.growth_bytes_for_edit(len, added, has_missing, replacement)?)
     }
 
     pub(crate) fn staged_growth_bytes(
@@ -424,7 +420,9 @@ impl Column {
         cell: Option<usize>,
         replaces: bool,
     ) -> Result<u128> {
-        self.staged_growth_bytes_with(added, source_str_bytes(source, cell), missing(source, cell), replaces)
+        self.staged_growth_bytes_with(
+            added, source_str_bytes(source, cell), missing(source, cell), replacement_valid(source, cell, replaces),
+        )
     }
 
     pub(crate) fn staged_growth_bytes_with(
@@ -432,12 +430,12 @@ impl Column {
         added: usize,
         str_bytes: usize,
         has_missing: bool,
-        replaces: bool,
+        replacement: Option<bool>,
     ) -> Result<u128> {
-        if !self.frame_growth_needs_staging(added, str_bytes, has_missing, replaces)? {
+        if !self.frame_growth_needs_staging(added, str_bytes, has_missing, replacement)? {
             return Ok(0);
         }
-        self.planned_growth_bytes(added, str_bytes, has_missing, replaces, true)
+        self.planned_growth_bytes(added, str_bytes, has_missing, replacement, true)
     }
 
     pub(crate) fn visit_resident_allocations(&self, mut visit: impl FnMut(ResidentAllocation, u128)) {
@@ -465,7 +463,8 @@ impl Column {
     ) -> Result<()> {
         let str_bytes = source_str_bytes(source, None);
         let has_missing = missing(source, None);
-        let cloned = self.frame_growth_needs_staging(added, str_bytes, has_missing, replaces)?;
+        let replacement = replacement_valid(source, None, replaces);
+        let cloned = self.frame_growth_needs_staging(added, str_bytes, has_missing, replacement)?;
         let releases_validity = replaces && !has_missing && self.null_count() == 1
             && !self.is_valid_in_bounds(self.len() - 1) && !self.validity.keeps_capacity();
         let len = self.len();
@@ -482,7 +481,7 @@ impl Column {
         );
         let validity = cloned.then(|| self.validity.clone());
         let validity = validity.as_ref().unwrap_or(&self.validity);
-        let grown = validity.growth_bytes(len, added, has_missing)?;
+        let grown = validity.growth_bytes_for_edit(len, added, has_missing, replacement)?;
         let word_bytes = size_of::<u64>() as u128;
         if let Some((tail, words, tail_bytes, shared)) = validity.resident_words() {
             let (id, bytes) = resident_buffer(words);
@@ -525,8 +524,9 @@ impl Column {
     }
 
     fn frame_growth_needs_staging(
-        &self, added: usize, str_bytes: usize, has_missing: bool, replaces: bool,
+        &self, added: usize, str_bytes: usize, has_missing: bool, replacement: Option<bool>,
     ) -> Result<bool> {
+        let replaces = replacement.is_some();
         let ready = dispatch_fixed_buffer!(
             &self.data,
             buffer => buffer.is_reserved_from(written_from(buffer.len(), replaces), added),
@@ -534,7 +534,7 @@ impl Column {
                 added, str_net_growth(buffer, str_bytes, replaces), replaces,
             )
         );
-        Ok(!ready || self.validity.growth_needs_staging(self.len(), added, has_missing)?)
+        Ok(!ready || self.validity.growth_needs_staging(self.len(), added, has_missing, replacement)?)
     }
 
     /// Prepare COW and allocation before index/replacement/cache publication.
@@ -553,7 +553,8 @@ impl Column {
     ) -> Result<()> {
         let str_bytes = source_str_bytes(source, cell);
         let has_missing = missing(source, cell);
-        let bytes = self.growth_bytes_with(added, str_bytes, has_missing, replaces)?;
+        let replacement = replacement_valid(source, cell, replaces);
+        let bytes = self.planned_growth_bytes(added, str_bytes, has_missing, replacement, false)?;
         let (plan, slot) = crate::MaterializationPlan::single(
             "column growth",
             self.len().saturating_add(added),
@@ -561,7 +562,7 @@ impl Column {
         );
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope)?;
-        self.prepare_growth_with_admitted(added, str_bytes, has_missing, replaces, &mut admitted, slot)?;
+        self.prepare_growth_with_admitted(added, str_bytes, has_missing, replacement, &mut admitted, slot)?;
         admitted.finish();
         scope.commit();
         Ok(())
@@ -577,11 +578,12 @@ impl Column {
     ) -> Result<Option<Self>> {
         let bytes = source_str_bytes(source, None);
         let missing = missing(source, None);
-        if !self.frame_growth_needs_staging(added, bytes, missing, replaces)? {
+        let replacement = replacement_valid(source, None, replaces);
+        if !self.frame_growth_needs_staging(added, bytes, missing, replacement)? {
             return Ok(None);
         }
         let mut column = self.clone();
-        column.prepare_growth_with_admitted(added, bytes, missing, replaces, admitted, slot)?;
+        column.prepare_growth_with_admitted(added, bytes, missing, replacement, admitted, slot)?;
         Ok(Some(column))
     }
 
@@ -594,16 +596,16 @@ impl Column {
         added: usize,
         str_bytes: usize,
         has_missing: bool,
-        replaces: bool,
+        replacement: Option<bool>,
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<Option<Self>> {
-        if !self.frame_growth_needs_staging(added, str_bytes, has_missing, replaces)? {
-            self.prepare_growth_with_admitted(added, str_bytes, has_missing, replaces, admitted, slot)?;
+        if !self.frame_growth_needs_staging(added, str_bytes, has_missing, replacement)? {
+            self.prepare_growth_with_admitted(added, str_bytes, has_missing, replacement, admitted, slot)?;
             Ok(None)
         } else {
             let mut staged = self.clone();
-            staged.prepare_growth_with_admitted(added, str_bytes, has_missing, replaces, admitted, slot)?;
+            staged.prepare_growth_with_admitted(added, str_bytes, has_missing, replacement, admitted, slot)?;
             Ok(Some(staged))
         }
     }
@@ -613,10 +615,11 @@ impl Column {
         added: usize,
         str_bytes: usize,
         has_missing: bool,
-        replaces: bool,
+        replacement: Option<bool>,
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<()> {
+        let replaces = replacement.is_some();
         let len = self.len();
         dispatch_fixed_buffer!(
             &mut self.data,
@@ -626,7 +629,7 @@ impl Column {
                 b.prepare_growth_admitted(added, net, replaces, admitted, slot)?;
             }
         );
-        self.validity.prepare_growth_admitted(len, added, has_missing, admitted, slot)
+        self.validity.prepare_growth_admitted(len, added, has_missing, replacement, admitted, slot)
     }
 
     /// Bytes [`prepare_scatter`](Self::prepare_scatter) will require to make rows
@@ -718,7 +721,7 @@ mod tests {
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope).unwrap();
         assert!(matches!(
-            validity.prepare_growth_admitted(usize::MAX, 1, true, &mut admitted, slot),
+            validity.prepare_growth_admitted(usize::MAX, 1, true, None, &mut admitted, slot),
             Err(VolasError::Overflow(_))
         ));
         drop(admitted);

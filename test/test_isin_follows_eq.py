@@ -488,3 +488,39 @@ def test_isin_uses_its_admission_role_for_numpy_and_arrow_inputs(host_cap_librar
                     raise AssertionError("probe layout exceeded the host ceiling")
     """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]
+
+
+def test_large_unicode_probe_pricing_has_bounded_reuse_storage(host_cap_library):
+    import os
+
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        from volas import DataFrame, to_datetime
+
+        assert cap == 98_304
+        frame = DataFrame({"x": to_datetime(["2024-01-01", None])})
+        distinct = ["é" * 257 + str(i) for i in range(10_000)]
+        repeated = [distinct[0]] * len(distinct)
+        distinct[-1] = repeated[-1] = "é" * 10_000
+        for target in (frame["x"], frame):
+            for values in (distinct, repeated):
+                before = [value.__sizeof__() for value in values]
+                try:
+                    target.isin(values)
+                except MemoryError as error:
+                    assert "isin values" in str(error)
+                else:
+                    raise AssertionError("oversized malformed dates were admitted")
+                assert [value.__sizeof__() for value in values] == before
+        assert frame["x"].isin(["2024-01-01", "NaT"]).to_list() == [True, True]
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]
+
+
+def test_numeric_membership_joins_exact_integer_keys_and_the_missing_symbol():
+    frame = DataFrame({"c": [3, 1, 3, None, 1, 2]})
+    probes = DataFrame({"probe": [1.0, None]})["probe"]
+    expected = [False, True, False, True, True, False]
+    assert frame["c"].isin(probes).to_list() == expected
+    assert frame.isin(probes)["c"].to_list() == expected

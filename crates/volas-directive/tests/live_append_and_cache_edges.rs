@@ -385,7 +385,7 @@ fn a_failed_write_of_a_stepped_row_leaves_the_states_untouched() {
     set_states(&mut live, "value", Some(vec![10.0]), Some(vec![9.0]));
     // Every row is valid: the row after the last is not a row of the frame, so the
     // continuation is not lent and the step never runs.
-    let stepped = live.advance_computed_in("value", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |_, _| unreachable!("no row to advance"));
+    let stepped = live.advance_computed_in("value", &mut volas_core::MemoryBudget::host_default(), |_, _| unreachable!("no row to advance"));
     assert_eq!(stepped.unwrap(), None);
     let meta = &live.computed_columns()[0].1;
     assert_eq!(
@@ -427,7 +427,7 @@ fn a_failed_write_of_a_stepped_row_leaves_the_states_untouched() {
         &DataFrame::new(vec!["close".into()], vec![Column::f64(vec![8.0])], None).unwrap(),
      &mut volas_core::MemoryBudget::host_default())
     .unwrap();
-    let stepped = live.advance_computed_in("value", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    let stepped = live.advance_computed_in("value", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         session.step_words(frame, |_, prev, _, next| {
             next[0] = prev[0] + 1.0;
             Ok(Some(Scalar::F64(4.0)))
@@ -475,13 +475,13 @@ fn refold_rejects_an_interior_row_without_disturbing_computed_state() {
         Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    let before = live.continuation().unwrap();
+    let before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(live.append_folded(&src, false, &mut volas_core::MemoryBudget::host_default()).is_err());
     assert_eq!(
         live.frame().column("x").unwrap().as_f64().unwrap(),
         &[1., 2., 3.]
     );
-    assert_eq!(live.continuation().unwrap(), before);
+    assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
 }
 
 #[test]
@@ -493,7 +493,7 @@ fn marking_an_unknown_column_computed_preserves_schema_and_metadata() {
     )
     .unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    let before = live.continuation().unwrap();
+    let before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     role_fixtures::publish_fixture(&mut live,
         "absent",
         dummy_ast(),
@@ -505,7 +505,7 @@ fn marking_an_unknown_column_computed_preserves_schema_and_metadata() {
         })
     .unwrap();
     assert!(!live.is_computed("absent"));
-    assert_eq!(live.continuation().unwrap(), before);
+    assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
 }
 
 #[test]

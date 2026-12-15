@@ -53,7 +53,7 @@ fn present_sums_at<const K: usize>(
     mut read: impl FnMut(usize, &[Csum; K], usize) -> Result<Option<f64>, SpillExhausted>,
     finish: impl FnOnce(usize, &mut Vec<f64>) -> Result<(), SpillExhausted>,
     mut out: Vec<f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<Vec<f64>, SpillExhausted> {
     let (len, at) = data;
     let rolling = window != usize::MAX;
@@ -81,7 +81,7 @@ fn present_sums_at<const K: usize>(
             sums = Csum::try_of_rows(
                 rows.filter(|&x| !crate::missing::is_nan(x))
                     .map(&recovery_terms),
-                budget,
+                Some(budget),
             )?;
             if !sums.iter().all(Csum::is_exact) {
                 finish(i, &mut out)?;
@@ -108,7 +108,7 @@ fn sum_into(
     window: usize,
     min_periods: usize,
     out: Vec<f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<Vec<f64>, SpillExhausted> {
     present_sums_at(
         (data.len(), |row| data[row]),
@@ -124,7 +124,7 @@ fn sum_into(
 
 volas_numeric::fma_dispatch! {
 fn mean_into(
-    data: &[f64], window: usize, min_periods: usize, out: Vec<f64>, budget: Option<&SpillBudget>,
+    data: &[f64], window: usize, min_periods: usize, out: Vec<f64>, budget: &SpillBudget,
 ) -> Result<Vec<f64>, SpillExhausted> {
     present_sums_at(
         (data.len(), |row| data[row]),
@@ -195,8 +195,8 @@ fn is_constant(b: &[f64]) -> bool {
 }
 
 #[inline(always)]
-fn try_window_center(rows: &[f64], budget: Option<&SpillBudget>) -> Result<Center, SpillExhausted> {
-    let sum = Csum::try_of(rows.iter().copied(), budget)?;
+fn try_window_center(rows: &[f64], budget: &SpillBudget) -> Result<Center, SpillExhausted> {
+    let sum = Csum::try_of(rows.iter().copied(), Some(budget))?;
     Ok(Center::from_sum(sum.words(), rows.len() as f64))
 }
 
@@ -226,7 +226,7 @@ volas_numeric::fma_dispatch! {
 #[allow(clippy::too_many_arguments)]
 fn present_var(
     data: (usize, impl Fn(usize) -> f64), window: usize, min_periods: usize, ddof: usize, degree: u8,
-    read: impl Fn(f64, usize) -> f64, out: Vec<f64>, budget: Option<&SpillBudget>,
+    read: impl Fn(f64, usize) -> f64, out: Vec<f64>, budget: &SpillBudget,
 ) -> Result<Vec<f64>, SpillExhausted> {
     let (len, at) = data;
     let mut run = volas_numeric::window::FlatRun::default();
@@ -236,9 +236,6 @@ fn present_var(
         min_periods,
         (square_terms, recovery_square_terms),
         |i, sums, n| {
-            if n <= ddof {
-                return Ok(Some(f64::NAN));
-            }
             let words = sums[0].words();
             match read_certified_variance(
                 n, ddof, sums.iter().all(Csum::is_exact), words, words, &sums[1..],
@@ -259,9 +256,9 @@ fn present_var(
 }
 
 #[inline(always)]
-fn abs_dev(rows: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+fn abs_dev(rows: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     let count = rows.len() as f64;
-    let total = Csum::try_of(rows.iter().copied(), budget)?;
+    let total = Csum::try_of(rows.iter().copied(), Some(budget))?;
     if !total.is_exact() {
         return range::abs_dev_of(rows, budget);
     }
@@ -270,7 +267,7 @@ fn abs_dev(rows: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhau
         rows.iter().copied(),
         center,
         Some(total),
-        budget,
+        Some(budget),
     )? {
         Some(sum) => Ok(sum.mean(count)),
         None => range::abs_dev_of(rows, budget),

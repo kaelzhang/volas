@@ -240,37 +240,32 @@ fn bool_get_false_branch_and_bool_append() {
 #[test]
 fn epoch_to_datetime_and_to_string_vec() {
     // epoch_to_datetime over int64 and float64 epochs; non-numeric dtypes error.
-    assert!(Column::i64(vec![1, 2]).epoch_to_datetime("s").is_ok());
-    assert!(Column::f64(vec![1.0, 2.0]).epoch_to_datetime("s").is_err());
-    assert!(Column::bool(vec![true]).epoch_to_datetime("s").is_err());
+    assert!(Column::i64(vec![1, 2]).epoch_to_datetime(crate::datetime::EpochUnit::Seconds).is_ok());
+    assert!(Column::f64(vec![1.0, 2.0]).epoch_to_datetime(crate::datetime::EpochUnit::Seconds).is_err());
+    assert!(Column::bool(vec![true]).epoch_to_datetime(crate::datetime::EpochUnit::Seconds).is_err());
     // epoch_to_datetime_rounded preserves a fractional second; integers agree.
     assert_eq!(
         Column::f64(vec![1.5])
-            .astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
+            .astype(crate::CastTarget::Ingest { unit: crate::datetime::EpochUnit::Seconds, format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
             .unwrap(),
         Column::datetime(vec![1_500_000_000]).unwrap()
     );
     assert_eq!(
-        Column::i64(vec![2]).epoch_to_datetime("s").unwrap(),
+        Column::i64(vec![2]).epoch_to_datetime(crate::datetime::EpochUnit::Seconds).unwrap(),
         Column::datetime(vec![2_000_000_000]).unwrap()
     );
     assert_eq!(
-        Column::i64(vec![3]).astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve }).unwrap(),
+        Column::i64(vec![3]).astype(crate::CastTarget::Ingest { unit: crate::datetime::EpochUnit::Seconds, format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve }).unwrap(),
         Column::datetime(vec![3_000_000_000]).unwrap()
     );
-    // the error closure on each numeric arm fires on an unknown unit
-    assert!(Column::i64(vec![1]).epoch_to_datetime("weeks").is_err());
-    assert!(Column::f64(vec![1.0]).epoch_to_datetime("weeks").is_err());
-    assert!(Column::f64(vec![1.0])
-        .astype(crate::CastTarget::Ingest { unit: "weeks", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
-        .is_err());
+    assert!(matches!(crate::datetime::EpochUnit::parse("weeks"), Err(VolasError::Value(_))));
     assert!(Column::bool(vec![true])
-        .astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
+        .astype(crate::CastTarget::Ingest { unit: crate::datetime::EpochUnit::Seconds, format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
         .is_err());
     // Explicit ingestion can mask a non-finite epoch in coercing mode.
-    let options = |errors| crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors, nan_to_na: crate::FloatNaNMode::Preserve };
+    let options = |errors| crate::CastTarget::Ingest { unit: crate::datetime::EpochUnit::Seconds, format: None, tz: &crate::Tz::Utc, errors, nan_to_na: crate::FloatNaNMode::Preserve };
     let floating = Column::f64(vec![f64::NAN, 2.0]);
-    assert!(floating.epoch_to_datetime("s").is_err());
+    assert!(floating.epoch_to_datetime(crate::datetime::EpochUnit::Seconds).is_err());
     assert!(matches!(floating.astype(options(crate::DatetimeParseErrors::Raise)), Err(VolasError::InvalidCastValue(_))));
     let fnan = floating.astype(options(crate::DatetimeParseErrors::Coerce)).unwrap();
     assert!(!fnan.is_valid(0) && fnan.is_valid(1) && fnan.null_count() == 1);
@@ -279,11 +274,11 @@ fn epoch_to_datetime_and_to_string_vec() {
         .unwrap();
     assert!(!fnan_r.is_valid(0) && fnan_r.is_valid(1));
     let ina = Column::i64_masked(vec![0, 100], Validity::from_valid_iter(2, [false, true]).unwrap())
-        .epoch_to_datetime("s")
+        .epoch_to_datetime(crate::datetime::EpochUnit::Seconds)
         .unwrap();
     assert!(!ina.is_valid(0) && ina.is_valid(1)); // NA-bit -> NaT, not epoch 0 -> 1970
     let ina_r = Column::i64_masked(vec![5, 0], Validity::from_valid_iter(2, [true, false]).unwrap())
-        .astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
+        .astype(crate::CastTarget::Ingest { unit: crate::datetime::EpochUnit::Seconds, format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
         .unwrap();
     assert!(ina_r.is_valid(0) && !ina_r.is_valid(1));
     // an all-NA float column is all NaT

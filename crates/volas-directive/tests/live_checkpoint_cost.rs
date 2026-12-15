@@ -183,13 +183,13 @@ fn a_single_shared_stale_snapshot_allocates_nothing() {
 fn a_live_checkpoint_allocates_one_shared_owner() {
     let point = Checkpoint::with_raw_in(anchor_binding(7), vec![], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut budget = volas_core::MemoryBudget::host_default();
-    let (shared, calls, _) = measure(|| CheckpointRef::admit_owned(point, 0, &mut budget).unwrap());
+    let (shared, calls, bytes) = measure(|| CheckpointRef::admit_owned(point, 0, &mut budget).unwrap());
     assert_eq!(shared.at, 7);
     assert_eq!(
         calls, 1,
         "a live checkpoint needs no intermediate one-element Vec"
     );
-    assert_eq!(budget.committed(), CheckpointRef::HEADER_BYTES as u128);
+    assert_eq!(budget.committed(), bytes as u128);
     drop(shared);
     assert_eq!(budget.committed(), 0);
 }
@@ -197,16 +197,17 @@ fn a_live_checkpoint_allocates_one_shared_owner() {
 #[test]
 fn dropping_a_cold_checkpoint_frees_its_storage_while_the_budget_survives() {
     let mut budget = MemoryBudget::host_default();
-    let (charged, retained) = allocation::measure_retained(|| {
-        let point = Checkpoint::with_raw_in(anchor_binding(7), vec![], &mut MemoryBudget::host_default()).unwrap();
-        let checkpoint = CheckpointRef::admit_owned(point, 0, &mut budget).unwrap();
-        let charged = budget.committed();
-        drop(checkpoint);
-        charged
+    let (point, proof_bytes) = allocation::measure_retained(|| {
+        Checkpoint::with_raw_in(anchor_binding(7), vec![], &mut MemoryBudget::host_default()).unwrap()
     });
-    assert_eq!(charged, CheckpointRef::HEADER_BYTES as u128);
+    let (checkpoint, resident) = allocation::measure_retained(|| {
+        CheckpointRef::admit_owned(point, 0, &mut budget).unwrap()
+    });
+    assert!(resident > 0);
+    assert_eq!(budget.committed(), resident as u128);
+    let ((), released) = allocation::measure_retained(|| drop(checkpoint));
+    assert_eq!(released, -(resident + proof_bytes));
     assert_eq!(budget.committed(), 0);
-    assert_eq!(retained, 0, "allocator bytes after dropping the checkpoint");
 }
 
 #[test]
@@ -604,7 +605,7 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
     };
     frame.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
     frame
-        .advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |f, s| {
+        .advance_computed_in("ema", &mut volas_core::MemoryBudget::host_default(), |f, s| {
             s.step_words(f, step)?;
             Ok(())
         })
@@ -615,7 +616,7 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
     frame.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let (value, calls, bytes) = measure(|| {
         frame
-            .advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |f, s| {
+            .advance_computed_in("ema", &mut volas_core::MemoryBudget::host_default(), |f, s| {
                 s.step_words(f, step)?;
                 Ok(())
             })
@@ -771,11 +772,11 @@ fn a_foreign_anchor_batch_cannot_partially_publish_to_a_live_frame() {
     let mut budget = MemoryBudget::with_cap(Some(32 * 1024));
     let first = state_at(&live, "ema", 4, vec![8.0]);
     let rejected = state_at(&foreign, "ema", 8, vec![9.0]);
-    let before = live.continuation().unwrap();
+    let before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(live.keep_computed_anchors_in("ema", vec![first.clone(), rejected], &mut budget),
         Err(VolasError::Value(_))));
     assert!(live.computed_anchors_ref("ema").unwrap().nearest(usize::MAX).is_none());
-    assert_eq!(live.continuation().unwrap(), before);
+    assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
     assert_eq!(budget.committed(), 0);
 
     live.keep_computed_anchors_in("ema", vec![first], &mut budget).unwrap();

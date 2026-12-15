@@ -59,7 +59,7 @@ def test_volas_errors_hierarchy_and_exports():
         assert getattr(volas, name) is getattr(errors, name)
 
 
-def test_u1_string_column_export_raises_dtype_error():
+def test_string_column_numeric_and_temporal_exports_raise_dtype_error():
     frame = DataFrame({"a": [1.0, 2.0], "s": ["1.0", "2.0"]})
     for target in ("float64", "int64", "bool", "datetime64[ns]"):
         with pytest.raises(errors.DTypeError) as ei:
@@ -73,7 +73,7 @@ def test_u1_string_column_export_raises_dtype_error():
     np.testing.assert_array_equal(out, -1.0)
 
 
-def test_u3_precision_loss_beyond_2_53_raises_precision_loss_error_not_overflow():
+def test_inexact_float_export_and_magnitude_overflow_raise_distinct_errors():
     big = 2**53 + 1
     df = DataFrame({"x": [big]})
     for op in (
@@ -102,7 +102,7 @@ def test_u3_precision_loss_beyond_2_53_raises_precision_loss_error_not_overflow(
     _assert_exception_classes(ei.value, errors.OutOfBoundsError, OverflowError)
 
 
-def test_u4_from_arrow_unsupported_type_raises_unsupported_dtype_error():
+def test_arrow_duration_import_raises_unsupported_dtype_error():
     dur = pa.array([1, 2], type=pa.duration("s"))
     with pytest.raises(errors.UnsupportedDTypeError) as ei:
         Series.from_arrow(dur)
@@ -115,7 +115,7 @@ def test_u4_from_arrow_unsupported_type_raises_unsupported_dtype_error():
     _assert_exception_classes(ei.value, errors.UnsupportedDTypeError, TypeError)
 
 
-def test_u5_arrow_timestamp_overflow_and_nat_sentinel_raise_out_of_bounds_error():
+def test_arrow_timestamp_overflow_and_nat_sentinel_raise_out_of_bounds_error():
     coarse_overflow = pa.array([10**12], type=pa.timestamp("s"))
     with pytest.raises(errors.OutOfBoundsError) as ei:
         Series.from_arrow(coarse_overflow)
@@ -129,7 +129,7 @@ def test_u5_arrow_timestamp_overflow_and_nat_sentinel_raise_out_of_bounds_error(
 
 @pytest.mark.parametrize("target", ["int64", "int32"])
 @pytest.mark.parametrize("inf_value", [float("inf"), float("-inf")])
-def test_u6_infinity_to_int_raises_out_of_bounds_error(target, inf_value):
+def test_infinity_to_int_raises_out_of_bounds_error(target, inf_value):
     s = DataFrame({"x": [1.0, inf_value]})["x"]
     with pytest.raises(errors.OutOfBoundsError) as ei:
         s.astype(target)
@@ -141,7 +141,7 @@ def test_u6_infinity_to_int_raises_out_of_bounds_error(target, inf_value):
 
 
 @pytest.mark.parametrize("target", ["int64", "int32"])
-def test_u6_present_nan_to_int_raises_invalid_cast_value_error(target):
+def test_present_nan_to_int_raises_invalid_cast_value_error(target):
     s = DataFrame({"x": [1.0, float("nan")]})["x"]
     with pytest.raises(errors.InvalidCastValueError) as ei:
         s.astype(target)
@@ -155,7 +155,7 @@ def test_u6_present_nan_to_int_raises_invalid_cast_value_error(target):
 
 
 @pytest.mark.parametrize("bad_na", ["x", "1.5"])
-def test_u10_float_target_rejects_any_str_na_value_with_dtype_error(bad_na):
+def test_float_target_rejects_any_str_na_value_with_dtype_error(bad_na):
     holes = DataFrame({"x": [1.0, None]})
     with pytest.raises(errors.DTypeError) as ei:
         holes.to_numpy(dtype="float64", na_value=bad_na)

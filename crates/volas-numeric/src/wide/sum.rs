@@ -99,6 +99,28 @@ impl WideExpansion<'_> {
         Ok(())
     }
 
+    pub(crate) fn prepare_accumulation(
+        &mut self, value: Wide, factor: Option<Wide>,
+    ) -> Result<Option<Self>, SpillExhausted> {
+        let capacity = match factor {
+            Some(factor) => super::expansion::product_capacity(&mut self.0, value, factor),
+            None => super::expansion::single_capacity(&mut self.0, value),
+        };
+        Ok(self.0.stage_growth(capacity)?.map(Self))
+    }
+
+    pub(crate) fn commit_accumulation(
+        &mut self, growth: Option<Self>, value: Wide, factor: Option<Wide>,
+    ) {
+        if let Some(growth) = growth {
+            *self = growth;
+        }
+        match factor {
+            Some(factor) => self.try_add_float_product_bounded(value, factor),
+            None => self.try_add_bounded(value),
+        }.expect("prepared expansion capacity");
+    }
+
     pub fn try_add_signed_sum(&mut self, other: &WideExpansion<'_>, sign: f64) -> Result<(), SpillExhausted> {
         for &word in &*other.0 {
             grow_wide(&mut self.0, Wide::new(word.significand * sign, word.power))?;

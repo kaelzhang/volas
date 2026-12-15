@@ -91,7 +91,7 @@ fn derive_slice_and_columns_obey_continue_versus_new_series_coordinates() {
     );
 
     let sub_cont = tail.slice_rows(1, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let sub_new = LiveFrame::new(tail.data_slice(1, 3).unwrap()).unwrap();
+    let sub_new = LiveFrame::new(tail.data_slice_in_budget(1, 3, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert_eq!((sub_cont.origin(), sub_cont.height()), (3, 2));
     assert_eq!((sub_new.origin(), sub_new.height()), (0, 2));
 
@@ -115,7 +115,7 @@ fn derive_slice_and_columns_obey_continue_versus_new_series_coordinates() {
 #[test]
 fn derive_data_handles_cached_and_plain_frames_under_both_modes() {
     let cached = sliced_cached_frame();
-    let data_new = LiveFrame::new(cached.data_slice(1, 4).unwrap()).unwrap();
+    let data_new = LiveFrame::new(cached.data_slice_in_budget(1, 4, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert_eq!(
         data_new.frame().names(),
         &["close".to_string(), "aux".to_string()]
@@ -156,7 +156,7 @@ fn derive_data_handles_cached_and_plain_frames_under_both_modes() {
     .slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     assert!(!plain_sliced.has_computed());
-    let plain_full_new = LiveFrame::new(plain_sliced.data_slice(0, 2).unwrap()).unwrap();
+    let plain_full_new = LiveFrame::new(plain_sliced.data_slice_in_budget(0, 2, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert_eq!((plain_full_new.origin(), plain_full_new.height()), (0, 2));
     let plain_sub_cont = plain_sliced.slice_rows(1, 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((plain_sub_cont.origin(), plain_sub_cont.height()), (3, 1));
@@ -219,7 +219,7 @@ fn all_public_new_series_core_derivations_reset_origin_while_drop_columns_contin
         tail.frame().reset_index(Some("t")).unwrap(),
         tail.frame().tz_localize(Some(Tz::Utc), &mut volas_core::MemoryBudget::host_default()).unwrap(),
         tail.frame().set_index_tz(Tz::Utc).unwrap(),
-        tail.take_data(&[0, 2]).unwrap(),
+        tail.take_data_in_budget(&[0, 2], &mut volas_core::MemoryBudget::host_default()).unwrap(),
         tail.frame().take(&[0, 2]).unwrap(),
     ] {
         let derived = LiveFrame::new(derived_df).unwrap();

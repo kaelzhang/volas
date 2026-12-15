@@ -130,7 +130,7 @@ fn word_sessions_keep_two_committed_rows() {
         }, &mut volas_core::MemoryBudget::host_default()).unwrap();
     }
     let step = |df: &mut LiveFrame, name: &str| {
-        df.advance_computed_in(name, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+        df.advance_computed_in(name, &mut volas_core::MemoryBudget::host_default(), |frame, session| {
             session.step_words(frame, |_, previous, _, trial| {
                 trial.copy_from_slice(previous);
                 Ok(Some(volas_core::Scalar::F64(2.0)))
@@ -212,7 +212,7 @@ fn wide_atr_installs_both_rows_in_one_live_session() {
 }
 
 fn endpoints(frame: &LiveFrame) -> ComputedContinuation {
-    frame.continuation().unwrap().computed.remove(0)
+    frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().computed.remove(0)
 }
 
 fn assert_endpoints(frame: &LiveFrame, oracle: &LiveFrame) {
@@ -228,7 +228,7 @@ fn freeze(frame: &LiveFrame, node: &Ast, name: &str) -> LiveFrame {
     let columns = ["close", name].map(|name| frame.frame().column(name).unwrap().clone()).to_vec();
     LiveFrame::new(DataFrame::new(vec!["close".into(), name.into()], columns, None).unwrap()).unwrap()
         .with_continuation(
-            frame.continuation().unwrap(),
+            frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(),
             |_| Ok((node.clone(), volas_directive::lookback::reach(node))),
             |_, carried| match carried {
                 Carried::State { binding, words } => validate_state_record_by(node, &binding.key,
@@ -366,7 +366,7 @@ fn transactional_ring_preserves_its_endpoints() {
         step: impl FnOnce(&mut RingStep<'_>, usize) -> Result<Option<f64>>,
         fail: bool,
     ) -> Result<Option<volas_core::Scalar>> {
-        frame.advance_computed_in("probe", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+        frame.advance_computed_in("probe", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
             session.step_ring_words(frame, &[LAYOUT], 2, |words, seeds| {
                 assert!(allow_decode, "a live source reopens from its logical spans");
                 seeds[0].tails[0] = Some(RingTail::from_snapshot(words, &[3.0]).unwrap());
@@ -401,7 +401,7 @@ fn transactional_ring_preserves_its_endpoints() {
     }, &mut volas_core::MemoryBudget::host_default()).unwrap();
     frame.append_rows(&input(vec![5.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let frozen = endpoints(&frame);
-    let malformed = frame.advance_computed_in("probe", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    let malformed = frame.advance_computed_in("probe", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         session.step_ring_words(frame, &[LAYOUT], 2, |words, seeds| {
             seeds[0].tails[0] = Some(RingTail::from_snapshot(words, &[3.0]).unwrap());
                 seeds[0].positions = &[0.0, 1.0];

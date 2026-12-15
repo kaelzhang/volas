@@ -23,6 +23,9 @@ See the [DataFrame pandas export](dataframe-api.md#dfto_pandasdtype_backendnumpy
 and [Series pandas export](series-api.md#seriesto_pandasdtype_backendnumpy_nullable---pandasseries)
 for dtype-specific behavior.
 
+See [CSV round trips](dataframe-api.md#csv-round-trips) for CSV read options and
+the limits of text-based export.
+
 `from_pandas` keeps index labels and their name, including in frames containing
 only an index. Import and export preserve an implicit pandas `RangeIndex`,
 including its signed step. Import checks labels:

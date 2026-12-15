@@ -2,6 +2,9 @@
 mod replacement_row;
 use replacement_row::append_replacement;
 
+#[path = "support/allocation.rs"]
+mod allocation;
+
 use std::sync::Arc;
 use volas_core::{
     datetime, BinOp, Buffer, BufferKind, CastTarget, ClipBound, Column, CombineOp, DataFrame,
@@ -170,12 +173,12 @@ fn static_dtype_check_precedes_argument_value_checks() {
     ));
 
     assert!(matches!(
-        CastTarget::Datetime { unit: "bad" }.check(DType::Bool),
+        CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Nanoseconds }.check(DType::Bool),
         Err(VolasError::DType(_))
     ));
     assert!(matches!(
         CastTarget::Ingest {
-            unit: "bad",
+            unit: volas_core::datetime::EpochUnit::Nanoseconds,
             format: None,
             tz: &Tz::Utc,
             errors: DatetimeParseErrors::Raise,
@@ -354,11 +357,10 @@ fn class_a_table_driven_checked_positions_and_ranges_never_panic() {
         let mut d = df.clone();
         let src = df.clone();
         cases.push(("replacement source row", Box::new(move || append_replacement(&mut d, &src, pos).is_err())));
-        let mut d = df.clone();
-        cases.push(("CellWrites::data_row_after", Box::new(move || {
+        let d = df.clone();
+        cases.push(("DataFrame::slice_rows_in_budget", Box::new(move || {
             let mut budget = MemoryBudget::host_default();
-            let writes = d.check_writes(Vec::new(), &mut budget).unwrap();
-            writes.data_row_after(pos).is_err()
+            d.slice_rows_in_budget(pos, pos.saturating_add(1), volas_core::SliceMode::ReadOnly, &mut budget).is_err()
         })));
         cases.push(("RowGroups::new", Box::new(move || RowGroups::new(&[vec![pos]], len).is_err())));
         cases.push(("RowGroups::single", Box::new(move || RowGroups::single(&[pos], len).is_err())));
@@ -480,14 +482,51 @@ fn capacity_arithmetic_and_allocation_admission_have_distinct_errors() {
     assert!(matches!(plan.admit(&mut scope), Err(VolasError::Memory(_))));
 }
 
+#[test]
+fn impossible_capacity_and_actual_reservation_refusals_are_distinct() {
+    use volas_core::column::join::ColumnSegment;
+    use volas_core::materialization::{checked_array_cells, StateWorkspace};
+
+    assert!(matches!(
+        Column::plan_join_segments(&[ColumnSegment::Missing(usize::MAX), ColumnSegment::Missing(1)], DType::I64),
+        Err(VolasError::Overflow(message)) if message.contains("joined column length")
+    ));
+    assert!(matches!(
+        checked_array_cells(&[usize::MAX, 2], size_of::<i64>(), "matrix cells"),
+        Err(VolasError::Overflow(message)) if message.contains("matrix cells")
+    ));
+
+    let mut workspace = StateWorkspace::admit_host("state cells", 0, 8).unwrap();
+    let mut reservation = workspace.claim(1, 8).unwrap();
+    assert!(matches!(
+        reservation.alloc_vec::<u64>(isize::MAX as usize / size_of::<u64>() + 1),
+        Err(VolasError::Overflow(message)) if message.contains("state cells")
+    ));
+    let (result, fired) = allocation::refuse_next_layout(size_of::<u64>(), align_of::<u64>(), || {
+        reservation.alloc_vec::<u64>(1)
+    });
+    assert!(fired);
+    assert!(matches!(result, Err(VolasError::Memory(message)) if message == "cannot reserve 1 state cells"));
+    assert_eq!(reservation.alloc_vec::<u64>(1).unwrap().capacity(), 1);
+
+    let mut budget = MemoryBudget::with_cap(Some(7));
+    let refusal = StateWorkspace::admit("state cells", 0, 8, &mut budget);
+    assert!(matches!(refusal, Err(VolasError::Memory(message)) if message.contains("memory budget")));
+    assert_eq!(budget.committed(), 0);
+}
+
 #[path = "../../test-support/prod_source.rs"]
 mod prod_source;
 
-fn capacity_arithmetic_memory_errors(source: &str) -> Vec<usize> {
+fn capacity_arithmetic_bypasses(source: &str, require_shared_error: bool) -> Vec<usize> {
     use prod_source::Token::{Ident, Punct};
     let tokens = prod_source::tokenize_rust(source);
     tokens.iter().enumerate().filter_map(|(index, &(line, token))| {
-        if !matches!(token, Ident("checked_add" | "checked_mul" | "try_from")) {
+        let array_layout = matches!(
+            tokens.get(index..index + 4),
+            Some([(_, Ident("Layout")), (_, Punct(b':')), (_, Punct(b':')), (_, Ident("array"))])
+        );
+        if !array_layout && !matches!(token, Ident("checked_add" | "checked_mul" | "try_from")) {
             return None;
         }
         let mut error_conversion = false;
@@ -496,6 +535,7 @@ fn capacity_arithmetic_memory_errors(source: &str) -> Vec<usize> {
                 Punct(b';' | b'?') => break,
                 Ident("ok_or_else" | "map_err") => error_conversion = true,
                 Ident("reservation_error") if error_conversion => return Some(line),
+                Ident("Memory" | "Overflow") if error_conversion && require_shared_error => return Some(line),
                 Ident("capacity_overflow") if error_conversion => break,
                 _ => {},
             }
@@ -506,16 +546,23 @@ fn capacity_arithmetic_memory_errors(source: &str) -> Vec<usize> {
 
 #[test]
 fn capacity_error_scan_distinguishes_arithmetic_from_allocator_refusal() {
-    assert_eq!(capacity_arithmetic_memory_errors(
-        "let count = len.checked_add(spare).ok_or_else(|| reservation_error(n, role))?;"
+    assert_eq!(capacity_arithmetic_bypasses(
+        "let count = len.checked_add(spare).ok_or_else(|| reservation_error(n, role))?;", false,
     ), [1]);
-    assert_eq!(capacity_arithmetic_memory_errors(
-        "let count = usize::try_from(bytes).map_err(|_| reservation_error(n, role))?;"
+    assert_eq!(capacity_arithmetic_bypasses(
+        "let count = usize::try_from(bytes).map_err(|_| reservation_error(n, role))?;", false,
     ), [1]);
-    assert!(capacity_arithmetic_memory_errors(
+    assert!(capacity_arithmetic_bypasses(
         "let count = len.checked_add(spare).ok_or_else(|| capacity_overflow(role))?;
-         rows.try_reserve_exact(count).map_err(|_| reservation_error(count, role))?;"
+         rows.try_reserve_exact(count).map_err(|_| reservation_error(count, role))?;", true,
     ).is_empty());
+    for bypass in [
+        "first.checked_add(tail).ok_or_else(|| VolasError :: Overflow(message))?",
+        "Layout :: array::<T>(width).map_err(|failure| reservation_error(width, role))?",
+        "rows.checked_mul(columns).ok_or_else(|| VolasError :: Memory(message))?",
+    ] {
+        assert_eq!(capacity_arithmetic_bypasses(bypass, true), [1], "{bypass}");
+    }
 }
 
 #[test]
@@ -525,7 +572,12 @@ fn production_capacity_arithmetic_uses_the_overflow_variant() {
     prod_source::collect_rs_files(&root, &mut files);
     for path in files.into_iter().filter(|path| !prod_source::is_test_file(path)) {
         let source = prod_source::prod_source(&std::fs::read_to_string(&path).unwrap());
-        let wrong_variants = capacity_arithmetic_memory_errors(&source);
-        assert!(wrong_variants.is_empty(), "{path:?}: arithmetic uses Memory on {wrong_variants:?}");
+        let relative = path.strip_prefix(&root).unwrap();
+        let shared_owner = matches!(
+            relative.to_str(),
+            Some("column/join.rs" | "materialization/state.rs" | "materialization/mod.rs" | "materialization/alloc.rs"),
+        );
+        let wrong_errors = capacity_arithmetic_bypasses(&source, shared_owner);
+        assert!(wrong_errors.is_empty(), "{path:?}: capacity arithmetic bypasses the error owner on {wrong_errors:?}");
     }
 }

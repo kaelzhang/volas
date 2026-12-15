@@ -319,7 +319,8 @@ impl VolasError {
         VolasError::Io(Box::new(IoFailure { errno: error.raw_os_error(), message, path: path.display().to_string() }))
     }
 
-    /// Replace the error's detail message while keeping its domain variant.
+    /// Replace free-form detail while preserving the variant and structured fields.
+    /// Structured value conflicts retain their original detail.
     #[doc(hidden)]
     pub fn with_message(self, message: String) -> Self {
         self.map_message(|_| message)

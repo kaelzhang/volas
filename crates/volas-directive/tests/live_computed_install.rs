@@ -128,7 +128,7 @@ fn rebasing_a_cached_frame_cannot_bypass_position_admission() {
     )
     .unwrap();
     install_col(&mut frame, "signal", Column::f64(vec![2.])).unwrap();
-    let mut snapshot = frame.continuation().unwrap();
+    let mut snapshot = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     snapshot.origin = 1usize << 53;
     snapshot.source_history.spans[0].rows = (1usize << 53)..(1usize << 53) + 1;
     assert!(matches!(
@@ -152,7 +152,7 @@ fn a_cached_frame_keeps_its_origin() {
     .unwrap();
     install_col(&mut frame, "signal", Column::f64(vec![2.])).unwrap();
     assert_eq!(frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap().origin(), 0);
-    let mut snapshot = frame.continuation().unwrap();
+    let mut snapshot = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     snapshot.origin = 1;
     snapshot.source_history.spans[0].rows = 1..2;
     let rebased = frame.with_continuation(snapshot, |_| Ok((dummy_ast(), reach())), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default());

@@ -259,6 +259,31 @@ pub enum Token<'a> {
     Punct(u8),
 }
 
+/// The token range inside a named function's matched braces.
+pub fn function_body(tokens: &[Token<'_>], name: &str) -> Option<std::ops::Range<usize>> {
+    use Token::{Ident, Punct};
+    let signature = tokens.windows(2).position(|pair| pair == [Ident("fn"), Ident(name)])? + 2;
+    let mut groups = 0;
+    let open = tokens[signature..].iter().position(|token| match token {
+        Punct(b'(' | b'[') => { groups += 1; false }
+        Punct(b')' | b']') => { groups -= 1; false }
+        Punct(b'{' | b';') => groups == 0,
+        _ => false,
+    })? + signature;
+    if tokens[open] != Punct(b'{') {
+        return None;
+    }
+    let start = open + 1;
+    let mut depth = 0;
+    let end = tokens[start..].iter().position(|token| match token {
+        Punct(b'{') => { depth += 1; false }
+        Punct(b'}') if depth == 0 => true,
+        Punct(b'}') => { depth -= 1; false }
+        _ => false,
+    })? + start;
+    Some(start..end)
+}
+
 pub fn tokenize_rust(source: &str) -> Vec<(usize, Token<'_>)> {
     let bytes = source.as_bytes();
     let n = bytes.len();

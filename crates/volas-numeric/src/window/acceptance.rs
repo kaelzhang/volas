@@ -18,7 +18,8 @@ fn scalar_windows(
     let row = |i| data[i];
     let budget = SpillBudget::new(1 << 20);
     work("sum", n, || {
-        let mut sum = SlidingSumState::with_budget(None);
+        let spill = SpillBudget::new(1 << 20);
+        let mut sum = SlidingSumState::with_budget(&spill);
         for i in period - 1..n {
             sum.try_step(i, period, n, &row).unwrap();
             if read {
@@ -34,7 +35,8 @@ fn scalar_windows(
         }
     });
     work("wide sum", n, || {
-        let mut sum = SlidingWideSum::new(period);
+        let compact = SlidingWideSum::compact_storage(period).unwrap();
+        let mut sum = SlidingWideSum::try_new(period, compact).unwrap();
         let mut peak = 0;
         for i in 0..n {
             sum.try_step(i, |j| Wide::of(data[j])).unwrap();
@@ -72,7 +74,8 @@ fn scalar_windows(
         });
     }
     work("shifted sums", n, || {
-        let mut sums = SlidingShiftedSums::default();
+        let spill = SpillBudget::new(1 << 20);
+        let mut sums = SlidingShiftedSums::with_budget(&spill);
         let term = |i| Some([data[i]]);
         for i in 0..n {
             let start = (i + 1).saturating_sub(period);
@@ -95,7 +98,7 @@ fn scalar_windows(
         }
     });
     work("variance", n, || {
-        let mut variance = UnanchoredVariance::with_budget(Some(&budget));
+        let mut variance = UnanchoredVariance::with_budget(&budget);
         for i in period - 1..n {
             variance.try_advance(i, period, n, &row).unwrap();
             if read {
@@ -108,7 +111,8 @@ fn scalar_windows(
         }
     });
     work("weighted mean", n, || {
-        let mut sum = SlidingWmaState::with_budget(None);
+        let spill = SpillBudget::new(1 << 20);
+        let mut sum = SlidingWmaState::with_budget(&spill);
         for i in period - 1..n {
             sum.try_step(i, period, data).unwrap();
             if read {
@@ -117,14 +121,15 @@ fn scalar_windows(
         }
     });
     work("linear sums", n, || {
-        let mut sum = SlidingLinearState::default();
+        let spill = SpillBudget::new(1 << 20);
+        let mut sum = SlidingLinearState::with_budget(&spill);
         for i in period - 1..n {
             sum.try_step(i, period, data).unwrap();
             if read {
                 emit(
                     i,
                     "linear sums",
-                    sum.with_sums(|a, b| wide_bits([a.rounded_wide(), b.rounded_wide()])),
+                    sum.with_sums(|a, b| wide_bits([a.try_rounded_wide().unwrap(), b.try_rounded_wide().unwrap()])),
                 );
             }
         }
@@ -175,7 +180,7 @@ fn wide_bits<const K: usize>(values: [Wide; K]) -> Vec<u64> {
 fn paired_windows(data: &[f64], period: usize, emit: &mut impl FnMut(usize, &str, Vec<u64>)) {
     let n = data.len();
     let budget = SpillBudget::new(1 << 20);
-    let mut correlation = SlidingPairState::with_budget(Some(&budget));
+    let mut correlation = SlidingPairState::with_budget(&budget);
     for (i, &value) in data.iter().enumerate() {
         let ((), updates) = measure_statistic_work(2, || {
             if let Some(old) = i.checked_sub(period) {
@@ -204,8 +209,9 @@ fn paired_windows(data: &[f64], period: usize, emit: &mut impl FnMut(usize, &str
         }
     });
     let ((), visits) = measure_statistic_work(8 * n, || {
-        let mut pair = SlidingPairState::with_budget(None);
-        let mut powers = SlidingPowerState::with_budget(None);
+        let spill = SpillBudget::new(1 << 20);
+        let mut pair = SlidingPairState::with_budget(&spill);
+        let mut powers = SlidingPowerState::with_budget(&spill);
         for (i, &value) in data.iter().enumerate() {
             if let Some(old) = i.checked_sub(period) {
                 pair.try_update((data[old], -data[old]), false, true).unwrap();
@@ -235,7 +241,7 @@ fn sliding_owners_bound_work_across_threshold_oscillations() {
         }
     }
     let budget = SpillBudget::new(1 << 20);
-    let mut variance = UnanchoredVariance::with_budget(Some(&budget));
+    let mut variance = UnanchoredVariance::with_budget(&budget);
     for i in 0..64 {
         assert_eq!(
             unbiased_exponent(data[W - 1 + i]).unwrap() - unbiased_exponent(data[i]).unwrap(),
@@ -314,8 +320,9 @@ fn every_sliding_read_matches_every_prefix_bit_for_bit() {
         }
         paired_windows(prefix, W, &mut check);
         let read = |data: &[f64]| {
-            let mut pair = SlidingPairState::with_budget(None);
-            let mut powers = SlidingPowerState::with_budget(None);
+            let spill = SpillBudget::new(1 << 20);
+            let mut pair = SlidingPairState::with_budget(&spill);
+            let mut powers = SlidingPowerState::with_budget(&spill);
             for (i, &value) in data.iter().enumerate() {
                 if let Some(old) = i.checked_sub(W) {
                     pair.try_update((data[old], -data[old]), false, true).unwrap();
@@ -343,7 +350,7 @@ fn variance_replays_skipped_rows_and_supports_both_reads() {
     let data = [0.0, 2.0, 4.0, 6.0, 8.0];
     let row = |i| data[i];
     let budget = SpillBudget::new(1 << 20);
-    let mut variance = UnanchoredVariance::with_budget(Some(&budget));
+    let mut variance = UnanchoredVariance::with_budget(&budget);
     variance.try_advance(2, 3, data.len(), &row).unwrap();
     variance.try_advance(4, 3, data.len(), &row).unwrap();
     let (mean, moment) = variance.try_mean_and_moment().unwrap();
@@ -354,7 +361,7 @@ fn variance_replays_skipped_rows_and_supports_both_reads() {
         (8.0_f64 / 3.0).to_bits()
     );
 
-    let mut direct = UnanchoredVariance::with_budget(Some(&budget));
+    let mut direct = UnanchoredVariance::with_budget(&budget);
     direct.try_advance(4, 3, data.len(), &row).unwrap();
     let (mean, moment) = direct.try_mean_and_moment().unwrap();
     assert_eq!((mean, moment), (Wide::of(6.0), Wide::of(24.0)));

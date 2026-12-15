@@ -3,33 +3,29 @@
 //! Every check that depends only on schema, dtype, index kind, or `AggSpec`
 //! runs here before any empty-input short-circuit.
 
-use volas_core::{DataFrame, IndexKind, MemoryBudget, Result, Tz, VolasError};
+use volas_core::{DataFrame, MemoryBudget, Result, Tz, VolasError};
 
 use crate::agg::AggSpec;
 
-use super::{check_tz_awareness, datetime_index_slice, open_bar_timestamps, FormingBar};
+use crate::time_frame::require_datetime;
+
+use super::{check_tz_awareness, FormingBar};
 
 /// Validate the fine bars of an open period.
 /// Runs index-kind and `spec.check` before the non-empty check.
 pub(super) fn validate_open_bars_input(bars: &DataFrame, spec: &AggSpec) -> Result<Tz> {
-    if !matches!(bars.index().kind(), IndexKind::Datetime(..)) {
-        return Err(VolasError::Value(
-            "an open period needs a DatetimeIndex".into(),
-        ));
-    }
+    let (ts, tz) = require_datetime(bars.index(), false, "an open period needs a DatetimeIndex")?;
     spec.check(bars)?;
-    let (_, tz) = open_bar_timestamps(bars)?;
+    if ts.is_empty() {
+        return Err(VolasError::Value("an open period needs at least one bar".into()));
+    }
     Ok(tz.clone())
 }
 
 /// Validate a zero-row raw seed before constructing or restoring a period.
 /// Runs index-kind and `spec.check` before the zero-row height check.
 pub(super) fn validate_empty_raw_seed_input(seed: &DataFrame, spec: &AggSpec) -> Result<()> {
-    if datetime_index_slice(seed.index()).is_none() {
-        return Err(VolasError::Value(
-            "an empty raw seed needs a DatetimeIndex".into(),
-        ));
-    }
+    require_datetime(seed.index(), true, "an empty raw seed needs a DatetimeIndex")?;
     spec.check(seed)?;
     if seed.height() != 0 {
         return Err(VolasError::Value(
@@ -45,11 +41,9 @@ pub(super) fn validate_seeded_grid_input<'a>(
     data: &'a DataFrame,
     spec: &AggSpec,
 ) -> Result<(&'a Tz, &'a [i64])> {
-    let Some((tz, labels)) = datetime_index_slice(data.index()) else {
-        return Err(VolasError::Value(
-            "period aggregation requires a DatetimeIndex".into(),
-        ));
-    };
+    let (labels, tz) = require_datetime(
+        data.index(), true, "period aggregation requires a DatetimeIndex",
+    )?;
     spec.check(data)?;
     Ok((tz, labels))
 }
@@ -64,23 +58,18 @@ impl FormingBar {
         target_tz: &Tz,
         budget: &mut MemoryBudget,
     ) -> Result<(&'a [i64], &'a Tz)> {
-        let (fine_ts, fine_tz): (&[i64], &Tz) = match fine.index().kind() {
-            IndexKind::Datetime(v, tz) => (v.as_slice(), tz),
-            _ => {
-                return Err(VolasError::Value(
-                    "append to a period-aggregated DataFrame requires a DatetimeIndex".into(),
-                ));
-            }
-        };
+        let (fine_ts, fine_tz) = require_datetime(
+            fine.index(), false, "append to a period-aggregated DataFrame requires a DatetimeIndex",
+        )?;
         check_tz_awareness(fine_tz, target_tz)?;
         match self.raw_bars_or_seed() {
-            None => self.spec.check(fine)?,
+            None if fine.height() == 0 => self.spec.check(fine)?,
             Some(schema_src) if fine.height() == 0 => {
-                let mut check_scope = budget.scope();
-                check_scope.mark_transient();
-                let _ = schema_src.admit_data_rows_in_budget(fine, &mut check_scope)?;
+                budget.transient(|scope| {
+                    schema_src.plan_append_in_window(fine, 0, 0, scope).map(drop)
+                })?;
             }
-            Some(_) => {}
+            _ => {}
         }
         Ok((fine_ts, fine_tz))
     }
@@ -94,18 +83,17 @@ impl FormingBar {
     ) -> Result<()> {
         match self.raw_bars_or_seed() {
             None => {
-                if !matches!(bar.index().kind(), IndexKind::Datetime(..)) {
-                    return Err(VolasError::Value(
-                        "an open period needs a DatetimeIndex".into(),
-                    ));
-                }
+                require_datetime(bar.index(), false, "an open period needs a DatetimeIndex")?;
                 self.spec.check(bar)
             }
             Some(schema_src) => {
-                let mut check_scope = budget.scope();
-                check_scope.mark_transient();
-                let _ = schema_src.admit_data_rows_in_budget(bar, &mut check_scope)?;
-                Ok(())
+                budget.transient(|scope| {
+                    if bar.height() == 0 {
+                        schema_src.plan_append_in_window(bar, 0, 0, scope).map(drop)
+                    } else {
+                        schema_src.admit_data_rows_in_budget(bar, scope).map(drop)
+                    }
+                })
             }
         }
     }

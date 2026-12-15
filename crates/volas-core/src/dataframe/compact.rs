@@ -31,12 +31,10 @@ impl DataFrame {
         mode: SliceMode,
         budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        let start = start.min(self.height);
-        let end = end.max(start).min(self.height);
+        let kept = crate::bounds::check_range(start, end, self.height, "frame row range")?;
         if mode == SliceMode::ReadOnly && start == 0 && end == self.height {
             return self.same_schema(self.columns.clone(), Arc::clone(&self.index));
         }
-        let kept = end - start;
         let spare = match mode {
             SliceMode::ReadOnly => 0,
             SliceMode::LiveAppend => kept,

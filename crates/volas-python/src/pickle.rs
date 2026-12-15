@@ -19,7 +19,7 @@ use crate::series::PySeries;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PyString};
 use volas_core::{
-    Column, ColumnView, DataFrame, Index, IndexKind, Series, Tz, VolasError,
+    Column, ColumnView, DataFrame, Index, IndexKind, MemoryBudget, Series, Tz, VolasError,
 };
 use volas_directive::live::namespace::{validate_column_names, ColumnRole};
 use volas_directive::live::{LiveContinuation, LiveFrame, Reach, WindowState};
@@ -35,9 +35,12 @@ use crate::pickle_continuation::{
 };
 use crate::sequence::sequence_iter;
 
+mod heap;
+use heap::PickleHeap;
+
 /// Integrity markers for the current wire schema.
 const FORMAT: &str = "volas";
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 
 pub(crate) fn malformed(what: &str) -> PyErr {
     crate::errors::val_err(format!("invalid volas pickle: {what}"))
@@ -254,101 +257,106 @@ fn rebind(
     Ok((bound, reach, key))
 }
 
-fn pickle_column_bytes(column: &Column) -> u128 {
+fn pickle_column_bytes(column: &Column, layout: &crate::pyheap::Layout) -> u128 {
     let valid = if column.has_missing() {
         column.len() as u128
     } else {
         0
     };
-    column.storage_bytes().saturating_add(valid)
+    let payload = match column.view() {
+        ColumnView::Str(values, validity) => layout.text_list_bytes(
+            values.len(),
+            (0..values.len()).filter(|&i| validity.is_valid(i)).map(|i| values.get(i)),
+        ),
+        _ => column.storage_bytes(),
+    };
+    payload.saturating_add(valid)
 }
 
-fn pickle_index_bytes(index: &Index, height: usize) -> u128 {
-    if index.range_parameters().is_some() {
-        0
-    } else {
-        index.slice_bytes(0, height)
+fn pickle_index_bytes(index: &Index, height: usize, layout: &crate::pyheap::Layout) -> u128 {
+    match index.kind() {
+        IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
+        IndexKind::Str(values) => layout.text_list_bytes(values.len(), values.iter()),
+        _ => index.slice_bytes(0, height),
     }
 }
 
-fn pickle_frame_bytes(frame: &DataFrame) -> u128 {
-    let cols = volas_core::sum_column_bytes(frame.columns(), pickle_column_bytes);
-    let idx = pickle_index_bytes(frame.index(), frame.height());
-    let names: u128 = frame.names().iter().map(|n| n.len() as u128).sum();
+fn pickle_frame_bytes(frame: &DataFrame, layout: &crate::pyheap::Layout) -> u128 {
+    let cols = volas_core::sum_column_bytes(frame.columns(), |column| pickle_column_bytes(column, layout));
+    let idx = pickle_index_bytes(frame.index(), frame.height(), layout);
+    let names = layout.text_list_bytes(frame.width(), frame.names().iter().map(String::as_str));
     cols.saturating_add(idx).saturating_add(names)
 }
 
 fn pickle_checkpoint_words(
     frame: &DataFrame,
     continuation: &LiveContinuation,
-    open: Option<&DataFrame>,
+    (open, metadata): (Option<&DataFrame>, u128),
+    layout: &crate::pyheap::Layout,
+    budget: &mut MemoryBudget,
 ) -> PyResult<Vec<Option<Vec<f64>>>> {
-    use volas_core::materialization::{MaterializationPlan, MemoryBudget};
-
-    let mut resident = pickle_frame_bytes(frame);
+    let encoded_column_bytes = |column: &Column| pickle_column_bytes(column, layout);
+    let mut resident = pickle_frame_bytes(frame, layout);
     resident = resident.saturating_add(volas_core::sum_column_bytes(
         continuation.lead.iter().map(|(_, c)| c),
-        pickle_column_bytes,
+        encoded_column_bytes,
     ));
     let count = continuation.computed.len();
     let mut bytes = count as u128 * size_of::<Option<Vec<f64>>>() as u128;
     for c in &continuation.computed {
-        for state in c.state.iter().chain(&c.state_before_last) {
-            resident = resident.saturating_add(state.words.capacity() as u128 * 8);
-        }
         if let Some(cp) = &c.checkpoint {
             if let Some(words) = &cp.state {
                 bytes = bytes.saturating_add(std::mem::size_of_val(&**words) as u128);
             }
             resident = resident.saturating_add(volas_core::sum_column_bytes(
                 cp.raw.iter().map(|(_, col)| col).chain(cp.stage_history().iter().map(|stage| &stage.input)),
-                pickle_column_bytes,
+                encoded_column_bytes,
             ));
-            resident = resident.saturating_add(cp.stage_history().iter().map(|stage| {
-                stage.positions.len() as u128 * size_of::<usize>() as u128
-            }).sum::<u128>());
         }
     }
     if let Some(bars) = open {
-        resident = resident.saturating_add(pickle_frame_bytes(bars));
+        resident = resident.saturating_add(pickle_frame_bytes(bars, layout));
     }
-    let mut layout = MaterializationPlan::new("pickle state bytes", frame.height());
-    let slot = layout.push_workspace(0, resident.saturating_add(bytes));
-    let mut budget = MemoryBudget::host_default();
     let mut scope = budget.scope();
-    let mut admitted = layout.admit(&mut scope).map_err(pyerr)?;
-    let space = admitted
-        .workspace(slot)
-        .map_err(pyerr)?
-        .with_resident(resident);
-    let mut copies = space.alloc_vec(count, 0).map_err(pyerr)?;
-    let mut live = copies.capacity() as u128 * size_of::<Option<Vec<f64>>>() as u128;
+    scope.charge_persistent(
+        frame.height(), resident.saturating_add(bytes).saturating_add(metadata), "pickle state bytes",
+    ).map_err(pyerr)?;
+    let mut copies = volas_core::reserve_rows(count, "pickle checkpoint words").map_err(pyerr)?;
     for column in &continuation.computed {
         let words = column
             .checkpoint
             .as_ref()
             .and_then(|cp| cp.state.as_deref());
         let copy = if let Some(words) = words {
-            let mut copy = space.alloc_vec(words.len(), live).map_err(pyerr)?;
+            let mut copy = volas_core::reserve_rows(words.len(), "pickle checkpoint words").map_err(pyerr)?;
             copy.extend_from_slice(words);
-            live += copy.capacity() as u128 * 8;
             Some(copy)
         } else {
             None
         };
         copies.push(copy);
     }
-    admitted.finish();
     scope.commit();
     Ok(copies)
 }
 
 impl PyDataFrame {
     fn pickle_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.pickle_state_in(py, &mut MemoryBudget::host_default())
+    }
+
+    fn pickle_state_in<'py>(&self, py: Python<'py>, budget: &mut MemoryBudget) -> PyResult<Bound<'py, PyDict>> {
         let frame = self.inner.frame();
-        let continuation = self.inner.continuation().map_err(pyerr)?;
-        let open_bars = self.tf.as_ref().and_then(|tf| tf.bars());
-        let checkpoint_words = pickle_checkpoint_words(frame, &continuation, open_bars)?;
+        let continuation = self.inner.continuation(budget).map_err(pyerr)?;
+        let tf = self.tf.as_ref().map(|tf| {
+            let snapshot = tf.snapshot();
+            let spec = snapshot.spec.assignments();
+            (snapshot, spec)
+        });
+        let heap = PickleHeap::new(py)?;
+        let metadata = heap.frame(frame, &continuation, tf.as_ref().map(|(tf, spec)| (tf, spec)), self.inner.window())?;
+        let open_bars = tf.as_ref().and_then(|(snapshot, _)| snapshot.open_bars);
+        let checkpoint_words = pickle_checkpoint_words(frame, &continuation, (open_bars, metadata), heap.layout(), budget)?;
         let LiveContinuation {
             origin,
             stale_by_write,
@@ -372,20 +380,20 @@ impl PyDataFrame {
                 .map(|(column, checkpoint)| write_computed(py, column, checkpoint))
                 .collect::<PyResult<Vec<_>>>()?,
         )?;
-        let time_frame = match &self.tf {
-            Some(tf) => {
+        let time_frame = match tf {
+            Some((tf, cumulators)) => {
                 let volas_time::FormingBarSnapshot {
                     time_frame: tf_frame,
-                    spec: cumulators,
                     open_bars: open,
                     empty_raw_seed,
-                } = tf.snapshot();
+                    ..
+                } = tf;
                 let volas_time::AggSpecSnapshot {
                     default,
                     ohlcv_defaults,
                     by_name,
                     options,
-                } = cumulators.assignments();
+                } = cumulators;
                 let held = PyDict::new(py);
                 held.set_item("label", tf_frame.label())?;
                 held.set_item("default", default.name())?;
@@ -441,6 +449,13 @@ impl PyDataFrame {
     fn from_pickle_state(
         state: &Bound<'_, PyDict>,
         budget: &mut PickleBudget,
+    ) -> PyResult<PyDataFrame> {
+        budget.restore(|budget| Self::decode_frame(state, budget))
+    }
+
+    fn decode_frame(
+        state: &Bound<'_, PyDict>,
+        budget: &mut PickleBudget<'_>,
     ) -> PyResult<PyDataFrame> {
         // Phase 1: admit every structure, invariant and cumulative byte budget before
         // copying or allocating any payload buffer.
@@ -712,6 +727,15 @@ impl PyDataFrame {
             None => LiveFrame::new(frame),
         }
         .map_err(pyerr)?;
+        let tf = tf_materialized
+            .map(|(time_frame, spec, bars, last_ts, reservation)| {
+                budget.materialize(|budget| {
+                    FormingBar::from_restored(time_frame, spec, bars, last_ts, reservation, budget)
+                        .map(Box::new)
+                        .map_err(pyerr)
+                })
+            })
+            .transpose()?;
         let inner = budget.finish_live(|reservation, budget| {
             live.with_continuation(
                 continuation,
@@ -724,15 +748,6 @@ impl PyDataFrame {
                 budget,
             ).map_err(pyerr)
         })?;
-        let tf = tf_materialized
-            .map(|(time_frame, spec, bars, last_ts, reservation)| {
-                budget.materialize(|budget| {
-                    FormingBar::from_restored(time_frame, spec, bars, last_ts, reservation, budget)
-                        .map(Box::new)
-                        .map_err(pyerr)
-                })
-            })
-            .transpose()?;
         Ok(Self::from_parts(inner, tf))
     }
 }
@@ -783,8 +798,11 @@ impl PySeries {
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
-        let bytes = pickle_column_bytes(self.inner.data())
-            .saturating_add(pickle_index_bytes(self.inner.index(), self.inner.len()));
+        let heap = PickleHeap::new(py)?;
+        let layout = heap.layout();
+        let bytes = pickle_column_bytes(self.inner.data(), layout)
+            .saturating_add(pickle_index_bytes(self.inner.index(), self.inner.len(), layout))
+            .saturating_add(heap.series(&self.inner));
         volas_core::admit_bytes(self.inner.len(), bytes, "pickle state bytes").map_err(pyerr)?;
         let state = state_of(py, "Series")?;
         state.set_item("name", self.inner.name())?;
@@ -814,9 +832,10 @@ impl PyRow {
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
+        let heap = PickleHeap::new(py)?;
         volas_core::admit_bytes(
             self.inner.height(),
-            pickle_frame_bytes(&self.inner),
+            pickle_frame_bytes(&self.inner, heap.layout()).saturating_add(heap.row(&self.inner)),
             "pickle state bytes",
         )
         .map_err(pyerr)?;
@@ -833,6 +852,8 @@ impl PyTimestamp {
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
+        let heap = PickleHeap::new(py)?;
+        volas_core::admit_bytes(1, heap.timestamp(self.ns, &self.tz), "pickle state bytes").map_err(pyerr)?;
         let state = state_of(py, "Timestamp")?;
         state.set_item("ns", self.ns)?;
         state.set_item("tz", tz_state(&self.tz))?;

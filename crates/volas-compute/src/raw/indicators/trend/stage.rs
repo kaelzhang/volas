@@ -176,27 +176,6 @@ impl MaStage {
         }
     }
 
-    /// Run a dependent calculation before publishing this stage's next state. Its caller
-    /// has admitted `state` and `next` as this stage's words.
-    pub(in crate::raw::indicators) fn step_then<T>(
-        &self, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64],
-        budget: &volas_numeric::SpillBudget,
-        then: impl FnOnce(f64) -> Result<Option<T>, volas_numeric::SpillExhausted>,
-    ) -> Result<Option<T>, volas_numeric::SpillExhausted> {
-        debug_assert!(self.period > 0 && state.len() == self.state_len() && next.len() == state.len());
-        match self.kind {
-            MaKind::Recursive(kind) => kind.step_then(self.period, term(row), state, next, budget, then),
-            MaKind::Finite(_) => {
-                let mut words = [0.0; super::cascade::TRIMA_STATE_WORDS];
-                let staged = &mut words[..next.len()];
-                let Some(value) = self.step(row, term, state, staged, budget)? else { return Ok(None); };
-                let Some(result) = then(value)? else { return Ok(None); };
-                next.copy_from_slice(staged);
-                Ok(Some(result))
-            }
-        }
-    }
-
     /// State before the first row, at absolute position `origin`.
     /// The available `rows` must be enough to hold any recursive seed.
     pub fn initial(&self, rows: usize, origin: usize) -> Option<Vec<f64>> {
@@ -279,44 +258,44 @@ impl MaStage {
     /// activities. Its input tail remains in price units until seeding.
     #[cold]
     fn seed_wide_ppo(
-        self, kind: RecursiveKind, prior: &[f64], input: f64, kernel: &mut [f64],
-    ) -> Option<(f64, volas_numeric::scale::ScalePower)> {
+        self, kind: RecursiveKind, prior: &[f64], input: f64, kernel: &mut [f64], spill: &volas_numeric::SpillBudget,
+    ) -> Result<Option<(f64, volas_numeric::scale::ScalePower)>, volas_numeric::SpillExhausted> {
         use volas_numeric::scale::ScaledState;
         use volas_numeric::wide::Wide;
 
         let inputs = prior.iter().copied().chain(std::iter::once(input)).map(Wide::of);
         let p = self.period;
-        Some(match kind {
+        Ok(Some(match kind {
             RecursiveKind::Ema => {
-                let (_, values) = crate::raw::kernels::cascade_warmup_wide(inputs, [p], false)?;
+                let Some((_, values)) = crate::raw::kernels::cascade_warmup_wide(inputs, [p], false, spill)? else { return Ok(None); };
                 let seeded = ScaledState::from_wide_decay(values);
                 let [value] = seeded.words();
                 Smoothed::plain(value).write_snapshot(kernel);
                 (value, seeded.scale())
             }
             RecursiveKind::Dema => {
-                let (_, values) = crate::raw::kernels::cascade_warmup_wide(inputs, [p; 2], false)?;
+                let Some((_, values)) = crate::raw::kernels::cascade_warmup_wide(inputs, [p; 2], false, spill)? else { return Ok(None); };
                 let seeded = ScaledState::from_wide_decay(values);
                 let [a, b] = seeded.words();
                 kernel.copy_from_slice(&[a, b]);
                 (super::cascade::dema_of(a, b), seeded.scale())
             }
             RecursiveKind::Tema => {
-                let (_, values) = crate::raw::kernels::cascade_warmup_wide(inputs, [p; 3], false)?;
+                let Some((_, values)) = crate::raw::kernels::cascade_warmup_wide(inputs, [p; 3], false, spill)? else { return Ok(None); };
                 let seeded = ScaledState::from_wide_decay(values);
                 let [a, b, c] = seeded.words();
                 kernel.copy_from_slice(&[a, b, c]);
                 (super::cascade::tema_of(a, b, c), seeded.scale())
             }
             RecursiveKind::T3 => {
-                let (_, values) = crate::raw::kernels::cascade_warmup_wide(inputs, [p; 6], true)?;
+                let Some((_, values)) = crate::raw::kernels::cascade_warmup_wide(inputs, [p; 6], true, spill)? else { return Ok(None); };
                 let seeded = ScaledState::from_wide_decay(values);
                 let words = seeded.words();
                 kernel.copy_from_slice(&words);
                 (super::cascade::t3_seed_value(p, &words), seeded.scale())
             }
-            _ => return None,
-        })
+            _ => return Ok(None),
+        }))
     }
 
     /// Evaluate this stage's current output as a `Wide` value from its carried state,
@@ -522,41 +501,52 @@ impl RecursiveKind {
         self, period: usize, data: &[f64], kernel: &mut [f64],
         budget: &volas_numeric::SpillBudget,
     ) -> Result<Option<f64>, volas_numeric::SpillExhausted> {
-        let (captured, value) = match self {
+        let value = match self {
             Self::Ema => {
-                let Some(state) = super::ema_final_state(data, period) else { return Ok(None); };
-                let Some(value) = SmoothingCodec::ema(period).restore(&state).map(|s| s.value()) else { return Ok(None); };
-                (state, value)
+                let Some(state) = SmoothingCodec::ema(period).capture(data) else { return Ok(None); };
+                state.live.write_snapshot(kernel);
+                state.value()
             }
             Self::Dema => {
-                let Some(state) = super::dema_final_state(data, period) else { return Ok(None); };
-                let value = super::cascade::dema_of(state[0], state[1]);
-                (state, value)
+                let Some(state) = crate::raw::kernels::ema_cascade_final::<2>(data, period) else { return Ok(None); };
+                kernel.copy_from_slice(&state);
+                super::cascade::dema_of(state[0], state[1])
             }
             Self::Tema => {
-                let Some(state) = super::tema_final_state(data, period) else { return Ok(None); };
-                let value = super::cascade::tema_of(state[0], state[1], state[2]);
-                (state, value)
+                let Some(state) = crate::raw::kernels::ema_cascade_final::<3>(data, period) else { return Ok(None); };
+                kernel.copy_from_slice(&state);
+                super::cascade::tema_of(state[0], state[1], state[2])
             }
             Self::Kama => {
                 let Some(state) = super::kama_final_state(data, period, budget)? else { return Ok(None); };
-                let value = state[0];
-                (state, value)
+                kernel.copy_from_slice(&state);
+                state[0]
             }
             Self::Mama => {
-                let Some(state) = crate::raw::indicators::hilbert::mama_final_state(data, 0.5, 0.05) else { return Ok(None); };
-                let Some(value) = crate::raw::indicators::hilbert::mama_value_from_state(&state) else { return Ok(None); };
-                (state, value)
+                use crate::raw::indicators::hilbert::mama_seed_scaled;
+                let Ok(prices) = data.try_into() else { return Ok(None); };
+                let Ok(words) = kernel.try_into() else { return Ok(None); };
+                let (value, scale) = mama_seed_scaled(prices, 0.5, 0.05, words);
+                scale.unscale(value)
             }
             Self::T3 => {
-                let Some(state) = super::t3_final_state(data, period) else { return Ok(None); };
-                let Ok(arr): std::result::Result<[f64; 6], _> = state.as_slice().try_into() else { return Ok(None); };
-                let value = super::cascade::t3_of(period, 0.7, &arr);
-                (state, value)
+                let Some(state) = t3_activity(data, period) else { return Ok(None); };
+                kernel.copy_from_slice(&state);
+                super::cascade::t3_of(period, 0.7, &state)
             }
         };
-        kernel.copy_from_slice(&captured);
         Ok(Some(value))
+    }
+}
+
+/// Fixed-size T3 activity used by the ordinary recursive seed.
+pub(crate) fn t3_activity(data: &[f64], period: usize) -> Option<[f64; 6]> {
+    use crate::raw::smoothing::{ema_k, weighted_prices_in_range, Weighted};
+    let stage = Weighted::new(ema_k(period));
+    if weighted_prices_in_range(data.iter().copied()) {
+        kernels::cascade_final(data, period, move |prev, price| stage.plain(prev, price))
+    } else {
+        kernels::cascade_final(data, period, move |prev, price| stage.step(prev, price))
     }
 }
 

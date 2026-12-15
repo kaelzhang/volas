@@ -743,16 +743,16 @@ fn rewriting_a_cached_column_from_row_zero_keeps_a_first_present_position_before
         .unwrap();
     let mut frame = source.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
-        frame.continuation().unwrap().computed[0].first_present,
+        frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().computed[0].first_present,
         Some(0)
     );
     update_computed_tail(&mut frame, "signal", 0, &nullable_f64([None, Some(7.)])).unwrap();
-    let continuation = frame.continuation().unwrap();
+    let continuation = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(continuation.computed[0].since, 2);
     assert_eq!(continuation.computed[0].first_present, Some(3));
 
     let fresh_slice = source.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let mut carried = fresh_slice.continuation().unwrap();
+    let mut carried = fresh_slice.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     carried.computed[0].first_present = None;
     let inner = fresh_slice.frame();
     let mut fresh = LiveFrame::new(
@@ -777,7 +777,7 @@ fn rewriting_a_cached_column_from_row_zero_keeps_a_first_present_position_before
     .unwrap();
     update_computed_tail(&mut fresh, "signal", 0, &nullable_f64([None, Some(7.)])).unwrap();
     assert_eq!(
-        fresh.continuation().unwrap().computed[0].first_present,
+        fresh.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().computed[0].first_present,
         Some(3)
     );
 }

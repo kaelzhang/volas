@@ -124,7 +124,9 @@ pub fn same_binding_lineage(mut left: &str, mut right: &str) -> bool {
         *key = rest.get(len..)?;
         Some(value)
     }
-    let numeric = |dtype: &str| matches!(dtype, "int32" | "int64" | "float32" | "float64");
+    let numeric = |name: &str| {
+        DType::ALL.iter().any(|dtype| dtype.is_numeric() && dtype.name() == name)
+    };
     let head = field(&mut left);
     if head.is_none() || head != field(&mut right) {
         return false;
@@ -194,7 +196,7 @@ pub(crate) fn applicable(
     frame: Frame<'_>, node: &Ast, since: usize, point: &Checkpoint,
 ) -> Result<bool> {
     let proven = match frame.proof() {
-        Some(proof) => proof.proves_checkpoint(point.binding()),
+        Some(proof) => proof.proves_checkpoint_record(point),
         None => {
             let binding = point.binding();
             binding.source == SourceGeneration::standalone()
@@ -237,8 +239,10 @@ pub fn validate_checkpoint_record(
         }
         return state::validate_state_record_by(node, key, options, since, binding, words.len(), |i| words[i]);
     }
-    if !raw_checkpoint_supported(node, options)
-        || (point.observation_positions().is_some() && !crate::exec_resume::window_history::validate(node, options, point))
+    let packed = point.observation_positions().is_some();
+    if !super::raw_checkpoint_extent_is_valid(node, options, point.raw_rows, packed)
+        || !point.valid_record()
+        || packed && !crate::exec_resume::window_history::validate(node, options, point)
     {
         return Err(invalid());
     }

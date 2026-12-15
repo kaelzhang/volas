@@ -16,7 +16,7 @@ impl LiveFrame {
             VolasError::Shape(format!("lead of {take} rows exceeds origin {}", target.origin))
         })?;
         let lead_range = (lead.to - take)..lead.to;
-        let out_rows = target.frame.height().checked_add(take).ok_or_else(|| VolasError::Overflow("lead rows".into()))?;
+        let out_rows = target.frame.height().checked_add(take).ok_or_else(|| volas_core::materialization::capacity_overflow("lead rows"))?;
         WindowState::admit_origin(origin, out_rows, false)?;
         let mut scope = budget.scope();
         let source = self.source_for_selection(&self.computed, origin, out_rows, 0, &mut scope)?;
@@ -49,7 +49,7 @@ impl LiveFrame {
                     match cast {
                         Ok(cast) if crate::live::computed::same_indicator_f64_prefix(&held, &cast, take) => {
                             let existing = held.allocated_bytes();
-                            let both = volas_core::DataFrame::allocated_storage_bytes([&held, &cast], None);
+                            let both = volas_core::DataFrame::allocated_storage_bytes_in_budget([&held, &cast], None, &mut cast_scope)?;
                             cast_scope.charge_persistent(take, both - existing, "exact lead cast")?;
                             Some(cast)
                         }
@@ -115,7 +115,7 @@ pub(crate) fn lead_frame_in(
         return frame.try_clone(&mut budget);
     };
     let take = rows.min(lead.len());
-    let out_rows = frame.frame.height().checked_add(take).ok_or_else(|| VolasError::Overflow("lead rows".into()))?;
+    let out_rows = frame.frame.height().checked_add(take).ok_or_else(|| volas_core::materialization::capacity_overflow("lead rows"))?;
     let mut budget = workspace.sub_budget(out_rows, resident)?;
     frame.led_in(frame, rows, &mut budget)
 }

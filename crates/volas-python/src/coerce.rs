@@ -2,7 +2,7 @@
 
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 
-use pyo3::exceptions::{PyOverflowError, PyTypeError};
+use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 use volas_core::{datetime, CastTarget, Column, DType, FloatNaNMode, Validity};
@@ -203,14 +203,14 @@ pub(crate) fn parse_dtype(s: &str) -> PyResult<DType> {
 /// The epoch unit a `datetime64[...]` dtype string implies, or `None` when `s` is
 /// not a datetime dtype. Bare `datetime` / `datetime64` / `datetime64[ns]` mean
 /// nanoseconds; `datetime64[s|ms|us]` carry their own unit (pandas-aligned).
-pub(crate) fn datetime_unit_of(s: &str) -> Option<&'static str> {
+pub(crate) fn datetime_unit_of(s: &str) -> Option<datetime::EpochUnit> {
     use volas_core::datetime::EpochUnit;
 
     if matches!(s, "datetime" | "datetime64") {
-        return Some(EpochUnit::Nanoseconds.as_str());
+        return Some(EpochUnit::Nanoseconds);
     }
     let unit = s.strip_prefix("datetime64[")?.strip_suffix(']')?;
-    EpochUnit::parse(unit).ok().map(EpochUnit::as_str)
+    EpochUnit::parse(unit).ok()
 }
 
 /// Parse a pandas-style `astype` dtype string into the core cast target shared by
@@ -312,29 +312,16 @@ pub(crate) fn expect_list<'a, 'py>(raw: &'a Bound<'py, PyAny>, source: &str) -> 
 ///
 /// NumPy expands both before the column is read — the mask (a flag a cell, made when the
 /// array has none) and a copy of the data — so a cell's value and flag are admitted first.
-pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-
+pub(crate) fn masked_array_column(
+    v: &Bound<'_, PyAny>, budget: &volas_core::MemoryBudget,
+) -> PyResult<Option<Column>> {
     match crate::masked_array::MaskedArrayPlan::inspect(v, FloatNaNMode::Preserve)? {
-        Some(plan) => plan
-            .build(CoerceDepth::ROOT, volas_core::MemoryBudget::host_default(), None)
-            .map(Some),
+        Some(plan) => {
+            let child = budget.workspace(crate::masked_array::NUMPY_MASKED)
+                .sub_budget(0, 0).map_err(pyerr)?;
+            plan.build(CoerceDepth::ROOT, child, None).map(Some)
+        }
         None => Ok(None),
-    }
-}
-
-/// A converter's outcome for a value: `Some` what it converted to, `None` when the
-/// converter does not apply to the value — pyo3 reports a value of another type as
-/// `TypeError` and a number out of the target's range as `OverflowError` — and any
-/// other error unchanged: one raised by the value's own code while it was converted
-/// (`__float__`, `__index__`, `__iter__` …) is the caller's error, never a reason to
-/// try the next converter.
-pub(crate) fn applies<T>(converted: PyResult<T>) -> PyResult<Option<T>> {
-    match converted {
-        Ok(value) => Ok(Some(value)),
-        Err(error) => Python::attach(|py| {
-            let mismatch = error.is_instance_of::<PyTypeError>(py) || error.is_instance_of::<PyOverflowError>(py);
-            if mismatch { Ok(None) } else { Err(error) }
-        }),
     }
 }
 

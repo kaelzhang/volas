@@ -203,28 +203,35 @@ def test_reintroduced_ohlcv_columns_use_the_default_on_append(operation, name, v
         assert frame['renamed'].to_list() == [10., values[0] if override else expected]
 
 
-@pytest.mark.parametrize(('missing', 'error'), [
-    ('ohlcv_defaults', r'invalid time frame record fields'),
-    ('volume', r'aggregation spec.*missing OHLCV assignment.*volume'),
-])
-def test_time_frame_restore_rejects_incomplete_aggregator_snapshots(missing, error):
+def test_time_frame_restore_requires_the_ohlcv_policy_flag():
     source = DataFrame({'volume': [1.]}, index=_timestamps(0), time_frame='5m')
     restore, (state,) = source.__reduce__()
-    held = state['time_frame']
-    if missing == 'ohlcv_defaults':
-        held.pop('ohlcv_defaults', None)
-    else:
-        held['by_name'] = [(name, agg) for name, agg in held['by_name'] if name != missing]
-    with pytest.raises(ValueError, match=error):
+    state['time_frame'].pop('ohlcv_defaults')
+    with pytest.raises(ValueError, match=r'invalid time frame record fields'):
         restore(state)
 
 
-@pytest.mark.parametrize(('name', 'agg'), [('a', 'sum'), ('a', 'last'), ('volume', 'first')])
+def test_time_frame_snapshot_keeps_an_explicit_default_equal_override():
+    source = DataFrame({'volume': [1.]}, index=_timestamps(0), time_frame='5m',
+                       cumulators={'volume': 'sum'})
+    restore, (state,) = source.__reduce__()
+    assert state['time_frame']['by_name'] == [('volume', 'sum')]
+    assert state['time_frame']['ohlcv_defaults'] is True
+    assert restore(state)['volume'].to_list() == [1.0]
+
+    implicit = DataFrame({'volume': [1.]}, index=_timestamps(0), time_frame='5m')
+    load_implicit, (implicit_state,) = implicit.__reduce__()
+    assert implicit_state['time_frame']['by_name'] == []
+    restored = load_implicit(implicit_state)
+    restored.append(DataFrame({'volume': [2.]}, index=_timestamps(1)))
+    assert restored['volume'].to_list() == [3.0]
+
+
+@pytest.mark.parametrize(('name', 'agg'), [('a', 'sum'), ('a', 'last'), ('volume', 'first'), ('volume', 'sum')])
 def test_time_frame_restore_rejects_overrides_for_absent_columns(name, agg):
     source = DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m')
     restore, (state,) = source.__reduce__()
     held = state['time_frame']
-    # The snapshot already contains the five OHLCV defaults.
     held['by_name'] = [(col, rule) for col, rule in held['by_name'] if col != name]
     held['by_name'].append((name, agg))
     with pytest.raises(ValueError, match=rf'(?:cumulators|aggregation spec): column "{name}" does not exist in the frame'):

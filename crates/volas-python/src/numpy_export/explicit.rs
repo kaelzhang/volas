@@ -189,6 +189,43 @@ pub(crate) struct ExplicitExport<'py> {
     plan: ExportPlan,
 }
 
+/// Metadata and fill validation shared by single-column and frame exports.
+pub(crate) struct ExplicitTarget<'py> {
+    requested: Bound<'py, PyArrayDescr>,
+    target: ExportTarget,
+    infer: bool,
+    fill: Option<Bound<'py, PyAny>>,
+    unresolved_fill: Option<Bound<'py, PyAny>>,
+}
+
+impl<'py> ExplicitTarget<'py> {
+    pub(crate) fn prepare(
+        py: Python<'py>,
+        dtype: &Bound<'py, PyAny>,
+        na_value: Option<&Bound<'py, PyAny>>,
+        dtypes: impl IntoIterator<Item = volas_core::DType>,
+    ) -> PyResult<Self> {
+        let requested = requested_descr(py, dtype)?;
+        let target = ExportTarget::of(&requested)?;
+        let infer = requested.itemsize() == 0 || flexible::generic_time_unit(&requested)?;
+        if infer {
+            crate::export_target::prepare_fill(&requested, na_value, true)?;
+        }
+        crate::export_target::admit_dtypes(&requested, dtypes.into_iter().map(|dtype| (dtype, None)), |_| {
+            format!("cannot convert a string column to {dtype}; use dtype='object' to keep strings")
+        })?;
+        let fill = if infer { None } else { crate::export_target::prepare_fill(&requested, na_value, false)? };
+        let unresolved_fill = if infer { na_value.cloned() } else { None };
+        Ok(Self { requested, target, infer, fill, unresolved_fill })
+    }
+
+    pub(crate) fn check_dtype(&self, dtype: volas_core::DType) -> PyResult<()> {
+        crate::export_target::admit_dtypes(&self.requested, [(dtype, None)], |_| {
+            format!("cannot convert a string column to {}; use dtype='object' to keep strings", self.requested)
+        })
+    }
+}
+
 /// Resolve and price an explicit target before creating row-sized output.
 pub(crate) fn explicit_export<'py>(
     py: Python<'py>,
@@ -199,100 +236,100 @@ pub(crate) fn explicit_export<'py>(
     na_value: Option<&Bound<'py, PyAny>>,
     frame: bool,
 ) -> PyResult<ExplicitExport<'py>> {
-    let requested = requested_descr(py, dtype)?;
-    let target = ExportTarget::of(&requested)?;
-    let infer = requested.itemsize() == 0 || flexible::generic_time_unit(&requested)?;
-    if let Some(value) = na_value.filter(|_| infer) {
-        flexible::admit_static_fill(value, &requested)?;
-    }
-    crate::export_target::admit_dtypes(
-        &requested,
-        cols.iter().map(|c| (c.dtype(), None)),
-        |_| {
-            format!("cannot convert a string column to {dtype}; use dtype='object' to keep strings")
-        },
-    )?;
-    let shape = if frame {
-        vec![height, cols.len()]
-    } else {
-        vec![height]
-    };
-    let export = |explicit, fill, plan| ExplicitExport {
-        explicit,
-        requested: requested.clone(),
-        fill,
-        shape: shape.clone(),
-        frame,
-        plan,
-    };
-    if target == ExportTarget::Object && !requested.has_subarray() {
-        return Ok(export(
-            Explicit::Objects,
-            na_value.cloned(),
-            object_export_plan(py, cols, height)?,
-        ));
-    }
-    if let Some(native) =
-        NativeTarget::of(&requested).filter(|_| cols.iter().all(crate::export_target::reads))
-    {
-        let cells = admit_shape(&shape, 8)?;
-        let mut plan = ExportPlan::new(cells);
-        plan.hold(Buffer::Values { cells, itemsize: 8 });
-        let has_missing = cols.iter().any(Column::has_missing);
-        let fill = na_value
-            .map(|value| flexible::admit_fill(value, &requested))
-            .transpose()?
-            .filter(|_| has_missing);
-        if fill.is_some() {
-            // One mask is reused by the columns with missing cells.
-            plan.hold(Buffer::Mask(height));
+    ExplicitTarget::prepare(py, dtype, na_value, cols.iter().map(Column::dtype))?
+        .plan(py, cols, names, height, frame)
+}
+
+impl<'py> ExplicitTarget<'py> {
+    pub(crate) fn plan(
+        self,
+        py: Python<'py>,
+        cols: &[Column],
+        names: ColumnNames<'_>,
+        height: usize,
+        frame: bool,
+    ) -> PyResult<ExplicitExport<'py>> {
+        let Self { requested, target, infer, fill, unresolved_fill } = self;
+        let shape = if frame {
+            vec![height, cols.len()]
+        } else {
+            vec![height]
+        };
+        let export = |explicit, fill, plan| ExplicitExport {
+            explicit,
+            requested: requested.clone(),
+            fill,
+            shape: shape.clone(),
+            frame,
+            plan,
+        };
+        if target == ExportTarget::Object && !requested.has_subarray() {
+            return Ok(export(
+                Explicit::Objects,
+                fill,
+                object_export_plan(py, cols, height)?,
+            ));
         }
-        return Ok(export(Explicit::Native(native), fill, plan));
-    }
-    let mut routes = Vec::with_capacity(cols.len());
-    for col in cols {
-        routes.push(Route::of(col));
-    }
-    // A value-dependent descriptor must reject incompatible cells before it can read them to infer its layout.
-    let validation = if infer {
-        ExplicitExport::validate_requested(&requested, na_value.is_some(), cols, names)?;
-        ValidationPhase::ValidatedBeforeResolution
-    } else {
-        ValidationPhase::Deferred
-    };
-    let resolved = flexible::resolve(&requested, target, cols, &routes, na_value, infer)?;
-    let has_missing = routes.iter().any(|route| route.masked);
-    let fill = na_value
-        .map(|value| flexible::admit_fill(value, &resolved))
-        .transpose()?
-        .filter(|_| has_missing);
-    // NumPy's boolean assignment supports a fill on an unspecified time unit
-    // even where its slice assignment rejects that unit.
-    if !flexible::generic_time_unit(&resolved)? {
-        for route in &mut routes {
-            route.fill_entirely = route.masked && route.kept == 0;
+        if let Some(native) =
+            NativeTarget::of(&requested).filter(|_| cols.iter().all(crate::export_target::reads))
+        {
+            let cells = admit_shape(&shape, 8)?;
+            let mut plan = ExportPlan::new(cells);
+            plan.hold(Buffer::Values { cells, itemsize: 8 });
+            let has_missing = cols.iter().any(Column::has_missing);
+            let fill = fill.filter(|_| has_missing);
+            if fill.is_some() {
+                // One mask is reused by the columns with missing cells.
+                plan.hold(Buffer::Mask(height));
+            }
+            return Ok(export(Explicit::Native(native), fill, plan));
         }
+        let mut routes = Vec::with_capacity(cols.len());
+        for col in cols {
+            routes.push(Route::of(col));
+        }
+        // A value-dependent descriptor must reject incompatible cells before it can read them to infer its layout.
+        let validation = if infer {
+            ExplicitExport::validate_requested(&requested, unresolved_fill.is_some(), cols, names)?;
+            ValidationPhase::ValidatedBeforeResolution
+        } else {
+            ValidationPhase::Deferred
+        };
+        let resolved = flexible::resolve(&requested, target, cols, &routes, unresolved_fill.as_ref(), infer)?;
+        let has_missing = routes.iter().any(|route| route.masked);
+        let fill = if infer {
+            unresolved_fill.as_ref().map(|value| flexible::admit_fill(value, &resolved)).transpose()?
+        } else {
+            fill
+        }.filter(|_| has_missing);
+        // NumPy's boolean assignment supports a fill on an unspecified time unit
+        // even where its slice assignment rejects that unit.
+        if !flexible::generic_time_unit(&resolved)? {
+            for route in &mut routes {
+                route.fill_entirely = route.masked && route.kept == 0;
+            }
+        }
+        let writes: Vec<Option<TextCells>> = cols
+            .iter()
+            .zip(&routes)
+            .map(|(col, route)| TextCells::of(col, route.masked, &resolved))
+            .collect();
+        // A complete 1-D conversion already is the output; avoid allocating and
+        // copying it again merely to assemble a single column.
+        let direct = !frame && !routes[0].masked && writes[0].is_none();
+        let plan = converted_export_plan(py, &shape, &resolved, cols, &routes, &writes, direct)?;
+        Ok(export(
+            Explicit::Converted {
+                resolved,
+                routes,
+                writes,
+                direct,
+                validation,
+            },
+            fill,
+            plan,
+        ))
     }
-    let writes: Vec<Option<TextCells>> = cols
-        .iter()
-        .zip(&routes)
-        .map(|(col, route)| TextCells::of(col, route.masked, &resolved))
-        .collect();
-    // A complete 1-D conversion already is the output; avoid allocating and
-    // copying it again merely to assemble a single column.
-    let direct = !frame && !routes[0].masked && writes[0].is_none();
-    let plan = converted_export_plan(py, &shape, &resolved, cols, &routes, &writes, direct)?;
-    Ok(export(
-        Explicit::Converted {
-            resolved,
-            routes,
-            writes,
-            direct,
-            validation,
-        },
-        fill,
-        plan,
-    ))
 }
 
 impl<'py> ExplicitExport<'py> {
@@ -347,6 +384,26 @@ impl<'py> ExplicitExport<'py> {
         Ok(())
     }
 
+    pub(crate) fn build_in(
+        self,
+        py: Python<'py>,
+        cols: &[Column],
+        names: ColumnNames<'_>,
+        height: usize,
+        budget: &volas_core::MemoryBudget,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        budget.check_transient(height, self.plan.peak(), self.capacity_role()).map_err(crate::pyerr)?;
+        self.build(py, cols, names)
+    }
+
+    fn capacity_role(&self) -> &'static str {
+        match self.explicit {
+            Explicit::Objects => "NumPy object array cells",
+            Explicit::Native(_) => "NumPy array cells",
+            Explicit::Converted { .. } => "NumPy array cells and conversion workspace",
+        }
+    }
+
     /// Admit the plan, then build the export of `cols` by it, `na_value` at
     /// each missing cell.
     pub(crate) fn build(
@@ -356,11 +413,7 @@ impl<'py> ExplicitExport<'py> {
         names: ColumnNames<'_>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let na_value = self.fill.as_ref();
-        let role = match self.explicit {
-            Explicit::Objects => "NumPy object array cells",
-            Explicit::Native(_) => "NumPy array cells",
-            Explicit::Converted { .. } => "NumPy array cells and conversion workspace",
-        };
+        let role = self.capacity_role();
         let mut build = self.plan.admit(role)?;
         Self::validate_values(
             &self.explicit,

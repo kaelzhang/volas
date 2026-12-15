@@ -24,7 +24,7 @@ fn write_ring_state_rejects_short_scalar_window_kernel_without_panicking() {
     tails[0] = Some(RingTail::from_snapshot(&[], &[]).unwrap());
     let seeds = [
         RingSeed { kernel: &header, ..RingSeed::default() },
-        RingSeed { kernel: &[0.0], positions: &[], tails },
+        RingSeed { kernel: &[0.0], positions: &[], tails, ..RingSeed::default() },
     ];
     let mut budget = MemoryBudget::host_default();
     let bytes = RingBuffer::required_bytes(&layouts).unwrap();
@@ -234,13 +234,13 @@ fn asi_propagates_infinite_open_without_poisoning_to_nan() {
 }
 
 #[test]
-fn ttm_squeeze_momentum_period_one_propagates_infinite_high_low() {
+fn ttm_squeeze_momentum_refuses_period_one_before_reading_the_prices() {
     let mut budget = MemoryBudget::host_default();
     let high = Column::f64(vec![f64::INFINITY]);
     let low = Column::f64(vec![1.0]);
     let close = Column::f64(vec![1.0]);
-    let out = volas_compute::indicators::ttm_squeeze_momentum(&high, &low, &close, 1, 0, IndicatorOptions::default(), &mut budget).unwrap();
-    assert_eq!(out.get_f64(0), f64::NEG_INFINITY);
+    let result = volas_compute::indicators::ttm_squeeze_momentum(&high, &low, &close, 1, 0, IndicatorOptions::default(), &mut budget);
+    assert!(matches!(result, Err(volas_core::VolasError::Value(message)) if message == "ttm squeeze momentum period must be >= 2"));
 }
 
 #[test]

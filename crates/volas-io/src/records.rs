@@ -1,23 +1,17 @@
 //! Streaming record decoding and allocation accounting for CSV materialization.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::io::{self, Read};
 use std::path::Path;
 
 use volas_core::{hashtable_bytes, reserve_row_storage, MemoryBudget, Result, VolasError};
 
-use crate::read::{ReadCsvOptions, DEFAULT_NA_VALUES};
-
 const CHUNK: usize = 8 * 1024;
 
 pub(super) fn map_bytes<K, V>(count: usize) -> u128 {
     hashtable_bytes(count, size_of::<(K, V)>())
-}
-
-pub(super) fn set_bytes<K>(count: usize) -> u128 {
-    hashtable_bytes(count, size_of::<K>())
 }
 
 pub(super) fn vec_bytes<T>(values: &Vec<T>) -> u128 {
@@ -364,30 +358,4 @@ pub(super) fn column_names(record: &Record<'_>, live: &mut Live) -> Result<(Vec<
     }
     live.release(table_bytes)?;
     Ok((names, blanks))
-}
-
-pub(super) fn na_tokens(opts: &ReadCsvOptions, live: &mut Live) -> Result<HashSet<String>> {
-    let defaults = if opts.keep_default_na { DEFAULT_NA_VALUES } else { &[] };
-    let mut tokens = HashSet::new();
-    let mut bytes = 0;
-    for token in defaults.iter().copied().chain(opts.na_values.iter().map(String::as_str)) {
-        if tokens.contains(token) {
-            continue;
-        }
-        if tokens.len() == tokens.capacity() {
-            let count = tokens.len() + 1;
-            live.check(count, set_bytes::<String>(count), "CSV missing-value lookup")?;
-            reserve_row_storage(1, "CSV missing-value lookup", |n| tokens.try_reserve(n))?;
-            let new_bytes = set_bytes::<String>(tokens.capacity());
-            live.bytes += new_bytes - bytes;
-            bytes = new_bytes;
-        }
-        tokens.insert(live.copy(token, "CSV missing-value text")?);
-    }
-    Ok(tokens)
-}
-
-pub(super) fn na_bytes(tokens: &HashSet<String>) -> u128 {
-    set_bytes::<String>(tokens.capacity())
-        + tokens.iter().map(|token| token.capacity() as u128).sum::<u128>()
 }

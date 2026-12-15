@@ -23,7 +23,7 @@ fn direct_at[const FINITE: bool]::[FINITE](
     minimum: usize,
     statistic: PairStatistic,
     present_rows: &mut Vec<(f64, f64)>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     #[cfg(all(test, volas_test_work))]
     super::tests::count_statistic_work(i + 1 - start);
@@ -44,7 +44,7 @@ fn direct_at[const FINITE: bool]::[FINITE](
 volas_numeric::fma_dispatch! {
 pub(super) fn direct_present(
     present_rows: &[(f64, f64)], minimum: usize, statistic: PairStatistic,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     let n = present_rows.len();
     let rows = present_rows.iter().copied();
@@ -59,19 +59,19 @@ pub(super) fn direct_present(
 fn direct_rows(
     rows: impl Iterator<Item = (f64, f64)> + Clone,
     n: usize, statistic: PairStatistic,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     match statistic {
         PairStatistic::Covariance(ddof) => {
-            let sum = moments::try_deviation_products(rows.clone(), budget)?;
+            let sum = moments::try_deviation_products(rows.clone(), Some(budget))?;
             moments::try_covariance_from(sum, n - ddof, false, || {
-                moments::try_recover_covariance(rows, n, n - ddof, budget)
+                moments::try_recover_covariance(rows, n, n - ddof, Some(budget))
             })
         }
         PairStatistic::Correlation => {
-            let sums = moments::try_deviation_sums(rows.clone(), budget)?;
+            let sums = moments::try_deviation_sums(rows.clone(), Some(budget))?;
             moments::try_correlation_from(sums, false, || {
-                moments::try_recover_correlation(rows, n, budget)
+                moments::try_recover_correlation(rows, n, Some(budget))
             })
         }
     }
@@ -92,7 +92,7 @@ pub(super) fn slide_into<const FINITE: bool>(
     statistic: PairStatistic,
     mut out: Vec<f64>,
     mut present_rows: Vec<(f64, f64)>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<Vec<f64>, SpillExhausted> {
     let mut read_direct = |start, i| {
         direct_at::<FINITE>(x, y, start, i, minimum, statistic, &mut present_rows, budget)

@@ -13,7 +13,7 @@ use volas_numeric::window::{read_kurt, SlidingPowerState};
 pub(super) const DIRECT_ROWS: usize = 256;
 
 fn direct<const KURTOSIS: bool, const FINITE: bool>(
-    rows: &[f64], present: &mut Vec<f64>, normalized: &mut Vec<f64>, minimum: usize, budget: Option<&SpillBudget>,
+    rows: &[f64], present: &mut Vec<f64>, normalized: &mut Vec<f64>, minimum: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     #[cfg(all(test, volas_test_work))]
     super::tests::count_statistic_work(rows.len());
@@ -26,19 +26,19 @@ fn direct<const KURTOSIS: bool, const FINITE: bool>(
 }
 
 pub(super) fn direct_present<const KURTOSIS: bool>(
-    rows: &[f64], normalized: &mut Vec<f64>, minimum: usize, budget: Option<&SpillBudget>,
+    rows: &[f64], normalized: &mut Vec<f64>, minimum: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     direct_rows::<KURTOSIS, false>(rows, normalized, minimum, budget)
 }
 
 fn direct_rows<const KURTOSIS: bool, const FINITE: bool>(
-    rows: &[f64], normalized: &mut Vec<f64>, minimum: usize, budget: Option<&SpillBudget>,
+    rows: &[f64], normalized: &mut Vec<f64>, minimum: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     if rows.len() < minimum || (!FINITE && rows.iter().any(|x| x.is_infinite())) {
         return Ok(f64::NAN);
     }
     if !KURTOSIS {
-        return moments::try_skew_present(rows, budget);
+        return moments::try_skew_present(rows, Some(budget));
     }
     if is_constant(rows) {
         return Ok(-3.0);
@@ -73,9 +73,8 @@ pub(super) fn slide_into<const KURTOSIS: bool, const FINITE: bool>(
     mut out: Vec<f64>,
     mut present: Vec<f64>,
     mut normalized: Vec<f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<Vec<f64>, SpillExhausted> {
-    let minimum = minimum.max(if KURTOSIS { 4 } else { 3 });
     if window.min(data.len()) <= DIRECT_ROWS {
         for i in 0..data.len() {
             out.push(direct::<KURTOSIS, FINITE>(&data[win_start(i, window)..=i], &mut present, &mut normalized, minimum, budget)?);

@@ -1,7 +1,7 @@
 //! `Column` dtype casting and datetime conversion (`astype` / `to_datetime`).
 
 use super::*;
-use crate::{FloatNaNMode, Tz, ValidityBuilder};
+use crate::{datetime::EpochUnit, FloatNaNMode, Tz, ValidityBuilder};
 
 /// A checked lossless cast and its slots in the caller's allocation plan.
 pub struct LosslessCast<'a> {
@@ -58,9 +58,9 @@ impl DatetimeParseErrors {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastTarget<'a> {
     DType(DType),
-    Datetime { unit: &'a str },
+    Datetime { unit: EpochUnit },
     Ingest {
-        unit: &'a str,
+        unit: EpochUnit,
         format: Option<&'a str>,
         tz: &'a Tz,
         errors: DatetimeParseErrors,
@@ -101,14 +101,10 @@ impl CastTarget<'_> {
     /// a datetime target; any other column is read as epoch numbers.
     pub fn check(self, dtype: DType) -> Result<()> {
         match self {
-            Self::DType(to) => dtype.check_cast(to)?,
-            Self::Datetime { .. } | Self::Ingest { .. } if matches!(dtype, DType::Datetime | DType::Utf8) => {}
-            Self::Datetime { .. } => dtype.check_epoch_cast()?,
-            Self::Ingest { .. } => dtype.check_epoch(EpochConversion::Ingest)?,
-        }
-        match self {
-            Self::Datetime { unit } | Self::Ingest { unit, .. } => datetime::validate_epoch_unit(unit),
-            Self::DType(_) => Ok(()),
+            Self::DType(to) => dtype.check_cast(to),
+            Self::Datetime { .. } | Self::Ingest { .. } if matches!(dtype, DType::Datetime | DType::Utf8) => Ok(()),
+            Self::Datetime { .. } => dtype.check_epoch_cast(),
+            Self::Ingest { .. } => dtype.check_epoch(EpochConversion::Ingest),
         }
     }
 }
@@ -211,8 +207,7 @@ impl Column {
     }
 
     /// Cast integer epochs in the given unit to nanosecond timestamps.
-    pub(crate) fn epoch_to_datetime(&self, unit: &str) -> Result<Column> {
-        let unit = datetime::EpochUnit::parse(unit)?;
+    pub(crate) fn epoch_to_datetime(&self, unit: EpochUnit) -> Result<Column> {
         self.dtype().check_epoch_cast()?;
         self.convert_datetime_cells(|row| unit.integer_to_ns(self.get_i64(row)).map(Some))
     }
@@ -220,8 +215,7 @@ impl Column {
     /// Ingest float epochs rounded to the nearest nanosecond, preserving sub-`unit` fractions (matching
     /// `pandas.to_datetime(..., unit=...)`). Ingestion accepts 32- and 64-bit
     /// integers and floats.
-    fn ingest_epoch(&self, unit: &str, errors: DatetimeParseErrors, nan_to_na: FloatNaNMode) -> Result<Column> {
-        let unit = datetime::EpochUnit::parse(unit)?;
+    fn ingest_epoch(&self, unit: EpochUnit, errors: DatetimeParseErrors, nan_to_na: FloatNaNMode) -> Result<Column> {
         self.dtype().check_epoch(EpochConversion::Ingest)?;
         self.convert_datetime_cells(|row| {
             let Some(value) = self.valid_float_at(row) else {

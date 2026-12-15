@@ -21,18 +21,24 @@ pub(crate) fn ttm_squeeze_momentum_with_workspace(
     let [high, low, close] = bars;
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let len = high.len();
-    if n == 0 || n > len {
+    validate_momentum_period(n)?;
+    if n > len {
         return alloc_squeeze_nan(len, workspace, 0);
     }
     let hh = kernels::rolling_max_in(high, n, workspace)?;
     let ll = kernels::rolling_min_in(low, n, &workspace.with_resident(hh.capacity() as u128 * 8))?;
     let live = (hh.capacity() + ll.capacity()) as u128 * 8;
-    if n == 1 {
-        squeeze_delta_checked(close, &hh, &ll, n, workspace, live)
-    } else {
-        squeeze_momentum_fit(close, &hh, &ll, n, workspace, live)
-    }
+    squeeze_momentum_fit(close, &hh, &ll, n, workspace, live)
 }
+}
+
+pub(crate) fn validate_momentum_period(period: usize) -> volas_core::Result<()> {
+    if period < crate::LINEAR_REGRESSION_MIN_PERIOD {
+        return Err(volas_core::VolasError::Value(
+            "ttm squeeze momentum period must be >= 2".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Fit the residual numerators before dividing by their common 4n unit.
@@ -144,176 +150,14 @@ fn squeeze_momentum_fit(
     Ok(out)
 }
 
-#[inline(always)]
-fn value_minus_window_midpoint_mean(
-    value: f64,
-    high: f64,
-    low: f64,
-    sum: &volas_numeric::exact::Csum,
-    period: usize,
-    recover: impl FnOnce() -> f64,
-) -> f64 {
-    let (m_sum, m_err) = volas_numeric::ieee::two_sum(high, low);
-    let (mid_hi, mid_lo) = (m_sum * 0.5, m_err * 0.5);
-    let sma = volas_numeric::exact::Center::from_sum(sum.words(), period as f64);
-    let (c_sum, c_err) = volas_numeric::ieee::two_sum(mid_hi, sma.high());
-    let center_hi = c_sum * 0.5;
-    let center_lo = (c_err + (mid_lo + sma.low())) * 0.5;
-    let delta = (value - center_hi) - center_lo;
-    let residual = c_err.abs() + mid_lo.abs() + sma.low().abs();
-    if !delta.is_finite() || !sum.is_exact() || (residual != 0.0 && delta.abs() <= 16.0 * residual)
-    {
-        return recover();
-    }
-    delta
-}
-
-#[cold]
-#[inline(never)]
-fn value_minus_window_midpoint_mean_wide(
-    value: f64,
-    high: f64,
-    low: f64,
-    period: usize,
-    sum: &volas_numeric::wide::WideExpansion<'_>,
-    shift_pow2: i32,
-    budget: Option<&volas_numeric::SpillBudget>,
-) -> Result<f64, volas_numeric::SpillExhausted> {
-    if !value.is_finite() || !high.is_finite() || !low.is_finite() {
-        if value.is_nan() || high.is_nan() || low.is_nan() {
-            return Ok(f64::NAN);
-        }
-        let mean = sum.try_divided_by_wide(Wide::new(period as f64, -i64::from(shift_pow2)))?;
-        return Ok(value - ((high + low) * 0.5 + mean) * 0.5);
-    }
-    let nf = period as f64;
-    let divisor = Wide::new(nf, 2);
-    let mut num = volas_numeric::wide::WideExpansion::with_budget(budget);
-    num.try_add_float_product(divisor, Wide::of(value))?;
-    num.try_add_float_product(Wide::of(-nf), Wide::of(high))?;
-    num.try_add_float_product(Wide::of(-nf), Wide::of(low))?;
-    num.try_add_scaled(sum, -2.0)?;
-    if num.word_count() > 96 {
-        num.compress();
-    }
-    num.try_divided_by(divisor.scale_pow2(-i64::from(shift_pow2)))
-}
-
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn try_squeeze_wide_delta(
-    close: &[f64],
-    [hh, ll]: [&[f64]; 2],
-    n: usize,
-    i: usize,
-    sums: &mut Option<SlidingWideSum>,
-    workspace: &AdmittedWorkspace,
-    live: u128,
-    spill: &volas_numeric::SpillBudget,
-) -> volas_core::Result<f64> {
-    let memory = || {
-        crate::admission::spill_error(
-            workspace,
-            "ttm squeeze delta recovery",
-        )
-    };
-    if sums.is_none() {
-        let admitted = workspace.with_resident(spill.live_bytes());
-        let ([ring], bytes) = admit_wide_rings::<1>(n, &admitted, live, "ttm squeeze delta recovery")?;
-        spill.set_limit(workspace.remaining_for(n, live + bytes)?).map_err(|_| memory())?;
-        *sums = Some(ring);
-    }
-    let sums = sums.as_mut().expect("admitted squeeze delta ring");
-    sums.try_step(i, |j| Wide::of(close[j]))
-        .map_err(|_| memory())?;
-    // The input witness admits only complete finite source windows.
-    value_minus_window_midpoint_mean_wide(
-        close[i],
-        hh[i],
-        ll[i],
-        n,
-        sums.finite_expansion().expect("compact input domain"),
-        0,
-        Some(spill),
-    )
-    .map_err(|_| memory())
-}
-
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-#[cold]
-#[inline(never)]
-fn squeeze_delta_checked(
-    close: &[f64],
-    hh: &[f64],
-    ll: &[f64],
-    n: usize,
-    workspace: &AdmittedWorkspace,
-    base_live: u128,
-) -> volas_core::Result<Vec<f64>> {
-    use crate::guard::{NonFiniteRows, RowGuard};
-    use volas_numeric::window::SlidingShiftedSums;
-
-    let len = close.len();
-    let mut delta = workspace.alloc_vec(len, base_live)?;
-    let live = base_live.saturating_add(delta.capacity() as u128 * 8);
-    let spill = admit_wide_spill(n, workspace, live)?;
-    let memory = |_| crate::admission::spill_error(workspace, "squeeze close sums");
-    let mut slide = SlidingShiftedSums::<1>::with_budget(Some(&spill));
-    let mut guard = NonFiniteRows::default();
-    let mut wide = None;
-    let term = |i: usize| close[i].is_finite().then_some([close[i]]);
-    let mut failed = None;
-    for i in 0..len {
-        let entering = guard.enter(close[i].is_finite()).then_some([close[i]]);
-        let leaving = if i >= n && guard.leave(close[i - n].is_finite()) {
-            Some([close[i - n]])
-        } else {
-            None
-        };
-        let full = i + 1 >= n;
-        slide
-            .try_step_add_drop(
-                false,
-                full,
-                (i + 1).saturating_sub(n)..=i,
-                leaving,
-                entering,
-                term,
-            )
-            .map_err(memory)?;
-        if !full || !guard.clean() {
-            delta.push(f64::NAN);
-            continue;
-        }
-        // Only finite input values are accumulated, so these are the
-        // completed window's sum words even after wide promotion.
-        let [sum] = slide.state_sums();
-        let value = value_minus_window_midpoint_mean(close[i], hh[i], ll[i], &sum, n, || {
-            match try_squeeze_wide_delta(close, [hh, ll], n, i, &mut wide, workspace, live, &spill) {
-                Ok(v) => v,
-                Err(error) => {
-                    failed = Some(error);
-                    f64::NAN
-                }
-            }
-        });
-        if let Some(error) = failed.take() {
-            return Err(error);
-        }
-        delta.push(value);
-    }
-    Ok(delta)
-}
-
-/// TTM Squeeze on/off: `1.0` when the Bollinger Bands (n, `bb_mult`·σ) sit inside the Keltner
-/// Channels (n, `kc_mult`·SMAₙ(TR)), else `0.0`; NaN until both warm up. Source: John Carter /
-/// StockCharts — TTM Squeeze (Carter's original SMA-of-range Keltner).
-pub(crate) fn ttm_squeeze_on_with_workspace(
+/// Calculate containment using the generated true range admitted for this row.
+pub(crate) fn ttm_squeeze_on_projected(
     [high, low, close]: [&[f64]; 3],
     n: usize,
     [bb_mult, kc_mult]: [f64; 2],
     workspace: &AdmittedWorkspace,
+    omit_range_observations: bool,
+    true_range: impl Fn(usize, f64) -> volas_core::Result<f64>,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) {
         return Ok(Vec::new());
@@ -322,47 +166,75 @@ pub(crate) fn ttm_squeeze_on_with_workspace(
     if n == 0 || n >= len {
         return alloc_squeeze_nan(len, workspace, 0);
     }
-    let prices = |j: usize| [high[j], low[j], close[j - 1]];
+    let raw_prices = |j: usize| [high[j], low[j], close[j - 1]];
     let mut tr = workspace.alloc_vec(len, 0)?;
     tr.push(f64::NAN);
-    tr.extend((1..len).map(|j| ind::tr_wide(prices(j)).value()));
-    let tr_bytes = tr.capacity() as u128 * 8;
+    for j in 1..len {
+        tr.push(true_range(j, ind::tr_wide(raw_prices(j)).value())?);
+    }
+    let mut tr_bytes = tr.capacity() as u128 * 8;
+    let mut selected_ranges = Vec::new();
+    if omit_range_observations && tr[1..].iter().any(|range| range.is_nan()) {
+        let present = tr[1..].iter().filter(|range| !range.is_nan()).count();
+        selected_ranges = workspace.alloc_vec(present + 1, tr_bytes)?;
+        selected_ranges.push(0);
+        for row in 1..len {
+            if !tr[row].is_nan() {
+                tr[selected_ranges.len()] = tr[row];
+                selected_ranges.push(row);
+            }
+        }
+        tr.truncate(selected_ranges.len());
+        tr_bytes += selected_ranges.capacity() as u128 * size_of::<usize>() as u128;
+    }
+    let prices = |j: usize| raw_prices(selected_ranges.get(j).copied().unwrap_or(j));
     let atr = kernels::sma_internal_pass(&tr, n, &workspace.with_resident(tr_bytes))?;
     let live = tr_bytes + atr.capacity() as u128 * 8;
-    let sd = kernels::rolling_population_deviation(close, n, &workspace.with_resident(live))?;
-    let live = live + sd.capacity() as u128 * 8;
-    let mut out = alloc_squeeze_nan(len, workspace, live)?;
+    let mut out = kernels::rolling_population_deviation(close, n, &workspace.with_resident(live))?;
+    out[..n].fill(f64::NAN);
     let mut live = live + out.capacity() as u128 * 8;
     let spill = admit_wide_spill(n, workspace, live)?;
     let memory = || crate::admission::spill_error(workspace, "ttm squeeze widths");
-    let mut deviation = UnanchoredVariance::with_budget(Some(&spill));
+    let mut deviation = UnanchoredVariance::with_budget(&spill);
     let mut wide_range = None;
     let mut endpoints = None;
     let mut flat_close = FlatRun::default();
     let mut flat_range = FlatRun::default();
+    let mut next_range = selected_ranges.partition_point(|&row| row < n);
     // Each projection can round, including the sum/mean of projected ranges.
     // Use the exact operands whenever this error bound cannot separate widths.
     let bound = Wide::of((64.0 * n as f64 + 128.0) * f64::EPSILON);
     for i in n..len {
-        if sd[i].is_nan() || atr[i].is_nan() || bb_mult.is_nan() || kc_mult.is_nan() {
+        let deviation_at_row = out[i];
+        out[i] = f64::NAN;
+        let range_index = if selected_ranges.is_empty() {
+            i
+        } else if selected_ranges.get(next_range) == Some(&i) {
+            next_range += 1;
+            next_range - 1
+        } else {
+            continue;
+        };
+        let average_range = atr[range_index];
+        if deviation_at_row.is_nan() || average_range.is_nan() || bb_mult.is_nan() || kc_mult.is_nan() {
             continue;
         }
-        let sd = if sd[i].is_infinite()
-            || (sd[i] < MOMENT_LOWEST && !flat_close.equal(i, n, close[i] + 0.0, |j| close[j]))
+        let sd = if deviation_at_row.is_infinite()
+            || (deviation_at_row < MOMENT_LOWEST && !flat_close.equal(i, n, close[i] + 0.0, |j| close[j]))
         {
             deviation.try_advance(i, n, len, &|j| close[j]).map_err(|_| memory())?;
             deviation.try_population_std_wide().map_err(|_| memory())?
         } else {
-            Wide::of(sd[i])
+            Wide::of(deviation_at_row)
         };
-        let atr = if atr[i].is_infinite()
-            || (atr[i] < MOMENT_LOWEST && !flat_range.equal(i, n, 0.0, |j| tr[j]))
+        let atr = if average_range.is_infinite()
+            || (average_range < MOMENT_LOWEST && !flat_range.equal(range_index, n, 0.0, |j| tr[j]))
         {
             let [range] = squeeze_range_rings(&mut wide_range, n, workspace, &mut live, &spill)?;
-            range.try_step(i, |j| ind::tr_wide(prices(j))).map_err(|_| memory())?;
+            range.try_step(range_index, |j| ind::tr_wide(prices(j))).map_err(|_| memory())?;
             range.mean()
         } else {
-            Wide::of(atr[i])
+            Wide::of(average_range)
         };
         let bb = Wide::of(bb_mult) * sd;
         let kc = Wide::of(kc_mult) * atr;
@@ -375,14 +247,12 @@ pub(crate) fn ttm_squeeze_on_with_workspace(
         let inside = if close_widths {
             deviation.try_advance(i, n, len, &|j| close[j]).map_err(|_| memory())?;
             let [upper, lower] = squeeze_range_rings(&mut endpoints, n, workspace, &mut live, &spill)?;
-            upper.try_step(i, |j| Wide::of(ind::tr_endpoints(prices(j))[0])).map_err(|_| memory())?;
-            lower.try_step(i, |j| Wide::of(ind::tr_endpoints(prices(j))[1])).map_err(|_| memory())?;
-            match (upper.finite_expansion(), lower.finite_expansion()) {
-                (Some(upper), Some(lower)) => deviation
-                    .try_compare_population_width(bb_mult, [upper, lower], kc_mult)
-                    .map_err(|_| memory())?.is_lt(),
-                _ => bb < kc,
-            }
+            upper.try_step(range_index, |j| Wide::of(ind::tr_endpoints(prices(j))[0])).map_err(|_| memory())?;
+            lower.try_step(range_index, |j| Wide::of(ind::tr_endpoints(prices(j))[1])).map_err(|_| memory())?;
+            let upper = upper.finite_expansion().expect("finite upper range endpoints");
+            let lower = lower.finite_expansion().expect("finite lower range endpoints");
+            deviation.try_compare_population_width(bb_mult, [upper, lower], kc_mult)
+                .map_err(|_| memory())?.is_lt()
         } else {
             bb < kc
         };
@@ -422,7 +292,10 @@ mod tests {
             -1073
         );
         let data = [min_sub, 3.0 * min_sub];
-        let mut variance = UnanchoredVariance::with_budget(None);
+        let budget = volas_core::MemoryBudget::with_cap(Some(0));
+        let workspace = budget.workspace("inline variance");
+        let spill = crate::admission::admit_wide_spill(2, &workspace, 0).unwrap();
+        let mut variance = UnanchoredVariance::with_budget(&spill);
         variance.try_advance(1, 2, data.len(), &|i| data[i]).unwrap();
         let sd = variance.try_population_std_wide().unwrap();
         assert_eq!(sd.value(), min_sub);

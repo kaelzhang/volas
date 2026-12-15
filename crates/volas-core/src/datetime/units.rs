@@ -411,11 +411,6 @@ pub fn timedelta64_to_ns(value: i64, unit: &str, count: i64) -> Result<i64> {
     })
 }
 
-/// The epoch units [`epoch_to_ns`] / [`epoch_to_ns_f64`] accept.
-pub fn validate_epoch_unit(unit: &str) -> Result<()> {
-    EpochUnit::parse(unit).map(|_| ())
-}
-
 /// Convert an epoch integer with a strongly typed [`TimeUnit`] to a UTC instant
 /// in nanoseconds. Returns `VolasError::Overflow` if the result is outside the
 /// `datetime64[ns]` range (or on the `NaT` sentinel).
@@ -439,14 +434,6 @@ pub fn epoch_value_to_ns(value: i64, unit: TimeUnit) -> Result<i64> {
     })
 }
 
-/// Convert an epoch integer with a unit (`"s"` / `"ms"` / `"us"` / `"ns"`) to a
-/// UTC instant. The most robust ingestion path for exchange APIs that return a
-/// numeric timestamp. An unknown unit is a `Value` error; an instant outside the
-/// datetime64[ns] range (or on the `NaT` sentinel) an `Overflow` error.
-pub fn epoch_to_ns(value: i64, unit: &str) -> Result<i64> {
-    EpochUnit::parse(unit)?.integer_to_ns(value)
-}
-
 fn epoch_out_of_range(value: impl std::fmt::Display, unit: &str) -> VolasError {
     VolasError::Overflow(format!(
         "epoch {value} {unit} is outside the datetime64[ns] range"
@@ -458,13 +445,9 @@ fn epoch_out_of_range(value: impl std::fmt::Display, unit: &str) -> VolasError {
 /// nanosecond, ties to even. No intermediate product is rounded first, so an
 /// exactly representable fraction (`1577836800.25 s`) is exact and a long epoch
 /// keeps every nanosecond its float holds (`1704067200.000001 s` → `…954`, as
-/// pandas). An unknown unit is a `Value` error; `NaN` is an `InvalidCastValue`
+/// pandas). `NaN` is an `InvalidCastValue`
 /// error; `±inf` or an out-of-range result is an `Overflow` error.
-pub fn epoch_to_ns_f64(value: f64, unit: &str) -> Result<i64> {
-    epoch_float_to_ns(value, EpochUnit::parse(unit)?)
-}
-
-pub(crate) fn epoch_float_to_ns(value: f64, unit: EpochUnit) -> Result<i64> {
+pub fn epoch_float_to_ns(value: f64, unit: EpochUnit) -> Result<i64> {
     let scale = unit.scale();
     let unit = unit.as_str();
     if value.is_infinite() {
@@ -509,20 +492,19 @@ pub fn epoch_text_to_ns(text: &str, unit: EpochUnit) -> Result<i64> {
         _ => (false, t),
     };
     let (mantissa, exp_res) = match body.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i32>()),
+        Some((m, e)) => (m, e.parse::<i64>()),
         None => (body, Ok(0)),
     };
     let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     if int.is_empty() && frac.is_empty() {
         return Err(bad());
     }
-    // Keep enough leading digits for exact nanosecond scaling. Any nonzero
-    // digit beyond KEPT_DIGITS sets `sticky` so sub-nanosecond digits raise
-    // PrecisionLoss instead of silently truncating or rounding.
+    // Keep enough leading digits to detect range overflow and enough trailing
+    // information to check exact precision even when the magnitude is too large.
     const KEPT_DIGITS: usize = 36;
     let mut d = 0i128;
     let mut significant = 0;
-    let mut sticky = false;
+    let mut trailing_zeros = 0;
     for byte in int.bytes().chain(frac.bytes()) {
         if !byte.is_ascii_digit() {
             return Err(bad());
@@ -532,10 +514,9 @@ pub fn epoch_text_to_ns(text: &str, unit: EpochUnit) -> Result<i64> {
             continue;
         }
         significant += 1;
+        trailing_zeros = if digit == 0 { trailing_zeros + 1 } else { 0 };
         if significant <= KEPT_DIGITS {
             d = d * 10 + i128::from(digit);
-        } else {
-            sticky |= digit != 0;
         }
     }
     let exp = match exp_res {
@@ -559,21 +540,17 @@ pub fn epoch_text_to_ns(text: &str, unit: EpochUnit) -> Result<i64> {
             _ => return Err(bad()),
         },
     };
-    let discarded = significant.saturating_sub(KEPT_DIGITS) as i64;
-    let pow = i64::from(exp) + (discarded - frac.len() as i64) + i64::from(scale.ilog10());
+    let scale_power = i128::from(exp) + i128::from(scale.ilog10()) - frac.len() as i128;
+    super::require_whole_nanoseconds(d != 0 && scale_power + (trailing_zeros as i128) < 0)?;
+    let pow = scale_power + significant.saturating_sub(KEPT_DIGITS) as i128;
     let magnitude = if d == 0 {
         Some(0)
     } else if pow >= 0 {
         u32::try_from(pow).ok().and_then(|p| 10i128.checked_pow(p)).and_then(|f| d.checked_mul(f))
-    } else if pow < -37 {
-        return Err(super::sub_nanosecond_precision_loss());
     } else {
-        let f = 10i128.pow((-pow) as u32);
-        let (q, r) = (d / f, d % f);
-        if r != 0 || sticky {
-            return Err(super::sub_nanosecond_precision_loss());
-        }
-        Some(q)
+        // At least one nonzero digit remains. The divisibility check bounds
+        // the divisor by the number of retained digits.
+        Some(d / 10i128.pow((-pow) as u32))
     };
     magnitude
         .map(|v| if neg { -v } else { v })

@@ -26,9 +26,20 @@ impl std::fmt::Debug for SpillBudget {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Charge<'a> {
     budget: &'a SpillBudget,
     bytes: u128,
+}
+
+impl Charge<'_> {
+    pub(crate) fn absorb(&mut self, extra: Self) {
+        assert!(std::ptr::eq(self.budget, extra.budget));
+        self.bytes += extra.bytes;
+        std::mem::forget(extra);
+    }
+
+    pub(crate) fn bytes(&self) -> u128 { self.bytes }
 }
 
 impl Drop for Charge<'_> {
@@ -41,6 +52,7 @@ impl Drop for Charge<'_> {
 #[derive(Clone, Debug)]
 pub(crate) enum BudgetRef<'a> {
     Borrowed(&'a SpillBudget),
+    #[cfg(test)]
     Shared(std::sync::Arc<SpillBudget>),
 }
 
@@ -51,6 +63,7 @@ impl std::ops::Deref for BudgetRef<'_> {
     fn deref(&self) -> &SpillBudget {
         match self {
             Self::Borrowed(budget) => budget,
+            #[cfg(test)]
             Self::Shared(budget) => budget,
         }
     }

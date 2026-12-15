@@ -273,6 +273,7 @@ fn word_seed(kernel: &[f64]) -> RingSeed<'_> {
         tails: [None; 8],
         positions: &[],
         kernel,
+        ..RingSeed::default()
     }
 }
 
@@ -518,6 +519,7 @@ fn decode_chain<'a>(
             tails,
             positions: output.positions,
             kernel: output.layout,
+            ..RingSeed::default()
         };
         index += 1;
         if rings == 0 {
@@ -664,13 +666,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut plan = MaterializationPlan::new("chain ring test", 1);
-        let slot = plan.push_workspace(0, 1 << 20);
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
-        scope.commit();
+        let mut step_budget = MemoryBudget::with_cap(Some(1 << 20));
 
         // Both the output ring (node 0) and the math ring (node 1) have slots = 1,
         // kernel_words = 2. encode_chain must step structurally from node 0 rather than
@@ -688,7 +684,7 @@ mod tests {
             },
         ];
         let advanced = data
-            .advance_computed_in("chain", &workspace, |data, session| {
+            .advance_computed_in("chain", &mut step_budget, |data, session| {
                 session.step_ring_words_in(
                     data,
                     &layouts,
@@ -700,6 +696,7 @@ mod tests {
                             tails: out_tails,
                             positions: &OUT_POS,
                             kernel: &OUT_KERNEL,
+                            ..RingSeed::default()
                         };
                         let mut math_tails = [None; 8];
                         math_tails[0] = Some(RingTail::from_snapshot(&MATH_VALS, &VALID_TWO).ok()?);
@@ -707,6 +704,7 @@ mod tests {
                             tails: math_tails,
                             positions: &MATH_POS,
                             kernel: &MATH_KERNEL,
+                            ..RingSeed::default()
                         };
                         Some(())
                     },

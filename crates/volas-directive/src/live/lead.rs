@@ -71,25 +71,26 @@ impl Lead {
     }
 }
 
-fn wanted_of<'a>(metas: impl Iterator<Item = &'a ComputedMeta>, first: usize) -> usize {
+fn wanted_of<'a>(metas: impl Iterator<Item = &'a ComputedMeta>, first: usize, bounded: bool) -> usize {
     metas
         .filter(|m| m.since < first)
-        .map(|m| match m.reach.history {
-            History::Recursive => {
-                let from = m.checkpoint.as_ref().map_or(m.since, |point| {
-                    let resume = if point.state.is_some() { m.reach.resume } else { 0 };
-                    (point.position() + 1).saturating_sub(resume.max(m.checkpoint_lead_rows))
-                });
-                first.saturating_sub(from.max(m.since))
+        .map(|m| {
+            if let Some(point) = m.checkpoint.as_ref().filter(|point| bounded && point.observation_positions().is_some()) {
+                return first.saturating_sub(point.binding().covered.end);
             }
-            _ => m.reach.lead().min(first - m.since),
+            match m.reach.history {
+                History::Recursive => {
+                    let from = m.checkpoint.as_ref().map_or(m.since, |point| {
+                        let resume = if point.state.is_some() { m.reach.resume } else { 0 };
+                        (point.position() + 1).saturating_sub(resume.max(m.checkpoint_lead_rows))
+                    });
+                    first.saturating_sub(from.max(m.since))
+                }
+                _ => m.reach.lead().min(first - m.since),
+            }
         })
         .max()
         .unwrap_or(0)
-}
-
-fn wanted(computed: &SeededHashMap<Arc<str>, ComputedMeta>, first: usize) -> usize {
-    wanted_of(computed.values(), first)
 }
 
 struct SegmentList<'a> {
@@ -177,28 +178,34 @@ impl Lead {
         Lead { name_to_idx, columns, height: rows, from: 0, to: rows }
     }
 
-    pub(super) fn admit_export(&self, names: &[String]) -> Result<()> {
-        if self.from == 0 && self.to == self.height {
-            return Ok(());
+    pub(super) fn export_in(
+        &self, names: &[String], budget: &mut volas_core::BudgetScope<'_>,
+    ) -> Result<Vec<(String, Column)>> {
+        let columns = || names.iter().filter_map(|name| self.column(name).map(|col| (name, col)));
+        let count = columns().count();
+        let role = "continuation lead";
+        let directory = count as u128 * size_of::<(String, Column)>() as u128;
+        let whole = self.from == 0 && self.to == self.height;
+        let peak = columns().fold(directory, |bytes, (name, column)| {
+            let copy = if whole { 0 } else { column.slice_bytes(self.from, self.to) };
+            bytes.saturating_add(name.len() as u128).saturating_add(copy)
+        });
+        budget.check_transient(self.len(), peak, role)?;
+        budget.charge_persistent(count, directory, role)?;
+        let mut out = volas_core::reserve_rows(count, role)?;
+        for (name, column) in columns() {
+            budget.charge_persistent(self.len(), name.len() as u128, role)?;
+            let column = if whole {
+                column.clone()
+            } else {
+                let workspace = budget.workspace(role);
+                let column = crate::exec::slice_operand(column, self.from, self.to, &workspace)?;
+                budget.charge_persistent(self.len(), column.allocated_bytes(), role)?;
+                column
+            };
+            out.push((name.clone(), column));
         }
-        volas_core::admit_column_bytes(
-            self.len(),
-            names.iter().filter_map(|name| self.column(name)),
-            "lead history bytes",
-            |c| c.slice_bytes(self.from, self.to),
-        )
-    }
-
-    pub(super) fn rows_of(&self, name: &str) -> Result<Option<Column>> {
-        self.column(name)
-            .map(|column| {
-                if self.from == 0 && self.to == self.height {
-                    Ok(column.clone())
-                } else {
-                    column.slice(self.from, self.to)
-                }
-            })
-            .transpose()
+        Ok(out)
     }
 
     pub(super) fn len(&self) -> usize {
@@ -263,7 +270,7 @@ impl Lead {
 impl LiveFrame {
     fn lead_before_counts(&self, start: usize, computed: &SeededHashMap<Arc<str>, ComputedMeta>) -> (usize, usize, usize) {
         let first = self.origin + start;
-        let wanted = wanted(computed, first);
+        let wanted = wanted_of(computed.values(), first, self.window.is_some());
         let own = wanted.min(start);
         let held = self.lead.as_ref().map_or(0, Lead::len);
         let older = (wanted - own).min(held);
@@ -321,7 +328,7 @@ impl LiveFrame {
         start: usize,
         computed: &SeededHashMap<Arc<str>, ComputedMeta>,
     ) -> usize {
-        let rows = wanted(computed, self.origin + start);
+        let rows = wanted_of(computed.values(), self.origin + start, self.window.is_some());
         if rows > 0
             && rows <= start
             && rows < self.frame.height() - rows
@@ -632,6 +639,7 @@ impl LiveFrame {
         let remaining = wanted_of(
             self.computed.iter().filter(|(k, _)| !excluded(k.as_ref())).map(|(_, m)| m),
             self.origin,
+            self.window.is_some(),
         );
         if remaining < lead.len() {
             Ok(Some(lead.trimmed(remaining, budget)?))
@@ -642,7 +650,7 @@ impl LiveFrame {
 
     pub(super) fn retrim_lead(&mut self, budget: &mut MemoryBudget) -> Result<()> {
         if let Some(lead) = &self.lead {
-            let wanted = wanted(&self.computed, self.origin);
+            let wanted = wanted_of(self.computed.values(), self.origin, self.window.is_some());
             if wanted < lead.len() {
                 self.lead = lead.trimmed(wanted, budget)?;
             }

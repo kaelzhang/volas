@@ -12,6 +12,7 @@ struct Buffers {
     positions: usize,
     values: usize,
     fail_values: bool,
+    fail_after_prefix: Option<usize>,
     allocations: usize,
     refusals: usize,
     live: isize,
@@ -33,7 +34,18 @@ unsafe impl GlobalAlloc for Allocator {
         BUFFERS.with(|probe| {
             if let Some(mut buffers) = probe.get() {
                 let bytes = layout.size();
-                if layout.align() == 8 && (bytes == buffers.positions || bytes == buffers.values) {
+                if bytes > buffers.positions && buffers.allocations > 0 {
+                    if let Some(remaining) = buffers.fail_after_prefix.as_mut() {
+                        if *remaining == 1 {
+                            buffers.fail_after_prefix = None;
+                            buffers.refusals += 1;
+                            refused = true;
+                        } else {
+                            *remaining -= 1;
+                        }
+                    }
+                }
+                if !refused && layout.align() == 8 && (bytes == buffers.positions || bytes == buffers.values) {
                     if bytes == buffers.values && buffers.fail_values {
                         buffers.fail_values = false;
                         buffers.refusals += 1;
@@ -43,8 +55,8 @@ unsafe impl GlobalAlloc for Allocator {
                         buffers.live += bytes as isize;
                         buffers.peak = buffers.peak.max(buffers.live);
                     }
-                    probe.set(Some(buffers));
                 }
+                probe.set(Some(buffers));
             }
         });
         if refused { return std::ptr::null_mut(); }
@@ -71,6 +83,7 @@ fn probe<T>(extent: usize, fail_values: bool, run: impl FnOnce() -> T) -> (T, Bu
         positions: extent * size_of::<usize>(),
         values: extent * size_of::<Option<f64>>(),
         fail_values,
+        fail_after_prefix: None,
         allocations: 0,
         refusals: 0,
         live: 0,
@@ -264,12 +277,12 @@ fn bollinger_extreme_windows_advance_moments_with_linear_work() {
 }
 
 #[test]
-fn declined_and_failed_capture_discard_staged_capacity() {
+fn declined_and_failed_capture_keep_fixed_capacity_and_prior_words() {
     let bytes = 2 * size_of::<(usize, std::ops::Range<usize>)>() + 24 * size_of::<f64>();
     let budget = MemoryBudget::with_cap(Some(bytes as u64));
     let mut points = KernelPoints::try_with_workspace(2, 16, budget.workspace("two checkpoints")).unwrap();
     points.try_capture(2, 8, |words| words.fill(-0.0)).unwrap();
-    let resident = (bytes - 16 * size_of::<f64>()) as u128;
+    let resident = (2 * size_of::<(usize, std::ops::Range<usize>)>() + 16 * size_of::<f64>()) as u128;
     assert_eq!(points.allocated_bytes(), resident);
 
     points.try_capture_if(3, 8, |words| {
@@ -281,7 +294,7 @@ fn declined_and_failed_capture_discard_staged_capacity() {
             words.extend_from_slice(&[2.0; 9])?;
             Ok(true)
         }),
-        Err(VolasError::Memory(_))
+        Err(VolasError::Value(_))
     ));
     assert_eq!(points.allocated_bytes(), resident);
     assert_eq!(points.len(), 1);
@@ -289,4 +302,122 @@ fn declined_and_failed_capture_discard_staged_capacity() {
     assert!(points.at(3).is_none());
     points.try_capture(3, 8, |words| words.fill(3.0)).unwrap();
     assert_eq!(points.at(3), Some(&[3.0; 8][..]));
+}
+
+#[test]
+fn checkpoint_layout_overflow_precedes_budget_and_fixed_plan_refusal() {
+    let budget = MemoryBudget::with_cap(Some(32));
+    let width = isize::MAX as usize / size_of::<f64>() + 1;
+    let storage = budget.workspace("checkpoint layout");
+    assert!(matches!(
+        KernelPoints::try_with_uniform_workspace(1, width, storage.clone()),
+        Err(VolasError::Overflow(_))
+    ));
+    assert!(matches!(
+        volas_compute::StateWordArena::try_with_uniform_workspace(1, width, storage),
+        Err(VolasError::Overflow(_))
+    ));
+    let room = MemoryBudget::with_cap(Some(128)).workspace("fixed checkpoint overflow");
+    let mut points = KernelPoints::try_with_uniform_workspace(1, 1, room).unwrap();
+    assert!(matches!(
+        points.try_capture(1, width, |_| panic!("impossible layout reached the encoder")),
+        Err(VolasError::Overflow(_))
+    ));
+    assert!(matches!(
+        points.try_capture(1, 2, |_| panic!("plan contradiction reached the encoder")),
+        Err(VolasError::Value(_))
+    ));
+    assert!(points.is_empty());
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn covered_mavp_refusals_discard_staged_prefix_and_candidate_capacity() {
+    use volas_compute::resume::{MaKind, MavpSource};
+    use volas_core::Column;
+
+    let budget = MemoryBudget::with_cap(Some(1 << 20));
+    let ample = budget.workspace("covered MAVP");
+    let prices = Column::f64(vec![20.0, 21.0, 22.0, 23.0]);
+    let periods = Column::f64(vec![2.0; 4]);
+    let source = MavpSource { prices: &prices, selectors: &periods, coverage: 0..4, keep_from: 0 };
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype: MaKind::from_matype(1).unwrap() },
+        Default::default(),
+    ).unwrap();
+    let pass = codec.capture_mavp_pass(&source, 0..2, &[], &ample).unwrap();
+    let mut state = codec.restore(&pass.after, &ample).unwrap();
+    for (row, expected) in [(2, 21.5), (3, 22.5)] {
+        let before = checkpoint(&codec, &state);
+        let cursor = state.cursor();
+        let quote = codec.quote_mavp_retention(&state, &source).unwrap();
+        let evict = MavpSource { keep_from: row, coverage: source.coverage.clone(), ..source };
+        let next_quote = codec.quote_mavp_retention(&state, &evict).unwrap();
+        let expected_words = codec.quote_mavp_step(&state, &evict).unwrap().words;
+        // The old allocation and the replacement prefix fit concurrently.
+        // The next allocation, for the first lane or its preview, cannot fit.
+        let cap = next_quote.peak_state_bytes + next_quote.retained_price_bytes;
+        let restricted = MemoryBudget::with_cap(Some(cap as u64));
+        assert!(matches!(
+            codec.advance_mavp(&mut state, &evict, &restricted.workspace("MAVP prefix and candidates")),
+            Err(VolasError::Memory(_))
+        ));
+        let after = codec.quote_mavp_retention(&state, &source).unwrap();
+        assert_eq!(cursor, state.cursor());
+        assert_eq!(before, checkpoint(&codec, &state));
+        assert_eq!((after.words, after.peak_state_bytes, after.retained_price_bytes),
+            (quote.words, quote.peak_state_bytes, quote.retained_price_bytes));
+        assert_eq!(restricted.committed(), 0);
+
+        assert_eq!(codec.advance_mavp(&mut state, &evict, &ample).unwrap(), Some(expected));
+        assert_eq!(state.word_len(), expected_words);
+    }
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn covered_mavp_allocator_refusal_after_prefix_growth_preserves_the_old_state() {
+    use volas_compute::resume::{MaKind, MavpSource};
+    use volas_core::Column;
+
+    let budget = MemoryBudget::with_cap(Some(1 << 20));
+    let workspace = budget.workspace("covered MAVP allocator");
+    let prices = Column::f64(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    let periods = Column::f64(vec![2.0, 2.0, 2.0, 2.0, 3.0]);
+    let source = MavpSource { prices: &prices, selectors: &periods, coverage: 0..5, keep_from: 0 };
+    let evict = MavpSource { prices: &prices, selectors: &periods, coverage: 0..5, keep_from: 2 };
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::Mavp { min_period: 2, max_period: 4, matype: MaKind::from_matype(1).unwrap() },
+        Default::default(),
+    ).unwrap();
+    let pass = codec.capture_mavp_pass(&source, 0..4, &[], &workspace).unwrap();
+    // The eviction covers two observations, each with an absolute row and a value.
+    let prefix_bytes = 2 * size_of::<(usize, f64)>();
+    for fail in [1, 2] {
+        let mut state = codec.restore(&pass.after, &workspace).unwrap();
+        let checkpoint_before = checkpoint(&codec, &state);
+        let quote = || codec.quote_mavp_step(&state, &evict).map(|quote| (
+            quote.words, quote.peak_state_bytes, quote.retained_price_bytes
+        )).unwrap();
+        let before = quote();
+        let cursor = state.cursor();
+        BUFFERS.set(Some(Buffers {
+            positions: prefix_bytes, values: 0, fail_values: false, fail_after_prefix: Some(fail),
+            allocations: 0, refusals: 0, live: 0, peak: 0,
+        }));
+        let result = codec.advance_mavp(&mut state, &evict, &workspace);
+        let allocation = BUFFERS.replace(None).unwrap();
+        assert!(matches!(result, Err(VolasError::Memory(_))));
+        assert_eq!(allocation.refusals, 1, "allocation {fail} after the prefix");
+        assert!(allocation.peak >= prefix_bytes as isize);
+        assert_eq!(allocation.live, 0);
+        assert_eq!(state.cursor(), cursor);
+        assert_eq!(checkpoint(&codec, &state), checkpoint_before);
+        let after = codec.quote_mavp_step(&state, &evict).unwrap();
+        assert_eq!((after.words, after.peak_state_bytes, after.retained_price_bytes), before);
+        assert_eq!(budget.committed(), 0);
+        // EMA(3) seeds at the mean of 1,2,3 and then advances with alpha 1/2.
+        assert_eq!(codec.advance_mavp(&mut state, &evict, &workspace).unwrap(), Some(4.0));
+        assert_eq!(state.word_len(), before.0);
+    }
 }

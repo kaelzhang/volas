@@ -299,7 +299,7 @@ fn continuation_rejects_first_present_before_since() {
     let mut budget = MemoryBudget::host_default();
     live.compact_to(10, &mut budget).unwrap();
 
-    let mut cont = live.continuation().unwrap();
+    let mut cont = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     cont.computed[0].since = 10;
     cont.computed[0].first_present = Some(4);
     let err = LiveFrame::with_continuation(
@@ -423,7 +423,7 @@ fn live_frame_service_resolves_caches_projects_and_mutates() {
     let mut budget = MemoryBudget::host_default();
 
     // materialize_refresh installs and caches a new directive
-    let (cached, mutated) = live.materialize_refresh("ma:3", &mut budget).unwrap();
+    let (cached, mutated) = live.materialize_refresh_with("ma:3", &mut budget, |_, cached, _| Ok(cached), |error| error).unwrap();
     assert!(mutated);
     assert!(matches!(cached, volas_directive::live::CachedColumn::Frame(ref n) if n == "ma:3"));
     assert!(live.is_computed("ma:3"));
@@ -439,7 +439,7 @@ fn live_frame_service_resolves_caches_projects_and_mutates() {
     let changed = live.append_rows_with_tf(&close_df(&[60.0]), None, &mut budget).unwrap();
     assert!(changed);
     assert!(live.has_stale_computed());
-    let (_, refreshed) = live.materialize_refresh("ma:3", &mut budget).unwrap();
+    let (_, refreshed) = live.materialize_refresh_with("ma:3", &mut budget, |_, cached, _| Ok(cached), |error| error).unwrap();
     assert!(refreshed);
     assert_eq!(live.frame().column("ma:3").unwrap().get_f64(5), 50.0);
 

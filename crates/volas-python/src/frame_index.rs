@@ -10,7 +10,7 @@ use volas_core::index::RowStride;
 use crate::cell_scalar::scalar_to_column;
 use crate::coerce::pyany_to_column;
 use crate::convert::{
-    borrowed, is_bool_scalar, norm_idx, np_scalar_to_py, position_key, position_list,
+    borrowed, is_bool_scalar, norm_idx, np_scalar_to_py, position_key,
     slice_indices, ColumnPosition, Position,
 };
 use crate::errors::pyerr;
@@ -23,14 +23,18 @@ use crate::series_support::{bool_mask_key, require_aligned};
 use volas_directive::live::TfDerivation;
 
 mod label_bounds;
-use label_bounds::{integer_label_slice, label_bounds};
+pub(crate) use label_bounds::{label_rows, loc_positions, loc_row_axis};
+#[cfg(test)]
+use label_bounds::period_rows;
+use label_bounds::loc_row_axis_labels;
 
 fn column_bool_mask(
     sel: &Bound<'_, PyAny>,
     names: &[String],
     reject_na: bool,
+    budget: &mut MemoryBudget,
 ) -> PyResult<Option<Vec<usize>>> {
-    as_bool_mask(sel, names.len(), "column", reject_na, || {
+    as_bool_mask(sel, names.len(), "column", reject_na, budget, |_| {
         Index::new(None, IndexKind::Str(names.to_vec().into()))
             .map(std::borrow::Cow::Owned)
             .map_err(pyerr)
@@ -72,7 +76,8 @@ pub(crate) fn resolve_assignment(
 /// never becomes integer positions; an untyped empty list remains a list selector.
 pub(crate) fn as_bool_mask<'a>(
     sel: &Bound<'_, PyAny>, height: usize, axis: &str, writing: bool,
-    labels: impl FnOnce() -> PyResult<std::borrow::Cow<'a, Index>>,
+    budget: &mut MemoryBudget,
+    labels: impl FnOnce(&mut MemoryBudget) -> PyResult<std::borrow::Cow<'a, Index>>,
 ) -> PyResult<Option<Vec<usize>>> {
     if is_bool_scalar(sel) {
         return Err(crate::convert::boolean_position_error(axis));
@@ -83,13 +88,13 @@ pub(crate) fn as_bool_mask<'a>(
     {
         return Ok(None);
     }
-    if let Some(mask) = bool_mask_key(sel, labels)? {
+    if let Some(mask) = budget.transient(|scope| bool_mask_key(sel, scope, labels))? {
         if mask.len() != height {
             return Err(crate::errors::val_err(format!(
                 "boolean mask length {} != axis length {height}", mask.len()
             )));
         }
-        return mask.positions(writing).map(Some);
+        return mask.positions(writing, budget).map(Some);
     }
     if crate::array_like::dtype_kind(sel)? == Some(crate::array_like::NumpyKind::Bool) {
         return Err(crate::errors::type_err("boolean mask must be a one-dimensional bool array, Series or list"));
@@ -145,7 +150,7 @@ impl<'a> Labels<'a> {
         self.index_in(&mut MemoryBudget::host_default())
     }
 
-    fn index_in(&self, budget: &mut MemoryBudget) -> PyResult<std::borrow::Cow<'a, Index>> {
+    pub(crate) fn index_in(&self, budget: &mut MemoryBudget) -> PyResult<std::borrow::Cow<'a, Index>> {
         if self.rows == (0..self.index.len()) {
             Ok(std::borrow::Cow::Borrowed(self.index))
         } else {
@@ -154,65 +159,6 @@ impl<'a> Labels<'a> {
             ))
         }
     }
-}
-
-/// Resolve a one-dimensional sequence of row labels (list, tuple, 1-D ndarray,
-/// `Series`, pandas `Index`, `range`, ...) to row positions. Returns `None` for
-/// text, bytes, non-sequences, and arrays whose rank is not 1 (0-D scalars and
-/// 2-D+ arrays).
-fn label_sequence_positions<'py>(
-    sel: &Bound<'py, PyAny>,
-    labels: &Labels<'_>,
-) -> Result<Option<Vec<usize>>, crate::array_like::DeferredError<'py>> {
-    if !crate::sequence::is_sequence(sel)? {
-        return Ok(None);
-    }
-    let mut pending: Option<crate::array_like::DeferredError<'py>> = None;
-    let positions = crate::sequence::sequence_with(sel, "row labels", |item| match labels.locate(&item) {
-        Ok(pos) => Ok(std::ops::ControlFlow::Continue(Some(pos))),
-        Err(err) => {
-            pending = Some(err);
-            Ok(std::ops::ControlFlow::Break(()))
-        }
-    })?;
-    if let Some(err) = pending {
-        return Err(err);
-    }
-    Ok(positions)
-}
-
-/// Resolve a `loc` row selector over `labels`: a single label reduces the axis
-/// (`RowAxis::One`); a label slice, a year / month string (its period), any 1-D
-/// label sequence or a boolean mask keeps it (`RowAxis::Rows`).
-fn loc_row_axis_labels<'py>(
-    sel: &Bound<'py, PyAny>,
-    labels: &Labels<'_>,
-    height: usize,
-    writing: bool,
-) -> Result<RowAxis, crate::array_like::DeferredError<'py>> {
-    if let Ok(slice) = sel.cast::<PySlice>() {
-        return Ok(RowAxis::Rows(label_rows(&*labels.index()?, slice)?));
-    }
-    if let Some(positions) = as_bool_mask(sel, height, "row", writing, || labels.index())? {
-        return Ok(RowAxis::Rows(RowSel::Positions(positions)));
-    }
-    if let Some(positions) = label_sequence_positions(sel, labels)? {
-        return Ok(RowAxis::Rows(RowSel::Positions(positions)));
-    }
-    if let Some(period) = period_rows(sel, labels)? {
-        return Ok(RowAxis::Rows(period));
-    }
-    Ok(RowAxis::One(labels.locate(sel)?))
-}
-
-/// Resolve a `loc` row selector (bool-mask / label-slice / label / 1-D label
-/// sequence) to row positions.
-pub(crate) fn loc_positions<'py>(
-    sel: &Bound<'py, PyAny>,
-    labels: &Labels<'_>,
-    height: usize,
-) -> Result<Vec<usize>, crate::array_like::DeferredError<'py>> {
-    Ok(selection_positions(loc_row_axis_labels(sel, labels, height, true)?)?)
 }
 
 /// Columns targeted by a 2-D `iloc` / `loc` assignment.
@@ -228,34 +174,68 @@ pub(crate) fn iloc_row_axis(sel: &Bound<'_, PyAny>, index: &Index) -> PyResult<R
 }
 
 fn iloc_row_axis_labels(sel: &Bound<'_, PyAny>, labels: &Labels<'_>, writing: bool) -> PyResult<RowAxis> {
-    iloc_row_axis_labels_in(sel, labels, writing, None)
+    iloc_row_axis_labels_in(sel, labels, writing, &mut MemoryBudget::host_default())
 }
 
 fn iloc_row_axis_labels_in(
     sel: &Bound<'_, PyAny>,
     labels: &Labels<'_>,
     writing: bool,
-    budget: Option<&mut MemoryBudget>,
+    budget: &mut MemoryBudget,
 ) -> PyResult<RowAxis> {
     let height = labels.rows.len();
+    const SELECTOR: &str = "iloc row selector must be an int, slice, int list, or boolean mask";
     if let Ok(slice) = sel.cast::<PySlice>() {
         return Ok(RowAxis::Rows(positional_slice(&slice_indices(slice, height)?)));
     }
-    if let Some(positions) = as_bool_mask(sel, height, "row", writing, || match budget {
-        Some(budget) => labels.index_in(budget),
-        None => labels.index(),
-    })? {
+    if sel.is_exact_instance_of::<pyo3::types::PyRange>() && sel.len().is_err() {
+        return Err(crate::errors::type_err(SELECTOR));
+    }
+    if let Some(positions) = as_bool_mask(sel, height, "row", writing, budget, |scope| labels.index_in(scope))? {
         return Ok(RowAxis::Rows(RowSel::Positions(positions)));
     }
     if let Some(i) = position_key(sel)? {
         return Ok(RowAxis::One(norm_idx(i, height)?));
     }
-    if let Some(idxs) = position_list(sel)? {
-        return Ok(RowAxis::Rows(RowSel::Positions(norm_positions(idxs, height, "row positions")?)));
+    if let Some(positions) = position_rows(sel, height, budget)? {
+        return Ok(RowAxis::Rows(RowSel::Positions(positions)));
     }
-    Err(crate::errors::type_err(
-        "iloc row selector must be an int, slice, int list, or boolean mask",
-    ))
+    Err(crate::errors::type_err(SELECTOR))
+}
+
+/// Normalize positions straight into the admitted output vector.
+fn position_rows(
+    sel: &Bound<'_, PyAny>,
+    height: usize,
+    budget: &MemoryBudget,
+) -> PyResult<Option<Vec<usize>>> {
+    const ROLE: &str = "row positions";
+    if sel.is_exact_instance_of::<numpy::PyUntypedArray>() {
+        if let Some(array) = crate::numpy_input::numpy_input::<i64>(sel)? {
+            let len = array.len();
+            budget.check_transient(len, len as u128 * size_of::<usize>() as u128, ROLE).map_err(pyerr)?;
+            let mut positions = volas_core::reserve_rows(len, ROLE).map_err(pyerr)?;
+            let mut read = |value: i64| -> PyResult<()> {
+                let value = isize::try_from(value).unwrap_or(if value < 0 { isize::MIN } else { isize::MAX });
+                positions.push(norm_idx(value, height)?);
+                Ok(())
+            };
+            match array.values() {
+                crate::numpy_input::NumpyValues::Regular(values) => values.iter().copied().try_for_each(&mut read)?,
+                crate::numpy_input::NumpyValues::Strided(mut values) => values.try_for_each(read)?,
+            }
+            return Ok(Some(positions));
+        }
+    }
+    if !crate::sequence::is_sequence(sel)? {
+        return Ok(None);
+    }
+    crate::sequence::sequence_with_in(sel, ROLE, budget, |item| {
+        Ok(match position_key(&item)? {
+            Some(i) => std::ops::ControlFlow::Continue(Some(norm_idx(i, height)?)),
+            None => std::ops::ControlFlow::Break(()),
+        })
+    })
 }
 
 /// The row axis of a 2-D `iloc` / `loc` get: a single row (the axis is reduced away,
@@ -291,73 +271,54 @@ impl ColumnAxis {
 }
 
 /// Resolve an `iloc` column axis, including the same bool masks as the row axis.
-fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<ColumnAxis> {
+fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame, budget: &mut MemoryBudget) -> PyResult<ColumnAxis> {
     let width = df.width();
 
     if let Ok(slice) = sel.cast::<PySlice>() {
         let info = slice_indices(slice, width)?;
-        return ColumnAxis::slice(slice, info.step, |_, _| positional_slice(&info).positions());
+        return ColumnAxis::slice(slice, info.step, |_, _| {
+            let count = info.slicelength;
+            budget.check_transient(count, count as u128 * size_of::<usize>() as u128, "column positions")
+                .map_err(pyerr)?;
+            positional_slice(&info).positions()
+        });
     }
-    if let Some(positions) = column_bool_mask(sel, df.names(), false)? {
+    if let Some(positions) = column_bool_mask(sel, df.names(), false, budget)? {
         return Ok(ColumnAxis::Projection(positions));
     }
     if let Some(j) = position_key(sel)? {
         return Ok(ColumnAxis::One(norm_idx(j, width)?));
     }
-    if let Some(idxs) = position_list(sel)? {
-        return Ok(ColumnAxis::Projection(norm_positions(idxs, width, "column positions")?));
+    if let Some(positions) = position_rows(sel, width, budget)? {
+        return Ok(ColumnAxis::Projection(positions));
     }
     Err(crate::errors::type_err(
         "iloc column selector must be an int, slice, or int list",
     ))
 }
 
-/// Resolve a `loc` row axis over `index`: a single label reduces the axis
-/// (`RowAxis::One`); a label slice, a year / month string (its period), any 1-D
-/// label sequence or a boolean mask keeps it (`RowAxis::Rows`).
-pub(crate) fn loc_row_axis<'py>(
-    sel: &Bound<'py, PyAny>,
-    index: &Index,
-    height: usize,
-) -> Result<RowAxis, crate::array_like::DeferredError<'py>> {
-    loc_row_axis_labels(sel, &Labels::whole(index), height, false)
-}
-
-/// The rows a year or a month string selects among `labels` on a datetime index — its
-/// whole period (pandas partial-string indexing), as positions among them; `None` for
-/// any other key. A period no row falls in is a `KeyError`. The one reading of a period
-/// key, for every `.loc` read and write.
-pub(crate) fn period_rows(key: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyResult<Option<RowSel>> {
-    let Ok(text) = key.extract::<String>() else {
-        return Ok(None);
-    };
-    let Some(selected) = labels
-        .index
-        .period_rows(&text, volas_core::PeriodGranularity::YearMonth, labels.rows.clone())
-        .map_err(pyerr)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(match selected {
-        volas_core::PeriodRows::Range(range) => RowSel::range(range.start, range.end),
-        volas_core::PeriodRows::Positions(positions) => RowSel::Positions(positions),
-    }))
-}
-
 /// Resolve a `loc` column axis (name / name-list / inclusive name-slice) to
 /// column positions.
-fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<ColumnAxis> {
-    if let Some(positions) = column_bool_mask(sel, df.names(), false)? {
+fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame, budget: &mut MemoryBudget) -> PyResult<ColumnAxis> {
+    if let Some(positions) = column_bool_mask(sel, df.names(), false, budget)? {
         return Ok(ColumnAxis::Projection(positions));
     }
     let pos_of = |name: &str| PyDataFrame::column_position(df, name);
     if let Ok(name) = sel.extract::<String>() {
         return Ok(ColumnAxis::One(pos_of(&name)?));
     }
-    if let Some(names) = crate::sequence::probe(crate::sequence::string_items(sel, "column labels"))? {
-        return Ok(ColumnAxis::Projection(
-            names.iter().map(|n| pos_of(n)).collect::<PyResult<_>>()?,
-        ));
+    if let Some(positions) = crate::sequence::probe(budget.transient(|scope| {
+        let names = crate::sequence::string_items_in_budget(sel, scope, 0, "column labels", |s| s)?;
+        scope.check_transient(
+            names.len(), names.len() as u128 * size_of::<usize>() as u128, "column positions",
+        ).map_err(pyerr)?;
+        let mut positions = volas_core::reserve_rows(names.len(), "column positions").map_err(pyerr)?;
+        for name in &names {
+            positions.push(pos_of(name)?);
+        }
+        Ok(positions)
+    }))? {
+        return Ok(ColumnAxis::Projection(positions));
     }
     if let Ok(slice) = sel.cast::<PySlice>() {
         // inclusive name bounds, then the step over the columns between them; a
@@ -367,7 +328,11 @@ fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<ColumnAxis> 
             let (start, stop) = if step < 0 { (stop, start) } else { (start, stop) };
             let lo = if start.is_none() { 0 } else { pos_of(&start.extract::<String>()?)? };
             let end = if stop.is_none() { df.width() } else { pos_of(&stop.extract::<String>()?)? + 1 };
-            stepped(lo, end, step).positions().map_err(pyerr)
+            let stride = stepped(lo, end, step);
+            let (_, count, _) = stride.parts();
+            budget.check_transient(count, count as u128 * size_of::<usize>() as u128, "column positions")
+                .map_err(pyerr)?;
+            stride.positions().map_err(pyerr)
         });
     }
     Err(crate::errors::key_err(
@@ -382,6 +347,23 @@ pub(crate) fn project_cols(df: &DataFrame, cols: &[usize]) -> PyResult<DataFrame
     let data: Vec<Column> = cols.iter().map(|&j| df.columns()[j].clone()).collect();
     let idx = (*df.index().as_ref()).clone();
     DataFrame::new(names, data, Some(idx)).map_err(pyerr)
+}
+
+fn select_columns_in(
+    rows: &RowAxis,
+    budget: &mut MemoryBudget,
+    resolve: impl FnOnce(&mut MemoryBudget) -> PyResult<ColumnAxis>,
+) -> PyResult<ColumnAxis> {
+    budget.transient(|scope| {
+        if let RowAxis::Rows(RowSel::Positions(positions)) = rows {
+            scope.charge_persistent(
+                positions.len(),
+                positions.capacity() as u128 * size_of::<usize>() as u128,
+                "selected row positions",
+            ).map_err(pyerr)?;
+        }
+        resolve(scope)
+    })
 }
 
 /// Build a 2-D `iloc` / `loc` get result from already-resolved row & column
@@ -399,6 +381,15 @@ fn select_2d(
     cols: ColumnAxis,
     budget: &mut MemoryBudget,
 ) -> PyResult<Py<PyAny>> {
+    let mut scope = budget.scope();
+    if let ColumnAxis::Projection(positions) = &cols {
+        scope.charge_persistent(
+            positions.len(),
+            positions.capacity() as u128 * size_of::<usize>() as u128,
+            "selected column positions",
+        ).map_err(pyerr)?;
+    }
+    let budget = &mut *scope;
     let df = view.physical().frame();
     let start = view.range().0;
     match (rows, cols) {
@@ -414,13 +405,14 @@ fn select_2d(
             };
             scope.charge_persistent(count, capacity as u128 * size_of::<usize>() as u128,
                 "selected row positions").map_err(pyerr)?;
+            scope.mark_transient();
             let mut positions = r.positions()?;
             for row in &mut positions {
                 *row += start;
             }
             let sub = project_cols(df, &[j])?.take_in_budget(&positions, &mut scope).map_err(pyerr)?;
             drop(positions);
-            scope.commit_net(sub.height(), sub.allocated_bytes(), "gathered frame bytes").map_err(pyerr)?;
+            scope.commit();
             let series = PySeries { inner: sub.series_at(0) };
             Ok(Py::new(py, series)?.into_any())
         }
@@ -433,6 +425,7 @@ fn select_2d(
         (RowAxis::Rows(sel), ColumnAxis::Projection(c)) => {
             let names: Vec<String> = c.iter().map(|&j| df.names()[j].clone()).collect();
             let rows = pf.derive_rows_in(view, &sel, budget)?;
+            drop(sel);
             if let Some(cached) = names
                 .iter()
                 .find(|n| pf.inner.is_computed(n) && !rows.inner.frame().has_column(n))
@@ -443,7 +436,7 @@ fn select_2d(
                 .inner
                 .project(&names, 0, rows.inner.frame().height(), budget)
                 .map_err(pyerr)?;
-            Ok(Py::new(py, rows.derive_new_series_in(inner, TfDerivation::Project, budget)?)?.into_any())
+            Ok(Py::new(py, rows.derive_new_series_in(inner, TfDerivation::Project, None, budget)?)?.into_any())
         }
     }
 }
@@ -476,26 +469,23 @@ pub struct DataFrameILoc {
 impl DataFrameILoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let pf = self.parent.try_borrow(py)?;
-        // Position the read against the logical M view (zero-cost borrow when
-        // unbounded), so `iloc[i]` indexes the visible window, never the margin.
         let view = pf.read()?;
-        // Parse selectors against the visible labels without copying data columns.
-        if let Ok(tup) = key.cast::<PyTuple>() {
-            if tup.len() == 2 {
-                let mut budget = MemoryBudget::host_default();
-                let labels = pf.meta().labels();
-                let rows = budget.transient(|scope| {
-                    iloc_row_axis_labels_in(&tup.get_item(0)?, &labels, false, Some(scope))
+        let labels = pf.meta().labels();
+        let mut budget = MemoryBudget::host_default();
+        let (rows, cols) = match key.cast::<PyTuple>() {
+            Ok(tuple) if tuple.len() == 2 => {
+                let rows = iloc_row_axis_labels_in(&tuple.get_item(0)?, &labels, false, &mut budget)?;
+                let cols = select_columns_in(&rows, &mut budget, |scope| {
+                    iloc_col_axis(&tuple.get_item(1)?, view.physical().frame(), scope)
                 })?;
-                let cols = iloc_col_axis(&tup.get_item(1)?, view.physical().frame())?;
-                return select_2d(py, &pf, &view, rows, cols, &mut budget);
+                (rows, cols)
             }
-        }
-        let df = view.as_ref();
-        match iloc_row_axis(key, df.index())? {
-            RowAxis::One(i) => Ok(Py::new(py, row_at(df, i)?)?.into_any()),
-            RowAxis::Rows(sel) => Ok(Py::new(py, pf.derive_rows(&view, &sel)?)?.into_any()),
-        }
+            _ => (
+                iloc_row_axis_labels_in(key, &labels, false, &mut budget)?,
+                ColumnAxis::WholeFrame,
+            ),
+        };
+        select_2d(py, &pf, &view, rows, cols, &mut budget)
     }
 
     /// `df.iloc[i, j] = scalar` or `df.iloc[rows, j] = scalar | array` (positional;
@@ -510,7 +500,7 @@ impl DataFrameILoc {
         let mut pf = self.parent.try_borrow_mut(py)?;
         let (rows, col) = split_row_col(key, "iloc")?;
         // Positions of the visible rows; the write path maps them onto the frame.
-        let columns = match column_bool_mask(&col, pf.inner.frame().names(), true)? {
+        let columns = match column_bool_mask(&col, pf.inner.frame().names(), true, &mut MemoryBudget::host_default())? {
             Some(selected) => AssignmentColumns::Many(selected),
             None => AssignmentColumns::One(norm_idx(match position_key(&col)? {
                 Some(j) => j,
@@ -544,13 +534,6 @@ pub(crate) fn clone_positions(positions: &[usize]) -> PyResult<Vec<usize>> {
     Ok(out)
 }
 
-fn norm_positions(idxs: Vec<isize>, len: usize, role: &'static str) -> PyResult<Vec<usize>> {
-    let mut positions = volas_core::reserve_rows(idxs.len(), role).map_err(pyerr)?;
-    for i in idxs {
-        positions.push(norm_idx(i, len)?);
-    }
-    Ok(positions)
-}
 
 impl PyDataFrame {
     /// Resolve every target value before the existing atomic cell-write owner runs.
@@ -591,10 +574,6 @@ impl PyDataFrame {
     }
 }
 
-pub(crate) fn row_at(df: &DataFrame, i: usize) -> PyResult<PyRow> {
-    row_at_in(df, i, &mut MemoryBudget::host_default())
-}
-
 fn row_at_in(df: &DataFrame, i: usize, budget: &mut MemoryBudget) -> PyResult<PyRow> {
     // A 1-row frame already holds row 0 in place: materialize only the index label
     // and share the column buffers without copying every column.
@@ -619,14 +598,15 @@ pub(crate) fn positional_slice(info: &PySliceIndices) -> RowSel {
 /// The rows a Python slice selects — label-based when either bound is a string
 /// (`df['a':'b']`), positional otherwise.
 pub(crate) fn slice_rows<'py>(
-    df: &DataFrame,
+    labels: &Labels<'_>,
     slice: &Bound<'py, PySlice>,
+    budget: &mut MemoryBudget,
 ) -> Result<RowSel, crate::array_like::DeferredError<'py>> {
     let is_text = |o: &Bound<'_, PyAny>| o.is_instance_of::<PyString>();
     if is_text(&slice.getattr("start")?) || is_text(&slice.getattr("stop")?) {
-        label_rows(df.index(), slice)
+        budget.transient(|scope| label_rows(&*labels.index_in(scope)?, slice))
     } else {
-        Ok(positional_slice(&slice_indices(slice, df.height())?))
+        Ok(positional_slice(&slice_indices(slice, labels.rows.len())?))
     }
 }
 
@@ -649,24 +629,6 @@ pub(crate) fn stepped(a: usize, b: usize, step: isize) -> RowStride {
     RowStride::new(first, b.saturating_sub(a).div_ceil(step.unsigned_abs()), step)
 }
 
-/// The rows a label slice (`df.loc[lo:hi:step]`, both bounds inclusive) selects — the
-/// one owner of label-slice semantics, for every `.loc` form and `df['a':'b']`. A
-/// negative step reads the slice from its far end: `start` is then the upper bound.
-pub(crate) fn label_rows<'py>(
-    index: &Index,
-    slice: &Bound<'py, PySlice>,
-) -> Result<RowSel, crate::array_like::DeferredError<'py>> {
-    let step = slice_step(slice)?;
-    let (a, b) = match index.kind() {
-        IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
-            integer_label_slice(slice, index, step < 0)?
-        }
-        IndexKind::Str(_) => label_bounds(index, slice, None, step < 0)?,
-        IndexKind::Datetime(_, tz) => label_bounds(index, slice, Some(tz), step < 0)?,
-    };
-    Ok(RowSel::Stride(stepped(a, b, step)))
-}
-
 /// `df.loc[...]` label indexer.
 #[pyclass(module = "volas_rs")]
 pub struct DataFrameLoc {
@@ -679,27 +641,20 @@ impl DataFrameLoc {
         let pf = self.parent.try_borrow(py)?;
         let out: Result<Py<PyAny>, crate::array_like::DeferredError<'_>> = (|| {
             let pf = pf;
-            // Resolve labels against the logical M view (zero-cost borrow when
-            // unbounded), so a margin label is never addressable through `loc`.
             let view = pf.read()?;
-            if let Ok(tup) = key.cast::<PyTuple>() {
-                if tup.len() == 2 {
-                    let mut budget = MemoryBudget::host_default();
-                    let labels = pf.meta().labels();
-                    let rows = budget.transient(|scope| {
-                        let index = labels.index_in(scope)?;
-                        loc_row_axis(&tup.get_item(0)?, &index, view.rows())
+            let labels = pf.meta().labels();
+            let mut budget = MemoryBudget::host_default();
+            let (rows, cols) = match key.cast::<PyTuple>() {
+                Ok(tuple) if tuple.len() == 2 => {
+                    let rows = loc_row_axis_labels(&tuple.get_item(0)?, &labels, view.rows(), false, &mut budget)?;
+                    let cols = select_columns_in(&rows, &mut budget, |scope| {
+                        loc_col_axis(&tuple.get_item(1)?, view.physical().frame(), scope)
                     })?;
-                    let cols = loc_col_axis(&tup.get_item(1)?, view.physical().frame())?;
-                    return Ok(select_2d(py, &pf, &view, rows, cols, &mut budget)?);
+                    (rows, cols)
                 }
-            }
-            let df = view.as_ref();
-            let index = df.index();
-            match loc_row_axis(key, index, df.height())? {
-                RowAxis::One(i) => Ok(Py::new(py, row_at(df, i)?)?.into_any()),
-                RowAxis::Rows(sel) => Ok(Py::new(py, pf.derive_rows(&view, &sel)?)?.into_any()),
-            }
+                _ => (loc_row_axis_labels(key, &labels, view.rows(), false, &mut budget)?, ColumnAxis::WholeFrame),
+            };
+            Ok(select_2d(py, &pf, &view, rows, cols, &mut budget)?)
         })();
         out.map_err(|err| err.into_pyerr(py))
     }
@@ -717,7 +672,7 @@ impl DataFrameLoc {
         let out: Result<(), crate::array_like::DeferredError<'_>> = (|| {
             let mut pf = pf;
             let (rows, col) = split_row_col(key, "loc")?;
-            let columns = match column_bool_mask(&col, pf.inner.frame().names(), true)? {
+            let columns = match column_bool_mask(&col, pf.inner.frame().names(), true, &mut MemoryBudget::host_default())? {
                 Some(selected) => AssignmentColumns::Many(selected),
                 None => {
                     let name = col.extract::<String>().map_err(|_| crate::errors::type_err("loc assignment column must be a single column name or boolean mask"))?;
@@ -745,8 +700,9 @@ impl DataFrameIat {
         let pf = self.parent.try_borrow(py)?;
         let view = pf.read()?;
         let i = norm_idx(key.0 .0, view.rows())?;
-        let (col, at) = view.cells(norm_idx(key.1 .0, view.width())?);
-        np_scalar_to_py(py, col, at + i)
+        let frame = view.frame_in(&mut MemoryBudget::host_default())?;
+        let j = norm_idx(key.1 .0, frame.width())?;
+        np_scalar_to_py(py, &frame.columns()[j], i)
     }
 
     /// `df.iat[i, j] = scalar` — set a single cell by position (copy-on-write).
@@ -779,9 +735,9 @@ impl DataFrameAt {
             let pf = pf;
             let view = pf.read()?;
             let i = pf.meta().labels().locate(key.0.bind(py))?;
-            let j = PyDataFrame::column_position(&view, &key.1)?;
-            let (col, at) = view.cells(j);
-            Ok(np_scalar_to_py(py, col, at + i)?)
+            let j = PyDataFrame::column_position(view.physical().frame(), &key.1)?;
+            let frame = view.frame_in(&mut MemoryBudget::host_default())?;
+            Ok(np_scalar_to_py(py, &frame.columns()[j], i)?)
         })();
         out.map_err(|err| err.into_pyerr(py))
     }
@@ -875,8 +831,8 @@ mod tests {
         crate::entry_budget::initialize();
         Python::attach(|py| {
             let n = 5003usize;
-            // Python list exceeds INITIAL_ITEMS (4096) in sequence_with so its buffer
-            // grows 4096 -> 8192; exact n * usize only matches the normalized Vec<usize>.
+            // A list with a declared shape must report a fallible reservation
+            // error before keeping any partially normalized selector.
             let list = pyo3::types::PyList::new(py, 0..n).unwrap();
             let index = Index::new(None, IndexKind::Range { start: 0, len: n }).unwrap();
             let (res, fired) = crate::entry_budget::refuse_next_layout(

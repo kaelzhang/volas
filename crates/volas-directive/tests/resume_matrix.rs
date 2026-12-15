@@ -36,13 +36,6 @@ const ROWS: usize = 90;
 /// compute (open defects); `*` matches any class.
 const KNOWN_DIVERGENT: &[(&str, &str)] = &[];
 
-fn values(col: &Column) -> Vec<f64> {
-    match col.as_bool() {
-        Some(b) => b.iter().map(|&x| f64::from(u8::from(x))).collect(),
-        None => col.to_f64_vec().unwrap(),
-    }
-}
-
 #[test]
 fn swing_continues_one_row_with_the_same_value_and_state() {
     check_single_row_continuation(&["asi"]);
@@ -79,7 +72,7 @@ fn check_single_row_continuation(lines: &[&str]) {
 }
 
 fn same(a: f64, b: f64) -> bool {
-    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()) || a == b
+    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
 }
 
 /// The first row where `got` and `want` differ.
@@ -90,23 +83,39 @@ fn first_diff(got: &[f64], want: &[f64]) -> Option<String> {
     got.iter().zip(want).position(|(a, b)| !same(*a, *b)).map(|i| format!("row +{i}: {:?} != {:?}", got[i], want[i]))
 }
 
-fn full(df: &DataFrame, node: &Ast) -> Option<Vec<f64>> {
-    execute(df, node, Default::default()).ok().map(|c| values(&c))
+fn full(df: &DataFrame, node: &Ast) -> Option<Column> {
+    execute(df, node, Default::default()).ok()
+}
+
+fn output_diff(got: &Column, want: &Column, rows: std::ops::Range<usize>) -> Option<String> {
+    if got.dtype() != want.dtype() || got.len() != rows.len() {
+        return Some(format!("got {:?}/{} expected {:?}/{}", got.dtype(), got.len(), want.dtype(), rows.len()));
+    }
+    for (out, row) in rows.enumerate() {
+        if got.is_valid(out) != want.is_valid(row) {
+            return Some(format!("row {row}: different validity"));
+        }
+        if got.is_valid(out) && !same(got.get_f64(out), want.get_f64(row)) {
+            return Some(format!("row {row}: {:?} != {:?}", got.get_f64(out), want.get_f64(row)));
+        }
+    }
+    None
 }
 
 /// Check one directive on one data class; returns a description of each failure.
-fn check(df: &DataFrame, node: &Ast) -> Vec<String> {
+fn check(df: &DataFrame, node: &Ast) -> (Vec<String>, bool) {
     let mut fails = Vec::new();
     let n = df.height();
-    let Some(whole) = full(df, node) else { return fails };
+    let Some(whole) = full(df, node) else { return (fails, false) };
     let lb = lookback(node);
-    let fv = whole.iter().position(|v| !v.is_nan()).unwrap_or(n);
+    let fv = (0..n).find(|&row| whole.is_valid(row) && !whole.get_f64(row).is_nan()).unwrap_or(n);
     let mut froms: BTreeSet<usize> = BTreeSet::new();
     for f in [1, 2, lb.saturating_sub(1), lb, lb + 1, fv.saturating_sub(1), fv, fv + 1, n / 2, n - 1] {
         if (1..n).contains(&f) {
             froms.insert(f);
         }
     }
+    let mut completed = false;
     for from in froms {
         let head = df.slice_data(0, from).unwrap();
         if execute(&head, node, Default::default()).is_err() {
@@ -122,7 +131,7 @@ fn check(df: &DataFrame, node: &Ast) -> Vec<String> {
             let Some(want) = full(&frame, node) else { break };
             // `None` is a legitimate decline: the caller falls back to a full compute.
             let Some((tail, next)) = execute_resume(&frame, node, &state, at..frame.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() else { break };
-            if let Some(d) = first_diff(&values(&tail), &want[at..end]) {
+            if let Some(d) = output_diff(&tail, &want, at..end) {
                 fails.push(format!("from {from}: chunk [{at},{end}) {d}"));
                 break;
             }
@@ -130,6 +139,7 @@ fn check(df: &DataFrame, node: &Ast) -> Vec<String> {
             at = end;
         }
         if at == n {
+            completed = true;
             if let Some(fresh) = capture(df, node, df.height(), Default::default()).unwrap().and_then(|cp| cp.state) {
                 if first_diff(state.state.as_deref().unwrap_or_default(), &fresh).is_some() {
                     fails.push(format!("from {from}: carried state {state:?} != fresh {fresh:?}"));
@@ -138,7 +148,7 @@ fn check(df: &DataFrame, node: &Ast) -> Vec<String> {
         }
         fails.extend(forming(df, node, from));
     }
-    fails
+    (fails, completed)
 }
 
 /// The live tf path: the forming row `from` is re-folded twice from one anchor (the
@@ -157,10 +167,7 @@ fn forming(df: &DataFrame, node: &Ast, from: usize) -> Vec<String> {
         let Ok(want) = execute(&frame, node, Default::default()) else { continue };
         let expected = want.is_valid(from).then(|| want.get_f64(from));
         if let Some((tail, _)) = execute_resume(&frame, node, &anchor, from..frame.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
-            let want = want.slice(from, frame.height()).unwrap();
-            if tail.validity_mask(true).unwrap() != want.validity_mask(true).unwrap() {
-                fails.push(format!("forming x{bump} at {from}: vec validity differs"));
-            } else if let Some(d) = first_diff(&values(&tail), &values(&want)) {
+            if let Some(d) = output_diff(&tail, &want, from..frame.height()) {
                 fails.push(format!("forming x{bump} at {from}: vec {d}"));
             }
         }
@@ -199,20 +206,27 @@ fn with_last_row_scaled(df: &DataFrame, k: f64) -> DataFrame {
 
 #[test]
 fn resume_equals_full_recompute_for_every_line_class_and_point() {
+    use volas_directive::{spec::Resume, types::Node};
     let classes = matrix::classes(ROWS);
     let mut divergent: BTreeMap<(String, &'static str), String> = BTreeMap::new();
     let mut resumable = 0usize;
+    let mut required = BTreeSet::new();
+    let mut ran = BTreeSet::new();
     let lines = matrix::lines();
-    assert!(lines.len() > 200, "the derived inventory shrank to {} lines", lines.len());
+    assert_eq!(lines.len(), 254, "canonical output inventory");
     for line in &lines {
         for text in matrix::variants(line) {
             let Ok(node) = parse(&text) else { panic!("{text} does not parse") };
             for data in &classes {
-                let probe = data.frame.slice_data(0, ROWS / 2).unwrap();
-                if execute(&probe, &node, Default::default()).is_ok() && capture(&probe, &node, probe.height(), Default::default()).unwrap().is_some() {
-                    resumable += 1;
+                let bound = volas_directive::bind_dataframe(&data.frame, &node).unwrap();
+                let declared = matches!(bound.node(), Node::Command(command)
+                    if command.args.spec().resume(&command.args) != Resume::Recompute);
+                if declared && full(&data.frame, &node).is_some() {
+                    required.insert((text.clone(), data.name));
                 }
-                let fails = check(&data.frame, &node);
+                let (fails, completed) = check(&data.frame, &node);
+                if completed { ran.insert((text.clone(), data.name)); }
+                resumable += usize::from(completed);
                 if let Some(first) = fails.first() {
                     divergent.entry((line.head.clone(), data.name)).or_insert(format!("{text}: {first}"));
                 }
@@ -221,6 +235,8 @@ fn resume_equals_full_recompute_for_every_line_class_and_point() {
     }
     eprintln!("{} lines, {resumable} resumable (directive, class) pairs", lines.len());
     assert!(resumable > 50, "only {resumable} resumable (line, class) pairs — the matrix lost its reach");
+    let declined: Vec<_> = required.difference(&ran).collect();
+    assert!(declined.is_empty(), "declared resume shapes completing no span: {declined:?}");
     // A class pattern is exact, `*` (any class), or a `prefix*`.
     let matches = |pattern: &str, class: &str| match pattern.strip_suffix('*') {
         Some(prefix) => class.starts_with(prefix),
@@ -260,7 +276,7 @@ fn a_computation_with_its_states_is_the_full_computation() {
                     let node = parse(&text).unwrap();
                     let Some(whole) = full(df, &node) else { continue };
                     let (col, state, before, _) = execute_with_states_and_anchors_in(df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-                    if let Some(d) = first_diff(&values(&col), &whole) {
+                    if let Some(d) = output_diff(&col, &whole, 0..whole.len()) {
                         fails.push(format!("{text} [{} {rows}]: values {d}", data.name));
                     }
                     // A batch checkpoint, like a sealed prefix, can retain a
@@ -326,7 +342,7 @@ fn a_continuation_far_into_the_series_reads_a_window_exactly() {
                     };
                     match execute_resume(df, &node, &state, from..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
                         Some((tail, _)) => {
-                            if let Some(d) = first_diff(&values(&tail), &whole[from..]) {
+                            if let Some(d) = output_diff(&tail, &whole, from..df.height()) {
                                 fails.push(format!("{text} [{}] from {from}: vec {d}", data.name));
                             }
                         }
@@ -336,8 +352,8 @@ fn a_continuation_far_into_the_series_reads_a_window_exactly() {
                         Some((one, _)) => {
                             let v = one.get_f64(0);
                             stepped += 1;
-                            if !same(v, whole[from]) {
-                                fails.push(format!("{text} [{}] from {from}: step {v:?} != {:?}", data.name, whole[from]));
+                            if let Some(difference) = output_diff(&one, &whole, from..from + 1) {
+                                fails.push(format!("{text} [{}] from {from}: step {v:?}: {difference}", data.name));
                             }
                         }
                         None if declared == Resume::Step => {
@@ -363,13 +379,13 @@ fn a_continuation_far_into_the_series_reads_a_window_exactly() {
             for from in [LONG - 40, LONG - 1] {
                 let state = capture(df, &node, from, Default::default()).unwrap().unwrap();
                 let (tail, _) = execute_resume(df, &node, &state, from..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
-                if let Some(d) = first_diff(&values(&tail), &whole[from..]) {
+                if let Some(d) = output_diff(&tail, &whole, from..df.height()) {
                     fails.push(format!("{text} [{}] from {from}: vec {d}", data.name));
                 }
                 let (one, _) = execute_resume(df, &node, &state, from..from + 1, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
                 let v = one.get_f64(0);
-                if !same(v, whole[from]) {
-                    fails.push(format!("{text} [{}] from {from}: step {v:?} != {:?}", data.name, whole[from]));
+                if let Some(difference) = output_diff(&one, &whole, from..from + 1) {
+                    fails.push(format!("{text} [{}] from {from}: step {v:?}: {difference}", data.name));
                 }
             }
         }
@@ -447,7 +463,7 @@ fn batch_terminal_states_include_unseeded_and_poisoned_windows() {
             for text in ["ma:5", "wma:5", "trima:5", "trima:6", "hma:9", "bbi", "boll.upper:5", "stddev:5", "sum:5", "linearreg:5", "bias:5", "dma.ama:3,5,4", "macdext.signal:3,2,5,5,4,2"] {
                 let node = parse(text).unwrap();
                 let (col, after, before, _) = execute_with_states_and_anchors_in(&df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-                assert!(first_diff(&values(&col), &full(&df, &node).unwrap()).is_none(), "{text} {present} {bad}: values");
+                assert!(output_diff(&col, &full(&df, &node).unwrap(), 0..df.height()).is_none(), "{text} {present} {bad}: values");
                 for (got, end) in [(after, 80), (before, 79)] {
                     let want = capture(&df, &node, end, Default::default()).unwrap().unwrap().state.unwrap();
                     let got = got.unwrap();
@@ -456,4 +472,53 @@ fn batch_terminal_states_include_unseeded_and_poisoned_windows() {
             }
         }
     }
+}
+
+#[test]
+fn finite_resume_preserves_hand_calculated_values_at_every_supported_cut() {
+    use volas_core::{DType, Validity};
+    let prices = [2.0, 4.0, 0.0, 8.0, 16.0, 32.0];
+    let validity = Validity::from_valid_iter(6, [true, true, false, true, true, true]).unwrap();
+    let frame = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64_with(prices.to_vec(), validity).unwrap()],
+        None,
+    ).unwrap();
+    let options = Default::default();
+    for (text, expected) in [
+        ("ma:2", [None, Some(3.0), None, Some(6.0), Some(12.0), Some(24.0)]),
+        ("sum:2", [None, Some(6.0), None, Some(12.0), Some(24.0), Some(48.0)]),
+        ("ema:2", [None, Some(3.0), None, Some(19.0 / 3.0), Some(115.0 / 9.0), Some(691.0 / 27.0)]),
+    ] {
+        let node = parse(text).unwrap();
+        let batch = execute(&frame, &node, options).unwrap();
+        assert_eq!(batch.dtype(), DType::F64);
+        for (row, want) in expected.iter().copied().enumerate() {
+            if let Some(want) = want {
+                assert!(batch.is_valid(row));
+                assert!((batch.get_f64(row) - want).abs() < 1e-13);
+            } else if row == 2 {
+                assert!(!batch.is_valid(row));
+            } else {
+                assert!(!batch.is_valid(row) || batch.get_f64(row).is_nan());
+            }
+        }
+        for cut in [2, 3, 4, 5] {
+            let mut budget = volas_core::MemoryBudget::with_cap(Some(1 << 20));
+            let point = capture(&frame, &node, cut, options).unwrap().expect("supported continuation");
+            let (tail, end) = execute_resume(&frame, &node, &point, cut..6, 0, options, &mut budget)
+                .unwrap().expect("supported continuation completes");
+            assert_eq!(end.binding().covered.end, 6);
+            assert_eq!(output_diff(&tail, &batch, cut..6), None, "{text} at {cut}");
+        }
+    }
+}
+
+#[test]
+fn comparison_distinguishes_output_validity_and_signed_zero() {
+    let valid_nan = Column::f64(vec![f64::NAN]);
+    let missing_nan = Column::f64_with(vec![f64::NAN], volas_core::Validity::from_valid_iter(1, [false]).unwrap()).unwrap();
+    assert!(output_diff(&valid_nan, &missing_nan, 0..1).is_some());
+    assert!(output_diff(&Column::f64(vec![-0.0]), &Column::f64(vec![0.0]), 0..1).is_some());
+    assert!(output_diff(&Column::f32(vec![0.0]), &Column::f64(vec![0.0]), 0..1).is_some());
 }

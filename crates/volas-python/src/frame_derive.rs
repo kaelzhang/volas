@@ -5,11 +5,11 @@
 
 use pyo3::prelude::*;
 use volas_core::index::{RowSelection, RowStride};
-use volas_core::{DataFrame, MemoryBudget};
+use volas_core::{DataFrame, MemoryBudget, MemoryReservation};
 use volas_directive::live::{Derivation, LiveFrame, TfDerivation};
 
 use crate::errors::pyerr;
-use crate::frame::{Fresh, PyDataFrame};
+use crate::frame::{visible_frame_in, Fresh, PyDataFrame};
 
 /// A selection of the visible rows, by position.
 pub(crate) enum RowSel {
@@ -76,9 +76,7 @@ impl Fresh<'_> {
                 .map_err(pyerr),
             Derivation::NewSeries => {
                 let data = self.physical().data_frame().map_err(pyerr)?;
-                let data = budget.transient(|scope| {
-                    data.slice_rows_in_budget(start, start + len, volas_core::SliceMode::ReadOnly, scope)
-                }).map_err(pyerr)?;
+                let data = visible_frame_in(&data, (start, len), budget)?.into_owned();
                 LiveFrame::new(data).map_err(pyerr)
             }
         }
@@ -98,9 +96,10 @@ impl PyDataFrame {
         &self,
         df: DataFrame,
         tf_rule: TfDerivation<'_>,
+        credit: Option<MemoryReservation>,
         budget: &mut MemoryBudget,
     ) -> PyResult<PyDataFrame> {
-        let live = LiveFrame::new(df).map_err(pyerr)?;
+        let live = LiveFrame::from_projected_in(df, credit, budget).map_err(pyerr)?;
         self.derive_frame_in(live, Derivation::NewSeries, tf_rule, budget)
     }
 
@@ -111,7 +110,7 @@ impl PyDataFrame {
         tf_rule: TfDerivation<'_>,
     ) -> PyResult<PyDataFrame> {
         let mut budget = MemoryBudget::host_default();
-        self.derive_new_series_in(df, tf_rule, &mut budget)
+        self.derive_new_series_in(df, tf_rule, None, &mut budget)
     }
 
     /// THE single binding owner that finalizes a derived `PyDataFrame`:
@@ -158,45 +157,47 @@ impl PyDataFrame {
     ) -> PyResult<PyDataFrame> {
         let selection = sel.selection();
         let range = selection.contiguous_range();
+        let mut scope = budget.scope();
+        if let RowSel::Positions(positions) = sel {
+            scope.charge_persistent(
+                positions.len(),
+                positions.capacity() as u128 * size_of::<usize>() as u128,
+                "selected row positions",
+            ).map_err(pyerr)?;
+        }
+        scope.mark_transient();
         let (inner, mode) = match (range, selection) {
-            (Some((a, b)), _) => (view.contiguous_in(a, b, budget)?, Derivation::Continue),
+            (Some((a, b)), _) => (view.contiguous_in(a, b, &mut scope)?, Derivation::Continue),
             (None, RowSelection::Stride(stride)) => {
                 let (first, len, step) = stride.parts();
                 let physical = RowStride::new(view.range().0 + first, len, step);
-                let df = view.physical().take_data_stride_in_budget(physical, budget).map_err(pyerr)?;
-                (LiveFrame::new(df).map_err(pyerr)?, Derivation::NewSeries)
+                let df = scope.transient(|budget| view.physical().take_data_stride_in_budget(physical, budget))
+                    .map_err(pyerr)?;
+                (LiveFrame::from_projected_in(df, None, &mut scope).map_err(pyerr)?, Derivation::NewSeries)
             }
-            (None, RowSelection::Positions(p)) => {
+            (None, RowSelection::Positions(positions)) => {
                 let start = view.range().0;
-                let mut scope = budget.scope();
-                let RowSel::Positions(positions) = sel else {
-                    unreachable!("selection came from explicit positions");
-                };
-                let position_width = size_of::<usize>() as u128;
-                scope.charge_persistent(
-                    p.len(), positions.capacity() as u128 * position_width, "selected row positions",
-                ).map_err(pyerr)?;
                 let df = if start == 0 {
-                    view.physical().take_data_in_budget(p, &mut scope)
+                    scope.transient(|budget| view.physical().take_data_in_budget(positions, budget))
                 } else {
                     scope.charge_persistent(
-                        p.len(), p.len() as u128 * position_width, "derived row positions",
+                        positions.len(), positions.len() as u128 * size_of::<usize>() as u128,
+                        "derived row positions",
                     ).map_err(pyerr)?;
-                    let mut physical = volas_core::reserve_rows(p.len(), "derived row positions").map_err(pyerr)?;
-                    physical.extend(p.iter().map(|&i| start + i));
-                    view.physical().take_data_in_budget(&physical, &mut scope)
+                    scope.mark_transient();
+                    let mut physical = volas_core::reserve_rows(positions.len(), "derived row positions")
+                        .map_err(pyerr)?;
+                    physical.extend(positions.iter().map(|&i| start + i));
+                    scope.transient(|budget| view.physical().take_data_in_budget(&physical, budget))
                 }.map_err(pyerr)?;
-                scope.commit_net(p.len(), df.allocated_bytes(), "gathered frame bytes").map_err(pyerr)?;
-                (LiveFrame::new(df).map_err(pyerr)?, Derivation::NewSeries)
+                (LiveFrame::from_projected_in(df, None, &mut scope).map_err(pyerr)?, Derivation::NewSeries)
             }
         };
         let ends_forming = range.is_some_and(|(a, b)| b > a && b == view.rows());
-        let tf_rule = if ends_forming {
-            TfDerivation::Keep
-        } else {
-            TfDerivation::Relabel
-        };
-        self.derive_frame_in(inner, mode, tf_rule, budget)
+        let tf_rule = if ends_forming { TfDerivation::Keep } else { TfDerivation::Relabel };
+        let result = self.derive_frame_in(inner, mode, tf_rule, &mut scope)?;
+        scope.commit();
+        Ok(result)
     }
 }
 

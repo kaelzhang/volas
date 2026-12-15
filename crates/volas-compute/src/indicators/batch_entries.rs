@@ -546,29 +546,40 @@ pub fn ttm_squeeze_momentum(
     use crate::column_kernel::batch::evaluate_with_layout;
 
     validate_period(n)?;
+    raw::group_b::validate_momentum_period(n)?;
     evaluate_with_layout([high, low, close], warmup(n).saturating_mul(2), None, origin, options, budget,
-        |bars, workspace, _| {
-            let len = bars[2].len();
-            workspace.check(len, raw_lines(len, 8).peak_bytes)?;
-            raw::ttm_squeeze_momentum_with_workspace(bars, n, &workspace)
-        })
+        |bars, workspace, _| raw::ttm_squeeze_momentum_with_workspace(bars, n, &workspace))
 }
 #[allow(clippy::too_many_arguments)]
 pub fn ttm_squeeze_on(
     high: &Column, low: &Column, close: &Column, n: usize, bb_mult: f64, kc_mult: f64, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    use crate::column_kernel::batch::evaluate_with_layout;
+    use crate::column_kernel::batch::evaluate_projected;
+    use volas_core::NanPolicy;
 
     validate_period(n)?;
     require_finite(&[bb_mult, kc_mult])?;
     let hl = [(0, n - 1)];
     let cl = [(0, n)];
-    evaluate_with_layout(
-        [high, low, close], n, Some([hl.as_slice(), hl.as_slice(), cl.as_slice()]), origin, options, budget,
-        |[high, low, close], workspace, _| {
-            workspace.check(close.len(), raw_lines(close.len(), 9).peak_bytes)?;
-            raw::ttm_squeeze_on_with_workspace([high, low, close], n, [bb_mult, kc_mult], &workspace)
+    let omit = options.nan_policy == NanPolicy::Omit;
+    evaluate_projected(
+        [high, low, close], n, Some([hl.as_slice(), hl.as_slice(), cl.as_slice()]),
+        origin, options, budget, !omit, |value| (!omit || !value.is_nan()).then_some(value),
+        |bars, workspace, layout| {
+            raw::group_b::ttm_squeeze_on_projected(
+                bars, n, [bb_mult, kc_mult], &workspace,
+                omit && options.window_clock == crate::Clock::Observations,
+                |row, range| {
+                    let position = layout.position(row);
+                    let prior = layout.position(row - 1);
+                    if high.is_valid(position) && low.is_valid(position) && close.is_valid(prior) {
+                        crate::missing::admit_value(Some(range), options.nan_policy)
+                            .map_err(|error| crate::missing::input_error_at_row(error, origin + position))?;
+                    }
+                    Ok(range)
+                },
+            )
         },
     )
 }

@@ -173,8 +173,11 @@ impl PySeries {
         let out: Result<Py<PyAny>, crate::array_like::DeferredError<'_>> = (|| {
             let this = this;
             // boolean mask -> the True rows, as a new Series (pandas `s[bool_mask]`)
+            let mut budget = volas_core::MemoryBudget::host_default();
             if let Some(mask) =
-                bool_mask_key(key, || Ok(std::borrow::Cow::Borrowed(this.inner.index())))?
+                bool_mask_key(key, &mut budget, |_| {
+                    Ok(std::borrow::Cow::Borrowed(this.inner.index()))
+                })?
             {
                 if mask.len() != this.inner.len() {
                     return Err(crate::errors::val_err(
@@ -182,7 +185,7 @@ impl PySeries {
                     )
                     .into());
                 }
-                return Ok(Py::new(py, this.reindexed(&mask.positions(false)?)?)?.into_any());
+                return Ok(Py::new(py, this.reindexed(&mask.positions(false, &mut budget)?)?)?.into_any());
             }
             if let Some(i) = position_key(key)? {
                 let i = norm_idx(i, this.inner.len())?;
@@ -228,8 +231,9 @@ impl PySeries {
         let mut this = slf.try_borrow_mut()?;
         let this = &mut *this;
         let n = this.inner.len();
+        let mut budget = volas_core::MemoryBudget::host_default();
         let positions: Vec<usize> = if let Some(mask) =
-            bool_mask_key(key, || Ok(std::borrow::Cow::Borrowed(this.inner.index())))?
+            bool_mask_key(key, &mut budget, |_| Ok(std::borrow::Cow::Borrowed(this.inner.index())))?
         {
             if mask.len() != n {
                 return Err(crate::errors::val_err(format!(
@@ -237,7 +241,7 @@ impl PySeries {
                     mask.len()
                 )));
             }
-            mask.positions(true)?
+            mask.positions(true, &mut budget)?
         } else if let Some(i) = position_key(key)? {
             vec![norm_idx(i, n)?]
         } else {

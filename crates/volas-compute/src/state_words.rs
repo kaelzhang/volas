@@ -22,6 +22,9 @@ impl StateWords {
     /// Allocation layout of an owned word block, separate from its payload.
     #[doc(hidden)]
     pub const OWNED_HEADER_BYTES: u128 = share_bytes::<Vec<f64>>() as u128;
+    /// Layout of the first state block on a fresh ledger.
+    #[doc(hidden)]
+    pub const COLD_HEADER_BYTES: u128 = StateShare::<Vec<f64>>::cold_allocation_layout().size() as u128;
 
     #[doc(hidden)]
     pub fn identity(&self) -> usize {
@@ -55,7 +58,8 @@ impl StateWords {
     }
 
     pub fn allocated_bytes(&self) -> u128 {
-        Self::OWNED_HEADER_BYTES + self.block.get().capacity() as u128 * 8
+        self.block.allocated_header_bytes() as u128
+            + self.block.get().capacity() as u128 * size_of::<f64>() as u128
     }
 
     fn new(block: StateShare<Vec<f64>>, range: Range<usize>) -> Self {
@@ -100,8 +104,11 @@ impl StateWords {
         after: &Self, before: Option<&Self>, budget: &mut MemoryBudget,
     ) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
         const ROLE: &str = "checkpoint replay words";
-        let resident = after.allocated_bytes() + before.filter(|words| words.identity() != after.identity())
-            .map_or(0, Self::allocated_bytes);
+        let uncovered = |words: &Self| {
+            words.allocated_bytes().saturating_sub(words.charged_state_bytes(budget))
+        };
+        let resident = uncovered(after) + before.filter(|words| words.identity() != after.identity())
+            .map_or(0, uncovered);
         let mut plan = MaterializationPlan::new(ROLE, 1);
         let mut plan_copy = |source: &Self| {
             plan.push(
@@ -144,6 +151,12 @@ impl PartialEq for StateWords {
     fn eq(&self, other: &Self) -> bool { self.deref() == other.deref() }
 }
 
+pub(crate) fn validate_checkpoint_layout<T>(capacity: usize) -> Result<()> {
+    std::alloc::Layout::array::<T>(capacity)
+        .map(|_| ())
+        .map_err(|_| capacity_overflow("checkpoint storage"))
+}
+
 /// An append cursor into a fixed-capacity, admitted word range.
 #[doc(hidden)]
 pub struct StateWordWriter<'a> {
@@ -157,6 +170,7 @@ impl<'a> StateWordWriter<'a> {
     /// Use an already reserved tail of a vector without exposing its capacity
     /// or earlier words to the encoder.
     pub fn new(target: &'a mut Vec<f64>, width: usize) -> Result<Self> {
+        validate_checkpoint_layout::<f64>(width)?;
         let start = target.len();
         if width > target.capacity() - start {
             return Err(Self::over_limit());
@@ -169,7 +183,7 @@ impl<'a> StateWordWriter<'a> {
 
     #[cold]
     fn over_limit() -> VolasError {
-        VolasError::Memory("checkpoint words exceed their admitted range".into())
+        VolasError::Value("checkpoint words exceed their admitted range".into())
     }
 
     fn check(&mut self, added: usize) -> Result<()> {
@@ -272,6 +286,7 @@ impl StateWordArena {
 
     /// Start a publication in the producing kernel's admitted workspace.
     pub fn try_with_workspace(states: usize, words: usize, workspace: AdmittedWorkspace) -> Result<Self> {
+        Self::validate_directory(states, states)?;
         let bytes = Self::metadata_bytes(states).saturating_add(words as u128 * 8);
         workspace.check(states, bytes)?;
         let workspace = StateWorkspace::within("checkpoint snapshots", &workspace)?;
@@ -282,9 +297,17 @@ impl StateWordArena {
     #[doc(hidden)]
     pub fn try_with_uniform_workspace(states: usize, width: usize, workspace: AdmittedWorkspace) -> Result<Self> {
         let words = states.checked_mul(width).ok_or_else(|| capacity_overflow("checkpoint words"))?;
+        let chunks = Self::uniform_chunks(states, width);
+        Self::validate_directory(states, chunks)?;
+        validate_checkpoint_layout::<f64>(width)?;
         workspace.check(states, Self::uniform_bytes(states, width).0)?;
         let workspace = StateWorkspace::within("checkpoint snapshots", &workspace)?;
-        Self::new(states, words, Self::uniform_chunks(states, width), workspace)
+        Self::new(states, words, chunks, workspace)
+    }
+
+    fn validate_directory(states: usize, chunks: usize) -> Result<()> {
+        validate_checkpoint_layout::<(usize, Range<usize>)>(states)?;
+        validate_checkpoint_layout::<StateShare<Vec<f64>>>(chunks)
     }
 
     fn new(states: usize, words: usize, chunks: usize, mut workspace: StateWorkspace) -> Result<Self> {
@@ -326,8 +349,9 @@ impl StateWordArena {
     /// Append at most `width` words. On failure no range is published and
     /// every allocation made for that range is released.
     pub fn try_write(&mut self, width: usize, write: impl FnOnce(&mut StateWordWriter<'_>) -> Result<bool>) -> Result<bool> {
+        validate_checkpoint_layout::<f64>(width)?;
         if self.ranges.len() == self.ranges.capacity() {
-            return Err(VolasError::Memory("checkpoint rows exceed the directive plan".into()));
+            return Err(VolasError::Value("checkpoint rows exceed the directive plan".into()));
         }
         let tail = self.chunks.last().map(StateShare::get);
         let start = tail.map_or(0, Vec::len);
@@ -348,11 +372,11 @@ impl StateWordArena {
         let needed = if append { end.saturating_sub(capacity) } else { width };
         let trim = !append && capacity > start;
         if !append && self.chunks.len() == self.chunks.capacity() {
-            return Err(VolasError::Memory("checkpoint chunks exceed the directive plan".into()));
+            return Err(VolasError::Value("checkpoint chunks exceed the directive plan".into()));
         }
         let available = if trim { available + capacity - start } else { available };
         if needed > available {
-            return Err(VolasError::Memory(format!(
+            return Err(VolasError::Value(format!(
                 "cannot reserve {width} checkpoint words in a plan for {}", self.max_words,
             )));
         }
@@ -362,6 +386,7 @@ impl StateWordArena {
             let slot_width = width.max(1);
             slot_width.saturating_mul((Self::WORDS / slot_width).max(1)).min(available)
         };
+        validate_checkpoint_layout::<f64>(next_capacity)?;
         let bytes = (next_capacity as u128 + if trim { start as u128 } else { 0 }) * 8
             + Self::CHUNK_HEADER * (1 + u128::from(trim));
         let mut reservation = self.workspace.claim(width, bytes)?;
@@ -524,7 +549,8 @@ mod arena_tests {
     impl StateWordArena {
         pub(super) fn try_with_budget(states: usize, words: usize) -> Result<Self> {
             let mut budget = MemoryBudget::host_default();
-            let bytes = Self::metadata_bytes(states).saturating_add(words as u128 * 8);
+            Self::validate_directory(states, states)?;
+        let bytes = Self::metadata_bytes(states).saturating_add(words as u128 * 8);
             if Self::metadata_bytes(states) > budget.limit() {
                 budget.check_transient(states, bytes, "checkpoint snapshots")?;
             }
@@ -588,7 +614,7 @@ mod arena_tests {
         let over_words = usize::try_from(volas_core::host_memory() / 8).unwrap() + 1;
         assert!(matches!(
             StateWordArena::try_with_budget(usize::MAX, 0),
-            Err(VolasError::Memory(_))
+            Err(VolasError::Overflow(_))
         ));
         let mut arena = StateWordArena::try_with_budget(4, usize::MAX).unwrap();
         assert!(matches!(
@@ -611,9 +637,9 @@ mod arena_tests {
     #[test]
     fn arena_enforces_the_admitted_word_and_row_limits_before_publication() {
         let mut arena = StateWordArena::try_with_budget(1, 1).unwrap();
-        assert!(matches!(arena.try_write(2, |_| panic!("over-wide writer called")), Err(VolasError::Memory(_))));
+        assert!(matches!(arena.try_write(2, |_| panic!("over-wide writer called")), Err(VolasError::Value(_))));
         assert!(arena.try_write(1, |words| { words.push(-0.0)?; Ok(true) }).unwrap());
-        assert!(matches!(arena.try_write(1, |_| panic!("extra writer called")), Err(VolasError::Memory(_))));
+        assert!(matches!(arena.try_write(1, |_| panic!("extra writer called")), Err(VolasError::Value(_))));
         let only = arena.finish().unwrap();
         assert_eq!(only.len(), 1);
         assert_eq!(only[0][0].to_bits(), (-0.0f64).to_bits());
@@ -635,7 +661,7 @@ mod arena_tests {
     fn arena_rolls_back_a_writer_that_grows_past_its_budget() {
         let mut arena = StateWordArena::try_with_budget(2, 2).unwrap();
         assert!(arena.try_write(1, |words| { words.push(-0.0)?; Ok(true) }).unwrap());
-        assert!(matches!(arena.try_write(1, |words| { words.resize(3, 1.0)?; Ok(true) }), Err(VolasError::Memory(_))));
+        assert!(matches!(arena.try_write(1, |words| { words.resize(3, 1.0)?; Ok(true) }), Err(VolasError::Value(_))));
         assert!(arena.try_write(1, |words| { words.push(2.0)?; Ok(true) }).unwrap());
         let states = arena.finish().unwrap();
         assert_eq!(states.len(), 2);
@@ -658,12 +684,12 @@ mod arena_tests {
             assert!(words.is_empty());
             words.resize(StateWordArena::WORDS + 1, 2.0)?;
             panic!("the writer exceeded its admitted slice"); // LCOV_EXCL_LINE
-        }), Err(VolasError::Memory(_))));
+        }), Err(VolasError::Value(_))));
         assert!(matches!(arena.try_write(StateWordArena::WORDS + 1, |_| {
             panic!("the writer ran without an admitted split"); // LCOV_EXCL_LINE
         }), Err(VolasError::Memory(_))));
         let mut empty = Vec::new();
-        assert!(matches!(StateWordWriter::new(&mut empty, 1), Err(VolasError::Memory(_))));
+        assert!(matches!(StateWordWriter::new(&mut empty, 1), Err(VolasError::Value(_))));
         assert!(!arena.try_write(1, |words| { words.push(100.0)?; Ok(false) }).unwrap());
         assert!(arena.try_write(1, |words| { words.push(3.0)?; Ok(true) }).unwrap());
         let states = arena.finish().unwrap();

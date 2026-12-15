@@ -29,12 +29,25 @@ pub(in crate::column) fn classify(value: Scalar, policy: NanPolicy) -> Result<Ro
     classify_float(float, policy)
 }
 
+/// Record a present NaN during a whole-input scan so its error or value can
+/// be decided after the explicit validity and count checks.
+pub(super) fn observed_nan_policy(policy: NanPolicy) -> NanPolicy {
+    match policy {
+        NanPolicy::Raise => NanPolicy::Propagate,
+        policy => policy,
+    }
+}
+
+fn nan_reduction_error() -> VolasError {
+    VolasError::Value("reduction input contains NaN".into())
+}
+
 fn classify_float(float: f64, policy: NanPolicy) -> Result<Row> {
     if float.is_nan() {
         match policy {
             NanPolicy::Propagate => Ok(Row::NaN),
             NanPolicy::Omit => Ok(Row::Omitted),
-            NanPolicy::Raise => Err(VolasError::Value("reduction input contains NaN".into())),
+            NanPolicy::Raise => Err(nan_reduction_error()),
         }
     } else if float.is_infinite() {
         Ok(Row::Infinite)
@@ -78,19 +91,20 @@ impl Participation {
         self.count += usize::from(matches!(row, Row::Value | Row::NaN | Row::Infinite));
     }
 
-    pub(super) fn empty(&self, operation: Reduction, options: ReductionOptions) -> bool {
-        let required = operation.minimum_observations();
-        (!options.skipna && self.na) || self.count < options.min_count.max(required)
-    }
-
-    pub(super) fn special(&self, dtype: DType, operation: Reduction, options: ReductionOptions) -> Option<Scalar> {
-        if self.empty(operation, options) {
-            Some(Scalar::NA(dtype))
-        } else if self.nan {
-            Some(if dtype == DType::F32 { Scalar::F32(f32::NAN) } else { Scalar::F64(f64::NAN) })
-        } else {
-            None
+    pub(super) fn special(
+        &self, dtype: DType, operation: Reduction, options: ReductionOptions,
+    ) -> Result<Option<Scalar>> {
+        if (!options.skipna && self.na) || self.count < options.min_count {
+            return Ok(Some(Scalar::NA(dtype)));
         }
+        if self.nan {
+            if options.nan_policy == NanPolicy::Raise {
+                return Err(nan_reduction_error());
+            }
+            let nan = if dtype == DType::F32 { Scalar::F32(f32::NAN) } else { Scalar::F64(f64::NAN) };
+            return Ok(Some(nan));
+        }
+        Ok((self.count < operation.minimum_observations()).then_some(Scalar::NA(dtype)))
     }
 
     pub(super) fn undefined_moment(&self, operation: Reduction) -> bool {
@@ -282,7 +296,7 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
     }
 
     pub fn finish_in_budget(&self, budget: &MemoryBudget) -> Result<Scalar> {
-        if let Some(result) = self.participation.special(self.dtype, self.operation, self.options) {
+        if let Some(result) = self.participation.special(self.dtype, self.operation, self.options)? {
             return Ok(result);
         }
         Ok(match &self.state {
@@ -325,13 +339,11 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         let spill_err = |_| budget.spill_over_budget(n, "reduction moment spill");
         let result = match self.operation {
             Reduction::Mean => moments::mean(values),
-            Reduction::Var { ddof } => moments::try_var_ddof(values, ddof, Some(&spill)).map_err(spill_err)?,
-            Reduction::Std { ddof } => moments::try_std_ddof(values, ddof, Some(&spill)).map_err(spill_err)?,
-            Reduction::Sem { ddof } => {
-                moments::try_std_ddof(values, ddof, Some(&spill)).map_err(spill_err)? / (n as f64).sqrt()
-            }
-            Reduction::Skew => moments::try_skew(values, Some(&spill)).map_err(spill_err)?,
-            Reduction::Kurt => moments::try_kurt(values, Some(&spill)).map_err(spill_err)?,
+            Reduction::Var { ddof } => moments::try_var_ddof(values, ddof, &spill).map_err(spill_err)?,
+            Reduction::Std { ddof } => moments::try_std_ddof(values, ddof, &spill).map_err(spill_err)?,
+            Reduction::Sem { ddof } => moments::try_sem_ddof(values, ddof, &spill).map_err(spill_err)?,
+            Reduction::Skew => moments::try_skew(values, &spill).map_err(spill_err)?,
+            Reduction::Kurt => moments::try_kurt(values, &spill).map_err(spill_err)?,
             Reduction::Median | Reduction::Quantile { .. } => {
                 let mut sorted = crate::reserve_rows(n, "quantile values")?;
                 sorted.extend_from_slice(values);

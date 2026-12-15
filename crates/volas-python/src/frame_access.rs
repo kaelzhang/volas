@@ -5,7 +5,9 @@ use pyo3::prelude::*;
 use pyo3::types::PySlice;
 use volas_core::{Column, DataFrame, MemoryBudget, MemoryReservation, VolasError};
 use volas_compute::IndicatorOptions;
-use volas_directive::live::{CachedColumn, LiveFrame, TfDerivation};
+use volas_directive::live::{LiveFrame, TfDerivation};
+#[cfg(test)]
+use volas_directive::live::CachedColumn;
 
 use crate::cell_scalar::CellScalar;
 use crate::convert::borrowed;
@@ -46,7 +48,7 @@ impl PyDataFrame {
         if let Some(cond) = borrowed::<PyDataFrame>(key)? {
             return this.assign_cell_mask(&cond, value);
         }
-        if let Some(mask) = bool_mask_key(key, || this.meta().labels().index())? {
+        if let Some(mask) = bool_mask_key(key, &mut MemoryBudget::host_default(), |_| this.meta().labels().index())? {
             if mask.len() != this.logical_range().1 {
                 return Err(crate::errors::val_err(
                     "boolean mask must match the frame height",
@@ -114,8 +116,9 @@ impl PyDataFrame {
             let out: Result<Py<PyAny>, crate::array_like::DeferredError<'_>> = (|| {
                 let pf = pf;
                 let view = pf.read()?;
-                let sel = slice_rows(&view, slice)?;
-                Ok(Py::new(py, pf.derive_rows(&view, &sel)?)?.into_any())
+                let mut budget = MemoryBudget::host_default();
+                let sel = slice_rows(&pf.meta().labels(), slice, &mut budget)?;
+                Ok(Py::new(py, pf.derive_rows_in(&view, &sel, &mut budget)?)?.into_any())
             })();
             return out.map_err(|err| err.into_pyerr(py));
         }
@@ -124,7 +127,8 @@ impl PyDataFrame {
         // windowed frame's hidden margin is never selectable (a zero-cost borrow
         // when unbounded).
         // boolean mask (Series or numpy)
-        if let Some(mask) = bool_mask_key(key, || this.meta().labels().index())? {
+        let mut budget = MemoryBudget::host_default();
+        if let Some(mask) = bool_mask_key(key, &mut budget, |scope| this.meta().labels().index_in(scope))? {
             let height = this.logical_range().1;
             if mask.len() != height
                 && (key.is_instance_of::<pyo3::types::PyList>()
@@ -142,7 +146,9 @@ impl PyDataFrame {
                 ));
             }
             let view = this.read()?;
-            let selected = this.derive_rows(&view, &RowSel::Positions(mask.positions(false)?))?;
+            let positions = mask.positions(false, &mut budget)?;
+            drop(mask);
+            let selected = this.derive_rows_in(&view, &RowSel::Positions(positions), &mut budget)?;
             return Ok(Py::new(py, selected)?.into_any());
         }
         // column name or directive — materialize + auto-refresh a stale cached
@@ -152,10 +158,9 @@ impl PyDataFrame {
             let this = &mut *this;
             let series = py.detach(|| {
                 let mut budget = MemoryBudget::host_default();
-                let cached = this.materialize_refresh(name, &mut budget)?;
-                this.present_cached(cached, &mut budget)
+                this.read_column_object_in(name, &mut budget)
             })?;
-            return Ok(Py::new(py, series)?.into_any());
+            return Ok(series.into_any());
         }
         // list of names / directives — each entry auto-refreshes exactly like the
         // single-name form, so `df[['ma:3']]` and `df['ma:3']` stay consistent.
@@ -224,21 +229,21 @@ impl PyDataFrame {
         if let Some(df) = borrowed::<PyDataFrame>(other)? {
             // A source frame is read like any bulk read: its visible rows only, and never
             // while a cached column of it is stale (its placeholders are not data).
+            let mut budget = MemoryBudget::host_default();
+            let rows = df.data_view(&mut budget)?;
             if slf.as_ptr() == other.as_ptr() {
                 // `df.append(df)` needs an owned snapshot before taking `self` mutably.
-                let rows = df.read()?.into_owned();
+                let rows = rows.into_owned();
                 drop(df);
                 let mut me = slf.try_borrow_mut()?;
                 let me_ref: &mut PyDataFrame = &mut me;
-                slf.py().detach(|| me_ref.append_rows(&rows))?;
+                slf.py().detach(|| me_ref.append_rows_in(&rows, &mut budget))?;
                 return Ok(slf);
             }
             // Normal live path: append a distinct frame without cloning it.
-            let rows = df.read()?;
-            let rows_ref: &DataFrame = &rows;
             let mut me = slf.try_borrow_mut()?;
             let me_ref: &mut PyDataFrame = &mut me;
-            slf.py().detach(|| me_ref.append_rows(rows_ref))?;
+            slf.py().detach(|| me_ref.append_rows_in(&rows, &mut budget))?;
             return Ok(slf);
         }
         if let Ok(row) = other.extract::<PyRef<PyRow>>() {
@@ -313,13 +318,13 @@ impl PyDataFrame {
     /// The one path every append form takes once its rows are built: delegates to
     /// [`LiveFrame::append_rows_with_tf`].
     pub(crate) fn append_rows(&mut self, rows: &DataFrame) -> PyResult<()> {
+        self.append_rows_in(rows, &mut MemoryBudget::host_default())
+    }
+
+    fn append_rows_in(&mut self, rows: &DataFrame, budget: &mut MemoryBudget) -> PyResult<()> {
         let mutated = self
             .inner
-            .append_rows_with_tf(
-                rows,
-                self.tf.as_deref_mut(),
-                &mut MemoryBudget::host_default(),
-            )
+            .append_rows_with_tf(rows, self.tf.as_deref_mut(), budget)
             .map_err(pyerr)?;
         if mutated {
             self.record_write();
@@ -327,27 +332,47 @@ impl PyDataFrame {
         Ok(())
     }
 
-    fn materialize_refresh(&mut self, name: &str, budget: &mut MemoryBudget) -> PyResult<CachedColumn> {
-        let (cached, mutated) = self.inner
-            .materialize_refresh(name, budget)
-            .map_err(crate::frame_bounded::format_service_error)?;
+    pub(crate) fn read_column_object_in(
+        &mut self,
+        name: &str,
+        budget: &mut MemoryBudget,
+    ) -> PyResult<Py<PySeries>> {
+        let (series, changed) = self.inner.materialize_series_with(
+            name,
+            budget,
+            || {
+                let inner = volas_core::Series::from_column(None, Column::f64(Vec::new())).map_err(pyerr)?;
+                Python::attach(|py| Py::new(py, PySeries { inner }))
+            },
+            |holder, inner| Python::attach(|py| holder.borrow_mut(py).inner = inner),
+            crate::frame_bounded::format_service_error,
+        )?;
+        if changed {
+            self.record_write();
+        }
+        Ok(series)
+    }
+
+    #[cfg(test)]
+    fn read_column_with<T>(
+        &mut self,
+        name: &str,
+        budget: &mut MemoryBudget,
+        present: impl FnOnce(PySeries) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let (result, mutated) = self.inner.materialize_refresh_with(
+            name,
+            budget,
+            |live, cached, budget| {
+                let inner = live.present_series(cached, budget).map_err(pyerr)?;
+                present(PySeries { inner })
+            },
+            crate::frame_bounded::format_service_error,
+        )?;
         if mutated {
             self.record_write();
         }
-        Ok(cached)
-    }
-
-    fn present_cached(&self, cached: CachedColumn, budget: &mut MemoryBudget) -> PyResult<PySeries> {
-        match cached {
-            CachedColumn::Frame(name) => {
-                let (start, len) = self.logical_range();
-                let projected = self.inner.project(std::slice::from_ref(&name), start, start + len, budget).map_err(pyerr)?;
-                Ok(PySeries { inner: projected.series(name).map_err(pyerr)? })
-            }
-            CachedColumn::Detached(name, col) => Ok(PySeries {
-                inner: self.inner.present_detached(name, col, budget).map_err(pyerr)?,
-            }),
-        }
+        Ok(result)
     }
 
     #[cfg(test)]
@@ -373,8 +398,8 @@ impl PyDataFrame {
     pub(crate) fn project(&mut self, list: &[String]) -> PyResult<PyDataFrame> {
         let mut budget = MemoryBudget::host_default();
         let mut next = self.copy_in(&mut budget)?;
-        let (data, _projection_credit) = next.project_staged(list, None, &mut budget)?;
-        let result = next.derive_new_series_in(data, TfDerivation::Project, &mut budget)?;
+        let (data, credit) = next.project_staged(list, None, &mut budget)?;
+        let result = next.derive_new_series_in(data, TfDerivation::Project, credit, &mut budget)?;
         if let Some(cache) = next.into_projection_cache() {
             self.install_projection_cache(cache);
         }
@@ -421,6 +446,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_series_presentation_keeps_new_and_stale_cache_entries_unpublished() {
+        use pyo3::exceptions::PyMemoryError;
+
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let base = DataFrame::new(
+                vec!["close".into()],
+                vec![Column::f64(vec![2., 4., 8., 16.])],
+                None,
+            ).unwrap();
+            let mut frame = PyDataFrame::plain(base).unwrap();
+            let mut budget = MemoryBudget::host_default();
+            let cached = "ema:2";
+            let refuse = |_| Err::<PySeries, _>(PyMemoryError::new_err("refused result"));
+            let identity = frame.inner.frame().columns()[0].storage_identity();
+
+            let error = frame.read_column_with(cached, &mut budget, refuse).err().unwrap();
+            assert!(error.is_instance_of::<PyMemoryError>(py));
+            assert_eq!(frame.revision(), 0);
+            assert!(!frame.inner.frame().has_column(cached));
+            assert_eq!(budget.committed(), 0);
+            assert_eq!(frame.inner.frame().columns()[0].storage_identity(), identity);
+
+            let series = frame.read_column_with(cached, &mut budget, Ok).unwrap();
+            let prior = series.inner.data().as_f64().unwrap()[3];
+            assert!((prior - 115.0 / 9.0).abs() < 1e-12);
+            let rows = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![32.])], None).unwrap();
+            frame.append_rows_in(&rows, &mut budget).unwrap();
+            let revision = frame.revision();
+            let used = budget.committed();
+            let retained = frame.inner.frame().allocated_bytes();
+            let before = frame.inner.frame().column(cached).unwrap().storage_identity();
+            let error = frame.read_column_with(cached, &mut budget, refuse).err().unwrap();
+            assert!(error.is_instance_of::<PyMemoryError>(py));
+            assert_eq!(frame.revision(), revision);
+            assert_eq!(frame.inner.frame().allocated_bytes(), retained);
+            assert_eq!(budget.committed(), used);
+            assert_eq!(frame.inner.frame().column(cached).unwrap().storage_identity(), before);
+            assert!(frame.require_fresh().is_err());
+            let series = frame.read_column_with(cached, &mut budget, Ok).unwrap();
+            let last = series.inner.data().as_f64().unwrap()[4];
+            assert!((last - 691.0 / 27.0).abs() < 1e-12);
+        });
+    }
+
+    #[test]
+    fn a_series_retained_when_presentation_fails_keeps_the_prepared_values() {
+        let data = DataFrame::new(
+            vec!["close".into()], vec![Column::f64(vec![2., 4., 8., 16.])], None,
+        ).unwrap();
+        let rows = DataFrame::new(
+            vec!["close".into()], vec![Column::f64(vec![32.])], None,
+        ).unwrap();
+        let mut frame = PyDataFrame::plain(data).unwrap();
+        let mut budget = MemoryBudget::host_default();
+        let name = "ma:2";
+        frame.read_column_with(name, &mut budget, Ok).unwrap();
+        frame.append_rows_in(&rows, &mut budget).unwrap();
+        let revision = frame.revision();
+        let committed = budget.committed();
+        let mut retained = None;
+        crate::entry_budget::initialize();
+        Python::attach(|_| {
+            let error = frame.read_column_with(name, &mut budget, |series| {
+                retained = Some(series);
+                Err::<(), _>(pyo3::exceptions::PyMemoryError::new_err("presentation refused"))
+            });
+            assert!(error.is_err());
+        });
+        assert_eq!(frame.revision(), revision);
+        assert_eq!(budget.committed(), committed);
+        assert!(frame.require_fresh().is_err());
+        assert_eq!(retained.as_ref().unwrap().inner.data().get_f64(4), 24.0);
+
+        let replacement = DataFrame::new(
+            vec!["close".into()], vec![Column::f64(vec![64.])], None,
+        ).unwrap();
+        frame.append_rows_in(&replacement, &mut budget).unwrap();
+        frame.refresh_computed(None).unwrap();
+        assert_eq!(frame.inner.frame().column(name).unwrap().get_f64(5), 48.0);
+        assert_eq!(retained.unwrap().inner.data().get_f64(4), 24.0);
+    }
+
+    #[test]
     fn failed_open_period_projection_does_not_publish_refreshed_columns() {
         use pyo3::types::PyList;
         use std::mem::{align_of, size_of};
@@ -460,7 +569,7 @@ mod tests {
                 .inner
                 .try_clone(&mut MemoryBudget::host_default())
                 .unwrap();
-            let before = inner.continuation().unwrap();
+            let before = inner.continuation(&mut MemoryBudget::host_default()).unwrap();
             assert_eq!(
                 before
                     .computed
@@ -474,7 +583,7 @@ mod tests {
             control.project(&names.map(str::to_owned)).unwrap();
             assert!(control
                 .inner
-                .continuation()
+                .continuation(&mut MemoryBudget::host_default())
                 .unwrap()
                 .computed
                 .iter()
@@ -530,7 +639,7 @@ mod tests {
                 let after = df.borrow();
                 assert_eq!(after.revision(), revision);
                 assert!(after.inner.frame().equals(inner.frame()));
-                assert_eq!(after.inner.continuation().unwrap(), before);
+                assert_eq!(after.inner.continuation(&mut MemoryBudget::host_default()).unwrap(), before);
                 assert!(after
                     .tf
                     .as_ref()

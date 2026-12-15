@@ -6,7 +6,7 @@ use std::ops::Range;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Reduction, Result};
 use crate::Clock;
-use volas_numeric::exact::{Csum, square_terms};
+use volas_numeric::exact::Csum;
 use volas_numeric::wide::Wide;
 
 use super::{
@@ -16,7 +16,7 @@ use super::{
 use crate::window::classify::{SampleClass as Class, classify_sample};
 use crate::raw::indicators::{BollLine, FiniteComposition, FiniteKind, MaKind, PowerSums};
 
-use crate::raw::exact_average::{DispersionMoments, Numerator};
+use crate::raw::exact_average::{DispersionMoments, Numerator, PairMoments};
 
 mod checkpoint;
 mod codec;
@@ -24,6 +24,7 @@ mod extrema;
 mod kama;
 mod projection;
 mod rolling;
+mod specification;
 mod update;
 pub(super) use rolling::Rolling;
 use checkpoint::write_payload;
@@ -79,6 +80,14 @@ pub(super) fn reduction_parameters(reduction: Reduction) -> Option<(usize, usize
         Reduction::Cov { ddof } => (10, ddof),
         _ => return None,
     })
+}
+
+pub(super) fn reduction_from_parameters(operation: usize, parameter: usize) -> Option<Reduction> {
+    use Reduction::*;
+    // The same table establishes the operation tags used by the checkpoint binding.
+    [Sum, Mean, Min, Max, Var { ddof: parameter }, Std { ddof: parameter },
+        Sem { ddof: parameter }, Skew, Kurt, Corr, Cov { ddof: parameter }]
+        .into_iter().find(|&reduction| reduction_parameters(reduction) == Some((operation, parameter)))
 }
 
 #[derive(Clone, Copy)]
@@ -137,6 +146,17 @@ impl Sample {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+#[expect(clippy::large_enum_variant, reason = "each reversible summary is fixed-width and must avoid heap spills")]
+enum ExactMath {
+    #[default]
+    None,
+    Numerators([Numerator; 4]),
+    Kama(Kama),
+    Dispersion(DispersionMoments),
+    Pair(PairMoments),
+}
+
 #[derive(Clone, Copy)]
 struct Math {
     len: usize,
@@ -147,88 +167,42 @@ struct Math {
     negative: usize,
     flat: usize,
     sums: [Csum; SUMS],
-    exact: [Numerator; 4],
-    kama: Kama,
-    dispersion: DispersionMoments,
+    exact: ExactMath,
 }
 
 impl Default for Math {
     fn default() -> Self {
-        Self { len: 0, seen: 0, gaps: 0, nans: 0, positive: 0, negative: 0, flat: 0, sums: [Csum::default(); SUMS], exact: [Numerator::default(); 4], kama: Kama::default(), dispersion: DispersionMoments::default() }
+        Self { len: 0, seen: 0, gaps: 0, nans: 0, positive: 0, negative: 0, flat: 0, sums: [Csum::default(); SUMS], exact: ExactMath::None }
     }
 }
 
 impl Math {
-    fn account(&mut self, sample: Sample, spec: WindowSpec, entering: bool) {
-        volas_numeric::fma_dispatch! {
-        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
-        fn account(this: &mut Math, sample: Sample, spec: WindowSpec, entering: bool) {
-            let update = |count: &mut usize| {
-                if entering { *count += 1; } else { *count -= 1; }
-            };
-            match sample.class(spec.slots) {
-                Class::Gap => update(&mut this.gaps),
-                Class::Nan => update(&mut this.nans),
-                Class::Positive => update(&mut this.positive),
-                Class::Negative => update(&mut this.negative),
-                Class::Mixed => { update(&mut this.positive); update(&mut this.negative); }
-                Class::Finite if spec.kind.has_extrema_queue() || spec.kind.bar_window()
-                    || matches!(spec.kind, WindowKind::LaggedPair | WindowKind::Rolling(_) | WindowKind::LinearRegression(_)) => {}
-                Class::Finite if matches!(spec.kind, WindowKind::VolumeWeightedAverage) => {
-                    let price = sample.values[0].expect("finite price");
-                    let volume = sample.values[1].expect("finite volume");
-                    let sign = if entering { 1.0 } else { -1.0 };
-                    this.sums[2].add(sign * volume);
-                    let product = volas_numeric::algebra::checked_product(price, volume);
-                    if product.is_finite() {
-                        this.sums[4].add(sign * product);
-                    } else {
-                        this.sums[6].add(sign);
-                    }
-                }
-                Class::Finite if spec.signal_terms() && spec.exact_width != 0 => {
-                    let sign = if entering { 1.0 } else { -1.0 };
-                    spec.add_exact(&mut this.exact[0], sample, sign, 1);
-                }
-                Class::Finite => {
-                    let sign = if entering { 1.0 } else { -1.0 };
-                    let x = sample.values[0].expect("finite input");
-                    if spec.kind.has_dispersion_moments() {
-                        this.dispersion.update(x, entering);
-                    }
-                    this.sums[0].add(sign * x);
-                    if spec.exact_width != 0 { this.exact[0].add_product(sign * x, 1); }
-                    if !matches!(spec.kind, WindowKind::Average(_) | WindowKind::Extrema | WindowKind::ScalarExtrema | WindowKind::PartialExtrema | WindowKind::ConnorsRank | WindowKind::ExtremeIndex(_) | WindowKind::CenterOfGravity | WindowKind::LinearRegression(_) | WindowKind::Kama | WindowKind::Reduction(Reduction::Sum | Reduction::Mean | Reduction::Min | Reduction::Max | Reduction::Skew | Reduction::Kurt) | WindowKind::Composition) {
-                        let [_, square, residual] = square_terms(x);
-                        this.sums[1].add(sign * square);
-                        this.sums[5].add(sign * residual);
-                    }
-                    if spec.slots == 2 {
-                        let y = sample.values[1].expect("finite pair");
-                        this.sums[2].add(sign * y);
-                        if matches!(
-                            spec.kind,
-                            WindowKind::Correlation
-                                | WindowKind::Reduction(Reduction::Corr | Reduction::Cov { .. })
-                        ) {
-                            let [_, square, residual] = square_terms(y);
-                            let product = x * y;
-                            this.sums[3].add(sign * square);
-                            this.sums[6].add(sign * residual);
-                            this.sums[4].add(sign * product);
-                            this.sums[7].add(sign * x.mul_add(y, -product));
-                        } else {
-                            this.sums[3].add_prod(sign * y, y);
-                            this.sums[4].add_prod(sign * x, y);
-                        }
-                    }
-
-                }
-            }
-        }
-        }
-        account(self, sample, spec, entering)
+    fn numerators(&self) -> &[Numerator; 4] {
+        let ExactMath::Numerators(words) = &self.exact else { unreachable!("window numerators") };
+        words
     }
+
+    fn numerators_mut(&mut self) -> &mut [Numerator; 4] {
+        let ExactMath::Numerators(words) = &mut self.exact else { unreachable!("window numerators") };
+        words
+    }
+
+    fn kama(&self) -> &Kama {
+        let ExactMath::Kama(kama) = &self.exact else { unreachable!("KAMA window") };
+        kama
+    }
+
+    fn kama_mut(&mut self) -> &mut Kama {
+        let ExactMath::Kama(kama) = &mut self.exact else { unreachable!("KAMA window") };
+        kama
+    }
+
+    fn dispersion(&self) -> &DispersionMoments {
+        let ExactMath::Dispersion(moments) = &self.exact else { unreachable!("dispersion window") };
+        moments
+    }
+
+
 }
 
 #[derive(Clone, Copy)]
@@ -349,192 +323,6 @@ pub(super) struct Window {
     prior_close: [f64; Rolling::CLOSE_WORDS],
 }
 
-impl WindowSpec {
-    pub(super) fn new(period: usize, slots: usize, kind: WindowKind) -> Self {
-        let exact_width = if matches!(kind, WindowKind::LinearRegression(_)) { 2 * Numerator::WORDS } else { 0 };
-        Self { period, slots, kind, exact_width, extent: period }
-    }
-
-    pub(super) fn for_prefix(self, rows: usize) -> Self {
-        Self { extent: self.period.min(rows), ..self }
-    }
-
-    pub(super) fn bank_average(mut self) -> Self {
-        if let WindowKind::Average(kind) = self.kind {
-            if self.period > 1 { self.exact_width = kind.numerators() * Numerator::WORDS; }
-        }
-        self
-    }
-
-    fn signal_terms(self) -> bool {
-        self.slots == 6 && matches!(self.kind, WindowKind::Average(_) | WindowKind::Kama)
-    }
-
-    fn add_exact(self, sum: &mut Numerator, sample: Sample, sign: f64, weight: usize) {
-        if let Some(value) = sample.values[0].filter(|value| value.is_finite()) {
-            if self.signal_terms() {
-                for term in Self::signal(sample).expect("admitted signal") {
-                    sum.add_wide_product(term * sign, weight);
-                }
-            } else {
-                sum.add_product(sign * value, weight);
-            }
-        }
-    }
-
-    fn signal(sample: Sample) -> Option<[Wide; 2]> {
-        let [Some(head), Some(head_lo), Some(head_hi), Some(tail), Some(tail_lo), Some(tail_hi), ..] = sample.values else { return None; };
-        let head = Wide::from_state_words([head, head_lo, head_hi])?;
-        let tail = Wide::from_state_words([tail, tail_lo, tail_hi])?;
-        let bounded = |term: Wide| term.exponent().is_none_or(|power| power <= 1040);
-        (tail.is_finite() && (head.is_finite() || tail.is_zero()) && bounded(head) && bounded(tail)).then_some([head, tail])
-    }
-
-    pub(super) fn clock(self, clock: Clock) -> Clock {
-        if matches!(self.kind, WindowKind::Kama) { Clock::Observations } else { clock }
-    }
-
-    fn summary_words(self) -> usize {
-        COUNTS + 3 * self.sum_indices().len()
-    }
-
-    fn auxiliary_offset(self) -> usize {
-        let extra = match self.kind {
-            WindowKind::Kama => Kama::WORDS,
-            kind if kind.has_dispersion_moments() => DispersionMoments::WORDS,
-            _ => self.exact_width,
-        };
-        self.summary_words() + extra
-    }
-
-    fn auxiliary_width(self) -> usize {
-        match self.kind {
-            kind if kind.has_extrema_pair() => self.queue_words().saturating_mul(2),
-            kind if kind.extreme_minimum().is_some() => self.queue_words(),
-            WindowKind::Reduction(Reduction::Skew) => PowerSums::word_len(false),
-            WindowKind::Reduction(Reduction::Kurt) => PowerSums::word_len(true),
-            WindowKind::Rolling(rolling) => rolling.words(),
-            _ => 0,
-        }
-    }
-
-    fn queue_words(self) -> usize { extrema::words(self.extent, self.kind.indexed_extrema()) }
-
-    pub(super) fn finish_scalar(
-        self, cursor: IndicatorCursor, absolute: usize, value: Option<f64>,
-        clock: Clock, (current, next): (Words<'_>, &mut [f64]), workspace: &AdmittedWorkspace,
-    ) -> Result<Option<super::pipeline::Projection>> {
-        let prior = self.for_prefix(cursor.range().len());
-        let spec = self.for_prefix(absolute + 1 - cursor.history_start);
-        let old = Math::read(prior, current).expect("owned scalar checkpoint");
-        let get = |i| prior.read_sample(current, SUMMARY, i);
-        let newest = Sample::new(absolute, &[value]);
-        let push = clock == Clock::Positions || value.is_some();
-        let spill = crate::admission::admit_wide_spill(1, workspace, 0)?;
-        let (math, expired) = spec.advance(old, cursor, newest, clock, clock, get, push, &spill)
-            .map_err(|_| crate::admission::spill_error(workspace, "window recovery"))?;
-        let retained = |i| if push && i + 1 == math.len { newest } else { get(expired + i) };
-        math.write(spec, next);
-        write_payload(spec, retained, math.len, &mut next[SUMMARY..]);
-        if !push { return Ok(None); }
-        Ok(spec.project_scalar_tail(math, newest, clock, cursor.history_start, retained))
-    }
-
-    fn math_width(self, composition: Option<&FiniteComposition>) -> usize {
-        let stored = if self.kind.indexed_extrema() { 0 } else { self.auxiliary_width() };
-        self.auxiliary_offset().saturating_add(stored)
-            .saturating_add(composition.map_or(0, FiniteComposition::state_words))
-    }
-
-    fn advance_auxiliary(
-        self, auxiliary: &mut [f64], old: Math, expired: usize, newest: Sample,
-        get: impl Fn(usize) -> Sample,
-    ) -> Result<()> {
-        if self.kind.has_extrema_queue() {
-            let first = if old.len == expired { newest.row } else { get(expired).row };
-            if let Some(minimum) = self.kind.extreme_minimum() {
-                return extrema::QueueWords::Slice(auxiliary)
-                    .advance(self.extent, minimum, first, newest.row, newest.values[0]);
-            }
-            let (high, low) = auxiliary.split_at_mut(self.queue_words());
-            if self.kind.indexed_extrema() {
-                return self.advance_scalar_queues(
-                    [extrema::QueueWords::Slice(high), extrema::QueueWords::Slice(low)],
-                    old, expired, newest, get,
-                );
-            }
-            extrema::QueueWords::Slice(high)
-                .advance(self.extent, false, first, newest.row, newest.values[0])?;
-            return extrema::QueueWords::Slice(low)
-                .advance(self.extent, true, first, newest.row, newest.values[1]);
-        }
-        if let WindowKind::Reduction(reduction @ (Reduction::Skew | Reduction::Kurt)) = self.kind {
-            let kurtosis = reduction == Reduction::Kurt;
-            let mut powers = if expired == old.len { PowerSums::default() } else {
-                let at = |i| auxiliary[i];
-                PowerSums::read(Words { at: &at, start: 0, len: auxiliary.len() }, kurtosis)
-                    .expect("validated running powers")
-            };
-            if expired != old.len {
-                for i in 0..expired {
-                    if let Some(value) = get(i).values[0].filter(|x| x.is_finite()) {
-                        powers.update(value, false, kurtosis);
-                    }
-                }
-            }
-            if let Some(value) = newest.values[0].filter(|x| x.is_finite()) {
-                powers.update(value, true, kurtosis);
-            }
-            powers.write(auxiliary, kurtosis);
-        }
-        Ok(())
-    }
-
-    fn advance_scalar_queues(
-        self, [mut high, mut low]: [extrema::QueueWords<'_, '_>; 2],
-        old: Math, expired: usize, newest: Sample, get: impl Fn(usize) -> Sample,
-    ) -> Result<()> {
-        // IDs count all pushed slots, including gaps. The monotone queues
-        // reference the single retained scalar track.
-        let oldest = old.seen - old.len + 1;
-        let first = oldest + expired;
-        let row = old.seen + 1;
-        let read = |_: &extrema::QueueWords<'_, '_>, id| {
-            get(id - oldest).values[0].expect("retained scalar")
-        };
-        high.advance_indexed(self.extent, false, first, row, newest.values[0], read)?;
-        low.advance_indexed(self.extent, true, first, row, newest.values[0], read)
-    }
-
-    pub(super) fn word_len(self, composition: Option<&FiniteComposition>) -> Result<usize> {
-        self.extent.checked_add(self.extent.div_ceil(32))
-            .and_then(|span| span.checked_mul(self.slots))
-            .and_then(|tails| tails.checked_add(self.extent))
-            .and_then(|tails| tails.checked_add(self.math_width(composition)))
-            .and_then(|width| width.checked_add(self.close_words()))
-            .ok_or_else(capacity_error)
-    }
-
-    fn close_words(self) -> usize {
-        if matches!(self.kind, WindowKind::Rolling(Rolling::UltimateOscillator(_))) {
-            Rolling::CLOSE_WORDS
-        } else {
-            0
-        }
-    }
-
-    pub(super) fn live_bytes(self, composition: Option<&FiniteComposition>) -> u128 {
-        self.extent as u128 * row_bytes(self.slots)
-            + self.auxiliary_width() as u128 * size_of::<f64>() as u128
-            + composition.map_or(0, |kernel| kernel.state_words() as u128 * size_of::<f64>() as u128)
-    }
-
-    fn payload(self, math_width: usize, slot: usize) -> usize {
-        math_width + self.extent + slot * (self.extent + self.extent.div_ceil(32))
-    }
-
-}
-
 fn previous_position(math: Math, get: impl Fn(usize) -> Sample) -> Option<usize> {
     math.len.checked_sub(1).map(|i| get(i).row)
 }
@@ -632,7 +420,7 @@ impl Window {
         let mut composition = workspace.alloc_vec(width, resident)?;
         composition.resize(width, 0.0);
         let rows = Rows { positions, values, slots: spec.slots };
-        Ok(Self { rows, math: Math::default(), auxiliary, composition, width, extent: spec.extent,
+        Ok(Self { rows, math: Math { exact: ExactMath::for_window(spec, true), ..Math::default() }, auxiliary, composition, width, extent: spec.extent,
             prior_close: [0.0; Rolling::CLOSE_WORDS] })
     }
 
@@ -886,5 +674,25 @@ impl Window {
         self.install_extent(growth);
         self.commit(update);
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod candidate_storage_tests {
+    use super::*;
+
+    #[test]
+    fn window_update_uses_space_for_only_one_exact_payload() {
+        let largest = [
+            size_of::<[Numerator; 4]>(),
+            size_of::<Kama>(),
+            size_of::<DispersionMoments>(),
+            size_of::<PairMoments>(),
+        ].into_iter().max().unwrap();
+        let payload = size_of::<ExactMath>();
+        assert!(payload >= largest);
+        assert!(payload - largest <= align_of::<ExactMath>());
+        let old_payload = size_of::<[Numerator; 4]>() + size_of::<Kama>() + size_of::<DispersionMoments>();
+        assert!(payload < old_payload);
     }
 }

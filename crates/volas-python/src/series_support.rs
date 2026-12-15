@@ -11,7 +11,7 @@ use pyo3::types::{PyInt, PySlice, PyString};
 use volas_core::{ArithOp, BinOp, BoolOp, CmpOp, Column, DType, Index, Operand, Series};
 
 use crate::cell_scalar::CellScalar;
-use crate::coerce::{applies, pyany_to_column};
+use crate::coerce::pyany_to_column;
 use crate::convert::{borrowed, index_integer, slice_indices};
 use crate::errors::pyerr;
 use crate::series::PySeries;
@@ -244,22 +244,22 @@ pub(crate) fn compare_datetime_text(col: &Column, text: &str, op: CmpOp) -> PyRe
 /// A one-dimensional boolean selector with its source validity intact.
 pub(crate) enum BoolMask {
     Plain(Vec<bool>),
-    Column(Column),
+    Column { data: Column, scratch: u128 },
 }
 
 impl BoolMask {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Plain(bits) => bits.len(),
-            Self::Column(col) => col.len(),
+            Self::Column { data, .. } => data.len(),
         }
     }
 
     pub(crate) fn write_values(&self) -> PyResult<&[bool]> {
         match self {
             Self::Plain(bits) => Ok(bits),
-            Self::Column(col) => {
-                let ColumnView::Bool(bits, validity) = col.view() else {
+            Self::Column { data, .. } => {
+                let ColumnView::Bool(bits, validity) = data.view() else {
                     return Err(pyerr(volas_core::VolasError::DType(
                         "boolean mask must be a boolean column".into(),
                     )));
@@ -274,18 +274,25 @@ impl BoolMask {
         }
     }
 
-    pub(crate) fn positions(&self, writing: bool) -> PyResult<Vec<usize>> {
+    pub(crate) fn positions(&self, writing: bool, budget: &mut MemoryBudget) -> PyResult<Vec<usize>> {
+        const ROLE: &str = "boolean selection";
         if !writing {
-            if let Self::Column(col) = self {
-                return col
-                    .true_positions(&mut MemoryBudget::host_default())
-                    .map_err(pyerr);
+            if let Self::Column { data, scratch } = self {
+                return budget.transient(|scope| {
+                    scope.charge_persistent(data.len(), *scratch, ROLE)?;
+                    data.true_positions(scope)
+                }).map_err(pyerr);
             }
         }
         let bits = self.write_values()?;
-        let mut positions =
-            volas_core::reserve_rows(bits.iter().filter(|&&bit| bit).count(), "boolean selection")
-                .map_err(pyerr)?;
+        let scratch = match self {
+            Self::Plain(bits) => bits.capacity() as u128,
+            Self::Column { scratch, .. } => *scratch,
+        };
+        let hits = bits.iter().filter(|&&bit| bit).count();
+        budget.check_transient(hits, hits as u128 * size_of::<usize>() as u128 + scratch, ROLE)
+            .map_err(pyerr)?;
+        let mut positions = volas_core::reserve_rows(hits, ROLE).map_err(pyerr)?;
         positions.extend(
             bits.iter()
                 .enumerate()
@@ -300,7 +307,8 @@ impl BoolMask {
 /// selector. Other unrecognized keys fall through to label / position / column handling.
 pub(crate) fn bool_mask_key<'a>(
     key: &Bound<'_, PyAny>,
-    labels: impl FnOnce() -> PyResult<std::borrow::Cow<'a, Index>>,
+    budget: &mut MemoryBudget,
+    labels: impl FnOnce(&mut MemoryBudget) -> PyResult<std::borrow::Cow<'a, Index>>,
 ) -> PyResult<Option<BoolMask>> {
     if key.is_instance_of::<PyString>() || key.is_instance_of::<PySlice>() {
         return Ok(None);
@@ -316,20 +324,29 @@ pub(crate) fn bool_mask_key<'a>(
     if let Some(s) = borrowed::<PySeries>(key)? {
         return Ok(match s.inner.data().view() {
             ColumnView::Bool(..) => {
-                require_aligned(labels()?.as_ref(), s.inner.index())?;
-                Some(BoolMask::Column(s.inner.data().clone()))
+                require_aligned(labels(budget)?.as_ref(), s.inner.index())?;
+                Some(BoolMask::Column { data: s.inner.data().clone(), scratch: 0 })
             }
             _ => None,
         });
     }
     if key.cast::<numpy::PyArray1<bool>>().is_ok() {
         // Resolve a MaskedArray before reading raw ndarray values.
-        if let Some(col) = crate::coerce::masked_array_column(key)? {
-            return Ok(Some(BoolMask::Column(col)));
+        if let Some(col) = crate::coerce::masked_array_column(key, budget)? {
+            return Ok(Some(BoolMask::Column { scratch: col.allocated_bytes(), data: col }));
         }
+        use numpy::PyUntypedArrayMethods;
+        let len = key.cast::<numpy::PyArray1<bool>>()?.len();
+        budget.check_transient(len, len as u128 * size_of::<bool>() as u128, "NumPy values")
+            .map_err(pyerr)?;
         return Ok(crate::numpy_input::numpy_bools(key)?.map(BoolMask::Plain));
     }
-    match applies(crate::sequence::sequence_items::<bool>(key, "mask values"))? {
+    let values = crate::sequence::probe(crate::sequence::sequence_with_in(
+        key, "mask values", budget, |item| {
+            Ok(std::ops::ControlFlow::Continue(Some(item.extract::<bool>()?)))
+        },
+    ))?.flatten();
+    match values {
         Some(m) if !m.is_empty() => Ok(Some(BoolMask::Plain(m))),
         _ => Ok(None),
     }

@@ -573,7 +573,7 @@ fn window_stat_interior_slice_continues_after_append() {
     )
     .unwrap();
     let mut parent = LiveFrame::new(df).unwrap();
-    parent.materialize_refresh("dev:5", &mut budget).unwrap();
+    parent.materialize_refresh_with("dev:5", &mut budget, |_, cached, _| Ok(cached), |error| error).unwrap();
     for (s, e) in [(17, 41), (1152, 1157)] {
         let mut mid = parent.slice_rows(s, e, &mut budget).unwrap();
         let next = DataFrame::new(
@@ -673,7 +673,7 @@ fn cached_replay_frame() -> (LiveFrame, volas_directive::types::Ast) {
 fn declined_replay_publication_returns_memory_error_and_leaves_frame_unchanged() {
     const NAME: &str = "ema:3";
     let (mut live, node) = cached_replay_frame();
-    let before = live.continuation().unwrap();
+    let before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let values = live.frame().column(NAME).unwrap().clone();
     let mut budget = MemoryBudget::with_cap(Some(0));
     let error = live
@@ -681,7 +681,7 @@ fn declined_replay_publication_returns_memory_error_and_leaves_frame_unchanged()
         .unwrap_err();
     assert!(matches!(error, VolasError::Memory(_)), "got {error:?}");
     assert_eq!(budget.committed(), 0);
-    assert_eq!(live.continuation().unwrap(), before);
+    assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
     assert_eq!(*live.frame().column(NAME).unwrap(), values);
     assert!(live.has_computed_pending(NAME, 1));
     assert!(!live.has_computed_pending(NAME, 4));
@@ -699,7 +699,7 @@ fn declined_replay_cannot_publish_anchors_from_its_lead() {
         DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0; 608])], None).unwrap(),
     )
     .unwrap();
-    let source_history = source.continuation().unwrap().source_history;
+    let source_history = source.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
     let binding_key = volas_directive::exec::checkpoint_key(&node, |name| {
         source.frame().column(name).ok().map(Column::dtype)
     })
@@ -738,14 +738,14 @@ fn declined_replay_cannot_publish_anchors_from_its_lead() {
         .unwrap()
         .with_continuation(continuation, bind, |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    let before = live.continuation().unwrap();
+    let before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut budget = MemoryBudget::with_cap(Some(0));
     let error = live
         .replay_cached(NAME, &node, (0, 8, 0), Some(603), &mut budget)
         .unwrap_err();
     assert!(matches!(error, VolasError::Memory(_)), "got {error:?}");
     assert!(error.to_string().contains("checkpoint replay publication"));
-    assert_eq!(live.continuation().unwrap(), before);
+    assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
     assert!(live.computed_anchors_ref(NAME).unwrap().nearest(599).is_none());
     assert!(!live.has_computed_pending(NAME, 603));
     assert_eq!(live.frame().column(NAME).unwrap().as_f64().unwrap(), &[-10.0; 8]);

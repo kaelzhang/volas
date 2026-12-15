@@ -41,7 +41,7 @@ pub(super) fn finish_sum(
     min_periods: usize,
     start_i: usize,
     out: &mut Vec<f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<(), SpillExhausted> {
     let n = data.len();
     let row = |j: usize| data[j];
@@ -62,7 +62,7 @@ pub(super) fn finish_mean(
     min_periods: usize,
     start_i: usize,
     out: &mut Vec<f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<(), SpillExhausted> {
     let n = data.len();
     let row = |j: usize| data[j];
@@ -94,7 +94,7 @@ pub(super) fn finish_var(
     start_i: usize,
     read: &impl Fn(f64, usize) -> f64,
     out: &mut Vec<f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<(), SpillExhausted> {
     let mut run = volas_numeric::window::FlatRun::default();
     let mut amort = UnanchoredVariance::with_budget(budget);
@@ -108,7 +108,7 @@ pub(super) fn finish_var(
         }
         amort.try_advance(i, window, n, at)?;
         let count = amort.count();
-        if count < min_periods || count <= ddof {
+        if count < min_periods {
             out.push(f64::NAN);
             continue;
         }
@@ -133,16 +133,16 @@ pub(super) fn finish_var(
 /// Recover the exact center and its deviations from the original values.
 #[cold]
 #[inline(never)]
-pub(super) fn abs_dev_of(rows: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+pub(super) fn abs_dev_of(rows: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     if super::is_constant(rows) {
         return Ok(0.0);
     }
-    let mut total = WideExpansion::with_budget(budget);
+    let mut total = WideExpansion::with_budget(Some(budget));
     for &value in rows {
         total.try_add(Wide::of(value))?;
     }
     let floor = total.try_mean_floor(rows.len())?;
-    let mut prefix = WideExpansion::with_budget(budget);
+    let mut prefix = WideExpansion::with_budget(Some(budget));
     let mut below = 0;
     for &value in rows {
         if value <= floor {

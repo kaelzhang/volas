@@ -64,19 +64,19 @@ fn quotient_sum_divided_by_accounts_for_term_storage() {
     }
 
     let measure = SpillBudget::new(u128::MAX);
-    let expected = sum.clone().divided_by(Wide::of(-3.0), &measure).unwrap();
+    let expected = sum.divided_by(Wide::of(-3.0), &measure).unwrap();
     assert_eq!(expected, -528.0 / 3.0);
     let peak = measure.peak_bytes();
     assert!(peak > 0);
     assert_eq!(measure.live_bytes(), 0);
 
     let short = SpillBudget::new(peak - 1);
-    assert_eq!(sum.clone().divided_by(Wide::of(-3.0), &short), Err(SpillExhausted));
+    assert_eq!(sum.divided_by(Wide::of(-3.0), &short), Err(SpillExhausted));
     assert_eq!(short.live_bytes(), 0);
 
     // Zero divisor exercises try_exact_sign under the same term_storage hold.
     let tiny = SpillBudget::new(1);
-    assert_eq!(sum.clone().divided_by(Wide::of(0.0), &tiny), Err(SpillExhausted));
+    assert_eq!(sum.divided_by(Wide::of(0.0), &tiny), Err(SpillExhausted));
     assert_eq!(tiny.live_bytes(), 0);
 
     let exact_fit = SpillBudget::new(peak);
@@ -90,7 +90,7 @@ fn window_variance_single_window_respects_spill_budget() {
     let wide_rows: Vec<f64> = (0..18).map(|i| 2.0_f64.powi(-500 + i * 55)).collect();
     let read = |rows: &[f64], budget: &SpillBudget, ddof| -> Result<(f64, f64), SpillExhausted> {
         let n = rows.len();
-        let mut state = UnanchoredVariance::with_budget(Some(budget));
+        let mut state = UnanchoredVariance::with_budget(budget);
         state.try_advance(n - 1, n, n, &|i| rows[i])?;
         let (mean, moment) = state.try_mean_and_moment()?;
         let stat = if ddof == 0 {
@@ -142,7 +142,7 @@ fn window_variance_single_window_respects_spill_budget() {
     let narrow_rows = [1.0, 2.0, 4.0, 8.0];
     let narrow_budget = SpillBudget::new(1024);
     assert_eq!(read(&narrow_rows, &narrow_budget, 0).unwrap(), (3.75, 7.1875));
-    let mut narrow = UnanchoredVariance::with_budget(Some(&narrow_budget));
+    let mut narrow = UnanchoredVariance::with_budget(&narrow_budget);
     narrow.try_advance(3, 4, 4, &|i| narrow_rows[i]).unwrap();
     assert_eq!(narrow.try_population_std_wide().unwrap().value(), 7.1875_f64.sqrt());
     assert_eq!(narrow_budget.live_bytes(), 0);
@@ -337,11 +337,11 @@ fn sliding_wma_linear_and_beta_respect_spill_budget() {
     let tight = SpillBudget::new(0);
     let extreme = [2.0_f64.powi(600), 2.0_f64.powi(-600), 2.0_f64.powi(600)];
 
-    let mut wma = SlidingWmaState::with_budget(Some(&tight));
+    let mut wma = SlidingWmaState::with_budget(&tight);
     assert_eq!(wma.try_step(2, 3, &extreme), Err(SpillExhausted));
     assert_eq!(tight.live_bytes(), 0);
 
-    let mut lin = SlidingLinearState::with_budget(Some(&tight));
+    let mut lin = SlidingLinearState::with_budget(&tight);
     assert_eq!(lin.try_step(2, 3, &extreme), Err(SpillExhausted));
     assert_eq!(tight.live_bytes(), 0);
 
@@ -361,7 +361,7 @@ fn unanchored_variance_and_isa_fma_work_cross_platform() {
     let scale = 2.0_f64.powi(600);
     let data = [scale, 2.0 * scale, 3.0 * scale];
     let budget = SpillBudget::new(u128::MAX);
-    let mut var = UnanchoredVariance::with_budget(Some(&budget));
+    let mut var = UnanchoredVariance::with_budget(&budget);
     var.try_advance(2, 3, data.len(), &|i| data[i]).unwrap();
     let (mean, moment) = var.try_mean_and_moment().unwrap();
     assert_eq!(mean.value(), 2.0 * scale);
@@ -375,22 +375,22 @@ fn variance_correlation_shifted_sums_and_peaks_respect_spill_budget() {
     let ample = SpillBudget::new(u128::MAX);
     let wide_rows: Vec<f64> = (0..24).map(|i| 2.0_f64.powi(-900 + i * 70)).collect();
 
-    let mut var_tight = UnanchoredVariance::with_budget(Some(&tight));
+    let mut var_tight = UnanchoredVariance::with_budget(&tight);
     assert_eq!(var_tight.try_advance(23, 24, 24, &|i| wide_rows[i]), Err(SpillExhausted));
     assert_eq!(tight.live_bytes(), 0);
 
-    let mut var_ample = UnanchoredVariance::with_budget(Some(&ample));
+    let mut var_ample = UnanchoredVariance::with_budget(&ample);
     var_ample.try_advance(23, 24, 24, &|i| wide_rows[i]).unwrap();
     assert!(ample.live_bytes() > 0);
     assert!(var_ample.try_population_std_wide().unwrap().value().is_finite());
     drop(var_ample);
     assert_eq!(ample.live_bytes(), 0);
 
-    let mut correl_tight = SlidingPairState::with_budget(Some(&tight));
+    let mut correl_tight = SlidingPairState::with_budget(&tight);
     assert_eq!(wide_rows.iter().try_for_each(|&x| correl_tight.try_update((x, x), true, true)), Err(SpillExhausted));
     assert_eq!(tight.live_bytes(), 0);
 
-    let mut correl_ample = SlidingPairState::with_budget(Some(&ample));
+    let mut correl_ample = SlidingPairState::with_budget(&ample);
     for &x in &wide_rows {
         correl_ample.try_update((x, x), true, true).unwrap();
     }
@@ -401,14 +401,14 @@ fn variance_correlation_shifted_sums_and_peaks_respect_spill_budget() {
     assert_eq!(ample.live_bytes(), 0);
 
     // 3. SlidingShiftedSums
-    let mut shifted_tight = SlidingShiftedSums::<1>::with_budget(Some(&tight));
+    let mut shifted_tight = SlidingShiftedSums::<1>::with_budget(&tight);
     assert_eq!(
         shifted_tight.try_step(true, true, 0..=23, None, None, |i| Some([wide_rows[i]])),
         Err(SpillExhausted)
     );
     assert_eq!(tight.live_bytes(), 0);
 
-    let mut shifted_ample = SlidingShiftedSums::<1>::with_budget(Some(&ample));
+    let mut shifted_ample = SlidingShiftedSums::<1>::with_budget(&ample);
     let sums = shifted_ample
         .try_step(true, true, 0..=23, None, None, |i| Some([wide_rows[i]]))
         .unwrap();
@@ -418,14 +418,112 @@ fn variance_correlation_shifted_sums_and_peaks_respect_spill_budget() {
     assert_eq!(ample.live_bytes(), 0);
 
     // 4. PeakWindow
-    let mut peak_tight = PeakWindow::with_budget(Some(&tight));
+    let mut peak_tight = PeakWindow::with_budget(&tight);
     assert_eq!(peak_tight.try_rebuild(0, 7, |i| i as f64), Err(SpillExhausted));
     assert_eq!(tight.live_bytes(), 0);
 
-    let mut peak_ample = PeakWindow::with_budget(Some(&ample));
+    let mut peak_ample = PeakWindow::with_budget(&ample);
     peak_ample.try_rebuild(0, 7, |i| i as f64).unwrap();
     assert_eq!(peak_ample.peak(), 7.0);
     assert!(ample.live_bytes() > 0);
     drop(peak_ample);
     assert_eq!(ample.live_bytes(), 0);
+}
+
+
+#[test]
+fn quotient_terms_charge_both_live_owners_until_release() {
+    // The first term's allocation is one tagged record with its widest inline variant.
+    let bytes = size_of::<(Wide, Wide, Wide, u64)>() as u128;
+    let ledger = SpillBudget::new(bytes);
+    let mut first = QuotientSum::default();
+    let mut second = QuotientSum::default();
+    first.try_add_wide_in(Wide::of(1.0), &ledger).unwrap();
+    assert_eq!(ledger.live_bytes(), bytes);
+    assert_eq!(second.try_add_wide_in(Wide::of(2.0), &ledger), Err(SpillExhausted));
+    assert_eq!(ledger.live_bytes(), bytes);
+    let read = SpillBudget::new(1 << 20);
+    assert_eq!(first.try_total_in(&read).unwrap(), 1.0);
+    assert_eq!(ledger.live_bytes(), 0);
+    second.try_add_wide_in(Wide::of(2.0), &ledger).unwrap();
+    assert_eq!(ledger.live_bytes(), bytes);
+    assert_eq!(second.try_total_in(&read).unwrap(), 2.0);
+    assert_eq!(ledger.live_bytes(), 0);
+}
+
+#[test]
+fn covariance_rejects_insufficient_degrees_before_centering() {
+    use volas_numeric::window::{PairStatistic, SlidingPairState};
+    let budget = SpillBudget::new(0);
+    let mut pairs = SlidingPairState::with_budget(&budget);
+    pairs.try_update((1.0, 2.0), true, false).unwrap();
+    assert_eq!(pairs.try_read(PairStatistic::Covariance(0)).unwrap(), 0.0);
+    for ddof in [1, 2, usize::MAX] {
+        assert!(pairs.try_read(PairStatistic::Covariance(ddof)).unwrap().is_nan());
+    }
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn paired_updates_refund_the_entire_failed_candidate() {
+    use volas_numeric::window::{PairStatistic, SlidingPairState};
+    for (x_spills_first, cap) in [(true, 0), (false, 0), (true, 2 * 16 * size_of::<Wide>() as u128)] {
+        let budget = SpillBudget::new(cap);
+        let mut pairs = SlidingPairState::with_budget(&budget);
+        let values = |i| {
+            let value = 2.0_f64.powi(-1000 + 120 * i);
+            if x_spills_first && cap == 0 { (value, 0.0) }
+            else if !x_spills_first { (1.0, value) }
+            else { (value, value) }
+        };
+        for i in 0..16 {
+            pairs.try_update(values(i), true, false).unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(pairs.try_update(values(16), true, false), Err(SpillExhausted));
+            assert_eq!(pairs.count(), 16);
+            assert_eq!(budget.live_bytes(), 0);
+        }
+        if cap == 0 {
+            // One side is constant on both fixtures, so the cross-moment is zero.
+            budget.set_limit(1 << 20).unwrap();
+            assert_eq!(pairs.try_read(PairStatistic::Covariance(1)).unwrap().to_bits(), 0);
+            pairs.try_update(values(16), true, false).unwrap();
+            assert_eq!(pairs.count(), 17);
+            assert_eq!(pairs.try_read(PairStatistic::Covariance(1)).unwrap().to_bits(), 0);
+        }
+    }
+}
+
+#[test]
+fn copied_quotient_expansions_share_storage_credit_and_refund_failed_copies() {
+    let ledger = SpillBudget::new(1 << 20);
+    let mut numerator = WideExpansion::with_budget(Some(&ledger));
+    for i in 0..18 {
+        numerator.try_add_bounded(Wide::new(1.0, i * 60)).unwrap();
+    }
+    let unit = WideSum::of(2.0);
+    let source = ledger.live_bytes();
+    let term = size_of::<(Wide, Wide, Wide, u64)>();
+    let box_bytes = size_of::<(WideSum, WideSum)>();
+    let copy_bytes = 18 * size_of::<Wide>();
+    let extra = (term + box_bytes + copy_bytes) as u128;
+    let mut quotient = QuotientSum::default();
+
+    ledger.set_limit(source + extra - 1).unwrap();
+    assert_eq!(
+        quotient.try_add_weighted_expansion_ratio_in(&numerator, &unit, Wide::of(1.0), &ledger),
+        Err(SpillExhausted)
+    );
+    assert_eq!(ledger.live_bytes(), source);
+    ledger.set_limit(source + extra).unwrap();
+    quotient.try_add_weighted_expansion_ratio_in(&numerator, &unit, Wide::of(1.0), &ledger).unwrap();
+    assert_eq!(ledger.live_bytes(), source + extra);
+    drop(numerator);
+    assert_eq!(ledger.live_bytes(), extra);
+    ledger.set_limit(1 << 20).unwrap();
+    // The next term is sixty exponents below the highest term, so only
+    // 2^1020 contributes to the rounded numerator. Division by two is exact.
+    assert_eq!(quotient.try_total_in(&ledger).unwrap().to_bits(), 2.0_f64.powi(1019).to_bits());
+    assert_eq!(ledger.live_bytes(), 0);
 }

@@ -51,9 +51,10 @@ fn matrix_line(
 #[test]
 fn integration_matrix_discovers_a_newly_accepted_line() {
     let mut seen = BTreeSet::new();
-    let lines = spec_inventory::discover(r#"("ema", Some("new_output")) => spec"#, COMMANDS, |name, sub| {
+    const EXTRA_OUTPUT: &str = "new_output";
+    let lines = spec_inventory::discover(volas_directive::spec::canonical_outputs().chain([("ema", Some(EXTRA_OUTPUT))]), COMMANDS, |name, sub| {
         matrix_line(name, sub, |name, sub| match (name, sub) {
-            ("ema", Some("new_output")) => command_spec("ema", None),
+            ("ema", Some(EXTRA_OUTPUT)) => command_spec("ema", None),
             _ => command_spec(name, sub),
         }, &mut seen)
     });

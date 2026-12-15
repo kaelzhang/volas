@@ -114,11 +114,11 @@ fn truncated_with_checkpoint(
             },
          &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    let mut carried = short.continuation().unwrap();
+    let mut carried = short.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     carried.computed[0].since = 0;
     carried.computed[0].valid_rows = lead;
     carried.computed[0].checkpoint = Some(checkpoints::rebind(full, node, cp));
-    carried.source_history = full.continuation().unwrap().source_history;
+    carried.source_history = full.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
     let plain = LiveFrame::new(
         DataFrame::new(
             short.frame().names().to_vec(),

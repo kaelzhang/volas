@@ -27,7 +27,7 @@ enum VarMode<'a> {
 
 /// Amortized O(n) sliding exact `(Σx, Σx²)` for variance, std, sem and mean+std.
 pub struct UnanchoredVariance<'a> {
-    budget: Option<&'a SpillBudget>,
+    budget: &'a SpillBudget,
     mode: VarMode<'a>,
     next_row: usize,
     seg_end: usize,
@@ -37,7 +37,7 @@ pub struct UnanchoredVariance<'a> {
 }
 
 impl<'a> UnanchoredVariance<'a> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+    pub fn with_budget(budget: &'a SpillBudget) -> Self {
         Self {
             budget,
             mode: VarMode::Scaled {
@@ -230,8 +230,8 @@ impl<'a> UnanchoredVariance<'a> {
     ) -> Result<(), SpillExhausted> {
         let start = win_start(i, window);
         let (mut sum, mut sq) = (
-            WideExpansion::with_budget(self.budget),
-            WideExpansion::with_budget(self.budget),
+            WideExpansion::with_budget(Some(self.budget)),
+            WideExpansion::with_budget(Some(self.budget)),
         );
         let mut count = 0usize;
         let (mut pos_inf, mut neg_inf) = (0usize, 0usize);
@@ -346,7 +346,7 @@ impl<'a> UnanchoredVariance<'a> {
             VarMode::Wide { sum, sq } => sq.try_comoment_numerator(sum, sum, n)?,
         };
         let mut measured = moment.try_scaled(deviation_multiplier)?.try_scaled(deviation_multiplier)?;
-        let mut range = WideExpansion::with_budget(self.budget);
+        let mut range = WideExpansion::with_budget(Some(self.budget));
         range.try_add_scaled(upper, range_multiplier)?;
         range.try_add_scaled(lower, -range_multiplier)?;
         range.compress();
@@ -382,7 +382,7 @@ fn scaled_moment_exact(
     n: f64,
     exp: i32,
     sums: &[Csum; 3],
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<Wide, SpillExhausted> {
     let (sum, sq) = scaled_moment_components(exp, sums, budget)?;
     sq.try_comoment_wide_bounded(&sum, &sum, n)
@@ -391,10 +391,10 @@ fn scaled_moment_exact(
 fn scaled_moment_components<'a>(
     exp: i32,
     sums: &[Csum; 3],
-    budget: Option<&'a SpillBudget>,
+    budget: &'a SpillBudget,
 ) -> Result<(WideExpansion<'a>, WideExpansion<'a>), SpillExhausted> {
-    let sum = super::csum_to_wide(sums[0], exp, budget);
-    let mut sq = super::csum_to_wide(sums[1], 2 * exp, budget);
+    let sum = super::csum_to_wide(sums[0], exp, Some(budget));
+    let mut sq = super::csum_to_wide(sums[1], 2 * exp, Some(budget));
     let (h2, l2) = sums[2].words();
     if h2 != 0.0 {
         sq.try_add_bounded(Wide::new(h2, 2 * i64::from(exp)))?;
@@ -408,8 +408,6 @@ fn scaled_moment_components<'a>(
 
 #[inline]
 fn population_std_from_moment(moment: Wide, count: usize) -> Wide {
-    let (sig, exp) = moment.parts();
-    let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
-    let p = count as f64;
-    Wide::new((norm / (p * p)).sqrt(), exp.div_euclid(2))
+    let (variance, power) = super::normalized_variance_moment(moment, count, 0);
+    Wide::new(variance.sqrt(), power)
 }

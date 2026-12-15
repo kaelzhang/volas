@@ -91,7 +91,7 @@ pub(crate) enum PyColumnPlan<'py> {
     Arrow {
         py: Python<'py>,
         input: ArrowInput,
-        options: volas_arrow::ImportOptions,
+        options: BudgetImportOptions,
         peak: u128,
         retained: u128,
         text: Option<TextCastPrice>,
@@ -268,14 +268,13 @@ impl<'py> Inspected<'py> {
         }
         if let Some(method) = v.getattr_opt("__arrow_c_array__")? {
             let input = crate::arrow::arrow_input(&method)?;
-            let options = volas_arrow::ImportOptions {
+            let options = BudgetImportOptions {
                 copy: true,
-                max_bytes: None,
-                nan_to_na: native_mode,
+                nan_to_na: native_mode == FloatNaNMode::AsNA,
             };
-            let (peak, retained) = input
-                .import_bytes(options)
-                .map_err(pyerr)?;
+            let (peak, retained) =
+                volas_arrow::column_import_budget(std::slice::from_ref(&input), options)
+                    .map_err(pyerr)?;
             return Ok(Self::Planned(Box::new(PyColumnPlan::Arrow {
                 py: v.py(),
                 input,
@@ -496,7 +495,7 @@ impl<'py> PyColumnPlan<'py> {
                 ..
             } => {
                 *text = input
-                    .text_cast_price(options.nan_to_na)
+                    .text_cast_price(if options.nan_to_na { FloatNaNMode::AsNA } else { FloatNaNMode::Preserve })
                     .map_err(pyerr)?;
             }
             Self::Sequence {
@@ -668,13 +667,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
             }
             Self::Pandas(plan) => (*plan).materialize(budget, column_name),
             Self::Arrow { py, input, options, .. } => py
-                .detach(|| input.into_column_in_budget(
-                    BudgetImportOptions {
-                        copy: options.copy,
-                        nan_to_na: options.nan_to_na == FloatNaNMode::AsNA,
-                    },
-                    &mut budget,
-                ))
+                .detach(|| input.into_column_in_budget(options, &mut budget))
                 .map_err(pyerr),
             Self::ChunkedArrow {
                 value, contract, ..

@@ -550,6 +550,50 @@ fn write_typed(
     Ok(words)
 }
 
+/// Replay a fixed kernel over already evaluated operands and optionally keep
+/// the state at a cut inside the replay span.
+pub(super) fn replay_window_stage(
+    ops: &Operands<'_>,
+    cmd: &super::BoundCommand<'_>,
+    codec: &volas_compute::resume::IndicatorCodec,
+    prior: &[f64],
+    mark: Option<usize>,
+) -> Result<(Column, Option<Vec<f64>>)> {
+    let invalid = || volas_core::VolasError::Value("invalid typed checkpoint stage".into());
+    let words = super::state::typed_words(prior).ok_or_else(invalid)?;
+    let inputs = TypedInputs::new(ops, cmd, false)?;
+    let frame = ops.frame().with_resident(inputs.bytes);
+    let storage = frame.storage();
+    let mut state = codec.restore(words, &storage)?;
+    if state.cursor().next_row != ops.origin() {
+        return Err(invalid());
+    }
+    let mut saved = mark.map(|end| {
+        let prefix = ops.origin() + end - state.cursor().history_start;
+        let width = codec.state_words_for_prefix(prefix)?.checked_add(1)
+            .ok_or_else(|| volas_core::materialization::capacity_overflow("checkpoint stage words"))?;
+        let activity = codec.peak_state_bytes_for_prefix(prefix)?;
+        storage.alloc_vec(width, activity)
+    }).transpose()?;
+    let mark_bytes = saved.as_ref().map_or(0, Vec::capacity) as u128 * size_of::<f64>() as u128;
+    let output = collect_rows(0..ops.len(), codec.output_dtype(), &storage.with_resident(mark_bytes), |row, workspace| {
+        let absolute = ops.origin() + row;
+        let cells = inputs.row(row)?;
+        let value = resume_value(codec.advance_scalar_row(&mut state, absolute, &cells[..inputs.len], codec.clock(), workspace), absolute)?;
+        if mark == Some(row + 1) {
+            let width = state.word_len().checked_add(1)
+                .ok_or_else(|| volas_core::materialization::capacity_overflow("checkpoint stage words"))?;
+            let words = saved.as_mut().expect("admitted checkpoint stage mark");
+            if width > words.capacity() { return Err(invalid()); }
+            words.resize(width, 0.0);
+            words[0] = super::state::TYPED_NODE;
+            codec.write_words(&state, &mut words[1..])?;
+        }
+        Ok(value)
+    })?.ok_or_else(invalid)?;
+    Ok((output, saved))
+}
+
 pub(super) fn resume_typed(
     frame: Frame<'_>, node: &Ast, cmd: &super::BoundCommand<'_>, prior: &[f64],
     rows: std::ops::Range<usize>, since: usize,
@@ -565,11 +609,7 @@ pub(super) fn resume_typed(
         let ops = Operands::rows(frame, cmd.series, start, rows.end);
         let keep = super::mavp::keep_from(frame, cmd, ops.origin(), frame.origin() + rows.end);
         let mut work = continued!(super::mavp::Continuation::restore(frame, cmd, &codec, words, &ops, keep)?);
-        work.admit_output(rows.len())?;
-        let advance = work.workspace().clone();
-        let output = continued!(collect_rows(rows, DType::F64, &advance, |_, workspace| work.advance(workspace).map(Some))?);
-        let next = work.write(&advance, output.allocated_bytes())?;
-        return Ok(Some((output, next)));
+        return work.resume_rows(rows);
     }
     let start = super::window_start(command, rows.start);
     let ops = Operands::rows(frame, cmd.series, start, rows.end);
@@ -593,14 +633,14 @@ pub(super) fn resume_typed(
     Ok(Some((output, next)))
 }
 
-fn collect_rows(
+pub(super) fn collect_rows(
     rows: std::ops::Range<usize>,
     dtype: DType,
     storage: &volas_core::materialization::AdmittedWorkspace,
     mut advance: impl FnMut(usize, &volas_core::materialization::AdmittedWorkspace) -> Result<Option<Option<f64>>>,
 ) -> Result<Option<Column>> {
     let rows_len = rows.len();
-    let mut values = storage.alloc_vec(rows_len, 0)?;
+    let mut values = storage.with_role("directive continuation output values").alloc_vec(rows_len, 0)?;
     let allocated = values.capacity() as u128 * 8;
     let mut valid = storage.alloc_vec(rows_len, allocated)?;
     let output_bytes = row_output_bytes(&values, &valid, rows_len);

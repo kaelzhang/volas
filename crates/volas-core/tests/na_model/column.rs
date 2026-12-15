@@ -277,7 +277,7 @@ fn kleene_and_selection_observe_only_selected_cells() {
 fn diff_xors_booleans_and_only_integral_native_epochs_cast() {
     let flags = Column::bool_from_options([Some(true), Some(false), None]);
     assert_eq!(scalars(&flags.diff(1).unwrap()), [Scalar::NA(DType::Bool), Scalar::Bool(true), Scalar::NA(DType::Bool)]);
-    let target = CastTarget::Datetime { unit: "ns" };
+    let target = CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Nanoseconds };
     assert!(matches!(Column::f64(vec![1.5]).astype(target), Err(VolasError::DType(_))));
     assert!(matches!(plan_cast_unbuilt(target, Some(DType::F64), 1), Err(VolasError::DType(_))));
     let exact = 9_007_199_254_740_993;
@@ -295,7 +295,7 @@ fn datetime_ingest_applies_parse_policy_per_text_cell() {
             .map(|value| value.map(str::to_owned)),
     );
     let target = |errors| CastTarget::Ingest {
-        unit: "ns", format: Some("%Y/%m/%d"), tz: &Tz::Utc, errors, nan_to_na: FloatNaNMode::Preserve,
+        unit: volas_core::datetime::EpochUnit::Nanoseconds, format: Some("%Y/%m/%d"), tz: &Tz::Utc, errors, nan_to_na: FloatNaNMode::Preserve,
     };
     let mut budget = MemoryBudget::host_default();
     assert!(matches!(source.astype_in_budget(target(DatetimeParseErrors::Raise), &mut budget), Err(VolasError::Value(_))));
@@ -315,7 +315,7 @@ fn datetime_ingest_prices_new_bitmap_and_keeps_dtype_and_range_errors() {
     use DatetimeParseErrors::{Coerce, Raise};
     use FloatNaNMode::{AsNA, Preserve};
 
-    let target = |errors, nan_to_na| CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc, errors, nan_to_na };
+    let target = |errors, nan_to_na| CastTarget::Ingest { unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc, errors, nan_to_na };
     for source in [Column::f32(vec![1.5, f32::NAN]), Column::f64(vec![1.5, f64::NAN])] {
         let rows = source.len();
         let values_bytes = (rows * size_of::<i64>()) as u64;
@@ -344,8 +344,8 @@ fn datetime_ingest_prices_new_bitmap_and_keeps_dtype_and_range_errors() {
     assert_eq!(hidden.astype(target(Raise, Preserve)).unwrap().validity_mask(true).unwrap(), [false, true]);
     assert!(matches!(Column::f64(vec![1.0, f64::MAX]).astype(cast), Err(VolasError::Overflow(_))));
     assert!(matches!(Column::bool(vec![true]).astype(cast), Err(VolasError::DType(_))));
-    let invalid_unit = CastTarget::Ingest { unit: "days", format: None, tz: &Tz::Utc, errors: Coerce, nan_to_na: AsNA };
-    assert!(matches!(Column::i64(vec![]).astype(invalid_unit), Err(VolasError::Value(_))));
+    assert!(matches!(volas_core::datetime::EpochUnit::parse("days"), Err(VolasError::Value(message))
+        if message.contains("unknown epoch unit")));
 }
 
 #[test]
@@ -451,7 +451,7 @@ fn predicates_fill_and_join_keep_na_nan_and_infinity_distinct() {
     let forwarded = source.fill_dir(true).unwrap();
     assert_eq!(forwarded.validity_mask(true).unwrap(), [true; 4]);
     assert_eq!(forwarded.nan_count(), 2);
-    let joined = Column::concat(&[&source, &filled]).unwrap();
+    let joined = source.join_lossless_in(&filled, &budget.workspace("joined column bytes"), 0).unwrap();
     assert_eq!(joined.validity_mask(true).unwrap(), [true, false, true, true, true, false, true, true]);
     assert_eq!(joined.nan_count(), 1);
 }

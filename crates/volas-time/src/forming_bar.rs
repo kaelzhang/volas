@@ -3,13 +3,15 @@
 //! open period key, and two-phase serialization admission.
 
 use volas_core::materialization::MemoryReservation;
+#[cfg(test)]
+use volas_core::Index;
 use volas_core::{
-    Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Result, Tz, VolasError,
+    Column, DType, DataFrame, MemoryBudget, Result, Tz, VolasError,
 };
 
 use crate::agg::AggSpec;
 use crate::fold_input::FoldLayout;
-use crate::time_frame::{period_key, TimeFrame};
+use crate::time_frame::{require_datetime, TimeFrame};
 
 /// Outcome of folding a single fine bar into a [`FormingBar`].
 #[derive(Clone, Debug)]
@@ -53,12 +55,14 @@ mod validate;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_batch;
+#[cfg(test)]
 mod tests_budget;
 #[cfg(test)]
 mod tests_validation;
 
 pub(crate) use aggregate::{
-    materialize_new_period, FoldAccount, RowLanding, RunningAggregate, RunningAggregatePlan, TimedBar,
+    clone_frame, materialize_new_period, CheckpointLanding, RunningAggregate, RunningAggregatePlan, TimedBar,
 };
 use validate::validate_open_bars_input;
 
@@ -95,29 +99,53 @@ impl FormingState {
     }
 
     fn retained_with_closed(&self, closed: Option<&DataFrame>) -> u128 {
-        let (bars, aggregate) = self.storage();
-        let frames = bars.into_iter().chain(aggregate.map(RunningAggregate::current)).chain(closed);
-        DataFrame::allocated_union_bytes(frames) + aggregate.map_or(0, |agg| agg.state_bytes(None))
+        self.allocation_bytes(None, closed, &mut MemoryBudget::host_default())
+            .expect("forming bar storage census")
     }
 
-    pub(super) fn coexisting_bytes(&self, next: &Self, output: Option<&DataFrame>) -> u128 {
-        let (old_bars, old_agg) = self.storage();
-        let (next_bars, next_agg) = next.storage();
+    /// Count each backing allocation across the original, a possible draft,
+    /// and the coarse rows that are still needed by the caller.
+    pub(super) fn allocation_bytes<'a>(
+        &'a self,
+        next: Option<&'a Self>,
+        output: impl IntoIterator<Item = &'a DataFrame>,
+        budget: &mut MemoryBudget,
+    ) -> Result<u128> {
+        Self::measure_storage(self.storage(), next.map_or((None, None), Self::storage), output, budget)
+    }
+
+    fn measure_storage<'a>(
+        (old_bars, old_agg): (Option<&'a DataFrame>, Option<&'a RunningAggregate>),
+        (next_bars, next_agg): (Option<&'a DataFrame>, Option<&'a RunningAggregate>),
+        output: impl IntoIterator<Item = &'a DataFrame>,
+        budget: &mut MemoryBudget,
+    ) -> Result<u128> {
         let frames = old_bars.into_iter().chain(next_bars)
             .chain(old_agg.map(RunningAggregate::current))
             .chain(next_agg.map(RunningAggregate::current))
             .chain(output);
-        DataFrame::allocated_union_bytes(frames)
-            + old_agg.or(next_agg).map_or(0, |agg| agg.state_bytes(old_agg.and(next_agg)))
+        Ok(DataFrame::allocated_union_bytes_in_budget(frames, budget)?
+            + old_agg.or(next_agg).map_or(0, |agg| agg.state_bytes(old_agg.and(next_agg))))
+    }
+
+    fn refold_bytes(
+        &self,
+        next: &RunningAggregate,
+        row: &DataFrame,
+        budget: &mut MemoryBudget,
+    ) -> Result<(u128, u128)> {
+        let old = self.storage();
+        let retained = Self::measure_storage((old.0, Some(next)), (None, None), None, budget)?;
+        let peak = Self::measure_storage(old, (None, Some(next)), Some(row), budget)?;
+        Ok((retained, peak))
     }
 
     pub(super) fn try_stage(&self, budget: &mut volas_core::BudgetScope<'_>) -> Result<Self> {
-        use aggregate::clone_frame_for_fold;
         Ok(match self {
             Self::Unseeded => Self::Unseeded,
-            Self::EmptySeed(frame) => Self::EmptySeed(clone_frame_for_fold(frame, budget)?),
+            Self::EmptySeed(frame) => Self::EmptySeed(clone_frame(frame, budget, "frame columns")?),
             Self::Open { bars, key, aggregate, layout } => Self::Open {
-                bars: clone_frame_for_fold(bars, budget)?,
+                bars: clone_frame(bars, budget, "frame columns")?,
                 key: *key,
                 aggregate: aggregate.as_ref().map(|agg| agg.try_stage(budget)).transpose()?,
                 layout: layout.clone(),
@@ -201,6 +229,18 @@ impl FormingBar {
         self.state.retained_bytes()
     }
 
+    pub(crate) fn state(&self) -> &FormingState {
+        &self.state
+    }
+
+    pub(crate) fn measure_with_closed(
+        &self,
+        closed: Option<&DataFrame>,
+        budget: &mut MemoryBudget,
+    ) -> Result<u128> {
+        self.state.allocation_bytes(None, closed, budget)
+    }
+
     pub(crate) fn retained_with_closed(&self, closed: Option<&DataFrame>) -> u128 {
         self.state.retained_with_closed(closed)
     }
@@ -211,22 +251,24 @@ impl FormingBar {
     /// # Errors
     /// Returns an error if no period is open, aggregation fails, or `budget` refuses allocation.
     pub fn refold(&mut self, budget: &mut MemoryBudget) -> Result<DataFrame> {
-        let (next_key, next_agg, row, rows, after) = {
-            let FormingState::Open { bars: open_bars, .. } = &self.state else {
-                return Err(VolasError::Value("cumulation period has no bars".into()));
-            };
-            let tz = validate_open_bars_input(open_bars, &self.spec)?;
-            let next_key = period_key(open_bars, self.time_frame, &tz)?;
-            let (next_agg, row) = budget.transient(|scope| -> Result<_> {
-                let next_agg = RunningAggregate::new_in_budget(open_bars, &self.spec, self.time_frame, &tz, scope)?;
-                let row = next_agg.current().try_clone()?;
-                Ok((next_agg, row))
-            })?;
-            let after = open_bars.allocated_bytes().saturating_add(next_agg.retained_bytes());
-            (next_key, next_agg, row, open_bars.height(), after)
+        let FormingState::Open { bars, key, .. } = &self.state else {
+            return Err(VolasError::Value("cumulation period has no bars".into()));
         };
-        let old_aggregate = self.current_aggregate_bytes();
-        self.reserve_state(budget, rows, after, after + old_aggregate)?;
+        let rows = bars.height();
+        let next_key = *key;
+        let (next_agg, row, after, peak) = budget.transient(|scope| {
+            if !self.reservation.is_tracked_by(scope) {
+                let resident = self.state.allocation_bytes(None, None, scope)?;
+                scope.charge_persistent(rows, resident, "forming bar")?;
+            }
+            let next = RunningAggregate::new_in_budget(
+                bars, &self.spec, self.time_frame, &bars.index().tz(), scope,
+            )?;
+            let row = clone_frame(next.current(), scope, "frame columns")?;
+            let (after, peak) = self.state.refold_bytes(&next, &row, scope)?;
+            Ok::<_, VolasError>((next, row, after, peak))
+        })?;
+        self.reserve_state(budget, rows, after, peak)?;
         let FormingState::Open { key, aggregate, .. } = &mut self.state else {
             unreachable!("refold requires an open period");
         };
@@ -298,15 +340,11 @@ impl FormingBar {
 }
 
 pub(super) fn open_bar_timestamps(bars: &DataFrame) -> Result<(&[i64], &Tz)> {
-    match bars.index().kind() {
-        IndexKind::Datetime(ts, tz) if !ts.is_empty() => Ok((ts.as_slice(), tz)),
-        IndexKind::Datetime(..) => Err(VolasError::Value(
-            "an open period needs at least one bar".into(),
-        )),
-        _ => Err(VolasError::Value(
-            "an open period needs a DatetimeIndex".into(),
-        )),
+    let (ts, tz) = require_datetime(bars.index(), false, "an open period needs a DatetimeIndex")?;
+    if ts.is_empty() {
+        return Err(VolasError::Value("an open period needs at least one bar".into()));
     }
+    Ok((ts, tz))
 }
 
 fn last_timestamp(bars: &DataFrame) -> Result<i64> {
@@ -319,13 +357,6 @@ fn defer_non_memory<T>(result: Result<T>) -> Result<Option<T>> {
         Ok(value) => Ok(Some(value)),
         Err(error @ VolasError::Memory(_)) => Err(error),
         Err(_) => Ok(None),
-    }
-}
-
-pub(super) fn datetime_index_slice(index: &Index) -> Option<(&Tz, &[i64])> {
-    match (index.kind(), index.is_strict_datetime()) {
-        (IndexKind::Datetime(labels, tz), true) => Some((tz, labels.as_slice())),
-        _ => None,
     }
 }
 

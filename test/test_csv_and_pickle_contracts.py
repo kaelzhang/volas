@@ -123,6 +123,17 @@ def test_pickle_rejects_dict_subclass_for_window_and_index():
         volas_rs._unpickle(sub_index)
 
 
+def test_pickle_distinguishes_wrong_field_type_from_invalid_schema_version():
+    restore, (state,) = volas.DataFrame({"close": [4, 7]}).__reduce__()
+    with pytest.raises(TypeError) as wrong_type:
+        restore(dict(state, origin="bad"))
+    assert type(wrong_type.value) is TypeError
+
+    with pytest.raises(ValueError, match="format or schema version does not match") as wrong_version:
+        restore(dict(state, version=0))
+    assert type(wrong_version.value) is ValueError
+
+
 def test_requested_descr_error_uses_repr():
     df = volas.DataFrame({"a": [1.0, 2.0]})
     bad_spec = "not_a_real_numpy_dtype_xyz"
@@ -173,9 +184,14 @@ def test_csv_custom_missing_marker_must_be_configured_on_read(tmp_path):
 
 def test_csv_string_index_labels_follow_read_missing_markers(tmp_path):
     path = tmp_path / "labels.csv"
-    for label, default_missing in [("", True), ("NA", True), ("MISSING_CUSTOM", False)]:
+    for label, wire, default_missing in [
+        ("", b",x\n,4\nok,7\n", True),
+        ("NA", b",x\nNA,4\nok,7\n", True),
+        ("MISSING_CUSTOM", b",x\nMISSING_CUSTOM,4\nok,7\n", False),
+    ]:
         frame = volas.DataFrame({"x": [4, 7]}, index=[label, "ok"])
         frame.to_csv(path)
+        assert path.read_bytes() == wire
         if default_missing:
             with pytest.raises(ValueError, match="missing"):
                 volas.read_csv(path, index_col=0)

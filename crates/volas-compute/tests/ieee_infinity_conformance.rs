@@ -306,12 +306,10 @@ fn non_kernel_indicator_entries_propagate_signed_infinities() {
             .get_f64(3),
         f64::INFINITY
     );
-    assert_eq!(
-        indicators::ttm_squeeze_momentum(&pos, &fin, &fin, 1, 0, opts, &mut budget)
-            .unwrap()
-            .get_f64(3),
-        f64::NEG_INFINITY
-    );
+    assert!(matches!(
+        indicators::ttm_squeeze_momentum(&pos, &fin, &fin, 1, 0, opts, &mut budget),
+        Err(volas_core::VolasError::Value(message)) if message == "ttm squeeze momentum period must be >= 2"
+    ));
     assert_eq!(
         indicators::cdp(&pos, &fin, &fin, volas_compute::indicators::CdpLine::Cdp, opts, &mut budget)
             .unwrap()
@@ -384,7 +382,7 @@ fn malformed_ring_snapshots_and_carried_states_return_err_without_panicking() {
         let kbuf = vec![0.0; kernel_words];
         let seeds = [
             RingSeed { kernel: &header, ..RingSeed::default() },
-            RingSeed { kernel: &kbuf, positions: &[], tails },
+            RingSeed { kernel: &kbuf, positions: &[], tails, ..RingSeed::default() },
         ];
         let bytes = RingBuffer::required_bytes(&layouts).unwrap();
         let mut sws = StateWorkspace::admit("ring bad", 1, bytes, &mut budget).unwrap();

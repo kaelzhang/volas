@@ -123,17 +123,11 @@ fn take_buffer<T>(buf: Buffer<'_, T>, keep_charged: bool) -> (Vec<T>, u128) {
 /// Exact removable totals with one shared denominator, backed by `SpillBudget`-controlled limbs.
 #[derive(Debug)]
 pub(crate) struct RollingLimbRationals<'a, const K: usize> {
-    budget: Option<&'a SpillBudget>,
+    budget: &'a SpillBudget,
     charged: u128,
     numerators: [(Vec<u64>, bool, i64); K],
     denominator: Vec<u64>,
     factors: FactorTable,
-}
-
-impl<const K: usize> Default for RollingLimbRationals<'_, K> {
-    fn default() -> Self {
-        Self::with_budget(None)
-    }
 }
 
 impl<const K: usize> Drop for RollingLimbRationals<'_, K> {
@@ -141,15 +135,12 @@ impl<const K: usize> Drop for RollingLimbRationals<'_, K> {
         self.numerators = std::array::from_fn(|_| (Vec::new(), false, 0));
         self.denominator = Vec::new();
         self.factors = FactorTable::default();
-        if let Some(budget) = self.budget {
-            budget.release(self.charged);
-            self.charged = 0;
-        }
+        self.budget.release(self.charged);
     }
 }
 
 impl<'a, const K: usize> RollingLimbRationals<'a, K> {
-    pub(crate) fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+    pub(crate) fn with_budget(budget: &'a SpillBudget) -> Self {
         Self {
             budget,
             charged: 0,
@@ -176,15 +167,11 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
         &mut self,
         term: &LimbRatio<'_>,
         weights: [i64; K],
-        budget: &SpillBudget,
     ) -> Result<(), SpillExhausted> {
         if term.is_zero() {
             return Ok(());
         }
-        let keep_charged = self.budget.is_some();
-        if let Some(owner) = self.budget {
-            debug_assert!(std::ptr::eq(owner, budget));
-        }
+        let budget = self.budget;
         let den = term.denominator();
         let plan = self.factors.plan_replace(budget, None, Some(den))?;
 
@@ -211,7 +198,7 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
         let mut added = 0u128;
         if let Some(new_den) = staged_den {
             let old_cap = self.denominator.capacity();
-            let (vec, bytes) = take_buffer(new_den, keep_charged);
+            let (vec, bytes) = new_den.into_vec_charged();
             self.denominator = vec;
             released += storage::<u64>(old_cap);
             added += bytes;
@@ -219,19 +206,17 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
         for (dst, src) in self.numerators.iter_mut().zip(staged_nums) {
             let next = src.unwrap();
             let old_cap = dst.0.capacity();
-            let (vec, bytes) = take_buffer(next.magnitude, keep_charged);
+            let (vec, bytes) = next.magnitude.into_vec_charged();
             *dst = (vec, next.negative, next.exponent);
             released += storage::<u64>(old_cap);
             added += bytes;
         }
-        let (f_add, f_rel) = self.factors.commit(plan, Some(den), keep_charged);
+        let (f_add, f_rel) = self.factors.commit(plan, Some(den), true);
         added += f_add;
         released += f_rel;
-        if let Some(owner) = self.budget {
-            self.charged = self.charged + added - released;
-            owner.release(released);
-            debug_assert_eq!(self.charged, self.resident_bytes());
-        }
+        self.charged = self.charged + added - released;
+        budget.release(released);
+        debug_assert_eq!(self.charged, self.resident_bytes());
         Ok(())
     }
 
@@ -239,15 +224,11 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
         &mut self,
         term: &LimbRatio<'_>,
         weights: [i64; K],
-        budget: &SpillBudget,
     ) -> Result<(), SpillExhausted> {
         if term.is_zero() {
             return Ok(());
         }
-        let keep_charged = self.budget.is_some();
-        if let Some(owner) = self.budget {
-            debug_assert!(std::ptr::eq(owner, budget));
-        }
+        let budget = self.budget;
         let den = term.denominator();
         let plan = self.factors.plan_replace(budget, Some(den), None)?;
 
@@ -274,7 +255,7 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
         let mut added = 0u128;
         if let Some(new_den) = staged_den {
             let old_cap = self.denominator.capacity();
-            let (vec, bytes) = take_buffer(new_den, keep_charged);
+            let (vec, bytes) = new_den.into_vec_charged();
             self.denominator = vec;
             released += storage::<u64>(old_cap);
             added += bytes;
@@ -282,19 +263,17 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
         for (dst, src) in self.numerators.iter_mut().zip(staged_nums) {
             let next = src.unwrap();
             let old_cap = dst.0.capacity();
-            let (vec, bytes) = take_buffer(next.magnitude, keep_charged);
+            let (vec, bytes) = next.magnitude.into_vec_charged();
             *dst = (vec, next.negative, next.exponent);
             released += storage::<u64>(old_cap);
             added += bytes;
         }
-        let (f_add, f_rel) = self.factors.commit(plan, None, keep_charged);
+        let (f_add, f_rel) = self.factors.commit(plan, None, true);
         added += f_add;
         released += f_rel;
-        if let Some(owner) = self.budget {
-            self.charged = self.charged + added - released;
-            owner.release(released);
-            debug_assert_eq!(self.charged, self.resident_bytes());
-        }
+        self.charged = self.charged + added - released;
+        budget.release(released);
+        debug_assert_eq!(self.charged, self.resident_bytes());
         Ok(())
     }
 

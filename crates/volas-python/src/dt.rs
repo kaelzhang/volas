@@ -243,7 +243,7 @@ pub(crate) fn convert_to_datetime(
             "errors must be 'raise' or 'coerce', got {errors:?}"
         ))),
     };
-    datetime::validate_epoch_unit(unit).map_err(pyerr)?;
+    let unit = datetime::EpochUnit::parse(unit).map_err(pyerr)?;
     let mode = crate::reduction::nan_mode(nan_to_na);
     let target = CastTarget::Ingest {
         unit,

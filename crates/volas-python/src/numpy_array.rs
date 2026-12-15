@@ -31,6 +31,14 @@ struct OwnedBuffer {
     drop_fn: unsafe fn(*mut u8, usize, usize),
 }
 
+pub(crate) fn pickle_array_metadata(py: Python<'_>, layout: &crate::pyheap::Layout) -> PyResult<u128> {
+    use pyo3::PyTypeInfo;
+    let array = layout.pickle_typed_object(&PyArray1::<f64>::type_object(py))?;
+    let owner = layout.pickle_typed_object(&py.get_type::<OwnedBuffer>())?;
+    // NumPy's one-dimensional shape and strides share a two-word allocation.
+    Ok(array + owner + crate::pyheap::native_buffer_bytes(2 * size_of::<npy_intp>() as u128))
+}
+
 // SAFETY: `OwnedBuffer` is built exclusively from `Vec<T>` where `T: Send + Sync`,
 // is `frozen` (no Python mutation), and only runs `drop_fn` when Python drops the
 // last reference to the base object.
@@ -68,17 +76,10 @@ impl Drop for OwnedBuffer {
 /// signed `npy_intp` bound NumPy enforces). Checked before allocating buffers or
 /// calling NumPy so oversized zero-column shapes fail deterministically.
 pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<usize> {
-    let stride = itemsize.max(1);
-    let bytes = shape
-        .iter()
-        .filter(|&&d| d != 0)
-        .try_fold(stride, |bytes, &d| bytes.checked_mul(d));
-    if let Some(bytes) = bytes.filter(|&bytes| bytes <= isize::MAX as usize) {
-        return Ok(if shape.contains(&0) { 0 } else { bytes / stride });
-    }
-    Err(crate::errors::val_err(format!(
-        "a {shape:?} array of {itemsize}-byte cells is more than NumPy can hold"
-    )))
+    volas_core::materialization::checked_array_cells(shape, itemsize, "matrix cells")
+        .map_err(|_| crate::errors::val_err(format!(
+            "a {shape:?} array of {itemsize}-byte cells is more than NumPy can hold"
+        )))
 }
 
 /// Allocate a C-contiguous, zero-initialized NumPy array of shape `shape`. The
@@ -176,6 +177,8 @@ pub(crate) fn matrix_from_vec<'py, T: Element + Send + Sync>(
     }
     admit_shape(&[rows, cols], size_of::<T>())?;
     let mut dims = [rows as npy_intp, cols as npy_intp];
+    #[cfg(test)]
+    crate::entry_budget::record_native_matrix_end();
     wrap_owned_vec::<T, Ix2>(py, data, &mut dims)
 }
 
@@ -400,6 +403,7 @@ mod tests {
             (&[MAX_ROWS, 0][..], 16),
             (&[1 << 62, 4][..], 8),
             (&[0, usize::MAX][..], 1),
+            (&[usize::MAX, 2][..], size_of::<i64>()),
         ] {
             assert!(admit_shape(shape, itemsize).is_err(), "{shape:?}");
         }

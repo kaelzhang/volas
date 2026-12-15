@@ -7,11 +7,19 @@ use std::cell::Cell;
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static TOTAL: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static LAYOUT_COUNT: Cell<Option<(usize, usize, usize)>> = const { Cell::new(None) };
     static REFUSED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     static LIVE: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
 }
 struct Counting;
-fn record(bytes: usize) {
+fn record(bytes: usize, align: usize) {
+    let _ = LAYOUT_COUNT.try_with(|state| {
+        if let Some((wanted_bytes, wanted_align, count)) = state.get() {
+            if (bytes, align) == (wanted_bytes, wanted_align) {
+                state.set(Some((bytes, align, count + 1)));
+            }
+        }
+    });
     if ACTIVE.try_with(Cell::get).unwrap_or(false) {
         TOTAL.with(|v| {
             let (calls, size) = v.get();
@@ -41,21 +49,21 @@ fn refuse(size: usize, align: usize) -> bool {
 }
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
+        record(layout.size(), layout.align());
         if refuse(layout.size(), layout.align()) { return std::ptr::null_mut(); }
         let ptr = System.alloc(layout);
         if !ptr.is_null() { shift_live(layout.size() as isize); }
         ptr
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
+        record(layout.size(), layout.align());
         if refuse(layout.size(), layout.align()) { return std::ptr::null_mut(); }
         let ptr = System.alloc_zeroed(layout);
         if !ptr.is_null() { shift_live(layout.size() as isize); }
         ptr
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record(size);
+        record(size, layout.align());
         if refuse(size, layout.align()) { return std::ptr::null_mut(); }
         let out = System.realloc(ptr, layout, size);
         // A moving realloc holds both buffers while it copies.
@@ -73,6 +81,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+#[allow(dead_code, reason = "some fixtures only inject allocation refusals")]
 pub fn measure<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
     TOTAL.with(|v| v.set((0, 0)));
     ACTIVE.with(|v| v.set(true));
@@ -80,6 +89,12 @@ pub fn measure<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
     ACTIVE.with(|v| v.set(false));
     let (calls, bytes) = TOTAL.with(Cell::get);
     (out, calls, bytes)
+}
+
+/// Snapshot the totals at a boundary inside a measured operation.
+#[allow(dead_code, reason = "only tests with an internal measurement boundary use this helper")]
+pub fn measured_allocations() -> Option<(usize, usize)> {
+    ACTIVE.get().then(|| TOTAL.get())
 }
 
 /// Run `f` and return its result with the most bytes it held live at once.
@@ -110,4 +125,12 @@ pub fn measure_retained<T>(f: impl FnOnce() -> T) -> (T, isize) {
     ACTIVE.with(|v| v.set(false));
     let (live, _) = LIVE.with(Cell::get);
     (out, live)
+}
+
+#[allow(dead_code, reason = "only tests with a destination layout use this helper")]
+pub fn measure_layout<T>(size: usize, align: usize, f: impl FnOnce() -> T) -> (T, usize, usize) {
+    assert!(LAYOUT_COUNT.with(|state| state.replace(Some((size, align, 0)))).is_none());
+    let out = f();
+    let (_, _, calls) = LAYOUT_COUNT.with(|state| state.replace(None)).unwrap();
+    (out, calls, calls * size)
 }

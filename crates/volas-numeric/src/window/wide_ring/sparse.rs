@@ -96,17 +96,11 @@ impl SparseSum {
         self.active
     }
 
-    /// Reserve an update's maximum transient live nodes. Only unbudgeted
-    /// windows may grow here; admitted windows use their already reserved slab.
-    pub(super) fn prepare(&mut self, growth_limit: Option<usize>) -> Result<(), SpillExhausted> {
-        let needed = self.cursor.live + UPDATE_NODES;
+    /// Prove the update fits in the already admitted sparse slab.
+    pub(super) fn prepare(&self) -> Result<(), SpillExhausted> {
+        let needed = self.cursor.live.checked_add(UPDATE_NODES).ok_or(SpillExhausted)?;
         if needed > self.arena.capacity() {
-            let max = growth_limit.unwrap_or(0);
-            if needed > max {
-                return Err(SpillExhausted);
-            }
-            let capacity = needed.max(self.arena.capacity() * 2).min(max);
-            self.arena.try_reserve_exact(capacity - self.arena.len()).map_err(|_| SpillExhausted)?;
+            return Err(SpillExhausted);
         }
         Ok(())
     }

@@ -51,6 +51,10 @@ impl Default for DispersionMoments {
 }
 
 impl DispersionMoments {
+    pub(crate) fn limbs(&self) -> (&[u64; FIRST_LIMBS], &[u64; SECOND_LIMBS]) {
+        (&self.sum, &self.square)
+    }
+
     pub(crate) const WORDS: usize = 2 * (FIRST_LIMBS + SECOND_LIMBS);
 
     pub(crate) fn update(&mut self, value: f64, enter: bool) {
@@ -87,6 +91,60 @@ impl DispersionMoments {
         let sum = expand_signed_words(&self.sum, -1074, budget)?;
         let squared = expand_signed_words(&self.square, -2148, budget)?;
         volas_numeric::window::UnanchoredVariance::try_read_wide_sums(&sum, &squared, count)
+    }
+}
+
+/// Exact removable first moments, squares, and cross-products of finite pairs.
+#[derive(Clone, Copy)]
+pub(crate) struct PairMoments {
+    first: [[u64; FIRST_LIMBS]; 2],
+    products: [[u64; SECOND_LIMBS]; 3],
+}
+
+impl Default for PairMoments {
+    fn default() -> Self {
+        Self { first: [[0; FIRST_LIMBS]; 2], products: [[0; SECOND_LIMBS]; 3] }
+    }
+}
+
+impl PairMoments {
+    pub(crate) const WORDS: usize = 2 * (2 * FIRST_LIMBS + 3 * SECOND_LIMBS);
+
+    pub(crate) fn read(words: Words<'_>) -> Option<Self> {
+        let mut state = Self::default();
+        let limbs = state.first.iter_mut().flatten().chain(state.products.iter_mut().flatten());
+        for (i, limb) in limbs.enumerate() {
+            let lo = u64::from(read_u32(words.get(2 * i))?);
+            let hi = u64::from(read_u32(words.get(2 * i + 1))?);
+            *limb = lo | (hi << 32);
+        }
+        Some(state)
+    }
+
+    pub(crate) fn write(&self, words: &mut [f64]) {
+        let limbs = self.first.iter().flatten().chain(self.products.iter().flatten());
+        for (&limb, pair) in limbs.zip(words.chunks_exact_mut(2)) {
+            pair.copy_from_slice(&[f64::from(limb as u32), f64::from((limb >> 32) as u32)]);
+        }
+    }
+
+    pub(crate) fn limbs(&self) -> (&[[u64; FIRST_LIMBS]; 2], &[[u64; SECOND_LIMBS]; 3]) {
+        (&self.first, &self.products)
+    }
+
+    pub(crate) fn update(&mut self, values: [f64; 2], enter: bool) {
+        let parts = values.map(volas_numeric::ieee::finite_parts);
+        for (slot, (word, exponent)) in parts.into_iter().enumerate() {
+            accumulate(&mut self.first[slot], u128::from(word), (exponent + 1074) as usize,
+                values[slot].is_sign_negative() == enter);
+        }
+        for (sum, [x, y]) in self.products.iter_mut().zip([[0, 0], [1, 1], [0, 1]]) {
+            let [(a, ae), (b, be)] = [parts[x], parts[y]];
+            accumulate(sum, u128::from(a) * u128::from(b), (ae + be + 2148) as usize,
+                (values[x].is_sign_negative() == values[y].is_sign_negative()) != enter);
+        }
+        #[cfg(volas_test_work)]
+        volas_numeric::exact::work::count_work(1);
     }
 }
 

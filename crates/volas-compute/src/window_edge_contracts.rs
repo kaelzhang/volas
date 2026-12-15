@@ -154,7 +154,7 @@ fn correl_sparse_recovery_keeps_linear_work() {
         (value, value)
     };
     let budget = volas_numeric::SpillBudget::new(1 << 20);
-    let mut recovery = SlidingPairState::with_budget(Some(&budget));
+    let mut recovery = SlidingPairState::with_budget(&budget);
     measure_statistic_work(16 * N, || {
         for i in 0..N {
             if i >= W {

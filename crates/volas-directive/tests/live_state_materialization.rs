@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use volas_compute::ring::{RingLayout, RingSnapshot};
-use volas_core::materialization::{MaterializationPlan, MemoryBudget};
+use volas_core::materialization::MemoryBudget;
 use volas_core::{Column, DataFrame, Scalar, VolasError};
 use volas_directive::live::{
     Anchors, CachePublication, CacheStates, Checkpoint, CheckpointBinding, CheckpointPhase,
@@ -121,7 +121,7 @@ fn make_ring_buffer(count: usize, value: f64) -> StateBuffer {
         kernel_words: count,
     }];
     frame
-        .advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |df, session| {
+        .advance_computed_in("ema", &mut volas_core::MemoryBudget::host_default(), |df, session| {
             session
                 .step_ring_words(
                     df,
@@ -427,7 +427,7 @@ fn a_cached_word_step_snapshots_the_live_state_until_publication() {
     let bar = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
     frame.append_folded(&bar, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let step = frame
-        .advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |df, session| {
+        .advance_computed_in("ema", &mut volas_core::MemoryBudget::host_default(), |df, session| {
             session
                 .step_words(df, |_, previous, _, next| {
                     assert_eq!(previous, [1.0]);
@@ -479,14 +479,15 @@ fn continuation_export_and_frozen_adoption_propagate_a_declined_workspace() {
      &mut volas_core::MemoryBudget::host_default());
     assert!(matches!(refused, Err(VolasError::ColumnNotFound(_))));
     frame.set_computed_pending("unknown", None, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let mut budget = volas_core::MemoryBudget::host_default();
     ALLOCATIONS.set(Allocations {
         fail_at: 1,
         ..Allocations::default()
     });
-    let result = frame.continuation();
+    let result = frame.continuation(&mut budget);
     ALLOCATIONS.set(Allocations::default());
     assert!(matches!(result, Err(VolasError::Memory(_))));
-    assert!(frame.continuation().unwrap().computed.is_empty());
+    assert!(frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().computed.is_empty());
 }
 
 #[test]
@@ -541,23 +542,14 @@ fn a_refused_word_session_copy_keeps_the_cached_column() {
         next[0] += 1.0;
         Ok(Some(Scalar::F64(next[0])))
     };
-    let workspace = || {
-        let mut budget = MemoryBudget::host_default();
-        let mut plan = MaterializationPlan::new("cache step fixture", 1);
-        let slot = plan.push_workspace(0, 8192);
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
-        workspace
-    };
+    let workspace = || MemoryBudget::with_cap(Some(8192));
     let steps = std::thread::spawn(move || {
         let (mut measured, _held) = make();
-        let workspace = workspace();
+        let mut budget = workspace();
         ALLOCATIONS.set(Allocations::default());
         assert_eq!(
             measured
-                .advance_computed_in("ema", &workspace, |df, s| s.step_words(df, step).map(drop))
+                .advance_computed_in("ema", &mut budget, |df, s| s.step_words(df, step).map(drop))
                 .unwrap(),
             Some(Scalar::F64(3.0))
         );
@@ -572,20 +564,20 @@ fn a_refused_word_session_copy_keeps_the_cached_column() {
     for fail_at in 1..=steps {
         std::thread::spawn(move || {
             let (mut frame, held) = make();
-            let before = format!("{:?}", frame.continuation().unwrap());
-            let workspace = workspace();
+            let before = format!("{:?}", frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap());
+            let mut budget = workspace();
             ALLOCATIONS.set(Allocations {
                 fail_at,
                 ..Allocations::default()
             });
-            let result = frame.advance_computed_in("ema", &workspace, |df, s| s.step_words(df, step).map(drop));
+            let result = frame.advance_computed_in("ema", &mut budget, |df, s| s.step_words(df, step).map(drop));
             ALLOCATIONS.set(Allocations::default());
             assert!(
                 matches!(result, Err(VolasError::Memory(_))),
                 "allocation {fail_at}: {result:?}"
             );
             assert_eq!(
-                format!("{:?}", frame.continuation().unwrap()),
+                format!("{:?}", frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap()),
                 before,
                 "allocation {fail_at}"
             );

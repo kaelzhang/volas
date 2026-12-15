@@ -208,3 +208,71 @@ def test_frame_describe_includes_the_same_numeric_bool_summary_as_series():
     assert actual.shape == (8, 1)
     assert actual['b'].to_list() == frame['b'].describe().to_list()
     assert actual['b'].loc['mean'] == 0.5
+
+
+@pytest.mark.parametrize('operation,values', [
+    ('var', [np.nan]),
+    ('std', [np.nan]),
+    ('sem', [np.nan]),
+    ('skew', [np.nan, 2.0]),
+    ('kurt', [3.0, None, np.nan, 1.0]),
+])
+def test_a_valid_nan_precedes_the_statistic_sample_minimum(operation, values):
+    frame = volas.DataFrame({'x': values})
+    series = getattr(frame['x'], operation)
+    columns = getattr(frame, operation)
+
+    assert np.isnan(series())
+    assert np.isnan(columns(axis=None))
+    result = columns()
+    assert result.isna().to_list() == [False]
+    assert result.isnan().to_list() == [True]
+
+    for opts in (
+        {'min_count': len(values) + 1},
+        {'min_count': len(values) + 1, 'nan_policy': 'raise'},
+        {'nan_policy': 'omit'},
+    ):
+        assert series(**opts) is volas.NA
+        assert columns(axis=None, **opts) is volas.NA
+        assert columns(**opts).isna().to_list() == [True]
+
+    if None in values:
+        assert series(skipna=False) is volas.NA
+        assert columns(axis=None, skipna=False) is volas.NA
+        assert columns(skipna=False).isna().to_list() == [True]
+
+    for reduce in (series, columns, lambda **opts: columns(axis=None, **opts)):
+        with pytest.raises(ValueError, match='reduction input contains NaN'):
+            reduce(nan_policy='raise')
+
+
+@pytest.mark.parametrize('operation', ['corr', 'cov'])
+def test_a_single_nan_pair_propagates_as_valid_nan(operation):
+    frame = volas.DataFrame({'x': [np.nan], 'y': [4.0]})
+    pair = getattr(frame['x'], operation)
+    matrix = getattr(frame, operation)
+
+    assert np.isnan(pair(frame['y']))
+    assert matrix()['x'].isna().to_list() == [False, False]
+    assert matrix()['x'].isnan().to_list() == [True, True]
+    assert matrix()['y'].isna().to_list() == [False, True]
+    assert matrix()['y'].isnan().to_list() == [True, False]
+    for opts in ({'min_count': 2}, {'min_count': 2, 'nan_policy': 'raise'}, {'nan_policy': 'omit'}):
+        assert pair(frame['y'], **opts) is volas.NA
+        assert matrix(**opts)['x'].isna().to_list() == [True, True]
+    with pytest.raises(ValueError, match='reduction input contains NaN'):
+        pair(frame['y'], nan_policy='raise')
+    with pytest.raises(ValueError, match='reduction input contains NaN'):
+        matrix(nan_policy='raise')
+
+
+@pytest.mark.parametrize('values,expected', [
+    ([np.finfo('float64').max, -np.finfo('float64').max], np.finfo('float64').max),
+    ([float.fromhex('0x0.0000000000001p-1022'), 0.0, 0.0], 0.0),
+    ([0.0, 1.0, 2.0], float.fromhex('0x1.279a74590331dp-1')),
+])
+def test_sem_rounds_the_final_result_at_the_edges_and_keeps_ordinary_rounding(values, expected):
+    frame = volas.DataFrame({'x': values})
+    for actual in (frame['x'].sem(), frame.sem().loc['x'], frame.sem(axis=None)):
+        assert float(actual).hex() == float(expected).hex()

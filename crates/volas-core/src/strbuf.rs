@@ -311,24 +311,19 @@ impl StrBuffer {
         let cells = self.len();
         let last = if replaces && cells > 0 { cells - 1 } else { cells };
         let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
-        self.offsets.is_reserved_from(last + 1, rows) && self.data.is_reserved_from(start, bytes)
+        !self.releases_empty_payload(rows, bytes, replaces)
+            && self.offsets.is_reserved_from(last + 1, rows)
+            && self.data.is_reserved_from(start, bytes)
     }
 
-    /// Bytes [`prepare_growth`](Self::prepare_growth) will require across offsets
-    /// and UTF-8 data (`0` when both buffers are already prepared).
-    #[cfg(test)]
-    pub(crate) fn growth_bytes(&self, rows: usize, bytes: usize, replaces: bool) -> Result<u128> {
-        let cells = self.len();
-        let last = if replaces && cells > 0 { cells - 1 } else { cells };
-        let offsets = self.offsets.growth_bytes(last + 1, rows)?;
-        let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
-        let data = self.data.growth_bytes(start, bytes)?;
-        Ok(offsets.saturating_add(data))
+    pub(crate) fn releases_empty_payload(&self, rows: usize, bytes: usize, replaces: bool) -> bool {
+        rows != 0 && bytes == 0 && !replaces && self.data.is_empty() && self.data.allocated_bytes() != 0
     }
 
     #[cfg(test)]
     pub(crate) fn prepare_growth(&mut self, rows: usize, bytes: usize, replaces: bool) -> Result<()> {
-        let needed = self.growth_bytes(rows, bytes, replaces)?;
+        let needed = crate::column::capacity::string_growth_layout(self, rows, bytes, replaces, false)?
+            .into_iter().map(|part| part.publication_bytes).sum();
         let mut budget = crate::MemoryBudget::host_default();
         let (plan, slot) = crate::MaterializationPlan::single(
             "column growth",
@@ -354,6 +349,10 @@ impl StrBuffer {
         let cells = self.len();
         let last = if replaces && cells > 0 { cells - 1 } else { cells };
         self.offsets.try_reserve_from_admitted(last + 1, rows, admitted, slot)?;
+        if self.releases_empty_payload(rows, bytes, replaces) {
+            self.data = Buffer::from_vec(Vec::new());
+            return Ok(());
+        }
         let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
         self.data.try_reserve_from_admitted(start, bytes, admitted, slot)
     }

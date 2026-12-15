@@ -335,7 +335,7 @@ fn streaming_mutations_refund_the_entire_shared_budget_on_drop() {
     let mom_ast = bind_live_frame(&live, &parse("mom:1").unwrap()).unwrap();
     let _ = live.cache_new("mom:1", &mom_ast, opts, &mut budget).unwrap();
     assert_eq!(budget.committed(), live.retained_bytes());
-    let _ = live.materialize_refresh("ema:3", &mut budget).unwrap();
+    let _ = live.materialize_refresh_with("ema:3", &mut budget, |_, cached, _| Ok(cached), |error| error).unwrap();
     assert_eq!(budget.committed(), live.retained_bytes());
     let _ = live
         .project_columns(&["close".into(), "ema:3".into()], None, &mut budget)
@@ -676,17 +676,17 @@ fn compact_and_replay_header_failures_leave_checkpoints_and_pending_unchanged() 
     )
     .unwrap();
     let before = live.frame().try_clone().unwrap();
-    let cont_before = live.continuation().unwrap();
+    let cont_before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut tight = MemoryBudget::with_cap(Some(128));
     let err = live.compact_to(6, &mut tight).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)));
     assert_eq!(tight.committed(), 0);
     assert!(live.frame().equals(&before));
-    assert_eq!(live.continuation().unwrap(), cont_before);
+    assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), cont_before);
     live.compact_to(8, &mut host).unwrap();
     let ast = bind_live_frame(&live, &parse("ema:3").unwrap()).unwrap();
     let r_before = live.frame().try_clone().unwrap();
-    let r_cont = live.continuation().unwrap();
+    let r_cont = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut saw_replay_oom = false;
     for cap in [0_u64, 64, 256, 512, 1024] {
         let mut b = MemoryBudget::with_cap(Some(cap));
@@ -696,7 +696,7 @@ fn compact_and_replay_header_failures_leave_checkpoints_and_pending_unchanged() 
             saw_replay_oom = true;
             assert_eq!(b.committed(), 0);
             assert!(live.frame().equals(&r_before));
-            assert_eq!(live.continuation().unwrap(), r_cont);
+            assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), r_cont);
         }
     }
     assert!(saw_replay_oom);
@@ -767,7 +767,7 @@ fn lazy_cache_and_explicit_install_admit_the_untracked_source() {
     let mut budget = MemoryBudget::with_cap(Some(32_767));
     let mut live = LiveFrame::new(data.try_clone().unwrap()).unwrap();
     let explicit = live.install_computed(name, (*node).clone(), Default::default(), &mut budget);
-    let lazy = live.materialize_refresh(name, &mut budget);
+    let lazy = live.materialize_refresh_with(name, &mut budget, |_, cached, _| Ok(cached), |error| error);
     let projected = live.project_columns(&[name.to_owned()], None, &mut budget);
     assert!(matches!(explicit, Err(VolasError::Memory(_))));
     assert!(matches!(lazy, Err(volas_directive::live::ServiceError::Core(VolasError::Memory(_)))));

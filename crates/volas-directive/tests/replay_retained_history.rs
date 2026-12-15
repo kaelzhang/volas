@@ -33,8 +33,8 @@ fn warming_integer_checkpoint() -> (LiveFrame, std::rc::Rc<volas_directive::Ast>
     let mut frame = checkpoints::retained(&full, 550);
     let reach = volas_directive::lookback::reach(&node);
     checkpoints::install_words(&mut frame, text, &node, values, [None, None], Vec::new());
-    let mut snapshot = frame.continuation().unwrap();
-    snapshot.source_history = full.continuation().unwrap().source_history;
+    let mut snapshot = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
+    snapshot.source_history = full.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
     snapshot.computed[0].since = 0;
     snapshot.computed[0].checkpoint = Some(point);
     let frame = LiveFrame::new(
@@ -74,7 +74,10 @@ fn cached_raw_and_deferred_replay_respect_the_request_cap() {
             frame
         } else { closes(640) };
         let values = execute(&source_raw, &node, Default::default()).unwrap();
-        let start = 550;
+        // A dense MAVP prefix wider than its capture bound is a malformed
+        // record. Keep the raw fixture inside warm-up and the typed fixture at
+        // the long cut that needs the dormant recursive period.
+        let start = if raw && text.starts_with("mavp") { 32 } else { 550 };
         let prefix = LiveFrame::new(source_raw.slice_data(0, 580).unwrap()).unwrap();
         let mut frame = checkpoints::retained(&prefix, start);
         checkpoints::install_words(
@@ -85,7 +88,7 @@ fn cached_raw_and_deferred_replay_respect_the_request_cap() {
             [None, None],
             Vec::new(),
         );
-        let mut carried = frame.continuation().unwrap();
+        let mut carried = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let end = start - lead;
         let data_rows = |first, last| {
             source_raw.names().iter()
@@ -97,7 +100,7 @@ fn cached_raw_and_deferred_replay_respect_the_request_cap() {
         }
         let metadata = &mut carried.computed[0];
         metadata.since = 0;
-        carried.source_history = prefix.continuation().unwrap().source_history;
+        carried.source_history = prefix.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
         metadata.checkpoint = if raw {
             Some(Checkpoint::with_raw_in(checkpoints::binding(&prefix, &node, 0, end), data_rows(0, end), &mut volas_core::MemoryBudget::host_default()).unwrap())
         } else {
@@ -137,22 +140,21 @@ fn cached_raw_and_deferred_replay_respect_the_request_cap() {
         frame.append_rows(&source_raw.slice_data(580, 640).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert_eq!(frame.lead_rows(), lead);
         assert!(frame.has_stale_computed());
-        let before = frame.continuation().unwrap();
+        let before = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let existing: Vec<_> = frame.frame().column(text).unwrap().as_f64().unwrap().iter().map(|v| v.to_bits())
             .collect();
-        let span = (30, frame.height(), 0);
         let cap = if lead == 0 { CheckpointRef::HEADER_BYTES as u64 + 32 } else { 4096 };
         let mut limited = MemoryBudget::with_cap(Some(cap));
-        let result = frame.replay_cached(text, &node, span, None, &mut limited);
+        let result = frame.refresh_cached(Some(text), &mut limited);
         assert!(matches!(result, Err(VolasError::Memory(_))), "{text}, lead {lead}, raw {raw}");
         assert_eq!(limited.committed(), 0);
-        assert_eq!(format!("{:?}", frame.continuation().unwrap()), format!("{before:?}"));
+        assert_eq!(format!("{:?}", frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap()), format!("{before:?}"));
         assert_eq!(
             frame.frame().column(text).unwrap().as_f64().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             existing
         );
 
-        frame.replay_cached(text, &node, span, None, &mut MemoryBudget::host_default()).unwrap();
+        frame.refresh_cached(Some(text), &mut MemoryBudget::host_default()).unwrap();
         let want = &values.as_f64().unwrap()[start..];
         assert!(
             frame.frame().column(text).unwrap().as_f64().unwrap().iter().zip(want)
@@ -272,7 +274,7 @@ fn recomputing_from_row_zero_retires_the_previous_historys_checkpoint() {
                 pending: None,
             },
          &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let continuation = frame.continuation().unwrap();
+    let continuation = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(continuation.computed[0].since, frame.origin());
     assert!(continuation.computed[0].checkpoint.is_none());
 }

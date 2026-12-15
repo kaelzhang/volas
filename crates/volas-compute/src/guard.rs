@@ -13,7 +13,7 @@
 //! A kernel writes its loop **once**, generic over [`RowGuard`], and runs it twice at
 //! most: first with [`Unguarded`] — every guard call is a constant, so it compiles to
 //! the plain sliding loop with no per-row branch — and only if a running sum ended
-//! non-finite again with [`NonFiniteRows`]. That check is exact: NaN is absorbing, and
+//! non-finite again with a guard that tracks the window. That check is exact: NaN is absorbing, and
 //! an infinity turns into `inf − inf = NaN` when it leaves, so a sum that ever absorbed
 //! a bad row is non-finite at the end. Clean data therefore costs nothing extra and is
 //! bit-identical to the unguarded loop.
@@ -57,35 +57,6 @@ impl RowGuard for Unguarded {
     #[inline(always)]
     fn counts(&self, _finite: bool) -> bool {
         true
-    }
-}
-
-/// Keep non-finite rows out of the running sums and count those inside the window.
-#[derive(Default)]
-pub(crate) struct NonFiniteRows(usize);
-
-impl RowGuard for NonFiniteRows {
-    #[inline]
-    fn enter(&mut self, finite: bool) -> bool {
-        if !finite {
-            self.0 += 1;
-        }
-        finite
-    }
-    #[inline]
-    fn leave(&mut self, finite: bool) -> bool {
-        if !finite {
-            self.0 -= 1;
-        }
-        finite
-    }
-    #[inline]
-    fn clean(&self) -> bool {
-        self.0 == 0
-    }
-    #[inline]
-    fn counts(&self, finite: bool) -> bool {
-        finite
     }
 }
 
@@ -455,6 +426,37 @@ pub(crate) fn finite_means(out: &[f64], first: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep non-finite rows out of the running sums and count those inside the window.
+    #[derive(Default)]
+    struct NonFiniteRows(usize);
+
+    impl RowGuard for NonFiniteRows {
+        #[inline]
+        fn enter(&mut self, finite: bool) -> bool {
+            if !finite {
+                self.0 += 1;
+            }
+            finite
+        }
+        #[inline]
+        fn leave(&mut self, finite: bool) -> bool {
+            if !finite {
+                self.0 -= 1;
+            }
+            finite
+        }
+        #[inline]
+        fn clean(&self) -> bool {
+            self.0 == 0
+        }
+        #[inline]
+        fn counts(&self, finite: bool) -> bool {
+            finite
+        }
+    }
+
+
 
     fn window_sums_pass<const K: usize>(
         n: usize, period: usize, order: Order, origin: usize,

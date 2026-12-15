@@ -226,6 +226,19 @@ pub fn admit_bytes(count: usize, bytes: u128, storage: &str) -> Result<()> {
     MemoryBudget::host_default().check_transient_str(count, bytes, storage)
 }
 
+/// Checked array shape for export. Even an empty array must be able to
+/// represent strides across its nonzero dimensions.
+#[doc(hidden)]
+pub fn checked_array_cells(shape: &[usize], itemsize: usize, role: &str) -> Result<usize> {
+    let stride = itemsize.max(1);
+    let bytes = shape.iter()
+        .filter(|&&dim| dim != 0)
+        .try_fold(stride, |bytes, &dim| bytes.checked_mul(dim))
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or_else(|| capacity_overflow(role))?;
+    Ok(if shape.contains(&0) { 0 } else { bytes / stride })
+}
+
 #[cold]
 #[inline(never)]
 #[doc(hidden)]

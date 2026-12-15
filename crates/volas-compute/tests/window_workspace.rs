@@ -609,3 +609,219 @@ fn named_window_operations_refuse_through_the_compute_request() {
         assert_eq!(budget.committed(), 0);
     }
 }
+
+
+mod least_squares_parameters {
+    use volas_compute::indicators;
+    use volas_compute::metadata::LinregLine;
+    use volas_compute::resume::StepOutcome;
+    use volas_compute::{IndicatorCodec, IndicatorKernel};
+    use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
+    use volas_core::{Column, MemoryBudget, VolasError};
+    use volas_compute::IndicatorOptions;
+
+    fn budget() -> MemoryBudget {
+        MemoryBudget::host_default()
+    }
+
+    fn ample_workspace() -> AdmittedWorkspace {
+        let mut plan = MaterializationPlan::new("indicator test", 1);
+        let slot = plan.push_workspace(0, 0);
+        let mut b = MemoryBudget::with_cap(Some(64 * 1024 * 1024));
+        let mut scope = b.scope();
+        let (admitted, ws) = plan.admit_with_conditional_workspace(&mut scope, slot).unwrap();
+        admitted.finish();
+        scope.commit();
+        ws
+    }
+
+    fn to_opt_f64(col: &Column) -> Vec<Option<f64>> {
+        (0..col.len()).map(|i| col.is_valid(i).then(|| col.get_f64(i))).collect()
+    }
+
+    #[test]
+    fn linearreg_family_rejects_period_below_two() {
+        let mut b = budget();
+        let opts = IndicatorOptions::default();
+        let col = Column::f64(vec![1.0, 2.0, 3.0]);
+        type BatchLinregFn = fn(&Column, usize, usize, IndicatorOptions, &mut MemoryBudget) -> volas_core::Result<Column>;
+        let batch_fns: [(&str, BatchLinregFn); 5] = [
+            ("linearreg", indicators::linearreg),
+            ("linearreg_slope", indicators::linearreg_slope),
+            ("linearreg_intercept", indicators::linearreg_intercept),
+            ("linearreg_angle", indicators::linearreg_angle),
+            ("tsf", indicators::tsf),
+        ];
+        let lines = [
+            LinregLine::Value,
+            LinregLine::Slope,
+            LinregLine::Intercept,
+            LinregLine::Angle,
+            LinregLine::Forecast,
+        ];
+        for period in [0usize, 1] {
+            for (name, f) in batch_fns {
+                assert!(
+                    matches!(f(&col, period, 0, opts, &mut b), Err(VolasError::Value(_))),
+                    "{name} batch must reject period {period}"
+                );
+            }
+            for line in lines {
+                assert!(
+                    matches!(
+                        IndicatorCodec::new(IndicatorKernel::LinearRegression { period, line }, opts),
+                        Err(VolasError::Value(_))
+                    ),
+                    "resume codec for {line:?} must reject period {period}"
+                );
+            }
+        }
+        let ws = ample_workspace();
+        for (line, (_, f)) in lines.into_iter().zip(batch_fns) {
+            let batch = to_opt_f64(&f(&col, 2, 0, opts, &mut b).unwrap());
+            let codec = IndicatorCodec::new(IndicatorKernel::LinearRegression { period: 2, line }, opts).unwrap();
+            let mut state = codec.capture(&[&col], 0, 0..2, &ws).unwrap();
+            let step = codec.advance_row(&mut state, 2, &[Some(3.0)], opts.window_clock, &ws).unwrap();
+            assert_eq!(step, StepOutcome::Value(batch[2]), "period 2 {line:?}");
+        }
+    }
+}
+
+
+mod extent_and_operand_admission {
+    use volas_compute::indicators::{self, CdpLine};
+    use volas_compute::window::{EwmMetric, WindowMetric, WindowRequest};
+    use volas_core::{Column, DType, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+    use volas_compute::{Clock, IndicatorOptions};
+
+    fn budget() -> MemoryBudget {
+        MemoryBudget::host_default()
+    }
+
+    #[test]
+    fn window_run_frame_supports_first_and_last_on_utf8_columns() {
+        let mut b = budget();
+        let col = Column::str(vec!["a".into(), "b".into(), "c".into()]);
+        let frame = DataFrame::new(vec!["s".into()], vec![col], None).unwrap();
+        for metric in [WindowMetric::First, WindowMetric::Last] {
+            let req = WindowRequest::Trailing {
+                window: 2,
+                min_periods: 1,
+                center: false,
+                metric,
+                options: ReductionOptions::default(),
+            };
+            let out = req.run_frame(&frame, &mut b).unwrap();
+            assert_eq!(out.height(), 3);
+            assert_eq!(out.width(), 1);
+        }
+    }
+
+    #[test]
+    fn window_peak_bytes_for_extent_does_not_overflow_on_huge_extent() {
+        for metric in [WindowMetric::Median, WindowMetric::Dev] {
+            let req = WindowRequest::Trailing {
+                window: usize::MAX,
+                min_periods: 1,
+                center: false,
+                metric,
+                options: ReductionOptions::default(),
+            };
+            let peak = req.peak_bytes_for_extent(usize::MAX, DType::F64, None).unwrap();
+            assert!(peak > 0);
+        }
+    }
+
+    #[test]
+    fn window_run_frame_rejects_paired_metrics_on_empty_dataframe() {
+        let mut b = budget();
+        let empty = DataFrame::new(vec![], vec![], None).unwrap();
+        for req in [
+            WindowRequest::Trailing {
+                window: 3, min_periods: 1, center: false, metric: WindowMetric::Corr,
+                options: ReductionOptions::default(),
+            },
+            WindowRequest::Trailing {
+                window: 3, min_periods: 1, center: false, metric: WindowMetric::Cov(1),
+                options: ReductionOptions::default(),
+            },
+            WindowRequest::Ewm {
+                alpha: 0.5, adjust: true, clock: Clock::Positions, min_periods: 1,
+                metric: EwmMetric::Corr, nan_policy: NanPolicy::Propagate,
+            },
+            WindowRequest::Ewm {
+                alpha: 0.5, adjust: true, clock: Clock::Positions, min_periods: 1,
+                metric: EwmMetric::Cov { bias: false }, nan_policy: NanPolicy::Propagate,
+            },
+        ] {
+            let err = req.run_frame(&empty, &mut b).unwrap_err();
+            assert!(matches!(err, VolasError::Value(_)), "expected Value error, got {err:?}");
+        }
+    }
+
+    #[test]
+    fn origin_overflow_returns_value_error_instead_of_panicking() {
+        let mut b = budget();
+        let raise = IndicatorOptions { nan_policy: NanPolicy::Raise, ..Default::default() };
+        let data = Column::f64(vec![1.0, f64::NAN]);
+        assert!(matches!(
+            indicators::sum(&data, 2, usize::MAX, raise, &mut b),
+            Err(VolasError::Value(_))
+        ));
+        let h = Column::f64(vec![2.0, 3.0]);
+        let l = Column::f64(vec![1.0, 2.0]);
+        let c = Column::f64(vec![1.5, 2.5]);
+        assert!(matches!(
+            indicators::cdp_from(&h, &l, &c, CdpLine::Cdp, usize::MAX, raise, &mut b),
+            Err(VolasError::Value(_))
+        ));
+    }
+}
+
+#[test]
+fn centered_extent_overflow_precedes_window_allocation() {
+    let request = WindowRequest::Trailing {
+        window: 3,
+        min_periods: 1,
+        center: true,
+        metric: WindowMetric::Mean,
+        options: ReductionOptions::default(),
+    };
+    assert!(matches!(request.peak_bytes_for_extent(usize::MAX, DType::F64, None), Err(VolasError::Overflow(_))));
+}
+
+#[test]
+fn borrowed_kurtosis_uses_the_caller_sized_normalization_buffer() {
+    let source = Column::f64(vec![0.0, 1.0, 2.0, 2.0_f64.powi(70)]);
+    let request = WindowRequest::Trailing {
+        window: 4,
+        min_periods: 4,
+        center: false,
+        metric: WindowMetric::Kurt,
+        options: ReductionOptions::default(),
+    };
+    let cap = request.peak_bytes(&source, None).unwrap() as u64;
+    let mut budget = MemoryBudget::with_cap(Some(cap));
+    let kurt = request.run(&source, None, &mut budget).unwrap();
+    assert!((0..3).all(|row| !kurt.is_valid(row)));
+    assert!(kurt.is_valid(3));
+    // At this scale the first three normalized observations approach zero.
+    // The four-point adjusted Fisher estimate of [0,0,0,1] is 4.
+    assert!((kurt.get_f64(3) - 4.0).abs() <= 2.0 * f64::EPSILON * 4.0);
+}
+
+#[test]
+fn historical_volatility_history_counts_infinite_returns_and_skips_generated_nan() {
+    use volas_compute::{IndicatorKernel, IndicatorOptions};
+
+    let prices = Column::f64(vec![-1.0, 1.0, f64::INFINITY, f64::INFINITY, 2.0, 0.0, 4.0, 8.0]);
+    let options = IndicatorOptions { nan_policy: NanPolicy::Omit, ..Default::default() };
+    let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+    let kernel = IndicatorKernel::HistoricalVolatility { period: 3, annualization: 1.0 };
+    // Returns at rows 2 and 4 are +inf and -inf. Row 3 is inf - inf.
+    assert_eq!(kernel.earliest_exact_row(&[&prices], 0..8, 2, options, &mut budget).unwrap(), 5);
+    let codec = volas_compute::IndicatorCodec::new(kernel, options).unwrap();
+    let output = codec.column(&[&prices], 0, &mut budget).unwrap();
+    assert!((0..7).all(|row| !output.is_valid(row)));
+    assert!(output.is_valid(7) && output.get_f64(7).is_nan());
+}

@@ -129,9 +129,13 @@ pub(crate) fn bounds(
         }
         return Ok(None);
     };
-    let w = w.into_positive("window")?;
+    let w = match w {
+        crate::convert::PyCount::Negative => 0,
+        count => count.into_non_negative("window")?,
+    };
     let lookback = match max_lookback {
         None => {
+            BoundedOptions::new(w, BoundedLookback::Count(0), options).map_err(pyerr)?;
             return Err(crate::errors::val_err(
                 "a windowed frame needs its lookback bound — pass max_lookback= \
                  (an int, or a list of directives to derive it from)",
@@ -140,19 +144,19 @@ pub(crate) fn bounds(
         Some(LookbackBound::Count(l)) => {
             BoundedLookback::Count(l.into_non_negative("max_lookback")?)
         }
-        Some(LookbackBound::Directives(inds)) => {
-            if inds.is_empty() {
-                return Err(crate::errors::val_err(
-                    "max_lookback=[] declares no directive — pass the directives the frame \
-                     computes, or an int (max_lookback=0 for none)",
-                ));
-            }
-            BoundedLookback::Directives(inds)
-        }
+        Some(LookbackBound::Directives(inds)) => BoundedLookback::Directives(inds),
     };
     BoundedOptions::new(w, lookback, options)
         .map(Some)
-        .map_err(pyerr)
+        .map_err(|err| match err {
+            volas_core::VolasError::Value(message) if message == "window lookback directives must not be empty" => {
+                crate::errors::val_err(
+                    "max_lookback=[] declares no directive — pass the directives the frame \
+                     computes, or an int (max_lookback=0 for none)",
+                )
+            }
+            err => pyerr(err),
+        })
 }
 
 impl PyDataFrame {

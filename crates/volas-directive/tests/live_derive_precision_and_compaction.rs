@@ -388,7 +388,7 @@ fn rows_by_position_continue_only_when_contiguous_in_order() {
     let run = df.slice_rows(4, 7, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((run.origin(), run.is_computed("ema")), (4, true));
     for positions in [&[4usize, 6][..], &[5, 4]] {
-        let new = LiveFrame::new(df.take_data(positions).unwrap()).unwrap();
+        let new = LiveFrame::new(df.take_data_in_budget(positions, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
         assert_eq!(new.origin(), 0);
         assert_eq!(new.frame().names(), &["close".to_string()]);
         assert_eq!(new.lead_rows(), 0);
@@ -488,7 +488,7 @@ fn a_lazy_anchor_keeps_its_borrowed_raw_rows_in_the_lead() {
     let plain = LiveFrame::new(tail.frame().try_clone().unwrap()).unwrap();
     let restored = plain
         .with_continuation(
-            tail.continuation().unwrap(),
+            tail.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(),
             |name| {
                 let m = meta(&tail, name);
                 Ok(((*m.directive).clone(), m.reach))

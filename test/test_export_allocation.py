@@ -331,8 +331,11 @@ def test_row_exports_are_catalogued_and_admitted(host_cap_library):
     # values and the dict's tables) does not, and is refused before it exists.
     results = _capped("""
         import pyarrow as pa
-        width = cap // 64
-        frame = volas.DataFrame.from_arrow(pa.table({f"column{j}": pa.array([j + 0.5]) for j in range(width)}), copy=False)
+        # Keep the Arrow import descriptors below the cap. Long names still
+        # make the boxed row dict exceed it even though the numeric row fits.
+        width = cap // 256
+        columns = {f"column{j}".ljust(180, "x"): pa.array([j + 0.5]) for j in range(width)}
+        frame = volas.DataFrame.from_arrow(pa.table(columns), copy=False)
         row = frame.iloc[0]
         def as_array(export):
             out = export()
@@ -341,7 +344,7 @@ def test_row_exports_are_catalogued_and_admitted(host_cap_library):
         report("to_dict", row._export_plan("to_dict"), lambda: as_array(row.to_dict))
     """, host_cap_library)
     by_name = {result["name"]: result for result in results}
-    assert by_name["to_numpy"]["refusal"] is None and by_name["to_numpy"]["plan"] == 8 * (by_name["to_numpy"]["cap"] // 64)
+    assert by_name["to_numpy"]["refusal"] is None and by_name["to_numpy"]["plan"] == 8 * (by_name["to_numpy"]["cap"] // 256)
     assert by_name["to_dict"]["plan"] > by_name["to_dict"]["cap"]
     assert by_name["to_dict"]["refusal"] is not None and "physical memory" in by_name["to_dict"]["refusal"]
 

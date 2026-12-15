@@ -6,7 +6,7 @@ use volas_core::{datetime, Tz};
 
 #[test]
 fn an_exact_float_epoch_does_not_allocate() {
-    let (ns, calls, bytes) = measure(|| datetime::epoch_to_ns_f64(1.25, "s").unwrap());
+    let (ns, calls, bytes) = measure(|| datetime::epoch_float_to_ns(1.25, datetime::EpochUnit::Seconds).unwrap());
     assert_eq!(ns, 1_250_000_000);
     assert_eq!(calls, 0, "{bytes} bytes allocated");
 }

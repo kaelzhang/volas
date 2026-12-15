@@ -33,9 +33,15 @@ pub(crate) fn string_growth_layout(
     let (offsets, data) = buffer.buffers();
     let last = written_from(buffer.len(), replaces);
     let start = offsets.get(last).map_or(data.len(), |&offset| offset as usize);
+    let payload = if buffer.releases_empty_payload(added, bytes, replaces) {
+        let (id, current) = resident_buffer(data);
+        AllocationGrowth::new(id, current, Some(0))
+    } else {
+        buffer_growth_layout(data, start, bytes, cloned)?
+    };
     Ok([
         buffer_growth_layout(offsets, last + 1, added, cloned)?,
-        buffer_growth_layout(data, start, bytes, cloned)?,
+        payload,
     ])
 }
 

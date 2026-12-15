@@ -1,15 +1,14 @@
 //! Budgeted branches of an open-period reduction.
 
 use super::*;
-use crate::forming_bar::{FoldAccount, RowLanding};
+use crate::forming_bar::{clone_frame, CheckpointLanding};
 use volas_core::{
-    column::fold::{ColumnFold, FoldCellValue, FoldValue},
+    column::fold::{ColumnFold, FoldCellValue},
     dataframe::FoldTargetPlan,
     materialization::{
         reservation_error,
         state::{share_bytes, StateShare},
     },
-    Scalar,
 };
 
 #[derive(Clone)]
@@ -73,7 +72,7 @@ impl FoldLayout {
         for (source, col) in self.source.iter().zip(rows.columns()) {
             let mut state = ColumnFold::new(source.dtype, source.op, self.options, &mut budget)?;
             for &row in prefix {
-                state.push(observation(col, row, source.op), &mut budget, |text, _| {
+                state.push(col.fold_value_at(row), &mut budget, |text, _| {
                     Ok(text)
                 })?;
             }
@@ -90,7 +89,7 @@ impl FoldLayout {
                 });
             }
             let mut curr_text = prev_text;
-            state.push(observation(col, last, source.op), &mut budget, |text, b| {
+            state.push(col.fold_value_at(last), &mut budget, |text, b| {
                 let retained = retain_text(text, b)?;
                 curr_text = Some(retained.clone());
                 Ok(retained)
@@ -240,7 +239,7 @@ impl CheckpointFold {
                     None,
                 ),
             };
-            let input = observation(&raw.columns()[from], raw_row, source.op);
+            let input = raw.columns()[from].fold_value_at(raw_row);
             state.push(input, &mut scope, |s, b| {
                 let retained = retain_text(s, b)?;
                 text = Some(retained.clone());
@@ -290,31 +289,18 @@ pub(crate) struct PreparedCheckpoint<'f, 'r> {
 }
 
 impl PreparedCheckpoint<'_, '_> {
-    #[cfg(test)]
-    pub(crate) fn land<T>(
-        self,
-        budget: &mut MemoryBudget,
-        reserve_raw: impl FnOnce(&mut MemoryBudget) -> Result<T>,
-    ) -> Result<T> {
-        self.land_checked(
-            budget, 0, |budget| reserve_raw(budget).map(|raw| (raw, 0)),
-            None, &mut |_, _| Ok(()), None::<fn(&DataFrame, &mut MemoryBudget) -> Result<()>>,
-        )
-    }
-
     pub(crate) fn land_checked<T, E: From<VolasError>>(
         self,
         budget: &mut MemoryBudget,
         raw_growth: u128,
         reserve_raw: impl FnOnce(&mut MemoryBudget) -> Result<(T, u128)>,
-        account: Option<FoldAccount<'_>>,
+        landing: CheckpointLanding<'_, E>,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
-        publish: Option<impl FnOnce(&DataFrame, &mut MemoryBudget) -> std::result::Result<(), E>>,
     ) -> std::result::Result<T, E> {
         const ROLE: &str = "forming bar";
         let Self { checkpoint, current, raw, ops, replace } = self;
         let mut resident = budget.scope();
-        if let Some(account) = &account {
+        if let CheckpointLanding::Reserved(account, _) = &landing {
             if !account.reservation.is_tracked_by(&resident) {
                 resident.charge_persistent(account.rows, account.resident, ROLE)?;
             }
@@ -326,8 +312,8 @@ impl PreparedCheckpoint<'_, '_> {
         let output = || values.iter().map(FoldCellValue::as_fold_value);
         let mut mat = MaterializationPlan::new("column write bytes", current.height());
         let mut current_plan = FoldTargetPlan::new(current, ops, output(), &mut mat)?;
-        let mut staged = if publish.is_some() || mat.peak_bytes() > 0 || current.columns().iter().any(Column::has_missing) {
-            Some(current.try_clone()?)
+        let mut staged = if landing.publishes() || mat.peak_bytes() > 0 || current.columns().iter().any(Column::has_missing) {
+            Some(clone_frame(current, &mut scope, "frame columns")?)
         } else {
             None
         };
@@ -341,11 +327,14 @@ impl PreparedCheckpoint<'_, '_> {
         let mut admitted = mat.admit(&mut scope)?;
         scope.check_transient(current.height(), raw_growth, ROLE)?;
         let (raw, raw_bytes) = reserve_raw(&mut scope)?;
-        let current_bytes = if let Some(draft) = &mut staged {
+        if let Some(draft) = &mut staged {
             current_plan.reserve(draft, ops, &mut admitted)?.land(output());
-            draft.allocated_bytes()
+        }
+        let current_bytes = if matches!(landing, CheckpointLanding::Reserved(..)) {
+            let candidate = staged.as_ref().unwrap_or(current);
+            DataFrame::allocated_union_bytes_in_budget([candidate], &mut scope)?
         } else {
-            current.allocated_bytes()
+            0
         };
 
         let mut direct = if staged.is_none() {
@@ -353,7 +342,7 @@ impl PreparedCheckpoint<'_, '_> {
         } else {
             None
         };
-        if let Some(account) = account {
+        if let CheckpointLanding::Reserved(account, publish) = landing {
             let previous = if replace {
                 checkpoint.previous.as_ref()
             } else {
@@ -391,24 +380,6 @@ impl PreparedCheckpoint<'_, '_> {
         }
         admitted.finish();
         Ok(raw)
-    }
-}
-
-impl<'f, 'r> AdmittedAppend<'f, 'r> {
-    pub(crate) fn into_landing(self) -> Result<RowLanding<'f, 'r>> {
-        RowLanding::new(self.frame, self.rows, self.plan)
-    }
-}
-
-fn observation(col: &Column, row: usize, op: CombineOp) -> FoldValue<'_> {
-    if op == CombineOp::Count {
-        if col.is_valid(row) {
-            FoldValue::Number(Scalar::Bool(true))
-        } else {
-            FoldValue::Missing
-        }
-    } else {
-        col.fold_value_at(row)
     }
 }
 

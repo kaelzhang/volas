@@ -383,7 +383,10 @@ pub(crate) fn hold_visible_slice(
     if visible == (0, physical_rows) {
         return Ok(None);
     }
-    MemoryReservation::try_reserve(budget, frame.height(), frame.allocated_bytes(), "frame slice bytes")
+    let bytes = volas_core::DataFrame::allocated_storage_bytes_in_budget(
+        frame.columns(), Some(frame.index().as_ref()), budget,
+    ).map_err(pyerr)?;
+    MemoryReservation::try_reserve(budget, frame.height(), bytes, "frame slice bytes")
         .map(Some)
         .map_err(pyerr)
 }
@@ -484,7 +487,7 @@ index = np.arange(65, dtype=np.int32)
                 (DatetimeParseErrors::Raise, FloatNaNMode::AsNA, masked_peak),
                 (DatetimeParseErrors::Raise, FloatNaNMode::Preserve, dense_peak),
             ] {
-                let target = Some(CastTarget::Ingest { unit: "ns", format: None, tz: &Tz::Utc, errors, nan_to_na });
+                let target = Some(CastTarget::Ingest { unit: volas_core::datetime::EpochUnit::Nanoseconds, format: None, tz: &Tz::Utc, errors, nan_to_na });
                 let plan = |cap| {
                     let budget = MemoryBudget::with_cap(Some(cap));
                     let (columns, labels) = FrameBudget::plan(&values, Some(&index), target, &names, None)?;

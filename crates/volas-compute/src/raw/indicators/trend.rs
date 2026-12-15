@@ -33,3 +33,5 @@ pub use volatility::*;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use stage::t3_activity;

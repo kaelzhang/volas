@@ -62,7 +62,7 @@ pub(super) fn wma_careful(
                 Some(spill),
             )?;
             if !(sum.is_exact() && wsum.is_exact()) {
-                let mut a = volas_numeric::window::SlidingWmaState::with_budget(Some(spill));
+                let mut a = volas_numeric::window::SlidingWmaState::with_budget(spill);
                 a.try_step(i, period, data)?;
                 *amort = Some(a);
             }
@@ -81,7 +81,7 @@ pub(super) fn wma_careful(
                 if m.is_finite() {
                     Ok(m)
                 } else {
-                    let mut a = volas_numeric::window::SlidingWmaState::with_budget(Some(spill));
+                    let mut a = volas_numeric::window::SlidingWmaState::with_budget(spill);
                     a.try_step(i, period, data)?;
                     let val = a.try_mean(denom)?;
                     *amort = Some(a);

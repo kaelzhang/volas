@@ -730,6 +730,7 @@ impl StateBuffer {
                     tails: node.tails,
                     positions: node.positions,
                     kernel: node.kernel,
+                    ..RingSeed::default()
                 };
             }
         } else if decode(

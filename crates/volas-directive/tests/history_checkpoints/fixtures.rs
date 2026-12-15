@@ -44,7 +44,7 @@ pub(crate) fn with_origin(df: DataFrame, origin: usize) -> LiveFrame {
     if origin == 0 {
         return live;
     }
-    let mut snapshot = live.continuation().unwrap();
+    let mut snapshot = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     snapshot.origin = origin;
     if height > 0 {
         let generation = snapshot.source_history.spans[0].generation;
@@ -224,7 +224,7 @@ pub(crate) fn resume_computed_value(
     name: &str,
     step: impl FnOnce(&LiveFrame, &[f64], usize, &mut [f64]) -> Result<Option<Scalar>>,
 ) -> Result<Option<Scalar>> {
-    df.advance_computed_in(name, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    df.advance_computed_in(name, &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         session.step_words(frame, step).map(drop)
     })
 }

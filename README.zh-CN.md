@@ -280,8 +280,8 @@ wf.ready          # True ——窗口首行位于 atr:14 的首个有效值处�
 
 有界窗口只持有最近的行，因此只在能精确计算的地方计算指标。每个 directive 属于三种**历史类别**之一（由命令表统一定义）：**第 1 类**只依赖一个尾部窗口、没有滑动累加器（`roc`、`llv`、`maxindex`、`willr`、`psy`、`close > open` 等）；**第 2 类**依赖尾部窗口上的滑动累加器（`ma`、`wma`、`boll`、`stddev`、`cci`、`mfi`、`linearreg` 等）；**第 3 类**依赖之前的每一行——递归、累积线或无界计数（EMA、Wilder 平滑、`obv`、`increase` 等）。一个 directive 取其各组成部分中最高的类别。
 
-- **声明的 directive**（`max_lookback=[...]`）在构造时基于完整历史计算并缓存。递归类 directive 的**检查点（checkpoint）**与追加续算使用同一份状态，保存每个有状态节点的内核状态、最后完整输入行及输出环。检查点随丢弃头部而前移；写入后从检查点重放整个 directive。默认观测时钟下缺失行输出 NA，递归状态停留在上一观测行；预热期间则保存原始输入行。声明的链式表达式（`'ema:5@(rsi:5)'`、`'ema:3 - ema:5'`、`'close > ema:20'`、`'ema:2@(maxindex:2)'`、`'close-ma:5+obv'`）在追加、压缩和可见行写入后仍与完整历史精确一致，带 `time_frame` 的窗口也一样。`crsi`、`stoch_momentum` 以及选择任意均线类型的复合均线命令也保存各阶段的续算状态，可直接声明在窗口 frame 上。
-- **构造之后才请求的 directive**（`wf[d]`、`wf[[...]]`、`wf.exec(d)`）只有在它属于第 1 类、且每行之前读取的行数不超过 `max_lookback` 时才会计算。第 2 类和第 3 类必须声明；构造之后再请求会报错，并给出两条正确的路径（对已经声明的 directive，`exec` 会提示读取它的列）：
+- **声明的 directive**（`max_lookback=[...]`）在构造时基于完整历史计算并缓存。递归类 directive 的**检查点（checkpoint）**与追加续算使用同一份状态，保存每个有状态节点的内核状态、最后完整输入行及输出环。检查点随丢弃头部而前移，写入后从检查点重放整个 directive。默认观测时钟下缺失行输出 NA，递归状态停留在上一观测行，预热期间则保存原始输入行。声明的观测窗口会保留各阶段续算所需的观测，即使对应行已经移出 frame。声明的链式表达式（`'ema:5@(rsi:5)'`、`'ema:3 - ema:5'`、`'close > ema:20'`、`'ema:2@(maxindex:2)'`、`'close-ma:5+obv'`）在追加、压缩和可见行写入后仍与完整历史精确一致，带 `time_frame` 的窗口也一样。`crsi`、`stoch_momentum` 以及选择任意均线类型的复合均线命令也保存各阶段的续算状态，可直接声明在窗口 frame 上。
+- **构造之后才请求的 directive**（`wf[d]`、`wf[[...]]`、`wf.exec(d)`）须属于第 1 类，且回看长度在 `max_lookback` 内。观测时钟下，即使回看长度符合约束，稀疏列也可能需要更早的有效观测。请求会使用保留行及其前导历史，所需观测已被丢弃时会抛出 `ValueError`。可以在构造时声明该 directive，或在有足够历史的无界 frame 上计算。第 2 类和第 3 类须在窗口构造时声明。对已声明的 directive，`exec` 会提示读取它的列。
 
 ```text
 ValueError: cannot compute 'ema:10' on this windowed frame: each of its values depends on every row before it, and the frame keeps only its last 50 rows. Declare it when constructing the frame — DataFrame(data, window=30, max_lookback=[..., 'ema:10']) — and read its column df['ema:10'], or compute it on an unbounded frame.
@@ -289,7 +289,7 @@ ValueError: cannot compute 'ema:10' on this windowed frame: each of its values d
 
 把一个 frame 复制进窗口（`DataFrame(df, window=..., max_lookback=...)`）时，它携带的缓存列只有在窗口能精确保持时才会保留（在 margin 之内，且不是没有携带状态能覆盖的递归）；否则构造报错。
 
-递归 `mavp` 的检查点会保留尚未使用的周期，有限价格的中间计算溢出时也可精确续算。参见[检查点与刷新成本](docs/directives.md#refresh-cost)。
+递归 `mavp` 的检查点会保留尚未使用的周期，有限价格的中间计算溢出时也可精确续算。参见[检查点与刷新成本](docs/directives.md#refresh-cost)。`rsv` 首个完整观测窗口之前的结果全部为 `volas.NA`。参见[指标参考](docs/indicators-volas.md)。
 
 整列赋值（`wf['x'] = values`，标量、数组或与可见行对齐的 Series）只写入可见行。隐藏余量中的历史精确转换为新值的 dtype，精度无法无损容纳时抛出 `PrecisionLossError`（`ValueError`），超出定宽范围时抛出 `OutOfBoundsError`（`OverflowError`），类型不兼容时抛出 `DTypeError`（`TypeError`），新列的隐藏行填为缺失。若有缓存 directive 已过期，覆盖窗口中的缓存列前须先调用 `fulfill()`。
 
@@ -459,7 +459,7 @@ raw = [c for c in df.columns if not df.is_computed(c)]  # ['open', 'high', 'low'
 
 `df.copy()`、`copy.copy(df)` 和 `copy.deepcopy(df)` 得到同一种独立副本：数据、缓存的 directive 列（仍然是缓存列，仍然增量刷新）以及 time-frame / 窗口状态都被保留。缓冲区采用写时复制，因此在任意一方被写入之前，复制的代价只有 O(列数)。
 
-`pickle` 把同样的内容带过进程边界（`multiprocessing`、`joblib`、磁盘缓存）。反序列化得到的 frame 拥有相同的数据、dtype、索引（类型、名字与时区）、time frame（包含未闭合周期的细粒度 bar）、窗口和缓存的 directive 列，并且像副本一样继续运行：向两者追加相同的 bar，得到逐位相同的值。`Series`、`Row` 和 `Timestamp` 会连同索引、标签和时区一起被 pickle。`volas.NA` 和 `TimeFrame` 经过 `pickle`、`copy.copy`、`copy.deepcopy` 之后仍是同一个对象，所以含有 `NA` 的单元格列表可以被复制和 pickle。即使 `df.head(k)` 或 `df.iloc[:k]` 截取的前几行里某些缓存 directive 仍处于预热期，也可以 pickle 往返，并在追加后继续计算这些列。
+`pickle` 可将受支持的状态带过进程边界（`multiprocessing`、`joblib`、磁盘缓存）。反序列化得到的 frame 保留数据、dtype、索引（类型、名字与时区）、time frame（包含未闭合周期的细粒度 bar）、窗口和缓存的 directive 列。向原对象和恢复后的对象追加相同的 bar，得到逐位相同的值。`Series`、`Row` 和 `Timestamp` 会连同索引、标签和时区一起被 pickle。`volas.NA` 和 `TimeFrame` 经过 `pickle`、`copy.copy`、`copy.deepcopy` 之后仍是同一个对象，所以含有 `NA` 的单元格列表可以被复制和 pickle。即使 `df.head(k)` 或 `df.iloc[:k]` 截取的前几行里某些缓存 directive 仍处于预热期，也可以 pickle 往返，并在追加后继续计算这些列。Python 解码后，volas 会检查记录格式、dtype、布局及缓存状态，并为恢复所需内存做预算检查。[恢复与异常](docs/dataframe-api.md#copying-and-pickling)
 
 ```py
 import copy, pickle
@@ -499,20 +499,20 @@ volas 无法得知你的各行数据是怎样产生的，因此依赖下面两�
 - **bar 以周期起点为标签**：`17:00`–`17:14:59` 的 `15m` bar 标为 `17:00`，绝不是周期终点。以终点时间标注的数据需要先自行平移。
 - **构造时的最后一行不能已经包含之后要 append 进来的更细 bar。** 在 `17:09:30` 取到的 `15m` 快照，再 append `17:05` 的 1m bar，这一分钟就会被计入两次。如果要用更细的 bar 继续一根尚未收口的 bar，请用 `cumulate` 从更细的历史数据构建 frame——这样它的未收口周期恰好保存着这些更细的 bar。
 
-详见[累积与 DatetimeIndex](docs/zh-CN/cumulation.md#累积与-datetimeindex)。
+详见[累积与 DatetimeIndex](docs/zh-CN/cumulation.md#累积与-datetimeindex)。<a id="read_csv"></a>
 
 ### read_csv(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None, *, nan_to_na=None) -> DataFrame
 
-顶层函数，把 CSV 文件读成 `DataFrame`，并逐列推断 dtype；它是一个快速的 pandas 子集 CSV 读取器。
+读取 CSV 并逐列推断 `DataFrame` 的 dtype。读回 volas 导出的文件时，适用[CSV 往返规则](docs/zh-CN/interop.md#csv-往返)。
 
 - **path** `str | os.PathLike` CSV 文件路径——字符串或任意 `os.PathLike`（例如 `pathlib.Path`）。
 - **sep?** `str | None = None` 字段分隔符必须是单字节字符，双引号、回车和换行均会抛出 `ValueError`。省略 `sep` 和 `delimiter` 时使用逗号。
 - **delimiter?** `str | None = None` 字段分隔符，指定时优先于 `sep`。
 - **header?** `bool = True` `True`（或省略）把第一行当作表头；`False` / `None` 表示无表头（列被命名为 `'0'`…`'n-1'`）。每个显式列名首次出现时保留原名，后续重复列依次使用可用的数字后缀，避开所有显式列名。例如，`a,a,a.1` 读作 `a,a.2,a.1`，`index_col='a.1'` 选中第三列。空表头在显式列名确定后使用 `Unnamed: {position}`（从零计数），如有冲突再加后缀。
-- **parse_dates?** `list[str] | None = None` 要解析成 datetime 列的列名，按其文本逐个解析（全部缺失的列会保留 datetime dtype，全部为 `volas.NA`）。
-- **index_col?** `str | int | None = None` 要移入行索引的列名或整数位置，在解析日期后应用。`False` 与 `None` 一样，保留所有数据列。`True` 抛出 `ValueError`。文件只有表头时返回空的 int64 索引，声明为日期的索引列则返回空的 `DatetimeIndex`。
-- **na_values?** `str | list[str] | None = None` 额外的缺失值标记。标记按单元格的原样匹配（与 pandas 一致）：首尾空白属于数据，所以 `" "` 单元格就是字符串 `" "`（并使该列成为文本列），除非把 `' '` 列在这里。数字和 bool 仍然在去掉首尾空白后读取。
-- **keep_default_na?** `bool = True` 同时把默认的 NA 标记也当作缺失。未被词表选中的浮点 NaN 文本默认有效。
+- **parse_dates?** `list[str] | None = None` 要按文本解析成 datetime 的列名。`NaT` 文本按大小写不敏感的方式读作缺失，全缺失的声明列仍保留 datetime dtype。日历文本与十进制纪元文本含有非零亚纳秒位时抛出 `PrecisionLossError`，同时越界时也适用。
+- **index_col?** `str | int | None = None` 在解析日期后，将指定列名或位置的列移入索引。`False` 与 `None` 保留所有列，并使用从零开始的位置索引。`True` 抛出 `ValueError`。文件只有表头时返回空的 int64 索引，声明为日期时返回空的 `DatetimeIndex`。受支持的索引 dtype 含缺失标签时抛出 `ValueError`。
+- **na_values?** `str | list[str] | None = None` 自定义缺失标记，按解引号后的字段精确匹配。首尾空白属于数据，数字和 bool 在去掉首尾空白后解析。空字段（含 `""`）始终是缺失。
+- **keep_default_na?** `bool = True` 将内置缺失标记与 `na_values` 取并集。设为 `False` 时仍识别空字段及自定义标记。未被选作缺失标记的浮点 NaN 文本默认有效。
 - **nan_to_na?** 仅限关键字 `bool | None = None`：设为 `True` 时将解析后的有效 NaN 转为 NA；默认（`None` 或 `False`）保留有效 NaN。
 - **tz?** `str | tzinfo | None = None` `index_col` datetime 的时区（时区名、`zoneinfo.ZoneInfo` 或任意 `tzinfo`）：一个*naive*日期字符串按 `tz` 读入（存为 UTC，索引被标记为 `tz`，`'UTC'` 也不例外，因此索引是 tz-aware 的）。该列也可以同时列在 `parse_dates` 里。参见[时区](#时区)。接受以下之一：
   - 一个固定 UTC 偏移，例如 `'+08:00'` / `'-05:00'`
@@ -539,7 +539,7 @@ df = read_csv('data.tsv', sep='\t', header=False,  # 无表头 -> '0'..'n-1'
 
 ### to_datetime(obj, unit='ns', format=None, *, errors='raise', nan_to_na=None) -> Series
 
-将数字 epoch 或时间文本转换成 datetime Series。NA 保持缺失。有效 NaN 时默认抛出 `InvalidCastValueError`（`ValueError`），小数秒超过纳秒精度（第 10 位起含非零数字）时抛出 `PrecisionLossError`（`ValueError`），单元格解析失败时抛出 `ValueError`，`errors="coerce"` 仅将这三种情况置为 NA；超范围纪元（含 `±inf`）在两种模式下均抛出 `OutOfBoundsError`（`OverflowError`）。先检查选项，再解析单元格。`nan_to_na=True` 可在解析前将有效 NaN 转为 NA。浮点 epoch 用 `to_datetime` 解析，原生浮点列的 datetime `astype` 会抛出 `TypeError`。
+将数字 epoch 或时间文本转换成 datetime Series。NA 保持缺失。`nan_to_na=True` 可在解析前将有效 NaN 转为 NA。浮点 epoch 用 `to_datetime` 解析，原生浮点列的 datetime `astype` 会抛出 `TypeError`。
 
 - **obj** 要转换的值：数值 epoch、datetime 字符串，或已经是 datetime 的 `Series`（原样返回）。
 - **unit?** `str = 'ns'` 用于**数值**输入的 epoch 单位（亚单位的小数部分会被保留，和 `pd.to_datetime` 一样）。为以下之一：
@@ -548,7 +548,7 @@ df = read_csv('data.tsv', sep='\t', header=False,  # 无表头 -> '0'..'n-1'
   - `'us'`——微秒
   - `'ns'`——纳秒（默认）
 - **format?** `str | None = None` 为**字符串**输入指定 `strftime` / `strptime` 格式，`None` 时自动推断。偏移量（`%z` / `%:z`）使值成为绝对时刻，可用 `Z` 表示 UTC，也可以直接接下一个格式字段。省略的日期字段取 `1900-01-01` 的对应值，省略的时间字段取零，`%I` 未配 `%p` 时按上午解析。两位年份在 69 处分界。`%s` 读取有符号的 epoch 秒，`%f`（以及自动推断、`%.f` / `%+` 的小数秒）读取秒的小数部分（`.5` 为半秒）：前九位及任意尾随零按精确值接受，第 10 位起含非零数字时抛出 `PrecisionLossError`（`ValueError`，`errors="coerce"` 下置为 NA），省略整秒时仍保留小数秒。`%f` 格式化时只输出六位，会截去亚微秒部分。要保留纳秒，请在完整日期、时间及所需的时区偏移格式中使用 `%9f` 或 `%.f`。`%Z`（时区*名字*）抛出 `ValueError`，请改用数字偏移量。
-- **errors?** 仅限关键字 `Literal["raise", "coerce"] = "raise"`：`"raise"` 在遇到有效 NaN 时抛出 `InvalidCastValueError`（`ValueError`）、小数秒第 10 位起含非零数字时抛出 `PrecisionLossError`（`ValueError`）、解析失败时抛出 `ValueError`；`"coerce"` 仅将这三种情况的单元格标记为 NA。超范围纪元（含 `±inf`）在两种模式下均抛出 `OutOfBoundsError`（`OverflowError`）。选项校验先于单元格解析。
+- **errors?** 仅限关键字 `Literal["raise", "coerce"] = "raise"`。`"raise"` 在遇到有效 NaN 时抛出 `InvalidCastValueError`（`ValueError`），有非零亚纳秒位时抛出 `PrecisionLossError`（`ValueError`），解析失败时抛出 `ValueError`。`"coerce"` 将这三种情况标记为 NA。日历文本与十进制纪元文本同时超出精度及范围时优先报告精度损失。其余越界纪元（含 `±inf`）在两种模式下均抛出 `OutOfBoundsError`（`OverflowError`）。选项校验先于单元格解析。
 - **nan_to_na?** 仅限关键字 `bool | None = None`：设为 `True` 时，在解析前将输入中的有效 NaN 转为 NA。
 
 带偏移（`…+08:00`）的字符串和数字 epoch 表示绝对瞬时。偏移可以跟在时间或日期之后（`2024-01-01+08:00`）。设为索引后，先用 `tz_localize('UTC')` 锚定瞬时，再用 `tz_convert` 选择显示时区。无偏移的字符串保留原挂钟字段，需要按当地挂钟时间解读时可直接使用 `tz_localize(zone)`。参见[时区](#时区)。
@@ -929,7 +929,7 @@ assert s.isnan().to_list() == [False, False, True]
 assert s.sum(nan_policy='omit') == 1.5
 ```
 
-默认归约跳过 NA，要求至少一个参与值，且传播有效 NaN。可用 `skipna`、`min_count`、`nan_policy` 调整。
+数值归约默认跳过 NA，要求至少一个参与值，并传播有效 NaN。先按 `skipna` 和 `min_count` 判定是否输出 NA，传播的有效 NaN 优先于统计量自身所需的最小样本数，例如样本方差的 `ddof + 1` 个观测值。相同顺序适用于协方差与相关系数的配对值。默认空归约输出 NA，`min_count=0` 时空求和及空求积分别输出 `0` 和 `1`。`count` 统计有效位，包含有效 NaN。
 
 **比较与逻辑**。比较中任一操作数是 NA 时，结果为布尔 NA。有效 NaN 按 IEEE 754 比较，只有 `!=` 返回真。`&` / `|` / `^` 的布尔结果遵循 Kleene 三值逻辑，`~NA` 仍为 NA。指令逻辑运算遵循 [Kleene 三值逻辑](#运算符)。布尔掩码只保留条件为真的行，`where` 和 `mask` 在条件未知处输出 NA。`bool(series)` 和 `bool(frame)` 都会抛出 `ValueError`。
 
@@ -946,7 +946,7 @@ volas 按第一性原理对转换、导入、导出及参数错误分类，并�
 | `VolasError` | `Exception` | 所有 volas 领域异常的统一基类。 |
 | `DTypeError` | `TypeError`, `VolasError` | 读取任何数据行之前即可判定的静态 dtype、schema 或参数类型不兼容：例如字符串列导出到数值 / bool / 时间目标（`Series` 与 `DataFrame` 一致；需先调用 `to_datetime`）、datetime 列导出到 `timedelta64` 目标、浮点或布尔列导出到 `datetime64` / `timedelta64` 目标、向 `Series.__arrow_c_array__` / `DataFrame.__arrow_c_stream__` 传入与数据不兼容的 Arrow `requested_schema`、含 NA 的整数或布尔列裸导出 NumPy（未提供 `na_value`）、数值/时间目标传入 `str` 或时间目标传入 `int` 等不兼容 `na_value`（含日历与定长 `timedelta64` 跨族不匹配）、浮点列用 `astype('datetime64[...]')` 或 datetime 列用 `astype('float64')` / `astype('float32')` 转换，或不支持的标量/列类型。 |
 | `UnsupportedDTypeError` | `DTypeError`（`TypeError`, `VolasError`） | 不支持的外部或请求 dtype / schema 类型，例如 `from_arrow` 收到不支持的 Arrow 列类型（如 `duration('s')`、`w:64`）或无法识别的 dtype 说明符。 |
-| `OutOfBoundsError` | `OverflowError`, `VolasError` | 有效数值的量级超出目标定宽表示范围：`±inf` 转整数、定宽整数溢出（`int32` / `int64`）、整数超出 `float16` 有限范围（`±65504`）、有限浮点超出 `float16` / `float32` 范围，以及 Arrow / datetime 时间戳单位换算溢出或触碰 `i64::MIN` `NaT` 哨兵。 |
+| `OutOfBoundsError` | `OverflowError`, `VolasError` | 行数、容量或存储布局超出可表示范围，或有效数值超出目标的定宽范围。包括 `±inf` 转整数、定宽整数溢出（`int32` / `int64`）、整数超出 `float16` 有限范围（`±65504`）、有限浮点超出 `float16` / `float32` 范围，以及时间戳单位换算溢出或触碰 `i64::MIN` `NaT` 哨兵。 |
 | `PrecisionLossError` | `ValueError`, `VolasError` | 有效数值无法无损表示为目标 dtype：整数写入浮点目标（统一适用于 `astype`、单元格写入、`to_numpy`、`fill_into`、`exec(dtype=)` 与默认导出）以及 datetime 纪元纳秒值导出到浮点目标（`to_numpy`、`fill_into`、默认导出；`astype` 对 datetime → 浮点在 dtype 级抛出 `DTypeError`）仅在目标浮点能精确容纳时才允许（`float64` 在 `±2**53`、`float32` 在 `±2**24`、`float16` 在 `±2**11` 内的所有整数均精确；在目标有限范围内需超过 53 / 24 / 11 位有效位时报错，例如 `2**60` → `float64` 被接受而 `2**53 + 1` 报错；整数超出 `float16` 有限范围 `±65504` 则抛出 `OutOfBoundsError`）；以及非整数浮点（如 `1.5`）精确转换为整数目标、时间单位换算产生亚单位余数（输入与导出/`na_value` 均适用）。范围内的浮点值向更窄浮点目标转换时保持 IEEE 最近值舍入（超出范围抛出 `OutOfBoundsError`），`-0.0` 转整数为 `0`。 |
 | `InvalidCastValueError` | `ValueError`, `VolasError` | 有效数值因非量级、非精度原因在目标定义域中非法，例如有效浮点 `NaN` 转换为整数或 `bool` dtype（`astype('bool')` 与 `to_numpy(dtype='bool')` 一致），或将非 ASCII 文本写入 NumPy `S` 字节串目标。 |
 | `DirectiveError` | `ValueError`, `VolasError` | directive 异常的基类（`DirectiveSyntaxError` 表示语法错误，`DirectiveValueError` 表示未知命令/列或非法参数）。 |

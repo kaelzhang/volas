@@ -224,28 +224,35 @@ impl MemoryBudget {
     /// Admit one shared state value directly on the caller's ledger.
     #[doc(hidden)]
     pub fn share_state<T>(&mut self, role: &'static str, resident: u128, value: T) -> Result<StateShare<T>> {
-        self.share_state_bytes(role, resident, share_bytes::<T>() as u128, value)
+        self.share_state_bytes(role, resident, 0, value)
     }
 
     /// Adopt an already allocated payload and give its shared owner the
     /// capacity credit for both the header and the vector.
     #[doc(hidden)]
     pub fn adopt_state_vec<T>(&mut self, role: &'static str, values: Vec<T>) -> Result<StateShare<Vec<T>>> {
-        let bytes = share_bytes::<Vec<T>>() as u128 + values.capacity() as u128 * size_of::<T>() as u128;
+        let bytes = values.capacity() as u128 * size_of::<T>() as u128;
         self.share_state_bytes(role, 0, bytes, values)
     }
 
     fn share_state_bytes<T>(
-        &mut self, role: &'static str, resident: u128, bytes: u128, value: T,
+        &mut self, role: &'static str, resident: u128, payload_bytes: u128, value: T,
     ) -> Result<StateShare<T>> {
+        let cold = self.state_capacity.is_none() && self.cold_bytes() == 0;
+        let header = StateShare::<T>::header_bytes(cold);
+        let bytes = payload_bytes + header as u128;
         self.check_transient(1, resident.saturating_add(bytes), role)?;
         let bytes = u64::try_from(bytes).map_err(|_| super::capacity_overflow(role))?;
-        if self.state_capacity.is_none() && self.cold_bytes() == 0 {
+        if cold {
             let ticket = Ticket::new();
             let state = StateShare::try_cold(value, ticket, bytes, role)?;
             self.cold_state = Some(ticket);
             return Ok(state);
         }
+
+        // Allocate the candidate before promoting a cold credit. A refusal of
+        // either allocation leaves the old credit and physical owner in place.
+        let state = StateShare::try_new(value, None, role)?;
         let capacity = self.state_capacity(role)?;
         let mut budget = Credit::reserve(&capacity, 1, bytes, resident, role)?;
         let charge = StateCharge {
@@ -253,7 +260,9 @@ impl MemoryBudget {
             _budget: Some(budget),
             _upstream: None,
         };
-        StateShare::try_new(value, Some(charge), role)
+        // SAFETY: The newly allocated state has not been shared or published.
+        unsafe { state.block().as_mut().charge = Some(charge) };
+        Ok(state)
     }
 }
 
@@ -489,13 +498,18 @@ impl StateReservation<'_> {
 
     #[doc(hidden)]
     pub fn alloc_vec<T>(&mut self, count: usize) -> Result<Vec<T>> {
-        let layout =
-            Layout::array::<T>(count).map_err(|_| reservation_error(count, self.workspace.role))?;
-        self.allocate(layout.size())?;
+        let role = self.workspace.role;
+        let layout = Layout::array::<T>(count).map_err(|_| super::capacity_overflow(role))?;
+        let bytes = layout.size();
+        self.allocate(bytes)?;
         let mut values = Vec::new();
-        values
-            .try_reserve_exact(count)
-            .map_err(|_| reservation_error(count, self.workspace.role))?;
+        let reserve = values.try_reserve_exact(count).map_err(|_| reservation_error(count, role))
+            .and_then(|()| self.allocate(values.capacity() * size_of::<T>() - bytes));
+        if let Err(error) = reserve {
+            self.pending -= bytes as u64;
+            self.unused += bytes as u64;
+            return Err(error);
+        }
         Ok(values)
     }
 
@@ -506,15 +520,25 @@ impl StateReservation<'_> {
 
     #[doc(hidden)]
     pub fn alloc_box<T>(&mut self, value: T) -> Result<Box<T>> {
+        let bytes = size_of::<T>() as u64;
         self.allocate(size_of::<T>())?;
-        try_box(value, self.workspace.role)
+        try_box(value, self.workspace.role).inspect_err(|_| {
+            self.pending -= bytes;
+            self.unused += bytes;
+        })
     }
 
     #[doc(hidden)]
     pub fn share<T>(&mut self, value: T) -> Result<StateShare<T>> {
         self.allocate(share_bytes::<T>())?;
-        let charge = self.charge();
-        StateShare::try_new(value, Some(charge), self.workspace.role)
+        let state = StateShare::try_new(value, None, self.workspace.role).inspect_err(|_| {
+            let bytes = share_bytes::<T>() as u64;
+            self.pending -= bytes;
+            self.unused += bytes;
+        })?;
+        // SAFETY: The newly allocated state has not been shared or published.
+        unsafe { state.block().as_mut().charge = Some(self.charge()) };
+        Ok(state)
     }
 
     #[doc(hidden)]
@@ -590,14 +614,6 @@ mod release_watch {
             .clone()
     }
 
-    pub(super) fn is_watched(id: usize) -> bool {
-        COUNT.load(Ordering::Relaxed) != 0
-            && table()
-                .lock()
-                .expect("release watcher lock")
-                .contains_key(&id)
-    }
-
     pub(super) fn notify(id: usize) {
         if COUNT.load(Ordering::Relaxed) == 0 {
             return;
@@ -644,6 +660,16 @@ impl<T> StateShare<T> {
         Layout::new::<ColdBlock<T>>()
     }
 
+    const fn header_bytes(cold: bool) -> usize {
+        if cold { Self::cold_allocation_layout().size() } else { share_bytes::<T>() }
+    }
+
+    /// Heap capacity of this share's owner, including a cold credit if present.
+    #[doc(hidden)]
+    pub fn allocated_header_bytes(&self) -> usize {
+        Self::header_bytes(self.0.addr().get() & COLD != 0)
+    }
+
     fn try_cold(value: T, ticket: Ticket, bytes: u64, role: &'static str) -> Result<Self> {
         let block = try_box(ColdBlock {
             credit: ColdCredit::new(ticket, bytes),
@@ -681,10 +707,6 @@ impl<T> StateShare<T> {
     fn charge(&self) -> Option<&StateCharge> {
         // SAFETY: This handle owns one live strong reference.
         unsafe { self.block().as_ref().charge.as_ref() }
-    }
-
-    pub(super) fn is_charged_to(&self, capacity: &StateShare<Capacity>) -> bool {
-        self.charged_bytes_on(capacity) != 0
     }
 
     pub(super) fn charged_bytes_on(&self, capacity: &StateShare<Capacity>) -> u128 {
@@ -775,10 +797,6 @@ impl<T> StateShare<T> {
     pub fn get_mut(&mut self) -> Option<&mut T> {
         // SAFETY: the handle is live. With one strong reference and an
         // exclusive borrow of it, no other handle or active borrow can exist.
-        #[cfg(any(test, volas_test_work))]
-        if release_watch::is_watched(self.identity()) {
-            return None;
-        }
         unsafe {
             let mut block = self.block();
             if block.as_ref().refs.load(Ordering::Acquire) == 1 {
@@ -849,4 +867,34 @@ fn zero_sized_state_allocations_and_debug_views_preserve_the_ledger() {
     assert_eq!(size_of_val(&*claim.alloc_box(()).unwrap()), 0);
     assert_eq!(budget.committed(), 0);
     assert!(format!("{budget:?}").contains("used: 0"));
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn observing_release_preserves_unique_mutation_and_real_aliasing() {
+        let mut budget = MemoryBudget::host_default();
+        let mut state = budget.share_state("watched state", 0, 7u64).unwrap();
+        let released = state.is_released();
+        assert_eq!(state.get_mut().map(|value| *value), Some(7));
+        *state.get_mut().unwrap() = 19;
+        let mut alias = state.clone();
+        assert!(state.get_mut().is_none());
+        assert!(alias.get_mut().is_none());
+        assert!(!released());
+        drop(state);
+        assert_eq!(alias.get_mut().map(|value| *value), Some(19));
+        assert!(!released());
+        assert_eq!(alias.try_unwrap().ok(), Some(19));
+        assert!(released());
+        assert_eq!(budget.committed(), 0);
+
+        let state = budget.share_state("watched state", 0, 23u64).unwrap();
+        let released = state.is_released();
+        drop(state);
+        assert!(released());
+        assert_eq!(budget.committed(), 0);
+    }
 }

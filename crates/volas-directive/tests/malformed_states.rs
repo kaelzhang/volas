@@ -250,7 +250,10 @@ fn a_chain_cursor_must_hold_at_least_one_row() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("alma:20@(ema:3)").unwrap();
     let raw = capture(&frame, &node, CUT, Default::default()).unwrap().unwrap();
-    assert!(raw.state.is_none() && raw.raw_rows == CUT);
+    assert!(raw.state.is_none() && raw.observation_positions().is_some());
+    assert!(valid(&node, &raw));
+    assert_eq!(raw.at + 1, CUT);
+    assert!(raw.raw_rows <= volas_directive::lookback::lookback(&node));
     let options = volas_compute::IndicatorOptions { window_clock: volas_compute::Clock::Positions, ..Default::default() };
     let checkpoint = capture(&frame, &node, CUT, options).unwrap().unwrap();
     assert!(valid(&node, &checkpoint));
@@ -394,7 +397,7 @@ fn an_early_mavp_chain_cursor_cannot_restart_a_later_suffix() {
 fn raw_checkpoint_replay_requires_the_full_prefix_even_with_an_empty_tail() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let _live = LiveFrame::new(frame.clone()).unwrap();
-    let node = parse("ema:5").unwrap();
+    let node = parse("ema:24").unwrap();
     let raw = frame.column("close").unwrap().clone();
     let valid = Checkpoint::with_raw_in(checkpoints::standalone_binding(&frame, &node, 0, 20), vec![("close".into(), raw.slice(0, 20).unwrap())], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(replay_in_budget(&frame, &node, &valid, 21, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());

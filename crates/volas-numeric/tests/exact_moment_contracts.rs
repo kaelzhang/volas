@@ -45,13 +45,13 @@ fn unanchored_variance_try_moment_matches_exact_wide_reference_across_mixed_scal
         series[14] = 12345.6789 - 1e-11;
         series[15] = 12345.6789;
 
-        let mut full = UnanchoredVariance::with_budget(Some(&budget));
+        let mut full = UnanchoredVariance::with_budget(&budget);
         for i in (window - 1)..series.len() {
             full.try_advance(i, window, series.len(), &|j| series[j]).unwrap();
             let got_full = full.try_moment().unwrap();
 
             let slice = &series[i + 1 - window..=i];
-            let mut solo = UnanchoredVariance::with_budget(Some(&budget));
+            let mut solo = UnanchoredVariance::with_budget(&budget);
             solo.try_advance(window - 1, window, slice.len(), &|j| slice[j]).unwrap();
             let got_solo = solo.try_moment().unwrap();
 
@@ -77,7 +77,7 @@ fn sliding_pair_moments_match_rational_populations_and_sample_covariances() {
     use volas_numeric::{SpillBudget, window::{PairStatistic, SlidingPairState}};
 
     let budget = SpillBudget::new(4 << 10);
-    let mut pair = SlidingPairState::with_budget(Some(&budget));
+    let mut pair = SlidingPairState::with_budget(&budget);
     pair.try_update((2.0, 6.0), true, true).unwrap();
     assert_eq!(pair.count(), 1);
     assert_eq!(pair.try_read(PairStatistic::Covariance(0)).unwrap(), 0.0);

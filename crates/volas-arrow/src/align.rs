@@ -86,16 +86,14 @@ fn role(dtype: &DataType) -> &'static str {
 /// stay where they lie (its views name them by position, not by the array's window).
 /// Nothing reads the result until the caller has validated it in full.
 pub(crate) fn realigned(data: &ArrayData, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<ArrayData> {
-    let mut children = Vec::new();
-    children.try_reserve_exact(data.child_data().len()).map_err(|e| VolasError::Memory(e.to_string()))?;
+    let mut children = volas_core::reserve_rows(data.child_data().len(), "Arrow alignment children")?;
     for child in data.child_data() {
         children.push(realigned(child, scratch, live)?);
     }
     let specs = layout(data.data_type()).buffers;
     let mut builder = data.clone().into_builder().child_data(children);
     if data.buffers().iter().zip(&specs).any(|(buffer, spec)| !borrowable(buffer, spec)) {
-        let mut buffers = Vec::new();
-        buffers.try_reserve_exact(data.buffers().len()).map_err(|e| VolasError::Memory(e.to_string()))?;
+        let mut buffers = volas_core::reserve_rows(data.buffers().len(), "Arrow alignment buffers")?;
         for (i, buffer) in data.buffers().iter().enumerate() {
             buffers.push(match specs.get(i) {
                 // a string view's data buffers, or a string's values: named by content

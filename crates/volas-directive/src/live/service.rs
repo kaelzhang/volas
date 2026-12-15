@@ -159,30 +159,112 @@ impl LiveFrame {
         self.cache_prepared_in(prepared, budget)
     }
 
-    /// Materialize a new directive or refresh a cached column within `budget`,
-    /// enforcing bounded-window admission inside [`LiveFrame`].
+    /// Present a single read before publishing any new or refreshed cache entry.
     #[doc(hidden)]
-    pub fn materialize_refresh(
+    pub fn materialize_refresh_with<T, E>(
         &mut self,
         name: &str,
         budget: &mut MemoryBudget,
-    ) -> std::result::Result<(CachedColumn, bool), ServiceError> {
-        let resolved = self.resolve_name(name)?;
-        match resolved {
-            ResolvedColumn::Column(name) => {
-                let (published, result) = self.refresh_cached_reporting(Some(&name), budget);
-                result?;
-                Ok((CachedColumn::Frame(name), published))
-            }
-            ResolvedColumn::New {
-                text,
-                directive,
-                storage,
-            } => {
-                self.check_bound_admission(&directive, &text)?;
-                Ok(self.cache_new(&storage, &directive, IndicatorOptions::default(), budget)?)
+        present: impl FnOnce(&Self, CachedColumn, &mut MemoryBudget) -> std::result::Result<T, E>,
+        map_err: impl FnMut(ServiceError) -> E,
+    ) -> std::result::Result<(T, bool), E> {
+        let mut map_err = map_err;
+        let resolved = self.resolve_name(name).map_err(|e| map_err(e.into()))?;
+        self.materialize_resolved_with(resolved, budget, present, map_err)
+    }
+
+    /// Present a Series to a holder whose fallible setup can finish before it
+    /// receives the Series. A full-height cache read can then refresh its sole
+    /// writable view before publishing a snapshot of the refreshed column.
+    #[doc(hidden)]
+    pub fn materialize_series_with<T, E>(
+        &mut self,
+        name: &str,
+        budget: &mut MemoryBudget,
+        prepare: impl FnOnce() -> std::result::Result<T, E>,
+        set_series: impl FnOnce(&mut T, Series),
+        mut map_err: impl FnMut(ServiceError) -> E,
+    ) -> std::result::Result<(T, bool), E> {
+        let resolved = self.resolve_name(name).map_err(|e| map_err(e.into()))?;
+        if let ResolvedColumn::Column(name) = &resolved {
+            if self.logical_range() == (0, self.height()) {
+                let position = self.require_column_pos(name).map_err(|e| map_err(e.into()))?;
+                let mut holder = prepare()?;
+                let changed = if self.stale_computed_names().any(|stale| stale == name) {
+                    let (changed, result) = self.refresh_cached_reporting(Some(name), budget);
+                    result.map_err(|e| map_err(e.into()))?;
+                    changed
+                } else {
+                    false
+                };
+                set_series(&mut holder, self.frame.series_at(position));
+                return Ok((holder, changed));
             }
         }
+        let mut holder = prepare()?;
+        let (series, changed) = self.materialize_resolved_with(
+            resolved,
+            budget,
+            |live, cached, scope| live.present_series(cached, scope).map_err(ServiceError::from),
+            |error| error,
+        ).map_err(map_err)?;
+        set_series(&mut holder, series);
+        Ok((holder, changed))
+    }
+
+    #[doc(hidden)]
+    pub fn present_series(&self, cached: CachedColumn, budget: &mut MemoryBudget) -> Result<Series> {
+        match cached {
+            CachedColumn::Frame(name) => {
+                let (start, len) = self.logical_range();
+                if (start, len) == (0, self.height()) {
+                    self.frame.series(name)
+                } else {
+                    self.project(std::slice::from_ref(&name), start, start + len, budget)?.series(name)
+                }
+            }
+            CachedColumn::Detached(name, col) => self.present_detached(name, col, budget),
+        }
+    }
+
+    fn materialize_resolved_with<T, E>(
+        &mut self,
+        resolved: ResolvedColumn,
+        budget: &mut MemoryBudget,
+        present: impl FnOnce(&Self, CachedColumn, &mut MemoryBudget) -> std::result::Result<T, E>,
+        mut map_err: impl FnMut(ServiceError) -> E,
+    ) -> std::result::Result<(T, bool), E> {
+        match &resolved {
+            ResolvedColumn::Column(name) if !self.stale_computed_names().any(|stale| stale == name) => {
+                return budget.transient(|scope| present(self, CachedColumn::Frame(name.clone()), scope))
+                    .map(|out| (out, false));
+            }
+            ResolvedColumn::New { text, directive, .. } => {
+                self.check_bound_admission(directive, text).map_err(|e| map_err(e.into()))?;
+            }
+            _ => {}
+        }
+        self.with_cache_projection(
+            budget,
+            move |candidate, workspace, replaced, original, map_err| {
+                let (cached, changed) = match resolved {
+                    ResolvedColumn::Column(name) => {
+                        let (changed, result) = candidate.refresh_cached_reporting(Some(&name), workspace);
+                        result.map_err(|e| map_err(e.into()))?;
+                        (CachedColumn::Frame(name), changed)
+                    }
+                    ResolvedColumn::New { directive, storage, .. } => candidate
+                        .cache_new(&storage, &directive, IndicatorOptions::default(), workspace)
+                        .map_err(|e| map_err(e.into()))?,
+                };
+                if changed {
+                    original.admit_replaced_cache(candidate, replaced, workspace)
+                        .map_err(|e| map_err(e.into()))?;
+                }
+                present(candidate, cached, workspace).map(|out| (out, changed))
+            },
+            map_err,
+        )
     }
 
     /// Evaluate `directive` over this frame's visible rows within `budget` without
@@ -196,20 +278,31 @@ impl LiveFrame {
     ) -> std::result::Result<Column, ServiceError> {
         let node = crate::parse(directive)?;
         let bound = super::bind_live_frame(self, &node)?;
-        let storage = crate::stringify(&bound);
+        self.evaluate_bound_visible_in(directive, &bound, options, budget)
+    }
+
+    #[doc(hidden)]
+    pub fn evaluate_bound_visible_in(
+        &self,
+        directive: &str,
+        bound: &crate::Ast,
+        options: IndicatorOptions,
+        budget: &mut MemoryBudget,
+    ) -> std::result::Result<Column, ServiceError> {
+        let storage = crate::stringify(bound);
         if self.is_computed(&storage) {
             self.require_cached_options(&storage, options)?;
         }
-        self.check_bound_admission(&bound, directive)?;
+        self.check_bound_admission(bound, directive)?;
         budget.transient(|scope| {
             self.admit_current_in(scope)?;
-            let lead = self.exact_visible_lead(&bound, options, scope)?;
+            let lead = self.exact_visible_lead(bound, options, scope)?;
             let input = lead.as_ref().unwrap_or(self);
             let resident = lead.as_ref().map_or(0, LiveFrame::materialized_lead_bytes);
             let (start, len) = self.logical_range();
             let visible = start + self.origin() - input.origin();
             let offset = if self.window().is_some() {
-                input.visible_suffix_start(&bound, visible, options, scope)?
+                input.visible_suffix_start(bound, visible, options, scope)?
             } else {
                 0
             };
@@ -222,7 +315,7 @@ impl LiveFrame {
             let (data, bytes) = slice.as_ref().map_or((input.frame(), 0), |(data, bytes)| (data, *bytes));
             let resident = resident.saturating_add(bytes);
             let col = crate::frame_runtime::execute_at_in(
-                input, data, offset, &bound, options, resident, scope,
+                input, data, offset, bound, options, resident, scope,
             )?;
             let start = visible - offset;
             if start == 0 && len == col.len() {
@@ -281,58 +374,94 @@ impl LiveFrame {
         if !changes_cache {
             return Ok((self.project(&names, start, start + len, budget)?, false));
         }
+        self.with_cache_projection(
+            budget,
+            |candidate, workspace, replaced, original, _| {
+                let mut mutated = false;
+                for entry in resolved {
+                    if let ResolvedColumn::New { directive, storage, .. } = entry {
+                        let (_, changed) = candidate.cache_new(&storage, &directive, options, workspace)?;
+                        if changed {
+                            original.admit_replaced_cache(candidate, replaced, workspace)?;
+                            mutated = true;
+                        }
+                    }
+                }
+                for name in &names {
+                    let (published, result) = candidate.refresh_cached_reporting(Some(name), workspace);
+                    result?;
+                    if published {
+                        original.admit_replaced_cache(candidate, replaced, workspace)?;
+                        mutated = true;
+                    }
+                }
+                let projected = candidate.project(&names, start, start + len, workspace)?;
+                Ok((projected, mutated))
+            },
+            |error| error,
+        )
+    }
+
+    fn with_cache_projection<T, E, M>(
+        &mut self,
+        budget: &mut MemoryBudget,
+        run: impl FnOnce(
+            &mut Self,
+            &mut MemoryBudget,
+            &mut volas_core::materialization::MemoryReservation,
+            &Self,
+            &mut M,
+        ) -> std::result::Result<(T, bool), E>,
+        mut map_err: M,
+    ) -> std::result::Result<(T, bool), E>
+    where
+        M: FnMut(ServiceError) -> E,
+    {
         let role = "live column projection";
         let covered = if self.reservation.is_tracked_by(budget) { self.reservation.bytes() } else { 0 };
         let peak = covered + budget.remaining();
-        let stage = self.reservation.stage_growth(budget, self.height(), peak, role)?;
+        let stage = self.reservation.stage_growth(budget, self.height(), peak, role)
+            .map_err(|e| map_err(e.into()))?;
         let mut workspace = stage.mutation_budget(budget, 0);
-        let (mut candidate, ()) = self.stage_mutation_in(&mut workspace, |_, _| Ok(()))?;
+        let (mut candidate, ()) = self.stage_mutation_in(&mut workspace, |_, _| Ok(()))
+            .map_err(|e| map_err(e.into()))?;
         let mut replaced = volas_core::materialization::MemoryReservation::untracked();
-        let mut projection_peak = |candidate: &Self, workspace: &mut MemoryBudget| {
-            replaced.try_resize(workspace, candidate.height(), self.projection_old_bytes(candidate), role)
-        };
-        let mut mutated = false;
-        for entry in resolved {
-            if let ResolvedColumn::New { directive, storage, .. } = entry {
-                let (_, changed) = candidate.cache_new(&storage, &directive, options, &mut workspace)?;
-                if changed {
-                    projection_peak(&candidate, &mut workspace)?;
-                    mutated = true;
-                }
-            }
-        }
-        for name in &names {
-            let (published, result) = candidate.refresh_cached_reporting(Some(name), &mut workspace);
-            result?;
-            if published {
-                projection_peak(&candidate, &mut workspace)?;
-                mutated = true;
-            }
-        }
-        let projected = candidate.project(&names, start, start + len, &mut workspace)?;
+        let (out, mutated) = run(&mut candidate, &mut workspace, &mut replaced, self, &mut map_err)?;
         if mutated {
             drop(replaced);
-            self.commit_staged_candidate(candidate, Some(stage), budget)?;
+            self.commit_staged_candidate(candidate, Some(stage), budget)
+                .map_err(|e| map_err(e.into()))?;
         }
-        Ok((projected, mutated))
+        Ok((out, mutated))
+    }
+
+    fn admit_replaced_cache(
+        &self,
+        candidate: &Self,
+        replaced: &mut volas_core::materialization::MemoryReservation,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        let bytes = self.projection_old_bytes(candidate, budget)?;
+        replaced.try_resize(budget, candidate.height(), bytes, "live column projection")
     }
 
     /// Source allocations that the unpublished candidate has replaced remain
     /// alive until the snapshot and the new holder can be published together.
-    fn projection_old_bytes(&self, candidate: &Self) -> u128 {
+    fn projection_old_bytes(&self, candidate: &Self, budget: &mut MemoryBudget) -> Result<u128> {
         let old_columns = self.frame.columns().iter()
             .chain(self.lead.iter().flat_map(super::lead::Lead::columns));
         let current_columns = || candidate.frame.columns().iter()
             .chain(candidate.lead.iter().flat_map(super::lead::Lead::columns));
         let index = Some(self.frame.index().as_ref());
-        let old_data = DataFrame::allocated_storage_bytes(old_columns.chain(current_columns()), index)
-            .saturating_sub(DataFrame::allocated_storage_bytes(current_columns(), index));
-        self.computed.iter().fold(old_data, |bytes, (name, old)| {
+        let old_data = DataFrame::allocated_storage_bytes_in_budget(
+            old_columns.chain(current_columns()), index, budget,
+        )?.saturating_sub(DataFrame::allocated_storage_bytes_in_budget(current_columns(), index, budget)?);
+        Ok(self.computed.iter().fold(old_data, |bytes, (name, old)| {
             let old_state = candidate.computed.get(name).map_or_else(|| old.retained_bytes(), |current| {
                 old.retained_with(current).saturating_sub(current.retained_bytes())
             });
             bytes.saturating_add(old_state)
-        })
+        }))
     }
 
     /// Wrap a detached column computation into a [`Series`] over this frame's logical row range.
@@ -368,8 +497,7 @@ impl LiveFrame {
         let Some(w) = self.window() else {
             return Ok(false);
         };
-        if self.frame.height() >= w.drop_bound() {
-            let keep = w.capacity();
+        if let Some(keep) = w.compaction_keep(self.height()) {
             self.compact_to(keep, budget)?;
             return Ok(true);
         }
@@ -493,11 +621,8 @@ impl LiveFrame {
             }
             next.observe_warmup(scope);
             if adds_rows {
-                if let Some(w) = next.window() {
-                    if next.frame.height() >= w.drop_bound() {
-                        let keep = w.capacity();
-                        next.compact_to_untracked(keep, scope)?;
-                    }
+                if let Some(keep) = next.window().and_then(|w| w.compaction_keep(next.height())) {
+                    next.compact_to_untracked(keep, scope)?;
                 }
             }
             let staged_tf = match tf.as_deref() {

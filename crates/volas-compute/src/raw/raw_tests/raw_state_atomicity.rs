@@ -323,3 +323,121 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
     }
     assert!(faults.is_empty(), "RecursivePpo panicked or partially wrote: {faults:?}");
 }
+
+mod preview_failures {
+    use crate::{indicators as prod, IndicatorCodec, IndicatorKernel};
+    use crate::raw::indicators::test_support::{budget as host_budget, col, prop_options, values as col_values};
+    use volas_core::materialization::MemoryBudget;
+    use volas_core::{Reduction, VolasError};
+    use crate::Clock;
+    use super::super::window_recovery_admission::{check_bits, encode_words, workspace};
+
+    #[test]
+    fn restoring_a_window_pass_reports_refusal_and_captures_points() {
+        let prices = (0..72).map(|i| 2.0_f64.powi(-1020 + (i % 35) * 60)).collect::<Vec<_>>();
+        let period = 36;
+        let rows = prices.len();
+        let result_bytes = rows as u128 * size_of::<f64>() as u128;
+        let pc = col(&prices);
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::WindowReduction { period, reduction: Reduction::Sum },
+            prop_options(),
+        ).unwrap();
+        let expected = col_values(codec.column(&[&pc], 0, &mut host_budget()).unwrap());
+
+        let tight = workspace(result_bytes as u64 + 512);
+        assert!(matches!(codec.capture_pass(&[&pc], 0, 0..rows, &[period], &tight), Err(VolasError::Memory(_))));
+
+        let ample = workspace(1 << 20);
+        let capture = codec.capture_pass(&[&pc], 0, 0..rows, &[period], &ample).unwrap();
+        check_bits(&col_values(capture.values), &expected);
+        assert!(capture.points.iter().any(|(end, _)| end == period));
+    }
+
+    #[test]
+    fn cmf_step_reports_memory_separately_from_state_decline() {
+        let high = [2.0; 4];
+        let low = [0.0; 4];
+        let close = [0.5, 1.25, 1.5, 0.5];
+        let volume = [f64::MAX; 4];
+        let period = 3;
+        let row = 2;
+        let cols = [col(&high), col(&low), col(&close), col(&volume)];
+        let refs = [&cols[0], &cols[1], &cols[2], &cols[3]];
+        let codec = IndicatorCodec::new(IndicatorKernel::ChaikinMoneyFlow { period }, prop_options()).unwrap();
+        let ample = workspace(1 << 20);
+        let mut state = codec.capture(&refs, 0, 0..row, &ample).unwrap();
+        let short = workspace(512);
+        let bar = [Some(high[row]), Some(low[row]), Some(close[row]), Some(volume[row])];
+        assert!(matches!(codec.advance_row(&mut state, row, &bar, Clock::Observations, &short), Err(VolasError::Memory(_))));
+        assert!(matches!(codec.restore(&[], &short), Err(VolasError::Value(_))));
+
+        let actual = crate::raw::raw_tests::unwrap_step(
+            codec.advance_row(&mut state, row, &bar, Clock::Observations, &ample).unwrap(),
+        ).unwrap();
+        let expected = col_values(prod::cmf(&cols[0], &cols[1], &cols[2], &cols[3], period, 0, prop_options(), &mut host_budget()).unwrap());
+        assert_eq!(actual.to_bits(), expected[row].to_bits());
+    }
+
+    #[test]
+    fn ordinary_warmup_can_publish_missing_values_and_terminal_states() {
+        let close = [1.0, 2.0, 1.0, 2.0];
+        let volume = [1.0; 4];
+        let cc = col(&close);
+        let vc = col(&volume);
+        let codec = IndicatorCodec::new(IndicatorKernel::VolumeRatio { period: 3 }, prop_options()).unwrap();
+        let captured = codec.capture_pass(&[&cc, &vc], 0, 0..4, &[], &workspace(1 << 20)).unwrap();
+        let vals = col_values(captured.values);
+        assert!(vals[..3].iter().all(|value| value.is_nan()));
+        assert!(vals[3].is_finite());
+        let expected = col_values(prod::vr(&cc, &vc, 3, 0, prop_options(), &mut host_budget()).unwrap());
+        check_bits(&vals, &expected);
+        assert!(!captured.after.is_empty());
+    }
+
+    #[test]
+    fn cmf_partial_window_admits_the_money_flow_term_before_publishing() {
+        let high = [f64::MAX; 2];
+        let low = [-f64::MAX; 2];
+        let close = [1.0; 2];
+        let volume = [f64::MAX; 2];
+        let period = 2;
+        let cols = [col(&high), col(&low), col(&close), col(&volume)];
+        let refs = [&cols[0], &cols[1], &cols[2], &cols[3]];
+        let codec = IndicatorCodec::new(IndicatorKernel::ChaikinMoneyFlow { period }, prop_options()).unwrap();
+        let ample = workspace(1 << 20);
+        let mut state = codec.capture(&refs, 0, 0..0, &ample).unwrap();
+        let bar0 = [Some(high[0]), Some(low[0]), Some(close[0]), Some(volume[0])];
+        assert!(matches!(codec.advance_row(&mut state, 0, &bar0, Clock::Observations, &workspace(0)), Err(VolasError::Memory(_))));
+        assert!(crate::raw::raw_tests::unwrap_step(codec.advance_row(&mut state, 0, &bar0, Clock::Observations, &ample).unwrap()).is_none());
+        let reference = codec.capture(&refs, 0, 0..1, &ample).unwrap();
+        check_bits(&encode_words(&codec, &state), &encode_words(&codec, &reference));
+
+        // Three structural columns fit, and no full window reaches the ratio ring.
+        let cap = 3 * high.len() as u64 * size_of::<f64>() as u64;
+        let output = prod::cmf(&cols[0], &cols[1], &cols[2], &cols[3], period + 1, 0, prop_options(), &mut MemoryBudget::with_cap(Some(cap)));
+        assert!(matches!(output, Err(VolasError::Memory(_))));
+    }
+
+    #[test]
+    fn vr_step_admits_its_sma_recovery_before_publishing() {
+        let close = [0.0, 1.0, 0.0, 0.0, 1.0];
+        let volume = [0.0, f64::MAX, f64::MAX / 4.0, f64::MAX / 4.0, f64::MAX];
+        let period = 4;
+        let row = 4;
+        let cc = col(&close);
+        let vc = col(&volume);
+        let codec = IndicatorCodec::new(IndicatorKernel::VolumeRatio { period }, prop_options()).unwrap();
+        let ample = workspace(1 << 20);
+        let mut state = codec.capture(&[&cc, &vc], 0, 0..row, &ample).unwrap();
+        let bar = [Some(close[row]), Some(volume[row])];
+        assert!(matches!(codec.advance_row(&mut state, row, &bar, Clock::Observations, &workspace(0)), Err(VolasError::Memory(_))));
+        let actual = crate::raw::raw_tests::unwrap_step(
+            codec.advance_row(&mut state, row, &bar, Clock::Observations, &ample).unwrap(),
+        ).unwrap();
+        let expected = col_values(prod::vr(&cc, &vc, period, 0, prop_options(), &mut host_budget()).unwrap());
+        assert!(expected[row].is_finite());
+        assert_eq!(actual.to_bits(), expected[row].to_bits());
+    }
+
+}

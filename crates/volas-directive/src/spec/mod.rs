@@ -172,6 +172,10 @@ const fn p2_req() -> Arg {
     Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(2) }
 }
 
+const fn min_req(min: usize) -> Arg {
+    Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(min) }
+}
+
 /// TA-Lib MA-type selector: 0 SMA, 1 EMA, 2 WMA, 3 DEMA, 4 TEMA, 5 TRIMA,
 /// 6 KAMA, 7 MAMA, 8 T3.
 const fn matype() -> Arg {
@@ -374,6 +378,7 @@ pub struct CommandSpec {
     projected_difference: bool,
     /// Fixed position-clock window (ignores `Clock::Observations`).
     position_clock: bool,
+    bounded_batch: bool,
     /// Subset of `series` slots actually read by this sub-command (`None` = all slots).
     read_slots: Option<(u8, std::num::NonZeroU8)>,
     /// The recursive command a line runs as under the given arguments, with its
@@ -401,6 +406,7 @@ impl CommandSpec {
             resume: Resume::Recompute,
             projected_difference: false,
             position_clock: false,
+            bounded_batch: false,
             read_slots: None,
             runs_as: None,
         }
@@ -507,6 +513,37 @@ impl CommandSpec {
         self
     }
 
+    pub(crate) fn bounded_batch(mut self) -> Self {
+        self.bounded_batch = true;
+        self
+    }
+
+    pub(crate) fn has_bounded_batch(&self) -> bool {
+        self.bounded_batch
+    }
+
+    /// Whether a batch output is exact from the trailing participating inputs.
+    pub(crate) fn bounded_window(&self, name: &str, args: &[ArgValue]) -> bool {
+        if self.has_bounded_batch() {
+            return true;
+        }
+        if self.history(args) != History::Window {
+            return match name {
+                "ma" => matches!(volas_compute::generic_ma_type(args[0].as_usize(), args[1].as_usize()), 0 | 2 | 5),
+                "wma" | "trima" => true,
+                _ => false,
+            };
+        }
+        self.emits_position() || self.uses_position_clock() || self.lookback_of(args) == 0
+            || matches!(name,
+                "cdp" | "pivot_points" | "tr" | "hhv" | "llv" | "minmax" | "donchian"
+                | "change" | "mom" | "roc" | "rocp" | "rocr" | "rocr100" | "willr"
+                | "alma" | "swma" | "aroon" | "aroonosc" | "midpoint" | "midprice"
+                | "psy" | "rci" | "pivothigh" | "pivotlow" | "chop" | "vortex"
+                | "brar" | "ichimoku" | "mike" | "rsv" | "stochf" | "style"
+            )
+    }
+
     pub(crate) fn uses_position_clock(&self) -> bool {
         self.position_clock
     }
@@ -608,4 +645,4 @@ pub use validation::{COMMANDS, canon_sub, is_command, normalize};
 
 mod table;
 
-pub use table::command_spec;
+pub use table::{canonical_outputs, command_spec};

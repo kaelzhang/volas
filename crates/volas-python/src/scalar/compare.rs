@@ -72,14 +72,16 @@ impl PyTimestamp {
                 let me = Py::new(py, PyTimestamp { ns: self.ns, tz: self.tz.clone() })?;
                 crate::sequence::admit_cells(cells, crate::sequence::LIST_SLOT, "NumPy values")?;
                 let flat = crate::array_like::ndarray_method(&base, "ravel", &[], None)?;
-                let mut out = volas_core::reserve_rows::<bool>(cells.unwrap_or(0), "NumPy values")
-                    .map_err(pyerr)?;
-                for item in flat.try_iter()? {
-                    if out.len() == out.capacity() {
-                        out.try_reserve(1)
-                            .map_err(|_| crate::errors::memory_err("out of memory while comparing NumPy values"))?;
-                    }
+                let cells = cells.ok_or_else(|| {
+                    pyerr(volas_core::materialization::capacity_overflow("NumPy comparison values"))
+                })?;
+                let mut out = volas_core::reserve_rows::<bool>(cells, "NumPy values").map_err(pyerr)?;
+                let mut items = flat.try_iter()?;
+                for item in items.by_ref().take(cells) {
                     out.push(operator.call_method1(name, (&me, item?))?.is_truthy()?);
+                }
+                if out.len() != cells || items.next().is_some() {
+                    return Err(crate::errors::val_err("NumPy array changed length during comparison"));
                 }
                 Ok(crate::numpy_array::from_vec(py, out)?.call_method1("reshape", (&shape,))?.unbind())
             }

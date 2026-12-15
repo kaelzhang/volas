@@ -106,6 +106,10 @@ impl StageSpecs {
                 let mut result = None;
                 let mut ready = true;
                 for index in 0..self.len() {
+                    #[cfg(volas_test_work)]
+                    if index != selected {
+                        volas_numeric::exact::work::count_unselected_mavp_work();
+                    }
                     let output = step(index, self.at(index), value)?;
                     ready &= output.is_some();
                     if index == selected {

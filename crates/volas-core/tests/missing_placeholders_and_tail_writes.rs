@@ -1,4 +1,4 @@
-//! Column placeholder and tail-write coverage edges.
+//! Missing column placeholders and writes that reach the tail.
 
 use volas_core::Column;
 

@@ -25,29 +25,47 @@ pub(super) enum PreparedFrameIndex {
 }
 
 #[doc(hidden)]
-pub struct PreparedRowAppend {
-    pub(super) index: PreparedFrameIndex,
+pub struct PreparedRowAppend<'frame, 'rows> {
+    frame: &'frame mut DataFrame,
+    rows: &'rows DataFrame,
+    leads: bool,
+    plan: RowPlan<'rows>,
+    storage: PreparedRowStorage,
+}
+
+struct PreparedRowStorage {
+    index: PreparedFrameIndex,
     columns: Vec<(usize, crate::Column)>,
     credit: MemoryReservation,
 }
 
-impl PreparedRowAppend {
+impl PreparedRowAppend<'_, '_> {
     /// Transfer the prepared allocation charge to a surrounding rollback scope.
     #[doc(hidden)]
     pub fn retain_prepared_charge(&mut self) {
-        std::mem::take(&mut self.credit).commit_to_plan();
+        std::mem::take(&mut self.storage.credit).commit_to_plan();
     }
 
-    pub(super) fn publish(self, frame: &mut DataFrame, writes_columns: bool) -> PreparedFrameIndex {
-        self.credit.commit_to_plan();
-        frame.install_staged_columns(self.columns);
-        if writes_columns {
+    /// Install the admitted buffers and land the bound rows.
+    #[doc(hidden)]
+    pub fn land(self) {
+        let Self { frame, rows, leads, plan, storage } = self;
+        let PreparedRowStorage { index, columns, credit } = storage;
+        credit.commit_to_plan();
+        frame.install_staged_columns(columns);
+        if plan.appended() != 0 || plan.replaces() {
             for column in &mut frame.columns {
                 column.mark_growth_prepared();
             }
         }
-        self.index
+        frame.land_rows(rows, leads, plan, index);
     }
+}
+
+/// A weak observer can prevent mutable Arc access even with one strong reference.
+/// Read weak count first so an upgrade cannot race a successful uniqueness check.
+pub(super) fn index_arc_is_exclusive(index: &Arc<Index>) -> bool {
+    Arc::weak_count(index) == 0 && Arc::strong_count(index) == 1
 }
 
 /// Growth slots priced from the actual values a fold will publish.
@@ -79,7 +97,7 @@ impl FoldTargetPlan {
             if !missing && col.growth_is_prepared(0, true) {
                 continue;
             }
-            let bytes = col.staged_growth_bytes_with(0, text_bytes, missing, true)?;
+            let bytes = col.staged_growth_bytes_with(0, text_bytes, missing, Some(!missing))?;
             if slots.len() == slots.capacity() {
                 slots
                     .try_reserve(1)
@@ -105,7 +123,7 @@ impl FoldTargetPlan {
         guard.staged = crate::reserve_rows(self.slots.len(), "staged fold columns")?;
         for &(dst, text_bytes, missing, slot) in &self.slots {
             if let Some(column) = guard.frame.columns[dst]
-                .stage_frame_growth_with(0, text_bytes, missing, true, admitted, slot)?
+                .stage_frame_growth_with(0, text_bytes, missing, Some(!missing), admitted, slot)?
             {
                 guard.staged.push((dst, column));
             }
@@ -142,32 +160,38 @@ impl Drop for FoldCleanup<'_> {
 
 impl DataFrame {
     /// Prepare column storage and index labels before publication.
+    ///
+    /// A prepared append can only land on the target it borrowed.
+    ///
+    /// ```compile_fail
+    /// use volas_core::{Column, DataFrame, MemoryBudget};
+    /// let mut target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
+    /// let mut other = target.clone();
+    /// let rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2])], None).unwrap();
+    /// let mut budget = MemoryBudget::host_default();
+    /// let (rows, leads, plan) = target.plan_append_in_window(&rows, 0, 0, &mut budget).unwrap();
+    /// let prepared = target.prepare_row_append(&rows, leads, plan, &mut budget).unwrap();
+    /// let (foreign_rows, foreign_leads, foreign_plan) =
+    ///     other.plan_append_in_window(&rows, 0, 0, &mut budget).unwrap();
+    /// other.commit_prepared_rows(&foreign_rows, foreign_leads, foreign_plan, prepared);
+    /// ```
     #[doc(hidden)]
-    pub fn prepare_row_append(
-        &mut self,
-        rows: &DataFrame,
+    pub fn prepare_row_append<'frame, 'rows>(
+        &'frame mut self,
+        rows: &'rows DataFrame,
         leads: bool,
-        plan: &RowPlan<'_>,
+        plan: RowPlan<'rows>,
         budget: &mut MemoryBudget,
-    ) -> Result<PreparedRowAppend> {
-        match plan {
-            RowPlan::Range(_) => {
-                let added = plan.appended();
-                self.prepare_row_storage(rows, leads, added, false, None, added != 0, budget)
-            }
-            RowPlan::Replacement(_) => self.prepare_row_storage(rows, leads, 0, true, None, false, budget),
-            RowPlan::Append(tail) => self.prepare_plan_append_with_budget(rows, leads, tail.as_plan(), budget),
-        }
-    }
-
-    pub(super) fn prepare_plan_append_with_budget(
-        &mut self,
-        rows: &DataFrame,
-        leads: bool,
-        plan: &AppendPlan<'_>,
-        budget: &mut MemoryBudget,
-    ) -> Result<PreparedRowAppend> {
-        self.prepare_row_storage(rows, leads, plan.appended(), plan.replaces(), Some(plan), false, budget)
+    ) -> Result<PreparedRowAppend<'frame, 'rows>> {
+        let added = plan.appended();
+        let replaces = plan.replaces();
+        let append = match &plan {
+            RowPlan::Append(tail) => Some(tail.as_plan()),
+            _ => None,
+        };
+        let extends_range = matches!(&plan, RowPlan::Range(_)) && added != 0;
+        let storage = self.prepare_row_storage(rows, leads, added, replaces, append, extends_range, budget)?;
+        Ok(PreparedRowAppend { frame: self, rows, leads, plan, storage })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -180,13 +204,13 @@ impl DataFrame {
         append: Option<&AppendPlan<'_>>,
         extends_range: bool,
         budget: &mut MemoryBudget,
-    ) -> Result<PreparedRowAppend> {
+    ) -> Result<PreparedRowStorage> {
         let writes_columns = added != 0 || replaces;
         let append = append.filter(|plan| self.index.append_mutates(plan));
         let stage_index = append.is_some_and(|plan| {
             !self.index.is_growth_prepared(plan)
         });
-        let shared_index = Arc::strong_count(&self.index) > 1;
+        let shared_index = !index_arc_is_exclusive(&self.index);
         let cols_ready = !writes_columns || self.columns.iter().enumerate().all(|(pos, col)| {
             col.growth_is_prepared(added, replaces)
                 && Self::source_of(&self.names[pos], pos, rows, leads)
@@ -199,13 +223,8 @@ impl DataFrame {
             ),
             (None, false) => PreparedFrameIndex::Unchanged,
         };
-        if cols_ready && !stage_index {
-            if shared_index && append.is_some() {
-                index = PreparedFrameIndex::Staged(
-                    Arc::new((*self.index).clone()), PreparedIndex::InPlace,
-                );
-            }
-            return Ok(PreparedRowAppend {
+        if cols_ready && !stage_index && !(shared_index && append.is_some()) {
+            return Ok(PreparedRowStorage {
                 index, columns: Vec::new(), credit: MemoryReservation::untracked(),
             });
         }
@@ -259,7 +278,7 @@ impl DataFrame {
             index = PreparedFrameIndex::Staged(Arc::new(candidate), prepared);
         }
         admitted.finish();
-        Ok(PreparedRowAppend { index, columns, credit })
+        Ok(PreparedRowStorage { index, columns, credit })
     }
 
     fn install_staged_columns(&mut self, staged: Vec<(usize, crate::Column)>) {

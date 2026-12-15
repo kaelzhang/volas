@@ -8,13 +8,13 @@ use volas_core::{
 };
 
 use crate::agg::AggSpec;
-use crate::time_frame::{period_key, TimeFrame};
+use crate::time_frame::{period_key, require_datetime, TimeFrame};
 
 use super::validate::{
     validate_empty_raw_seed_input, validate_open_bars_input, validate_seeded_grid_input,
 };
 use super::{
-    datetime_index_slice, FormingBar, FormingState, MemoryReservation, RestoredOpenMeta,
+    FormingBar, FormingState, MemoryReservation, RestoredOpenMeta,
     RunningAggregate,
 };
 
@@ -25,8 +25,9 @@ impl FormingBar {
         state: FormingState,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
+        let resident = state.allocation_bytes(None, None, budget)?;
         let reservation = MemoryReservation::try_reserve(
-            budget, state.rows(), state.retained_bytes(), "forming bar",
+            budget, state.rows(), resident, "forming bar",
         )?;
         Ok(Self { time_frame, spec, state, reservation })
     }
@@ -37,10 +38,10 @@ impl FormingBar {
     /// Returns an error if `budget` refuses the clone's retained bytes.
     pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let rows = self.state.rows();
-        let mut reservation =
-            MemoryReservation::try_reserve(budget, rows, self.retained_bytes(), "forming bar")?;
+        let resident = self.state.allocation_bytes(None, None, budget)?;
+        let mut reservation = MemoryReservation::try_reserve(budget, rows, resident, "forming bar")?;
         let state = budget.transient(|scope| self.state.try_stage(scope))?;
-        reservation.shrink_to(state.retained_bytes());
+        reservation.shrink_to(state.allocation_bytes(None, None, budget)?);
         Ok(Self { time_frame: self.time_frame, spec: self.spec.clone(), state, reservation })
     }
 
@@ -66,8 +67,9 @@ impl FormingBar {
     ) -> Result<Self> {
         let tz = validate_open_bars_input(&bars, &spec)?;
         let key = period_key(&bars, tf, &tz)?;
+        let resident = DataFrame::allocated_union_bytes_in_budget([&bars], budget)?;
         let mut reservation = MemoryReservation::try_reserve(
-            budget, bars.height(), bars.allocated_bytes(), "forming bar",
+            budget, bars.height(), resident, "forming bar",
         )?;
         let aggregate = budget.transient(|scope| {
             RunningAggregate::new_in_budget(&bars, &spec, tf, &tz, scope)
@@ -79,12 +81,22 @@ impl FormingBar {
             layout: None,
         };
         let count = state.rows();
-        let bytes = state.retained_bytes();
+        let bytes = state.allocation_bytes(None, None, budget)?;
         let staged = reservation.stage_growth(budget, count, bytes, "forming bar")?;
         reservation.commit_stage(staged, bytes, count, "forming bar")?;
         Ok(Self { time_frame: tf, spec, state, reservation })
     }
 
+    /// Attach a state whose schema and grid were admitted by the Cumulator.
+    pub(crate) fn from_admitted(
+        time_frame: TimeFrame,
+        spec: AggSpec,
+        state: FormingState,
+    ) -> Self {
+        Self { time_frame, spec, state, reservation: MemoryReservation::untracked() }
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_parts(
         tf: TimeFrame,
         spec: AggSpec,
@@ -114,12 +126,7 @@ impl FormingBar {
             }
             (None, None) => FormingState::Unseeded,
         };
-        Ok(Self {
-            time_frame: tf,
-            spec,
-            state,
-            reservation: MemoryReservation::untracked(),
-        })
+        Ok(Self::from_admitted(tf, spec, state))
     }
 
     /// Validate that every label of a strict `DatetimeIndex` is an exact
@@ -158,11 +165,7 @@ impl FormingBar {
         cumulators: &AggSpec,
         has_open: bool,
     ) -> Result<Option<i64>> {
-        let Some(tz) = main_tz else {
-            return Err(restore_mismatch(
-                "its frame has no DatetimeIndex (without NaT, in time order)",
-            ));
-        };
+        let tz = require_restored_zone(main_tz, "its frame has no DatetimeIndex")?;
         cumulators.check(empty_data)?;
         if has_open != has_rows {
             return Err(restore_mismatch(
@@ -180,11 +183,7 @@ impl FormingBar {
         meta: &RestoredOpenMeta<'_>,
         open_ts: impl Iterator<Item = i64>,
     ) -> Result<()> {
-        let Some(zone) = meta.open_tz else {
-            return Err(restore_mismatch(
-                "open-period bars require a DatetimeIndex (without NaT, in time order)",
-            ));
-        };
+        let zone = require_restored_zone(meta.open_tz, "open-period bars require a DatetimeIndex")?;
         let matching_schema = meta.open_names == meta.data_names
             && meta.data_dtypes.len() == meta.data_names.len()
             && meta.open_dtypes.len() == meta.open_names.len()
@@ -195,7 +194,7 @@ impl FormingBar {
                 .zip(meta.open_dtypes)
                 .all(|((name, &display), &raw)| {
                     let op = meta.spec.op_for(name);
-                    op.supports(raw) && display == op.result_dtype(raw)
+                    crate::agg::check_display_dtype(op, name, raw, display).is_ok()
                 });
         let mut cursor = meta.time_frame.period_cursor(meta.main_tz);
         let mut saw_any = false;
@@ -232,9 +231,7 @@ impl FormingBar {
         reservation: Option<MemoryReservation>,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        if datetime_index_slice(bars.index()).is_none() {
-            return Err(VolasError::Value("restored period bars need a DatetimeIndex".into()));
-        }
+        require_datetime(bars.index(), true, "restored period bars need a DatetimeIndex")?;
         let state = if bars.height() == 0 {
             validate_empty_raw_seed_input(&bars, &spec)?;
             FormingState::EmptySeed(bars)
@@ -249,7 +246,8 @@ impl FormingBar {
             FormingState::Open { bars, key, aggregate: None, layout: None }
         };
         let mut reservation = reservation.unwrap_or_else(MemoryReservation::untracked);
-        reservation.try_resize(budget, state.rows(), state.retained_bytes(), "forming bar")?;
+        let bytes = state.allocation_bytes(None, None, budget)?;
+        reservation.try_resize(budget, state.rows(), bytes, "forming bar")?;
         Ok(Self { time_frame: tf, spec, state, reservation })
     }
 
@@ -302,7 +300,7 @@ impl FormingBar {
         data: &DataFrame,
         budget: &mut MemoryBudget,
     ) -> Result<Option<Self>> {
-        if datetime_index_slice(data.index()).is_some() {
+        if data.index().is_strict_datetime() {
             self.reseeded(data, budget).map(Some)
         } else {
             Ok(None)
@@ -334,17 +332,22 @@ impl FormingBar {
         mapping: &HashMap<String, String>,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        let state = match &self.state {
-            FormingState::Unseeded => FormingState::Unseeded,
-            FormingState::EmptySeed(raw) => FormingState::EmptySeed(raw.rename(mapping)?),
-            FormingState::Open { bars, key, .. } => FormingState::Open {
-                bars: bars.rename(mapping)?,
-                key: *key,
-                aggregate: None,
-                layout: None,
-            },
+        let (state, spec) = match &self.state {
+            FormingState::Unseeded => (FormingState::Unseeded, self.spec.clone()),
+            FormingState::EmptySeed(raw) => {
+                let renamed = raw.rename(mapping)?;
+                let spec = self.spec.renamed(raw.names(), renamed.names());
+                (FormingState::EmptySeed(renamed), spec)
+            }
+            FormingState::Open { bars, key, .. } => {
+                let renamed = bars.rename(mapping)?;
+                let spec = self.spec.renamed(bars.names(), renamed.names());
+                (FormingState::Open {
+                    bars: renamed, key: *key, aggregate: None, layout: None,
+                }, spec)
+            }
         };
-        Self::from_state(self.time_frame, self.spec.renamed(mapping), state, budget)
+        Self::from_state(self.time_frame, spec, state, budget)
     }
 
     /// Move the open period's bars and empty seed into `data`'s timezone using `rezone`
@@ -399,6 +402,10 @@ impl FormingBar {
         };
         Self::from_state(self.time_frame, self.spec.clone(), state, budget).map(Some)
     }
+}
+
+fn require_restored_zone<'a>(zone: Option<&'a Tz>, role: &'static str) -> Result<&'a Tz> {
+    zone.ok_or_else(|| restore_mismatch(&format!("{role} (without NaT, in time order)")))
 }
 
 fn restore_mismatch(why: &str) -> VolasError {

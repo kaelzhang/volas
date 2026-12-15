@@ -335,6 +335,24 @@ pub(crate) fn admit_dtypes<'a>(
     Ok(())
 }
 
+/// Admit a fill before any row is read. A flexible descriptor defers conversion
+/// to its resolved width or unit but can already reject an incompatible scalar type.
+pub(crate) fn prepare_fill<'py>(
+    dtype: &Bound<'py, PyArrayDescr>,
+    fill: Option<&Bound<'py, PyAny>>,
+    infer: bool,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some(fill) = fill else { return Ok(None) };
+    if infer {
+        flexible::admit_static_fill(fill, dtype)?;
+        Ok(None)
+    } else if !dtype.has_subarray() && ExportTarget::of(dtype)? == ExportTarget::Object {
+        Ok(Some(fill.clone()))
+    } else {
+        flexible::admit_fill(fill, dtype).map(Some)
+    }
+}
+
 pub(crate) fn check_float(
     col: &Column,
     rows: std::ops::Range<usize>,

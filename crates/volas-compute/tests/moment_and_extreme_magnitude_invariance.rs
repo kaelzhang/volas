@@ -692,3 +692,57 @@ fn covariance_minimum_is_shared_by_missing_windows_and_continuations() {
         assert_eq!(output.is_valid(2).then(|| output.get_f64(2)), expected);
     }
 }
+
+#[test]
+fn signed_squeeze_compares_exact_widths_at_rounded_ties() {
+    use volas_compute::indicators::ttm_squeeze_on;
+
+    // Deviation is 1/4. The mean range is exactly 2, or 2 - 2^-53
+    // once one of the two lower endpoints advances by 2^-52.
+    for scale in [1.0, 2.0_f64.powi(1023), 2.0_f64.powi(-1022)] {
+        let high = Column::f64(vec![1.5 * scale; 3]);
+        let close = Column::f64(vec![0.25 * scale, 0.0, 0.5 * scale]);
+        for (delta, expected) in [(0.0, 0.0), (2.0_f64.powi(-52), 1.0)] {
+            let low = Column::f64(vec![-0.5 * scale, -0.5 * scale, (-0.5 + delta) * scale]);
+            let mut budget = MemoryBudget::with_cap(None);
+            let flag = ttm_squeeze_on(&high, &low, &close, 2, -1.0, -0.125, 0, Default::default(), &mut budget)
+                .unwrap();
+            assert_eq!(col_values(&flag), [None, None, Some(expected)], "scale {scale:e}");
+        }
+    }
+}
+
+#[test]
+fn squeeze_column_prices_only_its_serving_buffers_and_requires_a_regression_period() {
+    use volas_compute::indicators::{ttm_squeeze_momentum, ttm_squeeze_on};
+
+    let [high, low, close] = [2.0, 0.0, 1.0].map(|value| Column::f64(vec![value; 1024]));
+    let mut budget = MemoryBudget::with_cap(Some(40_000));
+    let on = ttm_squeeze_on(&high, &low, &close, 2, 1.0, 1.0, 0, Default::default(), &mut budget)
+        .unwrap();
+    assert!(col_values(&on)[2..].iter().all(|&value| value == Some(1.0)));
+    drop(on);
+    let momentum = ttm_squeeze_momentum(&high, &low, &close, 2, 0, Default::default(), &mut budget)
+        .unwrap();
+    assert!(col_values(&momentum)[2..].iter().all(|&value| value == Some(0.0)));
+
+    let committed = budget.committed();
+    assert!(matches!(
+        ttm_squeeze_momentum(&high, &low, &close, 1, 0, Default::default(), &mut budget),
+        Err(VolasError::Value(_))
+    ));
+    assert_eq!(budget.committed(), committed);
+}
+
+#[test]
+fn standard_deviation_rounds_a_subnormal_product_once() {
+    let multiplier = f64::from_bits(0x000a_0000_0000_0000);
+    let second = f64::from_bits(0x4000_0000_0000_0001);
+    // The exact deviation is 1 + 2^-52. The product is 5*2^49 + 5/8
+    // units of the smallest subnormal and rounds to the next unit.
+    let codec = IndicatorCodec::new(K::StandardDeviation { period: 2, multiplier }, Default::default()).unwrap();
+    let input = Column::f64(vec![0.0, second]);
+    let batch = codec.column(&[&input], 0, &mut MemoryBudget::with_cap(None)).unwrap();
+    assert_eq!(col_values(&batch), [None, Some(f64::from_bits(0x000a_0000_0000_0001))]);
+    assert_codec_paths_agree("subnormal deviation product", &codec, &[vec![0.0, second]], true);
+}

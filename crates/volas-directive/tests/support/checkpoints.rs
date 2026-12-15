@@ -18,7 +18,7 @@ pub fn with_origin(frame: DataFrame, origin: usize) -> LiveFrame {
     if origin == 0 {
         return live;
     }
-    let mut snapshot = live.continuation().unwrap();
+    let mut snapshot = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     snapshot.origin = origin;
     if height > 0 {
         let generation = snapshot.source_history.spans[0].generation;
@@ -43,7 +43,7 @@ pub fn binding(frame: &LiveFrame, node: &Ast, since: usize, end: usize) -> Check
 /// Use the source directory from the published snapshot to keep proof of the cut rows.
 pub fn retained(frame: &LiveFrame, cut: usize) -> LiveFrame {
     let rows = frame.frame().slice_data(cut, frame.height()).unwrap();
-    let mut snapshot = frame.continuation().unwrap();
+    let mut snapshot = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     snapshot.origin = frame.origin() + cut;
     LiveFrame::new(
         DataFrame::new(rows.names().to_vec(), rows.columns().to_vec(), Some((**rows.index()).clone()))
@@ -80,6 +80,23 @@ pub fn rebind(frame: &LiveFrame, node: &Ast, point: Checkpoint) -> Checkpoint {
     let b = point.binding();
     let key = checkpoint_key(node, |name| frame.frame().column(name).ok().map(Column::dtype)).unwrap();
     let bound = frame.checkpoint_binding(key, b.options, b.history_start, b.covered.end).unwrap();
+    if let Some(positions) = point.observation_positions() {
+        use volas_directive::live::ObservationGeneration;
+        let mut generations = Vec::<ObservationGeneration>::new();
+        let coordinates = positions.iter().chain(point.stage_history().iter().flat_map(|stage| &stage.positions));
+        for (slot, &row) in coordinates.enumerate() {
+            let token = frame.source_generation_at(row).unwrap();
+            if let Some(run) = generations.last_mut().filter(|run| run.token == token) {
+                run.end = slot + 1;
+            } else {
+                generations.push(ObservationGeneration { end: slot + 1, token });
+            }
+        }
+        return Checkpoint::with_window_history_in(
+            bound, point.raw.to_vec(), positions.to_vec(), point.stage_history().to_vec(),
+            generations, &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap();
+    }
     match point.state {
         Some(words) => Checkpoint::with_state_in(bound, words, &mut volas_core::MemoryBudget::host_default()).unwrap(),
         None => Checkpoint::with_raw_in(bound, point.raw.into_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap(),

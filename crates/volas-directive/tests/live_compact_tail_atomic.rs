@@ -146,7 +146,7 @@ fn a_declined_anchor_directory_leaves_compaction_unpublished() {
         .map(|at| state_at(&frame, "cache", at, vec![1.0]))
         .collect();
     frame.keep_computed_anchors_in("cache", points, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let before = frame.continuation().unwrap();
+    let before = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
 
     // The computed map reserves first, then the selected directory's workspace.
     let (result, fired) = fail_alloc(1, 1, || {
@@ -154,7 +154,7 @@ fn a_declined_anchor_directory_leaves_compaction_unpublished() {
     });
     assert!(fired);
     assert!(matches!(result, Err(VolasError::Memory(_))));
-    assert_eq!(frame.continuation().unwrap(), before);
+    assert_eq!(frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
     assert_eq!(frame.height(), count);
     assert_eq!(
         frame
@@ -621,7 +621,7 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
     };
     let reach_car = Reach {
         lookback: 5,
-        resume: 6,
+        resume: 14,
         continuation: 6,
         history: History::Recursive,
     };
@@ -687,7 +687,7 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
         .unwrap(),
         6,
     );
-    let ema_ast = (*parse("ema:5").unwrap()).clone();
+    let ema_ast = (*parse("ema:7").unwrap()).clone();
     let ema_key = volas_directive::exec::checkpoint_key(&ema_ast, |n| {
         raw_frame.frame().column(n).ok().map(Column::dtype)
     })
@@ -696,7 +696,7 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
         .unwrap();
     checkpoints::publish_fixture(&mut raw_frame, "ema_exact", ema_ast.clone(), reach_car)
         .unwrap();
-    let mut cont = raw_frame.continuation().unwrap();
+    let mut cont = raw_frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     cont.source_history.spans[0].rows.start = 0;
     let source = cont.source_history.generation_at(5).unwrap();
     cont.computed[0].since = 2;
@@ -726,7 +726,7 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
                 covered: 0..6,
                 phase: CheckpointPhase::Closed,
             },
-            vec![("tag".into(), Column::str(vec!["p".into(); 6]))], &mut volas_core::MemoryBudget::host_default())
+            vec![("close".into(), Column::f64(vec![1.0; 6]))], &mut volas_core::MemoryBudget::host_default())
         .unwrap(),
     );
     let mut restored = LiveFrame::new(

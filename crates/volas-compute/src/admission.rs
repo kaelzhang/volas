@@ -50,7 +50,7 @@ pub(crate) fn admit_wide_rings<const N: usize>(
     live: u128,
     role: &'static str,
 ) -> Result<([SlidingWideSum; N], u128)> {
-    if period == 0 || period as u64 > 1_u64 << f64::MANTISSA_DIGITS {
+    if period == 0 || period as u64 > volas_core::numeric::F64_EXACT_INT {
         return Err(VolasError::Value(format!("invalid {role} window")));
     }
     let overflow = || capacity_overflow(role);
@@ -77,6 +77,7 @@ pub(crate) fn admit_wide_spill(
 ) -> Result<SpillBudget> {
     Ok(SpillBudget::new(workspace.remaining_for(rows, live)?))
 }
+
 
 pub(crate) struct QuotientRecovery<const WEIGHTED: bool> {
     pub(crate) sum: SlidingQuotientSum<WEIGHTED>,

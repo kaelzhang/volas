@@ -12,7 +12,7 @@ use volas_core::{Column, DType, ErrorKind, VolasError};
 use volas_directive::exec::{validate_checkpoint_record, validate_state_record_by};
 use volas_directive::live::{
     BoundStateWords, Carried, Checkpoint, CheckpointBinding, CheckpointPhase, ComputedContinuation,
-    GenerationSpan, LiveContinuation, SourceGeneration, SourceHistory, StageHistory, StateBuffer,
+    GenerationSpan, LiveContinuation, ObservationGeneration, SourceGeneration, SourceHistory, StageHistory, StateBuffer,
 };
 use volas_directive::Ast;
 
@@ -219,6 +219,10 @@ pub(crate) fn write_computed<'py>(
                 record.set_item("columns", named_columns(py, &point.raw)?)?;
                 if let Some(positions) = point.observation_positions() {
                     record.set_item("positions", PyList::new(py, positions.iter().copied())?)?;
+                    record.set_item("generations", PyList::new(py, point.observation_generations().iter().map(|run| {
+                        let [hi, lo, serial] = run.token.words();
+                        (run.end, (hi, lo, serial))
+                    }))?)?;
                 }
                 if !point.stage_history().is_empty() {
                     let stages = point.stage_history().iter().map(|stage| {
@@ -333,11 +337,13 @@ impl<'py> LostPlan<'py> {
 struct RawPlan<'py>(Vec<(String, ColumnPlan<'py>)>);
 
 impl<'py> RawPlan<'py> {
+    #[expect(clippy::too_many_arguments, reason = "raw checkpoint preflight needs schema, extent, clock and budget")]
     fn admit(
         state: &Bound<'py, PyAny>,
         node: &Ast,
         options: IndicatorOptions,
         raw_rows: usize,
+        packed: bool,
         column: &str,
         history_dtypes: &HashMap<&str, DType>,
         budget: &mut PickleBudget,
@@ -378,6 +384,9 @@ impl<'py> RawPlan<'py> {
         // carries no buffers, so charge its replay working set against the shared budget
         // directly. A backed checkpoint reserves room beside all restored buffers.
         if pairs.is_empty() {
+            if packed {
+                return Ok(RawPlan(Vec::new()));
+            }
             budget.charge(
                 raw_rows,
                 volas_directive::exec::DirectiveExecPlan::raw_replay_working_plan(node, raw_rows)
@@ -398,12 +407,14 @@ impl<'py> RawPlan<'py> {
                 return Err(refuse());
             }
         }
-        budget.require_workspace(
-            raw_rows,
-            volas_directive::exec::DirectiveExecPlan::raw_replay_working_plan(node, raw_rows)
-                .peak_bytes(),
-            "checkpoint raw rows",
-        )?;
+        if !packed {
+            budget.require_workspace(
+                raw_rows,
+                volas_directive::exec::DirectiveExecPlan::raw_replay_working_plan(node, raw_rows)
+                    .peak_bytes(),
+                "checkpoint raw rows",
+            )?;
+        }
         Ok(RawPlan(planned))
     }
 
@@ -518,12 +529,21 @@ fn admit_positions(
 }
 
 fn admit_stages<'py>(
-    value: &Bound<'py, PyAny>, node: &Ast, binding: &CheckpointBinding, budget: &mut PickleBudget,
+    value: &Bound<'py, PyAny>,
+    node: &Ast,
+    binding: &CheckpointBinding,
+    budget: &mut PickleBudget,
 ) -> PyResult<Vec<StagePlan<'py>>> {
+    use volas_directive::CheckpointStageLayout;
+
     let items = value.cast_exact::<PyList>()?;
-    let limits = || volas_directive::exec::checkpoint_stage_lookbacks(node, binding.options);
-    let count = limits().count();
     let invalid = || malformed("invalid checkpoint window stages");
+    let covered = binding.covered.len();
+    let mut count = 0usize;
+    volas_directive::exec::checkpoint_stage_lookbacks(node, binding.options, covered, |_| {
+        count += 1;
+        Ok::<_, PyErr>(())
+    })?;
     if count == 0 || count != items.len() {
         return Err(invalid());
     }
@@ -532,17 +552,27 @@ fn admit_stages<'py>(
     ))?;
     budget.charge(count, count as u128 * size_of::<StagePlan<'_>>() as u128, "checkpoint stage decoding")?;
     let mut stages = volas_core::reserve_rows(count, "checkpoint stage decoding").map_err(pyerr)?;
-    for (offset, limit) in limits().enumerate() {
-        let item = items.get_item(count - offset - 1)?;
-        let (positions, input): (Bound<'py, PyAny>, Bound<'py, PyAny>) = item.cast_exact::<PyTuple>()?.extract()?;
+    volas_directive::exec::checkpoint_stage_lookbacks(node, binding.options, covered, |layout| {
+        let item = items.get_item(stages.len())?;
+        let (positions, input): (Bound<'py, PyAny>, Bound<'py, PyAny>) =
+            item.cast_exact::<PyTuple>()?.extract()?;
+        let limit = match &layout {
+            CheckpointStageLayout::Window(limit) => *limit,
+            CheckpointStageLayout::State(_) => 0,
+        };
         let positions = admit_positions(&positions, budget, limit, binding.covered.clone())?;
         let plan = budget.admit_live(|budget| ColumnPlan::inspect(&input, budget))?;
-        if plan.len() != positions.len() {
-            return Err(invalid());
-        }
+        let valid = match layout {
+            CheckpointStageLayout::Window(_) => plan.len() == positions.len(),
+            CheckpointStageLayout::State(width) => {
+                width > 0 && positions.is_empty() && plan.dtype() == volas_core::DType::F64
+                    && plan.len() == width
+            }
+        };
+        if !valid { return Err(invalid()); }
         stages.push((positions, plan));
-    }
-    stages.reverse();
+        Ok::<_, PyErr>(())
+    })?;
     Ok(stages)
 }
 
@@ -555,6 +585,7 @@ enum CheckpointPlan<'py> {
         columns: RawPlan<'py>,
         positions: Option<Vec<usize>>,
         stages: Vec<StagePlan<'py>>,
+        generations: Vec<ObservationGeneration>,
     },
 }
 
@@ -564,13 +595,13 @@ impl CheckpointPlan<'_> {
             Self::State { plan } => {
                 let BoundStateWords { binding, words } = plan.materialize()?;
                 let count = words.len();
-                let bytes = StateWords::OWNED_HEADER_BYTES + words.capacity() as u128 * 8;
-                budget.materialize_live_words(count, bytes, |budget| {
-                    let words = StateWords::from_vec_in(words, budget).map_err(pyerr)?;
-                    Checkpoint::with_state_in(binding, words, budget).map_err(pyerr)
-                })
+                let bytes = StateWords::COLD_HEADER_BYTES + words.capacity() as u128 * 8;
+                let words = budget.materialize_live_words(count, bytes, |budget| {
+                    StateWords::from_vec_in(words, budget).map_err(pyerr)
+                })?;
+                budget.materialize(|budget| Checkpoint::with_state_in(binding, words, budget).map_err(pyerr))
             }
-            Self::Raw { binding, columns, positions, stages } => budget.materialize(|budget| {
+            Self::Raw { binding, columns, positions, stages, generations } => budget.materialize(|budget| {
                 let columns = columns.materialize()?;
                 match positions {
                     Some(positions) => {
@@ -578,7 +609,7 @@ impl CheckpointPlan<'_> {
                         for (positions, input) in stages {
                             inputs.push(StageHistory { positions, input: input.materialize()? });
                         }
-                        Checkpoint::with_window_history_in(binding, columns, positions, inputs, budget)
+                        Checkpoint::with_window_history_in(binding, columns, positions, inputs, generations, budget)
                     }
                     None => Checkpoint::with_raw_in(binding, columns, budget),
                 }.map_err(pyerr)
@@ -729,7 +760,7 @@ impl<'py> ComputedPlan<'py> {
                 let kind = kind.extract::<&str>()?;
                 let packed = kind == "raw" && point.contains("positions")?;
                 let staged = packed && point.contains("stages")?;
-                let fields = 3 + usize::from(packed) + usize::from(staged);
+                let fields = 3 + 2 * usize::from(packed) + usize::from(staged);
                 if point.len() != fields {
                     return Err(field("checkpoint"));
                 }
@@ -746,7 +777,7 @@ impl<'py> ComputedPlan<'py> {
                                 node,
                                 (checkpoint_key.as_ref(), options, since),
                                 (&name, "checkpoint.state"),
-                                StateWords::OWNED_HEADER_BYTES,
+                                StateWords::COLD_HEADER_BYTES,
                                 budget,
                             )
                         })?;
@@ -761,26 +792,58 @@ impl<'py> ComputedPlan<'py> {
                         } else {
                             None
                         };
+                        let rows = positions.as_ref().map_or(binding.covered.len(), Vec::len);
+                        if !volas_directive::raw_checkpoint_extent_is_valid(node, binding.options, rows, packed) {
+                            return Err(field("checkpoint.raw"));
+                        }
                         let stages = if staged {
                             admit_stages(&entry(point, "stages")?, node, &binding, budget)?
                         } else {
                             Vec::new()
                         };
-                        let rows = positions.as_ref().map_or(binding.covered.len(), Vec::len);
-                        let reach = volas_directive::lookback::reach(node);
-                        if reach.history == volas_directive::live::History::Window && rows > reach.lead() {
-                            return Err(field("checkpoint.raw"));
-                        }
+                        let generations = if let Some(positions) = &positions {
+                            let items = entry(point, "generations")?;
+                            let items = items.cast_exact::<PyList>()?;
+                            let coordinates = positions.iter().chain(stages.iter().flat_map(|(rows, _)| rows));
+                            let count = items.len();
+                            if count == 0 || count > coordinates.clone().count() {
+                                return Err(field("checkpoint.generations"));
+                            }
+                            budget.admit_live(|budget| budget.charge(
+                                count, count as u128 * size_of::<ObservationGeneration>() as u128,
+                                "checkpoint observation generations",
+                            ))?;
+                            let mut generations = volas_core::reserve_rows(count, "checkpoint observation generations").map_err(pyerr)?;
+                            for i in 0..count {
+                                let run = items.get_item(i)?;
+                                let run = run.cast_exact::<PyTuple>()?;
+                                if run.len() != 2 {
+                                    return Err(field("checkpoint.generations"));
+                                }
+                                let end = read_count_value(&run.get_item(0)?, "checkpoint generation end")?;
+                                let token = read_source(&run.get_item(1)?)?;
+                                generations.push(ObservationGeneration { end, token });
+                            }
+                            if !ObservationGeneration::matches(&generations, coordinates.copied(), |row| {
+                                source_history.generation_at(row)
+                            }) {
+                                return Err(field("checkpoint.generations"));
+                            }
+                            generations
+                        } else {
+                            Vec::new()
+                        };
                         let columns = RawPlan::admit(
                             &entry(point, "columns")?,
                             node,
                             binding.options,
                             rows,
+                            packed,
                             &name,
                             history_dtypes,
                             budget,
                         )?;
-                        CheckpointPlan::Raw { binding, columns, positions, stages }
+                        CheckpointPlan::Raw { binding, columns, positions, stages, generations }
                     }
                     _ => return Err(field("checkpoint")),
                 })

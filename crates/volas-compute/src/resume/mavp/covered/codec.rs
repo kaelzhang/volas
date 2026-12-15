@@ -6,10 +6,9 @@ use std::ops::Range;
 use volas_core::{BufferKind, DType, MaterializationPlan, ValiditySpec};
 
 use super::{
-    activity_bytes, grown_capacity, quote_scratch_words, ready, record_words, retained_price_bytes,
-    Covered, MavpQuote, MavpSource, MavpStepQuote, RECORD,
+    activity_bytes, evicted_lookback, quote_scratch_words, ready, record_words, retained_price_bytes,
+    Covered, History, MavpQuote, MavpSource, MavpStepQuote, RECORD,
 };
-use crate::resume::mavp::Observation;
 use crate::resume::{
     capacity_error, invalid_state, AdmittedWorkspace, Body, Column, IndicatorCodec,
     IndicatorCursor, IndicatorState, KernelPass, KernelPoints,
@@ -92,6 +91,9 @@ impl IndicatorCodec {
             retained_price_bytes: 0,
         };
         let mut retained = 0;
+        let mut visible = 0;
+        let mut peak_retained = 0;
+        let mut finite_first = rows.start;
         let mut count = 0;
         let mut run = 0;
         for row in rows.clone() {
@@ -99,6 +101,7 @@ impl IndicatorCodec {
                 count += 1;
                 run += 1;
                 retained += usize::from(row < source.keep_from);
+                visible += usize::from(row >= source.keep_from);
                 if ready(specs, self.options, count, run) {
                     if let Some(index) = Covered::selection(specs, input) {
                         if let Err(at) = lanes.binary_search(&index) {
@@ -109,6 +112,21 @@ impl IndicatorCodec {
             } else {
                 run = 0;
             }
+            match History::for_lanes(specs, self.options, lanes.len()) {
+                History::Complete => retained = 0,
+                History::FiniteObservations(trailing) => {
+                    retained = retained.min(evicted_lookback(trailing, visible));
+                }
+                History::FinitePositions(trailing) => {
+                    let end = (row + 1).saturating_sub(trailing).min(source.keep_from);
+                    for expired in finite_first..end {
+                        retained -= usize::from(source.observation(expired, self.options.nan_policy)?.is_some());
+                    }
+                    finite_first = finite_first.max(end);
+                }
+                History::DormantRecursive => {}
+            }
+            peak_retained = peak_retained.max(retained);
             let prefix = row + 1 - rows.start;
             let mark = marks.next_if_eq(&(row + 1)).is_some();
             if mark || rows.end - row <= 2 {
@@ -128,7 +146,7 @@ impl IndicatorCodec {
         }
         quote.peak_state_bytes = activity_bytes(specs, rows.len(), lanes.into_iter())
             + self.mavp_quote_scratch_bytes(rows.len())?;
-        quote.retained_price_bytes = retained_price_bytes(retained);
+        quote.retained_price_bytes = retained_price_bytes(peak_retained);
         Ok(quote)
     }
 
@@ -160,7 +178,7 @@ impl IndicatorCodec {
         let mut storage = plan.admit_in_workspace(workspace, points + terminals + activity)?;
         let mut values = storage.alloc_vec(slot, rows.len())?;
         let mut validity = storage.alloc_validity_builder(slot, rows.len())?;
-        let mut points = KernelPoints::try_with_reserved_workspace(
+        let mut points = KernelPoints::try_with_workspace(
             marks.len(),
             quote.point_words,
             workspace.with_resident(output_bytes + terminals + activity),
@@ -189,7 +207,7 @@ impl IndicatorCodec {
                 state.write(specs, &self.binding, cursor, &mut before);
             }
             let (next, value) =
-                state.advance(specs, cursor, row, source, self.options, &row_storage)?;
+                state.advance(specs, cursor, source, self.options, &row_storage)?;
             cursor = next;
             values.push(value.unwrap_or_default());
             validity.extend([value.is_some()]);
@@ -228,7 +246,6 @@ impl IndicatorCodec {
         let (cursor, value) = activity.advance(
             specs,
             state.cursor,
-            state.cursor.next_row,
             source,
             self.options,
             workspace,
@@ -250,31 +267,20 @@ impl IndicatorCodec {
         let Body::MavpCovered(activity) = &state.body else {
             return Err(invalid_state());
         };
-        let cursor = state.cursor;
-        let input = source.observation(cursor.next_row, self.options.nan_policy)?;
-        let next = cursor.candidate(cursor.next_row, input.is_some())?;
-        let rows = next.range().len();
-        let count = activity.count + usize::from(input.is_some());
-        let run = if input.is_some() { activity.run + 1 } else { 0 };
-        let new_lane = input
-            .filter(|_| ready(specs, self.options, count, run))
-            .and_then(|input| Covered::selection(specs, input))
-            .filter(|index| {
-                activity
-                    .lanes
-                    .binary_search_by_key(index, |lane| lane.index)
-                    .is_err()
-            });
-        let (_, retained) = activity.retention(source, next.next_row, self.options.nan_policy)?;
+        let step = activity.successor(specs, state.cursor, source, self.options)?;
+        let rows = step.cursor.range().len();
+        let new_lane = step.insert.map(|(_, index)| index);
+        let history = History::for_lanes(specs, self.options, activity.lanes.len() + usize::from(new_lane.is_some()));
+        let retained = activity.retention(source, step.cursor, self.options.nan_policy, history)?.count;
         let lanes = || activity.lanes.iter().map(|lane| lane.index).chain(new_lane);
         let words = record_words(specs, rows, retained, lanes())?;
-        let current_prefix = activity.prefix.capacity() as u128 * size_of::<Observation>() as u128;
+        let current_prefix = activity.prefix_peak(0);
         let peak_state_bytes =
             activity.resident() - current_prefix + activity_bytes(specs, rows, lanes());
         Ok(MavpStepQuote {
             words,
             peak_state_bytes,
-            retained_price_bytes: current_prefix + retained_price_bytes(retained),
+            retained_price_bytes: activity.prefix_peak(retained),
         })
     }
 
@@ -290,16 +296,10 @@ impl IndicatorCodec {
         let Body::MavpCovered(activity) = &state.body else {
             return Err(invalid_state());
         };
-        let (_, retained) =
-            activity.retention(source, state.cursor.next_row, self.options.nan_policy)?;
-        let capacity = activity.prefix.capacity();
-        let observation_bytes = size_of::<Observation>() as u128;
-        let current_prefix = capacity as u128 * observation_bytes;
-        let additional = if retained > capacity {
-            grown_capacity(capacity, retained) as u128 * observation_bytes
-        } else {
-            0
-        };
+        let history = History::for_lanes(specs, self.options, activity.lanes.len());
+        let retained =
+            activity.retention(source, state.cursor, self.options.nan_policy, history)?.count;
+        let current_prefix = activity.prefix_peak(0);
         let words = record_words(
             specs,
             state.cursor.range().len(),
@@ -309,7 +309,7 @@ impl IndicatorCodec {
         Ok(MavpStepQuote {
             words,
             peak_state_bytes: activity.resident() - current_prefix,
-            retained_price_bytes: current_prefix + additional,
+            retained_price_bytes: activity.prefix_peak(retained),
         })
     }
 
@@ -323,14 +323,14 @@ impl IndicatorCodec {
     ) -> Result<()> {
         self.require_state(state)?;
         source.validate()?;
+        let specs = self.mavp_specs()?;
         let Body::MavpCovered(activity) = &mut state.body else {
             return Err(invalid_state());
         };
-        let (end, count) =
-            activity.retention(source, state.cursor.next_row, self.options.nan_policy)?;
-        let resident = activity.resident();
-        Covered::reserve(&mut activity.prefix, count, workspace, resident)?;
-        activity.retain(source, end, self.options.nan_policy);
+        let history = History::for_lanes(specs, self.options, activity.lanes.len());
+        let retention = activity.retention(source, state.cursor, self.options.nan_policy, history)?;
+        let replacement = Covered::stage_growth(&activity.prefix, retention.count, workspace, activity.resident())?;
+        activity.install_retention(source, retention, self.options.nan_policy, replacement);
         Ok(())
     }
 }

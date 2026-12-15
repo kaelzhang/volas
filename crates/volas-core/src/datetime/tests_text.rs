@@ -122,19 +122,19 @@ fn epoch_text_is_read_exactly() {
 
 #[test]
 fn one_exact_float_epoch_rule() {
-    assert_eq!(epoch_to_ns_f64(1_704_067_200.000_001, "s").unwrap(), 1_704_067_200_000_000_954);
-    assert_eq!(epoch_to_ns_f64(1_577_836_800.25, "s").unwrap(), 1_577_836_800_250_000_000);
-    assert_eq!(epoch_to_ns_f64(-1.5, "s").unwrap(), -1_500_000_000);
+    assert_eq!(epoch_float_to_ns(1_704_067_200.000_001, EpochUnit::Seconds).unwrap(), 1_704_067_200_000_000_954);
+    assert_eq!(epoch_float_to_ns(1_577_836_800.25, EpochUnit::Seconds).unwrap(), 1_577_836_800_250_000_000);
+    assert_eq!(epoch_float_to_ns(-1.5, EpochUnit::Seconds).unwrap(), -1_500_000_000);
     // ties go to even
-    assert_eq!(epoch_to_ns_f64(0.5, "ns").unwrap(), 0);
-    assert_eq!(epoch_to_ns_f64(1.5, "ns").unwrap(), 2);
-    assert_eq!(epoch_to_ns_f64(-2.5, "ns").unwrap(), -2);
-    assert_eq!(epoch_to_ns_f64(-0.0, "s").unwrap(), 0);
-    assert_eq!(epoch_to_ns_f64(f64::MIN_POSITIVE / 4.0, "s").unwrap(), 0); // subnormal
-    assert_eq!(epoch_to_ns_f64(1e-300, "s").unwrap(), 0);
-    assert_eq!(epoch_to_ns_f64(4.0e12, "us").unwrap(), 4 * 10_i64.pow(15));
-    assert!(epoch_to_ns_f64(1e300, "s").is_err());
-    assert!(epoch_to_ns_f64(9.3e9, "s").is_err());
+    assert_eq!(epoch_float_to_ns(0.5, EpochUnit::Nanoseconds).unwrap(), 0);
+    assert_eq!(epoch_float_to_ns(1.5, EpochUnit::Nanoseconds).unwrap(), 2);
+    assert_eq!(epoch_float_to_ns(-2.5, EpochUnit::Nanoseconds).unwrap(), -2);
+    assert_eq!(epoch_float_to_ns(-0.0, EpochUnit::Seconds).unwrap(), 0);
+    assert_eq!(epoch_float_to_ns(f64::MIN_POSITIVE / 4.0, EpochUnit::Seconds).unwrap(), 0); // subnormal
+    assert_eq!(epoch_float_to_ns(1e-300, EpochUnit::Seconds).unwrap(), 0);
+    assert_eq!(epoch_float_to_ns(4.0e12, EpochUnit::Microseconds).unwrap(), 4 * 10_i64.pow(15));
+    assert!(epoch_float_to_ns(1e300, EpochUnit::Seconds).is_err());
+    assert!(epoch_float_to_ns(9.3e9, EpochUnit::Seconds).is_err());
 }
 
 #[test]

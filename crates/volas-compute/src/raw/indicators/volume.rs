@@ -152,13 +152,13 @@ pub(super) fn exact_flow_location(high: f64, low: f64, close: f64) -> volas_nume
 
 /// Accumulate one bar's exact money-flow quotient `((2C − H − L) · V) / (H − L)`
 /// for finite inputs.
-pub(super) fn add_money_flow_quotient_in(
-    sum: &mut volas_numeric::quotient::QuotientSum,
+pub(super) fn add_money_flow_quotient_in<'a>(
+    sum: &mut volas_numeric::quotient::QuotientSum<'a>,
     location: volas_numeric::wide::WideSum,
     high: f64,
     low: f64,
     volume: f64,
-    budget: &volas_numeric::SpillBudget,
+    budget: &'a volas_numeric::SpillBudget,
 ) -> Result<(), volas_numeric::SpillExhausted> {
     use volas_numeric::wide::{Wide, WideSum};
     // The range and location together contain at most five input words.

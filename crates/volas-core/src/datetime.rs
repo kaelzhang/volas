@@ -120,7 +120,7 @@ pub fn span_ns(mult: i64, unit_ns: i64) -> Result<i64> {
 /// text / invalid calendar or argument value (`Invalid`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ParseFailure {
-    Overflow,
+    Overflow { sub_ns: bool },
     Invalid,
 }
 
@@ -281,10 +281,6 @@ impl TextInstant {
         Ok(Self::Between { floor, ceil: floor + 1 })
     }
 
-    fn require_exact(self) -> Result<i64> {
-        self.exact().ok_or_else(sub_nanosecond_precision_loss)
-    }
-
     /// Return the exact nanosecond instant, if there is one.
     pub fn exact(self) -> Option<i64> {
         match self {
@@ -335,22 +331,30 @@ impl TextInstant {
     }
 }
 
-/// Parse like [`parse_ns_in_tz`], but text beyond nanosecond precision yields
-/// [`TextInstant::Between`] instead of `PrecisionLoss`.
+/// Locate an exact instant, a point between legal nanoseconds, or a point in
+/// either adjacent band ([`TextInstant::BeforeFirst`] or [`TextInstant::AfterLast`]).
 pub fn locate_ns_in_tz(s: &str, tz: &Tz) -> Result<TextInstant> {
+    let (floor, sub_ns) = parse_text_floor(s, tz, false)?;
+    TextInstant::from_floor(floor, sub_ns)
+}
+
+fn parse_text_floor(s: &str, tz: &Tz, exact: bool) -> Result<(i128, bool)> {
     let s = s.trim();
-    let range_msg = || {
+    let range_error = |sub_ns| {
+        if exact {
+            require_whole_nanoseconds(sub_ns)?;
+        }
         let (preview, suffix) = text_preview(s);
-        format!("{preview:?}{suffix} is outside the datetime64[ns] range")
+        Err(text_range_error(format_args!("{preview:?}{suffix}")))
     };
     match parse_offset_aware(s) {
-        Ok((wall, offset)) => return TextInstant::from_floor(wall.offset_floor(offset), wall.sub_ns),
-        Err(ParseFailure::Overflow) => return Err(VolasError::Overflow(range_msg())),
+        Ok((wall, offset)) => return Ok((wall.offset_floor(offset), wall.sub_ns)),
+        Err(ParseFailure::Overflow { sub_ns }) => return range_error(sub_ns),
         Err(ParseFailure::Invalid) => {}
     }
     match parse::naive_wall(s) {
-        Ok(wall) => return TextInstant::from_floor(tz.localize_text_floor(wall.civil, wall.carry)?, wall.sub_ns),
-        Err(ParseFailure::Overflow) => return Err(VolasError::Overflow(range_msg())),
+        Ok(wall) => return Ok((tz.localize_text_floor(wall.civil, wall.carry)?, wall.sub_ns)),
+        Err(ParseFailure::Overflow { sub_ns }) => return range_error(sub_ns),
         Err(ParseFailure::Invalid) => {}
     }
     // A bare time-of-day ("09:30" / "09:30:15") means *today* at that wall-clock
@@ -361,7 +365,7 @@ pub fn locate_ns_in_tz(s: &str, tz: &Tz) -> Result<TextInstant> {
             .map_or(0, |d| d.as_nanos() as i64);
         let today = tz.wall(now);
         let wall = today.with_time(h, mi, sec.min(59), nano).expect("a parsed time is valid");
-        return TextInstant::from_floor(tz.localize_text_floor(wall, i64::from(sec == 60) * NS_PER_SEC)?, sub_ns);
+        return Ok((tz.localize_text_floor(wall, i64::from(sec == 60) * NS_PER_SEC)?, sub_ns));
     }
     let (preview, suffix) = text_preview(s);
     Err(VolasError::Value(format!("could not parse datetime {preview:?}{suffix}")))
@@ -373,7 +377,24 @@ pub fn locate_ns_in_tz(s: &str, tz: &Tz) -> Result<TextInstant> {
 /// repeats); an `Overflow` error for an instant outside the datetime64[ns] range;
 /// a `PrecisionLoss` error for nonzero fractional digits beyond nanoseconds.
 pub fn parse_ns_in_tz(s: &str, tz: &Tz) -> Result<i64> {
-    locate_ns_in_tz(s, tz)?.require_exact()
+    let (floor, sub_ns) = parse_text_floor(s, tz, true)?;
+    exact_text_instant(floor, sub_ns)
+}
+
+fn exact_text_instant(floor: i128, sub_ns: bool) -> Result<i64> {
+    require_whole_nanoseconds(sub_ns)?;
+    instant_wide(floor)
+}
+
+fn require_whole_nanoseconds(sub_ns: bool) -> Result<()> {
+    if sub_ns {
+        return Err(sub_nanosecond_precision_loss());
+    }
+    Ok(())
+}
+
+fn text_range_error(text: std::fmt::Arguments<'_>) -> VolasError {
+    VolasError::Overflow(format!("{text} is outside the datetime64[ns] range"))
 }
 
 fn text_preview(text: &str) -> (&str, &'static str) {
@@ -414,10 +435,11 @@ fn parse_offset_aware(s: &str) -> std::result::Result<(parse::ParsedWall, i32), 
 }
 
 mod units;
-pub(crate) use units::epoch_float_to_ns;
+#[doc(hidden)]
+pub use units::epoch_float_to_ns;
 pub use units::{
-    datetime64_to_ns, epoch_text_to_ns, epoch_to_ns, epoch_to_ns_f64, epoch_value_to_ns,
-    rescale_exact, timedelta64_to_ns, validate_epoch_unit, Datetime64Comparison, EpochUnit, TimeUnit,
+    datetime64_to_ns, epoch_text_to_ns, epoch_value_to_ns,
+    rescale_exact, timedelta64_to_ns, Datetime64Comparison, EpochUnit, TimeUnit,
 };
 /// Civil UTC parts `(year, month, day, hour, minute, second)` of the instant `ns`
 /// (see [`Tz::civil_parts`]). `NaT` has no civil date: callers that produce

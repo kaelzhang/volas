@@ -1,3 +1,11 @@
+#[path = "../exec_resume/mavp_tests.rs"]
+mod mavp_activity;
+#[path = "../exec_resume/mavp_live_replay_tests.rs"]
+mod mavp_selection;
+#[cfg(volas_test_work)]
+#[path = "../exec_resume/mavp_work_tests.rs"]
+mod mavp_tail_work;
+
 use super::*;
 use volas_core::materialization::MemoryReservation;
 
@@ -37,7 +45,7 @@ fn wide_acceleration_bands_refresh_from_short_rings() {
         assert!(published, "{text}");
         let (values, after, before) = crate::exec_resume::execute_with_states(data.frame(), &node, options).unwrap();
         assert!(data.frame().column(CACHE).unwrap().equals(&values), "{text}");
-        let carried = data.continuation().unwrap();
+        let carried = data.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let cache = &carried.computed[0];
         assert_eq!(cache.state.as_ref().map(|state| state.words.as_slice()), after.as_deref(), "{text}");
         assert_eq!(cache.state_before_last.as_ref().map(|state| state.words.as_slice()), before.as_deref(), "{text}");
@@ -75,7 +83,7 @@ fn adaptive_cache_steps_in_its_ring_without_owned_restore_capacity() {
         .unwrap().is_some());
     let (values, after, before) = crate::exec_resume::execute_with_states(data.frame(), &node, options).unwrap();
     assert!(data.frame().column(CACHE).unwrap().equals(&values));
-    let continuation = data.continuation().unwrap();
+    let continuation = data.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let cache = &continuation.computed[0];
     let bits = |words: &[f64]| words.iter().map(|word| word.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(&cache.state.as_ref().unwrap().words), bits(&after.unwrap()));
@@ -96,7 +104,7 @@ fn mavp_step_refuses_when_the_caller_cannot_fund_publication() {
     let options = IndicatorOptions::default();
     let text = "mavp:2,8,1@close,p";
     let endpoints = |data: &LiveFrame| {
-        let carried = data.continuation().unwrap();
+        let carried = data.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let cache = &carried.computed[0];
         [&cache.state, &cache.state_before_last].map(|state| {
             state.as_ref().map(|state| state.words.iter().map(|word| word.to_bits()).collect::<Vec<_>>())
@@ -837,7 +845,7 @@ fn concurrent_wide_word_scratch_does_not_starve_other_thread_advance() {
     let done_a = Arc::clone(&done);
 
     let handle_a = std::thread::spawn(move || {
-        let stepped = wide.advance_computed_in("wide", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |f, session| {
+        let stepped = wide.advance_computed_in("wide", &mut volas_core::MemoryBudget::host_default(), |f, session| {
             let _ = session.step_words(f, |_, words, _, next| {
                 next.copy_from_slice(words);
                 entered_a.wait();

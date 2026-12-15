@@ -157,14 +157,14 @@ def test_each_state_word_field_names_itself():
 def test_a_checkpoint_outside_the_history_and_the_rows_is_refused():
     df = DataFrame({'close': SERIES})
     df['ema:5']
-    state = state_of(df.iloc[40:])
+    state = state_of(df.iloc[40:43])
     column = state['computed'][0]
     end = state['origin'] + len(state['columns'][0][1])
-    since = state['origin'] - 20
+    since = state['origin'] - 1
     shifted = dict(column, since=since, first_present=since, state=None, state_before_last=None)
     # A raw record lets the binding interval be tested independently of the
     # kernel cursor. Take the source generation and key from the real writer.
-    base = column['state']['binding']
+    base = state_of(df)['computed'][0]['state']['binding']
 
     def checkpoint(at, start):
         stop = at + 1
@@ -207,10 +207,11 @@ def test_tampered_range_and_integer_range_index_out_of_range_raise_value_error()
 
 
 def test_raw_checkpoint_rows_are_admitted_only_as_the_history_up_to_the_checkpoint():
-    state = state_of(windowed())
-    column = state['computed'][0]
-    binding = column['checkpoint']['binding']
-    since, end = binding['covered']
+    df = DataFrame({'close': SERIES})
+    df['ema:5']
+    state = state_of(df.iloc[4:])
+    since, end = 0, 4
+    binding = dict(state['computed'][0]['state']['binding'], covered=(since, end), phase='closed')
 
     def rows(n):
         return ('float64', SERIES[end - n:end].copy(), None)
@@ -222,7 +223,7 @@ def test_raw_checkpoint_rows_are_admitted_only_as_the_history_up_to_the_checkpoi
     whole = volas_rs._unpickle(with_column(state, checkpoint=raw(('close', rows(end - since)))))
     assert whole.is_computed('ema:5')
     for bad in (raw(('close', ('float64', np.zeros(end + 1 - since), None))),
-                raw(('close', rows(5)), ('open', rows(4)))):
+                raw(('close', rows(end - since)), ('open', rows(end - since)))):
         with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "ema:5"'):
             volas_rs._unpickle(with_column(state, checkpoint=bad))
 

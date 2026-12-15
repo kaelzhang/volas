@@ -53,7 +53,7 @@ fn fold_batch_into_tight_budget_failure_leaves_target_bar_and_budget_unchanged()
 
     let incoming = make_bar(2 * MIN_NS, 7.0, &"c".repeat(4096), &"h".repeat(4096));
 
-    // Measure exact bytes charged by fold_batch_checked alone.
+    // Measure exact bytes charged by fold_batch_into alone.
     let mut probe_budget = MemoryBudget::host_default();
     let mut probe_fb = fb.try_clone(&mut probe_budget).unwrap();
     let (_rows, _) = capture_checked(&mut probe_fb, &incoming, &Tz::Utc, None, &mut probe_budget, |_, _| Ok(()))

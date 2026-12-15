@@ -122,7 +122,7 @@ impl WindowRequest {
                 require_numeric_dtype(dtype)?;
                 let operands = extent_operands(metric.paired(), other)?;
                 let forward = forward_padding(rows, window, center);
-                let input_len = rows.checked_add(forward).ok_or_else(|| VolasError::from(WindowError::Padding))?;
+                let input_len = super::params::padded_len(rows, forward)?;
                 let kernel = KernelLayout::new(metric, input_len, window).bytes();
                 let copies = operands + usize::from(forward != 0);
                 let staged = copies as u128 * bytes::<f64>(input_len);
@@ -502,9 +502,9 @@ impl WindowRequest {
         let spill = crate::admission::admit_wide_spill(n, &workspace, scratch)?;
         let values = if matches!(metric, WindowMetric::Skew | WindowMetric::Kurt) {
             let (_, normalized) = layout.kernel.moment_buffers();
-            let normalized = volas_core::reserve_rows(normalized, role)?;
-            metric.moment_values::<true>(data, window, minimum, out, Vec::new(), normalized, Some(&spill), &workspace)?
-        } else { metric.variance_values((n, |row| data[row]), window, minimum, out, Some(&spill), &workspace)? };
+            let normalized = workspace.alloc_vec(normalized, 0)?;
+            metric.moment_values::<true>(data, window, minimum, out, Vec::new(), normalized, &spill, &workspace)?
+        } else { metric.variance_values((n, |row| data[row]), window, minimum, out, &spill, &workspace)? };
         let missing = if minimum > window { n } else { minimum.saturating_sub(1) };
         let output = Column::from_admitted_f64_with_missing_prefix(&mut admitted, slot, values, missing)?;
         admitted.finish();
@@ -805,7 +805,7 @@ impl WindowMetric {
         let rows = x.len();
         let fixed = live.saturating_add(layout.bytes());
         let budget = crate::admission::admit_wide_spill(rows, workspace, fixed)?;
-        let spill = Some(&budget);
+        let spill = &budget;
         Ok(match self {
             Self::Sum => super::sum_into(x, window, minimum, out, spill)
                 .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))?,
@@ -813,7 +813,7 @@ impl WindowMetric {
                 .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))?,
             Self::Var(_) | Self::Std(_) | Self::Sem(_) => { self.variance_values((rows, |row| x[row]), window, minimum, out, spill, workspace)? }
             Self::Median | Self::Quantile { .. } | Self::Rank { .. } | Self::Mode => {
-                let storage = order::Order::admitted(rows, window, matches!(self, Self::Mode), workspace, live)?;
+                let storage = order::Order::admitted(rows, window, matches!(self, Self::Mode), workspace, live, spill)?;
                 match self {
                     Self::Median => order::slide_into(order::OrderMode::Plain, x, window, minimum, |tree, _| tree.median(), out, storage),
                     Self::Mode => order::slide_into(order::OrderMode::Mode, x, window, minimum, |tree, _| tree.mode(), out, storage),
@@ -877,7 +877,7 @@ impl WindowMetric {
         window: usize,
         minimum: usize,
         out: Vec<f64>,
-        spill: Option<&SpillBudget>,
+        spill: &SpillBudget,
         workspace: &AdmittedWorkspace,
     ) -> Result<Vec<f64>> {
         match self {
@@ -897,7 +897,7 @@ impl WindowMetric {
         out: Vec<f64>,
         present: Vec<f64>,
         normalized: Vec<f64>,
-        spill: Option<&SpillBudget>,
+        spill: &SpillBudget,
         workspace: &AdmittedWorkspace,
     ) -> Result<Vec<f64>> {
         match self {

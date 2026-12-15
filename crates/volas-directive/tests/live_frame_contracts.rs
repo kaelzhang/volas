@@ -109,7 +109,7 @@ fn a_replaced_last_row_restores_the_state_before_it() {
     assert_eq!(state_words(&meta_of(&df, "close").state), Some(vec![8.0]));
 
     // The step after replacement advances and records both endpoints.
-    df.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    df.advance_computed_in("close", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         let got = session.step_words(frame, |_, _, _, next| { next[0] = 9.5; Ok(Some(Scalar::F64(9.5))) })?;
         assert_eq!(got, Some(Scalar::F64(9.5)));
         Ok(())
@@ -197,7 +197,7 @@ fn a_state_of_another_row_is_never_resumed() {
      &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(df.computed_resume_state("close"), None);
     let mut got = None;
-    df.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    df.advance_computed_in("close", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         got = session.step_words(frame, |_, _, _, _| Ok(Some(Scalar::F64(1.0))))?;
         Ok(())
     }).unwrap();
@@ -224,12 +224,12 @@ fn a_step_advances_the_two_states() {
     let mut df = ten_rows();
     // No state attached -> step_words returns Ok(None).
     let mut got = None;
-    df.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    df.advance_computed_in("close", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         got = session.step_words(frame, |_, _, _, _| Ok(Some(Scalar::F64(1.0))))?;
         Ok(())
     }).unwrap();
     assert_eq!(got, None);
-    let missing = df.advance_computed_in("missing", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    let missing = df.advance_computed_in("missing", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         session.step_words(frame, |_, _, _, _| Ok(Some(Scalar::F64(1.0))))?;
         Ok(())
     });
@@ -237,7 +237,7 @@ fn a_step_advances_the_two_states() {
 
     let mut df2 = stale_last_row();
     let mut got = None;
-    df2.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    df2.advance_computed_in("close", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         got = session.step_words(frame, |data, prev, origin, next| {
             assert_eq!((data.height(), prev, origin, next.len()), (10, &[8.0][..], 0, 1));
             next[0] = 9.0;
@@ -253,7 +253,7 @@ fn a_step_advances_the_two_states() {
     );
     // A fresh column has no row to advance: untouched.
     let mut got = None;
-    df2.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    df2.advance_computed_in("close", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         got = session.step_words(frame, |_, _, _, _| Ok(Some(Scalar::F64(1.0))))?;
         Ok(())
     }).unwrap();
@@ -266,7 +266,7 @@ fn a_step_advances_the_two_states() {
     // Declined step: untouched.
     let mut df3 = stale_last_row();
     let mut got = None;
-    df3.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| { got = session.step_words(frame, |_, _, _, _| Ok(None))?; Ok(()) })
+    df3.advance_computed_in("close", &mut volas_core::MemoryBudget::host_default(), |frame, session| { got = session.step_words(frame, |_, _, _, _| Ok(None))?; Ok(()) })
     .unwrap();
     assert_eq!(got, None);
     assert_eq!(state_words(&meta_of(&df3, "close").state), Some(vec![8.0]));
@@ -449,7 +449,7 @@ fn replacement_before_an_unmaterializable_tail_preserves_write_metadata() {
     let len = MAX_ROWS;
     let index = Index::new(None, IndexKind::Range { start: i64::MAX - (len as i64 - 1), len, }).unwrap();
     let target = LiveFrame::new(DataFrame::new(vec![], vec![], Some(index)).unwrap()).unwrap();
-    let mut continuation = target.continuation().unwrap();
+    let mut continuation = target.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     continuation.stale_by_write = true;
     let mut target = target.with_continuation(
         continuation,
@@ -583,9 +583,9 @@ fn a_batch_may_change_a_data_row_only_through_its_cells_or_a_cached_column() {
 #[test]
 fn data_rows_hold_the_data_columns_at_their_labels() {
     let df = cells_frame();
-    let empty = df.data_slice(4, 4).unwrap();
+    let empty = df.data_slice_in_budget(4, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((empty.height(), empty.names()), (0, &["x".to_string(), "n".to_string()][..]));
-    let row = df.data_slice(2, 3).unwrap();
+    let row = df.data_slice_in_budget(2, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(row.names(), &["x", "n"]);
     assert_eq!(row.index().label_at(0), Label::I64(2));
     assert_eq!(row.column("x").unwrap().as_f64().unwrap(), &[3.0]);
@@ -721,7 +721,7 @@ fn a_one_row_publication_writing_and_clearing_a_nan() {
         Some(Index::new(None, IndexKind::Range { start: 2, len: 1 }).unwrap()),
     ).unwrap();
     df.append_folded(&bar1, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    df.advance_computed_in("c", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    df.advance_computed_in("c", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         session.step_words(frame, |_, _, _, next| { next[0] = 0.0; Ok(Some(Scalar::F64(f64::NAN))) })?;
         Ok(())
     }).unwrap();
@@ -733,7 +733,7 @@ fn a_one_row_publication_writing_and_clearing_a_nan() {
         Some(Index::new(None, IndexKind::Range { start: 2, len: 1 }).unwrap()),
     ).unwrap();
     df.append_folded(&bar2, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    df.advance_computed_in("c", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
+    df.advance_computed_in("c", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         session.step_words(frame, |_, _, _, next| { next[0] = 0.0; Ok(Some(Scalar::F64(1.0))) })?;
         Ok(())
     }).unwrap();
@@ -786,14 +786,14 @@ fn append_preflight_prices_a_split_and_leaves_the_shared_prefix_intact() {
     let mut fork = original
         .try_clone(&mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    let old = original.continuation().unwrap().source_history.generation_at(65);
+    let old = original.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history.generation_at(65);
     assert!(old.is_some());
 
     let row66 = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![66.0])], None).unwrap();
     fork.append_rows(&row66, &mut volas_core::MemoryBudget::host_default()).unwrap();
     original.append_rows(&row66, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let orig_hist = original.continuation().unwrap().source_history;
-    let fork_hist = fork.continuation().unwrap().source_history;
+    let orig_hist = original.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
+    let fork_hist = fork.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
     assert_eq!(orig_hist.generation_at(65), fork_hist.generation_at(65));
     assert_ne!(orig_hist.generation_at(66), fork_hist.generation_at(66));
 
@@ -805,14 +805,55 @@ fn append_preflight_prices_a_split_and_leaves_the_shared_prefix_intact() {
         Some(Index::new(None, IndexKind::Range { start: 66, len: 2 }).unwrap()),
     ).unwrap();
     fork.append_folded(&rev_and_67, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let after_hist = fork.continuation().unwrap().source_history;
+    let after_hist = fork.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
     let revised = after_hist.generation_at(66);
     assert_eq!(after_hist.generation_at(65), generation);
     assert_ne!(revised, old_66);
     assert_ne!(after_hist.generation_at(67), revised);
 
     let clipped = fork.slice_rows(67, 68, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let retained = clipped.continuation().unwrap().source_history;
+    let retained = clipped.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap().source_history;
     retained.validate(67..68).unwrap();
     assert_eq!(retained.generation_at(66), None);
+}
+
+#[test]
+fn row_preview_uses_the_last_write_without_landing_the_batch() {
+    let raw = DataFrame::new(
+        vec!["x".into(), "n".into(), "c".into(), "s".into()],
+        vec![
+            Column::f64(vec![1.0, 2.0, 3.0, 4.0]),
+            Column::f64(vec![2.0; 4]),
+            Column::f64(vec![5.0, 6.0, 7.0, 8.0]),
+            Column::str(vec!["a".into(), "b".into(), "c".into(), "d".into()]),
+        ],
+        None,
+    ).unwrap();
+    let live = LiveFrame::new(raw).unwrap();
+    let writes = [
+        volas_core::CellWrite { col: 0, rows: vec![3, 0, 3], values: Column::f64(vec![10.0, 11.0, 12.0]) },
+        volas_core::CellWrite { col: 1, rows: vec![3], values: Column::na_of(volas_core::DType::F64, 1).unwrap() },
+        volas_core::CellWrite { col: 2, rows: vec![0], values: Column::f64(vec![99.0]) },
+        volas_core::CellWrite { col: 3, rows: vec![0, 1, 3], values: Column::str(vec!["p".into()]) },
+        volas_core::CellWrite { col: 3, rows: vec![1, 3], values: Column::str(vec!["q".into()]) },
+    ];
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let row = live.preview_data_row_after_in(&writes, 3, &mut budget).unwrap();
+    assert_eq!(row.names(), ["x", "n", "c", "s"]);
+    assert_eq!(row.height(), 1);
+    assert_eq!(row.column("x").unwrap().as_f64().unwrap(), [12.0]);
+    assert!(!row.column("n").unwrap().is_valid(0));
+    assert_eq!(row.column("c").unwrap().as_f64().unwrap(), [8.0]);
+    assert_eq!(row.column("s").unwrap().str_at(0), Some("q"));
+    assert_eq!(live.frame().column("x").unwrap().as_f64().unwrap(), [1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(live.frame().column("s").unwrap().str_at(3), Some("d"));
+    assert!(live.may_change_data_row(&writes, 0));
+    assert!(live.may_change_data_row(&writes, 1));
+    assert!(!live.may_change_data_row(&writes, 2));
+    for row in [4, usize::MAX] {
+        assert!(matches!(
+            live.preview_data_row_after_in(&[], row, &mut budget),
+            Err(volas_core::VolasError::Index(_))
+        ));
+    }
 }

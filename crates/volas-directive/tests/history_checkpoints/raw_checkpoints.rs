@@ -55,7 +55,7 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
              &mut volas_core::MemoryBudget::host_default())
             .unwrap();
     }
-    let mut carried = frame.continuation().unwrap();
+    let mut carried = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     carried.source_history.spans[0].rows.start = 0;
     carried.computed[0].since = 0;
     carried.computed[0].checkpoint = Some(
@@ -91,7 +91,7 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
 
     let sliced = frame.slice_rows(520, 580, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(sliced.lead_rows(), 600);
-    let cont = sliced.continuation().unwrap();
+    let cont = sliced.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let lead_col = |name: &str| {
         cont.lead
             .iter()
@@ -146,7 +146,7 @@ fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history(
             },
          &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    let mut carried = frame.continuation().unwrap();
+    let mut carried = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     carried.source_history.spans[0].rows.start = 0;
     carried.computed[0].since = 0;
     carried.lead_rows = 20;
@@ -243,7 +243,7 @@ fn advancing_past_a_zero_column_raw_checkpoint_retains_its_row_extent() {
             },
          &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    let mut carried = frame.continuation().unwrap();
+    let mut carried = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     carried.source_history.spans[0].rows.start = 0;
     carried.computed[0].since = 0;
     carried.computed[0].checkpoint = Some(
@@ -308,7 +308,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
         },
      &mut volas_core::MemoryBudget::host_default())
     .unwrap();
-    let mut carried = seed.continuation().unwrap();
+    let mut carried = seed.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     carried.computed[0].checkpoint = Some(
         Checkpoint::with_raw_in(
             restored_binding(&carried.source_history, &carried.computed[0], 1),
@@ -406,7 +406,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
             },
          &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    let mut sc = shifted_seed.continuation().unwrap();
+    let mut sc = shifted_seed.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     sc.source_history.spans[0].rows.start = 0;
     sc.computed[0].since = 0;
     sc.computed[0].checkpoint = Some(
@@ -522,7 +522,7 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
         df.check_history_integer("x", inexact),
         Err(VolasError::PrecisionLoss(_))
     ));
-    let carried = df.continuation().unwrap();
+    let carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let restored = LiveFrame::new(
         DataFrame::new(
             df.frame().names().to_vec(),
@@ -609,7 +609,7 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
         .unwrap();
     super::fixtures::checkpoint_fixtures::publish_fixture(&mut shifted_seed, "b", ast_x.clone(), reach)
         .unwrap();
-    let mut sc = shifted_seed.continuation().unwrap();
+    let mut sc = shifted_seed.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     sc.source_history.spans[0].rows.start = 0;
     for meta in &mut sc.computed {
         meta.since = 0;
