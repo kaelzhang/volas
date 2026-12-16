@@ -515,7 +515,7 @@ fn var_text_admit_fill_accepts_na_object_and_rejects_other_non_str() {
             .cast_into::<numpy::PyArrayDescr>()
             .unwrap();
         let bad = 123i64.into_pyobject(py).unwrap().into_any();
-        let err = crate::export_target::flexible::admit_fill(&bad, &plain).unwrap_err();
+        let err = crate::export_target::flexible::admit_fill(&bad, &plain, &volas_core::MemoryBudget::host_default()).unwrap_err();
         assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py), "{err}");
 
         let kwargs = PyDict::new(py);
@@ -526,8 +526,8 @@ fn var_text_admit_fill_accepts_na_object_and_rejects_other_non_str() {
             .cast_into::<numpy::PyArrayDescr>()
             .unwrap();
         let none_val = py.None().into_bound(py);
-        assert!(crate::export_target::flexible::admit_fill(&none_val, &with_none).is_ok());
-        assert!(crate::export_target::flexible::admit_fill(&bad, &with_none).is_err());
+        assert!(crate::export_target::flexible::admit_fill(&none_val, &with_none, &volas_core::MemoryBudget::host_default()).is_ok());
+        assert!(crate::export_target::flexible::admit_fill(&bad, &with_none, &volas_core::MemoryBudget::host_default()).is_err());
 
         let kwargs_nan = PyDict::new(py);
         kwargs_nan.set_item("na_object", f64::NAN).unwrap();
@@ -537,8 +537,8 @@ fn var_text_admit_fill_accepts_na_object_and_rejects_other_non_str() {
             .cast_into::<numpy::PyArrayDescr>()
             .unwrap();
         let fresh_nan = f64::NAN.into_pyobject(py).unwrap().into_any();
-        assert!(crate::export_target::flexible::admit_fill(&fresh_nan, &with_nan).is_ok());
-        assert!(crate::export_target::flexible::admit_fill(&bad, &with_nan).is_err());
+        assert!(crate::export_target::flexible::admit_fill(&fresh_nan, &with_nan, &volas_core::MemoryBudget::host_default()).is_ok());
+        assert!(crate::export_target::flexible::admit_fill(&bad, &with_nan, &volas_core::MemoryBudget::host_default()).is_err());
     });
 }
 
@@ -550,7 +550,7 @@ fn arrow_column_plan_reports_materialized_dtype_and_index_widening() {
         let arr = pa
             .call_method1("array", (vec![1i32, 2i32], pa.call_method0("int32").unwrap()))
             .unwrap();
-        let plan = crate::frame_input::Inspected::inspect_planned(&arr, None).unwrap();
+        let plan = crate::frame_input::Inspected::inspect(&arr, None, &volas_core::MemoryBudget::host_default()).unwrap();
         let budget = plan.budget();
         assert_eq!(budget.dtype(), Some(volas_core::DType::I32));
         assert_eq!(budget.index_widening_bytes(), 16);

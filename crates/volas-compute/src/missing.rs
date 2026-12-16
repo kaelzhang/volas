@@ -119,22 +119,35 @@ pub(crate) fn validate_inputs_at(
     clock: KernelClock,
     policy: NanPolicy,
 ) -> Result<()> {
-    if matches!(clock, KernelClock::Window { span: 0 }) {
-        return Err(VolasError::Value(ROLLING_WINDOW_ERR.into()));
-    }
+    if let KernelClock::Window { span } = clock { crate::admission::validate_period(span)?; }
     validate_numeric_shapes(inputs, rows, origin)?;
-    for input in inputs {
-        if let Some(values) = input.as_i64() {
-            for (row, &value) in values.iter().enumerate() {
-                if input.is_valid(row) {
-                    validate_integer(value).map_err(|error| input_error_at_row(error, origin.saturating_add(row)))?;
-                }
-            }
-        }
-    }
+    validate_f64_inputs_in_range(inputs, rows.clone(), origin)?;
     if policy == NanPolicy::Raise {
         for row in rows.clone() {
             validate_nan_row_at(inputs, row, origin + row, policy)?;
+        }
+    }
+    Ok(())
+}
+
+/// Admit exactly representable Int64 operands over the declared physical rows.
+#[doc(hidden)]
+pub fn validate_f64_inputs_in_range(inputs: &[&Column], rows: Range<usize>, origin: usize) -> Result<()> {
+    if rows.start > rows.end || inputs.iter().any(|input| rows.end > input.len()) {
+        return Err(VolasError::Shape("operand lengths or observation range differ".into()));
+    }
+    origin.checked_add(rows.end).ok_or_else(|| VolasError::Value("indicator range overflows".into()))?;
+    for (slot, input) in inputs.iter().enumerate() {
+        let Some(values) = input.as_i64() else { continue };
+        if inputs[..slot].iter().any(|&other| std::ptr::eq(*input, other)) {
+            continue;
+        }
+        for row in rows.clone() {
+            #[cfg(volas_test_work)]
+            crate::resume::work::count_f64_input_row();
+            if input.is_valid(row) {
+                validate_integer(values[row]).map_err(|error| input_error_at_row(error, origin + row))?;
+            }
         }
     }
     Ok(())

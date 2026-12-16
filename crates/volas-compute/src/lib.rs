@@ -14,6 +14,7 @@ mod buf;
 mod column_kernel;
 mod guard;
 mod missing;
+pub use missing::validate_f64_inputs_in_range;
 mod options;
 mod pass;
 mod raw;

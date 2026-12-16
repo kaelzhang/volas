@@ -175,7 +175,7 @@ fn stochastic_handles_absent_smoothing_and_flat_ranges() {
     assert!(short_fk.iter().all(|v| v.is_nan()));
 
     let increasing = (0..80).map(|i| 100.0 + i as f64).collect::<Vec<_>>();
-    let out = values(prod::stochrsi_d_default_sma(&col(&increasing), 0, opt, &mut budget()).unwrap().unwrap());
+    let out = values(prod::stochrsi_d_sma(&col(&increasing), 14, 5, 3, 0, opt, &mut budget()).unwrap());
     assert!(out.contains(&0.0));
 }
 
@@ -235,7 +235,7 @@ fn rsi_cmo_resume_one_guards_and_match_vec_resume() {
 }
 
 #[test]
-fn scalar_resume_one_guards_and_inline_branches() {
+fn scalar_continuations_admit_only_complete_compatible_activity() {
     use crate::raw::codec_test_support::{capture_words, resume_one, workspace};
     use crate::{IndicatorCodec, IndicatorKernel};
     use crate::{Clock, IndicatorOptions};

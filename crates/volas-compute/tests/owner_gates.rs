@@ -425,8 +425,6 @@ fn inline_spill_has_fixed_extent(rel: &str, tokens: &[(usize, Token<'_>)], call:
             &[P(b'['), I("f64"), P(b';'), P(b'4'), P(b']')][..],
         ("raw/indicators/momentum/ultosc.rs", I("wide_weighted_average_ratio_product")) =>
             &[P(b')'), P(b';'), P(b'3'), P(b']')][..],
-        ("raw/indicators/stochastic.rs", I("stoch_d_sma_fused")) =>
-            &[I("StreamMean"), P(b':'), P(b':'), P(b'<'), P(b'3'), P(b'>')][..],
         ("raw/indicators/candles/precision.rs", I("candle_mean_inline")) =>
             &[P(b'['), I("Wide"), P(b';'), P(b'1'), P(b'0'), P(b']')][..],
         _ => return false,
@@ -434,30 +432,8 @@ fn inline_spill_has_fixed_extent(rel: &str, tokens: &[(usize, Token<'_>)], call:
     let Some(offset) = tokens[fun..call].iter().position(|(_, token)| *token == P(b'{'))
     else { return false; };
     let end = skip_balanced(tokens, fun + offset, b'{', b'}');
-    call < end && tokens[fun..end].windows(extent.len()).any(|part| matches_tokens(part, extent))
-}
-
-fn has_top_level_none(tokens: &[(usize, Token<'_>)]) -> bool {
-    use Token::{Ident as I, Punct as P};
-    let end = skip_balanced(tokens, 0, b'(', b')').saturating_sub(1);
-    let mut start = 1;
-    let mut cursor = 1;
-    while cursor <= end {
-        match tokens[cursor].1 {
-            P(b'(') => cursor = skip_balanced(tokens, cursor, b'(', b')'),
-            P(b'[') => cursor = skip_balanced(tokens, cursor, b'[', b']'),
-            P(b'{') => cursor = skip_balanced(tokens, cursor, b'{', b'}'),
-            P(b',' | b')') => {
-                if matches!(tokens.get(start..cursor), Some([(_, I("None"))])) {
-                    return true;
-                }
-                start = cursor + 1;
-                cursor += 1;
-            }
-            _ => cursor += 1,
-        }
-    }
-    false
+    call < end && tokens[fun..fun + offset].windows(extent.len())
+        .any(|part| matches_tokens(part, extent))
 }
 
 fn check_compute_admission_owners(rel: &str, source: &str) -> Vec<String> {
@@ -467,12 +443,6 @@ fn check_compute_admission_owners(rel: &str, source: &str) -> Vec<String> {
     for (i, &(line, token)) in tokens.iter().enumerate() {
         let rest = &tokens[i..];
         let rule = match token {
-            I("Csum") if matches!(rest.get(1..5), Some([
-                (_, P(b':')), (_, P(b':')), (_, I("of" | "of_rows" | "settle")), (_, P(b'(')),
-            ])) => "Csum must use its budgeted try_* entry",
-            I("Csum") if matches!(rest.get(1..5), Some([
-                (_, P(b':')), (_, P(b':')), (_, I("try_of" | "try_of_rows" | "try_settle")), (_, P(b'(')),
-            ])) && has_top_level_none(&rest[4..]) => "Csum requires a caller spill capability",
             I("SpillBudget") if rel != "admission.rs" && matches_tokens(rest, &[I("SpillBudget"), P(b':'), P(b':'), I("new")]) => {
                 if matches_tokens(&rest[4..], &[P(b'('), P(b'0'), P(b')')])
                     && inline_spill_has_fixed_extent(rel, &tokens, i)
@@ -548,31 +518,45 @@ mod tests {
 }
 
 #[test]
-fn cumulative_sum_gate_rejects_unbudgeted_calls() {
-    let source = "fn run() { Csum :: of(x); Csum::of_rows(rows); Csum :: settle (x); Csum::try_settle(x, spill); }";
-    assert_eq!(check_compute_admission_owners("example.rs", source).len(), 3);
+fn fixed_extent_spill_exception_rejects_unbounded_or_unrelated_constructors() {
+    let path = "raw/indicators/trend/ma.rs";
+    let inline = "fn symmetric_four_mean_wide(terms: [f64; 4]) {
+        let allowance = SpillBudget::new(0);
+        try_wide_mean_in(terms, 4, &allowance);
+    }";
+    assert!(check_compute_admission_owners(path, inline).is_empty());
+    for bypass in [
+        inline.replace("[f64; 4]", "&[f64]"),
+        inline.replace("[f64; 4]", "&[f64]").replace(
+            "let allowance", "let decoy: [f64; 4] = [0.0; 4]; let allowance",
+        ),
+        inline.replace("SpillBudget::new(0)", "SpillBudget::new(extra)"),
+        inline.replace("symmetric_four_mean_wide", "other_mean"),
+    ] {
+        assert_eq!(check_compute_admission_owners(path, &bypass).len(), 1, "{bypass}");
+    }
+    assert_eq!(check_compute_admission_owners("unrelated.rs", inline).len(), 1);
 }
 
 #[test]
-fn cumulative_sum_gate_reads_qualified_calls_and_top_level_arguments() {
-    let source = r#"
-        fn run() {
-            exact :: Csum :: try_of (rows, None);
-            Csum :: try_of_rows (
-                rows.map(|row| convert(row, Some(1))),
-                None,
-            );
-            Csum :: try_settle(words, None, |items| update(items));
-            Csum :: try_of(rows.map(|row| test(row, None)), Some(budget));
-            Csum :: try_settle(words, Some(budget), |items| update(items, None));
-        }
-    "#;
-    let violations = check_compute_admission_owners("example.rs", source);
-    assert_eq!(violations.len(), 3, "{violations:?}");
+fn native_truth_output_respects_the_callers_allocation_budget() {
+    use volas_core::{Column, DType, MemoryBudget, VolasError};
+
+    let column = Column::i64(vec![0, (1_i64 << 53) + 1]);
+    let mut tight = MemoryBudget::with_cap(Some(0));
+    assert!(matches!(volas_compute::indicators::repeat(&column, 1, &mut tight),
+        Err(VolasError::Memory(_))));
+    assert_eq!(tight.committed(), 0);
+
+    let mut room = MemoryBudget::with_cap(Some(4096));
+    let output = volas_compute::indicators::repeat(&column, 1, &mut room).unwrap();
+    assert_eq!(output.dtype(), DType::Bool);
+    assert_eq!(output.as_bool(), Some(&[false, true][..]));
+    assert!(output.is_valid(0) && output.is_valid(1));
 }
 
 #[test]
-fn compute_uses_shared_admission_and_capacity_owners() {
+fn compute_uses_shared_admission_and_spill_owners() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let files = production_rs_files(&src_root);
     let mut violations = Vec::new();
@@ -588,11 +572,10 @@ fn compute_uses_shared_admission_and_capacity_owners() {
         let source = fs::read_to_string(&path).expect("read production source");
         let stripped = prod_source(&source);
         violations.extend(check_compute_admission_owners(&rel, &stripped));
-
     }
     assert!(
         violations.is_empty(),
-        "production compute admission or capacity policy violations:\n{}",
+        "production compute admission or spill policy violations:\n{}",
         violations.join("\n")
     );
 }
@@ -637,48 +620,59 @@ fn no_duplicate_nan_input_error_literals_in_production_compute_source() {
 }
 
 #[test]
-fn state_words_never_calls_admit_host() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/state_words.rs");
-    let source = fs::read_to_string(&path).expect("read state_words.rs");
-    let stripped = prod_source(&source);
-    let violations: Vec<String> = stripped
-        .lines()
-        .enumerate()
-        .filter_map(|(idx, line)| {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                return None;
-            }
-            if trimmed.contains("admit_host") {
-                Some(format!("state_words.rs:{}: {trimmed}", idx + 1))
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert!(
-        violations.is_empty(),
-        "state_words.rs production code must never call StateWorkspace::admit_host:\n{}",
-        violations.join("\n")
-    );
+fn owner_gate_recognizes_calls_but_ignores_definitions_and_comments() {
+    assert_eq!(prod_source::call_lines("fn run() { codec.reads_current_close(
+ seed
+); }", "reads_current_close").len(), 1);
+    assert!(prod_source::call_lines("// reads_current_close(seed);
+fn reads_current_close(seed: bool) {}", "reads_current_close").is_empty());
+    assert!(prod_source::call_lines("fn run() { other.reads_close(seed); }", "reads_current_close").is_empty());
 }
 
-fn call_count(source: &str, name: &str) -> usize {
-    let stripped = prod_source(source);
-    tokenize_rust(&stripped).windows(3).filter(|tokens| {
-        matches!(tokens, [(_, preceding), (_, Token::Ident(found)), (_, Token::Punct(b'('))]
-            if *preceding != Token::Ident("fn") && *found == name)
-    }).count()
+fn volatility_transition_uses_codec_close_read_set(source: &str) -> bool {
+    use Token::{Ident as I, Punct as P};
+    let production = prod_source(source);
+    let tokens: Vec<_> = tokenize_rust(&production).into_iter().map(|(_, token)| token).collect();
+    let Some(body) = prod_source::function_body(&tokens, "step_transition") else { return false };
+    let body = &tokens[body];
+    let Some(start) = body.windows(3).position(|part| part == [I("let"), I("row_reads_nan"), P(b'=')])
+    else { return false };
+    let read_and_guard = &body[start + 3..];
+    let Some(end) = read_and_guard.iter().position(|token| *token == P(b';')) else { return false };
+    let (read_set, after) = (&read_and_guard[..end], &read_and_guard[end + 1..]);
+    let close_read = [I("codec"), P(b'.'), I("reads_current_close"), P(b'('), I("is_seed"), P(b')'),
+        P(b'&'), P(b'&'), I("values"), P(b'['), P(b'2'), P(b']'), P(b'.'), I("is_nan"), P(b'('), P(b')')];
+    let guarded_poison = [I("if"), P(b'!'), I("codec"), P(b'.'), I("is_memoryless_tr"),
+        P(b'('), P(b')'), P(b'&'), P(b'&'), I("row_reads_nan"), P(b'{'), I("return"), I("Ok"),
+        P(b'('), I("VolatilityStep"), P(b':'), P(b':'), I("Poisoned"), P(b'{')];
+    read_set.windows(close_read.len()).any(|part| part == close_read)
+        && after.starts_with(&guarded_poison)
+        && body.windows(2).filter(|part| *part == [I("reads_current_close"), P(b'(')]).count() == 1
 }
 
 #[test]
-fn owner_gate_recognizes_calls_but_ignores_definitions_and_comments() {
-    assert_eq!(call_count("fn run() { codec.reads_current_close(
- seed
-); }", "reads_current_close"), 1);
-    assert_eq!(call_count("// reads_current_close(seed);
-fn reads_current_close(seed: bool) {}", "reads_current_close"), 0);
-    assert_eq!(call_count("fn run() { other.reads_close(seed); }", "reads_current_close"), 0);
+fn volatility_transition_delegates_close_reads_and_poisons_only_stateful_lines() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resume/volatility.rs");
+    let source = fs::read_to_string(path).expect("read volatility activity");
+    assert!(volatility_transition_uses_codec_close_read_set(&source));
+}
+
+#[test]
+fn volatility_read_set_gate_rejects_another_receiver_or_an_altered_poison_guard() {
+    let valid = "fn step_transition() {
+        let row_reads_nan = codec.reads_current_close(is_seed) && values[2].is_nan();
+        if !codec.is_memoryless_tr() && row_reads_nan {
+            return Ok(VolatilityStep::Poisoned { seen: next_seen, output: Some(f64::NAN) });
+        }
+    }";
+    assert!(volatility_transition_uses_codec_close_read_set(valid));
+    for invalid in [
+        valid.replace("codec.reads_current_close", "another.reads_current_close"),
+        valid.replace("if !codec", "if ready && !codec"),
+        valid.replace("row_reads_nan {", "row_reads_nan && ready {"),
+    ] {
+        assert!(!volatility_transition_uses_codec_close_read_set(&invalid), "{invalid}");
+    }
 }
 
 #[test]
@@ -706,7 +700,7 @@ fn variance_entries_share_the_certified_readout() {
             assert!(function_delegates(&source, entry, owner), "{file}::{entry} must delegate through {owner}");
             checked_entries += 1;
         }
-        assert_eq!(call_count(&source, "comoment"), 0, "{file} must use the certified readout");
+        assert_eq!(prod_source::call_lines(&source, "comoment").len(), 0, "{file} must use the certified readout");
         for owner in owners {
             let expected = entries.clone().filter(|(_, _, call)| *call == owner).count();
             assert!(delegates_exactly(&source, owner, expected), "{file} must call {owner} {expected} times");
@@ -718,7 +712,7 @@ fn variance_entries_share_the_certified_readout() {
 }
 
 fn delegates_exactly(source: &str, owner: &str, count: usize) -> bool {
-    call_count(source, owner) == count
+    prod_source::call_lines(source, owner).len() == count
 }
 
 #[test]
@@ -734,7 +728,7 @@ fn variance_gate_rejects_a_second_delegate_call() {
 
 fn squeeze_delegates_widths_once(source: &str) -> bool {
     ["rolling_population_deviation", "try_compare_population_width"]
-        .into_iter().all(|call| call_count(source, call) == 1)
+        .into_iter().all(|call| prod_source::call_lines(source, call).len() == 1)
 }
 
 #[test]
@@ -754,52 +748,9 @@ fn squeeze_width_gate_rejects_a_second_delegate_call() {
     }
 }
 
-#[test]
-fn volatility_transition_uses_the_codec_close_read_set() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resume/volatility.rs");
-    let source = fs::read_to_string(path).expect("read volatility activity");
-    let production = prod_source(&source);
-    let (_, transition) = production.split_once("fn step_transition(").expect("volatility transition");
-    let (transition, _) = transition.split_once("fn admits_width(").expect("next activity method");
-    assert!(uses_codec_close_read_set(transition));
-}
-
-fn uses_codec_close_read_set(transition: &str) -> bool {
-    use Token::{Ident as I, Punct as P};
-    let tokens = tokenize_rust(transition);
-    let Some(start) = tokens.windows(2).position(|pair| matches_tokens(pair, &[I("let"), I("row_reads_nan")]))
-    else { return false; };
-    let mut after = tokens[start..].splitn(2, |(_, token)| *token == P(b';'));
-    let read_set = after.next().unwrap();
-    let close_read = [I("codec"), P(b'.'), I("reads_current_close"), P(b'('), I("is_seed"), P(b')'),
-        P(b'&'), P(b'&'), I("values"), P(b'['), P(b'2'), P(b']'), P(b'.'), I("is_nan"), P(b'('), P(b')')];
-    let poison_guard = [I("if"), P(b'!'), I("codec"), P(b'.'), I("is_memoryless_tr"),
-        P(b'('), P(b')'), P(b'&'), P(b'&'), I("row_reads_nan"), P(b'{')];
-    read_set.windows(close_read.len()).any(|window| matches_tokens(window, &close_read))
-        && after.next().is_some_and(|rest| matches_tokens(rest, &poison_guard))
-}
-
-#[test]
-fn volatility_read_set_gate_rejects_another_receiver_or_a_modified_guard() {
-    let valid = "let row_reads_nan = codec.reads_current_close(is_seed) && values[2].is_nan();
-        if !codec.is_memoryless_tr() && row_reads_nan { poison(); }";
-    assert!(uses_codec_close_read_set(valid));
-    for invalid in [
-        valid.replace("codec.reads_current_close", "another.reads_current_close"),
-        valid.replace("if !codec", "if ready && !codec"),
-        valid.replace("row_reads_nan {", "row_reads_nan && ready {"),
-    ] {
-        assert!(!uses_codec_close_read_set(&invalid), "{invalid}");
-    }
-}
-
 fn ppo_storage_paths_share_the_leg_transition(source: &str) -> bool {
-    let production = prod_source(source);
-    production.split("fn ").any(|item| {
-        item.starts_with("preview_words(") && call_count(item, "advance_leg") == 1
-    }) && production.split("fn ").any(|item| {
-        item.starts_with("preview(") && call_count(item, "advance_leg") == 2
-    })
+    function_call_count(source, "preview_words", "advance_leg") == Some(1)
+        && function_call_count(source, "preview", "advance_leg") == Some(2)
 }
 
 #[test]
@@ -819,24 +770,34 @@ fn ppo_serving_and_checkpoint_steps_share_recursive_leg_arithmetic() {
     assert!(!ppo_storage_paths_share_the_leg_transition(bypass));
     let shared = bypass.replace("unrelated_step(candidate)", "crate::stage::advance_leg (candidate)");
     assert!(ppo_storage_paths_share_the_leg_transition(&shared));
+    let reordered = "fn preview(renamed: State) {
+        if renamed.is_identity() { return advance_leg(renamed); }
+        crate::stage::advance_leg(renamed)
+    }
+    fn preview_words(words: State) { advance_leg(words) }";
+    assert!(ppo_storage_paths_share_the_leg_transition(reordered));
+}
+
+fn function_call_count(source: &str, entry: &str, owner: &str) -> Option<usize> {
+    use Token::{Ident as I, Punct as P};
+    let production = prod_source(source);
+    let tokens: Vec<_> = tokenize_rust(&production).into_iter().map(|(_, token)| token).collect();
+    let body = &tokens[prod_source::function_body(&tokens, entry)?];
+    Some(body.windows(2).enumerate().filter(|(index, pair)| {
+        *pair == [I(owner), P(b'(')] && (*index == 0 || body[*index - 1] != I("fn"))
+    }).count())
 }
 
 fn function_delegates(source: &str, entry: &str, owner: &str) -> bool {
-    use Token::{Ident as I, Punct as P};
-    let production = prod_source(source);
-    let tokens = tokenize_rust(&production);
-    tokens.split(|(_, token)| *token == I("fn")).skip(1).any(|function| {
-        matches!(function.first(), Some((_, I(name))) if *name == entry)
-            && function.windows(2).any(|pair| matches!(pair,
-                [(_, I(name)), (_, P(b'('))] if *name == owner))
-    })
+    function_call_count(source, entry, owner).is_some_and(|count| count > 0)
 }
 
 #[test]
-fn numeric_windows_delegate_participation_before_projection() {
+fn numeric_windows_share_participation_classification() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for (file, entry, owner) in [
         ("window/classify.rs", "float_special", "reduction_special"),
+        ("window/operation/presence.rs", "positions", "reduction_special"),
         ("window/sliding_reduction.rs", "current", "reduction_special"),
         ("window/ewm.rs", "evaluate", "float_special"),
         ("window/operation.rs", "execute", "float_special"),
@@ -851,19 +812,49 @@ fn numeric_windows_delegate_participation_before_projection() {
 }
 
 #[test]
-fn column_admission_precedes_stage_specific_reads() {
+fn float_input_entries_delegate_to_serving_admission() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for (file, entry, owner) in [
-        ("missing.rs", "validate_inputs_at", "validate_integer"),
-        ("column_kernel/row_input.rs", "joint", "validate_integer"),
+        ("missing.rs", "validate_inputs_at", "validate_f64_inputs_in_range"),
+        ("missing.rs", "validate_f64_inputs_in_range", "validate_integer"),
+        ("column_kernel/row_input.rs", "validate_f64", "validate_integer"),
+        ("indicators/batch_entries.rs", "mike", "validate_f64_inputs_in_range"),
+        ("indicators/row_entries.rs", "ichimoku", "validate_f64_inputs_in_range"),
         ("column_kernel/batch.rs", "evaluate_projected", "validate_inputs_at"),
         ("resume/pipeline/spec.rs", "validate_inputs", "validate_inputs_at"),
         ("resume/batch.rs", "validate_column_inputs", "validate_inputs_at"),
-        ("resume/mavp/covered.rs", "validate", "validate_inputs_at"),
+        ("resume/mavp/covered.rs", "new", "validate_inputs_at"),
+        ("resume/state.rs", "step_input", "validate_f64"),
+        ("resume.rs", "advance_input_words", "validate_f64"),
+        ("resume/ring/codec.rs", "advance_input_ring", "validate_f64"),
     ] {
         let source = fs::read_to_string(src.join(file)).unwrap();
         assert!(function_delegates(&source, entry, owner), "{file}::{entry} must call {owner}");
     }
     let fixture = "fn validate(values: &[Column]) { validate_lag_only(values); } fn other(v: &[Column]) { validate_inputs_at(v); }";
     assert!(!function_delegates(fixture, "validate", "validate_inputs_at"));
+    let routed = fixture.replace("validate_lag_only(values)", "missing::validate_inputs_at(values)");
+    assert!(function_delegates(&routed, "validate", "validate_inputs_at"));
+}
+
+fn raw_uses_resume_ring(source: &str) -> bool {
+    let source = prod_source(source);
+    let tokens = tokenize_rust(&source);
+    tokens.windows(4).any(|path| {
+        path[0].1 == Token::Ident("resume")
+            && path[1].1 == Token::Punct(b':')
+            && path[2].1 == Token::Punct(b':')
+            && path[3].1 == Token::Ident("ring")
+    })
+}
+
+#[test]
+fn raw_indicator_code_has_no_dependency_on_resume_ring() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/raw");
+    for path in production_rs_files(&source) {
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(!raw_uses_resume_ring(&content), "{}", path.display());
+    }
+    assert!(raw_uses_resume_ring("use crate::resume::ring::rolling::matches_slide as renamed;"));
+    assert!(!raw_uses_resume_ring("use crate::guard::SlideRecord;"));
 }

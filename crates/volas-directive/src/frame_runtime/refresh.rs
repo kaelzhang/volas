@@ -166,6 +166,7 @@ impl CacheRefresh<'_> {
         // Appends admit values against the existing input dtypes.
         let schema_changed = self.inner.is_stale_by_write() && self.inner.computed_binding_key(name)
             != Some(history::key_for(self.inner, node)?.as_ref());
+        stale.schema_changed = schema_changed;
         if !reach.history.recursive() && schema_changed {
             // The protected prefix survived the schema change. Recompute the stale
             // suffix from exact raw context before publishing any new endpoints.
@@ -204,7 +205,7 @@ impl CacheRefresh<'_> {
             && carried
             && (reach.history.recursive() || self.window.is_none())
         {
-            crate::replay::stage_states_at_in(self.inner, name, vr, self.budget)?
+            self.inner.stage_states_at_in(name, vr, self.budget)?
         } else {
             None
         };
@@ -403,21 +404,20 @@ impl CacheRefresh<'_> {
         // the resume takes over at the warm boundary; past it only the stale tail is
         // (the rows before are exact — and a head-dropped slice's carried head is not
         // reproducible from its own rows).
-        let schema_changed =
-            df.computed_binding_key(name) != Some(history::key_for(df, node)?.as_ref());
-        let from = if (warm || rebind_window) && !schema_changed { vr } else { 0 };
+        let from = if (warm || rebind_window) && !stale.schema_changed { vr } else { 0 };
         let publication_since = if from == 0 { df.origin() } else { since };
         let ws = self.budget.workspace("cache recompute");
         let frame = Frame::live(df, &ws).with_options(options);
         let source_binding = publication_binding(frame, node, publication_since, height, from)?;
         work(df.height());
+        let resident = df.uncovered_resident_in(self.budget)?;
         let (recomputed, state, before, anchors) =
             crate::exec_resume::execute_for_live_cache_in(
-                frame, node, df.uncovered_resident_in(self.budget)?,
+                frame, node, resident,
                 self.budget,
             )?;
         let ws = self.budget.workspace("cache tail").with_resident(
-            recomputed.allocated_bytes() + df.uncovered_resident_in(self.budget)?
+            recomputed.allocated_bytes() + resident
                 + crate::exec_resume::history::anchors_bytes(&anchors, anchors.capacity())
                 + StateBuffer::resident_bytes([state.as_ref(), before.as_ref()]),
         );
@@ -465,9 +465,7 @@ impl CacheRefresh<'_> {
             drop(led);
             return replay_column_in(self.inner, self.window, name, node, (vr, height, since), None, options, self.budget);
         }
-        let schema_changed = self.inner.computed_binding_key(name)
-            != Some(history::key_for(self.inner, node)?.as_ref());
-        let from = if warm && !schema_changed { vr } else { 0 };
+        let from = if warm && !stale.schema_changed { vr } else { 0 };
         let ws = self.budget.workspace("led cache recompute");
         let frame = Frame::live(&led, &ws).with_proof(self.inner).with_options(options);
         let target = Frame::live(self.inner, &ws).with_options(options);
@@ -503,9 +501,10 @@ impl CacheRefresh<'_> {
         let frame = Frame::new(input, &ws).with_origin(input_origin).with_proof(self.inner).with_options(options);
         let source_binding = recomputed_binding(frame, node, since, input_from..input.height(), rebind_window)?;
         work(input.height());
-        let output = crate::exec::execute_frame_in(frame, node, bytes.saturating_add(self.inner.uncovered_resident_in(self.budget)?), self.budget)?;
+        let resident = bytes.saturating_add(self.inner.uncovered_resident_in(self.budget)?);
+        let output = crate::exec::execute_frame_in(frame, node, resident, self.budget)?;
         let ws = self.budget.workspace("window cache tail").with_resident(
-            bytes + output.allocated_bytes() + self.inner.uncovered_resident_in(self.budget)?,
+            resident.saturating_add(output.allocated_bytes()),
         );
         let tail = crate::exec::slice_operand(&output, input_from, output.len(), &ws)?;
         self.publish_recomputed(name, node, (from, &tail, !restarts), CacheStates::Unchanged, Vec::new(), source_binding)

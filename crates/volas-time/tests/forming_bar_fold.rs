@@ -209,6 +209,7 @@ fn prepared_fold_checks_each_destination_before_reducing_the_next() {
                 let committed = budget.committed();
                 let mut probe_budget = MemoryBudget::host_default();
                 let mut probe = fb.try_clone(&mut probe_budget).unwrap();
+                let probe_committed = probe_budget.committed();
                 let err = capture_checked(&mut probe, &incoming, &Tz::Utc, None, &mut budget, |name, val| {
                         if name == "close" && val.unsigned_abs() > (1u64 << 53) {
                             Err(VolasError::PrecisionLoss(format!(
@@ -227,8 +228,13 @@ fn prepared_fold_checks_each_destination_before_reducing_the_next() {
                 } else {
                     assert!(matches!(err, VolasError::Overflow(_)), "{err}");
                 }
+                assert!(probe.bars().unwrap().equals(&snapshot_bars));
+                assert_eq!(probe.last_ts(), Some(if replace { 1 } else { 0 }));
                 assert!(fb.bars().unwrap().equals(&snapshot_bars));
                 assert_eq!(budget.committed(), committed);
+                assert_eq!(probe_budget.committed(), probe_committed);
+                drop(probe);
+                assert_eq!(probe_budget.committed(), 0);
             }
 
             // A legal incoming bar succeeds cleanly.
@@ -298,4 +304,37 @@ fn defer_non_memory_propagates_memory_and_defers_other_errors() {
         volas_core::DType::F64
     );
     assert_eq!(fb_ok.bars().unwrap().column("x").unwrap().get_f64(0), 1.0);
+}
+
+#[test]
+fn wrong_index_kind_is_rejected_before_row_bounds_or_publication() {
+    let seed = bar_i64(0, &["x"], &[4]);
+    let mut budget = MemoryBudget::host_default();
+    let mut forming = FormingBar::from_bars(
+        seed.try_clone().unwrap(), TimeFrame::Min5, AggSpec::new(Agg::Last, []), &mut budget,
+    ).unwrap();
+    for raw in [vec![], vec![9]] {
+        let non_datetime = DataFrame::new(
+            vec!["x".into()], vec![Column::i64(raw)], None,
+        ).unwrap();
+        let committed = budget.committed();
+        let identity = forming.bars().unwrap().columns()[0].storage_identity();
+        for row in [0, usize::MAX] {
+            assert!(matches!(forming.fold_bar(&non_datetime, row, &mut budget), Err(VolasError::DType(_))));
+            assert!(matches!(forming.rollover(&non_datetime, row, &mut budget), Err(VolasError::DType(_))));
+        }
+        let mut published = false;
+        let result = forming.fold_batch_into(
+            &mut published, &non_datetime, &Tz::Utc, None, &mut budget,
+            |_, _, _| Ok(()),
+            |flag, _, _, _| { *flag = true; Ok(()) },
+            |error| error,
+        );
+        assert!(matches!(result, Err(VolasError::DType(_))));
+        assert!(!published);
+        assert_eq!(budget.committed(), committed);
+        assert_eq!(forming.last_ts(), Some(0));
+        assert!(forming.bars().unwrap().equals(&seed));
+        assert_eq!(forming.bars().unwrap().columns()[0].storage_identity(), identity);
+    }
 }

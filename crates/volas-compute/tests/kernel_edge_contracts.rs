@@ -415,3 +415,149 @@ fn increase_batch_equals_resume_under_both_clocks() {
         }
     }
 }
+
+#[test]
+fn scalar_resume_admits_every_integer_before_participation_or_publication() {
+    use volas_core::{DType, Scalar, VolasError};
+
+    let budget = MemoryBudget::host_default();
+    let workspace = budget.workspace("scalar precision");
+    let bad = Scalar::I64((1_i64 << 53) + 1);
+    let exact = Scalar::I64(1_i64 << 53);
+    let gap = Scalar::NA(DType::F64);
+    let is_precision_error = |error| matches!(error,
+        VolasError::PrecisionLoss(message) if message.ends_with("at row 81"));
+    let codec = IndicatorCodec::new(IndicatorKernel::MedianPrice, Default::default()).unwrap();
+    let mut state = codec.start(81, &workspace).unwrap();
+    let mut before = vec![0.0; state.word_len()];
+    codec.write_words(&state, &mut before).unwrap();
+    let mut candidate = vec![-0.0; before.len()];
+    let sentinel = candidate.clone();
+    assert!(is_precision_error(codec.advance_scalar_row(
+        &mut state, 81, &[bad, gap], codec.clock(), &workspace,
+    ).unwrap_err()));
+    assert!(is_precision_error(codec.advance_scalar_words(
+        &before, &mut candidate, 81, &[bad, gap], codec.clock(), &workspace,
+    ).unwrap_err()));
+    assert!(candidate.iter().zip(&sentinel).all(|(a, b)| a.to_bits() == b.to_bits()));
+    codec.write_words(&state, &mut candidate).unwrap();
+    assert_eq!(candidate, before);
+    assert_eq!(codec.advance_scalar_row(
+        &mut state, 81, &[exact, gap], codec.clock(), &workspace,
+    ).unwrap(), StepOutcome::Value(None));
+
+    let codec = IndicatorCodec::new(IndicatorKernel::AccelerationBand { period: 2, upper: true }, Default::default()).unwrap();
+    let mut state = codec.start(79, &workspace).unwrap();
+    for row in 79..81 {
+        codec.advance_scalar_row(&mut state, row, &[exact, exact], codec.clock(), &workspace).unwrap();
+    }
+    let mut words = vec![0.0; state.word_len()];
+    codec.write_words(&state, &mut words).unwrap();
+    let mut layouts = [RingLayout::default()];
+    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
+    let mut seeds = [RingSeed::default()];
+    codec.seed_ring(&words, &mut seeds).unwrap();
+    let bytes = RingBuffer::required_bytes(&layouts).unwrap();
+    let mut ring_budget = MemoryBudget::host_default();
+    let mut ring_workspace = StateWorkspace::admit("scalar precision ring", 1, bytes, &mut ring_budget).unwrap();
+    let mut reservation = ring_workspace.claim(1, bytes).unwrap();
+    let mut ring = RingBuffer::open(&layouts, &seeds, words.len(),
+        |snapshot, output| write_ring_state(snapshot, 0..1, output), &mut reservation,
+    ).unwrap().unwrap();
+    let resident = ring.allocated_bytes();
+    let committed = ring_budget.committed();
+    {
+        let mut step = ring.step(RingRow::Last, words.len());
+        assert!(is_precision_error(codec.advance_scalar_ring(
+            &mut step, 0, 81, &[gap, bad], codec.clock(), &workspace, resident,
+        ).unwrap_err()));
+    }
+    assert_eq!(ring_budget.committed(), committed);
+    let mut unchanged = vec![0.0; words.len()];
+    ring.write_snapshot(RingRow::Last, &mut unchanged).unwrap();
+    assert!(unchanged.iter().zip(words).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+    let increase = IndicatorCodec::new(IndicatorKernel::Increase { repeat: 1, direction: 1 }, Default::default()).unwrap();
+    let mut live = increase.start(0, &workspace).unwrap();
+    increase.advance_scalar_row(&mut live, 0, &[exact], increase.clock(), &workspace).unwrap();
+    assert_eq!(increase.advance_scalar_row(
+        &mut live, 1, &[bad], increase.clock(), &workspace,
+    ).unwrap(), StepOutcome::Value(Some(1.0)));
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn price_projections_validate_declared_inputs_even_when_the_formula_does_not_read_them() {
+    use volas_compute::{indicators::{self as ind, IchimokuLine, MikeLine}, validate_f64_inputs_in_range};
+    use volas_core::VolasError;
+
+    let high = Column::i64(vec![8, 8, 8, 8]);
+    let low = Column::i64(vec![2, 2, 2, 2]);
+    let close = Column::i64(vec![4, 4, 4, 4]);
+    let bad = Column::i64(vec![4, 4, (1_i64 << 53) + 1, 4]);
+    let nan = Column::f64(vec![f64::NAN; 4]);
+    let options = IndicatorOptions::default();
+    let mut budget = MemoryBudget::host_default();
+    let refused = |result: volas_core::Result<Column>| {
+        assert!(matches!(result, Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 102")));
+    };
+    for line in [MikeLine::StrongR, MikeLine::StrongS] {
+        refused(ind::mike(&high, &low, &bad, 2, line, 100, options, &mut budget));
+        let result = ind::mike(&high, &low, &nan, 2, line, 100, options, &mut budget).unwrap();
+        assert!(result.is_valid(3));
+        let expected = if matches!(line, MikeLine::StrongR) { 14.0_f64 } else { -4.0 };
+        assert_eq!(result.get_f64(3).to_bits(), expected.to_bits());
+    }
+    for line in [IchimokuLine::Tenkan, IchimokuLine::Kijun, IchimokuLine::SenkouA, IchimokuLine::SenkouB] {
+        refused(ind::ichimoku(&high, &low, &bad, 2, 2, 2, line, 100, options, &mut budget));
+        let result = ind::ichimoku(&high, &low, &nan, 2, 2, 2, line, 100, options, &mut budget).unwrap();
+        let row = if matches!(line, IchimokuLine::SenkouA | IchimokuLine::SenkouB) { 3 } else { 1 };
+        assert!(result.is_valid(row));
+        assert_eq!(result.get_f64(row).to_bits(), 5.0_f64.to_bits());
+    }
+    refused(ind::ichimoku(&bad, &low, &close, 2, 2, 2, IchimokuLine::Chikou, 100, options, &mut budget));
+    refused(ind::ichimoku(&high, &bad, &close, 2, 2, 2, IchimokuLine::Chikou, 100, options, &mut budget));
+    refused(ind::ichimoku(&high, &low, &bad, 2, 2, 2, IchimokuLine::Chikou, 100, options, &mut budget));
+    validate_f64_inputs_in_range(&[&bad], 0..2, 100).unwrap();
+    assert!(matches!(validate_f64_inputs_in_range(&[&bad], 1..3, 100),
+        Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 102")));
+}
+
+#[cfg(volas_test_work)]
+#[test]
+fn positional_batch_adapters_scan_each_declared_integer_operand_once() {
+    use volas_compute::{indicators::{self as ind, MikeLine}, resume::work::measure_f64_input_rows};
+
+    let high = Column::i64(vec![8, 9, 10, 11, 12]);
+    let low = Column::i64(vec![2, 3, 4, 5, 6]);
+    let close = Column::i64(vec![4, 5, 6, 7, 8]);
+    let options = IndicatorOptions { window_clock: Clock::Positions, ..Default::default() };
+    for adapter in 0..7 {
+        let mut budget = MemoryBudget::host_default();
+        let (result, visits) = measure_f64_input_rows(|| match adapter {
+            0 => ind::brar_br(&high, &low, &close, 2, 100, options, &mut budget),
+            1 => ind::chop(&high, &low, &close, 2, 100, options, &mut budget),
+            2 => ind::coppock(&close, 2, 2, 1, 100, options, &mut budget),
+            3 => ind::mike(&high, &low, &close, 2, MikeLine::WeakR, 100, options, &mut budget),
+            4 => ind::ttm_squeeze_on(&high, &low, &close, 2, 2.0, 1.5, 100, options, &mut budget),
+            5 | 6 => ind::vortex(&high, &low, &close, 2, adapter == 5, 100, options, &mut budget),
+            _ => unreachable!(),
+        });
+        assert!(result.unwrap().is_valid(4), "adapter {adapter}");
+        assert_eq!(visits, 5 * if adapter == 2 { 1 } else { 3 }, "adapter {adapter}");
+    }
+}
+
+#[test]
+fn finite_cumulative_money_flow_needs_no_spill_allowance() {
+    use volas_compute::metadata::CumulativeVolume;
+
+    let codec = IndicatorCodec::new(IndicatorKernel::CumulativeVolume(CumulativeVolume::Ad), Default::default()).unwrap();
+    let budget = MemoryBudget::with_cap(Some(0));
+    let workspace = budget.workspace("finite money flow");
+    let mut state = codec.start(0, &workspace).unwrap();
+    // The location inside [1, 4] is one third of the range above its midpoint.
+    let value = codec.advance_row(&mut state, 0, &[Some(4.0), Some(1.0), Some(3.0), Some(6.0)], codec.clock(), &workspace);
+    assert_eq!(value.unwrap(), StepOutcome::Value(Some(2.0)));
+    assert_eq!(budget.committed(), 0);
+}

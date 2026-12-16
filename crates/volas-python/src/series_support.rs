@@ -1,7 +1,6 @@
 //! Free helpers backing the Series surface (arith / compare / logical
 //! resolution, the typed-scalar fill, slicing, and small constructors).
 
-use std::sync::Arc;
 use volas_core::column::selection::{Keep, Replacement, Selection};
 use volas_core::materialization::MemoryBudget;
 use volas_core::ColumnView;
@@ -11,7 +10,7 @@ use pyo3::types::{PyInt, PySlice, PyString};
 use volas_core::{ArithOp, BinOp, BoolOp, CmpOp, Column, DType, Index, Operand, Series};
 
 use crate::cell_scalar::CellScalar;
-use crate::coerce::pyany_to_column;
+use crate::coerce::pyany_to_column_named_in;
 use crate::convert::{borrowed, index_integer, slice_indices};
 use crate::errors::pyerr;
 use crate::series::PySeries;
@@ -101,22 +100,22 @@ fn series_from_frame(series: &Series, frame: &volas_core::DataFrame) -> PyResult
 /// `bool_series + True -> bool`, `int32_series + np.int32(1) -> int32`,
 /// `float32_series + np.float32(1) -> float32`, `int_series + 2 -> int64` and
 /// `+ 2.0 -> float64`, matching pandas / NumPy promotion. Anything else raises.
-pub(crate) fn series_rhs(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Rhs> {
+fn series_rhs(s: &Series, other: &Bound<'_, PyAny>, budget: &mut volas_core::BudgetScope<'_>) -> PyResult<Rhs> {
     if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
         return Ok(Rhs::Column(o.inner.data().clone()));
     }
-    if let Some(values) = array_operand(s, other)? {
+    if let Some(values) = array_operand_in(s, other, budget)? {
         return Ok(Rhs::Column(values));
     }
-    Ok(Rhs::Cell(
-        CellScalar::of(other)?.arithmetic_operand(s.data().dtype())?,
-    ))
+    let cell = CellScalar::of(other)?.arithmetic_operand(s.data().dtype())?;
+    budget.charge_persistent(1, cell.allocated_bytes(), "arithmetic scalar").map_err(pyerr)?;
+    Ok(Rhs::Cell(cell))
 }
 
 /// The right operand of a Series binary operator: a same-length column, or a
 /// scalar's one typed cell that every row reads in place.
-pub(crate) enum Rhs {
+enum Rhs {
     Column(Column),
     Cell(Column),
 }
@@ -124,36 +123,36 @@ pub(crate) enum Rhs {
 impl Rhs {
     /// Apply `op` with `left` on the left, or on the right when `swap` (the
     /// reflected `__radd__` etc.).
-    fn apply(&self, py: Python<'_>, left: &Column, swap: bool, op: ArithOp) -> PyResult<Column> {
+    fn apply(&self, py: Python<'_>, left: &Column, swap: bool, op: ArithOp, budget: &mut MemoryBudget) -> PyResult<Column> {
         py.detach(|| match self {
-            Rhs::Column(rhs) if swap => rhs.arith_in_budget(Operand::Column(left), op, &mut host()),
-            Rhs::Column(rhs) => left.arith_in_budget(Operand::Column(rhs), op, &mut host()),
+            Rhs::Column(rhs) if swap => rhs.arith_in_budget(Operand::Column(left), op, budget),
+            Rhs::Column(rhs) => left.arith_in_budget(Operand::Column(rhs), op, budget),
             Rhs::Cell(cell) => left.arith_in_budget(
                 Operand::Cell {
                     cell,
                     reflected: swap,
                 },
                 op,
-                &mut host(),
+                budget,
             ),
         })
         .map_err(pyerr)
     }
 }
 
-fn host() -> volas_core::MemoryBudget {
-    volas_core::MemoryBudget::host_default()
-}
-
 /// An array operand of a Series binary operator (arithmetic, comparison, logic) — a
 /// 1-D NumPy array, a list or a tuple — as a column: it has no labels, so it pairs
 /// with the series by position and must have its length (a `ValueError` otherwise).
 /// `None` for any other operand (a scalar, a 0-d array).
-pub(crate) fn array_operand(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
+fn array_operand_in(
+    s: &Series, other: &Bound<'_, PyAny>, scope: &mut volas_core::BudgetScope<'_>,
+) -> PyResult<Option<Column>> {
     if !crate::array_like::is_array(other)? {
         return Ok(None);
     }
-    let values = pyany_to_column(other, None)?;
+    let values = scope.transient(|budget| pyany_to_column_named_in(other, None, None, budget))?;
+    scope.charge_persistent(values.len(), values.allocated_bytes(), "Series array operand")
+        .map_err(pyerr)?;
     if values.len() != s.len() {
         return Err(crate::errors::val_err(format!(
             "operands have different lengths: a Series of {} and an array of {}",
@@ -200,7 +199,7 @@ pub(crate) fn indexes_equal(a: &Index, b: &Index) -> PyResult<bool> {
 /// Used by the dtype-preserving transforms (the typed Column ops decide dtype).
 pub(crate) fn col_to_series(s: &Series, data: Column) -> PyResult<PySeries> {
     Ok(PySeries {
-        inner: Series::new(s.name().map(str::to_owned), data, Arc::clone(s.index()))
+        inner: Series::new(s.name().map(str::to_owned), data, s.index().clone())
             .map_err(pyerr)?,
     })
 }
@@ -214,25 +213,28 @@ pub(crate) fn series_arith(
     op: BinOp,
     swap: bool,
 ) -> PyResult<PySeries> {
-    let rhs = series_rhs(s, other)?;
-    col_to_series(s, rhs.apply(other.py(), s.data(), swap, ArithOp::Bin(op))?)
+    series_arith_op(s, other, ArithOp::Bin(op), swap)
 }
 
-/// A Series `/` op (always float). `swap` reflects it (`__rtruediv__`).
+/// A Series `/` op (always float).
 pub(crate) fn series_div(s: &Series, other: &Bound<'_, PyAny>, swap: bool) -> PyResult<PySeries> {
-    let rhs = series_rhs(s, other)?;
-    col_to_series(s, rhs.apply(other.py(), s.data(), swap, ArithOp::Div)?)
+    series_arith_op(s, other, ArithOp::Div, swap)
 }
 
-/// A Series `//` op (floor division, dtype-preserving). `swap` reflects it
-/// (`__rfloordiv__`).
+/// A Series `//` op (floor division, dtype-preserving).
 pub(crate) fn series_floordiv(
-    s: &Series,
-    other: &Bound<'_, PyAny>,
-    swap: bool,
+    s: &Series, other: &Bound<'_, PyAny>, swap: bool,
 ) -> PyResult<PySeries> {
-    let rhs = series_rhs(s, other)?;
-    col_to_series(s, rhs.apply(other.py(), s.data(), swap, ArithOp::FloorDiv)?)
+    series_arith_op(s, other, ArithOp::FloorDiv, swap)
+}
+
+fn series_arith_op(
+    s: &Series, other: &Bound<'_, PyAny>, op: ArithOp, swap: bool,
+) -> PyResult<PySeries> {
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
+    let rhs = series_rhs(s, other, &mut scope)?;
+    col_to_series(s, rhs.apply(other.py(), s.data(), swap, op, &mut scope)?)
 }
 
 /// Element-wise comparison -> bool Series (positional), dtype-aware via
@@ -241,37 +243,46 @@ pub(crate) fn series_floordiv(
 /// The right operand is built to the left column's dtype (a str scalar for a str
 /// column, a parsed timestamp for a datetime column, a number for a numeric one).
 pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyResult<PySeries> {
+    let mut budget = MemoryBudget::host_default();
+    col_to_series(s, series_cmp_in(s, other, op, &mut budget)?)
+}
+
+pub(crate) fn series_cmp_in(
+    s: &Series, other: &Bound<'_, PyAny>, op: CmpOp, budget: &mut MemoryBudget,
+) -> PyResult<Column> {
     let py = other.py();
     let data = s.data();
-    let out = if let Some(o) = borrowed::<PySeries>(other)? {
+    let mut scope = budget.scope();
+    if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
         let rhs = o.inner.data().clone();
-        py.detach(|| data.compare(&rhs, op)).map_err(pyerr)?
-    } else if let Some(values) = array_operand(s, other)? {
-        py.detach(|| data.compare(&values, op)).map_err(pyerr)?
+        py.detach(|| data.compare_in_budget(Operand::Column(&rhs), op, &mut scope)).map_err(pyerr)
+    } else if let Some(values) = array_operand_in(s, other, &mut scope)? {
+        py.detach(|| data.compare_in_budget(Operand::Column(&values), op, &mut scope)).map_err(pyerr)
     } else {
-        let scalar = CellScalar::of(other)?;
-        scalar.compare_column_detached(py, data, op)?
-    };
-    col_to_series(s, out)
+        CellScalar::of(other)?.compare_column_detached_in(py, data, op, &mut scope)
+    }
 }
 
 /// Compare a datetime column against a text scalar using [`volas_core::datetime::locate_ns_in_tz`]
 /// and [`volas_core::datetime::TextInstant::cmp_target`].
-pub(crate) fn compare_datetime_text(col: &Column, text: &str, op: CmpOp) -> PyResult<Column> {
+pub(crate) fn compare_datetime_text(
+    col: &Column, text: &str, op: CmpOp, budget: &mut MemoryBudget,
+) -> PyResult<Column> {
     let Some(instant) = crate::cell_scalar::locate_datetime_operand(text)? else {
         let cell = Column::na_of(DType::Datetime, 1).map_err(pyerr)?;
         return col
-            .compare(Operand::Cell { cell: &cell, reflected: false }, op)
+            .compare_in_budget(Operand::Cell { cell: &cell, reflected: false }, op, budget)
             .map_err(pyerr);
     };
     match instant.cmp_target(op) {
         volas_core::datetime::TextInstantCmp::Exact(cmp_op, ns) => {
             let cell = Column::datetime(vec![ns]).map_err(pyerr)?;
-            col.compare(Operand::Cell { cell: &cell, reflected: false }, cmp_op)
+            col.compare_in_budget(Operand::Cell { cell: &cell, reflected: false }, cmp_op, budget)
                 .map_err(pyerr)
         }
         volas_core::datetime::TextInstantCmp::Const(value) => {
+            budget.check_transient(col.len(), col.len() as u128, "comparison result").map_err(pyerr)?;
             let values = volas_core::repeat_rows(value, col.len(), "comparison result").map_err(pyerr)?;
             Column::bool_with(values, col.validity().clone()).map_err(pyerr)
         }
@@ -365,7 +376,7 @@ pub(crate) fn bool_mask_key<'a>(
     if let Some(s) = borrowed::<PySeries>(key)? {
         return Ok(match s.inner.data().view() {
             ColumnView::Bool(..) => {
-                require_aligned(labels(budget)?.as_ref(), s.inner.index())?;
+                budget.transient(|scope| require_aligned(labels(scope)?.as_ref(), s.inner.index()))?;
                 Some(BoolMask::Column { data: s.inner.data().clone(), scratch: 0 })
             }
             _ => None,
@@ -661,13 +672,17 @@ pub(crate) fn series_logical(
     other: &Bound<'_, PyAny>,
     op: BoolOp,
 ) -> PyResult<PySeries> {
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
     let rhs = if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
         Rhs::Column(o.inner.data().clone())
-    } else if let Some(values) = array_operand(s, other)? {
+    } else if let Some(values) = array_operand_in(s, other, &mut scope)? {
         Rhs::Column(values)
     } else {
-        Rhs::Cell(CellScalar::bitwise_operand(other, s.dtype())?)
+        let cell = CellScalar::bitwise_operand(other, s.dtype())?;
+        scope.charge_persistent(1, cell.allocated_bytes(), "bitwise scalar").map_err(pyerr)?;
+        Rhs::Cell(cell)
     };
     let py = other.py();
     let data = s.data();
@@ -680,7 +695,7 @@ pub(crate) fn series_logical(
                     reflected: false,
                 },
             };
-            data.logical(operand, op)
+            data.logical_in_budget(operand, op, &mut scope)
         })
         .map_err(pyerr)?;
     col_to_series(s, out)

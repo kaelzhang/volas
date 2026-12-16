@@ -122,7 +122,8 @@ impl VolatilityActivity {
                 Ok(output)
             }
             VolatilityStep::Warmup { seen } => {
-                workspace.reserve(&mut self.seed, 1, 0)?;
+                let old = if self.seed.len() == self.seed.capacity() { resident } else { 0 };
+                workspace.reserve(&mut self.seed, 1, old)?;
                 self.seed.push(values);
                 self.seen = seen;
                 Ok(None)

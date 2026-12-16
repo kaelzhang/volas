@@ -2,7 +2,8 @@
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::fmt::Write as _;
+use std::io::{self, Write};
 use std::path::Path;
 
 use volas_core::datetime::{self, FractionalSeconds};
@@ -80,7 +81,46 @@ impl FloatFormat {
 
     /// Apply this float format specification to `x`.
     pub fn format(self, x: f64) -> String {
-        fmt_f64_with(self.precision, self.kind, x)
+        let [field, rounded] = self.workspace();
+        let mut field = String::with_capacity(field);
+        let mut rounded = String::with_capacity(rounded);
+        self.write(x, &mut field, &mut rounded);
+        field
+    }
+
+    fn workspace(self) -> [usize; 2] {
+        let p = self.precision.unwrap_or(6);
+        match self.kind {
+            'e' => [p + 8, p + 8],
+            'g' => [p + 8, p + 8],
+            _ => [p + 311, 0],
+        }
+    }
+
+    fn write(self, x: f64, field: &mut String, rounded: &mut String) {
+        if !x.is_finite() {
+            write!(field, "{x}").unwrap();
+            return;
+        }
+        let p = self.precision.unwrap_or(6);
+        if self.kind == 'f' {
+            write!(field, "{x:.p$}").unwrap();
+            return;
+        }
+        let digits = if self.kind == 'g' { p.saturating_sub(1) } else { p };
+        rounded.clear();
+        write!(rounded, "{x:.digits$e}").unwrap();
+        let (mantissa, exponent) = rounded.split_once('e').expect("scientific form");
+        let exponent: i32 = exponent.parse().expect("decimal exponent");
+        if self.kind == 'e' {
+            write!(field, "{mantissa}e{exponent:+03}").unwrap();
+        } else if exponent < -4 || exponent >= p.max(1) as i32 {
+            write!(field, "{}e{exponent:+03}", trim_fraction(mantissa)).unwrap();
+        } else {
+            let decimals = (p.max(1) as i64 - 1 - i64::from(exponent)).max(0) as usize;
+            write!(field, "{x:.decimals$}").unwrap();
+            field.truncate(trim_fraction(field).len());
+        }
     }
 }
 
@@ -129,8 +169,8 @@ pub fn write_csv(
     writer: &mut dyn Write,
     opts: &WriteCsvOptions<'_>,
 ) -> Result<()> {
-    validate_write_options(frame, opts)?;
-    write_csv_rows(frame, writer, opts, Path::new("<CSV stream>"))
+    let mut workspace = CsvWorkspace::prepare(frame, opts, &MemoryBudget::host_default(), 0, false)?;
+    write_csv_rows(frame, writer, opts, &mut workspace, Path::new("<CSV stream>"))
 }
 
 /// Stream `frame` as RFC-4180 CSV directly to `path` via a buffered file writer.
@@ -147,18 +187,18 @@ pub fn write_csv_path(frame: &DataFrame, path: &Path, opts: &WriteCsvOptions<'_>
 
 impl WriteCsvOptions<'_> {
     /// Stream CSV to a path while the caller's selection and visible frame stay funded.
+    #[doc(hidden)]
     pub fn write_path_in_budget(
         &self,
         frame: &DataFrame,
         path: &Path,
         budget: &MemoryBudget,
     ) -> Result<()> {
-        validate_write_options(frame, self)?;
-        let col_count = self.columns.map_or(frame.width(), |cols| cols.len());
-        budget.check_transient(col_count, precision_bytes(col_count), "CSV column precisions")?;
+        let mut workspace = CsvWorkspace::prepare(frame, self, budget, FILE_BUFFER_BYTES, false)?;
+        let buffer = std::mem::take(&mut workspace.writer);
         let file = File::create(path).map_err(|error| VolasError::io(&error, path))?;
-        let mut writer = BufWriter::new(file);
-        write_csv_rows(frame, &mut writer, self, path)?;
+        let mut writer = CsvFileWriter { file, buffer };
+        write_csv_rows(frame, &mut writer, self, &mut workspace, path)?;
         writer.flush().map_err(|error| VolasError::io(&error, path))
     }
 }
@@ -169,17 +209,9 @@ pub fn frame_to_csv_string(
     opts: &WriteCsvOptions<'_>,
     budget: &mut MemoryBudget,
 ) -> Result<String> {
-    validate_write_options(frame, opts)?;
-    if !opts.sep.is_ascii() {
-        return Err(VolasError::Value(
-            "CSV string delimiter must be an ASCII byte".into(),
-        ));
-    }
-    let col_count = opts.columns.map_or(frame.width(), |cols| cols.len());
-    let field_count = col_count + usize::from(opts.index);
-    let prec_bytes = precision_bytes(col_count);
-    let minimum = (frame.height() as u128).saturating_mul(field_count as u128);
-    budget.check_transient(frame.height(), prec_bytes.saturating_add(minimum), "CSV bytes")?;
+    let mut workspace = CsvWorkspace::prepare(frame, opts, budget, 0, true)?;
+    let minimum = (frame.height() as u128)
+        .saturating_mul((workspace.precisions.len() + usize::from(opts.index)) as u128);
     let mut out = String::new();
     let initial = minimum.min(usize::MAX as u128) as usize;
     if initial > 0 {
@@ -188,10 +220,10 @@ pub fn frame_to_csv_string(
     let mut writer = BudgetedStringWriter {
         out,
         budget,
-        overhead: prec_bytes,
+        overhead: workspace.bytes,
         error: None,
     };
-    let res = write_csv_rows(frame, &mut writer, opts, Path::new("<CSV string>"));
+    let res = write_csv_rows(frame, &mut writer, opts, &mut workspace, Path::new("<CSV string>"));
     if let Some(err) = writer.error {
         return Err(err);
     }
@@ -206,8 +238,122 @@ pub fn frame_to_csv_string(
     Ok(out)
 }
 
-fn precision_bytes(columns: usize) -> u128 {
-    columns as u128 * size_of::<FractionalSeconds>() as u128
+const FILE_BUFFER_BYTES: usize = 8 * 1024;
+
+struct CsvFileWriter {
+    file: File,
+    buffer: Vec<u8>,
+}
+
+impl Write for CsvFileWriter {
+    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+        let len = bytes.len();
+        if len > FILE_BUFFER_BYTES - self.buffer.len() {
+            self.flush()?;
+        }
+        if len >= FILE_BUFFER_BYTES {
+            self.file.write_all(bytes)?;
+            bytes = &[];
+        }
+        self.buffer.extend_from_slice(bytes);
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.write_all(&self.buffer)?;
+        self.buffer.clear();
+        self.file.flush()
+    }
+}
+
+struct CsvWorkspace {
+    precisions: Vec<FractionalSeconds>,
+    field: String,
+    rounded: String,
+    index_format: Option<datetime::Strftime<'static>>,
+    writer: Vec<u8>,
+    bytes: u128,
+}
+
+impl CsvWorkspace {
+    fn prepare(
+        frame: &DataFrame,
+        opts: &WriteCsvOptions<'_>,
+        budget: &MemoryBudget,
+        writer_bytes: usize,
+        string_output: bool,
+    ) -> Result<Self> {
+        validate_write_options(frame, opts)?;
+        if string_output && !opts.sep.is_ascii() {
+            return Err(VolasError::Value("CSV string delimiter must be an ASCII byte".into()));
+        }
+
+        let selected = opts.columns.map_or(frame.width(), |cols| cols.len());
+        let pos_at = |k: usize| opts.columns.map_or(k, |cols| cols[k]);
+        let mut field = 0;
+        let mut rounded = 0;
+        let datetime_index = frame.height() != 0 && opts.index
+            && matches!(frame.index().kind(), IndexKind::Datetime(..));
+        // This format has thirteen tokens. Bound their representation beside
+        // the output scratch while compiling and using the formatter.
+        let index_tokens = if datetime_index { 13 * 64 } else { 0 };
+        if frame.height() != 0 {
+            if opts.index {
+                match frame.index().kind() {
+                    IndexKind::Datetime(..) => field = 38,
+                    IndexKind::Str(_) => {}
+                    _ => field = 20,
+                }
+            }
+            for k in 0..selected {
+                match frame.columns()[pos_at(k)].view() {
+                    ColumnView::F64(..) | ColumnView::F32(..) => {
+                        let [formatted, scientific] = opts.float_format.map_or([32, 0], FloatFormat::workspace);
+                        field = field.max(formatted);
+                        rounded = rounded.max(scientific);
+                    }
+                    ColumnView::I64(..) | ColumnView::I32(..) => field = field.max(20),
+                    ColumnView::Datetime(..) => field = field.max(29),
+                    _ => {}
+                }
+            }
+        }
+        let bytes = selected as u128 * size_of::<FractionalSeconds>() as u128
+            + field as u128 + rounded as u128 + index_tokens as u128;
+        let output = if string_output {
+            frame.height() as u128 * (selected + usize::from(opts.index)) as u128
+        } else {
+            writer_bytes as u128
+        };
+        let role = if string_output { "CSV bytes" } else { "CSV workspace" };
+        budget.check_transient(frame.height(), bytes.saturating_add(output), role)?;
+
+        let mut precisions = reserve_rows::<FractionalSeconds>(selected, "CSV column precisions")?;
+        for k in 0..selected {
+            let precision = match frame.columns()[pos_at(k)].view() {
+                ColumnView::Datetime(values, valid) => datetime_precision(
+                    (0..values.len())
+                        .filter(|&row| valid.is_valid(row))
+                        .map(|row| values[row]),
+                ),
+                _ => FractionalSeconds::Seconds,
+            };
+            precisions.push(precision);
+        }
+        let mut field_buffer = String::new();
+        reserve_row_storage(field, "CSV field formatting", |n| field_buffer.try_reserve_exact(n))?;
+        let mut rounded_buffer = String::new();
+        reserve_row_storage(rounded, "CSV float rounding", |n| rounded_buffer.try_reserve_exact(n))?;
+        let index_format = if datetime_index {
+            let available = budget.workspace(role)
+                .sub_budget(frame.height(), bytes - index_tokens as u128 + output)?;
+            Some(datetime::Strftime::new_in_budget("%Y-%m-%d %H:%M:%S%.f%:z", &available)?)
+        } else {
+            None
+        };
+        let writer = reserve_rows(writer_bytes, "CSV writer buffer")?;
+        Ok(Self { precisions, field: field_buffer, rounded: rounded_buffer, index_format, writer, bytes })
+    }
 }
 
 fn validate_write_options(frame: &DataFrame, opts: &WriteCsvOptions<'_>) -> Result<()> {
@@ -236,24 +382,11 @@ fn write_csv_rows(
     frame: &DataFrame,
     writer: &mut dyn Write,
     opts: &WriteCsvOptions<'_>,
+    workspace: &mut CsvWorkspace,
     path: &Path,
 ) -> Result<()> {
-    let selected_count = opts.columns.map_or(frame.width(), |cols| cols.len());
+    let selected_count = workspace.precisions.len();
     let pos_at = |k: usize| opts.columns.map_or(k, |cols| cols[k]);
-    let mut precisions =
-        reserve_rows::<FractionalSeconds>(selected_count, "CSV column precisions")?;
-    for k in 0..selected_count {
-        let col = &frame.columns()[pos_at(k)];
-        let precision = match col.view() {
-            ColumnView::Datetime(values, valid) => datetime_precision(
-                (0..values.len())
-                    .filter(|&row| valid.is_valid(row))
-                    .map(|row| values[row]),
-            ),
-            _ => FractionalSeconds::Seconds,
-        };
-        precisions.push(precision);
-    }
 
     let map_io = |err: io::Error| VolasError::io(&err, path);
     let field_count = selected_count + usize::from(opts.index);
@@ -270,26 +403,40 @@ fn write_csv_rows(
         .map_err(map_io)?;
     }
 
-    let columns = frame.columns();
     for row in 0..frame.height() {
-        let label = opts.index.then(|| index_label_csv(frame.index(), row));
-        let cells = precisions.iter().enumerate().map(|(k, &precision)| {
-            cell_to_csv(
-                &columns[pos_at(k)],
+        let first_row = row == 0 && !opts.header;
+        if opts.index {
+            workspace.field.clear();
+            let label = match frame.index().kind() {
+                IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
+                    let value = frame.index().label_at(row).as_i64().unwrap();
+                    write!(&mut workspace.field, "{value}").unwrap();
+                    Cow::Borrowed(workspace.field.as_str())
+                }
+                IndexKind::Datetime(values, tz) => {
+                    workspace.index_format.as_ref().expect("prepared datetime index format")
+                        .format_into(values[row], tz, &mut workspace.field)?;
+                    Cow::Borrowed(workspace.field.as_str())
+                }
+                IndexKind::Str(values) => Cow::Borrowed(values.get(row)),
+            };
+            write_row_field(writer, &label, opts.sep, field_count, 0, first_row).map_err(map_io)?;
+        }
+        for k in 0..selected_count {
+            workspace.field.clear();
+            let cell = cell_to_csv(
+                &frame.columns()[pos_at(k)],
                 row,
                 opts.na_rep,
                 opts.float_format,
-                precision,
-            )
-        });
-        write_csv_row(
-            writer,
-            label.into_iter().chain(cells),
-            opts.sep,
-            field_count,
-            row == 0 && !opts.header,
-        )
-        .map_err(map_io)?;
+                workspace.precisions[k],
+                &mut workspace.field,
+                &mut workspace.rounded,
+            );
+            write_row_field(writer, &cell, opts.sep, field_count, k + usize::from(opts.index), first_row)
+                .map_err(map_io)?;
+        }
+        writer.write_all(b"\n").map_err(map_io)?;
     }
     Ok(())
 }
@@ -302,18 +449,27 @@ fn write_csv_row(
     first_row: bool,
 ) -> io::Result<()> {
     for (position, field) in fields.enumerate() {
-        if position != 0 {
-            writer.write_all(&[sep])?;
-        }
-        let field = field.as_ref();
-        // A singleton empty field would look like a blank line, and U+FEFF at
-        // byte zero would look like a stream BOM.
-        let force_quotes =
-            (field_count == 1 && field.is_empty())
-                || (first_row && position == 0 && field.starts_with('\u{feff}'));
-        write_escaped_field(writer, field, sep, force_quotes)?;
+        write_row_field(writer, field.as_ref(), sep, field_count, position, first_row)?;
     }
     writer.write_all(b"\n")
+}
+
+fn write_row_field(
+    writer: &mut dyn Write,
+    field: &str,
+    sep: u8,
+    field_count: usize,
+    position: usize,
+    first_row: bool,
+) -> io::Result<()> {
+    if position != 0 {
+        writer.write_all(&[sep])?;
+    }
+    // A singleton empty field resembles a blank line. U+FEFF at byte zero
+    // resembles a stream BOM.
+    let force_quotes = (field_count == 1 && field.is_empty())
+        || (first_row && position == 0 && field.starts_with('\u{feff}'));
+    write_escaped_field(writer, field, sep, force_quotes)
 }
 
 fn write_escaped_field(
@@ -373,60 +529,40 @@ fn cell_to_csv<'a>(
     na_rep: &'a str,
     ff: Option<FloatFormat>,
     precision: FractionalSeconds,
+    field: &'a mut String,
+    rounded: &mut String,
 ) -> Cow<'a, str> {
     if !col.is_valid(i) {
         return Cow::Borrowed(na_rep);
     }
     match col.view() {
-        ColumnView::F64(v, _) if v[i].is_nan() => Cow::Borrowed("NaN"),
-        ColumnView::F64(v, _) => Cow::Owned(match ff {
-            Some(ff) => ff.format(v[i]),
-            None => format!("{:?}", v[i]),
-        }),
-        ColumnView::F32(v, _) if v[i].is_nan() => Cow::Borrowed("NaN"),
-        ColumnView::F32(v, _) => Cow::Owned(match ff {
-            Some(ff) => ff.format(v[i] as f64),
-            None => format!("{:?}", v[i]),
-        }),
-        ColumnView::Bool(v, _) => Cow::Borrowed(if v[i] { "True" } else { "False" }),
-        ColumnView::I64(v, _) => Cow::Owned(v[i].to_string()),
-        ColumnView::I32(v, _) => Cow::Owned(v[i].to_string()),
-        ColumnView::Str(v, _) => Cow::Borrowed(v.get(i)),
+        ColumnView::F64(v, _) if v[i].is_nan() => return Cow::Borrowed("NaN"),
+        ColumnView::F64(v, _) => match ff {
+            Some(ff) => ff.write(v[i], field, rounded),
+            None => write!(field, "{:?}", v[i]).unwrap(),
+        },
+        ColumnView::F32(v, _) if v[i].is_nan() => return Cow::Borrowed("NaN"),
+        ColumnView::F32(v, _) => match ff {
+            Some(ff) => ff.write(v[i] as f64, field, rounded),
+            None => write!(field, "{:?}", v[i]).unwrap(),
+        },
+        ColumnView::Bool(v, _) => return Cow::Borrowed(if v[i] { "True" } else { "False" }),
+        ColumnView::I64(v, _) => write!(field, "{}", v[i]).unwrap(),
+        ColumnView::I32(v, _) => write!(field, "{}", v[i]).unwrap(),
+        ColumnView::Str(v, _) => return Cow::Borrowed(v.get(i)),
         ColumnView::Datetime(v, _) => {
-            Cow::Owned(datetime::format_ns_with_fraction(v[i], precision))
-        }
-    }
-}
-
-/// Apply a parsed printf-style float format `(precision, kind)` to `x`.
-fn fmt_f64_with(prec: Option<usize>, kind: char, x: f64) -> String {
-    if !x.is_finite() {
-        return x.to_string();
-    }
-    let p = prec.unwrap_or(6);
-    match kind {
-        'e' => scientific(x, p),
-        'g' => {
-            let p = p.max(1);
-            let rounded = format!("{x:.digits$e}", digits = p - 1);
-            let (mantissa, exponent) = rounded.split_once('e').expect("scientific form");
-            let exponent: i32 = exponent.parse().expect("decimal exponent");
-            if exponent < -4 || exponent >= p as i32 {
-                format!("{}e{exponent:+03}", trim_fraction(mantissa))
-            } else {
-                let decimals = (p as i64 - 1 - i64::from(exponent)).max(0) as usize;
-                trim_fraction(&format!("{x:.decimals$}")).to_string()
+            datetime::write_ns(field, v[i]).unwrap();
+            let digits = datetime::FractionalSeconds::for_instant(v[i]) as usize * 3;
+            let wanted = precision as usize * 3;
+            if digits < wanted {
+                if digits == 0 {
+                    field.push('.');
+                }
+                field.extend(std::iter::repeat_n('0', wanted - digits));
             }
         }
-        _ => format!("{x:.p$}"),
     }
-}
-
-fn scientific(x: f64, precision: usize) -> String {
-    let raw = format!("{x:.precision$e}");
-    let (mantissa, exponent) = raw.split_once('e').expect("scientific form");
-    let exponent: i32 = exponent.parse().expect("decimal exponent");
-    format!("{mantissa}e{exponent:+03}")
+    Cow::Borrowed(field)
 }
 
 fn trim_fraction(s: &str) -> &str {

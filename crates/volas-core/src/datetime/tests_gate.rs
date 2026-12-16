@@ -87,8 +87,8 @@ fn parse_is_exact_at_the_range_edges() {
     let plus8 = Tz::parse("+08:00").unwrap();
     assert_eq!(parse_ns_in_tz("2262-04-12 07:47:16.854775807", &plus8).unwrap(), MAX);
     let fmt = "%Y-%m-%d %H:%M%z";
-    assert!(parse_ns_format("2262-04-12 07:00+0800", fmt).is_ok());
-    assert!(overflow(parse_ns_format("2262-04-11 23:00-0800", fmt)));
+    assert!(explicit_utc("2262-04-12 07:00+0800", fmt).is_ok());
+    assert!(overflow(explicit_utc("2262-04-11 23:00-0800", fmt)));
     assert!(parse_ns("09:30").is_ok());
     assert!(matches!(parse_ns("nope"), Err(VolasError::Value(_))));
 }
@@ -143,13 +143,13 @@ fn naive_string_interpreted_in_tz() {
 #[test]
 fn parse_ns_format_honors_every_field_or_errors() {
     let utc = |s: &str| parse_ns(&format!("2024-01-01 {s}")).unwrap();
-    let fmt = |s, f| parse_ns_format(s, f);
+    let fmt = |s, f| explicit_utc(s, f);
     assert_eq!(fmt("2024-01-01 08:00+0800", "%Y-%m-%d %H:%M%z").unwrap(), utc("00:00"));
     assert_eq!(fmt("2024-01-01 08:00+08:00", "%Y-%m-%d %H:%M%:z").unwrap(), utc("00:00"));
     assert_eq!(fmt("2024-01-01 09", "%Y-%m-%d %H").unwrap(), utc("09:00"));
     assert_eq!(fmt("2024-01-01", "%Y-%m-%d").unwrap(), utc("00:00"));
     assert_eq!(fmt("1704067200", "%s").unwrap(), utc("00:00"));
-    let err = |s, f| parse_ns_format(s, f).unwrap_err().to_string();
+    let err = |s, f| explicit_utc(s, f).unwrap_err().to_string();
     assert!(err("2024-01-01 EST", "%Y-%m-%d %Z").contains("%Z"));
     assert!(err("nope", "%Y-%m-%d").contains("does not match"));
     assert_eq!(fmt("2024-01-01 30", "%Y-%m-%d %M").unwrap(), utc("00:30"));
@@ -190,4 +190,11 @@ fn offset_suffix_forms() {
     assert_eq!(offset_suffix_secs("2021-01-01 09:00:00+08:00"), Some(28800));
     assert_eq!(offset_suffix_secs("2021-01-01T09:00:00+0800"), Some(28800));
     assert_eq!(offset_suffix_secs("2021-01-01 09:00:00"), None);
+}
+
+fn explicit_utc(text: &str, format: &str) -> crate::Result<i64> {
+    let budget = crate::MemoryBudget::host_default();
+    Ok(crate::datetime::Strptime::new_in_budget(format, &budget)?
+        .parse_in_budget(text, &crate::Tz::Utc, crate::DatetimeParseErrors::Raise, &budget)?
+        .expect("strict explicit parse yields an instant"))
 }

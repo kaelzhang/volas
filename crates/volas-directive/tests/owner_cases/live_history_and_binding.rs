@@ -73,7 +73,7 @@ fn restart_history_clears_stale_first_present_before_origin() {
 
     assert_eq!(live.computed_since("ema:5"), Some(10));
     assert_eq!(
-        live.computed_first_present("ema:5"),
+        crate::checkpoint_fixtures::published_first_present(&live, "ema:5"),
         None,
         "restarting history at origin=10 with an all-NA tail must clear first_present from old history"
     );
@@ -224,7 +224,7 @@ fn compact_to_does_not_double_charge_staged_checkpoint_and_rolls_back_on_failure
         .unwrap();
     assert!(base.computed_state_binding(expr, false).is_some());
     assert!(base.computed_state_binding(expr, true).is_some());
-    assert!(base.computed_resume_state(expr).is_some());
+    assert!(base.computed_resume_buffer(expr).and_then(|state| state.words().map(|words| (words, base.origin()))).is_some());
 
     assert_compaction_cap_and_rollback(&base, expr);
 }

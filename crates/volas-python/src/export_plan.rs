@@ -166,9 +166,13 @@ impl ExportPlan {
         self.admit_in(role, &volas_core::MemoryBudget::host_default())
     }
 
+    pub(crate) fn check_in(&self, role: &'static str, budget: &volas_core::MemoryBudget) -> PyResult<()> {
+        budget.check_transient(self.cells, self.peak(), role).map_err(crate::pyerr)
+    }
+
     /// Admit the same plan against the caller's export budget.
     pub(crate) fn admit_in(self, role: &'static str, budget: &volas_core::MemoryBudget) -> PyResult<Build> {
-        budget.check_transient(self.cells, self.peak(), role).map_err(crate::pyerr)?;
+        self.check_in(role, budget)?;
         let count = self.steps.iter().filter(|step| matches!(step, Step::Build(..))).count();
         let mut listed = Vec::new();
         volas_core::reserve_row_storage(count, "export plan entries", |n| listed.try_reserve_exact(n))
@@ -205,6 +209,11 @@ impl Build {
             }
             listed => Err(drift(format!("it builds {buffer:?} where the plan lists {listed:?}"))),
         }
+    }
+
+    pub(crate) fn arrow_bitmap(&mut self, bytes: usize) -> PyResult<Vec<u64>> {
+        self.take(Buffer::ArrowBitmap(bytes))?;
+        volas_core::reserve_rows(bytes / size_of::<u64>(), "Arrow export").map_err(crate::pyerr)
     }
 
     /// Consume the next listed buffer for an array of `count` cells holding

@@ -137,9 +137,7 @@ fn raw_warmup_frame() -> LiveFrame {
 
 fn valid_rows(frame: &LiveFrame, name: &str) -> usize {
     frame
-        .computed_columns()
-        .into_iter()
-        .find(|(n, _)| n == name)
+        .computed_entries().find(|(n, _)| *n == name)
         .unwrap()
         .1
         .valid_rows
@@ -229,7 +227,7 @@ fn exact_narrowing_preserves_the_prefix_and_rebinds_fresh_window_endpoints() {
         .checkpoint_binding(narrow_key.clone(), options, 0, 4)
         .unwrap();
     frame
-        .keep_computed_anchors_in(
+        .publish_anchor_batch_for_fixture(
             "m",
             vec![Checkpoint::with_state_in(prefix.clone(), volas_compute::StateWords::from_vec_in(vec![2.], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
@@ -290,7 +288,7 @@ fn exact_narrowing_preserves_the_prefix_and_rebinds_fresh_window_endpoints() {
         frame.frame().column("m").unwrap().as_f64().unwrap(),
         &[1., 2., 7.5, 8.5]
     );
-    assert_eq!(frame.computed_first_present("m"), Some(0));
+    assert_eq!(crate::checkpoint_fixtures::published_first_present(&frame, "m"), Some(0));
     assert!(frame
         .computed_anchors_ref("m")
         .unwrap()
@@ -342,7 +340,7 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
     let previous = frame.computed_checkpoint("m").unwrap().binding().clone();
     let old_anchor =
         Checkpoint::with_state_in(previous.clone(), volas_compute::StateWords::from_vec_in(vec![3.], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    frame.keep_computed_anchors_in("m", vec![old_anchor], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    frame.publish_anchor_batch_for_fixture("m", vec![old_anchor], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let old_pending_binding = frame
         .checkpoint_binding(previous.key.clone(), previous.options, 0, 3)
         .unwrap();
@@ -492,7 +490,7 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
         frame.computed_state_binding("m", true).unwrap().key,
         current.key
     );
-    assert_eq!(frame.computed_first_present("m"), Some(4));
+    assert_eq!(crate::checkpoint_fixtures::published_first_present(&frame, "m"), Some(4));
     assert!(!frame.has_stale_computed());
     assert!(!frame.has_computed_pending("m", 2));
     assert!(frame.has_computed_pending("m", 5));
@@ -520,3 +518,67 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
 }
 
 use crate::checkpoint_fixtures as role_fixtures;
+
+#[test]
+fn restored_mavp_rebind_keeps_the_raw_prefix_for_a_dormant_period() {
+    use volas_directive::WindowState;
+    use volas_core::{MemoryReservation, SliceMode};
+
+    const NAME: &str = "mavp:2,6,1@close,period";
+    let prices = |start: i32, end: i32| {
+        let close: Vec<_> = (start..=end).collect();
+        let period = vec![2; close.len()];
+        DataFrame::new(
+            vec!["close".into(), "period".into(), "extra".into()],
+            vec![Column::i32(close), Column::i32(period.clone()), Column::i32(period)],
+            None,
+        ).unwrap()
+    };
+    let node = volas_directive::parse(NAME).unwrap();
+    let opts = IndicatorOptions::default();
+    let mut budget = MemoryBudget::host_default();
+    let mut source = LiveFrame::new(prices(1, 20)).unwrap();
+    source.install_computed(NAME, node.as_ref().clone(), opts, &mut budget).unwrap();
+    let point = volas_directive::exec::checkpoint_cached(&source, NAME, &mut budget).unwrap().unwrap();
+    assert_eq!(point.binding().covered, 0..20);
+    source.append_rows(&prices(21, 25), &mut budget).unwrap();
+    source.refresh_cached(Some(NAME), &mut budget).unwrap();
+    let mut continuation = budget.transient(|scope| source.continuation(scope)).unwrap();
+    continuation.origin = 5;
+    continuation.lead_rows = 5;
+    continuation.lead = vec![
+        ("close".into(), Column::i32(vec![1, 2, 3, 4, 5])),
+        ("period".into(), Column::i32(vec![2; 5])),
+    ];
+    continuation.computed[0].valid_rows = 20;
+    continuation.computed[0].checkpoint = Some(point);
+    let body = source.frame().slice_rows_in_budget(5, 25, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let inputs = body.select(&["close".into(), "period".into()]).unwrap();
+    let bound = volas_directive::bind_dataframe(&inputs, &node).unwrap();
+    let window = WindowState::restored(5, 15, vec![NAME.into()]).unwrap();
+    window.admit_restored(body.height(), [(NAME, &bound)], |name| name == NAME).unwrap();
+    let mut restored = LiveFrame::with_window(body, window).unwrap().with_continuation(
+        continuation,
+        |_| Ok((bound.clone(), volas_directive::lookback::reach(&bound))),
+        admit,
+        MemoryReservation::untracked(),
+        &mut budget,
+    ).unwrap();
+    assert_eq!((restored.origin(), restored.lead_rows()), (5, 5));
+    restored.assign_column_with_tf("close", Column::f64(vec![21.0, 22.0, 23.0, 24.0, 250.0]), None, &mut budget).unwrap();
+    restored.refresh_cached(Some(NAME), &mut budget).unwrap();
+    let point = restored.computed_checkpoint(NAME).unwrap();
+    assert_eq!(point.binding().covered, 0..20);
+    assert!(point.binding().key.contains("float64"));
+    let mut trimmed = restored.drop_columns(&["extra"], &mut budget).unwrap();
+    assert_eq!(trimmed.lead_rows(), 5);
+    trimmed.assign_column_with_tf("period", Column::i32(vec![6; 5]), None, &mut budget).unwrap();
+    trimmed.refresh_cached(Some(NAME), &mut budget).unwrap();
+    let (start, len) = trimmed.logical_range();
+    let output = trimmed.frame().column(NAME).unwrap();
+    assert_eq!((len, output.dtype()), (5, DType::F64));
+    for (row, expected) in [18.5, 19.5, 20.5, 21.5, 86.78571428571428_f64].into_iter().enumerate() {
+        assert!(output.is_valid(start + row), "visible row {row}");
+        assert_eq!(output.get_f64(start + row).to_bits(), expected.to_bits(), "visible row {row}");
+    }
+}

@@ -78,6 +78,7 @@ impl LiveFrame {
             );
             planned.push((join_plan, slot));
         }
+        cast_scope.mark_transient();
         let mut admitted = mat.admit(&mut cast_scope)?;
         admitted.claim_external(planning_slot, planning_bytes);
         let mut columns = volas_core::reserve_rows(width, "lead frame columns")?;
@@ -89,11 +90,16 @@ impl LiveFrame {
             columns.push(Column::join_segments_admitted(&segs, join_plan, &mut admitted, slot)?);
         }
         admitted.finish();
-        let frame = target.frame.same_schema(columns, Index::positional(out_rows)?)?;
+        let frame = target.frame.same_schema(columns, volas_core::index::SharedIndex::try_new(Index::positional(out_rows)?)?)?;
         drop(casts);
-        drop(cast_scope);
+        cast_scope.commit();
         let bytes = DataFrame::allocated_storage_bytes_in_budget(frame.columns(), Some(frame.index()), &mut scope)?;
-        scope.charge_persistent(out_rows, bytes + metadata_bytes, "lead history bytes")?;
+        let resident = bytes.saturating_add(metadata_bytes).saturating_add(source.allocated_bytes());
+        let extra = resident.saturating_sub(scope.added_bytes());
+        scope.charge_persistent(out_rows, extra, "lead history bytes")?;
+        let reservation = volas_core::MemoryReservation::hold_plan_bytes(
+            &mut scope, resident, "lead history bytes",
+        )?;
         Ok(LiveFrame {
             frame,
             computed: SeededHashMap::default(),
@@ -104,7 +110,7 @@ impl LiveFrame {
             raw_checkpoints: 0,
             source,
             window: None,
-            reservation: volas_core::materialization::MemoryReservation::untracked(),
+            reservation,
         })
     }
 }

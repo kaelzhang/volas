@@ -1,7 +1,6 @@
 //! Schema proofs for raw fine bars and their projected aggregate columns.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use volas_core::materialization::state::{share_bytes, StateShare};
 use volas_core::{
@@ -19,7 +18,7 @@ struct SourceColumn {
 /// The raw schema and reduction options for folding fine bars.
 #[derive(Clone, Debug)]
 pub(crate) struct FoldLayout {
-    raw: Arc<Vec<String>>,
+    raw: StateShare<Vec<String>>,
     source: StateShare<Vec<SourceColumn>>,
     options: ReductionOptions,
 }
@@ -77,6 +76,7 @@ pub(crate) struct BarReduction<'a> {
     rows: &'a DataFrame,
     folds: Vec<FoldPlan<'static, 'a>>,
     columns: PlanSlot,
+    _directory: volas_core::MemoryReservation,
 }
 
 impl BarReduction<'_> {
@@ -88,7 +88,7 @@ impl BarReduction<'_> {
         for fold in self.folds {
             columns.push(fold.execute(admitted).map_err(|(_, e)| e)?);
         }
-        self.rows.same_schema(columns, index)
+        self.rows.same_schema(columns, volas_core::index::SharedIndex::try_new(index)?)
     }
 }
 
@@ -112,7 +112,11 @@ impl FoldLayout {
         }
         let source = StateShare::try_new(source, None, ROLE)?;
         scope.commit();
-        Ok(Self { raw: Arc::clone(raw.names_arc()), source, options })
+        Ok(Self { raw: raw.names_owner().clone(), source, options })
+    }
+
+    pub(crate) fn operations(&self) -> impl ExactSizeIterator<Item = (usize, usize, CombineOp)> + Clone + '_ {
+        self.source.iter().enumerate().map(|(i, source)| (i, i, source.op))
     }
 
     fn directory_bytes(capacity: usize) -> u128 {
@@ -125,7 +129,7 @@ impl FoldLayout {
     }
 
     fn check_schema(&self, frame: &DataFrame) -> Result<()> {
-        if !Arc::ptr_eq(&self.raw, frame.names_arc()) && self.raw.as_slice() != frame.names() {
+        if self.raw.identity() != frame.names_owner().identity() && self.raw.as_slice() != frame.names() {
             return Err(schema_error());
         }
         for ((name, col), expected) in frame.names().iter().zip(frame.columns()).zip(self.source.get()) {
@@ -143,7 +147,7 @@ impl FoldLayout {
     /// Check that this layout still describes the raw frame.
     #[cfg(test)]
     pub(crate) fn matches(&self, frame: &DataFrame) -> bool {
-        Arc::ptr_eq(&self.raw, frame.names_arc()) && self.check_schema(frame).is_ok()
+        self.raw.identity() == frame.names_owner().identity() && self.check_schema(frame).is_ok()
     }
 
     pub(crate) fn applies_to(
@@ -191,7 +195,7 @@ impl AdmittedBar<'_, '_> {
     }
 
     /// Include the first-bar result buffers in a larger materialization plan.
-    pub(crate) fn plan_reduction(&self, mat: &mut MaterializationPlan) -> Result<BarReduction<'_>> {
+    pub(crate) fn plan_reduction(&self, mat: &mut MaterializationPlan, budget: &mut MemoryBudget) -> Result<BarReduction<'_>> {
         let rows = self.rows.as_ref();
         let groups = RowGroups::single(&[0], 1).map_err(|(_, e)| e)?;
         let columns = mat.push(
@@ -202,7 +206,7 @@ impl AdmittedBar<'_, '_> {
             SharingMode::Owned,
             Lifetime::Persistent,
         );
-        let mut folds = reserve_rows(rows.width(), "bar fold plans")?;
+        let (mut folds, directory) = crate::fold_plan::reserve_fold_directory(budget, rows.width(), "bar fold plans")?;
         for (source, col) in self.layout.source.get().iter().zip(rows.columns()) {
             folds.push(
                 groups
@@ -214,11 +218,8 @@ impl AdmittedBar<'_, '_> {
             rows,
             folds,
             columns,
+            _directory: directory,
         })
-    }
-
-    pub(crate) fn operation(&self, column: usize) -> Option<CombineOp> {
-        self.layout.source.get().get(column).map(|column| column.op)
     }
 
     /// Bind an admitted bar to a raw row landing.
@@ -271,3 +272,34 @@ mod bound;
 pub(crate) use bound::CheckpointFold;
 #[cfg(test)]
 pub(crate) use bound::PreparedCheckpoint;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_bar_fold_refuses_the_actual_plan_directory_without_charging_the_ledger() {
+        let width = 7;
+        let frame = DataFrame::new(
+            (0..width).map(|i| format!("column{i}")).collect(),
+            (0..width).map(|i| Column::i64(vec![i as i64])).collect(),
+            None,
+        ).unwrap();
+        let mut source_budget = MemoryBudget::host_default();
+        let layout = FoldLayout::new_in_budget(
+            &frame, |_| CombineOp::Replace, ReductionOptions::default(), &mut source_budget,
+        ).unwrap();
+        let first = AdmittedBar { rows: Cow::Borrowed(&frame), layout: &layout };
+        let mut mat = MaterializationPlan::new("first bar", 1);
+        let mut budget = MemoryBudget::host_default();
+        let (result, fired) = crate::agg::allocation::refuse_next_layout(
+            width * std::mem::size_of::<FoldPlan<'_, '_>>(),
+            std::mem::align_of::<FoldPlan<'_, '_>>(),
+            || first.plan_reduction(&mut mat, &mut budget),
+        );
+        assert!(fired);
+        assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains("bar fold plans")));
+        assert_eq!(budget.committed(), 0);
+        assert_eq!(frame.columns()[width - 1].as_i64().unwrap(), [6]);
+    }
+}

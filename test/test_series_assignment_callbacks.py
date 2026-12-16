@@ -47,3 +47,66 @@ def test_direct_mask_assignment_allows_target_reads_and_aliases():
     assert series.to_list() == [7, 3, 7]
     mask[mask] = False
     assert mask.to_list() == [False, False, False]
+
+
+@pytest.mark.parametrize("accessor", ["direct", "iloc", "iat"])
+@pytest.mark.parametrize("action", ["read", "raise", "mutate"])
+def test_positional_assignment_keys_run_under_the_shared_borrow(accessor, action):
+    target = DataFrame({"value": [10, 20]}, index=[11, 37])["value"]
+    container = target if accessor == "direct" else getattr(target, accessor)
+
+    class Key:
+        def __index__(self):
+            assert target.iat[0] == 10
+            assert target.index.tolist() == [11, 37]
+            if action == "mutate":
+                # A misplaced key conversion would let this write survive the exception.
+                target.iat[0] = 99
+                raise ValueError("key stopped after mutating")
+            if action == "raise":
+                raise ValueError("key stopped")
+            return 1
+
+    if action == "read":
+        container[Key()] = 37
+        assert target.to_list() == [10, 37]
+    else:
+        error = RuntimeError if action == "mutate" else ValueError
+        with pytest.raises(error):
+            container[Key()] = 37
+        assert target.to_list() == [10, 20]
+    assert target.index.tolist() == [11, 37]
+
+
+@pytest.mark.parametrize("accessor", ["loc", "at"])
+@pytest.mark.parametrize("action", ["read", "raise", "mutate"])
+def test_datetime_assignment_keys_run_under_the_shared_borrow(accessor, action):
+    from datetime import datetime
+
+    import numpy as np
+
+    labels = np.array(["2024-01-01", "2024-01-02"], dtype="datetime64[ns]")
+    target = DataFrame({"value": [10, 20]}, index=labels)["value"]
+    container = getattr(target, accessor)
+
+    class Key(datetime):
+        def utcoffset(self):
+            assert target.iat[0] == 10
+            np.testing.assert_array_equal(target.index, labels)
+            if action == "mutate":
+                target[0] = 99
+                raise ValueError("key stopped after mutating")
+            if action == "raise":
+                raise ValueError("key stopped")
+            return None
+
+    key = Key(2024, 1, 2)
+    if action == "read":
+        container[key] = 37
+        assert target.to_list() == [10, 37]
+    else:
+        error = RuntimeError if action == "mutate" else ValueError
+        with pytest.raises(error):
+            container[key] = 37
+        assert target.to_list() == [10, 20]
+    np.testing.assert_array_equal(target.index, labels)

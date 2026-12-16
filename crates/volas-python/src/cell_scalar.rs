@@ -284,26 +284,29 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     pub(crate) fn compare_column(&self, col: &Column, op: CmpOp) -> PyResult<Column> {
         match self.prepare_compare(col.dtype())? {
             PreparedCompare::Str(text) => col.compare_str_scalar(&text, op).map_err(pyerr),
-            PreparedCompare::DatetimeText(text) => crate::series_support::compare_datetime_text(col, &text, op),
+            PreparedCompare::DatetimeText(text) => crate::series_support::compare_datetime_text(col, &text, op, &mut volas_core::MemoryBudget::host_default()),
             PreparedCompare::Cell(cell) => col.compare(Operand::Cell { cell: &cell, reflected: false }, op).map_err(pyerr),
         }
     }
 
-    /// Like [`CellScalar::compare_column`], releasing the GIL during the column comparison.
-    pub(crate) fn compare_column_detached(&self, py: Python<'_>, col: &Column, op: CmpOp) -> PyResult<Column> {
-        match self.prepare_compare(col.dtype())? {
-            PreparedCompare::Str(text) => {
-                let s: &str = &text;
-                py.detach(|| col.compare_str_scalar(s, op)).map_err(pyerr)
+    pub(crate) fn compare_column_detached_in(
+        &self, py: Python<'_>, col: &Column, op: CmpOp, budget: &mut volas_core::BudgetScope<'_>,
+    ) -> PyResult<Column> {
+        if col.dtype() == DType::Datetime {
+            if let Some(text) = self.text()? {
+                let text = text.to_cow()?;
+                return py.detach(|| crate::series_support::compare_datetime_text(col, &text, op, budget));
             }
-            PreparedCompare::DatetimeText(text) => {
-                let s: &str = &text;
-                py.detach(|| crate::series_support::compare_datetime_text(col, s, op))
-            }
-            PreparedCompare::Cell(cell) => py
-                .detach(|| col.compare(Operand::Cell { cell: &cell, reflected: false }, op))
-                .map_err(pyerr),
         }
+        let text = if col.dtype() == DType::Utf8 { self.text()? } else { None };
+        let cell = if let Some(text) = text {
+            crate::sequence::repeated_str_column_in(text, 1, None, budget)?
+        } else {
+            self.comparison(col.dtype())?
+        };
+        budget.charge_persistent(1, cell.allocated_bytes(), "comparison scalar").map_err(pyerr)?;
+        py.detach(|| col.compare_in_budget(Operand::Cell { cell: &cell, reflected: false }, op, budget))
+            .map_err(pyerr)
     }
 
     fn prepare_compare(&self, dtype: DType) -> PyResult<PreparedCompare<'_>> {
@@ -432,46 +435,62 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         }
     }
 
-    /// A single-cell column for whole-column broadcast (`df[name] = scalar`),
+    /// A scalar column for whole-column broadcast (`df[name] = scalar`),
     /// or `None` when `value` is a sequence / array of values rather than a scalar.
     /// Shares [`CellScalar`] classification with cell writes, list inference and
     /// index-zone detection; preserves NumPy scalar width (`int32`, `float32`) and
     /// a masked 0-d `MaskedArray`'s own dtype and mask.
-    pub(crate) fn broadcast_cell(value: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
+    pub(crate) fn broadcast_column_in(
+        value: &Bound<'_, PyAny>, rows: usize, existing: Option<DType>,
+        budget: &mut volas_core::MemoryBudget,
+    ) -> PyResult<Option<Column>> {
         if crate::array_like::is_array(value)? { return Ok(None); }
         // A masked 0-d MaskedArray keeps its own dtype and mask without inspecting
         // the hidden payload (e.g. `np.ma.array(np.int32(99), mask=True)` -> int32 NA).
         // A kind no volas dtype holds is refused as the cell it is, masked or not, before that.
-        if crate::coerce::is_masked_numpy_scalar(value)? {
+        let one = if crate::coerce::is_masked_numpy_scalar(value)? {
             if let Some(no) = crate::array_like::dtype_kind(value)?.and_then(NumpyKind::no_dtype) {
                 return Err(no.error());
             }
             let one = value.py().import("numpy.ma")?.getattr("MaskedArray")?.call_method1("reshape", (value, 1))?;
-            return crate::coerce::pyany_to_column(&one, None).map(Some);
-        }
-        let scalar = CellScalar::of(value)?;
-        let v = scalar.value();
-        match scalar.source {
-            Source::Float(x) => Ok(Some(Column::f64(vec![x]))),
-            Source::Bool(b) => Ok(Some(Column::bool(vec![b]))),
-            Source::Text => crate::sequence::repeated_str_column(scalar.text()?.expect("a text source has text"), 1, None).map(Some),
-            Source::Instant => Column::datetime(vec![parse_ts(v)?]).map(Some).map_err(pyerr),
-            Source::MissingInstant => Column::na_of(DType::Datetime, 1).map(Some).map_err(pyerr),
-            Source::Missing => Column::na_of(DType::F64, 1).map(Some).map_err(pyerr),
-            Source::Other => {
-                if let Ok(integer) = v.cast::<PyInt>() {
-                    let i = crate::convert::try_py_int_i64(integer).ok_or_else(crate::coerce::int64_overflow)?;
-                    return Ok(Some(Column::i64(vec![i])));
-                }
-                if v.is_instance_of::<PyFloat>() { return Ok(Some(Column::f64(vec![v.extract::<f64>()?]))); }
-                if crate::sequence::is_binary_scalar(v) { return Err(crate::coerce::binary_column_error()); }
-                if let Some(dtype) = crate::array_like::numpy_dtype(v)? {
-                    return numpy_numeric_column(&scalar, &dtype, false)?.ok_or_else(crate::coerce::column_value_error).map(Some);
-                }
-                if matches!(scalar.value, Cow::Owned(_)) { return Err(crate::coerce::column_value_error()); }
-                Ok(None)
+            crate::coerce::pyany_to_column_named_in(&one, None, None, budget)?
+        } else {
+            let scalar = CellScalar::of(value)?;
+            let v = scalar.value();
+            if matches!(scalar.source, Source::Text) {
+                let text = scalar.text()?.expect("a text source has text");
+                return crate::sequence::repeated_str_column_in(text, rows, None, budget).map(Some);
             }
-        }
+            let cell = match scalar.source {
+                Source::Float(x) => Column::f64(vec![x]),
+                Source::Bool(b) => Column::bool(vec![b]),
+                Source::Text => unreachable!("text was broadcast directly"),
+                Source::Instant => Column::datetime(vec![parse_ts(v)?]).map_err(pyerr)?,
+                Source::MissingInstant => Column::na_of(DType::Datetime, 1).map_err(pyerr)?,
+                Source::Missing => Column::na_of(
+                    if value.is_instance_of::<PyUntypedArray>() { DType::F64 } else { existing.unwrap_or(DType::F64) },
+                    1,
+                ).map_err(pyerr)?,
+                Source::Other => {
+                    if let Ok(integer) = v.cast::<PyInt>() {
+                        let i = crate::convert::try_py_int_i64(integer).ok_or_else(crate::coerce::int64_overflow)?;
+                        Column::i64(vec![i])
+                    } else if v.is_instance_of::<PyFloat>() {
+                        Column::f64(vec![v.extract::<f64>()?])
+                    } else if crate::sequence::is_binary_scalar(v) {
+                        return Err(crate::coerce::binary_column_error());
+                    } else if let Some(dtype) = crate::array_like::numpy_dtype(v)? {
+                        numpy_numeric_column(&scalar, &dtype, false)?.ok_or_else(crate::coerce::column_value_error)?
+                    } else if matches!(scalar.value, Cow::Owned(_)) {
+                        return Err(crate::coerce::column_value_error());
+                    } else {
+                        return Ok(None);
+                    }
+                }
+            };
+            cell
+        };
+        crate::sequence::repeat_column_cell_in(&one, rows, budget).map(Some)
     }
 }
 

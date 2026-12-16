@@ -74,7 +74,7 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
         admitted.finish();
         scope.commit();
         parent
-            .keep_computed_anchors_in(
+            .publish_fixture_anchors(
                 "ema",
                 states
                     .into_iter()
@@ -97,7 +97,7 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
     } else {
         let mut budget = volas_core::MemoryBudget::host_default();
         parent
-            .keep_computed_anchors_in(
+            .publish_fixture_anchors(
                 "ema",
                 (0..count)
                     .map(|k| {
@@ -149,3 +149,5 @@ fn short_derivations_retain_bytes_independent_of_seed_length() {
 
 #[path = "support/checkpoints.rs"]
 mod role_fixtures;
+
+use role_fixtures::PublishAnchorFixture;

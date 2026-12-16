@@ -154,7 +154,7 @@ fn raw_admission_rejects_nat_disorder_and_malformed_schema() {
     let non_dt = DataFrame::new(vec!["volume".into()], vec![Column::i64(vec![1])], None).unwrap();
     assert!(matches!(
         Cumulator::from_frame(&non_dt, TimeFrame::Min5, AggSpec::ohlcv()),
-        Err(VolasError::Value(_))
+        Err(VolasError::DType(_))
     ));
 
     // Empty valid datetime input produces an empty cumulated frame.

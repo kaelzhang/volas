@@ -410,11 +410,20 @@ pub struct DeclarableConflict {
     pub text: String,
     pub canonical: String,
     pub data_column: String,
+    pub kind: DeclarableConflictKind,
+}
+
+/// How the physical label collides with the declaration.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclarableConflictKind {
+    ExactName,
+    SharedDirectiveIdentity,
 }
 
 impl From<DeclarableConflict> for VolasError {
     fn from(conflict: DeclarableConflict) -> Self {
-        if conflict.data_column == conflict.canonical {
+        if conflict.kind == DeclarableConflictKind::ExactName {
             VolasError::Value(format!(
                 "cannot declare '{}': its column name '{}' is a data column of this frame. \
                  Rename the data column or declare another directive.",
@@ -581,13 +590,18 @@ impl LiveFrame {
         canonical: &str,
         text: &str,
     ) -> std::result::Result<(), DeclarableConflict> {
-        let Some(actual) = super::namespace::data_column_name(self, canonical, true) else {
+        let Some(actual) = super::namespace::data_column_label(self, canonical, true) else {
             return Ok(());
         };
         Err(DeclarableConflict {
             text: text.to_owned(),
             canonical: canonical.to_owned(),
-            data_column: actual,
+            kind: if actual == canonical {
+                DeclarableConflictKind::ExactName
+            } else {
+                DeclarableConflictKind::SharedDirectiveIdentity
+            },
+            data_column: actual.to_owned(),
         })
     }
 
@@ -665,14 +679,19 @@ impl LiveFrame {
 
     /// Find an execution input that proves the first visible value. Try the
     /// physical frame first and materialize older retained rows only if needed.
-    pub(crate) fn exact_visible_lead(
+    pub(crate) fn visible_execution_input(
         &self,
         node: &Ast,
         options: IndicatorOptions,
-        budget: &mut MemoryBudget,
-    ) -> Result<Option<Self>> {
-        if self.origin == 0 || self.window.is_none() || self.height() == 0 {
-            return Ok(None);
+        budget: &mut volas_core::materialization::BudgetScope<'_>,
+    ) -> Result<(Option<Self>, usize)> {
+        if self.window.is_none() || self.height() == 0 {
+            return Ok((None, 0));
+        }
+        let (visible, _) = self.logical_range();
+        let start = self.visible_suffix_start(node, visible, options, budget)?;
+        if start != 0 || self.origin == 0 {
+            return Ok((None, start));
         }
         if let (Some(lead), crate::types::Node::Command(cmd)) = (&self.lead, node.node()) {
             let slots = cmd.args.spec.read_slots_range();
@@ -685,28 +704,25 @@ impl LiveFrame {
                 // A name added since the retained input schema was recorded
                 // has no earlier observations in that history.
                 if name.is_some_and(|name| !lead.recorded_name(name)) {
-                    return Ok(None);
+                    return Ok((None, 0));
                 }
             }
         }
-        let (visible, _) = self.logical_range();
-        let exact = |input: &Self, offset, resident, budget: &mut MemoryBudget| {
-            if input.visible_suffix_start(node, visible + offset, options, budget)? != 0 {
-                return Ok(true);
-            }
+        let exact = |input: &Self, offset, budget: &mut MemoryBudget| {
             crate::exec_resume::window_context::window_context_is_exact(
                 input.frame(), node, (input.origin(), visible + offset, 0),
-                options, resident, budget,
+                options, 0, budget,
             )
         };
-        if exact(self, 0, 0, budget)? {
-            return Ok(None);
+        if exact(self, 0, budget)? {
+            return Ok((None, 0));
         }
         if self.lead_rows() != 0 {
             let led = self.led_in(self, self.lead_rows(), budget)?;
             let offset = self.origin() - led.origin();
-            if led.origin() == 0 || exact(&led, offset, led.materialized_lead_bytes(budget)?, budget)? {
-                return Ok(Some(led));
+            let start = led.visible_suffix_start(node, visible + offset, options, budget)?;
+            if start != 0 || led.origin() == 0 || exact(&led, offset, budget)? {
+                return Ok((Some(led), start));
             }
         }
         Err(crate::exec_resume::window_context::missing_observation_history(&crate::stringify(node)))

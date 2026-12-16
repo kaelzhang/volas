@@ -6,7 +6,6 @@ use replacement_row::append_replacement;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr;
-use std::sync::Arc;
 use volas_core::{
     Column, DataFrame, Index, IndexKind, Label, SliceBound, Tz, VolasError,
 };
@@ -99,7 +98,7 @@ fn later_column_reservation_error_publishes_no_index_values_or_cache() {
     assert!(matches!(error, VolasError::Memory(_)));
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (1, 1));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
     assert_eq!(target.series("a").unwrap().data().null_count(), 0);
     // A retry uses the prepared capacity safely, including the restored mask.
     target.append(&rows).unwrap();
@@ -117,7 +116,7 @@ fn replacement_reserves_later_string_payload_before_the_first_value_write() {
     FAIL_LARGE.with(|n| n.set(0));
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert!(target.equals(&before));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
     append_replacement(&mut target, &source, 0).unwrap();
     assert_eq!(target.column("x").unwrap().get_f64(0), 2.);
     assert_eq!(target.column("s").unwrap().str_at(0).unwrap().len(), 65536);
@@ -332,7 +331,7 @@ fn datetime_index_append_and_replace_append_reservation_failure_preserves_frame(
     );
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (1, 1));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
 
     target.append(&rows).unwrap();
     assert_eq!((target.height(), target.index().len()), (8193, 8193));
@@ -366,7 +365,7 @@ fn datetime_index_append_and_replace_append_reservation_failure_preserves_frame(
     );
     assert_eq!(target.column("x").unwrap().get_f64(0), 1.0);
     assert!(target.equals(&before));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
 
     target.append(&rows).unwrap();
     assert_eq!(target.column("x").unwrap().get_f64(0), 99.0);
@@ -400,7 +399,7 @@ fn int64_index_append_and_replace_append_reservation_failure_preserves_frame() {
         "{error:?}"
     );
     assert!(target.equals(&before));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
     assert_eq!(
         target
             .index()
@@ -437,7 +436,7 @@ fn int64_index_append_and_replace_append_reservation_failure_preserves_frame() {
     assert!(matches!(error, VolasError::Memory(ref m) if m.contains("integer index labels")));
     assert_eq!(target.column("x").unwrap().get_f64(1), 2.0);
     assert!(target.equals(&before));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
     target.append(&rows).unwrap();
     assert_eq!(target.column("x").unwrap().get_f64(1), 99.0);
     assert_eq!((target.height(), target.index().len()), (8194, 8194));
@@ -456,7 +455,7 @@ fn int64_index_append_and_replace_append_reservation_failure_preserves_frame() {
     let remaining = FAIL_LARGE.with(|n| n.replace(0));
     assert_eq!(remaining, 0);
     assert!(matches!(error, VolasError::Memory(ref m) if m.contains("integer index labels")));
-    assert!(Arc::ptr_eq(range_target.index(), range_before.index()));
+    assert!(range_target.index().ptr_eq(range_before.index()));
     assert!(matches!(range_target.index().kind(), IndexKind::Range { start: 0, len: 8192 }));
     range_target.append(&explicit).unwrap();
     assert_eq!(range_target.height(), 8193);
@@ -490,7 +489,7 @@ fn str_index_append_and_replace_append_reservation_failure_preserves_frame() {
     );
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (2, 2));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
     assert_eq!(
         target
             .index()
@@ -529,7 +528,7 @@ fn str_index_append_and_replace_append_reservation_failure_preserves_frame() {
     );
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (2, 2));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
     target.append(&rows).unwrap();
     assert_eq!((target.height(), target.index().len()), (4, 4));
 
@@ -555,7 +554,7 @@ fn str_index_append_and_replace_append_reservation_failure_preserves_frame() {
     assert!(matches!(error, VolasError::Memory(ref m) if m.contains("string index labels")));
     assert_eq!(target.column("x").unwrap().get_f64(1), 2.0);
     assert!(target.equals(&before));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
     target.append(&rows).unwrap();
     assert_eq!(target.column("x").unwrap().get_f64(1), 99.0);
     assert_eq!((target.height(), target.index().len()), (3, 3));

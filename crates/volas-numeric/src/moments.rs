@@ -8,22 +8,53 @@ use crate::wide::{Wide, WideExpansion};
 use crate::partials::ordinary;
 use crate::{SpillBudget, SpillExhausted};
 
-/// The linear-interpolated `q`-quantile of an ascending, NaN-free, non-empty
-/// `sorted` sample. Use the weighted endpoints when the span overflows or is
-/// infinite. An exact rank at infinity, or interpolation between equal infinities,
-/// returns that infinity. Interpolating between opposite infinities yields NaN.
-pub fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
-    let pos = q * (sorted.len() - 1) as f64;
-    let (lo, hi) = (sorted[pos.floor() as usize], sorted[pos.ceil() as usize]);
-    let frac = pos - pos.floor();
-    let span = hi - lo;
-    if span.is_finite() {
-        lo + span * frac
-    } else if lo == hi {
-        lo
-    } else {
-        (1.0 - frac) * lo + frac * hi
+/// Interpolation between adjacent ranks in a sorted sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantileMethod {
+    Linear,
+    Lower,
+    Higher,
+    Midpoint,
+    Nearest,
+}
+
+impl QuantileMethod {
+    /// Project a quantile from a nonempty, NaN-free sample ordered by
+    /// [`f64::total_cmp`]. Exact ranks preserve the sample's original bits.
+    pub fn project_sorted(self, len: usize, q: f64, select: impl Fn(usize) -> f64) -> f64 {
+        let position = q * (len - 1) as f64;
+        let low = position.floor() as usize;
+        let high = position.ceil() as usize;
+        if low == high {
+            return select(low);
+        }
+        match self {
+            Self::Lower => select(low),
+            Self::Higher => select(high),
+            Self::Nearest => select(position.round_ties_even() as usize),
+            Self::Midpoint => crate::algebra::midpoint(select(low), select(high)),
+            Self::Linear => {
+                let left = select(low);
+                let right = select(high);
+                if left == right {
+                    return left;
+                }
+                let fraction = position - low as f64;
+                let span = right - left;
+                if span.is_finite() {
+                    left + fraction * span
+                } else {
+                    (1.0 - fraction) * left + fraction * right
+                }
+            }
+        }
     }
+}
+
+/// The linear-interpolated quantile of a nonempty, NaN-free sample ordered by
+/// [`f64::total_cmp`]. Interpolation between opposite infinities yields NaN.
+pub fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
+    QuantileMethod::Linear.project_sorted(sorted.len(), q, |rank| sorted[rank])
 }
 
 /// The median of an ascending, NaN-free `sorted` sample (NaN when empty): the

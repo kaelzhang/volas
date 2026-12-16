@@ -35,7 +35,12 @@ Python built-in exception, following the first-principles taxonomy:
   (:class:`DirectiveValueError`) errors; errors raised while computing a
   bound directive keep their own class.
 
-Memory budget and allocator refusals raise the built-in ``MemoryError``.
+Caller operation budget and allocator refusals raise the built-in
+``MemoryError``. Standalone ``Series.from_arrow`` and ``DataFrame.from_arrow``
+raise ``ValueError`` when the import exceeds the effective byte cap (host
+physical memory, lowered by ``max_bytes`` if supplied). A stream's cap
+includes Volas-owned schema, batch and column directory storage. Borrowed producer
+buffers are outside the cap.
 """
 
 

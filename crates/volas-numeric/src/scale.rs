@@ -1,7 +1,7 @@
 //! Causal binary scales for recursive state and homogeneous calculations.
 
 use crate::ieee::{DECAY_EDGE, near_decay, shift_wide_exp};
-use crate::state_words::{HALF_WORDS, decode_u64, encode_u64};
+use crate::state_words::{HALF_WORDS, decode_i64, encode_i64};
 use crate::wide::Wide;
 
 mod decay;
@@ -115,12 +115,12 @@ impl ScalePower {
     /// Decode the low and high 32-bit halves of a signed exponent.
     #[inline]
     pub fn decode(words: &[f64]) -> Option<Self> {
-        let power = decode_u64(<[f64; HALF_WORDS]>::try_from(words).ok()?)? as i64;
+        let power = decode_i64(<[f64; HALF_WORDS]>::try_from(words).ok()?)?;
         (power.unsigned_abs() <= Self::MAX_EXPONENT as u64).then_some(Self(power))
     }
 
     pub fn encode(self) -> [f64; Self::WORDS] {
-        encode_u64(self.0 as u64)
+        encode_i64(self.0)
     }
 
     /// Called before the step with the peak of the live recurrence in its
@@ -535,8 +535,6 @@ impl ScaledState<1> {
     }
 }
 
-/// A running total's batch pass over rows `0..n`: `out[0]` is `first`, `out[i]`
-/// that plus the terms of rows `1..=i`, and the [`Total`] as of the last row. The pass
 /// The value of a homogeneous composition `f` (of `degree` in its `reads`) whose plain
 /// arithmetic was not finite: where every read is finite the arithmetic left the range
 /// although the result need not — it is computed from the reads scaled into range
@@ -663,10 +661,7 @@ pub mod work {
     }
 
     pub fn run_counted<T>(limit: usize, f: impl FnOnce() -> T) -> (T, usize) {
-        WORK.set(Some((0, limit)));
-        let out = f();
-        let (used, _) = WORK.replace(None).unwrap();
-        (out, used)
+        crate::exact::work::measure(&WORK, limit, f)
     }
 
 }
@@ -676,13 +671,36 @@ mod state_tests {
     use super::*;
 
     #[test]
+    fn decay_and_recovery_work_counters_restore_nested_and_unwound_scopes() {
+        use crate::exact::work::{count_work, measure_work};
+
+        let ((), decay) = work::run_counted(7, || {
+            work::count(2);
+            assert_eq!(work::run_counted(3, || work::count(3)), ((), 3));
+            assert!(std::panic::catch_unwind(|| work::run_counted(0, || work::count(1))).is_err());
+            work::count(5);
+        });
+        assert_eq!(decay, 7);
+        work::count(100);
+
+        let ((), reads) = measure_work(7, || {
+            count_work(2);
+            assert_eq!(measure_work(3, || count_work(3)), ((), 3));
+            assert!(std::panic::catch_unwind(|| measure_work(0, || count_work(1))).is_err());
+            count_work(5);
+        });
+        assert_eq!(reads, 7);
+        count_work(100);
+    }
+
+    #[test]
     fn binary_codec_rejects_nonintegral_and_out_of_range_words() {
         for word in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.5, 4294967296.0, -1.0] {
             assert_eq!(ScalePower::decode(&[word, 0.0]), None);
             assert_eq!(ScalePower::decode(&[0.0, word]), None);
         }
         for exp in [i64::MIN, -ScalePower::MAX_EXPONENT - 1, ScalePower::MAX_EXPONENT + 1, i64::MAX] {
-            assert_eq!(ScalePower::decode(&encode_u64(exp as u64)), None);
+            assert_eq!(ScalePower::decode(&encode_i64(exp)), None);
         }
         for exp in [-ScalePower::MAX_EXPONENT, i64::from(i32::MIN), -64, 0, 512,
             i64::from(i32::MAX), ScalePower::MAX_EXPONENT] {

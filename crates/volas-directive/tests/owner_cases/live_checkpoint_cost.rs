@@ -164,9 +164,9 @@ fn a_single_shared_stale_snapshot_allocates_nothing() {
             })
         .unwrap();
     role_fixtures::write_changed_input(&mut frame, "x").unwrap();
-    let (old, calls, _) = measure(|| frame.stale_computed_columns(None));
+    let (old, calls, _) = measure(|| frame.shared_stale_computed_columns(None).map(|meta| meta.name.to_string()).collect::<Vec<_>>());
     assert_eq!(old.len(), 1);
-    assert!(calls >= 2, "the compatibility API owns its name and Vec");
+    assert!(calls >= 2, "an owned snapshot allocates its name and Vec");
     let (mut shared, calls, _) = measure(|| frame.shared_stale_computed_columns(None));
     assert_eq!(
         calls, 0,
@@ -261,7 +261,7 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
     for (at, value) in [(511, -0.0), (1023, 2.0)] {
         let point = state_at(&parent, "ema", at, vec![value]);
         anchors.keep_all_in(vec![point.clone()], &mut budget).unwrap();
-        parent.keep_computed_anchors_in("ema", vec![point], &mut budget).unwrap();
+        parent.publish_anchor_batch_for_fixture("ema", vec![point], &mut budget).unwrap();
     }
     let (first, first_calls, first_bytes) = measure(|| parent.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let (second, calls, bytes) = measure(|| parent.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
@@ -280,7 +280,7 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
     // A third bank grows the two-entry directory to four descriptors.
     let (declined, fired) =
         allocation::refuse_next_layout(12 * size_of::<usize>(), align_of::<usize>(), || {
-            parent.keep_computed_anchor_ref_in("ema", next.clone(), &mut budget)
+            parent.publish_anchor_ref_for_fixture("ema", next.clone(), &mut budget)
         });
     assert!(fired, "the live publisher must attempt directory growth");
     assert!(matches!(declined, Err(VolasError::Memory(_))));
@@ -293,9 +293,9 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
         "a declined append must keep sharing the original directory"
     );
 
-    anchors.keep_ref_in(next.clone(), &mut budget).unwrap();
+    anchors.keep_ref_after(next.clone(), &mut budget, false, |_| Ok(())).unwrap();
     assert_eq!(anchors.nearest(1024).unwrap().at, 1024);
-    parent.keep_computed_anchor_ref_in("ema", next, &mut budget).unwrap();
+    parent.publish_anchor_ref_for_fixture("ema", next, &mut budget).unwrap();
     assert_eq!(parent.computed_anchors_ref("ema").unwrap().nearest(1024).unwrap().at, 1024);
     for child in [&first, &second] {
         let held = child.computed_anchors_ref("ema").unwrap();
@@ -312,12 +312,12 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
     let last = state_at(&parent, "ema", 1025, vec![4.0]);
     let last = CheckpointRef::admit_owned(last, 0, &mut budget).unwrap();
     let (result, live_calls, live_bytes) =
-        measure(|| parent.keep_computed_anchor_ref_in("ema", last.clone(), &mut budget));
+        measure(|| parent.publish_anchor_ref_for_fixture("ema", last.clone(), &mut budget));
     result.unwrap();
     assert_eq!((live_calls, live_bytes), (0, 0), "a live append must reuse its admitted bank and directory");
     assert_eq!(parent.computed_anchors_ref("ema").unwrap().nearest(1025).unwrap().state.as_deref(),
         Some([4.0].as_slice()));
-    let (_, calls, bytes) = measure(|| anchors.keep_ref_in(last, &mut budget).unwrap());
+    let (_, calls, bytes) = measure(|| anchors.keep_ref_after(last, &mut budget, false, |_| Ok(())).unwrap());
     assert_eq!((calls, bytes), (0, 0), "an admitted reference needs no new bank or directory");
     assert_eq!(open_bank.at, 1024);
     assert_eq!(
@@ -389,7 +389,7 @@ fn first_publication_has_one_lazy_owner_and_one_chunk_index() {
     let mut admission = MemoryBudget::host_default();
     let point = CheckpointRef::admit_owned(point, 0, &mut admission).unwrap();
     let mut budget = MemoryBudget::host_default();
-    let (result, calls, _) = measure(|| anchors.keep_ref_in(point, &mut budget));
+    let (result, calls, _) = measure(|| anchors.keep_ref_after(point, &mut budget, false, |_| Ok(())));
     result.unwrap();
     assert_eq!(anchors.nearest(511).unwrap().at, 511);
     assert!(
@@ -769,13 +769,13 @@ fn a_foreign_anchor_batch_cannot_partially_publish_to_a_live_frame() {
     let first = state_at(&live, "ema", 4, vec![8.0]);
     let rejected = state_at(&foreign, "ema", 8, vec![9.0]);
     let before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert!(matches!(live.keep_computed_anchors_in("ema", vec![first.clone(), rejected], &mut budget),
+    assert!(matches!(live.publish_anchor_batch_for_fixture("ema", vec![first.clone(), rejected], &mut budget),
         Err(VolasError::Value(_))));
     assert!(live.computed_anchors_ref("ema").unwrap().nearest(usize::MAX).is_none());
     assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
     assert_eq!(budget.committed(), 0);
 
-    live.keep_computed_anchors_in("ema", vec![first], &mut budget).unwrap();
+    live.publish_anchor_batch_for_fixture("ema", vec![first], &mut budget).unwrap();
     let found = live.computed_anchors_ref("ema").unwrap().nearest(usize::MAX).unwrap();
     assert_eq!(found.at, 4);
     assert_eq!(found.state.as_deref(), Some([8.0].as_slice()));

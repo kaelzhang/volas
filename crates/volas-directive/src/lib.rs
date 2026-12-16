@@ -21,7 +21,7 @@ pub use bind::{bind_command, bind_dataframe, bind_form, bind_frame, bind_frame_r
 pub use exec::execute;
 pub use frame_runtime::PreparedCache;
 #[doc(hidden)]
-pub use frame_runtime::{advance_cached_in_budget, execute_at_in};
+pub use frame_runtime::execute_at_in;
 pub use live::{bind_live_frame, namespace, ComputedMeta, LiveFrame};
 #[doc(hidden)]
 pub use live::{BoundedLookback, BoundedOptions, WindowState};

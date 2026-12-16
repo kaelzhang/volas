@@ -241,7 +241,7 @@ pub(crate) fn cast_lower_bound(col: &Column, target: CastTarget<'_>) -> Result<C
 /// A replacement copies the column once (copy-on-write of the shared values) and
 /// writes the matched rows, listed in one exactly sized position buffer; text is
 /// rebuilt from one borrowed cell per row.
-fn plan_replace(col: &Column, matched: usize, payload: u128, missing: bool) -> ColumnOpAction {
+pub(super) fn plan_replace(col: &Column, matched: usize, payload: u128, missing: bool) -> ColumnOpAction {
     let n = col.len();
     if matched == 0 {
         return ColumnOpAction::ZeroCopy;

@@ -133,7 +133,7 @@ fn rows_after_appends(appends: usize) -> usize {
             .unwrap();
         assert!(observe_cold(&mut frame, None, &mut MemoryBudget::host_default()));
         assert!(!frame.has_stale_computed());
-        assert_eq!(frame.computed_first_present("ema:3"), None);
+        assert_eq!(crate::checkpoint_fixtures::published_first_present(&frame, "ema:3"), None);
     }
     REFRESH_ROWS.with(std::cell::Cell::get)
 }
@@ -172,7 +172,7 @@ fn probes_while_failing_at_the_cursor(held: usize, appends: usize) -> usize {
             .append_rows(&ints(vec![10]), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         assert!(!observe_cold(&mut frame, None, &mut MemoryBudget::host_default()));
-        assert_eq!(frame.computed_first_present("ema:3"), None);
+        assert_eq!(crate::checkpoint_fixtures::published_first_present(&frame, "ema:3"), None);
     }
     STAGED_PREFIXES.with(std::cell::Cell::get)
 }
@@ -206,7 +206,7 @@ fn a_later_failure_publishes_the_prefix_found_by_growing_probes() {
     // probe of 12 fails, then the bisection tries 10 (refreshes) and 11 (fails): six.
     assert_eq!(STAGED_PREFIXES.with(std::cell::Cell::get), 6);
     let stale = frame.shared_stale_computed_columns(Some("ema:3")).next().unwrap();
-    assert_eq!((stale.valid_rows, frame.computed_first_present("ema:3")), (10, Some(2)));
+    assert_eq!((stale.valid_rows, crate::checkpoint_fixtures::published_first_present(&frame, "ema:3")), (10, Some(2)));
 }
 
 /// A warm column with more than one stale row resumes them in one block from its

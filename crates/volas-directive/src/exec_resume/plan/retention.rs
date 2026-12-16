@@ -215,8 +215,5 @@ pub(super) fn column_copy_bytes(df: Option<Frame<'_>>, name: &str) -> u128 {
 }
 
 fn command_output_bytes(cmd: &Command<Bound>) -> u128 {
-    match (cmd.name.as_str(), cmd.sub.as_deref()) {
-        ("increase" | "repeat", _) | ("style", Some("bullish" | "bearish")) => 1,
-        _ => 8,
-    }
+    if cmd.args.spec.output_dtype() == volas_core::DType::Bool { 1 } else { 8 }
 }

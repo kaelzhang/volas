@@ -220,7 +220,7 @@ macro_rules! command_outputs {
         .lookback(|a| n(a, 0)) }
         // increase: run length (>= 1), direction (+1 rising / -1 falling); k steps, each
         // reading a value and its predecessor.
-        ("increase", &[None]) => { CommandSpec::line(const { &[p(1), one_of(1, &[-1, 1])] }, &["close"]).counted().step().lookback(|a| n(a, 0)) }
+        ("increase", &[None]) => { CommandSpec::line(const { &[p(1), one_of(1, &[-1, 1])] }, &["close"]).native_boolean().counted().step().lookback(|a| n(a, 0)) }
         // Group A non-TA-Lib indicators.
         // psy averages `n` rising flags, each reading a close and the one before it
         ("psy", &[None]) => { CommandSpec::line(const { &[p(12)] }, &["close"]).packed_window().lookback(|a| n(a, 0)) }
@@ -366,10 +366,10 @@ macro_rules! command_outputs {
             .step()
             .resume_inputs(|_| Rows(0))
             .lookback(|a| n(a, 0)) }
-        ("style", &[Some("bullish"), Some("bearish")]) => { CommandSpec::line(&[], &["open", "close"]).packed_window() }
+        ("style", &[Some("bullish"), Some("bearish")]) => { CommandSpec::line(&[], &["open", "close"]).native_boolean().packed_window() }
         // repeat: consecutive-True run length (>= 1; 0 underflowed the kernel) of its
         // required condition operand.
-        ("repeat", &[None]) => { CommandSpec::line(const { &[p(1)] }, &[""]).position_clock().lookback(|a| m1(n(a, 0))) }
+        ("repeat", &[None]) => { CommandSpec::line(const { &[p(1)] }, &[""]).native_boolean().position_clock().lookback(|a| m1(n(a, 0))) }
         // change: % change over a window spanning `period` bars — `period` 2 compares with
         // the previous bar; 1 compares a bar with itself (identically 0), 0 underflowed
         // the kernel, so the domain is >= 2.

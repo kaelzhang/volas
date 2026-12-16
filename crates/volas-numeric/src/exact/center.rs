@@ -344,7 +344,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn weighted_step_keeps_small_term_across_both_anchor_branches() {
+    fn weighted_step_preserves_the_small_residual_ahead_of_either_anchor() {
         let jump = 2.0_f64.powi(54);
         for (alpha, expected_dx2) in [(0.5_f64, -0.5_f64), (0.25_f64, -0.75_f64)] {
             let decay = two_sum(1.0, -alpha);

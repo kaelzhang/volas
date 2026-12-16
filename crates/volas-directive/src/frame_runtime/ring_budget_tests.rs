@@ -25,7 +25,7 @@ fn wide_acceleration_bands_refresh_from_short_rings() {
         data.append_rows(&bars(1), &mut MemoryBudget::host_default())
             .unwrap();
         let mut tight = MemoryBudget::with_cap(Some((data.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap() + 16_384) as u64));
-        assert!(advance_cached_in_budget(&mut data, CACHE, &node, (10, 0), None, &mut tight)
+        assert!(advance_cached_fixture(&mut data, CACHE, &node, (10, 0), None, &mut tight)
             .unwrap().is_some(), "{text}");
 
         // The next row needs a larger physical ring. The ordinary refresh
@@ -61,7 +61,7 @@ fn adaptive_cache_steps_in_its_ring_without_owned_restore_capacity() {
     data.append_rows(&frame(&[Some(31.0)]), &mut MemoryBudget::host_default())
         .unwrap();
     let row = data.height() - 1;
-    assert!(advance_cached_in_budget(&mut data, CACHE, &node, (row, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
+    assert!(advance_cached_fixture(&mut data, CACHE, &node, (row, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
 
     data.append_rows(&frame(&[Some(27.0)]), &mut MemoryBudget::host_default())
         .unwrap();
@@ -71,7 +71,7 @@ fn adaptive_cache_steps_in_its_ring_without_owned_restore_capacity() {
     let bytes = state.allocated_bytes() + codec.state_words_for_prefix(usize::MAX).unwrap() as u128 * 8
         + codec.peak_state_bytes().unwrap() - period as u128 * 8;
     let mut tight = MemoryBudget::with_cap(Some((data.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap() + bytes) as u64));
-    assert!(advance_cached_in_budget(&mut data, CACHE, &node, (row, 0), None, &mut tight)
+    assert!(advance_cached_fixture(&mut data, CACHE, &node, (row, 0), None, &mut tight)
         .unwrap().is_some());
     let (values, after, before) = crate::exec_resume::execute_with_states(data.frame(), &node, options).unwrap();
     assert!(data.frame().column(CACHE).unwrap().equals(&values));
@@ -138,7 +138,7 @@ fn mavp_step_refuses_when_the_caller_cannot_fund_publication() {
             assert!(prepared.states.iter().all(Option::is_some));
         }
         assert_eq!(budget.committed(), committed);
-        let error = advance_cached_in_budget(&mut data, CACHE, &node, (row, 0), None, &mut budget).unwrap_err();
+        let error = advance_cached_fixture(&mut data, CACHE, &node, (row, 0), None, &mut budget).unwrap_err();
         if row == 10 {
             assert!(matches!(&error, VolasError::Memory(_)), "{error}");
         } else {
@@ -150,7 +150,7 @@ fn mavp_step_refuses_when_the_caller_cannot_fund_publication() {
         assert!(data.has_stale_computed());
         drop(charge);
         assert_eq!(budget.committed(), baseline);
-        assert!(advance_cached_in_budget(&mut data, CACHE, &node, (row, 0), None, &mut budget).unwrap().is_some());
+        assert!(advance_cached_fixture(&mut data, CACHE, &node, (row, 0), None, &mut budget).unwrap().is_some());
     }
 }
 
@@ -196,12 +196,12 @@ fn checkpoint_for_retention_in_enforces_lead_budget() {
     assert!(sliced.lead_rows() > 0);
     // Install a valid pending checkpoint at row 4 so checkpoint_for_retention_in hits rows_with_lead()
     // and returns directly via clone_checkpoint + retain_checkpoint without entering stage_at_in_budget.
-    let pending = crate::replay::stage_checkpoint_for_retention_in(&sliced, CACHE, 4, 5, &mut MemoryBudget::host_default()).unwrap().unwrap().0;
+    let pending = sliced.stage_checkpoint_for_retention_in(CACHE, 4, 5, &mut MemoryBudget::host_default()).unwrap().unwrap().0;
     crate::checkpoint_fixtures::publish_pending(&mut sliced, CACHE, pending, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut tiny = MemoryBudget::with_cap(Some(1));
     let err = tiny.transient(|scope| {
         sliced.admit_current_in(scope)?;
-        crate::replay::stage_checkpoint_for_retention_in(&sliced, CACHE, 4, 5, scope)
+        sliced.stage_checkpoint_for_retention_in(CACHE, 4, 5, scope)
     })
         .expect_err("lead materialization in checkpoint_for_retention_in must obey caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
@@ -221,7 +221,7 @@ fn checkpoint_for_retention_in_enforces_anchored_prefix_budget() {
     let mut tiny = MemoryBudget::with_cap(Some(1));
     let err = tiny.transient(|scope| {
         data.admit_current_in(scope)?;
-        crate::replay::stage_checkpoint_for_retention_in(&data, CACHE, period + 10, period + 11, scope)
+        data.stage_checkpoint_for_retention_in(CACHE, period + 10, period + 11, scope)
     })
         .expect_err("replay_anchored_prefix must obey caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
@@ -255,7 +255,7 @@ fn retained_cache_in_enforces_prepend_missing_budget() {
     let parsed = crate::parse(text).unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
     // Measure budget needed for just the tail slice + compute, which is much smaller than the 2004-row padded column.
-    let tail_df = data.frame().slice_rows(retained, retained + tail, volas_core::SliceMode::ReadOnly).unwrap();
+    let tail_df = data.frame().slice_rows_in_budget(retained, retained + tail, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut probe = MemoryBudget::host_default();
     let probe_ws = probe.workspace("test");
     let _ = crate::exec_resume::execute_for_live_cache_in(
@@ -699,7 +699,7 @@ fn slice_rows_in_budget_rolls_back_continued_column_budget_on_failure() {
     let mut data = LiveFrame::new(df).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
     PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let pending = crate::replay::stage_checkpoint_for_retention_in(&data, CACHE, 699, 700, &mut MemoryBudget::host_default()).unwrap().unwrap().0;
+    let pending = data.stage_checkpoint_for_retention_in(CACHE, 699, 700, &mut MemoryBudget::host_default()).unwrap().unwrap().0;
     crate::checkpoint_fixtures::publish_pending(&mut data, CACHE, pending, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut lo = 0_u64;
     let mut hi = 4 * 1024 * 1024_u64;
@@ -751,9 +751,9 @@ fn checkpoint_for_retention_in_charges_persisted_anchors_to_budget() {
     }, &mut MemoryBudget::host_default()).unwrap();
     let mut budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
     let (cp, anchors) =
-        crate::replay::stage_checkpoint_for_retention_in(&data, CACHE, 1100, 1101, &mut budget)
+        data.stage_checkpoint_for_retention_in(CACHE, 1100, 1101, &mut budget)
             .unwrap().unwrap();
-    data.keep_computed_anchors_in(CACHE, anchors, &mut budget).unwrap();
+    data.publish_anchor_batch_for_fixture(CACHE, anchors, &mut budget).unwrap();
     assert!(cp.at <= 1100);
     assert!(
         budget.committed() > 0,

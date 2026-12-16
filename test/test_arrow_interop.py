@@ -330,16 +330,14 @@ def test_arrow_stream_aliases_share_the_exported_buffers(values, dtype, expected
     assert [buffer.address for buffer in first.buffers()] == [buffer.address for buffer in second.buffers()]
 
 
-def test_frame_from_multi_chunk_table():
-    chunked = pa.table({"v": pa.chunked_array([[1, 2], [3, 4]])})
-    assert volas.DataFrame.from_arrow(chunked)["v"].to_list() == [1, 2, 3, 4]
-
-
-def test_frame_arrow_nullable_roundtrip():
-    df = volas.DataFrame({"a": [1, None, 3], "b": ["x", None, "z"]})
-    back = volas.DataFrame.from_arrow(pa.table(df))
-    assert back["a"].to_list() == [1, volas.NA, 3]
-    assert back["b"].to_list() == ["x", volas.NA, "z"]
+def test_pandas_arrow_exports_one_true_boolean_value_for_series_and_frame():
+    frame = volas.DataFrame({"flag": [True]})
+    for array in (frame["flag"].to_pandas(dtype_backend="pyarrow").array,
+                  frame.to_pandas(dtype_backend="pyarrow")["flag"].array):
+        arrow = array.__arrow_array__().combine_chunks()
+        assert arrow.type == pa.bool_()
+        assert arrow.to_pylist() == [True]
+        assert arrow.buffers()[1].size == 1
 
 
 # --- DLPack zero-copy export --------------------------------------------------

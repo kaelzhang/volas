@@ -191,3 +191,43 @@ fn wide_refresh_on_a_foreign_ledger_preserves_the_stale_cache_on_refusal() {
     assert!(live.frame().column(name).unwrap().is_valid(4));
     assert_eq!(live.frame().column(name).unwrap().get_f64(4), 0.0);
 }
+
+#[test]
+fn a_ninth_checkpoint_requires_caller_workspace_before_append_or_write() {
+    let mut home = MemoryBudget::with_cap(Some(1 << 20));
+    let name = "ema:2";
+    let data = |rows| DataFrame::new(
+        vec!["close".into()], vec![Column::f64(vec![2.0; rows])], None,
+    ).unwrap();
+    let mut source = LiveFrame::new(data(4609)).unwrap();
+    let ast = volas_directive::bind_live_frame(&source, &volas_directive::parse(name).unwrap()).unwrap();
+    source.install_computed(name, ast, Default::default(), &mut home).unwrap();
+    let anchors = source.computed_anchors_ref(name).unwrap();
+    for end in (512..=4608).step_by(512) {
+        let point = anchors.nearest(end - 1).unwrap();
+        assert_eq!(point.at, end - 1);
+        assert_eq!(point.binding().covered, 0..end);
+    }
+    let home_bytes = home.committed();
+    let mut tight = MemoryBudget::with_cap(Some(0));
+    let err = source.retained_bytes_in(&mut tight).unwrap_err();
+    assert!(matches!(&err, VolasError::Memory(message) if message.contains("checkpoint allocation identities")), "{err:?}");
+    let snapshot = home.transient(|scope| source.continuation(scope)).unwrap();
+    let input = data(1);
+    let err = source.append_rows(&input, &mut tight).unwrap_err();
+    assert!(matches!(&err, VolasError::Memory(message) if message.contains("checkpoint allocation identities")), "{err:?}");
+    let err = source.apply_cell_writes(vec![
+        CellWrite { col: 0, rows: vec![4608], values: Column::f64(vec![4.0]) },
+    ], &mut tight).unwrap_err();
+    assert!(matches!(&err, VolasError::Memory(message) if message.contains("checkpoint allocation identities")), "{err:?}");
+    assert_eq!(tight.committed(), 0);
+    assert_eq!(home.committed(), home_bytes);
+    assert_eq!(home.transient(|scope| source.continuation(scope)).unwrap(), snapshot);
+    assert_eq!(source.frame().column("close").unwrap().get_f64(4608).to_bits(), 2.0_f64.to_bits());
+    source.append_rows(&input, &mut home).unwrap();
+    source.refresh_cached(Some(name), &mut home).unwrap();
+    let output = source.frame().column(name).unwrap();
+    assert_eq!(output.len(), 4610);
+    assert!(output.is_valid(4609));
+    assert_eq!(output.get_f64(4609).to_bits(), 2.0_f64.to_bits());
+}

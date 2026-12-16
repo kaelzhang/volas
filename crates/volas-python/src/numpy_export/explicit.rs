@@ -4,7 +4,7 @@
 use numpy::{PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
-use volas_core::{Column, ColumnView};
+use volas_core::{Column, ColumnView, MemoryBudget};
 
 use crate::convert::scalar_to_py;
 use crate::export_plan::{Buffer, Build, ExportPlan};
@@ -189,6 +189,53 @@ pub(crate) struct ExplicitExport<'py> {
     plan: ExportPlan,
 }
 
+/// Read an explicit dtype provider once before NumPy's generic fallback can
+/// clear an exception raised by its attribute access.
+pub(super) fn dtype_attribute<'py>(dtype: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    use pyo3::exceptions::PyAttributeError;
+    use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple, PyType};
+
+    if dtype.is_instance_of::<PyArrayDescr>()
+        || dtype.is_instance_of::<numpy::PyUntypedArray>()
+        || dtype.is_instance_of::<PyType>()
+        || dtype.is_instance_of::<PyString>()
+        || dtype.is_instance_of::<PyBytes>()
+        || dtype.is_instance_of::<PyTuple>()
+        || dtype.is_instance_of::<PyList>()
+        || dtype.is_instance_of::<PyDict>()
+        || crate::array_like::is_numpy_scalar(dtype)
+    {
+        return Ok(None);
+    }
+    match dtype.getattr("dtype") {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.is_instance_of::<PyAttributeError>(dtype.py())
+            && err.traceback(dtype.py()).is_none() => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Resolve a NumPy array protocol request for an export that allocates: the element
+/// dtype of the requested descriptor. For a subarray dtype (`'(2,)f8'`) NumPy itself
+/// appends the subarray axes to what `__array__` returns, so the export is of its base
+/// (`f8`) — what `to_numpy(dtype='(2,)f8')` returns once NumPy has expanded it.
+/// The descriptor's dtype string describes a 16-byte void element and loses the subarray shape.
+pub(crate) fn array_dtype<'py>(
+    py: Python<'py>,
+    dtype: Option<Py<PyAny>>,
+    copy: Option<bool>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if copy == Some(false) {
+        return Err(crate::errors::val_err(
+            "volas cannot return a zero-copy NumPy array (to_numpy copies); pass \
+             copy=True/None, or use __dlpack__ / to_arrow for a borrowed view",
+        ));
+    }
+    dtype
+        .map(|dt| Ok(crate::export_target::element_dtype(&requested_descr(py, dt.bind(py))?)?.into_any()))
+        .transpose()
+}
+
 /// Metadata and fill validation shared by single-column and frame exports.
 pub(crate) struct ExplicitTarget<'py> {
     requested: Bound<'py, PyArrayDescr>,
@@ -204,17 +251,18 @@ impl<'py> ExplicitTarget<'py> {
         dtype: &Bound<'py, PyAny>,
         na_value: Option<&Bound<'py, PyAny>>,
         dtypes: impl IntoIterator<Item = volas_core::DType>,
+        budget: &MemoryBudget,
     ) -> PyResult<Self> {
         let requested = requested_descr(py, dtype)?;
         let target = ExportTarget::of(&requested)?;
         let infer = requested.itemsize() == 0 || flexible::generic_time_unit(&requested)?;
         if infer {
-            crate::export_target::prepare_fill(&requested, na_value, true)?;
+            crate::export_target::prepare_fill(&requested, na_value, true, budget)?;
         }
         crate::export_target::admit_dtypes(&requested, dtypes.into_iter().map(|dtype| (dtype, None)), |_| {
             format!("cannot convert a string column to {dtype}; use dtype='object' to keep strings")
         })?;
-        let fill = if infer { None } else { crate::export_target::prepare_fill(&requested, na_value, false)? };
+        let fill = if infer { None } else { crate::export_target::prepare_fill(&requested, na_value, false, budget)? };
         let unresolved_fill = if infer { na_value.cloned() } else { None };
         Ok(Self { requested, target, infer, fill, unresolved_fill })
     }
@@ -236,8 +284,9 @@ pub(crate) fn explicit_export<'py>(
     na_value: Option<&Bound<'py, PyAny>>,
     frame: bool,
 ) -> PyResult<ExplicitExport<'py>> {
-    ExplicitTarget::prepare(py, dtype, na_value, cols.iter().map(Column::dtype))?
-        .plan(py, cols, names, height, frame)
+    let budget = MemoryBudget::host_default();
+    ExplicitTarget::prepare(py, dtype, na_value, cols.iter().map(Column::dtype), &budget)?
+        .plan(py, cols, names, height, frame, &budget)
 }
 
 impl<'py> ExplicitTarget<'py> {
@@ -248,6 +297,7 @@ impl<'py> ExplicitTarget<'py> {
         names: ColumnNames<'_>,
         height: usize,
         frame: bool,
+        budget: &MemoryBudget,
     ) -> PyResult<ExplicitExport<'py>> {
         let Self { requested, target, infer, fill, unresolved_fill } = self;
         let shape = if frame {
@@ -295,10 +345,10 @@ impl<'py> ExplicitTarget<'py> {
         } else {
             ValidationPhase::Deferred
         };
-        let resolved = flexible::resolve(&requested, target, cols, &routes, unresolved_fill.as_ref(), infer)?;
+        let resolved = flexible::resolve(&requested, target, cols, &routes, unresolved_fill.as_ref(), infer, budget)?;
         let has_missing = routes.iter().any(|route| route.masked);
         let fill = if infer {
-            unresolved_fill.as_ref().map(|value| flexible::admit_fill(value, &resolved)).transpose()?
+            unresolved_fill.as_ref().map(|value| flexible::admit_fill(value, &resolved, budget)).transpose()?
         } else {
             fill
         }.filter(|_| has_missing);
@@ -384,6 +434,13 @@ impl<'py> ExplicitExport<'py> {
         Ok(())
     }
 
+    pub(crate) fn peak_in(
+        &self, cols: &[Column], names: ColumnNames<'_>, budget: &MemoryBudget,
+    ) -> PyResult<u128> {
+        self.plan.check_in(self.capacity_role(), budget)?;
+        self.peak(cols, names)
+    }
+
     fn capacity_role(&self) -> &'static str {
         match self.explicit {
             Explicit::Objects => "NumPy object array cells",
@@ -457,7 +514,10 @@ pub(crate) fn columns_to_numpy_with<'py>(
     na_value: Option<&Bound<'py, PyAny>>,
     frame: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    explicit_export(py, cols, names, height, dtype, na_value, frame)?.build_in(py, cols, names, &volas_core::MemoryBudget::host_default())
+    let budget = MemoryBudget::host_default();
+    ExplicitTarget::prepare(py, dtype, na_value, cols.iter().map(Column::dtype), &budget)?
+        .plan(py, cols, names, height, frame, &budget)?
+        .build_in(py, cols, names, &budget)
 }
 
 /// A native-target export: the typed pass, then a fill written through one

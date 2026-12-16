@@ -63,7 +63,7 @@ pub(crate) fn resolve_assignment(
     let col = if let Some(series) = &series {
         series.inner.data().clone()
     } else if crate::array_like::is_array(value)? {
-        let input = crate::frame_input::PyColumnPlan::inspect(value, None)?;
+        let input = crate::frame_input::Inspected::inspect(value, None, budget)?;
         let borrowed = input.budget().borrowed;
         let column = crate::frame_budget::materialize_input_in_budget(input, None, None, budget)?;
         if !borrowed {
@@ -153,6 +153,48 @@ pub(crate) fn fund_positions(
     ).map_err(pyerr)
 }
 
+/// Allocate a row-position vector after admitting its storage alongside current work.
+pub(crate) fn reserve_positions(
+    count: usize, role: &'static str, budget: &MemoryBudget,
+) -> PyResult<Vec<usize>> {
+    budget.check_transient(count, count as u128 * size_of::<usize>() as u128, role)
+        .map_err(pyerr)?;
+    volas_core::reserve_rows(count, role).map_err(pyerr)
+}
+
+/// Keep a contiguous filter as a stride and only allocate for disjoint rows.
+pub(crate) fn filtered_rows(
+    len: usize, keep: impl Fn(usize) -> bool, budget: &MemoryBudget,
+) -> PyResult<RowSel> {
+    let mut selected = (0..len).filter(|&row| keep(row));
+    let Some(first) = selected.next() else { return Ok(RowSel::range(0, 0)); };
+    let (count, last) = selected.fold((1, first), |(count, _), row| (count + 1, row));
+    if last - first + 1 == count {
+        return Ok(RowSel::range(first, last + 1));
+    }
+    let mut positions = reserve_positions(count, "filtered row positions", budget)?;
+    positions.extend((first..=last).filter(|&row| keep(row)));
+    Ok(RowSel::Positions(positions))
+}
+
+/// Admit the position directory before handing ordering to Core.
+pub(crate) fn index_order_in(index: &Index, ascending: bool, budget: &MemoryBudget) -> PyResult<Vec<usize>> {
+    budget.check_transient(
+        index.len(), index.len() as u128 * size_of::<usize>() as u128, "row positions for index sorting",
+    ).map_err(pyerr)?;
+    index.argsort(ascending).map_err(pyerr)
+}
+
+pub(crate) fn top_positions_in(
+    column: &Column, n: usize, ascending: bool, budget: &MemoryBudget,
+) -> PyResult<Vec<usize>> {
+    column.require_numeric().map_err(pyerr)?;
+    budget.check_transient(
+        column.len(), column.len() as u128 * size_of::<usize>() as u128, "sort positions",
+    ).map_err(pyerr)?;
+    column.top_positions(n, ascending).map_err(pyerr)
+}
+
 /// The labels of a frame's visible rows, looked up where they lie: a windowed frame's
 /// visible rows are a range of its stored index, never copied out to resolve a label.
 pub(crate) struct Labels<'a> {
@@ -186,12 +228,6 @@ impl<'a> Labels<'a> {
 
     pub(crate) fn position(&self, label: &volas_core::Label) -> Option<usize> {
         self.index.position_in(label, self.rows.clone()).map(|pos| pos - self.rows.start)
-    }
-
-    /// The visible labels as an index of their own — for a label slice, an alignment,
-    /// an export (a copy when they are not every stored label).
-    pub(crate) fn index(&self) -> PyResult<std::borrow::Cow<'a, Index>> {
-        self.index_in(&mut MemoryBudget::host_default())
     }
 
     pub(crate) fn index_in(&self, budget: &mut MemoryBudget) -> PyResult<std::borrow::Cow<'a, Index>> {
@@ -496,11 +532,10 @@ fn select_2d(
             let contiguous_plain = sel.selection().contiguous_range()
                 .filter(|_| !pf.inner.has_computed() && pf.tf.is_none());
             if let Some((first, end)) = contiguous_plain {
-                let projected = pf.inner.project(&names, start + first, start + end, &mut scope)
-                    .map_err(pyerr)?;
-                return Ok(Py::new(py, pf.derive_new_series_in(
-                    projected, TfDerivation::Project, None, &mut scope,
-                )?)?.into_any());
+                let projected = pf.derive_transformed_in(TfDerivation::Project, &mut scope, |budget| {
+                    df.project_in_budget(&names, start + first, start + end, budget).map_err(pyerr)
+                })?;
+                return Ok(Py::new(py, projected)?.into_any());
             }
             let rows = pf.derive_rows_in(view, &sel, &mut scope)?;
             drop(sel);

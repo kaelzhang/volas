@@ -379,35 +379,48 @@ impl WindowSpec {
         project(self, math, newest, clock, auxiliary, budget, workspace, get)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn step_composition(self, composition: &FiniteComposition, cursor: IndicatorCursor, clock: Clock,
-        previous: &[f64], next: &mut [f64], math: Math, old: Math, newest: Sample,
-        get: impl Fn(usize) -> Sample) -> Result<Option<f64>> {
-        let row = if clock == Clock::Positions { newest.row - cursor.history_start } else { old.seen };
-        let sparse = clock == Clock::Positions && previous_position(old, &get).is_some_and(|row| row + 1 != newest.row);
-        let at = |slot: usize, i: usize| {
-            if i == row { return Some(newest.values[slot].unwrap_or(f64::NAN)); }
-            let lag = row - i;
+    pub(super) fn composition_source(
+        cursor: IndicatorCursor, clock: Clock, seen: usize, len: usize,
+        get: impl Fn(usize) -> Sample,
+    ) -> (usize, impl Fn(usize, usize) -> Option<f64>) {
+        let last = get(len - 1).row;
+        let end = if clock == Clock::Positions { last - cursor.history_start + 1 } else { seen };
+        let at = move |slot: usize, row: usize| {
             let value = if clock == Clock::Observations {
-                old.len.checked_sub(lag).and_then(|i| get(i).values[slot])
+                len.checked_sub(end - row).and_then(|i| get(i).values[slot])
             } else {
-                let position = cursor.history_start + i;
+                let position = cursor.history_start + row;
                 let mut left = 0;
-                let mut right = old.len;
+                let mut right = len;
                 while left < right {
                     let mid = left + (right - left) / 2;
                     if get(mid).row < position { left = mid + 1; } else { right = mid; }
                 }
-                (left < old.len && get(left).row == position).then(|| get(left).values[slot]).flatten()
+                (left < len && get(left).row == position).then(|| get(left).values[slot]).flatten()
             };
             Some(value.unwrap_or(f64::NAN))
         };
+        (end - 1, at)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn step_composition(self, composition: &FiniteComposition, cursor: IndicatorCursor, clock: Clock,
+        previous: &[f64], next: &mut [f64], math: Math, old: Math, newest: Sample,
+        get: impl Fn(usize) -> Sample) -> Result<Option<f64>> {
+        let skipped = old.len + 1 - math.len;
+        let retained = |i| if i + 1 == math.len { newest } else { get(skipped + i) };
+        let (row, current) = Self::composition_source(cursor, clock, math.seen, math.len, retained);
+        let (_, prior) = Self::composition_source(
+            cursor, clock, math.seen, old.len + 1,
+            |i| if i == old.len { newest } else { get(i) },
+        );
+        let sparse = clock == Clock::Positions && previous_position(old, &get).is_some_and(|row| row + 1 != newest.row);
         let projected = if !sparse && old.seen != 0 {
-            composition.step(row, at, previous, next)?
+            composition.step(row, prior, previous, next)?
         } else { None };
         let projected = match projected {
             Some(value) => value,
-            None => composition.seed(row, at, next)?.ok_or_else(invalid_state)?,
+            None => composition.seed(row, &current, next)?.ok_or_else(invalid_state)?,
         };
         let full = math.len == self.period && math.gaps == 0
             && (clock == Clock::Observations || self.period == 1
@@ -415,7 +428,7 @@ impl WindowSpec {
         if !full { return Ok(None); }
         if math.nans != 0 { return Ok(Some(f64::NAN)); }
         if math.positive != 0 || math.negative != 0 {
-            return Ok(Some(composition.project_infinities(row, at).unwrap_or(f64::NAN)));
+            return Ok(Some(composition.project_infinities(row, current).unwrap_or(f64::NAN)));
         }
         Ok(Some(projected))
     }

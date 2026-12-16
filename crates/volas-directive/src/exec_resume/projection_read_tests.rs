@@ -1,7 +1,7 @@
 use crate::exec::execute;
 use crate::exec_resume::{execute_with_states};
 use crate::session_fixtures::capture;
-use crate::frame_runtime::{advance_cached_in_budget, PreparedCache};
+use crate::frame_runtime::{advance_cached_fixture, PreparedCache};
 use crate::live::LiveFrame;
 use crate::{parse, Ast};
 use volas_core::{Column, DataFrame, MemoryBudget, Scalar};
@@ -113,7 +113,7 @@ fn trima_signal_preserves_bits_with_linear_window_work() {
             cached
                 .append_rows(&prices(&[value]), &mut MemoryBudget::host_default())
                 .unwrap();
-            let actual = advance_cached_in_budget(&mut cached, NAME, &node, (row, 0), None, &mut volas_core::MemoryBudget::host_default())
+            let actual = advance_cached_fixture(&mut cached, NAME, &node, (row, 0), None, &mut volas_core::MemoryBudget::host_default())
                 .unwrap()
                 .unwrap();
             assert!(
@@ -149,7 +149,7 @@ fn trima_signal_preserves_bits_with_linear_window_work() {
     let mut replaced = data.clone();
     replaced[ROWS - 1] = replacement;
     let (result, reads) =
-        measure_projection_reads(|| advance_cached_in_budget(&mut cached, NAME, &node, (ROWS - 1, 0), None, &mut volas_core::MemoryBudget::host_default()));
+        measure_projection_reads(|| advance_cached_fixture(&mut cached, NAME, &node, (ROWS - 1, 0), None, &mut volas_core::MemoryBudget::host_default()));
     assert!(
         matches!(result.unwrap(), Some(Scalar::F64(value)) if value.to_bits() == reference(&replaced, ROWS - 1, PERIOD).to_bits())
     );

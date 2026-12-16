@@ -480,3 +480,24 @@ def test_python_bounded_frame_error_messages():
               r"before each row\. Declare it in max_lookback, or drop the column first\.",
     ):
         DataFrame(unbounded, window=3, max_lookback=3)
+
+
+@pytest.mark.parametrize("container", [list, tuple, set, frozenset])
+def test_text_membership_accepts_nonempty_native_containers(container):
+    frame = DataFrame({"text": ["x", "y", None]})
+    probe = container(["x"])
+    assert frame["text"].isin(probe).to_list() == [True, False, False]
+    assert frame.isin(probe)["text"].to_list() == [True, False, False]
+
+
+def test_empty_range_and_arrow_null_probes_are_typeless():
+    frame = DataFrame({"text": ["x", "y", None]})
+    for probe in (range(0), pa.nulls(0), pa.chunked_array([pa.nulls(0)])):
+        assert frame["text"].isin(probe).to_list() == [False, False, False]
+        assert frame.isin(probe)["text"].to_list() == [False, False, False]
+    assert frame.isin(pa.chunked_array([pa.nulls(1)]))["text"].to_list() == [False, False, True]
+    for probe in (range(1), np.array([], dtype=np.float64), pa.array([], type=pa.float64())):
+        with pytest.raises(DTypeError):
+            frame["text"].isin(probe)
+        with pytest.raises(DTypeError):
+            frame.isin(probe)

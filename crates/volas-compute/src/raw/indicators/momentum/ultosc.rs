@@ -252,12 +252,3 @@ fn wide_weighted_average_ratio_product(
     let inline = volas_numeric::SpillBudget::new(0);
     ((volas_numeric::wide::try_wide_mean_in(weighted, 1, &inline).expect("3-term inline wide mean") / Wide::of(divisor)) * Wide::of(factor)).value()
 }
-
-pub fn ultosc_state_admits(periods: [usize; 3], state: &[f64]) -> bool {
-    const S: usize = Slide::<2>::STATE;
-    state.len() == 3 * S
-        && state
-            .chunks_exact(S)
-            .zip(periods)
-            .all(|(w, p)| Slide::<2>::from_state_for(Order::AddReadDrop, p, w).is_some())
-}

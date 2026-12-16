@@ -180,7 +180,7 @@ mod operation_counts {
     use volas_numeric::exact::work::measure_work;
 
     #[test]
-    fn recovery_edge_cases_and_state_capture() {
+    fn extreme_and_missing_windows_keep_their_values_at_checkpoint_boundaries() {
         use crate::raw::kernels;
         use volas_numeric::ieee::shift;
 

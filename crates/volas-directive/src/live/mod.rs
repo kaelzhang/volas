@@ -48,7 +48,7 @@ pub use self::state_buffer::{StateBuffer, StateSnapshot};
 pub use self::window::BoundRejection;
 #[doc(hidden)]
 pub use self::window::{
-    BoundRejectionKind, BoundedError, BoundedLookback, BoundedOptions, DeclarableConflict,
+    BoundRejectionKind, BoundedError, BoundedLookback, BoundedOptions, DeclarableConflict, DeclarableConflictKind,
     WindowState,
 };
 
@@ -110,7 +110,7 @@ pub struct LiveFrame {
 /// Bind a directive against a [`LiveFrame`] by data identity (data columns only,
 /// excluding cached directive columns).
 pub fn bind_live_frame(frame: &LiveFrame, node: &Ast) -> Result<Ast> {
-    let resolve = |name: &str| namespace::data_column_name(frame, name, true);
+    let resolve = |name: &str| namespace::data_column_label(frame, name, true).map(str::to_owned);
     crate::bind::bind_frame_resolved(node, &resolve)
 }
 
@@ -188,7 +188,7 @@ impl LiveFrame {
     #[doc(hidden)]
     pub fn retained_bytes_in(&self, budget: &mut MemoryBudget) -> Result<u128> {
         let data = self.storage_bytes_in(budget)?;
-        Ok(Self::retained_from_storage(data, self.lead.as_ref(), &self.source, &self.computed))
+        Self::retained_from_storage(data, self.lead.as_ref(), &self.source, &self.computed, budget)
     }
 
     fn storage_bytes_in(&self, budget: &mut MemoryBudget) -> Result<u128> {
@@ -197,6 +197,9 @@ impl LiveFrame {
     }
 
     pub(crate) fn materialized_lead_bytes(&self, budget: &mut MemoryBudget) -> Result<u128> {
+        if self.reservation.is_tracked_by(budget) {
+            return Ok(0);
+        }
         Ok(self.retained_bytes_in(budget)?.saturating_add(lead::lead_frame_metadata_bytes(self.width())))
     }
 
@@ -210,7 +213,7 @@ impl LiveFrame {
     ) -> Result<u128> {
         let columns = columns.into_iter().chain(lead.into_iter().flat_map(lead::Lead::columns));
         let data = DataFrame::allocated_storage_bytes_in_budget(columns, Some(index), budget)?;
-        Ok(Self::retained_from_storage(data, lead, source, computed))
+        Self::retained_from_storage(data, lead, source, computed, budget)
     }
 
     fn retained_from_storage(
@@ -218,12 +221,15 @@ impl LiveFrame {
         lead: Option<&lead::Lead>,
         source: &generation::SourceDirectory,
         computed: &SeededHashMap<Arc<str>, ComputedMeta>,
-    ) -> u128 {
-        computed.values().fold(
+        budget: &MemoryBudget,
+    ) -> Result<u128> {
+        let checkpoints = ComputedMeta::checkpoints_bytes(computed.values(), budget, None, |_| true)?;
+        Ok(computed.values().fold(
             data.saturating_add(source.allocated_bytes())
-                .saturating_add(lead.map_or(0, lead::Lead::metadata_bytes)),
-            |bytes, meta| bytes.saturating_add(meta.retained_bytes()),
-        )
+                .saturating_add(lead.map_or(0, lead::Lead::metadata_bytes))
+                .saturating_add(checkpoints),
+            |bytes, meta| bytes.saturating_add(meta.retained_endpoints()),
+        ))
     }
 
     /// Bytes currently reserved by this live frame's RAII reservation handle
@@ -236,11 +242,16 @@ impl LiveFrame {
     /// Bytes of this frame's continuation state exclusively charged to `budget`
     /// via RAII `StateShare` credits (never deducting shares inherited from a
     /// live parent via `try_clone` or `slice_rows`).
-    pub(super) fn budget_owned_state_bytes(&self, budget: &MemoryBudget) -> u128 {
-        self.computed
-            .values()
-            .map(|meta| meta.charged_state_bytes(budget))
-            .fold(0u128, u128::saturating_add)
+    pub(super) fn budget_owned_state_bytes(&self, budget: &MemoryBudget) -> Result<u128> {
+        Self::computed_credit(&self.computed, budget, budget)
+    }
+
+    fn computed_credit(
+        computed: &SeededHashMap<Arc<str>, ComputedMeta>, budget: &MemoryBudget, workspace: &MemoryBudget,
+    ) -> Result<u128> {
+        let checkpoints = ComputedMeta::checkpoints_bytes(computed.values(), workspace, Some(budget), |_| true)?;
+        Ok(computed.values().map(|meta| meta.credited_endpoints(budget))
+            .fold(checkpoints, u128::saturating_add))
     }
 
     /// Prepare on an operation-local ledger, then settle before landing the result.
@@ -252,7 +263,7 @@ impl LiveFrame {
         prepare: impl FnOnce(&mut Self, &mut MemoryBudget) -> Result<P>,
         publish: impl FnOnce(&mut Self, P) -> T,
     ) -> Result<T> {
-        let owned = self.budget_owned_state_bytes(budget);
+        let owned = self.budget_owned_state_bytes(budget)?;
         let resident = self.retained_bytes_in(budget)?.saturating_sub(owned);
         let stage = self.reservation.stage_growth(
             budget, count, peak_bytes.saturating_sub(owned), role,
@@ -282,7 +293,7 @@ impl LiveFrame {
             }
             self.reservation = incoming;
         }
-        let owed = self.retained_bytes_in(budget)?.saturating_sub(self.budget_owned_state_bytes(budget));
+        let owed = self.retained_bytes_in(budget)?.saturating_sub(self.budget_owned_state_bytes(budget)?);
         let bytes = if self.reservation.is_tracked_by(budget) {
             owed.max(self.reservation.covered_bytes(budget))
         } else {
@@ -292,7 +303,7 @@ impl LiveFrame {
     }
 
     pub(super) fn sync_reservation(&mut self, budget: &mut MemoryBudget) -> Result<()> {
-        let owed = self.retained_bytes_in(budget)?.saturating_sub(self.budget_owned_state_bytes(budget));
+        let owed = self.retained_bytes_in(budget)?.saturating_sub(self.budget_owned_state_bytes(budget)?);
         self.reservation.try_resize(budget, self.height(), owed, "live frame")
     }
 
@@ -422,12 +433,13 @@ impl LiveFrame {
     /// frame's reservation to the buffers retained by the projection.
     #[doc(hidden)]
     pub fn into_projection(mut self, names: &[String], budget: &mut MemoryBudget) -> Result<Self> {
-        let frame = self.project(names, 0, self.height(), budget)?;
+        let mut scope = budget.scope();
+        let frame = self.frame.project_in_budget(names, 0, self.height(), &mut scope)?;
         let credit = std::mem::replace(&mut self.reservation, MemoryReservation::untracked());
         drop(self);
         let mut projected = Self::new(frame)?;
         projected.reservation = credit;
-        projected.sync_reservation(budget)?;
+        projected.sync_reservation(&mut scope)?;
         Ok(projected)
     }
 
@@ -481,7 +493,7 @@ impl LiveFrame {
             self.replace_column_role(pos, name, Some(values), Some(computed), 0, budget)
         } else {
             let writer = self.prepare_anchor_writer(Some(&computed), budget)?;
-            self.frame.set_column(name, values)?;
+            self.frame.set_column_in_budget(name, values, budget)?;
             self.record_computed(name, computed, writer);
             Ok(())
         }
@@ -585,14 +597,16 @@ impl LiveFrame {
             } else {
                 anchors
             };
-            record.checkpoint = self.selection_point_in(
+            let checkpoint = self.selection_point_in(
                 record
-                    .checkpoint
+                    .checkpoint.take()
                     .filter(|p| p.position() < new_origin + new_height),
                 new_origin + new_height,
                 new_height > 0,
                 budget,
             )?;
+            let checkpoint = checkpoint.ok_or_else(|| record.lost.take());
+            record.land_active_checkpoint(checkpoint, record.checkpoint_lead_rows);
             if let Some(update) = update_map
                 .as_mut()
                 .and_then(|map| map.remove(name.as_ref()))
@@ -624,12 +638,13 @@ impl LiveFrame {
                     CompactionCheckpoint::Set(Ok(cp)) => {
                         let lead_rows = cp.lead_rows_required(&meta.directive)?;
                         let point = CheckpointRef::admit_staged(cp, budget)?;
+                        if record.pending.as_ref().is_some_and(|pending| pending.position() <= point.position()) {
+                            record.pending = None;
+                        }
                         record.land_active_checkpoint(Ok(point), lead_rows);
-                        record.pending = None;
                     }
                     CompactionCheckpoint::Set(Err(why)) => {
                         record.land_active_checkpoint(Err(why), 0);
-                        record.pending = None;
                     }
                 }
             } else if start > 0
@@ -647,14 +662,11 @@ impl LiveFrame {
                     None
                 };
                 if let Some((point, lead_rows)) = reusable {
-                    record.checkpoint_lead_rows = lead_rows;
-                    record.checkpoint = Some(point);
+                    record.land_active_checkpoint(Ok(point), lead_rows);
                 } else if meta.since < earliest || !meta.reach.history.recursive() {
                     let staged = budget.transient(|scope| {
                         scope.charge_persistent(self.height(), uncovered_source, "slice checkpoint source")?;
-                        crate::replay::stage_checkpoint_for_retention_in(
-                            self, name, new_origin - 1, new_origin, scope,
-                        )
+                        self.stage_checkpoint_for_retention_in(name, new_origin - 1, new_origin, scope)
                     });
                     match staged {
                         Ok(Some((cp, mut anchors))) => {
@@ -667,8 +679,8 @@ impl LiveFrame {
                                 budget,
                                 "staged slice checkpoints",
                             )?;
-                            record.checkpoint_lead_rows = lead_rows;
-                            record.checkpoint = Some(CheckpointRef::admit_staged(cp, budget)?);
+                            let checkpoint = CheckpointRef::admit_staged(cp, budget)?;
+                            record.land_active_checkpoint(Ok(checkpoint), lead_rows);
                             for point in &anchors {
                                 self.validate_checkpoint(meta, point)?;
                                 self.check_anchor_endpoint(point)?;
@@ -678,7 +690,6 @@ impl LiveFrame {
                         Ok(None) => {}
                         Err(error) if crate::frame_runtime::error_allows_retained_restart(&error) => {
                             record.land_active_checkpoint(Err(Some(error)), 0);
-                            record.pending = None;
                         }
                         Err(error) => return Err(error),
                     }
@@ -690,8 +701,8 @@ impl LiveFrame {
                         && point.binding().covered.end < new_origin.saturating_sub(meta.reach.lead())
                 })
             {
-                record.checkpoint = None;
-                record.checkpoint_lead_rows = 0;
+                let lost = record.lost.take();
+                record.land_active_checkpoint(Err(lost), 0);
             }
             record.pending = self.selection_point_in(
                 record
@@ -823,7 +834,7 @@ impl LiveFrame {
                     )?,
                 };
                 admitted.finish();
-                let sliced = self.frame.same_schema(columns, index)?;
+                let sliced = self.frame.same_schema(columns, volas_core::index::SharedIndex::try_new(index)?)?;
                 (sliced, lead, source, self.first_computed, false)
             } else {
                 let mut mat = MaterializationPlan::new("live slice lead", new_height);

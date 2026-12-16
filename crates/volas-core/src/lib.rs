@@ -42,9 +42,9 @@ pub use strbuf::{StrBuffer, StrBufferBuilder};
 #[doc(hidden)]
 pub use column::explicit_infinity;
 pub use column::{
-    admit_column_bytes, plan_astype_unbuilt, text_cast_price,
+    plan_astype_unbuilt, text_cast_price,
     CastTarget, CellReplacement, ClipBound, DatetimeField, DatetimeName, DatetimeParseErrors,
-    DatetimePredicate, distinct_column_bytes, na_storage_bytes, plan_column_op, sum_column_bytes,
+    DatetimePredicate, na_storage_bytes, plan_column_op, sum_column_bytes,
     TextCastCell, TextCastPrice,
     AdmittedColumnOps, ArithOp, BinOp, BoolOp, CmpOp, Column,
     ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction, ColumnOpPlan,
@@ -53,7 +53,7 @@ pub use column::{
 };
 pub use column::{arith_f64, bitwise_dtype_error, compare_numeric, kleene, neg_numeric, plan_cast_unbuilt, CellKey, Placement, SortOptions};
 pub use column::reduce::{
-    reduce_bool_scalars, reduce_scalars, validate_quantile, BoolReduction, NumericFold,
+    reduce_bool_scalars, reduce_scalars, reduction_special, validate_quantile, BoolReduction, NumericFold,
     QuantileInterpolation, Reduction, ReductionOptions,
 };
 pub use column::selection::Replacement;
@@ -63,7 +63,7 @@ pub use numeric::{binary_supertype, f16_bits_to_f64, fits, Numeric};
 pub use validity::{Bitmap, BitmapView, Validity, ValidityBuilder};
 #[doc(hidden)]
 pub use datetime::{TextInstant, TextInstantCmp};
-pub use dataframe::{CellWrite, CellWrites, DataFrame, DuplicateKeep, FrameSlicePlan, SliceMode};
+pub use dataframe::{CellWrite, CellWrites, PreparedCellWrites, DataFrame, DuplicateKeep, FrameSlicePlan, SliceMode};
 #[doc(hidden)]
 pub use dataframe::CompactReplacements;
 pub use dtype::DType;

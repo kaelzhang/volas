@@ -33,7 +33,7 @@ impl<'a, T> Buffer<'a, T> {
 
     /// Move out the backing vector while keeping its bytes charged in `budget`.
     /// The caller becomes responsible for releasing the returned byte count.
-    pub(super) fn into_vec_charged(mut self) -> (Vec<T>, u128) {
+    pub(crate) fn into_vec_charged(mut self) -> (Vec<T>, u128) {
         let bytes = storage::<T>(self.values.capacity());
         (std::mem::take(&mut self.values), bytes)
     }

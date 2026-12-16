@@ -48,8 +48,8 @@ impl PyDataFrame {
         if let Some(cond) = borrowed::<PyDataFrame>(key)? {
             return this.assign_cell_mask(&cond, value);
         }
-        let mut mask_budget = MemoryBudget::host_default();
-        if let Some(mask) = mask_budget.transient(|scope| {
+        let mut budget = MemoryBudget::host_default();
+        if let Some(mask) = budget.transient(|scope| {
             bool_mask_key(key, scope, |scope| this.meta().labels().index_in(scope))
         })? {
             if mask.len() != this.logical_range().1 {
@@ -57,52 +57,45 @@ impl PyDataFrame {
                     "boolean mask must match the frame height",
                 ));
             }
-            let mut scope = mask_budget.scope();
+            let mut scope = budget.scope();
             scope.charge_persistent(mask.len(), mask.scratch_bytes(), "boolean selection")
                 .map_err(pyerr)?;
             return this.assign_row_mask(mask.write_values()?, value, &mut scope);
         }
-        // Column assignment: df[name] = value
-        let name: String = key.extract().map_err(|_| {
-            crate::errors::type_err("DataFrame key must be a column name or a boolean mask")
+        let invalid_key = |_| crate::errors::type_err(
+            "DataFrame key must be a column name or a boolean mask",
+        );
+        let key = key.cast::<pyo3::types::PyString>().map_err(invalid_key)?;
+        let mut operation = budget.scope();
+        let bytes = crate::sequence::Utf8Counter::default().count(key)?;
+        operation.charge_persistent(1, bytes as u128, "assigned column name").map_err(pyerr)?;
+        let name = key.to_str().map_err(|_| crate::errors::type_err(
+            "DataFrame key must be a column name or a boolean mask",
+        ))?;
+        let values = operation.transient(|scope| -> PyResult<Column> {
+            let resident = this.inner.retained_bytes_in(scope).map_err(pyerr)?;
+            scope.charge_persistent(this.inner.height(), resident, "whole-column assignment source")
+                .map_err(pyerr)?;
+            if let Some(series) = borrowed::<PySeries>(value)? {
+                let labels = this.meta().labels().index_in(scope)?;
+                require_aligned(&labels, series.inner.index())?;
+                return Ok(series.inner.data().clone());
+            }
+            let existing = this.inner.frame().column(name).ok().map(Column::dtype);
+            let rows = this.logical_range().1;
+            if let Some(values) = CellScalar::broadcast_column_in(value, rows, existing, scope)? {
+                return Ok(values);
+            }
+            let values = crate::coerce::pyany_to_column_named_in(value, None, Some(name), scope)?;
+            scope.check_transient(values.len(), values.allocated_bytes(), "assigned column values")
+                .map_err(pyerr)?;
+            Ok(values)
         })?;
-        // The values of the visible rows: a Series (aligned with them), one cell broadcast
-        // over them, or an array-like of their length.
-        let rows = this.logical_range().1;
-        let values = if let Some(s) = borrowed::<PySeries>(value)? {
-            match this.inner.window() {
-                None => require_aligned(this.inner.frame().index(), s.inner.index())?,
-                Some(_) => this
-                    .meta()
-                    .labels()
-                    .index()?
-                    .require_aligned(s.inner.index())
-                    .map_err(pyerr)?,
-            }
-            s.inner.data().clone()
-        } else if let Some(one) = CellScalar::broadcast_cell(value)? {
-            let existing =
-                this.inner.frame().column(&name).ok().filter(|_| {
-                    !one.is_valid(0) && !value.is_instance_of::<numpy::PyUntypedArray>()
-                });
-            if let Some(existing) = existing {
-                let scalar = CellScalar::of(value)?;
-                if scalar.is_missing_symbol() && !scalar.is_missing_instant() {
-                    Column::na_of(existing.dtype(), rows).map_err(pyerr)?
-                } else {
-                    one.repeat_first(rows).map_err(pyerr)?
-                }
-            } else {
-                one.repeat_first(rows).map_err(pyerr)?
-            }
-        } else {
-            crate::coerce::pyany_to_column_named(value, None, Some(&name))?
-        };
-        if this.inner.is_computed(&name) && this.inner.window().is_some() {
+        if this.inner.is_computed(name) && this.inner.window().is_some() {
             this.require_fresh()?;
         }
-        this.inner
-            .assign_column_with_tf(&name, values, this.tf.as_mut(), &mut MemoryBudget::host_default())
+        // Live mutation accounts for resident storage and takes over the input capacity.
+        this.inner.assign_column_with_tf(name, values, this.tf.as_mut(), &mut operation)
             .map_err(pyerr)?;
         this.record_write();
         Ok(())
@@ -134,7 +127,9 @@ impl PyDataFrame {
         // when unbounded).
         // boolean mask (Series or numpy)
         let mut budget = MemoryBudget::host_default();
-        if let Some(mask) = bool_mask_key(key, &mut budget, |scope| this.meta().labels().index_in(scope))? {
+        if let Some(mask) = budget.transient(|scope| {
+            bool_mask_key(key, scope, |scope| this.meta().labels().index_in(scope))
+        })? {
             let height = this.logical_range().1;
             if mask.len() != height
                 && (key.is_instance_of::<pyo3::types::PyList>()
@@ -162,20 +157,21 @@ impl PyDataFrame {
         // result sliced to the logical M view.
         if let Ok(name) = key.extract::<&str>() {
             let this = &mut *this;
-            let series = py.detach(|| {
-                let mut budget = MemoryBudget::host_default();
-                this.read_column_object_in(name, &mut budget)
-            })?;
+            let series = py.detach(|| this.read_column_object_in(name, &mut budget))?;
             return Ok(series.into_any());
         }
         // list of names / directives — each entry auto-refreshes exactly like the
         // single-name form, so `df[['ma:3']]` and `df['ma:3']` stay consistent.
-        if let Some(list) =
-            crate::sequence::probe(crate::sequence::string_items(key, "column labels"))?
-        {
+        if key.is_instance_of::<pyo3::types::PyString>() {
+            return Err(crate::errors::key_err(
+                "key must be a column name, directive, list, boolean mask, or slice",
+            ));
+        }
+        if let Some(list) = crate::sequence::probe(crate::sequence::string_items_in_budget(
+            key, &mut budget, 0, "column labels", |name| name,
+        ))? {
             let this = &mut *this;
             let frame = py.detach(|| {
-                let mut budget = MemoryBudget::host_default();
                 this.project_with(&list, &mut budget, |frame| Python::attach(|py| Py::new(py, frame)))
             })?;
             return Ok(frame.into_any());
@@ -484,12 +480,16 @@ mod tests {
             frame.append_rows_in(&rows, &mut budget).unwrap();
             let revision = frame.revision();
             let used = budget.committed();
-            let retained = frame.inner.frame().allocated_bytes();
+            let retained = volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            frame.inner.frame().columns(), Some(frame.inner.frame().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap();
             let before = frame.inner.frame().column(cached).unwrap().storage_identity();
             let error = frame.read_column_object_with(cached, &mut budget, refuse).err().unwrap();
             assert!(error.is_instance_of::<PyMemoryError>(py));
             assert_eq!(frame.revision(), revision);
-            assert_eq!(frame.inner.frame().allocated_bytes(), retained);
+            assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            frame.inner.frame().columns(), Some(frame.inner.frame().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), retained);
             assert_eq!(budget.committed(), used);
             assert_eq!(frame.inner.frame().column(cached).unwrap().storage_identity(), before);
             assert!(frame.require_fresh().is_err());

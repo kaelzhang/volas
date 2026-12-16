@@ -1,5 +1,5 @@
 use volas_core::column::selection::{Keep, Replacement, Selection};
-use volas_core::datetime::{self, Rounding};
+use volas_core::datetime::Rounding;
 use volas_core::numeric::{exact_into, ExactConverted, ExactTarget, ExactValue};
 use volas_core::{CastTarget, Column, DType, DataFrame, MemoryBudget, Validity, VolasError};
 
@@ -124,10 +124,10 @@ fn exact_into_float16_uses_ieee_round_to_nearest_even_threshold() {
 
 #[test]
 fn strptime_epoch_with_offset_overflow_reports_overflow() {
-    let err = datetime::parse_ns_format("9223372036854775807 +0100", "%s %z").unwrap_err();
+    let err = explicit_utc("9223372036854775807 +0100", "%s %z").unwrap_err();
     assert!(matches!(err, VolasError::Overflow(_)), "got {err:?}");
 
-    let err_neg = datetime::parse_ns_format("-9223372036854775808 -0100", "%s %z").unwrap_err();
+    let err_neg = explicit_utc("-9223372036854775808 -0100", "%s %z").unwrap_err();
     assert!(
         matches!(err_neg, VolasError::Overflow(_)),
         "got {err_neg:?}"
@@ -314,11 +314,11 @@ fn datetime_text_sub_nanosecond_precision_loss_is_uniform_across_all_entries() {
         ("2024-01-07 00 1234567891", "2024-01-07 00 123456789000", "%F %S %f"),
     ] {
         assert!(
-            matches!(datetime::parse_ns_format(lossy, fmt), Err(VolasError::PrecisionLoss(_))),
+            matches!(explicit_utc(lossy, fmt), Err(VolasError::PrecisionLoss(_))),
             "lossy {lossy} with {fmt} must raise PrecisionLoss"
         );
         assert_eq!(
-            datetime::parse_ns_format(exact, fmt).unwrap(),
+            explicit_utc(exact, fmt).unwrap(),
             expected,
             "trailing zeros {exact} with {fmt} must be accepted"
         );
@@ -377,4 +377,11 @@ fn scalar_fits_dtype_reports_exact_lossless_fit() {
     assert!(Scalar::F64(f64::NAN).fits_dtype(DType::F32));
     assert!(!Scalar::F64(0.1).fits_dtype(DType::F32));
     assert!(!Scalar::F64(1.0).fits_dtype(DType::I64));
+}
+
+fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
+    let budget = volas_core::MemoryBudget::host_default();
+    Ok(volas_core::datetime::Strptime::new_in_budget(format, &budget)?
+        .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget)?
+        .expect("strict explicit parse yields an instant"))
 }

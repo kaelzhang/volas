@@ -10,6 +10,7 @@ use volas_io::{read_csv, read_csv_table, read_csv_table_from_reader, DateParse, 
 
 thread_local! {
     static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static REFUSE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
 struct MeasureLive;
@@ -35,6 +36,17 @@ fn freed(size: usize) {
 
 unsafe impl GlobalAlloc for MeasureLive {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let refused = REFUSE.try_with(|fault| {
+            if fault.get() == Some((layout.size(), layout.align())) {
+                fault.set(None);
+                true
+            } else {
+                false
+            }
+        }).unwrap_or(false);
+        if refused {
+            return ptr::null_mut();
+        }
         // SAFETY: forward the allocator's layout to System.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
@@ -420,4 +432,71 @@ fn csv_missing_marker_storage_overlaps_record_buffers() {
     assert!(peak >= TOKEN_BYTES + 8 * 1024, "measured peak was only {peak} bytes");
     let frame = result.unwrap();
     assert_eq!(frame.column("level").unwrap().as_i64().unwrap(), &[7]);
+}
+
+#[test]
+fn csv_path_prepares_fallible_storage_before_opening_or_truncating() {
+    use volas_core::datetime::FractionalSeconds;
+    use volas_core::Column;
+    use volas_io::{write_csv_path, WriteCsvOptions};
+
+    const WIDTH: usize = 137;
+    let columns = (0..WIDTH).map(|_| Column::f64(vec![1.0])).collect();
+    let names = (0..WIDTH).map(|i| format!("v{i}")).collect();
+    let data = DataFrame::from_columns(names, columns, 1).unwrap();
+    let empty = DataFrame::from_columns(Vec::new(), Vec::new(), 0).unwrap();
+    let root = std::env::temp_dir().join(format!("volas-csv-prepare-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let existing = root.join("existing.csv");
+    let absent = root.join("absent.csv");
+    let invalid = existing.join("child.csv");
+    std::fs::write(&existing, b"existing bytes").unwrap();
+    let opts = WriteCsvOptions::default();
+
+    for (frame, layout, role) in [
+        (&data, (WIDTH * size_of::<FractionalSeconds>(), align_of::<FractionalSeconds>()), "CSV column precisions"),
+        (&empty, (8192, align_of::<u8>()), "CSV writer buffer"),
+    ] {
+        for path in [&existing, &absent, &invalid] {
+            REFUSE.set(Some(layout));
+            let result = write_csv_path(frame, path, &opts);
+            assert_eq!(REFUSE.replace(None), None, "expected the allocation to reach the allocator");
+            assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains(role)));
+            assert_eq!(std::fs::read(&existing).unwrap(), b"existing bytes");
+            assert!(!absent.exists());
+        }
+        assert!(matches!(write_csv_path(frame, &invalid, &opts), Err(VolasError::Io(_))));
+    }
+    let short = MemoryBudget::with_cap(Some(8191));
+    assert!(matches!(opts.write_path_in_budget(&empty, &invalid, &short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+    let exact = MemoryBudget::with_cap(Some(8192));
+    opts.write_path_in_budget(&empty, &absent, &exact).unwrap();
+    assert_eq!(std::fs::read(&absent).unwrap(), b"\"\"\n");
+    assert_eq!(exact.committed(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn csv_string_holds_maximum_precision_scratch_beside_output_growth() {
+    use volas_core::{datetime::FractionalSeconds, Column};
+    use volas_io::{frame_to_csv_string, FloatFormat, WriteCsvOptions};
+
+    let frame = DataFrame::from_columns(vec!["x".into()], vec![Column::f64(vec![1.25])], 1).unwrap();
+    let opts = WriteCsvOptions {
+        index: false, header: false, float_format: Some(FloatFormat::new(Some(1074), 'f').unwrap()),
+        ..WriteCsvOptions::default()
+    };
+    let expected = format!("1.25{}\n", "0".repeat(1072));
+    // 309 integer digits, a sign and a point fit any finite f64. The last
+    // write grows the 1076-byte field buffer of the output by one delimiter byte.
+    let scratch = 1074 + 311 + size_of::<FractionalSeconds>();
+    let peak = scratch + (expected.len() - 1) + expected.len();
+    let mut short = MemoryBudget::with_cap(Some((peak - 1) as u64));
+    assert!(matches!(frame_to_csv_string(&frame, &opts, &mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+    let mut exact = MemoryBudget::with_cap(Some(peak as u64));
+    let output = frame_to_csv_string(&frame, &opts, &mut exact).unwrap();
+    assert_eq!(output.as_bytes(), expected.as_bytes());
+    assert_eq!(exact.committed(), expected.len() as u128);
 }

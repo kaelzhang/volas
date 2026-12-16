@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyTuple};
 use volas_arrow::{
     check_column_request, check_frame_request, column_from_c_stream, column_from_c_stream_in_budget,
-    column_to_c_data, column_to_c_schema, frame_from_c_stream, frame_to_c_stream_in_budget,
+    column_to_c_data, column_to_c_schema, dataframe_from_c_stream, frame_to_c_stream_in_budget,
     column_import_budget,
     take_c_stream, ArrowInput, ColumnSchema, BudgetImportOptions, FFI_ArrowArrayStream,
     FFI_ArrowSchema, ImportOptions,
@@ -62,15 +62,16 @@ pub(crate) fn column_c_array<'py>(
         unsafe { check_column_request(requested_schema(requested)?, col.dtype()) }
             .map_err(pyerr)?;
     }
-    let (schema_cap, array_cap) = column_c_capsules(py, col)?;
+    let (array, schema) = py.detach(|| column_to_c_data(col)).map_err(pyerr)?;
+    let (schema_cap, array_cap) = column_c_capsules(py, array, schema)?;
     PyTuple::new(py, [schema_cap.into_any(), array_cap.into_any()])
 }
 
 fn column_c_capsules<'py>(
     py: Python<'py>,
-    col: &Column,
+    array: volas_arrow::FFI_ArrowArray,
+    schema: FFI_ArrowSchema,
 ) -> PyResult<(Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {
-    let (array, schema) = py.detach(|| column_to_c_data(col)).map_err(pyerr)?;
     let schema_cap = PyCapsule::new_with_value(py, schema, SCHEMA_NAME)?;
     let array_cap = PyCapsule::new_with_value(py, array, ARRAY_NAME)?;
     Ok((schema_cap, array_cap))
@@ -79,11 +80,18 @@ fn column_c_capsules<'py>(
 pub(crate) fn column_to_pyarrow<'py>(
     py: Python<'py>,
     column: &Column,
+    build: &mut crate::export_plan::Build,
 ) -> PyResult<Bound<'py, PyAny>> {
     let array = py
         .import(pyo3::intern!(py, "pyarrow"))?
         .getattr(pyo3::intern!(py, "Array"))?;
-    let (schema_cap, array_cap) = column_c_capsules(py, column)?;
+    let mut bitmaps = [None, None];
+    for (slot, bytes) in bitmaps.iter_mut().zip(volas_arrow::ColumnExportPlan::new(column).bitmap_allocations()) {
+        *slot = Some(build.arrow_bitmap(bytes)?);
+    }
+    let (data, schema) = py.detach(|| volas_arrow::column_to_c_data_with_bitmaps(column, bitmaps))
+        .map_err(pyerr)?;
+    let (schema_cap, array_cap) = column_c_capsules(py, data, schema)?;
     array.call_method1(
         pyo3::intern!(py, "_import_from_c_capsule"),
         (schema_cap, array_cap),
@@ -126,7 +134,7 @@ fn import_arrow_column(obj: &Bound<'_, PyAny>, admission: ColumnImport<'_>) -> P
     let admission = match admission {
         ColumnImport::Caller(options, budget) => {
             let mut scope = budget.scope();
-            let inputs = arrow_chunks(obj, obj.len()?, &mut scope)?;
+            let inputs = arrow_chunks(obj, obj.len()?, &mut scope, None)?;
             if !inputs.is_empty() {
                 scope.mark_transient();
                 let result = obj.py().detach(|| {
@@ -171,47 +179,102 @@ pub(crate) fn chunked_array_module<'py>(
     Ok(obj.is_instance(&pa.getattr("ChunkedArray")?)?.then_some(pa))
 }
 
-/// Price the owned column and the largest chunk's alignment workspace before
-/// the frame starts building, delegating schema and multi-chunk budgeting to
-/// `volas-arrow`.
-pub(crate) fn owned_column_budget(
+/// Retain the inspected producer inputs until the owned column is built.
+pub(crate) enum OwnedArrowInput {
+    Array(ArrowInput),
+    Chunks(Vec<ArrowInput>),
+    Empty(volas_core::DType),
+}
+
+impl OwnedArrowInput {
+    pub(crate) fn build(
+        self, py: Python<'_>, mode: FloatNaNMode, budget: &mut MemoryBudget, role: &'static str,
+    ) -> PyResult<Column> {
+        let options = BudgetImportOptions { copy: true, nan_to_na: mode };
+        py.detach(|| match self {
+            Self::Array(input) => input.into_column_in_budget(options, budget, role),
+            Self::Chunks(inputs) => {
+                let mut scope = budget.scope();
+                scope.charge_persistent(inputs.len(), arrow_directory_bytes(inputs.capacity()), "Arrow chunks")?;
+                scope.mark_transient();
+                let column = volas_arrow::column_from_inputs_in_budget(inputs, options, &mut scope, role)?;
+                scope.commit();
+                Ok(column)
+            }
+            Self::Empty(dtype) => Column::na_of(dtype, 0),
+        }).map_err(pyerr)
+    }
+}
+
+pub(crate) fn inspect_owned_arrow(
     obj: &Bound<'_, PyAny>,
     mode: FloatNaNMode,
-) -> PyResult<ColumnBudget> {
+    budget: &MemoryBudget,
+    previous: Option<(ColumnBudget, &str)>,
+) -> PyResult<(OwnedArrowInput, ColumnBudget)> {
     let rows = obj.len()?;
     let options = BudgetImportOptions { copy: true, nan_to_na: mode };
-    if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
+    let mut budget = budget.workspace("Arrow inspection").sub_budget(rows, 0).map_err(pyerr)?;
+    let input = if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
         let input = arrow_input(&method)?;
         if input.rows() != rows {
-            return Err(crate::errors::val_err(
-                "Arrow array length differs from its capsule",
-            ));
+            return Err(crate::errors::val_err("Arrow array length differs from its capsule"));
         }
-        let materializes = Materializes::To(input.schema().dtype());
-        let (peak, retained) = obj
-            .py()
-            .detach(|| column_import_budget(&[input], options))
-            .map_err(pyerr)?;
-        return Ok(ColumnBudget::owned(rows, peak, retained, materializes));
-    }
-
-    let inputs = arrow_chunks(obj, rows, &mut MemoryBudget::host_default())?;
-    let materializes = match inputs.first() {
-        Some(first) => Materializes::To(first.schema().dtype()),
-        None => arrow_materializes(&obj.getattr("type")?)?,
+        OwnedArrowInput::Array(input)
+    } else {
+        let inputs = arrow_chunks(obj, rows, &mut budget, previous)?;
+        if inputs.is_empty() {
+            let dtype = arrow_materializes(&obj.getattr("type")?)?.dtype()
+                .ok_or_else(|| crate::errors::type_err("expected an Arrow column schema"))?;
+            OwnedArrowInput::Empty(dtype)
+        } else {
+            OwnedArrowInput::Chunks(inputs)
+        }
     };
-    let directory = inputs.capacity() as u128 * size_of::<ArrowInput>() as u128;
-    let (peak, retained) = obj
-        .py()
-        .detach(|| column_import_budget(&inputs, options))
-        .map_err(pyerr)?;
-    Ok(ColumnBudget::owned(rows, peak.saturating_add(directory), retained, materializes))
+    let (inputs, directory, dtype) = match &input {
+        OwnedArrowInput::Array(input) => (std::slice::from_ref(input), 0, input.schema().dtype()),
+        OwnedArrowInput::Chunks(inputs) => (inputs.as_slice(), arrow_directory_bytes(inputs.capacity()), inputs[0].schema().dtype()),
+        OwnedArrowInput::Empty(dtype) => (&[][..], 0, *dtype),
+    };
+    let (peak, retained) = obj.py().detach(|| column_import_budget(inputs, options)).map_err(pyerr)?;
+    let peak = peak.saturating_add(directory);
+    check_arrow_requote(peak, retained, previous)?;
+    // The directory is already held on this ledger while the import is priced.
+    budget.check_transient(rows, peak - directory, "Arrow import").map_err(pyerr)?;
+    let mut price = ColumnBudget::owned(rows, peak, retained, Materializes::To(dtype));
+    price.held = directory;
+    Ok((input, price))
+}
+
+fn check_arrow_requote(peak: u128, retained: u128, previous: Option<(ColumnBudget, &str)>) -> PyResult<()> {
+    if let Some((old, source)) = previous {
+        if peak > old.peak || retained > old.retained {
+            return Err(crate::errors::val_err(format!(
+                "{source} Arrow values changed their memory use after admission"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn arrow_directory_bytes(capacity: usize) -> u128 {
+    capacity as u128 * size_of::<ArrowInput>() as u128
 }
 
 pub(crate) fn arrow_chunks(
     obj: &Bound<'_, PyAny>, rows: usize, budget: &mut MemoryBudget,
+    previous: Option<(ColumnBudget, &str)>,
 ) -> PyResult<Vec<ArrowInput>> {
     let chunks = obj.getattr("num_chunks")?.extract::<usize>()?;
+    let directory = arrow_directory_bytes(chunks);
+    if let Some(prior) = previous {
+        let dtype = arrow_probe_schema(&obj.getattr("type")?)?;
+        let retained = dtype.map_or(0, |schema| match schema.dtype() {
+            volas_core::DType::Utf8 => crate::sequence::str_column_bytes(rows, 0, false),
+            dtype => crate::frame_input::fixed_bytes(dtype, rows, schema.is_untyped_null()),
+        });
+        check_arrow_requote(directory.saturating_add(retained), retained, Some(prior))?;
+    }
     let mut scope = budget.scope();
     let mut inputs = Vec::new();
     let mut chunk_rows = 0usize;
@@ -221,18 +284,9 @@ pub(crate) fn arrow_chunks(
         chunk_rows = chunk_rows
             .checked_add(input.rows())
             .ok_or_else(|| pyerr(volas_core::materialization::capacity_overflow("Arrow chunk row count")))?;
-        if inputs.len() == inputs.capacity() {
-            let old = inputs.capacity();
-            let new = volas_core::materialization::growth_capacity(old, inputs.len() + 1).min(chunks);
-            let role = "Arrow chunks";
-            let bytes = size_of::<ArrowInput>() as u128;
-            scope.check_transient(chunks, new as u128 * bytes, role).map_err(pyerr)?;
-            volas_core::reserve_row_storage(chunks, role, |_| {
-                inputs.try_reserve_exact(new - inputs.len())
-            }).map_err(pyerr)?;
-            scope.charge_persistent(chunks, (inputs.capacity() - old) as u128 * bytes, role)
-                .map_err(pyerr)?;
-        }
+        volas_arrow::grow_import_directory(
+            &mut inputs, chunks, rows, (0, 0), false, &mut scope, "Arrow chunks",
+        ).map_err(pyerr)?;
         inputs.push(input);
     }
     if chunk_rows != rows {
@@ -308,17 +362,17 @@ pub(crate) fn frame_c_stream<'py>(
     PyCapsule::new_with_value(py, stream, STREAM_NAME)
 }
 
-/// `(names, columns, height)` from any object exposing `__arrow_c_stream__` (a pyarrow
+/// A frame from any object exposing `__arrow_c_stream__` (a pyarrow
 /// `Table` / `RecordBatchReader`, a polars `DataFrame`, …) — the import half of the
 /// frame `from_arrow`.
 pub(crate) fn frame_from_arrow_obj(
     obj: &Bound<'_, PyAny>,
     options: ImportOptions,
-) -> PyResult<(Vec<String>, Vec<Column>, usize)> {
+) -> PyResult<volas_core::DataFrame> {
     let stream = take_stream(obj)?;
     // SAFETY: take_stream moved the valid stream out of its capsule under the GIL.
     obj.py()
-        .detach(move || unsafe { frame_from_c_stream(stream, options) })
+        .detach(move || unsafe { dataframe_from_c_stream(stream, options) })
         .map_err(pyerr)
 }
 
@@ -468,11 +522,10 @@ mod tests {
             )
             .unwrap();
             let provider = module.getattr("OnceStream").unwrap().call1((cap,)).unwrap();
-            let (names, cols, height) =
-                frame_from_arrow_obj(&provider, ImportOptions::default()).unwrap();
-            assert_eq!(names, ["x"]);
-            assert_eq!(height, 2);
-            assert_eq!(cols[0].as_i64().unwrap(), &[10, 20]);
+            let frame = frame_from_arrow_obj(&provider, ImportOptions::default()).unwrap();
+            assert_eq!(frame.names(), ["x"]);
+            assert_eq!(frame.height(), 2);
+            assert_eq!(frame.columns()[0].as_i64().unwrap(), &[10, 20]);
             assert!(
                 capsule_was_empty.load(Ordering::SeqCst),
                 "stream capsule must be emptied (released) before drop"
@@ -528,11 +581,10 @@ mod tests {
             )
             .unwrap();
             let shared = module.getattr("SharedStream").unwrap().call1((cap,)).unwrap();
-            let (names, cols, height) =
-                frame_from_arrow_obj(&shared, ImportOptions::default()).unwrap();
-            assert_eq!(names, ["a"]);
-            assert_eq!(height, 2);
-            assert_eq!(cols[0].as_i64().unwrap(), &[4, 5]);
+            let frame = frame_from_arrow_obj(&shared, ImportOptions::default()).unwrap();
+            assert_eq!(frame.names(), ["a"]);
+            assert_eq!(frame.height(), 2);
+            assert_eq!(frame.columns()[0].as_i64().unwrap(), &[4, 5]);
             let err = frame_from_arrow_obj(&shared, ImportOptions::default())
                 .unwrap_err()
                 .to_string();
@@ -560,7 +612,7 @@ mod tests {
             )
             .unwrap();
             let fake = module.getattr("FakeChunked").unwrap().call0().unwrap();
-            let Err(err) = owned_column_budget(&fake, ImportOptions::default().nan_to_na) else {
+            let Err(err) = inspect_owned_arrow(&fake, ImportOptions::default().nan_to_na, &MemoryBudget::host_default(), None) else {
                 panic!("fake chunked object should fail when reading chunk(0)");
             };
             assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py), "{err}");

@@ -21,8 +21,7 @@ pub struct SlidingSumState<'a> {
     next_row: usize,
     seg_end: usize,
     count: usize,
-    pos_inf: usize,
-    neg_inf: usize,
+    infinities: super::shifted::Infinities,
 }
 
 impl<'a> SlidingSumState<'a> {
@@ -33,8 +32,7 @@ impl<'a> SlidingSumState<'a> {
             next_row: usize::MAX,
             seg_end: 0,
             count: 0,
-            pos_inf: 0,
-            neg_inf: 0,
+            infinities: Default::default(),
         }
     }
 
@@ -46,59 +44,59 @@ impl<'a> SlidingSumState<'a> {
             SumMode::Scaled { exp, .. } => exp,
             SumMode::Wide { .. } => 0,
         };
+        let mut seg_end = self.seg_end;
         if matches!(
-            decide_segment(self.next_row, &mut self.seg_end, i, window, n, is_wide, |range| {
+            decide_segment(self.next_row, &mut seg_end, i, window, n, is_wide, |range| {
                 fits_scale(exp, LINEAR_SPAN, range, row)
             }),
             SegmentAction::Slide
         ) {
-            return self.slide_one(i, window, n, rolling, row);
+            return self.slide_one(i, window, n, rolling, seg_end, row);
         }
         self.rebuild(i, window, n, row)
     }
 
     #[inline]
-    fn slide_one(&mut self, i: usize, window: usize, n: usize, rolling: bool, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
+    fn slide_one(&mut self, i: usize, window: usize, n: usize, rolling: bool, seg_end: usize, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
         let entering = row(i);
         let leaving = if rolling && i >= window { row(i - window) } else { f64::NAN };
         let has_in = entering.is_finite();
         let has_out = rolling && i >= window && leaving.is_finite();
-        if rolling && i >= window && !leaving.is_nan() {
-            self.count -= 1;
-            if leaving.is_infinite() {
-                if leaving.is_sign_positive() { self.pos_inf -= 1; } else { self.neg_inf -= 1; }
-            }
-        }
-        if !entering.is_nan() {
-            self.count += 1;
-            if entering.is_infinite() {
-                if entering.is_sign_positive() { self.pos_inf += 1; } else { self.neg_inf += 1; }
-            }
-        }
         match &mut self.mode {
             SumMode::Scaled { exp, sum } => {
                 charge(1);
                 let e = *exp;
+                let mut staged = *sum;
                 if has_in {
-                    sum.add(shift(entering, -e));
+                    staged.add(shift(entering, -e));
                 }
                 if has_out {
-                    sum.sub(shift(leaving, -e));
+                    staged.sub(shift(leaving, -e));
                 }
-                if !sum.is_exact() {
+                if !staged.is_exact() {
                     return self.promote_wide(i, window, n, row);
                 }
+                *sum = staged;
             }
             SumMode::Wide { sum } => {
                 charge(1);
+                let mut staged = sum.try_clone()?;
                 if has_in {
-                    sum.try_add_bounded(Wide::of(entering))?;
+                    staged.try_add_bounded(Wide::of(entering))?;
                 }
                 if has_out {
-                    sum.try_add_bounded(Wide::of(-leaving))?;
+                    staged.try_add_bounded(Wide::of(-leaving))?;
                 }
+                **sum = staged;
             }
         }
+        for (value, adding) in [(leaving, false), (entering, true)] {
+            if !value.is_nan() {
+                if adding { self.count += 1; } else { self.count -= 1; }
+                self.infinities.account(value, adding);
+            }
+        }
+        self.seg_end = seg_end;
         self.next_row = i + 1;
         Ok(())
     }
@@ -112,7 +110,7 @@ impl<'a> SlidingSumState<'a> {
             ScaleChoice::Common(exp) => {
                 let mut sum = Csum::default();
                 let mut count = 0usize;
-                let (mut pos_inf, mut neg_inf) = (0usize, 0usize);
+                let mut infinities = super::shifted::Infinities::default();
                 charge(i + 1 - start);
                 for j in start..=i {
                     let x = row(j);
@@ -121,13 +119,12 @@ impl<'a> SlidingSumState<'a> {
                         sum.add(shift(x, -exp));
                     } else if x.is_infinite() {
                         count += 1;
-                        if x.is_sign_positive() { pos_inf += 1; } else { neg_inf += 1; }
+                        infinities.account(x, true);
                     }
                 }
-                self.count = count;
-                self.pos_inf = pos_inf;
-                self.neg_inf = neg_inf;
                 if sum.is_exact() {
+                    self.count = count;
+                    self.infinities = infinities;
                     self.mode = SumMode::Scaled { exp, sum };
                     self.seg_end = seg_end;
                     self.next_row = i + 1;
@@ -145,7 +142,7 @@ impl<'a> SlidingSumState<'a> {
         let start = win_start(i, window);
         let mut sum = WideExpansion::with_budget(self.budget);
         let mut count = 0usize;
-        let (mut pos_inf, mut neg_inf) = (0usize, 0usize);
+        let mut infinities = super::shifted::Infinities::default();
         charge(i + 1 - start);
         for j in start..=i {
             let x = row(j);
@@ -154,14 +151,13 @@ impl<'a> SlidingSumState<'a> {
                 sum.try_add_bounded(Wide::of(x))?;
             } else if x.is_infinite() {
                 count += 1;
-                if x.is_sign_positive() { pos_inf += 1; } else { neg_inf += 1; }
+                infinities.account(x, true);
             }
         }
         sum.compress();
         let sum = RecoveryBox::try_new(sum, self.budget)?;
         self.count = count;
-        self.pos_inf = pos_inf;
-        self.neg_inf = neg_inf;
+        self.infinities = infinities;
         self.mode = SumMode::Wide { sum };
         self.seg_end = if window == usize::MAX { n } else { segment_end(i, window, n) };
         self.next_row = i + 1;
@@ -174,19 +170,9 @@ impl<'a> SlidingSumState<'a> {
         self.count
     }
 
-    #[inline]
-    fn inf_special(pos: usize, neg: usize) -> Option<f64> {
-        match (pos > 0, neg > 0) {
-            (true, true) => Some(f64::NAN),
-            (true, false) => Some(f64::INFINITY),
-            (false, true) => Some(f64::NEG_INFINITY),
-            (false, false) => None,
-        }
-    }
-
     /// Exact rounded sum of the current window.
     pub fn try_sum_value(&self) -> Result<f64, SpillExhausted> {
-        if let Some(s) = Self::inf_special(self.pos_inf, self.neg_inf) {
+        if let Some(s) = self.infinities.value() {
             return Ok(s);
         }
         Ok(match &self.mode {
@@ -197,7 +183,7 @@ impl<'a> SlidingSumState<'a> {
 
     /// Exact correctly-rounded quotient by `denom`.
     pub fn try_mean_value(&self, denom: f64) -> Result<f64, SpillExhausted> {
-        if let Some(s) = Self::inf_special(self.pos_inf, self.neg_inf) {
+        if let Some(s) = self.infinities.value() {
             return Ok(s / denom);
         }
         match &self.mode {
@@ -218,7 +204,7 @@ impl<'a> SlidingSumState<'a> {
     }
 
     pub fn try_csum_state(&self) -> Result<Csum, SpillExhausted> {
-        if let Some(s) = Self::inf_special(self.pos_inf, self.neg_inf) {
+        if let Some(s) = self.infinities.value() {
             return Ok(Csum::from_parts(s, 0.0, false));
         }
         self.try_finite_csum_state()
@@ -230,7 +216,7 @@ impl SlidingSumState<'_> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
         fn scaled_center_at(this: &SlidingSumState<'_>, unit: i32, period: f64) -> Result<Center, SpillExhausted> {
-            if let Some(special) = SlidingSumState::inf_special(this.pos_inf, this.neg_inf) {
+            if let Some(special) = this.infinities.value() {
                 return Ok(Center::exact(special / period));
             }
             let words = match &this.mode {

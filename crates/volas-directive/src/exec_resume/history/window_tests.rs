@@ -39,7 +39,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
         assert!(matches!(res, Err(VolasError::Memory(_))), "{res:?}");
     }
 
-    // Deferred prefix directive over physical memory propagates MemoryError through replay_live_in_budget and replay_raw_anchors.
+    // Deferred prefix directive over physical memory propagates MemoryError through terminal replay and periodic anchor capture.
     let mavp = crate::parse("ma:550@(mavp:2,3,1@(1),(2))").unwrap();
     let full =
         LiveFrame::new(DataFrame::from_columns(vec![], vec![], over_raw + 1).unwrap()).unwrap();

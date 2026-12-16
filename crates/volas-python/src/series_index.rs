@@ -38,7 +38,7 @@ pub(crate) fn write_rows<'py>(
     // A shared borrow refuses mutating reentry until preparation has finished.
     let prepared = (|| -> Result<_, DeferredError<'py>> {
         let series = parent.try_borrow().map_err(PyErr::from)?;
-        let rows = select(&series, &mut scope)?;
+        let rows = scope.transient(|select_scope| select(&series, select_scope))?;
         fund_positions(&rows, "cell-write positions", &mut scope)?;
         let dtype = series.inner.dtype();
         let values = if scalar {
@@ -114,8 +114,11 @@ impl SeriesIat {
         np_scalar_to_py(py, series.inner.data(), norm_idx(key.0, series.inner.len())?)
     }
 
-    fn __setitem__(&self, key: Position, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        write_rows(self.parent.bind(value.py()), value, |s, _| Ok(vec![norm_idx(key.0, s.inner.len())?]), true)
+    fn __setitem__(&self, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        write_rows(self.parent.bind(value.py()), value, |s, _| {
+            let key = key.extract::<Position>()?;
+            Ok(vec![norm_idx(key.0, s.inner.len())?])
+        }, true)
     }
 }
 

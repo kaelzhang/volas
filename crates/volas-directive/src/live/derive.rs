@@ -49,17 +49,17 @@ impl TfDerivation<'_> {
                 .map(|t| t.try_clone(budget).map(Box::new))
                 .transpose(),
             Self::Project => match source {
-                Some(t) => {
-                    let data = derived.data_frame()?;
-                    Ok(Some(Box::new(t.projected(&data, budget)?)))
-                }
+                Some(t) => budget.transient(|scope| {
+                    let data = derived.data_frame_in(scope)?;
+                    Ok(Some(Box::new(t.projected(&data, scope)?)))
+                }),
                 None => Ok(None),
             },
             Self::Relabel => match source {
-                Some(t) => {
-                    let data = derived.data_frame()?;
-                    Ok(t.relabelled(&data, budget)?.map(Box::new))
-                }
+                Some(t) => budget.transient(|scope| {
+                    let data = derived.data_frame_in(scope)?;
+                    Ok(t.relabelled(&data, scope)?.map(Box::new))
+                }),
                 None => Ok(None),
             },
             Self::Rename(mapping) => match source {
@@ -67,10 +67,10 @@ impl TfDerivation<'_> {
                 None => Ok(None),
             },
             Self::Rezone(rezone) => match source {
-                Some(t) => {
-                    let data = derived.data_frame()?;
-                    Ok(t.rezoned(&data, budget, rezone)?.map(Box::new))
-                }
+                Some(t) => budget.transient(|scope| {
+                    let data = derived.data_frame_in(scope)?;
+                    Ok(t.rezoned(&data, scope, rezone)?.map(Box::new))
+                }),
                 None => Ok(None),
             },
             Self::Replace(t) => Ok(Some(t)),

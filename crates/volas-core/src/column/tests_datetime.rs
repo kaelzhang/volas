@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use crate::index::SharedIndex;
 
 use crate::column::{Column, DatetimeField, DatetimeName, DatetimePredicate};
 use crate::datetime::{self, Rounding};
@@ -210,7 +210,7 @@ fn dt_isocalendar_handles_iso_boundaries_nat_empty_and_preserves_index() {
         Some("2024-02-29 23:59:59.123456789"),
     ]);
     let idx = Index::new(None, IndexKind::Int64(vec![10, 20, 30, 40].into())).unwrap();
-    let series = Series::new(Some("t".into()), col, Arc::new(idx)).unwrap();
+    let series = Series::new(Some("t".into()), col, SharedIndex::try_new(idx).unwrap()).unwrap();
     let mut budget = MemoryBudget::host_default();
 
     let df = series.dt_isocalendar(&mut budget).unwrap();

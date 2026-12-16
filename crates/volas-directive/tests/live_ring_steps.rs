@@ -75,7 +75,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
             2 * row + 1
         );
         frame.advance_computed_in(&key, &mut volas_core::MemoryBudget::host_default(), |data, session| {
-            session.step_ring_words(
+            session.step_ring_words_in(
                 data,
                 &[LAYOUT],
                 2 * (row + 1) + 1,
@@ -87,7 +87,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
                     Some(())
                 },
                 encode,
-                |_, ring| {
+                |_, ring, _, _| {
                     let mut values = [None; 8];
                     values[0] = Some(value);
                     ring.push_row(0, row, values)?;
@@ -226,7 +226,7 @@ fn borrowed_ring_snapshot_can_be_encoded_twice() {
     let published = frame
         .advance_computed_in("y", &mut volas_core::MemoryBudget::host_default(), |data, session| {
             session
-                .step_ring_words(
+                .step_ring_words_in(
                     data,
                     &[LAYOUT],
                     WIDTH,
@@ -238,7 +238,7 @@ fn borrowed_ring_snapshot_can_be_encoded_twice() {
                         Some(())
                     },
                     encode,
-                    |_, ring| {
+                    |_, ring, _, _| {
                         ring.push_row(0, 1, [None; 8])?;
                         ring.operands(0).unwrap().next_kernel[0] = -0.0;
                         Ok(Some(Scalar::F64(2.0)))
@@ -276,7 +276,7 @@ fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
         reject: bool,
     ) -> volas_core::Result<Option<Scalar>> {
         frame.advance_computed_in("queue", &mut volas_core::MemoryBudget::host_default(), |data, session| {
-            session.step_ring_words(
+            session.step_ring_words_in(
                 data,
                 &[LAYOUT],
                 WIDTH,
@@ -285,7 +285,7 @@ fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
                     Some(())
                 },
                 encode,
-                |_, ring| {
+                |_, ring, _, _| {
                     ring.hold_row(0)?;
                     update(ring)
                 },

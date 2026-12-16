@@ -39,6 +39,25 @@ pub enum Tz {
     Named(Arc<ZoneRules>),
 }
 
+pub(crate) enum LocalWallFailure {
+    Ambiguous(i128),
+    Missing(i128),
+}
+
+impl LocalWallFailure {
+    pub(crate) fn diagnostic(self, tz: &Tz) -> VolasError {
+        let (wall_ns, reason, anomaly) = match self {
+            Self::Ambiguous(wall_ns) => (wall_ns, "is ambiguous", "fold"),
+            Self::Missing(wall_ns) => (wall_ns, "does not exist", "gap"),
+        };
+        let wall = Civil::from_epoch_seconds(
+            wall_ns.div_euclid(1_000_000_000) as i64,
+            wall_ns.rem_euclid(1_000_000_000) as u32,
+        );
+        VolasError::Value(format!("wall clock {wall} {reason} in {} (a DST {anomaly})", tz.name()))
+    }
+}
+
 impl Tz {
     /// Datetime columns carry UTC instants; only an index owns a named zone.
     pub const DATETIME_COLUMN: Tz = Tz::Utc;
@@ -142,31 +161,34 @@ impl Tz {
     /// Text ingress may normalize a parsed leap second after resolving the
     /// preceding civil second. Return the wide floor for text positioning.
     pub(crate) fn localize_text_floor(&self, wall: Civil, carry_ns: i64) -> Result<i128> {
+        self.classify_text_floor(wall, carry_ns).map_err(|failure| failure.diagnostic(self))
+    }
+
+    pub(crate) fn classify_text_floor(
+        &self, wall: Civil, carry_ns: i64,
+    ) -> std::result::Result<i128, LocalWallFailure> {
         let wide = wall.epoch_nanoseconds() + carry_ns as i128;
         match self {
-            Tz::Named(rules) => self.resolve_local_wide(wide, rules.local(wall.epoch_seconds()), false),
+            Tz::Named(rules) => Self::resolve_local_wide(wide, rules.local(wall.epoch_seconds()), false),
             _ => Ok(wide - self.fixed_offset_secs().unwrap() as i128 * 1_000_000_000),
         }
     }
 
     fn resolve_local(&self, wall_ns: i128, local: rules::Local, earliest: bool) -> Result<i64> {
-        self.resolve_local_wide(wall_ns, local, earliest).and_then(datetime::instant_wide)
+        Self::resolve_local_wide(wall_ns, local, earliest)
+            .map_err(|failure| failure.diagnostic(self))
+            .and_then(datetime::instant_wide)
     }
 
-    fn resolve_local_wide(&self, wall_ns: i128, local: rules::Local, earliest: bool) -> Result<i128> {
+    fn resolve_local_wide(
+        wall_ns: i128, local: rules::Local, earliest: bool,
+    ) -> std::result::Result<i128, LocalWallFailure> {
         let off = match local {
             rules::Local::Unique(off) => off,
             rules::Local::Fold { first, .. } if earliest => first,
             rules::Local::Gap(at) if earliest => return Ok(at as i128 * 1_000_000_000),
-            kind => {
-                let wall = Civil::from_epoch_seconds((wall_ns.div_euclid(1_000_000_000)) as i64, wall_ns.rem_euclid(1_000_000_000) as u32);
-                let reason = match kind {
-                    rules::Local::Fold { .. } => "is ambiguous",
-                    _ => "does not exist",
-                };
-                let anomaly = if matches!(kind, rules::Local::Fold { .. }) { "fold" } else { "gap" };
-                return Err(VolasError::Value(format!("wall clock {wall} {reason} in {} (a DST {anomaly})", self.name())));
-            }
+            rules::Local::Fold { .. } => return Err(LocalWallFailure::Ambiguous(wall_ns)),
+            rules::Local::Gap(_) => return Err(LocalWallFailure::Missing(wall_ns)),
         };
         Ok(wall_ns - off as i128 * 1_000_000_000)
     }

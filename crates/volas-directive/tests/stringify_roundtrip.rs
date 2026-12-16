@@ -271,3 +271,41 @@ fn bound_data_syntax_roundtrips_every_operator_unary_and_series_nesting() {
     .unwrap();
     assert_eq!(stringify(&opaque_operand), "-odd label");
 }
+
+#[test]
+fn a_bare_default_resolves_through_the_same_column_precedence_as_checkpoint_binding() {
+    use volas_core::DType;
+    use volas_directive::exec::checkpoint_key;
+
+    let bare = parse("MACD").unwrap();
+    let explicit_default = parse("macd:12,26").unwrap();
+    assert_eq!(stringify(bare.as_ref()), "macd");
+    assert_eq!(stringify(explicit_default.as_ref()), "macd");
+    assert_eq!(volas_directive::lookback::lookback(&bare), 25);
+
+    let shadowed = DataFrame::new(
+        vec!["macd".into()], vec![Column::i64(vec![13, 21])], None,
+    ).unwrap();
+    let bound = volas_directive::bind_dataframe(&shadowed, &bare).unwrap();
+    let source = |name: &str| shadowed.column(name).ok().map(Column::dtype);
+    assert_eq!(checkpoint_key(&bare, source).unwrap(), checkpoint_key(&bound, source).unwrap());
+    assert_eq!(volas_directive::lookback::lookback(&bound), 0);
+    let result = execute(&shadowed, &bare, Default::default()).unwrap();
+    assert_eq!(result.dtype(), DType::I64);
+    assert_eq!(result.as_i64().unwrap(), &[13, 21]);
+    assert!((0..2).all(|row| result.is_valid(row)));
+
+    let plain = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 30])], None).unwrap();
+    let source = |name: &str| plain.column(name).ok().map(Column::dtype);
+    assert_eq!(checkpoint_key(&bare, source).unwrap(), checkpoint_key(&explicit_default, source).unwrap());
+    assert!(parse("not_a_column").is_ok());
+    assert!(matches!(execute(&plain, &parse("not_a_column").unwrap(), Default::default()),
+        Err(volas_core::VolasError::Directive(_))));
+}
+
+#[test]
+fn timeframe_defaults_are_elided_and_nondefault_units_are_normalized() {
+    for (input, canonical) in [("hv:10,1D", "hv:10"), ("hv:10,1W", "hv:10,1w")] {
+        assert_eq!(stringify(parse(input).unwrap().as_ref()), canonical);
+    }
+}

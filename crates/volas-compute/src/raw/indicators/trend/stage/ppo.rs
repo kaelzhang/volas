@@ -25,7 +25,9 @@ pub struct RecursivePpo {
 impl RecursivePpo {
     /// Finite MA types keep the ordinary oscillator composition.
     pub fn new(fast: usize, slow: usize, matype: usize) -> Option<Self> {
-        if fast.min(slow) == 0 || fast.max(slow) == 1 {
+        crate::admission::validate_period(fast).ok()?;
+        crate::admission::validate_period(slow).ok()?;
+        if fast.max(slow) == 1 {
             return None;
         }
         let ((fp, _), (sp, sm)) = oscillator_order((fast, matype), (slow, matype));

@@ -24,10 +24,10 @@ pub enum Agg {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AggSpecSnapshot {
+pub struct AggSpecSnapshot<Name = String> {
     pub default: Agg,
     pub ohlcv_defaults: bool,
-    pub by_name: Vec<(String, Agg)>,
+    pub by_name: Vec<(Name, Agg)>,
     pub options: ReductionOptions,
 }
 
@@ -128,6 +128,9 @@ impl AggSpec {
     pub fn from_assignments(snapshot: AggSpecSnapshot) -> Result<Self> {
         let AggSpecSnapshot { default, ohlcv_defaults, by_name, options } = snapshot;
         let mut overrides = HashMap::new();
+        volas_core::reserve_row_storage(by_name.len(), "aggregation override directory", |count| {
+            overrides.try_reserve(count)
+        })?;
         for (name, op) in by_name {
             if overrides.insert(name, op).is_some() {
                 return Err(VolasError::Value("aggregation spec: duplicate override".into()));
@@ -148,6 +151,31 @@ impl AggSpec {
             by_name,
             options: self.options,
         }
+    }
+
+    /// Borrow sorted explicit override names for serialization.
+    #[doc(hidden)]
+    pub fn assignments_ref_in_budget<'a>(
+        &'a self,
+        budget: &mut volas_core::MemoryBudget,
+    ) -> Result<AggSpecSnapshot<&'a str>> {
+        let count = self.by_name.len();
+        let mut scope = budget.scope();
+        scope.charge_persistent(
+            count,
+            count as u128 * std::mem::size_of::<(&str, Agg)>() as u128,
+            "aggregation override references",
+        )?;
+        let mut by_name = volas_core::reserve_rows(count, "aggregation override references")?;
+        by_name.extend(self.by_name.iter().map(|(name, &op)| (name.as_str(), op)));
+        by_name.sort_unstable_by_key(|entry| entry.0);
+        scope.commit();
+        Ok(AggSpecSnapshot {
+            default: self.default,
+            ohlcv_defaults: self.ohlcv_defaults,
+            by_name,
+            options: self.options,
+        })
     }
 
     /// Override (or add) a column's aggregator.
@@ -281,6 +309,11 @@ impl Default for AggSpec {
         AggSpec::ohlcv()
     }
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../volas-core/tests/support/allocation.rs"]
+pub(crate) mod allocation;
 
 #[cfg(test)]
 mod tests {
@@ -499,8 +532,16 @@ mod tests {
             )
             .unwrap()
         };
-        for (col, count) in cols.iter().zip([4, 4, 4, 3, 4, 3]) {
-            for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum, Agg::Count] {
+        let expected = [
+            [f64::NAN; 5],
+            [2., 1., 9., 1., 19.],
+            [2., 1., 9., 1., 19.],
+            [2., 1., 7., 1., 10.],
+            [2., 1., 9., 1., 19.],
+            [2., 1., 9., 1., 0.],
+        ];
+        for (source, (col, count)) in cols.iter().zip([4, 4, 4, 3, 4, 3]).enumerate() {
+            for (operation, agg) in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum, Agg::Count].into_iter().enumerate() {
                 let batch = agg.reduce(col, &[0, 1, 2, 3], ReductionOptions::default());
                 let mut budget = volas_core::MemoryBudget::host_default();
                 let folded = (0..4).try_fold(
@@ -523,9 +564,31 @@ mod tests {
                         if agg == Agg::Count {
                             assert_eq!(b.as_i64().unwrap(), [count]);
                             assert_eq!(fold.as_i64().unwrap(), [count]);
+                            for output in [&b, &fold] {
+                                assert_eq!(output.dtype(), DType::I64);
+                                assert!(output.is_valid(0));
+                            }
+                        } else {
+                            assert_ne!((col.dtype(), agg), (DType::Datetime, Agg::Sum));
+                            let value = expected[source][operation];
+                            for output in [&b, &fold] {
+                                assert_eq!(output.dtype(), col.dtype());
+                                assert!(output.is_valid(0));
+                                if col.dtype() == DType::Datetime {
+                                    assert_eq!(output.as_datetime().unwrap(), [value as i64]);
+                                } else if value.is_nan() {
+                                    assert!(output.get_f64(0).is_nan());
+                                } else {
+                                    assert_eq!(output.get_f64(0), value);
+                                }
+                            }
                         }
                     }
-                    Err(_) => assert!(folded.is_err(), "{agg:?} {}", col.dtype()),
+                    Err(error) => {
+                        assert_eq!((col.dtype(), agg), (DType::Datetime, Agg::Sum));
+                        assert!(matches!(error, VolasError::DType(_)));
+                        assert!(matches!(folded, Err(VolasError::DType(_))), "{agg:?} {}", col.dtype());
+                    }
                 }
             }
         }
@@ -539,4 +602,58 @@ mod tests {
         assert!(Agg::Max.reduce(&flags, &[0, 1], ReductionOptions::default()).is_err());
         assert!(Agg::Min.reduce(&flags, &[0, 1], ReductionOptions::default()).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn borrowed_aggregation_snapshot_is_sorted_without_copying_names() {
+    use volas_core::{MemoryBudget, NanPolicy};
+
+    let options = ReductionOptions { skipna: false, min_count: 4, nan_policy: NanPolicy::Raise };
+    let names = ["open", "volume", "x"];
+    let values = [Agg::First, Agg::Count, Agg::Max];
+    let mut forward = AggSpec::ohlcv().with_reduction_options(options);
+    let mut reverse = forward.clone();
+    for (name, op) in names.into_iter().zip(values) {
+        forward.set(name, op);
+    }
+    for (name, op) in names.into_iter().zip(values).rev() {
+        reverse.set(name, op);
+    }
+    let bytes = names.len() * std::mem::size_of::<(&str, Agg)>();
+    let alignment = std::mem::align_of::<(&str, Agg)>();
+    let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
+    let (failed, fired) = allocation::refuse_next_layout(bytes, alignment, || {
+        forward.assignments_ref_in_budget(&mut budget)
+    });
+    assert!(fired);
+    assert!(matches!(failed, Err(VolasError::Memory(message)) if message.contains("aggregation override references")));
+    assert_eq!(budget.committed(), 0);
+
+    for spec in [&forward, &reverse] {
+        let owned = spec.assignments();
+        let ((), calls, requested) = allocation::measure(|| {
+            budget.transient(|scope| {
+                let snapshot = spec.assignments_ref_in_budget(scope).unwrap();
+                assert_eq!(scope.committed(), bytes as u128);
+                assert_eq!(snapshot.default, Agg::Last);
+                assert_eq!(snapshot.default, owned.default);
+                assert!(snapshot.ohlcv_defaults);
+                assert_eq!(snapshot.ohlcv_defaults, owned.ohlcv_defaults);
+                assert_eq!(snapshot.options, options);
+                assert_eq!(snapshot.options, owned.options);
+                assert_eq!(snapshot.by_name, [("open", Agg::First), ("volume", Agg::Count), ("x", Agg::Max)]);
+                for ((name, op), (owned_name, owned_op)) in snapshot.by_name.iter().zip(&owned.by_name) {
+                    assert_eq!((*name, *op), (owned_name.as_str(), *owned_op));
+                    let key = spec.by_name.get_key_value(*name).unwrap().0;
+                    assert_eq!(name.as_ptr(), key.as_ptr());
+                }
+            })
+        });
+        assert_eq!((calls, requested), (1, bytes));
+        assert_eq!(budget.committed(), 0);
+    }
+    let mut short = MemoryBudget::with_cap(Some(bytes as u64 - 1));
+    assert!(matches!(forward.assignments_ref_in_budget(&mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
 }

@@ -762,3 +762,44 @@ fn repeat_install_fits_its_source_and_boolean_output_in_forty_thousand_bytes() {
     drop(live);
     assert_eq!(budget.committed(), 0);
 }
+
+#[test]
+fn a_staged_forming_write_keeps_both_holders_atomic_on_either_ledger() {
+    for same_ledger in [true, false] {
+        let source = DataFrame::new(
+            vec!["close".into()],
+            vec![Column::f64(vec![2.0, 4.0, 8.0])],
+            Some(Index::new(None, IndexKind::Datetime(
+                vec![0, 60_000_000_000, 120_000_000_000].into(), Tz::Utc,
+            )).unwrap()),
+        ).unwrap();
+        let mut home = MemoryBudget::with_cap(Some(1 << 20));
+        let mut other = MemoryBudget::with_cap(Some(1 << 20));
+        let mut live = LiveFrame::from_projected_in(source.clone(), None, &mut home).unwrap();
+        let mut forming = Box::new(FormingBar::seeded(TimeFrame::Min1, AggSpec::ohlcv(), &source, &mut home).unwrap());
+        let (before_home, before_other) = (home.committed(), other.committed());
+        let budget = if same_ledger { &mut home } else { &mut other };
+        let original = budget.transient(|scope| live.continuation(scope)).unwrap();
+        let old_state = forming.raw_bars_or_seed().cloned();
+        let mut tight = MemoryBudget::with_cap(Some(0));
+        let invalid = vec![(0, vec![2], Column::i64(vec![13]))];
+        assert!(matches!(live.write_cells_with_tf(invalid, Some(&mut forming), &mut tight),
+            Err(VolasError::Memory(_))));
+        assert_eq!(tight.committed(), 0);
+        assert!(live.frame().equals(&source));
+        assert_eq!(budget.transient(|scope| live.continuation(scope)).unwrap(), original);
+        assert_eq!(forming.raw_bars_or_seed().map(|bars| bars.height()), old_state.as_ref().map(|bars| bars.height()));
+        if let Some(old) = old_state.as_ref() {
+            assert!(forming.raw_bars_or_seed().unwrap().equals(old));
+        }
+        assert_eq!(budget.committed(), if same_ledger { before_home } else { before_other });
+
+        assert!(live.write_cells_with_tf(vec![(0, vec![2], Column::i64(vec![13]))], Some(&mut forming), budget).unwrap());
+        let close = live.frame().column("close").unwrap();
+        assert_eq!(close.as_f64().unwrap(), &[2.0, 4.0, 13.0]);
+        assert_eq!(close.null_count(), 0);
+        drop(forming);
+        drop(live);
+        assert_eq!((home.committed(), other.committed()), (0, 0));
+    }
+}

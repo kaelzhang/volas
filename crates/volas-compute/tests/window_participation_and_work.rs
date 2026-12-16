@@ -4,7 +4,7 @@ use volas_compute::indicators;
 use volas_compute::metadata::{KdjLine, Momentum, VolatilityCodec};
 use volas_compute::window::{self, WindowMetric, WindowRequest};
 use volas_compute::{Clock, IndicatorCodec, IndicatorKernel, IndicatorOptions};
-use volas_core::{Column, MemoryBudget, NanPolicy, Reduction, ReductionOptions, Validity, VolasError};
+use volas_core::{Column, DType, MemoryBudget, NanPolicy, Reduction, ReductionOptions, Validity, VolasError};
 
 fn assert_precision(error: VolasError, row: usize) {
     assert!(matches!(&error, VolasError::PrecisionLoss(_)), "{error:?}");
@@ -247,5 +247,41 @@ fn high_and_close_gaps_keep_the_squeeze_support_and_atr_observation_clock() {
             // a fixed point of the observed and position-clock Wilder steps.
             assert_eq!(atr.get_f64(row).to_bits(), 4.0_f64.to_bits());
         }
+    }
+}
+
+#[test]
+fn first_and_last_propagate_valid_nans_without_widening_float32() {
+    let source = Column::f32_with(vec![1.0, f32::NAN, 3.0], Validity::dense()).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    for metric in [WindowMetric::First, WindowMetric::Last] {
+        let run = |window, min_periods, options, budget: &mut MemoryBudget| {
+            WindowRequest::Trailing { window, min_periods, center: false, metric, options }
+                .run(&source, None, budget)
+        };
+        let check = |result: Column, expected: [Option<f32>; 3]| {
+            assert_eq!(result.dtype(), DType::F32);
+            for (row, want) in expected.into_iter().enumerate() {
+                assert_eq!(result.is_valid(row), want.is_some());
+                if let Some(want) = want {
+                    let volas_core::Scalar::F32(value) = result.numeric_scalar_at(row).unwrap() else {
+                        panic!("expected a Float32 value");
+                    };
+                    assert_eq!(value.to_bits(), want.to_bits());
+                }
+            }
+        };
+        let propagate = ReductionOptions::default();
+        check(run(2, 2, propagate, &mut budget).unwrap(), [None, Some(f32::NAN), Some(f32::NAN)]);
+        check(run(3, 1, propagate, &mut budget).unwrap(), [Some(1.0), Some(f32::NAN), Some(f32::NAN)]);
+        let omit = ReductionOptions { nan_policy: NanPolicy::Omit, ..propagate };
+        check(run(2, 2, omit, &mut budget).unwrap(), [None, None, None]);
+        let last = if matches!(metric, WindowMetric::First) { 1.0 } else { 3.0 };
+        check(run(3, 1, omit, &mut budget).unwrap(), [Some(1.0), Some(1.0), Some(last)]);
+        let before = budget.committed();
+        let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..propagate };
+        assert!(matches!(run(3, 3, raise, &mut budget),
+            Err(VolasError::Value(message)) if message == "NaN in an indicator input at row 1"));
+        assert_eq!(budget.committed(), before);
     }
 }

@@ -9,13 +9,19 @@ use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::new_empty_array;
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
-use volas_core::{Column, MemoryBudget, Result, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
 
 use crate::arrow_error;
 use crate::{BudgetImportOptions, ImportOptions};
 use crate::export::export_stream;
-use crate::import::{check_import_peak, materialize_batches, reserve_entries, ImportBudget, Imported};
-use crate::ffi::{aligned_struct, check_array, check_schema, stream_fields, SchemaKind};
+use crate::import::{
+    check_import_peak, grow_import_directory, materialize_batches, reserve_entries,
+    stream_materialization_directory, ImportBudget, Imported,
+};
+use crate::ffi::{
+    aligned_struct, check_array, check_schema, copy_stream_name, stream_fields, stream_schema_storage,
+    SchemaKind,
+};
 
 /// Export a frame on the caller's budget.
 pub fn frame_to_c_stream_in_budget(
@@ -87,7 +93,29 @@ pub unsafe fn frame_from_c_stream(
         options.data_options(),
         ImportBudget::Standalone(options.max_bytes),
         false,
+        false,
     )
+}
+
+/// Consume a stream and assemble the Core frame on the same standalone ledger.
+///
+/// # Safety
+/// The stream must satisfy [`frame_from_c_stream`]'s safety conditions.
+#[doc(hidden)]
+pub unsafe fn dataframe_from_c_stream(stream: FFI_ArrowArrayStream, options: ImportOptions) -> Result<DataFrame> {
+    ImportBudget::Standalone(options.max_bytes).run(|budget, standalone| {
+        let mut scope = budget.scope();
+        let (names, columns, height) = unsafe {
+            consume_batches(stream, options.data_options(), &mut scope, standalone, false, true)?
+        };
+        let input = names.capacity() as u128 * size_of::<String>() as u128
+            + names.iter().map(|name| name.capacity() as u128).sum::<u128>()
+            + columns.capacity() as u128 * size_of::<Column>() as u128;
+        let schema = DataFrame::quote_schema_storage(&names)?;
+        check_import_peak(&scope, standalone, height, input + schema, "Arrow frame schema")?;
+        scope.charge_persistent(height, input, "Arrow frame input directories")?;
+        DataFrame::from_columns_in_budget(names, columns, height, &mut scope)
+    })
 }
 
 /// Import one Arrow stream column under the standalone `max_bytes` policy.
@@ -124,7 +152,7 @@ unsafe fn materialize_single_column_stream(
     options: BudgetImportOptions,
     budget: ImportBudget<'_>,
 ) -> Result<Column> {
-    let (_, mut cols, _) = unsafe { materialize_stream(stream, options, budget, true) }?;
+    let (_, mut cols, _) = unsafe { materialize_stream(stream, options, budget, true, false) }?;
     Ok(cols.swap_remove(0))
 }
 
@@ -137,9 +165,10 @@ unsafe fn materialize_stream(
     options: BudgetImportOptions,
     admission: ImportBudget<'_>,
     single_column: bool,
+    build_frame: bool,
 ) -> Result<(Vec<String>, Vec<Column>, usize)> {
     admission.run(|budget, standalone| {
-        unsafe { consume_batches(stream, options, budget, standalone, single_column) }
+        unsafe { consume_batches(stream, options, budget, standalone, single_column, build_frame) }
     })
 }
 
@@ -149,6 +178,7 @@ unsafe fn consume_batches(
     budget: &mut MemoryBudget,
     standalone: bool,
     single_column: bool,
+    build_frame: bool,
 ) -> Result<(Vec<String>, Vec<Column>, usize)> {
     // Drive the stream by hand rather than through arrow-rs's reader, which builds each
     // batch from the producer's buffers unchecked: every batch is admitted against the
@@ -166,16 +196,37 @@ unsafe fn consume_batches(
         return Err(stream_error(&mut stream, rc));
     }
     check_schema(&ffi_schema, SchemaKind::Stream)?;
-    let fields = stream_fields(&ffi_schema)?;
-    if single_column && fields.len() != 1 {
+    let width = ffi_schema.children().count();
+    if single_column && width != 1 {
         return Err(VolasError::Value(format!(
-            "expected a single-column Arrow stream, got {} columns",
-            fields.len()
+            "expected a single-column Arrow stream, got {width} columns"
         )));
+    }
+    let (schema_bytes, name_bytes) = stream_schema_storage(&ffi_schema);
+    let name_bytes = if single_column { 0 } else { name_bytes };
+    let field_scratch = width as u128 * size_of::<arrow_schema::FieldRef>() as u128;
+    let materialization = stream_materialization_directory(width);
+    let empty_directory = width as u128 * size_of::<Imported>() as u128;
+    let frame_inputs = name_bytes + width as u128 * size_of::<Column>() as u128;
+    check_import_peak(
+        budget, standalone, 0, schema_bytes + field_scratch.max(name_bytes + empty_directory + materialization),
+        "Arrow stream schema",
+    )?;
+    let mut directory = budget.scope();
+    directory.charge_persistent(width, schema_bytes + name_bytes, "Arrow stream schema")?;
+    let fields = stream_fields(&ffi_schema)?;
+    let mut names = reserve_entries(if single_column { 0 } else { width }, "Arrow stream names")?;
+    if !single_column {
+        for field in &fields {
+            names.push(copy_stream_name(field.name())?);
+        }
+    }
+    if build_frame {
+        let bytes = frame_inputs + DataFrame::quote_schema_storage(&names)?;
+        check_import_peak(&directory, standalone, 0, bytes.saturating_sub(directory.added_bytes()), "Arrow frame schema")?;
     }
     let row_type = DataType::Struct(fields.clone());
     let mut batches = Vec::new();
-    let mut directory = budget.scope();
     let mut height = 0usize;
     loop {
         let mut array = FFI_ArrowArray::empty();
@@ -215,7 +266,10 @@ unsafe fn consume_batches(
                     Ok(bytes)
                 }
             })?;
-            reserve_batch_directory(&mut batches, fields.len(), height, lower, standalone, &mut directory)?;
+            grow_import_directory(
+                &mut batches, usize::MAX, height, (empty_directory, lower + materialization),
+                standalone, &mut directory, "Arrow stream batches",
+            )?;
             let columns = batch_columns(&data)?;
             batches.push(columns);
         }
@@ -223,7 +277,6 @@ unsafe fn consume_batches(
     if fields.is_empty() {
         return Ok((Vec::new(), Vec::new(), height));
     }
-    let names: Vec<String> = fields.iter().map(|f| f.name().clone()).collect();
     let cols = if batches.is_empty() {
         let bytes = fields.len() as u128 * size_of::<Imported>() as u128;
         check_import_peak(&directory, standalone, height, bytes, "Arrow stream columns")?;
@@ -231,46 +284,13 @@ unsafe fn consume_batches(
         let mut columns = reserve_entries(fields.len(), "Arrow stream columns")?;
         columns.extend(fields.iter().map(|f| Imported::Readable(new_empty_array(f.data_type()))));
         directory.mark_transient();
-        materialize_batches([columns], height, options, &mut directory, standalone, "Arrow import")?
+        materialize_batches([columns], height, options, &mut directory, standalone, "Arrow import", materialization)?
     } else {
         directory.mark_transient();
-        materialize_batches(batches, height, options, &mut directory, standalone, "Arrow import")?
+        materialize_batches(batches, height, options, &mut directory, standalone, "Arrow import", materialization)?
     };
     directory.commit();
     Ok((names, cols, height))
-}
-
-/// Price the next directory growth before allocating any entries for this batch.
-/// A growing outer vector may need its old allocation while acquiring the new one.
-fn reserve_batch_directory(
-    batches: &mut Vec<Vec<Imported>>,
-    width: usize,
-    rows: usize,
-    lower: u128,
-    standalone: bool,
-    budget: &mut MemoryBudget,
-) -> Result<()> {
-    const ROLE: &str = "Arrow stream batches";
-    let count = batches.len().checked_add(1)
-        .ok_or_else(|| volas_core::materialization::capacity_overflow(ROLE))?;
-    let old = batches.capacity();
-    let new = old.max(volas_core::materialization::growth_capacity(old, count));
-    let step = size_of::<Vec<Imported>>() as u128;
-    let inner = width as u128 * size_of::<Imported>() as u128;
-    let resize = if new > old { new as u128 * step } else { 0 };
-    let extra = (new - old) as u128 * step + inner;
-    std::alloc::Layout::array::<Vec<Imported>>(new)
-        .map_err(|_| volas_core::materialization::capacity_overflow(ROLE))?;
-    check_import_peak(budget, standalone, rows, resize.max(extra + lower), ROLE)?;
-    if new > old {
-        let extra = new - batches.len();
-        volas_core::reserve_row_storage(count, ROLE, |_| batches.try_reserve_exact(extra))?;
-    }
-    let actual = (batches.capacity() - old) as u128 * step + inner;
-    let mut charge = budget.scope();
-    charge.charge_persistent(rows, actual, ROLE)?;
-    charge.commit();
-    Ok(())
 }
 
 /// Take ownership of a live stream capsule payload and consume it with explicit options.

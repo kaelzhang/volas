@@ -3,6 +3,16 @@
 use super::*;
 
 impl Checkpoint {
+    /// Raw prefix start needed by a checkpoint's carried state, if any.
+    pub(crate) fn raw_start_required(&self, node: &crate::Ast) -> volas_core::Result<Option<usize>> {
+        let Some(words) = self.state.as_deref() else {
+            return Ok(None);
+        };
+        let binding = self.binding();
+        let start = crate::exec_resume::required_raw_from(node, binding.options, words)?;
+        Ok(start.filter(|&start| start != binding.covered.end))
+    }
+
     /// Coordinate order shared by sealing, serialization and proof validation.
     #[doc(hidden)]
     pub fn observation_coordinates<'a>(
@@ -71,7 +81,7 @@ impl Checkpoint {
         if self.state.is_none() {
             return Ok(0);
         }
-        Ok(crate::replay::checkpoint_raw_start(node, self)?
+        Ok(self.raw_start_required(node)?
             .map_or(0, |s| (self.at + 1).saturating_sub(s)))
     }
 
@@ -373,9 +383,9 @@ impl LiveFrame {
         Some(AnchorView(&self.computed.get(name)?.anchors))
     }
 
-    /// Publish anchors on the holder whose reservation covers their buffers.
-    #[doc(hidden)]
-    pub fn keep_computed_anchors_in(
+    /// Publish a manually assembled bank for holder and allocation fixtures.
+    #[cfg(test)]
+    pub(crate) fn publish_anchor_batch_for_fixture(
         &mut self, name: &str, anchors: Vec<Checkpoint>, budget: &mut MemoryBudget,
     ) -> Result<()> {
         let Some(meta) = self.computed.get(name).filter(|_| !anchors.is_empty()) else {
@@ -390,9 +400,9 @@ impl LiveFrame {
         })
     }
 
-    /// Publish an admitted checkpoint bank without copying its checkpoint.
-    #[doc(hidden)]
-    pub fn keep_computed_anchor_ref_in(
+    /// Exercise publication of an admitted bank without copying its checkpoint.
+    #[cfg(test)]
+    pub(crate) fn publish_anchor_ref_for_fixture(
         &mut self, name: &str, point: CheckpointRef, budget: &mut MemoryBudget,
     ) -> Result<()> {
         let meta = self.require_computed(name)?;
@@ -404,33 +414,34 @@ impl LiveFrame {
         })
     }
 
+    #[cfg(test)]
     fn publish_anchor_directory(
         &mut self, name: &str, count: usize, incoming_points: usize, budget: &mut MemoryBudget,
         publish: impl FnOnce(&Anchors, &mut MemoryBudget, &mut dyn FnMut(u128) -> Result<()>) -> Result<()>,
     ) -> Result<()> {
         let role = "live anchor publication";
         let storage = self.storage_bytes_in(budget)?;
-        let resident = Self::retained_from_storage(storage, self.lead.as_ref(), &self.source, &self.computed)
-            .saturating_sub(self.budget_owned_state_bytes(budget));
+        let resident = Self::retained_from_storage(storage, self.lead.as_ref(), &self.source, &self.computed, budget)?
+            .saturating_sub(self.budget_owned_state_bytes(budget)?);
         let meta = self.computed.get(name).expect("validated anchor column");
         let owner = &meta.anchors;
         let uncovered = if self.reservation.is_tracked_by(budget) {
             0
         } else {
-            resident.saturating_sub(owner.resident_bytes()?)
+            resident.saturating_sub(owner.resident_bytes(budget)?)
         };
-        let mut census = CheckpointMemory::new(None);
+        let before_credited = meta.checkpoint_bytes(budget, true)?;
+        let census_budget = budget.workspace(role).sub_budget(count, uncovered)?;
+        let mut census = CheckpointMemory::new(&census_budget, None);
         meta.visit_checkpoints(&mut census, |_| true);
         let before = census.total()?;
-        let before_credited = meta.checkpoint_bytes(Some(budget));
         // Each incoming record can introduce a bank, proof, and word owner.
         // The active directory can add its memo and one shared store.
         let additional = incoming_points.checked_add(2)
             .ok_or_else(|| volas_core::materialization::capacity_overflow(role))?;
-        let mut workspace = budget.workspace(role).sub_budget(count, uncovered)?;
-        census.prepare_growth(additional, &workspace)?;
+        census.prepare_growth(additional)?;
         let scratch = census.allocation_bytes();
-        workspace = workspace.workspace(role).sub_budget(count, scratch)?;
+        let mut workspace = census_budget.workspace(role).sub_budget(count, scratch)?;
         let mut published = false;
         publish(owner, &mut workspace, &mut |growth| {
             let peak = resident.checked_add(growth)
@@ -444,7 +455,7 @@ impl LiveFrame {
         if published {
             meta.visit_checkpoints(&mut census, |_| true);
             let after = census.total().expect("preallocated anchor census");
-            let mut credited = census.reuse(Some(budget));
+            let mut credited = census.reuse(budget, Some(budget));
             meta.visit_checkpoints(&mut credited, |_| true);
             let after_credited = credited.total().expect("preallocated anchor credit census");
             drop(credited);

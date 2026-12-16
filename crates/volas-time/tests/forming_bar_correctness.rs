@@ -57,8 +57,8 @@ fn unseeded_forming_bar_does_not_panic_on_empty_seed_paths() {
 #[test]
 fn follow_rejects_non_i64_count_display_dtype() {
     let spec = AggSpec::new(Agg::Count, []);
-    let bar1 = utc_bar(0, vec!["c"], vec![Column::f64(vec![10.0])]);
-    let bar2 = utc_bar(60, vec!["c"], vec![Column::f64(vec![20.0])]);
+    let bar1 = utc_bar(0, vec!["c"], vec![Column::i64(vec![1])]);
+    let bar2 = utc_bar(60, vec!["c"], vec![Column::i64(vec![20])]);
     let mut budget = MemoryBudget::host_default();
 
     // 2-bar open period: changing count display column to F64 must fail with DType.
@@ -89,12 +89,13 @@ fn follow_rejects_non_i64_count_display_dtype() {
 #[test]
 fn empty_fold_keeps_the_target_and_empty_resampling_uses_display_dtype() {
     let spec = AggSpec::new(Agg::Count, []);
-    let seed = utc_bar(0, vec!["c"], vec![Column::f32(vec![1.0])]);
+    let seed = utc_bar(0, vec!["c"], vec![Column::i64(vec![1])]);
     let empty = empty_utc_frame(vec!["c"], vec![Column::f32(vec![])]);
     let mut budget = MemoryBudget::host_default();
     let mut fb = FormingBar::seeded(TimeFrame::Min5, spec, &seed, &mut budget).unwrap();
     fb.fold_batch_into(
-        &mut (), &empty, &Tz::Utc, Some("grid"), &mut budget,
+        &mut (), &empty_utc_frame(vec!["c"], vec![Column::i64(vec![])]), &Tz::Utc,
+        Some("grid"), &mut budget,
         |_, _, _| Ok(()), |_, _, _, _| panic!("empty input published rows"), |error| error,
     ).unwrap();
     let empty = DataFrame::new(

@@ -85,9 +85,8 @@ pub(super) fn rebuilt(df: &LiveFrame) -> LiveFrame {
 
 pub(super) fn round_trip_role_change(df: &LiveFrame) -> LiveContinuation {
     let carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    let cols = df.computed_columns();
     let bind = |name: &str| {
-        let (_, meta) = cols.iter().find(|(n, _)| n == name).unwrap();
+        let (_, meta) = df.computed_entries().find(|(n, _)| *n == name).unwrap();
         Ok(((*meta.directive).clone(), meta.reach))
     };
     let back = rebuilt(df).with_continuation(carried.clone(), bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();

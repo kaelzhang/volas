@@ -397,3 +397,41 @@ def test_csv_write_positions_and_names_coexist_with_the_visible_view(host_cap_li
         assert path.read_bytes() == expected
     """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
     assert status == 0 and not killed, errors
+
+
+def test_csv_path_requires_writer_workspace_before_touching_destination(host_cap_library, tmp_path):
+    import os
+    from test.host_cap import run_capped
+
+    page = os.sysconf("SC_PAGE_SIZE")
+    # The writer requests 8192 bytes on every platform. A bounded frame keeps
+    # its visible labels live, letting either host page size exercise refusal.
+    path = tmp_path / "existing.csv"
+    path.write_bytes(b"before")
+    missing = tmp_path / "missing.csv"
+    invalid = path / "child.csv"
+    script = f"""
+        import numpy as np
+        import pytest
+        from pathlib import Path
+        labels = np.arange(cap // 8 - 512, dtype=np.int64).view("datetime64[ns]")
+        frame = volas.DataFrame({{}})
+        if cap >= 8192:
+            frame = volas.DataFrame({{}}, index=np.concatenate((labels, labels[-1:] + np.timedelta64(1, "ns"))),
+                                    window=len(labels), max_lookback=1)
+        existing, absent, invalid = map(Path, {[str(path), str(missing), str(invalid)]!r})
+        for target in (existing, absent, invalid):
+            with pytest.raises(MemoryError, match="CSV workspace"):
+                frame.to_csv(target)
+        assert existing.read_bytes() == b"before"
+        assert not absent.exists()
+    """
+    status, _, stderr, _, killed = run_capped(script, host_cap_library, pages=1)
+    assert status == 0 and not killed, stderr
+    assert path.read_bytes() == b"before"
+    status, _, stderr, _, killed = run_capped(f"""
+        import pytest
+        with pytest.raises(OSError):
+            volas.DataFrame({{}}).to_csv({str(invalid)!r})
+    """, host_cap_library, pages=max(1, 16384 // page))
+    assert status == 0 and not killed, stderr

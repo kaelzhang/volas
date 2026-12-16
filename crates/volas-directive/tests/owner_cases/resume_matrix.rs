@@ -85,11 +85,11 @@ fn full(df: &DataFrame, node: &Ast) -> Option<Column> {
 }
 
 /// Check one directive on one data class; returns a description of each failure.
-fn check(df: &DataFrame, node: &Ast, declared: bool) -> (Vec<String>, bool) {
+fn check(df: &DataFrame, node: &Ast, expected_inputs: Option<usize>) -> (Vec<String>, bool) {
     let mut fails = Vec::new();
     let n = df.height();
     let Some(whole) = full(df, node) else {
-        if declared {
+        if expected_inputs.is_some() {
             fails.push("declared continuation failed batch evaluation on the fixture".into());
         }
         return (fails, false);
@@ -104,7 +104,7 @@ fn check(df: &DataFrame, node: &Ast, declared: bool) -> (Vec<String>, bool) {
     }
     let mut completed = false;
     for from in froms {
-        let required = declared && from >= node.resume_inputs();
+        let required = expected_inputs.is_some_and(|inputs| from >= inputs);
         let head = df.slice_data(0, from).unwrap();
         if let Err(error) = execute(&head, node, Default::default()) {
             if required { fails.push(format!("from {from}: prefix failed: {error}")); }
@@ -224,19 +224,27 @@ fn resume_equals_full_recompute_for_every_line_class_and_point() {
     let mut resumable = 0usize;
     let mut required = BTreeSet::new();
     let mut ran = BTreeSet::new();
+    let contracts = matrix::resume_contracts();
+    let mut covered = BTreeSet::new();
     let lines = matrix::lines();
     assert_eq!(lines.len(), 254, "canonical output inventory");
     for line in &lines {
         for text in matrix::variants(line) {
             let Ok(node) = parse(&text) else { panic!("{text} does not parse") };
+            let expected_inputs = contracts.get_key_value(text.as_str()).and_then(|(&name, case)| {
+                covered.insert(name);
+                case.step_inputs
+            });
             for data in &classes {
                 let bound = volas_directive::bind_dataframe(&data.frame, &node).unwrap();
                 let declared = matches!(bound.node(), Node::Command(command)
                     if command.args.spec().resume(&command.args) != Resume::Recompute);
-                if declared && full(&data.frame, &node).is_some() {
+                let declared_inputs = declared.then(|| bound.resume_inputs());
+                assert_eq!(declared_inputs, expected_inputs, "{text} on {}", data.name);
+                if expected_inputs.is_some() {
                     required.insert((text.clone(), data.name));
                 }
-                let (fails, completed) = check(&data.frame, &bound, declared);
+                let (fails, completed) = check(&data.frame, &bound, expected_inputs);
                 if completed { ran.insert((text.clone(), data.name)); }
                 resumable += usize::from(completed);
                 if let Some(first) = fails.first() {
@@ -245,6 +253,7 @@ fn resume_equals_full_recompute_for_every_line_class_and_point() {
             }
         }
     }
+    assert!(contracts.keys().all(|name| covered.contains(name)));
     eprintln!("{} lines, {resumable} resumable (directive, class) pairs", lines.len());
     assert!(resumable > 50, "only {resumable} resumable (line, class) pairs — the matrix lost its reach");
     let declined: Vec<_> = required.difference(&ran).collect();
@@ -529,6 +538,28 @@ fn finite_resume_preserves_hand_calculated_values_at_every_supported_cut() {
                 .unwrap().expect("supported continuation completes");
             assert_eq!(end.binding().covered.end, 6);
             assert_eq!(output_diff(&tail, &batch, cut..6), None, "{text} at {cut}");
+            let mut cursor = point;
+            for (row, expected) in expected.iter().copied().enumerate().skip(cut) {
+                let workspace = budget.workspace("one-row continuation");
+                let input = crate::operands::Frame::new(&frame, &workspace).with_options(options);
+                let (one, next) = crate::exec_resume::resume::execute_resume_in(
+                    input, &node, &cursor, row..row + 1, 0, &mut budget,
+                ).unwrap().unwrap_or_else(|| panic!("{text}: required single row {row} after cut {cut}"));
+                assert_eq!((one.dtype(), one.len()), (DType::F64, 1));
+                assert_eq!(next.binding().covered.end, row + 1);
+                match expected {
+                    Some(want) => {
+                        assert!(one.is_valid(0));
+                        if text == "ema:2" {
+                            assert!((one.get_f64(0) - want).abs() < 1e-13);
+                        } else {
+                            assert_eq!(one.get_f64(0).to_bits(), want.to_bits());
+                        }
+                    }
+                    None => assert!(!one.is_valid(0)),
+                }
+                cursor = next;
+            }
         }
     }
 }
@@ -540,4 +571,49 @@ fn comparison_distinguishes_output_validity_and_signed_zero() {
     assert!(output_diff(&valid_nan, &missing_nan, 0..1).is_some());
     assert!(output_diff(&Column::f64(vec![-0.0]), &Column::f64(vec![0.0]), 0..1).is_some());
     assert!(output_diff(&Column::f32(vec![0.0]), &Column::f64(vec![0.0]), 0..1).is_some());
+}
+
+#[test]
+fn replacing_the_forming_walk_bar_resumes_from_the_same_closed_seed() {
+    use volas_core::{DType, MemoryBudget};
+    let data = matrix::classes(90).into_iter().find(|data| data.name == "walk").unwrap().frame;
+    let node = parse("ema:3").unwrap();
+    let cut = 45;
+    let options = Default::default();
+    let point = capture_prefix(&data, &node, cut, options).unwrap().expect("closed EMA seed");
+    let prices = data.column("close").unwrap().as_f64().unwrap();
+    let seed = prices[..3].iter().sum::<f64>() / 3.0;
+    let closed = prices[3..cut].iter().fold(seed, |previous, &price| {
+        previous + (price - previous) * 0.5
+    });
+    let mut budget = MemoryBudget::host_default();
+    for factor in [1.01, 0.97] {
+        let forming = with_last_row_scaled(&data.slice_data(0, cut + 1).unwrap(), factor);
+        let want = closed + (prices[cut] * factor - closed) * 0.5;
+        let space = budget.workspace("forming EMA");
+        let frame = crate::operands::Frame::new(&forming, &space).with_options(options);
+        // Both calls must reach and publish the forming row.
+        for end in [forming.height(), cut + 1] {
+            let (value, next) = crate::exec_resume::resume::execute_resume_in(
+                frame, &node, &point, cut..end, 0, &mut budget,
+            ).unwrap().expect("supported forming-row continuation");
+            assert_eq!((value.dtype(), value.len()), (DType::F64, 1));
+            assert!(value.is_valid(0));
+            assert_eq!(value.get_f64(0).to_bits(), want.to_bits(), "factor {factor}");
+            assert_eq!(next.at, cut);
+            assert_eq!(next.binding().covered, 0..cut + 1);
+            assert_eq!(next.binding().phase, volas_directive::live::CheckpointPhase::Forming);
+            let state = next.state.as_ref().expect("published continuation words");
+            // Directive tag, smoothing schema, period, ready/options tag,
+            // absolute cursor, unscaled EMA, finite scale tag, reserved words.
+            let wire: [f64; 20] = [
+                -271.0, 764_544.0, 3.0, 206_158_430_209.0, 0.0, 0.0,
+                46.0, 0.0, 1.0, 45.0, 0.0, want, 0.0, 4_294_967_296.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ];
+            assert_eq!(state.len(), wire.len());
+            assert_eq!(state.iter().map(|word| word.to_bits()).collect::<Vec<_>>(),
+                wire.map(f64::to_bits));
+        }
+    }
 }

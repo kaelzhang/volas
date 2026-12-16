@@ -298,8 +298,8 @@ impl AdmittedPlan {
     /// Derive a sub-budget carrying this plan's real limit and cap source with
     /// `remaining` bytes of headroom.
     #[inline]
-    pub(crate) fn derive_budget(&self, remaining: usize) -> super::MemoryBudget {
-        super::MemoryBudget::from_derived(self.parent_limit, remaining as u128, self.cap_source)
+    pub(crate) fn derive_budget(&self, remaining: u128) -> super::MemoryBudget {
+        super::MemoryBudget::from_derived(self.parent_limit, remaining, self.cap_source)
     }
 
     /// Redeem a workspace for staged reuse within the admitted working set.

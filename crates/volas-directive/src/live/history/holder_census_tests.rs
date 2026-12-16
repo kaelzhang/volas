@@ -72,7 +72,7 @@ fn checkpoint_directory_holders_refund_exactly_the_storage_they_reserve() {
     }).collect();
     drop(words);
     assert_eq!(external.committed(), word_bytes);
-    parent.keep_computed_anchors_in(NAME, points, &mut owner).unwrap();
+    parent.publish_anchor_batch_for_fixture(NAME, points, &mut owner).unwrap();
 
     let (memo, directory, banks) = anchor_layout(&parent);
     let full_bank_bytes = banks.iter().sum::<u128>() + word_bytes;
@@ -159,7 +159,7 @@ fn detached_bank_preserves_already_funded_words_and_bank_credit() {
     let already_funded = bank.points.allocated_header_bytes() as u128 + word_bytes;
     assert_eq!(budget.committed(), already_funded);
     let anchors = Anchors::default();
-    anchors.keep_ref_in(bank, &mut budget).unwrap();
+    anchors.keep_ref_after(bank, &mut budget, false, |_| Ok(())).unwrap();
     let memo = anchors.held.get().unwrap().allocated_header_bytes() as u128;
     assert_eq!(budget.committed(), already_funded + memo);
 

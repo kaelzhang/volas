@@ -28,15 +28,16 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
         def output_bound(rows):
             return rows * width + (((rows + 63) // 64) * 8 if bitmap and missing else 0)
 
-        # The host cap is page-granular. Choose the last row count whose output
-        # bound fits, and check the very next row count as well.
-        rows = cap * 8 // (8 * width + (bitmap and missing))
-        while output_bound(rows) > cap:
-            rows -= 1
-        assert output_bound(rows) <= cap < output_bound(rows + 1)
-        assert cap < output_bound(rows) + np.dtype(np.intp).itemsize * rows
-        if bitmap and not missing:
-            assert cap < output_bound(rows) + ((rows + 63) // 64) * 8
+        def last_fitting_rows(metadata):
+            payload = cap - metadata
+            rows = payload * 8 // (8 * width + (bitmap and missing))
+            while output_bound(rows) > payload:
+                rows -= 1
+            assert metadata + output_bound(rows) <= cap < metadata + output_bound(rows + 1)
+            assert cap < metadata + output_bound(rows) + np.dtype(np.intp).itemsize * rows
+            if bitmap and not missing:
+                assert cap < metadata + output_bound(rows) + ((rows + 63) // 64) * 8
+            return rows
 
         def make(rows):
             native = np.arange(2 * rows, dtype=np.int64).astype(target)
@@ -51,19 +52,31 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
                        "boolean": pd.arrays.BooleanArray}
             return classes[dtype](values, flags, copy=False)
 
-        for n in (rows, 0, rows + 1):
-            array = make(n)
-            series = pd.Series(array, copy=False)
-            pdf = pd.DataFrame({"v": array}, copy=False)
-            for build in (lambda: volas.DataFrame({"v": array}),
-                          lambda: volas.DataFrame({"v": series}),
-                          lambda: volas.DataFrame.from_pandas(pdf)):
+        # Whole-frame ingestion keeps a 560-byte plan and a string slot with the
+        # UTF-8 name live while it copies the values. The dict routes still
+        # exercise the original payload-only boundary.
+        pandas_metadata = 560 + 3 * np.dtype(np.intp).itemsize + len("v")
+        routes = (
+            (0, lambda array: {"v": array}, volas.DataFrame),
+            (0, lambda array: {"v": pd.Series(array, copy=False)}, volas.DataFrame),
+            (pandas_metadata, lambda array: pd.DataFrame({"v": array}, copy=False),
+             volas.DataFrame.from_pandas),
+        )
+        raw_boundary = last_fitting_rows(0)
+        for metadata, prepare, build in routes:
+            rows = last_fitting_rows(metadata)
+            cases = [(rows, True), (0, True), (rows + 1, False)]
+            if metadata:
+                cases.extend([(raw_boundary, False), (raw_boundary + 1, False)])
+            for n, fits in cases:
+                array = make(n)
+                source = prepare(array)
                 try:
-                    result = build()["v"]
+                    result = build(source)["v"]
                 except MemoryError:
-                    assert n == rows + 1, (dtype, n, cap)
+                    assert not fits, (dtype, n, cap, metadata)
                     continue
-                assert n != rows + 1, (dtype, n, cap)
+                assert fits, (dtype, n, cap, metadata)
                 assert result.dtype == target
                 assert len(result) == n
                 sample = result.iloc[:3]

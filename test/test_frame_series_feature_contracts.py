@@ -157,3 +157,66 @@ def test_dataframe_index_kwarg_kinds():
     assert sdf.loc["k"]["a"] == 1.0
     with pytest.raises(ValueError):
         volas.DataFrame({"a": [1.0, 2.0]}, index=[1, 1])   # duplicate labels rejected
+
+
+def test_rename_and_repeated_column_drop_preserve_labels_values_and_cache_rules():
+    source = volas.DataFrame({"close": [2., 3., 5., 7.], "flag": [True, False, True, True]},
+                             index=[11, 17, 29, 41], window=3, max_lookback=["ma:2@close"])
+    source["ma:2@close"]
+    renamed = source.rename({"close": "price", "flag": "keep"})
+    assert renamed.columns == ["price", "keep"]
+    assert renamed.index.tolist() == [17, 29, 41]
+    assert renamed["price"].to_list() == [3., 5., 7.]
+    assert renamed["keep"].to_list() == [False, True, True]
+    dropped = source.drop(["close", "close", "missing", "close"], axis=1, errors="ignore")
+    assert dropped.columns == ["flag", "ma:2"]
+    assert dropped.index.tolist() == [17, 29, 41]
+    assert dropped["ma:2"].to_list() == [2.5, 4., 6.]
+    assert source.columns == ["close", "flag", "ma:2"]
+    with pytest.raises(KeyError, match="missing"):
+        source.drop(["close", "close", "missing"], axis=1)
+    with pytest.raises(ValueError, match="duplicate"):
+        source.rename({"close": "flag"})
+    assert source["close"].to_list() == [3., 5., 7.]
+
+
+def test_cached_set_index_and_astype_share_the_data_column_schema():
+    source = volas.DataFrame({"close": [2., 3., 5., 7.],
+                              "label": np.array([11, 17, 29, 41], dtype="int32")},
+                             window=3, max_lookback=["ma:2@close"])
+    source["ma:2@close"]
+    reindexed = source.set_index("label")
+    assert reindexed.columns == ["close"]
+    assert reindexed.index.tolist() == [17, 29, 41]
+    assert reindexed.index.dtype == np.dtype("int64")
+    assert reindexed["close"].to_list() == [3., 5., 7.]
+    cast = source.astype({"close": "int32", "label": "float32"})
+    assert cast.columns == ["close", "label"]
+    assert cast.index.tolist() == [1, 2, 3]
+    assert cast["close"].to_list() == [3, 5, 7]
+    assert cast["close"].dtype == "int32"
+    assert cast["label"].to_list() == [17., 29., 41.]
+    assert cast["label"].dtype == "float32"
+    assert source.columns == ["close", "label", "ma:2"]
+
+
+@pytest.mark.parametrize("target", ["frame", "series"])
+def test_window_specs_keep_parameters_and_output_dtypes(target):
+    frame = volas.DataFrame({"x": np.array([2, 4, 8], dtype="int32")}, index=[7, 11, 19])
+    source = frame if target == "frame" else frame["x"]
+    values = lambda out: out["x"] if target == "frame" else out
+
+    first = values(source.rolling(2, min_periods=1).first())
+    mean = values(source.rolling(2, min_periods=2).mean())
+    assert first.dtype == "int32" and first.to_list() == [2, 2, 4]
+    assert mean.dtype == "float64" and mean.to_list() == [volas.NA, 3., 6.]
+    assert mean.index.tolist() == [7, 11, 19]
+    weighted = values(source.ewm(alpha=0.5, adjust=True, min_periods=2).mean())
+    assert weighted.dtype == "float64"
+    assert weighted.isna().to_list() == [True, False, False]
+    assert weighted.to_list()[1:] == pytest.approx([10 / 3, 6.])
+    assert values(source.ewm(alpha=0.5, adjust=False).mean()).to_list() == [2., 3., 5.5]
+    with pytest.raises(ValueError):
+        source.ewm(alpha=0.5, span=2)
+    with pytest.raises(ValueError):
+        source.rolling(2, min_periods=3)

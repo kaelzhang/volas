@@ -143,7 +143,7 @@ fn total_step(frame: &mut LiveFrame) -> Result<Option<Scalar>> {
     }
     frame.advance_computed_in("total", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         session
-            .step_ring_words(
+            .step_ring_words_in(
                 frame,
                 &[LAYOUT],
                 1,
@@ -155,7 +155,7 @@ fn total_step(frame: &mut LiveFrame) -> Result<Option<Scalar>> {
                     Some(())
                 },
                 encode,
-                |input, ring| {
+                |input, ring, _, _| {
                     ring.hold_row(0)?;
                     let prior = ring.kernel_word(0, 0).unwrap();
                     let next = prior + input.frame().column("x")?.get_f64(input.height() - 1);
@@ -183,7 +183,7 @@ fn publication_requires_a_decided_source() {
             out[0] = snapshot.node(0).unwrap().kernel[0];
             Ok(())
         }
-        session.step_ring_words(
+        session.step_ring_words_in(
             frame,
             &[LAYOUT],
             1,
@@ -195,7 +195,7 @@ fn publication_requires_a_decided_source() {
                 Some(())
             },
             encode,
-            |_, ring| {
+            |_, ring, _, _| {
                 ring.hold_row(0)?;
                 ring.set_kernel_word(0, 0, 999.0)?;
                 Ok(None)
@@ -366,7 +366,7 @@ fn staged_tape(frame: &mut LiveFrame, width: usize, decline: bool) -> Result<Opt
         kernel_words: width,
     };
     frame.advance_computed_in("total", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
-        session.step_ring_words(
+        session.step_ring_words_in(
             frame,
             &[layout],
             width,
@@ -378,7 +378,7 @@ fn staged_tape(frame: &mut LiveFrame, width: usize, decline: bool) -> Result<Opt
                 Some(())
             },
             encode,
-            |_, ring| {
+            |_, ring, _, _| {
                 ring.hold_row(0)?;
                 Ok(Some(Scalar::F64(8.0)))
             },

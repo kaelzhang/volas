@@ -76,8 +76,7 @@ fn checkpoint_admission_rejects_a_finite_but_invalid_projection_payload() {
 
 #[test]
 fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
-    use volas_directive::exec::{replay_live_in_budget};
-use session::capture;
+    use crate::exec_resume::history::standalone_terminal_replay;
 
     let mut df = closes(140);
     let periods = (0..df.height()).map(|row| if row < 80 { 2.0 } else { 32.0 });
@@ -97,7 +96,7 @@ use session::capture;
     let warm_end = end + 3;
     let (warm, advanced) = crate::owner_cases::CarriedReplay::new(&df, &node, &checkpoint).through(warm_end, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     assert_eq!(advanced, capture(&df, &node, warm_end, Default::default()).unwrap().unwrap());
-    let (warm_live, live, _) = replay_live_in_budget(&df, &node, &checkpoint, warm_end, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
+    let (warm_live, live, _) = standalone_terminal_replay(&df, &node, &checkpoint, warm_end, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     assert_eq!(live.as_deref(), state_words(&df, &node, warm_end).as_deref());
     for values in [warm, warm_live] {
         assert_eq!(values.len(), warm_end - end);
@@ -112,7 +111,7 @@ use session::capture;
     }.unwrap().unwrap();
     assert_eq!(warm.null_count(), warm_end - end);
     assert_eq!(advanced, capture(&df, &huge, warm_end, Default::default()).unwrap().unwrap());
-    let (warm_live, live, _) = replay_live_in_budget(&df, &huge, &huge_checkpoint, warm_end, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
+    let (warm_live, live, _) = standalone_terminal_replay(&df, &huge, &huge_checkpoint, warm_end, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     assert!(warm_live.equals(&warm));
     assert_eq!(live.as_deref(), advanced.state.as_deref());
 

@@ -85,17 +85,33 @@ impl Fresh<'_> {
                 .slice_rows(start, start + len, budget)
                 .map_err(pyerr),
             Derivation::NewSeries => {
-                let data = self.physical().data_frame().map_err(pyerr)?;
-                let data = visible_frame_in(&data, (start, len), budget)?.into_owned();
+                let data = self.data_columns_in(budget)?.into_owned();
                 LiveFrame::new(data).map_err(pyerr)
             }
         }
     }
 
-    /// Derive the visible rows from this fresh view under `mode`.
-    pub(crate) fn derive_data(&self, mode: Derivation) -> PyResult<LiveFrame> {
-        let mut budget = volas_core::MemoryBudget::host_default();
-        self.derive_data_in(mode, &mut budget)
+
+    /// The data columns over the visible rows, borrowing an unchanged whole frame.
+    pub(crate) fn data_columns_in(&self, budget: &mut MemoryBudget) -> PyResult<std::borrow::Cow<'_, DataFrame>> {
+        let live = self.physical();
+        let frame = live.frame();
+        let (start, len) = self.range();
+        if !live.has_computed() {
+            return visible_frame_in(frame, (start, len), budget);
+        }
+        let mut scope = budget.scope();
+        let names = frame.names().iter().filter(|name| !live.is_computed(name));
+        let count = names.clone().count();
+        let bytes = names.clone().map(|name| name.len() as u128 + size_of::<String>() as u128).sum();
+        scope.charge_persistent(count, bytes, "data projection names").map_err(pyerr)?;
+        scope.mark_transient();
+        let mut kept = volas_core::reserve_rows(count, "data projection names").map_err(pyerr)?;
+        kept.extend(names.cloned());
+        let result = frame.project_in_budget(&kept, start, start + len, &mut scope).map_err(pyerr)?;
+        drop(kept);
+        scope.commit();
+        Ok(std::borrow::Cow::Owned(result))
     }
 }
 
@@ -113,14 +129,22 @@ impl PyDataFrame {
         Self::derive_frame_in(live, Derivation::NewSeries, self.tf.as_deref(), tf_rule, budget)
     }
 
-    /// Finalize a derived `PyDataFrame` from a pure tabular `DataFrame` (new series).
-    pub(crate) fn derive_new_series(
-        &self,
-        df: DataFrame,
-        tf_rule: TfDerivation<'_>,
+    /// Adopt an already-accounted structural result before releasing its live buffers.
+    pub(crate) fn derive_transformed_in(
+        &self, tf_rule: TfDerivation<'_>, budget: &mut MemoryBudget,
+        transform: impl FnOnce(&mut MemoryBudget) -> PyResult<DataFrame>,
     ) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::host_default();
-        self.derive_new_series_in(df, tf_rule, None, &mut budget)
+        let (frame, credit) = budget.transient(|scope| -> PyResult<_> {
+            let frame = transform(scope)?;
+            let output = DataFrame::allocated_storage_bytes_in_budget(
+                frame.columns().iter(), Some(frame.index()), scope,
+            ).map_err(pyerr)?;
+            let bytes = scope.added_bytes().min(output);
+            let credit = MemoryReservation::hold_plan_bytes(scope, bytes, "derived frame storage")
+                .map_err(pyerr)?;
+            Ok((frame, credit))
+        })?;
+        self.derive_new_series_in(frame, tf_rule, Some(credit), budget)
     }
 
     /// THE single binding owner that finalizes a derived `PyDataFrame`:

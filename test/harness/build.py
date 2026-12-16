@@ -60,9 +60,8 @@ def _cast(value, dtype: str):
 
 
 def _tz(df: volas.DataFrame, schema: Schema) -> volas.DataFrame:
-    # `_set_index_tz` tags the absolute (UTC) instants with the zone without moving
-    # them (tz_localize would reinterpret them as wall times).
-    return df._set_index_tz(schema.tz) if schema.tz else df
+    # The fixture's naive timestamps record UTC wall clocks.
+    return df.tz_localize('UTC').tz_convert(schema.tz) if schema.tz else df
 
 
 def bar_dict(schema: Schema, row: dict, ts: int | None, extra: tuple[str, ...] = (),

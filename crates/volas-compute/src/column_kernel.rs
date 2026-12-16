@@ -150,13 +150,6 @@ pub(crate) fn dense_output(
     Ok(column)
 }
 
-pub(crate) fn period(value: usize) -> Result<()> {
-    if value == 0 {
-        return Err(VolasError::Value(crate::missing::ROLLING_WINDOW_ERR.into()));
-    }
-    Ok(())
-}
-
 pub(crate) fn run<T>(
     inputs: &[&Column],
     origin: usize,
@@ -184,11 +177,6 @@ pub(crate) fn run_with_validation<T>(
     let range = 0..len;
     if validate_rows {
         validate_inputs_at(inputs, &range, origin, clock, options.nan_policy)?;
-    } else {
-        validate_inputs_at(inputs, &(0..0), origin, clock, volas_core::NanPolicy::Propagate)?;
-        if origin.checked_add(len).is_none() {
-            return Err(VolasError::Value("indicator range overflows".into()));
-        }
     }
     admit(len, output_count, ObservationPlan::scratch_bytes(len), budget, |workspace, admitted, first| {
         let observations = ObservationPlan::classify(range, workspace, |row| classify_row(inputs, row, options.nan_policy))?;

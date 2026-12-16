@@ -93,31 +93,6 @@ pub fn sum_column_bytes<'a>(
     total
 }
 
-/// Sum distinct resident bytes across columns, counting each shared backing
-/// [`ColumnIdentity`] at most once (zero heap allocation for ≤ 32 distinct columns).
-#[doc(hidden)]
-pub fn distinct_column_bytes<'a>(
-    cols: impl IntoIterator<Item = &'a Column>,
-    mut bytes_of: impl FnMut(&Column) -> u128,
-) -> u128 {
-    crate::dataframe::metrics::distinct_bytes(
-        cols.into_iter().map(|col| (col.storage_identity(), bytes_of(col))),
-        &crate::MemoryBudget::host_default(),
-    ).expect("column storage census")
-}
-
-/// Admit cumulative materialized bytes across a multi-column frame operation
-/// before any column allocates, deduplicating repeated `Arc`-shared columns
-/// with a tiny stack cache.
-pub fn admit_column_bytes<'a>(
-    rows: usize,
-    cols: impl IntoIterator<Item = &'a Column>,
-    role: &str,
-    bytes_of: impl FnMut(&Column) -> u128,
-) -> Result<()> {
-    crate::admit_bytes(rows, sum_column_bytes(cols, bytes_of), role)
-}
-
 impl Column {
     /// Storage identity for deduplicating `Arc`-shared columns across a frame.
     #[doc(hidden)]

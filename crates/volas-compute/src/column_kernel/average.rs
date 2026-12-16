@@ -8,7 +8,7 @@ use crate::raw::smoothing::SmoothingCodec;
 use crate::raw::smoothing::Stage;
 
 use super::{
-    contiguous_input, contiguous_input_bytes, dense_output, output, period, run,
+    contiguous_input, contiguous_input_bytes, dense_output, output, run,
 };
 use crate::missing::{is_dense_float, is_dense_within_band};
 
@@ -21,8 +21,8 @@ pub(crate) enum Average {
 pub(crate) fn smooth<const N: usize>(
     data: &Column, length: usize, average: Average, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    period(length)?;
-    period(N)?;
+    crate::admission::validate_period(length)?;
+    crate::admission::validate_period(N)?;
     let len = data.len();
     let fast_path = match average {
         Average::Initialized(_) => is_dense_float(data),

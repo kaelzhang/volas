@@ -336,13 +336,13 @@ impl<'py> Pandas<'py> {
             Ok(kwargs)
         };
         match self.column_route(col) {
-            ColumnRoute::PyArrow => build.constructed(arrow_buffers(col), || {
-                let array = crate::arrow::column_to_pyarrow(py, col)?;
+            ColumnRoute::PyArrow => {
+                let array = crate::arrow::column_to_pyarrow(py, col, build)?;
                 self.pd
                     .getattr(pyo3::intern!(py, "arrays"))?
                     .getattr(pyo3::intern!(py, "ArrowExtensionArray"))?
                     .call1((array,))
-            }),
+            },
             // A datetime column holds UTC instants: pandas gets
             // `datetime64[ns, UTC]` (NumPy has no zone slot), under either
             // backend; localizing is the one copy pandas makes of it.
@@ -728,4 +728,33 @@ pub(crate) fn series_to_pandas<'py>(
     };
     build.finish()?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod arrow_bitmap_storage {
+    use super::*;
+
+    #[test]
+    fn pandas_arrow_allocates_the_listed_boolean_bitmap_and_requires_its_slot() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            py.import("pyarrow").unwrap();
+            let column = Column::bool(vec![true]);
+            let mut empty = ExportPlan::new(1).admit("pandas Arrow cells").unwrap();
+            let missing_slot = crate::arrow::column_to_pyarrow(py, &column, &mut empty).unwrap_err();
+            assert!(missing_slot.to_string().contains("departs from its admitted plan"));
+
+            let mut plan = ExportPlan::new(1);
+            assert_eq!(volas_arrow::ColumnExportPlan::new(&column).bitmap_allocations().collect::<Vec<_>>(), [8]);
+            plan.hold(Buffer::ArrowBitmap(8));
+            let mut build = plan.admit("pandas Arrow cells").unwrap();
+            let (result, fired) = crate::entry_budget::refuse_next_layout(8, align_of::<u64>(), || {
+                crate::arrow::column_to_pyarrow(py, &column, &mut build)
+            });
+            assert!(fired);
+            let error = result.unwrap_err();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+            assert!(error.to_string().contains("Arrow export"));
+        });
+    }
 }

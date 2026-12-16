@@ -7,6 +7,7 @@
 //! schema version and object type identify the current record. The column,
 //! index and continuation codecs are shared by all nested records.
 
+use volas_core::index::SharedIndex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use volas_core::{
 };
 use volas_directive::live::namespace::{validate_column_names, ColumnRole};
 use volas_directive::live::{LiveContinuation, LiveFrame, Reach, WindowState};
+use volas_directive::Ast;
 use volas_time::FormingBar;
 
 use crate::pickle_admit::{
@@ -340,12 +342,6 @@ fn pickle_checkpoint_words(
     Ok(copies)
 }
 
-fn aggregation_copy_bytes(spec: &volas_time::AggSpec) -> (usize, u128) {
-    spec.override_names().fold((0, 0), |(count, bytes), name| {
-        (count + 1, bytes + (size_of::<(String, volas_time::Agg)>() + name.len()) as u128)
-    })
-}
-
 impl PyDataFrame {
     fn pickle_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.pickle_state_in(py, &mut MemoryBudget::host_default())
@@ -357,9 +353,7 @@ impl PyDataFrame {
         let continuation = self.inner.continuation(&mut scope).map_err(pyerr)?;
         let tf = if let Some(tf) = &self.tf {
             let snapshot = tf.snapshot();
-            let (count, bytes) = aggregation_copy_bytes(snapshot.spec);
-            scope.charge_persistent(count, bytes, "pickle aggregation override copies").map_err(pyerr)?;
-            let spec = snapshot.spec.assignments();
+            let spec = snapshot.spec.assignments_ref_in_budget(&mut scope).map_err(pyerr)?;
             Some((snapshot, spec))
         } else {
             None
@@ -468,50 +462,39 @@ impl PyDataFrame {
         // Phase 1: admit every structure, invariant and cumulative byte budget before
         // copying or allocating any payload buffer.
         let frame_plan = budget.admit_live(|budget| FramePlan::admit(state, None, budget))?;
-        let mut raw_computed = Vec::new();
-        let mut computed_names = HashSet::new();
-        for item in sequence_iter(&entry(state, "computed")?)? {
+        let width = frame_plan.names().len();
+        let mut computed_slots = budget.schema_vec(width, "pickle computed positions")?;
+        computed_slots.resize(width, false);
+        let raw = entry(state, "computed")?;
+        let mut raw_computed = budget.schema_vec(width, "pickle computed descriptors")?;
+        for item in sequence_iter(&raw)? {
             let item = item?;
             let dict = item.cast_exact::<PyDict>()?.clone();
             let name_py: Bound<'_, PyString> = entry(&dict, "name")?.extract()?;
-            let name_str = name_py.to_str()?;
-            if !frame_plan.has_column(name_str) || computed_names.contains(name_str) {
-                return Err(pyerr(LiveContinuation::refuse(format!(
-                    "the cached column \"{name_str}\""
-                ))));
-            }
-            let name = name_str.to_owned();
-            let entry_bytes = std::mem::size_of::<(String, Bound<'_, PyDict>)>() as u128
-                + name.capacity() as u128;
-            budget.charge(1, entry_bytes, "computed columns")?;
-            computed_names.insert(name.clone());
-            raw_computed.push((name, dict));
+            let name = name_py.to_str()?;
+            let pos = frame_plan.position(name).filter(|&pos| !computed_slots[pos]).ok_or_else(|| {
+                pyerr(LiveContinuation::refuse(format!("the cached column \"{name}\"")))
+            })?;
+            computed_slots[pos] = true;
+            raw_computed.push((pos, dict));
         }
-        let data_names: Vec<String> = frame_plan
-            .names()
-            .iter()
-            .filter(|n| !computed_names.contains(n.as_str()))
-            .cloned()
-            .collect();
-        validate_column_names(frame_plan.names().iter().map(|n| {
-            let role = if computed_names.contains(n.as_str()) {
-                ColumnRole::Computed
-            } else {
-                ColumnRole::Data
-            };
-            (n.as_str(), role)
-        }))
-        .map_err(pyerr)?;
-        let data_dtypes_vec: Vec<volas_core::DType> = data_names
-            .iter()
-            .map(|n| frame_plan.dtype_of(n).expect("data column exists"))
-            .collect();
-        let data_dtypes: HashMap<&str, volas_core::DType> = data_names
-            .iter()
-            .zip(&data_dtypes_vec)
-            .map(|(n, &dt)| (n.as_str(), dt))
-            .collect();
-        let empty = frame_plan.empty_data_frame(&data_names)?;
+        let is_computed = |name: &str| frame_plan.position(name).is_some_and(|pos| computed_slots[pos]);
+        validate_column_names(frame_plan.names().iter().zip(&computed_slots).map(|(name, &computed)| {
+            (name.as_str(), if computed { ColumnRole::Computed } else { ColumnRole::Data })
+        })).map_err(pyerr)?;
+        let data_count = width - raw_computed.len();
+        let mut data_names = budget.schema_vec(data_count, "pickle data names")?;
+        let mut data_dtypes_vec = budget.schema_vec(data_count, "pickle data dtypes")?;
+        for name in frame_plan.names().iter().filter(|name| !is_computed(name)) {
+            data_names.push(budget.schema_text(name, "pickle data name bytes")?);
+            data_dtypes_vec.push(frame_plan.dtype_of(name).expect("data column exists"));
+        }
+        budget.schema(data_count, volas_core::materialization::hashmap_table_bytes::<&str, volas_core::DType>(data_count),
+            "pickle history dtype directory")?;
+        let mut history_dtypes = HashMap::new();
+        volas_core::reserve_row_storage(data_count, "pickle history dtype directory", |n| history_dtypes.try_reserve(n)).map_err(pyerr)?;
+        history_dtypes.extend(data_names.iter().map(String::as_str).zip(data_dtypes_vec.iter().copied()));
+        let empty = frame_plan.empty_data_frame(&data_names, budget)?;
         let height = frame_plan.height();
         let origin = read_count(state, "origin")?;
         let stale_by_write: bool = entry(state, "stale_by_write")?.extract()?;
@@ -525,11 +508,11 @@ impl PyDataFrame {
                 budget,
             )
         })?;
-        let computed_dtypes: Vec<volas_core::DType> = raw_computed
-            .iter()
-            .map(|(n, _)| frame_plan.dtype_of(n).expect("computed column exists"))
-            .collect();
-        let history_dtypes = data_dtypes;
+        let count = raw_computed.len();
+        let mut computed_dtypes = budget.schema_vec(count, "pickle computed dtypes")?;
+        computed_dtypes.extend(raw_computed.iter().map(|&(pos, _)| {
+            frame_plan.dtype_of(&frame_plan.names()[pos]).expect("computed column exists")
+        }));
         let lead_plan = LeadPlan::admit(
             &entry(state, "lead")?,
             lead_rows,
@@ -537,17 +520,21 @@ impl PyDataFrame {
             &computed_dtypes,
             budget,
         )?;
-        let mut bound = HashMap::with_capacity(raw_computed.len());
-        let mut computed_plans = Vec::with_capacity(raw_computed.len());
-        for (name, dict) in raw_computed {
+        budget.schema(count, volas_core::materialization::hashmap_table_bytes::<String, (Ast, Reach)>(count),
+            "pickle binding directory")?;
+        let mut bound = HashMap::new();
+        volas_core::reserve_row_storage(count, "pickle binding directory", |n| bound.try_reserve(n)).map_err(pyerr)?;
+        let mut computed_plans = budget.schema_vec(count, "pickle computed plans")?;
+        for (pos, dict) in raw_computed {
+            let name = &frame_plan.names()[pos];
             let options = read_options(&entry(&dict, "options")?)?;
             let held = (!stale_by_write)
-                .then(|| frame_plan.dtype_of(&name))
+                .then(|| frame_plan.dtype_of(name))
                 .flatten();
-            let (directive, reach, key) = rebind(&empty, &name, held, options)?;
+            let (directive, reach, key) = rebind(&empty, name, held, options)?;
             let col = ComputedPlan::admit(
                 &dict,
-                name.clone(),
+                budget.schema_text(name, "pickle computed name bytes")?,
                 &directive,
                 &key,
                 stale_by_write,
@@ -559,7 +546,7 @@ impl PyDataFrame {
                 &history_dtypes,
                 budget,
             )?;
-            bound.insert(name, (directive, reach));
+            bound.insert(budget.schema_text(name, "pickle binding key bytes")?, (directive, reach));
             computed_plans.push(col);
         }
         let tf_plan = match entry(state, "time_frame")? {
@@ -577,8 +564,13 @@ impl PyDataFrame {
                 }
                 let agg = |name: &str| volas_time::Agg::from_name(name).map_err(pyerr);
                 let raw_pairs = budgeted_str_pairs(&entry(held, "by_name")?, "cumulators", budget)?;
-                let mut seen = HashSet::with_capacity(raw_pairs.len());
-                let mut by_name = Vec::with_capacity(raw_pairs.len());
+                let count = raw_pairs.len();
+                budget.schema(count, volas_core::materialization::hashmap_table_bytes::<&str, ()>(count)
+                    + volas_core::materialization::hashmap_table_bytes::<String, volas_time::Agg>(count),
+                    "pickle override directories")?;
+                let mut seen = HashSet::new();
+                volas_core::reserve_row_storage(count, "pickle override keys", |n| seen.try_reserve(n)).map_err(pyerr)?;
+                let mut by_name = budget.schema_vec(count, "pickle override pairs")?;
                 for (col_py, agg_py) in &raw_pairs {
                     let col_str = col_py.to_str()?;
                     if !seen.insert(col_str) {
@@ -586,11 +578,8 @@ impl PyDataFrame {
                             "the time_frame state is not the frame's own: duplicate cumulator for {col_str:?}"
                         )));
                     }
-                    crate::timeframe::admit_cumulator_column(
-                        col_str,
-                        computed_names.contains(col_str),
-                    )?;
-                    by_name.push((col_str.to_owned(), agg(agg_py.to_str()?)?));
+                    crate::timeframe::admit_cumulator_column(col_str, is_computed(col_str))?;
+                    by_name.push((budget.schema_text(col_str, "pickle override name bytes")?, agg(agg_py.to_str()?)?));
                 }
                 let default_py: Bound<'_, PyString> = entry(held, "default")?.extract()?;
                 let ohlcv_defaults = entry(held, "ohlcv_defaults")?.extract()?;
@@ -661,10 +650,10 @@ impl PyDataFrame {
                 }
                 let declared_py =
                     budgeted_str_items(&entry(held, "declared")?, "lookback directives", budget)?;
-                let declared = declared_py
-                    .iter()
-                    .map(|s| Ok(s.to_str()?.to_owned()))
-                    .collect::<PyResult<Vec<String>>>()?;
+                let mut declared = budget.schema_vec(declared_py.len(), "pickle lookback names")?;
+                for name in &declared_py {
+                    declared.push(budget.schema_text(name.to_str()?, "pickle lookback name bytes")?);
+                }
                 let w = WindowState::restored(
                     read_count(held, "window")?,
                     read_count(held, "max_lookback")?,
@@ -674,7 +663,7 @@ impl PyDataFrame {
                 w.admit_restored(
                     height,
                     bound.iter().map(|(n, (ast, _))| (n.as_str(), ast)),
-                    |n| computed_names.contains(n),
+                    is_computed,
                 )
                 .map_err(pyerr)?;
                 Some(w)
@@ -683,7 +672,7 @@ impl PyDataFrame {
 
         // Window declarations can call Python after the open timestamps were checked.
         if let Some((time_frame, spec, Some((open, _)), _, Some(tz), forming)) = &tf_plan {
-            open.validate_open(spec, &data_names, &data_dtypes_vec, tz, *time_frame, *forming)?;
+            open.validate_open(spec, &data_names, &data_dtypes_vec, tz, *time_frame, *forming, budget)?;
         }
 
         // Phase 2: materialize admitted buffers now that every invariant and the full
@@ -911,7 +900,7 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<Py
             col_plan.check_height(None, index_plan.len())?;
             index_plan.check_fields()?;
             let name = name_py.map(|n| n.to_str().map(str::to_owned)).transpose()?;
-            let index = std::sync::Arc::new(index_plan.materialize()?);
+            let index = SharedIndex::try_new(index_plan.materialize()?).map_err(pyerr)?;
             let column = col_plan.materialize()?;
             let inner = Series::new(name, column, index).map_err(pyerr)?;
             Ok(Py::new(py, PySeries { inner })?.into_any())
@@ -948,13 +937,42 @@ mod resident_credit {
     use super::*;
 
     #[test]
-    fn pickle_quotes_only_explicit_aggregation_name_copies() {
+    fn pickle_override_snapshot_reserves_only_explicit_sorted_references() {
         let mut spec = volas_time::AggSpec::ohlcv();
-        assert_eq!(aggregation_copy_bytes(&spec), (0, 0));
+        let mut budget = MemoryBudget::host_default();
+        assert!(spec.assignments_ref_in_budget(&mut budget).unwrap().by_name.is_empty());
         spec.set("volume", volas_time::Agg::Sum);
-        let bytes = size_of::<(String, volas_time::Agg)>() + 6;
-        assert_eq!(aggregation_copy_bytes(&spec), (1, bytes as u128));
-        assert_eq!(spec.assignments().by_name, [("volume".into(), volas_time::Agg::Sum)]);
+        spec.set("close", volas_time::Agg::Last);
+        let bytes = 2 * size_of::<(&str, volas_time::Agg)>();
+        crate::entry_budget::initialize();
+        let (refused, hits) = crate::entry_budget::refuse_next_layout(bytes, align_of::<(&str, volas_time::Agg)>(), || {
+            spec.assignments_ref_in_budget(&mut budget).err()
+        });
+        assert!(hits);
+        assert!(matches!(refused, Some(VolasError::Memory(_))));
+        assert_eq!(budget.committed(), 0);
+        let overrides = spec.assignments_ref_in_budget(&mut budget).unwrap().by_name;
+        assert_eq!(overrides, [("close", volas_time::Agg::Last), ("volume", volas_time::Agg::Sum)]);
+        assert_eq!(budget.committed(), bytes as u128);
+    }
+
+    #[test]
+    fn pickle_restore_refuses_a_schema_copy_without_leaving_debit() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let name = "n".repeat(137);
+            let data = DataFrame::from_columns(vec![name.clone()], vec![Column::f64(vec![2.0])], 1).unwrap();
+            let source = PyDataFrame::plain(data).unwrap();
+            let state = source.pickle_state(py).unwrap();
+            let mut budget = PickleBudget::new();
+            let (result, fired) = crate::entry_budget::refuse_next_layout(137, align_of::<u8>(), || {
+                PyDataFrame::from_pickle_state(&state, &mut budget).err()
+            });
+            assert!(fired);
+            assert!(result.unwrap().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+            assert_eq!(budget.committed(), 0);
+            assert_eq!(source.inner.frame().column(&name).unwrap().as_f64().unwrap(), &[2.0]);
+        });
     }
 
     #[test]

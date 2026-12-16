@@ -79,11 +79,11 @@ fn refuses_a_retained_raw_operand_atomically(install: bool) {
     let source = rebuilt(&continued()).with_continuation(carried.clone(), |_| Ok((directive(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut df = source.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    let names = Arc::clone(df.frame().names_arc());
+    let names = df.frame().names_owner().clone();
     let rejected = mark_role_change(&mut df, install);
     let saved = round_trip_role_change(&df);
     assert!(matches!(rejected, Err(VolasError::Value(_))));
-    assert!(df.frame().equals(source.frame()) && Arc::ptr_eq(df.frame().names_arc(), &names));
+    assert!(df.frame().equals(source.frame()) && df.frame().names_owner().identity() == names.identity());
     assert_eq!(saved, carried);
 }
 
@@ -108,9 +108,9 @@ fn a_raw_anchor_cannot_become_an_invalid_boundary_after_a_role_change() {
     let mut df = anchored_role_frame();
     let carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let point = raw(&carried, 1, vec![("x".into(), Column::f64(vec![4.0, 5.0]))]);
-    df.keep_computed_anchors_in("m", vec![state(&carried, 0, vec![4.0])], &mut MemoryBudget::host_default()).unwrap();
+    df.publish_anchor_batch_for_fixture("m", vec![state(&carried, 0, vec![4.0])], &mut MemoryBudget::host_default()).unwrap();
     let first_bank = df.computed_anchors_ref("m").unwrap().nearest(0).unwrap();
-    df.keep_computed_anchors_in("m", vec![point.clone()], &mut MemoryBudget::host_default()).unwrap();
+    df.publish_anchor_batch_for_fixture("m", vec![point.clone()], &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(first_bank.at, 0);
     let rejected = checkpoints::publish_fixture(&mut df, "x", directive(), reach(2));
     let slice = df.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -124,7 +124,7 @@ fn a_role_change_detaches_anchors_from_the_old_schema() {
     let mut df = anchored_role_frame();
     let carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let st = state(&carried, 0, vec![4.0]);
-    df.keep_computed_anchors_in("m", vec![st.clone()], &mut MemoryBudget::host_default()).unwrap();
+    df.publish_anchor_batch_for_fixture("m", vec![st.clone()], &mut MemoryBudget::host_default()).unwrap();
     let publisher = df.computed_anchors_ref("m").unwrap().snapshot_in(&mut MemoryBudget::host_default()).unwrap();
     checkpoints::publish_fixture(&mut df, "x", directive(), reach(2)).unwrap();
     publisher.keep_all_in(vec![raw(&carried, 1, vec![("x".into(), Column::f64(vec![4.0, 5.0]))],)], &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -170,7 +170,7 @@ fn dropping_a_directive_or_renaming_its_raw_input_restores_the_resulting_series(
     assert!(saved.computed.is_empty());
 
     let renamed = LiveFrame::new(
-        df.data_frame().unwrap().rename(&[("x".into(), "m".into())].into_iter().collect()).unwrap(),
+        df.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap().rename_in_budget(&[("x".into(), "m".into())].into_iter().collect(), &mut MemoryBudget::host_default()).unwrap(),
     ).unwrap();
     let saved = round_trip_role_change(&renamed);
     assert_eq!((renamed.frame().names(), saved.origin, saved.lead_rows), (&["m".to_string()][..], 0, 0));
@@ -191,7 +191,7 @@ fn a_continuation_restores_the_origin_lead_cursor_and_states() {
     assert_eq!(back.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), carried);
     assert_eq!((back.origin(), back.lead_rows()), (df.origin(), df.lead_rows()));
     assert!(back.is_computed("m") && !back.is_computed("x"));
-    assert_eq!(back.computed_resume_state("m"), df.computed_resume_state("m"));
+    assert_eq!(back.computed_resume_buffer("m").and_then(|state| state.words().map(|words| (words, back.origin()))), df.computed_resume_buffer("m").and_then(|state| state.words().map(|words| (words, df.origin()))));
     assert_eq!(back.stale_cause(), None);
 }
 
@@ -207,7 +207,7 @@ fn a_stale_cursor_and_its_cause_are_carried() {
     let mut stateless = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     (stateless.computed[0].state, stateless.computed[0].state_before_last) = (None, None);
     let back = rebuilt(&df).with_continuation(stateless.clone(), |_| Ok((directive(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert_eq!((back.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), back.computed_resume_state("m")), (stateless, None));
+    assert_eq!((back.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), back.computed_resume_buffer("m").and_then(|state| state.words().map(|words| (words, back.origin())))), (stateless, None));
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn a_lookback_past_every_row_is_never_warm() {
     before.binding.history_start = 3;
     before.binding.covered.start = 3;
     let back = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(usize::MAX))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let (_, meta) = &back.computed_columns()[0];
+    let (_, meta) = back.computed_entries().next().unwrap();
     assert!(!meta.warm(back.origin()));
 }
 

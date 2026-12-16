@@ -727,7 +727,7 @@ fn positional_sma_distinguishes_an_absent_value_from_a_participating_nan() {
 }
 
 #[test]
-fn rolling_count_applies_min_count_to_valid_rows_and_coverage_to_min_periods() {
+fn rolling_count_checks_window_coverage_and_valid_rows_independently() {
     let data = samples(&[9.0, f64::NAN, 9.0, f64::INFINITY, 4.0], &[false, true, false, true, true]);
     let options = ReductionOptions { min_count: 2, nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
     let mut budget = MemoryBudget::host_default();

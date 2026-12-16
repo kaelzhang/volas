@@ -99,6 +99,7 @@ pub(crate) enum PyColumnPlan<'py> {
     ChunkedArrow {
         value: Bound<'py, PyAny>,
         arrow_type: Bound<'py, PyAny>,
+        input: crate::arrow::OwnedArrowInput,
         contract: PlannedSource<'py>,
     },
     Range {
@@ -163,9 +164,10 @@ impl<'py> Inspected<'py> {
 
     /// Plan the input `v` directly into an [`Inspected`] (`Planned` or `Pending` for a
     /// declared-length sequence), refusing unplannable inputs before allocating.
-    pub(crate) fn inspect_planned(
+    pub(crate) fn inspect(
         v: &Bound<'py, PyAny>,
         mode: Option<FloatNaNMode>,
+        budget: &volas_core::MemoryBudget,
     ) -> PyResult<Self> {
         if let Some(s) = borrowed::<PySeries>(v)? {
             let col = s.inner.data().clone();
@@ -261,7 +263,7 @@ impl<'py> Inspected<'py> {
                 len,
             })));
         }
-        if let Some(plan) = crate::pandas::PandasColumnPlan::for_array_like(v, mode)? {
+        if let Some(plan) = crate::pandas::PandasColumnPlan::for_array_like(v, mode, budget)? {
             return Ok(Self::Planned(Box::new(PyColumnPlan::Pandas(Box::new(
                 plan,
             )))));
@@ -286,13 +288,14 @@ impl<'py> Inspected<'py> {
         }
         if crate::arrow::chunked_array_module(v)?.is_some() {
             let arrow_type = v.getattr("type")?;
-            let budget = crate::arrow::owned_column_budget(v, native_mode)?;
-            let contract = PlannedSource::new("chunked Arrow array", Layout::Any, budget)
+            let (input, price) = crate::arrow::inspect_owned_arrow(v, native_mode, budget, None)?;
+            let contract = PlannedSource::new("chunked Arrow array", Layout::Any, price)
                 .typed(v)
                 .with_mode(native_mode);
             return Ok(Self::Planned(Box::new(PyColumnPlan::ChunkedArrow {
                 value: v.clone(),
                 arrow_type,
+                input,
                 contract,
             })));
         }
@@ -441,14 +444,6 @@ fn array_like_layout(v: &Bound<'_, PyAny>) -> PyResult<Option<(NumpyKind, usize)
 }
 
 impl<'py> PyColumnPlan<'py> {
-    /// Plan the input `v` via [`Inspected::inspect_planned`].
-    pub(crate) fn inspect(
-        v: &Bound<'py, PyAny>,
-        mode: Option<FloatNaNMode>,
-    ) -> PyResult<Inspected<'py>> {
-        Inspected::inspect_planned(v, mode)
-    }
-
     /// This plan read as row labels: an untyped empty list, tuple, sequence or `range`
     /// labels no row as an empty integer index (the float64 an empty list reads as
     /// labels nothing); a dtype the input declares — float or bool, empty or not — is
@@ -637,6 +632,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 value,
                 arrow_type,
                 contract,
+                ..
             } => {
                 contract.check_type(value)?;
                 if !value.getattr("type")?.eq(arrow_type)? {
@@ -669,16 +665,8 @@ impl ColumnPlan for PyColumnPlan<'_> {
             Self::Arrow { py, input, options, .. } => py
                 .detach(|| input.into_column_in_budget(options, &mut budget, "Arrow import"))
                 .map_err(pyerr),
-            Self::ChunkedArrow {
-                value, contract, ..
-            } => crate::arrow::column_from_arrow_obj_in_budget(
-                &value,
-                BudgetImportOptions {
-                    copy: true,
-                    nan_to_na: contract.mode(),
-                },
-                &mut budget,
-            ),
+            Self::ChunkedArrow { value, input, contract, .. } =>
+                input.build(value.py(), contract.mode(), &mut budget, "Arrow import"),
             Self::PlainNdarray {
                 array,
                 contract,

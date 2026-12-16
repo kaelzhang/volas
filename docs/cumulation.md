@@ -512,7 +512,10 @@ stays UTC (matching pandas `.values`).
 
 Rust callers of `volas::time::aggregate_period` must supply a non-empty frame
 with a checked, strictly increasing, NaT-free DatetimeIndex and every bar in the
-same grid period. Invalid period inputs return `VolasError::Value`. For an empty
+same grid period. An incompatible index variant returns `VolasError::DType`
+(`DTypeError`, a `TypeError`, in Python). Invalid period inputs such as an
+empty batch to `aggregate_period`, disordered labels or incompatible timezone
+awareness return `VolasError::Value` (`ValueError` in Python). For an empty
 row selection, `Agg::reduce` returns a valid zero for `Agg::Count` and for
 `Agg::Sum` with `min_count=0`. Other empty selections produce `NA`.
 Out-of-range row positions are errors.
@@ -524,6 +527,9 @@ into it, instead of re-cumulating the whole frame each tick. `df.cumulate(tf)`
 returns such a frame (the forming period kept live), or build one directly with
 `DataFrame(data, time_frame=..., cumulators=...)` (requires a DatetimeIndex).
 
+Python time-frame construction and folding require a DatetimeIndex. An
+incompatible index kind raises `DTypeError` (a `TypeError`).
+
 An empty time-aware frame keeps the fine-bar column order, dtypes and time
 index through derivation and pickle round trips. The first append uses this raw
 schema for admission even when an aggregation changes the displayed dtype.
@@ -533,7 +539,10 @@ In Rust, live forming-bar state is owned by `volas::time::FormingBar` (`fold_bar
 `rollover`, `refold`). Use `Cumulator::from_frame_in_budget(&fine, tf, spec, &mut budget)`
 to ingest the initial datetime batch and reserve retained storage on the caller's
 ledger. `Cumulator::from_frame` uses the host physical memory limit. Both accept a
-valid zero-row datetime batch as the raw schema seed.
+valid zero-row datetime batch as the raw schema seed. From such a seed,
+`FormingBar::fold_bar` emits the first coarse row as `FoldOutcome::Updated`
+with `replaced_last_fine: false`. `FormingBar::rollover` can also open the
+first period and return its first coarse row.
 `Cumulator::append` validates the incoming schema and index before rejecting
 an empty batch. Once a schema is bound, appends may omit data columns. The
 omitted cells take the target column's dtype and are filled with `NA`.

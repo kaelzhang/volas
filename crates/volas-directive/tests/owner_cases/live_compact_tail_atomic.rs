@@ -143,7 +143,7 @@ fn a_declined_anchor_directory_leaves_compaction_unpublished() {
     let points = (0..count - 1)
         .map(|at| state_at(&frame, "cache", at, vec![1.0]))
         .collect();
-    frame.keep_computed_anchors_in("cache", points, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    frame.publish_anchor_batch_for_fixture("cache", points, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
 
     // The computed map reserves first, then the selected directory's workspace.
@@ -280,10 +280,11 @@ fn retain_tail_and_compact_tail_admit_2x_float_spare_before_allocating() {
         .is_ok());
 
     let (ret_res, _, ret_bytes) = measure_allocs(|| {
-        df_f64.frame().slice_rows(
+        df_f64.frame().slice_rows_in_budget(
             df_f64.height() - kept_f64,
             df_f64.height(),
             volas_core::SliceMode::LiveAppend,
+            &mut MemoryBudget::host_default(),
         )
     });
     assert!(matches!(ret_res, Err(VolasError::Memory(m)) if m.contains("physical memory")));
@@ -314,10 +315,11 @@ fn retain_tail_and_compact_tail_admit_2x_float_spare_before_allocating() {
     let mut df_f32 = LiveFrame::new(DataFrame::new(names_f32, cols_f32, None).unwrap()).unwrap();
 
     assert!(matches!(
-        df_f32.frame().slice_rows(
+        df_f32.frame().slice_rows_in_budget(
             df_f32.height() - kept_f32,
             df_f32.height(),
             volas_core::SliceMode::LiveAppend,
+            &mut MemoryBudget::host_default(),
         ),
         Err(VolasError::Memory(m)) if m.contains("physical memory")
     ));

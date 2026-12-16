@@ -172,15 +172,16 @@ pub(super) fn extend_chain_output(
     write_chain_output(&mut out[base..], span, position_at, value_at);
 }
 
-/// Stream `[positions][values][u32_validity_in_f64]` for `span` chain outputs from a float column.
+/// Stream `[positions][values][u32_validity_in_f64]` for `span` chain outputs.
 pub(super) fn column_chain_output<'a>(
     col: &'a volas_core::Column,
+    dtype: volas_core::DType,
     origin: usize,
     end: usize,
     span: usize,
 ) -> impl Iterator<Item = f64> + 'a {
     let start = end - span;
-    assert_eq!(col.dtype(), volas_core::DType::F64, "chain stages have float outputs");
+    assert_eq!(col.dtype(), dtype, "chain stage output does not match its specification");
     let positions = (start..end).map(move |row| (origin + row) as f64);
     let payload = (start..end).map(move |row| if col.is_valid(row) { col.get_f64(row) } else { 0.0 });
     let validity = (0..span.div_ceil(32)).map(move |word| {

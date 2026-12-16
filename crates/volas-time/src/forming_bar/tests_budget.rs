@@ -248,7 +248,6 @@ fn retained_bytes_matches_direct_measurement_after_rollover_and_update() {
     let current_bytes = DataFrame::allocated_storage_bytes_in_budget(
         agg.current().columns(), Some(agg.current().index()), &mut budget,
     ).unwrap();
-    let ops_bytes = (bars.width() as u128) * (std::mem::size_of::<(usize, usize, CombineOp)>() as u128);
     // Checkpoint has 2 branches (current + previous), each with 1 float Sum accumulator (Box<SliceSum>),
     // plus 3 distinct FoldText strings:
     // - tag in previous: 2048 bytes
@@ -265,12 +264,12 @@ fn retained_bytes_matches_direct_measurement_after_rollover_and_update() {
         + 2 * sum_acc_bytes
         + (2048 + 3072 + 1024)
         + 3 * (share_bytes::<String>() as u128);
-    let expected_total = bars_bytes + current_bytes + ops_bytes + expected_checkpoint;
+    let expected_total = bars_bytes + current_bytes + expected_checkpoint;
 
     assert_eq!(
         fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(),
         expected_total,
-        "retained_bytes must equal direct measurement: bars ({bars_bytes}) + current ({current_bytes}) + ops ({ops_bytes}) + checkpoint ({expected_checkpoint})",
+        "retained_bytes must equal direct measurement: bars ({bars_bytes}) + current ({current_bytes}) + checkpoint ({expected_checkpoint})",
     );
     assert_eq!(
         budget.committed(),
@@ -355,9 +354,8 @@ fn replacing_the_latest_tick_keeps_one_layout_and_two_funded_branches() {
     type Layout = (DType, CombineOp);
     let directory = 2 * size_of::<Layout>() + share_bytes::<Vec<Layout>>();
     let branches = 2 * (2 * size_of::<Entry>() + share_bytes::<Vec<Entry>>());
-    let operations = 2 * size_of::<(usize, usize, CombineOp)>();
     let payload = (3 * CAPACITY + 3) * size_of::<i64>();
-    let expected = (directory + branches + operations + payload) as u128;
+    let expected = (directory + branches + payload) as u128;
 
     let mut budget = MemoryBudget::host_default();
     let mut forming = FormingBar::from_bars(

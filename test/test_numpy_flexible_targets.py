@@ -168,3 +168,20 @@ def test_fixed_width_non_native_byte_order_is_kept():
     result = DataFrame({"a": [1, 2]}).to_numpy(dtype=">i4")
     assert result.dtype.str == ">i4"
     assert result.ravel().tolist() == [1, 2]
+
+
+def test_frame_row_series_and_exec_use_the_same_inferred_text_target():
+    from volas import NA
+
+    frame = DataFrame({"x": [2, NA]})
+    row = frame.iloc[1]
+    dtype = np.array([2], dtype=np.int64).astype("U").dtype
+    outputs = (frame.to_numpy(dtype="U", na_value="missing"),
+               frame["x"].to_numpy(dtype="U", na_value="missing"),
+               frame.exec("x", dtype="U", na_value="missing"))
+    for result in outputs:
+        assert result.dtype == dtype
+        assert result.ravel().tolist() == ["2", "missing"]
+    result = row.to_numpy(dtype="U", na_value="missing")
+    assert result.dtype == dtype
+    assert result.ravel().tolist() == ["missing"]

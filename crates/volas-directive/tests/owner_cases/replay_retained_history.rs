@@ -295,7 +295,7 @@ fn replay_starts_from_the_newest_available_checkpoint() {
     let node = parse("ema:5").unwrap();
     let values = execute(&raw, &node, Default::default()).unwrap();
     checkpoints::install_words(&mut df, "ema:5", &node, values, [None, None], Vec::new());
-    df.keep_computed_anchors_in(
+    df.publish_anchor_batch_for_fixture(
         "ema:5",
         vec![checkpoints::rebind(&df, &node, capture(&raw, &node, 512, Default::default()).unwrap().unwrap(),)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     {

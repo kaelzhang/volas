@@ -2,7 +2,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use volas_core::{Column, DataFrame};
-use volas_directive::{advance_cached_in_budget, live::LiveFrame, parse, PreparedCache};
+use volas_directive::{live::LiveFrame, parse, PreparedCache};
 
 struct Counter;
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -60,7 +60,9 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
     let node = volas_directive::bind_frame(&parse(d).unwrap(), &|name| frame.frame().has_column(name)).unwrap();
     PreparedCache::prepare_in(&frame, &node, d, 0, Default::default(), &mut budget).unwrap().publish_in(&mut frame, &mut budget).unwrap();
     frame.append_rows(&df.slice_data(height - 2, height - 1).unwrap(), &mut budget).unwrap();
-    assert!(advance_cached_in_budget(&mut frame, d, &node, (height - 2, 0), None, &mut budget).unwrap().is_some());
+    let (published, result) = frame.refresh_cached_reporting(Some(d), &mut budget);
+    result.unwrap();
+    assert!(published);
     let mut same_budget = (!fresh_caller).then_some(budget);
     let incoming = df.slice_data(height - 1, height).unwrap();
     let expected = volas_directive::execute(&df, &node, Default::default()).unwrap();
@@ -75,9 +77,10 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
         } else {
             &mut volas_core::MemoryBudget::host_default()
         };
-        let step = advance_cached_in_budget(&mut frame, d, &node, (height - 1, 0), None, step_budget);
+        let (published, result) = frame.refresh_cached_reporting(Some(d), step_budget);
         ENABLED.store(false, Ordering::Relaxed);
-        assert!(step.unwrap().is_some(), "{d}");
+        result.unwrap();
+        assert!(published, "{d}");
         let value = frame.frame().column(d).unwrap().slice(height - 1, height).unwrap();
         assert!(value.equals(&expected.slice(height - 1, height).unwrap()), "{d}");
     }
@@ -86,7 +89,7 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
 
 // One test owns the process-wide counter; test harness threads do no measured work.
 #[test]
-fn single_row_allocation_budget() {
+fn refreshing_one_cached_row_allocates_nothing() {
     for fresh_caller in [false, true] {
         for d in ["ema:20", "ma:20", "rsi:14", "atr:14", "ma:20,1", "ma:20,3",
             "ema:20@(close+open)", "ema:20|f32", "ema:20|missing", "crsi:3,2,5|tail",

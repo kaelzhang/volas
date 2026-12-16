@@ -277,19 +277,11 @@ fn flow(
     policy: NanPolicy,
     workspace: &AdmittedWorkspace,
 ) -> Result<Option<f64>> {
-    let Some(values @ [high, low, close, volume]) = input.read([0, 1, 2, 3], policy)? else {
+    let Some(values) = input.read([0, 1, 2, 3], policy)? else {
         return Ok(None);
     };
-    if values.iter().any(|value| value.is_nan()) {
-        return Ok(Some(f64::NAN));
-    }
-    if high <= low {
-        return Ok(Some(0.0));
-    }
-    let ieee = || ((close - low) - (high - close)) / (high - low) * volume;
-    if values.iter().any(|value| value.is_infinite()) {
-        return Ok(Some(ieee()));
-    }
-    let spill = crate::admission::admit_wide_spill(1, workspace, 0)?;
-    money_flow_volume_in(values, workspace, || Ok(&spill)).map(Some)
+    let spill = std::cell::OnceCell::new();
+    money_flow_volume_in(values, workspace, || {
+        crate::admission::lazy_sum_recovery(&spill, 1, workspace, 0)
+    }).map(Some)
 }

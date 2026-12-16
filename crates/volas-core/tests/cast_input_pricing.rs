@@ -147,3 +147,30 @@ fn readable_text_matches_built_plan() {
     assert_eq!(plan_astype_unbuilt(Some(DType::Utf8), 1, DType::Utf8, None), ColumnOpAction::ZeroCopy);
     assert!(text.astype(CastTarget::DType(DType::Utf8)).unwrap().equals(&text));
 }
+
+#[test]
+fn signed_integer_casts_report_invalid_tails_before_range_overflow() {
+    for dtype in [DType::I32, DType::I64] {
+        let target = CastTarget::DType(dtype);
+        for sign in ["", "+", "-"] {
+            for tail in ["x", "９", " 0", ".0", "+"] {
+                let token = format!("{sign}99999999999999999999999{tail}");
+                let source = Column::str(vec![token]);
+                let error = source.astype(target).unwrap_err();
+                assert!(matches!(error, VolasError::InvalidCastValue(_)), "{dtype}: {error}");
+            }
+            let source = Column::str(vec![format!(" {sign}99999999999999999999999 ")]);
+            let error = source.astype(target).unwrap_err();
+            assert!(matches!(error, VolasError::Overflow(_)), "{dtype}: {error}");
+        }
+        let source = Column::str_from_options([None, Some(" ".into()), Some(" +42 ".into()), Some("-12".into())]);
+        let out = source.astype(target).unwrap();
+        assert_eq!(out.dtype(), dtype);
+        assert_eq!(out.validity_mask(true).unwrap(), [false, false, true, true]);
+        match out.view() {
+            volas_core::ColumnView::I32(values, _) => assert_eq!(&values[2..], &[42, -12]),
+            volas_core::ColumnView::I64(values, _) => assert_eq!(&values[2..], &[42, -12]),
+            _ => panic!("expected signed integer output"),
+        }
+    }
+}

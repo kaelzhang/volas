@@ -3,7 +3,7 @@ fn retained_point(
 ) -> volas_core::Result<Option<super::Checkpoint>> {
     budget.transient(|scope| {
         frame.admit_current_in(scope)?;
-        Ok(super::stage_checkpoint_for_retention_in(frame, name, at, keep_from, scope)?
+        Ok(frame.stage_checkpoint_for_retention_in(name, at, keep_from, scope)?
             .map(|(point, _)| point))
     })
 }
@@ -125,7 +125,7 @@ mod cache_policy_tests {
         let anchor = source.computed_anchors_ref(text).unwrap().nearest(1100).unwrap();
         assert_eq!(anchor.at, 1023);
         let directive = source.computed_directive(text).unwrap();
-        assert_eq!(checkpoint_raw_start(directive, &anchor).unwrap(), Some(17));
+        assert_eq!(anchor.raw_start_required(directive).unwrap(), Some(17));
 
         let sliced = source
             .slice_rows(1083, 1550, &mut volas_core::MemoryBudget::host_default())
@@ -140,7 +140,7 @@ mod cache_policy_tests {
 
         let sealed = super::retained_point(&nested, text, nested.origin() - 1, nested.origin(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
         assert_eq!(sealed.at + 1, nested.origin());
-        assert_eq!(checkpoint_raw_start(directive, &sealed).unwrap(), None);
+        assert_eq!(sealed.raw_start_required(directive).unwrap(), None);
     }
 }
 
@@ -148,6 +148,7 @@ mod cache_policy_tests {
 mod checkpoint_sharing_tests {
     use super::super::*;
     use crate::checkpoint_fixtures::{binding, retained, with_origin};
+    use crate::live::CarriedStates;
     use volas_core::{Column, MemoryBudget, VolasError};
 
     fn checkpoint_at(frame: &LiveFrame, name: &str, at: usize) -> volas_core::Result<Option<Checkpoint>> {
@@ -157,7 +158,7 @@ mod checkpoint_sharing_tests {
 
     fn states_at(frame: &LiveFrame, name: &str, end: usize) -> volas_core::Result<Option<CarriedStates>> {
         MemoryBudget::host_default().transient(|scope| {
-            Ok(stage_states_at_in(frame, name, end, scope)?.map(|(states, _)| states))
+            Ok(frame.stage_states_at_in(name, end, scope)?.map(|(states, _)| states))
         })
     }
 
@@ -233,7 +234,7 @@ mod checkpoint_sharing_tests {
             crate::live::active_boundary_fixtures::seed(&mut source, text, boundary, &mut volas_core::MemoryBudget::host_default())
         }.unwrap();
         let pending = checkpoint_for_retention(&source, text, 511, 60).unwrap().unwrap();
-        assert_eq!(checkpoint_raw_start(source.computed_directive(text).unwrap(), &pending).unwrap(), Some(60));
+        assert_eq!(pending.raw_start_required(source.computed_directive(text).unwrap()).unwrap(), Some(60));
 
         let mut snapshot = source.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
         snapshot.origin = 60;
@@ -249,7 +250,7 @@ mod checkpoint_sharing_tests {
 
         let sealed = checkpoint_for_retention(&tail, text, 511, 100).unwrap().unwrap();
         assert_eq!(sealed.binding().covered, 0..512);
-        assert_eq!(checkpoint_raw_start(tail.computed_directive(text).unwrap(), &sealed).unwrap(), Some(100));
+        assert_eq!(sealed.raw_start_required(tail.computed_directive(text).unwrap()).unwrap(), Some(100));
         assert!(tail.computed_pending_checkpoint(text, 511).is_some());
     }
 
@@ -286,11 +287,9 @@ mod checkpoint_sharing_tests {
         }.unwrap();
         MemoryBudget::host_default().transient(|budget| -> volas_core::Result<()> {
             frame.admit_current_in(budget)?;
-            let history = History::for_column(&frame, "ema:5").unwrap();
-            let rows = history.rows_with_lead_in(budget)?;
-            let history = history.over_rows(rows).unwrap();
+            let history = frame.replay_history("ema:5").unwrap();
             let ws = budget.workspace("test");
-            let nearest = history.nearest_in(Frame::live(history.rows.as_ref(), &ws).with_proof(&frame), 600)?.unwrap();
+            let nearest = history.nearest_in(Frame::live(&frame, &ws), 600)?.unwrap();
             assert!(std::ptr::eq(&*nearest, frame.computed_checkpoint("ema:5").unwrap()));
             Ok(())
         }).unwrap();
@@ -384,15 +383,15 @@ mod checkpoint_sharing_tests {
         let mut tiny = LiveFrame::new(DataFrame::from_columns(vec![], vec![], 1).unwrap()).unwrap();
         crate::checkpoint_fixtures::install_words(&mut tiny, deferred, &dnode, Column::f64(vec![1.0]), [None, None], Vec::new());
         let anchors = tiny.computed_anchors_ref(deferred).unwrap();
-        let history = History { node: &dnode, name: deferred, frame: &huge, since: 0, anchors, options: Default::default() };
+        let history = ReplayHistory { node: &dnode, since: 0, anchors, kept: None };
         let mut budget = volas_core::MemoryBudget::host_default();
-        let rows = history.rows_with_lead_in(&mut budget).unwrap();
-        let ready = history.over_rows(rows).unwrap();
         let ws = budget.workspace("test");
+        let input = Frame::live(&huge, &ws);
         assert!(matches!(crate::exec_resume::initial_state::capture_prefix(
-            Frame::live(ready.rows.as_ref(), &ws).with_options(ready.history.options), &dnode, over_work,
+            input, &dnode, over_work,
         ), Err(VolasError::Memory(_))));
-        assert!(matches!(ready.at(over_work - 1), Err(VolasError::Memory(_))));
+        assert!(matches!(history.stage_at_in_budget(input, input, over_work - 1, &mut budget),
+            Err(VolasError::Memory(_))));
 
         // Semantic decline paths in over_lead and live_at return Ok(None).
         let mut dropped = with_origin(
@@ -537,7 +536,7 @@ mod covered_mavp_tests {
 
 #[test]
 fn unanchored_staging_declines_a_span_beyond_the_anchor_interval() {
-    use super::{stage_states_at_in, LiveFrame};
+    use super::LiveFrame;
     use crate::live::ANCHOR_SPACING;
     use volas_core::{Column, DataFrame, MemoryBudget};
 
@@ -563,7 +562,7 @@ fn unanchored_staging_declines_a_span_beyond_the_anchor_interval() {
         position, text, None, Some((node, reach, text.into(), Default::default())), 0, &mut budget,
     ).unwrap();
     assert!(frame.computed_anchors_ref(text).unwrap().nearest(usize::MAX).is_none());
-    assert!(stage_states_at_in(&frame, text, len, &mut budget).unwrap().is_none());
+    assert!(frame.stage_states_at_in(text, len, &mut budget).unwrap().is_none());
 }
 
 #[test]
@@ -593,7 +592,7 @@ fn a_rebound_anchor_prices_its_proof_once_and_reuses_funded_words() {
             live.admit_current_in(scope)?;
             let workspace = scope.workspace("anchor replay");
             let input = Frame::new(rows, &workspace).with_origin(live.origin());
-            stage_checkpoint_at_in(&live, name, input, at, scope)
+            live.stage_checkpoint_at_in(name, input, at, scope)
         }).unwrap().unwrap();
         assert_eq!(staged.point.state.as_ref().unwrap().as_ptr(), words);
         assert!(staged.anchors.is_empty());

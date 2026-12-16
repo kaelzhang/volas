@@ -158,3 +158,82 @@ def test_binop_promotion_tripwire():
     assert (A.series("f32", "N0") + A.series("i32", "N0")).dtype == "float64"  # int forces wide float
     b = volas.DataFrame({"x": [True, False, True]})["x"]
     assert (b + b).dtype == "bool"                                             # vs pandas int
+
+
+@pytest.mark.parametrize(("op", "expected", "dtype"), [
+    (operator.add, [13, 24, 37], "int64"),
+    (operator.sub, [7, 16, 23], "int64"),
+    (operator.mul, [30, 80, 210], "int64"),
+    (operator.truediv, [10 / 3, 5, 30 / 7], "float64"),
+    (operator.floordiv, [3, 5, 4], "int64"),
+    (operator.lt, [False, False, False], "bool"),
+    (operator.gt, [True, True, True], "bool"),
+    (operator.and_, [2, 4, 6], "int64"),
+    (operator.or_, [11, 20, 31], "int64"),
+    (operator.xor, [9, 16, 25], "int64"),
+])
+def test_real_array_operand_values_and_series_labels(op, expected, dtype):
+    series = volas.DataFrame({"x": [10, 20, 30]}, index=["a", "b", "c"])["x"]
+    rhs = np.array([3, 4, 7], dtype="int64")
+    result = op(series, rhs)
+    assert result.to_list() == expected
+    assert result.dtype == dtype
+    assert result.index.tolist() == ["a", "b", "c"]
+    if op is operator.sub:
+        assert (rhs - series).to_list() == [-7, -16, -23]
+
+
+def test_array_operators_admit_rhs_and_result_at_the_same_peak(host_cap_library):
+    from test.host_cap import run_capped
+    import os
+
+    pages = 131_072 // os.sysconf("SC_PAGE_SIZE")
+    rc, _, stderr, _, killed = run_capped("""
+        import numpy as np
+        import pytest
+
+        n = 15000
+        array = np.arange(n, dtype="int64")
+        series = volas.DataFrame({"value": array})["value"]
+        assert array.nbytes < cap < array.nbytes + n
+        for apply in (
+            lambda: series + array, lambda: array - series, lambda: series * array,
+            lambda: series / (array + 1), lambda: series // (array + 1),
+            lambda: series == array, lambda: series != array, lambda: series < array,
+            lambda: series <= array, lambda: series > array, lambda: series >= array,
+            lambda: series & array, lambda: series | array, lambda: series ^ array,
+        ):
+            with pytest.raises(MemoryError):
+                apply()
+        assert series.iat[0] == 0 and series.iat[-1] == 14999
+    """, host_cap_library, pages=pages)
+    assert rc == 0 and not killed, stderr
+
+
+def test_between_keeps_the_lower_comparison_during_the_upper_comparison(host_cap_library):
+    from test.host_cap import run_capped
+    import os
+
+    pages = 114_688 // os.sysconf("SC_PAGE_SIZE")
+    rc, _, stderr, _, killed = run_capped("""
+        import numpy as np
+        import pytest
+
+        n = 12000
+        left = np.full(n, 2., dtype="float64")
+        right = np.full(n, 4., dtype="float64")
+        series = volas.DataFrame({"value": np.arange(n, dtype="float64")})["value"]
+        assert right.nbytes + n < cap < right.nbytes + 2 * n
+        assert (series >= left).iat[2]
+        assert (series <= right).iat[4]
+        with pytest.raises(MemoryError):
+            series.between(left, right)
+
+        sample = volas.DataFrame({"value": [2., 3., None, 5.]}, index=[11, 13, 17, 19])["value"]
+        result = sample.between(np.array([2., 1., 0., 0.]), np.array([7., 3., 5., 4.]),
+                                inclusive="right")
+        assert result.dtype == "bool"
+        assert result.to_list() == [False, True, volas.NA, False]
+        assert result.index.tolist() == [11, 13, 17, 19]
+    """, host_cap_library, pages=pages)
+    assert rc == 0 and not killed, stderr

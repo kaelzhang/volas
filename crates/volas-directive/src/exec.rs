@@ -34,6 +34,7 @@ pub fn execute(df: &DataFrame, node: &Ast, options: IndicatorOptions) -> Result<
 }
 
 /// Execute a directive node against `df` within the caller's `budget`.
+#[cfg(test)]
 pub(crate) fn execute_in(df: &DataFrame, node: &Ast, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
     execute_with_resident_in(df, node, options, 0, budget)
 }
@@ -57,13 +58,11 @@ pub fn execute_with_resident_in(
     execute_frame_in(Frame::new(df, &ws).with_options(options), &node, resident, budget)
 }
 
-/// Validate the integer domain of visible indicator operands before narrowing
-/// the execution range. Unread declaration slots do not participate.
+/// Admit visible indicator operands before narrowing the execution range.
+/// Each instruction resolves its static operands before checking row precision.
 pub(crate) fn validate_visible_indicator_inputs(
     df: &DataFrame, node: &BoundNode, rows: std::ops::Range<usize>, origin: usize,
 ) -> Result<()> {
-    use volas_core::numeric::{in_f64_domain, outside_f64_domain};
-
     match node {
         Node::Unary { operand, .. } => validate_visible_indicator_inputs(df, operand, rows, origin),
         Node::Binary { left, right, .. } => {
@@ -72,28 +71,32 @@ pub(crate) fn validate_visible_indicator_inputs(
         }
         _ => {
             let Some(cmd) = crate::exec_resume::as_command(node) else { return Ok(()); };
-            for slot in cmd.args.spec.read_slots_range() {
-                let name = match operand(&cmd.series, slot) {
-                    Some(Node::Data(name)) => name.as_str(),
+            let spec = &cmd.args.spec;
+            let mut inputs = [None; crate::operands::SLOTS];
+            for (slot, default) in spec.series.iter().enumerate() {
+                let column = match operand(&cmd.series, slot) {
+                    Some(Node::Data(name)) => crate::operands::input_column(df, name)?,
                     Some(input) => {
                         validate_visible_indicator_inputs(df, input, rows.clone(), origin)?;
                         continue;
                     }
-                    None => cmd.args.spec.series[slot],
-                };
-                let column = crate::operands::input_column(df, name)?;
-                if cmd.name == "increase" {
-                    continue;
-                }
-                if let Some(values) = column.as_i64() {
-                    for row in rows.clone() {
-                        if column.is_valid(row) && !in_f64_domain(values[row]) {
-                            return Err(volas_compute::resume::input_error_at_row(
-                                outside_f64_domain(values[row], "an indicator"), origin + row,
-                            ));
-                        }
+                    None if default.is_empty() => {
+                        return Err(VolasError::Directive(format!("series argument #{slot} is required")));
                     }
+                    None => crate::operands::input_column(df, default)?,
+                };
+                require_numeric(column)?;
+                inputs[slot] = Some(column);
+            }
+            let mut columns = inputs[spec.precision_slots()].iter().copied().flatten();
+            if let Some(first) = columns.next() {
+                let mut scan = [first; crate::operands::SLOTS];
+                let mut count = 1;
+                for column in columns {
+                    scan[count] = column;
+                    count += 1;
                 }
+                volas_compute::validate_f64_inputs_in_range(&scan[..count], rows, origin)?;
             }
             Ok(())
         }
@@ -101,22 +104,24 @@ pub(crate) fn validate_visible_indicator_inputs(
 }
 
 /// Check clock capabilities for the normalized commands before admission.
-pub(crate) fn validate_clocks(df: Frame<'_>, node: &BoundNode) -> Result<()> {
+pub(crate) fn validate_clocks(
+    df: &DataFrame, options: IndicatorOptions, node: &BoundNode,
+) -> Result<()> {
     match node {
         Node::Command(cmd) if cmd.args.slot.is_none() => {
-            special::validate_clocks(&bound(cmd), df.options())?;
-            cmd.series.iter().try_for_each(|operand| validate_clocks(df, operand))
+            special::validate_clocks(&bound(cmd), options)?;
+            cmd.series.iter().try_for_each(|operand| validate_clocks(df, options, operand))
         }
         Node::Name(name) if !name.is_empty() && !df.has_column(name) => {
             match crate::bind::bind_bare(name) {
-                Ok(cmd) => special::validate_clocks(&bound(&cmd), df.options()),
+                Ok(cmd) => special::validate_clocks(&bound(&cmd), options),
                 Err(_) => Ok(()),
             }
         }
-        Node::Unary { operand, .. } => validate_clocks(df, operand),
+        Node::Unary { operand, .. } => validate_clocks(df, options, operand),
         Node::Binary { left, right, .. } => {
-            validate_clocks(df, left)?;
-            validate_clocks(df, right)
+            validate_clocks(df, options, left)?;
+            validate_clocks(df, options, right)
         }
         _ => Ok(()),
     }
@@ -124,7 +129,7 @@ pub(crate) fn validate_clocks(df: Frame<'_>, node: &BoundNode) -> Result<()> {
 
 #[inline(never)]
 pub(crate) fn execute_frame_in(frame: Frame<'_>, node: &Ast, resident: u128, budget: &mut MemoryBudget) -> Result<Column> {
-    validate_clocks(frame, node.node())?;
+    validate_clocks(frame.data(), frame.options(), node.node())?;
     let resident = resident.saturating_add(frame.resident());
     if resident == 0 {
         if let Some(result) = execute_borrowed_batch(frame, node.node(), budget) {
@@ -312,7 +317,6 @@ pub(crate) use batch::execute_inputs;
 pub use crate::exec_resume::{
     checkpoint_cached, checkpoint_history_start_is_valid, checkpoint_history_start_matches,
     checkpoint_key, checkpoint_raw_columns,
-    replay_live_in_budget,
     WithCheckpoints, WithStates,
 };
 #[doc(hidden)]

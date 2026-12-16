@@ -9,7 +9,7 @@ use volas_directive::live::{BoundedOptions, Derivation, LiveFrame, TfDerivation}
 use volas_time::FormingBar;
 
 use crate::coerce::parse_cast_target;
-use crate::convert::index_values;
+use crate::convert::index_values_in;
 use crate::errors::pyerr;
 use crate::frame::PyDataFrame;
 use crate::frame_bounded::LookbackBound;
@@ -129,25 +129,22 @@ impl PyDataFrame {
         )
     }
 
-    /// Tag the index's zone directly (interop-internal): `from_pandas` imports a
-    /// tz-aware pandas index whose instants are ALREADY true UTC, so the zone is
-    /// attached without the naive-guard that protects user-facing `tz_convert`.
-    pub(crate) fn _set_index_tz(&self, py: Python<'_>, tz: &str) -> PyResult<PyDataFrame> {
-        let tzv = crate::timezone::parse(py, tz)?;
-        self.derive_new_series(self.data_view(&mut volas_core::MemoryBudget::host_default())?.set_index_tz(tzv).map_err(pyerr)?, TfDerivation::Drop)
-    }
-
     /// Change the index display / matching tz without moving any instant (pandas
     /// `tz_convert`). Returns a new frame.
     pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tzv = tz_from_py(tz)?;
         let mut budget = volas_core::MemoryBudget::host_default();
-        let inner = self.data_view(&mut budget)?.tz_convert(tzv.clone()).map_err(pyerr)?;
+        let mut scope = budget.scope();
+        let inner = self.data_view(&mut scope)?.tz_convert(tzv.clone()).map_err(pyerr)?;
+        let bytes = scope.added_bytes();
+        let credit = (bytes != 0).then(|| {
+            volas_core::MemoryReservation::hold_plan_bytes(&mut scope, bytes, "visible frame")
+        }).transpose().map_err(pyerr)?;
         self.derive_new_series_in(
             inner,
             TfDerivation::Rezone(&|bars, _| bars.tz_convert(tzv.clone())),
-            None,
-            &mut budget,
+            credit,
+            &mut scope,
         )
     }
 
@@ -197,7 +194,9 @@ impl PyDataFrame {
     ///     numpy.ndarray
     #[getter]
     pub(crate) fn index<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        index_values(py, &*self.meta().labels().index()?)
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let index = self.meta().labels().index_in(&mut budget)?;
+        index_values_in(py, &index, &budget)
     }
 
     // The indexers hold a live reference to this frame (`Py<PyDataFrame>`), not a
@@ -595,10 +594,11 @@ impl PyDataFrame {
         let df = match cast_target {
             None => df,
             Some(target) => {
-                let base = df.data_frame().map_err(pyerr)?;
+                let mut projection = budget.scope();
+                let base = df.data_frame_in(&mut projection).map_err(pyerr)?;
                 let targets: Vec<(usize, volas_core::CastTarget)> =
                     (0..base.width()).map(|pos| (pos, target)).collect();
-                let (cast, bytes) = budget.transient(|scope| {
+                let (cast, bytes) = projection.transient(|scope| {
                     let cast = base.cast_columns(&targets, scope)?;
                     let bytes = DataFrame::allocated_storage_bytes_in_budget(
                         cast.columns(), Some(cast.index().as_ref()), scope,
@@ -606,6 +606,7 @@ impl PyDataFrame {
                     Ok::<_, VolasError>((cast, bytes))
                 }).map_err(pyerr)?;
                 drop(base);
+                drop(projection);
                 drop(df);
                 if let Some(credit) = &mut reservation {
                     credit.try_resize(&mut budget, cast.height(), bytes, "cast frame bytes")
@@ -620,9 +621,10 @@ impl PyDataFrame {
         };
         if let Some(tf_obj) = time_frame {
             let frame = resolve_time_frame(tf_obj)?;
-            let data = df.data_frame().map_err(pyerr)?;
+            let mut projection = budget.scope();
+            let data = df.data_frame_in(&mut projection).map_err(pyerr)?;
             let spec = build_agg_spec_for(cumulators, &data, |_| false)?.with_reduction_options(reduction_options);
-            let tf = FormingBar::seeded(frame, spec, &data, &mut budget).map_err(pyerr)?;
+            let tf = FormingBar::seeded(frame, spec, &data, &mut projection).map_err(pyerr)?;
             let df = if data.height() == 0 {
                 let mut tabular = if df.has_computed() {
                     data.into_owned()
@@ -636,6 +638,7 @@ impl PyDataFrame {
                 drop(data);
                 df
             };
+            drop(projection);
             return Self::from_parts(df, Some(Box::new(tf))).bounded(bounds, reservation, &mut budget);
         }
         if cumulators.is_some() {
@@ -643,8 +646,9 @@ impl PyDataFrame {
         }
         let tf = match tf {
             Some(mut t) if has_index || cast_target.is_some() => {
-                let data = df.data_frame().map_err(pyerr)?;
-                *t = t.reseeded(&data, &mut budget).map_err(pyerr)?;
+                let mut projection = budget.scope();
+                let data = df.data_frame_in(&mut projection).map_err(pyerr)?;
+                *t = t.reseeded(&data, &mut projection).map_err(pyerr)?;
                 Some(t)
             }
             tf => tf,

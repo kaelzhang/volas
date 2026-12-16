@@ -171,7 +171,6 @@ pub(super) fn coppock_row<const COMPLETE: bool>(
     workspace: &AdmittedWorkspace,
     live: u128,
 ) -> volas_core::Result<Option<f64>> {
-    crate::column_kernel::period(w)?;
     if row >= close.len() || state.len() != WMA_STATE || next.len() != WMA_STATE {
         return Ok(None);
     }
@@ -257,6 +256,35 @@ pub(crate) fn coppock_checkpoint_matches(
         }
     }
     gaps == bad && expected.matches_sum(sum) && expected_weighted.matches_sum(weighted)
+}
+
+pub(crate) fn coppock_rebuild(
+    period: usize, lags: [usize; 2], end: usize, close: impl Fn(usize) -> f64,
+    previous_count: usize, skipped: usize, words: &mut [f64],
+) {
+    let term = |row| coppock_term(&|lag, j| coppock_roc(&close, lag, j), lags, row);
+    let start = end.saturating_sub(period);
+    let count = if previous_count == 0 {
+        (start..end).find(|&row| term(row).is_finite()).map_or(0, |row| end - row)
+    } else {
+        previous_count.saturating_add(skipped).min(period)
+    };
+    let mut plain = crate::raw::exact_average::Numerator::default();
+    let mut weighted = crate::raw::exact_average::Numerator::default();
+    let mut bad = 0;
+    for (index, row) in (end - count..end).enumerate() {
+        let value = term(row);
+        if value.is_finite() {
+            plain.add_product(value, 1);
+            weighted.add_product(value, index + 1);
+        } else {
+            bad += 1;
+        }
+    }
+    words[..2].copy_from_slice(&plain.csum().state());
+    words[2..4].copy_from_slice(&weighted.csum().state());
+    words[4] = bad as f64;
+    words[5] = count as f64;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -425,12 +453,12 @@ pub(crate) fn vr_term_at(at: impl Fn(usize) -> [f64; 2], row: usize) -> [f64; 3]
     vr_bar::<false>(close, at(row - 1)[0], volume)
 }
 
-pub(crate) fn wvad_checkpoint_matches(
-    period: usize, seen: usize, bar: impl Fn(usize) -> [f64; 5], state: &[f64],
+pub(crate) fn wvad_checkpoint(
+    period: usize, seen: usize, bar: impl Fn(usize) -> [f64; 5], state: crate::guard::SlideRecord<'_>,
 ) -> bool {
     use volas_numeric::{quotient::QuotientSum, wide::Wide};
-    crate::resume::ring::rolling::matches_fallible_slide(
-        state, crate::guard::Order::AddReadDrop, period, seen, |row| {
+    state.check_fallible(
+        crate::guard::Order::AddReadDrop, period, seen, |row| {
             let reads @ [o, h, l, c, v] = bar(row);
             let value = wvad_plain::<false>(reads);
             if value.is_finite() {
@@ -442,11 +470,4 @@ pub(crate) fn wvad_checkpoint_matches(
             QuotientSum::try_project_weighted_ratio(&location, &range, Wide::of(v), &crate::admission::INLINE_SPILL).ok().map(|term| [term])
         },
     )
-}
-
-pub fn vr_state_admits(n: usize, state: &[f64]) -> bool {
-    state.len() == 3 * SMA_STATE
-        && state
-            .chunks_exact(SMA_STATE)
-            .all(|w| Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, w).is_some())
 }

@@ -20,21 +20,21 @@ fn materializing_checks_coexisting_outputs_before_pricing_text() {
     let columns = (2 * std::mem::size_of::<Column>()) as u128;
     let closing = columns + 4 * 8 + 4 * 8 + 8;
     let raw_open = columns + 2 * 8 + 3 * 8 + 2;
-    let endpoints = (columns + 2 * 8 + 1)
-        + 8
-        + (2 * std::mem::size_of::<(usize, usize, volas_core::CombineOp)>()) as u128;
+    // One aggregate frame and its index share the source layout.
+    let endpoints = columns + 2 * 8 + 1 + 8;
     let floor = closing + raw_open + endpoints;
     let committed = 13;
     let mut insufficient = MemoryBudget::with_cap(Some((committed + floor - 1) as u64));
     { let mut scope = insufficient.scope(); scope.charge_persistent(1, committed, ROLE).unwrap(); scope.commit(); }
+    let result = CumulatePlan::new(&raw, &runs, &spec, true, &mut insufficient);
     assert!(matches!(
-        CumulatePlan::new(&raw, &runs, &spec, true, &insufficient),
+        &result,
         Err(VolasError::Memory(message)) if message.contains(&format!("{} bytes exceed", committed + floor))
-    ));
+    ), "{:?}", result.err());
     assert_eq!(insufficient.committed(), committed);
 
     let mut exact_floor = MemoryBudget::with_cap(Some(floor as u64));
-    let plan = CumulatePlan::new(&raw, &runs, &spec, true, &exact_floor).unwrap();
+    let plan = CumulatePlan::new(&raw, &runs, &spec, true, &mut exact_floor).unwrap();
     assert!(matches!(
         plan.execute(&mut exact_floor, &spec, TimeFrame::Sec1, &Tz::Utc),
         Err(VolasError::Memory(message)) if message.contains("memory budget")
@@ -59,7 +59,7 @@ fn closing_and_both_open_checkpoints_share_one_budget() {
     let mut planning = MemoryBudget::host_default();
     let runs = PeriodRuns::new(&keys, TimeFrame::Sec1, &Tz::Utc, &mut planning).unwrap();
     let mut measured = MemoryBudget::host_default();
-    CumulatePlan::new(&raw, &runs, &spec, true, &measured)
+    CumulatePlan::new(&raw, &runs, &spec, true, &mut measured)
         .unwrap()
         .execute(&mut measured, &spec, TimeFrame::Sec1, &Tz::Utc)
         .unwrap();
@@ -67,7 +67,7 @@ fn closing_and_both_open_checkpoints_share_one_budget() {
 
     let mut insufficient = MemoryBudget::with_cap(Some(bytes - 1));
     assert!(matches!(
-        CumulatePlan::new(&raw, &runs, &spec, true, &insufficient)
+        CumulatePlan::new(&raw, &runs, &spec, true, &mut insufficient)
             .unwrap()
             .execute(&mut insufficient, &spec, TimeFrame::Sec1, &Tz::Utc),
         Err(VolasError::Memory(message)) if message.contains("memory budget")
@@ -75,7 +75,7 @@ fn closing_and_both_open_checkpoints_share_one_budget() {
     assert_eq!(insufficient.committed(), 0);
 
     let mut exact = MemoryBudget::with_cap(Some(bytes));
-    let (closed, open, aggregate) = CumulatePlan::new(&raw, &runs, &spec, true, &exact)
+    let (closed, open, aggregate) = CumulatePlan::new(&raw, &runs, &spec, true, &mut exact)
         .unwrap()
         .execute(&mut exact, &spec, TimeFrame::Sec1, &Tz::Utc)
         .unwrap();
@@ -352,7 +352,7 @@ fn incremental_matches_one_shot() {
     let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
     for i in 0..df.height() {
-        cum.append(&df.slice_rows(i, i + 1, SliceMode::ReadOnly).unwrap(), &mut budget)
+        cum.append(&df.slice_rows_in_budget(i, i + 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut budget)
             .unwrap();
     }
     assert!(cum.frame(&mut budget).unwrap().equals(&one_shot));
@@ -364,7 +364,7 @@ fn cumulator_empty_then_open_only() {
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
     assert_eq!(cum.frame(&mut budget).unwrap().height(), 0);
     assert!(cum.last(&mut budget).unwrap().is_none());
-    cum.append(&sample().slice_rows(0, 2, SliceMode::ReadOnly).unwrap(), &mut budget)
+    cum.append(&sample().slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut budget)
         .unwrap();
     assert!(cum.last(&mut budget).unwrap().is_some());
     assert_eq!(cum.frame(&mut budget).unwrap().height(), 1);
@@ -408,9 +408,9 @@ fn closed_periods_accumulate_across_calls() {
     let df = sample();
     let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv());
-    cum.append(&df.slice_rows(0, 3, SliceMode::ReadOnly).unwrap(), &mut budget)
+    cum.append(&df.slice_rows_in_budget(0, 3, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut budget)
         .unwrap();
-    cum.append(&df.slice_rows(3, 6, SliceMode::ReadOnly).unwrap(), &mut budget)
+    cum.append(&df.slice_rows_in_budget(3, 6, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut budget)
         .unwrap();
     assert!(cum
         .frame(&mut budget)

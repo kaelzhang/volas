@@ -283,12 +283,7 @@ pub struct Strftime<'a> {
 }
 
 impl<'a> Strftime<'a> {
-    /// Compile once. Validation stays at the first non-NaT value, as on the scalar path.
-    pub fn new(fmt: &'a str) -> Self {
-        Self::new_in_budget(fmt, &crate::MemoryBudget::host_default()).expect("strftime format tokens")
-    }
-
-    pub(crate) fn new_in_budget(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Self> {
+    pub fn new_in_budget(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Self> {
         Ok(Self::compiled(fmt, tokens_in_budget(fmt, budget, "strftime format tokens")?))
     }
 
@@ -354,17 +349,26 @@ impl<'a> Strftime<'a> {
 
     /// Format one value with the shared compiled vocabulary.
     pub fn format(&self, ns: i64, tz: &Tz) -> Result<String> {
+        self.format_in_budget(ns, tz, &crate::MemoryBudget::host_default())
+    }
+
+    pub(super) fn format_in_budget(&self, ns: i64, tz: &Tz, budget: &crate::MemoryBudget) -> Result<String> {
         let mut out = String::new();
-        self.format_into(ns, tz, &mut out)?;
+        self.format_into_in_budget(ns, tz, &mut out, budget)?;
         Ok(out)
     }
 
     /// Format one value into a caller-owned scratch string (cleared first), admitting
     /// its exact byte length against host memory before reserving.
     pub fn format_into(&self, ns: i64, tz: &Tz, out: &mut String) -> Result<()> {
+        self.format_into_in_budget(ns, tz, out, &crate::MemoryBudget::host_default())
+    }
+
+    fn format_into_in_budget(&self, ns: i64, tz: &Tz, out: &mut String, budget: &crate::MemoryBudget) -> Result<()> {
         out.clear();
         let exact = self.output_bytes(ns, tz)?;
-        crate::admit_bytes(1, exact, "strftime bytes")?;
+        budget.workspace("strftime bytes")
+            .check(1, self.token_bytes() + exact.max(out.capacity() as u128))?;
         let need = usize::try_from(exact).map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
         if out.capacity() < need {
             crate::reserve_row_storage(need, "strftime bytes", |n| out.try_reserve_exact(n))?;

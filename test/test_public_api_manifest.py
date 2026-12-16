@@ -58,7 +58,6 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         "exec": "directives",
         "cumulate": "state and mutation", "append": "state and mutation", "fulfill": "state and mutation",
         "tz": "timezones", "tz_localize": "timezones", "tz_convert": "timezones",
-        "_set_index_tz": "ignore:interop-internal (from_pandas tz tagging)",
         "copy": "metadata", "equals": "metadata", "rename": "metadata",
         "columns": "metadata", "shape": "metadata", "index": "metadata", "dtypes": "metadata",
         "is_computed": "metadata", "ready": "metadata",
@@ -276,3 +275,24 @@ def test_removals_landed_and_reversal_kept():
     assert not hasattr(volas.DataFrame({"x": [1]})["x"], "tolist")
     assert hasattr(volas.DataFrame({"x": [1]}), "get_column")
     assert CLASSIFICATION["DataFrame"]["get_column"] == "indexing"
+
+
+@pytest.mark.parametrize(("spelling", "canonical", "value"), [
+    ("float64", "float64", 2.),
+    ("double", "float64", 2.),
+    ("float32", "float32", 2.),
+    ("single", "float32", 2.),
+    ("int64", "int64", 2),
+    ("long", "int64", 2),
+    ("int32", "int32", 2),
+    ("i32", "int32", 2),
+    ("bool", "bool", True),
+    ("boolean", "bool", True),
+    ("str", "str", "plain"),
+    ("string", "str", "plain"),
+    ("datetime64[ns]", "datetime64[ns]", "2024-01-01"),
+    ("datetime", "datetime64[ns]", "2024-01-01"),
+])
+def test_dtype_spellings_return_the_canonical_dtype(spelling, canonical, value):
+    frame = volas.DataFrame({"x": [value]}, dtype=spelling)
+    assert frame["x"].dtype == canonical

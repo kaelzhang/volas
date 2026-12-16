@@ -23,9 +23,7 @@ fn publishing_terminal_states_keeps_the_admitted_allocations() {
     let before_ptr = before.as_ptr();
     set_computed_states(&mut df, "ema", Some(state), Some(before)).unwrap();
     let (_, meta) = df
-        .computed_columns()
-        .into_iter()
-        .find(|(n, _)| n == "ema")
+        .computed_entries().find(|(n, _)| *n == "ema")
         .unwrap();
     assert_eq!(
         meta.state
@@ -66,7 +64,7 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
         crate::live::active_boundary_fixtures::seed(&mut df, "close", boundary, &mut volas_core::MemoryBudget::host_default())
     }
         .unwrap();
-    df.keep_computed_anchors_in("close", vec![checkpoint(5)], &mut volas_core::MemoryBudget::host_default())
+    df.publish_anchor_batch_for_fixture("close", vec![checkpoint(5)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(df.computed_checkpoint("close"), None);
     assert_eq!(df.computed_checkpoint("ema"), Some(&point));
@@ -121,9 +119,7 @@ fn a_replay_continues_the_column() {
     )
     .unwrap();
     let meta = df
-        .computed_columns()
-        .into_iter()
-        .find(|(n, _)| n == "ema")
+        .computed_entries().find(|(n, _)| *n == "ema")
         .unwrap()
         .1;
     assert_eq!((meta.valid_rows, meta.since), (6, since));
@@ -138,7 +134,7 @@ fn a_replay_continues_the_column() {
         ),
         (Some(vec![10.0]), Some(vec![9.0]))
     );
-    assert_eq!(df.computed_resume_state("ema"), Some((&[10.0][..], 4)));
+    assert_eq!(df.computed_resume_buffer("ema").and_then(|state| state.words().map(|words| (words, df.origin()))), Some((&[10.0][..], 4)));
     assert_eq!(
         df.frame().column("ema").unwrap().to_f64_vec().unwrap(),
         vec![4.0, 5.0, 7.0, 8.0, 9.0, 10.0]
@@ -156,9 +152,7 @@ fn a_replay_continues_the_column() {
     ));
     continue_computed(&mut df, "ema", 5, &Column::f64(vec![1.0]), None, None).unwrap();
     let meta = df
-        .computed_columns()
-        .into_iter()
-        .find(|(n, _)| n == "ema")
+        .computed_entries().find(|(n, _)| *n == "ema")
         .unwrap()
         .1;
     assert_eq!(
@@ -218,7 +212,7 @@ fn a_replay_that_does_not_reach_the_last_row_is_refused() {
         None,
     )
     .unwrap();
-    let meta = one.computed_columns()[0].1.clone();
+    let meta = one.computed_entries().next().unwrap().1.clone();
     assert_eq!(
         (
             meta.state
@@ -320,7 +314,7 @@ fn an_empty_derived_directory_publishes_for_its_owner_and_leaves_siblings_empty(
     let mut selected = parent.slice_rows(0, 2000, &mut budget).unwrap();
     assert!(selected.computed_anchors_ref("ema").unwrap().nearest(1000).is_none());
     let point = state_at(&selected, "ema", 511, vec![511.0]);
-    selected.keep_computed_anchors_in("ema", vec![point], &mut budget).unwrap();
+    selected.publish_anchor_batch_for_fixture("ema", vec![point], &mut budget).unwrap();
     assert_eq!(selected.computed_anchors_ref("ema").unwrap().nearest(1000).unwrap().at, 511);
     assert!(parent.computed_anchors_ref("ema").unwrap().nearest(1000).is_none());
 
@@ -331,7 +325,7 @@ fn an_empty_derived_directory_publishes_for_its_owner_and_leaves_siblings_empty(
     let sibling = selected.slice_rows(1000, 1500, &mut budget).unwrap();
     let other = selected.slice_rows(0, 1500, &mut budget).unwrap();
     let point = state_at(&empty, "ema", 1023, vec![1023.0]);
-    empty.keep_computed_anchors_in("ema", vec![point], &mut budget).unwrap();
+    empty.publish_anchor_batch_for_fixture("ema", vec![point], &mut budget).unwrap();
     let directory = empty.computed_anchors_ref("ema").unwrap();
     let from_empty = directory.nearest(usize::MAX).unwrap();
     let snapshot = directory.snapshot_in(&mut budget).unwrap();
@@ -349,7 +343,7 @@ fn derived_history_shares_checkpoint_and_word_chunks() {
         let at = i * 512 - 1;
         state_at(&df, "ema", at, vec![at as f64])
     }).collect();
-    df.keep_computed_anchors_in("ema", points, &mut MemoryBudget::host_default()).unwrap();
+    df.publish_anchor_batch_for_fixture("ema", points, &mut MemoryBudget::host_default()).unwrap();
     let original = df.computed_anchors_ref("ema").unwrap().nearest(8191).unwrap();
     let selected_frame = df
         .slice_rows(8000, 9000, &mut volas_core::MemoryBudget::host_default())
@@ -495,7 +489,7 @@ fn regular_chunk_lookup_survives_clipping_and_irregular_later_publications() {
 fn sliced_frames_select_only_their_anchors_and_share_checkpoint_banks() {
     fn seed(frame: &mut LiveFrame, entries: impl IntoIterator<Item = (usize, Vec<f64>)>, budget: &mut MemoryBudget) {
         let points = entries.into_iter().map(|(at, words)| state_at(frame, "ema", at, words)).collect();
-        frame.keep_computed_anchors_in("ema", points, budget).unwrap();
+        frame.publish_anchor_batch_for_fixture("ema", points, budget).unwrap();
     }
 
     for sparse in [false, true] {
@@ -616,10 +610,10 @@ fn stale_snapshots_vouch_for_the_exact_carried_cursor_without_owning_its_state()
         assert_eq!(snapshot.state_ready, rows > 0);
         assert_eq!(
             snapshot.state_ready,
-            df.computed_resume_state("ema").is_some()
+            df.computed_resume_buffer("ema").and_then(|state| state.words().map(|words| (words, df.origin()))).is_some()
         );
         assert_eq!(
-            df.stale_computed_columns(Some("ema"))[0].state_ready,
+            df.shared_stale_computed_columns(Some("ema")).next().unwrap().state_ready,
             snapshot.state_ready
         );
         set_computed_states(&mut df, "ema", None, None).unwrap();
@@ -629,7 +623,7 @@ fn stale_snapshots_vouch_for_the_exact_carried_cursor_without_owning_its_state()
                 .unwrap()
                 .state_ready
         );
-        assert!(df.computed_resume_state("ema").is_none());
+        assert!(df.computed_resume_buffer("ema").and_then(|state| state.words().map(|words| (words, df.origin()))).is_none());
         assert_eq!(
             snapshot.state_ready,
             rows > 0,
@@ -664,7 +658,7 @@ fn a_resumed_value_commits_through_its_already_borrowed_cursor() {
         resume_computed_value(&mut df, "ema", |_, _, _, _| Ok(None)).unwrap(),
         None
     );
-    assert_eq!(df.computed_resume_state("ema").unwrap().0, &[11.0]);
+    assert_eq!(df.computed_resume_buffer("ema").and_then(|state| state.words().map(|words| (words, df.origin()))).unwrap().0, &[11.0]);
     assert!(!df.frame().column("ema").unwrap().is_valid(6));
     assert!(df.has_stale_computed());
     for name in ["missing", "close"] {

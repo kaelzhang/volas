@@ -155,7 +155,7 @@ fn dense_anchor_bounds_survive_duplicates_batches_and_selection_limits() {
         let words = volas_compute::StateWords::from_vec_in(vec![value], &mut budget).unwrap();
         Checkpoint::with_state_in(binding, words, &mut budget).unwrap()
     }).collect();
-    df.keep_computed_anchors_in("ema", points, &mut budget).unwrap();
+    df.publish_fixture_anchors("ema", points, &mut budget).unwrap();
     assert!(df
         .slice_rows(0, 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
@@ -344,7 +344,7 @@ fn live_slicing_preserves_sorted_sparse_and_duplicate_anchor_identity() {
             let words = volas_compute::StateWords::from_vec_in(vec![value], budget).unwrap();
             Checkpoint::with_state_in(binding, words, budget).unwrap()
         }).collect();
-        live.keep_computed_anchors_in("ema", points, budget).unwrap();
+        live.publish_fixture_anchors("ema", points, budget).unwrap();
     };
     seed(&mut live, &[(511, 1.0), (1023, 2.0)], &mut budget);
     seed(&mut live, &[(1535, 3.0), (2047, 4.0)], &mut budget);
@@ -447,3 +447,5 @@ fn slice_rows_propagates_memory_error_from_checkpoint_retention() {
 
 #[path = "support/checkpoints.rs"]
 mod role_fixtures;
+
+use role_fixtures::PublishAnchorFixture;

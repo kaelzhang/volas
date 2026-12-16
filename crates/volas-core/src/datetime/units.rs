@@ -496,8 +496,7 @@ pub fn epoch_text_to_ns(text: &str, unit: EpochUnit) -> Result<i64> {
     let (mantissa, exp_res) = match body.split_once(['e', 'E']) {
         Some((m, e)) => {
             // Integer parsing can report overflow before reaching a malformed tail.
-            let digits = e.strip_prefix(['+', '-']).unwrap_or(e);
-            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            if !signed_ascii_integer(e) {
                 return Err(bad());
             }
             (m, e.parse::<i64>())
@@ -574,4 +573,9 @@ fn shr_half_even(p: i128, k: i32) -> i128 {
     let rem = p - (q << k);
     let half = 1i128 << (k - 1);
     if rem > half || (rem == half && q & 1 == 1) { q + 1 } else { q }
+}
+
+pub(crate) fn signed_ascii_integer(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }

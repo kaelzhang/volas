@@ -327,7 +327,8 @@ fn standalone_imports_enforce_max_bytes_and_caller_import_uses_parent_budget() {
     assert_eq!(ok_col.as_i64().unwrap(), values.as_slice());
 
     // The two stream batches fill a single 16-element i64 buffer.
-    let directory = ffi_helpers::stream_directory_bytes(2, 2, 1) as u64;
+    let directory = (ffi_helpers::stream_directory_bytes(2, 2, 1)
+        + ffi_helpers::stream_schema_bytes(&["v"], true, 0)) as u64;
     let peak = directory + 128;
     // SAFETY: fresh valid stream owned by this test.
     let stream_err = unsafe {
@@ -410,7 +411,8 @@ fn budgeted_column_and_stream_charge_only_the_requested_nan_mask() {
         let column = make_arrow_input(&array)
             .into_column_in_budget(options, &mut column_budget, "Arrow import")
             .unwrap();
-        let directory = ffi_helpers::stream_directory_bytes(1, 1, 1) as u64;
+        let directory = (ffi_helpers::stream_directory_bytes(1, 1, 1)
+            + ffi_helpers::stream_schema_bytes(&["v"], false, 0)) as u64;
         let mut stream_budget = MemoryBudget::with_cap(Some(mask_bytes + directory));
         // SAFETY: a fresh, valid stream backed by immutable Arrow storage.
         let stream_column = unsafe {
@@ -511,7 +513,8 @@ fn array_chunk_and_dictionary_materialization_obey_their_priced_layouts() {
             }
         };
         let directory = if arrays.len() == 1 { 0 } else {
-            ffi_helpers::stream_directory_bytes(arrays.len(), arrays.len(), 1) as u64
+            (ffi_helpers::stream_directory_bytes(arrays.len(), arrays.len(), 1)
+                + ffi_helpers::stream_schema_bytes(&["v"], false, 0)) as u64
         };
         let mut tight = MemoryBudget::with_cap(Some(bytes + directory - 1));
         assert!(matches!(import(&mut tight), Err(VolasError::Memory(_))));

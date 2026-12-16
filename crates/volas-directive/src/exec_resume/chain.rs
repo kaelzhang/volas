@@ -28,14 +28,9 @@ fn keep(
     state: &[f64],
     math_nodes: usize,
     col: &Column,
-    end: usize,
-    span: usize,
+    dtype: volas_core::DType,
+    (end, span): (usize, usize),
 ) -> Result<()> {
-    assert!(
-        matches!(col.dtype(), volas_core::DType::F64 | volas_core::DType::Bool),
-        "chain stages have float or bool outputs, got {}",
-        col.dtype()
-    );
     let extra = super::state::chain_output_words(span)
         .and_then(|width| width.checked_add(state.len())?.checked_add(2))
         .ok_or_else(|| volas_core::materialization::capacity_overflow("chain state"))?;
@@ -48,14 +43,7 @@ fn keep(
     chain.push(state.len() as f64);
     chain.push(math_nodes as f64);
     chain.extend_from_slice(state);
-    let start = end - span;
-    let origin = df.origin();
-    super::state::extend_chain_output(
-        chain,
-        span,
-        |i| (origin + start + i) as f64,
-        |i| col.is_valid(start + i).then(|| col.get_f64(start + i)),
-    );
+    chain.extend(super::state::column_chain_output(col, dtype, df.origin(), end, span));
     Ok(())
 }
 
@@ -108,9 +96,10 @@ pub(super) fn evaluate(
             .transpose()?
             .unwrap_or(0);
         let (col, a, b, snapshots) = super::states::execute_planned(frame, own, marks, false)?;
+        let dtype = command.args.spec.output_dtype();
         after = match after.zip(a.as_deref()) {
             Some((mut chain, a)) => {
-                keep(df, &mut chain, a, math_nodes, &col, h, l)?;
+                keep(df, &mut chain, a, math_nodes, &col, dtype, (h, l))?;
                 Some(chain)
             }
             None => None,
@@ -124,8 +113,8 @@ pub(super) fn evaluate(
                     b,
                     math_nodes,
                     &col,
-                    h.saturating_sub(1),
-                    prior_l,
+                    dtype,
+                    (h.saturating_sub(1), prior_l),
                 )?;
                 Some(chain)
             }
@@ -177,7 +166,7 @@ pub(super) fn evaluate(
             words.push(state.len() as f64)?;
             words.push(math_nodes as f64)?;
             words.extend_from_slice(state)?;
-            words.extend(super::state::column_chain_output(&col, df.origin(), end, span))?;
+            words.extend(super::state::column_chain_output(&col, dtype, df.origin(), end, span))?;
             Ok(true)
         })?;
         slot_bytes += col.allocated_bytes();
@@ -245,7 +234,8 @@ pub(super) fn capture(
             slots.clear();
             slot_bytes = 0;
         }
-        keep(frame.with_resident(slot_bytes), &mut words, &state, math_nodes, &col, end, span)?;
+        keep(frame.with_resident(slot_bytes), &mut words, &state, math_nodes, &col,
+            bound.spec.output_dtype(), (end, span))?;
         if !last || prove_top {
             slot_bytes += col.allocated_bytes();
             slots.push(col);
@@ -260,6 +250,7 @@ pub(super) fn capture(
     Ok(Some(words))
 }
 
+#[cfg(test)]
 pub(super) fn live(df: Frame<'_>, node: &Ast, words: &[f64]) -> Result<Option<Vec<f64>>> {
     if !super::state::configured(node, words, df.options()) {
         return Ok(None);
@@ -348,7 +339,12 @@ pub(super) fn resume(
                 .map(|row| ring.tail.get(row).flatten().is_some())
                 .chain((0..col.len()).map(|row| col.is_valid(row))),
         )?;
-        let values = match col.dtype() {
+        let Continuation::Own(command) = own.continuation() else { unreachable!("chain stage") };
+        let dtype = command.args.spec.output_dtype();
+        if col.dtype() != dtype {
+            return Err(VolasError::DType("chain stage output does not match its specification".into()));
+        }
+        let values = match dtype {
             volas_core::DType::F64 => {
                 let mut values = df.alloc(total, "chain resume values", resident)?;
                 values.extend(

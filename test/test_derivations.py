@@ -857,8 +857,14 @@ def test_timezone_and_continuing_derivations_keep_their_origin_contract():
     fresh_dt = DataFrame({'close': _RISING[2:]}, index=_HOURLY[2:])
     localized = sliced_dt.tz_localize('UTC')
     _assert_new_series_origin_zero(localized, fresh_dt.tz_localize('UTC'), 'tz_localize')
-    tagged = sliced_dt._set_index_tz('UTC')
-    _assert_new_series_origin_zero(tagged, fresh_dt._set_index_tz('UTC'), '_set_index_tz')
+    utc_base = DataFrame({'close': _RISING}, index=_HOURLY).tz_localize('UTC')
+    utc_base['ma:2@close']
+    tagged = utc_base.iloc[2:].tz_convert('UTC')
+    _assert_new_series_origin_zero(tagged, fresh_dt.tz_localize('UTC'), 'convert_utc')
+    np.testing.assert_array_equal(tagged.index, np.array([
+        '2024-01-01T02:00', '2024-01-01T03:00', '2024-01-01T04:00', '2024-01-01T05:00',
+    ], dtype='datetime64[ns]'))
+    assert tagged.tz == 'UTC'
     converted = localized.iloc[1:].tz_convert('Asia/Shanghai')
     _assert_new_series_origin_zero(
         converted, fresh_dt.iloc[1:].tz_localize('UTC').tz_convert('Asia/Shanghai'), 'tz_convert'

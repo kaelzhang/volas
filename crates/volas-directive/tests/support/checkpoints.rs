@@ -35,8 +35,13 @@ pub fn with_origin(frame: DataFrame, origin: usize) -> LiveFrame {
         .unwrap()
 }
 
+fn live_key(frame: &LiveFrame, node: &Ast) -> volas_core::Result<std::sync::Arc<str>> {
+    let node = volas_directive::bind_live_frame(frame, node)?;
+    checkpoint_key(&node, |name| frame.frame().column(name).ok().map(Column::dtype))
+}
+
 pub fn binding(frame: &LiveFrame, node: &Ast, since: usize, end: usize) -> CheckpointBinding {
-    let key = checkpoint_key(node, |name| frame.frame().column(name).ok().map(Column::dtype)).unwrap();
+    let key = live_key(frame, node).unwrap();
     frame.checkpoint_binding(key, Default::default(), since, end).unwrap()
 }
 
@@ -78,7 +83,7 @@ pub fn standalone_state(
 
 pub fn rebind(frame: &LiveFrame, node: &Ast, point: Checkpoint) -> Checkpoint {
     let b = point.binding();
-    let key = checkpoint_key(node, |name| frame.frame().column(name).ok().map(Column::dtype)).unwrap();
+    let key = live_key(frame, node).unwrap();
     let bound = frame.checkpoint_binding(key, b.options, b.history_start, b.covered.end).unwrap();
     if let Some(positions) = point.observation_positions() {
         use volas_directive::live::ObservationGeneration;
@@ -118,9 +123,9 @@ pub fn install_words(
     anchors: Vec<Checkpoint>,
 ) {
     let proof = (!values.is_empty()).then(|| binding(frame, node, frame.origin(), frame.origin() + frame.height()));
-    let binding_key = checkpoint_key(node, |name| frame.frame().column(name).ok().map(Column::dtype)).unwrap();
+    let binding_key = live_key(frame, node).unwrap();
     let anchors = anchors.into_iter().map(|cp| {
-        if frame.proves_checkpoint(cp.binding()) { cp } else { rebind(frame, node, cp) }
+        if cp.binding().key == binding_key && frame.proves_checkpoint(cp.binding()) { cp } else { rebind(frame, node, cp) }
     }).collect();
     frame.publish_computed_in(name, CachePublication::Install {
         values,
@@ -212,4 +217,40 @@ pub fn publish_pending(
         source_binding: Some(proof),
     }, budget)?;
     Ok(point)
+}
+
+/// Read the first present row from the published continuation.
+pub fn published_first_present(frame: &LiveFrame, name: &str) -> Option<usize> {
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let image = budget.transient(|scope| frame.continuation(scope)).unwrap();
+    image.computed.into_iter().find(|entry| entry.name == name)?.first_present
+}
+
+/// Publish an anchor fixture through the same closed-row gate as cache refresh.
+pub trait PublishAnchorFixture {
+    fn publish_fixture_anchors(
+        &mut self, name: &str, anchors: Vec<Checkpoint>, budget: &mut volas_core::MemoryBudget,
+    ) -> volas_core::Result<()>;
+}
+
+impl PublishAnchorFixture for LiveFrame {
+    fn publish_fixture_anchors(
+        &mut self, name: &str, anchors: Vec<Checkpoint>, budget: &mut volas_core::MemoryBudget,
+    ) -> volas_core::Result<()> {
+        if anchors.is_empty() {
+            return Ok(());
+        }
+        let height = self.height();
+        let from = height.checked_sub(1).expect("anchors need live rows");
+        let tail = self.frame().column(name)?.slice(from, height)?;
+        let proof = self.checkpoint_binding(
+            self.computed_binding_key(name).unwrap().into(),
+            self.computed_options(name).unwrap(), self.computed_since(name).unwrap(),
+            self.origin() + height,
+        )?;
+        self.publish_computed_in(name, CachePublication::Rows {
+            from, tail: &tail, continues: true, states: CacheStates::Unchanged,
+            anchors, pending: None, source_binding: Some(proof),
+        }, budget)
+    }
 }

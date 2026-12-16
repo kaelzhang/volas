@@ -1,10 +1,6 @@
-//! Group A non-TA-Lib indicators.
-//!
-//! Pure O(n) kernels, verified against the source-pinned reference oracle
-//! (`test/oracle_reference.py`). The recursive members (pvt / nvi / pvi / efi / tsi /
-//! mass_index) additionally carry a small `*_final_state` / `*_resume` pair so the
-//! directive engine refreshes them on `append` in O(new rows) and continues them
-//! bit-exactly past a head-dropping slice (verified by `test/test_group_a_mutation.py`).
+//! Market indicators with cumulative, recursive and finite rolling activity.
+//! The kernels own their running arithmetic and the typed codecs publish
+//! the continuation records used to resume it.
 
 use crate::guard::Slide;
 use crate::missing;
@@ -238,16 +234,6 @@ pub(crate) use efi::*;
 pub(crate) use trends::{index_advance, pvt_add};
 pub(crate) use tsi::*;
 
-// --- state-carry (append O(new rows) + bit-exact slice continuation) ----------
-//
-// Each recursive member compresses its whole history into a small fixed state: the
-// cumulative line value (pvt / nvi / pvi), the single carried EMA (efi), the four
-// nested-EMA stage values (tsi), or the two EMA-cascade stages plus the rolling-sum
-// window (mass_index). `*_final_state` captures it after a full compute (returning
-// `None` before the indicator seeds, so the caller keeps the correct full-recompute
-// fallback); `*_resume` continues over only the new rows `[from, n)`, reading nothing
-// before `from`, with arithmetic bit-identical to each kernel's steady-state loop.
-
 // ---------------------------------------------------------------------------
 // Resumable forms: the running sums of each full computation, in its exact operation
 // order, so a resume of one row at a time is bit-identical to recomputing the column.
@@ -368,23 +354,19 @@ pub(crate) fn kst_step_at<const COMPLETE: bool>(
 
 pub const CMF_STATE_WORDS: usize = 2 * super::SUM_STATE + 1;
 
-pub(crate) fn cmf_checkpoint_matches(
-    period: usize, seen: usize, bar: impl Fn(usize) -> [f64; 4], state: &[f64],
+pub(crate) fn cmf_checkpoint(
+    period: usize, seen: usize, bar: impl Fn(usize) -> [f64; 4], mut state: crate::guard::SlideRecord<'_>,
 ) -> bool {
     use crate::guard::Order::AddReadDrop;
-    use crate::resume::ring::rolling::{matches_fallible_slide, matches_slide};
     const S: usize = super::SUM_STATE;
-    if !cmf_state_admits(period, state) { return false; }
     let first = seen.saturating_sub(period);
     let mut horizon = if seen >= period {
         cmf_recovery_horizon(bar(first), period, 0).saturating_sub(period - 1)
     } else {
         0
     };
-    // The flow certificate already derives whether each held bar needed
-    // recovery. Use that same classification to verify the carried horizon.
-    matches_slide(&state[S..2 * S], AddReadDrop, period, seen, |row| [bar(row)[3]])
-        && matches_fallible_slide(&state[..S], AddReadDrop, period, seen, |row| {
+    state.sub(S..2 * S).check(AddReadDrop, period, seen, |row| [bar(row)[3]])
+        && state.sub(0..S).check_fallible(AddReadDrop, period, seen, |row| {
             use volas_numeric::{quotient::QuotientSum, wide::{Wide, WideSum}};
             let [h, l, c, v] = bar(row);
             let (plain, wide) = super::volume::money_flow_checked(h, l, c, v);
@@ -396,12 +378,13 @@ pub(crate) fn cmf_checkpoint_matches(
             range.add_f64(-l);
             QuotientSum::try_project_weighted_ratio(&location, &range, Wide::of(v), &crate::admission::INLINE_SPILL).ok().map(|term| [term])
         })
-        && state[2 * S] == horizon as f64
+        && state.scalar(2 * S, horizon as f64)
 }
 
-pub(crate) fn kst_checkpoint_matches(seen: usize, close: impl Fn(usize) -> f64, state: &[f64]) -> bool {
-    kst_state_admits(state) && state.chunks_exact(kernels::SMA_STATE).zip(KST_LEGS).all(|(words, (lag, period))| {
-        crate::resume::ring::rolling::matches_slide(words, crate::guard::Order::AddDrop, period, seen, |row| {
+pub(crate) fn kst_checkpoint(seen: usize, close: impl Fn(usize) -> f64, mut state: crate::guard::SlideRecord<'_>) -> bool {
+    const S: usize = kernels::SMA_STATE;
+    KST_LEGS.into_iter().enumerate().all(|(index, (lag, period))| {
+        state.sub(index * S..(index + 1) * S).check(crate::guard::Order::AddDrop, period, seen, |row| {
             [kst_term::<false>(&close, lag, row)]
         })
     })
@@ -409,23 +392,6 @@ pub(crate) fn kst_checkpoint_matches(seen: usize, close: impl Fn(usize) -> f64, 
 
 fn kst_term<const COMPLETE: bool>(close: &impl Fn(usize) -> f64, lag: usize, row: usize) -> f64 {
     row.checked_sub(lag).map_or(f64::NAN, |prior| kst_roc::<COMPLETE>(close(row), close(prior)))
-}
-
-pub fn cmf_state_admits(n: usize, state: &[f64]) -> bool {
-    state.len() == CMF_STATE_WORDS
-        && crate::guard::decode_state_count(state[CMF_STATE_WORDS - 1]).is_some_and(|horizon| horizon <= n)
-        && state[..CMF_STATE_WORDS - 1]
-            .chunks_exact(super::SUM_STATE)
-            .all(|w| Slide::<1>::from_state_for(crate::guard::Order::AddReadDrop, n, w).is_some())
-}
-pub fn kst_state_admits(state: &[f64]) -> bool {
-    state.len() == 4 * kernels::SMA_STATE
-        && state
-            .chunks_exact(kernels::SMA_STATE)
-            .zip(KST_LEGS)
-            .all(|(w, (_, sma))| {
-                Slide::<1>::from_state_for(crate::guard::Order::AddDrop, sma, w).is_some()
-            })
 }
 
 

@@ -48,13 +48,13 @@ fn publish(
     let current = frame.require_computed(name)?;
     let mut candidate = current.clone();
     candidate.land_active_checkpoint(boundary, lead);
-    let other = frame.retained_bytes_in(budget)? - current.retained_bytes();
-    let owned = frame.budget_owned_state_bytes(budget);
-    let old_checkpoints = current.checkpoint_bytes(Some(budget));
-    let other_credit = owned - current.charged_state_bytes(budget);
-    let shared_credit = current.checkpoint_bytes_with(Some(&candidate), Some(budget));
-    let peak = other + current.retained_with(&candidate) + old_checkpoints - shared_credit;
-    let after = other + candidate.retained_bytes() - other_credit - candidate.charged_state_bytes(budget);
+    let other = frame.retained_bytes_in(budget)? - current.retained_bytes(budget)?;
+    let owned = frame.budget_owned_state_bytes(budget)?;
+    let old_checkpoints = current.checkpoint_bytes(budget, true)?;
+    let other_credit = owned - (current.credited_endpoints(budget) + old_checkpoints);
+    let shared_credit = current.checkpoint_bytes_with(Some(&candidate), budget, true)?;
+    let peak = other + current.retained_with(&candidate, budget)? + old_checkpoints - shared_credit;
+    let after = other + candidate.retained_bytes(budget)? - other_credit - (candidate.credited_endpoints(budget) + candidate.checkpoint_bytes(budget, true)?);
     frame.with_staged_reservation(
         budget, (frame.height(), peak.max(after + owned), after), "computed checkpoint publication",
         |_, _| Ok(candidate),

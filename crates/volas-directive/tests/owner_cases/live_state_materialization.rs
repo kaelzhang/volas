@@ -123,7 +123,7 @@ fn make_ring_buffer(count: usize, value: f64) -> StateBuffer {
     frame
         .advance_computed_in("ema", &mut volas_core::MemoryBudget::host_default(), |df, session| {
             session
-                .step_ring_words(
+                .step_ring_words_in(
                     df,
                     &layout,
                     count,
@@ -132,7 +132,7 @@ fn make_ring_buffer(count: usize, value: f64) -> StateBuffer {
                         Some(())
                     },
                     encode_counting,
-                    |_, ring| {
+                    |_, ring, _, _| {
                         ring.hold_row(0)?;
                         Ok(Some(Scalar::F64(2.0)))
                     },
@@ -289,7 +289,7 @@ fn failed_anchor_reservations_do_not_commit_values_or_the_directory() {
             .unwrap();
             install_ema(&mut frame, Column::f64(vec![2.0; 4]), [None, None]);
             frame
-                .keep_computed_anchors_in(
+                .publish_anchor_batch_for_fixture(
                     "ema",
                     vec![Checkpoint::with_raw_in(binding(&frame, "ema", 0, 0), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap()], &mut volas_core::MemoryBudget::host_default())
                 .unwrap();

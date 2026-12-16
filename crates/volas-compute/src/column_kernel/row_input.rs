@@ -141,6 +141,18 @@ impl RowInput<'_> {
         Ok(())
     }
 
+    pub(crate) fn validate_f64(self, absolute: usize) -> Result<()> {
+        if let Self::Scalars(values) = self {
+            for &value in values {
+                if let Scalar::I64(value) = value {
+                    crate::missing::validate_integer(value)
+                        .map_err(|error| crate::missing::input_error_at_row(error, absolute))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn deferred(self, slot: usize, policy: NanPolicy) -> Option<Deferred> {
         let integer = |value: i64| {
             if volas_core::numeric::in_f64_domain(value) {
@@ -192,13 +204,6 @@ impl RowInput<'_> {
     }
 
     pub(crate) fn joint(self, count: usize, policy: NanPolicy) -> Result<[Option<f64>; 8]> {
-        if let Self::Scalars(values) = self {
-            for &value in values {
-                if let Scalar::I64(value) = value {
-                    crate::missing::validate_integer(value)?;
-                }
-            }
-        }
         let mut values = [None; 8];
         let mut read = [Some(Deferred::Number(0.0)); 8];
         for (slot, value) in read[..count].iter_mut().enumerate() {

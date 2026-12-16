@@ -391,7 +391,7 @@ def test_a_relabelled_copy_is_checked_like_a_time_frame_seed():
         DataFrame(base, index=np.array(["2024-01-01T10:00", "2024-01-01T09:00"], dtype="datetime64[ns]"))
     with pytest.raises(ValueError, match="a missing label has no datetime representation"):
         DataFrame(base, index=np.array(["2024-01-01T10:00", "NaT"], dtype="datetime64[ns]"))
-    with pytest.raises(ValueError, match="requires a DatetimeIndex"):
+    with pytest.raises(volas.errors.DTypeError, match="requires a DatetimeIndex"):
         DataFrame(base, index=[1, 2])
 
 
@@ -507,7 +507,7 @@ def test_constructor_explicit_time_frame_overrides_source_tf_state_without_old_v
     assert cast_proj.dtypes == {"close": "float64", "close>1": "float64"}
 
     # Without an explicit time_frame, inherited validation and cumulators-requires-time_frame remain enforced.
-    with pytest.raises(ValueError, match="requires a DatetimeIndex"):
+    with pytest.raises(volas.errors.DTypeError, match="requires a DatetimeIndex"):
         DataFrame(tf_df, index=[1, 2, 3])
     with pytest.raises(TypeError, match="cannot sum the str column"):
         DataFrame(tf_df, dtype="str")

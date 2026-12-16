@@ -249,7 +249,7 @@ fn readonly_numeric_slab_is_admitted_once_by_forming_bar() {
             Tz::Utc,
         )).unwrap()),
     ).unwrap();
-    let slab = frame.slice_rows(0, rows, volas_core::SliceMode::ReadOnly).unwrap();
+    let slab = frame.slice_rows_in_budget(0, rows, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut budget = MemoryBudget::with_cap(Some(500_000));
     let mut forming = FormingBar::from_bars(
         slab, TimeFrame::Day1, AggSpec::new(Agg::Sum, []), &mut budget,

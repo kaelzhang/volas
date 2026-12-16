@@ -215,7 +215,6 @@ impl Column {
         }
         let mut seen = crate::SeededHashSet::<CellKey<'_>>::default();
         let mut has_na = false;
-        let probe_len: usize = values.iter().map(Column::len).sum();
         for probe in values {
             for row in 0..probe.len() {
                 match probe.membership_key(row) {
@@ -223,10 +222,12 @@ impl Column {
                     Some(key) => {
                         if !seen.contains(&key) {
                             if seen.len() == seen.capacity() {
+                                // Only distinct probes need a slot in this table.
+                                let next = seen.len() + 1;
                                 crate::grow_hashset_in_budget(
                                     budget,
                                     &mut seen,
-                                    probe_len,
+                                    next,
                                     "isin membership set",
                                 )?;
                             }

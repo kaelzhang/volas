@@ -1,7 +1,7 @@
 //! Application service operations on [`LiveFrame`]: directive resolution, caching,
 //! projection, write transactions with [`FormingBar`] follow, and window compaction.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use volas_compute::IndicatorOptions;
 use volas_core::{CellWrite, Column, DataFrame, IndexKind, MemoryBudget, Result, Series, VolasError};
@@ -61,6 +61,22 @@ pub enum CachedColumn {
     Detached(String, Column),
 }
 
+fn retain_projection_name(name: Cow<'_, str>, budget: &mut volas_core::BudgetScope<'_>) -> Result<String> {
+    let role = "projection name bytes";
+    let text = match name {
+        Cow::Owned(name) => {
+            budget.charge_persistent(name.len(), name.capacity() as u128, role)?;
+            return Ok(name);
+        }
+        Cow::Borrowed(text) => text,
+    };
+    let mut out = String::new();
+    budget.reserve_text(&mut out, text.len(), 0, role)?;
+    budget.charge_persistent(text.len(), out.capacity() as u128, role)?;
+    out.push_str(text);
+    Ok(out)
+}
+
 impl LiveFrame {
     /// Window parameters for cache refresh when this frame is bounded.
     pub(crate) fn cache_window(&self) -> Option<CacheWindow> {
@@ -74,20 +90,28 @@ impl LiveFrame {
     /// Resolve `name` against this live frame without mutating it.
     #[doc(hidden)]
     pub fn resolve_name(&self, name: &str) -> Result<ResolvedColumn> {
+        self.resolve_name_with(name, |text| Ok(text.into_owned()))
+    }
+
+    fn resolve_name_with(
+        &self,
+        name: &str,
+        mut retain: impl FnMut(Cow<'_, str>) -> Result<String>,
+    ) -> Result<ResolvedColumn> {
         if self.frame.has_column(name) {
-            return Ok(ResolvedColumn::Column(name.to_string()));
+            return Ok(ResolvedColumn::Column(retain(Cow::Borrowed(name))?));
         }
-        if let Some(actual) = namespace::data_column_name(self, name, false) {
-            return Ok(ResolvedColumn::Column(actual));
+        if let Some(actual) = namespace::data_column_label(self, name, false) {
+            return Ok(ResolvedColumn::Column(retain(Cow::Borrowed(actual))?));
         }
         let parsed = crate::parse(name)?;
         let bound = super::bind_live_frame(self, &parsed)?;
-        let storage = crate::stringify(&bound);
+        let storage = retain(Cow::Owned(crate::stringify(&bound)))?;
         if self.is_computed(&storage) {
             return Ok(ResolvedColumn::Column(storage));
         }
         Ok(ResolvedColumn::New {
-            text: name.to_string(),
+            text: retain(Cow::Borrowed(name))?,
             directive: Arc::new(bound),
             storage,
         })
@@ -277,74 +301,76 @@ impl LiveFrame {
         options: IndicatorOptions,
         budget: &mut MemoryBudget,
         present: impl FnOnce(Column, &mut MemoryBudget) -> std::result::Result<T, E>,
-        mut map_err: impl FnMut(ServiceError) -> E,
+        map_err: impl FnMut(ServiceError) -> E,
     ) -> std::result::Result<T, E> {
+        budget.transient(|scope| {
+            let col = self.evaluate_visible_in(directive, bound, options, scope).map_err(map_err)?;
+            present(col, scope)
+        })
+    }
+
+    /// Evaluate visible rows and leave the output funded on the caller's operation scope.
+    #[doc(hidden)]
+    pub fn evaluate_visible_in(
+        &self,
+        directive: &str,
+        bound: Option<&crate::Ast>,
+        options: IndicatorOptions,
+        budget: &mut MemoryBudget,
+    ) -> std::result::Result<Column, ServiceError> {
         let owned;
         let bound = match bound {
             Some(bound) => bound,
             None => {
-                let parsed = crate::parse(directive).map_err(|error| map_err(error.into()))?;
-                owned = super::bind_live_frame(self, &parsed).map_err(|error| map_err(error.into()))?;
+                let parsed = crate::parse(directive)?;
+                owned = super::bind_live_frame(self, &parsed)?;
                 &owned
             }
         };
         let storage = crate::stringify(bound);
         if self.is_computed(&storage) {
-            self.require_cached_options(&storage, options).map_err(|error| map_err(error.into()))?;
+            self.require_cached_options(&storage, options)?;
         }
-        self.check_bound_admission(bound, directive).map_err(|error| map_err(error.into()))?;
-        budget.transient(|scope| {
-            self.admit_current_in(scope).map_err(|error| map_err(error.into()))?;
-            let (col, bytes) = scope.transient(|scope| -> Result<(Column, u128)> {
-                let (start, len) = self.logical_range();
-                if self.window().is_some() {
-                    crate::exec::validate_visible_indicator_inputs(
-                        self.frame(), bound.node(), start..start + len, self.origin(),
-                    )?;
-                }
-                let lead = self.exact_visible_lead(bound, options, scope)?;
-                let input = lead.as_ref().unwrap_or(self);
-                let resident = lead.as_ref().map_or(Ok(0), |lead| lead.materialized_lead_bytes(scope))?;
-                let visible = start + self.origin() - input.origin();
-                let offset = if self.window().is_some() {
-                    input.visible_suffix_start(bound, visible, options, scope)?
-                } else {
-                    0
-                };
-                let slice = if offset == 0 {
-                    None
-                } else {
-                    let workspace = scope.workspace("visible directive inputs");
-                    Some(input.frame().slice_data_for_execution(offset, input.height(), &workspace, resident)?)
-                };
-                let (data, bytes) = slice.as_ref().map_or((input.frame(), 0), |(data, bytes)| (data, *bytes));
-                let resident = resident.saturating_add(bytes);
-                scope.charge_persistent(data.height(), resident, "visible directive inputs")?;
-                let mut output = scope.scope();
-                let col = crate::frame_runtime::execute_at_in(input, data, offset, bound, options, 0, &mut output)?;
-                let mut output_bytes = output.added_bytes();
-                if output_bytes == 0 && resident != 0 {
-                    output_bytes = col.allocated_bytes();
-                }
-                let start = visible - offset;
-                if start == 0 && len == col.len() {
-                    return Ok((col, output_bytes));
-                }
-                let workspace = output.workspace("visible directive output");
-                let result = crate::exec::slice_operand(&col, start, start + len, &workspace)?;
-                let bytes = result.allocated_bytes();
-                Ok((result, bytes))
-            }).map_err(|error| map_err(error.into()))?;
-            scope.charge_persistent(col.len(), bytes, "visible directive output")
-                .map_err(|error| map_err(error.into()))?;
-            present(col, scope)
-        })
-    }
-
-    /// Resolve every label in `list` without mutating this frame.
-    #[doc(hidden)]
-    pub fn resolve_names(&self, list: &[String]) -> Result<Vec<ResolvedColumn>> {
-        list.iter().map(|n| self.resolve_name(n)).collect()
+        self.check_bound_admission(bound, directive)?;
+        let mut operation = budget.scope();
+        self.admit_current_in(&mut operation)?;
+        let (col, bytes) = operation.transient(|scope| -> Result<(Column, u128)> {
+            let (start, len) = self.logical_range();
+            if self.window().is_some() {
+                crate::exec::validate_clocks(self.frame(), options, bound.node())?;
+                crate::exec::validate_visible_indicator_inputs(
+                    self.frame(), bound.node(), start..start + len, self.origin(),
+                )?;
+            }
+            let (lead, offset) = self.visible_execution_input(bound, options, scope)?;
+            let input = lead.as_ref().unwrap_or(self);
+            let visible = start + self.origin() - input.origin();
+            let slice = if offset == 0 {
+                None
+            } else {
+                let workspace = scope.workspace("visible directive inputs");
+                Some(input.frame().slice_data_for_execution(offset, input.height(), &workspace, 0)?)
+            };
+            let (data, bytes) = slice.as_ref().map_or((input.frame(), 0), |(data, bytes)| (data, *bytes));
+            scope.charge_persistent(data.height(), bytes, "visible directive inputs")?;
+            let mut output = scope.scope();
+            let col = crate::frame_runtime::execute_at_in(input, data, offset, bound, options, 0, &mut output)?;
+            let mut output_bytes = output.added_bytes();
+            if output_bytes == 0 && (bytes != 0 || lead.is_some()) {
+                output_bytes = col.allocated_bytes();
+            }
+            let start = visible - offset;
+            if start == 0 && len == col.len() {
+                return Ok((col, output_bytes));
+            }
+            let workspace = output.workspace("visible directive output");
+            let result = crate::exec::slice_operand(&col, start, start + len, &workspace)?;
+            let bytes = result.allocated_bytes();
+            Ok((result, bytes))
+        })?;
+        operation.charge_persistent(col.len(), bytes, "visible directive output")?;
+        operation.commit();
+        Ok(col)
     }
 
     /// Resolve, validate (including bounded-window admission), compute, cache, refresh,
@@ -357,7 +383,14 @@ impl LiveFrame {
         options: Option<IndicatorOptions>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<(DataFrame, bool), ServiceError> {
-        let resolved = self.resolve_names(list)?;
+        let mut scope = budget.scope();
+        let count = list.len();
+        scope.charge_persistent(count, count as u128 * size_of::<ResolvedColumn>() as u128,
+            "resolved projection columns")?;
+        let mut resolved = volas_core::reserve_rows(count, "resolved projection columns")?;
+        for name in list {
+            resolved.push(self.resolve_name_with(name, |name| retain_projection_name(name, &mut scope))?);
+        }
         for entry in &resolved {
             if let ResolvedColumn::New {
                 text, directive, ..
@@ -374,23 +407,28 @@ impl LiveFrame {
             }
         }
         let options = options.unwrap_or_default();
-        let names: Vec<String> = resolved
-            .iter()
-            .map(|r| match r {
-                ResolvedColumn::Column(name) | ResolvedColumn::New { storage: name, .. } => {
-                    name.clone()
-                }
-            })
-            .collect();
+        scope.charge_persistent(count, count as u128 * size_of::<String>() as u128, "projection names")?;
+        let mut names = volas_core::reserve_rows(count, "projection names")?;
+        for entry in &resolved {
+            let name = match entry {
+                ResolvedColumn::Column(name) | ResolvedColumn::New { storage: name, .. } => name,
+            };
+            names.push(retain_projection_name(Cow::Borrowed(name), &mut scope)?);
+        }
+        scope.mark_transient();
         namespace::validate_data_names(names.iter().map(String::as_str))?;
         let changes_cache = resolved.iter().any(|entry| matches!(entry, ResolvedColumn::New { .. }))
             || self.stale_computed_names().any(|stale| names.iter().any(|name| name == stale));
         let (start, len) = self.logical_range();
         if !changes_cache {
-            return Ok((self.project(&names, start, start + len, budget)?, false));
+            let projected = self.project(&names, start, start + len, &mut scope)?;
+            drop(names);
+            drop(resolved);
+            scope.commit();
+            return Ok((projected, false));
         }
-        self.with_cache_projection(
-            budget,
+        let result = self.with_cache_projection(
+            &mut scope,
             |candidate, workspace, replaced, original, _| {
                 let mut mutated = false;
                 for entry in resolved {
@@ -410,11 +448,14 @@ impl LiveFrame {
                         mutated = true;
                     }
                 }
-                let projected = candidate.project(&names, start, start + len, workspace)?;
+                let projected = candidate.frame.project_in_budget(&names, start, start + len, workspace)?;
                 Ok((projected, mutated))
             },
             |error| error,
-        )
+        )?;
+        drop(names);
+        scope.commit();
+        Ok(result)
     }
 
     fn with_cache_projection<T, E, M>(
@@ -443,8 +484,7 @@ impl LiveFrame {
         let mut replaced = volas_core::materialization::MemoryReservation::untracked();
         let (out, mutated) = run(&mut candidate, &mut workspace, &mut replaced, self, &mut map_err)?;
         if mutated {
-            drop(replaced);
-            self.commit_staged_candidate(candidate, Some(stage), budget)
+            self.commit_staged_candidate(candidate, Some((stage, &mut workspace)), budget)
                 .map_err(|e| map_err(e.into()))?;
         }
         Ok((out, mutated))
@@ -471,12 +511,13 @@ impl LiveFrame {
         let old_data = DataFrame::allocated_storage_bytes_in_budget(
             old_columns.chain(current_columns()), index, budget,
         )?.saturating_sub(DataFrame::allocated_storage_bytes_in_budget(current_columns(), index, budget)?);
-        Ok(self.computed.iter().fold(old_data, |bytes, (name, old)| {
-            let old_state = candidate.computed.get(name).map_or_else(|| old.retained_bytes(), |current| {
-                old.retained_with(current).saturating_sub(current.retained_bytes())
-            });
-            bytes.saturating_add(old_state)
-        }))
+        self.computed.iter().try_fold(old_data, |bytes, (name, old)| {
+            let old_state = match candidate.computed.get(name) {
+                Some(current) => old.retained_with(current, budget)?.saturating_sub(current.retained_bytes(budget)?),
+                None => old.retained_bytes(budget)?,
+            };
+            Ok(bytes.saturating_add(old_state))
+        })
     }
 
     /// Wrap a detached column computation into a [`Series`] over this frame's logical row range.
@@ -497,10 +538,10 @@ impl LiveFrame {
                     let col = col.slice_admitted(start, end, &mut admitted, values)?;
                     let index = index.try_slice_admitted(start, end, &mut admitted, labels)?;
                     admitted.finish();
-                    Ok::<_, VolasError>((col, Arc::new(index)))
+                    Ok::<_, VolasError>((col, volas_core::index::SharedIndex::try_new(index)?))
                 })?
             }
-            None => (col, Arc::clone(self.frame.index())),
+            None => (col, self.frame.index().clone()),
         };
         Series::new(Some(name), data, index)
     }
@@ -527,12 +568,12 @@ impl LiveFrame {
         after: Option<&DataFrame>,
         empty_next: Option<&DataFrame>,
         budget: &mut MemoryBudget,
-    ) -> Result<Box<FormingBar>> {
+    ) -> Result<FormingBar> {
         budget.transient(|scope| {
             let before = self.height().checked_sub(1).map(|last| {
-                self.data_frame()?.slice_rows_in_budget(last, last + 1, volas_core::SliceMode::ReadOnly, scope)
+                self.data_slice_in_budget(last, last + 1, scope)
             }).transpose()?;
-            let mut staged = Box::new(tfs.try_clone(scope)?);
+            let mut staged = tfs.try_clone(scope)?;
             staged.follow(before.as_ref(), after, empty_next, scope)?;
             Ok(staged)
         })
@@ -646,19 +687,17 @@ impl LiveFrame {
                         .frame
                         .height()
                         .checked_sub(1)
-                        .map(|last| next.data_frame()?.slice_rows_in_budget(
-                            last, last + 1, volas_core::SliceMode::ReadOnly, scope,
-                        ))
+                        .map(|last| next.data_slice_in_budget(last, last + 1, scope))
                         .transpose()?;
                     let empty_next = if next.frame.height() == 0 {
-                        Some(next.data_frame()?)
+                        Some(next.data_slice_in_budget(0, 0, scope)?)
                     } else {
                         None
                     };
                     Some(self.stage_tf_follow(
                         tfs,
                         after.as_ref(),
-                        empty_next.as_deref(),
+                        empty_next.as_ref(),
                         scope,
                     )?)
                 }
@@ -668,7 +707,7 @@ impl LiveFrame {
         })?;
         self.commit_staged_candidate(next, None, budget)?;
         if let (Some(tfs), Some(staged)) = (tf, staged_tf) {
-            *tfs = staged;
+            **tfs = staged;
         }
         Ok(())
     }
@@ -683,52 +722,54 @@ impl LiveFrame {
         tf: Option<&mut Box<FormingBar>>,
         budget: &mut MemoryBudget,
     ) -> Result<bool> {
+        let mut operation = budget.scope();
+        let count = writes.len();
+        operation.charge_persistent(count, count as u128 * (size_of::<CellWrite>() + size_of::<&str>()) as u128,
+            "visible cell write directory")?;
+        let budget = &mut *operation;
         let start = self.logical_range().0;
-        let mut introduced = Vec::new();
+        let mut introduced = volas_core::reserve_rows(count, "visible cell write names")?;
         let mut has_rows = false;
-        let writes: Vec<CellWrite> = writes
-            .into_iter()
-            .map(|(col, mut rows, values)| {
-                let name = self.frame.names().get(col).ok_or_else(|| {
-                    VolasError::Shape(format!("cell write column {col} is outside the frame"))
-                })?;
-                if !rows.is_empty() {
-                    has_rows = true;
-                    if self.is_computed(name) {
-                        introduced.push(name.as_str());
-                    }
-                    if start != 0 {
-                        for r in &mut rows {
-                            *r = r.checked_add(start).ok_or_else(|| {
-                                VolasError::Shape("cell write row is outside the frame".into())
-                            })?;
-                        }
+        let mut translated = volas_core::reserve_rows(count, "visible cell writes")?;
+        for (col, mut rows, values) in writes {
+            let name = self.frame.names().get(col).ok_or_else(|| {
+                VolasError::Shape(format!("cell write column {col} is outside the frame"))
+            })?;
+            if !rows.is_empty() {
+                has_rows = true;
+                if self.is_computed(name) {
+                    introduced.push(name.as_str());
+                }
+                if start != 0 {
+                    for r in &mut rows {
+                        *r = r.checked_add(start).ok_or_else(|| {
+                            VolasError::Shape("cell write row is outside the frame".into())
+                        })?;
                     }
                 }
-                Ok(CellWrite { col, rows, values })
-            })
-            .collect::<Result<_>>()?;
+            }
+            translated.push(CellWrite { col, rows, values });
+        }
         self.admit_assignment(&introduced, false, tf.is_some())?;
         let converts_cached_columns = !introduced.is_empty();
         if let Some(tfs) = tf {
-            let height = self.frame.height();
-            let leaves_forming = height
-                .checked_sub(1)
-                .is_some_and(|last| !self.may_change_data_row(&writes, last));
-            if !leaves_forming {
-                let staged_tf = budget.transient(|scope| {
-                    let after = height.checked_sub(1)
-                        .map(|last| self.preview_data_row_after_in(&writes, last, scope))
+            let staged = self.apply_prepared_cell_writes(translated, budget, |live, writes, scope| {
+                let last = live.height().checked_sub(1);
+                if last.is_some_and(|row| !live.may_change_data_row(writes, row)) {
+                    return Ok(None);
+                }
+                scope.transient(|scope| {
+                    let after = last
+                        .map(|last| live.preview_prepared_row(writes, last, scope))
                         .transpose()?;
-                    self.stage_tf_follow(tfs, after.as_ref(), None, scope)
-                })?;
-                self.apply_cell_writes(writes, budget)?;
-                *tfs = staged_tf;
-            } else {
-                self.apply_cell_writes(writes, budget)?;
+                    live.stage_tf_follow(tfs, after.as_ref(), None, scope).map(Some)
+                })
+            })?;
+            if let Some(staged) = staged {
+                **tfs = staged;
             }
         } else {
-            self.apply_cell_writes(writes, budget)?;
+            self.apply_cell_writes(translated, budget)?;
         }
         if converts_cached_columns {
             self.prune_window_declarations();

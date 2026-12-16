@@ -24,11 +24,11 @@ df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 
 `DataFrame.from_arrow(data, *, copy=False, max_bytes=None, nan_to_na=None) -> DataFrame`
 
-**volas 独有的静态方法**——从任何实现 Arrow **C-Stream** 协议（`__arrow_c_stream__`）的对象构造 `DataFrame`：`pyarrow.Table` / `RecordBatch` / `RecordBatchReader`、polars `DataFrame` 等。默认 `copy=False` 借用匹配的数值与 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照，多 chunk 来源直接写入最终缓冲区。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局与多 chunk 来源仍会复制。生产方的数组在其值被使用之前先校验：格式错误的数组（缓冲区个数或对齐不符、offsets 越界或非单调、字符串视图越出其缓冲区、非空字符串不是合法 UTF-8）抛出 `ValueError`；缓冲区实际有多大无法校验，由生产方保证，见 [Arrow 导入的信任边界](#arrow-导入的信任边界)。Arrow 中 null 字符串槽位的字节未作规定，volas 从不读取它们。一个帧最多容纳 2⁶⁰ − 1 行（这样每行一个 8 字节单元仍能放进一次分配）：没有列的来源只声明行数而不带任何缓冲区，超过这个上限时抛出 `ValueError`。导入将物化的字节数超过其[内存预算](#arrow-导入的信任边界)时，在分配之前抛出 `ValueError`。
+**volas 独有的静态方法**——从任何实现 Arrow **C-Stream** 协议（`__arrow_c_stream__`）的对象构造 `DataFrame`：`pyarrow.Table` / `RecordBatch` / `RecordBatchReader`、polars `DataFrame` 等。默认 `copy=False` 借用匹配的数值与 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照，多 chunk 来源直接写入最终缓冲区。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局与多 chunk 来源仍会复制。生产方的数组在其值被使用之前先校验：格式错误的数组（缓冲区个数或对齐不符、offsets 越界或非单调、字符串视图越出其缓冲区、非空字符串不是合法 UTF-8）抛出 `ValueError`；缓冲区实际有多大无法校验，由生产方保证，见 [Arrow 导入的信任边界](#arrow-导入的信任边界)。Arrow 中 null 字符串槽位的字节未作规定，volas 从不读取它们。一个帧最多容纳 2⁶⁰ − 1 行（这样每行一个 8 字节单元仍能放进一次分配）：没有列的来源只声明行数而不带任何缓冲区，超过这个上限时抛出 `ValueError`。独立导入的峰值超过其[内存上限](#arrow-导入的信任边界)时抛出 `ValueError`。
 
 - **data** Arrow 来源——任何实现 `__arrow_c_stream__` 的对象。
 - **copy** 仅限关键字的 `bool = False`：`True` 创建 owned 快照（含多 chunk 来源）；`False` 借用匹配的数值与 ns-datetime 缓冲区。Arrow 数据不可变，在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局与多 chunk 来源仍会复制。
-- **max_bytes** 仅限关键字的 `SupportsIndex | None = None`：导入最多可物化的字节数（所有批次的所有列合计）。`None` 时预算为宿主机的物理内存；更大的值无论多大都不会抬高预算。它按 Python 的整数协议（`__index__`，其自身抛出的错误原样传播）读取：bool、带掩码的 NumPy 标量或非整数抛出 `TypeError`，负数抛出 `ValueError`。
+- **max_bytes** 仅限关键字的 `SupportsIndex | None = None`：独立导入的峰值上限，计入所有批次的物化列、生成的掩码、峰值对齐副本，以及 volas 所拥有的 frame schema、批次目录和各批列目录的存储。生产方的借用缓冲区不计入。上限默认为宿主机物理内存，`max_bytes` 只能降低上限。超出上限抛出 `ValueError`。分配器拒绝或调用方的操作预算不足时抛出 `MemoryError`。它按 Python 的整数协议（`__index__`，其自身抛出的错误原样传播）读取：bool、带掩码的 NumPy 标量或非整数抛出 `TypeError`，负数抛出 `ValueError`。
 - **nan_to_na** 仅限关键字的 `bool | None = None`：默认（`None` 或 `False`）保留 Arrow 中有效的浮点 `NaN`；设为 `True` 时将有效浮点 `NaN` 转为 NA。来源中的 null 槽始终保持 NA。详见[导入与导出时的 NA 和 NaN](#导入与导出时的-na-和-nan)。
 
 <!-- doc-example: illustrative -->
@@ -113,7 +113,7 @@ pdf_arrow = df.to_pandas(dtype_backend='pyarrow')
 
 CSV 存储文本，读取时重新推断 dtype。例如字符串标签 `"001"` 和 `"2"` 可能读成整数 `1` 和 `2`，而 `"001"` 和 `"1"` 可能变成重复标签。用 `parse_dates` 恢复 datetime 列，用 `tz` 恢复带时区 datetime 索引的显示时区。这类索引写出的标签带有数字偏移量。较窄的数值 dtype、空列或全缺失列的 dtype 可能丢失，`float_format` 也可能对数值舍入。
 
-`read_csv` 始终将空字段（包括带引号的空字符串）读作缺失。它还识别 `na_values` 指定的标记，以及默认开启的 `keep_default_na=True` 所启用的内置标记（`#N/A`、`#N/A N/A`、`#NA`、`<NA>`、`N/A`、`NA`、`NULL`、`None`、`n/a`、`null`）。自定义 `na_rep` 需要匹配的读取标记。例如，用 `na_rep="MISSING"` 写出后，读取时传入 `na_values=["MISSING"]`。缺失单元格和匹配任一启用标记的有效文本都会读成 `volas.NA`。如果字符串索引标签被读成缺失，读取会抛出 `ValueError`。可设置 `keep_default_na=False` 来保留与内置标记相同的标签，或从 `na_values` 中省略对应的自定义标记。空标签始终被读成缺失。未声明类型且标签全为缺失时，索引列可能推断为 `float64`，从而在检查索引 dtype 时抛出 `DTypeError`。 [读取参数](../../README.zh-CN.md#read_csv)
+`read_csv` 始终将空字段（包括带引号的空字符串）读作缺失。它还识别 `na_values` 指定的标记，以及默认开启的 `keep_default_na=True` 所启用的内置标记（`#N/A`、`#N/A N/A`、`#NA`、`<NA>`、`N/A`、`NA`、`NULL`、`None`、`n/a`、`null`）。自定义 `na_rep` 需要匹配的读取标记。例如，用 `na_rep="MISSING"` 写出后，读取时传入 `na_values=["MISSING"]`。缺失单元格和匹配任一启用标记的有效文本都会读成 `volas.NA`。如果字符串索引标签被读成缺失，读取会抛出 `ValueError`。可设置 `keep_default_na=False` 来保留与内置标记相同的标签，或从 `na_values` 中省略对应的自定义标记。空标签始终被读成缺失。声明为日期的列和通过 `date_unit` 读取的纪元索引列都将大小写不敏感的 `NaT` 读成缺失，即使设置了 `keep_default_na=False`。日期数据列保留 NA，日期索引的缺失标签抛出 `ValueError`。未声明类型且标签全为缺失时，索引列可能推断为 `float64`，从而在检查索引 dtype 时抛出 `DTypeError`。 [读取参数](../../README.zh-CN.md#read_csv)
 
 只含一个空字段的记录写成 `""`，读取时仍计为一行。例如单列 `index=False` 导出中的空字段，或没有数据列、只有无名索引时的表头。`index=False` 且未选任何列时，`to_csv` 抛出 `ValueError`。
 
@@ -378,9 +378,9 @@ Arrow C-Data 与 C-Stream 接口交过来的是裸指针，以及生产方为它
 
 **缓冲区对齐。**Arrow 按缓冲区元素的宽度对齐缓冲区，最多对齐到 8 字节；这样对齐的缓冲区无论位于何处都合法：IPC 流或文件把每个缓冲区填充到 8 字节，因此内存映射的 `string_view`、`decimal128` 或 `decimal256` 列可能从 16 字节边界之后 8 字节处开始。这样的列经 `__arrow_c_array__` 与 `__arrow_c_stream__` 都能导入，`copy=False` 与 `copy=True` 均可。volas 只能在 16 字节边界上原地读取视图或 decimal 值，因此先复制该缓冲区中数组窗口内的部分：每个视图或 `decimal128` 单元格 16 字节、每个 `decimal256` 单元格 32 字节，窗口之外的单元格从不复制；导入在将该批写入最终列后释放对齐副本。下文的内存预算计入最终列存储和单批对齐副本的最大总量。低于 Arrow 对齐的缓冲区（`int32` 键或 offsets 不在 4 字节边界上，8 字节元素、视图或 decimal 不在 8 字节边界上）属于格式错误：`ValueError` 会写明该缓冲区及这条规则，例如 `the views buffer is not aligned to 8 bytes (Arrow aligns a buffer to the width of its items, at most 8 bytes)`。
 
-**内存预算。**有些布局声明的单元格不由任何内存支撑：`null` 列根本没有缓冲区，字典编码列则把取值复制进其键指向的每个单元格。几 KB 的合法 Arrow 就能这样声明出数 TB，而允许内存超额分配（overcommit）的操作系统会批准这样的分配，等到写入时再杀死进程。因此导入在分配列存储之前，先统计它将物化的字节数，覆盖所有批次的所有列：每个单元格 8 字节（`int32` 与 `float32` 为 4 字节，`bool` 为 1 字节）；`str` 列另计其文本，以及每个单元格一个、再加一个的 8 字节 offset；有缺失值的列还计每个单元格 1 位、按 8 字节字取整的有效性位图。借用导入的列只计它构建的掩码；为原地读取而复制的缓冲区计入其窗口的字节数（见上文的缓冲区对齐）。超出预算时导入抛出 `ValueError` 并给出该大小（`the Arrow import would materialize N bytes, over …`）。预算是宿主机的物理内存，`from_arrow(..., max_bytes=n)` 可将其降到 `n` 字节；更大的 `n` 不会抬高预算。预算之内的分配若仍被宿主机拒绝，则抛出 `MemoryError`。
+**内存预算。**有些布局声明的单元格不由任何内存支撑：`null` 列根本没有缓冲区，字典编码列则把取值复制进其键指向的每个单元格。几 KB 的合法 Arrow 就能这样声明出数 TB，而允许内存超额分配（overcommit）的操作系统会批准这样的分配，等到写入时再杀死进程。因此导入在分配列存储之前，先统计它将物化的字节数，覆盖所有批次的所有列：每个单元格 8 字节（`int32` 与 `float32` 为 4 字节，`bool` 为 1 字节）；`str` 列另计其文本，以及每个单元格一个、再加一个的 8 字节 offset；有缺失值的列还计每个单元格 1 位、按 8 字节字取整的有效性位图。借用导入的列只计它构建的掩码；为原地读取而复制的缓冲区计入其窗口的字节数（见上文的缓冲区对齐）。独立的 `Series.from_arrow` 和 `DataFrame.from_arrow` 在峰值超过有效上限时抛出 `ValueError` 并给出该大小（`the Arrow import would materialize N bytes, over …`）。上限默认为宿主机物理内存，`max_bytes` 可以降低上限。在其他操作中导入 Arrow（例如从列映射构造 DataFrame）共用该操作的预算，预算拒绝时抛出 `MemoryError`。预算之内的分配若仍被宿主机拒绝，则抛出 `MemoryError`。
 
-多批次导入在计算物化峰值时保留生产方已分配的缓冲区。通过预算检查后，先分配最终列，再逐批对齐、校验并写入，在处理下一批之前释放该批的缓冲区。
+流式导入还计入 volas 所拥有的 schema、批次目录和各批列目录的已分配容量。仅 schema 即超出上限时，导入会在请求首批数据前拒绝。目录与待物化数据的下限之和超过预算时，导入停止请求后续批次。规划期间保留生产方已分配的缓冲区，其字节数不计入上限。通过预算检查后，先分配最终列，再逐批对齐、校验并写入，在处理下一批之前释放该批的缓冲区。
 
 **生产方保证什么。**每个缓冲区实际持有数组的 `length` 与 `offset`、字符串 offsets 和字符串视图大小所声明的字节。若数组声明的多于生产方实际分配的——例如一个本身合法的数组带着超大的 `offset`，或字符串视图大小超过其缓冲区——导入就会读取不属于该数组的内存，可能读到别处的字节，也可能使进程崩溃。pyarrow、polars 等 Arrow 库导出的数组都满足这一保证。
 

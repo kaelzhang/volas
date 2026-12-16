@@ -45,11 +45,11 @@ impl PreparedCache {
     ) -> Result<PreparedCache> {
         let mut scope = budget.scope();
         input.admit_current_in(&mut scope)?;
-        scope.mark_transient();
-        let budget = &mut *scope;
         let df = input.frame();
         let bound = crate::live::bind_for_live(input, node)?.into_owned();
-        let lead = if starts_here { None } else { input.exact_visible_lead(&bound, options, budget)? };
+        let lead = if starts_here { None } else { input.visible_execution_input(&bound, options, &mut scope)?.0 };
+        scope.mark_transient();
+        let budget = &mut *scope;
         let since = lead.as_ref().map_or(input.origin(), LiveFrame::origin);
         let reach = crate::lookback::reach(&bound);
         let binding_key = history::key_for(input, &bound)?;
@@ -71,10 +71,9 @@ impl PreparedCache {
         let ws = budget.workspace("cache install");
         let (values, state, before, anchors) = if let Some(led) = lead {
             let values = budget.transient(|scope| {
-                let resident = led.materialized_lead_bytes(scope)?;
-                let values = execute_at_in(&led, led.frame(), 0, &bound, options, resident, scope)?;
+                let values = execute_at_in(&led, led.frame(), 0, &bound, options, 0, scope)?;
                 let offset = input.origin() - led.origin();
-                let workspace = scope.workspace("cache lead output").with_resident(resident);
+                let workspace = scope.workspace("cache lead output");
                 crate::exec::slice_operand(&values, offset, offset + df.height(), &workspace)
             })?;
             let mut output = budget.scope();
@@ -218,7 +217,7 @@ pub(crate) fn install_computed_live(
     frame.check_kept(&bound, name)?;
     frame.check_bound_admission(&bound, name)?;
     if !frame.is_computed(name) {
-        if let Some(actual) = crate::live::namespace::data_column_name(frame, name, false) {
+        if let Some(actual) = crate::live::namespace::data_column_label(frame, name, false) {
             return Err(VolasError::Value(format!(
                 "cannot install '{name}': directive identity conflicts with data column '{actual}'"
             )));

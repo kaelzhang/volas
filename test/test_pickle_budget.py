@@ -952,7 +952,6 @@ def test_zero_column_raw_warmup_checkpoint_admitted_against_budget(case, script)
 
 
 def test_legal_zero_column_raw_warmup_checkpoint_round_trips_and_refreshes():
-    """A legal zero-column raw warm-up checkpoint unpickles and replays bit-identically."""
     df = DataFrame({'unused': [1.0, 2.0, 3.0, 4.0, 5.0]})
     df['ema:5@(1)']
     st = dict(df.__reduce__()[1][0])
@@ -967,12 +966,15 @@ def test_legal_zero_column_raw_warmup_checkpoint_round_trips_and_refreshes():
     )]
     restored = pickle.loads(pickle.dumps(volas_rs._unpickle(st)))
     restored.append(DataFrame({'unused': [6.0, 7.0]}))
-    expected = DataFrame({'unused': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]})['ema:5@(1)'].to_numpy()[4:]
-    np.testing.assert_allclose(restored['ema:5@(1)'].to_numpy(), expected, equal_nan=True)
-    # Also force full raw warm-up replay after invalidating row 0 via a write.
-    restored.loc[restored.index[0], 'unused'] = 5.0
-    np.testing.assert_allclose(restored['ema:5@(1)'].to_numpy(), expected, equal_nan=True)
-
+    batch = DataFrame({'unused': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]})['ema:5@(1)'].to_numpy()[4:]
+    for update in (False, True):
+        if update:  # Invalidate the first visible row and replay the raw warm-up again.
+            restored.loc[restored.index[0], 'unused'] = 5.0
+        series = restored['ema:5@(1)']
+        result = series.to_numpy()
+        assert result.dtype == batch.dtype == np.dtype('float64') and series.isna().to_list() == [False] * 3
+        np.testing.assert_array_equal(result.view(np.uint64), [0x3FF0000000000000] * 3)
+        np.testing.assert_array_equal(result.view(np.uint64), batch.view(np.uint64))
 
 def test_unbacked_range_index_directive_refuses_over_working_set_budget():
     """A zero-column RangeIndex frame refuses directives whose working set exceeds host RAM."""

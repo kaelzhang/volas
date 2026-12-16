@@ -1,6 +1,6 @@
 //! Scalar and summary reductions for Series.
 
-use std::sync::Arc;
+use volas_core::index::SharedIndex;
 
 use pyo3::prelude::*;
 use volas_core::{Column, Index, IndexKind, MemoryBudget, Reduction, ReductionOptions, Series};
@@ -37,7 +37,7 @@ impl PySeries {
             .collect();
         let index = Index::new(None, IndexKind::Str(labels.into())).map_err(pyerr)?;
         Ok(PySeries {
-            inner: Series::new(self.inner.name().map(str::to_owned), data, Arc::new(index)).map_err(pyerr)?,
+            inner: Series::new(self.inner.name().map(str::to_owned), data, SharedIndex::try_new(index).map_err(pyerr)?).map_err(pyerr)?,
         })
     }
 }

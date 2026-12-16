@@ -26,7 +26,8 @@ dtypes — a fast, pandas-subset CSV reader.
   third column. Empty fields get `Unnamed: {position}` (zero-based) after the
   explicit names are resolved, with a suffix if needed.
 - **parse_dates?** `list[str] | None = None` column names to parse into datetime
-  columns. The text `NaT` is case-insensitive and gives a missing cell. Calendar
+  columns. A case-insensitive `NaT` token gives a missing cell even with
+  `keep_default_na=False`. Calendar
   and decimal epoch text with a nonzero sub-nanosecond fraction raises
   `PrecisionLossError`, even outside the representable range.
 - **index_col?** `str | int | None = None` a column name or integer position to move
@@ -64,7 +65,10 @@ dtypes — a fast, pandas-subset CSV reader.
   nanosecond precision raise `PrecisionLossError`; `tz` then only sets the display
   zone). One of `'s'` (seconds), `'ms'` (milliseconds), `'us'` (microseconds) and
   `'ns'` (nanoseconds). An invalid unit raises `ValueError` even if the index
-  column has no timestamps.
+  column has no timestamps. Case-insensitive `NaT` is missing in
+  a `date_unit` column even with `keep_default_na=False`, so it raises
+  `ValueError` when used as an index label. Rust CSV epoch data columns
+  (`DateParse::Epoch`) retain such cells as NA.
 
 A file the operating system refuses raises the matching `OSError` subclass, as
 `open` does — `FileNotFoundError` for a missing file, `PermissionError`,
@@ -266,7 +270,8 @@ class (or `except VolasError`):
 | `DirectiveError` | `ValueError`, `VolasError` | Base class for directive errors (`DirectiveSyntaxError` for malformed syntax and `DirectiveValueError` for unknown commands/columns or invalid arguments). See [Directive error handling](directives.md#error-handling). |
 
 Other standard protocol exceptions keep their built-in types: missing labels
-raise `KeyError`, out-of-range positions raise `IndexError`, allocation and
-memory-budget failures raise `MemoryError`, and filesystem failures raise
-`OSError` subclasses (`FileNotFoundError`, `PermissionError`,
-`IsADirectoryError`).
+raise `KeyError`, out-of-range positions raise `IndexError`, and filesystem
+failures raise `OSError` subclasses (`FileNotFoundError`, `PermissionError`,
+`IsADirectoryError`). Allocator and caller operation budget refusals raise
+`MemoryError`. Standalone `from_arrow` raises `ValueError` if the import
+exceeds its effective byte cap. See [Arrow memory accounting](interop.md#arrow-import-trust-boundary).

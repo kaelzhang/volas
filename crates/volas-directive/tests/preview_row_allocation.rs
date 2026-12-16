@@ -60,7 +60,7 @@ fn reference_preview(
         .map(|(_, n)| n.clone())
         .collect();
     let sub = staged.select(&kept)?;
-    sub.slice_rows(row, row + 1, SliceMode::ReadOnly)
+    sub.slice_rows_in_budget(row, row + 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default())
 }
 
 fn build_frame(height: usize) -> LiveFrame {
@@ -96,7 +96,7 @@ fn build_frame(height: usize) -> LiveFrame {
 fn measure_preview_bytes(live: &LiveFrame, writes: &[CellWrite], row: usize) -> usize {
     ALLOC_BYTES.store(0, Ordering::Relaxed);
     ENABLED.store(true, Ordering::Relaxed);
-    let preview = live.preview_data_row_after_in(writes, row, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let preview = live.preview_data_row_after_in(writes.to_vec(), row, &mut volas_core::MemoryBudget::host_default()).unwrap();
     ENABLED.store(false, Ordering::Relaxed);
     let bytes = ALLOC_BYTES.load(Ordering::Relaxed);
     assert_eq!(preview.height(), 1);
@@ -135,7 +135,7 @@ fn preview_data_row_after_matches_full_clone_and_allocates_o_width() {
         },
     ];
     assert_frames_equal(
-        &live.preview_data_row_after_in(&mix_a, last, &mut volas_core::MemoryBudget::host_default()).unwrap(),
+        &live.preview_data_row_after_in(mix_a.clone(), last, &mut volas_core::MemoryBudget::host_default()).unwrap(),
         &reference_preview(&live, &mix_a, last).unwrap(),
     );
 
@@ -153,7 +153,7 @@ fn preview_data_row_after_matches_full_clone_and_allocates_o_width() {
         },
     ];
     assert_frames_equal(
-        &live.preview_data_row_after_in(&mix_b, last, &mut volas_core::MemoryBudget::host_default()).unwrap(),
+        &live.preview_data_row_after_in(mix_b.clone(), last, &mut volas_core::MemoryBudget::host_default()).unwrap(),
         &reference_preview(&live, &mix_b, last).unwrap(),
     );
 
@@ -171,7 +171,7 @@ fn preview_data_row_after_matches_full_clone_and_allocates_o_width() {
         },
     ];
     assert_frames_equal(
-        &live.preview_data_row_after_in(&mix_c, last, &mut volas_core::MemoryBudget::host_default()).unwrap(),
+        &live.preview_data_row_after_in(mix_c.clone(), last, &mut volas_core::MemoryBudget::host_default()).unwrap(),
         &reference_preview(&live, &mix_c, last).unwrap(),
     );
 
@@ -182,7 +182,7 @@ fn preview_data_row_after_matches_full_clone_and_allocates_o_width() {
         values: Column::str(vec!["bad".to_string()]),
     }];
     assert!(matches!(
-        live.preview_data_row_after_in(&bad, last, &mut volas_core::MemoryBudget::host_default()),
+        live.preview_data_row_after_in(bad.clone(), last, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::DType(_))
     ));
 

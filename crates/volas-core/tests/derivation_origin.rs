@@ -1,7 +1,6 @@
 //! Pure `DataFrame` derivation tests (`derive_new_series_columns` and tabular derivations).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use volas_core::{
     CastTarget, Column, DType, DataFrame, Index, IndexKind, SliceMode, Tz, VolasError,
@@ -34,7 +33,7 @@ fn sliced_frame() -> DataFrame {
         ),
     )
     .unwrap();
-    df.slice_rows(2, 6, SliceMode::ReadOnly).unwrap()
+    df.slice_rows_in_budget(2, 6, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 #[test]
@@ -48,7 +47,7 @@ fn derive_new_series_columns_retires_schema_and_validates_shape() {
             base.column("aux").unwrap().clone(),
         ])
         .unwrap();
-    assert!(!Arc::ptr_eq(base.names_arc(), cast.names_arc()));
+    assert_ne!(base.names_owner().identity(), cast.names_owner().identity());
     assert_eq!(cast.column("close").unwrap().dtype(), DType::F32);
 
     // Shape mismatches are rejected cleanly.
@@ -68,10 +67,10 @@ fn public_tabular_derivations_preserve_heights_and_reject_duplicate_projections(
     assert_eq!(tail.height(), 4);
 
     assert!(matches!(
-        tail.project(&["close".into(), "close".into()], 0, 4),
+        tail.project_in_budget(&["close".into(), "close".into()], 0, 4, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Value(_))
     ));
-    assert_eq!(tail.project(&["close".into()], 1, 3).unwrap().height(), 2);
+    assert_eq!(tail.project_in_budget(&["close".into()], 1, 3, &mut volas_core::MemoryBudget::host_default()).unwrap().height(), 2);
     assert_eq!(tail.select(&["close".into()]).unwrap().height(), 4);
 
     let dropped = tail.drop_columns(&["aux".into()]).unwrap();
@@ -80,17 +79,18 @@ fn public_tabular_derivations_preserve_heights_and_reject_duplicate_projections(
 
     let mut rename_map = HashMap::new();
     rename_map.insert("aux".into(), "k".into());
-    let mut astype_map = HashMap::new();
-    astype_map.insert("close".into(), DType::F32);
 
     for (derived, expected_height) in [
-        (tail.rename(&rename_map).unwrap(), 4),
-        (tail.astype(&astype_map).unwrap(), 4),
-        (tail.set_index("aux").unwrap(), 4),
-        (tail.reset_index(Some("t")).unwrap(), 4),
+        (tail.rename_in_budget(&rename_map, &mut volas_core::MemoryBudget::host_default()).unwrap(), 4),
+        (tail.cast_columns(
+            &[(tail.require_column_pos("close").unwrap(), CastTarget::DType(DType::F32))],
+            &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), 4),
+        (tail.set_index_in_budget("aux", &mut volas_core::MemoryBudget::host_default()).unwrap(), 4),
+        (tail.reset_index_in_budget(Some("t"), &mut volas_core::MemoryBudget::host_default()).unwrap(), 4),
         (tail.tz_localize(Some(Tz::Utc), &mut volas_core::MemoryBudget::host_default()).unwrap(), 4),
         (tail.set_index_tz(Tz::Utc).unwrap(), 4),
-        (tail.take(&[0, 2]).unwrap(), 2),
+        (tail.take_in_budget(&[0, 2], &mut volas_core::MemoryBudget::host_default()).unwrap(), 2),
     ] {
         assert_eq!(derived.height(), expected_height);
     }

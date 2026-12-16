@@ -102,7 +102,7 @@ fn row_selection_after_a_batch_uses_the_final_cell_values() {
         ], &mut crate::MemoryBudget::host_default())
         .unwrap();
     writes.land();
-    let row = candidate.slice_rows(3, 4, super::SliceMode::ReadOnly).unwrap();
+    let row = candidate.slice_rows_in_budget(3, 4, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap();
     assert_eq!(row.names(), ["x", "n", "c"]);
     assert_eq!(row.height(), 1);
     assert_eq!(f64s(&row, "x"), [12.0]);
@@ -115,10 +115,10 @@ fn row_selection_after_a_batch_uses_the_final_cell_values() {
 fn data_rows_hold_all_columns_at_their_labels() {
     let df = frame();
     assert_eq!(
-        (df.slice_rows(4, 4, super::SliceMode::ReadOnly).unwrap().height(), df.slice_rows(4, 4, super::SliceMode::ReadOnly).unwrap().names()),
+        (df.slice_rows_in_budget(4, 4, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap().height(), df.slice_rows_in_budget(4, 4, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap().names()),
         (0, &["x".to_string(), "n".to_string(), "c".to_string()][..])
     );
-    let row = df.slice_rows(2, 3, super::SliceMode::ReadOnly).unwrap();
+    let row = df.slice_rows_in_budget(2, 3, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap();
     assert_eq!(row.names(), ["x", "n", "c"]);
     assert_eq!(row.index().label_at(0), Label::I64(2));
     assert_eq!(f64s(&row, "x"), [3.0]);
@@ -152,6 +152,14 @@ fn unsorted_str_check_writes_respects_tight_budget() {
     ));
 }
 
+fn text_write_directory_bytes(writes: usize) -> u64 {
+    (writes * (std::mem::size_of::<CellWrite>()
+        + std::mem::size_of::<(usize, usize)>()
+        + std::mem::size_of::<(&[usize], &Column)>())
+        + std::mem::size_of::<(usize, super::cells::ScatterPlan)>()
+        + std::mem::size_of::<(usize, super::cells::StagedColumn)>()) as u64
+}
+
 #[test]
 fn utf8_check_writes_prices_transient_cell_slots_against_budget() {
     let n = 4096;
@@ -169,7 +177,7 @@ fn utf8_check_writes_prices_transient_cell_slots_against_budget() {
     ));
     assert_eq!(tight.committed(), 0);
 
-    let mut exact = crate::MemoryBudget::with_cap(Some(rebuilt_bytes + slots_bytes));
+    let mut exact = crate::MemoryBudget::with_cap(Some(rebuilt_bytes + slots_bytes + text_write_directory_bytes(1)));
     df.check_writes(vec![w(0, &[0], Column::str(vec!["a".into()]))], &mut exact).unwrap().land();
     assert_eq!(exact.committed(), u128::from(rebuilt_bytes));
     assert_eq!(df.column("s").unwrap().str_at(0), Some("a"));
@@ -235,7 +243,7 @@ fn utf8_check_writes_merges_repeated_writes_to_same_column() {
     ));
     assert_eq!(tight.committed(), 0);
 
-    let mut exact = crate::MemoryBudget::with_cap(Some(rebuilt_bytes + slots_bytes));
+    let mut exact = crate::MemoryBudget::with_cap(Some(rebuilt_bytes + slots_bytes + text_write_directory_bytes(2)));
     let batch = df.check_writes(
         vec![
             w(0, &[0], Column::str(vec![big.clone()])),
@@ -243,11 +251,14 @@ fn utf8_check_writes_merges_repeated_writes_to_same_column() {
         ],
         &mut exact,
     ).unwrap();
-    assert_eq!(exact.committed(), u128::from(rebuilt_bytes));
+    let held_bytes = 2 * std::mem::size_of::<CellWrite>()
+        + std::mem::size_of::<(usize, super::cells::StagedColumn)>();
+    assert_eq!(exact.committed(), u128::from(rebuilt_bytes) + held_bytes as u128);
     let tail = batch.frame().column("s").unwrap().str_at(2).map(str::to_owned);
     batch.land();
+    assert_eq!(exact.committed(), u128::from(rebuilt_bytes));
     assert_eq!(df.column("s").unwrap().str_at(2), tail.as_deref());
-    let selected = df.slice_rows(0, 2, super::SliceMode::ReadOnly).unwrap();
+    let selected = df.slice_rows_in_budget(0, 2, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap();
     assert_eq!(selected.column("s").unwrap().str_at(0), Some(big.as_str()));
     assert_eq!(selected.column("s").unwrap().str_at(1), Some("B"));
     assert_eq!(df.column("s").unwrap().str_at(0), Some(big.as_str()));
@@ -260,7 +271,7 @@ fn utf8_check_writes_merges_repeated_writes_to_same_column() {
         None,
     ).unwrap();
     let final_rebuilt = ((n + 1) * std::mem::size_of::<i64>() + 1) as u64;
-    let mut tight2 = crate::MemoryBudget::with_cap(Some(final_rebuilt + slots_bytes));
+    let mut tight2 = crate::MemoryBudget::with_cap(Some(final_rebuilt + slots_bytes + text_write_directory_bytes(2)));
     df2.check_writes(
         vec![
             w(0, &[0], Column::str(vec![big])),
@@ -305,4 +316,33 @@ fn check_writes_releases_transient_cross_dtype_conversion_budget() {
         assert_eq!(budget.committed(), 0, "transient conversion bytes leaked on write {v}");
     }
     assert_eq!(df.column("x").unwrap().as_f64().unwrap()[0], 3.0);
+}
+
+#[test]
+fn column_and_frame_text_scatter_share_payload_and_validity_rules() {
+    let rows = [0, 2, 0];
+    let values = Column::str_from_options([Some("replaced".into()), None, Some("winner".into())]);
+    let source = Column::str(vec!["a".into(), "b".into(), "c".into()]);
+    let mut column = source.clone();
+    let mut frame = DataFrame::new(vec!["x".into()], vec![source.clone()], None).unwrap();
+    let identity = source.storage_identity();
+    let mut tight = crate::MemoryBudget::with_cap(Some(16));
+    assert!(matches!(column.scatter_assignable(&rows, &values, &mut tight), Err(VolasError::Memory(_))));
+    assert_eq!(column.storage_identity(), identity);
+    assert_eq!(tight.committed(), 0);
+    assert!(matches!(frame.check_writes(vec![w(0, &rows, values.clone())], &mut tight), Err(VolasError::Memory(_))));
+    assert_eq!(frame.columns()[0].storage_identity(), identity);
+    assert_eq!(tight.committed(), 0);
+
+    let mut budget = crate::MemoryBudget::host_default();
+    column.scatter_assignable(&rows, &values, &mut budget).unwrap();
+    frame.check_writes(vec![w(0, &rows, values)], &mut budget).unwrap().land();
+    for actual in [&column, &frame.columns()[0]] {
+        assert_eq!(actual.validity_mask(true).unwrap(), [true, true, false]);
+        assert_eq!(actual.str_at(0), Some("winner"));
+        assert_eq!(actual.str_at(1), Some("b"));
+        assert_eq!(actual.str_at(2), Some(""));
+    }
+    assert_eq!(source.str_at(0), Some("a"));
+    assert_eq!(source.str_at(2), Some("c"));
 }

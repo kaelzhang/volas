@@ -85,6 +85,10 @@ fn exact_division_admits_live_limbs_before_mutation() {
     let mut exact = prepare(&step);
     let before_bytes = exact.resident_bytes();
     let before = exact.try_divided_by_in(&divisor).unwrap().unwrap().to_bits();
+    // Exact rational oracle: sum (i + 1) * numerator[i] / prime[i], then
+    // divide by seven and round once. The tiny terms are over 1,800 binary
+    // places below MAX, far below the distance to a rounding midpoint.
+    assert_eq!(before, 0x7e08_8aec_64c5_1610);
     let (success, measured) = measure(before_bytes, || exact.try_step_in(4, term));
     success.unwrap();
     let peak = step.peak_bytes();
@@ -108,6 +112,7 @@ fn exact_division_admits_live_limbs_before_mutation() {
     step.reset_peak();
     let (projected, measured) = measure(exact.resident_bytes(), || exact.try_divided_by_in(&divisor));
     let bits = projected.unwrap().unwrap().to_bits();
+    assert_eq!(bits, 0x7e08_8aec_64c5_1610);
     assert!(measured <= step.peak_bytes());
     short_step.set_limit(step.peak_bytes() - 1).unwrap();
     let (refused, observed) = measure(retry.resident_bytes(), || retry.try_divided_by_in(&divisor));
@@ -128,4 +133,36 @@ fn exact_division_admits_live_limbs_before_mutation() {
         oracle.try_add_weighted_ratio_in(Wide::new(-1.0, -4000), den, Wide::of((row + 1) as f64), &oracle_budget).unwrap();
     }
     assert_eq!(bits, oracle.divided_by(Wide::of(7.0), &oracle_budget).unwrap().to_bits());
+}
+
+#[test]
+fn quotient_window_growth_keeps_the_old_and_new_allocations_debited() {
+    let budget = SpillBudget::new(u128::MAX);
+    let mut window = SlidingQuotientSum::<false, _>::new(8, &budget);
+    let (first, single) = measure(0, || window.try_step_in(0, |_, _| Ok(None)));
+    first.unwrap();
+    // The first table contains one row and the implicit denominator
+    // becomes one allocated u64. Growth doubles the one-row table.
+    let denominator = size_of::<u64>() as u128;
+    let row = single - denominator;
+    assert!(row > 0);
+    assert_eq!(window.resident_bytes(), row + denominator);
+    assert_eq!(budget.live_bytes(), row + denominator);
+    let growth = 3 * row + 2 * denominator;
+    budget.set_limit(growth - 1).unwrap();
+    let (refusal, measured) = measure(row + denominator, || window.try_step_in(1, |_, _| Ok(None)));
+    assert_eq!(refusal, Err(SpillExhausted));
+    assert!(measured < growth);
+    assert_eq!(budget.live_bytes(), row + denominator);
+    budget.set_limit(growth).unwrap();
+    budget.reset_peak();
+    let (result, measured) = measure(row + denominator, || window.try_step_in(1, |_, _| Ok(None)));
+    result.unwrap();
+    assert_eq!(measured, growth);
+    assert_eq!(budget.peak_bytes(), growth);
+    assert_eq!(window.resident_bytes(), 2 * row + denominator);
+    assert_eq!(budget.live_bytes(), 2 * row + denominator);
+    assert_eq!(window.try_divided_by_in(WideSum::of(1.0)), Ok(None));
+    drop(window);
+    assert_eq!(budget.live_bytes(), 0);
 }

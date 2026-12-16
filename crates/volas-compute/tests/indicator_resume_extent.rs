@@ -251,18 +251,13 @@ mod retained_mavp_checkpoint {
         let n = 600;
         let prices = Column::f64((0..n).map(|i| 100.0 + i as f64).collect());
         let selectors = Column::f64(vec![2.0; n]);
-        let source = MavpSource {
-            prices: &prices,
-            selectors: &selectors,
-            coverage: 0..n,
-            keep_from: 500,
-        };
+        let source = MavpSource::new(&prices, &selectors, 0..n, 500).unwrap();
         let ws = ample_workspace();
         let pass = codec.capture_mavp_pass(&source, 0..n, &[], &ws).unwrap();
-        let original = MavpSource { keep_from: 0, coverage: 0..n, ..source };
+        let original = source.with_keep_from(0).unwrap();
         let base = codec.quote_mavp(&original, 0..n, &[], &ws).unwrap();
         assert_eq!(pass.after.len(), base.after_words + 3 * 500);
-        let decoded = codec.restore(&pass.after, &b.workspace("indicator checkpoint"));
+        let decoded = codec.restore_mavp(&pass.after, &source, &b.workspace("indicator checkpoint"));
         assert!(
             decoded.is_ok(),
             "MAVP covered checkpoint must decode under host budget: {:?}",
@@ -283,15 +278,15 @@ fn activated_mavp_keeps_fixed_checkpoint_and_resident_capacity() {
             IndicatorOptions { window_clock: clock, recursive_clock: clock, ..Default::default() },
         ).unwrap();
         let initial_price = Column::f64(vec![]);
-        let initial = MavpSource { prices: &initial_price, selectors: &initial_price, coverage: 0..0, keep_from: 0 };
+        let initial = MavpSource::new(&initial_price, &initial_price, 0..0, 0 ).unwrap();
         let pass = codec.capture_mavp_pass(&initial, 0..0, &[], &room).unwrap();
-        let mut state = codec.restore(&pass.after, &room).unwrap();
+        let mut state = codec.restore_mavp(&pass.after, &initial, &room).unwrap();
         let mut plateau = None;
         for row in 0_usize..128 {
             let start = (row + 1).saturating_sub(3);
             let price = Column::f64((start..=row).map(|i| 100.0 + i as f64).collect());
             let periods = Column::f64(vec![2.0; row + 1 - start]);
-            let source = MavpSource { prices: &price, selectors: &periods, coverage: start..row + 1, keep_from: start };
+            let source = MavpSource::new(&price, &periods, start..row + 1, start ).unwrap();
             let value = codec.advance_mavp(&mut state, &source, &room).unwrap();
             assert_eq!(value, (row > 0).then_some(99.5 + row as f64));
             let quote = codec.quote_mavp_retention(&state, &source).unwrap();
@@ -307,9 +302,9 @@ fn activated_mavp_keeps_fixed_checkpoint_and_resident_capacity() {
                     // Removing the only active lane leaves a dormant period
                     // whose displaced prices are absent from the record.
                     let missing_lane = &record[..31 + 2 * 5];
-                    assert!(matches!(codec.restore(missing_lane, &room), Err(VolasError::Value(_))));
+                    assert!(matches!(codec.restore_mavp(missing_lane, &source, &room), Err(VolasError::Value(_))));
                 }
-                state = codec.restore(&record, &room).unwrap();
+                state = codec.restore_mavp(&record, &source, &room).unwrap();
             }
         }
     }
@@ -332,16 +327,16 @@ fn dormant_finite_mavp_reads_the_original_trailing_observations_after_eviction()
             IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype: MaKind::from_matype(0).unwrap() },
             IndicatorOptions { window_clock: clock, ..Default::default() },
         ).unwrap();
-        let source = MavpSource { prices: &price, selectors: &periods, coverage: 0..11, keep_from: 9 };
+        let source = MavpSource::new(&price, &periods, 0..11, 9 ).unwrap();
         let initial = codec.capture_mavp_pass(&source, 0..9, &[], &room).unwrap();
-        let mut state = codec.restore(&initial.after, &room).unwrap();
+        let mut state = codec.restore_mavp(&initial.after, &source, &room).unwrap();
         let tail_price = Column::f64(vec![109.0, 110.0]);
         let tail_periods = Column::f64(vec![3.0; 2]);
-        let tail = MavpSource { prices: &tail_price, selectors: &tail_periods, coverage: 9..11, keep_from: 9 };
+        let tail = MavpSource::new(&tail_price, &tail_periods, 9..11, 9 ).unwrap();
         let quote = codec.quote_mavp_retention(&state, &tail).unwrap();
         let observations = if clock == Clock::Observations { 2 } else { 1 };
         // The retained entries encode absolute row coordinates and payload in three words.
-        let no_retention = MavpSource { keep_from: 0, coverage: 0..11, ..source };
+        let no_retention = source.with_keep_from(0).unwrap();
         let uncompressed = codec.quote_mavp(&no_retention, 0..9, &[], &room).unwrap();
         assert_eq!(quote.words, uncompressed.after_words + observations * 3);
         let expected = if clock == Clock::Observations { Some((106.0 + 108.0 + 109.0) / 3.0) } else { None };
@@ -365,8 +360,8 @@ fn visible_observations_displace_evicted_prices_before_a_finite_period_is_select
         Validity::from_valid_iter(9, (0..9).map(|row| row != 6)).unwrap(),
     ).unwrap();
     let selectors = Column::f64(vec![2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 3.0]);
-    let source = MavpSource { prices: &prices, selectors: &selectors, coverage: 0..9, keep_from: 5 };
-    let no_eviction = MavpSource { prices: &prices, selectors: &selectors, coverage: 0..9, keep_from: 0 };
+    let source = MavpSource::new(&prices, &selectors, 0..9, 5 ).unwrap();
+    let no_eviction = MavpSource::new(&prices, &selectors, 0..9, 0 ).unwrap();
     let marks = [5, 6, 7, 8];
     let evicted = codec.capture_mavp_pass(&source, 0..8, &marks, &room).unwrap();
     let original = codec.capture_mavp_pass(&no_eviction, 0..8, &marks, &room).unwrap();
@@ -375,12 +370,12 @@ fn visible_observations_displace_evicted_prices_before_a_finite_period_is_select
     for (end, retained) in [(5, 2), (6, 1), (7, 1), (8, 0)] {
         let words = evicted.points.at(end).unwrap();
         assert_eq!(words.len(), original.points.at(end).unwrap().len() + 3 * retained);
-        assert_eq!(codec.restore(words, &room).unwrap().cursor().next_row, end);
+        assert_eq!(codec.restore_mavp(words, &source, &room).unwrap().cursor().next_row, end);
     }
-    let mut state = codec.restore(&evicted.after, &room).unwrap();
+    let mut state = codec.restore_mavp(&evicted.after, &source, &room).unwrap();
     let tail_prices = prices.slice(5, 9).unwrap();
     let tail_selectors = selectors.slice(5, 9).unwrap();
-    let tail = MavpSource { prices: &tail_prices, selectors: &tail_selectors, coverage: 5..9, keep_from: 5 };
+    let tail = MavpSource::new(&tail_prices, &tail_selectors, 5..9, 5 ).unwrap();
     assert_eq!(
         codec.advance_mavp(&mut state, &tail, &room).unwrap(),
         Some((105.0 + 107.0 + 108.0) / 3.0)
@@ -405,7 +400,7 @@ fn sparse_mavp_counts_visible_observations_once_across_the_whole_pass() {
         ).unwrap();
         let selectors = Column::f64(vec![30.0; rows]);
         let marks = [spacing, 13 * spacing, rows];
-        let source = MavpSource { prices: &prices, selectors: &selectors, coverage: 0..rows, keep_from: 1 };
+        let source = MavpSource::new(&prices, &selectors, 0..rows, 1 ).unwrap();
         let (quote, quote_reads) = measure_mavp_source_reads(|| codec.quote_mavp(&source, 0..rows, &marks, &storage));
         let quote = quote.unwrap();
         assert_eq!(quote_reads, rows);
@@ -441,12 +436,12 @@ fn mavp_carries_exact_remaining_observations_across_advancing_cuts_and_restore()
     };
     // Select each smaller period before the last dormant period is first used.
     let selectors = Column::f64((0..ROWS).map(|row| period_at(row) as f64).collect());
-    let source = MavpSource { prices: &prices, selectors: &selectors, coverage: 0..ROWS, keep_from: 9 };
+    let source = MavpSource::new(&prices, &selectors, 0..ROWS, 9 ).unwrap();
     let pass = codec.capture_mavp_pass(&source, 0..12, &[8, 10], &storage).unwrap();
-    let mut state = codec.restore(&pass.after, &storage).unwrap();
+    let mut state = codec.restore_mavp(&pass.after, &source, &storage).unwrap();
     let ((), reads) = measure_mavp_source_reads(|| {
         for row in 12..ROWS {
-            let cut = MavpSource { keep_from: row - 2, coverage: source.coverage.clone(), ..source };
+            let cut = source.with_keep_from(row - 2).unwrap();
             let quote = codec.quote_mavp_step(&state, &cut).unwrap();
             let output = codec.advance_mavp(&mut state, &cut, &storage).unwrap().unwrap();
             let period = period_at(row);
@@ -459,9 +454,104 @@ fn mavp_carries_exact_remaining_observations_across_advancing_cuts_and_restore()
                 codec.write_words(&state, &mut record).unwrap();
                 let first_required = if row < 40 { row - 2 } else { row + 1 };
                 assert_eq!(codec.mavp_retained_to(record.len(), |i| record[i]).unwrap(), first_required);
-                state = codec.restore(&record, &storage).unwrap();
+                state = codec.restore_mavp(&record, &cut, &storage).unwrap();
             }
         }
     });
     assert!(reads <= 10 * (ROWS - 12), "{reads} source reads");
+}
+
+#[cfg(volas_test_work)]
+#[test]
+fn covered_integer_mavp_validates_each_physical_operand_once_per_bound_source() {
+    use volas_compute::resume::{MaKind, MavpSource, work::measure_f64_input_rows};
+
+    const ROWS: usize = 48;
+    const MARK: usize = 24;
+    const ORIGIN: usize = 500;
+    let price = |row| (3 * row + 2) as i64;
+    let present = |row| row % 4 != 1;
+    let period = |row| if row < 36 { 2 } else { 4 };
+    let prices = Column::i64_from_options((0..ROWS).map(|row| present(row).then(|| price(row))));
+    let selectors = Column::i64((0..ROWS).map(|row| period(row) as i64).collect());
+    let budget = MemoryBudget::host_default();
+    let workspace = budget.workspace("covered integer operands");
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::Mavp { min_period: 2, max_period: 4, matype: MaKind::from_matype(0).unwrap() },
+        Default::default(),
+    ).unwrap();
+    let expected = |row| {
+        let values = (0..=row).rev().filter(|&i| present(i)).take(period(row)).map(price);
+        let (sum, count) = values.fold((0, 0), |(sum, count), value| (sum + value, count + 1));
+        (present(row) && (0..=row).filter(|&i| present(i)).count() >= 4)
+            .then(|| (sum as f64 / count as f64).to_bits())
+    };
+    let ((), visited) = measure_f64_input_rows(|| {
+        let source = MavpSource::new(&prices, &selectors, ORIGIN..ORIGIN + ROWS, ORIGIN).unwrap();
+        let quote = codec.quote_mavp(&source, ORIGIN..ORIGIN + MARK, &[], &workspace).unwrap();
+        let prefix = codec.capture_mavp_pass(&source, ORIGIN..ORIGIN + MARK, &[], &workspace).unwrap();
+        assert_eq!(quote.after_words, prefix.after.len());
+        for row in 0..MARK {
+            assert_eq!(prefix.values.is_valid(row).then(|| prefix.values.get_f64(row).to_bits()), expected(row));
+        }
+        let mut state = codec.restore_mavp(&prefix.after, &source, &workspace).unwrap();
+        let eviction = source.with_keep_from(ORIGIN + MARK - 2).unwrap();
+        codec.retain_mavp_prefix(&mut state, &eviction, &workspace).unwrap();
+        let mut words = vec![0.0; state.word_len()];
+        codec.write_words(&state, &mut words).unwrap();
+        let mut state = codec.restore_mavp(&words, &eviction, &workspace).unwrap();
+        for row in MARK..ROWS {
+            let quote = codec.quote_mavp_step(&state, &eviction).unwrap();
+            let actual = codec.advance_mavp(&mut state, &eviction, &workspace).unwrap();
+            assert_eq!(actual.map(f64::to_bits), expected(row), "row {row}");
+            assert_eq!(state.word_len(), quote.words);
+        }
+    });
+    assert_eq!(visited, 2 * ROWS);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn a_covered_mavp_checkpoint_must_match_the_visible_observation_count() {
+    use volas_compute::resume::{MaKind, MavpSource};
+    use volas_core::VolasError;
+
+    let prices = Column::i64_from_options((0..13).map(|row| {
+        (!matches!(row, 6..=8)).then_some(10 * (row + 1))
+    }));
+    let selectors = Column::i64((0..13).map(|i| if i == 12 { 6 } else { 2 }).collect());
+    let source = MavpSource::new(&prices, &selectors, 0..13, 6).unwrap();
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::Mavp { min_period: 2, max_period: 6, matype: MaKind::from_matype(0).unwrap() },
+        Default::default(),
+    ).unwrap();
+    let budget = MemoryBudget::host_default();
+    let workspace = budget.workspace("covered MAVP observation count");
+    let pass = codec.capture_mavp_pass(&source, 0..12, &[], &workspace).unwrap();
+
+    let mut clean = codec.restore_mavp(&pass.after, &source, &workspace).unwrap();
+    let output = codec.advance_mavp(&mut clean, &source, &workspace).unwrap();
+    // Six preceding complete samples including the entering row.
+    assert_eq!(output.map(f64::to_bits), Some((570.0_f64 / 6.0).to_bits()));
+
+    let mut state = codec.restore_mavp(&pass.after, &source, &workspace).unwrap();
+    let changed_prices = Column::i64_from_options((0..13).map(|row| {
+        (!matches!(row, 6..=9)).then_some(10 * (row + 1))
+    }));
+    let replacement = MavpSource::new(&changed_prices, &selectors, 0..13, 10).unwrap();
+    assert!(matches!(codec.retain_mavp_prefix(&mut state, &replacement, &workspace), Err(VolasError::Value(_))));
+    let mut unchanged = vec![0.0; state.word_len()];
+    codec.write_words(&state, &mut unchanged).unwrap();
+    assert!(unchanged.iter().zip(&pass.after).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+    let mut forged = pass.after;
+    // The finite period-six lane needs two evicted observations when the
+    // three visible prices participate. Claim five visible and remove both.
+    assert_eq!(&forged[37..41], &[2.0, 0.0, 3.0, 0.0]);
+    forged[37] = 0.0;
+    forged[39] = 5.0;
+    forged.drain(41..47);
+    assert!(codec.inspect_words(forged.len(), |i| forged[i]).is_ok());
+    assert!(matches!(codec.restore_mavp(&forged, &source, &workspace), Err(VolasError::Value(_))));
+    assert_eq!(budget.committed(), 0);
 }

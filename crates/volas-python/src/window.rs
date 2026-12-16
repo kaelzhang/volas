@@ -57,11 +57,24 @@ pub(crate) fn parse_expanding_spec(
 }
 
 pub(crate) struct EwmSpec {
-    pub(crate) alpha: f64,
-    pub(crate) adjust: bool,
-    pub(crate) clock: Clock,
-    pub(crate) nan_policy: NanPolicy,
-    pub(crate) min_periods: usize,
+    alpha: f64,
+    adjust: bool,
+    clock: Clock,
+    nan_policy: NanPolicy,
+    min_periods: usize,
+}
+
+impl EwmSpec {
+    pub(crate) fn request(&self, metric: EwmMetric) -> WindowRequest {
+        WindowRequest::Ewm {
+            alpha: self.alpha,
+            adjust: self.adjust,
+            clock: self.clock,
+            nan_policy: self.nan_policy,
+            min_periods: self.min_periods,
+            metric,
+        }
+    }
 }
 
 /// Single owner of `ewm(...)` argument validation shared by `Series.ewm` and
@@ -171,11 +184,7 @@ pub struct PyExpanding {
 #[pyclass(name = "Ewm", module = "volas_rs")]
 pub struct PyEwm {
     pub(crate) series: Series,
-    pub(crate) alpha: f64,
-    pub(crate) adjust: bool,
-    pub(crate) clock: Clock,
-    pub(crate) nan_policy: NanPolicy,
-    pub(crate) min_periods: usize,
+    pub(crate) spec: EwmSpec,
 }
 
 macro_rules! impl_trailing_series_window {
@@ -239,7 +248,7 @@ macro_rules! impl_trailing_series_window {
                 let interpolation = parse_interpolation(interpolation)?;
                 apply(py, self.spec.request(WindowMetric::Quantile { q, interpolation }), &self.series, None)
             }
-            /// Rank of each row's value within its window (pandas `rank`).
+            /// Rank of the last row in the clipped window, published at the output label.
             #[pyo3(signature = (method = "average", ascending = true, pct = false))]
             fn rank(&self, py: Python<'_>, method: &str, ascending: bool, pct: bool) -> PyResult<PySeries> {
                 let method = parse_window_rank_method(method)?;
@@ -271,15 +280,7 @@ impl_trailing_series_window!(PyExpanding);
 
 impl PyEwm {
     fn apply(&self, py: Python<'_>, metric: EwmMetric, other: Option<&PySeries>) -> PyResult<PySeries> {
-        let request = WindowRequest::Ewm {
-            alpha: self.alpha,
-            adjust: self.adjust,
-            clock: self.clock,
-            nan_policy: self.nan_policy,
-            min_periods: self.min_periods,
-            metric,
-        };
-        apply(py, request, &self.series, other)
+        apply(py, self.spec.request(metric), &self.series, other)
     }
 }
 

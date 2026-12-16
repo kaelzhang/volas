@@ -64,13 +64,24 @@ def test_eval_and_copying_numpy_export_share_one_peak(host_cap_library):
         moved = frame.exec("ma:5")
         assert np.isnan(moved[:4]).all()
         np.testing.assert_allclose(moved[[4, -1]], [2., 5997.])
-        for target in ({}, {"dtype": "float64"}):
+        assert frame._export_plan("exec", directive="ma:5") == 0
+        for kind, target in (("exec", {}), ("exec_dtype", {"dtype": "float64"}),
+                             ("exec_object", {"dtype": "object"})):
             with pytest.raises(MemoryError, match="NumPy"):
                 frame.exec("ma:5", na_value=0.0, **target)
+            plan_args = target if kind == "exec_dtype" else {}
+            with pytest.raises(MemoryError, match="NumPy"):
+                frame._export_plan(kind, directive="ma:5", na_value=0.0, **plan_args)
         small = volas.DataFrame({"close": [2., 3., 5., 7., 11., 13.]})
         expected = [0., 0., 0., 0., 5.6, 7.8]
         for target in ({}, {"dtype": "float64"}):
             np.testing.assert_allclose(small.exec("ma:5", na_value=0.0, **target), expected)
+        assert small._export_plan("exec", directive="ma:5", na_value=0.) == 6 * 8
+        assert small._export_plan("exec_dtype", directive="ma:5", dtype="float64", na_value=0.) == 6 * 9
+        assert small._export_plan("exec_object", directive="ma:5", na_value=0.) > 0
+        converted = small.exec("ma:5", dtype="object", na_value=0.0)
+        assert converted.dtype == np.dtype("object")
+        np.testing.assert_allclose(np.asarray(converted, dtype=float), expected)
         assert frame.iat[-1, 0] == 5999.0
         assert "ma:5" not in frame.columns
     """, host_cap_library)
@@ -176,3 +187,69 @@ def test_scatter_copies_are_refused_while_held_views_and_repeated_positions_are_
         assert [series.iat[0] for series in frozen] == [0., 7.]
         assert [series.iat[-1] for series in frozen] == [2999., 3006.]
     """, host_cap_library)
+
+
+def test_datetime_index_query_and_getter_admit_the_same_two_buffers(host_cap_library):
+    script = """
+        import numpy as np
+        import pytest
+
+        rows = 7000
+        labels = np.arange(rows + 1, dtype=np.int64).view("datetime64[ns]")
+        frame = volas.DataFrame({}, index=labels, window=rows, max_lookback=1)
+        assert 2 * rows * 8 == 112000
+        if cap < 112000:
+            for get in (lambda: frame.index, lambda: frame._export_plan("index")):
+                with pytest.raises(MemoryError):
+                    get()
+        else:
+            assert frame._export_plan("index") == 112000
+            actual = frame.index
+            assert actual.dtype == np.dtype("datetime64[ns]")
+            np.testing.assert_array_equal(actual.view(np.int64), np.arange(1, rows + 1))
+    """
+    run_at_selection_cap(script, host_cap_library)
+    page = os.sysconf("SC_PAGE_SIZE")
+    status, _, stderr, _, killed = run_capped(script, host_cap_library, pages=(112000 + page - 1) // page)
+    assert status == 0 and not killed, stderr
+
+
+def test_exec_allows_a_python_thread_to_run_before_numpy_result_construction(monkeypatch):
+    import sys
+    from threading import Event, Thread
+    import numpy as np
+    import volas
+
+    rows = 240_000
+    frame = volas.DataFrame({"close": np.arange(rows, dtype=np.float64)})
+    ready, start, ran = Event(), Event(), Event()
+
+    def worker():
+        ready.set()
+        start.wait()
+        ran.set()
+
+    thread = Thread(target=worker)
+    thread.start()
+    ready.wait()
+    original_empty = np.empty
+    observations = []
+
+    def empty(*args, **kwargs):
+        observations.append(ran.is_set())
+        return original_empty(*args, **kwargs)
+
+    monkeypatch.setattr(np, "empty", empty)
+    interval = sys.getswitchinterval()
+    try:
+        sys.setswitchinterval(60)
+        start.set()
+        output = frame.exec("ma:5", dtype="U", na_value="warmup")
+    finally:
+        sys.setswitchinterval(interval)
+        start.set()
+        thread.join()
+    assert observations and observations[0]
+    assert output.dtype.kind == "U"
+    assert output[:4].tolist() == ["warmup"] * 4
+    assert output[[4, -1]].tolist() == ["2.0", "239997.0"]

@@ -165,6 +165,20 @@ fn batch(columns: Vec<ArrayData>) -> ArrayData {
     }
 }
 
+// The schema owns Arc field holders and its fixed-length field pointer slice.
+fn schema_and_build_bytes(names: &[&str], nested_type_bytes: usize) -> usize {
+    let header = 2 * size_of::<usize>();
+    let schema = header + names.len() * (size_of::<Field>() + header + size_of::<arrow_schema::FieldRef>());
+    let strings = names.len() * size_of::<String>() + 2 * names.iter().map(|name| name.len()).sum::<usize>();
+    // The larger builder variant owns two vectors, their layout tag, a
+    // validity builder and a NaN policy. A C tag precedes the union.
+    let vectors = 2 * size_of::<Vec<u64>>() + size_of::<usize>();
+    let writer = (vectors + size_of::<Option<volas_core::ValidityBuilder>>() + size_of::<FloatNaNMode>())
+        .next_multiple_of(align_of::<usize>());
+    let builders = names.len() * (size_of::<usize>() + size_of::<Column>().max(writer));
+    schema + strings + nested_type_bytes + builders + names.len() * size_of::<Column>()
+}
+
 fn place(bytes: &[u8], offset: usize) -> Buffer {
     let mut buffer = MutableBuffer::new(offset + bytes.len());
     buffer.resize(offset, 0);
@@ -243,7 +257,8 @@ fn only_the_current_arrow_batch_owns_realigned_buffers() {
     let masks = 2 * ROWS.div_ceil(64) * 8;
     let retained = ROWS * size_of::<f64>() + (ROWS + 1) * 8 + present_rows * LONG.len() + masks;
     let scratch = 2 * WORD * BATCH_ROWS[2];
-    let peak = retained + scratch + ffi_helpers::stream_directory_bytes(4, 3, 2);
+    let peak = retained + scratch + ffi_helpers::stream_directory_bytes(4, 3, 2)
+        + schema_and_build_bytes(&["0", "1"], 0);
 
     for copy in [false, true] {
         let (result, events) = traced_import(copy, peak, None);
@@ -335,7 +350,8 @@ fn stream_directories_stop_fragmented_ingest_at_the_first_unfunded_batch() {
     // Keep the Python stream-cap fixture pinned to this independent C layout.
     assert_eq!(ffi_helpers::stream_directory_bytes(0, 1, 1), 176);
     let two_entries = ffi_helpers::stream_directory_bytes(2, 2, 1);
-    let cap = two_entries + 2 * size_of::<i32>();
+    let schema = schema_and_build_bytes(&["0"], 0);
+    let cap = schema + two_entries + 2 * size_of::<i32>();
     let (result, counts) = run(1, cap);
     assert!(matches!(result, Err(VolasError::Value(message))
         if message.contains(&format!("over max_bytes={cap}"))));
@@ -343,7 +359,8 @@ fn stream_directories_stop_fragmented_ingest_at_the_first_unfunded_batch() {
 
     for batch_rows in [1, ROWS] {
         let count = ROWS / batch_rows;
-        let peak = ffi_helpers::stream_directory_bytes(count.next_power_of_two(), count, 1) + ROWS * size_of::<i32>();
+        let peak = schema + ffi_helpers::stream_directory_bytes(count.next_power_of_two(), count, 1)
+            + ROWS * size_of::<i32>();
         let (error, failed_counts) = run(batch_rows, peak - 1);
         assert!(matches!(error, Err(VolasError::Value(message))
             if message.contains(&format!("would materialize {peak} bytes, over max_bytes={}", peak - 1))));
@@ -506,5 +523,46 @@ fn decimal_width_selects_the_validated_decoder() {
                 check_cells(label, &cols[0], DType::F64, &cells.repeat(2));
             }
         }
+    }
+}
+
+#[test]
+fn stream_schema_refusal_precedes_pulls_and_counts_owned_names_without_borrowed_values() {
+    for name in ["v".to_owned(), "long".repeat(1024)] {
+        let dtype = DataType::Struct(vec![Field::new(&name, DataType::Float64, false)].into());
+        let producer = |rows| {
+            let child = Float64Array::from(vec![3.25; rows]).to_data();
+            let entry = ArrayData::builder(dtype.clone()).len(rows).child_data(vec![child]).build().unwrap();
+            stream(vec![entry])
+        };
+        let schema = schema_and_build_bytes(&[&name], 0);
+        let empty_peak = schema + ffi_helpers::stream_directory_bytes(0, 1, 1);
+        STREAM_COUNTS.set((0, 0, 0));
+        let options = ImportOptions { max_bytes: Some((empty_peak - 1) as u64), ..ImportOptions::default() };
+        let error = unsafe { volas_arrow::frame_from_c_stream(producer(0), options) }.unwrap_err();
+        assert!(matches!(error, VolasError::Value(message)
+            if message.contains(&format!("would materialize {empty_peak} bytes"))));
+        assert_eq!(STREAM_COUNTS.get(), (0, 0, 1));
+        let options = ImportOptions { max_bytes: Some(empty_peak as u64), ..options };
+        let (names, columns, rows) = unsafe { volas_arrow::frame_from_c_stream(producer(0), options) }.unwrap();
+        assert_eq!(names, [name.as_str()]);
+        assert_eq!((columns[0].dtype(), rows), (DType::F64, 0));
+
+        let peak = schema + ffi_helpers::stream_directory_bytes(1, 1, 1);
+        let rows = 2000;
+        let options = ImportOptions { copy: false, max_bytes: Some(peak as u64), ..options };
+        let (names, columns, count) = unsafe { volas_arrow::frame_from_c_stream(producer(rows), options) }.unwrap();
+        assert_eq!(names, [name.as_str()]);
+        assert_eq!(count, rows);
+        assert_eq!(columns[0].as_f64().unwrap(), vec![3.25; rows].as_slice());
+        let mut caller = volas_core::MemoryBudget::with_cap(Some(0));
+        let error = unsafe {
+            volas_arrow::column_from_c_stream_in_budget(
+                producer(rows), volas_arrow::BudgetImportOptions { copy: false, nan_to_na: FloatNaNMode::Preserve },
+                &mut caller,
+            )
+        }.unwrap_err();
+        assert!(matches!(error, VolasError::Memory(_)));
+        assert_eq!(caller.committed(), 0);
     }
 }

@@ -1,7 +1,7 @@
 //! Resolve typed operand columns for the rows a command reads.
 
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, ColumnView, DataFrame, MemoryBudget, Result, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
 use volas_compute::IndicatorOptions;
 
 use crate::live::LiveFrame;
@@ -19,13 +19,10 @@ pub(crate) fn operand(series: &[BoundNode], i: usize) -> Option<&BoundNode> {
 
 /// Validate the native numeric or Boolean dtype before handing a column to a kernel.
 pub(crate) fn require_numeric(col: &Column) -> Result<()> {
-    match col.view() {
-        ColumnView::Str(..) | ColumnView::Datetime(..) => Err(VolasError::DType(format!(
+    col.require_numeric().map_err(|_| VolasError::DType(format!(
             "directive operand must be a numeric column, got {}",
             col.dtype()
-        ))),
-        _ => Ok(()),
-    }
+    )))
 }
 
 /// Error for a column a directive needs (explicit or default) that is absent from the frame.

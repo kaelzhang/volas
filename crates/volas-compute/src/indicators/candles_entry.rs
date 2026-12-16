@@ -6,8 +6,6 @@ use volas_core::{Column, MemoryBudget, Result, VolasError};
 use crate::IndicatorOptions;
 
 use crate::column_kernel::batch::evaluate;
-use crate::column_kernel::{contiguous_inputs_bytes, dense_output, stage_contiguous_inputs};
-use crate::missing::{KernelClock, is_dense_float, validate_inputs_at};
 use crate::raw::indicators as raw;
 
 type Plain = fn(&Column, &Column, &Column, &Column, usize, IndicatorOptions, &mut MemoryBudget) -> Result<Column>;
@@ -24,17 +22,6 @@ fn evaluate_candle(
     budget: &mut MemoryBudget,
     kernel: impl FnOnce([&[f64]; 4], &AdmittedWorkspace) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    if inputs.iter().all(|input| is_dense_float(input)) {
-        let len = inputs[0].len();
-        let clock = KernelClock::Window { span: reach.saturating_add(1) };
-        validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
-        let staging = contiguous_inputs_bytes(&inputs);
-        let output_bytes = len as u128 * size_of::<f64>() as u128;
-        return dense_output(len, reach, staging + output_bytes, budget, |workspace| {
-            let (operands, live) = stage_contiguous_inputs(inputs, workspace)?;
-            kernel(std::array::from_fn(|i| operands[i].as_ref()), &workspace.with_resident(live))
-        });
-    }
     evaluate(inputs, reach, origin, options, budget, |slices, workspace| kernel(slices, &workspace))
 }
 

@@ -149,8 +149,7 @@ impl WindowData {
         limbs::storage::<Row>(slots)
     }
 
-    #[doc(hidden)]
-    pub fn resident_bytes(&self) -> u128 {
+    fn resident_bytes(&self) -> u128 {
         self.limb_bytes + self.totals.bytes() + Self::storage_bytes(self.rows.capacity())
             + self.factors.bytes()
     }
@@ -182,8 +181,6 @@ impl WindowData {
         )?;
 
         let totals_charge = budget.hold(totals.bytes())?;
-        let new_table = new_table.map(limbs::Buffer::into_vec);
-        let table_charge = new_table.as_ref().map(|table| budget.hold(Self::storage_bytes(table.capacity()))).transpose()?;
         let mut released = removed_bytes + self.totals.bytes();
         if full {
             let outgoing = self.rows.pop_front().expect("full quotient window");
@@ -192,7 +189,8 @@ impl WindowData {
                 self.specials.sub(special);
             }
         }
-        if let Some(mut table) = new_table {
+        if let Some(table) = new_table {
+            let (mut table, _) = table.into_vec_charged();
             released += Self::storage_bytes(self.rows.capacity());
             table.extend(self.rows.drain(..));
             self.rows = table.into();
@@ -207,7 +205,7 @@ impl WindowData {
         self.rows.push_back(incoming);
         self.totals = totals;
         self.next = Some(row + 1);
-        std::mem::forget((totals_charge, table_charge, incoming_charge));
+        std::mem::forget((totals_charge, incoming_charge));
         budget.release(released);
         Ok(())
     }

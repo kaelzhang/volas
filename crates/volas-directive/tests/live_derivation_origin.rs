@@ -2,7 +2,6 @@
 //! `has_computed()`, and `is_stale_by_write()`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use volas_core::{
     CastTarget, Column, DType, DataFrame, Index, IndexKind, SliceMode, Tz, VolasError,
@@ -69,7 +68,7 @@ fn derive_slice_and_columns_obey_continue_versus_new_series_coordinates() {
     let full_cont = tail.slice_rows(0, tail.height(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let full_new = LiveFrame::new(
         tail.frame()
-            .slice_rows(0, tail.height(), SliceMode::ReadOnly)
+            .slice_rows_in_budget(0, tail.height(), SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default())
             .unwrap(),
     )
     .unwrap();
@@ -139,7 +138,7 @@ fn derive_data_handles_cached_and_plain_frames_under_both_modes() {
         (3, 3, true)
     );
     assert_eq!(
-        data_cont.data_frame().unwrap().names(),
+        data_cont.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap().names(),
         &["close".to_string(), "aux".to_string()]
     );
 
@@ -169,7 +168,7 @@ fn derive_new_series_columns_resets_coordinates_retires_schema_and_validates_sha
         .unwrap();
     assert_eq!((base.origin(), base.is_stale_by_write()), (2, true));
 
-    let data = base.data_frame().unwrap().into_owned();
+    let data = base.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap().into_owned();
     let cast = LiveFrame::new(
         data.derive_new_series_columns(vec![
             data.column("close")
@@ -185,7 +184,7 @@ fn derive_new_series_columns_resets_coordinates_retires_schema_and_validates_sha
         (cast.origin(), cast.is_stale_by_write(), cast.has_computed()),
         (0, false, false)
     );
-    assert!(!Arc::ptr_eq(data.names_arc(), cast.frame().names_arc()));
+    assert!(data.names_owner().identity() != cast.frame().names_owner().identity());
     assert_eq!(cast.frame().column("close").unwrap().dtype(), DType::F32);
 
     // Shape mismatches are rejected cleanly.
@@ -209,18 +208,19 @@ fn all_public_new_series_core_derivations_reset_origin_while_drop_columns_contin
 
     let mut rename_map = HashMap::new();
     rename_map.insert("aux".into(), "k".into());
-    let mut astype_map = HashMap::new();
-    astype_map.insert("close".into(), DType::F32);
 
     for derived_df in [
-        tail.frame().rename(&rename_map).unwrap(),
-        tail.frame().astype(&astype_map).unwrap(),
-        tail.frame().set_index("aux").unwrap(),
-        tail.frame().reset_index(Some("t")).unwrap(),
+        tail.frame().rename_in_budget(&rename_map, &mut volas_core::MemoryBudget::host_default()).unwrap(),
+        tail.frame().cast_columns(
+            &[(tail.frame().require_column_pos("close").unwrap(), volas_core::CastTarget::DType(DType::F32))],
+            &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(),
+        tail.frame().set_index_in_budget("aux", &mut volas_core::MemoryBudget::host_default()).unwrap(),
+        tail.frame().reset_index_in_budget(Some("t"), &mut volas_core::MemoryBudget::host_default()).unwrap(),
         tail.frame().tz_localize(Some(Tz::Utc), &mut volas_core::MemoryBudget::host_default()).unwrap(),
         tail.frame().set_index_tz(Tz::Utc).unwrap(),
         tail.take_data_in_budget(&[0, 2], &mut volas_core::MemoryBudget::host_default()).unwrap(),
-        tail.frame().take(&[0, 2]).unwrap(),
+        tail.frame().take_in_budget(&[0, 2], &mut volas_core::MemoryBudget::host_default()).unwrap(),
     ] {
         let derived = LiveFrame::new(derived_df).unwrap();
         assert_eq!(

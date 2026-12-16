@@ -32,8 +32,7 @@ pub struct UnanchoredVariance<'a> {
     next_row: usize,
     seg_end: usize,
     count: usize,
-    pos_inf: usize,
-    neg_inf: usize,
+    infinities: super::shifted::Infinities,
 }
 
 impl<'a> UnanchoredVariance<'a> {
@@ -47,8 +46,7 @@ impl<'a> UnanchoredVariance<'a> {
             next_row: usize::MAX,
             seg_end: 0,
             count: 0,
-            pos_inf: 0,
-            neg_inf: 0,
+            infinities: Default::default(),
         }
     }
 
@@ -63,15 +61,25 @@ impl<'a> UnanchoredVariance<'a> {
         len: usize,
         row: &impl Fn(usize) -> f64,
     ) -> Result<(), SpillExhausted> {
-        if self.next_row <= i && i - self.next_row < period {
-            for j in self.next_row..i {
-                self.step(j, period, len, row)?;
+        if self.next_row == i + 1 {
+            return Ok(());
+        }
+        if self.next_row < i && i - self.next_row < period {
+            let mode = match &self.mode {
+                VarMode::Scaled { exp, sums } => VarMode::Scaled { exp: *exp, sums: *sums },
+                VarMode::Wide { sum, sq } => VarMode::Wide {
+                    sum: RecoveryBox::try_new(sum.try_clone()?, self.budget)?,
+                    sq: RecoveryBox::try_new(sq.try_clone()?, self.budget)?,
+                },
+            };
+            let mut staged = Self { mode, ..*self };
+            for j in self.next_row..=i {
+                staged.step(j, period, len, row)?;
             }
+            *self = staged;
+            return Ok(());
         }
-        if self.next_row != i + 1 {
-            self.step(i, period, len, row)?;
-        }
-        Ok(())
+        self.step(i, period, len, row)
     }
 
     /// Ensure the sliding second-moment state covers `[win_start(i, window)..=i]`.
@@ -88,10 +96,11 @@ impl<'a> UnanchoredVariance<'a> {
             VarMode::Scaled { exp, .. } => exp,
             VarMode::Wide { .. } => 0,
         };
+        let mut seg_end = self.seg_end;
         if matches!(
             decide_segment(
                 self.next_row,
-                &mut self.seg_end,
+                &mut seg_end,
                 i,
                 window,
                 n,
@@ -100,7 +109,7 @@ impl<'a> UnanchoredVariance<'a> {
             ),
             SegmentAction::Slide
         ) {
-            return self.slide_one(i, window, n, rolling, row);
+            return self.slide_one(i, window, n, rolling, seg_end, row);
         }
         self.rebuild(i, window, n, row)
     }
@@ -113,65 +122,67 @@ impl<'a> UnanchoredVariance<'a> {
         window: usize,
         n: usize,
         rolling: bool,
+        seg_end: usize,
         row: &impl Fn(usize) -> f64,
     ) -> Result<(), SpillExhausted> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
-        fn slide_variance(this: &mut UnanchoredVariance<'_>, i: usize, window: usize, n: usize, rolling: bool, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
+        fn slide_variance(this: &mut UnanchoredVariance<'_>, i: usize, window: usize, n: usize, rolling: bool, seg_end: usize, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
             let entering = row(i);
             let leaving = if rolling && i >= window { row(i - window) } else { f64::NAN };
             let has_in = entering.is_finite();
             let has_out = rolling && i >= window && leaving.is_finite();
-            if rolling && i >= window && !leaving.is_nan() {
-                this.count -= 1;
-                if leaving.is_infinite() {
-                    if leaving.is_sign_positive() { this.pos_inf -= 1; } else { this.neg_inf -= 1; }
-                }
-            }
-            if !entering.is_nan() {
-                this.count += 1;
-                if entering.is_infinite() {
-                    if entering.is_sign_positive() { this.pos_inf += 1; } else { this.neg_inf += 1; }
-                }
-            }
             match &mut this.mode {
                 VarMode::Scaled { exp, sums } => {
                     charge(1);
                     let e = *exp;
+                    let mut staged = *sums;
                     if has_in {
-                        for (s, t) in sums.iter_mut().zip(square_terms(shift(entering, -e))) {
+                        for (s, t) in staged.iter_mut().zip(square_terms(shift(entering, -e))) {
                             s.add(t);
                         }
                     }
                     if has_out {
-                        for (s, t) in sums.iter_mut().zip(square_terms(shift(leaving, -e))) {
+                        for (s, t) in staged.iter_mut().zip(square_terms(shift(leaving, -e))) {
                             s.sub(t);
                         }
                     }
-                    if !sums.iter().all(Csum::is_exact) {
+                    if !staged.iter().all(Csum::is_exact) {
                         return this.promote_wide(i, window, n, row);
                     }
+                    *sums = staged;
                 }
                 VarMode::Wide { sum, sq } => {
                     charge(1);
+                    let mut staged_sum = sum.try_clone()?;
+                    let mut staged_sq = sq.try_clone()?;
                     if has_in {
                         let w = Wide::of(entering);
-                        sum.try_add_bounded(w)?;
-                        sq.try_add_float_product_bounded(w, w)?;
+                        staged_sum.try_add_bounded(w)?;
+                        staged_sq.try_add_float_product_bounded(w, w)?;
                     }
                     if has_out {
                         let w = Wide::of(leaving);
                         let neg = Wide::of(-leaving);
-                        sum.try_add_bounded(neg)?;
-                        sq.try_add_float_product_bounded(neg, w)?;
+                        staged_sum.try_add_bounded(neg)?;
+                        staged_sq.try_add_float_product_bounded(neg, w)?;
                     }
+                    **sum = staged_sum;
+                    **sq = staged_sq;
                 }
             }
+            for (value, adding) in [(leaving, false), (entering, true)] {
+                if !value.is_nan() {
+                    if adding { this.count += 1; } else { this.count -= 1; }
+                    this.infinities.account(value, adding);
+                }
+            }
+            this.seg_end = seg_end;
             this.next_row = i + 1;
             Ok(())
         }
         }
-        slide_variance(self, i, window, n, rolling, row)
+        slide_variance(self, i, window, n, rolling, seg_end, row)
     }
 
     #[cold]
@@ -189,7 +200,7 @@ impl<'a> UnanchoredVariance<'a> {
             ScaleChoice::Common(exp) => {
                 let mut sums = [Csum::default(); 3];
                 let mut count = 0usize;
-                let (mut pos_inf, mut neg_inf) = (0usize, 0usize);
+                let mut infinities = super::shifted::Infinities::default();
                 charge(i + 1 - start);
                 for j in start..=i {
                     let x = row(j);
@@ -200,13 +211,12 @@ impl<'a> UnanchoredVariance<'a> {
                         }
                     } else if x.is_infinite() {
                         count += 1;
-                        if x.is_sign_positive() { pos_inf += 1; } else { neg_inf += 1; }
+                        infinities.account(x, true);
                     }
                 }
-                self.count = count;
-                self.pos_inf = pos_inf;
-                self.neg_inf = neg_inf;
                 if sums.iter().all(Csum::is_exact) {
+                    self.count = count;
+                    self.infinities = infinities;
                     self.mode = VarMode::Scaled { exp, sums };
                     self.seg_end = seg_end;
                     self.next_row = i + 1;
@@ -234,7 +244,7 @@ impl<'a> UnanchoredVariance<'a> {
             WideExpansion::with_budget(self.budget),
         );
         let mut count = 0usize;
-        let (mut pos_inf, mut neg_inf) = (0usize, 0usize);
+        let mut infinities = super::shifted::Infinities::default();
         charge(i + 1 - start);
         for j in start..=i {
             let x = row(j);
@@ -245,7 +255,7 @@ impl<'a> UnanchoredVariance<'a> {
                 sq.try_add_float_product_bounded(w, w)?;
             } else if x.is_infinite() {
                 count += 1;
-                if x.is_sign_positive() { pos_inf += 1; } else { neg_inf += 1; }
+                infinities.account(x, true);
             }
         }
         sum.compress();
@@ -255,8 +265,7 @@ impl<'a> UnanchoredVariance<'a> {
             sq: RecoveryBox::try_new(sq, self.budget)?,
         };
         self.count = count;
-        self.pos_inf = pos_inf;
-        self.neg_inf = neg_inf;
+        self.infinities = infinities;
         self.mode = mode;
         self.seg_end = if window == usize::MAX {
             n
@@ -273,7 +282,7 @@ impl<'a> UnanchoredVariance<'a> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
         fn moment(this: &UnanchoredVariance<'_>) -> Result<Wide, SpillExhausted> {
-            if this.pos_inf != 0 || this.neg_inf != 0 {
+            if this.infinities.value().is_some() {
                 return Ok(Wide::of(f64::NAN));
             }
             let n = this.count as f64;
@@ -296,13 +305,7 @@ impl<'a> UnanchoredVariance<'a> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
         fn mean_and_moment(this: &UnanchoredVariance<'_>) -> Result<(Wide, Wide), SpillExhausted> {
-            if this.pos_inf != 0 || this.neg_inf != 0 {
-                let mean = match (this.pos_inf > 0, this.neg_inf > 0) {
-                    (true, true) => f64::NAN,
-                    (true, false) => f64::INFINITY,
-                    (false, true) => f64::NEG_INFINITY,
-                    (false, false) => unreachable!(),
-                };
+            if let Some(mean) = this.infinities.value() {
                 return Ok((Wide::of(mean), Wide::of(f64::NAN)));
             }
             let mean = match &this.mode {

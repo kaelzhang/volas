@@ -3,7 +3,8 @@
 use volas_core::{Column, MemoryBudget, Result, VolasError};
 use crate::IndicatorOptions;
 
-use crate::column_kernel::{batch, period as validate_period, pointwise, technical};
+use crate::admission::validate_period;
+use crate::column_kernel::{batch, pointwise, technical};
 use crate::raw::indicators as raw;
 use crate::resume::{IndicatorCodec, IndicatorKernel};
 use crate::window::WindowMetric;
@@ -567,33 +568,6 @@ pub fn stochrsi_d_sma(
         options,
         budget,
     )
-}
-
-pub fn stochrsi_d_default_sma(
-    close: &Column,
-    origin: usize,
-    options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-) -> Result<Option<Column>> {
-    stochrsi_d_sma(close, 14, 5, 3, origin, options, budget).map(Some)
-}
-
-pub fn stochrsi_d_default_from_rsi(
-    rsi: &Column,
-    options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-) -> Result<Option<Column>> {
-    let stage = moving_average(3, 0)?;
-    IndicatorCodec::new(
-        IndicatorKernel::Stochastic {
-            period: 5,
-            stages: [Some(stage), None],
-            rsi_period: None,
-        },
-        options,
-    )?
-    .column(&[rsi, rsi, rsi], 0, budget)
-    .map(Some)
 }
 
 fn stochrsi(

@@ -54,11 +54,14 @@ value. volas decides per operation by the kind of result it produces:
 | `== != < <= > >=` (int vs int, int vs float, Series or scalar, and in a directive — whose integer literals are exact int64), `between`, `is_monotonic_*`, `nlargest` / `nsmallest`, `sort_values`, `rank`, `idxmin` / `idxmax`, `cummin` / `cummax` | **exact** — compared in the integers' own order (an int against a float by exact value, so `2**53 + 1 > 2**53`) |
 | `sum` / `prod` / `min` / `max` (Series and DataFrame), `cumsum` / `cumprod`, `+ - *`, `//` (int // int; an integer operand past int64 converts to float64 exactly or raises `PrecisionLossError` — a `ValueError` — as in a comparison), `abs`, `round`, `diff`, `fillna` / `where` / `mask` with an integer fill | **exact** — computed in int64 (int32 where pandas keeps it), checked for overflow |
 | a DataFrame `sum` / `min` / … over int **and** float columns | float64 result; each integer converts exactly or raises `PrecisionLossError` (`ValueError`) |
-| `mean`, `var`, `std`, `median`, `quantile`, `sem`, `skew`, `kurt`, `describe`, `corr` / `cov`, the math transforms (`sqrt`, `floor`, `exp`, …), `/`, `//` by zero, `+ - *` with a float operand, `clip` with a fractional bound, `interpolate`, every `rolling` / `expanding` / `ewm` aggregation except `count` / `first` / `last`, directive arithmetic (`+ - * /`, unary `-`) and every indicator input | **float64 math** — a present int64 with `|x| > 2⁵³` raises `PrecisionLossError` (a `ValueError`, because its float64 image is not the value); within `±2⁵³` every integer and its neighbours are exact, so the result is the float64 result of the true input |
+| `mean`, `var`, `std`, `median`, `quantile`, `sem`, `skew`, `kurt`, `describe`, `corr` / `cov`, the math transforms (`sqrt`, `floor`, `exp`, …), `/`, `//` by zero, `+ - *` with a float operand, `clip` with a fractional bound, `interpolate`, every `rolling` / `expanding` / `ewm` aggregation except `count` / `first` / `last`, directive arithmetic (`+ - * /`, unary `-`) and inputs to indicators that consume Float64 | **float64 math** — a present int64 with `|x| > 2⁵³` raises `PrecisionLossError` (a `ValueError`, because its float64 image is not the value); within `±2⁵³` every integer and its neighbours are exact, so the result is the float64 result of the true input |
 
-Indicator admission checks the entire int64 input column. An out-of-range
-integer raises even when the calculation would leave that row unread, including
-with a positional window.
+For declared indicator inputs consumed as Float64, admission checks the entire
+visible int64 input range before narrowing the evaluation window. An out-of-range
+integer raises even if that row would go unread. Direct int64 input to
+`increase:1@close` keeps integer ordering. In batch and cached execution,
+`[2**53, 2**53 + 1]` yields `[NA, True]`. A nested indicator that consumes
+Float64 still checks its own declared inputs.
 
 For integer `//`, the float64 rule applies when a present dividend has a present
 zero divisor. For example, `[NA, 2**53 + 1] // [0, 2]` produces the integer result

@@ -1,5 +1,4 @@
 //! Ease of Movement, from each bar's movement through its sliding mean.
-use crate::guard::Slide;
 use crate::raw::kernels;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::missing::InputFact;
@@ -316,8 +315,4 @@ pub(crate) fn emv_step_at(
     } else {
         emv_window_wide_at(bar, row, period, &spill, workspace)?
     }))
-}
-
-pub fn emv_state_admits(n: usize, state: &[f64]) -> bool {
-    Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, state).is_some()
 }

@@ -235,7 +235,7 @@ fn state_kernels_resume_with_priced_nullable_columns() {
 }
 
 #[test]
-fn momentum_converts_only_the_endpoints_it_reads() {
+fn momentum_preflights_input_before_publishing_an_endpoint() {
     let large = (1i64 << 53) + 1;
     let data = DataFrame::new(
         vec!["close".into()], vec![Column::i64(vec![1, large, 4, 8])], None,
@@ -263,12 +263,19 @@ fn momentum_converts_only_the_endpoints_it_reads() {
     assert!(matches!(bad, VolasError::PrecisionLoss(ref message) if message.ends_with("at row 3")));
 
     let live_input = DataFrame::new(
-        vec!["close".into()], vec![Column::i64_from_options([None, Some(1), Some(large), Some(4), Some(8)])], None,
+        vec!["close".into()], vec![Column::i64_from_options([None, Some(1), Some(large), Some(4), Some(large)])], None,
     ).unwrap();
     let mut budget = MemoryBudget::host_default();
     let mut cached = LiveFrame::new(live_input.slice_data(0, 2).unwrap()).unwrap();
     let bound = install_for_step(&mut cached, text, options);
     cached.append_rows(&live_input.slice_data(2, 3).unwrap(), &mut budget).unwrap();
+    let before = cached.continuation(&mut budget).unwrap();
+    let bad = advance_one(&mut cached, &bound).unwrap_err();
+    assert!(matches!(bad, VolasError::PrecisionLoss(ref message) if message.ends_with("at row 2")));
+    assert_eq!(cached.continuation(&mut budget).unwrap(), before);
+    cached.apply_cell_writes(vec![volas_core::CellWrite {
+        col: 0, rows: vec![2], values: Column::i64(vec![2]),
+    }], &mut budget).unwrap();
     assert!(matches!(advance_one(&mut cached, &bound).unwrap(), Some(Scalar::NA(_))));
     cached.append_rows(&live_input.slice_data(3, 4).unwrap(), &mut budget).unwrap();
     assert_eq!(advance_one(&mut cached, &bound).unwrap(), Some(Scalar::F64(3.0)));
@@ -282,11 +289,11 @@ fn momentum_converts_only_the_endpoints_it_reads() {
 }
 
 #[test]
-fn true_range_reads_the_previous_complete_bars_close() {
+fn true_range_preflights_close_and_reads_the_previous_complete_bar() {
     let large = (1i64 << 53) + 1;
     let text = "tr";
     let options = IndicatorOptions::default();
-    for (first_close, expected_last) in [(large, None), (2, Some(5.0_f64)), (1, Some(6.0))] {
+    for (first_close, expected_last) in [(large, 5.0_f64), (2, 5.0), (1, 6.0)] {
         let data = DataFrame::new(
             vec!["high".into(), "low".into(), "close".into()],
             vec![Column::i64_from_options([Some(8), Some(7), None, Some(7)]),
@@ -298,23 +305,29 @@ fn true_range_reads_the_previous_complete_bars_close() {
         let mut budget = MemoryBudget::host_default();
         for row in 1..3 {
             cached.append_rows(&data.slice_data(row, row + 1).unwrap(), &mut budget).unwrap();
+            if first_close == large && row == 1 {
+                let batch = execute(&data, &node, options).unwrap_err();
+                assert!(matches!(batch, VolasError::PrecisionLoss(message) if message.ends_with("at row 1")));
+                let before = cached.continuation(&mut budget).unwrap();
+                let step = advance_one(&mut cached, &node).unwrap_err();
+                assert!(matches!(step, VolasError::PrecisionLoss(message) if message.ends_with("at row 1")));
+                assert_eq!(cached.continuation(&mut budget).unwrap(), before);
+                cached.apply_cell_writes(vec![volas_core::CellWrite {
+                    col: 2, rows: vec![1], values: Column::i64(vec![2]),
+                }], &mut budget).unwrap();
+            }
             assert!(advance_one(&mut cached, &node).unwrap().is_some());
         }
         let known = [None, Some(6.0f64.to_bits()), None];
         assert_eq!(float_bits(cached.frame().column(CACHE).unwrap()), known);
 
         cached.append_rows(&data.slice_data(3, 4).unwrap(), &mut budget).unwrap();
-        let batch = execute(&data, &node, options);
-        let step = advance_one(&mut cached, &node);
-        if let Some(value) = expected_last {
-            let expected = [known[0], known[1], known[2], Some(value.to_bits())];
-            assert_eq!(float_bits(&batch.unwrap()), expected);
-            assert!(step.unwrap().is_some());
-            assert_eq!(float_bits(cached.frame().column(CACHE).unwrap()), expected);
-        } else {
-            assert!(matches!(batch, Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 1")));
-            assert!(matches!(step, Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 3")));
-        }
+        let expected = [known[0], known[1], known[2], Some(expected_last.to_bits())];
+        let tabular = cached.data_frame_in(&mut budget).unwrap();
+        assert_eq!(float_bits(&execute(&tabular, &node, options).unwrap()), expected);
+        drop(tabular);
+        assert!(advance_one(&mut cached, &node).unwrap().is_some());
+        assert_eq!(float_bits(cached.frame().column(CACHE).unwrap()), expected);
     }
 }
 

@@ -1,9 +1,7 @@
 //! Retained inputs and the mathematical checkpoints of the rolling volume and ROC kernels.
 
-use volas_numeric::state_words::decode_unsigned;
-use super::{Math, Numerator, Sample, WindowKind, WindowSpec, Words};
-use crate::guard::{Order, Slide};
-use volas_numeric::exact::Csum;
+use super::{Math, Sample, WindowKind, WindowSpec, Words};
+use crate::guard::{Order, Slide, SlideRecord};
 use crate::raw::indicators as raw;
 use crate::raw::kernels::clock;
 use crate::resume::activity::{Deferred, RowInput, read_deferred};
@@ -107,7 +105,13 @@ impl Rolling {
             write_optional_row(Some(row), &mut next[..3]);
             close.write(&mut next[3..]);
         }
-        Ok((bar.map_or([None; 4], |values| values.map(Some)), next))
+        let mut values = bar.map_or([None; 4], |values| values.map(Some));
+        if clock == Clock::Positions && bar.is_none() {
+            if let Some((_, Deferred::Number(close))) = endpoint {
+                values[2] = Some(close);
+            }
+        }
+        Ok((values, next))
     }
 
     fn read_close(words: &[f64]) -> Option<Option<(usize, Deferred)>> {
@@ -118,10 +122,33 @@ impl Rolling {
         }
     }
 
-    pub(super) fn inspect_close(words: [f64; Self::CLOSE_WORDS], cursor: IndicatorCursor) -> bool {
-        Self::read_close(&words).is_some_and(|close| close.is_none_or(|(row, _)| {
-            cursor.range().contains(&row) && cursor.last_observation.is_none_or(|term| term <= row)
-        }))
+    pub(super) fn inspect_close(
+        words: [f64; Self::CLOSE_WORDS], cursor: IndicatorCursor, clock: Clock,
+        len: usize, get: impl Fn(usize) -> Sample,
+    ) -> bool {
+        let Some(close) = Self::read_close(&words) else { return false; };
+        if len == 0 {
+            // Before the first buying-pressure term, this is the only raw close.
+            return close.is_none_or(|(row, value)| cursor.range().contains(&row)
+                && cursor.last_observation.is_none()
+                && matches!(value, Deferred::Number(_)));
+        }
+        let sample = get(len - 1);
+        let expected = sample.values[2].map(|value| (sample.row, value.to_bits()));
+        let decoded = match close {
+            Some((row, Deferred::Number(value))) => Some((row, value.to_bits())),
+            Some((_, Deferred::OutsideFloatDomain(_))) => return false,
+            None => None,
+        };
+        if expected != decoded { return false; }
+        (1..len).all(|i| {
+            let prior = get(i - 1);
+            let current = get(i);
+            current.values[3].is_none_or(|value| {
+                (clock == Clock::Observations || prior.row + 1 == current.row)
+                    && prior.values[2].is_some_and(|previous| previous.to_bits() == value.to_bits())
+            })
+        })
     }
 
     pub(super) fn words(self) -> usize {
@@ -143,70 +170,90 @@ impl Rolling {
         let state = &mut buffer[..words.len];
         words.copy(state);
         if math.seen == 0 { return super::super::zero(state); }
-        let sum_words = Slide::<1>::STATE;
-        let first = math.seen - math.len;
-        let bar = |j| {
-            if (first..math.seen).contains(&j) {
-                get(j - first).values.map(|value| value.unwrap_or(f64::NAN))
-            } else {
-                [f64::NAN; 8]
+        if let Self::Beta(period) = self {
+            let first = math.seen - math.len;
+            return raw::beta_checkpoint_matches(period, math.seen, math.len, cursor.history_start, clock, |i| {
+                let sample = get(i - first);
+                (sample.row, [sample.values[0].unwrap_or(f64::NAN), sample.values[1].unwrap_or(f64::NAN)])
+            }, state);
+        }
+        let end = if clock == Clock::Positions { get(math.len - 1).row + 1 } else { math.seen };
+        let seen = if clock == Clock::Positions { end - cursor.history_start } else { end };
+        let sample = |i| Self::sample_at(i, cursor.history_start, clock, seen, math.len, &get);
+        let bar = |i| sample(i).values.map(|value| value.unwrap_or(f64::NAN));
+        if let Self::Coppock { period, lags } = self {
+            return raw::coppock_checkpoint_matches(period, lags, seen, |i| bar(i)[0], state);
+        }
+        self.slide_record(seen, clock, bar, SlideRecord::Inspect(state))
+    }
+
+    fn sample_at(
+        row: usize, origin: usize, clock: Clock, end: usize, len: usize, get: &impl Fn(usize) -> Sample,
+    ) -> Sample {
+        let coordinate = if clock == Clock::Positions { origin + row } else { row };
+        if let Some(guess) = len.checked_sub(end - row) {
+            let sample = get(guess);
+            if clock == Clock::Observations || sample.row == coordinate {
+                return sample;
             }
-        };
-        let close = |j| bar(j)[0];
-        let seen = math.seen;
+        }
+        if clock == Clock::Positions && len != 0 {
+            let first = first_matching(0, len, |index| index == len || get(index).row >= coordinate);
+            if first != len {
+                let sample = get(first);
+                if sample.row == coordinate { return sample; }
+            }
+        }
+        Sample::new(coordinate, &[])
+    }
+
+    fn slide_record(self, seen: usize, clock: Clock, bar: impl Fn(usize) -> [f64; 8], mut state: SlideRecord<'_>) -> bool {
+        let sum_words = Slide::<1>::STATE;
         let full = Order::AddDrop;
         let trailing = Order::AddReadDrop;
         match self {
             Self::Chaikin(period) => {
                 let bar = |j| { let [a, b, c, d, ..] = bar(j); [a, b, c, d] };
-                raw::cmf_checkpoint_matches(period, seen, bar, state)
+                raw::cmf_checkpoint(period, seen, bar, state)
             }
-            Self::VolumeRatio(period) => raw::vr_state_admits(period, state)
-                && state.chunks_exact(sum_words).enumerate().all(|(channel, sum)| {
-                    matches_slide::<1>(sum, full, period, seen, |j| {
-                        [raw::vr_term_at(|i| { let [c, v, ..] = bar(i); [c, v] }, j)[channel]]
-                    })
-                }),
-            Self::Coppock { period, lags } => raw::coppock_checkpoint_matches(period, lags, seen, close, state),
-            Self::Kst => raw::kst_checkpoint_matches(seen, close, state),
-            Self::MoneyFlow(period) => raw::mfi_state_admits(period, state)
-                && matches_slide::<2>(state, full, period, seen - 1, |j| {
-                    let [h, l, c, v, ..] = bar(j + 1);
-                    let [ph, pl, pc, ..] = bar(j);
-                    raw::mfi_flow_at([h, l, c], [ph, pl, pc], v)
-                }),
-            Self::AccelerationBand { period, upper } => raw::accbands_band_state_admits(period, state)
-                && matches_slide::<1>(state, full, period, seen, |j| {
-                    let [high, low, ..] = bar(j);
-                    [raw::accband_edge::<false>(high, low, upper)]
-                }),
-            Self::IntradayMomentum(period) => raw::imi_state_admits(period, state)
-                && matches_slide::<2>(state, trailing, period, seen, |j| {
-                    let [open, close, ..] = bar(j);
-                    raw::imi_term(open, close)
-                }),
-            Self::EaseOfMovement(period) => raw::emv_state_admits(period, state)
-                && matches_slide::<1>(state, full, period, seen, |j| {
-                    if j == 0 { return [f64::NAN]; }
-                    let [high, low, volume, ..] = bar(j);
-                    let [prior_high, prior_low, ..] = bar(j - 1);
-                    [raw::emv_term_at([high, low, prior_high, prior_low, volume])]
-                }),
-            Self::UltimateOscillator(periods) => raw::ultosc_state_admits(periods, state)
-                && state.chunks_exact(Slide::<2>::STATE).zip(periods).all(|(leg, period)| {
-                    matches_slide::<2>(leg, trailing, period, seen, |j| {
-                        let [high, low, close, prior, ..] = bar(j);
-                        raw::ultosc_term_at([high, low, close, prior])
-                    })
-                }),
-            Self::WilliamsVariableAccumulationDistribution(period) => raw::wvad_checkpoint_matches(period, seen, |j| {
+            Self::VolumeRatio(period) => (0..3).all(|channel| {
+                state.sub(channel * sum_words..(channel + 1) * sum_words).check(full, period, seen, |j| {
+                    [raw::vr_term_at(|i| { let [c, v, ..] = bar(i); [c, v] }, j)[channel]]
+                })
+            }),
+            Self::Kst => raw::kst_checkpoint(seen, |j| bar(j)[0], state),
+            Self::MoneyFlow(period) => state.check(Order::DropAdd, period, seen.saturating_sub(1), |j| {
+                let [h, l, c, v, ..] = bar(j + 1);
+                let [ph, pl, pc, ..] = bar(j);
+                raw::mfi_flow_at([h, l, c], [ph, pl, pc], v)
+            }),
+            Self::AccelerationBand { period, upper } => state.check(full, period, seen, |j| {
+                let [high, low, ..] = bar(j);
+                [raw::accband_edge::<false>(high, low, upper)]
+            }),
+            Self::IntradayMomentum(period) => state.check(trailing, period, seen, |j| {
+                let [open, close, ..] = bar(j);
+                raw::imi_term(open, close)
+            }),
+            Self::EaseOfMovement(period) => state.check(full, period, seen, |j| {
+                if j == 0 { return [f64::NAN]; }
+                let [high, low, volume, ..] = bar(j);
+                let [prior_high, prior_low, ..] = bar(j - 1);
+                [raw::emv_term_at([high, low, prior_high, prior_low, volume])]
+            }),
+            Self::UltimateOscillator(periods) => periods.into_iter().enumerate().all(|(index, period)| {
+                let width = Slide::<2>::STATE;
+                let lead = usize::from(clock == Clock::Positions && seen != 0);
+                state.sub(index * width..(index + 1) * width).check(trailing, period, seen - lead, |j| {
+                    let [high, low, close, prior, ..] = bar(j + lead);
+                    raw::ultosc_term_at([high, low, close, prior])
+                })
+            }),
+            Self::WilliamsVariableAccumulationDistribution(period) => raw::wvad_checkpoint(period, seen, |j| {
                 let [o, h, l, c, v, ..] = bar(j);
                 [o, h, l, c, v]
             }, state),
-            Self::Beta(period) => raw::beta_checkpoint_matches(period, seen, math.len, cursor.history_start, clock, |i| {
-                let [x, y, ..] = bar(i);
-                (get(i - first).row, [x, y])
-            }, state),
+            Self::Coppock { .. } | Self::Beta(_) => unreachable!("separate weighted checkpoints"),
         }
     }
 
@@ -223,15 +270,27 @@ impl Rolling {
             history_start: usize, get: impl Fn(usize) -> Sample, current: &[f64], candidate: &mut [f64],
             workspace: &AdmittedWorkspace, resident: u128,
         ) -> Result<Option<f64>> {
-        let row = previous.seen;
+        let physical = clock == Clock::Positions && !matches!(rolling, Rolling::Beta(_));
+        let row = if physical { newest.row - history_start } else { previous.seen };
         let sample = |j: usize| {
             if j == row { return newest; }
-            let back = row - j;
-            if back <= previous.len { return get(previous.len - back); }
-            Sample::new(newest.row, &[])
+            Rolling::sample_at(j, history_start, if physical { Clock::Positions } else { Clock::Observations },
+                row, previous.len, &get)
         };
-        let bar = |j| {
-            sample(j).values.map(|value| value.unwrap_or(f64::NAN))
+        let bar = |j| sample(j).values.map(|value| value.unwrap_or(f64::NAN));
+        let mut rebuilt = [0.0; Rolling::MAX_WORDS];
+        let old_end = if previous.len == 0 { 0 } else { get(previous.len - 1).row + 1 - history_start };
+        let current = if physical && row != old_end {
+            let state = &mut rebuilt[..rolling.words()];
+            if let Rolling::Coppock { period, lags } = rolling {
+                let (_, _, _, count) = raw::read_wma_state(period, current).ok_or_else(crate::resume::invalid_state)?;
+                raw::coppock_rebuild(period, lags, row, |j| bar(j)[0], count, row - old_end, state);
+            } else if !rolling.slide_record(row, clock, bar, SlideRecord::Rebuild(state)) {
+                return Err(crate::resume::invalid_state());
+            }
+            state
+        } else {
+            current
         };
         let value = match rolling {
             Rolling::Chaikin(period) => raw::cmf_step_at(|j| { let [a, b, c, d, ..] = bar(j); [a, b, c, d] }, period, row, current, candidate, workspace, resident)?,
@@ -262,8 +321,8 @@ impl Rolling {
                 let [prior_high, prior_low, ..] = bar(j - 1);
                 [high, low, prior_high, prior_low, volume]
             }, current, candidate, workspace, resident)?,
-            Rolling::UltimateOscillator(periods) => raw::ultosc_step_at(periods, row + 1, |j| {
-                let [high, low, close, prior, ..] = bar(j - 1);
+            Rolling::UltimateOscillator(periods) => raw::ultosc_step_at(periods, row + usize::from(!physical), |j| {
+                let [high, low, close, prior, ..] = bar(j - usize::from(!physical));
                 [high, low, close, prior]
             }, current, candidate, workspace, resident)?,
             Rolling::WilliamsVariableAccumulationDistribution(period) => raw::wvad_step_at(period, row, |j| {
@@ -293,10 +352,15 @@ impl Rolling {
                 }, workspace, resident)?
             }
         };
-        if next.len != spec.period { return Ok(None); }
-        let first = sample(row + 1 - next.len).row;
-        if clock == Clock::Positions && newest.row - first != spec.period - 1 { return Ok(None); }
-        if next.gaps != 0 {
+        let extra = usize::from(physical && matches!(rolling, Rolling::UltimateOscillator(_)));
+        if row + 1 < spec.period + extra { return Ok(None); }
+        let first = row + 1 - spec.period;
+        if !physical {
+            if next.len != spec.period { return Ok(None); }
+            if clock == Clock::Positions && newest.row - sample(first).row != spec.period - 1 { return Ok(None); }
+        }
+        let full_positions = next.len == spec.period;
+        if next.gaps != 0 || !full_positions {
             if let Rolling::Coppock { period, lags } = rolling {
                 let start = row + 1 - period;
                 let present = [0, lags[0], lags[1]].into_iter().all(|lag| {
@@ -304,58 +368,24 @@ impl Rolling {
                 });
                 return Ok(value.filter(|_| present));
             }
-            let first = row + 1 - next.len;
-            let compare_prices = match rolling {
+            let price_slots = match rolling {
                 Rolling::VolumeRatio(_) => 1,
                 Rolling::MoneyFlow(_) => 3,
                 Rolling::EaseOfMovement(_) => 2,
                 _ => spec.slots,
             };
-            let all_present = (first..=row).all(|j| {
-                let slots = if j == first { compare_prices } else { spec.slots };
+            if !(first..=row).all(|j| {
+                let slots = if j == first { price_slots } else { spec.slots };
                 sample(j).values[..slots].iter().all(Option::is_some)
-            });
-            if !all_present { return Ok(None); }
+            }) {
+                return Ok(None);
+            }
         }
         Ok(value)
         }
         }
         step_rolling(self, spec, previous, next, newest, clock, history_start, get, current, candidate, workspace, resident)
     }
-}
-
-/// Authenticate the count and every exact channel from the terms held between steps.
-pub(crate) fn matches_slide<const K: usize>(
-    words: &[f64], order: Order, period: usize, seen: usize, term: impl Fn(usize) -> [f64; K],
-) -> bool {
-    matches_fallible_slide(words, order, period, seen, |row| Some(term(row)))
-}
-
-pub(crate) fn matches_fallible_slide<const K: usize>(
-    words: &[f64], order: Order, period: usize, seen: usize, mut term: impl FnMut(usize) -> Option<[f64; K]>,
-) -> bool {
-    if Slide::<K>::from_state_for(order, period, words).is_none()
-        || decode_unsigned(words[K * Csum::STATE + 1]) != Some(seen)
-    {
-        return false;
-    }
-    let held = if matches!(order, Order::AddReadDrop) { period - 1 } else { period };
-    let mut expected = [Numerator::default(); K];
-    let mut bad = 0;
-    for row in seen.saturating_sub(held)..seen {
-        let Some(values) = term(row) else { return false; };
-        if values.iter().all(|value| value.is_finite()) {
-            for (total, value) in expected.iter_mut().zip(values) {
-                total.add_product(value, 1);
-            }
-        } else {
-            bad += 1;
-        }
-    }
-    decode_unsigned(words[K * Csum::STATE]) == Some(bad)
-        && expected.iter().zip(words.chunks_exact(Csum::STATE)).all(|(total, words)| {
-            total.matches_sum(Csum::from_state(words).expect("validated slide channel"))
-        })
 }
 
 fn first_matching(mut lo: usize, mut hi: usize, matches: impl Fn(usize) -> bool) -> usize {
@@ -391,6 +421,11 @@ mod tests {
             codec.advance_row(&mut live, row, &[Some(1.0 + x * x), Some(2.0 + x)], clock, &storage).unwrap();
         }
         let mut fresh = codec.start(40, &storage).unwrap();
+        let xs = [10.0, 17.0, 26.0];
+        let ys = [5.0, 6.0, 7.0];
+        let [a, b] = [xs[1] / xs[0] - 1.0, xs[2] / xs[1] - 1.0];
+        let [c, d] = [ys[1] / ys[0] - 1.0, ys[2] / ys[1] - 1.0];
+        let slope = (c - d) / (a - b);
         for (row, x) in (40..43).zip([3.0, 4.0, 5.0]) {
             let bar = [Some(1.0 + x * x), Some(2.0 + x)];
             let crate::resume::StepOutcome::Value(actual) = codec.advance_row(&mut live, row, &bar, clock, &storage).unwrap() else {
@@ -401,6 +436,9 @@ mod tests {
             };
             assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits), "row {row}");
             assert_eq!(actual.is_some(), row == 42);
+            if let Some(actual) = actual {
+                assert!((actual - slope).abs() <= 64.0 * f64::EPSILON);
+            }
         }
     }
 }

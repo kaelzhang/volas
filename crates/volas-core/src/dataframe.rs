@@ -1,18 +1,18 @@
 //! DataFrame: ordered, named columns sharing a single row index.
 
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::sync::Arc;
 
 use crate::column::Column;
 use crate::error::{Result, VolasError};
-use crate::index::Index;
+use crate::index::{Index, SharedIndex};
+use crate::materialization::state::{share_bytes, StateShare};
 use crate::materialization::MemoryBudget;
+use std::mem::size_of;
 use crate::seeded_hash::SeededHashMap;
 use crate::series::Series;
 
 
-/// Memory layout mode for [`DataFrame::slice_rows`] and
-/// [`DataFrame::slice_rows_in_budget`].
+/// Memory layout mode for [`DataFrame::slice_rows_in_budget`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliceMode {
     /// Read-only copy: may pack all-valid `F64` columns into a shared contiguous
@@ -29,15 +29,14 @@ pub use crate::column::DuplicateKeep;
 /// have equal length (`height`).
 #[derive(Debug)]
 pub struct DataFrame {
-    // Schema (names + lookup) is `Arc`-shared so a frame clone / same-schema
-    // derivation (slice / take / mask / astype) is an O(1) refcount bump, not a
-    // rebuild of the name strings + hash map (copy-on-write on mutation).
-    names: Arc<Vec<String>>,
+    // A frame clone or same-schema derivation shares the names and lookup.
+    // A schema change stages new owners before publishing them.
+    names: StateShare<Vec<String>>,
     columns: Vec<Column>,
     // Column names come from user input, so this map uses the randomly seeded
     // hasher (`SeededHashMap`) while staying fast on short keys.
-    name_to_idx: Arc<SeededHashMap<String, usize>>,
-    index: Arc<Index>,
+    name_to_idx: StateShare<SeededHashMap<String, usize>>,
+    index: SharedIndex,
     height: usize,
 }
 
@@ -62,10 +61,10 @@ impl DataFrame {
         columns.clear();
         columns.extend_from_slice(&self.columns);
         Self {
-            names: Arc::clone(&self.names),
+            names: self.names.clone(),
             columns,
-            name_to_idx: Arc::clone(&self.name_to_idx),
-            index: Arc::clone(&self.index),
+            name_to_idx: self.name_to_idx.clone(),
+            index: self.index.clone(),
             height: self.height,
         }
     }
@@ -86,7 +85,7 @@ impl DataFrame {
     /// Returns [`VolasError::Shape`] on mismatched column/index lengths, [`VolasError::Value`]
     /// on duplicate column names, or [`VolasError::Memory`] if allocation fails.
     pub fn new(names: Vec<String>, columns: Vec<Column>, index: Option<Index>) -> Result<Self> {
-        Self::admit(names, columns, index, None)
+        Self::admit(names, columns, index, None, &mut MemoryBudget::host_default())
     }
 
     /// Admit columns with an explicit row count and a checked positional index.
@@ -98,7 +97,94 @@ impl DataFrame {
     /// duplicate column names, or [`VolasError::Overflow`] / [`VolasError::Memory`] if the
     /// positional index cannot be represented or allocated.
     pub fn from_columns(names: Vec<String>, columns: Vec<Column>, height: usize) -> Result<Self> {
-        Self::admit(names, columns, None, Some(height))
+        Self::from_columns_in_budget(names, columns, height, &mut MemoryBudget::host_default())
+    }
+
+    /// Assemble already-owned inputs on the caller's ledger.
+    #[doc(hidden)]
+    pub fn from_columns_in_budget(
+        names: Vec<String>, columns: Vec<Column>, height: usize, budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        Self::admit(names, columns, None, Some(height), budget)
+    }
+
+    /// Additional fixed and directory storage required to assemble owned inputs.
+    #[doc(hidden)]
+    pub fn quote_schema_storage(names: &[String]) -> Result<u128> {
+        let keys = names.iter().try_fold(0u128, |total, name| {
+            total.checked_add(name.len() as u128)
+                .ok_or_else(|| crate::materialization::capacity_overflow("frame schema bytes"))
+        })?;
+        Ok(Self::schema_storage_bytes(names.len(), keys) + Self::index_holder_bytes())
+    }
+
+    fn schema_storage_bytes(width: usize, key_bytes: u128) -> u128 {
+        crate::materialization::hashmap_table_bytes::<String, usize>(width)
+            .saturating_add(key_bytes)
+            .saturating_add(share_bytes::<Vec<String>>() as u128)
+            .saturating_add(share_bytes::<SeededHashMap<String, usize>>() as u128)
+    }
+
+    fn index_holder_bytes() -> u128 {
+        SharedIndex::BYTES
+    }
+
+    fn fund_names<'a>(
+        width: usize, names: impl Iterator<Item = &'a str>, scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<Vec<String>> {
+        scope.charge_persistent(width, width as u128 * size_of::<String>() as u128, "frame column names")?;
+        let mut copied = crate::reserve_rows(width, "frame column names")?;
+        for name in names {
+            scope.charge_persistent(1, name.len() as u128, "frame column name bytes")?;
+            copied.push(Self::copy_name(name)?);
+        }
+        Ok(copied)
+    }
+
+    fn copy_name(name: &str) -> Result<String> {
+        let mut key = String::new();
+        crate::reserve_row_storage(name.len(), "frame schema key bytes", |count| key.try_reserve_exact(count))?;
+        key.push_str(name);
+        Ok(key)
+    }
+
+    fn validate_schema_names<'a>(
+        names: impl ExactSizeIterator<Item = &'a str>,
+        mut check_name: impl FnMut(&str) -> Result<()>,
+        budget: &MemoryBudget,
+    ) -> Result<()> {
+        let count = names.len();
+        let mut seen = crate::SeededHashSet::default();
+        for name in names {
+            check_name(name)?;
+            if seen.contains(name) {
+                return Err(VolasError::Value(format!("duplicate column name \"{name}\"")));
+            }
+            if seen.len() == seen.capacity() {
+                crate::materialization::grow_hashset_with_base(budget, 0, &mut seen, count, "frame schema names")?;
+            }
+            seen.insert(name);
+        }
+        Ok(())
+    }
+
+    fn assemble_schema(
+        names: Vec<String>, columns: Vec<Column>, index: SharedIndex, height: usize,
+        scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<Self> {
+        let key_bytes = names.iter().map(|name| name.len() as u128).sum();
+        scope.charge_persistent(names.len(), Self::schema_storage_bytes(names.len(), key_bytes), "frame schema bytes")?;
+        let mut directory = SeededHashMap::default();
+        crate::reserve_row_storage(names.len(), "frame schema directory", |count| directory.try_reserve(count))?;
+        for (i, name) in names.iter().enumerate() {
+            directory.insert(Self::copy_name(name)?, i);
+        }
+        let names = StateShare::try_new(names, None, "frame shared names")?;
+        let name_to_idx = StateShare::try_new(directory, None, "frame shared name directory")?;
+        let frame = Self { names, columns, name_to_idx, index, height };
+        #[cfg(debug_assertions)]
+        frame.debug_check();
+        Ok(frame)
     }
 
     fn admit(
@@ -106,6 +192,7 @@ impl DataFrame {
         columns: Vec<Column>,
         index: Option<Index>,
         height: Option<usize>,
+        budget: &mut MemoryBudget,
     ) -> Result<Self> {
         if names.len() != columns.len() {
             return Err(VolasError::Shape(format!(
@@ -166,33 +253,12 @@ impl DataFrame {
                 None => Index::positional(height)?,
             },
         };
-        let mut name_to_idx = SeededHashMap::default();
-        crate::materialization::reserve_row_storage(names.len(), "frame schema directory", |count| {
-            name_to_idx.try_reserve(count)
-        })?;
-        for (i, name) in names.iter().enumerate() {
-            let mut key = String::new();
-            crate::materialization::reserve_row_storage(name.len(), "frame schema key bytes", |count| {
-                key.try_reserve_exact(count)
-            })?;
-            key.push_str(name);
-            match name_to_idx.entry(key) {
-                std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(i); }
-                std::collections::hash_map::Entry::Occupied(_) => {
-                    return Err(VolasError::Value(format!("duplicate column name \"{name}\"")));
-                }
-            }
-        }
-        let df = DataFrame {
-            names: Arc::new(names),
-            columns,
-            name_to_idx: Arc::new(name_to_idx),
-            index: Arc::new(index),
-            height,
-        };
-        #[cfg(debug_assertions)]
-        df.debug_check();
-        Ok(df)
+        Self::validate_schema_names(names.iter().map(String::as_str), |_| Ok(()), budget)?;
+        let mut scope = budget.scope();
+        scope.charge_persistent(height, Self::index_holder_bytes(), "frame shared index")?;
+        let frame = Self::assemble_schema(names, columns, SharedIndex::try_new(index)?, height, &mut scope)?;
+        scope.commit();
+        Ok(frame)
     }
 
     /// Debug-build structural self-check, run at the end of every mutation (compiled
@@ -212,7 +278,7 @@ impl DataFrame {
         );
         for (i, (name, col)) in self.names.iter().zip(&self.columns).enumerate() {
             assert_eq!(
-                self.name_to_idx.get(name),
+                self.name_to_idx.get().get(name),
                 Some(&i),
                 "name map entry of {name:?}"
             );
@@ -245,25 +311,34 @@ impl DataFrame {
         &self.names
     }
 
-    /// The `Arc`-shared name vector. Pointer-stable across row-only mutations
-    /// (`append` / forming-row folds), so a caller can validate "schema unchanged"
-    /// with an O(1) [`Arc::ptr_eq`] instead of an element-wise name comparison.
+    /// Shared name storage, stable across row-only mutations.
     #[doc(hidden)]
-    pub fn names_arc(&self) -> &Arc<Vec<String>> {
+    pub fn names_owner(&self) -> &StateShare<Vec<String>> {
         &self.names
     }
 
-    /// Clone the `Arc`-shared column-name lookup map.
+    /// Clone the shared column-name lookup.
     #[doc(hidden)]
-    pub fn name_to_idx_arc(&self) -> Arc<SeededHashMap<String, usize>> {
-        Arc::clone(&self.name_to_idx)
+    pub fn name_directory(&self) -> StateShare<SeededHashMap<String, usize>> {
+        self.name_to_idx.clone()
     }
 
-    /// Advance the schema identity pointer (via `Arc::make_mut(&mut self.names)`),
-    /// invalidating cached layouts keyed on `names_arc()`.
+    /// Retire the schema identity when a shared frame changes dtype.
     #[doc(hidden)]
-    pub fn bump_schema_identity(&mut self) {
-        Arc::make_mut(&mut self.names);
+    pub fn bump_schema_identity(&mut self) -> Result<()> {
+        if self.names.get_mut().is_none() {
+            let mut budget = MemoryBudget::host_default();
+            let mut scope = budget.scope();
+            self.names = self.copy_names_owner(&mut scope)?;
+            scope.commit();
+        }
+        Ok(())
+    }
+
+    fn copy_names_owner(&self, scope: &mut crate::BudgetScope<'_>) -> Result<StateShare<Vec<String>>> {
+        scope.charge_persistent(self.width(), share_bytes::<Vec<String>>() as u128, "frame shared names")?;
+        let names = Self::fund_names(self.width(), self.names.iter().map(String::as_str), scope)?;
+        StateShare::try_new(names, None, "frame shared names")
     }
 
     /// Replace column `pos` in place after checking layout and height; bumps schema
@@ -281,7 +356,7 @@ impl DataFrame {
             )));
         }
         if self.columns[pos].dtype() != col.dtype() {
-            Arc::make_mut(&mut self.names);
+            self.bump_schema_identity()?;
         }
         self.columns[pos] = col;
         #[cfg(debug_assertions)]
@@ -399,8 +474,14 @@ impl DataFrame {
     }
 
     /// The shared row index.
-    pub fn index(&self) -> &Arc<Index> {
+    pub fn index(&self) -> &SharedIndex {
         &self.index
+    }
+
+    /// Physical bytes of this frame's separate column descriptors.
+    #[doc(hidden)]
+    pub fn column_directory_bytes(&self) -> u128 {
+        derive::slice_columns_kind(self.columns.capacity()).bytes()
     }
 
     /// Columns in order.
@@ -411,7 +492,7 @@ impl DataFrame {
     /// Position of a column by name.
     #[doc(hidden)]
     pub fn column_pos(&self, name: &str) -> Option<usize> {
-        self.name_to_idx.get(name).copied()
+        self.name_to_idx.get().get(name).copied()
     }
 
     /// Position of a column by name, or [`VolasError::ColumnNotFound`].
@@ -446,7 +527,7 @@ impl DataFrame {
         Ok(Series::from_frame_parts(
             Some(name),
             col,
-            Arc::clone(&self.index),
+            self.index.clone(),
         ))
     }
 
@@ -457,7 +538,7 @@ impl DataFrame {
         Series::from_frame_parts(
             Some(self.names[position].clone()),
             self.columns[position].clone(),
-            Arc::clone(&self.index),
+            self.index.clone(),
         )
     }
 
@@ -475,7 +556,7 @@ impl DataFrame {
         Ok(Series::from_frame_parts(
             Some(name),
             col.slice(start, end)?,
-            Arc::new(self.index.try_slice(start, end)?),
+            SharedIndex::try_new(self.index.try_slice(start, end)?)?,
         ))
     }
 
@@ -488,36 +569,43 @@ impl DataFrame {
     /// Returns [`VolasError::Shape`] if `col.len()` does not match the frame height, or
     /// [`VolasError::Overflow`] / [`VolasError::Memory`] if building the default index fails.
     pub fn set_column(&mut self, name: &str, col: Column) -> Result<()> {
+        self.set_column_in_budget(name, col, &mut MemoryBudget::host_default())
+    }
+
+    #[doc(hidden)]
+    pub fn set_column_in_budget(&mut self, name: &str, col: Column, budget: &mut MemoryBudget) -> Result<()> {
         admit_layout(name, &col)?;
         let first_rows = self.columns.is_empty() && self.height == 0;
-        if first_rows {
-            if self.index.len() != col.len() {
-                self.index = Arc::new(Index::new(
-                    None,
-                    crate::IndexKind::Range {
-                        start: 0,
-                        len: col.len(),
-                    },
-                )?);
-            }
-            self.height = col.len();
-        } else if col.len() != self.height {
+        let height = if first_rows { col.len() } else { self.height };
+        if col.len() != height {
             return Err(VolasError::Shape(format!(
-                "new column \"{}\" has length {} but frame height is {}",
-                name,
-                col.len(),
-                self.height
+                "new column \"{}\" has length {} but frame height is {}", name, col.len(), height
             )));
         }
         if let Some(pos) = self.column_pos(name) {
             if self.columns[pos].dtype() != col.dtype() {
-                Arc::make_mut(&mut self.names);
+                self.bump_schema_identity()?;
             }
             self.columns[pos] = col;
         } else {
-            Arc::make_mut(&mut self.name_to_idx).insert(name.to_string(), self.columns.len());
-            Arc::make_mut(&mut self.names).push(name.to_string());
-            self.columns.push(col);
+            let mut scope = budget.scope();
+            let width = self.width() + 1;
+            let names = Self::fund_names(
+                width, self.names.iter().map(String::as_str).chain(std::iter::once(name)), &mut scope,
+            )?;
+            scope.charge_persistent(width, derive::slice_columns_kind(width).bytes(), "frame columns")?;
+            let mut columns = crate::reserve_rows(width, "frame columns")?;
+            columns.extend(self.columns.iter().cloned());
+            columns.push(col);
+            let index = if height == self.height {
+                self.index.clone()
+            } else {
+                scope.charge_persistent(height, Self::index_holder_bytes(), "frame shared index")?;
+                SharedIndex::try_new(Index::positional(height)?)?
+            };
+            let next = Self::assemble_schema(names, columns, index, height, &mut scope)?;
+            *self = next;
+            scope.commit();
         }
         #[cfg(debug_assertions)]
         self.debug_check();
@@ -530,7 +618,7 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn equals(&self, other: &DataFrame) -> bool {
         self.height == other.height
-            && self.names == other.names
+            && self.names() == other.names()
             && self.index.label_eq(&other.index)
             && self
                 .columns
@@ -721,10 +809,10 @@ pub use metrics::RowGrowthLayout;
 #[doc(hidden)]
 pub use admit_prepare::{FoldCleanup, FoldTargetPlan, PreparedRowAppend};
 mod cells;
-pub use cells::{CellWrite, CellWrites};
+pub use cells::{CellWrite, CellWrites, PreparedCellWrites};
 mod compact;
 #[doc(hidden)]
-pub use compact::CompactReplacements;
+pub use compact::{CompactIndex, CompactReplacements};
 mod derive;
 pub use derive::FrameSlicePlan;
 #[doc(hidden)]

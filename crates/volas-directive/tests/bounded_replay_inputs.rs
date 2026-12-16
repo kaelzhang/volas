@@ -61,7 +61,7 @@ fn squeeze_omits_generated_nan_without_losing_the_previous_range() {
         let mut live = LiveFrame::bounded(bars.slice_data(0, 4).unwrap(), 3, &[NAME], options, &mut budget).unwrap();
         live.append_rows(&bars.slice_data(4, 6).unwrap(), &mut budget).unwrap();
         live.refresh_cached(None, &mut budget).unwrap();
-        let name = live.computed_columns().remove(0).0;
+        let name = live.computed_entries().next().unwrap().0.to_owned();
         let actual = live.frame().column(&name).unwrap();
         let full = execute(&bars, &node, options).unwrap();
         assert_tail(actual, &full, live.origin());
@@ -96,7 +96,7 @@ fn squeeze_keeps_both_observation_clocks_across_repeated_head_cuts() {
     ] {
         let mut budget = MemoryBudget::host_default();
         let mut live = LiveFrame::bounded(data.slice_data(0, 4).unwrap(), 2, &[name], observations(), &mut budget).unwrap();
-        let cache = live.computed_columns().remove(0).0;
+        let cache = live.computed_entries().next().unwrap().0.to_owned();
         for (row, &(high, _)) in bars.iter().enumerate().skip(4) {
             live.append_rows(&data.slice_data(row, row + 1).unwrap(), &mut budget).unwrap();
             live.refresh_cached(None, &mut budget).unwrap();
@@ -204,5 +204,141 @@ fn packed_multi_output_windows_keep_their_declared_dispatch_arity() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn bounded_execution_preserves_native_booleans_and_float_precision_errors() {
+    use volas_core::{DType, VolasError};
+    use volas_directive::{BoundedLookback, BoundedOptions};
+    use volas_directive::live::{BoundRejectionKind, ServiceError};
+
+    let n = 1_i64 << 53;
+    let mut open = vec![0; 48];
+    let mut close = vec![0; 48];
+    open[45..].copy_from_slice(&[n, n + 1, n]);
+    close[45..].copy_from_slice(&[n + 1, n, 0]);
+    let source = DataFrame::new(
+        vec!["open".into(), "high".into(), "low".into(), "close".into()],
+        vec![Column::i64(open), Column::f64(vec![(n + 2) as f64; 48]),
+             Column::i64(vec![0; 48]), Column::i64(close)],
+        None,
+    ).unwrap();
+    let opts = observations();
+    let bounds = BoundedOptions::new(3, BoundedLookback::Count(20), opts).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let live = LiveFrame::bounded_with(source, bounds, &mut budget).unwrap();
+    assert!(live.origin() > 0);
+    for (name, expected) in [
+        ("style.bullish", [true, false, false]),
+        ("style.bearish", [false, true, true]),
+        ("repeat:1@close", [true, true, false]),
+        ("repeat:1@(style.bullish)", [true, false, false]),
+    ] {
+        live.with_evaluated_visible_in(name, None, opts, &mut budget, |col, _| {
+            assert_eq!(col.dtype(), DType::Bool, "{name}");
+            assert_eq!(col.as_bool().unwrap(), expected, "{name}");
+            assert!((0..3).all(|row| col.is_valid(row)), "{name}");
+            Ok(())
+        }, |e| e).unwrap();
+    }
+    for name in ["style.doji", "minmax.min:2", "repeat:1@(minmax.min:2)",
+        "mike.strongr:3", "ichimoku.tenkan:3,5,8"] {
+        let result = budget.transient(|scope| live.evaluate_visible_in(name, None, opts, scope));
+        let Err(ServiceError::Core(VolasError::PrecisionLoss(message))) = result else {
+            panic!("{name}: {result:?}");
+        };
+        let row = if name == "style.doji" { 46 } else { 45 };
+        assert!(message.ends_with(&format!("row {row}")), "{name}: {message}");
+    }
+    let err = live.with_evaluated_visible_in("increase:1", None, opts, &mut budget, |_, _| Ok(()), |e| e).unwrap_err();
+    assert!(matches!(err, ServiceError::Bound(rejection) if rejection.kind == BoundRejectionKind::Counted));
+}
+
+#[test]
+fn bounded_admission_checks_indicator_dtypes_before_integer_rows() {
+    use volas_core::VolasError;
+    use volas_directive::{BoundedLookback, BoundedOptions};
+    use volas_directive::live::ServiceError;
+
+    let opts = observations();
+    let mut budget = MemoryBudget::host_default();
+    for close in [(1_i64 << 53) + 1, 8] {
+        let source = DataFrame::new(
+            vec!["high".into(), "low".into(), "close".into()],
+            vec![Column::str(vec!["text".into(); 48]), Column::i64(vec![close; 48]),
+                 Column::i64(vec![close; 48])],
+            None,
+        ).unwrap();
+        let bounds = BoundedOptions::new(3, BoundedLookback::Count(4), opts).unwrap();
+        let live = LiveFrame::bounded_with(source.clone(), bounds, &mut budget).unwrap();
+        for name in ["rsv:2", "medprice"] {
+            let Err(VolasError::DType(batch)) = execute(&source, &parse(name).unwrap(), opts) else {
+                panic!("{name} must reject its text input");
+            };
+            let result = budget.transient(|scope| live.evaluate_visible_in(name, None, opts, scope));
+            assert!(matches!(result, Err(ServiceError::Core(VolasError::DType(ref bounded))) if *bounded == batch),
+                "{name} with close={close}: {result:?}");
+        }
+    }
+}
+
+#[test]
+fn retained_lookback_stays_funded_during_nested_suffix_proof() {
+    use volas_core::VolasError;
+    use volas_directive::live::ServiceError;
+
+    let rows = 8192;
+    let head = rows - 1024 - 3;
+    let valid = Validity::from_valid_iter(rows, (0..rows).map(|row| row != head)).unwrap();
+    let source = DataFrame::new(
+        vec!["open".into(), "close".into()],
+        vec![Column::f64(vec![11.0; rows]), Column::f64_with(vec![3.0; rows], valid).unwrap()],
+        None,
+    ).unwrap();
+    let opts = observations();
+    let mut budget = MemoryBudget::host_default();
+    let live = LiveFrame::bounded(source, 3, &["llv:1025@open"], opts, &mut budget).unwrap();
+    assert_eq!(live.origin(), head);
+    assert!(live.lead_rows() >= 1025);
+    let expression = "llv:1025@(close+0)";
+    let mut tight = MemoryBudget::with_cap(Some(185_000));
+    let err = live.with_evaluated_visible_in(expression, None, opts, &mut tight, |_, _| Ok(()), |e| e).unwrap_err();
+    assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
+    assert_eq!(tight.committed(), 0);
+    let mut ample = MemoryBudget::with_cap(Some(300_000));
+    let col = live.with_evaluated_visible_in(expression, None, opts, &mut ample, |col, _| Ok(col), |e| e).unwrap();
+    assert_eq!(col.len(), 3);
+    for row in 0..3 {
+        assert_value(&col, row, Some(3.0));
+    }
+    assert_eq!(ample.committed(), 0);
+}
+
+#[test]
+fn periodic_anchors_and_replay_keep_boolean_chain_stages() {
+    use volas_core::DType;
+    let name = "(ema:2>0)&(increase:1)";
+    let source = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::i64((0..1040).map(|row| 1 + (row % 2) as i64).collect())],
+        None,
+    ).unwrap();
+    let opts = observations();
+    let mut budget = MemoryBudget::host_default();
+    let mut live = LiveFrame::new(source.slice_data(0, 1030).unwrap()).unwrap();
+    let node = bind_live_frame(&live, &parse(name).unwrap()).unwrap();
+    live.install_computed(name, node, opts, &mut budget).unwrap();
+    let anchors = live.computed_anchors_ref(name).unwrap();
+    assert!(anchors.nearest(1023).unwrap().at > 0);
+    let mut tail = live.slice_rows(1024, 1030, &mut budget).unwrap();
+    tail.append_rows(&source.slice_data(1030, 1040).unwrap(), &mut budget).unwrap();
+    tail.refresh_cached(Some(name), &mut budget).unwrap();
+    let got = tail.frame().column(name).unwrap();
+    assert_eq!(tail.origin(), 1024);
+    assert_eq!((got.dtype(), got.len()), (DType::Bool, 16));
+    for row in 0..got.len() {
+        assert!(got.is_valid(row), "row {row}");
+        assert_eq!(got.as_bool().unwrap()[row], row % 2 == 1, "row {row}");
     }
 }

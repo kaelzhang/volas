@@ -152,11 +152,11 @@ can produce through row selection. Inspect it via `RangeLabels::parts` and use
 `IndexKind::Int64` to supply explicit integer labels.
 
 ```rust
-use std::sync::Arc;
+use volas::SharedIndex;
 use volas::{Column, Index, IndexKind, Series, Tz};
 
 let index = Index::new(Some("time".into()), IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap();
-let series = Series::new(Some("close".into()), Column::f64(vec![10.0, 11.0]), Arc::new(index)).unwrap();
+let series = Series::new(Some("close".into()), Column::f64(vec![10.0, 11.0]), SharedIndex::try_new(index).unwrap()).unwrap();
 assert_eq!(series.name(), Some("close"));
 assert_eq!(series.data().len(), series.index().len());
 assert!(series.index().take(&[1, 0]).is_err());
@@ -325,6 +325,38 @@ The directive engine accepts independent validity and floating-point values.
 `Clock` (`Observations` or `Positions`). On `Clock::Observations`, gaps leave the
 recursive state unchanged. Positive and negative infinity participate as values.
 See [Missing and non-finite inputs](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs).
+
+Direct int64 input to `increase` preserves exact integer order. These two
+adjacent integers yield a missing Boolean followed by true in batch evaluation
+and after a cached append.
+
+```rust
+use volas::{Column, DataFrame, DType, Index, IndexKind, LiveFrame, MemoryBudget};
+use volas::directive::{execute, parse};
+
+let prices = |start: i64, values: Vec<i64>| {
+    let labels: Vec<i64> = (start..start + values.len() as i64).collect();
+    let index = Index::new(None, IndexKind::Int64(labels.into())).unwrap();
+    DataFrame::new(vec!["close".into()], vec![Column::i64(values)], Some(index)).unwrap()
+};
+let low = 1_i64 << 53;
+let ast = parse("increase:1@close").unwrap();
+let options = Default::default();
+let batch = execute(&prices(0, vec![low, low + 1]), &ast, options).unwrap();
+
+let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+let mut live = LiveFrame::new(prices(0, vec![low])).unwrap();
+live.install_computed("rising", (*ast).clone(), options, &mut budget).unwrap();
+live.append_rows(&prices(1, vec![low + 1]), &mut budget).unwrap();
+live.refresh_cached(Some("rising"), &mut budget).unwrap();
+for column in [&batch, live.frame().column("rising").unwrap()] {
+    assert_eq!(column.dtype(), DType::Bool);
+    assert_eq!(column.len(), 2);
+    assert!(!column.is_valid(0));
+    assert!(column.is_valid(1));
+    assert!(column.as_bool().unwrap()[1]);
+}
+```
 
 ## Generic rolling and EWM windows
 
@@ -535,12 +567,57 @@ with its own retained reservation on the supplied budget. `FormingBar` exposes
 For streaming construction, use
 `Cumulator::from_frame_in_budget(fine: &DataFrame, tf: TimeFrame, spec: AggSpec, budget: &mut MemoryBudget) -> Result<Self>`.
 It ingests the initial batch and charges retained storage to the caller's ledger.
-One-shot entries (`Cumulator::from_frame(&fine, tf, spec)`, `cumulate`, and
-`aggregate_period`) use the host physical memory limit. Both constructors prepare
+For a one-shot result, `Cumulator::from_frame(&fine, tf, spec)` uses the host
+physical memory limit, as do `cumulate` and `aggregate_period`. Both constructors prepare
 output capacity for consuming materialization and the first live append. A valid
 empty datetime batch seeds the schema without opening a period. `append` requires
 a nonempty batch. Errors in the open aggregate can be deferred until it is
 requested or closed.
+
+Starting from an empty datetime seed, `FormingBar::fold_bar` returns the first
+coarse row in `FoldOutcome::Updated` with `replaced_last_fine: false`.
+`FormingBar::rollover` can also open the first period and emit that row.
+
+```rust
+use volas::{Column, DataFrame, Index, IndexKind, MemoryBudget, TimeFrame, Tz, VolasError};
+use volas::time::{cumulate, Agg, AggSpec, Cumulator, FoldOutcome};
+
+let bars = |labels: Vec<i64>, values: Vec<i64>| {
+    let index = Index::new(None, IndexKind::Datetime(labels.into(), Tz::Utc)).unwrap();
+    DataFrame::new(vec!["close".into()], vec![Column::i64(values)], Some(index)).unwrap()
+};
+let empty = bars(vec![], vec![]);
+let first = bars(vec![60_000_000_000], vec![42]);
+let tf = TimeFrame::Min5;
+for use_rollover in [false, true] {
+    let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+    let spec = AggSpec::new(Agg::Last, []);
+    let cumulator = Cumulator::from_frame_in_budget(&empty, tf, spec, &mut budget).unwrap();
+    let (coarse, forming) = cumulator.into_parts(&mut budget).unwrap();
+    assert_eq!(coarse.height(), 0);
+    let mut forming = forming.unwrap();
+    let row = if use_rollover {
+        forming.rollover(&first, 0, &mut budget).unwrap()
+    } else {
+        let FoldOutcome::Updated { row, replaced_last_fine: false } =
+            forming.fold_bar(&first, 0, &mut budget).unwrap()
+        else { panic!("expected first-bar publication") };
+        row
+    };
+    assert_eq!(row.height(), 1);
+    let IndexKind::Datetime(labels, Tz::Utc) = row.index().kind() else {
+        panic!("expected a UTC DatetimeIndex");
+    };
+    assert_eq!(labels.as_slice(), &[0]);
+    let close = row.column("close").unwrap();
+    assert_eq!(close.as_i64(), Some(&[42][..]));
+    assert!(close.is_valid(0));
+}
+
+let positions = DataFrame::from_columns(vec!["close".into()], vec![Column::i64(vec![42])], 1).unwrap();
+assert!(matches!(cumulate(&positions, tf, &AggSpec::new(Agg::Last, [])),
+    Err(VolasError::DType(_))));
+```
 
 Python's `DataFrame(data, time_frame=...)` displays already aggregated rows as
 supplied. Folding a fresh or re-sent observation applies the aggregation options.
@@ -558,7 +635,8 @@ enforce unique labels.
 
 Fallible functions return `Result<_, VolasError>` (a single error enum; `RowGroups`
 operations return `Result<_, (usize, VolasError)>` with the failing group index) — no
-panics on bad input. An unknown or malformed directive is reported at `parse`:
+panics on bad input. Malformed syntax and unknown explicit commands are reported
+at `parse`. Bare names are resolved against the frame during execution.
 
 ```rust
 use volas::VolasError;
@@ -567,8 +645,8 @@ use volas::directive::parse;
 let ok = parse("ma:2");
 assert!(ok.is_ok());
 
-let bad: Result<_, VolasError> = parse("definitely_not_an_indicator:5");
-assert!(bad.is_err());
+assert!(matches!(parse("definitely_not_an_indicator:5"), Err(VolasError::Directive(_))));
+assert!(matches!(parse("ma:)"), Err(VolasError::Parse(_))));
 ```
 
 ## Crate layout

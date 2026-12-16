@@ -41,7 +41,9 @@ Follows `nan_policy` and `window_basis`: under the default observation clock,
 `NA` rows are skipped for pairing and output `NA`; under the positional clock
 (`window_basis="rows"`), consecutive row positions are paired and combined with
 Kleene AND; `nan_policy="raise"` raises on a participating NaN and `"omit"`
-treats NaN as a gap.
+treats NaN as a gap. Direct int64 inputs are ordered exactly. For example,
+`increase:1@close` on `[2**53, 2**53 + 1]` gives `[NA, True]` in batch or
+cached execution.
 
 - **repeat?** `int=1`
 - **direction?** `int=1` `1` means increasing; `-1` means decreasing.

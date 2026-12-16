@@ -522,15 +522,12 @@ fn paired_state_preserves_product_residue_and_inexact_lane() {
 }
 
 #[test]
-fn generic_accumulators_read_the_same_residue() {
-    fn residue<A: Accumulator>() -> f64 {
-        let mut sum = A::default();
-        sum.add(1.0);
-        sum.add(2.0f64.powi(-54));
-        sum.add(-1.0);
-        sum.total()
-    }
-    assert_eq!(residue::<Csum>(), 2.0f64.powi(-54));
+fn compensated_and_expanded_sums_preserve_the_same_residue() {
+    let mut compensated = Csum::default();
+    compensated.add(1.0);
+    compensated.add(2.0f64.powi(-54));
+    compensated.add(-1.0);
+    assert_eq!(compensated.value(), 2.0f64.powi(-54));
     let budget = crate::SpillBudget::new(1 << 20);
     let mut sum = ExactExpansion::with_budget(&budget);
     for value in [1.0, 2.0f64.powi(-54), -1.0] {

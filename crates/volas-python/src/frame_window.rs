@@ -3,13 +3,12 @@
 
 use pyo3::prelude::*;
 use volas_compute::window::{EwmMetric, WindowMetric, WindowRequest};
-use volas_core::{DataFrame, MemoryBudget, NanPolicy};
-use volas_compute::Clock;
+use volas_core::{DataFrame, MemoryBudget};
 
 use crate::convert::PyCount;
 use crate::errors::pyerr;
 use crate::frame::PyDataFrame;
-use crate::window::{parse_interpolation, parse_window_rank_method, WinSpec};
+use crate::window::{parse_interpolation, parse_window_rank_method, EwmSpec, WinSpec};
 
 #[pyclass(name = "RollingFrame", module = "volas_rs")]
 pub struct PyRollingFrame {
@@ -28,11 +27,7 @@ pub struct PyExpandingFrame {
 #[pyclass(name = "EwmFrame", module = "volas_rs")]
 pub struct PyEwmFrame {
     pub(crate) frame: DataFrame,
-    pub(crate) alpha: f64,
-    pub(crate) adjust: bool,
-    pub(crate) clock: Clock,
-    pub(crate) nan_policy: NanPolicy,
-    pub(crate) min_periods: usize,
+    pub(crate) spec: EwmSpec,
 }
 
 fn frame_window(py: Python<'_>, frame: &DataFrame, request: WindowRequest) -> PyResult<PyDataFrame> {
@@ -56,18 +51,7 @@ impl PyExpandingFrame {
 
 impl PyEwmFrame {
     fn agg(&self, py: Python<'_>, metric: EwmMetric) -> PyResult<PyDataFrame> {
-        frame_window(
-            py,
-            &self.frame,
-            WindowRequest::Ewm {
-                alpha: self.alpha,
-                adjust: self.adjust,
-                clock: self.clock,
-                nan_policy: self.nan_policy,
-                min_periods: self.min_periods,
-                metric,
-            },
-        )
+        frame_window(py, &self.frame, self.spec.request(metric))
     }
 }
 

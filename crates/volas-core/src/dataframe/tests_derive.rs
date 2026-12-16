@@ -1,5 +1,6 @@
 //! Pure-table derivation tests: row slices, projections, schema changes, and label admission.
 
+use std::sync::Arc;
 use super::*;
 
 mod schema;
@@ -24,7 +25,7 @@ fn interior_float_copies_keep_column_nan_facts_and_independent_writes() {
     .unwrap();
     assert!(!df.column("clean").unwrap().has_nan());
     assert!(df.column("mixed").unwrap().has_nan());
-    let mut copy = df.slice_rows(1, 3, SliceMode::ReadOnly).unwrap();
+    let mut copy = df.slice_rows_in_budget(1, 3, SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap();
     assert_eq!(copy.column("clean").unwrap().known_has_nan(), Some(false));
     assert_eq!(copy.column("mixed").unwrap().known_has_nan(), None);
     assert!(!copy.column("mixed").unwrap().has_nan());
@@ -50,7 +51,7 @@ fn an_interior_float_copy_releases_its_source_and_memoizes_only_its_own_bytes() 
     )
     .unwrap();
     drop(owner);
-    let copy = df.slice_rows(1, 3, SliceMode::ReadOnly).unwrap();
+    let copy = df.slice_rows_in_budget(1, 3, SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap();
     assert_eq!(copy.column("a").unwrap().known_has_nan(), None);
     assert!(!copy.column("a").unwrap().has_nan());
     df.check_writes(vec![CellWrite { col: 0, rows: vec![1], values: Column::f64(vec![f64::NAN]) }], &mut crate::MemoryBudget::host_default())

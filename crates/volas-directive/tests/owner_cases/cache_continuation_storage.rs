@@ -84,13 +84,13 @@ fn cached(frame: DataFrame, node: &Ast, name: &str) -> LiveFrame {
 
 fn advance(frame: &mut LiveFrame, name: &str, node: &Ast) -> Option<f64> {
     let at = frame.height() - 1;
-    session::advance_cached_session(frame, None, name, node, (at, 0)).unwrap()
+    crate::owner_cases::advance_cached_session(frame, None, name, node, (at, 0)).unwrap()
 }
 
 fn advance_words(frame: &mut LiveFrame, name: &str, node: &Ast) -> Option<f64> {
     let row = frame.height() - 1;
     let prior = checkpoint_cached(frame, name, &mut volas_core::MemoryBudget::host_default()).unwrap()?;
-    let data = frame.data_frame().unwrap();
+    let data = frame.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let standalone = checkpoints::standalone_state(&data, node, 0, row, prior.state.as_deref().unwrap());
     let (tail, next) = {
         let budget = &mut MemoryBudget::host_default();
@@ -411,12 +411,12 @@ fn transactional_ring_preserves_its_endpoints() {
             fail: bool,
         ) -> Result<Option<volas_core::Scalar>> {
             frame.advance_computed_in("probe", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
-                session.step_ring_words(frame, &[LAYOUT], 2, |words, seeds| {
+                session.step_ring_words_in(frame, &[LAYOUT], 2, |words, seeds| {
                     assert!(allow_decode, "a live source reopens from its logical spans");
                     seeds[0].tails[0] = Some(RingTail::from_snapshot(words, &[3.0]).unwrap());
                     seeds[0].positions = &[0.0, 1.0];
                     Some(())
-                }, encode, |df, ring| step(ring, df.origin() + df.height() - 1).map(|value| value.map(volas_core::Scalar::F64)))?;
+                }, encode, |df, ring, _, _| step(ring, df.origin() + df.height() - 1).map(|value| value.map(volas_core::Scalar::F64)))?;
                 if fail {
                     return Err(VolasError::Value("discard staged row".into()));
                 }
@@ -446,12 +446,12 @@ fn transactional_ring_preserves_its_endpoints() {
         frame.append_rows(&input(vec![5.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
         let frozen = endpoints(&frame);
         let malformed = frame.advance_computed_in("probe", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
-            session.step_ring_words(frame, &[LAYOUT], 2, |words, seeds| {
+            session.step_ring_words_in(frame, &[LAYOUT], 2, |words, seeds| {
                 seeds[0].tails[0] = Some(RingTail::from_snapshot(words, &[3.0]).unwrap());
                     seeds[0].positions = &[0.0, 1.0];
                 seeds[0].tails[1] = Some(RingTail::from_snapshot(words, &[3.0]).unwrap());
                 Some(())
-            }, encode, |_, _| panic!("a malformed seed cannot reach the step")).map(drop)
+            }, encode, |_, _, _, _| panic!("a malformed seed cannot reach the step")).map(drop)
         });
         assert_eq!(malformed.unwrap(), None);
         assert_eq!(endpoints(&frame), frozen);
@@ -489,4 +489,51 @@ fn transactional_ring_preserves_its_endpoints() {
         assert!(matches!(state.snapshot(0, &mut MemoryBudget::with_cap(Some(exact - 1))), Err(VolasError::Memory(_))));
         assert_eq!(state.snapshot(0, &mut MemoryBudget::with_cap(Some(exact))).unwrap().as_ref(), &[5.0, 11.0]);
     });
+}
+
+#[test]
+fn a_frozen_endpoint_snapshot_admits_the_measured_shared_pair_and_copy() {
+    use volas_core::MemoryReservation;
+    use volas_directive::live::StateBuffer;
+
+    let name = "ema:3";
+    let node = parse(name).unwrap();
+    let data = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0])], None).unwrap();
+    let mut live = LiveFrame::new(data).unwrap();
+    let mut owner = MemoryBudget::host_default();
+    drop(MemoryReservation::try_reserve(&mut owner, 1, 0, "endpoint allocation ledger").unwrap());
+    let last = vec![6.0];
+    let before = vec![4.0];
+    let payload = (last.capacity() + before.capacity()) * size_of::<f64>();
+    let (pair, holder) = crate::test_allocation::measure_retained(|| {
+        StateBuffer::word_pair_in_budget([Some(last), Some(before)], 0, &mut owner).unwrap()
+    });
+    assert!(holder > 0);
+    let (shared, header) = crate::test_allocation::measure_retained(|| {
+        owner.adopt_state("word copy allocation", 0, 0, Vec::<f64>::new()).unwrap()
+    });
+    assert!(header > 0);
+    drop(shared);
+    let proof = checkpoints::binding(&live, &node, 0, 4);
+    live.publish_computed_in(name, CachePublication::Install {
+        values: Column::f64(vec![f64::NAN, f64::NAN, 4.0, 6.0]),
+        directive: node.as_ref().clone(),
+        reach: volas_directive::lookback::reach(&node),
+        states: pair,
+        anchors: Vec::new(),
+        options: Default::default(),
+        binding_key: proof.key.clone(),
+        source_binding: Some(proof),
+    }, &mut owner).unwrap();
+
+    let cap = (payload + holder as usize + header as usize + size_of::<f64>()) as u64;
+    let mut short = MemoryBudget::with_cap(Some(cap - 1));
+    assert!(matches!(live.copy_computed_checkpoint_words_in(name, &mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+
+    let mut exact = MemoryBudget::with_cap(Some(cap));
+    let snapshot = live.copy_computed_checkpoint_words_in(name, &mut exact).unwrap().unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].to_bits(), 6.0_f64.to_bits());
+    assert_eq!(exact.committed(), 0);
 }

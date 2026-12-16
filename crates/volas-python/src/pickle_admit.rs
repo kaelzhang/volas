@@ -5,7 +5,7 @@
 //! copied or allocated, preventing memo-sharing amplification.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::prelude::*;
@@ -107,6 +107,28 @@ impl PickleBudget<'_> {
                 credit.try_resize(budget, count, total, storage).map_err(pyerr)
             }
         }
+    }
+
+    /// Charge schema preparation to the restore scope, outside persistent replay credit.
+    pub(crate) fn schema(&mut self, count: usize, bytes: u128, role: &'static str) -> PyResult<()> {
+        self.check_additional(count, bytes + self.workspace, role)?;
+        let mut scope = self.ledger.get_mut().scope();
+        scope.charge_persistent(count, bytes, role).map_err(pyerr)?;
+        scope.commit();
+        Ok(())
+    }
+
+    pub(crate) fn schema_vec<T>(&mut self, count: usize, role: &'static str) -> PyResult<Vec<T>> {
+        self.schema(count, count as u128 * size_of::<T>() as u128, role)?;
+        volas_core::reserve_rows(count, role).map_err(pyerr)
+    }
+
+    pub(crate) fn schema_text(&mut self, name: &str, role: &'static str) -> PyResult<String> {
+        self.schema(1, name.len() as u128, role)?;
+        let mut text = String::new();
+        volas_core::reserve_row_storage(name.len(), role, |n| text.try_reserve_exact(n)).map_err(pyerr)?;
+        text.push_str(name);
+        Ok(text)
     }
 
     pub(crate) fn admit_transfer<T>(
@@ -250,15 +272,20 @@ fn budgeted_borrowed_items<'py, T>(
             .saturating_add(first_bytes as u128);
         budget.check_additional(declared, bytes, storage)?;
     }
-    budget.charge(1, slot.saturating_add(first_bytes as u128), storage)?;
-    let mut out = Vec::new();
-    let initial = declared.clamp(1, 4096);
-    volas_core::reserve_row_storage(initial, storage, |n| out.try_reserve(n)).map_err(pyerr)?;
+    budget.schema(1, first_bytes as u128, storage)?;
+    let mut out = budget.schema_vec(declared.clamp(1, 4096), storage)?;
     out.push(first_val);
     for item in iter {
         let (val, item_bytes) = extract(item?)?;
-        budget.charge(1, slot.saturating_add(item_bytes as u128), storage)?;
-        volas_core::reserve_row_storage(1, storage, |n| out.try_reserve(n)).map_err(pyerr)?;
+        budget.schema(1, item_bytes as u128, storage)?;
+        if out.len() == out.capacity() {
+            let old = out.capacity();
+            let new = volas_core::materialization::growth_capacity(old, old + 1);
+            let step = size_of::<T>() as u128;
+            budget.check_additional(new, new as u128 * step, storage)?;
+            budget.schema(new, (new - old) as u128 * step, storage)?;
+            volas_core::reserve_row_storage(new, storage, |_| out.try_reserve_exact(new - old)).map_err(pyerr)?;
+        }
         out.push(val);
     }
     Ok(out)
@@ -333,27 +360,22 @@ impl RawSchemaPlan {
         let count = pairs.len();
         let slot = std::mem::size_of::<DType>() + std::mem::size_of::<Column>();
         budget.charge(count, count as u128 * slot as u128, "raw_schema")?;
-        let dtypes = pairs
-            .iter()
-            .zip(data_names)
-            .map(|((name, dtype), expected)| {
-                if name.to_str()? != expected.as_str() {
-                    return Err(wrong_columns());
-                }
-                dtype_from_name(dtype.to_str()?)
-                    .ok_or_else(|| malformed("unknown raw_schema dtype"))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let mut dtypes = volas_core::reserve_rows(count, "raw_schema").map_err(pyerr)?;
+        for ((name, dtype), expected) in pairs.iter().zip(data_names) {
+            if name.to_str()? != expected.as_str() {
+                return Err(wrong_columns());
+            }
+            dtypes.push(dtype_from_name(dtype.to_str()?).ok_or_else(|| malformed("unknown raw_schema dtype"))?);
+        }
+        budget.schema(count, DataFrame::quote_schema_storage(data_names).map_err(pyerr)?, "pickle raw frame schema")?;
         Ok(Self(dtypes))
     }
 
     pub(crate) fn materialize(self, data_names: Vec<String>, index: &Index) -> PyResult<DataFrame> {
-        let columns = self
-            .0
-            .into_iter()
-            .map(|dtype| Column::na_of(dtype, 0))
-            .collect::<volas_core::Result<Vec<_>>>()
-            .map_err(pyerr)?;
+        let mut columns = volas_core::reserve_rows(self.0.len(), "raw_schema").map_err(pyerr)?;
+        for dtype in self.0 {
+            columns.push(Column::na_of(dtype, 0).map_err(pyerr)?);
+        }
         DataFrame::new(data_names, columns, Some(index.clone())).map_err(pyerr)
     }
 }
@@ -806,7 +828,7 @@ fn admit_frame_columns<'py>(
     expected_cols: usize,
     budget: &mut PickleBudget,
 ) -> PyResult<Vec<ColumnPlan<'py>>> {
-    let mut columns = Vec::with_capacity(expected_cols);
+    let mut columns = budget.schema_vec(expected_cols, "pickle column plans")?;
     for column in sequence_iter(&entry(state, "columns")?)? {
         if columns.len() == expected_cols {
             return Err(pyerr(VolasError::Shape(format!(
@@ -833,22 +855,24 @@ impl<'py> FramePlan<'py> {
         let names_py = budgeted_str_items(&entry(state, "names")?, "column labels", budget)?;
         let index = IndexPlan::admit(&entry(state, "index")?, budget)?;
         let columns = admit_frame_columns(state, names_py.len(), budget)?;
-        let mut seen = HashSet::with_capacity(names_py.len());
+        let count = names_py.len();
+        let mut names = budget.schema_vec(count, "pickle frame names")?;
+        let mut name_to_pos = HashMap::<String, usize>::new();
+        budget.schema(count, volas_core::materialization::hashmap_table_bytes::<String, usize>(count),
+            "pickle frame name positions")?;
+        volas_core::reserve_row_storage(count, "pickle frame name positions", |n| name_to_pos.try_reserve(n))
+            .map_err(pyerr)?;
         for name_py in &names_py {
-            let s = name_py.to_str()?;
-            if !seen.insert(s) {
-                return Err(pyerr(VolasError::Value(format!(
-                    "duplicate column name \"{s}\""
-                ))));
+            let name = name_py.to_str()?;
+            if name_to_pos.contains_key(name) {
+                return Err(pyerr(VolasError::Value(format!("duplicate column name \"{name}\""))));
             }
+            let key = budget.schema_text(name, "pickle frame name keys")?;
+            name_to_pos.insert(key, names.len());
+            names.push(budget.schema_text(name, "pickle frame name bytes")?);
         }
-        let mut names = Vec::with_capacity(names_py.len());
-        let mut name_to_pos = HashMap::with_capacity(names_py.len());
-        for (pos, name_py) in names_py.iter().enumerate() {
-            let owned = name_py.to_str()?.to_owned();
-            name_to_pos.insert(owned.clone(), pos);
-            names.push(owned);
-        }
+        budget.schema(count, count as u128 * size_of::<Column>() as u128
+            + DataFrame::quote_schema_storage(&names).map_err(pyerr)?, "pickle materialized frame schema")?;
         let height = index.len();
         for (name, col) in names.iter().zip(&columns) {
             col.check_height(Some(name), height)?;
@@ -884,7 +908,7 @@ impl<'py> FramePlan<'py> {
             return Err(malformed("invalid open time frame record fields"));
         }
         let plan = FramePlan::admit(state, None, budget)?;
-        plan.validate_open(spec, data_names, data_dtypes, main_tz, time_frame, forming)?;
+        plan.validate_open(spec, data_names, data_dtypes, main_tz, time_frame, forming, budget)?;
         Ok(plan)
     }
 
@@ -897,8 +921,12 @@ impl<'py> FramePlan<'py> {
         main_tz: &Tz,
         time_frame: volas_time::TimeFrame,
         forming: Option<i64>,
+        budget: &PickleBudget<'_>,
     ) -> PyResult<()> {
-        let open_dtypes: Vec<DType> = self.columns.iter().map(ColumnPlan::dtype).collect();
+        let count = self.columns.len();
+        budget.check_additional(count, count as u128 * size_of::<DType>() as u128, "pickle open dtypes")?;
+        let mut open_dtypes = volas_core::reserve_rows(count, "pickle open dtypes").map_err(pyerr)?;
+        open_dtypes.extend(self.columns.iter().map(ColumnPlan::dtype));
         self.index.admit_open_timestamps(
             spec,
             data_names,
@@ -919,8 +947,8 @@ impl<'py> FramePlan<'py> {
         self.index.len()
     }
 
-    pub(crate) fn has_column(&self, name: &str) -> bool {
-        self.name_to_pos.contains_key(name)
+    pub(crate) fn position(&self, name: &str) -> Option<usize> {
+        self.name_to_pos.get(name).copied()
     }
 
     pub(crate) fn dtype_of(&self, name: &str) -> Option<DType> {
@@ -935,18 +963,21 @@ impl<'py> FramePlan<'py> {
 
     /// A zero-row frame carrying only `data_names` and their dtypes: lets directive
     /// rebinding and aggregator checks run before any column buffer is materialized.
-    pub(crate) fn empty_data_frame(&self, data_names: &[String]) -> PyResult<DataFrame> {
-        let cols: Vec<Column> = data_names
-            .iter()
-            .map(|n| Column::na_of(self.dtype_of(n).expect("data column exists"), 0).map_err(pyerr))
-            .collect::<PyResult<_>>()?;
-        DataFrame::new(data_names.to_vec(), cols, None).map_err(pyerr)
+    pub(crate) fn empty_data_frame(&self, data_names: &[String], budget: &mut PickleBudget) -> PyResult<DataFrame> {
+        let mut cols = budget.schema_vec(data_names.len(), "pickle binding columns")?;
+        let mut names = budget.schema_vec(data_names.len(), "pickle binding names")?;
+        for name in data_names {
+            names.push(budget.schema_text(name, "pickle binding name bytes")?);
+            cols.push(Column::na_of(self.dtype_of(name).expect("data column exists"), 0).map_err(pyerr)?);
+        }
+        budget.schema(names.len(), DataFrame::quote_schema_storage(&names).map_err(pyerr)?, "pickle binding schema")?;
+        DataFrame::from_columns(names, cols, 0).map_err(pyerr)
     }
 
     pub(crate) fn materialize(self) -> PyResult<DataFrame> {
         // Materialize and validate the index before copying column payloads.
         let index = self.index.materialize()?;
-        let mut columns = Vec::with_capacity(self.columns.len());
+        let mut columns = volas_core::reserve_rows(self.columns.len(), "pickle materialized columns").map_err(pyerr)?;
         for col in self.columns {
             columns.push(col.materialize()?);
         }

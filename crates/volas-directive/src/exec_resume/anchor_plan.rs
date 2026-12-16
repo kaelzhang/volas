@@ -53,15 +53,23 @@ pub(super) fn terminal_bytes(
     rows: usize,
     options: volas_compute::IndicatorOptions,
 ) -> u128 {
+    terminal_words(node, rows, options).saturating_mul(24)
+}
+
+pub(super) fn terminal_words(
+    node: &Ast,
+    rows: usize,
+    options: volas_compute::IndicatorOptions,
+) -> u128 {
     match node.continuation() {
         Continuation::None => 0,
         Continuation::Own(_) => codec(node, options)
             .filter(|codec| codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed)
-            .map_or(0, |codec| width(&codec, rows).saturating_mul(24)),
-        Continuation::Chain(chain) => chain.nodes.iter().fold(24u128, |bytes, child| {
-            bytes
-                .saturating_add(terminal_bytes(child, rows, options))
-                .saturating_add(chain_words(rows.min(chain.span)).saturating_mul(24))
+            .map_or(0, |codec| width(&codec, rows)),
+        Continuation::Chain(chain) => chain.nodes.iter().fold(1u128, |words, child| {
+            words
+                .saturating_add(terminal_words(child, rows, options))
+                .saturating_add(chain_words(rows.min(chain.span)))
         }),
     }
 }

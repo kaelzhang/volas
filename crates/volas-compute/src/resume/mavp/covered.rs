@@ -19,27 +19,42 @@ const OBSERVATION_WORDS: usize = 3;
 /// Raw MAVP operands in a common absolute coordinate space. Rows before
 /// `keep_from` may be discarded by the caller after the resulting state is
 /// published. Compute retains their jointly participating prices once.
-pub struct MavpSource<'a> {
-    pub prices: &'a Column,
-    pub selectors: &'a Column,
-    pub coverage: Range<usize>,
-    pub keep_from: usize,
+#[derive(Clone)]
+pub struct MavpSource {
+    prices: Column,
+    selectors: Column,
+    coverage: Range<usize>,
+    keep_from: usize,
 }
 
-impl MavpSource<'_> {
-    fn validate(&self) -> Result<()> {
-        if self.coverage.start > self.coverage.end
-            || self.keep_from < self.coverage.start
-            || self.keep_from > self.coverage.end
-            || self.coverage.len() != self.prices.len()
-            || self.prices.len() != self.selectors.len()
+impl MavpSource {
+    /// Bind the immutable covered operands and admit their precision once.
+    pub fn new(prices: &Column, selectors: &Column, coverage: Range<usize>, keep_from: usize) -> Result<Self> {
+        if coverage.start > coverage.end
+            || !(coverage.start..=coverage.end).contains(&keep_from)
+            || coverage.len() != prices.len()
+            || prices.len() != selectors.len()
         {
             return Err(invalid_state());
         }
         crate::missing::validate_inputs_at(
-            &[self.prices, self.selectors], &(0..self.prices.len()), self.coverage.start,
+            &[prices, selectors], &(0..prices.len()), coverage.start,
             crate::missing::KernelClock::Pointwise, NanPolicy::Propagate,
-        )
+        )?;
+        Ok(Self { prices: prices.clone(), selectors: selectors.clone(), coverage, keep_from })
+    }
+
+    /// The absolute rows of the admitted operands.
+    pub fn coverage(&self) -> Range<usize> {
+        self.coverage.clone()
+    }
+
+    /// Change the requested eviction boundary within the admitted coverage.
+    pub fn with_keep_from(&self, keep_from: usize) -> Result<Self> {
+        if !(self.coverage.start..=self.coverage.end).contains(&keep_from) {
+            return Err(invalid_state());
+        }
+        Ok(Self { keep_from, ..self.clone() })
     }
 
     fn observation(&self, row: usize, policy: NanPolicy) -> Result<Option<[f64; 2]>> {
@@ -49,7 +64,7 @@ impl MavpSource<'_> {
             return Err(invalid_state());
         }
         RowInput::Columns {
-            inputs: &[self.prices, self.selectors],
+            inputs: &[&self.prices, &self.selectors],
             row: row - self.coverage.start,
         }
         .read([0, 1], policy)
@@ -208,7 +223,7 @@ impl Covered {
 
     fn retention(
         &self,
-        source: &MavpSource<'_>,
+        source: &MavpSource,
         cursor: IndicatorCursor,
         policy: NanPolicy,
         history: History,
@@ -265,7 +280,7 @@ impl Covered {
     }
 
     fn install_retention(
-        &mut self, source: &MavpSource<'_>, plan: Retention, policy: NanPolicy,
+        &mut self, source: &MavpSource, plan: Retention, policy: NanPolicy,
         replacement: Option<Vec<Observation>>,
     ) {
         if plan.release {
@@ -289,7 +304,7 @@ impl Covered {
     }
 
     fn successor(
-        &self, specs: StageSpecs, cursor: IndicatorCursor, source: &MavpSource<'_>,
+        &self, specs: StageSpecs, cursor: IndicatorCursor, source: &MavpSource,
         options: IndicatorOptions,
     ) -> Result<Successor> {
         if source.coverage.start > self.retained_to {
@@ -313,7 +328,7 @@ impl Covered {
         &mut self,
         specs: StageSpecs,
         cursor: IndicatorCursor,
-        source: &MavpSource<'_>,
+        source: &MavpSource,
         options: IndicatorOptions,
         workspace: &AdmittedWorkspace,
     ) -> Result<(IndicatorCursor, Option<f64>)> {
@@ -415,7 +430,7 @@ impl Covered {
         specs: StageSpecs,
         index: usize,
         cursor: IndicatorCursor,
-        source: &MavpSource<'_>,
+        source: &MavpSource,
         options: IndicatorOptions,
         workspace: &AdmittedWorkspace,
         rows: usize,
@@ -610,14 +625,41 @@ impl Covered {
         Ok((cursor, retained_to))
     }
 
+    fn validate_visible(
+        source: Option<&MavpSource>, cursor: IndicatorCursor, retained_to: usize,
+        visible: usize, policy: NanPolicy,
+    ) -> Result<()> {
+        if retained_to == cursor.next_row {
+            return Ok(());
+        }
+        let source = source.ok_or_else(invalid_state)?;
+        if source.coverage.start > retained_to || source.coverage.end < cursor.next_row {
+            return Err(invalid_state());
+        }
+        let mut count = 0;
+        let mut last = None;
+        for row in retained_to..cursor.next_row {
+            if source.observation(row, policy)?.is_some() {
+                count += 1;
+                last = Some(row);
+            }
+        }
+        if count != visible || last != cursor.last_observation.filter(|&row| row >= retained_to) {
+            return Err(invalid_state());
+        }
+        Ok(())
+    }
+
     pub(in crate::resume) fn decode(
         codec: &IndicatorCodec,
         specs: StageSpecs,
         words: Words<'_>,
+        source: Option<&MavpSource>,
         workspace: &AdmittedWorkspace,
     ) -> Result<(IndicatorCursor, Self)> {
         Self::inspect(codec, specs, words)?;
         let (cursor, count, run, retained_to, kept, visible) = read_header(codec, words)?;
+        Self::validate_visible(source, cursor, retained_to, visible, codec.options.nan_policy)?;
         let mut state = Self::new(cursor.history_start);
         state.count = count;
         state.run = run;
@@ -823,12 +865,12 @@ mod tests {
     fn first_selected_period_rolls_back_when_the_directory_allocation_is_refused() {
         let prices = Column::f64(vec![10.0, 20.0, 30.0, 40.0]);
         let selectors = Column::f64(vec![2.0, 2.0, f64::NAN, 2.0]);
-        let source = MavpSource { prices: &prices, selectors: &selectors, coverage: 0..4, keep_from: 3 };
+        let source = MavpSource::new(&prices, &selectors, 0..4, 3 ).unwrap();
         let codec = codec(3, 0, IndicatorOptions { nan_policy: NanPolicy::Omit, ..Default::default() });
         let budget = MemoryBudget::with_cap(Some(1 << 20));
         let workspace = budget.workspace("MAVP first selection");
         let prefix = codec.capture_mavp_pass(&source, 0..3, &[], &workspace).unwrap();
-        let mut state = codec.restore(&prefix.after, &workspace).unwrap();
+        let mut state = codec.restore_mavp(&prefix.after, &source, &workspace).unwrap();
         let cursor = state.cursor();
         let credit = budget.committed();
         let mut output = Vec::with_capacity(2);
@@ -867,12 +909,7 @@ mod tests {
                 .map(|row| if row % 2 == 0 { 3.0 } else { 7.0 })
                 .collect(),
         );
-        let source = MavpSource {
-            prices: &prices,
-            selectors: &selectors,
-            coverage: 100..3_300,
-            keep_from: 100,
-        };
+        let source = MavpSource::new(&prices, &selectors, 100..3_300, 100).unwrap();
         let widths = [10, 3_000].map(|max| {
             let codec = codec(max, 1, IndicatorOptions::default());
             let marks = [102, 3_099, 3_101, 3_300];
@@ -892,7 +929,7 @@ mod tests {
                 quote.point_words
             );
             for (_, words) in pass.points.iter() {
-                codec.restore(words, &workspace).unwrap();
+                codec.restore_mavp(words, &source, &workspace).unwrap();
             }
             (quote.after_words, quote.before_words)
         });
@@ -927,11 +964,11 @@ mod tests {
                 }
                 let codec = codec(8, matype, options);
                 let (full_price, full_selector) = (Column::f64(prices.clone()), Column::f64(selectors.clone()));
-                let source = MavpSource { prices: &full_price, selectors: &full_selector, coverage: origin..end, keep_from: origin };
+                let source = MavpSource::new(&full_price, &full_selector, origin..end, origin ).unwrap();
                 let full = codec.capture_mavp_pass(&source, origin..end, &[], &workspace).unwrap();
                 let prefix = codec.capture_mavp_pass(&source, origin..end - 1, &[], &workspace).unwrap();
-                let mut state = codec.restore(&prefix.after, &workspace).unwrap();
-                let dropping = MavpSource { keep_from: origin + 55, ..source };
+                let mut state = codec.restore_mavp(&prefix.after, &source, &workspace).unwrap();
+                let dropping = source.with_keep_from(origin + 55).unwrap();
                 codec.retain_mavp_prefix(&mut state, &dropping, &workspace).unwrap();
                 let mut record = vec![0.0; state.word_len()];
                 codec.write_words(&state, &mut record).unwrap();
@@ -940,9 +977,9 @@ mod tests {
                 // finite period's seven preceding observations under either clock.
                 let expected = if kind.is_finite() { 0 } else { 55 };
                 assert_eq!(record.len() - prefix.after.len(), expected * OBSERVATION_WORDS);
-                let mut state = codec.restore(&record, &workspace).unwrap();
                 let (tail_price, tail_selector) = (Column::f64(prices[55..].to_vec()), Column::f64(selectors[55..].to_vec()));
-                let tail = MavpSource { prices: &tail_price, selectors: &tail_selector, coverage: origin + 55..end, keep_from: origin + 55 };
+                let tail = MavpSource::new(&tail_price, &tail_selector, origin + 55..end, origin + 55 ).unwrap();
+                let mut state = codec.restore_mavp(&record, &tail, &workspace).unwrap();
                 let quote = codec.quote_mavp_step(&state, &tail).unwrap();
                 let stepped = codec.advance_mavp(&mut state, &tail, &workspace).unwrap();
                 assert_eq!(stepped.map(f64::to_bits), Some(full.values.get_f64(prices.len() - 1).to_bits()), "type {matype}");

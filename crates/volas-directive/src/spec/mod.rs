@@ -381,6 +381,8 @@ pub struct CommandSpec {
     packed_window: bool,
     packed_ma: bool,
     bounded_batch: bool,
+    output_dtype: volas_core::DType,
+    native_operands: bool,
     /// Subset of `series` slots actually read by this sub-command (`None` = all slots).
     read_slots: Option<(u8, std::num::NonZeroU8)>,
     /// The recursive command a line runs as under the given arguments, with its
@@ -411,6 +413,8 @@ impl CommandSpec {
             packed_window: false,
             packed_ma: false,
             bounded_batch: false,
+            output_dtype: volas_core::DType::F64,
+            native_operands: false,
             read_slots: None,
             runs_as: None,
         }
@@ -508,6 +512,23 @@ impl CommandSpec {
         self
     }
 
+    /// An exact comparison or truth operation over native inputs.
+    pub(crate) fn native_boolean(mut self) -> Self {
+        self.native_operands = true;
+        self.output_dtype = volas_core::DType::Bool;
+        self
+    }
+
+    pub(crate) fn output_dtype(&self) -> volas_core::DType {
+        self.output_dtype
+    }
+
+    /// Precision admission covers every declared Float64 input, including slots
+    /// whose values do not participate in this output's window.
+    pub(crate) fn precision_slots(&self) -> std::ops::Range<usize> {
+        0..if self.native_operands { 0 } else { self.series.len() }
+    }
+
     /// Declare the subset of `series` slots read by this sub-command.
     pub(crate) fn read_slots(mut self, slots: std::ops::Range<usize>) -> Self {
         let start = u8::try_from(slots.start).expect("slot index fits u8");
@@ -540,14 +561,15 @@ impl CommandSpec {
     pub(crate) fn bounded_window(&self, args: &[ArgValue]) -> bool {
         use volas_compute::resume::MaKind;
 
-        self.has_bounded_batch()
+        let history = self.history(args);
+        history != History::Recursive && (self.has_bounded_batch()
             || self.packed_window
             || self.packed_ma && matches!(
                 MaKind::from_matype(volas_compute::generic_ma_type(args[0].as_usize(), args[1].as_usize())),
                 Some(MaKind::Finite(_)),
             )
-            || self.history(args) == History::Window
-                && (self.emits_position() || self.uses_position_clock() || self.lookback_of(args) == 0)
+            || history == History::Window
+                && (self.emits_position() || self.uses_position_clock() || self.lookback_of(args) == 0))
     }
 
     pub(crate) fn uses_position_clock(&self) -> bool {

@@ -44,9 +44,19 @@ impl<'a> SlidingWmaState<'a> {
     /// sparse triggers remain amortized O(n).
     pub fn try_advance(&mut self, i: usize, period: usize, data: &[f64]) -> Result<(), SpillExhausted> {
         if self.next_row < i && i - self.next_row < period {
-            for k in self.next_row..i {
-                self.try_step(k, period, data)?;
+            let mode = match &self.mode {
+                WmaMode::Scaled { exp, sum, wsum } => WmaMode::Scaled { exp: *exp, sum: *sum, wsum: *wsum },
+                WmaMode::Wide { sum, wsum } => WmaMode::Wide {
+                    sum: RecoveryBox::try_new(sum.try_clone()?, self.budget)?,
+                    wsum: RecoveryBox::try_new(wsum.try_clone()?, self.budget)?,
+                },
+            };
+            let mut staged = Self { mode, ..*self };
+            for row in self.next_row..=i {
+                staged.try_step(row, period, data)?;
             }
+            *self = staged;
+            return Ok(());
         }
         self.try_step(i, period, data)
     }
@@ -59,68 +69,80 @@ impl<'a> SlidingWmaState<'a> {
             WmaMode::Scaled { exp, .. } => exp,
             WmaMode::Wide { .. } => 0,
         };
-        match decide_segment(self.next_row, &mut self.seg_end, i, period, data.len(), is_wide, |range| {
+        let mut seg_end = self.seg_end;
+        match decide_segment(self.next_row, &mut seg_end, i, period, data.len(), is_wide, |range| {
             fits_scale(exp, LINEAR_SPAN, range, &row)
         }) {
-            SegmentAction::Slide => self.slide_one(i, period, data),
+            SegmentAction::Slide => self.slide_one(i, period, seg_end, data),
             SegmentAction::Rebuild => self.rebuild(i, period, data),
         }
     }
 
-    fn slide_one(&mut self, i: usize, period: usize, data: &[f64]) -> Result<(), SpillExhausted> {
+    fn slide_one(&mut self, i: usize, period: usize, seg_end: usize, data: &[f64]) -> Result<(), SpillExhausted> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
         fn slide_weighted['a](
-            this: &mut SlidingWmaState<'a>, i: usize, period: usize, data: &[f64],
+            this: &mut SlidingWmaState<'a>, i: usize, period: usize, seg_end: usize, data: &[f64],
         ) -> Result<(), SpillExhausted> {
             let pf = period as f64;
             let entering = data[i];
             let leaving = data[i - period];
             let has_in = entering.is_finite();
             let has_out = leaving.is_finite();
+            let mut nonfinite = this.nonfinite;
             if !has_out {
-                this.nonfinite.sub(leaving);
+                nonfinite.sub(leaving);
             }
             if !has_in {
-                this.nonfinite.add(entering);
+                nonfinite.add(entering);
             }
             match &mut this.mode {
                 WmaMode::Scaled { exp, sum, wsum } => {
                     charge(1);
                     let e = *exp;
+                    let mut staged_sum = *sum;
+                    let mut staged_weighted = *wsum;
                     if has_in {
-                        wsum.add_prod(pf, shift(entering, -e));
+                        staged_weighted.add_prod(pf, shift(entering, -e));
                     }
-                    wsum.sub_sum(sum);
+                    staged_weighted.sub_sum(&staged_sum);
                     if has_in {
-                        sum.add(shift(entering, -e));
+                        staged_sum.add(shift(entering, -e));
                     }
                     if has_out {
-                        sum.sub(shift(leaving, -e));
+                        staged_sum.sub(shift(leaving, -e));
                     }
-                    if !(sum.is_exact() && wsum.is_exact()) {
+                    if !(staged_sum.is_exact() && staged_weighted.is_exact()) {
                         return this.promote_wide(i, period, data);
                     }
+                    *sum = staged_sum;
+                    *wsum = staged_weighted;
                 }
                 WmaMode::Wide { sum, wsum } => {
                     charge(1);
+                    let mut staged_sum = sum.try_clone()?;
+                    let mut staged_weighted = wsum.try_clone()?;
                     if has_in {
-                        wsum.try_add_float_product_bounded(Wide::of(pf), Wide::of(entering))?;
+                        staged_weighted.try_add_float_product_bounded(Wide::of(pf), Wide::of(entering))?;
                     }
-                    wsum.try_add_signed_sum(sum, -1.0)?;
+                    staged_weighted.try_add_signed_sum(sum, -1.0)?;
                     if has_in {
-                        sum.try_add_bounded(Wide::of(entering))?;
+                        staged_sum.try_add_bounded(Wide::of(entering))?;
                     }
                     if has_out {
-                        sum.try_add_bounded(Wide::of(-leaving))?;
+                        staged_sum.try_add_bounded(Wide::of(-leaving))?;
                     }
+                    **sum = staged_sum;
+                    **wsum = staged_weighted;
                 }
             }
+            this.seg_end = seg_end;
+            this.nonfinite = nonfinite;
             this.next_row = i + 1;
             Ok(())
         }
         }
-        slide_weighted(self, i, period, data)
+        slide_weighted(self, i, period, seg_end, data)
     }
 
     #[cold]
@@ -242,11 +264,12 @@ impl<'a> SlidingLinearState<'a> {
             LinregMode::Wide { .. } => 0,
         };
         let start = i + 1 - period;
-        match decide_segment(self.next_row, &mut self.seg_end, i, period, data.len(), is_wide, |range| {
+        let mut seg_end = self.seg_end;
+        match decide_segment(self.next_row, &mut seg_end, i, period, data.len(), is_wide, |range| {
             fits_scale(exp, LINEAR_SPAN, range, &row)
         }) {
             SegmentAction::Slide => self.slide_one_values(
-                i, period, data[i], data[i - period], segment_end(i, period, data.len()),
+                i, period, data[i], data[i - period], seg_end,
                 &|j| data[start + j],
             ),
             SegmentAction::Rebuild => {
@@ -308,34 +331,43 @@ impl<'a> SlidingLinearState<'a> {
                 LinregMode::Scaled { exp, sum_y, sum_xy } => {
                     charge(1);
                     let e = *exp;
-                    sum_xy.add_sum(sum_y);
+                    let mut staged_sum = *sum_y;
+                    let mut staged_weighted = *sum_xy;
+                    staged_weighted.add_sum(&staged_sum);
                     if has_out {
-                        sum_xy.sub_prod(p, shift(leaving, -e));
+                        staged_weighted.sub_prod(p, shift(leaving, -e));
                     }
                     if has_in {
-                        sum_y.add(shift(entering, -e));
+                        staged_sum.add(shift(entering, -e));
                     }
                     if has_out {
-                        sum_y.sub(shift(leaving, -e));
+                        staged_sum.sub(shift(leaving, -e));
                     }
-                    if !(sum_y.is_exact() && sum_xy.is_exact()) {
+                    if !(staged_sum.is_exact() && staged_weighted.is_exact()) {
                         return this.promote_wide_values(i, period, seg_end, window);
                     }
+                    *sum_y = staged_sum;
+                    *sum_xy = staged_weighted;
                 }
                 LinregMode::Wide { sum_y, sum_xy } => {
                     charge(1);
-                    sum_xy.try_add_signed_sum(sum_y, 1.0)?;
+                    let mut staged_sum = sum_y.try_clone()?;
+                    let mut staged_weighted = sum_xy.try_clone()?;
+                    staged_weighted.try_add_signed_sum(sum_y, 1.0)?;
                     if has_out {
-                        sum_xy.try_add_float_product_bounded(Wide::of(-p), Wide::of(leaving))?;
+                        staged_weighted.try_add_float_product_bounded(Wide::of(-p), Wide::of(leaving))?;
                     }
                     if has_in {
-                        sum_y.try_add_bounded(Wide::of(entering))?;
+                        staged_sum.try_add_bounded(Wide::of(entering))?;
                     }
                     if has_out {
-                        sum_y.try_add_bounded(Wide::of(-leaving))?;
+                        staged_sum.try_add_bounded(Wide::of(-leaving))?;
                     }
+                    **sum_y = staged_sum;
+                    **sum_xy = staged_weighted;
                 }
             }
+            this.seg_end = seg_end;
             this.next_row = i + 1;
             Ok(())
         }
@@ -404,24 +436,16 @@ impl<'a> SlidingLinearState<'a> {
         Ok(())
     }
 
-    /// Read the exact sums in their original units, borrowing existing expansions.
-    pub fn with_sums<T>(&self, read: impl FnOnce(&WideExpansion<'a>, &WideExpansion<'a>) -> T) -> T {
+    #[cfg(test)]
+    pub(super) fn rounded_wide_sums(&self) -> Result<[Wide; 2], SpillExhausted> {
         match &self.mode {
             LinregMode::Scaled { exp, sum_y, sum_xy } => {
-                let to_wide = |sum: Csum| {
-                    let mut out = WideExpansion::with_budget(self.budget);
-                    let (hi, lo) = sum.words();
-                    let _ = out.try_add_bounded(Wide::new(hi, i64::from(*exp)));
-                    if lo != 0.0 {
-                        let _ = out.try_add_bounded(Wide::new(lo, i64::from(*exp)));
-                    }
-                    out
-                };
-                let sy = to_wide(*sum_y);
-                let sxy = to_wide(*sum_xy);
-                read(&sy, &sxy)
+                let round = |sum| super::csum_to_wide(sum, *exp, self.budget).try_rounded_wide();
+                Ok([round(*sum_y)?, round(*sum_xy)?])
             }
-            LinregMode::Wide { sum_y, sum_xy } => read(sum_y, sum_xy),
+            LinregMode::Wide { sum_y, sum_xy } => {
+                Ok([sum_y.try_rounded_wide()?, sum_xy.try_rounded_wide()?])
+            }
         }
     }
 

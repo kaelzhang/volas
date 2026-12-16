@@ -43,6 +43,7 @@ pub(crate) fn publication_endpoints<T>(
     [after, before]
 }
 
+#[cfg(test)]
 pub(super) fn scheduled_plan<'a>(
     df: Frame<'a>,
     node: &'a Ast,
@@ -83,7 +84,7 @@ pub fn execute_with_states(
     let node = crate::bind::bind_for_execution(df, node)?;
     let ws = MemoryBudget::host_default().workspace("directive states");
     let frame = Frame::new(df, &ws).with_options(options);
-    crate::exec::validate_clocks(frame, node.node())?;
+    crate::exec::validate_clocks(frame.data(), frame.options(), node.node())?;
     let (column, state, before, _) = execute_marked(frame, &node, &[])?;
     let frame = frame.with_resident(column.allocated_bytes());
     let (state, before) = super::mavp::seal_endpoints(frame, &node, df.height(), state, before)?;
@@ -107,7 +108,7 @@ pub(crate) fn execute_for_live_cache_in(
         Some(live) => crate::live::bind_for_live(live, node)?,
         None => crate::bind::bind_for_execution(df, node)?,
     };
-    crate::exec::validate_clocks(frame, node.node())?;
+    crate::exec::validate_clocks(frame.data(), frame.options(), node.node())?;
     if !can_carry(&node, options) {
         let values = crate::exec::execute_frame_in(frame, &node, resident, budget)?;
         return Ok((values, None, None, Vec::new()));
@@ -232,7 +233,7 @@ pub(crate) fn cache_pass_in_budget<T>(
     endpoints: impl FnOnce(Frame<'_>, Option<Vec<f64>>, Option<Vec<f64>>) -> Result<[Option<T>; 2]>,
 ) -> Result<WithCheckpoints<T>> {
     frame.check_computed_positions()?;
-    crate::exec::validate_clocks(frame, node.node())?;
+    crate::exec::validate_clocks(frame.data(), frame.options(), node.node())?;
     let (plan, marks) = cache_plan(
         frame,
         node,

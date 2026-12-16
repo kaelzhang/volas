@@ -125,7 +125,7 @@ impl CheckpointFold {
         let expected = &self.layout;
         let incoming = bar.layout;
         if expected.source.identity() != incoming.source.identity() {
-            if expected.raw != incoming.raw {
+            if expected.raw.as_slice() != incoming.raw.as_slice() {
                 return Err(schema_error());
             }
             for ((name, expected), incoming) in expected.raw.iter()
@@ -145,13 +145,19 @@ impl CheckpointFold {
         Ok(())
     }
 
-    fn prepare<'f, 'r>(
+    fn prepare<'f, 'r, O>(
         &'f mut self,
         current: &'f mut DataFrame,
         raw: &'r DataFrame,
-        ops: &'r [(usize, usize, CombineOp)],
+        ops: O,
         replace: bool,
-    ) -> Result<PreparedCheckpoint<'f, 'r>> {
+    ) -> Result<PreparedCheckpoint<'f, 'r>>
+    where
+        O: IntoIterator,
+        O::IntoIter: ExactSizeIterator,
+        O::Item: std::borrow::Borrow<(usize, usize, CombineOp)>,
+    {
+        let ops = ops.into_iter();
         let source = self.layout.source.get();
         let width = source.len();
         if current.height() != 1 || raw.height() != 1 {
@@ -162,7 +168,8 @@ impl CheckpointFold {
         if ops.len() != width || raw.width() != width || current.width() != width {
             return Err(schema_error());
         }
-        for (i, (&(dst, from, op), source)) in ops.iter().zip(source).enumerate() {
+        for (i, (operation, source)) in ops.zip(source).enumerate() {
+            let &(dst, from, op) = std::borrow::Borrow::borrow(&operation);
             let name = &self.layout.raw[i];
             if dst != i
                 || from != i
@@ -185,7 +192,6 @@ impl CheckpointFold {
             checkpoint: self,
             current,
             raw,
-            ops,
             replace,
         })
     }
@@ -198,7 +204,6 @@ impl CheckpointFold {
         raw: &DataFrame,
         raw_row: usize,
         dst_names: &[String],
-        ops: &[(usize, usize, CombineOp)],
         replace: bool,
         budget: &mut MemoryBudget,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
@@ -215,7 +220,7 @@ impl CheckpointFold {
         scope.charge_persistent(width, value_bytes, "fold candidate values")?;
         let mut values = reserve_rows(width, "fold candidate values")?;
         let mut candidate = reserve_branch(width, &mut scope)?;
-        for (i, (source, &(dst, from, _))) in source.iter().zip(ops).enumerate() {
+        for (i, source) in source.iter().enumerate() {
             let (mut state, mut text) = match base {
                 Some(base) => (
                     base[i].state.try_clone_in(&mut scope)?,
@@ -226,7 +231,7 @@ impl CheckpointFold {
                     None,
                 ),
             };
-            let input = raw.columns()[from].fold_value_at(raw_row);
+            let input = raw.columns()[i].fold_value_at(raw_row);
             state.push(input, &mut scope, |s, b| {
                 let retained = retain_text(s, b)?;
                 text = Some(retained.clone());
@@ -236,7 +241,7 @@ impl CheckpointFold {
             if let volas_core::column::fold::FoldValue::Number(volas_core::Scalar::I64(v)) =
                 value.as_fold_value()
             {
-                check_i64(&dst_names[dst], v)?;
+                check_i64(&dst_names[i], v)?;
             }
             values.push(value);
             candidate.push(BranchEntry { state, text });
@@ -254,13 +259,18 @@ impl<'a, 'p> AdmittedBar<'a, 'p> {
     }
 
     /// Bind the input and current visible snapshot to the typed checkpoint.
-    pub(crate) fn prepare_checkpoint<'f, 'r>(
+    pub(crate) fn prepare_checkpoint<'f, 'r, O>(
         &'r self,
         current: &'f mut DataFrame,
-        ops: &'r [(usize, usize, CombineOp)],
+        ops: O,
         checkpoint: &'f mut CheckpointFold,
         replace: bool,
-    ) -> Result<PreparedCheckpoint<'f, 'r>> {
+    ) -> Result<PreparedCheckpoint<'f, 'r>>
+    where
+        O: IntoIterator,
+        O::IntoIter: ExactSizeIterator,
+        O::Item: std::borrow::Borrow<(usize, usize, CombineOp)>,
+    {
         checkpoint.check_bar(self)?;
         checkpoint.prepare(current, &self.rows, ops, replace)
     }
@@ -271,7 +281,6 @@ pub(crate) struct PreparedCheckpoint<'f, 'r> {
     checkpoint: &'f mut CheckpointFold,
     current: &'f mut DataFrame,
     raw: &'r DataFrame,
-    ops: &'r [(usize, usize, CombineOp)],
     replace: bool,
 }
 
@@ -285,21 +294,24 @@ impl PreparedCheckpoint<'_, '_> {
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
     ) -> std::result::Result<T, E> {
         const ROLE: &str = "forming bar";
-        let Self { checkpoint, current, raw, ops, replace } = self;
-        let mut resident = budget.scope();
-        if let CheckpointLanding::Reserved(account, _) = &landing {
-            let covered = account.reservation.covered_bytes(&resident);
-            resident.charge_persistent(
-                account.rows, account.resident.saturating_sub(covered), ROLE,
-            )?;
-        }
-        let mut scope = resident.scope();
+        let Self { checkpoint, current, raw, replace } = self;
+        let layout = checkpoint.layout.clone();
+        let ops = || layout.operations();
+        let mut scope = budget.scope();
+        let imported = if let CheckpointLanding::Reserved(account, _) = &landing {
+            let covered = account.reservation.covered_bytes(&scope);
+            let imported = account.resident.saturating_sub(covered);
+            scope.charge_persistent(account.rows, imported, ROLE)?;
+            imported
+        } else {
+            0
+        };
         let (candidate, values) = checkpoint.candidate(
-            raw, 0, current.names(), ops, replace, &mut scope, check_i64,
+            raw, 0, current.names(), replace, &mut scope, check_i64,
         )?;
         let output = || values.iter().map(FoldCellValue::as_fold_value);
         let mut mat = MaterializationPlan::new("column write bytes", current.height());
-        let mut current_plan = FoldTargetPlan::new(current, ops, output(), &mut mat)?;
+        let mut current_plan = FoldTargetPlan::new(current, ops(), output(), &mut mat)?;
         let mut staged = if landing.publishes() || mat.peak_bytes() > 0 || current.columns().iter().any(Column::has_missing) {
             Some(clone_frame(current, &mut scope, "frame columns")?)
         } else {
@@ -307,7 +319,7 @@ impl PreparedCheckpoint<'_, '_> {
         };
         if let Some(draft) = &staged {
             mat = MaterializationPlan::new("column write bytes", draft.height());
-            current_plan = FoldTargetPlan::new(draft, ops, output(), &mut mat)?;
+            current_plan = FoldTargetPlan::new(draft, ops(), output(), &mut mat)?;
         }
 
         // Admit both sets of storage before preparing either. The current plan
@@ -316,7 +328,7 @@ impl PreparedCheckpoint<'_, '_> {
         scope.check_transient(current.height(), raw_growth, ROLE)?;
         let (raw, raw_bytes) = reserve_raw(&mut scope)?;
         if let Some(draft) = &mut staged {
-            current_plan.reserve(draft, ops, &mut admitted)?.land(output());
+            current_plan.reserve(draft, ops(), &mut admitted)?.land(output());
         }
         let current_bytes = if matches!(landing, CheckpointLanding::Reserved(..)) {
             let candidate = staged.as_ref().unwrap_or(current);
@@ -326,7 +338,7 @@ impl PreparedCheckpoint<'_, '_> {
         };
 
         let mut direct = if staged.is_none() {
-            Some(current_plan.reserve(current, ops, &mut admitted)?)
+            Some(current_plan.reserve(current, ops(), &mut admitted)?)
         } else {
             None
         };
@@ -341,19 +353,16 @@ impl PreparedCheckpoint<'_, '_> {
                 previous.map(|branch| (&checkpoint.layout, branch)),
             ]);
             let after = account.fixed + raw_bytes + current_bytes + branch_after;
-            let growth = scope.added_bytes();
-            let peak = (account.resident + growth).max(after);
-            drop(scope);
-            drop(resident);
-            let stage = account.reservation.stage_growth(budget, account.rows, peak, ROLE)?;
-            let settlement = account.reservation.preflight_stage(stage, after, account.rows, ROLE)?;
-            if let Some(publish) = publish {
-                publish(staged.as_ref().expect("publication has a staged aggregate row"), budget)?;
-            }
-            settlement.publish();
+            let growth = scope.added_bytes().saturating_sub(imported);
+            let peak = account.resident.saturating_add(growth);
+            account.reservation.publish_from_scope(scope, account.rows, peak, after, ROLE, |budget| -> std::result::Result<(), E> {
+                if let Some(publish) = publish {
+                    publish(staged.as_ref().expect("publication has a staged aggregate row"), budget)?;
+                }
+                Ok(())
+            })?;
         } else {
             scope.commit();
-            resident.commit();
         }
         if let Some(direct) = direct.take() {
             direct.land(output());

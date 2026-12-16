@@ -152,3 +152,77 @@ def test_frame_void_without_fill_rejects_void_before_na():
     frame = DataFrame({'x': [True, None]})
     with pytest.raises(errors.UnsupportedDTypeError, match=r'\.to_numpy\(\)\.view\('):
         frame.to_numpy(dtype='V')
+
+
+@pytest.mark.parametrize("entry", ["series", "frame", "row", "exec", "array"])
+def test_dtype_descriptor_rejection_preserves_callback_and_resource_errors(entry, monkeypatch):
+    frame = DataFrame({"x": [1.25]})
+    if entry == "array":
+        run = frame.__array__
+    elif entry == "exec":
+        run = lambda dtype: frame.exec("x", dtype=dtype)
+    else:
+        run = {"series": frame["x"], "frame": frame, "row": frame.iloc[0]}[entry].to_numpy
+    invalid = [("sample", "f4", -1)]
+    with pytest.raises(ValueError):
+        np.dtype(invalid)
+    with pytest.raises(errors.UnsupportedDTypeError):
+        run(invalid)
+
+    error = ValueError("dtype callback stopped")
+
+    class DType:
+        @property
+        def dtype(self):
+            raise error
+
+    with pytest.raises(ValueError) as raised:
+        run(DType())
+    assert raised.value is error
+    exhausted = MemoryError("descriptor allocator refused")
+
+    def refused(*args, **kwargs):
+        raise exhausted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "dtype", refused)
+        with pytest.raises(MemoryError) as raised:
+            run("float64")
+    assert raised.value is exhausted
+
+
+@pytest.mark.parametrize("entry", ["series", "frame", "row", "exec"])
+def test_default_datetime_fill_propagates_callback_identity_and_keeps_native_subclasses(entry):
+    from datetime import datetime, timedelta
+
+    frame = DataFrame({"x": np.array(["NaT"], dtype="datetime64[ns]")})
+
+    def export(fill):
+        if entry == "series":
+            return frame["x"].to_numpy(na_value=fill)
+        if entry == "row":
+            return frame.iloc[0].to_numpy(na_value=fill)
+        if entry == "exec":
+            return frame.exec("x", na_value=fill)
+        return frame.to_numpy(na_value=fill)
+
+    for error in (ValueError("utcoffset callback"), MemoryError("callback capacity"), KeyboardInterrupt()):
+        class Failing(datetime):
+            def utcoffset(self):
+                raise error
+
+        with pytest.raises(type(error)) as raised:
+            export(Failing(1970, 1, 1))
+        assert raised.value is error
+
+    class Convertible(datetime):
+        def utcoffset(self):
+            return timedelta(seconds=1)
+
+    result = export(Convertible(1970, 1, 1, 0, 0, 2))
+    assert result.dtype == np.dtype("datetime64[ns]")
+    assert result.view(np.int64).ravel().tolist() == [1_000_000_000]
+    outside = datetime(2500, 1, 1)
+    result = export(outside)
+    assert result.dtype == np.dtype("object")
+    assert result.ravel()[0] is outside

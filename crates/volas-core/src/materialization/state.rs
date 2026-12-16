@@ -846,6 +846,59 @@ impl<T> StateShare<T> {
     }
 }
 
+impl super::MemoryReservation {
+    /// Return temporary reservation credit to the surrounding operation.
+    #[doc(hidden)]
+    pub fn return_to_plan(self) {
+        self.commit_to_plan();
+    }
+
+    /// Publish a resident allocation while the candidate is still charged to its
+    /// rollback scope. A successful callback transfers plan credit on the same
+    /// ledger and releases any former credit on a different ledger.
+    #[doc(hidden)]
+    pub fn publish_from_scope<E: From<crate::VolasError>>(
+        &mut self,
+        mut scope: super::BudgetScope<'_>,
+        count: usize,
+        peak: u128,
+        retained: u128,
+        role: &'static str,
+        publish: impl FnOnce(&mut super::MemoryBudget) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let covered = self.covered_bytes(&scope);
+        let extra = peak.max(retained).saturating_sub(covered);
+        let active = super::MemoryReservation::active_plan_bytes(&scope);
+        let workspace = scope.added_bytes().min(active);
+        scope.charge_persistent(count, extra.saturating_sub(workspace), role)?;
+        let ledger = Self::try_reserve(&mut scope, count, 0, role)?;
+        let candidate = Self::hold_plan_bytes(&mut scope, retained.saturating_sub(covered), role)?;
+        let before_publish = Self::active_plan_bytes(&scope);
+        publish(&mut scope)?;
+        let published = Self::active_plan_bytes(&scope).saturating_sub(before_publish);
+        if covered != 0 {
+            std::mem::take(self).commit_to_plan();
+        }
+        candidate.commit_to_plan();
+        *self = if retained == 0 {
+            ledger
+        } else {
+            Self::hold_plan_bytes(&mut scope, retained, role)
+                .expect("publication preflight funds the resident allocation")
+        };
+        scope.commit_net(count, published, role).expect("callback plan credit is retained");
+        Ok(())
+    }
+}
+
+impl<T> std::ops::Deref for StateShare<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.get()
+    }
+}
+
 impl<T> Clone for StateShare<T> {
     fn clone(&self) -> Self {
         // SAFETY: our reference keeps the block alive during the increment.

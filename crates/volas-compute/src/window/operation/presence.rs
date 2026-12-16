@@ -2,6 +2,9 @@
 
 use std::collections::HashMap;
 
+use volas_core::{NanPolicy, Scalar};
+use volas_core::column::reduce::reduction_special;
+
 use super::{
     AdmittedPlan, AdmittedWorkspace, Column, KernelRow, PlanSlot, ReductionOptions, Result,
     classify_row, distinct_bytes, distinct_capacity,
@@ -101,11 +104,23 @@ pub(super) fn positions(
     let selected = PresenceRows::new(source.len(), window, forward, move |row| {
         classify_row(&[source], row, options.nan_policy) != KernelRow::Gap
     });
-    selected.zip(actual).map(move |(row, actual)| {
-        if options.skipna || actual.count == actual.covered {
-            row.position(minimum.max(options.min_count), last)
-        } else {
-            None
+    let nan = PresenceRows::new(source.len(), window, forward, move |row| {
+        source.dtype().is_float() && classify_row(&[source], row, NanPolicy::Propagate) == KernelRow::NaN
+    });
+    // Raise is checked before layout and allocation, with the absolute row.
+    let options = ReductionOptions {
+        min_count: minimum.max(options.min_count),
+        nan_policy: if options.nan_policy == NanPolicy::Raise { NanPolicy::Propagate } else { options.nan_policy },
+        ..options
+    };
+    selected.zip(actual).zip(nan).map(move |((row, actual), nan)| {
+        match reduction_special(
+            source.dtype(), row.count, actual.count != actual.covered,
+            options.nan_policy == NanPolicy::Propagate && nan.count != 0, options, 1,
+        ).expect("raise checked during operand validation") {
+            Some(Scalar::NA(_)) => None,
+            Some(_) => nan.first,
+            None => row.position(1, last),
         }
     })
 }

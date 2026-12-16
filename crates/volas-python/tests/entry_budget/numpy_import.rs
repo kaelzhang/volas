@@ -11,7 +11,7 @@ use pyo3::types::{PyDict, PyModule};
 use volas_core::Column;
 
 use super::{allocation, initialize};
-use crate::frame_input::PyColumnPlan;
+use crate::frame_input::Inspected;
 
 const ROWS: usize = 1_000_000;
 
@@ -113,7 +113,7 @@ fn numpy_column_import_holds_only_the_planned_output() {
         let expected = scope.get_item("expected").unwrap().unwrap();
         let mut failures = Vec::new();
         for (dtype, layout, array) in cases(&scope) {
-            let plan = PyColumnPlan::inspect(&array, None).unwrap().budget().peak;
+            let plan = Inspected::inspect(&array, None, &volas_core::MemoryBudget::host_default()).unwrap().budget().peak;
             let validity = if dtype.contains('M') { (ROWS.div_ceil(64) * 8) as u128 } else { 0 };
             assert_eq!(plan, ROWS as u128 * 8 + validity, "{dtype} {layout}: one native output and its priced validity");
             let (column, _, bytes) = allocation::measure(|| crate::coerce::pyany_to_column(&array, None));

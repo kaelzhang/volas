@@ -118,3 +118,38 @@ fn directive_execute_reports_missing_operand_dtype_precision_and_nan_errors() {
     let raise = IndicatorOptions { nan_policy: NanPolicy::Raise, ..options };
     assert!(matches!(execute(&nan, &ma, raise), Err(VolasError::Value(_))));
 }
+
+#[test]
+fn empty_cumulation_seeds_the_first_published_coarse_row() {
+    let empty = DataFrame::new(
+        vec!["x".into()], vec![Column::i64(vec![])], Some(utc_index(vec![])),
+    ).unwrap();
+    let fine = DataFrame::new(
+        vec!["x".into()], vec![Column::i64(vec![42])], Some(utc_index(vec![60_000_000_000])),
+    ).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    for rollover in [false, true] {
+        let cum = Cumulator::from_frame_in_budget(&empty, TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
+        let (closed, forming) = cum.into_parts(&mut budget).unwrap();
+        assert_eq!(closed.height(), 0);
+        let mut forming = forming.unwrap();
+        assert_eq!(forming.open_key(), None);
+        let row = if rollover {
+            forming.rollover(&fine, 0, &mut budget).unwrap()
+        } else {
+            let volas::time::FoldOutcome::Updated { row, replaced_last_fine: false } =
+                forming.fold_bar(&fine, 0, &mut budget).unwrap()
+            else { panic!("empty seed must publish its first row"); };
+            row
+        };
+        assert_eq!(forming.open_key(), Some(0));
+        assert_eq!(row.height(), 1);
+        assert_eq!(row.index().name(), Some("time"));
+        let IndexKind::Datetime(labels, Tz::Utc) = row.index().kind() else { panic!("expected UTC labels"); };
+        assert_eq!(labels.as_slice(), &[0]);
+        assert!(row.columns()[0].is_valid(0));
+        assert_eq!(row.columns()[0].as_i64().unwrap(), [42]);
+        drop(forming);
+        assert_eq!(budget.committed(), 0);
+    }
+}

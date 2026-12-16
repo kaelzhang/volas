@@ -10,7 +10,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyFloat, PyInt, PySlice};
 use volas_core::{
     datetime, Column, ColumnView, DType, Index,
-    IndexKind, Scalar, Tz,
+    IndexKind, MemoryBudget, Scalar, Tz,
 };
 
 use crate::array_like::NumpyKind;
@@ -696,7 +696,7 @@ pub(crate) fn parse_ts_for_slice_bound(
     key: &Bound<'_, PyAny>,
     tz: &Tz,
 ) -> Result<i64, LabelBoundTsError> {
-    parse_ts_with(key, tz, crate::array_like::label_integer).map_err(|error| {
+    parse_ts_with(key, tz, TimestampUse::Label).map_err(|error| {
         if error.bad_type {
             LabelBoundTsError::BadType
         } else {
@@ -733,10 +733,20 @@ impl From<PyErr> for TimestampError {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TimestampUse {
+    Value,
+    Label,
+}
+
+pub(crate) fn parse_timestamp_value(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
+    parse_ts_with(key, tz, TimestampUse::Value).map_err(|error| error.cause)
+}
+
 fn parse_ts_with(
     key: &Bound<'_, PyAny>,
     tz: &Tz,
-    read_int: impl for<'py> Fn(&Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyInt>>>,
+    usage: TimestampUse,
 ) -> Result<i64, TimestampError> {
     // None is not a constructable instant: volas has no NaT scalar — a missing
     // instant is volas.NA. A clean ValueError, never a label
@@ -754,6 +764,9 @@ fn parse_ts_with(
         };
     }
     if let Ok(s) = key.extract::<String>() {
+        if matches!(usage, TimestampUse::Value) {
+            return datetime::parse_ns_in_tz(&s, tz).map_err(|err| pyerr(err).into());
+        }
         // Text names no instant when it is not a datetime, lies between nanosecond grid
         // points, or names a wall clock `tz` skips (a DST gap) or repeats (a fold). A
         // row-label lookup turns these into a missing label ([`parse_label_in_tz`]).
@@ -779,18 +792,22 @@ fn parse_ts_with(
             tz.localize(wall).map_err(TimestampError::wall)
         };
     }
-    // a masked NumPy scalar names no instant: its hidden value is never read as one
-    if !key.is_exact_instance_of::<pyo3::types::PyInt>() && crate::coerce::is_masked_numpy_scalar(key)? {
+    if matches!(usage, TimestampUse::Value) && is_bool_scalar(key) {
+        return Err(crate::errors::type_err(
+            "cannot convert bool to Timestamp (a bool is not an epoch)",
+        ).into());
+    }
+    // A masked NumPy scalar names no instant. Its hidden value is never read.
+    if !key.is_exact_instance_of::<PyInt>() && crate::coerce::is_masked_numpy_scalar(key)? {
         return Err(masked_label_error().into());
     }
-    if let Some(integer) = read_int(key)? {
+    let integer = match usage {
+        TimestampUse::Value => index_integer(key)?,
+        TimestampUse::Label => crate::array_like::label_integer(key)?,
+    };
+    if let Some(integer) = integer {
         return integer_epoch_ns(&integer).map_err(Into::into);
     }
-    // A numpy datetime64 scalar (any unit): its native-unit value scaled by the core
-    // unit owner (checked; NumPy's own ns cast would wrap). This lets a Timestamp cell
-    // compare against `np.datetime64(...)` and lets `df.loc[np.datetime64(...)]`
-    // resolve — the same instant, just spelled in numpy's vocabulary. Non-datetime
-    // numpy scalars fall through to the error.
     if let Some(value) = crate::coerce::numpy_time_value(key, "M") {
         let (unit, count, raw) = value?;
         if raw == datetime::NAT {
@@ -800,7 +817,14 @@ fn parse_ts_with(
         }
         return datetime::datetime64_to_ns(raw, &unit, count).map_err(|err| pyerr(err).into());
     }
-    Err(TimestampError::bad_type(not_a_timestamp(key)?))
+    let cause = match usage {
+        TimestampUse::Label => not_a_timestamp(key)?,
+        TimestampUse::Value => crate::errors::type_err(format!(
+            "cannot convert {} to a timestamp: expected a datetime string, Timestamp, datetime, numpy.datetime64 or epoch-ns int",
+            key.get_type().name()?,
+        )),
+    };
+    Err(TimestampError::bad_type(cause))
 }
 
 /// The error for a value of no timestamp type.
@@ -818,7 +842,7 @@ fn not_a_timestamp(key: &Bound<'_, PyAny>) -> PyResult<PyErr> {
 /// KeyError carrying the reason, as pandas' `.loc` raises KeyError for it. `None`, NaT
 /// and an out-of-range instant keep their ValueError / OverflowError.
 pub(crate) fn parse_label_in_tz<'py>(key: &Bound<'py, PyAny>, tz: &Tz) -> Result<i64, LabelError<'py>> {
-    parse_ts_with(key, tz, crate::array_like::label_integer).map_err(|error| {
+    parse_ts_with(key, tz, TimestampUse::Label).map_err(|error| {
         let TimestampError { cause, invalid_wall, bad_type } = error;
         if invalid_wall || bad_type || cause.is_instance_of::<PyTypeError>(key.py()) {
             LabelError::Missing(crate::array_like::DeferredError::InvalidDatetimeLabel { key: key.clone(), cause })
@@ -834,12 +858,18 @@ pub(crate) fn parse_label_in_tz<'py>(key: &Bound<'py, PyAny>, tz: &Tz) -> Result
 /// [`Zone::Unzoned`]); a string index becomes an object array. Built by
 /// [`index_plan`].
 pub(crate) fn index_values<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyAny>> {
+    index_values_in(py, index, &MemoryBudget::host_default())
+}
+
+pub(crate) fn index_values_in<'py>(
+    py: Python<'py>, index: &Index, budget: &MemoryBudget,
+) -> PyResult<Bound<'py, PyAny>> {
     let role = match index.kind() {
         IndexKind::Datetime(..) => "datetime index labels",
         IndexKind::Str(_) => "string index labels",
         _ => "integer index labels",
     };
-    let mut build = index_plan(py, index)?.admit(role)?;
+    let mut build = index_plan(py, index)?.admit_in(role, budget)?;
     let out = build_index(py, &mut build, index)?;
     build.finish()?;
     Ok(out)

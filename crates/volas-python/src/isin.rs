@@ -26,7 +26,12 @@ pub(crate) enum IsInSource<'py> {
         values: Bound<'py, PyAny>,
         nan_as_na: bool,
     },
-    ArrowUInt64 { inputs: Vec<volas_arrow::ArrowInput>, rows: usize },
+    ArrowUInt64Array(volas_arrow::ArrowInput),
+    ArrowUInt64 {
+        inputs: Vec<volas_arrow::ArrowInput>,
+        rows: usize,
+        _directory: volas_core::MemoryReservation,
+    },
     Missing { nonempty: bool },
     TypedColumn(Column),
 }
@@ -91,6 +96,9 @@ pub(crate) fn prepare_isin_source<'py>(
         return materialize_typed_source(values, budget);
     }
     if values.is_instance_of::<PyRange>() {
+        if !values.is_truthy()? {
+            return Ok(IsInSource::Missing { nonempty: false });
+        }
         if range_needs_wide_ints(values)? {
             return Ok(IsInSource::WideInts {
                 values: values.clone(),
@@ -150,7 +158,7 @@ fn prepare_arrow_isin_source<'py>(
             return Ok(IsInSource::Missing { nonempty: rows != 0 });
         }
         if input.schema().is_uint64() {
-            return Ok(IsInSource::ArrowUInt64 { inputs: vec![input], rows });
+            return Ok(IsInSource::ArrowUInt64Array(input));
         }
         let col = values.py().detach(|| input.into_column_in_budget(options, budget, VALUES)).map_err(pyerr)?;
         return Ok(IsInSource::TypedColumn(col));
@@ -159,7 +167,7 @@ fn prepare_arrow_isin_source<'py>(
     let expected_schema = crate::arrow::arrow_probe_schema(&values.getattr("type")?)?
         .ok_or_else(|| crate::errors::type_err("isin values must provide an Arrow column schema"))?;
     if expected_schema.is_untyped_null() || expected_schema.is_uint64() {
-        let inputs = crate::arrow::arrow_chunks(values, rows, budget)?;
+        let inputs = budget.transient(|scope| crate::arrow::arrow_chunks(values, rows, scope, None))?;
         if !inputs.iter().all(|input| {
             let schema = input.schema();
             schema == expected_schema
@@ -169,11 +177,14 @@ fn prepare_arrow_isin_source<'py>(
         return Ok(if expected_schema.is_untyped_null() {
             IsInSource::Missing { nonempty: rows != 0 }
         } else {
-            IsInSource::ArrowUInt64 { inputs, rows }
+            let bytes = crate::arrow::arrow_directory_bytes(inputs.capacity());
+            let directory = volas_core::MemoryReservation::try_reserve(budget, rows, bytes, "Arrow chunks")
+                .map_err(pyerr)?;
+            IsInSource::ArrowUInt64 { inputs, rows, _directory: directory }
         });
     }
     let mut scope = budget.scope();
-    let inputs = crate::arrow::arrow_chunks(values, rows, &mut scope)?;
+    let inputs = crate::arrow::arrow_chunks(values, rows, &mut scope, None)?;
     scope.mark_transient();
     let col = if inputs.is_empty() {
         crate::arrow::column_from_arrow_obj_in_budget(values, options, &mut scope)?
@@ -190,7 +201,7 @@ fn materialize_typed_source<'py>(
     values: &Bound<'py, PyAny>,
     budget: &mut MemoryBudget,
 ) -> PyResult<IsInSource<'py>> {
-    let input = crate::frame_input::PyColumnPlan::inspect(values, None)?;
+    let input = crate::frame_input::Inspected::inspect(values, None, budget)?;
     let borrowed = input.budget().borrowed;
     // Ranges and broadcast views declare rows that their backing storage does not
     // hold. Admit that expansion through the source before building probe values.
@@ -302,7 +313,12 @@ pub(crate) fn admit_isin_source(
         IsInSource::WideInts { values, nan_as_na } => {
             admit_isin_wide_ints(target, values, *nan_as_na, budget)?
         }
-        IsInSource::ArrowUInt64 { inputs, rows } => {
+        IsInSource::ArrowUInt64Array(input) => {
+            admit_isin_uint64_probes(target, input.rows(), || {
+                input.uint64_probes().map(|value| value.map_err(pyerr))
+            }, budget)?
+        }
+        IsInSource::ArrowUInt64 { inputs, rows, .. } => {
             admit_isin_uint64_probes(target, *rows, || {
                 inputs.iter().flat_map(|input| input.uint64_probes().map(|value| value.map_err(pyerr)))
             }, budget)?
@@ -619,18 +635,24 @@ fn build_string_probes(
             volas_core::SharingMode::Owned,
             volas_core::Lifetime::Persistent,
         );
-        plan.push_workspace(0, scratch as u128);
+        let workspace = plan.push(
+            volas_core::BufferKind::Overhead { bytes: scratch as u128 },
+            volas_core::SharingMode::Owned,
+            volas_core::Lifetime::Transient { stage: 0 },
+        );
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope).map_err(pyerr)?;
         let mut strings = admitted.alloc_str_builder(slot, rows, 0, payload, 0).map_err(pyerr)?;
         let mut remaining_rows = rows;
         let mut remaining_bytes = payload;
+        let mut largest_copy = 0;
         for idx in 0..expected {
             check_isin_list_len(items, expected)?;
             let item = items.get_item(idx)?;
             let scalar = CellScalar::of(&item)?;
             if let Some(text) = scalar.text()? {
                 let text = encode_probe_text(text, scratch)?;
+                largest_copy = largest_copy.max(text.capacity());
                 remaining_rows = remaining_rows.checked_sub(1).ok_or_else(|| {
                     crate::errors::val_err("isin values changed the number of strings after admission")
                 })?;
@@ -645,6 +667,7 @@ fn build_string_probes(
             return Err(crate::errors::val_err("isin values changed their string data after admission"));
         }
         probes.push(Column::from_str_buffer(strings.finish(), volas_core::Validity::dense()).map_err(pyerr)?);
+        admitted.claim_external(workspace, largest_copy as u128);
         admitted.finish();
     }
     if has_na {

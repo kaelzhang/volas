@@ -1,3 +1,4 @@
+use volas_core::index::SharedIndex;
 use super::*;
 use pyo3::exceptions::PyMemoryError;
 use pyo3::Python;
@@ -54,7 +55,9 @@ fn render_frame_and_series_admit_exact_rendered_bytes_including_index() {
         truncate: None,
     };
     let rendered = render_frame(&df, &[0], &opts).unwrap();
-    let exact = rendered.len() as u64;
+    let expected = "                       x\nlong_index_label_0  1.25\nlong_index_label_1  2.50";
+    assert_eq!(rendered, expected);
+    let exact = (expected.len() + 64 + size_of::<(ColFmt, usize, usize)>()) as u64;
     assert!(render_frame_in(&df, &[0], &opts, &MemoryBudget::with_cap(Some(exact))).is_ok());
     let err = render_frame_in(&df, &[0], &opts, &MemoryBudget::with_cap(Some(exact - 1)))
         .expect_err("budget below exact rendered bytes must fail before materialising");
@@ -62,7 +65,7 @@ fn render_frame_and_series_admit_exact_rendered_bytes_including_index() {
         assert!(err.is_instance_of::<PyMemoryError>(py), "expected MemoryError, got {err}");
     });
 
-    let series = Series::new(Some("x".into()), Column::f64(vec![1.25, 2.5]), std::sync::Arc::new(idx)).unwrap();
+    let series = Series::new(Some("x".into()), Column::f64(vec![1.25, 2.5]), SharedIndex::try_new(idx).unwrap()).unwrap();
     let s_rendered = render_series(&series, NA_REPR, None, None, true).unwrap();
     let s_exact = s_rendered.len() as u64;
     assert!(render_series_in(&series, NA_REPR, None, None, true, &MemoryBudget::with_cap(Some(s_exact))).is_ok());

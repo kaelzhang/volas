@@ -103,9 +103,7 @@ pub(crate) fn restored_binding(
 }
 
 pub(crate) fn valid_rows(df: &LiveFrame, name: &str) -> usize {
-    df.computed_columns()
-        .into_iter()
-        .find(|(n, _)| n == name)
+    df.computed_entries().find(|(n, _)| *n == name)
         .unwrap()
         .1
         .valid_rows

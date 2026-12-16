@@ -359,12 +359,12 @@ fn restoration_rejects_invalid_empty_raw_schemas() {
         .expect("utf8 volume empty_raw_seed must be rejected");
     assert!(matches!(err, VolasError::DType(_)), "expected DType, got {err:?}");
 
-    // Non-DatetimeIndex on empty_raw_seed -> Value
+    // Non-DatetimeIndex on empty_raw_seed -> DType
     let bad_index_seed = range_f64_frame("volume", 0);
     let err = restore_raw_period(TF, spec.clone(), &bad_index_seed, &mut MemoryBudget::host_default())
         .err()
         .expect("range-indexed empty_raw_seed must be rejected");
-    assert!(matches!(err, VolasError::Value(_)), "expected Value, got {err:?}");
+    assert!(matches!(err, VolasError::DType(_)), "expected DType, got {err:?}");
 
 }
 
@@ -453,7 +453,7 @@ fn bound_append_pads_omitted_overrides_and_casts_before_aggregation() {
         assert_eq!(cum.forming_bar().unwrap().last_ts(), Some(3));
     }
 
-    let empty = start.slice_rows(0, 0, volas_core::SliceMode::ReadOnly).unwrap();
+    let empty = start.slice_rows_in_budget(0, 0, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::from_frame_in_budget(&empty, TF, spec, &mut budget).unwrap();
     assert!(cum.forming_bar().unwrap().empty_raw_seed().unwrap().equals(&empty));

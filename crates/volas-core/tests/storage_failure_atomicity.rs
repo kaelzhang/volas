@@ -123,7 +123,9 @@ fn dropping_prepared_rows_refunds_growth_and_preserves_capacity_and_labels() {
     assert_eq!(budget.committed(), 64);
     drop(prepared);
     assert_eq!(budget.committed(), 0);
-    assert_eq!(target.allocated_bytes(), 16);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), 16);
     assert_eq!(target.columns()[0].as_i64().unwrap().as_ptr(), old_values);
     assert_eq!(target.columns()[0].as_i64().unwrap(), [15]);
     assert_eq!(target.index().label_at(0), Label::I64(10));
@@ -132,7 +134,9 @@ fn dropping_prepared_rows_refunds_growth_and_preserves_capacity_and_labels() {
     target.prepare_row_append(&incoming, true, plan, &mut budget).unwrap().land();
     assert_eq!(target.columns()[0].as_i64().unwrap(), [15, 25]);
     assert_eq!(target.index().label_at(1), Label::I64(20));
-    assert_eq!(target.allocated_bytes(), 64);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), 64);
 }
 
 #[test]
@@ -155,7 +159,9 @@ fn zero_payload_growth_releases_old_utf8_value_and_label_capacity() {
     assert_eq!(layout.retained_bytes, 64);
     assert!(layout.peak_bytes >= 5000 + 64);
     draft.append(&incoming).unwrap();
-    assert_eq!(draft.allocated_bytes(), 64);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            draft.columns(), Some(draft.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), 64);
     assert_eq!(source.columns()[0].allocated_bytes() - draft.columns()[0].allocated_bytes(), 5000);
     assert_eq!(draft.columns()[0].str_at(0), Some(""));
     assert_eq!(draft.columns()[0].str_at(1), Some(""));
@@ -180,7 +186,9 @@ fn zero_payload_growth_releases_old_utf8_value_and_label_capacity() {
     assert_eq!(layout.peak_bytes, 5000 + 8 + 64);
     draft.append(&incoming).unwrap();
     assert_eq!(draft.index().allocated_bytes(), 32);
-    assert_eq!(draft.allocated_bytes(), 64);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            draft.columns(), Some(draft.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), 64);
     assert_eq!(original.index().allocated_bytes(), 5008);
     assert_eq!(draft.index().label_at(0), Label::Str(String::new()));
 }
@@ -218,7 +226,9 @@ fn last_row_replacement_prepares_each_changed_shared_validity_buffer() {
         assert!(matches!(refused, Err(VolasError::Memory(_))));
         assert!(largest < SHARED_WORD_BYTES);
         assert_eq!(short.committed(), 0);
-        assert_eq!(target.allocated_bytes(), initial);
+        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), initial);
         assert!(target.equals(&snapshot));
 
         let mut exact = MemoryBudget::with_cap(Some(growth));
@@ -233,10 +243,14 @@ fn last_row_replacement_prepares_each_changed_shared_validity_buffer() {
         assert_eq!(stop_recording(), (0, 0));
         let retained_masks = if flip { width * mask_bytes } else { mask_bytes };
         let retained = ((width + 1) * value_bytes + retained_masks) as u128;
-        assert_eq!(target.allocated_bytes(), retained);
+        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), retained);
         assert_eq!(layout.retained_bytes, retained);
         assert_eq!(exact.committed(), u128::from(growth));
-        assert_eq!(snapshot.allocated_bytes(), initial);
+        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            snapshot.columns(), Some(snapshot.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), initial);
         assert_eq!(snapshot.index().label_at(ROWS - 1), target.index().label_at(ROWS - 1));
         for (old, new) in snapshot.columns().iter().zip(target.columns()) {
             assert!(old.is_valid(ROWS - 1));
@@ -317,7 +331,10 @@ fn gather_settles_only_the_sixteen_retained_value_and_label_bytes() {
     let column = Column::i64_from_options([None, Some(10), Some(11)]);
     let index = Index::new(None, IndexKind::Int64(vec![1, 3, 7].into())).unwrap();
     let source = DataFrame::new(vec!["value".into()], vec![column], Some(index)).unwrap();
-    let mut budget = MemoryBudget::with_cap(Some(24));
+    let mut short = MemoryBudget::with_cap(Some(24));
+    assert!(matches!(source.take_in_budget(&[1], &mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+    let mut budget = MemoryBudget::with_cap(Some(24 + size_of::<Column>() as u64));
     let out = source.take_in_budget(&[1], &mut budget).unwrap();
     assert_eq!(out.index().to_i64_labels().unwrap(), [3]);
     assert_eq!(out.height(), 1);
@@ -341,7 +358,9 @@ fn narrow_and_text_cell_preparation_refunds_on_refusal_and_abandon() {
             col, rows: vec![1],
             values: if text { Column::str(vec!["replacement".into()]) } else { Column::i32(vec![9]) },
         }];
-        let baseline = target.allocated_bytes();
+        let baseline = volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap();
         let mut budget = MemoryBudget::with_cap(Some(4096));
         let resident = volas_core::MemoryReservation::try_reserve(&mut budget, 3, baseline, "current frame").unwrap();
         let storage = target.columns()[col].storage_identity();
@@ -351,7 +370,9 @@ fn narrow_and_text_cell_preparation_refunds_on_refusal_and_abandon() {
         assert!(matches!(err, VolasError::Memory(_)));
         assert_eq!(budget.committed(), baseline);
         assert!(target.equals(&held));
-        assert_eq!(target.allocated_bytes(), baseline);
+        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), baseline);
         assert_eq!(target.columns()[col].storage_identity(), storage);
 
         let token = target.check_writes(writes(), &mut budget).unwrap();
@@ -360,7 +381,9 @@ fn narrow_and_text_cell_preparation_refunds_on_refusal_and_abandon() {
         assert!(target.equals(&held));
         assert_eq!(target.columns()[col].storage_identity(), storage);
         assert_eq!(budget.committed(), baseline);
-        assert_eq!(target.allocated_bytes(), baseline);
+        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), baseline);
 
         target.check_writes(writes(), &mut budget).unwrap().land();
         assert_eq!(target.height(), 3);
@@ -397,7 +420,10 @@ fn a_wide_strided_gather_cannot_publish_before_its_census_fits() {
     let index = Index::new(None, IndexKind::Int64(vec![5, 9].into())).unwrap();
     let source = DataFrame::new(names, columns, Some(index)).unwrap();
     let stride = volas_core::index::RowStride::new(1, 1, 1);
-    let mut short = MemoryBudget::with_cap(Some(272));
+    let mut unpriced = MemoryBudget::with_cap(Some(272));
+    assert!(matches!(source.take_data_stride_in_budget(stride, &mut unpriced), Err(VolasError::Memory(_))));
+    assert_eq!(unpriced.committed(), 0);
+    let mut short = MemoryBudget::with_cap(Some(272 + (32 * size_of::<Column>()) as u64));
     assert!(matches!(source.take_data_stride_in_budget(stride, &mut short),
         Err(VolasError::Memory(message)) if message.contains("frame storage identities")));
     assert_eq!(short.committed(), 0);
@@ -405,7 +431,7 @@ fn a_wide_strided_gather_cannot_publish_before_its_census_fits() {
     assert_eq!(source.height(), 2);
     assert_eq!(source.columns()[31].as_i64().unwrap(), [31, 32]);
 
-    let mut budget = MemoryBudget::with_cap(Some(4096));
+    let mut budget = MemoryBudget::with_cap(Some(4096 + (32 * size_of::<Column>()) as u64));
     let gathered = source.take_data_stride_in_budget(stride, &mut budget).unwrap();
     assert_eq!(budget.committed(), 264);
     assert_eq!(gathered.height(), 1);
@@ -422,13 +448,17 @@ fn cached_tail_storage_refusal_keeps_fixed_and_text_cells_unchanged() {
     ] {
         let mut frame = DataFrame::new(vec!["cell".into()], vec![before.clone()], None).unwrap();
         let mut budget = MemoryBudget::with_cap(Some(4096));
-        let start = frame.allocated_bytes();
+        let start = volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            frame.columns(), Some(frame.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap();
         let debit = volas_core::MemoryReservation::try_reserve(&mut budget, 3, start, "published frame").unwrap();
         let identity = frame.columns()[0].storage_identity();
         assert!(matches!(refuse(bytes, align, || frame.write_column_rows(0, 1, &tail, &budget)),
             Err(VolasError::Memory(_))));
         assert_eq!(budget.committed(), start);
-        assert_eq!(frame.allocated_bytes(), start);
+        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            frame.columns(), Some(frame.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), start);
         assert_eq!(frame.columns()[0].storage_identity(), identity);
         assert_eq!(frame.columns()[0], before);
         assert_eq!(frame.height(), 3);
@@ -450,15 +480,23 @@ fn cached_tail_storage_refusal_keeps_fixed_and_text_cells_unchanged() {
 #[test]
 fn a_held_cell_write_keeps_conversion_storage_on_its_starting_ledger() {
     let mut frame = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.; 4])], None).unwrap();
-    let mut first = MemoryBudget::with_cap(Some(64));
-    let mut second = MemoryBudget::with_cap(Some(64));
+    let mut original_cap = MemoryBudget::with_cap(Some(64));
+    let mut first = MemoryBudget::host_default();
+    let mut second = MemoryBudget::host_default();
     let writes = || vec![CellWrite { col: 0, rows: vec![0, 1, 2, 3], values: Column::i64(vec![2; 4]) }];
-    let prepared = frame.check_writes(writes(), &mut first).unwrap();
-    assert_eq!(first.committed(), 32);
+    assert!(matches!(frame.check_writes(writes(), &mut original_cap), Err(VolasError::Memory(_))));
+    assert_eq!(original_cap.committed(), 0);
+    let prepared = frame.prepare_cell_writes(writes(), &mut first).unwrap();
+    assert_eq!(first.committed(), 32 + size_of::<CellWrite>() as u128);
     assert_eq!(second.committed(), 0);
-    assert_eq!(prepared.frame().columns()[0].as_f64().unwrap(), [1.; 4]);
-    drop(prepared);
+    assert_eq!(prepared.writes()[0].values.as_f64().unwrap(), [2.; 4]);
+    let staged = frame.stage_prepared_writes(prepared, &mut second).unwrap();
+    assert_eq!(staged.frame().columns()[0].as_f64().unwrap(), [1.; 4]);
+    assert_eq!(first.committed(), 32 + size_of::<CellWrite>() as u128);
+    assert!(second.committed() > first.committed());
+    drop(staged);
     assert_eq!(first.committed(), 0);
+    assert_eq!(second.committed(), 0);
 
     frame.check_writes(writes(), &mut second).unwrap().land();
     assert_eq!(frame.columns()[0].as_f64().unwrap(), [2.; 4]);
@@ -479,4 +517,124 @@ fn a_strided_axis_with_a_step_wider_than_i64_budgets_its_explicit_labels() {
     assert_eq!(out.height(), 2);
     assert_eq!(out.index().to_i64_labels().unwrap(), [i64::MIN, 0]);
     assert_eq!(exact.committed(), 16);
+}
+
+#[test]
+fn refusing_a_shared_index_keeps_an_empty_frame_unpublished() {
+    let layout = std::alloc::Layout::new::<(Index, usize, usize)>();
+    assert!(matches!(
+        refuse(layout.size(), layout.align(), || DataFrame::new(Vec::new(), Vec::new(), None)),
+        Err(VolasError::Memory(message)) if message.contains("frame shared index")
+    ));
+    let mut frame = DataFrame::new(Vec::new(), Vec::new(), None).unwrap();
+    let old = frame.index().clone();
+    let mut budget = MemoryBudget::host_default();
+    let column = Column::i64(vec![42]);
+    assert!(matches!(
+        refuse(layout.size(), layout.align(), || frame.set_column_in_budget("x", column, &mut budget)),
+        Err(VolasError::Memory(message)) if message.contains("frame shared index")
+    ));
+    assert_eq!((frame.width(), frame.height(), budget.committed()), (0, 0, 0));
+    assert!(frame.index().ptr_eq(&old));
+}
+
+#[test]
+fn schema_siblings_propagate_shared_holder_and_directory_refusals() {
+    use volas_core::materialization::state::share_bytes;
+
+    let source = DataFrame::new(vec!["one".into()], vec![Column::i64(vec![42])], None).unwrap();
+    let size = share_bytes::<Vec<String>>();
+    let align = align_of::<usize>();
+    assert!(matches!(
+        refuse(size, align, || DataFrame::new(Vec::new(), Vec::new(), None)),
+        Err(VolasError::Memory(message)) if message.contains("frame shared names")
+    ));
+    let names = ["one".into()];
+    let mut budget = MemoryBudget::host_default();
+    let identity = source.columns()[0].storage_identity();
+    let mut projection_source = source.try_clone().unwrap();
+    projection_source.set_column("unselected", Column::i64(vec![11])).unwrap();
+    let mut table = std::collections::HashMap::<String, usize>::new();
+    start_recording();
+    table.try_reserve(2).unwrap();
+    let (calls, table_bytes) = stop_recording();
+    assert_eq!(calls, 1);
+    let table_align = LARGEST_ALIGN.get();
+    let mut target = source.try_clone().unwrap();
+    let old = target.names_owner().identity();
+    for (size, align, role) in [
+        (size, align, "frame shared names"),
+        (table_bytes, table_align, "frame schema directory"),
+        (share_bytes::<volas_core::SeededHashMap<String, usize>>(), align, "frame shared name directory"),
+    ] {
+        let projected = refuse(size, align, || projection_source.project_in_budget(&names, 0, 1, &mut budget));
+        assert!(matches!(projected, Err(VolasError::Memory(message)) if message.contains(role)));
+        assert_eq!(budget.committed(), 0);
+
+        let incoming = Column::i64(vec![7]);
+        assert!(matches!(
+            refuse(size, align, || target.set_column("two", incoming)),
+            Err(VolasError::Memory(message)) if message.contains(role)
+        ));
+    }
+    assert_eq!(target.names(), ["one"]);
+    assert_eq!(target.names_owner().identity(), old);
+    assert_eq!(target.index().to_i64_labels().unwrap(), [0]);
+    assert_eq!(target.columns()[0].storage_identity(), identity);
+    assert_eq!(target.columns()[0].as_i64().unwrap(), [42]);
+
+    let projected = projection_source.project_in_budget(&names, 0, 1, &mut budget).unwrap();
+    assert_eq!(projected.names(), ["one"]);
+    assert_eq!(projected.columns()[0].storage_identity(), identity);
+    assert_eq!(projection_source.names(), ["one", "unselected"]);
+    assert_eq!(projection_source.columns()[1].as_i64().unwrap(), [11]);
+    target.set_column("two", Column::i64(vec![7])).unwrap();
+    assert_eq!(target.names(), ["one", "two"]);
+    assert_eq!(target.columns()[1].as_i64().unwrap(), [7]);
+    assert_eq!(source.names(), ["one"]);
+}
+
+#[test]
+fn refusing_the_converted_cell_buffer_leaves_both_write_entries_unchanged() {
+    let mut frame = DataFrame::new(
+        vec!["x".into()], vec![Column::f64(vec![1.; 257])], None,
+    ).unwrap();
+    let writes = || vec![CellWrite { col: 0, rows: (0..257).collect(), values: Column::i64(vec![7; 257]) }];
+    let identity = frame.columns()[0].storage_identity();
+    let mut budget = MemoryBudget::host_default();
+    let input = writes();
+    let error = refuse(257 * size_of::<f64>(), align_of::<f64>(), || frame.prepare_cell_writes(input, &mut budget)).unwrap_err();
+    assert!(matches!(error, VolasError::Memory(_)));
+    let input = writes();
+    let error = refuse(257 * size_of::<f64>(), align_of::<f64>(), || frame.check_writes(input, &mut budget)).unwrap_err();
+    assert!(matches!(error, VolasError::Memory(_)));
+    assert_eq!(frame.names(), ["x"]);
+    assert_eq!(frame.index().label_at(256), Label::I64(256));
+    assert_eq!(frame.columns()[0].storage_identity(), identity);
+    assert_eq!(frame.columns()[0].as_f64().unwrap(), [1.; 257]);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn ordinary_and_range_stride_gather_admit_descriptors_but_settle_only_value_bytes() {
+    let source = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![4, 8, 12])], None).unwrap();
+    let stride = volas_core::index::RowStride::new(1, 1, 1);
+    for positional in [true, false] {
+        let gather = |budget: &mut MemoryBudget| {
+            if positional { source.take_in_budget(&[1], budget) }
+            else { source.take_data_stride_in_budget(stride, budget) }
+        };
+        let mut low = MemoryBudget::with_cap(Some(8));
+        assert!(matches!(gather(&mut low), Err(VolasError::Memory(_))));
+        assert_eq!(low.committed(), 0);
+        let mut enough = MemoryBudget::host_default();
+        let refused = refuse(size_of::<Column>(), align_of::<Column>(), || gather(&mut enough));
+        assert!(matches!(refused, Err(VolasError::Memory(_))));
+        assert_eq!(enough.committed(), 0);
+        let out = gather(&mut enough).unwrap();
+        assert_eq!(out.names(), ["x"]);
+        assert_eq!(out.index().to_i64_labels().unwrap(), [1]);
+        assert_eq!(out.columns()[0].as_i64().unwrap(), [8]);
+        assert_eq!(enough.committed(), if positional { 16 } else { 8 });
+    }
 }

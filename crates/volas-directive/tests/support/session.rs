@@ -5,22 +5,6 @@ use volas_directive::{
     types::Ast,
 };
 
-#[allow(dead_code)]
-pub fn advance_cached_session(
-    df: &mut LiveFrame, input: Option<&LiveFrame>, name: &str, node: &Ast, position: (usize, usize),
-) -> Result<Option<f64>> {
-    volas_directive::advance_cached_in_budget(df, name, node, position, input, &mut MemoryBudget::host_default()).map(|value| value.map(|value| {
-        match value {
-            volas_core::Scalar::F64(value) => value,
-            volas_core::Scalar::Bool(value) => f64::from(value),
-            volas_core::Scalar::I64(value) => value as f64,
-            volas_core::Scalar::I32(value) => f64::from(value),
-            volas_core::Scalar::F32(value) => f64::from(value),
-            volas_core::Scalar::NA(_) => f64::NAN,
-        }
-    }))
-}
-
 /// Capture a standalone record through the budgeted execution and checkpoint paths.
 #[allow(dead_code)]
 pub fn capture(
@@ -205,8 +189,8 @@ pub fn endpoint_storage(frame: &LiveFrame, name: &str) -> u128 {
     use volas_core::VolasError;
     use volas_directive::live::StateBuffer;
 
-    let (_, meta) = frame.computed_columns().into_iter()
-        .find(|(column, _)| column == name).expect("installed computed column");
+    let (_, meta) = frame.computed_entries()
+        .find(|(column, _)| *column == name).expect("installed computed column");
     let after = meta.state.as_ref().expect("published terminal endpoint");
     let physical = StateBuffer::resident_bytes([Some(after), meta.state_before_last.as_ref()]);
     let expected = after.snapshot(0, &mut MemoryBudget::host_default()).unwrap();

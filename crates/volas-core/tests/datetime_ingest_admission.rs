@@ -130,7 +130,10 @@ fn frame_casts_admit_the_same_explicit_format_workspace_as_column_casts() {
         None,
     ).unwrap();
     let targets = [(0, target(Some(&fmt), DatetimeParseErrors::Raise))];
-    let mut short = MemoryBudget::with_cap(Some(128));
+    let mut original_cap = MemoryBudget::with_cap(Some(128));
+    assert!(matches!(frame.cast_columns(&targets, &mut original_cap), Err(VolasError::Memory(_))));
+    assert_eq!(original_cap.committed(), 0);
+    let mut short = MemoryBudget::with_cap(Some(128 + (2 * std::mem::size_of::<Column>()) as u64));
     assert!(matches!(frame.cast_columns(&targets, &mut short), Err(VolasError::Memory(message))
         if message.contains("strptime format tokens")));
     assert_eq!(short.committed(), 0);
@@ -140,4 +143,62 @@ fn frame_casts_admit_the_same_explicit_format_workspace_as_column_casts() {
     assert_eq!(cast.columns()[0].as_datetime().unwrap(), [24 * 60 * 60 * 1_000_000_000]);
     assert_eq!(cast.columns()[1].as_i64().unwrap(), [7]);
     assert_eq!(cast.height(), 1);
+}
+
+#[allow(dead_code)]
+#[path = "support/allocation.rs"]
+mod allocation;
+
+#[test]
+fn explicit_datetime_coercion_skips_diagnostics_and_strict_errors_preview_text() {
+    let long_input = "x".repeat(1_048_576);
+    let long_format = "y".repeat(1_048_576);
+    let input = Column::str(vec![long_input]);
+    let control = Column::str(vec!["x".into()]);
+    let cast = target(Some(&long_format), DatetimeParseErrors::Coerce);
+    let mut budget = MemoryBudget::with_cap(Some(256));
+    let (coerced, calls, bytes) = allocation::measure(|| input.astype_in_budget(cast, &mut budget));
+    let coerced = coerced.unwrap();
+    assert_eq!((coerced.len(), coerced.null_count()), (1, 1));
+    assert_eq!(coerced.dtype(), volas_core::DType::Datetime);
+    let (short, short_calls, short_bytes) = allocation::measure(|| control.astype(cast));
+    assert_eq!(short.unwrap().null_count(), 1);
+    assert_eq!((calls, bytes), (short_calls, short_bytes));
+    assert!(bytes < 256, "{calls} allocations requesting {bytes} bytes");
+
+    let mut strict = MemoryBudget::with_cap(Some(256));
+    let cast = target(Some(&long_format), DatetimeParseErrors::Raise);
+    let err = input.astype_in_budget(cast, &mut strict).unwrap_err();
+    assert!(matches!(err, VolasError::Value(message)
+        if message == format!("\"{}...\" does not match format \"{}...\"", "x".repeat(64), "y".repeat(64))));
+    assert_eq!(strict.committed(), 0);
+    let err = control.astype(target(Some("%Y"), DatetimeParseErrors::Raise)).unwrap_err();
+    assert!(matches!(err, VolasError::Value(message) if message == "\"x\" does not match format \"%Y\""));
+
+    let overflow = Column::str(vec![format!("3000-01-01{}", " ".repeat(65_536))]);
+    for errors in [DatetimeParseErrors::Raise, DatetimeParseErrors::Coerce] {
+        let err = overflow.astype(target(Some("%Y-%m-%d "), errors)).unwrap_err();
+        assert!(matches!(err, VolasError::Overflow(message)
+            if message == format!("\"3000-01-01{}...\" is outside the datetime64[ns] range", " ".repeat(54))));
+    }
+}
+
+#[test]
+fn explicit_datetime_coerces_a_missing_or_ambiguous_wall_clock_without_allocating() {
+    use volas_core::datetime::Strptime;
+
+    let tz = Tz::parse("America/New_York").unwrap();
+    let budget = MemoryBudget::host_default();
+    let parser = Strptime::new_in_budget("%Y-%m-%d %H:%M", &budget).unwrap();
+    for (wall, anomaly) in [("2024-03-10 02:30", "DST gap"), ("2024-11-03 01:30", "DST fold")] {
+        let (coerced, calls, bytes) = allocation::measure(|| {
+            parser.parse_in_budget(wall, &tz, DatetimeParseErrors::Coerce, &budget)
+        });
+        assert_eq!(coerced.unwrap(), None);
+        assert_eq!((calls, bytes), (0, 0));
+        assert!(matches!(
+            parser.parse_in_budget(wall, &tz, DatetimeParseErrors::Raise, &budget),
+            Err(VolasError::Value(message)) if message.contains(anomaly) && message.contains("America/New_York")
+        ));
+    }
 }

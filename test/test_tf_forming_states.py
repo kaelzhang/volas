@@ -292,3 +292,36 @@ def test_empty_time_frame_frame_with_a_cached_column():
         live.fulfill()
         _check(live, directives, f"bar={i}")
     assert len(live) == 14
+
+
+def test_count_display_requires_int64_and_keeps_a_valid_displayed_seed():
+    with pytest.raises(volas.DTypeError):
+        _frame({"value": [99.0]}, [0], time_frame="5m", cumulators={"value": "count"})
+
+    live = _frame({"value": np.asarray([99], dtype="int64")}, [0],
+                  time_frame="5m", cumulators={"value": "count"})
+    assert live["value"].to_list() == [99]
+    live.append(_frame({"value": [7]}, [1]))
+    assert live["value"].to_list() == [2]
+    live.append(_frame({"value": [8]}, [1]))
+    assert live["value"].to_list() == [2]
+    assert list(np.asarray(live.index)) == list(_ts([0]))
+
+
+def test_empty_time_frame_first_append_publishes_one_coarse_row():
+    live = _frame({"value": np.asarray([], dtype="float64")}, [], time_frame="5m")
+    assert len(live) == 0
+    live.append(_frame({"value": [42.0]}, [1]))
+    assert len(live) == 1
+    assert live["value"].to_list() == [42.0]
+    assert list(np.asarray(live.index)) == list(_ts([0]))
+
+
+def test_time_folding_refuses_non_datetime_index_as_dtype_error():
+    regular = volas.DataFrame({"value": [7]})
+    with pytest.raises(volas.DTypeError):
+        regular.cumulate("5m")
+    live = _frame({"value": [42]}, [0], time_frame="5m")
+    with pytest.raises(volas.DTypeError):
+        live.append(regular)
+    assert live["value"].to_list() == [42]

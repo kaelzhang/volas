@@ -58,9 +58,9 @@ fn take_rechecks_labels_before_constructing_a_frame() {
     let invalid = [&[1usize, 0][..], &[0, 0], &[9]];
     for positions in invalid {
         assert!(datetime.index().take(positions).is_err());
-        assert!(datetime.take(positions).is_err());
+        assert!(datetime.take_in_budget(positions, &mut crate::MemoryBudget::host_default()).is_err());
     }
-    assert!(datetime.take(&[0, 2]).unwrap().index().is_strict_datetime());
+    assert!(datetime.take_in_budget(&[0, 2], &mut crate::MemoryBudget::host_default()).unwrap().index().is_strict_datetime());
     assert!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().take(&[0, 0]).is_err());
     let string = Index::new(None, IndexKind::Str(["a", "b"].into_iter().collect())).unwrap();
     assert!(string.take(&[0, 0]).is_err());
@@ -123,7 +123,7 @@ fn contiguous_slices_inherit_valid_labels_and_clamp_bounds() {
     assert!(last.try_slice(1, 1).unwrap().is_empty());
     assert!(last.try_slice(usize::MAX, 0).unwrap().is_empty());
     let frame = frame(IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap();
-    assert!(frame.take(&[usize::MAX, 0]).is_err());
+    assert!(frame.take_in_budget(&[usize::MAX, 0], &mut crate::MemoryBudget::host_default()).is_err());
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn range_append_column_capacity_error_preserves_frame() {
     assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (1, 1));
-    assert!(std::sync::Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
     assert_eq!(target.series("x").unwrap().len(), 1);
     assert_eq!(target.index().len(), target.series("x").unwrap().len());
 }
@@ -278,7 +278,7 @@ fn every_storage_capacity_returns_error_without_publication() {
         let before = target.clone();
         assert!(matches!(target.append(&rows), Err(VolasError::Memory(m)) if m.contains("physical memory")));
         assert!(target.equals(&before));
-        assert!(std::sync::Arc::ptr_eq(target.index(), before.index()));
+        assert!(target.index().ptr_eq(before.index()));
         assert_eq!(target.height(), target.index().len());
     }
 }
@@ -302,7 +302,7 @@ fn completing_partial_rows_admits_missing_column_capacity() {
     let before = target.clone();
     assert!(matches!(target.admit_data_rows_in_budget(&rows, &mut crate::MemoryBudget::host_default()), Err(VolasError::Memory(m)) if m.contains("physical memory")));
     assert!(target.equals(&before));
-    assert!(std::sync::Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
 }
 
 #[test]

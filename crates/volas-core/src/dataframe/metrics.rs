@@ -114,23 +114,6 @@ fn resident_parts(
 }
 
 impl DataFrame {
-    /// Distinct logical column footprints plus the logical index footprint.
-    #[doc(hidden)]
-    pub fn storage_bytes(&self) -> u128 {
-        crate::column::capacity::distinct_column_bytes(&self.columns, Column::storage_bytes)
-            .saturating_add(self.index.slice_bytes(0, self.index.len()))
-    }
-
-    /// Allocated capacity of the distinct backing column and index buffers.
-    /// Includes spare buffer capacity. The frame's schema and fixed metadata
-    /// are outside this measurement.
-    #[doc(hidden)]
-    pub fn allocated_bytes(&self) -> u128 {
-        Self::allocated_storage_bytes_in_budget(
-            &self.columns, Some(&self.index), &mut MemoryBudget::host_default(),
-        ).expect("frame storage census")
-    }
-
     #[doc(hidden)]
     pub fn allocated_storage_bytes_in_budget<'a>(
         columns: impl IntoIterator<Item = &'a Column>,
@@ -198,7 +181,7 @@ impl DataFrame {
             })
         });
         let index = parts(|visit| self.index.visit_frame_growth(
-            incoming.index(), added, replaces, !super::admit_prepare::index_arc_is_exclusive(&self.index), visit,
+            incoming.index(), added, replaces, !self.index.is_exclusive(), visit,
         ));
         accumulate(columns.chain(index), budget)
     }

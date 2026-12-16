@@ -5,7 +5,7 @@
 use numpy::datetime::{units::Nanoseconds, Datetime};
 use numpy::{PyArrayDescr, PyArrayDescrMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyDate, PyFloat, PyInt};
+use pyo3::types::{PyFloat, PyInt};
 use volas_core::{
     Buffer as ColumnBuffer, Column, ColumnExport, ColumnView, DType, Scalar, StrBuffer, Validity,
 };
@@ -19,7 +19,7 @@ use volas_core::datetime::NAT;
 
 mod explicit;
 pub(crate) use explicit::{
-    column_to_numpy_with, columns_to_numpy_with, explicit_export, ColumnNames, ExplicitTarget,
+    array_dtype, column_to_numpy_with, columns_to_numpy_with, explicit_export, ColumnNames, ExplicitTarget,
 };
 
 pub(super) type Instant = Datetime<Nanoseconds>;
@@ -29,7 +29,7 @@ pub(crate) fn column_into_numpy<'py>(
     py: Python<'py>, col: Column, budget: &volas_core::MemoryBudget,
 ) -> PyResult<Bound<'py, PyAny>> {
     let dtype = col.dtype();
-    if dtype == DType::Utf8 || col.has_missing() && !dtype.is_float() {
+    if !consumes_native(&col) {
         return column_to_numpy_in(py, &col, None, budget);
     }
     let cells = col.len();
@@ -79,6 +79,49 @@ pub(crate) fn default_plan(
     Ok(plan)
 }
 
+/// Additional presentation capacity for the consuming exec export.
+pub(crate) fn exec_default_peak(
+    py: Python<'_>, col: Column, fill: Option<&Bound<'_, PyAny>>, budget: &volas_core::MemoryBudget,
+) -> PyResult<u128> {
+    if fill.is_some() || !consumes_native(&col) {
+        let plan = default_plan(py, &col, fill)?;
+        plan.check_in("NumPy array cells", budget)?;
+        return Ok(plan.peak());
+    }
+    col.into_export(NativeMovePeak(budget))
+}
+
+fn consumes_native(col: &Column) -> bool {
+    col.dtype() != DType::Utf8 && (!col.has_missing() || col.dtype().is_float())
+}
+
+struct NativeMovePeak<'a>(&'a volas_core::MemoryBudget);
+
+impl NativeMovePeak<'_> {
+    fn values<T: volas_core::Element + Copy>(self, values: ColumnBuffer<T>) -> PyResult<u128> {
+        let len = values.len();
+        // The Core move-or-copy owner can only transfer with zero allocation credit.
+        let transfer = values.into_vec_in_budget(
+            &volas_core::MemoryBudget::with_cap(Some(0)), "NumPy array cells",
+        );
+        let bytes = if transfer.is_ok() { 0 } else { len as u128 * size_of::<T>() as u128 };
+        self.0.check_transient(len, bytes, "NumPy array cells").map_err(pyerr)?;
+        Ok(bytes)
+    }
+}
+
+impl ColumnExport for NativeMovePeak<'_> {
+    type Output = PyResult<u128>;
+
+    fn f64(self, v: ColumnBuffer<f64>, _: &Validity) -> Self::Output { self.values(v) }
+    fn f32(self, v: ColumnBuffer<f32>, _: &Validity) -> Self::Output { self.values(v) }
+    fn i64(self, v: ColumnBuffer<i64>, _: &Validity) -> Self::Output { self.values(v) }
+    fn i32(self, v: ColumnBuffer<i32>, _: &Validity) -> Self::Output { self.values(v) }
+    fn bool(self, v: ColumnBuffer<bool>, _: &Validity) -> Self::Output { self.values(v) }
+    fn datetime(self, v: ColumnBuffer<i64>, _: &Validity) -> Self::Output { self.values(v) }
+    fn str(self, _: &StrBuffer, _: &Validity) -> Self::Output { unreachable!() }
+}
+
 pub(crate) fn admit_bare(col: &Column, filled: bool) -> PyResult<()> {
     if !filled && matches!(col.dtype(), DType::I64 | DType::I32 | DType::Bool) && col.has_missing()
     {
@@ -103,9 +146,7 @@ enum DefaultTarget<'py> {
     Object(Option<Bound<'py, PyAny>>),
 }
 
-/// Whether [`DefaultTarget::resolve`] must run [`admit_bare`] (required on
-/// unmasked bare exports; skipped when a caller either already admitted during
-/// planning or exports an out-of-band mask).
+/// Skip bare admission after planning or when exporting an out-of-band mask.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BareAdmission {
     Check,
@@ -129,18 +170,17 @@ impl<'py> DefaultTarget<'py> {
         let Some(dtype) = common else {
             return Ok(Self::Object(fill.cloned()));
         };
-        let Some(fill) = fill.filter(|_| cols.iter().any(Column::has_missing)) else {
-            return Ok(match dtype {
-                DType::F64 => Self::F64(f64::NAN),
-                DType::F32 => Self::F32(f32::NAN),
-                DType::I64 => Self::I64(0),
-                DType::I32 => Self::I32(0),
-                DType::Bool => Self::Bool(false),
-                DType::Datetime => Self::Datetime(NAT),
-                DType::Utf8 => unreachable!(),
-            });
+        let inferred = match dtype {
+            DType::F64 => Self::F64(f64::NAN),
+            DType::F32 => Self::F32(f32::NAN),
+            DType::I64 => Self::I64(0),
+            DType::I32 => Self::I32(0),
+            DType::Bool => Self::Bool(false),
+            DType::Datetime => Self::Datetime(NAT),
+            DType::Utf8 => unreachable!(),
         };
-        Ok(match dtype {
+        let Some(fill) = fill else { return Ok(inferred) };
+        let converted = match dtype {
             DType::Bool => {
                 if crate::convert::is_bool_scalar(fill) {
                     Self::Bool(fill.extract::<bool>()?)
@@ -208,28 +248,13 @@ impl<'py> DefaultTarget<'py> {
                     Self::Object(Some(fill.clone()))
                 }
             }
-            DType::Datetime => {
-                if let Some(ts) = crate::convert::borrowed::<crate::scalar::PyTimestamp>(fill)? {
-                    Self::Datetime(ts.ns)
-                } else if fill.is_instance_of::<PyDate>()
-                    || crate::array_like::dtype_kind(fill)?
-                        == Some(crate::array_like::NumpyKind::Instant)
-                {
-                    match crate::cell_scalar::scalar_to_column(fill, DType::Datetime) {
-                        Ok(col) => match col.view() {
-                            ColumnView::Datetime(v, valid) => {
-                                Self::Datetime(if valid.is_valid(0) { v[0] } else { NAT })
-                            }
-                            _ => unreachable!(),
-                        },
-                        Err(_) => Self::Object(Some(fill.clone())),
-                    }
-                } else {
-                    Self::Object(Some(fill.clone()))
-                }
-            }
+            DType::Datetime => match crate::scalar::datetime_fill(fill)? {
+                crate::scalar::DatetimeFill::Native(ns) => Self::Datetime(ns),
+                crate::scalar::DatetimeFill::Object => Self::Object(Some(fill.clone())),
+            },
             DType::Utf8 => unreachable!(),
-        })
+        };
+        Ok(if cols.iter().any(Column::has_missing) { converted } else { inferred })
     }
 
     fn dtype(&self) -> Option<DType> {
@@ -731,46 +756,23 @@ pub(crate) fn set_numpy_missing<'py>(
     destination.set_item(mask, value)
 }
 
-/// Parse a user-supplied NumPy dtype specifier into a [`PyArrayDescr`], mapping
-/// unrecognized specifiers (`TypeError` from `np.dtype`) to [`VolasError::UnsupportedDType`].
 pub(crate) fn requested_descr<'py>(
     py: Python<'py>,
-    dtype: &Bound<'py, PyAny>,
+    spec: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyArrayDescr>> {
-    let parsed = match crate::scalar::numpy_module(py)?.call_method1("dtype", (dtype,)) {
-        Ok(parsed) => parsed,
-        Err(err) if err.is_instance_of::<pyo3::exceptions::PyTypeError>(py) => {
-            let repr = dtype.repr()?;
-            return Err(pyerr(volas_core::VolasError::UnsupportedDType(format!(
-                "unknown dtype {repr}"
-            ))));
+    use pyo3::exceptions::{PyTypeError, PyValueError};
+    let supplied = explicit::dtype_attribute(spec)?;
+    let dtype = supplied.as_ref().unwrap_or(spec);
+    let parsed = crate::scalar::numpy_module(py)?.call_method1("dtype", (dtype,)).or_else(|err| {
+        if err.traceback(py).is_none() && (err.is_instance_of::<PyTypeError>(py) || err.is_instance_of::<PyValueError>(py)) {
+            let repr = spec.repr()?;
+            return Err(pyerr(volas_core::VolasError::UnsupportedDType(format!("unknown dtype {repr}"))));
         }
-        Err(err) => return Err(err),
-    };
+        Err(err)
+    })?;
     let descr = parsed.cast_into::<PyArrayDescr>()?;
     crate::export_target::reject_void_dtype(&descr)?;
     Ok(descr)
-}
-
-/// Resolve a NumPy array protocol request for an export that allocates: the element
-/// dtype of the requested descriptor. For a subarray dtype (`'(2,)f8'`) NumPy itself
-/// appends the subarray axes to what `__array__` returns, so the export is of its base
-/// (`f8`) — what `to_numpy(dtype='(2,)f8')` returns once NumPy has expanded it.
-/// The descriptor's dtype string describes a 16-byte void element and loses the subarray shape.
-pub(crate) fn array_dtype<'py>(
-    py: Python<'py>,
-    dtype: Option<Py<PyAny>>,
-    copy: Option<bool>,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    if copy == Some(false) {
-        return Err(crate::errors::val_err(
-            "volas cannot return a zero-copy NumPy array (to_numpy copies); pass \
-             copy=True/None, or use __dlpack__ / to_arrow for a borrowed view",
-        ));
-    }
-    dtype
-        .map(|dt| Ok(crate::export_target::element_dtype(&requested_descr(py, dt.bind(py))?)?.into_any()))
-        .transpose()
 }
 
 struct NumpyExport<'py, 'a>(Python<'py>, &'a mut Build, &'a volas_core::MemoryBudget);

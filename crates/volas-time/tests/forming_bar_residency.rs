@@ -350,7 +350,9 @@ fn refolding_shared_text_counts_the_raw_and_coarse_backing_once() {
     ).unwrap();
     let pointer = |raw: &DataFrame| raw.columns()[0].str_at(0).unwrap().as_ptr();
     let raw_ptr = pointer(forming.bars().unwrap());
-    let raw_capacity = forming.bars().unwrap().allocated_bytes();
+    let raw_capacity = volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            forming.bars().unwrap().columns(), Some(forming.bars().unwrap().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap();
     let held = budget.committed();
     // One raw payload and one checkpoint payload, plus their headers and offsets.
     assert!((2 * MIB as u128..2 * MIB as u128 + 4096).contains(&held));
@@ -358,7 +360,9 @@ fn refolding_shared_text_counts_the_raw_and_coarse_backing_once() {
     assert_eq!(coarse.columns()[0].str_at(0).unwrap().len(), MIB);
     assert_eq!(pointer(&coarse), raw_ptr);
     assert_eq!(pointer(forming.bars().unwrap()), raw_ptr);
-    assert_eq!(forming.bars().unwrap().allocated_bytes(), raw_capacity);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            forming.bars().unwrap().columns(), Some(forming.bars().unwrap().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), raw_capacity);
     assert_eq!(forming.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(), held);
     assert_eq!((forming.reservation_bytes(), budget.committed()), (held, held));
 
@@ -368,7 +372,9 @@ fn refolding_shared_text_counts_the_raw_and_coarse_backing_once() {
     assert!(matches!(forming.refold(&mut budget), Err(VolasError::Memory(_))));
     assert_eq!(forming.open_key(), Some(0));
     assert_eq!(pointer(forming.bars().unwrap()), raw_ptr);
-    assert_eq!(forming.bars().unwrap().allocated_bytes(), raw_capacity);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            forming.bars().unwrap().columns(), Some(forming.bars().unwrap().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), raw_capacity);
     assert_eq!((forming.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(), forming.reservation_bytes()), (held, held));
     assert_eq!(budget.committed(), before);
     drop(coarse);

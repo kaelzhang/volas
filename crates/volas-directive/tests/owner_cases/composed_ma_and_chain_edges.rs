@@ -604,3 +604,52 @@ fn composite_step_declines_mama_shift_past_admitted_spread() {
 }
 
 use crate::session_fixtures as session;
+
+#[test]
+fn fast_stochastic_sma_and_ema_keep_their_distinct_smoothing_across_a_cut() {
+    use volas_core::DType;
+    use volas_directive::{LiveFrame, bind_live_frame};
+
+    let prices: Vec<f64> = [0.0, 25.0, 50.0, 75.0, 100.0, 0.0, 50.0, 25.0]
+        .into_iter().cycle().take(720).collect();
+    let data = DataFrame::new(
+        vec!["high".into(), "low".into(), "close".into()],
+        vec![Column::f64(vec![100.0; prices.len()]), Column::f64(vec![0.0; prices.len()]),
+             Column::f64(prices.clone())],
+        None,
+    ).unwrap();
+    let options = Default::default();
+    for (text, recursive) in [("stochf.d:2,3,0", false), ("stochf.d:2,3,1", true)] {
+        let mut expected = vec![None; prices.len()];
+        expected[3] = Some(50.0);
+        for row in 4..prices.len() {
+            expected[row] = Some(if recursive {
+                (expected[row - 1].unwrap() + prices[row]) * 0.5
+            } else {
+                prices[row - 2..=row].iter().sum::<f64>() / 3.0
+            });
+        }
+        let verify = |output: &Column, origin: usize| {
+            assert_eq!(output.dtype(), DType::F64);
+            for row in 0..output.len() {
+                match expected[origin + row] {
+                    Some(want) => {
+                        assert!(output.is_valid(row), "{text} at {}", origin + row);
+                        assert!((output.get_f64(row) - want).abs() < 1e-12, "{text} at {}", origin + row);
+                    }
+                    None => assert!(!output.is_valid(row) || output.get_f64(row).is_nan(), "{text} at {row}"),
+                }
+            }
+        };
+        let parsed = parse(text).unwrap();
+        verify(&exec::execute(&data, &parsed, options).unwrap(), 0);
+        let mut budget = MemoryBudget::host_default();
+        let mut live = LiveFrame::new(data.slice_data(0, 600).unwrap()).unwrap();
+        let bound = bind_live_frame(&live, &parsed).unwrap();
+        live.install_computed(text, bound, options, &mut budget).unwrap();
+        let mut tail = live.slice_rows(592, 600, &mut budget).unwrap();
+        tail.append_rows(&data.slice_data(600, 720).unwrap(), &mut budget).unwrap();
+        tail.refresh_cached(Some(text), &mut budget).unwrap();
+        verify(tail.frame().column(text).unwrap(), tail.origin());
+    }
+}

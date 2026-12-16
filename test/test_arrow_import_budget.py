@@ -84,17 +84,56 @@ _STREAM_ENTRY_BYTES = 176
 _VECTOR_HEADER_BYTES = 3 * np.dtype(np.intp).itemsize
 
 
-def _stream_directory_bytes(width, batches=1):
-    slots = 1 << (batches - 1).bit_length()
-    return slots * _VECTOR_HEADER_BYTES + batches * width * _STREAM_ENTRY_BYTES
+def _schema_and_build_bytes(width, name_bytes, nested_type_bytes=0):
+    word = np.dtype(np.intp).itemsize
+    field_object = 112  # String, Arrow DataType, metadata map, ID, and flags.
+    column = 96
+    builder = 112  # C tag plus the union of Column and the writer with validity.
+    holders = 2 * word + width * (field_object + 3 * word)
+    return holders + width * (3 * word + column + builder) + 2 * name_bytes + nested_type_bytes
+
+
+def _stream_directory_bytes(width, batches=1, *, name_bytes=None, nested_type_bytes=0):
+    slots = 0 if batches == 0 else 1 << (batches - 1).bit_length()
+    entries = max(1, batches) * width * _STREAM_ENTRY_BYTES
+    return (slots * _VECTOR_HEADER_BYTES + entries
+            + _schema_and_build_bytes(width, width if name_bytes is None else name_bytes, nested_type_bytes))
 
 
 def test_a_single_borrowed_stream_column_prices_its_directory():
     source = pa.table({"one": [1.0]})
-    peak = _stream_directory_bytes(1)
-    with pytest.raises(ValueError, match=f"would materialize {peak} bytes, over max_bytes=0"):
+    lower = _stream_directory_bytes(1, 0, name_bytes=len("one"))
+    peak = _stream_directory_bytes(1, name_bytes=len("one"))
+    with pytest.raises(ValueError, match=f"would materialize {lower} bytes, over max_bytes=0"):
         volas.DataFrame.from_arrow(source, max_bytes=0)
     assert volas.DataFrame.from_arrow(source, max_bytes=peak)["one"].to_list() == [1.0]
+
+
+@pytest.mark.parametrize("name", ["x", "long" * 1024])
+@pytest.mark.parametrize("with_rows", [False, True])
+def test_stream_accounts_for_owned_schema_and_excludes_borrowed_values(name, with_rows):
+    schema = pa.schema([(name, pa.float64())])
+    rows = 4000 if with_rows else 0
+    batch = pa.RecordBatch.from_arrays([pa.array([3.25] * rows, type=pa.float64())], schema=schema)
+    pulls = []
+
+    def source():
+        def batches():
+            pulls.append("pull")
+            yield batch
+
+        return pa.RecordBatchReader.from_batches(schema, batches())
+
+    empty_peak = _stream_directory_bytes(1, 0, name_bytes=len(name))
+    with pytest.raises(ValueError, match=f"would materialize {empty_peak} bytes, over max_bytes=200"):
+        volas.DataFrame.from_arrow(source(), max_bytes=200)
+    assert pulls == []
+    peak = _stream_directory_bytes(1, int(with_rows), name_bytes=len(name))
+    with pytest.raises(ValueError, match=f"would materialize {peak} bytes, over max_bytes={peak - 1}"):
+        volas.DataFrame.from_arrow(source(), max_bytes=peak - 1)
+    result = volas.DataFrame.from_arrow(source(), max_bytes=peak)
+    assert result.columns == [name]
+    assert result[name].to_list() == [3.25] * rows
 
 
 def _check_early_null_stream_refusal(output):
@@ -154,7 +193,7 @@ def test_a_small_dictionary_expanding_past_the_host_is_refused(copy, call, missi
     out = _guarded(_PRELUDE + f"\nmask = {mask}\n" + _DICTIONARY + f"refused(lambda: {call.format(copy=copy)})")
     expected = _EXPANDED - (1 << 20) + (1 << 17) if missing else _EXPANDED
     if call.startswith("volas.DataFrame"):
-        expected += _stream_directory_bytes(1)
+        expected += _stream_directory_bytes(1, nested_type_bytes=2 * 24)
     assert "refused:" in out and _over_host(expected) in out, out
 
 
@@ -232,7 +271,8 @@ _IMPORTS = {
                          ids=["int", "int64", "uint8", "0-d", "__index__"])
 def test_max_bytes_is_read_by_the_integer_protocol(entry, count):
     peak = 16 + (_stream_directory_bytes(1) if entry == "frame" else 0)
-    with pytest.raises(ValueError, match=f"would materialize {peak} bytes, over max_bytes=15"):
+    rejected = _stream_directory_bytes(1, 0) if entry == "frame" else peak
+    with pytest.raises(ValueError, match=f"would materialize {rejected} bytes, over max_bytes=15"):
         _IMPORTS[entry](count)
     assert len(_IMPORTS[entry](peak)) == 2
 
@@ -282,3 +322,164 @@ def test_arrow_null_dictionary_promotions_and_temporal_values():
         assert frame["decimal"].to_list() == [1.25, volas.NA, -2.5]
         times = frame["time"].to_numpy().view("int64")
         np.testing.assert_array_equal(times, [1_000_000, -(1 << 63), -2_000_000])
+
+
+def test_chunked_constructor_pulls_each_validated_input_only_once(monkeypatch):
+    class CapturedChunk:
+        def __init__(self, value):
+            self.values = pa.array([value], type=pa.float64())
+            self.exports = 0
+
+        def __arrow_c_array__(self):
+            self.exports += 1
+            assert self.exports == 1
+            return self.values.__arrow_c_array__()
+
+    class ChunkedArray:
+        def __init__(self, values):
+            self.chunks = [CapturedChunk(v) for v in values]
+            self.num_chunks = len(values)
+            self.type = pa.float64()
+            self.pulls = []
+
+        def __len__(self):
+            return self.num_chunks
+
+        def chunk(self, position):
+            self.pulls.append(position)
+            return self.chunks[position]
+
+    values = [3.25, -7.5, 0.125] * 12
+    source = ChunkedArray(values)
+    monkeypatch.setattr(pa, "ChunkedArray", ChunkedArray)
+    frame = volas.DataFrame({"value": source})
+    assert frame["value"].to_list() == values
+    assert source.pulls == list(range(len(values)))
+    assert [chunk.exports for chunk in source.chunks] == [1] * len(values)
+
+
+def test_pandas_arrow_requote_reports_proven_change_before_exhausted_capacity(host_cap_library):
+    from test.host_cap import run_capped
+
+    status, _, stderr, _, killed = run_capped("""
+        import numpy as np
+        import pandas as pd
+        import pyarrow as pa
+        import pytest
+        from unittest.mock import patch
+
+        class Source:
+            def __init__(self, chunks):
+                self.chunks = chunks
+                self.type = pa.bool_()
+                self.num_chunks = len(chunks)
+                self.pulls = []
+
+            def __len__(self):
+                return sum(map(len, self.chunks))
+
+            def chunk(self, i):
+                self.pulls.append(i)
+                return self.chunks[i]
+
+        def fixture(rows):
+            values = np.arange(rows)
+            bools = values % 2 == 0
+            pdf = pd.DataFrame({"a": values.astype("float64"), "b": pd.array(bools, dtype="bool[pyarrow]")})
+            return pdf, bools, Source([pa.array(bools, type=pa.bool_())])
+
+        rows, changed_chunks = 800, 64
+        pdf, bools, original = fixture(rows)
+        changed = Source([pa.array(piece, type=pa.bool_()) for piece in np.array_split(bools, changed_chunks)])
+        assert rows * 8 + changed_chunks * 192 > cap
+        calls = []
+
+        def convert(self, type=None):
+            calls.append(self)
+            return original if len(calls) == 1 else changed
+
+        with patch.object(pd.arrays.ArrowExtensionArray, "__arrow_array__", convert):
+            with pytest.raises(ValueError, match="Arrow values changed their memory use"):
+                volas.DataFrame.from_pandas(pdf)
+        assert len(calls) == 2
+        assert original.pulls == [0] and changed.pulls == []
+        assert pdf["a"].iloc[-1] == rows - 1
+
+        original.pulls.clear()
+        with patch.object(pd.arrays.ArrowExtensionArray, "__arrow_array__", lambda self: original):
+            restored = volas.DataFrame.from_pandas(pdf)
+        assert original.pulls == [0]
+        assert restored["b"].to_numpy().tolist() == bools.tolist()
+        assert restored["a"].to_numpy().tolist() == list(map(float, range(rows)))
+
+        too_large, _, unchanged = fixture(1950)
+        with patch.object(pd.arrays.ArrowExtensionArray, "__arrow_array__", lambda self: unchanged):
+            with pytest.raises(MemoryError):
+                volas.DataFrame.from_pandas(too_large)
+        assert too_large["a"].iloc[-1] == 1949
+    """, host_cap_library, pages=16_384 // os.sysconf("SC_PAGE_SIZE"))
+    assert status == 0 and not killed, stderr
+
+
+def test_null_membership_refunds_released_chunks_but_uint64_probes_need_their_directory(host_cap_library):
+    from test.host_cap import run_capped
+
+    status, _, stderr, _, killed = run_capped("""
+        import numpy as np
+        import pyarrow as pa
+        import pytest
+
+        # The 49 descriptors use 9408 bytes. Their largest growth keeps old
+        # and new directories alive, which fits before probes are built.
+        chunks, rows = 49, 20
+        frame = volas.DataFrame({"x": np.zeros(7000, dtype=np.bool_)})
+        null = pa.chunked_array([pa.nulls(rows)] * chunks)
+        uint = pa.chunked_array([pa.array([0] * rows, type=pa.uint64())] * chunks)
+        assert chunks * 192 + chunks * rows * 8 > cap
+        for probe in (pa.nulls(chunks * rows), null):
+            for result in (frame["x"].isin(probe), frame.isin(probe)["x"]):
+                assert len(result) == 7000
+                endpoints = (result.iat[0], result.iat[-1])
+                assert all(isinstance(value, np.bool_) and value.item() is False for value in endpoints)
+                assert not result.any()
+        small = volas.DataFrame({"x": [0, 1, None]})
+        assert small["x"].isin(uint.combine_chunks()).to_list() == [True, False, False]
+        with pytest.raises(MemoryError, match="isin values"):
+            small["x"].isin(uint)
+        with pytest.raises(MemoryError, match="isin values"):
+            small.isin(uint)
+    """, host_cap_library, pages=16_384 // os.sysconf("SC_PAGE_SIZE"))
+    assert status == 0 and not killed, stderr
+
+
+def test_frame_from_multi_chunk_table():
+    chunked = pa.table({"v": pa.chunked_array([[1, 2], [3, 4]])})
+    assert volas.DataFrame.from_arrow(chunked)["v"].to_list() == [1, 2, 3, 4]
+
+
+def test_frame_arrow_nullable_roundtrip():
+    df = volas.DataFrame({"a": [1, None, 3], "b": ["x", None, "z"]})
+    back = volas.DataFrame.from_arrow(pa.table(df))
+    assert back["a"].to_list() == [1, volas.NA, 3]
+    assert back["b"].to_list() == ["x", volas.NA, "z"]
+
+def test_arrow_standalone_cap_and_caller_budget_its_copy_differently(host_cap_library):
+    from test.host_cap import run_capped
+
+    status, _, errors, _, killed = run_capped("""
+        import numpy as np
+        import pyarrow as pa
+        import pytest
+
+        values = np.arange(cap // 8 + 1, dtype=np.int64)
+        assert values.nbytes > cap
+        arrow = pa.array(values)
+        with pytest.raises(ValueError, match="over the host's physical memory"):
+            volas.Series.from_arrow(arrow, copy=True)
+        with pytest.raises(MemoryError):
+            volas.DataFrame({"x": arrow})
+        borrowed = volas.Series.from_arrow(arrow, copy=False)
+        assert len(borrowed) == len(values)
+        assert (borrowed.iat[0], borrowed.iat[-1]) == (0, len(values) - 1)
+    """, host_cap_library, pages=1)
+    assert status == 0 and not killed, errors

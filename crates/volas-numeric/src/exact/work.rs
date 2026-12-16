@@ -23,21 +23,23 @@ fn charge(counter: &'static LocalKey<Cell<Option<(usize, usize)>>>, visits: usiz
     });
 }
 
-fn measure<T>(
+pub(crate) fn measure<T>(
     counter: &'static LocalKey<Cell<Option<(usize, usize)>>>,
     limit: usize,
     f: impl FnOnce() -> T,
 ) -> (T, usize) {
-    counter.set(Some((0, limit)));
-    struct Reset(&'static LocalKey<Cell<Option<(usize, usize)>>>);
+    struct Reset {
+        counter: &'static LocalKey<Cell<Option<(usize, usize)>>>,
+        previous: Option<(usize, usize)>,
+    }
     impl Drop for Reset {
         fn drop(&mut self) {
-            self.0.set(None);
+            self.counter.set(self.previous);
         }
     }
-    let _reset = Reset(counter);
+    let _reset = Reset { counter, previous: counter.replace(Some((0, limit))) };
     let out = f();
-    let (used, _) = counter.replace(None).unwrap();
+    let (used, _) = counter.get().unwrap();
     (out, used)
 }
 

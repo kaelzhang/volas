@@ -487,33 +487,30 @@ impl IndicatorKernel {
         let (tag, real) = match *self {
             Self::Smoothing(codec) => {
                 let (rule, period) = codec.parameters();
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[..2].copy_from_slice(&[usize::from(rule), period]);
                 (1.0, 0.0)
             }
             Self::Volatility(codec) => {
-                let (kind, atr, ema, mult) = codec.parameters().map_err(|error| match error {
-                    VolasError::Value(ref message) if message == crate::missing::ROLLING_WINDOW_ERR => invalid_state(),
-                    error => error,
-                })?;
+                let (kind, atr, ema, mult) = codec.parameters()?;
                 args[..3].copy_from_slice(&[kind, atr, ema]);
                 (2.0, mult)
             }
             Self::MovingAverage(stage) => {
                 let (period, matype) = stage.parameters();
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[..2].copy_from_slice(&[period, matype]);
                 (3.0, 0.0)
             }
             Self::Bollinger { period, times, line } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 if !times.is_finite() { return Err(VolasError::Value("invalid Bollinger multiplier".into())); }
                 args[0] = period;
                 args[1] = match line { BollLine::Upper => 0, BollLine::Lower => 1, BollLine::Width => 2 };
                 (4.0, times)
             }
             Self::WindowReduction { period, reduction } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 let (operation, parameter) = ring::reduction_parameters(reduction).ok_or_else(|| {
                     VolasError::Value("unsupported indicator window reduction".into())
                 })?;
@@ -540,7 +537,7 @@ impl IndicatorKernel {
             }
             Self::GainLoss(codec) => {
                 let (period, cmo) = codec.parameters();
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[..2].copy_from_slice(&[period, usize::from(cmo)]);
                 (9.0, 0.0)
             }
@@ -549,30 +546,31 @@ impl IndicatorKernel {
                 if second && !line.has_pair() {
                     return Err(VolasError::Value("Hilbert projection has one line".into()));
                 }
-                let bits = slow.to_bits();
-                args[..4].copy_from_slice(&[kind, usize::from(second), bits as u32 as usize, (bits >> 32) as usize]);
+                let [low, high] = volas_numeric::state_words::split_u64(slow.to_bits());
+                args[..4].copy_from_slice(&[kind, usize::from(second), low as usize, high as usize]);
                 (10.0, fast)
             }
             Self::MovingAverageDifference { fast, slow, signal, histogram } => {
                 let (fast_period, fast_kind) = fast.parameters();
                 let (slow_period, slow_kind) = slow.parameters();
                 let (signal_period, signal_kind) = signal.map_or((0, 0), MaStage::parameters);
-                for period in [fast_period, slow_period] { crate::column_kernel::period(period)?; }
-                if histogram && signal.is_none() || signal.is_some() && signal_period == 0 { return Err(invalid_state()); }
+                for period in [fast_period, slow_period] { crate::admission::validate_period(period)?; }
+                if signal.is_some() { crate::admission::validate_period(signal_period)?; }
+                if histogram && signal.is_none() { return Err(invalid_state()); }
                 args[..7].copy_from_slice(&[fast_period, fast_kind, slow_period, slow_kind,
                     signal_period, signal_kind, usize::from(histogram)]);
                 (12.0, 0.0)
             }
             Self::Rsv { period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[0] = period;
                 args[8] = 1;
                 (13.0, 0.0)
             }
             Self::Stochastic { period, stages, rsi_period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 if let Some(rsi_period) = rsi_period {
-                    crate::column_kernel::period(rsi_period)?;
+                    crate::admission::validate_period(rsi_period)?;
                 }
                 if stages[0].is_none() && stages[1].is_some() { return Err(invalid_state()); }
                 args[0] = period;
@@ -581,20 +579,20 @@ impl IndicatorKernel {
                 args[3] = stages.iter().flatten().count();
                 for (i, stage) in stages.into_iter().flatten().enumerate() {
                     let (period, kind) = stage.parameters();
-                    crate::column_kernel::period(period)?;
+                    crate::admission::validate_period(period)?;
                     args[4 + i * 2..6 + i * 2].copy_from_slice(&[period, kind]);
                 }
                 (13.0, 0.0)
             }
             Self::StochasticMomentum { period, smoothing, signal } => {
                 for period in [Some(period), Some(smoothing), signal].into_iter().flatten() {
-                    crate::column_kernel::period(period)?;
+                    crate::admission::validate_period(period)?;
                 }
                 args[..3].copy_from_slice(&[period, smoothing, signal.unwrap_or(0)]);
                 (15.0, 0.0)
             }
             Self::Tillson { period, vfactor } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 if !vfactor.is_finite() { return Err(VolasError::Value("indicator parameters must be finite".into())); }
                 args[0] = period;
                 (16.0, vfactor)
@@ -602,7 +600,7 @@ impl IndicatorKernel {
             Self::TrueRange => (17.0, 0.0),
             Self::Macd { fast, slow, signal, histogram } => {
                 for period in [Some(fast), Some(slow), signal].into_iter().flatten() {
-                    crate::column_kernel::period(period)?;
+                    crate::admission::validate_period(period)?;
                 }
                 if fast > slow || histogram && signal.is_none() {
                     return Err(VolasError::Value("invalid MACD configuration".into()));
@@ -617,7 +615,7 @@ impl IndicatorKernel {
             Self::BalanceOfPower => (23.0, 0.0),
             Self::Kdj { period_rsv, period_k, period_d, init, line } => {
                 for period in [period_rsv, period_k, period_d] {
-                    crate::column_kernel::period(period)?;
+                    crate::admission::validate_period(period)?;
                 }
                 if !init.is_finite() { return Err(VolasError::Value("invalid KDJ seed".into())); }
                 let line = match line { KdjLine::K => 0, KdjLine::D => 1, KdjLine::J => 2 };
@@ -626,24 +624,24 @@ impl IndicatorKernel {
             }
             Self::ConnorsRsi { rsi_len, streak_len, rank_len } => {
                 for period in [rsi_len, streak_len, rank_len] {
-                    crate::column_kernel::period(period)?;
+                    crate::admission::validate_period(period)?;
                 }
                 rank_len.checked_add(2).ok_or_else(capacity_error)?;
                 args[..3].copy_from_slice(&[rsi_len, streak_len, rank_len]);
                 (25.0, 0.0)
             }
             Self::ExtremeIndex { period, maximum } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[..2].copy_from_slice(&[period, usize::from(maximum)]);
                 (26.0, 0.0)
             }
             Self::Correlation { period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[0] = period;
                 (f64::from(TAG_CORRELATION), 0.0)
             }
             Self::StandardDeviation { period, multiplier } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 if !multiplier.is_finite() {
                     return Err(VolasError::Value("invalid standard deviation multiplier".into()));
                 }
@@ -652,7 +650,7 @@ impl IndicatorKernel {
             }
             Self::LaggedMomentum { period, metric } => {
                 if !matches!(metric, crate::raw::indicators::Momentum::Change) {
-                    crate::column_kernel::period(period)?;
+                    crate::admission::validate_period(period)?;
                 }
                 period.checked_add(1).ok_or_else(capacity_error)?;
                 let metric = match metric {
@@ -689,13 +687,13 @@ impl IndicatorKernel {
                 (32.0, limit)
             }
             Self::WilliamsR { period } | Self::CenterOfGravity { period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[0] = period;
                 let tag = if matches!(self, Self::WilliamsR { .. }) { 33.0 } else { 34.0 };
                 (tag, 0.0)
             }
             Self::HistoricalVolatility { period, annualization } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 if !annualization.is_finite() {
                     return Err(VolasError::Value("invalid historical volatility annualization".into()));
                 }
@@ -718,34 +716,34 @@ impl IndicatorKernel {
                 (f64::from(TAG_LINEAR_REGRESSION), 0.0)
             }
             Self::ElderForce { period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[0] = period;
                 (37.0, 0.0)
             }
             Self::VolumeWeightedAverage { period } | Self::DetrendedPrice { period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[0] = period;
                 let tag = if matches!(self, Self::VolumeWeightedAverage { .. }) { 38.0 } else { 39.0 };
                 (tag, 0.0)
             }
             Self::Directional { line, period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[..2].copy_from_slice(&[line.tag(), period]);
                 (14.0, 0.0)
             }
             Self::CommodityChannel { period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[0] = period;
                 (40.0, 0.0)
             }
             Self::RelativeVigor { period, signal } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 period.checked_add(3 + 3 * usize::from(signal)).ok_or_else(capacity_error)?;
                 args[..2].copy_from_slice(&[period, usize::from(signal)]);
                 (41.0, 0.0)
             }
             Self::ChaikinMoneyFlow { period } | Self::VolumeRatio { period } | Self::MoneyFlowIndex { period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 self.rolling().and_then(Rolling::window).ok_or_else(capacity_error)?;
                 args[0] = period;
                 let tag = match self {
@@ -756,36 +754,36 @@ impl IndicatorKernel {
                 (tag, 0.0)
             }
             Self::Coppock { period, long, short } => {
-                for value in [period, long, short] { crate::column_kernel::period(value)?; }
+                for value in [period, long, short] { crate::admission::validate_period(value)?; }
                 self.rolling().and_then(Rolling::window).ok_or_else(capacity_error)?;
                 args[..3].copy_from_slice(&[period, long, short]);
                 (44.0, 0.0)
             }
             Self::MassIndex { period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[0] = period;
                 (46.0, 0.0)
             }
             Self::Kst => (47.0, 0.0),
             Self::Tsi { long, short } => {
-                crate::column_kernel::period(long)?;
-                crate::column_kernel::period(short)?;
+                crate::admission::validate_period(long)?;
+                crate::admission::validate_period(short)?;
                 args[..2].copy_from_slice(&[long, short]);
                 (48.0, 0.0)
             }
             Self::Trix { period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[0] = period;
                 (49.0, 0.0)
             }
             Self::AccelerationBand { period, upper } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 args[..2].copy_from_slice(&[period, usize::from(upper)]);
                 (50.0, 0.0)
             }
             Self::IntradayMomentum { period } | Self::EaseOfMovement { period }
             | Self::WilliamsVariableAccumulationDistribution { period } | Self::Beta { period } => {
-                crate::column_kernel::period(period)?;
+                crate::admission::validate_period(period)?;
                 self.rolling().and_then(Rolling::window).ok_or_else(capacity_error)?;
                 args[0] = period;
                 let tag = match self {
@@ -797,7 +795,7 @@ impl IndicatorKernel {
                 (tag, 0.0)
             }
             Self::UltimateOscillator { periods } => {
-                for period in periods { crate::column_kernel::period(period)?; }
+                for period in periods { crate::admission::validate_period(period)?; }
                 self.rolling().and_then(Rolling::window).ok_or_else(capacity_error)?;
                 args[..3].copy_from_slice(&periods);
                 (53.0, 0.0)
@@ -808,6 +806,7 @@ impl IndicatorKernel {
                 (11.0, 0.0)
             }
             Self::Increase { repeat, direction } => {
+                crate::admission::validate_period(repeat)?;
                 let dir = match direction.signum() {
                     1 => 1,
                     -1 => 2,

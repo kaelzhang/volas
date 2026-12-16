@@ -89,7 +89,7 @@ pub(crate) struct PandasColumnPlan<'py> {
 /// How a planned pandas object is read.
 enum PandasRead<'py> {
     /// An Arrow-backed array exposes its original physical validity.
-    Arrow { values: Bound<'py, PyAny> },
+    Arrow { values: Bound<'py, PyAny>, input: crate::arrow::OwnedArrowInput },
     Categorical { categories: Box<PandasColumnPlan<'py>> },
     SparseMissing { values: Bound<'py, PyUntypedArray>, count: usize, materializes: Materializes, fill_nan: bool },
     Datetime,
@@ -105,13 +105,15 @@ enum PandasRead<'py> {
 
 impl<'py> PandasColumnPlan<'py> {
     /// Plan a pandas Series, Index or extension array through the same reader in every entry point.
-    pub(crate) fn for_array_like(obj: &Bound<'py, PyAny>, mode: Option<FloatNaNMode>) -> PyResult<Option<Self>> {
+    pub(crate) fn for_array_like(
+        obj: &Bound<'py, PyAny>, mode: Option<FloatNaNMode>, budget: &MemoryBudget,
+    ) -> PyResult<Option<Self>> {
         let Some(pd) = crate::array_like::loaded_module(obj.py(), "pandas")? else { return Ok(None) };
         if !is_pandas_input(&pd, obj)? {
             return Ok(None);
         }
         let is_index = obj.is_instance(&pd.getattr("Index")?)?;
-        Self::inspect(&PandasInspectCtx::new(&pd)?, obj, is_index, mode).map(Some)
+        Self::inspect(&PandasInspectCtx::new(&pd)?, obj, is_index, mode, budget).map(Some)
     }
 
     /// A Python-backed nullable string array returns an existing scalar through
@@ -145,12 +147,14 @@ impl<'py> PandasColumnPlan<'py> {
 
     fn inspect(
         ctx: &PandasInspectCtx<'py>, obj: &Bound<'py, PyAny>, is_index: bool, mode: Option<FloatNaNMode>,
+        budget: &MemoryBudget,
     ) -> PyResult<Self> {
-        Self::inspect_at(ctx, obj, is_index, mode, CoerceDepth::ROOT)
+        Self::inspect_at(ctx, obj, is_index, mode, CoerceDepth::ROOT, budget)
     }
 
     fn inspect_at(
         ctx: &PandasInspectCtx<'py>, obj: &Bound<'py, PyAny>, is_index: bool, mode: Option<FloatNaNMode>, depth: CoerceDepth,
+        budget: &MemoryBudget,
     ) -> PyResult<Self> {
         let source = if is_index {
             "pandas Index"
@@ -172,7 +176,7 @@ impl<'py> PandasColumnPlan<'py> {
         } else {
             FloatNaNMode::Preserve
         });
-        let (budget, read, text, layout) = Self::inspect_read(ctx, obj, &read_dtype, (source, is_index), mode, depth)?;
+        let (budget, read, text, layout) = Self::inspect_read(ctx, obj, &read_dtype, (source, is_index), mode, depth, budget)?;
         let contract = PlannedSource::new(source, layout, budget).typed(obj).with_mode(mode);
         let contract = match text {
             Some(text) => contract.with_text(text),
@@ -192,6 +196,7 @@ impl<'py> PandasColumnPlan<'py> {
         (source, is_index): (&str, bool),
         mode: FloatNaNMode,
         depth: CoerceDepth,
+        budget: &MemoryBudget,
     ) -> PyResult<(ColumnBudget, PandasRead<'py>, Option<u128>, Layout)> {
         let declared = declared_cells(obj)?;
         let len = declared.unwrap_or(0);
@@ -204,14 +209,22 @@ impl<'py> PandasColumnPlan<'py> {
         }
 
         let arrow_type = dtype.getattr_opt("pyarrow_dtype")?;
-        let arrow_string = dtype.getattr_opt("storage")?.is_some_and(|storage| {
-            storage.extract::<String>().is_ok_and(|storage| storage == "pyarrow")
-        });
-        if dtype.is_instance(&ctx.arrow_dtype_cls)? || arrow_string {
+        let is_arrow_dtype = dtype.is_instance(&ctx.arrow_dtype_cls)?;
+        let arrow_string = if is_arrow_dtype {
+            match &arrow_type {
+                Some(expected) => arrow_materializes(expected)?.dtype() == Some(DType::Utf8),
+                None => false,
+            }
+        } else {
+            dtype.getattr_opt("storage")?.is_some_and(|storage| {
+                storage.extract::<String>().is_ok_and(|storage| storage == "pyarrow")
+            })
+        };
+        if is_arrow_dtype || arrow_string {
             if arrow_string {
                 // An owned string column needs its offsets even before pricing text or NA.
                 let offsets = crate::sequence::str_column_bytes(len, 0, false);
-                volas_core::admit_bytes(len, offsets, "column values").map_err(pyerr)?;
+                budget.check_transient(len, offsets, "column values").map_err(pyerr)?;
             }
             // The protocol shares the existing Arrow data. Keep that object to
             // recognize an unchanged source at materialization.
@@ -228,17 +241,18 @@ impl<'py> PandasColumnPlan<'py> {
             if actual != len {
                 return Err(crate::errors::val_err(format!("{source} has {actual} Arrow rows but declares {len}")));
             }
-            let budget = crate::arrow::owned_column_budget(&values, mode)?;
-            return Ok((budget, PandasRead::Arrow { values }, None, Layout::Any));
+            let (input, price) = crate::arrow::inspect_owned_arrow(&values, mode, budget, None)?;
+            return Ok((price, PandasRead::Arrow { values, input }, None, Layout::Any));
         }
 
         if dtype.is_instance(&ctx.categorical_dtype_cls)? {
             let categories = dtype.getattr("categories")?;
-            let categories = Box::new(Self::inspect_at(ctx, &categories, true, Some(mode), depth.descend()?)?);
+            let categories = Box::new(Self::inspect_at(ctx, &categories, true, Some(mode), depth.descend()?, budget)?);
             let category = categories.budget();
             let retained = category.dtype().map_or(n + mask_bytes(len), |dtype| nullable_bytes(dtype, len));
             let peak = gather_slots(len).saturating_add(category.peak.max(category.retained.saturating_add(retained)));
-            let budget = ColumnBudget::owned(len, peak, retained, category.materializes);
+            let mut budget = ColumnBudget::owned(len, peak, retained, category.materializes);
+            budget.held = category.held;
             return Ok((budget, PandasRead::Categorical { categories }, None, Layout::Any));
         }
 
@@ -462,7 +476,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
         let contract = self.contract.within(sub_budget).with_column_name(column_name);
         let planned = Some(&contract);
         match self.read {
-            PandasRead::Arrow { values } => {
+            PandasRead::Arrow { values, input } => {
                 const CONVERSION: &str = "__arrow_array__()";
                 let current = pandas_array(&self.obj)?.call_method0("__arrow_array__")?;
                 if !current.is(&values) {
@@ -473,19 +487,14 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                         return Err(contract.changed_dtype());
                     }
                     contract.check_rows(current.len()?)?;
-                    let planned = contract.budget();
-                    let current_budget = crate::arrow::owned_column_budget(&current, contract.mode())?;
-                    if current_budget.peak > planned.peak || current_budget.retained > planned.retained {
-                        return Err(crate::errors::val_err(format!(
-                            "{} Arrow values changed their memory use after admission", contract.source()
-                        )));
-                    }
+                    drop(input);
+                    let (input, _) = crate::arrow::inspect_owned_arrow(
+                        &current, contract.mode(), &budget, Some((contract.budget(), contract.source())),
+                    )?;
+                    input.build(current.py(), contract.mode(), &mut budget, "Arrow import")
+                } else {
+                    input.build(values.py(), contract.mode(), &mut budget, "Arrow import")
                 }
-                crate::arrow::column_from_arrow_obj_in_budget(
-                    &current,
-                    volas_arrow::BudgetImportOptions { copy: true, nan_to_na: contract.mode() },
-                    &mut budget,
-                )
             }
             PandasRead::Categorical { categories } => {
                 let array = pandas_array(&self.obj)?;

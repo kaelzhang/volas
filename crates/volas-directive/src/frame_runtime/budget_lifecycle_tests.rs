@@ -407,8 +407,7 @@ fn compact_to_counts_staged_checkpoints_across_multiple_recursive_columns() {
     };
 
     let mut stage_budget = MemoryBudget::host_default();
-    let (cp, anchors) = crate::replay::stage_checkpoint_for_retention_in(
-        &both_unanchored,
+    let (cp, anchors) = both_unanchored.stage_checkpoint_for_retention_in(
         "ema5",
         head,
         head,
@@ -503,8 +502,7 @@ fn slice_rows_in_budget_counts_staged_checkpoints_across_multiple_recursive_colu
 
     let sample = make_both_unanchored();
     let mut stage_budget = MemoryBudget::host_default();
-    let (cp, anchors) = crate::replay::stage_checkpoint_for_retention_in(
-        &sample,
+    let (cp, anchors) = sample.stage_checkpoint_for_retention_in(
         "ema5",
         head - 1,
         head,
@@ -540,8 +538,7 @@ fn compact_to_counts_live_checkpoints_during_final_slice_admission() {
     install_unanchored_ema(&mut unanchored, "ema5_b");
 
     let mut stage_budget = MemoryBudget::host_default();
-    let (cp1, _) = crate::replay::stage_checkpoint_for_retention_in(
-        &unanchored,
+    let (cp1, _) = unanchored.stage_checkpoint_for_retention_in(
         "ema5",
         head - 1,
         head,
@@ -549,8 +546,7 @@ fn compact_to_counts_live_checkpoints_during_final_slice_admission() {
     )
     .unwrap()
     .expect("unanchored ema must stage a retention checkpoint");
-    let (cp2, _) = crate::replay::stage_checkpoint_for_retention_in(
-        &unanchored,
+    let (cp2, _) = unanchored.stage_checkpoint_for_retention_in(
         "ema5_b",
         head - 1,
         head,

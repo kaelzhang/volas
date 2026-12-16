@@ -379,6 +379,7 @@ pub fn mike(
     let current = [(0, 0)];
     match line {
         MikeLine::StrongR | MikeLine::StrongS => {
+            crate::validate_f64_inputs_in_range(&[close], 0..close.len(), origin)?;
             evaluate([high, low], warmup(n), origin, options, budget, |[high, low], workspace| {
                 let len = high.len();
                 let peak = (len as u128 * 24).max(len as u128 * 16 + len.min(n) as u128 * 16);
@@ -631,6 +632,5 @@ fn volatility(
     inputs: [&Column; 3], codec: raw::VolatilityCodec, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     use crate::resume::{IndicatorCodec, IndicatorKernel};
-    codec.parameters()?;
     IndicatorCodec::new(IndicatorKernel::Volatility(codec), options)?.column(&inputs, 0, budget)
 }

@@ -70,7 +70,7 @@ pub enum WindowMetric {
     Last,
     /// Empirical quantile at `q` in `[0, 1]` using `interpolation`.
     Quantile { q: f64, interpolation: QuantileInterpolation },
-    /// Rank of the current element within the window.
+    /// Rank of the last row in the clipped window, published at the output label.
     Rank { method: RankMethod, ascending: bool, pct: bool },
 }
 
@@ -830,7 +830,7 @@ impl WindowMetric {
                         x,
                         window,
                         minimum,
-                        |tree, _| super::sorted_quantile(tree, q, interpolation),
+                        |tree, _| interpolation.project_sorted(tree.len(), q, |rank| tree.select(rank)),
                         out,
                         storage,
                     ),

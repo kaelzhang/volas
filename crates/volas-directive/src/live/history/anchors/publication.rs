@@ -4,13 +4,8 @@ impl Anchors {
     /// Publish a sorted pass in bounded banks.
     #[doc(hidden)]
     pub fn keep_all_in(&self, checkpoints: Vec<Checkpoint>, budget: &mut MemoryBudget) -> Result<()> { self.keep_all_after_in(checkpoints, budget, false, false, |_, _| Ok(())) }
-    /// Publish an already admitted anchor, retaining its bank.
-    #[doc(hidden)]
-    pub fn keep_ref_in(&self, point: CheckpointRef, budget: &mut MemoryBudget) -> Result<()> {
-        self.keep_ref_after(point, budget, false, |_| Ok(()))
-    }
-
-    pub(in crate::live::history) fn keep_ref_after(
+    #[cfg(test)]
+    pub(crate) fn keep_ref_after(
         &self, point: CheckpointRef, budget: &mut MemoryBudget, track_live: bool,
         commit: impl FnOnce(u128) -> Result<()>,
     ) -> Result<()> {
@@ -18,9 +13,12 @@ impl Anchors {
             return Ok(());
         }
         let incoming = AnchorStore::from_reference(point);
-        let mut memory = CheckpointMemory::new(Some(budget));
-        incoming.index().visit_allocations(&mut memory);
-        let uncredited = incoming.index().retained_bytes()?.saturating_sub(memory.total()?);
+        let credited = {
+            let mut memory = CheckpointMemory::new(budget, Some(budget));
+            incoming.index().visit_allocations(&mut memory);
+            memory.total()?
+        };
+        let uncredited = incoming.index().retained_bytes(budget)?.saturating_sub(credited);
         let owner = if self.held.get().is_none() { StateShare::<StateLock<Publication>>::cold_allocation_layout().size() as u128 } else { 0 };
         budget.check_transient(1, uncredited + owner, "anchor publication")?;
         self.publish_after(budget, true, track_live, |_, _| Ok(incoming), |_, growth| commit(growth))
@@ -34,6 +32,7 @@ impl Anchors {
         self.keep_all_after_in(incoming, budget, track_live, false, |peak, _| commit(peak))
     }
 
+    #[cfg(test)]
     pub(in crate::live::history) fn keep_all_with_growth(
         &self, points: Vec<Checkpoint>, budget: &mut MemoryBudget,
         commit: impl FnOnce(u128) -> Result<()>,
@@ -47,7 +46,7 @@ impl Anchors {
     ) -> Result<T> {
         if incoming.is_empty() { return commit(0, 0); }
         if !incoming.windows(2).all(|pair| pair[0].at <= pair[1].at) {
-            let payload = if staged { 0 } else { points_resident(incoming.iter(), false)? };
+            let payload = if staged { 0 } else { points_resident(incoming.iter(), false, budget)? };
             let resident = incoming.capacity() as u128 * size_of::<Checkpoint>() as u128 + payload;
             let count = incoming.len();
             let bytes = count as u128 * size_of::<(usize, Checkpoint)>() as u128;
@@ -64,7 +63,7 @@ impl Anchors {
         }
         let single = incoming.len() == 1;
         self.publish_after(budget, single, track_live, |current, budget| {
-            AnchorStore::from_points_in(incoming, current.index().retained_bytes()?, staged, budget)
+            AnchorStore::from_points_in(incoming, current.index().retained_bytes(budget)?, staged, budget)
         }, commit)
     }
 
@@ -85,25 +84,26 @@ impl Anchors {
             &mut *locked
         };
         let current = held.read();
-        let prior_bytes = if track_live { current.index().retained_bytes()? } else { 0 };
+        let prior_bytes = if track_live { current.index().retained_bytes(budget)? } else { 0 };
         let finish = |peak: u128| commit(peak, peak.saturating_sub(prior_bytes) + memo_growth);
         let incoming = prepare(current, budget)?;
         if current.len == 0 || current.position(current.len - 1) < incoming.position(0) {
             let result = if current.len == 0 && incoming.chunks.len() > 1 {
-                let bytes = incoming.index().retained_bytes()? + share_bytes::<AnchorStore>() as u128;
+                let bytes = incoming.index().retained_bytes(budget)? + share_bytes::<AnchorStore>() as u128;
                 let owner = incoming.shared_owner(budget)?;
                 let result = finish(bytes)?;
                 *held = Publication::Shared(owner);
                 result
             } else {
-                held.update(incoming, budget, |incoming| Ok((incoming.chunks.len(), incoming.index().retained_bytes()?)),
+                let admitted = (incoming.chunks.len(), incoming.index().retained_bytes(budget)?);
+                held.update(incoming, budget, |_| Ok(admitted),
                     |store, incoming, detached, budget| store.extend_after(incoming, budget, track_live, detached, finish))?
             };
             if self.held.get().is_none() { self.held.get_or_init(|| memo.clone()); }
             return Ok(result);
         }
         let count = current.len + incoming.len;
-        let resident = current.index().retained_bytes()? + incoming.index().retained_bytes()?;
+        let resident = current.index().retained_bytes(budget)? + incoming.index().retained_bytes(budget)?;
         let space = anchor_workspace_in("merged anchor directory", count, resident,
             count as u128 * (size_of::<CheckpointRef>() + size_of::<AnchorChunk>()) as u128, budget)?;
         let mut merged = space.alloc_vec(count, 0)?;

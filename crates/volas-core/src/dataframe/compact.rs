@@ -11,13 +11,6 @@ use super::{DataFrame, SliceMode};
 
 impl DataFrame {
     /// Materialize rows `[start, end)` as an independent table copy with the
-    /// requested [`SliceMode`] layout, admitted against host physical memory.
-    #[doc(hidden)]
-    pub fn slice_rows(&self, start: usize, end: usize, mode: SliceMode) -> Result<DataFrame> {
-        self.slice_rows_in_budget(start, end, mode, &mut MemoryBudget::host_default())
-    }
-
-    /// Materialize rows `[start, end)` as an independent table copy with the
     /// requested [`SliceMode`] layout, admitted against `budget`.
     ///
     /// [`SliceMode::ReadOnly`] may pool all-valid `F64` columns into one shared
@@ -107,7 +100,7 @@ impl DataFrame {
             }
             let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
             admitted.finish();
-            let df = self.same_schema(columns, index)?;
+            let df = self.same_schema(columns, crate::index::SharedIndex::try_new(index)?)?;
             scope.commit();
             #[cfg(debug_assertions)]
             df.debug_check();
@@ -132,7 +125,7 @@ impl DataFrame {
         }
         let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
         admitted.finish();
-        let df = self.same_schema(columns, index)?;
+        let df = self.same_schema(columns, crate::index::SharedIndex::try_new(index)?)?;
         scope.commit();
         #[cfg(debug_assertions)]
         df.debug_check();
@@ -233,13 +226,23 @@ impl DataFrame {
         Ok((index, replacements))
     }
 
+    /// Prepare a fresh index holder only when an observer shares the current one.
+    #[doc(hidden)]
+    pub fn prepare_compact_index(&self, index: crate::Index) -> Result<CompactIndex> {
+        if self.index.is_exclusive() {
+            Ok(CompactIndex::InPlace(index))
+        } else {
+            crate::index::SharedIndex::try_new(index).map(CompactIndex::Shared)
+        }
+    }
+
     /// Commit prepared tail compaction without allocating.
     #[doc(hidden)]
     pub fn commit_compact_tail(
         &mut self,
         start: usize,
         end: usize,
-        index: crate::Index,
+        index: CompactIndex,
         replacements: CompactReplacements,
     ) {
         let mut next_replacement = replacements.into_iter().peekable();
@@ -250,14 +253,21 @@ impl DataFrame {
                 column.compact_in_place(start, end);
             }
         }
-        match Arc::get_mut(&mut self.index) {
-            Some(current) => *current = index,
-            None => self.index = Arc::new(index),
+        match index {
+            CompactIndex::InPlace(index) => *self.index.get_mut().expect("prepared exclusive index") = index,
+            CompactIndex::Shared(index) => self.index = index,
         }
         self.height = end - start;
         #[cfg(debug_assertions)]
         self.debug_check();
     }
+}
+
+/// A prepared index for tail compaction.
+#[doc(hidden)]
+pub enum CompactIndex {
+    InPlace(crate::Index),
+    Shared(crate::index::SharedIndex),
 }
 
 /// Staged replacement columns for [`DataFrame::commit_compact_tail`], kept inline

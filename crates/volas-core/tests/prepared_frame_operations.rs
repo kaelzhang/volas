@@ -1,6 +1,5 @@
 //! Prepared appends validate their actual frame and publish with observed indexes.
 
-use std::sync::Arc;
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
 
 #[test]
@@ -16,12 +15,16 @@ fn weak_index_observers_cannot_block_range_or_datetime_appends() {
         };
         let mut target = frame(vec![10, 20], vec![1, 2]);
         let incoming = frame(vec![30], vec![3]);
-        let weak = Arc::downgrade(target.index());
-        let old_capacity = target.allocated_bytes();
+        let weak = target.index().downgrade();
+        let old_capacity = volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap();
         let mut tight = MemoryBudget::with_cap(Some(0));
         assert!(matches!(target.append_in_window(&incoming, 0, 0, &mut tight), Err(VolasError::Memory(_))));
         assert_eq!(tight.committed(), 0);
-        assert_eq!(target.allocated_bytes(), old_capacity);
+        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), old_capacity);
         assert_eq!(target.columns()[0].as_i64().unwrap(), [1, 2]);
         assert_eq!(weak.upgrade().unwrap().len(), 2);
 
@@ -30,7 +33,9 @@ fn weak_index_observers_cannot_block_range_or_datetime_appends() {
         target.append_in_window(&incoming, 0, 0, &mut budget).unwrap();
         assert_eq!(target.columns()[0].as_i64().unwrap(), [1, 2, 3]);
         assert_eq!(target.index().len(), 3);
-        assert_eq!(target.allocated_bytes(), layout.retained_bytes);
+        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), layout.retained_bytes);
         assert!(weak.upgrade().is_none());
     }
 }
@@ -105,11 +110,13 @@ fn upgraded_index_observers_keep_old_labels_during_refusal_and_landing() {
         values.extend([1, 2]);
         let mut target = make(vec![10, 20], values);
         let incoming = make(vec![30], vec![3]);
-        let observer = Arc::downgrade(target.index());
+        let observer = target.index().downgrade();
         let old_labels: &[i64] = if datetime { &[10, 20] } else { &[0, 1] };
         let expected: &[i64] = if datetime { &[10, 20, 30] } else { &[0, 1, 2] };
         let mut budget = MemoryBudget::with_cap(Some(4096));
-        let old_bytes = target.allocated_bytes();
+        let old_bytes = volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap();
         std::thread::scope(|threads| {
             let (ready_tx, ready_rx) = mpsc::channel();
             let (published_tx, published_rx) = mpsc::channel();
@@ -129,7 +136,9 @@ fn upgraded_index_observers_keep_old_labels_during_refusal_and_landing() {
                 target.append_in_window(&incoming, 0, 0, &mut budget)
             });
             let unchanged = (
-                budget.committed(), target.height(), target.allocated_bytes(),
+                budget.committed(), target.height(), volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(),
                 target.index().to_i64_labels().unwrap(), target.columns()[0].as_i64().unwrap().to_vec(),
             );
             let retry = target.append_in_window(&incoming, 0, 0, &mut budget);
@@ -146,4 +155,43 @@ fn upgraded_index_observers_keep_old_labels_during_refusal_and_landing() {
         assert_eq!(target.columns()[0].as_i64().unwrap(), [1, 2, 3]);
         assert!(observer.upgrade().is_none());
     }
+}
+
+#[test]
+fn prepared_cells_bind_coordinates_and_refund_conversion_on_drop() {
+    use volas_core::CellWrite;
+
+    let frame = DataFrame::new(
+        vec!["x".into()], vec![Column::f64(vec![1., 2., 3.])], None,
+    ).unwrap();
+    let writes = || vec![CellWrite { col: 0, rows: vec![2, 0], values: Column::i64(vec![9, 8]) }];
+    let identity = frame.columns()[0].storage_identity();
+    let mut budget = MemoryBudget::host_default();
+    let token = frame.prepare_cell_writes(writes(), &mut budget).unwrap();
+    assert_eq!(token.writes()[0].rows, [2, 0]);
+    assert_eq!(token.writes()[0].values.as_f64().unwrap(), [9., 8.]);
+    assert_eq!(budget.committed(), (std::mem::size_of::<CellWrite>() + 16) as u128);
+    drop(token);
+    assert_eq!(budget.committed(), 0);
+
+    let mut unrelated = DataFrame::new(
+        vec!["x".into()], vec![Column::f64(vec![1., 2., 3.])], None,
+    ).unwrap();
+    let old = unrelated.columns()[0].storage_identity();
+    let token = frame.prepare_cell_writes(writes(), &mut budget).unwrap();
+    assert!(matches!(unrelated.stage_prepared_writes(token, &mut budget), Err(VolasError::Value(_))));
+    assert_eq!(budget.committed(), 0);
+    assert_eq!(unrelated.columns()[0].storage_identity(), old);
+    assert_eq!(unrelated.columns()[0].as_f64().unwrap(), [1., 2., 3.]);
+
+    let mut candidate = frame.try_clone().unwrap();
+    let token = frame.prepare_cell_writes(writes(), &mut budget).unwrap();
+    let staged = candidate.stage_prepared_writes(token, &mut budget).unwrap();
+    assert_eq!(staged.frame().index().to_i64_labels().unwrap(), [0, 1, 2]);
+    assert_eq!(staged.frame().columns()[0].storage_identity(), identity);
+    staged.land();
+    assert_eq!(candidate.columns()[0].as_f64().unwrap(), [8., 2., 9.]);
+    assert_eq!(frame.columns()[0].as_f64().unwrap(), [1., 2., 3.]);
+    assert_eq!(frame.columns()[0].storage_identity(), identity);
+    assert_eq!(budget.committed(), 24);
 }

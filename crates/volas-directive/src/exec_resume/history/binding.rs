@@ -5,7 +5,7 @@ use std::sync::Arc;
 use volas_core::{Column, DataFrame, DType, Result, VolasError};
 use volas_compute::IndicatorOptions;
 
-use crate::exec_resume::{as_command, required_raw_from, state};
+use crate::exec_resume::{required_raw_from, state};
 use crate::live::{Checkpoint, CheckpointBinding, CheckpointPhase, LiveFrame, SourceGeneration};
 use crate::operands::Frame;
 use crate::types::{Ast, BoundNode, Node};
@@ -14,10 +14,8 @@ use super::raw_checkpoint_supported;
 
 pub(crate) fn all_columns(node: &BoundNode, accepts: &mut impl FnMut(&str) -> bool) -> bool {
     match node {
-        Node::Data(n) => accepts(n),
-        Node::Name(n) if as_command(node).is_none() => accepts(n),
-        Node::Command(_) | Node::Name(_) => {
-            let cmd = as_command(node).expect("a bound command or a command name");
+        Node::Data(n) | Node::Name(n) => accepts(n),
+        Node::Command(cmd) => {
             cmd.args.spec.series.iter().enumerate().all(|(i, default)| {
                 match crate::exec::operand(&cmd.series, i) {
                     Some(s) => all_columns(s, accepts),
@@ -33,11 +31,9 @@ pub(crate) fn all_columns(node: &BoundNode, accepts: &mut impl FnMut(&str) -> bo
 
 /// Whether the retained schema contains every physical input of the bound directive.
 pub(crate) fn inputs_present(node: &Ast, frame: &DataFrame) -> bool {
-    inputs_present_in(node, |name| frame.has_column(name))
-}
-
-pub(crate) fn inputs_present_in(node: &Ast, mut has: impl FnMut(&str) -> bool) -> bool {
-    all_columns(node.node(), &mut has)
+    crate::bind::bind_for_execution(frame, node).is_ok_and(|node| {
+        all_columns(node.node(), &mut |name| frame.has_column(name))
+    })
 }
 
 /// Identity of a bound directive and its ordered resolved input schema.
@@ -76,15 +72,7 @@ pub fn checkpoint_key(node: &Ast, source_dtype: impl Fn(&str) -> Option<DType>) 
         };
         match node {
             Node::Data(name) => source(key, name, dtype),
-            Node::Name(name) => {
-                if dtype(name).is_some() {
-                    source(key, name, dtype)
-                } else if let Ok(cmd) = crate::bind::bind_bare(name) {
-                    command(key, &cmd)
-                } else {
-                    source(key, name, dtype)
-                }
-            }
+            Node::Name(name) => source(key, name, dtype),
             Node::Command(cmd) => command(key, cmd),
             Node::Scalar(number) => {
                 field(key, "literal");
@@ -104,6 +92,13 @@ pub fn checkpoint_key(node: &Ast, source_dtype: impl Fn(&str) -> Option<DType>) 
         }
     }
 
+    let bound;
+    let node = if node.frame_bound {
+        node
+    } else {
+        bound = crate::bind::bind_frame(node, &|name| source_dtype(name).is_some())?;
+        &bound
+    };
     let mut key = String::new();
     field(&mut key, &crate::stringify(node));
     inputs(&mut key, node.node(), &source_dtype)?;
@@ -153,13 +148,15 @@ pub fn same_binding_lineage(mut left: &str, mut right: &str) -> bool {
 }
 
 pub(crate) fn key_for(frame: &LiveFrame, node: &Ast) -> Result<Arc<str>> {
-    checkpoint_key(node, |name| {
+    let node = crate::live::bind_for_live(frame, node)?;
+    checkpoint_key(&node, |name| {
         (!frame.is_computed(name)).then(|| frame.frame().column(name).ok().map(Column::dtype)).flatten()
     })
 }
 
 pub(crate) fn key_for_data(frame: &DataFrame, node: &Ast) -> Result<Arc<str>> {
-    checkpoint_key(node, |name| frame.column(name).ok().map(Column::dtype))
+    let node = crate::bind::bind_for_execution(frame, node)?;
+    checkpoint_key(&node, |name| frame.column(name).ok().map(Column::dtype))
 }
 
 pub(crate) fn source_binding(
@@ -278,6 +275,13 @@ pub fn checkpoint_history_start_is_valid(
 /// `node` does not support raw checkpoints (neither carries continuation state
 /// nor needs an observation-clock prefix).
 pub fn checkpoint_raw_columns(node: &Ast, options: IndicatorOptions) -> Option<HashSet<String>> {
+    let bound;
+    let node = if node.frame_bound {
+        node
+    } else {
+        bound = crate::bind::bind_frame(node, &|_| false).ok()?;
+        &bound
+    };
     if !raw_checkpoint_supported(node, options) {
         return None;
     }

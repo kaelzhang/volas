@@ -30,17 +30,6 @@ pub struct PySeries {
 }
 
 impl PySeries {
-    /// A new Series whose data and index are gathered by `idx` (backs
-    /// `sort_values` and any fancy-index reorder).
-    pub(crate) fn reindexed(&self, idx: &[usize]) -> PyResult<PySeries> {
-        let mut budget = volas_core::MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        scope.charge_persistent(
-            idx.len(), std::mem::size_of_val(idx) as u128, "selected row positions",
-        ).map_err(pyerr)?;
-        crate::series_support::gather_series_in(&self.inner, idx, &mut scope)
-    }
-
     /// A new Series with the `[start, end)` row slice of both data and index
     /// (backs `head` / `tail`).
     pub(crate) fn sliced(&self, start: usize, end: usize) -> PyResult<PySeries> {

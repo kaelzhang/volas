@@ -2,25 +2,24 @@
 
 use crate::missing;
 use crate::raw::kernels::canonical_zero;
-use volas_numeric::exact::StreamMean;
 
 pub(crate) fn stochastic_value(price: f64, high: f64, low: f64) -> f64 {
-    fastk_value::<false>(price, high, low)
+    fastk_value(price, high, low)
 }
 
 /// Raw %K from a close and its window's extremes `hh` / `ll`: [`fastk`], missing when any
 /// of the three is (the per-row term rule, [`missing::term`]): a flat range would
 /// otherwise read no close at all.
 #[inline(always)]
-fn fastk_value<const BOUNDED: bool>(close: f64, hh: f64, ll: f64) -> f64 {
-    missing::term(&[close, hh, ll], fastk::<BOUNDED>(close, hh, ll))
+fn fastk_value(close: f64, hh: f64, ll: f64) -> f64 {
+    missing::term(&[close, hh, ll], fastk(close, hh, ll))
 }
 
 /// The raw %K formula `(close − ll) / ((hh − ll) / 100)` (TA-Lib's order), `0` for a flat
 /// range — the one owner of it for every stochastic path. The extremes' zeros are made `+0` first
 /// ([`canonical_zero`]), so a path that kept the other signed zero gives the same bits.
 #[inline(always)]
-fn fastk<const BOUNDED: bool>(close: f64, hh: f64, ll: f64) -> f64 {
+fn fastk(close: f64, hh: f64, ll: f64) -> f64 {
     let (hh, ll) = (canonical_zero(hh), canonical_zero(ll));
     let read = |delta, width| {
         // `ta_STOCHF.c`'s order: the range in percent points first, then the quotient.
@@ -32,11 +31,7 @@ fn fastk<const BOUNDED: bool>(close: f64, hh: f64, ll: f64) -> f64 {
         }
     };
     let (delta, width) = (close - ll, hh - ll);
-    if BOUNDED {
-        read(delta, width)
-    } else {
-        volas_numeric::algebra::read_span([close, hh, ll], delta, width, read)
-    }
+    volas_numeric::algebra::read_span([close, hh, ll], delta, width, read)
 }
 
 #[cold]
@@ -46,56 +41,6 @@ fn fastk_small_width(delta: f64, width: f64) -> f64 {
     } else {
         volas_numeric::algebra::ratio_product(delta, width, 100.0)
     }
-}
-
-volas_numeric::fma_dispatch! {
-/// Each 3-bar SMA is the fast path over the line it smooths.
-fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED](
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    out: &mut [f64],
-) -> Option<()> {
-    let n = out.len();
-    let mut today = 4usize;
-    let mut trailing = 0usize;
-    let mut highest = crate::raw::kernels::SlidingExtrema::new();
-    let mut lowest = crate::raw::kernels::SlidingExtrema::new();
-    // raw %K starts at row 4, slowK (STAGES 2) at row 6
-    let inline = volas_numeric::SpillBudget::new(0);
-    let mut k_mean = StreamMean::<3>::new();
-    let mut d_mean = StreamMean::<3>::new();
-
-    while today < n {
-        let (_, lo) = lowest.update::<false, true>(low, trailing, today)?;
-        let (_, hi) = highest.update::<true, true>(high, trailing, today)?;
-        let c = close[today];
-        if c.is_nan() {
-            return None;
-        }
-        let fastk = fastk::<BOUNDED>(c, hi, lo);
-
-        k_mean.try_push(fastk, &inline).ok()?;
-        if let Some(slowk) = k_mean.mean() {
-            if STAGES == 1 {
-                out[today] = slowk;
-            } else {
-                d_mean.try_push(slowk, &inline).ok()?;
-                if let Some(slowd) = d_mean.mean() {
-                    out[today] = slowd;
-                }
-            }
-        }
-
-        trailing += 1;
-        today += 1;
-    }
-    // The generic path also recovers a subtotal that overflows only on read.
-    if !(k_mean.finite() && d_mean.finite() && crate::guard::finite_means(out, 4 + 2 * STAGES)) {
-        return None;
-    }
-    Some(())
-}
 }
 
 #[cfg(test)]
@@ -122,7 +67,7 @@ mod tests {
     }
 
     #[test]
-    fn stochastic_small_window_paths_cover_nan_declines() {
+    fn fast_stochastic_suppresses_windows_with_a_missing_operand() {
         let opt = prop_options();
         let (high, low, close) = ohlc(8);
         let out = values(prod::stoch_fastk(&col(&high), &col(&low), &col(&close), 5, opt, &mut budget()).unwrap());
@@ -154,7 +99,7 @@ mod tests {
     }
 
     #[test]
-    fn stochastic_fused_default_paths_cover_nan_declines() {
+    fn smoothed_stochastic_suppresses_windows_with_a_missing_operand() {
         let (high, low, close) = ohlc(12);
         let sma3 = MaStage::new(3, 0);
         let stochf_d = IndicatorKernel::Stochastic { period: 5, stages: [sma3, None], rsi_period: None };
@@ -191,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn same_series_and_stochrsi_paths_cover_guard_branches() {
+    fn same_series_stochastic_and_stochrsi_handle_flat_and_missing_windows() {
         let opt = prop_options();
         let flat = col(&[7.0; 8]);
         let out = values(prod::stochrsi_from_rsi(&flat, 5, opt, &mut budget()).unwrap());
@@ -205,18 +150,18 @@ mod tests {
         }
 
         let short = (0..20).map(|i| 100.0 + i as f64).collect::<Vec<_>>();
-        let out = values(prod::stochrsi_d_default_sma(&col(&short), 0, opt, &mut budget()).unwrap().unwrap());
+        let out = values(prod::stochrsi_d_sma(&col(&short), 14, 5, 3, 0, opt, &mut budget()).unwrap());
         assert!(out.iter().all(|v| v.is_nan()));
 
         let long = (0..80)
             .map(|i| 100.0 + (i as f64 * 0.17).sin() * 4.0 + i as f64 * 0.1)
             .collect::<Vec<_>>();
-        let out = values(prod::stochrsi_d_default_sma(&col(&long), 0, opt, &mut budget()).unwrap().unwrap());
+        let out = values(prod::stochrsi_d_sma(&col(&long), 14, 5, 3, 0, opt, &mut budget()).unwrap());
         assert!(out.iter().any(|v| v.is_finite()));
 
         let mut with_nan = long;
         with_nan[20] = f64::NAN;
-        let out = values(prod::stochrsi_d_default_sma(&col(&with_nan), 0, opt, &mut budget()).unwrap().unwrap());
+        let out = values(prod::stochrsi_d_sma(&col(&with_nan), 14, 5, 3, 0, opt, &mut budget()).unwrap());
         assert!(out[20].is_nan());
     }
 }

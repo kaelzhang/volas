@@ -392,8 +392,8 @@ fn a_full_computation_is_the_raw_one_over_the_complete_rows() {
     series("stoch_momentum_signal", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::stoch_momentum_signal(&x[0], &x[1], &x[2], 5, 3, 4, options(), &mut MemoryBudget::host_default()).unwrap().flat()
         });
-    series("stochrsi_d_default_sma", &[&d.close[..]], &|x| {
-            ind::stochrsi_d_default_sma(&x[0], 0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
+    series("stochrsi_d_sma", &[&d.close[..]], &|x| {
+            ind::stochrsi_d_sma(&x[0], 14, 5, 3, 0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
         });
     series("stochrsi_fastk", &[&d.close[..]], &|x| {
             ind::stochrsi_fastk(&x[0], 5, 3, options(), &mut MemoryBudget::host_default()).unwrap().flat()

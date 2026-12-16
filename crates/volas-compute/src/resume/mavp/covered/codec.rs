@@ -85,13 +85,12 @@ impl IndicatorCodec {
     /// Price a fresh covered pass, using absolute endpoint marks.
     pub fn quote_mavp(
         &self,
-        source: &MavpSource<'_>,
+        source: &MavpSource,
         rows: Range<usize>,
         marks: &[usize],
         workspace: &AdmittedWorkspace,
     ) -> Result<MavpQuote> {
         let specs = self.mavp_specs()?;
-        source.validate()?;
         if rows.start < source.coverage.start
             || rows.end > source.coverage.end
             || rows.start > rows.end
@@ -177,7 +176,7 @@ impl IndicatorCodec {
     /// covered raw inputs and the separately priced retained prefix.
     pub fn capture_mavp_pass(
         &self,
-        source: &MavpSource<'_>,
+        source: &MavpSource,
         rows: Range<usize>,
         marks: &[usize],
         workspace: &AdmittedWorkspace,
@@ -252,16 +251,25 @@ impl IndicatorCodec {
         })
     }
 
+    /// Restore covered activity and verify its visible participation against the raw operands.
+    pub fn restore_mavp(
+        &self, words: &[f64], source: &MavpSource, workspace: &AdmittedWorkspace,
+    ) -> Result<IndicatorState> {
+        let at = |i| words[i];
+        let reader = Words { at: &at, start: 0, len: words.len() };
+        let (cursor, activity) = Covered::decode(self, self.mavp_specs()?, reader, Some(source), workspace)?;
+        Ok(self.assemble(cursor, Body::MavpCovered(activity)))
+    }
+
     /// Advance a covered checkpoint from the absolute row at its cursor.
     /// The supplied raw operands must cover every previously unretained row.
     pub fn advance_mavp(
         &self,
         state: &mut IndicatorState,
-        source: &MavpSource<'_>,
+        source: &MavpSource,
         workspace: &AdmittedWorkspace,
     ) -> Result<Option<f64>> {
         self.require_state(state)?;
-        source.validate()?;
         let specs = self.mavp_specs()?;
         let Body::MavpCovered(activity) = &mut state.body else {
             return Err(invalid_state());
@@ -282,10 +290,9 @@ impl IndicatorCodec {
     pub fn quote_mavp_step(
         &self,
         state: &IndicatorState,
-        source: &MavpSource<'_>,
+        source: &MavpSource,
     ) -> Result<MavpStepQuote> {
         self.require_state(state)?;
-        source.validate()?;
         let specs = self.mavp_specs()?;
         let Body::MavpCovered(activity) = &state.body else {
             return Err(invalid_state());
@@ -311,10 +318,9 @@ impl IndicatorCodec {
     pub fn quote_mavp_retention(
         &self,
         state: &IndicatorState,
-        source: &MavpSource<'_>,
+        source: &MavpSource,
     ) -> Result<MavpStepQuote> {
         self.require_state(state)?;
-        source.validate()?;
         let specs = self.mavp_specs()?;
         let Body::MavpCovered(activity) = &state.body else {
             return Err(invalid_state());
@@ -341,15 +347,15 @@ impl IndicatorCodec {
     pub fn retain_mavp_prefix(
         &self,
         state: &mut IndicatorState,
-        source: &MavpSource<'_>,
+        source: &MavpSource,
         workspace: &AdmittedWorkspace,
     ) -> Result<()> {
         self.require_state(state)?;
-        source.validate()?;
         let specs = self.mavp_specs()?;
         let Body::MavpCovered(activity) = &mut state.body else {
             return Err(invalid_state());
         };
+        Covered::validate_visible(Some(source), state.cursor, activity.retained_to, activity.visible, self.options.nan_policy)?;
         let history = History::for_lanes(specs, self.options, activity.lanes.len());
         let retention = activity.retention(source, state.cursor, self.options.nan_policy, history, false)?;
         let replacement = Covered::stage_growth(&activity.prefix, retention.count, workspace, activity.resident())?;

@@ -1,7 +1,7 @@
 //! `Series` structural ops (sort, head/tail, unique, value_counts, dedup,
 //! reset_index, rename, to_frame, monotonicity checks).
 
-use std::sync::Arc;
+use volas_core::index::SharedIndex;
 
 use pyo3::prelude::*;
 use volas_core::{
@@ -12,7 +12,9 @@ use crate::convert::head_tail_window;
 use crate::errors::pyerr;
 use crate::frame::PyDataFrame;
 use crate::series::PySeries;
-use crate::series_support::col_to_series;
+use crate::frame_derive::RowSel;
+use crate::frame_index::{filtered_rows, fund_positions, index_order_in, top_positions_in};
+use crate::series_support::{col_to_series, select_series_in};
 
 #[pymethods]
 impl PySeries {
@@ -24,23 +26,19 @@ impl PySeries {
     /// values have no row correspondence to the original).
     pub(crate) fn unique(&self, py: Python<'_>) -> PyResult<PySeries> {
         py.detach(|| {
-            let idx = self.inner.data().unique_indices().map_err(pyerr)?;
+            let mut budget = MemoryBudget::host_default();
+            let mut scope = budget.scope();
+            let col = self.inner.data();
+            let positions = col.unique_indices_in_budget(&scope).map_err(pyerr)?;
+            fund_positions(&positions, "unique value positions", &mut scope)?;
+            let rows = positions.iter().copied();
+            let kind = col.gather_buffer_kind(rows.clone(), 0, 0).map_err(pyerr)?;
+            let (plan, slot) = volas_core::MaterializationPlan::single("unique values", positions.len(), kind);
+            let mut admitted = plan.admit(&mut scope).map_err(pyerr)?;
+            let data = col.gather_admitted(rows, 0, 0, &mut admitted, slot).map_err(pyerr)?;
+            admitted.finish();
             Ok(PySeries {
-                inner: Series::new(
-                    self.inner.name().map(str::to_owned),
-                    self.inner.data().take(&idx).map_err(pyerr)?,
-                    Arc::new(
-                        Index::new(
-                            None,
-                            IndexKind::Range {
-                                start: 0,
-                                len: idx.len(),
-                            },
-                        )
-                        .map_err(pyerr)?,
-                    ),
-                )
-                .map_err(pyerr)?,
+                inner: Series::from_column(self.inner.name().map(str::to_owned), data).map_err(pyerr)?,
             })
         })
     }
@@ -61,8 +59,10 @@ impl PySeries {
             nan_position: placement("nan_position", nan_position)?,
         };
         py.detach(|| {
-            let order = self.inner.data().argsort(options).map_err(pyerr)?;
-            self.reindexed(&order)
+            let mut budget = MemoryBudget::host_default();
+            let order = budget.transient(|scope| self.inner.data().argsort_in_budget(options, scope))
+                .map_err(pyerr)?;
+            select_series_in(&self.inner, RowSel::Positions(order), &mut budget)
         })
     }
 
@@ -120,21 +120,23 @@ impl PySeries {
             let mut budget = MemoryBudget::host_default();
             let (values, counts) = col.value_counts(sort, ascending, dropna, &mut budget).map_err(pyerr)?;
             let index = match values.view() {
-                ColumnView::I64(..) | ColumnView::Str(..) => Index::from_column(&values).map_err(pyerr)?,
+                ColumnView::I64(..) | ColumnView::Str(..) => Index::from_column_tz_in_budget(&values, Tz::Naive, &budget).map_err(pyerr)?,
                 ColumnView::I32(..) | ColumnView::Bool(..) => {
                     let i64_vals = values
                         .astype_in_budget(volas_core::CastTarget::DType(DType::I64), &mut budget)
                         .map_err(pyerr)?;
-                    Index::from_column(&i64_vals).map_err(pyerr)?
+                    Index::from_column_tz_in_budget(&i64_vals, Tz::Naive, &budget).map_err(pyerr)?
                 }
-                ColumnView::Datetime(v, _) => {
-                    Index::new(None, IndexKind::Datetime(v.clone(), Tz::DATETIME_COLUMN))
-                        .map_err(|_| pyerr(volas_core::VolasError::DType(
+                ColumnView::Datetime(..) => {
+                    Index::from_column_tz_in_budget(&values, Tz::DATETIME_COLUMN, &budget)
+                        .map_err(|error| if matches!(error, volas_core::VolasError::Memory(_)) {
+                            pyerr(error)
+                        } else { pyerr(volas_core::VolasError::DType(
                             concat!(
                                 "datetime value_counts requires increasing timestamp labels. ",
                                 "Use Series.value_counts(sort=False) when distinct timestamps first appear in time order.",
                             ).into(),
-                        )))?
+                        )) })?
                 }
                 _ => unreachable!("floats rejected above"), // LCOV_EXCL_LINE
             };
@@ -158,7 +160,7 @@ impl PySeries {
             } else {
                 counts
             };
-            Ok(PySeries { inner: Series::new(None, data, Arc::new(index)).map_err(pyerr)? })
+            Ok(PySeries { inner: Series::new(None, data, SharedIndex::try_new(index).map_err(pyerr)?).map_err(pyerr)? })
         })
     }
 
@@ -172,9 +174,9 @@ impl PySeries {
                 inner: Series::new(
                     self.inner.name().map(str::to_owned),
                     data,
-                    Arc::new(
+                    SharedIndex::try_new(
                         Index::new(None, IndexKind::Range { start: 0, len: h }).map_err(pyerr)?,
-                    ),
+                    ).map_err(pyerr)?,
                 )
                 .map_err(pyerr)?,
             })
@@ -208,24 +210,14 @@ impl PySeries {
         let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
             let mut budget = MemoryBudget::host_default();
-            let dup = self
-                .inner
-                .data()
-                .duplicated(dup_keep, &mut budget)
-                .map_err(pyerr)?;
-            let ColumnView::Bool(flags, _) = dup.view() else {
-                unreachable!("Column::duplicated returns a bool column"); // LCOV_EXCL_LINE
-            };
-            let kept = flags.iter().filter(|&&d| !d).count();
-            let mut positions =
-                volas_core::reserve_rows(kept, "unique positions").map_err(pyerr)?;
-            positions.extend((0..self.inner.len()).filter(|&i| !flags[i]));
-            let index = Arc::new(self.inner.index().take(&positions).map_err(pyerr)?);
-            let data = self.inner.data().take(&positions).map_err(pyerr)?;
-            Ok(PySeries {
-                inner: Series::new(self.inner.name().map(str::to_owned), data, index)
-                    .map_err(pyerr)?,
-            })
+            let rows = budget.transient(|scope| {
+                let dup = self.inner.data().duplicated(dup_keep, scope).map_err(pyerr)?;
+                let ColumnView::Bool(flags, _) = dup.view() else {
+                    unreachable!("Column::duplicated returns a bool column");
+                };
+                filtered_rows(self.inner.len(), |row| !flags[row], scope)
+            })?;
+            select_series_in(&self.inner, rows, &mut budget)
         })
     }
 
@@ -275,10 +267,10 @@ impl PySeries {
                 inner: Series::new(
                     self.inner.name().map(str::to_owned),
                     self.inner.data().clone(),
-                    Arc::new(
+                    SharedIndex::try_new(
                         Index::new(None, volas_core::IndexKind::Range { start: 0, len: h })
                             .map_err(pyerr)?,
-                    ),
+                    ).map_err(pyerr)?,
                 )
                 .map_err(pyerr)?,
             };
@@ -311,13 +303,9 @@ impl PySeries {
     #[pyo3(signature = (ascending = true))]
     pub(crate) fn sort_index(&self, py: Python<'_>, ascending: bool) -> PyResult<PySeries> {
         py.detach(|| {
-            let perm = self.inner.index().argsort(ascending).map_err(pyerr)?;
-            let index = Arc::new(self.inner.index().take(&perm).map_err(pyerr)?);
-            let data = self.inner.data().take(&perm).map_err(pyerr)?;
-            Ok(PySeries {
-                inner: Series::new(self.inner.name().map(str::to_owned), data, index)
-                    .map_err(pyerr)?,
-            })
+            let mut budget = MemoryBudget::host_default();
+            let positions = index_order_in(self.inner.index(), ascending, &budget)?;
+            select_series_in(&self.inner, RowSel::Positions(positions), &mut budget)
         })
     }
 
@@ -355,12 +343,9 @@ impl PySeries {
 impl PySeries {
     /// Derive exactly the returned rows; rows after the cutoff have no index constraint.
     fn extreme_rows(&self, n: usize, ascending: bool) -> PyResult<PySeries> {
-        let positions = self
-            .inner
-            .data()
-            .top_positions(n, ascending)
-            .map_err(pyerr)?;
-        self.reindexed(&positions)
+        let mut budget = MemoryBudget::host_default();
+        let positions = top_positions_in(self.inner.data(), n, ascending, &budget)?;
+        select_series_in(&self.inner, RowSel::Positions(positions), &mut budget)
     }
 }
 
@@ -384,7 +369,7 @@ mod tests {
         Python::attach(|py| {
             let n = 4096usize;
             let col = Column::datetime((0..n as i64).collect()).unwrap();
-            let index = Arc::new(Index::new(None, IndexKind::Range { start: 0, len: n }).unwrap());
+            let index = SharedIndex::try_new(Index::new(None, IndexKind::Range { start: 0, len: n }).unwrap()).unwrap();
             let series = PySeries { inner: Series::new(None, col.clone(), index).unwrap() };
 
             let (core_res, _, core_bytes) = crate::entry_budget::measure(|| {
@@ -410,7 +395,7 @@ mod tests {
                 inner: Series::new(
                     None,
                     unsorted,
-                    Arc::new(Index::new(None, IndexKind::Range { start: 0, len: 3 }).unwrap()),
+                    SharedIndex::try_new(Index::new(None, IndexKind::Range { start: 0, len: 3 }).unwrap()).unwrap(),
                 )
                 .unwrap(),
             };

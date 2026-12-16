@@ -23,11 +23,12 @@ impl FormingBar {
         time_frame: TimeFrame,
         spec: AggSpec,
         state: FormingState,
-        budget: &mut MemoryBudget,
+        mut scope: volas_core::BudgetScope<'_>,
     ) -> Result<Self> {
-        let resident = state.allocation_bytes(None, None, budget)?;
-        let reservation = MemoryReservation::try_reserve(
-            budget, state.rows(), resident, "forming bar",
+        let resident = state.allocation_bytes(None, None, &mut scope)?;
+        let mut reservation = MemoryReservation::default();
+        reservation.publish_from_scope(
+            scope, state.rows(), resident, resident, "forming bar", |_| Ok::<_, VolasError>(()),
         )?;
         Ok(Self { time_frame, spec, state, reservation })
     }
@@ -71,18 +72,18 @@ impl FormingBar {
         let mut reservation = MemoryReservation::try_reserve(
             budget, bars.height(), resident, "forming bar",
         )?;
-        let aggregate = budget.transient(|scope| {
-            RunningAggregate::new_in_budget(&bars, &spec, tf, &tz, None, scope)
-        })?;
+        let mut scope = budget.scope();
+        let aggregate = RunningAggregate::new_in_budget(&bars, &spec, tf, &tz, None, None, &mut scope)?;
         let state = FormingState::Open {
             bars,
             key,
             aggregate: Some(aggregate),
         };
         let count = state.rows();
-        let bytes = state.allocation_bytes(None, None, budget)?;
-        let staged = reservation.stage_growth(budget, count, bytes, "forming bar")?;
-        reservation.commit_stage(staged, bytes, count, "forming bar")?;
+        let bytes = state.allocation_bytes(None, None, &mut scope)?;
+        reservation.publish_from_scope(
+            scope, count, bytes, bytes, "forming bar", |_| Ok::<_, VolasError>(()),
+        )?;
         Ok(Self { time_frame: tf, spec, state, reservation })
     }
 
@@ -225,7 +226,7 @@ impl FormingBar {
         data: &DataFrame,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        Self::seed_from_display(tf, spec, data, budget, DataFrame::try_clone)
+        Self::seed_from_display(tf, spec, data, budget, |data, scope| super::clone_frame(data, scope, "frame columns"))
     }
 
     fn seed_from_display(
@@ -233,20 +234,19 @@ impl FormingBar {
         spec: AggSpec,
         data: &DataFrame,
         budget: &mut MemoryBudget,
-        empty_seed: impl FnOnce(&DataFrame) -> Result<DataFrame>,
+        empty_seed: impl FnOnce(&DataFrame, &mut volas_core::BudgetScope<'_>) -> Result<DataFrame>,
     ) -> Result<Self> {
         let (tz, labels) = validate_seeded_grid_input(data, &spec)?;
+        let mut scope = budget.scope();
         let state = match Self::admit_labels(tf, tz, labels.iter().copied())? {
-            None => FormingState::EmptySeed(empty_seed(data)?),
+            None => FormingState::EmptySeed(empty_seed(data, &mut scope)?),
             Some(key) => {
                 let end = data.height();
-                let bars = budget.transient(|scope| {
-                    data.slice_rows_in_budget(end - 1, end, SliceMode::LiveAppend, scope)
-                })?;
+                let bars = data.slice_rows_in_budget(end - 1, end, SliceMode::LiveAppend, &mut scope)?;
                 FormingState::Open { bars, key, aggregate: None }
             }
         };
-        Self::from_state(tf, spec, state, budget)
+        Self::from_state(tf, spec, state, scope)
     }
 
     /// Re-seed over derived data and keep compatible raw dtypes for an empty schema.
@@ -254,7 +254,7 @@ impl FormingBar {
     pub fn reseeded(&self, data: &DataFrame, budget: &mut MemoryBudget) -> Result<Self> {
         let mut spec = self.spec.clone();
         spec.retain_columns(data);
-        Self::seed_from_display(self.time_frame, spec, data, budget, |empty| {
+        Self::seed_from_display(self.time_frame, spec, data, budget, |empty, _scope| {
             self.empty_seed_for(empty)
         })
     }
@@ -278,7 +278,8 @@ impl FormingBar {
     #[doc(hidden)] pub fn projected(&self, data: &DataFrame, budget: &mut MemoryBudget) -> Result<Self> {
         let mut spec = self.spec.clone();
         spec.retain_columns(data);
-        let state = budget.transient(|scope| -> Result<FormingState> {
+        let mut scope = budget.scope();
+        let state = (|scope: &mut volas_core::BudgetScope<'_>| -> Result<FormingState> {
             let row = data.height().checked_sub(1)
                 .map(|last| data.slice_rows_in_budget(last, last + 1, SliceMode::ReadOnly, scope))
                 .transpose()?;
@@ -287,8 +288,8 @@ impl FormingBar {
                 Some(state) => Ok(state),
                 None => self.state.try_stage(scope),
             }
-        })?;
-        Self::from_state(self.time_frame, spec, state, budget)
+        })(&mut scope)?;
+        Self::from_state(self.time_frame, spec, state, scope)
     }
 
     /// Rename data columns and aggregator overrides by `mapping`.
@@ -298,22 +299,23 @@ impl FormingBar {
         mapping: &HashMap<String, String>,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
+        let mut scope = budget.scope();
         let (state, spec) = match &self.state {
             FormingState::Unseeded => (FormingState::Unseeded, self.spec.clone()),
             FormingState::EmptySeed(raw) => {
-                let renamed = raw.rename(mapping)?;
+                let renamed = raw.rename_in_budget(mapping, &mut scope)?;
                 let spec = self.spec.renamed(raw.names(), renamed.names());
                 (FormingState::EmptySeed(renamed), spec)
             }
             FormingState::Open { bars, key, .. } => {
-                let renamed = bars.rename(mapping)?;
+                let renamed = bars.rename_in_budget(mapping, &mut scope)?;
                 let spec = self.spec.renamed(bars.names(), renamed.names());
                 (FormingState::Open {
                     bars: renamed, key: *key, aggregate: None,
                 }, spec)
             }
         };
-        Self::from_state(self.time_frame, spec, state, budget)
+        Self::from_state(self.time_frame, spec, state, scope)
     }
 
     /// Move the open period's bars and empty seed into `data`'s timezone using `rezone`
@@ -336,7 +338,8 @@ impl FormingBar {
         {
             return Ok(None);
         }
-        let state = budget.transient(|scope| -> Result<Option<FormingState>> {
+        let mut scope = budget.scope();
+        let state = (|scope: &mut volas_core::BudgetScope<'_>| -> Result<Option<FormingState>> {
             match &self.state {
                 FormingState::Unseeded => Ok(Some(FormingState::Unseeded)),
                 FormingState::EmptySeed(seed) => {
@@ -361,11 +364,11 @@ impl FormingBar {
                     }))
                 }
             }
-        })?;
+        })(&mut scope)?;
         let Some(state) = state else {
             return Ok(None);
         };
-        Self::from_state(self.time_frame, self.spec.clone(), state, budget).map(Some)
+        Self::from_state(self.time_frame, self.spec.clone(), state, scope).map(Some)
     }
 }
 
@@ -412,7 +415,7 @@ mod raw_part_validation {
         ));
         assert!(matches!(
             FormingBar::from_restored(tf, spec.clone(), empty_range, 0, None, &mut MemoryBudget::host_default()),
-            Err(VolasError::Value(_)),
+            Err(VolasError::DType(_)),
         ));
         assert!(matches!(
             validate_empty_raw_seed_input(&open, &spec),

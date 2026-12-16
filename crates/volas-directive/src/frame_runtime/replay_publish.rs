@@ -160,7 +160,7 @@ pub(super) fn replay_column_in(
             }
             None => {
                 let at = origin.checked_sub(1).ok_or_else(fail)?;
-                let staged = crate::replay::stage_checkpoint_at_in(base, name, frame, at, budget)?.ok_or_else(fail)?;
+                let staged = base.stage_checkpoint_at_in(name, frame, at, budget)?.ok_or_else(fail)?;
                 (Cow::Owned(staged.point), staged.anchors, staged.bytes)
             }
         };

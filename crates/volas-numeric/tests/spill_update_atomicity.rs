@@ -114,3 +114,122 @@ fn beta_retry_keeps_the_preceding_centered_returns() {
     drop(beta);
     assert_eq!(allowance.live_bytes(), 0);
 }
+
+#[test]
+fn sum_and_variance_keep_counts_and_values_when_promotion_is_refused() {
+    use volas_numeric::window::{SlidingSumState, UnanchoredVariance};
+
+    let data = [0.0, 1.0, 2.0_f64.powi(-60), 2.0_f64.powi(-120), 2.0_f64.powi(-180)];
+    let at = |i: usize| data[i];
+    let budget = SpillBudget::new(0);
+    let mut sum = SlidingSumState::with_budget(&budget);
+    let mut variance = UnanchoredVariance::with_budget(&budget);
+    for row in 0..3 {
+        sum.try_step(row, 5, data.len(), &at).unwrap();
+        variance.try_advance(row, 5, data.len(), &at).unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(sum.try_step(3, 5, data.len(), &at), Err(SpillExhausted));
+        assert_eq!(variance.try_advance(3, 5, data.len(), &at), Err(SpillExhausted));
+        assert_eq!(sum.count(), 3);
+        assert_eq!(variance.count(), 3);
+        assert_eq!(sum.try_sum_value(), Ok(1.0));
+        let (mean, moment) = variance.try_mean_and_moment().unwrap();
+        assert_eq!(mean.value().to_bits(), (1.0_f64 / 3.0).to_bits());
+        assert_eq!(moment.value().to_bits(), 2.0_f64.to_bits());
+        assert_eq!(budget.live_bytes(), 0);
+    }
+    budget.set_limit(1 << 20).unwrap();
+    sum.try_step(3, 5, data.len(), &at).unwrap();
+    variance.try_advance(3, 5, data.len(), &at).unwrap();
+    assert_eq!(sum.count(), 4);
+    assert_eq!(sum.try_sum_value(), Ok(1.0));
+    assert_eq!(variance.count(), 4);
+    assert_eq!(variance.try_moment().unwrap().value().to_bits(), 3.0_f64.to_bits());
+    drop((sum, variance));
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn weighted_and_linear_sums_are_unchanged_after_refused_promotion() {
+    use volas_numeric::window::{SlidingLinearState, SlidingWmaState};
+
+    let data = [0.0, 1.0, 2.0_f64.powi(-60), 2.0_f64.powi(-120), 2.0_f64.powi(-180)];
+    let budget = SpillBudget::new(0);
+    let mut weighted = SlidingWmaState::with_budget(&budget);
+    let mut linear = SlidingLinearState::with_budget(&budget);
+    weighted.try_step(2, 3, &data).unwrap();
+    linear.try_step(2, 3, &data).unwrap();
+    for _ in 0..2 {
+        assert_eq!(weighted.try_step(3, 3, &data), Err(SpillExhausted));
+        assert_eq!(linear.try_step(3, 3, &data), Err(SpillExhausted));
+        let (plain, weights) = weighted.try_csum_states().unwrap();
+        assert_eq!((plain.value().to_bits(), weights.value().to_bits()), (1.0_f64.to_bits(), 2.0_f64.to_bits()));
+        let (plain, weights) = linear.try_csum_states().unwrap();
+        assert_eq!((plain.value().to_bits(), weights.value().to_bits()), (1.0_f64.to_bits(), 1.0_f64.to_bits()));
+        assert_eq!(budget.live_bytes(), 0);
+    }
+    budget.set_limit(1 << 20).unwrap();
+    weighted.try_step(3, 3, &data).unwrap();
+    linear.try_step(3, 3, &data).unwrap();
+    let (plain, weights) = weighted.try_csum_states().unwrap();
+    assert_eq!((plain.value(), weights.value()), (1.0, 1.0));
+    let (plain, weights) = linear.try_csum_states().unwrap();
+    assert_eq!((plain.value(), weights.value()), (1.0, 2.0));
+    drop((weighted, linear));
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn a_refused_later_channel_does_not_publish_an_earlier_channels_sum() {
+    use volas_numeric::window::{SlidingShiftedSums, SlidingWideSums};
+
+    let budget = SpillBudget::new(0);
+    let mut indexed = SlidingWideSums::<2>::with_budget(25, &budget);
+    let mut shifted = SlidingShiftedSums::<2>::with_budget(&budget);
+    let values = |row| [1.0, 2.0_f64.powi(-60 * row as i32)];
+    let term = |row| Some(values(row));
+    let mut indexed_refusal = None;
+    let mut shifted_refusal = None;
+    for row in 0..18 {
+        if indexed_refusal.is_none() && indexed.try_step_values(row, values).is_err() {
+            indexed_refusal = Some(row);
+        }
+        if shifted_refusal.is_none() && shifted.try_step(false, true, 0..=row, None, term(row), term).is_err() {
+            shifted_refusal = Some(row);
+        }
+    }
+    let indexed_row = indexed_refusal.expect("wide channel must reach its inline bound");
+    let shifted_row = shifted_refusal.expect("shifted channel must reach its inline bound");
+    assert_eq!(indexed.try_values().unwrap(), [indexed_row as f64, 1.0]);
+    assert_eq!(shifted.state_sums().map(|sum| sum.value()), [shifted_row as f64, 1.0]);
+    assert_eq!(budget.live_bytes(), 0);
+    budget.set_limit(1 << 20).unwrap();
+    indexed.try_step_values(indexed_row, values).unwrap();
+    shifted.try_step(false, true, 0..=shifted_row, None, term(shifted_row), term).unwrap();
+    assert_eq!(indexed.try_values().unwrap(), [(indexed_row + 1) as f64, 1.0]);
+    assert_eq!(shifted.state_sums().map(|sum| sum.value()), [(shifted_row + 1) as f64, 1.0]);
+    drop((indexed, shifted));
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn peak_rebuild_refusal_preserves_the_old_deque_and_can_retry() {
+    use volas_numeric::window::PeakWindow;
+
+    let old_bytes = 4 * size_of::<(usize, f64)>() as u128;
+    let budget = SpillBudget::new(old_bytes);
+    let mut peak = PeakWindow::with_budget(&budget);
+    peak.try_advance(0, 5, 9.0).unwrap();
+    assert_eq!(budget.live_bytes(), old_bytes);
+    assert_eq!(peak.try_rebuild(1, 5, |row| (6 - row) as f64), Err(SpillExhausted));
+    assert_eq!(peak.peak(), 9.0);
+    assert_eq!(budget.live_bytes(), old_bytes);
+    budget.set_limit(4 * old_bytes).unwrap();
+    peak.try_rebuild(1, 5, |row| (6 - row) as f64).unwrap();
+    assert_eq!(peak.peak(), 5.0);
+    peak.try_advance(6, 5, 1.0).unwrap();
+    assert_eq!(peak.peak(), 4.0);
+    drop(peak);
+    assert_eq!(budget.live_bytes(), 0);
+}

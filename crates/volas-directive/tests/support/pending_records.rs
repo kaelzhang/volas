@@ -3,7 +3,7 @@ use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
 use crate::checkpoint_fixtures as checkpoints;
 use crate::live::{CachePublication, CacheStates, Checkpoint, LiveFrame};
 use crate::operands::Frame;
-use crate::replay::{stage_checkpoint_for_retention_in, usable_boundary};
+use crate::replay::usable_boundary;
 use crate::test_allocation::{measure, refuse_nth_allocation};
 
 use crate::snapshot_fixtures;
@@ -66,14 +66,14 @@ fn failed_raw_name_copy_preserves_the_pending_checkpoint() {
     assert!(matches!(boundary.unwrap(), Some(std::borrow::Cow::Borrowed(_))));
     for fail_at in 1..=4 {
         let (result, fired) = refuse_nth_allocation(before_copy + fail_at, || {
-            stage_checkpoint_for_retention_in(&frame, "ema", 0, 1, &mut budget)
+            frame.stage_checkpoint_for_retention_in("ema", 0, 1, &mut budget)
         });
         assert!(fired, "allocation {fail_at}");
         assert!(matches!(result, Err(VolasError::Memory(_))), "allocation {fail_at}: {result:?}");
         assert_eq!(frame.computed_pending_checkpoint("ema", 0), Some(&point));
         assert_eq!(budget.committed(), before);
     }
-    let (staged, anchors) = stage_checkpoint_for_retention_in(&frame, "ema", 0, 1, &mut budget).unwrap().unwrap();
+    let (staged, anchors) = frame.stage_checkpoint_for_retention_in("ema", 0, 1, &mut budget).unwrap().unwrap();
     assert_eq!(staged, point);
     assert!(anchors.is_empty());
     assert_eq!(receipt.into_owned_in(&mut budget).unwrap(), point);

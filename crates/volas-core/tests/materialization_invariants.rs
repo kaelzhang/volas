@@ -383,7 +383,12 @@ fn dataframe_astype_utf8_admits_formatted_width_before_allocating() {
         .collect();
     let df = DataFrame::new(names, vec![col; ncols], None).unwrap();
 
-    let (res, fired) = fail_alloc(4 * 1024 * 1024, 0, || df.astype(&targets));
+    let (res, fired) = fail_alloc(4 * 1024 * 1024, 0, || {
+        let casts = targets.iter().map(|(name, &dtype)| {
+            (df.require_column_pos(name).unwrap(), volas_core::CastTarget::DType(dtype))
+        }).collect::<Vec<_>>();
+        df.cast_columns(&casts, &mut MemoryBudget::host_default())
+    });
     assert!(
         !fired,
         "astype(Utf8) must reject over-budget formatted size before any large allocation"
@@ -610,7 +615,9 @@ fn failed_frame_append_releases_earlier_column_growth() {
             index(1, ADDED),
         ).unwrap();
         let expected_bytes = if with_labels { 24 } else { 16 };
-        assert_eq!(target.allocated_bytes(), expected_bytes);
+        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), expected_bytes);
         let mut budget = MemoryBudget::host_default();
         let height = target.height();
         let (result, fired) = fail_alloc(65_536, 1, || {
@@ -618,7 +625,9 @@ fn failed_frame_append_releases_earlier_column_growth() {
         });
         assert!(fired, "second column's value reserve must fail");
         assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
-        assert_eq!(target.allocated_bytes(), expected_bytes);
+        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), expected_bytes);
         assert_eq!(target.height(), 1);
         assert_eq!(target.column("a").unwrap().as_f64().unwrap(), [1.0]);
         assert_eq!(target.column("b").unwrap().as_f64().unwrap(), [2.0]);
@@ -637,7 +646,9 @@ fn failed_and_abandoned_fold_reserves_keep_original_string_capacity() {
         vec![Column::str(vec!["x".into()]), Column::str(vec!["y".into()])],
         None,
     ).unwrap();
-    let before = target.allocated_bytes();
+    let before = volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap();
     let text_a = "a".repeat(65_536);
     let text_b = "b".repeat(65_536);
     let values = [FoldValue::Text(&text_a), FoldValue::Text(&text_b)];
@@ -646,7 +657,7 @@ fn failed_and_abandoned_fold_reserves_keep_original_string_capacity() {
     for fail in [true, false] {
         let mut scope = budget.scope();
         let mut plan = MaterializationPlan::new("fold writes", 1);
-        let targets = FoldTargetPlan::new(&target, &ops, values, &mut plan).unwrap();
+        let targets = FoldTargetPlan::new(&target, ops, values, &mut plan).unwrap();
         let mut admitted = plan.admit(&mut scope).unwrap();
         if fail {
             let (error, fired) = fail_alloc(65_536, 1, || {
@@ -660,7 +671,9 @@ fn failed_and_abandoned_fold_reserves_keep_original_string_capacity() {
             admitted.finish();
         }
         drop(scope);
-        assert_eq!(target.allocated_bytes(), before);
+        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), before);
         assert_eq!(target.column("a").unwrap().str_at(0), Some("x"));
         assert_eq!(target.column("b").unwrap().str_at(0), Some("y"));
         assert_eq!(budget.committed(), 0);
@@ -688,7 +701,9 @@ fn frame_growth_prices_new_buffers_while_old_buffers_are_live() {
     assert!(matches!(baseline.stage_growth(&mut short, 2, layout.peak_bytes, "frame"), Err(VolasError::Memory(_))));
     assert_eq!(short.committed(), 16);
     assert_eq!(baseline.bytes(), 16);
-    assert_eq!(target.allocated_bytes(), 16);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), 16);
     assert_eq!(target.columns()[0].as_f64().unwrap(), [1.0]);
     assert_eq!(target.index().label_at(0), volas_core::Label::I64(10));
 
@@ -697,12 +712,16 @@ fn frame_growth_prices_new_buffers_while_old_buffers_are_live() {
     let stage = reservation.stage_growth(&mut budget, 2, 80, "frame").unwrap();
     let mut mutation_budget = stage.mutation_budget(&budget, 16);
     target.append_in_window(&incoming, 0, 1, &mut mutation_budget).unwrap();
-    reservation.commit_stage(stage, target.allocated_bytes(), 2, "frame").unwrap();
+    reservation.commit_stage(stage, volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), 2, "frame").unwrap();
     assert_eq!(target.column("a").unwrap().as_f64().unwrap(), [1.0, 2.0]);
     assert_eq!(budget.committed(), 64);
     assert_eq!(target.columns()[0].allocated_bytes(), 32);
     assert_eq!(target.index().allocated_bytes(), 32);
-    assert_eq!(target.allocated_bytes(), 64);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            target.columns(), Some(target.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), 64);
 }
 
 #[test]
@@ -749,25 +768,6 @@ fn adopting_a_cold_vec_charges_spare_slots_and_its_physical_owner() {
     assert_eq!(budget.committed(), 0);
 }
 
-fn uses_host_frame_census(source: &str) -> bool {
-    prod_source::tokenize_rust(source).iter().any(|(_, token)| {
-        matches!(token, prod_source::Token::Ident("allocated_bytes"))
-    })
-}
-
-#[test]
-fn a_frame_census_gate_detects_method_and_qualified_host_calls() {
-    for bypass in [
-        "fn gather(result: Frame) { result.allocated_bytes(); }",
-        "fn stride(output: Frame) { let size = DataFrame::allocated_bytes; size(&output); }",
-    ] {
-        assert!(uses_host_frame_census(bypass), "{bypass}");
-    }
-    assert!(!uses_host_frame_census(
-        "DataFrame::allocated_storage_bytes_in_budget(cols, Some(index), caller)?;",
-    ));
-}
-
 #[test]
 fn materialization_error_formatters_own_cap_sources_and_overflow() {
     use prod_source::{production_rs_files, prod_source};
@@ -775,9 +775,6 @@ fn materialization_error_formatters_own_cap_sources_and_overflow() {
     for path in production_rs_files(&root) {
         let relative = path.strip_prefix(&root).unwrap();
         let source = prod_source(&fs::read_to_string(&path).unwrap());
-        if relative == Path::new("dataframe/derive.rs") {
-            assert!(!uses_host_frame_census(&source), "{relative:?}");
-        }
         if relative != Path::new("materialization/budget.rs") {
             assert!(!source.contains("CapSource::HostPhysical("), "{relative:?}");
         }
@@ -907,4 +904,21 @@ fn an_expended_grant_and_foreign_phase_report_protocol_errors() {
     assert!(matches!(bound.set_phase(&other), Err(VolasError::Value(message))
         if message == "continuation: phase belongs to a different state ledger"));
     bound.set_phase(&first).unwrap();
+}
+
+#[test]
+fn materialization_admission_takes_a_scope_in_each_owner_module() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut violations = Vec::new();
+    for path in prod_source::materialization_admission_files(&src) {
+        let rel = path.strip_prefix(&src).unwrap().to_string_lossy();
+        let content = fs::read_to_string(&path).unwrap();
+        violations.extend(prod_source::check_materialization_admission_signatures(&rel, &content));
+    }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+    let sibling = "impl Example { pub fn admit_on_wrong_owner(state: &mut crate::MemoryBudget) {} }";
+    assert_eq!(
+        prod_source::check_materialization_admission_signatures("materialization/reservation.rs", sibling).len(),
+        1
+    );
 }

@@ -258,7 +258,7 @@ impl DirectiveExecPlan {
             working = working.max(stage_plan.peak_bytes());
             let output_bytes = fixed_f64.bytes().saturating_add(column_owners);
             columns = columns.saturating_add(output_bytes);
-            let math_words = super::anchor_plan::terminal_bytes(stage, prefix, options) / 24;
+            let math_words = super::anchor_plan::terminal_words(stage, prefix, options);
             let tail_words = super::state::chain_output_words(chain.span.min(rows)).unwrap_or(usize::MAX) as u128 + 2;
             let added = math_words.saturating_add(tail_words).saturating_mul(one_word);
             let previous_endpoint = endpoints / 2;
@@ -345,9 +345,9 @@ impl DirectiveExecPlan {
         Self::prepare(None, node, raw_rows, ExecMode::RawReplay { raw_rows }, AnchorPlan::default(), 0)
     }
 
-    /// Byte ceiling used by explicit checkpoint capture for this frame.
-    #[doc(hidden)]
-    pub fn checkpoint_capture_peak(
+    /// Scheduled byte ceiling for the checkpoint allocation fixtures.
+    #[cfg(test)]
+    pub(crate) fn periodic_capture_peak(
         df: &volas_core::DataFrame,
         node: &Ast,
         budget: &mut MemoryBudget,
@@ -506,27 +506,29 @@ impl DirectiveExecPlan {
         let Continuation::Chain(chain) = node.continuation() else { unreachable!("a chained continuation") };
         let span = super::state::chain_span(state).unwrap_or(0);
         let held = rows.start.min(span);
-        let working = held + rows.len();
+        let working = held.saturating_add(rows.len());
         let column_bytes = |rows| {
             let output = volas_core::BufferKind::FixedColumn {
                 dtype: volas_core::DType::F64, rows, spare: 0,
                 validity: volas_core::ValiditySpec::Bitmap { rows },
             };
-            output.bytes() + output.vec_column_owner_bytes().expect("fixed chain stage")
+            output.bytes().saturating_add(output.vec_column_owner_bytes().expect("fixed chain stage"))
         };
         let working_bytes = column_bytes(working);
         let added = column_bytes(rows.len());
         let mut slice = MaterializationPlan::new("directive continuation inputs", working);
         df.plan_owned_slice(rows.start - held, rows.end, &mut slice);
         let column = size_of::<volas_core::Column>() as u128;
-        let slice_owners = (df.data().width() as u128 + 1) * column + size_of::<volas_core::Index>() as u128;
+        let slice_owners = (df.data().width() as u128 + 1).saturating_mul(column)
+            .saturating_add(size_of::<volas_core::Index>() as u128);
         let proof = crate::live::Checkpoint::binding_storage_for_batch(1);
-        let mut live = df.resident() + proof + slice.peak_bytes()
-            + slice_owners + chain.nodes.len() as u128 * column;
+        let mut live = df.resident().saturating_add(proof).saturating_add(slice.peak_bytes())
+            .saturating_add(slice_owners).saturating_add((chain.nodes.len() as u128).saturating_mul(column));
         let next_span = span.saturating_add(rows.len()).min(chain.span);
-        let mut next = size_of_val(state) as u128
-            + super::state::chain_output_words(next_span.saturating_sub(span)).unwrap_or(usize::MAX) as u128
-                * chain.nodes.len() as u128 * 8;
+        let added_words = super::state::chain_output_words(next_span.saturating_sub(span))
+            .map_or(u128::MAX, |words| words as u128);
+        let mut next = (size_of_val(state) as u128)
+            .saturating_add(added_words.saturating_mul(chain.nodes.len() as u128).saturating_mul(8));
         let mut peak = live;
         let mut at = 1;
         for own in &chain.nodes {
@@ -537,17 +539,18 @@ impl DirectiveExecPlan {
             if let Ok(Some((codec, _))) = super::recurrence::typed_codec(&super::bound(cmd), df.options()) {
                 if codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed {
                     let width = codec.state_words_for_prefix(prefix).unwrap_or(usize::MAX).saturating_add(1);
-                    next = next.saturating_add(width.saturating_sub(saved.len()) as u128 * 8);
+                    next = next.saturating_add((width.saturating_sub(saved.len()) as u128).saturating_mul(8));
                 }
             }
             let run = Self::prepare_for_prefix(Some(df), own, rows.end - start, prefix, ExecMode::WithStates,
                 AnchorPlan::default(), 0).peak_bytes();
-            let handoff = added + working_bytes + column;
-            peak = peak.max(live + next + run.max(handoff));
-            live += working_bytes + column;
+            let handoff = added.saturating_add(working_bytes).saturating_add(column);
+            peak = peak.max(live.saturating_add(next).saturating_add(run.max(handoff)));
+            live = live.saturating_add(working_bytes).saturating_add(column);
         }
         let (top, _) = node_bytes(Some(df), &chain.top);
-        peak = peak.max(live + next + top * working as u128 + 2 * column);
+        peak = peak.max(live.saturating_add(next).saturating_add(top.saturating_mul(working as u128))
+            .saturating_add(column.saturating_mul(2)));
         (working, peak.saturating_add(AdmittedWorkspace::owner_bytes()))
     }
 

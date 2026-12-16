@@ -1,7 +1,6 @@
 //! `Series` element-wise transforms + missing-value handling (cumulatives, shift,
 //! fillna/ffill, clip/round/rank, the math/trig functions, rolling/ewm, where/mask).
 
-use std::sync::Arc;
 
 use pyo3::prelude::*;
 use volas_core::column::selection::Keep;
@@ -14,7 +13,7 @@ use crate::convert::DecimalPlaces;
 use crate::errors::pyerr;
 use crate::series::PySeries;
 use crate::series_support::{
-    col_to_series, needs_replacement, require_aligned, series_cmp, Fill,
+    col_to_series, needs_replacement, require_aligned, series_cmp_in, Fill,
 };
 
 pub(crate) fn parse_rank_method(method: &str) -> Option<RankMethod> {
@@ -46,6 +45,7 @@ impl PySeries {
         let mut budget = MemoryBudget::host_default();
         let source = crate::isin::prepare_isin_source(values, &mut budget)?;
         let probes = crate::isin::admit_isin_source(dtype, &source, &mut budget)?;
+        drop(source);
         let out = py
             .detach(|| self.inner.data().isin_many(&probes, &mut budget))
             .map_err(pyerr)?;
@@ -76,15 +76,29 @@ impl<'s, 'a, 'py> ReplacedCells<'s, 'a, 'py> {
 
     /// The one cell the operand matches in a `dtype` column, or `None` when it can
     /// match no cell there.
-    pub(crate) fn matched(&mut self, dtype: volas_core::DType) -> PyResult<Option<Column>> {
+    pub(crate) fn matched(
+        &mut self, dtype: DType, budget: &mut volas_core::BudgetScope<'_>,
+    ) -> PyResult<Option<Column>> {
         let operand = self.operand;
-        self.matched.get_or_try_init(dtype, || replaced_cell(operand, dtype)).cloned()
+        self.matched.get_or_try_init(dtype, || {
+            let cell = replaced_cell(operand, dtype, budget)?;
+            if let Some(cell) = &cell {
+                budget.charge_persistent(1, cell.allocated_bytes(), "replace match scalar").map_err(pyerr)?;
+            }
+            Ok(cell)
+        }).cloned()
     }
 
-    /// The cell the replacement writes into a `dtype` column.
-    pub(crate) fn written(&mut self, dtype: volas_core::DType) -> PyResult<Column> {
+    /// The cell the replacement writes into a matched column.
+    pub(crate) fn written(
+        &mut self, dtype: DType, budget: &mut volas_core::BudgetScope<'_>,
+    ) -> PyResult<Column> {
         let replacement = self.replacement;
-        self.written.get_or_try_init(dtype, || replacement.write(dtype)).cloned()
+        self.written.get_or_try_init(dtype, || {
+            let cell = budget.transient(|scope| replacement.write_in_budget(dtype, scope))?;
+            budget.charge_persistent(1, cell.allocated_bytes(), "replace write scalar").map_err(pyerr)?;
+            Ok(cell)
+        }).cloned()
     }
 }
 
@@ -93,7 +107,9 @@ impl<'s, 'a, 'py> ReplacedCells<'s, 'a, 'py> {
 /// (`Timestamp`, `datetime`, `np.datetime64`) or text that reads as a datetime, never a
 /// number; any other column neither text nor an instant. A missing operand matches the
 /// column's missing cells.
-pub(crate) fn replaced_cell(operand: &CellScalar<'_, '_>, dtype: volas_core::DType) -> PyResult<Option<Column>> {
+fn replaced_cell(
+    operand: &CellScalar<'_, '_>, dtype: DType, budget: &MemoryBudget,
+) -> PyResult<Option<Column>> {
     if operand.is_missing_symbol() {
         operand.require_missing_operand_dtype(dtype)?;
         return Column::na_of(dtype, 1).map(Some).map_err(pyerr);
@@ -118,6 +134,10 @@ pub(crate) fn replaced_cell(operand: &CellScalar<'_, '_>, dtype: volas_core::DTy
     }
     if operand.is_instant() || (dtype == volas_core::DType::Utf8) != operand.is_text() {
         return Ok(None);
+    }
+    if dtype == DType::Utf8 {
+        let text = operand.text()?.expect("a text operand has text");
+        return crate::sequence::repeated_str_column_in(text, 1, None, budget).map(Some);
     }
     operand.comparison(dtype).map(Some)
 }
@@ -156,9 +176,16 @@ impl PySeries {
                 )))
             }
         };
-        let above = series_cmp(&self.inner, left, lo)?;
-        let below = series_cmp(&self.inner, right, hi)?;
-        let both = above.inner.data().logical(below.inner.data(), BoolOp::And).map_err(pyerr)?;
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        let above = series_cmp_in(&self.inner, left, lo, &mut scope)?;
+        scope.charge_persistent(above.len(), above.allocated_bytes(), "between lower comparison")
+            .map_err(pyerr)?;
+        let below = series_cmp_in(&self.inner, right, hi, &mut scope)?;
+        scope.charge_persistent(below.len(), below.allocated_bytes(), "between upper comparison")
+            .map_err(pyerr)?;
+        let both = above.logical_in_budget(volas_core::Operand::Column(&below), BoolOp::And, &mut scope)
+            .map_err(pyerr)?;
         col_to_series(&self.inner, both)
     }
 
@@ -176,15 +203,17 @@ impl PySeries {
         operand.require_supported()?;
         replacement.require_supported()?;
         let mut cells = ReplacedCells::new(&operand, &replacement);
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
         let col = self.inner.data();
-        let Some(old) = cells.matched(col.dtype())? else {
+        let Some(old) = cells.matched(col.dtype(), &mut scope)? else {
             return col_to_series(&self.inner, col.clone());
         };
         let key = replacement_key(&old, 0);
         let planned = col
-            .plan_replace(|i| replacement_key(col, i) == key, || cells.written(col.dtype()))
+            .plan_replace(|i| replacement_key(col, i) == key, || cells.written(col.dtype(), &mut scope))
             .map_err(pyerr)??;
-        col_to_series(&self.inner, planned.run().map_err(pyerr)?)
+        col_to_series(&self.inner, planned.run_in_budget(&mut scope).map_err(pyerr)?)
     }
 
     /// Linear interpolation across interior missing values (pandas
@@ -266,11 +295,7 @@ impl PySeries {
         self.inner.data().require_numeric().map_err(pyerr)?;
         Ok(crate::window::PyEwm {
             series: self.inner.clone(),
-            alpha: spec.alpha,
-            adjust: spec.adjust,
-            clock: spec.clock,
-            nan_policy: spec.nan_policy,
-            min_periods: spec.min_periods,
+            spec,
         })
     }
 
@@ -358,9 +383,9 @@ impl PySeries {
             if dropped == 0 {
                 return col_to_series(&self.inner, col.clone());
             }
-            let mut positions = volas_core::reserve_rows(col.len() - dropped, "non-NaN row positions").map_err(pyerr)?;
-            positions.extend((0..col.len()).filter(|&row| !col.is_nan_at(row)));
-            self.reindexed(&positions)
+            let mut budget = MemoryBudget::host_default();
+            let rows = crate::frame_index::filtered_rows(col.len(), |row| !col.is_nan_at(row), &budget)?;
+            crate::series_support::select_series_in(&self.inner, rows, &mut budget)
         })
     }
 
@@ -398,7 +423,7 @@ impl PySeries {
         let target = parse_cast_target(dtype)?;
         let col = py.detach(|| self.inner.data().astype(target)).map_err(pyerr)?;
         Ok(PySeries {
-            inner: Series::new(self.inner.name().map(str::to_owned), col, Arc::clone(self.inner.index())).map_err(pyerr)?,
+            inner: Series::new(self.inner.name().map(str::to_owned), col, self.inner.index().clone()).map_err(pyerr)?,
         })
     }
 

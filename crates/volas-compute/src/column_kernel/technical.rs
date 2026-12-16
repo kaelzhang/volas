@@ -6,7 +6,7 @@ use crate::{Clock, IndicatorOptions};
 use crate::missing::{gather_f64_into, KernelClock, KernelRow};
 use crate::window::{WindowMetric, WindowRequest};
 
-use super::{output, period, run};
+use super::{output, run};
 
 #[allow(clippy::too_many_arguments)]
 fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
@@ -19,7 +19,7 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
     budget: &mut MemoryBudget,
     project: impl Fn([Option<f64>; STATISTICS]) -> [Option<f64>; OUTPUTS],
 ) -> Result<[Column; OUTPUTS]> {
-    period(span)?;
+    crate::admission::validate_period(span)?;
     let len = inputs[0].len();
     let reductions = ReductionOptions {
         skipna: false,

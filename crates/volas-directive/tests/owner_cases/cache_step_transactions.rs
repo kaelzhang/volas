@@ -7,7 +7,8 @@ use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, Result, VolasError}
 use volas_compute::{Clock, IndicatorOptions};
 
 use session::capture;
-use volas_directive::{advance_cached_in_budget, PreparedCache};
+use crate::frame_runtime::advance_cached_fixture;
+use volas_directive::PreparedCache;
 use volas_directive::live::{CachePublication, Checkpoint, ComputedContinuation, LiveFrame};
 use volas_directive::{Ast, parse};
 
@@ -150,7 +151,7 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
                 let before_step = endpoints(&cached);
                 let before_values = values_bits(&cached);
                 let refresh = (expr == "ema:5" && replace).then(|| cached.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
-                let stepped = advance_cached_in_budget(&mut cached, CACHE, &node, (seed, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap();
+                let stepped = advance_cached_fixture(&mut cached, CACHE, &node, (seed, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap();
                 if let Some(mut refreshed) = refresh {
                     // The fifth complete input seeds the existing live session.
                     let expected = volas_directive::execute(source.frame(), &node, Default::default()).unwrap();
@@ -198,7 +199,7 @@ fn decline_frozen(width: usize) -> usize {
     let values = values_bits(&cached);
     assert_eq!(before.valid_rows, n);
     WIDE_ALLOCS.set(Some((width * size_of::<f64>(), 0)));
-    let value = advance_cached_in_budget(&mut cached, CACHE, &node, (n, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let value = advance_cached_fixture(&mut cached, CACHE, &node, (n, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let (_, calls) = WIDE_ALLOCS.replace(None).unwrap();
     assert_eq!(value, None);
     assert_endpoints(&endpoints(&cached), &before);
@@ -306,7 +307,7 @@ fn cache_transaction_contracts_have_independent_behavioral_checks() {
         assert!(matches!(error, Err(VolasError::Value(_))));
         assert_endpoints(&endpoints(&cached), &before);
         assert_eq!(values_bits(&cached), value);
-        assert!(advance_cached_in_budget(&mut cached, CACHE, &node, (64, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
+        assert!(advance_cached_fixture(&mut cached, CACHE, &node, (64, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
         assert_fresh(&cached, &frame(0, 65, None), &node);
     });
 }
@@ -327,7 +328,7 @@ fn declined_prepare_cannot_publish_partially_written_words() {
         let before = endpoints(&cached);
         let values = values_bits(&cached);
         assert_eq!(before.valid_rows, 128);
-        assert_eq!(advance_cached_in_budget(&mut cached, CACHE, &node, (128, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap(), None);
+        assert_eq!(advance_cached_fixture(&mut cached, CACHE, &node, (128, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap(), None);
         let mut cap = MemoryBudget::with_cap(Some(1));
         WIDE_ALLOCS.set(Some((32 * size_of::<f64>(), 0)));
         let result = cached.refresh_cached(Some(CACHE), &mut cap);
@@ -372,13 +373,13 @@ fn framed_tail_slots_are_validated_without_renumbering() {
         let before = endpoints(&cached);
         let attempt = |cached: &mut LiveFrame, malformed: bool| -> Result<Option<volas_core::Scalar>> {
             cached.advance_computed_in(CACHE, &mut volas_core::MemoryBudget::host_default(), |data, session| {
-                session.step_ring_words(data, &[LAYOUT], 6, |words, seeds| {
+                session.step_ring_words_in(data, &[LAYOUT], 6, |words, seeds| {
                     seeds[0].positions = &[0.0, 1.0];
                     for (slot, tail) in words.chunks_exact(2).enumerate() {
                         if !malformed || slot != 1 { seeds[0].tails[slot] = Some(RingTail::from_snapshot(tail, &[3.0]).unwrap()); }
                     }
                     Some(())
-                }, encode, |_, ring| {
+                }, encode, |_, ring, _, _| {
                     assert!(!malformed, "an invalid seed reached the transition");
                     ring.push_row(0, 2, [Some(7.0), Some(8.0), Some(9.0), None, None, None, None, None])?;
                     Ok(Some(volas_core::Scalar::F64(42.0)))

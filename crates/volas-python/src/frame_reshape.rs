@@ -2,7 +2,6 @@
 //! set_index, astype, dedup, nlargest, resample).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -19,6 +18,7 @@ use crate::scalar::LabelError;
 use crate::errors::pyerr;
 use crate::frame::{Fresh, PyDataFrame};
 use crate::frame_derive::RowSel;
+use crate::frame_index::{filtered_rows, index_order_in, top_positions_in};
 use crate::scalar::parse_label;
 use crate::series::PySeries;
 use crate::timeframe::{build_agg_spec_for, record_unique_column_key, resolve_time_frame};
@@ -73,23 +73,23 @@ impl PyDataFrame {
         let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
             let mut budget = MemoryBudget::host_default();
-            let df = view.frame_in(&mut budget)?;
-            if df.width() == 0 {
-                let i = match dup_keep {
-                    DuplicateKeep::Last => df.height().saturating_sub(1),
-                    DuplicateKeep::First => 0,
-                    DuplicateKeep::None => unreachable!("parse_duplicate_keep only returns First or Last"),
+            let rows = budget.transient(|scope| {
+                let df = view.frame_in(scope)?;
+                if df.width() == 0 {
+                    let i = match dup_keep {
+                        DuplicateKeep::Last => df.height().saturating_sub(1),
+                        DuplicateKeep::First => 0,
+                        DuplicateKeep::None => unreachable!("parse_duplicate_keep only returns First or Last"),
+                    };
+                    return Ok(RowSel::range(i, (i + 1).min(df.height())));
+                }
+                let dup = df.row_duplicated(None, dup_keep, scope).map_err(pyerr)?;
+                let ColumnView::Bool(flags, _) = dup.view() else {
+                    unreachable!("row_duplicated returns a bool column");
                 };
-                return self.derive_rows_in(&view, &RowSel::range(i, (i + 1).min(df.height())), &mut budget);
-            }
-            let dup = df.row_duplicated(None, dup_keep, &mut budget).map_err(pyerr)?;
-            let ColumnView::Bool(flags, _) = dup.view() else {
-                unreachable!("row_duplicated returns a bool column"); // LCOV_EXCL_LINE
-            };
-            let kept = flags.iter().filter(|&&d| !d).count();
-            let mut positions = reserve_rows(kept, "unique row positions").map_err(pyerr)?;
-            positions.extend((0..df.height()).filter(|&i| !flags[i]));
-            self.derive_rows_in(&view, &RowSel::Positions(positions), &mut budget)
+                filtered_rows(df.height(), |row| !flags[row], scope)
+            })?;
+            self.derive_rows_in(&view, &rows, &mut budget)
         })
     }
     /// True per row for a later duplicate of an earlier row (pandas `duplicated`).
@@ -102,7 +102,7 @@ impl PyDataFrame {
             let df = view.frame_in(&mut budget)?;
             let dup = df.row_duplicated(None, dup_keep, &mut budget).map_err(pyerr)?;
             Ok(PySeries {
-                inner: Series::new(None, dup, Arc::clone(df.index())).map_err(pyerr)?,
+                inner: Series::new(None, dup, df.index().clone()).map_err(pyerr)?,
             })
         })
     }
@@ -137,17 +137,19 @@ impl PyDataFrame {
         let view = self.read()?;
         py.detach(|| {
             let mut budget = MemoryBudget::host_default();
-            let df = view.frame_in(&mut budget)?;
-            if let Some((_, step, len)) = df.index().range_parameters() {
-                let rows = if len <= 1 || (step > 0) == ascending {
-                    RowSel::range(0, len)
-                } else {
-                    RowSel::Stride(RowStride::new(len - 1, len, -1))
-                };
-                return self.derive_rows_in(&view, &rows, &mut budget);
-            }
-            let perm = df.index().argsort(ascending).map_err(pyerr)?;
-            self.derive_rows_in(&view, &RowSel::Positions(perm), &mut budget)
+            let labels = self.meta().labels();
+            let rows = budget.transient(|scope| {
+                let index = labels.index_in(scope)?;
+                if let Some((_, step, len)) = index.range_parameters() {
+                    return Ok(if len <= 1 || (step > 0) == ascending {
+                        RowSel::range(0, len)
+                    } else {
+                        RowSel::Stride(RowStride::new(len - 1, len, -1))
+                    });
+                }
+                index_order_in(&index, ascending, scope).map(RowSel::Positions)
+            })?;
+            self.derive_rows_in(&view, &rows, &mut budget)
         })
     }
 
@@ -191,46 +193,60 @@ impl PyDataFrame {
         }
         let py = slf.py();
         let pf = slf.try_borrow()?;
-        let out: Result<PyDataFrame, crate::array_like::DeferredError<'py>> = (|| {
-            let pf = pf;
+        let out = (move || -> Result<PyDataFrame, crate::array_like::DeferredError<'py>> {
             // Each label is converted as it is read — a name, or the row it labels — so no
             // Python object is kept per label.
             if axis == 1 {
                 let df = &pf.inner;
-                // a column may be named by exact label or any equivalent directive spelling
-                let labels = crate::sequence::argument_strings(labels, "labels", "labels")?;
-                let mut drop_names = Vec::with_capacity(labels.len());
-                for n in labels {
-                    match pf.live_column_position(&n) {
-                        Ok(pos) => drop_names.push(df.frame().names()[pos].clone()),
-                        Err(_) if ignore_missing => {}
-                        Err(_) => return Err(crate::errors::key_err(format!("[{n:?}] not found in axis")).into()),
+                let width = df.frame().width();
+                let mut budget = MemoryBudget::host_default();
+                let mut work = budget.scope();
+                let dropped = {
+                    let mut selection = work.scope();
+                    let names = crate::sequence::argument_strings_in(labels, "labels", "labels", &mut selection)?;
+                    selection.mark_transient();
+                    selection.charge_persistent(width, width as u128, "dropped column flags").map_err(pyerr)?;
+                    let mut dropped = volas_core::repeat_rows(false, width, "dropped column flags").map_err(pyerr)?;
+                    for name in names {
+                        match pf.live_column_position(&name) {
+                            Ok(pos) => dropped[pos] = true,
+                            Err(_) if ignore_missing => {}
+                            Err(_) => return Err(crate::errors::key_err(format!("[{name:?}] not found in axis")).into()),
+                        }
                     }
-                }
-                if !drop_names.iter().any(|name| df.is_computed(name)) {
+                    selection.commit();
+                    dropped
+                };
+                let count = dropped.iter().filter(|&&drop| drop).count();
+                work.charge_persistent(count, count as u128 * size_of::<&str>() as u128, "dropped column names")
+                    .map_err(pyerr)?;
+                let mut drop_refs = reserve_rows(count, "dropped column names").map_err(pyerr)?;
+                drop_refs.extend(df.frame().names().iter().zip(dropped).filter_map(
+                    |(name, drop)| drop.then_some(name.as_str()),
+                ));
+                if !drop_refs.iter().any(|name| df.is_computed(name)) {
                     pf.require_fresh()?;
                 }
-                let mut budget = MemoryBudget::host_default();
-                let mut next_inner = pf.inner.try_clone(&mut budget).map_err(pyerr)?;
+                let budget = &mut *work;
+                let mut next_inner = pf.inner.try_clone(budget).map_err(pyerr)?;
                 // Refresh retained caches before removing their inputs. The result owns
                 // those refreshes, and the dropped caches never have to run.
                 for stale in df.stale_computed_names() {
-                    if !drop_names.iter().any(|name| name == stale) {
+                    if !drop_refs.contains(&stale) {
                         let (_, result) =
-                            next_inner.refresh_cached_reporting(Some(stale), &mut budget);
+                            next_inner.refresh_cached_reporting(Some(stale), budget);
                         result.map_err(pyerr)?;
                     }
                 }
-                let drop_refs: Vec<&str> = drop_names.iter().map(String::as_str).collect();
-                next_inner = next_inner.drop_columns(&drop_refs, &mut budget).map_err(pyerr)?;
+                next_inner = next_inner.drop_columns(&drop_refs, budget).map_err(pyerr)?;
                 let next = PyDataFrame::from_parts(next_inner, None);
-                let inner = next.read()?.derive_data_in(Derivation::Continue, &mut budget)?;
+                let inner = next.read()?.derive_data_in(Derivation::Continue, budget)?;
                 return Ok(Self::derive_frame_in(
                     inner,
                     Derivation::Continue,
                     pf.tf.as_deref(),
                     TfDerivation::Project,
-                    &mut budget,
+                    budget,
                 )?);
             }
             let view = pf.read()?;
@@ -281,9 +297,8 @@ impl PyDataFrame {
                 if middle.is_empty() {
                     return Ok(RowSel::range(first, end));
                 }
-                let position_bytes = (remaining as u128 + dropped.capacity() as u128) * size_of::<usize>() as u128;
-                scope.check_transient(remaining, position_bytes, "remaining row positions").map_err(pyerr)?;
-                let mut positions = reserve_rows(remaining, "remaining row positions").map_err(pyerr)?;
+                crate::frame_index::fund_positions(&dropped, "dropped row positions", scope)?;
+                let mut positions = crate::frame_index::reserve_positions(remaining, "remaining row positions", scope)?;
                 for &i in middle {
                     positions.extend(first..i);
                     first = i + 1;
@@ -387,41 +402,79 @@ impl PyDataFrame {
     /// frame.
     #[pyo3(signature = (columns))]
     pub(crate) fn rename(&self, columns: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
+        use pyo3::types::PyString;
         let view = self.read()?;
-        let base = view.derive_data(Derivation::NewSeries)?.into_frame();
-        let items = crate::sequence::dict_items(columns);
-        let mut mapping = HashMap::with_capacity(items.len());
-        let mut sources: volas_core::SeededHashMap<usize, String> =
-            volas_core::SeededHashMap::with_capacity_and_hasher(items.len(), Default::default());
-        for entry in items {
-            let (k, v) = entry?;
-            let from = k.extract::<String>()?;
-            let to = v.extract::<String>()?;
-            if let Ok(pos) = Self::column_position(&base, &from) {
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        let base = view.data_columns_in(&mut scope)?;
+        let base_bytes = scope.added_bytes();
+        let count = columns.len();
+        let role = "rename columns";
+        let tables = [
+            (count, size_of::<(String, String)>()),
+            (count, size_of::<(usize, String)>()),
+            (base.width(), size_of::<&str>()),
+        ].into_iter().map(|(entries, slot_bytes)| {
+            volas_core::BufferKind::HashTable { entries, slot_bytes }.bytes()
+        }).sum::<u128>();
+        let pairs = crate::pyheap::tuple_pairs(columns.py(), count)?
+            .saturating_add(count as u128 * crate::pyheap::POINTER);
+        scope.charge_persistent(count, tables + pairs, role).map_err(pyerr)?;
+        let mut mapping = HashMap::new();
+        let mut sources = volas_core::SeededHashMap::default();
+        volas_core::reserve_row_storage(count, role, |n| mapping.try_reserve(n)).map_err(pyerr)?;
+        volas_core::reserve_row_storage(count, role, |n| sources.try_reserve(n)).map_err(pyerr)?;
+        let mut utf8 = crate::sequence::Utf8Counter::default();
+        for entry in crate::sequence::dict_items(columns) {
+            let (key, value) = entry?;
+            let from = key.cast::<PyString>()?;
+            let to = value.cast::<PyString>()?;
+            let bytes = utf8.count(from)? as u128 + utf8.count(to)? as u128;
+            scope.check_transient(1, bytes, role).map_err(pyerr)?;
+            let from = from.to_str()?;
+            let to = to.to_str()?;
+            if let Ok(pos) = Self::column_position(&base, from) {
                 let actual = base.names()[pos].as_str();
-                record_unique_column_key(&mut sources, pos, from, actual, "rename")?;
-                mapping.insert(actual.to_string(), to);
+                scope.charge_persistent(1, bytes + actual.len() as u128, role).map_err(pyerr)?;
+                record_unique_column_key(&mut sources, pos, from.to_owned(), actual, "rename")?;
+                mapping.insert(actual.to_owned(), to.to_owned());
             }
         }
-        // a rename must not collide two columns onto one name (duplicate
-        // column names violate the unique-name contract) — fail-loud. A rename is a
-        // new series of the data columns: the cached ones are not carried.
-        let result: Vec<String> = base
-            .names()
-            .iter()
-            .map(|n| mapping.get(n).cloned().unwrap_or_else(|| n.clone()))
-            .collect();
-        let mut seen = volas_core::SeededHashSet::with_capacity_and_hasher(result.len(), Default::default());
-        for n in &result {
-            if !seen.insert(n) {
-                return Err(crate::errors::val_err(format!(
-                    "rename would produce duplicate column {n:?}"
-                )));
+        let names = || base.names().iter().map(|name| mapping.get(name).unwrap_or(name).as_str());
+        let mut seen = volas_core::SeededHashSet::default();
+        volas_core::reserve_row_storage(base.width(), role, |n| seen.try_reserve(n)).map_err(pyerr)?;
+        for name in names() {
+            if !seen.insert(name) {
+                return Err(crate::errors::val_err(format!("rename would produce duplicate column {name:?}")));
             }
         }
-        volas_directive::live::namespace::validate_data_names(result.iter().map(String::as_str)).map_err(pyerr)?;
-        let inner = base.rename(&mapping).map_err(pyerr)?;
-        self.derive_new_series(inner, TfDerivation::Rename(&mapping))
+        volas_directive::live::namespace::validate_data_names(names()).map_err(pyerr)?;
+        let width = base.width();
+        let source_names = base.names().iter().map(|name| name.len() as u128).sum::<u128>();
+        let result_names = names().map(|name| name.len() as u128).sum::<u128>();
+        let mapping_strings = mapping.iter().map(|(from, to)| from.len() as u128 + to.len() as u128).sum::<u128>();
+        let mapping_table = volas_core::BufferKind::HashTable {
+            entries: mapping.len(), slot_bytes: size_of::<(String, String)>(),
+        }.bytes();
+        let index_names = base.index().name().map_or(0, |name| name.len() as u128);
+        let schema_table = volas_core::BufferKind::HashTable {
+            entries: width, slot_bytes: size_of::<(String, usize)>(),
+        }.bytes();
+        let names_peak = (source_names + result_names).max(2 * result_names + schema_table);
+        let bytes = names_peak + mapping_strings + mapping_table + index_names
+            + width as u128 * (size_of::<String>() + size_of::<Column>()) as u128;
+        scope.check_transient(width, bytes, role).map_err(pyerr)?;
+        let inner = base.rename_in_budget(&mapping, &mut scope).map_err(pyerr)?;
+        drop(seen);
+        drop(sources);
+        drop(base);
+        let credit = volas_core::MemoryReservation::hold_plan_bytes(&mut scope, base_bytes, "renamed frame storage")
+            .map_err(pyerr)?;
+        drop(scope);
+        let mut scope = budget.scope();
+        let text = mapping.iter().map(|(from, to)| from.capacity() as u128 + to.capacity() as u128).sum::<u128>();
+        scope.charge_persistent(mapping.len(), mapping_table + text, role).map_err(pyerr)?;
+        self.derive_new_series_in(inner, TfDerivation::Rename(&mapping), Some(credit), &mut scope)
     }
 
     /// Move a column into the row index (pandas `set_index(col)`), returning a
@@ -430,46 +483,59 @@ impl PyDataFrame {
     pub(crate) fn set_index(&self, keys: &str) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let mut budget = MemoryBudget::host_default();
-        let inner = budget.transient(|scope| {
-            let base = view.derive_data_in(Derivation::NewSeries, scope)?.into_frame();
+        self.derive_transformed_in(TfDerivation::Relabel, &mut budget, |scope| {
+            let base = view.data_columns_in(scope)?;
             let pos = Self::column_position(&base, keys)?;
-            let name = base.names()[pos].clone();
-            let labels = &base.columns()[pos];
-            let index = volas_core::Index::from_column_tz_in_budget(labels, volas_core::Tz::Naive, scope)
-                .map_err(pyerr)?.with_name(Some(name));
-            let names = base.names().iter().enumerate()
-                .filter(|(j, _)| *j != pos).map(|(_, name)| name.clone()).collect();
-            let columns = base.columns().iter().enumerate()
-                .filter(|(j, _)| *j != pos).map(|(_, col)| col.clone()).collect();
-            DataFrame::new(names, columns, Some(index)).map_err(pyerr)
-        })?;
-        self.derive_new_series_in(inner, TfDerivation::Relabel, None, &mut budget)
+            base.set_index_in_budget(&base.names()[pos], scope).map_err(pyerr)
+        })
     }
 
     /// Cast columns to new dtypes (pandas `astype({col: dtype})`), returning a
     /// new frame — a new series: its data columns only, a cached directive being
     /// recomputed from the cast columns when it is asked for again.
     pub(crate) fn astype(&self, dtypes: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
+        use pyo3::types::PyString;
         let view = self.read()?;
         let mut budget = MemoryBudget::host_default();
-        let inner = budget.transient(|scope| {
-            let base = view.derive_data_in(Derivation::NewSeries, scope)?.into_frame();
-            let items = crate::sequence::dict_items(dtypes);
-            let mut targets = Vec::with_capacity(items.len());
-            let mut seen: volas_core::SeededHashMap<usize, String> =
-                volas_core::SeededHashMap::with_capacity_and_hasher(items.len(), Default::default());
-            for entry in items {
-                let (k, v) = entry?;
-                let name = k.extract::<String>()?;
-                let dt = v.extract::<String>()?;
-                let pos = Self::column_position(&base, &name)?;
+        self.derive_transformed_in(TfDerivation::Relabel, &mut budget, |scope| {
+            let base = view.data_columns_in(scope)?;
+            let mut selectors = scope.scope();
+            let count = dtypes.len();
+            let role = "astype selectors";
+            let pairs = crate::pyheap::tuple_pairs(dtypes.py(), count)?
+                .saturating_add(count as u128 * crate::pyheap::POINTER);
+            let table = volas_core::BufferKind::HashTable {
+                entries: count, slot_bytes: size_of::<(usize, String)>(),
+            }.bytes();
+            selectors.charge_persistent(
+                count, pairs + table + count as u128 * size_of::<(usize, volas_core::CastTarget<'_>)>() as u128,
+                role,
+            ).map_err(pyerr)?;
+            let mut targets = reserve_rows(count, role).map_err(pyerr)?;
+            let mut seen = volas_core::SeededHashMap::default();
+            volas_core::reserve_row_storage(count, role, |n| seen.try_reserve(n)).map_err(pyerr)?;
+            let mut utf8 = crate::sequence::Utf8Counter::default();
+            for entry in crate::sequence::dict_items(dtypes) {
+                let (key, value) = entry?;
+                let name = key.cast::<PyString>()?;
+                let dt = value.cast::<PyString>()?;
+                let name_bytes = utf8.count(name)?;
+                let dt_bytes = utf8.count(dt)?;
+                selectors.charge_persistent(1, name_bytes as u128 + dt_bytes as u128, role).map_err(pyerr)?;
+                let name = name.to_str()?;
+                let dt = dt.to_str()?;
+                let pos = Self::column_position(&base, name)?;
                 let actual = base.names()[pos].as_str();
-                record_unique_column_key(&mut seen, pos, name, actual, "astype")?;
-                targets.push((pos, parse_cast_target(&dt)?));
+                record_unique_column_key(&mut seen, pos, name.to_owned(), actual, "astype")?;
+                targets.push((pos, parse_cast_target(dt)?));
             }
-            base.cast_columns(&targets, scope).map_err(pyerr)
-        })?;
-        self.derive_new_series_in(inner, TfDerivation::Relabel, None, &mut budget)
+            selectors.mark_transient();
+            let result = base.cast_columns(&targets, &mut selectors).map_err(pyerr)?;
+            drop(targets);
+            drop(seen);
+            selectors.commit();
+            Ok(result)
+        })
     }
 }
 
@@ -527,9 +593,22 @@ impl PyDataFrame {
     /// The `n` extreme rows by `column` (ascending for nsmallest).
     fn extreme_rows(&self, df: &Fresh<'_>, n: usize, column: &str, ascending: bool) -> PyResult<PyDataFrame> {
         let mut budget = MemoryBudget::host_default();
-        let visible = df.frame_in(&mut budget)?;
-        let pos = Self::column_position(&visible, column)?;
-        let order = visible.columns()[pos].top_positions(n, ascending).map_err(pyerr)?;
+        let pos = Self::column_position(df.physical().frame(), column)?;
+        let (values, start) = df.cells(pos);
+        values.require_numeric().map_err(pyerr)?;
+        let order = budget.transient(|scope| {
+            if start == 0 && df.rows() == values.len() {
+                return top_positions_in(values, n, ascending, scope);
+            }
+            let end = start + df.rows();
+            let (plan, slot) = volas_core::MaterializationPlan::single(
+                "top rows column", df.rows(), values.slice_buffer_kind(start, end, 0),
+            );
+            let mut admitted = plan.admit(scope).map_err(pyerr)?;
+            let visible = values.slice_admitted(start, end, &mut admitted, slot).map_err(pyerr)?;
+            admitted.finish();
+            top_positions_in(&visible, n, ascending, scope)
+        })?;
         self.derive_rows_in(df, &RowSel::Positions(order), &mut budget)
     }
 }

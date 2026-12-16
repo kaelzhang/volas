@@ -216,6 +216,7 @@ mod gather;
 #[doc(hidden)]
 pub mod join;
 mod mutate;
+pub(crate) use mutate::StringScatterPlan;
 mod order;
 pub use order::DuplicateKeep;
 #[doc(hidden)]
@@ -765,7 +766,7 @@ mod tests_overflow;
 pub(crate) mod calendar;
 pub use calendar::{DatetimeField, DatetimeName, DatetimePredicate};
 pub(crate) mod capacity;
-pub use capacity::{admit_column_bytes, distinct_column_bytes, na_storage_bytes, sum_column_bytes, ColumnIdentity};
+pub use capacity::{na_storage_bytes, sum_column_bytes, ColumnIdentity};
 
 pub mod plan;
 pub use plan::{

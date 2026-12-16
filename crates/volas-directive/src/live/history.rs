@@ -156,80 +156,95 @@ enum CheckpointBank {
 struct AllocationIdentities {
     inline: [usize; 8],
     len: usize,
-    overflow: Vec<usize>,
-    exhausted: bool,
+    overflow: volas_core::SeededHashSet<usize>,
+    #[cfg(test)]
     fixed_capacity: bool,
 }
 
 impl AllocationIdentities {
-    fn insert(&mut self, id: usize) -> bool {
-        if self.inline[..self.len].contains(&id) || self.overflow.contains(&id) {
-            return false;
+    const ROLE: &'static str = "checkpoint allocation identities";
+
+    fn insert(&mut self, id: usize, live: u128, budget: &MemoryBudget) -> Result<bool> {
+        if self.inline[..self.len].contains(&id) {
+            return Ok(false);
         }
         if self.len < self.inline.len() {
             self.inline[self.len] = id;
             self.len += 1;
-        } else {
-            if self.exhausted || self.overflow.len() == self.overflow.capacity()
-                && (self.fixed_capacity || self.overflow.try_reserve(1).is_err())
-            {
-                self.exhausted = true;
-                return false;
-            }
-            self.overflow.push(id);
+            return Ok(true);
         }
-        true
+        if self.overflow.contains(&id) {
+            return Ok(false);
+        }
+        if self.overflow.len() == self.overflow.capacity() {
+            #[cfg(test)]
+            if self.fixed_capacity {
+                return Err(volas_core::materialization::reservation_error(1, Self::ROLE));
+            }
+            let target = self.overflow.capacity().saturating_mul(2).max(1);
+            volas_core::grow_hashset_with_base(
+                budget, live.saturating_sub(self.allocation_bytes()), &mut self.overflow,
+                target, Self::ROLE,
+            )?;
+        }
+        Ok(self.overflow.insert(id))
     }
 
     fn allocation_bytes(&self) -> u128 {
-        self.overflow.capacity() as u128 * size_of::<usize>() as u128
+        volas_core::hashset_table_bytes::<usize>(self.overflow.capacity())
     }
 
+    #[cfg(test)]
     fn prepare_growth(&mut self, additional: usize, live: u128, budget: &MemoryBudget) -> Result<()> {
         let count = (self.len + self.overflow.len()).checked_add(additional)
-            .ok_or_else(|| volas_core::materialization::capacity_overflow("checkpoint allocation identities"))?;
+            .ok_or_else(|| volas_core::materialization::capacity_overflow(Self::ROLE))?;
         let overflow = count.saturating_sub(self.inline.len());
         if overflow > self.overflow.capacity() {
-            self.overflow = budget.workspace("checkpoint allocation identities").alloc_vec(overflow, live)?;
+            budget.check_transient(overflow,
+                live.saturating_add(volas_core::hashset_table_bytes::<usize>(overflow)), Self::ROLE)?;
+            volas_core::reserve_row_storage(overflow, Self::ROLE, |target| {
+                self.overflow.try_reserve(target - self.overflow.len())
+            })?;
         }
         self.fixed_capacity = true;
         self.clear();
         Ok(())
     }
 
+    #[cfg(test)]
     fn clear(&mut self) {
         self.len = 0;
         self.overflow.clear();
-        self.exhausted = false;
     }
 }
 
 /// Account for the allocations held by checkpoint references and anchor stores.
 struct CheckpointMemory<'a> {
+    workspace: &'a MemoryBudget,
     budget: Option<&'a MemoryBudget>,
     seen: AllocationIdentities,
     seen_proofs: AllocationIdentities,
     seen_words: AllocationIdentities,
     distinct_proofs: bool,
     bytes: u128,
+    error: Option<VolasError>,
 }
 
 impl<'a> CheckpointMemory<'a> {
     fn total(&self) -> Result<u128> {
-        if self.seen.exhausted || self.seen_proofs.exhausted || self.seen_words.exhausted {
-            return Err(volas_core::materialization::reservation_error(1, "checkpoint allocation identities"));
-        }
-        Ok(self.bytes)
+        self.error.as_ref().map_or(Ok(self.bytes), |error| Err(error.clone()))
     }
 
-    fn new(budget: Option<&'a MemoryBudget>) -> Self {
+    fn new(workspace: &'a MemoryBudget, budget: Option<&'a MemoryBudget>) -> Self {
         Self {
+            workspace,
             budget,
             seen: AllocationIdentities::default(),
             seen_proofs: AllocationIdentities::default(),
             seen_words: AllocationIdentities::default(),
             distinct_proofs: false,
             bytes: 0,
+            error: None,
         }
     }
 
@@ -237,23 +252,35 @@ impl<'a> CheckpointMemory<'a> {
         self.seen.allocation_bytes() + self.seen_proofs.allocation_bytes() + self.seen_words.allocation_bytes()
     }
 
-    fn prepare_growth(&mut self, additional: usize, budget: &MemoryBudget) -> Result<()> {
+    #[cfg(test)]
+    fn prepare_growth(&mut self, additional: usize) -> Result<()> {
         let live = self.allocation_bytes();
-        self.seen.prepare_growth(additional, live, budget)?;
+        self.seen.prepare_growth(additional, live, self.workspace)?;
         let live = self.allocation_bytes();
-        self.seen_proofs.prepare_growth(additional, live, budget)?;
+        self.seen_proofs.prepare_growth(additional, live, self.workspace)?;
         let live = self.allocation_bytes();
-        self.seen_words.prepare_growth(additional, live, budget)?;
+        self.seen_words.prepare_growth(additional, live, self.workspace)?;
         self.bytes = 0;
         Ok(())
     }
 
-    fn reuse(self, budget: Option<&MemoryBudget>) -> CheckpointMemory<'_> {
+    #[cfg(test)]
+    fn reuse<'b>(self, workspace: &'b MemoryBudget, budget: Option<&'b MemoryBudget>) -> CheckpointMemory<'b> {
         let Self { mut seen, mut seen_proofs, mut seen_words, .. } = self;
         seen.clear();
         seen_proofs.clear();
         seen_words.clear();
-        CheckpointMemory { budget, seen, seen_proofs, seen_words, distinct_proofs: false, bytes: 0 }
+        CheckpointMemory { workspace, budget, seen, seen_proofs, seen_words, distinct_proofs: false, bytes: 0, error: None }
+    }
+
+    fn record_identity(error: &mut Option<VolasError>, result: Result<bool>) -> bool {
+        match result {
+            Ok(inserted) => inserted,
+            Err(refused) => {
+                *error = Some(refused);
+                false
+            }
+        }
     }
 
     fn resident(&mut self, bytes: u128) {
@@ -263,7 +290,8 @@ impl<'a> CheckpointMemory<'a> {
     }
 
     fn share<T>(&mut self, share: &StateShare<T>) -> bool {
-        if !self.seen.insert(share.identity()) {
+        let live = self.allocation_bytes();
+        if self.error.is_some() || !Self::record_identity(&mut self.error, self.seen.insert(share.identity(), live, self.workspace)) {
             return false;
         }
         let bytes = self.budget.map_or_else(|| share.allocated_header_bytes() as u128, |budget| budget.state_bytes(share));
@@ -272,16 +300,19 @@ impl<'a> CheckpointMemory<'a> {
     }
 
     fn point(&mut self, point: &Checkpoint) {
+        if self.error.is_some() { return; }
         if let Some(words) = &point.state {
             let id = words.identity();
-            if self.seen_words.insert(id) {
+            let live = self.allocation_bytes();
+            if Self::record_identity(&mut self.error, self.seen_words.insert(id, live, self.workspace)) {
                 let bytes = self.budget.map_or_else(|| words.allocated_bytes(), |budget| words.charged_state_bytes(budget));
                 self.bytes = self.bytes.saturating_add(bytes);
             }
         }
         if self.budget.is_none() {
             let proof = std::ptr::from_ref(point.binding()) as usize;
-            if self.distinct_proofs || self.seen_proofs.insert(proof) {
+            let live = self.allocation_bytes();
+            if self.distinct_proofs || Self::record_identity(&mut self.error, self.seen_proofs.insert(proof, live, self.workspace)) {
                 self.resident(point.binding.allocated_bytes());
             }
             self.resident(point.raw_allocated_bytes());
@@ -310,7 +341,7 @@ pub(super) fn charge_staged_checkpoint_bytes(
     role: &'static str,
 ) -> Result<()> {
     let measure = |credit: Option<&MemoryBudget>| {
-        let mut memory = CheckpointMemory::new(credit);
+        let mut memory = CheckpointMemory::new(budget, credit);
         for point in checkpoint.into_iter().chain(anchors) {
             memory.point(point);
         }
@@ -425,10 +456,9 @@ impl ComputedMeta {
         &mut self, checkpoint: std::result::Result<CheckpointRef, Option<VolasError>>,
         lead_rows: usize,
     ) {
-        self.checkpoint_lead_rows = lead_rows;
-        (self.checkpoint, self.lost) = match checkpoint {
-            Ok(point) => (Some(point), None),
-            Err(lost) => (None, lost),
+        (self.checkpoint, self.lost, self.checkpoint_lead_rows) = match checkpoint {
+            Ok(point) => (Some(point), None, lead_rows),
+            Err(lost) => (None, lost, 0),
         };
     }
 
@@ -473,28 +503,34 @@ impl CheckpointRef {
 }
 
 impl ComputedMeta {
-    pub(super) fn checkpoint_bytes(&self, budget: Option<&MemoryBudget>) -> u128 {
-        self.checkpoint_bytes_with(None, budget)
+    pub(super) fn checkpoint_bytes(&self, budget: &MemoryBudget, credited: bool) -> Result<u128> {
+        self.checkpoint_bytes_with(None, budget, credited)
     }
 
     pub(super) fn checkpoint_bytes_with(
-        &self, also: Option<&Self>, budget: Option<&MemoryBudget>,
-    ) -> u128 {
-        self.checkpoint_bytes_where(also, budget, |_| true)
+        &self, also: Option<&Self>, budget: &MemoryBudget, credited: bool,
+    ) -> Result<u128> {
+        self.checkpoint_bytes_where(also, budget, credited, |_| true)
     }
 
     pub(super) fn checkpoint_bytes_where(
-        &self, also: Option<&Self>, budget: Option<&MemoryBudget>,
+        &self, also: Option<&Self>, budget: &MemoryBudget, credited: bool,
         keep: impl Fn(&CheckpointRef) -> bool,
-    ) -> u128 {
-        let mut memory = CheckpointMemory::new(budget);
-        for meta in std::iter::once(self).chain(also) {
+    ) -> Result<u128> {
+        Self::checkpoints_bytes(std::iter::once(self).chain(also), budget, credited.then_some(budget), keep)
+    }
+
+    pub(super) fn checkpoints_bytes<'a>(
+        metas: impl Iterator<Item = &'a Self>, workspace: &MemoryBudget, credit: Option<&MemoryBudget>,
+        keep: impl Fn(&CheckpointRef) -> bool,
+    ) -> Result<u128> {
+        let mut memory = CheckpointMemory::new(workspace, credit);
+        for meta in metas {
             meta.visit_checkpoints(&mut memory, &keep);
         }
-        // A capacity quote that cannot finish must refuse admission. A failed
-        // credit lookup must leave all of the bytes payable by the holder.
-        memory.total().unwrap_or(if budget.is_none() { u128::MAX } else { 0 })
+        memory.total()
     }
+
     fn visit_checkpoints(&self, memory: &mut CheckpointMemory<'_>, keep: impl Fn(&CheckpointRef) -> bool) {
         for point in self.checkpoint.iter().chain(&self.pending) {
             if keep(point) && (memory.budget.is_none() || !point.forked) {

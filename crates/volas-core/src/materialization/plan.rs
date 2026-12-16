@@ -197,7 +197,9 @@ impl BufferKind {
         }
     }
 
-    pub(crate) fn check_layout(self, role: &str) -> Result<()> {
+    /// Validate addressable buffer dimensions before applying an operation's cap.
+    #[doc(hidden)]
+    pub fn check_layout(self, role: &str) -> Result<()> {
         if self.layout_fits() { Ok(()) } else { Err(super::capacity_overflow(role)) }
     }
 

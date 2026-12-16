@@ -645,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn quotient_sum_covers_tier1_tier2_specials_and_signed_or_zero_divisors() {
+    fn quotient_sum_preserves_signs_for_special_terms_and_zero_divisors() {
         let big = 2.0_f64.powi(600);
         let tiny = 2.0_f64.powi(-600);
         let budget = SpillBudget::new(1 << 20);
@@ -730,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn centered_quotient_ratio_covers_tier1_and_tier2_paths() {
+    fn centered_quotient_ratio_preserves_cancellation_and_extreme_terms() {
         let spill = SpillBudget::new(1 << 20);
         let big = 2.0_f64.powi(600);
         let tiny = 2.0_f64.powi(-600);

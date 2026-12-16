@@ -126,15 +126,13 @@ fn sliding_linear_state_wide_promotion_updates_bounds() {
     let w5 = [1e-300, 1e-300, 1e308, 1.0];
     state.try_step_stream(3, 4, 1e-300, None, |j| w3[j]).unwrap();
     state.try_step_stream(4, 4, 1e308, Some(1e-300), |j| w4[j]).unwrap();
-    state.with_sums(|sum, weighted| {
-        assert_eq!(sum.try_divided_by_wide(volas_numeric::wide::Wide::of(1.0)).unwrap(), 1e308);
-        assert_eq!(weighted.try_divided_by_wide(volas_numeric::wide::Wide::of(1.0)).unwrap(), 6e-300);
-    });
+    let (sum, weighted) = state.try_csum_states().unwrap();
+    assert_eq!(sum.value(), 1e308);
+    assert_eq!(weighted.value(), 6e-300);
     state.try_step_stream(5, 4, 1.0, Some(1e-300), |j| w5[j]).unwrap();
-    state.with_sums(|sum, weighted| {
-        assert_eq!(sum.try_divided_by_wide(volas_numeric::wide::Wide::of(1.0)).unwrap(), 1e308);
-        assert_eq!(weighted.try_divided_by_wide(volas_numeric::wide::Wide::of(1.0)).unwrap(), 1e308);
-    });
+    let (sum, weighted) = state.try_csum_states().unwrap();
+    assert_eq!(sum.value(), 1e308);
+    assert_eq!(weighted.value(), 1e308);
 }
 
 #[test]

@@ -140,7 +140,7 @@ fn cached_after_append(name: &str) -> LiveFrame {
 #[test]
 fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     crate::test_allocation::with_allocator(&ALLOCATOR, || {
-        use session::advance_cached_session;
+        use crate::owner_cases::advance_cached_session;
         use volas_directive::{resume_cache_in, exec::uses_resume_cache};
 
         let ema = parse("ema:3").unwrap();
@@ -170,7 +170,7 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
         );
         assert!(!df.has_stale_computed());
         let base =
-            StateBuffer::try_from_in(&state_words(&df.data_frame().unwrap(), &ema, 3).unwrap(), &mut MemoryBudget::host_default()).unwrap();
+            StateBuffer::try_from_in(&state_words(&df.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap(), &ema, 3).unwrap(), &mut MemoryBudget::host_default()).unwrap();
         assert!(
             resume_cache_in(&df, &other, &base, 3..4, 0, None, Default::default(), base.allocated_bytes(), &mut volas_core::MemoryBudget::host_default())
                 .unwrap()
@@ -197,7 +197,7 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
 #[test]
 fn a_resident_step_reuses_its_staged_slot() {
     crate::test_allocation::with_allocator(&ALLOCATOR, || {
-        use session::advance_cached_session;
+        use crate::owner_cases::advance_cached_session;
 
         // EMA(3) seeds at the mean 4 of 2, 4, 6; with weight 1/2 the price 8
         // moves it to 6. An identical bar preserves the source proof. A changed
@@ -250,7 +250,7 @@ fn a_resident_block_passes_a_missing_close_without_advancing() {
         .unwrap();
         let ema = parse("ema:3").unwrap();
         let base =
-            StateBuffer::try_from_in(&state_words(&df.data_frame().unwrap(), &ema, 3).unwrap(), &mut MemoryBudget::host_default()).unwrap();
+            StateBuffer::try_from_in(&state_words(&df.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap(), &ema, 3).unwrap(), &mut MemoryBudget::host_default()).unwrap();
         let result = resume_cache_in(&df, &ema, &base, 3..6, 0, None, Default::default(), base.allocated_bytes(), &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .unwrap();
@@ -810,7 +810,7 @@ fn measure_anchor_capture(
     use volas_core::MemoryBudget;
     use volas_directive::exec::DirectiveExecPlan;
 
-    let peak = DirectiveExecPlan::checkpoint_capture_peak(frame, node, &mut MemoryBudget::host_default());
+    let peak = DirectiveExecPlan::periodic_capture_peak(frame, node, &mut MemoryBudget::host_default());
     let mut one_short = MemoryBudget::with_cap(Some(u64::try_from(peak).unwrap() - 1));
     assert!(matches!(
         crate::owner_cases::PeriodicCapture::new(frame, node, Default::default()).run(&mut one_short),

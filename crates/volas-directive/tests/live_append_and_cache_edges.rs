@@ -219,7 +219,7 @@ fn computed_scalar_update_refreshes_valid_rows_and_reports_errors() {
         live.frame().column("value").unwrap().as_f64().unwrap(),
         &[1.0, 8.0, 3.0]
     );
-    assert_eq!(live.computed_columns()[0].1.valid_rows, 3);
+    assert_eq!(live.computed_entries().next().unwrap().1.valid_rows, 3);
 
     // A row past the frame is an error, never a silently dropped write.
     assert!(publish_rows(
@@ -347,7 +347,7 @@ fn continuing_a_cached_column_of_an_empty_frame_carries_no_state() {
         CacheStates::Words([None, None]),
     )
     .unwrap();
-    let meta = &live.computed_columns()[0].1;
+    let meta = live.computed_entries().next().unwrap().1;
     assert_eq!(
         (
             meta.valid_rows,
@@ -368,7 +368,7 @@ fn continuing_a_cached_column_of_an_empty_frame_carries_no_state() {
         CacheStates::Words([Some(vec![1.0]), Some(vec![2.0])]),
     )
     .unwrap();
-    let meta = &live.computed_columns()[0].1;
+    let meta = live.computed_entries().next().unwrap().1;
     assert_eq!(
         (
             meta.valid_rows,
@@ -387,7 +387,7 @@ fn a_failed_write_of_a_stepped_row_leaves_the_states_untouched() {
     // continuation is not lent and the step never runs.
     let stepped = live.advance_computed_in("value", &mut volas_core::MemoryBudget::host_default(), |_, _| unreachable!("no row to advance"));
     assert_eq!(stepped.unwrap(), None);
-    let meta = &live.computed_columns()[0].1;
+    let meta = live.computed_entries().next().unwrap().1;
     assert_eq!(
         (
             meta.valid_rows,
@@ -435,7 +435,7 @@ fn a_failed_write_of_a_stepped_row_leaves_the_states_untouched() {
         Ok(())
     });
     assert_eq!(stepped.unwrap(), Some(Scalar::F64(4.0)));
-    let meta = &live.computed_columns()[0].1;
+    let meta = live.computed_entries().next().unwrap().1;
     assert_eq!(
         (
             meta.valid_rows,

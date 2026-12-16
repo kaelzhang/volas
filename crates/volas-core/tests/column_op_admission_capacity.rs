@@ -175,17 +175,17 @@ fn a_frame_replaces_and_casts_inside_one_admission() {
     let cells = [Column::f64(vec![9.0]), Column::str(vec!["z".into()])];
     let keys = [Column::f64(vec![1.0]), Column::str(vec!["x".into()])];
     let out = frame
-        .replace_cells(|pos, col| {
+        .replace_cells_in_budget(|pos, col| {
             let key = &keys[pos];
             col.plan_replace(move |i| col.take(&[i]).unwrap().equals(key), || Ok::<_, VolasError>(cells[pos].clone()))
-        })
+        }, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .unwrap();
     assert_eq!(out[0].as_f64().unwrap(), &[9.0, 2.0, 9.0]);
     assert!(out[1].equals(&Column::str(vec!["z".into(), "y".into(), "z".into()])));
-    let failed = frame.replace_cells(|pos, col| {
+    let failed = frame.replace_cells_in_budget(|pos, col| {
         col.plan_replace(|_| true, || if pos == 1 { Err("second column") } else { Ok(cells[0].clone()) })
-    });
+    }, &mut volas_core::MemoryBudget::host_default());
     assert_eq!(failed.unwrap().err(), Some("second column"));
     // A frame cast admits against the caller's budget; past the cap it refuses.
     let targets = [(0, CastTarget::DType(DType::I64)), (1, CastTarget::DType(DType::Utf8))];

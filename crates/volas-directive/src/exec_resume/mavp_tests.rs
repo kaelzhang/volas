@@ -23,8 +23,8 @@ fn record(codec: &IndicatorCodec, state: &IndicatorState) -> Vec<u64> {
     words.into_iter().map(f64::to_bits).collect()
 }
 
-fn source<'a>(prices: &'a Column, selectors: &'a Column, keep_from: usize) -> MavpSource<'a> {
-    MavpSource { prices, selectors, coverage: 0..prices.len(), keep_from }
+fn source(prices: &Column, selectors: &Column, keep_from: usize) -> MavpSource {
+    MavpSource::new(prices, selectors, 0..prices.len(), keep_from).unwrap()
 }
 
 fn assert_refused_step(periods: &[f64], cut: usize, expected: f64, first_lane: bool) {
@@ -34,7 +34,7 @@ fn assert_refused_step(periods: &[f64], cut: usize, expected: f64, first_lane: b
     let codec = codec(2, 3, 0);
     let ample = MemoryBudget::host_default().workspace("MAVP fixture");
     let prefix = codec.capture_mavp_pass(&src, 0..cut, &[], &ample).unwrap();
-    let mut state = codec.restore(&prefix.after, &ample).unwrap();
+    let mut state = codec.restore_mavp(&prefix.after, &src, &ample).unwrap();
     let prior = record(&codec, &state);
     let cursor = state.cursor();
     let mut output = Vec::with_capacity(2);
@@ -63,7 +63,7 @@ fn assert_refused_step(periods: &[f64], cut: usize, expected: f64, first_lane: b
             let next = (short + ample_bytes) / 2;
             let probe = MemoryBudget::with_cap(Some(next));
             let workspace = probe.workspace("MAVP candidate").with_resident(cap as u128);
-            let mut candidate = codec.restore(&prefix.after, &ample).unwrap();
+            let mut candidate = codec.restore_mavp(&prefix.after, &src, &ample).unwrap();
             match codec.advance_mavp(&mut candidate, &src, &workspace) {
                 Err(VolasError::Memory(message))
                     if message.contains("MAVP lane replay") || message.contains("MAVP retained observations") =>
@@ -112,7 +112,7 @@ fn missing_mavp_operands_leave_warmup_without_a_lane() {
     let empty = codec.capture_mavp_pass(&src, 0..2, &[], &ample).unwrap();
     assert_eq!(empty.after.len(), RECORD_WORDS);
     assert_eq!(empty.values.null_count(), 2);
-    let mut state = codec.restore(&empty.after, &ample).unwrap();
+    let mut state = codec.restore_mavp(&empty.after, &src, &ample).unwrap();
     let small = MemoryBudget::with_cap(Some(2 * size_of::<u64>() as u64));
     assert_eq!(codec.advance_mavp(&mut state, &src, &small.workspace("one covered input")).unwrap(), None);
     assert_eq!(state.word_len(), RECORD_WORDS + INPUT_WORDS);
@@ -145,7 +145,7 @@ fn finite_mavp_checkpoint_banks_grow_only_for_selected_periods() {
     assert_eq!(late.after.len(), RECORD_WORDS + lane_width(2) + lane_width(7));
     assert_eq!(full.before.len(), late.after.len());
     assert_eq!(full.after.len(), late.after.len() + lane_width(5));
-    let mut state = codec.restore(&early.after, &workspace).unwrap();
+    let mut state = codec.restore_mavp(&early.after, &src, &workspace).unwrap();
     for row in 12..24 {
         let expected = match row { 16 => 14.0, 23 => 22.0, _ => row as f64 + 0.5 };
         assert_eq!(codec.advance_mavp(&mut state, &src, &workspace).unwrap(), Some(expected));
@@ -154,7 +154,7 @@ fn finite_mavp_checkpoint_banks_grow_only_for_selected_periods() {
 
     let mut duplicate = early.after.to_vec();
     duplicate.extend_from_slice(&early.after[RECORD_WORDS..]);
-    assert!(matches!(codec.restore(&duplicate, &workspace), Err(VolasError::Value(_))));
+    assert!(matches!(codec.restore_mavp(&duplicate, &src, &workspace), Err(VolasError::Value(_))));
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn recursive_mavp_keeps_one_shared_observation_tail_across_kinds() {
         let early = codec.capture_mavp_pass(&retained, 0..150, &[], &workspace).unwrap();
         assert_eq!(early.after.len(), early_raw.after.len() + 150 * INPUT_WORDS, "type {kind}");
         let full = codec.capture_mavp_pass(&retained, 0..180, &[], &workspace).unwrap();
-        let mut state = codec.restore(&early.after, &workspace).unwrap();
+        let mut state = codec.restore_mavp(&early.after, &retained, &workspace).unwrap();
         for row in 150..180 {
             let actual = codec.advance_mavp(&mut state, &retained, &workspace).unwrap().unwrap();
             assert_eq!(actual, 0.0, "type {kind} at {row}");
@@ -199,14 +199,14 @@ fn mavp_checkpoint_width_counts_each_distinct_selected_lane() {
         assert_eq!(second.len(), first.len() + selected_period_words(kind, 33), "kind {kind}");
         assert_eq!(full.after.len(), second.len(), "kind {kind}");
         assert_eq!(full.before.len(), second.len(), "kind {kind}");
-        let mut state = codec.restore(first, &workspace).unwrap();
+        let mut state = codec.restore_mavp(first, &input, &workspace).unwrap();
         for (row, want) in (202..206).zip([Some(0.0), None, Some(0.0), Some(0.0)]) {
             assert_eq!(codec.advance_mavp(&mut state, &input, &workspace).unwrap(), want, "kind {kind} at {row}");
         }
         assert!(record(&codec, &state).into_iter().eq(full.after.iter().map(|word| word.to_bits())));
         let mut duplicate = second.to_vec();
         duplicate[first.len()..first.len() + 2].copy_from_slice(&first[RECORD_WORDS..RECORD_WORDS + 2]);
-        assert!(matches!(codec.restore(&duplicate, &workspace), Err(VolasError::Value(_))));
+        assert!(matches!(codec.restore_mavp(&duplicate, &input, &workspace), Err(VolasError::Value(_))));
     }
 }
 
@@ -259,7 +259,7 @@ fn mavp_checkpoint_layout_and_continuation_agree_across_period_bounds() {
             let expected = RECORD_WORDS + (lo..=hi).map(|p| selected_period_words(kind, p)).sum::<usize>();
             assert_eq!(full.after.len(), expected, "{expression}");
             assert_eq!(full.before.len(), expected, "{expression}");
-            let mut state = codec.restore(full.points.at(cut).unwrap(), &workspace).unwrap();
+            let mut state = codec.restore_mavp(full.points.at(cut).unwrap(), &input, &workspace).unwrap();
             for row in cut..prices.len() {
                 if row + 1 == prices.len() {
                     assert!(record(&codec, &state).into_iter().eq(full.before.iter().map(|word| word.to_bits())), "{expression}");
@@ -286,18 +286,18 @@ fn mavp_checkpoint_refuses_impossible_retained_observations_and_lane_counts() {
         for at in [RECORD_WORDS + 2, RECORD_WORDS + 3 * INPUT_WORDS + 2] {
             let mut bad = initial.after.to_vec();
             bad[at] = f64::NAN;
-            assert!(matches!(codec.restore(&bad, &workspace), Err(VolasError::Value(_))));
+            assert!(matches!(codec.restore_mavp(&bad, &src, &workspace), Err(VolasError::Value(_))));
         }
         let src = source(&prices, &selectors, prices.len());
         let full = codec.capture_mavp_pass(&src, 0..prices.len(), &[], &workspace).unwrap();
         let mut truncated = full.after.to_vec();
         truncated.pop();
-        assert!(matches!(codec.restore(&truncated, &workspace), Err(VolasError::Value(_))));
+        assert!(matches!(codec.restore_mavp(&truncated, &src, &workspace), Err(VolasError::Value(_))));
         for word in [f64::NAN, -1.0, 1.5, 11.0] {
             let mut bad = full.after.to_vec();
             let observations = bad[37] as usize;
             bad[RECORD_WORDS + observations * INPUT_WORDS] = word;
-            assert!(matches!(codec.restore(&bad, &workspace), Err(VolasError::Value(_))));
+            assert!(matches!(codec.restore_mavp(&bad, &src, &workspace), Err(VolasError::Value(_))));
         }
     }
 }
@@ -396,12 +396,12 @@ fn recursive_mavp_declines_a_dormant_period_when_the_source_rows_are_missing() {
     let workspace = MemoryBudget::host_default().workspace("recursive MAVP source");
     let raw = source(&prices, &selectors, 0);
     let prefix = codec.capture_mavp_pass(&raw, 0..8, &[], &workspace).unwrap();
-    let mut state = codec.restore(&prefix.after, &workspace).unwrap();
+    let mut state = codec.restore_mavp(&prefix.after, &raw, &workspace).unwrap();
     assert_eq!(codec.advance_mavp(&mut state, &raw, &workspace).unwrap(), Some(8.5));
     let before = record(&codec, &state);
     let p = Column::f64(vec![10.0]);
     let s = Column::f64(vec![3.0]);
-    let truncated = MavpSource { prices: &p, selectors: &s, coverage: 9..10, keep_from: 9 };
+    let truncated = MavpSource::new(&p, &s, 9..10, 9).unwrap();
     let mut values = vec![-0.0_f64, 42.0];
     let outcome = codec.advance_mavp(&mut state, &truncated, &workspace);
     if let Ok(Some(value)) = &outcome {
@@ -463,14 +463,14 @@ fn trima_warmup_has_no_lane_and_a_forged_lane_count_is_refused() {
     let prefix = codec.capture_mavp_pass(&src, 0..5, &[], &workspace).unwrap();
     assert_eq!(prefix.after.len(), RECORD_WORDS);
     assert_eq!(prefix.values.null_count(), 5);
-    let mut state = codec.restore(&prefix.after, &workspace).unwrap();
+    let mut state = codec.restore_mavp(&prefix.after, &src, &workspace).unwrap();
     assert_eq!(codec.advance_mavp(&mut state, &src, &workspace).unwrap(), Some(13.0));
     let full = codec.capture_mavp_pass(&src, 0..11, &[], &workspace).unwrap();
     let output = vec![99.0_f64];
     for count in [0.0, 6.0, -1.0, 1.5, f64::NAN, f64::INFINITY] {
         let mut words = full.after.to_vec();
         words[RECORD_WORDS + 2] = count;
-        let result = codec.restore(&words, &workspace);
+        let result = codec.restore_mavp(&words, &src, &workspace);
         assert!(matches!(result, Err(VolasError::Value(_))), "lane count {count}");
         assert_eq!(output, [99.0], "lane count {count}");
     }
@@ -519,7 +519,7 @@ fn covered_recursive_mavp_matches_its_aligned_lane_at_each_warmup_boundary() {
             let options = volas_compute::IndicatorOptions { nan_policy: volas_core::NanPolicy::Omit, ..Default::default() };
             let expected = crate::exec::execute(&lane, &line, options).unwrap();
             let first = codec.capture_mavp_pass(&src, 0..1, &[], &workspace).unwrap();
-            let mut state = codec.restore(&first.after, &workspace).unwrap();
+            let mut state = codec.restore_mavp(&first.after, &src, &workspace).unwrap();
             assert!(!first.values.is_valid(0));
             let mut from = 1;
             for end in [warm, warm + 1, warm + 11, values.len()] {
@@ -536,7 +536,7 @@ fn covered_recursive_mavp_matches_its_aligned_lane_at_each_warmup_boundary() {
                 assert_eq!(state.word_len(), full.after.len());
                 let saved = record(&codec, &state);
                 assert!(saved.iter().copied().eq(full.after.iter().map(|word| word.to_bits())));
-                state = codec.restore(&full.after, &workspace).unwrap();
+                state = codec.restore_mavp(&full.after, &src, &workspace).unwrap();
                 from = end;
             }
         }

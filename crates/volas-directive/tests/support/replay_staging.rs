@@ -5,7 +5,7 @@ use volas_compute::IndicatorOptions;
 use crate::{execute, parse, Ast, PreparedCache};
 use crate::live::{Checkpoint, CheckpointBinding, CheckpointRef, LiveFrame, ANCHOR_SPACING};
 use crate::operands::Frame;
-use crate::replay::{stage_checkpoint_at_in, stage_checkpoint_for_retention_in, stage_states_at_in, StagedCheckpoint};
+use crate::replay::StagedCheckpoint;
 use crate::test_allocation::{measure, measure_layout, refuse_next_layout, refuse_nth_layout};
 use crate::checkpoint_fixtures as checkpoints;
 use crate::session_fixtures::{capture, TestFrameExecution};
@@ -55,7 +55,7 @@ fn a_replayed_boundary_allocates_no_checkpoint_reference_until_publication() {
     let replay = || {
         let mut budget = MemoryBudget::host_default();
         let workspace = budget.workspace("checkpoint staging");
-        stage_checkpoint_at_in(&frame, text, Frame::live(&frame, &workspace), 3, &mut budget)
+        frame.stage_checkpoint_at_in(text, Frame::live(&frame, &workspace), 3, &mut budget)
     };
     let expected_binding_allocs = usize::from(share_bytes::<CheckpointBinding>() == CheckpointRef::HEADER_BYTES);
     let word_owner = volas_core::materialization::state::StateShare::<Vec<f64>>::cold_allocation_layout();
@@ -117,7 +117,7 @@ fn a_single_row_without_continuation_publishes_no_replay_state() {
     let mut budget = MemoryBudget::host_default();
     let node = parse("close + 1").unwrap();
     frame.install_computed("cache", (*node).clone(), Default::default(), &mut budget).unwrap();
-    assert!(stage_states_at_in(&frame, "cache", 1, &mut budget).unwrap().is_none());
+    assert!(frame.stage_states_at_in("cache", 1, &mut budget).unwrap().is_none());
     let (_, states) = frame.computed_tail_in("cache", 1, &mut budget).unwrap();
     assert!(states.iter().all(Option::is_none));
     assert!(frame.computed_anchors_ref("cache").unwrap().nearest(0).is_none());
@@ -240,7 +240,7 @@ fn same_pass_anchors_match_prefix_continuations() {
                 if !anchors.is_empty() { assert_eq!(anchors.len(), 3, "{text}, origin {origin}, missing {missing}"); }
                 let mut budget = MemoryBudget::host_default();
                 let expected = [n, n - 1].map(|end| state_words_at_origin(&df, origin, text, &node, end));
-                let staged = stage_states_at_in(&live, text, n, &mut budget).unwrap();
+                let staged = live.stage_states_at_in(text, n, &mut budget).unwrap();
                 if let Some((ends, _)) = staged {
                     assert_endpoint_words([ends.last.as_deref(), ends.before_last.as_deref()],
                         &expected, text, origin, missing);
@@ -288,7 +288,7 @@ fn truncation_and_compaction_keep_absolute_anchors() {
     assert_eq!(retained.origin(), 900);
     let checkpoint = retained.computed_anchors_ref(CACHE).unwrap().nearest(1023).unwrap();
     assert_eq!(checkpoint.at, 1023);
-    let (point, _) = stage_checkpoint_for_retention_in(&retained, CACHE, 1023, 1024, &mut budget)
+    let (point, _) = retained.stage_checkpoint_for_retention_in(CACHE, 1023, 1024, &mut budget)
         .unwrap().expect("the retained anchor can seed replay");
     assert_eq!(point.at, 1023);
     assert!(retained.proves_checkpoint_record(&point));
@@ -319,11 +319,11 @@ fn staging_checkpoints_rebinds_without_publishing_anchors() {
     let retained = cached.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let workspace = budget.workspace("checkpoint staging");
     let StagedCheckpoint { point, anchors, .. } =
-        stage_checkpoint_at_in(&cached, CACHE, Frame::live(&cached, &workspace), at, &mut budget)
+        cached.stage_checkpoint_at_in(CACHE, Frame::live(&cached, &workspace), at, &mut budget)
             .unwrap().unwrap();
     assert_eq!(anchors.len(), 1);
     assert!(cached.proves_checkpoint(point.binding()));
-    let (actual, _) = stage_checkpoint_for_retention_in(&cached, CACHE, at, at + 1, &mut budget)
+    let (actual, _) = cached.stage_checkpoint_for_retention_in(CACHE, at, at + 1, &mut budget)
         .unwrap().unwrap();
     let expected = checkpoints::binding(&cached, &node, 0, at + 1);
     assert_eq!(actual.binding(), &expected);
@@ -335,13 +335,13 @@ fn staging_checkpoints_rebinds_without_publishing_anchors() {
     cached.assign_column_with_tf("close", Column::f64(vec![2.0; end]), None, &mut budget).unwrap();
     let workspace = budget.workspace("checkpoint staging");
     let StagedCheckpoint { point, anchors, .. } =
-        stage_checkpoint_at_in(&cached, CACHE, Frame::live(&cached, &workspace), at, &mut budget)
+        cached.stage_checkpoint_at_in(CACHE, Frame::live(&cached, &workspace), at, &mut budget)
             .unwrap().unwrap();
     assert_eq!(anchors.len(), 1);
     assert_eq!(point.binding(), &checkpoints::binding(&cached, &node, 0, at + 1));
     assert!(cached.proves_checkpoint(point.binding()));
     assert!(cached.computed_anchors_ref(CACHE).unwrap().nearest(at).is_none());
-    cached.keep_computed_anchors_in(CACHE, anchors, &mut budget).unwrap();
+    cached.publish_anchor_batch_for_fixture(CACHE, anchors, &mut budget).unwrap();
     assert_eq!(cached.computed_anchors_ref(CACHE).unwrap().nearest(at).unwrap().binding(), point.binding());
     assert!(budget.committed() >= cached.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
 }
@@ -360,7 +360,7 @@ fn a_checkpoint_of_an_empty_or_later_history_is_none() {
     let empty = cached(LiveFrame::new(frame().slice_data(0, 0).unwrap()).unwrap(), &mut budget);
     for at in [0, 1, 7] {
         assert_eq!(
-            stage_checkpoint_for_retention_in(&empty, "ema:5", at, at + 1, &mut budget).unwrap(),
+            empty.stage_checkpoint_for_retention_in("ema:5", at, at + 1, &mut budget).unwrap(),
             None,
             "an empty frame, row {at}"
         );
@@ -379,12 +379,12 @@ fn a_checkpoint_of_an_empty_or_later_history_is_none() {
     assert_eq!(later.height(), ROWS - CUT);
     for at in [0, CUT - 2, CUT - 1] {
         assert_eq!(
-            stage_checkpoint_for_retention_in(&later, "ema:5", at, at + 1, &mut budget).unwrap(),
+            later.stage_checkpoint_for_retention_in("ema:5", at, at + 1, &mut budget).unwrap(),
             None,
             "row {at} before the history"
         );
     }
-    let (point, _) = stage_checkpoint_for_retention_in(&later, "ema:5", CUT + 10, CUT + 11, &mut budget)
+    let (point, _) = later.stage_checkpoint_for_retention_in("ema:5", CUT + 10, CUT + 11, &mut budget)
         .unwrap().expect("the requested row is in the retained history");
     assert_eq!(point.at, CUT + 10);
     assert!(later.proves_checkpoint_record(&point));
@@ -457,7 +457,7 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
         )
         .expect("zero-column raw checkpoint within single-column budget");
     assert_eq!(frame.height(), 10);
-    let result = stage_checkpoint_for_retention_in(&frame, expr, over_work + 5, over_work + 6, &mut budget);
+    let result = frame.stage_checkpoint_for_retention_in(expr, over_work + 5, over_work + 6, &mut budget);
     assert!(matches!(&result, Err(VolasError::Memory(message))
         if message.starts_with(&format!("cannot reserve {} checkpoint raw rows:", over_work + 6))), "{result:?}");
     assert_memory_error(

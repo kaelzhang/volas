@@ -577,7 +577,7 @@ fn duplicate_install_updates_metadata_through_the_install_path() {
     assert_eq!(live.computed_binding_key("ma:2"), Some(key.as_ref()));
     assert!(live.proves_checkpoint(&source));
     live.append_rows(&close_df(&[5.0]), &mut budget).unwrap();
-    assert_eq!(live.stale_computed_columns(Some("ma:2"))[0].reach.lookback, reach.lookback);
+    assert_eq!(live.shared_stale_computed_columns(Some("ma:2")).next().unwrap().reach.lookback, reach.lookback);
 }
 
 #[test]
@@ -616,7 +616,9 @@ fn cell_writes_admit_the_source_directory_and_preserve_refused_batches() {
             };
             let start = live.logical_range().0;
             let before_values = col_opt_f64(&live.frame().columns()[col]);
-            let before_data = live.frame().allocated_bytes();
+            let before_data = volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            live.frame().columns(), Some(live.frame().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap();
             let before = live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap();
             assert_eq!(budget.committed(), before);
             let ballast = leave_headroom(&mut budget, free);
@@ -629,7 +631,9 @@ fn cell_writes_admit_the_source_directory_and_preserve_refused_batches() {
                 Err(VolasError::Memory(_)) => {
                     refused = true;
                     assert_eq!(col_opt_f64(&live.frame().columns()[col]), before_values);
-                    assert_eq!(live.frame().allocated_bytes(), before_data);
+                    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            live.frame().columns(), Some(live.frame().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), before_data);
                     assert_eq!(live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
                     assert_eq!(budget.committed(), before + ballast.bytes());
                 }
@@ -638,7 +642,9 @@ fn cell_writes_admit_the_source_directory_and_preserve_refused_batches() {
                     let mut expected = before_values;
                     expected[row] = Some(777.0);
                     assert_eq!(col_opt_f64(&live.frame().columns()[col]), expected);
-                    let bytes = live.frame().allocated_bytes() + (before - before_data) + directory;
+                    let bytes = volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            live.frame().columns(), Some(live.frame().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap() + (before - before_data) + directory;
                     assert_eq!(live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap(), bytes);
                     assert_eq!(budget.committed(), bytes + ballast.bytes());
                     break;
@@ -683,8 +689,34 @@ fn tracked_growth_and_assignment_charge_only_coexisting_new_buffers() {
         drop(ballast);
         let before = budget.committed();
         let assignment_bytes = ((N + 1) * size_of::<f64>()) as u128;
+        let values = Column::f64(vec![42.0; N + 1]);
         let ballast = leave_headroom(&mut budget, assignment_bytes);
-        live.assign_column_with_tf("tag", Column::f64(vec![42.0; N + 1]), None, &mut budget).unwrap();
+        assert!(matches!(
+            live.assign_column_with_tf("tag", values.clone(), None, &mut budget),
+            Err(VolasError::Memory(message)) if message.contains("frame column names")
+        ));
+        assert_eq!(budget.committed(), before + ballast.bytes());
+        assert!(!live.frame().has_column("tag"));
+        drop(ballast);
+
+        let width = live.width() + 1;
+        let name_bytes = live.frame().names().iter().map(String::len).sum::<usize>() + 3;
+        let buckets = if width == 6 { 8 } else { 16 };
+        let schema_bytes = (width * (size_of::<String>() + size_of::<Column>()) + 2 * name_bytes
+            + buckets * (size_of::<(String, usize)>() + 1) + 16) as u128
+            + volas_core::materialization::state::share_bytes::<Vec<String>>() as u128
+            + volas_core::materialization::state::share_bytes::<volas_core::SeededHashMap<String, usize>>() as u128;
+        let ballast = leave_headroom(&mut budget, assignment_bytes + schema_bytes - 1);
+        assert!(matches!(
+            live.assign_column_with_tf("tag", values.clone(), None, &mut budget),
+            Err(VolasError::Memory(_))
+        ));
+        assert!(!live.frame().has_column("tag"));
+        assert_eq!(budget.committed(), before + ballast.bytes());
+        drop(ballast);
+
+        let ballast = leave_headroom(&mut budget, assignment_bytes + schema_bytes);
+        live.assign_column_with_tf("tag", values, None, &mut budget).unwrap();
         assert_eq!(budget.committed(), before + ballast.bytes() + assignment_bytes);
         assert_eq!(live.frame().column("tag").unwrap().as_f64().unwrap(), &[42.0; N + 1]);
     }
@@ -751,7 +783,7 @@ fn unlabelled_single_fold_replaces_the_last_range_row_before_and_after_compactio
         vec![Column::f64(vec![10.0, 20.0, 30.0, 80.0])],
         Some(Index::new(None, IndexKind::Range { start: 0, len: 4 }).unwrap()),
     ).unwrap();
-    assert!(live.data_frame().unwrap().equals(&expected));
+    assert!(live.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap().equals(&expected));
 
     let mut compacted = LiveFrame::bounded(
         close_df(&[10.0, 20.0, 30.0, 40.0]), 3, &["ma:2"],
@@ -766,5 +798,73 @@ fn unlabelled_single_fold_replaces_the_last_range_row_before_and_after_compactio
         vec![Column::f64(vec![20.0, 30.0, 80.0])],
         Some(Index::new(None, IndexKind::Range { start: 1, len: 3 }).unwrap()),
     ).unwrap();
-    assert!(compacted.data_frame().unwrap().equals(&expected));
+    assert!(compacted.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap().equals(&expected));
+}
+
+#[test]
+fn slicing_after_a_repair_keeps_a_checkpoint_without_the_superseded_loss() {
+    use volas_core::{CellWrite, MemoryReservation, VolasError};
+
+    let frame = |values: Vec<i64>| {
+        DataFrame::new(vec!["close".into()], vec![Column::i64(values)], None).unwrap()
+    };
+    // The nested window makes compaction read row 10 to seal its new checkpoint.
+    let name = "rsi:3@(midpoint:4)";
+    let mut budget = MemoryBudget::host_default();
+    let mut live = LiveFrame::new(frame((1..=10).collect())).unwrap();
+    live.install_computed(name, parse(name).unwrap().as_ref().clone(), Default::default(), &mut budget).unwrap();
+    live.append_rows(&frame([vec![(1_i64 << 53) + 1], (12..=700).collect()].concat()), &mut budget).unwrap();
+    live.compact_to(692, &mut budget).unwrap();
+    assert_eq!(live.origin(), 8);
+    let loss = live.computed_history_lost(name);
+    assert!(matches!(loss, Some(VolasError::PrecisionLoss(message)) if message.ends_with("row 10")),
+        "loss {loss:?}, checkpoint {:?}", live.computed_checkpoint(name).map(|point| point.at));
+    assert!(live.computed_checkpoint(name).is_none());
+    live.apply_cell_writes(vec![CellWrite { col: 0, rows: vec![2], values: Column::i64(vec![11]) }], &mut budget).unwrap();
+
+    let selected = live.slice_rows(532, 552, &mut budget).unwrap();
+    let image = budget.transient(|scope| selected.continuation(scope)).unwrap();
+    assert_eq!(image.origin, 540);
+    assert_eq!(image.computed[0].checkpoint.as_ref().unwrap().at, 539);
+    assert_eq!(image.computed[0].lost, None);
+    let node = selected.computed_directive(name).unwrap();
+    let mut restored = LiveFrame::new(selected.frame().try_clone().unwrap()).unwrap().with_continuation(
+        image,
+        |_| Ok((node.clone(), volas_directive::lookback::reach(node))),
+        |_, _| true,
+        MemoryReservation::untracked(),
+        &mut budget,
+    ).unwrap();
+    restored.refresh_cached(Some(name), &mut budget).unwrap();
+    let output = restored.frame().column(name).unwrap();
+    assert_eq!(output.len(), 20);
+    for row in 0..output.len() {
+        assert!(output.is_valid(row));
+        assert_eq!(output.get_f64(row).to_bits(), 100.0_f64.to_bits());
+    }
+}
+
+#[test]
+fn compacted_refusal_preserves_the_original_absolute_input_row() {
+    use volas_core::{CellWrite, VolasError};
+
+    let name = "ema:3@(midpoint:3@close)";
+    let options = IndicatorOptions { window_clock: volas_compute::Clock::Positions, ..Default::default() };
+    let frame = DataFrame::new(vec!["close".into()], vec![Column::i64((1..=100).collect())], None).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let mut live = LiveFrame::new(frame).unwrap();
+    live.install_computed(name, parse(name).unwrap().as_ref().clone(), options, &mut budget).unwrap();
+    live.compact_to(80, &mut budget).unwrap();
+    assert_eq!(live.origin(), 20);
+    live.apply_cell_writes(vec![CellWrite {
+        col: 0, rows: vec![1], values: Column::i64(vec![(1_i64 << 53) + 1]),
+    }], &mut budget).unwrap();
+    live.compact_to(78, &mut budget).unwrap();
+    assert_eq!(live.origin(), 22);
+    let Some(VolasError::PrecisionLoss(message)) = live.computed_history_lost(name) else {
+        panic!("expected loss evidence from the removed input row");
+    };
+    assert!(message.ends_with("row 21"), "{message}");
+    assert!(matches!(live.refresh_cached(Some(name), &mut budget),
+        Err(VolasError::PrecisionLoss(message)) if message.ends_with("row 21")));
 }

@@ -151,3 +151,18 @@ def test_repr_tiny_nonzero_floats_never_render_as_zero_and_huge_use_scientific()
     huge = repr(DataFrame({"x": [1e300]}))
     assert "1.000000e+300" in huge
     assert len(huge) < 100
+
+
+def test_declared_epoch_index_treats_nat_as_a_missing_label(tmp_path):
+    path = tmp_path / "labels.csv"
+    path.write_text("date,value\n0,10\nnAt,20\n")
+    with pytest.raises(ValueError, match="containing volas.NA as an index"):
+        volas.read_csv(path, index_col="date", date_unit="ns", keep_default_na=False)
+    path.write_text("date,value\n1970-01-01,10\nnAt,20\n")
+    with pytest.raises(ValueError, match="containing volas.NA as an index"):
+        volas.read_csv(path, index_col="date", parse_dates=["date"], keep_default_na=False)
+    path.write_text("date,value\n0,10\n1,20\n")
+    frame = volas.read_csv(path, index_col="date", date_unit="ns", keep_default_na=False)
+    assert frame.index.dtype == np.dtype("datetime64[ns]")
+    assert frame.index.view(np.int64).tolist() == [0, 1]
+    assert frame["value"].to_list() == [10, 20]

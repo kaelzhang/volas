@@ -1,3 +1,4 @@
+use volas_core::index::SharedIndex;
 #[path = "support/replacement_row.rs"]
 mod replacement_row;
 use replacement_row::append_replacement;
@@ -5,7 +6,6 @@ use replacement_row::append_replacement;
 #[path = "support/allocation.rs"]
 mod allocation;
 
-use std::sync::Arc;
 use volas_core::{
     datetime, BinOp, Buffer, BufferKind, CastTarget, ClipBound, Column, CombineOp, DataFrame,
     DType, DatetimeParseErrors, DuplicateKeep, FloatNaNMode, Index, Lifetime, MaterializationPlan,
@@ -93,9 +93,9 @@ fn datetime_parse_classifies_extreme_years_and_epoch_overflow() {
     ];
     for (text, fmt) in format_overflows {
         assert!(
-            matches!(datetime::parse_ns_format(text, fmt), Err(VolasError::Overflow(_))),
+            matches!(explicit_utc(text, fmt), Err(VolasError::Overflow(_))),
             "expected Overflow for ({text:?}, {fmt:?}), got {:?}",
-            datetime::parse_ns_format(text, fmt)
+            explicit_utc(text, fmt)
         );
     }
 
@@ -123,9 +123,9 @@ fn datetime_parse_classifies_extreme_years_and_epoch_overflow() {
     ];
     for (text, fmt) in format_invalids {
         assert!(
-            matches!(datetime::parse_ns_format(text, fmt), Err(VolasError::Value(_))),
+            matches!(explicit_utc(text, fmt), Err(VolasError::Value(_))),
             "expected Value for ({text:?}, {fmt:?}), got {:?}",
-            datetime::parse_ns_format(text, fmt)
+            explicit_utc(text, fmt)
         );
     }
 
@@ -208,7 +208,7 @@ fn empty_f64_column_with_out_of_domain_i64_scalar_matches_all_na() {
 }
 
 #[test]
-fn class_a_table_driven_checked_positions_and_ranges_never_panic() {
+fn invalid_positions_and_ranges_return_errors_without_panicking() {
     let len = 3usize;
     let width = 2usize;
     let bad_ranges = [(2, 1), (0, len + 1), (len, len + 1), (len + 1, len + 1), (0, usize::MAX), (usize::MAX, 0)];
@@ -349,13 +349,13 @@ fn class_a_table_driven_checked_positions_and_ranges_never_panic() {
         let mut c = col.clone();
         let o = one.clone();
         cases.push(("Column::scatter", Box::new(move || c.scatter(&[pos], &o).is_err())));
-        let mut ser = Series::new(Some("a".into()), col.clone(), Arc::new(idx.clone())).unwrap();
+        let mut ser = Series::new(Some("a".into()), col.clone(), SharedIndex::try_new(idx.clone()).unwrap()).unwrap();
         let o = one.clone();
         cases.push(("Series::scatter", Box::new(move || ser.scatter(&[pos], &o).is_err())));
         let ix = idx.clone();
         cases.push(("Index::take", Box::new(move || ix.take(&[pos]).is_err())));
         let d = df.clone();
-        cases.push(("DataFrame::take", Box::new(move || d.take(&[pos]).is_err())));
+        cases.push(("DataFrame::take_in_budget", Box::new(move || d.take_in_budget(&[pos], &mut volas_core::MemoryBudget::host_default()).is_err())));
         let mut d = df.clone();
         let src = df.clone();
         cases.push(("replacement source row", Box::new(move || append_replacement(&mut d, &src, pos).is_err())));
@@ -612,4 +612,11 @@ fn datetime_index_slicing_labels_refuse_budget_and_allocator_separately() {
     assert_eq!(exact.committed(), 0);
     assert_eq!(index.try_slice_in_budget(1, 3, &mut exact).unwrap().to_i64_labels().unwrap(), [20, 30]);
     assert_eq!(exact.committed(), 16);
+}
+
+fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
+    let budget = volas_core::MemoryBudget::host_default();
+    Ok(volas_core::datetime::Strptime::new_in_budget(format, &budget)?
+        .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget)?
+        .expect("strict explicit parse yields an instant"))
 }

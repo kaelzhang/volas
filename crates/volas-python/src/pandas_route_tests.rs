@@ -1,7 +1,7 @@
 use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
-use volas_core::FloatNaNMode;
+use volas_core::{FloatNaNMode, MemoryBudget};
 
 use super::{ColumnPlan, DType, PandasColumnPlan, PandasInspectCtx};
 
@@ -35,7 +35,7 @@ def make(dtype, rows, missing):
         ] {
             for (rows, missing) in [(67u64, true), (67, false), (0, false)] {
                 let array = samples.call_method1("make", (name, rows, missing)).unwrap();
-                let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None).unwrap();
+                let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None, &MemoryBudget::host_default()).unwrap();
                 let validity_bound = rows.div_ceil(64) * 8;
                 let cap = rows * width + if missing { validity_bound } else { 0 };
                 let col = inspect().materialize(volas_core::MemoryBudget::with_cap(Some(cap)), None).unwrap();
@@ -87,7 +87,7 @@ arr.tolist = public_values
         ).unwrap();
         let array = samples.getattr("arr").unwrap();
         let calls = samples.getattr("calls").unwrap();
-        let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None).unwrap();
+        let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None, &MemoryBudget::host_default()).unwrap();
         let short = inspect();
         let enough = inspect();
         array.delattr("_mask").unwrap();
@@ -118,7 +118,7 @@ source = pd.arrays.FloatingArray(np.array([np.nan, np.inf], dtype=np.float32),
 "#), c_str!("nullable_nan.py"), c_str!("nullable_nan"),
         ).unwrap();
         let array = module.getattr("source").unwrap();
-        let inspect = |mode| PandasColumnPlan::inspect(&ctx, &array, false, mode).unwrap();
+        let inspect = |mode| PandasColumnPlan::inspect(&ctx, &array, false, mode, &MemoryBudget::host_default()).unwrap();
 
         let dense = inspect(None).materialize(volas_core::MemoryBudget::with_cap(Some(8)), None).unwrap();
         assert_eq!(dense.na_count(), 0);
@@ -174,4 +174,28 @@ fn check_export_owns_the_complete_dtype_matrix() {
     assert!(check_export(DType::Datetime, ExportFamily::Instant).is_ok());
     assert!(check_export(DType::I64, ExportFamily::Instant).is_ok());
     assert!(check_export(DType::Bool, ExportFamily::Bool).is_ok());
+}
+
+#[test]
+fn unchanged_arrow_source_propagates_its_allocation_failure() {
+    crate::entry_budget::initialize();
+    Python::attach(|py| {
+        let pd = py.import("pandas").unwrap();
+        let ctx = PandasInspectCtx::new(&pd).unwrap();
+        let fixture = PyModule::from_code(
+            py,
+            c_str!("import pandas as pd\nsource = pd.array(range(137), dtype='int64[pyarrow]')"),
+            c_str!("arrow_source.py"),
+            c_str!("arrow_source"),
+        ).unwrap();
+        let source = fixture.getattr("source").unwrap();
+        let budget = MemoryBudget::host_default();
+        let inspected = PandasColumnPlan::inspect(&ctx, &source, false, None, &budget).unwrap();
+        let (result, fired) = crate::entry_budget::refuse_next_layout(
+            137 * size_of::<i64>(), align_of::<i64>(), || inspected.build(budget, None),
+        );
+        assert!(fired);
+        assert!(result.unwrap_err().is_instance_of::<PyMemoryError>(py));
+        assert_eq!(source.get_item(136).unwrap().extract::<i64>().unwrap(), 136);
+    });
 }

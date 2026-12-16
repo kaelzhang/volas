@@ -174,7 +174,7 @@ pub(crate) fn bind_unowned(name: &str) -> Result<Command<Bound>> {
             "\"{name}\" is neither a column nor a built-in command"
         )));
     }
-    bind_command_node(name, None, &[], &[])
+    bind_bare(name)
 }
 
 /// Bind to data columns named by `is_column`. A data column owns every canonical
@@ -487,7 +487,7 @@ pub fn uses_command_shadow(node: &Ast, name: &str) -> bool {
 /// unverifiable column reference and passes.
 fn check_bare_command(name: &str) -> Result<()> {
     if is_command(&normalize(name)) {
-        bind_command_node(name, None, &[], &[])?;
+        bind_bare(name)?;
     }
     Ok(())
 }

@@ -61,3 +61,21 @@ pub fn stream_directory_bytes(batch_capacity: usize, batches: usize, width: usiz
 
     batch_capacity * size_of::<Vec<ColumnEntry>>() + batches * width * size_of::<ColumnEntry>()
 }
+
+pub fn stream_schema_bytes(names: &[&str], keep_names: bool, type_bytes: usize) -> usize {
+    use arrow_schema::{Field, FieldRef};
+    use volas_core::{FloatNaNMode, ValidityBuilder};
+
+    let word = size_of::<usize>();
+    let name_bytes: usize = names.iter().map(|name| name.len()).sum();
+    let fields = 2 * word + names.len() * (size_of::<Field>() + 2 * word + size_of::<FieldRef>());
+    let returned_names = if keep_names {
+        names.len() * size_of::<String>() + name_bytes
+    } else {
+        0
+    };
+    let writer = (2 * size_of::<Vec<u64>>() + word + size_of::<Option<ValidityBuilder>>()
+        + size_of::<FloatNaNMode>()).next_multiple_of(word);
+    let build = word + size_of::<Column>().max(writer);
+    fields + name_bytes + returned_names + type_bytes + names.len() * (build + size_of::<Column>())
+}

@@ -3,6 +3,14 @@
 
 use super::*;
 
+pub(crate) struct StringScatterPlan {
+    from: usize,
+    has_missing: bool,
+    cells_slot: crate::PlanSlot,
+    str_slot: crate::PlanSlot,
+    val_slot: crate::PlanSlot,
+}
+
 impl Column {
     /// Append another column (grows in place past every other view of the buffer
     /// while it has room). A column of the same dtype appends as-is (the live fast
@@ -299,35 +307,11 @@ impl Column {
                 return Ok(());
             }
             let writes = [(positions, src)];
-            let len = self.len();
-            let payload_bytes = self.scatter_str_payload_bytes(&writes, budget)?;
-            let from = positions.iter().copied().min().unwrap();
-            let val_bytes = self.validity.scatter_growth_bytes_after_clone(len, from, src.has_missing())?;
-            let mut mat = crate::MaterializationPlan::new("string scatter bytes", len);
-            let cells_slot = mat.push(
-                crate::BufferKind::RawWords { count: len, elem_bytes: std::mem::size_of::<&str>() },
-                crate::SharingMode::Owned,
-                crate::Lifetime::Transient { stage: 0 },
-            );
-            let str_slot = mat.push(
-                crate::BufferKind::StrColumn {
-                    rows: len,
-                    spare_rows: 0,
-                    payload_bytes,
-                    spare_bytes: 0,
-                    validity: crate::ValiditySpec::None,
-                },
-                crate::SharingMode::Owned,
-                crate::Lifetime::Persistent,
-            );
-            let val_slot = mat.push(
-                crate::BufferKind::Overhead { bytes: val_bytes },
-                crate::SharingMode::Owned,
-                crate::Lifetime::Persistent,
-            );
+            let mut mat = crate::MaterializationPlan::new("string scatter bytes", self.len());
+            let plan = self.plan_str_scatter(&writes, &mut mat, budget)?;
             let mut scope = budget.scope();
             let mut admitted = mat.admit(&mut scope)?;
-            let rebuilt = self.scatter_str_admitted(&writes, &mut admitted, cells_slot, str_slot, val_slot)?;
+            let rebuilt = self.scatter_str_admitted(&writes, plan, &mut admitted)?;
             admitted.finish();
             scope.commit();
             *self = rebuilt;
@@ -349,9 +333,45 @@ impl Column {
         Ok(())
     }
 
+    /// Include one ordered UTF-8 scatter in the caller's materialization.
+    pub(crate) fn plan_str_scatter(
+        &self,
+        writes: &[(&[usize], &Column)],
+        mat: &mut crate::MaterializationPlan,
+        budget: &MemoryBudget,
+    ) -> Result<StringScatterPlan> {
+        let len = self.len();
+        let payload_bytes = self.scatter_str_payload_bytes(writes, budget)?;
+        let from = writes.iter().flat_map(|(rows, _)| rows.iter().copied()).min().expect("nonempty scatter");
+        let has_missing = writes.iter().any(|(_, src)| src.has_missing());
+        let val_bytes = self.validity.scatter_growth_bytes_after_clone(len, from, has_missing)?;
+        let cells_slot = mat.push(
+            crate::BufferKind::RawWords { count: len, elem_bytes: std::mem::size_of::<&str>() },
+            crate::SharingMode::Owned,
+            crate::Lifetime::Transient { stage: 0 },
+        );
+        let str_slot = mat.push(
+            crate::BufferKind::StrColumn {
+                rows: len,
+                spare_rows: 0,
+                payload_bytes,
+                spare_bytes: 0,
+                validity: crate::ValiditySpec::None,
+            },
+            crate::SharingMode::Owned,
+            crate::Lifetime::Persistent,
+        );
+        let val_slot = mat.push(
+            crate::BufferKind::Overhead { bytes: val_bytes },
+            crate::SharingMode::Owned,
+            crate::Lifetime::Persistent,
+        );
+        Ok(StringScatterPlan { from, has_missing, cells_slot, str_slot, val_slot })
+    }
+
     /// Upper-bound UTF-8 payload byte count of rebuilding this `Utf8` column after
     /// applying `writes` in order (a later write to the same row wins).
-    pub(crate) fn scatter_str_payload_bytes(
+    fn scatter_str_payload_bytes(
         &self,
         writes: &[(&[usize], &Column)],
         budget: &MemoryBudget,
@@ -414,11 +434,10 @@ impl Column {
     pub(crate) fn scatter_str_admitted(
         &self,
         writes: &[(&[usize], &Column)],
+        plan: StringScatterPlan,
         admitted: &mut crate::AdmittedPlan,
-        cells_slot: crate::PlanSlot,
-        str_slot: crate::PlanSlot,
-        val_slot: crate::PlanSlot,
     ) -> Result<Column> {
+        let StringScatterPlan { from, has_missing, cells_slot, str_slot, val_slot } = plan;
         let ColumnValues::Str(v) = &self.data else {
             unreachable!("caller checked DType::Utf8"); // LCOV_EXCL_LINE
         };
@@ -446,11 +465,8 @@ impl Column {
         let rebuilt = builder.finish();
         drop(cells);
         let mut next_val = self.validity.clone();
-        if let Some(from) = writes.iter().flat_map(|(rows, _)| rows.iter().copied()).min() {
-            let has_missing = writes.iter().any(|(_, src)| src.has_missing());
-            let staged = next_val.stage_scatter_admitted(len, from, has_missing, admitted, val_slot)?;
-            next_val.install_staged(staged);
-        }
+        let staged = next_val.stage_scatter_admitted(len, from, has_missing, admitted, val_slot)?;
+        next_val.install_staged(staged);
         for &(positions, src) in writes {
             let sv = &src.validity;
             let pick = |k: usize| if src.len() == 1 { 0 } else { k };

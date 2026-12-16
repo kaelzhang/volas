@@ -46,17 +46,17 @@ fn select_shares_index() {
     let sub = df.select(&["b".into()]).unwrap();
     assert_eq!(sub.width(), 1);
     assert_eq!(sub.height(), 3);
-    assert!(Arc::ptr_eq(df.index(), sub.index()));
+    assert!(df.index().ptr_eq(sub.index()));
 }
 
 #[test]
 fn slice_and_take() {
     let df = sample();
-    let s = df.slice_rows(1, 3, SliceMode::ReadOnly).unwrap();
+    let s = df.slice_rows_in_budget(1, 3, SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap();
     assert_eq!(s.height(), 2);
     assert_eq!(s.column("a").unwrap().as_f64().unwrap(), &[2.0, 3.0]);
 
-    let f = df.take(&[0, 2]).unwrap();
+    let f = df.take_in_budget(&[0, 2], &mut crate::MemoryBudget::host_default()).unwrap();
     assert_eq!(f.height(), 2);
     assert_eq!(f.column("b").unwrap().as_i64().unwrap(), &[10, 30]);
 }
@@ -76,10 +76,10 @@ fn append_extends() {
 #[test]
 fn names_arc_is_pointer_stable_across_row_appends() {
     let mut df = sample();
-    let before = std::sync::Arc::as_ptr(df.names_arc());
-    assert_eq!(df.names_arc().as_slice(), df.names());
+    let before = df.names_owner().identity();
+    assert_eq!(df.names_owner().as_slice(), df.names());
     df.append(&sample()).unwrap();
-    assert!(std::ptr::eq(before, std::sync::Arc::as_ptr(df.names_arc())));
+    assert_eq!(before, df.names_owner().identity());
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn set_index_moves_column_out() {
         None,
     )
     .unwrap();
-    let indexed = df.set_index("t").unwrap();
+    let indexed = df.set_index_in_budget("t", &mut crate::MemoryBudget::host_default()).unwrap();
     assert_eq!(indexed.names(), &["v".to_string()]);
     assert_eq!(indexed.index().name(), Some("t"));
     assert_eq!(
@@ -100,8 +100,8 @@ fn set_index_moves_column_out() {
             .with_name(Some("t".into()))
     );
     assert!(indexed.column("t").is_err());
-    assert!(df.set_index("v").is_err());
-    assert!(df.set_index("missing").is_err());
+    assert!(df.set_index_in_budget("v", &mut crate::MemoryBudget::host_default()).is_err());
+    assert!(df.set_index_in_budget("missing", &mut crate::MemoryBudget::host_default()).is_err());
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn series_extracts_a_named_column() {
     let s = df.series("a").unwrap();
     assert_eq!(s.name(), Some("a"));
     assert_eq!(s.data().as_f64().unwrap(), &[1.0, 2.0, 3.0]);
-    assert!(Arc::ptr_eq(s.index(), df.index()));
+    assert!(s.index().ptr_eq(df.index()));
     assert!(df.series("missing").is_err());
 }
 
@@ -403,13 +403,13 @@ fn adding_to_a_zero_column_projection_preserves_the_shared_datetime_index() {
         Some(index),
     )
     .unwrap();
-    let shared = Arc::clone(source.index());
-    let mut projected = source.project(&[], 0, source.height()).unwrap();
+    let shared = source.index().clone();
+    let mut projected = source.project_in_budget(&[], 0, source.height(), &mut crate::MemoryBudget::host_default()).unwrap();
     assert_eq!((projected.width(), projected.height()), (0, 2));
     projected
         .set_column("replacement", Column::i64(vec![3, 4]))
         .unwrap();
-    assert!(Arc::ptr_eq(projected.index(), &shared));
+    assert!(projected.index().ptr_eq(&shared));
     assert_eq!(projected.index().to_i64_labels().unwrap(), vec![10, 20]);
     assert_eq!(projected.index().name(), Some("time"));
     assert_eq!(projected.index().tz(), crate::Tz::fixed(3600).unwrap());
@@ -432,7 +432,7 @@ fn a_column_less_frame_with_rows_keeps_them_against_a_column_of_another_length()
         Some(index),
     )
     .unwrap();
-    let mut projected = source.project(&[], 0, source.height()).unwrap();
+    let mut projected = source.project_in_budget(&[], 0, source.height(), &mut crate::MemoryBudget::host_default()).unwrap();
     let refused = projected
         .set_column("short", Column::i64(vec![99]))
         .unwrap_err();
@@ -443,10 +443,10 @@ fn a_column_less_frame_with_rows_keeps_them_against_a_column_of_another_length()
     assert_eq!((projected.width(), projected.height()), (0, 3));
     assert_eq!(projected.index().to_i64_labels().unwrap(), vec![10, 20, 30]);
     let mut empty = DataFrame::new(vec![], vec![], None).unwrap();
-    let labels = Arc::clone(empty.index());
+    let labels = empty.index().clone();
     empty.set_column("x", Column::f64(vec![])).unwrap();
     assert_eq!((empty.width(), empty.height()), (1, 0));
-    assert!(Arc::ptr_eq(empty.index(), &labels));
+    assert!(empty.index().ptr_eq(&labels));
 }
 
 #[test]
@@ -461,7 +461,7 @@ fn replacement_before_an_unmaterializable_tail_preserves_index() {
     )
     .unwrap();
     let mut target = DataFrame::new(vec![], vec![], Some(index)).unwrap();
-    let before_index = Arc::clone(target.index());
+    let before_index = target.index().clone();
     let rows = DataFrame::new(
         vec![],
         vec![],
@@ -471,6 +471,6 @@ fn replacement_before_an_unmaterializable_tail_preserves_index() {
     assert!(
         matches!(target.append(&rows), Err(VolasError::Value(m)) if m.contains("a frame holds at most"))
     );
-    assert!(Arc::ptr_eq(target.index(), &before_index));
+    assert!(target.index().ptr_eq(&before_index));
     assert_eq!(target.height(), len);
 }

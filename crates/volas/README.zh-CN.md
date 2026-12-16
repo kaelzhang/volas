@@ -311,7 +311,7 @@ assert_eq!(String::from_utf8(buf).unwrap(), "close\n1.25\n2.50\n");
 
 四根 1 分钟 OHLCV bar 聚合成两根 5 分钟 bar，标签为 1970-01-01 UTC 的周期起点 `00:00` 和 `00:05`。流式构造请使用 `Cumulator::from_frame_in_budget(fine: &DataFrame, tf: TimeFrame, spec: AggSpec, budget: &mut MemoryBudget) -> Result<Self>`。它摄入初始批次，并在调用方账本上预留驻留存储。一次性入口（`Cumulator::from_frame(&fine, tf, spec)`、`cumulate`、`aggregate_period`）使用宿主机物理内存上限。两个构造器都为消费式输出和首次实时追加预留容量。合法的空 datetime 批次会保留 schema，等待首个周期。`append` 要求非空批次。开放周期的聚合错误可延迟到读取结果或结束该周期时报告。
 
-Python 的 `DataFrame(data, time_frame=...)` 按传入值显示预聚合行。折叠新行或重发的观测行时会应用聚合选项。参见[累积说明](../../docs/zh-CN/cumulation.md)。
+Python 的 `DataFrame(data, time_frame=...)` 按传入值显示预聚合行。折叠新行或重发的观测行时会应用聚合选项。参见[累积说明](https://github.com/kaelzhang/volas/blob/main/docs/zh-CN/cumulation.md)。
 
 ```rust
 use volas::{Column, DataFrame, Index, IndexKind, MemoryBudget, TimeFrame, Tz};
@@ -356,13 +356,13 @@ for bars in [batch, streamed] {
 
 Rust 增量输入可用 `volas::time::Cumulator::append(&mut self, fine, &mut budget)`，开放周期的细粒度 bar 由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold` / `try_clone`）维护。同族流式入口 `frame(&self, &mut budget)`、`last(&self, &mut budget)`、`into_parts(self, &mut budget)` 与 `into_frame(self, &mut budget)` 同样接收调用方的 `&mut MemoryBudget`。`frame` 返回独立快照，cumulator 仍可继续使用。`into_frame` 消费 cumulator 并返回独立的 frame。`into_parts` 还返回开放周期的 `FormingBar`，并在传入的预算上保有该对象的驻留预留。
 
-一次性入口（`Cumulator::from_frame(&fine, tf, spec)`、`cumulate`、`aggregate_period`）使用宿主机物理内存上限。`Cumulator::from_frame` 摄入初始批次，为消费式输出和首次实时追加预留容量。合法的空 datetime 批次会保留 schema，等待首个周期。`append` 要求非空批次。开放周期的聚合错误可延迟到读取结果或结束该周期时报告。
+空 datetime 批次作为种子时，`FormingBar::fold_bar` 将首根粗 bar 作为 `FoldOutcome::Updated` 返回，其中 `replaced_last_fine` 为 `false`。`FormingBar::rollover` 也可以开启首个周期并返回首根粗 bar。
 
 `time::Agg::reduce` 拒绝越界位置。空选择默认返回 `NA`，`Agg::Count` 返回 `0`，`Agg::Sum` 在 `min_count=0` 时也返回 `0`。`time::aggregate_period` 要求同一周期内非空、严格递增且不含 NaT 的 datetime bar。普通 `Index` 与 `DataFrame` 构造始终要求标签唯一。
 
 ## 错误处理
 
-可失败的函数返回 `Result<_, VolasError>`（单一错误枚举；`RowGroups` 操作返回 `Result<_, (usize, VolasError)>`，附带失败分组索引）——对非法输入不 panic。未知或格式错误的 directive 在 `parse` 处报错：
+可失败的函数返回 `Result<_, VolasError>`（单一错误枚举；`RowGroups` 操作返回 `Result<_, (usize, VolasError)>`，附带失败分组索引）——对非法输入不 panic。格式错误或显式写出的未知命令在 `parse` 处报错。单独的名称在执行时根据 frame 解析为列或命令。
 
 ```rust
 use volas::VolasError;
@@ -371,8 +371,8 @@ use volas::directive::parse;
 let ok = parse("ma:2");
 assert!(ok.is_ok());
 
-let bad: Result<_, VolasError> = parse("definitely_not_an_indicator:5");
-assert!(bad.is_err());
+assert!(matches!(parse("definitely_not_an_indicator:5"), Err(VolasError::Directive(_))));
+assert!(matches!(parse("ma:)"), Err(VolasError::Parse(_))));
 ```
 
 ## crate 结构

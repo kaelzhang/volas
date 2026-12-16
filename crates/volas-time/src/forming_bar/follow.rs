@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use volas_core::{
-    reserve_row_storage, BufferKind, Column, DType, DataFrame,
+    BufferKind, Column, DType, DataFrame,
     Lifetime, LosslessCast, MaterializationPlan, MemoryBudget, PlanSlot, Result, SharingMode,
     SliceMode, Tz, VolasError,
 };
@@ -13,7 +13,7 @@ use crate::time_frame::period_key;
 
 use super::aggregate::{period_order_error, FORMING_ROLE};
 use super::{
-    check_row_i64, check_tz_awareness, defer_non_memory, last_timestamp, materialize_new_period,
+    check_tz_awareness, defer_non_memory, last_timestamp, materialize_new_period,
     validate_open_bars_input, FoldOutcome, FormingBar, FormingState, RunningAggregate, TimedBar,
 };
 
@@ -57,12 +57,15 @@ impl FormingBar {
         empty_next: Option<&DataFrame>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        match self.follow_state(before, after, empty_next, budget)? {
-            Some(state) => self.publish_state_checked(state, None, budget, |_| Ok(())),
+        let mut scope = budget.scope();
+        let old = self.state.allocation_bytes(None, None, &mut scope)?;
+        let imported = old.saturating_sub(self.reservation.covered_bytes(&scope));
+        scope.charge_persistent(self.state.rows(), imported, FORMING_ROLE)?;
+        match self.follow_state(before, after, empty_next, &mut scope)? {
+            Some(state) => self.publish_state_checked(state, None, scope, |_| Ok(())),
             None => {
                 let rows = self.state.rows();
-                let retained = self.state.allocation_bytes(None, None, budget)?;
-                self.reserve_state(budget, rows, retained, retained)
+                self.reservation.publish_from_scope(scope, rows, old, old, FORMING_ROLE, |_| Ok(()))
             }
         }
     }
@@ -96,7 +99,9 @@ impl FormingBar {
         else {
             let tz = validate_open_bars_input(after, &self.spec)?;
             let key = period_key(after, self.time_frame, &tz)?;
-            let cloned = budget.transient(|scope| super::clone_frame(after, scope, "frame columns"))?;
+            let mut scope = budget.scope();
+            let cloned = super::clone_frame(after, &mut scope, "frame columns")?;
+            scope.commit();
             return Ok(Some(FormingState::Open {
                 bars: cloned,
                 key,
@@ -114,24 +119,9 @@ impl FormingBar {
             SharingMode::Owned,
             Lifetime::Persistent,
         );
-        let mut changes: Vec<FollowColumn<'_>> = Vec::new();
-        let changes_bytes =
-            (after.width() as u128).saturating_mul(std::mem::size_of::<FollowColumn<'_>>() as u128);
-        let changes_slot = if after.width() > 0 {
-            budget.check_transient(after.width(), changes_bytes, "open period column plans")?;
-            reserve_row_storage(after.width(), "open period column plans", |n| {
-                changes.try_reserve_exact(n)
-            })?;
-            Some(mat.push(
-                BufferKind::Overhead {
-                    bytes: changes_bytes,
-                },
-                SharingMode::Owned,
-                Lifetime::Transient { stage: 1 },
-            ))
-        } else {
-            None
-        };
+        let (mut changes, directory) = crate::fold_plan::reserve_fold_directory::<FollowColumn<'_>>(
+            budget, after.width(), "open period column plans",
+        )?;
         for (name, cell) in after.names().iter().zip(after.columns()) {
             let dtype = cell.dtype();
             let op = self.spec.op_for(name);
@@ -176,11 +166,9 @@ impl FormingBar {
             };
             changes.push(action);
         }
-        let bars = budget.transient(|scope| {
+        let mut scope = budget.scope();
+        let bars = (|scope: &mut volas_core::BudgetScope<'_>| {
             let mut admitted = mat.admit(scope)?;
-            if let Some(slot) = changes_slot {
-                admitted.claim_external(slot, changes_bytes);
-            }
             let mut columns = admitted.alloc_vec(output, changes.len())?;
             for (name, action) in after.names().iter().zip(changes) {
                 let next = match action {
@@ -228,7 +216,9 @@ impl FormingBar {
             admitted.finish();
             let names = after.names().to_vec();
             DataFrame::new(names, columns, Some((**held.index()).clone()))
-        })?;
+        })(&mut scope)?;
+        drop(directory);
+        scope.commit();
         Ok(Some(FormingState::Open {
             bars,
             key: open_key,
@@ -244,23 +234,23 @@ impl FormingBar {
         budget: &mut MemoryBudget,
         check_i64: impl FnMut(&str, i64) -> Result<()>,
     ) -> Result<(FormingState, DataFrame, bool)> {
-        budget.transient(|scope| {
+        let mut staged_scope = budget.scope();
+        let (state, rows, replaces) = (|scope: &mut volas_core::BudgetScope<'_>| {
             let (fine_ts, fine_tz) = self.validate_fine_batch(fine, target_tz, scope)?;
             self.check_batch_order(fine_ts)?;
             let covered = self.reservation.covered_bytes(scope);
-            let mut staged = scope.transient(|prepare| {
-                let original = self.state.allocation_bytes(None, None, prepare)?;
-                prepare.charge_persistent(
-                    self.state.rows(), original.saturating_sub(covered), FORMING_ROLE,
-                )?;
-                self.stage_shared_state(prepare)
-            })?;
+            let mut staged = self.stage_shared_state(scope)?;
             let (rows, replaces) = staged.fold_batch_in_place(
                 fine, fine_ts, fine_tz, target_tz, target_index_name, &self.state,
                 covered, scope, check_i64,
             )?;
-            Ok((staged.state, rows, replaces))
-        })
+            Ok::<_, VolasError>((staged.state, rows, replaces))
+        })(&mut staged_scope)?;
+        let covered = self.reservation.covered_bytes(&staged_scope);
+        let resident = self.state.allocation_bytes(Some(&state), Some(&rows), &mut staged_scope)?;
+        let directories = state.column_directory_bytes() + rows.column_directory_bytes();
+        staged_scope.commit_net(state.rows(), resident.saturating_sub(covered) + directories, FORMING_ROLE)?;
+        Ok((state, rows, replaces))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -278,45 +268,54 @@ impl FormingBar {
     ) -> Result<(DataFrame, bool)> {
         let mut combined: Option<DataFrame> = None;
         let mut replaces_forming = false;
+        let mut staged_credit = volas_core::MemoryReservation::default();
         let mut start = 0;
         while start < fine.height() {
             let grid_tz = self.grid_tz(target_tz);
             let run_end = self.same_period_run_end(fine_ts, start, &grid_tz);
-            let (row, updated_open) = budget.transient(|scope| {
-                let resident = original.allocation_bytes(Some(&self.state), &combined, scope)?;
-                scope.charge_persistent(
-                    self.state.rows(), resident.saturating_sub(covered), FORMING_ROLE,
-                )?;
-                if run_end - start > 1 {
-                    self.fold_same_period_run(
-                        fine, fine_ts, fine_tz, start, run_end, target_tz,
-                        target_index_name, scope, &mut check_i64,
-                    )
-                } else {
-                    match self.fold_staged(
-                        fine, start, (target_tz, target_index_name), scope, &mut check_i64,
-                    )? {
-                        FoldOutcome::Updated { row, .. } => Ok((row, true)),
-                        FoldOutcome::RolledOver { new_row, .. } => Ok((new_row, false)),
-                    }
+            let mut scope = budget.scope();
+            let already_paid = covered + staged_credit.covered_bytes(&scope);
+            let resident = original.allocation_bytes(Some(&self.state), &combined, &mut scope)?;
+            scope.charge_persistent(
+                self.state.rows(), resident.saturating_sub(already_paid), FORMING_ROLE,
+            )?;
+            let (row, updated_open) = if run_end - start > 1 {
+                self.fold_same_period_run(
+                    fine, fine_ts, fine_tz, start, run_end, target_tz,
+                    target_index_name, &mut scope, &mut check_i64,
+                )?
+            } else {
+                match self.fold_staged(
+                    fine, start, (target_tz, target_index_name), &mut scope, &mut check_i64,
+                )? {
+                    FoldOutcome::Updated { row, .. } => (row, true),
+                    FoldOutcome::RolledOver { new_row, .. } => (new_row, false),
                 }
-            })?;
+            };
             if let Some(output) = &mut combined {
-                budget.transient(|scope| {
-                    let resident = original.allocation_bytes(
-                        Some(&self.state), [&*output, &row], scope,
-                    )?;
-                    scope.charge_persistent(
-                        output.height(), resident.saturating_sub(covered), FORMING_ROLE,
-                    )?;
-                    output.append_in_window(&row, 0, 0, scope)
-                })?;
+                let resident = original.allocation_bytes(
+                    Some(&self.state), [&*output, &row], &mut scope,
+                )?;
+                let in_plan = scope.added_bytes();
+                scope.charge_persistent(
+                    output.height(), resident.saturating_sub(already_paid + in_plan), FORMING_ROLE,
+                )?;
+                output.append_in_window(&row, 0, 0, &mut scope)?;
+                drop(row);
             } else {
                 replaces_forming = original.rows() != 0 && updated_open;
                 combined = Some(row);
             }
+            let next = original.allocation_bytes(Some(&self.state), &combined, &mut scope)?;
+            let directories = self.state.column_directory_bytes()
+                + combined.as_ref().map_or(0, DataFrame::column_directory_bytes);
+            let next = next.saturating_sub(covered) + directories;
+            staged_credit.publish_from_scope(
+                scope, self.state.rows(), next, next, FORMING_ROLE, |_| Ok::<_, VolasError>(()),
+            )?;
             start = run_end;
         }
+        staged_credit.return_to_plan();
         Ok((combined.expect("non-empty batch produces at least one row"), replaces_forming))
     }
 
@@ -432,10 +431,10 @@ impl FormingBar {
                 self.time_frame,
                 &grid_tz,
                 layout.as_ref(),
+                Some(check_i64),
                 &mut scope,
             )?;
             let row = super::clone_frame(agg.current(), &mut scope, "frame columns")?;
-            check_row_i64(&row, check_i64)?;
             if let FormingState::Open {
                 aggregate, ..
             } = &mut self.state
@@ -490,10 +489,10 @@ impl FormingBar {
             self.time_frame,
             &grid_tz,
             layout.as_ref(),
+            Some(check_i64),
             &mut scope,
         )?;
         let row = super::clone_frame(agg.current(), &mut scope, "frame columns")?;
-        check_row_i64(&row, check_i64)?;
         self.state = FormingState::Open {
             bars: next_open,
             key: run_key,
@@ -551,11 +550,12 @@ impl FormingBar {
                 BatchFoldError::Publish(error) => error,
             });
         }
+        let mut scope = budget.scope();
         let (state, rows, replaces) = self.stage_batch(
-            fine, target_tz, target_index_name, budget,
+            fine, target_tz, target_index_name, &mut scope,
             |name, value| check_i64(target, name, value),
         ).map_err(&mut map_err)?;
-        self.publish_state_checked(state, Some(&rows), budget, |scope| {
+        self.publish_state_checked(state, Some(&rows), scope, |scope| {
             publish(target, &rows, replaces, scope).map_err(BatchFoldError::Publish)
         }).map_err(|error| match error {
             BatchFoldError::Fold(error) => map_err(error),
@@ -674,4 +674,39 @@ fn forming_row_overwrite_error(name: &str, n: usize) -> VolasError {
          replaces it exactly. Write to closed rows, or re-send the latest fine bar \
          with corrected values."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use volas_core::{Index, IndexKind};
+    use crate::{Agg, AggSpec, TimeFrame};
+
+    #[test]
+    fn refusing_the_follow_plan_directory_preserves_the_original_open_period() {
+        let width = 7;
+        let index = Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap();
+        let before = DataFrame::new(
+            (0..width).map(|i| format!("column{i}")).collect(),
+            (0..width).map(|i| Column::i64(vec![i as i64])).collect(),
+            Some(index),
+        ).unwrap();
+        let mut budget = MemoryBudget::host_default();
+        let mut forming = FormingBar::from_bars(
+            before.try_clone().unwrap(), TimeFrame::Min5, AggSpec::new(Agg::Last, []), &mut budget,
+        ).unwrap();
+        let committed = budget.committed();
+        let identity = forming.bars().unwrap().columns()[0].storage_identity();
+        let (result, fired) = crate::agg::allocation::refuse_next_layout(
+            width * std::mem::size_of::<FollowColumn<'_>>(),
+            std::mem::align_of::<FollowColumn<'_>>(),
+            || forming.follow(Some(&before), Some(&before), None, &mut budget),
+        );
+        assert!(fired);
+        assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains("open period column plans")));
+        assert_eq!(budget.committed(), committed);
+        assert_eq!(forming.last_ts(), Some(0));
+        assert!(forming.bars().unwrap().equals(&before));
+        assert_eq!(forming.bars().unwrap().columns()[0].storage_identity(), identity);
+    }
 }

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use volas_core::materialization::state::StateShare;
 use volas_core::column::join::{ColumnSegment, JoinSegmentPlan};
 use volas_core::materialization::{
     AdmittedPlan, AdmittedWorkspace, BufferKind, Lifetime, MaterializationPlan, MemoryBudget,
@@ -50,7 +51,7 @@ impl<'a> HistoryCompat<'a> {
 
 #[derive(Clone, Debug)]
 pub(super) struct Lead {
-    name_to_idx: Arc<SeededHashMap<String, usize>>,
+    name_to_idx: StateShare<SeededHashMap<String, usize>>,
     columns: Vec<Option<Column>>,
     height: usize,
     from: usize,
@@ -174,7 +175,7 @@ impl LeadBeforePlan {
 }
 
 impl Lead {
-    pub(super) fn holding(name_to_idx: Arc<SeededHashMap<String, usize>>, columns: Vec<Option<Column>>, rows: usize) -> Lead {
+    pub(super) fn holding(name_to_idx: StateShare<SeededHashMap<String, usize>>, columns: Vec<Option<Column>>, rows: usize) -> Lead {
         Lead { name_to_idx, columns, height: rows, from: 0, to: rows }
     }
 
@@ -213,7 +214,7 @@ impl Lead {
     }
 
     fn column(&self, name: &str) -> Option<&Column> {
-        self.columns[*self.name_to_idx.get(name)?].as_ref()
+        self.columns[*self.name_to_idx.get().get(name)?].as_ref()
     }
 
     pub(super) fn over(&self, frame: &LiveFrame) -> Lead {
@@ -221,7 +222,7 @@ impl Lead {
             self.column(n).filter(|_| !frame.computed.contains_key(n.as_str())).cloned()
         };
         let columns = frame.frame.names().iter().map(held).collect();
-        Lead { name_to_idx: frame.frame.name_to_idx_arc(), columns, ..*self }
+        Lead { name_to_idx: frame.frame.name_directory(), columns, ..*self }
     }
 
     fn trimmed(&self, rows: usize, budget: &mut MemoryBudget) -> Result<Option<Lead>> {
@@ -386,7 +387,7 @@ impl LiveFrame {
             history.push((i < raw).then(|| buffer(from..from + lead_rows)));
         }
         let lead = Lead {
-            name_to_idx: self.frame.name_to_idx_arc(),
+            name_to_idx: self.frame.name_directory(),
             columns: history,
             height: lead_rows,
             from: 0,
@@ -440,7 +441,7 @@ impl LiveFrame {
             })
             .collect();
         let lead = Lead {
-            name_to_idx: self.frame.name_to_idx_arc(),
+            name_to_idx: self.frame.name_directory(),
             columns,
             height: rows,
             from: 0,
@@ -532,7 +533,7 @@ impl LiveFrame {
         computed: &SeededHashMap<Arc<str>, ComputedMeta>,
         admitted: &mut AdmittedPlan,
     ) -> Result<Option<Lead>> {
-        let name_to_idx = self.frame.name_to_idx_arc();
+        let name_to_idx = self.frame.name_directory();
         let cols = self.frame.columns();
         match plan {
             LeadBeforePlan::Empty => Ok(None),
@@ -660,7 +661,7 @@ impl LiveFrame {
 
     pub(super) fn discard_raw_lead_column(&mut self, name: &str) {
         if let Some(lead) = &mut self.lead {
-            if let Some(&pos) = lead.name_to_idx.get(name) {
+            if let Some(&pos) = lead.name_to_idx.get().get(name) {
                 lead.columns[pos] = None;
             }
         }

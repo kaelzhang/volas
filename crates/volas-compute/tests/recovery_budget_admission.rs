@@ -223,8 +223,13 @@ fn linreg_resume_recovery_respects_tight_workspace() {
 fn repeat_column_entry_matches_expected_truths_and_enforces_memory_budget() {
     let truths = vec![Some(true), Some(true), None, Some(true), Some(false), Some(true), Some(true)];
     let bool_col = Column::bool_from_options(truths);
+    let mut zero = MemoryBudget::host_default();
+    assert!(matches!(
+        prod::repeat(&bool_col, 0, &mut zero),
+        Err(VolasError::Value(message)) if message == "rolling window must be >= 1"
+    ));
+    assert_eq!(zero.committed(), 0);
     let cases: &[(usize, &[Option<bool>])] = &[
-        (0, &[None, None, None, None, None, None, None]),
         (1, &[Some(true), Some(true), None, Some(true), Some(false), Some(true), Some(true)]),
         (2, &[None, Some(true), None, None, Some(false), Some(false), Some(true)]),
         (3, &[None, None, None, None, Some(false), Some(false), Some(false)]),

@@ -5,7 +5,6 @@ use volas_core::VolasError;
 use volas_compute::IndicatorOptions;
 use volas_directive::bind_live_frame;
 
-use std::sync::Arc;
 
 use volas_core::{CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz};
 use volas_directive::live::{
@@ -61,8 +60,8 @@ fn dropping_a_computed_cell_retires_its_previous_fold_layout() {
     )
     .unwrap();
     role_fixtures::publish_fixture(&mut target, "cache", dummy_ast(), reach()).unwrap();
-    let names_before = Arc::clone(target.frame().names_arc());
-    assert_eq!(target.data_frame().unwrap().names(), &["x"]);
+    let names_before = target.frame().names_owner().clone();
+    assert_eq!(target.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap().names(), &["x"]);
     let both = DataFrame::new(
         vec!["x".into(), "cache".into()],
         vec![Column::f64(vec![1.]), Column::f64(vec![2.])],
@@ -83,8 +82,8 @@ fn dropping_a_computed_cell_retires_its_previous_fold_layout() {
         .unwrap();
 
     assert!(!target.is_computed("cache"));
-    assert!(!Arc::ptr_eq(&names_before, target.frame().names_arc()));
-    assert_eq!(target.data_frame().unwrap().names(), &["x", "cache"]);
+    assert!(names_before.identity() != target.frame().names_owner().identity());
+    assert_eq!(target.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap().names(), &["x", "cache"]);
     target.check_data_rows(&both).unwrap();
     assert_eq!(target.frame().columns()[1].get_f64(0), 3.);
 }
@@ -174,10 +173,7 @@ fn restoring_different_computed_roles_retires_fold_proofs() {
     let left = restore("y");
     let mut right = restore("x");
 
-    assert!(!Arc::ptr_eq(
-        left.frame().names_arc(),
-        right.frame().names_arc()
-    ));
+    assert!(left.frame().names_owner().identity() != right.frame().names_owner().identity());
 
     let rows = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![3.])], None).unwrap();
     left.check_data_rows(&rows).unwrap();
@@ -406,7 +402,8 @@ fn fold_append_maps_tz_awareness_mismatch_and_restored_rejects_non_datetime() {
     )
     .err()
     .expect("expected non-datetime FormingBar::from_restored error");
-    assert!(matches!(restored_err, VolasError::Value(_) | VolasError::Index(_)));
+    assert!(matches!(restored_err, VolasError::DType(message)
+        if message == "restored period bars need a DatetimeIndex"));
 }
 
 #[test]
@@ -467,4 +464,27 @@ fn rejected_folded_range_landing_preserves_buffers_and_retries_by_position() {
     assert!((ema.get_f64(2) - 94.0 / 3.0).abs() < 1e-14);
     drop(live);
     assert_eq!(owner.committed(), 0);
+}
+
+#[test]
+fn a_same_value_labelled_fold_keeps_the_forming_generation_and_replaces_only_that_row() {
+    let frame = |labels: Vec<i64>, values: Vec<i64>| {
+        DataFrame::new(vec!["close".into()], vec![Column::i64(values)],
+            Some(Index::new(None, IndexKind::Int64(labels.into())).unwrap()),
+        ).unwrap()
+    };
+    let mut live = LiveFrame::new(frame(vec![13, 14], vec![4, 5])).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let original = live.source_generation_at(1).unwrap();
+    live.append_folded(&frame(vec![14, 15], vec![5, 50]), true, &mut budget).unwrap();
+    assert_eq!(live.frame().column("close").unwrap().as_i64().unwrap(), &[4, 5, 50]);
+    assert_eq!(live.source_generation_at(1), Some(original));
+    assert!(live.source_generation_at(2).is_some());
+    let held = budget.committed();
+    let history = budget.transient(|scope| live.continuation(scope)).unwrap();
+    let err = live.append_folded(&frame(vec![16], vec![60]), true, &mut budget).unwrap_err();
+    assert!(matches!(err, VolasError::Index(_)), "{err:?}");
+    assert_eq!(budget.committed(), held);
+    assert_eq!(budget.transient(|scope| live.continuation(scope)).unwrap(), history);
+    assert_eq!(live.frame().column("close").unwrap().as_i64().unwrap(), &[4, 5, 50]);
 }

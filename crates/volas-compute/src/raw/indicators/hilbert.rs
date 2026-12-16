@@ -91,18 +91,9 @@ pub fn mama_pass(
     Ok(unsafe { out.finish() })
 }
 
-// --- state-carry: resume the Hilbert core (additive; fallback stays correct) ----
-//
-// Every HT output's whole history compresses into the shared [`HtCoreState`]
-// (`CORE_STATE_LEN` words) plus a tiny per-output tail (a DC-phase ring, the
-// trendline `iTrend` triple, MAMA/FAMA accumulators, …). `*_final_state` captures
-// that state after a full compute; `*_resume` reconstructs it and steps the
-// recurrence over only the new bars `[from, n)`, emitting values bit-identical to a
-// fresh full recompute (the per-bar math is the single shared [`HtCoreState::step`]
-// and the same post-pass body). A resume at or before the core warm-up
-// (`from <=` the family's first recurrence bar) — or, for the price-windowed trendline / trendmode, before
-// a full dominant-cycle window is visible (`from < SMOOTH_PRICE_SIZE`) — returns
-// `None`, so the caller transparently keeps the correct full-recompute fallback.
+// The typed Hilbert codec writes the shared recurrence state and the selected
+// output's tail. Both batch execution and the continuation step use the same
+// core recurrence and output warm-up masks.
 
 /// A resumed bar's output under its full-compute mask: `NaN` below `mask`, else `v`.
 /// The bar index is that of the complete (gathered) rows, so missing rows can shift
@@ -215,7 +206,7 @@ fn mama_alpha(b: &HtBar, fast_limit: f64, slow_limit: f64, prev_phase: &mut f64)
 
 /// Advance the MAMA/FAMA recurrence by one bar (the verbatim body of [`mama`]'s
 /// loop), mutating `mama`/`fama`/`prev_phase`. Shared by the full compute,
-/// `*_final_state`, and the resume so continuation is bit-identical.
+/// and the typed continuation codec so both publish the same bits.
 #[inline]
 pub(crate) fn mama_step(
     b: &HtBar,

@@ -499,6 +499,10 @@ def test_centered_rank_ranks_each_window_last_value(window):
         assert got[:n - fwd] == want[:n - fwd]
 
 
+def test_centered_rank_uses_the_last_value_at_the_clipped_right_edge():
+    assert _v([3, 1, 2]).rolling(3, min_periods=1, center=True).rank().to_list() == [1, 2, 2]
+
+
 def test_nunique_counts_signed_zeros_as_one_value():
     x = [0.0, -0.0, 0.0, -0.0]
     got = _v(x).rolling(2).nunique().to_list()
@@ -546,3 +550,48 @@ def test_window_result_carries_name_and_index():
     out = s.rolling(2, min_periods=1).mean()
     assert out.name == "v"
     assert list(out.index) == list(s.index)
+
+
+@pytest.mark.parametrize("method", ["first", "last"])
+@pytest.mark.parametrize("on_frame", [False, True])
+def test_window_endpoints_propagate_valid_nan_and_preserve_float32(method, on_frame):
+    frame = volas.DataFrame({"x": np.array([1, np.nan, 3], dtype=np.float32)})
+    operand = frame if on_frame else frame["x"]
+
+    def check(window, expected):
+        result = getattr(window, method)()
+        result = result["x"] if on_frame else result
+        assert result.dtype == "float32"
+        for actual, want in zip(result.to_list(), expected, strict=True):
+            if want is volas.NA:
+                assert actual is volas.NA
+            elif np.isnan(want):
+                assert actual is not volas.NA and np.isnan(actual)
+            else:
+                assert actual == want
+
+    check(operand.rolling(2), [volas.NA, np.nan, np.nan])
+    check(operand.expanding(), [1.0, np.nan, np.nan])
+    check(operand.rolling(2, nan_policy="omit"), [volas.NA] * 3)
+    check(operand.expanding(nan_policy="omit"), [1.0, 1.0, 1.0 if method == "first" else 3.0])
+    with pytest.raises(ValueError, match="NaN.*row 1"):
+        getattr(operand.expanding(min_periods=3, nan_policy="raise"), method)()
+
+
+@pytest.mark.parametrize("values,q,want", [
+    ([-0.0], 0.7, 0x8000000000000000),
+    ([0.0, -0.0], 0.5, 0x8000000000000000),
+    ([-0.0, 0.0], 1.0, 0),
+    ([np.inf], 0.5, 0x7ff0000000000000),
+    ([-np.inf, -np.inf], 0.5, 0xfff0000000000000),
+    ([-np.inf, np.inf], 0.0, 0xfff0000000000000),
+    ([1.0, np.inf], 0.5, 0x7ff0000000000000),
+])
+def test_scalar_rolling_and_expanding_quantiles_keep_endpoint_bits(values, q, want):
+    series = _v(values)
+    for result in (
+        series.quantile(q),
+        series.rolling(len(values)).quantile(q).to_list()[-1],
+        series.expanding().quantile(q).to_list()[-1],
+    ):
+        assert int(np.float64(result).view(np.uint64)) == want

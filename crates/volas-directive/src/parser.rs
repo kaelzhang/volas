@@ -122,16 +122,35 @@ thread_local! {
 }
 
 /// Parse a directive string into a bound, validated [`Ast`] (memoized per thread).
-/// Binding happens here, once: an invalid argument / unknown command errors at parse
-/// time, and the returned tree is ready to execute with no further validation. Only
-/// successful parses of inputs up to [`MEMO_MAX_INPUT_BYTES`] whose prepared tree fits
-/// [`MEMO_MAX_BYTES`] are memoized.
+/// Explicit commands and their arguments are bound here. A bare name is resolved
+/// against the input frame during execution, first as a data column and then as a
+/// command. Only successful parses within the input and tree size limits are memoized.
 ///
 /// # Errors
 ///
-/// Returns [`VolasError::Parse`] on syntax errors, [`VolasError::Directive`] on unknown
-/// commands, subcommands, or invalid argument counts/values, or [`VolasError::Memory`] if
-/// allocation fails.
+/// Returns [`VolasError::Parse`] for invalid syntax, [`VolasError::Directive`] for an
+/// unknown explicit command or subcommand or invalid arguments, and
+/// [`VolasError::Memory`] if allocation fails. An unresolved bare name produces
+/// [`VolasError::Directive`] when evaluated against a frame.
+///
+/// ```
+/// use volas_core::{Column, DataFrame, VolasError};
+/// use volas_directive::{execute, parse};
+///
+/// let bare = parse("closing_price").unwrap();
+/// let frame = DataFrame::from_columns(
+///     vec!["closing_price".into()], vec![Column::i64(vec![7])], 1,
+/// ).unwrap();
+/// let result = execute(&frame, &bare, Default::default()).unwrap();
+/// assert_eq!(result.as_i64(), Some(&[7][..]));
+/// assert!(result.is_valid(0));
+///
+/// let missing = parse("unlisted_price").unwrap();
+/// assert!(matches!(execute(&frame, &missing, Default::default()),
+///     Err(VolasError::Directive(_))));
+/// assert!(matches!(parse("closing_price:5"), Err(VolasError::Directive(_))));
+/// assert!(matches!(parse("ma:)"), Err(VolasError::Parse(_))));
+/// ```
 pub fn parse(input: &str) -> Result<Rc<Ast>> {
     let memoize = input.len() <= MEMO_MAX_INPUT_BYTES;
     if memoize {

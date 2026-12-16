@@ -305,7 +305,7 @@ def _hourly_string_frame_state(main_ts, open_ts):
     return state
 
 
-def test_time_frame_toctou_str_column_pass2_mutation_rejected():
+def test_unpickle_rejects_open_bar_timestamp_mutation_during_declared_window_callback():
     main_ts = np.array([0, HOUR_NS], dtype=np.int64)
     open_ts = np.array([HOUR_NS, HOUR_NS + 1], dtype=np.int64)
 

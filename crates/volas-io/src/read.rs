@@ -73,7 +73,8 @@ pub fn read_csv(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<DataFra
     read_csv_table(path, opts)?.into_frame(&[], None)
 }
 
-/// How a column declared as dates is read from its text tokens.
+/// How a declared date column is read. Both modes recognize case-insensitive
+/// `NaT` as missing independently of the default NA vocabulary.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DateParse {
     /// Datetime text; a naive token is a wall clock in the zone, an offset-aware
@@ -208,10 +209,7 @@ impl CsvTable {
 /// A declared date column from its raw tokens (see [`CsvTable::into_frame`]).
 fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>, live: &mut Live) -> Result<Column> {
     let mut values = live.vec(cells.len(), "CSV datetime values")?;
-    let is_missing = |cell: &str| {
-        token_is_missing(cell, na)
-            || (matches!(parse, DateParse::Text(_)) && datetime::is_nat_text(cell))
-    };
+    let is_missing = |cell: &str| token_is_missing(cell, na) || datetime::is_nat_text(cell);
     let valid = input_validity(
         cells.len(), cells.iter().any(is_missing), live, cells.iter().map(|cell| !is_missing(cell)),
     )?;

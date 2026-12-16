@@ -3,6 +3,13 @@
 use volas_core::{Result, VolasError, materialization::{AdmittedWorkspace, capacity_overflow, reservation_error}};
 use volas_numeric::{SpillBudget, window::{SlidingWideSum, WideWindowError}};
 
+pub(crate) fn validate_period(value: usize) -> Result<()> {
+    if value == 0 {
+        return Err(VolasError::Value(crate::missing::ROLLING_WINDOW_ERR.into()));
+    }
+    Ok(())
+}
+
 /// Map a spill-budget exhaustion failure to a [`VolasError::Memory`] reporting the
 /// workspace's real parent budget cap and cap source.
 #[cold]
@@ -50,7 +57,8 @@ pub(crate) fn admit_wide_rings<const N: usize>(
     live: u128,
     role: &'static str,
 ) -> Result<([SlidingWideSum; N], u128)> {
-    if period == 0 || period as u64 > volas_core::numeric::F64_EXACT_INT {
+    validate_period(period)?;
+    if period as u64 > volas_core::numeric::F64_EXACT_INT {
         return Err(VolasError::Value(format!("invalid {role} window")));
     }
     let overflow = || capacity_overflow(role);

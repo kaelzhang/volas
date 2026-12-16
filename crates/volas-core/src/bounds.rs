@@ -1,7 +1,7 @@
-//! Checked position, range and distinct-position validation shared by fallible
+//! Checked position and range validation shared by fallible
 //! `volas-core` APIs so bad caller indices return `VolasError` instead of panicking.
 
-use crate::{Result, SeededHashSet, VolasError};
+use crate::{Result, VolasError};
 
 /// Validate a half-open range `[start, end)` against `len`, returning `end - start`.
 #[inline]
@@ -56,23 +56,6 @@ pub(crate) fn check_optional_positions(
 ) -> Result<()> {
     for pos in positions.into_iter().flatten() {
         check_pos(pos, len, what)?;
-    }
-    Ok(())
-}
-
-/// Validate every position in `positions` is `< len` and all positions are distinct.
-/// Returns `VolasError::Index` for out-of-range and `VolasError::Value` for duplicates.
-pub(crate) fn check_distinct_positions(
-    positions: impl IntoIterator<Item = usize>,
-    len: usize,
-    what: &str,
-) -> Result<()> {
-    let mut seen = SeededHashSet::default();
-    for pos in positions {
-        check_pos(pos, len, what)?;
-        if !seen.insert(pos) {
-            return Err(VolasError::Value(format!("duplicate {what} {pos}")));
-        }
     }
     Ok(())
 }

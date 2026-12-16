@@ -301,7 +301,7 @@ fn forming_bar_shared_budget_across_all_streaming_entries_and_drop_refund() {
     check_sum(&budget, &fb_single, &fb_batch, &fb_into);
 
     // follow transitions: Open -> EmptySeed -> Unseeded -> Open.
-    let empty_seed = subset.slice_rows(0, 0, SliceMode::ReadOnly).unwrap();
+    let empty_seed = subset.slice_rows_in_budget(0, 0, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap();
     fb_single.follow(None, None, Some(&empty_seed), &mut budget).unwrap();
     check_sum(&budget, &fb_single, &fb_batch, &fb_into);
     fb_single.follow(None, None, None, &mut budget).unwrap();
@@ -503,10 +503,15 @@ fn cumulator_frame_snapshot_uses_exact_capacity_and_checks_transient() {
         .frame(&mut ledger)
         .expect("exact-capacity snapshot must succeed without 2x/3x peak inflation");
     assert_eq!(snap.height(), 1001);
-    assert_eq!(snap.allocated_bytes(), exact_data_bytes);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            snap.columns(), Some(snap.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), exact_data_bytes);
     assert_eq!(
-        snap.allocated_bytes(),
-        snap.storage_bytes(),
+        volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            snap.columns(), Some(snap.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(),
+        snap.columns().iter().map(Column::storage_bytes).sum::<u128>()
+            + snap.index().slice_bytes(0, snap.height()),
         "read-only snapshot must allocate exact capacity (no live-append doubling)"
     );
     assert_eq!(ledger.committed(), before, "snapshot must leave the ledger unchanged");
@@ -796,3 +801,66 @@ fn same_period_callback_refusal_keeps_the_published_row_and_both_ledgers() {
         assert_eq!((original.committed(), foreign.committed()), (0, 0));
     }
 }
+
+#[test]
+fn forming_clone_admits_one_checkpoint_and_two_frame_descriptors() {
+    use volas_core::column::fold::ColumnFold;
+    use volas_core::materialization::state::{share_bytes, StateShare};
+    use volas_core::{CombineOp, DType};
+
+    type Text = StateShare<String>;
+    type Entry = (ColumnFold<Text>, Option<Text>);
+    type Source = (DType, CombineOp);
+    let resident = (4 * size_of::<i64>() + size_of::<Source>()
+        + share_bytes::<Vec<Source>>() + size_of::<Entry>()
+        + share_bytes::<Vec<Entry>>()) as u128;
+    let descriptors = (2 * size_of::<Column>()) as u128;
+    let frame = DataFrame::new(
+        vec!["x".into()], vec![Column::i64(vec![23])],
+        Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap()),
+    ).unwrap();
+    let mut source = MemoryBudget::host_default();
+    let bar = FormingBar::from_bars(frame, TimeFrame::Min5, AggSpec::new(Agg::Last, []), &mut source).unwrap();
+    assert_eq!(source.committed(), resident);
+    let mut short = MemoryBudget::with_cap(Some((resident + descriptors - 1) as u64));
+    assert!(matches!(bar.try_clone(&mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+    assert_eq!(source.committed(), resident);
+
+    let mut exact = MemoryBudget::with_cap(Some((resident + descriptors) as u64));
+    let clone = bar.try_clone(&mut exact).unwrap();
+    assert_eq!(clone.bars().unwrap().columns()[0].as_i64().unwrap(), [23]);
+    assert_eq!(clone.last_ts(), Some(0));
+    assert_eq!((source.committed(), exact.committed()), (resident, resident));
+    drop(clone);
+    assert_eq!(exact.committed(), 0);
+
+    let mut same = MemoryBudget::with_cap(Some((2 * resident + descriptors) as u64));
+    let first = bar.try_clone(&mut same).unwrap();
+    let second = first.try_clone(&mut same).unwrap();
+    assert_eq!(same.committed(), 2 * resident);
+    drop(second);
+    assert_eq!(same.committed(), resident);
+    drop(first);
+    assert_eq!(same.committed(), 0);
+    drop(bar);
+    assert_eq!(source.committed(), 0);
+}
+
+#[test]
+  fn cumulator_distinguishes_budget_refusal_from_closed_period_overflow() {
+      let fine = i64_bars(&[0, MIN, 5 * MIN], &[i64::MAX, 1, 0]);
+      let mut tight = MemoryBudget::with_cap(Some(1));
+      assert!(matches!(
+          Cumulator::from_frame_in_budget(&fine, TimeFrame::Min5, AggSpec::ohlcv(), &mut tight),
+          Err(VolasError::Memory(_))
+      ));
+      assert_eq!(tight.committed(), 0);
+
+      let mut room = MemoryBudget::with_cap(Some(1 << 20));
+      assert!(matches!(
+          Cumulator::from_frame_in_budget(&fine, TimeFrame::Min5, AggSpec::ohlcv(), &mut room),
+          Err(VolasError::Overflow(_))
+      ));
+      assert_eq!(room.committed(), 0);
+  }

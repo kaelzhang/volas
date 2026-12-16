@@ -435,6 +435,7 @@ fn parse_offset_aware(s: &str) -> std::result::Result<(parse::ParsedWall, i32), 
 }
 
 mod units;
+pub(crate) use units::signed_ascii_integer;
 #[doc(hidden)]
 pub use units::epoch_float_to_ns;
 pub use units::{
@@ -643,19 +644,9 @@ pub fn month_name_ns(epoch_ns: i64, tz: &Tz) -> &'static str {
 /// name — both empty for a naive `tz`, like pandas. An invalid or unformattable
 /// format is a `Value` error, never a panic.
 pub fn strftime(ns: i64, tz: &Tz, fmt: &str) -> Result<String> {
-    Strftime::new(fmt).format(ns, tz)
-}
-
-/// Parse `s` with an explicit `strptime`-style `fmt` to **UTC** epoch ns, honoring
-/// every field the format parses: an offset (`%z` / `%:z` / …) makes the text an
-/// absolute instant, exactly like an offset-aware string on the unformatted path
-/// ([`parse_ns`]); without one the wall-clock is read as UTC. Time fields the format
-/// omits default to zero (`strptime` semantics: a date-only format is midnight, an
-/// hour-only one is on the hour). `%Z` (a zone *name*) is rejected rather than
-/// silently skipped — an abbreviation does not identify a zone. A `Value` error when `s` does not
-/// match `fmt`.
-pub fn parse_ns_format(s: &str, fmt: &str) -> Result<i64> {
-    Strptime::new(fmt).parse(s, &Tz::Utc)
+    let budget = crate::MemoryBudget::host_default();
+    let formatter = Strftime::new_in_budget(fmt, &budget)?;
+    formatter.format_in_budget(ns, tz, &budget)
 }
 
 #[cfg(test)]

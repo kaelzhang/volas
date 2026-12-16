@@ -14,7 +14,7 @@
 //! (typed recurrence activity or mirrored rolling tails) that holds both in one
 //! shared owner. The earlier row is its last-row record.
 //! Every one-row step goes through the live frame's one entry
-//! (`LiveFrame::advance_computed_in`, see [`advance_cached_in_budget`]). A new row
+//! (`LiveFrame::advance_computed_in`, via the refresh path). A new row
 //! resumes from the first in one step; a replaced last row first drops back to the
 //! second (`LiveFrame::invalidate_computed_forming_row`) and resumes from it — so a
 //! refresh never re-steps or recomputes the rows before the stale ones.
@@ -56,6 +56,7 @@ use crate::operands::Frame;
 use crate::types::Ast;
 
 mod install;
+mod replay_stage;
 
 #[cfg(test)]
 std::thread_local! {
@@ -82,13 +83,14 @@ struct Stale {
     warm: bool,
     state_ready: bool,
     rebind_window: bool,
+    schema_changed: bool,
 }
 
 impl Stale {
     fn of<Name>(stale: &crate::live::StaleComputed<Name>) -> Self {
         Self {
             reach: stale.reach, vr: stale.valid_rows, since: stale.since,
-            warm: stale.warm, state_ready: stale.state_ready, rebind_window: false,
+            warm: stale.warm, state_ready: stale.state_ready, rebind_window: false, schema_changed: false,
         }
     }
 }
@@ -116,17 +118,10 @@ pub(crate) struct CacheWindow {
     pub capacity: usize,
 }
 
-/// Advance cached column `name` of `frame` by its next row, `position` (the row and
-/// where its history starts, in `led`'s rows when given: the frame preceded by rows
-/// of its lead). The live frame lends the column's continuation for this one call
-/// (`LiveFrame::advance_computed_in`): a recurrence advances its live session (a
-/// warm-up included), other scalar continuations their rolling tails, and the
-/// row is published with it. `None` when the column has no row to advance or the
-/// step declines.
-#[doc(hidden)]
-pub fn advance_cached_in_budget(
-    frame: &mut LiveFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&LiveFrame>,
-    budget: &mut MemoryBudget,
+#[cfg(test)]
+pub(crate) fn advance_cached_fixture(
+    frame: &mut LiveFrame, name: &str, node: &Ast, position: (usize, usize),
+    led: Option<&LiveFrame>, budget: &mut MemoryBudget,
 ) -> Result<Option<Scalar>> {
     advance_cached_with(frame, name, node, position, led, budget).map(|(value, _)| value)
 }

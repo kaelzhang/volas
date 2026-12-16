@@ -53,14 +53,14 @@ fn computed_installation_publishes_one_schema_change() {
         DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap(),
     )
     .unwrap();
-    let old_names = Arc::clone(frame.frame().names_arc());
+    let old_names = frame.frame().names_owner().clone();
     install_col(&mut frame, "signal", Column::f64(vec![2.])).unwrap();
-    assert!(!Arc::ptr_eq(&old_names, frame.frame().names_arc()));
+    assert!(old_names.identity() != frame.frame().names_owner().identity());
     assert!(frame.is_computed("signal"));
 
-    let installed_names = Arc::clone(frame.frame().names_arc());
+    let installed_names = frame.frame().names_owner().clone();
     install_col(&mut frame, "signal", Column::f64(vec![3.])).unwrap();
-    assert!(Arc::ptr_eq(&installed_names, frame.frame().names_arc()));
+    assert!(installed_names.identity() == frame.frame().names_owner().identity());
 
     let before = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(install_col(&mut frame, "bad", Column::f64(vec![1., 2.])).is_err());
@@ -68,7 +68,7 @@ fn computed_installation_publishes_one_schema_change() {
     assert!(!frame.is_computed("bad"));
 
     checkpoints::publish_fixture(&mut frame, "x", dummy_ast(), reach()).unwrap();
-    assert!(!Arc::ptr_eq(&installed_names, frame.frame().names_arc()));
+    assert!(installed_names.identity() != frame.frame().names_owner().identity());
 }
 
 #[test]

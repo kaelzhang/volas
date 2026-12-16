@@ -341,7 +341,7 @@ impl IndicatorCodec {
         }
         if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
             if mavp::covered::Covered::is_record(reader) {
-                let (cursor, state) = mavp::covered::Covered::decode(self, specs, reader, workspace)?;
+                let (cursor, state) = mavp::covered::Covered::decode(self, specs, reader, None, workspace)?;
                 return Ok(self.assemble(cursor, Body::MavpCovered(state)));
             }
             if mavp::Warmup::is_record(reader) {
@@ -522,6 +522,9 @@ impl IndicatorCodec {
         input: RowInput<'_>, clock: Clock, workspace: &AdmittedWorkspace,
     ) -> StepResult<Option<f64>> {
         input.check_width(self.kernel.inputs())?;
+        if !matches!(self.kernel, IndicatorKernel::Increase { .. }) {
+            input.validate_f64(absolute)?;
+        }
         if (current.len() != candidate.len() && self.kernel.volatility().is_none_or(VolatilityCodec::channel))
             || self.ring_node_count()? != 0 {
             return Err(invalid_state().into());

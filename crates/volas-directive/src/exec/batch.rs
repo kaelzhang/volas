@@ -13,20 +13,19 @@ pub(super) fn dispatch(df: Frame<'_>, cmd: &Command<Bound>) -> Result<Column> {
 fn execute_typed(operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand<'_>) -> Option<Result<Column>> {
     use volas_compute::indicators as column_indicators;
 
-    let df = operands.frame();
     let origin = operands.origin();
-    let options = df.options();
+    let options = operands.frame().options();
     let args = cmd.args;
     let period = || arg_usize(args, 0);
-    let mut owned = 0;
+    let mut owned = 0u128;
     macro_rules! compute {
         ($function:path, [$($input:ident = $slot:literal => $default:literal),+] $(, $argument:expr)*) => {
             (|| {
                 $(let $input = operands.column_in($slot, $default, owned)?;
                 if let std::borrow::Cow::Owned(column) = &$input {
-                    owned += column.allocated_bytes();
+                    owned = owned.saturating_add(column.allocated_bytes());
                 })+
-                let mut budget = df.with_resident(owned).sub_budget(operands.len())?;
+                let mut budget = operands.frame().with_resident(owned).sub_budget(operands.len())?;
                 $function($(&$input,)+ $($argument,)* options, &mut budget)
             })()
         };
@@ -34,7 +33,7 @@ fn execute_typed(operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand
     Some(match (cmd.name, cmd.sub) {
         ("ma", _) => operands.column(0, "close").and_then(|data| {
             let owned = if let std::borrow::Cow::Owned(data) = &data { data.allocated_bytes() } else { 0 };
-            ma_complete(df.with_resident(owned), &data, period(), arg_usize(args, 1), origin)
+            ma_complete(operands.frame().with_resident(owned), &data, period(), arg_usize(args, 1), origin)
         }),
         ("mavp", _) => crate::exec_resume::mavp_values(operands, args),
         ("midpoint", _) => compute!(column_indicators::midpoint, [close = 0 => "close"], period(), origin),

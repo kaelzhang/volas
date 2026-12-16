@@ -1,7 +1,7 @@
+use volas_core::index::SharedIndex;
 #[path = "support/allocation.rs"]
 mod allocation;
 
-use std::sync::Arc;
 
 use volas_core::{
     BoolOp, Column, DType, DataFrame, Index, IndexKind, Label, MemoryBudget, Operand, Series, StrBuffer, Tz, UnaryOp,
@@ -118,11 +118,11 @@ fn selection_routes() {
     let data = Column::i64_from_options([Some(11), None, Some(37)]);
     for index in indexes {
         let frame = DataFrame::new(vec!["values".into()], vec![data.clone()], Some(index.clone())).unwrap();
-        let index = Arc::new(index);
+        let index = SharedIndex::try_new(index).unwrap();
         let series = Series::new(Some("values".into()), data.clone(), index.clone()).unwrap();
         let expected = [index.label_at(0), index.label_at(2)];
         let taken = index.take(&[0, 2]).unwrap();
-        let frame_taken = frame.take(&[0, 2]).unwrap();
+        let frame_taken = frame.take_in_budget(&[0, 2], &mut volas_core::MemoryBudget::host_default()).unwrap();
         let series_taken = series.drop_missing(&mut MemoryBudget::host_default()).unwrap();
         for out in [&taken, frame_taken.index().as_ref(), series_taken.index().as_ref()] {
             assert_eq!(out.name(), index.name());
@@ -135,7 +135,7 @@ fn selection_routes() {
         assert_eq!(frame_taken.columns()[0].as_i64().unwrap(), &[11, 37]);
         assert_eq!(series_taken.data().as_i64().unwrap(), &[11, 37]);
         assert!(matches!(index.take(&[1, 1]), Err(VolasError::Value(message)) if message.contains("duplicate labels")));
-        assert!(matches!(frame.take(&[3]), Err(VolasError::Index(message)) if message.contains("out of bounds")));
+        assert!(matches!(frame.take_in_budget(&[3], &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Index(message)) if message.contains("out of bounds")));
         if matches!(index.kind(), IndexKind::Datetime(..)) {
             assert!(matches!(index.take(&[2, 0]), Err(VolasError::Value(message)) if message.contains("strictly increasing")));
         } else {

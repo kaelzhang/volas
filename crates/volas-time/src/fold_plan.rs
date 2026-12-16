@@ -19,10 +19,25 @@ pub(crate) fn words<T>(mat: &mut MaterializationPlan, count: usize) -> PlanSlot 
     )
 }
 
+/// Reserve the typed planning directory while its output plan is still being built.
+pub(crate) fn reserve_fold_directory<T>(
+    budget: &mut MemoryBudget, width: usize, role: &'static str,
+) -> Result<(Vec<T>, volas_core::MemoryReservation)> {
+    let bytes = std::alloc::Layout::array::<T>(width)
+        .map_err(|_| capacity_overflow(role))?.size() as u128;
+    let credit = if bytes == 0 {
+        volas_core::MemoryReservation::default()
+    } else {
+        volas_core::MemoryReservation::try_reserve(budget, width, bytes, role)?
+    };
+    Ok((volas_core::reserve_rows(width, role)?, credit))
+}
+
 pub(crate) struct FrameFold<'g, 's> {
     source: &'s DataFrame,
     folds: Vec<std::result::Result<FoldColumn<'g, 's>, (usize, VolasError)>>,
     columns: PlanSlot,
+    _directory: volas_core::MemoryReservation,
 }
 
 enum FoldColumn<'g, 's> {
@@ -31,17 +46,16 @@ enum FoldColumn<'g, 's> {
 }
 
 /// Closed output headroom and the other output bytes live during cumulation.
-pub(crate) struct OpenSpare<'b> {
+pub(crate) struct OpenSpare {
     pub(crate) closed_groups: usize,
     pub(crate) rows: usize,
     pub(crate) open: std::ops::Range<usize>,
     pub(crate) coexisting_bytes: u128,
-    pub(crate) budget: &'b MemoryBudget,
 }
 
-impl OpenSpare<'_> {
+impl OpenSpare {
     fn preflight(
-        &self, mat: &MaterializationPlan, source: &DataFrame, groups: RowGroups<'_>, spec: &AggSpec,
+        &self, mat: &MaterializationPlan, source: &DataFrame, groups: RowGroups<'_>, spec: &AggSpec, budget: &MemoryBudget,
     ) -> Result<()> {
         let rows = self.closed_groups.checked_add(self.rows)
             .ok_or_else(|| capacity_overflow(ROLE))?;
@@ -58,7 +72,7 @@ impl OpenSpare<'_> {
         }
         let peak = mat.peak_bytes().saturating_add(self.coexisting_bytes)
             .saturating_add(floor.peak_bytes());
-        self.budget.check_transient(self.closed_groups.saturating_add(self.open.len()), peak, ROLE)
+        budget.check_transient(self.closed_groups.saturating_add(self.open.len()), peak, ROLE)
     }
 }
 
@@ -76,6 +90,17 @@ pub(crate) fn frame_output_floor(
         }.bytes()
     });
     columns.sum::<u128>() + source.width() as u128 * std::mem::size_of::<Column>() as u128
+}
+
+pub(crate) type CheckI64<'a> = dyn FnMut(&str, i64) -> Result<()> + 'a;
+
+pub(crate) fn check_column_i64(name: &str, column: &Column, check: &mut CheckI64<'_>) -> Result<()> {
+    if let volas_core::column::fold::FoldValue::Number(volas_core::Scalar::I64(value)) =
+        column.fold_value_at(0)
+    {
+        check(name, value)?;
+    }
+    Ok(())
 }
 
 pub(crate) enum FrameFoldError {
@@ -103,7 +128,8 @@ impl<'g, 's> FrameFold<'g, 's> {
         source: &'s DataFrame,
         groups: RowGroups<'g>,
         spec: &AggSpec,
-        spare: Option<OpenSpare<'_>>,
+        spare: Option<OpenSpare>,
+        budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let columns = words::<Column>(mat, source.width());
         let selects_text = |op: volas_core::CombineOp, dtype| {
@@ -113,11 +139,11 @@ impl<'g, 's> FrameFold<'g, 's> {
             if source.names().iter().zip(source.columns()).any(|(name, col)| {
                 col.dtype() == DType::Utf8 && selects_text(spec.op_for(name), col.dtype())
             }) {
-                spare.preflight(mat, source, groups, spec)?;
+                spare.preflight(mat, source, groups, spec, budget)?;
             }
         }
         let spare_rows = spare.as_ref().map_or(0, |spare| spare.rows);
-        let mut folds = volas_core::reserve_rows(source.width(), "column fold plans")?;
+        let (mut folds, directory) = reserve_fold_directory(budget, source.width(), "column fold plans")?;
         // A first-observation fold over one retained row can borrow its text
         // storage. Mixed reductions keep independently writable output.
         let share_singleton = spare.is_none() && groups.covers_singleton()
@@ -140,7 +166,7 @@ impl<'g, 's> FrameFold<'g, 's> {
                 fold => folds.push(fold.map(FoldColumn::Reduce)),
             }
         }
-        Ok(Self { source, folds, columns })
+        Ok(Self { source, folds, columns, _directory: directory })
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -154,17 +180,25 @@ impl<'g, 's> FrameFold<'g, 's> {
     }
 
     pub(crate) fn execute(
-        self, index: Index, admitted: &mut AdmittedPlan,
+        self, index: Index, admitted: &mut AdmittedPlan, mut check_i64: Option<&mut CheckI64<'_>>,
     ) -> std::result::Result<DataFrame, FrameFoldError> {
-        self.check()?;
+        if check_i64.is_none() {
+            self.check()?;
+        }
         let mut columns = admitted.alloc_vec(self.columns, self.folds.len())?;
         let mut first_error = None;
-        for (original, fold) in self.source.columns().iter().zip(self.folds) {
+        let inputs = self.source.names().iter().zip(self.source.columns());
+        for ((name, original), fold) in inputs.zip(self.folds) {
             match fold.and_then(|plan| match plan {
                 FoldColumn::Share => Ok(original.clone()),
                 FoldColumn::Reduce(plan) => plan.execute(admitted),
             }) {
-                Ok(column) => columns.push(column),
+                Ok(column) => {
+                    if let Some(check) = check_i64.as_deref_mut() {
+                        check_column_i64(name, &column, check)?;
+                    }
+                    columns.push(column);
+                }
                 Err((_, error @ VolasError::Memory(_))) => return Err(error.into()),
                 Err((0, error)) => return Err(FrameFoldError::Reduction(error)),
                 Err((period, error)) => {
@@ -242,13 +276,13 @@ mod tests {
         ).unwrap();
         let groups = RowGroups::single(&[0, 1], 2).unwrap();
         let mut mat = MaterializationPlan::new(ROLE, 1);
-        let fold = FrameFold::new(&mut mat, &source, groups, &AggSpec::new(Agg::Sum, []), None).unwrap();
         let mut budget = MemoryBudget::host_default();
+        let fold = FrameFold::new(&mut mat, &source, groups, &AggSpec::new(Agg::Sum, []), None, &mut budget).unwrap();
         let mut scope = budget.scope();
         let mut admitted = mat.admit(&mut scope).unwrap();
         let index = Index::positional(1).unwrap();
 
-        assert!(matches!(defer_overflow(fold.execute(index, &mut admitted)), Ok(None)));
+        assert!(matches!(defer_overflow(fold.execute(index, &mut admitted, None)), Ok(None)));
         drop(admitted);
         drop(scope);
     }
@@ -260,10 +294,10 @@ mod tests {
         ).unwrap();
         let groups = RowGroups::single(&[0], 1).unwrap();
         let mut mat = MaterializationPlan::new(ROLE, 1);
-        let budget = MemoryBudget::host_default();
-        let spare = OpenSpare { closed_groups: 1, rows: usize::MAX, open: 0..1, coexisting_bytes: 0, budget: &budget };
+        let mut budget = MemoryBudget::host_default();
+        let spare = OpenSpare { closed_groups: 1, rows: usize::MAX, open: 0..1, coexisting_bytes: 0 };
         assert!(matches!(
-            FrameFold::new(&mut mat, &source, groups, &AggSpec::new(Agg::Last, []), Some(spare)),
+            FrameFold::new(&mut mat, &source, groups, &AggSpec::new(Agg::Last, []), Some(spare), &mut budget),
             Err(VolasError::Overflow(_))
         ));
     }
@@ -276,12 +310,12 @@ mod tests {
         let groups = RowGroups::single(&[0], 1).unwrap();
         // The endpoint reader reports Shape for this range. A capacity
         // refusal must arrive before the planner even inspects the endpoint.
-        let budget = MemoryBudget::with_cap(Some(1));
+        let mut budget = MemoryBudget::with_cap(Some(1));
         for rows in [usize::MAX, 1] {
             let mut mat = MaterializationPlan::new(ROLE, 1);
-            let spare = OpenSpare { closed_groups: 1, rows, open: 1..2, coexisting_bytes: 0, budget: &budget };
+            let spare = OpenSpare { closed_groups: 1, rows, open: 1..2, coexisting_bytes: 0 };
             let result = FrameFold::new(
-                &mut mat, &source, groups, &AggSpec::new(Agg::Last, []), Some(spare),
+                &mut mat, &source, groups, &AggSpec::new(Agg::Last, []), Some(spare), &mut budget,
             );
             assert!(
                 match rows {
@@ -293,4 +327,26 @@ mod tests {
         }
         assert_eq!(budget.committed(), 0);
     }
+    #[test]
+    fn column_fold_refuses_the_actual_plan_directory_before_building_output() {
+        type Entry = std::result::Result<FoldColumn<'static, 'static>, (usize, VolasError)>;
+        let width = 7;
+        let frame = DataFrame::new(
+            (0..width).map(|i| format!("column{i}")).collect(),
+            (0..width).map(|i| Column::i64(vec![i as i64])).collect(),
+            None,
+        ).unwrap();
+        let groups = RowGroups::single(&[0], 1).unwrap();
+        let mut budget = MemoryBudget::host_default();
+        let mut mat = MaterializationPlan::new(ROLE, 1);
+        let (result, fired) = crate::agg::allocation::refuse_next_layout(
+            width * std::mem::size_of::<Entry>(), std::mem::align_of::<Entry>(),
+            || FrameFold::new(&mut mat, &frame, groups, &AggSpec::new(Agg::Last, []), None, &mut budget),
+        );
+        assert!(fired);
+        assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains("column fold plans")));
+        assert_eq!(budget.committed(), 0);
+        assert_eq!(frame.columns()[width - 1].as_i64().unwrap(), [6]);
+    }
+
 }

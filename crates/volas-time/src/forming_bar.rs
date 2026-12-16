@@ -15,8 +15,9 @@ use crate::time_frame::{require_datetime, TimeFrame};
 /// Outcome of folding a single fine bar into a [`FormingBar`].
 #[derive(Clone, Debug)]
 pub enum FoldOutcome {
-    /// Same-period append or re-sent revision: updates the target coarse
-    /// frame's last row.
+    /// A same-period append or resend updates the last coarse row. The first
+    /// fine bar on an empty seed publishes the first coarse row with
+    /// `replaced_last_fine: false`.
     Updated {
         row: DataFrame,
         replaced_last_fine: bool,
@@ -129,6 +130,15 @@ impl FormingState {
         Ok((retained, peak))
     }
 
+    fn column_directory_bytes(&self) -> u128 {
+        match self {
+            Self::Unseeded => 0,
+            Self::EmptySeed(seed) => seed.column_directory_bytes(),
+            Self::Open { bars, aggregate, .. } => bars.column_directory_bytes()
+                + aggregate.as_ref().map_or(0, |aggregate| aggregate.current().column_directory_bytes()),
+        }
+    }
+
     pub(super) fn try_stage(&self, budget: &mut volas_core::BudgetScope<'_>) -> Result<Self> {
         Ok(match self {
             Self::Unseeded => Self::Unseeded,
@@ -157,7 +167,8 @@ pub struct FormingBar {
 
 impl FormingBar {
     /// Fold fine bar `bar[row]` into this forming period (updating in place or
-    /// rolling over to a later period). Admits the updated capacity-based
+    /// rolling over to a later period). An empty seed publishes its first coarse
+    /// row as [`FoldOutcome::Updated`] with `replaced_last_fine: false`. Admits the updated capacity-based
     /// retained reservation on `budget` before publishing (refunding released
     /// bytes on rollover). On any error, `self` and `budget` are unchanged.
     ///
@@ -183,6 +194,7 @@ impl FormingBar {
     }
 
     /// Roll over to a later period starting with `bar[row]`, returning the new coarse row.
+    /// An empty seed opens its first period and returns its first coarse row.
     /// Admits the new period's capacity-based retained reservation before publishing.
     ///
     /// # Errors
@@ -253,20 +265,23 @@ impl FormingBar {
             return Err(VolasError::Value("cumulation period has no bars".into()));
         };
         let rows = bars.height();
-        let (next_agg, row, after, peak) = budget.transient(|scope| {
+        let mut scope = budget.scope();
+        let (next_agg, row, after, peak) = (|scope: &mut volas_core::BudgetScope<'_>| {
             if !self.reservation.is_tracked_by(scope) {
                 let resident = self.state.allocation_bytes(None, None, scope)?;
                 scope.charge_persistent(rows, resident, "forming bar")?;
             }
             let next = RunningAggregate::new_in_budget(
                 bars, &self.spec, self.time_frame, &bars.index().tz(),
-                aggregate.as_ref().map(RunningAggregate::layout), scope,
+                aggregate.as_ref().map(RunningAggregate::layout), None, scope,
             )?;
             let row = clone_frame(next.current(), scope, "frame columns")?;
             let (after, peak) = self.state.refold_bytes(&next, &row, scope)?;
             Ok::<_, VolasError>((next, row, after, peak))
-        })?;
-        self.reserve_state(budget, rows, after, peak)?;
+        })(&mut scope)?;
+        self.reservation.publish_from_scope(
+            scope, rows, peak, after, "forming bar", |_| Ok::<_, VolasError>(()),
+        )?;
         let FormingState::Open { aggregate, .. } = &mut self.state else {
             unreachable!("refold requires an open period");
         };
@@ -376,11 +391,7 @@ pub(super) fn check_row_i64(
     check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
 ) -> Result<()> {
     for (name, col) in row.names().iter().zip(row.columns()) {
-        if let volas_core::column::fold::FoldValue::Number(volas_core::Scalar::I64(v)) =
-            col.fold_value_at(0)
-        {
-            check_i64(name, v)?;
-        }
+        crate::fold_plan::check_column_i64(name, col, check_i64)?;
     }
     Ok(())
 }

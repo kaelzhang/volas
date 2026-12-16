@@ -495,13 +495,20 @@ tuples, ranges, `Series`, and 1-D NumPy, pandas, or Arrow arrays) and sized
 sets (`set` and `frozenset`). Both raise an `isin`-specific `TypeError` for
 `dict`, `DataFrame`, scalars, strings, generators, and dict views
 (`dict.keys()`, `dict.values()`, `dict.items()`).
-Element matching follows `==` admission (`isin([a, b])` means `== a or == b`) on
-both `Series` and `DataFrame`: on a datetime column, datetime text is parsed with
-the same time-zone rules as `==` (unparseable text raises `ValueError`,
-sub-nanosecond text never matches), while integer values raise `DTypeError`; text
-values against numeric/bool columns and numeric values against `str` columns
-raise `DTypeError`. Numeric int/float equality and `bool` 0/1 promotion against
-numbers are preserved.
+Both `Series.isin` and `DataFrame.isin` use the dtype and value admission
+rules of `==`. On a datetime column, text is parsed with the same time-zone
+rules as `==`. Unparseable text raises `ValueError`, sub-nanosecond text
+never matches, and integer values raise `DTypeError`. Text probes against
+numeric or bool columns and numeric probes against `str` columns raise
+`DTypeError`. Numeric int/float equality is exact and bool can match numeric
+0 or 1.
+
+After admission, `isin` compares membership keys and returns a valid Boolean
+for every row. All valid NaN payloads share one key, and NA has its own key.
+For an input `[NaN, NA]`, `isin([NaN])` returns `[True, False]`, `isin([NA])`
+returns `[False, True]`, and `isin([NaN, NA])` returns `[True, True]`.
+On that same Series, `== NaN` returns `[False, NA]` and `== NA` returns
+`[NA, NA]`. Use `isna()` to get `[False, True]`.
 
 Datetime text with nonzero digits beyond nanosecond precision (fractional position
 10+) raises `PrecisionLossError` on value creation and writes (`to_datetime`,

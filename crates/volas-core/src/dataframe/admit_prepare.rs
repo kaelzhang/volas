@@ -3,12 +3,13 @@
 //! label reservation is admitted in a single [`MaterializationPlan`] and redeemed
 //! fallibly through [`AdmittedPlan`] so the commit phase never allocates or fails.
 
-use std::sync::Arc;
+use crate::index::SharedIndex;
+use std::borrow::Borrow;
 
 use crate::column::fold::FoldValue;
 use crate::column::CombineOp;
 use crate::error::Result;
-use crate::index::{AppendPlan, Index, PreparedIndex, RowPlan};
+use crate::index::{AppendPlan, PreparedIndex, RowPlan};
 use crate::materialization::{
     AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, MemoryReservation, PlanSlot, SharingMode,
 };
@@ -16,12 +17,12 @@ use crate::materialization::{
 use super::DataFrame;
 
 /// Prepared index state for a frame row transaction: either unchanged, an
-/// in-place reservation, or a staged `Arc<Index>` copy swapped only at commit.
+/// in-place reservation, or a staged `SharedIndex` copy swapped only at commit.
 pub(super) enum PreparedFrameIndex {
     Unchanged,
-    Range(Option<Arc<Index>>),
+    Range(Option<SharedIndex>),
     InPlace(PreparedIndex),
-    Staged(Arc<Index>, PreparedIndex),
+    Staged(SharedIndex, PreparedIndex),
 }
 
 #[doc(hidden)]
@@ -62,12 +63,6 @@ impl PreparedRowAppend<'_, '_> {
     }
 }
 
-/// A weak observer can prevent mutable Arc access even with one strong reference.
-/// Used only for estimates. Preparation proves uniqueness with Arc::get_mut.
-pub(super) fn index_arc_is_exclusive(index: &Arc<Index>) -> bool {
-    Arc::weak_count(index) == 0 && Arc::strong_count(index) == 1
-}
-
 /// Growth slots priced from the actual values a fold will publish.
 #[doc(hidden)]
 pub struct FoldTargetPlan {
@@ -76,17 +71,22 @@ pub struct FoldTargetPlan {
 
 impl FoldTargetPlan {
     #[doc(hidden)]
-    pub fn new<'v>(
+    pub fn new<'v, O>(
         frame: &DataFrame,
-        ops: &[(usize, usize, CombineOp)],
+        ops: O,
         values: impl IntoIterator<Item = FoldValue<'v>>,
         mat: &mut MaterializationPlan,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        O: IntoIterator,
+        O::Item: Borrow<(usize, usize, CombineOp)>,
+    {
         if frame.height == 0 {
             return Err(crate::VolasError::Shape("no last row to replace".into()));
         }
         let mut slots = Vec::new();
-        for (&(dst, _, _), value) in ops.iter().zip(values) {
+        for (op, value) in ops.into_iter().zip(values) {
+            let &(dst, _, _) = op.borrow();
             crate::bounds::check_pos(dst, frame.width(), "column position")?;
             if !frame.fold_value_changed(dst, value) {
                 continue;
@@ -110,12 +110,16 @@ impl FoldTargetPlan {
     }
 
     #[doc(hidden)]
-    pub fn reserve<'f>(
+    pub fn reserve<'f, O>(
         &self,
         frame: &'f mut DataFrame,
-        ops: &'f [(usize, usize, CombineOp)],
+        ops: O,
         admitted: &mut AdmittedPlan,
-    ) -> Result<FoldCleanup<'f>> {
+    ) -> Result<FoldCleanup<'f, O>>
+    where
+        O: IntoIterator + Clone,
+        O::Item: Borrow<(usize, usize, CombineOp)>,
+    {
         for &(dst, _, _, _) in &self.slots {
             crate::bounds::check_pos(dst, frame.width(), "column position")?;
         }
@@ -135,25 +139,40 @@ impl FoldTargetPlan {
 /// RAII cleanup ensuring prepared fold targets always close their temporary
 /// validity flags whether commit succeeds or an earlier reservation fails.
 #[doc(hidden)]
-pub struct FoldCleanup<'a> {
+pub struct FoldCleanup<'a, O>
+where
+    O: IntoIterator + Clone,
+    O::Item: Borrow<(usize, usize, CombineOp)>,
+{
     frame: &'a mut DataFrame,
-    ops: &'a [(usize, usize, CombineOp)],
+    ops: O,
     staged: Vec<(usize, crate::Column)>,
     active: bool,
 }
 
-impl FoldCleanup<'_> {
+impl<O> FoldCleanup<'_, O>
+where
+    O: IntoIterator + Clone,
+    O::Item: Borrow<(usize, usize, CombineOp)>,
+{
     #[doc(hidden)]
     pub fn land<'v>(mut self, values: impl IntoIterator<Item = FoldValue<'v>>) {
         self.frame.install_staged_columns(std::mem::take(&mut self.staged));
-        self.frame.commit_fold_values(self.ops, values);
+        self.frame.commit_fold_values(self.ops.clone(), values);
     }
 }
 
-impl Drop for FoldCleanup<'_> {
+impl<O> Drop for FoldCleanup<'_, O>
+where
+    O: IntoIterator + Clone,
+    O::Item: Borrow<(usize, usize, CombineOp)>,
+{
     fn drop(&mut self) {
         if self.active {
-            self.frame.finish_fold_targets(self.ops);
+            for op in self.ops.clone() {
+                let &(dst, _, _) = op.borrow();
+                self.frame.columns[dst].finish_growth();
+            }
         }
     }
 }
@@ -230,22 +249,24 @@ impl DataFrame {
         });
         // Once this succeeds the mutable frame borrow excludes new handles.
         // A failed check always uses a separate index, even if observers retire.
-        let shared_index = (append.is_some() || extends_range) && Arc::get_mut(&mut self.index).is_none();
+        let shared_index = (append.is_some() || extends_range) && self.index.get_mut().is_none();
         let cols_ready = !writes_columns || self.columns.iter().enumerate().all(|(pos, col)| {
             col.growth_is_prepared(added, replaces)
                 && Self::source_of(&self.names[pos], pos, rows, leads)
                     .is_some_and(|source| !rows.columns[source].has_missing())
         });
-        let finish_index = |index: &Arc<Index>| match (append, extends_range) {
-            (Some(_), _) => PreparedFrameIndex::InPlace(PreparedIndex::InPlace),
-            (None, true) => PreparedFrameIndex::Range(
-                shared_index.then(|| Arc::new((**index).clone())),
-            ),
-            (None, false) => PreparedFrameIndex::Unchanged,
+        let finish_index = |index: &SharedIndex| -> Result<_> {
+            Ok(match (append, extends_range) {
+                (Some(_), _) => PreparedFrameIndex::InPlace(PreparedIndex::InPlace),
+                (None, true) => PreparedFrameIndex::Range(
+                    shared_index.then(|| SharedIndex::try_new((**index).clone())).transpose()?,
+                ),
+                (None, false) => PreparedFrameIndex::Unchanged,
+            })
         };
         if cols_ready && !stage_index && !(shared_index && append.is_some()) {
             return Ok(PreparedRowStorage {
-                index: finish_index(&self.index), columns: Vec::new(), credit: MemoryReservation::default(),
+                index: finish_index(&self.index)?, columns: Vec::new(), credit: MemoryReservation::default(),
             });
         }
 
@@ -295,9 +316,9 @@ impl DataFrame {
         }
         let index = if let (Some(mut candidate), Some(plan)) = (candidate, append) {
             let prepared = candidate.prepare_append_admitted(plan, &mut admitted, index_slot)?;
-            PreparedFrameIndex::Staged(Arc::new(candidate), prepared)
+            PreparedFrameIndex::Staged(SharedIndex::try_new(candidate)?, prepared)
         } else {
-            finish_index(&self.index)
+            finish_index(&self.index)?
         };
         admitted.finish();
         Ok(PreparedRowStorage { index, columns, credit })
@@ -309,13 +330,7 @@ impl DataFrame {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    pub(super) fn finish_fold_targets(&mut self, ops: &[(usize, usize, CombineOp)]) {
-        for &(dst_col, _, _) in ops {
-            self.columns[dst_col].finish_growth();
-        }
-    }
+
 }
 
 #[cfg(test)]
@@ -330,7 +345,7 @@ mod tests {
         let ops = [(0, 0, CombineOp::Replace)];
         let err = FoldTargetPlan::new(
             &df,
-            &ops,
+            ops,
             [FoldValue::Number(crate::Scalar::I64(1))],
             &mut mat,
         )

@@ -164,3 +164,40 @@ def test_na_value_without_dtype_picks_exact_target_across_bool_and_int_entries()
     ):
         with pytest.raises(TypeError):
             export()
+
+
+@pytest.mark.parametrize("entry", ["series", "frame", "row", "exec"])
+def test_unused_default_fill_is_validated_and_keeps_inferred_float_dtype(entry):
+    dense = volas.DataFrame({"x": [1.25]})
+    missing = volas.DataFrame({"x": np.array([np.nan])}, nan_to_na=True)
+    error = ValueError("index callback")
+    calls = []
+
+    class Fill:
+        def __index__(self):
+            calls.append("index")
+            raise error
+
+    def export(frame, fill, **kwargs):
+        if entry == "series":
+            return frame["x"].to_numpy(na_value=fill, **kwargs)
+        if entry == "row":
+            return frame.iloc[0].to_numpy(na_value=fill, **kwargs)
+        if entry == "exec":
+            return frame.exec("x", na_value=fill, **kwargs)
+        return frame.to_numpy(na_value=fill, **kwargs)
+
+    for frame in (dense, missing):
+        calls.clear()
+        with pytest.raises(ValueError) as raised:
+            export(frame, Fill())
+        assert raised.value is error
+        assert calls == ["index"]
+        with pytest.raises(TypeError):
+            export(frame, "replacement", dtype="float64")
+    good = export(dense, "replacement")
+    assert good.dtype == np.dtype("float64")
+    assert good.ravel().tolist() == [1.25]
+    filled = export(missing, "replacement")
+    assert filled.dtype == np.dtype("object")
+    assert filled.ravel().tolist() == ["replacement"]

@@ -65,7 +65,7 @@ mod workset;
 pub(crate) use history::replay_or_decline;
 pub use history::{
     checkpoint_cached, checkpoint_history_start_is_valid, checkpoint_history_start_matches, checkpoint_key, checkpoint_raw_columns,
-    replay_live_in_budget, validate_checkpoint_record,
+    validate_checkpoint_record,
 };
 #[cfg(test)]
 pub use initial_state::initial_state;

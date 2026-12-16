@@ -253,20 +253,6 @@ pub fn prod_source(content: &str) -> String {
     out
 }
 
-/// Reject the capacity-overflow diagnostic being routed through allocation failure.
-pub fn capacity_error_violations(path: &str, production: &str) -> Vec<String> {
-    const CONSTRUCTOR: &str = "VolasError::Memory";
-    production.match_indices(CONSTRUCTOR).filter_map(|(offset, _)| {
-        let argument = production[offset + CONSTRUCTOR.len()..].trim_start().strip_prefix('(')?;
-        let (message, _) = argument.trim_start().strip_prefix('"')?.split_once('"')?;
-        if !message.to_ascii_lowercase().contains("overflow") {
-            return None;
-        }
-        let line = production[..offset].bytes().filter(|&byte| byte == b'\n').count() + 1;
-        Some(format!("{path}:{line}: capacity overflow must use capacity_overflow"))
-    }).collect()
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Token<'a> {
     Ident(&'a str),
@@ -692,11 +678,15 @@ pub fn check_forged_with_cap(rel: &str, source: &str) -> Vec<String> {
 /// Inspect `materialization/` and plan admission entry points to ensure no public
 /// `admit*` method (other than RAII `StateWorkspace::admit`) accepts a bare
 /// `&mut MemoryBudget` instead of `&mut BudgetScope`.
+/// The Core plan entry and every production module under materialization/.
+pub fn materialization_admission_files(src: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    production_rs_files(src).into_iter().filter(move |path| {
+        path == &src.join("column/plan.rs") || path.starts_with(src.join("materialization"))
+    })
+}
+
 pub fn check_materialization_admission_signatures(rel: &str, source: &str) -> Vec<String> {
     let norm = rel.replace('\\', "/");
-    if norm.ends_with("materialization/state.rs") {
-        return Vec::new();
-    }
     let stripped = prod_source(source);
     let tokens = tokenize_rust(&stripped);
     let mut violations = Vec::new();
@@ -714,6 +704,13 @@ pub fn check_materialization_admission_signatures(rel: &str, source: &str) -> Ve
             continue;
         };
         if !fn_name.starts_with("admit") {
+            continue;
+        }
+        // StateWorkspace directly admits capacity on the caller's typed state ledger.
+        if norm.ends_with("materialization/state.rs") && fn_name == "admit"
+            && tokens[..i].windows(3).rfind(|pair| pair[0].1 == Token::Ident("impl"))
+                .is_some_and(|owner| owner[1].1 == Token::Ident("StateWorkspace"))
+        {
             continue;
         }
         // Scan parameter list `(...)` for `&mut ... MemoryBudget`.
@@ -764,9 +761,25 @@ pub fn check_materialization_admission_signatures(rel: &str, source: &str) -> Ve
     violations
 }
 
+pub fn capacity_error_violations(path: &str, production: &str) -> Vec<String> {
+    const CONSTRUCTOR: &str = "VolasError::Memory";
+    production.match_indices(CONSTRUCTOR).filter_map(|(offset, _)| {
+        let argument = production[offset + CONSTRUCTOR.len()..].trim_start().strip_prefix('(')?;
+        let (message, _) = argument.trim_start().strip_prefix('"')?.split_once('"')?;
+        if !message.to_ascii_lowercase().contains("overflow") {
+            return None;
+        }
+        let line = production[..offset].bytes().filter(|&byte| byte == b'\n').count() + 1;
+        Some(format!("{path}:{line}: capacity overflow must use capacity_overflow"))
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{check_forged_with_cap, collect_rs_files, production_rs_files};
+    use super::{
+        check_forged_with_cap, check_materialization_admission_signatures, collect_rs_files,
+        materialization_admission_files, production_rs_files,
+    };
     use std::path::Path;
 
     #[test]
@@ -796,6 +809,46 @@ mod tests {
         assert!(nested_test.is_file());
         assert!(!production.contains(&nested_test));
         assert!(production.contains(&src.join("column/cast.rs")));
+    }
+
+    #[test]
+    fn admission_gate_scans_materialization_siblings_and_nested_modules() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../volas-core/src");
+        let mut scanned = Vec::new();
+        let mut violations = Vec::new();
+        for path in materialization_admission_files(&src) {
+            let rel = path.strip_prefix(&src).unwrap().to_str().unwrap().replace('\\', "/");
+            let fixture = match rel.as_str() {
+                "materialization/reservation.rs" | "materialization/state/cold.rs" => {
+                    "pub fn admit_probe(renamed: &mut super::MemoryBudget) {}"
+                }
+                _ => "pub fn admit_legal(scope: &mut BudgetScope<'_>) {}",
+            };
+            violations.extend(check_materialization_admission_signatures(&rel, fixture));
+            scanned.push(rel);
+        }
+        assert!(scanned.iter().any(|path| path == "column/plan.rs"));
+        assert!(scanned.iter().any(|path| path == "materialization/state_lock.rs"));
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(violations.iter().any(|hit| hit.starts_with("materialization/reservation.rs:")));
+        assert!(violations.iter().any(|hit| hit.starts_with("materialization/state/cold.rs:")));
+        let fixture = r#"
+            impl StateWorkspace {
+                pub fn admit(renamed: &mut MemoryBudget) {}
+                pub fn admit_probe(renamed: &mut MemoryBudget) {}
+            }
+            impl Unrelated {
+                pub fn admit(renamed: &mut MemoryBudget) {}
+            }
+        "#;
+        assert_eq!(check_materialization_admission_signatures("materialization/state.rs", fixture).len(), 2);
+        let bare_parent = r#"
+            impl MaterializationPlan {
+                pub fn admit_with_conditional_workspace(self, supplied: &mut MemoryBudget, slot: WorkspaceSlot) {}
+                pub fn admit_peak_and_commit(&mut self, supplied: &mut super::MemoryBudget) {}
+            }
+        "#;
+        assert_eq!(check_materialization_admission_signatures("materialization/plan.rs", bare_parent).len(), 2);
     }
 
     #[test]

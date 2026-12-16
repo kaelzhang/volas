@@ -275,7 +275,7 @@ fn dispatch_and_capture_use_the_inspected_workspace() {
 
         for expression in ["sum:20", "ma:20", "vr:14", "cci:14"] {
             let node = parse(expression).unwrap();
-            let cap = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
+            let cap = u64::try_from(DirectiveExecPlan::periodic_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
             let mut short = MemoryBudget::with_cap(Some(cap - size_of::<f64>() as u64));
             let (result, heap) = measure(|| {
                 crate::owner_cases::PeriodicCapture::new(&data, &node, Default::default()).run(&mut short)
@@ -390,7 +390,7 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
                 }
                 result
             };
-            let cap = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
+            let cap = u64::try_from(DirectiveExecPlan::periodic_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
             let (refusal, heap) = measure(|| capture_run(cap - 1));
             assert_admission_refused(refusal, "directive working values", cap - 1, expression);
             assert!(heap.largest < size_of_val(close.as_slice()), "{expression}");

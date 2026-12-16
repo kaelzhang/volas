@@ -14,7 +14,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::string::PyStringData;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple};
 use pyo3::PyTypeInfo;
-use volas_core::{Column, StrBufferBuilder, Validity};
+use volas_core::{Column, DType, StrBufferBuilder, Validity};
 
 use crate::frame_input::Planned;
 
@@ -532,9 +532,15 @@ pub(crate) fn code_point_copy(s: &Bound<'_, PyString>, role: &'static str) -> Py
 /// Exact physical byte footprint of a `len`-cell string column holding `data_bytes`
 /// of UTF-8 text and an optional validity bitmap.
 pub(crate) fn str_column_bytes(len: usize, data_bytes: u128, has_nulls: bool) -> u128 {
-    let offsets = ((len as u128) + 1) * std::mem::size_of::<i64>() as u128;
-    let validity = if has_nulls { (len as u128).div_ceil(64) * 8 } else { 0 };
-    offsets.saturating_add(data_bytes).saturating_add(validity)
+    str_column_layout(len, data_bytes, has_nulls).bytes()
+}
+
+fn str_column_layout(len: usize, data_bytes: u128, has_nulls: bool) -> volas_core::BufferKind {
+    let validity = if has_nulls { volas_core::ValiditySpec::Bitmap { rows: len } }
+        else { volas_core::ValiditySpec::None };
+    volas_core::BufferKind::StrColumn {
+        rows: len, spare_rows: 0, payload_bytes: data_bytes, spare_bytes: 0, validity,
+    }
 }
 
 /// Counts the UTF-8 bytes of Python strings from their code points: exact for any string
@@ -728,7 +734,9 @@ fn admit_str_column_builder(
     planned: Planned,
     budget: &volas_core::MemoryBudget,
 ) -> PyResult<StrBufferBuilder> {
-    let total = str_column_bytes(len, data_bytes, has_nulls);
+    let layout = str_column_layout(len, data_bytes, has_nulls);
+    layout.check_layout("string bytes").map_err(crate::pyerr)?;
+    let total = layout.bytes();
     if let Some(planned) = planned {
         planned.admit_text(len, total)?;
     }
@@ -790,6 +798,24 @@ pub(crate) fn repeated_str_column_in(
         builder.push(text);
     }
     Column::from_str_buffer(builder.finish(), Validity::dense()).map_err(crate::pyerr)
+}
+
+/// Broadcast one native cell while admitting the live input and result together.
+pub(crate) fn repeat_column_cell_in(
+    one: &Column, rows: usize, budget: &volas_core::MemoryBudget,
+) -> PyResult<Column> {
+    let validity = if one.is_valid(0) { volas_core::ValiditySpec::None }
+        else { volas_core::ValiditySpec::Bitmap { rows } };
+    let output = if one.dtype() == DType::Utf8 {
+        volas_core::BufferKind::StrColumn {
+            rows, spare_rows: 0, payload_bytes: 0, spare_bytes: 0, validity,
+        }
+    } else {
+        volas_core::BufferKind::FixedColumn { dtype: one.dtype(), rows, spare: 0, validity }
+    };
+    budget.check_transient(rows, one.allocated_bytes().saturating_add(output.bytes()), "broadcast values")
+        .map_err(crate::pyerr)?;
+    one.repeat_first(rows).map_err(crate::pyerr)
 }
 
 /// [`string_items`] of the method argument `argument`, its error noted the way PyO3

@@ -31,13 +31,16 @@ impl ComputedMeta {
         StateBuffer::resident_bytes([self.state.as_ref(), self.state_before_last.as_ref()])
     }
 
-    pub(super) fn retained_bytes(&self) -> u128 {
+    pub(super) fn retained_endpoints(&self) -> u128 {
         self.state_bytes()
-            .saturating_add(self.checkpoint_bytes(None))
             .saturating_add(self.state_bindings.as_ref().map_or(0, |_| super::state_binding::STATE_PROOF_BYTES))
     }
 
-    pub(super) fn retained_with(&self, other: &Self) -> u128 {
+    pub(super) fn retained_bytes(&self, budget: &MemoryBudget) -> Result<u128> {
+        Ok(self.retained_endpoints().saturating_add(self.checkpoint_bytes(budget, false)?))
+    }
+
+    pub(super) fn retained_with(&self, other: &Self, budget: &MemoryBudget) -> Result<u128> {
         let endpoints = StateBuffer::resident_bytes([
             self.state.as_ref(), self.state_before_last.as_ref(),
             other.state.as_ref(), other.state_before_last.as_ref(),
@@ -47,21 +50,20 @@ impl ComputedMeta {
             (Some(a), Some(b)) if a.identity() != b.identity() => 2,
             _ => 1,
         };
-        endpoints
-            .saturating_add(self.checkpoint_bytes_with(Some(other), None))
-            .saturating_add(proofs * super::state_binding::STATE_PROOF_BYTES)
+        Ok(endpoints
+            .saturating_add(self.checkpoint_bytes_with(Some(other), budget, false)?)
+            .saturating_add(proofs * super::state_binding::STATE_PROOF_BYTES))
     }
 
-    pub(super) fn charged_state_bytes(&self, budget: &MemoryBudget) -> u128 {
-        let endpoints = match (self.state.as_ref(), self.state_before_last.as_ref()) {
+    pub(super) fn credited_endpoints(&self, budget: &MemoryBudget) -> u128 {
+        match (self.state.as_ref(), self.state_before_last.as_ref()) {
             (Some(a), Some(b)) if a.same_allocation(b) => a.charged_state_bytes(budget),
             (Some(a), Some(b)) => a
                 .charged_state_bytes(budget)
                 .saturating_add(b.charged_state_bytes(budget)),
             (Some(a), None) | (None, Some(a)) => a.charged_state_bytes(budget),
             (None, None) => 0,
-        };
-        endpoints.saturating_add(self.checkpoint_bytes(Some(budget)))
+        }
     }
 
     pub(super) fn mark_forked(&mut self) {
@@ -139,7 +141,7 @@ impl ComputedMeta {
     }
 
     pub(super) fn released_by_forming_row(
-        &self, at: usize, row: usize, invalidates: bool, budget: &MemoryBudget,
+        &self, at: usize, row: usize, budget: &MemoryBudget,
     ) -> u128 {
         let mut released = 0;
         if row < self.valid_rows {
@@ -155,13 +157,6 @@ impl ComputedMeta {
             if before.is_none() && self.state_bindings.is_some() {
                 released += super::state_binding::STATE_PROOF_BYTES;
             }
-        }
-        if invalidates && self.checkpoint.iter().chain(&self.pending).any(|point| point.position() >= at) {
-            let keep = |point: &super::CheckpointRef| point.position() < at;
-            let held = self.checkpoint_bytes(None).saturating_sub(self.checkpoint_bytes(Some(budget)));
-            let retained = self.checkpoint_bytes_where(None, None, keep)
-                .saturating_sub(self.checkpoint_bytes_where(None, Some(budget), keep));
-            released += held.saturating_sub(retained);
         }
         released
     }
@@ -293,12 +288,15 @@ impl LiveFrame {
             ))
         }).transpose()?;
         let writer = self.prepare_anchor_writer(computed.as_ref(), &mut scope)?;
-        let has_values = values.is_some();
+        let removes_role = was_computed && values.is_some() && computed.is_none();
+        let changes_dtype = values.as_ref().is_some_and(|col| col.dtype() != self.frame.columns()[pos].dtype());
+        if (promoting || removes_role) && !changes_dtype {
+            self.frame.bump_schema_identity()?;
+        }
         if let Some(col) = values {
             self.frame.replace_column_at(pos, col)?;
         }
         if promoting {
-            self.frame.bump_schema_identity();
             self.discard_raw_lead_column(name);
             for (cached, anchors) in anchors {
                 self.computed.get_mut(cached.as_ref()).expect("prepared cache").anchors = anchors;
@@ -307,8 +305,9 @@ impl LiveFrame {
         if let Some(lead) = next_lead {
             self.lead = lead;
         }
-        if has_values && computed.is_none() {
-            self.remove_computed_role(pos);
+        if removes_role {
+            let old = self.computed.remove(name).expect("existing computed role");
+            self.on_computed_removed(old);
         }
         if let (Some(at), Some((source, anchors))) = (from, changed) {
             self.source = source;
@@ -507,11 +506,6 @@ impl LiveFrame {
     }
 
     #[doc(hidden)]
-    pub fn computed_resume_state(&self, name: &str) -> Option<(&[f64], usize)> {
-        Some((self.computed_resume_buffer(name)?.words()?, self.origin))
-    }
-
-    #[doc(hidden)]
     pub fn copy_computed_checkpoint_words_in(
         &self,
         name: &str,
@@ -585,11 +579,6 @@ impl LiveFrame {
     }
 
     #[doc(hidden)]
-    pub fn computed_first_present(&self, name: &str) -> Option<usize> {
-        self.computed.get(name)?.first_present_row()
-    }
-
-    #[doc(hidden)]
     pub fn computed_warmed_at(&self, name: &str, row: usize) -> bool {
         self.computed.get(name).is_some_and(|meta| {
             if meta.first_present_row().is_none_or(|first| first > row) || meta.lost.is_some() {
@@ -609,19 +598,10 @@ impl LiveFrame {
         })
     }
 
+    /// Borrow the published cache entries.
     #[doc(hidden)]
-    pub fn computed_columns(&self) -> Vec<(String, ComputedMeta)> {
-        self.computed
-            .iter()
-            .map(|(k, v)| (k.as_ref().to_owned(), v.clone()))
-            .collect()
-    }
-
-    #[doc(hidden)]
-    pub fn stale_computed_columns(&self, only: Option<&str>) -> Vec<StaleComputed> {
-        self.stale_metadata(only)
-            .map(|(name, meta)| stale_snapshot(name.as_ref().to_owned(), meta, self.origin))
-            .collect()
+    pub fn computed_entries(&self) -> impl Iterator<Item = (&str, &ComputedMeta)> {
+        self.computed.iter().map(|(name, meta)| (name.as_ref(), meta))
     }
 
     #[doc(hidden)]
@@ -663,12 +643,14 @@ impl LiveFrame {
         self.invalidate_cached_suffix(self.origin + last_row, StaleCause::Append);
     }
 
-    pub(super) fn remove_computed_role(&mut self, col: usize) {
-        let name = self.frame.names()[col].clone();
-        if let Some(old) = self.computed.remove(name.as_str()) {
-            self.frame.bump_schema_identity();
+    pub(super) fn remove_computed_role(&mut self, col: usize) -> Result<()> {
+        let name = &self.frame.names()[col];
+        if self.computed.contains_key(name.as_str()) {
+            self.frame.bump_schema_identity()?;
+            let old = self.computed.remove(self.frame.names()[col].as_str()).expect("existing computed role");
             self.on_computed_removed(old);
         }
+        Ok(())
     }
 
     pub(super) fn prepare_cached_suffix_in(

@@ -161,8 +161,7 @@ impl Trail {
     }
 }
 
-/// One SAR bar — the full computation, [`sar_final_state`], [`sar_resume`] and
-/// [`sar_resume_one`] all advance by it, so they cannot drift:
+/// Advance a SAR bar for both the batch pass and the typed activity codec.
 /// advances `st = [is_long, af, ep, sar, prev_high, prev_low]` over the bar
 /// `(new_high, new_low)` and returns the bar's stop.
 #[inline(always)]

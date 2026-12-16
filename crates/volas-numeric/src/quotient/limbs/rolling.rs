@@ -217,30 +217,7 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
             staged_nums[c] = Some(cur.add(&delta, budget)?);
         }
 
-        // Infallible commit.
-        let mut released = 0u128;
-        let mut added = 0u128;
-        if let Some(new_den) = staged_den {
-            let old_cap = self.denominator.capacity();
-            let (vec, bytes) = new_den.into_vec_charged();
-            self.denominator = vec;
-            released += storage::<u64>(old_cap);
-            added += bytes;
-        }
-        for (dst, src) in self.numerators.iter_mut().zip(staged_nums) {
-            let next = src.unwrap();
-            let old_cap = dst.0.capacity();
-            let (vec, bytes) = next.magnitude.into_vec_charged();
-            *dst = (vec, next.negative, next.exponent);
-            released += storage::<u64>(old_cap);
-            added += bytes;
-        }
-        let (f_add, f_rel) = self.factors.commit(plan, Some(den), true);
-        added += f_add;
-        released += f_rel;
-        self.charged = self.charged + added - released;
-        budget.release(released);
-        debug_assert_eq!(self.charged, self.resident_bytes());
+        self.publish(staged_den, staged_nums, plan, Some(den));
         Ok(())
     }
 
@@ -274,17 +251,24 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
             staged_nums[c] = Some(next);
         }
 
-        // Infallible commit.
+        self.publish(staged_den, staged_nums, plan, None);
+        Ok(())
+    }
+
+    fn publish(
+        &mut self, denominator: Option<super::Limbs<'_>>, numerators: [Option<Dyadic<'_>>; K],
+        plan: FactorPlan<'_>, entering_factor: Option<&[u64]>,
+    ) {
         let mut released = 0u128;
         let mut added = 0u128;
-        if let Some(new_den) = staged_den {
+        if let Some(new_den) = denominator {
             let old_cap = self.denominator.capacity();
             let (vec, bytes) = new_den.into_vec_charged();
             self.denominator = vec;
             released += storage::<u64>(old_cap);
             added += bytes;
         }
-        for (dst, src) in self.numerators.iter_mut().zip(staged_nums) {
+        for (dst, src) in self.numerators.iter_mut().zip(numerators) {
             let next = src.unwrap();
             let old_cap = dst.0.capacity();
             let (vec, bytes) = next.magnitude.into_vec_charged();
@@ -292,13 +276,12 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
             released += storage::<u64>(old_cap);
             added += bytes;
         }
-        let (f_add, f_rel) = self.factors.commit(plan, None, true);
+        let (f_add, f_rel) = self.factors.commit(plan, entering_factor, true);
         added += f_add;
         released += f_rel;
         self.charged = self.charged + added - released;
-        budget.release(released);
+        self.budget.release(released);
         debug_assert_eq!(self.charged, self.resident_bytes());
-        Ok(())
     }
 
     pub(crate) fn try_value<'b>(

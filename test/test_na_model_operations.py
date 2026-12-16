@@ -195,6 +195,14 @@ def test_isin_shares_exact_numeric_keys_without_merging_na_and_nan():
     assert frame["float"].isin([volas.NA]).to_list() == [False, False, True, False, False, False]
     assert frame["float"].isin([float("nan")]).to_list() == [False, False, False, True, False, False]
 
+    keys = volas.DataFrame({"key": [float("nan"), volas.NA]})["key"]
+    assert keys.isin([float("nan"), volas.NA]).to_list() == [True, True]
+    valid_nan, missing = (keys == float("nan")).to_list()
+    assert valid_nan is False and missing is volas.NA
+    valid_nan, missing = (keys == volas.NA).to_list()
+    assert valid_nan is volas.NA and missing is volas.NA
+    assert keys.isna().to_list() == [False, True]
+
     matched = frame.isin([0, -(2**63)])
     assert matched["integer"].to_list() == [False, False, True, False, True, False]
     assert matched["float"].to_list() == [True, False, False, False, False, True]

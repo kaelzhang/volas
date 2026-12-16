@@ -16,54 +16,61 @@ use crate::{SpillBudget, SpillExhausted};
 use super::charge;
 
 #[derive(Clone, Copy, Default)]
+pub(super) struct Infinities {
+    positive: usize,
+    negative: usize,
+}
+
+impl Infinities {
+    #[inline(always)]
+    pub(super) fn account(&mut self, value: f64, entering: bool) {
+        if value.is_infinite() {
+            let count = if value.is_sign_positive() { &mut self.positive } else { &mut self.negative };
+            if entering { *count += 1; } else { *count -= 1; }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn value(self) -> Option<f64> {
+        match (self.positive != 0, self.negative != 0) {
+            (true, true) => Some(f64::NAN),
+            (true, false) => Some(f64::INFINITY),
+            (false, true) => Some(f64::NEG_INFINITY),
+            (false, false) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 pub(super) struct NonFinite {
     nan: usize,
-    pos_inf: usize,
-    neg_inf: usize,
+    infinities: Infinities,
 }
 
 impl NonFinite {
     #[inline(always)]
-    pub(super) fn add(&mut self, v: f64) {
-        if v.is_nan() {
-            self.nan += 1;
-        } else if v.is_sign_positive() {
-            self.pos_inf += 1;
-        } else {
-            self.neg_inf += 1;
-        }
+    pub(super) fn add(&mut self, value: f64) {
+        if value.is_nan() { self.nan += 1; } else { self.infinities.account(value, true); }
     }
 
     #[inline(always)]
-    pub(super) fn sub(&mut self, v: f64) {
-        if v.is_nan() {
-            self.nan -= 1;
-        } else if v.is_sign_positive() {
-            self.pos_inf -= 1;
-        } else {
-            self.neg_inf -= 1;
-        }
+    pub(super) fn sub(&mut self, value: f64) {
+        if value.is_nan() { self.nan -= 1; } else { self.infinities.account(value, false); }
     }
 
     #[cfg(test)]
     pub(super) fn counts(self) -> [usize; 3] {
-        [self.nan, self.pos_inf, self.neg_inf]
+        [self.nan, self.infinities.positive, self.infinities.negative]
     }
 
     #[inline(always)]
     pub(super) fn any(self) -> bool {
-        (self.nan | self.pos_inf | self.neg_inf) != 0
+        self.nan != 0 || self.infinities.value().is_some()
     }
 
     #[inline(always)]
     pub(super) fn special(self) -> f64 {
-        if self.nan > 0 || (self.pos_inf > 0 && self.neg_inf > 0) {
-            f64::NAN
-        } else if self.pos_inf > 0 {
-            f64::INFINITY
-        } else {
-            f64::NEG_INFINITY
-        }
+        if self.nan != 0 { f64::NAN } else { self.infinities.value().unwrap_or(f64::NEG_INFINITY) }
     }
 }
 
@@ -128,64 +135,43 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
         if anchor {
             return self.reanchor(range, row_terms);
         }
+        let mut sums = self.sums;
+        let update = |sums: &mut [Csum; K], terms: Option<[f64; K]>, entering| {
+            if let Some(terms) = terms {
+                for (sum, value) in sums.iter_mut().zip(terms) {
+                    if entering { sum.add(value); } else { sum.sub(value); }
+                }
+            }
+        };
         if ADD_FIRST {
-            if let Some(new_t) = entering {
-                for (s, t) in self.sums.iter_mut().zip(new_t) {
-                    s.add(t);
-                }
-            }
-            if let Some(old_t) = leaving {
-                for (s, t) in self.sums.iter_mut().zip(old_t) {
-                    s.sub(t);
-                }
-            }
+            update(&mut sums, entering, true);
+            update(&mut sums, leaving, false);
         } else {
-            if let Some(old_t) = leaving {
-                for (s, t) in self.sums.iter_mut().zip(old_t) {
-                    s.sub(t);
-                }
-            }
-            if let Some(new_t) = entering {
-                for (s, t) in self.sums.iter_mut().zip(new_t) {
-                    s.add(t);
-                }
-            }
+            update(&mut sums, leaving, false);
+            update(&mut sums, entering, true);
         }
         if self.active {
             charge(1);
-            if let Some(old_t) = leaving {
-                self.remove_wide(old_t)?;
-            }
-            if let Some(new_t) = entering {
-                self.add_wide(new_t)?;
-            }
-            if !self.sums.iter().all(Csum::is_exact) {
-                for k in 0..K {
-                    self.sums[k] = self.try_wide_csum(k)?;
-                }
-            }
+            self.update_wide(sums, leaving, entering)?;
             return Ok(self.read_wide());
         }
-        if full && !self.sums.iter().all(Csum::is_exact) {
+        if full && !sums.iter().all(Csum::is_exact) {
             return self.rebuild_wide(range, row_terms);
         }
-        Ok(Some(self.sums))
+        self.sums = sums;
+        Ok(Some(sums))
     }
 
-    /// Retire a valid outgoing row after reading (for `Order::AddReadDrop` kernels
-    /// when the carried state stores the post-drop rows).
+    /// Retire a valid outgoing row after reading an AddReadDrop window.
     pub fn try_retire(&mut self, leaving: [f64; K]) -> Result<(), SpillExhausted> {
-        for (s, t) in self.sums.iter_mut().zip(leaving) {
-            s.sub(t);
+        let mut sums = self.sums;
+        for (sum, value) in sums.iter_mut().zip(leaving) {
+            sum.sub(value);
         }
         if self.active {
-            self.remove_wide(leaving)?;
-            if !self.sums.iter().all(Csum::is_exact) {
-                for k in 0..K {
-                    self.sums[k] = self.try_wide_csum(k)?;
-                }
-            }
+            return self.update_wide(sums, Some(leaving), None);
         }
+        self.sums = sums;
         Ok(())
     }
 
@@ -193,16 +179,6 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
     #[inline]
     pub fn state_sums(&self) -> [Csum; K] {
         self.sums
-    }
-
-    #[inline]
-    fn try_wide_csum(&self, k: usize) -> Result<Csum, SpillExhausted> {
-        if self.nonfinite[k].any() {
-            Ok(Csum::from_parts(self.nonfinite[k].special(), 0.0, false))
-        } else {
-            let (hi, lo, exact) = self.wide[k].try_csum_words()?;
-            Ok(Csum::from_parts(hi, lo, exact))
-        }
     }
 
     fn reanchor(
@@ -224,6 +200,8 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
         let sums = sums.map(Csum::canonical);
         if sums.iter().all(Csum::is_exact) {
             self.active = false;
+            self.wide = std::array::from_fn(|_| WideExpansion::with_budget(self.budget));
+            self.nonfinite = [NonFinite::default(); K];
             self.sums = sums;
             return Ok(Some(sums));
         }
@@ -273,27 +251,39 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
         Ok(self.read_wide())
     }
 
-    #[inline(always)]
-    fn add_wide(&mut self, t: [f64; K]) -> Result<(), SpillExhausted> {
-        for (k, &v) in t.iter().enumerate() {
-            if v.is_finite() {
-                self.wide[k].try_add_bounded(Wide::of(v))?;
-            } else {
-                self.nonfinite[k].add(v);
+    fn update_wide(
+        &mut self, mut sums: [Csum; K], leaving: Option<[f64; K]>, entering: Option<[f64; K]>,
+    ) -> Result<(), SpillExhausted> {
+        let mut wide = std::array::from_fn(|_| WideExpansion::with_budget(self.budget));
+        let mut nonfinite = self.nonfinite;
+        for (k, slot) in wide.iter_mut().enumerate() {
+            *slot = self.wide[k].try_clone()?;
+            for (terms, adding) in [(leaving, false), (entering, true)] {
+                if let Some(terms) = terms {
+                    let value = terms[k];
+                    if value.is_finite() {
+                        slot.try_add_bounded(Wide::of(if adding { value } else { -value }))?;
+                    } else if adding {
+                        nonfinite[k].add(value);
+                    } else {
+                        nonfinite[k].sub(value);
+                    }
+                }
             }
         }
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn remove_wide(&mut self, t: [f64; K]) -> Result<(), SpillExhausted> {
-        for (k, &v) in t.iter().enumerate() {
-            if v.is_finite() {
-                self.wide[k].try_add_bounded(Wide::of(-v))?;
-            } else {
-                self.nonfinite[k].sub(v);
+        if !sums.iter().all(Csum::is_exact) {
+            for k in 0..K {
+                sums[k] = if nonfinite[k].any() {
+                    Csum::from_parts(nonfinite[k].special(), 0.0, false)
+                } else {
+                    let (hi, lo, exact) = wide[k].try_csum_words()?;
+                    Csum::from_parts(hi, lo, exact)
+                };
             }
         }
+        self.wide = wide;
+        self.nonfinite = nonfinite;
+        self.sums = sums;
         Ok(())
     }
 

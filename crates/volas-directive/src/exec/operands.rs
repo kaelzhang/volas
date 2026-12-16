@@ -33,7 +33,7 @@ impl<'a> Operands<'a> {
     }
 
     pub(crate) fn frame(&self) -> Frame<'a> {
-        self.df
+        self.df.with_resident(self.window.get().map_or(0, |(_, bytes)| *bytes))
     }
 
     pub(crate) fn origin(&self) -> usize {
@@ -79,8 +79,7 @@ impl<'a> Operands<'a> {
         if start == 0 && end == input.len() {
             return Ok(input);
         }
-        let window_bytes = self.window.get().map_or(0, |(_, bytes)| *bytes);
-        let workspace = self.df.with_resident(resident.saturating_add(window_bytes)).storage();
+        let workspace = self.frame().with_resident(resident).storage();
         crate::exec::slice_operand(&input, start, end, &workspace).map(Cow::Owned)
     }
 

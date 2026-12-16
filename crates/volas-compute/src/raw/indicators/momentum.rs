@@ -441,10 +441,6 @@ pub use bop::bop_value;
 mod aroon;
 pub(crate) use aroon::*;
 
-pub fn imi_state_admits(period: usize, state: &[f64]) -> bool {
-    Slide::<2>::from_state_for(Order::AddReadDrop, period, state).is_some()
-}
-
 #[cfg(test)]
 mod imi_tests {
     use crate::raw::indicators::test_support::{budget, col, prop_options, values};

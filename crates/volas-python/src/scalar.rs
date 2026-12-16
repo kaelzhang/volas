@@ -739,14 +739,17 @@ fn offset_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
 
 /// The stored timezone representation has whole-second precision.
 pub(crate) fn offset_secs(delta: &Bound<'_, PyAny>) -> PyResult<i32> {
+    offset_parts(delta)?.map_err(pyerr)
+}
+
+fn offset_parts(delta: &Bound<'_, PyAny>) -> PyResult<volas_core::Result<i32>> {
     use pyo3::types::{PyDelta, PyDeltaAccess};
     let delta = delta.cast::<PyDelta>()?;
-    datetime::utc_offset_secs(
+    Ok(datetime::utc_offset_secs(
         i128::from(delta.get_days()),
         i128::from(delta.get_seconds()),
         i128::from(delta.get_microseconds()),
-    )
-    .map_err(pyerr)
+    ))
 }
 
 /// Recognize pandas' missing datetime even though pandas is optional.
@@ -761,6 +764,10 @@ pub(crate) fn is_pandas_nat(value: &Bound<'_, PyAny>) -> PyResult<bool> {
 
 /// Read civil components exactly, including pandas' extra nanosecond fraction.
 fn datetime_wall(value: &Bound<'_, PyAny>) -> PyResult<Civil> {
+    datetime_wall_parts(value)?.map_err(pyerr)
+}
+
+fn datetime_wall_parts(value: &Bound<'_, PyAny>) -> PyResult<volas_core::Result<Civil>> {
     let field = |name: &str| -> PyResult<i64> {
         let attr = value.getattr(name)?;
         let int = crate::convert::integer_argument(&attr, name)?;
@@ -776,24 +783,69 @@ fn datetime_wall(value: &Bound<'_, PyAny>) -> PyResult<Civil> {
     let micros = i128::from(time("microsecond")?);
     let extra = if value.hasattr("nanosecond")? { i128::from(field("nanosecond")?) } else { 0 };
     let [y, m, d, h, min, sec] = fields;
-    u32::try_from(micros * 1_000 + extra).ok()
+    Ok(u32::try_from(micros * 1_000 + extra).ok()
         .and_then(|ns| Civil::new(y, m, d, h, min, sec, ns))
-        .ok_or_else(|| crate::errors::val_err(format!("{fields:?} is not a valid wall clock")))
+        .ok_or_else(|| volas_core::VolasError::Value(format!("{fields:?} is not a valid wall clock"))))
 }
 
 /// Read a Python datetime/date and its own offset, if supplied.
 pub(crate) fn datetime_wall_and_offset(value: &Bound<'_, PyAny>) -> PyResult<(Civil, Option<i32>)> {
+    datetime_components(value)?.map_err(pyerr)
+}
+
+/// Python protocol failures are distinct from civil and offset representation failures.
+fn datetime_components(value: &Bound<'_, PyAny>) -> PyResult<volas_core::Result<(Civil, Option<i32>)>> {
     if is_pandas_nat(value)? {
-        return Err(crate::errors::val_err("NaT is not a valid timestamp; a missing instant is volas.NA"));
+        return Ok(Err(volas_core::VolasError::Value(
+            "NaT is not a valid timestamp; a missing instant is volas.NA".into(),
+        )));
     }
-    let wall = datetime_wall(value)?;
+    let wall = match datetime_wall_parts(value)? {
+        Ok(wall) => wall,
+        Err(error) => return Ok(Err(error)),
+    };
     if value.is_instance_of::<pyo3::types::PyDateTime>() {
         let offset = value.call_method0("utcoffset")?;
         if !offset.is_none() {
-            return Ok((wall, Some(offset_secs(&offset)?)));
+            return Ok(offset_parts(&offset)?.map(|seconds| (wall, Some(seconds))));
         }
     }
-    Ok((wall, None))
+    Ok(Ok((wall, None)))
+}
+
+pub(crate) enum DatetimeFill {
+    Native(i64),
+    Object,
+}
+
+pub(crate) fn datetime_fill(fill: &Bound<'_, PyAny>) -> PyResult<DatetimeFill> {
+    if let Some(ts) = crate::convert::borrowed::<PyTimestamp>(fill)? {
+        return Ok(DatetimeFill::Native(ts.ns));
+    }
+    if is_pandas_nat(fill)? {
+        return Ok(DatetimeFill::Native(datetime::NAT));
+    }
+    let instant = if fill.is_instance_of::<pyo3::types::PyDate>() {
+        datetime_components(fill)?.and_then(|(wall, offset)| {
+            datetime::offset_wall_instant(&wall, offset.unwrap_or(0))
+        })
+    } else if crate::array_like::dtype_kind(fill)? == Some(crate::array_like::NumpyKind::Instant) {
+        let cell = crate::cell_scalar::CellScalar::of(fill)?;
+        if cell.is_missing_symbol() {
+            return Ok(DatetimeFill::Native(datetime::NAT));
+        }
+        let Some(value) = numpy_time_value(cell.value(), "M") else {
+            return Ok(DatetimeFill::Object);
+        };
+        let (unit, count, raw) = value?;
+        datetime::datetime64_to_ns(raw, &unit, count)
+    } else {
+        return Ok(DatetimeFill::Object);
+    };
+    Ok(match instant {
+        Ok(ns) => DatetimeFill::Native(ns),
+        Err(_) => DatetimeFill::Object,
+    })
 }
 
 /// Parse a Python timestamp argument (Timestamp, string, datetime/date, epoch-ns
@@ -803,54 +855,7 @@ pub(crate) fn parse_timestamp_arg<'py>(
     obj: &Bound<'py, PyAny>,
     tz: Option<&Tz>,
 ) -> PyResult<i64> {
-    let tz = tz.unwrap_or(&Tz::Naive);
-    if obj.is_none() {
-        return Err(crate::errors::val_err(
-            "None is not a valid timestamp; a missing instant is volas.NA",
-        ));
-    }
-    if let Ok(ts) = obj.extract::<PyRef<PyTimestamp>>() {
-        return if ts.tz.is_aware() || !tz.is_aware() {
-            Ok(ts.ns)
-        } else {
-            tz.localize_from(ts.ns, &ts.tz).map_err(pyerr)
-        };
-    }
-    if let Ok(s) = obj.extract::<String>() {
-        return datetime::parse_ns_in_tz(&s, tz).map_err(pyerr);
-    }
-    if obj.is_instance_of::<pyo3::types::PyDate>() {
-        let (wall, offset) = datetime_wall_and_offset(obj)?;
-        return if let Some(offset) = offset {
-            datetime::offset_wall_instant(&wall, offset).map_err(pyerr)
-        } else {
-            tz.localize(wall).map_err(pyerr)
-        };
-    }
-    if crate::convert::is_bool_scalar(obj) {
-        return Err(crate::errors::type_err(
-            "cannot convert bool to Timestamp (a bool is not an epoch)",
-        ));
-    }
-    if !obj.is_exact_instance_of::<pyo3::types::PyInt>() && crate::coerce::is_masked_numpy_scalar(obj)? {
-        return Err(crate::convert::masked_label_error());
-    }
-    if let Some(integer) = crate::convert::index_integer(obj)? {
-        return crate::convert::integer_epoch_ns(&integer);
-    }
-    if let Some(value) = numpy_time_value(obj, "M") {
-        let (unit, count, raw) = value?;
-        if raw == datetime::NAT {
-            return Err(crate::errors::val_err(
-                "NaT (i64::MIN) is not a valid timestamp; a missing instant is volas.NA",
-            ));
-        }
-        return datetime::datetime64_to_ns(raw, &unit, count).map_err(pyerr);
-    }
-    let ty = obj.get_type().name()?;
-    Err(crate::errors::type_err(format!(
-        "cannot convert {ty} to a timestamp: expected a datetime string, Timestamp, datetime, numpy.datetime64 or epoch-ns int"
-    )))
+    crate::convert::parse_timestamp_value(obj, tz.unwrap_or(&Tz::Naive))
 }
 
 /// Parse a Python timestamp (datetime string or epoch-ns integer) to UTC ns,

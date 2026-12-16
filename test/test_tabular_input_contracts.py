@@ -177,7 +177,8 @@ def test_pandas_object_numpy_nan_is_missing_before_column_inference():
 def test_arrow_chunked_series_obeys_the_import_budget():
     pa = pytest.importorskip("pyarrow")
     chunks = pa.chunked_array([[1.0], [2.0]])
-    peak = 16 + _stream_directory_bytes(1, 2)
+    word = np.dtype(np.intp).itemsize
+    peak = 16 + _stream_directory_bytes(1, 2, name_bytes=len("values")) - (3 * word + len("values"))
     with pytest.raises(ValueError, match=f"would materialize {peak} bytes, over max_bytes={peak - 1}"):
         volas.Series.from_arrow(chunks, max_bytes=peak - 1)
     assert volas.Series.from_arrow(chunks, max_bytes=peak).to_list() == [1.0, 2.0]

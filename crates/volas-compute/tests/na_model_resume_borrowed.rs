@@ -687,7 +687,7 @@ fn borrowed_kama_bank_recovers_overflowing_price_changes_without_scanning_its_ta
 }
 
 #[test]
-fn native_slots_defer_true_range_close_and_reject_only_on_use() {
+fn true_range_preflights_native_slots_before_warmup_or_nan_handling() {
     let storage = workspace(1 << 20);
     let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
     let codec = IndicatorCodec::new(IndicatorKernel::TrueRange, options).unwrap();
@@ -695,23 +695,32 @@ fn native_slots_defer_true_range_close_and_reject_only_on_use() {
     let mut owned = codec.start(0, &storage).unwrap();
     let mut current = state_words(&codec, &owned);
     let mut candidate = vec![42.0; current.len()];
-    let first = [too_wide, Scalar::F64(f64::NAN), too_wide];
-    assert_eq!(codec.advance_scalar_row(&mut owned, 0, &first, Clock::Observations, &storage).unwrap(), StepOutcome::Value(None));
-    assert_eq!(codec.advance_scalar_words(&current, &mut candidate, 0, &first, Clock::Observations, &storage).unwrap(), StepOutcome::Value(None));
+    let untouched = candidate.clone();
+    let invalid = [too_wide, Scalar::F64(f64::NAN), too_wide];
+    for outcome in [
+        codec.advance_scalar_row(&mut owned, 0, &invalid, Clock::Observations, &storage),
+        codec.advance_scalar_words(&current, &mut candidate, 0, &invalid, Clock::Observations, &storage),
+    ] {
+        assert!(matches!(outcome, Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 0")));
+    }
+    assert_words(&current, &state_words(&codec, &owned));
+    assert_words(&candidate, &untouched);
+
+    let used = [Scalar::I32(15), Scalar::F32(11.0), Scalar::F64(12.0)];
+    assert_eq!(codec.advance_scalar_row(&mut owned, 0, &used, Clock::Observations, &storage).unwrap(), StepOutcome::Value(None));
+    assert_eq!(codec.advance_scalar_words(&current, &mut candidate, 0, &used, Clock::Observations, &storage).unwrap(), StepOutcome::Value(None));
     assert_words(&candidate, &state_words(&codec, &owned));
     std::mem::swap(&mut current, &mut candidate);
 
     let unchanged = candidate.clone();
-    let used = [Scalar::I32(15), Scalar::F32(11.0), Scalar::F64(12.0)];
-    assert!(matches!(
-        codec.advance_scalar_words(&current, &mut candidate, 1, &used, Clock::Observations, &storage),
-        Err(VolasError::PrecisionLoss(_))
-    ));
+    let invalid_close = [used[0], used[1], too_wide];
+    for outcome in [
+        codec.advance_scalar_words(&current, &mut candidate, 1, &invalid_close, Clock::Observations, &storage),
+        codec.advance_scalar_row(&mut owned, 1, &invalid_close, Clock::Observations, &storage),
+    ] {
+        assert!(matches!(outcome, Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 1")));
+    }
     assert_words(&candidate, &unchanged);
-    assert!(matches!(
-        codec.advance_scalar_row(&mut owned, 1, &used, Clock::Observations, &storage),
-        Err(VolasError::PrecisionLoss(_))
-    ));
     assert_words(&current, &state_words(&codec, &owned));
 
     let skipped = [Scalar::NA(DType::I64), used[1], used[2]];
@@ -720,17 +729,12 @@ fn native_slots_defer_true_range_close_and_reject_only_on_use() {
         StepOutcome::Value(None),
     );
     let mut restored = codec.restore(&candidate, &storage).unwrap();
-    assert!(matches!(
-        codec.advance_scalar_row(&mut restored, 2, &used, Clock::Observations, &storage),
-        Err(VolasError::PrecisionLoss(_))
-    ));
-    let mut restored = codec.start(0, &storage).unwrap();
-    assert_eq!(
-        codec.advance_scalar_row(&mut restored, 0, &used, Clock::Observations, &storage).unwrap(),
-        StepOutcome::Value(None),
-    );
     assert_eq!(
         codec.advance_scalar_row(&mut restored, 2, &used, Clock::Observations, &storage).unwrap(),
+        StepOutcome::Value(Some(4.0)),
+    );
+    assert_eq!(
+        codec.advance_scalar_row(&mut owned, 2, &used, Clock::Observations, &storage).unwrap(),
         StepOutcome::Value(Some(4.0)),
     );
 }
@@ -788,7 +792,7 @@ fn borrowed_pipeline_keeps_native_operand_reads_and_snapshot_layouts() {
 }
 
 #[test]
-fn borrowed_lag_only_converts_the_selected_endpoints() {
+fn borrowed_lag_preflights_positions_outside_its_endpoint_reads() {
     let storage = workspace(1 << 20);
     let options = IndicatorOptions { window_clock: Clock::Positions, ..IndicatorOptions::default() };
     let codec = IndicatorCodec::new(IndicatorKernel::LaggedMomentum { period: 2, metric: Momentum::Mom }, options).unwrap();
@@ -804,19 +808,20 @@ fn borrowed_lag_only_converts_the_selected_endpoints() {
     let mut harness = RingHarness::install(pass, false);
     let layout = layouts(&codec);
 
-    for (row, input, expected) in [(1, i64::MAX, None), (2, 3, Some(2.0)), (3, 4, None)] {
+    for (row, input, expected) in [(1, 2, None), (2, 3, Some(2.0)), (3, 4, Some(2.0))] {
         let before = harness.words();
-        let result = if before.len() != codec.ring_state_words().unwrap() {
-            harness.publish_compact(&codec, &storage, row, &[Scalar::I64(input)], &before)
-        } else {
-            harness.step_scalar_ring(&storage, &codec, &layout, row, &[Scalar::I64(input)], Clock::Positions)
+        let publish = |harness: &mut RingHarness, input| {
+            let slots = [Scalar::I64(input)];
+            if before.len() != codec.ring_state_words().unwrap() {
+                harness.publish_compact(&codec, &storage, row, &slots, &before)
+            } else {
+                harness.step_scalar_ring(&storage, &codec, &layout, row, &slots, Clock::Positions)
+            }
         };
-        if row == 3 {
-            assert!(matches!(result, Err(VolasError::PrecisionLoss(_))));
-            assert_words(&harness.words(), &before);
-        } else {
-            assert_scalar(result, expected);
-        }
+        assert!(matches!(publish(&mut harness, i64::MAX), Err(VolasError::PrecisionLoss(message))
+            if message.ends_with(&format!("at row {row}"))));
+        assert_words(&harness.words(), &before);
+        assert_scalar(publish(&mut harness, input), expected);
     }
 }
 

@@ -7,7 +7,7 @@ mod session;
 use volas_core::{CellWrite, Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Validity, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_directive::live::{
-    CachePublication, CacheStates, ComputedMeta, History, LiveFrame, Reach,
+    CachePublication, CacheStates, ComputedMeta, History, LiveFrame, Reach, StaleComputed,
 };
 use volas_directive::parse;
 
@@ -29,11 +29,9 @@ fn reach(lookback: usize, resume: usize, continuation: usize, history: History) 
 }
 
 fn meta(df: &LiveFrame, name: &str) -> ComputedMeta {
-    df.computed_columns()
-        .into_iter()
-        .find(|(n, _)| n == name)
+    df.computed_entries().find(|(n, _)| *n == name)
         .unwrap()
-        .1
+        .1.clone()
 }
 
 fn lead_of(df: &LiveFrame, name: &str) -> Vec<f64> {
@@ -98,24 +96,52 @@ fn frame(rows: usize) -> LiveFrame {
 }
 
 #[test]
-fn shared_stale_snapshots_match_owned_snapshots_and_survive_refresh_writes() {
+fn shared_stale_snapshots_filter_invalidated_columns_and_survive_refresh_writes() {
     let mut df = frame(4).slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    for invalidated in [false, true] {
-        if invalidated {
-            checkpoints::write_changed_input(&mut df, "close").unwrap();
-        }
-        for only in [None, Some("ma"), Some("ema"), Some("close"), Some("absent")] {
-            let owned = df.stale_computed_columns(only);
-            let shared: Vec<_> = df.shared_stale_computed_columns(only).collect();
-            assert_eq!(owned.len(), shared.len());
-            for (a, b) in owned.iter().zip(&shared) {
-                assert_eq!(a.name, b.name.as_ref());
-                assert_eq!(a.directive, b.directive);
-                assert_eq!(
-                    (a.reach, a.valid_rows, a.since, a.warm),
-                    (b.reach, b.valid_rows, b.since, b.warm)
-                );
-            }
+    let ma = StaleComputed {
+        name: "ma",
+        directive: ma_ast().into(),
+        reach: reach(2, 3, 2, History::Window),
+        valid_rows: 0,
+        since: 0,
+        warm: true,
+        state_ready: false,
+        first_present: Some(0),
+    };
+    let ema = StaleComputed {
+        name: "ema",
+        directive: ema_ast().into(),
+        reach: reach(4, 0, 4, History::Recursive),
+        valid_rows: 0,
+        since: 0,
+        warm: false,
+        state_ready: false,
+        first_present: Some(0),
+    };
+    let filters: [(Option<&str>, &[&StaleComputed<&str>]); 5] = [
+        (None, &[&ema, &ma]),
+        (Some("ma"), &[&ma]),
+        (Some("ema"), &[&ema]),
+        (Some("close"), &[]),
+        (Some("absent"), &[]),
+    ];
+    for (only, _) in filters {
+        assert!(df.shared_stale_computed_columns(only).next().is_none(), "fresh filter {only:?}");
+    }
+    checkpoints::write_changed_input(&mut df, "close").unwrap();
+    for (only, expected) in filters {
+        let mut shared: Vec<_> = df.shared_stale_computed_columns(only).collect();
+        shared.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(shared.len(), expected.len(), "stale filter {only:?}");
+        for (actual, expected) in shared.iter().zip(expected) {
+            assert_eq!(actual.name.as_ref(), expected.name);
+            assert_eq!(actual.directive, expected.directive);
+            assert_eq!(actual.reach, expected.reach);
+            assert_eq!(actual.valid_rows, expected.valid_rows);
+            assert_eq!(actual.since, expected.since);
+            assert_eq!(actual.warm, expected.warm);
+            assert_eq!(actual.state_ready, expected.state_ready);
+            assert_eq!(actual.first_present, expected.first_present);
         }
     }
     let mut held = df.shared_stale_computed_columns(Some("ma"));
@@ -392,9 +418,9 @@ fn rows_by_position_continue_only_when_contiguous_in_order() {
         assert_eq!(new.frame().names(), &["close".to_string()]);
         assert_eq!(new.lead_rows(), 0);
     }
-    // A plain DataFrame::take keeps every column's values, none cached.
-    let read = LiveFrame::new(df.frame().take(&[2, 9]).unwrap()).unwrap();
-    assert_eq!((read.width(), read.computed_columns().len()), (3, 0));
+    // A plain DataFrame gather keeps every column's values, none cached.
+    let read = LiveFrame::new(df.frame().take_in_budget(&[2, 9], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+    assert_eq!((read.width(), read.computed_entries().count()), (3, 0));
 }
 
 #[test]
@@ -416,7 +442,7 @@ fn a_checkpoint_lead_keeps_raw_operands_but_does_not_duplicate_carried_tails() {
         )
         .unwrap();
     let cp = session::capture(
-        &source.data_frame().unwrap(),
+        &source.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap(),
         &ast,
         80,
         IndicatorOptions::default(),
@@ -424,7 +450,7 @@ fn a_checkpoint_lead_keeps_raw_operands_but_does_not_duplicate_carried_tails() {
     .unwrap()
     .unwrap();
     let cp = checkpoints::rebind(&source, &ast, cp);
-    source.keep_computed_anchors_in("ema:5 + ma:8", vec![cp], &mut volas_core::MemoryBudget::host_default())
+    source.publish_fixture_anchors("ema:5 + ma:8", vec![cp], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let tail = source.slice_rows(90, 100, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
@@ -462,7 +488,7 @@ fn a_lazy_anchor_keeps_its_borrowed_raw_rows_in_the_lead() {
         )
         .unwrap();
     let cp = session::capture(
-        &source.data_frame().unwrap(),
+        &source.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap(),
         &ast,
         600,
         IndicatorOptions::default(),
@@ -470,7 +496,7 @@ fn a_lazy_anchor_keeps_its_borrowed_raw_rows_in_the_lead() {
     .unwrap()
     .unwrap();
     let cp = checkpoints::rebind(&source, &ast, cp);
-    source.keep_computed_anchors_in("ema:5 + ma:8", vec![cp], &mut volas_core::MemoryBudget::host_default())
+    source.publish_fixture_anchors("ema:5 + ma:8", vec![cp], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     let tail = source.slice_rows(610, 700, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -519,14 +545,14 @@ fn a_nested_slice_uses_an_earlier_anchor_when_the_latest_lacks_raw_coverage() {
         .unwrap();
     for at in [599, 619, 639] {
         let cp = session::capture(
-            &source.data_frame().unwrap(),
+            &source.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap(),
             &ast,
             at + 1,
             IndicatorOptions::default(),
         )
         .unwrap()
         .unwrap();
-        source.keep_computed_anchors_in("ema:5", vec![checkpoints::rebind(&source, &ast, cp)], &mut MemoryBudget::host_default())
+        source.publish_fixture_anchors("ema:5", vec![checkpoints::rebind(&source, &ast, cp)], &mut MemoryBudget::host_default())
             .unwrap();
     }
     let tail = source.slice_rows(610, 700, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -611,7 +637,7 @@ fn compaction_replaces_a_pending_point_with_its_sealed_record() {
         )
         .unwrap();
     let pending = session::capture(
-        &source.data_frame().unwrap(),
+        &source.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap(),
         &ast,
         620,
         IndicatorOptions::default(),
@@ -663,3 +689,5 @@ fn reusing_a_dropped_label_keeps_the_compacted_recursive_checkpoint() {
     assert!(target.is_computed("ema:5"));
     assert_eq!(meta(&target, "ema:5").valid_rows, 6);
 }
+
+use checkpoints::PublishAnchorFixture;

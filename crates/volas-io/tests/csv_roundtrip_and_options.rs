@@ -422,3 +422,18 @@ fn the_csv_record_decoder_uses_the_core_typed_epoch_converter() {
         "{direct} DateParse::Epoch(scale) => local_epoch_decoder(token, *scale)?,"
     )));
 }
+
+#[test]
+fn declared_epoch_columns_keep_zero_and_treat_nat_as_missing() {
+    let opts = ReadCsvOptions { keep_default_na: false, ..ReadCsvOptions::default() };
+    let data = b"date,value\n0,10\nnAt,20\n";
+    let dates = [("date".to_owned(), DateParse::Epoch(EpochUnit::Nanoseconds))];
+    let frame = read_csv_table_from_reader(&data[..], &opts, MemoryBudget::host_default())
+        .unwrap().into_frame(&dates, None).unwrap();
+    let column = frame.column("date").unwrap();
+    assert_eq!(column.dtype(), volas_core::DType::Datetime);
+    assert_eq!(column.as_datetime().unwrap(), &[0, 0]);
+    assert!(column.is_valid(0));
+    assert!(!column.is_valid(1));
+    assert_eq!(frame.column("value").unwrap().as_i64().unwrap(), &[10, 20]);
+}

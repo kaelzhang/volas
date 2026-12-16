@@ -35,10 +35,7 @@ pub(crate) fn lagged<const N: usize>(
     evaluate: impl Fn([f64; N], [f64; N]) -> f64,
 ) -> Result<Column> {
     let len = inputs[0].len();
-    validate_inputs_at(&inputs, &(0..0), origin, KernelClock::Pointwise, NanPolicy::Propagate)?;
-    if origin.checked_add(len).is_none() {
-        return Err(VolasError::Value("indicator range overflows".into()));
-    }
+    validate_inputs_at(&inputs, &(0..len), origin, KernelClock::Pointwise, NanPolicy::Propagate)?;
     let classify = |row| classify_row(&inputs, row, options.nan_policy);
     // Intermediate rows can advance the clock. Only the active endpoints are
     // operands of the expression.
@@ -184,6 +181,8 @@ pub fn ichimoku(
     for col in [high, low, close] {
         col.require_numeric()?;
     }
+    let unread: &[&Column] = if matches!(line, IchimokuLine::Chikou) { &[high, low] } else { &[close] };
+    crate::validate_f64_inputs_in_range(unread, 0..close.len(), origin)?;
     match line {
         IchimokuLine::Tenkan => midprice(high, low, tenkan, origin, options, budget),
         IchimokuLine::Kijun => midprice(high, low, kijun, origin, options, budget),
@@ -311,6 +310,7 @@ pub fn repeat(
 ) -> Result<Column> {
     use volas_core::{BufferKind, DType, Lifetime, MaterializationPlan, SharingMode, ValiditySpec};
 
+    validate_period(period)?;
     data.require_numeric()?;
     let rows = data.len();
     let mut plan = MaterializationPlan::new("repeat output", rows);

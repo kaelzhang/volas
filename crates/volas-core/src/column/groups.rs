@@ -264,7 +264,7 @@ impl FoldPlan<'_, '_> {
             admitted.claim_external(slot, bytes as u128);
             bytes
         });
-        let mut budget = admitted.derive_budget(bytes);
+        let mut budget = admitted.derive_budget(bytes as u128);
         let output = super::fold::FoldOutput { capacity, admitted, slot };
         source.reduce_groups_admitted(op, options, groups.selections(), output, &mut budget)
     }

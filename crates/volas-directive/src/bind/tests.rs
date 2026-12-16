@@ -8,7 +8,7 @@ fn err_msg(d: &str) -> String {
 }
 
 #[test]
-fn binds_every_command_error_branch() {
+fn command_binding_rejects_invalid_arguments_and_operands() {
     // unknown command / sub-command existence / count.
     assert!(err_msg("frobnicate:5").contains("unknown command"));
     assert!(err_msg("kdj:9").contains("requires a sub-command"));

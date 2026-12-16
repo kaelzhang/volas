@@ -130,14 +130,14 @@ pub fn data_column_name_in(frame: &volas_core::DataFrame, name: &str, is_canonic
 }
 
 /// Look up an exact data label, then its directive identity.
-pub fn data_column_name(frame: &LiveFrame, name: &str, is_canonical: bool) -> Option<String> {
+pub fn data_column_label<'a>(frame: &'a LiveFrame, name: &str, is_canonical: bool) -> Option<&'a str> {
     if frame.frame().has_column(name) && !frame.is_computed(name) {
-        return Some(name.to_string());
+        return frame.frame().column_pos(name).map(|pos| frame.frame().names()[pos].as_str());
     }
     let canonical = if is_canonical { Cow::Borrowed(name) } else { data_identity(name) };
     frame.frame().names().iter()
         .find(|actual| !frame.is_computed(actual) && data_identity(actual) == canonical)
-        .cloned()
+        .map(String::as_str)
 }
 
 /// The column (exact or alias-spelled data, or cached directive) that already owns `canonical`.
@@ -145,7 +145,7 @@ pub fn identity_owner(frame: &LiveFrame, canonical: &str) -> Option<String> {
     if frame.frame().has_column(canonical) {
         return Some(canonical.to_string());
     }
-    data_column_name(frame, canonical, true)
+    data_column_label(frame, canonical, true).map(str::to_owned)
 }
 
 /// Check whether introducing `introduced` data column names conflicts with existing columns

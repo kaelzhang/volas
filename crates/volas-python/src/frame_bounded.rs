@@ -71,7 +71,7 @@ pub(crate) fn format_bounded_error(err: BoundedError) -> PyErr {
              computes, or an int (max_lookback=0 for none)",
         ),
         BoundedError::DeclarableConflict(conflict) => {
-            if conflict.data_column == conflict.canonical {
+            if conflict.kind == volas_directive::live::DeclarableConflictKind::ExactName {
                 crate::errors::val_err(format!(
                     "cannot declare '{}': its column name '{}' is a data column of this \
                      DataFrame. Rename the data column — df.rename(columns={{'{}': \

@@ -10,7 +10,7 @@ use volas_core::{datetime, CastTarget, Column, DType, FloatNaNMode, Validity};
 use crate::array_like::ndarray_method;
 use crate::array_like::{Materializes, NumpyKind};
 use crate::errors::pyerr;
-use crate::frame_input::{check_planned, Planned, PyColumnPlan};
+use crate::frame_input::{check_planned, Inspected, Planned};
 use crate::numpy_input::{numpy_bools, numpy_input, NumpyValues, Plain};
 use crate::sequence::{admit_cells, declared_cells, is_sequence, listed, sequence_items, CellLayout, SequenceSnapshot, LIST_SLOT};
 
@@ -176,14 +176,17 @@ pub(crate) fn numpy_time_value(
 
 /// Parse a pandas-style dtype string to a volas [`DType`].
 pub(crate) fn parse_dtype(s: &str) -> PyResult<DType> {
+    if let Some(dtype) = DType::ALL.into_iter().find(|dtype| dtype.name() == s) {
+        return Ok(dtype);
+    }
     Ok(match s {
-        "float" | "float64" | "float_" | "double" | "f64" => DType::F64,
-        "float32" | "single" | "f32" => DType::F32,
-        "int" | "int64" | "int_" | "long" | "i64" => DType::I64,
-        "int32" | "i32" => DType::I32,
-        "bool" | "boolean" => DType::Bool,
-        "str" | "string" => DType::Utf8,
-        "datetime" | "datetime64" | "datetime64[ns]" => DType::Datetime,
+        "float" | "float_" | "double" | "f64" => DType::F64,
+        "single" | "f32" => DType::F32,
+        "int" | "int_" | "long" | "i64" => DType::I64,
+        "i32" => DType::I32,
+        "boolean" => DType::Bool,
+        "string" => DType::Utf8,
+        "datetime" | "datetime64" => DType::Datetime,
         // volas has no object dtype. Reject pandas's catch-all spelling at the
         // boundary rather than silently aliasing it to str (which would stringify
         // numbers and reintroduce the object vocabulary into the API).
@@ -327,20 +330,17 @@ pub(crate) fn masked_array_column(
 
 /// Inspect, admit and materialize a single column using the shared source plans.
 pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>, mode: Option<FloatNaNMode>) -> PyResult<Column> {
-    pyany_to_column_named(v, mode, None)
+    pyany_to_column_named_in(v, mode, None, &mut volas_core::MemoryBudget::host_default())
 }
 
-/// Inspect, admit and materialize a single named column using the shared source plans.
-pub(crate) fn pyany_to_column_named(
+pub(crate) fn pyany_to_column_named_in(
     v: &Bound<'_, PyAny>,
     mode: Option<FloatNaNMode>,
     column_name: Option<&str>,
+    budget: &mut volas_core::MemoryBudget,
 ) -> PyResult<Column> {
     crate::frame_budget::materialize_input_in_budget(
-        PyColumnPlan::inspect(v, mode)?,
-        column_name,
-        None,
-        &mut volas_core::MemoryBudget::host_default(),
+        Inspected::inspect(v, mode, budget)?, column_name, None, budget,
     )
 }
 

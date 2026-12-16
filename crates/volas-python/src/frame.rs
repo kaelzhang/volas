@@ -648,7 +648,9 @@ mod tests {
             let mut budget = MemoryBudget::host_default();
             let original = frame.inner.frame();
             let identity = original.columns()[0].storage_identity();
-            let retained = original.allocated_bytes();
+            let retained = volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            original.columns(), Some(original.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap();
             let (result, fired) = crate::entry_budget::refuse_next_layout(
                 32_632, std::mem::align_of::<f64>(), || frame.data_view(&mut budget),
             );
@@ -656,7 +658,9 @@ mod tests {
             assert!(result.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
             assert_eq!(budget.committed(), 0);
             assert_eq!(frame.revision(), 0);
-            assert_eq!(original.allocated_bytes(), retained);
+            assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            original.columns(), Some(original.index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), retained);
             assert_eq!(original.columns()[0].storage_identity(), identity);
             let visible = frame.data_view(&mut budget).unwrap();
             assert_eq!(visible.columns()[0].as_f64().unwrap()[0], 3921.0);

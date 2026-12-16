@@ -130,7 +130,7 @@ fn scalar_windows(
                 emit(
                     i,
                     "linear sums",
-                    sum.with_sums(|a, b| wide_bits([a.try_rounded_wide().unwrap(), b.try_rounded_wide().unwrap()])),
+                    wide_bits(sum.rounded_wide_sums().unwrap()),
                 );
             }
         }

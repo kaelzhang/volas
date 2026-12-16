@@ -1,8 +1,8 @@
 use super::*;
 
 impl Anchors {
-    pub(in crate::live) fn resident_bytes(&self) -> Result<u128> {
-        let mut memory = CheckpointMemory::new(None);
+    pub(in crate::live) fn resident_bytes(&self, budget: &MemoryBudget) -> Result<u128> {
+        let mut memory = CheckpointMemory::new(budget, None);
         self.visit_allocations(&mut memory, false);
         memory.total()
     }
@@ -44,7 +44,7 @@ impl AnchorSnapshot {
             let chunk = store.chunks.pop().expect("one chunk");
             Ok(Self::one(store.grid.is_some(), chunk.points, chunk.start, store.len))
         } else {
-            let resident = store.index().retained_bytes()? - store.descriptor_bytes();
+            let resident = store.index().retained_bytes(budget)? - store.descriptor_bytes();
             store.freeze_in(resident, budget)
         }
     }
@@ -126,8 +126,8 @@ impl AnchorIndex<'_> {
         }
     }
 
-    pub(in crate::live::history) fn retained_bytes(&self) -> Result<u128> {
-        let mut memory = CheckpointMemory::new(None);
+    pub(in crate::live::history) fn retained_bytes(&self, budget: &MemoryBudget) -> Result<u128> {
+        let mut memory = CheckpointMemory::new(budget, None);
         let mut end = 0;
         // Complete banks in an ordered directory cannot repeat a checkpoint
         // binding. Clipped banks can retain proofs outside their visible range.
@@ -212,7 +212,7 @@ impl AnchorIndex<'_> {
                 chunk.start + start - base, end - start));
         }
         let count = finish - begin;
-        let resident = self.retained_bytes()?;
+        let resident = self.retained_bytes(budget)?;
         let mut plan = MaterializationPlan::new("selected anchor directory", count);
         let existing = plan.push(
             BufferKind::Overhead { bytes: resident }, SharingMode::Owned, Lifetime::Transient { stage: 0 },

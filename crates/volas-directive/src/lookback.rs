@@ -1,4 +1,4 @@
-//! A directive's lookback for history retention and the [`volas_core::Reach`]
+//! A directive's lookback for history retention and the [`Reach`]
 //! its cached columns carry. [`crate::spec::CommandSpec`] owns each command
 //! line's lookback and history class, and this module composes those facts.
 
@@ -25,19 +25,9 @@ impl Reach {
 /// The spec and bound arguments of a command node, or of a bare name binding to a
 /// command (`None` for anything else: a column, a scalar, an operation).
 fn command_of(node: &BoundNode) -> Option<(Cow<'_, CommandSpec>, Cow<'_, [ArgValue]>)> {
-    match node {
-        Node::Command(c) if c.args.slot.is_none() => Some((Cow::Borrowed(&c.args.spec), Cow::Borrowed(&c.args.values[..]))),
-        Node::Name(name) => {
-            let canonical = crate::spec::normalize(name);
-            let sub = crate::spec::canon_sub(&canonical, None);
-            let spec = crate::spec::command_spec(&canonical, sub.as_deref())?;
-            if !spec.usable_bare() {
-                return None;
-            }
-            let args = spec.args.iter().map(|a| a.default.value()).collect::<Option<Vec<_>>>()?;
-            Some((Cow::Owned(spec), Cow::Owned(args)))
-        }
-        _ => None,
+    match crate::exec_resume::as_command(node)? {
+        Cow::Borrowed(command) => Some((Cow::Borrowed(&command.args.spec), Cow::Borrowed(&command.args.values))),
+        Cow::Owned(command) => Some((Cow::Owned(command.args.spec), Cow::Owned(command.args.values.into_vec()))),
     }
 }
 

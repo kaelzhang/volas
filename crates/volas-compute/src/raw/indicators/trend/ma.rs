@@ -3,11 +3,10 @@
 
 mod wma;
 
-use crate::guard::{RowGuard, Unguarded};
 use crate::missing;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::Result as VolasResult;
-use volas_numeric::exact::{Accumulator, Csum};
+use volas_numeric::exact::Csum;
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
@@ -55,7 +54,7 @@ pub fn wma_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> V
     }
     let live = (n - start) as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let (values, finite) = wma_with::<Unguarded>(&data[start..], period, workspace, &spill)?;
+    let (values, finite) = wma_dense(&data[start..], period, workspace, &spill)?;
     let values = if finite {
         values
     } else {
@@ -107,31 +106,28 @@ pub(crate) fn wma_finite_in(
     workspace: &AdmittedWorkspace,
     budget: &SpillBudget,
 ) -> VolasResult<Vec<f64>> {
-    let (mut values, finite) = wma_with::<Unguarded>(data, period, workspace, budget)?;
+    let (mut values, finite) = wma_dense(data, period, workspace, budget)?;
     if finite { return Ok(values); }
     values.clear();
     Ok(wma::wma_finite_wide(data, period, values))
 }
 
 volas_numeric::fma_dispatch! {
-/// The sliding WMA under a row guard (`period <= data.len()`); also returns whether
-/// the running sums stayed finite. A window holding a non-finite row is weighted
-/// directly on its own rows.
-fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, workspace: &AdmittedWorkspace, budget: &SpillBudget) -> VolasResult<(Vec<f64>, bool)> {
+/// Slide the dense WMA and report whether its running sums stayed finite.
+fn wma_dense(data: &[f64], period: usize, workspace: &AdmittedWorkspace, budget: &SpillBudget) -> VolasResult<(Vec<f64>, bool)> {
     let n = data.len();
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let denom = wma_weight_sum(period);
     let pf = period as f64;
-    let mut guard = G::default();
     let mut finite = true;
     let memory = |_| crate::admission::spill_error(workspace, "weighted moving average recovery");
     // Re-sum at an anchor or when a sum went inexact. The fast pass stops once a
     // non-finite row has poisoned it (the careful pass recomputes every row); the
     // careful pass, whose sums hold finite rows only, always re-sums.
-    let mut reanchor = |guard: &G, sum: &mut Csum, wsum: &mut Csum, end: usize| -> VolasResult<bool> {
+    let mut reanchor = |sum: &mut Csum, wsum: &mut Csum, end: usize| -> VolasResult<bool> {
         finite &= sum.value().is_finite() && wsum.value().is_finite();
         (*sum, *wsum) = wma_sums_in_budget(data[end + 1 - period..=end].iter().copied(),
-            |x| guard.counts(!crate::missing::is_nan(x)), budget).map_err(memory)?;
+            |_| true, budget).map_err(memory)?;
         finite &= sum.is_exact() && wsum.is_exact();
         Ok(!finite)
     };
@@ -141,34 +137,29 @@ fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, workspace: &AdmittedW
     let mut wsum = Csum::default(); // weighted sum: newest bar * period ... oldest * 1
     #[allow(clippy::needless_range_loop)] // numeric kernel: index-loop kept for hot-path codegen stability
     for j in 0..period {
-        if guard.enter(!crate::missing::is_nan(data[j])) {
-            wma_seed(&mut sum, &mut wsum, j, data[j]);
-        }
-        if !exact(&sum, &wsum) && j + 1 == period && reanchor(&guard, &mut sum, &mut wsum, j)? {
+        wma_seed(&mut sum, &mut wsum, j, data[j]);
+        if !exact(&sum, &wsum) && j + 1 == period && reanchor(&mut sum, &mut wsum, j)? {
             return Ok((out, false));
         }
     }
     // SAFETY: both callers admit `1 <= period <= n`, so row `period - 1` is inside the buffer.
-    out[period - 1] = if guard.clean() { wma_mean_in(&wsum, denom, guard.counts(false), data[..period].iter().copied(), budget).map_err(memory)? } else { f64::NAN };
+    out[period - 1] = wma_mean_in(&wsum, denom, true, data[..period].iter().copied(), budget).map_err(memory)?;
     // Slide: dropping the oldest (weight 1) raises every retained weight by one.
     for i in period..n {
         let entering = data[i];
         let leaving = data[i - period];
-        let came_in = guard.enter(!crate::missing::is_nan(entering));
-        let went_out = guard.leave(!crate::missing::is_nan(leaving));
-        wma_slide(&mut sum, &mut wsum, pf, came_in.then_some(entering), went_out.then_some(leaving));
-        if !exact(&sum, &wsum) && reanchor(&guard, &mut sum, &mut wsum, i)? {
+        wma_slide(&mut sum, &mut wsum, pf, Some(entering), Some(leaving));
+        if !exact(&sum, &wsum) && reanchor(&mut sum, &mut wsum, i)? {
             return Ok((out, false));
         }
         // SAFETY: `i < n`, the buffer's length.
-        out[i] = if guard.clean() { wma_mean_in(&wsum, denom, guard.counts(false), data[i + 1 - period..=i].iter().copied(), budget).map_err(memory)? } else { f64::NAN };
+        out[i] = wma_mean_in(&wsum, denom, true, data[i + 1 - period..=i].iter().copied(), budget).map_err(memory)?;
     }
-    let unguarded = guard.counts(false);
-    if unguarded && !(finite && sum.value().is_finite()) {
+    if !(finite && sum.value().is_finite()) {
         // An input NaN may carry the debug buffer's unwritten-slot marker.
         return Ok((out, false));
     }
-    let finite = !unguarded || crate::guard::finite_means(&out, period - 1);
+    let finite = crate::guard::finite_means(&out, period - 1);
     Ok((out, finite))
 }
 }
@@ -210,7 +201,7 @@ pub(super) fn wma_sums_in_budget(
     rows: impl Iterator<Item = f64> + Clone, admit: impl Fn(f64) -> bool,
     budget: &SpillBudget,
 ) -> Result<(Csum, Csum), SpillExhausted> {
-    let [mut sum, mut weighted] = wma_sums_in::<Csum>(rows.clone(), &admit);
+    let [mut sum, mut weighted] = wma_sums_in(rows.clone(), &admit);
     if sum.is_exact() && weighted.is_exact() { return Ok((sum, weighted)); }
     let mut exact = WideExpansion::with_budget(budget);
     let mut weighted_exact = WideExpansion::with_budget(budget);
@@ -238,9 +229,9 @@ pub(super) fn wma_sums_in_budget(
 }
 
 volas_numeric::fma_dispatch! {
-/// [`wma_sums`] over an [`Accumulator`].
-fn wma_sums_in[A: Accumulator]::[A](rows: impl Iterator<Item = f64>, admit: &impl Fn(f64) -> bool) -> [A; 2] {
-    let (mut sum, mut wsum) = (A::default(), A::default());
+/// Compensated sums for the selected rows of a weighted window.
+fn wma_sums_in(rows: impl Iterator<Item = f64>, admit: &impl Fn(f64) -> bool) -> [Csum; 2] {
+    let (mut sum, mut wsum) = (Csum::default(), Csum::default());
     #[cfg(all(test, volas_test_work))]
     let mut visited = 0usize;
     for (j, x) in rows.enumerate() {
@@ -268,7 +259,7 @@ pub(super) fn wma_weight_sum(period: usize) -> f64 {
 /// Seed the first WMA window with its `j`-th row (weight `j + 1`), the weighted term
 /// exact.
 #[inline(always)]
-fn wma_seed<A: Accumulator>(sum: &mut A, wsum: &mut A, j: usize, x: f64) {
+fn wma_seed(sum: &mut Csum, wsum: &mut Csum, j: usize, x: f64) {
     sum.add(x);
     wsum.add_prod(x, (j + 1) as f64);
 }
@@ -438,7 +429,7 @@ pub(crate) fn read_wma_state(period: usize, state: &[f64]) -> Option<(Csum, Csum
 }
 
 volas_numeric::fma_dispatch! {
-/// One row of [`wma`] over the series `term` (the careful [`wma_with`] loop, its
+/// One row of [`wma`] over the series `term` (the careful [`wma_dense`] loop, its
 /// leading-NaN skip included), from `state` into `next`.
 pub(crate) fn wma_row_in(
     period: usize, row: usize, term: &impl Fn(usize) -> f64, state: &[f64], next: &mut [f64],

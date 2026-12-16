@@ -20,6 +20,7 @@ use volas_io::{datetime_precision, index_label_csv, FloatFormat};
 /// Default text for the NA singleton across data dtypes.
 pub(crate) const NA_REPR: &str = "<NA>";
 
+#[cfg(test)]
 fn reserve_text_in(
     out: &mut String,
     bytes: usize,
@@ -75,7 +76,7 @@ pub(crate) struct DisplayOpts<'a> {
 
 /// Admit `bytes` of rendered text against `budget` and reserve one output
 /// buffer fallibly before writing any padded lines.
-fn admit_rendered_string(lines: usize, bytes: u128, budget: &MemoryBudget) -> PyResult<String> {
+pub(crate) fn admit_rendered_string(lines: usize, bytes: u128, budget: &MemoryBudget) -> PyResult<String> {
     budget
         .check_transient(lines, bytes, "rendered text bytes")
         .map_err(crate::pyerr)?;
@@ -150,7 +151,7 @@ impl RowSlice {
 
 /// The displayed row positions and whether truncation occurred. Head and tail
 /// positions are disjoint; a head-only selection puts the ellipsis at the end.
-fn row_sections(n: usize, truncate: Option<(usize, usize)>) -> (Range<usize>, Range<usize>) {
+pub(crate) fn row_sections(n: usize, truncate: Option<(usize, usize)>) -> (Range<usize>, Range<usize>) {
     match truncate {
         Some((head, tail)) => {
             let head = head.min(n);
@@ -405,41 +406,26 @@ impl ColFmt {
             let width = *na_width.get_or_insert_with(|| na_rep.chars().count());
             return (width, (na_rep.len() - width) as u128);
         }
+        if let ColumnView::Str(values, _) = col.view() {
+            let text = values.get(i);
+            let width = text.chars().count();
+            return (width + 1, (text.len() - width) as u128);
+        }
         self.write_cell(col, i, na_rep, true, scratch);
         let width = scratch.chars().count();
         (width, (scratch.len() - width) as u128)
     }
 }
 
-/// The empty-frame placeholder (pandas's `Empty DataFrame\nColumns: [...]\n
-/// Index: [...]`), used when the frame has no rows or no selected columns.
-fn empty_frame(
-    df: &DataFrame,
-    col_pos: &[usize],
-    opts: &DisplayOpts,
-    budget: &MemoryBudget,
-) -> PyResult<String> {
-    let names: Vec<&str> = col_pos.iter().map(|&j| df.names()[j].as_str()).collect();
-    let mut out = format!("Empty DataFrame\nColumns: [{}]\nIndex: [", names.join(", "));
-    let (head, tail) = row_sections(df.height(), opts.truncate);
-    reserve_text_in(&mut out, (head.len() + tail.len()) * 2, "index text bytes", budget)?;
-    let separator = out.len();
-    let mut push = |label: &str| -> PyResult<()> {
-        reserve_text_in(&mut out, label.len() + 3, "index text bytes", budget)?;
-        if out.len() != separator { out.push_str(", "); }
-        out.push_str(label);
-        Ok(())
-    };
-    for i in head { push(&index_label_csv(df.index(), i))?; }
-    if opts.truncate.is_some() { push("...")?; }
-    for i in tail { push(&index_label_csv(df.index(), i))?; }
-    out.push(']');
-    frame_dimensions(&mut out, opts.dimensions, opts.truncate.is_some(), df.height(), col_pos.len());
-    Ok(out)
+fn frame_label<'a>(fmt: IndexFmt, index: &'a Index, row: usize, scratch: &'a mut String) -> &'a str {
+    if let IndexKind::Str(labels) = index.kind() { return labels.get(row); }
+    fmt.write_cell(index, row, scratch);
+    scratch
 }
 
 /// Render a frame as a pandas-style aligned text table. `col_pos` selects which
 /// columns to show (in order).
+#[cfg(test)]
 pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts) -> PyResult<String> {
     render_frame_in(df, col_pos, opts, &MemoryBudget::host_default())
 }
@@ -452,20 +438,20 @@ pub(crate) fn render_frame_in(
 ) -> PyResult<String> {
     let n = df.height();
     if n == 0 || col_pos.is_empty() {
-        return empty_frame(df, col_pos, opts, budget);
+        return crate::frame_repr::empty_frame(df, col_pos, opts, budget);
     }
     let rows = RowSlice::new(n, opts.truncate);
     let idx_fmt = IndexFmt::plan(df.index(), &rows);
 
-    let mut scratch = String::with_capacity(64);
+    let mut scratch = admit_rendered_string(1, 64, budget)?;
     let mut idx_w = 0usize;
     let mut idx_utf8_extra = 0u128;
     if opts.index {
         for i in rows.iter() {
-            idx_fmt.write_cell(df.index(), i, &mut scratch);
-            let chars = scratch.chars().count();
+            let text = frame_label(idx_fmt, df.index(), i, &mut scratch);
+            let chars = text.chars().count();
             idx_w = idx_w.max(chars);
-            idx_utf8_extra = idx_utf8_extra.saturating_add((scratch.len() - chars) as u128);
+            idx_utf8_extra = idx_utf8_extra.saturating_add((text.len() - chars) as u128);
         }
     }
     let ell_idx = if idx_w > 3 { "..." } else { ".." };
@@ -473,19 +459,15 @@ pub(crate) fn render_frame_in(
         idx_w = idx_w.max(ell_idx.len());
     }
 
-    let mut headers: Vec<String> = Vec::with_capacity(col_pos.len());
-    let mut col_fmts: Vec<ColFmt> = Vec::with_capacity(col_pos.len());
-    let mut vws: Vec<usize> = Vec::with_capacity(col_pos.len());
+    let metadata_bytes = col_pos.len() as u128 * size_of::<(ColFmt, usize, usize)>() as u128;
+    budget.check_transient(col_pos.len(), metadata_bytes + scratch.capacity() as u128, "text render preparation")
+        .map_err(crate::errors::pyerr)?;
+    let mut columns = volas_core::reserve_rows(col_pos.len(), "text render preparation").map_err(crate::errors::pyerr)?;
     let mut body_utf8_extra = 0u128;
+    let mut header_utf8_extra = 0u128;
     let mut na_width = None;
     for &j in col_pos {
         let col = &df.columns()[j];
-        let name = &df.names()[j];
-        headers.push(if matches!(col.view(), ColumnView::Datetime(..)) {
-            name.clone()
-        } else {
-            format!(" {name}")
-        });
         let fmt = ColFmt::plan(col, &rows, opts.float_format);
         let mut vw = 0usize;
         for i in rows.iter() {
@@ -493,37 +475,29 @@ pub(crate) fn render_frame_in(
             vw = vw.max(chars);
             body_utf8_extra = body_utf8_extra.saturating_add(extra);
         }
-        col_fmts.push(fmt);
-        vws.push(vw);
+        let name = &df.names()[j];
+        let mut width = vw;
+        if opts.header {
+            let chars = name.chars().count();
+            width = width.max(chars + usize::from(col.dtype() != volas_core::DType::Datetime));
+            header_utf8_extra += (name.len() - chars) as u128;
+        }
+        columns.push((fmt, vw, if rows.truncated { width.max(2) } else { width }));
     }
-
-    let widths: Vec<usize> = headers
-        .iter()
-        .zip(&vws)
-        .map(|(h, &vw)| {
-            let w = if opts.header { vw.max(h.chars().count()) } else { vw };
-            if rows.truncated { w.max(2) } else { w }
-        })
-        .collect();
     let iname = df.index().name().unwrap_or("");
     let iname_chars = iname.chars().count();
     if opts.index {
         idx_w = idx_w.max(iname_chars);
     }
 
-    let sep_count = if opts.index { widths.len() } else { widths.len().saturating_sub(1) };
+    let sep_count = if opts.index { columns.len() } else { columns.len().saturating_sub(1) };
     let row_chars = (if opts.index { idx_w as u128 } else { 0 })
-        .saturating_add(widths.iter().fold(0u128, |sum, &w| sum.saturating_add(w as u128)))
+        .saturating_add(columns.iter().map(|&(_, _, width)| width as u128).sum::<u128>())
         .saturating_add(sep_count as u128);
     let body_rows = rows.body_rows();
     let show_iname = opts.header && opts.index && !iname.is_empty();
     let header_lines = usize::from(opts.header) + usize::from(show_iname);
     let total_lines = header_lines + body_rows;
-    let header_utf8_extra = if opts.header {
-        headers.iter().fold(0u128, |sum, h| sum.saturating_add((h.len() - h.chars().count()) as u128))
-    } else {
-        0
-    };
     let iname_utf8_extra = if show_iname { (iname.len() - iname_chars) as u128 } else { 0 };
     let footer = dimensions_footer(opts.dimensions, rows.truncated, n, col_pos.len());
     let total_bytes = (total_lines as u128)
@@ -535,23 +509,28 @@ pub(crate) fn render_frame_in(
         .saturating_add(total_lines.saturating_sub(1) as u128)
         .saturating_add(footer.len() as u128);
 
+    budget.check_transient(total_lines, total_bytes + metadata_bytes + scratch.capacity() as u128 + footer.capacity() as u128,
+        "rendered text bytes").map_err(crate::errors::pyerr)?;
     let mut out = admit_rendered_string(total_lines, total_bytes, budget)?;
     let mut wrote_line = false;
     if opts.header {
         if opts.index {
             push_spaces(&mut out, idx_w);
         }
-        for (j, name) in headers.iter().enumerate() {
-            if opts.index || j > 0 {
+        for (j, (&pos, &(_, _, width))) in col_pos.iter().zip(&columns).enumerate() {
+            if opts.index || j > 0 { out.push(' '); }
+            let name = &df.names()[pos];
+            let width = if df.columns()[pos].dtype() == volas_core::DType::Datetime { width } else {
                 out.push(' ');
-            }
-            push_rjust(&mut out, name, widths[j]);
+                width - 1
+            };
+            push_rjust(&mut out, name, width);
         }
         wrote_line = true;
         if show_iname {
             out.push('\n');
             push_ljust(&mut out, iname, idx_w);
-            for &w in &widths {
+            for &(_, _, w) in &columns {
                 out.push(' ');
                 push_spaces(&mut out, w);
             }
@@ -564,15 +543,20 @@ pub(crate) fn render_frame_in(
         }
         *wrote_line = true;
         if opts.index {
-            idx_fmt.write_cell(df.index(), row_idx, scratch);
-            push_ljust(out, scratch, idx_w);
+            push_ljust(out, frame_label(idx_fmt, df.index(), row_idx, scratch), idx_w);
         }
-        for (k, &j) in col_pos.iter().enumerate() {
-            if opts.index || k > 0 {
+        for (k, (&j, &(fmt, _, width))) in col_pos.iter().zip(&columns).enumerate() {
+            if opts.index || k > 0 { out.push(' '); }
+            let col = &df.columns()[j];
+            if !col.is_valid(row_idx) {
+                push_rjust(out, opts.na_rep, width);
+            } else if let ColumnView::Str(values, _) = col.view() {
                 out.push(' ');
+                push_rjust(out, values.get(row_idx), width - 1);
+            } else {
+                fmt.write_cell(col, row_idx, opts.na_rep, true, scratch);
+                push_rjust(out, scratch, width);
             }
-            col_fmts[k].write_cell(&df.columns()[j], row_idx, opts.na_rep, true, scratch);
-            push_rjust(out, scratch, widths[k]);
         }
     };
 
@@ -587,11 +571,11 @@ pub(crate) fn render_frame_in(
         if opts.index {
             push_ljust(&mut out, ell_idx, idx_w);
         }
-        for (k, &vw) in vws.iter().enumerate() {
+        for (k, &(_, vw, width)) in columns.iter().enumerate() {
             if opts.index || k > 0 {
                 out.push(' ');
             }
-            push_rjust(&mut out, if vw > 3 { "..." } else { ".." }, widths[k]);
+            push_rjust(&mut out, if vw > 3 { "..." } else { ".." }, width);
         }
     }
     for row_idx in rows.tail.clone() {
@@ -602,7 +586,7 @@ pub(crate) fn render_frame_in(
     Ok(out)
 }
 
-fn dimensions_footer(dimensions: Dimensions, truncated: bool, rows: usize, cols: usize) -> String {
+pub(crate) fn dimensions_footer(dimensions: Dimensions, truncated: bool, rows: usize, cols: usize) -> String {
     let show_footer = match dimensions {
         Dimensions::Always => true,
         Dimensions::OnTruncate => truncated,
@@ -615,9 +599,6 @@ fn dimensions_footer(dimensions: Dimensions, truncated: bool, rows: usize, cols:
     }
 }
 
-fn frame_dimensions(out: &mut String, dimensions: Dimensions, truncated: bool, rows: usize, cols: usize) {
-    out.push_str(&dimensions_footer(dimensions, truncated, rows, cols));
-}
 
 // --- vertical (Series / Row) rendering -------------------------------------
 
@@ -848,19 +829,17 @@ fn push_html_escaped(out: &mut String, s: &str) {
 /// Render a frame as the Jupyter HTML table pandas emits (`_repr_html_`). Cell
 /// text uses the same per-column float / datetime formatting as the text table,
 /// but without the leading sign-space (HTML right-aligns via CSS).
-pub(crate) fn render_frame_html(df: &DataFrame) -> PyResult<String> {
+pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResult<String> {
     const HTML_PREFIX: &str = "<div>\n<style scoped>\n    .dataframe tbody tr th:only-of-type {\n        vertical-align: middle;\n    }\n\n    .dataframe tbody tr th {\n        vertical-align: top;\n    }\n\n    .dataframe thead th {\n        text-align: right;\n    }\n</style>\n<table border=\"1\" class=\"dataframe\">\n  <thead>\n    <tr style=\"text-align: right;\">\n      <th></th>\n";
-    let budget = MemoryBudget::host_default();
     let n = df.height();
     let width = df.width();
     let rows = RowSlice::new(n, repr_row_truncation(n));
     let idx_fmt = IndexFmt::plan(df.index(), &rows);
-    let col_fmts: Vec<ColFmt> = df
-        .columns()
-        .iter()
-        .map(|col| ColFmt::plan(col, &rows, None))
-        .collect();
-    let mut scratch = String::with_capacity(64);
+    let metadata_bytes = width as u128 * size_of::<ColFmt>() as u128;
+    budget.check_transient(width, metadata_bytes + 64, "HTML render preparation").map_err(crate::errors::pyerr)?;
+    let mut col_fmts = volas_core::reserve_rows(width, "HTML render preparation").map_err(crate::errors::pyerr)?;
+    col_fmts.extend(df.columns().iter().map(|col| ColFmt::plan(col, &rows, None)));
+    let mut scratch = admit_rendered_string(1, 64, budget)?;
 
     let mut total = HTML_PREFIX.len() as u128;
     for name in df.names() {
@@ -895,10 +874,10 @@ pub(crate) fn render_frame_html(df: &DataFrame) -> PyResult<String> {
     }
     let mut last_text = None;
     for i in rows.iter() {
-        idx_fmt.write_cell(df.index(), i, &mut scratch);
+        let text = frame_label(idx_fmt, df.index(), i, &mut scratch);
         total = total
             .saturating_add(25)
-            .saturating_add(html_escaped_len(&scratch))
+            .saturating_add(html_escaped_len(text))
             .saturating_add(10);
         for (col, &fmt) in df.columns().iter().zip(&col_fmts) {
             let cell_bytes = match col.view() {
@@ -942,7 +921,9 @@ pub(crate) fn render_frame_html(df: &DataFrame) -> PyResult<String> {
         .saturating_add(footer.len() as u128)
         .saturating_add(6);
 
-    let mut s = admit_rendered_string(rows.body_rows(), total, &budget)?;
+    budget.check_transient(rows.body_rows(), total + metadata_bytes + scratch.capacity() as u128 + footer.capacity() as u128,
+        "formatted HTML").map_err(crate::errors::pyerr)?;
+    let mut s = admit_rendered_string(rows.body_rows(), total, budget)?;
     s.push_str(HTML_PREFIX);
     for name in df.names() {
         s.push_str("      <th>");
@@ -962,13 +943,18 @@ pub(crate) fn render_frame_html(df: &DataFrame) -> PyResult<String> {
     s.push_str("  </thead>\n  <tbody>\n");
     let write_html_row = |s: &mut String, i: usize, scratch: &mut String| {
         s.push_str("    <tr>\n      <th>");
-        idx_fmt.write_cell(df.index(), i, scratch);
-        push_html_escaped(s, scratch);
+        push_html_escaped(s, frame_label(idx_fmt, df.index(), i, scratch));
         s.push_str("</th>\n");
         for (col, &fmt) in df.columns().iter().zip(&col_fmts) {
             s.push_str("      <td>");
-            fmt.write_cell(col, i, NA_REPR, false, scratch);
-            push_html_escaped(s, scratch);
+            if !col.is_valid(i) {
+                push_html_escaped(s, NA_REPR);
+            } else if let ColumnView::Str(values, _) = col.view() {
+                push_html_escaped(s, values.get(i));
+            } else {
+                fmt.write_cell(col, i, NA_REPR, false, scratch);
+                push_html_escaped(s, scratch);
+            }
             s.push_str("</td>\n");
         }
         s.push_str("    </tr>\n");

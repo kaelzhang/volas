@@ -490,9 +490,8 @@ pub(crate) fn step_kleene(
     }
     let left = (*observed + 1).saturating_sub(period);
     let has_false = last_false.is_some_and(|at| at >= left);
-    let known = period != 0
-        && (has_false
-            || (*observed + 1 >= period && last_unknown.is_none_or(|at| at < left)));
+    let known = has_false
+        || (*observed + 1 >= period && last_unknown.is_none_or(|at| at < left));
     *observed += 1;
     known.then_some(!has_false)
 }
@@ -585,10 +584,8 @@ impl Increase {
                 words[1] = v;
             }
             Some(IncreasePrev::I64(v)) => {
-                let bits = v as u64;
                 words[0] = 2.0;
-                words[1] = (bits & 0xFFFF_FFFF) as f64;
-                words[2] = (bits >> 32) as f64;
+                words[1..3].copy_from_slice(&volas_numeric::state_words::encode_i64(v));
             }
         }
         crate::state_words::write_integer(self.observed, &mut words[3..5]);
@@ -617,11 +614,7 @@ impl Increase {
                 }
                 Some(IncreasePrev::F64(words.get(1)))
             }
-            2 => {
-                let lo = read_u32(words.get(1))?;
-                let hi = read_u32(words.get(2))?;
-                Some(IncreasePrev::I64((((hi as u64) << 32) | (lo as u64)) as i64))
-            }
+            2 => Some(IncreasePrev::I64(volas_numeric::state_words::decode_i64(words.array(1))?)),
             _ => return None,
         };
         let observed = read_integer(&words.array::<2>(3))?;

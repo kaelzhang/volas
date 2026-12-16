@@ -142,18 +142,26 @@ impl<'a> FrameBudget<'a> {
         preflight(values, index, cast, names)?;
         let mut inspected = Vec::with_capacity(values.len());
         let mut retained = 0u128;
+        let mut held = 0u128;
         for value in values {
-            let input = PyColumnPlan::inspect(value, mode)?;
+            let available = budget.workspace(STORAGE).sub_budget(0, retained + held).map_err(pyerr)?;
+            let input = Inspected::inspect(value, mode, &available)?;
             let price = match &input {
                 Inspected::Planned(plan) => single(plan.as_ref(), budget.limit())?,
                 Inspected::Pending(..) => input.budget(),
             };
-            budget.check_transient(price.rows, retained.saturating_add(price.peak), STORAGE)
+            budget.check_transient(price.rows, retained.saturating_add(held).saturating_add(price.peak), STORAGE)
                 .map_err(pyerr)?;
             retained = retained.saturating_add(price.retained);
+            if matches!(input, Inspected::Planned(_)) {
+                held = held.saturating_add(price.held);
+            }
             inspected.push(input);
         }
-        let index = index.map(|value| PyColumnPlan::inspect(value, None)).transpose()?;
+        let index = index.map(|value| {
+            let available = budget.workspace(STORAGE).sub_budget(0, retained + held).map_err(pyerr)?;
+            Inspected::inspect(value, None, &available)
+        }).transpose()?;
         let mut frame = Self::new(
             inspected.iter().map(Inspected::budget).collect(),
             index.as_ref().map(Inspected::budget),

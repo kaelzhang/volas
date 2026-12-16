@@ -341,6 +341,7 @@ pub(crate) fn prepare_fill<'py>(
     dtype: &Bound<'py, PyArrayDescr>,
     fill: Option<&Bound<'py, PyAny>>,
     infer: bool,
+    budget: &volas_core::MemoryBudget,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let Some(fill) = fill else { return Ok(None) };
     if infer {
@@ -349,7 +350,7 @@ pub(crate) fn prepare_fill<'py>(
     } else if !dtype.has_subarray() && ExportTarget::of(dtype)? == ExportTarget::Object {
         Ok(Some(fill.clone()))
     } else {
-        flexible::admit_fill(fill, dtype).map(Some)
+        flexible::admit_fill(fill, dtype, budget).map(Some)
     }
 }
 

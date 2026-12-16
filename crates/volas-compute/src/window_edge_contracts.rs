@@ -254,3 +254,47 @@ fn squeeze_keeps_the_unscaled_fit_before_the_first_overflowing_delta() {
     assert!(values[2 * (W - 1)..PREFIX].iter().all(|x| x.to_bits() == 0));
     assert!(values.last().unwrap().is_finite());
 }
+
+#[test]
+fn quantile_endpoints_preserve_the_selected_samples_bits() {
+    use volas_core::{Column, MemoryBudget, QuantileInterpolation as Q, Reduction, ReductionOptions, Scalar};
+
+    let cases: &[(&[f64], f64, Q, f64)] = &[
+        (&[-0.0], 0.7, Q::Midpoint, -0.0),
+        (&[-0.0], 0.7, Q::Linear, -0.0),
+        (&[0.0, -0.0], 0.5, Q::Linear, -0.0),
+        (&[0.0, -0.0], 0.5, Q::Lower, -0.0),
+        (&[0.0, -0.0], 0.5, Q::Higher, 0.0),
+        (&[0.0, -0.0], 0.5, Q::Nearest, -0.0),
+        (&[-0.0, 0.0], 1.0, Q::Linear, 0.0),
+        (&[1.0, 2.0, 3.0, 4.0], 0.5, Q::Nearest, 3.0),
+        (&[f64::INFINITY], 0.5, Q::Midpoint, f64::INFINITY),
+        (&[f64::NEG_INFINITY, f64::NEG_INFINITY], 0.5, Q::Linear, f64::NEG_INFINITY),
+        (&[1.0, f64::INFINITY], 0.5, Q::Linear, f64::INFINITY),
+        (&[f64::NEG_INFINITY, f64::INFINITY], 0.0, Q::Linear, f64::NEG_INFINITY),
+        (&[f64::NEG_INFINITY, f64::INFINITY], 0.5, Q::Linear, f64::NAN),
+    ];
+    for &(values, q, interpolation, expected) in cases {
+        let data = Column::f64(values.to_vec());
+        let mut budget = MemoryBudget::host_default();
+        let Scalar::F64(scalar) = data.reduce(
+            Reduction::Quantile { q, interpolation }, None, ReductionOptions::default(), &mut budget,
+        ).unwrap() else { panic!("quantile should produce a valid float"); };
+        let result = crate::window::quantile(
+            &data, values.len(), values.len(), q, interpolation, ReductionOptions::default(), &mut budget,
+        ).unwrap();
+        assert!(result.is_valid(values.len() - 1));
+        let expected_bits = expected.to_bits();
+        let check = |actual: f64| {
+            if expected.is_nan() { assert!(actual.is_nan()); }
+            else { assert_eq!(actual.to_bits(), expected_bits); }
+        };
+        check(scalar);
+        check(result.get_f64(values.len() - 1));
+        if interpolation == Q::Linear {
+            let mut sorted = values.to_vec();
+            sorted.sort_unstable_by(f64::total_cmp);
+            check(volas_numeric::moments::sorted_quantile(&sorted, q));
+        }
+    }
+}

@@ -1,6 +1,6 @@
 use crate::missing;
 use volas_numeric::algebra::fit;
-use volas_numeric::exact::{Accumulator, Csum};
+use volas_numeric::exact::Csum;
 
 // ---------------------------------------------------------------------------
 // Overbought / oversold
@@ -122,9 +122,9 @@ fn cog_recover(
 }
 
 volas_numeric::fma_dispatch! {
-/// [`cog_sums`] over an [`Accumulator`], of the prices `price(j)`.
-fn cog_seed[A: Accumulator, P: Iterator<Item = f64>]::[A, P](prices: P) -> [A; 2] {
-    let (mut num, mut den) = (A::default(), A::default());
+/// Compensated price and weighted-price sums.
+fn cog_seed[P: Iterator<Item = f64>]::[P](prices: P) -> [Csum; 2] {
+    let (mut num, mut den) = (Csum::default(), Csum::default());
     for (age, price) in prices.enumerate() {
         num.add_prod((1 + age) as f64, price);
         den.add(price);
@@ -225,7 +225,7 @@ mod tests {
         let d_full = values(crate::indicators::stochrsi_d_sma(&cc, rp, fk, fd, 0, obs_options(), &mut budget()).unwrap());
         let k_kernel = IndicatorKernel::Stochastic { period: fk, stages: [None, None], rsi_period: Some(rp) };
         let d_kernel = IndicatorKernel::Stochastic { period: fk, stages: [Some(MaStage::new(fd, 0).unwrap()), None], rsi_period: Some(rp) };
-        let d_default = values(crate::indicators::stochrsi_d_default_sma(&cc, 0, obs_options(), &mut budget()).unwrap().unwrap());
+        let d_default = values(crate::indicators::stochrsi_d_sma(&cc, 14, 5, 3, 0, obs_options(), &mut budget()).unwrap());
         let d_def_kernel = IndicatorKernel::Stochastic { period: 5, stages: [Some(MaStage::new(3, 0).unwrap()), None], rsi_period: Some(14) };
 
         for &from in &[60usize, 70, 120, 199] {

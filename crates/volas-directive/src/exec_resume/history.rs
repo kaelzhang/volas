@@ -262,8 +262,8 @@ pub(crate) fn replay_in(df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, 
 /// Recompute the suffix from a retained boundary and return its live terminal
 /// states, which may be absent in warm-up. Each run chooses its stages from the
 /// rows it reads. `since` is the absolute first row of the directive's history.
-#[doc(hidden)]
-pub fn replay_live_in_budget(
+#[cfg(test)]
+pub(crate) fn standalone_terminal_replay(
     df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: usize, budget: &mut MemoryBudget,
 ) -> Result<Option<super::WithStates>> {
     let node = crate::bind::bind_for_execution(df, node)?;
@@ -276,8 +276,10 @@ pub fn replay_live_in_budget(
     Ok(Some((values, after, before)))
 }
 
+#[cfg(test)]
 type LiveReplay = (Column, Option<Vec<f64>>, Option<Vec<f64>>);
 
+#[cfg(test)]
 fn live_words(df: Frame<'_>, node: &Ast, words: &[f64]) -> Result<Option<Vec<f64>>> {
     if super::chain::chained(node) {
         return super::chain::live(df, node, words);
@@ -287,6 +289,7 @@ fn live_words(df: Frame<'_>, node: &Ast, words: &[f64]) -> Result<Option<Vec<f64
     Ok(Some(live))
 }
 
+#[cfg(test)]
 pub(crate) fn replay_live_in(
     df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, since: usize,
 ) -> Result<Option<LiveReplay>> {
@@ -321,19 +324,14 @@ pub(crate) fn replay_live_in(
         return Ok(Some((values, after, before)));
     }
     let initial = df.with_resident(checkpoint_bytes(cp));
+    let words = cp.state.as_deref().expect("typed boundary");
+    if !super::state::configured(node, words, df.options()) {
+        return Ok(None);
+    }
     if first == prev {
-        let Some(replayed_prev) = replay_for(initial, node, cp, prev, since, 0)? else {
-            return Ok(None);
-        };
-        let before = match replayed_prev.point.state {
-            Some(words) => {
-                let frame = df.with_storage(&replayed_prev.copy_workspace);
-                Some(continued!(live_words(frame, node, &words)?))
-            }
-            None => None,
-        };
+        let before = Some(continued!(live_words(initial, node, words)?));
         let live = before.as_ref().map_or(0, Vec::capacity) as u128 * size_of::<f64>() as u128;
-        let Some(replayed_end) = replay_for(initial, node, cp, end, since, live)? else {
+        let Some(replayed_end) = replay_admitted(initial, node, cp, first, end, since, live)? else {
             return Ok(None);
         };
         let after = match replayed_end.point.state {
@@ -345,7 +343,7 @@ pub(crate) fn replay_live_in(
         };
         return Ok(Some((replayed_end.values, after, before)));
     }
-    let Some(replayed_prev) = replay_for(initial, node, cp, prev, since, 0)? else {
+    let Some(replayed_prev) = replay_admitted(initial, node, cp, first, prev, since, 0)? else {
         return Ok(None);
     };
     let mut values = replayed_prev.values;
@@ -360,7 +358,7 @@ pub(crate) fn replay_live_in(
     let live = values.allocated_bytes()
         + before.as_ref().map_or(0, Vec::capacity) as u128 * size_of::<f64>() as u128
         + checkpoint_bytes(&prev_point);
-    let Some(replayed_last) = replay_for(initial, node, &prev_point, end, since, live)? else {
+    let Some(replayed_last) = replay_admitted(initial, node, &prev_point, prev, end, since, live)? else {
         return Ok(None);
     };
     let after = match replayed_last.point.state.as_ref() {
@@ -399,6 +397,7 @@ pub(crate) fn anchors_bytes(anchors: &[Checkpoint], capacity: usize) -> u128 {
 struct Replayed {
     values: Column,
     point: Checkpoint,
+    #[cfg(test)]
     copy_workspace: volas_core::materialization::AdmittedWorkspace,
 }
 
@@ -420,17 +419,25 @@ fn replay_for(
         Some(words) if !super::state::configured(node, words, df.options()) => return Ok(None),
         _ => {}
     }
+    replay_admitted(df, node, cp, first, end, since, live_bytes)
+}
+
+fn replay_admitted(
+    df: Frame<'_>, node: &Ast, cp: &Checkpoint, first: usize, end: usize, since: usize,
+    live_bytes: u128,
+) -> Result<Option<Replayed>> {
     if first == end {
         // no rows: no values, of the dtype the directive's own rows have
         let ws = df.storage();
         let (empty, bytes) = df.slice_data_for_execution(first, first, &ws, live_bytes)?;
         let frame = df.sliced(&empty, first).with_resident(bytes.saturating_add(live_bytes));
         let values = continued!(replay_or_decline(crate::exec::evaluate_node(frame, node.node()))?);
+        #[cfg(test)]
         let copy_workspace = frame.with_resident(values.allocated_bytes()).storage();
         let copy = frame.with_resident(values.allocated_bytes());
         let point = clone_checkpoint_in(copy, cp)?;
         if cp.observation_positions().is_some() {
-            return Ok(Some(Replayed { values, point, copy_workspace }));
+            return Ok(Some(Replayed { values, point, #[cfg(test)] copy_workspace }));
         }
         let binding = source_binding(df, node, cp.binding().history_start, end)?;
         let mut proof_budget = frame.with_resident(values.allocated_bytes()).sub_budget(1)?;
@@ -438,7 +445,7 @@ fn replay_for(
             Some(words) => Checkpoint::with_state_in(binding, words, &mut proof_budget)?,
             None => Checkpoint::with_raw_in(binding, point.raw.into_vec(), &mut proof_budget)?,
         };
-        return Ok(Some(Replayed { values, point, copy_workspace }));
+        return Ok(Some(Replayed { values, point, #[cfg(test)] copy_workspace }));
     }
     if let Some(state) = &cp.state {
         // A lead kept by another directive may predate this history. Those rows
@@ -464,8 +471,9 @@ fn replay_for(
         let frozen = freeze_in(input.with_resident(resident + proof), state)?;
         let mut proof_budget = input.with_resident(resident).sub_budget(1)?;
         let point = Checkpoint::with_state_in(source_binding(df, node, since, end)?, frozen, &mut proof_budget)?;
+        #[cfg(test)]
         let copy_workspace = input.with_resident(resident + checkpoint_bytes(&point)).storage();
-        return Ok(Some(Replayed { values, point, copy_workspace }));
+        return Ok(Some(Replayed { values, point, #[cfg(test)] copy_workspace }));
     }
     let raw_resident = if df.proof().is_none() { checkpoint_bytes(cp) } else { 0 };
     let mut budget = df.with_resident(raw_resident).sub_budget(end)?;
@@ -475,16 +483,18 @@ fn replay_for(
     if cp.observation_positions().is_some() {
         let (values, point) = window_history::replay(frame, node, cp, Some(inputs.frame.height()))?;
         let point = point.expect("requested window checkpoint");
+        #[cfg(test)]
         let copy_workspace = inputs.admitted.storage.with_resident(live_bytes + values.allocated_bytes() + checkpoint_bytes(&point));
-        return Ok(Some(Replayed { values, point, copy_workspace }));
+        return Ok(Some(Replayed { values, point, #[cfg(test)] copy_workspace }));
     }
     let Some((values, state, _, _)) = replay_or_decline(super::states::execute_marked(frame, node, &[]))?
     else { return Ok(None); };
     let frame = frame.with_resident(values.allocated_bytes());
     let Some(point) = checkpoint_in(frame, node, state, inputs.frame.height(), true)? else { return Ok(None); };
     let tail = slice_column(frame.with_resident(checkpoint_bytes(&point)), &values, inputs.held, inputs.frame.height())?;
+    #[cfg(test)]
     let copy_workspace = inputs.admitted.storage.with_resident(live_bytes + tail.allocated_bytes() + checkpoint_bytes(&point));
-    Ok(Some(Replayed { values: tail, point, copy_workspace }))
+    Ok(Some(Replayed { values: tail, point, #[cfg(test)] copy_workspace }))
 }
 
 #[cfg(test)]

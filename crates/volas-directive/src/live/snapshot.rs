@@ -327,6 +327,15 @@ impl LiveFrame {
                     )));
                 }
                 let (directive, reach) = bind(name)?;
+                let directive = if directive.frame_bound {
+                    directive
+                } else {
+                    crate::bind::bind_frame_resolved(&directive, &|candidate| {
+                        data.get(candidate).or_else(|| data.iter().find(|actual| {
+                            super::namespace::data_identity(actual) == candidate
+                        })).cloned()
+                    })?
+                };
                 let field = |field: &str| {
                     LiveContinuation::refuse(format!("\"{field}\" of the cached column \"{name}\""))
                 };
@@ -418,7 +427,7 @@ impl LiveFrame {
             }
         }
         if !computed.is_empty() {
-            self.frame.bump_schema_identity();
+            self.frame.bump_schema_identity()?;
         }
         let mut restored =
             SeededHashMap::with_capacity_and_hasher(computed.len(), Default::default());
@@ -497,27 +506,26 @@ impl LiveFrame {
                     Ok::<_, VolasError>(point)
                 })
                 .transpose()?;
-            restored.insert(
-                Arc::from(name.as_str()),
-                ComputedMeta {
-                    directive: Arc::new(directive),
-                    reach,
-                    options,
-                    binding_key,
-                    state_bindings,
-                    valid_rows,
-                    state,
-                    state_before_last,
-                    since,
-                    checkpoint,
-                    checkpoint_lead_rows,
-                    pending: None,
-                    anchors: Anchors::default(),
-                    forked_anchors: false,
-                    lost,
-                    first_present: first_present.and_then(|row| std::num::NonZeroUsize::new(row + 1)),
-                },
-            );
+            let mut record = ComputedMeta {
+                directive: Arc::new(directive),
+                reach,
+                options,
+                binding_key,
+                state_bindings,
+                valid_rows,
+                state,
+                state_before_last,
+                since,
+                checkpoint: None,
+                checkpoint_lead_rows: 0,
+                pending: None,
+                anchors: Anchors::default(),
+                forked_anchors: false,
+                lost: None,
+                first_present: first_present.and_then(|row| std::num::NonZeroUsize::new(row + 1)),
+            };
+            record.land_active_checkpoint(checkpoint.ok_or(lost), checkpoint_lead_rows);
+            restored.insert(Arc::from(name.as_str()), record);
         }
         self.replace_computed(restored);
         self.origin = origin;
@@ -529,7 +537,7 @@ impl LiveFrame {
         };
         self.refresh_first_computed();
         if lead_rows > 0 {
-            self.lead = Some(Lead::holding(self.frame.name_to_idx_arc(), held, lead_rows));
+            self.lead = Some(Lead::holding(self.frame.name_directory(), held, lead_rows));
         }
         self.sync_reservation(budget)?;
         for point in self.computed.values_mut().filter_map(|meta| meta.checkpoint.as_mut()) {
@@ -543,7 +551,7 @@ impl LiveFrame {
     /// and its checkpoint buffers are live. Keep the saved cache cursor and values.
     fn validate_restored_windows(&self, budget: &mut MemoryBudget) -> Result<()> {
         use crate::exec_resume::history;
-        for (name, meta) in self.computed.iter() {
+        for (name, meta) in self.computed_entries() {
             let Some(point) = meta.checkpoint.as_deref()
                 .filter(|point| point.observation_positions().is_some()) else { continue; };
             let next = point.binding().covered.end;

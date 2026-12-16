@@ -691,22 +691,17 @@ mod tests {
         // Covered record.
         let prices = Column::f64(vec![10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]);
         let selectors = Column::f64(vec![2.0, 2.0, 2.0, 3.0, 4.0, 3.0, 2.0]);
-        let source = MavpSource {
-            prices: &prices,
-            selectors: &selectors,
-            coverage: 0..7,
-            keep_from: 3,
-        };
+        let source = MavpSource::new(&prices, &selectors, 0..7, 3).unwrap();
         let pass = codec
             .capture_mavp_pass(&source, 0..7, &[], &workspace)
             .unwrap();
-        assert!(codec.restore(&pass.after, &budget.workspace("indicator checkpoint")).is_ok());
+        assert!(codec.restore_mavp(&pass.after, &source, &budget.workspace("indicator checkpoint")).is_ok());
 
         // Corrupt covered record: truncate trailing lane word.
         let mut bad_covered = pass.after.clone();
         bad_covered.pop();
         assert!(matches!(
-            codec.restore(&bad_covered, &budget.workspace("indicator checkpoint")),
+            codec.restore_mavp(&bad_covered, &source, &budget.workspace("indicator checkpoint")),
             Err(VolasError::Value(_))
         ));
     }

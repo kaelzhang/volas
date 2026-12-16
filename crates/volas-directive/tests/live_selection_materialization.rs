@@ -241,3 +241,36 @@ fn a_failed_final_list_slice_does_not_install_the_new_cache() {
     assert!(projected.column("tag").unwrap().equals(&Column::str(labels[2..].to_vec())));
     assert_eq!(budget.committed(), live.retained_bytes_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
 }
+
+#[test]
+fn a_refused_cached_projection_leaves_the_cursor_and_shared_columns_unchanged() {
+    use volas_core::{MemoryBudget, VolasError};
+    use volas_directive::live::ServiceError;
+
+    let names: Vec<_> = (0..36).map(|pos| format!("v{pos}")).collect();
+    let payload = Column::f64(vec![2.0, 4.0, 6.0]);
+    let source = DataFrame::new(names.clone(), vec![payload; 36], None).unwrap();
+    let mut home = MemoryBudget::host_default();
+    let mut live = LiveFrame::new(source.clone()).unwrap();
+    let cache = "ema:2@v0";
+    live.install_computed(cache, volas_directive::bind_live_frame(&live, &parse(cache).unwrap()).unwrap(), Default::default(), &mut home).unwrap();
+    live.append_rows(&DataFrame::new(names.clone(), vec![Column::f64(vec![8.0]); 36], None).unwrap(), &mut home).unwrap();
+
+    let snapshot = home.transient(|scope| live.continuation(scope)).unwrap();
+    let old_column = live.frame().column(cache).unwrap().clone();
+    let want = [cache.to_owned(), "v35".to_owned()];
+    let mut tight = MemoryBudget::with_cap(Some(0));
+    let result = live.project_columns(&want, None, &mut tight);
+    assert!(matches!(result, Err(ServiceError::Core(VolasError::Memory(_)))));
+    assert_eq!(tight.committed(), 0);
+    assert_eq!(home.transient(|scope| live.continuation(scope)).unwrap(), snapshot);
+    assert!(live.frame().column(cache).unwrap().equals(&old_column));
+
+    let (table, published) = live.project_columns(&want, None, &mut home).unwrap();
+    assert!(published);
+    assert_eq!(table.names(), &want);
+    assert_eq!(table.column("v35").unwrap().as_f64().unwrap(), &[2.0, 4.0, 6.0, 8.0]);
+    let ema = table.column(cache).unwrap();
+    assert!(ema.is_valid(3));
+    assert_eq!(ema.get_f64(3).to_bits(), 7.0_f64.to_bits());
+}

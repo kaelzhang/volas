@@ -3,6 +3,7 @@
 use std::cell::Cell;
 
 thread_local! {
+    static F64_INPUT_ROWS: Cell<Option<usize>> = const { Cell::new(None) };
     static RETAINED_RING_READS: Cell<Option<usize>> = const { Cell::new(None) };
     static MAVP_SOURCE_READS: Cell<Option<usize>> = const { Cell::new(None) };
     static UNSELECTED_MAVP: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -74,4 +75,23 @@ pub fn measure_retained_ring_reads<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let _reset = Reset(RETAINED_RING_READS.replace(Some(0)));
     let result = f();
     (result, RETAINED_RING_READS.get().unwrap())
+}
+
+pub(crate) fn count_f64_input_row() {
+    if let Some(rows) = F64_INPUT_ROWS.get() {
+        F64_INPUT_ROWS.set(Some(rows + 1));
+    }
+}
+
+/// Count physical Int64 rows visited during precision admission.
+pub fn measure_f64_input_rows<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            F64_INPUT_ROWS.set(self.0);
+        }
+    }
+    let _restore = Restore(F64_INPUT_ROWS.replace(Some(0)));
+    let result = f();
+    (result, F64_INPUT_ROWS.get().unwrap())
 }

@@ -147,7 +147,7 @@ def test_astype_matrix(src, dst, n):
             assert float(ov) == float(sv), f"value drift {sv!r} -> {ov!r}"
 
 
-def test_astype_oracle_resolved():
+def test_astype_oracle_covers_all_dtype_pair_outcome_kinds():
     """Every source and target dtype pair has a defined expected outcome."""
     kinds = {_astype_oracle(a, b)[0] for a in A.DTYPES for b in A.DTYPES}
     assert kinds == {"identity", "ok", "boolify", "epoch", "raise", "stringify"}

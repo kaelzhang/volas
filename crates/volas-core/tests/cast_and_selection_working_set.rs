@@ -1,7 +1,7 @@
+use volas_core::index::SharedIndex;
 #[path = "support/allocation.rs"]
 mod allocation;
 
-use std::sync::Arc;
 
 use allocation::{measure, measure_peak};
 use volas_core::{
@@ -102,8 +102,15 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
         frame.cast_columns(&targets, &mut zero),
         Err(VolasError::Memory(message)) if message.contains("cast frame bytes")
     ));
-    let mut exact = MemoryBudget::with_cap(Some(width));
+    let mut data_only = MemoryBudget::with_cap(Some(width));
+    assert!(matches!(frame.cast_columns(&targets, &mut data_only), Err(VolasError::Memory(_))));
+    assert_eq!(data_only.committed(), 0);
+    let descriptors = 2 * size_of::<Column>();
+    let names = 2 * size_of::<String>() + "densenullable".len()
+        + volas_core::materialization::state::share_bytes::<Vec<String>>();
+    let mut exact = MemoryBudget::with_cap(Some((descriptors + names) as u64));
     let out = frame.cast_columns(&targets, &mut exact).unwrap();
+    assert_eq!(exact.committed(), (descriptors + names) as u128);
     assert!(frame.columns().iter().map(Column::storage_identity).eq(before.iter().copied()));
     assert_eq!(out.columns()[0].as_i64().unwrap(), &[1, 2]);
     assert_eq!(out.columns()[1].as_i64().unwrap()[0], 3);
@@ -122,8 +129,12 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
         epochs.cast_columns(&targets, &mut tight),
         Err(VolasError::Memory(message)) if message.contains("cast frame bytes")
     ));
-    let mut exact_peak = MemoryBudget::with_cap(Some(peak));
+    let mut data_only = MemoryBudget::with_cap(Some(peak));
+    assert!(matches!(epochs.cast_columns(&targets, &mut data_only), Err(VolasError::Memory(_))));
+    assert_eq!(data_only.committed(), 0);
+    let mut exact_peak = MemoryBudget::with_cap(Some(peak + descriptors as u64));
     assert!(matches!(epochs.cast_columns(&targets, &mut exact_peak), Err(VolasError::Overflow(_))));
+    assert_eq!(exact_peak.committed(), 0);
     assert_eq!(epochs.columns()[0].dtype(), DType::I64);
     assert_eq!(epochs.columns()[0].validity_mask(true).unwrap(), [true, false]);
     assert_eq!(epochs.columns()[1].as_i64().unwrap(), &[2, i64::MAX]);
@@ -207,19 +218,19 @@ fn integer_and_boolean_text_prices_match_written_cells() {
 fn index_take_reuses_the_admitted_label_layout() {
     const ROWS: usize = 4096;
     let labels = StrBuffer::from_vec((0..ROWS).map(|row| format!("label-{row:04}-{}", "日".repeat(12))).collect());
-    let index = Arc::new(Index::new(Some("labels".into()), IndexKind::Str(labels)).unwrap());
-    let dense = Series::new(None, Column::i64(vec![7; ROWS]), Arc::clone(&index)).unwrap();
+    let index = SharedIndex::try_new(Index::new(Some("labels".into()), IndexKind::Str(labels)).unwrap()).unwrap();
+    let dense = Series::new(None, Column::i64(vec![7; ROWS]), index.clone()).unwrap();
     let mut empty = MemoryBudget::with_cap(Some(0));
     let (unchanged, calls, _) = measure(|| dense.drop_missing(&mut empty).unwrap());
     assert_eq!(calls, 0);
-    assert!(Arc::ptr_eq(unchanged.index(), &index));
+    assert!(unchanged.index().ptr_eq(&index));
     assert_eq!(unchanged.data().storage_identity(), dense.data().storage_identity());
     assert_eq!(empty.committed(), 0);
 
     let rows = (0..ROWS).step_by(2).collect::<Vec<_>>();
     let wanted = index.take(&rows).unwrap();
     let data = Column::i64_from_options((0..ROWS).map(|i| (i % 2 == 0).then_some(i as i64)));
-    let nullable = Series::new(None, data, Arc::clone(&index)).unwrap();
+    let nullable = Series::new(None, data, index.clone()).unwrap();
     let persistent = wanted.slice_bytes(0, rows.len()) + (rows.len() * size_of::<i64>()) as u128;
     let peak = persistent + (rows.len() * size_of::<usize>()) as u128;
     let mut short = MemoryBudget::with_cap(Some(peak as u64 + 7));
@@ -228,7 +239,7 @@ fn index_take_reuses_the_admitted_label_layout() {
     assert!(matches!(err, Err(VolasError::Memory(message)) if message.contains("drop missing series bytes")));
     assert!(bytes < 1024, "the refusal allocated {bytes} bytes");
     assert_eq!(short.committed(), 8);
-    assert!(Arc::ptr_eq(nullable.index(), &index));
+    assert!(nullable.index().ptr_eq(&index));
     assert_eq!(nullable.len(), ROWS);
 
     let mut exact = MemoryBudget::with_cap(Some(peak as u64));

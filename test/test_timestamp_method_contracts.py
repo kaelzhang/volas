@@ -103,3 +103,17 @@ def test_now_today():
     assert a.tz is None and a.year >= 2026
     b = volas.Timestamp.today("UTC")
     assert b.tz == "UTC"
+
+
+def test_explicit_datetime_reports_short_text_and_caps_long_previews():
+    assert volas.Timestamp("1970-01-02T00:00:00Z").strftime("%Y-%m-%d %H:%M:%S %z") == (
+        "1970-01-02 00:00:00 +0000"
+    )
+    with pytest.raises(ValueError) as short:
+        volas.to_datetime(["x"], format="%Y")
+    assert '"x" does not match format "%Y"' in str(short.value)
+
+    with pytest.raises(ValueError) as long:
+        volas.to_datetime(["x" * 65_536], format="y" * 65_536)
+    assert '"' + "x" * 64 + '..." does not match format "' + "y" * 64 + '..."' in str(long.value)
+    assert volas.to_datetime(["x" * 65_536], format="%Y", errors="coerce").isna().to_list() == [True]

@@ -346,14 +346,17 @@ it would materialize, over every column of every batch: 8 bytes a cell (4 for `i
 and `float32`, 1 for `bool`), a `str` column's text plus 8 bytes of offset a cell and
 one more, and a validity bitmap with one bit per cell, rounded up to 8-byte words. A column
 imported by borrowing counts only the mask it builds, and a buffer copied to read it in
-place counts its window's bytes (see buffer alignment above). Over the budget, the import
-raises `ValueError` naming the size (`the Arrow import would materialize N bytes, over
-…`). The budget is the host's physical memory, and `from_arrow(..., max_bytes=n)`
-lowers it to `n` bytes; a larger `n` does not raise it. An allocation within the
-budget that the host still refuses raises `MemoryError`.
+place counts its window's bytes (see buffer alignment above). Standalone
+`Series.from_arrow` and `DataFrame.from_arrow` raise `ValueError` when the peak
+exceeds the effective limit (`the Arrow import would materialize N bytes, over …`).
+The limit is the host's physical memory, lowered by `max_bytes` if supplied.
+Arrow ingestion within another operation, such as DataFrame construction from a
+mapping of column inputs, uses that operation's shared budget and raises
+`MemoryError` on refusal. An allocation within the budget that the host still refuses raises `MemoryError`.
 
-A stream import includes the allocated capacity of its batch and per-batch column
-directories in the same limit. It stops requesting batches once the directories
+A stream import includes its Volas-owned schema and the allocated capacity of
+its batch and per-batch column directories in the same limit. A schema that
+alone exceeds the limit is rejected before requesting a batch. It stops requesting batches once the directories
 and a lower bound on materialized data exceed the budget. The producer's existing
 buffers stay live during planning and are outside this limit. After admission the
 import allocates the final columns, then aligns, validates and writes each batch

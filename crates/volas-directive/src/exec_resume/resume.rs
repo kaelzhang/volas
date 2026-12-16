@@ -37,7 +37,7 @@ pub(crate) fn execute_resume_in(
         return Ok(None);
     }
 
-    crate::exec::validate_clocks(frame, node.node())?;
+    crate::exec::validate_clocks(frame.data(), frame.options(), node.node())?;
     if !super::history::applicable(frame, &node, since, state)? { return Ok(None); }
     let carried = state.state.as_ref().map_or(0, |words| {
         super::history::checkpoint_bytes(state).saturating_sub(words.charged_state_bytes(budget))

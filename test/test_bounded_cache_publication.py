@@ -49,3 +49,53 @@ def test_bounded_rejection_formats_the_common_reason_with_python_context(name, r
     frame = DataFrame({'close': list(range(12))}, window=4, max_lookback=5)
     with pytest.raises(ValueError, match=reason + r'\. Declare it when constructing the frame'):
         frame.exec(name)
+
+
+def test_bounded_exec_keeps_native_integer_comparison_and_truth_values():
+    n = 2**53
+    data = {
+        'open': [0] * 45 + [n, n + 1, n],
+        'high': [n + 2] * 48,
+        'low': [0] * 48,
+        'close': [0] * 45 + [n + 1, n, 0],
+    }
+    frame = DataFrame(data, window=3, max_lookback=20)
+    for name, expected in [
+        ('style.bullish', [True, False, False]),
+        ('style.bearish', [False, True, True]),
+        ('repeat:1@close', [True, True, False]),
+        ('repeat:1@(style.bullish)', [True, False, False]),
+    ]:
+        result = frame.exec(name)
+        assert result.dtype == np.dtype('bool')
+        assert result.tolist() == expected
+        cached = frame[name].to_numpy()
+        assert cached.dtype == np.dtype('bool')
+        assert cached.tolist() == expected
+    with pytest.raises(ValueError, match=r'counts a run of rows'):
+        frame.exec('increase:1')
+    with pytest.raises(ValueError, match=r'row 45\b'):
+        frame.exec('minmax.min:2')
+
+
+@pytest.mark.parametrize('close', [2**53 + 1, 8])
+@pytest.mark.parametrize('name', ['rsv:2', 'medprice'])
+def test_bounded_exec_checks_every_indicator_dtype_before_row_precision(name, close):
+    from volas import DTypeError
+
+    frame = DataFrame(
+        {'high': ['text'] * 48, 'low': [close] * 48, 'close': [close] * 48},
+        window=3,
+        max_lookback=4,
+    )
+    with pytest.raises(DTypeError, match='numeric column'):
+        frame.exec(name)
+
+
+@pytest.mark.parametrize(('label', 'declaration', 'reason'), [
+    ('1', '1.0', r"'1' is a data column"),
+    ('1.0', '1', r"'1' shares directive identity with data column '1.0'"),
+])
+def test_bounded_declaration_reports_exact_and_canonical_data_collisions(label, declaration, reason):
+    with pytest.raises(ValueError, match=reason):
+        DataFrame({label: [2.0]}, window=1, max_lookback=[declaration])

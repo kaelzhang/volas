@@ -210,7 +210,7 @@ fn activity_of_other_parameters_is_rejected_by_every_entry_without_writing() {
         assert!(codec.capture([&prices[..]; 3]).is_none());
         let error = IndicatorCodec::new(IndicatorKernel::Volatility(codec), Default::default())
             .err().expect("zero period must be rejected at binding");
-        assert!(matches!(error, VolasError::Value(message) if message == "invalid indicator state"));
+        assert!(matches!(error, VolasError::Value(message) if message == "rolling window must be >= 1"));
         for (kind, owner, mut seeded) in owners() {
             let before = bits(owner, seeded);
             assert!(matches!(codec.advance(&mut seeded, [8.0; 3]), Err(VolasError::Value(_))), "{kind}");
@@ -266,4 +266,78 @@ fn assert_foreign_checkpoint(owner: VolatilityCodec, stranger: VolatilityCodec, 
     assert_eq!(state.cursor().next_row, 3);
     owner.write_words(&state, &mut output).unwrap();
     assert!(output.iter().zip(&before).all(|(a, b)| a.to_bits() == b.to_bits()));
+}
+
+#[test]
+fn zero_period_is_refused_by_hidden_volatility_signal_and_truth_entries() {
+    use crate::{IndicatorCodec, IndicatorKernel, IndicatorOptions, indicators};
+    use crate::raw::indicators::MaStage;
+    use volas_core::{Column, MemoryBudget};
+
+    let prices = Column::f64(vec![1.0, 2.0, 3.0]);
+    let options = IndicatorOptions::default();
+    let window_error = |error| matches!(error, VolasError::Value(message) if message == "rolling window must be >= 1");
+    let mut budget = MemoryBudget::host_default();
+    for result in [
+        indicators::atr(&prices, &prices, &prices, 0, options, &mut budget),
+        indicators::natr(&prices, &prices, &prices, 0, options, &mut budget),
+        indicators::supertrend(&prices, &prices, &prices, 0, 2.0, true, options, &mut budget),
+        indicators::keltner_band(&prices, &prices, &prices, 0, 2, 2.0, true, options, &mut budget),
+        indicators::keltner_band(&prices, &prices, &prices, 2, 0, 2.0, true, options, &mut budget),
+        indicators::kcw(&prices, &prices, &prices, 0, 2, 2.0, options, &mut budget),
+        indicators::kcw(&prices, &prices, &prices, 2, 0, 2.0, options, &mut budget),
+        indicators::repeat(&prices, 0, &mut budget),
+        indicators::increase(&prices, 0, 1, options, &mut budget),
+    ] {
+        assert!(window_error(result.unwrap_err()));
+    }
+    let fast = MaStage::ema(2);
+    let slow = MaStage::ema(3);
+    for kernel in [
+        IndicatorKernel::Volatility(VolatilityCodec::atr(0)),
+        IndicatorKernel::Volatility(VolatilityCodec::natr(0)),
+        IndicatorKernel::Volatility(VolatilityCodec::supertrend(0, 2.0, true)),
+        IndicatorKernel::Volatility(VolatilityCodec::width(0, 2, 2.0)),
+        IndicatorKernel::Volatility(VolatilityCodec::keltner(2, 0, 2.0, true)),
+        IndicatorKernel::MovingAverageDifference { fast, slow, signal: Some(MaStage::ema(0)), histogram: true },
+        IndicatorKernel::Increase { repeat: 0, direction: 1 },
+    ] {
+        let Err(error) = IndicatorCodec::new(kernel, options) else { panic!("zero-period codec"); };
+        assert!(window_error(error));
+    }
+    let missing_signal = IndicatorCodec::new(
+        IndicatorKernel::MovingAverageDifference { fast, slow, signal: None, histogram: true }, options,
+    );
+    assert!(matches!(missing_signal, Err(VolasError::Value(message)) if message == "invalid indicator state"));
+    let mut activity = seeded_range();
+    let before = bits(VolatilityCodec::atr(1), activity);
+    assert!(window_error(VolatilityCodec::atr(0).advance(&mut activity, [3.0; 3]).unwrap_err()));
+    assert_eq!(bits(VolatilityCodec::atr(1), activity), before);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn atr_warmup_growth_accounts_for_the_old_and_new_price_buffers() {
+    use crate::{IndicatorCodec, IndicatorKernel, IndicatorOptions, resume::StepOutcome};
+    use volas_core::MemoryBudget;
+
+    let codec = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(3)), IndicatorOptions::default()).unwrap();
+    let old_and_new = 3 * size_of::<[f64; 3]>() as u64;
+    let budget = MemoryBudget::with_cap(Some(old_and_new - 1));
+    let tight = budget.workspace("ATR warmup");
+    let mut state = codec.start(15, &tight).unwrap();
+    let bar = [Some(3.0), Some(1.0), Some(2.0)];
+    assert_eq!(codec.advance_row(&mut state, 15, &bar, codec.clock(), &tight).unwrap(), StepOutcome::Value(None));
+    let mut before = vec![0.0; state.word_len()];
+    codec.write_words(&state, &mut before).unwrap();
+    assert!(matches!(codec.advance_row(&mut state, 16, &bar, codec.clock(), &tight), Err(VolasError::Memory(_))));
+    let mut after = vec![0.0; state.word_len()];
+    codec.write_words(&state, &mut after).unwrap();
+    assert_eq!(before, after);
+    assert_eq!(state.cursor().next_row, 16);
+    assert_eq!(budget.committed(), 0);
+
+    let exact = MemoryBudget::with_cap(Some(old_and_new)).workspace("ATR warmup");
+    assert_eq!(codec.advance_row(&mut state, 16, &bar, codec.clock(), &exact).unwrap(), StepOutcome::Value(None));
+    assert_eq!(state.cursor().next_row, 17);
 }

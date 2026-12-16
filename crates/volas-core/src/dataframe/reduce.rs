@@ -1,6 +1,6 @@
 //! Table-level reductions: whole-frame, extreme-label, pairwise, and distinct counts.
 
-use std::sync::Arc;
+use crate::index::SharedIndex;
 
 use crate::column::reduce::{
     reduce_bool_scalars, reduce_scalars, BoolReduction, QuantileInterpolation, Reduction,
@@ -95,7 +95,7 @@ impl DataFrame {
         }
         let data = Column::from_scalars_in_budget(&values, &mut scope)?;
         let index = str_index_in_budget(&names, &mut scope)?;
-        let series = Series::new(None, data, Arc::new(index))?;
+        let series = Series::new(None, data, SharedIndex::try_new(index)?)?;
         scope.commit();
         Ok(series)
     }
@@ -124,7 +124,7 @@ impl DataFrame {
         }
         let data = Column::from_scalars_in_budget(&values, &mut scope)?;
         let index = str_index_in_budget(&names, &mut scope)?;
-        let series = Series::new(None, data, Arc::new(index))?;
+        let series = Series::new(None, data, SharedIndex::try_new(index)?)?;
         scope.commit();
         Ok(series)
     }
@@ -304,7 +304,7 @@ impl DataFrame {
         };
         drop(positions);
         let index = str_index_in_budget(&self.names, &mut scope)?;
-        let result = Series::new(None, labels, Arc::new(index))?;
+        let result = Series::new(None, labels, SharedIndex::try_new(index)?)?;
         scope.commit();
         Ok(result)
     }
@@ -461,7 +461,7 @@ impl DataFrame {
         drop(cache);
         admitted.finish();
         let index = str_index_in_budget(&self.names, &mut scope)?;
-        let result = Series::new(None, Column::i64(counts), Arc::new(index))?;
+        let result = Series::new(None, Column::i64(counts), SharedIndex::try_new(index)?)?;
         scope.commit();
         Ok(result)
     }

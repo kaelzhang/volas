@@ -186,9 +186,9 @@ impl PySeries {
                 }
                 let rows = mask.positions(false, &mut budget)?;
                 drop(mask);
-                let mut scope = budget.scope();
-                crate::frame_index::fund_positions(&rows, "selected row positions", &mut scope)?;
-                let result = crate::series_support::gather_series_in(&this.inner, &rows, &mut scope)?;
+                let result = crate::series_support::select_series_in(
+                    &this.inner, crate::frame_derive::RowSel::Positions(rows), &mut budget,
+                )?;
                 return Ok(Py::new(py, result)?.into_any());
             }
             if let Some(i) = position_key(key)? {

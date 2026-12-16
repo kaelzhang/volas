@@ -34,16 +34,16 @@ _DATAFRAME_IMPLEMENTED = {
 
 
 @pytest.mark.parametrize("m", sorted(_SERIES_IMPLEMENTED))
-def test_series_align_implemented(m):
+def test_series_exposes_alignment_methods(m):
     assert hasattr(_S, m)
 
 
 @pytest.mark.parametrize("m", sorted(_DATAFRAME_IMPLEMENTED))
-def test_dataframe_align_implemented(m):
+def test_dataframe_exposes_alignment_methods(m):
     assert hasattr(_DF, m)
 
 
-def test_datetime_component_access_implemented():
+def test_series_exposes_the_datetime_accessor():
     """Series exposes `dt`. Its components are compared with pandas separately."""
     assert "dt" in _pub(_S)
 

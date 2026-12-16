@@ -56,7 +56,7 @@ impl<'a> PeriodicCapture<'a> {
         let workspace = budget.workspace("periodic checkpoint capture");
         let frame = Frame::new(self.data, &workspace).with_options(self.options);
         if self.data.width() == 0 {
-            crate::exec::validate_clocks(frame, node.node())?;
+            crate::exec::validate_clocks(frame.data(), frame.options(), node.node())?;
             DirectiveExecPlan::check_unbacked_values(frame, &node)?;
         }
         states::cache_pass_in_budget(frame, &node, 0, (true, 0), budget, |frame, after, before| {
@@ -112,4 +112,20 @@ fn capture_prefix(
         return Ok(None);
     };
     history::retain_checkpoint(frame, &node, point, end).map(Some)
+}
+
+#[allow(dead_code)]
+pub(crate) fn advance_cached_session(
+    df: &mut crate::LiveFrame, input: Option<&crate::LiveFrame>, name: &str, node: &Ast, position: (usize, usize),
+) -> Result<Option<f64>> {
+    crate::frame_runtime::advance_cached_fixture(df, name, node, position, input, &mut MemoryBudget::host_default()).map(|value| value.map(|value| {
+        match value {
+            volas_core::Scalar::F64(value) => value,
+            volas_core::Scalar::Bool(value) => f64::from(value),
+            volas_core::Scalar::I64(value) => value as f64,
+            volas_core::Scalar::I32(value) => f64::from(value),
+            volas_core::Scalar::F32(value) => f64::from(value),
+            volas_core::Scalar::NA(_) => f64::NAN,
+        }
+    }))
 }

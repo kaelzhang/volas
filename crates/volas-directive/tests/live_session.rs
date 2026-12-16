@@ -19,9 +19,7 @@ fn directive() -> Ast {
 }
 
 fn valid_rows(df: &LiveFrame, name: &str) -> usize {
-    df.computed_columns()
-        .into_iter()
-        .find(|(n, _)| n == name)
+    df.computed_entries().find(|(n, _)| *n == name)
         .unwrap()
         .1
         .valid_rows
@@ -153,9 +151,7 @@ fn ema_words() -> LiveFrame {
 
 fn carried_words(df: &LiveFrame) -> String {
     let (_, meta) = df
-        .computed_columns()
-        .into_iter()
-        .find(|(n, _)| n == "ema")
+        .computed_entries().find(|(n, _)| *n == "ema")
         .unwrap();
     let words = |state: &Option<StateBuffer>| {
         state.as_ref().map(|s| {
@@ -245,13 +241,13 @@ fn every_refusal_restores_the_column_and_both_endpoints() {
                 kernel_words: 1,
             };
             assert_eq!(
-                session.step_ring_words(
+                session.step_ring_words_in(
                     frame,
                     &[layout],
                     1,
                     |_, _| None,
                     |_, _| Ok(()),
-                    |_, _| { unreachable!("unopened ring must not step") }
+                    |_, _, _, _| { unreachable!("unopened ring must not step") }
                 )?,
                 None
             );
@@ -449,10 +445,9 @@ fn a_word_session_is_copied_only_while_another_owner_holds_it() {
                 Some(Scalar::F64(4.0))
             );
             let (_, meta) = df
-                .computed_columns()
-                .into_iter()
-                .find(|(n, _)| n == "ema")
+                .computed_entries().find(|(n, _)| *n == "ema")
                 .unwrap();
+            let meta = meta.clone();
             let session = meta.state.clone().unwrap();
             assert_eq!(
                 session.words(),
@@ -491,9 +486,7 @@ fn a_word_session_is_copied_only_while_another_owner_holds_it() {
             .unwrap();
             assert_eq!(output, success.then_some(Scalar::F64(5.0)));
             let (_, metadata) = df
-                .computed_columns()
-                .into_iter()
-                .find(|(n, _)| n == "ema")
+                .computed_entries().find(|(n, _)| *n == "ema")
                 .unwrap();
             assert_eq!(
                 words(&metadata.state),

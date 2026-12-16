@@ -446,12 +446,11 @@ impl StateWordArena {
 }
 
 pub(crate) fn zero(words: &[f64]) -> bool {
-    words.iter().all(|word| word.to_bits() == 0)
+    words.iter().copied().all(volas_numeric::state_words::is_zero)
 }
 
 pub(crate) fn write_integer(value: usize, words: &mut [f64]) {
-    let value = value as u64;
-    words.copy_from_slice(&[f64::from(value as u32), f64::from((value >> 32) as u32)]);
+    words.copy_from_slice(&volas_numeric::state_words::encode_u64(value as u64));
 }
 
 pub(crate) fn read_u32(word: f64) -> Option<u32> {
@@ -459,9 +458,7 @@ pub(crate) fn read_u32(word: f64) -> Option<u32> {
 }
 
 pub(crate) fn read_integer(words: &[f64]) -> Option<usize> {
-    let lo = u64::from(read_u32(words[0])?);
-    let hi = u64::from(read_u32(words[1])?);
-    usize::try_from(lo | hi << 32).ok()
+    usize::try_from(volas_numeric::state_words::decode_u64(words.try_into().ok()?)?).ok()
 }
 
 pub(crate) fn write_optional_row(row: Option<usize>, words: &mut [f64]) {
@@ -505,7 +502,7 @@ impl Words<'_> {
     }
 
     pub(crate) fn is_zero(self) -> bool {
-        (0..self.len).all(|i| self.get(i).to_bits() == 0)
+        (0..self.len).all(|i| volas_numeric::state_words::is_zero(self.get(i)))
     }
 
     pub(crate) fn copy(self, out: &mut [f64]) {

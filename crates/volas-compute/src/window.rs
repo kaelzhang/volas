@@ -276,54 +276,6 @@ fn abs_dev(rows: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
 
 // --- order statistics ----------------------------------------------------------
 
-/// `q`-quantile of a SORTED buffer under a pandas interpolation mode.
-fn sorted_quantile(sorted: &order::Order<'_>, q: f64, interpolation: QuantileInterpolation) -> f64 {
-    let n = sorted.len();
-    let pos = q * (n - 1) as f64;
-    let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
-    let frac = pos - lo as f64;
-    match interpolation {
-        QuantileInterpolation::Lower => sorted.select(lo),
-        QuantileInterpolation::Higher => sorted.select(hi),
-        // a .5 tie rounds to the EVEN index (pandas/numpy 'nearest')
-        QuantileInterpolation::Nearest => {
-            sorted.select(if frac > 0.5 || (frac == 0.5 && lo % 2 == 1) {
-                hi
-            } else {
-                lo
-            })
-        }
-        QuantileInterpolation::Midpoint => {
-            volas_numeric::algebra::midpoint(sorted.select(lo), sorted.select(hi))
-        }
-        QuantileInterpolation::Linear => lerp(sorted.select(lo), sorted.select(hi), frac),
-    }
-}
-
-/// `a + t·(b − a)` for sorted `a <= b`, `t ∈ [0, 1]` — without overflowing when
-/// the span `b − a` of two finite values exceeds `f64::MAX` although the result is
-/// representable (`[-1e308, 1e308]` has median `0`). The plain form (pandas's
-/// arithmetic) is kept whenever the span is finite; the weighted form
-/// `(1−t)·a + t·b` takes over only past it.
-#[inline]
-fn lerp(a: f64, b: f64, t: f64) -> f64 {
-    if t == 0.0 || a == b {
-        return a;
-    }
-    if t == 1.0 {
-        return b;
-    }
-    if a.is_infinite() || b.is_infinite() {
-        return (1.0 - t) * a + t * b;
-    }
-    let span = b - a;
-    if span.is_finite() || !(a.is_finite() && b.is_finite()) {
-        a + t * span
-    } else {
-        (1.0 - t) * a + t * b
-    }
-}
-
 fn rank_value(s: &order::Order<'_>, x: f64, method: RankMethod, ascending: bool, pct: bool) -> f64 {
     if x.is_nan() {
         return f64::NAN;

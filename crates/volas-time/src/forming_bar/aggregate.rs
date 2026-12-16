@@ -1,13 +1,13 @@
 use volas_core::materialization::{capacity_overflow, MemoryReservation};
 use volas_core::{
-    AdmittedPlan, BufferKind, CombineOp, DataFrame, IndexKind, MaterializationPlan, MemoryBudget,
-    PlanSlot, Result, RowGroups, Tz, VolasError,
+    AdmittedPlan, DataFrame, IndexKind, MaterializationPlan, MemoryBudget,
+    Result, RowGroups, Tz, VolasError,
 };
 
 use crate::agg::AggSpec;
 use crate::fold_input::{single_row_slice, AdmittedBar, CheckpointFold, FoldLayout, RowLanding};
 use crate::fold_plan::{
-    frame_output_floor, row_positions, words, FrameFold, FrameFoldError, GridLabels, ROLE,
+    frame_output_floor, row_positions, CheckI64, FrameFold, FrameFoldError, GridLabels, ROLE,
 };
 use crate::time_frame::{period_key, require_datetime, TimeFrame};
 
@@ -18,7 +18,6 @@ pub(super) const FORMING_ROLE: &str = "forming bar";
 /// The running aggregate and checkpoint for an open period.
 pub(crate) struct RunningAggregate {
     current: DataFrame,
-    ops: Vec<(usize, usize, CombineOp)>,
     checkpoint: CheckpointFold,
     tf: TimeFrame,
     last_ts: i64,
@@ -30,7 +29,6 @@ pub(crate) struct RunningAggregatePlan<'g, 's> {
     positions: &'g [usize],
     current: FrameFold<'g, 's>,
     index: GridLabels<'g>,
-    ops: PlanSlot,
 }
 
 impl<'g, 's> RunningAggregatePlan<'g, 's> {
@@ -38,9 +36,7 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         let frame = frame_output_floor(bars, 1, |name, dtype| {
             spec.op_for(name).result_dtype(dtype)
         });
-        frame
-            + std::mem::size_of::<i64>() as u128
-            + bars.width() as u128 * std::mem::size_of::<(usize, usize, CombineOp)>() as u128
+        frame + std::mem::size_of::<i64>() as u128
     }
 
     pub(crate) fn new(
@@ -49,15 +45,15 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         positions: &'g [usize],
         key: &'g [i64; 1],
         spec: &AggSpec,
+        budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let groups = RowGroups::single(positions, bars.height()).map_err(|(_, e)| e)?;
-        let current = FrameFold::new(mat, bars, groups, spec, None)?;
+        let current = FrameFold::new(mat, bars, groups, spec, None, budget)?;
         Ok(Self {
             bars,
             positions,
             current,
             index: GridLabels::new(mat, key, 1),
-            ops: words::<(usize, usize, CombineOp)>(mat, bars.width()),
         })
     }
 
@@ -70,19 +66,11 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         tz: &Tz,
         last_ts: i64,
         layout: Option<&FoldLayout>,
+        check_i64: Option<&mut CheckI64<'_>>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<RunningAggregate, FrameFoldError> {
-        let width = self.bars.width();
         let index = self.index.execute(self.bars.index().name(), tz, admitted)?;
-        let current = self.current.execute(index, admitted)?;
-        let mut ops = admitted.alloc_vec(self.ops, width)?;
-        ops.extend(
-            self.bars
-                .names()
-                .iter()
-                .enumerate()
-                .map(|(i, name)| (i, i, spec.op_for(name))),
-        );
+        let current = self.current.execute(index, admitted, check_i64)?;
         let operation = |name: &str| spec.op_for(name);
         let options = spec.reduction_options();
         let checkpoint = match layout.filter(|layout| layout.applies_to(self.bars, operation, options)) {
@@ -92,7 +80,6 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         };
         Ok(RunningAggregate {
             current,
-            ops,
             checkpoint,
             tf,
             last_ts,
@@ -154,6 +141,7 @@ impl RunningAggregate {
         tf: TimeFrame,
         tz: &Tz,
         layout: Option<&FoldLayout>,
+        check_i64: Option<&mut CheckI64<'_>>,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let key = [period_key(bars, tf, tz)?];
@@ -162,9 +150,9 @@ impl RunningAggregate {
         let positions = row_positions(bars.height(), &mut scope)?;
         scope.mark_transient();
         let mut mat = MaterializationPlan::new(ROLE, 1);
-        let plan = RunningAggregatePlan::new(&mut mat, bars, &positions, &key, spec)?;
+        let plan = RunningAggregatePlan::new(&mut mat, bars, &positions, &key, spec, &mut scope)?;
         let mut admitted = mat.admit(&mut scope)?;
-        let aggregate = plan.execute(&mut admitted, spec, tf, tz, last_ts, layout, &mut scope)?;
+        let aggregate = plan.execute(&mut admitted, spec, tf, tz, last_ts, layout, check_i64, &mut scope)?;
         admitted.finish();
         drop(positions);
         scope.commit();
@@ -177,32 +165,9 @@ impl RunningAggregate {
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let bar = timed.bar();
-        let width = bar.rows().width();
-        let mut scope = budget.scope();
-        let checkpoint = bar.seed_checkpoint(&mut scope)?;
-        let (plan, slot) = MaterializationPlan::single(
-            "period fold operations",
-            width,
-            BufferKind::RawWords {
-                count: width,
-                elem_bytes: std::mem::size_of::<(usize, usize, CombineOp)>(),
-            },
-        );
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut ops = admitted.alloc_vec(slot, width)?;
-        admitted.finish();
-        ops.extend((0..width).map(|i| {
-            (
-                i,
-                i,
-                bar.operation(i)
-                    .expect("an admitted bar covers its complete schema"),
-            )
-        }));
-        scope.commit();
+        let checkpoint = bar.seed_checkpoint(budget)?;
         Ok(Self {
             current,
-            ops,
             checkpoint,
             tf: timed.time_frame(),
             last_ts: timed.timestamp(),
@@ -217,22 +182,13 @@ impl RunningAggregate {
         &self.checkpoint.layout
     }
 
-    fn ops_bytes(&self) -> u128 {
-        self.ops.capacity() as u128 * size_of::<(usize, usize, CombineOp)>() as u128
-    }
-
     pub(super) fn state_bytes(&self, other: Option<&Self>) -> u128 {
-        self.ops_bytes() + other.map_or(0, Self::ops_bytes)
-            + self.checkpoint.coexisting_bytes(other.map(|aggregate| &aggregate.checkpoint))
+        self.checkpoint.coexisting_bytes(other.map(|aggregate| &aggregate.checkpoint))
     }
 
     pub(super) fn try_stage(&self, budget: &mut volas_core::BudgetScope<'_>) -> Result<Self> {
-        budget.charge_persistent(self.ops.len(), self.ops_bytes(), FORMING_ROLE)?;
-        let mut ops = volas_core::reserve_rows(self.ops.capacity(), "forming operations")?;
-        ops.extend_from_slice(&self.ops);
         Ok(Self {
             current: clone_frame(&self.current, budget, "frame columns")?,
-            ops,
             checkpoint: self.checkpoint.clone(),
             tf: self.tf,
             last_ts: self.last_ts,
@@ -245,7 +201,7 @@ impl RunningAggregate {
         timed: &TimedBar<'_, '_, '_, '_>,
         previous: i64,
         budget: &mut MemoryBudget,
-        mut landing: CheckpointLanding<'_, E>,
+        landing: CheckpointLanding<'_, E>,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
     ) -> std::result::Result<DataFrame, E> {
         if timed.tf != self.tf
@@ -262,14 +218,12 @@ impl RunningAggregate {
         scope.charge_persistent(self.current.width(), row_buf_bytes, "frame columns")?;
         let row_buf = volas_core::reserve_rows(self.current.width(), "frame columns")?;
         scope.mark_transient();
-        let publishes = landing.publishes();
-        if let CheckpointLanding::Reserved(account, _) = &mut landing {
-            account.fixed += self.ops_bytes();
-        }
+        let keeps_charges = landing.retains_enclosing_plan();
         let (raw_peak, raw_retained) = append.quote(&mut scope)?;
+        let layout = self.checkpoint.layout.clone();
         let plan = timed.bar.prepare_checkpoint(
             &mut self.current,
-            &self.ops,
+            layout.operations(),
             &mut self.checkpoint,
             replaces,
         )?;
@@ -290,7 +244,7 @@ impl RunningAggregate {
         )?;
         raw.land();
         self.last_ts = timestamp;
-        if publishes {
+        if keeps_charges {
             scope.commit();
         }
         Ok(self.current.clone_into_vec(row_buf))
@@ -316,7 +270,7 @@ pub(crate) fn materialize_new_period(
     let mut mat = MaterializationPlan::new(ROLE, 2);
     let open_plan = bars.plan_owned_slice(0, 1, &mut mat);
     let labels = GridLabels::new(&mut mat, &key, 1);
-    let row_plan = proof.plan_reduction(&mut mat)?;
+    let row_plan = proof.plan_reduction(&mut mat, budget)?;
     let mut scope = budget.scope();
     let mut admitted = mat.admit(&mut scope)?;
     let name = index_name.map(str::to_owned);
@@ -385,31 +339,19 @@ enum FoldLanding<'a, E> {
 }
 
 impl FormingBar {
-    pub(super) fn reserve_state(
-        &mut self, budget: &mut MemoryBudget, rows: usize, after: u128, peak: u128,
-    ) -> Result<()> {
-        let stage = self.reservation.stage_growth(budget, rows, peak, FORMING_ROLE)?;
-        self.reservation.commit_stage(stage, after, rows, FORMING_ROLE)
-    }
-
     /// Fund the old and proposed state through the publication callback.
     pub(super) fn publish_state_checked<E: From<VolasError>>(
         &mut self,
         next: FormingState,
         output: Option<&DataFrame>,
-        budget: &mut MemoryBudget,
+        mut scope: volas_core::BudgetScope<'_>,
         publish: impl FnOnce(&mut MemoryBudget) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let rows = next.rows();
-        let peak = self.state.allocation_bytes(Some(&next), output, budget)?;
-        let retained = next.allocation_bytes(None, None, budget)?;
-        let mut scope = budget.scope();
-        let stage = self.reservation.stage_growth(&mut scope, rows, peak, FORMING_ROLE)?;
-        let settlement = self.reservation.preflight_stage(stage, retained, rows, FORMING_ROLE)?;
-        publish(&mut scope)?;
-        settlement.publish();
+        let peak = self.state.allocation_bytes(Some(&next), output, &mut scope)?;
+        let retained = next.allocation_bytes(None, None, &mut scope)?;
+        self.reservation.publish_from_scope(scope, rows, peak, retained, FORMING_ROLE, publish)?;
         self.state = next;
-        scope.commit();
         Ok(())
     }
 
@@ -466,22 +408,22 @@ impl FormingBar {
         next: FormingState,
         (row, replaces): (&DataFrame, bool),
         landing: FoldLanding<'_, E>,
-        budget: &mut MemoryBudget,
+        scope: volas_core::BudgetScope<'_>,
     ) -> std::result::Result<(), E> {
         match landing {
-            FoldLanding::Draft => {}
+            FoldLanding::Draft => scope.commit(),
             FoldLanding::Cumulator { reservation, closed } => {
                 let previous = if replaces { None } else { self.current_row() };
                 crate::cumulate::publish_cumulation(
                     closed, previous.map(std::borrow::Cow::Borrowed), &next, Some(&self.state),
-                    reservation, budget,
+                    reservation, scope,
                 )?;
             }
             FoldLanding::Forming => {
-                return self.publish_state_checked(next, Some(row), budget, |_| Ok(()));
+                return self.publish_state_checked(next, Some(row), scope, |_| Ok(()));
             }
             FoldLanding::Batch(publish) => {
-                return self.publish_state_checked(next, Some(row), budget, |scope| {
+                return self.publish_state_checked(next, Some(row), scope, |scope| {
                     publish(row, replaces, scope)
                 });
             }
@@ -517,6 +459,7 @@ impl FormingBar {
             FoldLanding::Draft => (0, 0, 0),
         };
         let untracked_resident = resident.saturating_sub(covered);
+        require_datetime(bar.index(), false, "an open period needs a DatetimeIndex")?;
         let mut scope = budget.scope();
         if row >= bar.height() {
             self.validate_fine_bar(bar, &mut scope)?;
@@ -531,8 +474,7 @@ impl FormingBar {
             let (next_state, new_row) =
                 self.stage_first_bar_inner(&single, grid, &mut scope, check_i64)?;
             drop(single);
-            drop(scope);
-            self.publish_fold_state(next_state, (&new_row, false), landing, budget)?;
+            self.publish_fold_state(next_state, (&new_row, false), landing, scope)?;
             return Ok(FoldOutcome::Updated { row: new_row, replaced_last_fine: false });
         };
 
@@ -564,8 +506,7 @@ impl FormingBar {
             };
             drop(admitted);
             drop(single);
-            drop(scope);
-            self.publish_fold_state(next_state, (&new_row, false), landing, budget)?;
+            self.publish_fold_state(next_state, (&new_row, false), landing, scope)?;
             return Ok(FoldOutcome::RolledOver { closed_key: open_key, new_row });
         }
         if timed.key() != open_key {
@@ -578,30 +519,17 @@ impl FormingBar {
             let mut corrected = clone_frame(bars, &mut scope, "frame columns")?;
             let append = proof.prepare_append(&mut corrected)?;
             let replaced_last_fine = append.replaces();
-            let (agg, out_row) = if replaced_last_fine {
-                append.prepare(&mut scope)?.land();
-                let agg = RunningAggregate::new_in_budget(
-                    &corrected, &self.spec, self.time_frame, &tz, Some(proof.layout()), &mut scope,
-                )?;
-                let out = clone_frame(agg.current(), &mut scope, "frame columns")?;
-                check_row_i64(&out, check_i64)?;
-                (agg, out)
-            } else {
-                let mut agg = RunningAggregate::new_in_budget(
-                    bars, &self.spec, self.time_frame, &tz, Some(proof.layout()), &mut scope,
-                )?;
-                let out = agg.publish_bar_checked(
-                    append, &timed, last_ts, &mut scope, CheckpointLanding::<E>::Draft, check_i64,
-                )?;
-                (agg, out)
-            };
+            append.prepare(&mut scope)?.land();
+            let agg = RunningAggregate::new_in_budget(
+                &corrected, &self.spec, self.time_frame, &tz, Some(proof.layout()), Some(check_i64), &mut scope,
+            )?;
+            let out_row = clone_frame(agg.current(), &mut scope, "frame columns")?;
             let next_state = FormingState::Open {
                 bars: corrected, key: open_key, aggregate: Some(agg),
             };
             drop(admitted);
             drop(single);
-            drop(scope);
-            self.publish_fold_state(next_state, (&out_row, true), landing, budget)?;
+            self.publish_fold_state(next_state, (&out_row, true), landing, scope)?;
             return Ok(FoldOutcome::Updated { row: out_row, replaced_last_fine });
         }
 

@@ -279,7 +279,7 @@ fn unbounded_and_sliced_recursive_rebind_preserves_proofs_and_siblings() {
     live.refresh_cached(None, &mut budget).unwrap();
     assert!(!live.has_stale_computed(), "single refresh_cached(None) must leave 0 stale columns");
     assert!(
-        live.stale_computed_columns(None).is_empty(),
+        live.shared_stale_computed_columns(None).next().is_none(),
         "sibling columns must not be invalidated by rebind"
     );
     live.continuation(&mut volas_core::MemoryBudget::host_default())

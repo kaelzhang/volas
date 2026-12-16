@@ -4,12 +4,12 @@
 
 use pyo3::prelude::*;
 use volas_core::{Column, ColumnIdentity, DType, MemoryBudget, UnaryOp};
+use volas_directive::live::TfDerivation;
 
 use crate::cell_scalar::CellScalar;
 use crate::convert::DecimalPlaces;
 use crate::errors::pyerr;
 use crate::frame::{cells, PyDataFrame};
-use crate::frame_derive::RowSel;
 use crate::frame_window::{PyEwmFrame, PyExpandingFrame, PyRollingFrame};
 use crate::series_support::{select_output_bytes, FillScalar};
 use crate::series_transform::{replacement_key, ReplacedCells};
@@ -74,6 +74,7 @@ impl PyDataFrame {
                     .cloned()
             })
             .collect::<PyResult<_>>()?;
+        drop(source);
         let out = py
             .detach(|| {
                 let mut scope = budget.scope();
@@ -81,7 +82,7 @@ impl PyDataFrame {
                 for (col, col_probes) in df.columns().iter().zip(&probes) {
                     cols.push(col.isin_many(col_probes, &mut scope)?);
                 }
-                let frame = df.same_schema(cols, (**df.index()).clone())?;
+                let frame = df.same_schema(cols, df.index().clone())?;
                 scope.commit();
                 Ok::<_, volas_core::VolasError>(frame)
             })
@@ -96,25 +97,50 @@ impl PyDataFrame {
         value: &Bound<'_, PyAny>,
     ) -> PyResult<PyDataFrame> {
         let mut budget = MemoryBudget::host_default();
-        let df = &self.data_view(&mut budget)?;
-        let operand = CellScalar::of(to_replace)?;
-        let replacement = CellScalar::of(value)?;
-        operand.require_supported()?;
-        replacement.require_supported()?;
-        let mut replaced = ReplacedCells::new(&operand, &replacement);
-        let olds = df
-            .columns()
-            .iter()
-            .map(|c| replaced.matched(c.dtype()))
-            .collect::<PyResult<Vec<_>>>()?;
-        let keys: Vec<_> = olds.iter().map(|old| old.as_ref().map(|o| replacement_key(o, 0))).collect();
-        let cols = df
-            .replace_cells(|pos, col| {
-                let key = &keys[pos];
-                col.plan_replace(move |i| key.as_ref().is_some_and(|k| replacement_key(col, i) == *k), || replaced.written(col.dtype()))
-            })
-            .map_err(pyerr)??;
-        cells(df, cols)
+        self.derive_transformed_in(TfDerivation::Drop, &mut budget, |budget| {
+            let mut scope = budget.scope();
+            let df = &self.data_view(&mut scope)?;
+            let mut preparation = scope.scope();
+            let operand = CellScalar::of(to_replace)?;
+            let replacement = CellScalar::of(value)?;
+            operand.require_supported()?;
+            replacement.require_supported()?;
+            let mut replaced = ReplacedCells::new(&operand, &replacement);
+            let role = "replace column plans";
+            preparation.charge_persistent(df.width(), df.width() as u128 * size_of::<Option<Column>>() as u128, role)
+                .map_err(pyerr)?;
+            let mut olds = volas_core::reserve_rows(df.width(), role).map_err(pyerr)?;
+            for col in df.columns() {
+                olds.push(replaced.matched(col.dtype(), &mut preparation)?);
+            }
+            let mut plans = Vec::new();
+            for (col, old) in df.columns().iter().zip(&olds) {
+                let key = old.as_ref().map(|cell| replacement_key(cell, 0));
+                let plan = col.plan_replace(
+                    move |i| key.as_ref().is_some_and(|k| replacement_key(col, i) == *k),
+                    || replaced.written(col.dtype(), &mut preparation),
+                ).map_err(pyerr)??;
+                if plans.is_empty() {
+                    let bytes = df.width() as u128 * size_of_val(&plan) as u128;
+                    preparation.charge_persistent(df.width(), bytes, role).map_err(pyerr)?;
+                    plans = volas_core::reserve_rows(df.width(), role).map_err(pyerr)?;
+                }
+                plans.push(plan);
+            }
+            let mut plans = plans.into_iter();
+            preparation.mark_transient();
+            let cols = df.replace_cells_in_budget(
+                |_, _| Ok(Ok::<_, PyErr>(plans.next().expect("one plan per column"))),
+                &mut preparation,
+            ).map_err(pyerr)??;
+            drop(plans);
+            drop(olds);
+            drop(replaced);
+            preparation.commit();
+            let out = df.derive_new_series_columns(cols).map_err(pyerr)?;
+            scope.commit();
+            Ok(out)
+        })
     }
     /// Linear interpolation per numeric column. Leading and trailing gaps stay missing.
     pub(crate) fn interpolate(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
@@ -186,11 +212,7 @@ impl PyDataFrame {
         let spec = crate::window::parse_ewm_spec(com, span, halflife, alpha, min_periods, adjust, ignore_na, nan_policy)?;
         Ok(PyEwmFrame {
             frame: self.data_view(&mut MemoryBudget::host_default())?.into_owned(),
-            alpha: spec.alpha,
-            adjust: spec.adjust,
-            clock: spec.clock,
-            nan_policy: spec.nan_policy,
-            min_periods: spec.min_periods,
+            spec,
         })
     }
 
@@ -200,13 +222,13 @@ impl PyDataFrame {
     /// raises `ValueError`.
     #[pyo3(signature = (how = "any"))]
     pub(crate) fn dropna(&self, py: Python<'_>, how: &str) -> PyResult<PyDataFrame> {
-        self.drop_special(py, how, "dropna", |col, row| !col.is_valid(row), Column::na_count)
+        self.drop_special(py, how, "dropna", |col, row| !col.is_valid(row))
     }
 
     /// Drop rows containing valid NaN values.
     #[pyo3(signature = (how = "any"))]
     pub(crate) fn drop_nans(&self, py: Python<'_>, how: &str) -> PyResult<PyDataFrame> {
-        self.drop_special(py, how, "drop_nans", Column::is_nan_at, Column::nan_count)
+        self.drop_special(py, how, "drop_nans", Column::is_nan_at)
     }
 
     /// Identify valid IEEE NaN cells.
@@ -538,7 +560,6 @@ impl PyDataFrame {
     fn drop_special(
         &self, py: Python<'_>, how: &str, operation: &str,
         special: impl Fn(&Column, usize) -> bool + Sync,
-        count: impl Fn(&Column) -> usize + Sync,
     ) -> PyResult<PyDataFrame> {
         if !matches!(how, "any" | "all") {
             return Err(crate::errors::val_err(format!(
@@ -548,21 +569,17 @@ impl PyDataFrame {
         let view = self.read()?;
         py.detach(|| {
             let mut budget = MemoryBudget::host_default();
-            let df = view.frame_in(&mut budget)?;
-            let cols = df.columns();
-            let all = how == "all";
-            if cols.is_empty() || (if all { cols.iter().any(|c| count(c) == 0) }
-                                  else { cols.iter().all(|c| count(c) == 0) }) {
-                return self.derive_rows_in(&view, &RowSel::range(0, view.rows()), &mut budget);
-            }
+            let (start, rows) = view.range();
+            let cols = view.physical().frame().columns();
             let keep = |row| {
-                if all { cols.iter().any(|c| !special(c, row)) }
-                else { cols.iter().all(|c| !special(c, row)) }
+                if cols.is_empty() {
+                    return true;
+                }
+                if how == "all" { cols.iter().any(|c| !special(c, start + row)) }
+                else { cols.iter().all(|c| !special(c, start + row)) }
             };
-            let selected = (0..view.rows()).filter(|&row| keep(row)).count();
-            let mut positions = volas_core::reserve_rows(selected, "filtered frame rows").map_err(pyerr)?;
-            positions.extend((0..view.rows()).filter(|&row| keep(row)));
-            self.derive_rows_in(&view, &RowSel::Positions(positions), &mut budget)
+            let selection = crate::frame_index::filtered_rows(rows, keep, &budget)?;
+            self.derive_rows_in(&view, &selection, &mut budget)
         })
     }
 }

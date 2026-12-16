@@ -107,7 +107,8 @@ impl AnchorStore {
 
     /// Admit a directory header while the directory and its banks are resident.
     fn shared_owner(self, budget: &mut MemoryBudget) -> Result<StateShare<Self>> {
-        budget.share_state("retained anchor directory", self.index().retained_bytes()?, self)
+        let resident = self.index().retained_bytes(budget)?;
+        budget.share_state("retained anchor directory", resident, self)
     }
 
     fn descriptor_bytes(&self) -> u128 {
@@ -131,7 +132,7 @@ impl AnchorStore {
         let len = self.chunks.len();
         let count = if additional == 0 { len } else { self.grown_capacity(len.saturating_add(additional)) };
         let (mut plan, existing, resident) = self.directory_plan(
-            "copied anchor directory", count, resident + share_bytes::<Self>() as u128,
+            "copied anchor directory", count, resident + share_bytes::<Self>() as u128, budget,
         )?;
         let directory = plan.push(
             BufferKind::RawWords { count, elem_bytes: size_of::<AnchorChunk>() },
@@ -146,9 +147,9 @@ impl AnchorStore {
         Ok(Self { chunks: ChunkDirectory::Heap(chunks), grid: self.grid, len: self.len, stride: self.stride })
     }
 
-    fn directory_plan(&self, role: &'static str, count: usize, resident: u128) -> Result<(MaterializationPlan, PlanSlot, u128)> {
+    fn directory_plan(&self, role: &'static str, count: usize, resident: u128, budget: &mut MemoryBudget) -> Result<(MaterializationPlan, PlanSlot, u128)> {
         let mut plan = MaterializationPlan::new(role, count);
-        let resident = resident + self.index().retained_bytes()?;
+        let resident = resident + self.index().retained_bytes(budget)?;
         let existing = plan.push(
             BufferKind::Overhead { bytes: resident },
             SharingMode::Owned,
@@ -218,7 +219,7 @@ impl AnchorStore {
     fn prepare_chunks(&self, count: usize, resident: u128, budget: &mut MemoryBudget) -> Result<Option<Vec<AnchorChunk>>> {
         if count <= self.chunks.capacity() { return Ok(None); }
         let capacity = self.grown_capacity(count);
-        let (mut plan, existing, resident) = self.directory_plan("anchor directory", count, resident)?;
+        let (mut plan, existing, resident) = self.directory_plan("anchor directory", count, resident, budget)?;
         let next = plan.push(
             BufferKind::Overhead { bytes: capacity as u128 * size_of::<AnchorChunk>() as u128 },
             SharingMode::Owned, Lifetime::Transient { stage: 0 },
@@ -239,6 +240,7 @@ impl AnchorStore {
         self.chunks.append(old);
     }
 
+    #[cfg(test)]
     fn from_reference(point: CheckpointRef) -> Self {
         let at = point.position();
         let grid = (at % ANCHOR_SPACING == ANCHOR_SPACING - 1).then_some(at);
@@ -262,7 +264,7 @@ impl AnchorStore {
         let bank_bytes = bank_count as u128 * share_bytes::<CheckpointBank>() as u128
             + bank_points as u128 * size_of::<Checkpoint>() as u128;
         let resident = resident.saturating_add(points.capacity() as u128 * size_of::<Checkpoint>() as u128)
-            .saturating_add(if staged { 0 } else { points_resident(points.iter(), true)? });
+            .saturating_add(if staged { 0 } else { points_resident(points.iter(), true, budget)? });
         let role = "anchor checkpoint banks";
         let workspace = anchor_workspace_in(role, len, resident, directory, budget)?;
         if len == 1 {
@@ -336,7 +338,7 @@ impl AnchorStore {
         &mut self, mut incoming: Self, budget: &mut MemoryBudget, track_live: bool, detached: u128,
         commit: impl FnOnce(u128) -> Result<T>,
     ) -> Result<T> {
-        let incoming_bytes = incoming.index().retained_bytes()?;
+        let incoming_bytes = incoming.index().retained_bytes(budget)?;
         if self.len == 0 {
             let result = commit(incoming_bytes + detached)?;
             *self = incoming;
@@ -347,7 +349,7 @@ impl AnchorStore {
         let replacement_bytes = replacement.as_ref().map_or(0, |next| {
             next.capacity() as u128 * size_of::<AnchorChunk>() as u128
         });
-        let live = if track_live { self.index().retained_bytes()? + incoming_bytes + detached + replacement_bytes } else { 0 };
+        let live = if track_live { self.index().retained_bytes(budget)? + incoming_bytes + detached + replacement_bytes } else { 0 };
         let result = commit(live)?;
         if let Some(next) = replacement {
             self.install_directory(next);
@@ -392,7 +394,8 @@ impl Publication {
             Self::Open(store) => {
                 let (_, resident) = footprint(&data)?;
                 let header = StateShare::<AnchorStore>::cold_allocation_layout().size() as u128;
-                let mut directory = budget.share_state("anchor directory", store.index().retained_bytes()? + resident, AnchorStore::default())?;
+                let live = store.index().retained_bytes(budget)? + resident;
+                let mut directory = budget.share_state("anchor directory", live, AnchorStore::default())?;
                 let result = commit(store, data, header, budget)?;
                 *directory.get_mut().expect("prepared anchor directory") = std::mem::take(store);
                 *self = Self::Shared(directory);
@@ -407,7 +410,8 @@ impl Publication {
                 let old_directory = shared.get().chunks.heap_capacity() as u128 * size_of::<AnchorChunk>() as u128
                     + shared.allocated_header_bytes() as u128;
                 let header = StateShare::<AnchorStore>::cold_allocation_layout().size() as u128;
-                let mut directory = budget.share_state("anchor directory", replacement.index().retained_bytes()? + resident + old_directory, AnchorStore::default())?;
+                let live = replacement.index().retained_bytes(budget)? + resident + old_directory;
+                let mut directory = budget.share_state("anchor directory", live, AnchorStore::default())?;
                 let result = commit(&mut replacement, data, old_directory + header, budget)?;
                 *directory.get_mut().expect("prepared anchor directory") = replacement;
                 *self = Self::Shared(directory);
@@ -446,8 +450,8 @@ fn bank_sizes(mut points: &[Checkpoint]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-fn points_resident<'a>(points: impl Iterator<Item = &'a Checkpoint>, distinct_proofs: bool) -> Result<u128> {
-    let mut memory = CheckpointMemory::new(None);
+fn points_resident<'a>(points: impl Iterator<Item = &'a Checkpoint>, distinct_proofs: bool, budget: &MemoryBudget) -> Result<u128> {
+    let mut memory = CheckpointMemory::new(budget, None);
     memory.distinct_proofs = distinct_proofs;
     for point in points {
         memory.point(point);
@@ -492,7 +496,7 @@ fn merge_snapshots(a: AnchorSnapshot, b: AnchorSnapshot, budget: &mut MemoryBudg
         left.extend(right, budget)?;
     } else {
         let count = left.len + right.len;
-        let resident = left.index().retained_bytes()? + right.index().retained_bytes()?;
+        let resident = left.index().retained_bytes(budget)? + right.index().retained_bytes(budget)?;
         let workspace = anchor_workspace_in("selected anchor directory", count, resident,
             count as u128 * (size_of::<CheckpointRef>() + size_of::<AnchorChunk>()) as u128, budget)?;
         let mut points = workspace.alloc_vec(count, 0)?;
@@ -610,9 +614,12 @@ impl Anchors {
             snapshot.detached_credit = Some(credit.clone());
             return Ok(snapshot);
         }
-        let mut funded = CheckpointMemory::new(Some(budget));
-        snapshot.visit_allocations(&mut funded, false);
-        let bytes = snapshot.resident_bytes()?.saturating_sub(funded.total()?);
+        let funded = {
+            let mut memory = CheckpointMemory::new(budget, Some(budget));
+            snapshot.visit_allocations(&mut memory, false);
+            memory.total()?
+        };
+        let bytes = snapshot.resident_bytes(budget)?.saturating_sub(funded);
         let reservation = MemoryReservation::try_reserve(budget, frozen.len(), bytes, "detached anchor directory")?;
         snapshot.detached_credit = Some(budget.share_state("detached anchor holder", 0, reservation)?);
         Ok(snapshot)

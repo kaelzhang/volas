@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn style_and_repeat() {
+    fn repeat_uses_kleene_truth_and_rejects_a_zero_window() {
         use volas_core::{Column, MemoryBudget};
         let (t, f) = (Some(true), Some(false));
         let run = |vals: &[Option<bool>], k: usize| {
@@ -180,7 +180,13 @@ mod tests {
         assert_eq!(run(&[t, t, t, f], 2), vec![None, t, t, f]);
         assert_eq!(run(&[f, t, None, t], 2), vec![f, f, None, None]);
         assert_eq!(run(&[t, None], 1), vec![t, None]);
-        assert_eq!(run(&[t, f], 0), vec![None, None]); // no window
+        let mut budget = MemoryBudget::host_default();
+        let col = Column::bool_from_options(vec![t, f]);
+        assert!(matches!(
+            crate::indicators::repeat(&col, 0, &mut budget),
+            Err(volas_core::VolasError::Value(message)) if message == "rolling window must be >= 1"
+        ));
+        assert_eq!(budget.committed(), 0);
     }
 
     #[test]
@@ -225,7 +231,7 @@ mod tests {
     /// Zero-denominator / flat-data branches (no range, no variance, no directional
     /// movement) — the `… == 0 { 0.0 }` fall-backs that real price series never reach.
     #[test]
-    fn flat_data_zero_denominator_branches() {
+    fn flat_data_produces_zero_for_undefined_indicator_ratios() {
         const N: usize = 40;
         let opt = prop_options();
         let f_vec = vec![100.0; N]; // perfectly flat OHLC: every range / variance is 0

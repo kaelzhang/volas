@@ -24,16 +24,18 @@ fn equivalent_offset_prefixes_do_not_repeat_the_same_parse() {
     // +00 / 1 and +0 / 01 produce identical offset and minute fields.
     let parser_format = format!("{}X", "%#z%M".repeat(groups));
     let input = format!("{}Y", "+001".repeat(groups));
-    let parser = datetime::Strptime::new(&parser_format);
-    let (result, calls, _) = measure(|| parser.parse(&input, &Tz::Utc));
+    let budget = volas_core::MemoryBudget::host_default();
+    let parser = datetime::Strptime::new_in_budget(&parser_format, &budget).unwrap();
+    let (result, calls, _) = measure(|| parser.parse_in_budget(&input, &Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget));
     assert!(matches!(result, Err(volas_core::VolasError::Value(_))));
     assert!(calls <= groups * 10 + 8, "{calls} allocations for {groups} equivalent groups");
 }
 
 #[test]
 fn a_minutes_offset_before_a_separator_is_parsed_once() {
-    let parser = datetime::Strptime::new("%z %F");
-    let (ns, calls, _) = measure(|| parser.parse("+0100 1970-01-01", &Tz::Utc).unwrap());
+    let budget = volas_core::MemoryBudget::host_default();
+    let parser = datetime::Strptime::new_in_budget("%z %F", &budget).unwrap();
+    let (ns, calls, _) = measure(|| parser.parse_in_budget("+0100 1970-01-01", &Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget).unwrap().unwrap());
     assert_eq!(ns, -3_600_000_000_000);
     assert_eq!(calls, 0);
 }
@@ -47,28 +49,37 @@ fn numeric_formatting_has_no_field_allocations() {
 
 #[test]
 fn compiled_formats_allocate_only_final_text_and_parsing_allocates_nothing() {
-    let formatter = datetime::Strftime::new("%F %T");
-    let parser = datetime::Strptime::new("%F %T");
+    let formatter = datetime::Strftime::new_in_budget("%F %T", &volas_core::MemoryBudget::host_default()).unwrap();
+    let budget = volas_core::MemoryBudget::host_default();
+    let parser = datetime::Strptime::new_in_budget("%F %T", &budget).unwrap();
     for ns in [0, 1_234_000_000, i64::MAX, i64::MIN + 1_000_000_000] {
         let (text, calls, _) = measure(|| formatter.format(ns, &Tz::Utc).unwrap());
         assert_eq!(calls, 1, "{text}");
-        let (got, calls, _) = measure(|| parser.parse(&text, &Tz::Utc).unwrap());
-        assert_eq!(got, datetime::parse_ns_format(&text, "%F %T").unwrap());
+        let (got, calls, _) = measure(|| parser.parse_in_budget(&text, &Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget).unwrap().unwrap());
+        assert_eq!(got, explicit_utc(&text, "%F %T").unwrap());
+        assert_eq!(got, ns.div_euclid(1_000_000_000) * 1_000_000_000);
         assert_eq!(calls, 0);
     }
 }
 
 #[test]
 fn zone_fields_write_into_the_final_text_buffer() {
-    let fmt = datetime::Strftime::new("%Z|%z|%:z|%::z|%:::z");
+    let fmt = datetime::Strftime::new_in_budget("%Z|%z|%:z|%::z|%:::z", &volas_core::MemoryBudget::host_default()).unwrap();
     for tz in [Tz::Naive, Tz::Utc, Tz::Offset(-19_270), Tz::parse("America/New_York").unwrap()] {
         let (_, calls, _) = measure(|| fmt.format(0, &tz).unwrap());
         // The longest output may grow once; neither zone field allocates a String.
         assert!(calls <= 2, "{tz:?}: {calls}");
     }
-    let fmt = datetime::Strftime::new("%Z");
+    let fmt = datetime::Strftime::new_in_budget("%Z", &volas_core::MemoryBudget::host_default()).unwrap();
     for tz in [Tz::Utc, Tz::Offset(-19_270), Tz::parse("America/New_York").unwrap()] {
         let (_, calls, _) = measure(|| fmt.format(0, &tz).unwrap());
         assert_eq!(calls, 1);
     }
+}
+
+fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
+    let budget = volas_core::MemoryBudget::host_default();
+    Ok(volas_core::datetime::Strptime::new_in_budget(format, &budget)?
+        .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget)?
+        .expect("strict explicit parse yields an instant"))
 }

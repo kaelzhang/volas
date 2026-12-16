@@ -166,7 +166,7 @@ fn live_frame_append_cell_write_drop_and_compact_preserve_invariants() {
         .expect("install");
     live.set_window(WindowState::new(2, 2).expect("window"));
     assert!(live.is_computed("ema:3"));
-    assert_eq!(live.data_frame().expect("data").width(), 2);
+    assert_eq!(live.data_frame_in(&mut volas_core::MemoryBudget::host_default()).expect("data").width(), 2);
 
     let extra = DataFrame::new(
         vec!["close".into(), "volume".into()],

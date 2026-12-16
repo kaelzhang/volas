@@ -4,6 +4,7 @@ mod fixtures;
 pub(super) use fixtures::{capture_batch, capture_checked};
 use super::*;
 use volas_core::IndexKind;
+use crate::fold_input::FoldLayout;
 use crate::cumulate_fold_invariants::{admit_fold_rows, land_checkpoint, layout_for, reduce_first_bar};
 use volas_core::{CombineOp, ReductionOptions};
 
@@ -41,7 +42,7 @@ fn running_aggregate_rejects_a_foreign_grid_and_replaces_only_the_latest_tick() 
     let mut open = vol_bar(0, 1.);
     let spec = AggSpec::ohlcv();
     let mut budget = MemoryBudget::host_default();
-    let mut agg = RunningAggregate::new_in_budget(&open, &spec, TimeFrame::Min5, &Tz::Utc, None, &mut budget).unwrap();
+    let mut agg = RunningAggregate::new_in_budget(&open, &spec, TimeFrame::Min5, &Tz::Utc, None, None, &mut budget).unwrap();
     let first_revision = vol_bar(0, 4.);
     let mut first_layout = None;
     let first = admit_fold_rows(&mut first_layout, &open, &first_revision, CombineOp::Sum, ReductionOptions::default()).unwrap();
@@ -55,7 +56,7 @@ fn running_aggregate_rejects_a_foreign_grid_and_replaces_only_the_latest_tick() 
     ).unwrap();
     assert_eq!(revised.columns()[0].get_f64(0), 4.);
     let mut open = vol_bar(0, 1.);
-    let mut agg = RunningAggregate::new_in_budget(&open, &spec, TimeFrame::Min5, &Tz::Utc, None, &mut budget).unwrap();
+    let mut agg = RunningAggregate::new_in_budget(&open, &spec, TimeFrame::Min5, &Tz::Utc, None, None, &mut budget).unwrap();
 
     let layout = layout_for(&open, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
     let rows = vol_bar(MIN, 2.);
@@ -107,14 +108,14 @@ fn prepare_checkpoint_rejects_mismatched_previous_or_ops() {
     let input = admit_fold_rows(&mut cache, &before, &src, op, ReductionOptions::default()).unwrap();
     let bar = input.bar().unwrap();
     for mut bad_target in [make("y", vec![1]), make("x", vec![1, 2])] {
-        assert!(bar.prepare_checkpoint(&mut bad_target, &ops, &mut checkpoint, false).is_err());
+        assert!(bar.prepare_checkpoint(&mut bad_target, ops, &mut checkpoint, false).is_err());
     }
-    assert!(bar.prepare_checkpoint(&mut target, &[], &mut checkpoint, false).is_err());
+    assert!(bar.prepare_checkpoint(&mut target, std::iter::empty::<(usize, usize, CombineOp)>(), &mut checkpoint, false).is_err());
     assert!(target.equals(&before));
 }
 
 #[test]
-fn from_current_respects_passed_budget_for_ops_storage() {
+fn from_current_reuses_admitted_operations_and_charges_the_checkpoint() {
     let ncols = 64;
     let names: Vec<String> = (0..ncols).map(|i| format!("c_{i}")).collect();
     let cols: Vec<Column> = (0..ncols).map(|_| Column::f64(vec![1.0])).collect();
@@ -130,24 +131,33 @@ fn from_current_respects_passed_budget_for_ops_storage() {
     let proof = admitted.bar().unwrap();
     let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
 
-    // Measure checkpoint bytes alone.
+    // The typed layout owns the operations. Seeding an aggregate reuses it.
+    let operation_bytes = ncols * size_of::<(volas_core::DType, CombineOp)>()
+        + volas_core::materialization::state::share_bytes::<Vec<(volas_core::DType, CombineOp)>>();
+    let mut tight_layout = MemoryBudget::with_cap(Some(operation_bytes as u64 - 1));
+    assert!(matches!(
+        FoldLayout::new_in_budget(&bar, |_| CombineOp::Sum, ReductionOptions::default(), &mut tight_layout),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight_layout.committed(), 0);
+    let mut exact_layout = MemoryBudget::with_cap(Some(operation_bytes as u64));
+    FoldLayout::new_in_budget(&bar, |_| CombineOp::Sum, ReductionOptions::default(), &mut exact_layout).unwrap();
+    assert_eq!(exact_layout.committed(), operation_bytes as u128);
+
     let mut cp_budget = MemoryBudget::host_default();
     let _cp = proof.seed_checkpoint(&mut cp_budget).unwrap();
     let checkpoint_bytes = cp_budget.committed() as u64;
-    let ops_bytes = (ncols * std::mem::size_of::<(usize, usize, CombineOp)>()) as u64;
-
-    // Budget that covers checkpoint only (not ops) must be rejected without leaking committed bytes.
-    let mut tight = MemoryBudget::with_cap(Some(checkpoint_bytes));
-    let err = RunningAggregate::from_current(bar.clone(), &timed, &mut tight)
-        .err()
-        .expect("from_current must charge ops storage against the passed budget");
-    assert!(matches!(err, VolasError::Memory(_)), "{err}");
+    let mut tight = MemoryBudget::with_cap(Some(checkpoint_bytes - 1));
+    assert!(matches!(
+        RunningAggregate::from_current(bar.try_clone().unwrap(), &timed, &mut tight),
+        Err(VolasError::Memory(_))
+    ));
     assert_eq!(tight.committed(), 0);
 
-    // Budget covering checkpoint + ops must succeed and account for both.
-    let mut exact = MemoryBudget::with_cap(Some(checkpoint_bytes + ops_bytes));
-    RunningAggregate::from_current(bar.clone(), &timed, &mut exact).unwrap();
-    assert_eq!(exact.committed() as u64, checkpoint_bytes + ops_bytes);
+    let mut exact = MemoryBudget::with_cap(Some(checkpoint_bytes));
+    let aggregate = RunningAggregate::from_current(bar.try_clone().unwrap(), &timed, &mut exact).unwrap();
+    assert!(aggregate.current().equals(&bar));
+    assert_eq!(exact.committed(), checkpoint_bytes as u128);
 }
 
 #[test]
@@ -198,7 +208,7 @@ fn check_mapped_fold_checkpoint(replace: bool) {
     let plan = bar
         .prepare_checkpoint(
             &mut current,
-            &[(0, 0, CombineOp::Sum)],
+            [(0, 0, CombineOp::Sum)],
             &mut checkpoint,
             replace,
         )
@@ -262,7 +272,7 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
     let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
-        .prepare_checkpoint(&mut current, &ops, &mut checkpoint, true)
+        .prepare_checkpoint(&mut current, ops, &mut checkpoint, true)
         .unwrap();
     land_checkpoint(plan, &mut tight, |_| Ok(())).unwrap();
     assert!(
@@ -278,7 +288,7 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
     let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
-        .prepare_checkpoint(&mut current, &ops, &mut checkpoint, true)
+        .prepare_checkpoint(&mut current, ops, &mut checkpoint, true)
         .unwrap();
     land_checkpoint(plan, &mut tight, |_| Ok(())).unwrap();
     assert!(
@@ -319,7 +329,7 @@ fn refold_keep_new_bar_does_not_overreserve_incoming_string() {
     let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
-        .prepare_checkpoint(&mut current, &ops, &mut checkpoint, false)
+        .prepare_checkpoint(&mut current, ops, &mut checkpoint, false)
         .unwrap();
     land_checkpoint(plan, &mut tight, |_| Ok(())).unwrap();
     assert!(
@@ -357,7 +367,7 @@ fn checkpoint_refold_publishes_target_without_second_admission_or_dead_payload()
     let plan = bar
         .prepare_checkpoint(
             &mut current,
-            &[(0, 0, CombineOp::Replace)],
+            [(0, 0, CombineOp::Replace)],
             &mut checkpoint,
             true,
         )

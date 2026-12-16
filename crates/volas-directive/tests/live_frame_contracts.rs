@@ -2,7 +2,6 @@
 mod checkpoints;
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use volas_core::{
     CellWrite, Column, DType, DataFrame, Index, IndexKind, Label, MemoryBudget, Scalar, Tz,
@@ -69,7 +68,7 @@ fn set_states(
 }
 
 fn meta_of(live: &LiveFrame, name: &str) -> ComputedMeta {
-    live.computed_columns().into_iter().find(|(n, _)| n == name).unwrap().1
+    live.computed_entries().find(|(n, _)| *n == name).unwrap().1.clone()
 }
 
 fn stale_last_row() -> LiveFrame {
@@ -103,7 +102,7 @@ fn a_replaced_last_row_restores_the_state_before_it() {
         (state_words(&meta_of(&df, "close").state), state_words(&meta_of(&df, "close").state_before_last)),
         (Some(vec![8.0]), None)
     );
-    assert_eq!(df.computed_resume_state("close"), Some((&[8.0][..], 0)));
+    assert_eq!(df.computed_resume_buffer("close").and_then(|state| state.words().map(|words| (words, df.origin()))), Some((&[8.0][..], 0)));
     // Already stale at row 9: replacing again leaves state unchanged.
     df.append_folded(&bar, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(state_words(&meta_of(&df, "close").state), Some(vec![8.0]));
@@ -146,7 +145,7 @@ fn a_slice_carries_both_states_together() {
         (state_words(&meta_of(&tail, "close").state), state_words(&meta_of(&tail, "close").state_before_last)),
         (Some(vec![9.0]), Some(vec![8.0]))
     );
-    assert_eq!(tail.computed_resume_state("close"), Some((&[9.0][..], 5)));
+    assert_eq!(tail.computed_resume_buffer("close").and_then(|state| state.words().map(|words| (words, tail.origin()))), Some((&[9.0][..], 5)));
     let last_two = df.slice_rows(8, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(state_words(&meta_of(&last_two, "close").state_before_last), Some(vec![8.0]));
     let last_one = {
@@ -171,7 +170,7 @@ fn a_slice_carries_both_states_together() {
     let m = meta_of(&after, "close");
     assert_eq!((m.valid_rows, state_words(&m.state), state_words(&m.state_before_last)), (0, None, None));
     // The history behind a carried column is kept: past warm-up from the first row.
-    assert_eq!(df.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_columns().len(), 1);
+    assert_eq!(df.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_entries().count(), 1);
     assert_eq!(df.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap().lead_rows(), 3);
     assert!(meta_of(&df.slice_rows(8, 10, &mut volas_core::MemoryBudget::host_default()).unwrap(), "close").warm(8));
 }
@@ -195,7 +194,7 @@ fn a_state_of_another_row_is_never_resumed() {
             source_binding: sb,
         },
      &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert_eq!(df.computed_resume_state("close"), None);
+    assert_eq!(df.computed_resume_buffer("close").and_then(|state| state.words().map(|words| (words, df.origin()))), None);
     let mut got = None;
     df.advance_computed_in("close", &mut volas_core::MemoryBudget::host_default(), |frame, session| {
         got = session.step_words(frame, |_, _, _, _| Ok(Some(Scalar::F64(1.0))))?;
@@ -216,7 +215,7 @@ fn a_state_of_another_row_is_never_resumed() {
             source_binding: sb2,
         },
      &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert_eq!(df.computed_resume_state("close"), Some((&[10.0][..], 0)));
+    assert_eq!(df.computed_resume_buffer("close").and_then(|state| state.words().map(|words| (words, df.origin()))), Some((&[10.0][..], 0)));
 }
 
 #[test]
@@ -327,7 +326,7 @@ fn append_refuses_to_grow_past_the_last_absolute_position() {
 fn computed_tail_update_and_dtype_guard() {
     let mut df = LiveFrame::new(sample_df()).unwrap();
     checkpoints::publish_fixture(&mut df, "a", dummy_ast(), reach(1, 0, 1, History::Window)).unwrap();
-    assert_eq!(df.computed_columns().len(), 1);
+    assert_eq!(df.computed_entries().count(), 1);
     // Overwrite the tail of the F64 column "a" with an F64 tail.
     let sb = binding_for(&df, "a", df.origin() + 3);
     df.publish_computed_in(
@@ -458,7 +457,7 @@ fn replacement_before_an_unmaterializable_tail_preserves_write_metadata() {
     ).unwrap();
     let before_stale = target.is_stale_by_write();
     assert!(before_stale);
-    let before_index = Arc::clone(target.frame().index());
+    let before_index = target.frame().index().clone();
     let rows = DataFrame::new(
         vec![],
         vec![],
@@ -466,7 +465,7 @@ fn replacement_before_an_unmaterializable_tail_preserves_write_metadata() {
     ).unwrap();
     assert!(matches!(target.append_rows(&rows, &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Value(m)) if m.contains("a frame holds at most")));
     assert_eq!(target.is_stale_by_write(), before_stale);
-    assert!(Arc::ptr_eq(target.frame().index(), &before_index));
+    assert!(target.frame().index().ptr_eq(&before_index));
     assert_eq!(target.height(), len);
 }
 
@@ -477,9 +476,9 @@ fn slice_data_drops_computed_carry() {
     ).unwrap();
     checkpoints::publish_fixture(&mut df, "close", dummy_ast(), reach(11, 0, 11, History::Window)).unwrap();
     set_states(&mut df, "close", Some(vec![42.0]), None).unwrap();
-    assert_eq!(df.slice_rows(40, 60, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_columns().len(), 1);
+    assert_eq!(df.slice_rows(40, 60, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_entries().count(), 1);
     let data = LiveFrame::new(df.frame().slice_data(40, 60).unwrap()).unwrap();
-    assert!(data.computed_columns().is_empty());
+    assert!(data.computed_entries().next().is_none());
     assert_eq!(data.height(), 20);
     assert_eq!(data.frame().column("close").unwrap().get_f64(0), 40.0);
 }
@@ -493,20 +492,20 @@ fn slice_keeps_computed_with_history_before_short_selections() {
     set_states(&mut df, "close", Some(vec![42.0]), None).unwrap();
 
     let keep = df.slice_rows(40, 60, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert_eq!(keep.computed_columns().len(), 1);
+    assert_eq!(keep.computed_entries().count(), 1);
     assert_eq!(meta_of(&keep, "close").valid_rows, 20);
     assert_eq!(state_words(&meta_of(&keep, "close").state), Some(vec![42.0]));
 
     let tail = df.slice_rows(0, 50, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert_eq!(tail.computed_columns().len(), 1);
+    assert_eq!(tail.computed_entries().count(), 1);
     assert_eq!(state_words(&meta_of(&tail, "close").state), None);
 
     let too_short = df.slice_rows(55, 60, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert_eq!(too_short.computed_columns().len(), 1);
+    assert_eq!(too_short.computed_entries().count(), 1);
     assert_eq!(too_short.lead_rows(), 12);
 
     checkpoints::publish_fixture(&mut df, "close", dummy_ast(), reach(11, 0, 12, History::Window)).unwrap();
-    assert_eq!(df.slice_rows(49, 60, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_columns().len(), 1);
+    assert_eq!(df.slice_rows(49, 60, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_entries().count(), 1);
     assert_eq!(df.slice_rows(49, 60, &mut volas_core::MemoryBudget::host_default()).unwrap().lead_rows(), 12);
     assert_eq!(meta_of(&df.slice_rows(48, 60, &mut volas_core::MemoryBudget::host_default()).unwrap(), "close").reach.continuation, 12);
 }
@@ -515,12 +514,12 @@ fn slice_keeps_computed_with_history_before_short_selections() {
 fn write_cells_drops_computed_status() {
     let mut df = LiveFrame::new(sample_df()).unwrap();
     checkpoints::publish_fixture(&mut df, "a", dummy_ast(), reach(1, 0, 1, History::Window)).unwrap();
-    assert_eq!(df.computed_columns().len(), 1);
+    assert_eq!(df.computed_entries().count(), 1);
     df.apply_cell_writes(
         vec![CellWrite { col: 0, rows: vec![0], values: Column::f64(vec![7.0]), }],
         &mut MemoryBudget::host_default(),
     ).unwrap();
-    assert!(df.computed_columns().is_empty());
+    assert!(df.computed_entries().next().is_none());
 }
 
 #[test]
@@ -631,7 +630,7 @@ fn a_projection_keeps_the_rows_and_the_listed_columns_as_data() {
     let p = LiveFrame::new(tail.project(&["ema".into(), "close".into()], 0, tail.height(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert_eq!((p.is_computed("ema"), p.frame().has_column("ma")), (false, false));
     assert!(p.frame().column("ema").unwrap().equals(tail.frame().column("ema").unwrap()));
-    assert!(p.computed_columns().is_empty() && p.lead_rows() == 0);
+    assert!(p.computed_entries().next().is_none() && p.lead_rows() == 0);
     assert!(tail.project(&["nope".into()], 0, tail.height(), &mut volas_core::MemoryBudget::host_default()).is_err());
     let twice = tail.project(&["close".into(), "close".into()], 0, tail.height(), &mut volas_core::MemoryBudget::host_default()).unwrap_err();
     assert!(twice.to_string().contains("duplicate column name \"close\""));
@@ -646,7 +645,7 @@ fn a_time_zone_change_is_a_new_series() {
     ).unwrap();
     let mut df = LiveFrame::new(raw).unwrap();
     checkpoints::publish_fixture(&mut df, "ma", dummy_ast(), reach(1, 0, 1, History::Window)).unwrap();
-    let data = df.data_frame().unwrap();
+    let data = df.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut budget = volas_core::MemoryBudget::host_default();
     let utc = data.tz_localize(Some(Tz::Utc), &mut budget).unwrap();
     assert_eq!((utc.names(), utc.index().tz()), (&["close".to_string()][..], Tz::Utc));
@@ -661,26 +660,26 @@ fn a_time_zone_change_is_a_new_series() {
 #[test]
 fn every_other_derivation_is_a_new_series_of_the_data_columns() {
     let tail = schema_frame(10).slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let data_df = tail.data_frame().unwrap();
+    let data_df = tail.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let data = ["close".to_string()];
     let renamed = LiveFrame::new(
-        data_df.rename(&HashMap::from([("close".into(), "px".into()), ("ema".into(), "e".into()),])).unwrap(),
+        data_df.rename_in_budget(&HashMap::from([("close".into(), "px".into()), ("ema".into(), "e".into()),]), &mut volas_core::MemoryBudget::host_default()).unwrap(),
     ).unwrap();
     assert_eq!((renamed.frame().names(), renamed.origin()), (&["px".to_string()][..], 0));
-    let cast = LiveFrame::new(data_df.astype(&HashMap::from([("close".into(), DType::F32)])).unwrap()).unwrap();
+    let cast = LiveFrame::new(data_df.cast_columns(&[(data_df.require_column_pos("close").unwrap(), volas_core::CastTarget::DType(DType::F32))], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert_eq!((cast.frame().names(), cast.frame().columns()[0].dtype()), (&data[..], DType::F32));
-    assert!(data_df.astype(&HashMap::from([("ema".into(), DType::F32)])).is_err());
-    let reset = LiveFrame::new(data_df.reset_index(Some("i")).unwrap()).unwrap();
+    assert!(data_df.require_column_pos("ema").is_err());
+    let reset = LiveFrame::new(data_df.reset_index_in_budget(Some("i"), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert_eq!(reset.frame().names(), &["i".to_string(), "close".to_string()]);
     assert_eq!(reset.frame().column("i").unwrap().as_i64().unwrap(), &[7, 8, 9]);
-    assert!(data_df.reset_index(Some("close")).is_err());
-    assert_eq!(data_df.reset_index(None).unwrap().names(), &data[..]);
-    let indexed = LiveFrame::new(reset.frame().set_index("i").unwrap()).unwrap();
+    assert!(data_df.reset_index_in_budget(Some("close"), &mut volas_core::MemoryBudget::host_default()).is_err());
+    assert_eq!(data_df.reset_index_in_budget(None, &mut volas_core::MemoryBudget::host_default()).unwrap().names(), &data[..]);
+    let indexed = LiveFrame::new(reset.frame().set_index_in_budget("i", &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert_eq!((indexed.frame().names(), indexed.frame().index().name()), (&data[..], Some("i")));
-    assert!(data_df.set_index("ema").is_err());
-    assert!(data_df.set_index("nope").is_err());
+    assert!(data_df.set_index_in_budget("ema", &mut volas_core::MemoryBudget::host_default()).is_err());
+    assert!(data_df.set_index_in_budget("nope", &mut volas_core::MemoryBudget::host_default()).is_err());
     assert!(data_df.with_labels(&Column::i64(vec![1, 2]), Tz::Naive, None).is_err());
-    for df in [renamed, cast, reset, indexed] { assert!(df.computed_columns().is_empty() && df.lead_rows() == 0); }
+    for df in [renamed, cast, reset, indexed] { assert!(df.computed_entries().next().is_none() && df.lead_rows() == 0); }
 }
 
 #[test]
@@ -691,7 +690,7 @@ fn public_projection_owns_coordinates_but_internal_data_view_keeps_them() {
     let public = LiveFrame::new(tail.project(&names, 1, 3, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert_eq!(public.origin(), 0);
     assert_eq!(public.frame().index().label_at(0), tail.frame().index().label_at(1));
-    assert!(public.computed_columns().is_empty() && public.lead_rows() == 0);
+    assert!(public.computed_entries().next().is_none() && public.lead_rows() == 0);
     assert!(public.frame().column("ema").unwrap().equals(&tail.frame().column("ema").unwrap().slice(1, 3).unwrap()));
     assert_eq!(LiveFrame::new(tail.project(&names, 0, 3, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap().origin(), 0);
     assert_eq!(tail.project(&names, 20, 1, &mut volas_core::MemoryBudget::host_default()).unwrap().height(), 0);
@@ -772,7 +771,7 @@ fn range_append_column_capacity_error_preserves_frame_and_caches() {
     assert!(matches!(result, Err(VolasError::Overflow(_))), "{result:?}");
     assert!(target.frame().equals(&before));
     assert_eq!((target.height(), target.frame().index().len()), (1, 1));
-    assert!(Arc::ptr_eq(target.frame().index(), before.index()));
+    assert!(target.frame().index().ptr_eq(before.index()));
     assert_eq!(target.has_stale_computed(), before_stale);
     assert_eq!(target.computed_since("x"), before_since);
     assert_eq!(target.frame().series("x").unwrap().len(), 1);
@@ -838,7 +837,7 @@ fn row_preview_uses_the_last_write_without_landing_the_batch() {
         volas_core::CellWrite { col: 3, rows: vec![1, 3], values: Column::str(vec!["q".into()]) },
     ];
     let mut budget = volas_core::MemoryBudget::host_default();
-    let row = live.preview_data_row_after_in(&writes, 3, &mut budget).unwrap();
+    let row = live.preview_data_row_after_in(writes.to_vec(), 3, &mut budget).unwrap();
     assert_eq!(row.names(), ["x", "n", "c", "s"]);
     assert_eq!(row.height(), 1);
     assert_eq!(row.column("x").unwrap().as_f64().unwrap(), [12.0]);
@@ -852,7 +851,7 @@ fn row_preview_uses_the_last_write_without_landing_the_batch() {
     assert!(!live.may_change_data_row(&writes, 2));
     for row in [4, usize::MAX] {
         assert!(matches!(
-            live.preview_data_row_after_in(&[], row, &mut budget),
+            live.preview_data_row_after_in(Vec::new(), row, &mut budget),
             Err(volas_core::VolasError::Index(_))
         ));
     }

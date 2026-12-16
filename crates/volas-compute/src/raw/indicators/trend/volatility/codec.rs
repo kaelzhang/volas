@@ -268,9 +268,14 @@ impl VolatilityCodec {
         self.atr_period.saturating_add(1).max(self.ema_period)
     }
 
+    fn validate_periods(self) -> Result<()> {
+        crate::admission::validate_period(self.atr_period)?;
+        if self.channel() { crate::admission::validate_period(self.ema_period)?; }
+        Ok(())
+    }
+
     pub(crate) fn parameters(self) -> volas_core::Result<(usize, usize, usize, f64)> {
-        crate::column_kernel::period(self.atr_period)?;
-        if self.channel() { crate::column_kernel::period(self.ema_period)?; }
+        self.validate_periods()?;
         let [kind, _, _, mult] = self.binding();
         if !mult.is_finite() {
             return Err(volas_core::VolasError::Value("indicator parameters must be finite".into()));
@@ -340,7 +345,7 @@ impl VolatilityCodec {
     }
 
     fn valid(self) -> bool {
-        self.atr_period > 0 && (!self.channel() || self.ema_period > 0)
+        self.validate_periods().is_ok()
     }
 
     pub(crate) fn ema(self) -> SmoothingCodec {
@@ -467,7 +472,9 @@ impl VolatilityCodec {
 
     /// Activity this codec's kind and parameters captured, or a typed rejection.
     fn admit(self, state: &VolatilityState) -> Result<()> {
-        if state.codec().same_binding(self) { Ok(()) } else { Err(foreign_activity()) }
+        if state.codec().same_binding(self) { return Ok(()); }
+        self.validate_periods()?;
+        Err(foreign_activity())
     }
 
     /// Advance the activity by one bar. Activity captured by a codec of another

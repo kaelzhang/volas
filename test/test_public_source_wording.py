@@ -32,7 +32,7 @@ INTERNAL_REFERENCE = re.compile(
       (?:
           r\d+(?:_|-(?=[a-z]{2,}))
           | (?i:f?cor)[_-]?\d+(?![A-Za-z0-9])
-          | (?i:ar)\d+(?:[_-][A-Za-z][A-Za-z0-9]*)+[_-]\d+(?![A-Za-z0-9])
+          | (?i:f?ar)\d+(?:[_-][A-Za-z][A-Za-z0-9]*)+[_-]\d+(?![A-Za-z0-9])
           | (?i:pass)[ _-]*\d{2,}(?![A-Za-z0-9])
           | (?i:owner[ _-]+rulings?)(?![A-Za-z0-9])
           | (?i:overhaul)[_-]                                                                    # overhaul_* process-named test suites
@@ -173,6 +173,7 @@ def test_public_source_and_docs_have_no_private_tracking_references():
         "test/test_admission_followups.py",
         "test/test_release_residuals.py",
         "//! COR737-FIXTURE-630",
+        "//! FAR751-FIXTURE-752",
         "def test_cor738_example_probe():",
         "test/test_r739_example_probe.py",
         "test/test_consolidation_contracts.py",
@@ -204,6 +205,7 @@ def test_internal_reference_rejects_private_tracking_names(sample):
         "let ar1 = coefficient * prior;",
         "def test_ar1_process_reaches_equilibrium():",
         "test/test_ar1_forecast.py",
+        "let far1_limit = 12; // 3 observations per window",
         "rolling(window=5, min_periods=2, center=True)",
         "pass-1 scans the input shape",
         "def test_pass2_sees_a_mutated_string():",
@@ -250,6 +252,8 @@ def test_wording_scan_checks_test_and_fixture_sources(tmp_path):
         ("AR0-FIXTURE-735", True),
         ("AR745-FIXTURE-736", True),
         ("AR746_FIXTURE_737", True),
+        ("FAR751-FIXTURE-752", True),
+        ("FAR753_FIXTURE_754", True),
         ("pass747", True),
         ("pass750-fixture-738", True),
         ("pass-748-fixture-739", True),
@@ -259,6 +263,8 @@ def test_wording_scan_checks_test_and_fixture_sources(tmp_path):
         ("owner_rulings", True),
         ("ar1", False),
         ("ar1_forecast", False),
+        ("far1_limit", False),
+        ("window_12_offset_3", False),
         ("rolling_window_min_periods", False),
         ("centered_window", False),
     ],

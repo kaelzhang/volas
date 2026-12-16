@@ -36,33 +36,29 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
         mut apply: impl FnMut(&mut Self, usize, bool) -> Result<(), SpillExhausted>,
     ) -> Result<(), SpillExhausted> {
         let start = (row + 1).saturating_sub(self.window);
-        let next = match self.next {
-            Some(next) if (start + 1..=row + 1).contains(&next) => next,
-            _ => {
-                let budget = self.budget;
-                self.sums = std::array::from_fn(|_| WideExpansion::with_budget(budget));
-                self.missing = [0; K];
-                self.nonfinite = [NonFinite::default(); K];
-                self.next = None;
-                for i in start..=row {
-                    apply(self, i, true)?;
-                }
-                row + 1
+        if self.next == Some(row + 1) {
+            return Ok(());
+        }
+        let mut staged = Self::with_budget(self.window, self.budget);
+        if let Some(next) = self.next.filter(|next| (start + 1..=row).contains(next)) {
+            staged.missing = self.missing;
+            staged.nonfinite = self.nonfinite;
+            for (next_sum, current) in staged.sums.iter_mut().zip(&self.sums) {
+                *next_sum = current.try_clone()?;
             }
-        };
-        for i in next..=row {
-            if let Some(old) = i.checked_sub(self.window) {
-                if let Err(err) = apply(self, old, false) {
-                    self.next = None;
-                    return Err(err);
+            for i in next..=row {
+                if let Some(old) = i.checked_sub(self.window) {
+                    apply(&mut staged, old, false)?;
                 }
+                apply(&mut staged, i, true)?;
             }
-            if let Err(err) = apply(self, i, true) {
-                self.next = None;
-                return Err(err);
+        } else {
+            for i in start..=row {
+                apply(&mut staged, i, true)?;
             }
         }
-        self.next = Some(row + 1);
+        staged.next = Some(row + 1);
+        *self = staged;
         Ok(())
     }
 

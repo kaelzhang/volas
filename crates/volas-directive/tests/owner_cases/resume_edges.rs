@@ -338,7 +338,7 @@ fn recursive_moving_averages_and_kcw_continue_from_a_state() {
 }
 
 #[test]
-fn resume_decline_paths_cover_question_mark_branches() {
+fn resume_declines_unusable_state_and_input_shapes() {
     let df = ohlcv(80);
     let live = LiveFrame::new(df.clone()).unwrap();
     let p = |directive: &str| parse(directive).unwrap();

@@ -427,7 +427,7 @@ pub fn ratio_operands_need_tail_recovery(num: f64, den: f64) -> bool {
 }
 
 /// Whether every value of `data` is zero or of a magnitude in `[2^low, 2^high]`. Within
-/// `[2⁻³⁸⁰, 2⁴⁸⁰]` ([`ordinary`]) no square, product or sum of a window leaves the range
+/// `[2⁻³⁸⁰, 2⁴⁸⁰]` (the safe moment range) no square, product or sum of a window leaves the range
 /// its precision holds in, and a moment below the trusted range is a constant window's:
 /// the clean-data pass's readings are the careful pass's, bit for bit. A missing value
 /// is not ordinary. Asked once per pass, and only by a pass one of whose windows was

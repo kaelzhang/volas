@@ -339,21 +339,15 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
             Reduction::Median | Reduction::Quantile { .. } => {
                 let mut sorted = crate::reserve_rows(n, "quantile values")?;
                 sorted.extend_from_slice(values);
-                sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-                let (q, interpolation) = match self.operation {
-                    Reduction::Quantile { q, interpolation } => (q, interpolation),
-                    _ => return Ok(moments::sorted_median(&sorted)),
-                };
-                let position = q * (n - 1) as f64;
-                let (left, right) = (sorted[position.floor() as usize], sorted[position.ceil() as usize]);
-                match interpolation {
-                    QuantileInterpolation::Lower => left,
-                    QuantileInterpolation::Higher => right,
-                    QuantileInterpolation::Nearest => sorted[position.round_ties_even() as usize],
-                    QuantileInterpolation::Midpoint => {
-                        volas_numeric::algebra::midpoint(left, right)
+                match self.operation {
+                    Reduction::Quantile { q, interpolation } => {
+                        sorted.sort_unstable_by(f64::total_cmp);
+                        interpolation.project_sorted(n, q, |rank| sorted[rank])
                     }
-                    QuantileInterpolation::Linear => moments::sorted_quantile(&sorted, q),
+                    _ => {
+                        sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                        return Ok(moments::sorted_median(&sorted));
+                    }
                 }
             }
             _ => unreachable!("buffered statistic"),
@@ -363,5 +357,21 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
 
     pub fn count(&self) -> usize {
         self.participation.count
+    }
+}
+
+impl QuantileInterpolation {
+    /// Project a quantile from the ascending ranks of a NaN-free sample.
+    #[doc(hidden)]
+    pub fn project_sorted(self, len: usize, q: f64, select: impl Fn(usize) -> f64) -> f64 {
+        use moments::QuantileMethod;
+        let method = match self {
+            Self::Linear => QuantileMethod::Linear,
+            Self::Lower => QuantileMethod::Lower,
+            Self::Higher => QuantileMethod::Higher,
+            Self::Midpoint => QuantileMethod::Midpoint,
+            Self::Nearest => QuantileMethod::Nearest,
+        };
+        method.project_sorted(len, q, select)
     }
 }

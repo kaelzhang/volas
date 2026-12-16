@@ -1,8 +1,6 @@
-//! Group B indicators: convention-sensitive market
-//! indicators. Each kernel pins ONE authoritative convention, cited inline and matched
-//! bit-for-shape by the source-pinned oracle (`test/oracle_reference.py`). Sliding
-//! accumulators publish their continuation states from the batch pass; recursive
-//! members carry a `*_final_state` / `*_resume` pair like Group A.
+//! Market indicators with explicit price, volume and lookback conventions.
+//! Raw functions own their per-row arithmetic. Typed indicator codecs retain
+//! the operands and accumulator words needed by their next step.
 
 use crate::{guard::Slide, missing};
 use volas_numeric::ieee::ratio_operands_need_tail_recovery;
@@ -403,7 +401,7 @@ pub fn coppock_pass(close: &[f64], w: usize, roc_long: usize, roc_short: usize, 
 #[allow(clippy::too_many_arguments)]
 pub fn coppock_pass_with(close: &[f64], w: usize, roc_long: usize, roc_short: usize, complete: bool, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
     let rows = close.len();
-    if w == 0 { return crate::pass::alloc_filled(workspace, rows, f64::NAN, 0); }
+    for period in [w, roc_long, roc_short] { crate::admission::validate_period(period)?; }
     let mut recovery = None;
     crate::raw::working_set::try_row_pass(
         rows, workspace, &mut [0.0; COPPOCK_STATE_WORDS], &mut [0.0; COPPOCK_STATE_WORDS], 0,

@@ -408,19 +408,18 @@ pub(super) fn resume_value(result: Result<StepOutcome>, row: usize) -> Result<Op
 }
 
 pub(crate) fn typed_values(ops: &Operands<'_>, cmd: &super::BoundCommand<'_>) -> Result<Option<Column>> {
-    let frame = ops.frame();
-    let Some((codec, _)) = typed_codec(cmd, frame.options())? else { return Ok(None); };
+    let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else { return Ok(None); };
     if let [name] = cmd.spec.series {
         let input = ops.column_in(0, name, 0)?;
         let owned = match &input {
             Cow::Owned(column) => column.allocated_bytes(),
             Cow::Borrowed(_) => 0,
         };
-        let mut budget = frame.with_resident(owned).sub_budget(ops.len())?;
+        let mut budget = ops.frame().with_resident(owned).sub_budget(ops.len())?;
         return codec.column(&[&input], ops.origin(), &mut budget).map(Some);
     }
     let inputs = TypedInputs::new(ops, cmd, false)?;
-    let mut budget = frame.with_resident(inputs.bytes).sub_budget(ops.len())?;
+    let mut budget = ops.frame().with_resident(inputs.bytes).sub_budget(ops.len())?;
     codec.column(&inputs.columns()[..inputs.len], ops.origin(), &mut budget)
         .map(Some)
 }
@@ -429,8 +428,8 @@ pub(super) fn typed_pass(
     ops: &Operands<'_>, cmd: &super::BoundCommand<'_>, marks: &[usize], periodic: bool,
 ) -> Result<Option<super::states::WithAnchors>> {
     let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else { return Ok(None); };
-    let storage = ops.frame().storage();
     let inputs = TypedInputs::for_capture(ops, cmd)?;
+    let storage = ops.frame().storage();
     let (origin, rows) = inputs.capture_range(ops).expect("resolved capture range");
     let columns = inputs.columns();
     let mut marks = marks;

@@ -8,7 +8,6 @@ use replacement_row::append_replacement;
 #[path = "support/allocation.rs"]
 mod allocation;
 
-use std::sync::Arc;
 use volas_core::{
     Column, ColumnView, CombineOp, DType, DataFrame, Index, IndexKind, Label, MaterializationPlan,
     MemoryBudget, ReductionOptions, RowGroups, Tz, VolasError, MAX_ROWS,
@@ -134,7 +133,7 @@ fn virtual_range_replacement_needs_no_label_materialization() {
     let index = target.index().clone();
     target.append(&row).unwrap();
     assert_eq!(target.height(), held);
-    assert!(Arc::ptr_eq(target.index(), &index));
+    assert!(target.index().ptr_eq(&index));
 }
 
 #[test]
@@ -171,7 +170,7 @@ fn checked_replacement_lands_converted_cells_once_and_keeps_missing_payloads() {
     assert_eq!(target.columns()[0].get_f64(0), 8.);
     assert_eq!(target.columns()[1].as_i64().unwrap(), &[4]);
     assert_eq!(target.columns()[2].as_bool().unwrap(), &[true]);
-    assert!(Arc::ptr_eq(target.index(), &index));
+    assert!(target.index().ptr_eq(&index));
 
     let before = target.clone();
     let bad = DataFrame::new(
@@ -190,7 +189,7 @@ fn checked_replacement_lands_converted_cells_once_and_keeps_missing_payloads() {
     assert_eq!(target.columns()[1].as_i64().unwrap(), &[4]);
     assert!(!target.columns()[2].is_valid(0));
     assert_eq!(target.columns()[2].as_bool().unwrap(), &[true]);
-    assert!(Arc::ptr_eq(target.index(), &index));
+    assert!(target.index().ptr_eq(&index));
 }
 
 #[test]
@@ -423,7 +422,7 @@ fn timed_append_releases_its_budget_when_column_growth_is_refused() {
     );
     assert_eq!(budget.committed(), 0);
     assert!(target.equals(&snapshot));
-    assert!(Arc::ptr_eq(target.index(), snapshot.index()));
+    assert!(target.index().ptr_eq(snapshot.index()));
 }
 
 #[test]

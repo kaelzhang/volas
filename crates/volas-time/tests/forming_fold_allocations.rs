@@ -59,8 +59,8 @@ fn warm_float_resends_allocate_only_bounded_checkpoint_and_row_storage() {
         calls < 200 && bytes < 64_000,
         "unexpected warm fold allocation: {calls} calls, {bytes} bytes"
     );
-    // The whole fold measured 5 requests and 664 bytes per resend in the
-    // verifier. Keep headroom for one small preparation request per tick.
+    // Ten resends may request at most six allocations each and 8 KiB total,
+    // covering checkpoint state, publication descriptors and raw-row staging.
     assert!(
         calls <= 60 && bytes <= 8_192,
         "unexpected warm fold allocation: {calls} calls, {bytes} bytes"

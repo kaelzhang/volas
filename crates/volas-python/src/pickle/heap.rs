@@ -152,7 +152,7 @@ impl PickleHeap {
         Ok(bytes)
     }
 
-    fn time_frame(&self, tf: &FormingBarSnapshot<'_>, spec: &AggSpecSnapshot, empty: bool) -> u128 {
+    fn time_frame(&self, tf: &FormingBarSnapshot<'_>, spec: &AggSpecSnapshot<&str>, empty: bool) -> u128 {
         let keys = ["label", "default", "ohlcv_defaults", "by_name", "skipna", "min_count",
             "nan_policy", "open", "raw_schema"];
         let mut bytes = self.dict(&keys[..8 + usize::from(empty)])
@@ -180,7 +180,7 @@ impl PickleHeap {
         &self,
         frame: &DataFrame,
         continuation: &LiveContinuation,
-        tf: Option<(&FormingBarSnapshot<'_>, &AggSpecSnapshot)>,
+        tf: Option<(&FormingBarSnapshot<'_>, &AggSpecSnapshot<&str>)>,
         window: Option<&WindowState>,
     ) -> PyResult<u128> {
         let mut bytes = self.envelope("DataFrame") + self.dict(&[
@@ -253,6 +253,54 @@ mod tests {
                 minimum += generation.iter().map(|word| size(&word)).sum::<u128>();
             }
             assert!(heap.continuation(&continuation).unwrap() - empty_quote >= minimum);
+        });
+    }
+}
+
+#[cfg(test)]
+mod aggregation_encoding {
+    use super::*;
+    use pyo3::types::{PyDict, PyString};
+    use volas_core::{MemoryBudget, Validity};
+    use volas_time::Agg;
+
+    #[test]
+    fn pickle_encoding_refunds_a_refused_override_directory_and_preserves_sorted_fields() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let labels = Column::datetime_with(vec![0, 1], Validity::dense()).unwrap();
+            let index = Index::from_column(&labels).unwrap();
+            let frame = DataFrame::new(
+                vec!["close".into(), "volume".into()],
+                vec![Column::f64(vec![1., 2.]), Column::f64(vec![3., 4.])],
+                Some(index),
+            ).unwrap();
+            let source = crate::frame::PyDataFrame::plain(frame).unwrap();
+            let overrides = PyDict::new(py);
+            overrides.set_item("volume", "sum").unwrap();
+            overrides.set_item("close", "last").unwrap();
+            let source = source.cumulate(
+                py, PyString::new(py, "5m").as_any(), Some(&overrides), true,
+                crate::convert::PyCount::Valid(1), "propagate",
+            ).unwrap();
+
+            let mut budget = MemoryBudget::host_default();
+            let initial = budget.committed();
+            let (result, fired) = crate::entry_budget::refuse_next_layout(
+                2 * size_of::<(&str, Agg)>(), align_of::<(&str, Agg)>(),
+                || source.pickle_state_in(py, &mut budget),
+            );
+            assert!(fired, "the admitted override directory must reach the allocator");
+            let error = result.unwrap_err();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+            assert!(error.to_string().contains("aggregation override references"));
+            assert_eq!(budget.committed(), initial);
+            let state = source.pickle_state_in(py, &mut budget).unwrap();
+            let held = state.get_item("time_frame").unwrap().unwrap().cast_into::<PyDict>().unwrap();
+            let by_name: Vec<(String, String)> = held.get_item("by_name").unwrap().unwrap().extract().unwrap();
+            let expected = [("close".to_owned(), "last".to_owned()), ("volume".to_owned(), "sum".to_owned())];
+            assert_eq!(by_name, expected);
+            assert_eq!(budget.committed(), initial);
         });
     }
 }

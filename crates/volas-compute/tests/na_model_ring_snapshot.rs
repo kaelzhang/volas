@@ -205,3 +205,98 @@ fn acceleration_bands_admit_ring_storage_for_the_next_physical_prefix() {
         }
     }
 }
+
+#[test]
+fn sparse_positions_recover_each_rolling_formula_after_the_missing_bars_expire() {
+    use volas_core::Scalar;
+
+    let cases = [
+        (IndicatorKernel::ChaikinMoneyFlow { period: 3 }, 3, 0.5),
+        (IndicatorKernel::VolumeRatio { period: 3 }, 4, f64::INFINITY),
+        (IndicatorKernel::Coppock { period: 3, long: 2, short: 1 }, 5, 400.0),
+        (IndicatorKernel::MoneyFlowIndex { period: 3 }, 4, 100.0),
+        (IndicatorKernel::Kst, 45, 100.0 * (1023.0 + 2.0 * 32767.0 + 3.0 * 1048575.0 + 4.0 * 1073741823.0)),
+        (IndicatorKernel::AccelerationBand { period: 3, upper: true }, 3, 0.0),
+        (IndicatorKernel::IntradayMomentum { period: 3 }, 3, 100.0),
+        (IndicatorKernel::EaseOfMovement { period: 3 }, 4, 2.0),
+        (IndicatorKernel::UltimateOscillator { periods: [2, 3, 4] }, 5, 75.0),
+        (IndicatorKernel::WilliamsVariableAccumulationDistribution { period: 3 }, 3, 6.0),
+        (IndicatorKernel::Beta { period: 3 }, 4, 1.0),
+    ];
+    let origin = 7;
+    let clock = Clock::Positions;
+    let workspace = MemoryBudget::with_cap(Some(1 << 20)).workspace("sparse positions");
+    for (kind, (kernel, ready, constant)) in cases.into_iter().enumerate() {
+        let codec = IndicatorCodec::new(kernel, IndicatorOptions { window_clock: clock, ..Default::default() }).unwrap();
+        let bar = |row: usize| {
+            let low = row as f64;
+            let (high, open, close, volume) = (low + 4.0, low + 1.0, low + 3.0, 4.0);
+            match kind {
+                0 | 3 => vec![high, low, close, volume],
+                1 => vec![close, volume],
+                2 | 4 => vec![2.0_f64.powi(row as i32)],
+                5 => vec![low, low],
+                6 => vec![open, close],
+                7 => vec![high, low, 200_000_000.0],
+                8 => vec![high, low, close],
+                9 => vec![open, high, low, close, volume],
+                10 => vec![close, close],
+                _ => unreachable!(),
+            }
+        };
+        let mut sparse = codec.start(origin, &workspace).unwrap();
+        let mut expanded = codec.start(origin, &workspace).unwrap();
+        let step = |state: &mut _, row, values: &[Option<f64>]| {
+            let StepOutcome::Value(actual) = codec.advance_row(state, row, values, clock, &workspace).unwrap() else {
+                panic!("fixed numeric inputs do not decline");
+            };
+            actual.map(f64::to_bits)
+        };
+        for row in origin..origin + 50 {
+            let values: Vec<_> = bar(row).into_iter().map(Some).collect();
+            step(&mut sparse, row, &values);
+            step(&mut expanded, row, &values);
+        }
+        let mut checkpoint = vec![0.0; sparse.word_len()];
+        codec.write_words(&sparse, &mut checkpoint).unwrap();
+        let count = codec.ring_node_count().unwrap();
+        let mut layouts = vec![RingLayout::default(); count];
+        codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
+        let mut seeds = vec![RingSeed::default(); count];
+        codec.seed_ring(&checkpoint, &mut seeds).unwrap();
+        let required = RingBuffer::required_bytes(&layouts).unwrap();
+        let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+        let mut state_workspace = StateWorkspace::admit("sparse ring", 1, required, &mut budget).unwrap();
+        let mut reservation = state_workspace.claim(1, required).unwrap();
+        let mut ring = RingBuffer::open(&layouts, &seeds, checkpoint.len(), encode_twice, &mut reservation).unwrap().unwrap();
+        let resident = ring.allocated_bytes();
+        let end_gap = origin + 60;
+        for row in origin + 50..end_gap {
+            let missing = vec![None; bar(row).len()];
+            assert_eq!(step(&mut expanded, row, &missing), None);
+        }
+        for row in end_gap..end_gap + ready + 2 {
+            let values = bar(row);
+            let want = (row + 1 - end_gap >= ready).then(|| {
+                if kind == 5 { (row as f64 - 1.0).to_bits() } else { constant.to_bits() }
+            });
+            let expanded_values: Vec<_> = values.iter().copied().map(Some).collect();
+            assert_eq!(step(&mut expanded, row, &expanded_values), want, "expanded {kind} at {row}");
+            assert_eq!(step(&mut sparse, row, &expanded_values), want, "sparse {kind} at {row}");
+            let values: Vec<_> = values.into_iter().map(Scalar::F64).collect();
+            let mut borrowed = ring.step(RingRow::Last, checkpoint.len());
+            let StepOutcome::Value(actual) = codec.advance_scalar_ring(&mut borrowed, 0, row, &values, clock, &workspace, resident).unwrap() else {
+                panic!("fixed numeric inputs do not decline");
+            };
+            assert_eq!(actual.map(f64::to_bits), want, "borrowed {kind} at {row}");
+            assert!(borrowed.prepare());
+            assert!(ring.commit_staged());
+            codec.write_words(&sparse, &mut checkpoint).unwrap();
+            let mut output = vec![0.0; checkpoint.len()];
+            ring.write_snapshot(RingRow::Last, &mut output).unwrap();
+            assert_same_words(&checkpoint, &output);
+            codec.inspect_words(checkpoint.len(), |i| checkpoint[i]).unwrap();
+            sparse = codec.restore(&checkpoint, &workspace).unwrap();
+        }
+    }
+}

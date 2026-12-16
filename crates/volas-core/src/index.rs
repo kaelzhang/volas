@@ -54,7 +54,7 @@ fn row_capacity_error(rows: usize) -> VolasError {
 /// storage is always UTC epoch-ns, but the tz governs how those instants render
 /// and how bare-string / day-bucket matching maps to wall-clock time (see
 /// [`crate::tz`]). Both the name and a datetime kind's tz ride with the shared
-/// `Arc<Index>`, so a frame and every series drawn from it agree on them for free.
+/// `SharedIndex`, so a frame and every series drawn from it agree on them for free.
 ///
 /// The index also owns the **order** of its labels ([`LabelOrder`]): computed
 /// once when the labels are built and kept current by [`extend`](Self::extend)
@@ -867,3 +867,6 @@ fn slice_bounds<R: LabelRun + ?Sized>(
 #[cfg(test)] mod tests;
 #[cfg(test)] mod tests_invariants;
 #[cfg(test)] mod tests_cost;
+
+mod shared;
+pub use shared::{SharedIndex, WeakIndex};

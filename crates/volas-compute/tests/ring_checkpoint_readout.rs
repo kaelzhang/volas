@@ -239,3 +239,97 @@ fn beta_checkpoint_rejects_an_unwitnessed_peak_across_observation_gaps() {
     words[peak] = f64::MAX;
     assert!(matches!(codec.inspect_words(words.len(), |i| words[i]), Err(VolasError::Value(_))));
 }
+
+#[test]
+fn finite_composition_refuses_totals_from_different_samples_in_each_clock() {
+    use volas_compute::metadata::FiniteComposition;
+    use volas_compute::{Clock, IndicatorOptions};
+
+    let workspace = MemoryBudget::host_default().workspace("finite composition evidence");
+    let bbi = FiniteComposition::bbi([2, 3, 4, 5]).unwrap();
+    let percentage = FiniteComposition::percentage(MaStage::new(2, 0).unwrap(), MaStage::new(3, 0).unwrap()).unwrap();
+    for clock in [Clock::Positions, Clock::Observations] {
+        for (composition, is_bbi) in [(bbi.clone(), true), (percentage.clone(), false)] {
+            let width = composition.state_words();
+            let codec = IndicatorCodec::new(
+                IndicatorKernel::FiniteComposition(composition),
+                IndicatorOptions { window_clock: clock, ..Default::default() },
+            ).unwrap();
+            let checkpoint = |offset: f64, wide: bool| {
+                let mut live = codec.start(50, &workspace).unwrap();
+                for row in 0..8 {
+                    if row == 2 { continue; }
+                    let x = if wide && row >= 4 { [f64::MAX, 1.0, 2.0_f64.powi(-250), f64::MAX][row - 4] }
+                            else { 2.0 * row as f64 };
+                    codec.advance_row(&mut live, 50 + row, &[Some(x + offset)], clock, &workspace).unwrap();
+                }
+                let mut words = vec![0.0; live.word_len()];
+                codec.write_words(&live, &mut words).unwrap();
+                words
+            };
+            let mut words = checkpoint(0.0, false);
+            let other = checkpoint(16.0, false);
+            assert_eq!(words[AUXILIARY], 1.0);
+            let mut state = codec.restore(&words, &workspace).unwrap();
+            let result = codec.advance_row(&mut state, 58, &[Some(16.0)], clock, &workspace).unwrap();
+            // A two-row ramp mean is 15 and a three-row mean is 14. BBI
+            // also includes the four- and five-row means, 13 and 12.
+            let expected = if is_bbi { 13.5_f64 } else { 1.0 / 14.0 * 100.0 };
+            assert_eq!(bits(result), expected.to_bits());
+
+            for offset in [AUXILIARY, AUXILIARY + 3] {
+                let old = words[offset];
+                words[offset] = if offset == AUXILIARY { 2.0 } else { 1.0 };
+                assert!(codec.restore(&words, &workspace).is_err());
+                words[offset] = old;
+            }
+            let start = if is_bbi { AUXILIARY } else { AUXILIARY + width / 2 };
+            words[start..AUXILIARY + width].copy_from_slice(&other[start..AUXILIARY + width]);
+            assert!(codec.inspect_words(words.len(), |i| words[i]).is_err());
+            assert!(codec.restore(&words, &workspace).is_err());
+            let mut seeds = vec![RingSeed::default(); codec.ring_node_count().unwrap()];
+            assert!(codec.seed_ring(&words, &mut seeds).is_err());
+
+            let mut wide = checkpoint(0.0, true);
+            if wide[AUXILIARY] == 2.0 {
+                codec.restore(&wide, &workspace).unwrap();
+                // Flip a low limb while keeping its count and sign canonical.
+                let limb = &mut wide[AUXILIARY + 6];
+                *limb = f64::from((*limb as u32) ^ 1);
+                assert!(codec.inspect_words(wide.len(), |i| wide[i]).is_err());
+                assert!(codec.restore(&wide, &workspace).is_err());
+            } else if is_bbi {
+                panic!("the BBI sample has an exact sum above the narrow range");
+            }
+        }
+    }
+}
+
+#[test]
+fn ultimate_oscillator_authenticates_its_next_prior_close() {
+    use volas_compute::{Clock, IndicatorOptions};
+
+    let workspace = MemoryBudget::host_default().workspace("ultimate oscillator close evidence");
+    for clock in [Clock::Positions, Clock::Observations] {
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::UltimateOscillator { periods: [2, 3, 4] },
+            IndicatorOptions { window_clock: clock, ..Default::default() },
+        ).unwrap();
+        let mut state = codec.start(20, &workspace).unwrap();
+        let bar = |i| [Some(i as f64 + 4.0), Some(i as f64), Some(i as f64 + 3.0)];
+        for row in 20..28 {
+            codec.advance_row(&mut state, row, &bar(row), clock, &workspace).unwrap();
+        }
+        let mut words = vec![0.0; state.word_len()];
+        codec.write_words(&state, &mut words).unwrap();
+        let mut restored = codec.restore(&words, &workspace).unwrap();
+        assert_eq!(bits(codec.advance_row(&mut restored, 28, &bar(28), clock, &workspace).unwrap()), 75.0_f64.to_bits());
+        let last = words.len() - 1;
+        assert_eq!(words[last], 30.0);
+        words[last] += 1.0;
+        assert!(codec.inspect_words(words.len(), |i| words[i]).is_err());
+        assert!(codec.restore(&words, &workspace).is_err());
+        let mut seeds = [RingSeed::default(); 2];
+        assert!(codec.seed_ring(&words, &mut seeds).is_err());
+    }
+}

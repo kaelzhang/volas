@@ -207,7 +207,8 @@ fn import_two_batches(max_bytes: u64) -> (String, (usize, bool)) {
 fn stream_refusal_reports_the_whole_total_before_allocating_values() {
     // Both columns are dense. The 268-byte float destination and the 536-byte integer
     // destination must be admitted together before any value allocation or conversion.
-    let peak = 804 + ffi_helpers::stream_directory_bytes(2, 2, 2) as u64;
+    let peak = 804 + (ffi_helpers::stream_directory_bytes(2, 2, 2)
+        + ffi_helpers::stream_schema_bytes(&["price", "volume"], true, 0)) as u64;
     let (error, state_at_release) = import_two_batches(peak - 1);
     assert!(error.contains(&format!("would materialize {peak} bytes, over max_bytes={}", peak - 1)), "{error}");
     assert_eq!(state_at_release, (0, false));
@@ -215,7 +216,8 @@ fn stream_refusal_reports_the_whole_total_before_allocating_values() {
 
 #[test]
 fn stream_releases_the_first_batch_before_copying_the_second() {
-    let peak = 804 + ffi_helpers::stream_directory_bytes(2, 2, 2) as u64;
+    let peak = 804 + (ffi_helpers::stream_directory_bytes(2, 2, 2)
+        + ffi_helpers::stream_schema_bytes(&["price", "volume"], true, 0)) as u64;
     let (error, (address, live)) = import_two_batches(peak);
     assert!(error.contains("exceeds i64::MAX"), "{error}");
     assert_ne!(address, 0, "the admitted value buffers were reserved");
@@ -243,7 +245,10 @@ fn refused_plan_bookkeeping_is_a_memory_error_within_budget() {
     let imported = unsafe {
         frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve,
             copy: true,
-            max_bytes: Some(80 + ffi_helpers::stream_directory_bytes(1, 1, 10) as u64),
+            max_bytes: Some(80 + (ffi_helpers::stream_directory_bytes(1, 1, 10)
+                + ffi_helpers::stream_schema_bytes(
+                    &["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9"], true, 0,
+                )) as u64),
         })
     };
     REFUSED.set(0);

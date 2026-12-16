@@ -259,7 +259,10 @@ Directive problems raise typed exceptions. Both `DirectiveSyntaxError` and
 `DirectiveValueError` subclass `DirectiveError`, which inherits from both the
 built-in `ValueError` and `volas.errors.VolasError` (see
 [Errors](functions.md#errors)), so existing `except ValueError` handling keeps
-working alongside `except VolasError`.
+working alongside `except VolasError`. In Rust, `parse` reports malformed
+syntax and rejects unknown explicit commands. A bare name parses before
+`execute` resolves it as a column or command against the frame. See
+[Rust indicator continuations](indicator-inputs.md#rust-indicator-continuations).
 
 ```py
 from volas import DirectiveSyntaxError, DirectiveValueError

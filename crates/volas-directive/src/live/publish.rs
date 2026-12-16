@@ -119,6 +119,11 @@ impl LiveFrame {
                 binding_key,
                 source_binding,
             } => {
+                let directive = if directive.frame_bound {
+                    directive
+                } else {
+                    super::bind_live_frame(self, &directive)?
+                };
                 let end = self
                     .origin
                     .checked_add(values.len())
@@ -184,7 +189,8 @@ impl LiveFrame {
                     let history = Anchors::default();
                     let mut history_budget = scope.workspace("installed anchor directory").sub_budget(anchors.len(), 0)?;
                     history.keep_all_in(anchors, &mut history_budget)?;
-                    scope.charge_persistent(values.len(), history.resident_bytes()?, "installed anchor directory")?;
+                    let anchor_bytes = history.resident_bytes(&scope)?;
+                    scope.charge_persistent(values.len(), anchor_bytes, "installed anchor directory")?;
                     if rebind_install {
                         return frame.publish_computed_rebind(name, values, binding_key, since, states, bindings, history);
                     }
@@ -479,6 +485,7 @@ impl LiveFrame {
         }
         Self::check_endpoint_slots(&states, height)?;
 
+        let lead_rows = boundary.lead_rows_required(&meta.directive)?;
         let resident = values.allocated_bytes()
             + meta.state_bytes()
             + old.allocated_bytes()
@@ -520,7 +527,7 @@ impl LiveFrame {
             .expect("validated cached column");
         meta.binding_key = key;
         Self::publish_active_checkpoint(&mut self.raw_checkpoints, meta, |meta| {
-            meta.land_active_checkpoint(Ok(checkpoint), 0);
+            meta.land_active_checkpoint(Ok(checkpoint), lead_rows);
         });
         meta.pending = pending;
         meta.anchors = history;
@@ -679,12 +686,14 @@ impl LiveFrame {
         let mut computed = SeededHashMap::default();
         let end_at = self.origin + end;
         let mut record = meta.forked_in(self.origin, true, budget)?;
-        record.checkpoint = self.selection_point_in(
-            record.checkpoint.filter(|point| point.position() < end_at),
+        let checkpoint = self.selection_point_in(
+            record.checkpoint.take().filter(|point| point.position() < end_at),
             end_at,
             end > 0,
             budget,
         )?;
+        let checkpoint = checkpoint.ok_or_else(|| record.lost.take());
+        record.land_active_checkpoint(checkpoint, record.checkpoint_lead_rows);
         record.pending = self.selection_point_in(
             record.pending.filter(|point| point.position() < end_at),
             end_at,
@@ -814,8 +823,9 @@ impl LiveFrame {
             meta.note_written(&self.frame.columns()[pos], origin, from, end);
         }
         meta.valid_rows = valid;
-        if !meta.reach.history.recursive() && valid == height {
-            meta.lost = None;
+        if !meta.reach.history.recursive() && valid == height && meta.lost.is_some() {
+            debug_assert!(meta.checkpoint.is_none());
+            meta.land_active_checkpoint(Err(None), 0);
         }
         if let Some((states, staged_pending, bindings)) = staged {
             meta.attach_endpoints(states, bindings);

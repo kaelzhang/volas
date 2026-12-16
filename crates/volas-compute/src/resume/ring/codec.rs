@@ -241,6 +241,9 @@ impl IndicatorCodec {
     ) -> StepResult<Option<f64>> {
         let slots = self.kernel.inputs();
         input.check_width(slots)?;
+        if !matches!(self.kernel, IndicatorKernel::Increase { .. }) {
+            input.validate_f64(absolute)?;
+        }
         if let Some(period) = self.rating_period() {
             workspace.check(1, resident)?;
             let mut options = self.options;

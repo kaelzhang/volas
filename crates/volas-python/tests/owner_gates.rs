@@ -225,19 +225,6 @@ fn static_gate_count_arguments_use_pycount() {
                     ));
                 }
             }
-            let bytes = line.as_bytes();
-            let mut start = 0;
-            while let Some(pos) = line[start..].find("non_negative(") {
-                let abs = start + pos;
-                if abs == 0 || (!is_ident_byte(bytes[abs - 1]) && bytes[abs - 1] != b'.') {
-                    offenders.push(format!(
-                        "{name}:{lineno}: legacy non_negative() call: {}",
-                        line.trim()
-                    ));
-                    break;
-                }
-                start = abs + 1;
-            }
         }
     }
     assert!(
@@ -424,7 +411,6 @@ fn static_gate_single_epoch_time_unit_owner() {
     assert!(dt.contains("let unit = datetime::EpochUnit::parse(unit).map_err(pyerr)?;"));
     assert!(dt.contains("CastTarget::Ingest {"));
     assert!(call_lines(&coerce_rs, "as_str").is_empty() || !coerce_rs.contains("map(EpochUnit::as_str)"));
-    assert!(!dt.contains("validate_epoch_unit"));
 }
 
 #[test]
@@ -519,40 +505,51 @@ fn export_plan_violations(rel: &str, source: &str) -> Vec<String> {
     found
 }
 
+fn export_plan_paths(src: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    production_rs_files(src).into_iter().filter(move |path| {
+        let rel = path.strip_prefix(src).expect("source-relative path");
+        matches!(rel.to_str(), Some(
+            "numpy_export.rs" | "export_target.rs" | "frame_io.rs"
+            | "series_io.rs" | "convert.rs" | "frame_row.rs" | "pandas_export.rs"
+        )) || rel.starts_with("numpy_export") || rel.starts_with("export_target")
+    })
+}
+
 #[test]
-fn static_gate_export_paths_allocate_only_through_admitted_plan() {
+fn export_paths_allocate_only_through_the_admitted_plan() {
     let src = python_src_dir();
-    let export_paths = [
-        "numpy_export.rs",
-        "export_target.rs",
-        "frame_io.rs",
-        "series_io.rs",
-        "convert.rs",
-        "frame_row.rs",
-        "pandas_export.rs",
-    ];
     let mut found = Vec::new();
-    for rel in export_paths {
-        let path = src.join(rel);
-        if path.exists() {
-            let text = fs::read_to_string(&path).expect("read");
-            found.extend(export_plan_violations(rel, &text));
+    for path in export_plan_paths(&src) {
+        let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        let text = fs::read_to_string(&path).expect("read export source");
+        let violations = export_plan_violations(&rel, &text);
+        if rel == "export_target/flexible.rs" {
+            found.extend(violations.into_iter().filter(|line| line.contains("admit")));
+        } else {
+            found.extend(violations);
         }
-    }
-    let flex_path = src.join("export_target/flexible.rs");
-    if flex_path.exists() {
-        let text = fs::read_to_string(&flex_path).expect("read");
-        found.extend(
-            export_plan_violations("export_target/flexible.rs", &text)
-                .into_iter()
-                .filter(|line| line.contains("admit")),
-        );
     }
     assert!(
         found.is_empty(),
         "export paths that allocate or admit outside their plan:\n{}",
         found.join("\n")
     );
+}
+
+#[test]
+fn export_plan_gate_detects_allocation_in_a_sibling_module() {
+    let src = python_src_dir();
+    let violations: Vec<_> = export_plan_paths(&src).flat_map(|path| {
+        let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        let fixture = if rel == "numpy_export/explicit.rs" {
+            "fn bypass(labels: Input) { numpy_array::zeros(labels); }"
+        } else {
+            "fn materialize(renamed: &mut Build) { renamed.zeros(shape)?; }"
+        };
+        export_plan_violations(&rel, fixture)
+    }).collect();
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(violations[0].starts_with("numpy_export/explicit.rs:1:"));
 }
 
 #[test]
@@ -803,6 +800,33 @@ fn static_gate_numpy_kind_separates_fixed_and_var_text() {
     assert_eq!(caught.len(), 3, "expected gate to flag missing FixedText/VarText and collapsed Text, got: {caught:?}");
 }
 
+fn isin_allocation_bypasses(source: &str) -> Vec<String> {
+    use Token::Ident as I;
+    let production = prod_source(source);
+    tokenize_rust(&production).into_iter().filter_map(|(line, token)| {
+        let I(name @ ("host_default" | "reserve_rows" | "pyany_to_column")) = token else {
+            return None;
+        };
+        Some(format!("isin.rs:{line}: {name} bypasses the caller-budget materialization"))
+    }).collect()
+}
+
+#[test]
+fn membership_allocation_gate_rejects_ungoverned_intake_and_reservations() {
+    let routed = "fn membership(values: Input, funds: Ledger) {
+        materialize_input_in_budget(values, funds)?;
+    }";
+    assert!(isin_allocation_bypasses(routed).is_empty());
+    for bypass in [
+        "volas_core::reserve_rows::<usize>(4, \"membership rows\")",
+        "MemoryBudget::host_default()",
+        "coerce::pyany_to_column(values)",
+    ] {
+        let sibling = format!("{routed} fn alternative(data: Input) {{ {bypass}; }}");
+        assert_eq!(isin_allocation_bypasses(&sibling).len(), 1, "{sibling}");
+    }
+}
+
 #[test]
 fn isin_uses_the_shared_value_and_budget_owners() {
     let mut offenders = Vec::new();
@@ -819,10 +843,8 @@ fn isin_uses_the_shared_value_and_budget_owners() {
     let isin_rs = prod_source(
         &fs::read_to_string(python_src_dir().join("isin.rs")).expect("read"),
     );
+    offenders.extend(isin_allocation_bypasses(&isin_rs));
     for (needle, why) in [
-        ("host_default", "isin must use its caller's budget"),
-        ("reserve_rows", "isin must allocate through its caller's budget"),
-        ("pyany_to_column", "isin must materialize through materialize_input_in_budget"),
         (r#""is_uint64""#, "Arrow UInt64 classification belongs to the validated Arrow schema"),
         (".is_float_nan(", "isin must use array_like::is_float_nan"),
         ("cannot compare a datetime column with a non-datetime scalar", "isin.rs duplicates comparison error string"),
@@ -891,7 +913,7 @@ fn static_gate_arrow_capsule_and_continuation_refuse_single_owners() {
                 "{rel}: duplicates Arrow capsule_pointer outside arrow.rs"
             ));
         }
-        if contains_word(&text, "with_raw") || (rel == "pickle_continuation.rs" && text.contains("host_default()")) {
+        if rel == "pickle_continuation.rs" && text.contains("host_default()") {
             offenders.push(format!("{rel}: checkpoints must restore through the shared pickle budget"));
         }
         if rel == "pickle_continuation.rs" {

@@ -39,12 +39,7 @@ pub(crate) fn values(ops: &Operands<'_>, args: &[ArgValue]) -> Result<Column> {
     let end = start
         .checked_add(ops.len())
         .ok_or_else(|| VolasError::Value("invalid MAVP range".into()))?;
-    let source = MavpSource {
-        prices: &real,
-        selectors: &periods,
-        coverage: start..end,
-        keep_from: start,
-    };
+    let source = MavpSource::new(&real, &periods, start..end, start)?;
     Ok(codec
         .capture_mavp_pass(&source, start..end, &[], &workspace)?
         .values)
@@ -121,27 +116,22 @@ pub(super) fn resume_start(
     }
 }
 
-pub(super) fn source<'a>(
-    inputs: &'a TypedInputs<'_>,
+pub(super) fn source(
+    inputs: &TypedInputs<'_>,
     ops: &Operands<'_>,
     keep_from: usize,
-) -> Result<MavpSource<'a>> {
+) -> Result<MavpSource> {
     let (origin, _) = inputs.capture_range(ops).expect("aligned MAVP coverage");
     let [prices, selectors, ..] = inputs.columns();
     let end = origin
         .checked_add(prices.len())
         .ok_or_else(|| VolasError::Value("invalid MAVP range".into()))?;
-    Ok(MavpSource {
-        prices,
-        selectors,
-        coverage: origin..end,
-        keep_from: keep_from.max(origin),
-    })
+    MavpSource::new(prices, selectors, origin..end, keep_from.max(origin))
 }
 
 pub(super) fn capture(
     codec: &IndicatorCodec,
-    source: &MavpSource<'_>,
+    source: &MavpSource,
     rows: Range<usize>,
     marks: &[usize],
     workspace: &AdmittedWorkspace,
@@ -240,21 +230,15 @@ pub(super) fn seal_record_in(
         Continuation::restore(frame, &cmd, &codec, words, &ops, keep_from)?.ok_or_else(|| {
             VolasError::Shape("MAVP checkpoint is missing the raw rows to retain".into())
         })?;
-    let [prices, selectors, ..] = work.inputs.columns();
-    let source = MavpSource {
-        prices,
-        selectors,
-        coverage: work.coverage.clone(),
-        keep_from: work.keep_from,
-    };
-    let quote = codec.quote_mavp_retention(&work.state, &source)?;
+    let quote = codec.quote_mavp_retention(&work.state, &work.source)?;
     work.activity_bytes = quote.peak_state_bytes + quote.retained_price_bytes;
     work.workspace
         .check(end, work.activity_bytes + (quote.words as u128 + 1) * 8)?;
-    codec.retain_mavp_prefix(&mut work.state, &source, &work.workspace)?;
+    codec.retain_mavp_prefix(&mut work.state, &work.source, &work.workspace)?;
     work.write(&work.workspace, 0).map(Some)
 }
 
+#[cfg(test)]
 pub(super) fn seal_endpoints(
     frame: Frame<'_>,
     node: &Ast,
@@ -283,23 +267,21 @@ pub(super) fn seal_endpoints(
     Ok((after, before))
 }
 
-pub(super) struct Continuation<'a, 'input> {
+pub(super) struct Continuation<'a> {
     codec: &'a IndicatorCodec,
-    inputs: TypedInputs<'input>,
-    coverage: Range<usize>,
-    keep_from: usize,
+    source: MavpSource,
     state: IndicatorState,
     workspace: AdmittedWorkspace,
     activity_bytes: u128,
 }
 
-impl<'a, 'input> Continuation<'a, 'input> {
+impl<'a> Continuation<'a> {
     pub(super) fn restore(
         frame: Frame<'_>,
         cmd: &super::BoundCommand<'_>,
         codec: &'a IndicatorCodec,
         words: &[f64],
-        ops: &'input Operands<'_>,
+        ops: &Operands<'_>,
         keep_from: usize,
     ) -> Result<Option<Self>> {
         let Some(retained) = codec.retained_prefix_end(words.len(), |i| words[i])? else {
@@ -310,25 +292,16 @@ impl<'a, 'input> Continuation<'a, 'input> {
         }
         let inputs = TypedInputs::for_capture(ops, cmd)?;
         let source = source(&inputs, ops, keep_from)?;
-        if source.coverage.start > retained {
+        if source.coverage().start > retained {
             return Ok(None);
         }
         let workspace = frame.with_resident(inputs.bytes).storage();
-        let state = codec.restore(words, &workspace)?;
-        let quote = codec.quote_mavp_retention(
-            &state,
-            &MavpSource {
-                keep_from: source.coverage.start,
-                coverage: source.coverage.clone(),
-                prices: source.prices,
-                selectors: source.selectors,
-            },
-        )?;
+        let state = codec.restore_mavp(words, &source, &workspace)?;
+        let current = source.with_keep_from(source.coverage().start)?;
+        let quote = codec.quote_mavp_retention(&state, &current)?;
         Ok(Some(Self {
             codec,
-            coverage: source.coverage,
-            keep_from: source.keep_from,
-            inputs,
+            source,
             state,
             workspace,
             activity_bytes: quote.peak_state_bytes + quote.retained_price_bytes,
@@ -366,17 +339,12 @@ impl<'a, 'input> Continuation<'a, 'input> {
     }
 
     pub(super) fn advance(&mut self, workspace: &AdmittedWorkspace) -> Result<Option<f64>> {
-        let [prices, selectors, ..] = self.inputs.columns();
-        let source = MavpSource {
-            prices,
-            selectors,
-            coverage: self.coverage.clone(),
-            keep_from: self.keep_from,
-        };
-        let quote = self.codec.quote_mavp_step(&self.state, &source)?;
-        self.activity_bytes = quote.peak_state_bytes + quote.retained_price_bytes;
-        workspace.check(1, self.activity_bytes + (quote.words as u128 + 1) * 8)?;
-        self.codec.advance_mavp(&mut self.state, &source, workspace)
+        let quote = self.codec.quote_mavp_step(&self.state, &self.source)?;
+        let activity_bytes = quote.peak_state_bytes + quote.retained_price_bytes;
+        workspace.check(1, activity_bytes + (quote.words as u128 + 1) * 8)?;
+        let value = self.codec.advance_mavp(&mut self.state, &self.source, workspace)?;
+        self.activity_bytes = activity_bytes;
+        Ok(value)
     }
 
     pub(super) fn write(&self, workspace: &AdmittedWorkspace, resident: u128) -> Result<Vec<f64>> {

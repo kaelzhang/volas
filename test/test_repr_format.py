@@ -279,3 +279,74 @@ def test_dataframe_repr_html_truncated_has_caption():
     html = vdf({"a": [float(i) for i in range(100)]})._repr_html_()
     assert "<p>100 rows × 1 columns</p>" in html
     assert html.count("<tr>") == 11  # 5 head + ellipsis + 5 tail
+
+
+@pytest.mark.parametrize("render", ["repr", "str", "to_string", "html"])
+def test_render_keeps_the_visible_slice_funded_through_presentation(host_cap_library, render):
+    import os
+
+    from test.host_cap import run_capped
+
+    pages = 131_072 // os.sysconf("SC_PAGE_SIZE")
+    rc, _, stderr, _, killed = run_capped(rf"""
+        import pytest
+
+        render = {render!r}
+        def show(frame):
+            if render == "repr":
+                return repr(frame)
+            if render == "str":
+                return str(frame)
+            if render == "to_string":
+                return frame.to_string(columns=["x"])
+            return frame._repr_html_()
+
+        fill = "a" * 7200
+        source = volas.DataFrame({{"x": ["hidden", *([fill] * 10)]}}, window=10, max_lookback=1)
+        assert 10 * len(fill) < cap < 20 * len(fill)
+        with pytest.raises(MemoryError):
+            show(source)
+        assert source.iat[0, 0] == fill and source.index[[0, -1]].tolist() == [1, 10]
+
+        small = volas.DataFrame({{"x": ["hidden", "a&", "<b"]}}, window=2, max_lookback=1)
+        result = show(small)
+        if render == "html":
+            body = (
+                "  <tbody>\n"
+                "    <tr>\n      <th>1</th>\n      <td>a&amp;</td>\n    </tr>\n"
+                "    <tr>\n      <th>2</th>\n      <td>&lt;b</td>\n    </tr>\n"
+                "  </tbody>\n</table>\n</div>"
+            )
+            assert result[result.index("  <tbody>"):] == body
+        else:
+            assert result == "    x\n1  a&\n2  <b"
+    """, host_cap_library, pages=pages)
+    assert rc == 0 and not killed, stderr
+
+
+def test_empty_text_render_admits_the_whole_output_before_concatenating_names(host_cap_library):
+    import os
+
+    from test.host_cap import run_capped
+
+    pages = 131_072 // os.sysconf("SC_PAGE_SIZE")
+    rc, _, stderr, _, killed = run_capped(r"""
+        import pytest
+
+        name = "x" * 14_000
+        names = [name + str(i) for i in range(4)]
+        frame = volas.DataFrame(dict.fromkeys(names, []))
+        expected = "Empty DataFrame\nColumns: [" + ", ".join(names) + "]\nIndex: []"
+        assert len(expected.encode()) < cap
+        assert repr(frame) == expected
+        assert str(frame) == expected
+        assert frame.to_string() == expected
+        assert frame.to_string(columns=[names[0]]) == (
+            "Empty DataFrame\nColumns: [" + names[0] + "]\nIndex: []"
+        )
+        repeated = [names[0]] * 9
+        assert sum(len(label) for label in repeated) + len(repeated) * 24 < cap
+        with pytest.raises(MemoryError):
+            frame.to_string(columns=repeated + [names[0]])
+    """, host_cap_library, pages=pages)
+    assert rc == 0 and not killed, stderr

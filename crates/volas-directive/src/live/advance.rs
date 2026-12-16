@@ -151,27 +151,9 @@ impl CacheSession<'_> {
         self.workspace.check(count, bytes)
     }
 
-    pub fn step_ring_words(
-        &mut self,
-        frame: &LiveFrame,
-        layouts: &[RingLayout],
-        next_snapshot_words: usize,
-        decode: impl for<'a> FnOnce(&'a [f64], &mut [RingSeed<'a>]) -> Option<()>,
-        encode: volas_compute::ring::RingEncode,
-        step: impl FnOnce(&LiveFrame, &mut RingStep<'_>) -> Result<Option<Scalar>>,
-    ) -> Result<Option<Scalar>> {
-        self.step_ring_words_in(
-            frame,
-            layouts,
-            next_snapshot_words,
-            decode,
-            encode,
-            |frame, ring, _, _| step(frame, ring),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn step_ring_words_in(
+    #[doc(hidden)]
+    pub fn step_ring_words_in(
         &mut self,
         frame: &LiveFrame,
         layouts: &[RingLayout],
@@ -528,10 +510,19 @@ impl LiveFrame {
                 return Err(error);
             }
         };
-        let resident = Self::retained_from_storage(storage, self.lead.as_ref(), &self.source, &self.computed);
+        let census = Self::retained_from_storage(storage, self.lead.as_ref(), &self.source, &self.computed, budget)
+            .and_then(|resident| self.budget_owned_state_bytes(budget).map(|credit| (resident, credit)));
+        let (resident, credit) = match census {
+            Ok(census) => census,
+            Err(error) => {
+                drop(candidate);
+                self.hand_back(name, session);
+                return Err(error);
+            }
+        };
         let additional = proof_delta.saturating_add(next_bytes.saturating_sub(credited));
         let peak = resident.saturating_add(additional).saturating_add(peak_storage.saturating_sub(storage));
-        let settled = resident.saturating_add(additional).saturating_sub(self.budget_owned_state_bytes(budget));
+        let settled = resident.saturating_add(additional).saturating_sub(credit);
         let mut prepared = Some((data, validity, session, candidate, bindings));
         let result = self.with_staged_reservation(
             budget, (1, peak, settled), role, |_, _| Ok(()),

@@ -418,3 +418,44 @@ fn a_fixed_checkpoint_count_times_width_overflow_is_arithmetic() {
     ));
     assert_eq!(budget.committed(), 0);
 }
+
+#[test]
+fn signed_and_unsigned_checkpoint_limbs_require_canonical_zero() {
+    use volas_numeric::state_words::{decode_i64, decode_u64, decode_unsigned, encode_i64, encode_u64};
+
+    assert_eq!(encode_u64(0x0123_4567_89ab_cdef), [0x89ab_cdef_u32 as f64, 0x0123_4567_u32 as f64]);
+    assert_eq!(encode_i64(i64::MIN), [0.0, 2_147_483_648.0]);
+    assert_eq!(encode_i64(-1), [4_294_967_295.0; 2]);
+    for value in [0, -1, i64::MIN, i64::MAX, -(1_i64 << 53) - 1] {
+        assert_eq!(decode_i64(encode_i64(value)), Some(value));
+    }
+    assert_eq!(decode_u64([4_294_967_295.0; 2]), Some(u64::MAX));
+    assert_eq!(decode_unsigned(0.0), Some(0));
+    assert_eq!(decode_unsigned(-0.0), None);
+    for invalid in [-0.0, -1.0, 0.25, f64::NAN, f64::INFINITY, 4_294_967_296.0] {
+        for words in [[invalid, 0.0], [0.0, invalid]] {
+            assert_eq!(decode_u64(words), None);
+            assert_eq!(decode_i64(words), None);
+        }
+    }
+}
+
+#[test]
+fn native_increase_roundtrips_wide_signed_prices_and_rejects_negative_zero_limbs() {
+    use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
+    use volas_core::{Scalar, VolasError};
+
+    let codec = IndicatorCodec::new(IndicatorKernel::Increase { repeat: 1, direction: 1 }, Default::default()).unwrap();
+    let workspace = workspace(1 << 20);
+    let mut state = codec.start(0, &workspace).unwrap();
+    codec.advance_scalar_row(&mut state, 0, &[Scalar::I64(i64::MIN)], codec.clock(), &workspace).unwrap();
+    let mut words = vec![0.0; state.word_len()];
+    codec.write_words(&state, &mut words).unwrap();
+    assert_eq!(&words[31..34], &[2.0, 0.0, 2_147_483_648.0]);
+    let mut restored = codec.restore(&words, &workspace).unwrap();
+    assert_eq!(codec.advance_scalar_row(
+        &mut restored, 1, &[Scalar::I64(i64::MIN + 1)], codec.clock(), &workspace,
+    ).unwrap(), StepOutcome::Value(Some(1.0)));
+    words[32] = -0.0;
+    assert!(matches!(codec.restore(&words, &workspace), Err(VolasError::Value(_))));
+}

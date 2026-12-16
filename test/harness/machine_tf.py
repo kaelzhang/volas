@@ -10,6 +10,7 @@ from hypothesis import strategies as st
 from hypothesis.stateful import initialize, precondition, rule
 
 import volas
+from volas.errors import DTypeError
 
 from . import build, contracts
 from .data import EPOCHS, NS, Schema, make_rows, regimes
@@ -155,7 +156,12 @@ class TfMachine(FrameMachine):
                                 else np.full(len(bar), 0.5))
             return bar
 
-        expect = (TypeError, ValueError) if kind == 'dtype' else ValueError
+        if kind == 'range_index':
+            expect = DTypeError
+        elif kind == 'dtype':
+            expect = (TypeError, ValueError)
+        else:
+            expect = ValueError
         self.attempt(lambda: self.df.append(rejected_bar()), expect_error=expect,
                      label=f'fold rejected {kind}')
 

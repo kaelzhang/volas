@@ -326,7 +326,7 @@ mod tests {
     /// Both six-bar cases are derived directly from the setup/confirm geometry; full
     /// correctness vs TA-Lib is covered by the Python parity suite.
     #[test]
-    fn hikkake_initial_loop_index_5_branches() {
+    fn hikkake_can_publish_a_setup_or_confirmation_on_the_first_output_bar() {
         use crate::raw::indicators::test_support::{budget, col, prop_options, values};
         let o = [10.0; 6];
         let c = [10.0; 6];

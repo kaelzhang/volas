@@ -716,3 +716,92 @@ fn streaming_missing_cells_suppress_nan_raise_in_the_same_bucket() {
         assert_eq!(bar.bars().unwrap().columns()[0].get_f64(1).to_bits(), 0x7ff8_0000_0000_0042);
     }
 }
+
+#[test]
+fn preaggregated_count_seed_requires_i64_and_preserves_valid_display_and_raw_count() {
+    let spec = AggSpec::new(Agg::Count, []);
+    let mut ledger = MemoryBudget::host_default();
+    let wrong = bars(&[0], vec![("x", Column::f64(vec![9.0]))]);
+    let wrong_id = wrong.columns()[0].storage_identity();
+    assert!(matches!(
+        FormingBar::seeded(FRAME, spec.clone(), &wrong, &mut ledger),
+        Err(VolasError::DType(message)) if message.contains("count column \"x\" requires int64")
+    ));
+    assert_eq!(wrong.columns()[0].as_f64().unwrap(), [9.0]);
+    assert_eq!(wrong.columns()[0].storage_identity(), wrong_id);
+    assert_eq!(ledger.committed(), 0);
+
+    let display = bars(&[0], vec![("x", Column::i64(vec![99]))]);
+    let mut seeded = FormingBar::seeded(FRAME, spec.clone(), &display, &mut ledger).unwrap();
+    assert_eq!(display.columns()[0].as_i64().unwrap(), [99]);
+    for (value, replaces) in [(42, false), (32, true)] {
+        let next = bars(&[1], vec![("x", Column::i64(vec![value]))]);
+        let FoldOutcome::Updated { row, replaced_last_fine } = seeded.fold_bar(&next, 0, &mut ledger).unwrap()
+            else { panic!("expected a same-period Count row"); };
+        assert_eq!(replaced_last_fine, replaces);
+        assert_eq!(row.columns()[0].dtype(), DType::I64);
+        assert!(row.columns()[0].is_valid(0));
+        assert_eq!(row.columns()[0].as_i64().unwrap(), [2]);
+        assert_eq!(row.index().name(), Some("time"));
+        let IndexKind::Datetime(labels, zone) = row.index().kind() else {
+            panic!("expected a labelled datetime grid");
+        };
+        assert_eq!(labels.as_slice(), &[0]);
+        assert_eq!(zone, &Tz::Offset(8 * 3600));
+    }
+    drop(seeded);
+    assert_eq!(ledger.committed(), 0);
+
+    let empty = bars(&[], vec![("x", Column::f64(vec![]))]);
+    let mut seeded = FormingBar::seeded(FRAME, spec, &empty, &mut ledger).unwrap();
+    assert_eq!(seeded.empty_raw_seed().unwrap().columns()[0].dtype(), DType::F64);
+    let tick = bars(&[1], vec![("x", Column::f64(vec![f64::NAN]))]);
+    let FoldOutcome::Updated { row, replaced_last_fine: false } = seeded.fold_bar(&tick, 0, &mut ledger).unwrap()
+        else { panic!("expected first coarse row"); };
+    assert_eq!(row.height(), 1);
+    assert!(row.columns()[0].is_valid(0));
+    assert_eq!(row.columns()[0].as_i64().unwrap(), [1]);
+}
+
+#[test]
+fn checkpoint_free_append_and_resend_gate_nan_at_the_published_minimum() {
+    let nan = f64::from_bits(0x7ff8_0000_0000_0857);
+    for min_count in [1, 2, 3] {
+        for minute in [0, 1] {
+            let spec = AggSpec::new(Agg::Sum, []).with_reduction_options(ReductionOptions {
+                nan_policy: NanPolicy::Raise, min_count, ..Default::default()
+            });
+            let held = volume(&[0], vec![nan], &[true]);
+            let incoming = volume(&[minute], vec![nan], &[true]);
+            let mut ledger = MemoryBudget::host_default();
+            let mut seeded = FormingBar::seeded(FRAME, spec.clone(), &held, &mut ledger).unwrap();
+            let mut restored = FormingBar::from_restored(
+                FRAME, spec, held.try_clone().unwrap(), 0, None, &mut ledger,
+            ).unwrap();
+            for state in [&mut seeded, &mut restored] {
+                let before = ledger.committed();
+                let out = state.fold_bar(&incoming, 0, &mut ledger);
+                let eligible = if minute == 0 { 1 } else { 2 };
+                if min_count <= eligible {
+                    assert!(matches!(out, Err(VolasError::Value(_))));
+                    assert_eq!(ledger.committed(), before);
+                    assert_eq!(state.bars().unwrap().height(), 1);
+                    assert!(state.bars().unwrap().columns()[0].is_valid(0));
+                    assert_eq!(state.bars().unwrap().columns()[0].as_f64().unwrap()[0].to_bits(), nan.to_bits());
+                    assert_eq!(state.last_ts(), Some(0));
+                } else {
+                    let FoldOutcome::Updated { row, replaced_last_fine } = out.unwrap()
+                        else { panic!("expected one coarse row"); };
+                    assert_eq!(replaced_last_fine, minute == 0);
+                    assert_eq!(row.height(), 1);
+                    assert_eq!(row.columns()[0].dtype(), DType::F64);
+                    assert!(!row.columns()[0].is_valid(0));
+                    assert_eq!(state.bars().unwrap().height(), eligible);
+                    assert_eq!(state.last_ts(), Some(minute * MINUTE));
+                }
+            }
+            drop((seeded, restored));
+            assert_eq!(ledger.committed(), 0);
+        }
+    }
+}

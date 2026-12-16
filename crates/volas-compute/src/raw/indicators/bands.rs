@@ -1,5 +1,4 @@
 
-use crate::guard::{Order, Slide};
 use crate::raw::kernels;
 use volas_numeric::wide::Wide;
 
@@ -229,10 +228,6 @@ pub(crate) fn accbands_step_at(
             accband_wide(high, low, upper)
         }), period, budget).map_err(memory)?.value()
     }))
-}
-
-pub fn accbands_band_state_admits(period: usize, state: &[f64]) -> bool {
-    Slide::<1>::from_state_for(Order::AddDrop, period, state).is_some()
 }
 
 #[cfg(test)]

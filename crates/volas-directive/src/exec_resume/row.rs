@@ -35,7 +35,7 @@ pub(super) fn evaluate(
         Node::Command(cmd) => {
             let slot = continued!(cmd.args.slot);
             let value = continued!(slots(slot, row));
-            if cmd.name == "increase" {
+            if cmd.args.spec.output_dtype() == volas_core::DType::Bool {
                 Value::Bool(value.map(volas_compute::resume::decode_bool_word))
             } else {
                 value.map_or(Value::NA, Value::Float)

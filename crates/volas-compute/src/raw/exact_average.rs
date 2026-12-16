@@ -1,6 +1,6 @@
 //! Reversible integer numerators for sliding averages of finite binary64 values.
 
-use crate::state_words::{read_u32, Words};
+use crate::state_words::Words;
 use volas_numeric::wide::Wide;
 
 // Binary64 values use at most 2098 bits in units of the smallest subnormal.
@@ -72,16 +72,14 @@ impl DispersionMoments {
     pub(crate) fn read(words: Words<'_>) -> Option<Self> {
         let mut sums = Self::default();
         for (i, limb) in sums.sum.iter_mut().chain(&mut sums.square).enumerate() {
-            let lo = u64::from(read_u32(words.get(2 * i))?);
-            let hi = u64::from(read_u32(words.get(2 * i + 1))?);
-            *limb = lo | (hi << 32);
+            *limb = volas_numeric::state_words::decode_u64(words.array(2 * i))?;
         }
         Some(sums)
     }
 
     pub(crate) fn write(&self, words: &mut [f64]) {
         for (&limb, pair) in self.sum.iter().chain(&self.square).zip(words.chunks_exact_mut(2)) {
-            pair.copy_from_slice(&[f64::from(limb as u32), f64::from((limb >> 32) as u32)]);
+            pair.copy_from_slice(&volas_numeric::state_words::encode_u64(limb));
         }
     }
 
@@ -108,9 +106,7 @@ impl PairMoments {
         let mut state = Self::default();
         let limbs = state.first.iter_mut().flatten().chain(state.products.iter_mut().flatten());
         for (i, limb) in limbs.enumerate() {
-            let lo = u64::from(read_u32(words.get(2 * i))?);
-            let hi = u64::from(read_u32(words.get(2 * i + 1))?);
-            *limb = lo | (hi << 32);
+            *limb = volas_numeric::state_words::decode_u64(words.array(2 * i))?;
         }
         Some(state)
     }
@@ -118,7 +114,7 @@ impl PairMoments {
     pub(crate) fn write(&self, words: &mut [f64]) {
         let limbs = self.first.iter().flatten().chain(self.products.iter().flatten());
         for (&limb, pair) in limbs.zip(words.chunks_exact_mut(2)) {
-            pair.copy_from_slice(&[f64::from(limb as u32), f64::from((limb >> 32) as u32)]);
+            pair.copy_from_slice(&volas_numeric::state_words::encode_u64(limb));
         }
     }
 
@@ -184,6 +180,19 @@ impl Numerator {
         expand_signed_words(&self.0, -1074 - REMAINDER_BITS as i64, budget)
     }
 
+    pub(crate) fn csum(self) -> volas_numeric::exact::Csum {
+        let high = self.mean([1, 1]);
+        if !high.is_finite() {
+            return volas_numeric::exact::Csum::from_parts(high, 0.0, false);
+        }
+        let mut residual = self;
+        residual.add_product(-high, 1);
+        let low = residual.mean([1, 1]);
+        let mut claimed = Self::default();
+        claimed.add_product(low, 1);
+        volas_numeric::exact::Csum::from_parts(high, low, residual == claimed)
+    }
+
     pub(crate) fn matches_sum(&self, sum: volas_numeric::exact::Csum) -> bool {
         if !sum.is_exact() { return true; }
         let (high, low) = sum.words();
@@ -237,16 +246,14 @@ impl Numerator {
 
     pub(crate) fn write(self, words: &mut [f64]) {
         for (word, pair) in self.0.into_iter().zip(words.chunks_exact_mut(2)) {
-            pair.copy_from_slice(&[f64::from(word as u32), f64::from((word >> 32) as u32)]);
+            pair.copy_from_slice(&volas_numeric::state_words::encode_u64(word));
         }
     }
 
     pub(crate) fn read(words: Words<'_>) -> Option<Self> {
         let mut out = Self::default();
         for (i, limb) in out.0.iter_mut().enumerate() {
-            let low = u64::from(read_u32(words.get(2 * i))?);
-            let high = u64::from(read_u32(words.get(2 * i + 1))?);
-            *limb = low | high << 32;
+            *limb = volas_numeric::state_words::decode_u64(words.array(2 * i))?;
         }
         Some(out)
     }

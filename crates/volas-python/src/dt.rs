@@ -8,7 +8,7 @@
 //! ``tz_localize`` / ``tz_convert`` (a tz lives on the index or a scalar,
 //! never on a value column).
 
-use std::sync::Arc;
+use volas_core::index::SharedIndex;
 
 use pyo3::prelude::*;
 
@@ -42,7 +42,7 @@ impl PyDt {
         let inner = &series.inner;
         let data = py.detach(|| f(inner.data(), &mut MemoryBudget::host_default())).map_err(pyerr)?;
         Ok(PySeries {
-            inner: Series::new(inner.name().map(str::to_owned), data, Arc::clone(inner.index())).map_err(pyerr)?,
+            inner: Series::new(inner.name().map(str::to_owned), data, inner.index().clone()).map_err(pyerr)?,
         })
     }
 }
@@ -256,7 +256,7 @@ pub(crate) fn convert_to_datetime(
         (
             source.inner.data().clone(),
             source.inner.name().map(str::to_owned),
-            Arc::clone(source.inner.index()),
+            source.inner.index().clone(),
             MemoryBudget::host_default(),
         )
     } else {
@@ -265,7 +265,7 @@ pub(crate) fn convert_to_datetime(
         let input = columns.pop().expect("one datetime input");
         let rows = input.len();
         let index = Index::new(None, IndexKind::Range { start: 0, len: rows }).map_err(pyerr)?;
-        (input, None, Arc::new(index), budget)
+        (input, None, SharedIndex::try_new(index).map_err(pyerr)?, budget)
     };
     let output = obj.py().detach(|| input.astype_in_budget(target, &mut budget)).map_err(pyerr)?;
     Ok(PySeries { inner: Series::new(name, output, index).map_err(pyerr)? })

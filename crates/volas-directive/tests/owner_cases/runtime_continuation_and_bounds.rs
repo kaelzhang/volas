@@ -511,7 +511,7 @@ fn refresh_prefix_and_try_resume_tail_enforce_caller_budget() {
     let mut control = LiveFrame::bounded(init.clone(), 4, &["ema:3"], options, &mut host).unwrap();
     control.append_rows(&failing, &mut host).unwrap();
     assert!(
-        control.computed_first_present("ema:3").is_some(),
+        crate::checkpoint_fixtures::published_first_present(&control, "ema:3").is_some(),
         "ample budget must observe and publish the valid prefix before the failing row"
     );
 
@@ -533,7 +533,7 @@ fn refresh_prefix_and_try_resume_tail_enforce_caller_budget() {
     let mut bounded = LiveFrame::bounded(init, 4, &["ema:3"], options, &mut host).unwrap();
     bounded.append_rows(&failing, &mut tight_append).unwrap();
     assert!(
-        bounded.computed_first_present("ema:3").is_none(),
+        crate::checkpoint_fixtures::published_first_present(&bounded, "ema:3").is_none(),
         "tight budget that only covers append_rows must prevent refresh_prefix from bypassing to host_default"
     );
 }

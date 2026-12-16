@@ -39,6 +39,9 @@ impl IndicatorState {
     ) -> StepResult<Option<f64>> {
         let slots = self.kernel.inputs();
         input.check_width(slots)?;
+        if !matches!(self.kernel, IndicatorKernel::Increase { .. }) {
+            input.validate_f64(absolute)?;
+        }
         if matches!(self.body, Body::MavpCovered(_)) { return Err(invalid_state().into()); }
         if matches!(self.body, Body::Activity(_) | Body::Pipeline(_) | Body::Direction(_)) {
             let options = self.kernel.with_clock(self.options, clock);

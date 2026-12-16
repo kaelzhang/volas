@@ -233,7 +233,10 @@ impl WindowSpec {
             WindowKind::Rolling(rolling) => {
                 if !rolling.inspect(auxiliary, math, cursor, clock, |i| self.read_sample(words, width, i)) { return false; }
                 if matches!(rolling, Rolling::UltimateOscillator(_))
-                    && !Rolling::inspect_close(words.array(words.len - Rolling::CLOSE_WORDS), cursor)
+                    && !Rolling::inspect_close(
+                        words.array(words.len - Rolling::CLOSE_WORDS), cursor, clock,
+                        math.len, |i| self.read_sample(words, width, i),
+                    )
                 {
                     return false;
                 }
@@ -281,7 +284,10 @@ impl WindowSpec {
             let live = &mut live[..composition.state_words()];
             words.sub(SUMMARY, live.len()).copy(live);
             if math.seen == 0 { return crate::resume::zero(live); }
-            if !composition.admits(live) { return false; }
+            let (row, at) = Self::composition_source(
+                cursor, clock, math.seen, math.len, |i| self.read_sample(words, width, i),
+            );
+            if !composition.admits(row, at, live) { return false; }
         }
         true
     }

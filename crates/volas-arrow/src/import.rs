@@ -205,7 +205,7 @@ pub(crate) fn materialize_column(
     }
     let rows = column.len();
     budget.run(|budget, standalone| {
-        materialize_batches([[column]], rows, options, budget, standalone, "Arrow import")
+        materialize_batches([[column]], rows, options, budget, standalone, "Arrow import", 0)
             .map(|mut cols| cols.swap_remove(0))
     })
 }
@@ -227,9 +227,14 @@ pub fn column_import_budget(
         return Ok((0, 0));
     }
     let rows = check_column_chunks(inputs)?;
-    let batches = inputs.iter().map(AsRef::as_ref);
-    let planned = plan_import(batches, rows, options, "Arrow import")?;
-    Ok((planned.buffers.peak_bytes(), planned.buffers.persistent_bytes()))
+    let chunks = || inputs.iter().map(crate::ArrowInput::imported);
+    let (_, kind, sharing) = plan_column_storage(inputs[0].imported(), inputs.len() == 1, rows, options, chunks)?;
+    let mut buffers = MaterializationPlan::new("Arrow import", rows);
+    buffers.push(kind, sharing, Lifetime::Persistent);
+    if let Some(bytes) = alignment_bytes(inputs.iter().map(AsRef::as_ref)) {
+        buffers.push_workspace(0, bytes);
+    }
+    Ok((buffers.peak_bytes(), buffers.persistent_bytes()))
 }
 
 /// Import the already validated chunks used by the caller's column quote.
@@ -254,7 +259,7 @@ pub(crate) fn import_column_inputs(
             return borrowed;
         }
     }
-    materialize_batches(inputs, rows, options, budget, false, role)
+    materialize_batches(inputs, rows, options, budget, false, role, 0)
         .map(|mut cols| cols.swap_remove(0))
 }
 
@@ -283,13 +288,24 @@ pub(crate) fn materialize_batches<B: AsRef<[Imported]>>(
     budget: &mut MemoryBudget,
     standalone: bool,
     role: &'static str,
+    directory_bytes: u128,
 ) -> Result<Vec<Column>> {
+    if directory_bytes != 0 {
+        check_import_peak(budget, standalone, rows, directory_bytes, "Arrow import entries")?;
+    }
     let planned = plan_import(batches.as_ref().iter().map(AsRef::as_ref), rows, options, role)?;
     // Caller refusals use MaterializationPlan's original row-count diagnostic.
     if standalone {
-        check_import_peak(budget, true, rows, planned.buffers.peak_bytes(), role)?;
+        check_import_peak(budget, true, rows, planned.buffers.peak_bytes().saturating_add(directory_bytes), role)?;
     }
-    admit_and_materialize(batches, planned, options.nan_to_na, budget)
+    let mut scope = budget.scope();
+    if directory_bytes != 0 {
+        scope.charge_persistent(rows, directory_bytes, "Arrow import entries")?;
+        scope.mark_transient();
+    }
+    let cols = admit_and_materialize(batches, planned, options.nan_to_na, &mut scope)?;
+    scope.commit();
+    Ok(cols)
 }
 
 /// Admit final storage and the largest batch's alignment copies, then write and
@@ -343,6 +359,42 @@ fn admit_and_materialize<B: AsRef<[Imported]>>(
     Ok(output)
 }
 
+/// Admit a directory replacement beside its old capacity and the allocations
+/// that will coexist with the new directory.
+#[doc(hidden)]
+pub fn grow_import_directory<T>(
+    entries: &mut Vec<T>, max: usize, rows: usize, (new_entry_bytes, lower): (u128, u128),
+    standalone: bool, budget: &mut MemoryBudget, role: &'static str,
+) -> Result<()> {
+    let count = entries.len().checked_add(1)
+        .ok_or_else(|| volas_core::materialization::capacity_overflow(role))?;
+    let old = entries.capacity();
+    let new = old.max(volas_core::materialization::growth_capacity(old, count).min(max));
+    let step = size_of::<T>() as u128;
+    let resize = if new > old { new as u128 * step } else { 0 };
+    let extra = (new - old) as u128 * step + new_entry_bytes;
+    std::alloc::Layout::array::<T>(new)
+        .map_err(|_| volas_core::materialization::capacity_overflow(role))?;
+    check_import_peak(budget, standalone, rows, resize.max(extra.saturating_add(lower)), role)?;
+    if new > old {
+        volas_core::reserve_row_storage(count, role, |_| entries.try_reserve_exact(new - entries.len()))?;
+    }
+    let actual = (entries.capacity() - old) as u128 * step + new_entry_bytes;
+    let mut charge = budget.scope();
+    charge.charge_persistent(rows, actual, role)?;
+    charge.commit();
+    Ok(())
+}
+
+/// At most one of the planning, active batch, and final output directories is
+/// live beside the builders. Each is reserved exactly to the schema width.
+pub(crate) fn stream_materialization_directory(width: usize) -> u128 {
+    let beside_builds = size_of::<(Storage, PlanSlot)>()
+        .max(size_of::<ArrayRef>())
+        .max(size_of::<Column>());
+    width as u128 * (size_of::<Build>() + beside_builds) as u128
+}
+
 pub(crate) fn reserve_entries<T>(len: usize, role: &'static str) -> Result<Vec<T>> {
     std::alloc::Layout::array::<T>(len)
         .map_err(|_| volas_core::materialization::capacity_overflow(role))?;
@@ -360,6 +412,7 @@ enum Storage {
 }
 
 /// A column being built.
+#[repr(C)]
 enum Build {
     Borrowed(Column),
     Writing(Writer),
@@ -385,30 +438,41 @@ fn plan_import<'a>(
         VolasError::Value("expected at least one Arrow batch".into())
     })?;
     let single = batches.len() == 1;
-    let mode = options.nan_to_na;
     let mut buffers = MaterializationPlan::new(role, rows);
     let mut columns = reserve_entries(first.len(), "Arrow import entries")?;
     for (i, column) in first.iter().enumerate() {
-        let (storage, kind, sharing) = if let Some((src, layout)) = borrowable(column, single, options) {
-            let mask = column.needs_validity(mode)?;
-            let (kind, sharing) = borrowed_storage(src.len(), mask);
-            (Storage::Borrow { src: src.clone(), layout, mask }, kind, sharing)
-        } else {
-            let chunks = || batches.clone().map(move |batch| &batch[i]);
-            let owned = Owned::plan(column.data_type(), rows, chunks(), mode)?;
-            let kind = owned.storage();
-            (Storage::Own(owned), kind, SharingMode::Owned)
-        };
+        let chunks = || batches.clone().map(move |batch| &batch[i]);
+        let (storage, kind, sharing) = plan_column_storage(column, single, rows, options, chunks)?;
         let slot = buffers.push(kind, sharing, Lifetime::Persistent);
         columns.push((storage, slot));
     }
-    let copies = batches.filter_map(|batch| {
+    let copies = alignment_bytes(batches).map(|bytes| buffers.push_workspace(0, bytes));
+    Ok(Planned { buffers, columns, copies })
+}
+
+fn plan_column_storage<'a, I: Iterator<Item = &'a Imported>>(
+    column: &'a Imported, single: bool, rows: usize, options: BudgetImportOptions,
+    chunks: impl FnOnce() -> I,
+) -> Result<(Storage, BufferKind, SharingMode)> {
+    let mode = options.nan_to_na;
+    if let Some((src, layout)) = borrowable(column, single, options) {
+        let mask = column.needs_validity(mode)?;
+        let (kind, sharing) = borrowed_storage(src.len(), mask);
+        Ok((Storage::Borrow { src: src.clone(), layout, mask }, kind, sharing))
+    } else {
+        let owned = Owned::plan(column.data_type(), rows, chunks(), mode)?;
+        let kind = owned.storage();
+        Ok((Storage::Own(owned), kind, SharingMode::Owned))
+    }
+}
+
+fn alignment_bytes<'a>(batches: impl Iterator<Item = &'a [Imported]>) -> Option<u128> {
+    batches.filter_map(|batch| {
         batch.iter().filter_map(|column| match column {
             Imported::Readable(_) => None,
             Imported::Unaligned { copies, .. } => Some(*copies),
         }).reduce(u128::saturating_add)
-    }).max().map(|bytes| buffers.push_workspace(0, bytes));
-    Ok(Planned { buffers, columns, copies })
+    }).max()
 }
 
 /// What borrowing `src` builds: its missing-value mask, if it has missing values.

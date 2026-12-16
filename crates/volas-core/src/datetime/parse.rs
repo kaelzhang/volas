@@ -47,9 +47,7 @@ enum ParsedInt {
 }
 
 fn parse_signed_int(text: &str) -> Option<ParsedInt> {
-    let bytes = text.as_bytes();
-    let sign = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
-    if bytes.len() <= sign || !bytes[sign..].iter().all(u8::is_ascii_digit) {
+    if !super::signed_ascii_integer(text) {
         return None;
     }
     match text.parse::<i64>() {
@@ -57,7 +55,7 @@ fn parse_signed_int(text: &str) -> Option<ParsedInt> {
         Err(err) if matches!(err.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) => {
             let tail = &text[text.len().saturating_sub(4)..];
             let mod400 = tail.parse::<i64>().unwrap_or(0) % 400;
-            let leap = civil::is_leap_year(if bytes[0] == b'-' { -mod400 } else { mod400 });
+            let leap = civil::is_leap_year(if text.starts_with('-') { -mod400 } else { mod400 });
             Some(ParsedInt::Overflow { leap })
         }
         Err(_) => None,
@@ -243,10 +241,10 @@ impl Fields {
         Some(hour)
     }
 
-    fn wall(&self) -> Option<Result<ParsedWall>> {
+    fn wall(&self) -> Option<std::result::Result<ParsedWall, ExplicitFailure>> {
         let nano = self.nano.unwrap_or(0) as u32;
         let overflow = || {
-            super::require_whole_nanoseconds(self.sub_ns).err().unwrap_or_else(super::out_of_range)
+            if self.sub_ns { ExplicitFailure::Precision } else { ExplicitFailure::Range }
         };
         let from_days = |days: i64| -> std::result::Result<Civil, CivilError> {
             let (y, m, d) = civil::civil_from_days(days);
@@ -519,12 +517,52 @@ fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> std::result::Resul
 /// A numeric offset can have several valid prefixes. Resume at the next token
 /// with the next candidate after a mismatch, using a stack independent of the
 /// call stack for arbitrarily long formats.
+enum ExplicitFailure {
+    Mismatch,
+    ZoneName,
+    Precision,
+    Range,
+    Localize(crate::tz::LocalWallFailure),
+}
+
+impl ExplicitFailure {
+    fn finish(
+        self,
+        input: &str,
+        format: &str,
+        tz: &Tz,
+        errors: crate::DatetimeParseErrors,
+        budget: &crate::MemoryBudget,
+    ) -> Result<Option<i64>> {
+        use ExplicitFailure::*;
+        if errors == crate::DatetimeParseErrors::Coerce && !matches!(self, Range) {
+            return Ok(None);
+        }
+        let (input, input_suffix) = super::text_preview(input);
+        let (format, format_suffix) = super::text_preview(format);
+        let (parts, wrap): ([&str; 7], fn(String) -> VolasError) = match self {
+            Mismatch => (["\"", input, input_suffix, "\" does not match format \"", format, format_suffix, "\""], VolasError::Value),
+            ZoneName => (["format \"", format, format_suffix, "\": %Z (a time-zone name) is not supported — use a numeric offset (%z / %:z), or parse without format= and localize", "", "", ""], VolasError::Value),
+            Range => (["\"", input, input_suffix, "\" is outside the datetime64[ns] range", "", "", ""], VolasError::Overflow),
+            Precision => return Err(super::sub_nanosecond_precision_loss()),
+            Localize(failure) => return Err(failure.diagnostic(tz)),
+        };
+        let len = parts.iter().map(|part| part.len()).sum();
+        let bytes = budget.workspace("strptime diagnostic").alloc_vec::<u8>(len, 0)?;
+        let mut message = String::from_utf8(bytes).expect("empty diagnostic buffer");
+        for part in parts {
+            message.push_str(part);
+        }
+        Err(wrap(message))
+    }
+}
+
 fn read_tokens(
     input: &str,
     mut tokens: &[Token<'_>],
     tz: &Tz,
     budget: &crate::MemoryBudget,
-) -> Result<Option<i64>> {
+) -> Result<std::result::Result<i64, ExplicitFailure>> {
     let mut text = input;
     const ROLE: &str = "strptime offset candidates";
     let mut fields = Fields::default();
@@ -533,7 +571,7 @@ fn read_tokens(
     let mut deferred_err = None;
     loop {
         let mut allocation_error = None;
-        let parsed = (|| -> Option<Result<i64>> {
+        let parsed = (|| -> Option<std::result::Result<i64, ExplicitFailure>> {
             while let Some((token, tail)) = tokens.split_first() {
                 tokens = tail;
                 match token {
@@ -613,26 +651,27 @@ fn read_tokens(
                 Err(err) => return Some(Err(err)),
             };
             let floor = match (fields.offset, fields.timestamp) {
-                (None, None) => tz.localize_text_floor(wall.civil, wall.carry),
+                (None, None) => tz.classify_text_floor(wall.civil, wall.carry),
                 (offset, _) => Ok(wall.offset_floor(offset.unwrap_or(0) as i32)),
             };
-            Some(floor.and_then(|floor| super::exact_text_instant(floor, fields.sub_ns)))
+            Some(floor.map_err(ExplicitFailure::Localize).and_then(|floor| {
+                if fields.sub_ns {
+                    return Err(ExplicitFailure::Precision);
+                }
+                i64::try_from(floor).ok().filter(|&ns| ns != super::NAT)
+                    .ok_or(ExplicitFailure::Range)
+            }))
         })();
         if let Some(error) = allocation_error {
             return Err(error);
         }
         match parsed {
-            Some(Ok(ns)) => return Ok(Some(ns)),
+            Some(Ok(ns)) => return Ok(Ok(ns)),
             Some(Err(err)) => deferred_err = Some(err),
             None => {},
         }
         let Some(alternative) = alternatives.pop() else {
-            return deferred_err.map_or(Ok(None), |error| {
-                Err(match error {
-                    VolasError::Value(_) | VolasError::PrecisionLoss(_) => error,
-                    _ => super::text_range_error(format_args!("\"{input}\"")),
-                })
-            });
+            return Ok(Err(deferred_err.unwrap_or(ExplicitFailure::Mismatch)));
         };
         (text, tokens, fields) = alternative;
     }
@@ -682,47 +721,40 @@ impl<'a> ParseTokens<'a> {
 /// An explicit format compiled once for a scalar or a batch of text values.
 pub struct Strptime<'a> {
     fmt: &'a str,
-    tokens: Result<Option<ParseTokens<'a>>>,
+    tokens: Option<ParseTokens<'a>>,
     zone_name: bool,
 }
 
 impl<'a> Strptime<'a> {
-    /// Compile without changing validation timing for an empty or all-missing batch.
-    pub fn new(fmt: &'a str) -> Self {
-        Self::compiled(fmt, ParseTokens::compile(fmt, &crate::MemoryBudget::host_default()))
-    }
-
-    pub(crate) fn new_in_budget(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Self> {
+    /// Compile an explicit format against the operation's available workspace.
+    #[doc(hidden)]
+    pub fn new_in_budget(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Self> {
         let tokens = ParseTokens::compile(fmt, budget)?;
-        Ok(Self::compiled(fmt, Ok(tokens)))
-    }
-
-    fn compiled(fmt: &'a str, tokens: Result<Option<ParseTokens<'a>>>) -> Self {
-        let zone_name = tokens.as_ref().ok().and_then(Option::as_ref).is_some_and(|tokens| {
+        let zone_name = tokens.as_ref().is_some_and(|tokens| {
             tokens.as_slice().iter().any(|t| matches!(t, Token::Field(Spec { code: 'Z', .. })))
         });
-        Self { fmt, tokens, zone_name }
+        Ok(Self { fmt, tokens, zone_name })
     }
 
-    /// Parse one value, a zone-less wall clock read in `tz`, retaining its text in
-    /// mismatch and range errors; a wall clock `tz` skips or repeats is a `Value`
-    /// error.
-    pub fn parse(&self, s: &str, tz: &Tz) -> Result<i64> {
-        self.parse_in_budget(s, tz, &crate::MemoryBudget::host_default())
-    }
-
-    pub(crate) fn parse_in_budget(&self, s: &str, tz: &Tz, budget: &crate::MemoryBudget) -> Result<i64> {
-        let fmt = self.fmt;
-        let mismatch = || VolasError::Value(format!("\"{s}\" does not match format \"{fmt}\""));
-        let tokens = self.tokens.as_ref().map_err(Clone::clone)?.as_ref().ok_or_else(mismatch)?;
-        if self.zone_name {
-            return Err(VolasError::Value(format!(
-                "format \"{fmt}\": %Z (a time-zone name) is not supported — use a numeric \
-                 offset (%z / %:z), or parse without format= and localize"
-            )));
-        }
+    /// Parse one value, interpreting a zone-less wall clock in `tz`.
+    #[doc(hidden)]
+    pub fn parse_in_budget(
+        &self,
+        s: &str,
+        tz: &Tz,
+        errors: crate::DatetimeParseErrors,
+        budget: &crate::MemoryBudget,
+    ) -> Result<Option<i64>> {
         let scratch = budget.workspace("strptime format tokens")
-            .sub_budget(1, tokens.heap.as_ref().map_or(0, vec_bytes))?;
-        read_tokens(s, tokens.as_slice(), tz, &scratch)?.ok_or_else(mismatch)
+            .sub_budget(1, self.tokens.as_ref().and_then(|t| t.heap.as_ref()).map_or(0, vec_bytes))?;
+        let parsed = match &self.tokens {
+            None => Err(ExplicitFailure::Mismatch),
+            Some(_) if self.zone_name => Err(ExplicitFailure::ZoneName),
+            Some(tokens) => read_tokens(s, tokens.as_slice(), tz, &scratch)?,
+        };
+        match parsed {
+            Ok(ns) => Ok(Some(ns)),
+            Err(failure) => failure.finish(s, self.fmt, tz, errors, &scratch),
+        }
     }
 }

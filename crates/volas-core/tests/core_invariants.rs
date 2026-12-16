@@ -1,5 +1,6 @@
 //! Core admission, bounds, write-domain, datetime, and reduction invariants.
 
+use volas_core::index::SharedIndex;
 #[path = "support/replacement_row.rs"]
 mod replacement_row;
 use replacement_row::append_replacement;
@@ -7,13 +8,12 @@ use replacement_row::append_replacement;
 #[path = "support/allocation.rs"]
 mod allocation;
 
-use std::sync::Arc;
 
 use volas_core::column::fold::ColumnFold;
 use volas_core::column::join::ColumnSegment;
 use volas_core::column::selection::{Keep, Selection};
 use volas_core::datetime::{
-    locate_ns_in_tz, parse_freq_ns, parse_ns, parse_ns_format, rescale_exact, TimeUnit,
+    locate_ns_in_tz, parse_freq_ns, parse_ns, rescale_exact, TimeUnit,
 };
 use volas_core::{
     explicit_infinity, f16_bits_to_f64,
@@ -201,24 +201,24 @@ fn column_isin_many_rejects_incomparable_dtypes_like_comparison() {
 #[test]
 fn parse_ns_format_checks_calendar_and_trailing_before_sub_ns() {
     // Invalid calendar date with sub-nanosecond digits must report Value, not PrecisionLoss.
-    let err = parse_ns_format("2024-02-30 12:00:00.1234567891", "%Y-%m-%d %H:%M:%S.%f").unwrap_err();
+    let err = explicit_utc("2024-02-30 12:00:00.1234567891", "%Y-%m-%d %H:%M:%S.%f").unwrap_err();
     assert!(matches!(err, VolasError::Value(_)), "expected Value for Feb 30 + sub-ns, got {err:?}");
 
     // Trailing garbage with sub-nanosecond digits must report Value, not PrecisionLoss.
-    let err = parse_ns_format("2024-01-15 12:00:00.1234567891xyz", "%Y-%m-%d %H:%M:%S.%f").unwrap_err();
+    let err = explicit_utc("2024-01-15 12:00:00.1234567891xyz", "%Y-%m-%d %H:%M:%S.%f").unwrap_err();
     assert!(matches!(err, VolasError::Value(_)), "expected Value for trailing garbage + sub-ns, got {err:?}");
 
     // RFC3339 %+ with invalid calendar date + sub-ns must also report Value.
-    let err = parse_ns_format("2024-02-30T12:00:00.1234567891Z", "%+").unwrap_err();
+    let err = explicit_utc("2024-02-30T12:00:00.1234567891Z", "%+").unwrap_err();
     assert!(matches!(err, VolasError::Value(_)), "expected Value for %+ Feb 30 + sub-ns, got {err:?}");
 
     // Valid date with nonzero sub-ns digits reports PrecisionLoss.
-    let err = parse_ns_format("2024-01-15 12:00:00.1234567891", "%Y-%m-%d %H:%M:%S.%f").unwrap_err();
+    let err = explicit_utc("2024-01-15 12:00:00.1234567891", "%Y-%m-%d %H:%M:%S.%f").unwrap_err();
     assert!(matches!(err, VolasError::PrecisionLoss(_)), "expected PrecisionLoss, got {err:?}");
 
     // Valid date with trailing zeros beyond 9 fractional digits succeeds.
-    let exact = parse_ns_format("2024-01-15 12:00:00.123456789000", "%Y-%m-%d %H:%M:%S.%f").unwrap();
-    assert_eq!(exact, parse_ns_format("2024-01-15 12:00:00.123456789", "%Y-%m-%d %H:%M:%S.%f").unwrap());
+    let exact = explicit_utc("2024-01-15 12:00:00.123456789000", "%Y-%m-%d %H:%M:%S.%f").unwrap();
+    assert_eq!(exact, explicit_utc("2024-01-15 12:00:00.123456789", "%Y-%m-%d %H:%M:%S.%f").unwrap());
 
     // Frequency parser maps integer overflow to Overflow and bad syntax to Value.
     assert!(matches!(parse_freq_ns("999999999999999999999999s"), Err(VolasError::Overflow(_))));
@@ -638,9 +638,9 @@ fn f16_bits_to_f64_decodes_specials_subnormals_and_normals() {
 fn series_tz_localize_and_tz_convert() {
     let mut budget = MemoryBudget::host_default();
     let ns = volas_core::datetime::parse_ns("2021-01-01 12:00:00").unwrap();
-    let naive_idx = Arc::new(
+    let naive_idx = SharedIndex::try_new(
         Index::new(None, IndexKind::Datetime(vec![ns].into(), Tz::Naive)).unwrap(),
-    );
+    ).unwrap();
     let s = Series::new(Some("px".into()), Column::f64(vec![100.0]), naive_idx).unwrap();
 
     // Naive cannot tz_convert
@@ -684,9 +684,10 @@ fn fractional_text_just_outside_the_axis_has_mathematical_bounds() {
         ] {
             assert_eq!(location.cmp_target(op), TextInstantCmp::Const(expected));
         }
-        let formatted = volas_core::datetime::Strptime::new("%Y-%m-%d %H:%M:%S%.f");
+        let budget = volas_core::MemoryBudget::host_default();
+        let formatted = volas_core::datetime::Strptime::new_in_budget("%Y-%m-%d %H:%M:%S%.f", &budget).unwrap();
         assert!(matches!(parse_ns(text), Err(VolasError::PrecisionLoss(_))));
-        assert!(matches!(formatted.parse(text, &Tz::Utc), Err(VolasError::PrecisionLoss(_))));
+        assert!(matches!(formatted.parse_in_budget(text, &Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget), Err(VolasError::PrecisionLoss(_))));
     }
     let source = Column::str(cases.iter().map(|(text, ..)| (*text).into()).collect());
     for format in [None, Some("%Y-%m-%d %H:%M:%S%.f")] {
@@ -724,4 +725,11 @@ fn mapping_error_detail_preserves_structured_payloads() {
     assert!(matches!(mapped, VolasError::Io(failure)
         if failure.errno == Some(2) && failure.path == "prices.csv"
             && failure.message == "opening: no such file"));
+}
+
+fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
+    let budget = volas_core::MemoryBudget::host_default();
+    Ok(volas_core::datetime::Strptime::new_in_budget(format, &budget)?
+        .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget)?
+        .expect("strict explicit parse yields an instant"))
 }

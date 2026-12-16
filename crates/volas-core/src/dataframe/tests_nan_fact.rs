@@ -88,7 +88,7 @@ fn slicing_and_selecting_keep_the_fact_right() {
     let df = known_clean();
     assert_eq!(x(&df.slice_data(0, 2).unwrap()).known_has_nan(), Some(false));
     assert_eq!(
-        x(&df.slice_rows(1, 3, SliceMode::ReadOnly).unwrap()).known_has_nan(),
+        x(&df.slice_rows_in_budget(1, 3, SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap()).known_has_nan(),
         Some(false)
     );
     assert_eq!(

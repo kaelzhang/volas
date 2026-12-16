@@ -111,7 +111,7 @@ fn string_index_snapshots_stay_fixed_under_a_concurrent_writer() {
         Some(Index::new(None, IndexKind::Str([label(i)].into_iter().collect())).unwrap())).unwrap();
     let mut df = frame(0);
     let readers: Vec<_> = (0..4).map(|_| {
-        let (send, receive) = std::sync::mpsc::channel::<std::sync::Arc<Index>>();
+        let (send, receive) = std::sync::mpsc::channel::<super::SharedIndex>();
         let handle = std::thread::spawn(move || {
             let mut held = Vec::new();
             for view in receive {

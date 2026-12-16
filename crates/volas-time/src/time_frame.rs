@@ -158,7 +158,7 @@ impl TimeFrame {
     /// The grid step of a sub-day frame in nanoseconds; `None` for the
     /// day-and-longer (calendar) frames.
     fn sub_day_ns(self) -> Option<i64> {
-        match self.duration_secs() {
+        match self.nominal_grid_seconds() {
             Some(secs) if secs < SECS_PER_DAY => Some(secs * NS_PER_SEC),
             _ => None,
         }
@@ -209,16 +209,15 @@ impl TimeFrame {
             Year1 => self == Month1 || day_aligned,
             Month1 => day_aligned,
             Week1 => day_aligned,
-            _ => match (self.duration_secs(), dst.duration_secs()) {
+            _ => match (self.nominal_grid_seconds(), dst.nominal_grid_seconds()) {
                 (Some(s), Some(d)) => d > s && d % s == 0,
                 _ => false,
             },
         }
     }
 
-    /// The frame's length in its own unit: a sub-day frame is an exact number of
-    /// seconds; a frame of a day or longer is a count of days, weeks, months or
-    /// years (calendar units, whose wall-clock length is not fixed).
+    /// The step on the local grid in seconds, days, weeks, months or years.
+    /// Elapsed time between grid boundaries can vary across offset transitions.
     pub fn span(self) -> Span {
         use TimeFrame::*;
         match self {
@@ -242,9 +241,9 @@ impl TimeFrame {
         }
     }
 
-    /// The fixed duration in seconds for the fixed-length frames; `None` for the
-    /// variable-length calendar frames (`Month1` / `Year1`).
-    fn duration_secs(self) -> Option<i64> {
+    /// Express the local grid step in seconds for frames through weeks.
+    /// Months and years vary in the number of calendar days they span.
+    fn nominal_grid_seconds(self) -> Option<i64> {
         match self.span() {
             Span::Seconds(s) => Some(s),
             Span::Days(k) => Some(k * SECS_PER_DAY),
@@ -257,7 +256,7 @@ impl TimeFrame {
 /// A [`TimeFrame`]'s length in its own unit (see [`TimeFrame::span`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Span {
-    /// A sub-day frame: an exact duration of this many seconds.
+    /// A sub-day frame: a nominal local-grid step of this many seconds.
     Seconds(i64),
     /// This many days.
     Days(i64),
@@ -288,12 +287,13 @@ pub(crate) fn require_datetime<'a>(
     strict: bool,
     diagnostic: &'static str,
 ) -> Result<(&'a [i64], &'a Tz)> {
-    if let IndexKind::Datetime(labels, tz) = index.kind() {
-        if !strict || index.is_strict_datetime() {
-            return Ok((labels.as_slice(), tz));
-        }
+    let IndexKind::Datetime(labels, tz) = index.kind() else {
+        return Err(VolasError::DType(diagnostic.into()));
+    };
+    if strict && !index.is_strict_datetime() {
+        return Err(VolasError::Value(diagnostic.into()));
     }
-    Err(VolasError::Value(diagnostic.into()))
+    Ok((labels.as_slice(), tz))
 }
 
 pub(crate) fn period_key(period: &DataFrame, tf: TimeFrame, tz: &Tz) -> Result<i64> {
@@ -507,7 +507,7 @@ mod tests {
         use TimeFrame::*;
         for (s, d) in [
             (Min5, Min5), // identity (= copy)
-            // every fixed-duration source frame tiles a coarser one on the epoch grid
+            // each source grid tiles the destination local grid
             (Sec1, Min1),
             (Min1, Min5),
             (Min30, Hour1),
@@ -572,8 +572,12 @@ mod tests {
             assert_eq!(TimeFrame::from_label(tf.label()).unwrap(), tf);
         }
         // Upper-case aliases also parse.
-        for alias in ["1S", "2H", "4H", "6H", "8H", "12H", "3D", "1W", "1Y"] {
-            assert!(TimeFrame::from_label(alias).is_ok());
+        use TimeFrame::*;
+        for (alias, expected) in [
+            ("1S", Sec1), ("2H", Hour2), ("4H", Hour4), ("6H", Hour6),
+            ("8H", Hour8), ("12H", Hour12), ("3D", Day3), ("1W", Week1), ("1Y", Year1),
+        ] {
+            assert_eq!(TimeFrame::from_label(alias).unwrap(), expected);
         }
     }
 
@@ -590,7 +594,19 @@ mod tests {
     }
 
     #[test]
-    fn span_is_exact_seconds_below_a_day_and_calendar_units_above() {
+    fn four_hour_local_grid_shortens_at_the_spring_forward_transition() {
+        let zone = Tz::parse("America/New_York").unwrap();
+        let frame = TimeFrame::Hour4;
+        let midnight_utc = 1_710_046_800_000_000_000;
+        let four_am_utc = 1_710_057_600_000_000_000;
+        assert_eq!(frame.span(), Span::Seconds(14_400));
+        assert_eq!(frame.period_start(four_am_utc - 1, &zone).unwrap(), midnight_utc);
+        assert_eq!(frame.period_start(four_am_utc, &zone).unwrap(), four_am_utc);
+        assert_eq!(four_am_utc - midnight_utc, 10_800_000_000_000);
+    }
+
+    #[test]
+    fn span_reports_local_seconds_below_a_day_and_calendar_units_above() {
         use TimeFrame::*;
         let seconds = [
             (Sec1, 1), (Min1, 60), (Min3, 180), (Min5, 300), (Min15, 900), (Min30, 1800),

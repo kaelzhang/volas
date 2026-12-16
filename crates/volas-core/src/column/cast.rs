@@ -202,7 +202,8 @@ impl Column {
                 if parser.is_none() {
                     parser = Some(datetime::Strptime::new_in_budget(format, budget)?);
                 }
-                parser.as_ref().expect("compiled explicit format").parse_in_budget(text, tz, budget)
+                return parser.as_ref().expect("compiled explicit format")
+                    .parse_in_budget(text, tz, errors, budget);
             } else {
                 datetime::parse_ns_in_tz(text, tz)
             };
@@ -655,7 +656,7 @@ impl Column {
             if matches!(
                 err.kind(),
                 std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
-            ) {
+            ) && datetime::signed_ascii_integer(v.get(i).trim()) {
                 overflow(i, target)
             } else {
                 bad(i, target)

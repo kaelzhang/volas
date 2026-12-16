@@ -289,8 +289,12 @@ fn spare_raw_capacity_accepts_a_tick_with_only_checkpoint_headroom() {
         fb.fold_bar(&tick, 0, &mut source).unwrap();
         cum.append(&tick, &mut source).unwrap();
     }
-    assert_eq!(fb.bars().unwrap().allocated_bytes(), RAW_BYTES);
-    assert_eq!(cum.forming_bar().unwrap().bars().unwrap().allocated_bytes(), RAW_BYTES);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            fb.bars().unwrap().columns(), Some(fb.bars().unwrap().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), RAW_BYTES);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            cum.forming_bar().unwrap().bars().unwrap().columns(), Some(cum.forming_bar().unwrap().bars().unwrap().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), RAW_BYTES);
     let tick = constant_float_bars(vec![1500 * SEC]);
     let mut fb_budget = MemoryBudget::with_cap(Some((fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap() + HEADROOM) as u64));
     let mut cum_budget = MemoryBudget::with_cap(Some((cum.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap() + HEADROOM) as u64));
@@ -301,8 +305,12 @@ fn spare_raw_capacity_accepts_a_tick_with_only_checkpoint_headroom() {
     assert_eq!(row.column("volume").unwrap().get_f64(0), 1501.0);
     let last = cum.last(&mut MemoryBudget::host_default()).unwrap().unwrap();
     assert_eq!(last.column("volume").unwrap().get_f64(0), 1501.0);
-    assert_eq!(fb.bars().unwrap().allocated_bytes(), RAW_BYTES);
-    assert_eq!(cum.forming_bar().unwrap().bars().unwrap().allocated_bytes(), RAW_BYTES);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            fb.bars().unwrap().columns(), Some(fb.bars().unwrap().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), RAW_BYTES);
+    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
+            cum.forming_bar().unwrap().bars().unwrap().columns(), Some(cum.forming_bar().unwrap().bars().unwrap().index()), &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap(), RAW_BYTES);
     assert_eq!(source.committed(), 0);
     assert_eq!(fb_budget.committed(), fb.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
     assert_eq!(cum_budget.committed(), cum.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
@@ -316,7 +324,7 @@ fn single_tick_budget_threshold_is_at_most_three_tick_batch_threshold() {
         let ticks = constant_float_bars((1500..1503).map(|t| t * 1_000_000_000).collect());
         let can_fold = |cap| {
             let mut source = MemoryBudget::host_default();
-            let roomy_seed = seed.slice_rows(0, seed.height(), volas_core::SliceMode::LiveAppend).unwrap();
+            let roomy_seed = seed.slice_rows_in_budget(0, seed.height(), volas_core::SliceMode::LiveAppend, &mut volas_core::MemoryBudget::host_default()).unwrap();
             let mut bar = FormingBar::from_bars(roomy_seed, TimeFrame::Day1, spec.clone(), &mut source).unwrap();
             let mut budget = MemoryBudget::with_cap(Some(cap));
             let result = if batch {
@@ -357,14 +365,18 @@ fn single_tick_budget_threshold_is_at_most_three_tick_batch_threshold() {
 fn batch_callback_reuses_shared_tails_and_admits_publication_at_the_exact_peak() {
     const SPARE: usize = 8192;
     const RAW_BYTES: u128 = 6 * SPARE as u128 * 8;
-    // Two five-column checkpoint branches, their exact sum workspaces, the
-    // operation table, and one row with six 8-byte values.
-    const AGGREGATE_BYTES: u128 = 2808;
+    // Two five-column checkpoint branches, their exact sum workspaces,
+    // and one row with six 8-byte values. Input operation storage is shared.
+    const AGGREGATE_BYTES: u128 = 2688;
     const LAYOUT_BYTES: u128 = 5 * size_of::<(DType, volas_core::CombineOp)>() as u128
         + volas_core::materialization::state::share_bytes::<Vec<(DType, volas_core::CombineOp)>>() as u128;
     const PUBLISH_BYTES: u128 = 16_384;
-    const ORIGINAL_CAP: u128 = RAW_BYTES + 2 * AGGREGATE_BYTES + PUBLISH_BYTES;
-    const EXACT_CAP: u128 = ORIGINAL_CAP + LAYOUT_BYTES;
+    const ORIGINAL_CAP: u128 = RAW_BYTES + 2 * 2808 + PUBLISH_BYTES;
+    // The draft's fine bars and aggregate, and the coarse callback output,
+    // each hold their own column directory through publication.
+    const DRAFT_DIRECTORIES: u128 = 3 * 5 * size_of::<Column>() as u128;
+    const EXACT_CAP: u128 =
+        RAW_BYTES + 2 * AGGREGATE_BYTES + LAYOUT_BYTES + DRAFT_DIRECTORIES + PUBLISH_BYTES;
     fn spare_seed() -> DataFrame {
         let values = || {
             let mut buf = Vec::with_capacity(SPARE);
@@ -387,7 +399,7 @@ fn batch_callback_reuses_shared_tails_and_admits_publication_at_the_exact_peak()
         })
     }
 
-    for cap in [ORIGINAL_CAP - 1, ORIGINAL_CAP, EXACT_CAP - 1, EXACT_CAP] {
+    for cap in [EXACT_CAP - 1, EXACT_CAP, ORIGINAL_CAP - 1, ORIGINAL_CAP] {
         let mut budget = MemoryBudget::with_cap(Some(cap as u64));
         let before = spare_seed();
         let mut bar = FormingBar::from_bars(spare_seed(), TimeFrame::Day1, AggSpec::ohlcv(), &mut budget).unwrap();
@@ -421,7 +433,7 @@ fn batch_callback_reuses_shared_tails_and_admits_publication_at_the_exact_peak()
             assert_eq!(bar.bars().unwrap().height(), 5);
             assert_eq!(bar.last_ts(), Some(500));
             assert_eq!(bar.bars().unwrap().index().to_column().unwrap().to_f64_vec().unwrap(), [100., 200., 300., 400., 500.]);
-            assert!(peak > AGGREGATE_BYTES as i128 && peak < PUBLISH_BYTES as i128, "{peak}");
+            assert!(peak > 2808 && peak < PUBLISH_BYTES as i128, "{peak}");
         }
     }
 }
@@ -489,7 +501,7 @@ fn cross_period_batches_refund_each_released_draft_before_publication() {
                 assert_eq!(bar.open_key(), Some((periods - 1) as i64 * MINUTE));
                 let raw = bar.bars().unwrap();
                 let start = fine.height() - ticks;
-                assert!(raw.equals(&fine.slice_rows(start, fine.height(), volas_core::SliceMode::ReadOnly).unwrap()));
+                assert!(raw.equals(&fine.slice_rows_in_budget(start, fine.height(), volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap()));
                 assert_eq!(budget.committed(), bar.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
                 assert_eq!(source.committed(), 0);
             } else {

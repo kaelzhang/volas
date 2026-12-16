@@ -86,7 +86,7 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
     // Place valid state anchors at boundary 1069 so slice_rows(520, 580) keeps them as boundary checkpoints.
     for name in ["full", "part"] {
         let anchor = state_at(&frame, name, 1069, vec![1.0]);
-        frame.keep_computed_anchors_in(name, vec![anchor], &mut volas_core::MemoryBudget::host_default()).unwrap();
+        frame.publish_anchor_batch_for_fixture(name, vec![anchor], &mut volas_core::MemoryBudget::host_default()).unwrap();
     }
 
     let sliced = frame.slice_rows(520, 580, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -172,7 +172,7 @@ fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history(
     }
         .unwrap();
     let anchor = state_at(&frame, "full", 1069, vec![1.0]);
-    frame.keep_computed_anchors_in("full", vec![anchor], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    frame.publish_anchor_batch_for_fixture("full", vec![anchor], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(
         frame.slice_rows(520, 580, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::PrecisionLoss(_))
@@ -270,7 +270,7 @@ fn advancing_past_a_zero_column_raw_checkpoint_retains_its_row_extent() {
         .unwrap();
     let anchor = state_at(&frame, "const_chain", 1069, vec![1.0]);
     frame
-        .keep_computed_anchors_in("const_chain", vec![anchor], &mut volas_core::MemoryBudget::host_default())
+        .publish_anchor_batch_for_fixture("const_chain", vec![anchor], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     let sliced = frame.slice_rows(520, 580, &mut volas_core::MemoryBudget::host_default()).unwrap();

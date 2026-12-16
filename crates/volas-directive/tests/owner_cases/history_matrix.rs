@@ -61,16 +61,23 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
         assert_eq!(cp.at, cut - 1);
         // the same history kept from a carried state
         if let Some(state) = cp.state.clone() {
-            if let Ok(kept) = Checkpoint::with_state_in(cp.binding().clone(), state, &mut volas_core::MemoryBudget::host_default()) {
-                FROM_STATE.with(|c| c.set(c.get() + 1));
-                match crate::owner_cases::CarriedReplay::new(df, node, &kept).through(n, 0, &mut volas_core::MemoryBudget::host_default()).unwrap() {
-                    Some((got, _)) => {
-                        if let Some(why) = matrix::output_diff(&got, &whole, cut..n) {
-                            fails.push(format!("replay from a carried state at {cut}: {why}"));
-                        }
+            let kept = Checkpoint::with_state_in(cp.binding().clone(), state, &mut volas_core::MemoryBudget::host_default())
+                .unwrap_or_else(|error| panic!("checkpoint at {cut} must restore: {error}"));
+            FROM_STATE.with(|c| c.set(c.get() + 1));
+            assert_eq!(kept.binding(), cp.binding());
+            assert_eq!(kept.at, cut - 1);
+            assert!(kept.state.as_deref().unwrap().iter().map(|word| word.to_bits()).eq(
+                cp.state.as_deref().unwrap().iter().map(|word| word.to_bits()),
+            ));
+            match crate::owner_cases::CarriedReplay::new(df, node, &kept).through(n, 0, &mut volas_core::MemoryBudget::host_default()).unwrap() {
+                Some((got, terminal)) => {
+                    assert_eq!(terminal.at, n - 1);
+                    assert_eq!(terminal.binding().covered.end, n);
+                    if let Some(why) = matrix::output_diff(&got, &whole, cut..n) {
+                        fails.push(format!("replay from a carried state at {cut}: {why}"));
                     }
-                    None => fails.push(format!("replay from a carried state at {cut} declined")),
                 }
+                None => fails.push(format!("replay from a carried state at {cut} declined")),
             }
         }
         match crate::owner_cases::CarriedReplay::new(df, node, &cp).through(n, 0, &mut volas_core::MemoryBudget::host_default()).unwrap() {
@@ -106,16 +113,22 @@ fn a_checkpoint_replays_every_carried_line_bit_exactly() {
     let classes = matrix::classes(ROWS);
     let mut carried = 0usize;
     let mut fails = Vec::new();
+    let contracts = matrix::resume_contracts();
+    let mut covered = BTreeSet::new();
     for line in &matrix::lines() {
         for text in matrix::variants(line) {
             let Ok(node) = parse(&text) else { panic!("{text} does not parse") };
-            if matches!(node.continuation(), volas_directive::types::Continuation::None) { continue; }
-            let reach = reach(&node);
-            let operands = if reach.history.recursive() {
-                reach.resume
-            } else {
-                reach.lookback
-            };
+            let expected = contracts.get_key_value(text.as_str()).and_then(|(&name, case)| {
+                covered.insert(name);
+                case.replay_inputs
+            });
+            let declared = (!matches!(node.continuation(), volas_directive::types::Continuation::None))
+                .then(|| {
+                    let reach = reach(&node);
+                    if reach.history.recursive() { reach.resume } else { reach.lookback }
+                });
+            assert_eq!(declared, expected, "{text}");
+            let Some(operands) = expected else { continue; };
             carried += 1;
             for data in &classes {
                 let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&data.frame, &node, operands)))
@@ -126,6 +139,7 @@ fn a_checkpoint_replays_every_carried_line_bit_exactly() {
             }
         }
     }
+    assert!(contracts.keys().all(|name| covered.contains(name)));
     assert!(carried > 40, "only {carried} carried lines — the matrix lost its reach");
     assert!(FROM_STATE.with(|c| c.get()) > 100, "checkpoints from a carried state were not exercised");
     assert!(fails.is_empty(), "{} checkpoint replay failure(s):\n{}", fails.len(), fails.join("\n"));

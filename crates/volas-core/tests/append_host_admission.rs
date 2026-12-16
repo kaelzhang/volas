@@ -5,7 +5,6 @@
 mod replacement_row;
 use replacement_row::append_replacement;
 
-use std::sync::Arc;
 use volas_core::{
     host_memory, CellWrite, Column, DataFrame, Index, IndexKind, VolasError, MAX_ROWS,
 };
@@ -30,12 +29,12 @@ fn single_column_padding_checks_host_memory_in_both_append_routes() {
     let err = target.admit_data_rows_in_budget(&empty_cols, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
 
     let err = target.append(&empty_cols).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
 }
 
 #[test]
@@ -54,7 +53,7 @@ fn joint_column_and_index_growth_admits_combined_bytes_against_host_memory() {
     let err = target.append(&incoming).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
 }
 
 #[test]
@@ -75,7 +74,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
     let err = empty_target.append(&tail).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(empty_target.equals(&before));
-    assert!(Arc::ptr_eq(empty_target.index(), before.index()));
+    assert!(empty_target.index().ptr_eq(before.index()));
 
     // 2. Shared wide frame + 1-row append COW.
     let mut wide = tail.clone();

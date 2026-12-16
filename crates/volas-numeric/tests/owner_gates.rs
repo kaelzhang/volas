@@ -119,66 +119,49 @@ fn ordinary_and_settled_means_share_the_quotient_in_ieee() {
     }
 }
 
-fn unbudgeted_exact_calls(rel: &str, source: &str) -> Vec<String> {
-    let source = prod_source(source);
-    let tokens = tokenize_rust(&source);
-    let mut scopes = Vec::new();
-    let mut violations = Vec::new();
-    for (i, &(line, token)) in tokens.iter().enumerate() {
-        let previous = i.checked_sub(1).map(|i| tokens[i].1);
-        match token {
-            Token::Punct(b'(') => scopes.push(match previous {
-                Some(Token::Ident(name @ (
-                    "with_budget" | "with_budget_ref" | "try_new" | "try_new_ref" |
-                    "try_of" | "try_of_rows" | "try_push" | "try_settle" | "try_normalized_wide_words"
-                ))) => Some(name),
-                _ => None,
-            }),
-            Token::Punct(b'[' | b'{') => scopes.push(None),
-            Token::Punct(b')' | b']' | b'}') => { scopes.pop(); }
-            Token::Ident("None")
-                if matches!(previous, Some(Token::Punct(b'(' | b',')))
-                    && matches!(tokens.get(i + 1), Some((_, Token::Punct(b')' | b',')))) =>
-            {
-                if let Some(Some(name)) = scopes.last() {
-                    violations.push(format!("{rel}:{line}: {name} must use its spill budget"));
-                }
-            }
-            _ => {}
-        }
-    }
-    violations
+#[test]
+fn exact_recovery_box_admits_and_refunds_its_payload_bytes() {
+    use volas_numeric::{exact::RecoveryBox, SpillBudget, SpillExhausted};
+
+    let payload = [17_u64, 23, 42];
+    let bytes = std::mem::size_of_val(&payload) as u128;
+    let tight = SpillBudget::new(bytes - 1);
+    assert!(matches!(RecoveryBox::try_new(payload, &tight), Err(SpillExhausted)));
+    assert_eq!(tight.live_bytes(), 0);
+    assert_eq!(tight.peak_bytes(), 0);
+
+    let exact = SpillBudget::new(bytes);
+    let owned = RecoveryBox::try_new(payload, &exact).unwrap();
+    assert_eq!(*owned, [17, 23, 42]);
+    assert_eq!(exact.live_bytes(), bytes);
+    assert_eq!(exact.peak_bytes(), bytes);
+    assert!(matches!(RecoveryBox::try_new(payload, &exact), Err(SpillExhausted)));
+    assert_eq!(exact.live_bytes(), bytes);
+    drop(owned);
+    assert_eq!(exact.live_bytes(), 0);
+    assert_eq!(exact.peak_bytes(), bytes);
 }
 
 #[test]
-fn exact_recovery_threads_the_spill_budget() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut violations = Vec::new();
-    for path in production_rs_files(&src).into_iter()
-        .filter(|path| path == &src.join("exact.rs") || path.starts_with(src.join("exact")))
-    {
-        let rel = path.strip_prefix(&src).unwrap().display().to_string();
-        let source = fs::read_to_string(path).expect("read exact source");
-        violations.extend(unbudgeted_exact_calls(&rel, &source));
-    }
-    assert!(violations.is_empty(), "{}", violations.join("\n"));
-}
+fn cumulative_sum_entries_fund_recovery_after_a_finite_overflow() {
+    use volas_numeric::{exact::Csum, SpillBudget, SpillExhausted};
 
-#[test]
-fn spill_budget_gate_handles_nested_and_multiline_calls() {
-    let source = r#"
-        fn read(budget: &SpillBudget) {
-            Csum::try_of_rows(rows.map(|row| [row, row * row]),
-                None,
-            );
-            let (value, status) = (0.0, None);
-            Csum::try_of([value], Some(budget));
-            RecoveryBox::try_new(words, None);
-        }
-        #[cfg(test)]
-        fn unbounded_fixture() { Csum::try_of(rows, None); }
-    "#;
-    assert_eq!(unbudgeted_exact_calls("fixture.rs", source).len(), 2);
+    // The mathematical sum is MAX even though the first two terms overflow.
+    let terms = [f64::MAX, f64::MAX, -f64::MAX];
+    let rows = terms.map(|value| [value, 1.0]);
+    let tight = SpillBudget::new(0);
+    assert!(matches!(Csum::try_of(terms, &tight), Err(SpillExhausted)));
+    assert!(matches!(Csum::try_of_rows(rows, &tight), Err(SpillExhausted)));
+    assert_eq!(tight.live_bytes(), 0);
+    assert_eq!(tight.peak_bytes(), 0);
+
+    let room = SpillBudget::new(4096);
+    let single = Csum::try_of(terms, &room).unwrap();
+    let [expanded, ordinary] = Csum::try_of_rows(rows, &room).unwrap();
+    assert_eq!(single.value().to_bits(), f64::MAX.to_bits());
+    assert_eq!(expanded.value().to_bits(), f64::MAX.to_bits());
+    assert_eq!(ordinary.value().to_bits(), 3.0_f64.to_bits());
+    assert_eq!(room.live_bytes(), 0);
 }
 
 #[test]

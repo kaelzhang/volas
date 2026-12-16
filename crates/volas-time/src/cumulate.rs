@@ -70,7 +70,8 @@ impl Cumulator {
         let mut cumulator = Self::new(tf, spec);
         cumulator.spec.check(fine)?;
         cumulation_index(fine)?;
-        let (closed, forming) = budget.transient(|scope| {
+        let mut scope = budget.scope();
+        let (closed, forming) = (|scope: &mut volas_core::BudgetScope<'_>| {
             let source_bytes = DataFrame::allocated_union_bytes_in_budget([fine], scope)?;
             scope.charge_persistent(fine.height(), source_bytes, ROLE)?;
             if fine.height() != 0 {
@@ -82,9 +83,11 @@ impl Cumulator {
                 tf, cumulator.spec.clone(), FormingState::EmptySeed(empty),
             );
             Ok((Some(closed), forming))
-        })?;
-        let retained = forming.measure_with_closed(closed.as_ref(), budget)?;
-        cumulator.reservation.try_resize(budget, fine.height(), retained, ROLE)?;
+        })(&mut scope)?;
+        let retained = forming.measure_with_closed(closed.as_ref(), &mut scope)?;
+        cumulator.reservation.publish_from_scope(
+            scope, fine.height(), retained, retained, ROLE, |_| Ok::<_, VolasError>(()),
+        )?;
         cumulator.closed = closed;
         cumulator.forming = Some(forming);
         Ok(cumulator)
@@ -148,15 +151,14 @@ impl Cumulator {
         }
 
         let resident = self.retained_bytes_in_budget(budget)?;
-        let (closing, next_forming) = budget.transient(|scope| {
-            if !self.reservation.is_tracked_by(scope) {
-                scope.charge_persistent(fine.height(), resident, ROLE)?;
-            }
-            self.stage_append_general(fine, false, scope)
-        })?;
+        let mut scope = budget.scope();
+        if !self.reservation.is_tracked_by(&scope) {
+            scope.charge_persistent(fine.height(), resident, ROLE)?;
+        }
+        let (closing, next_forming) = self.stage_append_general(fine, false, &mut scope)?;
         publish_cumulation(
             &mut self.closed, closing.map(Cow::Owned), next_forming.state(),
-            self.forming.as_ref().map(FormingBar::state), &mut self.reservation, budget,
+            self.forming.as_ref().map(FormingBar::state), &mut self.reservation, scope,
         )?;
         self.forming = Some(next_forming);
         Ok(())
@@ -184,7 +186,7 @@ impl Cumulator {
         let runs = PeriodRuns::new(ts, self.tf, tz, &mut scope)?;
         scope.mark_transient();
         let (closing, open_bars, aggregate) =
-            CumulatePlan::new(&raw, &runs, &self.spec, materializing, &scope)?.execute(
+            CumulatePlan::new(&raw, &runs, &self.spec, materializing, &mut scope)?.execute(
                 &mut scope,
                 &self.spec,
                 self.tf,
@@ -266,7 +268,8 @@ impl Cumulator {
         keep_forming: bool,
         budget: &mut MemoryBudget,
     ) -> Result<(DataFrame, Option<FormingBar>)> {
-        let frame = budget.transient(|scope| {
+        let mut scope = budget.scope();
+        let frame = (|scope: &mut volas_core::BudgetScope<'_>| {
             self.admit_output_inputs(true, keep_forming, scope)?;
             let open = self.materialize_last(keep_forming, scope)?;
             if !keep_forming {
@@ -288,11 +291,13 @@ impl Cumulator {
                 (None, Some(open)) => Ok(open),
                 (None, None) => DataFrame::new(Vec::new(), Vec::new(), None),
             }
-        })?;
+        })(&mut scope)?;
         if let Some(forming) = &mut self.forming {
-            let bytes = forming.measure_with_closed(None, budget)?;
+            let bytes = forming.measure_with_closed(None, &mut scope)?;
             let count = forming.bars().map_or(0, DataFrame::height);
-            self.reservation.try_resize(budget, count, bytes, "forming bar")?;
+            self.reservation.publish_from_scope(
+                scope, count, bytes, bytes, "forming bar", |_| Ok::<_, VolasError>(()),
+            )?;
             forming.adopt_reservation(self.reservation);
         }
         Ok((frame, self.forming))
@@ -357,7 +362,8 @@ impl Cumulator {
     }
 
     /// The forming holder, if seeded. A new cumulator returns `None`.
-    /// An empty datetime batch returns `Some` with its raw schema seed.
+    /// An empty datetime batch returns `Some` with its raw schema seed. Its first
+    /// fine bar opens the period and produces the first row of the coarse frame.
     /// When a period is open, the holder carries its fine bars.
     pub fn forming_bar(&self) -> Option<&FormingBar> {
         self.forming.as_ref()
@@ -371,19 +377,18 @@ pub(crate) fn publish_cumulation(
     next: &FormingState,
     original: Option<&FormingState>,
     reservation: &mut MemoryReservation,
-    budget: &mut MemoryBudget,
+    mut scope: volas_core::BudgetScope<'_>,
 ) -> Result<()> {
     let closing_frame = closing.as_deref();
     let count = closed.as_ref().map_or(0, DataFrame::height)
         .saturating_add(closing_frame.map_or(0, DataFrame::height));
-    let mut scope = budget.scope();
     let output = closed.iter().chain(closing_frame);
     let present = match original {
         Some(original) => original.allocation_bytes(Some(next), output, &mut scope)?,
         None => next.allocation_bytes(None, output, &mut scope)?,
     };
     let covered = reservation.covered_bytes(&scope);
-    scope.charge_persistent(count, present.saturating_sub(covered), ROLE)?;
+    scope.charge_persistent(count, present.saturating_sub(covered + scope.added_bytes()), ROLE)?;
 
     if let (Some(target), Some(incoming)) = (&mut *closed, closing_frame) {
         let open_bytes = next.allocation_bytes(None, None, &mut scope)?;
@@ -393,9 +398,7 @@ pub(crate) fn publish_cumulation(
         prepared.retain_prepared_charge();
         let after = open_bytes + closed_retained;
         let peak = present.saturating_add(extra).max(after);
-        drop(scope);
-        let stage = reservation.stage_growth(budget, count, peak, ROLE)?;
-        reservation.commit_stage(stage, after, count, ROLE)?;
+        reservation.publish_from_scope(scope, count, peak, after, ROLE, |_| Ok::<_, VolasError>(()))?;
         prepared.land();
     } else {
         let after = next.allocation_bytes(None, closed.as_ref().or(closing_frame), &mut scope)?;
@@ -404,9 +407,7 @@ pub(crate) fn publish_cumulation(
             Some(Cow::Borrowed(row)) => Some(clone_frame(row, &mut scope, ROLE)?),
             None => None,
         };
-        drop(scope);
-        let stage = reservation.stage_growth(budget, count, present.max(after), ROLE)?;
-        reservation.commit_stage(stage, after, count, ROLE)?;
+        reservation.publish_from_scope(scope, count, present, after, ROLE, |_| Ok::<_, VolasError>(()))?;
         if new_closed.is_some() {
             *closed = new_closed;
         }
@@ -488,7 +489,7 @@ fn concat_snapshot(
     }
     admitted.finish();
     scope.commit();
-    closed.same_schema(columns, index)
+    closed.same_schema(columns, volas_core::index::SharedIndex::try_new(index)?)
 }
 
 /// One-shot resample of `df` (must have a `DatetimeIndex`) into `tf` periods.
@@ -583,7 +584,7 @@ impl<'g, 's> CumulatePlan<'g, 's> {
         runs: &'g PeriodRuns,
         spec: &AggSpec,
         materializing: bool,
-        budget: &MemoryBudget,
+        budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let closed = runs.keys.len() - 1;
         let start = runs.starts[closed];
@@ -608,10 +609,9 @@ impl<'g, 's> CumulatePlan<'g, 's> {
                     open: start..raw.height(),
                     coexisting_bytes: raw_bytes
                         + RunningAggregatePlan::output_floor(raw, spec),
-                    budget,
                 }
             });
-            let fold = FrameFold::new(&mut mat, raw, groups, spec, spare)?;
+            let fold = FrameFold::new(&mut mat, raw, groups, spec, spare, budget)?;
             fold.check()?;
             Some((fold, labels))
         } else {
@@ -624,6 +624,7 @@ impl<'g, 's> CumulatePlan<'g, 's> {
             &runs.kept[start..],
             runs.keys[closed..].first_chunk::<1>().unwrap(),
             spec,
+            budget,
         )?;
         Ok(Self {
             mat,
@@ -646,7 +647,7 @@ impl<'g, 's> CumulatePlan<'g, 's> {
         let name = self.source.index().name();
         let closing = match self.closing {
             Some((fold, labels)) => {
-                Some(fold.execute(labels.execute(name, tz, &mut admitted)?, &mut admitted)?)
+                Some(fold.execute(labels.execute(name, tz, &mut admitted)?, &mut admitted, None)?)
             }
             None => None,
         };
@@ -659,7 +660,7 @@ impl<'g, 's> CumulatePlan<'g, 's> {
         };
         let aggregate = self
             .aggregate
-            .execute(&mut admitted, spec, tf, tz, last_ts, None, &mut budget);
+            .execute(&mut admitted, spec, tf, tz, last_ts, None, None, &mut budget);
         let aggregate = defer_overflow(aggregate)?;
         if aggregate.is_some() {
             admitted.finish();
@@ -721,11 +722,11 @@ fn aggregate_bound_period(
     scope.mark_transient();
     let groups = RowGroups::single(&positions, period.height()).map_err(|(_, error)| error)?;
     let mut mat = MaterializationPlan::new(ROLE, 1);
-    let fold = FrameFold::new(&mut mat, period, groups, spec, None)?;
+    let fold = FrameFold::new(&mut mat, period, groups, spec, None, &mut scope)?;
     fold.check()?;
     let labels = GridLabels::new(&mut mat, &key, 1);
     let mut admitted = mat.admit(&mut scope)?;
-    let output = fold.execute(labels.execute(name, tz, &mut admitted)?, &mut admitted)?;
+    let output = fold.execute(labels.execute(name, tz, &mut admitted)?, &mut admitted, None)?;
     admitted.finish();
     drop(positions);
     scope.commit();

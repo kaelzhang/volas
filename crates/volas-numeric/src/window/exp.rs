@@ -95,10 +95,19 @@ impl<'a> PeakWindow<'a> {
         end_inclusive: usize,
         sq: impl Fn(usize) -> f64,
     ) -> Result<(), SpillExhausted> {
-        self.deque.clear();
-        charge(end_inclusive + 1 - start);
-        for j in start..=end_inclusive {
-            self.try_push(j, sq(j))?;
+        let count = end_inclusive + 1 - start;
+        charge(count);
+        if count <= self.deque.deque.capacity() {
+            self.deque.clear();
+            for j in start..=end_inclusive {
+                self.try_push(j, sq(j)).expect("the whole window fits the existing deque");
+            }
+        } else {
+            let mut staged = Self::with_budget(self.deque.budget);
+            for j in start..=end_inclusive {
+                staged.try_push(j, sq(j))?;
+            }
+            *self = staged;
         }
         Ok(())
     }
@@ -126,4 +135,3 @@ impl<'a> PeakWindow<'a> {
         self.deque.front().map_or(0.0, |&(_, v)| v)
     }
 }
-

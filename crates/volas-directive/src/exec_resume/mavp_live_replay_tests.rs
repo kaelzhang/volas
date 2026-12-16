@@ -80,7 +80,7 @@ fn check_terminal_replay(name: &str, start: usize) {
     parent.install_computed(name, node, Default::default(), &mut budget).unwrap();
     let selected = parent.slice_rows(start, 700, &mut budget).unwrap();
     let replay = || budget.transient(|scope| {
-        crate::replay::stage_states_at_in(&selected, name, selected.height(), scope).unwrap().unwrap().0
+        selected.stage_states_at_in(name, selected.height(), scope).unwrap().unwrap().0
     });
     #[cfg(volas_test_work)]
     let actual = {
@@ -108,6 +108,45 @@ fn terminal_mavp_replay_matches_both_full_capture_endpoints() {
     for name in ["mavp:2,40,1@close,p", "ema:3@(mavp:2,40,1@close,p)"] {
         for start in [0, 550] {
             check_terminal_replay(name, start);
+        }
+    }
+}
+
+#[test]
+fn selected_integer_mavp_replays_sparse_rows_after_a_head_cut() {
+    let data = |start, end| {
+        DataFrame::new(vec!["close".into(), "p".into()], vec![
+            Column::i64_from_options((start..end).map(|row: usize| (row % 5 != 2).then_some(row as i64))),
+            Column::i64((start..end).map(|row| if row < 145 { 2 } else { 3 }).collect()),
+        ], None).unwrap()
+    };
+    let name = "mavp:2,4,0@close,p";
+    let ast = crate::parse(name).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(4 << 20));
+    let mut parent = crate::LiveFrame::new(data(0, 128)).unwrap();
+    let node = crate::bind_live_frame(&parent, &ast).unwrap();
+    parent.install_computed(name, node, Default::default(), &mut budget).unwrap();
+    let mut live = parent.slice_rows(32, 128, &mut budget).unwrap();
+    live.append_rows(&data(128, 176), &mut budget).unwrap();
+    let mut refresh = || live.refresh_cached(Some(name), &mut budget).unwrap();
+    #[cfg(volas_test_work)]
+    {
+        let (_, visits) = volas_compute::resume::work::measure_f64_input_rows(&mut refresh);
+        // Two Int64 operands, with room for both terminal endpoints and their
+        // two coverage bindings. No bound depends on the number of candidates.
+        assert!(visits > 0 && visits <= 8 * 176, "{visits} operand rows");
+    }
+    #[cfg(not(volas_test_work))]
+    refresh();
+
+    let result = live.frame().column(name).unwrap();
+    for row in 128..176 {
+        let index = row - live.origin();
+        assert_eq!(result.is_valid(index), row % 5 != 2, "row {row}");
+        if result.is_valid(index) {
+            let period = if row < 145 { 2 } else { 3 };
+            let sum: usize = (0..=row).rev().filter(|i| i % 5 != 2).take(period).sum();
+            assert_eq!(result.get_f64(index).to_bits(), (sum as f64 / period as f64).to_bits());
         }
     }
 }

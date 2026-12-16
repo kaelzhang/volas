@@ -304,3 +304,42 @@ fn gap_free_nested_pivot_bounded_compaction_matches_batch() {
         );
     }
 }
+
+#[test]
+fn native_boolean_inputs_keep_integer_order_and_validity_in_batch_and_cache() {
+    let n = 1_i64 << 53;
+    let source = DataFrame::new(
+        vec!["open".into(), "close".into()],
+        vec![
+            Column::i64_from_options(vec![Some(n), Some(n), Some(n + 1), None, Some(n)]),
+            Column::i64_from_options(vec![Some(n), Some(n + 1), Some(n), None, Some(n + 1)]),
+        ],
+        None,
+    ).unwrap();
+    let options = IndicatorOptions::default();
+    let mut budget = MemoryBudget::host_default();
+    for (name, expected) in [
+        ("style.bullish", [Some(false), Some(true), Some(false), None, Some(true)]),
+        ("style.bearish", [Some(false), Some(false), Some(true), None, Some(false)]),
+        ("repeat:1@close", [Some(true), Some(true), Some(true), None, Some(true)]),
+        ("increase:1", [None, Some(true), Some(false), None, Some(true)]),
+    ] {
+        let parsed = parse(name).unwrap();
+        let batch = execute(&source, &parsed, options).unwrap();
+        let mut live = LiveFrame::new(source.slice_data(0, 3).unwrap()).unwrap();
+        let bound = bind_live_frame(&live, &parsed).unwrap();
+        live.install_computed(name, bound, options, &mut budget).unwrap();
+        live.append_rows(&source.slice_data(3, 5).unwrap(), &mut budget).unwrap();
+        live.refresh_cached(Some(name), &mut budget).unwrap();
+        for column in [&batch, live.frame().column(name).unwrap()] {
+            assert_eq!(column.dtype(), DType::Bool, "{name}");
+            assert_eq!(column.len(), expected.len(), "{name}");
+            for (row, want) in expected.into_iter().enumerate() {
+                assert_eq!(column.is_valid(row), want.is_some(), "{name} at {row}");
+                if let Some(want) = want {
+                    assert_eq!(column.as_bool().unwrap()[row], want, "{name} at {row}");
+                }
+            }
+        }
+    }
+}

@@ -41,7 +41,7 @@ pub(crate) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> volas_c
         crate::types::Continuation::None => false,
     };
     if !ready {
-        crate::exec::validate_clocks(df, node.node())?;
+        crate::exec::validate_clocks(df.data(), df.options(), node.node())?;
         return Ok(None);
     }
     capture_prefix(df, node, end)
@@ -49,7 +49,7 @@ pub(crate) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> volas_c
 
 /// An explicit checkpoint can preserve a bounded finite seed during warm-up.
 pub(crate) fn capture_prefix(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<Option<Vec<f64>>> {
-    crate::exec::validate_clocks(df, node.node())?;
+    crate::exec::validate_clocks(df.data(), df.options(), node.node())?;
     let end = end.min(df.height());
     if end == 0 || !super::states::can_carry_prefix(node, df.options(), Some(end)) { return Ok(None); }
     if super::chain::chained(node) {

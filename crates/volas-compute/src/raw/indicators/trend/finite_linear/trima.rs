@@ -1,8 +1,9 @@
 use super::{
     Checkpoint, Coeff, Divisor, Dyadic, HEADER, Sums, WIDE_WORDS,
-    count_work, read_count, trima_windows, write_count,
+    count_work, trima_windows,
 };
 use volas_numeric::exact::Csum;
+use volas_numeric::state_words::{decode_u64, encode_u64};
 
 impl Checkpoint {
     // Every triangular boundary has weight one or minus one. Taking the
@@ -39,8 +40,8 @@ impl TrimaNumerator {
 
     pub(in crate::raw::indicators::trend) fn read(words: &[f64], period: usize) -> Option<Self> {
         let state = if Self::is_compact(words) {
-            let end = usize::try_from(read_count(&words[1..3])?).ok()?;
-            let bad = usize::try_from(read_count(&words[3..HEADER])?).ok()?;
+            let end = usize::try_from(decode_u64(words[1..3].try_into().ok()?)?).ok()?;
+            let bad = usize::try_from(decode_u64(words[3..HEADER].try_into().ok()?)?).ok()?;
             let mut state = Checkpoint::empty();
             let sum = Csum::from_state(&words[HEADER..HEADER + Csum::STATE])?.canonical();
             if end == 0 || bad > end || !sum.is_exact() {
@@ -173,8 +174,8 @@ impl TrimaNumerator {
             words[ACTIVE..].fill(0.0);
         }
         words[0] = Self::COMPACT;
-        write_count(&mut words[1..3], end as u64);
-        write_count(&mut words[3..HEADER], bad as u64);
+        words[1..3].copy_from_slice(&encode_u64(end as u64));
+        words[3..HEADER].copy_from_slice(&encode_u64(bad as u64));
         words[HEADER..ACTIVE].copy_from_slice(&numerator);
     }
 

@@ -134,7 +134,7 @@ impl LiveFrame {
         let head = origin + start;
         let col_index_bytes = self.frame.slice_footprint(start, height, kept, true);
         let carried = if settle && !self.reservation.is_tracked_by(budget) {
-            self.retained_bytes_in(budget)?.saturating_sub(self.budget_owned_state_bytes(budget))
+            self.retained_bytes_in(budget)?.saturating_sub(self.budget_owned_state_bytes(budget)?)
         } else {
             0
         };
@@ -159,6 +159,7 @@ impl LiveFrame {
             let final_bytes = Self::retained_components(
                 self.frame.columns(), &index, None, &source, &self.computed, budget,
             )?;
+            let index = self.frame.prepare_compact_index(index)?;
             let publish = |frame: &mut Self| {
                 frame.frame.commit_compact_tail(
                     start, height, index, CompactReplacements::Inline { len: 0, items: [None, None, None, None] },
@@ -199,7 +200,7 @@ impl LiveFrame {
                         compaction_checkpoint_target(head, last_row, meta.reach.resume)
                     };
                     if let Some(point) = self.computed_pending_checkpoint(name, at) {
-                        let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, point)?;
+                        let raw_start = point.raw_start_required(&meta.directive)?;
                         if raw_start.is_none_or(|s| s >= head) {
                             volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
                                 updates.try_reserve(n)
@@ -245,15 +246,13 @@ impl LiveFrame {
                         self.computed_checkpoint(name)
                             .map_or(at, |cp| cp.at.max(at))
                     };
-                    let staged = match crate::replay::stage_checkpoint_for_retention_in(
-                        self,
-                        name,
+                    let staged = match self.stage_checkpoint_for_retention_in(name,
                         checkpoint_at,
                         head,
                         scope,
                     ) {
                         Ok(None) if checkpoint_at != at => {
-                            crate::replay::stage_checkpoint_for_retention_in(self, name, at, head, scope)
+                            self.stage_checkpoint_for_retention_in(name, at, head, scope)
                         }
                         result => result,
                     };
@@ -267,11 +266,8 @@ impl LiveFrame {
                             Some(why) => (Err(Some(why.clone())), Vec::new()),
                             None => {
                                 let probe = scope.transient(|probe_scope| {
-                                    crate::exec::execute_in(
-                                        &self.frame,
-                                        &meta.directive,
-                                        meta.options,
-                                        probe_scope,
+                                    crate::frame_runtime::execute_at_in(
+                                        self, &self.frame, 0, &meta.directive, meta.options, 0, probe_scope,
                                     )
                                 });
                                 match probe {
@@ -380,11 +376,8 @@ impl LiveFrame {
                 .enumerate()
                 .map(|(pos, col)| replacement_for(pos).unwrap_or(col));
             let exact_after = Self::retained_components(next_cols, &index, lead.as_ref(), &source, &next_computed, budget)?;
-            let old_owned = self.budget_owned_state_bytes(budget);
-            let next_owned = next_computed
-                .values()
-                .map(|m| m.charged_state_bytes(budget))
-                .fold(0u128, u128::saturating_add);
+            let old_owned = self.budget_owned_state_bytes(budget)?;
+            let next_owned = Self::computed_credit(&next_computed, budget, budget)?;
             let final_bytes = exact_after.saturating_sub(next_owned);
             let peak = self.retained_bytes_in(budget)?.max(final_bytes.saturating_add(old_owned));
             Some((peak, final_bytes))
@@ -392,6 +385,7 @@ impl LiveFrame {
             None
         };
 
+        let index = self.frame.prepare_compact_index(index)?;
         let publish = |frame: &mut Self, ()| {
             frame.frame.commit_compact_tail(start, height, index, replacements);
             frame.replace_computed(next_computed);
@@ -417,7 +411,7 @@ impl LiveFrame {
         start: usize,
     ) -> Result<bool> {
         let execution_start = start.saturating_sub(meta.reach.lead());
-        let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, point)?;
+        let raw_start = point.raw_start_required(&meta.directive)?;
         Ok(point.binding().covered.end >= execution_start
             && raw_start.is_none_or(|s| s >= execution_start))
     }
@@ -441,7 +435,7 @@ impl LiveFrame {
             let at = point.position();
             if take_own || self.validate_checkpoint(meta, &point).is_ok() {
                 if let Ok(raw_start) =
-                    crate::replay::checkpoint_raw_start(&meta.directive, &point)
+                    point.raw_start_required(&meta.directive)
                 {
                     let end = at + 1;
                     if raw_start.is_none_or(|s| (held.max(meta.since)..=end).contains(&s)) {

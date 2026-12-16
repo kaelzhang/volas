@@ -173,7 +173,7 @@ fn snapshot_restores_explicit_overrides_equal_to_the_baseline() {
         vec![Column::f64(vec![2.0, 1.0])],
         Some(Index::new(None, IndexKind::Datetime(vec![0, 1].into(), Tz::Utc)).unwrap()),
     ).unwrap();
-    let empty = input.slice_rows(0, 0, volas_core::SliceMode::ReadOnly).unwrap();
+    let empty = input.slice_rows_in_budget(0, 0, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let tf = TimeFrame::Sec1;
     let mut explicit = AggSpec::ohlcv();
     explicit.set("volume", Agg::Sum);
@@ -236,7 +236,7 @@ fn count_uses_validity_for_empty_selections_and_omitted_rows() {
     let mut cum = Cumulator::new(TimeFrame::Sec1, spec);
     for row in 0..fine.height() {
         cum.append(
-            &fine.slice_rows(row, row + 1, volas_core::SliceMode::ReadOnly).unwrap(), &mut budget,
+            &fine.slice_rows_in_budget(row, row + 1, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut budget,
         ).unwrap();
         let result = cum.last(&mut budget).unwrap().unwrap();
         assert_eq!(result.column("samples").unwrap().as_i64().unwrap(), [[0, 1, 2][row]]);

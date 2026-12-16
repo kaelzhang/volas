@@ -7,10 +7,16 @@ These rules hold on every path that computes an indicator: a full computation, a
 from carried state, a live append, a `time_frame` frame's forming bar and a bounded
 (`window=`) frame.
 
-Indicator admission checks each entire int64 input column before evaluation. A
-present integer outside `±2**53` raises `PrecisionLossError` in Python
-(`VolasError::PrecisionLoss` in Rust), even when the indicator's lookback or
-positional window would leave that row unread.
+For each declared input consumed as Float64, indicator admission checks the
+entire visible int64 input range before narrowing it to the rows needed for
+evaluation. A present integer outside `±2**53` raises `PrecisionLossError` in
+Python (`VolasError::PrecisionLoss` in Rust), even if that row would go unread.
+This applies to nested Float64 consumers as well.
+
+Native integer operations retain exact int64 values. For example,
+`increase:1@close` on int64 `[2**53, 2**53 + 1]` yields `[NA, True]` in
+batch evaluation and cached continuation. A bounded frame rejects Counted
+history, including a direct Increase declaration.
 
 ## Rust indicator continuations
 
@@ -21,15 +27,20 @@ one-shot batch evaluation, and through `volas::LiveFrame`
 appends and bounded windows.
 
 `volas::directive::parse` returns `VolasError::Parse` for invalid syntax such
-as `ma:)`. It returns `VolasError::Directive` for an unknown command or invalid
-arguments, including a missing period in `ma:`. Periods must be positive.
+as `ma:)`. An explicit command such as `unknown_indicator:5` raises
+`VolasError::Directive` at parse time if the command is unknown. Explicit invalid
+arguments, including a missing period in `ma:`, raise the same variant.
+A bare name such as `close` parses before it is resolved against a frame.
+Execution first looks for a matching data column, then tries the name as a
+command. If resolution fails, execution returns `VolasError::Directive`.
+Periods must be positive.
 `linearreg`, `linearreg_slope`, `linearreg_intercept`, `linearreg_angle`, and
 `tsf` require `period >= 2`.
 
 `volas::directive::execute` returns `VolasError::Directive` for an unresolved
 operand such as a missing `close` column in `ma:5`, `VolasError::DType` for an
-unsupported input dtype, and `VolasError::PrecisionLoss` for a valid int64 value
-outside the exact input domain `±2**53`. A valid NaN encountered with
+unsupported input dtype, and `VolasError::PrecisionLoss` when a Float64 consumer receives a valid
+int64 value outside `±2**53`. A valid NaN encountered with
 `IndicatorOptions::nan_policy = NanPolicy::Raise` returns `VolasError::Value`.
 An already seeded recursive stage handles valid NaN according to that policy.
 For a cached continuation, `LiveFrame::refresh_cached` returns

@@ -634,7 +634,3 @@ pub(crate) fn mfi_step_at(
     let value = mfi_wide_ratio(&pos, &neg, &scratch).map_err(memory)?;
     Ok(Some(value))
 }
-
-pub fn mfi_state_admits(period: usize, state: &[f64]) -> bool {
-    Slide::<2>::from_state_for(Order::DropAdd, period, state).is_some()
-}

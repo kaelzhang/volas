@@ -5,7 +5,7 @@
 
 use volas_core::{DataFrame, MemoryBudget, Result, Tz, VolasError};
 
-use crate::agg::AggSpec;
+use crate::agg::{check_display_dtype, AggSpec};
 
 use crate::time_frame::require_datetime;
 
@@ -45,6 +45,11 @@ pub(super) fn validate_seeded_grid_input<'a>(
         data.index(), true, "period aggregation requires a DatetimeIndex",
     )?;
     spec.check(data)?;
+    if !labels.is_empty() {
+        for (name, col) in data.names().iter().zip(data.columns()) {
+            check_display_dtype(spec.op_for(name), name, col.dtype(), col.dtype())?;
+        }
+    }
     Ok((tz, labels))
 }
 
@@ -81,11 +86,9 @@ impl FormingBar {
         bar: &DataFrame,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
+        require_datetime(bar.index(), false, "an open period needs a DatetimeIndex")?;
         match self.raw_bars_or_seed() {
-            None => {
-                require_datetime(bar.index(), false, "an open period needs a DatetimeIndex")?;
-                self.spec.check(bar)
-            }
+            None => self.spec.check(bar),
             Some(schema_src) => {
                 budget.transient(|scope| {
                     if bar.height() == 0 {

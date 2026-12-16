@@ -340,18 +340,18 @@ fn covered_mavp_refusals_discard_staged_prefix_and_candidate_capacity() {
     let ample = budget.workspace("covered MAVP");
     let prices = Column::f64(vec![20.0, 21.0, 22.0, 23.0]);
     let periods = Column::f64(vec![2.0; 4]);
-    let source = MavpSource { prices: &prices, selectors: &periods, coverage: 0..4, keep_from: 0 };
+    let source = MavpSource::new(&prices, &periods, 0..4, 0).unwrap();
     let codec = IndicatorCodec::new(
         IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype: MaKind::from_matype(1).unwrap() },
         Default::default(),
     ).unwrap();
     let pass = codec.capture_mavp_pass(&source, 0..2, &[], &ample).unwrap();
-    let mut state = codec.restore(&pass.after, &ample).unwrap();
+    let mut state = codec.restore_mavp(&pass.after, &source, &ample).unwrap();
     for (row, expected) in [(2, 21.5), (3, 22.5)] {
         let before = checkpoint(&codec, &state);
         let cursor = state.cursor();
         let quote = codec.quote_mavp_retention(&state, &source).unwrap();
-        let evict = MavpSource { keep_from: row, coverage: source.coverage.clone(), ..source };
+        let evict = source.with_keep_from(row).unwrap();
         let next_quote = codec.quote_mavp_retention(&state, &evict).unwrap();
         let expected_words = codec.quote_mavp_step(&state, &evict).unwrap().words;
         // The old allocation and the replacement prefix fit concurrently.
@@ -384,8 +384,8 @@ fn covered_mavp_allocator_refusal_after_prefix_growth_preserves_the_old_state() 
     let workspace = budget.workspace("covered MAVP allocator");
     let prices = Column::f64(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
     let periods = Column::f64(vec![2.0, 2.0, 2.0, 2.0, 3.0]);
-    let source = MavpSource { prices: &prices, selectors: &periods, coverage: 0..5, keep_from: 0 };
-    let evict = MavpSource { prices: &prices, selectors: &periods, coverage: 0..5, keep_from: 2 };
+    let source = MavpSource::new(&prices, &periods, 0..5, 0).unwrap();
+    let evict = MavpSource::new(&prices, &periods, 0..5, 2).unwrap();
     let codec = IndicatorCodec::new(
         IndicatorKernel::Mavp { min_period: 2, max_period: 4, matype: MaKind::from_matype(1).unwrap() },
         Default::default(),
@@ -394,7 +394,7 @@ fn covered_mavp_allocator_refusal_after_prefix_growth_preserves_the_old_state() 
     // The eviction covers two observations, each with an absolute row and a value.
     let prefix_bytes = 2 * size_of::<(usize, f64)>();
     for fail in [1, 2] {
-        let mut state = codec.restore(&pass.after, &workspace).unwrap();
+        let mut state = codec.restore_mavp(&pass.after, &source, &workspace).unwrap();
         let checkpoint_before = checkpoint(&codec, &state);
         let quote = || codec.quote_mavp_step(&state, &evict).map(|quote| (
             quote.words, quote.peak_state_bytes, quote.retained_price_bytes

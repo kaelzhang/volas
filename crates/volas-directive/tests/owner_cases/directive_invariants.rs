@@ -300,10 +300,10 @@ fn install_window_and_column_replacement_are_atomic_on_failure() {
     let node = bind(&live, "ma:2");
     live.install_computed("ma:2", node, IndicatorOptions::default(), &mut MemoryBudget::host_default())
         .unwrap();
-    let schema_before = std::sync::Arc::as_ptr(live.frame().names_arc());
+    let schema_before = live.frame().names_owner().identity();
     let wrong_len = Column::f64(vec![1.0, 2.0]);
     assert!(live.assign_column_with_tf("close", wrong_len, None, &mut MemoryBudget::host_default()).is_err());
-    assert_eq!(std::sync::Arc::as_ptr(live.frame().names_arc()), schema_before);
+    assert_eq!(live.frame().names_owner().identity(), schema_before);
 
     // Part B: install_window succeeds when carried states can be checkpointed and leaves
     // window unset when any column exceeds max_lookback.
@@ -806,7 +806,7 @@ fn refresh_keeps_an_earlier_column_commit_when_a_later_column_fails() {
     for expression in ["ema:2@close", "ema:2@volume"] {
         live.install_computed(expression, (*parse(expression).unwrap()).clone(), options, &mut budget).unwrap();
     }
-    let order = live.computed_columns().into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    let order = live.computed_entries().map(|(name, _)| name.to_owned()).collect::<Vec<_>>();
     let first = order[0].as_str();
     let second = order[1].as_str();
     let values = if first.ends_with("close") { [4.0, f64::NAN] } else { [f64::NAN, 4.0] };

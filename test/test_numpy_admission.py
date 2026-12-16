@@ -883,3 +883,40 @@ def test_complex_ndarray_is_rejected_at_stage_one():
 
 
 
+
+
+def test_flexible_dtype_refusal_precedes_any_numpy_probe_with_visible_data_live(host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    status, _, stderr, _, killed = run_capped("""
+        import numpy as np
+        import pytest
+        from unittest.mock import patch
+
+        values = np.arange(5000, dtype=np.float64)
+        values[33] = np.nan
+        frame = volas.DataFrame({"x": values}, window=4968, max_lookback=32, nan_to_na=True)
+        fill = "a" * 1800
+        assert 4968 * 8 < cap < 4968 * 8 + 8 * (2 * 4 * len(fill))
+        calls = []
+        orig_empty, orig_result_type = np.empty, np.result_type
+
+        def empty(*args, **kwargs):
+            calls.append("empty")
+            return orig_empty(*args, **kwargs)
+
+        def result_type(*args, **kwargs):
+            calls.append("result_type")
+            return orig_result_type(*args, **kwargs)
+
+        for run in (lambda: frame.to_numpy(dtype="U", na_value=fill),
+                    lambda: frame.exec("x", dtype="U", na_value=fill),
+                    lambda: frame._export_plan("exec_dtype", directive="x", dtype="U", na_value=fill)):
+            calls.clear()
+            with patch.object(np, "empty", empty), patch.object(np, "result_type", result_type):
+                with pytest.raises(MemoryError, match="NumPy dtype probe"):
+                    run()
+            assert calls == []
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert status == 0 and not killed, stderr

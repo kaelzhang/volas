@@ -387,7 +387,7 @@ fn kernel_working_sets_bound_the_real_peak() {
             assert!(u128::from(cap) * 10 <= heap.peak as u128 * 11, "{expression}: peak {}, cap {cap}", heap.peak);
             assert!(matches!(run_with_cap(&data, &node, cap - 1), Err(VolasError::Memory(_))));
 
-            let cap = DirectiveExecPlan::checkpoint_capture_peak(&data, &node, &mut MemoryBudget::host_default()) as u64;
+            let cap = DirectiveExecPlan::periodic_capture_peak(&data, &node, &mut MemoryBudget::host_default()) as u64;
             let mut short = MemoryBudget::with_cap(Some(cap - 1));
             let (failed, failed_heap) = measure(|| crate::owner_cases::PeriodicCapture::new(&data, &node, Default::default()).run(&mut short));
             assert!(matches!(failed, Err(VolasError::Memory(_))), "{expression}");
@@ -423,7 +423,7 @@ fn complete_short_k_checkpoints_have_measured_bounds() {
             let data = frame(rows, false, None);
             for expr in SHORT.into_iter().chain(LONG) {
                 let node = parse(expr).unwrap();
-                let ceiling = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
+                let ceiling = u64::try_from(DirectiveExecPlan::periodic_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
                 let mut short = MemoryBudget::with_cap(Some(ceiling - 1));
                 let (refused, usage) = measure(|| crate::owner_cases::PeriodicCapture::new(&data, &node, Default::default()).run(&mut short));
                 assert!(matches!(refused, Err(VolasError::Memory(_))), "{expr}");
@@ -463,7 +463,7 @@ fn nonrecursive_capture_honors_uniform_width() {
         let data = frame(4096, false, None);
         for expression in ["sum:20", "ma:20", "vr:14", "cci:14"] {
             let node = parse(expression).unwrap();
-            let peak = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
+            let peak = u64::try_from(DirectiveExecPlan::periodic_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
             let mut short = MemoryBudget::with_cap(Some(peak - size_of::<f64>() as u64));
             let (result, heap) = measure(|| crate::owner_cases::PeriodicCapture::new(&data, &node, Default::default()).run(&mut short));
             assert!(matches!(result, Err(VolasError::Memory(_))), "{expression}");

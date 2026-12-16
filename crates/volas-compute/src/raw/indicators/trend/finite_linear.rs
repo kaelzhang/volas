@@ -132,20 +132,6 @@ pub(crate) fn exact_linear_window(
 // units. The centered numerator multiplies by the count twice.
 const HEADER: usize = 5;
 const WIDE_WORDS: usize = 1 + 2 * SUM_WORDS;
-fn write_count(target: &mut [f64], count: u64) {
-    target[0] = count as u32 as f64;
-    target[1] = (count >> 32) as u32 as f64;
-}
-
-fn read_count(source: &[f64]) -> Option<u64> {
-    let limb = |x: f64| ((0.0..=u32::MAX as f64).contains(&x) && x.fract() == 0.0).then_some(x as u64);
-    Some(limb(source[0])? | (limb(source[1])? << 32))
-}
-
-fn clear_padding(words: &[f64]) -> bool {
-    words.iter().fold(0, |bits, word| bits | word.to_bits()) & (u64::MAX >> 1) == 0
-}
-
 // The fixed wide bound is kept on the stack even on promotion.
 #[allow(clippy::large_enum_variant)]
 enum Sums {
@@ -250,6 +236,15 @@ impl Checkpoint {
         exact.round_wide(&composition.divisor)
     }
 
+    fn matches(&self, expected: &Self, order: usize) -> bool {
+        let exact = |state: &Self, index: usize| match &state.sums {
+            Sums::Narrow(sums) => Dyadic::from_sum(sums[index]),
+            Sums::Wide(sums) => sums[index],
+        };
+        self.end == expected.end && self.bad == expected.bad
+            && (0..order).all(|index| exact(self, index) == exact(expected, index))
+    }
+
     fn write(&self, next: &mut [f64], order: usize) {
         let active = match &self.sums {
             Sums::Narrow(_) => HEADER + order * Csum::STATE,
@@ -257,8 +252,8 @@ impl Checkpoint {
         };
         count_work(0, 0, active);
         let (header, words) = next.split_at_mut(HEADER);
-        write_count(&mut header[1..3], self.end as u64);
-        write_count(&mut header[3..], self.bad as u64);
+        crate::state_words::write_integer(self.end, &mut header[1..3]);
+        crate::state_words::write_integer(self.bad, &mut header[3..]);
         match &self.sums {
             Sums::Narrow(sums) => {
                 header[0] = 1.0;
@@ -273,7 +268,7 @@ impl Checkpoint {
                 for (out, sum) in words.chunks_exact_mut(WIDE_WORDS).zip(sums) {
                     out[0] = f64::from(u8::from(sum.negative));
                     for (limbs, &word) in out[1..].chunks_exact_mut(2).zip(&sum.magnitude.0) {
-                        write_count(limbs, word);
+                        limbs.copy_from_slice(&volas_numeric::state_words::encode_u64(word));
                     }
                 }
             }
@@ -283,14 +278,14 @@ impl Checkpoint {
     fn read(state: &[f64], order: usize, lookback: usize) -> Option<Self> {
         if state.len() != HEADER + order * WIDE_WORDS { return None; }
         let (header, words) = state.split_at(HEADER);
-        let end = usize::try_from(read_count(&header[1..3])?).ok()?;
-        let bad = usize::try_from(read_count(&header[3..])?).ok()?;
+        let end = crate::state_words::read_integer(&header[1..3])?;
+        let bad = crate::state_words::read_integer(&header[3..])?;
         if bad > (lookback + 1).min(end) { return None; }
         let sums = match header[0] {
-            0.0 if end == 0 && state.iter().all(|&word| word == 0.0) => return Some(Self::empty()),
+            0.0 if end == 0 && crate::state_words::zero(state) => return Some(Self::empty()),
             1.0 if end != 0 => {
                 let (active, padding) = words.split_at(order * Csum::STATE);
-                if !clear_padding(padding) { return None; }
+                if !crate::state_words::zero(padding) { return None; }
                 let mut sums = [Csum::default(); ORDER];
                 for (sum, words) in sums[..order].iter_mut().zip(active.chunks_exact(Csum::STATE)) {
                     let decoded = Csum::from_state(words)?.canonical();
@@ -302,13 +297,13 @@ impl Checkpoint {
             2.0 if end != 0 => {
                 let mut sums = [Dyadic::ZERO; ORDER];
                 for (sum, words) in sums.iter_mut().zip(words.chunks_exact(WIDE_WORDS)) {
-                    if words[0] != 0.0 && words[0] != 1.0 { return None; }
+                    let sign = crate::state_words::read_u32(words[0]).filter(|&sign| sign <= 1)?;
                     let mut magnitude = Uint::ZERO;
                     for (word, limbs) in magnitude.0.iter_mut().zip(words[1..].chunks_exact(2)) {
-                        *word = read_count(limbs)?;
+                        *word = volas_numeric::state_words::decode_u64(limbs.try_into().ok()?)?;
                     }
-                    if magnitude.bits() > SUM_BITS { return None; }
-                    *sum = Dyadic::new(magnitude, words[0] == 1.0);
+                    if magnitude.bits() > SUM_BITS || (sign == 1 && magnitude == Uint::ZERO) { return None; }
+                    *sum = Dyadic::new(magnitude, sign == 1);
                 }
                 Sums::Wide(sums)
             }
@@ -728,8 +723,8 @@ impl FiniteComposition {
         Ok(Some(value))
     }
 
-    /// Advance a state ending at the preceding row. A refusal leaves `next` untouched.
-    pub fn step(
+    /// Advance an admitted state ending at the preceding row. A refusal leaves `next` untouched.
+    pub(crate) fn step(
         &self, row: usize, at: impl Fn(usize, usize) -> Option<f64>, previous: &[f64], next: &mut [f64],
     ) -> Result<Option<f64>> {
         Ok(self.step_at(row, at, previous, next, false))
@@ -784,16 +779,21 @@ impl FiniteComposition {
         Ok(values)
     }
 
-    /// Validate the payload of a finite projection checkpoint.
+    /// Verify each carried branch against the original terms in its clock.
     #[doc(hidden)]
-    pub fn admits(&self, state: &[f64]) -> bool {
+    pub fn admits(
+        &self, row: usize, at: impl Fn(usize, usize) -> Option<f64>, state: &[f64],
+    ) -> bool {
         if state.len() != self.state_words() { return false; }
-        let (first_words, base_words) = state.split_at(self.first.state_words());
-        let Some(first) = Checkpoint::read(first_words, self.first.order, self.first.lookback) else { return false; };
-        self.base.as_ref().is_none_or(|base| {
-            Checkpoint::read(base_words, base.order, base.lookback).is_some_and(|base| base.end == first.end)
-        })
+        let matches = |composition: &LinearComposition, words| {
+            let Some(current) = Checkpoint::read(words, composition.order, composition.lookback) else { return false; };
+            composition.cold(row, &at).is_some_and(|(expected, _)| current.matches(&expected, composition.order))
+        };
+        let (first, base) = state.split_at(self.first.state_words());
+        matches(&self.first, first) && self.base.as_ref().is_none_or(|composition| matches(composition, base))
     }
+
+
 }
 
 #[inline]

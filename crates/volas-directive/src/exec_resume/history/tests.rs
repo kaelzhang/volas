@@ -198,7 +198,7 @@ fn a_checkpoint_whose_row_and_rows_disagree_is_not_replayed() {
             cp.at
         );
         assert!(
-            replay_live_in_budget(&df, &node, &cp, 20, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(),
+            standalone_terminal_replay(&df, &node, &cp, 20, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(),
             "at {}",
             cp.at
         );

@@ -278,26 +278,6 @@ impl<'a> ExactExpansion<'a> {
     }
 }
 
-/// Something terms can be summed into: the fast checked [`Csum`] or the exact
-/// [`ExactExpansion`] expansion. A kernel's re-summing helper is written once, generic over it,
-/// and runs the fast form first.
-pub trait Accumulator: Default {
-    /// Add `x`.
-    fn add(&mut self, x: f64);
-
-    /// Add `a·b` as its rounded value and rounding error (by FMA). The caller
-    /// supplies operands whose product and error fit in the float64 range.
-    #[inline(always)]
-    fn add_prod(&mut self, a: f64, b: f64) {
-        let (product, error) = two_prod(a, b);
-        self.add(product);
-        self.add(error);
-    }
-
-    /// Read the accumulated sum rounded to float64.
-    fn total(&self) -> f64;
-}
-
 /// A compensated running sum: two words `sum + comp` updated by error-free transforms,
 /// with every rounding of `comp` detected (see the module docs). While
 /// [`is_exact`](Self::is_exact) holds, `sum + comp` is the exact sum of every term; a
@@ -317,23 +297,6 @@ impl Default for Csum {
             comp: 0.0,
             exact: true,
         }
-    }
-}
-
-impl Accumulator for Csum {
-    #[inline(always)]
-    fn add(&mut self, x: f64) {
-        Csum::add(self, x);
-    }
-
-    #[inline(always)]
-    fn add_prod(&mut self, a: f64, b: f64) {
-        Csum::add_prod(self, a, b);
-    }
-
-    #[inline(always)]
-    fn total(&self) -> f64 {
-        self.value()
     }
 }
 
@@ -490,7 +453,7 @@ impl Csum {
         self.exact &= other.exact;
     }
 
-    /// Add the exact product `a·b` (see [`Accumulator::add_prod`]).
+    /// Add `a·b` as its rounded value and rounding error (by FMA).
     #[inline(always)]
     pub fn add_prod(&mut self, a: f64, b: f64) {
         let (product, error) = two_prod(a, b);
@@ -523,7 +486,7 @@ impl Csum {
     }
 
     /// The sum's value: `sum + comp`, rounded once — the correctly rounded exact sum
-    /// when [`is_exact`](Self::is_exact) holds or the sum came from [`of`](Self::of).
+    /// when [`is_exact`](Self::is_exact) holds or the sum came from [`Self::try_of`].
     #[inline(always)]
     pub fn value(&self) -> f64 {
         self.sum + self.comp
@@ -632,7 +595,7 @@ impl CsumPair {
     }
 
     /// Add one product to each lane, with the same range requirement as
-    /// [`Accumulator::add_prod`].
+    /// [`Csum::add_prod`].
     #[inline(always)]
     pub fn add_prod(&mut self, [a, b]: [f64; 2], [c, d]: [f64; 2]) {
         let (ac, ac_error) = two_prod(a, c);

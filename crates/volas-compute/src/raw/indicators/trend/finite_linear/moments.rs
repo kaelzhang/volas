@@ -100,8 +100,7 @@ impl PowerSums {
             offset += 1;
             if sign > 1 { return None; }
             for word in &mut total.magnitude.0[..Self::words_for(i + 1)] {
-                *word = u64::from(crate::state_words::read_u32(words.get(offset))?)
-                    | (u64::from(crate::state_words::read_u32(words.get(offset + 1))?) << 32);
+                *word = volas_numeric::state_words::decode_u64(words.array(offset))?;
                 offset += 2;
             }
             total.negative = sign != 0;
@@ -117,7 +116,7 @@ impl PowerSums {
             let (part, rest) = words.split_at_mut(1 + 2 * Self::words_for(i + 1));
             part[0] = f64::from(u8::from(total.negative));
             for (word, pair) in total.magnitude.0.iter().zip(part[1..].chunks_exact_mut(2)) {
-                pair.copy_from_slice(&[f64::from(*word as u32), f64::from((*word >> 32) as u32)]);
+                pair.copy_from_slice(&volas_numeric::state_words::encode_u64(*word));
             }
             words = rest;
         }

@@ -25,7 +25,7 @@ pub use volas_compute::{Clock, IndicatorOptions};
 #[doc(hidden)]
 pub use volas_core::datetime::{Civil, Rounding};
 #[doc(hidden)]
-pub use volas_core::index::RowStride;
+pub use volas_core::index::{RowStride, SharedIndex};
 #[doc(hidden)]
 pub use volas_core::materialization::AdmittedWorkspace;
 #[doc(hidden)]
@@ -87,8 +87,8 @@ pub mod compute {
             midpoint, midprice, mike, minindex, minus_di, minus_dm, mom, natr, nvi, obv, pivot,
             pivot_points, plus_di, plus_dm, psy, pvi, pvt, rci, relative_vigor,
             relative_vigor_signal, roc, rocp, rocr, rocr100, rsi, sar, sarext, stddev,
-            stoch_fastk, stoch_momentum, stoch_momentum_signal, stochrsi_d_default_from_rsi,
-            stochrsi_d_default_sma, stochrsi_d_sma, stochrsi_fastk, stochrsi_from_rsi, sum,
+            stoch_fastk, stoch_momentum, stoch_momentum_signal,
+            stochrsi_d_sma, stochrsi_fastk, stochrsi_from_rsi, sum,
             supertrend, swma, t3, tema, tr, trima, trix, tsf, tsi, ttm_squeeze_momentum,
             ttm_squeeze_on, typprice, ultosc, var, vortex, vr, vwma, wad, wclprice, willr, wma,
             wvad,
@@ -139,18 +139,18 @@ pub mod time {
 /// Series structure is private, so a caller cannot bypass its length check.
 ///
 /// ```compile_fail
-/// use std::sync::Arc;
+/// use volas::SharedIndex;
 /// use volas::{Column, Index, Series};
 /// let _ = Series { name: None, data: Column::i64(vec![1]),
-///     index: Arc::new(Index::new(None, volas::IndexKind::Range { start: 0, len: 2 }).unwrap()) };
+///     index: SharedIndex::try_new(Index::new(None, volas::IndexKind::Range { start: 0, len: 2 }).unwrap()).unwrap() };
 /// ```
 ///
 /// The checked constructor reports the same mismatch as an error.
 ///
 /// ```
-/// use std::sync::Arc;
+/// use volas::SharedIndex;
 /// use volas::{Column, Index, Series};
-/// assert!(Series::new(None, Column::i64(vec![1]), Arc::new(Index::new(None, volas::IndexKind::Range { start: 0, len: 2 }).unwrap())).is_err());
+/// assert!(Series::new(None, Column::i64(vec![1]), SharedIndex::try_new(Index::new(None, volas::IndexKind::Range { start: 0, len: 2 }).unwrap()).unwrap()).is_err());
 /// ```
 mod invariant_examples {}
 

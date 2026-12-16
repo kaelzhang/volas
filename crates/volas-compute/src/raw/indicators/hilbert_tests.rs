@@ -20,7 +20,7 @@ fn ht_core_short_input_returns_warmup_only() {
 }
 
 #[test]
-fn dcphase_zero_imaginary_carry_branch() {
+fn dcphase_keeps_the_sign_when_the_cosine_sum_cancels() {
     // The `imagPart == 0` carry branch (a verbatim port of TA-Lib's defensive
     // path) only runs when the cosine-weighted sum cancels exactly while the
     // sine-weighted sum does not. Force it with DCPeriodInt == 2 over two equal

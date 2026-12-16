@@ -20,7 +20,17 @@ use crate::{BudgetImportOptions, ImportOptions};
 /// A column as the two owned Arrow C-Data structs (array + schema). The data buffer is
 /// shared (no copy) — the structs carry a release callback that drops the keep-alive.
 pub fn column_to_c_data(col: &Column) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
-    let data = crate::export::column_to_data(col)?;
+    export_data(crate::export::column_to_data(col)?)
+}
+
+#[doc(hidden)]
+pub fn column_to_c_data_with_bitmaps(
+    col: &Column, bitmaps: [Option<Vec<u64>>; 2],
+) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
+    export_data(crate::export::column_to_data_with_bitmaps(col, bitmaps)?)
+}
+
+fn export_data(data: ArrayData) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
     let schema = FFI_ArrowSchema::try_from(&Field::new("", data.data_type().clone(), true))
         .map_err(arrow_error)?;
     Ok((FFI_ArrowArray::new(&data), schema))
@@ -860,22 +870,53 @@ unsafe fn check_schema_fields(s: &RawSchema, kind: SchemaKind) -> Result<()> {
     Ok(())
 }
 
-/// A stream schema's columns as fields: each child's name, type and nullability, all
-/// volas reads. No metadata (the envelope's or a column's) is parsed: arrow-rs's
-/// parser reserves an entry count the producer declares before reading any entry.
-/// `schema` must have passed [`check_schema`] as a stream.
+/// Owned field, name and directory capacity needed for a validated stream schema.
+pub(crate) fn stream_schema_storage(schema: &FFI_ArrowSchema) -> (u128, u128) {
+    let width = schema.children().count() as u128;
+    let names = schema.children().map(|child| child.name().map_or(0, str::len) as u128).sum::<u128>();
+    let type_bytes = schema.children().map(schema_type_storage).sum::<u128>();
+    let header = 2 * size_of::<usize>() as u128;
+    let schema_live = if width == 0 { 0 } else {
+        header + width * (size_of::<Field>() as u128 + header + size_of::<arrow_schema::FieldRef>() as u128)
+            + names + type_bytes
+    };
+    let output_names = width * size_of::<String>() as u128 + names;
+    (schema_live, output_names)
+}
+
+fn schema_type_storage(schema: &FFI_ArrowSchema) -> u128 {
+    let zone = schema.format().strip_prefix("ts")
+        .and_then(|format| format.split_once(':'))
+        .map_or(0, |(_, zone)| if zone.is_empty() { 0 } else {
+            zone.len() + 3 * size_of::<usize>() - 1
+        });
+    let dictionary = schema.dictionary().map_or(0, |child| {
+        2 * size_of::<DataType>() as u128 + schema_type_storage(child)
+    });
+    zone as u128 + dictionary
+}
+
+/// A stream schema's fields after capacity admission. Metadata remains on the
+/// producer; the consumer reads only each field's name, type and nullability.
 pub(crate) fn stream_fields(schema: &FFI_ArrowSchema) -> Result<Fields> {
-    let fields = schema
-        .children()
-        .map(|c| {
-            Ok(Field::new(
-                c.name().unwrap_or(""),
-                DataType::try_from(c).map_err(arrow_error)?,
-                c.nullable(),
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let count = schema.children().count();
+    if count == 0 {
+        return Ok(Fields::empty());
+    }
+    let mut fields = crate::import::reserve_entries(count, "Arrow schema fields")?;
+    for child in schema.children() {
+        let name = copy_stream_name(child.name().unwrap_or(""))?;
+        let dtype = DataType::try_from(child).map_err(arrow_error)?;
+        fields.push(std::sync::Arc::new(Field::new(name, dtype, child.nullable())));
+    }
     Ok(fields.into())
+}
+
+pub(crate) fn copy_stream_name(name: &str) -> Result<String> {
+    let mut owned = String::new();
+    volas_core::reserve_row_storage(name.len(), "Arrow schema name bytes", |n| owned.try_reserve_exact(n))?;
+    owned.push_str(name);
+    Ok(owned)
 }
 
 fn is_column_format(format: &str, dictionary: bool) -> bool {

@@ -298,13 +298,13 @@ fn stale_recompute_restarts_at_the_retained_origin_only_when_rewriting_from_zero
             candidate.stage_data_column_in("close", values, 2, scope)
         }).and_then(|(candidate, ())| retained.commit_staged_candidate(candidate, None, budget))
     }.unwrap();
-    assert_eq!(retained.stale_computed_columns(Some(CACHE))[0].valid_rows, 2);
+    assert_eq!(retained.shared_stale_computed_columns(Some(CACHE)).next().unwrap().valid_rows, 2);
     refresh(&mut retained);
     assert_eq!(retained.computed_since(CACHE), Some(90));
     assert_same(retained.frame().column(CACHE).unwrap(), &eval(retained.frame(), text));
 
     retained.assign_column_with_tf("close", Column::f64(vec![9.0, 3.0, 5.0]), None, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert_eq!(retained.stale_computed_columns(Some(CACHE))[0].valid_rows, 0);
+    assert_eq!(retained.shared_stale_computed_columns(Some(CACHE)).next().unwrap().valid_rows, 0);
     refresh(&mut retained);
     assert_eq!(retained.computed_since(CACHE), Some(retained.origin()));
     assert_same(retained.frame().column(CACHE).unwrap(), &eval(retained.frame(), text));
@@ -635,11 +635,11 @@ fn install_for_step(data: &mut LiveFrame, text: &str, options: IndicatorOptions)
 
 fn advance_one(data: &mut LiveFrame, node: &Ast) -> volas_core::Result<Option<Scalar>> {
     let position = (data.height() - 1, data.origin());
-    volas_directive::advance_cached_in_budget(data, CACHE, node, position, None, &mut volas_core::MemoryBudget::host_default())
+    crate::frame_runtime::advance_cached_fixture(data, CACHE, node, position, None, &mut volas_core::MemoryBudget::host_default())
 }
 
 fn assert_cache_endpoints(data: &LiveFrame, node: &Ast, options: IndicatorOptions) {
-    let mut fresh = checkpoints::with_origin(data.data_frame().unwrap().into_owned(), data.origin());
+    let mut fresh = checkpoints::with_origin(data.data_frame_in(&mut volas_core::MemoryBudget::host_default()).unwrap().into_owned(), data.origin());
     install(&mut fresh, node, options);
     assert_same(data.frame().column(CACHE).unwrap(), fresh.frame().column(CACHE).unwrap());
     let saved = data.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -658,7 +658,7 @@ fn multi_ring_chain_publishes_and_restores_both_endpoints() {
     for value in [Some(41.0), None, Some(43.0)] {
         data.append_rows(&frame(&[value]), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert!(advance_one(&mut data, &node).unwrap().is_some());
-        assert!(data.computed_resume_state(CACHE).is_none());
+        assert!(data.computed_resume_buffer(CACHE).and_then(|state| state.words().map(|words| (words, data.origin()))).is_none());
         assert_cache_endpoints(&data, &node, options);
     }
 
@@ -695,7 +695,7 @@ fn covered_mavp_and_mixed_ppo_advance_with_their_own_storage() {
     for (price, period) in [(19.0, f64::INFINITY), (7.0, f64::NEG_INFINITY), (13.0, 4.5)] {
         mavp.append_rows(&mavp_frame(vec![price], vec![period]), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert!(advance_one(&mut mavp, &node).unwrap().is_some());
-        assert!(mavp.computed_resume_state(CACHE).is_some());
+        assert!(mavp.computed_resume_buffer(CACHE).and_then(|state| state.words().map(|words| (words, mavp.origin()))).is_some());
         assert_cache_endpoints(&mavp, &node, options);
     }
 
@@ -704,7 +704,7 @@ fn covered_mavp_and_mixed_ppo_advance_with_their_own_storage() {
     for value in [None, Some(23.0), Some(NAN), Some(19.0)] {
         ppo.append_rows(&frame(&[value]), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert!(advance_one(&mut ppo, &node).unwrap().is_some());
-        assert!(ppo.computed_resume_state(CACHE).is_none());
+        assert!(ppo.computed_resume_buffer(CACHE).and_then(|state| state.words().map(|words| (words, ppo.origin()))).is_none());
         assert_cache_endpoints(&ppo, &node, options);
     }
 }

@@ -10,8 +10,7 @@
 //! by steps that cannot fail on admitted rows. So a rejected row set leaves the frame
 //! exactly as it was: columns, index, and validity.
 
-use std::borrow::Cow;
-use std::sync::Arc;
+use std::borrow::{Borrow, Cow};
 
 use crate::column::fold::FoldValue;
 use crate::column::Column;
@@ -100,7 +99,7 @@ impl DataFrame {
             let target = if prefix {
                 Some(k)
             } else {
-                self.name_to_idx.get(name).copied()
+                self.name_to_idx.get().get(name).copied()
             };
             let Some(target) = target else {
                 extra.get_or_insert(name);
@@ -139,10 +138,13 @@ impl DataFrame {
                 .map_err(|e| e.with_column(name))?;
         }
         admitted_plan.finish();
-        let mut converted = rows.same_schema(columns, rows.index.clone())?;
-        // `convert` already proves a dtype changed. Retire the schema here,
-        // rather than re-reading every dtype on all schema-preserving derivations.
-        converted.names = Arc::new((*rows.names).clone());
+        let converted = if prefix && rows.width() == self.width() {
+            self.same_schema(columns, rows.index.clone())?
+        } else {
+            let mut converted = rows.same_schema(columns, rows.index.clone())?;
+            converted.names = rows.copy_names_owner(&mut scope)?;
+            converted
+        };
         scope.commit();
         Ok(Admitted { rows: Cow::Owned(converted), leads: prefix, index })
     }
@@ -240,7 +242,7 @@ impl DataFrame {
                     if let Some(staged) = staged {
                         self.index = staged;
                     }
-                    Arc::get_mut(&mut self.index)
+                    self.index.get_mut()
                         .expect("prepared index is unique")
                         .apply_range_step(step);
                 }
@@ -306,13 +308,13 @@ impl DataFrame {
         match index {
             PreparedFrameIndex::Unchanged => {}
             PreparedFrameIndex::InPlace(prepared) => {
-                Arc::get_mut(&mut self.index)
+                self.index.get_mut()
                     .expect("prepared index is unique")
                     .commit_append(plan, prepared);
             }
             PreparedFrameIndex::Staged(staged, prepared) => {
                 self.index = staged;
-                Arc::get_mut(&mut self.index)
+                self.index.get_mut()
                     .expect("staged index is unique")
                     .commit_append(plan, prepared);
             }
@@ -400,15 +402,20 @@ impl DataFrame {
         !crate::column::fold::same_fold_value(current, value)
     }
 
-    pub(super) fn commit_fold_values<'a>(
+    pub(super) fn commit_fold_values<'a, O>(
         &mut self,
-        ops: &[(usize, usize, crate::column::CombineOp)],
+        ops: O,
         values: impl IntoIterator<Item = FoldValue<'a>>,
-    ) {
+    )
+    where
+        O: IntoIterator,
+        O::Item: Borrow<(usize, usize, crate::column::CombineOp)>,
+    {
         let Some(row) = self.height.checked_sub(1) else {
             return;
         };
-        for (&(dst, _, _), value) in ops.iter().zip(values) {
+        for (op, value) in ops.into_iter().zip(values) {
+            let &(dst, _, _) = op.borrow();
             if self.fold_value_changed(dst, value) {
                 self.columns[dst]
                     .write_fold_value(row, value)

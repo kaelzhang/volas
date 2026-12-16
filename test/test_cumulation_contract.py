@@ -97,7 +97,7 @@ def test_empty_datetime_cumulate_keeps_schema_dtypes_timezone_and_accepts_bars(t
 
 
 def test_empty_cumulate_still_validates_index_and_dtype_support():
-    with pytest.raises(ValueError, match='DatetimeIndex'):
+    with pytest.raises(volas.errors.DTypeError, match='DatetimeIndex'):
         volas.DataFrame({'volume': np.array([], dtype='int64')}).cumulate('5m')
     empty = pd.DataFrame({'text': pd.Series([], dtype='str')},
                          index=pd.DatetimeIndex([], tz='UTC'))

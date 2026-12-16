@@ -1,11 +1,17 @@
 //! The one renderer of a directive's canonical name — the name volas caches it under,
 //! and what `directive_stringify` returns: whitespace removed, minimal
 //! parenthesization by operator priority, every argument rendered from its bound value
-//! (`ma:05` is `ma:5`, `hv:10,1W` is `hv:10`), default arguments and default series
+//! (`ma:05` is `ma:5`), default arguments and default series
 //! dropped. The name is independent of the spelling: `macd`, `macd:`, `MACD` and
 //! `macd:12,26` all name `macd`. A cached column refreshes from the bound directive it
 //! keeps, never from a re-read of its name, so a name a data column could also hold
 //! needs no mark of its own.
+//!
+//! ```
+//! use volas_directive::{parse, stringify};
+//! assert_eq!(stringify(parse("hv:10,1D").unwrap().as_ref()), "hv:10");
+//! assert_eq!(stringify(parse("hv:10,1W").unwrap().as_ref()), "hv:10,1w");
+//! ```
 
 use crate::spec::is_bare_command;
 use crate::types::{is_ident_char, is_ident_start};

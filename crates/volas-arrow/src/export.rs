@@ -47,9 +47,8 @@ fn export_column<T>(
     let result = build(
         col,
         ColumnExport {
-            admitted: &mut admitted,
+            storage: BitmapStorage::Planned(&mut admitted, slot),
             layout,
-            slot,
         },
     )?;
     admitted.finish();
@@ -155,9 +154,8 @@ impl ArrowExportPlan {
             let entry = &self.unique[&col.storage_identity()];
             let array = if i == entry.first {
                 ColumnExport {
-                    admitted: &mut admitted,
+                    storage: BitmapStorage::Planned(&mut admitted, entry.slot),
                     layout: entry.layout,
-                    slot: entry.slot,
                 }
                 .array(col)?
             } else {
@@ -239,10 +237,25 @@ impl ColumnExportPlan {
     }
 }
 
+enum BitmapStorage<'a> {
+    Planned(&'a mut AdmittedPlan, PlanSlot),
+    Prepared(std::array::IntoIter<Option<Vec<u64>>, 2>),
+}
+
+pub(crate) fn column_to_data_with_bitmaps(col: &Column, bitmaps: [Option<Vec<u64>>; 2]) -> Result<ArrayData> {
+    let layout = ColumnExportPlan::new(col);
+    let required = layout.bitmap_allocations();
+    if !bitmaps.iter().flatten().map(|words| words.capacity() * size_of::<u64>()).eq(required)
+        || bitmaps.iter().flatten().any(|words| !words.is_empty())
+    {
+        return Err(volas_core::VolasError::Value("Arrow bitmap storage differs from its export plan".into()));
+    }
+    ColumnExport { storage: BitmapStorage::Prepared(bitmaps.into_iter()), layout }.into_data(col)
+}
+
 struct ColumnExport<'a> {
-    admitted: &'a mut AdmittedPlan,
+    storage: BitmapStorage<'a>,
     layout: ColumnExportPlan,
-    slot: PlanSlot,
 }
 
 impl ColumnExport<'_> {
@@ -304,7 +317,11 @@ impl ColumnExport<'_> {
         mut bit: impl FnMut(usize) -> bool,
     ) -> Result<BooleanBuffer> {
         let len = self.layout.len;
-        let mut words = self.admitted.alloc_vec(self.slot, self.layout.words())?;
+        let mut words = match &mut self.storage {
+            BitmapStorage::Planned(admitted, slot) => admitted.alloc_vec(*slot, self.layout.words())?,
+            BitmapStorage::Prepared(_) if len == 0 => Vec::new(),
+            BitmapStorage::Prepared(slots) => slots.flatten().next().expect("validated bitmap storage"),
+        };
         for start in (0..len).step_by(64) {
             let mut packed = 0u64;
             for offset in 0..(len - start).min(64) {

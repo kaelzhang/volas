@@ -1,6 +1,6 @@
 //! Column-wise, pairwise and whole-frame reductions.
 
-use std::sync::Arc;
+use volas_core::index::SharedIndex;
 
 use pyo3::prelude::*;
 use volas_core::{
@@ -23,7 +23,7 @@ fn per_column(name: &str, axis: &Axis) -> PyResult<()> {
 
 fn named_values(names: Vec<String>, data: Column) -> PyResult<PySeries> {
     let index = Index::new(None, IndexKind::Str(names.into())).map_err(pyerr)?;
-    Ok(PySeries { inner: Series::new(None, data, Arc::new(index)).map_err(pyerr)? })
+    Ok(PySeries { inner: Series::new(None, data, SharedIndex::try_new(index).map_err(pyerr)?).map_err(pyerr)? })
 }
 
 fn boxed(py: Python<'_>, series: PySeries) -> PyResult<Py<PyAny>> {
