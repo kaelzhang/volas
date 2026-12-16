@@ -2,14 +2,16 @@
 
 use std::collections::HashSet;
 
+use crate::buffer::Buffer;
 use crate::column::ColumnIdentity;
 use crate::dtype::DType;
 use crate::error::Result;
+use crate::validity::{self, Bitmap};
 
 use super::alloc::{AdmittedPlan, AdmittedWorkspace, WorkspaceSlot};
 #[cfg(debug_assertions)]
 use super::alloc::{DebugSlotAudit, SmallSlots};
-use super::budget::MemoryBudget;
+use super::budget::{BudgetScope, MemoryBudget};
 
 /// Deduplication key for [`SharingMode::Shared`]: within one plan, the first
 /// slot carrying a given key is billed and allocated, while subsequent slots
@@ -47,6 +49,8 @@ pub enum Lifetime {
 pub enum ValiditySpec {
     /// No validity bitmap is allocated or grown.
     None,
+    /// A known missing prefix stored inline with a unique F64 result.
+    MissingPrefix,
     /// A new bitmap covering `rows` cells (word-aligned `rows.div_ceil(64) * 8`).
     Bitmap { rows: usize },
     /// Existing bitmap growth or copy-on-write to `target_words` 64-bit words.
@@ -58,14 +62,8 @@ impl ValiditySpec {
     #[inline]
     pub const fn bytes(self) -> u128 {
         match self {
-            ValiditySpec::None => 0,
-            ValiditySpec::Bitmap { rows } => {
-                if rows == 0 {
-                    0
-                } else {
-                    (rows as u128).div_ceil(64).saturating_mul(8)
-                }
-            }
+            ValiditySpec::None | ValiditySpec::MissingPrefix => 0,
+            ValiditySpec::Bitmap { rows } => validity::words_for(rows) as u128 * size_of::<u64>() as u128,
             ValiditySpec::Growth { target_words } => (target_words as u128).saturating_mul(8),
         }
     }
@@ -74,7 +72,8 @@ impl ValiditySpec {
 /// Typed description of every buffer materialized under a [`MaterializationPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferKind {
-    /// Fixed-width column values (`(rows + spare) * elem_bytes`) plus optional validity.
+    /// Fixed-width value and validity arrays. For a column built from owned Vecs,
+    /// also plan the heap headers via [`Self::vec_column_owner_bytes`].
     FixedColumn {
         dtype: DType,
         rows: usize,
@@ -117,7 +116,8 @@ pub enum BufferKind {
 }
 
 /// Conservative byte footprint of a hashbrown table holding `entries` slots of
-/// `slot_bytes` each (plus one control byte per bucket).
+/// `slot_bytes` each (plus one control byte per bucket and the 16-byte
+/// mirrored SwissTable control tail).
 #[inline]
 pub const fn hashtable_bytes(entries: usize, slot_bytes: usize) -> u128 {
     if entries == 0 {
@@ -127,7 +127,9 @@ pub const fn hashtable_bytes(entries: usize, slot_bytes: usize) -> u128 {
     let min_buckets = if min_buckets < 4 { 4 } else { min_buckets };
     // A usize holds at most 64 bits, so rounding ceil(entries * 8 / 7) uses at most 2^65.
     let buckets = min_buckets.next_power_of_two();
-    buckets.saturating_mul((slot_bytes as u128).saturating_add(1))
+    buckets
+        .saturating_mul((slot_bytes as u128).saturating_add(1))
+        .saturating_add(16)
 }
 
 #[inline]
@@ -141,6 +143,66 @@ pub(crate) const fn fixed_elem_bytes(dtype: DType) -> usize {
 }
 
 impl BufferKind {
+    /// A fresh F64 result with its Vec ownership and missing prefix held inline.
+    /// Realize it with [`crate::Column::from_admitted_f64_with_missing_prefix`].
+    pub const fn f64_with_missing_prefix(rows: usize) -> Self {
+        Self::FixedColumn { dtype: DType::F64, rows, spare: 0, validity: ValiditySpec::MissingPrefix }
+    }
+
+    /// Ownership bytes when these arrays are realized as a fixed-width column
+    /// from a Vec of values and, for a nonempty `Bitmap`, a Vec of mask words.
+    /// Add these to [`Self::bytes`] while the completed column is live. Mask
+    /// builders that finish dense can use the nullable cost as an upper bound.
+    /// Returns `None` for layouts other than a fresh Vec-backed fixed column.
+    #[doc(hidden)]
+    pub const fn vec_column_owner_bytes(self) -> Option<u128> {
+        let Self::FixedColumn { dtype, validity, .. } = self else {
+            return None;
+        };
+        if matches!(dtype, DType::Utf8) {
+            return None;
+        }
+        let owner = Buffer::<u64>::VEC_OWNER_BYTES as u128;
+        let bitmap = match validity {
+            ValiditySpec::None | ValiditySpec::Bitmap { rows: 0 } => 0,
+            ValiditySpec::MissingPrefix => return if matches!(dtype, DType::F64) { Some(0) } else { None },
+            // Bitmap::from_words keeps the Vec allocation after popping its last word.
+            ValiditySpec::Bitmap { .. } => owner + Bitmap::SHARED_BYTES as u128,
+            ValiditySpec::Growth { .. } => return None,
+        };
+        Some(owner + bitmap)
+    }
+
+    fn layout_fits(self) -> bool {
+        let limit = isize::MAX as u128;
+        match self {
+            Self::FixedColumn { dtype, rows, spare, validity } => {
+                (rows as u128 + spare as u128) * fixed_elem_bytes(dtype) as u128 <= limit
+                    && validity.bytes() <= limit
+            }
+            Self::StrColumn { rows, spare_rows, payload_bytes, spare_bytes, validity } => {
+                (rows as u128 + spare_rows as u128 + 1) * size_of::<i64>() as u128 <= limit
+                    && payload_bytes.saturating_add(spare_bytes) <= limit
+                    && validity.bytes() <= limit
+            }
+            Self::IndexStorage { rows, spare_rows, elem_bytes, str_payload, str_spare } => {
+                (rows as u128 + spare_rows as u128).saturating_mul(elem_bytes as u128) <= limit
+                    && str_payload.saturating_add(str_spare) <= limit
+            }
+            Self::TextBuffer { text_bytes, cell_slots } => {
+                text_bytes <= limit && cell_slots as u128 * size_of::<String>() as u128 <= limit
+            }
+            Self::Overhead { .. } => true, // May describe several allocations.
+            kind => kind.bytes() <= limit,
+        }
+    }
+
+    /// Validate addressable buffer dimensions before applying an operation's cap.
+    #[doc(hidden)]
+    pub fn check_layout(self, role: &str) -> Result<()> {
+        if self.layout_fits() { Ok(()) } else { Err(super::capacity_overflow(role)) }
+    }
+
     /// Exact byte cost of this buffer specification.
     #[inline]
     pub const fn bytes(self) -> u128 {
@@ -282,6 +344,7 @@ pub struct MaterializationPlan {
     #[cfg(debug_assertions)]
     slots: SmallSlots<8>,
     allocation_failed: bool,
+    layout_overflow: bool,
     shared: SharedKeySet,
     persistent_bytes: u128,
     stage_transient: [u128; 4],
@@ -298,6 +361,7 @@ impl MaterializationPlan {
             #[cfg(debug_assertions)]
             slots: SmallSlots::new(),
             allocation_failed: false,
+            layout_overflow: false,
             shared: SharedKeySet::new(),
             persistent_bytes: 0,
             stage_transient: [0; 4],
@@ -340,6 +404,7 @@ impl MaterializationPlan {
             SharingMode::Owned => (kind.bytes(), false),
         };
         if bytes > 0 {
+            self.layout_overflow |= !kind.layout_fits();
             match lifetime {
                 Lifetime::Persistent => {
                     self.persistent_bytes = self.persistent_bytes.saturating_add(bytes);
@@ -394,47 +459,78 @@ impl MaterializationPlan {
         super::WorkspaceSlot::new((output, persistent), (scratch, transient))
     }
 
-    /// Admit this plan against `budget`, committing persistent bytes only if
-    /// `budget.committed() + self.peak_bytes() <= budget.limit()`.
+    /// Admit this plan against `scope`, checking `scope.committed() + self.peak_bytes() <= scope.limit()`
+    /// and charging persistent bytes to the enclosing [`BudgetScope`].
+    ///
+    /// Rollback lives in `scope`: dropping the scope without committing refunds
+    /// all plan charges made within it with zero heap allocation.
     #[inline]
-    pub fn admit(self, budget: &mut MemoryBudget) -> Result<AdmittedPlan> {
+    pub fn admit(self, scope: &mut BudgetScope<'_>) -> Result<AdmittedPlan> {
+        if self.layout_overflow {
+            return Err(super::capacity_overflow(self.role));
+        }
         if self.allocation_failed {
             return Err(super::reservation_error(self.row_count, self.role));
         }
         let peak = self.peak_bytes();
         let persistent = self.persistent_bytes;
-        if peak > 0 {
-            budget.admit_peak_and_commit(self.row_count, peak, persistent, self.role)?;
+        if persistent > 0 {
+            scope.admit_peak_and_commit(self.row_count, peak, persistent, self.role)?;
+        } else if peak > 0 {
+            scope.check_transient(self.row_count, peak, self.role)?;
         }
-        Ok(self.into_admitted())
+        Ok(self.into_admitted(scope.limit(), scope.cap_source()))
+    }
+
+    /// Admit a single-shot host-bounded plan whose temporary budget does not outlive
+    /// the call.
+    #[inline]
+    pub(super) fn admit_host_ephemeral(self) -> Result<AdmittedPlan> {
+        if self.layout_overflow {
+            return Err(super::capacity_overflow(self.role));
+        }
+        if self.allocation_failed {
+            return Err(super::reservation_error(self.row_count, self.role));
+        }
+        let budget = MemoryBudget::host_default();
+        let peak = self.peak_bytes();
+        if peak > 0 {
+            budget.check_transient(self.row_count, peak, self.role)?;
+        }
+        Ok(self.into_admitted(budget.limit(), budget.cap_source()))
     }
 
     /// Admit the structural peak and let the workspace use unused request capacity
     /// for conditional allocations. Sibling phases must account for overlapping buffers.
     #[doc(hidden)]
     pub fn admit_with_conditional_workspace(
-        self, budget: &mut MemoryBudget, slot: WorkspaceSlot,
+        self, scope: &mut BudgetScope<'_>, slot: WorkspaceSlot,
     ) -> Result<(AdmittedPlan, AdmittedWorkspace)> {
-        let headroom = budget.remaining().saturating_sub(self.peak_bytes());
-        let mut scope = budget.scope();
-        let mut admitted = self.admit(&mut scope)?;
+        let headroom = scope.remaining().saturating_sub(self.peak_bytes());
+        let mut inner = scope.scope();
+        let mut admitted = self.admit(&mut inner)?;
         let workspace = admitted.conditional_workspace(slot, headroom)?;
-        scope.commit();
+        inner.commit();
         Ok((admitted, workspace))
     }
 
     /// Redeem the complete peak of a child plan from a previously admitted workspace.
-    pub fn admit_in_workspace(self, workspace: super::AdmittedWorkspace, live_bytes: u128) -> Result<AdmittedPlan> {
+    pub fn admit_in_workspace(self, workspace: &super::AdmittedWorkspace, live_bytes: u128) -> Result<AdmittedPlan> {
+        if self.layout_overflow {
+            return Err(super::capacity_overflow(self.role));
+        }
         if self.allocation_failed {
             return Err(super::reservation_error(self.row_count, self.role));
         }
         workspace.check(self.row_count, live_bytes.saturating_add(self.peak_bytes()))?;
-        Ok(self.into_admitted())
+        Ok(self.into_admitted(workspace.parent_limit(), workspace.cap_source()))
     }
 
-    fn into_admitted(self) -> AdmittedPlan {
+    fn into_admitted(self, parent_limit: u128, cap_source: super::budget::CapSource) -> AdmittedPlan {
         AdmittedPlan::new(
             self.role,
+            parent_limit,
+            cap_source,
             #[cfg(debug_assertions)]
             self.slots,
         )
@@ -446,14 +542,44 @@ impl MaterializationPlan {
 fn a_child_plan_with_failed_metadata_cannot_redeem_the_workspace() {
     let mut parent = MaterializationPlan::new("parent", 1);
     let slot = parent.push_workspace(0, 8);
-    let mut admitted = parent.admit(&mut MemoryBudget::with_cap(Some(8))).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(8));
+    let mut scope = budget.scope();
+    let mut admitted = parent.admit(&mut scope).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
+    scope.commit();
 
     let mut child = MaterializationPlan::new("child plan", 1);
     // A failed sharing-table or audit-slot reservation invalidates the plan
     // even when the sum of its successfully registered slots is zero.
     child.allocation_failed = true;
-    assert!(matches!(child.admit_in_workspace(workspace, 0),
+    assert!(matches!(child.admit_in_workspace(&workspace, 0),
         Err(crate::VolasError::Memory(message)) if message == "cannot reserve 1 child plan"));
+}
+
+#[cfg(test)]
+#[test]
+fn admit_with_conditional_workspace_rolls_back_on_downstream_failure() {
+    let mut budget = MemoryBudget::with_cap(Some(1024));
+    let mut plan = MaterializationPlan::new("conditional output", 8);
+    let slot = plan.push_workspace(128, 64);
+    let res: Result<()> = (|| {
+        let mut scope = budget.scope();
+        let (admitted, _ws) = plan.admit_with_conditional_workspace(&mut scope, slot)?;
+        assert_eq!(scope.committed(), 128);
+        admitted.finish();
+        Err(crate::VolasError::Value("downstream failure".into()))
+    })();
+    assert!(res.is_err());
+    assert_eq!(budget.committed(), 0, "dropping uncommitted scope must roll back persistent bytes");
+
+    // transient() passes &mut BudgetScope<'_> directly into admit_with_conditional_workspace.
+    let mut tplan = MaterializationPlan::new("transient conditional", 8);
+    let tslot = tplan.push_workspace(64, 32);
+    budget.transient(|scope| {
+        let (admitted, _ws) = tplan.admit_with_conditional_workspace(scope, tslot).unwrap();
+        assert_eq!(scope.committed(), 64);
+        admitted.finish();
+    });
+    assert_eq!(budget.committed(), 0);
 }

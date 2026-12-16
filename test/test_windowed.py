@@ -11,7 +11,7 @@ hidden margin is never observable, and memory stays bounded under unbounded appe
 import numpy as np
 import pytest
 
-from volas import DataFrame
+from volas import DataFrame, errors
 
 from test.exact import same_exact
 
@@ -247,6 +247,12 @@ def test_fill_into_matches_to_numpy():
         wf.fill_into(out, columns=cols)
         ref = wf[cols].to_numpy(dtype=dt.__name__)
         assert same_exact(out, ref)
+    out32 = np.empty((5, len(cols)), dtype=np.float32)
+    data32 = {name: values.astype(np.float32) for name, values in data.items()}
+    wf32 = _windowed(data32, 10, window=5, max_lookback=3)
+    _feed(wf32, data32, 10, 60)
+    wf32.fill_into(out32, columns=cols)
+    assert same_exact(out32, wf32[cols].to_numpy(dtype='float32'))
 
 
 def test_fill_into_default_columns():
@@ -256,21 +262,27 @@ def test_fill_into_default_columns():
     out = np.empty((5, 5), dtype=np.float32)
     wf.fill_into(out)
     assert np.allclose(out, wf.to_numpy(dtype='float32'))
+    data32 = {name: values.astype(np.float32) for name, values in data.items()}
+    wf32 = _windowed(data32, 10, window=5, max_lookback=3)
+    _feed(wf32, data32, 10, 60)
+    wf32.fill_into(out)
+    assert np.allclose(out, wf32.to_numpy(dtype='float32'))
 
 
-def test_fill_into_reuses_buffer_across_appends():
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_fill_into_reuses_buffer_across_appends(dtype):
     # The live loop: one preallocated buffer, refilled each round (zero per-bar alloc).
     data = _ohlcv(200, seed=2)
     cols = ['close', 'high']
     wf = _windowed(data, 30, window=30, max_lookback=['atr:14'])
-    out = np.empty((30, len(cols)), dtype=np.float32)
+    out = np.empty((30, len(cols)), dtype=dtype)
     for k in range(30, 200):
         one = DataFrame({c: [data[c][k]] for c in data}, index=np.array([_ts(1, start=k)[0]]))
         wf.append(one)
         _ = wf['atr:14']
         wf.fill_into(out, columns=cols)
     full = _full(data, 200)
-    assert np.allclose(out[:, 0], full['close'].to_numpy()[-30:].astype(np.float32))
+    assert np.allclose(out[:, 0], full['close'].to_numpy()[-30:].astype(dtype))
 
 
 def test_fill_into_shape_mismatch_raises():
@@ -285,7 +297,7 @@ def test_fill_into_shape_mismatch_raises():
 def test_fill_into_string_column_rejected(dtype):
     df = DataFrame({'a': [1.0, 2.0], 's': ['x', 'y']}, window=2, max_lookback=0)
     out = np.full((2, 2), -1, dtype=dtype)
-    with pytest.raises(ValueError, match="string column"):
+    with pytest.raises(TypeError, match="string column"):
         df.fill_into(out)
     assert np.all(out == -1)
 
@@ -342,8 +354,13 @@ def test_fill_into_native_values_match_float64_export(source, dest, bits, missin
                    max_lookback=1 if window else None)
     assert df['x'].dtype == dtype
     out = np.full(df.shape, -1, dtype=dest, order='F')[::-1, ::-1]
-    if source.endswith('-outside-domain'):
-        with pytest.raises(TypeError, match='column "x".*outside the float64-exact range'):
+    inexact_for_dest = source.endswith('-outside-domain') or (
+        dest is np.float32
+        and dtype in ('int64', 'int32', 'datetime64[ns]')
+        and (not missing or dtype == 'int32')
+    )
+    if inexact_for_dest:
+        with pytest.raises(errors.PrecisionLossError, match=r'^column "x": -?\d+ is not exactly representable as float(32|64)$'):
             df.fill_into(out)
         np.testing.assert_array_equal(out, -1)
         return
@@ -366,7 +383,7 @@ def test_fill_into_keeps_named_order_duplicates_and_atomic_errors(selection):
     before = wide.copy()
     with pytest.raises(KeyError, match='missing'):
         df.fill_into(out, columns=selection(['a', 's', 'missing']))
-    with pytest.raises(ValueError, match='string column'):
+    with pytest.raises(TypeError, match='string column'):
         df.fill_into(out, columns=selection(['a', 'b', 's']))
     np.testing.assert_array_equal(wide, before)
 
@@ -380,6 +397,28 @@ def test_fill_into_preserves_float32_conversion_bits(dest, bits):
         expected = df.to_numpy(dtype='float64').astype(dest)
     df.fill_into(out)
     np.testing.assert_array_equal(out.view(bits), expected.view(bits))
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_fill_into_rejects_string_column_with_value_error_and_leaves_buffer_untouched(dtype):
+    df = DataFrame({'a': [1.0, 2.0], 's': ['x', 'y']})
+    out = np.full((2, 2), -7.5, dtype=dtype)
+    before = out.copy()
+    with pytest.raises(TypeError, match='column "s" is a string column'):
+        df.fill_into(out)
+    np.testing.assert_array_equal(out, before)
+    with pytest.raises(TypeError, match='column "s" is a string column'):
+        df.fill_into(out, columns=['a', 's'])
+    np.testing.assert_array_equal(out, before)
+
+
+def test_fill_into_float32_quiets_signaling_nan_matching_float64_conversion():
+    values = np.array([0x7f800123, 0xffc00123, 0x80000000, 0x7f800000], dtype=np.uint32).view(np.float32)
+    df = DataFrame({'x': values})
+    out = np.empty((4, 1), dtype=np.float32)
+    df.fill_into(out)
+    expected_bits = np.array([[0x7fc00123], [0xffc00123], [0x80000000], [0x7f800000]], dtype=np.uint32)
+    np.testing.assert_array_equal(out.view(np.uint32), expected_bits)
 
 
 # --------------------------------------------------------------------------- #

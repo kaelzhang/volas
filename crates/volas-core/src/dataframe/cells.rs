@@ -12,7 +12,7 @@
 //! buffer is written where it lies (copied once only while shared, copy-on-write), never
 //! rebuilt.
 
-use crate::column::Column;
+use crate::column::{CellReplacement, Column};
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 
@@ -30,342 +30,259 @@ pub struct CellWrite {
     pub values: Column,
 }
 
+/// Validated, losslessly converted writes for a frame and its shallow candidates.
+#[doc(hidden)]
 #[derive(Debug)]
-struct CheckedWrite {
-    col: usize,
-    rows: Vec<usize>,
-    action: WriteAction,
+pub struct PreparedCellWrites {
+    writes: Vec<CellWrite>,
+    schema: crate::materialization::state::StateShare<Vec<String>>,
+    index: crate::index::SharedIndex,
+    credit: crate::MemoryReservation,
+}
+
+impl PreparedCellWrites {
+    #[doc(hidden)]
+    pub fn writes(&self) -> &[CellWrite] {
+        &self.writes
+    }
 }
 
 #[derive(Debug)]
-enum WriteAction {
-    /// Fixed-width in-place scatter (cannot fail once admitted).
-    InPlace(Column),
-    /// Pre-admitted and rebuilt string column (swapped in O(1) on land).
-    Replace(Column),
+pub(super) enum StagedColumn {
+    Fixed(Option<Column>, Option<crate::Validity>),
+    Text(Column),
 }
 
-/// A batch of [`CellWrite`]s checked against a frame ([`DataFrame::check_writes`]),
-/// holding that frame: each write selects at least one row, and its values are of its
-/// column's dtype. It lands on that frame alone ([`land`](Self::land)), which cannot
-/// fail; dropped unlanded, it leaves the frame as it was.
+pub(super) enum ScatterPlan {
+    Fixed { from: usize, missing: bool, bytes: (u128, u128), slot: crate::PlanSlot },
+    Text { first: usize, end: usize, plan: crate::column::StringScatterPlan },
+}
+
+/// A batch staged against its final target. Dropping it leaves the frame unchanged.
 #[derive(Debug)]
 pub struct CellWrites<'a> {
     frame: &'a mut DataFrame,
-    writes: Vec<CheckedWrite>,
-    staged_validity: Vec<(usize, Option<std::sync::Arc<crate::Bitmap>>)>,
-    next_lead: Option<Option<super::lead::Lead>>,
-    next_names: Option<std::sync::Arc<Vec<String>>>,
+    prepared: PreparedCellWrites,
+    staged: Vec<(usize, StagedColumn)>,
+    resident: crate::MemoryReservation,
+    staging: crate::MemoryReservation,
+    imported: crate::MemoryReservation,
 }
 
 impl CellWrites<'_> {
-    /// The frame, as it is before the writes land.
+    /// The frame before the writes land.
     pub fn frame(&self) -> &DataFrame {
         self.frame
     }
 
-    /// Whether these writes may change row `row` of the frame as a bar of its data
-    /// columns: they write a cell of that row, or a cached column — which they turn
-    /// into data. When they cannot, the row's data cells and the frame's data columns
-    /// stay as they are. O(cells written).
-    pub fn may_change_data_row(&self, row: usize) -> bool {
-        let frame = self.frame();
-        self.writes.iter().any(|w| frame.is_computed(&frame.names[w.col]) || w.rows.contains(&row))
-    }
-
-    /// Row `row` of the frame as the writes leave it, before they land: a one-row frame
-    /// of the columns that are data after them — a written cached column becomes data —
-    /// at the row's label. O(columns + cells written): the rest of the frame is never
-    /// touched.
-    pub fn data_row_after(&self, row: usize) -> Result<DataFrame> {
-        let frame = self.frame();
-        let written = |j: usize| self.writes.iter().any(|w| w.col == j);
-        let keep: Vec<usize> = (0..frame.columns.len())
-            .filter(|&j| !frame.is_computed(&frame.names[j]) || written(j))
-            .collect();
-        crate::admit_column_bytes(1, keep.iter().map(|&j| &frame.columns[j]), "frame slice bytes", |c| {
-            c.slice_bytes(row, row + 1)
-        })?;
-        let mut cells: Vec<Column> = keep
-            .iter()
-            .map(|&j| frame.columns[j].slice(row, row + 1))
-            .collect::<Result<Vec<_>>>()?;
-        for w in &self.writes {
-            let Some(k) = w.rows.iter().rposition(|&r| r == row) else { continue };
-            let at = keep.binary_search(&w.col).expect("a written column is kept");
-            match &w.action {
-                WriteAction::InPlace(values) => {
-                    let value = match values.len() {
-                        1 => values.clone(),
-                        _ => values.slice(k, k + 1)?,
-                    };
-                    cells[at].scatter_fixed(&[0], &value);
-                }
-                WriteAction::Replace(column) => {
-                    cells[at] = column.slice(row, row + 1)?;
-                }
-            }
-        }
-        Ok(frame.row_frame(&keep, cells, row, row + 1))
-    }
-}
-
-impl CellWrites<'_> {
-    /// Land the writes in place on their frame — the second phase of a cell write;
-    /// cannot fail. Writing in place keeps every cached column's identity: a written
-    /// cached column **drops its computed status** (it becomes plain data, so a later
-    /// `fulfill` can never silently clobber the override), and every other one goes
-    /// stale.
+    /// Land the staged writes without allocating.
     pub fn land(self) {
-        let frame = self.frame;
-        if let Some(names) = self.next_names {
-            frame.names = names;
-        }
-        for (col, staged) in self.staged_validity {
-            frame.columns[col].install_staged_validity(staged);
-        }
-        for w in &self.writes {
-            match &w.action {
-                WriteAction::InPlace(values) => frame.columns[w.col].scatter_fixed(&w.rows, values),
-                WriteAction::Replace(column) => frame.columns[w.col] = column.clone(),
+        let Self { frame, prepared, staged, resident, staging, imported } = self;
+        for (pos, column) in staged {
+            match column {
+                StagedColumn::Fixed(values, validity) => {
+                    frame.columns[pos].install_fixed_scatter((values, validity));
+                }
+                StagedColumn::Text(column) => frame.columns[pos] = column,
             }
-            frame.invalidate_computed_on_write_at(w.col);
         }
-        for w in &self.writes {
-            frame.columns[w.col].finish_growth();
+        for write in &prepared.writes {
+            let target = &mut frame.columns[write.col];
+            if target.dtype() != DType::Utf8 {
+                target.scatter_fixed(&write.rows, &write.values);
+            }
         }
-        if let Some(lead) = self.next_lead {
-            frame.lead = lead;
+        for write in &prepared.writes {
+            if frame.columns[write.col].dtype() != DType::Utf8 {
+                frame.columns[write.col].finish_growth();
+            }
         }
+        drop((prepared, staging, imported));
+        resident.commit_to_plan();
         #[cfg(debug_assertions)]
         frame.debug_check();
     }
 }
 
+fn directory<T>(
+    count: usize, scope: &mut crate::BudgetScope<'_>, role: &'static str,
+) -> Result<Vec<T>> {
+    let bytes = std::alloc::Layout::array::<T>(count)
+        .map_err(|_| crate::materialization::capacity_overflow(role))?.size() as u128;
+    scope.charge_persistent(count, bytes, role)?;
+    crate::reserve_rows(count, role)
+}
+
 impl DataFrame {
-    /// Check `writes` against this frame — the first phase of a cell write (see the
-    /// module doc). In order, for each write: its column is in range, its values are
-    /// one or one per row, its rows are in range, and its values convert to the
-    /// column's dtype ([`Column::assignable`]); the first failure is the error. A write
-    /// selecting no row changes nothing: it is dropped unchecked.
-    pub fn check_writes(&mut self, writes: Vec<CellWrite>) -> Result<CellWrites<'_>> {
-        // Phase 1: validate every write before rebuilding any string column.
-        let mut validated: Vec<(usize, Vec<usize>, Column)> = Vec::with_capacity(writes.len());
+    /// Validate every nonempty selection and convert its values exactly once.
+    #[doc(hidden)]
+    pub fn prepare_cell_writes(
+        &self,
+        writes: Vec<CellWrite>,
+        budget: &mut crate::MemoryBudget,
+    ) -> Result<PreparedCellWrites> {
+        let mut scope = budget.scope();
+        let count = writes.iter().filter(|write| !write.rows.is_empty()).count();
+        let mut validated = Vec::new();
         for CellWrite { col, rows, values } in writes {
             if rows.is_empty() {
                 continue;
             }
-            let Some(column) = self.columns.get(col) else {
-                return Err(VolasError::Shape(format!(
-                    "column position {col} is out of range (width {})",
-                    self.columns.len()
-                )));
-            };
+            crate::bounds::check_pos(col, self.columns.len(), "column position")?;
             let n = rows.len();
             if values.len() != 1 && values.len() != n {
                 return Err(VolasError::Shape(format!(
-                    "cannot assign {} values to {n} selected rows",
-                    values.len()
+                    "cannot assign {} values to {n} selected rows", values.len()
                 )));
             }
-            if let Some(&p) = rows.iter().find(|&&p| p >= self.height) {
-                return Err(VolasError::Shape(format!(
-                    "row position {p} is out of range (height {})",
-                    self.height
-                )));
+            crate::bounds::check_positions(rows.iter().copied(), self.height, "row position")?;
+            let values = self.columns[col].assignable(&values, &mut scope)?;
+            if validated.is_empty() {
+                validated = directory(count, &mut scope, "validated cell writes")?;
             }
-            let values = column.assignable(&values)?;
-            self.check_lead_values(&self.names[col], &values, 0, values.len())?;
-            validated.push((col, rows, values));
+            validated.push(CellWrite { col, rows, values });
         }
+        let bytes = scope.added_bytes();
+        let credit = crate::MemoryReservation::hold_plan_bytes(&mut scope, bytes, "prepared cell writes")?;
+        Ok(PreparedCellWrites { writes: validated, schema: self.names.clone(), index: self.index.clone(), credit })
+    }
 
-        // Phase 2: build one MaterializationPlan across the whole batch
-        // (including any lead trim triggered by invalidating a cached column,
-        // rebuilt strings, fixed-width COW, and newly materialized validity masks)
-        // before allocating any buffer.
-        let mut mat = crate::MaterializationPlan::new("cell write bytes", validated.len());
-        let mut str_slots = Vec::new();
-        let mut fixed_prep: crate::SeededHashMap<usize, (usize, bool)> = Default::default();
-        let mut written_computed = crate::SeededHashSet::default();
-        for (idx, (col, rows, values)) in validated.iter().enumerate() {
-            let column = &self.columns[*col];
-            if self.is_computed(&self.names[*col]) {
-                written_computed.insert(self.names[*col].as_str());
-            }
-            if column.dtype() == DType::Utf8 {
-                let extra_val = if !column.has_missing() && values.has_missing() {
-                    crate::ValiditySpec::Bitmap { rows: column.len() }.bytes()
-                } else {
-                    0
-                };
-                let bytes = scatter_str_bytes(column, rows, values).saturating_add(extra_val);
+    /// Stage storage against the original coordinate/schema identity or a shallow candidate.
+    #[doc(hidden)]
+    pub fn stage_prepared_writes<'a>(
+        &'a mut self,
+        prepared: PreparedCellWrites,
+        budget: &mut crate::MemoryBudget,
+    ) -> Result<CellWrites<'a>> {
+        if prepared.schema.identity() != self.names.identity()
+            || !prepared.index.ptr_eq(&self.index)
+            || prepared.writes.iter().any(|write| self.columns.get(write.col)
+                .is_none_or(|column| column.dtype() != write.values.dtype()))
+        {
+            return Err(VolasError::Value("prepared cell writes belong to a different frame schema or index".into()));
+        }
+        let imported_bytes = prepared.credit.bytes() - prepared.credit.covered_bytes(budget);
+        let imported = if imported_bytes == 0 {
+            crate::MemoryReservation::default()
+        } else {
+            crate::MemoryReservation::try_reserve(
+                budget, prepared.writes.len(), imported_bytes, "imported prepared cell writes",
+            )?
+        };
+        let mut scope = budget.scope();
+        let count = prepared.writes.len();
+        let mut order = directory::<(usize, usize)>(count, &mut scope, "cell write grouping")?;
+        order.extend(prepared.writes.iter().enumerate().map(|(i, write)| (write.col, i)));
+        order.sort_unstable();
+        let groups = || order.chunk_by(|a, b| a.0 == b.0);
+        let groups_count = groups().count();
+        let text_count = order.iter().filter(|&&(col, _)| self.columns[col].dtype() == DType::Utf8).count();
+        let mut pairs = directory(text_count, &mut scope, "text cell write views")?;
+        let mut plans = directory(groups_count, &mut scope, "cell scatter plans")?;
+        let mut mat = crate::MaterializationPlan::new("cell write bytes", self.height);
+        for group in groups() {
+            let col = group[0].0;
+            let target = &self.columns[col];
+            let writes = || group.iter().map(|&(_, i)| &prepared.writes[i]);
+            let planned = if target.dtype() == DType::Utf8 {
+                let first = pairs.len();
+                pairs.extend(writes().map(|write| (write.rows.as_slice(), &write.values)));
+                let end = pairs.len();
+                let plan = target.plan_str_scatter(&pairs[first..end], &mut mat, &scope)?;
+                ScatterPlan::Text { first, end, plan }
+            } else {
+                let from = writes().flat_map(|write| write.rows.iter().copied()).min().expect("validated rows");
+                let missing = writes().any(|write| write.values.has_missing());
+                let bytes = target.scatter_staging_bytes(from, missing)?;
                 let slot = mat.push(
-                    crate::BufferKind::Overhead { bytes },
+                    crate::BufferKind::Overhead { bytes: bytes.0 + bytes.1 },
                     crate::SharingMode::Owned,
                     crate::Lifetime::Persistent,
                 );
-                str_slots.push((idx, bytes, slot));
-            } else {
-                let min_row = rows.iter().copied().min().unwrap();
-                let missing = values.has_missing();
-                fixed_prep
-                    .entry(*col)
-                    .and_modify(|(from, has_missing)| {
-                        *from = (*from).min(min_row);
-                        *has_missing |= missing;
-                    })
-                    .or_insert((min_row, missing));
+                ScatterPlan::Fixed { from, missing, bytes, slot }
+            };
+            plans.push((col, planned));
+        }
+        let mut staged = directory(groups_count, &mut scope, "staged cell writes")?;
+        let stage_bytes = staged.capacity() as u128 * std::mem::size_of::<(usize, StagedColumn)>() as u128;
+        let resident_bytes = mat.persistent_bytes();
+        let mut admitted = mat.admit(&mut scope)?;
+        for (col, plan) in plans {
+            let target = &self.columns[col];
+            let column = match plan {
+                ScatterPlan::Text { first, end, plan } => StagedColumn::Text(
+                    target.scatter_str_admitted(&pairs[first..end], plan, &mut admitted)?,
+                ),
+                ScatterPlan::Fixed { from, missing, bytes, slot } => {
+                    let (values, validity) = target.stage_fixed_scatter(from, missing, bytes, &mut admitted, slot)?;
+                    StagedColumn::Fixed(values, validity)
+                }
+            };
+            staged.push((col, column));
+        }
+        admitted.finish();
+        drop(pairs);
+        drop(order);
+        let resident = crate::MemoryReservation::hold_plan_bytes(&mut scope, resident_bytes, "cell write bytes")?;
+        let staging = crate::MemoryReservation::hold_plan_bytes(&mut scope, stage_bytes, "staged cell writes")?;
+        drop(scope);
+        Ok(CellWrites { frame: self, prepared, staged, resident, staging, imported })
+    }
+
+    /// Validate, convert and stage one batch against its publication target.
+    #[doc(hidden)]
+    pub fn check_writes(
+        &mut self,
+        writes: Vec<CellWrite>,
+        budget: &mut crate::MemoryBudget,
+    ) -> Result<CellWrites<'_>> {
+        let prepared = self.prepare_cell_writes(writes, budget)?;
+        self.stage_prepared_writes(prepared, budget)
+    }
+
+    /// Admit and execute per-column replacements on the caller's ledger.
+    #[doc(hidden)]
+    pub fn replace_cells_in_budget<'a, F: Fn(usize) -> bool, E>(
+        &'a self,
+        mut plan: impl FnMut(usize, &'a Column) -> Result<std::result::Result<CellReplacement<'a, F>, E>>,
+        budget: &mut crate::MemoryBudget,
+    ) -> Result<std::result::Result<Vec<Column>, E>> {
+        let mut scope = budget.scope();
+        let mut plans = directory(self.width(), &mut scope, "frame replacement plans")?;
+        for (pos, col) in self.columns().iter().enumerate() {
+            match plan(pos, col)? {
+                Ok(planned) => plans.push(planned.prepare(&mut scope)?),
+                Err(error) => return Ok(Err(error)),
             }
         }
-        let mut fixed_slots = Vec::with_capacity(fixed_prep.len());
-        for (col, (from, has_missing)) in fixed_prep {
-            let bytes = self.columns[col].scatter_growth_bytes(from, has_missing)?;
-            let slot = mat.push(
-                crate::BufferKind::Overhead { bytes },
-                crate::SharingMode::Owned,
-                crate::Lifetime::Persistent,
-            );
-            fixed_slots.push((col, from, has_missing, slot));
-        }
-        let lead_trim_bytes = if written_computed.is_empty() {
-            0
-        } else {
-            self.lead_trim_bytes_without(|name| written_computed.contains(name))
-        };
-        let lead_slot = mat.push(
-            crate::BufferKind::Overhead { bytes: lead_trim_bytes },
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-        let mut budget = crate::MemoryBudget::host_default();
-        let mut admitted = mat.admit(&mut budget)?;
-        let next_lead = if written_computed.is_empty() {
-            None
-        } else {
-            admitted.claim_external(lead_slot, lead_trim_bytes);
-            self.prepared_trimmed_lead(|name| written_computed.contains(name))?
-        };
-        let next_names = (!written_computed.is_empty() && std::sync::Arc::strong_count(&self.names) > 1)
-            .then(|| std::sync::Arc::new((*self.names).clone()));
-
-        // Phase 3: rebuild admitted string columns and prepare fixed-width COW +
-        // validity masks fallibly so `CellWrites::land` cannot allocate or fail.
-        let mut checked: Vec<CheckedWrite> = Vec::with_capacity(validated.len());
-        let mut next_str = str_slots.into_iter().peekable();
-        for (idx, (col, rows, values)) in validated.into_iter().enumerate() {
-            let column = &self.columns[col];
-            let action = if column.dtype() == DType::Utf8 {
-                let (_, bytes, slot) = next_str.next_if(|&(i, _, _)| i == idx).expect("planned string slot");
-                admitted.claim_external(slot, bytes);
-                let mut next = checked
-                    .iter()
-                    .rev()
-                    .find_map(|w| match (&w.action, w.col == col) {
-                        (WriteAction::Replace(c), true) => Some(c.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| column.clone());
-                next.scatter_assignable(&rows, &values)?;
-                WriteAction::Replace(next)
-            } else {
-                WriteAction::InPlace(values)
-            };
-            checked.push(CheckedWrite { col, rows, action });
-        }
-        let mut staged_validity = Vec::with_capacity(fixed_slots.len());
-        for (col, from, has_missing, slot) in fixed_slots {
-            let staged = self.columns[col].stage_scatter_admitted(from, has_missing, &mut admitted, slot)?;
-            staged_validity.push((col, staged));
+        let mut ops = directory(plans.len(), &mut scope, "frame replacement operations")?;
+        ops.extend(plans.iter().map(CellReplacement::op));
+        scope.mark_transient();
+        let mut columns = directory(plans.len(), &mut scope, "frame replacement columns")?;
+        let mut admitted = crate::ColumnOpPlan::for_ops(self.columns(), &ops, "replaced frame bytes")
+            .admit(&mut scope)?;
+        for (pos, planned) in plans.into_iter().enumerate() {
+            let input = planned.column;
+            let out = planned.execute(admitted.plan_mut())?;
+            admitted.record_output(pos, input, &out);
+            columns.push(out);
         }
         admitted.finish();
-        Ok(CellWrites { frame: self, writes: checked, staged_validity, next_lead, next_names })
+        drop(ops);
+        scope.commit();
+        Ok(Ok(columns))
     }
-
-    /// Rows `[start, end)` as bars of this frame's data columns (every column but the
-    /// cached ones), at their labels — a time-frame frame's forming row (or none, when
-    /// the frame is empty) as its fold reads it. O(columns × rows).
-    pub fn data_rows(&self, start: usize, end: usize) -> Result<DataFrame> {
-        let keep: Vec<usize> = (0..self.columns.len()).filter(|&j| !self.is_computed(&self.names[j])).collect();
-        let kept = end.saturating_sub(start);
-        let mut mat = crate::MaterializationPlan::new("frame slice bytes", kept);
-        let index_slot = mat.push(
-            self.index.slice_buffer_kind(start, end),
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-        let slots: Vec<crate::PlanSlot> = keep
-            .iter()
-            .map(|&j| {
-                mat.push(
-                    self.columns[j].slice_buffer_kind(start, end, 0),
-                    crate::SharingMode::Owned,
-                    crate::Lifetime::Persistent,
-                )
-            })
-            .collect();
-        let mut budget = crate::MemoryBudget::host_default();
-        let mut admitted = mat.admit(&mut budget)?;
-        let cells = keep
-            .iter()
-            .zip(slots)
-            .map(|(&j, slot)| self.columns[j].slice_admitted(start, end, &mut admitted, slot))
-            .collect::<Result<Vec<_>>>()?;
-        let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
-        admitted.finish();
-        let names = keep.iter().map(|&j| self.names[j].clone()).collect();
-        DataFrame::new(names, cells, Some(index))
-    }
-
-    /// A frame of the columns at positions `keep` holding `cells`, the rows
-    /// `[start, end)` at their labels.
-    fn row_frame(&self, keep: &[usize], cells: Vec<Column>, start: usize, end: usize) -> DataFrame {
-        let names = keep.iter().map(|&j| self.names[j].clone()).collect();
-        DataFrame::new(names, cells, Some(self.index.slice(start, end)))
-            .expect("the rows of distinct columns of one frame")
-    }
-}
-
-fn scatter_str_bytes(column: &Column, rows: &[usize], values: &Column) -> u128 {
-    let (crate::column::ColumnData::Str(v, _), crate::column::ColumnData::Str(s, sv)) =
-        (&column.data, &values.data)
-    else {
-        unreachable!("caller checked DType::Utf8"); // LCOV_EXCL_LINE
-    };
-    let cell_len = |k: usize| {
-        let i = if s.len() == 1 { 0 } else { k };
-        if sv.is_valid(i) { s.get(i).len() as u128 } else { 0 }
-    };
-    if let &[p] = rows {
-        return v
-            .storage_bytes()
-            .saturating_sub(v.get(p).len() as u128)
-            .saturating_add(cell_len(0));
-    }
-    let mut delta_sub = 0u128;
-    let mut delta_add = 0u128;
-    if rows.windows(2).all(|w| w[0] < w[1]) {
-        for (k, &p) in rows.iter().enumerate() {
-            delta_sub = delta_sub.saturating_add(v.get(p).len() as u128);
-            delta_add = delta_add.saturating_add(cell_len(k));
-        }
-        return v.storage_bytes().saturating_sub(delta_sub).saturating_add(delta_add);
-    }
-    let mut latest = crate::SeededHashMap::default();
-    for (k, &p) in rows.iter().enumerate() {
-        latest.insert(p, cell_len(k));
-    }
-    for (p, new_len) in latest {
-        delta_sub = delta_sub.saturating_add(v.get(p).len() as u128);
-        delta_add = delta_add.saturating_add(new_len);
-    }
-    v.storage_bytes().saturating_sub(delta_sub).saturating_add(delta_add)
 }
 
 #[cfg(test)]
 impl DataFrame {
     /// One checked-then-landed write (the two phases at once).
     pub(crate) fn write_one(&mut self, col: usize, rows: &[usize], values: &Column) -> Result<()> {
-        self.check_writes(vec![CellWrite { col, rows: rows.to_vec(), values: values.clone() }])?.land();
+        self.check_writes(
+            vec![CellWrite { col, rows: rows.to_vec(), values: values.clone() }],
+            &mut crate::MemoryBudget::host_default(),
+        )?
+            .land();
         Ok(())
     }
 }

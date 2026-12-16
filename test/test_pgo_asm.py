@@ -44,7 +44,7 @@ def test_final_report_distinguishes_addresses_branches_and_calls(
     native = tmp_path / "unstripped-volas_rs.so"
     native.touch()
     report = tmp_path / "report"
-    assembly = """00001000 <volas_core::frame::execute>:
+    assembly = """00001000 <volas_directive::exec::execute>:
 1000: adr x0, 0x100c
 1004: cbz x0, 0x1010
 1008: blr x8
@@ -69,7 +69,7 @@ def test_final_report_distinguishes_addresses_branches_and_calls(
     with pytest.raises(ValueError, match="missing inventory symbols"):
         pgo_asm.main()
     function = json.loads((report / "report.json").read_text())["functions"][
-        "volas_core::frame::execute"
+        "volas_directive::exec::execute"
     ]
     expected = {"cfg_edges": [[1, 4], [3, 4]], "calls": ["blr x8"]}
     assert function[metric] == expected[metric]
@@ -98,7 +98,7 @@ def test_opcode_target_uses_address_operand(tmp_path, monkeypatch, opcode, opera
     site.mkdir()
     native = tmp_path / "unstripped-volas_rs.so"
     native.touch()
-    asm = f"00001000 <volas_core::frame::execute>:\n1000: {opcode} {operands}\n1010: ret\n"
+    asm = f"00001000 <volas_directive::exec::execute>:\n1000: {opcode} {operands}\n1010: ret\n"
 
     def output(cmd):
         if cmd == ["rustc", "-Vv"]:
@@ -117,7 +117,7 @@ def test_opcode_target_uses_address_operand(tmp_path, monkeypatch, opcode, opera
     with pytest.raises(ValueError, match="missing inventory symbols"):
         pgo_asm.main()
     f = json.loads((tmp_path / "out/report.json").read_text())["functions"][
-        "volas_core::frame::execute"
+        "volas_directive::exec::execute"
     ]
     assert f["cfg_edges"] == [[0, 1]]
     assert "@instruction1" in f["normalized"][0]

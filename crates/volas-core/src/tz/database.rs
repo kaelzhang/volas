@@ -3,11 +3,15 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::error::{Result, VolasError};
 use super::{Tz, ZoneRules};
 
-type Registry = Mutex<HashMap<String, Arc<ZoneRules>>>;
+#[derive(Default)]
+struct Registry {
+    loaded: RwLock<HashMap<String, Arc<ZoneRules>>>,
+    load: Mutex<()>,
+}
 
 pub(super) fn valid_key(key: &str) -> bool {
     !key.is_empty() && !key.contains('\\') && !key.contains('\0')
@@ -23,12 +27,16 @@ pub(super) fn load(key: &str) -> Result<Tz> {
 }
 
 fn load_once(registry: &Registry, key: &str, read: impl FnOnce() -> Result<Arc<ZoneRules>>) -> Result<Arc<ZoneRules>> {
-    // Keep the lock through initialization: simultaneous first lookups must
-    // neither read the source twice nor acquire different snapshots.
-    let mut loaded = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(rules) = loaded.get(key) { return Ok(rules.clone()); }
+    if let Some(rules) = registry.loaded.read().unwrap_or_else(|p| p.into_inner()).get(key) {
+        return Ok(rules.clone());
+    }
+    // Serialize misses without blocking concurrent cache hits during IO and compilation.
+    let _loading = registry.load.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(rules) = registry.loaded.read().unwrap_or_else(|p| p.into_inner()).get(key) {
+        return Ok(rules.clone());
+    }
     let rules = read()?;
-    loaded.insert(key.to_string(), rules.clone());
+    registry.loaded.write().unwrap_or_else(|p| p.into_inner()).insert(key.to_string(), rules.clone());
     Ok(rules)
 }
 
@@ -180,12 +188,12 @@ mod tests {
             let err = load_once(&registry, bad, || read_from(&dirs, bad)).unwrap_err().to_string();
             assert!(err.contains("unknown timezone"), "{bad:?} -> {err}");
         }
-        assert_eq!(registry.lock().unwrap().len(), 0);
+        assert_eq!(registry.loaded.read().unwrap().len(), 0);
 
         let canonical = load_once(&registry, "America/New_York", || read_from(&dirs, "America/New_York")).unwrap();
         assert_eq!(canonical.key(), "America/New_York");
         assert_eq!(canonical.version(), Some("2026b"));
-        assert_eq!(registry.lock().unwrap().len(), 1);
+        assert_eq!(registry.loaded.read().unwrap().len(), 1);
 
         // 16 distinct case aliases leave the registry size unchanged.
         for mask in 1u8..=16 {
@@ -202,7 +210,7 @@ mod tests {
             let alias = String::from_utf8(bytes).unwrap();
             assert!(load_once(&registry, &alias, || read_from(&dirs, &alias)).is_err());
         }
-        assert_eq!(registry.lock().unwrap().len(), 1);
+        assert_eq!(registry.loaded.read().unwrap().len(), 1);
         std::fs::remove_dir_all(temp).unwrap();
     }
 }

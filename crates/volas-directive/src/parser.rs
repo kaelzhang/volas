@@ -4,13 +4,13 @@
 //! (`< <= == != >= > // \\ ><`) < additive (`+ -`) < multiplicative (`* /`) <
 //! unary (`~ -`) < primary (command, scalar, parenthesised expression).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::bind::bind_node;
-use super::types::{Ast, Command, Cst, LiteralError, Node, Number, Op, UnaryOp};
-use volas_core::fxhash::FxHashMap;
-use volas_core::{Result, VolasError};
+use super::types::{is_ident_char, is_ident_start, Ast, Command, Cst, LiteralError, Node, Number, Op, UnaryOp};
+use volas_core::{Result, SeededHashMap, VolasError};
 
 /// The deepest a directive may nest. Every parenthesised group, `@(...)` series
 /// group, unary operator and binary operator adds a level to the parse tree, and the
@@ -62,7 +62,7 @@ fn memo_cost(input: &str, nodes: usize, ast: &Ast) -> usize {
 struct Memo {
     entries: Vec<MemoEntry>,
     /// Slot of each key in `entries`.
-    slots: FxHashMap<Rc<str>, usize>,
+    slots: SeededHashMap<Rc<str>, usize>,
     bytes: usize,
     /// xorshift64 state picking the next victim; deterministic per thread.
     rng: u64,
@@ -114,8 +114,7 @@ thread_local! {
     /// the bound [`Ast`] is bit-identical — and `df.exec` re-parses on every call, so a
     /// repeated directive in a hot loop skips both tokenizing **and** binding/validation
     /// (the whole per-exec validation cost) and shares one `Rc<Ast>` with no deep clone.
-    /// FxHash (unseeded): safe here only because the memo is bounded to
-    /// `MEMO_MAX_ENTRIES` (512), so collisions have no quadratic amplification.
+    /// Bounded to `MEMO_MAX_ENTRIES` (512) using `SeededHashMap` for collision resistance.
     static PARSE_CACHE: RefCell<Memo> = RefCell::new(Memo {
         rng: 0x9E37_79B9_7F4A_7C15,
         ..Memo::default()
@@ -123,10 +122,35 @@ thread_local! {
 }
 
 /// Parse a directive string into a bound, validated [`Ast`] (memoized per thread).
-/// Binding happens here, once: an invalid argument / unknown command errors at parse
-/// time, and the returned tree is ready to execute with no further validation. Only
-/// successful parses of inputs up to [`MEMO_MAX_INPUT_BYTES`] whose prepared tree fits
-/// [`MEMO_MAX_BYTES`] are memoized.
+/// Explicit commands and their arguments are bound here. A bare name is resolved
+/// against the input frame during execution, first as a data column and then as a
+/// command. Only successful parses within the input and tree size limits are memoized.
+///
+/// # Errors
+///
+/// Returns [`VolasError::Parse`] for invalid syntax, [`VolasError::Directive`] for an
+/// unknown explicit command or subcommand or invalid arguments, and
+/// [`VolasError::Memory`] if allocation fails. An unresolved bare name produces
+/// [`VolasError::Directive`] when evaluated against a frame.
+///
+/// ```
+/// use volas_core::{Column, DataFrame, VolasError};
+/// use volas_directive::{execute, parse};
+///
+/// let bare = parse("closing_price").unwrap();
+/// let frame = DataFrame::from_columns(
+///     vec!["closing_price".into()], vec![Column::i64(vec![7])], 1,
+/// ).unwrap();
+/// let result = execute(&frame, &bare, Default::default()).unwrap();
+/// assert_eq!(result.as_i64(), Some(&[7][..]));
+/// assert!(result.is_valid(0));
+///
+/// let missing = parse("unlisted_price").unwrap();
+/// assert!(matches!(execute(&frame, &missing, Default::default()),
+///     Err(VolasError::Directive(_))));
+/// assert!(matches!(parse("closing_price:5"), Err(VolasError::Directive(_))));
+/// assert!(matches!(parse("ma:)"), Err(VolasError::Parse(_))));
+/// ```
 pub fn parse(input: &str) -> Result<Rc<Ast>> {
     let memoize = input.len() <= MEMO_MAX_INPUT_BYTES;
     if memoize {
@@ -147,6 +171,28 @@ pub fn parse(input: &str) -> Result<Rc<Ast>> {
 
 pub fn parse_cst(input: &str) -> Result<Cst> {
     parse_tree(input).map(|(cst, _)| cst)
+}
+
+/// Canonical directive spelling of a physical data-column label. Invalid directive
+/// labels retain their ordinary exact-name semantics at the caller's lookup boundary.
+/// Unchanged identifiers borrow the schema label; only a changed spelling or an
+/// expression's rendered identity needs owned storage.
+#[inline]
+pub fn canonical_data_name(text: &str) -> Result<Cow<'_, str>> {
+    // Ordinary schema labels need neither a parsed tree nor its continuation facts.
+    // Keep the renderer's bare-name rule: only commands usable bare normalize.
+    let mut bytes = text.bytes();
+    if bytes.next().is_some_and(is_ident_start) && bytes.all(is_ident_char) {
+        // Lowercase identifiers already render identically, whether or not they
+        // are commands. Consult the spec only if normalization changes a label.
+        let normalized = crate::spec::normalize(text);
+        return Ok(if normalized != text && crate::spec::is_bare_command(&normalized) {
+            normalized
+        } else {
+            Cow::Borrowed(text)
+        });
+    }
+    parse(text).map(|node| Cow::Owned(crate::stringify::stringify_node(node.node())))
 }
 
 /// Parse a directive into its tree and the number of nodes it holds.
@@ -602,12 +648,6 @@ fn is_operator_char(c: u8) -> bool {
     )
 }
 
-pub(crate) fn is_ident_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_'
-}
-pub(crate) fn is_ident_char(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
 fn is_number_start(c: u8, next: Option<u8>) -> bool {
     c.is_ascii_digit()
         || (c == b'-' && matches!(next, Some(n) if n.is_ascii_digit() || n == b'.'))
@@ -848,7 +888,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod ledger_b6_tests {
+mod syntax_edge_tests {
     use super::*;
 
     #[test]

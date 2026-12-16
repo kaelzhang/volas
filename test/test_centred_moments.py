@@ -137,7 +137,7 @@ def test_the_pandas_window_variance_is_exact(level, sigma):
     x = level + rng.normal(0, sigma, 80)
     x[[10, 40]] = np.nan
     x[60:75] = level  # a constant run
-    s = DataFrame({"close": x})["close"]
+    s = DataFrame({"close": np.ma.array(x, mask=np.isnan(x))})["close"]
     var = np.asarray(s.rolling(7, min_periods=2).var(), dtype=float)
     std = np.asarray(s.rolling(7, min_periods=2).std(), dtype=float)
     for i in range(len(x)):
@@ -149,6 +149,10 @@ def test_the_pandas_window_variance_is_exact(level, sigma):
         assert abs(Fraction(var[i]) - exact) <= exact * _var_bound(len(w)), (i, var[i], float(exact))
         assert abs(Fraction(std[i]) - Fraction(float(exact) ** 0.5)) <= Fraction(float(exact) ** 0.5) * (_var_bound(len(w)) / 2 + 2 * U), i
     assert (var[66:75] == 0.0).all() and (std[66:75] == 0.0).all()
+    observed = DataFrame({"close": x})["close"].rolling(7, min_periods=2)
+    for result in (observed.var(), observed.std()):
+        assert result.notna().iloc[10:17].to_list() == [True] * 7
+        assert result.isnan().iloc[10:17].to_list() == [True] * 7
 
 
 def test_mfi_does_not_depend_on_the_volume_unit():
@@ -175,12 +179,15 @@ def _exact_present_var(window, ddof=1):
 
 
 def _check_present_var(x, w, min_periods=2):
-    var = np.asarray(DataFrame({"close": x})["close"].rolling(w, min_periods=min_periods).var(), dtype=float)
+    masked = np.ma.array(x, mask=np.isnan(x))
+    result = DataFrame({"close": masked})["close"].rolling(w, min_periods=min_periods).var()
+    var = np.asarray(result, dtype=float)
     for i in range(len(x)):
         win = x[max(0, i - w + 1):i + 1]
         present = win[~np.isnan(win)]
         if len(present) < max(min_periods, 2):
             assert np.isnan(var[i]), i
+            assert result.isna().iloc[i], i
             continue
         exact = _exact_present_var(win)
         assert abs(Fraction(var[i]) - exact) <= exact * _var_bound(len(present)), (i, var[i], float(exact))

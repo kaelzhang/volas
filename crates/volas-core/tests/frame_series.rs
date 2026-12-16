@@ -1,5 +1,4 @@
 //! The frame owns the shape proof; extraction shares it and row views inherit it.
-use std::sync::Arc;
 use volas_core::{Column, DataFrame, Index, IndexKind, Series, Tz, VolasError};
 
 #[test]
@@ -7,7 +6,7 @@ fn frame_series_carries_shape_through_extraction_and_rows() {
     let frame = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![4, 5, 6])],
         Some(Index::new(Some("row".into()), IndexKind::Int64(vec![9, 2, 8].into())).unwrap())).unwrap();
     let series: Series = frame.series_at(0);
-    assert!(Arc::ptr_eq(series.index(), frame.index()));
+    assert!(series.index().ptr_eq(frame.index()));
     assert_eq!(series.data().as_i64().unwrap().as_ptr(), frame.columns()[0].as_i64().unwrap().as_ptr());
     let name = String::from("x");
     let name_ptr = name.as_ptr();
@@ -17,14 +16,14 @@ fn frame_series_carries_shape_through_extraction_and_rows() {
     assert_eq!(sub.data().as_i64(), Some(&[5, 6][..]));
     assert_eq!(sub.index().name(), Some("row"));
     assert_eq!(sub.index().label_at(0), frame.index().label_at(1));
-    assert!(!Arc::ptr_eq(sub.index(), frame.index()));
+    assert!(!sub.index().ptr_eq(frame.index()));
     assert_eq!(frame.series_rows("x", 9, 20).unwrap().len(), 0);
     assert_eq!(frame.series_rows("x", 2, 1).unwrap().len(), 0);
     assert_eq!(frame.series_rows("x", 0, 99).unwrap().len(), 3);
     assert_eq!(frame.series(String::from("x")).unwrap().data(), series.data());
     assert!(matches!(frame.series("absent"), Err(VolasError::ColumnNotFound(_))));
     assert!(matches!(frame.series_rows("absent", 0, 1), Err(VolasError::ColumnNotFound(_))));
-    assert!(matches!(Series::new(None, Column::i64(vec![1]), Arc::clone(frame.index())), Err(VolasError::Shape(_))));
+    assert!(matches!(Series::new(None, Column::i64(vec![1]), frame.index().clone()), Err(VolasError::Shape(_))));
 }
 
 #[test]

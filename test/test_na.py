@@ -119,9 +119,15 @@ def test_na_element_access_per_dtype():
 
 def test_na_to_numpy_and_to_list():
     s = _int_na()  # NA, 1, 2
-    arr = s.to_numpy()
-    assert arr.dtype == np.float64  # numpy can't hold NA -> float64 + nan
-    assert np.isnan(arr[0]) and arr[1] == 1.0
+    with pytest.raises(TypeError):
+        s.to_numpy()
+    with pytest.raises(TypeError):
+        np.asarray(s)
+    arr = s.to_numpy(na_value=-1)
+    assert arr.dtype == np.int64
+    assert arr.tolist() == [-1, 1, 2]
+    arr = s.to_numpy(dtype="object")
+    assert arr[0] is volas.NA and arr[1] == 1
     lst = s.to_list()
     assert lst[0] is volas.NA and lst[1] == 1
 
@@ -176,21 +182,29 @@ def test_na_construction_from_none():
 
 
 def test_na_to_pandas_dtype_backend():
-    df = volas.DataFrame({"i": [1, None, 3], "b": [True, None, False], "f": [1.5, None, 2.5]})
-    # default 'numpy': numpy can't hold NA, so int/bool become float64 + NaN
-    p = df.to_pandas()
-    assert str(p["i"].dtype) == "float64" and str(p["f"].dtype) == "float64"
-    # 'numpy_nullable': faithful masked Int64 / boolean (float stays numpy)
-    pn = df.to_pandas(dtype_backend="numpy_nullable")
-    assert str(pn["i"].dtype) == "Int64"
-    assert str(pn["b"].dtype) == "boolean"
-    assert str(pn["f"].dtype) == "float64"
-    assert pn["i"].isna().tolist() == [False, True, False]
-    # an int32 column -> nullable Int32
-    fi32 = volas.DataFrame({"a": np.array([1, 2, 3], dtype=np.int32)}).shift()
-    assert str(fi32.to_pandas(dtype_backend="numpy_nullable")["a"].dtype) == "Int32"
+    df = volas.DataFrame({"i": [1, None, 3], "b": [True, None, False], "f": [1.5, None, np.nan]})
+    nullable = df.to_pandas()
+    assert str(nullable["i"].dtype) == "Int64"
+    assert str(nullable["b"].dtype) == "boolean"
+    assert str(nullable["f"].dtype) == "Float64"
+    assert nullable["i"].isna().tolist() == [False, True, False]
+    assert nullable["f"].isna().tolist() == [False, True, False]
+    assert np.isnan(nullable["f"].iloc[2])
+    nullable_explicit = df.to_pandas(dtype_backend="numpy_nullable")
+    assert nullable_explicit.dtypes.tolist() == nullable.dtypes.tolist()
+    f32 = volas.DataFrame({"x": np.array([1, 2, 3], dtype=np.float32)}).shift()
+    assert str(f32.to_pandas()["x"].dtype) == "Float32"
+    i32 = volas.DataFrame({"x": np.array([1, 2, 3], dtype=np.int32)}).shift()
+    assert str(i32.to_pandas()["x"].dtype) == "Int32"
+    numpy = df.to_pandas(dtype_backend="numpy")
+    assert str(numpy["f"].dtype) == "float64"
+    assert np.isnan(numpy["f"].to_numpy()[1:]).all()
     with pytest.raises(ValueError):
         df.to_pandas(dtype_backend="arrow")
+    pytest.importorskip("pyarrow")
+    arrow = df.to_pandas(dtype_backend="pyarrow")["f"].array.__arrow_array__()
+    assert arrow.null_count == 1
+    assert np.isnan(arrow[2].as_py())
 
 
 def test_na_from_pandas_nullable_round_trip():
@@ -256,7 +270,7 @@ def test_na_str_column():
     assert s.dropna().to_list() == ["x", "z"]
     assert s.shift(1).to_list() == [NA, "x", NA]
     arr = s.to_numpy()  # object array with None at the missing cell
-    assert arr[0] == "x" and arr[1] is None
+    assert arr[0] == "x" and arr[1] is volas.NA
     assert "<NA>" in repr(s)
     # round-trip through a pandas nullable string column
     import pandas as pd
@@ -333,8 +347,11 @@ def test_masked_scalar_is_never_compared_by_its_hidden_value():
     for compare in (lambda: s == _HIDDEN, lambda: s != _HIDDEN, lambda: df == _HIDDEN,
                     lambda: s.between(np.ma.array(1, mask=True), np.ma.array(100, mask=True)),
                     lambda: dates == hidden_epoch, lambda: s == volas.NA, lambda: s == None):  # noqa: E711
-        with pytest.raises(TypeError, match="missing value"):
-            compare()
+        result = compare()
+        if isinstance(result, volas.DataFrame):
+            result = result["a"]
+        assert result.dtype == "bool"
+        assert all(value is volas.NA for value in result.to_list())
     with pytest.raises(ValueError, match="masked value is not a valid timestamp"):
         volas.Timestamp(hidden_epoch)
     with pytest.raises(TypeError, match="Timestamp operand"):
@@ -347,9 +364,9 @@ def test_masked_scalar_is_never_compared_by_its_hidden_value():
 def test_integer_operand_past_int64_is_exact_or_raises():
     s = volas.DataFrame({"a": [1, 99]})["a"]
     for big in (2**63 + 1, -(2**63) - 3):
-        with pytest.raises(TypeError, match="not exactly representable"):
+        with pytest.raises(ValueError, match="not exactly representable"):
             s + big
-        with pytest.raises(TypeError, match="not exactly representable"):
+        with pytest.raises(ValueError, match="not exactly representable"):
             big - s
     assert (s + 2**63).to_list() == [2.0**63 + 1, 2.0**63 + 99]  # float64 holds 2**63 itself
     assert (s + np.uint64(2**63)).dtype == "float64"
@@ -408,7 +425,7 @@ def test_every_sequence_of_cells_is_admitted_as_a_list(cells, expected):
     [
         ([2**63, 2**63 + 1], OverflowError),
         ([__import__("decimal").Decimal("1.23")], TypeError),
-        ([1.0, (1 << 53) + 1], TypeError),
+        ([1.0, (1 << 53) + 1], volas.errors.PrecisionLossError),
         ([1, 1j], TypeError),
     ],
     ids=["past-int64", "decimal", "inexact-mixed", "complex"],
@@ -423,3 +440,50 @@ def test_every_sequence_of_cells_passes_the_list_guards(cells, error):
     for value in ("abc", (x for x in cells), {1: 1}.values(), np.array(5)):
         with pytest.raises(TypeError, match="column values must be"):
             volas.DataFrame({"a": value})
+
+
+def test_bitwise_ops_with_0d_masked_scalars():
+    sb = volas.DataFrame({"b": [True, False]})["b"]
+    si = volas.DataFrame({"i": [1, 2]})["i"]
+    si32 = volas.DataFrame({"i": np.array([1, 2], dtype=np.int32)})["i"]
+
+    for res in (sb & np.ma.masked, np.ma.masked & sb):
+        assert res.dtype == "bool" and res.to_list() == [volas.NA, False]
+    for res in (sb | np.ma.masked, np.ma.masked | sb):
+        assert res.dtype == "bool" and res.to_list() == [True, volas.NA]
+    for res in (sb ^ np.ma.masked, np.ma.masked ^ sb):
+        assert res.dtype == "bool" and res.to_list() == [volas.NA, volas.NA]
+    for s in (si, si32):
+        for res in (s & np.ma.masked, np.ma.masked & s,
+                    s | np.ma.masked, np.ma.masked | s,
+                    s ^ np.ma.masked, np.ma.masked ^ s):
+            assert res.dtype == s.dtype
+            assert res.to_list() == [volas.NA, volas.NA]
+
+    for s, mask in ((sb, np.ma.array(True, mask=True, dtype=bool)),
+                    (si, np.ma.array(1, mask=True, dtype=np.int64)),
+                    (si32, np.ma.array(1, mask=True, dtype=np.int32))):
+        for result in (s ^ mask, mask ^ s):
+            assert result.dtype == s.dtype
+            assert result.to_list() == [volas.NA, volas.NA]
+
+    non_bitwise = [
+        np.ma.array(object(), mask=True, dtype=object),
+        np.ma.array(1.0, mask=True, dtype="float64"),
+        np.ma.array(1.0, mask=True, dtype="float32"),
+        np.ma.array("x", mask=True, dtype="U4"),
+        np.ma.array(b"x", mask=True, dtype="S4"),
+        np.ma.array(1 + 2j, mask=True, dtype="complex128"),
+    ]
+    for s in (sb, si, si32):
+        for bad in non_bitwise:
+            for op in (lambda a, b: a & b, lambda a, b: b & a,
+                       lambda a, b: a | b, lambda a, b: b | a,
+                       lambda a, b: a ^ b, lambda a, b: b ^ a):
+                with pytest.raises(volas.errors.DTypeError):
+                    op(s, bad)
+
+    with pytest.raises(volas.errors.DTypeError):
+        _ = sb & np.ma.array(1, mask=True, dtype="int64")
+    with pytest.raises(volas.errors.DTypeError):
+        _ = si & np.ma.array(True, mask=True, dtype="bool")

@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from volas import DataFrame
+from volas import NA, DataFrame
 
 
 AGGS = ['first', 'last', 'sum', 'max', 'min']
@@ -38,7 +38,7 @@ def test_all_aggregators_and_dtypes_restore_a_revised_missing_or_extreme_bar(agg
     spec = {'v': agg}
     supported = agg in ('first', 'last') or (dtype not in ('boolean', 'string') and not (dtype == 'datetime64[ns]' and agg == 'sum'))
     if not supported:
-        with pytest.raises(TypeError, match='cumulators: cannot'):
+        with pytest.raises(TypeError, match='aggregation spec: cannot'):
             fine.cumulate('1d', cumulators=spec)
         return
     live = fine.iloc[:1].cumulate('1d', cumulators=spec)
@@ -98,11 +98,15 @@ def test_failed_correction_and_multibar_overflow_leave_both_checkpoints_unchange
     assert live['v'].to_list() == [limit - 2]
 
 
-@pytest.mark.parametrize('unsupported', ['count', 'median', lambda values: values.sum()])
-def test_cumulator_names_and_callable_rejection_do_not_expand_the_contract(unsupported):
+@pytest.mark.parametrize('agg', ['count', 'median', lambda values: values.sum()])
+def test_cumulator_names_and_callable_rejection_follow_the_contract(agg):
     fine = make([1.0], 'float64', pd.date_range('2024-01-01', periods=1))
-    with pytest.raises((ValueError, TypeError)):
-        fine.cumulate('1d', cumulators={'v': unsupported})
+    if agg == 'count':
+        counts = fine.cumulate('1d', cumulators={'v': agg})['v']
+        assert counts.dtype == 'int64' and counts.to_list() == [1]
+    else:
+        with pytest.raises((ValueError, TypeError)):
+            fine.cumulate('1d', cumulators={'v': agg})
 
 
 @pytest.mark.parametrize('agg', AGGS)
@@ -113,19 +117,27 @@ def test_live_fold_and_resend_preserve_their_nan_bits(agg):
     # owner's batch reduction on the first later fold (covered separately).
     live = DataFrame({'v': [1.]}, index=stamps[:1]).cumulate('1d', cumulators={'v': agg})
     bar = DataFrame({'v': [nan]}, index=stamps[1:2])
+    bits = 0x7ff8000000000042 if agg in ('first', 'last') else 0x7ff8000000000000
+    batch = DataFrame({'v': [1., nan]}, index=stamps[:2]).cumulate('1d', cumulators={'v': agg})
+    assert batch['v'].notna().to_list() == [True]
+    assert batch.to_numpy().view('uint64')[0, 0] == bits
     live.append(bar)
-    assert live.to_numpy().view('uint64')[0, 0] == 0x7ff8000000000042
-    live.append(bar)
-    bits = 0x7ff8000000000000 if agg in ('first', 'last') else 0x7ff8000000000042
+    assert live['v'].notna().to_list() == [True]
     assert live.to_numpy().view('uint64')[0, 0] == bits
+    live.append(bar)
+    assert live['v'].notna().to_list() == [True]
+    assert live.to_numpy().view('uint64')[0, 0] == bits
+    live.append(DataFrame({'v': [NA]}, index=stamps[1:2]))
+    assert live['v'].to_list() == [1.0]
 
 
-@pytest.mark.parametrize('middle,tail,overflow', [(1, 2**31 - 1, False), (192, 2**31 - 1 - 224, True)])
-def test_dtype_write_keeps_live_rounding_and_refold_error_timing(middle, tail, overflow):
+@pytest.mark.parametrize('middle,tail,overflow', [(1, 2**31 - 1, True), (192, 2**31 - 1 - 224, False)])
+def test_dtype_write_preserves_exact_fold_and_refold_error_timing(middle, tail, overflow):
     stamps = pd.date_range('2024-01-01', periods=4, freq='min')
     live = make([2**30, middle, -2**30], 'float32', stamps[:3]).cumulate('1d', cumulators={'v': 'sum'})
     live['v'] = np.asarray(live['v'].to_numpy(), dtype='int32')
     before = live['v'].to_list()[0]
+    assert before == middle
     bar = make([tail], 'int32', stamps[3:])
     if overflow:
         with pytest.raises(OverflowError):
@@ -135,10 +147,12 @@ def test_dtype_write_keeps_live_rounding_and_refold_error_timing(middle, tail, o
         assert live['v'].to_list() == [before]
     else:
         live.append(bar)
-        assert live['v'].to_list() == [tail]
+        assert live['v'].to_list() == [middle + tail]
+        live.append(bar)
+        assert live['v'].to_list() == [middle + tail]
         with pytest.raises(OverflowError):
-            live.append(bar)
-        assert live['v'].to_list() == [tail]
+            live.append(make([2**31 - middle], 'int32', stamps[3:]))
+        assert live['v'].to_list() == [middle + tail]
     live.append(make([0], 'int32', stamps[3:]))
     assert live['v'].to_list() == [middle]
 

@@ -95,6 +95,34 @@ medians under load. The harness reports measurement
 and total wall time, paired ratio MAD, and the number of gated cost checks.
 Use `PERF_AB_JSON_DIR=/path` to retain raw measurements and cost samples.
 
+## Floating-point validity measurements
+
+Use the locked pre-change tree and a candidate built with the same compiler,
+profile, target ISA, PGO settings and CPU conditions. Retain the sites,
+release extensions, input manifest and both timing rounds. Compare the
+finite dense rows across versions. Compare NA and valid NaN workloads under
+the same output contract.
+
+| Input | Workloads |
+|---|---|
+| Dense float32 and float64, including signed zero | Arithmetic and comparisons, sum, product, min, max, cumulative reductions, SMA, EMA, Wilder, Bollinger, rolling extrema, correlation, covariance and EWM |
+| Floating data with an invalid slot at the window boundary | Directive full execution, first cache, append and replacement of the forming bar, time-frame fold and rollover, and bounded-stream compaction |
+| Floating data with one valid NaN that leaves a window | Rolling output before, during and after the NaN, and recursive propagation on the same input |
+| Dense, nullable and valid-NaN inputs to exchange paths | Sort, NumPy and Arrow import and export, pandas backends and CSV |
+
+Use the existing saved rows for `test_calc`, `test_first_cache`, `test_append`,
+`test_tf_live`, `test_windowed_stream`, `test_window_covariance`,
+`test_ewm_moment`, `test_api_interop` and `test_explicit_export` where they
+match the workload. Record the complete row name, parameters and repetition
+count in the paired timing manifest. Run two rounds of 200 AB/BA CPU samples
+and retain the worker CPU ratio median, 25th and 75th percentiles, and wall-clock ratios.
+
+Inspect the release extension's loop back edges as well as the existing
+assembly probes. Record machine code and instruction counts with addresses,
+relocations and alignment removed from the comparison. Keep validity
+evidence separate from the bits of valid finite values, including negative
+zero. Measure bitmap output stores and non-finite dispatch separately.
+
 ## Add a benchmark case
 
 Comment on the standing

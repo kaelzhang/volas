@@ -30,7 +30,7 @@ See the [indicator input reference](indicator-inputs.md#arithmetic-that-leaves-t
 
 pandas and NumPy wrap int64 arithmetic modulo 2⁶⁴ (`max + 1 == min`,
 `abs(min) == min`). Every volas integer kernel is checked instead and raises
-`OverflowError`, identically in debug and release builds: `+ - *`, `sum` / `prod`,
+`OutOfBoundsError` (an `OverflowError`), identically in debug and release builds: `+ - *`, `sum` / `prod`,
 `cumsum` / `cumprod`, `diff`, `abs`, `round` to a negative number of decimals, and
 `//` (`min // -1`). int32 operands overflow at int32 (int32 `sum` / `prod`
 accumulate in int64, like pandas). A missing cell is never computed, so its
@@ -52,9 +52,16 @@ value. volas decides per operation by the kind of result it produces:
 | operation | integer input |
 |---|---|
 | `== != < <= > >=` (int vs int, int vs float, Series or scalar, and in a directive — whose integer literals are exact int64), `between`, `is_monotonic_*`, `nlargest` / `nsmallest`, `sort_values`, `rank`, `idxmin` / `idxmax`, `cummin` / `cummax` | **exact** — compared in the integers' own order (an int against a float by exact value, so `2**53 + 1 > 2**53`) |
-| `sum` / `prod` / `min` / `max` (Series and DataFrame), `cumsum` / `cumprod`, `+ - *`, `//` (int // int; an integer operand past int64 converts to float64 exactly or raises `TypeError`, as in a comparison), `abs`, `round`, `diff`, `fillna` / `where` / `mask` with an integer fill | **exact** — computed in int64 (int32 where pandas keeps it), checked for overflow |
-| a DataFrame `sum` / `min` / … over int **and** float columns | float64 result; each integer converts exactly or raises `TypeError` |
-| `mean`, `var`, `std`, `median`, `quantile`, `sem`, `skew`, `kurt`, `describe`, `corr` / `cov`, the math transforms (`sqrt`, `floor`, `exp`, …), `/`, `//` by zero, `+ - *` with a float operand, `clip` with a fractional bound, `interpolate`, every `rolling` / `expanding` / `ewm` aggregation except `count` / `first` / `last`, directive arithmetic (`+ - * /`, unary `-`) and every indicator input | **float64 math** — a present int64 with `|x| > 2⁵³` raises `OverflowError` (its float64 image is not the value); within `±2⁵³` every integer and its neighbours are exact, so the result is the float64 result of the true input |
+| `sum` / `prod` / `min` / `max` (Series and DataFrame), `cumsum` / `cumprod`, `+ - *`, `//` (int // int; an integer operand past int64 converts to float64 exactly or raises `PrecisionLossError` — a `ValueError` — as in a comparison), `abs`, `round`, `diff`, `fillna` / `where` / `mask` with an integer fill | **exact** — computed in int64 (int32 where pandas keeps it), checked for overflow |
+| a DataFrame `sum` / `min` / … over int **and** float columns | float64 result; each integer converts exactly or raises `PrecisionLossError` (`ValueError`) |
+| `mean`, `var`, `std`, `median`, `quantile`, `sem`, `skew`, `kurt`, `describe`, `corr` / `cov`, the math transforms (`sqrt`, `floor`, `exp`, …), `/`, `//` by zero, `+ - *` with a float operand, `clip` with a fractional bound, `interpolate`, every `rolling` / `expanding` / `ewm` aggregation except `count` / `first` / `last`, directive arithmetic (`+ - * /`, unary `-`) and inputs to indicators that consume Float64 | **float64 math** — a present int64 with `|x| > 2⁵³` raises `PrecisionLossError` (a `ValueError`, because its float64 image is not the value); within `±2⁵³` every integer and its neighbours are exact, so the result is the float64 result of the true input |
+
+For declared indicator inputs consumed as Float64, admission checks the entire
+visible int64 input range before narrowing the evaluation window. An out-of-range
+integer raises even if that row would go unread. Direct int64 input to
+`increase:1@close` keeps integer ordering. In batch and cached execution,
+`[2**53, 2**53 + 1]` yields `[NA, True]`. A nested indicator that consumes
+Float64 still checks its own declared inputs.
 
 For integer `//`, the float64 rule applies when a present dividend has a present
 zero divisor. For example, `[NA, 2**53 + 1] // [0, 2]` produces the integer result
@@ -72,19 +79,19 @@ numeric dtypes:
 
 | source → target | converts | raises |
 |---|---|---|
-| int → float64 / float32 | exactly representable (`2**60`) | `TypeError` otherwise (`2**53 + 1` → float64, `2**24 + 1` → float32) |
-| float → int64 / int32 | integral and in range (`5.0`) | `TypeError` for a fraction (`2.5`), `OverflowError` out of range (`1e20`) |
-| int64 → int32 | in range | `OverflowError` |
-| float64 → float32 | rounds to the nearest float32 (float precision) | `OverflowError` for a finite value past float32 (`1e300`, never `inf`) |
+| int → float64 / float32 | exactly representable (`2**60`) | `PrecisionLossError` (`ValueError`) otherwise (`2**53 + 1` → float64, `2**24 + 1` → float32) |
+| float → int64 / int32 | integral and in range (`5.0`) | `PrecisionLossError` (`ValueError`) for a fraction (`2.5`), `InvalidCastValueError` (`ValueError`) for `NaN`, `OutOfBoundsError` (`OverflowError`) out of range (`1e20` or `±inf`) |
+| int64 → int32 | in range | `OutOfBoundsError` (`OverflowError`) |
+| float64 → float32 | rounds to the nearest float32 (float precision) | `OutOfBoundsError` (`OverflowError`) for a finite value past float32 (`1e300`, never `inf`) |
 
 pandas / NumPy round, saturate or wrap in these cases. For volas ingress:
 
 - A NumPy array supplying a column must be 1-D. An array inside a list of column
   values must be 0-D.
-- An integer past int64 raises `OverflowError`. Unsigned arrays widen to int64
+- An integer past int64 raises `OutOfBoundsError` (`OverflowError`). Unsigned arrays widen to int64
   if every value fits.
 - integers mixed with floats infer float64 (like pandas) only when every integer
-  is exact in float64, else `TypeError`;
+  is exact in float64, else `PrecisionLossError` (`ValueError`);
 - tuples and `object` arrays follow the list rules (so `Decimal` raises everywhere);
 - complex values raise `TypeError` (pandas keeps `complex128`).
 
@@ -94,20 +101,28 @@ scalars before numeric conversion or NaN detection. A datetime scalar belongs
 to a datetime column. A numeric scalar cannot be interpreted as an epoch when
 used as a datetime cell value or compared with a datetime column.
 
-`astype('int64')` from a float still truncates toward zero (`2.7 → 2`, as pandas),
-but a value past int64 raises instead of saturating to `±2⁶³`; a float epoch past
-int64 is unconvertible for `astype('datetime64[...]')` likewise. An explicit
-float-to-int32 cast raises `ValueError` for a non-finite value.
+`astype('int64')` and `astype('int32')` from a float require exact integral
+values: a fractional float (`2.7`) raises `PrecisionLossError` (`ValueError`),
+and a value past the target integer range raises `OutOfBoundsError` (`OverflowError`)
+instead of saturating. Floating-point columns
+(`float32` / `float64`) cannot be cast with `astype('datetime64[...]')` and raise
+`DTypeError` (`TypeError`) (use `to_datetime` for float epochs). An explicit float-to-int cast
+raises `InvalidCastValueError` (`ValueError`) for valid `NaN` and `OutOfBoundsError` (`OverflowError`) for `±inf`.
 Text `astype('float32')` rounds directly to float32 and raises for numeric
 overflow (`'1e400'`). A float32 column clipped with a bound outside the float32
 range returns float64. See [numeric conversions](pandas-compatibility.md).
-`clip` treats bool values as `0` and `1` and uses float64 for any bound outside those two values, with `NaN` for missing cells.
+`clip` treats bool values as `0` and `1` and uses float64 for any bound outside those two values, keeping `volas.NA` for missing cells.
 
 `read_csv` never rounds an integer token either: a column whose integer tokens
 float64 cannot hold exactly (past int64, or past 2⁵³ next to a float token) is read
-as text, losslessly — pandas reads `uint64` / `object` or rounds to float64. A
-`nan` token that is not an NA token (`keep_default_na=False`) is text, and an NA
-token in a `True` / `False` column is a missing bool rather than a literal.
+as text, losslessly — pandas reads `uint64` / `object` or rounds to float64. Finite
+decimal or exponent tokens that overflow float64 (such as `1e400`) also fall back to
+text rather than becoming `±inf`, whereas explicit infinity literals (`inf`,
+`-Infinity`, etc.) parse as `float64` infinity. A
+`nan` token is parsed as a valid floating-point `NaN` (including with
+`keep_default_na=False`, unless listed in `na_values` or converted via
+`nan_to_na=True`), and an NA token in a `True` / `False` column is a missing bool
+rather than a literal.
 
 ## Float `round` is the correctly rounded decimal
 
@@ -139,5 +154,7 @@ which no value has a digit — and raises `ValueError` beyond it.
 `clip` compares bounds before converting to a column dtype. An integer bound keeps
 its value when clipping an integer column. If clipping requires floating storage,
 an integer bound must fit the output dtype exactly. A typed Series operand in
-`fillna`, `where`, or `mask` uses the numeric supertype for mixed dtypes. With
+`fillna`, `where`, or `mask` uses the numeric supertype for mixed numeric dtypes;
+`bool` columns are strict and accept only `bool` scalars, Series, or arrays
+(passing integer `0`/`1` or other numeric inputs raises `DTypeError`). With
 `limit=0`, `fillna` validates its argument and preserves the dtype and values.

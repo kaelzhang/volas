@@ -26,15 +26,54 @@
 //! a NaN for good, so the pass's final value tells it, and the pass is run again with the tested
 //! steps — the same bits wherever the plain arithmetic held.
 
+mod stage;
 mod state;
+pub(crate) use stage::Stage;
 pub(crate) use state::ema_values;
-pub use state::{SmoothingCodec, SmoothingLayout, SmoothingState};
+pub use state::SmoothingCodec;
 pub(crate) use state::Smoothed;
 
 /// TA-Lib's EMA factor `PER_TO_K(period) = 2 / (period + 1)`.
 #[inline(always)]
 pub(crate) fn ema_k(period: usize) -> f64 {
     2.0 / (period as f64 + 1.0)
+}
+
+/// Position-clock gap decay in wide precision.
+#[inline]
+pub(crate) fn position_decay_wide(
+    previous: volas_numeric::wide::Wide,
+    term: volas_numeric::wide::Wide,
+    alpha: f64,
+    elapsed: usize,
+    scale_term: bool,
+) -> volas_numeric::wide::Wide {
+    let old = (1.0 - alpha).powf(elapsed as f64);
+    let incoming = if scale_term { term * alpha } else { term };
+    (previous * old + incoming) / (old + alpha)
+}
+
+/// Position-clock gap decay in plain f64 precision for bounded values.
+#[inline]
+pub(crate) fn position_decay_f64(previous: f64, term: f64, alpha: f64, elapsed: usize) -> f64 {
+    let old = (1.0 - alpha).powf(elapsed as f64);
+    (previous * old + term * alpha) / (old + alpha)
+}
+
+/// IEEE outcomes for non-finite operands of a weighted recurrence.
+#[inline]
+pub(crate) fn weighted_special(previous: f64, value: f64, alpha: f64) -> Option<f64> {
+    if previous.is_nan() || value.is_nan()
+        || (previous.is_infinite() && (alpha == 1.0 || (value.is_infinite() && previous != value)))
+    {
+        Some(f64::NAN)
+    } else if previous.is_infinite() {
+        Some(previous)
+    } else if value.is_infinite() {
+        Some(value)
+    } else {
+        None
+    }
 }
 
 /// One EMA step `((x − prev)·k) + prev` (`ta_EMA.c`; DEMA, TEMA, TRIX, MACD run it
@@ -61,7 +100,7 @@ pub(crate) fn ema_identity(x: f64) -> f64 { x + 0.0 }
 #[inline(always)]
 pub(crate) fn ema_blend(prev: f64, x: f64, k: f64) -> f64 {
     let value = ema_blend_plain(prev, x, k);
-    if value.is_finite() { value } else { ema_wide(prev, x, k) }
+    if value.is_finite() { value } else { weighted_special(prev, x, k).unwrap_or_else(|| ema_wide(prev, x, k)) }
 }
 
 /// [`ema_blend`] without the overflow check.
@@ -96,13 +135,15 @@ impl Weighted {
     /// One step `(k·x) + ((1 − k)·prev)`.
     #[inline(always)]
     pub(crate) fn step(self, prev: f64, x: f64) -> f64 {
+        if self.k == 1.0 { return ema_identity(x); }
         let value = self.underflow_checked(prev, x);
-        if value.is_finite() { value } else { self.wide(prev, x) }
+        if value.is_finite() { value } else { weighted_special(prev, x, self.k).unwrap_or_else(|| self.wide(prev, x)) }
     }
 
     /// Use when the caller recovers overflow at the recurrence's carried scale.
     #[inline(always)]
     pub(crate) fn underflow_checked(self, prev: f64, x: f64) -> f64 {
+        if self.k == 1.0 { return ema_identity(x); }
         let value = self.plain(prev, x);
         if value.abs() < volas_numeric::algebra::WEIGHTED_FLOOR { self.small(prev, x, value) }
         else { value }
@@ -120,7 +161,7 @@ impl Weighted {
     /// [`Weighted::step`] in plain arithmetic for a proven operand range.
     #[inline(always)]
     pub(crate) fn plain(self, prev: f64, x: f64) -> f64 {
-        self.k * x + self.rest * prev
+        if self.k == 1.0 { ema_identity(x) } else { self.k * x + self.rest * prev }
     }
 
     /// [`Weighted::step`] whose value is not finite (see the module docs).
@@ -171,12 +212,12 @@ impl Wilder {
             return x;
         }
         let value = (prev * self.prior + x) / self.period;
-        if value.is_finite() { value } else { self.wide(prev, x) }
+        if value.is_finite() { value } else { weighted_special(prev, x, 1.0 / self.period).unwrap_or_else(|| self.wide(prev, x)) }
     }
 
     /// Extend the exponent of each operation in the source expression.
     pub(crate) fn step_wide(self, prev: volas_numeric::wide::Wide, x: volas_numeric::wide::Wide) -> volas_numeric::wide::Wide {
-        (prev * self.prior + x) / self.period
+        if self.is_identity() { x } else { (prev * self.prior + x) / self.period }
     }
 
     /// [`Wilder::step`] in plain arithmetic (see [`ema_plain`]) — an average of values
@@ -206,43 +247,6 @@ impl Wilder {
         } else {
             (self.step(gain, up), self.step(loss, down))
         }
-    }
-}
-
-/// The seed of RSI / CMO's averages (`ta_RSI.c`, `ta_CMO.c`): the first `period`
-/// changes `change(1) ..= change(period)` summed by side in row order, each sum divided
-/// by the period. Returns `(gain, loss)`.
-#[inline]
-pub(crate) fn gain_loss_seed(period: usize, change: impl Fn(usize) -> f64) -> (f64, f64) {
-    let [gain, loss] = gain_loss_sums(period, &change).map(|sum| sum / period as f64);
-    if gain.is_finite() && loss.is_finite() { (gain, loss) } else { gain_loss_seed_wide(period, change) }
-}
-
-/// The ordered sums before the seed's division.
-pub(crate) fn gain_loss_sums(period: usize, change: impl Fn(usize) -> f64) -> [f64; 2] {
-    let (mut gain, mut loss) = (0.0, 0.0);
-    for i in 1..=period {
-        let d = change(i);
-        if d < 0.0 {
-            loss -= d;
-        } else {
-            gain += d;
-        }
-    }
-    [gain, loss]
-}
-
-/// [`gain_loss_seed`] where finite changes carried a side's sum past the range: both
-/// sides keep the sum's exponent ([`volas_numeric::algebra::wide_ordered_mean`]); a non-finite
-/// change keeps its IEEE sums.
-#[cold]
-#[inline(never)]
-fn gain_loss_seed_wide(period: usize, change: impl Fn(usize) -> f64) -> (f64, f64) {
-    let side = |up: bool| (1..=period).map(&change).map(move |d| if (d < 0.0) != up { d.abs() } else { 0.0 });
-    if (1..=period).all(|i| change(i).is_finite()) {
-        (volas_numeric::algebra::wide_ordered_mean(side(true), period as f64), volas_numeric::algebra::wide_ordered_mean(side(false), period as f64))
-    } else {
-        (side(true).sum::<f64>() / period as f64, side(false).sum::<f64>() / period as f64)
     }
 }
 
@@ -277,7 +281,6 @@ mod tests {
         assert_eq!(avg.step(prev, x), ((prev * 2.0) + x) / 3.0);
         assert_eq!(avg.gain_loss::<false>(1.0, 2.0, -0.5), (2.0 / 3.0, 4.5 / 3.0));
         assert_eq!(avg.gain_loss::<false>(1.0, 2.0, 0.5), (2.5 / 3.0, 4.0 / 3.0));
-        assert_eq!(gain_loss_seed(2, |i| [0.0, 1.5, -0.5][i]), (0.75, 0.25));
         assert_eq!(wilder_sum(6.0, 3.0, 1.0), 5.0);
         assert_eq!(wilder_sum(6.0, 1.0, 1.0), 1.0);
         assert!(wilder_sum(f64::INFINITY, 3.0, 1.0).is_nan()); // inf − inf, as TA-Lib
@@ -287,11 +290,14 @@ mod tests {
     /// a non-finite change keeps the IEEE sums.
     #[test]
     fn a_seed_past_the_range_is_formed_in_it() {
-        let big = [0.0, f64::MAX, f64::MAX, -f64::MAX, -f64::MAX];
-        assert_eq!(gain_loss_seed(4, |i| big[i]), (f64::MAX / 2.0, f64::MAX / 2.0));
-        let missing = [0.0, f64::MAX, f64::MAX, f64::NAN];
-        let (gain, loss) = gain_loss_seed(3, |i| missing[i]);
-        assert!(gain.is_nan() && loss == 0.0);
+        use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+        // Two +MAX and two -MAX steps => equal gain/loss averages => RSI = 50.0.
+        let big = [0.0, f64::MAX, 0.0, f64::MAX, 0.0];
+        let rsi = values(crate::indicators::rsi(&col(&big), 4, prop_options(), &mut budget()).unwrap());
+        assert_eq!(rsi[4], 50.0);
+        let missing = [0.0, f64::MAX, 0.0, f64::NAN];
+        let rsi_nan = values(crate::indicators::rsi(&col(&missing), 3, prop_options(), &mut budget()).unwrap());
+        assert!(rsi_nan[3].is_nan());
         let ema = ema(f64::MAX, -f64::MAX, 0.5);
         assert_eq!(ema, 0.0);
         assert_eq!(Weighted::new(0.5).step(f64::MAX, f64::MAX), f64::MAX);

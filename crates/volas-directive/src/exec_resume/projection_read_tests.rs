@@ -1,15 +1,31 @@
-use std::sync::Arc;
-
-use volas_core::{Column, DataFrame, MemoryBudget};
-use super::window::measure_projection_reads;
-use crate::exec::{execute, execute_resume, execute_with_states, initial_state};
-use crate::frame_runtime::{advance_cached, PreparedCache};
-use crate::{Ast, parse};
+use crate::exec::execute;
+use crate::exec_resume::{execute_with_states};
+use crate::session_fixtures::capture;
+use crate::frame_runtime::{advance_cached_fixture, PreparedCache};
+use crate::live::LiveFrame;
+use crate::{parse, Ast};
+use volas_core::{Column, DataFrame, MemoryBudget, Scalar};
+use volas_numeric::exact::work::measure_projection_reads;
 
 const NAME: &str = "signal";
 
 fn prices(values: &[f64]) -> DataFrame {
-    DataFrame::new(vec!["close".into()], vec![Column::f64(values.to_vec())], None).unwrap()
+    DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64(values.to_vec())],
+        None,
+    )
+    .unwrap()
+}
+
+fn assert_values(column: &Column, expected: &[f64]) {
+    assert_eq!(column.len(), expected.len());
+    for (row, &want) in expected.iter().enumerate() {
+        assert_eq!(column.is_valid(row), !want.is_nan(), "row {row}");
+        if column.is_valid(row) {
+            assert_eq!(column.get_f64(row).to_bits(), want.to_bits(), "row {row}");
+        }
+    }
 }
 
 fn bits(values: &[f64]) -> Vec<u64> {
@@ -19,7 +35,9 @@ fn bits(values: &[f64]) -> Vec<u64> {
 // The numerator is the integer sum of the exact SMA(1) - SMA(3) numerator
 // under the TRIMA weights. These input integers and their products fit i64.
 fn reference(data: &[f64], row: usize, period: usize) -> f64 {
-    if row < period + 1 { return f64::NAN; }
+    if row < period + 1 {
+        return f64::NAN;
+    }
     let inner = period.div_ceil(2);
     let outer = period - inner + 1;
     let mut numerator = 0i64;
@@ -37,49 +55,103 @@ fn trima_signal_preserves_bits_with_linear_window_work() {
     const CUT: usize = 1200;
     const PERIOD: usize = 500;
     const LIMIT: usize = 40_000;
-    let data: Vec<_> = (0..ROWS).map(|i| 100.0 + ((i * 29 + i / 7) % 83) as f64).collect();
-    let node: Arc<Ast> = Arc::new(parse("macdext.signal:1,0,3,0,500,5").unwrap().as_ref().clone());
+    let data: Vec<_> = (0..ROWS)
+        .map(|i| 100.0 + ((i * 29 + i / 7) % 83) as f64)
+        .collect();
+    let options = Default::default();
     let frame = prices(&data);
+    let node: Ast = crate::bind_frame(
+        &parse("macdext.signal:1,0,3,0,500,5").unwrap(),
+        &|name| name == "close",
+    )
+    .unwrap();
     let expected: Vec<_> = (0..ROWS).map(|row| reference(&data, row, PERIOD)).collect();
 
-    let (batch, reads) = measure_projection_reads(|| execute(&frame, &node).unwrap());
+    let (batch, reads) =
+        measure_projection_reads(|| execute(&frame, &node, Default::default()).unwrap());
     assert!((ROWS..=LIMIT).contains(&reads), "batch read {reads} prices");
-    assert_eq!(bits(batch.as_f64().unwrap()), bits(&expected));
+    assert_values(&batch, &expected);
 
-    let ((captured, after, before), reads) = measure_projection_reads(|| execute_with_states(&frame, &node).unwrap());
-    assert!((ROWS..=LIMIT).contains(&reads), "capture read {reads} prices");
-    assert_eq!(bits(captured.as_f64().unwrap()), bits(&expected));
+    let ((captured, after, before), reads) = measure_projection_reads(|| {
+        execute_with_states(&frame, &node, Default::default()).unwrap()
+    });
+    assert!(
+        (ROWS..=LIMIT).contains(&reads),
+        "capture read {reads} prices"
+    );
+    assert_values(&captured, &expected);
 
     // The previous checkpoint is obtained independently of the measured resume.
-    let seed = initial_state(&frame, &node, CUT).unwrap().unwrap();
+    let seed = capture(&frame, &node, CUT, options).unwrap().unwrap();
     let ((resumed, state), reads) = measure_projection_reads(|| {
-        execute_resume(&frame, &node, &seed, CUT, ROWS, 0).unwrap().unwrap()
+        {
+            let budget = &mut MemoryBudget::host_default();
+            let workspace = budget.workspace("directive resume");
+            let frame = crate::operands::Frame::new(&frame, &workspace).with_options(options);
+            crate::exec_resume::resume::execute_resume_in(frame, &node, &seed, CUT..ROWS, 0, budget)
+        }
+        .unwrap()
+        .unwrap()
     });
-    assert!((ROWS - CUT..=LIMIT).contains(&reads), "block resume read {reads} prices");
-    assert_eq!(bits(resumed.as_f64().unwrap()), bits(&expected[CUT..]));
-    assert_eq!(bits(&state), bits(after.as_deref().unwrap()));
+    assert!(
+        (ROWS - CUT..=LIMIT).contains(&reads),
+        "block resume read {reads} prices"
+    );
+    assert_values(&resumed, &expected[CUT..]);
+    assert_eq!(
+        bits(state.state.as_deref().unwrap()),
+        bits(after.as_deref().unwrap())
+    );
 
-    let mut cached = prices(&data[..CUT]);
-    PreparedCache::prepare(&cached, &node, NAME, 0).unwrap().publish(&mut cached).unwrap();
+    let mut cached = LiveFrame::new(prices(&data[..CUT])).unwrap();
+    PreparedCache::prepare_in(&cached, &node, NAME, 0, options, &mut volas_core::MemoryBudget::host_default())
+        .unwrap()
+        .publish_in(&mut cached, &mut volas_core::MemoryBudget::host_default())
+        .unwrap();
     let (_, reads) = measure_projection_reads(|| {
         for (row, &value) in data.iter().enumerate().skip(CUT) {
-            cached.append(&prices(&[value])).unwrap();
-            let actual = advance_cached(&mut cached, NAME, &node, (row, 0), None).unwrap().unwrap();
-            assert_eq!(actual.to_bits(), expected[row].to_bits(), "row {row}");
+            cached
+                .append_rows(&prices(&[value]), &mut MemoryBudget::host_default())
+                .unwrap();
+            let actual = advance_cached_fixture(&mut cached, NAME, &node, (row, 0), None, &mut volas_core::MemoryBudget::host_default())
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(actual, Scalar::F64(value) if value.to_bits() == expected[row].to_bits()),
+                "row {row}"
+            );
         }
     });
-    assert!((ROWS - CUT..=LIMIT).contains(&reads), "scalar resume read {reads} prices");
-    let (_, endpoints) = cached.computed_tail(NAME, ROWS - 2).unwrap();
-    let current = endpoints.map(|state| state.map(|state| {
-        bits(state.snapshot(0, &mut MemoryBudget::host_default()).unwrap().as_ref())
-    }));
-    assert_eq!(current, [after, before].map(|state| state.as_deref().map(bits)));
+    assert!(
+        (ROWS - CUT..=LIMIT).contains(&reads),
+        "scalar resume read {reads} prices"
+    );
+    let (_, endpoints) = cached.computed_tail_in(NAME, ROWS - 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let current = endpoints.map(|state| {
+        state.map(|state| {
+            bits(
+                state
+                    .snapshot(0, &mut MemoryBudget::host_default())
+                    .unwrap()
+                    .as_ref(),
+            )
+        })
+    });
+    assert_eq!(
+        current,
+        [after, before].map(|state| state.as_deref().map(bits))
+    );
 
     let replacement = data[ROWS - 1] + 1.0;
-    cached.replace_last_row(&prices(&[replacement]), 0).unwrap();
+    cached
+        .append_folded(&prices(&[replacement]), true, &mut MemoryBudget::host_default())
+        .unwrap();
     let mut replaced = data.clone();
     replaced[ROWS - 1] = replacement;
-    let (result, reads) = measure_projection_reads(|| advance_cached(&mut cached, NAME, &node, (ROWS - 1, 0), None));
-    assert_eq!(result.unwrap().unwrap().to_bits(), reference(&replaced, ROWS - 1, PERIOD).to_bits());
+    let (result, reads) =
+        measure_projection_reads(|| advance_cached_fixture(&mut cached, NAME, &node, (ROWS - 1, 0), None, &mut volas_core::MemoryBudget::host_default()));
+    assert!(
+        matches!(result.unwrap(), Some(Scalar::F64(value)) if value.to_bits() == reference(&replaced, ROWS - 1, PERIOD).to_bits())
+    );
     assert!((1..=8).contains(&reads), "replacement read {reads} prices");
 }

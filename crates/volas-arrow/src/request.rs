@@ -16,8 +16,8 @@
 //! details volas does not read.
 
 use arrow_array::ffi::FFI_ArrowSchema;
-use arrow_schema::{ArrowError, DataType};
-use volas_core::{Column, DType};
+use arrow_schema::DataType;
+use volas_core::{Column, DType, Result, VolasError};
 
 use crate::ffi::{live_schema, RawSchema, SchemaNode};
 
@@ -27,7 +27,7 @@ use crate::ffi::{live_schema, RawSchema, SchemaNode};
 /// # Safety
 /// `schema` is null or points to a live `ArrowSchema` struct (the consumer's, which
 /// this only reads).
-pub unsafe fn check_column_request(schema: *const FFI_ArrowSchema, dtype: DType) -> Result<(), ArrowError> {
+pub unsafe fn check_column_request(schema: *const FFI_ArrowSchema, dtype: DType) -> Result<()> {
     column_request(live_schema(schema)?, dtype, "the series")
 }
 
@@ -41,7 +41,7 @@ pub unsafe fn check_frame_request(
     schema: *const FFI_ArrowSchema,
     names: &[String],
     cols: &[Column],
-) -> Result<(), ArrowError> {
+) -> Result<()> {
     crate::stream::named_columns(names, cols)?;
     let node = SchemaNode::read(live_schema(schema)?)?;
     if node.format != "+s" || node.dictionary.is_some() {
@@ -65,8 +65,10 @@ pub unsafe fn check_frame_request(
     Ok(())
 }
 
-fn incompatible(what: String) -> Result<(), ArrowError> {
-    Err(ArrowError::SchemaError(format!("incompatible Arrow requested_schema: {what}")))
+fn incompatible(what: String) -> Result<()> {
+    Err(VolasError::DType(format!(
+        "incompatible Arrow requested_schema: {what}"
+    )))
 }
 
 /// The requested type of one column admits `dtype`'s values. Only a flat type (or a
@@ -75,7 +77,7 @@ fn incompatible(what: String) -> Result<(), ArrowError> {
 ///
 /// # Safety
 /// `s` is a live `ArrowSchema` struct.
-unsafe fn column_request(s: &RawSchema, dtype: DType, what: &str) -> Result<(), ArrowError> {
+unsafe fn column_request(s: &RawSchema, dtype: DType, what: &str) -> Result<()> {
     let node = SchemaNode::read(s)?;
     let flat = |n: &SchemaNode<'_>| !n.format.starts_with('+') && n.n_children() == 0;
     let mut is_flat = flat(&node);
@@ -169,10 +171,40 @@ mod tests {
         for (names, cols) in [(&["a".to_string(), "b".to_string()][..], &cols[..]), (&names[..0], &cols[..]), (&names[..], &two[..1])] {
             // SAFETY: a live schema this test owns.
             let error = unsafe { check_frame_request(&request_a, names, cols) }.map_err(|e| e.to_string());
-            assert_eq!(error, if names.len() == cols.len() { Ok(()) } else { Err(format!("Invalid argument error: {} names for {} columns", names.len(), cols.len())) });
+            assert_eq!(error, if names.len() == cols.len() { Ok(()) } else { Err(format!("value error: {} names for {} columns", names.len(), cols.len())) });
         }
         // SAFETY: a null request is refused before any read.
         let released = unsafe { check_frame_request(std::ptr::null(), &names, &cols) }.unwrap_err();
         assert!(released.to_string().contains("released"));
+    }
+
+    #[test]
+    fn column_schema_rejects_misaligned_and_null_pointers() {
+        let schema = FFI_ArrowSchema::try_from(&DataType::Float64).unwrap();
+        let mut block = vec![0u64; std::mem::size_of::<FFI_ArrowSchema>() / 8 + 2];
+        let misaligned = (block.as_mut_ptr() as *mut u8)
+            .wrapping_add(1)
+            .cast::<FFI_ArrowSchema>();
+        assert!(!misaligned.is_aligned());
+        // SAFETY: `schema` is a live `FFI_ArrowSchema`; `misaligned` has `size_of::<FFI_ArrowSchema>()`
+        // writable bytes inside `block`. `schema` retains ownership and runs its release on drop.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&schema as *const FFI_ArrowSchema).cast::<u8>(),
+                misaligned.cast::<u8>(),
+                std::mem::size_of::<FFI_ArrowSchema>(),
+            );
+        }
+        // SAFETY: `misaligned` points to a bitwise copy of a live schema at a 1-byte offset;
+        // `ColumnSchema::from_c_schema` must reject it before dereferencing.
+        let err = unsafe { crate::ColumnSchema::from_c_schema(misaligned) }.unwrap_err();
+        assert!(err.to_string().contains("not aligned"), "{err}");
+
+        // SAFETY: a null schema pointer is rejected before any read.
+        let err = unsafe { crate::ColumnSchema::from_c_schema(std::ptr::null()) }.unwrap_err();
+        assert!(err.to_string().contains("released"), "{err}");
+
+        // SAFETY: `&schema` is an aligned live schema owned by this test.
+        assert_eq!(unsafe { crate::ColumnSchema::from_c_schema(&schema) }.unwrap().dtype(), DType::F64);
     }
 }

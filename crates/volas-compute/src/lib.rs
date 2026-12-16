@@ -1,31 +1,55 @@
-//! volas-compute: numeric `kernels` (rolling windows, EWMA, diff) and the
-//! technical `indicators`, as pure functions over `f64` / `bool` slices.
+//! Internal sub-crate of [`volas`](https://crates.io/crates/volas); its API carries no stability promise — depend on `volas` instead.
 //!
-//! A missing (NaN) input affects exactly the outputs whose definition reads it (see
-//! [`missing`]). A finite-window function applies that itself, in [`raw`]: a per-row
-//! term that reads a missing input is missing, and a window holding a missing row is
-//! missing. A row where any input is missing does not exist for a recursive
-//! computation: it outputs NaN, and the recursion continues from the last complete row.
-//! [`indicators`] and [`kernels`] apply that rule at every public recursive function —
-//! full computations, carried-state captures and resumes alike — and hand finite-window
-//! functions through; [`raw`] holds the recursive functions without it (TA-Lib's
-//! semantics: a NaN propagates).
+//! Numeric windows and technical indicators over validated columns.
 //!
-//! The crate depends on `volas-core`. Inputs are borrowed slices; outputs are owned
-//! `Vec`s. Array interoperability belongs to the caller.
+//! `volas-core` provides the input columns, their validity, and the memory
+//! admission and allocation APIs used by these kernels.
+//!
+//! The indicator and kernel APIs preserve validity independently of the
+//! payload. The resume module owns the live arithmetic and checkpoint format.
+//! The raw module supplies contiguous kernels and numerical recovery.
 
-#![doc = include_str!("../README.md")]
-
+mod admission;
 mod buf;
+mod column_kernel;
 mod guard;
-pub use guard::decode_state_count;
+mod missing;
+pub use missing::validate_f64_inputs_in_range;
+mod options;
+mod pass;
+mod raw;
+#[cfg(test)]
+#[path = "raw/indicator_boundary_tests.rs"]
+mod indicator_boundary_tests;
+mod state_words;
+
+#[cfg(test)]
+#[path = "../../volas-core/tests/support/allocation.rs"]
+mod test_allocation;
+
 pub mod indicators;
 pub mod kernels;
-pub mod missing;
-pub mod pass;
-#[cfg(test)]
-mod window_scale_tests;
-#[cfg(test)]
-mod window_work;
-pub mod raw;
+pub mod metadata;
+pub mod resume;
+pub mod ring;
 pub mod window;
+
+pub use guard::decode_state_count;
+pub use options::{Clock, IndicatorOptions};
+
+/// Smallest period for a rolling least-squares fit.
+pub const LINEAR_REGRESSION_MIN_PERIOD: usize = 2;
+
+pub use raw::indicators::generic_ma_type;
+pub use resume::{
+    IndicatorCodec, IndicatorCursor, IndicatorKernel, IndicatorState, RetentionPolicy,
+    write_ring_state,
+};
+pub use state_words::{StateWordArena, StateWordWriter, StateWords};
+
+#[cfg(all(test, volas_test_work))]
+mod window_scale_tests;
+#[cfg(all(test, volas_test_work))]
+mod window_work;
+#[cfg(all(test, volas_test_work))]
+mod window_edge_contracts;

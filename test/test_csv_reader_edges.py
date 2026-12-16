@@ -67,10 +67,30 @@ def test_na_values_match_the_cell_as_written(tmp_path):
 
 def test_a_declared_date_column_reads_blank_cells_as_missing(tmp_path):
     path = csv(tmp_path, 't,x\n2024-01-01,1\n" ",2\n,3\nNA,4\n')
-    df = volas.read_csv(path, parse_dates=['t'])
+    with pytest.raises(ValueError, match='could not parse datetime'):
+        volas.read_csv(path, parse_dates=['t'])
+    df = volas.read_csv(path, parse_dates=['t'], na_values=['', ' ', 'NA'])
     assert df['t'].isna().to_list() == [False, True, True, True]
     with pytest.raises(ValueError):
         volas.read_csv(csv(tmp_path, 't\n NA\n'), parse_dates=['t'])
+
+
+@pytest.mark.parametrize(
+    ("fractional", "whole", "options"),
+    [
+        (b"2262-04-11 23:47:16.8547758085", b"2262-04-11 23:47:16.8547758080", {"parse_dates": ["t"]}),
+        (b"9223372036854775808.5", b"9223372036854775808.0", {"index_col": 0, "date_unit": "ns"}),
+    ],
+)
+def test_csv_datetime_text_prioritizes_subnanosecond_precision_past_range(tmp_path, fractional, whole, options):
+    path = tmp_path / "timestamps.csv"
+    path.write_bytes(b"t,value\n" + fractional + b",7\n")
+    with pytest.raises(volas.PrecisionLossError):
+        volas.read_csv(path, **options)
+
+    path.write_bytes(b"t,value\n" + whole + b",7\n")
+    with pytest.raises(volas.OutOfBoundsError):
+        volas.read_csv(path, **options)
 
 
 def test_tz_takes_a_tzinfo(tmp_path):
@@ -116,3 +136,29 @@ def test_malformed_content_stays_a_value_error(tmp_path):
     header.write_bytes(b'\xff\xfe,b\n1,2\n')
     with pytest.raises(ValueError, match='bad CSV header'):
         volas.read_csv(header)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "error"),
+    [
+        (b'\r\n', "unterminated quoted field"),
+        (b'"junk\r\n', "unexpected byte after closing quote"),
+    ],
+)
+def test_csv_malformed_quotes_report_record_and_line_across_reads(tmp_path, suffix, error):
+    path = tmp_path / 'quotes.csv'
+    prefix = b'\r\nx\r\n"first\r\nvalid"\r\n\r\n'
+    payload = b'a' * (8192 - len(prefix) - 2)
+    path.write_bytes(prefix + b'"' + payload + suffix)
+    with pytest.raises(ValueError, match=rf'bad CSV record: record 3 \(line 6\): {error}'):
+        volas.read_csv(path)
+
+
+def test_csv_keeps_doubled_quotes_and_crlf_across_reads(tmp_path):
+    path = tmp_path / 'quotes.csv'
+    prefix = b'x\r\n"first\r\n'
+    padding = b'a' * (8191 - len(prefix))
+    path.write_bytes(prefix + padding + b'""last"\r\nbare"quote\r\n')
+    frame = volas.read_csv(path)
+    assert len(frame) == 2
+    assert frame['x'].to_list() == ['first\r\n' + padding.decode() + '"last', 'bare"quote']

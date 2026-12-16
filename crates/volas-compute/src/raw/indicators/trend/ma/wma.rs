@@ -1,110 +1,104 @@
 //! Amortized O(n) careful pass for weighted moving average (`wma`).
 
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::Result as VolasResult;
 use volas_numeric::exact::Csum;
-use crate::guard::Slide;
+use volas_numeric::{SpillBudget, SpillExhausted};
 
-use super::{wma_seed, wma_slide, wma_sums, wma_weight_sum};
+use super::{wma_seed, wma_slide, wma_sums_in_budget, wma_weight_sum};
 
 volas_numeric::fma_dispatch! {
 #[cold]
 #[inline(never)]
-pub(super) fn wma_careful[S: crate::pass::StateSink](
+pub(super) fn wma_careful(
     data: &[f64],
     period: usize,
-    states: &mut S,
-    start: usize,
-    len: usize,
-) -> Vec<f64> {
+    workspace: &AdmittedWorkspace,
+) -> VolasResult<Vec<f64>> {
     let n = data.len();
-    let mut out = crate::buf::OutBuf::warmup(n, period - 1);
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let live = out.capacity() as u128 * 8;
+    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
+    let memory = || {
+        crate::admission::spill_error(workspace, "weighted moving average recovery")
+    };
     let denom = wma_weight_sum(period);
     let pf = period as f64;
     let mut bad = 0usize;
     let (mut sum, mut wsum) = (Csum::default(), Csum::default());
-    let mut amort: Option<volas_numeric::window::SlidingWma> = None;
-    let mut seeded = 0;
-    if S::CAPTURE {
-        let mut end = states.next_end(start + 1, len);
-        while end < start + period {
-            for (j, &price) in data.iter().enumerate().take(end - start).skip(seeded) {
-                if !crate::missing::is_missing(price) {
-                    wma_seed(&mut sum, &mut wsum, j, price);
-                } else {
-                    bad += 1;
-                }
-            }
-            seeded = end - start;
-            states.record(end - 1, len, |out| Slide::append_components(out, [sum, wsum], bad, seeded));
-            end = states.next_end(end + 1, len);
-        }
-    }
-    for (j, &price) in data[..period].iter().enumerate().skip(seeded) {
-        if !crate::missing::is_missing(price) {
+    let mut amort: Option<volas_numeric::window::SlidingWmaState<'_>> = None;
+    for (j, &price) in data[..period].iter().enumerate() {
+        if !crate::missing::is_nan(price) {
             wma_seed(&mut sum, &mut wsum, j, price);
         } else {
             bad += 1;
         }
     }
-    let settle_read = |i: usize,
-                       bad: usize,
-                       sum: &mut Csum,
-                       wsum: &mut Csum,
-                       amort: &mut Option<volas_numeric::window::SlidingWma>|
-     -> f64 {
+    #[allow(clippy::too_many_arguments)]
+    fn settle_read<'a>(
+        data: &[f64],
+        period: usize,
+        denom: f64,
+        i: usize,
+        bad: usize,
+        sum: &mut Csum,
+        wsum: &mut Csum,
+        amort: &mut Option<volas_numeric::window::SlidingWmaState<'a>>,
+        spill: &'a SpillBudget,
+    ) -> Result<f64, SpillExhausted> {
         if let Some(a) = amort.as_mut() {
-            a.step(i, period, data);
+            a.try_step(i, period, data)?;
             if bad != 0 {
-                return f64::NAN;
+                return Ok(f64::NAN);
             }
-            let (_, wc) = a.csum_states();
+            let (_, wc) = a.try_csum_states()?;
             let m = wc.mean(denom);
-            return if m.is_finite() { m } else { a.mean(denom) };
+            return if m.is_finite() { Ok(m) } else { a.try_mean(denom) };
         }
         if !(sum.is_exact() && wsum.is_exact()) {
-            (*sum, *wsum) = wma_sums(data[i + 1 - period..=i].iter().copied(), |x| {
-                !crate::missing::is_missing(x)
-            });
+            (*sum, *wsum) = wma_sums_in_budget(
+                data[i + 1 - period..=i].iter().copied(),
+                |x| !crate::missing::is_nan(x),
+                spill,
+            )?;
             if !(sum.is_exact() && wsum.is_exact()) {
-                let mut a = volas_numeric::window::SlidingWma::default();
-                a.step(i, period, data);
+                let mut a = volas_numeric::window::SlidingWmaState::with_budget(spill);
+                a.try_step(i, period, data)?;
                 *amort = Some(a);
             }
         }
         if bad != 0 {
-            return f64::NAN;
+            return Ok(f64::NAN);
         }
         match amort.as_ref() {
             Some(a) => {
-                let (_, wc) = a.csum_states();
+                let (_, wc) = a.try_csum_states()?;
                 let m = wc.mean(denom);
-                if m.is_finite() { m } else { a.mean(denom) }
+                if m.is_finite() { Ok(m) } else { a.try_mean(denom) }
             }
             None => {
                 let m = wsum.mean(denom);
                 if m.is_finite() {
-                    m
+                    Ok(m)
                 } else {
-                    let mut a = volas_numeric::window::SlidingWma::default();
-                    a.step(i, period, data);
-                    let val = a.mean(denom);
+                    let mut a = volas_numeric::window::SlidingWmaState::with_budget(spill);
+                    a.try_step(i, period, data)?;
+                    let val = a.try_mean(denom)?;
                     *amort = Some(a);
-                    val
+                    Ok(val)
                 }
             }
         }
-    };
-    let first = settle_read(period - 1, bad, &mut sum, &mut wsum, &mut amort);
+    }
+    let first = settle_read(data, period, denom, period - 1, bad, &mut sum, &mut wsum, &mut amort, &spill)
+        .map_err(|_| memory())?;
     // SAFETY: `period <= n`, so `period - 1` is in range.
-    unsafe { out.set(period - 1, first) };
-    states.record(start + period - 1, len, |out| {
-        let (sc, wc) = amort.as_ref().map_or((sum, wsum), |a| a.csum_states());
-        Slide::append_components(out, [sc, wc], bad, period);
-    });
+    out[period - 1] = first;
     for i in period..n {
         let entering = data[i];
         let leaving = data[i - period];
-        let came_in = !crate::missing::is_missing(entering);
-        let went_out = !crate::missing::is_missing(leaving);
+        let came_in = !crate::missing::is_nan(entering);
+        let went_out = !crate::missing::is_nan(leaving);
         if !came_in {
             bad += 1;
         }
@@ -120,14 +114,27 @@ pub(super) fn wma_careful[S: crate::pass::StateSink](
                 went_out.then_some(leaving),
             );
         }
-        let val = settle_read(i, bad, &mut sum, &mut wsum, &mut amort);
-        // SAFETY: `i < n`.
-        unsafe { out.set(i, val) };
-        states.record(start + i, len, |out| {
-            let (sc, wc) = amort.as_ref().map_or((sum, wsum), |a| a.csum_states());
-            Slide::append_components(out, [sc, wc], bad, period);
-        });
+        out[i] = settle_read(data, period, denom, i, bad, &mut sum, &mut wsum, &mut amort, &spill)
+            .map_err(|_| memory())?;
     }
-    out.finish()
+    Ok(out)
 }
+}
+
+/// Reversible integer numerators keep the full binary64 span without growing
+/// spill storage after a finite pass has left the two-word lattice.
+#[cold]
+pub(super) fn wma_finite_wide(data: &[f64], period: usize, reserved: Vec<f64>) -> Vec<f64> {
+    use crate::raw::exact_average::RollingNumerator;
+    let divisor = wma_weight_sum(period) as u128;
+    let mut average = RollingNumerator::new(data, period, Some(crate::raw::indicators::FiniteKind::Wma)).expect("finite weighted average");
+    let mut out = crate::buf::OutBuf::from_reserved(reserved, data.len(), period - 1);
+    for row in 0..data.len() {
+        if let Some((weighted, _)) = average.advance(row) {
+            // SAFETY: the output has the input's length.
+            unsafe { out.set(row, weighted.divide(divisor)) };
+        }
+    }
+    // SAFETY: every slot in `(period - 1)..data.len()` was written above.
+    unsafe { out.finish() }
 }

@@ -124,7 +124,7 @@ Every `<name=value>` argument has a default and can be omitted; a `<name>`
 | <a id="indicator-dx"></a>`dx` | `DX` | Directional Movement Index. | `:<period>@<series_high=high>,<series_low=low>,<series_close=close>` |
 | <a id="indicator-adx"></a>`adx` | `ADX` | Average Directional Movement Index. | `:<period>@<series_high=high>,<series_low=low>,<series_close=close>` |
 | <a id="indicator-adxr"></a>`adxr` | `ADXR` | Average Directional Movement Index Rating. | `:<period>@<series_high=high>,<series_low=low>,<series_close=close>` |
-| <a id="indicator-obv"></a>`obv` | `OBV` | On-Balance Volume: adds the bar's volume on an up close, subtracts it on a down close, and leaves the total unchanged on a flat one. A non-finite close or volume skips the row under the missing-input rule. | `@<series_close=close>,<series_volume=volume>` |
+| <a id="indicator-obv"></a>`obv` | `OBV` | On-Balance Volume: adds the bar's volume on an up close, subtracts it on a down close, and leaves the total unchanged on a flat one. A missing close or volume gives an NA output and holds the previous state on the default observation clock. | `@<series_close=close>,<series_volume=volume>` |
 | <a id="indicator-ad"></a>`ad` | `AD` | Chaikin Accumulation Distribution line. | `@<series_high=high>,<series_low=low>,<series_close=close>,<series_volume=volume>` |
 | <a id="indicator-adosc"></a>`adosc` | `ADOSC` | Chaikin Accumulation Distribution oscillator. | `:<fast=3>,<slow=10>@<series_high=high>,<series_low=low>,<series_close=close>,<series_volume=volume>` |
 | <a id="indicator-tr"></a>`tr` | `TRANGE` | True Range. | `@<series_high=high>,<series_low=low>,<series_close=close>` |
@@ -141,11 +141,11 @@ Every `<name=value>` argument has a default and can be omitted; a `<name>`
 | <a id="indicator-ht_sine"></a>`ht_sine` | `HT_SINE` | Hilbert Transform sine wave. | `@<series=close>` |
 | <a id="indicator-ht_sine-leadsine"></a>`ht_sine.leadsine` | `HT_SINE` | Hilbert Transform lead sine wave. | `@<series=close>` |
 | <a id="indicator-ht_trendmode"></a>`ht_trendmode` | `HT_TRENDMODE` | Hilbert Transform trend versus cycle mode. | `@<series=close>` |
-| <a id="indicator-linearreg"></a>`linearreg` | `LINEARREG` | Linear regression value. | `:<period>@<series=close>` |
-| <a id="indicator-linearreg_slope"></a>`linearreg_slope` | `LINEARREG_SLOPE` | Linear regression slope. | `:<period>@<series=close>` |
-| <a id="indicator-linearreg_intercept"></a>`linearreg_intercept` | `LINEARREG_INTERCEPT` | Linear regression intercept. | `:<period>@<series=close>` |
-| <a id="indicator-linearreg_angle"></a>`linearreg_angle` | `LINEARREG_ANGLE` | Linear regression angle. | `:<period>@<series=close>` |
-| <a id="indicator-tsf"></a>`tsf` | `TSF` | Time Series Forecast. | `:<period>@<series=close>` |
+| <a id="indicator-linearreg"></a>`linearreg` | `LINEARREG` | Linear regression value (`period` must be `>= 2`). | `:<period>@<series=close>` |
+| <a id="indicator-linearreg_slope"></a>`linearreg_slope` | `LINEARREG_SLOPE` | Linear regression slope (`period` must be `>= 2`). | `:<period>@<series=close>` |
+| <a id="indicator-linearreg_intercept"></a>`linearreg_intercept` | `LINEARREG_INTERCEPT` | Linear regression intercept (`period` must be `>= 2`). | `:<period>@<series=close>` |
+| <a id="indicator-linearreg_angle"></a>`linearreg_angle` | `LINEARREG_ANGLE` | Linear regression angle (`period` must be `>= 2`). | `:<period>@<series=close>` |
+| <a id="indicator-tsf"></a>`tsf` | `TSF` | Time Series Forecast (`period` must be `>= 2`). | `:<period>@<series=close>` |
 | <a id="indicator-var"></a>`var` | `VAR` | Variance. | `:<period>@<series=close>` |
 | <a id="indicator-stddev"></a>`stddev` | `STDDEV` | Standard deviation. | `:<period>,<nbdev=1>@<series=close>` |
 | <a id="indicator-correl"></a>`correl` | `CORREL` | Pearson correlation coefficient; 0 for a complete window where either series is constant. | `:<period>@<series=close>,<series_other>` |

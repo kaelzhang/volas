@@ -35,8 +35,9 @@ def test_bufferless_text_admits_output_against_physical_memory(operation):
         ("float64", "df.to_numpy(dtype='float64')", "array"),
         ("float64", "df.to_numpy(dtype='float32')", "array"),
         ("float64", "df.to_numpy(dtype='object')", "array"),
-        ("mixed", "df.to_numpy()", "array"),
-        ("float64", "df.to_numpy(na_value=0)", "mask"),
+        ("mixed", "df.to_numpy()", "matrix"),
+        ("float64", "df.to_masked_array()", "mask"),
+        ("float64", "df.to_numpy(na_value=0)", "matrix"),
     ],
 )
 def test_shared_columns_are_admitted_before_numpy_materialization(dtype, operation, storage):
@@ -49,8 +50,10 @@ def test_shared_columns_are_admitted_before_numpy_materialization(dtype, operati
         height = 2_000_000
         width = HOST_BYTES // (height * itemsize) + 1
         values = np.zeros(height, dtype="float64" if {dtype!r} == "mixed" else {dtype!r})
-        if {storage!r} == "mask":
-            values[0] = np.nan
+        if {storage!r} == "mask" or "na_value" in {operation!r}:
+            mask = np.zeros(height, dtype=bool)
+            mask[0] = True
+            values = np.ma.array(values, mask=mask)
         shared = volas.DataFrame({{"x": values}})["x"]
         columns = {{f"c{{j}}": shared for j in range(width)}}
         if {dtype!r} == "mixed":

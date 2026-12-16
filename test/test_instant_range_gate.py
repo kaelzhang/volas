@@ -276,14 +276,14 @@ def test_from_pandas_coarse_unit_columns_scale_checked():
     pa.array([2**62], type=pa.date64()),
 ])
 def test_arrow_coarse_overflow_raises_never_nat(arr):
-    with pytest.raises(ValueError, match="outside the datetime64"):
+    with pytest.raises(OverflowError, match="outside the datetime64"):
         volas.Series.from_arrow(arr)
 
 
 def test_arrow_sentinel_collision_raises():
-    with pytest.raises(ValueError, match="outside the datetime64"):
+    with pytest.raises(OverflowError, match="datetime epoch is out of range"):
         volas.Series.from_arrow(pa.array([-(2**63)], type=pa.timestamp("ns")))
-    with pytest.raises(ValueError, match="outside the datetime64"):
+    with pytest.raises(OverflowError, match="datetime epoch is out of range"):
         volas.Series.from_arrow(pa.array([1, -(2**63)], type=pa.timestamp("ns")))
     # a real Arrow null stays the missing value
     s = volas.Series.from_arrow(pa.array([1, None], type=pa.timestamp("s")))

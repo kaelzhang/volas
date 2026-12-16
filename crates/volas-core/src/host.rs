@@ -1,5 +1,5 @@
 //! The host's physical memory: the materialization budget of every count that can be
-//! declared with no memory behind it ([`crate::admit_storage`], the Arrow import's
+//! declared with no memory behind it ([`crate::admit_bytes`], the Arrow import's
 //! budget). An allocator that overcommits (macOS, Linux) grants reservations far past
 //! it, so a guard that waits for allocation failure never fires.
 

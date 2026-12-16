@@ -53,7 +53,7 @@ fn native_explicit_parse_resolves_dates_and_checks_redundant_fields() {
             "2024-01-07 00:00:00.123456789",
         ),
         (
-            "2024-01-07 00.123456789987",
+            "2024-01-07 00.123456789000",
             "%F %S%.f",
             "2024-01-07 00:00:00.123456789",
         ),
@@ -74,7 +74,7 @@ fn native_explicit_parse_resolves_dates_and_checks_redundant_fields() {
         ),
     ] {
         assert_eq!(
-            parse_ns_format(text, fmt).unwrap(),
+            explicit_utc(text, fmt).unwrap(),
             parse_ns(expected).unwrap(),
             "{text} / {fmt}"
         );
@@ -109,7 +109,7 @@ fn native_explicit_parse_resolves_dates_and_checks_redundant_fields() {
         ("2024-02-30", "%F"),
         ("9223372036854775807+0100", "%s%z"),
     ] {
-        assert!(parse_ns_format(text, fmt).is_err(), "{text} / {fmt}");
+        assert!(explicit_utc(text, fmt).is_err(), "{text} / {fmt}");
     }
 }
 
@@ -161,12 +161,12 @@ fn native_format_preserves_fraction_modifiers_and_rfc3339() {
         "2024-1-7T12:34:56+0000",
     ] {
         assert_eq!(
-            parse_ns_format(text, "%+").unwrap(),
+            explicit_utc(text, "%+").unwrap(),
             parse_ns("2024-01-07 12:34:56").unwrap()
         );
     }
     assert_eq!(
-        parse_ns_format("2024-1-7T12:34:56Z!", "%+!").unwrap(),
+        explicit_utc("2024-1-7T12:34:56Z!", "%+!").unwrap(),
         parse_ns("2024-01-07 12:34:56").unwrap()
     );
     for text in [
@@ -175,7 +175,7 @@ fn native_format_preserves_fraction_modifiers_and_rfc3339() {
         "2024-1-7T12:34:56MST",
         "2024-1-7T12:34:56+",
     ] {
-        assert!(parse_ns_format(text, "%+").is_err());
+        assert!(explicit_utc(text, "%+").is_err());
     }
 }
 
@@ -184,11 +184,11 @@ fn text_ingress_preserves_normalization_of_leap_second_notation() {
     let next = parse_ns("2017-01-01 00:00:00.123456789").unwrap();
     assert_eq!(parse_ns("2016-12-31 23:59:60.123456789").unwrap(), next);
     assert_eq!(
-        parse_ns_format("2016-12-31 23:59:60.123456789", "%F %T%.f").unwrap(),
+        explicit_utc("2016-12-31 23:59:60.123456789", "%F %T%.f").unwrap(),
         next
     );
     assert_eq!(
-        parse_ns_format("2016-12-31T23:59:60.123456789Z", "%+").unwrap(),
+        explicit_utc("2016-12-31T23:59:60.123456789Z", "%+").unwrap(),
         next
     );
 }
@@ -215,15 +215,15 @@ fn native_text_helpers_keep_fraction_groups_nat_and_zone_parts() {
     // Even a valid time of day cannot carry an i64-second civil clock past its end.
     let end = Civil::from_epoch_seconds(i64::MAX, 0);
     let text = format!("+{}-{:02}-{:02} {:02}:{:02}:{:02}", end.year(), end.month(), end.day(), end.hour(), end.minute(), end.second() + 1);
-    assert!(parse_ns_format(&text, "%F %T").is_err());
-    assert_eq!(parse_ns_format("-1", "%s").unwrap(), -1_000_000_000);
-    assert!(parse_ns_format("2024-01-07 13:45:00.001", "%F %T%.6f").is_err());
+    assert!(explicit_utc(&text, "%F %T").is_err());
+    assert_eq!(explicit_utc("-1", "%s").unwrap(), -1_000_000_000);
+    assert!(explicit_utc("2024-01-07 13:45:00.001", "%F %T%.6f").is_err());
 }
 
 #[test]
 fn parse_ns_format_preserves_a_fixed_width_fraction_without_seconds() {
     assert_eq!(
-        parse_ns_format("2024-01-07 123456", "%F %6f").unwrap(),
+        explicit_utc("2024-01-07 123456", "%F %6f").unwrap(),
         1_704_585_600_123_456_000
     );
 }
@@ -231,7 +231,7 @@ fn parse_ns_format_preserves_a_fixed_width_fraction_without_seconds() {
 #[test]
 fn strptime_preserves_a_fraction_when_only_hours_and_minutes_are_given() {
     assert_eq!(
-        Strptime::new("%H:%M.%f").parse("09:30.123456", &crate::tz::Tz::Utc).unwrap(),
+        explicit_utc("09:30.123456", "%H:%M.%f").unwrap(),
         -2_208_954_599_876_544_000
     );
 }
@@ -240,15 +240,130 @@ fn strptime_preserves_a_fraction_when_only_hours_and_minutes_are_given() {
 fn a_plain_fraction_field_is_left_aligned_like_the_text_strftime_writes() {
     let base = parse_ns("2024-01-07").unwrap();
     for (digits, nano) in [("5", 500_000_000), ("123", 123_000_000), ("123456", 123_456_000), ("123456789", 123_456_789), ("000000001", 1)] {
-        assert_eq!(parse_ns_format(&format!("2024-01-07 00:00:00.{digits}"), "%F %T.%f").unwrap(), base + nano, "{digits}");
+        assert_eq!(explicit_utc(&format!("2024-01-07 00:00:00.{digits}"), "%F %T.%f").unwrap(), base + nano, "{digits}");
     }
-    // nine digits at most; a padded field stays the nanosecond count strftime writes for it
-    assert!(parse_ns_format("2024-01-07 00:00:00.1234567890", "%F %T.%f").is_err());
-    assert!(parse_ns_format("2024-01-07 00:00:00.", "%F %T.%f").is_err());
+    // trailing zeros past nanoseconds are exact; nonzero sub-nanosecond digits raise PrecisionLoss
+    assert_eq!(explicit_utc("2024-01-07 00:00:00.1234567890", "%F %T.%f").unwrap(), base + 123_456_789);
+    assert!(matches!(
+        explicit_utc("2024-01-07 00:00:00.1234567891", "%F %T.%f"),
+        Err(VolasError::PrecisionLoss(_))
+    ));
+    assert!(explicit_utc("2024-01-07 00:00:00.", "%F %T.%f").is_err());
     let ns = base + 123_456_000;
     for fmt in ["%F %T.%f", "%F %T %0f", "%F %T %-f", "%F %T %_f", "%F %T%.f", "%F %T.%3f", "%F %T.%6f", "%F %T.%9f"] {
         let text = strftime(ns, &Tz::Utc, fmt).unwrap();
-        let back = parse_ns_format(&text, fmt).unwrap();
+        let back = explicit_utc(&text, fmt).unwrap();
         assert_eq!(back, if fmt.ends_with("%3f") { base + 123_000_000 } else { ns }, "{fmt}: {text}");
     }
+}
+
+#[test]
+fn round_wall_preserves_nat_across_all_modes() {
+    let ny = Tz::parse("America/New_York").unwrap();
+    for tz in [&Tz::Naive, &Tz::Utc, &Tz::Offset(3600), &ny] {
+        for mode in [Rounding::Floor, Rounding::Ceil, Rounding::HalfEven] {
+            assert_eq!(round_wall(NAT, tz, NS_PER_SEC, mode).unwrap(), NAT);
+        }
+        assert!(matches!(round_wall(NAT, tz, 0, Rounding::Floor), Err(VolasError::Value(_))));
+    }
+}
+
+#[test]
+fn offset_trust_boundary_rejects_full_day_and_larger_offsets() {
+    assert_eq!(crate::tz::MAX_ABS_OFFSET_SECS, 86_399);
+    assert!(Tz::fixed(86_399).is_ok());
+    assert!(Tz::fixed(-86_399).is_ok());
+    assert!(matches!(Tz::fixed(86_400), Err(VolasError::Value(_))));
+    assert!(matches!(Tz::fixed(-86_400), Err(VolasError::Value(_))));
+
+    // TZif local time type with |offset| >= 86_400 must be rejected at load.
+    for bad_offset in [86_400, -86_400, 100_000, -100_000, i32::MIN] {
+        let data = crate::tz::tests_tzif::fixture(b'3', &[], &[(bad_offset, false, 0)], b"BAD\0", "");
+        assert!(
+            matches!(Tz::from_tzif("Test/BadOffset", data, "memory".into(), None), Err(VolasError::Value(_))),
+            "TZif offset {bad_offset} should be rejected"
+        );
+    }
+
+    // POSIX footer with |offset| >= 86_400 (including implicit DST +1h pushing to 86_400) must be rejected.
+    for bad_footer in ["BAD24", "BAD-24", "BAD24:00:00", "BAD-23:00:00DST,M3.2.0,M11.1.0", "BAD0DST-24,M3.2.0,M11.1.0"] {
+        let data = crate::tz::tests_tzif::fixture(b'3', &[], &[(0, false, 0)], b"UTC\0", bad_footer);
+        assert!(
+            matches!(Tz::from_tzif("Test/BadPosix", data, "memory".into(), None), Err(VolasError::Value(_))),
+            "POSIX footer {bad_footer:?} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn parse_freq_ns_supports_all_documented_spellings_and_guards_errors() {
+    assert_eq!(parse_freq_ns("D").unwrap(), NS_PER_DAY);
+    assert_eq!(parse_freq_ns("2d").unwrap(), 2 * NS_PER_DAY);
+    assert_eq!(parse_freq_ns("h").unwrap(), 3_600 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("4H").unwrap(), 4 * 3_600 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("15min").unwrap(), 15 * 60 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("5T").unwrap(), 5 * 60 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("3m").unwrap(), 3 * 60 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("s").unwrap(), NS_PER_SEC);
+    assert_eq!(parse_freq_ns("10S").unwrap(), 10 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("250ms").unwrap(), 250_000_000);
+    assert_eq!(parse_freq_ns("50us").unwrap(), 50_000);
+    assert_eq!(parse_freq_ns("7ns").unwrap(), 7);
+    assert_eq!(parse_freq_ns("  15min  ").unwrap(), 15 * 60 * NS_PER_SEC);
+
+    for bad in ["", "0min", "-5min", "5X", "min5", "1.5h"] {
+        assert!(matches!(parse_freq_ns(bad), Err(VolasError::Value(_))), "{bad:?}");
+    }
+    assert!(matches!(parse_freq_ns("999999999999D"), Err(VolasError::Overflow(_))));
+}
+
+#[test]
+fn epoch_value_to_ns_and_calendar_helpers_match_contract() {
+    assert_eq!(epoch_value_to_ns(1_704_067_200, TimeUnit::parse("s").unwrap()).unwrap(), 1_704_067_200_000_000_000);
+    assert_eq!(epoch_value_to_ns(1_704_067_200_123, TimeUnit::parse("ms").unwrap()).unwrap(), 1_704_067_200_123_000_000);
+    assert_eq!(epoch_value_to_ns(1_704_067_200_123_456, TimeUnit::parse("us").unwrap()).unwrap(), 1_704_067_200_123_456_000);
+    assert_eq!(epoch_value_to_ns(42, TimeUnit::NANOSECOND).unwrap(), 42);
+    assert!(matches!(epoch_value_to_ns(i64::MAX, TimeUnit::parse("s").unwrap()), Err(VolasError::Overflow(_))));
+    assert!(matches!(epoch_value_to_ns(NAT, TimeUnit::NANOSECOND), Err(VolasError::Overflow(_))));
+
+    let ns = parse_ns("2024-01-01 00:00:00.123456").unwrap();
+    let tz_plus8 = Tz::fixed(8 * 3600).unwrap();
+    assert_eq!(isoformat_ns(ns, &Tz::Naive, 'T').unwrap(), "2024-01-01T00:00:00.123456");
+    assert_eq!(isoformat_ns(ns, &Tz::Utc, 'T').unwrap(), "2024-01-01T00:00:00.123456+00:00");
+    assert_eq!(isoformat_ns(ns, &tz_plus8, ' ').unwrap(), "2024-01-01 08:00:00.123456+08:00");
+    assert_eq!(isoformat_ns(NAT, &Tz::Utc, 'T').unwrap(), "NaT");
+
+    assert_eq!(isocalendar_ns(ns, &Tz::Utc), (2024, 1, 1));
+    assert_eq!(day_name_ns(ns, &Tz::Utc), "Monday");
+    assert_eq!(month_name_ns(ns, &Tz::Utc), "January");
+    assert_eq!(Tz::Utc.civil(ns).year(), 2024);
+}
+
+fn explicit_utc(text: &str, format: &str) -> crate::Result<i64> {
+    let budget = crate::MemoryBudget::host_default();
+    Ok(crate::datetime::Strptime::new_in_budget(format, &budget)?
+        .parse_in_budget(text, &crate::Tz::Utc, crate::DatetimeParseErrors::Raise, &budget)?
+        .expect("strict explicit parse yields an instant"))
+}
+
+#[allow(dead_code)]
+#[path = "../../tests/support/allocation.rs"]
+mod allocation;
+
+#[test]
+fn scalar_and_column_strftime_propagate_a_refused_format_token_reservation() {
+    let size = std::mem::size_of::<format::Token<'_>>();
+    let align = std::mem::align_of::<format::Token<'_>>();
+    let source = crate::Column::datetime(vec![0]).unwrap();
+    let (scalar, fired) = allocation::refuse_next_layout(size, align, || strftime(0, &Tz::Utc, "%Y"));
+    assert!(fired);
+    assert!(matches!(scalar, Err(VolasError::Memory(message)) if message.contains("strftime format tokens")));
+    let mut budget = crate::MemoryBudget::host_default();
+    let (column, fired) = allocation::refuse_next_layout(size, align, || {
+        source.dt_strftime("%Y", &mut budget)
+    });
+    assert!(fired);
+    assert!(matches!(column, Err(VolasError::Memory(message)) if message.contains("strftime format tokens")));
+    assert_eq!(budget.committed(), 0);
+    assert_eq!(strftime(0, &Tz::Utc, "%Y-%m-%d %H:%M:%S %z").unwrap(), "1970-01-01 00:00:00 +0000");
 }

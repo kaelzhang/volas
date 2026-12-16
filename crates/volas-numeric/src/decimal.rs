@@ -24,9 +24,6 @@ mod sealed {
     }
 }
 
-/// Largest integer magnitude (`2^53`) where every consecutive integer is exact in `f64`.
-const F64_EXACT_INT: u128 = 1 << 53;
-
 /// A float type decimal rounding produces (`f64` / `f32`), computed through `f64`, which
 /// holds every `f32` exactly.
 pub trait RoundFloat: sealed::Sealed + Copy + std::str::FromStr {
@@ -308,7 +305,7 @@ const POW10: [f64; 23] = [
 /// The float nearest to the scaled decimal `mantissa · 10^-scale` (an Arrow
 /// `Decimal128`); `None` past the `f64` range.
 pub fn scaled_to_f64(mantissa: i128, scale: i32) -> Option<f64> {
-    if mantissa.unsigned_abs() <= F64_EXACT_INT && scale.unsigned_abs() <= 22 {
+    if mantissa.unsigned_abs() <= u128::from(crate::state_words::MAX_EXACT_COUNT) && scale.unsigned_abs() <= 22 {
         let (m, p) = (mantissa as f64, POW10[scale.unsigned_abs() as usize]);
         return Some(if scale >= 0 { m / p } else { m * p });
     }
@@ -316,9 +313,14 @@ pub fn scaled_to_f64(mantissa: i128, scale: i32) -> Option<f64> {
 }
 
 /// [`scaled_to_f64`] of a mantissa given as its decimal digits (a `Decimal256`, wider
-/// than `i128`).
+/// than `i128`). Returns `None` if `mantissa` is not valid decimal digits or the value
+/// is outside the finite `f64` range.
 pub fn scaled_text_to_f64(mantissa: &str, scale: i32) -> Option<f64> {
-    let out: f64 = parse_decimal(&format!("{mantissa}e{}", -(scale as i64)));
+    let digits = mantissa.strip_prefix('-').or_else(|| mantissa.strip_prefix('+')).unwrap_or(mantissa);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let out: f64 = format!("{mantissa}e{}", -(scale as i64)).parse().ok()?;
     out.is_finite().then_some(out)
 }
 

@@ -7,7 +7,7 @@ is an *indicator*, and indicators live in the directive engine (one computation
 path). The equivalent of pandas `df['close'].pct_change()` is:
 
 ```py
-df['change']          # (close - prev_close) / prev_close, first row NaN
+df['change']          # (close - prev_close) / prev_close, first row NA
 df.exec('change')     # same values as a raw ndarray
 ```
 
@@ -42,17 +42,10 @@ while volas keeps every bar on it —
 So a bar's period never depends on where the data happens to start, and live folding
 can place each bar on its own.
 
-## Cumulation never skips a missing value
+## Cumulation uses the column's NA and NaN policies
 
-pandas `resample` skips missing values: one `NaN` high inside an hour gives the
-hour the maximum of the other highs, and an all-missing hour sums to `0`. volas's
-`cumulate` and the live `time_frame` fold instead make a period's `first` / `last` /
-`max` / `min` / `sum` **missing as soon as one of its values is**, for every dtype
-(an int / bool / str `volas.NA` or a datetime `NaT` as much as a float `NaN`,
-whatever value the missing cell carries). An understated range or volume with no
-sign that data was missing is the failure this avoids; the indicators then treat the
-bar as a missing row. The supported aggregations per dtype are tabled in
-[Cumulation](../docs/cumulation.md) (a datetime has no `sum`; `bool` / `str` only
-`first` / `last`), and an unsupported pair is rejected when the frame is built.
-Cumulation or a live rollover raises `MemoryError` if its required buffers
-cannot be reserved. See [live cumulation](../docs/cumulation.md#live-cumulation-api).
+Batch and live folding skip NA by default. A bucket with no participating
+values returns NA under the default `min_count=1`. A valid NaN propagates by
+default. The `nan_policy` option can omit it or raise an error. Positive and
+negative infinity participate in arithmetic. `count` counts all valid cells.
+See [live cumulation](../docs/cumulation.md#live-cumulation-api).

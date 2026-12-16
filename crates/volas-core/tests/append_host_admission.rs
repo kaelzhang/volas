@@ -1,9 +1,12 @@
 //! Host-memory admission tests for append, replacement, single-column padding,
 //! joint column+index growth, and forming-row fold COW.
 
-use std::sync::Arc;
+#[path = "support/replacement_row.rs"]
+mod replacement_row;
+use replacement_row::append_replacement;
+
 use volas_core::{
-    host_memory, CellWrite, Column, CombineOp, DataFrame, Index, IndexKind, VolasError, MAX_ROWS,
+    host_memory, CellWrite, Column, DataFrame, Index, IndexKind, VolasError, MAX_ROWS,
 };
 
 fn shared_wide_frame(nrows: usize, ncols: usize) -> DataFrame {
@@ -14,7 +17,7 @@ fn shared_wide_frame(nrows: usize, ncols: usize) -> DataFrame {
 }
 
 #[test]
-fn single_column_padding_admits_host_memory_in_append_and_admit_data_rows() {
+fn single_column_padding_checks_host_memory_in_both_append_routes() {
     let huge_rows = usize::try_from(host_memory() / 8)
         .unwrap_or(MAX_ROWS - 2)
         .saturating_add(2)
@@ -23,15 +26,15 @@ fn single_column_padding_admits_host_memory_in_append_and_admit_data_rows() {
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], None).unwrap();
     let before = target.clone();
 
-    let err = target.admit_data_rows(&empty_cols).unwrap_err();
+    let err = target.admit_data_rows_in_budget(&empty_cols, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
 
     let err = target.append(&empty_cols).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
 }
 
 #[test]
@@ -50,7 +53,7 @@ fn joint_column_and_index_growth_admits_combined_bytes_against_host_memory() {
     let err = target.append(&incoming).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
-    assert!(Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
 }
 
 #[test]
@@ -71,7 +74,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
     let err = empty_target.append(&tail).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(empty_target.equals(&before));
-    assert!(Arc::ptr_eq(empty_target.index(), before.index()));
+    assert!(empty_target.index().ptr_eq(before.index()));
 
     // 2. Shared wide frame + 1-row append COW.
     let mut wide = tail.clone();
@@ -96,25 +99,11 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 
-    let err = wide.replace_last_row(&one, 0).unwrap_err();
+    let err = append_replacement(&mut wide, &one, 0).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 
-    // 4. Shared wide frame forming-row fold / write_folded_row / refold_forming_row COW.
-    let ops: Vec<(usize, usize, CombineOp)> = (0..ncols).map(|i| (i, i, CombineOp::Sum)).collect();
-    let err = wide.check_forming_fold(nrows - 1, &one, 0, &ops).unwrap().land().unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
-    assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
-
-    let err = wide.check_folded_row(&one, &ops).unwrap().land().unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
-    assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
-
-    let err = wide.refold_forming_row(nrows - 1, &one, &ops).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
-    assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
-
-    // 5. Cell writes on dense nullable shared wide frame account for COW + validity bitmap bytes.
+    // 4. Cell writes on dense nullable shared wide frame account for COW + validity bitmap bytes.
     let base_i64 = Column::i64(vec![1; nrows]);
     let mut wide_i64 = DataFrame::new(
         (0..ncols).map(|i| format!("i{i}")).collect(),
@@ -125,19 +114,21 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
     let writes: Vec<CellWrite> = (0..ncols)
         .map(|col| CellWrite { col, rows: vec![0], values: Column::i64_from_options([None]) })
         .collect();
-    let err = wide_i64.check_writes(writes).unwrap_err();
+    let err = wide_i64.check_writes(writes, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(wide_i64.column("i0").unwrap().is_valid(0));
 }
 
 #[test]
-fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
-    // Empty scatter positions leave the column unchanged.
+fn empty_scatter_leaves_cells_unchanged() {
     let mut col = Column::i64(vec![1, 2, 3]);
     col.scatter(&[], &Column::i64(vec![9])).unwrap();
     assert_eq!(col.as_i64().unwrap(), &[1, 2, 3]);
 
-    // Dense string cell write introducing NA and duplicate fixed-width column writes in one batch.
+}
+
+#[test]
+fn a_batch_can_write_missing_text_and_repeat_a_fixed_width_column() {
     let mut df = DataFrame::new(
         vec!["i".into(), "s".into()],
         vec![Column::i64(vec![10, 20, 30]), Column::str(vec!["a".into(), "b".into(), "c".into()])],
@@ -148,28 +139,25 @@ fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
         CellWrite { col: 0, rows: vec![2], values: Column::i64(vec![99]) },
         CellWrite { col: 0, rows: vec![0], values: Column::i64_from_options([None]) },
         CellWrite { col: 1, rows: vec![1], values: Column::str_from_options([None]) },
-    ])
+    ], &mut volas_core::MemoryBudget::host_default())
     .unwrap()
     .land();
     assert!(!df.column("i").unwrap().is_valid(0));
     assert_eq!(df.column("i").unwrap().as_i64().unwrap()[2], 99);
     assert!(!df.column("s").unwrap().is_valid(1));
 
-    // Forming-row fold with CombineOp::Keep on a string column keeps the first value.
-    let mut str_df = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["keep".into()])], None).unwrap();
-    let incoming = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["ignored".into()])], None).unwrap();
-    str_df
-        .check_forming_fold(0, &incoming, 0, &[(0, 0, CombineOp::Keep)])
-        .unwrap()
-        .land()
-        .unwrap();
-    assert_eq!(str_df.column("s").unwrap().str_at(0).unwrap(), "keep");
+}
 
-    // Empty Range, empty Int64, Range append_new, and empty Datetime / Str index extensions.
+#[test]
+fn appending_empty_positional_rows_leaves_the_height_unchanged() {
     let mut range_df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], None).unwrap();
     let empty_range = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], None).unwrap();
     range_df.append(&empty_range).unwrap();
     assert_eq!(range_df.height(), 1);
+}
+
+#[test]
+fn append_new_extends_a_negative_start_positional_index() {
     let mut neg_range = DataFrame::new(
         vec!["x".into()],
         vec![Column::f64(vec![1.0])],
@@ -177,9 +165,14 @@ fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
     )
     .unwrap();
     let more_range = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.0])], None).unwrap();
-    neg_range.append_new(&more_range).unwrap();
+    let mut budget = volas_core::MemoryBudget::host_default();
+    neg_range.append_new_with_budget(&more_range, &mut budget).unwrap();
     assert_eq!(neg_range.height(), 2);
 
+}
+
+#[test]
+fn appending_empty_explicit_integer_rows_leaves_the_height_unchanged() {
     let mut int_df = DataFrame::new(
         vec!["x".into()],
         vec![Column::f64(vec![1.0])],
@@ -195,6 +188,10 @@ fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
     int_df.append(&empty_int).unwrap();
     assert_eq!(int_df.height(), 1);
 
+}
+
+#[test]
+fn extending_datetime_and_text_indexes_with_no_labels_preserves_their_length() {
     let mut dt = Index::new(None, IndexKind::Datetime(vec![1].into(), volas_core::Tz::Utc)).unwrap();
     let empty_dt = Index::new(None, IndexKind::Datetime(vec![].into(), volas_core::Tz::Utc)).unwrap();
     dt.extend(&empty_dt).unwrap();
@@ -204,4 +201,24 @@ fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
     let empty_strs = Index::new(None, IndexKind::Str(Vec::<String>::new().into())).unwrap();
     strs.extend(&empty_strs).unwrap();
     assert_eq!(strs.len(), 1);
+}
+
+#[test]
+fn omitted_integer_and_boolean_cells_are_padded_with_na() {
+    let mut frame = DataFrame::new(
+        vec!["value".into(), "count".into(), "flag".into()],
+        vec![Column::f64(vec![1.0]), Column::i64(vec![7]), Column::bool(vec![true])],
+        None,
+    ).unwrap();
+    let narrow = DataFrame::new(vec!["value".into()], vec![Column::f64(vec![2.0])], None).unwrap();
+    frame.append(&narrow).unwrap();
+    assert_eq!(frame.columns()[1].dtype(), volas_core::DType::I64);
+    assert_eq!(frame.columns()[2].dtype(), volas_core::DType::Bool);
+    for column in [&frame.columns()[1], &frame.columns()[2]] {
+        assert!(column.is_valid(0));
+        assert!(!column.is_valid(1));
+        assert_eq!(column.null_count(), 1);
+    }
+    let extra = DataFrame::new(vec!["extra".into()], vec![Column::bool(vec![false])], None).unwrap();
+    assert!(matches!(frame.append(&extra), Err(VolasError::Value(message)) if message.contains("NA-padded")));
 }

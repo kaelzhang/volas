@@ -226,7 +226,7 @@ def test_long_window_higher_moments_match_fraction_reference_on_wide_span():
 def test_window_256_direct_path_agrees_with_sliding_path(power):
     """The same 256 present rows give matching skew/kurt on direct (w=256) and sliding (w=300) paths."""
     sample = [math.ldexp(((i * 139) % 223) / 128.0, power) for i in range(256)]
-    padded = [float('nan')] * 44 + sample
+    padded = [None] * 44 + sample
     direct_s = DataFrame({'x': sample})['x']
     sliding_s = DataFrame({'x': padded})['x']
     assert sliding_s.rolling(300, min_periods=256).kurt().iloc[-1] == pytest.approx(

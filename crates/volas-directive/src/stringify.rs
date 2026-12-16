@@ -1,14 +1,20 @@
 //! The one renderer of a directive's canonical name — the name volas caches it under,
 //! and what `directive_stringify` returns: whitespace removed, minimal
 //! parenthesization by operator priority, every argument rendered from its bound value
-//! (`ma:05` is `ma:5`, `hv:10,1W` is `hv:10`), default arguments and default series
+//! (`ma:05` is `ma:5`), default arguments and default series
 //! dropped. The name is independent of the spelling: `macd`, `macd:`, `MACD` and
 //! `macd:12,26` all name `macd`. A cached column refreshes from the bound directive it
 //! keeps, never from a re-read of its name, so a name a data column could also hold
 //! needs no mark of its own.
+//!
+//! ```
+//! use volas_directive::{parse, stringify};
+//! assert_eq!(stringify(parse("hv:10,1D").unwrap().as_ref()), "hv:10");
+//! assert_eq!(stringify(parse("hv:10,1W").unwrap().as_ref()), "hv:10,1w");
+//! ```
 
-use crate::bind::is_bare_command;
-use crate::parser::{is_ident_char, is_ident_start};
+use crate::spec::is_bare_command;
+use crate::types::{is_ident_char, is_ident_start};
 use crate::spec::normalize;
 use crate::types::{Command, Node, Payload, UnaryOp};
 
@@ -134,7 +140,9 @@ mod sealed {
     impl Sealed for crate::types::Form {}
 }
 
-/// The two published directive representations accepted by the canonical renderer.
+/// The sealed input trait for [`stringify`]. The `volas` facade renders the
+/// validated [`Ast`](crate::types::Ast) returned by `volas::directive::parse`.
+/// The directive engine also uses this renderer for its lenient intermediate form.
 pub trait Render: sealed::Sealed {
     /// Render with the shared payload-generic node renderer.
     fn render(&self) -> String;
@@ -146,7 +154,8 @@ impl Render for crate::types::Form {
     fn render(&self) -> String { stringify_node(self) }
 }
 
-/// Canonical spelling of a validated directive or a lenient directive form.
+/// Return the canonical spelling of a validated directive. Pass the [`Ast`](crate::types::Ast)
+/// returned by `volas::directive::parse` when using the facade.
 pub fn stringify(tree: &(impl Render + ?Sized)) -> String { tree.render() }
 
 #[cfg(test)]
@@ -174,7 +183,7 @@ mod tests {
         assert_eq!(s("close - OBV"), "close-obv");
         assert_eq!(s("Close + RSI"), "Close+RSI"); // `rsi` needs a period: a column
         let columns = |n: &str| n == "Close";
-        let bound = crate::bind::bind_frame(&parse("Close - OBV").unwrap(), &columns, "").unwrap();
+        let bound = crate::bind::bind_frame(&parse("Close - OBV").unwrap(), &columns).unwrap();
         assert_eq!(stringify(&bound), "Close-obv");
         assert!(crate::bind::uses_bare_command(&bound, "obv") && !crate::bind::uses_bare_command(&bound, "OBV"));
     }

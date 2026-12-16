@@ -171,14 +171,14 @@ def test_cached_directive_indexing_on_huge_range_index_raises_memory_error(
     assert peak < RSS_LIMIT_BYTES, f"{case_name} peak RSS {peak} >= {RSS_LIMIT_BYTES}"
 
 
-def test_zero_column_arrow_stream_with_zero_max_bytes_raises_memory_error_on_cached_directive() -> None:
+def test_huge_zero_column_arrow_stream_refuses_cached_directive_evaluation() -> None:
     body = """
         import pyarrow as pa
         from test.test_arrow_foreign_buffers import _OneBatchStream, _window
 
         batch = pa.RecordBatch.from_struct_array(pa.array([{}], type=pa.struct([])))
         stream = _OneBatchStream(batch, _window(0, HUGE_ROWS))
-        df = volas.DataFrame.from_arrow(stream, max_bytes=0)
+        df = volas.DataFrame.from_arrow(stream, max_bytes=288)
         assert df.shape == (HUGE_ROWS, 0)
         for expr in ("ma:5@(1)", "ema:5@(1)", "avgprice@(1),(1),(1),(1)", "ma:5@(ema:5@(1))"):
             for call in (lambda e=expr: df[e], lambda e=expr: df.exec(e)):

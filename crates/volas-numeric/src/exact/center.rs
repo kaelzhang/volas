@@ -3,18 +3,13 @@
 use std::ops::{Add, Mul, Neg, Sub};
 
 use super::ExactExpansion;
-use crate::partials::ordinary;
+use crate::ieee::{compensated_add, mean_of_words, shift, two_diff, two_prod, two_sum};
+use crate::wide::Wide;
 use crate::{SpillBudget, SpillExhausted};
-use crate::ieee::{compensated_add, mean_of_words, two_diff, two_prod, two_sum};
 
 /// Error-free two-word primitives shared by native `f64` and wide-exponent numbers.
 pub trait Compensated:
-    Copy
-    + Default
-    + Add<Output = Self>
-    + Sub<Output = Self>
-    + Mul<Output = Self>
-    + Neg<Output = Self>
+    Copy + Default + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Neg<Output = Self>
 {
     fn two_sum(a: Self, b: Self) -> (Self, Self);
     fn two_diff(a: Self, b: Self) -> (Self, Self);
@@ -39,6 +34,52 @@ impl Compensated for f64 {
     }
 
     #[inline(always)]
+    fn mul_add(a: Self, b: Self, c: Self) -> Self {
+        a.mul_add(b, c)
+    }
+}
+
+impl Compensated for Wide {
+    fn two_sum(a: Self, b: Self) -> (Self, Self) {
+        if a.is_zero() {
+            let (asig, _) = a.parts();
+            let (bsig, bpow) = b.parts();
+            return (Self::new(asig + bsig, bpow), Self::default());
+        }
+        if b.is_zero() {
+            return (a, Self::default());
+        }
+        let (big, small) = if a.parts().1 >= b.parts().1 {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (big_sig, big_pow) = big.parts();
+        let (small_sig, small_pow) = small.parts();
+        let diff = big_pow.saturating_sub(small_pow);
+        if diff > 54 {
+            return (big, small);
+        }
+        let aligned = shift(small_sig, -(diff as i32));
+        let (sum, error) = two_sum(big_sig, aligned);
+        (Self::new(sum, big_pow), Self::new(error, big_pow))
+    }
+
+    fn two_diff(a: Self, b: Self) -> (Self, Self) {
+        Self::two_sum(a, -b)
+    }
+
+    #[cold]
+    fn two_prod(a: Self, b: Self) -> (Self, Self) {
+        let (asig, apow) = a.parts();
+        let (bsig, bpow) = b.parts();
+        let p = asig * bsig;
+        let e = asig.mul_add(bsig, -p);
+        let exp = apow.saturating_add(bpow);
+        (Self::new(p, exp), Self::new(e, exp))
+    }
+
+    #[cold]
     fn mul_add(a: Self, b: Self, c: Self) -> Self {
         a.mul_add(b, c)
     }
@@ -114,7 +155,12 @@ impl<T: Compensated> StepWeights<T> {
         let rem = T::mul_add(-r, total_low, T::mul_add(-r, total_high, w_hi) + w_lo);
         let r_lo = rem * inv_total;
         let (step_high, step_low) = if anchor_value { (-r, -r_lo) } else { (r, r_lo) };
-        Self { anchor_value, old_ratio, step_high, step_low }
+        Self {
+            anchor_value,
+            old_ratio,
+            step_high,
+            step_low,
+        }
     }
 }
 
@@ -134,13 +180,19 @@ impl<T> Center<T> {
     where
         T: Default,
     {
-        Self { high: value, low: T::default() }
+        Self {
+            high: value,
+            low: T::default(),
+        }
     }
 
     /// Convert both words into a wider representation without rounding.
     #[inline(always)]
     pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Center<U> {
-        Center { high: f(self.high), low: f(self.low) }
+        Center {
+            high: f(self.high),
+            low: f(self.low),
+        }
     }
 }
 
@@ -171,7 +223,11 @@ impl<T: Compensated> Center<T> {
     #[inline(always)]
     pub fn exact_deviation(self, value: T) -> ExactDeviation<T> {
         let (diff, err) = T::two_diff(value, self.high);
-        ExactDeviation { diff, err, rounded: diff + (err - self.low) }
+        ExactDeviation {
+            diff,
+            err,
+            rounded: diff + (err - self.low),
+        }
     }
 
     /// Advance a two-word weighted centre toward `value` from its unrounded
@@ -195,19 +251,16 @@ impl Center {
     pub fn from_sum((high, low): (f64, f64), count: f64) -> Self {
         let rounded = mean_of_words((high, low), count);
         let residual = (-rounded).mul_add(count, high) + low;
-        Self { high: rounded, low: residual * (1.0 / count) }
-    }
-
-    /// Build the center from a sample in source order. Use the complete
-    /// expansion if the ordinary accumulator cannot hold the sum in two words.
-    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-    pub fn of(values: impl Iterator<Item = f64> + Clone) -> Self {
-        ordinary(Self::try_of(values, None))
+        Self {
+            high: rounded,
+            low: residual * (1.0 / count),
+        }
     }
 
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     pub(crate) fn try_of(
-        values: impl Iterator<Item = f64> + Clone, budget: Option<&SpillBudget>,
+        values: impl Iterator<Item = f64> + Clone,
+        budget: &SpillBudget,
     ) -> Result<Self, SpillExhausted> {
         let [center] = Self::try_of_rows(values.map(|value| [value]), budget)?;
         Ok(center)
@@ -215,13 +268,9 @@ impl Center {
 
     /// Compute centers over the same rows in one pass, as in pairwise moments.
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-    pub fn of_rows<const N: usize>(rows: impl Iterator<Item = [f64; N]> + Clone) -> [Self; N] {
-        ordinary(Self::try_of_rows(rows, None))
-    }
-
-    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     pub(crate) fn try_of_rows<const N: usize>(
-        rows: impl Iterator<Item = [f64; N]> + Clone, budget: Option<&SpillBudget>,
+        rows: impl Iterator<Item = [f64; N]> + Clone,
+        budget: &SpillBudget,
     ) -> Result<[Self; N], SpillExhausted> {
         let mut count = 0;
         let mut sums = [(0.0, 0.0, true); N];
@@ -249,9 +298,9 @@ impl Center {
     /// Sum the second and third deviation powers and the absolute cube sum
     /// used to detect third-moment cancellation.
     #[inline(always)]
-    pub fn third_powers(self, values: &[f64]) -> (f64, f64, f64) {
+    pub fn third_powers(self, values: impl Iterator<Item = f64>) -> (f64, f64, f64) {
         let (mut second, mut third, mut magnitude) = (0.0, 0.0, 0.0);
-        for &value in values {
+        for value in values {
             let delta = self.deviation(value);
             let square = delta * delta;
             let cube = square * delta;
@@ -264,9 +313,9 @@ impl Center {
 
     /// Sum the second and fourth deviation powers in the same pass.
     #[inline(always)]
-    pub fn fourth_powers(self, values: &[f64]) -> (f64, f64) {
+    pub fn fourth_powers(self, values: impl Iterator<Item = f64>) -> (f64, f64) {
         let (mut second, mut fourth) = (0.0, 0.0);
-        for &value in values {
+        for value in values {
             let delta = self.deviation(value);
             let square = delta * delta;
             second += square;
@@ -279,7 +328,8 @@ impl Center {
 #[cold]
 #[inline(never)]
 fn sum_words(
-    values: impl Iterator<Item = f64>, budget: Option<&SpillBudget>,
+    values: impl Iterator<Item = f64>,
+    budget: &SpillBudget,
 ) -> Result<(f64, f64), SpillExhausted> {
     let mut sum = ExactExpansion::with_budget(budget);
     for value in values {
@@ -294,7 +344,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn weighted_step_keeps_small_term_across_both_anchor_branches() {
+    fn weighted_step_preserves_the_small_residual_ahead_of_either_anchor() {
         let jump = 2.0_f64.powi(54);
         for (alpha, expected_dx2) in [(0.5_f64, -0.5_f64), (0.25_f64, -0.75_f64)] {
             let decay = two_sum(1.0, -alpha);
@@ -320,7 +370,7 @@ mod tests {
 
     #[test]
     fn center_of_rows_powers_and_map_preserve_exact_residuals() {
-        let [cx, cy] = Center::of_rows([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]].into_iter());
+        let [cx, cy] = Center::try_of_rows([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]].into_iter(), &SpillBudget::new(1 << 20)).unwrap();
         assert_eq!((cx.high(), cx.low()), (2.0, 0.0));
         assert_eq!(cy.deviation(30.0), 10.0);
         let mapped = cx.map(|v| v * 2.0);
@@ -328,12 +378,12 @@ mod tests {
 
         // Force exact expansion fallback (`sum_words`) when compensated_add loses exactness.
         let wide_gap = [1e40, 1e20, 1.0, -1e40, -1e20, 0.0, 0.0, 0.0];
-        let c = Center::of(wide_gap.iter().copied());
+        let c = Center::try_of(wide_gap.iter().copied(), &SpillBudget::new(1 << 20)).unwrap();
         assert_eq!(c.high(), 0.125);
         assert_eq!(c.low(), 0.0);
-        let (s2, s3, m3) = Center::of([1.0, 2.0, 6.0].into_iter()).third_powers(&[1.0, 2.0, 6.0]);
+        let (s2, s3, m3) = Center::try_of([1.0, 2.0, 6.0].into_iter(), &SpillBudget::new(1 << 20)).unwrap().third_powers([1.0, 2.0, 6.0].into_iter());
         assert!((s2 - 14.0).abs() < 1e-12 && (s3 - 18.0).abs() < 1e-12 && m3 >= s3.abs());
-        let (f2, f4) = Center::of([1.0, 2.0, 3.0].into_iter()).fourth_powers(&[1.0, 2.0, 3.0]);
+        let (f2, f4) = Center::try_of([1.0, 2.0, 3.0].into_iter(), &SpillBudget::new(1 << 20)).unwrap().fourth_powers([1.0, 2.0, 3.0].into_iter());
         assert!((f2 - 2.0).abs() < 1e-12 && (f4 - 2.0).abs() < 1e-12);
     }
 }

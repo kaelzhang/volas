@@ -3,9 +3,11 @@
 //! and the one boundary for values that arrive with a separate missing mask.
 
 use super::*;
+use crate::BufferKind;
 
 impl Column {
     /// Broadcast the first cell, retaining its exact dtype and missingness.
+    #[doc(hidden)]
     pub fn repeat_first(&self, count: usize) -> Result<Column> {
         crate::admit_rows(count)?;
         if self.is_empty() {
@@ -18,70 +20,81 @@ impl Column {
             ($buf:ident) => { crate::repeat_rows($buf[0], count, "broadcast values")? };
         }
         Ok(match &self.data {
-            ColumnData::F64(v) => Column::f64(values!(v)),
-            ColumnData::F32(v) => Column::f32(values!(v)),
-            ColumnData::Datetime(v) => Column::datetime(values!(v)),
-            ColumnData::I64(v, _) => Column::i64(values!(v)),
-            ColumnData::I32(v, _) => Column::i32(values!(v)),
-            ColumnData::Bool(v, _) => Column::bool(values!(v)),
-            ColumnData::Str(v, _) => {
+            ColumnValues::F64(v) => Column::f64(values!(v)),
+            ColumnValues::F32(v) => Column::f32(values!(v)),
+            ColumnValues::Datetime(v) => Column::datetime(values!(v))?,
+            ColumnValues::I64(v) => Column::i64(values!(v)),
+            ColumnValues::I32(v) => Column::i32(values!(v)),
+            ColumnValues::Bool(v) => Column::bool(values!(v)),
+            ColumnValues::Str(v) => {
                 let values = StrBuffer::repeat(v.get(0), count)?;
-                Column { data: ColumnData::Str(values, Validity::dense()) }
+                Column { data: ColumnValues::Str(values), validity: Validity::dense() }
             }
         })
     }
 
     /// Build an `F64` column.
     pub fn f64(v: Vec<f64>) -> Column {
-        Column { data: ColumnData::F64(Buffer::from_vec(v)) }
+        Column { data: ColumnValues::F64(Buffer::from_vec(v)), validity: Validity::dense() }
     }
 
     /// Build an `F32` column.
     pub fn f32(v: Vec<f32>) -> Column {
-        Column { data: ColumnData::F32(Buffer::from_vec(v)) }
+        Column { data: ColumnValues::F32(Buffer::from_vec(v)), validity: Validity::dense() }
     }
 
     /// Build an `I32` column (all values present).
     pub fn i32(v: Vec<i32>) -> Column {
-        Column { data: ColumnData::I32(Buffer::from_vec(v), Validity::dense()) }
+        Column { data: ColumnValues::I32(Buffer::from_vec(v)), validity: Validity::dense() }
     }
 
     /// Build a `Bool` column (all values present).
     pub fn bool(v: Vec<bool>) -> Column {
-        Column { data: ColumnData::Bool(Buffer::from_vec(v), Validity::dense()) }
+        Column { data: ColumnValues::Bool(Buffer::from_vec(v)), validity: Validity::dense() }
     }
 
     /// Build an `I64` column (all values present).
     pub fn i64(v: Vec<i64>) -> Column {
-        Column { data: ColumnData::I64(Buffer::from_vec(v), Validity::dense()) }
+        Column { data: ColumnValues::I64(Buffer::from_vec(v)), validity: Validity::dense() }
     }
 
-    /// Build an `I64` column with an explicit validity (missing-aware). The validity
-    /// must mask exactly `v.len()` values, else a [`VolasError::Shape`] error — the
-    /// published constructor checks the layout invariant every reader relies on.
+    /// Build an `I64` column with an explicit validity (missing-aware).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `validity` does not match `v.len()`.
     pub fn i64_with(v: Vec<i64>, validity: Validity) -> Result<Column> {
         Column::i64_masked(v, validity).checked_layout()
     }
 
-    /// Build an `I32` column with an explicit validity, checked like
-    /// [`i64_with`](Self::i64_with).
+    /// Build an `I32` column with an explicit validity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `validity` does not match `v.len()`.
     pub fn i32_with(v: Vec<i32>, validity: Validity) -> Result<Column> {
         Column::i32_masked(v, validity).checked_layout()
     }
 
-    /// Build a `Bool` column with an explicit validity, checked like
-    /// [`i64_with`](Self::i64_with).
+    /// Build a `Bool` column with an explicit validity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `validity` does not match `v.len()`.
     pub fn bool_with(v: Vec<bool>, validity: Validity) -> Result<Column> {
         Column::bool_masked(v, validity).checked_layout()
     }
 
     /// Build a `Str` column (all values present).
     pub fn str(v: Vec<String>) -> Column {
-        Column { data: ColumnData::Str(StrBuffer::from_vec(v), Validity::dense()) }
+        Column { data: ColumnValues::Str(StrBuffer::from_vec(v)), validity: Validity::dense() }
     }
 
-    /// Build a `Str` column with an explicit validity, checked like
-    /// [`i64_with`](Self::i64_with).
+    /// Build a `Str` column with an explicit validity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `validity` does not match `v.len()`.
     pub fn str_with(v: Vec<String>, validity: Validity) -> Result<Column> {
         Column::str_masked(v, validity).checked_layout()
     }
@@ -89,21 +102,30 @@ impl Column {
     /// Build an `I64` column from optional cells (`None` is `volas.NA`). The validity
     /// is derived from the cells, so the layout always holds.
     pub fn i64_from_options(cells: impl IntoIterator<Item = Option<i64>>) -> Column {
-        let (values, validity) = split_options(cells, 0);
-        Column::i64_masked(values, validity)
+        Self::try_i64_from_options(cells).expect("column values for materialized options")
     }
 
     /// Build a `Bool` column from optional cells (`None` is `volas.NA`).
     pub fn bool_from_options(cells: impl IntoIterator<Item = Option<bool>>) -> Column {
-        let (values, validity) = split_options(cells, false);
-        Column::bool_masked(values, validity)
+        Self::try_bool_from_options(cells).expect("column values for materialized options")
+    }
+
+    pub(super) fn try_i64_from_options(cells: impl IntoIterator<Item = Option<i64>>) -> Result<Column> {
+        let (values, validity) = try_split_options(cells, 0)?;
+        Ok(Column::i64_masked(values, validity))
+    }
+
+    pub(super) fn try_bool_from_options(cells: impl IntoIterator<Item = Option<bool>>) -> Result<Column> {
+        let (values, validity) = try_split_options(cells, false)?;
+        Ok(Column::bool_masked(values, validity))
     }
 
     /// Build a `Str` column from optional cells (`None` is `volas.NA`).
     pub fn str_from_options(cells: impl IntoIterator<Item = Option<String>>) -> Column {
         let cells = cells.into_iter();
         let mut builder = crate::StrBufferBuilder::with_capacity(cells.size_hint().0);
-        let mut valid = Vec::with_capacity(cells.size_hint().0);
+        let mut valid = crate::reserve_rows(cells.size_hint().0, "column validity")
+            .expect("validity buffer for materialized values");
         for cell in cells {
             match cell {
                 Some(s) => {
@@ -117,15 +139,15 @@ impl Column {
             }
         }
         let validity = Validity::from_valid_iter(valid.len(), valid).expect("validity bitmap for materialized values");
-        Column { data: ColumnData::Str(builder.finish(), validity) }
+        Column { data: ColumnValues::Str(builder.finish()), validity }
     }
 
     /// This column with every cell where `missing[i]` holds made missing, in the
-    /// column's own representation (`NaN` / `NaT` in-band, an int / bool / str
-    /// validity hole) — the one boundary for values that arrive with a separate
+    /// column's validity bitmap — the one boundary for values that arrive with a separate
     /// missing mask (a NumPy masked array, an interop `(values, mask)` pair). A mask
     /// of another length is a [`VolasError::Shape`] error, never a partial or
     /// out-of-bounds read.
+    #[doc(hidden)]
     pub fn with_missing_mask(&self, missing: &[bool]) -> Result<Column> {
         Self::check_missing_mask(self.len(), missing)?;
         self.missing_unless(|i| !missing[i])
@@ -133,6 +155,7 @@ impl Column {
 
     /// The rule [`Column::with_missing_mask`] holds a mask to — one flag a cell — checked
     /// against the `n` cells a column will have before they are read.
+    #[doc(hidden)]
     pub fn check_missing_mask(n: usize, missing: &[bool]) -> Result<()> {
         if missing.len() != n {
             return Err(VolasError::Shape(format!(
@@ -148,35 +171,41 @@ impl Column {
     // column a frame receives is checked again by `DataFrame::new`.
 
     pub(crate) fn i64_masked(v: Vec<i64>, validity: Validity) -> Column {
-        Column { data: ColumnData::I64(Buffer::from_vec(v), validity) }
+        Column { data: ColumnValues::I64(Buffer::from_vec(v)), validity }
     }
 
     pub(crate) fn i32_masked(v: Vec<i32>, validity: Validity) -> Column {
-        Column { data: ColumnData::I32(Buffer::from_vec(v), validity) }
+        Column { data: ColumnValues::I32(Buffer::from_vec(v)), validity }
     }
 
     pub(crate) fn bool_masked(v: Vec<bool>, validity: Validity) -> Column {
-        Column { data: ColumnData::Bool(Buffer::from_vec(v), validity) }
+        Column { data: ColumnValues::Bool(Buffer::from_vec(v)), validity }
     }
 
     pub(crate) fn str_masked(v: Vec<String>, validity: Validity) -> Column {
-        Column { data: ColumnData::Str(StrBuffer::from_vec(v), validity) }
+        Column { data: ColumnValues::Str(StrBuffer::from_vec(v)), validity }
     }
 
     /// The layout invariant of a nullable column: its validity masks exactly its
     /// values (a dense validity always does). A [`VolasError::Shape`] error names
     /// both lengths — a mask of another length would read past its end or count
-    /// missing values the column does not have. Float / datetime columns carry
-    /// missing in-band and always pass.
+    /// missing values the column does not have.
+    #[doc(hidden)]
     pub fn check_layout(&self) -> Result<()> {
-        match self.validity() {
-            Some(val) if !val.covers(self.len()) => Err(VolasError::Shape(format!(
+        let validity = &self.validity;
+        if !validity.covers(self.len()) {
+            return Err(VolasError::Shape(format!(
                 "validity mask covers {} values but the column has {}",
-                val.bitmap().map_or(0, |bm| bm.len()),
-                self.len()
-            ))),
-            _ => Ok(()),
+                validity.bitmap().map_or(0, |bitmap| bitmap.len()),
+                self.len(),
+            )));
         }
+        if let ColumnValues::Datetime(values) = &self.data {
+            if (0..values.len()).any(|row| validity.is_valid_in_bounds(row) && values[row] == i64::MIN) {
+                return Err(VolasError::Overflow("datetime epoch is out of range".into()));
+            }
+        }
+        Ok(())
     }
 
     /// `self` when its layout holds ([`check_layout`](Self::check_layout)).
@@ -185,15 +214,19 @@ impl Column {
     }
 
     /// Build a `Datetime` column (epoch nanoseconds).
-    pub fn datetime(v: Vec<i64>) -> Column {
-        Column { data: ColumnData::Datetime(Buffer::from_vec(v)) }
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Overflow`] if any timestamp falls outside the supported datetime range.
+    pub fn datetime(values: Vec<i64>) -> Result<Self> {
+        Self::datetime_with(values, Validity::dense())
     }
 
     /// Buffer specification for an all-missing column of `dtype` with `len` rows.
     #[inline]
     #[doc(hidden)]
-    pub fn na_buffer_kind(dtype: DType, len: usize) -> crate::BufferKind {
-        let validity = if len > 0 && matches!(dtype, DType::I64 | DType::I32 | DType::Bool | DType::Utf8) {
+    pub fn na_buffer_kind(dtype: DType, len: usize) -> BufferKind {
+        let validity = if len > 0 {
             crate::ValiditySpec::Bitmap { rows: len }
         } else {
             crate::ValiditySpec::None
@@ -215,17 +248,18 @@ impl Column {
     /// default `other` for `where` / `mask` (so a kept value stays in its dtype
     /// and a replaced one becomes NA, never an f64-funnel NaN). Admitted against
     /// host physical memory before allocating values or validity.
-    pub fn na_of(dtype: DType, len: usize) -> Result<Column> {
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Overflow`] if the column layout cannot be represented
+    /// or [`VolasError::Memory`] if it exceeds host physical memory.
+    pub fn na_of(dtype: DType, len: usize) -> Result<Self> {
+        crate::materialization::with_single_admitted(
             "missing column values",
             len,
             Self::na_buffer_kind(dtype, len),
-        );
-        let mut admitted = plan.admit(&mut budget)?;
-        let out = Self::na_of_admitted(dtype, len, &mut admitted, slot)?;
-        admitted.finish();
-        Ok(out)
+            |admitted, slot| Self::na_of_admitted(dtype, len, admitted, slot),
+        )
     }
 
     /// Redeem an all-missing column of `dtype` with `len` rows from `admitted`.
@@ -237,8 +271,14 @@ impl Column {
         slot: crate::PlanSlot,
     ) -> Result<Column> {
         Ok(match dtype {
-            DType::F64 => Column::f64(admitted.alloc_repeat(slot, f64::NAN, len)?),
-            DType::F32 => Column::f32(admitted.alloc_repeat(slot, f32::NAN, len)?),
+            DType::F64 => Column {
+                data: ColumnValues::F64(Buffer::from_vec(admitted.alloc_repeat(slot, 0.0, len)?)),
+                validity: admitted.alloc_validity_all_missing(slot, len)?,
+            },
+            DType::F32 => Column {
+                data: ColumnValues::F32(Buffer::from_vec(admitted.alloc_repeat(slot, 0.0, len)?)),
+                validity: admitted.alloc_validity_all_missing(slot, len)?,
+            },
             DType::I64 => {
                 let values = admitted.alloc_repeat(slot, 0, len)?;
                 let valid = admitted.alloc_validity_all_missing(slot, len)?;
@@ -257,9 +297,12 @@ impl Column {
             DType::Utf8 => {
                 let buf = StrBuffer::empty_cells_admitted(len, admitted, slot)?;
                 let valid = admitted.alloc_validity_all_missing(slot, len)?;
-                Column { data: ColumnData::Str(buf, valid) }
+                Column { data: ColumnValues::Str(buf), validity: valid }
             }
-            DType::Datetime => Column::datetime(admitted.alloc_repeat(slot, i64::MIN, len)?),
+            DType::Datetime => Column {
+                data: ColumnValues::Datetime(Buffer::from_vec(admitted.alloc_repeat(slot, 0, len)?)),
+                validity: admitted.alloc_validity_all_missing(slot, len)?,
+            },
         })
     }
 
@@ -267,17 +310,18 @@ impl Column {
 
 /// Split optional cells into values (`placeholder` under a `None`) and the validity
 /// they imply — the two always have the same length.
-fn split_options<T>(cells: impl IntoIterator<Item = Option<T>>, placeholder: T) -> (Vec<T>, Validity)
+fn try_split_options<T>(cells: impl IntoIterator<Item = Option<T>>, placeholder: T) -> Result<(Vec<T>, Validity)>
 where
     T: Clone,
 {
     let cells = cells.into_iter();
     let rows = cells.size_hint().0;
-    let (mut values, mut valid) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+    let mut values = crate::reserve_rows(rows, "column values")?;
+    let mut valid = crate::reserve_rows(rows, "column validity")?;
     for cell in cells {
         valid.push(cell.is_some());
         values.push(cell.unwrap_or_else(|| placeholder.clone()));
     }
-    let validity = Validity::from_valid_iter(values.len(), valid).expect("validity bitmap for materialized values");
-    (values, validity)
+    let validity = Validity::from_valid_iter(values.len(), valid)?;
+    Ok((values, validity))
 }

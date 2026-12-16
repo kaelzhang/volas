@@ -1,7 +1,7 @@
 //! Index owns construction and derivation invariants before a frame can exist.
 use super::*;
+use crate::datetime::NAT;
 use crate::DataFrame;
-use crate::dataframe::NoReplay;
 
 fn frame(kind: IndexKind) -> Result<DataFrame> {
     let index = Index::new(None, kind)?;
@@ -10,14 +10,14 @@ fn frame(kind: IndexKind) -> Result<DataFrame> {
 
 #[test]
 fn datetime_column_rejects_out_of_order_labels() {
-    let err = Index::from_column(&Column::datetime(vec![2, 1])).unwrap_err();
+    let err = Index::from_column(&Column::datetime(vec![2, 1]).unwrap()).unwrap_err();
     assert!(err.to_string().contains("monotonic"));
 }
 
 #[test]
 fn datetime_column_rejects_nat() {
-    let err = Index::from_column(&Column::datetime(vec![NAT])).unwrap_err();
-    assert!(err.to_string().contains("without NaT"));
+    let err = Index::from_column(&{ let values = vec![NAT]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }).unwrap_err();
+    assert!(matches!(err, crate::VolasError::Value(message) if message.contains("datetime column containing volas.NA")));
 }
 
 #[test]
@@ -58,11 +58,9 @@ fn take_rechecks_labels_before_constructing_a_frame() {
     let invalid = [&[1usize, 0][..], &[0, 0], &[9]];
     for positions in invalid {
         assert!(datetime.index().take(positions).is_err());
-        assert!(datetime.take(positions).is_err());
-        assert!(datetime.take_data(positions).is_err());
-        assert!(datetime.select_rows(positions, &NoReplay).is_err());
+        assert!(datetime.take_in_budget(positions, &mut crate::MemoryBudget::host_default()).is_err());
     }
-    assert!(datetime.take(&[0, 2]).unwrap().index().is_strict_datetime());
+    assert!(datetime.take_in_budget(&[0, 2], &mut crate::MemoryBudget::host_default()).unwrap().index().is_strict_datetime());
     assert!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().take(&[0, 0]).is_err());
     let string = Index::new(None, IndexKind::Str(["a", "b"].into_iter().collect())).unwrap();
     assert!(string.take(&[0, 0]).is_err());
@@ -118,14 +116,14 @@ fn range_extension_checks_overflow_without_mutating() {
 #[test]
 fn contiguous_slices_inherit_valid_labels_and_clamp_bounds() {
     let datetime = Index::new(None, IndexKind::Datetime(vec![1, 2, 3].into(), Tz::Utc)).unwrap();
-    assert_eq!(datetime.slice(usize::MAX, 0).len(), 0);
-    assert_eq!(datetime.slice(0, usize::MAX), datetime);
-    assert!(datetime.slice(1, 0).is_strict_datetime());
+    assert_eq!(datetime.try_slice(usize::MAX, 0).unwrap().len(), 0);
+    assert_eq!(datetime.try_slice(0, usize::MAX).unwrap(), datetime);
+    assert!(datetime.try_slice(1, 0).unwrap().is_strict_datetime());
     let last = Index::new(None, IndexKind::Range { start: i64::MAX, len: 1 }).unwrap();
-    assert!(last.slice(1, 1).is_empty());
-    assert!(last.slice(usize::MAX, 0).is_empty());
+    assert!(last.try_slice(1, 1).unwrap().is_empty());
+    assert!(last.try_slice(usize::MAX, 0).unwrap().is_empty());
     let frame = frame(IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap();
-    assert!(frame.select_rows(&[usize::MAX, 0], &NoReplay).is_err());
+    assert!(frame.take_in_budget(&[usize::MAX, 0], &mut crate::MemoryBudget::host_default()).is_err());
 }
 
 #[test]
@@ -236,18 +234,15 @@ fn decreasing_string_prefix_does_not_hide_late_duplicate_labels() {
 }
 
 #[test]
-fn range_append_column_capacity_error_preserves_frame_and_caches() {
+fn range_append_column_capacity_error_preserves_frame() {
     let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap();
-    target.set_computed("x", std::sync::Arc::new("x".to_string()), crate::Reach { lookback: 0, resume: 0, continuation: 0, history: crate::History::Window }).unwrap();
     let before = target.clone();
     let result = target.append(&rows);
-    assert!(matches!(result, Err(VolasError::Overflow(_))), "{result:?}");
+    assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (1, 1));
-    assert!(std::sync::Arc::ptr_eq(target.index(), before.index()));
-    assert_eq!(target.has_stale_computed(), before.has_stale_computed());
-    assert_eq!(target.computed_since("x"), before.computed_since("x"));
+    assert!(target.index().ptr_eq(before.index()));
     assert_eq!(target.series("x").unwrap().len(), 1);
     assert_eq!(target.index().len(), target.series("x").unwrap().len());
 }
@@ -275,7 +270,7 @@ fn every_storage_capacity_returns_error_without_publication() {
     let columns = [
         Column::f64(vec![1.]), Column::f32(vec![1.]), Column::i64(vec![1]),
         Column::i32(vec![1]), Column::bool(vec![true]), Column::str(vec!["x".into()]),
-        Column::datetime(vec![1]), Column::i64_from_options([None]),
+        Column::datetime(vec![1]).unwrap(), Column::i64_from_options([None]),
         Column::bool_from_options([None]), Column::str_from_options([None]),
     ];
     for column in columns {
@@ -283,7 +278,7 @@ fn every_storage_capacity_returns_error_without_publication() {
         let before = target.clone();
         assert!(matches!(target.append(&rows), Err(VolasError::Memory(m)) if m.contains("physical memory")));
         assert!(target.equals(&before));
-        assert!(std::sync::Arc::ptr_eq(target.index(), before.index()));
+        assert!(target.index().ptr_eq(before.index()));
         assert_eq!(target.height(), target.index().len());
     }
 }
@@ -305,9 +300,9 @@ fn completing_partial_rows_admits_missing_column_capacity() {
     let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
     let target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap();
     let before = target.clone();
-    assert!(matches!(target.admit_data_rows(&rows), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+    assert!(matches!(target.admit_data_rows_in_budget(&rows, &mut crate::MemoryBudget::host_default()), Err(VolasError::Memory(m)) if m.contains("physical memory")));
     assert!(target.equals(&before));
-    assert!(std::sync::Arc::ptr_eq(target.index(), before.index()));
+    assert!(target.index().ptr_eq(before.index()));
 }
 
 #[test]

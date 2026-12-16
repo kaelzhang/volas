@@ -4,13 +4,12 @@ use std::collections::HashSet;
 use std::io::Write;
 
 use volas_core::numeric::i64_to_f64_exact;
-use volas_core::{Column, Result, StrBuffer, StrBufferBuilder, Validity};
+use volas_core::{
+    explicit_infinity, Column, FloatNaNMode, Result, StrBuffer, StrBufferBuilder, Validity,
+    BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
+};
 
 use crate::records::{vec_bytes, Live};
-use crate::BUFFER_OWNER;
-
-// The nullable layout holds a shared bitmap in addition to its word buffer.
-const VALIDITY_OWNER: u128 = (16 * size_of::<usize>()) as u128;
 
 enum Candidate {
     Pending,
@@ -24,7 +23,7 @@ impl Candidate {
     fn push_missing(&mut self) {
         match self {
             Self::Int { values, .. } => push_parsed(values, 0),
-            Self::Float(values) => push_parsed(values, f64::NAN),
+            Self::Float(values) => push_parsed(values, 0.0),
             Self::Bool(values) => push_parsed(values, false),
             Self::Pending | Self::Text => {}
         }
@@ -45,13 +44,13 @@ fn push_parsed<T>(values: &mut Result<Vec<T>>, value: T) {
     }
 }
 
-fn discard<T>(values: Result<Vec<T>>, live: &mut Live) -> Candidate {
+fn discard<T>(values: Result<Vec<T>>, live: &mut Live) -> Result<Candidate> {
     if let Ok(values) = values {
         let bytes = vec_bytes(&values);
         drop(values);
-        live.release(bytes);
+        live.release(bytes)?;
     }
-    Candidate::Text
+    Ok(Candidate::Text)
 }
 
 fn promote_integers(mut values: Vec<i64>, cells: &StrBuffer, na: &HashSet<String>) -> Vec<f64> {
@@ -60,8 +59,8 @@ fn promote_integers(mut values: Vec<i64>, cells: &StrBuffer, na: &HashSet<String
             *word as f64
         } else {
             let cell = cells.get(i);
-            if na.contains(cell) {
-                f64::NAN
+            if token_is_missing(cell, na) {
+                0.0
             } else if cell.trim_start().starts_with('-') {
                 -0.0
             } else {
@@ -80,7 +79,12 @@ fn promote_integers(mut values: Vec<i64>, cells: &StrBuffer, na: &HashSet<String
     unsafe { Vec::from_raw_parts(ptr.cast::<f64>(), len, capacity) }
 }
 
-fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candidate, bool, usize) {
+/// Match a decoded field before trimming it for numeric, boolean or date parsing.
+pub(super) fn token_is_missing(cell: &str, na: &HashSet<String>) -> bool {
+    cell.is_empty() || na.contains(cell)
+}
+
+fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> Result<(Candidate, bool, usize)> {
     let n = cells.len();
     let mut candidate = Candidate::Pending;
     let mut missing = false;
@@ -89,7 +93,7 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candid
         #[cfg(test)]
         tests::phase(tests::Phase::Classifying(i));
         // Missing markers match raw tokens. Only present numbers and booleans are trimmed.
-        if na.contains(cell) {
+        if token_is_missing(cell, na) {
             missing = true;
             dropped_bytes += cell.len();
             candidate.push_missing();
@@ -109,12 +113,12 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candid
                 } else if let Some(value) = prefix_exact.then(|| parse_float(token)).flatten() {
                     let mut values = match candidate {
                         Candidate::Int { values, .. } => values.map(|values| promote_integers(values, cells, na)),
-                        _ => candidate_values(live, n, i, f64::NAN, "CSV float values"),
+                        _ => candidate_values(live, n, i, 0.0, "CSV float values"),
                     };
                     push_parsed(&mut values, value);
                     Candidate::Float(values)
                 } else if let Candidate::Int { values, .. } = candidate {
-                    discard(values, live)
+                    discard(values, live)?
                 } else if let Some(value) = boolean_token(token) {
                     let mut values = candidate_values(live, n, i, false, "CSV boolean values");
                     push_parsed(&mut values, value);
@@ -128,19 +132,19 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candid
                     push_parsed(&mut values, value);
                     Candidate::Float(values)
                 }
-                None => discard(values, live),
+                None => discard(values, live)?,
             },
             Candidate::Bool(mut values) => match boolean_token(token) {
                 Some(value) => {
                     push_parsed(&mut values, value);
                     Candidate::Bool(values)
                 }
-                None => discard(values, live),
+                None => discard(values, live)?,
             },
             Candidate::Text => Candidate::Text,
         };
     }
-    (candidate, missing, dropped_bytes)
+    Ok((candidate, missing, dropped_bytes))
 }
 
 fn boolean_token(t: &str) -> Option<bool> {
@@ -160,11 +164,21 @@ fn parse_integer(token: &str) -> Option<i64> {
 }
 
 /// Integer literals must agree with the float's exact decimal expansion.
-/// Decimal and exponent literals use float precision, and only NA tokens are missing.
+/// Decimal and exponent literals use float precision, and finite decimal
+/// tokens that overflow `f64` fall back to text instead of becoming `±inf`.
+/// Only NA tokens are missing.
 pub(super) fn parse_float(t: &str) -> Option<f64> {
     #[cfg(test)]
     tests::record(tests::Numeric::Float, t);
-    let x = t.parse::<f64>().ok().filter(|x| !x.is_nan())?;
+    match t {
+        "1.#IND" | "1.#QNAN" => return Some(f64::NAN),
+        "-1.#IND" | "-1.#QNAN" => return Some(-f64::NAN),
+        _ => {}
+    }
+    let x = t.parse::<f64>().ok()?;
+    if x.is_infinite() && !explicit_infinity(t) {
+        return None;
+    }
     let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Some(x);
@@ -180,17 +194,21 @@ pub(super) fn parse_float(t: &str) -> Option<f64> {
 }
 
 fn token_validity(cells: &StrBuffer, na: &HashSet<String>, missing: bool, live: &mut Live) -> Result<Validity> {
+    input_validity(cells.len(), missing, live, cells.iter().map(|cell| !token_is_missing(cell, na)))
+}
+
+pub(super) fn input_validity(n: usize, missing: bool, live: &mut Live, bits: impl Iterator<Item = bool>) -> Result<Validity> {
     if !missing {
         return Ok(Validity::dense());
     }
-    let n = cells.len();
-    let bytes = n.div_ceil(64) as u128 * size_of::<u64>() as u128 + BUFFER_OWNER + VALIDITY_OWNER;
+    let bytes =
+        n.div_ceil(64) as u128 * size_of::<u64>() as u128 + BUFFER_OWNER_BYTES + VALIDITY_OWNER_BYTES;
     live.retain(n, bytes, "CSV validity")?;
-    Validity::from_valid_iter(n, cells.iter().map(|cell| !na.contains(cell)))
+    Validity::from_valid_iter(n, bits)
 }
 
 pub(super) fn infer_column_in_budget(
-    cells: StrBuffer, na: &HashSet<String>, live: &mut Live, raw_bytes: u128,
+    cells: StrBuffer, na: &HashSet<String>, mode: FloatNaNMode, live: &mut Live, raw_bytes: u128,
 ) -> Result<Column> {
     let n = cells.len();
     if n == 0 {
@@ -198,30 +216,36 @@ pub(super) fn infer_column_in_budget(
     }
     // A refused candidate retains its error while classification continues.
     // Text can still use the original buffer within the same budget.
-    let (candidate, missing, dropped_bytes) = classify(&cells, na, live);
+    let (candidate, missing, dropped_bytes) = classify(&cells, na, live)?;
     #[cfg(test)]
     tests::phase(tests::Phase::Materializing);
     let column = match candidate {
         Candidate::Int { values, .. } => {
             let values = values?;
             let valid = token_validity(&cells, na, missing, live)?;
-            live.retain(1, BUFFER_OWNER, "CSV integer buffer owner")?;
+            live.retain(1, BUFFER_OWNER_BYTES, "CSV integer buffer owner")?;
             Column::i64_with(values, valid)?
         }
         Candidate::Float(values) => {
             let values = values?;
-            live.retain(1, BUFFER_OWNER, "CSV float buffer owner")?;
-            Column::f64(values)
+            let present = || cells.iter().zip(&values).map(|(cell, &x)| {
+                !token_is_missing(cell, na) && !mode.is_na(x)
+            });
+            let needs_mask = missing || (mode == FloatNaNMode::AsNA && present().any(|valid| !valid));
+            let valid = input_validity(n, needs_mask, live, present())?;
+            live.retain(1, BUFFER_OWNER_BYTES, "CSV float buffer owner")?;
+            Column::f64_with(values, valid)?
         }
         Candidate::Pending => {
-            let values = candidate_values(live, n, n, f64::NAN, "CSV float values")?;
-            live.retain(1, BUFFER_OWNER, "CSV float buffer owner")?;
-            Column::f64(values)
+            let valid = token_validity(&cells, na, missing, live)?;
+            let values = candidate_values(live, n, n, 0.0, "CSV float values")?;
+            live.retain(1, BUFFER_OWNER_BYTES, "CSV float buffer owner")?;
+            Column::f64_with(values, valid)?
         }
         Candidate::Bool(values) => {
             let values = values?;
             let valid = token_validity(&cells, na, missing, live)?;
-            live.retain(1, BUFFER_OWNER, "CSV boolean buffer owner")?;
+            live.retain(1, BUFFER_OWNER_BYTES, "CSV boolean buffer owner")?;
             Column::bool_with(values, valid)?
         }
         Candidate::Text => {
@@ -230,7 +254,7 @@ pub(super) fn infer_column_in_budget(
                 return Column::from_str_buffer(cells, valid);
             }
             let payload = cells.buffers().1.len() - dropped_bytes;
-            let bytes = (n as u128 + 1) * size_of::<i64>() as u128 + payload as u128 + 2 * BUFFER_OWNER;
+            let bytes = (n as u128 + 1) * size_of::<i64>() as u128 + payload as u128 + 2 * BUFFER_OWNER_BYTES;
             live.retain(n, bytes, "CSV rewritten text")?;
             let mut rewritten = StrBufferBuilder::try_with_capacities(n, payload)?;
             for (i, cell) in cells.iter().enumerate() {
@@ -240,7 +264,7 @@ pub(super) fn infer_column_in_budget(
         }
     };
     drop(cells);
-    live.release(raw_bytes);
+    live.release(raw_bytes)?;
     Ok(column)
 }
 
@@ -248,7 +272,7 @@ pub(super) fn infer_column_in_budget(
 mod tests {
     use std::cell::RefCell;
 
-    use crate::{build_na_set, infer_column, ReadCsvOptions};
+    use crate::read::{build_na_set, infer_column, ReadCsvOptions};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Phase {

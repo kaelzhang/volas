@@ -12,6 +12,8 @@ peak is read.
   (``proc_reset_footprint_interval``), after allocator pressure relief.
   The measurement launchers disable the medium zone at process startup so
   freed medium-zone pages cannot be reused invisibly to the footprint ledger.
+  They also use one malloc magazine so warmed small allocations can be reused
+  across CPU migrations.
 - Linux: ``VmHWM`` from ``/proc/self/status`` after writing ``5`` to
   ``/proc/self/clear_refs``, which resets it to the current ``VmRSS``. Trim
   allocator caches before the reset when libc provides ``malloc_trim``.
@@ -27,6 +29,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 import ctypes
+from functools import cache
 import os
 import subprocess
 import sys
@@ -44,6 +47,13 @@ def measuring_child_env(overrides: dict[str, str] | None = None) -> dict[str, st
         # result is resident. The large allocator releases its cached pages
         # under pressure relief, so allocation and writes can be measured.
         env["MallocMediumZone"] = "0"
+        # The warm-up and measured call can run on different CPUs. Share the
+        # warmed tiny allocations instead of faulting pages in a new magazine.
+        env["MallocMaxMagazines"] = "1"
+        # Allocations of at most 256 bytes go to the nano zone, which keeps
+        # per-CPU slabs that the magazine limit does not cover; route them to
+        # the tiny zone so a CPU change cannot fault a cold 16 KiB slab.
+        env["MallocNanoZone"] = "0"
     return env
 
 
@@ -82,16 +92,49 @@ def _status() -> str:
         return status.read()
 
 
-def _darwin_usage() -> tuple[int, int]:
-    """(current, interval maximum) physical footprint."""
-    usage = _Usage()
-    proc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    pid_rusage = getattr(proc, "proc_pid_rusage", None)
-    if pid_rusage is None:
-        raise OSError("proc_pid_rusage is unavailable")
-    if pid_rusage(os.getpid(), 4, ctypes.byref(usage)) != 0:
-        raise OSError("proc_pid_rusage failed")
-    return usage.f7, usage.f33  # ri_phys_footprint, ri_interval_max_phys_footprint
+class _DarwinFootprint:
+    def __init__(self) -> None:
+        proc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        self.read_usage = getattr(proc, "proc_pid_rusage", None)
+        if self.read_usage is None:
+            raise OSError("proc_pid_rusage is unavailable")
+        self.read_usage.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+        self.reset = getattr(proc, "proc_reset_footprint_interval", None)
+        if self.reset is None:
+            raise OSError("proc_reset_footprint_interval is unavailable")
+        self.reset.argtypes = (ctypes.c_int,)
+        libc = ctypes.CDLL(None)
+        self.pressure_relief = getattr(libc, "malloc_zone_pressure_relief", None)
+        if self.pressure_relief is None:
+            raise OSError("malloc_zone_pressure_relief is unavailable")
+        self.pressure_relief.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+        self.pressure_relief.restype = ctypes.c_size_t
+        self.usage = _Usage()
+        self.usage_ptr = ctypes.byref(self.usage)
+
+    def _sample(self) -> None:
+        if self.read_usage(self.pid, 4, self.usage_ptr) != 0:
+            raise OSError("proc_pid_rusage failed")
+
+    def begin(self) -> int:
+        self.pid = os.getpid()
+        # Bind and touch the sampler before resetting the ledger. Binding
+        # libproc anew on the closing read can fault a malloc page itself.
+        self._sample()
+        self.pressure_relief(None, 0)
+        if self.reset(self.pid) != 0:
+            raise OSError("proc_reset_footprint_interval failed")
+        self._sample()
+        return self.usage.f7  # ri_phys_footprint
+
+    def peak(self) -> int:
+        self._sample()
+        return self.usage.f33  # ri_interval_max_phys_footprint
+
+
+@cache
+def _darwin_footprint() -> _DarwinFootprint:
+    return _DarwinFootprint()
 
 
 # How far VmHWM may stay above VmRSS right after a reset that took: the pages
@@ -129,18 +172,7 @@ def begin_interval() -> int:
     if sys.platform == "darwin":
         if os.environ.get("MallocMediumZone") != "0":
             raise OSError("interval peak measurement requires MallocMediumZone=0 at process startup")
-        libc = ctypes.CDLL(None)
-        pressure_relief = getattr(libc, "malloc_zone_pressure_relief", None)
-        if pressure_relief is None:
-            raise OSError("malloc_zone_pressure_relief is unavailable")
-        pressure_relief(None, ctypes.c_size_t(0))
-        proc = ctypes.CDLL("/usr/lib/libproc.dylib")
-        reset = getattr(proc, "proc_reset_footprint_interval", None)
-        if reset is None:
-            raise OSError("proc_reset_footprint_interval is unavailable")
-        if reset(os.getpid()) != 0:
-            raise OSError("proc_reset_footprint_interval failed")
-        return _darwin_usage()[0]
+        return _darwin_footprint().begin()
     if sys.platform.startswith("linux"):
         libc = ctypes.CDLL(None)
         trim = getattr(libc, "malloc_trim", None)
@@ -153,7 +185,7 @@ def begin_interval() -> int:
 def interval_peak_bytes(baseline_bytes: int) -> int:
     """How far the peak rose above ``baseline_bytes`` since ``begin_interval``."""
     if sys.platform == "darwin":
-        return _darwin_usage()[1] - baseline_bytes
+        return _darwin_footprint().peak() - baseline_bytes
     if sys.platform.startswith("linux"):
         return status_bytes(_status(), "VmHWM") - baseline_bytes
     raise OSError(f"no resettable process peak on {sys.platform}")

@@ -52,7 +52,7 @@ def _frame(n: int = 10) -> volas.DataFrame:
 def test_a_lookback_no_frame_can_hold_is_refused_at_binding(directive):
     df = _frame()
     for use in (lambda: volas.directive_lookback(directive), lambda: df.exec(directive), lambda: df[directive]):
-        with pytest.raises(volas.DirectiveValueError, match='more rows before its first value than a frame can hold'):
+        with pytest.raises(volas.DirectiveValueError, match='needs a lookback larger than a frame can hold'):
             use()
     assert df.columns == ['open', 'high', 'low', 'close', 'volume']
 

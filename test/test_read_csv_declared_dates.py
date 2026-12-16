@@ -40,11 +40,16 @@ def test_parse_dates_keeps_missing_and_parses_present_tokens():
     (["1704067200000000001", "1704067200000000500.0"], "ns", [1704067200000000001, 1704067200000000500]),
     (["1704067200.123456789", "1704067200.5"], "s", [1704067200123456789, 1704067200500000000]),
     (["1704067200250", "1.7040672005e12"], "ms", [1704067200250000000, 1704067200500000000]),
-    (["-1.5", "0.0000000005"], "s", [-1500000000, 0]),
+    (["-1.5", "0.0000000000"], "s", [-1500000000, 0]),
 ])
 def test_epoch_tokens_are_read_exactly(tokens, unit, want):
     df = _read("ts,x\n" + "".join(f"{t},{i}\n" for i, t in enumerate(tokens)), index_col="ts", date_unit=unit)
     assert _ns(df) == want
+
+
+def test_epoch_token_with_nonzero_sub_nanosecond_raises_precision_loss():
+    with pytest.raises(volas.PrecisionLossError):
+        _read("ts,x\n0.0000000005,0\n", index_col="ts", date_unit="s")
 
 
 @pytest.mark.parametrize("token", ["9223372036854775808", "1e400", "-9223372036854775808"])
@@ -63,7 +68,7 @@ def test_missing_epoch_token_is_nat():
     text = "ts,x\n1,1\nNA,2\n"
     column = volas.to_datetime(_read(text)["ts"], unit="s")
     assert column.to_numpy().view("i8").tolist() == [10**9, -(2**63)]
-    with pytest.raises(ValueError, match="without NaT"):
+    with pytest.raises(ValueError, match="a missing label has no datetime representation"):
         _read(text, index_col="ts", date_unit="s")
 
 

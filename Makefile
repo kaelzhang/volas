@@ -14,7 +14,7 @@ BUILD_ENV = $(PYTHON) "$(BUILD_DRIVER)" --
 PY_PREFIX = $(shell $(PYTHON) -c "import sys; print(sys.prefix)")
 MATURIN_DEVELOP_ENV = VIRTUAL_ENV="$(PY_PREFIX)" CONDA_PREFIX="$(PY_PREFIX)"
 
-.PHONY: release help install install-rust build build-pkg build-ext clean test test-quick count-indicators coverage coverage-html audit-harness audit-harness-release audit-harness-checked docs benchmark perf-ab asm-diff asm-diff-update hot-asm hot-asm-check hot-asm-update x86-fma-check anime-fonts anime lint types fix fmt check cargo-test cargo-publish upload publish bump dev ci
+.PHONY: release help install install-rust build build-pkg build-ext clean test test-quick count-indicators coverage coverage-html audit-harness audit-harness-release audit-harness-checked docs benchmark perf-ab asm-diff asm-diff-update hot-asm hot-asm-check hot-asm-update x86-fma-check anime-fonts anime lint types fix fmt check cargo-test miri cargo-publish upload publish bump dev ci
 
 # Both local provisioning and CI read the repository pins through one reader.
 RUST_TOOLCHAIN = $(shell $(PYTHON) scripts/check_toolchain.py --value rust)
@@ -268,7 +268,7 @@ lint:
 	@echo "\033[1m>> Running mypy (package)... <<\033[0m"
 	@$(PYTHON) -m mypy volas
 	@echo "\033[1m>> Running cargo clippy (warnings are errors)... <<\033[0m"
-	@$(BUILD_ENV) cargo clippy --workspace --all-targets -- -D warnings
+	@$(PYTHON) "$(BUILD_DRIVER)" --rust-checks test_work -- cargo clippy --workspace --all-targets -- -D warnings
 	@echo "\033[1m>> Checking that no PyO3 Vec extraction reserves a declared length... <<\033[0m"
 	@$(BUILD_ENV) $(PYTHON) scripts/check_sequence_extraction.py
 
@@ -306,8 +306,19 @@ check:
 
 # Run the workspace tests and the standalone PyO3 metadata test.
 cargo-test:
-	$(BUILD_ENV) cargo test --workspace --exclude volas-python
+	$(PYTHON) "$(BUILD_DRIVER)" --rust-checks test_work -- cargo test --workspace --exclude volas-python
 	$(BUILD_ENV) cargo test -p volas-python --test dlpack_metadata
+
+# Run Miri over the core buffer and history proof tests (Stacked Borrows and Tree Borrows).
+# Fails loudly if the nightly toolchain or miri component is not installed.
+miri:
+	@cargo +nightly miri --version >/dev/null 2>&1 || { \
+		echo "error: 'make miri' requires the Rust nightly toolchain with the miri component (install via: rustup toolchain install nightly --component miri)" >&2; \
+		exit 1; \
+	}
+	cargo +nightly miri test -p volas-core --lib buffer::
+	cargo +nightly miri test -p volas-core --lib dataframe::history::proof
+	MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly miri test -p volas-core --lib buffer::
 
 # Releases have one publish path: pushing a version tag (`make bump`) runs
 # .github/workflows/release.yml, which builds every wheel and the sdist and publishes
@@ -357,8 +368,8 @@ bump:
 # Development workflow: build and fast test (no coverage) for a tight inner loop.
 dev: build test-quick
 
-# Full CI check: lint, then the full suite with the combined coverage report.
-ci: lint test
+# Full CI check: lint, full suite with combined coverage, and Miri UB checks.
+ci: lint test miri
 
 # Show the main verification commands and the release performance protocol.
 help:

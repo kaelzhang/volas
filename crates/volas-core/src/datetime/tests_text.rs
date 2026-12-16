@@ -92,7 +92,7 @@ fn csv_text_carries_the_offset_of_an_aware_instant() {
 
 #[test]
 fn epoch_text_is_read_exactly() {
-    let ns = |t: &str, u: &str| epoch_text_to_ns(t, u).unwrap();
+    let ns = |t: &str, u: &str| epoch_text_to_ns(t, EpochUnit::parse(u).unwrap()).unwrap();
     assert_eq!(ns("1704067200.123456789", "s"), 1_704_067_200_123_456_789);
     assert_eq!(ns(" +1704067200000000500.0 ", "ns"), 1_704_067_200_000_000_500);
     assert_eq!(ns("1.7040672005e12", "ms"), 1_704_067_200_500_000_000);
@@ -100,35 +100,41 @@ fn epoch_text_is_read_exactly() {
     assert_eq!(ns(".5", "us"), 500);
     assert_eq!(ns("5.", "us"), 5_000);
     assert_eq!(ns("0.000", "s"), 0);
-    // ties to even; a non-zero tail past the kept digits breaks a tie upward
-    assert_eq!(ns("0.0000000005", "s"), 0);
-    assert_eq!(ns("0.0000000015", "s"), 2);
-    assert_eq!(ns("0.0000000005000000000000000000000000000000001", "s"), 1);
-    assert_eq!(ns("1e-400", "s"), 0);
+    // trailing zeros past nanoseconds are exact; nonzero sub-nanosecond digits raise PrecisionLoss
+    assert_eq!(ns("0.000000000000", "s"), 0);
+    assert_eq!(ns("0e-400", "s"), 0);
+    for t in [
+        "0.0000000005",
+        "0.0000000015",
+        "0.0000000005000000000000000000000000000000001",
+        "1e-400",
+    ] {
+        assert!(matches!(epoch_text_to_ns(t, EpochUnit::Seconds), Err(VolasError::PrecisionLoss(_))), "{t}");
+    }
     for t in ["inf", "nan", "", "-", "1e", "1.2.3", "2024-01-01", "+-1", "1e5.5"] {
-        assert!(matches!(epoch_text_to_ns(t, "s"), Err(VolasError::Value(_))), "{t}");
+        assert!(matches!(epoch_text_to_ns(t, EpochUnit::Seconds), Err(VolasError::Value(_))), "{t}");
     }
     for t in ["9223372036854775808", "1e400", "-9223372036854775808", "1000000000000000000000000000000000000000"] {
-        assert!(matches!(epoch_text_to_ns(t, "ns"), Err(VolasError::Overflow(_))), "{t}");
+        assert!(matches!(epoch_text_to_ns(t, EpochUnit::Nanoseconds), Err(VolasError::Overflow(_))), "{t}");
     }
-    assert!(matches!(epoch_text_to_ns("1", "D"), Err(VolasError::Value(_))));
+    assert!(matches!(EpochUnit::parse("D"), Err(VolasError::Value(_))));
 }
 
 #[test]
 fn one_exact_float_epoch_rule() {
-    assert_eq!(epoch_to_ns_f64(1_704_067_200.000_001, "s").unwrap(), 1_704_067_200_000_000_954);
-    assert_eq!(epoch_to_ns_f64(1_577_836_800.25, "s").unwrap(), 1_577_836_800_250_000_000);
-    assert_eq!(epoch_to_ns_f64(-1.5, "s").unwrap(), -1_500_000_000);
+    assert_eq!(epoch_float_to_ns(1_704_067_200.000_001, EpochUnit::Seconds).unwrap(), 1_704_067_200_000_000_954);
+    assert_eq!(epoch_float_to_ns(1_577_836_800.25, EpochUnit::Seconds).unwrap(), 1_577_836_800_250_000_000);
+    assert_eq!(epoch_float_to_ns(-1.5, EpochUnit::Seconds).unwrap(), -1_500_000_000);
     // ties go to even
-    assert_eq!(epoch_to_ns_f64(0.5, "ns").unwrap(), 0);
-    assert_eq!(epoch_to_ns_f64(1.5, "ns").unwrap(), 2);
-    assert_eq!(epoch_to_ns_f64(-2.5, "ns").unwrap(), -2);
-    assert_eq!(epoch_to_ns_f64(-0.0, "s").unwrap(), 0);
-    assert_eq!(epoch_to_ns_f64(f64::MIN_POSITIVE / 4.0, "s").unwrap(), 0); // subnormal
-    assert_eq!(epoch_to_ns_f64(1e-300, "s").unwrap(), 0);
-    assert_eq!(epoch_to_ns_f64(4.0e12, "us").unwrap(), 4 * 10_i64.pow(15));
-    assert!(epoch_to_ns_f64(1e300, "s").is_err());
-    assert!(epoch_to_ns_f64(9.3e9, "s").is_err());
+    assert_eq!(epoch_float_to_ns(0.5, EpochUnit::Nanoseconds).unwrap(), 0);
+    assert_eq!(epoch_float_to_ns(1.5, EpochUnit::Nanoseconds).unwrap(), 2);
+    assert_eq!(epoch_float_to_ns(-2.5, EpochUnit::Nanoseconds).unwrap(), -2);
+    assert_eq!(epoch_float_to_ns(-0.0, EpochUnit::Seconds).unwrap(), 0);
+    assert_eq!(epoch_float_to_ns(f64::MIN_POSITIVE / 4.0, EpochUnit::Seconds).unwrap(), 0); // subnormal
+    assert_eq!(epoch_float_to_ns(1e-300, EpochUnit::Seconds).unwrap(), 0);
+    assert_eq!(epoch_float_to_ns(4.0e12, EpochUnit::Microseconds).unwrap(), 4 * 10_i64.pow(15));
+    assert!(epoch_float_to_ns(1e300, EpochUnit::Seconds).is_err());
+    assert!(epoch_float_to_ns(9.3e9, EpochUnit::Seconds).is_err());
 }
 
 #[test]
@@ -159,7 +165,7 @@ fn a_time_unit_count_past_the_wide_range_is_an_overflow_not_a_wrapped_instant() 
         assert!(overflow(datetime64_to_ns(value, unit, count)), "{value} {count}{unit}");
     }
     assert!(overflow(timedelta64_to_ns(i64::MAX, "W", 1_000_000)));
-    assert!(overflow(datetime64_values_to_ns([0, i64::MAX].into_iter(), "W", 1_000_000).map(|v| v[0])));
+    assert!(overflow(datetime64_to_ns(i64::MAX, "W", 1_000_000)));
     // a unit multiple is positive
     for count in [0, -1] {
         for unit in ["s", "Y", "M"] {
@@ -170,4 +176,68 @@ fn a_time_unit_count_past_the_wide_range_is_an_overflow_not_a_wrapped_instant() 
     assert_eq!(datetime64_to_ns(2, "W", 2).unwrap(), 4 * 604_800 * 1_000_000_000);
     assert_eq!(datetime64_to_ns(1, "Y", 2).unwrap(), parse_ns("1972-01-01").unwrap());
     assert_eq!(timedelta64_to_ns(-3, "h", 2).unwrap(), -6 * 3_600 * 1_000_000_000);
+}
+
+#[test]
+fn locate_ns_in_tz_places_sub_nanosecond_text_on_the_grid() {
+    let base = parse_ns("2024-01-01 00:00:05.123456789").unwrap();
+    assert_eq!(locate_ns_in_tz("2024-01-01 00:00:05.123456789", &Tz::Utc).unwrap(), TextInstant::Exact(base));
+    assert_eq!(locate_ns_in_tz("2024-01-01 00:00:05.123456789000", &Tz::Utc).unwrap(), TextInstant::Exact(base));
+    assert_eq!(
+        locate_ns_in_tz("2024-01-01 00:00:05.1234567895", &Tz::Utc).unwrap(),
+        TextInstant::Between { floor: base, ceil: base + 1 },
+    );
+    assert_eq!(
+        locate_ns_in_tz("2024-01-01 00:00:05.1234567890001", &Tz::Utc).unwrap(),
+        TextInstant::Between { floor: base, ceil: base + 1 },
+    );
+    // offset-aware and named-tz localization preserve floor/ceil spacing
+    let p8 = Tz::parse("+08:00").unwrap();
+    assert_eq!(
+        locate_ns_in_tz("2024-01-01 08:00:05.1234567895+08:00", &Tz::Naive).unwrap(),
+        TextInstant::Between { floor: base, ceil: base + 1 },
+    );
+    assert_eq!(
+        locate_ns_in_tz("2024-01-01 08:00:05.1234567895", &p8).unwrap(),
+        TextInstant::Between { floor: base, ceil: base + 1 },
+    );
+    // parse_ns_in_tz keeps rejecting nonzero sub-nanosecond digits and accepting trailing zeros
+    assert_eq!(parse_ns_in_tz("2024-01-01 00:00:05.123456789000", &Tz::Utc).unwrap(), base);
+    assert!(matches!(
+        parse_ns_in_tz("2024-01-01 00:00:05.1234567895", &Tz::Utc),
+        Err(VolasError::PrecisionLoss(_)),
+    ));
+    // pre-1970 instants: floor/ceil on the signed grid (not truncation toward zero)
+    let pre = parse_ns("1969-12-31 23:59:59.123456789").unwrap();
+    assert_eq!(pre, -876_543_211);
+    assert_eq!(
+        locate_ns_in_tz("1969-12-31 23:59:59.1234567895", &Tz::Utc).unwrap(),
+        TextInstant::Between { floor: -876_543_211, ceil: -876_543_210 },
+    );
+    assert_eq!(
+        locate_ns_in_tz("1969-12-31 23:59:59.0000000005", &Tz::Utc).unwrap(),
+        TextInstant::Between { floor: -1_000_000_000, ceil: -999_999_999 },
+    );
+    assert_eq!(
+        locate_ns_in_tz("1969-12-31 23:59:59.9999999995", &Tz::Utc).unwrap(),
+        TextInstant::Between { floor: -1, ceil: 0 },
+    );
+    // int64 range edges
+    assert_eq!(
+        locate_ns_in_tz("1677-09-21 00:12:43.1452241935", &Tz::Utc).unwrap(),
+        TextInstant::Between { floor: i64::MIN + 1, ceil: i64::MIN + 2 },
+    );
+    assert_eq!(
+        locate_ns_in_tz("1677-09-21 00:12:43.1452241925", &Tz::Utc).unwrap(),
+        TextInstant::BeforeFirst,
+    );
+    assert_eq!(
+        locate_ns_in_tz("2262-04-11 23:47:16.8547758065", &Tz::Utc).unwrap(),
+        TextInstant::Between { floor: i64::MAX - 1, ceil: i64::MAX },
+    );
+    assert_eq!(
+        locate_ns_in_tz("2262-04-11 23:47:16.8547758075", &Tz::Utc).unwrap(),
+        TextInstant::AfterLast,
+    );
+    assert!(matches!(locate_ns_in_tz("not-a-date", &Tz::Utc), Err(VolasError::Value(_))));
 }

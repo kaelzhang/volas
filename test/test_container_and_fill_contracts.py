@@ -7,13 +7,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from volas import DataFrame, Timestamp
+from volas import DataFrame, Timestamp, errors
 
 
 @pytest.mark.parametrize(("operation", "error", "message"), [
     (lambda df: df.quantile(99), ValueError, "q must be in"),
     (lambda df: df.rank(method="bogus"), ValueError, "method"),
-    (lambda df: df.rank(na_option="bogus"), ValueError, "na_option"),
+    (lambda df: df.rank(na_option="bogus"), TypeError, "na_option"),
     (lambda df: df.isin(123), TypeError, "list|sequence|iterable"),
     (lambda df: df.replace(object(), object()), TypeError, ".+"),
     (lambda df: df.rolling(2).quantile(99), ValueError, "q must be in"),
@@ -124,7 +124,7 @@ def fill(obj, operation, value, keep, replace):
 @pytest.mark.parametrize("operation", ["where", "mask", "fillna"])
 @pytest.mark.parametrize(("value", "expected"), [(2.0**-35 + 1, 2.0**-35 + 1), (1e40, 1e40), (2**24 + 1, 16777217.0)])
 def test_series_fill_promotes_typed_operand(operation, value, expected):
-    frame = DataFrame({"x": np.array([np.nan], dtype=np.float32), "v": [value]})
+    frame = DataFrame({"x": np.ma.array([np.nan], dtype=np.float32, mask=[True]), "v": [value]})
     cond = DataFrame({"keep": [False], "replace": [True]})
     result = fill(frame["x"], operation, frame["v"], cond["keep"], cond["replace"])
     assert result.dtype == "float64"
@@ -146,12 +146,12 @@ def test_frame_limit_zero_leaves_nullable_dtype_and_values_intact():
 def test_fill_rejects_integer_that_only_fits_float64_exactly(is_series, operation, make_value):
     # The 25th significant bit fits float64 and cannot fit float32.
     big = (1 << 63) + (1 << 39)
-    frame = DataFrame({"x": np.array([np.nan], dtype=np.float32)})
+    frame = DataFrame({"x": np.ma.array([np.nan], dtype=np.float32, mask=[True])})
     keep = DataFrame({"x": [False]})
     replace = DataFrame({"x": [True]})
     obj, keep, replace = (frame["x"], keep["x"], replace["x"]) if is_series else (frame, keep, replace)
     value = make_value(big)
-    with pytest.raises(TypeError, match=rf"{value} is not exactly representable as float32"):
+    with pytest.raises(ValueError, match=rf"{value} is not exactly representable as float32"):
         fill(obj, operation, value, keep, replace)
     filled = fill(obj, operation, 2**64, keep, replace)
     filled = filled if is_series else filled["x"]
@@ -169,13 +169,20 @@ def test_numpy_datetime_fill_preserves_timestamp_instant(target, dtype, zone):
     frame = DataFrame({"x": [Timestamp("2020-01-01"), None]})
     # Sub-microsecond digits also expose the naive datetime conversion fallback.
     stamp = Timestamp("2020-01-02 09:30:00.000001456", tz=zone)
-    options = {"dtype": dtype, "na_value": stamp} if dtype else {"na_value": stamp}
-    if target == "exec":
-        result = frame.exec("x", **options)
-    elif target == "series":
-        result = frame["x"].to_numpy(**options)
-    else:
-        result = frame.to_numpy(**options).ravel()
+    def export(fill):
+        options = {"dtype": dtype, "na_value": fill} if dtype else {"na_value": fill}
+        if target == "exec":
+            return frame.exec("x", **options)
+        if target == "series":
+            return frame["x"].to_numpy(**options)
+        return frame.to_numpy(**options).ravel()
+
+    if dtype == "datetime64[us]":
+        with pytest.raises(errors.PrecisionLossError, match="na_value is not exactly representable") as ei:
+            export(stamp)
+        assert isinstance(ei.value, ValueError)
+        stamp = Timestamp("2020-01-02 09:30:00.000001", tz=zone)
+    result = export(stamp)
     assert result[1] == np.datetime64(stamp.value, "ns").astype(dtype or "datetime64[ns]")
 
 
@@ -274,11 +281,16 @@ def test_row_equality_compares_values_and_ignores_row_label():
 
 
 @pytest.mark.parametrize("value", [2**53 + 1, "a", Timestamp("2020-01-01")])
-def test_row_numpy_error_names_column_and_suggests_row_access(value):
+def test_row_numpy_default_keeps_each_value(value):
     row = DataFrame({"first": [1], "problem": [value]}).iloc[0]
-    with pytest.raises(TypeError, match=r'"problem".*to_dict\(\)') as exc:
-        row.to_numpy()
-    assert "dtype=" not in str(exc.value)
+    result = row.to_numpy()
+    assert result.shape == (2,)
+    assert result[0] == 1 and result[1] == row.to_dict()["problem"]
+    if isinstance(value, int):
+        assert result.dtype == np.int64
+    else:
+        assert result.dtype == object
+        assert type(result[0]) is int and type(result[1]) is type(value)
 
 
 @pytest.mark.parametrize(("values", "smallest"), [([2, 1], 1), (["b", "a"], "a")])
@@ -297,7 +309,7 @@ def test_float32_clip_promotes_for_inexact_integer_bound():
 
 def test_clip_rejects_inexact_float64_bound():
     frame = DataFrame({"x": [0.0]})
-    with pytest.raises(TypeError, match="9007199254740993 is not exactly representable as float64"):
+    with pytest.raises(ValueError, match="9007199254740993 is not exactly representable as float64"):
         frame.clip(lower=2**53 + 1)
 
 
@@ -351,9 +363,9 @@ def test_row_equality_is_independent_of_column_order():
 
 
 def test_wide_integer_fill_preserves_exact_value_in_float64():
-    series = DataFrame({"x": [np.nan]})["x"]
+    series = DataFrame({"x": np.ma.array([np.nan], mask=[True])})["x"]
     assert series.fillna(2**64).to_list() == [float(2**64)]
-    frame = DataFrame({"x": [np.nan]})
+    frame = DataFrame({"x": np.ma.array([np.nan], mask=[True])})
     assert frame.fillna(2**64)["x"].to_list() == [float(2**64)]
 
 
@@ -395,14 +407,14 @@ def test_wide_integer_fill_reads_index_once():
             return 2**64
 
     value = IndexOnce()
-    frame = DataFrame({"x": np.array([np.nan], dtype=np.float32)})
+    frame = DataFrame({"x": np.ma.array([np.nan], dtype=np.float32, mask=[True])})
     assert frame.fillna(value)["x"].to_list() == [float(2**64)]
     assert value.calls == 1
 
 
 def test_all_false_series_assignment_rejects_fraction_for_integer():
     series = DataFrame({"x": [1]})["x"]
-    with pytest.raises(TypeError):
+    with pytest.raises(errors.PrecisionLossError):
         operator.setitem(series, [False], 2.5)
     assert series.to_list() == [1]
 
@@ -480,10 +492,11 @@ def test_masked_scalar_cannot_name_a_series_label():
     assert str(series_error.value) == str(frame_error.value)
 
 
-def test_float_nan_fill_preserves_nullable_integer():
+def test_na_fill_preserves_nullable_integer():
     from volas import NA
 
     series = DataFrame({"x": [1, None]})["x"]
-    result = series.fillna(float("nan"))
+    result = series.fillna(NA)
     assert result.dtype == "int64"
-    assert result.to_list() == [1, NA]
+    assert result.iloc[0] == 1
+    assert result.iloc[1] is NA

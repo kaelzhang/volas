@@ -402,7 +402,7 @@ def test_adaptive_kama_ppo_keeps_its_decaying_ratio():
     assert_ratio({'close': tiny}, 'ppo:2,3,6', {16: expected, len(tiny) - 1: expected})
 
     # Mid-decay missing rows are skipped without disturbing the carried scale or ratio.
-    with_gap = [1.0, 2.0, 2.0] + [0.0] * 1200 + [float('nan')] + [0.0] * 296
+    with_gap = [1.0, 2.0, 2.0] + [0.0] * 1200 + [None] + [0.0] * 296
     assert_ratio({'close': with_gap}, 'ppo:2,3,6', {len(with_gap) - 1: expected})
 
     # A long-period KAMA decays while an ordinary price still sits in its volatility window;
@@ -430,5 +430,5 @@ def test_adaptive_mama_ppo_keeps_the_slow_average_through_decay():
     assert_ratio({'close': subnormal}, 'ppo:1,5,7', {40: -100.0, len(subnormal) - 1: -100.0})
 
     # Mid-decay missing rows are skipped without disturbing the carried MAMA scale.
-    with_gap = [1.0] * 40 + [0.0] * 1200 + [float('nan')] + [0.0] * 200
+    with_gap = [1.0] * 40 + [0.0] * 1200 + [None] + [0.0] * 200
     assert_ratio({'close': with_gap}, 'ppo:1,5,7', {len(with_gap) - 1: -100.0})

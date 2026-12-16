@@ -1,6 +1,7 @@
 [package]
 name = "volas-directive"
-description = "The volas directive engine: parser, AST, and executor"
+description = "Internal sub-crate of volas: directive engine (parser, AST, and executor)"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,12 +9,19 @@ authors.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+exclude = [
+    "tests/cache_transaction.rs",
+    "tests/live_checkpoint_cost.rs",
+    "tests/owner_gates.rs",
+]
 
 [dependencies]
-volas-numeric = { workspace = true }
 volas-core = { workspace = true }
 volas-compute = { workspace = true }
 volas-time = { workspace = true }
 
 [dev-dependencies]
-volas-numeric = { workspace = true, features = ["test-work"] }
+volas-numeric = { workspace = true }
+
+[lints]
+workspace = true

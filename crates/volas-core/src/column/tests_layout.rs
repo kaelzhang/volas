@@ -25,7 +25,7 @@ fn a_checked_constructor_rejects_a_mask_of_another_length() {
 #[test]
 fn a_frame_rejects_a_column_whose_mask_does_not_cover_it() {
     // Crate-local corruption is rejected defensively; external code cannot construct it.
-    let forged = Column { data: ColumnData::I64(Buffer::from_vec(vec![1, 2, 3]), na(97, &[5])) };
+    let forged = Column { data: ColumnValues::I64(Buffer::from_vec(vec![1, 2, 3])), validity: na(97, &[5]) };
     assert!(matches!(forged.check_layout(), Err(VolasError::Shape(_))));
     let err = crate::DataFrame::new(vec!["x".into()], vec![forged], None).unwrap_err();
     assert_eq!(
@@ -35,9 +35,21 @@ fn a_frame_rejects_a_column_whose_mask_does_not_cover_it() {
     assert!(Column::f64(vec![1.0]).check_layout().is_ok());
     // nor through set_column, which leaves the frame unchanged
     let mut df = crate::DataFrame::new(vec!["a".into()], vec![Column::f64(vec![1.0, 2.0, 3.0])], None).unwrap();
-    let forged = Column { data: ColumnData::I64(Buffer::from_vec(vec![1, 2, 3]), na(2, &[1])) };
+    let forged = Column { data: ColumnValues::I64(Buffer::from_vec(vec![1, 2, 3])), validity: na(2, &[1]) };
     assert!(matches!(df.set_column("x", forged), Err(VolasError::Shape(_))));
     assert_eq!(df.width(), 1);
+}
+
+#[test]
+fn a_shared_datetime_payload_is_checked_under_each_validity_view() {
+    let values = Buffer::from_vec(vec![i64::MIN, 2]);
+    let masked = Column::from_datetime_buffer(values.clone(), na(2, &[0])).unwrap();
+    let names = vec!["x".into(), "y".into()];
+    let accepted = crate::DataFrame::new(names.clone(), vec![masked.clone(), masked.clone()], None).unwrap();
+    assert_eq!(accepted.width(), 2);
+    let exposed = Column { data: ColumnValues::Datetime(values), validity: Validity::dense() };
+    let error = crate::DataFrame::new(names, vec![masked, exposed], None).unwrap_err();
+    assert_eq!(error, VolasError::Overflow("column \"y\": datetime epoch is out of range".into()));
 }
 
 #[test]
@@ -63,14 +75,14 @@ fn a_missing_mask_is_checked_and_applied_in_each_dtype() {
         Column::i32(vec![1, 2]),
         Column::bool(vec![true, true]),
         Column::str(vec!["a".into(), "b".into()]),
-        Column::datetime(vec![1, 2]),
+        Column::datetime(vec![1, 2]).unwrap(),
     ];
     for col in cols {
         let out = col.with_missing_mask(&mask).unwrap();
         assert_eq!((out.dtype(), out.is_valid(0), out.is_valid(1)), (col.dtype(), true, false));
-        assert_eq!(out.validity_mask(false), mask);
-        assert_eq!(out.validity_mask(true), [true, false]);
-        assert_eq!(out.slice(1, 2).unwrap().validity_mask(false), [true]);
+        assert_eq!(out.validity_mask(false).unwrap(), mask);
+        assert_eq!(out.validity_mask(true).unwrap(), [true, false]);
+        assert_eq!(out.slice(1, 2).unwrap().validity_mask(false).unwrap(), [true]);
         let err = col.with_missing_mask(&[false; 3]).unwrap_err();
         assert_eq!(err, VolasError::Shape("missing mask has 3 entries but the column has 2".into()));
     }
@@ -80,11 +92,11 @@ fn a_missing_mask_is_checked_and_applied_in_each_dtype() {
 fn select_checks_every_length_before_reading() {
     let a = Column::i64(vec![1, 2, 3]);
     let shape = |r: Result<Column>| matches!(r, Err(VolasError::Shape(_)));
-    assert!(shape(a.select(&[true, false, true], &Column::i64(vec![9]), DType::I64)));
-    assert!(shape(a.select(&[true], &Column::i64(vec![7, 8, 9]), DType::I64)));
-    assert!(shape(a.select(&[true; 5], &Column::f64(vec![0.0; 3]), DType::F64)));
+    assert!(shape(select_aligned(&a, &[true, false, true], &Column::i64(vec![9]))));
+    assert!(shape(select_aligned(&a, &[true], &Column::i64(vec![7, 8, 9]))));
+    assert!(shape(select_aligned(&a, &[true; 5], &Column::f64(vec![0.0; 3]))));
     assert_eq!(
-        a.select(&[true, false, true], &Column::i64(vec![7, 8, 9]), DType::I64).unwrap(),
+        select_aligned(&a, &[true, false, true], &Column::i64(vec![7, 8, 9])).unwrap(),
         Column::i64(vec![1, 8, 3])
     );
 }
@@ -103,26 +115,26 @@ fn equality_compares_presence_never_a_missing_payload() {
         (Column::str_masked(vec!["a".into(), "x".into()], na(2, &[1])), Column::str_masked(vec!["a".into(), "y".into()], na(2, &[1]))),
         (Column::f64(vec![1.0, f64::NAN]), Column::f64(vec![1.0, f64::NAN])),
         (Column::f32(vec![1.0, f32::NAN]), Column::f32(vec![1.0, f32::NAN])),
-        (Column::datetime(vec![1, i64::MIN]), Column::datetime(vec![1, i64::MIN])),
+        ({ let values = vec![1, i64::MIN]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }, { let values = vec![1, i64::MIN]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }),
     ];
     for (x, y) in pairs {
         assert!(x.equals(&y), "{}", x.dtype());
     }
-    assert!(!Column::datetime(vec![1]).equals(&Column::datetime(vec![2])));
+    assert!(!Column::datetime(vec![1]).unwrap().equals(&Column::datetime(vec![2]).unwrap()));
 }
 
 #[test]
 fn scatter_stores_another_dtype_only_losslessly() {
     let big = (1i64 << 53) + 1;
     let f = Column::f64(vec![0.0, 0.0]);
-    assert!(matches!(f.scattered(&[0], &Column::i64(vec![big])), Err(VolasError::DType(_))));
+    assert!(matches!(f.scattered(&[0], &Column::i64(vec![big])), Err(VolasError::PrecisionLoss(_))));
     assert_eq!(f.scattered(&[1], &Column::i64(vec![1 << 53])).unwrap(), Column::f64(vec![0.0, 9007199254740992.0]));
     let g = Column::f32(vec![0.0]);
     assert!(matches!(g.scattered(&[0], &Column::f64(vec![1e300])), Err(VolasError::Overflow(_))));
-    assert!(matches!(g.scattered(&[0], &Column::i64(vec![(1 << 24) + 1])), Err(VolasError::DType(_))));
+    assert!(matches!(g.scattered(&[0], &Column::i64(vec![(1 << 24) + 1])), Err(VolasError::PrecisionLoss(_))));
     let i = Column::i32(vec![0, 0]);
     assert!(matches!(i.scattered(&[0], &Column::i64(vec![1 << 40])), Err(VolasError::Overflow(_))));
-    let out = i.scattered(&[0, 1], &Column::f64(vec![3.0, f64::NAN])).unwrap();
+    let out = i.scattered(&[0, 1], &nullable_f64([Some(3.0), None])).unwrap();
     assert_eq!((out.get_i64(0), out.is_valid(1)), (3, false));
 }
 
@@ -142,32 +154,40 @@ fn row_order_is_exact_and_missing_aware() {
 
 #[test]
 fn reduction_scalars_keep_bool_and_missing() {
-    let bools = Column::from_scalars(&[(DType::Bool, Scalar::Bool(true)), (DType::Bool, Scalar::F64(f64::NAN))]).unwrap();
+    let mut budget = crate::MemoryBudget::host_default();
+    let bools = Column::from_scalars_in_budget(&[(DType::Bool, Scalar::Bool(true)), (DType::Bool, Scalar::NA(DType::Bool))], &mut budget).unwrap();
     assert_eq!((bools.dtype(), bools.truth_at(0), bools.is_valid(1)), (DType::Bool, Some(true), false));
-    let mixed = Column::from_scalars(&[(DType::Bool, Scalar::Bool(true)), (DType::I64, Scalar::I64(3))]).unwrap();
+    let mixed = Column::from_scalars_in_budget(&[(DType::Bool, Scalar::Bool(true)), (DType::I64, Scalar::I64(3))], &mut budget).unwrap();
     assert_eq!(mixed, Column::i64(vec![1, 3]));
-    let ints = Column::from_scalars(&[(DType::I64, Scalar::F64(f64::NAN))]).unwrap();
+    let ints = Column::from_scalars_in_budget(&[(DType::I64, Scalar::NA(DType::I64))], &mut budget).unwrap();
     assert!(!ints.is_valid(0));
 }
 
 #[test]
 fn concatenated_cells_keep_a_shared_dtype_or_take_the_supertype_exactly() {
-    let bools = Column::concat(&[&Column::bool(vec![true]), &Column::bool_from_options([None, Some(false)])]).unwrap();
+    let workspace = crate::MemoryBudget::host_default().workspace("test joined column bytes");
+    let bools = Column::bool(vec![true])
+        .join_lossless_in(&Column::bool_from_options([None, Some(false)]), &workspace, 0).unwrap();
     assert_eq!((bools.dtype(), bools.len(), bools.is_valid(1)), (DType::Bool, 3, false));
-    let mixed = Column::concat(&[&Column::i64(vec![1 << 53]), &Column::bool(vec![true])]).unwrap();
+    let mixed = Column::i64(vec![1 << 53]).join_lossless_in(&Column::bool(vec![true]), &workspace, 0).unwrap();
     assert_eq!(mixed, Column::i64(vec![1 << 53, 1]));
-    let floats = Column::concat(&[&Column::f64(vec![0.5]), &Column::i64(vec![2])]).unwrap();
+    let floats = Column::f64(vec![0.5]).join_lossless_in(&Column::i64(vec![2]), &workspace, 0).unwrap();
     assert_eq!(floats, Column::f64(vec![0.5, 2.0]));
-    assert!(Column::concat(&[&Column::f64(vec![0.5]), &Column::i64(vec![(1 << 53) + 1])]).is_err());
-    let none = Column::concat(&[]).unwrap();
+    assert!(Column::f64(vec![0.5]).join_lossless_in(&Column::i64(vec![(1 << 53) + 1]), &workspace, 0).is_err());
+    let segments = [];
+    let join = Column::plan_join_segments(&segments, DType::F64).unwrap();
+    let none = crate::materialization::with_single_admitted(
+        "joined column bytes", 0, join.buffer_kind(),
+        |admitted, slot| Column::join_segments_admitted(&segments, join, admitted, slot),
+    ).unwrap();
     assert_eq!((none.dtype(), none.len()), (DType::F64, 0));
 }
 
 #[test]
-fn top_positions_keep_missing_rows_last_in_position_order() {
+fn top_positions_exclude_missing_rows_and_keep_ties_in_position_order() {
     let col = Column::i64_from_options([Some(2), None, Some(3), Some(2), None]);
-    assert_eq!(col.top_positions(10, false).unwrap(), vec![2, 0, 3, 1, 4]);
-    assert_eq!(col.top_positions(4, true).unwrap(), vec![0, 3, 2, 1]);
+    assert_eq!(col.top_positions(10, false).unwrap(), vec![2, 0, 3]);
+    assert_eq!(col.top_positions(4, true).unwrap(), vec![0, 3, 2]);
     assert!(matches!(Column::str(vec!["a".into()]).top_positions(1, false), Err(VolasError::DType(_))));
 }
 
@@ -210,44 +230,25 @@ fn adopted_buffers_validate_storage_pairing_and_keep_the_allocation() {
         ));
     }
     let views = [
-        Column::from_f64_buffer(Buffer::from_vec(vec![1.0])),
-        Column::from_f32_buffer(Buffer::from_vec(vec![1.0])),
+        Column::from_f64_buffer(Buffer::from_vec(vec![1.0]), crate::Validity::dense()).unwrap(),
+        Column::from_f32_buffer(Buffer::from_vec(vec![1.0]), crate::Validity::dense()).unwrap(),
         Column::from_i64_buffer(Buffer::from_vec(vec![1]), Validity::dense()).unwrap(),
         Column::from_i32_buffer(Buffer::from_vec(vec![1]), Validity::dense()).unwrap(),
         Column::from_bool_buffer(Buffer::from_vec(vec![true]), Validity::dense()).unwrap(),
         Column::from_str_buffer(StrBuffer::from_vec(vec!["x".into()]), Validity::dense()).unwrap(),
-        Column::from_datetime_buffer(Buffer::from_vec(vec![1])),
+        Column::from_datetime_buffer(Buffer::from_vec(vec![1]), crate::Validity::dense()).unwrap(),
     ];
     for column in views {
         match column.view() {
-            ColumnView::F64(v) => assert_eq!(v[0], 1.0),
-            ColumnView::F32(v) => assert_eq!(v[0], 1.0),
+            ColumnView::F64(v, _) => assert_eq!(v[0], 1.0),
+            ColumnView::F32(v, _) => assert_eq!(v[0], 1.0),
             ColumnView::I64(v, mask) => assert_eq!((v[0], mask.null_count()), (1, 0)),
             ColumnView::I32(v, mask) => assert_eq!((v[0], mask.null_count()), (1, 0)),
             ColumnView::Bool(v, mask) => assert_eq!((v[0], mask.null_count()), (true, 0)),
             ColumnView::Str(v, mask) => assert_eq!((v.get(0), mask.null_count()), ("x", 0)),
-            ColumnView::Datetime(v) => assert_eq!(v[0], 1),
+            ColumnView::Datetime(v, _) => assert_eq!(v[0], 1),
         }
     }
-}
-
-#[test]
-fn consuming_typed_exports_move_unique_buffers_and_convert_other_dtypes() {
-    let floats = Column::f64(vec![1.0, 2.0]);
-    let ptr = floats.as_f64().unwrap().as_ptr();
-    let values = floats.into_f64_vec().unwrap();
-    assert_eq!(values.as_ptr(), ptr);
-    assert_eq!(Column::i64(vec![1]).into_f64_vec().unwrap(), vec![1.0]);
-    let ints = Column::i64(vec![1, 2]);
-    let ptr = ints.as_i64().unwrap().as_ptr();
-    let values = ints.into_i64_vec().unwrap();
-    assert_eq!(values.as_ptr(), ptr);
-    assert_eq!(Column::i32(vec![2]).into_i64_vec().unwrap(), vec![2]);
-    let bools = Column::bool(vec![true, false]);
-    let ptr = bools.as_bool().unwrap().as_ptr();
-    let values = bools.into_bool_vec().unwrap();
-    assert_eq!(values.as_ptr(), ptr);
-    assert!(Column::f64(vec![1.0]).into_bool_vec().is_err());
 }
 
 #[test]
@@ -270,10 +271,10 @@ fn a_float64_export_reads_only_an_in_bounds_range_for_every_dtype() {
         Column::i32(vec![1, 2]),
         Column::bool(vec![true, false]),
         Column::str(vec!["a".into(), "b".into()]),
-        Column::datetime(vec![1, 2]),
+        Column::datetime(vec![1, 2]).unwrap(),
     ];
     for col in &columns {
-        assert_eq!(col.export_f64(0..2, None, export::CollectF64).unwrap().len(), 2, "{}", col.dtype());
+        assert_eq!(col.export_f64(0..2, None, export::CollectF64).unwrap().unwrap().len(), 2, "{}", col.dtype());
         #[allow(clippy::reversed_empty_ranges)]
         for range in [0..3, 2..3, 3..3, 2..1] {
             let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| col.export_f64(range.clone(), None, export::CollectF64)));
@@ -286,9 +287,187 @@ fn a_float64_export_reads_only_an_in_bounds_range_for_every_dtype() {
 fn a_float32_fill_is_stored_by_the_lossless_conversion() {
     // A float32 column takes a fill the way every other write narrows to float32:
     // rounded to float32 precision, but never a finite value turned to infinity.
-    let col = Column::f32(vec![1.0, f32::NAN]);
-    assert!(matches!(col.fillna(1e100), Err(VolasError::Overflow(_))));
-    assert!(matches!(col.fillna(-1e100), Err(VolasError::Overflow(_))));
-    assert_eq!(col.fillna(0.1).unwrap(), Column::f32(vec![1.0, 0.1]));
-    assert_eq!(col.fillna(f64::INFINITY).unwrap(), Column::f32(vec![1.0, f32::INFINITY]));
+    let col = nullable_f32([Some(1.0), None]);
+    assert!(matches!(fill_numeric_cell(&col, 1e100), Err(VolasError::Overflow(_))));
+    assert!(matches!(fill_numeric_cell(&col, -1e100), Err(VolasError::Overflow(_))));
+    assert_eq!(fill_numeric_cell(&col, 0.1).unwrap(), Column::f32(vec![1.0, 0.1]));
+    assert_eq!(fill_numeric_cell(&col, f64::INFINITY).unwrap(), Column::f32(vec![1.0, f32::INFINITY]));
+}
+
+#[test]
+fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
+    use crate::materialization::{fail_next_alloc_vec, MemoryBudget};
+    use crate::stats::RankMethod;
+
+    let f64_col = Column::f64(vec![1.0, 2.0, 3.0]);
+    let i64_col = Column::i64(vec![1, 0, 2]);
+    let i32_col = Column::i32(vec![1, 2, 3]);
+    let bool_col = Column::bool(vec![true, false, true]);
+    let str_col = Column::str(vec!["1".into(), "2".into(), "3".into()]);
+    let null_f64 = Column::f64_with(
+        vec![1.0, 0.0, 3.0],
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
+    )
+    .unwrap();
+
+    // 1. stats.rs: cummax, cumprod, rank
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(f64_col.cummax(), Err(VolasError::Memory(_))), "stats cummax");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(f64_col.cumprod(), Err(VolasError::Memory(_))), "stats cumprod");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(f64_col.rank(RankMethod::Average, true, false), Err(VolasError::Memory(_))), "stats rank");
+    }
+    assert!(matches!(
+        f64_col.unary_in_budget(UnaryOp::CumMax, &mut MemoryBudget::with_cap(Some(8))),
+        Err(VolasError::Memory(_))
+    ));
+
+    // 2. column/export.rs: CollectF64 write & try_write
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(i32_col.to_f64_vec(), Err(VolasError::Memory(_))), "export write");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(i64_col.to_f64_vec(), Err(VolasError::Memory(_))), "export try_write");
+    }
+
+    // 3. column/replace.rs
+    {
+        let plan = i64_col.plan_replace(|i| i != 1, || Ok::<_, VolasError>(Column::i64(vec![9]))).unwrap().unwrap();
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(plan.run(), Err(VolasError::Memory(_))), "replace positions");
+    }
+    {
+        let plan = i64_col.plan_replace(|i| i != 1, || Ok::<_, VolasError>(Column::i64(vec![9]))).unwrap().unwrap();
+        assert!(matches!(plan.run_in_budget(&mut MemoryBudget::with_cap(Some(8))), Err(VolasError::Memory(_))));
+    }
+
+    // 4. column/kernels.rs: bool_running, shift_fill, clip_vec
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(bool_col.cummax(), Err(VolasError::Memory(_))), "kernels bool_running");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(f64_col.shift(1), Err(VolasError::Memory(_))), "kernels shift_fill");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(
+            f64_col.clip(Some(ClipBound::Float(0.0)), Some(ClipBound::Float(2.0))),
+            Err(VolasError::Memory(_))
+        ), "kernels clip_vec");
+    }
+
+    // 5. column/pair.rs: map_rows
+    {
+        let cell = Column::f64(vec![2.0]);
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(
+            f64_col.arith_in_budget(
+                Operand::Cell { cell: &cell, reflected: false },
+                ArithOp::Bin(BinOp::Add),
+                &mut MemoryBudget::host_default(),
+            ),
+            Err(VolasError::Memory(_))
+        ), "pair map_rows");
+    }
+
+    // 6. column/cast.rs
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(i64_col.cast(DType::Bool), Err(VolasError::Memory(_))), "cast i64->bool");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(str_col.cast(DType::F64), Err(VolasError::Memory(_))), "cast str->f64");
+    }
+    assert!(matches!(
+        str_col.astype_in_budget(CastTarget::DType(DType::F64), &mut MemoryBudget::with_cap(Some(8))),
+        Err(VolasError::Memory(_))
+    ));
+
+    // 7. column/ops.rs & build.rs
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(bool_col.unary(UnaryOp::Not), Err(VolasError::Memory(_))), "ops/build bool not");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(i32_col.unary(UnaryOp::Not), Err(VolasError::Memory(_))), "ops i32 not");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(f64_col.compare(&f64_col, CmpOp::Lt), Err(VolasError::Memory(_))), "ops compare_floats");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(str_col.compare_str_scalar("1", CmpOp::Eq), Err(VolasError::Memory(_))), "ops compare_str_scalar");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(i64_col.clone().join_lossless_in(&i64_col, &crate::MemoryBudget::host_default().workspace("joined column bytes"), 0), Err(VolasError::Memory(_))), "lossless join");
+    }
+
+    // 8. column/transform.rs: neg, diff, fillna, ffill
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(f64_col.neg(), Err(VolasError::Memory(_))), "transform neg");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(f64_col.diff(1), Err(VolasError::Memory(_))), "transform diff");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(fill_numeric_cell(&null_f64, 0.0), Err(VolasError::Memory(_))), "transform fillna");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(null_f64.unary(UnaryOp::FillDir { forward: true }), Err(VolasError::Memory(_))), "transform ffill");
+    }
+    assert!(matches!(
+        null_f64.unary_in_budget(UnaryOp::FillDir { forward: true }, &mut MemoryBudget::with_cap(Some(8))),
+        Err(VolasError::Memory(_))
+    ));
+}
+
+#[test]
+fn isnan_isfinite_and_na_mask_use_fallible_alloc() {
+    use crate::materialization::{fail_next_alloc_vec, MemoryBudget};
+    let col = Column::f64(vec![1.0, f64::NAN, f64::INFINITY]);
+    let mut budget = MemoryBudget::host_default();
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(col.isnan_in_budget(&mut budget), Err(VolasError::Memory(_))), "isnan");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(matches!(col.isfinite_in_budget(&mut budget), Err(VolasError::Memory(_))), "isfinite");
+    }
+    {
+        let _g = fail_next_alloc_vec(0);
+        assert!(
+            matches!(col.unary_in_budget(UnaryOp::NaMask { present: true }, &mut budget), Err(VolasError::Memory(_))),
+            "na_mask"
+        );
+    }
+}
+
+fn fill_numeric_cell(source: &Column, value: f64) -> crate::Result<Column> {
+    use crate::column::selection::{Keep, Replacement, Selection};
+    let cell = Column::f64(vec![value]);
+    Selection::new(
+        source,
+        Keep::ValidOrBeyondLimit { limit: None },
+        Replacement::Cell(&cell),
+    )?
+    .execute(&mut crate::MemoryBudget::host_default())
 }

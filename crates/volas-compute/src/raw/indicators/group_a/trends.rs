@@ -1,9 +1,8 @@
 //! The per-bar terms of the running volume trends.
 
 use volas_numeric::algebra::{product_needs_recovery, ratio_needs_recovery};
-use volas_numeric::exact::Exact;
 use volas_numeric::scale::Total;
-use volas_numeric::wide::Wide;
+use volas_numeric::wide::{Wide, WideSum};
 
 #[inline(always)]
 pub(super) fn pvt_term(close: f64, prev: f64, volume: f64, scale: f64) -> f64 {
@@ -33,20 +32,20 @@ fn pvt_term_exact(close: f64, prev: f64, volume: f64, scale: f64) -> f64 {
         return (difference.signum() / prev.signum()) * volume;
     }
     let volume = Wide::of(if prev.is_sign_negative() { -volume } else { volume }) * Wide::of(scale);
-    let mut numerator = Exact::default();
-    numerator.add_wide_product(Wide::of(close), volume);
-    numerator.add_wide_product(Wide::of(-prev), volume);
+    let mut numerator = WideSum::default();
+    numerator.add_float_product(Wide::of(close), volume);
+    numerator.add_float_product(Wide::of(-prev), volume);
     numerator.divided_by(Wide::of(prev.abs()))
 }
 
 #[inline(always)]
-pub(super) fn pvt_add(total: &mut Total, close: f64, prev: f64, volume: f64) {
+pub(crate) fn pvt_add(total: &mut Total, close: f64, prev: f64, volume: f64) {
     total.advance(|[total], scale| [total + pvt_term(close, prev, volume, scale)]);
 }
 
 /// Keep the ordinary multiplication order while the index and ratio fit.
 #[inline(always)]
-pub(super) fn index_advance(index: Wide, close: f64, prev: f64) -> Wide {
+pub(crate) fn index_advance(index: Wide, close: f64, prev: f64) -> Wide {
     let ratio = close / prev;
     let current = index.value();
     if close == 0.0 || prev == 0.0 || !close.is_finite() || !prev.is_finite()

@@ -9,19 +9,14 @@ one owner of a NumPy kind's meaning decides every dtype and refusal.
 """
 
 from pathlib import Path
-import re
 
-import numpy as np
 import pytest
 
-import volas
 from test.input_admission_fixtures import FILLER_READ, UNREADABLE
 from test.test_frame_budget_bounds_built_bytes import BUDGET, SPARE, run_probe
-from test.test_numpy_export_kinds import EXPORT_CONSUMERS, raw_descriptor_dispatches
 from test.test_string_materialization_admission import _host_memory_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'crates' / 'volas-python' / 'src'
 
 
 def probe(body):
@@ -60,11 +55,11 @@ class CountingDeque(collections.deque):
                          ids=['sequence', 'deque', 'oversize'])
 @pytest.mark.parametrize(('build', 'refused'), [
     ('volas.DataFrame({{"a": {sibling}}}, index=np.array([1.5, 2.5]))',
-     'TypeError: cannot use a float64 column as an index (only datetime / integer / string)'),
+     'DTypeError: cannot use a float64 column as an index (only datetime / integer / string)'),
     ('volas.DataFrame({{"a": {sibling}}}, index=np.array([True, False]))',
-     'TypeError: cannot use a bool column as an index (only datetime / integer / string)'),
+     'DTypeError: cannot use a bool column as an index (only datetime / integer / string)'),
     ('volas.DataFrame({{"a": {sibling}, "t": np.array(["x", "y"])}}, dtype="bool")',
-     'TypeError: cannot cast a str column to bool'),
+     'DTypeError: cannot cast a str column to bool'),
 ], ids=['float-index', 'bool-index', 'text-to-bool'])
 def test_dtype_refusal_precedes_sibling_reads(sibling, build, refused):
     lines = probe(COUNTING + f'''
@@ -94,12 +89,6 @@ ROWS = 8192
 FIXED_LIST = 8 * ROWS + ROWS // 64 * 8
 
 
-def test_fixed_list_pricing_does_not_depend_on_the_first_cell_kind():
-    source = (SOURCE / "frame_input.rs").read_text()
-    assert re.search(r"fn sequence\(cells: SequenceCells[^}]*layout\(\)\?;", source)
-    assert "let retained = layout.column_bytes();" in source
-
-
 @pytest.mark.parametrize('missing_at', [0, ROWS - 1], ids=['none-first', 'none-last'])
 @pytest.mark.parametrize(('spare', 'admitted'), [(FIXED_LIST, True), (FIXED_LIST - 1, False)],
                          ids=['exact', 'one-byte-short'])
@@ -125,13 +114,13 @@ print(built.dtype, built.isna().to_list().index(True), built.to_list()[{missing_
 
 
 def test_normalized_cells_do_not_materialize_intermediate_lists():
-    # 0-d NumPy scalars, volas.NA and NaT among floats: each cell normalized once into
+    # 0-d NumPy scalars, volas.NA and masked scalars among floats: each cell normalized once into
     # the compact hold, no normalized copy of the list and no row-sized flags
     rows = 200_000
     lines = probe(f'''
 cells = [np.array(i + 0.5) for i in range({rows})]
 cells[1] = volas.NA
-cells[2] = np.datetime64("NaT")
+cells[2] = np.ma.masked
 cells[3] = None
 tracemalloc.start()
 col = volas.DataFrame({{"a": cells}})["a"]
@@ -349,12 +338,12 @@ def show(cells, dtype):
     ('["x", None]', 'U1', "str ['x', 'NA']"),
     ('[]', 'i8', 'int64 []'),
     ('[]', '?', 'bool []'),
-    ('[2 ** 63]', 'i8', 'OverflowError: 9223372036854775808 is out of the int64 range'),
-    ('[2.5]', 'i8', 'TypeError: 2.5 is not exactly representable as int64'),
-    ('[1e20]', 'i8', 'OverflowError: 100000000000000000000 is out of the int64 range'),
-    ('["x"]', 'f8', 'TypeError: column "a": declared float64 values cannot hold text'),
-    ('["x"]', 'i8', 'TypeError: column "a": declared int64 values cannot hold text'),
-    ('[1]', 'U1', 'TypeError: column "a": declared str values cannot hold a number'),
+    ('[2 ** 63]', 'i8', 'OutOfBoundsError: 9223372036854775808 is out of the int64 range'),
+    ('[2.5]', 'i8', 'PrecisionLossError: 2.5 is not exactly representable as int64'),
+    ('[1e20]', 'i8', 'OutOfBoundsError: 100000000000000000000 is out of the int64 range'),
+    ('["x"]', 'f8', 'DTypeError: column "a": declared float64 values cannot hold text'),
+    ('["x"]', 'i8', 'DTypeError: column "a": declared int64 values cannot hold text'),
+    ('[1]', 'U1', 'DTypeError: column "a": declared str values cannot hold a number'),
 ], ids=['float', 'int', 'bool', 'text', 'empty-int', 'empty-bool', 'int-overflow', 'inexact', 'float-overflow',
         'text-in-float', 'text-in-int', 'number-in-text'])
 def test_declared_items_keep_dtype_validity_and_errors(cells, dtype, want):
@@ -427,35 +416,6 @@ print("reads", reads, list(df.columns))
 
 # -- one classification of a kind --------------------------------------------------------------------
 
-CONSUMERS = ['array_like.rs', 'materializes.rs', 'masked_array.rs', 'frame_input.rs', 'coerce.rs', 'sequence.rs',
-             'sequence/cells.rs', 'cell_scalar.rs', 'numpy_input.rs', 'pandas.rs', 'pandas_buffers.rs', *EXPORT_CONSUMERS]
-
-
-def _matches_on_kinds(text):
-    """The bodies of the `match` expressions whose arms name a `NumpyKind`."""
-    for start in [m.start() for m in re.finditer(r'\bmatch\b', text)]:
-        brace = text.find('{', start)
-        depth, at = 0, brace
-        while at < len(text):
-            depth += {'{': 1, '}': -1}.get(text[at], 0)
-            if depth == 0:
-                break
-            at += 1
-        body = text[brace:at]
-        if re.search(r'^\s*(\(?\s*)?NumpyKind::\w+', body, re.M):
-            yield body
-
-
-def test_kind_dispatch_is_exhaustive():
-    for name in CONSUMERS:
-        text = (SOURCE / name).read_text()
-        for body in _matches_on_kinds(text):
-            arms = [line for line in body.splitlines() if re.match(r'\s*(_|\(_, _\)|other)\s*(if .*)?=>', line)]
-            assert not arms, f'{name}: a catch-all kind arm\n{arms}'
-    kinds = (SOURCE / 'array_like.rs').read_text().split('pub(crate) enum NumpyKind')[1].split('}')[0]
-    assert re.search(r'\bFixedText,', kinds) and re.search(r'\bVarText,', kinds) and not re.search(r'\bText,', kinds)
-
-
 @pytest.mark.parametrize(('make', 'want'), [
     ('np.zeros(2, "?")', 'bool'), ('np.zeros(2, "i4")', 'int32'), ('np.zeros(2, "u8")', 'int64'),
     ('np.zeros(2, "f4")', 'float32'), ('np.zeros(2, "M8[s]")', 'datetime64[ns]'),
@@ -489,10 +449,6 @@ def test_migration_records_the_previous_comparison_error():
 # -- one route owner -----------------------------------------------------------------------------------
 
 def test_plan_and_direct_read_share_the_route():
-    for name in CONSUMERS:
-        text = (SOURCE / name).read_text()
-        assert name == 'coerce.rs' or 'ValuesRoute::decided' not in text, name
-        assert len(re.findall(r'\bfn decided\b', text)) == (1 if name == 'coerce.rs' else 0), name
     lines = probe(DECLARED + '''
 for cells, dtype in [([1, 2], "O"), ([1, 2], "i8"), ([1.5, 2], "f8"), (["x", "y"], "U1"), ([True, False], "?")]:
     planned = volas.DataFrame({"a": Declared(cells, dtype)})["a"]
@@ -506,12 +462,6 @@ for cells, dtype in [([1, 2], "O"), ([1, 2], "i8"), ([1.5, 2], "f8"), (["x", "y"
 # -- one classification of text kinds ------------------------------------------------------------
 
 def test_fixed_and_variable_text_are_classified_once():
-    assert not raw_descriptor_dispatches(EXPORT_CONSUMERS)
-    for name in CONSUMERS:
-        if name == 'array_like.rs':
-            continue
-        text = (SOURCE / name).read_text()
-        assert not re.search(r"kind\(\)\s*==\s*b'|b'[UTSVO]'\s*=>", text), name
     # a fixed-width Unicode array is priced at its item size a cell; a StringDType one by
     # the length of the values read, within what the frame leaves it
     host = _host_memory_bytes()

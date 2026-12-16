@@ -117,7 +117,7 @@ fn frame_growth_from_immutable_range_tracks_appended_nan() {
 
     let owner = Arc::new(vec![0., 1., 2.]);
     let values = Buffer::from_shared_range(owner.clone(), 1..3).unwrap();
-    let mut frame = DataFrame::new(vec!["x".into()], vec![Column::from_f64_buffer(values)], None).unwrap();
+    let mut frame = DataFrame::new(vec!["x".into()], vec![Column::from_f64_buffer(values, volas_core::Validity::dense()).unwrap()], None).unwrap();
     let src = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![f64::NAN])], None).unwrap();
     assert_eq!(frame.columns()[0].known_has_nan(), None);
     frame.append(&src).unwrap();

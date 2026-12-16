@@ -5,30 +5,31 @@
 //! and spikes without per-window rescans.
 
 use super::win_start;
-use volas_numeric::window::{SlidingSumState, UnanchoredVariance, variance_from_moment};
+use volas_numeric::window::{SlidingSumState, UnanchoredVariance};
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
 /// The present rows of the window ending at `i`.
-fn present(data: &[f64], window: usize, i: usize) -> impl DoubleEndedIterator<Item = f64> + Clone + '_ {
-    data[win_start(i, window)..=i].iter().copied().filter(|&x| !crate::missing::is_missing(x))
+fn present(at: &impl Fn(usize) -> f64, window: usize, i: usize) -> impl DoubleEndedIterator<Item = f64> + Clone + '_ {
+    (win_start(i, window)..=i).map(at).filter(|&x| !crate::missing::is_nan(x))
 }
 
-/// Whether the window ending at `i` is constant (told by its mean's level, else
-/// tracked row by row by `run`).
+/// Whether the present values of the window ending at `i` are constant.
 #[cold]
 #[inline(never)]
 pub(super) fn is_constant_window(
-    data: &[f64],
+    at: &impl Fn(usize) -> f64,
     window: usize,
     i: usize,
-    mean: f64,
     run: &mut volas_numeric::window::FlatRun,
 ) -> bool {
     let start = win_start(i, window);
-    let newest = present(data, window, i).next_back().unwrap_or(f64::NAN);
-    let same = |j: usize| crate::missing::is_missing(data[j]) || data[j] == newest;
-    volas_numeric::window::constant(mean, || run.window(i, start, newest, same))
+    let newest = present(at, window, i).next_back().unwrap_or(f64::NAN);
+    let same = |j: usize| {
+        let value = at(j);
+        crate::missing::is_nan(value) || value == newest
+    };
+    run.window(i, start, newest, same)
 }
 
 /// Finish a rolling / expanding `sum` pass from `start_i` in amortized `O(n)`.
@@ -40,7 +41,7 @@ pub(super) fn finish_sum(
     min_periods: usize,
     start_i: usize,
     out: &mut Vec<f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<(), SpillExhausted> {
     let n = data.len();
     let row = |j: usize| data[j];
@@ -61,7 +62,7 @@ pub(super) fn finish_mean(
     min_periods: usize,
     start_i: usize,
     out: &mut Vec<f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<(), SpillExhausted> {
     let n = data.len();
     let row = |j: usize| data[j];
@@ -86,40 +87,45 @@ pub(super) fn finish_mean(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finish_var(
-    data: &[f64],
+    (n, at): (usize, &impl Fn(usize) -> f64),
     window: usize,
     min_periods: usize,
     (ddof, degree): (usize, u8),
     start_i: usize,
     read: &impl Fn(f64, usize) -> f64,
     out: &mut Vec<f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<(), SpillExhausted> {
-    let n = data.len();
-    let row = |j: usize| data[j];
     let mut run = volas_numeric::window::FlatRun::default();
     let mut amort = UnanchoredVariance::with_budget(budget);
     let mut last_present = f64::NAN;
     for i in start_i..n {
-        if !crate::missing::is_missing(data[i]) {
-            last_present = data[i];
+        let value = at(i);
+        if !crate::missing::is_nan(value) {
+            last_present = value;
         } else if last_present.is_nan() {
-            last_present = present(data, window, i).next_back().unwrap_or(f64::NAN);
+            last_present = present(at, window, i).next_back().unwrap_or(f64::NAN);
         }
-        amort.try_advance(i, window, n, &row)?;
+        amort.try_advance(i, window, n, at)?;
         let count = amort.count();
-        if count < min_periods || count <= ddof {
+        if count < min_periods {
             out.push(f64::NAN);
             continue;
         }
         let start = win_start(i, window);
         let newest = last_present;
-        let same = |j: usize| crate::missing::is_missing(data[j]) || data[j] == newest;
+        let same = |j: usize| {
+            let value = at(j);
+            crate::missing::is_nan(value) || value == newest
+        };
         if run.window(i, start, newest, same) {
             out.push(read(0.0, count));
             continue;
         }
-        out.push(variance_from_moment(amort.try_moment()?, count, ddof, degree, read));
+        out.push(crate::raw::kernels::read_variance_statistic(
+            &[volas_numeric::exact::Csum::from_parts(0.0, 0.0, false); 3], count, ddof, degree, read,
+            || amort.try_moment(),
+        )?);
     }
     Ok(())
 }
@@ -127,7 +133,7 @@ pub(super) fn finish_var(
 /// Recover the exact center and its deviations from the original values.
 #[cold]
 #[inline(never)]
-pub(super) fn abs_dev_of(rows: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+pub(super) fn abs_dev_of(rows: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     if super::is_constant(rows) {
         return Ok(0.0);
     }

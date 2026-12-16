@@ -113,7 +113,9 @@ impl File {
         for _ in 0..h.types {
             let offset = b.integer(4)? as i32;
             let flags = b.take(2)?;
-            if offset == i32::MIN || flags[0] > 1 { return Err(invalid("invalid local time type")); }
+            if offset.unsigned_abs() > super::MAX_ABS_OFFSET_SECS as u32 || flags[0] > 1 {
+                return Err(invalid("invalid local time type"));
+            }
             offsets.push(offset);
             is_dst.push(flags[0] == 1);
             names.push(flags[1] as usize);
@@ -168,7 +170,7 @@ fn dst_offsets(indices: &[usize], offsets: &[i32], is_dst: &[bool]) -> Result<Ve
         if !is_dst[idx] || dst[idx] != 0 { continue; }
         let prev = indices[i - 1];
         let mut difference = if is_dst[prev] { 0 } else { offsets[idx] as i64 - offsets[prev] as i64 };
-        if difference == 0 && idx + 1 < offsets.len() {
+        if difference == 0 {
             if let Some(&next) = indices.get(i + 1) {
                 if !is_dst[next] { difference = offsets[idx] as i64 - offsets[next] as i64; }
             }
@@ -181,4 +183,19 @@ fn dst_offsets(indices: &[usize], offsets: &[i32], is_dst: &[bool]) -> Result<Ve
         if *dst == 0 && is_dst { *dst = 3600; }
     }
     Ok(dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dst_offsets;
+
+    #[test]
+    fn dst_offsets_uses_next_standard_transition_when_dst_is_last_type() {
+        // Two-type non-1h DST table (e.g. Lord Howe +10:30 / +11:00) where two
+        // consecutive DST transitions precede a standard transition: at i = 1,
+        // idx = 1 == offsets.len() - 1, so looking ahead in `indices` must not
+        // be gated by `idx + 1 < offsets.len()`.
+        let dst = dst_offsets(&[1, 1, 0], &[37_800, 39_600], &[false, true]).unwrap();
+        assert_eq!(dst, vec![0, 1_800]);
+    }
 }

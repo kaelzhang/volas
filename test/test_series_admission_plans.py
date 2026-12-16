@@ -20,6 +20,7 @@ import textwrap
 import pytest
 
 from .export_peak_measurement import required_interval_peak, run_child, run_measuring_child
+from .test_string_materialization_admission import _run_guarded
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="needs an anonymous read-only mmap")
 
@@ -33,6 +34,7 @@ ROWS = 2_000_000
 # admission tests, on both masked and unmasked fixtures.)
 INPUTS = {
     "float": ("pa.float64()", "vals = np.arange(N, dtype=np.float64); vals *= 0.5"),
+    "whole float": ("pa.float64()", "vals = np.arange(N, dtype=np.float64)"),
     "nan float": ("pa.float64()", "vals = np.arange(N, dtype=np.float64); vals *= 0.5; vals[3::7] = np.nan"),
     "int": ("pa.int64()", "vals = np.arange(N, dtype=np.int64)"),
     "two-digit int": ("pa.int64()", "vals = np.arange(N, dtype=np.int64); vals += 1 << 30"),
@@ -69,11 +71,10 @@ CASES = [
     ("float", "s.expanding().sum()"),
     ("float", "s.ewm(span=3).mean()"),
     ("float", "s.interpolate()"),
-    ("float", "s.astype('int64')"),
-    ("float", "s.astype('datetime64[ns]')"),
+    ("whole float", "s.astype('int64')"),
+    ("float", "volas.to_datetime(s, unit='ns')"),
     ("int", "s.astype('float64')"),
     ("int", "s // 3"),
-    ("datetime", "s.astype('int64')"),
     ("float", "s.to_numpy()"),
     ("float", "np.asarray(s)"),
     ("float", "s.__dlpack__()"),
@@ -83,8 +84,8 @@ CASES = [
     ("nan float", "s // 3"),
     ("nan float", "s * 2"),
     ("nan float", "s + s"),
-    ("nan float", "s.astype('datetime64[ns]')"),
-    ("nan float", "volas.to_datetime(s, unit='s')"),
+    ("nan float", "volas.to_datetime(s, unit='ns', errors='coerce')"),
+    ("nan float", "volas.to_datetime(s, unit='s', errors='coerce')"),
     ("nan float", "s.to_list()"),
 ]
 
@@ -94,7 +95,7 @@ def within_plan(peak: float, plan: float) -> bool:
     return peak <= plan * 1.01 and plan <= peak * 1.10
 
 
-def _planned_bytes_per_row(kind: str, operation: str, host_cap_library=None) -> float:
+def _planned_bytes_per_row(kind: str, operation: str) -> float:
     arrow_type, _ = INPUTS[kind]
     body = textwrap.dedent(f"""
         import mmap, os, numpy as np, pyarrow as pa, volas
@@ -109,16 +110,9 @@ def _planned_bytes_per_row(kind: str, operation: str, host_cap_library=None) -> 
         else:
             raise AssertionError("expected host admission")
     """)
-    if kind == "datetime":
-        from test.host_cap import run_capped
-
-        # Arrow checks borrowed timestamps for collisions with NaT during
-        # import. Bound that input before the separate cast-admission probe.
-        code, stdout, stderr, peak, killed = run_capped(body, host_cap_library, pages=8192)
-        assert code == 0 and not killed, (code, stdout, stderr, peak)
-        out = stdout.splitlines()[0]
-    else:
-        out = run_child(body)
+    code, stdout, stderr, peak, killed = _run_guarded(body)
+    assert code == 0 and not killed, (kind, operation, code, stdout, stderr, peak)
+    out = stdout.splitlines()[0]
     rows, message = out.split(" ", 1)
     planned = re.search(r": (\d+) bytes exceed the host's physical memory", message)
     assert planned, message
@@ -149,10 +143,37 @@ def _peak_bytes(kind: str, operation: str) -> int:
 
 
 @pytest.mark.parametrize(("kind", "operation"), CASES)
-def test_an_admitted_series_operation_plans_its_peak(kind, operation, host_cap_library):
-    plan = _planned_bytes_per_row(kind, operation, host_cap_library) * ROWS
+def test_an_admitted_series_operation_plans_its_peak(kind, operation):
+    plan = _planned_bytes_per_row(kind, operation) * ROWS
     peak = _peak_bytes(kind, operation)
     assert within_plan(peak, plan), (operation, plan, peak, peak / plan)
+
+
+def test_datetime_cast_to_i64_checks_width_before_sharing_arrow_storage(host_cap_library):
+    from test.host_cap import run_capped
+
+    code, stdout, stderr, peak, killed = run_capped("""
+        import mmap
+        import pyarrow as pa
+
+        oversized_rows = cap // 8 + 1
+        mapping = mmap.mmap(-1, oversized_rows * 8, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
+        buffer = pa.py_buffer(mapping)
+        dates = pa.Array.from_buffers(pa.timestamp('ns'), oversized_rows, [None, buffer])
+        try:
+            volas.Series.from_arrow(dates, copy=False).astype('int64')
+        except MemoryError as exc:
+            assert 'physical memory' in str(exc), str(exc)
+        else:
+            raise AssertionError('expected an over-budget I64 cast to be refused')
+
+        rows = cap // 8
+        dates = dates.slice(0, rows)
+        cast = volas.Series.from_arrow(dates, copy=False).astype('int64').to_arrow()
+        assert len(cast) == rows and cast.type == pa.int64()
+        assert cast.buffers()[1].address == buffer.address
+    """, host_cap_library, pages=8192)
+    assert code == 0 and not killed, (code, stdout, stderr, peak)
 
 
 # The object exports: the object that runs each (the Series ``s`` or the frame

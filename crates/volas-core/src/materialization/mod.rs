@@ -1,20 +1,48 @@
 //! Unified memory budgets, materialization plans, and fallible allocation tokens.
 
 mod alloc;
-pub(crate) mod state;
+#[doc(hidden)]
+pub mod state;
+mod state_lock;
+#[doc(hidden)]
+pub use state_lock::StateLock;
 pub use state::{StateCredit, StateWorkspace};
+pub(crate) use state::try_box;
 mod budget;
 mod plan;
+mod reservation;
 
+#[cfg(test)]
+pub(crate) use alloc::fail_next_alloc_vec;
 pub use alloc::{AdmittedPlan, AdmittedWorkspace, WorkspaceSlot};
 pub use budget::{BudgetScope, MemoryBudget};
+pub use reservation::{MemoryReservation, ReservationCommit, ReservationStage};
 pub use plan::{
-    BufferKind, Lifetime, MaterializationPlan, PlanSlot, ShareKey, SharingMode,
+    hashtable_bytes, BufferKind, Lifetime, MaterializationPlan, PlanSlot, ShareKey, SharingMode,
     ValiditySpec,
 };
 pub(crate) use plan::fixed_elem_bytes;
 
 use crate::{Result, VolasError};
+
+/// Heap header overhead of a Vec-backed [`crate::Buffer`].
+pub const BUFFER_OWNER_BYTES: u128 = crate::Buffer::<u8>::VEC_OWNER_BYTES as u128;
+
+/// Heap header overhead of a shared [`crate::validity::Bitmap`].
+pub const VALIDITY_OWNER_BYTES: u128 = crate::validity::Bitmap::SHARED_BYTES as u128;
+
+/// Byte footprint of a [`crate::DataFrame`]'s schema lookup table, column name
+/// keys, and `Arc` container shells.
+#[inline]
+pub fn frame_shell_bytes(width: usize, name_bytes: usize) -> u128 {
+    let owners = (std::mem::size_of::<Vec<String>>()
+        + std::mem::size_of::<crate::SeededHashMap<String, usize>>()
+        + std::mem::size_of::<crate::Index>()
+        + 6 * std::mem::size_of::<usize>()) as u128;
+    plan::hashtable_bytes(width, std::mem::size_of::<(String, usize)>())
+        .saturating_add(name_bytes as u128)
+        .saturating_add(owners)
+}
 
 /// Initial slot budget for progressive hash-table reservations so early
 /// duplicates do not materialize a full-size table on the first rows.
@@ -30,18 +58,6 @@ pub fn hashset_table_bytes<K>(count: usize) -> u128 {
 #[inline]
 pub fn hashmap_table_bytes<K, V>(count: usize) -> u128 {
     plan::hashtable_bytes(count, std::mem::size_of::<(K, V)>())
-}
-
-/// Admit a `HashSet<K>` of up to `count` entries against host physical memory.
-#[inline]
-pub fn admit_hashset<K>(count: usize, storage: &str) -> Result<()> {
-    admit_bytes(count, hashset_table_bytes::<K>(count), storage)
-}
-
-/// Admit a `HashMap<K, V>` of up to `count` entries against host physical memory.
-#[inline]
-pub fn admit_hashmap<K, V>(count: usize, storage: &str) -> Result<()> {
-    admit_bytes(count, hashmap_table_bytes::<K, V>(count), storage)
 }
 
 /// Progressively admit against `budget` (including `existing_transient` bytes
@@ -72,31 +88,10 @@ pub fn grow_hashset_with_base<K: Eq + std::hash::Hash>(
     reserve_row_storage(target, storage, |_| set.try_reserve(additional))
 }
 
-/// Progressively admit against host physical memory and fallibly reserve the
-/// next chunk of slots in `set` toward `total` entries.
-#[inline]
-pub fn grow_hashset<K: Eq + std::hash::Hash>(
-    set: &mut crate::SeededHashSet<K>,
-    total: usize,
-    storage: &'static str,
-) -> Result<()> {
-    grow_hashset_in_budget(&MemoryBudget::host_default(), set, total, storage)
-}
-
-/// Progressively admit against `budget` and fallibly reserve the next chunk of
-/// slots in `map` toward `total` entries.
-pub fn grow_hashmap_in_budget<K: Eq + std::hash::Hash, V>(
-    budget: &MemoryBudget,
-    map: &mut crate::SeededHashMap<K, V>,
-    total: usize,
-    storage: &'static str,
-) -> Result<()> {
-    grow_hashmap_with_base(budget, 0, map, total, storage)
-}
-
-/// Variant of [`grow_hashmap_in_budget`] accounting for `base_bytes` already
-/// resident in sibling transient structures.
-pub fn grow_hashmap_with_base<K: Eq + std::hash::Hash, V>(
+/// Progressively admit against `budget` (accounting for `base_bytes` already
+/// resident in sibling transient structures) and fallibly reserve the next
+/// chunk of slots in `map` toward `total` entries.
+pub(crate) fn grow_hashmap_with_base<K: Eq + std::hash::Hash, V>(
     budget: &MemoryBudget,
     base_bytes: u128,
     map: &mut crate::SeededHashMap<K, V>,
@@ -108,17 +103,6 @@ pub fn grow_hashmap_with_base<K: Eq + std::hash::Hash, V>(
     check_hash_growth(budget, base_bytes, capacity, target, storage, hashmap_table_bytes::<K, V>)?;
     let additional = target.saturating_sub(map.len());
     reserve_row_storage(target, storage, |_| map.try_reserve(additional))
-}
-
-/// Progressively admit against host physical memory and fallibly reserve the
-/// next chunk of slots in `map` toward `total` entries.
-#[inline]
-pub fn grow_hashmap<K: Eq + std::hash::Hash, V>(
-    map: &mut crate::SeededHashMap<K, V>,
-    total: usize,
-    storage: &'static str,
-) -> Result<()> {
-    grow_hashmap_in_budget(&MemoryBudget::host_default(), map, total, storage)
 }
 
 fn check_hash_growth(
@@ -148,7 +132,9 @@ pub fn grow_vec_with_base<T>(
     storage: &'static str,
 ) -> Result<()> {
     let target = next_hash_target(vec.len(), vec.capacity(), total);
-    let bytes = (target as u128).saturating_mul(std::mem::size_of::<T>() as u128);
+    // A realloc that moves the vector may keep the old allocation until its copy finishes.
+    let elements = vec.capacity() as u128 + target as u128;
+    let bytes = elements.saturating_mul(std::mem::size_of::<T>() as u128);
     budget.check_transient(target, base_bytes.saturating_add(bytes), storage)?;
     let additional = target.saturating_sub(vec.len());
     reserve_row_storage(target, storage, |_| vec.try_reserve_exact(additional))
@@ -163,22 +149,34 @@ fn next_hash_target(len: usize, cap: usize, total: usize) -> usize {
     }
 }
 
+/// Admit a single-slot persistent owned plan against host physical memory and
+/// execute `f` with the admitted plan and its slot handle.
+#[inline]
+pub(crate) fn with_single_admitted<R>(
+    role: &'static str,
+    row_count: usize,
+    kind: BufferKind,
+    f: impl FnOnce(&mut AdmittedPlan, PlanSlot) -> Result<R>,
+) -> Result<R> {
+    let (plan, slot) = MaterializationPlan::single(role, row_count, kind);
+    let mut admitted = plan.admit_host_ephemeral()?;
+    let out = f(&mut admitted, slot)?;
+    admitted.finish();
+    Ok(out)
+}
+
 /// Prepare storage for `count` rows of `T` via a single-slot [`MaterializationPlan`].
 #[inline]
 pub fn reserve_rows<T>(count: usize, storage: &'static str) -> Result<Vec<T>> {
-    let mut budget = MemoryBudget::host_default();
-    let (plan, slot) = MaterializationPlan::single(
+    with_single_admitted(
         storage,
         count,
         BufferKind::RawWords {
             count,
             elem_bytes: std::mem::size_of::<T>(),
         },
-    );
-    let mut admitted = plan.admit(&mut budget)?;
-    let values = admitted.alloc_vec(slot, count)?;
-    admitted.finish();
-    Ok(values)
+        |admitted, slot| admitted.alloc_vec(slot, count),
+    )
 }
 
 /// Give an existing collection a fallible reservation before writing rows.
@@ -194,28 +192,14 @@ pub fn reserve_row_storage(
 /// Materialize `count` copies of `value` via a single-slot [`MaterializationPlan`].
 #[inline]
 pub fn repeat_rows<T: Copy>(value: T, count: usize, storage: &'static str) -> Result<Vec<T>> {
-    let mut budget = MemoryBudget::host_default();
-    let (plan, slot) = MaterializationPlan::single(
+    with_single_admitted(
         storage,
         count,
         BufferKind::RawWords {
             count,
             elem_bytes: std::mem::size_of::<T>(),
         },
-    );
-    let mut admitted = plan.admit(&mut budget)?;
-    let values = admitted.alloc_repeat(slot, value, count)?;
-    admitted.finish();
-    Ok(values)
-}
-
-/// Admit `count` values of `T` against host physical memory before allocating.
-#[inline]
-pub fn admit_storage<T>(count: usize, storage: &str) -> Result<()> {
-    admit_bytes(
-        count,
-        (count as u128).saturating_mul(std::mem::size_of::<T>() as u128),
-        storage,
+        |admitted, slot| admitted.alloc_repeat(slot, value, count),
     )
 }
 
@@ -225,14 +209,36 @@ pub fn admit_bytes(count: usize, bytes: u128, storage: &str) -> Result<()> {
     MemoryBudget::host_default().check_transient_str(count, bytes, storage)
 }
 
+/// Checked array shape for export. Even an empty array must be able to
+/// represent strides across its nonzero dimensions.
+#[doc(hidden)]
+pub fn checked_array_cells(shape: &[usize], itemsize: usize, role: &str) -> Result<usize> {
+    let stride = itemsize.max(1);
+    let bytes = shape.iter()
+        .filter(|&&dim| dim != 0)
+        .try_fold(stride, |bytes, &dim| bytes.checked_mul(dim))
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or_else(|| capacity_overflow(role))?;
+    Ok(if shape.contains(&0) { 0 } else { bytes / stride })
+}
+
 #[cold]
 #[inline(never)]
-pub(crate) fn reservation_error(count: usize, storage: &str) -> VolasError {
+#[doc(hidden)]
+pub fn reservation_error(count: usize, storage: &str) -> VolasError {
     VolasError::Memory(format!("cannot reserve {count} {storage}"))
 }
 
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+pub fn capacity_overflow(role: &str) -> VolasError {
+    VolasError::Overflow(format!("cannot reserve {role}: capacity overflow"))
+}
+
 #[inline]
-pub(crate) fn growth_capacity(held: usize, needed: usize) -> usize {
+#[doc(hidden)]
+pub fn growth_capacity(held: usize, needed: usize) -> usize {
     if needed > held {
         needed.max(held.saturating_mul(2))
     } else {
@@ -249,16 +255,6 @@ mod tests {
     fn storage_past_the_host_memory_is_refused_before_any_reservation() {
         let host = host_memory();
         let words = usize::try_from(host / 8).unwrap();
-        assert!(admit_storage::<u64>(words, "words").is_ok());
-        let error = admit_storage::<u64>(words + 1, "words").unwrap_err();
-        let expected = format!(
-            "cannot reserve {} words: {} bytes exceed the host's physical memory of {host} bytes",
-            words + 1,
-            (words as u128 + 1) * 8
-        );
-        assert_eq!(error, VolasError::Memory(expected));
-        assert!(admit_storage::<u8>(usize::try_from(host).unwrap_or(usize::MAX), "bytes").is_ok());
-        assert!(matches!(admit_storage::<u128>(usize::MAX, "cells"), Err(VolasError::Memory(_))));
         assert!(matches!(
             reserve_rows::<u64>(words + 1, "words"),
             Err(VolasError::Memory(m)) if m.contains("physical memory")
@@ -279,41 +275,41 @@ mod tests {
     #[test]
     fn hash_table_bytes_and_progressive_growth_admit_and_reserve() {
         assert_eq!(hashset_table_bytes::<&i64>(0), 0);
-        assert_eq!(hashset_table_bytes::<&i64>(4096), 8192 * 9);
-        assert_eq!(hashset_table_bytes::<&str>(4096), 8192 * 17);
+        assert_eq!(hashset_table_bytes::<&i64>(4096), 8192 * 9 + 16);
+        assert_eq!(hashset_table_bytes::<&str>(4096), 8192 * 17 + 16);
         assert_eq!(hashmap_table_bytes::<i64, usize>(0), 0);
-        assert_eq!(hashmap_table_bytes::<i64, usize>(4096), 8192 * 17);
-        assert!(admit_hashset::<&i64>(4096, "index label uniqueness table").is_ok());
-        assert!(admit_hashmap::<i64, usize>(4096, "frequency table").is_ok());
+        assert_eq!(hashmap_table_bytes::<i64, usize>(4096), 8192 * 17 + 16);
+        assert!(MemoryBudget::host_default().check_transient(4096, hashset_table_bytes::<&i64>(4096), "index label uniqueness table").is_ok());
         let host = host_memory();
         let over = usize::try_from(host / 9).unwrap_or(usize::MAX).saturating_add(1);
         assert!(matches!(
-            admit_hashset::<&i64>(over, "index label uniqueness table"),
+            MemoryBudget::host_default().check_transient(over, hashset_table_bytes::<&i64>(over), "index label uniqueness table"),
             Err(VolasError::Memory(m)) if m.contains("physical memory")
         ));
 
         let mut seen = crate::SeededHashSet::<usize>::default();
-        grow_hashset(&mut seen, 10_000, "index label uniqueness table").unwrap();
+        grow_hashset_in_budget(&MemoryBudget::host_default(), &mut seen, 10_000, "index label uniqueness table").unwrap();
         let first_cap = seen.capacity();
         assert!((INITIAL_HASH_CAP..10_000).contains(&first_cap));
         for i in 0..first_cap {
             assert!(seen.insert(i));
         }
-        grow_hashset(&mut seen, 10_000, "index label uniqueness table").unwrap();
+        grow_hashset_in_budget(&MemoryBudget::host_default(), &mut seen, 10_000, "index label uniqueness table").unwrap();
         assert!(seen.capacity() >= 10_000);
 
         let mut map = crate::SeededHashMap::<usize, usize>::default();
         let tight = MemoryBudget::with_cap(Some(1024));
         assert!(matches!(
-            grow_hashmap_in_budget(&tight, &mut map, 10_000, "frequency table"),
+            grow_hashmap_with_base(&tight, 0, &mut map, 10_000, "frequency table"),
             Err(VolasError::Memory(_))
         ));
-        grow_hashmap(&mut map, 10_000, "frequency table").unwrap();
+        let host_budget = MemoryBudget::host_default();
+        grow_hashmap_with_base(&host_budget, 0, &mut map, 10_000, "frequency table").unwrap();
         let map_first = map.capacity();
         for i in 0..map_first {
             map.insert(i, i);
         }
-        grow_hashmap(&mut map, 10_000, "frequency table").unwrap();
+        grow_hashmap_with_base(&host_budget, 0, &mut map, 10_000, "frequency table").unwrap();
         assert!(map.capacity() >= 10_000);
     }
 
@@ -387,13 +383,15 @@ mod tests {
         assert_eq!(plan.peak_bytes(), 64 + 48);
         assert!(!plan.is_zero_cost());
 
-        let mut admitted = plan.admit(&mut budget).unwrap();
-        assert_eq!(budget.committed(), 128);
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        assert_eq!(scope.committed(), 128);
         let _v0 = admitted.alloc_vec::<f64>(s0, 8).unwrap();
         let mut v3 = Vec::<f64>::new();
         admitted.reserve_existing(s3, &mut v3, 4).unwrap();
         admitted.claim_external(s4, 48);
         admitted.finish();
+        scope.commit();
     }
 
     #[test]
@@ -406,7 +404,8 @@ mod tests {
             4,
             BufferKind::RawWords { count: 4, elem_bytes: 4 },
         );
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
         let _ = admitted.alloc_vec::<u64>(slot, 4);
     }
 
@@ -420,7 +419,9 @@ mod tests {
             4,
             BufferKind::RawWords { count: 4, elem_bytes: 4 },
         );
-        let admitted = plan.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let admitted = plan.admit(&mut scope).unwrap();
         admitted.finish();
+        scope.commit();
     }
 }

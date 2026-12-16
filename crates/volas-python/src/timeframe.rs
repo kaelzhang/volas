@@ -1,7 +1,6 @@
 //! `volas.TimeFrame` + the time-frame / aggregator resolvers shared by the
 //! tf-aware DataFrame (`time_frame` constructor arg, `cumulate`).
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -188,20 +187,38 @@ pub(crate) fn resolve_time_frame(obj: &Bound<'_, PyAny>) -> PyResult<TimeFrame> 
     if let Ok(s) = obj.extract::<String>() {
         return TimeFrame::from_label(&s).map_err(pyerr);
     }
-    Err(PyTypeError::new_err(
+    Err(crate::errors::type_err(
         "time_frame must be a TimeFrame or a label string like '5m'",
     ))
 }
 
-/// Build an aggregation spec from the OHLCV defaults plus optional overrides
-/// (`{'volume': 'sum', 'open': 'first', ...}`).
-/// Build the aggregation spec, validating that every cumulator key
-/// names an existing column when the target frame's names are known — a
-/// misspelled key would otherwise be SILENTLY ignored, leaving the user
-/// convinced they overrode an aggregation they did not.
+/// Record a column key in `seen`, rejecting two distinct dict keys that alias
+/// the same column position.
+pub(crate) fn record_unique_column_key(
+    seen: &mut volas_core::SeededHashMap<usize, String>,
+    pos: usize,
+    key: String,
+    actual: &str,
+    op: &str,
+) -> PyResult<()> {
+    if let Some(prev) = seen.insert(pos, key) {
+        let current = seen.get(&pos).expect("just inserted");
+        return Err(crate::errors::val_err(format!(
+            "{op}: conflicting keys {prev:?} and {current:?} both name column {actual:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Build the OHLCV specification from the caller's explicit overrides. Python
+/// resolves override spellings to existing data columns, rejects aliases of
+/// the same column and rejects cached directive columns. Time supplies the
+/// implicit OHLCV defaults and validates overrides when binding the raw schema.
+/// Later batches are admitted against that bound schema.
 pub(crate) fn build_agg_spec_for(
     cumulators: Option<&Bound<'_, PyDict>>,
     frame: &volas_core::DataFrame,
+    is_computed: impl Fn(&str) -> bool,
 ) -> PyResult<AggSpec> {
     let mut spec = AggSpec::ohlcv();
     if let Some(dict) = cumulators {
@@ -211,16 +228,12 @@ pub(crate) fn build_agg_spec_for(
         for entry in items {
             let (k, v) = entry?;
             let name: String = k.extract()?;
-            let pos = require_cumulator_column(&name, crate::PyDataFrame::column_position(frame, &name).ok())?;
+            let pos = require_cumulator_column(&name, crate::frame::PyDataFrame::column_position(frame, &name).ok())?;
             let actual = frame.names()[pos].as_str();
-            admit_cumulator_column(&name, frame.is_computed(actual))?;
-            if let Some(prev) = seen.insert(pos, name.clone()) {
-                return Err(PyValueError::new_err(format!(
-                    "cumulators: conflicting keys {prev:?} and {name:?} both name column {actual:?}"
-                )));
-            }
+            admit_cumulator_column(&name, is_computed(actual))?;
+            record_unique_column_key(&mut seen, pos, name, actual, "cumulators")?;
             let agg_name: String = v.extract().map_err(|_| {
-                PyTypeError::new_err("cumulator values must be aggregator names like 'sum'")
+                crate::errors::type_err("cumulator values must be aggregator names like 'sum'")
             })?;
             spec.set(actual.to_string(), Agg::from_name(&agg_name).map_err(pyerr)?);
         }
@@ -230,13 +243,13 @@ pub(crate) fn build_agg_spec_for(
 
 pub(crate) fn require_cumulator_column(name: &str, position: Option<usize>) -> PyResult<usize> {
     position.ok_or_else(|| {
-        PyValueError::new_err(format!("cumulators: column {name:?} does not exist in the frame"))
+        crate::errors::val_err(format!("cumulators: column {name:?} does not exist in the frame"))
     })
 }
 
 pub(crate) fn admit_cumulator_column(name: &str, is_cached: bool) -> PyResult<()> {
     if is_cached {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::errors::val_err(format!(
             "cumulators: {name:?} names a cached directive column"
         )));
     }

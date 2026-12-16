@@ -547,19 +547,23 @@ def test_a_nan_clip_bound_is_no_bound():
 def test_text_to_float32_guards_the_range_and_names_its_target():
     assert series(['1.5', ' 2 ', None, 'inf']).astype('float32').to_list()[:2] == [1.5, 2.0]
     for cell in ('1e40', '-1e40'):
-        with pytest.raises(ValueError, match=f'cannot convert string "{cell}" to float32'):
+        with pytest.raises(volas.errors.OutOfBoundsError, match=f'string "{cell}" is out of the float32 range') as ei:
             series([cell]).astype('float32')
-    with pytest.raises(ValueError, match='cannot convert string "x" to float32'):
+        assert isinstance(ei.value, OverflowError)
+    with pytest.raises(volas.errors.InvalidCastValueError, match='cannot convert string "x" to float32') as ei:
         series(['x']).astype('float32')
-    with pytest.raises(ValueError, match='cannot convert string "x" to float64'):
+    assert isinstance(ei.value, ValueError)
+    with pytest.raises(volas.errors.InvalidCastValueError, match='cannot convert string "x" to float64') as ei:
         series(['x']).astype('float64')
+    assert isinstance(ei.value, ValueError)
     assert series(['1e40']).astype('float64').to_list() == [1e40]
 
 
 @pytest.mark.parametrize('cell', ['1e400', '-1e400'])
 def test_text_that_overflows_float64_is_also_out_of_range_for_float32(cell):
-    with pytest.raises(ValueError, match=f'cannot convert string "{cell}" to float32'):
+    with pytest.raises(volas.errors.OutOfBoundsError, match=f'string "{cell}" is out of the float32 range') as ei:
         series([cell]).astype('float32')
+    assert isinstance(ei.value, OverflowError)
 
 
 def test_text_is_rounded_directly_to_float32_and_keeps_explicit_infinity():
@@ -574,11 +578,16 @@ def test_text_is_rounded_directly_to_float32_and_keeps_explicit_infinity():
 @pytest.mark.parametrize('name', ['foo', 'Close', 'CLOSE_', 'notACommand'])
 def test_a_name_that_is_neither_a_column_nor_a_command_keeps_its_spelling(name):
     df = DataFrame({'close': [1.0, 2.0, 3.0]})
-    for read in (lambda: df[name], lambda: df[[name]], lambda: df.exec(name),
-                 lambda: df[f'{name} > 1'], lambda: df[f'ma:2@{name}']):
+    missing_column = f'column "{name}" not found'
+    unknown_directive = f'"{name}" is neither a column nor a built-in command'
+    for read, message in (
+        (lambda: df[name], missing_column), (lambda: df[[name]], missing_column),
+        (lambda: df.exec(name), unknown_directive), (lambda: df[f'{name} > 1'], missing_column),
+        (lambda: df[f'ma:2@{name}'], missing_column),
+    ):
         with pytest.raises(DirectiveValueError) as info:
             read()
-        assert str(info.value) == f'"{name}" is neither a column nor a built-in command'
+        assert str(info.value) == message
         assert isinstance(info.value, ValueError) and not isinstance(info.value, KeyError)
     assert df.columns == ['close']
 

@@ -1,7 +1,7 @@
 //! Three-bar candlestick patterns.
 
 use super::{
-    Averages, Price, Setting,
+    Averages, CandleMem, Price, Setting,
     candle_average_at, candle_average_series, candle_gap_down, candle_gap_up, color, each_bar,
     each_bar_avg_n, lowershadow, realbody, realbody_gap_down, realbody_gap_up, uppershadow,
     BODY_DOJI, BODY_LONG, BODY_SHORT, EQUAL, FAR, NEAR, SHADOW_LONG, SHADOW_SHORT,
@@ -10,21 +10,25 @@ use super::{
 
 /// Morning Star (TA-Lib CDLMORNINGSTAR): a long black body, a short star gapping down,
 /// then a white body closing well into the 1st — bullish reversal `100`. Lookback 12.
-pub(super) fn cdl_morningstar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, _origin: usize) -> Vec<f64> {
-    star::<true, P>(o, h, l, c, penetration, BODY_SHORT)
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cdl_morningstar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
+    Ok(star::<true, P>(o, h, l, c, penetration, BODY_SHORT, reserved))
 }
 
 /// Evening Star (TA-Lib CDLEVENINGSTAR): the bearish mirror of the morning star — long
 /// white, short star gapping up, then black closing well into the 1st — `-100`. Lookback 12.
-pub(super) fn cdl_eveningstar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, _origin: usize) -> Vec<f64> {
-    star::<false, P>(o, h, l, c, penetration, BODY_SHORT)
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cdl_eveningstar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
+    Ok(star::<false, P>(o, h, l, c, penetration, BODY_SHORT, reserved))
 }
 
 #[inline]
-fn star<const MORNING: bool, P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, middle: Setting) -> Vec<f64> {
+fn star<const MORNING: bool, P: Price>(
+    o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, middle: Setting, reserved: Vec<f64>,
+) -> Vec<f64> {
     let lb = middle.avg_period.max(BODY_LONG.avg_period).max(BODY_SHORT.avg_period) + 2;
     let direction = if MORNING { 1.0 } else { -1.0 };
-    each_bar(lb, o, h, l, c, |i| {
+    each_bar(lb, o, h, l, c, reserved, |i| {
         let older = i - 2;
         let prior = i - 1;
         if color(o, c, older) != -direction || color(o, c, i) != direction {
@@ -51,9 +55,9 @@ fn star<const MORNING: bool, P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penet
 
 /// Three Inside Up/Down (TA-Lib CDL3INSIDE): a harami (long body, engulfed short body)
 /// confirmed by a 3rd candle closing out of the 1st. `-color(1st)·100`. Lookback 12.
-pub(super) fn cdl_3inside_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
+pub(super) fn cdl_3inside_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 2;
-    each_bar(lb, o, h, l, c, |i| {
+    Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         let engulfed = o[i - 1].max(c[i - 1]) < o[i - 2].max(c[i - 2])
             && o[i - 1].min(c[i - 1]) > o[i - 2].min(c[i - 2]);
         let direction = color(o, c, i - 2);
@@ -71,14 +75,14 @@ pub(super) fn cdl_3inside_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _ori
         } else {
             0.0
         }
-    })
+    }))
 }
 
 /// Three Outside Up/Down (TA-Lib CDL3OUTSIDE): an engulfing confirmed by a 3rd candle
 /// continuing the move. `color(2nd)·100`. Lookback 3.
-pub(super) fn cdl_3outside_raw<P: Price>(o: &[P], _h: &[P], _l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
+pub(super) fn cdl_3outside_raw<P: Price>(o: &[P], _h: &[P], _l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let n = c.len();
-    let mut out = crate::buf::OutBuf::warmup(n, 3);
+    let mut out = crate::buf::OutBuf::from_reserved(reserved, n, 3);
     if n > 3 {
         let opens = o[1..n - 1].array_windows();
         let closes = c[1..].array_windows();
@@ -98,20 +102,21 @@ pub(super) fn cdl_3outside_raw<P: Price>(o: &[P], _h: &[P], _l: &[P], c: &[P], _
             unsafe { out.set(row + 3, signal) };
         }
     }
-    out.finish()
+    // SAFETY: every slot in `warm..n` was written in the loop above.
+    Ok(unsafe { out.finish() })
 }
 
 /// Three White Soldiers (TA-Lib CDL3WHITESOLDIERS): three rising white candles, each
 /// opening within the prior body, with tiny upper shadows and bodies not collapsing —
 /// bullish `100`. Lookback 12.
-pub(super) fn cdl_3whitesoldiers_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
+pub(super) fn cdl_3whitesoldiers_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = SHADOW_VERY_SHORT
         .avg_period
         .max(BODY_SHORT.avg_period)
         .max(NEAR.avg_period)
         .max(FAR.avg_period)
         + 2;
-    each_bar(lb, o, h, l, c, |i| {
+    Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         let older = i - 2;
         let previous = i - 1;
         let rising = c[i] > c[previous] && c[previous] > c[older]
@@ -133,16 +138,16 @@ pub(super) fn cdl_3whitesoldiers_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P
         } else {
             0.0
         }
-    })
+    }))
 }
 
 /// Three Black Crows (TA-Lib CDL3BLACKCROWS): after a white candle, three falling black
 /// candles each opening within the prior body with tiny lower shadows — bearish `-100`.
 /// Lookback 13.
-pub(super) fn cdl_3blackcrows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_3blackcrows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = SHADOW_VERY_SHORT.avg_period + 3;
-    let shadow_very_short = candle_average_series(SHADOW_VERY_SHORT, o, h, l, c, origin);
-    each_bar(lb, o, h, l, c, |i| {
+    let shadow_very_short = candle_average_series(SHADOW_VERY_SHORT, o, h, l, c, origin, mem)?;
+    Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         let short_lower =
             |k: usize| lowershadow(o, l, c, k) < shadow_very_short[k];
         if color(o, c, i - 3) > 0.0
@@ -164,37 +169,40 @@ pub(super) fn cdl_3blackcrows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], 
         } else {
             0.0
         }
-    })
+    }))
 }
 
 /// Morning Doji Star (TA-Lib CDLMORNINGDOJISTAR): a morning star whose middle candle is a
 /// doji — bullish `100`. Lookback 12.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn cdl_morningdojistar_raw<P: Price>(
     o: &[P],
     h: &[P],
     l: &[P],
     c: &[P],
     penetration: f64,
-    _origin: usize,
-) -> Vec<f64> {
-    star::<true, P>(o, h, l, c, penetration, BODY_DOJI)
+    _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>,
+) -> volas_core::Result<Vec<f64>> {
+    Ok(star::<true, P>(o, h, l, c, penetration, BODY_DOJI, reserved))
 }
 
 /// Evening Doji Star (TA-Lib CDLEVENINGDOJISTAR): the bearish mirror — `-100`. Lookback 12.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn cdl_eveningdojistar_raw<P: Price>(
     o: &[P],
     h: &[P],
     l: &[P],
     c: &[P],
     penetration: f64,
-    _origin: usize,
-) -> Vec<f64> {
-    star::<false, P>(o, h, l, c, penetration, BODY_DOJI)
+    _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>,
+) -> volas_core::Result<Vec<f64>> {
+    Ok(star::<false, P>(o, h, l, c, penetration, BODY_DOJI, reserved))
 }
 
 /// Abandoned Baby (TA-Lib CDLABANDONEDBABY): a long body, an isolated doji (gapped on
 /// both sides), then a body closing well into the 1st — reversal `color(i)·100`. Lookback 12.
-pub(super) fn cdl_abandonedbaby_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, origin: usize) -> Vec<f64> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cdl_abandonedbaby_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], penetration: f64, origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_DOJI
         .avg_period
         .max(BODY_LONG.avg_period)
@@ -206,7 +214,7 @@ pub(super) fn cdl_abandonedbaby_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P]
         o,
         h,
         l,
-        c, origin,
+        c, origin, reserved, mem,
         |i, hist| {
             let long_doji_body = realbody(o, c, i - 2) > hist[2][0] // BODY_LONG at i-2
             && realbody(o, c, i - 1) <= hist[1][1] // BODY_DOJI at i-1
@@ -232,10 +240,10 @@ pub(super) fn cdl_abandonedbaby_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P]
 
 /// Two Crows (TA-Lib CDL2CROWS): a long white, a black gapping up, then a black opening
 /// inside the 2nd and closing inside the 1st — bearish `-100`. Lookback 12.
-pub(super) fn cdl_2crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_2crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_LONG.avg_period + 2;
-    let body_long = candle_average_series(BODY_LONG, o, h, l, c, origin); // read at i-2
-    each_bar(lb, o, h, l, c, |i| {
+    let body_long = candle_average_series(BODY_LONG, o, h, l, c, origin, mem)?; // read at i-2
+    Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         let first_white = c[i - 2] >= o[i - 2];
         let second_black = c[i - 1] < o[i - 1];
         let third_black = c[i] < o[i];
@@ -253,18 +261,18 @@ pub(super) fn cdl_2crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origi
         } else {
             0.0
         }
-    })
+    }))
 }
 
 /// Upside Gap Two Crows (TA-Lib CDLUPSIDEGAP2CROWS): a long white, a short black gapping
 /// up, then a black engulfing the 2nd but still closing above the 1st — bearish `-100`.
 /// Lookback 12.
-pub(super) fn cdl_upsidegap2crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_upsidegap2crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 2;
     let settings = [BODY_LONG, BODY_SHORT];
-    let averages = super::Averages::new(settings, o, h, l, c, origin);
+    let averages = super::Averages::new(settings, o, h, l, c, origin, mem)?;
     let view = averages.views(settings);
-    each_bar(lb, o, h, l, c, |i| {
+    Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         if color(o, c, i - 2) > 0.0
             && color(o, c, i - 1) < 0.0
             && realbody_gap_up(o, c, i - 1, i - 2)
@@ -279,12 +287,12 @@ pub(super) fn cdl_upsidegap2crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[
         } else {
             0.0
         }
-    })
+    }))
 }
 
 /// Advance Block (TA-Lib CDLADVANCEBLOCK): three rising whites whose advance weakens
 /// (shrinking bodies / lengthening upper shadows) — bearish `-100`. Lookback 12.
-pub(super) fn cdl_advanceblock_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_advanceblock_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = SHADOW_LONG
         .avg_period
         .max(SHADOW_SHORT.avg_period)
@@ -298,7 +306,7 @@ pub(super) fn cdl_advanceblock_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P],
         o,
         h,
         l,
-        c, origin,
+        c, origin, reserved, mem,
         |i, hist| {
             let (rb, rb1, rb2) = (
                 realbody(o, c, i),
@@ -336,7 +344,7 @@ pub(super) fn cdl_advanceblock_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P],
 
 /// Stalled Pattern (TA-Lib CDLSTALLEDPATTERN): two long rising whites then a small white
 /// riding on the 2nd's shoulder — bearish `-100`. Lookback 12.
-pub(super) fn cdl_stalledpattern_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_stalledpattern_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_LONG
         .avg_period
         .max(BODY_SHORT.avg_period)
@@ -345,11 +353,11 @@ pub(super) fn cdl_stalledpattern_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P
         + 2;
     // Branch-heavy and strongly gated: the averages are computed lazily, only on the
     // bars that pass the cheap colour / close gates.
-    let body_long = candle_average_series(BODY_LONG, o, h, l, c, origin);
-    let body_short = candle_average_series(BODY_SHORT, o, h, l, c, origin);
-    let near = candle_average_series(NEAR, o, h, l, c, origin);
-    let shadow_very_short = candle_average_series(SHADOW_VERY_SHORT, o, h, l, c, origin);
-    each_bar(lb, o, h, l, c, |i| {
+    let body_long = candle_average_series(BODY_LONG, o, h, l, c, origin, mem)?;
+    let body_short = candle_average_series(BODY_SHORT, o, h, l, c, origin, mem)?;
+    let near = candle_average_series(NEAR, o, h, l, c, origin, mem)?;
+    let shadow_very_short = candle_average_series(SHADOW_VERY_SHORT, o, h, l, c, origin, mem)?;
+    Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         if color(o, c, i - 2) > 0.0
             && color(o, c, i - 1) > 0.0
             && color(o, c, i) > 0.0
@@ -367,17 +375,17 @@ pub(super) fn cdl_stalledpattern_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P
         } else {
             0.0
         }
-    })
+    }))
 }
 
 /// Identical Three Crows (TA-Lib CDLIDENTICAL3CROWS): three declining black candles with
 /// tiny lower shadows, each opening ≈ the prior close — bearish `-100`. Lookback 12.
-pub(super) fn cdl_identical3crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_identical3crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = SHADOW_VERY_SHORT.avg_period.max(EQUAL.avg_period) + 2;
     let settings = [SHADOW_VERY_SHORT, EQUAL];
-    let averages = super::Averages::new(settings, o, h, l, c, origin);
+    let averages = super::Averages::new(settings, o, h, l, c, origin, mem)?;
     let average = averages.views(settings);
-    each_bar(lb, o, h, l, c, |i| {
+    Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         let older = i - 2;
         let previous = i - 1;
         let falling = c[older] > c[previous] && c[previous] > c[i];
@@ -396,13 +404,13 @@ pub(super) fn cdl_identical3crows_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[
             return -100.0;
         }
         0.0
-    })
+    }))
 }
 
 /// Stick Sandwich (TA-Lib CDLSTICKSANDWICH): black, white (its low above the 1st close),
 /// black with the same close as the 1st — bullish `100`. Lookback 7.
-pub(super) fn cdl_sticksandwich_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize) -> Vec<f64> {
-    each_bar(EQUAL.avg_period + 2, o, h, l, c, |i| {
+pub(super) fn cdl_sticksandwich_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
+    Ok(each_bar(EQUAL.avg_period + 2, o, h, l, c, reserved, |i| {
         let older = i - 2;
         let middle = i - 1;
         if color(o, c, older) < 0.0
@@ -416,19 +424,19 @@ pub(super) fn cdl_sticksandwich_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P]
             }
         }
         0.0
-    })
+    }))
 }
 
 /// Tristar (TA-Lib CDLTRISTAR): three doji, the middle one gapping; `-100` if it gaps up
 /// (3rd not higher), `+100` if it gaps down (3rd not lower), else 0. Lookback 12. (All
 /// three doji bodies are tested against the threshold computed at `i-2`.)
-pub(super) fn cdl_tristar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_tristar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_DOJI.avg_period + 2;
     let n = c.len();
-    let mut out = crate::buf::OutBuf::warmup(n, lb);
+    let mut out = crate::buf::OutBuf::from_reserved(reserved, n, lb);
     if n > lb {
         // TA-Lib uses the BodyDoji average at bar i-2 for all three candles.
-        let averages = Averages::new([BODY_DOJI], o, h, l, c, origin);
+        let averages = Averages::new([BODY_DOJI], o, h, l, c, origin, mem)?;
         let doji_at = averages.views([BODY_DOJI]);
         let first = lb - 2;
         let opens = o[first..n].array_windows();
@@ -450,17 +458,18 @@ pub(super) fn cdl_tristar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], orig
             unsafe { out.set(lb + i, signal) };
         }
     }
-    out.finish()
+    // SAFETY: every slot in `warm..n` was written in the loop above.
+    Ok(unsafe { out.finish() })
 }
 
 /// Unique Three River Bottom (TA-Lib CDLUNIQUE3RIVER): a long black, a black harami with
 /// a new low, then a small white opening above the 2nd low — bullish `100`. Lookback 12.
-pub(super) fn cdl_unique3river_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_unique3river_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 2;
     let settings = [BODY_LONG, BODY_SHORT];
-    let averages = super::Averages::new(settings, o, h, l, c, origin);
+    let averages = super::Averages::new(settings, o, h, l, c, origin, mem)?;
     let view = averages.views(settings);
-    each_bar(lb, o, h, l, c, |i| {
+    Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         if color(o, c, i - 2) < 0.0
             && color(o, c, i - 1) < 0.0
             && c[i - 1] > c[i - 2]
@@ -475,15 +484,15 @@ pub(super) fn cdl_unique3river_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P],
         } else {
             0.0
         }
-    })
+    }))
 }
 
 /// Gapping Side-by-Side White Lines (TA-Lib CDLGAPSIDESIDEWHITE): two same-size white
 /// candles with the same open, gapping the same way off the 1st. `+100` for an up-gap,
 /// `-100` for a down-gap. Lookback 7.
-pub(super) fn cdl_gapsidesidewhite_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_gapsidesidewhite_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = NEAR.avg_period.max(EQUAL.avg_period) + 2;
-    each_bar_avg_n::<2, 3, P>([NEAR, EQUAL], lb, o, h, l, c, origin, |i, hist| {
+    each_bar_avg_n::<2, 3, P>([NEAR, EQUAL], lb, o, h, l, c, origin, reserved, mem, |i, hist| {
         let up = realbody_gap_up(o, c, i - 1, i - 2) && realbody_gap_up(o, c, i, i - 2);
         let down = realbody_gap_down(o, c, i - 1, i - 2) && realbody_gap_down(o, c, i, i - 2);
         let near = hist[1][0]; // NEAR at i-1
@@ -510,11 +519,11 @@ pub(super) fn cdl_gapsidesidewhite_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &
 /// Tasuki Gap (TA-Lib CDLTASUKIGAP): a gap, a candle, then an opposite candle opening
 /// within and closing back into the gap with a similar body. `color(1st of pair)·100`.
 /// Lookback 7.
-pub(super) fn cdl_tasukigap_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_tasukigap_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = NEAR.avg_period + 2;
     // Tasuki Gap only reads NEAR at i-1, and only once the gap / colour geometry passes.
-    let near = candle_average_series(NEAR, o, h, l, c, origin);
-    each_bar(lb, o, h, l, c, |i| {
+    let near = candle_average_series(NEAR, o, h, l, c, origin, mem)?;
+    Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         let c1 = if c[i - 1] >= o[i - 1] { 1.0 } else { -1.0 };
         let c0 = if c[i] >= o[i] { 1.0 } else { -1.0 };
         let up = c1 > 0.0
@@ -536,24 +545,24 @@ pub(super) fn cdl_tasukigap_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], or
         } else {
             0.0
         }
-    })
+    }))
 }
 
 /// Three Stars in the South (TA-Lib CDL3STARSINSOUTH): a long black with a long lower
 /// shadow, a smaller black holding above the prior low, then a small black marubozu
 /// inside the 2nd's range — bullish reversal `100`. Lookback 12.
-pub(super) fn cdl_3starsinsouth_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize) -> Vec<f64> {
+pub(super) fn cdl_3starsinsouth_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = SHADOW_VERY_SHORT
         .avg_period
         .max(SHADOW_LONG.avg_period)
         .max(BODY_LONG.avg_period)
         .max(BODY_SHORT.avg_period)
         + 2;
-    let body_long = candle_average_series(BODY_LONG, o, h, l, c, origin);
-    let body_short = candle_average_series(BODY_SHORT, o, h, l, c, origin);
-    let shadow_long = candle_average_series(SHADOW_LONG, o, h, l, c, origin);
-    let shadow_very_short = candle_average_series(SHADOW_VERY_SHORT, o, h, l, c, origin);
-    each_bar(lb, o, h, l, c, |i| {
+    let body_long = candle_average_series(BODY_LONG, o, h, l, c, origin, mem)?;
+    let body_short = candle_average_series(BODY_SHORT, o, h, l, c, origin, mem)?;
+    let shadow_long = candle_average_series(SHADOW_LONG, o, h, l, c, origin, mem)?;
+    let shadow_very_short = candle_average_series(SHADOW_VERY_SHORT, o, h, l, c, origin, mem)?;
+    Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         if color(o, c, i - 2) < 0.0
             && color(o, c, i - 1) < 0.0
             && color(o, c, i) < 0.0
@@ -575,5 +584,5 @@ pub(super) fn cdl_3starsinsouth_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P]
         } else {
             0.0
         }
-    })
+    }))
 }

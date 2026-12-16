@@ -40,12 +40,13 @@ build depends on:
 - the element layout of the values the route reads, mask included: the source's own
   dtype, or what its conversion hands back. A conversion's result is a NumPy array
   itself (never a masked array or another subclass, also when an array-like's
-  `__array__` hands one to NumPy). A pandas extension array's `to_numpy()` (categorical,
-  sparse, Arrow) may widen its values for a filled or missing cell (an `int8`
-  categorical with a missing cell is `float64`): its contract is the two layouts pandas
-  produces for its dtype, without and with such a cell, priced at the wider. A pandas
-  Arrow datetime column's `__arrow_array__()` hands back an Arrow array of the type it
-  handed back when planned, of the Arrow type its dtype declares;
+  `__array__` hands one to NumPy). Pandas extension columns follow their own routes:
+  Arrow-backed columns (`ArrowDtype` and `string[pyarrow]`) read through `__arrow_array__()`
+  and the Arrow import path (preserving validity bitmaps and valid `NaN`); `Categorical`
+  columns read `categories` and `codes` (`-1` as `volas.NA`) and keep the categories'
+  dtype instead of widening through `to_numpy()`; `Sparse` columns with an NA fill value
+  read `sp_values` directly by their subtype, while other extension arrays using
+  `to_numpy()` are priced at the wider layout pandas produces with or without missing cells;
 - the element kind: one volas has no dtype for (complex, timedelta, byte-string, void)
   raises `TypeError` before any column is built, wherever the values come from — a
   NumPy array, a masked array (the same refusal as an unmasked one), an array-like's or
@@ -153,9 +154,9 @@ Text that exists only once a conversion makes it (`tolist()`, `to_numpy()`, a Nu
 physical memory; more raises `MemoryError` before it is copied.
 
 A value a column's declared dtype does not hold — text in an array-like declaring
-float64 — raises `TypeError` naming the declared dtype, and the frame's column; a
-missing cell stays missing in the declared dtype, an inexact number is a dtype error,
-and one past the dtype's range an `OverflowError`.
+float64 — raises `DTypeError` (a `TypeError`) naming the declared dtype, and the frame's column; a
+missing cell stays missing in the declared dtype, an inexact number raises `PrecisionLossError`
+(a `ValueError`), and one past the dtype's range raises `OutOfBoundsError` (an `OverflowError`).
 
 A datetime or unsigned array-like assigned outside a frame's plan (`df[key] = values`)
 is read the same way: `.values`, or what its `__array__` hands NumPy, that is no NumPy

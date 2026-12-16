@@ -20,9 +20,9 @@ use crate::spec::{
     HV_TRADING_DAYS, MAX_LOOKBACK,
 };
 use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Cst, Form, FormArgs, Node};
+use std::borrow::Cow;
 use volas_core::{Result, VolasError};
 use volas_time::Span;
-use std::borrow::Cow;
 
 /// Lower a concrete syntax tree to a bound AST. A bare [`Node::Name`] is left
 /// unbound — without a frame it cannot be told apart from a column reference; see
@@ -32,9 +32,12 @@ pub(crate) fn bind_node(cst: &Cst) -> Result<BoundNode> {
         Node::Data(s) => Node::Data(s.clone()),
         Node::Name(s) => Node::Name(s.clone()),
         Node::Scalar(v) => Node::Scalar(*v),
-        Node::Command(c) => {
-            Node::Command(bind_command_node(&c.name, c.sub.as_deref(), &c.args, &c.series)?)
-        }
+        Node::Command(c) => Node::Command(bind_command_node(
+            &c.name,
+            c.sub.as_deref(),
+            &c.args,
+            &c.series,
+        )?),
         Node::Unary { op, operand } => Node::Unary {
             op: *op,
             operand: Box::new(bind_node(operand)?),
@@ -51,24 +54,24 @@ pub(crate) fn bind_node(cst: &Cst) -> Result<BoundNode> {
 fn spec_of(name: &str, sub: Option<&str>) -> Result<CommandSpec> {
     match command_spec(name, sub) {
         Some(spec) => Ok(spec),
-        None if is_command(name) => Err(VolasError::Value(match sub {
+        None if is_command(name) => Err(VolasError::Directive(match sub {
             Some(s) => format!("command \"{name}\" has no sub-command \"{s}\""),
             None => format!("command \"{name}\" requires a sub-command"),
         })),
-        None => Err(VolasError::Value(format!("unknown command \"{name}\""))),
+        None => Err(VolasError::Directive(format!("unknown command \"{name}\""))),
     }
 }
 
 /// `Err` when `name` is given more arguments or operands than its spec has slots.
 fn check_counts(name: &str, spec: &CommandSpec, args: usize, series: usize) -> Result<()> {
     if args > spec.args.len() {
-        return Err(VolasError::Value(format!(
+        return Err(VolasError::Directive(format!(
             "command \"{name}\" accepts at most {} argument(s), got {args}",
             spec.args.len()
         )));
     }
     if series > spec.series.len() {
-        return Err(VolasError::Value(format!(
+        return Err(VolasError::Directive(format!(
             "command \"{name}\" accepts at most {} series operand(s), got {series}",
             spec.series.len()
         )));
@@ -81,13 +84,15 @@ fn bind_arg(name: &str, spec: &CommandSpec, i: usize, s: &str) -> Result<ArgValu
     spec.args[i]
         .bound
         .bind(s)
-        .map_err(|why| VolasError::Value(format!("{name}: argument #{i} {why}, got '{s}'")))
+        .map_err(|why| VolasError::Directive(format!("{name}: argument #{i} {why}, got '{s}'")))
 }
 
 /// Whether an operand slot is filled: an absent slot or an empty name leaves it to the
 /// command's default column.
 fn filled<A>(series: &[Node<A>], i: usize) -> bool {
-    series.get(i).is_some_and(|n| !matches!(n, Node::Name(s) if s.is_empty()))
+    series
+        .get(i)
+        .is_some_and(|n| !matches!(n, Node::Name(s) if s.is_empty()))
 }
 
 /// Validate and resolve one command into its bound form: canonical name / sub,
@@ -114,23 +119,31 @@ pub(crate) fn bind_command_node(
     for (i, arg) in spec.args.iter().enumerate() {
         let value = match args.get(i).and_then(|o| o.as_deref()) {
             Some(s) => bind_arg(name, &spec, i, s)?,
-            None => arg
-                .default
-                .value()
-                .ok_or_else(|| VolasError::Value(format!("{name}: argument #{i} is required")))?,
+            None => arg.default.value().ok_or_else(|| {
+                VolasError::Directive(format!("{name}: argument #{i} is required"))
+            })?,
         };
         bound.push(value);
     }
     bind_cross_args(&canonical, &bound)?;
-    if let Some(i) = (0..spec.series.len()).find(|&i| spec.series[i].is_empty() && !filled(series, i)) {
-        return Err(VolasError::Value(format!("{name}: series argument #{i} is required")));
+    if let Some(i) =
+        (0..spec.series.len()).find(|&i| spec.series[i].is_empty() && !filled(series, i))
+    {
+        return Err(VolasError::Directive(format!(
+            "{name}: series argument #{i} is required"
+        )));
     }
 
     let series = series.iter().map(bind_node).collect::<Result<Vec<_>>>()?;
     Ok(Command {
         name: canonical.into_owned(),
         sub: sub.map(str::to_string),
-        args: Bound { values: bound.into_boxed_slice(), spec, bare: None, slot: None },
+        args: Bound {
+            values: bound.into_boxed_slice(),
+            spec,
+            bare: None,
+            slot: None,
+        },
         series,
     })
 }
@@ -157,55 +170,69 @@ pub(crate) fn bind_bare(name: &str) -> Result<Command<Bound>> {
 /// user wrote (a column name is case-sensitive, so `Close` is not `close`).
 pub(crate) fn bind_unowned(name: &str) -> Result<Command<Bound>> {
     if !is_command(&normalize(name)) {
-        return Err(VolasError::Value(format!(
+        return Err(VolasError::Directive(format!(
             "\"{name}\" is neither a column nor a built-in command"
         )));
     }
-    bind_command_node(name, None, &[], &[])
-}
-
-/// Whether `name` written bare (no colon, no arguments) is a built-in command it can
-/// run as: every argument has a default and every input a default column (`repeat`,
-/// whose input is a required `@` operand, cannot run bare).
-pub fn is_bare_command(name: &str) -> bool {
-    command_spec(&normalize(name), None).is_some_and(|spec| spec.usable_bare())
-}
-
-/// Canonical directive spelling of a physical data-column label. Invalid directive
-/// labels retain their ordinary exact-name semantics at the caller's lookup boundary.
-/// Unchanged identifiers borrow the schema label; only a changed spelling or an
-/// expression's rendered identity needs owned storage.
-#[inline]
-pub fn canonical_data_name(text: &str) -> Result<Cow<'_, str>> {
-    // Ordinary schema labels need neither a parsed tree nor its continuation facts.
-    // Keep the renderer's bare-name rule: only commands usable bare normalize.
-    let mut bytes = text.bytes();
-    if bytes.next().is_some_and(crate::parser::is_ident_start)
-        && bytes.all(crate::parser::is_ident_char)
-    {
-        // Lowercase identifiers already render identically, whether or not they
-        // are commands. Consult the spec only if normalization changes a label.
-        let normalized = normalize(text);
-        return Ok(if normalized != text && is_bare_command(&normalized) {
-            normalized
-        } else {
-            Cow::Borrowed(text)
-        });
-    }
-    crate::parse(text).map(|node| Cow::Owned(crate::stringify::stringify_node(node.node())))
+    bind_bare(name)
 }
 
 /// Bind to data columns named by `is_column`. A data column owns every canonical
 /// spelling of its directive, including references nested inside expressions.
-pub fn bind_frame(node: &Ast, is_column: &impl Fn(&str) -> bool, directive: &str) -> Result<Ast> {
-    bind_frame_resolved(node, &|name| is_column(name).then(|| name.to_string()), directive)
+pub fn bind_frame(node: &Ast, is_column: &impl Fn(&str) -> bool) -> Result<Ast> {
+    bind_frame_resolved(node, &|name| is_column(name).then(|| name.to_string()))
 }
 
 /// Bind canonical directive references to their physical data-column names. All
 /// expression levels use this one resolver; a resolved data node never becomes a
 /// command again when continuation or lookback facts are selected.
-pub fn bind_frame_resolved(node: &Ast, resolve: &impl Fn(&str) -> Option<String>, _directive: &str) -> Result<Ast> {
-    finish(bind_frame_node(node.node(), resolve)?)
+pub fn bind_frame_resolved(node: &Ast, resolve: &impl Fn(&str) -> Option<String>) -> Result<Ast> {
+    let mut bound = finish(bind_frame_node(node.node(), resolve)?)?;
+    bound.frame_bound = true;
+    Ok(bound)
+}
+
+/// Look up an exact data label, then its canonical directive identity on a plain
+/// [`volas_core::DataFrame`].
+pub(crate) fn data_column_name_in(
+    frame: &volas_core::DataFrame,
+    name: &str,
+    is_canonical: bool,
+) -> Option<String> {
+    if frame.has_column(name) {
+        return Some(name.to_string());
+    }
+    fn identity(label: &str) -> Cow<'_, str> {
+        crate::canonical_data_name(label).unwrap_or(Cow::Borrowed(label))
+    }
+    let canonical = if is_canonical {
+        Cow::Borrowed(name)
+    } else {
+        identity(name)
+    };
+    frame
+        .names()
+        .iter()
+        .find(|actual| identity(actual) == canonical)
+        .cloned()
+}
+
+/// Bind a directive against a plain [`volas_core::DataFrame`] by data identity:
+/// an exact column name or alias-spelled data column owns every equivalent directive
+/// spelling before bare-name command resolution runs.
+pub fn bind_dataframe(frame: &volas_core::DataFrame, node: &Ast) -> Result<Ast> {
+    let resolve = |name: &str| data_column_name_in(frame, name, true);
+    bind_frame_resolved(node, &resolve)
+}
+
+pub(crate) fn bind_for_execution<'a>(
+    frame: &volas_core::DataFrame,
+    node: &'a Ast,
+) -> Result<std::borrow::Cow<'a, Ast>> {
+    if node.frame_bound {
+        return Ok(std::borrow::Cow::Borrowed(node));
+    }
+    bind_dataframe(frame, node).map(std::borrow::Cow::Owned)
 }
 
 /// Seal a validated tree together with its continuation decision. The last check of a
@@ -216,18 +243,169 @@ pub fn bind_frame_resolved(node: &Ast, resolve: &impl Fn(&str) -> Option<String>
 pub(crate) fn finish(node: BoundNode) -> Result<Ast> {
     let lookback = crate::lookback::lookback_node(&node);
     if lookback > MAX_LOOKBACK {
-        return Err(VolasError::Value(format!(
-            "\"{}\" needs more rows before its first value than a frame can hold (at most {MAX_LOOKBACK})",
+        return Err(VolasError::Directive(format!(
+            "\"{}\" needs a lookback larger than a frame can hold (at most {MAX_LOOKBACK})",
             crate::stringify::stringify_node(&node)
         )));
     }
-    Ok(Ast::bound(node))
+    Ok(seal_bound(node))
 }
 
-fn bind_frame_node(node: &BoundNode, resolve: &impl Fn(&str) -> Option<String>) -> Result<BoundNode> {
+pub(crate) fn seal_bound(root: BoundNode) -> Ast {
+    let continuation = continuation_for(&root);
+    let (resume_rows, resume_inputs) = crate::lookback::resume_rows(&continuation);
+    Ast::new(root, continuation, resume_rows, resume_inputs)
+}
+
+fn continuation_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
+    match node {
+        Node::Command(cmd) if cmd.args.slot.is_none() => Some(Cow::Borrowed(cmd)),
+        Node::Name(name) if !name.is_empty() => Some(Cow::Owned(bind_bare(name).ok()?)),
+        _ => None,
+    }
+}
+
+fn keeps_continuation_state(node: &BoundNode, recursive_chain: bool) -> bool {
+    if !matches!(node, Node::Command(_) | Node::Name(_)) {
+        return false;
+    }
+    continuation_command(node).is_some_and(|cmd| {
+        // A recursive chain keeps RSV's stochastic window with its other
+        // stages, so consumers do not replay the discarded source prefix.
+        cmd.args.spec.resume(&cmd.args) != crate::spec::Resume::Recompute
+            || recursive_chain && cmd.name == "rsv"
+    })
+}
+
+fn stateful_nodes<'a>(node: &'a BoundNode, recursive_chain: bool, out: &mut Vec<&'a BoundNode>) {
+    match node {
+        Node::Command(c) => c.series.iter().for_each(|s| stateful_nodes(s, recursive_chain, out)),
+        Node::Unary { operand, .. } => stateful_nodes(operand, recursive_chain, out),
+        Node::Binary { left, right, .. } => {
+            stateful_nodes(left, recursive_chain, out);
+            stateful_nodes(right, recursive_chain, out);
+        }
+        Node::Data(_) | Node::Name(_) | Node::Scalar(_) => {}
+    }
+    if keeps_continuation_state(node, recursive_chain) {
+        out.push(node);
+    }
+}
+
+fn integer_chain_result(node: &BoundNode) -> bool {
+    use crate::types::UnaryOp;
+    let Node::Unary { op: UnaryOp::Neg, operand } = node else {
+        return false;
+    };
+    let mut operand = operand.as_ref();
+    while let Node::Unary { op: UnaryOp::Neg, operand: inner } = operand {
+        operand = inner;
+    }
+    match operand {
+        Node::Unary { op: UnaryOp::Not, .. } => true,
+        Node::Binary { op, .. } => !op.is_arithmetic(),
+        _ => false,
+    }
+}
+
+pub(crate) fn substitute_slots(node: &BoundNode, done: &[&BoundNode]) -> BoundNode {
+    if let Some(k) = done.iter().position(|d| std::ptr::eq(*d, node)) {
+        let command = match node {
+            Node::Command(command) => Cow::Borrowed(command),
+            _ => continuation_command(node).expect("a stateful command"),
+        };
+        let mut args = command.args.clone();
+        args.slot = Some(k);
+        return Node::Command(Command {
+            name: command.name.clone(),
+            sub: command.sub.clone(),
+            args,
+            series: Vec::new(),
+        });
+    }
+    match node {
+        Node::Command(c) => Node::Command(Command {
+            name: c.name.clone(),
+            sub: c.sub.clone(),
+            args: c.args.clone(),
+            series: c.series.iter().map(|s| substitute_slots(s, done)).collect(),
+        }),
+        Node::Unary { op, operand } => Node::Unary {
+            op: *op,
+            operand: Box::new(substitute_slots(operand, done)),
+        },
+        Node::Binary { left, op, right } => Node::Binary {
+            left: Box::new(substitute_slots(left, done)),
+            op: *op,
+            right: Box::new(substitute_slots(right, done)),
+        },
+        Node::Data(_) | Node::Name(_) | Node::Scalar(_) => node.clone(),
+    }
+}
+
+fn own_stage_node(nodes: &[&BoundNode], k: usize) -> BoundNode {
+    match nodes[k] {
+        Node::Command(c) => Node::Command(Command {
+            name: c.name.clone(),
+            sub: c.sub.clone(),
+            args: c.args.clone(),
+            series: c.series.iter().map(|s| substitute_slots(s, &nodes[..k])).collect(),
+        }),
+        other => Node::Command(continuation_command(other).expect("a stateful command").into_owned()),
+    }
+}
+
+/// Pure AST continuation classifier owned by `bind`: partitions a bound tree into
+/// `None`, `Own`, or a post-order `Chain` without depending on `exec_resume`.
+pub(crate) fn continuation_for(node: &BoundNode) -> crate::types::Continuation {
+    use crate::types::{ChainPlan, Continuation};
+    let mut nodes = Vec::new();
+    stateful_nodes(node, crate::lookback::highest_history(node).recursive(), &mut nodes);
+    let own_only = nodes.len() == 1 && std::ptr::eq(nodes[0], node);
+    if !nodes.is_empty() && !own_only {
+        let top = substitute_slots(node, &nodes);
+        let top_lookback = crate::lookback::lookback_node(&top);
+        let mut frame_span = top_lookback;
+        let mut input_span = top_lookback;
+        let prepared = (0..nodes.len())
+            .map(|k| {
+                let stage = own_stage_node(&nodes, k);
+                let Node::Command(command) = &stage else { unreachable!("a chain stage is a command"); };
+                let continuation = Continuation::Own(Box::new(command.clone()));
+                let (resume_rows, resume_inputs) = crate::lookback::resume_rows(&continuation);
+                let own = Ast::new(stage, continuation, resume_rows, resume_inputs);
+                frame_span = frame_span.max(own.resume_rows());
+                input_span = input_span.max(own.resume_inputs());
+                own
+            })
+            .collect();
+        return Continuation::Chain(ChainPlan {
+            nodes: prepared,
+            top: Box::new(top),
+            span: crate::lookback::warm_span(crate::lookback::lookback_node(node)),
+            integer_result: integer_chain_result(node),
+            frame_span,
+            input_span,
+        });
+    }
+    if let Some(c) = continuation_command(node)
+        .filter(|c| c.args.spec.resume(&c.args) != crate::spec::Resume::Recompute)
+    {
+        Continuation::Own(Box::new(c.into_owned()))
+    } else {
+        Continuation::None
+    }
+}
+
+fn bind_frame_node(
+    node: &BoundNode,
+    resolve: &impl Fn(&str) -> Option<String>,
+) -> Result<BoundNode> {
     let canonical = crate::stringify::stringify_node(node);
     if !canonical.is_empty() && !matches!(node, Node::Scalar(_)) {
-        if let Some(name) = resolve(&canonical) { return Ok(Node::Data(name)); }
+        if let Some(name) = resolve(&canonical) {
+            return Ok(Node::Data(name));
+        }
     }
     Ok(match node {
         Node::Name(name) if name.is_empty() => node.clone(),
@@ -258,18 +436,23 @@ fn bind_frame_node(node: &BoundNode, resolve: &impl Fn(&str) -> Option<String>) 
 /// Whether the frame-bound `node` uses a built-in command through a bare name
 /// whose canonical command name is `name`. Command spelling does not affect its
 /// identity; the prospective data column's `name` stays case-sensitive.
-pub fn uses_bare_command(node: &Ast, name: &str) -> bool {
+#[cfg(test)]
+pub(crate) fn uses_bare_command(node: &Ast, name: &str) -> bool {
     uses_bare_node(node.node(), name)
 }
 
+#[cfg(test)]
 fn uses_bare_node(node: &BoundNode, name: &str) -> bool {
     match node {
         Node::Data(_) | Node::Name(_) | Node::Scalar(_) => false,
         Node::Command(c) => {
-            (c.args.bare.is_some() && c.name == name) || c.series.iter().any(|s| uses_bare_node(s, name))
+            (c.args.bare.is_some() && c.name == name)
+                || c.series.iter().any(|s| uses_bare_node(s, name))
         }
         Node::Unary { operand, .. } => uses_bare_node(operand, name),
-        Node::Binary { left, right, .. } => uses_bare_node(left, name) || uses_bare_node(right, name),
+        Node::Binary { left, right, .. } => {
+            uses_bare_node(left, name) || uses_bare_node(right, name)
+        }
     }
 }
 
@@ -280,9 +463,18 @@ pub fn uses_command_shadow(node: &Ast, name: &str) -> bool {
     fn reads(node: &BoundNode, name: &str) -> bool {
         match node {
             Node::Data(_) | Node::Name(_) | Node::Scalar(_) => false,
-            Node::Command(c) => crate::stringify::stringify_node(node) == name || c.series.iter().any(|s| reads(s, name)),
-            Node::Unary { operand, .. } => crate::stringify::stringify_node(node) == name || reads(operand, name),
-            Node::Binary { left, right, .. } => crate::stringify::stringify_node(node) == name || reads(left, name) || reads(right, name),
+            Node::Command(c) => {
+                crate::stringify::stringify_node(node) == name
+                    || c.series.iter().any(|s| reads(s, name))
+            }
+            Node::Unary { operand, .. } => {
+                crate::stringify::stringify_node(node) == name || reads(operand, name)
+            }
+            Node::Binary { left, right, .. } => {
+                crate::stringify::stringify_node(node) == name
+                    || reads(left, name)
+                    || reads(right, name)
+            }
         }
     }
     reads(node.node(), name)
@@ -295,14 +487,16 @@ pub fn uses_command_shadow(node: &Ast, name: &str) -> bool {
 /// unverifiable column reference and passes.
 fn check_bare_command(name: &str) -> Result<()> {
     if is_command(&normalize(name)) {
-        bind_command_node(name, None, &[], &[])?;
+        bind_bare(name)?;
     }
     Ok(())
 }
 
 /// Walk a bound [`Ast`] applying only the bare-name rule — every `Command` was
 /// already validated when `bind` produced the tree. Used by `directive_lookback`.
-pub fn check_bare(node: &Ast) -> Result<()> { check_bare_node(node.node()) }
+pub fn check_bare(node: &Ast) -> Result<()> {
+    check_bare_node(node.node())
+}
 
 pub(crate) fn check_bare_node(node: &BoundNode) -> Result<()> {
     match node {
@@ -331,7 +525,9 @@ pub fn bind_form(cst: &Cst) -> Result<Form> {
         Node::Name(name) => {
             let canonical = normalize(name);
             if is_command(&canonical) && command_spec(&canonical, None).is_none() {
-                return Err(VolasError::Value(format!("command \"{canonical}\" requires a sub-command")));
+                return Err(VolasError::Directive(format!(
+                    "command \"{canonical}\" requires a sub-command"
+                )));
             }
             Node::Name(name.clone())
         }
@@ -355,7 +551,10 @@ pub fn bind_form(cst: &Cst) -> Result<Form> {
                 series: c.series.iter().map(bind_form).collect::<Result<_>>()?,
             })
         }
-        Node::Unary { op, operand } => Node::Unary { op: *op, operand: Box::new(bind_form(operand)?) },
+        Node::Unary { op, operand } => Node::Unary {
+            op: *op,
+            operand: Box::new(bind_form(operand)?),
+        },
         Node::Binary { left, op, right } => Node::Binary {
             left: Box::new(bind_form(left)?),
             op: *op,
@@ -372,7 +571,8 @@ fn check_form_cross(name: &str, spec: &CommandSpec, values: &[Option<ArgValue>])
         // hv's time frame / trading days / session all have defaults: the rule runs on
         // every form
         "hv" => {
-            let known = |i| slot(i).expect("hv's time frame, trading days and session have defaults");
+            let known =
+                |i| slot(i).expect("hv's time frame, trading days and session have defaults");
             check_hv_args(&known(1), &known(2), &known(3))
         }
         "mavp" => match (slot(0), slot(1)) {
@@ -398,7 +598,7 @@ fn bind_cross_args(name: &str, args: &[ArgValue]) -> Result<()> {
 fn check_mavp_limits(min_p: &ArgValue, max_p: &ArgValue) -> Result<()> {
     let (min_p, max_p) = (min_p.as_usize(), max_p.as_usize());
     if min_p > max_p {
-        return Err(VolasError::Value(format!(
+        return Err(VolasError::Directive(format!(
             "mavp: min_period ({min_p}) must be <= max_period ({max_p})"
         )));
     }
@@ -428,7 +628,7 @@ fn check_hv_args(time_frame: &ArgValue, trading_days: &ArgValue, session: &ArgVa
         ),
         _ => return Ok(()),
     };
-    Err(VolasError::Value(format!("hv: {why}")))
+    Err(VolasError::Directive(format!("hv: {why}")))
 }
 
 #[cfg(test)]

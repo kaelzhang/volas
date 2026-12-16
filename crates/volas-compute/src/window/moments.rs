@@ -3,7 +3,7 @@
 //! own mean. An expired outlier cannot affect the summary of later windows.
 
 use super::{is_constant, win_start, try_window_center};
-use crate::missing::is_missing;
+use crate::missing::is_nan;
 use volas_numeric::moments;
 use volas_numeric::{SpillBudget, SpillExhausted};
 use volas_numeric::window::{read_kurt, SlidingPowerState};
@@ -12,34 +12,40 @@ use volas_numeric::window::{read_kurt, SlidingPowerState};
 /// building expansions for small windows. This also bounds warm-up work.
 pub(super) const DIRECT_ROWS: usize = 256;
 
-fn direct<const KURTOSIS: bool>(
-    rows: &[f64], present: &mut Vec<f64>, normalized: &mut Vec<f64>, minimum: usize, budget: Option<&SpillBudget>,
+fn direct<const KURTOSIS: bool, const FINITE: bool>(
+    rows: &[f64], present: &mut Vec<f64>, normalized: &mut Vec<f64>, minimum: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
-    #[cfg(test)]
+    #[cfg(all(test, volas_test_work))]
     super::tests::count_statistic_work(rows.len());
-    if crate::missing::any_missing(rows) {
+    if !FINITE && crate::missing::any_nan(rows) {
         present.clear();
-        present.extend(rows.iter().copied().filter(|&x| !is_missing(x)));
+        present.extend(rows.iter().copied().filter(|&x| !is_nan(x)));
         return direct_present::<KURTOSIS>(present, normalized, minimum, budget);
     }
-    direct_present::<KURTOSIS>(rows, normalized, minimum, budget)
+    direct_rows::<KURTOSIS, FINITE>(rows, normalized, minimum, budget)
 }
 
-fn direct_present<const KURTOSIS: bool>(
-    rows: &[f64], normalized: &mut Vec<f64>, minimum: usize, budget: Option<&SpillBudget>,
+pub(super) fn direct_present<const KURTOSIS: bool>(
+    rows: &[f64], normalized: &mut Vec<f64>, minimum: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
-    if rows.len() < minimum {
+    direct_rows::<KURTOSIS, false>(rows, normalized, minimum, budget)
+}
+
+fn direct_rows<const KURTOSIS: bool, const FINITE: bool>(
+    rows: &[f64], normalized: &mut Vec<f64>, minimum: usize, budget: &SpillBudget,
+) -> Result<f64, SpillExhausted> {
+    if rows.len() < minimum || (!FINITE && rows.iter().any(|x| x.is_infinite())) {
         return Ok(f64::NAN);
     }
     if !KURTOSIS {
-        return moments::try_skew_present_with_scratch(rows, normalized, budget);
+        return moments::try_skew_present(rows, budget);
     }
     if is_constant(rows) {
         return Ok(-3.0);
     }
     let n = rows.len() as f64;
     let powers = |b: &[f64]| -> Result<_, SpillExhausted> {
-        let (m2, higher) = try_window_center(b, budget)?.fourth_powers(b);
+        let (m2, higher) = try_window_center(b, budget)?.fourth_powers(b.iter().copied());
         Ok((m2 / n, higher / n))
     };
     let read = |m2, higher| read_kurt(n, m2, higher);
@@ -60,25 +66,18 @@ fn recover_kurt_direct(
     Ok(read(m2, higher))
 }
 
-pub(super) fn slide<const KURTOSIS: bool>(data: &[f64], window: usize, minimum: usize) -> Vec<f64> {
-    slide_into::<KURTOSIS>(
-        data, window, minimum, Vec::with_capacity(data.len()), Vec::new(), Vec::new(), None,
-    ).expect("ordinary window expansion can grow")
-}
-
-pub(super) fn slide_into<const KURTOSIS: bool>(
+pub(super) fn slide_into<const KURTOSIS: bool, const FINITE: bool>(
     data: &[f64],
     window: usize,
     minimum: usize,
     mut out: Vec<f64>,
     mut present: Vec<f64>,
     mut normalized: Vec<f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<Vec<f64>, SpillExhausted> {
-    let minimum = minimum.max(if KURTOSIS { 4 } else { 3 });
     if window.min(data.len()) <= DIRECT_ROWS {
         for i in 0..data.len() {
-            out.push(direct::<KURTOSIS>(&data[win_start(i, window)..=i], &mut present, &mut normalized, minimum, budget)?);
+            out.push(direct::<KURTOSIS, FINITE>(&data[win_start(i, window)..=i], &mut present, &mut normalized, minimum, budget)?);
         }
         return Ok(out);
     }
@@ -93,7 +92,7 @@ pub(super) fn slide_into<const KURTOSIS: bool>(
         let value = if sums.count() < minimum {
             f64::NAN
         } else if i - start < DIRECT_ROWS || !sums.can_slide::<KURTOSIS>() {
-            direct::<KURTOSIS>(&data[start..=i], &mut present, &mut normalized, minimum, budget)?
+            direct::<KURTOSIS, FINITE>(&data[start..=i], &mut present, &mut normalized, minimum, budget)?
         } else {
             sums.try_read::<KURTOSIS>()?
         };

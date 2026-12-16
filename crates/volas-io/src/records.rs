@@ -1,29 +1,17 @@
 //! Streaming record decoding and allocation accounting for CSV materialization.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::io::{self, Read};
 use std::path::Path;
 
-use csv_core::{ReadRecordResult, Reader, ReaderBuilder};
-use volas_core::materialization::{hashmap_table_bytes, hashset_table_bytes};
-use volas_core::{reserve_row_storage, MemoryBudget, Result, VolasError};
-
-use crate::{ReadCsvOptions, DEFAULT_NA_VALUES};
+use volas_core::{hashtable_bytes, reserve_row_storage, MemoryBudget, Result, VolasError};
 
 const CHUNK: usize = 8 * 1024;
 
-// The core table price includes a control byte per bucket. Allow for the
-// mirrored control group beyond the last bucket as well.
-const CONTROL_TAIL: u128 = 16;
-
 pub(super) fn map_bytes<K, V>(count: usize) -> u128 {
-    hashmap_table_bytes::<K, V>(count) + if count == 0 { 0 } else { CONTROL_TAIL }
-}
-
-pub(super) fn set_bytes<K>(count: usize) -> u128 {
-    hashset_table_bytes::<K>(count) + if count == 0 { 0 } else { CONTROL_TAIL }
+    hashtable_bytes(count, size_of::<(K, V)>())
 }
 
 pub(super) fn vec_bytes<T>(values: &Vec<T>) -> u128 {
@@ -79,8 +67,17 @@ impl Live {
         Ok(text)
     }
 
-    pub(super) fn release(&mut self, bytes: u128) {
-        self.bytes -= bytes;
+    pub(super) fn release(&mut self, bytes: u128) -> Result<()> {
+        match self.bytes.checked_sub(bytes) {
+            Some(remaining) => {
+                self.bytes = remaining;
+                Ok(())
+            }
+            None => Err(VolasError::Value(format!(
+                "CSV live byte accounting underflow: {} < {bytes}",
+                self.bytes
+            ))),
+        }
     }
 }
 
@@ -89,12 +86,11 @@ impl Live {
 pub(super) struct Records<'a, R> {
     reader: R,
     path: &'a Path,
-    tokenizer: Reader,
+    delimiter: u8,
     input: Vec<u8>,
     start: usize,
     end: usize,
     eof: bool,
-    first: bool,
     ordinal: u64,
     line: u64,
     after_cr: bool,
@@ -105,35 +101,36 @@ pub(super) struct Records<'a, R> {
 impl<'a, R: Read> Records<'a, R> {
     pub(super) fn new(reader: R, path: &'a Path, delimiter: u8, live: &mut Live) -> Result<Self> {
         let mut input = live.vec(CHUNK, "CSV input bytes")?;
-        let mut output = live.vec(128, "CSV record bytes")?;
-        let mut ends = live.vec(16, "CSV field ends")?;
+        let output = live.vec(128, "CSV record bytes")?;
+        let ends = live.vec(16, "CSV field ends")?;
         input.resize(CHUNK, 0);
-        output.resize(output.capacity(), 0);
-        ends.resize(ends.capacity(), 0);
-        Ok(Self {
+        let mut records = Self {
             reader,
             path,
-            tokenizer: ReaderBuilder::new().delimiter(delimiter).build(),
+            delimiter,
             input,
             start: 0,
             end: 0,
             eof: false,
-            first: true,
             ordinal: 0,
             line: 1,
             after_cr: false,
             output,
             ends,
-        })
+        };
+        // Buffer the complete BOM candidate even when the stream yields one
+        // byte at a time. Only the stream prefix can be a BOM.
+        const BOM: &[u8] = b"\xef\xbb\xbf";
+        records.refill(BOM.len())?;
+        if records.input[..records.end].starts_with(BOM) {
+            records.start = BOM.len();
+        }
+        Ok(records)
     }
 
-    fn refill(&mut self) -> Result<()> {
+    fn refill(&mut self, minimum: usize) -> Result<()> {
         self.start = 0;
         self.end = 0;
-        // Give csv-core the full UTF-8 BOM and at least one byte after it, even on a
-        // reader that yields one byte at a time: csv-core strips the BOM and reads an
-        // empty remainder as the end of input. Later refills pass every short read through.
-        let minimum = if self.first { 4 } else { 1 };
         while !self.eof && self.end < minimum {
             match self.reader.read(&mut self.input[self.end..]) {
                 Ok(0) => self.eof = true,
@@ -142,86 +139,116 @@ impl<'a, R: Read> Records<'a, R> {
                 Err(error) => return Err(VolasError::io(&error, self.path)),
             }
         }
-        self.first = false;
         Ok(())
     }
 
-    pub(super) fn next(&mut self, live: &mut Live, context: &'static str) -> Result<Option<Record<'_>>> {
-        let mut bytes = 0;
-        let mut fields = 0;
-        let mut record_line = None;
-        let mut start_of_file = self.first;
-        loop {
-            if self.start == self.end && !self.eof {
-                self.refill()?;
+    fn read_byte(&mut self) -> Result<Option<u8>> {
+        if self.start == self.end {
+            if self.eof {
+                return Ok(None);
             }
-            let (state, consumed, written, counted) = self.tokenizer.read_record(
-                &self.input[self.start..self.end],
-                &mut self.output[bytes..],
-                &mut self.ends[fields..],
-            );
-            let mut input = &self.input[self.start..self.start + consumed];
-            if start_of_file {
-                input = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
-                start_of_file = false;
-            }
-            // csv-core discards leading blank lines. Count those separately
-            // to locate the first byte of the record, including an opening quote.
-            if record_line.is_none() {
-                let blank = input.iter().take_while(|&&b| matches!(b, b'\r' | b'\n')).count();
-                advance_lines(&input[..blank], &mut self.line, &mut self.after_cr);
-                input = &input[blank..];
-                if !input.is_empty() {
-                    record_line = Some(self.line);
-                }
-            }
-            advance_lines(input, &mut self.line, &mut self.after_cr);
-            self.start += consumed;
-            bytes += written;
-            fields += counted;
-            match state {
-                ReadRecordResult::InputEmpty => {}
-                ReadRecordResult::OutputFull => {
-                    let capacity = self.output.capacity().saturating_mul(2);
-                    live.reserve(&mut self.output, capacity, "CSV record bytes")?;
-                    self.output.resize(self.output.capacity(), 0);
-                }
-                ReadRecordResult::OutputEndsFull => {
-                    let capacity = self.ends.capacity().saturating_mul(2);
-                    live.reserve(&mut self.ends, capacity, "CSV field ends")?;
-                    self.ends.resize(self.ends.capacity(), 0);
-                }
-                ReadRecordResult::Record => {
-                    self.ordinal += 1;
-                    let location = Location { ordinal: self.ordinal, line: record_line.unwrap_or(self.line) };
-                    let invalid = || location.error(context, format_args!("invalid UTF-8 in CSV field"));
-                    let text = std::str::from_utf8(&self.output[..bytes]).map_err(|_| invalid())?;
-                    let ends = &self.ends[..fields];
-                    if ends.iter().any(|&end| !text.is_char_boundary(end)) {
-                        return Err(invalid());
-                    }
-                    return Ok(Some(Record { text, ends, location }));
-                }
-                ReadRecordResult::End => return Ok(None),
+            self.refill(1)?;
+            if self.end == 0 {
+                return Ok(None);
             }
         }
+        let byte = self.input[self.start];
+        self.start += 1;
+        self.line += u64::from(byte == b'\r' || (byte == b'\n' && !self.after_cr));
+        self.after_cr = byte == b'\r';
+        Ok(Some(byte))
     }
 
-    pub(super) fn finish(self, live: &mut Live) {
-        live.release(vec_bytes(&self.input) + vec_bytes(&self.output) + vec_bytes(&self.ends));
+    pub(super) fn next(
+        &mut self,
+        live: &mut Live,
+        context: &'static str,
+    ) -> Result<Option<Record<'_>>> {
+        use FieldState::{AfterQuote, Quoted, Start, Unquoted};
+
+        // Blank physical lines (including a split CRLF) carry no fields.
+        let first = loop {
+            match self.read_byte()? {
+                Some(b'\r' | b'\n') => {}
+                Some(byte) => break byte,
+                None => return Ok(None),
+            }
+        };
+        self.output.clear();
+        self.ends.clear();
+        self.ordinal += 1;
+        let location = Location { ordinal: self.ordinal, line: self.line };
+        let mut state = Start;
+        let mut byte = Some(first);
+        loop {
+            match (state, byte) {
+                (Quoted, None) => {
+                    return Err(location.error(context, format_args!("unterminated quoted field")));
+                }
+                (Quoted, Some(b'"')) => state = AfterQuote,
+                (Quoted, Some(value)) => {
+                    push_buffered(&mut self.output, value, live, "CSV record bytes")?;
+                }
+                (AfterQuote, Some(b'"')) => {
+                    push_buffered(&mut self.output, b'"', live, "CSV record bytes")?;
+                    state = Quoted;
+                }
+                (_, None | Some(b'\r' | b'\n')) => {
+                    push_buffered(&mut self.ends, self.output.len(), live, "CSV field ends")?;
+                    break;
+                }
+                (_, Some(value)) if value == self.delimiter => {
+                    push_buffered(&mut self.ends, self.output.len(), live, "CSV field ends")?;
+                    state = Start;
+                }
+                (AfterQuote, Some(_)) => {
+                    return Err(location.error(
+                        context,
+                        format_args!("unexpected byte after closing quote"),
+                    ));
+                }
+                (Start, Some(b'"')) => state = Quoted,
+                (_, Some(value)) => {
+                    push_buffered(&mut self.output, value, live, "CSV record bytes")?;
+                    state = Unquoted;
+                }
+            }
+            byte = self.read_byte()?;
+        }
+
+        let invalid = || location.error(context, format_args!("invalid UTF-8 in CSV field"));
+        let text = std::str::from_utf8(&self.output).map_err(|_| invalid())?;
+        if self.ends.iter().any(|&end| !text.is_char_boundary(end)) {
+            return Err(invalid());
+        }
+        Ok(Some(Record { text, ends: &self.ends, location }))
+    }
+
+    pub(super) fn finish(self, live: &mut Live) -> Result<()> {
+        live.release(vec_bytes(&self.input) + vec_bytes(&self.output) + vec_bytes(&self.ends))
     }
 }
 
-// Match the tokenizer's CR/LF/CRLF dialect, including pairs split across reads.
-fn advance_lines(input: &[u8], line: &mut u64, after_cr: &mut bool) {
-    let mut count = 0;
-    let mut cr = *after_cr;
-    for &byte in input {
-        count += u64::from(byte == b'\r' || (byte == b'\n' && !cr));
-        cr = byte == b'\r';
+#[derive(Clone, Copy)]
+enum FieldState {
+    Start,
+    Unquoted,
+    Quoted,
+    AfterQuote,
+}
+
+fn push_buffered<T>(
+    values: &mut Vec<T>,
+    value: T,
+    live: &mut Live,
+    role: &'static str,
+) -> Result<()> {
+    if values.len() == values.capacity() {
+        let capacity = values.capacity().saturating_mul(2);
+        live.reserve(values, capacity, role)?;
     }
-    *line += count;
-    *after_cr = cr;
+    values.push(value);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -306,7 +333,7 @@ pub(super) fn column_names(record: &Record<'_>, live: &mut Live) -> Result<(Vec<
                 next.set(suffix);
                 return Ok(Some(candidate));
             }
-            live.release(candidate.capacity() as u128);
+            live.release(candidate.capacity() as u128)?;
         }
     };
     for name in record.iter() {
@@ -323,38 +350,12 @@ pub(super) fn column_names(record: &Record<'_>, live: &mut Live) -> Result<(Vec<
         write!(placeholder, "Unnamed: {i}").expect("writing to a string");
         *name = match duplicate(&placeholder, live)? {
             Some(name) => {
-                live.release(placeholder.capacity() as u128);
+                live.release(placeholder.capacity() as u128)?;
                 name
             }
             None => placeholder,
         };
     }
-    live.release(table_bytes);
+    live.release(table_bytes)?;
     Ok((names, blanks))
-}
-
-pub(super) fn na_tokens(opts: &ReadCsvOptions, live: &mut Live) -> Result<HashSet<String>> {
-    let defaults = if opts.keep_default_na { DEFAULT_NA_VALUES } else { &[] };
-    let mut tokens = HashSet::new();
-    let mut bytes = 0;
-    for token in defaults.iter().copied().chain(opts.na_values.iter().map(String::as_str)) {
-        if tokens.contains(token) {
-            continue;
-        }
-        if tokens.len() == tokens.capacity() {
-            let count = tokens.len() + 1;
-            live.check(count, set_bytes::<String>(count), "CSV missing-value lookup")?;
-            reserve_row_storage(1, "CSV missing-value lookup", |n| tokens.try_reserve(n))?;
-            let new_bytes = set_bytes::<String>(tokens.capacity());
-            live.bytes += new_bytes - bytes;
-            bytes = new_bytes;
-        }
-        tokens.insert(live.copy(token, "CSV missing-value text")?);
-    }
-    Ok(tokens)
-}
-
-pub(super) fn na_bytes(tokens: &HashSet<String>) -> u128 {
-    set_bytes::<String>(tokens.capacity())
-        + tokens.iter().map(|token| token.capacity() as u128).sum::<u128>()
 }

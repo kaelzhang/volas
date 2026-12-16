@@ -38,7 +38,7 @@ def test_cumulative_dtype_parity(op):
     data = [3, 1, 4, 1, 5]
     _assert_parity(getattr(_vi(data), op)(), getattr(pd.Series(data, dtype="int64"), op)())
     fdata = [3.0, nan, 4.0, 1.0]
-    _assert_parity(getattr(_vf(fdata), op)(), getattr(pd.Series(fdata), op)())
+    _assert_parity(getattr(_vf(fdata), op)(nan_policy="omit"), getattr(pd.Series(fdata), op)())
 
 
 def test_cumsum_int_is_exact_beyond_2_53():

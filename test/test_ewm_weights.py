@@ -6,7 +6,7 @@ import math
 import numpy as np
 import pytest
 
-from volas import DataFrame
+from volas import NA, DataFrame
 
 
 def _moments(values, alpha, adjust, bias):
@@ -72,11 +72,12 @@ def test_ewm_tiny_new_weight_preserves_representable_asymmetric_covariance(alpha
 @pytest.mark.parametrize('ignore_na', [False, True])
 def test_ewm_tiny_new_weight_accumulates_subnormal_mean(ignore_na):
     values = [0., .5, .5, .25]
-    x = DataFrame({'x': [math.nan, *values[:2], math.nan, *values[2:]]})['x']
+    x = DataFrame({'x': [NA, *values[:2], NA, *values[2:]]})['x']
     alpha = 2.**-1074
     expected = [float(mean) for mean, _ in _moments([Fraction(v) for v in values], alpha, False, True)]
-    actual = x.ewm(alpha=alpha, adjust=False, ignore_na=ignore_na, min_periods=2).mean().to_numpy()
-    np.testing.assert_array_equal(actual, [math.nan, math.nan, expected[1], expected[1], *expected[2:]])
+    actual = x.ewm(alpha=alpha, adjust=False, ignore_na=ignore_na, min_periods=2).mean()
+    np.testing.assert_array_equal(actual.to_numpy(), [math.nan, math.nan, expected[1], expected[1], *expected[2:]])
+    assert actual.isna().to_list() == [True, True, False, False, False, False]
 
 
 @pytest.mark.parametrize('alpha, gap', [(.9, 350), (.5, 1074)])
@@ -85,7 +86,7 @@ def test_ewm_tiny_new_weight_accumulates_subnormal_mean(ignore_na):
 @pytest.mark.parametrize('ignore_na', [False, True])
 @pytest.mark.parametrize('min_periods', [1, 2])
 def test_ewm_mean_preserves_old_weight_across_missing_rows(alpha, gap, x, adjust, ignore_na, min_periods):
-    values = [math.nan, x, *([math.nan] * gap), 0., math.nan, 3.]
+    values = [NA, x, *([NA] * gap), 0., NA, 3.]
     fraction_alpha = Fraction(alpha)
     decay = 1 - fraction_alpha
     old = decay ** (1 if ignore_na else gap + 1)
@@ -100,13 +101,14 @@ def test_ewm_mean_preserves_old_weight_across_missing_rows(alpha, gap, x, adjust
     series = DataFrame({'x': values})['x']
     actual = series.ewm(alpha=alpha, adjust=adjust, ignore_na=ignore_na, min_periods=min_periods).mean()
     np.testing.assert_allclose(actual.to_numpy(), expected, rtol=1e-13, atol=0)
+    assert actual.isna().to_list() == [math.isnan(value) for value in expected]
 
 
 @pytest.mark.parametrize('x', [1., 1e308], ids=['ordinary', 'extreme'])
 @pytest.mark.parametrize('ignore_na', [False, True])
 def test_ewm_sum_decays_the_value_across_missing_rows(x, ignore_na):
     gap = 350
-    series = DataFrame({'x': [x, *([math.nan] * gap), 0.]})['x']
+    series = DataFrame({'x': [x, *([NA] * gap), 0.]})['x']
     actual = series.ewm(alpha=.9, adjust=True, ignore_na=ignore_na).sum().to_numpy()
     decay = 1 - Fraction(.9)
     rows = [0, 1, 100, gap, gap + 1]
@@ -120,7 +122,7 @@ def test_ewm_sum_decays_the_value_across_missing_rows(x, ignore_na):
 @pytest.mark.parametrize('sign', [1, -1])
 def test_ewm_sum_recovers_from_overflow_across_gaps_and_new_observations(ignore_na, minimum, sign):
     maximum = sign * np.finfo(float).max
-    values = [math.nan, maximum, maximum, math.inf, 0.0, maximum, -maximum, 0.0, math.nan]
+    values = [NA, maximum, maximum, NA, 0.0, maximum, -maximum, 0.0, NA]
     expected = [math.nan, maximum, sign * math.inf,
                 sign * (math.inf if ignore_na else abs(maximum) * 0.75)]
     after_gap = 0.75 if ignore_na else 0.375
@@ -140,6 +142,13 @@ def test_ewm_sum_recovers_from_overflow_across_gaps_and_new_observations(ignore_
     np.testing.assert_array_equal(actual, expected)
     for cut in range(1, len(values)):
         np.testing.assert_array_equal(sums(values[:cut]), actual[:cut])
+    with_infinity = values.copy()
+    with_infinity[3] = math.inf
+    result = sums(with_infinity)
+    np.testing.assert_array_equal(result[:3], expected[:3])
+    np.testing.assert_array_equal(result[3:], [math.inf] * (len(values) - 3))
+    for cut in range(1, len(values)):
+        np.testing.assert_array_equal(sums(with_infinity[:cut]), result[:cut])
 
 
 @pytest.mark.parametrize('kind', ['mean', 'var', 'std', 'cov', 'self_corr', 'corr'])
@@ -154,7 +163,7 @@ def test_ewm_wide_moments_round_at_the_subnormal_boundary(kind, x, adjust, bias)
 @pytest.mark.parametrize('adjust', [False, True], ids=['recursive', 'adjusted'])
 @pytest.mark.parametrize('x', [1., 2.**-400], ids=['ordinary', 'wide'])
 def test_unbiased_ewm_moments_survive_a_long_missing_gap(kind, adjust, x):
-    gap = [math.nan] * 350
+    gap = [NA] * 350
     frame = DataFrame({'x': [0., x, *gap, 2 * x], 'y': [0., -x, *gap, -2 * x]})
     window = frame['x'].ewm(alpha=.9, adjust=adjust, ignore_na=False)
     result = window.cov(frame['y'], bias=False) if kind == 'cov' else getattr(window, kind)(bias=False)
@@ -182,6 +191,6 @@ def test_unbiased_ewm_resumes_before_a_small_moment_underflows():
     first, second, third = decay**4, decay**3 * alpha, alpha
     cross = first * (second + third) + second * third
     variance = first * (second + third) * Fraction(y - x)**2 / (2 * cross)
-    series = DataFrame({'x': [x, y, math.nan, math.nan, y]})['x']
+    series = DataFrame({'x': [x, y, NA, NA, y]})['x']
     result = series.ewm(alpha=float(alpha), adjust=False, ignore_na=False).var(bias=False)
     assert result.to_list()[-1] == pytest.approx(float(variance), rel=2e-15, abs=0)

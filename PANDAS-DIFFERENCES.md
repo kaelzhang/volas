@@ -17,7 +17,7 @@ own type system.
 | A mixed-type row (`iterrows`) | an `object` Series | a typed `Row` record (each cell keeps its column dtype) |
 | `Series([...]).unique()` | `ndarray` (nullable int → `float64`+`NaN`) | a `Series` (keeps dtype + `volas.NA`) |
 | A numeric op on a `str` column | mixed: `sum` concatenates, `mean` raises, … | always raises (a `str` is not numeric) |
-| `x > y` where `x` is missing | three-valued `<NA>` (nullable) or `False` (numpy) | `False`, a non-nullable bool mask |
+| `x > y` where `x` is missing | three-valued `<NA>` (nullable) or `False` (numpy) | `volas.NA`, a nullable Bool mask |
 | Catch-all `object` dtype | yes (and it is everywhere) | **never** — no `object` dtype exists |
 | Missing → dtype change | implicit and silent | never internal; only at an explicit export boundary |
 | Datetime storage | `datetime64[ns]` (`i64`) | `i64` UTC epoch-ns (never funneled through `f64`) |

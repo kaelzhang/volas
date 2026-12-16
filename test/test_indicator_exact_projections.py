@@ -373,12 +373,17 @@ def test_supertrend_pickle_admits_exactly_the_nine_direction_encodings_per_sign(
     frame[directive]
     restore, (payload,) = frame.__reduce__()[:2]
     entry = payload["computed"][0]
-    at, words = entry["state"]
+    from test.harness.continuation import endpoint_with_words, kernel_words
+
+    endpoint = entry["state"]
 
     def payload_with(magnitude, sign):
-        changed = np.array(words, dtype=np.float64)
-        changed[6] = math.copysign(magnitude, sign)
-        updated = {**entry, "state": (at, changed), "state_before_last": None, "checkpoint": None}
+        changed = endpoint["words"].copy()
+        kernel_words(changed)[3] = math.copysign(magnitude, sign)
+        updated = {
+            **entry, "state": endpoint_with_words(endpoint, changed),
+            "state_before_last": None, "checkpoint": None,
+        }
         return {**payload, "computed": [updated]}
 
     one = _bits(1.0)

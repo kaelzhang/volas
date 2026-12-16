@@ -35,7 +35,7 @@
 
 use super::*;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicPtr, AtomicUsize};
 
 /// A heap block of `cap` values of `T` taken from a `Vec`, shared by views.
 pub(super) struct Allocation<T> {
@@ -85,6 +85,210 @@ impl<T> Drop for Allocation<T> {
     }
 }
 
+/// An Arc reference, an empty handle, or the capacity of a unique Vec.
+/// For the unique Vec the parent Buffer holds its pointer and length. Sharing
+/// atomically transfers its ownership into an Arc without moving the values.
+pub(super) struct SharedAllocation<T>(AtomicPtr<Allocation<T>>);
+
+impl<T: Element> Buffer<T> {
+    pub(crate) const VEC_OWNER_BYTES: usize = SharedAllocation::<T>::VEC_OWNER_BYTES;
+}
+
+impl<T> SharedAllocation<T> {
+    const EMPTY: usize = 2;
+    const UNIQUE: usize = 3;
+    const TAG_MASK: usize = 3;
+    pub(super) const VEC_OWNER_BYTES: usize = size_of::<Allocation<T>>() + 2 * size_of::<usize>();
+
+    pub(super) fn empty() -> Self {
+        Self(AtomicPtr::new(std::ptr::without_provenance_mut(
+            Self::EMPTY,
+        )))
+    }
+
+    pub(super) fn from_vec_owner(owner: Allocation<T>) -> Self {
+        const {
+            assert!(std::mem::align_of::<Allocation<T>>() >= 4);
+        }
+        Self(AtomicPtr::new(Arc::into_raw(Arc::new(owner)).cast_mut()))
+    }
+
+    fn tag(ptr: *mut Allocation<T>) -> usize {
+        ptr.addr() & Self::TAG_MASK
+    }
+
+    fn load(&self) -> *mut Allocation<T> {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(super) fn take_unique_vec(values: Vec<T>) -> (NonNull<T>, usize, Self) {
+        let cap = values.capacity();
+        assert!(
+            cap <= usize::MAX >> 2,
+            "unique buffer capacity must fit its handle"
+        );
+        let mut values = ManuallyDrop::new(values);
+        let ptr = NonNull::new(values.as_mut_ptr()).expect("Vec pointer");
+        let owner = std::ptr::without_provenance_mut((cap << 2) | Self::UNIQUE);
+        (ptr, values.len(), Self(AtomicPtr::new(owner)))
+    }
+
+    fn unique_capacity(&self) -> Option<usize> {
+        let raw = self.load();
+        (Self::tag(raw) == Self::UNIQUE).then_some(raw.addr() >> 2)
+    }
+
+    fn capacity(&self) -> Option<usize> {
+        let raw = self.load();
+        if Self::tag(raw) == Self::UNIQUE {
+            Some(raw.addr() >> 2)
+        } else {
+            self.header_at(raw).map(|header| header.cap)
+        }
+    }
+
+    fn take_unique_capacity(&mut self) -> Option<usize> {
+        let raw = self.0.get_mut();
+        if Self::tag(*raw) != Self::UNIQUE {
+            return None;
+        }
+        let cap = raw.addr() >> 2;
+        *raw = std::ptr::without_provenance_mut(Self::EMPTY);
+        Some(cap)
+    }
+
+    fn header_at(&self, raw: *mut Allocation<T>) -> Option<&Allocation<T>> {
+        // SAFETY: each nonempty handle owns its tagged Arc reference.
+        unsafe {
+            match Self::tag(raw) {
+                Self::EMPTY | Self::UNIQUE => None,
+                _ => Some(&*raw),
+            }
+        }
+    }
+
+    pub(super) fn header(&self) -> Option<&Allocation<T>> {
+        self.header_at(self.load())
+    }
+
+    /// Both readers may race to share a unique view. Only the winning Arc
+    /// adopts the Vec; a losing header must release its Arc without freeing it.
+    #[cold]
+    fn promote(&self, raw: *mut Allocation<T>, ptr: NonNull<T>, len: usize) -> *mut Allocation<T> {
+        let candidate = Arc::into_raw(Arc::new(Allocation {
+            ptr,
+            cap: raw.addr() >> 2,
+            tail: AtomicUsize::new(len),
+            published: AtomicUsize::new(len),
+        }))
+        .cast_mut();
+        match self
+            .0
+            .compare_exchange(raw, candidate, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => candidate,
+            Err(winner) => {
+                // SAFETY: the failed exchange kept the candidate private, with
+                // its only Arc reference still held here.
+                let mut unused = unsafe { Arc::from_raw(candidate) };
+                let header = Arc::get_mut(&mut unused).expect("unpublished owner");
+                header.ptr = NonNull::dangling();
+                header.cap = 0;
+                winner
+            }
+        }
+    }
+
+    pub(super) fn share(&self, ptr: NonNull<T>, len: usize) -> Self {
+        let mut raw = self.load();
+        if Self::tag(raw) == Self::UNIQUE {
+            raw = self.promote(raw, ptr, len);
+        }
+        if let Some(header) = self.header_at(raw) {
+            header.publish(len);
+        }
+        // SAFETY: the original handle owns a strong reference for both Arc tags.
+        unsafe {
+            match Self::tag(raw) {
+                Self::EMPTY => (),
+                _ => Arc::increment_strong_count(raw),
+            }
+        }
+        Self(AtomicPtr::new(raw))
+    }
+
+    pub(super) fn keepalive(&self, ptr: NonNull<T>, len: usize) -> Arc<dyn Any + Send + Sync>
+    where
+        T: Send + Sync + 'static,
+    {
+        // SAFETY: the clone transfers one strong reference to the returned Arc.
+        let owned = ManuallyDrop::new(self.share(ptr, len));
+        let raw = owned.load();
+        unsafe {
+            match Self::tag(raw) {
+                Self::EMPTY => Arc::new(()),
+                _ => Arc::from_raw(raw),
+            }
+        }
+    }
+
+    fn vec_owner_mut(&mut self) -> Option<&mut Allocation<T>> {
+        let raw = *self.0.get_mut();
+        if Self::tag(raw) != 0 {
+            return None;
+        }
+        // SAFETY: the temporary Arc borrows the handle's existing reference.
+        // Only Arc::get_mut can grant exclusive mutable access to the allocation.
+        let mut shared = ManuallyDrop::new(unsafe { Arc::from_raw(raw) });
+        let unique = NonNull::from(Arc::get_mut(&mut shared)?);
+        // SAFETY: the &mut handle ensures its sole Arc reference stays live
+        // and unshared for the returned borrow.
+        Some(unsafe { &mut *unique.as_ptr() })
+    }
+
+    fn is_sole_vec_owner(&self) -> bool {
+        let raw = self.load();
+        match Self::tag(raw) {
+            Self::UNIQUE => return true,
+            0 => (),
+            _ => return false,
+        }
+        // SAFETY: the temporary Arc borrows the handle's existing reference.
+        let shared = ManuallyDrop::new(unsafe { Arc::from_raw(raw) });
+        Arc::strong_count(&shared) == 1 && Arc::weak_count(&shared) == 0
+    }
+}
+
+impl<T> Drop for SharedAllocation<T> {
+    fn drop(&mut self) {
+        let raw = *self.0.get_mut();
+        // SAFETY: release this handle's one strong reference.
+        unsafe {
+            match Self::tag(raw) {
+                Self::EMPTY => (),
+                Self::UNIQUE => unreachable!("Buffer releases its unique Vec before its handle"),
+                _ => Arc::decrement_strong_count(raw),
+            }
+        }
+    }
+}
+
+impl<T> Owner<T> {
+    pub(super) fn allocation(&self) -> Option<&Allocation<T>> {
+        match self {
+            Owner::Shared(alloc) => alloc.header(),
+            Owner::Foreign(_) => None,
+        }
+    }
+
+    fn unique_capacity(&self) -> Option<usize> {
+        match self {
+            Owner::Shared(alloc) => alloc.unique_capacity(),
+            Owner::Foreign(_) => None,
+        }
+    }
+}
+
 /// A run of appends to one buffer that holds the unwritten end of its allocation
 /// (see [`Buffer::appender`]); dropping it gives the unused part back.
 pub(crate) struct Appender<'a, T: Element> {
@@ -123,7 +327,13 @@ impl<T: Element> Appender<'_, T> {
         }
         // SAFETY: this run won `[len, end)` of the block for its view alone and
         // `len + k <= end`; `other` cannot overlap bytes no reference can reach.
-        unsafe { std::ptr::copy_nonoverlapping(other.as_ptr(), self.buffer.ptr.as_ptr().add(self.buffer.len), k) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                other.as_ptr(),
+                self.buffer.ptr.as_ptr().add(self.buffer.len),
+                k,
+            )
+        };
         self.buffer.len += k;
     }
 
@@ -137,13 +347,16 @@ impl<T: Element> Appender<'_, T> {
             panic!("{error}");
         }
         self.end = self.buffer.hold_tail();
-        assert!(self.end - self.buffer.len >= k, "a reserved view owns the end of its allocation");
+        assert!(
+            self.end - self.buffer.len >= k,
+            "a reserved view owns the end of its allocation"
+        );
     }
 
     /// End the hold: every other view is no longer than this one was when the hold
     /// began, so the unwritten end starts at this view's length again.
     fn release(&mut self) {
-        if let (true, Owner::Shared(alloc)) = (self.end > self.buffer.len, &self.buffer.owner) {
+        if let (true, Some(alloc)) = (self.end > self.buffer.len, self.buffer.owner.allocation()) {
             alloc.tail.store(self.buffer.len, Ordering::Release);
         }
         self.end = self.buffer.len;
@@ -167,7 +380,7 @@ impl<T: Element> Buffer<T> {
     #[inline]
     pub(crate) fn capacity(&self) -> usize {
         match &self.owner {
-            Owner::Shared(alloc) => alloc.cap,
+            Owner::Shared(shared) => shared.capacity().unwrap_or(self.len),
             Owner::Foreign(_) => self.len,
         }
     }
@@ -178,7 +391,7 @@ impl<T: Element> Buffer<T> {
         matches!(
             &self.owner,
             Owner::Shared(shared)
-                if Arc::strong_count(shared) == 1 && Arc::weak_count(shared) == 0
+                if shared.is_sole_vec_owner()
         )
     }
 
@@ -186,41 +399,62 @@ impl<T: Element> Buffer<T> {
     /// `additional` rows, so they would be appended in place.
     #[inline]
     pub(crate) fn has_tail(&self, additional: usize) -> bool {
-        match &self.owner {
-            Owner::Shared(alloc) => {
-                alloc.cap - self.len >= additional && alloc.tail.load(Ordering::Relaxed) == self.len
-            }
-            Owner::Foreign(_) => false,
+        if let Some(cap) = self.owner.unique_capacity() {
+            return cap - self.len >= additional;
         }
+        self.owner
+            .allocation()
+            .map_or(!self.is_borrowed() && additional == 0, |alloc| {
+                alloc.cap - self.len >= additional && alloc.tail.load(Ordering::Relaxed) == self.len
+            })
     }
 
     /// Whether no other view or export can read rows `[from, len)` of this view.
     #[inline]
     pub(super) fn exclusive_from(&self, from: usize) -> bool {
-        match &self.owner {
-            Owner::Shared(alloc) => from >= alloc.published.load(Ordering::Relaxed),
-            Owner::Foreign(_) => false,
-        }
+        self.owner
+            .allocation()
+            .map_or(!self.is_borrowed(), |alloc| {
+                from >= alloc.published.load(Ordering::Relaxed)
+            })
     }
 
     /// Win the `k` bytes past this view for writing, if it sits at the end of its
     /// allocation with room for them.
     #[inline]
-    fn claim(&self, k: usize) -> bool {
-        match &self.owner {
-            Owner::Shared(alloc) => {
-                alloc.cap - self.len >= k
-                    && alloc.tail.compare_exchange(self.len, self.len + k, Ordering::AcqRel, Ordering::Relaxed).is_ok()
-            }
-            Owner::Foreign(_) => false,
+    fn claim(&mut self, k: usize) -> bool {
+        if let Some(cap) = self.owner.unique_capacity() {
+            return cap - self.len >= k;
         }
+        self.owner.allocation().is_some_and(|alloc| {
+            alloc.cap - self.len >= k
+                && alloc
+                    .tail
+                    .compare_exchange(self.len, self.len + k, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+        })
     }
 
     /// Run `f` on the allocation as a `Vec` of this view's rows when this view is
     /// its only owner (no other view, no export), then adopt what `f` leaves.
     pub(super) fn with_sole_vec<R>(&mut self, f: impl FnOnce(&mut Vec<T>) -> R) -> Option<R> {
-        let Owner::Shared(shared) = &mut self.owner else { return None };
-        let alloc = Arc::get_mut(shared)?;
+        let Owner::Shared(shared) = &mut self.owner else {
+            return None;
+        };
+        if let Some(cap) = shared.take_unique_capacity() {
+            // SAFETY: the unique handle held the Vec capacity and no Arc
+            // can be created while we hold &mut self.
+            let mut values = unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len, cap) };
+            self.ptr = NonNull::dangling();
+            self.len = 0;
+            let out = f(&mut values);
+            let (ptr, len, owner) = SharedAllocation::take_unique_vec(values);
+            *shared = owner;
+            self.ptr = ptr;
+            self.len = len;
+            return Some(out);
+        }
+        let alloc = shared.vec_owner_mut()?;
         // SAFETY: `ptr` / `cap` came from a `Vec<T>` whose first `len` rows are
         // initialized, and this view is the allocation's only owner.
         let mut values = unsafe { Vec::from_raw_parts(alloc.ptr.as_ptr(), self.len, alloc.cap) };
@@ -245,13 +479,27 @@ impl<T: Element> Buffer<T> {
 
     /// Move this view onto a fresh allocation of its own, keeping its facts.
     pub(super) fn replace_storage(&mut self, values: Vec<T>) {
-        let len = values.len();
-        let alloc = Allocation::new(values);
-        self.ptr = alloc.ptr();
+        self.release_unique_storage();
+        let (ptr, len, owner) = SharedAllocation::take_unique_vec(values);
+        self.ptr = ptr;
         self.len = len;
-        self.owner = Owner::Shared(Arc::new(alloc));
-        if self.nan_state() == IMMUTABLE_UNKNOWN { self.set_nan_state(UNKNOWN); }
-        if self.input.get() == IMMUTABLE_UNKNOWN { self.input.set(UNKNOWN); }
+        self.owner = Owner::Shared(owner);
+        if self.nan_state() == super::IMMUTABLE_UNKNOWN {
+            self.set_nan_state(super::UNKNOWN);
+        }
+        if (self.input_state() & !super::TESTED_FLOOR) == super::IMMUTABLE_UNKNOWN {
+            self.set_input_state(super::UNKNOWN);
+        }
+    }
+
+    pub(super) fn release_unique_storage(&mut self) {
+        if let Owner::Shared(shared) = &mut self.owner {
+            if let Some(cap) = shared.take_unique_capacity() {
+                // SAFETY: taking the tag gives back the sole ownership of
+                // the Vec stored in this Buffer.
+                drop(unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len, cap) });
+            }
+        }
     }
 
     /// The write position for `k` more rows, won for this view alone.
@@ -279,13 +527,17 @@ impl<T: Element> Buffer<T> {
     #[inline(never)]
     fn try_claim_slow(&mut self, k: usize) -> crate::Result<()> {
         self.reserve_slow(k)?;
-        assert!(self.claim(k), "a reserved view owns the end of its allocation");
+        assert!(
+            self.claim(k),
+            "a reserved view owns the end of its allocation"
+        );
         Ok(())
     }
 
     /// Append without touching the facts (the tracked float writes keep them).
     #[inline]
     pub(super) fn push_slice(&mut self, other: &[T]) {
+        self.forget_valid_float_facts();
         let k = other.len();
         let at = self.spare(k);
         // SAFETY: `spare` won `[len, len + k)` inside the block for this view: no
@@ -297,6 +549,7 @@ impl<T: Element> Buffer<T> {
     /// Append `k` copies of `value` without touching the facts.
     #[inline]
     pub(super) fn push_repeated(&mut self, value: T, k: usize) {
+        self.forget_valid_float_facts();
         let at = self.spare(k);
         for i in 0..k {
             // SAFETY: as in `push_slice`.
@@ -323,10 +576,12 @@ impl<T: Element> Buffer<T> {
 
     /// Overwrite row `i` — in place when no other view can read it, else
     /// copy-on-write. The NaN fact is forgotten. One bounds check, one write.
+    #[doc(hidden)]
     #[inline]
     pub fn put(&mut self, i: usize, value: T) {
+        self.forget_valid_float_facts();
         self.set_nan_state(UNKNOWN);
-        self.input.set(UNKNOWN);
+        self.set_input_state(UNKNOWN);
         if i >= self.len {
             out_of_bounds(i, self.len);
         }
@@ -351,16 +606,19 @@ impl<T: Element> Buffer<T> {
     /// Mutable access to rows `[from, len)` — in place when no other view can read
     /// them (always so for rows appended since the last clone or export), else
     /// copy-on-write. The values may change, so the NaN fact is forgotten.
+    #[doc(hidden)]
     #[inline]
     pub fn tail_mut(&mut self, from: usize) -> &mut [T] {
+        self.forget_valid_float_facts();
         self.set_nan_state(UNKNOWN);
-        self.input.set(UNKNOWN);
+        self.set_input_state(UNKNOWN);
         self.writable(from)
     }
 
     /// Overwrite the value at each of `positions` with `value(k)` for the `k`-th of
     /// them (a later repeat of a position wins), as [`tail_mut`](Self::tail_mut)
     /// from the lowest of them.
+    #[doc(hidden)]
     pub fn write_at(&mut self, positions: &[usize], value: impl Fn(usize) -> T) {
         let from = positions.iter().copied().min().unwrap_or(self.len);
         let rows = self.tail_mut(from);
@@ -371,18 +629,20 @@ impl<T: Element> Buffer<T> {
 
     /// Append `other`'s values — in place when this view sits at the end of its
     /// allocation with room, else into a copy. The NaN fact is forgotten.
+    #[doc(hidden)]
     #[inline]
     pub fn extend_from_slice(&mut self, other: &[T]) {
         self.set_nan_state(UNKNOWN);
-        self.input.set(UNKNOWN);
+        self.set_input_state(UNKNOWN);
         self.push_slice(other);
     }
 
     /// Append `len` copies of `value`, as [`extend_from_slice`](Self::extend_from_slice).
+    #[doc(hidden)]
     #[inline]
     pub fn extend_repeated(&mut self, value: T, len: usize) {
         self.set_nan_state(UNKNOWN);
-        self.input.set(UNKNOWN);
+        self.set_input_state(UNKNOWN);
         self.push_repeated(value, len);
     }
 
@@ -390,9 +650,12 @@ impl<T: Element> Buffer<T> {
     /// [`try_reserve`](Self::try_reserve), `spare` wins the tail without allocating.
     #[inline]
     pub(crate) fn extend_generated(&mut self, count: usize, value: impl Fn(usize) -> T) {
-        if count == 0 { return; }
+        if count == 0 {
+            return;
+        }
+        self.forget_valid_float_facts();
         self.set_nan_state(UNKNOWN);
-        self.input.set(UNKNOWN);
+        self.set_input_state(UNKNOWN);
         let at = self.spare(count);
         for i in 0..count {
             // SAFETY: `spare` won `[len, len + count)` for this view.
@@ -402,6 +665,7 @@ impl<T: Element> Buffer<T> {
     }
 
     /// Append each of `values` in turn, as [`extend_from_slice`](Self::extend_from_slice).
+    #[doc(hidden)]
     pub fn extend(&mut self, values: impl IntoIterator<Item = T>) {
         let mut end = self.appender();
         for value in values {
@@ -412,18 +676,28 @@ impl<T: Element> Buffer<T> {
     /// Hold the whole unwritten end of this view's allocation for a run of appends,
     /// so each of them is a plain write. The NaN fact is forgotten.
     pub(crate) fn appender(&mut self) -> Appender<'_, T> {
+        self.forget_valid_float_facts();
         self.set_nan_state(UNKNOWN);
-        self.input.set(UNKNOWN);
+        self.set_input_state(UNKNOWN);
         let end = self.hold_tail();
         Appender { buffer: self, end }
     }
 
     /// Win every byte past this view, when it sits at the end of its allocation:
     /// the length it may then grow to (its own length when it won nothing).
-    fn hold_tail(&self) -> usize {
-        match &self.owner {
-            Owner::Shared(alloc)
-                if alloc.tail.compare_exchange(self.len, alloc.cap, Ordering::AcqRel, Ordering::Relaxed).is_ok() => alloc.cap,
+    fn hold_tail(&mut self) -> usize {
+        if let Some(cap) = self.owner.unique_capacity() {
+            return cap;
+        }
+        match self.owner.allocation() {
+            Some(alloc)
+                if alloc
+                    .tail
+                    .compare_exchange(self.len, alloc.cap, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok() =>
+            {
+                alloc.cap
+            }
             _ => self.len,
         }
     }
@@ -432,19 +706,28 @@ impl<T: Element> Buffer<T> {
     /// rows stay untouched for any other view that holds them; when no other view
     /// can, the end of the allocation moves back with this view. A known NaN may
     /// have been dropped, so only its absence stays known.
+    #[doc(hidden)]
     pub fn truncate(&mut self, len: usize) {
         if len >= self.len {
             return;
         }
-        if let Owner::Shared(alloc) = &self.owner {
+        if let Some(alloc) = self.owner.allocation() {
             // This view is longer than `len >= published`, so it is the one view
             // above `published`: every other view holds at most `len` rows.
             if len >= alloc.published.load(Ordering::Relaxed) {
-                let _ = alloc.tail.compare_exchange(self.len, len, Ordering::AcqRel, Ordering::Relaxed);
+                let _ =
+                    alloc
+                        .tail
+                        .compare_exchange(self.len, len, Ordering::AcqRel, Ordering::Relaxed);
             }
         }
         self.len = len;
-        if self.nan_state() == SOME_NAN { self.set_nan_state(UNKNOWN); }
-        if self.input.get() == InputFact::NonFinite as u8 { self.input.set(UNKNOWN); }
+        self.forget_valid_float_facts();
+        if self.nan_state() == SOME_NAN {
+            self.set_nan_state(UNKNOWN);
+        }
+        if self.input_state() == InputFact::NonFinite as u8 {
+            self.set_input_state(UNKNOWN);
+        }
     }
 }

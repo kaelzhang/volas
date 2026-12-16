@@ -10,8 +10,8 @@ fn bools(c: Column) -> Vec<bool> {
     c.as_bool().unwrap().to_vec()
 }
 
-fn overflow_err<T: std::fmt::Debug>(r: Result<T>) -> bool {
-    matches!(r, Err(VolasError::Overflow(_)))
+fn precision_err<T: std::fmt::Debug>(r: Result<T>) -> bool {
+    matches!(r, Err(VolasError::PrecisionLoss(_)))
 }
 
 #[test]
@@ -34,21 +34,22 @@ fn monotonic_is_typed() {
     assert!(Column::i64(vec![B, T]).is_monotonic(false));
     assert!(Column::str(vec!["a".into(), "b".into()]).is_monotonic(true));
     assert!(!Column::f64(vec![1.0, f64::NAN]).is_monotonic(true));
-    assert!(Column::datetime(vec![3]).is_monotonic(false));
+    assert!(Column::datetime(vec![3]).unwrap().is_monotonic(false));
 }
 
 #[test]
 fn from_scalars_takes_the_supertype_losslessly() {
-    let ints = Column::from_scalars(&[(DType::I64, Scalar::I64(B)), (DType::I64, Scalar::F64(f64::NAN))]).unwrap();
+    let mut budget = crate::MemoryBudget::host_default();
+    let ints = Column::from_scalars_in_budget(&[(DType::I64, Scalar::I64(B)), (DType::I64, Scalar::NA(DType::I64))], &mut budget).unwrap();
     assert_eq!(ints.as_i64().unwrap()[0], B);
     assert!(!ints.is_valid(1));
-    let i32s = Column::from_scalars(&[(DType::I32, Scalar::I32(3))]).unwrap();
+    let i32s = Column::from_scalars_in_budget(&[(DType::I32, Scalar::I32(3))], &mut budget).unwrap();
     assert_eq!(i32s, Column::i32(vec![3]));
-    let mixed = Column::from_scalars(&[(DType::I64, Scalar::I64(1 << 60)), (DType::F32, Scalar::F32(0.5))]);
+    let mixed = Column::from_scalars_in_budget(&[(DType::I64, Scalar::I64(1 << 60)), (DType::F32, Scalar::F32(0.5))], &mut budget);
     assert!(mixed.unwrap().equals(&Column::f64(vec![(1u64 << 60) as f64, 0.5])));
-    assert!(Column::from_scalars(&[(DType::I64, Scalar::I64(B)), (DType::F64, Scalar::F64(0.5))]).is_err());
-    assert!(Column::from_scalars(&[(DType::I64, Scalar::Bool(true))]).unwrap().equals(&Column::i64(vec![1])));
-    assert_eq!(Column::from_scalars(&[]).unwrap().dtype(), DType::F64);
+    assert!(Column::from_scalars_in_budget(&[(DType::I64, Scalar::I64(B)), (DType::F64, Scalar::F64(0.5))], &mut budget).is_err());
+    assert!(Column::from_scalars_in_budget(&[(DType::I64, Scalar::Bool(true))], &mut budget).unwrap().equals(&Column::i64(vec![1])));
+    assert_eq!(Column::from_scalars_in_budget(&[], &mut budget).unwrap().dtype(), DType::F64);
     let dtypes = [Scalar::F64(0.0), Scalar::F32(0.0), Scalar::I64(0), Scalar::I32(0), Scalar::Bool(true)]
         .map(|s| s.dtype());
     assert_eq!(dtypes, [DType::F64, DType::F32, DType::I64, DType::I32, DType::Bool]);
@@ -57,33 +58,38 @@ fn from_scalars_takes_the_supertype_losslessly() {
 #[test]
 fn float64_math_guard() {
     let big = Column::i64(vec![B, 1]);
-    assert!(overflow_err(big.to_f64_domain("mean")));
+    assert!(precision_err(big.to_f64_domain("mean")));
     let hidden = Column::i64_masked(vec![B, 1], Validity::from_valid_iter(2, [false, true]).unwrap());
     assert!(hidden.to_f64_domain("mean").is_ok()); // a missing payload is not a value
     assert_eq!(Column::i64(vec![T, -T]).to_f64_domain("mean").unwrap(), vec![T as f64, -T as f64]);
-    assert!(overflow_err(big.div(&Column::i64(vec![1, 1]))));
-    assert!(overflow_err(big.floordiv(&Column::i64(vec![0, 1]))));
-    assert!(overflow_err(big.binary(&Column::f64(vec![0.5, 0.5]), BinOp::Add)));
-    assert!(overflow_err(big.clip(Some(ClipBound::Float(0.5)), None)));
+    assert!(precision_err(big.div(&Column::i64(vec![1, 1]))));
+    assert!(precision_err(big.floordiv(&Column::i64(vec![0, 1]))));
+    assert!(precision_err(big.binary(&Column::f64(vec![0.5, 0.5]), BinOp::Add)));
+    assert!(precision_err(big.clip(Some(ClipBound::Float(0.5)), None)));
 }
 
 #[test]
 fn float_select_converts_only_the_picked_cells() {
     let s = Column::i64(vec![B, 2]);
     // B is replaced, never converted: fine
-    let r = s.select(&[false, true], &Column::f64(vec![0.5, 0.5]), DType::F64).unwrap();
+    let r = select_aligned(&s, &[false, true], &Column::f64(vec![0.5, 0.5])).unwrap();
     assert!(r.equals(&Column::f64(vec![0.5, 2.0])));
-    // B is kept in a float64 result: inexact, raises
-    assert!(s.select(&[true, true], &Column::f64(vec![0.5, 0.5]), DType::F64).is_err());
-    let r = Column::f32(vec![1.5]).select(&[false], &Column::i64(vec![3]), DType::F32).unwrap();
-    assert!(r.equals(&Column::f32(vec![3.0])));
-    let b = Column::bool(vec![true]).select(&[true], &Column::f64(vec![0.5]), DType::F64).unwrap();
-    assert!(b.equals(&Column::f64(vec![1.0])));
+    // With no replacement selected the result stays exact I64.
+    assert_eq!(select_aligned(&s, &[true, true], &Column::f64(vec![0.5, 0.5])).unwrap(), s);
+    // B is kept in a float64 result: inexact, raises.
+    assert!(select_aligned(&s, &[true, false], &Column::f64(vec![0.5, 0.5])).is_err());
+    let r = select_aligned(&Column::f32(vec![1.5]), &[false], &Column::i64(vec![3])).unwrap();
+    assert!(r.equals(&Column::f64(vec![3.0])));
+    assert!(matches!(
+        select_aligned(&Column::bool(vec![true]), &[true], &Column::f64(vec![0.5])),
+        Err(VolasError::DType(_))
+    ));
     let st = Column::str(vec!["a".into()]);
-    assert!(st.select(&[true], &Column::f64(vec![0.5]), DType::F64).is_err());
+    assert!(matches!(select_aligned(&st, &[true], &Column::f64(vec![0.5])), Err(VolasError::DType(_))));
+    assert!(matches!(select_aligned(&st, &[false], &Column::f64(vec![0.5])), Err(VolasError::DType(_))));
     // fillna promoting an int column to float is lossless too
     let holes = Column::i64_masked(vec![B, 0], Validity::from_valid_iter(2, [true, false]).unwrap());
-    assert!(holes.fillna(0.5).is_err());
+    assert!(fill_numeric_cell(&holes, 0.5).is_err());
 }
 
 #[test]
@@ -106,7 +112,8 @@ fn change_detection_compares_present_bits_and_ignores_missing_payloads() {
          Column::i64_masked(vec![1 << 54, 0], Validity::from_valid_iter(2, [true, false]).unwrap())),
     ];
     for (a, b) in pairs {
-        assert!(a.equals_exact(&b) && b.equals_exact(&a));
+        assert_eq!(a.equals_exact(&b), a.dtype() == DType::I64);
+        assert_eq!(b.equals_exact(&a), a.dtype() == DType::I64);
         assert!(!a.equals_exact(&b.slice(0, 1).unwrap()));
     }
     for (a, b) in [
@@ -121,4 +128,15 @@ fn change_detection_compares_present_bits_and_ignores_missing_payloads() {
     ] {
         assert!(!a.equals_exact(&b) && !b.equals_exact(&a));
     }
+}
+
+fn fill_numeric_cell(source: &Column, value: f64) -> crate::Result<Column> {
+    use crate::column::selection::{Keep, Replacement, Selection};
+    let cell = Column::f64(vec![value]);
+    Selection::new(
+        source,
+        Keep::ValidOrBeyondLimit { limit: None },
+        Replacement::Cell(&cell),
+    )?
+    .execute(&mut crate::MemoryBudget::host_default())
 }

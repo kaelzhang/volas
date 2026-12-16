@@ -78,10 +78,16 @@ left operator right
   `left` and `right`, returning a `bool` series.
 - arithmetic `+ - * /`, logical `& | ^`, and unary `~` (not) / `-` (negate).
 
-NaN and both infinity signs are missing numeric inputs to every directive operator
-and command, including numeric-to-boolean conversion and `repeat`. Finite-input
-arithmetic still produces IEEE results (for example, division by zero can produce
-infinity); a later operator or command consumes that result as a missing input.
+NA propagates through arithmetic and comparisons. Valid NaN compares false
+except for inequality, and both signs of infinity take part in IEEE arithmetic
+and comparisons. A valid NaN read as a condition is true. Use `isfinite()` on
+the input column when selecting finite rows.
+
+`df.exec(directive, nan_policy="propagate", ignore_na=True, window_basis="observations")`
+sets evaluation policies. The constructor accepts the same options for persistent
+directives. In a mixed expression, `ignore_na` controls recursive nodes and
+`window_basis` controls finite-window nodes.
+[Indicator input rules](indicator-inputs.md#missing-and-non-finite-inputs)
 
 **A directive boolean is missing where it cannot be known.** A comparison whose
 operand is missing — e.g. the warm-up rows of `close > ma:20` — is `volas.NA`, not
@@ -89,11 +95,16 @@ operand is missing — e.g. the warm-up rows of `close > ma:20` — is `volas.NA
 too, unless the current row already rules the cross out); and `~ & | ^` follow
 Kleene logic: a present `False` decides `&`, a present `True` decides `|`, and
 anything else involving a missing truth stays missing (`~` of a missing truth is
-missing, never `True`). `increase`, `style` and `repeat` follow the same rule. A
+missing, never `True`). `style` and `repeat` follow the same rule; `increase`
+follows the indicator `nan_policy` and window clock (skipping `NA` rows and
+yielding `NA` on them under the default observation clock, and keeping
+positional pairing with Kleene AND under the positional clock). A
 cached boolean keeps its missing rows through `append` and refresh, exactly as a
-full recompute gives them. To use such a signal as a row mask, state what an
-unknown row means first: `df[df['close > ma:20'].fillna(False)]`. The same holds at
-the NumPy boundary: a boolean result holding a missing truth has no bare NumPy form
+full recompute gives them. Using such a signal as a row mask
+(`df[df['close > ma:20']]`) keeps only `True` rows and excludes `NA` rows; use
+`.fillna(False)` (or `.fillna(True)`) when you need an explicit boolean for
+assignment masks or to treat unknown rows as matching. At the NumPy boundary,
+a boolean result holding a missing truth has no bare NumPy form
 (a `nan` placeholder would read `True` in `np.where` or indexing), so
 `df.exec('close > ma:20')`, `np.asarray(df['close > ma:20'])` and `.to_numpy()`
 raise until you pass `na_value=` (e.g. `False`), `dtype='float64'` (missing → `NaN`)
@@ -107,7 +118,7 @@ comparison orders integers exactly — `2**53 + 1 > 2**53`. A whole-number liter
 past int64 that no float64 holds exactly is a `DirectiveSyntaxError`, never a
 rounded value. The
 arithmetic operators and every indicator compute in float64, so an int64 operand
-past `±2**53` (whose float64 image is not its value) raises `OverflowError` instead
+past `±2**53` (whose float64 image is not its value) raises `PrecisionLossError` (a `ValueError`) instead
 of computing from a rounded input. Unary `-` negates an integer exactly (as an int64:
 an integer zero has no sign, so `-(0)` is `0` like the literal `-0`), and a float in
 float64 (`-0.0` keeps its sign). Leading-dot zeros follow the same rule.
@@ -148,31 +159,42 @@ MAMA, the ignored smoothing period does not enlarge the retained input tail.
 `ma` at a recursive
 MA type continues as that average does. `ttm_squeeze` still recomputes its column.
 
-When a frame discards the head of a cached recursive `mavp`, its checkpoint keeps
-the complete prices read so far in one shared seed tail during warm-up. At the
-lookback boundary it allocates the period states, with at most one per complete
-row already read. A period can first be selected after the drop.
-Window frames, head-dropping slices and their pickle round-trips produce the same
-float64 values bit for bit as `exec` on the full history, including finite prices
-whose intermediate seed sums, differences or volatility exceed float64.
-On ordinary inputs, checkpoint work scales with the newly discarded complete rows
-times the size of the declared period range. Large banks advance their independent
-periods in parallel. MAMA shares a single recursion across all periods greater
-than one. See [bounded rolling windows](dataframe-api.md#bounded-rolling-window).
+A covered `mavp` checkpoint keeps the displaced prices that future period
+selections can read. Finite averages keep a bounded trailing window. During
+warm-up and while a recursive period can still be selected for the first time,
+the checkpoint shares the displaced prices among the period states. Selecting
+a dormant recursive period may replay that shared history. Once every required
+recursive state is initialized, the checkpoint releases those prices. MAMA
+shares a single recursion across periods greater than one.
+A packed checkpoint for a mixed expression keeps the selected MAVP period
+states and the displaced jointly participating prices, up to the expression's
+declared replay reach. A finite average only needs its trailing prices. A
+dormant recursive period may need the whole participating prefix. If that
+prefix exceeds the bound, the head-dropping operation raises a history error.
+A short bounded seed can evaluate normally until the first append that would
+drop required input rows. A seed that already needs a head cut can raise the same
+error during construction. A refused append preserves the prior rows and cache.
+
+Window frames, head-dropping slices, and their pickle round-trips produce the
+same float64 values bit for bit as `exec` on the full history, including finite
+prices whose intermediate seed sums, differences, or volatility exceed float64.
+See [bounded rolling windows](dataframe-api.md#bounded-rolling-window).
 
 Cached recursions record periodic checkpoints once their states are seeded.
 Small states use 512-row spacing. Wider states increase the spacing to bound
 the total snapshot storage by the number of rows. Checkpoints also retain the
 states of finite-window children in a recursive expression. Cached
 recursive `mavp` and expressions containing it omit these periodic checkpoints and
-seal only where a history boundary needs it. A purely
-finite-window expression keeps only its terminal continuation states.
+seal only where a history boundary needs it. Finite-window checkpoints keep
+the inputs each stage needs for its next output. An observation window keeps
+participating inputs with their original row positions. A positional window
+keeps a physical suffix so missing rows still count. If the available history
+cannot prove a bounded replay, the operation raises a history error.
 Recovering terminal states for a slice advances only the periods used by the
-history and the replayed rows. A warm-up checkpoint stores raw inputs and can
-replay after a column replacement when both parts share a lossless dtype.
-Rust callers can use `volas_directive::exec::execute_for_cache` for this cache policy;
-`execute_with_states_and_anchors` explicitly requests checkpoints for either kind of
-expression. Both use the same continuation-state representation.
+history and the replayed rows. A warm-up checkpoint can replay after a column
+replacement when both parts share a lossless dtype.
+In Rust, cached directive execution and its continuation checkpoints are
+managed automatically by `volas::LiveFrame`.
 
 Directive evaluation and replay raise `MemoryError` when the required operands,
 results, and continuation storage exceed the host memory budget or a reservation
@@ -233,8 +255,14 @@ values. Projections and window declarations use this canonical name too.
 
 ## Error handling
 
-Directive problems raise typed exceptions. Both subclass `DirectiveError` and the
-built-in `ValueError`, so existing `except ValueError` handling keeps working.
+Directive problems raise typed exceptions. Both `DirectiveSyntaxError` and
+`DirectiveValueError` subclass `DirectiveError`, which inherits from both the
+built-in `ValueError` and `volas.errors.VolasError` (see
+[Errors](functions.md#errors)), so existing `except ValueError` handling keeps
+working alongside `except VolasError`. In Rust, `parse` reports malformed
+syntax and rejects unknown explicit commands. A bare name parses before
+`execute` resolves it as a column or command against the frame. See
+[Rust indicator continuations](indicator-inputs.md#rust-indicator-continuations).
 
 ```py
 from volas import DirectiveSyntaxError, DirectiveValueError
@@ -250,14 +278,18 @@ except DirectiveSyntaxError as e:
     ...                          # message carries the line / column of the error
 ```
 
-A period is any integer its argument admits, but a directive must be one a frame can
-meet: its lookback — the rows before its first value, summed down its `@` operands —
-may not exceed the rows a frame holds (2⁶⁰ − 1 on a 64-bit build). A longer
-one raises `DirectiveValueError` when the directive is bound (`df[...]`, `exec`,
-`directive_lookback`, a `max_lookback` declaration); it never wraps into a short
-warm-up. Below that bound a period longer than the frame is the ordinary case: every
-row is missing until the frame has the rows, and what the frame carries for the
-column is sized by the rows it holds, not by the period.
+A directive's lookback is its history margin in rows, including the greatest
+lookback among its `@` operands. The total must fit within the frame row limit
+(2⁶⁰ − 1 on a 64-bit build). More raises `DirectiveValueError` when binding the
+directive for `df[...]`, `exec`, `directive_lookback`, or a `max_lookback`
+declaration. Periods within that limit can exceed the frame's current height.
+A kernel that requires a full window yields missing rows until that window is
+available. Its carried state is sized using the rows the frame actually holds.
+
+Warm-up depends on the output. The default KDJ lines use a 27-row lookback for
+retention and can publish at row zero from the bars available so far. Pivots
+publish on confirmation, which can come later than their lookback.
+`increase` and `repeat` can publish false before their windows are full.
 
 A name that is neither a column of the frame nor a built-in command raises
 `DirectiveValueError` too — not the `KeyError` pandas raises for a missing column —

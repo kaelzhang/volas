@@ -1,12 +1,14 @@
-//! volas-arrow: a zero-copy bridge between volas `Column`s and Arrow arrays.
+//! Internal sub-crate of [`volas`](https://crates.io/crates/volas); its API carries no stability promise — depend on `volas` instead.
+//!
+//! A zero-copy bridge between volas `Column`s and Arrow arrays.
 //!
 //! arrow-rs lives **only** in this crate — `volas-core` stays dependency-light and
 //! the Python layer composes this bridge with the C-Data interface.
 //!
 //! ## Ownership contract
-//! Arrow data is immutable. Imports borrow matching numeric / dense ns-datetime
-//! data by default; a `*_with` import given [`ImportOptions`] with `copy: true` takes
-//! an owned snapshot. The precondition is that the producer and every alias never
+//! Arrow data is immutable. Imports borrow matching numeric and nanosecond datetime
+//! buffers by default and rebuild validity as needed. An import with
+//! [`ImportOptions::copy`] set takes an owned snapshot. The precondition is that the producer and every alias never
 //! write borrowed memory again while any imported column or view survives.
 //! Conversion layouts still copy. Exports share read-only data buffers; bool and
 //! validity are repacked.
@@ -20,8 +22,9 @@
 //! imports take that decision alike.
 //!
 //! ## Memory budget
-//! An import counts the bytes it would materialize before it allocates any of them and
-//! refuses past its budget: the host's physical memory, or [`ImportOptions::max_bytes`].
+//! An import plans the peak buffer capacity before allocating it. Standalone imports
+//! use the host's physical memory as their limit, which [`ImportOptions::max_bytes`]
+//! can lower. Imports with [`BudgetImportOptions`] use the caller's memory budget.
 
 #[cfg(test)]
 use volas_core::ColumnView;
@@ -43,24 +46,36 @@ mod ffi;
 mod import;
 mod request;
 mod rows;
+mod schema;
 mod stream;
 
-pub use export::column_to_arrow;
-pub use ffi::{
-    ArrowInput, column_from_c_capsules, column_from_c_capsules_with, column_from_c_data,
-    column_from_c_data_with, column_to_c_data, column_to_c_schema,
-};
-pub use import::{column_from_arrow, column_from_arrow_with, ImportOptions};
+pub use export::ColumnExportPlan;
+#[cfg(test)]
+pub(crate) use export::column_to_arrow;
+pub use ffi::{ArrowInput, column_to_c_data, column_to_c_schema};
+#[doc(hidden)]
+pub use ffi::column_to_c_data_with_bitmaps;
+#[cfg(test)]
+pub(crate) use ffi::column_from_c_capsules_with;
+pub use import::{column_from_inputs_in_budget, column_import_budget, BudgetImportOptions, ImportOptions};
+#[cfg(test)]
+pub(crate) use import::{column_from_arrow, column_from_arrow_with};
+#[doc(hidden)]
+pub use import::grow_import_directory;
+#[doc(hidden)]
+pub use stream::dataframe_from_c_stream;
 pub use request::{check_column_request, check_frame_request};
+pub use schema::ColumnSchema;
 pub use stream::{
-    columns_from_c_stream, columns_from_c_stream_with, columns_to_c_stream,
-    frame_from_c_stream, frame_from_c_stream_with, frame_to_c_stream,
+    column_from_c_stream, column_from_c_stream_in_budget, frame_from_c_stream, frame_to_c_stream_in_budget,
+    take_c_stream,
 };
+#[cfg(test)]
+pub(crate) use stream::frame_from_c_stream_with;
 // Re-exported so the Python layer wraps these in PyCapsules without depending on
 // arrow-rs directly — the bridge keeps arrow-rs entirely within this crate.
 pub use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 pub use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-pub use arrow_schema::ArrowError;
 
 /// Wraps a volas keep-alive (`Arc<dyn Any>`) so it satisfies Arrow's `Allocation`
 /// bound. The handle is only ever held to defer the drop of the backing
@@ -78,9 +93,12 @@ fn arrow_buffer_of<T: volas_core::Element + Send + Sync + 'static>(buf: &Buffer<
     unsafe { ArrowBuffer::from_custom_allocation(ptr, bytes, Arc::new(KeepAlive(buf.keepalive()))) }
 }
 
-/// An import allocation the host refused, within the import's budget.
-fn refused(error: volas_core::VolasError) -> arrow_schema::ArrowError {
-    arrow_schema::ArrowError::MemoryError(error.to_string())
+/// Single mapping point from arrow-rs errors to `volas_core::VolasError`.
+pub(crate) fn arrow_error(error: arrow_schema::ArrowError) -> volas_core::VolasError {
+    match error {
+        arrow_schema::ArrowError::MemoryError(message) => volas_core::VolasError::Memory(message),
+        other => volas_core::VolasError::Value(format!("Arrow C-Data interface error: {other}")),
+    }
 }
 
 /// View an imported Arrow primitive slice as a zero-copy buffer. Keep the typed
@@ -97,7 +115,7 @@ mod tests {
     use super::*;
     use arrow_buffer::NullBuffer;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Float64Type, Int64Type};
+    use arrow_array::types::{Float32Type, Float64Type, Int64Type};
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray,
         TimestampNanosecondArray,
@@ -108,47 +126,48 @@ mod tests {
         Validity::from_valid_iter(len, (0..len).map(|i| !na.contains(&i))).unwrap()
     }
 
+    fn assert_nullable_datetime(src: ArrayRef, epoch_ns: i64) {
+        let expected = Column::datetime_with(vec![epoch_ns, i64::MIN], na_at(2, &[1])).unwrap();
+        assert!(column_from_arrow(&src).unwrap().equals_exact(&expected));
+    }
+
     #[test]
     fn f64_dense_roundtrip_is_zero_copy_both_ways() {
-        // A NaN-free float column round-trips zero-copy in both directions (no null
-        // bitmap, so import borrows). A column WITH a missing value is covered by
-        // `float_missing_exports_as_arrow_null` (import materialises, by design).
+        // A dense float column round-trips zero-copy. Nullable float round-trips
+        // are covered by `float_missing_exports_as_arrow_null`.
         let col = Column::f64(vec![1.0, 2.0, 3.0]);
         let src_ptr = col.as_f64().unwrap().as_ptr();
         let arr = column_to_arrow(&col).unwrap();
         assert_eq!(arr.null_count(), 0);
         assert_eq!(arr.as_primitive::<Float64Type>().values().as_ptr(), src_ptr); // export shares
         let arrow_ptr = arr.as_primitive::<Float64Type>().values().as_ptr();
-        let back = column_from_arrow_with(&arr, ImportOptions { copy: false, max_bytes: None }).unwrap();
+        let back = column_from_arrow_with(&arr, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: None }).unwrap();
         assert_eq!(back.as_f64().unwrap().as_ptr(), arrow_ptr); // import borrows
         assert_eq!(back.as_f64().unwrap(), &[1.0, 2.0, 3.0]);
     }
 
     #[test]
     fn float_missing_exports_as_arrow_null() {
-        // A missing float (in-band NaN) must cross as a real Arrow null — visible to
-        // `is_null` / `null_count` — so int and float "missing" are consistent at the
-        // boundary (not a NaN value that looks present to a null-aware consumer).
-        let arr = column_to_arrow(&Column::f64(vec![1.0, f64::NAN, 3.0])).unwrap();
+        let original = Column::f64_with(vec![1.0, f64::NAN, 3.0, f64::NAN], na_at(4, &[1])).unwrap();
+        let arr = column_to_arrow(&original).unwrap();
         assert_eq!(arr.null_count(), 1);
         assert!(arr.is_null(1) && !arr.is_null(0));
-        // and it round-trips back to NaN-as-missing
+        assert!(!arr.is_null(3) && arr.as_primitive::<Float64Type>().value(3).is_nan());
         let back = column_from_arrow(&arr).unwrap();
-        assert!(back.as_f64().unwrap()[1].is_nan());
+        assert!(!back.is_valid(1));
         assert_eq!(back.as_f64().unwrap()[0], 1.0);
+        assert!(back.equals_exact(&original));
         // dense floats stay null-free
         assert_eq!(column_to_arrow(&Column::f64(vec![1.0, 2.0])).unwrap().null_count(), 0);
-        // same for f32 (export null + the f32-with-nulls import branch)
-        let f32 = column_to_arrow(&Column::f32(vec![1.5, f32::NAN])).unwrap();
+        let original = Column::f32_with(vec![1.5, f32::NAN, f32::NAN], na_at(3, &[1])).unwrap();
+        let f32 = column_to_arrow(&original).unwrap();
         assert_eq!(f32.null_count(), 1);
-        match column_from_arrow(&f32).unwrap().view() {
-            ColumnView::F32(b) => assert!(b[1].is_nan() && b[0] == 1.5),
-            _ => unreachable!(), // LCOV_EXCL_LINE
-        }
+        assert!(f32.is_null(1) && !f32.is_null(2) && f32.as_primitive::<Float32Type>().value(2).is_nan());
+        assert!(column_from_arrow(&f32).unwrap().equals_exact(&original));
         // a dense (null-free) f32 imports via the borrow branch
         let dense_f32: ArrayRef = Arc::new(arrow_array::Float32Array::from(vec![1.0f32, 2.0]));
         match column_from_arrow(&dense_f32).unwrap().view() {
-            ColumnView::F32(b) => assert_eq!(&b[..], &[1.0, 2.0]),
+            ColumnView::F32(b, _) => assert_eq!(&b[..], &[1.0, 2.0]),
             _ => unreachable!(), // LCOV_EXCL_LINE
         }
     }
@@ -164,13 +183,13 @@ mod tests {
         let exported = column_to_arrow(&dense).unwrap();
         let arrow_ptr = exported.as_primitive::<Int64Type>().values().as_ptr();
         assert_eq!(dense.as_i64().unwrap().as_ptr(), arrow_ptr);
-        assert_eq!(column_from_arrow_with(&exported, ImportOptions { copy: false, max_bytes: None }).unwrap().as_i64().unwrap().as_ptr(), arrow_ptr);
+        assert_eq!(column_from_arrow_with(&exported, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: None }).unwrap().as_i64().unwrap().as_ptr(), arrow_ptr);
     }
 
     #[test]
     fn bool_roundtrips_through_bitpacking() {
         let col = Column::bool_with(vec![true, false, true], na_at(3, &[2])).unwrap();
-        assert_eq!(column_from_arrow(&column_to_arrow(&col).unwrap()).unwrap(), col);
+        assert!(column_from_arrow(&column_to_arrow(&col).unwrap()).unwrap().equals_exact(&col));
     }
 
     #[test]
@@ -187,7 +206,7 @@ mod tests {
 
     #[test]
     fn datetime_nat_roundtrips() {
-        let col = Column::datetime(vec![1_000, i64::MIN, 3_000]);
+        let col = { let values = vec![1_000, i64::MIN, 3_000]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() };
         let arr = column_to_arrow(&col).unwrap();
         assert_eq!(arr.null_count(), 1);
         // a column's instants are UTC, and the exported type says so
@@ -199,12 +218,12 @@ mod tests {
     }
 
     #[test]
-    fn external_float_null_bitmap_imports_as_nan() {
+    fn external_float_null_bitmap_imports_as_na() {
         let arr: ArrayRef = Arc::new(Float64Array::from(vec![Some(1.0), None, Some(3.0)]));
         let col = column_from_arrow(&arr).unwrap();
         let v = col.as_f64().unwrap();
         assert_eq!(v[0], 1.0);
-        assert!(v[1].is_nan());
+        assert!(!col.is_valid(1));
         assert_eq!(v[2], 3.0);
     }
 
@@ -229,7 +248,7 @@ mod tests {
         let b: ArrayRef = Arc::new(BooleanArray::from(vec![Some(true), None]));
         assert_eq!(column_from_arrow(&b).unwrap(), Column::bool_with(vec![true, false], na_at(2, &[1])).unwrap());
         let ts: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![Some(5), None]));
-        assert_eq!(column_from_arrow(&ts).unwrap(), Column::datetime(vec![5, i64::MIN]));
+        assert_nullable_datetime(ts, 5);
     }
 
     #[test]
@@ -251,7 +270,7 @@ mod tests {
         let col = column_from_arrow(&arr).unwrap();
         let v = col.as_f64().unwrap();
         assert_eq!(v[0], 1.5);
-        assert!(v[1].is_nan());
+        assert!(!col.is_valid(1));
         assert_eq!(v[2], 2.5);
     }
 
@@ -342,14 +361,14 @@ mod tests {
                 na_at(4, &[3]),
             ).unwrap()
         );
-        // decimal256(_, 2): 150 -> 1.50 (lossy → f64), NA stays NaN
+        // decimal256(_, 2): 150 -> 1.50 (lossy → f64), NA stays missing.
         let dec = Decimal256Array::from(vec![Some(i256::from_i128(150)), None])
             .with_precision_and_scale(20, 2)
             .unwrap();
         let v = column_from_arrow(&(Arc::new(dec) as ArrayRef)).unwrap();
         let f = v.as_f64().unwrap();
         assert_eq!(f[0], 1.5);
-        assert!(f[1].is_nan());
+        assert!(!v.is_valid(1));
     }
 
     #[test]
@@ -364,7 +383,7 @@ mod tests {
         // a typeless `Null` column carries no dtype → an all-NA f64 column.
         let nulls: ArrayRef = Arc::new(NullArray::new(3));
         match column_from_arrow(&nulls).unwrap().view() {
-            ColumnView::F64(b) => assert!(b.len() == 3 && b.iter().all(|x| x.is_nan())),
+            ColumnView::F64(b, validity) => assert!(b.len() == 3 && validity.null_count() == 3),
             _ => unreachable!(), // LCOV_EXCL_LINE
         }
     }
@@ -374,16 +393,10 @@ mod tests {
         use arrow_array::{Date32Array, Date64Array};
         // Date32 = days since epoch: day 1 -> 86_400 s -> 86_400_000_000_000 ns
         let d32: ArrayRef = Arc::new(Date32Array::from(vec![Some(1), None]));
-        assert_eq!(
-            column_from_arrow(&d32).unwrap(),
-            Column::datetime(vec![86_400_000_000_000, i64::MIN])
-        );
+        assert_nullable_datetime(d32, 86_400_000_000_000);
         // Date64 = ms since epoch: 2 ms -> 2_000_000 ns
         let d64: ArrayRef = Arc::new(Date64Array::from(vec![Some(2), None]));
-        assert_eq!(
-            column_from_arrow(&d64).unwrap(),
-            Column::datetime(vec![2_000_000, i64::MIN])
-        );
+        assert_nullable_datetime(d64, 2_000_000);
     }
 
     #[test]
@@ -414,19 +427,25 @@ mod tests {
             Column::i64_with(vec![10, 0, 30], na_at(3, &[1])).unwrap(),
             Column::bool_with(vec![true, false, true], na_at(3, &[2])).unwrap(),
             Column::str_with(vec!["a".into(), "".into(), "cd".into()], na_at(3, &[1])).unwrap(),
-            Column::datetime(vec![1_000, i64::MIN, 3_000]),
+            { let values = vec![1_000, i64::MIN, 3_000]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
         ];
         for col in &cols {
-            let (array, schema) = column_to_c_data(col).unwrap();
+            let (mut array, schema) = column_to_c_data(col).unwrap();
             // SAFETY: `array`/`schema` are a fresh, valid C-Data pair from `to_ffi`.
-            let back = unsafe { column_from_c_data(array, &schema).unwrap() };
-            // floats carry NaN, which `!=` itself — compare via dtype + null structure there
-            if matches!(col.view(), ColumnView::F64(_)) {
-                assert!(back.as_f64().unwrap()[1].is_nan());
+            let back = unsafe {
+                column_from_c_capsules_with(
+                    &mut array as *mut FFI_ArrowArray as *mut std::ffi::c_void,
+                    &schema as *const FFI_ArrowSchema as *const std::ffi::c_void,
+                    ImportOptions::default(),
+                )
+                .unwrap()
+            };
+            // Check the floating-point payload in the valid NaN slot.
+            if matches!(col.view(), ColumnView::F64(_, _)) {
+                assert!(back.is_valid(1) && back.as_f64().unwrap()[1].is_nan());
                 assert_eq!(back.as_f64().unwrap()[0], 1.0);
-            } else {
-                assert_eq!(&back, col);
             }
+            assert!(back.equals_exact(col));
         }
     }
 
@@ -437,22 +456,26 @@ mod tests {
             Column::i64_with(vec![1, 2, 3], na_at(3, &[1])).unwrap(),
             Column::str_with(vec!["x".into(), "y".into(), "z".into()], Validity::dense()).unwrap(),
         ];
-        let mut stream = columns_to_c_stream(&names, &cols).unwrap();
+        let mut stream = frame_to_c_stream_in_budget(&names, &cols, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
         // SAFETY: `stream` is a fresh, valid C-Stream; the import moves it out.
-        let (got_names, got_cols) = unsafe {
-            columns_from_c_stream(&mut stream as *mut _ as *mut std::ffi::c_void)
+        let (got_names, got_cols, got_height) = unsafe {
+            frame_from_c_stream_with(
+                &mut stream as *mut _ as *mut std::ffi::c_void,
+                ImportOptions::default(),
+            )
         }
         .unwrap();
         assert_eq!(got_names, names);
         assert_eq!(got_cols, cols);
+        assert_eq!(got_height, 3);
     }
 
     #[test]
     fn c_stream_export_rejects_names_it_cannot_carry() {
         let cols = vec![Column::f64(vec![1.0])];
-        let err = columns_to_c_stream(&["a\0b".to_string()], &cols).err().unwrap();
+        let err = frame_to_c_stream_in_budget(&["a\0b".to_string()], &cols, 1, &mut volas_core::MemoryBudget::host_default()).err().unwrap();
         assert!(err.to_string().contains("NUL"), "{err}");
-        let err = columns_to_c_stream(&[], &cols).err().unwrap();
+        let err = frame_to_c_stream_in_budget(&[], &cols, 1, &mut volas_core::MemoryBudget::host_default()).err().unwrap();
         assert!(err.to_string().contains("0 names for 1 columns"), "{err}");
     }
 
@@ -461,6 +484,11 @@ mod tests {
         let col = Column::i64_with(vec![1, 2], Validity::dense()).unwrap();
         let schema = column_to_c_schema(&col).unwrap();
         assert_eq!(schema.format(), "l"); // Arrow C-Data format string for int64
+        assert!(schema.nullable(), "Series C-Data schema must set ARROW_FLAG_NULLABLE");
+        let nullable = Column::i64_with(vec![1, 0, 3], na_at(3, &[1])).unwrap();
+        let (_, data_schema) = column_to_c_data(&nullable).unwrap();
+        assert!(data_schema.nullable(), "column_to_c_data schema must set ARROW_FLAG_NULLABLE");
+        assert!(column_to_c_schema(&nullable).unwrap().nullable());
     }
 
     #[test]
@@ -472,9 +500,10 @@ mod tests {
         // SAFETY: `array`/`schema` are a fresh, valid C-Data pair; the import moves `array`
         // out of its slot (leaving it empty/released) and borrows `schema`.
         let back = unsafe {
-            column_from_c_capsules(
+            column_from_c_capsules_with(
                 &mut array as *mut FFI_ArrowArray as *mut std::ffi::c_void,
                 &schema as *const FFI_ArrowSchema as *const std::ffi::c_void,
+                ImportOptions::default(),
             )
             .unwrap()
         };
@@ -488,7 +517,7 @@ mod tests {
         // are still shared end to end (no copy was inserted anywhere).
         let src: ArrayRef = Arc::new(Int64Array::from(vec![11, 22, 33]));
         let src_ptr = src.as_primitive::<Int64Type>().values().as_ptr();
-        let borrowed = column_from_arrow_with(&src, ImportOptions { copy: false, max_bytes: None }).unwrap();
+        let borrowed = column_from_arrow_with(&src, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: None }).unwrap();
         let reexported = column_to_arrow(&borrowed).unwrap();
         assert_eq!(reexported.as_primitive::<Int64Type>().values().as_ptr(), src_ptr);
     }
@@ -497,23 +526,25 @@ mod tests {
     fn f32_roundtrip_is_zero_copy() {
         let col = Column::f32(vec![1.5, f32::NAN, 3.5]);
         let src = match col.view() {
-            ColumnView::F32(b) => b.as_ptr(),
+            ColumnView::F32(b, _) => b.as_ptr(),
             _ => unreachable!(), // LCOV_EXCL_LINE
         };
         let arr = column_to_arrow(&col).unwrap();
-        assert_eq!(arr.as_primitive::<arrow_array::types::Float32Type>().values().as_ptr(), src);
+        assert_eq!(arr.as_primitive::<Float32Type>().values().as_ptr(), src);
+        assert_eq!(arr.null_count(), 0);
         let back = column_from_arrow(&arr).unwrap();
         match back.view() {
-            ColumnView::F32(b) => {
+            ColumnView::F32(b, validity) => {
+                assert_eq!(b.as_ptr(), src);
                 assert_eq!(b[0], 1.5);
-                assert!(b[1].is_nan());
+                assert!(validity.is_valid(1) && b[1].is_nan());
             }
             _ => unreachable!(), // LCOV_EXCL_LINE
         }
-        // an external f32 null bitmap collapses to NaN
+        // An external f32 null bitmap becomes a Volas validity bitmap.
         let ext: ArrayRef = Arc::new(arrow_array::Float32Array::from(vec![Some(2.0), None]));
         match column_from_arrow(&ext).unwrap().view() {
-            ColumnView::F32(b) => assert!(b[1].is_nan()),
+            ColumnView::F32(_, validity) => assert!(!validity.is_valid(1)),
             _ => unreachable!(), // LCOV_EXCL_LINE
         }
     }
@@ -539,11 +570,11 @@ mod tests {
             TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
         };
         let us: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![Some(2), None]));
-        assert_eq!(column_from_arrow(&us).unwrap(), Column::datetime(vec![2_000, i64::MIN]));
+        assert_nullable_datetime(us, 2_000);
         let ms: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![Some(3), None]));
-        assert_eq!(column_from_arrow(&ms).unwrap(), Column::datetime(vec![3_000_000, i64::MIN]));
+        assert_nullable_datetime(ms, 3_000_000);
         let s: ArrayRef = Arc::new(TimestampSecondArray::from(vec![Some(4), None]));
-        assert_eq!(column_from_arrow(&s).unwrap(), Column::datetime(vec![4_000_000_000, i64::MIN]));
+        assert_nullable_datetime(s, 4_000_000_000);
     }
 
     #[test]
@@ -552,18 +583,27 @@ mod tests {
         // 10^10 s · 10^9 (s→ns) overflows i64: an import error, never a silent NaT
         // (a missing cell the source never had) nor a wrapped instant.
         let ok: ArrayRef = Arc::new(TimestampSecondArray::from(vec![1_000_i64]));
-        assert_eq!(column_from_arrow(&ok).unwrap(), Column::datetime(vec![1_000_000_000_000]));
-        let out: Vec<ArrayRef> = vec![
+        assert_eq!(column_from_arrow(&ok).unwrap(), Column::datetime(vec![1_000_000_000_000]).unwrap());
+        let scaled: [ArrayRef; 3] = [
             Arc::new(TimestampSecondArray::from(vec![1_000_i64, 10_000_000_000_i64])),
             Arc::new(Date32Array::from(vec![i32::MAX])),
             Arc::new(Date64Array::from(vec![i64::MAX])),
+        ];
+        let sentinel: [ArrayRef; 2] = [
             // a present ns value on the NaT sentinel, dense (borrow path) or nullable
             Arc::new(TimestampNanosecondArray::from(vec![i64::MIN])),
             Arc::new(TimestampNanosecondArray::from(vec![None, Some(i64::MIN)])),
         ];
-        for arr in out {
+        for arr in scaled {
             let err = column_from_arrow(&arr).unwrap_err().to_string();
             assert!(err.contains("outside the datetime64[ns] range"), "{err}");
+        }
+        for arr in sentinel {
+            let err = column_from_arrow(&arr).unwrap_err();
+            assert!(
+                matches!(&err, volas_core::VolasError::Overflow(message) if message == "datetime epoch is out of range"),
+                "{err}"
+            );
         }
     }
 
@@ -573,7 +613,7 @@ mod tests {
             Column::f64(vec![]),
             Column::i64_with(vec![], Validity::dense()).unwrap(),
             Column::str_with(vec![], Validity::dense()).unwrap(),
-            Column::datetime(vec![]),
+            Column::datetime(vec![]).unwrap(),
         ] {
             assert_eq!(column_from_arrow(&column_to_arrow(&col).unwrap()).unwrap(), col);
         }
@@ -666,7 +706,50 @@ mod tests {
         // SAFETY: `no_next` ignores its arguments.
         assert_eq!(unsafe { no_next(std::ptr::null_mut(), std::ptr::null_mut()) }, 23);
         // SAFETY: a live C-Stream struct whose callbacks are defined above.
-        let err = unsafe { columns_from_c_stream(&mut stream as *mut _ as *mut std::ffi::c_void) };
+        let err = unsafe {
+            frame_from_c_stream_with(
+                &mut stream as *mut _ as *mut std::ffi::c_void,
+                ImportOptions::default(),
+            )
+        };
         assert!(err.unwrap_err().to_string().contains("stream error code 22"));
+    }
+
+    #[test]
+    fn view_decode_reads_little_endian_fields_directly_from_bytes() {
+        use crate::align::View;
+
+        // Outline view with distinct byte values per lane so any endianness swap fails.
+        let outline_bytes: [u8; 16] = [
+            0x04, 0x03, 0x02, 0x01, // len = 0x0102_0304 (little-endian)
+            b'A', b'B', b'C', b'D', // 4-byte prefix
+            0x08, 0x07, 0x06, 0x05, // buf_index = 0x0506_0708
+            0x0c, 0x0b, 0x0a, 0x09, // offset = 0x090a_0b0c
+        ];
+        let outline = View::decode(outline_bytes);
+        assert_eq!(outline.len, 0x0102_0304);
+        assert_eq!(outline.prefix, *b"ABCD");
+        assert_eq!(outline.buf_index, 0x0506_0708);
+        assert_eq!(outline.offset, 0x090a_0b0c);
+        assert!(!outline.is_inline());
+
+        // Inline view (len = 5 <= 12) stores its UTF-8 payload in bytes 4..9.
+        let inline_bytes: [u8; 16] = [
+            5, 0, 0, 0,
+            b'h', b'e', b'l', b'l', b'o', 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let inline = View::decode(inline_bytes);
+        assert_eq!(inline.len, 5);
+        assert_eq!(inline.prefix, *b"hell");
+        assert!(inline.is_inline());
+        assert_eq!(&inline_bytes[4..4 + inline.len as usize], b"hello");
+
+        // Boundary: len == 12 is inline; len == 13 is outline.
+        let mut len12 = [0u8; 16];
+        len12[0] = 12;
+        assert!(View::decode(len12).is_inline());
+        let mut len13 = [0u8; 16];
+        len13[0] = 13;
+        assert!(!View::decode(len13).is_inline());
     }
 }

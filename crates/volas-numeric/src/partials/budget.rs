@@ -26,9 +26,20 @@ impl std::fmt::Debug for SpillBudget {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Charge<'a> {
     budget: &'a SpillBudget,
     bytes: u128,
+}
+
+impl Charge<'_> {
+    pub(crate) fn absorb(&mut self, extra: Self) {
+        assert!(std::ptr::eq(self.budget, extra.budget));
+        self.bytes += extra.bytes;
+        std::mem::forget(extra);
+    }
+
+    pub(crate) fn bytes(&self) -> u128 { self.bytes }
 }
 
 impl Drop for Charge<'_> {
@@ -41,8 +52,11 @@ impl Drop for Charge<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpillExhausted;
 
+/// A proof-backed bounded operation can use inline storage only.
+pub(crate) static INLINE_ONLY: SpillBudget = SpillBudget::new(0);
+
 impl SpillBudget {
-    pub fn new(bytes: u128) -> Self {
+    pub const fn new(bytes: u128) -> Self {
         Self { locked: AtomicBool::new(false), usage: UnsafeCell::new(Usage { limit: bytes, live: 0, peak: 0 }) }
     }
 
@@ -87,6 +101,11 @@ impl SpillBudget {
         self.with_usage(|usage| usage.peak)
     }
 
+    #[doc(hidden)]
+    pub fn reset_peak(&self) {
+        self.with_usage(|usage| usage.peak = usage.live);
+    }
+
     pub(crate) fn hold(&self, bytes: u128) -> Result<Charge<'_>, SpillExhausted> {
         self.charge(bytes)?;
         Ok(Charge { budget: self, bytes })
@@ -102,7 +121,10 @@ impl SpillBudget {
     }
 
     pub(crate) fn release(&self, bytes: u128) {
-        self.with_usage(|usage| usage.live -= bytes);
+        self.with_usage(|usage| {
+            debug_assert!(usage.live >= bytes, "SpillBudget underflow: live={} < release={}", usage.live, bytes);
+            usage.live = usage.live.saturating_sub(bytes);
+        });
     }
 }
 
@@ -111,7 +133,8 @@ pub(crate) fn ordinary<T>(result: Result<T, SpillExhausted>) -> T {
     result.expect("cannot allocate numeric expansion storage")
 }
 
-/// The request prices the box separately from the words stored in it.
+/// Allocate a `Box<T>` fallibly under the unified `SpillExhausted` protocol.
+/// The caller charges the box through `SpillBudget` (e.g. via `RecoveryBox`).
 pub(crate) fn try_box<T>(value: T) -> Result<Box<T>, SpillExhausted> {
     let mut storage = Vec::new();
     storage.try_reserve_exact(1).map_err(|_| SpillExhausted)?;

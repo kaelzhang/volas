@@ -18,10 +18,9 @@ use std::ffi::{c_void, CStr};
 use std::ptr;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyBufferError;
 use pyo3::ffi;
 use pyo3::prelude::*;
-use volas_core::{Buffer, Column, ColumnBorrowExport, Element, StrBuffer, Validity};
+use volas_core::{Buffer, Column, ColumnView, Element};
 
 /// (`kDLCPU`, device 0) — the only device volas data lives on.
 pub(crate) use crate::dlpack_tensor::DEVICE_CPU;
@@ -64,23 +63,37 @@ unsafe extern "C" fn capsule_destructor_versioned(capsule: *mut ffi::PyObject) {
 /// `(data ptr, dtype, element count, keep-alive)` for a DLPack-exportable column. With
 /// `copy`, the buffer is materialised into a fresh owned allocation (an independent,
 /// writable view); otherwise it is borrowed (the keep-alive shares the frame's buffer).
-/// Errors for a dtype DLPack cannot carry (str / datetime) or an integer/bool column
-/// with missing values (DLPack has no null mask; a float `NaN` is in-band, so it is fine).
-fn dl_parts(
-    col: &Column,
-    copy: bool,
-) -> PyResult<(*mut c_void, DLDataType, usize, Arc<dyn Any + Send + Sync>)> {
-    col.export(DlExport { copy })
+/// DLPack represents dense numeric and boolean cells directly.
+fn dl_parts(col: &Column, copy: bool) -> DlParts {
+    let view = col.view();
+    if matches!(view, ColumnView::Str(..) | ColumnView::Datetime(..)) {
+        return Err(unsupported(col.dtype().name()));
+    }
+    if col.has_missing() {
+        return Err(crate::errors::buffer_err("cannot export a column with missing values via DLPack"));
+    }
+    let export = DlExport { copy };
+    match view {
+        ColumnView::F64(v, _) => export.parts(v, KDL_FLOAT, 64),
+        ColumnView::F32(v, _) => export.parts(v, KDL_FLOAT, 32),
+        ColumnView::I64(v, _) => export.parts(v, KDL_INT, 64),
+        ColumnView::I32(v, _) => export.parts(v, KDL_INT, 32),
+        ColumnView::Bool(v, _) => export.parts(v, KDL_BOOL, 8),
+        ColumnView::Str(..) | ColumnView::Datetime(..) => unreachable!(),
+    }
 }
 
 struct DlExport { copy: bool }
 type DlParts = PyResult<(*mut c_void, DLDataType, usize, Arc<dyn Any + Send + Sync>)>;
+
 impl DlExport {
     fn parts<T: Element + Clone + Send + Sync + 'static>(self, buffer: &Buffer<T>, code: u8, bits: u8) -> DlParts {
         let owned;
         let b = if self.copy {
-            crate::numpy_array::admit_copy(buffer.len(), size_of::<T>(), "DLPack copy cells")?;
-            owned = Buffer::from_vec(buffer.to_vec());
+            let mut copy = volas_core::reserve_rows(buffer.len(), "DLPack copy cells")
+                .map_err(crate::errors::pyerr)?;
+            copy.extend_from_slice(buffer);
+            owned = Buffer::from_vec(copy);
             &owned
         } else {
             buffer
@@ -88,25 +101,9 @@ impl DlExport {
         let data = if b.is_empty() { ptr::null_mut() } else { b.as_ptr() as *mut c_void };
         Ok((data, DLDataType { code, bits, lanes: 1 }, b.len(), b.keepalive()))
     }
-    fn present(self, valid: &Validity) -> PyResult<Self> {
-        if valid.has_nulls() {
-            return Err(PyBufferError::new_err("cannot export a column with missing values via DLPack (DLPack has no null mask) — fill the NA first"));
-        }
-        Ok(self)
-    }
-}
-impl ColumnBorrowExport for DlExport {
-    type Output = DlParts;
-    fn f64(self, v: &Buffer<f64>) -> DlParts { self.parts(v, KDL_FLOAT, 64) }
-    fn f32(self, v: &Buffer<f32>) -> DlParts { self.parts(v, KDL_FLOAT, 32) }
-    fn i64(self, v: &Buffer<i64>, valid: &Validity) -> DlParts { self.present(valid)?.parts(v, KDL_INT, 64) }
-    fn i32(self, v: &Buffer<i32>, valid: &Validity) -> DlParts { self.present(valid)?.parts(v, KDL_INT, 32) }
-    fn bool(self, v: &Buffer<bool>, valid: &Validity) -> DlParts { self.present(valid)?.parts(v, KDL_BOOL, 8) }
-    fn str(self, _: &StrBuffer, _: &Validity) -> DlParts { Err(unsupported("str")) }
-    fn datetime(self, _: &Buffer<i64>) -> DlParts { Err(unsupported("datetime64[ns]")) }
 }
 fn unsupported(dtype: &str) -> PyErr {
-    PyBufferError::new_err(format!("cannot export a {dtype} column via DLPack (only numeric / bool dtypes are supported)"))
+    crate::errors::buffer_err(format!("cannot export a {dtype} column via DLPack (only numeric / bool dtypes are supported)"))
 }
 
 /// The `__dlpack__` payload: a `"dltensor(_versioned)"` PyCapsule over the column.
@@ -123,13 +120,13 @@ pub(crate) fn column_to_dlpack<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     if let Some(dev) = dl_device {
         if dev != DEVICE_CPU {
-            return Err(PyBufferError::new_err(format!(
+            return Err(crate::errors::buffer_err(format!(
                 "volas exports DLPack on CPU ({DEVICE_CPU:?}) only; cannot honor device {dev:?}"
             )));
         }
     }
     if stream {
-        return Err(PyBufferError::new_err(
+        return Err(crate::errors::buffer_err(
             "volas's CPU DLPack export takes no stream (pass stream=None)",
         ));
     }
@@ -138,7 +135,7 @@ pub(crate) fn column_to_dlpack<'py>(
     // writable alias into volas's buffer (bypassing copy-on-write). Force a copy on that
     // path; if the consumer explicitly forbade copying, we cannot serve it safely.
     if !versioned && copy == Some(false) {
-        return Err(PyBufferError::new_err(
+        return Err(crate::errors::buffer_err(
             "cannot lend a zero-copy DLPack view to a pre-1.0 consumer (no read-only flag); \
              negotiate max_version >= (1, 0), or drop copy=False",
         ));
@@ -146,6 +143,10 @@ pub(crate) fn column_to_dlpack<'py>(
     let do_copy = copy == Some(true) || !versioned;
     let (data, dtype, len, keepalive) = dl_parts(col, do_copy)?;
     // Native metadata is built after the optional data copy, in one owned block.
+    // SAFETY: `managed_tensor` returns a heap-allocated `DLManagedTensor[Versioned]`
+    // whose keep-alive keeps `data` valid for `len` elements until its deleter runs;
+    // `PyCapsule_New` receives a static NUL-terminated name and matching destructor,
+    // and on NULL return we invoke the matching deleter directly so nothing leaks.
     unsafe {
         let ptr = managed_tensor(data, dtype, len, keepalive, versioned, do_copy);
         let (name, dtor): (&CStr, ffi::PyCapsule_Destructor) = if versioned {
@@ -164,5 +165,36 @@ pub(crate) fn column_to_dlpack<'py>(
             return Err(PyErr::fetch(py));
         }
         Bound::from_owned_ptr_or_err(py, cap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::exceptions::PyMemoryError;
+
+    #[test]
+    fn dlpack_copy_returns_memory_error_when_allocator_refuses_copy_buffer() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let len = 1024;
+            let col = Column::f64(vec![1.5; len]);
+            let (result, fired) = crate::entry_budget::refuse_next_layout(
+                len * size_of::<f64>(),
+                align_of::<f64>(),
+                || dl_parts(&col, true),
+            );
+            assert!(fired);
+            let Err(err) = result else {
+                panic!("expected PyMemoryError when allocator refuses DLPack copy buffer");
+            };
+            assert!(err.is_instance_of::<PyMemoryError>(py));
+
+            let (ptr, dtype, copied_len, _keepalive) = dl_parts(&col, true).unwrap();
+            assert_eq!(copied_len, len);
+            assert_eq!((dtype.code, dtype.bits, dtype.lanes), (KDL_FLOAT, 64, 1));
+            assert!(!ptr.is_null());
+            assert_ne!(ptr.cast_const(), col.as_f64().unwrap().as_ptr().cast());
+        });
     }
 }

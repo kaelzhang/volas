@@ -69,15 +69,17 @@ def test_assign_fractional_into_int_raises():
     # float64. The NA model keeps int columns int.
     df = DataFrame({'i': np.array([1, 2, 3], dtype=np.int64)})
     assert str(df.dtypes['i']) == 'int64'
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError):
         df.iat[0, 0] = 1.5
     assert str(df.dtypes['i']) == 'int64' and df['i'].to_list() == [1, 2, 3]  # unchanged
 
 
-def test_assign_nan_into_int_keeps_int_na():
-    # A NaN write into an int column keeps int64 and marks the cell NA (    # no float widening) — again matching the Series path.
+def test_assign_na_into_int_keeps_int_and_nan_is_refused():
     df = DataFrame({'i': np.array([1, 2, 3], dtype=np.int64)})
-    df.iat[0, 0] = float('nan')
+    with pytest.raises(ValueError, match='NaN'):
+        df.iat[0, 0] = float('nan')
+    assert df['i'].to_list() == [1, 2, 3]
+    df.iat[0, 0] = volas.NA
     assert str(df.dtypes['i']) == 'int64'
     assert df.isna()['i'].to_list() == [True, False, False]
     assert df['i'].to_list()[1:] == [2, 3]
@@ -126,9 +128,12 @@ def test_setitem_preserves_int_bool_validity():
     b = DataFrame({'a': [True, None, False]})['a']
     b[0] = True
     assert b.dtype == 'bool' and b.to_list() == [True, volas.NA, False]
-    # writing NA (NaN) keeps the int dtype, marking the cell missing (no upcast)
+    # A true NA makes a hole in the integer bitmap.
     s2 = DataFrame({'a': [1, 2, 3]})['a']
-    s2[1] = float('nan')
+    with pytest.raises(ValueError, match='NaN'):
+        s2[1] = float('nan')
+    assert s2.to_list() == [1, 2, 3]
+    s2[1] = volas.NA
     assert s2.dtype == 'int64' and s2.isna().to_list() == [False, True, False]
     # df.iat and df.iloc agree (they share the same column assignment)
     df = DataFrame({'a': [1, None, 3]})
@@ -190,13 +195,11 @@ def _dt(strs):
     (_dt(['2021-01-01', 'NaT', '2021-01-03']), '2021-01-02', '2021-01-02'),  # datetime
 ])
 def test_indexer_fills_na_cell(surface, col, val, want):
-    # seed the middle cell as NA for the dtypes whose constructor doesn't (f32/i32/
-    # f64 numpy arrays carry no None) so every case writes into a real hole. A NaN
-    # write keeps f32/f64 (in-band) and marks i32 NA — independent of the surface.
+    # Seed a true hole while keeping the input column's native width.
     df = DataFrame({'a': col})
     before_dt = df['a'].dtype
     if df.isna()['a'].to_list()[1] is False:
-        df.iloc[1, 0] = float('nan')
+        df.iloc[1, 0] = volas.NA
     assert df.isna()['a'].to_list()[1] is True  # confirmed a hole before the write
     if surface == 'at':
         df.at[df.index[1], 'a'] = val
@@ -208,12 +211,16 @@ def test_indexer_fills_na_cell(surface, col, val, want):
     assert (got == volas.Timestamp(want, tz='UTC')) if before_dt == 'datetime64[ns]' else (got == want)
 
 
-def test_dataframe_iloc_int_nan_keeps_int():
-    # int + NaN via .iloc keeps int64 + NA (unified with Series / mask),
-    # not the old float64 widening. int32 likewise stays int32.
+def test_dataframe_iloc_int_na_keeps_int_for_both_widths():
     df = DataFrame({'a': [1, 2, 3]})
-    df.iloc[1:3, 0] = float('nan')
+    with pytest.raises(ValueError, match='NaN'):
+        df.iloc[1:3, 0] = float('nan')
+    assert df['a'].to_list() == [1, 2, 3]
+    df.iloc[1:3, 0] = volas.NA
     assert df['a'].dtype == 'int64' and df.isna()['a'].to_list() == [False, True, True]
     d32 = DataFrame({'a': np.array([1, 2, 3], dtype=np.int32)})
-    d32.iloc[1:3, 0] = float('nan')
+    with pytest.raises(ValueError, match='NaN'):
+        d32.iloc[1:3, 0] = float('nan')
+    assert d32['a'].to_list() == [1, 2, 3]
+    d32.iloc[1:3, 0] = volas.NA
     assert d32['a'].dtype == 'int32' and d32.isna()['a'].to_list() == [False, True, True]

@@ -1,7 +1,7 @@
 //! Causal binary scales for recursive state and homogeneous calculations.
 
 use crate::ieee::{DECAY_EDGE, near_decay, shift_wide_exp};
-use crate::state_words::{HALF_WORDS, decode_u64, encode_u64};
+use crate::state_words::{HALF_WORDS, decode_i64, encode_i64};
 use crate::wide::Wide;
 
 mod decay;
@@ -115,12 +115,12 @@ impl ScalePower {
     /// Decode the low and high 32-bit halves of a signed exponent.
     #[inline]
     pub fn decode(words: &[f64]) -> Option<Self> {
-        let power = decode_u64(<[f64; HALF_WORDS]>::try_from(words).ok()?)? as i64;
+        let power = decode_i64(<[f64; HALF_WORDS]>::try_from(words).ok()?)?;
         (power.unsigned_abs() <= Self::MAX_EXPONENT as u64).then_some(Self(power))
     }
 
     pub fn encode(self) -> [f64; Self::WORDS] {
-        encode_u64(self.0 as u64)
+        encode_i64(self.0)
     }
 
     /// Called before the step with the peak of the live recurrence in its
@@ -193,7 +193,7 @@ impl ScalePower {
         if self == from || value == 0.0 || !value.is_finite() {
             value
         } else {
-            #[cfg(any(test, feature = "test-work"))]
+            #[cfg(any(test, volas_test_work))]
             work::count(1);
             let delta = self.0.saturating_sub(from.0);
             match delta {
@@ -227,7 +227,7 @@ pub fn rescale_slice(words: &mut [f64], from: ScalePower, to: ScalePower) {
 }
 
 /// `2⁻⁶⁴` and `2⁶⁴`, the powers used by [`lower`], [`raise`], [`ScaledState`] and [`rescaled`].
-pub const LOWER: f64 = f64::from_bits((1023 - 64) << 52);
+pub(crate) const LOWER: f64 = f64::from_bits((1023 - 64) << 52);
 const RAISE: f64 = f64::from_bits((1023 + 64) << 52);
 
 /// The lowered magnitude below which [`ScaledState`] values are carried plainly again.
@@ -309,11 +309,6 @@ impl<const N: usize> ScaledState<N> {
         Some(std::mem::replace(self, Self::scaled(words, desired)))
     }
 
-    /// Reset to plain positive zero and return the state at the previous endpoint.
-    pub fn reset_with_undo(&mut self) -> Self {
-        std::mem::replace(self, Self::plain([0.0; N]))
-    }
-
     /// Exchange the carried bits and units with a saved endpoint.
     pub fn swap(&mut self, saved: &mut Self) {
         std::mem::swap(self, saved);
@@ -369,36 +364,6 @@ impl<const N: usize> ScaledState<N> {
 
     pub fn to_vec(&self) -> Vec<f64> {
         self.state_with(&[])
-    }
-
-    pub fn from_nonneg_state(state: &[f64]) -> Option<Self> {
-        Self::from_nonneg_state_in::<true>(state)
-    }
-
-    /// Advance a decaying cascade, preserving headroom at either end of the exponent range.
-    #[inline]
-    pub fn advance_decay(
-        &mut self,
-        input: f64,
-        lowered_input: impl Fn() -> f64,
-        step: impl Fn([f64; N], f64) -> [f64; N],
-    ) {
-        if self.scale != ScalePower::LOWERED {
-            let mag = Magnitude::of(input);
-            let desired = if mag.is_ordinary() {
-                ScalePower::PLAIN
-            } else {
-                self.scale.for_group(Magnitude::peak(&self.words), self.words.iter().copied().any(near_decay), mag)
-            };
-            if desired != self.scale {
-                self.rescale_to(desired);
-            }
-        }
-        if self.scale.is_plain() || self.scale == ScalePower::LOWERED {
-            self.advance(|words, units| step(words, if units == LOWER { lowered_input() } else { input }));
-        } else {
-            self.words = step(self.words, self.scale.input(input));
-        }
     }
 
     /// Whether the carried words are currently lowered by `2⁶⁴`.
@@ -536,16 +501,6 @@ impl<const N: usize> ScaledState<N> {
     pub fn from_upper_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
         Self::from_state_in::<COMPLETE>(state).filter(|s| s.scale.is_upper_range())
     }
-
-    /// Admit a nonnegative group that only carries upper-range scaling.
-    pub fn from_nonneg_upper_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
-        Self::from_nonneg_state_in::<COMPLETE>(state).filter(|s| s.scale.is_upper_range())
-    }
-
-    /// Admit a group whose nonzero positive power advances in decay blocks.
-    pub fn from_decay_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
-        Self::from_state_in::<COMPLETE>(state).filter(|s| s.scale == ScalePower::LOWERED || s.scale.is_decay())
-    }
 }
 
 
@@ -578,41 +533,6 @@ impl ScaledState<1> {
     pub fn value(&self) -> f64 {
         self.values()[0]
     }
-}
-
-/// A running total's batch pass over rows `0..n`: `out[0]` is `first`, `out[i]`
-/// that plus the terms of rows `1..=i`, and the [`Total`] as of the last row. The pass
-/// sums the `plain` terms as they are; an overflow on the way leaves an infinity or a
-/// NaN in the sum for good, so only where the last total is not a number is it run again
-/// on a [`Total`], each row adding its term by `tested` — the same values and state
-/// wherever the plain sum held.
-#[inline(always)]
-pub fn totals(n: usize, first: f64, bounded: bool, plain: impl Fn(usize) -> f64, tested: impl Fn(&mut Total, usize)) -> (Vec<f64>, Total) {
-    if n == 0 {
-        return (Vec::new(), Total::of(first));
-    }
-    let mut out = Vec::with_capacity(n);
-    let mut acc = first;
-    out.push(acc);
-    out.extend((1..n).map(|i| {
-        acc += plain(i);
-        acc
-    }));
-    if bounded || acc.is_finite() {
-        return (out, Total::of(acc));
-    }
-    totals_tested(out, first, tested)
-}
-
-#[cold]
-#[inline(never)]
-fn totals_tested(mut out: Vec<f64>, first: f64, tested: impl Fn(&mut Total, usize)) -> (Vec<f64>, Total) {
-    let mut acc = Total::of(first);
-    for (i, o) in out.iter_mut().enumerate().skip(1) {
-        tested(&mut acc, i);
-        *o = acc.value();
-    }
-    (out, acc)
 }
 
 /// The value of a homogeneous composition `f` (of `degree` in its `reads`) whose plain
@@ -724,7 +644,7 @@ mod power_tests {
 }
 
 #[doc(hidden)]
-#[cfg(any(test, feature = "test-work"))]
+#[cfg(any(test, volas_test_work))]
 pub mod work {
     thread_local! {
         static WORK: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
@@ -741,10 +661,7 @@ pub mod work {
     }
 
     pub fn run_counted<T>(limit: usize, f: impl FnOnce() -> T) -> (T, usize) {
-        WORK.set(Some((0, limit)));
-        let out = f();
-        let (used, _) = WORK.replace(None).unwrap();
-        (out, used)
+        crate::exact::work::measure(&WORK, limit, f)
     }
 
 }
@@ -754,13 +671,36 @@ mod state_tests {
     use super::*;
 
     #[test]
+    fn decay_and_recovery_work_counters_restore_nested_and_unwound_scopes() {
+        use crate::exact::work::{count_work, measure_work};
+
+        let ((), decay) = work::run_counted(7, || {
+            work::count(2);
+            assert_eq!(work::run_counted(3, || work::count(3)), ((), 3));
+            assert!(std::panic::catch_unwind(|| work::run_counted(0, || work::count(1))).is_err());
+            work::count(5);
+        });
+        assert_eq!(decay, 7);
+        work::count(100);
+
+        let ((), reads) = measure_work(7, || {
+            count_work(2);
+            assert_eq!(measure_work(3, || count_work(3)), ((), 3));
+            assert!(std::panic::catch_unwind(|| measure_work(0, || count_work(1))).is_err());
+            count_work(5);
+        });
+        assert_eq!(reads, 7);
+        count_work(100);
+    }
+
+    #[test]
     fn binary_codec_rejects_nonintegral_and_out_of_range_words() {
         for word in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.5, 4294967296.0, -1.0] {
             assert_eq!(ScalePower::decode(&[word, 0.0]), None);
             assert_eq!(ScalePower::decode(&[0.0, word]), None);
         }
         for exp in [i64::MIN, -ScalePower::MAX_EXPONENT - 1, ScalePower::MAX_EXPONENT + 1, i64::MAX] {
-            assert_eq!(ScalePower::decode(&encode_u64(exp as u64)), None);
+            assert_eq!(ScalePower::decode(&encode_i64(exp)), None);
         }
         for exp in [-ScalePower::MAX_EXPONENT, i64::from(i32::MIN), -64, 0, 512,
             i64::from(i32::MAX), ScalePower::MAX_EXPONENT] {
@@ -775,12 +715,10 @@ mod state_tests {
         let mut words = [0.0; ScaledState::<2>::WORDS + 1];
         state.write_state_with(&[9.0], &mut words);
         assert_eq!(words[ScaledState::<2>::WORDS], 9.0);
-        let saved = ScaledState::<2>::from_nonneg_state(&words[..ScaledState::<2>::WORDS]).unwrap();
+        let saved = ScaledState::<2>::from_nonneg_state_in::<true>(&words[..ScaledState::<2>::WORDS]).unwrap();
         assert_eq!(state, saved);
         assert_eq!(saved.words()[1].to_bits(), (-0.0_f64).to_bits());
         assert!(ScaledState::<2>::from_upper_state_in::<true>(&words[..ScaledState::<2>::WORDS]).is_none());
-        assert!(ScaledState::<2>::from_nonneg_upper_state_in::<true>(&words[..ScaledState::<2>::WORDS]).is_none());
-        assert!(ScaledState::<2>::from_decay_state_in::<true>(&words[..ScaledState::<2>::WORDS]).is_none());
         assert_eq!(saved.read(|[a, b]| a + b), 2.0_f64.powi(-64));
         assert_eq!(saved.read_unitless(|[a, _]| a), 1.0);
         assert_eq!(saved.read_scale_free(|words, lowered| (words, lowered)), ([1.0, -0.0], false));
@@ -826,12 +764,6 @@ mod state_tests {
         assert_eq!(bits(state), bits(initial));
         state.swap(&mut prior);
         assert_eq!(bits(state), after_lift);
-        let mut reset = state.reset_with_undo();
-        assert_eq!(bits(state), [0; ScaledState::<3>::WORDS]);
-        state.swap(&mut reset);
-        assert_eq!(bits(state), after_lift);
-        state.swap(&mut reset);
-        assert_eq!(bits(state), [0; ScaledState::<3>::WORDS]);
     }
 
     #[test]
@@ -864,16 +796,6 @@ mod state_tests {
     #[test]
     fn decay_scale_is_causal_across_a_change_of_units() {
         let tiny = f64::from_bits(2);
-        let mut state = ScaledState::plain([tiny]);
-        let step = |[prior]: [f64; 1], input| [(prior + input) * 0.5];
-        state.advance_decay(0.0, || unreachable!(), step);
-        assert_eq!(state.scale().encode(), [512.0, 0.0]);
-        assert_eq!(state.value().to_bits(), 1);
-        let mut copy = ScaledState::<1>::from_decay_state_in::<true>(&state.to_vec()).unwrap();
-        copy.advance_decay(2.0, || unreachable!(), step);
-        assert!(copy.scale().is_plain());
-        assert_eq!(copy.value(), 1.0);
-        assert_eq!(state.value().to_bits(), 1);
         assert!(ScalePower::LOWERED.for_step(Magnitude::of(1.0), Magnitude::ZERO).is_plain());
         assert_eq!(ScalePower::LOWERED.for_step(Magnitude::of(BACK), Magnitude::ZERO), ScalePower::LOWERED);
         assert!(ScalePower::within_span(1.0));
@@ -883,16 +805,6 @@ mod state_tests {
         let (shifted, count) = work::run_counted(1, || ScalePower::RAISED.input(1.0));
         assert_eq!(shifted, 2.0_f64.powi(64));
         assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn totals_bypass_or_replay_an_overflowing_sum() {
-        assert!(totals(0, 3.0, true, |_| unreachable!(), |_, _| unreachable!()).0.is_empty());
-        assert_eq!(totals(2, 3.0, true, |_| 2.0, |_, _| unreachable!()).0, [3.0, 5.0]);
-        let input = [f64::MAX, f64::MAX, -f64::MAX];
-        let (values, total) = totals(input.len(), input[0], false, |i| input[i], |acc, i| acc.add(input[i]));
-        assert_eq!(values, [f64::MAX, f64::INFINITY, f64::MAX]);
-        assert_eq!(total.value(), f64::MAX);
     }
 }
 
@@ -932,13 +844,15 @@ mod conversion_tests {
     #[test]
     fn decay_group_crosses_the_upper_range_and_recovers() {
         let mut sum = ScaledState::plain([f64::MAX]);
-        let step = |[total]: [f64; 1], value| [total + value];
-        sum.advance_decay(f64::MAX, || lower(f64::MAX), step);
+        let add = |sum: &mut ScaledState<1>, input: f64| {
+            sum.advance(|[total], units| [total + if units == LOWER { lower(input) } else { input }]);
+        };
+        add(&mut sum, f64::MAX);
         assert!(sum.is_lowered());
         assert_eq!(sum.value(), f64::INFINITY);
-        sum.advance_decay(-f64::MAX, || lower(-f64::MAX), step);
+        add(&mut sum, -f64::MAX);
         assert_eq!(sum.value(), f64::MAX);
-        sum.advance_decay(-f64::MAX, || lower(-f64::MAX), step);
+        add(&mut sum, -f64::MAX);
         assert!(!sum.is_lowered());
         assert_eq!(sum.value(), 0.0);
     }

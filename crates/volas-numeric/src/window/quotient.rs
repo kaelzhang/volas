@@ -1,188 +1,213 @@
 //! Removable sums of rational row expressions.
 
+use std::borrow::Borrow;
 use std::collections::VecDeque;
 
 use crate::quotient::{LimbRational, LimbTotals, QuotientSum, limbs};
+#[cfg(test)]
 use crate::wide::WideSum;
 use crate::{SpillBudget, SpillExhausted};
 
-use super::charge;
+use super::{charge, shifted::NonFinite};
 
-struct Factor {
-    words: Vec<u64>,
-    count: usize,
+enum Row {
+    Missing,
+    Finite(LimbRational),
+    Special(f64),
+}
+
+impl Row {
+    fn try_new(term: Option<QuotientSum<'_>>, budget: &SpillBudget) -> Result<Self, SpillExhausted> {
+        let Some(term) = term else { return Ok(Self::Missing); };
+        if let Some(value) = term.special() {
+            return Ok(Self::Special(value));
+        }
+        Ok(Self::Finite(term.try_into_limb_rational(budget)?))
+    }
+
+    fn finite(&self) -> Option<&LimbRational> {
+        if let Self::Finite(value) = self { Some(value) } else { None }
+    }
+
+    fn try_copy(&self, budget: &SpillBudget) -> Result<Self, SpillExhausted> {
+        Ok(match self {
+            Self::Missing => Self::Missing,
+            Self::Finite(value) => Self::Finite(value.try_clone_in(budget)?),
+            Self::Special(value) => Self::Special(*value),
+        })
+    }
+
+    fn special(&self) -> Option<f64> {
+        if let Self::Special(value) = *self { Some(value) } else { None }
+    }
 }
 
 /// A fixed window of exact quotient sums. The weighted form gives the
 /// oldest row weight one and adds one per following row.
-pub struct SlidingQuotientSum<const WEIGHTED: bool> {
-    window: usize,
-    next: Option<usize>,
-    rows: VecDeque<Option<LimbRational>>,
-    totals: LimbTotals,
-    factors: Vec<Factor>,
-    limb_bytes: u128,
-    missing: usize,
+pub struct SlidingQuotientSum<const WEIGHTED: bool, B: Borrow<SpillBudget> = SpillBudget> {
+    data: WindowData,
+    budget: B,
 }
 
-impl<const WEIGHTED: bool> SlidingQuotientSum<WEIGHTED> {
-    /// Create an empty window of positive length.
-    pub fn new(window: usize) -> Self {
+struct WindowData {
+    window: usize,
+    next: Option<usize>,
+    rows: VecDeque<Row>,
+    totals: LimbTotals,
+    factors: limbs::FactorTable,
+    limb_bytes: u128,
+    missing: usize,
+    // Positive weights do not change which non-finite special a row contributes.
+    specials: NonFinite,
+}
+
+impl<const WEIGHTED: bool, B: Borrow<SpillBudget>> Drop for SlidingQuotientSum<WEIGHTED, B> {
+    fn drop(&mut self) {
+        let bytes = self.data.resident_bytes();
+        self.data = WindowData::new(self.data.window);
+        self.budget.borrow().release(bytes);
+    }
+}
+
+impl<const WEIGHTED: bool, B: Borrow<SpillBudget>> SlidingQuotientSum<WEIGHTED, B> {
+    /// Create a window tied to one spill allowance for its entire lifetime.
+    pub fn new(window: usize, budget: B) -> Self {
         assert!(window > 0);
+        Self { data: WindowData::new(window), budget }
+    }
+
+    #[doc(hidden)]
+    pub fn budget(&self) -> &SpillBudget { self.budget.borrow() }
+
+    #[doc(hidden)]
+    pub fn resident_bytes(&self) -> u128 { self.data.resident_bytes() }
+
+    /// Advance while the previous endpoint remains funded.
+    pub fn try_step_in(
+        &mut self, row: usize,
+        mut at: impl for<'a> FnMut(usize, &'a SpillBudget) -> Result<Option<QuotientSum<'a>>, SpillExhausted>,
+    ) -> Result<(), SpillExhausted> {
+        let budget = self.budget.borrow();
+        let data = &mut self.data;
+        let end = row.checked_add(1).ok_or(SpillExhausted)?;
+        let start = end.saturating_sub(data.window);
+        if data.next == Some(end) {
+            return Ok(());
+        }
+        if data.next == Some(row) {
+            let old = data.rows.capacity();
+            let needed = end - start;
+            let capacity = if needed > old { needed.max(old.saturating_mul(2).min(data.window)) } else { old };
+            return data.push::<WEIGHTED>(row, capacity, budget, || Row::try_new(at(row, budget)?, budget));
+        }
+
+        let mut replacement = SlidingQuotientSum::<WEIGHTED, _>::new(data.window, budget);
+        let overlap = data.next.filter(|next| (start..end).contains(next));
+        for i in start..end {
+            replacement.data.push::<WEIGHTED>(i, end - start, budget, || {
+                if let Some(next) = overlap.filter(|&next| i < next) {
+                    let first = next - data.rows.len();
+                    data.rows[i - first].try_copy(budget)
+                } else {
+                    Row::try_new(at(i, budget)?, budget)
+                }
+            })?;
+        }
+        std::mem::swap(data, &mut replacement.data);
+        Ok(())
+    }
+
+    /// Divide by an exact binary sum and round once. Missing rows give no result.
+    pub fn try_divided_by_in(&self, divisor: impl AsRef<[crate::Wide]>) -> Result<Option<f64>, SpillExhausted> {
+        if self.data.missing != 0 {
+            return Ok(None);
+        }
+        let divisor = divisor.as_ref();
+        if self.data.specials.any() {
+            let special = self.data.specials.special();
+            return Ok(Some(if special.is_nan() { f64::NAN } else { special / crate::wide::expansion_sign(divisor) }));
+        }
+        self.data.totals.divided_by(WEIGHTED, divisor, self.budget()).map(Some)
+    }
+}
+
+impl WindowData {
+    fn new(window: usize) -> Self {
         Self {
             window,
             next: None,
             rows: VecDeque::new(),
             totals: LimbTotals::default(),
-            factors: Vec::new(),
+            factors: limbs::FactorTable::default(),
             limb_bytes: 0,
             missing: 0,
+            specials: NonFinite::default(),
         }
     }
 
     fn storage_bytes(slots: usize) -> u128 {
-        limbs::storage::<Option<LimbRational>>(slots)
+        limbs::storage::<Row>(slots)
     }
 
-    #[doc(hidden)]
-    pub fn resident_bytes(&self) -> u128 {
+    fn resident_bytes(&self) -> u128 {
         self.limb_bytes + self.totals.bytes() + Self::storage_bytes(self.rows.capacity())
-            + limbs::storage::<Factor>(self.factors.capacity())
+            + self.factors.bytes()
     }
 
-    /// Advance to `row` under the caller’s budget, holding the previous endpoint
-    /// live until the new row, exact limbs, and table growth succeed.
-    pub fn try_step_in(
-        &mut self, row: usize, budget: &SpillBudget,
-        mut at: impl FnMut(usize) -> Result<Option<QuotientSum>, SpillExhausted>,
-    ) -> Result<(), SpillExhausted> {
-        let end = row.checked_add(1).ok_or(SpillExhausted)?;
-        let start = end.saturating_sub(self.window);
-        if self.next == Some(end) {
-            return Ok(());
-        }
-        if self.next == Some(row) {
-            let old = self.rows.capacity();
-            let needed = end - start;
-            let capacity = if needed > old { needed.max(old.saturating_mul(2).min(self.window)) } else { old };
-            return self.push(row, capacity, budget, || {
-                at(row)?.map(|term| term.try_into_limb_rational(budget)).transpose()
-            });
-        }
-
-        let _old = budget.hold(self.resident_bytes())?;
-        let mut replacement = Self::new(self.window);
-        let overlap = self.next.filter(|next| (start..end).contains(next));
-        for i in start..end {
-            replacement.push(i, end - start, budget, || {
-                if let Some(next) = overlap.filter(|&next| i < next) {
-                    let first = next - self.rows.len();
-                    self.rows[i - first].as_ref().map(|old| old.try_clone_in(budget)).transpose()
-                } else {
-                    at(i)?.map(|term| term.try_into_limb_rational(budget)).transpose()
-                }
-            })?;
-        }
-        *self = replacement;
-        Ok(())
-    }
-
-    fn find_factor(&self, words: &[u64]) -> Result<usize, usize> {
-        self.factors.binary_search_by(|factor| limbs::cmp(&factor.words, words))
-    }
-
-    fn push(
+    fn push<const WEIGHTED: bool>(
         &mut self, row: usize, capacity: usize, budget: &SpillBudget,
-        incoming: impl FnOnce() -> Result<Option<LimbRational>, SpillExhausted>,
+        incoming: impl FnOnce() -> Result<Row, SpillExhausted>,
     ) -> Result<(), SpillExhausted> {
-        let _old = budget.hold(self.resident_bytes())?;
-        let mut new_table = if capacity > self.rows.capacity() {
+        let new_table = if capacity > self.rows.capacity() {
             Some(limbs::Buffer::new(budget, capacity)?)
         } else {
             None
         };
         charge(1);
         let incoming = incoming()?;
-        let added_bytes = incoming.as_ref().map_or(0, LimbRational::bytes);
-        let _incoming = budget.hold(added_bytes)?;
+        let added_bytes = incoming.finite().map_or(0, LimbRational::bytes);
+        let incoming_charge = budget.hold(added_bytes)?;
         let full = self.rows.len() == self.window;
-        let outgoing = if full { self.rows.front().and_then(Option::as_ref) } else { None };
+        let outgoing = if full { self.rows.front().and_then(Row::finite) } else { None };
         let old_factor = outgoing.and_then(LimbRational::factor);
-        let new_factor = incoming.as_ref().and_then(LimbRational::factor);
-        let same = old_factor == new_factor;
-        let old_index = old_factor.filter(|_| !same).map(|words| self.find_factor(words).expect("retained factor"));
-        let drop_factor = old_index.is_some_and(|index| self.factors[index].count == 1);
-        let new_index = new_factor.filter(|_| !same).map(|words| self.find_factor(words));
-        let add_factor = new_index.is_some_and(|position| position.is_err());
-        let new_key = if add_factor { Some(limbs::copy(budget, new_factor.unwrap())?) } else { None };
-        let factor_capacity = self.factors.capacity();
-        let mut new_factors = if add_factor && !drop_factor && self.factors.len() == factor_capacity {
-            let capacity = factor_capacity.checked_mul(2).ok_or(SpillExhausted)?.max(1);
-            Some(limbs::Buffer::new(budget, capacity)?)
-        } else {
-            None
-        };
+        let new_factor = incoming.finite().and_then(LimbRational::factor);
+        let factor_plan = self.factors.plan_replace(budget, old_factor, new_factor)?;
         let removed_bytes = outgoing.map_or(0, LimbRational::bytes);
         let weight = if WEIGHTED { (self.rows.len() + 1).min(self.window) } else { 0 };
         let totals = self.totals.updated(
-            budget, (outgoing.filter(|row| row.factor().is_some()), drop_factor),
-            (incoming.as_ref().filter(|row| row.factor().is_some()), add_factor),
+            budget, (outgoing.filter(|row| row.factor().is_some()), factor_plan.drop_factor()),
+            (incoming.finite().filter(|row| row.factor().is_some()), factor_plan.add_factor()),
             weight, WEIGHTED && full,
         )?;
 
-        if full && self.rows.pop_front().unwrap().is_none() {
-            self.missing -= 1;
-        }
-        if let Some(table) = &mut new_table {
-            for row in self.rows.drain(..) {
-                table.push(row);
+        let totals_charge = budget.hold(totals.bytes())?;
+        let mut released = removed_bytes + self.totals.bytes();
+        if full {
+            let outgoing = self.rows.pop_front().expect("full quotient window");
+            self.missing -= usize::from(matches!(outgoing, Row::Missing));
+            if let Some(special) = outgoing.special() {
+                self.specials.sub(special);
             }
         }
         if let Some(table) = new_table {
-            self.rows = table.into_vec().into();
-        }
-        if let Some(table) = &mut new_factors {
-            for factor in self.factors.drain(..) {
-                table.push(factor);
-            }
-        }
-        if let Some(table) = new_factors {
-            self.factors = table.into_vec();
+            let (mut table, _) = table.into_vec_charged();
+            released += Self::storage_bytes(self.rows.capacity());
+            table.extend(self.rows.drain(..));
+            self.rows = table.into();
         }
         self.limb_bytes = self.limb_bytes + added_bytes - removed_bytes;
-        if let Some(index) = old_index {
-            if drop_factor {
-                let factor = self.factors.remove(index);
-                self.limb_bytes -= limbs::storage::<u64>(factor.words.capacity());
-            } else {
-                self.factors[index].count -= 1;
-            }
+        let (_, factor_released) = self.factors.commit(factor_plan, new_factor, true);
+        released += factor_released;
+        self.missing += usize::from(matches!(incoming, Row::Missing));
+        if let Some(special) = incoming.special() {
+            self.specials.add(special);
         }
-        if let Some(words) = new_factor.filter(|_| !same) {
-            match self.find_factor(words) {
-                Ok(index) => self.factors[index].count += 1,
-                Err(index) => {
-                    let words = new_key.expect("admitted factor storage").into_vec();
-                    self.limb_bytes += limbs::storage::<u64>(words.capacity());
-                    self.factors.insert(index, Factor { words, count: 1 });
-                }
-            }
-        }
-        self.missing += usize::from(incoming.is_none());
         self.rows.push_back(incoming);
         self.totals = totals;
         self.next = Some(row + 1);
+        std::mem::forget((totals_charge, incoming_charge));
+        budget.release(released);
         Ok(())
-    }
-
-    /// Divide by an exact finite binary sum and round once. Missing rows
-    /// give no result. The row table and exact totals stay live under the budget.
-    pub fn try_divided_by_in(&self, divisor: &WideSum, budget: &SpillBudget) -> Result<Option<f64>, SpillExhausted> {
-        if self.missing != 0 {
-            return Ok(None);
-        }
-        let _old = budget.hold(self.resident_bytes())?;
-        self.totals.divided_by(WEIGHTED, divisor, budget).map(Some)
     }
 }
 
@@ -191,7 +216,14 @@ mod tests {
     use super::*;
     use crate::wide::Wide;
 
+    pub(super) fn ratio(num: f64, den: f64, budget: &SpillBudget) -> Result<Option<QuotientSum<'_>>, SpillExhausted> {
+        let mut term = QuotientSum::default();
+        term.try_add_weighted_ratio_in(Wide::of(num), Wide::of(den), Wide::of(1.0), budget)?;
+        Ok(Some(term))
+    }
+
     fn check_quotient_window<const WEIGHTED: bool>() {
+        let spill = SpillBudget::new(1 << 20);
         // Distinct odd denominators enter, leave, and recur after the
         // missing term. The same row weights can be read independently.
         let rows = [
@@ -204,19 +236,19 @@ mod tests {
             Some((-1.0, 2.0)),
             Some((4.0, 9.0)),
         ];
-        let mut sum = SlidingQuotientSum::<WEIGHTED>::new(3);
         let budget = SpillBudget::new(1 << 20);
+        let mut sum = SlidingQuotientSum::<WEIGHTED, _>::new(3, &budget);
         for i in [2usize, 3, 4, 7] {
-            sum.try_step_in(i, &budget, |j| {
+            sum.try_step_in(i, |j, budget| {
                 rows[j].map(|(num, den)| {
                     let mut q = QuotientSum::default();
-                    q.try_add_weighted_ratio_in(Wide::of(num), Wide::of(den), Wide::of(1.0), &budget)?;
+                    q.try_add_weighted_ratio_in(Wide::of(num), Wide::of(den), Wide::of(1.0), budget)?;
                     Ok(q)
                 }).transpose()
             }).unwrap();
             for divisor in [Wide::of(0.0), Wide::of(1.0), Wide::of(-3.0)] {
                 let got = sum
-                    .try_divided_by_in(&WideSum::from_wide(divisor), &budget).unwrap()
+                    .try_divided_by_in(WideSum::from_wide(divisor)).unwrap()
                     .map(f64::to_bits);
                 let mut reference = QuotientSum::default();
                 let complete = rows[i - 2..=i].iter().enumerate().all(|(j, row)| {
@@ -224,12 +256,12 @@ mod tests {
                         return false;
                     };
                     let weight = if WEIGHTED { (j + 1) as f64 } else { 1.0 };
-                    reference.add_weighted_ratio(Wide::of(*num), Wide::of(*den), Wide::of(weight));
+                    reference.try_add_weighted_ratio_in(Wide::of(*num), Wide::of(*den), Wide::of(weight), &budget).unwrap();
                     true
                 });
                 assert_eq!(
                     got,
-                    complete.then(|| reference.divided_by(divisor).to_bits())
+                    complete.then(|| reference.divided_by(divisor, &spill).unwrap().to_bits())
                 );
             }
         }
@@ -240,46 +272,100 @@ mod tests {
         check_quotient_window::<false>();
         check_quotient_window::<true>();
     }
+
+    #[test]
+    fn special_quotient_rows_leave_the_window_without_poisoning_finite_totals() {
+        let budget = SpillBudget::new(1 << 20);
+        let mut sum = SlidingQuotientSum::<true, _>::new(2, &budget);
+        let rows = [f64::INFINITY, f64::NEG_INFINITY, 2.0, 1.0];
+        let divisor = WideSum::of(1.0);
+        sum.try_step_in(0, |i, budget| tests::ratio(rows[i], 1.0, budget)).unwrap();
+        assert_eq!(sum.try_divided_by_in(&divisor), Ok(Some(f64::INFINITY)));
+        sum.try_step_in(1, |i, budget| tests::ratio(rows[i], 1.0, budget)).unwrap();
+        assert!(sum.try_divided_by_in(&divisor).unwrap().unwrap().is_nan());
+        sum.try_step_in(2, |i, budget| tests::ratio(rows[i], 1.0, budget)).unwrap();
+        assert_eq!(sum.try_divided_by_in(&divisor), Ok(Some(f64::NEG_INFINITY)));
+        sum.try_step_in(3, |i, budget| ratio(rows[i], 1.0, budget)).unwrap();
+        assert_eq!(sum.try_divided_by_in(&divisor), Ok(Some(4.0)));
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn zero_divisor_retains_the_sign_of_an_exact_quotient_sum() {
-    use crate::wide::Wide;
-    let mut sum = SlidingQuotientSum::<false>::new(2);
     let rows = [-1.0, 1.0, -1.0, -1.0];
     let budget = SpillBudget::new(1 << 20);
-    let at = |i: usize| {
-        let mut term = QuotientSum::default();
-        term.try_add_weighted_ratio_in(Wide::of(rows[i]), Wide::of(3.0), Wide::of(1.0), &budget)?;
-        Ok(Some(term))
-    };
+    let mut sum = SlidingQuotientSum::<false, _>::new(2, &budget);
     let zero = WideSum::default();
-    sum.try_step_in(0, &budget, at).unwrap();
-    assert_eq!(sum.try_divided_by_in(&zero, &budget), Ok(Some(f64::NEG_INFINITY)));
-    sum.try_step_in(1, &budget, at).unwrap();
-    assert!(sum.try_divided_by_in(&zero, &budget).unwrap().unwrap().is_nan());
+    sum.try_step_in(0, |i, budget| tests::ratio(rows[i], 3.0, budget)).unwrap();
+    assert_eq!(sum.try_divided_by_in(&zero), Ok(Some(f64::NEG_INFINITY)));
+    sum.try_step_in(1, |i, budget| tests::ratio(rows[i], 3.0, budget)).unwrap();
+    assert!(sum.try_divided_by_in(&zero).unwrap().unwrap().is_nan());
 }
 
 #[cfg(test)]
 #[test]
 fn quotient_window_refuses_unadmitted_growth_before_visiting_rows() {
-    let mut window = SlidingQuotientSum::<false>::new(16);
-    let bytes = SlidingQuotientSum::<false>::storage_bytes(4);
+    let bytes = WindowData::storage_bytes(4);
     assert!(bytes > 0);
-    let short = SpillBudget::new(bytes - 1);
-    assert_eq!(window.try_step_in(3, &short, |_| {
+    let budget = SpillBudget::new(bytes - 1);
+    let mut window = SlidingQuotientSum::<false, _>::new(16, &budget);
+    assert_eq!(window.try_step_in(3, |_, _| {
         panic!("a refused growth must not read the source")
     }), Err(SpillExhausted));
-    assert_eq!(window.next, None);
-    assert_eq!(window.rows.capacity(), 0);
+    assert_eq!(window.data.next, None);
+    assert_eq!(window.data.rows.capacity(), 0);
     let mut visited = 0;
-    let budget = SpillBudget::new(bytes + 1024);
-    window.try_step_in(3, &budget, |_| {
+    budget.set_limit(bytes + 1024).unwrap();
+    window.try_step_in(3, |_, _| {
         visited += 1;
         Ok(None)
     }).unwrap();
-    assert_eq!(SlidingQuotientSum::<false>::storage_bytes(window.rows.capacity()), bytes);
+    assert_eq!(WindowData::storage_bytes(window.data.rows.capacity()), bytes);
     assert_eq!(visited, 4);
-    assert_eq!(window.next, Some(4));
+    assert_eq!(window.data.next, Some(4));
+}
+
+#[cfg(test)]
+#[test]
+fn sliding_quotient_sum_preserves_ieee_non_finite_divisors() {
+    use crate::wide::Wide;
+    let budget = SpillBudget::new(1 << 20);
+    for special in [f64::INFINITY, f64::NEG_INFINITY] {
+        let mut sum = SlidingQuotientSum::<false, _>::new(1, &budget);
+        sum.try_step_in(0, |_, budget| {
+            let mut term = QuotientSum::default();
+            term.try_add_wide_in(Wide::of(special), budget)?;
+            Ok(Some(term))
+        }).unwrap();
+        for divisor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                sum.try_divided_by_in(WideSum::of(divisor)).unwrap().unwrap().is_nan()
+            );
+        }
+        assert_eq!(
+            sum.try_divided_by_in(WideSum::of(-2.0)),
+            Ok(Some(-special))
+        );
+        assert_eq!(
+            sum.try_divided_by_in(WideSum::default()),
+            Ok(Some(special))
+        );
+    }
+
+    let mut finite = SlidingQuotientSum::<false, _>::new(1, &budget);
+    finite.try_step_in(0, |_, budget| {
+        let mut term = QuotientSum::default();
+        term.try_add_weighted_ratio_in(Wide::of(1.0), Wide::of(3.0), Wide::of(1.0), budget)?;
+        Ok(Some(term))
+    }).unwrap();
+    assert!(finite.try_divided_by_in(WideSum::of(f64::NAN)).unwrap().unwrap().is_nan());
+    assert_eq!(
+        finite.try_divided_by_in(WideSum::of(f64::INFINITY)).unwrap().unwrap().to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        finite.try_divided_by_in(WideSum::of(f64::NEG_INFINITY)).unwrap().unwrap().to_bits(),
+        (-0.0_f64).to_bits()
+    );
 }

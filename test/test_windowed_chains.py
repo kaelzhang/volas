@@ -83,9 +83,10 @@ def test_declared_window_chain_keeps_exact_history_across_large_appends(
 
     def assert_matches_full_history(end):
         actual = np.asarray(w[d], dtype=np.float64)
-        expected = np.asarray(frame(0, end).exec(d, dtype='float64'))
+        full = frame(0, end)
+        expected = np.asarray(full.exec(d, dtype='float64'))
         np.testing.assert_array_equal(actual.view(np.uint64), expected[-window:].view(np.uint64))
-        assert w.ready == np.isfinite(expected[:end - window + 1]).any()
+        assert w.ready == full[d].iloc[:end - window + 1].notna().any()
 
     w = DataFrame(frame(0, 300), window=window, max_lookback=[d])
     w.append(frame(300, 550))
@@ -155,3 +156,58 @@ def test_clean_windowed_finite_mavp_restarts_dormant_stages_after_compaction(mat
         pos = end
     assert w.ready
     assert w.__reduce__()[1][0]['origin'] > 0
+
+
+def test_sliced_weighted_psychological_line_keeps_its_observation_history():
+    text = 'wma:3@(psy:5)'
+    prices = 100.0 + np.arange(104)
+    full = DataFrame({'close': prices[:100]})
+    assert full[text].iloc[99] == 100.0
+    tail = full.iloc[99:100]
+    for row in range(100, len(prices)):
+        tail.append(DataFrame({'close': prices[row:row + 1]}))
+        assert tail[text].iloc[-1] == 100.0
+        tail = tail.iloc[-1:]
+
+
+def test_forked_midpoints_compact_with_a_missing_observation():
+    text = 'midpoint:2-midpoint:4'
+    close = list(range(1, 16))
+    close[3] = None
+    live = DataFrame({'close': close[:10]}, window=1, max_lookback=[text])
+    assert live[text].iloc[-1] == 1.0
+    live.append(DataFrame({'close': close[10:]}))
+    # Midpoints of [14, 15] and [12, 13, 14, 15].
+    assert live[text].iloc[-1] == 1.0
+
+
+def test_sparse_mixed_window_refuses_a_dormant_recursive_period_without_bounded_history():
+    prices = np.arange(300.0, 1500.0)
+    source = {'close': prices, 'period': np.full(prices.size, 2.0)}
+    mixed = 'median:3@(mavp:2,8,1@close,period)'
+    full = DataFrame(source)
+    # Period two has a half-step EMA lag, and median of its last three
+    # increasing outputs is the preceding EMA.
+    assert full[mixed].iloc[-1] == 1497.5
+    with pytest.raises(ValueError, match='no longer holds enough prior observations'):
+        DataFrame(source, window=5, max_lookback=[mixed])
+
+    bounded_mixed = DataFrame(
+        {'close': prices[:10], 'period': [2.0] * 10}, window=5, max_lookback=[mixed],
+    )
+    for price in prices[10:27]:
+        bounded_mixed.append(DataFrame({'close': [price], 'period': [2.0]}))
+    assert bounded_mixed[mixed].iloc[-1] == 324.5
+    before = list(bounded_mixed['close'].to_numpy())
+    for _ in range(2):
+        with pytest.raises(ValueError, match='history cut.*MAVP'):
+            bounded_mixed.append(DataFrame({'close': [327.0], 'period': [2.0]}))
+        assert list(bounded_mixed['close'].to_numpy()) == before
+        assert bounded_mixed[mixed].iloc[-1] == 324.5
+
+    carried = 'ema:2@(mavp:2,8,1@close,period)'
+    bounded = DataFrame(source, window=5, max_lookback=[carried])
+    assert bounded[carried].iloc[-1] == 1498.0
+    bounded.append(DataFrame({'close': [1500.0], 'period': [8.0]}))
+    # The newly selected EMA is 1496.5, and the outer EMA was 1498.
+    assert bounded[carried].iloc[-1] == 1497.0

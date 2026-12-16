@@ -5,6 +5,7 @@
 //! panic or a read outside the memory the array declares.
 
 use super::*;
+use arrow_array::ffi::to_ffi;
 use arrow_array::Array;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ffi::CStr;
@@ -82,18 +83,24 @@ fn raw_array(length: i64, offset: i64, buffers: &mut [*const c_void]) -> RawArra
 }
 
 /// Import `raw` as `dtype`, both ways (borrowing, copying); a panic fails the test.
-fn import_raw(dtype: &DataType, raw: RawArray) -> Result<Vec<Option<String>>, String> {
+fn import_raw(dtype: &DataType, raw: RawArray) -> std::result::Result<Vec<Option<String>>, String> {
     let schema = FFI_ArrowSchema::try_from(dtype).unwrap();
     // SAFETY: `RawArray` is the C-Data array struct `FFI_ArrowArray` wraps, field for
     // field; it and every buffer it points to live until the import returns.
-    let array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
+    let mut array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
     // SAFETY: a live C-Data pair, as a (possibly faulty) producer exports it.
-    let column = catch_unwind(AssertUnwindSafe(|| unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, max_bytes: None }) }))
+    let column = catch_unwind(AssertUnwindSafe(|| unsafe {
+        column_from_c_capsules_with(
+            (&mut array as *mut FFI_ArrowArray).cast(),
+            (&schema as *const FFI_ArrowSchema).cast(),
+            ImportOptions { copy: true, ..ImportOptions::default() },
+        )
+    }))
         .expect("an error, not a panic");
     column.map(|c| (0..c.len()).map(|i| c.str_at(i).map(str::to_owned)).collect()).map_err(|e| e.to_string())
 }
 
-fn import(dtype: &DataType, length: i64, offset: i64, buffers: &mut [*const c_void]) -> Result<Vec<Option<String>>, String> {
+fn import(dtype: &DataType, length: i64, offset: i64, buffers: &mut [*const c_void]) -> std::result::Result<Vec<Option<String>>, String> {
     import_raw(dtype, raw_array(length, offset, buffers))
 }
 
@@ -248,9 +255,17 @@ fn a_column_array_has_its_schemas_children() {
     let raw = RawArray { n_children: 1, children: children.as_mut_ptr(), ..raw_array(1, 0, &mut buffers) };
     // SAFETY: `RawArray` is the C-Data array struct `FFI_ArrowArray` wraps; all it points
     // to lives until the import returns.
-    let array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
+    let mut array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
     // SAFETY: a live C-Data pair, as a faulty producer exports it.
-    let error = unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, max_bytes: None }) }.unwrap_err().to_string();
+    let error = unsafe {
+        column_from_c_capsules_with(
+            (&mut array as *mut FFI_ArrowArray).cast(),
+            (&schema as *const FFI_ArrowSchema).cast(),
+            ImportOptions { copy: true, ..ImportOptions::default() },
+        )
+    }
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("1 child arrays for 0 child fields"), "{error}");
 }
 
@@ -329,16 +344,16 @@ fn a_struct_window_lies_inside_its_children() {
     }
 }
 
-/// A `null` array has no buffers, so any length is representable: one whose floats
-/// (8 bytes a cell) exceed the import's budget is refused before anything is allocated,
-/// never a capacity-overflow panic nor an overcommitted reservation.
+/// A `null` array has no buffers. Import must check the budget for its float
+/// values and validity bits before reserving either buffer.
 #[test]
 fn a_null_array_too_long_to_hold_is_refused() {
     let mut none: [*const c_void; 0] = [];
     for length in [1i64 << 40, 1i64 << 60, i64::MAX - 1] {
         let raw = RawArray { null_count: length, ..raw_array(length, 0, &mut none) };
         let error = import_raw(&DataType::Null, raw).unwrap_err();
-        let bytes = 8 * u128::from(length.unsigned_abs());
+        let rows = u128::from(length.unsigned_abs());
+        let bytes = 8 * rows + 8 * rows.div_ceil(64);
         assert!(error.contains(&format!("would materialize {bytes} bytes, over the host's physical memory")), "{error}");
     }
     assert_eq!(import_raw(&DataType::Null, RawArray { null_count: 3, ..raw_array(3, 0, &mut none) }), Ok(vec![None; 3]));
@@ -353,7 +368,7 @@ fn a_null_array_declaring_a_buffer_is_refused_before_it_is_read() {
     let mut one = [stray.as_ptr().cast::<c_void>()];
     for null_count in [0, -1, 1] {
         let raw = RawArray { null_count, ..raw_array(1 << 30, 0, &mut one) };
-        assert_eq!(import_raw(&DataType::Null, raw), Err("Invalid argument error: malformed Arrow array: a 'n' array has 0 buffers, got 1".into()));
+        assert_eq!(import_raw(&DataType::Null, raw), Err("value error: malformed Arrow array: a 'n' array has 0 buffers, got 1".into()));
     }
 }
 
@@ -381,9 +396,16 @@ fn a_dictionary_over_a_zero_length_string_slice_imports() {
     for values in slices {
         let dictionary = DictionaryArray::try_new(Int32Array::from(vec![None, None]), values).unwrap();
         for copy in [false, true] {
-            let (array, schema) = to_ffi(&dictionary.to_data()).unwrap();
+            let (mut array, schema) = to_ffi(&dictionary.to_data()).unwrap();
             // SAFETY: a live C-Data pair arrow-rs just exported.
-            let column = unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy, max_bytes: None }) }.unwrap();
+            let column = unsafe {
+                column_from_c_capsules_with(
+                    (&mut array as *mut FFI_ArrowArray).cast(),
+                    (&schema as *const FFI_ArrowSchema).cast(),
+                    ImportOptions { copy, ..ImportOptions::default() },
+                )
+            }
+            .unwrap();
             assert_eq!((column.len(), column.is_valid(0), column.is_valid(1)), (2, false, false));
         }
     }
@@ -421,7 +443,9 @@ mod stream {
         stream.get_next = Some(next_missing_a_column);
         let stream: *mut FFI_ArrowArrayStream = &mut stream;
         // SAFETY: a fresh stream owned by this test; arrow-rs asserted on the count.
-        let result = catch_unwind(|| unsafe { crate::stream::frame_from_c_stream(stream.cast()) })
+        let result = catch_unwind(|| unsafe {
+            crate::stream::frame_from_c_stream_with(stream.cast(), ImportOptions::default())
+        })
             .expect("an error, not a panic");
         let error = result.unwrap_err().to_string();
         assert!(error.contains("1 child arrays for 2 child fields"), "{error}");

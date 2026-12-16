@@ -1,135 +1,80 @@
 use super::LinregLine;
-use volas_numeric::exact::Csum;
-use volas_numeric::ieee::shift;
-use volas_numeric::window::{lossless_scale_exp, window_lsb_exp_bounds, SlidingLinear};
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::wide::{Wide, WideExpansion};
+use volas_numeric::{SpillBudget, SpillExhausted};
 
-/// Reuse ordinary rounding when power-of-two scaling retains every input bit and
-/// the projection resolves at the window's scale. Otherwise read the exact linear form.
-#[cold]
-#[inline(never)]
-pub(super) fn read(rows: &[f64], line: LinregLine, k: f64, sum_x: f64, divisor: f64, project: impl FnOnce(f64, f64) -> f64) -> f64 {
-    let p = rows.len() as f64;
-    let scale_exp = lossless_scale_exp(window_lsb_exp_bounds(rows));
-    linreg_recover_read(
-        scale_exp,
-        k,
-        line == LinregLine::Angle,
-        |s| super::linreg_sums_shifted(rows, s),
-        |ks, sy, sxy| super::linreg_fit_of::<false>(p, sum_x, divisor, ks, sy, sxy),
-        project,
-        || exact_projection(rows, line),
-    )
-}
-
-pub(super) fn read_sliding(
-    sums: &SlidingLinear, period: usize, line: LinregLine, k: f64, sum_x: f64,
-    divisor: f64, project: impl FnOnce(f64, f64) -> f64,
-) -> f64 {
-    linreg_recover_read(
-        sums.scale_exponent(),
-        k,
-        line == LinregLine::Angle,
-        |s| sums.scaled_sums_at(s),
-        |ks, sy, sxy| super::linreg_fit_of::<false>(period as f64, sum_x, divisor, ks, sy, sxy),
-        project,
-        || sums.with_sums(|sy, sxy| linreg_exact_from_wide(sy, sxy, period, line)),
-    )
-}
-
-pub(super) fn exact_projection(rows: &[f64], line: LinregLine) -> f64 {
-    let period = rows.len();
-    let (mut sum_y, mut sum_xy) = (WideSum::default(), WideSum::default());
-    for (j, &value) in rows.iter().enumerate() {
-        let w = Wide::of(value);
-        sum_y.add_bounded(w);
-        sum_xy.add_float_product_bounded(Wide::of((period - 1 - j) as f64), w);
-    }
-    sum_y.compress();
-    sum_xy.compress();
-    linreg_exact_from_wide(&sum_y, &sum_xy, period, line)
-}
-
-/// Single recovery rule shared by batch [`SlidingLinear::read`] and single-window
-/// `linreg_recovery::read`: reuse ordinary scaled fit rounding when dividing every
-/// window row by `2^s` loses no input bits and the projection resolves above `EPSILON`;
-/// otherwise read the exact linear projection.
-pub(super) fn linreg_recover_read(
-    scale_exp: Option<i32>,
-    k: f64,
-    is_angle: bool,
-    scaled_sums: impl FnOnce(i32) -> (Csum, Csum),
-    fit: impl FnOnce(f64, &Csum, &Csum) -> (f64, f64),
-    project: impl FnOnce(f64, f64) -> f64,
-    exact: impl FnOnce() -> f64,
-) -> f64 {
-    if let Some(s) = scale_exp {
-        let (sy, sxy) = scaled_sums(s);
-        let (m, b) = fit(shift(k, -s), &sy, &sxy);
-        if is_angle {
-            if m.abs() > f64::EPSILON && shift(m, s).abs() > f64::MIN_POSITIVE {
-                return project(shift(m, s), shift(b, s));
-            }
-        } else {
-            let value = project(m, b);
-            if value.abs() > f64::EPSILON {
-                return shift(value, s);
-            }
-        }
-    }
-    exact()
-}
-
-/// Exact O(1) linear-regression projection from exact `(Σy, Σ age·y)` sums.
-/// Uses `u128`/`i128` split into `(hi, lo)` `f64`s for exact integer weights at any period.
-pub(crate) fn linreg_exact_from_wide(
-    sum_y: &WideSum,
-    sum_xy: &WideSum,
+pub(crate) fn try_linreg_exact_with_unit(
+    sum_y: &WideExpansion<'_>,
+    sum_xy: &WideExpansion<'_>,
     period: usize,
     line: LinregLine,
-) -> f64 {
-    linreg_exact_with_unit(sum_y, sum_xy, period, line, 1.0)
-}
-
-pub(crate) fn linreg_exact_with_unit(
-    sum_y: &WideSum,
-    sum_xy: &WideSum,
-    period: usize,
-    line: LinregLine,
-    unit_divisor: f64,
-) -> f64 {
-    let n = period as f64;
-    let span = n - 1.0;
-    let square = span * (n + 1.0);
-    let denom = n * square * unit_divisor;
-    let add_i128_scaled = |acc: &mut WideSum, src: &WideSum, coeff: i128| {
+    unit_divisor: u64,
+    budget: &SpillBudget,
+) -> Result<f64, SpillExhausted> {
+    let add_i128_scaled = |acc: &mut WideExpansion<'_>,
+                           src: &WideExpansion<'_>,
+                           coeff: i128|
+     -> Result<(), SpillExhausted> {
         let hi = coeff as f64;
         let lo = (coeff - hi as i128) as f64;
         if hi != 0.0 {
-            acc.add_scaled_bounded(src, hi);
+            acc.try_add_scaled(src, hi)?;
+            if acc.word_count() > 96 {
+                acc.compress();
+            }
         }
         if lo != 0.0 {
-            acc.add_scaled_bounded(src, lo);
+            acc.try_add_scaled(src, lo)?;
+            if acc.word_count() > 96 {
+                acc.compress();
+            }
         }
+        Ok(())
     };
     let q = period as i128;
     let sp = q - 1;
     let sq = sp * (q + 1);
+    let factors = [q, sp, q + 1, i128::from(unit_divisor)];
+    // The common short-period path has an exactly representable denominator.
+    // Otherwise multiply the integer factors as expansions before dividing.
+    let denominator = factors.into_iter().try_fold(1u128, |product, factor| {
+        product.checked_mul(factor as u128)
+    });
+    let narrow = denominator.filter(|&denom| {
+        denom != 0 && denom.ilog2() + 1 - denom.trailing_zeros() <= f64::MANTISSA_DIGITS
+    });
+    let mut exact = WideExpansion::with_budget(budget);
+    if narrow.is_none() {
+        exact.try_add_f64(1.0)?;
+        for factor in factors {
+            let mut product = WideExpansion::with_budget(budget);
+            add_i128_scaled(&mut product, &exact, factor)?;
+            exact = product;
+        }
+    }
+    let divide = |numerator: &WideExpansion<'_>| {
+        if let Some(denom) = narrow {
+            numerator.try_divided_by_wide(Wide::of(denom as f64))
+        } else {
+            Ok(numerator.try_divided_by_exact_ref(&exact)?.unwrap_or(f64::NAN))
+        }
+    };
     match line {
         LinregLine::Slope | LinregLine::Angle => {
             // Σ 6·(2j - span)·y_j = 6·span·Σy - 12·Σ(age·y)
-            let mut num = WideSum::default();
-            add_i128_scaled(&mut num, sum_y, 6 * sp);
-            add_i128_scaled(&mut num, sum_xy, -12);
-            let slope = num.divided_by_wide(Wide::of(denom));
+            let mut num = WideExpansion::with_budget(budget);
+            add_i128_scaled(&mut num, sum_y, 6 * sp)?;
+            add_i128_scaled(&mut num, sum_xy, -12)?;
+            let slope = divide(&num)?;
             if line == LinregLine::Slope {
-                return slope;
+                return Ok(slope);
             }
             let degrees = 180.0 / std::f64::consts::PI;
             if slope.abs() <= f64::MIN_POSITIVE {
-                num.scaled(degrees).divided_by_wide(Wide::of(denom))
+                let mut scaled = WideExpansion::with_budget(budget);
+                scaled.try_add_scaled(&num, degrees)?;
+                divide(&scaled)
             } else {
-                slope.atan() * degrees
+                Ok(slope.atan() * degrees)
             }
         }
         LinregLine::Value | LinregLine::Intercept | LinregLine::Forecast => {
@@ -144,10 +89,10 @@ pub(crate) fn linreg_exact_with_unit(
             //             = (square + 3·(2·pos - span)·span) - 6·(2·pos - span)·age
             let a = sq + 3 * two_pos_minus_span * sp;
             let b = -6 * two_pos_minus_span;
-            let mut num = WideSum::default();
-            add_i128_scaled(&mut num, sum_y, a);
-            add_i128_scaled(&mut num, sum_xy, b);
-            num.divided_by_wide(Wide::of(denom))
+            let mut num = WideExpansion::with_budget(budget);
+            add_i128_scaled(&mut num, sum_y, a)?;
+            add_i128_scaled(&mut num, sum_xy, b)?;
+            divide(&num)
         }
     }
 }

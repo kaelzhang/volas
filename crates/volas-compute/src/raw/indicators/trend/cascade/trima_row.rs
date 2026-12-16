@@ -1,4 +1,5 @@
-use super::{Csum, Slide, TrimaNumerator, kernels, trima_delayed, trima_windows};
+use super::{Csum, TrimaNumerator, kernels, trima_delayed, trima_windows};
+use crate::guard::Slide;
 
 /// Three SMA slides followed by the exact triangular projection.
 pub(in crate::raw::indicators::trend) const TRIMA_STATE_WORDS: usize = 3 * kernels::SMA_STATE + TrimaNumerator::WORDS;
@@ -49,10 +50,11 @@ pub(crate) fn trima_row(
     term: &impl Fn(usize) -> f64,
     state: &[f64],
     next: &mut [f64],
-) -> Option<f64> {
+    budget: &volas_numeric::SpillBudget,
+) -> Result<Option<f64>, volas_numeric::SpillExhausted> {
     const S: usize = kernels::SMA_STATE;
     if period <= 1 || state.len() != TRIMA_STATE_WORDS || next.len() != state.len() {
-        return None;
+        return Ok(None);
     }
     let (a, b) = trima_windows(period);
     let (slides, projection) = state.split_at(3 * S);
@@ -73,7 +75,7 @@ pub(crate) fn trima_row(
                         let (next_slides, next_projection) = next.split_at_mut(3 * S);
                         next_slides.copy_from_slice(&[ih, il, 0.0, pos, oh, ol, 0.0, pos, lh, ll, 0.0, pos]);
                         TrimaNumerator::write_narrow_words(next_projection, period, result.numerator);
-                        return Some(result.value);
+                        return Ok(Some(result.value));
                     }
                     let cached = |j| {
                         if j == row { incoming }
@@ -82,12 +84,12 @@ pub(crate) fn trima_row(
                         else if j == row - period { lag_drop }
                         else { term(j) }
                     };
-                    return trima_row_checked(period, row, &cached, state, next);
+                    return trima_row_checked(period, row, &cached, state, next, budget);
                 }
             }
         }
     }
-    trima_row_checked(period, row, term, state, next)
+    trima_row_checked(period, row, term, state, next, budget)
 }
 }
 
@@ -149,7 +151,8 @@ volas_numeric::fma_dispatch! {
 #[inline(never)]
 fn trima_row_checked(
     period: usize, row: usize, term: &dyn Fn(usize) -> f64, state: &[f64], next: &mut [f64],
-) -> Option<f64> {
+    budget: &volas_numeric::SpillBudget,
+) -> Result<Option<f64>, volas_numeric::SpillExhausted> {
     use crate::guard::{Order, Window};
     const S: usize = kernels::SMA_STATE;
     let (a, b) = trima_windows(period);
@@ -172,36 +175,57 @@ fn trima_row_checked(
             term(j)
         }
     };
-    let inner = kernels::sma_step(a, row, term, s_in, n_in)?;
+    let Some(inner) = kernels::sma_step(a, row, term, s_in, n_in, budget)? else { return Ok(None); };
     // the window of `row − b` as of the row before; then one row on. The step admits the
     // slide first: a count of missing rows its window holds — the delayed series' first
     // `b − 1` rows until the window of `row − b` is full — is checked against those rows
     // ([`Slide::counting`]) before a clean window is read by its start.
-    let ahead = Slide::<1>::from_state(s_lag)?;
-    kernels::sma_step(a, row, |j| trima_delayed(j, b - 1, term), s_lag, n_lag)?;
-    let leaving = if row >= period { trima_window_mean(ahead, a, row - b, term) } else { f64::NAN };
-    let means = |j: usize| if j == row { inner } else if j + b == row { leaving } else { trima_inner_mean(a, j, term) };
-    let finite = |j: usize| !crate::missing::is_missing(means(j));
-    let mut slide = Slide::<1>::from_state(s_out)?.counting(Order::AddDrop, b, row, finite)?;
-    let value = match slide.row(Order::AddDrop, b, row, |j| { let x = means(j); ([x], !crate::missing::is_missing(x)) }) {
-        Window::Partial | Window::Bad => f64::NAN,
-        Window::Sums([sum]) => volas_numeric::algebra::mean(&sum, b as f64, || {
-            (row + 1 - b..=row).map(|j| (1.0, means(j)))
-        }),
+    let Some(ahead) = Slide::<1>::from_state(s_lag) else { return Ok(None); };
+    if kernels::sma_step(a, row, |j| trima_delayed(j, b - 1, term), s_lag, n_lag, budget)?.is_none() {
+        return Ok(None);
+    }
+    let leaving = if row >= period { trima_window_mean(ahead, a, row - b, term, budget)? } else { f64::NAN };
+    let exhausted = std::cell::Cell::new(false);
+    let means = |j: usize| {
+        if j == row {
+            inner
+        } else if j + b == row {
+            leaving
+        } else {
+            match trima_inner_mean(a, j, term, budget) {
+                Ok(v) => v,
+                Err(_) => {
+                    exhausted.set(true);
+                    f64::NAN
+                }
+            }
+        }
     };
+    let finite = |j: usize| means(j).is_finite();
+    let Some(mut slide) = Slide::<1>::from_state(s_out).and_then(|s| s.counting(Order::AddDrop, b, row, finite)) else {
+        return if exhausted.get() { Err(volas_numeric::SpillExhausted) } else { Ok(None) };
+    };
+    let value = match slide.row(Order::AddDrop, b, row, |j| { let x = means(j); ([x], x.is_finite()) }, budget)? {
+        Window::Partial => f64::NAN,
+        Window::Bad => crate::guard::own_sums(row + 1 - b..=row, |j| [means(j)])[0] / b as f64,
+        Window::Sums([sum]) => kernels::mean_from_sum(&sum, b, || (row + 1 - b..=row).map(means), budget)?,
+    };
+    if exhausted.get() {
+        return Err(volas_numeric::SpillExhausted);
+    }
     slide.write_state(n_out);
     let (next_slides, next_projection) = next.split_at_mut(3 * S);
-    let mut numerator = TrimaNumerator::read(projection, period)?;
+    let Some(mut numerator) = TrimaNumerator::read(projection, period) else { return Ok(None); };
     if TrimaNumerator::is_compact(projection) {
-        let inner = Csum::from_state(&s_in[..Csum::STATE])?;
-        let lag = Csum::from_state(&s_lag[..Csum::STATE])?;
+        let Some(inner) = Csum::from_state(&s_in[..Csum::STATE]) else { return Ok(None); };
+        let Some(lag) = Csum::from_state(&s_lag[..Csum::STATE]) else { return Ok(None); };
         let leaving = row.checked_sub(a).map(term).filter(|x| x.is_finite()).unwrap_or(0.0);
-        numerator.restore_difference(inner, lag, leaving)?;
+        if numerator.restore_difference(inner, lag, leaving).is_none() { return Ok(None); }
     }
-    numerator.advance(period, row, term)?;
+    if numerator.advance(period, row, term).is_none() { return Ok(None); }
     next_slides.copy_from_slice(&staged);
     numerator.write(next_projection, trima_can_restore_difference(&staged));
-    Some(numerator.correct(value, a, b))
+    Ok(Some(numerator.correct(value, a, b)))
 }
 }
 
@@ -209,11 +233,13 @@ fn trima_row_checked(
 /// window holding a missing row, else the mean of its exact sum (re-summed by the slide if
 /// carried inexact; see [`trima_row`]).
 #[inline(always)]
-fn trima_window_mean(slide: Slide<1>, a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
+fn trima_window_mean(
+    slide: Slide<1>, a: usize, j: usize, term: &impl Fn(usize) -> f64, budget: &volas_numeric::SpillBudget,
+) -> Result<f64, volas_numeric::SpillExhausted> {
     let rows = j + 1 - a..=j;
-    match slide.window(rows.clone(), |k| [term(k)]) {
-        Some([sum]) => volas_numeric::algebra::mean(&sum, a as f64, || rows.map(|k| (1.0, term(k)))),
-        None => f64::NAN,
+    match slide.window(rows.clone(), |k| [term(k)], budget)? {
+        Some([sum]) => kernels::mean_from_sum(&sum, a, || rows.map(term), budget),
+        None => Ok(crate::guard::own_sums(rows, |k| [term(k)])[0] / a as f64),
     }
 }
 
@@ -221,10 +247,12 @@ fn trima_window_mean(slide: Slide<1>, a: usize, j: usize, term: &impl Fn(usize) 
 /// full window or for a window holding a missing row, else the mean of its exact sum.
 #[cold]
 #[inline(never)]
-fn trima_inner_mean(a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
-    if j + 1 < a || (j + 1 - a..=j).any(|k| crate::missing::is_missing(term(k))) {
-        return f64::NAN;
+fn trima_inner_mean(
+    a: usize, j: usize, term: &impl Fn(usize) -> f64, budget: &volas_numeric::SpillBudget,
+) -> Result<f64, volas_numeric::SpillExhausted> {
+    if j + 1 < a || (j + 1 - a..=j).any(|k| crate::missing::is_nan(term(k))) {
+        return Ok(f64::NAN);
     }
-    let sum = Csum::of((j + 1 - a..=j).map(term));
-    volas_numeric::algebra::mean(&sum, a as f64, || (j + 1 - a..=j).map(|k| (1.0, term(k))))
+    let sum = Csum::try_of((j + 1 - a..=j).map(term), budget)?;
+    kernels::mean_from_sum(&sum, a, || (j + 1 - a..=j).map(term), budget)
 }

@@ -7,7 +7,7 @@ decided contract changes the whole harness at once.
 ``OPEN_DEFECTS`` lists the reproduced defects the property machines must step
 around until they are fixed: an op or an observation that would trip one of them
 is not generated (see :func:`avoids`), and a dedicated ``xfail(strict=True)``
-reproduction in ``test_harness_defects.py`` pins it instead. Fixing a defect means
+reproduction in ``test_differential_edge_contracts.py`` pins it instead. Fixing a defect means
 deleting its id here (the machines then hunt it again) and removing that xfail.
 """
 

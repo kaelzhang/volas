@@ -143,17 +143,18 @@ def test_windowed_range_index_labels_continue_across_compaction():
 
 
 def test_a_refold_that_fills_the_last_missing_int_keeps_an_int_export():
-    """Validity stays canonical: a later bar never fills a missing aggregate (any
-    missing input makes it missing), but once the bar that held the only missing int
-    cell is re-sent with a value, the period re-aggregates dense — it exports as
-    int64 and equals the dense reference."""
+    """The first valid last-value observation makes the period dense. A resend
+    and a later valid bar keep the result directly exportable as int64."""
     schema = Schema('float64', 'float64', (('n', 'int64'),), 'datetime', None)
     t0 = EPOCHS[1]
     first = {'open': 1.0, 'high': 2.0, 'low': 0.5, 'close': 1.5, 'volume': 1.0, 'n': None}
     second = {'open': 1.2, 'high': 2.5, 'low': 1.0, 'close': 2.0, 'volume': 1.0, 'n': 7}
     df = build.frame(schema, [first], [t0]).cumulate('5m')
+    assert df.get_column('n').to_list() == [volas.NA]
     df.append(build.frame(schema, [second], [t0 + 60 * NS]))
-    assert df.get_column('n').to_list() == [volas.NA]  # stays missing
+    n = df.get_column('n')
+    assert n.to_numpy().dtype == np.int64
+    assert n.to_list() == [7]
     df = build.frame(schema, [first], [t0]).cumulate('5m')
     df.append(build.frame(schema, [dict(first, n=3)], [t0]))  # the bar re-sent with a value
     df.append(build.frame(schema, [second], [t0 + 60 * NS]))
@@ -168,7 +169,7 @@ def test_a_bool_column_with_na_exports_only_with_a_stated_fill():
     carries volas.NA, its float export NaN."""
     df = volas.DataFrame({'close': [1.0, 2.0, 3.0], 'flag': [True, None, False]})
     assert df.dtypes['flag'] == 'bool'
-    with pytest.raises(ValueError, match='bool column with missing values'):
+    with pytest.raises(TypeError, match='bool column with missing values'):
         df.get_column('flag').to_numpy()
     out = df.get_column('flag').to_numpy(dtype='object')
     assert out[0] == True and out[2] == False and out[1] is volas.NA  # noqa: E712
@@ -192,5 +193,5 @@ def test_a_lossy_coarse_volume_beside_a_missing_price_is_an_error():
     rows[1]['open'] = None
     ledger = Ledger(schema)
     ledger.append(rows, index)
-    assert reference(clean, directive, schema.columns) == (None, OverflowError)
-    assert reference(ledger, directive, schema.columns) == (None, OverflowError)
+    assert reference(clean, directive, schema.columns) == (None, volas.errors.PrecisionLossError)
+    assert reference(ledger, directive, schema.columns) == (None, volas.errors.PrecisionLossError)

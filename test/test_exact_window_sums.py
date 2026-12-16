@@ -201,10 +201,13 @@ def _multi_magnitude(n, seed):
     return x
 
 
-def _missing_or_fsum(values):
-    """NaN for a window holding a non-finite input, otherwise `math.fsum`."""
-    if any(not math.isfinite(v) for v in values):
+def _ieee_fsum(values):
+    """Apply the IEEE specials before summing finite values with `math.fsum`."""
+    if any(math.isnan(v) for v in values):
         return math.nan
+    infinities = {v for v in values if math.isinf(v)}
+    if infinities:
+        return math.nan if len(infinities) == 2 else infinities.pop()
     return math.fsum(values)
 
 
@@ -212,7 +215,7 @@ def _missing_or_fsum(values):
 @pytest.mark.parametrize("w", [1, 2, 3, 5, 8])
 def test_a_window_sum_is_fsum_on_every_path(w, seed):
     x = _multi_magnitude(260, seed)
-    want = np.array([math.nan] * (w - 1) + [_missing_or_fsum(x[i - w + 1:i + 1]) for i in range(w - 1, len(x))])
+    want = np.array([math.nan] * (w - 1) + [_ieee_fsum(x[i - w + 1:i + 1]) for i in range(w - 1, len(x))])
     d = f"sum:{w}"
     full = np.asarray(DataFrame({"close": x}).exec(d), dtype=float)
     _bits(full, want, f"{d} full")
@@ -234,16 +237,20 @@ def test_a_window_sum_is_fsum_on_every_path(w, seed):
 
 def _present_sum(values):
     present = [v for v in values if math.isfinite(v)]
-    return _missing_or_fsum(present) if present else math.nan
+    return math.fsum(present) if present else math.nan
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])
 def test_the_pandas_window_sums_are_fsum(seed):
     x = _multi_magnitude(260, seed)
-    s = DataFrame({"close": x})["close"]
+    s = DataFrame({"close": np.ma.array(x, mask=~np.isfinite(x))})["close"]
+    ieee = DataFrame({"close": x})["close"]
     for w in (1, 2, 4, 7):
         want = [_present_sum(x[max(0, i - w + 1):i + 1]) for i in range(len(x))]
         _bits(s.rolling(w, min_periods=1).sum(), want, f"rolling({w}).sum")
+        observed = ieee.rolling(w, min_periods=1).sum()
+        _bits(observed, [_ieee_fsum(x[max(0, i - w + 1):i + 1]) for i in range(len(x))], f"IEEE rolling({w}).sum")
+        assert observed.notna().to_list() == [True] * len(x)
         got = np.asarray(s.rolling(w, min_periods=1).mean(), dtype=float)
         for i in range(len(x)):
             win = [v for v in x[max(0, i - w + 1):i + 1] if math.isfinite(v)]
@@ -251,6 +258,7 @@ def test_the_pandas_window_sums_are_fsum(seed):
                 exact = float(sum(Fraction(v) for v in win) / len(win))
                 assert abs(got[i] - exact) <= np.spacing(abs(exact)), (w, i)
     _bits(s.expanding(1).sum(), [_present_sum(x[:i + 1]) for i in range(len(x))], "expanding.sum")
+    _bits(ieee.expanding(1).sum(), [_ieee_fsum(x[:i + 1]) for i in range(len(x))], "IEEE expanding.sum")
     # the outliers of the issue: the rolling sum forgets them
     t = DataFrame({"close": np.array(TWO_OUTLIERS)})["close"]
     _bits(t.rolling(4).sum(), [math.nan] * 3 + [math.fsum(TWO_OUTLIERS[i - 3:i + 1]) for i in range(3, 13)], "issue")

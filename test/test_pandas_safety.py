@@ -33,18 +33,20 @@ def _dt_indexed(dates, vals):
 
 # --- bool() ambiguity guard -------------------------------------------------
 
-def test_bool_single_element_series_is_its_truth():
-    with pytest.raises(TypeError, match="^bitwise operands require boolean or integer dtype$"):
-        bool(_df(a=[5.0])["a"])
-    with pytest.raises(TypeError, match="^bitwise operands require boolean or integer dtype$"):
-        bool(_df(a=[0.0])["a"])
-    assert bool(DataFrame({"a": [5]})["a"]) is True
-    assert bool(DataFrame({"a": [0]})["a"]) is False
+@pytest.mark.parametrize("value,expected", [(5.0, True), (0.0, False), (5, True), (0, False), (nan, True)])
+def test_single_element_truth_requires_explicit_scalar(value, expected):
+    series = DataFrame({"a": [value]})["a"]
+    with pytest.raises(ValueError, match="ambiguous"):
+        bool(series)
+    assert bool(series.iloc[0]) is expected
 
 
 def test_bool_single_element_bool_series():
-    assert bool(_df(a=[1.0])["a"] > 0.5) is True
-    assert bool(_df(a=[1.0])["a"] > 1.5) is False
+    for threshold, expected in [(0.5, True), (1.5, False)]:
+        series = _df(a=[1.0])["a"] > threshold
+        with pytest.raises(ValueError, match="ambiguous"):
+            bool(series)
+        assert bool(series.iloc[0]) is expected
 
 
 def test_bool_multi_element_series_raises():
@@ -68,12 +70,12 @@ def test_any_true_when_some_nonzero():
     assert _df(a=[0.0, 0.0, 3.0])["a"].any()  # np.bool_, like pandas
 
 
-def test_any_false_when_all_zero_or_nan():
-    assert not _df(a=[0.0, 0.0, nan])["a"].any()
+def test_any_false_when_all_zero_or_na():
+    assert not DataFrame({"a": [0.0, 0.0, volas.NA]})["a"].any()
 
 
-def test_all_true_skips_nan():
-    assert _df(a=[1.0, 2.0, nan])["a"].all()
+def test_all_true_skips_na():
+    assert DataFrame({"a": [1.0, 2.0, volas.NA]})["a"].all()
 
 
 def test_all_false_when_a_value_is_zero():

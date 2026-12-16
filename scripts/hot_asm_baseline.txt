@@ -1,7 +1,12 @@
 # Instruction-level baseline for the broad hot-path functions (arch: arm64).
 # <fn> max <count>: the function's release-asm instruction count must not
 # increase. Counted from rustc --emit asm. Refresh only after a reviewed change.
-fold_forming_row max 119
+# Historical: the retired fold_forming_row whole symbol was 119 instructions.
+# The outer column span includes all back edges to the reviewed loop header.
+CheckpointFold::candidate max 537
+CheckpointFold::candidate column-span 305
+FormingBar::fold_bar_inner max 837
+PreparedCheckpoint::land_checked max 1338
 combine_at max 495
 rolling_max max 306
 rolling_min max 306
@@ -12,4 +17,4 @@ sma_value_kernel max 263
 first_outside_f64 loop32 48
 # Old f32 NaN scan: whole loop 10 / 8 = 1.25 instructions/row.
 # Native f32 scan: 25 / 32 = 0.78125; upper bound 32 * 10 / 8 = 40.
-any_missing_f32 loop32 40
+any_nonfinite_f32 loop32 40

@@ -25,8 +25,31 @@ INTERNAL_REFERENCE = re.compile(
         | (?i:contract)(?:\s*\#\s*|\s+line\s+)\d+ | (?<=\()\#\d+(?=\))
         | [Dd]ecision\s*(?:\(?\d+[A-Z]?\)?|[①-⑨])
         | (?:findings-ledger|review-\d+|(?:CG|NF)-[A-Z0-9]+|tasks/04/)
+        | L\d+-[a-z][a-z0-9-]*
     )
     (?!\w)
+    | (?<![A-Za-z0-9])
+      (?:
+          r\d+(?:_|-(?=[a-z]{2,}))
+          | (?i:f?cor)[_-]?\d+(?![A-Za-z0-9])
+          | (?i:f?ar)\d+(?:[_-][A-Za-z][A-Za-z0-9]*)+[_-]\d+(?![A-Za-z0-9])
+          | (?i:pass)[ _-]*\d{2,}(?![A-Za-z0-9])
+          | (?i:owner[ _-]+rulings?)(?![A-Za-z0-9])
+          | (?i:overhaul)[_-]                                                                    # overhaul_* process-named test suites
+          | (?i:cn)[_-]regressions(?![A-Za-z0-9])                                                # lane-abbreviated regression suite
+          | (?i:round)[- _]?\d+[a-z]?(?![A-Za-z0-9])
+          | (?i:test)[_-]review[_-]                                                              # test_review_*
+          | (?i:ledger)[_-][a-z]\d+(?![A-Za-z0-9])                                               # ledger_b6 (allows test/harness/ledger.py)
+          | (?i:ex)[_-]fixes(?![A-Za-z0-9])                                                      # test_ex_fixes
+          | (?i:(?:test[_-])?audit[_-][a-z0-9_-]+\.(?:py|rs))(?!\w)
+          | (?i:[a-z0-9_-]+[_-](?:defects|followups|residuals))\.(?:py|rs)(?!\w)
+          | (?i:(?:[a-z0-9_-]*[_-])?(?<!linear[_-])regressions?(?:[_-][a-z0-9_-]+)?\.(?:py|rs))(?!\w)
+          | (?i:test[_-](?:[a-z0-9_-]+[_-]defects|python[_-](?:io[_-][a-z0-9_-]+|frame[_-]and[_-]isin[_-]contracts)))(?![\w-])
+          | (?i:(?:test[_-])?consolidation[_-]contracts)\.(?:py|rs)(?![A-Za-z0-9])               # test_consolidation_contracts.py
+      )
+    | \bmod[ \t]+(?:r\#)?(?:[A-Za-z0-9_]*_)?(?<!linear_)regress\w*\b
+    | (?i:\bsystematic[ \t]+audit\b)
+    | (?<!\bconst\s)\bfn\s+p\d+_                                                                 # Rust test fn p1_* (allows non-test p1 and const fn p2_req)
     """,
     re.VERBOSE,
 )
@@ -55,14 +78,14 @@ PUBLIC_TOKENS = {
     "test/test_pgo_binding_identity.py": {"V1", "V2"},
     "test/oracle_reference.py": {"R1", "R2", "R3"},
     "test/harness/inventory.py": {"D1"},
-    "test/test_audit_manifest.py": {"D1", "D3", "M1"},
+    "test/test_public_api_manifest.py": {"D1", "D3", "M1"},
     "test/test_pickle_copy.py": {"D1", "D3", "M1"},
     "test/test_numpy_export_kinds.py": {"V2", "V8"},
     "test/test_numpy_export_matrix.py": {"V2", "V8", "V16"},
     "test/test_numpy_missing_conversion.py": {"V2"},
     "test/test_numpy_resolved_dtype.py": {"M8", "V2", "V8"},
     "test/test_numpy_import_layouts.py": {"V4"},
-    "test/test_admission_followups.py": {"V4"},
+    "test/test_host_memory_and_payload_admission.py": {"V4"},
 }
 
 
@@ -77,7 +100,10 @@ def _wording_findings(root: Path, paths: list[str]) -> tuple[int, list[str]]:
         rule_source = name == "test/test_public_source_wording.py"
         if name == "THIRD-PARTY-LICENSES.txt":
             continue
-        if NUMBERED_BATCH.search(name) or (not captured and INTERNAL_REFERENCE.search(name.replace("_", "-"))):
+        if NUMBERED_BATCH.search(name) or (
+            not captured
+            and (INTERNAL_REFERENCE.search(name) or INTERNAL_REFERENCE.search(name.replace("_", "-")))
+        ):
             findings.append(name)
         if path.suffix not in TEXT_SUFFIXES and path.name != "Makefile":
             continue
@@ -110,6 +136,158 @@ def test_public_source_and_docs_have_no_private_tracking_references():
     print(f"Scanned {scanned} public text files")
     assert scanned > 0
     assert not findings, f"{len(findings)} private references across {scanned} files:\n" + "\n".join(findings)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "crates/volas-core/tests/r731_scalar_regressions.rs",
+        "test/test_r732_shadow.py",
+        "crates/volas-core/tests/overhaul_label_buffer.rs",
+        "test/test_overhaul_text_cast.py",
+        "crates/volas-compute/tests/cn_regressions.rs",
+        "crates/volas-directive/tests/literal_round733_regression.rs",
+        "test/test_review_label_order.py",
+        "fn r734_22_merges_scattered_keys() {",
+        "fn p731_sorted_labels() {",
+        "# round 735j: text ordering",
+        "//! Round-736 scalar tests (L731-text-labels)",
+        "test/test_ledger_b732.py",
+        "mod ledger_b732_tests {",
+        "test/test_ex_fixes.py",
+        "test/test_audit_astype.py",
+        "test/audit_dims.py",
+        "test/fixtures/audit_order.rs",
+        "crates/volas-time/src/cumulate_regression_tests.rs",
+        "crates/volas-core/tests/materialization_regression.rs",
+        "mod tests_budget_regressions {",
+        "mod tests_budget_regress;",
+        "test/test_harness_defects.py",
+        "test_harness_defects",
+        "crates/volas-time/tests/fold_defects.rs",
+        "test/test_python_io_correctness_edges.py",
+        "test/test_python_frame_and_isin_contracts.py",
+        '"""Systematic audit of column constructors."""',
+        "test/test_long_harness_regressions.py",
+        "crates/volas-core/tests/materialization_regressions.rs",
+        "test/test_admission_followups.py",
+        "test/test_release_residuals.py",
+        "//! COR737-FIXTURE-630",
+        "//! FAR751-FIXTURE-752",
+        "def test_cor738_example_probe():",
+        "test/test_r739_example_probe.py",
+        "test/test_consolidation_contracts.py",
+    ],
+)
+def test_internal_reference_rejects_private_tracking_names(sample):
+    assert INTERNAL_REFERENCE.search(sample) is not None, f"expected INTERNAL_REFERENCE to reject {sample!r}"
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "v1",
+        "let p1 = x + 1.0;",
+        "const fn p2_req() -> Arg {",
+        "stringify_roundtrip.rs",
+        "test/test_directive_roundtrip.py",
+        "test/test_swma_rounding.py",
+        "test/test_round_exact.py",
+        "test/harness/ledger.py",
+        "linreg_residuals",
+        "linear_regression",
+        "mod linear_regression;",
+        "test/test_linear_regression_contracts.py",
+        "scripts/audit_harness.sh",
+        "def test_audit_shell_initializes_owned_inputs(tmp_path, mode):",
+        "test/test_astype_contracts.py",
+        "test/test_domain_rule_contracts.py",
+        "let ar1 = coefficient * prior;",
+        "def test_ar1_process_reaches_equilibrium():",
+        "test/test_ar1_forecast.py",
+        "let far1_limit = 12; // 3 observations per window",
+        "rolling(window=5, min_periods=2, center=True)",
+        "pass-1 scans the input shape",
+        "def test_pass2_sees_a_mutated_string():",
+    ],
+)
+def test_internal_reference_allows_ordinary_domain_and_math_identifiers(sample):
+    assert INTERNAL_REFERENCE.search(sample) is None, f"unexpected INTERNAL_REFERENCE match on {sample!r}"
+
+
+def test_wording_scan_checks_test_and_fixture_sources(tmp_path):
+    files = {
+        "Makefile": "\tbash scripts/audit_harness.sh\n",
+        "test/fixtures/audit_order.rs": "mod tests_budget_regressions;\n",
+        "test/fixtures/disassembly.txt": "Systematic audit\n",
+        "test/fixtures/host_cap.c": "/* Systematic audit */\n",
+        "test/test_window_contracts.py": '"""Systematic audit of windows."""\n',
+    }
+    for name, content in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    assert _wording_findings(tmp_path, list(files)) == (
+        5,
+        [
+            "test/fixtures/audit_order.rs",
+            "test/fixtures/audit_order.rs:1: mod tests_budget_regressions;",
+            "test/fixtures/host_cap.c:1: /* Systematic audit */",
+            'test/test_window_contracts.py:1: """Systematic audit of windows."""',
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("reference", "flagged"),
+    [
+        ("COR0-FIXTURE-730", True),
+        ("COR740-FIXTURE-731", True),
+        ("COR741_FIXTURE_732", True),
+        ("COR742", True),
+        ("FCOR0-FIXTURE-733", True),
+        ("FCOR743_FIXTURE_734", True),
+        ("FCOR744", True),
+        ("AR0-FIXTURE-735", True),
+        ("AR745-FIXTURE-736", True),
+        ("AR746_FIXTURE_737", True),
+        ("FAR751-FIXTURE-752", True),
+        ("FAR753_FIXTURE_754", True),
+        ("pass747", True),
+        ("pass750-fixture-738", True),
+        ("pass-748-fixture-739", True),
+        ("pass_749_fixture_740", True),
+        ("owner ruling 2099-07-26", True),
+        ("owner-ruling", True),
+        ("owner_rulings", True),
+        ("ar1", False),
+        ("ar1_forecast", False),
+        ("far1_limit", False),
+        ("window_12_offset_3", False),
+        ("rolling_window_min_periods", False),
+        ("centered_window", False),
+    ],
+)
+def test_wording_scan_checks_tracking_references_in_paths_declarations_and_comments(
+    tmp_path, reference, flagged
+):
+    identifier = re.sub(r"[- ]", "_", reference.lower())
+    rust = f"tests/test_{identifier}.rs"
+    python = f"test/test_{identifier}.py"
+    rust_lines = [f"fn test_{identifier}() {{}}", f"// {reference}"]
+    python_lines = [f"def test_{identifier}():", f"    pass  # {reference}"]
+    for name, lines in [(rust, rust_lines), (python, python_lines)]:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    expected = []
+    if flagged:
+        for name, lines in [(python, python_lines), (rust, rust_lines)]:
+            expected.append(name)
+            expected.extend(f"{name}:{line}: {text.strip()}" for line, text in enumerate(lines, 1))
+    assert _wording_findings(tmp_path, [rust, python]) == (2, expected)
 
 
 @pytest.mark.parametrize(("name", "heading"), [("README.md", "License"), ("README.zh-CN.md", "许可证")])

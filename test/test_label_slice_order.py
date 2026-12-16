@@ -197,7 +197,7 @@ def _outcome(f):
 def test_timestamp_bounds_on_datetime_indexes_match_pandas(name):
     # Every datetime row axis is checked before any timestamp slice can exist.
     if name != "increasing":
-        message = "without NaT" if name == "nat" else "monotonic"
+        message = r"containing volas\.NA" if name == "nat" else "monotonic"
         with pytest.raises(ValueError, match=message):
             _dt_frames(DT_INDEXES[name])
         return
@@ -228,7 +228,7 @@ def test_datetime_columns_are_checked_before_string_slicing(name):
     labels = pd.DatetimeIndex([pd.NaT if d is None else _day(d) for d in days])
     frame = volas.DataFrame({"time": labels.to_numpy(), "x": list(range(10, 14))})
     before = frame["x"].to_list()
-    message = "without NaT" if name == "nat" else "monotonic"
+    message = r"containing volas\.NA" if name == "nat" else "monotonic"
     with pytest.raises(ValueError, match=message):
         frame.set_index("time")
     assert frame["x"].to_list() == before

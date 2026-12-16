@@ -63,6 +63,16 @@ def test_training_effect_feeds_digest(monkeypatch, stage):
     assert result["result_sha256"] != hashlib.sha256().hexdigest()
 
 
+def test_training_fold_rounds_volume_once_per_bucket():
+    import numpy as np
+
+    from scripts.pgo_validation import COLUMNS, fold
+
+    volume = np.array([2.0**54, 1.0, -(2.0**54), 2.0**53, 3.0])
+    data = {column: volume for column in COLUMNS}
+    np.testing.assert_array_equal(fold(data, period=3)["volume"], [1.0, 2.0**53 + 4.0])
+
+
 @pytest.mark.parametrize("stage", ["batch", "exceptional"])
 @pytest.mark.parametrize("damage", ["values", "mask"])
 def test_training_rejects_wrong_batch_results(monkeypatch, stage, damage):

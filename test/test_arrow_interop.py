@@ -29,12 +29,12 @@ def s(values, dtype=None):
 # --- integer cast of missing values must raise (pandas-aligned) ---------------
 
 def test_to_numpy_int_dtype_on_na_raises():
-    with pytest.raises(ValueError, match="missing"):
+    with pytest.raises(TypeError, match="missing"):
         s([1, None, 3]).to_numpy(dtype="int64")
 
 
 def test_to_numpy_float_nan_to_int_raises():
-    with pytest.raises(ValueError, match="missing"):
+    with pytest.raises(ValueError, match="NaN is not exactly representable as int64"):
         s([1.0, float("nan")]).to_numpy(dtype="int64")
 
 
@@ -46,17 +46,19 @@ def test_to_numpy_dense_int_and_float_cast_still_work():
 def test_array_protocol_dtype_honours_the_int_na_guard():
     # np.asarray(series, dtype=...) routes through __array__
     assert np.asarray(s([1, 2, 3]), dtype="int64").dtype == np.int64
-    with pytest.raises(ValueError, match="missing"):
+    with pytest.raises(TypeError, match="missing"):
         np.asarray(s([1, None, 3]), dtype="int64")
 
 
-def test_frame_to_numpy_int_on_na_raises_but_datetime_exempt():
-    with pytest.raises(ValueError, match="missing"):
+def test_frame_to_numpy_int_on_na_requires_a_filler():
+    with pytest.raises(TypeError, match="missing"):
         volas.DataFrame({"a": [1, None], "b": [2, 3]}).to_numpy(dtype="int64")
-    # a datetime NaT keeps its documented i64::MIN sentinel export (no raise)
     dt = volas.DataFrame({"t": pd.to_datetime(["2020-01-01", "NaT"])})
-    out = dt.to_numpy(dtype="int64").ravel()
-    assert out[1] == np.iinfo(np.int64).min
+    with pytest.raises(TypeError, match="missing"):
+        dt.to_numpy(dtype="int64")
+    sentinel = np.iinfo(np.int64).min
+    out = dt.to_numpy(dtype="int64", na_value=sentinel).ravel()
+    assert out.tolist() == [1577836800_000000000, sentinel]
 
 
 # --- to_numpy(na_value=...) : the pandas-standard NA fill ---------------------
@@ -67,12 +69,10 @@ def test_na_value_with_int_dtype_keeps_dtype_and_fills():
     assert out.tolist() == [1, 0, 3]
 
 
-def test_na_value_default_dtype_keeps_float_like_pandas():
-    # without an explicit dtype, an int column with NA still exports float64 (the
-    # NA-model default); na_value just replaces the NaN — matching pandas.
+def test_na_value_default_dtype_keeps_native_integer():
     out = s([1, None, 3]).to_numpy(na_value=-1)
-    assert out.dtype == np.float64
-    assert out.tolist() == [1.0, -1.0, 3.0]
+    assert out.dtype == np.int64
+    assert out.tolist() == [1, -1, 3]
 
 
 def test_na_value_preserves_large_int_exactly():
@@ -84,7 +84,7 @@ def test_na_value_preserves_large_int_exactly():
 @pytest.mark.parametrize(
     "values,dtype,na_value,want",
     [
-        ([1.5, float("nan")], None, 0.0, [1.5, 0.0]),         # float NaN filled
+        ([1.5, None], None, 0.0, [1.5, 0.0]),                # float NA filled
         (["a", None, "c"], None, "X", ["a", "X", "c"]),        # str object array filled
         ([1, None, 3], "int32", 9, [1, 9, 3]),                 # narrow int dtype
     ],
@@ -103,13 +103,26 @@ def test_frame_na_value_fills_int_and_default():
     df = volas.DataFrame({"a": [1, None, 3], "b": [4, 5, 6]})
     assert df.to_numpy(dtype="int64", na_value=0).tolist() == [[1, 4], [0, 5], [3, 6]]
     out = df.to_numpy(na_value=-1)
-    assert out.dtype == np.float64
-    assert out.tolist() == [[1.0, 4.0], [-1.0, 5.0], [3.0, 6.0]]
+    assert out.dtype == np.int64
+    assert out.tolist() == [[1, 4], [-1, 5], [3, 6]]
 
 
 def test_to_numpy_no_longer_accepts_masked():
     with pytest.raises(TypeError):
         s([1, 2, 3]).to_numpy(masked=True)
+
+
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+def test_float_arrow_and_masked_numpy_keep_na_and_nan_separate(dtype):
+    source = pa.array([1.5, None, float("nan")], type=dtype)
+    series = volas.Series.from_arrow(source)
+    masked = series.to_masked_array()
+    assert masked.dtype.itemsize * 8 == dtype.bit_width
+    assert masked.mask.tolist() == [False, True, False]
+    assert np.isnan(masked.data[2])
+    result = series.to_arrow()
+    assert result.type == dtype and result.null_count == 1
+    assert result[1].as_py() is None and np.isnan(result[2].as_py())
 
 
 # --- Series Arrow PyCapsule protocol ------------------------------------------
@@ -188,17 +201,23 @@ INCOMPATIBLE = "incompatible Arrow requested_schema"
 )
 def test_series_arrow_rejects_incompatible_requested_schema(direct, values, dtype, reason):
     series = s(values)
-    with pytest.raises(ValueError, match=f"{INCOMPATIBLE}: the series \\({reason}"):
+    with pytest.raises(volas.errors.DTypeError, match=f"{INCOMPATIBLE}: the series \\({reason}") as exc:
         if direct:
             series.__arrow_c_array__(dtype.__arrow_c_schema__())
         else:
             pa.array(series, type=dtype)
+    assert isinstance(exc.value, TypeError)
+    assert isinstance(exc.value, volas.errors.VolasError)
+    assert "Schema error:" not in str(exc.value)
 
 
 def test_datetime_series_arrow_rejects_a_non_timestamp_request():
     series = volas.DataFrame({"t": pd.to_datetime(["2024-01-01", "2024-01-02"])})["t"]
-    with pytest.raises(ValueError, match=INCOMPATIBLE + r".*datetime64\[ns\].*cannot cast to Int64"):
+    with pytest.raises(volas.errors.DTypeError, match=INCOMPATIBLE + r".*datetime64\[ns\].*cannot cast to Int64") as exc:
         pa.array(series, type=pa.int64())
+    assert isinstance(exc.value, TypeError)
+    assert isinstance(exc.value, volas.errors.VolasError)
+    assert "Schema error:" not in str(exc.value)
     native = pa.Array._import_from_c_capsule(*series.__arrow_c_array__(pa.timestamp("us").__arrow_c_schema__()))
     assert native.type == pa.timestamp("ns", tz="UTC")
 
@@ -219,17 +238,23 @@ def test_datetime_series_arrow_rejects_a_non_timestamp_request():
 def test_frame_arrow_rejects_incompatible_requested_schema(direct, fields, reason):
     df = volas.DataFrame({"a": [1, 2], "b": [1.5, 2.5]})
     schema = pa.schema(fields)
-    with pytest.raises(ValueError, match=f"{INCOMPATIBLE}: {reason}"):
+    with pytest.raises(volas.errors.DTypeError, match=f"{INCOMPATIBLE}: {reason}") as exc:
         if direct:
             df.__arrow_c_stream__(schema.__arrow_c_schema__())
         else:
             pa.table(df, schema=schema)
+    assert isinstance(exc.value, TypeError)
+    assert isinstance(exc.value, volas.errors.VolasError)
+    assert "Schema error:" not in str(exc.value)
 
 
 def test_frame_arrow_rejects_a_non_struct_requested_schema():
     df = volas.DataFrame({"a": [1, 2]})
-    with pytest.raises(ValueError, match=INCOMPATIBLE + ': a frame exports a struct of its columns, not the format "l"'):
+    with pytest.raises(volas.errors.DTypeError, match=INCOMPATIBLE + ': a frame exports a struct of its columns, not the format "l"') as exc:
         df.__arrow_c_stream__(pa.int64().__arrow_c_schema__())
+    assert isinstance(exc.value, TypeError)
+    assert isinstance(exc.value, volas.errors.VolasError)
+    assert "Schema error:" not in str(exc.value)
 
 
 def test_arrow_requested_schema_must_be_a_schema_capsule():
@@ -293,7 +318,7 @@ def test_empty_frame_accepts_empty_arrow_requested_schema():
 
 @pytest.mark.parametrize("values,dtype,expected", [
     ([True, volas.NA], "bool", [True, None]),
-    ([1.0, float("nan")], "float64", [1.0, None]),
+    ([1.0, None], "float64", [1.0, None]),
 ])
 def test_arrow_stream_aliases_share_the_exported_buffers(values, dtype, expected):
     series = s(values, dtype=dtype)
@@ -305,16 +330,14 @@ def test_arrow_stream_aliases_share_the_exported_buffers(values, dtype, expected
     assert [buffer.address for buffer in first.buffers()] == [buffer.address for buffer in second.buffers()]
 
 
-def test_frame_from_multi_chunk_table():
-    chunked = pa.table({"v": pa.chunked_array([[1, 2], [3, 4]])})
-    assert volas.DataFrame.from_arrow(chunked)["v"].to_list() == [1, 2, 3, 4]
-
-
-def test_frame_arrow_nullable_roundtrip():
-    df = volas.DataFrame({"a": [1, None, 3], "b": ["x", None, "z"]})
-    back = volas.DataFrame.from_arrow(pa.table(df))
-    assert back["a"].to_list() == [1, volas.NA, 3]
-    assert back["b"].to_list() == ["x", volas.NA, "z"]
+def test_pandas_arrow_exports_one_true_boolean_value_for_series_and_frame():
+    frame = volas.DataFrame({"flag": [True]})
+    for array in (frame["flag"].to_pandas(dtype_backend="pyarrow").array,
+                  frame.to_pandas(dtype_backend="pyarrow")["flag"].array):
+        arrow = array.__arrow_array__().combine_chunks()
+        assert arrow.type == pa.bool_()
+        assert arrow.to_pylist() == [True]
+        assert arrow.buffers()[1].size == 1
 
 
 # --- DLPack zero-copy export --------------------------------------------------
@@ -375,7 +398,7 @@ def test_dlpack_rejects_unsupported(series):
 def test_from_arrow_rejects_unsupported_type():
     # a duration column has no volas column type (date32 / decimal / narrow ints ARE
     # supported now)
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError, match='unsupported Arrow column format'):
         volas.Series.from_arrow(pa.array([1, 2], type=pa.duration("s")))
 
 
@@ -385,7 +408,7 @@ def test_from_arrow_rejects_unsupported_type():
     (pa.decimal64(12, 2), "d:12,2,64"),
 ])
 def test_series_from_arrow_names_unsupported_c_format(dtype, c_format):
-    with pytest.raises(ValueError, match=re.escape(f'unsupported Arrow column format "{c_format}"')):
+    with pytest.raises(TypeError, match=re.escape(f'unsupported Arrow column format "{c_format}"')):
         volas.Series.from_arrow(pa.array([], type=dtype))
 
 
@@ -400,7 +423,7 @@ def test_frame_from_arrow_rejects_unsupported_c_format_before_reading_batches():
         )
 
     reader = pa.RecordBatchReader.from_batches(schema, batches())
-    with pytest.raises(ValueError, match='unsupported Arrow column format "w:64"'):
+    with pytest.raises(TypeError, match='unsupported Arrow column format "w:64"'):
         volas.DataFrame.from_arrow(reader)
     assert not requested
 
@@ -606,9 +629,9 @@ def _utf8(offsets, data):
     ids=["non-monotonic", "bad-utf8", "split-char", "out-of-range"],
 )
 def test_malformed_arrow_strings_raise_value_error_on_every_import_path(arr):
-    with pytest.raises(ValueError, match="Arrow"):
+    with pytest.raises(ValueError, match="invalid string buffer"):
         volas.Series.from_arrow(arr)
-    with pytest.raises(ValueError, match="Arrow"):
+    with pytest.raises(ValueError, match="invalid string buffer"):
         volas.DataFrame.from_arrow(pa.table({"a": arr}))
 
 

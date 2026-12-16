@@ -181,9 +181,12 @@ mode:<period>@<series=close>
 ```
 
 The most frequent value in the trailing `period` window; on a tie, the smallest
-value. A window containing a missing value yields `NaN`, following the full-window
-rule in [Missing values and exact window sums](indicator-inputs.md). Most useful
-on a discretized series (raw floating-point prices rarely repeat exactly).
+value. By default (`window_basis="observations"`), the window collects `period`
+participating observations, skipping gaps and emitting NA on gap rows. Under
+`window_basis="rows"`, the window spans `period` row positions and a gap in the
+window produces NA. A valid NaN follows the selected policy. Positive and
+negative infinity participate as values. Mode is most useful on discretized
+data. [Missing values and exact window sums](indicator-inputs.md)
 
 - **period** `int` (required) `>= 2`.
 - **series?** `str='close'` Which column or directive the calculation is based on.

@@ -40,7 +40,9 @@ STATEMENTS = {
     ("Series", "index"): "o.index",
     ("Series", "to_numpy_dtype"): "o.to_numpy(dtype=DTYPE, **kw)",
     ("Series", "to_pandas"): "o.to_pandas()",
-    ("Series", "to_pandas_nullable"): "o.to_pandas(dtype_backend='numpy_nullable')",
+    ("Series", "to_pandas_numpy"): "o.to_pandas(dtype_backend='numpy')",
+    ("Series", "to_pandas_arrow"): "o.to_pandas(dtype_backend='pyarrow')",
+    ("Series", "to_masked_array"): "o.to_masked_array()",
     ("DataFrame", "to_numpy"): "o.to_numpy(**kw)",
     ("DataFrame", "to_numpy_object"): "o.to_numpy(dtype='object', **kw)",
     ("DataFrame", "index"): "o.index",
@@ -49,8 +51,12 @@ STATEMENTS = {
     ("DataFrame", "to_numpy_dtype"): "o.to_numpy(dtype=DTYPE, **kw)",
     ("DataFrame", "exec_dtype"): "o.exec('x', dtype=DTYPE, **kw)",
     ("DataFrame", "to_pandas"): "o.to_pandas()",
-    ("DataFrame", "to_pandas_nullable"): "o.to_pandas(dtype_backend='numpy_nullable')",
+    ("DataFrame", "to_pandas_numpy"): "o.to_pandas(dtype_backend='numpy')",
+    ("DataFrame", "to_pandas_arrow"): "o.to_pandas(dtype_backend='pyarrow')",
+    ("DataFrame", "to_masked_array"): "o.to_masked_array()",
     ("Row", "to_numpy"): "o.to_numpy()",
+    ("Row", "to_numpy_object"): "o.to_numpy(dtype='object')",
+    ("Row", "to_numpy_dtype"): "o.to_numpy(dtype=DTYPE, **kw)",
     ("Row", "to_dict"): "o.to_dict()",
 }
 FILLED = {"to_numpy", "to_numpy_object", "exec", "exec_object", "to_numpy_dtype", "exec_dtype"}
@@ -218,7 +224,7 @@ def test_an_export_holds_what_its_plan_lists(table_file, owner, name, kind, miss
     # A dict's plan holds every table it replaced, which the allocator may or
     # may not keep resident: only the upper bound applies.
     held = peak <= plan * 1.01 if name == "to_dict" else within_plan(peak, plan)
-    assert held, f"{owner}.{name} {kind} {missing} filled={filled}: plan {plan} peak {peak} ratio {peak / plan:.4f}"
+    assert held, f"{owner}.{name} {kind} {missing} filled={filled}: plan {plan} peak {peak}"
 
 
 # The exports that box each row's label beside its value, on every kind of
@@ -244,7 +250,8 @@ ENTRY_POINTS = {
         "to_numpy": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
         "__array__": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
         "astype": "exempt: a column operation, admitted by the core's column-op plan",
-        "to_pandas": ("to_pandas", "to_pandas_nullable"),
+        "to_pandas": ("to_pandas", "to_pandas_numpy", "to_pandas_arrow"),
+        "to_masked_array": "to_masked_array",
         "to_arrow": "exempt: hands the column to pyarrow without a copy",
         "from_arrow": "exempt: an import",
         "__arrow_c_array__": "exempt: borrows the column's buffers",
@@ -258,7 +265,8 @@ ENTRY_POINTS = {
         "__array__": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
         "astype": "exempt: a column operation, admitted by the core's column-op plan",
         "fill_into": "exempt: writes into the caller's array",
-        "to_pandas": ("to_pandas", "to_pandas_nullable"),
+        "to_pandas": ("to_pandas", "to_pandas_numpy", "to_pandas_arrow"),
+        "to_masked_array": "to_masked_array",
         "to_csv": "exempt: text, admitted by its own byte count",
         "to_arrow": "exempt: hands the frame to pyarrow without a copy",
         "from_arrow": "exempt: an import",
@@ -266,7 +274,9 @@ ENTRY_POINTS = {
         "__arrow_c_stream__": "exempt: borrows the frame's buffers",
     },
     "Row": {
-        "to_numpy": "to_numpy", "to_dict": "to_dict",
+        "to_numpy": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
+        "__array__": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
+        "to_dict": "to_dict",
         "items": "exempt: a mapping view over the row's cells",
     },
 }
@@ -274,12 +284,12 @@ ENTRY_POINTS = {
 
 @pytest.mark.parametrize("owner", ["Series", "DataFrame", "Row"])
 def test_the_catalog_covers_every_export(owner):
-    from .test_audit_manifest import CLASSIFICATION
+    from .test_public_api_manifest import CLASSIFICATION
 
     exports = {m for m, subject in CLASSIFICATION[owner].items() if subject == "conversion and interchange"}
     if owner == "Row":
         # A Row's members are audited as one subject; its materializing ones.
-        exports = {"to_numpy", "to_dict"} & set(CLASSIFICATION[owner])
+        exports = {"to_numpy", "__array__", "to_dict"} & set(CLASSIFICATION[owner])
     entries = ENTRY_POINTS[owner]
     assert exports | ({"items", "to_dict", "index", "exec"} & set(CLASSIFICATION[owner])) == set(entries), (
         "an export member is neither in the plan catalog nor exempt"
@@ -294,7 +304,7 @@ def test_the_catalog_covers_every_export(owner):
 def test_a_plan_names_only_a_catalog_export():
     import numpy as np
 
-    s = volas.DataFrame({"x": np.array([0.5, np.nan, 2.5])})["x"]
+    s = volas.DataFrame({"x": [0.5, None, np.nan, 2.5]})["x"]
     df = volas.DataFrame({"x": np.array([0.5, np.nan, 2.5])})
     for owner, export, kwargs in [
         (s, "to_numpy_objects", {}), (df, "to_list", {}), (s, "to_list", {"na_value": 0}),
@@ -303,32 +313,61 @@ def test_a_plan_names_only_a_catalog_export():
         with pytest.raises((ValueError, TypeError)):
             owner._export_plan(export, **kwargs)
     # A fill changes a plan only where a cell is missing.
-    assert s._export_plan("to_numpy", na_value=0) > s._export_plan("to_numpy")
+    assert s._export_plan("to_numpy", na_value=0) == s._export_plan("to_numpy")
+    assert s._export_plan("to_numpy_dtype", dtype="float64", na_value=0) > s._export_plan("to_numpy_dtype", dtype="float64")
+    valid_nan = df["x"]
+    assert valid_nan._export_plan("to_numpy_dtype", dtype="float64", na_value=0) == valid_nan._export_plan("to_numpy_dtype", dtype="float64")
     full = volas.DataFrame({"x": np.array([0.5, 1.5])})
     assert full._export_plan("to_numpy_object", na_value=0) == full._export_plan("to_numpy_object")
 
 
 def test_an_export_reads_the_allocator_at_every_admission():
-    # A first export prices pymalloc; tracemalloc started afterwards wraps the
-    # allocator in hooks the model does not know, so the next export refuses.
+    # Boxed exports price Python objects analytically and remain admitted under
+    # tracemalloc with the same exact results and analytic budget charge.
     out = run_child(textwrap.dedent("""
-        import tracemalloc, numpy as np, volas
-        s = volas.DataFrame({"x": np.arange(1000) * 0.5})["x"]
-        s.to_list()
+        import json, tracemalloc, numpy as np, volas
+        n = 1000
+        s = volas.DataFrame({"x": np.arange(n) * 0.5})["x"]
+        expected = [i * 0.5 for i in range(n)]
+        exports = {
+            "to_list": (lambda: s.to_list(), lambda: s._export_plan("to_list")),
+            "items": (lambda: s.items(), lambda: s._export_plan("items")),
+            "to_dict": (lambda: s.to_dict(), lambda: s._export_plan("to_dict")),
+            "to_numpy_object": (lambda: s.to_numpy(dtype="object").tolist(), lambda: s._export_plan("to_numpy_object")),
+            "index": (lambda: s.index.tolist(), lambda: s._export_plan("index")),
+        }
+        before_plans = {name: plan() for name, (_, plan) in exports.items()}
+        before_values = {name: export() for name, (export, _) in exports.items()}
         tracemalloc.start()
-        for export in ("s.to_list()", "s.items()", "s.to_dict()", "s.to_numpy(dtype='object')", "s.index"):
-            try:
-                eval(export)
-            except RuntimeError as error:
-                print(export, "RuntimeError", error)
-            else:
-                print(export, "admitted")
+        traced_plans = {name: plan() for name, (_, plan) in exports.items()}
+        traced_values = {name: export() for name, (export, _) in exports.items()}
         tracemalloc.stop()
-        s.to_list()
-        print("stopped admitted")
+        after_plan = s._export_plan("to_list")
+        after_list = s.to_list()
+        print(json.dumps({
+            "n": n,
+            "before_plans": before_plans,
+            "traced_plans": traced_plans,
+            "after_plan": after_plan,
+            "values_match": traced_values == before_values,
+            "to_list_exact": traced_values["to_list"] == expected and after_list == expected,
+            "items_exact": traced_values["items"] == list(enumerate(expected)),
+            "to_dict_exact": traced_values["to_dict"] == dict(enumerate(expected)),
+            "to_numpy_object_exact": traced_values["to_numpy_object"] == expected,
+            "index_exact": traced_values["index"] == list(range(n)),
+        }))
     """))
-    lines = out.splitlines()
-    for line in lines[:4]:
-        assert "RuntimeError cannot price Python objects from the interpreter's custom allocator" in line, out
-    # A range index exports native ints: no object is priced.
-    assert lines[4] == "s.index admitted" and lines[5] == "stopped admitted", out
+    result = json.loads(out.splitlines()[-1])
+    assert result["values_match"], result
+    assert result["to_list_exact"], result
+    assert result["items_exact"], result
+    assert result["to_dict_exact"], result
+    assert result["to_numpy_object_exact"], result
+    assert result["index_exact"], result
+    assert result["traced_plans"] == result["before_plans"], result
+    assert result["after_plan"] == result["before_plans"]["to_list"], result
+    # Each boxed export prices its 1000 float boxes analytically above the bare pointer array.
+    for name in ("to_list", "items", "to_dict", "to_numpy_object"):
+        assert result["traced_plans"][name] > result["n"] * 8, (name, result)
+    # A range index exports native ints: no Python object is boxed.
+    assert result["traced_plans"]["index"] == result["n"] * 8, result

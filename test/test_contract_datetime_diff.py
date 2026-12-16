@@ -1,11 +1,11 @@
 """datetime.diff() must not return float64 nanoseconds
 (datetime is a logical type, not f64; timedelta64 differences are unsupported). It
-raises like datetime subtraction, as do str.diff() and bool.diff() (bool
-subtraction is unsupported). Numeric diff is unchanged."""
+raises like datetime subtraction, as does str.diff(). Boolean diff uses
+nullable XOR and numeric diff uses subtraction."""
 
 import numpy as np
 import pytest
-from volas import DataFrame
+from volas import DataFrame, NA
 
 
 def _s(data, dtype=None):
@@ -22,11 +22,12 @@ def test_str_diff_raises():
         _s(['a', 'b', 'c']).diff()
 
 
-def test_bool_diff_raises():
-    # bool - bool subtraction is unsupported (use ^), so bool.diff raises too
-    b = _s([1.0, 0.0, 1.0]) > 0.5
-    with pytest.raises(Exception):
-        b.diff()
+def test_bool_diff_is_nullable_xor():
+    b = _s([True, False, NA])
+    result = b.diff()
+    assert result.dtype == "bool"
+    np.testing.assert_array_equal(result.index, b.index)
+    assert result.to_list() == [NA, True, NA]
 
 
 def test_numeric_diff_unchanged():

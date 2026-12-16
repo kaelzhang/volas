@@ -9,9 +9,17 @@
 //!   / stringify read ready typed values with no re-parsing, re-defaulting, or
 //!   re-validation.
 
-use volas_time::TimeFrame;
-
 use crate::spec::CommandSpec;
+pub(crate) use crate::spec::number_token;
+pub use crate::spec::ArgValue;
+
+pub(crate) fn is_ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+
+pub(crate) fn is_ident_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
 
 /// A binary operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,67 +124,6 @@ pub enum UnaryOp {
     Neg,
 }
 
-/// A bound argument value: the result of parsing a raw token once against its
-/// spec bound (or taking the spec default). The variant is fixed per argument
-/// position by the command spec, so the typed accessors are infallible at the
-/// dispatch / lookback boundary.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ArgValue {
-    /// A window / period / count / matype selector (`ArgBound::IntMin` / `IntRange`).
-    Usize(usize),
-    /// A signed integer (`ArgBound::OneOfI64` / `I64Min`): a direction, trading-day count.
-    I64(i64),
-    /// A finite float (`ArgBound::Finite` / `FloatMin` / `FloatGt` / `FloatRange`).
-    F64(f64),
-    /// A bar time frame (`ArgBound::TimeFrame`), parsed by [`TimeFrame::from_label`].
-    TimeFrame(TimeFrame),
-}
-
-impl ArgValue {
-    /// Extract a `usize` argument. The spec bound fixed this position's variant,
-    /// so a mismatch is a spec/dispatch disagreement, never user input.
-    pub fn as_usize(&self) -> usize {
-        match self {
-            ArgValue::Usize(v) => *v,
-            _ => unreachable!("argument is not a usize: {self:?}"), // LCOV_EXCL_LINE
-        }
-    }
-
-    /// Extract an `i64` argument.
-    pub fn as_i64(&self) -> i64 {
-        match self {
-            ArgValue::I64(v) => *v,
-            _ => unreachable!("argument is not an i64: {self:?}"), // LCOV_EXCL_LINE
-        }
-    }
-
-    /// Extract an `f64` argument.
-    pub fn as_f64(&self) -> f64 {
-        match self {
-            ArgValue::F64(v) => *v,
-            _ => unreachable!("argument is not an f64: {self:?}"), // LCOV_EXCL_LINE
-        }
-    }
-
-    /// Extract a time-frame argument.
-    pub fn as_time_frame(&self) -> TimeFrame {
-        match self {
-            ArgValue::TimeFrame(v) => *v,
-            _ => unreachable!("argument is not a time frame: {self:?}"), // LCOV_EXCL_LINE
-        }
-    }
-
-    /// The canonical source token for this value, used by `stringify`. Integers
-    /// render without a decimal point; floats keep their natural form.
-    pub fn to_token(&self) -> String {
-        match self {
-            ArgValue::Usize(v) => v.to_string(),
-            ArgValue::I64(v) => v.to_string(),
-            ArgValue::F64(v) => number_token(*v),
-            ArgValue::TimeFrame(v) => v.label().to_string(),
-        }
-    }
-}
 
 /// A bound command's payload: its arguments — parsed, defaulted and type-checked once
 /// against the spec of its line — and that spec, so every consumer reads the line's
@@ -315,57 +262,76 @@ pub enum Node<A> {
 /// an omitted slot. Lowered to an [`Ast`] by `bind`.
 pub type Cst = Node<Vec<Option<String>>>;
 
-/// The bound AST: arguments parsed, defaulted, and type-checked once, each command
-/// carrying its line's spec. Executed, measured (lookback), and rendered (stringify)
-/// without per-call re-parsing.
+/// The bound, immutable directive AST.
 ///
-/// The bound root cannot be mutated through the parse result:
-/// ```compile_fail
-/// let mut a = volas_directive::parse("ema:2").unwrap();
-/// let node: &mut volas_directive::types::Node<_> = std::rc::Rc::make_mut(&mut a);
-/// ```
-/// A raw node cannot be used as an executable AST:
-/// ```compile_fail
-/// use volas_directive::{Ast, types::{Bound, Node}};
-/// let node: Node<Bound> = Node::Name("close".into());
-/// let ast: Ast = node.into();
-/// ```
-/// Bound arguments cannot be changed, even on a cloned payload:
-/// ```compile_fail
-/// let a = volas_directive::parse("ema:2").unwrap();
-/// if let volas_directive::types::Node::Command(c) = a.node() {
-///     let mut args = c.args.clone();
-///     args.values = Box::new([]);
-/// }
-/// ```
+/// Arguments are parsed, defaulted, and type-checked once by `parse`, so the
+/// resulting tree can be executed, measured with `lookback`, rendered with
+/// `stringify`, or installed on a `LiveFrame` without re-parsing.
 #[derive(Clone, Debug)]
 pub struct Ast {
     root: BoundNode,
     continuation: Continuation,
     resume_rows: usize,
     resume_inputs: usize,
+    pub(crate) frame_bound: bool,
 }
 
 impl Ast {
     // Only the binder publishes executable trees; this constructor is crate-private.
-    pub(crate) fn bound(root: BoundNode) -> Self {
-        let continuation = crate::exec_resume::continuation_for(&root);
-        let (resume_rows, resume_inputs) = crate::lookback::resume_rows(&continuation);
-        Self { root, continuation, resume_rows, resume_inputs }
+    pub(crate) fn new(
+        root: BoundNode,
+        continuation: Continuation,
+        resume_rows: usize,
+        resume_inputs: usize,
+    ) -> Self {
+        Self { root, continuation, resume_rows, resume_inputs, frame_bound: false }
     }
 
     /// Read the validated root. A detached clone is not an executable directive.
+    #[doc(hidden)]
     pub fn node(&self) -> &Node<Bound> { &self.root }
     /// The continuation selected once when this directive was bound.
+    #[doc(hidden)]
     pub fn continuation(&self) -> &Continuation { &self.continuation }
     /// The raw frame rows a continuation needs before its first new row, fixed at binding.
+    #[doc(hidden)]
     pub fn resume_rows(&self) -> usize { self.resume_rows }
 
     /// The minimum raw frame rows a continuation needs before its first new row
     /// when finite-window nodes read their carried tails from state.
+    #[doc(hidden)]
     pub fn resume_inputs(&self) -> usize { self.resume_inputs }
 
-
+    /// Heap storage for the bound tree retained through an execution pass.
+    pub(crate) fn binding_bytes(&self) -> u128 {
+        fn command_bytes(command: &Command<Bound>) -> u128 {
+            (command.name.capacity() + command.sub.as_ref().map_or(0, String::capacity)
+                + size_of_val(command.args.values.as_ref())
+                + command.args.bare.as_ref().map_or(0, |name| name.len())) as u128
+                + command.series.capacity() as u128 * size_of::<BoundNode>() as u128
+                + command.series.iter().map(node_bytes).sum::<u128>()
+        }
+        fn node_bytes(node: &BoundNode) -> u128 {
+            let branch = size_of::<BoundNode>() as u128;
+            match node {
+                Node::Data(name) | Node::Name(name) => name.capacity() as u128,
+                Node::Scalar(_) => 0,
+                Node::Command(command) => command_bytes(command),
+                Node::Unary { operand, .. } => branch + node_bytes(operand),
+                Node::Binary { left, right, .. } => 2 * branch + node_bytes(left) + node_bytes(right),
+            }
+        }
+        let continuation = match &self.continuation {
+            Continuation::None => 0,
+            Continuation::Own(command) => size_of::<Command<Bound>>() as u128 + command_bytes(command),
+            Continuation::Chain(chain) => {
+                size_of::<BoundNode>() as u128 + node_bytes(&chain.top)
+                    + chain.nodes.capacity() as u128 * size_of::<Ast>() as u128
+                    + chain.nodes.iter().map(Ast::binding_bytes).sum::<u128>()
+            }
+        };
+        node_bytes(&self.root) + continuation
+    }
 }
 
 impl PartialEq for Ast {
@@ -476,17 +442,6 @@ pub(crate) enum LiteralError {
     Inexact,
 }
 
-/// The canonical source token of a number that reads back as the same `f64`: a
-/// whole number is its exact integer digits without a decimal point (`2`,
-/// `100000000000000000000`, never a saturated integer cast nor a shortened form the
-/// exact integer reading would reject), any other value its shortest decimal form.
-pub(crate) fn number_token(v: f64) -> String {
-    if v.fract() == 0.0 {
-        format!("{v:.0}")
-    } else {
-        format!("{v}")
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -564,12 +519,12 @@ mod tests {
         assert_eq!(ArgValue::Usize(14).as_usize(), 14);
         assert_eq!(ArgValue::I64(-1).as_i64(), -1);
         assert_eq!(ArgValue::F64(2.5).as_f64(), 2.5);
-        assert_eq!(ArgValue::TimeFrame(TimeFrame::Day1).as_time_frame(), TimeFrame::Day1);
+        assert_eq!(ArgValue::TimeFrame(volas_time::TimeFrame::Day1).as_time_frame(), volas_time::TimeFrame::Day1);
         assert_eq!(ArgValue::Usize(20).to_token(), "20");
         assert_eq!(ArgValue::I64(252).to_token(), "252");
         assert_eq!(ArgValue::F64(2.0).to_token(), "2");
         assert_eq!(ArgValue::F64(0.7).to_token(), "0.7");
         // A time frame renders as its canonical label, so `1W` and `1w` share one key.
-        assert_eq!(ArgValue::TimeFrame(TimeFrame::Week1).to_token(), "1w");
+        assert_eq!(ArgValue::TimeFrame(volas_time::TimeFrame::Week1).to_token(), "1w");
     }
 }

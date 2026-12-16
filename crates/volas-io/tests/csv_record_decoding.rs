@@ -1,8 +1,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::io::{self, Read};
 
-use volas_core::{datetime::epoch_text_to_ns, DataFrame, MemoryBudget, VolasError};
-use volas_io::{read_csv_table_from_reader, ReadCsvOptions};
+use volas_core::{datetime::{epoch_text_to_ns, EpochUnit}, DataFrame, MemoryBudget, Tz, VolasError};
+use volas_io::{read_csv_table_from_reader, DateParse, ReadCsvOptions};
 
 thread_local! {
     static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -48,28 +49,36 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, usize) {
 }
 
 #[test]
-fn epoch_rounding_is_exact_without_joining_digits() {
-    for (unit, tie) in [("ns", "2.5"), ("us", "0.0025"), ("ms", "0.0000025"), ("s", "0.0000000025")] {
+fn epoch_parsing_is_exact_without_joining_digits() {
+    for (unit, exact, sub_ns) in [
+        (EpochUnit::Nanoseconds, "2.", "2.5"),
+        (EpochUnit::Microseconds, "0.002", "0.0025"),
+        (EpochUnit::Milliseconds, "0.000002", "0.0000025"),
+        (EpochUnit::Seconds, "0.000000002", "0.0000000025"),
+    ] {
         for (sign, multiplier) in [("", 1), ("-", -1)] {
-            for (suffix, expected) in [("0", 2), ("1", 3)] {
-                let text = format!("{sign}{tie}{}{suffix}", "0".repeat(128 * 1024));
-                let (value, peak) = measure(|| epoch_text_to_ns(&text, unit));
-                assert_eq!(value.unwrap(), expected * multiplier);
-                assert_eq!(peak, 0, "epoch conversion allocated {peak} bytes");
-            }
+            let exact_text = format!("{sign}{exact}{}0", "0".repeat(128 * 1024));
+            let (value, peak) = measure(|| epoch_text_to_ns(&exact_text, unit));
+            assert_eq!(value.unwrap(), 2 * multiplier);
+            assert_eq!(peak, 0, "exact epoch conversion allocated {peak} bytes");
+
+            let lossy_text = format!("{sign}{sub_ns}{}1", "0".repeat(128 * 1024));
+            let (err, peak) = measure(|| epoch_text_to_ns(&lossy_text, unit));
+            assert!(matches!(err, Err(VolasError::PrecisionLoss(_))), "{err:?}");
+            assert!(peak < 2048, "epoch error allocated {peak} live bytes");
         }
     }
-    for (text, expected) in [
-        ("+15e-1", 2), ("-15e-1", -2), ("-.5", 0), ("2.499999999999999999999999999999999999999", 2),
-        ("9223372036854775807.4999", i64::MAX), ("-9223372036854775807.4999", i64::MIN + 1),
+    for text in [
+        "+15e-1", "-15e-1", "-.5", "2.499999999999999999999999999999999999999",
+        "9223372036854775807.4999", "-9223372036854775807.4999",
     ] {
-        assert_eq!(epoch_text_to_ns(text, "ns").unwrap(), expected);
+        assert!(matches!(epoch_text_to_ns(text, EpochUnit::Nanoseconds), Err(VolasError::PrecisionLoss(_))), "{text}");
     }
-    for text in ["9223372036854775807.5", "-9223372036854775807.5", "-9223372036854775808"] {
-        assert!(matches!(epoch_text_to_ns(text, "ns"), Err(VolasError::Overflow(_))));
+    for text in ["9223372036854775808", "-9223372036854775808"] {
+        assert!(matches!(epoch_text_to_ns(text, EpochUnit::Nanoseconds), Err(VolasError::Overflow(_))), "{text}");
     }
     for text in ["\u{1}🧪".repeat(64 * 1024), format!("9223372036854775808.{}", "0".repeat(128 * 1024))] {
-        let (error, peak) = measure(|| epoch_text_to_ns(&text, "ns"));
+        let (error, peak) = measure(|| epoch_text_to_ns(&text, EpochUnit::Nanoseconds));
         assert!(error.is_err());
         assert!(peak < 2048, "epoch error allocated {peak} live bytes");
     }
@@ -107,12 +116,14 @@ fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
     let ints = frame.column("integer").unwrap();
     assert!(!ints.is_valid(0));
     assert_eq!(&ints.as_i64().unwrap()[1..], &[i64::MIN, 7, 0]);
-    let floats = frame.column("float").unwrap().as_f64().unwrap();
+    let float_column = frame.column("float").unwrap();
+    let floats = float_column.as_f64().unwrap();
     assert_eq!(&floats[..3], &[1.25, f64::INFINITY, f64::NEG_INFINITY]);
-    assert!(floats[3].is_nan());
-    let mixed = frame.column("mixed").unwrap().as_f64().unwrap();
+    assert!(!float_column.is_valid(3));
+    let mixed_column = frame.column("mixed").unwrap();
+    let mixed = mixed_column.as_f64().unwrap();
     assert_eq!(mixed[0].to_bits(), (-0.0_f64).to_bits());
-    assert!(mixed[1].is_nan());
+    assert!(!mixed_column.is_valid(1));
     assert_eq!(&mixed[2..], &[1.5, 18_446_744_073_709_551_616.0]);
 
     let no_na = ReadCsvOptions { keep_default_na: false, ..Default::default() };
@@ -121,8 +132,13 @@ fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
         let input = format!("x\n 001 \n1.25\n{tail}\n");
         let frame = csv_frame(&input, CAP, &no_na).unwrap();
         let column = frame.column("x").unwrap();
-        assert_eq!(column.str_at(0), Some(" 001 "));
-        assert_eq!(column.str_at(2), Some(tail));
+        if tail == "nan" {
+            assert_eq!(&column.as_f64().unwrap()[..2], &[1.0, 1.25]);
+            assert!(column.is_valid(2) && column.get_f64(2).is_nan());
+        } else {
+            assert_eq!(column.str_at(0), Some(" 001 "));
+            assert_eq!(column.str_at(2), Some(tail));
+        }
     }
 
     for row in ["1234567\n-54321\n", "\"\"\n-54321\n", "\"\"\n-54321.5\n"] {
@@ -134,8 +150,12 @@ fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
     let prefix = format!("x\n{}", "12\n".repeat(4094));
     for (tail, typing_bytes) in [("no", 64 * 1024), ("12", 64 * 1024), (".5", 64 * 1024), (".5", 80 * 1024)] {
         let input = format!("{prefix}{tail}\n");
-        let mut table = read_csv_table_from_reader(input.as_bytes(), &options, MemoryBudget::with_cap(Some(CAP))).unwrap();
-        table.charge_option_bytes(1, u128::from(CAP - typing_bytes), "fixture bytes").unwrap();
+        let table = read_csv_table_from_reader(
+            input.as_bytes(),
+            &options,
+            MemoryBudget::with_cap(Some(typing_bytes)),
+        )
+        .unwrap();
         let result = table.into_frame(&[], None);
         match (tail, result) {
             ("no", Ok(frame)) => {
@@ -151,6 +171,110 @@ fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
                 assert!(message.contains("CSV integer values"));
             }
             (_, result) => panic!("unexpected CSV result for {tail} with {typing_bytes} bytes: {result:?}"),
+        }
+    }
+}
+
+struct ShortReads<'a> {
+    remaining: &'a [u8],
+    max_bytes: usize,
+}
+
+impl Read for ShortReads<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let limit = self.max_bytes.min(output.len());
+        self.remaining.read(&mut output[..limit])
+    }
+}
+
+#[test]
+fn quote_errors_report_the_start_of_the_record_across_reads() {
+    for max_bytes in [1, 2, 7, 8192] {
+        let read = |remaining: &[u8], has_header| {
+            let reader = ShortReads { remaining, max_bytes };
+            let opts = ReadCsvOptions { has_header, ..Default::default() };
+            read_csv_table_from_reader(reader, &opts, MemoryBudget::host_default())?
+                .into_frame(&[], None)
+        };
+        for (tail, reason) in [
+            ("\"unterminated\r\n", "unterminated quoted field"),
+            ("\"a\"junk\r\n", "unexpected byte after closing quote"),
+        ] {
+            let input = format!("\u{feff}\r\nx\r\n\"first\r\nvalid\"\r\n\r\n{tail}");
+            assert!(matches!(
+                read(input.as_bytes(), true),
+                Err(VolasError::Value(message))
+                    if message == format!("bad CSV record: record 3 (line 6): {reason}")
+            ));
+        }
+        for (has_header, context) in [(true, "header"), (false, "record")] {
+            let input = b"\r\n\"unclosed";
+            assert!(matches!(
+                read(input, has_header),
+                Err(VolasError::Value(message)) if message == format!(
+                    "bad CSV {context}: record 1 (line 2): unterminated quoted field"
+                )
+            ));
+        }
+
+        let frame = read(b"\xef\xbb\xbfx\r\n\"line 1\r\nline \"\"2\"\"\"\r\nbare\"quote\r\"last\"", true).unwrap();
+        let values = frame.column("x").unwrap();
+        assert_eq!(frame.height(), 3);
+        assert_eq!(values.str_at(0), Some("line 1\r\nline \"2\""));
+        assert_eq!(values.str_at(1), Some("bare\"quote"));
+        assert_eq!(values.str_at(2), Some("last"));
+        let empty = read(b"\xef\xbb\xbf", false).unwrap();
+        assert_eq!((empty.height(), empty.width()), (0, 0));
+    }
+}
+
+#[test]
+fn missing_markers_apply_after_record_boundaries_and_unescaping() {
+    let input = concat!(
+        "\u{feff}MISSING;t;e\r\n",
+        "\"MISS\"\"ING\";\"MISS\"\"ING\";\"MISS\"\"ING\"\r\n",
+        "\"line\r\n\"\"value\"\"\";1970-01-01T00:00:00.000000001Z;2\r\n",
+    );
+    let dates = [
+        ("t".to_owned(), DateParse::Text(Tz::Utc)),
+        ("e".to_owned(), DateParse::Epoch(EpochUnit::Nanoseconds)),
+    ];
+    for max_bytes in [1, 2, 7, 8192] {
+        for enabled in [false, true] {
+            let na_values = if enabled {
+                vec!["MISSING".into(), "MISS\"ING".into()]
+            } else {
+                Vec::new()
+            };
+            let options = ReadCsvOptions { delimiter: b';', na_values, ..Default::default() };
+            let read = |remaining: &[u8]| {
+                read_csv_table_from_reader(
+                    ShortReads { remaining, max_bytes },
+                    &options,
+                    MemoryBudget::host_default(),
+                )
+            };
+            let table = read(input.as_bytes()).unwrap();
+            assert_eq!(table.names(), &["MISSING", "t", "e"]);
+            let frame = table.into_frame(if enabled { &dates } else { &[] }, None).unwrap();
+            assert_eq!((frame.height(), frame.width()), (2, 3));
+            let text = frame.column("MISSING").unwrap();
+            assert_eq!(text.is_valid(0), !enabled);
+            assert_eq!(text.str_at(0), Some(if enabled { "" } else { "MISS\"ING" }));
+            assert_eq!(text.str_at(1), Some("line\r\n\"value\""));
+            if enabled {
+                for (name, ns) in [("t", 1), ("e", 2)] {
+                    let column = frame.column(name).unwrap();
+                    assert!(!column.is_valid(0) && column.is_valid(1));
+                    assert_eq!(column.as_datetime().unwrap(), &[0, ns]);
+                }
+            }
+            let wrong_width = format!("{input}only;two\r\n");
+            assert!(matches!(
+                read(wrong_width.as_bytes()),
+                Err(VolasError::Value(message))
+                    if message == "bad CSV record: record 4 (line 5): found 2 fields, expected 3"
+            ));
         }
     }
 }

@@ -1,13 +1,13 @@
 use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
-use volas_core::ColumnView;
+use volas_core::{FloatNaNMode, MemoryBudget};
 
 use super::{ColumnPlan, DType, PandasColumnPlan, PandasInspectCtx};
 
 #[test]
 fn native_nullable_materialization_uses_exact_byte_caps() {
-    Python::initialize();
+    crate::entry_budget::initialize();
     Python::attach(|py| {
         let pd = py.import("pandas").unwrap();
         let ctx = PandasInspectCtx::new(&pd).unwrap();
@@ -26,21 +26,21 @@ def make(dtype, rows, missing):
             c_str!("nullable_samples"),
         ).unwrap();
 
-        for (name, dtype, width, bitmap) in [
-            ("Int32", DType::I32, 4, true),
-            ("Int64", DType::I64, 8, true),
-            ("Float32", DType::F32, 4, false),
-            ("Float64", DType::F64, 8, false),
-            ("boolean", DType::Bool, 1, true),
+        for (name, dtype, width) in [
+            ("Int32", DType::I32, 4),
+            ("Int64", DType::I64, 8),
+            ("Float32", DType::F32, 4),
+            ("Float64", DType::F64, 8),
+            ("boolean", DType::Bool, 1),
         ] {
             for (rows, missing) in [(67u64, true), (67, false), (0, false)] {
                 let array = samples.call_method1("make", (name, rows, missing)).unwrap();
-                let inspect = || PandasColumnPlan::inspect(&ctx, &array, false).unwrap();
-                let validity_bound = if bitmap { rows.div_ceil(64) * 8 } else { 0 };
+                let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None, &MemoryBudget::host_default()).unwrap();
+                let validity_bound = rows.div_ceil(64) * 8;
                 let cap = rows * width + if missing { validity_bound } else { 0 };
-                let col = inspect().materialize(cap).unwrap();
+                let col = inspect().materialize(volas_core::MemoryBudget::with_cap(Some(cap)), None).unwrap();
                 if cap > 0 {
-                    let error = inspect().materialize(cap - 1).unwrap_err();
+                    let error = inspect().materialize(volas_core::MemoryBudget::with_cap(Some(cap - 1)), None).unwrap_err();
                     assert!(error.is_instance_of::<PyMemoryError>(py), "{name}: {error}");
                 }
                 let budget = inspect().budget();
@@ -49,12 +49,7 @@ def make(dtype, rows, missing):
                 assert_eq!(col.storage_bytes(), u128::from(cap), "{name}");
                 assert_eq!(col.dtype(), dtype);
                 assert_eq!(col.len() as u64, rows);
-                let validity = match col.view() {
-                    ColumnView::I32(_, validity) | ColumnView::I64(_, validity)
-                    | ColumnView::Bool(_, validity) => validity.bitmap(),
-                    _ => None,
-                };
-                assert_eq!(validity.is_some(), bitmap && missing, "{name}");
+                assert_eq!(col.validity().bitmap().is_some(), missing, "{name}");
                 for row in 0..col.len() {
                     let present = !missing || row != 65;
                     assert_eq!(col.is_valid(row), present, "{name} row {row}");
@@ -69,7 +64,7 @@ def make(dtype, rows, missing):
 
 #[test]
 fn missing_native_mask_is_refused_before_public_conversion() {
-    Python::initialize();
+    crate::entry_budget::initialize();
     Python::attach(|py| {
         let pd = py.import("pandas").unwrap();
         let ctx = PandasInspectCtx::new(&pd).unwrap();
@@ -92,17 +87,115 @@ arr.tolist = public_values
         ).unwrap();
         let array = samples.getattr("arr").unwrap();
         let calls = samples.getattr("calls").unwrap();
-        let inspect = || PandasColumnPlan::inspect(&ctx, &array, false).unwrap();
+        let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None, &MemoryBudget::host_default()).unwrap();
         let short = inspect();
         let enough = inspect();
         array.delattr("_mask").unwrap();
 
         let peak = (3 * crate::sequence::LIST_SLOT + 3 * (8 + 4) + 2 * 8) as u64;
         for (plan, cap) in [(short, peak - 1), (enough, peak)] {
-            let error = plan.build(cap).unwrap_err();
+            let error = plan.build(volas_core::MemoryBudget::with_cap(Some(cap)), None).unwrap_err();
             assert!(error.is_instance_of::<PyValueError>(py), "{error}");
             assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), "pandas masked array is missing its _mask buffer");
             assert_eq!(calls.len().unwrap(), 0);
         }
+    });
+}
+
+#[test]
+fn nullable_float_override_admits_a_bitmap_and_preserves_dense_nan_by_default() {
+    crate::entry_budget::initialize();
+    Python::attach(|py| {
+        let pd = py.import("pandas").unwrap();
+        let ctx = PandasInspectCtx::new(&pd).unwrap();
+        let module = PyModule::from_code(
+            py, c_str!(r#"
+import numpy as np
+import pandas as pd
+
+source = pd.arrays.FloatingArray(np.array([np.nan, np.inf], dtype=np.float32),
+                                 np.array([False, False]))
+"#), c_str!("nullable_nan.py"), c_str!("nullable_nan"),
+        ).unwrap();
+        let array = module.getattr("source").unwrap();
+        let inspect = |mode| PandasColumnPlan::inspect(&ctx, &array, false, mode, &MemoryBudget::host_default()).unwrap();
+
+        let dense = inspect(None).materialize(volas_core::MemoryBudget::with_cap(Some(8)), None).unwrap();
+        assert_eq!(dense.na_count(), 0);
+        assert_eq!(dense.nan_count(), 1);
+        let error = inspect(Some(FloatNaNMode::AsNA)).materialize(volas_core::MemoryBudget::with_cap(Some(15)), None).unwrap_err();
+        assert!(error.is_instance_of::<PyMemoryError>(py));
+        let masked = inspect(Some(FloatNaNMode::AsNA)).materialize(volas_core::MemoryBudget::with_cap(Some(16)), None).unwrap();
+        assert_eq!(masked.na_count(), 1);
+        assert_eq!(masked.nan_count(), 0);
+        assert_eq!(masked.get_f64(1), f64::INFINITY);
+    });
+}
+
+#[test]
+fn check_export_owns_the_complete_dtype_matrix() {
+    use crate::export_target::{check_export, ExportFamily};
+    use volas_core::VolasError;
+
+    for family in [
+        ExportFamily::Float,
+        ExportFamily::Integer,
+        ExportFamily::Bool,
+        ExportFamily::Instant,
+        ExportFamily::Duration,
+    ] {
+        assert!(matches!(
+            check_export(DType::Utf8, family),
+            Err(VolasError::DType(_))
+        ));
+    }
+    for family in [ExportFamily::Instant, ExportFamily::Duration] {
+        assert!(matches!(
+            check_export(DType::F64, family),
+            Err(VolasError::DType(_))
+        ));
+        assert!(matches!(
+            check_export(DType::F32, family),
+            Err(VolasError::DType(_))
+        ));
+        assert!(matches!(
+            check_export(DType::Bool, family),
+            Err(VolasError::DType(_))
+        ));
+    }
+    assert!(matches!(
+        check_export(DType::Datetime, ExportFamily::Duration),
+        Err(VolasError::DType(_))
+    ));
+    assert!(matches!(
+        check_export(DType::Datetime, ExportFamily::Bool),
+        Err(VolasError::DType(_))
+    ));
+    assert!(check_export(DType::Datetime, ExportFamily::Instant).is_ok());
+    assert!(check_export(DType::I64, ExportFamily::Instant).is_ok());
+    assert!(check_export(DType::Bool, ExportFamily::Bool).is_ok());
+}
+
+#[test]
+fn unchanged_arrow_source_propagates_its_allocation_failure() {
+    crate::entry_budget::initialize();
+    Python::attach(|py| {
+        let pd = py.import("pandas").unwrap();
+        let ctx = PandasInspectCtx::new(&pd).unwrap();
+        let fixture = PyModule::from_code(
+            py,
+            c_str!("import pandas as pd\nsource = pd.array(range(137), dtype='int64[pyarrow]')"),
+            c_str!("arrow_source.py"),
+            c_str!("arrow_source"),
+        ).unwrap();
+        let source = fixture.getattr("source").unwrap();
+        let budget = MemoryBudget::host_default();
+        let inspected = PandasColumnPlan::inspect(&ctx, &source, false, None, &budget).unwrap();
+        let (result, fired) = crate::entry_budget::refuse_next_layout(
+            137 * size_of::<i64>(), align_of::<i64>(), || inspected.build(budget, None),
+        );
+        assert!(fired);
+        assert!(result.unwrap_err().is_instance_of::<PyMemoryError>(py));
+        assert_eq!(source.get_item(136).unwrap().extract::<i64>().unwrap(), 136);
     });
 }

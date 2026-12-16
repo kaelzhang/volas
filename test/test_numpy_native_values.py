@@ -13,7 +13,7 @@ def test_na_elsewhere_preserves_lossless_valid_values(entry, dtype, filled):
     values = np.r_[2**53 + 1, 1767225600000000123,
                    rng.integers(2**53, 2**62, size=12)].astype('i8')
     kind = np.dtype(dtype).kind
-    fill = np.datetime64('NaT', 'ns') if kind == 'M' else np.timedelta64('NaT', 'ns') if kind == 'm' else 0
+    fill = {'M': np.datetime64('NaT', 'ns'), 'm': np.timedelta64('NaT', 'ns'), 'S': b'0', 'U': '0'}.get(kind, 0)
     kwargs = {'dtype': dtype, **({'na_value': fill} if filled else {})}
 
     def export(frame):
@@ -29,8 +29,8 @@ def test_na_elsewhere_preserves_lossless_valid_values(entry, dtype, filled):
     for missing_row in range(1, len(values)):
         mask = np.arange(len(values)) == missing_row
         sparse = DataFrame({'x': np.ma.array(values, mask=mask)})
-        if kind in 'iu' and not filled:
-            with pytest.raises(ValueError, match='missing'):
+        if kind in 'iuSU' and not filled:
+            with pytest.raises(TypeError, match='missing'):
                 export(sparse)
         else:
             got = export(sparse)

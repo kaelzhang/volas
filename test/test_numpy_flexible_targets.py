@@ -101,16 +101,33 @@ TEXT_CASES = [
 @pytest.mark.parametrize(("cells", "dtype", "kwargs", "expected"), TEXT_CASES)
 def test_series_text_target_matches_numpy_sequence_conversion(cells, dtype, kwargs, expected):
     series = DataFrame({"x": cells})["x"]
+    if None in cells and not kwargs:
+        with pytest.raises(TypeError, match="without na_value"):
+            series.to_numpy(dtype=dtype)
+        fill = b"None" if dtype == "S" else "None"
+        kwargs = {"na_value": fill}
+        expected = [fill if cell is None else cell for cell in expected]
     _assert_same(series.to_numpy(dtype=dtype, **kwargs), _reference(expected, dtype))
 
 
 @pytest.mark.parametrize(("cells", "dtype", "kwargs", "expected"), TEXT_CASES)
 def test_frame_text_target_matches_numpy_sequence_conversion(cells, dtype, kwargs, expected):
     frame = DataFrame({"x": cells, "y": ["w"] * len(cells)})
+    if None in cells and not kwargs:
+        with pytest.raises(TypeError, match="without na_value"):
+            frame.to_numpy(dtype=dtype)
+        if dtype == ">U8":
+            with pytest.raises(TypeError, match="without na_value"):
+                np.asarray(frame, dtype=dtype)
+        fill = b"None" if dtype == "S" else "None"
+        kwargs = {"na_value": fill}
+        expected = [fill if cell is None else cell for cell in expected]
     reference = _reference([[cell, "w"] for cell in expected], dtype)
     _assert_same(frame.to_numpy(dtype=dtype, **kwargs), reference)
-    if not kwargs and (None not in cells or dtype == ">U8"):
+    if not kwargs:
         _assert_same(np.asarray(frame, dtype=dtype), reference)
+    elif dtype == ">U8":
+        _assert_same(np.asarray(frame.fillna("None"), dtype=dtype), reference)
 
 
 @pytest.mark.parametrize("dtype", ["U", "S"])
@@ -122,7 +139,10 @@ def test_empty_text_target_matches_numpy_sequence_conversion(dtype):
 @pytest.mark.parametrize("dtype", ["U", "S"])
 def test_all_missing_text_target_matches_numpy_sequence_conversion(dtype):
     series = DataFrame({"x": ["a", None, None]})["x"].iloc[1:]
-    _assert_same(series.to_numpy(dtype=dtype), _reference([None, None], dtype))
+    with pytest.raises(TypeError, match="without na_value"):
+        series.to_numpy(dtype=dtype)
+    fill = b"None" if dtype == "S" else "None"
+    _assert_same(series.to_numpy(dtype=dtype, na_value=fill), _reference([None, None], dtype))
 
 
 def test_typed_source_keeps_numpy_dtype_sized_width():
@@ -133,10 +153,8 @@ def test_typed_source_keeps_numpy_dtype_sized_width():
 
 def test_generic_datetime_target_resolves_the_finest_spelled_unit():
     cells = ["2024-01-01", "2024-01-01T05", None]
-    result = DataFrame({"x": cells})["x"].to_numpy(dtype="M8")
-    reference = _reference(cells, "M8")
-    assert np.datetime_data(result.dtype) == np.datetime_data(reference.dtype) == ("h", 1)
-    _assert_same(result, reference)
+    with pytest.raises(TypeError, match="cannot convert a string column"):
+        DataFrame({"x": cells})["x"].to_numpy(dtype="M8")
 
 
 def test_generic_datetime_target_keeps_native_instant_units():
@@ -150,3 +168,20 @@ def test_fixed_width_non_native_byte_order_is_kept():
     result = DataFrame({"a": [1, 2]}).to_numpy(dtype=">i4")
     assert result.dtype.str == ">i4"
     assert result.ravel().tolist() == [1, 2]
+
+
+def test_frame_row_series_and_exec_use_the_same_inferred_text_target():
+    from volas import NA
+
+    frame = DataFrame({"x": [2, NA]})
+    row = frame.iloc[1]
+    dtype = np.array([2], dtype=np.int64).astype("U").dtype
+    outputs = (frame.to_numpy(dtype="U", na_value="missing"),
+               frame["x"].to_numpy(dtype="U", na_value="missing"),
+               frame.exec("x", dtype="U", na_value="missing"))
+    for result in outputs:
+        assert result.dtype == dtype
+        assert result.ravel().tolist() == ["2", "missing"]
+    result = row.to_numpy(dtype="U", na_value="missing")
+    assert result.dtype == dtype
+    assert result.ravel().tolist() == ["missing"]

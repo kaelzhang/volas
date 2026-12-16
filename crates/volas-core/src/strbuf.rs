@@ -41,6 +41,7 @@ impl StrBuffer {
 
     /// Build from borrowed slices after admitting total offset + UTF-8 bytes
     /// against the host's physical memory and reserving storage fallibly.
+    #[doc(hidden)]
     pub fn try_from_slices<'a>(iter: impl ExactSizeIterator<Item = &'a str> + Clone) -> Result<Self> {
         let count = iter.len();
         let data_bytes: u128 = iter.clone().map(|s| s.len() as u128).sum();
@@ -60,7 +61,7 @@ impl StrBuffer {
     ) -> Result<Self> {
         let offsets_len = count
             .checked_add(1)
-            .ok_or_else(|| crate::materialization::reservation_error(count, "string offsets"))?;
+            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
         let offsets = admitted.alloc_repeat(slot, 0i64, offsets_len)?;
         Ok(StrBuffer {
             offsets: Buffer::from_vec(offsets),
@@ -82,6 +83,7 @@ impl StrBuffer {
     /// (the Arrow format allows anything there), so when one is not valid UTF-8 the
     /// buffer is repacked with every missing cell as an empty span; a buffer that is
     /// already sound stays a zero-copy borrow.
+    #[doc(hidden)]
     pub fn try_from_buffers(
         offsets: Buffer<i64>,
         data: Buffer<u8>,
@@ -148,16 +150,19 @@ impl StrBuffer {
     }
 
     /// The raw offset / data buffers (for a zero-copy Arrow export).
+    #[doc(hidden)]
     #[inline]
     pub fn buffers(&self) -> (&Buffer<i64>, &Buffer<u8>) {
         (&self.offsets, &self.data)
     }
 
+    /// Number of strings stored in this buffer.
     #[inline]
     pub fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
 
+    /// Whether this buffer contains zero strings.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -181,6 +186,7 @@ impl StrBuffer {
     /// `i < self.len()`. The offsets are a structural invariant — monotonic with
     /// `offsets[len] == data.len()` — so `i < len` makes both offset reads and the
     /// `[s..e]` data span in bounds; only the redundant checks are elided.
+    #[doc(hidden)]
     #[inline]
     pub unsafe fn get_unchecked(&self, i: usize) -> &str {
         let off = self.offsets.as_slice();
@@ -217,11 +223,17 @@ impl StrBuffer {
     }
 
     /// Materialize owned `String`s (only where a `Vec<String>` is genuinely needed).
+    #[doc(hidden)]
     pub fn to_vec(&self) -> Vec<String> {
         self.iter().map(String::from).collect()
     }
 
+    pub(crate) fn allocated_bytes(&self) -> u128 {
+        self.offsets.allocated_bytes() + self.data.allocated_bytes()
+    }
+
     /// Exact offset + UTF-8 byte footprint of this buffer.
+    #[doc(hidden)]
     #[inline]
     pub fn storage_bytes(&self) -> u128 {
         (self.offsets.len() as u128)
@@ -230,6 +242,7 @@ impl StrBuffer {
     }
 
     /// Exact offset + UTF-8 byte footprint of materializing `[start, end)`.
+    #[doc(hidden)]
     #[inline]
     pub fn slice_bytes(&self, start: usize, end: usize) -> u128 {
         let off = self.offsets.as_slice();
@@ -255,11 +268,11 @@ impl StrBuffer {
 
     /// A contiguous sub-range `[start, end)` as a fresh `StrBuffer`, admitting
     /// total offset + UTF-8 bytes against host memory before reserving.
+    #[doc(hidden)]
     pub fn slice(&self, start: usize, end: usize) -> Result<StrBuffer> {
-        let count = end - start;
+        let count = crate::bounds::check_range(start, end, self.len(), "string buffer slice")?;
         let payload_bytes = self.slice_payload_bytes(start, end);
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
+        crate::materialization::with_single_admitted(
             "string bytes",
             count,
             crate::BufferKind::StrColumn {
@@ -269,11 +282,8 @@ impl StrBuffer {
                 spare_bytes: 0,
                 validity: crate::ValiditySpec::None,
             },
-        );
-        let mut admitted = plan.admit(&mut budget)?;
-        let out = self.slice_admitted(start, end, &mut admitted, slot)?;
-        admitted.finish();
-        Ok(out)
+            |admitted, slot| self.slice_admitted(start, end, admitted, slot),
+        )
     }
 
     /// A contiguous sub-range `[start, end)` redeemed from `admitted` under `slot`.
@@ -301,32 +311,30 @@ impl StrBuffer {
         let cells = self.len();
         let last = if replaces && cells > 0 { cells - 1 } else { cells };
         let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
-        self.offsets.is_reserved_from(last + 1, rows) && self.data.is_reserved_from(start, bytes)
+        !self.releases_empty_payload(rows, bytes, replaces)
+            && self.offsets.is_reserved_from(last + 1, rows)
+            && self.data.is_reserved_from(start, bytes)
     }
 
-    /// Bytes [`prepare_growth`](Self::prepare_growth) will require across offsets
-    /// and UTF-8 data (`0` when both buffers are already prepared).
-    pub(crate) fn growth_bytes(&self, rows: usize, bytes: usize, replaces: bool) -> Result<u128> {
-        let cells = self.len();
-        let last = if replaces && cells > 0 { cells - 1 } else { cells };
-        let offsets = self.offsets.growth_bytes(last + 1, rows)?;
-        let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
-        let data = self.data.growth_bytes(start, bytes)?;
-        Ok(offsets.saturating_add(data))
+    pub(crate) fn releases_empty_payload(&self, rows: usize, bytes: usize, replaces: bool) -> bool {
+        rows != 0 && bytes == 0 && !replaces && self.data.is_empty() && self.data.allocated_bytes() != 0
     }
 
     #[cfg(test)]
     pub(crate) fn prepare_growth(&mut self, rows: usize, bytes: usize, replaces: bool) -> Result<()> {
-        let needed = self.growth_bytes(rows, bytes, replaces)?;
+        let needed = crate::column::capacity::string_growth_layout(self, rows, bytes, replaces, false)?
+            .into_iter().map(|part| part.publication_bytes).sum();
         let mut budget = crate::MemoryBudget::host_default();
         let (plan, slot) = crate::MaterializationPlan::single(
             "column growth",
             self.len().saturating_add(rows),
             crate::BufferKind::Overhead { bytes: needed },
         );
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         self.prepare_growth_admitted(rows, bytes, replaces, &mut admitted, slot)?;
         admitted.finish();
+        scope.commit();
         Ok(())
     }
 
@@ -341,6 +349,10 @@ impl StrBuffer {
         let cells = self.len();
         let last = if replaces && cells > 0 { cells - 1 } else { cells };
         self.offsets.try_reserve_from_admitted(last + 1, rows, admitted, slot)?;
+        if self.releases_empty_payload(rows, bytes, replaces) {
+            self.data = Buffer::from_vec(Vec::new());
+            return Ok(());
+        }
         let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
         self.data.try_reserve_from_admitted(start, bytes, admitted, slot)
     }
@@ -354,6 +366,7 @@ impl StrBuffer {
     ///
     /// When a buffer cannot grow. The cells appended before then stay whole, and the
     /// offsets still end at the data's length (see [`Appending`]).
+    #[doc(hidden)]
     pub fn extend<S: AsRef<str>>(&mut self, items: impl IntoIterator<Item = S>) {
         let mut run = Appending { data: self.data.appender(), offsets: self.offsets.appender() };
         for s in items {
@@ -394,6 +407,7 @@ impl StrBuffer {
     /// leaves the old cell in place; the rest are writes no view but this one can see.
     /// The data is shortened last, so the end it gives back to other views is never
     /// one this rewrite still has to win.
+    #[doc(hidden)]
     pub fn set_last(&mut self, s: &str) {
         if let Err(error) = self.try_set_last(s) {
             panic!("{error}");
@@ -402,6 +416,7 @@ impl StrBuffer {
 
     /// Fallible form of [`Self::set_last`]: returns an error instead of panicking if
     /// reserving copy-on-write or payload growth fails.
+    #[doc(hidden)]
     pub fn try_set_last(&mut self, s: &str) -> Result<()> {
         let n = self.len();
         if n == 0 {
@@ -502,9 +517,10 @@ impl StrBufferBuilder {
     pub fn try_with_total(n: usize, data_bytes: u128) -> Result<Self> {
         let _offsets_len = n
             .checked_add(1)
-            .ok_or_else(|| crate::materialization::reservation_error(n, "string offsets"))?;
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
+            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+        let data_len = usize::try_from(data_bytes)
+            .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
+        crate::materialization::with_single_admitted(
             "string bytes",
             n,
             crate::BufferKind::StrColumn {
@@ -514,25 +530,23 @@ impl StrBufferBuilder {
                 spare_bytes: 0,
                 validity: crate::ValiditySpec::None,
             },
-        );
-        let mut admitted = plan.admit(&mut budget)?;
-        let data_len = usize::try_from(data_bytes)
-            .map_err(|_| crate::materialization::reservation_error(n, "string bytes"))?;
-        let builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
-        admitted.finish();
-        Ok(builder)
+            |admitted, slot| admitted.alloc_str_builder(slot, n, 0, data_len, 0),
+        )
     }
 
     pub(crate) fn try_with_capacities_admitted(n: usize, data_len: usize) -> Result<Self> {
         let offsets_len = n
             .checked_add(1)
-            .ok_or_else(|| crate::materialization::reservation_error(n, "string offsets"))?;
-        let refused = |e| VolasError::Memory(format!("cannot reserve {n} strings of {data_len} bytes: {e}"));
+            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
         let mut offsets = Vec::new();
-        offsets.try_reserve_exact(offsets_len).map_err(refused)?;
+        crate::materialization::reserve_row_storage(offsets_len, "string offsets", |count| {
+            offsets.try_reserve_exact(count)
+        })?;
         offsets.push(0);
         let mut data = Vec::new();
-        data.try_reserve_exact(data_len).map_err(refused)?;
+        crate::materialization::reserve_row_storage(data_len, "string bytes", |count| {
+            data.try_reserve_exact(count)
+        })?;
         Ok(StrBufferBuilder { offsets, data })
     }
     /// Reserve exactly `n` cells of `bytes` UTF-8 bytes, or fail — never abort — when
@@ -546,24 +560,13 @@ impl StrBufferBuilder {
         self.data.extend_from_slice(s.as_bytes());
         self.offsets.push(self.data.len() as i64);
     }
-    /// Append one cell after admitting the cumulative offset + UTF-8 byte total
-    /// against the host's physical memory and reserving growth fallibly.
+    /// Append one cell after admitting the doubling reallocation peak for both
+    /// offsets and UTF-8 bytes against the host's physical memory.
     #[inline]
     pub fn try_push(&mut self, s: &str) -> Result<()> {
-        let next_offsets = self
-            .offsets
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| crate::materialization::reservation_error(self.offsets.len(), "string offsets"))?;
-        let next_data = (self.data.len() as u128).saturating_add(s.len() as u128);
-        let total = (next_offsets as u128)
-            .saturating_mul(std::mem::size_of::<i64>() as u128)
-            .saturating_add(next_data);
-        crate::admit_bytes(next_offsets - 1, total, "string bytes")?;
-        crate::reserve_row_storage(1, "string offsets", |k| self.offsets.try_reserve(k))?;
-        crate::reserve_row_storage(s.len(), "string bytes", |k| self.data.try_reserve(k))?;
-        self.push(s);
-        Ok(())
+        let budget = crate::MemoryBudget::host_default();
+        let live_bytes = self.capacity_bytes();
+        self.try_push_in_budget(s, &budget, live_bytes)
     }
 
     /// Bytes reserved for the offsets and UTF-8 data, including spare capacity.
@@ -605,10 +608,14 @@ fn reserve_streaming<T>(
 ) -> Result<()> {
     let len = values.len();
     let required = len.checked_add(additional)
-        .ok_or_else(|| crate::materialization::reservation_error(additional, role))?;
+        .ok_or_else(|| crate::materialization::capacity_overflow(role))?;
     if required > values.capacity() {
-        let target = required.max(values.capacity().saturating_mul(2));
-        budget.check_transient(target, live_bytes + target as u128 * std::mem::size_of::<T>() as u128, role)?;
+        let target = crate::materialization::growth_capacity(values.capacity(), required);
+        budget.check_transient(
+            target,
+            live_bytes.saturating_add((target as u128).saturating_mul(std::mem::size_of::<T>() as u128)),
+            role,
+        )?;
         crate::reserve_row_storage(target - len, role, |n| values.try_reserve_exact(n))?;
     }
     Ok(())
@@ -752,15 +759,17 @@ mod tests {
                     validity: crate::ValiditySpec::None,
                 },
             );
-            let mut admitted = plan.admit(&mut budget)?;
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope)?;
             let out = StrBuffer::empty_cells_admitted(count, &mut admitted, slot)?;
             admitted.finish();
+            scope.commit();
             Ok(out)
         };
         let host = crate::host_memory();
         let over = usize::try_from(host / 8).unwrap();
         assert!(matches!(empty_cells(over), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-        assert!(matches!(empty_cells(usize::MAX), Err(VolasError::Memory(_))));
+        assert!(matches!(empty_cells(usize::MAX), Err(VolasError::Overflow(message)) if message.contains("capacity overflow")));
         assert!(empty_cells(0).unwrap().is_empty());
         assert_eq!(empty_cells(2).unwrap().to_vec(), vec![String::new(), String::new()]);
     }

@@ -1,11 +1,11 @@
 //! Compression and bounded-word reads for sliding [`WideSum`] expansions.
 
 use super::{
-    Wide, WideExpansion, WideSum, expansion_power, grow_product, grow_wide, grow_wide_prefix, normalized_wide_words,
-    product_words, try_normalized_wide_words, try_quotient_at_midpoint, try_quotient_estimate,
+    Wide, WideExpansion, WideSum, divide_partials, expansion_power, grow_product, grow_wide, grow_wide_prefix,
+    normalized_wide_words, product_words, try_normalized_wide_words,
 };
 use crate::ieee::{shift_wide_exp, two_sum};
-use crate::partials::{Partials, ordinary};
+use crate::partials::{INLINE_ONLY, ordinary};
 use crate::{SpillBudget, SpillExhausted};
 
 /// Compress whenever a sliding `WideSum` accumulates more than this many words.
@@ -16,62 +16,37 @@ pub(super) const COMPRESS_THRESHOLD: usize = 96;
 /// Number of top non-overlapping words combined by bounded O(1) reads.
 pub(super) const TOP_WORDS: usize = 4;
 
+/// Round a bounded finite expansion divided by an exact positive count.
+#[cold]
+pub(crate) fn compact_mean<const TERMS: usize>(terms: &[Wide], count: usize) -> Wide {
+    let divisor = count as f64;
+    let Some(top) = terms.last() else { return Wide::of(0.0); };
+    if terms.len() == 1 {
+        return Wide::new(top.significand / divisor, top.power);
+    }
+    let prefix = &terms[terms.len().saturating_sub(TOP_WORDS)..];
+    let words = normalized_wide_words(prefix, top.power);
+    let estimate = Wide::new(crate::ieee::mean_of_words(words, divisor), top.power);
+    let mut residual = [Wide::default(); TERMS];
+    residual[..terms.len()].copy_from_slice(terms);
+    let divisor = Wide::of(divisor);
+    let len = grow_compact_product(&mut residual, terms.len(), -estimate, divisor);
+    let Some(&error) = residual[..len].last() else { return estimate; };
+    let up = !error.is_negative();
+    let (significand, power) = estimate.parts();
+    let next = if up { significand.next_up() } else { significand.next_down() };
+    let gap = Wide::new((significand - next) * 0.5, power);
+    let len = grow_compact_product(&mut residual, len, gap, divisor);
+    let past_midpoint = residual[..len].last()
+        .map_or(significand.to_bits() & 1 != 0, |term| term.is_negative() != up);
+    if past_midpoint { Wide::new(next, power) } else { estimate }
+}
+
+
 impl WideSum {
-    /// Pre-reserve the expansion used by a bounded weighted window update.
-    pub fn try_weighted_window_sum() -> Result<Self, std::collections::TryReserveError> {
-        let mut sum = Self::default();
-        sum.try_reserve(Self::WEIGHTED_WINDOW_TERMS)?;
-        Ok(sum)
-    }
-
-    /// Include one full compact input expansion before compression runs.
-    pub const WEIGHTED_WINDOW_TERMS: usize = COMPRESS_THRESHOLD + 64 + 2;
-
-    /// Round a bounded finite expansion divided by an exact positive count.
-    #[cold]
-    pub(crate) fn compact_mean<const TERMS: usize>(&self, count: usize) -> Wide {
-        let terms = self.words_slice();
-        let divisor = count as f64;
-        let Some(top) = terms.last() else { return Wide::of(0.0); };
-        if terms.len() == 1 {
-            return Wide::new(top.significand / divisor, top.power);
-        }
-        let prefix = &terms[terms.len().saturating_sub(TOP_WORDS)..];
-        let words = normalized_wide_words(prefix, top.power);
-        let estimate = Wide::new(crate::ieee::mean_of_words(words, divisor), top.power);
-        let mut residual = [Wide::default(); TERMS];
-        residual[..terms.len()].copy_from_slice(terms);
-        let divisor = Wide::of(divisor);
-        let len = grow_compact_product(&mut residual, terms.len(), -estimate, divisor);
-        let Some(&error) = residual[..len].last() else { return estimate; };
-        let up = !error.is_negative();
-        let (significand, power) = estimate.parts();
-        let next = if up { significand.next_up() } else { significand.next_down() };
-        let gap = Wide::new((significand - next) * 0.5, power);
-        let len = grow_compact_product(&mut residual, len, gap, divisor);
-        let past_midpoint = residual[..len].last()
-            .map_or(significand.to_bits() & 1 != 0, |term| term.is_negative() != up);
-        if past_midpoint { Wide::new(next, power) } else { estimate }
-    }
-
     #[inline]
     pub fn add_bounded(&mut self, value: Wide) {
         ordinary(self.try_add_bounded(value))
-    }
-
-    #[cold]
-    pub fn add_float_product_bounded(&mut self, a: Wide, b: Wide) {
-        ordinary(self.try_add_float_product_bounded(a, b))
-    }
-
-    pub fn add_signed_sum(&mut self, other: &Self, sign: f64) {
-        ordinary(self.try_add_signed_sum(other, sign))
-    }
-
-    #[cold]
-    pub fn add_scaled_bounded(&mut self, other: &Self, factor: f64) {
-        ordinary(self.try_add_scaled(other, factor));
-        self.maybe_compress();
     }
 
     pub fn rounded_wide(&self) -> Wide {
@@ -86,34 +61,9 @@ impl WideSum {
         ordinary(self.try_csum_words())
     }
 
-    pub fn shifted_csum_words(&self, shift_exp: i32) -> (f64, f64) {
-        ordinary(self.try_shifted_csum_words(shift_exp))
-    }
-
     #[cold]
     pub fn divided_by_wide(&self, divisor: Wide) -> f64 {
         ordinary(self.try_divided_by_wide(divisor))
-    }
-
-    #[cold]
-    pub fn divided_by_exact_ref(&self, divisor: &Self) -> Option<f64> {
-        ordinary(self.try_divided_by_exact_ref(divisor))
-    }
-
-    #[cold]
-    pub fn comoment_wide_bounded(&self, a: &Self, b: &Self, count: f64) -> Wide {
-        ordinary(self.try_comoment_wide_bounded(a, b, count))
-    }
-
-    #[cold]
-    pub fn comoment_divided_by_wide(&self, a: &Self, b: &Self, count: f64, divisor: Wide) -> f64 {
-        if !divisor.significand.is_finite() || divisor.significand <= 0.0 {
-            return f64::NAN;
-        }
-        ordinary(self.certify_bounded_comoment(
-            a, b, count, |sum| sum.try_divided_by_wide(divisor),
-            |x, y| x.to_bits() == y.to_bits(),
-        ))
     }
 }
 
@@ -121,9 +71,8 @@ impl WideExpansion<'_> {
     /// Compress overlapping words into strictly increasing, non-overlapping
     /// order without changing the exact sum.
     pub fn compress(&mut self) {
-        while !is_strictly_nonoverlapping(&self.0) {
-            compress_pass(&mut self.0);
-        }
+        let len = compress_words(&mut self.0);
+        self.0.truncate(len);
     }
 
     #[inline(always)]
@@ -149,7 +98,29 @@ impl WideExpansion<'_> {
         Ok(())
     }
 
-    pub fn try_add_signed_sum(&mut self, other: &Self, sign: f64) -> Result<(), SpillExhausted> {
+    pub(crate) fn prepare_accumulation(
+        &mut self, value: Wide, factor: Option<Wide>,
+    ) -> Result<Option<Self>, SpillExhausted> {
+        let capacity = match factor {
+            Some(factor) => super::expansion::product_capacity(&mut self.0, value, factor),
+            None => super::expansion::single_capacity(&mut self.0, value),
+        };
+        Ok(self.0.stage_growth(capacity)?.map(Self))
+    }
+
+    pub(crate) fn commit_accumulation(
+        &mut self, growth: Option<Self>, value: Wide, factor: Option<Wide>,
+    ) {
+        if let Some(growth) = growth {
+            *self = growth;
+        }
+        match factor {
+            Some(factor) => self.try_add_float_product_bounded(value, factor),
+            None => self.try_add_bounded(value),
+        }.expect("prepared expansion capacity");
+    }
+
+    pub fn try_add_signed_sum(&mut self, other: &WideExpansion<'_>, sign: f64) -> Result<(), SpillExhausted> {
         for &word in &*other.0 {
             grow_wide(&mut self.0, Wide::new(word.significand * sign, word.power))?;
         }
@@ -164,8 +135,13 @@ impl WideExpansion<'_> {
     }
 
     /// Correctly rounded top value with its extended exponent.
-    pub(crate) fn try_rounded_wide(&self) -> Result<Wide, SpillExhausted> {
+    pub fn try_rounded_wide(&self) -> Result<Wide, SpillExhausted> {
         super::try_rounded_wide_words(&self.0, self.budget())
+    }
+
+    /// Correctly rounded float64 value.
+    pub fn try_rounded_value(&self) -> Result<f64, SpillExhausted> {
+        Ok(self.try_csum_words()?.0)
     }
 
     pub fn try_csum_words(&self) -> Result<(f64, f64, bool), SpillExhausted> {
@@ -183,7 +159,7 @@ impl WideExpansion<'_> {
         let power = expansion_power(&self.0);
         let (hi, lo, _) = try_normalized_wide_words(&self.0, power, self.budget())?;
         let delta = power.saturating_sub(i64::from(shift_exp));
-        let hi_val = shift_wide_exp(hi, delta);
+        let hi_val = shift_rounded(hi, lo, delta);
         if !hi_val.is_finite() {
             return Ok((hi_val, 0.0));
         }
@@ -198,8 +174,12 @@ impl WideExpansion<'_> {
     fn try_shifted_residual_words(&self, hi_val: f64, shift_exp: i32) -> Result<(f64, f64), SpillExhausted> {
         let mut rem = self.try_clone()?;
         rem.try_add_bounded(Wide::new(-hi_val, i64::from(shift_exp)))?;
-        let (rem_hi, rem_power) = rem.try_rounded_wide()?.parts();
-        let mut lo_val = shift_wide_exp(rem_hi, rem_power.saturating_sub(i64::from(shift_exp)));
+        if rem.0.is_empty() {
+            return Ok((hi_val, 0.0));
+        }
+        let rem_power = expansion_power(&rem.0);
+        let (rem_hi, rem_lo, _) = try_normalized_wide_words(&rem.0, rem_power, rem.budget())?;
+        let mut lo_val = shift_rounded(rem_hi, rem_lo, rem_power.saturating_sub(i64::from(shift_exp)));
         if hi_val + lo_val != hi_val {
             lo_val = f64::from_bits(lo_val.to_bits() - 1);
         }
@@ -226,9 +206,9 @@ impl WideExpansion<'_> {
             let anchor = terms[n - 3].power.min(top.power - 120) - 60;
             let sticky = Wide::new(1.0_f64.copysign(tail.significand), anchor);
             let compact = [sticky, terms[n - 3], terms[n - 2], terms[n - 1]];
-            return divide_slices(&compact, &[divisor], self.budget());
+            return divide_partials(&compact, &[divisor], self.budget());
         }
-        divide_slices(terms, &[divisor], self.budget())
+        divide_partials(terms, &[divisor], self.budget())
     }
 
     /// Divide by a positive exact expansion, compressing copies only if needed.
@@ -242,7 +222,7 @@ impl WideExpansion<'_> {
         } else {
             &divisor.0
         };
-        if div_terms.last().is_none_or(|word| word.significand <= 0.0) {
+        if div_terms.last().is_none_or(|word| !word.is_finite() || word.significand <= 0.0) {
             return Ok(None);
         }
         let num_buf;
@@ -255,7 +235,7 @@ impl WideExpansion<'_> {
         if num_terms.is_empty() {
             return Ok(Some(0.0));
         }
-        Ok(Some(divide_slices(num_terms, div_terms, self.budget())?))
+        Ok(Some(divide_partials(num_terms, div_terms, self.budget())?))
     }
 
     #[cold]
@@ -264,7 +244,7 @@ impl WideExpansion<'_> {
             a,
             b,
             count,
-            Self::try_rounded_wide,
+            |x| x.try_rounded_wide(),
             |x, y| x.parts().0.to_bits() == y.parts().0.to_bits() && x.parts().1 == y.parts().1,
         )
     }
@@ -275,7 +255,7 @@ impl WideExpansion<'_> {
         a: &Self,
         b: &Self,
         count: f64,
-        read: impl Fn(&Self) -> Result<T, SpillExhausted>,
+        read: impl Fn(&WideExpansion<'_>) -> Result<T, SpillExhausted>,
         same: impl Fn(T, T) -> bool,
     ) -> Result<T, SpillExhausted> {
         let len_max = self.0.len().max(a.0.len()).max(b.0.len());
@@ -333,6 +313,20 @@ impl WideExpansion<'_> {
     }
 }
 
+/// Single-round `(hi + lo) * 2^power` through `try_wide_csum_words` (which owns
+/// subnormal single-rounding via `shift_wide_exp_rounded`), using only 2 inline words.
+#[inline]
+fn shift_rounded(hi: f64, lo: f64, power: i64) -> f64 {
+    if hi == 0.0 || !hi.is_finite() || lo == 0.0 {
+        return shift_wide_exp(hi, power);
+    }
+    ordinary(super::try_wide_csum_words(
+        &[Wide::new(lo, power), Wide::new(hi, power)],
+        &INLINE_ONLY,
+    ))
+    .0
+}
+
 fn grow_compact_product(buffer: &mut [Wide], mut len: usize, a: Wide, b: Wide) -> usize {
     for term in product_words(a, b) {
         if !term.is_zero() {
@@ -347,12 +341,20 @@ fn grow_compact_product(buffer: &mut [Wide], mut len: usize, a: Wide, b: Wide) -
     len
 }
 
-fn compress_pass(words: &mut Partials<'_, Wide>) {
+pub(crate) fn compress_words(mut words: &mut [Wide]) -> usize {
+    while !is_strictly_nonoverlapping(words) {
+        let len = compress_pass(words);
+        words = &mut words[..len];
+    }
+    words.len()
+}
+
+fn compress_pass(words: &mut [Wide]) -> usize {
     words.sort_unstable_by(|a, b| {
         a.power.cmp(&b.power)
             .then_with(|| a.significand.abs().total_cmp(&b.significand.abs()))
     });
-    let Some(&last) = words.last() else { return; };
+    let Some(&last) = words.last() else { return 0; };
     // The descending pass emits at most one word per input. Its output fits
     // in the consumed suffix, so neither pass needs a second expansion.
     let mut q = last;
@@ -385,8 +387,7 @@ fn compress_pass(words: &mut Partials<'_, Wide>) {
         words[down] = q;
     }
     if down == words.len() {
-        words.clear();
-        return;
+        return 0;
     }
     let mut q = words[down];
     let mut up = 0;
@@ -414,11 +415,11 @@ fn compress_pass(words: &mut Partials<'_, Wide>) {
         words[up] = q;
         up += 1;
     }
-    words.truncate(up);
+    up
 }
 
 fn compressed_copy<'a>(
-    src: &WideExpansion<'_>, budget: Option<&'a SpillBudget>,
+    src: &WideExpansion<'_>, budget: &'a SpillBudget,
 ) -> Result<WideExpansion<'a>, SpillExhausted> {
     let mut copy = WideExpansion(src.0.try_clone_in(budget)?);
     copy.compress();
@@ -430,16 +431,6 @@ fn compressed_copy<'a>(
 pub(super) fn is_strictly_nonoverlapping(terms: &[Wide]) -> bool {
     terms.iter().all(|w| !w.is_zero())
         && terms.windows(2).all(|w| w[1].power.saturating_sub(w[0].power) >= 53)
-}
-
-#[cold]
-fn divide_slices(
-    terms: &[Wide], divisor: &[Wide], budget: Option<&SpillBudget>,
-) -> Result<f64, SpillExhausted> {
-    let top = terms[terms.len() - 1];
-    let estimate = try_quotient_estimate(terms, top.power, divisor, budget)?;
-    let mut residual = Partials::new(budget);
-    try_quotient_at_midpoint(terms, divisor, estimate, &mut residual)
 }
 
 fn top_slice(terms: &[Wide]) -> (&[Wide], Option<i64>) {
@@ -460,13 +451,13 @@ fn bounded_comoment_interval<'a>(
     a: &[Wide],
     b: &[Wide],
     count: f64,
-    budget: Option<&'a SpillBudget>,
+    budget: &'a SpillBudget,
 ) -> Result<Option<(WideExpansion<'a>, Option<i64>)>, SpillExhausted> {
     let (st, s_tail) = top_slice(s);
     let (at, a_tail) = top_slice(a);
     let (bt, b_tail) = top_slice(b);
     let c = Wide::of(count);
-    let mut partials = Partials::new(budget);
+    let mut partials = crate::partials::Partials::new(budget);
     for &w in st {
         grow_product(&mut partials, w, c)?;
     }

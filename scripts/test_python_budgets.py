@@ -5,6 +5,7 @@ its feature set and keeps the extension-module link mode.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -87,7 +88,7 @@ def build(env, target):
 
 
 def main():
-    target = Path('target/python-budget-tests').resolve()
+    target = Path(os.environ.get('CARGO_TARGET_DIR') or 'target/python-budget-tests').resolve()
     target.mkdir(parents=True, exist_ok=True)
     env = interpreter_environment()
     executable = build(env, target)

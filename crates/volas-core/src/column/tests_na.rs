@@ -31,11 +31,11 @@ fn na_is_valid_and_null_count() {
     assert!(c.is_valid(0) && !c.is_valid(1) && c.is_valid(2));
     assert_eq!(c.null_count(), 1);
     // float -> NaN, datetime -> NaT (i64::MIN), str -> never missing
-    let f = Column::f64(vec![1.0, f64::NAN]);
-    assert!(!f.is_valid(1) && f.null_count() == 1);
-    let f32c = Column::f32(vec![1.0, f32::NAN]);
-    assert!(!f32c.is_valid(1) && f32c.null_count() == 1);
-    let d = Column::datetime(vec![i64::MIN, 5]);
+    let f = nullable_f64([Some(1.0), Some(f64::NAN), None]);
+    assert!(f.is_valid(1) && f.get_f64(1).is_nan() && !f.is_valid(2) && f.null_count() == 1);
+    let f32c = nullable_f32([Some(1.0), Some(f32::NAN), None]);
+    assert!(f32c.is_valid(1) && f32c.get_f64(1).is_nan() && !f32c.is_valid(2) && f32c.null_count() == 1);
+    let d = { let values = vec![i64::MIN, 5]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() };
     assert!(!d.is_valid(0) && d.is_valid(1) && d.null_count() == 1);
     let s = Column::str(vec!["a".into()]);
     assert!(s.is_valid(0) && s.null_count() == 0);
@@ -46,29 +46,29 @@ fn na_is_valid_and_null_count() {
 #[test]
 fn na_reductions_skip_missing() {
     let c = na_i64(&[1, 0, 3], &[true, false, true]); // 1, NA, 3
-    assert_eq!(c.sum().unwrap(), Scalar::I64(4));
-    assert_eq!(c.prod().unwrap(), Scalar::I64(3));
-    assert_eq!(c.extreme(false), Scalar::I64(1));
-    assert_eq!(c.extreme(true), Scalar::I64(3));
+    assert_eq!(c.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(4));
+    assert_eq!(c.reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(3));
+    assert_eq!(c.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(1));
+    assert_eq!(c.reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(3));
     // all-NA int -> NaN
-    assert!(matches!(na_i64(&[0, 0], &[false, false]).extreme(true), Scalar::F64(x) if x.is_nan()));
+    assert!(matches!(na_i64(&[0, 0], &[false, false]).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::NA(DType::I64)));
     // i32 / bool skip NA, promote to i64
     let i = Column::i32_masked(
         vec![5, 0, 7],
         Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
-    assert_eq!(i.sum().unwrap(), Scalar::I64(12));
-    assert_eq!(i.extreme(false), Scalar::I32(5));
+    assert_eq!(i.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(12));
+    assert_eq!(i.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I32(5));
     let b = Column::bool_masked(
         vec![true, false, false],
         Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
-    assert_eq!(b.sum().unwrap(), Scalar::I64(1)); // present trues: pos0
-    assert_eq!(b.extreme(true), Scalar::Bool(true)); // any present
-    assert_eq!(b.extreme(false), Scalar::Bool(false)); // all present (true && false)
+    assert_eq!(b.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(1)); // present trues: pos0
+    assert_eq!(b.reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::Bool(true)); // any present
+    assert_eq!(b.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::Bool(false)); // all present (true && false)
     assert!(matches!(
-        Column::bool_masked(vec![false], Validity::from_valid_iter(1, [false]).unwrap()).extreme(true),
-        Scalar::F64(x) if x.is_nan()
+        Column::bool_masked(vec![false], Validity::from_valid_iter(1, [false]).unwrap()).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(),
+        Scalar::NA(DType::Bool)
     ));
     // the f64-funnel (mean / std / …) skips NA because to_f64_vec maps it to
     // NaN: here the present values are 1 and 3.
@@ -184,30 +184,22 @@ fn na_binary_and_select_propagate() {
     );
     // select carries the chosen side's validity
     let other = na_i64(&[9, 9, 9], &[true, true, true]);
-    let r = a.select(&[true, true, false], &other, DType::I64).unwrap();
+    let r = select_aligned(&a, &[true, true, false], &other).unwrap();
     assert_na(&r, &[1.0, f64::NAN, 9.0]);
     // bool select target carries validity too
-    let rb = bt
-        .select(
-            &[true, true, false],
-            &Column::bool(vec![false, false, false]),
-            DType::Bool,
-        )
+    let rb = select_aligned(&bt, &[true, true, false], &Column::bool(vec![false, false, false]))
         .unwrap();
     assert_eq!(rb.dtype(), DType::Bool);
     assert_na(&rb, &[1.0, f64::NAN, 0.0]);
-    // as_i32_vec's NA-placeholder branch: an i32 target with an f64 fill whose
-    // NaN is selected becomes NA (value 0, masked).
+    // An aligned float replacement promotes the integer source and preserves valid NaN.
     let i32c = Column::i32(vec![1, 2, 3]);
-    let r32 = i32c
-        .select(
-            &[true, false, false],
-            &Column::f64(vec![9.0, f64::NAN, 9.0]),
-            DType::I32,
-        )
+    let r32 = select_aligned(&i32c, &[true, false, false], &Column::f64(vec![9.0, f64::NAN, 9.0]))
         .unwrap();
-    assert_eq!(r32.dtype(), DType::I32);
-    assert_na(&r32, &[1.0, f64::NAN, 9.0]);
+    assert_eq!(r32.dtype(), DType::F64);
+    assert!((0..3).all(|i| r32.is_valid(i)));
+    assert_eq!(r32.get_f64(0), 1.0);
+    assert!(r32.get_f64(1).is_nan());
+    assert_eq!(r32.get_f64(2), 9.0);
 }
 
 #[test]
@@ -232,7 +224,7 @@ fn na_shift_and_diff() {
     assert_na(&b.shift(1).unwrap(), &[f64::NAN, 1.0, 0.0]);
     // datetime gap = NaT; str degrades to an all-missing float column
     assert_na(
-        &Column::datetime(vec![10, 20, 30]).shift(1).unwrap(),
+        &Column::datetime(vec![10, 20, 30]).unwrap().shift(1).unwrap(),
         &[f64::NAN, 10.0, 20.0],
     );
     assert_na(
@@ -271,9 +263,9 @@ fn na_shift_and_diff() {
     );
     // bool / str / datetime diff raises (bool-bool subtraction unsupported;
     // str/datetime not numeric / a datetime difference is a timedelta, not f64).
-    assert!(Column::bool(vec![true, false, true]).diff(1).is_err());
+    assert_eq!(Column::bool(vec![true, false, true]).diff(1).unwrap(), Column::bool_from_options([None, Some(true), Some(true)]));
     assert!(Column::str(vec!["a".into(), "b".into()]).diff(1).is_err());
-    assert!(Column::datetime(vec![10, 25, 30]).diff(1).is_err());
+    assert!(Column::datetime(vec![10, 25, 30]).unwrap().diff(1).is_err());
 }
 
 #[test]
@@ -305,51 +297,58 @@ fn na_take_slice_append_preserve_validity() {
     assert_eq!(b.len(), 69);
 }
 
+fn fill_missing_cells(source: &Column, replacement: &Column) -> crate::Result<Column> {
+    use super::selection::{Keep, Replacement, Selection};
+    Selection::new(source, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(replacement))?
+        .execute(&mut crate::MemoryBudget::host_default())
+}
+
 #[test]
-fn na_fillna() {
-    // keep dtype when the fill fits; promote int -> float on a non-integral fill
+fn a_typed_fill_preserves_or_promotes_numeric_dtype_and_requires_boolean_values() {
     let c = na_i64(&[1, 0, 3], &[true, false, true]);
-    assert_eq!(c.fillna(9.0).unwrap().dtype(), DType::I64);
-    assert_na(&c.fillna(9.0).unwrap(), &[1.0, 9.0, 3.0]);
-    assert_eq!(c.fillna(2.5).unwrap().dtype(), DType::F64);
-    assert_na(&c.fillna(2.5).unwrap(), &[1.0, 2.5, 3.0]);
-    let i32c = Column::i32_masked(
-        vec![1, 0, 3],
-        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
-    );
-    assert_eq!(i32c.fillna(9.0).unwrap().dtype(), DType::I32);
-    assert_na(&i32c.fillna(9.0).unwrap(), &[1.0, 9.0, 3.0]);
-    assert_eq!(i32c.fillna(2.5).unwrap().dtype(), DType::F64);
-    // bool: a 0/1 fill keeps bool, else promote to float
-    let bc = Column::bool_masked(
-        vec![true, false, false],
-        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
-    );
-    assert_eq!(bc.fillna(1.0).unwrap().dtype(), DType::Bool);
-    assert_na(&bc.fillna(1.0).unwrap(), &[1.0, 1.0, 0.0]);
-    assert_eq!(bc.fillna(5.0).unwrap().dtype(), DType::F64);
-    // float fill; a dense column is cloned unchanged
-    assert_na(
-        &Column::f64(vec![1.0, f64::NAN]).fillna(0.0).unwrap(),
-        &[1.0, 0.0],
-    );
-    assert_na(
-        &Column::f32(vec![1.0, f32::NAN]).fillna(0.0).unwrap(),
-        &[1.0, 0.0],
-    );
-    assert_eq!(
-        Column::i64(vec![1, 2]).fillna(9.0).unwrap(),
-        Column::i64(vec![1, 2])
-    );
-    // a numeric fill on a non-numeric column (str / datetime) is rejected, not
-    // silently funneled through f64 (which corrupted strings / lost the dtype)
-    assert!(Column::datetime(vec![i64::MIN, 20]).fillna(9.0).is_err());
-    assert!(Column::str_masked(
-        vec!["a".into(), String::new()],
-        Validity::from_valid_iter(2, [true, false]).unwrap()
-    )
-    .fillna(0.0)
-    .is_err());
+    let int = fill_missing_cells(&c, &Column::i64(vec![9])).unwrap();
+    assert_eq!(int.dtype(), DType::I64);
+    assert_na(&int, &[1.0, 9.0, 3.0]);
+    let fractional = fill_missing_cells(&c, &Column::f64(vec![2.5])).unwrap();
+    assert_eq!(fractional.dtype(), DType::F64);
+    assert_na(&fractional, &[1.0, 2.5, 3.0]);
+
+    let mask = || Validity::from_valid_iter(3, [true, false, true]).unwrap();
+    let i32c = Column::i32_masked(vec![1, 0, 3], mask());
+    let int = fill_missing_cells(&i32c, &Column::i32(vec![9])).unwrap();
+    assert_eq!(int.dtype(), DType::I32);
+    assert_na(&int, &[1.0, 9.0, 3.0]);
+    assert_eq!(fill_missing_cells(&i32c, &Column::f64(vec![2.5])).unwrap().dtype(), DType::F64);
+
+    for (source, dtype) in [(&c, DType::I64), (&i32c, DType::I32)] {
+        let integral = fill_missing_cells(source, &Column::f64(vec![9.0])).unwrap();
+        assert_eq!(integral.dtype(), dtype);
+        assert_na(&integral, &[1.0, 9.0, 3.0]);
+    }
+
+    let bc = Column::bool_masked(vec![true, false, false], mask());
+    let filled = fill_missing_cells(&bc, &Column::bool(vec![true])).unwrap();
+    assert_eq!(filled.dtype(), DType::Bool);
+    assert_na(&filled, &[1.0, 1.0, 0.0]);
+    for value in [1.0, 5.0] {
+        assert!(matches!(fill_missing_cells(&bc, &Column::f64(vec![value])), Err(VolasError::DType(_))));
+    }
+
+    assert_na(&fill_missing_cells(
+        &nullable_f64([Some(1.), None]), &Column::f64(vec![0.0]),
+    ).unwrap(), &[1.0, 0.0]);
+    assert_na(&fill_missing_cells(
+        &nullable_f32([Some(1.), None]), &Column::f32(vec![0.0]),
+    ).unwrap(), &[1.0, 0.0]);
+    let dense = Column::i64(vec![1, 2]);
+    assert_eq!(fill_missing_cells(&dense, &Column::i64(vec![9])).unwrap(), dense);
+
+    let short_mask = || Validity::from_valid_iter(2, [false, true]).unwrap();
+    let datetime = Column::datetime_with(vec![i64::MIN, 20], short_mask()).unwrap();
+    let strings = Column::str_masked(vec![String::new(), "a".into()], short_mask());
+    for source in [datetime, strings] {
+        assert!(matches!(fill_missing_cells(&source, &Column::f64(vec![9.0])), Err(VolasError::DType(_))));
+    }
 }
 
 #[test]
@@ -361,7 +360,7 @@ fn scatter_preserves_validity() {
     assert_eq!(r.dtype(), DType::I64);
     assert!(r.is_valid(0) && !r.is_valid(1) && r.is_valid(2)); // 9, NA, 3
                                                                // writing NaN marks the position NA and keeps int (no f64 upcast)
-    let r2 = c.scattered(&[2], &Column::f64(vec![f64::NAN])).unwrap();
+    let r2 = c.scattered(&[2], &nullable_f64([None])).unwrap();
     assert_eq!(r2.dtype(), DType::I64);
     assert!(r2.is_valid(0) && !r2.is_valid(1) && !r2.is_valid(2));
     // bool keeps its validity too
@@ -396,7 +395,7 @@ fn write_rows_copies_a_shared_full_bitmap_word() {
     let present = std::array::from_fn::<_, 65, _>(|row| row != 0);
     let snapshot = na_i64(&[7; 65], &present);
     let mut column = snapshot.clone();
-    column.write_rows(0, &Column::i64(vec![9])).unwrap();
+    column.write_rows(0, &Column::i64(vec![9]), &crate::MemoryBudget::host_default()).unwrap();
 
     let mut expected = [7.0; 65];
     expected[0] = 9.0;
@@ -408,18 +407,16 @@ fn write_rows_copies_a_shared_full_bitmap_word() {
 #[test]
 fn na_of_and_select_edge_arms() {
     // `na_of` (the where/mask default `other`) for the remaining dtypes
-    assert!(matches!(Column::na_of(DType::F32, 2).unwrap(), Column { data: ColumnData::F32(_) }));
+    assert_eq!(Column::na_of(DType::F32, 2).unwrap().dtype(), DType::F32);
     let i32na = Column::na_of(DType::I32, 2).unwrap();
     assert!(i32na.dtype() == DType::I32 && !i32na.is_valid(0) && !i32na.is_valid(1));
     let bna = Column::na_of(DType::Bool, 2).unwrap();
     assert!(bna.dtype() == DType::Bool && !bna.is_valid(0));
     // `select` errors when the str / datetime arm gets a mismatched `other`
     let cond = vec![true, false];
-    assert!(Column::str(vec!["a".into(), "b".into()])
-        .select(&cond, &Column::i64(vec![0, 0]), DType::Utf8)
+    assert!(select_aligned(&Column::str(vec!["a".into(), "b".into()]), &cond, &Column::i64(vec![0, 0]))
         .is_err());
-    assert!(Column::datetime(vec![1, 2])
-        .select(&cond, &Column::i64(vec![0, 0]), DType::Datetime)
+    assert!(select_aligned(&Column::datetime(vec![1, 2]).unwrap(), &cond, &Column::i64(vec![0, 0]))
         .is_err());
 }
 
@@ -439,15 +436,15 @@ fn na_fill_dir() {
     );
     assert_na(&bc.fill_dir(true).unwrap(), &[1.0, 1.0, 1.0]);
     assert_na(
-        &Column::f64(vec![1.0, f64::NAN, 3.0]).fill_dir(true).unwrap(),
+        &nullable_f64([Some(1.), None, Some(3.)]).fill_dir(true).unwrap(),
         &[1.0, 1.0, 3.0],
     );
     assert_na(
-        &Column::f32(vec![1.0, f32::NAN]).fill_dir(true).unwrap(),
+        &nullable_f32([Some(1.), None]).fill_dir(true).unwrap(),
         &[1.0, 1.0],
     );
     assert_na(
-        &Column::datetime(vec![i64::MIN, 20]).fill_dir(false).unwrap(),
+        &{ let values = vec![i64::MIN, 20]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }.fill_dir(false).unwrap(),
         &[20.0, 20.0],
     );
     assert_eq!(
@@ -504,7 +501,7 @@ fn append_na_pads_dtype_preserving() {
     let mut s = Column::str(vec!["a".into()]);
     s.append_na(1);
     assert!(s.is_valid(0) && !s.is_valid(1) && s.dtype() == DType::Utf8);
-    let mut d = Column::datetime(vec![100]);
+    let mut d = Column::datetime(vec![100]).unwrap();
     d.append_na(1);
     assert!(d.is_valid(0) && !d.is_valid(1)); // NaT sentinel
     let mut f = Column::f64(vec![1.0]);
@@ -567,8 +564,10 @@ fn na_cast_int_bool_carries_validity() {
     assert_na(&b.cast(DType::I32).unwrap(), &[1.0, f64::NAN, 0.0]);
     // a present out-of-range i64 -> i32 errors (a missing one never does)
     assert!(Column::i64(vec![3_000_000_000]).cast(DType::I32).is_err());
-    // f32 -> bool carries NaN as missing rather than truthy
-    assert_na(&Column::f32(vec![1.0, 0.0, f32::NAN]).cast(DType::Bool).unwrap(), &[1.0, 0.0, f64::NAN]);
+    let float_nan = nullable_f32([Some(1.0), Some(0.0), Some(f32::NAN), None]);
+    assert!(matches!(float_nan.cast(DType::Bool), Err(VolasError::InvalidCastValue(_))));
+    let float = nullable_f32([Some(1.0), Some(0.0), Some(f32::INFINITY), None]);
+    assert_eq!(float.cast(DType::Bool).unwrap(), Column::bool_from_options([Some(true), Some(false), Some(true), None]));
 }
 
 #[test]
@@ -603,14 +602,15 @@ fn na_str_carries_validity() {
 
 #[test]
 fn truth_values_carry_validity() {
-    // validity-aware truth rule: a NaN / NA is never a present truth value, whatever its payload
+    // validity-aware truth rule: an NA cell is never a present truth value, whatever its payload;
+    // a valid float NaN follows Python truthiness (`bool(float('nan')) is True`).
     let f = Column::f64(vec![f64::NAN, 0.0, 2.0]);
-    assert_eq!((0..3).map(|i| f.truth_at(i)).collect::<Vec<_>>(), [None, Some(false), Some(true)]);
+    assert_eq!((0..3).map(|i| f.truth_at(i)).collect::<Vec<_>>(), [Some(true), Some(false), Some(true)]);
     let i = Column::i64_masked(vec![7, 0], Validity::from_valid_iter(2, [false, true]).unwrap());
     assert_eq!(i.not().unwrap(), Column::i64_masked(vec![0, -1], Validity::from_valid_iter(2, [false, true]).unwrap()));
     let s = Column::str(vec![String::new(), "x".into()]);
     assert_eq!((s.truth_at(0), s.truth_at(1)), (Some(false), Some(true)));
-    assert_eq!(Column::datetime(vec![i64::MIN, 5]).truth_at(0), None);
+    assert_eq!({ let values = vec![i64::MIN, 5]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }.truth_at(0), None);
     let t = Column::bool(vec![true, false, true]);
     let dtype_error = |result| {
         assert!(matches!(result, Err(VolasError::DType(message))
@@ -640,9 +640,8 @@ fn na_of_and_repeat_first_admit_combined_bytes_across_all_dtypes() {
         assert_eq!((zero.dtype(), zero.len(), zero.null_count()), (dtype, 0, 0));
         let two = Column::na_of(dtype, 2).unwrap();
         assert_eq!((two.dtype(), two.len(), two.null_count()), (dtype, 2, 2));
-        for huge in [over_u8, usize::MAX] {
-            assert!(matches!(Column::na_of(dtype, huge), Err(VolasError::Memory(m)) if m.contains("physical memory")), "{dtype} {huge}");
-        }
+        assert!(matches!(Column::na_of(dtype, over_u8), Err(VolasError::Memory(m)) if m.contains("physical memory")), "{dtype} {over_u8}");
+        assert!(matches!(Column::na_of(dtype, usize::MAX), Err(VolasError::Overflow(m)) if m == "cannot reserve missing column values: capacity overflow"), "{dtype}");
     }
     // Nullable value + validity combined bytes: values alone fit host_memory(), validity pushes past it.
     assert!(matches!(Column::na_of(DType::I64, exact_i64), Err(VolasError::Memory(m)) if m.contains("physical memory")));
@@ -668,4 +667,100 @@ fn empty_string_scatter_preserves_destination_storage() {
 
     assert_eq!(column.storage_identity(), storage);
     assert!(column.equals(&Column::str(vec!["original".to_owned()])));
+}
+
+#[test]
+fn arith_missing_scalar_preserves_result_dtype_and_plan_width() {
+    let i32_col = Column::i32(vec![1, 2, 3]);
+    let na_i32 = Column::na_of(DType::I32, 1).unwrap();
+    let na_f64 = Column::na_of(DType::F64, 1).unwrap();
+
+    // True division of int32 by missing scalar yields float64, not int32.
+    let mut budget = MemoryBudget::host_default();
+    let div_out = i32_col
+        .arith_in_budget(Operand::Cell { cell: &na_i32, reflected: false }, ArithOp::Div, &mut budget)
+        .unwrap();
+    assert_eq!(div_out.dtype(), DType::F64);
+    assert_eq!(div_out.len(), 3);
+    assert_eq!(div_out.na_count(), 3);
+
+    // Reflected division of missing scalar by int32 also yields float64.
+    let rdiv_out = i32_col
+        .arith_in_budget(Operand::Cell { cell: &na_i32, reflected: true }, ArithOp::Div, &mut budget)
+        .unwrap();
+    assert_eq!(rdiv_out.dtype(), DType::F64);
+    assert_eq!(rdiv_out.na_count(), 3);
+
+    // Addition of int32 with missing float64 cell promotes to float64 and
+    // plans memory for the wider float64 result rather than int32.
+    let add_op = ColumnOp::Arith {
+        op: ArithOp::Bin(BinOp::Add),
+        rhs: Operand::Cell { cell: &na_f64, reflected: false }.shape(),
+    };
+    let action = plan_column_op(&i32_col, add_op);
+    assert_eq!(action.persistent_bytes(), Column::na_buffer_kind(DType::F64, 3).bytes());
+    let add_out = i32_col
+        .arith_in_budget(Operand::Cell { cell: &na_f64, reflected: false }, ArithOp::Bin(BinOp::Add), &mut budget)
+        .unwrap();
+    assert_eq!(add_out.dtype(), DType::F64);
+    assert_eq!(add_out.na_count(), 3);
+}
+
+#[test]
+fn fillna_rejects_non_numeric_columns_even_without_missing_cells() {
+    let text = Column::str(vec!["a".to_owned(), "b".to_owned()]);
+    assert!(matches!(fill_missing_cells(&text, &Column::f64(vec![0.0])), Err(VolasError::DType(_))));
+
+    let stamps = Column::datetime(vec![1_000, 2_000]).unwrap();
+    assert!(matches!(fill_missing_cells(&stamps, &Column::f64(vec![0.0])), Err(VolasError::DType(_))));
+}
+
+#[test]
+fn cumulative_raise_waits_until_a_nan_participates_in_an_emitted_prefix() {
+    let options = crate::ReductionOptions {
+        skipna: true, min_count: 3, nan_policy: crate::NanPolicy::Raise,
+    };
+    let mut budget = crate::MemoryBudget::with_cap(Some(4096));
+    for operation in [crate::Reduction::Sum, crate::Reduction::Prod, crate::Reduction::Min, crate::Reduction::Max] {
+        let below = nullable_f64([Some(7.0), Some(f64::NAN), None]);
+        let out = below.cumulatively_reduce(operation, options, &mut budget).unwrap();
+        assert_eq!(out.null_count(), 3);
+        let before = budget.committed();
+        let qualifies = nullable_f64([Some(7.0), Some(f64::NAN), Some(8.0)]);
+        assert!(matches!(
+            qualifies.cumulatively_reduce(operation, options, &mut budget),
+            Err(crate::VolasError::Value(message)) if message == "reduction input contains NaN",
+        ));
+        assert_eq!(budget.committed(), before);
+        let blocked = nullable_f64([None, Some(f64::NAN), Some(8.0), Some(9.0)]);
+        let strict = crate::ReductionOptions { skipna: false, ..options };
+        assert_eq!(blocked.cumulatively_reduce(operation, strict, &mut budget).unwrap().null_count(), 4);
+    }
+}
+
+#[test]
+fn all_numeric_and_endpoint_folds_defer_nan_until_their_count_qualifies() {
+    let values = nullable_f64([Some(5.0), Some(f64::NAN), None, Some(7.0)]);
+    for op in [CombineOp::Sum, CombineOp::Min, CombineOp::Max, CombineOp::Keep, CombineOp::Replace] {
+        let below = crate::ReductionOptions {
+            skipna: true, min_count: 3, nan_policy: crate::NanPolicy::Raise,
+        };
+        assert!(!values.reduce_selection(op, &[0, 1], below).unwrap().is_valid(0));
+        assert!(matches!(values.reduce_selection(op, &[0, 1, 3], below),
+            Err(crate::VolasError::Value(message)) if message == "reduction input contains NaN"));
+        let strict = crate::ReductionOptions { skipna: false, min_count: 1, ..below };
+        for rows in [[1, 2], [2, 1]] {
+            assert!(!values.reduce_selection(op, &rows, strict).unwrap().is_valid(0));
+        }
+        let omit = crate::ReductionOptions { nan_policy: crate::NanPolicy::Omit, min_count: 2, ..below };
+        let out = values.reduce_selection(op, &[0, 1, 3], omit).unwrap();
+        assert!(out.is_valid(0));
+        let expected = match op {
+            CombineOp::Sum => 12.0,
+            CombineOp::Min | CombineOp::Keep => 5.0,
+            CombineOp::Max | CombineOp::Replace => 7.0,
+            _ => unreachable!(),
+        };
+        assert_eq!(out.get_f64(0), expected);
+    }
 }

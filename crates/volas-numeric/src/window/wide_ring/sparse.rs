@@ -1,6 +1,6 @@
 //! Sparse signed binary integers for exact rolling sums across extended exponents.
 
-use std::collections::TryReserveError;
+use crate::SpillExhausted;
 use std::mem::size_of;
 use std::ops::Range;
 
@@ -46,6 +46,7 @@ enum Node {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(super) struct Record {
     pub first: i64,
     pub len: u64,
@@ -66,25 +67,6 @@ impl Default for SparseCursor {
     }
 }
 
-pub(super) struct SparseUndo {
-    cursor: Option<SparseCursor>,
-    changes: [(usize, Node); UPDATE_NODES],
-    len: usize,
-    reversed: bool,
-}
-
-impl SparseUndo {
-    fn new(cursor: Option<SparseCursor>) -> Self {
-        Self { cursor, changes: [(0, Node::Limb(0)); UPDATE_NODES], len: 0, reversed: false }
-    }
-
-    fn save(&mut self, index: usize, before: Node) {
-        self.changes[self.len] = (index, before);
-        self.len += 1;
-        charge(1);
-    }
-}
-
 #[derive(Default)]
 pub(super) struct SparseSum {
     arena: Vec<Node>,
@@ -101,8 +83,8 @@ impl SparseSum {
         self.arena.capacity() * size_of::<Node>()
     }
 
-    pub(super) fn try_reserve_bytes(&mut self, bytes: usize) -> Result<(), TryReserveError> {
-        self.arena.try_reserve_exact(bytes / size_of::<Node>())
+    pub(super) fn try_reserve_bytes(&mut self, bytes: usize) -> Result<(), SpillExhausted> {
+        self.arena.try_reserve_exact(bytes / size_of::<Node>()).map_err(|_| SpillExhausted)
     }
 
     #[cfg(test)]
@@ -114,27 +96,21 @@ impl SparseSum {
         self.active
     }
 
-    /// Reserve an update's maximum transient live nodes. Only unbudgeted
-    /// windows may grow here; admitted windows use their already reserved slab.
-    pub(super) fn prepare(&mut self, growth_limit: Option<usize>) -> Result<bool, TryReserveError> {
-        let needed = self.cursor.live + UPDATE_NODES;
+    /// Prove the update fits in the already admitted sparse slab.
+    pub(super) fn prepare(&self) -> Result<(), SpillExhausted> {
+        let needed = self.cursor.live.checked_add(UPDATE_NODES).ok_or(SpillExhausted)?;
         if needed > self.arena.capacity() {
-            let max = growth_limit.unwrap_or(0);
-            if needed > max {
-                return Ok(false);
-            }
-            let capacity = needed.max(self.arena.capacity() * 2).min(max);
-            self.arena.try_reserve_exact(capacity - self.arena.len())?;
+            return Err(SpillExhausted);
         }
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn activate(&mut self) {
         self.active = true;
     }
 
-    pub(super) fn clear(&mut self) -> SparseCursor {
-        std::mem::take(&mut self.cursor)
+    pub(super) fn clear(&mut self) {
+        self.cursor = SparseCursor::default();
     }
 
     pub(super) fn discard_promotion(&mut self) {
@@ -142,57 +118,15 @@ impl SparseSum {
         self.active = false;
     }
 
-    pub(super) fn begin_edit(&self) -> SparseUndo {
-        SparseUndo::new(Some(self.cursor))
-    }
-
-    /// In compact mode the sparse slab has no live slots. After promotion
-    /// only its initialized prefix needs to survive an intervening trial.
-    /// The compact band crosses fewer than 45 limbs, with at most two
-    /// boundary paths, plus the two limbs and carry paths of the new term.
-    pub(super) fn promotion_edit(&self) -> SparseUndo {
-        let mut undo = SparseUndo::new(None);
-        for index in 0..self.cursor.end {
-            undo.save(index, Node::Limb(0));
-        }
-        undo
-    }
-
-    pub(super) fn swap_cursor(&mut self, cursor: &mut SparseCursor) {
-        std::mem::swap(&mut self.cursor, cursor);
-    }
-
-    pub(super) fn swap_edit(&mut self, undo: &mut SparseUndo) {
-        let current = self.active.then_some(self.cursor);
-        self.active = undo.cursor.is_some();
-        self.cursor = undo.cursor.unwrap_or_default();
-        undo.cursor = current;
-
-        let changes = &mut undo.changes[..undo.len];
-        let mut swap = |(index, node): &mut (usize, Node)| {
-            std::mem::swap(&mut self.arena[*index], node);
-            charge(1);
-        };
-        if undo.reversed {
-            changes.iter_mut().for_each(&mut swap);
-        } else {
-            changes.iter_mut().rev().for_each(&mut swap);
-        }
-        undo.reversed = !undo.reversed;
-    }
-
-    fn write(&mut self, index: usize, node: Node, undo: &mut Option<&mut SparseUndo>) {
+    fn write(&mut self, index: usize, node: Node) {
         if index == self.arena.len() {
             debug_assert!(index < self.arena.capacity());
             self.arena.push(Node::Limb(0));
         }
-        if let Some(undo) = undo {
-            undo.save(index, self.arena[index]);
-        }
         self.arena[index] = node;
     }
 
-    fn allocate(&mut self, node: Node, undo: &mut Option<&mut SparseUndo>) -> Link {
+    fn allocate(&mut self, node: Node) -> Link {
         self.cursor.live += 1;
         let index = if let Some(index) = self.cursor.free {
             let Node::Limb(next) = self.arena[index] else { unreachable!() };
@@ -204,15 +138,15 @@ impl SparseSum {
             self.cursor.end += 1;
             index
         };
-        self.write(index, node, undo);
+        self.write(index, node);
         Link::Node(index)
     }
 
-    fn release(&mut self, index: usize, undo: &mut Option<&mut SparseUndo>) {
+    fn release(&mut self, index: usize) {
         self.cursor.live -= 1;
         // The released slot is reachable only from the free list. Its limb
         // payload holds the index of the next free slot.
-        self.write(index, Node::Limb(self.cursor.free.unwrap_or(usize::MAX) as u64), undo);
+        self.write(index, Node::Limb(self.cursor.free.unwrap_or(usize::MAX) as u64));
         self.cursor.free = Some(index);
     }
 
@@ -253,10 +187,7 @@ impl SparseSum {
         self.get(self.cursor.root, START, END, index)
     }
 
-    fn replace(
-        &mut self, link: Link, bounds: Range<i64>, range: &Range<i64>, bits: u64,
-        undo: &mut Option<&mut SparseUndo>,
-    ) -> Link {
+    fn replace(&mut self, link: Link, bounds: Range<i64>, range: &Range<i64>, bits: u64) -> Link {
         let Range { start: low, end: high } = bounds;
         charge(1);
         if range.start >= high || range.end <= low {
@@ -269,41 +200,41 @@ impl SparseSum {
                 u64::MAX => Link::Ones,
                 _ => {
                     if let Link::Node(index) = link {
-                        self.write(index, Node::Limb(bits), undo);
+                        self.write(index, Node::Limb(bits));
                         return link;
                     }
-                    return self.allocate(Node::Limb(bits), undo);
+                    return self.allocate(Node::Limb(bits));
                 }
             };
             if let Link::Node(index) = link {
                 debug_assert_eq!(high - low, 1);
-                self.release(index, undo);
+                self.release(index);
             }
             return value;
         }
         let [left, right] = self.children(link);
         let middle = low + (high - low) / 2;
-        let left = self.replace(left, low..middle, range, bits, undo);
-        let right = self.replace(right, middle..high, range, bits, undo);
+        let left = self.replace(left, low..middle, range, bits);
+        let right = self.replace(right, middle..high, range, bits);
         if left == right && left.value().is_some() {
             if let Link::Node(index) = link {
-                self.release(index, undo);
+                self.release(index);
             }
             left
         } else {
             let branch = Node::Branch([left, right]);
             if let Link::Node(index) = link {
-                self.write(index, branch, undo);
+                self.write(index, branch);
                 link
             } else {
-                self.allocate(branch, undo)
+                self.allocate(branch)
             }
         }
     }
 
-    fn set(&mut self, range: Range<i64>, bits: u64, undo: &mut Option<&mut SparseUndo>) {
+    fn set(&mut self, range: Range<i64>, bits: u64) {
         if !range.is_empty() {
-            self.cursor.root = self.replace(self.cursor.root, START..END, &range, bits, undo);
+            self.cursor.root = self.replace(self.cursor.root, START..END, &range, bits);
         }
     }
 
@@ -332,33 +263,33 @@ impl SparseSum {
         self.find(self.cursor.root, START, END, &range, skip, false)
     }
 
-    fn add_limb(&mut self, index: i64, term: u64, negative: bool, undo: &mut Option<&mut SparseUndo>) {
+    fn add_limb(&mut self, index: i64, term: u64, negative: bool) {
         if term == 0 {
             return;
         }
         let old = self.limb(index);
         let (new, carry) = if negative { old.overflowing_sub(term) } else { old.overflowing_add(term) };
-        self.set(index..index + 1, new, undo);
+        self.set(index..index + 1, new);
         if carry {
             let skip = if negative { 0 } else { u64::MAX };
             let next = self.first_different(index + 1..END, skip).unwrap_or(END);
-            self.set(index + 1..next, !skip, undo);
+            self.set(index + 1..next, !skip);
             if next < END {
                 let end = self.limb(next);
-                self.set(next..next + 1, if negative { end - 1 } else { end + 1 }, undo);
+                self.set(next..next + 1, if negative { end - 1 } else { end + 1 });
             }
         }
     }
 
-    pub(super) fn add(&mut self, term: Wide, mut undo: Option<&mut SparseUndo>) {
+    pub(super) fn add(&mut self, term: Wide) {
         let (significand, power) = term.parts();
         debug_assert!(term.is_finite() && !term.is_zero());
         let bit = power - 52;
         let word = (significand.to_bits() & ((1_u64 << 52) - 1)) | (1_u64 << 52);
         let shifted = u128::from(word) << bit.rem_euclid(64);
         let index = bit.div_euclid(64);
-        self.add_limb(index, shifted as u64, term.is_negative(), &mut undo);
-        self.add_limb(index + 1, (shifted >> 64) as u64, term.is_negative(), &mut undo);
+        self.add_limb(index, shifted as u64, term.is_negative());
+        self.add_limb(index + 1, (shifted >> 64) as u64, term.is_negative());
     }
 
     pub(super) fn is_zero(&self) -> bool {
@@ -415,6 +346,7 @@ impl SparseSum {
 
     /// Visit nonzero records in position order, merging adjacent all-one limbs.
     /// The high sign run of a negative integer reaches the implicit boundary.
+    #[cfg(test)]
     pub(super) fn records(&self, mut emit: impl FnMut(Record)) {
         let mut pending: Option<Record> = None;
         self.walk(self.cursor.root, START, END, &mut |record| {
@@ -435,6 +367,7 @@ impl SparseSum {
         }
     }
 
+    #[cfg(test)]
     fn walk(&self, link: Link, low: i64, high: i64, emit: &mut impl FnMut(Record)) {
         charge(1);
         match link {

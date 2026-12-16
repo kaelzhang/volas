@@ -11,8 +11,9 @@ const WORDS: usize = (2099 + usize::BITS as usize).div_ceil(64);
 
 /// Exact running sum of up to `usize::MAX` binary64 values (including widened
 /// binary32 values). The fixed-size state never allocates. Non-finite terms
-/// are accumulated separately under IEEE addition, as in [`super::Exact`].
+/// are accumulated separately under IEEE addition, as in [`super::ExactExpansion`].
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct SliceSum {
     words: [u64; WORDS],
     special: f64,

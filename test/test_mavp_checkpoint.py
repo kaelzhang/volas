@@ -104,7 +104,7 @@ def test_wide_recursive_mavp_second_compaction_cpu_budget():
 
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("kind", RECURSIVE_TYPES)
-@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("missing", [False, True, "ieee"])
 @pytest.mark.parametrize("nested", [False, True])
 def test_recursive_mavp_checkpoint_matches_full_exec(path, kind, missing, nested):
     rows, hi = 2_400, 128
@@ -113,6 +113,9 @@ def test_recursive_mavp_checkpoint_matches_full_exec(path, kind, missing, nested
     if missing:
         prices[::29] = np.inf
         periods[::31] = np.nan
+    if missing is True:
+        prices = np.ma.array(prices, mask=np.isinf(prices))
+        periods = np.ma.array(periods, mask=np.isnan(periods))
 
     directive = f"mavp:1,{hi},{kind}@close,p"
     if nested:
@@ -125,8 +128,16 @@ def test_recursive_mavp_checkpoint_matches_full_exec(path, kind, missing, nested
     for stop in range(rows, rows + 5):
         if stop > rows:
             append_at(frame, prices, periods, stop - 1)
-        expected = DataFrame(columns(prices, periods, stop)).exec(directive, dtype="float64")
-        equal_bits(frame[directive].to_numpy(), expected[-len(frame):])
+        full = DataFrame(columns(prices, periods, stop))
+        expected = full.exec(directive, dtype="float64")[-len(frame):]
+        actual = frame[directive]
+        if missing == "ieee":
+            np.testing.assert_array_equal(np.isnan(actual.to_numpy()), np.isnan(expected))
+            observed = ~np.isnan(expected)
+            np.testing.assert_array_equal(actual.to_numpy()[observed].view("u8"), expected[observed].view("u8"))
+            assert actual.isna().to_list() == full[directive].isna().to_list()[-len(frame):]
+        else:
+            equal_bits(actual.to_numpy(), expected)
 
 
 def extreme_prices(steps, magnitude):
@@ -190,6 +201,7 @@ def test_recursive_mavp_advances_a_checkpoint_from_before_warmup(kind):
     initial, stop, hi = 1_000, 1_400, 40
     prices, periods = make_data(stop)
     prices[:initial] = np.nan
+    prices = np.ma.array(prices, mask=np.isnan(prices))
     periods[stop] = hi
     directive = f"mavp:1,{hi},{kind}@close,p"
     frame = DataFrame(columns(prices, periods, initial), window=16, max_lookback=[directive])
@@ -198,7 +210,7 @@ def test_recursive_mavp_advances_a_checkpoint_from_before_warmup(kind):
         state = frame.__reduce__()[1][0]
         checkpoint = state["computed"][0]["checkpoint"]
         assert checkpoint["state"].size > 0
-        assert not checkpoint["raw"]
+        assert checkpoint["kind"] == "state" and "columns" not in checkpoint
         return state["origin"]
 
     first = checkpoint_origin()

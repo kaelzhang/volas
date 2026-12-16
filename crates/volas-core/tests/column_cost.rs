@@ -2,7 +2,24 @@
 #[path = "support/allocation.rs"]
 mod allocation;
 use allocation::measure;
+use volas_core::column::selection::{Keep, Replacement, Selection};
 use volas_core::{BinOp, CmpOp, Column, DType};
+
+#[test]
+fn group_records_budget_includes_the_live_table_and_both_record_allocations() {
+    use volas_core::{hashmap_table_bytes, MemoryBudget, VolasError};
+
+    let rows = 5_000;
+    let source = Column::i32((0..rows as i32).rev().collect());
+    let initial = 4_096;
+    let peak = hashmap_table_bytes::<i32, usize>(initial)
+        + ((initial + rows) * size_of::<(usize, usize, bool)>()) as u128;
+    let budget = MemoryBudget::with_cap(Some(peak as u64 - 1));
+    assert!(matches!(source.group_records_in_budget(&budget), Err(VolasError::Memory(_))));
+    let budget = MemoryBudget::with_cap(Some(peak as u64));
+    let records = source.group_records_in_budget(&budget).unwrap();
+    assert!(records.into_iter().eq((0..rows).map(|row| (row, 1, false))));
+}
 
 #[test]
 fn homogeneous_float_arithmetic_allocates_only_its_output() {
@@ -25,8 +42,9 @@ fn same_float_select_allocates_only_its_output() {
     for dtype in [DType::F64, DType::F32] {
         let a = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
         let b = Column::f64(vec![2.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
-        let cond = vec![true; a.len()];
-        let (out, calls, _) = measure(|| a.select(&cond, &b, dtype).unwrap());
+        let cond = Column::bool(vec![true; a.len()]);
+        let (out, calls, _) = measure(|| Selection::new(&a, Keep::Condition { values: &cond, keep_on_true: true }, Replacement::Aligned(&b))
+            .unwrap().execute(&mut volas_core::MemoryBudget::host_default()).unwrap());
         assert!(out.equals(&a));
         assert!(calls <= 2, "{dtype}: {calls} allocations");
     }
@@ -58,15 +76,24 @@ fn float_cast_preallocates_the_output_without_a_validity_mask() {
 }
 
 #[test]
-fn dense_fills_learn_the_buffer_fact_and_share_storage() {
+fn dense_fills_reuse_storage_and_leave_nan_fact_to_the_explicit_query() {
     for dtype in [DType::F64, DType::F32] {
         for forward in [None, Some(true), Some(false)] {
             let c = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
             assert_eq!(c.known_has_nan(), None);
+            let fill = Column::f64(vec![2.0]);
             let (out, calls, _) = measure(|| match forward {
-                None => c.fillna(2.).unwrap(),
+                None => {
+                    use volas_core::column::selection::{Keep, Replacement, Selection};
+                    Selection::new(&c, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(&fill))
+                        .unwrap()
+                        .execute(&mut volas_core::MemoryBudget::host_default())
+                        .unwrap()
+                },
                 Some(dir) => c.fill_dir(dir).unwrap(),
             });
+            assert_eq!(c.known_has_nan(), None);
+            assert!(!c.has_nan());
             assert_eq!(c.known_has_nan(), Some(false));
             assert!(out.equals(&c));
             assert_eq!(calls, 0);

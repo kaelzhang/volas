@@ -1,17 +1,14 @@
 //! `Series` accessors and construction-adjacent surface (name / dtype / index /
 //! timezone / shape / the `.iloc`/`.loc`/`.iat`/`.at` accessors / `.dt`).
 
-use volas_core::ColumnView;
-use std::sync::Arc;
-
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use volas_core::{
-    Series, Tz,
-};
+use volas_core::{ColumnView, MemoryBudget, Tz};
 
-#[allow(unused_imports)]
-use crate::*;
+use crate::convert::index_values;
+use crate::errors::pyerr;
+use crate::scalar::tz_from_py;
+use crate::series::PySeries;
+use crate::series_index::{SeriesAt, SeriesILoc, SeriesIat, SeriesLoc};
 
 #[pymethods]
 impl PySeries {
@@ -92,63 +89,28 @@ impl PySeries {
         self.inner.len()
     }
 
-    /// A Series has a truth value when it holds exactly one present bool or integer.
+    /// A Series requires an explicit truth reduction.
     pub(crate) fn __bool__(&self) -> PyResult<bool> {
-        match self.inner.len() {
-            1 => {
-                let data = self.inner.data();
-                if !data.is_valid(0) {
-                    return Err(pyo3::exceptions::PyTypeError::new_err("boolean value of NA is ambiguous"));
-                }
-                data.require_bitwise_dtype().map_err(pyerr)?;
-                Ok(data.truth_at(0).expect("checked cell validity"))
-            }
-            _ => Err(PyValueError::new_err(
-                "The truth value of a Series is ambiguous — use s.any() or s.all()",
-            )),
-        }
+        Err(crate::errors::val_err(
+            "The truth value of a Series is ambiguous — use s.any() or s.all()",
+        ))
     }
 
     /// Anchor a NAIVE DatetimeIndex's wall-clock in `tz` (pandas `tz_localize`)
     /// — the Series-level mirror of `df.tz_localize`.
     pub(crate) fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let tzv = tz_from_py(tz)?;
-        let df = volas_core::DataFrame::new(
-            vec![self.inner.name().map(str::to_owned).unwrap_or_else(|| "x".to_string())],
-            vec![self.inner.data().clone()],
-            Some(self.inner.index().as_ref().clone()),
-        )
-        .map_err(pyerr)?
-        .tz_localize(tzv)
-        .map_err(pyerr)?;
-        Ok(PySeries {
-            inner: Series::new(
-                self.inner.name().map(str::to_owned),
-                df.columns()[0].clone(),
-                Arc::clone(df.index()),
-            ).map_err(pyerr)?,
-        })
+        let mut budget = MemoryBudget::host_default();
+        let inner = self.inner.tz_localize(Some(tzv), &mut budget).map_err(pyerr)?;
+        Ok(PySeries { inner })
     }
 
     /// Restate an AWARE DatetimeIndex in another zone (pandas `tz_convert`) —
     /// the Series-level mirror of `df.tz_convert`.
     pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let tzv = tz_from_py(tz)?;
-        let df = volas_core::DataFrame::new(
-            vec![self.inner.name().map(str::to_owned).unwrap_or_else(|| "x".to_string())],
-            vec![self.inner.data().clone()],
-            Some(self.inner.index().as_ref().clone()),
-        )
-        .map_err(pyerr)?
-        .tz_convert(tzv)
-        .map_err(pyerr)?;
-        Ok(PySeries {
-            inner: Series::new(
-                self.inner.name().map(str::to_owned),
-                df.columns()[0].clone(),
-                Arc::clone(df.index()),
-            ).map_err(pyerr)?,
-        })
+        let inner = self.inner.tz_convert(tzv).map_err(pyerr)?;
+        Ok(PySeries { inner })
     }
 
     /// Scalar positional accessor (pandas `iat`): `s.iat[i]` == `s.iloc[i]`.
@@ -168,8 +130,8 @@ impl PySeries {
     /// `datetime64[ns]` Series only.
     #[getter]
     pub(crate) fn dt(slf: Bound<'_, Self>) -> PyResult<crate::dt::PyDt> {
-        if !matches!(slf.try_borrow()?.inner.data().view(), ColumnView::Datetime(_)) {
-            return Err(pyo3::exceptions::PyAttributeError::new_err(
+        if !matches!(slf.try_borrow()?.inner.data().view(), ColumnView::Datetime(..)) {
+            return Err(crate::errors::attribute_err(
                 "Can only use .dt accessor with datetimelike values",
             ));
         }

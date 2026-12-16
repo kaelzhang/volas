@@ -38,8 +38,10 @@ def test_series_operator_documentation_links_to_one_rule():
     for source in ("README.md", "pandas-differences/construction-and-dtypes.md"):
         text = " ".join(_read(source).split())
         assert re.search(
-            r"NaT scalars? raises? `TypeError` in arithmetic (?:or|and) "
-            r"bitwise operations with non-datetime columns",
+            r"(?:NaT scalars? raises? `TypeError` in arithmetic (?:or|and) "
+            r"bitwise operations with non-datetime columns"
+            r"|on non-datetime columns it raises `DTypeError` \([^\)]*`TypeError`[^\)]*\) "
+            r"across [^.]*arithmetic, bitwise operations, and comparisons)",
             text,
         ), source
         assert f"]({_link_target(source, target, heading)})" in text, source
@@ -50,20 +52,25 @@ def test_series_operator_documentation_links_to_one_rule():
     assert "`&` / `|` / `^` 的布尔结果遵循 Kleene 三值逻辑" in missing
     assert "浮点、文本和 datetime 列及这些类型的非缺失标量抛出 `TypeError`" in missing
     assert "布尔与整数混用也会抛出 `TypeError`" in missing
-    assert "算术或位运算时抛出 `TypeError`" in missing
+    assert "算术、位运算与比较均抛出 `DTypeError`（`TypeError`）" in missing
     assert "指令逻辑运算遵循 [Kleene 三值逻辑](#运算符)" in missing
     assert f"]({_link_target(source, target, heading)})" in missing
 
     migration = _section(
         "docs/migration-3-to-4.md",
-        "### Python-object exports refuse an allocator they cannot price",
+        "### Python-object exports price boxed memory analytically",
     )
     now = re.search(r"^- Now: [^\n]+(?:\n {2}[^\n]+)*", migration, re.MULTILINE)
     assert now
+    now_text = " ".join(now[0].split())
     assert re.search(
-        r"Explicit dtype export of a text column raises `RuntimeError` .*?"
-        r"while `tracemalloc` is active",
-        " ".join(now[0].split()),
+        r"analytical boxed-object size estimates \(`sys\.getsizeof`",
+        now_text,
+    )
+    assert re.search(
+        r"Exports work under any Python allocator, including while `tracemalloc` "
+        r"is active and under CPython 3\.13's `mimalloc`",
+        now_text,
     )
     assert _section(target, heading).strip()
 

@@ -1,131 +1,149 @@
-use crate::wide::{Wide, WideSum};
+use crate::exact::Csum;
+use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::{SpillBudget, SpillExhausted};
 
-use super::super::{charge, csum_from_wide};
+use super::super::charge;
+use super::super::shifted::NonFinite;
 
 /// Removable exact expansions for a fixed number of channels. Re-read only the
 /// entering and leaving rows, and keep a separate missing count per channel.
-pub struct SlidingWideSums<const K: usize> {
+pub struct SlidingWideSums<'a, const K: usize> {
     window: usize,
     next: Option<usize>,
-    sums: [WideSum; K],
+    budget: &'a SpillBudget,
+    sums: [WideExpansion<'a>; K],
     missing: [usize; K],
+    nonfinite: [NonFinite; K],
 }
 
-impl<const K: usize> SlidingWideSums<K> {
-    /// Create a window with no retained rows.
-    pub fn new(window: usize) -> Self {
+impl<'a, const K: usize> SlidingWideSums<'a, K> {
+    /// Create a window with no retained rows under the caller’s spill budget.
+    pub fn with_budget(window: usize, budget: &'a SpillBudget) -> Self {
         assert!(window > 0);
         Self {
             window,
             next: None,
-            sums: std::array::from_fn(|_| WideSum::default()),
+            budget,
+            sums: std::array::from_fn(|_| WideExpansion::with_budget(budget)),
             missing: [0; K],
+            nonfinite: [NonFinite::default(); K],
         }
     }
 
-    /// Read at most the intervening rows and their evictions. A gap at least
-    /// as long as the window makes only the current window relevant.
-    pub fn step(&mut self, row: usize, mut at: impl FnMut(usize) -> [Option<WideSum>; K]) {
+    fn try_advance(
+        &mut self,
+        row: usize,
+        mut apply: impl FnMut(&mut Self, usize, bool) -> Result<(), SpillExhausted>,
+    ) -> Result<(), SpillExhausted> {
         let start = (row + 1).saturating_sub(self.window);
-        let next = match self.next {
-            Some(next) if (start + 1..=row + 1).contains(&next) => next,
-            _ => {
-                self.sums = std::array::from_fn(|_| WideSum::default());
-                self.missing = [0; K];
-                for i in start..=row {
-                    self.update(at(i), true);
-                }
-                row + 1
-            }
-        };
-        for i in next..=row {
-            if let Some(old) = i.checked_sub(self.window) {
-                self.update(at(old), false);
-            }
-            self.update(at(i), true);
+        if self.next == Some(row + 1) {
+            return Ok(());
         }
-        self.next = Some(row + 1);
+        let mut staged = Self::with_budget(self.window, self.budget);
+        if let Some(next) = self.next.filter(|next| (start + 1..=row).contains(next)) {
+            staged.missing = self.missing;
+            staged.nonfinite = self.nonfinite;
+            for (next_sum, current) in staged.sums.iter_mut().zip(&self.sums) {
+                *next_sum = current.try_clone()?;
+            }
+            for i in next..=row {
+                if let Some(old) = i.checked_sub(self.window) {
+                    apply(&mut staged, old, false)?;
+                }
+                apply(&mut staged, i, true)?;
+            }
+        } else {
+            for i in start..=row {
+                apply(&mut staged, i, true)?;
+            }
+        }
+        staged.next = Some(row + 1);
+        *self = staged;
+        Ok(())
     }
 
-    fn update(&mut self, terms: [Option<WideSum>; K], entering: bool) {
+    /// Read at most the intervening rows and their evictions under the spill budget.
+    pub fn try_step(
+        &mut self,
+        row: usize,
+        mut at: impl FnMut(usize) -> [Option<WideSum>; K],
+    ) -> Result<(), SpillExhausted> {
+        self.try_advance(row, |this, i, entering| this.try_update(at(i), entering))
+    }
+
+    /// Advance through float64 terms under the spill budget, tracking `±inf`
+    /// via IEEE arithmetic and `NaN` as missing.
+    pub fn try_step_values(
+        &mut self,
+        row: usize,
+        at: impl Fn(usize) -> [f64; K],
+    ) -> Result<(), SpillExhausted> {
+        self.try_advance(row, |this, i, entering| this.try_update_values(at(i), entering))
+    }
+
+    fn try_update(&mut self, terms: [Option<WideSum>; K], entering: bool) -> Result<(), SpillExhausted> {
         charge(1);
         for (k, term) in terms.into_iter().enumerate() {
             if let Some(term) = term {
-                self.sums[k].add_signed_sum(&term, if entering { 1.0 } else { -1.0 });
+                self.sums[k].try_add_signed_sum(&term, if entering { 1.0 } else { -1.0 })?;
             } else if entering {
                 self.missing[k] += 1;
             } else {
                 self.missing[k] -= 1;
             }
         }
+        Ok(())
     }
 
-    /// The exact sum of one channel, absent while it holds missing rows.
-    pub fn sum(&self, channel: usize) -> Option<&WideSum> {
-        (self.missing[channel] == 0).then_some(&self.sums[channel])
-    }
-
-    /// Round each complete channel once to float64.
-    pub fn values(&self) -> [f64; K] {
-        std::array::from_fn(|k| self.sum(k).map_or(f64::NAN, WideSum::rounded_value))
-    }
-
-    /// Advance through float64 terms, with non-finite values marked missing.
-    pub fn step_values(&mut self, row: usize, at: impl Fn(usize) -> [f64; K]) {
-        self.step(row, |i| at(i).map(|x| x.is_finite().then(|| WideSum::of(x))));
-    }
-
-    /// Canonical compensated words of complete finite channels.
-    pub fn csum_states(&self) -> [crate::exact::Csum; K] {
-        self.sums.each_ref().map(csum_from_wide)
-    }
-}
-
-impl SlidingWideSums<1> {
-    /// A count followed by the two-word encoding of each partial. Even a
-    /// sum of `usize::MAX` finite float64 values spans at most 2162 bits:
-    /// from 2^-1074 through 2^1087 on a 64-bit host. Compressed words are
-    /// at least 53 bits apart.
-    pub const FINITE_CHECKPOINT_WORDS: usize = 1 + 2 * 42;
-
-    /// Publish an exact finite float64 window for indexed continuation.
-    #[cold]
-    #[inline(never)]
-    pub fn write_finite_checkpoint(&mut self, words: &mut [f64]) {
-        debug_assert_eq!(words.len(), Self::FINITE_CHECKPOINT_WORDS);
-        debug_assert_eq!(self.missing[0], 0);
-        let sum = &mut self.sums[0];
-        sum.compress();
-        words.fill(0.0);
-        words[0] = sum.word_count() as f64;
-        for (chunk, word) in words[1..].chunks_exact_mut(2).zip(sum.words_slice()) {
-            chunk.copy_from_slice(&word.try_words().unwrap());
-        }
-    }
-
-    /// Restore a finite window whose next local index is `next`.
-    #[cold]
-    #[inline(never)]
-    pub fn from_finite_checkpoint(window: usize, next: usize, words: &[f64]) -> Option<Self> {
-        if words.len() != Self::FINITE_CHECKPOINT_WORDS || window == 0 {
-            return None;
-        }
-        let count = words[0];
-        if count.fract() != 0.0 || !(0.0..=42.0).contains(&count) {
-            return None;
-        }
-        let mut state = Self::new(window);
-        let mut last_power = -1127;
-        for pair in words[1..1 + 2 * count as usize].chunks_exact(2) {
-            let word = Wide::from_words([pair[0], pair[1]])?;
-            let power = word.parts().1;
-            if !word.is_finite() || word.is_zero() || power < last_power + 53 || power > 1087 {
-                return None;
+    fn try_update_values(&mut self, terms: [f64; K], entering: bool) -> Result<(), SpillExhausted> {
+        charge(1);
+        for (k, value) in terms.into_iter().enumerate() {
+            if value.is_finite() {
+                self.sums[k].try_add_bounded(Wide::of(if entering { value } else { -value }))?;
+            } else if entering {
+                self.nonfinite[k].add(value);
+            } else {
+                self.nonfinite[k].sub(value);
             }
-            state.sums[0].add_bounded(word);
-            last_power = power;
         }
-        state.next = Some(next);
-        Some(state)
+        Ok(())
+    }
+
+    /// The exact finite sum of one channel, absent while it holds missing or non-finite rows.
+    pub fn sum(&self, channel: usize) -> Option<&WideExpansion<'a>> {
+        (self.missing[channel] == 0 && !self.nonfinite[channel].any())
+            .then_some(&self.sums[channel])
+    }
+
+    /// Round each complete channel once to float64 under the spill budget.
+    pub fn try_values(&self) -> Result<[f64; K], SpillExhausted> {
+        let mut out = [f64::NAN; K];
+        for (k, slot) in out.iter_mut().enumerate() {
+            if self.missing[k] != 0 {
+                continue;
+            }
+            *slot = if self.nonfinite[k].any() {
+                self.nonfinite[k].special()
+            } else {
+                self.sums[k].try_rounded_value()?
+            };
+        }
+        Ok(out)
+    }
+
+    /// Canonical compensated words of complete finite channels under the spill budget.
+    pub fn try_csum_states(&self) -> Result<[Csum; K], SpillExhausted> {
+        let mut out = [Csum::default(); K];
+        for (k, slot) in out.iter_mut().enumerate() {
+            if self.missing[k] != 0 {
+                *slot = Csum::from_parts(f64::NAN, 0.0, false);
+            } else if self.nonfinite[k].any() {
+                *slot = Csum::from_parts(self.nonfinite[k].special(), 0.0, false);
+            } else {
+                let (hi, lo, exact) = self.sums[k].try_csum_words()?;
+                *slot = Csum::from_parts(hi, lo, exact);
+            }
+        }
+        Ok(out)
     }
 }

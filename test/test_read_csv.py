@@ -97,11 +97,12 @@ def test_blank_int_keeps_int_with_na(tmp_path):
     assert df['A'].dtype == 'int64'
     assert df['A'].isna().to_list() == [False, True, False]
     assert df['B'].dtype == 'int64'
-    # the numpy export of the NA-bearing int demotes to float+NaN (boundary),
-    # matching what pandas reads directly.
+    # An explicit floating export matches the conventional pandas values.
     pf = pd.read_csv(path)
+    with pytest.raises(TypeError, match='missing values'):
+        np.asarray(df['A'])
     np.testing.assert_allclose(
-        np.asarray(df['A']), pf['A'].to_numpy(float), equal_nan=True
+        df['A'].to_numpy(dtype='float64'), pf['A'].to_numpy(float), equal_nan=True
     )
 
 
@@ -111,6 +112,11 @@ def test_default_na_tokens_become_na(tmp_path, token):
     # NA token becomes volas.NA (native-NA), not a float demotion.
     path = write_csv(tmp_path, f"A\n1\n{token}\n2\n")
     df = volas.read_csv(path)
+    if token in {'NaN', 'nan'}:
+        assert df['A'].dtype == 'float64'
+        assert df['A'].isna().to_list() == [False, False, False]
+        assert df['A'].isnan().to_list() == [False, True, False]
+        df = volas.read_csv(path, na_values=[token])
     assert df['A'].dtype == 'int64'
     assert df['A'].isna().to_list() == [False, True, False]
     assert [x for x in df['A'].to_list() if x is not volas.NA] == [1, 2]

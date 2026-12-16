@@ -22,40 +22,41 @@ impl Finiteness {
     }
 }
 
-/// Compute terms in IEEE order. An unknown input's finite check is an OR reduction
-/// alongside the value writes, so it needs neither an extra pass nor per-row result
-/// masks. Only a pass with a non-finite witness checks its terms afterwards.
+/// Compute terms in IEEE order with workspace admission. An unknown input's finite check
+/// is an OR reduction alongside the value writes, so it needs neither an extra pass nor
+/// per-row result masks. Only a pass with a non-finite witness checks its terms afterwards.
 #[inline(always)]
-pub(crate) fn map_terms<const K: usize>(
+pub(crate) fn map_terms_in<const K: usize>(
     len: usize,
     warmup: usize,
     complete: bool,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    live: u128,
     reads: impl Fn(usize) -> [f64; K],
     value: impl Fn(usize, [f64; K]) -> f64,
-) -> Vec<f64> {
-    map_terms_impl(len, warmup, complete, reads, |i, inputs| {
-        // Any NaN or infinity makes this witness non-finite. Finite inputs
-        // may overflow it too: the cold check distinguishes that and preserves
-        // the IEEE value. Its additions vectorise with the maths.
+) -> volas_core::Result<Vec<f64>> {
+    let mut out = workspace.alloc_vec(len, live)?;
+    if warmup >= len {
+        out.resize(len, f64::NAN);
+        return Ok(out);
+    }
+    fill_terms(&mut out, len, warmup, complete, reads, |i, inputs| {
         let witness = inputs.into_iter().reduce(|a, b| a + b).unwrap_or(0.0);
         (value(i, inputs), witness)
-    })
+    });
+    Ok(out)
 }
 
 #[inline(always)]
-fn map_terms_impl<const K: usize>(
+fn fill_terms<const K: usize>(
+    out: &mut Vec<f64>,
     len: usize,
     warmup: usize,
     complete: bool,
     reads: impl Fn(usize) -> [f64; K],
     value_and_witness: impl Fn(usize, [f64; K]) -> (f64, f64),
-) -> Vec<f64> {
-    // This explicit bound also proves every trailing read's index nonnegative.
-    if warmup >= len {
-        return vec![f64::NAN; len];
-    }
+) {
     let start = warmup;
-    let mut out = Vec::with_capacity(len);
     out.extend(std::iter::repeat_n(f64::NAN, start));
     let mut missing = false;
     if complete {
@@ -68,9 +69,8 @@ fn map_terms_impl<const K: usize>(
         }));
     }
     if missing {
-        repair_terms(&mut out, start, reads);
+        repair_terms(out, start, reads);
     }
-    out
 }
 
 #[cold]
@@ -104,7 +104,7 @@ mod tests {
     use super::Finiteness;
 
     #[test]
-    fn packed_finiteness_matches_the_missing_owner_for_every_ieee_class() {
+    fn packed_finiteness_tracks_the_ieee_exponent() {
         for sign in [0, 1_u64 << 63] {
             for exponent in 0..=0x7ff_u64 {
                 for mantissa in [0, 1, (1_u64 << 52) - 1] {
@@ -112,9 +112,9 @@ mod tests {
                     let mut fact = Finiteness::default();
                     assert!(fact.all_finite());
                     fact.record(value);
-                    assert_eq!(!fact.all_finite(), crate::missing::is_missing(value));
+                    assert_eq!(!fact.all_finite(), !value.is_finite());
                     fact.record(1.0);
-                    assert_eq!(!fact.all_finite(), crate::missing::is_missing(value));
+                    assert_eq!(!fact.all_finite(), !value.is_finite());
                 }
             }
         }

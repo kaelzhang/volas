@@ -1,34 +1,14 @@
 //! Inventory and data classes for the resume-vs-full matrix.
 //!
-//! The output lines are derived, never hand-listed: commands from `spec::COMMANDS`,
-//! sub-command tokens from every `Some("..")` match in the spec's command table (validated by
-//! `command_spec` after `canon_sub`), candlestick patterns from `CANDLE_PATTERNS`, and
-//! argument values from each slot's `ArgBound` / `ArgDefault`.
+//! Command and subcommand spellings are discovered from the production spec.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use volas_core::{Column, DataFrame};
-use volas_directive::spec::{canon_sub, command_spec, Arg, ArgBound, ArgDefault, COMMANDS};
+use volas_directive::spec::{canon_sub, command_spec, Arg, ArgBound, ArgDefault, CommandSpec, COMMANDS};
 
-/// The spec source, read for its sub-command tokens: the aliases and the table.
-const SPEC_RS: &str = concat!(include_str!("../../src/spec/mod.rs"), include_str!("../../src/spec/table.rs"));
-
-/// Every token named inside a `Some(..)` in the spec (sub-commands and aliases).
-fn sub_tokens() -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut rest = SPEC_RS;
-    while let Some(at) = rest.find("Some(") {
-        rest = &rest[at + 5..];
-        let group = &rest[..rest.find(')').unwrap_or(0)];
-        for (i, part) in group.split('"').enumerate() {
-            let token = part.trim();
-            if i % 2 == 1 && !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                out.insert(token.to_string());
-            }
-        }
-    }
-    out
-}
+#[path = "../support/spec_inventory.rs"]
+pub(crate) mod spec_inventory;
 
 /// One output line: its head (`ma`, `macd.signal`, `style.doji`) and argument slots.
 pub struct Line {
@@ -38,38 +18,104 @@ pub struct Line {
     pub series: &'static str,
 }
 
+pub struct ResumeContract {
+    pub step_inputs: Option<usize>,
+    pub replay_inputs: Option<usize>,
+}
+
+/// Expected input prefixes for step and checkpoint replay, by directive variant.
+pub fn resume_contracts() -> BTreeMap<&'static str, ResumeContract> {
+    include_str!("resume_contracts.txt")
+        .lines()
+        .map(|line| {
+            let (directive, prefixes) = line.split_once('\t').expect("directive and input prefixes");
+            let (step, replay) = prefixes.split_once('\t').expect("step and replay input prefixes");
+            let prefix = |field: &str| {
+                (field != "-").then(|| field.parse::<usize>().expect("input prefix length"))
+            };
+            (directive, ResumeContract { step_inputs: prefix(step), replay_inputs: prefix(replay) })
+        })
+        .collect()
+}
+
 /// Every distinct output line of the language (aliases collapsed to the canonical sub).
 pub fn lines() -> Vec<Line> {
-    let tokens = sub_tokens();
     let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for &cmd in COMMANDS {
-        let mut subs: Vec<Option<String>> = vec![None];
-        subs.extend(tokens.iter().map(|t| Some(t.clone())));
-        if cmd == "style" {
-            subs.extend(volas_compute::indicators::CANDLE_PATTERNS.iter().map(|p| Some(p.to_string())));
+    spec_inventory::accepted(COMMANDS, |name, sub| matrix_line(name, sub, command_spec, &mut seen))
+}
+
+fn matrix_line(
+    cmd: &str,
+    sub: Option<&str>,
+    spec: impl Fn(&str, Option<&str>) -> Option<CommandSpec>,
+    seen: &mut BTreeSet<String>,
+) -> Option<Line> {
+    let canon = canon_sub(cmd, sub);
+    let spec = spec(cmd, canon.as_deref())?;
+    let head = match canon {
+        Some(sub) => format!("{cmd}.{sub}"),
+        None => cmd.to_owned(),
+    };
+    if !seen.insert(head.clone()) {
+        return None;
+    }
+    let series = match spec.series {
+        [_, ""] if cmd == "mavp" => "@close,periods",
+        [_, ""] => "@close,open",
+        [""] => "@close",
+        _ => "",
+    };
+    Some(Line { head, args: spec.args.to_vec(), series })
+}
+
+#[test]
+fn catalogue_matrix_executes_a_registered_candle_output() {
+    let line = lines().into_iter().find(|line| line.head == "style.doji").expect("registered candle output");
+    let fixture = classes(32).remove(0);
+    for text in variants(&line) {
+        let node = volas_directive::parse(&text).unwrap();
+        let output = volas_directive::exec::execute(&fixture.frame, &node, Default::default()).unwrap();
+        assert_eq!(output.len(), 32, "{text}");
+    }
+}
+
+/// Compare the complete typed tail, including validity and NaN payload bits.
+pub fn output_diff(got: &Column, want: &Column, rows: std::ops::Range<usize>) -> Option<String> {
+    use volas_core::Scalar;
+
+    if got.dtype() != want.dtype() || got.len() != rows.len() || rows.end > want.len() {
+        return Some(format!("got {:?}/{} expected {:?} at {rows:?} of {}", got.dtype(), got.len(), want.dtype(), want.len()));
+    }
+    for (out, row) in rows.enumerate() {
+        if got.is_valid(out) != want.is_valid(row) {
+            return Some(format!("row {row}: different validity"));
         }
-        for sub in subs {
-            let canon = canon_sub(cmd, sub.as_deref()).map(|c| c.into_owned());
-            let Some(spec) = command_spec(cmd, canon.as_deref()) else { continue };
-            let head = match &canon {
-                Some(s) => format!("{cmd}.{s}"),
-                None => cmd.to_string(),
-            };
-            if !seen.insert(head.clone()) {
-                continue;
-            }
-            // a required operand (an empty default) filled in
-            let series = match spec.series {
-                [_, ""] if cmd == "mavp" => "@close,periods",
-                [_, ""] => "@close,open",
-                [""] => "@close",
-                _ => "",
-            };
-            out.push(Line { head, args: spec.args.to_vec(), series });
+        if !got.is_valid(out) {
+            continue;
+        }
+        let actual = got.numeric_scalar_at(out).unwrap();
+        let expected = want.numeric_scalar_at(row).unwrap();
+        let equal = match (actual, expected) {
+            (Scalar::F64(a), Scalar::F64(b)) => a.to_bits() == b.to_bits(),
+            (Scalar::F32(a), Scalar::F32(b)) => a.to_bits() == b.to_bits(),
+            _ => actual == expected,
+        };
+        if !equal {
+            return Some(format!("row {row}: {actual:?} != {expected:?}"));
         }
     }
-    out
+    None
+}
+
+#[test]
+fn tail_comparison_distinguishes_missing_values_from_valid_nan_and_checks_lengths() {
+    let valid_nan = Column::f64(vec![f64::NAN]);
+    let missing = Column::na_of(volas_core::DType::F64, 1).unwrap();
+    assert!(output_diff(&missing, &valid_nan, 0..1).is_some());
+    assert!(output_diff(&Column::f64(Vec::new()), &valid_nan, 0..1).is_some());
+    let other_nan = Column::f64(vec![f64::from_bits(0x7ff8_0000_0000_0001)]);
+    assert!(output_diff(&other_nan, &valid_nan, 0..1).is_some());
+    assert!(output_diff(&valid_nan, &valid_nan, 0..1).is_none());
 }
 
 /// An in-domain token for one slot: the default when there is one (`""`), else a

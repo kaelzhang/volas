@@ -226,9 +226,19 @@ def test_real_parameters_reject_non_real_types_before_numeric_hooks(owner, metho
 
     df = volas.DataFrame({"x": [0.0, 8.0]})
     obj = df["x"] if owner == "series" else df
+    real_input = _object_scalar(value) if wrapped else value
+    if base.__name__ == "NAType":
+        expected = _call_real_parameter(obj, method, arg, numeric_value)
+        actual = _call_real_parameter(obj, method, arg, real_input)
+        if hasattr(expected, "equals"):
+            assert actual.equals(expected)
+        else:
+            assert actual == expected
+        assert calls == [protocol]
+        return
     match = "Decimal has no exact volas dtype" if base is Decimal else None
     with pytest.raises(TypeError, match=match):
-        _call_real_parameter(obj, method, arg, _object_scalar(value) if wrapped else value)
+        _call_real_parameter(obj, method, arg, real_input)
     assert calls == []
 
 
@@ -307,7 +317,7 @@ def test_clip_keeps_the_explicit_conversion_requirement_for_decimal_bounds():
 def test_clip_refuses_an_inexact_unsigned_bound_past_int64():
     # The first odd integer above int64 fits uint64 but rounds down in float64.
     s = volas.DataFrame({"x": [0.0]})["x"]
-    with pytest.raises(TypeError, match="9223372036854775809 is not exactly representable as float64"):
+    with pytest.raises(ValueError, match="9223372036854775809 is not exactly representable as float64"):
         s.clip(lower=np.uint64(2**63 + 1))
 
 
@@ -337,8 +347,8 @@ def test_fillna_rejects_non_scalar_arrays_without_warning(value):
 @pytest.mark.parametrize("entry", ["series", "frame", "constructor"])
 @pytest.mark.parametrize(
     ("value", "error"),
-    [(1.25, TypeError), (np.float32(-1.25), TypeError), (1e20, OverflowError),
-     (3_000_000_000, OverflowError)],
+    [(1.25, volas.errors.PrecisionLossError), (np.float32(-1.25), volas.errors.PrecisionLossError),
+     (1e20, OverflowError), (3_000_000_000, OverflowError)],
 )
 def test_int32_cast_reports_the_loss_kind(entry, value, error):
     data = {"x": np.array([value])}
@@ -473,8 +483,11 @@ def test_large_integer_overflow_keeps_its_type_in_numeric_operators(operation):
 
 
 def test_float_int32_cast_still_rejects_non_finite_values():
-    with pytest.raises(ValueError):
-        volas.DataFrame({"x": [float("inf")]})["x"].astype("int32")
+    for value in (float("inf"), float("-inf")):
+        with pytest.raises(OverflowError, match="out of the int32 range"):
+            volas.DataFrame({"x": [value]})["x"].astype("int32")
+    with pytest.raises(ValueError, match="NaN is not exactly representable as int32"):
+        volas.DataFrame({"x": [float("nan")]})["x"].astype("int32")
 
 
 @pytest.mark.parametrize("dtype", ["i1", ">i2"])

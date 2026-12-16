@@ -111,7 +111,7 @@ fn string_index_snapshots_stay_fixed_under_a_concurrent_writer() {
         Some(Index::new(None, IndexKind::Str([label(i)].into_iter().collect())).unwrap())).unwrap();
     let mut df = frame(0);
     let readers: Vec<_> = (0..4).map(|_| {
-        let (send, receive) = std::sync::mpsc::channel::<std::sync::Arc<Index>>();
+        let (send, receive) = std::sync::mpsc::channel::<super::SharedIndex>();
         let handle = std::thread::spawn(move || {
             let mut held = Vec::new();
             for view in receive {
@@ -134,4 +134,23 @@ fn string_index_snapshots_stay_fixed_under_a_concurrent_writer() {
         assert_eq!(handle.join().unwrap(), (ROWS - 1) / 97);
     }
     assert!(intact(df.index()) && df.index().len() == ROWS);
+}
+
+#[test]
+fn to_i64_labels_uses_fallible_reservation_for_int64_and_datetime() {
+    use crate::materialization::fail_next_alloc_vec;
+
+    let int_idx = Index::new(None, IndexKind::Int64(vec![1, 2, 3].into())).unwrap();
+    {
+        let _guard = fail_next_alloc_vec(0);
+        assert!(matches!(int_idx.to_i64_labels(), Err(VolasError::Memory(_))));
+    }
+    assert_eq!(int_idx.to_i64_labels().unwrap(), vec![1, 2, 3]);
+
+    let dt_idx = Index::new(None, IndexKind::Datetime(vec![10, 20, 30].into(), Tz::Utc)).unwrap();
+    {
+        let _guard = fail_next_alloc_vec(0);
+        assert!(matches!(dt_idx.to_i64_labels(), Err(VolasError::Memory(_))));
+    }
+    assert_eq!(dt_idx.to_i64_labels().unwrap(), vec![10, 20, 30]);
 }

@@ -19,7 +19,10 @@ mod tests;
 #[cfg(test)]
 mod tests_rules;
 #[cfg(test)]
-mod tests_tzif;
+pub(crate) mod tests_tzif;
+
+/// Maximum permitted absolute UTC offset in seconds (`|offset| < 86_400`).
+pub const MAX_ABS_OFFSET_SECS: i32 = 86_399;
 
 /// A wall-clock interpretation of the instant axis. Named zones share immutable
 /// rules, so existing values keep their snapshot when the data source changes.
@@ -36,6 +39,25 @@ pub enum Tz {
     Named(Arc<ZoneRules>),
 }
 
+pub(crate) enum LocalWallFailure {
+    Ambiguous(i128),
+    Missing(i128),
+}
+
+impl LocalWallFailure {
+    pub(crate) fn diagnostic(self, tz: &Tz) -> VolasError {
+        let (wall_ns, reason, anomaly) = match self {
+            Self::Ambiguous(wall_ns) => (wall_ns, "is ambiguous", "fold"),
+            Self::Missing(wall_ns) => (wall_ns, "does not exist", "gap"),
+        };
+        let wall = Civil::from_epoch_seconds(
+            wall_ns.div_euclid(1_000_000_000) as i64,
+            wall_ns.rem_euclid(1_000_000_000) as u32,
+        );
+        VolasError::Value(format!("wall clock {wall} {reason} in {} (a DST {anomaly})", tz.name()))
+    }
+}
+
 impl Tz {
     /// Datetime columns carry UTC instants; only an index owns a named zone.
     pub const DATETIME_COLUMN: Tz = Tz::Utc;
@@ -43,9 +65,12 @@ impl Tz {
     /// Resolve a zone for Rust-only use: numeric offset, UTC, or an exact-case
     /// canonical key in an OS zoneinfo directory (`TZDIR` when set). Each named
     /// key keeps its first successful load for the process; later calls share
-    /// those rules without reading files. Python uses its separate
-    /// interpreter-source registry and passes bytes to [`Tz::from_tzif`], which
-    /// does not populate this OS-name registry.
+    /// those rules without reading files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Value`] if `s` is empty, an invalid offset, or an unknown/invalid
+    /// IANA timezone name, or [`VolasError::Io`] if loading zoneinfo data fails.
     pub fn parse(s: &str) -> Result<Tz> {
         let s = s.trim();
         if let Some(fixed) = Self::parse_fixed(s) { return fixed; }
@@ -53,6 +78,7 @@ impl Tz {
     }
 
     /// Parse a fixed-zone specification, returning `None` for a named key.
+    #[doc(hidden)]
     pub fn parse_fixed(s: &str) -> Option<Result<Tz>> {
         let s = s.trim();
         if s.is_empty() {
@@ -72,6 +98,7 @@ impl Tz {
     /// Load caller-supplied TZif v1–v4 bytes. Source and version describe the
     /// adapter's selected data; rules and byte identity belong to this owner.
     /// Each call compiles independent rules; clone the result to share them.
+    #[doc(hidden)]
     pub fn from_tzif(key: &str, bytes: Vec<u8>, source: String, version: Option<String>) -> Result<Tz> {
         if !database::valid_key(key) {
             return Err(VolasError::Value(format!("invalid timezone key {key:?}")));
@@ -80,14 +107,19 @@ impl Tz {
     }
 
     /// Construct a fixed zone; zero is UTC and offsets must be under a day.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Value`] if `secs.unsigned_abs() >= 86_400`.
     pub fn fixed(secs: i32) -> Result<Tz> {
         match secs {
             0 => Ok(Tz::Utc),
-            s if s.unsigned_abs() < 86_400 => Ok(Tz::Offset(s)),
+            s if s.unsigned_abs() <= MAX_ABS_OFFSET_SECS as u32 => Ok(Tz::Offset(s)),
             s => Err(VolasError::Value(format!("a UTC offset of {s} s is not under a day"))),
         }
     }
 
+    #[doc(hidden)]
     pub fn fixed_offset_secs(&self) -> Option<i32> {
         match self {
             Tz::Naive | Tz::Utc => Some(0),
@@ -97,8 +129,16 @@ impl Tz {
     }
 
     /// Reuse an interval position across ordered bulk queries.
+    #[doc(hidden)]
     pub fn cursor(&self) -> TzCursor<'_> { TzCursor::new(self) }
 
+    /// Decompose one real instant in this zone once for every calendar field.
+    #[doc(hidden)]
+    pub fn civil(&self, ns: i64) -> Civil {
+        self.wall(ns)
+    }
+
+    #[doc(hidden)]
     pub fn civil_parts(&self, ns: i64) -> (i64, i64, i64, i64, i64, i64) {
         let c = self.civil(ns);
         (c.year(), c.month(), c.day(), c.hour(), c.minute(), c.second())
@@ -106,58 +146,70 @@ impl Tz {
 
     /// Civil arithmetic remains wider than the nanosecond instant axis, so
     /// adding an offset at either axis endpoint cannot wrap.
+    #[doc(hidden)]
     pub fn wall(&self, ns: i64) -> Civil {
         Civil::from_epoch_seconds(ns.div_euclid(1_000_000_000) + self.offset_secs_at(ns) as i64,
             ns.rem_euclid(1_000_000_000) as u32)
     }
 
     /// The unique instant of a wall clock; reject both a gap and a fold.
+    #[doc(hidden)]
     pub fn localize(&self, wall: Civil) -> Result<i64> {
-        self.localize_with_carry(wall, 0)
+        self.localize_text_floor(wall, 0).and_then(datetime::instant_wide)
     }
 
     /// Text ingress may normalize a parsed leap second after resolving the
-    /// preceding civil second. Apply the carry before the single range check.
-    pub(crate) fn localize_with_carry(&self, wall: Civil, carry_ns: i64) -> Result<i64> {
+    /// preceding civil second. Return the wide floor for text positioning.
+    pub(crate) fn localize_text_floor(&self, wall: Civil, carry_ns: i64) -> Result<i128> {
+        self.classify_text_floor(wall, carry_ns).map_err(|failure| failure.diagnostic(self))
+    }
+
+    pub(crate) fn classify_text_floor(
+        &self, wall: Civil, carry_ns: i64,
+    ) -> std::result::Result<i128, LocalWallFailure> {
         let wide = wall.epoch_nanoseconds() + carry_ns as i128;
         match self {
-            Tz::Named(rules) => self.resolve_local(wide, rules.local(wall.epoch_seconds()), false),
-            _ => datetime::instant_wide(wide - self.fixed_offset_secs().unwrap() as i128 * 1_000_000_000),
+            Tz::Named(rules) => Self::resolve_local_wide(wide, rules.local(wall.epoch_seconds()), false),
+            _ => Ok(wide - self.fixed_offset_secs().unwrap() as i128 * 1_000_000_000),
         }
     }
 
     fn resolve_local(&self, wall_ns: i128, local: rules::Local, earliest: bool) -> Result<i64> {
+        Self::resolve_local_wide(wall_ns, local, earliest)
+            .map_err(|failure| failure.diagnostic(self))
+            .and_then(datetime::instant_wide)
+    }
+
+    fn resolve_local_wide(
+        wall_ns: i128, local: rules::Local, earliest: bool,
+    ) -> std::result::Result<i128, LocalWallFailure> {
         let off = match local {
             rules::Local::Unique(off) => off,
             rules::Local::Fold { first, .. } if earliest => first,
-            rules::Local::Gap(at) if earliest => return datetime::instant_wide(at as i128 * 1_000_000_000),
-            kind => {
-                let wall = Civil::from_epoch_seconds((wall_ns.div_euclid(1_000_000_000)) as i64, wall_ns.rem_euclid(1_000_000_000) as u32);
-                let reason = match kind {
-                    rules::Local::Fold { .. } => "is ambiguous",
-                    _ => "does not exist",
-                };
-                let anomaly = if matches!(kind, rules::Local::Fold { .. }) { "fold" } else { "gap" };
-                return Err(VolasError::Value(format!("wall clock {wall} {reason} in {} (a DST {anomaly})", self.name())));
-            }
+            rules::Local::Gap(at) if earliest => return Ok(at as i128 * 1_000_000_000),
+            rules::Local::Fold { .. } => return Err(LocalWallFailure::Ambiguous(wall_ns)),
+            rules::Local::Gap(_) => return Err(LocalWallFailure::Missing(wall_ns)),
         };
-        datetime::instant_wide(wall_ns - off as i128 * 1_000_000_000)
+        Ok(wall_ns - off as i128 * 1_000_000_000)
     }
 
+    #[doc(hidden)]
     pub fn localize_from(&self, ns: i64, from: &Tz) -> Result<i64> { self.localize(from.wall(ns)) }
 
     /// Localize an array using interval cursors, keeping fractions and NaT.
+    #[doc(hidden)]
     pub fn localize_values(&self, values: &[i64], from: &Tz) -> Result<Vec<i64>> {
         let (mut source, mut target) = (from.cursor(), self.cursor());
-        values.iter().map(|&ns| {
+        crate::stats::try_collect(values.len(), values.iter().map(|&ns| {
             if ns == datetime::NAT { return Ok(ns); }
             let wall = ns as i128 + source.offset_secs_at(ns) as i128 * 1_000_000_000;
             target.localize_wall_ns(wall)
-        }).collect()
+        }))
     }
 
     /// Replace civil fields, keeping the side of a fold when the destination
     /// repeats. A gap still has no instant.
+    #[doc(hidden)]
     pub fn replace_civil(&self, ns: i64, fields: [Option<i64>; 6]) -> Result<i64> {
         let wall = self.wall(ns);
         let keep = [wall.year(), wall.month(), wall.day(), wall.hour(), wall.minute(), wall.second()];
@@ -182,10 +234,12 @@ impl Tz {
         self.localize(target)
     }
 
+    #[doc(hidden)]
     pub fn localize_fields(&self, fields: [i64; 6], nanosecond: u32) -> Result<i64> {
         self.localize(civil_fields(fields, nanosecond)?)
     }
 
+    #[doc(hidden)]
     pub fn zone_name_at(&self, ns: i64) -> String {
         let mut out = String::new();
         self.write_zone_name(ns, &mut out);
@@ -213,6 +267,7 @@ impl Tz {
         }
     }
 
+    #[doc(hidden)]
     pub fn wall_to_utc_ns(&self, y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
         self.localize(Civil::new(y as i64, mo as i64, d as i64, h as i64, mi as i64, s as i64, 0)?).ok()
     }
@@ -221,27 +276,32 @@ impl Tz {
     /// periods: a year (`2024`), a month (`2024-01`), a day (`2024-01-02`), an hour
     /// (`2024-01-02 10`), a minute (`2024-01-02 10:30`) or a second
     /// (`2024-01-02 10:30:15`), with `T` or a space between the date and the time — as
-    /// `[start, end)` instants and how many fields the text gives (1 for a year … 6 for a
-    /// second). A day or longer starts like a calendar period ([`Tz::day_start`]); an
+    /// `[start, end)` instants. A day or longer starts like a calendar period ([`Tz::day_start`]); an
     /// hour, a minute or a second names a wall clock, which must be one real instant —
     /// a DST gap or fold is a `Value` error. `Ok(None)` covers other text and text
-    /// with more than `max_fields` fields. A period endpoint outside the
+    /// finer than `granularity`. A period endpoint outside the
     /// datetime64[ns] range returns an `Overflow` error.
-    pub fn period_of_text(&self, text: &str, max_fields: usize) -> Result<Option<(i64, i64, usize)>> {
-        let Some((start, end, given)) = civil_period_of_text(text, max_fields) else {
+    #[doc(hidden)]
+    pub fn period_of_text(
+        &self,
+        text: &str,
+        granularity: crate::PeriodGranularity,
+    ) -> Result<Option<(i64, i64)>> {
+        let Some((start, end, given)) = civil_period_of_text(text, granularity.max_fields()) else {
             return Ok(None);
         };
         let first = match given {
             1..=3 => self.localize_earliest(start)?,
             _ => self.localize(start)?,
         };
-        Ok(Some((first, self.localize_earliest(end)?, given)))
+        Ok(Some((first, self.localize_earliest(end)?)))
     }
 
     /// The first real instant of the local civil day `year-month-day` in this
     /// zone — its midnight, resolved as [`Tz::localize_earliest`] (a midnight a
     /// DST gap skips starts the day where the gap ends). An invalid date is a
     /// `Value` error; a start outside the datetime64[ns] range an `Overflow` error.
+    #[doc(hidden)]
     pub fn day_start(&self, year: i64, month: i64, day: i64) -> Result<i64> {
         let midnight = i32::try_from(year).ok().and_then(|_| Civil::new(year, month, day, 0, 0, 0, 0))
             .ok_or_else(|| VolasError::Value(format!("{year:04}-{month:02}-{day:02} is not a valid date")))?;
@@ -257,10 +317,12 @@ impl Tz {
 
     /// The latest real local-grid boundary at or before an instant. Repeated
     /// grid points produce distinct periods; skipped ones resolve to the gap end.
+    #[doc(hidden)]
     pub fn floor_local_grid(&self, ns: i64, step_ns: i64) -> Result<i64> {
         self.cursor().floor_local_grid(ns, step_ns)
     }
 
+    /// Canonical name or formatted UTC offset string for this timezone.
     pub fn name(&self) -> String {
         match self {
             Tz::Naive => "naive".to_string(),
@@ -270,9 +332,12 @@ impl Tz {
         }
     }
 
+    /// Whether this timezone is represented by the `Tz::Naive` or `Tz::Utc` variant.
     pub fn is_utc(&self) -> bool { matches!(self, Tz::Naive | Tz::Utc) }
+    /// Whether this timezone is timezone-aware (every variant except `Tz::Naive`).
     pub fn is_aware(&self) -> bool { !matches!(self, Tz::Naive) }
 
+    #[doc(hidden)]
     #[inline]
     pub fn offset_secs_at(&self, ns: i64) -> i32 {
         match self {
@@ -284,6 +349,7 @@ impl Tz {
 
     /// DST seconds derived at load with CPython's zoneinfo algorithm. TZif
     /// stores only total offsets and a DST flag, not a numeric SAVE field.
+    #[doc(hidden)]
     pub fn dst_secs_at(&self, ns: i64) -> i32 {
         match self {
             Tz::Named(rules) => rules.reading(ns.div_euclid(1_000_000_000)).dst,
@@ -304,20 +370,32 @@ pub(crate) fn parse_offset_seconds(s: &str) -> Option<i32> {
     let digits = |f: &str, n: usize| -> Option<i32> {
         (f.len() == n && f.bytes().all(|b| b.is_ascii_digit())).then(|| f.parse().ok())?
     };
-    let fields: Vec<&str> = if rest.contains(':') {
-        rest.split(':').collect()
+    let mut fields = [""; 3];
+    let mut count = 0usize;
+    if rest.contains(':') {
+        for part in rest.split(':') {
+            if count == 3 {
+                return None;
+            }
+            fields[count] = part;
+            count += 1;
+        }
     } else if rest.len() == 1 {
-        vec![rest]
+        fields[0] = rest;
+        count = 1;
     } else if rest.is_ascii() && matches!(rest.len(), 2 | 4 | 6) {
-        (0..rest.len()).step_by(2).map(|i| &rest[i..i + 2]).collect()
+        count = rest.len() / 2;
+        for (i, slot) in fields[..count].iter_mut().enumerate() {
+            *slot = &rest[i * 2..i * 2 + 2];
+        }
     } else {
         return None;
-    };
+    }
     let mut parts = [0i32; 3];
-    for (i, f) in fields.iter().enumerate() {
+    for (i, &f) in fields[..count].iter().enumerate() {
         // the hour may be one digit (`+8`, `+8:30`); every other field is two
         let v = if i == 0 && f.len() == 1 { digits(f, 1) } else { digits(f, 2) };
-        *parts.get_mut(i)? = v?;
+        parts[i] = v?;
     }
     let [h, m, sec] = parts;
     (h < 24 && m < 60 && sec < 60).then_some(sign * (h * 3600 + m * 60 + sec))
@@ -385,7 +463,7 @@ pub fn format_offset(secs: i32, sep: &str) -> String {
     out
 }
 
-fn write_offset(secs: i32, sep: &str, out: &mut String) {
+pub(crate) fn write_offset(secs: i32, sep: &str, out: &mut String) {
     let sign = if secs < 0 { '-' } else { '+' };
     let a = secs.unsigned_abs();
     write!(out, "{sign}{:02}{sep}{:02}", a / 3600, a % 3600 / 60).unwrap();

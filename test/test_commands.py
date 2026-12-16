@@ -5,7 +5,7 @@ from decimal import (
 import pytest
 import numpy as np
 
-from volas import DataFrame as StockDataFrame
+from volas import DataFrame as StockDataFrame, NA
 from .common import (
     get_tencent,
     to_fixed
@@ -198,7 +198,7 @@ def test_change(stock):
     assert to_fixed(change.iloc[-1]) == '-0.0313'
     assert to_fixed(change.iloc[-2]) == '-0.0256'
 
-    assert np.isnan(change.iloc[0])
+    assert change.iloc[0] is NA
 
     boll_change3 = stock['change:3@(boll)']
 

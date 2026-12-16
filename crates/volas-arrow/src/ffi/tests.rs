@@ -1,5 +1,6 @@
 use super::*;
 use crate::column_to_arrow;
+use arrow_array::ffi::to_ffi;
 use arrow_array::Array;
 use std::ptr::null_mut;
 
@@ -91,9 +92,15 @@ fn unsupported_columns_are_rejected_by_c_format() {
         ), "w:64"),
     ];
     for (dtype, format) in types {
-        let (array, schema) = to_ffi(&ArrayData::new_empty(&dtype)).unwrap();
+        let (mut array, schema) = to_ffi(&ArrayData::new_empty(&dtype)).unwrap();
         // SAFETY: arrow-rs just exported the live pair.
-        let result = unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: false, max_bytes: None }) };
+        let result = unsafe {
+            column_from_c_capsules_with(
+                (&mut array as *mut FFI_ArrowArray).cast(),
+                (&schema as *const FFI_ArrowSchema).cast(),
+                ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: None },
+            )
+        };
         let error = result.unwrap_err().to_string();
         assert!(error.contains(&format!("unsupported Arrow column format {format:?}")), "{error}");
     }
@@ -123,7 +130,7 @@ fn admitted_formats_are_exactly_the_importable_types() {
     ];
     for dtype in types {
         let format = FFI_ArrowSchema::try_from(&dtype).unwrap().format().to_owned();
-        let owned = |dtype| crate::column_from_arrow_with(&arrow_array::new_empty_array(dtype), ImportOptions { copy: true, max_bytes: None }).is_ok();
+        let owned = |dtype| crate::column_from_arrow_with(&arrow_array::new_empty_array(dtype), ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: true, max_bytes: None }).is_ok();
         let imported = owned(&dtype);
         assert_eq!(is_column_format(&format, false), imported, "{dtype:?} ({format:?})");
         let keyed = DataType::Dictionary(Box::new(DataType::Int32), Box::new(dtype.clone()));
@@ -155,22 +162,40 @@ fn an_empty_string_array_without_its_buffers_is_refused() {
         };
         // SAFETY: `RawArray` is the C-Data array struct `FFI_ArrowArray` wraps, field
         // for field; the array is live until its `release` runs.
-        let array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(bare) };
+        let mut array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(bare) };
         let schema = FFI_ArrowSchema::try_from(&dtype).unwrap();
         // SAFETY: a live C-Data pair, as a faulty producer exports it.
-        let err = unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, max_bytes: None }) }.unwrap_err();
+        let err = unsafe {
+            column_from_c_capsules_with(
+                (&mut array as *mut FFI_ArrowArray).cast(),
+                (&schema as *const FFI_ArrowSchema).cast(),
+                ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: true, max_bytes: None },
+            )
+        }
+        .unwrap_err();
         assert!(err.to_string().contains("has 3 buffers, got 0"), "{err}");
         // the empty array a real producer exports is still read
         let whole = column_to_arrow(&Column::str(Vec::new())).unwrap();
-        let (array, schema) = to_ffi(&whole.to_data()).unwrap();
+        let (mut array, schema) = to_ffi(&whole.to_data()).unwrap();
         // SAFETY: a live, just-exported C-Data pair.
-        assert_eq!(unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, max_bytes: None }) }.unwrap().len(), 0);
+        assert_eq!(
+            unsafe {
+                column_from_c_capsules_with(
+                    (&mut array as *mut FFI_ArrowArray).cast(),
+                    (&schema as *const FFI_ArrowSchema).cast(),
+                    ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: true, max_bytes: None },
+                )
+            }
+            .unwrap()
+            .len(),
+            0
+        );
     }
 }
 
 /// `a` checked against a schema of its own shape: format `n` (no buffers) or `l`
 /// (two), and as many `n` children — and an `n` dictionary — as it has.
-fn check_shaped(a: &RawArray) -> Result<(), ArrowError> {
+fn check_shaped(a: &RawArray) -> Result<()> {
     let mut leaf = raw(c"n".as_ptr(), std::ptr::null());
     let leaf: *mut RawSchema = &mut leaf;
     let mut children = vec![leaf; a.n_children.max(0) as usize];
@@ -259,7 +284,7 @@ fn primitive_buffer_bound_accounts_for_arrow_rusts_bit_arithmetic() {
 
 /// An empty string array whose offsets buffer starts at `offsets`, imported as a
 /// producer exports it with `offset` and `null_count`.
-fn import_empty_strings(dtype: &DataType, offsets: *const c_void, offset: i64, null_count: i64) -> Result<Column, ArrowError> {
+fn import_empty_strings(dtype: &DataType, offsets: *const c_void, offset: i64, null_count: i64) -> Result<Column> {
     let values = [0u8; 8];
     let mut buffers: [*const c_void; 3] = [std::ptr::null(), offsets, values.as_ptr().cast()];
     let raw = RawArray {
@@ -276,10 +301,16 @@ fn import_empty_strings(dtype: &DataType, offsets: *const c_void, offset: i64, n
     };
     // SAFETY: `RawArray` is the C-Data array struct `FFI_ArrowArray` wraps, field for
     // field; it and the buffers it points to live until the import returns.
-    let array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
+    let mut array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
     let schema = FFI_ArrowSchema::try_from(dtype).unwrap();
     // SAFETY: a live C-Data pair, as a faulty producer exports it.
-    unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, max_bytes: None }) }
+    unsafe {
+        column_from_c_capsules_with(
+            (&mut array as *mut FFI_ArrowArray).cast(),
+            (&schema as *const FFI_ArrowSchema).cast(),
+            ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: true, max_bytes: None },
+        )
+    }
 }
 
 /// An empty string array is still checked as far as building it reads it: a
@@ -345,16 +376,24 @@ fn an_arrow_input_prices_its_import_and_its_text_cast_before_reading() {
     let window = unsafe { decimals.clone().into_builder().buffers(vec![moved]).build_unchecked() }.slice(1, 3);
     let decimal = input(&window);
     assert_eq!(decimal.rows(), 3);
-    // the window's three values copied, then three floats retained
-    assert_eq!(decimal.import_bytes(ImportOptions { copy: false, max_bytes: None }).unwrap(), (16 * 3 + 8 * 3, 8 * 3));
-    assert_eq!(decimal.owned_bytes().unwrap(), 8 * 3);
-    let cells = [Cell::F64(f64::NAN), Cell::F64(-0.25), Cell::F64(0.07)];
-    assert_eq!(decimal.text_cast_price().unwrap(), Some(text_cast_price(cells)));
-    let column = decimal.into_column(ImportOptions { copy: false, max_bytes: Some(16 * 3 + 8 * 3) }).unwrap();
-    assert!(column.get_f64(0).is_nan());
+    // The window's three values are copied, then three floats and a validity word are retained.
+    let retained = 8 * 3 + 8;
+    let peak = 16 * 3 + retained;
+    for copy in [false, true] {
+        let options = BudgetImportOptions { copy, nan_to_na: volas_core::FloatNaNMode::Preserve };
+        assert_eq!(
+            crate::column_import_budget(std::slice::from_ref(&decimal), options).unwrap(),
+            (u128::from(peak), u128::from(retained)),
+        );
+    }
+    assert_eq!(decimal.schema().dtype(), volas_core::DType::F64);
+    let cells = [Cell::Missing, Cell::F64(-0.25), Cell::F64(0.07)];
+    assert_eq!(decimal.text_cast_price(volas_core::FloatNaNMode::Preserve).unwrap(), Some(text_cast_price(cells)));
+    let column = decimal.into_column(ImportOptions { max_bytes: Some(peak), ..ImportOptions::default() }).unwrap();
+    assert!(!column.is_valid(0));
     assert_eq!((column.get_f64(1), column.get_f64(2)), (-0.25, 0.07));
 
-    let price = |array: &ArrayRef| input(&array.to_data()).text_cast_price();
+    let price = |array: &ArrayRef| input(&array.to_data()).text_cast_price(volas_core::FloatNaNMode::Preserve);
     let keyed = DictionaryArray::try_new(
         Int8Array::from(vec![Some(0), None, Some(1), Some(2)]),
         Arc::new(Int64Array::from(vec![Some(-7), Some(40), None])),
@@ -365,13 +404,13 @@ fn an_arrow_input_prices_its_import_and_its_text_cast_before_reading() {
         (Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])), vec![Cell::Bool(true), Cell::Missing, Cell::Bool(false)]),
         (
             Arc::new(TimestampMillisecondArray::from(vec![Some(1), None])),
-            vec![Cell::Datetime(1_000_000), Cell::Datetime(volas_core::datetime::NAT)],
+            vec![Cell::Datetime(1_000_000), Cell::Missing],
         ),
         (Arc::new(Date32Array::from(vec![Some(1)])), vec![Cell::Datetime(86_400_000_000_000)]),
-        (Arc::new(Float32Array::from(vec![Some(1.5), None])), vec![Cell::F32(1.5), Cell::F32(f32::NAN)]),
+        (Arc::new(Float32Array::from(vec![Some(1.5), None])), vec![Cell::F32(1.5), Cell::Missing]),
         (Arc::new(UInt16Array::from(vec![Some(3)])), vec![Cell::I64(3)]),
         (Arc::new(Int32Array::from(vec![Some(-2), None])), vec![Cell::I32(-2), Cell::Missing]),
-        (Arc::new(NullArray::new(2)), vec![Cell::F64(f64::NAN); 2]),
+        (Arc::new(NullArray::new(2)), vec![Cell::Missing; 2]),
     ];
     for (array, cells) in cases {
         assert_eq!(price(&array).unwrap(), Some(text_cast_price(cells)), "{:?}", array.data_type());
@@ -379,4 +418,121 @@ fn an_arrow_input_prices_its_import_and_its_text_cast_before_reading() {
     assert_eq!(price(&(Arc::new(StringArray::from(vec!["a"])) as ArrayRef)).unwrap(), None);
     let over = price(&(Arc::new(UInt64Array::from(vec![Some(u64::MAX)])) as ArrayRef)).unwrap_err();
     assert!(over.to_string().contains("exceeds i64::MAX"), "{over}");
+}
+
+/// Schema-only and array capsules use the same validated Arrow leaf mapping.
+#[test]
+fn schema_classification_matches_materialized_dtype_for_every_admitted_format() {
+    use arrow_schema::TimeUnit;
+
+    let admitted = [
+        DataType::Null,
+        DataType::Boolean,
+        DataType::Int8,
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::UInt64,
+        DataType::Float32,
+        DataType::Float64,
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+        DataType::Date32,
+        DataType::Date64,
+        DataType::Decimal128(12, 2),
+        DataType::Decimal256(40, 2),
+        DataType::Utf8,
+        DataType::LargeUtf8,
+        DataType::Utf8View,
+    ];
+
+    for dtype in admitted {
+        for wrapped in [
+            dtype.clone(),
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(dtype.clone())),
+        ] {
+            let empty = arrow_array::new_empty_array(&wrapped);
+            let (mut array, schema) = to_ffi(&empty.to_data()).unwrap();
+            let from_schema = unsafe { crate::ColumnSchema::from_c_schema(&schema) }.unwrap().dtype();
+            let input = unsafe {
+                ArrowInput::from_c_capsules(
+                    (&mut array as *mut FFI_ArrowArray).cast(),
+                    (&schema as *const FFI_ArrowSchema).cast(),
+                )
+            }
+            .unwrap();
+            let from_input = input.schema().dtype();
+            let column = input
+                .into_column(ImportOptions {
+                    copy: true,
+                    ..ImportOptions::default()
+                })
+                .unwrap();
+            assert_eq!(from_schema, from_input, "{wrapped:?}");
+            assert_eq!(from_input, column.dtype(), "{wrapped:?}");
+        }
+    }
+
+    for key in ["c", "C", "s", "S", "i", "I", "l", "L"] {
+        let spec =
+            format_spec(key.as_bytes()).expect("dictionary key format must be in format_spec");
+        assert!(
+            spec.dictionary_key,
+            "expected dictionary_key=true for {key:?}"
+        );
+        assert!(is_column_format(key, true));
+    }
+    for non_key in [
+        "+s",
+        "n",
+        "b",
+        "f",
+        "g",
+        "u",
+        "U",
+        "vu",
+        "tdD",
+        "tdm",
+        "tsn:",
+        "d:10,2",
+        "d:40,2,256",
+    ] {
+        let spec = format_spec(non_key.as_bytes()).expect("format must be in format_spec");
+        assert!(
+            !spec.dictionary_key,
+            "expected dictionary_key=false for {non_key:?}"
+        );
+        assert!(!is_column_format(non_key, true));
+    }
+}
+
+#[test]
+fn arrow_input_from_c_capsules_empties_array_and_is_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<ArrowInput>();
+
+    let (mut array, schema) = column_to_c_data(&Column::i64(vec![7, 8, 9])).unwrap();
+    let array_ptr = (&mut array as *mut FFI_ArrowArray).cast::<c_void>();
+    let schema_ptr = (&schema as *const FFI_ArrowSchema).cast::<c_void>();
+    // SAFETY: `array` and `schema` are a fresh, valid C-Data pair owned by this test.
+    let input = unsafe { ArrowInput::from_c_capsules(array_ptr, schema_ptr) }.unwrap();
+    assert!(array.is_released(), "array capsule slot must be emptied on take");
+    // SAFETY: `array` is alive and already released; `schema` is alive.
+    let second = unsafe { ArrowInput::from_c_capsules(array_ptr, schema_ptr) }
+        .err()
+        .expect("second consume must fail")
+        .to_string();
+    assert!(second.contains("already released"), "{second}");
+    drop((array, schema));
+
+    let col = std::thread::spawn(move || input.into_column(ImportOptions::default()))
+        .join()
+        .unwrap()
+        .unwrap();
+    assert_eq!(col.as_i64().unwrap(), &[7, 8, 9]);
 }

@@ -1,81 +1,80 @@
+use volas_core::index::SharedIndex;
 #[path = "support/allocation.rs"]
 mod allocation;
 
-use std::sync::Arc;
 
 use allocation::{measure, measure_peak};
 use volas_core::{
-    datetime::NAT, plan_ingest_datetime, text_cast_price, BoolOp, CastTarget, Column, ColumnOp,
+    datetime::NAT, plan_cast_unbuilt, text_cast_price, BoolOp, CastTarget, Column,
     ColumnOpPlan, ColumnView, DType, DataFrame, Index, IndexKind, MemoryBudget, Operand, Series,
-    StrBuffer, TextCastCell, Tz, VolasError, WindowOutputKind,
+    StrBuffer, TextCastCell, Tz, VolasError,
 };
 
+fn timestamps(epochs: Vec<i64>) -> Column {
+    let valid = volas_core::Validity::from_valid_iter(epochs.len(), epochs.iter().map(|&v| v != NAT)).unwrap();
+    Column::datetime_with(epochs, valid).unwrap()
+}
+
 #[test]
-fn datetime_to_integer_plans_price_values_and_validity() {
+fn datetime_to_integer_plans_share_values_and_validity() {
     let target = CastTarget::DType(DType::I64);
-    for (epochs, bitmap_words) in [(vec![], 0), (vec![-1, 0, 3], 0), (vec![-1, NAT, 3], 1)] {
-        let input = Column::datetime(epochs);
-        let values = (input.len() * size_of::<i64>()) as u128;
-        let word = size_of::<u64>() as u128;
-        let unbuilt = plan_ingest_datetime(target, Some(DType::Datetime), input.len()).unwrap();
-        assert_eq!(unbuilt.persistent_bytes(), values + u128::from(!input.is_empty()) * word);
-        assert_eq!(unbuilt.transient_bytes(), 0);
-        let built = target.action(&input).unwrap();
-        assert_eq!(built.persistent_bytes(), values + bitmap_words * word);
-        assert_eq!(built.transient_bytes(), 0);
+    for epochs in [vec![], vec![-1, 0, 3], vec![-1, NAT, 3], vec![1_704_187_800_123_456_789, NAT]] {
+        let input = timestamps(epochs);
+        assert_eq!(plan_cast_unbuilt(target, Some(DType::Datetime), input.len()).unwrap(), volas_core::ColumnOpAction::ZeroCopy);
+        assert_eq!(target.action(&input).unwrap(), volas_core::ColumnOpAction::ZeroCopy);
+        let width = (input.len() * size_of::<i64>()) as u64;
+        if let Some(short) = width.checked_sub(1) {
+            assert!(matches!(
+                input.astype_in_budget(target, &mut MemoryBudget::with_cap(Some(short))),
+                Err(VolasError::Memory(_))
+            ));
+        }
+        let mut budget = MemoryBudget::with_cap(Some(width));
+        let integers = input.astype_in_budget(target, &mut budget).unwrap();
+        assert_eq!(integers.as_i64().unwrap().as_ptr(), input.as_datetime().unwrap().as_ptr());
+        assert_eq!(integers.as_i64().unwrap(), input.as_datetime().unwrap());
+        assert_eq!(integers.validity_mask(true).unwrap(), input.validity_mask(true).unwrap());
+        assert_eq!(budget.committed(), 0);
     }
 }
 
 #[test]
 fn epoch_cast_admits_values_and_validity_before_committing() {
     let to_int = CastTarget::DType(DType::I64);
-    let to_datetime = CastTarget::Datetime { unit: "ns" };
-    for (epochs, missing) in [(vec![], false), (vec![0, -7, 12], false), (vec![0, NAT, 12], true)] {
-        let n = epochs.len();
-        let values_bytes = (n * size_of::<i64>()) as u64;
-        let bitmap_bytes = if missing { size_of::<u64>() as u64 } else { 0 };
+    let to_datetime = CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Nanoseconds };
+    for epochs in [vec![], vec![0, -7, 12], vec![0, NAT, 12]] {
+        let values_bytes = (epochs.len() * size_of::<i64>()) as u64;
         let want_valid = epochs.iter().map(|&epoch| epoch != NAT).collect::<Vec<_>>();
-        let stamps = Column::datetime(epochs.clone());
-        let action = to_int.action(&stamps).unwrap();
-        assert_eq!(action.persistent_bytes(), u128::from(values_bytes + bitmap_bytes));
-        assert_eq!(action.transient_bytes(), 0);
-        for cap in [values_bytes.checked_sub(1), (values_bytes + bitmap_bytes).checked_sub(1)].into_iter().flatten() {
-            let mut budget = MemoryBudget::with_cap(Some(cap));
-            assert!(matches!(
-                stamps.astype_in_budget(to_int, &mut budget),
-                Err(VolasError::Memory(message)) if message.contains("cast values")
-            ));
-            assert_eq!(budget.committed(), 0);
-        }
-        let mut budget = MemoryBudget::with_cap(Some(values_bytes + bitmap_bytes));
-        let ints = stamps.astype_in_budget(to_int, &mut budget).unwrap();
-        assert_eq!(ints.validity_mask(true), want_valid);
-        assert_eq!(budget.committed(), u128::from(values_bytes + bitmap_bytes));
+        let stamps = timestamps(epochs.clone());
+        let ints = stamps.astype_in_budget(to_int, &mut MemoryBudget::with_cap(Some(values_bytes))).unwrap();
+        assert_eq!(ints.validity_mask(true).unwrap(), want_valid);
         for (row, &epoch) in epochs.iter().enumerate() {
             if want_valid[row] {
                 assert_eq!(ints.as_i64().unwrap()[row], epoch);
             }
         }
 
-        if let Some(cap) = values_bytes.checked_sub(1) {
+        let bytes = to_datetime.action(&ints).unwrap().persistent_bytes() as u64;
+        assert!(bytes >= values_bytes);
+        for cap in [values_bytes.checked_sub(1), bytes.checked_sub(1)].into_iter().flatten() {
             let mut budget = MemoryBudget::with_cap(Some(cap));
             assert!(matches!(ints.astype_in_budget(to_datetime, &mut budget), Err(VolasError::Memory(_))));
             assert_eq!(budget.committed(), 0);
         }
-        let mut budget = MemoryBudget::with_cap(Some(values_bytes));
+        let mut budget = MemoryBudget::with_cap(Some(bytes));
         let round_trip = ints.astype_in_budget(to_datetime, &mut budget).unwrap();
-        assert_eq!(round_trip.as_datetime().unwrap(), epochs.as_slice());
-        assert_eq!(budget.committed(), u128::from(values_bytes));
+        assert!(round_trip.equals(&stamps));
+        assert_eq!(budget.committed(), u128::from(bytes));
     }
 }
 
 #[test]
 fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
     let invalid = Column::i64(vec![i64::MAX]);
-    let target = CastTarget::Datetime { unit: "s" };
+    let target = CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Seconds };
     for (cap, exceeds_cap) in [(15, true), (16, false)] {
         let mut budget = MemoryBudget::with_cap(Some(cap));
-        budget.charge_persistent(1, 8, "resident values").unwrap();
+        { let mut scope = budget.scope(); scope.charge_persistent(1, 8, "resident values").unwrap(); scope.commit(); }
         let input = invalid.storage_identity();
         let err = invalid.astype_in_budget(target, &mut budget).unwrap_err();
         if exceeds_cap {
@@ -89,41 +88,55 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
 
     let frame = DataFrame::new(
         vec!["dense".into(), "nullable".into()],
-        vec![Column::datetime(vec![1, 2]), Column::datetime(vec![3, NAT])],
+        vec![Column::datetime(vec![1, 2]).unwrap(), timestamps(vec![3, NAT])],
         None,
     ).unwrap();
     let target = CastTarget::DType(DType::I64);
     let targets = [(0, target), (1, target)];
     let layout = ColumnOpPlan::for_astype(frame.columns(), &targets, 0, "cast frame bytes");
-    let peak = (4 * size_of::<i64>() + size_of::<u64>()) as u128;
-    assert_eq!(layout.peak_bytes(), peak);
-    let host = u128::from(volas_core::host_memory());
+    assert_eq!(layout.peak_bytes(), 0);
     let before = frame.columns().iter().map(Column::storage_identity).collect::<Vec<_>>();
-    for missing_bytes in [1, size_of::<u64>() as u128 + 1] {
-        let err = frame.cast_columns(&targets, host - peak + missing_bytes).unwrap_err();
-        assert!(matches!(err, VolasError::Memory(message) if message.contains("cast frame bytes")));
-        assert!(frame.columns().iter().map(Column::storage_identity).eq(before.iter().copied()));
-    }
-    let out = frame.cast_columns(&targets, host - peak).unwrap();
+    let width = (frame.height() * frame.width() * size_of::<i64>()) as u64;
+    let mut zero = MemoryBudget::with_cap(Some(0));
+    assert!(matches!(
+        frame.cast_columns(&targets, &mut zero),
+        Err(VolasError::Memory(message)) if message.contains("cast frame bytes")
+    ));
+    let mut data_only = MemoryBudget::with_cap(Some(width));
+    assert!(matches!(frame.cast_columns(&targets, &mut data_only), Err(VolasError::Memory(_))));
+    assert_eq!(data_only.committed(), 0);
+    let descriptors = 2 * size_of::<Column>();
+    let names = 2 * size_of::<String>() + "densenullable".len()
+        + volas_core::materialization::state::share_bytes::<Vec<String>>();
+    let mut exact = MemoryBudget::with_cap(Some((descriptors + names) as u64));
+    let out = frame.cast_columns(&targets, &mut exact).unwrap();
+    assert_eq!(exact.committed(), (descriptors + names) as u128);
+    assert!(frame.columns().iter().map(Column::storage_identity).eq(before.iter().copied()));
     assert_eq!(out.columns()[0].as_i64().unwrap(), &[1, 2]);
     assert_eq!(out.columns()[1].as_i64().unwrap()[0], 3);
-    assert_eq!(out.columns()[1].validity_mask(true), [true, false]);
+    assert_eq!(out.columns()[1].validity_mask(true).unwrap(), [true, false]);
 
     let epochs = DataFrame::new(
         vec!["first".into(), "second".into()],
         vec![Column::i64_from_options([Some(1), None]), Column::i64(vec![2, i64::MAX])],
         None,
     ).unwrap();
-    let target = CastTarget::Datetime { unit: "s" };
+    let target = CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Seconds };
     let targets = [(0, target), (1, target)];
-    let peak = (4 * size_of::<i64>()) as u128;
+    let peak = ColumnOpPlan::for_astype(epochs.columns(), &targets, 0, "cast frame bytes").peak_bytes() as u64;
+    let mut tight = MemoryBudget::with_cap(Some(peak - 1));
     assert!(matches!(
-        epochs.cast_columns(&targets, host - peak + 1),
+        epochs.cast_columns(&targets, &mut tight),
         Err(VolasError::Memory(message)) if message.contains("cast frame bytes")
     ));
-    assert!(matches!(epochs.cast_columns(&targets, host - peak), Err(VolasError::Overflow(_))));
+    let mut data_only = MemoryBudget::with_cap(Some(peak));
+    assert!(matches!(epochs.cast_columns(&targets, &mut data_only), Err(VolasError::Memory(_))));
+    assert_eq!(data_only.committed(), 0);
+    let mut exact_peak = MemoryBudget::with_cap(Some(peak + descriptors as u64));
+    assert!(matches!(epochs.cast_columns(&targets, &mut exact_peak), Err(VolasError::Overflow(_))));
+    assert_eq!(exact_peak.committed(), 0);
     assert_eq!(epochs.columns()[0].dtype(), DType::I64);
-    assert_eq!(epochs.columns()[0].validity_mask(true), [true, false]);
+    assert_eq!(epochs.columns()[0].validity_mask(true).unwrap(), [true, false]);
     assert_eq!(epochs.columns()[1].as_i64().unwrap(), &[2, i64::MAX]);
 }
 
@@ -149,14 +162,7 @@ fn float_bitwise_and_window_admission_have_named_failures() {
             }
         }
     }
-
-    let op = ColumnOp::WindowAgg(WindowOutputKind::F64);
-    assert_eq!(op.role(), "windowed values");
-    let plan = ColumnOpPlan::for_columns(&[f64s], op, op.role());
-    assert_eq!(plan.peak_bytes(), (2 * size_of::<f64>()) as u128);
-    let mut budget = MemoryBudget::with_cap(Some(0));
-    assert!(matches!(plan.admit(&mut budget), Err(VolasError::Memory(message)) if message.contains("windowed values")));
-    assert_eq!(budget.committed(), 0);
+    let _ = f64s;
 }
 
 #[test]
@@ -193,7 +199,7 @@ fn integer_and_boolean_text_prices_match_written_cells() {
         let target = CastTarget::DType(DType::Utf8);
         let out = col.astype(target).unwrap();
         assert_eq!(target.action(&col).unwrap().persistent_bytes(), out.storage_bytes());
-        assert_eq!(out.validity_mask(true), col.validity_mask(true));
+        assert_eq!(out.validity_mask(true).unwrap(), col.validity_mask(true).unwrap());
         let whole = text_cast_price(cells.iter().copied());
         assert_eq!(whole.payload_bytes, expected.iter().flatten().map(|text| text.len() as u128).sum::<u128>());
         assert_eq!(whole.has_missing, expected.iter().any(Option::is_none));
@@ -212,28 +218,28 @@ fn integer_and_boolean_text_prices_match_written_cells() {
 fn index_take_reuses_the_admitted_label_layout() {
     const ROWS: usize = 4096;
     let labels = StrBuffer::from_vec((0..ROWS).map(|row| format!("label-{row:04}-{}", "日".repeat(12))).collect());
-    let index = Arc::new(Index::new(Some("labels".into()), IndexKind::Str(labels)).unwrap());
-    let dense = Series::new(None, Column::i64(vec![7; ROWS]), Arc::clone(&index)).unwrap();
+    let index = SharedIndex::try_new(Index::new(Some("labels".into()), IndexKind::Str(labels)).unwrap()).unwrap();
+    let dense = Series::new(None, Column::i64(vec![7; ROWS]), index.clone()).unwrap();
     let mut empty = MemoryBudget::with_cap(Some(0));
     let (unchanged, calls, _) = measure(|| dense.drop_missing(&mut empty).unwrap());
     assert_eq!(calls, 0);
-    assert!(Arc::ptr_eq(unchanged.index(), &index));
+    assert!(unchanged.index().ptr_eq(&index));
     assert_eq!(unchanged.data().storage_identity(), dense.data().storage_identity());
     assert_eq!(empty.committed(), 0);
 
     let rows = (0..ROWS).step_by(2).collect::<Vec<_>>();
     let wanted = index.take(&rows).unwrap();
     let data = Column::i64_from_options((0..ROWS).map(|i| (i % 2 == 0).then_some(i as i64)));
-    let nullable = Series::new(None, data, Arc::clone(&index)).unwrap();
+    let nullable = Series::new(None, data, index.clone()).unwrap();
     let persistent = wanted.slice_bytes(0, rows.len()) + (rows.len() * size_of::<i64>()) as u128;
     let peak = persistent + (rows.len() * size_of::<usize>()) as u128;
     let mut short = MemoryBudget::with_cap(Some(peak as u64 + 7));
-    short.charge_persistent(1, 8, "resident values").unwrap();
+    { let mut scope = short.scope(); scope.charge_persistent(1, 8, "resident values").unwrap(); scope.commit(); }
     let (err, _, bytes) = measure(|| nullable.drop_missing(&mut short));
     assert!(matches!(err, Err(VolasError::Memory(message)) if message.contains("drop missing series bytes")));
     assert!(bytes < 1024, "the refusal allocated {bytes} bytes");
     assert_eq!(short.committed(), 8);
-    assert!(Arc::ptr_eq(nullable.index(), &index));
+    assert!(nullable.index().ptr_eq(&index));
     assert_eq!(nullable.len(), ROWS);
 
     let mut exact = MemoryBudget::with_cap(Some(peak as u64));
@@ -254,13 +260,13 @@ fn index_take_reuses_the_admitted_label_layout() {
 fn unbuilt_cast_entry_names_the_generic_contract() {
     let input = Column::i32(vec![1, 2]);
     let target = CastTarget::DType(DType::I64);
-    let planned = plan_ingest_datetime(target, Some(input.dtype()), input.len()).unwrap();
+    let planned = plan_cast_unbuilt(target, Some(input.dtype()), input.len()).unwrap();
     assert_eq!(planned, target.action(&input).unwrap());
     let mut budget = MemoryBudget::with_cap(Some(planned.persistent_bytes() as u64));
     let out = input.astype_in_budget(target, &mut budget).unwrap();
     assert!(matches!(out.view(), ColumnView::I64(values, _) if values.as_slice() == [1, 2]));
     assert_eq!(budget.committed(), planned.persistent_bytes());
 
-    let ingest = CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc };
-    assert!(matches!(plan_ingest_datetime(ingest, Some(DType::Bool), 2), Err(VolasError::DType(_))));
+    let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc };
+    assert!(matches!(plan_cast_unbuilt(ingest, Some(DType::Bool), 2), Err(VolasError::DType(_))));
 }

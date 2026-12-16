@@ -51,8 +51,14 @@ def test_masked_array_key_rejects_unknown_signal(entry, write):
     mask = np.ma.array([True, False, True], mask=[False, True, False])
     target = df['x'] if entry == 'series' else df
     before = target.copy()
-    with pytest.raises(ValueError, match='unknown signal'):
-        select(target, mask, entry, write)
+    if write:
+        with pytest.raises(ValueError, match=r'boolean assignment mask contains volas\.NA'):
+            select(target, mask, entry, write)
+    else:
+        selected = select(target, mask, entry)
+        values = selected if entry == 'series' else selected['x']
+        assert values.to_list() == [1, 3]
+        assert selected.index.tolist() == [0, 2]
     assert target.equals(before)
     np.testing.assert_array_equal(target.index, before.index)
     np.testing.assert_array_equal(target.to_numpy(), before.to_numpy())
@@ -91,9 +97,19 @@ def test_constructor_materializes_uncached_directive_through_projection(window, 
 
 @pytest.mark.parametrize('dtype', ['float64', 'float32', 'complex128', 'U20', 'bool'])
 def test_na_fill_uses_explicit_target_representation(dtype):
+    from volas import errors
     s = DataFrame({'x': [1, None]})['x']
-    result = s.to_numpy(dtype=dtype, na_value=0.5)
-    np.testing.assert_array_equal(result, np.array([1, 0.5], dtype=dtype))
+    fill = 0.5
+    if dtype == 'U20':
+        with pytest.raises(errors.DTypeError):
+            s.to_numpy(dtype=dtype, na_value=fill)
+        fill = '0.5'
+    elif dtype == 'bool':
+        with pytest.raises(errors.DTypeError) as ei:
+            s.to_numpy(dtype=dtype, na_value='0.5')
+        assert isinstance(ei.value, TypeError)
+    result = s.to_numpy(dtype=dtype, na_value=fill)
+    np.testing.assert_array_equal(result, np.array([1, fill], dtype=dtype))
 
 
 @pytest.mark.parametrize('boundary', ['array', 'import', 'lookup', 'box'])
@@ -120,7 +136,7 @@ else:
     builtins.__import__ = importing
 try:
     # A fixed-width Unicode export allocates its result through NumPy.
-    s.to_numpy(dtype='U8') if BOUNDARY == 'array' else s.sum()
+    s.to_numpy(dtype='U8', na_value='') if BOUNDARY == 'array' else s.sum()
 except (MemoryError, AttributeError) as exc:
     assert 'boundary sentinel' in str(exc) or BOUNDARY == 'lookup'
 else:
@@ -136,17 +152,24 @@ else:
 @pytest.mark.parametrize('kind', ['series', 'masked'])
 def test_column_axis_masks_keep_labels_and_missingness(entry, write, kind):
     df = DataFrame({'x': [1, 2], 'y': [3, 4]})
+    before = df.copy()
     if kind == 'series':
         mask = DataFrame({'m': [True, False]}, index=['y', 'x'])['m']
         message = 'different indexes'
     else:
         mask = np.ma.array([True, True], mask=[False, True])
-        message = 'unknown signal'
-    with pytest.raises(ValueError, match=message):
-        if write:
-            getattr(df, entry)[:, mask] = 0
-        else:
-            getattr(df, entry)[:, mask]
+        message = r'boolean assignment mask contains volas\.NA'
+    if kind == 'masked' and not write:
+        selected = getattr(df, entry)[:, mask]
+        assert selected.columns == ['x']
+        assert selected['x'].to_list() == [1, 2]
+    else:
+        with pytest.raises(ValueError, match=message):
+            if write:
+                getattr(df, entry)[:, mask] = 0
+            else:
+                getattr(df, entry)[:, mask]
+    assert df.equals(before)
 
 
 @pytest.mark.parametrize('entry', ['frame', 'series', 'iloc', 'loc'])
@@ -182,13 +205,23 @@ def test_equality_accepts_same_instants_in_different_zones_and_names():
     assert not DataFrame({'x': [1, 2]}, index=[10, 11]).equals(DataFrame({'x': [1, 2]}, index=[11, 12]))
 
 
-@pytest.mark.parametrize('source', [[1., float('nan')], ['1', None]])
+@pytest.mark.parametrize('source', [[1., None], ['1', None]])
 def test_na_fill_never_casts_an_unspecified_missing_payload(source):
     import warnings
     with warnings.catch_warnings():
         warnings.simplefilter('error', RuntimeWarning)
+        if isinstance(source[0], str):
+            with pytest.raises(TypeError, match='cannot convert a string column to int64'):
+                DataFrame({'x': source})['x'].to_numpy(dtype='int64', na_value=7)
+            return
         got = DataFrame({'x': source})['x'].to_numpy(dtype='int64', na_value=7)
     assert got.tolist() == [1, 7]
+
+
+def test_na_fill_leaves_present_nan_to_integer_admission():
+    source = DataFrame({'x': [1., float('nan')]})['x']
+    with pytest.raises(ValueError, match='NaN is not exactly representable as int64'):
+        source.to_numpy(dtype='int64', na_value=7)
 
 
 def test_exec_fills_in_target_dtype_too():
@@ -200,8 +233,9 @@ def test_exec_fills_in_target_dtype_too():
 
 
 def test_float32_na_fill_widens_before_filling():
-    s = DataFrame({'x': np.array([1, np.nan], dtype='float32')})['x']
-    np.testing.assert_array_equal(s.to_numpy(dtype='float64', na_value=1e-100), [1., 1e-100])
+    values = np.ma.array([1, np.nan, np.nan], dtype='float32', mask=[False, True, False])
+    s = DataFrame({'x': values})['x']
+    np.testing.assert_array_equal(s.to_numpy(dtype='float64', na_value=1e-100), [1., 1e-100, np.nan])
 
 
 @pytest.mark.parametrize('series', [False, True])

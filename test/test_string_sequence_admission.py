@@ -277,10 +277,11 @@ def _run_child(body: str, rss_limit: int = RSS_LIMIT_BYTES) -> tuple[int, str, s
             big = "A" * CELL_LEN
             aliased = [big] * ROWS
             df = volas.DataFrame({"a": [1.0]})
+            df_s = volas.DataFrame({"s": ["x"]})
             for call in (
                 lambda: df.__setitem__("s", aliased),
                 lambda: volas.DataFrame({"a": [1.0]}, index=aliased),
-                lambda: df["a"].isin(aliased),
+                lambda: df_s["s"].isin(aliased),
                 lambda: volas.to_datetime(aliased),
             ):
                 try:
@@ -301,6 +302,16 @@ def _run_child(body: str, rss_limit: int = RSS_LIMIT_BYTES) -> tuple[int, str, s
             aliased_deque = collections.deque([big] * ROWS)
             zero_arr = np.broadcast_to(np.array(["A" * 100_000], dtype=object), (50_000_000,))
             df = volas.DataFrame({"a": [1.0]})
+            named = volas.DataFrame({big: [1.0]})
+
+            class AliasedNames:
+                def __len__(self):
+                    return HOST_BYTES // np.dtype(np.intp).itemsize + 1
+
+                def __getitem__(self, index):
+                    assert index == 0, "selector positions must be admitted before reading the remaining labels"
+                    return big
+
             with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as f:
                 f.write("a\\n1\\n")
                 csv_path = f.name
@@ -309,7 +320,7 @@ def _run_child(body: str, rss_limit: int = RSS_LIMIT_BYTES) -> tuple[int, str, s
                     lambda: df[aliased_list],
                     lambda: df[aliased_tuple],
                     lambda: df[zero_arr],
-                    lambda: df.loc[:, aliased_list],
+                    lambda: named.loc[:, AliasedNames()],
                     lambda: df.to_string(columns=aliased_list),
                     lambda: df.to_csv(columns=aliased_list),
                     lambda: df.drop(aliased_list, axis=1),

@@ -29,15 +29,23 @@ def test_pandas_default_backend_examples_distinguish_int_and_bool_na():
     import pandas as pd
     from volas import DataFrame
 
-    result = DataFrame({'i': [1, None], 'b': [True, None]}).to_pandas()
-    assert result['i'].dtype == np.dtype('float64')
-    assert result['i'].iloc[0] == 1 and np.isnan(result['i'].iloc[1])
+    frame = DataFrame({'i': [1, None], 'b': [True, None]})
+    result = frame.to_pandas()
+    assert result['i'].dtype == pd.Int64Dtype()
+    assert result['i'].iloc[0] == 1 and result['i'].iloc[1] is pd.NA
     assert result['b'].dtype == pd.BooleanDtype()
     assert result['b'].iloc[0] and result['b'].iloc[1] is pd.NA
+    numpy_result = frame.to_pandas(dtype_backend='numpy')
+    assert numpy_result['i'].dtype == np.dtype('float64')
+    assert numpy_result['i'].iloc[0] == 1 and np.isnan(numpy_result['i'].iloc[1])
+    assert numpy_result['b'].dtype == pd.BooleanDtype()
+    assert numpy_result['b'].iloc[0] and numpy_result['b'].iloc[1] is pd.NA
     for path in (GUIDE, GUIDE.parents[2] / 'docs' / 'interop.md'):
-        line, = [line for line in path.read_text().splitlines() if line.startswith('pdf = df.to_pandas()') and ('backend:' in line or '后端：' in line)]
-        assert 'int/bool' not in line, path
-        assert all(word in line for word in ('int', 'float64', 'NaN', 'bool', 'boolean', 'pd.NA')), path
+        lines = path.read_text().splitlines()
+        default, = [line for line in lines if line.startswith('pdf = df.to_pandas()') and '#' in line]
+        explicit, = [line for line in lines if line.startswith("pdf_numpy = df.to_pandas(dtype_backend='numpy')")]
+        assert all(word in default for word in ('Int64', 'boolean', 'pd.NA')), path
+        assert all(word in explicit for word in ('int', 'float64', 'NaN')), path
 
 
 def test_string_default_and_explicit_object_missing_documentation():
@@ -47,22 +55,24 @@ def test_string_default_and_explicit_object_missing_documentation():
     frame = DataFrame({'text': ['a', None], 'integer': [1, None]})
     series = frame['text']
     assert series.to_numpy().dtype == np.dtype('O')
-    assert series.to_numpy()[1] is None
+    assert series.to_numpy()[1] is NA
     assert series.to_numpy(dtype='object')[1] is NA
     assert frame['integer'].to_numpy(dtype='object')[1] is NA
     assert frame.to_numpy(dtype='object')[1, 0] is NA
-    assert frame.exec('text')[1] is None
+    assert frame.exec('text')[1] is NA
     assert frame.exec('text', dtype='object')[1] is NA
-    for path in (GUIDE, GUIDE.parents[2] / 'docs' / 'interop.md',
-                 GUIDE.parents[2] / 'docs' / 'series-api.md'):
+    for path in (GUIDE, GUIDE.parents[2] / 'docs' / 'interop.md'):
         text = path.read_text()
-        for assertion in ("assert text.to_numpy()[1] is None",
+        for assertion in ("assert text.to_numpy()[1] is NA",
                           "assert text.to_numpy(dtype='object')[1] is NA",
                           "assert integer.to_numpy(dtype='object')[1] is NA"):
             assert assertion in text, path
         block, = [block for block in re.findall(r'```py\n(.*?)```', text, re.S)
-                  if "assert text.to_numpy()[1] is None" in block]
+                  if "assert text.to_numpy()[1] is NA" in block]
         exec(compile(block, str(path), 'exec'), {})
+    series_api = (GUIDE.parents[2] / 'docs' / 'series-api.md').read_text()
+    assert 'A bare string export preserves `volas.NA` in its object array.' in series_api
+    assert "assert s.to_numpy(dtype='object')[1] is NA" in series_api
 
 
 def test_explicit_dtype_documentation_preserves_native_valid_values():
@@ -72,7 +82,7 @@ def test_explicit_dtype_documentation_preserves_native_valid_values():
     n = 2**53 + 1
     frame = DataFrame({'x': [n, None]})
     assert frame.to_numpy(dtype='datetime64[ns]').view('i8')[0, 0] == n
-    assert frame['x'].to_numpy(dtype='U')[0] == str(n)
+    assert frame['x'].to_numpy(dtype='U', na_value='').tolist() == [str(n), '']
     assert frame.exec('x', dtype='timedelta64[ns]').view('i8')[0] == n
     assert np.isnat(frame.to_numpy(dtype='datetime64[ns]')[1, 0])
     english = (GUIDE.parents[2] / 'docs' / 'interop.md').read_text()

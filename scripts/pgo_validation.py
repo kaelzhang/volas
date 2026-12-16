@@ -1,5 +1,7 @@
 """Independent operation expectations for deterministic training factories."""
 
+from fractions import Fraction
+
 import numpy as np
 
 COLUMNS = ("open", "high", "low", "close", "volume")
@@ -43,13 +45,23 @@ def fold(data, period=15):
     n = len(data["close"])
     starts = np.arange(0, n, period)
     ends = np.minimum(starts + period, n) - 1
+    volume = data["volume"]
     return {
         "open": data["open"][starts],
         "high": np.maximum.reduceat(data["high"], starts),
         "low": np.minimum.reduceat(data["low"], starts),
         "close": data["close"][ends],
-        "volume": np.add.reduceat(data["volume"], starts),
+        "volume": np.array(
+            [_volume_sum(volume[start : end + 1]) for start, end in zip(starts, ends, strict=True)],
+            dtype="float64",
+        ),
     }
+
+
+def _volume_sum(values):
+    # Training volumes are finite binary64 values. Sum their exact ratios,
+    # then round once, as the closed and forming bucket reductions do.
+    return float(sum(Fraction(float(value)) for value in values))
 
 
 def live_expected(data, phase):
@@ -83,6 +95,6 @@ def live_expected(data, phase):
             if c == "low"
             else v[-1]
             if c == "close"
-            else sum(v)
+            else _volume_sum(v)
         )
     return out

@@ -436,16 +436,22 @@ def test_an_array_assignment_keeps_the_hidden_history():
 def test_a_new_column_has_no_hidden_history():
     w = volas.DataFrame(F([float(i) for i in range(1, 11)]), window=2, max_lookback=['ma:3'])
     w['x'] = [5.0, 7.0]
-    assert np.isnan(w['mom:1@x'].to_list()[0]) and w['mom:1@x'].to_list()[1] == 2.0
+    assert w['mom:1@x'].to_list() == [volas.NA, 2.0]
 
 
 def test_an_assignment_converts_the_hidden_rows_exactly_or_raises():
     w = volas.DataFrame({'n': np.arange(6, dtype='int64'), 'f': [0.5] * 6}, window=2, max_lookback=2)
     w['n'] = [1.5, 2.5]  # int hidden rows convert to float exactly
     assert w.dtypes['n'] == 'float64' and w['n'].to_list() == [1.5, 2.5]
-    with pytest.raises(TypeError, match="cannot assign int64 values to column 'f' of a windowed frame"):
+    with pytest.raises(volas.errors.PrecisionLossError, match="cannot assign int64 values to column 'f' of a windowed frame") as ei:
         w['f'] = np.array([1, 2], dtype='int64')
+    assert isinstance(ei.value, ValueError)
     assert w['f'].to_list() == [0.5, 0.5]
+    wide = volas.DataFrame({'big': np.array([1 << 40] * 6, dtype='int64')}, window=2, max_lookback=2)
+    with pytest.raises(volas.errors.OutOfBoundsError, match="cannot assign int32 values to column 'big' of a windowed frame") as ei:
+        wide['big'] = np.array([1, 2], dtype='int32')
+    assert isinstance(ei.value, OverflowError)
+    assert wide['big'].to_list() == [1 << 40, 1 << 40]
     with pytest.raises(ValueError, match=r'length of values \(3\) does not match the window length \(2\)'):
         w['f'] = [1.0, 2.0, 3.0]
 
@@ -479,15 +485,15 @@ def test_ready_counts_the_complete_rows_a_declared_directive_reads(d, window):
     # leading missing closes delay the warm-up: ready turns True exactly when the first
     # visible row of the declared directive holds a value in the unbounded history
     cols = bars(40, seed=2)
-    cols['close'][:2] = np.nan
+    cols['close'] = np.ma.array(cols['close'], mask=np.arange(40) < 2)
     w = volas.DataFrame(rows(cols, 0, 1), window=window, max_lookback=[d])
     u = volas.DataFrame(rows(cols, 0, 1))
     for i in range(1, 40):
         w.append(rows(cols, i, i + 1))
         u.append(rows(cols, i, i + 1))
         w.fulfill()
-        first_visible = u[d].to_numpy()[len(u) - len(w)]
-        assert w.ready == (not np.isnan(first_visible)), i
+        first_visible = u[d].iloc[len(u) - len(w)]
+        assert w.ready == (first_visible is not volas.NA), i
 
 
 # --- a windowed frame built from a tail that carries a recursion's state ---------------
@@ -525,14 +531,22 @@ def test_a_tail_carried_into_a_window_recomputes_after_a_visible_write():
 # --- a whole-column assignment keeps the margin exactly ----------------------------------
 
 
-def test_a_narrowing_assignment_must_hold_the_hidden_rows_exactly():
-    w = volas.DataFrame(rows(bars(100), 0, 100), window=4, max_lookback=['ema:5', 'ma:5'])
+@pytest.mark.parametrize('time_frame', [None, '1m'], ids=['plain', 'time-frame'])
+def test_a_narrowing_assignment_must_hold_the_hidden_rows_exactly(time_frame):
+    w = volas.DataFrame(
+        rows(bars(100), 0, 100), window=4, max_lookback=['ema:5', 'ma:5'], time_frame=time_frame,
+    )
     v32 = np.array([101.1, 101.2, 101.3, 101.4], dtype=np.float32)
-    with pytest.raises(TypeError, match="cannot assign float32 values to column 'close'"):
+    with pytest.raises(volas.errors.PrecisionLossError, match="cannot assign float32 values to column 'close'") as ei:
         w['close'] = v32
+    assert isinstance(ei.value, ValueError)
     assert w.dtypes['close'] == 'float64'
     # hidden values a float32 holds exactly are kept
-    exact = volas.DataFrame({'close': [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5]}, window=2, max_lookback=['ma:3'])
+    exact = volas.DataFrame(
+        {'close': [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5]},
+        index=None if time_frame is None else T0 + np.arange(7) * MIN,
+        window=2, max_lookback=['ma:3'], time_frame=time_frame,
+    )
     exact['close'] = np.array([7.5, 8.5], dtype=np.float32)
     assert exact['close'].to_list() == [7.5, 8.5]
     assert exact['ma:3'].to_list() == [(3.5 + 4.5 + 7.5) / 3, (4.5 + 7.5 + 8.5) / 3]

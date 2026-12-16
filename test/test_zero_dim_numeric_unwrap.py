@@ -304,18 +304,25 @@ def test_zero_dim_numeric_subclass_cached_directive_column_writes(cls, dtype, ra
 def test_zero_dim_nan_subclass_reads_underlying_nan_not_finite_override():
     v_nan = _make_zero_dim(np.nan, ">f8", _FiniteOverride)
 
-    assert DataFrame({"x": [v_nan, 1.0]})["x"].isna().to_list() == [True, False]
+    values = DataFrame({"x": [v_nan, 1.0]})["x"]
+    assert values.isna().to_list() == [False, False]
+    assert values.isnan().to_list() == [True, False]
 
     df = DataFrame({"x": [1, 2]})
-    df.iat[0, 0] = v_nan
-    assert df["x"].to_list() == [NA, 2]
+    with pytest.raises(ValueError, match="NaN is not exactly representable as int64"):
+        df.iat[0, 0] = v_nan
+    assert df["x"].to_list() == [1, 2]
 
     df_f = DataFrame({"x": [1.0, 2.0]})
     df_f["v"] = v_nan
-    assert df_f["v"].isna().to_list() == [True, True]
+    assert df_f["v"].isna().to_list() == [False, False]
+    assert df_f["v"].isnan().to_list() == [True, True]
 
     assert df_f["x"].fillna(v_nan).to_list() == [1.0, 2.0]
-    assert (DataFrame({"b": [True, False]})["b"] & v_nan).to_list() == [NA, False]
+    flags = DataFrame({"b": [True, False]})["b"]
+    with pytest.raises(TypeError, match="bitwise operands require boolean or integer dtype"):
+        flags & v_nan
+    assert (flags & NA).to_list() == [NA, False]
 
 
 def test_zero_dim_unsigned_overflow_and_exact_int64_checks_bypass_subclass():
@@ -337,21 +344,21 @@ def test_zero_dim_unsigned_overflow_and_exact_int64_checks_bypass_subclass():
     assert df_f["x"].to_list() == [float(2**63)]
     assert (DataFrame({"x": [0]})["x"] + ovf_exact).to_list() == [float(2**63)]
 
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         df_f.iat.__setitem__((0, 0), ovf_inexact)
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         _ = DataFrame({"x": [0]})["x"] + ovf_inexact
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         _ = DataFrame({"x": [0]})["x"] == ovf_inexact
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         DataFrame({"x": [0, None]})["x"].fillna(ovf_inexact)
 
     # 2**53 + 1 stays exact in int64 and refuses inexact promotion to float64
     assert DataFrame({"x": [big_i64]})["x"].to_list() == [2**53 + 1]
     assert (DataFrame({"x": [2**53, 2**53 + 1]})["x"] == big_i64).to_list() == [False, True]
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError):
         DataFrame({"x": [big_i64, 1.5]})
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError):
         df_f.iat.__setitem__((0, 0), big_i64)
 
 
@@ -424,7 +431,7 @@ def test_non_ndarray_numeric_objects_keep_python_protocol():
     df = DataFrame({"x": [1.0, None]})
     assert (df["x"] + IntLike()).to_list()[0] == 8.0
     assert (df["x"] + FloatLike()).to_list()[0] == 4.5
-    assert (df["x"] == IntLike()).to_list() == [False, False]
+    assert (df["x"] == IntLike()).to_list() == [False, NA]
     assert df["x"].fillna(FloatLike()).to_list() == [1.0, 3.5]
     assert df["x"].replace(1.0, FloatLike()).to_list()[0] == 3.5
 
@@ -532,17 +539,17 @@ def test_zero_dim_integer_subclass_in_positional_slice_writes_plain_and_cached(c
 
     # Cached directive column write must overwrite only the selected rows
     df_cached = DataFrame({"close": [10.0, 20.0, 30.0, 40.0]})
-    _ = df_cached["ma:2"]  # [nan, 15.0, 25.0, 35.0]
+    _ = df_cached["ma:2"]  # [NA, 15.0, 25.0, 35.0]
     df_cached.iloc[k:, 1] = 99.0
     ma_vals = df_cached["ma:2"].to_list()
-    assert np.isnan(ma_vals[0]) and ma_vals[1:] == [15.0, 99.0, 99.0]
+    assert ma_vals[0] is NA and ma_vals[1:] == [15.0, 99.0, 99.0]
 
     # Source-column slice write invalidates and recomputes the cached directive on the true range
     df_src = DataFrame({"close": [10.0, 20.0, 30.0, 40.0]})
     _ = df_src["ma:2"]
     df_src.iloc[k:, 0] = 100.0
     recomputed = df_src["ma:2"].to_list()
-    assert np.isnan(recomputed[0]) and recomputed[1:] == [15.0, 60.0, 100.0]
+    assert recomputed[0] is NA and recomputed[1:] == [15.0, 60.0, 100.0]
 
 
 def test_positional_slice_negative_clamped_zero_and_empty_edges():

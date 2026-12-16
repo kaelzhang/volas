@@ -120,15 +120,22 @@ ELEMENTWISE_CASES = [
     ids=[c[0] for c in ELEMENTWISE_CASES],
 )
 def test_series_method_matches_pandas(values, method, args, expected):
-    _assert_vals(getattr(_series(values), method)(*args), expected)
+    if method in ("fillna", "isna", "notna"):
+        values = [volas.NA if np.isnan(x) else x for x in values]
+    series = _series(values)
+    out = getattr(series, method)(*args)
+    _assert_vals(out, expected)
+    assert _idx(out) == _idx(series)
+    if method == "fillna":
+        assert out.dtype == series.dtype
 
 
-def test_diff_on_bool_series_raises():
-    # diff is subtraction, and bool - bool is unsupported (use ^), so a bool
-    # Series's diff raises rather than funnelling through float64 (lossless-conversion rule,
-    # consistent with bool-bool subtraction).
-    with pytest.raises(Exception):
-        _series([False, True, True, False, False]).diff(1)
+def test_diff_on_bool_series_uses_xor():
+    series = _series([False, True, True, False, False])
+    out = series.diff(1)
+    assert out.dtype == "bool" and _idx(out) == _idx(series)
+    assert out.iloc[0] is volas.NA
+    assert out.to_list()[1:] == [True, False, True, False]
 
 
 # (id, values, expected_values, surviving_index) — dropna returns a shorter
@@ -151,6 +158,8 @@ DROPNA_CASES = [
     ids=[c[0] for c in DROPNA_CASES],
 )
 def test_dropna_matches_pandas(values, expected_values, surviving_index):
-    out = _series(values).dropna()
+    series = _series([volas.NA if np.isnan(x) else x for x in values])
+    out = series.dropna()
     _assert_vals(out, expected_values)
     assert _idx(out) == surviving_index
+    assert out.dtype == series.dtype

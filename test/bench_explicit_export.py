@@ -13,10 +13,13 @@ def build(entry, source, target, missing, filled):
     if missing:
         # Dense missing complements complete data: temporal object exports use
         # the missing singleton instead of allocating a Timestamp per slot.
-        values[:] = np.nan if source == 'float64' else np.datetime64('NaT')
+        if values.dtype.kind == 'M':
+            values[:] = np.datetime64('NaT')
+        else:
+            values = np.ma.array(values, mask=True)
     frame = DataFrame({'x': values})
     obj = frame if entry == 'frame' else frame['x']
     kwargs = {'dtype': target}
     if filled:
-        kwargs['na_value'] = 0
+        kwargs['na_value'] = np.datetime64(0, 'ns') if np.dtype(target).kind == 'M' else 0
     return lambda: obj.to_numpy(**kwargs)

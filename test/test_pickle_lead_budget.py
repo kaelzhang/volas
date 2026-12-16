@@ -19,7 +19,7 @@ st['computed'] = [dict(
     st['computed'][0], valid_rows=0, since=0, first_present=None,
     state=None, state_before_last=None, checkpoint=None, lost=None,
 )]
-run_expect(st, MemoryError, 'physical memory')
+run_expect(cover_source(st), MemoryError, 'physical memory')
 """,
     ),
     (
@@ -36,7 +36,7 @@ st['computed'] = [dict(
     st['computed'][0], valid_rows=1, since=0, first_present=None,
     state=None, state_before_last=None, checkpoint=None, lost=None,
 )]
-run_expect(st, MemoryError, 'physical memory')
+run_expect(cover_source(st), MemoryError, 'physical memory')
 """,
     ),
     (
@@ -53,7 +53,7 @@ st['computed'] = [dict(
     st['computed'][0], valid_rows=0, since=0, first_present=None,
     state=None, state_before_last=None, checkpoint=None, lost=None,
 )]
-run_expect(st, MemoryError, 'physical memory')
+run_expect(cover_source(st), MemoryError, 'physical memory')
 """,
     ),
     (
@@ -70,7 +70,7 @@ st['computed'] = [dict(
     st['computed'][0], valid_rows=0, since=0, first_present=None,
     state=None, state_before_last=None, checkpoint=None, lost=None,
 )]
-run_expect(st, MemoryError, 'physical memory')
+run_expect(cover_source(st), MemoryError, 'physical memory')
 """,
     ),
     (
@@ -91,7 +91,7 @@ st['computed'] = [dict(
     st['computed'][0], valid_rows=0, since=0, first_present=None,
     state=None, state_before_last=None, checkpoint=None, lost=None,
 )]
-run_expect(st, MemoryError, 'physical memory', roundtrip=False)
+run_expect(cover_source(st), MemoryError, 'physical memory', roundtrip=False)
 """,
     ),
     (
@@ -103,7 +103,7 @@ over = 1 << 60
 st['origin'] = over
 st['lead_rows'] = over
 st['lead'] = []
-run_expect(st, MemoryError, 'physical memory')
+run_expect(cover_source(st), MemoryError, 'physical memory')
 """,
     ),
     (
@@ -115,7 +115,7 @@ over = 1 << 60
 st['origin'] = over
 st['lead_rows'] = over
 st['lead'] = [('close', ('float64', np.array([1.0]), None))]
-run_expect(st, ValueError, 'a frame holds at most')
+run_expect(cover_source(st), ValueError, 'a frame holds at most')
 """,
     ),
 ]

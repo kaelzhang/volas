@@ -1,7 +1,7 @@
+use volas_core::index::SharedIndex;
 #[path = "support/allocation.rs"]
 mod allocation;
 
-use std::sync::Arc;
 
 use volas_core::{
     BoolOp, Column, DType, DataFrame, Index, IndexKind, Label, MemoryBudget, Operand, Series, StrBuffer, Tz, UnaryOp,
@@ -22,7 +22,7 @@ fn operands(dtype: DType) -> (Column, Column) {
         DType::I64 => (Column::i64_with(vec![5; ROWS], left).unwrap(), Column::i64_with(vec![6; ROWS], right).unwrap()),
         DType::F32 => (Column::f32(vec![5.0; ROWS]), Column::f32(vec![6.0; ROWS])),
         DType::F64 => (Column::f64(vec![5.0; ROWS]), Column::f64(vec![6.0; ROWS])),
-        DType::Datetime => (Column::datetime(vec![5; ROWS]), Column::datetime(vec![6; ROWS])),
+        DType::Datetime => (Column::datetime(vec![5; ROWS]).unwrap(), Column::datetime(vec![6; ROWS]).unwrap()),
         DType::Utf8 => (Column::str(vec!["a".into(); ROWS]), Column::str(vec!["b".into(); ROWS])),
     }
 }
@@ -43,7 +43,7 @@ fn bitwise_routes() {
     use DType::{Bool, I32, I64};
 
     let cases = DType::ALL.map(|dtype| (dtype, operands(dtype)));
-    let untyped_missing = Column::f64(vec![f64::NAN]);
+    let untyped_missing = Column::na_of(DType::F64, 1).unwrap();
     for (lhs_dtype, (lhs, _)) in &cases {
         let mut short = MemoryBudget::with_cap(Some(0));
         match lhs_dtype {
@@ -91,7 +91,7 @@ fn selection_routes() {
         let values = match dtype {
             DType::I32 => Column::i32(vec![7, 8, 9]),
             DType::I64 => Column::i64(vec![7, 8, 9]),
-            DType::Datetime => Column::datetime(vec![7, 8, 9]),
+            DType::Datetime => Column::datetime(vec![7, 8, 9]).unwrap(),
             DType::Utf8 => Column::str(vec!["a".into(), "b".into(), "c".into()]),
             DType::Bool | DType::F32 | DType::F64 => {
                 let (invalid, _) = operands(dtype);
@@ -118,11 +118,11 @@ fn selection_routes() {
     let data = Column::i64_from_options([Some(11), None, Some(37)]);
     for index in indexes {
         let frame = DataFrame::new(vec!["values".into()], vec![data.clone()], Some(index.clone())).unwrap();
-        let index = Arc::new(index);
+        let index = SharedIndex::try_new(index).unwrap();
         let series = Series::new(Some("values".into()), data.clone(), index.clone()).unwrap();
         let expected = [index.label_at(0), index.label_at(2)];
         let taken = index.take(&[0, 2]).unwrap();
-        let frame_taken = frame.take(&[0, 2]).unwrap();
+        let frame_taken = frame.take_in_budget(&[0, 2], &mut volas_core::MemoryBudget::host_default()).unwrap();
         let series_taken = series.drop_missing(&mut MemoryBudget::host_default()).unwrap();
         for out in [&taken, frame_taken.index().as_ref(), series_taken.index().as_ref()] {
             assert_eq!(out.name(), index.name());
@@ -135,7 +135,7 @@ fn selection_routes() {
         assert_eq!(frame_taken.columns()[0].as_i64().unwrap(), &[11, 37]);
         assert_eq!(series_taken.data().as_i64().unwrap(), &[11, 37]);
         assert!(matches!(index.take(&[1, 1]), Err(VolasError::Value(message)) if message.contains("duplicate labels")));
-        assert!(matches!(frame.take(&[3]), Err(VolasError::Shape(message)) if message.contains("out of bounds")));
+        assert!(matches!(frame.take_in_budget(&[3], &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Index(message)) if message.contains("out of bounds")));
         if matches!(index.kind(), IndexKind::Datetime(..)) {
             assert!(matches!(index.take(&[2, 0]), Err(VolasError::Value(message)) if message.contains("strictly increasing")));
         } else {
@@ -161,9 +161,10 @@ fn bitwise_cell_broadcast_preserves_integer_width_and_missing_truth() {
         let out = integers.logical(Operand::Cell { cell: &narrow, reflected }, BoolOp::Xor).unwrap();
         assert_eq!(out.dtype(), DType::I64);
         assert_eq!(out.as_i64().unwrap()[0], wide ^ -2_i64);
-        assert_eq!(out.validity_mask(true), [true, false]);
+        assert_eq!(out.validity_mask(true).unwrap(), [true, false]);
 
-        for missing in [Column::f32(vec![f32::NAN]), Column::f64(vec![f64::NAN])] {
+        for dtype in [DType::F32, DType::F64] {
+            let missing = Column::na_of(dtype, 1).unwrap();
             for (op, expected) in [
                 (BoolOp::And, [Some(false), None, None]),
                 (BoolOp::Or, [None, Some(true), None]),
@@ -173,6 +174,9 @@ fn bitwise_cell_broadcast_preserves_integer_width_and_missing_truth() {
                 assert_eq!(out.dtype(), DType::Bool);
                 assert_eq!([out.truth_at(0), out.truth_at(1), out.truth_at(2)], expected);
             }
+        }
+        for nan in [Column::f32(vec![f32::NAN]), Column::f64(vec![f64::NAN])] {
+            assert!(matches!(flags.logical(Operand::Cell { cell: &nan, reflected }, BoolOp::And), Err(VolasError::DType(_))));
         }
     }
 }

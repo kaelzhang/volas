@@ -975,8 +975,14 @@ def test_api_interop(benchmark, indicator, candidate, interop_registry):
 
 @pytest.mark.parametrize('candidate', ['volas'])
 @pytest.mark.parametrize('entry', ['frame', 'series'])
-@pytest.mark.parametrize('source', ['float64', 'datetime64[ns]'])
-@pytest.mark.parametrize('target', ['float64', 'datetime64[ns]', 'object'])
+@pytest.mark.parametrize(('target', 'source'), [
+    ('float64', 'float64'),
+    ('float64', 'datetime64[ns]'),
+    ('datetime64[ns]', 'int64'),
+    ('datetime64[ns]', 'datetime64[ns]'),
+    ('object', 'float64'),
+    ('object', 'datetime64[ns]'),
+])
 @pytest.mark.parametrize('missing', [False, True], ids=['complete', 'missing'])
 @pytest.mark.parametrize('filled', [False, True], ids=['default', 'fill'])
 def test_explicit_export(benchmark, candidate, entry, source, target, missing, filled):

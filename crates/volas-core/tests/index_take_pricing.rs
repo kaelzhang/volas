@@ -1,7 +1,6 @@
-use std::sync::Arc;
+use volas_core::index::SharedIndex;
 
-use volas_core::strbuf::StrBuffer;
-use volas_core::{Column, ColumnView, DType, Index, IndexKind, MemoryBudget, Series, Tz, UnaryOp, VolasError};
+use volas_core::{Column, ColumnView, DType, Index, IndexKind, MemoryBudget, Series, StrBuffer, Tz, UnaryOp, VolasError};
 
 #[test]
 fn column_admission_exposes_named_operations() {
@@ -21,7 +20,7 @@ fn column_admission_exposes_named_operations() {
         panic!("shift must preserve int32");
     };
     assert_eq!(&values.as_slice()[1..], &[3, 4]);
-    assert_eq!(output.validity_mask(true), [false, true, true]);
+    assert_eq!(output.validity_mask(true).unwrap(), [false, true, true]);
     assert_eq!(exact.committed(), u128::from(peak));
 }
 
@@ -46,7 +45,7 @@ fn series_drop_and_index_take_share_label_layout() {
         ));
         assert!(matches!(
             index.take(&[3]),
-            Err(VolasError::Shape(message)) if message.contains("out of bounds")
+            Err(VolasError::Index(message)) if message.contains("out of bounds")
         ));
         if matches!(index.kind(), IndexKind::Datetime(..)) {
             assert!(matches!(
@@ -55,13 +54,13 @@ fn series_drop_and_index_take_share_label_layout() {
             ));
         }
 
-        let index = Arc::new(index);
+        let index = SharedIndex::try_new(index).unwrap();
         let expected_values = [wide, -4, 7];
         for positions in [&[1, 2][..], &[0, 2], &[], &[0, 1, 2]] {
             let data = Column::i64_from_options(
                 expected_values.iter().enumerate().map(|(i, &v)| positions.contains(&i).then_some(v)),
             );
-            let series = Series::new(Some("values".into()), data, Arc::clone(&index)).unwrap();
+            let series = Series::new(Some("values".into()), data, index.clone()).unwrap();
             let gathered = index.take(positions).unwrap();
             let index_bytes = match index.kind() {
                 IndexKind::Str(_) => {
@@ -98,7 +97,7 @@ fn series_drop_and_index_take_share_label_layout() {
             assert!(!out.data().has_missing());
             assert_eq!(out.data().storage_bytes(), data_bytes as u128);
             if unchanged {
-                assert!(Arc::ptr_eq(out.index(), &index));
+                assert!(out.index().ptr_eq(&index));
                 match (index.kind(), out.index().kind()) {
                     (IndexKind::Int64(before), IndexKind::Int64(after))
                     | (IndexKind::Datetime(before, _), IndexKind::Datetime(after, _)) => {

@@ -2,7 +2,7 @@
 #[path = "support/allocation.rs"]
 mod allocation;
 use allocation::measure;
-use volas_core::{Column, DataFrame, DType, Index, Tz};
+use volas_core::{Column, DataFrame, DType, Index, MemoryBudget, Tz};
 use volas_time::{cumulate, AggSpec, Cumulator, TimeFrame};
 
 #[test]
@@ -24,7 +24,7 @@ fn first_append_after_materialization_retains_live_capacity() {
         let n = 30_000;
         let col = match dtype {
             DType::Utf8 => Column::str(vec!["bar".into(); n]),
-            DType::Datetime => Column::datetime(vec![0; n]),
+            DType::Datetime => Column::datetime(vec![0; n]).unwrap(),
             _ => Column::f64(vec![1.; n]).astype(volas_core::CastTarget::DType(dtype)).unwrap(),
         };
         let fine = DataFrame::new(vec!["v".into()], vec![col], Some(Index::new(None, volas_core::IndexKind::Datetime(
@@ -47,9 +47,10 @@ fn incremental_snapshot_keeps_its_original_allocation_budget() {
     let fine = DataFrame::new(names.clone(), names.iter().map(|_| Column::f64(vec![1.; n])).collect(),
         Some(Index::new(None, volas_core::IndexKind::Datetime((0..n).map(|i| i as i64 * 60_000_000_000).collect(), Tz::Utc)).unwrap())).unwrap();
     let (out, calls, bytes) = measure(|| {
+        let mut budget = MemoryBudget::host_default();
         let mut cum = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv());
-        cum.append(&fine).unwrap();
-        cum.frame().unwrap()
+        cum.append(&fine, &mut budget).unwrap();
+        cum.frame(&mut budget).unwrap()
     });
     assert!(out.equals(&fine));
     assert!(bytes < n * 280, "{calls} allocations / {bytes} bytes");

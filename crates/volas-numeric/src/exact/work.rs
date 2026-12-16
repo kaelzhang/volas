@@ -6,7 +6,7 @@ use std::thread::LocalKey;
 thread_local! {
     static RECOVERY: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     static STATISTIC: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-    static WINDOW_LAYOUT: Cell<Option<[usize; 3]>> = const { Cell::new(None) };
+    static PROJECTION_READS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 #[inline]
@@ -23,21 +23,23 @@ fn charge(counter: &'static LocalKey<Cell<Option<(usize, usize)>>>, visits: usiz
     });
 }
 
-fn measure<T>(
+pub(crate) fn measure<T>(
     counter: &'static LocalKey<Cell<Option<(usize, usize)>>>,
     limit: usize,
     f: impl FnOnce() -> T,
 ) -> (T, usize) {
-    counter.set(Some((0, limit)));
-    struct Reset(&'static LocalKey<Cell<Option<(usize, usize)>>>);
+    struct Reset {
+        counter: &'static LocalKey<Cell<Option<(usize, usize)>>>,
+        previous: Option<(usize, usize)>,
+    }
     impl Drop for Reset {
         fn drop(&mut self) {
-            self.0.set(None);
+            self.counter.set(self.previous);
         }
     }
-    let _reset = Reset(counter);
+    let _reset = Reset { counter, previous: counter.replace(Some((0, limit))) };
     let out = f();
-    let (used, _) = counter.replace(None).unwrap();
+    let (used, _) = counter.get().unwrap();
     (out, used)
 }
 
@@ -63,24 +65,25 @@ pub fn measure_statistic_work<T>(limit: usize, f: impl FnOnce() -> T) -> (T, usi
     measure(&STATISTIC, limit, f)
 }
 
-/// Record layout classifications and the rows visited by domain and span checks.
-pub fn count_window_layout_work(layouts: usize, domain_rows: usize, span_rows: usize) {
-    WINDOW_LAYOUT.with(|count| {
-        if let Some([classified, checked, scanned]) = count.get() {
-            count.set(Some([classified + layouts, checked + domain_rows, scanned + span_rows]));
+/// Charge scalar reads in finite-composition projection loops.
+#[inline]
+pub fn count_projection_reads(reads: usize) {
+    PROJECTION_READS.with(|work| {
+        if let Some(used) = work.get() {
+            work.set(Some(used + reads));
         }
     });
 }
 
-/// Measure completed window layout classifications, domain checks and span scans.
-pub fn measure_window_layout_work<T>(f: impl FnOnce() -> T) -> (T, [usize; 3]) {
-    struct Restore(Option<[usize; 3]>);
+/// Measure scalar reads performed by finite-composition projections during `f`.
+pub fn measure_projection_reads<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            WINDOW_LAYOUT.set(self.0);
+            PROJECTION_READS.set(self.0);
         }
     }
-    let _restore = Restore(WINDOW_LAYOUT.replace(Some([0; 3])));
-    let output = f();
-    (output, WINDOW_LAYOUT.get().unwrap())
+    let _restore = Restore(PROJECTION_READS.replace(Some(0)));
+    let out = f();
+    (out, PROJECTION_READS.get().unwrap())
 }

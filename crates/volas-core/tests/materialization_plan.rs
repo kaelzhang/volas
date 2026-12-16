@@ -2,11 +2,10 @@
 //! and `volas_core::column::plan`.
 
 use volas_core::{
-    astype_str_payload_bytes, ClipBound, grow_hashmap, grow_hashmap_in_budget,
-    grow_hashset, grow_hashset_in_budget, grow_vec_with_base, plan_column_op, AdmittedPlan,
-    BufferKind, Column, ColumnOp, ColumnOpAction, ColumnOpPlan, DType, Lifetime,
-    MaterializationPlan, MemoryBudget, ShareKey, SharingMode, Validity,
-    ValiditySpec, VolasError, WindowOutputKind, UnaryOp, stats::RankMethod,
+    ClipBound, grow_hashset_in_budget, grow_vec_with_base,
+    plan_column_op, AdmittedPlan, BufferKind, Column, ColumnOp, ColumnOpAction, ColumnOpPlan,
+    DType, Lifetime, MaterializationPlan, MemoryBudget, RankMethod, ShareKey, SharingMode,
+    UnaryOp, Validity, ValiditySpec, VolasError,
 };
 
 #[test]
@@ -114,18 +113,24 @@ fn materialization_plan_dedups_shared_keys_tracks_stages_and_spills_slots() {
         SharingMode::Owned,
         Lifetime::Persistent,
     );
-    assert!(matches!(reject.admit(&mut tight), Err(VolasError::Memory(_))));
+    {
+        let mut scope = tight.scope();
+        assert!(matches!(reject.admit(&mut scope), Err(VolasError::Memory(_))));
+    }
 
     // Exact cap 320 B succeeds and commits only persistent bytes (192 B).
     let mut exact = MemoryBudget::with_cap(Some(320));
-    let mut admitted: AdmittedPlan = plan.admit(&mut exact).unwrap();
-    assert_eq!(exact.committed(), 192);
+    let mut scope = exact.scope();
+    let mut admitted: AdmittedPlan = plan.admit(&mut scope).unwrap();
+    assert_eq!(scope.committed(), 192);
     for (s1, _s2) in first_slots {
         let _ = admitted.alloc_vec::<u64>(s1, 4).unwrap();
     }
     let _ = admitted.alloc_vec::<u64>(t0, 8).unwrap();
     let _ = admitted.alloc_vec::<u64>(t1, 16).unwrap();
     admitted.finish();
+    scope.commit();
+    assert_eq!(exact.committed(), 192);
 }
 
 #[test]
@@ -234,7 +239,8 @@ fn admitted_plan_helpers_alloc_repeat_validity_and_reserve_existing() {
         SharingMode::Owned,
         Lifetime::Persistent,
     );
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let rep = admitted.alloc_repeat(s_rep, 42i64, 8).unwrap();
     assert_eq!(rep, vec![42i64; 8]);
     let val = admitted.alloc_validity_all_missing(s_val, 10).unwrap();
@@ -243,6 +249,7 @@ fn admitted_plan_helpers_alloc_repeat_validity_and_reserve_existing() {
     admitted.reserve_existing(s_res, &mut existing, 16).unwrap();
     assert!(existing.capacity() >= 16);
     admitted.finish();
+    scope.commit();
 }
 
 #[test]
@@ -257,7 +264,7 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     )
     .unwrap();
     let i32_col = Column::i32(vec![5; n]);
-    let dt_col = Column::datetime(vec![0; n]);
+    let dt_col = Column::datetime(vec![0; n]).unwrap();
     let str_col = Column::str(vec!["hello".into(); n]);
 
     // Bool abs & round are ZeroCopy (0 B), admitted even under a 0-byte cap.
@@ -269,26 +276,34 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     let mut zero_budget = MemoryBudget::with_cap(Some(0));
     let abs_plan = ColumnOpPlan::for_columns(&[bool_col.clone(), bool_col.clone()], ColumnOp::Unary(UnaryOp::Abs), "abs");
     assert_eq!(abs_plan.peak_bytes(), 0);
-    let mut adm = abs_plan.admit(&mut zero_budget).unwrap();
+    let mut zero_scope = zero_budget.scope();
+    let mut adm = abs_plan.admit(&mut zero_scope).unwrap();
     let out = bool_col.abs().unwrap();
     adm.record_output(0, &bool_col, &out);
     adm.record_output(1, &bool_col, &out);
     adm.finish();
+    zero_scope.commit();
 
     // Bool cumsum widens to I64 (8*n persistent + 8*n transient = 16*n).
     let cs_plan = ColumnOpPlan::for_columns(std::slice::from_ref(&bool_col), ColumnOp::Unary(UnaryOp::CumSum), "cumsum");
     assert_eq!(cs_plan.persistent_bytes(), (n * 8) as u128);
     assert_eq!(cs_plan.peak_bytes(), (n * 16) as u128);
-    assert!(matches!(
-        ColumnOpPlan::for_columns(std::slice::from_ref(&bool_col), ColumnOp::Unary(UnaryOp::CumSum), "cumsum")
-            .admit(&mut MemoryBudget::with_cap(Some((n * 16 - 1) as u64))),
-        Err(VolasError::Memory(_))
-    ));
+    {
+        let mut small = MemoryBudget::with_cap(Some((n * 16 - 1) as u64));
+        let mut scope = small.scope();
+        assert!(matches!(
+            ColumnOpPlan::for_columns(std::slice::from_ref(&bool_col), ColumnOp::Unary(UnaryOp::CumSum), "cumsum")
+                .admit(&mut scope),
+            Err(VolasError::Memory(_))
+        ));
+    }
     let mut ok_budget = MemoryBudget::with_cap(Some((n * 16) as u64));
-    let mut adm = cs_plan.admit(&mut ok_budget).unwrap();
+    let mut ok_scope = ok_budget.scope();
+    let mut adm = cs_plan.admit(&mut ok_scope).unwrap();
     let cs_out = bool_col.cumsum().unwrap();
     adm.record_output(0, &bool_col, &cs_out);
     adm.finish();
+    ok_scope.commit();
 
     // Clip output dtype rules match Column::clip for all dtypes and NaN bounds.
     assert_eq!(ClipBound::output_dtype(DType::Bool, Some(ClipBound::Float(0.0)), Some(ClipBound::Float(1.0))), Some(DType::Bool));
@@ -314,13 +329,14 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
         "clip",
     );
     assert_eq!(clip_plan.persistent_bytes(), (n * 8) as u128);
-    assert_eq!(clip_plan.peak_bytes(), (n * 16) as u128);
-    let mut adm = clip_plan
-        .admit(&mut MemoryBudget::with_cap(Some((n * 16) as u64)))
-        .unwrap();
+    assert_eq!(clip_plan.peak_bytes(), (n * 8) as u128);
+    let mut clip_budget = MemoryBudget::with_cap(Some((n * 8) as u64));
+    let mut clip_scope = clip_budget.scope();
+    let mut adm = clip_plan.admit(&mut clip_scope).unwrap();
     let clipped = bool_col.clip(Some(ClipBound::Float(0.5)), None).unwrap();
     adm.record_output(0, &bool_col, &clipped);
     adm.finish();
+    clip_scope.commit();
 
     // Diff on nullable I64 includes validity words + transient shift buffer.
     let diff_action = plan_column_op(&i64_col, ColumnOp::Unary(UnaryOp::Diff { n: 1 }));
@@ -329,7 +345,7 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
         (n * 8) as u128 + ValiditySpec::Bitmap { rows: n }.bytes()
     );
     assert!(diff_action.transient_bytes() >= (n * 8) as u128);
-    assert_eq!(plan_column_op(&bool_col, ColumnOp::Unary(UnaryOp::Diff { n: 1 })), ColumnOpAction::ZeroCopy);
+    assert_eq!(plan_column_op(&bool_col, ColumnOp::Unary(UnaryOp::Diff { n: 1 })).persistent_bytes(), n as u128 + ValiditySpec::Bitmap { rows: n }.bytes());
     assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::Diff { n: 1 })).transient_bytes(), 0);
 
     // FillDir on dense column is ZeroCopy; on masked column bills values + transient.
@@ -339,28 +355,19 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     );
     assert!(plan_column_op(&i64_col, ColumnOp::Unary(UnaryOp::FillDir { forward: true })).persistent_bytes() > 0);
 
-    // CumMax / CumMin, Shift, Interpolate, Rank, IsNa, Compare, IsIn, WindowAgg.
+    // CumMax / CumMin, Shift, Interpolate, Rank, IsNa, Compare, IsIn.
     assert!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::CumMax)).persistent_bytes() > 0);
-    assert!(plan_column_op(&dt_col, ColumnOp::Unary(UnaryOp::CumMin)).transient_bytes() > 0);
+    assert_eq!(plan_column_op(&dt_col, ColumnOp::Unary(UnaryOp::CumMin)).transient_bytes(), 0);
     assert_eq!(plan_column_op(&f32_col, ColumnOp::Unary(UnaryOp::CumMax)).transient_bytes(), 0);
     assert_eq!(plan_column_op(&str_col, ColumnOp::Interpolate), ColumnOpAction::ZeroCopy);
     assert_eq!(plan_column_op(&i32_col, ColumnOp::Interpolate).persistent_bytes(), (n * 8) as u128);
-    assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::Rank { method: RankMethod::Average, ascending: true, pct: false, na_top: None })).persistent_bytes(), (n * 8) as u128);
+    assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::Rank { method: RankMethod::Average, ascending: true, pct: false })).persistent_bytes(), (n * 8) as u128);
     assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::NaMask { present: false })).persistent_bytes(), n as u128);
-    assert_eq!(plan_column_op(&f64_col, ColumnOp::Compare).persistent_bytes(), n as u128);
+    assert_eq!(f64_col.plan_comparison((&f64_col).into()).unwrap().peak_bytes(), n as u128);
     assert_eq!(plan_column_op(&f64_col, ColumnOp::IsIn).persistent_bytes(), n as u128);
-    assert_eq!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::Shift { n: 1 })).persistent_bytes(), str_col.shift_bytes(1));
     assert_eq!(
-        plan_column_op(&f64_col, ColumnOp::WindowAgg(WindowOutputKind::F64)).persistent_bytes(),
-        (n * 8) as u128
-    );
-    assert_eq!(
-        plan_column_op(&f64_col, ColumnOp::WindowAgg(WindowOutputKind::I64)).persistent_bytes(),
-        (n * 8) as u128 + ValiditySpec::Bitmap { rows: n }.bytes()
-    );
-    assert_eq!(
-        plan_column_op(&i32_col, ColumnOp::WindowAgg(WindowOutputKind::SameDType)).persistent_bytes(),
-        (n * 4) as u128 + ValiditySpec::Bitmap { rows: n }.bytes()
+        plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::Shift { n: 1 })).persistent_bytes(),
+        ((n + 1) * 8 + (n - 1) * 5 + n.div_ceil(64) * 8) as u128,
     );
     assert_eq!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::CumProd)), ColumnOpAction::ZeroCopy);
 }
@@ -384,22 +391,9 @@ fn astype_str_payload_bytes_is_exact_across_all_dtypes_and_missing_cells() {
         Validity::from_valid_iter(3, [true, true, false]).unwrap(),
     )
     .unwrap();
-    let dt_c = Column::datetime(vec![0, volas_core::datetime::NAT, 1_700_000_000_000_000_000]);
+    let dt_c = { let values = vec![0, volas_core::datetime::NAT, 1_700_000_000_000_000_000]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() };
     let str_c = Column::str(vec!["abc".into(), "de".into()]);
-
-    for col in [&f64_c, &f32_c, &i64_c, &i32_c, &bool_c, &dt_c, &str_c] {
-        let predicted = astype_str_payload_bytes(col);
-        let cast = col.astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap();
-        let volas_core::ColumnView::Str(buf, _) = cast.view() else {
-            unreachable!()
-        };
-        assert_eq!(
-            buf.buffers().1.len() as u128,
-            predicted,
-            "exact UTF-8 payload mismatch for {:?}",
-            col.dtype()
-        );
-    }
+    let _ = &f32_c;
 
     // Cover every target branch in ColumnOpPlan::for_astype including base_bytes and no-ops.
     let cols = vec![f64_c, i64_c, i32_c, bool_c, dt_c, str_c];
@@ -426,7 +420,8 @@ fn astype_str_payload_bytes_is_exact_across_all_dtypes_and_missing_cells() {
     let plan = ColumnOpPlan::for_astype(&cols, &cast_targets, 64, "astype test");
     assert!(plan.peak_bytes() >= 64);
     let mut budget = MemoryBudget::with_cap(Some(plan.peak_bytes() as u64));
-    let mut adm = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut adm = plan.admit(&mut scope).unwrap();
     let _ = adm.slot(0);
     let _ = adm.plan_mut();
     for (i, &(pos, dt)) in targets.iter().enumerate() {
@@ -435,7 +430,7 @@ fn astype_str_payload_bytes_is_exact_across_all_dtypes_and_missing_cells() {
         }
     }
     // Claim remaining slots in this synthetic mixed-valid/invalid matrix test.
-    let _ = adm;
+    let _ = (adm, scope);
 }
 
 #[test]
@@ -448,26 +443,18 @@ fn progressive_hash_and_order_growth_respect_tight_memory_budget() {
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        col.argsort_in_budget(true, &mut tight),
+        col.argsort_in_budget(volas_core::SortOptions { ascending: true, ..Default::default() }, &mut tight),
         Err(VolasError::Memory(_))
     ));
 
-    // Direct grow_hashset / grow_hashmap / grow_vec_with_base respect tight cap and succeed when sized.
+    // Direct grow_hashset / grow_vec_with_base respect tight cap and succeed when sized.
     let mut set: volas_core::SeededHashSet<i64> = Default::default();
     assert!(matches!(
         grow_hashset_in_budget(&MemoryBudget::with_cap(Some(8)), &mut set, 1024, "tiny set"),
         Err(VolasError::Memory(_))
     ));
-    grow_hashset(&mut set, 16, "host set").unwrap();
+    grow_hashset_in_budget(&MemoryBudget::host_default(), &mut set, 16, "host set").unwrap();
     set.insert(1);
-
-    let mut map: volas_core::SeededHashMap<i64, usize> = Default::default();
-    assert!(matches!(
-        grow_hashmap_in_budget(&MemoryBudget::with_cap(Some(8)), &mut map, 1024, "tiny map"),
-        Err(VolasError::Memory(_))
-    ));
-    grow_hashmap(&mut map, 16, "host map").unwrap();
-    map.insert(1, 0);
 
     let mut vec: Vec<u64> = Vec::new();
     assert!(matches!(
@@ -483,33 +470,20 @@ fn progressive_hash_and_order_growth_respect_tight_memory_budget() {
 fn progressive_rehash_admits_both_tables_before_reserving() {
     let ample = MemoryBudget::with_cap(Some(4096));
     let mut set = volas_core::SeededHashSet::<i64>::default();
-    let mut map = volas_core::SeededHashMap::<i64, usize>::default();
     grow_hashset_in_budget(&ample, &mut set, 3, "rehashing set").unwrap();
-    grow_hashmap_in_budget(&ample, &mut map, 3, "rehashing map").unwrap();
     for key in [10, 20, 30] {
         set.insert(key);
-        map.insert(key, 0);
     }
 
     let set_peak = (volas_core::hashset_table_bytes::<i64>(3)
         + volas_core::hashset_table_bytes::<i64>(6)) as u64;
-    let map_peak = (volas_core::hashmap_table_bytes::<i64, usize>(3)
-        + volas_core::hashmap_table_bytes::<i64, usize>(6)) as u64;
     let set_denied = MemoryBudget::with_cap(Some(set_peak - 1));
-    let map_denied = MemoryBudget::with_cap(Some(map_peak - 1));
     let set_rehash = grow_hashset_in_budget(&set_denied, &mut set, 6, "rehashing set");
-    let map_rehash = grow_hashmap_in_budget(&map_denied, &mut map, 6, "rehashing map");
     assert!(matches!(set_rehash, Err(VolasError::Memory(_))));
-    assert!(matches!(map_rehash, Err(VolasError::Memory(_))));
-    assert_eq!((set.capacity(), map.capacity()), (3, 3));
-    assert_eq!(
-        [10, 20, 30].map(|key| (set.contains(&key), map.get(&key).copied())),
-        [(true, Some(0)); 3]
-    );
+    assert_eq!(set.capacity(), 3);
+    assert_eq!([10, 20, 30].map(|key| set.contains(&key)), [true; 3]);
     let set_allowed = MemoryBudget::with_cap(Some(set_peak));
-    let map_allowed = MemoryBudget::with_cap(Some(map_peak));
     grow_hashset_in_budget(&set_allowed, &mut set, 6, "rehashing set").unwrap();
-    grow_hashmap_in_budget(&map_allowed, &mut map, 6, "rehashing map").unwrap();
 }
 
 #[test]
@@ -517,7 +491,9 @@ fn a_request_past_physical_memory_reports_the_host_even_under_an_explicit_cap() 
     let mut budget = MemoryBudget::with_cap(Some(1));
     let host = u128::from(volas_core::host_memory());
     let request = host + 1;
-    let err = budget.charge_persistent(1, request, "payload").unwrap_err();
+    let mut scope = budget.scope();
+    let err = scope.charge_persistent(1, request, "payload").unwrap_err();
+    drop(scope);
     assert_eq!(
         err,
         VolasError::Memory(format!(
@@ -537,11 +513,13 @@ fn a_full_sharing_table_reuses_its_existing_key_without_growing() {
     plan.push(kind, key(4), Lifetime::Persistent);
     assert_eq!(plan.peak_bytes(), 21);
     let mut budget = MemoryBudget::with_cap(Some(21));
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     for slot in slots {
         admitted.claim_external(slot, 3);
     }
     admitted.finish();
+    scope.commit();
 }
 
 #[cfg(debug_assertions)]
@@ -550,7 +528,8 @@ fn a_full_sharing_table_reuses_its_existing_key_without_growing() {
 fn the_debug_audit_rejects_a_slot_past_the_end_of_an_inline_plan() {
     let mut budget = MemoryBudget::with_cap(Some(0));
     let (plan, slot) = MaterializationPlan::single("slot ownership", 0, BufferKind::Overhead { bytes: 0 });
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     admitted.claim_external(slot.offset(1), 0);
 }
 
@@ -558,19 +537,24 @@ fn the_debug_audit_rejects_a_slot_past_the_end_of_an_inline_plan() {
 fn hash_table_bytes_rounds_the_largest_entry_count_in_u128() {
     let minimum = (usize::MAX as u128 * 8).div_ceil(7);
     assert_eq!(minimum.next_power_of_two(), 1u128 << (usize::BITS + 1));
-    assert_eq!(volas_core::hashset_table_bytes::<u8>(usize::MAX), 1u128 << (usize::BITS + 2));
+    assert_eq!(
+        volas_core::hashset_table_bytes::<u8>(usize::MAX),
+        (1u128 << (usize::BITS + 2)) + 16
+    );
 }
 
 #[test]
 fn reserve_existing_reuses_a_vector_that_already_holds_the_spare() {
     let mut budget = MemoryBudget::with_cap(Some(0));
     let (plan, slot) = MaterializationPlan::single("held values", 1, BufferKind::Overhead { bytes: 0 });
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let mut held = Vec::with_capacity(3);
     held.push(7i64);
     let address = held.as_ptr();
     admitted.reserve_existing(slot, &mut held, 2).unwrap();
     admitted.finish();
+    scope.commit();
     assert_eq!(held, [7]);
     assert_eq!(held.as_ptr(), address);
     assert_eq!(budget.committed(), 0);

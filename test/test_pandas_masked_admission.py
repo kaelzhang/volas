@@ -51,7 +51,7 @@ else:
 
 ENTRIES = ['frame_dict', 'assign', 'from_pandas']
 RANK = 'TypeError: column values must be a 1-D array'
-LAYOUT = 'TypeError: pandas masked array values must have a fixed-width numeric, bool or datetime64 dtype, not '
+LAYOUT = 'UnsupportedDTypeError: pandas masked array values must have a fixed-width numeric, bool or datetime64 dtype, not '
 
 
 def outcome(tamper, entry, made='INT64', rows=6):
@@ -92,8 +92,8 @@ def test_zero_dimensional_values_are_refused(entry, refusal):
     ('np.zeros(6, dtype=object)', LAYOUT + 'object'),
     ('np.zeros(6, dtype="U2")', LAYOUT + '<U2'),
     ('np.zeros(6, dtype="complex128")',
-     'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
-    ('np.zeros(6, dtype="S3")', 'TypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'),
+     'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
+    ('np.zeros(6, dtype="S3")', 'UnsupportedDTypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'),
 ])
 @pytest.mark.parametrize('entry', ENTRIES)
 def test_values_of_a_layout_not_read_directly_are_refused(values, refusal, entry):

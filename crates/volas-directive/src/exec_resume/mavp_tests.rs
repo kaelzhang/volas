@@ -1,387 +1,544 @@
-use super::*;
+//! Covered MAVP checkpoint layout, selection, and refusal contracts.
 
-fn limited_workspace(bytes: usize) -> AdmittedWorkspace {
-    use volas_core::materialization::{MaterializationPlan, MemoryBudget};
+use volas_compute::resume::{IndicatorCodec, IndicatorKernel, IndicatorState, MaKind, MavpSource};
+use volas_core::{Column, DataFrame, MemoryBudget, Validity, VolasError};
 
-    let mut plan = MaterializationPlan::new("mavp test workspace", 1);
-    let slot = plan.push_workspace(0, bytes as u128);
-    let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
-    let mut admitted = plan.admit(&mut budget).unwrap();
-    let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish();
-    workspace
+const RECORD_WORDS: usize = 31 + 2 * 5;
+const INPUT_WORDS: usize = 3;
+
+fn codec(lo: usize, hi: usize, kind: usize) -> IndicatorCodec {
+    checked_codec(lo, hi, kind).unwrap()
+}
+
+fn checked_codec(lo: usize, hi: usize, kind: usize) -> volas_core::Result<IndicatorCodec> {
+    IndicatorCodec::new(
+        IndicatorKernel::Mavp { min_period: lo, max_period: hi, matype: MaKind::from_matype(kind).unwrap() },
+        volas_compute::IndicatorOptions { nan_policy: volas_core::NanPolicy::Omit, ..Default::default() },
+    )
+}
+
+fn record(codec: &IndicatorCodec, state: &IndicatorState) -> Vec<u64> {
+    let mut words = vec![0.0; state.word_len()];
+    codec.write_words(state, &mut words).unwrap();
+    words.into_iter().map(f64::to_bits).collect()
+}
+
+fn source(prices: &Column, selectors: &Column, keep_from: usize) -> MavpSource {
+    MavpSource::new(prices, selectors, 0..prices.len(), keep_from).unwrap()
+}
+
+fn assert_refused_step(periods: &[f64], cut: usize, expected: f64, first_lane: bool) {
+    let prices = Column::f64((1..=periods.len()).map(|i| 10.0 * i as f64).collect());
+    let selectors = Column::f64(periods.to_vec());
+    let src = source(&prices, &selectors, cut);
+    let codec = codec(2, 3, 0);
+    let ample = MemoryBudget::host_default().workspace("MAVP fixture");
+    let prefix = codec.capture_mavp_pass(&src, 0..cut, &[], &ample).unwrap();
+    let mut state = codec.restore_mavp(&prefix.after, &src, &ample).unwrap();
+    let prior = record(&codec, &state);
+    let cursor = state.cursor();
+    let mut output = Vec::with_capacity(2);
+    output.push(-0.0_f64);
+    // Fund the encoded state and output only. Starting or recovering a lane
+    // also needs the retained inputs and a candidate window.
+    let cap = (prior.len() + output.capacity()) * size_of::<f64>();
+    let budget = MemoryBudget::with_cap(Some(cap as u64));
+    let workspace = budget.workspace("MAVP candidate").with_resident(cap as u128);
+    let result = codec.advance_mavp(&mut state, &src, &workspace);
+    if let Ok(Some(value)) = &result {
+        output.push(*value);
+    }
+    assert!(matches!(result, Err(VolasError::Memory(_))));
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(state.cursor(), cursor);
+    assert_eq!(record(&codec, &state), prior);
+    assert_eq!(budget.committed(), 0);
+    if first_lane {
+        // Find the first cap that passes lane replay and retained-input
+        // admission. The refusal must come from the separate lane directory.
+        let mut short = cap as u64;
+        let mut ample_bytes = short + 65_536;
+        while short + 1 < ample_bytes {
+            let next = (short + ample_bytes) / 2;
+            let probe = MemoryBudget::with_cap(Some(next));
+            let workspace = probe.workspace("MAVP candidate").with_resident(cap as u128);
+            let mut candidate = codec.restore_mavp(&prefix.after, &src, &ample).unwrap();
+            match codec.advance_mavp(&mut candidate, &src, &workspace) {
+                Err(VolasError::Memory(message))
+                    if message.contains("MAVP lane replay") || message.contains("MAVP retained observations") =>
+                {
+                    short = next;
+                }
+                _ => ample_bytes = next,
+            }
+        }
+        let probe = MemoryBudget::with_cap(Some(ample_bytes));
+        let workspace = probe.workspace("MAVP candidate").with_resident(cap as u128);
+        assert!(matches!(
+            codec.advance_mavp(&mut state, &src, &workspace),
+            Err(VolasError::Memory(message)) if message.contains("MAVP lane directory"),
+        ));
+        assert_eq!(record(&codec, &state), prior);
+        assert_eq!(state.cursor(), cursor);
+        assert_eq!(output[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(probe.committed(), 0);
+    }
+    assert_eq!(codec.advance_mavp(&mut state, &src, &ample).unwrap(), Some(expected));
 }
 
 #[test]
-fn finite_mavp_refuses_stage_scratch_without_appending_values() {
-    let mavp = Mavp::new(&[2, 3, 0].map(ArgValue::Usize));
-    let real = [10.0, 20.0, 30.0, 40.0];
-    let periods = [2.0; 4];
-    let state = mavp.pass(&real[..3], &periods[..3], 0, &[]).unwrap().unwrap().after;
-    let mut out = Vec::with_capacity(2);
-    out.push(-0.0_f64);
-    // The current stage table and both output words fit, but the stage scratch does not.
-    let storage = limited_workspace((state.len() + out.capacity()) * size_of::<f64>());
-    let result = mavp.with_storage(Some(storage)).resume(&real, &periods, (0, 0), &state, 3, &mut out);
-    assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+fn finite_mavp_requires_candidate_workspace_for_an_active_lane() {
+    assert_refused_step(&[2.0; 4], 3, 35.0, false);
 }
 
 #[test]
-fn finite_mavp_refuses_first_stage_table_growth_without_appending_values() {
-    let mavp = Mavp::new(&[2, 3, 0].map(ArgValue::Usize));
-    let real = [10.0, 20.0, 30.0, 40.0];
-    let periods = [2.0, 2.0, f64::NAN, 2.0];
-    let state = mavp.pass(&real[..3], &periods[..3], 0, &[]).unwrap().unwrap().after;
-    assert_eq!(state, [3.0]);
-    let mut out = Vec::with_capacity(2);
-    out.push(-0.0_f64);
-    // This workspace fits the original empty table and output, with no room for a stage.
-    let storage = limited_workspace((state.len() + out.capacity()) * size_of::<f64>());
-    let result = mavp.with_storage(Some(storage)).resume(&real, &periods, (0, 0), &state, 3, &mut out);
-    assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+fn finite_mavp_requires_workspace_for_the_first_selected_lane() {
+    assert_refused_step(&[2.0, 2.0, f64::NAN, 2.0], 3, 30.0, true);
 }
 
 #[test]
-fn finite_mavp_refuses_restarting_a_dormant_stage_without_appending_values() {
-    let mavp = Mavp::new(&[2, 3, 0].map(ArgValue::Usize));
-    let prior = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
-    // Period two was last selected at row two. Its missed rows are gone, but
-    // the last two retained prices suffice to restart its finite window.
-    let periods = [2.0, 2.0, 2.0, 3.0, 3.0, 3.0];
-    let state = mavp.pass(&prior, &periods, 0, &[]).unwrap().unwrap().after;
-    let mut out = Vec::with_capacity(2);
-    out.push(-0.0_f64);
-    let storage = limited_workspace((state.len() + out.capacity()) * size_of::<f64>());
-    let result = mavp.with_storage(Some(storage)).resume(&[50.0, 60.0, 70.0], &[2.0; 3], (4, 0), &state, 2, &mut out);
-    assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+fn finite_mavp_requires_workspace_to_resume_a_dormant_lane() {
+    assert_refused_step(&[2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 2.0], 6, 65.0, false);
 }
 
 #[test]
-fn warm_mavp_refuses_output_reservation_without_appending_values() {
-    let mavp = Mavp::new(&[2, 8, 1].map(ArgValue::Usize));
-    let real = [10.0, 20.0, 30.0];
-    let periods = [2.0; 3];
-    let state = mavp.seal(&real[..1], &periods[..1]).unwrap().unwrap();
-    let mut out = vec![-0.0_f64];
-    // The warm cursor fits, but the existing output word and both new words do not.
-    let storage = limited_workspace(2 * size_of::<f64>());
-    let result = mavp.with_storage(Some(storage)).resume_values(&real, &periods, &state, 1, &mut out);
-    assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+fn missing_mavp_operands_leave_warmup_without_a_lane() {
+    let price = Column::f64_with(vec![101.0, 102.0, 103.0], Validity::from_valid_iter(3, [true, false, true]).unwrap()).unwrap();
+    let selectors = Column::f64_with(vec![2.0; 3], Validity::from_valid_iter(3, [false, true, true]).unwrap()).unwrap();
+    let src = source(&price, &selectors, 3);
+    let codec = codec(2, 10, 1);
+    let ample = MemoryBudget::host_default().workspace("MAVP warmup");
+    let empty = codec.capture_mavp_pass(&src, 0..2, &[], &ample).unwrap();
+    assert_eq!(empty.after.len(), RECORD_WORDS);
+    assert_eq!(empty.values.null_count(), 2);
+    let mut state = codec.restore_mavp(&empty.after, &src, &ample).unwrap();
+    let small = MemoryBudget::with_cap(Some(2 * size_of::<u64>() as u64));
+    assert_eq!(codec.advance_mavp(&mut state, &src, &small.workspace("one covered input")).unwrap(), None);
+    assert_eq!(state.word_len(), RECORD_WORDS + INPUT_WORDS);
+    let all = codec.capture_mavp_pass(&src, 0..3, &[], &ample).unwrap();
+    assert_eq!(all.values.null_count(), 3);
+    assert!(record(&codec, &state).into_iter().eq(all.after.iter().map(|word| word.to_bits())));
 }
 
 #[test]
-fn cached_mavp_carries_only_complete_input_rows_during_warmup() {
-    let df = volas_core::DataFrame::new(vec!["close".into(), "periods".into()], vec![
-        volas_core::Column::f64(vec![1.0, f64::NAN, f64::NAN]),
-        volas_core::Column::f64(vec![2.0; 3]),
-    ], None).unwrap();
-    let node = crate::parse("mavp:2,2,1@close,periods").unwrap();
-    let (values, after, _, _) = crate::exec::execute_for_cache(&df, &node).unwrap();
-    assert!(values.as_f64().unwrap().iter().all(|x| x.is_nan()));
-    assert!(crate::exec::admits_state(&node, &after.unwrap()));
-}
-
-#[test]
-fn an_empty_mavp_stage_bank_needs_no_stage_scratch() {
-    use volas_core::materialization::{MaterializationPlan, MemoryBudget};
-
-    let mut plan = MaterializationPlan::new("empty mavp stages", 1);
-    let slot = plan.push_workspace(0, 16);
-    let mut budget = MemoryBudget::with_cap(Some(16));
-    let mut admitted = plan.admit(&mut budget).unwrap();
-    let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish();
-
-    let mavp = Mavp::new(&[2, 10, 7].map(ArgValue::Usize)).with_storage(Some(workspace));
-    let mut values = Vec::with_capacity(1);
-    let state = mavp.recursive_resume(&[4.0], &[4.0], &[0.0, 0.0], 0, &mut values).unwrap().unwrap();
-    assert_eq!(state, [1.0, 0.0]);
-    assert_eq!(values.len(), 1);
-    assert!(values[0].is_nan());
-}
-
-#[test]
-fn a_declined_recursive_resume_keeps_earlier_output_words() {
-    let mavp = Mavp::new(&[2, 3, 1].map(ArgValue::Usize));
-    let real: Vec<_> = (1..=10).map(f64::from).collect();
-    let mut periods = vec![2.0; real.len()];
-    let from = real.len() - 2;
-    periods[from + 1] = 3.0;
-    let state = mavp.pass(&real[..from], &periods[..from], 0, &[]).unwrap().unwrap().after;
-    let mut out = vec![-0.0, 42.0];
-    assert!(mavp.resume(&real, &periods, (0, 0), &state, from, &mut out).unwrap().is_none());
-    assert_eq!(out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), [(-0.0_f64).to_bits(), 42.0_f64.to_bits()]);
-}
-
-#[test]
-fn a_declined_finite_resume_keeps_earlier_output_words() {
-    let mavp = Mavp::new(&[2, 3, 0].map(ArgValue::Usize));
-    let real: Vec<_> = (1..=10).map(f64::from).collect();
-    let mut periods = vec![2.0; real.len()];
-    periods[5] = 3.0;
-    let from = real.len() - 2;
-    periods[from + 1] = 3.0;
-    let mut state = mavp.pass(&real[..from], &periods[..from], 0, &[]).unwrap().unwrap().after;
-    let stride = 2 + mavp.stage(3).state_len();
-    state[2 + stride] = real.len() as f64;
-    let mut out = vec![-0.0, 42.0];
-    assert!(mavp.resume(&real, &periods, (0, 0), &state, from, &mut out).unwrap().is_none());
-    assert_eq!(out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), [(-0.0_f64).to_bits(), 42.0_f64.to_bits()]);
-}
-
-#[test]
-fn finite_mavp_checkpoints_keep_only_periods_selected_before_the_mark() {
-    let args = [2, 10, 0].map(ArgValue::Usize);
-    let mavp = Mavp::new(&args);
-    let real: Vec<_> = (1..=24).map(f64::from).collect();
-    let mut periods = vec![2.0; real.len()];
+fn finite_mavp_checkpoint_banks_grow_only_for_selected_periods() {
+    let prices = Column::f64((1..=24).map(f64::from).collect());
+    let mut periods = vec![2.0; 24];
     periods[16] = 7.0;
     periods[23] = 5.0;
-    let pass = mavp.pass(&real, &periods, 10, &[12, 17]).unwrap().unwrap();
-    let stage = mavp.stage(10);
-    assert_eq!(stage.carried_inputs(), 0);
-    let width = 2 + stage.state_len();
-    let early = pass.points.at(12).unwrap();
-    let late = pass.points.at(17).unwrap();
-    assert_eq!(early.len(), 1 + width);
-    assert_eq!(late.len(), 1 + 2 * width);
-    assert_eq!(pass.before.len(), late.len());
-    assert_eq!(pass.after.len(), late.len() + width);
+    let selectors = Column::f64(periods);
+    let src = source(&prices, &selectors, 0);
+    let codec = codec(2, 10, 0);
+    let workspace = MemoryBudget::host_default().workspace("finite MAVP");
+    let early = codec.capture_mavp_pass(&src, 0..12, &[], &workspace).unwrap();
+    let late = codec.capture_mavp_pass(&src, 0..17, &[], &workspace).unwrap();
+    let full = codec.capture_mavp_pass(&src, 0..24, &[12, 17], &workspace).unwrap();
+    assert_eq!(full.points.at(12), Some(early.after.as_slice()));
+    assert_eq!(full.points.at(17), Some(late.after.as_slice()));
+    // Each lane holds its selector, counts and sums, an exact numerator,
+    // and one position and one value per period plus one bitmap word.
+    let bits = usize::BITS as usize;
+    let numerator = 2 * ((2120 + 2 * bits).div_ceil(64) + (4 * bits + 53).div_ceil(64));
+    let lane_width = |period: usize| 2 + 14 + 3 * 8 + numerator + 2 * period + 1;
+    assert_eq!(early.after.len(), RECORD_WORDS + lane_width(2));
+    assert_eq!(late.after.len(), RECORD_WORDS + lane_width(2) + lane_width(7));
+    assert_eq!(full.before.len(), late.after.len());
+    assert_eq!(full.after.len(), late.after.len() + lane_width(5));
+    let mut state = codec.restore_mavp(&early.after, &src, &workspace).unwrap();
+    for row in 12..24 {
+        let expected = match row { 16 => 14.0, 23 => 22.0, _ => row as f64 + 0.5 };
+        assert_eq!(codec.advance_mavp(&mut state, &src, &workspace).unwrap(), Some(expected));
+    }
+    assert!(record(&codec, &state).into_iter().eq(full.after.iter().map(|word| word.to_bits())));
 
-    let mut out = Vec::new();
-    mavp.resume(&real, &periods, (10, 0), early, 12, &mut out).unwrap().unwrap();
-    assert_eq!(out, pass.values[12..]);
-
-    let duplicate: Vec<_> = early.iter().chain(&early[1..]).copied().collect();
-    assert!(mavp.resume(&real, &periods, (10, 0), &duplicate, 12, &mut Vec::new()).unwrap().is_none());
+    let mut duplicate = early.after.to_vec();
+    duplicate.extend_from_slice(&early.after[RECORD_WORDS..]);
+    assert!(matches!(codec.restore_mavp(&duplicate, &src, &workspace), Err(VolasError::Value(_))));
 }
 
 #[test]
-fn recursive_states_keep_selected_stages_and_one_shared_tail() {
-    for matype in [1, 3, 4, 6, 7, 8] {
-        let mavp = Mavp::new(&[1, 20, matype].map(ArgValue::Usize));
-        let real: Vec<_> = (0..180).map(f64::from).collect();
-        let mut periods = vec![2.0; real.len()];
-        periods[160] = 7.0;
-        let pass = mavp.pass(&real, &periods, 0, &[150, 161]).unwrap().unwrap();
-        let stride = mavp.recursive_layout(&pass.after).unwrap().stride;
-        let early = pass.points.at(150).unwrap();
-        assert_eq!(early.len(), HEADER + mavp.stage(2).carried_inputs() + stride);
-        let sealed = mavp.seal(&real[..150], &periods[..150]).unwrap().unwrap();
-        assert_eq!(mavp.live(&sealed).unwrap().as_deref(), Some(early));
-        let mut out = Vec::new();
-        let advanced = mavp.resume(&real, &periods, (0, 0), &sealed, 150, &mut out).unwrap().unwrap();
-        assert_eq!(out, pass.values[150..]);
-        assert_eq!(mavp.live(&advanced).unwrap().as_deref(), Some(pass.after.as_slice()));
+fn recursive_mavp_keeps_one_shared_observation_tail_across_kinds() {
+    let prices = Column::f64(vec![0.0; 180]);
+    let mut periods = vec![2.0; 180];
+    periods[160] = 7.0;
+    let selectors = Column::f64(periods);
+    let workspace = MemoryBudget::host_default().workspace("dormant MAVP");
+    for kind in [1, 3, 4, 6, 7, 8] {
+        let codec = codec(1, 20, kind);
+        let raw = source(&prices, &selectors, 0);
+        let retained = source(&prices, &selectors, 150);
+        let early_raw = codec.capture_mavp_pass(&raw, 0..150, &[], &workspace).unwrap();
+        let early = codec.capture_mavp_pass(&retained, 0..150, &[], &workspace).unwrap();
+        assert_eq!(early.after.len(), early_raw.after.len() + 150 * INPUT_WORDS, "type {kind}");
+        let full = codec.capture_mavp_pass(&retained, 0..180, &[], &workspace).unwrap();
+        let mut state = codec.restore_mavp(&early.after, &retained, &workspace).unwrap();
+        for row in 150..180 {
+            let actual = codec.advance_mavp(&mut state, &retained, &workspace).unwrap().unwrap();
+            assert_eq!(actual, 0.0, "type {kind} at {row}");
+            assert_eq!(actual.to_bits(), full.values.get_f64(row).to_bits());
+        }
+        assert!(record(&codec, &state).into_iter().eq(full.after.iter().map(|word| word.to_bits())));
     }
 }
 
 #[test]
-fn a_live_mavp_without_complete_rows_does_not_carry_boundary_seeds() {
-    let mavp = Mavp::new(&[2, 10, 1].map(ArgValue::Usize));
-    let empty = mavp.state(&[], &[], 0).unwrap().unwrap();
-    let real = [101.0];
-    let periods = [2.0];
-    let mut values = Vec::new();
-    let resumed = mavp.resume_preserved(&real, &periods, &empty, 0, &mut values).unwrap().unwrap();
-    assert_eq!(resumed, mavp.state(&real, &periods, 0).unwrap().unwrap());
-    assert!(values[0].is_nan());
+fn mavp_checkpoint_width_counts_each_distinct_selected_lane() {
+    let prices = Column::f64(vec![0.0; 206]);
+    let mut periods = vec![32.0; prices.len()];
+    periods[200..206].copy_from_slice(&[-10.0, 32.9, f64::INFINITY, f64::NAN, 33.0, 32.0]);
+    let selectors = Column::f64(periods);
+    let input = source(&prices, &selectors, 0);
+    let workspace = MemoryBudget::host_default().workspace("MAVP selected lanes");
+    for kind in 0..9 {
+        let codec = codec(32, 33, kind);
+        let full = codec.capture_mavp_pass(&input, 0..206, &[202, 203], &workspace).unwrap();
+        let first = full.points.at(202).unwrap();
+        let second = full.points.at(203).unwrap();
+        assert_eq!(first.len(), RECORD_WORDS + selected_period_words(kind, 32), "kind {kind}");
+        assert_eq!(second.len(), first.len() + selected_period_words(kind, 33), "kind {kind}");
+        assert_eq!(full.after.len(), second.len(), "kind {kind}");
+        assert_eq!(full.before.len(), second.len(), "kind {kind}");
+        let mut state = codec.restore_mavp(first, &input, &workspace).unwrap();
+        for (row, want) in (202..206).zip([Some(0.0), None, Some(0.0), Some(0.0)]) {
+            assert_eq!(codec.advance_mavp(&mut state, &input, &workspace).unwrap(), want, "kind {kind} at {row}");
+        }
+        assert!(record(&codec, &state).into_iter().eq(full.after.iter().map(|word| word.to_bits())));
+        let mut duplicate = second.to_vec();
+        duplicate[first.len()..first.len() + 2].copy_from_slice(&first[RECORD_WORDS..RECORD_WORDS + 2]);
+        assert!(matches!(codec.restore_mavp(&duplicate, &input, &workspace), Err(VolasError::Value(_))));
+    }
+}
+
+fn selected_period_words(kind: usize, period: usize) -> usize {
+    let count_and_sums = 14 + 8 * 3;
+    let bits = usize::BITS as usize;
+    let numerator = 2 * ((2120 + 2 * bits).div_ceil(64) + (53 + 4 * bits).div_ceil(64));
+    let window = |extent: usize| count_and_sums + 2 * extent + extent.div_ceil(32);
+    // A one-period moving average takes the identity SMA layout without a stored numerator.
+    if period == 1 {
+        return 2 + window(1);
+    }
+    2 + match kind {
+        0 => window(period) + numerator,
+        1 => 13,
+        2 => window(period) + 2 * numerator,
+        3 => 2 * 13,
+        4 => 3 * 13,
+        5 => window(period) + 4 * numerator,
+        6 => window(period + 1) + 8 + 2 + 2 * numerator + 3,
+        7 => 3 + 50 + 2 + 56 + 2 * 2 + 3 + 2,
+        8 => 6 * 13,
+        _ => unreachable!(),
+    }
 }
 
 #[test]
-fn sealed_kernels_match_scalar_pass_through_warmup_and_multiple_boundaries() {
-    for matype in [1, 3, 4, 6, 7, 8] {
-        let mavp = Mavp::new(&[2, 19, matype].map(ArgValue::Usize));
-        for scale in [1.0, f64::MAX / 8.0] {
-            let real: Vec<_> = (0..240)
-                .map(|i| scale * ((i as f64 * 0.271).cos() + 0.125))
-                .collect();
-            let periods = vec![2.0; real.len()];
-            let mut checkpoint = mavp.seal(&real[..1], &periods[..1]).unwrap().unwrap();
-            let mut from = 1;
-            for end in [mavp.lookback, mavp.lookback + 1, mavp.lookback + 11, real.len()] {
-                checkpoint = mavp.resume_preserved(&real[..end], &periods[..end],
-                    &checkpoint, from, &mut Vec::new()).unwrap().unwrap();
-                let full = mavp.seal(&real[..end], &periods[..end]).unwrap().unwrap();
-                let same = |a: f64, b: f64| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
-                assert_eq!(checkpoint.len(), full.len());
-                assert!(checkpoint.iter().zip(&full).all(|(&a, &b)| same(a, b)),
-                    "MA type {matype}, scale {scale}, boundary {end}");
-                let layout = mavp.recursive_layout(&full).unwrap();
-                let entries = layout.entries.chunks_exact(layout.stride);
-                let periods = mavp.boundary_periods();
-                assert_eq!(entries.len(), periods.clone().count());
-                for (p, entry) in periods.zip(entries) {
-                    let stage = mavp.stage(p);
-                    let mut states = States::default();
-                    // At these boundaries every aligned input has at least its
-                    // warm-up rows, so even an unseeded stage publishes state.
-                    stage.pass(&real[mavp.start(stage)..end], 0, &mut states).unwrap();
-                    let words = states.after.unwrap();
-                    assert!(entry[1..].iter().zip(&words[..layout.stride - 1]).all(|(&a, &b)| same(a, b)),
-                        "MA type {matype}, scale {scale}, period {p}, boundary {end}");
+fn mavp_checkpoint_layout_and_continuation_agree_across_period_bounds() {
+    let prices = Column::f64((1..=240).map(f64::from).collect());
+    let selectors = Column::f64((1..=240).map(|row| f64::from(row % 30 + 1)).collect());
+    let input = source(&prices, &selectors, 0);
+    let workspace = MemoryBudget::host_default().workspace("MAVP checkpoint widths");
+    let options = volas_compute::IndicatorOptions { nan_policy: volas_core::NanPolicy::Omit, ..Default::default() };
+    let frame = DataFrame::new(vec!["close".into(), "p".into()], vec![prices.clone(), selectors.clone()], None).unwrap();
+    for kind in 0..9 {
+        for (lo, hi) in [(1, 1), (1, 30), (2, 30), (7, 7), (3, 2)] {
+            let expression = format!("mavp:{lo},{hi},{kind}@close,p");
+            if lo > hi {
+                assert!(matches!(checked_codec(lo, hi, kind), Err(VolasError::Value(message))
+                    if message == "invalid MAVP period bounds or moving average type"));
+                assert!(matches!(crate::parse(&expression), Err(VolasError::Directive(message))
+                    if message == "mavp: min_period (3) must be <= max_period (2)"));
+                continue;
+            }
+            let node = crate::parse(&expression).unwrap();
+            let codec = codec(lo, hi, kind);
+            let cut = 210;
+            let full = codec.capture_mavp_pass(&input, 0..prices.len(), &[cut], &workspace).unwrap();
+            assert!(crate::execute(&frame, &node, options).unwrap().equals(&full.values), "{expression}");
+            let expected = RECORD_WORDS + (lo..=hi).map(|p| selected_period_words(kind, p)).sum::<usize>();
+            assert_eq!(full.after.len(), expected, "{expression}");
+            assert_eq!(full.before.len(), expected, "{expression}");
+            let mut state = codec.restore_mavp(full.points.at(cut).unwrap(), &input, &workspace).unwrap();
+            for row in cut..prices.len() {
+                if row + 1 == prices.len() {
+                    assert!(record(&codec, &state).into_iter().eq(full.before.iter().map(|word| word.to_bits())), "{expression}");
                 }
+                let value = codec.advance_mavp(&mut state, &input, &workspace).unwrap().map(f64::to_bits);
+                let wanted = full.values.is_valid(row).then(|| full.values.get_f64(row).to_bits());
+                assert_eq!(value, wanted, "{expression} at row {row}");
+            }
+            assert!(record(&codec, &state).into_iter().eq(full.after.iter().map(|word| word.to_bits())), "{expression}");
+        }
+    }
+}
+
+#[test]
+fn mavp_checkpoint_refuses_impossible_retained_observations_and_lane_counts() {
+    let prices = Column::f64((0..60).map(|i| 100.0 + (f64::from(i) * 0.37).sin()).collect());
+    let selectors = Column::f64(vec![5.0; prices.len()]);
+    let workspace = MemoryBudget::host_default().workspace("MAVP input record");
+    for kind in [0, 1, 3, 4, 5, 6, 7, 8] {
+        let codec = codec(2, 10, kind);
+        let src = source(&prices, &selectors, 4);
+        let initial = codec.capture_mavp_pass(&src, 0..4, &[], &workspace).unwrap();
+        assert_eq!(initial.after.len(), RECORD_WORDS + 4 * INPUT_WORDS);
+        for at in [RECORD_WORDS + 2, RECORD_WORDS + 3 * INPUT_WORDS + 2] {
+            let mut bad = initial.after.to_vec();
+            bad[at] = f64::NAN;
+            assert!(matches!(codec.restore_mavp(&bad, &src, &workspace), Err(VolasError::Value(_))));
+        }
+        let src = source(&prices, &selectors, prices.len());
+        let full = codec.capture_mavp_pass(&src, 0..prices.len(), &[], &workspace).unwrap();
+        let mut truncated = full.after.to_vec();
+        truncated.pop();
+        assert!(matches!(codec.restore_mavp(&truncated, &src, &workspace), Err(VolasError::Value(_))));
+        for word in [f64::NAN, -1.0, 1.5, 11.0] {
+            let mut bad = full.after.to_vec();
+            let observations = bad[37] as usize;
+            bad[RECORD_WORDS + observations * INPUT_WORDS] = word;
+            assert!(matches!(codec.restore_mavp(&bad, &src, &workspace), Err(VolasError::Value(_))));
+        }
+    }
+}
+
+#[test]
+fn mavp_cache_with_two_missing_operands_uses_the_joint_clock() {
+    let n = 2_404;
+    let close: Vec<_> = (0..n).map(|i| if i % 29 == 0 { f64::NAN } else { 100.0 + (i % 19) as f64 / 8.0 }).collect();
+    let periods: Vec<_> = (0..n).map(|i| if i % 31 == 0 { f64::NAN } else { [5.0, 10.0, 20.0, 50.0][i % 4] }).collect();
+    let frame = DataFrame::new(
+        vec!["close".into(), "p".into()],
+        vec![Column::f64(close.clone()), Column::f64(periods.clone())],
+        None,
+    ).unwrap();
+    let name = "mavp:1,128,1@close,p";
+    let node = crate::parse(name).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+    let mut live = crate::LiveFrame::new(frame).unwrap();
+    let options = volas_compute::IndicatorOptions { nan_policy: volas_core::NanPolicy::Omit, ..Default::default() };
+    live.install_computed(name, (*node).clone(), options, &mut budget).unwrap();
+    let got = live.frame().column(name).unwrap();
+    let joint: Vec<_> = close.iter().zip(&periods).filter(|(price, period)| price.is_finite() && period.is_finite())
+        .map(|(&price, _)| price).collect();
+    let mut count = 0;
+    assert_eq!(got.len(), n);
+    for (row, (&price, &period)) in close.iter().zip(&periods).enumerate() {
+        if price.is_nan() || period.is_nan() {
+            assert!(!got.is_valid(row), "row {row}");
+            continue;
+        }
+        count += 1;
+        if count < 128 {
+            assert!(!got.is_valid(row), "row {row}");
+            continue;
+        }
+        let window = period as usize;
+        let aligned = &joint[128 - window..count];
+        let seed = aligned[..window].iter().sum::<f64>() / period;
+        let expected = aligned[window..].iter().fold(seed, |avg, &price| avg + (price - avg) * (2.0 / (period + 1.0)));
+        assert!(got.is_valid(row), "row {row}");
+        assert!((got.get_f64(row) - expected).abs() < 1e-12, "row {row}");
+    }
+    let batch = crate::exec::execute(live.frame(), &node, options).unwrap();
+    assert!(got.equals(&batch));
+}
+
+#[test]
+fn warm_mavp_output_refusal_preserves_the_original_checkpoint() {
+    let name = "mavp:2,8,1@close,p";
+    let frame = DataFrame::new(
+        vec!["close".into(), "p".into()],
+        vec![Column::f64(vec![10.0, 20.0, 30.0]), Column::f64(vec![2.0; 3])],
+        None,
+    ).unwrap();
+    let ast = crate::parse(name).unwrap();
+    let point = crate::session_fixtures::capture(&frame, &ast, 1, Default::default()).unwrap().unwrap();
+    let before = point.state.as_ref().unwrap().iter().map(|word| word.to_bits()).collect::<Vec<_>>();
+    let mut output = vec![-0.0_f64];
+    let mut budget = MemoryBudget::with_cap(Some(2 * size_of::<f64>() as u64));
+    let result = {
+        let budget = &mut budget;
+        let workspace = budget.workspace("directive resume");
+        let frame = crate::operands::Frame::new(&frame, &workspace).with_options(Default::default());
+        crate::exec_resume::resume::execute_resume_in(frame, &ast, &point, 1..3, 0, budget)
+    };
+    if let Ok(Some((values, _))) = &result {
+        output.extend_from_slice(values.as_f64().unwrap());
+    }
+    assert!(matches!(result, Err(VolasError::Memory(_))));
+    assert_eq!(budget.committed(), 0);
+    assert_eq!(output.iter().map(|word| word.to_bits()).collect::<Vec<_>>(), [(-0.0_f64).to_bits()]);
+    assert!(point.state.as_ref().unwrap().iter().map(|word| word.to_bits()).eq(before));
+    let retry = |point, rows| {
+        let budget = &mut MemoryBudget::host_default();
+        let workspace = budget.workspace("directive resume");
+        let frame = crate::operands::Frame::new(&frame, &workspace).with_options(Default::default());
+        crate::exec_resume::resume::execute_resume_in(frame, &ast, point, rows, 0, budget)
+    }.unwrap().unwrap();
+    let (values, next) = retry(&point, 1..3);
+    assert_eq!(values.null_count(), 2);
+    assert_eq!(next.binding().covered, 0..3);
+    let (_, before_last) = retry(&point, 1..2);
+    for (actual, end) in [(before_last, 2), (next, 3)] {
+        let expected = crate::session_fixtures::capture(&frame, &ast, end, Default::default()).unwrap().unwrap();
+        assert_eq!(actual.binding().covered, expected.binding().covered);
+        assert!(actual.state.as_ref().unwrap().iter().map(|word| word.to_bits())
+            .eq(expected.state.as_ref().unwrap().iter().map(|word| word.to_bits())));
+    }
+}
+
+#[test]
+fn recursive_mavp_declines_a_dormant_period_when_the_source_rows_are_missing() {
+    let prices = Column::f64((1..=10).map(f64::from).collect());
+    let selectors = Column::f64(vec![2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 3.0]);
+    let codec = codec(2, 3, 1);
+    let workspace = MemoryBudget::host_default().workspace("recursive MAVP source");
+    let raw = source(&prices, &selectors, 0);
+    let prefix = codec.capture_mavp_pass(&raw, 0..8, &[], &workspace).unwrap();
+    let mut state = codec.restore_mavp(&prefix.after, &raw, &workspace).unwrap();
+    assert_eq!(codec.advance_mavp(&mut state, &raw, &workspace).unwrap(), Some(8.5));
+    let before = record(&codec, &state);
+    let p = Column::f64(vec![10.0]);
+    let s = Column::f64(vec![3.0]);
+    let truncated = MavpSource::new(&p, &s, 9..10, 9).unwrap();
+    let mut values = vec![-0.0_f64, 42.0];
+    let outcome = codec.advance_mavp(&mut state, &truncated, &workspace);
+    if let Ok(Some(value)) = &outcome {
+        values.push(*value);
+    }
+    assert!(matches!(outcome, Err(VolasError::Value(_))));
+    assert_eq!(values.iter().map(|word| word.to_bits()).collect::<Vec<_>>(), [(-0.0_f64).to_bits(), 42.0_f64.to_bits()]);
+    assert_eq!(record(&codec, &state), before);
+    assert_eq!(codec.advance_mavp(&mut state, &raw, &workspace).unwrap(), Some(9.0));
+}
+
+#[test]
+fn a_truncated_finite_mavp_checkpoint_preserves_the_previous_output() {
+    let prices = Column::f64((1..=7).map(|row| 10.0 * f64::from(row)).collect());
+    let selectors = Column::f64(vec![2.0; prices.len()]);
+    let frame = DataFrame::new(vec!["close".into(), "p".into()], vec![prices, selectors], None).unwrap();
+    let node = crate::parse("mavp:2,4,0@close,p").unwrap();
+    let options = volas_compute::IndicatorOptions { nan_policy: volas_core::NanPolicy::Omit, ..Default::default() };
+    let point = crate::session_fixtures::capture(&frame, &node, 5, options).unwrap().unwrap();
+    let mut words = point.state.as_deref().unwrap().to_vec();
+    words.pop().unwrap();
+    let mut staging = MemoryBudget::host_default();
+    let state = volas_compute::StateWords::from_vec_in(words.clone(), &mut staging).unwrap();
+    let invalid = crate::live::Checkpoint::with_state_in(point.binding().clone(), state, &mut staging).unwrap();
+
+    let mut budget = MemoryBudget::host_default();
+    let mut output = vec![-0.0_f64, 42.0];
+    let result = {
+        let budget = &mut budget;
+        let workspace = budget.workspace("directive resume");
+        let frame = crate::operands::Frame::new(&frame, &workspace).with_options(options);
+        crate::exec_resume::resume::execute_resume_in(frame, &node, &invalid, 5..7, 0, budget)
+    }.unwrap();
+    if let Some((tail, _)) = &result {
+        output.extend_from_slice(tail.as_f64().unwrap());
+    }
+    assert!(result.is_none());
+    assert_eq!(output.iter().map(|word| word.to_bits()).collect::<Vec<_>>(), [(-0.0_f64).to_bits(), 42.0_f64.to_bits()]);
+    assert!(invalid.state.as_deref().unwrap().iter().map(|word| word.to_bits()).eq(words.iter().map(|word| word.to_bits())));
+    assert_eq!(budget.committed(), 0);
+
+    let (tail, next) = {
+        let budget = &mut budget;
+        let workspace = budget.workspace("directive resume");
+        let frame = crate::operands::Frame::new(&frame, &workspace).with_options(options);
+        crate::exec_resume::resume::execute_resume_in(frame, &node, &point, 5..7, 0, budget)
+    }.unwrap().unwrap();
+    assert_eq!(tail.as_f64().unwrap(), &[55.0, 65.0]);
+    assert_eq!(next.binding().covered, 0..7);
+}
+
+#[test]
+fn trima_warmup_has_no_lane_and_a_forged_lane_count_is_refused() {
+    let prices = Column::f64((10..22).map(f64::from).collect());
+    let selectors = Column::f64(vec![5.0; prices.len()]);
+    let src = source(&prices, &selectors, 0);
+    let codec = codec(2, 6, 5);
+    let workspace = MemoryBudget::host_default().workspace("TRIMA MAVP");
+    let prefix = codec.capture_mavp_pass(&src, 0..5, &[], &workspace).unwrap();
+    assert_eq!(prefix.after.len(), RECORD_WORDS);
+    assert_eq!(prefix.values.null_count(), 5);
+    let mut state = codec.restore_mavp(&prefix.after, &src, &workspace).unwrap();
+    assert_eq!(codec.advance_mavp(&mut state, &src, &workspace).unwrap(), Some(13.0));
+    let full = codec.capture_mavp_pass(&src, 0..11, &[], &workspace).unwrap();
+    let output = vec![99.0_f64];
+    for count in [0.0, 6.0, -1.0, 1.5, f64::NAN, f64::INFINITY] {
+        let mut words = full.after.to_vec();
+        words[RECORD_WORDS + 2] = count;
+        let result = codec.restore_mavp(&words, &src, &workspace);
+        assert!(matches!(result, Err(VolasError::Value(_))), "lane count {count}");
+        assert_eq!(output, [99.0], "lane count {count}");
+    }
+}
+
+#[test]
+fn recursive_mavp_rejects_a_shortened_dormant_prefix() {
+    let prices = Column::f64((0..60).map(|i| 100.0 + (f64::from(i) * 0.37).sin()).collect());
+    let selectors = Column::f64(vec![10.0; 60]);
+    let workspace = MemoryBudget::host_default().workspace("MAVP prefix width");
+    for kind in [1, 6, 8] {
+        let codec = codec(2, 10, kind);
+        let pass = codec.capture_mavp_pass(&source(&prices, &selectors, 60), 0..60, &[], &workspace).unwrap();
+        assert_eq!(pass.after[37], 60.0);
+        let mut short = pass.after.to_vec();
+        short.drain(RECORD_WORDS..RECORD_WORDS + 2 * INPUT_WORDS);
+        short[37] = 58.0;
+        assert!(matches!(codec.restore(&short, &workspace), Err(VolasError::Value(_))));
+        for count in [f64::NAN, -1.0, 2.5] {
+            let mut bad = pass.after.to_vec();
+            bad[31] = count;
+            assert!(matches!(codec.restore(&bad, &workspace), Err(VolasError::Value(_))));
+        }
+    }
+}
+
+#[test]
+fn covered_recursive_mavp_matches_its_aligned_lane_at_each_warmup_boundary() {
+    let workspace = MemoryBudget::host_default().workspace("MAVP alignment");
+    for (kind, warm, lane_warm) in [
+        (1, 18, 1), (3, 36, 2), (4, 54, 3), (6, 19, 2), (7, 32, 32), (8, 108, 6),
+    ] {
+        let codec = codec(2, 19, kind);
+        for scale in [1.0, f64::MAX / 8.0] {
+            let values: Vec<f64> = (0..240)
+                .map(|i| scale * ((f64::from(i) * 0.271).cos() + 0.125))
+                .collect();
+            let prices = Column::f64(values.clone());
+            let selectors = Column::f64(vec![2.0; values.len()]);
+            let src = source(&prices, &selectors, 0);
+            let offset = warm - lane_warm;
+            let lane = DataFrame::new(
+                vec!["close".into()], vec![Column::f64(values[offset..].to_vec())], None,
+            ).unwrap();
+            let line = crate::parse(&format!("ma:2,{kind}")).unwrap();
+            let options = volas_compute::IndicatorOptions { nan_policy: volas_core::NanPolicy::Omit, ..Default::default() };
+            let expected = crate::exec::execute(&lane, &line, options).unwrap();
+            let first = codec.capture_mavp_pass(&src, 0..1, &[], &workspace).unwrap();
+            let mut state = codec.restore_mavp(&first.after, &src, &workspace).unwrap();
+            assert!(!first.values.is_valid(0));
+            let mut from = 1;
+            for end in [warm, warm + 1, warm + 11, values.len()] {
+                for row in from..end {
+                    let actual = codec.advance_mavp(&mut state, &src, &workspace).unwrap();
+                    if row < warm {
+                        assert!(actual.is_none());
+                    } else {
+                        let expected = expected.get_f64(row - offset);
+                        assert_eq!(actual.unwrap().to_bits(), expected.to_bits(), "type {kind}, scale {scale}, row {row}");
+                    }
+                }
+                let full = codec.capture_mavp_pass(&src, 0..end, &[], &workspace).unwrap();
+                assert_eq!(state.word_len(), full.after.len());
+                let saved = record(&codec, &state);
+                assert!(saved.iter().copied().eq(full.after.iter().map(|word| word.to_bits())));
+                state = codec.restore_mavp(&full.after, &src, &workspace).unwrap();
                 from = end;
             }
         }
     }
-}
-
-/// A boundary checkpoint before the warm-up carries the shared tail the seeds of every
-/// stage read: complete inputs, all finite. A tail word that is not (a pickle's) is
-/// no state of the line — refused before a stage seeds from it, never a panic.
-#[test]
-fn a_shared_tail_holding_a_non_finite_word_is_refused() {
-    for matype in [1, 3, 4, 6, 7, 8] {
-        let mavp = Mavp::new(&[2, 10, matype].map(ArgValue::Usize));
-        let real: Vec<_> = (0..40).map(|i| 100.0 + (i as f64 * 0.37).sin()).collect();
-        let periods = vec![5.0; real.len()];
-        let early = mavp.seal(&real[..4], &periods[..4]).unwrap().unwrap();
-        assert!(mavp.admits(&early) && early[0] as usize <= mavp.lookback, "MA type {matype}");
-        let filled = HEADER + early[1] as usize;
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            for at in [filled - 1, filled - 4] {
-                let mut tampered = early.clone();
-                tampered[at] = bad;
-                assert!(!mavp.admits(&tampered), "MA type {matype}: word {at} = {bad}");
-                assert!(mavp.resume_preserved(&real, &periods, &tampered, 4, &mut Vec::new()).unwrap().is_none());
-            }
-        }
-    }
-}
-
-/// A finite average continues only a state of its own line ([`Mavp::admits`]): a
-/// stage whose period the line does not declare, or whose cursor is no count, is
-/// declined before a row is stepped — never carried on as a new stage beside it.
-#[test]
-fn a_finite_resume_declines_a_state_that_is_not_its_lines() {
-    let mavp = Mavp::new(&[2, 10, 0].map(ArgValue::Usize));
-    let real: Vec<_> = (1..=24).map(f64::from).collect();
-    let periods = vec![2.0; real.len()];
-    let pass = mavp.pass(&real, &periods, 0, &[12]).unwrap().unwrap();
-    let own = pass.points.at(12).unwrap();
-    assert!(mavp.admits(own) && mavp.resume(&real, &periods, (0, 0), own, 12, &mut Vec::new()).unwrap().is_some());
-    for (at, word) in [(1, f64::NAN), (1, -5.0), (1, 1.5), (1, 11.0), (2, f64::NAN), (2, -1.0)] {
-        let mut bad = own.to_vec();
-        bad[at] = word;
-        assert!(!mavp.admits(&bad), "word {at} = {word}");
-        assert!(mavp.resume(&real, &periods, (0, 0), &bad, 12, &mut Vec::new()).unwrap().is_none(), "word {at} = {word}");
-    }
-}
-
-/// A finite stage whose cursor is a valid count in `[start(stage), seen]` that has not
-/// yet filled its window (such as a TRIMA stage at `seen = 5, cursor = 4` for `hi = 6`)
-/// is admitted by its words alone and declined when `step` meets the rows; a cursor
-/// outside `[start(stage), seen]` or an invalid stage slide word is refused outright.
-#[test]
-fn finite_trima_stage_distinguishes_unfilled_cursor_from_invalid_words() {
-    let mavp = Mavp::new(&[2, 6, 5].map(ArgValue::Usize));
-    let real: Vec<f64> = (10..22).map(f64::from).collect();
-    let periods = vec![5.0; real.len()];
-    let own = mavp.pass(&real[..11], &periods[..11], 0, &[]).unwrap().unwrap().after;
-    assert_eq!(own[1], 5.0);
-
-    // `lookback = 5`, `stage.lookback() = 4`, so `start(stage) = 1`.
-    // `seen = 5`, `cursor = 4` puts the stage at `seed = 3` (delayed window still unfilled).
-    let mut unfilled = own.clone();
-    unfilled[0] = 5.0;
-    unfilled[2] = 4.0;
-    unfilled[3 + 8..3 + 12].copy_from_slice(&[f64::INFINITY, 0.0, 0.0, 4.0]);
-    assert!(mavp.admits(&unfilled), "unfilled stage cursor with valid counts must be admitted");
-    let mut out = vec![99.0];
-    assert!(mavp.resume(&real, &periods, (0, 0), &unfilled, 11, &mut out).unwrap().is_none());
-    assert_eq!(out, vec![99.0]);
-
-    // Cursors before `start(stage) = 1`, past `seen = 5`, or non-counts are refused.
-    for bad_cursor in [0.0, 6.0, -1.0, 1.5, f64::NAN, f64::INFINITY] {
-        let mut bad = unfilled.clone();
-        bad[2] = bad_cursor;
-        assert!(!mavp.admits(&bad), "cursor={bad_cursor} must be refused");
-        assert!(mavp.resume(&real, &periods, (0, 0), &bad, 11, &mut Vec::new()).unwrap().is_none());
-    }
-
-    // Invalid delayed-slide counts (`bad > a = 3` or `bad > pos`) stay refused.
-    for bad_slide in [[0.0, 0.0, 4.0, 4.0], [0.0, 0.0, 3.0, 2.0]] {
-        let mut bad = unfilled.clone();
-        bad[3 + 8..3 + 12].copy_from_slice(&bad_slide);
-        assert!(!mavp.admits(&bad), "slide={bad_slide:?} must be refused");
-        assert!(mavp.resume(&real, &periods, (0, 0), &bad, 11, &mut Vec::new()).unwrap().is_none());
-    }
-}
-
-/// The shared input tail holds at least what the widest stage it carries reads: a
-/// shorter one is no state of the line, and keeping only some stages never reads the
-/// rows seen and the tail length as inputs.
-#[test]
-fn a_shared_tail_shorter_than_its_widest_stage_reads_is_refused() {
-    for matype in [1, 6, 8] {
-        let mavp = Mavp::new(&[2, 10, matype].map(ArgValue::Usize));
-        let real: Vec<_> = (0..60).map(|i| 100.0 + (i as f64 * 0.37).sin()).collect();
-        let periods = vec![10.0; real.len()];
-        let own = mavp.state(&real, &periods, 0).unwrap().unwrap();
-        let tail = own[1] as usize;
-        assert!(tail == mavp.stage(10).carried_inputs() && mavp.admits(&own), "MA type {matype}");
-        let mut short = own.clone();
-        short.drain(HEADER..HEADER + 2);
-        short[1] = (tail - 2) as f64;
-        assert!(!mavp.admits(&short), "MA type {matype}");
-        assert_eq!(mavp.live(&short).unwrap(), None, "MA type {matype}");
-        // and a stage's complete count is a count
-        for word in [f64::NAN, -1.0, 2.5] {
-            let mut bad = own.clone();
-            bad[HEADER + tail + 1] = word;
-            assert!(!mavp.admits(&bad), "MA type {matype}: {word}");
-        }
-    }
-}
-
-#[test]
-fn mavp_state_length_matches_the_actual_stage_layout() {
-    let real: Vec<_> = (1..=240).map(f64::from).collect();
-    for matype in 0..=8 {
-        for (lo, hi) in [(1, 1), (1, 30), (2, 30), (7, 7), (3, 2)] {
-            let mavp = Mavp::new(&[lo, hi, matype].map(ArgValue::Usize));
-            let periods: Vec<_> = real.iter().map(|&x| x % 30.0 + 1.0).collect();
-            let pass = mavp.pass(&real, &periods, 0, &[]).unwrap().unwrap();
-            let selected = mavp.selection(&periods, 0).unwrap();
-            let requested = selected.chunk_by(|left, right| left.0 == right.0).count();
-            let width = if mavp.recursive() {
-                let stage = mavp.stage(hi);
-                let entries = requested - usize::from(selected.first().is_some_and(|&(period, _)| period == 1));
-                HEADER + if entries == 0 { 0 } else { stage.carried_inputs() + (1 + Mavp::own_len(stage)) * entries }
-            } else {
-                1 + requested * (2 + mavp.stage(hi).state_len())
-            };
-            assert_eq!(pass.after.len(), width, "{lo}..={hi}, MA type {matype}");
-            assert_eq!(mavp.state(&real, &periods, 0).unwrap(), Some(pass.after));
-        }
-    }
-}
-
-#[test]
-fn mavp_with_missing_operands_fits_the_execution_plan() {
-    let n = 2_404;
-    let close = (0..n).map(|i| if i % 29 == 0 { f64::NAN } else { 100.0 + (i % 19) as f64 / 8.0 }).collect();
-    let periods = (0..n).map(|i| if i % 31 == 0 { f64::NAN } else { [5.0, 10.0, 20.0, 50.0][i % 4] }).collect();
-    let df = volas_core::DataFrame::new(
-        vec!["close".into(), "p".into()],
-        vec![volas_core::Column::f64(close), volas_core::Column::f64(periods)],
-        None,
-    ).unwrap();
-    let text = "mavp:1,128,1@close,p";
-    let parsed = crate::parse(text).unwrap();
-    let node = crate::bind_frame_resolved(&parsed, &|name| df.has_column(name).then(|| name.to_string()), text).unwrap();
-    let expected = crate::exec::execute(&df, &node).unwrap();
-    let (cached, _, _, _) = crate::exec::execute_for_cache(&df, &node).unwrap();
-    assert_eq!(cached.len(), n);
-    assert!(cached.as_f64().unwrap().iter().zip(expected.as_f64().unwrap())
-        .all(|(cached, expected)| cached.to_bits() == expected.to_bits()));
 }

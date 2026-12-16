@@ -1,46 +1,18 @@
 # Operators and aggregation
 
-## Comparisons return a non-nullable bool mask
+## Comparisons return a nullable Bool mask
 
 ```py
->>> s = volas.DataFrame({'a': [1, None, 3]})['a']
->>> (s > 0).to_list()
-[True, False, True]                       # the missing row is False, not <NA>
+import volas
+
+s = volas.DataFrame({'a': [1, None, 3]})['a']
+assert (s > 0).to_list() == [True, volas.NA, True]
 ```
 
-pandas-nullable would give `[True, <NA>, True]` (three-valued). volas keeps masks
-**free of NA** so that `df[mask]`, `.where`, and masked assignment are always total
-(every row is selected or not — never "unknown"). A missing value compares `False`
-for `==`/`<`/…​ and `True` for `!=`, following IEEE / numpy.
-
-*Gotcha:* if you are migrating from pandas nullable `Int64`, a comparison that you
-expected to propagate `<NA>` will instead resolve to `False`/`True`. This is
-documented and intentional; it is what keeps the boolean-mask contract simple.
-
-A comparison never produces an NA mask, but you *can* build a bool column that
-carries `volas.NA` (e.g. `DataFrame({'m': [True, None, False]})['m']`). Using such
-a mask to filter (`df[mask]`), condition (`.where` / `.mask`), or assign is
-**rejected** — not silently read as `False`:
-
-<!-- doc-example: setup
-df = volas.DataFrame({'sig': [True, None, False], 'px': [1.0, 2.0, 3.0]})
--->
-```py
->>> m = volas.DataFrame({'m': [True, None, False]})['m']
->>> df[m]
-ValueError: boolean mask/condition contains volas.NA; an unknown signal is not
-            treated as False — fill or drop the NA before masking
-```
-
-An unknown signal must not silently act like a deliberate negative — in a live
-system that would turn a data gap into a trade decision. Fill or drop the NA
-(`m.fillna(False)` / `m.dropna()`) to state your intent explicitly.
-
-A **directive** boolean is such a signal, so it does carry `volas.NA`: a comparison
-or cross with a missing operand (the warm-up rows of `df['close > ma:20']`) is
-missing, and `~ & | ^` in a directive use Kleene logic (see
-[Directives](../docs/directives.md#operators)). Filtering by it therefore needs the
-explicit `fillna(False)` too.
+A missing operand yields Bool NA in Series, DataFrame and directive comparisons.
+Valid NaN follows IEEE comparison rules. Boolean reads select true rows, and
+masked writes reject unknown cells. `where` and `mask` return NA at an unknown
+condition. Boolean operators use [Kleene logic](../docs/directives.md#operators).
 
 ## Numeric operations on non-numeric columns raise
 
@@ -79,10 +51,8 @@ including those stored in zero-dimensional arrays, require boolean columns.
 
 ## int `min` / `max` over an all-NA column
 
-A reduction with no surviving value returns `np.float64(nan)` (reductions return
-numpy scalars, and numpy int has no missing representation) — pandas's
-numpy-backed behaviour. pandas's *nullable* backend returns `pd.NA` instead;
-volas deliberately keeps the numpy-scalar boundary.
+A reduction with no participating value returns `volas.NA` by default.
+`min_count` sets the minimum participation count.
 
 ## Whole-column floating-point sums and products
 
@@ -101,7 +71,7 @@ rounding bound and range behavior.
 ## Window aggregations (`rolling` / `expanding`): deliberate divergences
 
 The window API is pandas-aligned and differential-tested method by method
-(`test_audit_window.py`), with these deliberate departures:
+(`test_window_method_contracts.py`), with these deliberate departures:
 
 - **`sum()` / `mean()` are exact.** Each window's sum is the correctly rounded exact
   sum of its present values (`math.fsum`), however the window was reached: an
@@ -135,7 +105,7 @@ The window API is pandas-aligned and differential-tested method by method
   the sum of deviation products overflows before division by its degrees of
   freedom. Both window and whole-column covariance retain small cross products
   after larger terms cancel. See [centred moments](../docs/indicator-inputs.md#centred-moments).
-- **Whole-column reductions keep infinities as values and skip NaN.** Variance is NaN with an infinite input, and covariance is NaN if an infinity remains after dropping NaN pairs.
+- **Whole-column reductions keep infinities as values and apply `nan_policy` to valid NaN.** A participating infinity gives valid NaN in variance or covariance.
   `quantile` returns an infinite endpoint at an exact rank, and returns its sign when interpolating with one infinity or two matching infinities. Opposite infinities yield NaN.
 - **A correlation does not depend on its inputs' scale and stays within `[-1, 1]`.**
   `Series.corr`, `rolling(...).corr`, `expanding(...).corr` and `ewm(...).corr` recover near the float range limits and clamp the rounded ratio. Whole-column, rolling and expanding correlation retain small cross products through cancellation and can recover underflowed cross products even with normal variances.
@@ -145,9 +115,8 @@ The window API is pandas-aligned and differential-tested method by method
   The adjusted EWM sum keeps an overflowing subtotal at a wider scale so decay or cancellation can bring later results back into float64 range.
 - **`count()` / `nunique()` return `int64`** with native NA in the warm-up
   region. pandas returns `float64` (NaN-padded) because numpy ints cannot hold
-  a missing value; volas ints can, so a count is an integer. volas counts only
-  finite inputs; pandas 3.0.3's `count()` also counts infinities because it builds
-  the non-NA mask before preparing window values.
+  a missing value; volas ints can, so a count is an integer. `count()` counts
+  every valid (non-NA) cell, including valid `NaN` and `±inf`.
 - **Central moments preserve precision when the mean dwarfs the spread.** Whole-column
   reductions, short-window `skew()`, `kurt()`, `cov()` and `corr()`, and EWM
   moments (`var()`, `std()`, `cov()`, `corr()`) retain the mean's residual in
@@ -191,19 +160,12 @@ and `False & volas.NA` is `False`. Integer pairs use the wider width and
 propagate missing values. A Python `int` scalar uses the Series' integer
 width and raises `OverflowError` if it is out of range. NumPy integer scalars
 follow the integer width rules. Unary `~` preserves width and validity.
-Untyped missing scalars such as `None`, floating `NaN` and `volas.NA`
+Untyped missing scalars such as `None` and `volas.NA`
 preserve the Series dtype. See the [Series bitwise rules](../docs/series-api.md#bitwise-operators).
 
-Float, text, and datetime columns and present scalars of those types raise
-`TypeError` in bitwise operations. A one-element Series can be converted to
-`bool` when it holds a present bool or integer. A single missing cell raises
-`TypeError`, and any other Series length raises `ValueError`. Series and
-DataFrame `any` / `all` skip missing cells and support numeric and boolean
-columns.
-
-Window computations treat NaN and ±inf as missing inputs. One intentional pandas
-3.0.3 exception is `rolling.count()` / `expanding.count()`: pandas builds a
-`notna()` mask before preparing numeric window values and therefore counts raw
-infinities; volas excludes them. pandas `sem()` inherits that raw-infinity
-count in its `std / sqrt(count)` denominator. Compare `count()` and `sem()`
-against pandas after replacing ±inf with NaN. Element-wise column arithmetic and comparisons keep IEEE behavior.
+Float, text and datetime operands raise `TypeError` in bitwise operations.
+`bool(series)` and `bool(frame)` raise `ValueError` for ambiguous container
+truth. For a cell extracted explicitly, `bool(volas.NA)` raises `TypeError`
+and valid NaN is true. Series and DataFrame `any` / `all` operate on numeric
+and boolean data and skip NA by default.
+[Window inputs and options](../docs/indicator-inputs.md#missing-and-non-finite-inputs)

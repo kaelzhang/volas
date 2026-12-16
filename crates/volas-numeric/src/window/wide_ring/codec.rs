@@ -1,6 +1,6 @@
 //! Window frames store physical FIFO slots followed by the finite sum's state.
 
-use crate::state_words::{decode_u64, decode_unsigned, encode_u64};
+use crate::state_words::{decode_u64, decode_unsigned_bounded, encode_u64};
 
 use super::{
     COMPACT_TERMS, MAX_COUNT, SlidingWideSum, Wide, WideWindowError, admitted, finite_term,
@@ -13,7 +13,7 @@ const VALUE_WORDS: usize = 3;
 const RECORD_WORDS: usize = 6;
 
 fn count(word: f64, max: usize) -> Result<usize, WideWindowError> {
-    decode_unsigned(word, (max as u64).min(MAX_COUNT))
+    decode_unsigned_bounded(word, (max as u64).min(MAX_COUNT))
         .map(|count| count as usize)
         .ok_or(WideWindowError::Invalid)
 }
@@ -31,7 +31,7 @@ fn record_words(record: Record) -> [f64; RECORD_WORDS] {
     [first_lo, first_hi, len_lo, len_hi, bits_lo, bits_hi]
 }
 
-fn checked_len(len: usize, count: usize, sparse: bool) -> Option<usize> {
+pub(super) fn checked_len(len: usize, count: usize, sparse: bool) -> Option<usize> {
     HEADER.checked_add(VALUE_WORDS.checked_mul(len)?)?
         .checked_add(count.checked_mul(if sparse { RECORD_WORDS } else { VALUE_WORDS })?)
 }
@@ -39,7 +39,7 @@ fn checked_len(len: usize, count: usize, sparse: bool) -> Option<usize> {
 impl SlidingWideSum {
     /// Maximum frame words. Use compact pricing only for input domains proved
     /// to never promote, including transient update terms.
-    pub fn max_words(window: usize, compact_only: bool) -> Option<usize> {
+    pub(super) fn max_words(window: usize, compact_only: bool) -> Option<usize> {
         Self::compact_storage(window)?;
         let compact = checked_len(window, COMPACT_TERMS, false)?;
         if compact_only {
@@ -49,24 +49,19 @@ impl SlidingWideSum {
         }
     }
 
-    fn expansion_count(&self) -> usize {
+    pub(super) fn expansion_count(&self) -> usize {
         if self.sparse.is_active() {
             let mut count = 0;
             self.sparse.records(|_| count += 1);
             count
         } else {
-            self.sum.word_count()
+            self.sum.len()
         }
-    }
-
-    /// The current frame length without padding the unused FIFO or expansion capacity.
-    pub fn encoded_len(&self) -> usize {
-        checked_len(self.len(), self.expansion_count(), self.sparse.is_active()).unwrap()
     }
 
     /// Write the entire frame in caller-owned storage. A wrong-size buffer
     /// is rejected before any word is written.
-    pub fn encode_into(&self, words: &mut [f64]) -> Result<(), WideWindowError> {
+    pub(super) fn encode_into(&self, words: &mut [f64]) -> Result<(), WideWindowError> {
         let records = self.expansion_count();
         let sparse_mode = self.sparse.is_active();
         if checked_len(self.len(), records, sparse_mode) != Some(words.len()) {
@@ -87,7 +82,7 @@ impl SlidingWideSum {
             let mut chunks = expansion.chunks_exact_mut(RECORD_WORDS);
             self.sparse.records(|record| chunks.next().unwrap().copy_from_slice(&record_words(record)));
         } else {
-            for (&term, slot) in self.sum.words_slice().iter().zip(expansion.chunks_exact_mut(VALUE_WORDS)) {
+            for (&term, slot) in self.sum.iter().zip(expansion.chunks_exact_mut(VALUE_WORDS)) {
                 slot.copy_from_slice(&term.state_words());
             }
         }
@@ -97,7 +92,7 @@ impl SlidingWideSum {
     /// Restore one exact frame. Validate its arithmetic and classification
     /// against the queue before returning live state. Indexed cursors belong
     /// to callers and are not part of this FIFO frame.
-    pub fn decode(window: usize, words: &[f64], storage: usize) -> Result<Self, WideWindowError> {
+    pub(super) fn decode(window: usize, words: &[f64], storage: usize) -> Result<Self, WideWindowError> {
         Self::max_words(window, false).ok_or(WideWindowError::Invalid)?;
         let header = words.first_chunk::<HEADER>().ok_or(WideWindowError::Invalid)?;
         let &[mode, len, head, nan, positive_inf, negative_inf, negative_zero, lo, hi] = header;
@@ -159,13 +154,13 @@ impl SlidingWideSum {
             }
             terms[index] = term;
             previous_power = power;
-            self.add_finite(-term, None);
+            self.add_finite(-term);
             charge(1);
         }
         if !self.sum.is_empty() {
             return Err(WideWindowError::Invalid);
         }
-        self.sum.restore_words(&terms[..expansion.len() / VALUE_WORDS]);
+        self.sum.extend_from_slice(&terms[..expansion.len() / VALUE_WORDS]);
         Ok(())
     }
 }

@@ -220,7 +220,7 @@ def test_numpy_text_fills_and_matches_text_cells(kind):
     assert s.fillna(text("z")).to_list() == ["a", "z", "c"]
     assert s.where(volas.DataFrame({"m": [True, False, True]})["m"], text("y")).to_list() == ["a", "y", "c"]
     assert s.replace(text("a"), text("b")).to_list() == ["b", volas.NA, "c"]
-    assert (s == text("c")).to_list() == [False, False, True]
+    assert (s == text("c")).to_list() == [False, volas.NA, True]
     s[1] = text("q")
     assert s.to_list() == ["a", "q", "c"]
     df = volas.DataFrame({"s": ["a", "c"]})
@@ -239,7 +239,8 @@ def test_numpy_text_reads_as_a_datetime_cell(kind):
 
 def test_numpy_text_missing_sentinel_is_a_missing_cell():
     missing = np.array(None, dtype=np.dtypes.StringDType(na_object=None))
-    assert np.isnan(_series().fillna(missing).to_list()[1])
+    filled = _series().fillna(missing)
+    assert filled.to_list()[1] is volas.NA
     s = volas.DataFrame({"s": ["a", "b"]})["s"]
     s[0] = missing
     assert s.to_list() == [volas.NA, "b"]

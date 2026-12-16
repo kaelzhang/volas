@@ -17,7 +17,10 @@ import pyarrow as pa
 n = cap // 8 + 1024
 data = np.ones(n, dtype=np.float64)
 data[1] = np.nan
-s = volas.Series.from_arrow(pa.array(data), copy=False, max_bytes=0)
+missing = np.zeros(n, dtype=bool)
+missing[1] = True
+bitmap_bytes = ((n + 63) // 64) * 8
+s = volas.Series.from_arrow(pa.array(data, mask=missing), copy=False, max_bytes=bitmap_bytes)
 mask = np.arange(n) % 2 == 0
 cond = volas.Series.from_arrow(pa.array(mask))
 operations = {
@@ -41,13 +44,21 @@ for name, run in operations.items():
 _FRAME_SELECTION = """
 import numpy as np
 import pyarrow as pa
+from test.test_arrow_import_budget import _stream_directory_bytes
 
 n = cap // 12
 values = np.arange(n, dtype=np.float64)
-df = volas.DataFrame.from_arrow(pa.table({"a": values, "b": values.copy()}), copy=False, max_bytes=0)
+df = volas.DataFrame.from_arrow(pa.table({"a": values, "b": values.copy()}), copy=False, max_bytes=_stream_directory_bytes(2))
 mask = np.arange(n) % 2 == 0
-cond = volas.DataFrame({"b": ~mask, "a": mask})
+cond = volas.DataFrame({"a": mask, "b": ~mask})
+reversed_cond = volas.DataFrame({"b": ~mask, "a": mask})
 for name, run in (("where", df.where), ("mask", df.mask)):
+    try:
+        run(reversed_cond)
+    except ValueError as exc:
+        assert "columns must match the frame in the same order" in str(exc), (name, exc)
+    else:
+        raise AssertionError(f"{name} accepted reversed columns")
     try:
         run(cond)
     except MemoryError as exc:
@@ -57,12 +68,43 @@ for name, run in (("where", df.where), ("mask", df.mask)):
         print("ACCEPTED " + name)
 """
 
+_FRAME_FILLNA = """
+import numpy as np
+import pyarrow as pa
+from test.test_arrow_import_budget import _stream_directory_bytes
+
+# One column fits easily inside `cap`, while two columns together exceed `cap`
+# when filled under a single shared DataFrame.fillna budget.
+n = cap // 12
+values = np.arange(n, dtype=np.float64)
+mask = np.zeros(n, dtype=bool)
+mask[0] = True
+bitmap_bytes = ((n + 63) // 64) * 8
+col_a = pa.array(values, mask=mask)
+col_b = pa.array(values.copy(), mask=mask)
+single = volas.DataFrame.from_arrow(pa.table({"a": col_a}), copy=False, max_bytes=bitmap_bytes + _stream_directory_bytes(1))
+assert single.fillna(0.0)["a"].iloc[0] == 0.0
+pair = volas.DataFrame.from_arrow(
+    pa.table({"a": col_a, "b": col_b}),
+    copy=False,
+    max_bytes=2 * bitmap_bytes + _stream_directory_bytes(2),
+)
+try:
+    pair.fillna(0.0)
+except MemoryError as exc:
+    assert "physical memory" in str(exc), exc
+    print("REFUSED fillna")
+else:
+    print("ACCEPTED fillna")
+"""
+
 _WINDOWS = """
 import numpy as np
 import pyarrow as pa
+from test.test_arrow_import_budget import _stream_directory_bytes
 
 n = cap // 16
-df = volas.DataFrame.from_arrow(pa.table({"x": np.arange(n, dtype=np.float64)}), copy=False, max_bytes=0)
+df = volas.DataFrame.from_arrow(pa.table({"x": np.arange(n, dtype=np.float64)}), copy=False, max_bytes=_stream_directory_bytes(1))
 operations = {}
 for name, data in (("series", df["x"]), ("frame", df)):
     operations[name + ".median"] = data.expanding().median
@@ -115,6 +157,10 @@ def test_series_selection_refuses_before_allocating_results_or_positions(host_ca
 
 def test_frame_selection_admits_all_default_missing_results_together(host_cap_library):
     _check_capped(_FRAME_SELECTION, ("where", "mask"), host_cap_library)
+
+
+def test_frame_fillna_admits_all_columns_under_one_budget(host_cap_library):
+    _check_capped(_FRAME_FILLNA, ("fillna",), host_cap_library)
 
 
 def test_window_admission_includes_order_tables_and_centered_staging(host_cap_library):

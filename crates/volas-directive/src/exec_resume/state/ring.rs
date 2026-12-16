@@ -1,250 +1,808 @@
-//! Bind admitted circular storage to the directive's canonical node and chain codec.
+//! Open and advance the math rings and the physical output rings of bound commands.
 
 use std::cell::Cell;
-use volas_core::{DataFrame, Result, VolasError, materialization::AdmittedWorkspace, dataframe::{CacheSession, RingLayout, RingNode, RingSeed, RingSnapshot, RingStep}};
-use crate::spec::Resume;
+
+use volas_compute::resume::{write_ring_state, IndicatorCodec, StepOutcome as ComputeStepOutcome};
+use volas_compute::ring::{RingLayout, RingSeed, RingSnapshot, RingStep};
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::{DType, Result, Scalar, VolasError};
+use volas_compute::IndicatorOptions;
+
+use crate::exec_resume::{bound, holds_operands, recurrence, row};
+use crate::live::{CacheSession, LiveFrame};
 use crate::types::{Ast, Bound, ChainPlan, Command, Continuation};
 
-use super::{BoundCommand, Node, RowAction, chain_node, chain_span, kept_from, row_action, row_values, transition};
-use crate::exec_resume::scalar::StepOutcome;
-use crate::exec_resume::{bound, holds_operands, recursive, resume_of, row};
+use super::inline::InlineRecurrence;
+use super::{chain_node, chain_output_words, chain_span, typed_words, TYPED_NODE};
 
-/// The codec's reach and kernel bound also price the cache's live layout.
-pub(in crate::exec_resume) fn layout(cmd: &BoundCommand) -> Option<RingLayout> {
-    let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
-    Some(RingLayout {
-        reach: kept_from(cmd, recursive),
-        slots: u8::try_from(cmd.spec.series.len()).ok()?,
-        // The canonical origin precedes the kernel words in its seed view.
-        kernel_words: crate::exec_resume::anchor_plan::kernel_max_len(cmd)?.checked_add(1)?,
-    })
+#[derive(Clone, Copy)]
+pub(crate) enum StepOutcome {
+    NotApplicable,
+    Declined,
+    Stepped,
 }
 
-pub(in crate::exec_resume) fn output_layout(span: usize) -> RingLayout {
-    RingLayout { reach: span, slots: 1, kernel_words: 0 }
+impl StepOutcome {
+    pub(super) fn stepped(value: Option<Scalar>) -> Self {
+        value.map_or(Self::Declined, |_| Self::Stepped)
+    }
 }
 
 pub(crate) fn advance(
-    session: &mut CacheSession<'_>, df: &DataFrame, ast: &Ast, (at, since): (usize, usize),
+    session: &mut CacheSession<'_>,
+    df: &LiveFrame,
+    ast: &Ast,
+    (at, since): (usize, usize),
+    options: IndicatorOptions,
 ) -> Result<StepOutcome> {
-    if at >= df.height() || !holds_operands(df, ast, at, since) {
+    if at >= df.frame().height() || !holds_operands(df.origin(), ast, at, since, options) {
         return Ok(StepOutcome::Declined);
     }
-    let snapshot_words = session.snapshot_words();
+    let absolute = df.origin().checked_add(at).ok_or_else(bad_ring)?;
     match ast.continuation() {
-        Continuation::Own(cmd) if resume_of(cmd) == Resume::Step => {
-            let Some(layout) = super::ring_layout(&bound(cmd)) else { return Ok(StepOutcome::NotApplicable); };
-            let handled = Cell::new(false);
-            let value = session.step_ring_words_in(
-                df, &[layout], snapshot_words,
-                |words, seeds| {
-                    seeds[0] = decode_node(cmd, words, &handled)?;
-                    Some(())
-                },
-                encode_own,
-                |df, ring, workspace, resident| {
-                    handled.set(true);
-                    planned_step(df, cmd, at, ring, 0, workspace, resident, |_, _, _| None)
-                },
-            )?;
-            Ok(outcome(handled.get(), value))
+        Continuation::Own(command) => {
+            let command_args = bound(command);
+            crate::exec::special::validate_clocks(&command_args, options)?;
+            let Some((codec, clock)) = recurrence::typed_codec(&command_args, options)? else {
+                return Ok(StepOutcome::NotApplicable);
+            };
+            if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
+                return Ok(StepOutcome::NotApplicable);
+            }
+            let count = codec.ring_node_count()?;
+            let prefix = successor_prefix(absolute, since)?;
+            let width = if count == 0 {
+                codec.ring_state_words()?
+            } else {
+                codec.state_words_for_prefix(prefix)?
+            };
+            let snapshot_words = width.checked_add(1).ok_or_else(|| volas_core::materialization::capacity_overflow("directive ring"))?;
+            let inline = InlineRecurrence::supports(count, snapshot_words);
+            if count == 0 && !inline && snapshot_words != session.snapshot_words() {
+                return Ok(StepOutcome::Declined);
+            }
+            let workspace = session.recovery_workspace("directive continuation", 0)?;
+            if inline {
+                return session
+                    .step_inline(
+                        df,
+                        |state| {
+                            state.inline().or_else(|| {
+                                let words = state.words()?;
+                                InlineRecurrence::supports(count, words.len())
+                                    .then(|| InlineRecurrence::from_words(words, None))
+                            })
+                        },
+                        |_, state: &mut InlineRecurrence| {
+                            let prior = continued!(typed_words(state.current()));
+                            if !cursor_matches(&codec, prior, since, absolute) {
+                                return Ok(None);
+                            }
+                            let inputs = continued!(observations(df, command, at, |_, _| None)?);
+                            let next_words = if state.current().len() == snapshot_words {
+                                snapshot_words
+                            } else {
+                                words_for_prefix(&codec, prefix)?
+                            };
+                            state.advance(next_words, |prior, next| {
+                                let value = continued!(recurrence::resume_value(
+                                    codec.advance_scalar_words(
+                                        &prior[1..],
+                                        &mut next[1..],
+                                        absolute,
+                                        inputs.values(),
+                                        clock,
+                                        &workspace,
+                                    ),
+                                    absolute
+                                )?);
+                                Ok(Some(scalar(value, codec.output_dtype())))
+                            })
+                        },
+                    )
+                    .map(StepOutcome::stepped);
+            }
+            if count == 0 {
+                let layout = RingLayout {
+                    reach: 0,
+                    slots: 0,
+                    kernel_words: width,
+                };
+                return session
+                    .step_ring_words_in(
+                        df,
+                        &[layout],
+                        width + 1,
+                        |words, seeds| {
+                            let words = typed_words(words)?;
+                            if !cursor_matches(&codec, words, since, absolute) {
+                                return None;
+                            }
+                            seeds[0] = word_seed(words);
+                            Some(())
+                        },
+                        encode_recurrence,
+                        |_, ring, workspace_in, resident| {
+                            let storage = workspace_in.with_resident(resident);
+                            let inputs = continued!(observations(df, command, at, |_, _| None)?);
+                            let value = continued!(recurrence::resume_value(
+                                advance_words(
+                                    &codec,
+                                    ring,
+                                    0,
+                                    absolute,
+                                    inputs.values(),
+                                    clock,
+                                    &storage,
+                                ),
+                                absolute
+                            )?);
+                            Ok(Some(scalar(value, codec.output_dtype())))
+                        },
+                    )
+                    .map(StepOutcome::stepped);
+            }
+            let mut inline = [RingLayout::default(); RingLayout::INLINE_NODES];
+            let mut large = Vec::new();
+            let layouts = recurrence::layout_buffer(count, &mut inline, &mut large, |count| {
+                session.admit_ring_layouts(count)
+            })?;
+            codec.ring_layouts_for_prefix(prefix, layouts)?;
+            session
+                .step_ring_words_in(
+                    df,
+                    layouts,
+                    snapshot_words,
+                    |words, seeds| {
+                        let words = typed_words(words)?;
+                        if !cursor_matches(&codec, words, since, absolute) {
+                            return None;
+                        }
+                        codec.seed_ring(words, seeds).ok()
+                    },
+                    encode_own,
+                    |_, ring, workspace_in, resident| {
+                        let storage = workspace_in.with_resident(resident);
+                        let inputs = continued!(observations(df, command, at, |_, _| None)?);
+                        let value = continued!(recurrence::resume_value(
+                            codec.advance_scalar_ring(
+                                ring,
+                                0,
+                                absolute,
+                                inputs.values(),
+                                clock,
+                                &storage,
+                                0
+                            ),
+                            absolute
+                        )?);
+                        Ok(Some(scalar(value, codec.output_dtype())))
+                    },
+                )
+                .map(StepOutcome::stepped)
+        }
+        Continuation::Chain(_) if super::super::uses_covered_prefix(ast) => {
+            Ok(StepOutcome::NotApplicable)
         }
         Continuation::Chain(plan) if !plan.integer_result => {
-            advance_chain(session, df, plan, at, snapshot_words)
+            advance_chain(session, df, plan, at, absolute, since, options)
         }
         _ => Ok(StepOutcome::NotApplicable),
     }
 }
 
+fn bad_ring() -> VolasError {
+    VolasError::Value("invalid directive ring".into())
+}
+
+fn successor_prefix(absolute: usize, since: usize) -> Result<usize> {
+    absolute
+        .checked_sub(since)
+        .and_then(|rows| rows.checked_add(1))
+        .ok_or_else(bad_ring)
+}
+
+fn words_for_prefix(codec: &IndicatorCodec, prefix: usize) -> Result<usize> {
+    codec
+        .state_words_for_prefix(prefix)?
+        .checked_add(1)
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("directive ring"))
+}
+
+fn scalar(value: Option<f64>, dtype: DType) -> Scalar {
+    match (dtype, value) {
+        (DType::Bool, Some(v)) => Scalar::Bool(volas_compute::resume::decode_bool_word(v)),
+        (DType::Bool, None) => Scalar::NA(DType::Bool),
+        (_, Some(v)) => Scalar::F64(v),
+        (_, None) => Scalar::NA(DType::F64),
+    }
+}
+
+fn cursor_matches(codec: &IndicatorCodec, words: &[f64], since: usize, next: usize) -> bool {
+    codec
+        .inspect_words(words.len(), |i| words[i])
+        .is_ok_and(|cursor| cursor.history_start == since && cursor.next_row == next)
+}
+
+struct Observations {
+    cells: [Scalar; crate::operands::SLOTS],
+    len: usize,
+}
+
+impl Observations {
+    fn values(&self) -> &[Scalar] {
+        &self.cells[..self.len]
+    }
+}
+
+fn observations(
+    df: &LiveFrame,
+    command: &Command<Bound>,
+    at: usize,
+    slots: impl Fn(usize, usize) -> Option<Option<f64>>,
+) -> Result<Option<Observations>> {
+    let names = command.args.spec.series;
+    let mut cells = [Scalar::NA(DType::F64); crate::operands::SLOTS];
+    for (slot, (cell, name)) in cells.iter_mut().zip(names).enumerate() {
+        *cell = continued!(row::operand(
+            df.frame(),
+            df.origin(),
+            command,
+            slot,
+            name,
+            at,
+            &slots
+        )?);
+    }
+    Ok(Some(Observations {
+        cells,
+        len: names.len(),
+    }))
+}
+
+fn encode_own(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> Result<()> {
+    if words.is_empty() {
+        return Err(bad_ring());
+    }
+    words[0] = TYPED_NODE;
+    write_ring_state(snapshot, 0..snapshot.len(), &mut words[1..])
+}
+
+fn word_seed(kernel: &[f64]) -> RingSeed<'_> {
+    RingSeed {
+        tails: [None; 8],
+        positions: &[],
+        kernel,
+        ..RingSeed::default()
+    }
+}
+
+pub(in crate::exec_resume) fn encode_recurrence(
+    snapshot: RingSnapshot<'_>,
+    words: &mut [f64],
+) -> Result<()> {
+    let kernel = snapshot.node(0).ok_or_else(bad_ring)?.kernel;
+    if words.len() != 1 + kernel.len() {
+        return Err(bad_ring());
+    }
+    words[0] = TYPED_NODE;
+    words[1..].copy_from_slice(kernel);
+    Ok(())
+}
+
+fn advance_words(
+    codec: &IndicatorCodec,
+    ring: &mut RingStep<'_>,
+    index: usize,
+    absolute: usize,
+    inputs: &[Scalar],
+    clock: volas_compute::Clock,
+    workspace: &AdmittedWorkspace,
+) -> Result<ComputeStepOutcome> {
+    ring.hold_row(index)?;
+    let operands = ring.operands(index).ok_or_else(bad_ring)?;
+    codec.advance_scalar_words(
+        operands.prev_kernel,
+        operands.next_kernel,
+        absolute,
+        inputs,
+        clock,
+        workspace,
+    )
+}
+
+fn stage_output_buffer<'a>(
+    count: usize,
+    inline: &'a mut [usize],
+    large: &'a mut Vec<usize>,
+    workspace: &AdmittedWorkspace,
+    resident: u128,
+) -> Result<&'a mut [usize]> {
+    if count <= inline.len() {
+        return Ok(&mut inline[..count]);
+    }
+    workspace.reserve(large, count, resident)?;
+    large.resize(count, 0);
+    Ok(large)
+}
+
 fn advance_chain(
-    session: &mut CacheSession<'_>, df: &DataFrame, plan: &ChainPlan, at: usize, snapshot_words: usize,
+    session: &mut CacheSession<'_>,
+    df: &LiveFrame,
+    plan: &ChainPlan,
+    at: usize,
+    absolute: usize,
+    since: usize,
+    options: IndicatorOptions,
 ) -> Result<StepOutcome> {
-    let count = plan.nodes.len().checked_mul(2)
-        .ok_or_else(|| VolasError::Memory("rolling state capacity overflows".into()))?;
+    if absolute.saturating_sub(since) < plan.span {
+        return Ok(StepOutcome::Declined);
+    }
+    let prefix = successor_prefix(absolute, since)?;
+    let mut count = 0usize;
+    let mut width = 1usize;
+    let outputs = chain_output_words(plan.span).ok_or_else(|| volas_core::materialization::capacity_overflow("directive ring"))?;
+    for own in &plan.nodes {
+        let Continuation::Own(command) = own.continuation() else {
+            return Ok(StepOutcome::Declined);
+        };
+        let Some((codec, _)) = recurrence::typed_codec(&bound(command), options)? else {
+            return Ok(StepOutcome::Declined);
+        };
+        let rings = codec.ring_node_count()?;
+        count = count
+            .checked_add(rings.max(1))
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| volas_core::materialization::capacity_overflow("directive ring"))?;
+        width = width
+            .checked_add(words_for_prefix(&codec, prefix)?)
+            .and_then(|n| n.checked_add(outputs)?.checked_add(2))
+            .ok_or_else(|| volas_core::materialization::capacity_overflow("directive ring"))?;
+    }
+    if width != session.snapshot_words() {
+        return Ok(StepOutcome::Declined);
+    }
+
     let mut inline = [RingLayout::default(); RingLayout::INLINE_NODES];
-    let mut owned;
-    let layouts = if count <= inline.len() {
-        &mut inline[..count]
+    let mut large = Vec::new();
+    let layouts = recurrence::layout_buffer(count, &mut inline, &mut large, |count| {
+        session.admit_ring_layouts(count)
+    })?;
+    let workspace = session.recovery_workspace("directive chain continuation", 0)?;
+    let layout_bytes = if layouts.len() > RingLayout::INLINE_NODES {
+        size_of_val(layouts) as u128
     } else {
-        // Large plans admit their transient descriptors before opening state.
-        session.admit_ring_layouts(count)?;
-        owned = Vec::new();
-        volas_core::reserve_row_storage(count, "rolling state layouts", |n| owned.try_reserve_exact(n))?;
-        owned.resize(count, RingLayout::default());
-        &mut owned[..]
+        0
     };
-    for (own, layouts) in plan.nodes.iter().zip(layouts.chunks_exact_mut(2)) {
-        let Continuation::Own(cmd) = own.continuation() else { return Ok(StepOutcome::NotApplicable); };
-        if resume_of(cmd) != Resume::Step {
-            return Ok(StepOutcome::NotApplicable);
-        }
-        let Some(layout) = super::ring_layout(&bound(cmd)) else { return Ok(StepOutcome::NotApplicable); };
-        layouts[0] = layout;
-        layouts[1] = super::ring_output_layout(plan.span);
-    }
-    let handled = Cell::new(false);
-    let value = session.step_ring_words_in(
-        df, layouts, snapshot_words,
-        |words, seeds| decode_chain(plan, words, seeds, &handled),
-        encode_chain,
-        |df, ring, workspace, resident| {
-            handled.set(true);
-            super::super::chain::advance_row(df, plan, at, ring, |ring, slot, cmd| {
-                let value = continued!(planned_step(df, cmd, at, ring, slot * 2, workspace, resident, |ring, slot, wanted| {
-                    output_at(ring, slot, wanted, at)
-                })?);
-                let mut output = [0.0; 8];
-                output[0] = value;
-                ring.push_row(slot * 2 + 1, output)?;
-                Ok(Some(()))
-            }, |ring, slot, wanted| output_at(ring, slot, wanted, at))
-        },
+    let mut inline_outputs = [0usize; RingLayout::INLINE_NODES];
+    let mut large_outputs = Vec::new();
+    let stage_outputs = stage_output_buffer(
+        plan.nodes.len(),
+        &mut inline_outputs,
+        &mut large_outputs,
+        &workspace,
+        layout_bytes,
     )?;
-    Ok(outcome(handled.get(), value))
-}
-
-fn outcome(handled: bool, value: Option<f64>) -> StepOutcome {
-    if handled {
-        StepOutcome::stepped(value)
-    } else {
-        StepOutcome::NotApplicable
+    let mut index = 0;
+    for (stage, own) in plan.nodes.iter().enumerate() {
+        let Continuation::Own(command) = own.continuation() else {
+            unreachable!("checked chain stage");
+        };
+        let (codec, _) =
+            recurrence::typed_codec(&bound(command), options)?.expect("checked math codec");
+        let rings = codec.ring_node_count()?;
+        stage_outputs[stage] = index;
+        layouts[index] = RingLayout {
+            reach: plan.span,
+            slots: 1,
+            kernel_words: 2,
+        };
+        index += 1;
+        if rings == 0 {
+            layouts[index] = RingLayout {
+                reach: 0,
+                slots: 0,
+                kernel_words: codec.ring_state_words()?,
+            };
+        } else {
+            codec.ring_layouts_for_prefix(prefix, &mut layouts[index..index + rings])?;
+        }
+        index += rings.max(1);
     }
+    let stage_outputs: &[usize] = &*stage_outputs;
+    let snapshot_words = session.snapshot_words();
+    session
+        .step_ring_words_in(
+            df,
+            layouts,
+            snapshot_words,
+            |words, seeds| decode_chain(plan, words, seeds, since, absolute, options),
+            encode_chain,
+            |df, ring, workspace_in, resident| {
+                let storage = workspace_in.with_resident(resident);
+                let next_index = Cell::new(0);
+                let find_output = |ring: &RingStep<'_>, slot: usize, wanted: usize| {
+                    let index = *stage_outputs.get(slot)?;
+                    let back = at.checked_sub(wanted)?;
+                    let expected = df.origin().checked_add(wanted)?;
+                    (ring.tail_position(index, back)? == expected)
+                        .then(|| ring.tail_value(index, 0, back))
+                        .flatten()
+                };
+                super::super::chain::advance_row(
+                    df,
+                    plan,
+                    at,
+                    ring,
+                    |ring, _, command| {
+                        let inputs =
+                            continued!(observations(df, command, at, |slot, wanted| find_output(
+                                ring, slot, wanted
+                            ))?);
+                        let command = bound(command);
+                        let (codec, clock) = recurrence::typed_codec(&command, options)?
+                            .expect("checked math codec");
+                        let rings = codec.ring_node_count()?;
+                        let output = next_index.get();
+                        let math = output + 1;
+                        let value = if rings == 0 {
+                            advance_words(
+                                &codec,
+                                ring,
+                                math,
+                                absolute,
+                                inputs.values(),
+                                clock,
+                                &storage,
+                            )
+                        } else {
+                            codec.advance_scalar_ring(
+                                ring,
+                                math,
+                                absolute,
+                                inputs.values(),
+                                clock,
+                                &storage,
+                                0,
+                            )
+                        };
+                        let value = continued!(recurrence::resume_value(value, absolute)?);
+                        let mut row = [None; 8];
+                        row[0] = value;
+                        ring.push_row(output, absolute, row)?;
+                        next_index.set(math + rings.max(1));
+                        Ok(Some(()))
+                    },
+                    find_output,
+                )
+            },
+        )
+        .map(StepOutcome::stepped)
 }
 
-fn output_at(ring: &RingStep<'_>, slot: usize, wanted: usize, at: usize) -> Option<f64> {
-    ring.tail_value(slot.checked_mul(2)?.checked_add(1)?, 0, at.checked_sub(wanted)?)
-}
-
-fn decode_node<'a>(cmd: &Command<Bound>, words: &'a [f64], handled: &Cell<bool>) -> Option<RingSeed<'a>> {
-    let bound = bound(cmd);
-    let Some(node) = Node::read(words).filter(|node| node.admits(&bound, recursive(cmd))) else {
-        handled.set(true);
-        return None;
-    };
-    if node.reach != super::ring_layout(&bound)?.reach {
-        return None;
-    }
-    Some(RingSeed {
-        tails: std::array::from_fn(|slot| node.tail(slot)),
-        kernel: &words[5..6 + node.kernel.len()],
-    })
-}
-
-fn decode_chain<'a>(plan: &ChainPlan, words: &'a [f64], seeds: &mut [RingSeed<'a>], handled: &Cell<bool>) -> Option<()> {
-    let Some(span) = chain_span(words).filter(|&span| span == plan.span) else {
-        handled.set(true);
-        return None;
-    };
-    let mut at = 1;
-    for (own, seeds) in plan.nodes.iter().zip(seeds.chunks_exact_mut(2)) {
-        let Some((state, output)) = chain_node(words, &mut at, span) else {
-            handled.set(true);
+fn decode_chain<'a>(
+    plan: &ChainPlan,
+    words: &'a [f64],
+    seeds: &mut [RingSeed<'a>],
+    since: usize,
+    absolute: usize,
+    options: IndicatorOptions,
+) -> Option<()> {
+    let span = chain_span(words).filter(|&span| span == plan.span)?;
+    let (mut at, mut index) = (1, 0);
+    for own in &plan.nodes {
+        let (state, output) = chain_node(words, &mut at, span)?;
+        let Continuation::Own(command) = own.continuation() else {
             return None;
         };
-        let Continuation::Own(cmd) = own.continuation() else { return None; };
-        seeds[0] = decode_node(cmd, state, handled)?;
-        seeds[1].tails[0] = Some(output);
+        let (codec, _) = recurrence::typed_codec(&bound(command), options).ok()??;
+        let math = typed_words(state)?;
+        if !cursor_matches(&codec, math, since, absolute) {
+            return None;
+        }
+        let rings = codec.ring_node_count().ok()?;
+        if !super::matches_state_index(output.layout[1], rings) {
+            return None;
+        }
+        let expected = absolute.checked_sub(span)?;
+        if !output
+            .positions
+            .iter()
+            .zip(expected..absolute)
+            .all(|(&word, row)| super::matches_state_index(word, row))
+        {
+            return None;
+        }
+        let mut tails = [None; 8];
+        tails[0] = Some(output.tail);
+        seeds[index] = RingSeed {
+            tails,
+            positions: output.positions,
+            kernel: output.layout,
+            ..RingSeed::default()
+        };
+        index += 1;
+        if rings == 0 {
+            seeds[index] = word_seed(math);
+        } else {
+            codec
+                .seed_ring(math, seeds.get_mut(index..index + rings)?)
+                .ok()?;
+        }
+        index += rings.max(1);
     }
-    if at != words.len() {
-        handled.set(true);
-        return None;
-    }
-    Some(())
+    (at == words.len() && index == seeds.len()).then_some(())
 }
 
-fn encode_own(snapshot: RingSnapshot<'_>, out: &mut [f64]) {
-    encode_node(snapshot.node(0).expect("a rolling command"), out);
-}
-
-fn encode_chain(snapshot: RingSnapshot<'_>, out: &mut [f64]) {
-    let span = snapshot.node(1).expect("a chain output").layout.reach;
-    out[0] = span as f64;
-    let mut at = 1;
-    for index in (0..snapshot.len()).step_by(2) {
-        let node = snapshot.node(index).expect("a rolling chain command");
-        let output = snapshot.node(index + 1).expect("a rolling chain output");
-        let len = super::framed_words(node.layout.reach, node.layout.slots.into(), node.kernel.len() - 1);
-        out[at] = len as f64;
-        at += 1;
-        encode_node(node, &mut out[at..at + len]);
-        at += len;
-        out[at..at + span].copy_from_slice(output.tails[0].expect("a chain output tail"));
-        at += span;
+fn encode_chain(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> Result<()> {
+    let mut index = 0;
+    let mut write = 1;
+    while index < snapshot.len() {
+        let node = snapshot.node(index).ok_or_else(bad_ring)?;
+        let span = node.layout.reach;
+        if words.is_empty() || node.kernel.len() < 2 || write + 2 > words.len() {
+            return Err(bad_ring());
+        }
+        words[0] = span as f64;
+        words[write..write + 2].copy_from_slice(node.kernel);
+        let width = node.kernel[0] as usize;
+        let rings = node.kernel[1] as usize;
+        let math_start = index + 1;
+        let math_end = math_start + rings.max(1);
+        write += 2;
+        if width == 0 || write + width > words.len() {
+            return Err(bad_ring());
+        }
+        words[write] = TYPED_NODE;
+        if rings == 0 {
+            let kernel = snapshot.node(math_start).ok_or_else(bad_ring)?.kernel;
+            if kernel.len() != width - 1 {
+                return Err(bad_ring());
+            }
+            words[write + 1..write + width].copy_from_slice(kernel);
+        } else {
+            write_ring_state(
+                snapshot,
+                math_start..math_start + rings,
+                &mut words[write + 1..write + width],
+            )?;
+        }
+        write += width;
+        if node.count < span {
+            return Err(bad_ring());
+        }
+        let first = node.count - span;
+        let tail = node.tails[0].ok_or_else(bad_ring)?;
+        let output_width = 2 * span + span.div_ceil(32);
+        if write + output_width > words.len() {
+            return Err(bad_ring());
+        }
+        for i in 0..span {
+            if tail.get(first + i).is_none() {
+                return Err(bad_ring());
+            }
+        }
+        super::write_chain_output(
+            &mut words[write..write + output_width],
+            span,
+            |i| node.positions[first + i],
+            |i| tail.get(first + i).unwrap(),
+        );
+        write += output_width;
+        index = math_end;
     }
-    assert_eq!(at, out.len());
-}
-
-fn encode_node(node: RingNode<'_>, out: &mut [f64]) {
-    let (&origin, kernel) = node.kernel.split_first().expect("a rolling command origin");
-    let reach = node.layout.reach;
-    let slots = usize::from(node.layout.slots);
-    assert!(node.tails.iter().enumerate().all(|(slot, tail)| {
-        if slot < slots { tail.is_some_and(|tail| tail.len() == node.count && tail.len() <= reach) }
-        else { tail.is_none() }
-    }), "framed operands must match the rolling layout");
-    out[..6].copy_from_slice(&[
-        kernel.len() as f64, reach as f64, ((1 << slots) - 1) as f64,
-        node.count as f64, (reach + 1) as f64, origin,
-    ]);
-    let end = 6 + kernel.len();
-    out[6..end].copy_from_slice(kernel);
-    let (tails, scratch) = out[end..].split_at_mut(reach * slots);
-    for (slot, tail) in node.tails.into_iter().enumerate() {
-        if slot >= slots { break; }
-        let tail = tail.expect("each framed operand has a validated tail");
-        let start = slot * reach;
-        let pad = reach - tail.len();
-        tails[start..start + pad].fill(f64::NAN);
-        tails[start + pad..start + reach].copy_from_slice(tail);
+    if write != words.len() {
+        return Err(bad_ring());
     }
-    scratch.fill(0.0);
-}
-
-/// Stage a ring row using the same transition as a canonical snapshot.
-#[allow(clippy::too_many_arguments)]
-fn planned_step(
-    df: &DataFrame, cmd: &Command<Bound>, at: usize, ring: &mut RingStep<'_>, index: usize,
-    workspace: Option<&AdmittedWorkspace>, resident: u128,
-    slots: impl Fn(&RingStep<'_>, usize, usize) -> Option<f64>,
-) -> Result<Option<f64>> {
-    let command = bound(cmd);
-    let count = continued!(ring.prior_count(index));
-    let origin = continued!(df.origin().checked_add(at).and_then(|row| row.checked_sub(count)));
-    let values = continued!(row_values(&command, at, |slot, default, wanted| {
-        row::operand(df, cmd, slot, default, wanted, &|slot, wanted| slots(ring, slot, wanted))
-    }));
-    let kernel_len = continued!(ring.kernel_len(index).and_then(|len| len.checked_sub(1)));
-    let action = continued!(row_action(&command, kernel_len, &values));
-    if matches!(action, RowAction::Hold) {
-        ring.hold_row(index)?;
-        return Ok(Some(f64::NAN));
-    }
-    let hold = matches!(action, RowAction::ValidateHold);
-    let entering = if hold { std::array::from_fn(|slot| ring.prior_value(index, slot).unwrap_or(0.0)) } else { values };
-    ring.push_row(index, entering)?;
-    let ops = continued!(ring.operands(index));
-    let result = transition(df, &command, ops.tails, (origin, count), &ops.prev_kernel[1..], &mut ops.next_kernel[1..], values, workspace, resident)?;
-    let value = continued!(result);
-    if hold {
-        ring.hold_row(index)?;
-        return Ok(Some(f64::NAN));
-    }
-    Ok(Some(value))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use crate::live::{CachePublication, History, Reach, StateBuffer};
+    use volas_compute::ring::RingTail;
+    use volas_core::{Column, DataFrame, MaterializationPlan, MemoryBudget};
+
     use super::*;
 
     #[test]
-    fn a_sparse_tail_cannot_be_encoded_as_an_adjacent_slot() {
-        let layout = RingLayout { reach: 1, slots: 3, kernel_words: 1 };
-        let tails = [Some(&[1.0][..]), None, Some(&[3.0][..]), None, None, None, None, None];
-        let mut words = [-0.0; 15];
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            encode_node(RingNode { layout, tails, kernel: &[0.0], count: 1, cursor: 0 }, &mut words);
-        }));
-        assert!(result.is_err());
-        assert!(words.iter().all(|word| word.to_bits() == (-0.0f64).to_bits()));
+    fn encode_chain_does_not_misidentify_two_word_single_slot_math_ring() {
+        const SPAN: usize = 2;
+        const SNAPSHOT_WORDS: usize = 1 + 2 + 3 + SPAN + SPAN + 1;
+        const OUT_KERNEL: [f64; 2] = [3.0, 0.0];
+        const OUT_POS: [f64; 2] = [0.0, 1.0];
+        const OUT_VALS: [f64; 2] = [10.0, 20.0];
+        const MATH_KERNEL: [f64; 2] = [999.0, 777.0];
+        const MATH_POS: [f64; 2] = [0.0, 1.0];
+        const MATH_VALS: [f64; 2] = [1.0, 2.0];
+        const VALID_TWO: [f64; 1] = [3.0];
+
+        let mut data = crate::live::LiveFrame::new(
+            DataFrame::new(
+                vec!["close".into()],
+                vec![Column::f64(vec![1.0, 2.0])],
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let options = IndicatorOptions::default();
+        let binding_key: Arc<str> = Arc::from("chain_test");
+        let binding = data
+            .checkpoint_binding(binding_key.clone(), options, 0, data.height())
+            .unwrap();
+        let mut budget = MemoryBudget::host_default();
+        let states = StateBuffer::word_pair_in_budget(
+            [Some(vec![0.0; SNAPSHOT_WORDS]), None],
+            0,
+            &mut budget,
+        )
+        .unwrap();
+        data.publish_computed_in(
+            "chain",
+            CachePublication::Install {
+                values: Column::f64(vec![10.0, 20.0]),
+                directive: (*crate::parse("close").unwrap()).clone(),
+                reach: Reach {
+                    lookback: 1,
+                    resume: 0,
+                    continuation: 0,
+                    history: History::Recursive,
+                },
+                states,
+                anchors: Vec::new(),
+                options,
+                binding_key,
+                source_binding: Some(binding),
+            },
+            &mut budget,
+        )
+        .unwrap();
+        data.append_rows(
+            &DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap(),
+            &mut MemoryBudget::host_default(),
+        )
+        .unwrap();
+
+        let mut step_budget = MemoryBudget::with_cap(Some(1 << 20));
+
+        // Both the output ring (node 0) and the math ring (node 1) have slots = 1,
+        // kernel_words = 2. encode_chain must step structurally from node 0 rather than
+        // matching layouts by magic (kernel_words == 2 && slots == 1).
+        let layouts = [
+            RingLayout {
+                reach: SPAN,
+                slots: 1,
+                kernel_words: 2,
+            },
+            RingLayout {
+                reach: SPAN,
+                slots: 1,
+                kernel_words: 2,
+            },
+        ];
+        let advanced = data
+            .advance_computed_in("chain", &mut step_budget, |data, session| {
+                session.step_ring_words_in(
+                    data,
+                    &layouts,
+                    SNAPSHOT_WORDS,
+                    |_, seeds| {
+                        let mut out_tails = [None; 8];
+                        out_tails[0] = Some(RingTail::from_snapshot(&OUT_VALS, &VALID_TWO).ok()?);
+                        seeds[0] = RingSeed {
+                            tails: out_tails,
+                            positions: &OUT_POS,
+                            kernel: &OUT_KERNEL,
+                            ..RingSeed::default()
+                        };
+                        let mut math_tails = [None; 8];
+                        math_tails[0] = Some(RingTail::from_snapshot(&MATH_VALS, &VALID_TWO).ok()?);
+                        seeds[1] = RingSeed {
+                            tails: math_tails,
+                            positions: &MATH_POS,
+                            kernel: &MATH_KERNEL,
+                            ..RingSeed::default()
+                        };
+                        Some(())
+                    },
+                    encode_chain,
+                    |_, ring, _, _| {
+                        ring.hold_row(0)?;
+                        ring.hold_row(1)?;
+                        Ok(Some(Scalar::F64(20.0)))
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(advanced, Some(Scalar::F64(20.0)));
+
+        let encoded = data
+            .copy_computed_checkpoint_words_in("chain", &mut volas_core::MemoryBudget::host_default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            encoded,
+            vec![2.0, 3.0, 0.0, TYPED_NODE, 999.0, 777.0, 0.0, 1.0, 10.0, 20.0, 3.0],
+        );
+    }
+
+    #[test]
+    fn stage_output_buffer_admits_large_chains_and_stays_inline_up_to_limit() {
+        let admit = |bytes: u128| {
+            let mut budget = MemoryBudget::host_default();
+            let mut plan = MaterializationPlan::new("stage output buffer test", 1);
+            let slot = plan.push_workspace(0, bytes);
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope).unwrap();
+            let workspace = admitted.workspace(slot).unwrap();
+            admitted.finish();
+            scope.commit();
+            workspace
+        };
+
+        let mut inline = [0usize; RingLayout::INLINE_NODES];
+        let mut large = Vec::new();
+        let zero = admit(0);
+        let fits = stage_output_buffer(RingLayout::INLINE_NODES, &mut inline, &mut large, &zero, 0)
+            .unwrap();
+        assert_eq!(fits.len(), RingLayout::INLINE_NODES);
+        assert_eq!(large.capacity(), 0);
+
+        let count = RingLayout::INLINE_NODES + 1;
+        let resident = 64u128;
+        let needed = resident + count as u128 * size_of::<usize>() as u128;
+        let short = admit(needed - 1);
+        let error =
+            stage_output_buffer(count, &mut inline, &mut large, &short, resident).unwrap_err();
+        assert!(matches!(error, VolasError::Memory(_)), "{error}");
+        assert_eq!(large.capacity(), 0);
+
+        let exact = admit(needed);
+        let outputs =
+            stage_output_buffer(count, &mut inline, &mut large, &exact, resident).unwrap();
+        assert_eq!(outputs.len(), count);
+        assert!(outputs.iter().all(|&index| index == 0));
+    }
+
+    #[test]
+    fn decode_chain_rejects_negative_zero_rings_and_position() {
+        let df = DataFrame::new(
+            vec!["close".into()],
+            vec![Column::f64(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])],
+            None,
+        )
+        .unwrap();
+        let node = crate::bind_frame(&crate::parse("ma:2@(ema:2)").unwrap(), &|n| df.has_column(n)).unwrap();
+        let options = IndicatorOptions::default();
+        let Continuation::Chain(plan) = node.continuation() else {
+            panic!("expected chain plan");
+        };
+        let (_, after, _, _) = crate::session_fixtures::execute_for_cache(&df, &node, options).unwrap();
+        let valid_words = after.expect("chain state").to_vec();
+        let span = chain_span(&valid_words).unwrap();
+        assert_eq!(span, plan.span);
+        let mut at = 1;
+        let (state, _) = chain_node(&valid_words, &mut at, span).unwrap();
+        let rings_idx = 2;
+        let pos_idx = 3 + state.len();
+        assert_eq!(valid_words[rings_idx], 0.0);
+        assert_eq!(valid_words[pos_idx], 0.0);
+
+        let mut seeds = [RingSeed::default(); 4];
+        assert!(decode_chain(plan, &valid_words, &mut seeds, 0, plan.span, options).is_some());
+
+        let mut neg_rings = valid_words.clone();
+        neg_rings[rings_idx] = -0.0;
+        let mut seeds = [RingSeed::default(); 4];
+        assert!(decode_chain(plan, &neg_rings, &mut seeds, 0, plan.span, options).is_none());
+
+        let mut neg_pos = valid_words;
+        neg_pos[pos_idx] = -0.0;
+        let mut seeds = [RingSeed::default(); 4];
+        assert!(decode_chain(plan, &neg_pos, &mut seeds, 0, plan.span, options).is_none());
     }
 }

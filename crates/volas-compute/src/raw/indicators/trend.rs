@@ -5,26 +5,33 @@
 //! `indicators::<name>` (and `indicators::trend::<name>`).
 
 mod cascade;
-pub(super) mod finite_linear;
+pub(crate) mod finite_linear;
 pub use finite_linear::FiniteComposition;
-#[cfg(any(debug_assertions, feature = "test-work"))]
-pub use finite_linear::measure_finite_composition_work;
+pub(crate) use finite_linear::{
+    exact_linear_window, PowerSums,
+};
+pub(crate) use finite_linear::{mixed_average_difference, wide_window_sum};
 mod generic;
 mod stage;
-pub use stage::{FiniteMeanRecovery, MaSnapshots, MaStage, RecursivePpo, finite_ppo_in_place, finite_ppo_row};
+pub use stage::{MaStage, RecursivePpo};
 mod kama;
 mod ma;
 mod macd;
 mod sar;
-mod volatility;
+pub(crate) mod volatility;
 
 pub use cascade::*;
-pub use generic::*;
+pub use generic::{
+    generic_ma_lookback, generic_ma_type, is_recursive_generic_ma, percent_oscillator, FiniteKind,
+    MaKind, RecursiveKind,
+};
 pub use kama::*;
 pub use ma::*;
 pub use macd::*;
-pub use sar::*;
+pub(crate) use sar::*;
 pub use volatility::*;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use stage::t3_activity;

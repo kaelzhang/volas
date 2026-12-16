@@ -31,7 +31,6 @@ def _df():
     "kdj.k:0",
     "repeat:0@(close>10)",   # used to underflow (panic) in the kernel
     "change:0",              # used to underflow (panic) in the kernel
-    "linearreg:1",           # regression slope undefined on 1 sample
     "var:1",                 # single-sample variance identically 0
     "correl:1@close,high",   # single-sample correlation is 0/0
     "cci:1",                 # numerator identically 0 at window 1

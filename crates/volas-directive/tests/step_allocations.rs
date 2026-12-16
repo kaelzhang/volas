@@ -2,7 +2,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use volas_core::{Column, DataFrame};
-use volas_directive::{parse, exec::{initial_state, execute_resume_step}};
+use volas_directive::{live::LiveFrame, parse, PreparedCache};
 
 struct Counter;
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -35,7 +35,7 @@ unsafe impl GlobalAlloc for Counter {
     }
 }
 
-fn allocations(d: &str, height: usize) -> usize {
+fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
     let mut data: Vec<f64> = (0..height).map(|i| 100.0 + (i as f64 * 0.01).sin()).collect();
     let (d, mode) = d.split_once('|').unwrap_or((d, ""));
     if mode == "missing" { data[height - 1] = f64::NAN; }
@@ -51,41 +51,55 @@ fn allocations(d: &str, height: usize) -> usize {
             Column::i64(vec![100; height]),
             Column::f64(data),
         ],
-        None,
+        Some(volas_core::Index::new(None, volas_core::IndexKind::Datetime(
+            (0..height as i64).collect::<Vec<_>>().into(), volas_core::Tz::Utc,
+        )).unwrap()),
     ).unwrap();
-    let node = parse(d).unwrap();
-    let prev = initial_state(&df, &node, height - 1).unwrap().unwrap();
-    let mut next = prev.clone();
-    // the first step sizes the reused workspace; the measured steps then allocate nothing
-    let mut scratch = volas_directive::exec::ResumeScratch::default();
-    assert!(execute_resume_step(&df, &node, &prev, (height - 1, 0), &mut next, &mut scratch).unwrap().is_some());
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let mut frame = LiveFrame::new(df.slice_data(0, height - 2).unwrap()).unwrap();
+    let node = volas_directive::bind_frame(&parse(d).unwrap(), &|name| frame.frame().has_column(name)).unwrap();
+    PreparedCache::prepare_in(&frame, &node, d, 0, Default::default(), &mut budget).unwrap().publish_in(&mut frame, &mut budget).unwrap();
+    frame.append_rows(&df.slice_data(height - 2, height - 1).unwrap(), &mut budget).unwrap();
+    let (published, result) = frame.refresh_cached_reporting(Some(d), &mut budget);
+    result.unwrap();
+    assert!(published);
+    let mut same_budget = (!fresh_caller).then_some(budget);
+    let incoming = df.slice_data(height - 1, height).unwrap();
+    let expected = volas_directive::execute(&df, &node, Default::default()).unwrap();
     ALLOCS.store(0, Ordering::Relaxed);
-    ENABLED.store(true, Ordering::Relaxed);
     for _ in 0..1000 {
-        std::hint::black_box(execute_resume_step(&df, &node, &prev, (height - 1, 0), &mut next, &mut scratch).unwrap().unwrap());
+        let mut fresh = volas_core::MemoryBudget::host_default();
+        frame.append_rows(&incoming, same_budget.as_mut().unwrap_or(&mut fresh)).unwrap();
+        drop(fresh);
+        ENABLED.store(true, Ordering::Relaxed);
+        let step_budget = if let Some(budget) = &mut same_budget {
+            budget
+        } else {
+            &mut volas_core::MemoryBudget::host_default()
+        };
+        let (published, result) = frame.refresh_cached_reporting(Some(d), step_budget);
+        ENABLED.store(false, Ordering::Relaxed);
+        result.unwrap();
+        assert!(published, "{d}");
+        let value = frame.frame().column(d).unwrap().slice(height - 1, height).unwrap();
+        assert!(value.equals(&expected.slice(height - 1, height).unwrap()), "{d}");
     }
-    ENABLED.store(false, Ordering::Relaxed);
     ALLOCS.load(Ordering::Relaxed)
 }
 
 // One test owns the process-wide counter; test harness threads do no measured work.
 #[test]
-fn single_row_allocation_budget() {
-    let own: Vec<_> = ["ema:20", "ma:20", "rsi:14", "atr:14", "ma:20,1", "ma:20,3",
-        "ema:20@(close+open)", "ema:20|f32", "ema:20|missing", "crsi:3,2,5|tail"].into_iter()
-        .map(|d| (d, allocations(d, 1000))).collect();
-    let short = allocations("ema:5@(ema:3)", 1000);
-    let long = allocations("ema:5@(ema:3)", 100_000);
-    for (d, count) in &own {
-        println!("{d}: {count} allocations / 1000 steps");
-    }
-    println!("ema:5@(ema:3): {short} / {long} allocations at 1000 / 100000 rows");
-    for (d, count) in own {
-        assert_eq!(count, 0, "{d}");
-    }
-    assert_eq!(short, long);
-    assert_eq!(short, 0);
-    for d in ["close-ma:5+obv", "close>ema:5"] {
-        assert_eq!(allocations(d, 1000), 0, "{d}");
+fn refreshing_one_cached_row_allocates_nothing() {
+    for fresh_caller in [false, true] {
+        for d in ["ema:20", "ma:20", "rsi:14", "atr:14", "ma:20,1", "ma:20,3",
+            "ema:20@(close+open)", "ema:20|f32", "ema:20|missing", "crsi:3,2,5|tail",
+            "close-ma:5+obv", "close>ema:5",
+        ] {
+            assert_eq!(allocations(d, 1000, fresh_caller), 0, "{d}, fresh caller: {fresh_caller}");
+        }
+        let short = allocations("ema:5@(ema:3)", 1000, fresh_caller);
+        let long = allocations("ema:5@(ema:3)", 100_000, fresh_caller);
+        assert_eq!(short, long, "fresh caller: {fresh_caller}");
+        assert_eq!(short, 0, "fresh caller: {fresh_caller}");
     }
 }

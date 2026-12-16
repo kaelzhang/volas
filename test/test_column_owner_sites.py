@@ -4,8 +4,8 @@
 - equality reads presence, never the payload under a missing cell;
 - a value of another dtype is stored only when it converts losslessly (assignment,
   frame append, row replacement, the time-frame fold);
-- aggregation: ``first`` / ``last`` / ``max`` / ``min`` / ``sum`` are missing as soon
-  as an input is — fold and batch alike, every dtype the support table admits;
+- aggregation: ``first`` / ``last`` / ``max`` / ``min`` / ``sum`` skip NA in both
+  fold and batch for every dtype the support table admits;
 - a cached directive of any result dtype keeps working through appends, refreshes
   and window compaction (placeholders and tail writes cover every dtype);
 - column-wise reductions keep bool columns, and float64 statistics raise past 2^53;
@@ -49,7 +49,7 @@ def test_a_missing_mask_of_another_length_is_rejected(dtype):
     values = {'Int64': [1, 2, 3], 'Int32': [1, 2, 3], 'boolean': [True, False, True],
               'string': ['a', 'b', 'c']}[dtype]
     pd_dtype = {'Int64': pd.Int64Dtype(), 'Int32': pd.Int32Dtype(),
-                'boolean': pd.BooleanDtype(), 'string': pd.StringDtype()}[dtype]
+                'boolean': pd.BooleanDtype(), 'string': pd.StringDtype(storage='python')}[dtype]
 
     class FakeSeries:
         def __init__(self, mask):
@@ -110,15 +110,18 @@ def test_equality_never_reads_a_missing_payload():
 
 def test_assigning_values_converts_losslessly():
     df = volas.DataFrame({'f': [0.0, 0.0], 'g': np.array([0.0, 0.0], dtype='float32'), 'n': [0, 0]})
-    with pytest.raises(TypeError, match='not exactly representable'):
+    with pytest.raises(ValueError, match='not exactly representable'):
         df.iloc[0:2, 0] = np.array([BIG, 1], dtype='int64')
     with pytest.raises(OverflowError, match='out of the float32 range'):
         df.iloc[0:2, 1] = np.array([1e300, 1.0])
-    with pytest.raises(TypeError, match='not exactly representable'):
+    with pytest.raises(ValueError, match='not exactly representable'):
         df.iloc[0:2, 2] = np.array([2.5, 1.0])
     assert df['f'].to_list() == [0.0, 0.0] and df['n'].to_list() == [0, 0]
     df.iloc[0:2, 0] = np.array([2**53, 1], dtype='int64')  # exact: stored
-    df.iloc[0:2, 2] = np.array([2.0, np.nan])  # integral -> int, NaN -> NA
+    with pytest.raises(ValueError, match='NaN is not exactly representable as int64'):
+        df.iloc[0:2, 2] = np.array([2.0, np.nan])
+    assert df['n'].to_list() == [0, 0]
+    df.iloc[0:2, 2] = np.ma.array([2.0, np.nan], mask=[False, True])
     assert df['f'].to_list() == [float(2**53), 1.0]
     assert _cells(df['n']) == [2, NA]
 
@@ -129,9 +132,9 @@ def test_a_frame_append_converts_losslessly_like_a_dict_append():
     df.append({'n': 4.0, 'f': 5})
     assert df['n'].dtype == 'int64' and df['n'].to_list() == [1, 2, 3, 4]
     assert df['f'].to_list() == [0.5, 1.5, 4.0, 5.0]
-    with pytest.raises(TypeError, match='not exactly representable'):
+    with pytest.raises(ValueError, match='not exactly representable'):
         df.append(volas.DataFrame({'n': [2.5], 'f': [1.0]}))
-    with pytest.raises(TypeError, match='not exactly representable'):
+    with pytest.raises(ValueError, match='not exactly representable'):
         df.append(volas.DataFrame({'n': [5], 'f': np.array([BIG], dtype='int64')}))
 
 
@@ -140,11 +143,11 @@ def test_a_replacing_row_converts_losslessly():
     df = volas.DataFrame({'time': idx, 'n': np.array([1, 2], dtype='int64')}).set_index('time')
     df.append(volas.DataFrame({'time': idx[1:], 'n': [7.0]}).set_index('time'))
     assert len(df) == 2 and df['n'].to_list() == [1, 7]
-    with pytest.raises(TypeError):
+    with pytest.raises(volas.errors.PrecisionLossError):
         df.append(volas.DataFrame({'time': idx[1:], 'n': [7.5]}).set_index('time'))
 
 
-# --- aggregation: fold == batch, a missing input is a missing aggregate ----------------
+# --- aggregation: fold and batch share NA participation ------------------------------
 
 
 def _fine(cols, n=6):
@@ -154,8 +157,7 @@ def _fine(cols, n=6):
 @pytest.mark.parametrize('dtype', ['float64', 'float32', 'int64', 'int32'])
 def test_fold_equals_cumulate_with_a_missing_input(dtype):
     vals = [3, 9, None, 4, 7, 1]
-    col = np.ma.array(np.array([v or 0 for v in vals], dtype=dtype), mask=[v is None for v in vals]) if dtype.startswith('int') else \
-        np.array([np.nan if v is None else v for v in vals], dtype=dtype)
+    col = np.ma.array(np.array([v or 0 for v in vals], dtype=dtype), mask=[v is None for v in vals])
     fine = _fine({'open': [1.0] * 6, 'high': [1.0] * 6, 'low': [1.0] * 6, 'close': [1.0] * 6, 'x': col})
     for agg in ('max', 'min', 'sum', 'first', 'last'):
         batch = fine.cumulate('3m', cumulators={'x': agg})
@@ -165,7 +167,7 @@ def test_fold_equals_cumulate_with_a_missing_input(dtype):
         assert live['x'].dtype == batch['x'].dtype == dtype, agg
         got, want = _cells(live['x']), _cells(batch['x'])
         assert got == want, (agg, got, want)
-        assert got[0] is NA  # the missing input decides, first / last too
+        assert got[0] == {'max': 9, 'min': 3, 'sum': 12, 'first': 3, 'last': 9}[agg]
         assert got[1] == {'max': 7, 'min': 1, 'sum': 12, 'first': 4, 'last': 1}[agg]
 
 
@@ -183,7 +185,8 @@ def test_bool_and_str_columns_fold_like_the_batch():
                 live.append(fine.iloc[i:i + 1])
         for col in ('f', 's'):
             assert _cells(live[col]) == _cells(batch[col]), (agg, col)
-            assert _cells(batch[col])[0] is NA, (agg, col)  # the period holds a missing value
+        assert _cells(batch['f'])[0] is (agg == 'first')
+        assert _cells(batch['s'])[0] == {'first': 'a', 'last': 'b'}[agg]
         assert _cells(batch['f'])[1] == {'first': True, 'last': False}[agg]
         assert _cells(batch['s'])[1] == {'first': 'c', 'last': 'e'}[agg]
 
@@ -215,7 +218,7 @@ def test_every_frame_reduction_keeps_bool_columns():
 @pytest.mark.parametrize('op', ['corr', 'cov', 'sem', 'skew', 'kurt'])
 def test_float64_statistics_raise_past_2_53(op):
     df = volas.DataFrame({'n': np.array([BIG, 1, 2], dtype='int64'), 'x': [1.0, 2.0, 3.0]})
-    with pytest.raises(OverflowError, match='2\\^53'):
+    with pytest.raises(volas.errors.PrecisionLossError, match='2\\^53'):
         getattr(df, op)()
     getattr(volas.DataFrame({'n': np.array([2**53, 1, 2], dtype='int64')}), op)()
 
@@ -236,7 +239,7 @@ def test_directive_integers_compare_exactly():
 @pytest.mark.parametrize('d', ['n - 1', 'n * 2', 'n / 2', '-(n * 1)', 'ma:1@n', 'sum:1@n', 'minmax.max:1@n'])
 def test_directive_float64_math_raises_past_2_53(d):
     df = volas.DataFrame({'n': np.array([BIG, 1], dtype='int64'), 'close': [1.0, 2.0]})
-    with pytest.raises(OverflowError, match='2\\^53'):
+    with pytest.raises(volas.errors.PrecisionLossError, match='2\\^53'):
         df.exec(d)
     small = volas.DataFrame({'n': np.array([2**53, 1], dtype='int64'), 'close': [1.0, 2.0]})
     small.exec(d)
@@ -269,7 +272,7 @@ def test_a_comparison_with_a_missing_operand_is_missing():
 
 
 def test_the_boolean_commands_carry_presence():
-    df = volas.DataFrame({'open': [1.0, np.nan, 1.0, 1.0], 'close': [2.0, 2.0, 0.5, 3.0]})
+    df = volas.DataFrame({'open': [1.0, NA, 1.0, 1.0], 'close': [2.0, 2.0, 0.5, 3.0]})
     assert _cells(df.exec('style.bullish', dtype='object')) == [True, NA, False, True]
     assert _cells(df.exec('increase:1@close', dtype='object')) == [NA, False, False, True]
     assert _cells(df.exec('repeat:2@(close > open)', dtype='object')) == [NA, NA, False, False]

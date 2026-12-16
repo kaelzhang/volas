@@ -432,23 +432,49 @@ def test_relative_vigor_short_cache_still_uses_warmup_continuation():
                        'low': [1.] * 4, 'close': [2.] * 4})
     assert frame['relative_vigor:1'].to_numpy()[-1] == 0.5
     [column] = state_of(frame)['computed']
-    assert column['state_before_last'] is None
+    assert column['state_before_last']['binding']['covered'] == (0, 3)
+    assert column['state_before_last']['binding']['phase'] == 'closed'
     frame.append({'open': 1., 'high': 3., 'low': 1., 'close': 2.})
     assert frame['relative_vigor:1'].to_numpy()[-1] == 0.5
 
 
-def test_sma_warmup_keeps_the_recursive_chain_checkpoint():
-    frame = DataFrame({'close': [np.nan] * 520 + [4.] * 40})
-    directive = 'ema:5@(ma:5)'
+@pytest.mark.parametrize("poison", [False, True], ids=["missing", "nan"])
+def test_sma_warmup_keeps_the_recursive_chain_checkpoint(poison):
+    from test.harness.continuation import raw_checkpoint_for
+
+    values = np.array([np.nan if poison else 0.] * 520 + [4.] * 650)
+    if not poison:
+        values = np.ma.array(values, mask=np.arange(len(values)) < 520)
+    frame = DataFrame({'close': values})
+    directive = 'ema:600@(ma:5)'
     frame[directive]
     tail = frame.iloc[530:]
-    [column] = state_of(tail)['computed']
-    assert column['checkpoint'] is not None
-    assert column['checkpoint']['at'] == 529
+    restore, (state,) = tail.__reduce__()
+    [column] = state['computed']
+    assert column['checkpoint']['kind'] == 'state'
+    assert column['checkpoint']['binding']['covered'] == (0, 530)
+    full_state = state_of(frame)
+    dtype, payload, mask = full_state['columns'][0]
+    raw = raw_checkpoint_for(state, column, 530, [
+        ('close', (dtype, payload[:530], None if mask is None else mask[:530])),
+    ])
+    raw_tail = restore({
+        **state,
+        'source_history': full_state['source_history'],
+        'computed': [{**column, 'checkpoint': raw}],
+    })
+    assert state_of(raw_tail)['computed'][0]['checkpoint']['binding']['covered'] == (0, 530)
     tail.append({'close': 9.})
+    raw_tail.append({'close': 9.})
     frame.append({'close': 9.})
-    np.testing.assert_array_equal(tail[directive].to_numpy().view(np.uint64),
-                                  frame.exec(directive)[530:].view(np.uint64))
+    expected_values = frame.exec(directive)[530:]
+    if poison:
+        assert np.isnan(expected_values).all()
+    else:
+        assert np.isfinite(expected_values[-1])
+    expected = expected_values.view(np.uint64)
+    for resumed in (tail, raw_tail):
+        np.testing.assert_array_equal(resumed[directive].to_numpy().view(np.uint64), expected)
 
 
 def test_sliced_chain_can_resume_with_a_ring_longer_than_its_visible_rows():

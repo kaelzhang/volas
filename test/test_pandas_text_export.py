@@ -42,7 +42,8 @@ def test_nullable_text_keeps_explicit_string_dtype_when_all_missing(storage):
         expected = pd.Series([None, None], dtype='string', index=index, name='text')
         pd.testing.assert_series_equal(text.to_pandas(dtype_backend='numpy_nullable'), expected)
         expected_object = pd.Series([None, None], dtype=object, index=index, name='text')
-        pd.testing.assert_series_equal(text.to_pandas(), expected_object)
+        pd.testing.assert_series_equal(text.to_pandas(), expected)
+        pd.testing.assert_series_equal(text.to_pandas(dtype_backend='numpy'), expected_object)
 
 
 def test_pandas_exports_when_direct_stringdtype_rejects_na_value(monkeypatch):
@@ -62,5 +63,8 @@ def test_pandas_exports_when_direct_stringdtype_rejects_na_value(monkeypatch):
         monkeypatch.setattr(pd.StringDtype, '__init__', legacy_init)
         with pytest.raises(TypeError, match='unexpected keyword argument'):
             pd.StringDtype(na_value=np.nan)
-        pd.testing.assert_series_equal(frame['integer'].to_pandas(), expected['integer'])
-        pd.testing.assert_frame_equal(frame.to_pandas(), expected)
+        pd.testing.assert_series_equal(frame['integer'].to_pandas(dtype_backend='numpy'), expected['integer'])
+        pd.testing.assert_frame_equal(frame.to_pandas(dtype_backend='numpy'), expected)
+        nullable = expected.astype({'text': 'string', 'integer': 'Int64'})
+        pd.testing.assert_series_equal(frame['integer'].to_pandas(), nullable['integer'])
+        pd.testing.assert_frame_equal(frame.to_pandas(), nullable)

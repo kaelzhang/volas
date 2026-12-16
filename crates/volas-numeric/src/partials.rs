@@ -1,11 +1,10 @@
 //! Inline and heap storage shared by exact floating-point expansions.
 mod budget;
 
-use std::collections::TryReserveError;
 use std::ops::{Deref, DerefMut};
 
 pub use budget::{SpillBudget, SpillExhausted};
-pub(crate) use budget::{ordinary, try_box};
+pub(crate) use budget::{Charge, INLINE_ONLY, ordinary, try_box};
 
 pub(crate) const INLINE: usize = 16;
 
@@ -14,13 +13,7 @@ pub(crate) struct Partials<'a, T = f64> {
     inline: [T; INLINE],
     len: usize,
     spill: Option<Vec<T>>,
-    budget: Option<&'a SpillBudget>,
-}
-
-impl<T: Copy + Default> Default for Partials<'_, T> {
-    fn default() -> Self {
-        Self::new(None)
-    }
+    budget: &'a SpillBudget,
 }
 
 impl<T> Deref for Partials<'_, T> {
@@ -45,18 +38,12 @@ impl<T> DerefMut for Partials<'_, T> {
     }
 }
 
-impl<T: Copy> Clone for Partials<'static, T> {
-    fn clone(&self) -> Self {
-        ordinary(self.try_clone())
-    }
-}
-
 impl<T> Drop for Partials<'_, T> {
     fn drop(&mut self) {
-        if let (Some(budget), Some(words)) = (self.budget, self.spill.take()) {
+        if let Some(words) = self.spill.take() {
             let bytes = spill_bytes::<T>(words.capacity());
             drop(words);
-            budget.release(bytes);
+            self.budget.release(bytes);
         }
     }
 }
@@ -66,8 +53,12 @@ fn spill_bytes<T>(capacity: usize) -> u128 {
 }
 
 impl<'a, T: Copy + Default> Partials<'a, T> {
-    pub(crate) fn new(budget: Option<&'a SpillBudget>) -> Self {
+    pub(crate) fn new(budget: &'a SpillBudget) -> Self {
         Self { inline: [T::default(); INLINE], len: 0, spill: None, budget }
+    }
+
+    pub(crate) fn spill_bytes(&self) -> u128 {
+        self.spill.as_ref().map_or(0, |words| spill_bytes::<T>(words.capacity()))
     }
 }
 
@@ -76,7 +67,7 @@ impl<'a, T: Copy> Partials<'a, T> {
         self.try_clone_in(self.budget)
     }
 
-    pub(crate) fn try_clone_in<'b>(&self, budget: Option<&'b SpillBudget>) -> Result<Partials<'b, T>, SpillExhausted> {
+    pub(crate) fn try_clone_in<'b>(&self, budget: &'b SpillBudget) -> Result<Partials<'b, T>, SpillExhausted> {
         let mut copy = Partials { inline: self.inline, len: self.len, spill: None, budget };
         if let Some(words) = &self.spill {
             let mut spill = copy.allocate(words.len())?;
@@ -86,31 +77,24 @@ impl<'a, T: Copy> Partials<'a, T> {
         Ok(copy)
     }
 
-    pub(crate) fn budget(&self) -> Option<&'a SpillBudget> {
+    pub(crate) fn budget(&self) -> &'a SpillBudget {
         self.budget
     }
 
     fn allocate(&self, capacity: usize) -> Result<Vec<T>, SpillExhausted> {
         let mut words = Vec::new();
         let bytes = spill_bytes::<T>(capacity);
-        if let Some(budget) = self.budget {
-            budget.charge(bytes)?;
-        }
+        self.budget.charge(bytes)?;
         if words.try_reserve_exact(capacity).is_err() {
-            if let Some(budget) = self.budget {
-                budget.release(bytes);
-            }
+            self.budget.release(bytes);
             return Err(SpillExhausted);
         }
-        // The standard Vec allocator reports the requested capacity for
-        // try_reserve_exact. Also handle any excess before publishing the buffer.
-        if let Some(budget) = self.budget {
-            let extra = spill_bytes::<T>(words.capacity()).saturating_sub(bytes);
-            if let Err(error) = budget.charge(extra) {
-                drop(words);
-                budget.release(bytes);
-                return Err(error);
-            }
+        // Account for any excess capacity before publishing the buffer.
+        let extra = spill_bytes::<T>(words.capacity()).saturating_sub(bytes);
+        if let Err(error) = self.budget.charge(extra) {
+            drop(words);
+            self.budget.release(bytes);
+            return Err(error);
         }
         Ok(words)
     }
@@ -119,24 +103,37 @@ impl<'a, T: Copy> Partials<'a, T> {
         self.spill.as_ref().map_or(INLINE, Vec::capacity)
     }
 
+    /// Stage only an allocation this update actually needs, keeping the
+    /// current words and their capacity charged until the caller commits.
+    pub(crate) fn stage_growth(&self, len: usize) -> Result<Option<Self>, SpillExhausted> {
+        if len <= self.capacity() { return Ok(None); }
+        let capacity = Self::growth_capacity(len)?;
+        let mut words = self.allocate(capacity)?;
+        words.extend_from_slice(self);
+        Ok(Some(Self { inline: self.inline, len: self.len, spill: Some(words), budget: self.budget }))
+    }
+
+    fn growth_capacity(len: usize) -> Result<usize, SpillExhausted> {
+        Ok(len.checked_next_power_of_two().ok_or(SpillExhausted)?.max(INLINE * 2))
+    }
+
     pub(crate) fn try_grow_to(&mut self, len: usize) -> Result<(), SpillExhausted> {
         if len <= self.capacity() {
             return Ok(());
         }
-        let capacity = len.checked_next_power_of_two().ok_or(SpillExhausted)?.max(INLINE * 2);
-        if self.budget.is_none() {
-            if let Some(words) = &mut self.spill {
-                return words.try_reserve_exact(capacity - words.len()).map_err(|_| SpillExhausted);
-            }
+        self.try_reserve(Self::growth_capacity(len)?)
+    }
+
+    pub(crate) fn try_reserve(&mut self, capacity: usize) -> Result<(), SpillExhausted> {
+        if capacity <= self.capacity() {
+            return Ok(());
         }
         let mut words = self.allocate(capacity)?;
         words.extend_from_slice(self);
         if let Some(old) = self.spill.replace(words) {
             let bytes = spill_bytes::<T>(old.capacity());
             drop(old);
-            if let Some(budget) = self.budget {
-                budget.release(bytes);
-            }
+            self.budget.release(bytes);
         }
         Ok(())
     }
@@ -156,6 +153,7 @@ impl<'a, T: Copy> Partials<'a, T> {
     #[inline]
     pub(crate) fn push_reserved(&mut self, x: T) {
         if let Some(words) = &mut self.spill {
+            assert!(words.len() < words.capacity(), "reserved expansion capacity");
             words.push(x);
         } else {
             self.inline[self.len] = x;
@@ -182,23 +180,11 @@ impl<'a, T: Copy> Partials<'a, T> {
     }
 }
 
-impl<T: Copy> Partials<'static, T> {
-    #[inline]
-    pub(crate) fn push(&mut self, x: T) {
-        ordinary(self.try_grow_to(self.len + 1));
-        self.push_reserved(x);
-    }
-
-    pub(crate) fn try_reserve(&mut self, capacity: usize) -> Result<(), TryReserveError> {
-        if capacity > self.capacity() {
-            if let Some(words) = &mut self.spill {
-                return words.try_reserve_exact(capacity - words.len());
-            }
-            let mut words = Vec::new();
-            words.try_reserve_exact(capacity)?;
-            words.extend_from_slice(self);
-            self.spill = Some(words);
-        }
+#[cfg(test)]
+impl<T: Copy> Partials<'_, T> {
+    pub(crate) fn try_push(&mut self, value: T) -> Result<(), SpillExhausted> {
+        self.try_grow_to(self.len + 1)?;
+        self.push_reserved(value);
         Ok(())
     }
 }
@@ -234,31 +220,117 @@ pub(crate) fn grow_native(
     Ok(NativeGrowth::Finite { retained: i, tail: x })
 }
 
+/// Add a finite `f64` to a native expansion. Returns `Ok(false)` without modifying
+/// `partials` if the sum would overflow `f64`.
+pub(crate) fn try_add_native(
+    partials: &mut Partials<'_, f64>,
+    x: f64,
+) -> Result<bool, SpillExhausted> {
+    // An expansion is nonoverlapping, so twice the largest magnitude
+    // bounds all its words. Preview where a sum or storage may overflow.
+    let needs_preview = partials.len() == partials.capacity()
+        || x.abs() > f64::MAX / 4.0
+        || partials
+            .last()
+            .is_some_and(|word| word.abs() > f64::MAX / 4.0);
+    if needs_preview {
+        match grow_native(partials, x, |_, _, _| Ok(()))? {
+            NativeGrowth::Finite { retained, .. } => partials.try_grow_to(retained + 1)?,
+            NativeGrowth::Overflow { .. } => return Ok(false),
+        }
+    }
+    let NativeGrowth::Finite { retained, tail } =
+        grow_native(partials, x, |words, index, term| {
+            words[index] = term;
+            Ok(())
+        })?
+    else {
+        unreachable!("native sum fits before updating the expansion");
+    };
+    partials.truncate(retained);
+    partials.push_reserved(tail);
+    Ok(true)
+}
+
+/// `fsum`'s final rounding of the expansion `p` (round-half-even included):
+/// `(hi, n, lo)` with `sum(p) = hi + lo + sum(p[..n])` exactly and `hi` the
+/// correctly rounded sum.
+pub(crate) fn round_native(p: &[f64]) -> (f64, usize, f64) {
+    let Some((&top, below)) = p.split_last() else {
+        return (0.0, 0, 0.0);
+    };
+    let mut n = below.len();
+    let mut hi = top;
+    let mut lo = 0.0;
+    while n > 0 {
+        let x = hi;
+        n -= 1;
+        let y = p[n];
+        hi = x + y;
+        lo = y - (hi - x);
+        if lo != 0.0 {
+            break;
+        }
+    }
+    // Half-even fix-up: a tie in the last add that the lower words break.
+    if n > 0 && ((lo < 0.0 && p[n - 1] < 0.0) || (lo > 0.0 && p[n - 1] > 0.0)) {
+        let y = lo * 2.0;
+        let x = hi + y;
+        if y == x - hi {
+            hi = x;
+            lo -= y;
+        }
+    }
+    (hi, n, lo)
+}
+
+/// Canonical `(hi, lo, exact)` words of a finite native expansion.
+pub(crate) fn try_narrow_words(
+    partials: &[f64],
+    budget: &SpillBudget,
+) -> Result<(f64, f64, bool), SpillExhausted> {
+    let (hi, n, rest) = round_native(partials);
+    let mut r = Partials::new(budget);
+    for &w in partials[..n].iter().chain([&rest]) {
+        let grown = try_add_native(&mut r, w)?;
+        debug_assert!(grown, "residual of a finite native expansion fits in f64");
+    }
+    let (mut lo, ..) = round_native(&r);
+    let grown = try_add_native(&mut r, -lo)?;
+    debug_assert!(grown, "subtracting rounded residual fits in f64");
+    let exact = r.iter().all(|&w| w == 0.0);
+    if hi + lo != hi {
+        lo = f64::from_bits(lo.to_bits() - 1); // one ulp toward zero
+    }
+    Ok((hi, lo, exact))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn spill_preserves_every_word_and_reuses_its_capacity() {
-        let mut p = Partials::<f64>::default();
+        let budget = SpillBudget::new(1 << 20);
+        let mut p = Partials::<f64>::new(&budget);
         p.truncate(2);
         for i in 0..INLINE {
-            p.push(i as f64);
+            p.try_push(i as f64).unwrap();
         }
         assert!(p.spill.is_none());
-        p.push(-0.0);
+        p.try_push(-0.0).unwrap();
         assert!(p.spill.is_some());
         assert_eq!(p[INLINE].to_bits(), (-0.0f64).to_bits());
         assert_eq!(
-            p.clone()[..INLINE],
+            p.try_clone().unwrap()[..INLINE],
             (0..INLINE).map(|i| i as f64).collect::<Vec<_>>()
         );
         p[0] = -1.0;
         assert_eq!(p[0], -1.0);
         p.truncate(INLINE);
         p.clear();
-        p.push(9.0);
-        p.push(10.0);
+        p.try_push(9.0).unwrap();
+        p.try_push(10.0).unwrap();
         assert_eq!(&*p, &[9.0, 10.0]);
         assert_eq!(p.len(), 2);
         assert!(p.spill.is_some());
@@ -269,33 +341,60 @@ mod tests {
         let words: Vec<_> = (0..2 * INLINE)
             .map(|i| 2.0_f64.powi(-1000 + 60 * i as i32))
             .collect();
-        let mut exact = crate::exact::Exact::default();
+        let budget = SpillBudget::new(1 << 20);
+        let mut exact = crate::exact::ExactExpansion::with_budget(&budget);
         for &w in &words {
-            exact.add(w);
+            exact.try_add(w).unwrap();
         }
         assert!(exact.partials_spilled());
         assert_eq!(exact.partials_len(), words.len());
-        let a = exact.csum_words();
-        let mut reverse = crate::exact::Exact::default();
+        let a = exact.try_csum_words().unwrap();
+        let mut reverse = crate::exact::ExactExpansion::with_budget(&budget);
         for &w in words.iter().rev() {
-            reverse.add(w);
+            reverse.try_add(w).unwrap();
         }
-        assert_eq!(a, reverse.csum_words());
+        assert_eq!(a, reverse.try_csum_words().unwrap());
         for &w in &words {
-            exact.add(-w);
+            exact.try_add(-w).unwrap();
         }
-        assert_eq!(exact.csum_words().0.to_bits(), 0.0f64.to_bits());
+        assert_eq!(exact.try_csum_words().unwrap().0.to_bits(), 0.0f64.to_bits());
     }
 
     #[test]
     fn reserving_partials_preserves_inline_and_spilled_terms() {
-        let mut words = Partials::default();
-        words.push(-0.0_f64);
+        let budget = SpillBudget::new(1 << 20);
+        let mut words = Partials::new(&budget);
+        words.try_push(-0.0_f64).unwrap();
         words.try_reserve(INLINE).unwrap();
         assert!(words.spill.is_none());
         words.try_reserve(INLINE + 1).unwrap();
         words.try_reserve(INLINE * 3).unwrap();
         assert!(words.spill.as_ref().unwrap().capacity() >= INLINE * 3);
         assert_eq!(words[0].to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn try_reserve_with_shared_budget_charges_and_releases_on_drop() {
+        let tight = SpillBudget::new((INLINE * size_of::<f64>()) as u128);
+        let mut refused = Partials::new(&tight);
+        refused.try_push(1.0).unwrap();
+        assert_eq!(refused.try_reserve(INLINE + 1), Err(SpillExhausted));
+        assert_eq!(tight.live_bytes(), 0);
+        drop(refused);
+        assert_eq!(tight.live_bytes(), 0);
+
+        let budget = SpillBudget::new(1024 * 1024);
+        {
+            let mut words = Partials::new(&budget);
+            words.try_push(-0.0_f64).unwrap();
+            words.try_reserve(INLINE + 1).unwrap();
+            let first_live = budget.live_bytes();
+            assert!(first_live >= ((INLINE + 1) * size_of::<f64>()) as u128);
+            words.try_reserve(INLINE * 3).unwrap();
+            let second_live = budget.live_bytes();
+            assert!(second_live >= (INLINE * 3 * size_of::<f64>()) as u128);
+            assert_eq!(words[0].to_bits(), (-0.0_f64).to_bits());
+        }
+        assert_eq!(budget.live_bytes(), 0);
     }
 }

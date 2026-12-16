@@ -1,7 +1,7 @@
 //! Host-memory admission tests for cumulation, period aggregation, and raw fine input.
 
-use volas_core::{host_memory, Column, DataFrame, Index, IndexKind, Tz, Validity, VolasError};
-use volas_time::{aggregate_period, cumulate, Agg, AggSpec, Cumulator, OpenPeriod, PeriodAggregate, RawFineInput, TimeFrame};
+use volas_core::{host_memory, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, Validity, VolasError};
+use volas_time::{aggregate_period, cumulate, Agg, AggSpec, Cumulator, FormingBar, TimeFrame};
 
 const SEC: i64 = 1_000_000_000;
 
@@ -36,7 +36,7 @@ fn cumulate_admits_materializing_and_non_materializing_outputs() {
     let df_over = shared_str_dt_frame(ts.clone(), cell_len, over_cols, true);
     let spec = AggSpec::new(Agg::Last, [("txt_0".to_string(), Agg::First)]);
     let mut cum = Cumulator::new(TimeFrame::Sec1, spec);
-    assert!(matches!(cum.append(&df_over), Err(VolasError::Memory(_))));
+    assert!(matches!(cum.append(&df_over, &mut MemoryBudget::host_default()), Err(VolasError::Memory(_))));
 
     // Fixed-width cumulation with oversized shared f64 columns refuses before allocating.
     let f_rows = 200_000;
@@ -59,9 +59,12 @@ fn single_period_aggregate_and_period_aggregate_admit_total_bytes() {
     let single = shared_str_dt_frame(vec![0, 500_000_000], cell_len, over_cols, false);
     assert!(matches!(aggregate_period(&single, &spec, TimeFrame::Sec1, &Tz::Utc), Err(VolasError::Memory(_))));
 
-    // When a period contains a missing cell, endpoint reduction writes empty "" placeholders
-    // rather than copying hidden backing payloads, so it succeeds with zero leaked bytes.
-    let single_missing = shared_str_dt_frame(vec![0, 500_000_000], cell_len, over_cols, true);
+    // A partial gap still admits the valid endpoint payload and refuses the oversized output.
+    let partial = shared_str_dt_frame(vec![0, 500_000_000], cell_len, over_cols, true);
+    assert!(matches!(aggregate_period(&partial, &spec, TimeFrame::Sec1, &Tz::Utc), Err(VolasError::Memory(_))));
+
+    // An all-NA group stores an invalid cell with zero payload bytes.
+    let single_missing = shared_str_dt_frame(vec![0], cell_len, over_cols, true);
     let out_missing = aggregate_period(&single_missing, &spec, TimeFrame::Sec1, &Tz::Utc).unwrap();
     assert!(!out_missing.columns()[0].is_valid(0));
     if let volas_core::ColumnView::Str(buf, _) = out_missing.columns()[0].view() {
@@ -70,12 +73,12 @@ fn single_period_aggregate_and_period_aggregate_admit_total_bytes() {
         panic!("expected string column");
     }
 
-    // PeriodAggregate::new materializes both current and before_last (2x 1-row):
-    // 1x (~0.65x RAM) fits alone, 2x (~1.30x RAM) exceeds physical memory.
+    // FormingBar::from_bars materializes current and checkpoint branches:
+    // 1x (~0.65x RAM) fits alone, current + checkpoint (>1.30x RAM) exceeds physical memory.
     let half_cols = ((host_memory() as f64 * 0.65) as usize) / cell_len;
     let two_rows = shared_str_dt_frame(vec![0, 500_000_000], cell_len, half_cols, false);
-    let open = OpenPeriod::new(two_rows).unwrap();
-    assert!(matches!(PeriodAggregate::new(&open, &spec, TimeFrame::Sec1, &Tz::Utc), Err(VolasError::Memory(_))));
+    let mut budget = MemoryBudget::host_default();
+    assert!(matches!(FormingBar::from_bars(two_rows, TimeFrame::Sec1, spec, &mut budget), Err(VolasError::Memory(_))));
 }
 
 #[test]
@@ -83,25 +86,26 @@ fn append_one_rollover_and_raw_fine_input_dedup_admit_total_bytes() {
     let cell_len = 16_000_000;
     let over_cols = (host_memory() as usize) / cell_len + 2;
 
-    // RawFineInput::new with repeated timestamps runs Column::take(&kept) across all columns.
-    let big = "r".repeat(cell_len);
-    let shared = Column::str(vec![big; 3]);
+    // Re-sending the latest timestamp with oversized string columns refuses before materializing.
     let names: Vec<String> = (0..over_cols).map(|i| format!("txt_{i}")).collect();
-    assert!(matches!(
-        RawFineInput::new(names.clone(), vec![shared; over_cols], vec![0, 0, SEC], Tz::Utc, None),
-        Err(VolasError::Memory(_))
-    ));
-
-    // Cumulator::append_one rollover slices bar 0 across all columns before opening the next period.
     let seed_col = Column::str(vec![String::new()]);
     let seed_idx = Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap();
     let seed = DataFrame::new(names.clone(), vec![seed_col; over_cols], Some(seed_idx)).unwrap();
+    let mut cum_resend = Cumulator::from_frame(&seed, TimeFrame::Sec1, AggSpec::new(Agg::Last, [])).unwrap();
+    let resend = DataFrame::new(
+        names.clone(),
+        vec![Column::str(vec!["r".repeat(cell_len)]); over_cols],
+        Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap()),
+    ).unwrap();
+    assert!(matches!(cum_resend.append(&resend, &mut MemoryBudget::host_default()), Err(VolasError::Memory(_))));
+
+    // Cumulator::append_one rollover slices bar 0 across all columns before opening the next period.
     let mut cum = Cumulator::from_frame(&seed, TimeFrame::Sec1, AggSpec::new(Agg::Last, [])).unwrap();
 
     let next_col = Column::str(vec!["n".repeat(cell_len)]);
     let next_idx = Index::new(None, IndexKind::Datetime(vec![SEC].into(), Tz::Utc)).unwrap();
     let next = DataFrame::new(names, vec![next_col; over_cols], Some(next_idx)).unwrap();
-    assert!(matches!(cum.append(&next), Err(VolasError::Memory(_))));
+    assert!(matches!(cum.append(&next, &mut MemoryBudget::host_default()), Err(VolasError::Memory(_))));
 
     // Rollover where slice(0, 1) (~0.60x RAM) fits alone, but slice + PeriodAggregate::from_bar (~1.20x RAM) exceeds RAM.
     let half_cols = ((host_memory() as f64 * 0.60) as usize) / cell_len;
@@ -117,7 +121,7 @@ fn append_one_rollover_and_raw_fine_input_dedup_admit_total_bytes() {
         vec![Column::str(vec!["n".repeat(cell_len)]); half_cols],
         Some(Index::new(None, IndexKind::Datetime(vec![SEC].into(), Tz::Utc)).unwrap()),
     ).unwrap();
-    assert!(matches!(cum_half.append(&next_half), Err(VolasError::Memory(_))));
+    assert!(matches!(cum_half.append(&next_half, &mut MemoryBudget::host_default()), Err(VolasError::Memory(_))));
 }
 
 #[test]
@@ -125,7 +129,7 @@ fn append_inner_jointly_admits_open_slice_and_period_aggregate_and_propagates_me
     let cell_len = 16_000_000;
     let spec = AggSpec::new(Agg::Last, []);
 
-    // Single period [16M, "b"] across ~0.60x RAM columns: open slice (~0.60x) + before_last (~0.63x) > RAM.
+    // Single period [16M, "b"] across ~0.60x RAM columns: open slice (~0.60x) + checkpoint (~0.60x) > RAM.
     let cols60 = ((host_memory() as f64 * 0.60) as usize) / cell_len;
     let col = Column::str(vec!["a".repeat(cell_len), "b".into()]);
     let names: Vec<String> = (0..cols60).map(|i| format!("txt_{i}")).collect();

@@ -21,7 +21,7 @@ fn block(width: usize, times: &[(i64, u8)], types: &[(i32, bool, u8)], chars: &[
     out
 }
 
-pub(super) fn fixture(version: u8, times: &[(i64, u8)], types: &[(i32, bool, u8)], chars: &[u8], footer: &str) -> Vec<u8> {
+pub(crate) fn fixture(version: u8, times: &[(i64, u8)], types: &[(i32, bool, u8)], chars: &[u8], footer: &str) -> Vec<u8> {
     let mut out = header(version, times.len(), types.len(), chars.len(), 0, 0, 0);
     out.extend(block(4, times, types, chars));
     if version != 0 {
@@ -253,4 +253,16 @@ fn leap_records_and_transition_indicators_are_consumed() {
 // TZif footer bytes to exercise negative SAVE independently of that choice.
 pub(super) fn negative_dst_zone() -> Tz {
     zone(fixture(b'3', &[], &[(3600, false, 0)], b"IST\0", "IST-1GMT0,M10.5.0,M3.5.0/1")).unwrap()
+}
+
+#[test]
+fn localize_values_reserves_exact_capacity_and_refuses_alloc_failure() {
+    use crate::materialization::fail_next_alloc_vec;
+    let tz = Tz::Offset(3600);
+    let values: Vec<i64> = (0..100).map(|i| i * 1_000_000_000).collect();
+    let got = tz.localize_values(&values, &Tz::Naive).unwrap();
+    assert_eq!(got.len(), values.len());
+    assert_eq!(got.capacity(), values.len(), "localize_values must reserve exact 1x capacity");
+    let _g = fail_next_alloc_vec(0);
+    assert!(matches!(tz.localize_values(&values, &Tz::Naive), Err(VolasError::Memory(_))));
 }

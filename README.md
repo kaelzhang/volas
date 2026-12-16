@@ -15,7 +15,7 @@ It is **not** a general-purpose pandas replacement. It is a narrow, fast DataFra
 
 A rejected multi-bar append or a same-period append that raises `MemoryError` leaves the `time_frame` frame and its open period unchanged. [Live cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#live-cumulation-api)
 
-**volas** is also a Rust [crate](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md). Its guide covers the data model, absolute row positions, checked writes and directive API. Set a frame's origin before it caches directives or retains leading rows. The [Rust continuation rules](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#rust-indicator-continuations) cover input admission, rejected states, row-bounded state capture, snapshot marks, explicit state snapshots and the reusable workspace for scalar directive steps. See the [migration guide](https://github.com/kaelzhang/volas/blob/main/docs/migration-3-to-4.md#rust-api-and-carried-state) for changing a column's role on a frame with retained history.
+**volas** is also a Rust [crate](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md). Its guide covers the data model, checked writes, the directive engine, generic rolling and EWM windows, memory budgets, CSV I/O, and time-frame cumulation. See the [Rust indicator rules](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#rust-indicator-continuations) for directive validation and carried-state semantics, and the [migration guide](https://github.com/kaelzhang/volas/blob/main/docs/migration-3-to-4.md#rust-api-and-carried-state) for 3.x-to-4.x changes.
 
 <!-- doc-example: setup
 bars = DataFrame({name: df[name].to_numpy() for name in df.columns})
@@ -48,9 +48,9 @@ features = df.to_numpy()
 - Weighted prices and money-flow ratios recover when products underflow. Window sums and means, WMA (including MA and MAVP type 2), Bollinger means, linear-regression directives, CORREL, BETA and window skewness retain small terms when recovering from intermediate overflow. CMF, Relative Vigor, SWMA and DKX also recover small terms exposed by cancellation. WVAD retains the exponent of an underflowing quotient until it applies volume. Centred moments, window covariance, and exponentially weighted dispersion retain representable results at extreme scales. Window and whole-column correlations recover underflowed cross products even when both variances are normal. Exponentially weighted sums recover when decay or cancellation brings an overflowing subtotal back into range, and exponentially weighted moments retain the contribution of very small new weights. [Indicator input and arithmetic rules](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md)
 - BOP, CHOP, MIKE and BBI preserve subnormal price contributions. CHOP can take the logarithm of a quotient outside float64 range, and KST averages oversized rates of change before rounding. VR, Vortex, BRAR and Relative Vigor recover ratios when just one side rounds to zero. Bollinger bands, ULTOSC, ALMA and multiplied standard deviations recover representable values at extreme scales. [Indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 - BETA recovers representable slopes from overflowing returns or cancellation in the cross moment. KST and Coppock recover representable results from overflowing rates of change. The Relative Vigor signal does the same for overflowing internal ratios. [Indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
-- Linear-regression directives and CORREL retain ordinary rounding under lossless power-of-two scaling when the scaled formula resolves the result. [Centred moments](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#centred-moments) Wide CORREL recovery uses the common variance directly for equal variances.
+- Linear-regression directives project from exact window sums and use wide recovery when needed. CORREL retains ordinary rounding when lossless power-of-two scaling resolves the result. Wide CORREL recovery uses the common variance directly for equal variances. [Centred moments](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#centred-moments)
 - ALMA retains relative weights at extreme sigma values and individual Gaussian weight contributions through multiplication, and SWMA, T3, ADOSC and KDJ preserve subnormal weighted values. RSI and CMO keep their gain/loss ratios through tiny seeds and long flat runs. PPO and BIAS recover representable percentages after an overflowing difference, and NVI and PVI retain growth after steep price drops. [Indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
-- RSI, CMO, Connors RSI, StochRSI, TSI, SMI, Relative Vigor, BRAR and beta recover representable results from overflowing differences between finite prices. BRAR preserves subnormal remainders after cancellation. The raw Rust TSI and Mass Index start both EMA stages after the leading NaN warm-up even when a price difference overflows. RSI, IMI, ±DI and ULTOSC retain tiny percentages. AD close-location flows and EMA seeds retain small terms exposed by cancellation. Connors RSI preserves the ordering of extreme returns, and period-one EMA and EFI follow the current observation.
+- RSI, CMO, Connors RSI, StochRSI, TSI, SMI, Relative Vigor, BRAR and beta recover representable results from overflowing differences between finite prices. BRAR preserves subnormal remainders after cancellation. TSI and Mass Index start both EMA stages after the leading NaN warm-up even when a price difference overflows. RSI, IMI, ±DI and ULTOSC retain tiny percentages. AD close-location flows and EMA seeds retain small terms exposed by cancellation. Connors RSI preserves the ordering of extreme returns, and period-one EMA and EFI follow the current observation.
 - ATR retains its decaying value through long flat runs. Keltner uses its active EMA and ATR to form each rail before rounding. Supertrend reads the active ATR when forming its trailing bands. Stochastic momentum, TSI, TRIX, Mass Index, Keltner width, recursive PPO and NATR retain representable ratios through long decays. [Indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 - Incremental refresh after `append`: **O(lookback)**, not O(n) — also while earlier
   Series or Arrow / DLPack exports of the frame are still held
@@ -142,7 +142,7 @@ entry below links into its guide.
 - [Quick start](https://github.com/kaelzhang/volas#quick-start)
 - [Usage](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#usage)
 - [Bounded rolling window](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#bounded-rolling-window)
-- [Copying and pickling with wire format 5](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#copying-and-pickling)
+- [Copying and pickling](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#copying-and-pickling)
 - [Top-level functions (`read_csv`, `to_datetime`, `tz_database`, …)](https://github.com/kaelzhang/volas/blob/main/docs/functions.md)
 - [Cumulation and DatetimeIndex](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#cumulation-and-datetimeindex)
 - [TimeFrame](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timeframe)
@@ -238,8 +238,20 @@ df.to_numpy()                    # 2-D ndarray (rows x columns)
 
 `np.asarray(df, dtype=...)` follows the same dtype and missing-value rules as
 `df.to_numpy()`. The NumPy export allocates, so `copy=False` raises `ValueError`.
-The default numeric matrix is `float64` and raises `TypeError` for integers outside
-`±2**53`. Use `dtype='int64'` or `dtype='object'` to keep large integers exact.
+A bare export of nullable int or bool raises `DTypeError` (a `TypeError`). An ordinary float
+array merges NA and valid NaN. `to_masked_array()` preserves the two states.
+[Import and export rules](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#na-and-nan-at-import-and-export)
+Homogeneous non-string matrices keep their native dtype, and mixed columns export as
+`object` (an empty frame exports as `float64`). An explicit float export (`float64`, `float32`, `float16`) accepts an integer or
+datetime value only if the target holds it exactly: every integer within `±2**53`
+(`float64`), `±2**24` (`float32`), or `±2**11` (`float16`) is exact; within the
+target's finite range, values needing more than 53 / 24 / 11 significant bits
+raise `PrecisionLossError` (a `ValueError`) unless the target holds them exactly
+(for example, `2**60` fits `float64`, while `2**53 + 1` raises), whereas an
+integer exceeding the `float16` finite range (`±65504`) or a finite float past
+the `float32` or `float16` range raises `OutOfBoundsError` (an `OverflowError`);
+in-range floats round to the nearest representable value. Use `dtype='int64'` or
+`dtype='object'` to keep large integers exact.
 
 Floating-point `sum` and `cumsum` round exact totals to the result dtype.
 `prod` and `cumprod` retain the binary exponent across overflowing or
@@ -250,8 +262,12 @@ preallocated float32 or float64 array, with no temporary storage that grows
 with the frame's rows or columns. With exact labels in a built-in list or tuple,
 the only export allocation registers the writable NumPy borrow. Equivalent
 directive spellings can allocate during parsing, and other supported sequences
-are snapshotted once. Integer values and datetime epoch nanoseconds outside
-`±2**53` raise before `fill_into` writes any cell. See the [DataFrame API](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array).
+are snapshotted once. Every integer or datetime epoch nanosecond count within
+`±2**53` (`float64`) or `±2**24` (`float32`) is exact; outside that range, a value
+raises `PrecisionLossError` (a `ValueError`) unless the destination holds it exactly,
+before `fill_into` writes any cell. A finite float written to `float32` rounds to the
+nearest representable value, or raises `OutOfBoundsError` (an `OverflowError`) if it
+exceeds the `float32` range. See the [DataFrame API](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array).
 
 [Cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md) accepts empty datetime frames and applies the
 requested aggregation rules. At the same time frame, an identical effective spec
@@ -268,7 +284,7 @@ DatetimeIndex partial-date selections raise `OverflowError` if either period
 endpoint is outside the nanosecond range. A slice bound in a skipped or
 repeated local hour reports the DST reason. See [date label slicing](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection).
 `to_datetime` accepts 32- and 64-bit numeric epochs and explicit formats with
-omitted calendar fields, fractions with omitted seconds, or signed epoch seconds. See [datetime conversion](https://github.com/kaelzhang/volas/blob/main/docs/functions.md#to_datetimeobj-unitns-formatnone---series).
+omitted calendar fields, fractions with omitted seconds, or signed epoch seconds. See [datetime conversion](https://github.com/kaelzhang/volas/blob/main/docs/functions.md#to_datetimeobj-unitns-formatnone--errorsraise-nan_to_nanone---series).
 Zero-column frames retain their row count. Range-based slicing keeps labels implicit,
 and operations that require row storage raise `MemoryError` if it cannot be reserved.
 A length an input declares without memory behind it — a `range`, a zero-stride NumPy
@@ -307,8 +323,8 @@ be one-dimensional. See the
 Python selection preserves boolean Series labels and NumPy masked-array validity.
 Whole-column assignment broadcasts a zero-dimensional NumPy masked array with
 its dtype and mask intact. Masked cells and arithmetic operands are missing
-values. A masked scalar raises when used in a comparison, as a position or
-as a timestamp, and wherever its kind has no volas dtype (complex,
+values. A masked scalar supplies a missing cell in an admitted comparison. It raises
+when used as a position or timestamp, or wherever its kind has no volas dtype (complex,
 `timedelta64`, byte strings or void), as an unmasked one does.
 With integer operands, Series floor division (`//`) keeps the integer supertype
 unless a present dividend has a present zero divisor. That pair promotes the
@@ -324,11 +340,14 @@ reject bare numbers for datetime cells. Cell operands reject `Decimal`, complex
 values and durations before numeric conversion. [Numeric precision](https://github.com/kaelzhang/volas/blob/main/docs/pandas-numeric-precision.md#conversions-are-lossless-or-raise)
 A naive `Timestamp` compares with NumPy datetime64 scalars and arrays by exact
 instant, even beyond the datetime64[ns] storage range. A NaT scalar (`pd.NaT`,
-`np.datetime64('NaT')`) is a missing cell value.
-Datetime cell text accepts `NaT` without regard to case. A NaT scalar raises
-`TypeError` in arithmetic or bitwise operations with non-datetime columns.
+`np.datetime64('NaT')`) is a datetime-typed missing value: it is missing on
+datetime columns (and assigning NaT to a whole column or listing only NaT
+infers a datetime column), while on non-datetime columns it raises `DTypeError`
+(a `TypeError`) across cell writes, `append`, mixed lists, `fillna`, `where` /
+`mask`, `replace`, `isin`, arithmetic, bitwise operations, and comparisons.
+Datetime cell text accepts `NaT` without regard to case.
 See [Series bitwise operators](https://github.com/kaelzhang/volas/blob/main/docs/series-api.md#bitwise-operators).
-`isin` matches missing cells with missing probes and treats bool as `0` or `1`.
+`isin` uses distinct keys for NA and valid NaN and treats bool as `0` or `1`.
 [Missing values](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#missing-values-volasna)
 For equality and hashing, a whole-microsecond aware `Timestamp` uses its UTC `datetime` equivalent. Both folds of an ambiguous local datetime compare unequal. [Timestamp comparison](https://github.com/kaelzhang/volas/blob/main/pandas-differences/time-and-time-zones.md#datetime-is-i64-utc-epoch-nanoseconds)
 `Timestamp` rounds in its own timezone and raises `ValueError` for a skipped or
@@ -342,7 +361,9 @@ Series assigned through `.loc` or `.iloc` must have the same labels as the selec
 rows, in order. Single-row selection yields a typed, read-only mapping.
 
 Explicit NumPy `na_value` fills use the requested dtype, with each source column retaining its time unit
-and native representation until the common target is resolved. See [selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
+and native representation until the common target is resolved; temporal targets admit only matching
+timestamp or duration `na_value` types scaled exactly (refusing `str`/`int` fills, `datetime` →
+`timedelta64` exports, and `float`/`bool` → `datetime64`/`timedelta64` exports with `DTypeError`). See [selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
 and [interop](https://github.com/kaelzhang/volas/blob/main/docs/interop.md).
 
 Whole-column means retain small terms exposed by cancellation after a finite sum

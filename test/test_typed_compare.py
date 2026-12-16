@@ -2,15 +2,14 @@
 columns, plus scalar right-hand sides.
 
 Comparison must NOT funnel through `to_f64_vec()` (which maps str -> NaN and loses
-datetime precision). It compares native values and produces a non-nullable bool
-mask: a missing slot follows IEEE — equality/ordering are False
-there, `!=` is True (consistent with the existing numeric comparison). Scalars
+datetime precision). It compares native values and produces a nullable bool
+mask. NA input produces NA. Scalars
 (a str, a number) broadcast.
 """
 
 import numpy as np
 import pytest
-from volas import DataFrame
+from volas import DataFrame, NA
 
 
 def _s(data, dtype=None):
@@ -22,15 +21,15 @@ def _s(data, dtype=None):
 def test_str_eq_ne_elementwise():
     s = _s(['a', None, 'b'])
     t = _s(['a', None, 'x'])
-    assert (s == t).to_list() == [True, False, False]   # NA slot -> False
-    assert (s != t).to_list() == [False, True, True]    # NA slot -> True (IEEE)
+    assert (s == t).to_list() == [True, NA, False]
+    assert (s != t).to_list() == [False, NA, True]
     assert (s == t).dtype == 'bool'
 
 
 def test_str_eq_scalar():
     s = _s(['a', None, 'b'])
-    assert (s == 'a').to_list() == [True, False, False]
-    assert (s != 'a').to_list() == [False, True, True]
+    assert (s == 'a').to_list() == [True, NA, False]
+    assert (s != 'a').to_list() == [False, NA, True]
 
 
 def test_str_ordering():
@@ -48,9 +47,9 @@ def test_str_ordering():
 def test_datetime_eq_elementwise():
     s = _s(['2021-01-01', 'NaT', '2021-01-03'], 'datetime64[ns]')
     t = _s(['2021-01-01', 'NaT', '2021-01-09'], 'datetime64[ns]')
-    assert (s == t).to_list() == [True, False, False]
-    assert (s != t).to_list() == [False, True, True]
-    assert (s < t).to_list() == [False, False, True]
+    assert (s == t).to_list() == [True, NA, False]
+    assert (s != t).to_list() == [False, NA, True]
+    assert (s < t).to_list() == [False, NA, True]
 
 
 def test_datetime_precision_beyond_f64():
@@ -68,8 +67,8 @@ def test_datetime_precision_beyond_f64():
 def test_bool_eq_elementwise():
     s = _s([True, None, False])
     t = _s([True, None, True])
-    assert (s == t).to_list() == [True, False, False]
-    assert (s != t).to_list() == [False, True, True]
+    assert (s == t).to_list() == [True, NA, False]
+    assert (s != t).to_list() == [False, NA, True]
 
 
 # --- DataFrame comparison (per column, str by value) -------------------------

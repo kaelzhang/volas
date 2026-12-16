@@ -36,10 +36,13 @@ def _data(n, kind):
         data['volume'] = rng.integers(10, 1000, m).astype(np.int64)
     elif kind == 'float32':
         data = {k: v.astype(np.float32) for k, v in data.items()}
-    if kind in ('unseeded', 'leading'):
-        data['close'][:n + (32 if kind == 'unseeded' else 5)] = np.nan
-    if missing:
-        data['close'][::7] = np.nan
+    if kind in ('unseeded', 'leading') or missing:
+        absent = np.zeros(m, dtype=bool)
+        if kind in ('unseeded', 'leading'):
+            absent[:n + (32 if kind == 'unseeded' else 5)] = True
+        if missing:
+            absent[::7] = True
+        data['close'] = np.ma.array(data['close'], mask=absent)
     return data
 
 
@@ -168,16 +171,18 @@ def test_first_materialization_costs_one_computation(directive, cost_guard):
 def test_unseeded_window_and_unbounded_history_cross_the_seed_identically(directive):
     n = 10_000
     future = 100 + np.sin(np.arange(90, dtype=float))
-    future[:5] = np.nan
-    future[::7] = np.nan
-    values = np.r_[np.full(n, np.nan), future]
+    future_missing = np.zeros(len(future), dtype=bool)
+    future_missing[:5] = True
+    future_missing[::7] = True
+    values = np.ma.array(np.r_[np.zeros(n), future], mask=np.r_[np.ones(n, dtype=bool), future_missing])
     full = volas.DataFrame({'close': values}).exec(directive, dtype='float64')
+    assert np.isfinite(full[n:]).any(), directive
     plain = volas.DataFrame({'close': values[:n]})
     window = volas.DataFrame({'close': values[:n]}, window=5, max_lookback=[directive])
     plain[directive]
     for i, value in enumerate(future, n):
         for frame in [plain, window]:
-            frame.append({'close': value})
+            frame.append({'close': volas.NA if future_missing[i - n] else value})
             got = frame[directive].to_numpy(dtype='float64')[-5:]
             want = full[i + 1 - len(got):i + 1]
             assert ((got.view('uint64') == want.view('uint64')) | (np.isnan(got) & np.isnan(want))).all()

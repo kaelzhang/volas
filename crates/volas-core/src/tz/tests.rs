@@ -172,22 +172,33 @@ fn replace_civil_checks_every_field() {
 }
 
 #[test]
-fn tz_edge_branches() {
+fn fixed_offsets_are_available_only_for_fixed_zones() {
     let ny = Tz::parse("America/New_York").unwrap();
     assert_eq!(ny.fixed_offset_secs(), None); // a named zone has no fixed offset
     assert_eq!(Tz::Naive.fixed_offset_secs(), Some(0));
     assert_eq!(Tz::parse("-05:00").unwrap().fixed_offset_secs(), Some(-18_000));
-    assert_eq!(Tz::Utc.name(), "UTC");
+}
+
+#[test]
+fn a_named_zone_rejects_ambiguous_and_nonexistent_wall_times() {
+    let ny = Tz::parse("America/New_York").unwrap();
     // DST fall-back (01:30 on 2020-11-01) is ambiguous -> rejected (
     // symmetric with the gap); the spring-forward gap (02:30 on 2020-03-08)
     // does not exist -> None.
     assert!(ny.wall_to_utc_ns(2020, 11, 1, 1, 30, 0).is_none());
     assert!(ny.wall_to_utc_ns(2020, 3, 8, 2, 30, 0).is_none());
-    // the two states: naive is unanchored, UTC is anchored.
+}
+
+#[test]
+fn utc_and_naive_zones_have_distinct_awareness_and_names() {
+    assert_eq!(Tz::Utc.name(), "UTC");
     assert!(!Tz::Naive.is_aware());
     assert!(Tz::Utc.is_aware());
     assert_eq!(Tz::Naive.name(), "naive");
-    // parse rejects 3-char rests and out-of-range hours.
+}
+
+#[test]
+fn offset_parser_rejects_three_digits_and_hours_outside_a_day() {
     assert!(Tz::parse("+123").is_err());
     assert!(Tz::parse("+25:00").is_err());
 }
@@ -196,30 +207,30 @@ fn tz_edge_branches() {
 #[test]
 fn a_partial_date_text_names_its_period() {
     let ns = |s: &str| crate::datetime::parse_ns(s).unwrap();
-    let period = |t: &str| Tz::Utc.period_of_text(t, 6).unwrap();
-    assert_eq!(period("2024"), Some((ns("2024-01-01 00:00:00"), ns("2025-01-01 00:00:00"), 1)));
-    assert_eq!(period("2024-12"), Some((ns("2024-12-01 00:00:00"), ns("2025-01-01 00:00:00"), 2)));
-    assert_eq!(period("2024-02-29"), Some((ns("2024-02-29 00:00:00"), ns("2024-03-01 00:00:00"), 3)));
-    assert_eq!(period("2024-02-29T23"), Some((ns("2024-02-29 23:00:00"), ns("2024-03-01 00:00:00"), 4)));
-    assert_eq!(period("2024-02-29 23:59"), Some((ns("2024-02-29 23:59:00"), ns("2024-03-01 00:00:00"), 5)));
-    assert_eq!(period("2024-02-29 23:59:59"), Some((ns("2024-02-29 23:59:59"), ns("2024-03-01 00:00:00"), 6)));
+    let period = |t: &str| Tz::Utc.period_of_text(t, crate::PeriodGranularity::Second).unwrap();
+    assert_eq!(period("2024"), Some((ns("2024-01-01 00:00:00"), ns("2025-01-01 00:00:00"))));
+    assert_eq!(period("2024-12"), Some((ns("2024-12-01 00:00:00"), ns("2025-01-01 00:00:00"))));
+    assert_eq!(period("2024-02-29"), Some((ns("2024-02-29 00:00:00"), ns("2024-03-01 00:00:00"))));
+    assert_eq!(period("2024-02-29T23"), Some((ns("2024-02-29 23:00:00"), ns("2024-03-01 00:00:00"))));
+    assert_eq!(period("2024-02-29 23:59"), Some((ns("2024-02-29 23:59:00"), ns("2024-03-01 00:00:00"))));
+    assert_eq!(period("2024-02-29 23:59:59"), Some((ns("2024-02-29 23:59:59"), ns("2024-03-01 00:00:00"))));
     for t in ["2024-02 10", "2024-01-02 10:00:00:00", "2024-13", "24-01", "2024-01-02 10:00:00.5", "x",
         "2024-01-02-03", "2024-01-02-03-04", "2024-01-02-03 10"] {
         assert_eq!(period(t), None, "{t}");
     }
     // A period with an anomalous wall-clock start reports the reason; a day still starts.
     let ny = Tz::parse("America/New_York").unwrap();
-    assert!(ny.period_of_text("2024-03-10 02:30", 6).unwrap_err().to_string().contains("DST gap"));
-    assert!(ny.period_of_text("2024-11-03 01:30", 6).unwrap_err().to_string().contains("DST fold"));
-    assert!(ny.period_of_text("2024-03-10", 6).unwrap().is_some());
+    assert!(ny.period_of_text("2024-03-10 02:30", crate::PeriodGranularity::Second).unwrap_err().to_string().contains("DST gap"));
+    assert!(ny.period_of_text("2024-11-03 01:30", crate::PeriodGranularity::Second).unwrap_err().to_string().contains("DST fold"));
+    assert!(ny.period_of_text("2024-03-10", crate::PeriodGranularity::Second).unwrap().is_some());
 }
 
 #[test]
 fn a_partial_date_reports_either_endpoint_overflow() {
     let utc = Tz::Utc;
     for text in ["1677-09-21 00:12:43", "2262-04-11 23:47:16"] {
-        assert!(matches!(utc.period_of_text(text, 6), Err(VolasError::Overflow(_))), "{text}");
-        assert_eq!(utc.period_of_text(text, 2).unwrap(), None);
+        assert!(matches!(utc.period_of_text(text, crate::PeriodGranularity::Second), Err(VolasError::Overflow(_))), "{text}");
+        assert_eq!(utc.period_of_text(text, crate::PeriodGranularity::YearMonth).unwrap(), None);
     }
 }
 

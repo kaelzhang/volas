@@ -26,7 +26,7 @@ def test_inexact_int_into_float64_cell_raises(write):
     df = volas.DataFrame({"f": [0.0, 1.0]})
     acc = getattr(df, write)
     key = (0, 0) if write != "at" else (0, "f")
-    with pytest.raises(TypeError, match="not exactly representable as float64"):
+    with pytest.raises(ValueError, match="not exactly representable as float64"):
         acc[key] = B
     assert df["f"].to_list() == [0.0, 1.0]
     acc[key] = 2**60  # exactly representable: stored exactly
@@ -35,7 +35,7 @@ def test_inexact_int_into_float64_cell_raises(write):
 
 def test_float32_cell_writes():
     df = volas.DataFrame({"f": np.array([0.0], dtype=np.float32)})
-    with pytest.raises(TypeError, match="float32"):
+    with pytest.raises(ValueError, match="float32"):
         df.iat[0, 0] = 2**24 + 1  # an integer float32 cannot hold
     with pytest.raises(OverflowError, match="float32"):
         df.iat[0, 0] = 1e300  # would become inf
@@ -47,7 +47,7 @@ def test_int_cell_writes_are_lossless():
     df = volas.DataFrame({"i": [1, 2]})
     df.iat[0, 0] = 5.0  # integral float: exact
     assert df["i"].to_list() == [5, 2]
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError):
         df.iat[0, 0] = 2.5
     with pytest.raises(OverflowError):
         df.iat[0, 0] = 1e20
@@ -67,7 +67,7 @@ def test_huge_python_int_into_float_cell():
     df = volas.DataFrame({"f": [0.0]})
     df.iat[0, 0] = 2**64  # exact in float64
     assert df["f"].to_list() == [2.0**64]
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         df.iat[0, 0] = 2**64 + 1
     with pytest.raises(OverflowError):
         df.iat[0, 0] = 10**400  # past the float64 range
@@ -75,7 +75,7 @@ def test_huge_python_int_into_float_cell():
 
 def test_dict_append_converts_losslessly():
     df = volas.DataFrame({"f": [0.0], "i": [1]})
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         df.append({"f": B, "i": 2})
     assert len(df) == 1
     df.append({"f": 2**60, "i": 3.0})  # both exact
@@ -95,7 +95,7 @@ def test_dict_append_converts_losslessly():
     ],
 )
 def test_mixed_int_float_ingress_raises_when_inexact(values):
-    with pytest.raises(TypeError, match="not exactly representable as float64"):
+    with pytest.raises(ValueError, match="not exactly representable as float64"):
         _col(values)
 
 
@@ -142,6 +142,10 @@ def test_complex_ingress_raises(values):
 def test_object_and_tuple_ingress_keep_list_inference():
     assert _col(np.array([1, None, 3], dtype=object)).to_list() == [1, volas.NA, 3]
     assert _col(("a", "b")).to_list() == ["a", "b"]
+    for values in ([1.0, None, np.nan], np.array([1.0, None, np.nan], dtype=object)):
+        col = _col(values)
+        assert col.notna().to_list() == [True, False, True]
+        assert col.iloc[1] is volas.NA and np.isnan(col.iloc[2])
 
 
 # --- astype -----------------------------------------------------------------
@@ -151,13 +155,15 @@ def test_astype_float_to_int_out_of_range_raises():
         _col([1e20]).astype("int64")
     with pytest.raises(OverflowError):
         _col(np.array([-1e30], dtype=np.float32)).astype("int64")
-    assert _col([2.7, -2.7]).astype("int64").to_list() == [2, -2]  # truncation kept
+    with pytest.raises(volas.errors.PrecisionLossError, match="not exactly representable as int64"):
+        _col([2.7, -2.7]).astype("int64")
+    assert _col([2.0, -2.0]).astype("int64").to_list() == [2, -2]
 
 
 def test_astype_int_to_float_is_exact_or_raises():
-    with pytest.raises(TypeError, match="not exactly representable as float64"):
+    with pytest.raises(ValueError, match="not exactly representable as float64"):
         _col([B]).astype("float64")
-    with pytest.raises(TypeError, match="float32"):
+    with pytest.raises(ValueError, match="float32"):
         _col([2**24 + 1]).astype("float32")
     assert _col([2**60]).astype("float64").to_list() == [2.0**60]
     with pytest.raises(OverflowError, match="float32"):
@@ -190,10 +196,17 @@ def test_csv_exact_integers_mixed_with_floats_are_float64(tmp_path):
     assert s.to_list() == [2.0**53, -7.0, 1.5, 2.0**64]
 
 
-def test_csv_nan_text_without_default_na_stays_text(tmp_path):
-    s = _csv(tmp_path, "a\n1\nnan\n", keep_default_na=False)
-    assert s.dtype == "str" and s.to_list() == ["1", "nan"]
-    assert _csv(tmp_path, "a\n1\nnan\n").to_list() == [1, volas.NA]  # default NA token
+def test_csv_nan_token_is_valid_until_configured_as_na(tmp_path):
+    valid_source = "a,b\n1,x\nNaN,y\n"
+    for options in ({}, {"keep_default_na": False}):
+        s = _csv(tmp_path, valid_source, **options)
+        assert s.dtype == "float64" and s.notna().to_list() == [True, True]
+        assert s.iloc[0] == 1 and np.isnan(s.iloc[1])
+    source = valid_source + ",z\n"
+    s = _csv(tmp_path, source)
+    assert s.iloc[2] is volas.NA
+    omitted = _csv(tmp_path, source, na_values=["NaN"])
+    assert omitted.isna().to_list() == [False, True, True]
 
 
 def test_csv_bool_inference_honors_na(tmp_path):
@@ -207,4 +220,4 @@ def test_float_epoch_past_int64_raises():
     # an instant outside the datetime64[ns] range is an OverflowError (the one
     # instant-axis range gate), never a saturated / NaT cell
     with pytest.raises(OverflowError, match="epoch"):
-        _col([1e30]).astype("datetime64[ns]")
+        volas.to_datetime([1e30])

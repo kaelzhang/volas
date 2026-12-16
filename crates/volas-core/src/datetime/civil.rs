@@ -4,8 +4,6 @@
 
 use std::fmt;
 
-use crate::tz::Tz;
-
 /// A valid proleptic-Gregorian wall clock, with a nanosecond fraction.
 ///
 /// Civil clocks deliberately have a wider range than datetime64[ns]: an offset
@@ -21,13 +19,6 @@ pub struct Civil {
     hour: u8,
     minute: u8,
     second: u8,
-}
-
-impl Tz {
-    /// Decompose one real instant in this zone once for every calendar field.
-    pub fn civil(&self, ns: i64) -> Civil {
-        self.wall(ns)
-    }
 }
 
 /// Whether a proleptic-Gregorian year has 366 days.
@@ -86,7 +77,55 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year + i64::from(month <= 2), month, day as i64)
 }
 
+/// Why constructing a [`Civil`] wall clock failed: invalid calendar/time
+/// components versus a valid proleptic-Gregorian date whose epoch seconds
+/// overflow `i64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CivilError {
+    Invalid,
+    Overflow,
+}
+
 impl Civil {
+    /// Validate a wall clock, distinguishing invalid calendar/time components
+    /// from a valid date whose epoch seconds overflow `i64`.
+    pub(super) fn try_new(
+        year: i64,
+        month: i64,
+        day: i64,
+        hour: i64,
+        minute: i64,
+        second: i64,
+        nanosecond: u32,
+    ) -> std::result::Result<Self, CivilError> {
+        if !(0..24).contains(&hour)
+            || !(0..60).contains(&minute)
+            || !(0..60).contains(&second)
+            || nanosecond >= 1_000_000_000
+        {
+            return Err(CivilError::Invalid);
+        }
+        let max_day = days_in_month(year, month).ok_or(CivilError::Invalid)?;
+        if !(1..=max_day).contains(&day) {
+            return Err(CivilError::Invalid);
+        }
+        let days = checked_days_from_civil(year, month, day).ok_or(CivilError::Overflow)?;
+        let seconds = i64::try_from(
+            days as i128 * 86_400 + hour as i128 * 3_600 + minute as i128 * 60 + second as i128,
+        )
+        .map_err(|_| CivilError::Overflow)?;
+        Ok(Self {
+            seconds,
+            nanosecond,
+            year,
+            month: month as u8,
+            day: day as u8,
+            hour: hour as u8,
+            minute: minute as u8,
+            second: second as u8,
+        })
+    }
+
     /// Validate a wall clock. Leap seconds are not instants on the Unix axis.
     pub fn new(
         year: i64,
@@ -97,28 +136,7 @@ impl Civil {
         second: i64,
         nanosecond: u32,
     ) -> Option<Self> {
-        if !(0..24).contains(&hour)
-            || !(0..60).contains(&minute)
-            || !(0..60).contains(&second)
-            || nanosecond >= 1_000_000_000
-        {
-            return None;
-        }
-        let days = checked_days_from_civil(year, month, day)?;
-        let seconds = i64::try_from(
-            days as i128 * 86_400 + hour as i128 * 3_600 + minute as i128 * 60 + second as i128,
-        )
-        .ok()?;
-        Some(Self {
-            seconds,
-            nanosecond,
-            year,
-            month: month as u8,
-            day: day as u8,
-            hour: hour as u8,
-            minute: minute as u8,
-            second: second as u8,
-        })
+        Self::try_new(year, month, day, hour, minute, second, nanosecond).ok()
     }
 
     /// Read a Unix second count and its fraction as a wall clock without a zone.

@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod moved_tests {
     use crate::algebra::*;
-    use crate::ieee::{level, shift, slice_is_ordinary, trusted, unbiased_exponent, within};
-    use crate::moments::scaled;
+    use crate::ieee::{level, shift, is_ordinary, trusted, unbiased_exponent, within};
+    use crate::moments::scale_in_place;
     use crate::window::{constant, FlatRun};
 
     #[test]
@@ -16,8 +16,10 @@ mod moved_tests {
 
     #[test]
     fn an_all_zero_window_needs_no_binary_shift_for_its_center() {
-        let (power, center) = crate::window::window_scaled_center([-0.0, 0.0].into_iter(), 2.0);
-        assert_eq!(power, 0);
+        let rows = [-0.0, 0.0];
+        let spill = crate::SpillBudget::new(1 << 20);        let mut sum = crate::window::SlidingSumState::with_budget(&spill);
+        sum.try_step(1, 2, rows.len(), &|i| rows[i]).unwrap();
+        let center = sum.try_scaled_center_at(0, 2.0).unwrap();
         assert_eq!(center.deviation(0.0).to_bits(), 0.0_f64.to_bits());
     }
 
@@ -33,11 +35,11 @@ mod moved_tests {
 
     #[test]
     fn ordinary_values_are_zero_or_within_the_magnitudes() {
-        assert!(slice_is_ordinary(&[0.0, -0.0, 1.0, -3e100, 2f64.powi(-380), 2f64.powi(480)]) && slice_is_ordinary(&[]));
+        assert!([0.0, -0.0, 1.0, -3e100, 2f64.powi(-380), 2f64.powi(480)].iter().copied().all(is_ordinary) && [].iter().copied().all(is_ordinary));
         for odd in [1e-200, -1e200, f64::NAN, f64::INFINITY, 5e-324] {
             let mut rows = vec![1.0; 200];
             rows[130] = odd;
-            assert!(!slice_is_ordinary(&rows), "{odd}");
+            assert!(!rows.iter().copied().all(is_ordinary), "{odd}");
         }
         assert!(within(&[1e-50, 0.0], -200, 200) && !within(&[1e-70], -200, 200));
     }
@@ -88,15 +90,19 @@ mod moved_tests {
 
     #[test]
     fn a_mean_past_the_range_is_read_from_scaled_rows() {
-        let sum = crate::exact::Csum::of([1e308, 1e308, 1.5e308]);
+        let budget = crate::SpillBudget::new(1 << 20);
+        let sum = crate::exact::Csum::try_of([1e308, 1e308, 1.5e308], &budget).unwrap();
         assert!(!sum.mean(3.0).is_finite());
-        let got = mean(&sum, 3.0, || [1e308, 1e308, 1.5e308].into_iter().map(|x| (1.0, x)));
+        let got = try_mean_in(&sum, 3.0, || [1e308, 1e308, 1.5e308].into_iter().map(|x| (1.0, x)), &budget).unwrap();
         assert!((got / 1e308 - 3.5 / 3.0).abs() < 1e-15, "{got}");
-        let small = crate::exact::Csum::of([1.0, 2.0]);
-        assert_eq!(mean(&small, 2.0, std::iter::empty::<(f64, f64)>), 1.5);
+        let [small, shifted] = crate::exact::Csum::try_of_rows([[1.0, 4.0], [2.0, 5.0]], &budget).unwrap();
+        assert_eq!(shifted.value(), 9.0);
+        assert_eq!(try_mean_in(&small, 2.0, std::iter::empty::<(f64, f64)>, &budget).unwrap(), 1.5);
         // weighted: (1·a + 2·b) / 3
-        assert_eq!(mean_of([(1.0, 1e308), (2.0, 1e308)].into_iter(), 3.0), 1e308);
-        assert_eq!(scaled([3.0, -8.0].into_iter()), (vec![0.375, -1.0], 8.0));
+        assert_eq!(try_mean_of_in([(1.0, 1e308), (2.0, 1e308)].into_iter(), 3.0, &budget).unwrap(), 1e308);
+        let mut normalized = [3.0, -8.0];
+        let scale = scale_in_place(&mut normalized);
+        assert_eq!((normalized, scale), ([0.375, -1.0], 8.0));
     }
 }
 
@@ -106,15 +112,15 @@ fn wide_ring_retires_extreme_terms_without_growing_the_expansion() {
     use crate::window::SlidingWideSum;
 
     const N: usize = 10_002;
-    let mut ring = SlidingWideSum::new(6);
+    let mut ring = SlidingWideSum::try_new(6, SlidingWideSum::compact_storage(6).unwrap()).unwrap();
     for i in 0..N {
         let value = match i % 3 {
             0 => 1e308,
             1 => -1e308,
             _ => 1e-308,
         };
-        ring.push_f64(value);
-        assert!(ring.finite_expansion().expect("compact input domain").word_count() <= 64);
+        ring.try_push(Wide::of(value)).unwrap();
+        assert!(ring.finite_expansion().expect("compact input domain").len() <= 64);
         if i >= 5 {
             assert_eq!(ring.total(), Wide::of(2e-308));
         }
@@ -125,15 +131,15 @@ fn wide_ring_retires_extreme_terms_without_growing_the_expansion() {
 fn wide_ring_keeps_special_values_only_while_they_are_present() {
     use crate::window::SlidingWideSum;
 
-    let mut ring = SlidingWideSum::new(2);
+    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::compact_storage(2).unwrap()).unwrap();
     let values = [f64::INFINITY, f64::NEG_INFINITY, 1.0, 3.0];
     for (i, &expected) in [f64::INFINITY, f64::NAN, f64::NEG_INFINITY, 2.0].iter().enumerate() {
-        ring.step(i, |j| crate::wide::Wide::of(values[j]));
+        ring.try_step(i, |j| crate::wide::Wide::of(values[j])).unwrap();
         assert_eq!(ring.mean().value().to_bits(), expected.to_bits());
     }
     ring.reset();
     assert!(ring.is_empty());
-    ring.step(3, |j| crate::wide::Wide::of(values[j]));
+    ring.try_step(3, |j| crate::wide::Wide::of(values[j])).unwrap();
     assert_eq!(ring.mean().value(), 2.0);
 }
 
@@ -149,14 +155,18 @@ fn variance_read_passes_zero_when_the_moment_is_zero() {
 
 #[test]
 fn zero_window_has_a_zero_center_in_unscaled_units() {
-    let (power, center) = crate::window::window_scaled_center([0.0, -0.0].into_iter(), 2.0);
-    assert_eq!((power, center.high().to_bits(), center.low().to_bits()), (0, 0, 0));
+    let rows = [0.0, -0.0];
+    let spill = crate::SpillBudget::new(1 << 20);    let mut sum = crate::window::SlidingSumState::with_budget(&spill);
+    sum.try_step(1, 2, rows.len(), &|i| rows[i]).unwrap();
+    let center = sum.try_scaled_center_at(0, 2.0).unwrap();
+    assert_eq!((center.high().to_bits(), center.low().to_bits()), (0, 0));
 }
 
 #[test]
 fn zero_period_wide_repair_leaves_the_missing_output_intact() {
     let mut values = [f64::NAN];
-    crate::window::repair_wide_means(&mut values, 0, |_| panic!("zero period reads no input"));
+    let budget = crate::SpillBudget::new(0);
+    crate::window::try_repair_wide_means(&mut values, 0, &budget, |_| panic!("zero period reads no input")).unwrap();
     assert!(values[0].is_nan());
 }
 
@@ -165,22 +175,23 @@ fn wide_ring_reads_a_requested_row_only_on_its_first_step() {
     use crate::wide::Wide;
     use crate::window::SlidingWideSum;
 
-    let mut ring = SlidingWideSum::new(2);
-    ring.step(1, |i| Wide::of(if i == 0 { 1.0 } else { 3.0 }));
-    ring.step(1, |_| panic!("already loaded"));
+    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::compact_storage(2).unwrap()).unwrap();
+    ring.try_step(1, |i| Wide::of(if i == 0 { 1.0 } else { 3.0 })).unwrap();
+    ring.try_step(1, |_| panic!("already loaded")).unwrap();
     assert_eq!(ring.mean().value().to_bits(), 2.0_f64.to_bits());
 }
 
 #[test]
 fn wide_ring_keeps_negative_zero_until_a_positive_zero_enters() {
+    use crate::wide::Wide;
     use crate::window::SlidingWideSum;
 
-    let mut ring = SlidingWideSum::new(2);
-    ring.push_f64(-0.0);
-    ring.push_f64(-0.0);
+    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::compact_storage(2).unwrap()).unwrap();
+    ring.try_push(Wide::of(-0.0)).unwrap();
+    ring.try_push(Wide::of(-0.0)).unwrap();
     assert_eq!(ring.total().value().to_bits(), (-0.0_f64).to_bits());
     assert_eq!(ring.mean().value().to_bits(), (-0.0_f64).to_bits());
-    ring.push_f64(0.0);
+    ring.try_push(Wide::of(0.0)).unwrap();
     assert_eq!(ring.total().value().to_bits(), 0);
     assert_eq!(ring.mean().value().to_bits(), 0);
 }

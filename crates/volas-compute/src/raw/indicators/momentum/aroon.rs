@@ -6,30 +6,23 @@
 //! is found without a branch on any price, so the cost is one flat pass whatever
 //! the prices and the period are; short inputs, the narrowest windows and
 //! inputs holding a missing bar take the tracker and the missing-window rule.
+use volas_core::materialization::AdmittedWorkspace;
 use crate::missing;
 
-/// Aroon Up (TA-Lib AROON, up output): NaN while the `period + 1`-bar window holds a
-/// missing high. Lookback `period`.
-pub fn aroon_up(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    aroon_up_with(high, low, period, false)
+fn reserve_output(n: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
+    workspace.alloc_vec(n, 0)
 }
 
-/// Aroon over inputs whose missing-value fact is already known.
-pub fn aroon_up_with(high: &[f64], low: &[f64], period: usize, complete: bool) -> Vec<f64> {
-    if high.len() != low.len() { return Vec::new(); }
-    aroon_line::<true>(high, period, complete)
+/// Aroon Up with an admitted workspace.
+pub(crate) fn aroon_up_in(high: &[f64], low: &[f64], period: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
+    if high.len() != low.len() { return Ok(Vec::new()); }
+    aroon_line::<true>(high, period, false, workspace)
 }
 
-/// Aroon Down (TA-Lib AROON, down output): NaN while the `period + 1`-bar window holds
-/// a missing low. Lookback `period`.
-pub fn aroon_down(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    aroon_down_with(high, low, period, false)
-}
-
-/// Aroon over inputs whose missing-value fact is already known.
-pub fn aroon_down_with(high: &[f64], low: &[f64], period: usize, complete: bool) -> Vec<f64> {
-    if high.len() != low.len() { return Vec::new(); }
-    aroon_line::<false>(low, period, complete)
+/// Aroon Down with an admitted workspace.
+pub(crate) fn aroon_down_in(high: &[f64], low: &[f64], period: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
+    if high.len() != low.len() { return Ok(Vec::new()); }
+    aroon_line::<false>(low, period, false, workspace)
 }
 
 /// Whether `candidate` takes over from `extreme`: the highest for `UP`, the lowest
@@ -60,20 +53,24 @@ const NARROW: usize = 3;
 const SHORT_SERIES: usize = 128;
 const SHORT_PERIOD: usize = 16;
 
-fn aroon_line<const UP: bool>(series: &[f64], period: usize, complete: bool) -> Vec<f64> {
+fn aroon_line<const UP: bool>(
+    series: &[f64], period: usize, complete: bool, workspace: &AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let n = series.len();
+    let reserved = reserve_output(n, workspace)?;
     if period == 0 || period >= n {
-        return vec![f64::NAN; n];
+        // SAFETY: `warm == n`, so every slot is initialized.
+        return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
     }
     if period >= NARROW
         && (n > SHORT_SERIES || period > SHORT_PERIOD)
-        && (complete || !missing::any_missing(series))
+        && (complete || !missing::any_nan(series))
     {
-        return aroon_blocks::<UP>(series, period);
+        return aroon_blocks::<UP>(series, period, reserved, workspace);
     }
-    let mut out = aroon_tracker::<UP>(series, period);
+    let mut out = aroon_tracker::<UP>(series, period, reserved);
     if !complete { missing::blank_windows(&mut out, series, period + 1); }
-    out
+    Ok(out)
 }
 
 /// The line over clean prices. Cut the series into blocks of one window's length:
@@ -81,13 +78,14 @@ fn aroon_line<const UP: bool>(series: &[f64], period: usize, complete: bool) -> 
 /// so its extreme is the later of two running extremes — the previous block's
 /// from the window's first bar to the block's end, and this block's up to today.
 /// Both are selected, never branched on, and each bar is read twice.
-fn aroon_blocks<const UP: bool>(series: &[f64], period: usize) -> Vec<f64> {
+fn aroon_blocks<const UP: bool>(
+    series: &[f64], period: usize, mut out: Vec<f64>, workspace: &AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let width = period + 1;
     let factor = 100.0 / period as f64;
     let pf = period as f64;
     // What every clean price takes over from: the extreme of no bar at all.
     let never = if UP { f64::NEG_INFINITY } else { f64::INFINITY };
-    let mut out = Vec::with_capacity(series.len());
     out.resize(period, f64::NAN);
     let mut blocks = series.chunks(width);
     // `period < n`: the first block is a whole window, the only one inside it.
@@ -100,7 +98,9 @@ fn aroon_blocks<const UP: bool>(series: &[f64], period: usize) -> Vec<f64> {
     out.push(factor * (pf - (period - at) as f64));
     // `tail[j]`: the extreme of the previous block from its bar `j` to its end, with
     // its row. `tail[width]` is the empty rest of a block: no bar, beaten by any.
-    let mut tail = vec![(never, 0usize); width + 1];
+    let live = out.capacity() as u128 * size_of::<f64>() as u128;
+    let mut tail = workspace.alloc_vec(width + 1, live)?;
+    tail.resize(width + 1, (never, 0usize));
     let mut base = 0usize;
     for block in blocks {
         let (mut at, mut extreme) = (0usize, never);
@@ -121,35 +121,33 @@ fn aroon_blocks<const UP: bool>(series: &[f64], period: usize) -> Vec<f64> {
         }));
         previous = block;
     }
-    out
+    Ok(out)
 }
 
 /// TA-Lib's tracker, for narrow windows and for prices that hold a missing bar:
 /// keep the extreme while it is inside the window, find it again by a rescan
 /// once it has left. An incoming bar updates both the value and its position
 /// only when it takes over; no independent minimum or maximum is needed.
-fn aroon_tracker<const UP: bool>(series: &[f64], period: usize) -> Vec<f64> {
+fn aroon_tracker<const UP: bool>(series: &[f64], period: usize, reserved: Vec<f64>) -> Vec<f64> {
     let factor = 100.0 / period as f64;
-    crate::buf::build_f64(series.len(), |out| {
-        let (warmup, values) = out.split_at_mut(period);
-        for slot in warmup {
-            slot.write(f64::NAN);
+    let mut out = crate::buf::OutBuf::from_reserved(reserved, series.len(), period);
+    let values = out.writable(period..series.len());
+    let (mut at, mut extreme) = aroon_rescan::<UP>(&series[..=period]);
+    values[0].write(factor * at as f64);
+    for (offset, (slot, &value)) in values[1..].iter_mut().zip(&series[period + 1..]).enumerate() {
+        let trailing = offset + 1;
+        let today = trailing + period;
+        // A value that beats the previous extreme also beats every retained bar.
+        if takes::<UP>(value, extreme) {
+            (at, extreme) = (today, value);
+        } else if at < trailing {
+            let (found, value) = aroon_rescan::<UP>(&series[trailing..=today]);
+            (at, extreme) = (trailing + found, value);
         }
-        let (mut at, mut extreme) = aroon_rescan::<UP>(&series[..=period]);
-        values[0].write(factor * at as f64);
-        for (offset, (slot, &value)) in values[1..].iter_mut().zip(&series[period + 1..]).enumerate() {
-            let trailing = offset + 1;
-            let today = trailing + period;
-            // A value that beats the previous extreme also beats every retained bar.
-            if takes::<UP>(value, extreme) {
-                (at, extreme) = (today, value);
-            } else if at < trailing {
-                let (found, value) = aroon_rescan::<UP>(&series[trailing..=today]);
-                (at, extreme) = (trailing + found, value);
-            }
-            slot.write(factor * (at - trailing) as f64);
-        }
-    })
+        slot.write(factor * (at - trailing) as f64);
+    }
+    // SAFETY: every slot in `period..series.len()` was written above.
+    unsafe { out.finish() }
 }
 
 /// The latest position of the extreme in `window`, and its value: the scan
@@ -167,109 +165,57 @@ fn aroon_rescan<const UP: bool>(window: &[f64]) -> (usize, f64) {
     (at, extreme)
 }
 
-/// Aroon Oscillator (TA-Lib AROONOSC): `factor·(hiIdx − loIdx)` — the algebraic identity
-/// of `aroonUp − aroonDown` that TA-Lib evaluates directly, so it materialises neither
-/// line nor a subtraction pass. NaN while the window holds a missing high or low.
-/// Lookback `period`.
-pub fn aroonosc(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    aroonosc_with(high, low, period, false)
+/// Aroon Oscillator with an admitted workspace.
+pub(crate) fn aroonosc_in(
+    high: &[f64], low: &[f64], period: usize, workspace: &AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    aroonosc_core(high, low, period, false, workspace)
 }
 
-/// Aroon Oscillator with a trusted all-finite fact for both inputs.
-pub fn aroonosc_with(high: &[f64], low: &[f64], period: usize, complete: bool) -> Vec<f64> {
+fn aroonosc_core(
+    high: &[f64], low: &[f64], period: usize, complete: bool, workspace: &AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     // The tracker reads its inputs unchecked: inputs of unequal length line up no row.
     if !crate::missing::same_len(&[high, low]) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let n = high.len();
+    let reserved = reserve_output(n, workspace)?;
     if period == 0 || period >= n {
-        return vec![f64::NAN; n];
+        // SAFETY: `warm == n`, so every slot is initialized.
+        return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
     }
     // The loop invariants mirror `willr`: `today < n`, `trailing <= today`, and
     // rescans stay inside `[trailing, today]`, so the hot tracker can use
     // unchecked slice access.
     // Single-write: NaN warm-up `[0, period)`, valid region written once via the
     // output pointer below (no prefill memset); `out.finish()` proves it was filled.
-    let mut out = crate::buf::OutBuf::warmup(n, period);
+    let mut out = crate::buf::OutBuf::from_reserved(reserved, n, period);
     let factor = 100.0 / period as f64;
-    let high_ptr = high.as_ptr();
-    let low_ptr = low.as_ptr();
-    let out_ptr = out.ptr();
-    // Seed the first `[0, period]` window exactly as TA-Lib's first rescan does.
-    // After that the hot loop only needs the expiry check, not a sentinel state.
-    let mut highest_idx = 0usize;
-    let mut lowest_idx = 0usize;
-    let mut highest = unsafe { *high_ptr };
-    let mut lowest = unsafe { *low_ptr };
-    let mut idx = 1usize;
-    while idx <= period {
-        let low_value = unsafe { *low_ptr.add(idx) };
-        if low_value <= lowest {
-            lowest_idx = idx;
-            lowest = low_value;
-        }
-        let high_value = unsafe { *high_ptr.add(idx) };
-        if high_value >= highest {
-            highest_idx = idx;
-            highest = high_value;
-        }
-        idx += 1;
-    }
-    unsafe {
-        *out_ptr.add(period) = factor * (highest_idx as isize - lowest_idx as isize) as f64;
-    }
-    let mut today = period + 1;
-    let mut trailing = 1usize;
-    let mut out_write = unsafe { out_ptr.add(today) };
+    let mut highest = crate::raw::kernels::SlidingExtrema::new();
+    let mut lowest = crate::raw::kernels::SlidingExtrema::new();
+    let mut today = period;
+    let mut trailing = 0usize;
     while today < n {
-        let low_today = unsafe { *low_ptr.add(today) };
-        if lowest_idx < trailing {
-            lowest_idx = trailing;
-            lowest = unsafe { *low_ptr.add(trailing) };
-            // Manual index loops keep the rare rescan path close to TA-Lib's C loop
-            // and avoid iterator setup cost on this short-window kernel.
-            let mut idx = trailing + 1;
-            while idx <= today {
-                let value = unsafe { *low_ptr.add(idx) };
-                if value <= lowest {
-                    lowest_idx = idx;
-                    lowest = value;
-                }
-                idx += 1;
-            }
-        } else if low_today <= lowest {
-            lowest_idx = today;
-            lowest = low_today;
-        }
-
-        let high_today = unsafe { *high_ptr.add(today) };
-        if highest_idx < trailing {
-            highest_idx = trailing;
-            highest = unsafe { *high_ptr.add(trailing) };
-            let mut idx = trailing + 1;
-            while idx <= today {
-                let value = unsafe { *high_ptr.add(idx) };
-                if value >= highest {
-                    highest_idx = idx;
-                    highest = value;
-                }
-                idx += 1;
-            }
-        } else if high_today >= highest {
-            highest_idx = today;
-            highest = high_today;
-        }
+        let (lowest_idx, _) = lowest.update::<false, false>(low, trailing, today).unwrap();
+        let (highest_idx, _) = highest
+            .update::<true, false>(high, trailing, today)
+            .unwrap();
+        // SAFETY: `today < n`, the buffer's length.
         unsafe {
-            *out_write = factor * (highest_idx as isize - lowest_idx as isize) as f64;
-            out_write = out_write.add(1);
-        }
+            out.set(
+                today,
+                factor * (highest_idx as isize - lowest_idx as isize) as f64,
+            )
+        };
         trailing += 1;
         today += 1;
     }
-    let mut out = out.finish();
+    // SAFETY: every slot in `period..n` was written above.
+    let mut out = unsafe { out.finish() };
     if !complete {
         missing::blank_windows(&mut out, high, period + 1);
         missing::blank_windows(&mut out, low, period + 1);
     }
-    out
+    Ok(out)
 }

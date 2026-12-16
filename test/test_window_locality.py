@@ -10,9 +10,6 @@ Every command in the Rust registry (the spec's COMMANDS) must be classified here
 new indicator cannot skip this contract.
 """
 
-import re
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -20,8 +17,6 @@ import volas
 from volas import DataFrame
 
 from test.exact import assert_exact
-
-ROOT = Path(__file__).resolve().parent.parent
 
 # command -> a runnable directive exercising it.
 FINITE = {
@@ -280,10 +275,16 @@ def _exec(directive, mutate=None, start=0):
     return np.asarray(_frame(mutate, start).exec(directive, dtype='float64'), dtype=float)
 
 
+def _mark_na(values, rows):
+    mask = np.zeros(len(values), dtype=bool)
+    mask[rows] = True
+    return np.ma.array(values, mask=mask)
+
+
 def test_registry_fully_classified():
-    src = (ROOT / "crates/volas-directive/src/spec/mod.rs").read_text()
-    body = re.search(r"pub const COMMANDS[^=]*=\s*&\[(.*?)\];", src, re.S).group(1)
-    commands = set(re.findall(r'"([a-z0-9_]+)"', body))
+    import volas_rs
+
+    commands = set(volas_rs._directive_commands)
     assert not set(FINITE) & set(RECURSIVE)
     assert commands == set(FINITE) | set(RECURSIVE)
 
@@ -350,47 +351,58 @@ def _base_for(key):
 def _exec_missing(directive, columns, rows=(K,), base=None):
     data = {k: v.copy() for k, v in (BASE if base is None else base).items()}
     for k in columns:
-        data[k][list(rows)] = np.nan
-    return np.asarray(DataFrame(data).exec(directive, dtype='float64'), dtype=float)
+        data[k] = _mark_na(data[k], list(rows))
+    return DataFrame(data).exec(directive, dtype='object', window_basis='rows')
 
 
 @pytest.mark.parametrize("key", _FINITE_KEYS)
 def test_a_window_holding_a_missing_row_is_missing(key):
-    """Every output whose definition reads the missing row is NaN — an extremum, a
+    """Every output whose definition reads the missing row is NA — an extremum, a
     position, a count or a per-row term never steps over it."""
     got = _exec_missing(_directive(key), PRICE_VOLUME, base=_base_for(key))
     rows = [K + d for d in _reads(key)]
-    assert np.isnan(got[rows]).all(), f"finite at {[r for r in rows if not np.isnan(got[r])]}"
+    assert all(got[row] is volas.NA for row in rows), f"present at {[r for r in rows if got[r] is not volas.NA]}"
 
 
 @pytest.mark.parametrize("key,column", [(k, c) for k in _FINITE_KEYS for c in PRICE_VOLUME])
 def test_a_missing_input_is_never_laundered_into_a_value(key, column):
-    """With one input missing at one row, every output is either NaN or exactly what
+    """With one input missing at one row, every output is either NA or exactly what
     clean data gives: a missing value never turns into a different finite one."""
     directive, base = _directive(key), _base_for(key)
     clean = np.asarray(DataFrame(base).exec(directive, dtype='float64'), dtype=float)
     # a candle-colour line: one white and one black bar missing, so either colour shows
     rows = (K, K + 1) if _command(key) == "style" else (K,)
     got = _exec_missing(directive, [column], rows, base=base)
-    laundered = ~np.isnan(got) & ~np.isclose(got, clean, rtol=1e-9, atol=1e-9, equal_nan=True)
+    missing = np.fromiter((value is volas.NA for value in got), dtype=bool, count=len(got))
+    numbers = np.asarray([np.nan if na else value for value, na in zip(got, missing)], dtype=float)
+    laundered = ~missing & ~np.isclose(numbers, clean, rtol=1e-9, atol=1e-9, equal_nan=True)
     assert not laundered.any(), f"rows {np.flatnonzero(laundered)[:5]}: {got[laundered][:3]}"
 
 
 def test_a_missing_period_is_a_missing_mavp_row():
-    """`mavp` reads its period series at the row only: a missing period is NaN there."""
+    """A missing period makes the MAVP output missing at that row."""
     data = {k: v.copy() for k, v in BASE.items()}
-    data["periods"][K] = np.nan
-    got = np.asarray(DataFrame(data).exec(FINITE["mavp"]), float)
-    clean = _exec(FINITE["mavp"])
-    assert np.isnan(got[K])
-    assert_exact(np.delete(got, K), np.delete(clean, K))
+    data["periods"] = _mark_na(data["periods"], K)
+    got = DataFrame(data).exec(FINITE["mavp"], dtype='object')
+    assert got[K] is volas.NA
+    participating = {name: np.delete(values, K) for name, values in BASE.items()}
+    retained = DataFrame(participating).exec(FINITE["mavp"], dtype='object')
+    assert_exact(np.delete(got, K), retained)
+    clean = DataFrame(BASE).exec(FINITE["mavp"], dtype='object')
+    recovery = K + int(BASE["periods"][K])
+    assert_exact(got[:K], clean[:K])
+    assert_exact(got[recovery:], clean[recovery:])
 
 
 @pytest.mark.parametrize("directive", ["roc:1", "rocp:1", "rocr:1", "rocr100:1"])
 def test_a_missing_value_over_a_zero_base_is_missing(directive):
     # the zero-base rule (0) applies to a present value only
-    got = np.asarray(_closes([0.0, np.nan, 1.0, 2.0]).exec(directive), float)
-    assert np.isnan(got[:3]).all() and np.isfinite(got[3])
+    frame = DataFrame({"close": [0.0, volas.NA, 1.0, 2.0]})
+    got = frame.exec(directive, dtype='object', window_basis='rows')
+    assert all(value is volas.NA for value in got[:3]) and np.isfinite(got[3])
+    ieee = _closes([0.0, np.nan, 1.0, 2.0])[directive]
+    assert ieee.iloc[0] is volas.NA
+    assert ieee.isnan().to_list() == [False, True, True, False]
 
 
 @pytest.mark.parametrize("key", _ALL_KEYS)
@@ -399,10 +411,9 @@ def test_leading_missing_rows_mean_a_later_start(key):
     missing must agree with it — a leading gap never poisons what follows."""
     directive, command = _directive(key), _command(key)
 
-    def lead(v):
-        v[:LEAD] = np.nan
-
-    got = _exec(directive, lead)[LEAD:]
+    data = {name: _mark_na(values, slice(LEAD)) if name in PRICE_VOLUME else values for name, values in BASE.items()}
+    frame = DataFrame(data)
+    got = frame.exec(directive, dtype='float64')[LEAD:]
     later = _exec(directive, start=LEAD)
     if command in ABSOLUTE_POSITION:
         later = later + LEAD
@@ -417,44 +428,60 @@ def _closes(xs):
 
 
 @pytest.mark.parametrize("directive,want", [
-    ("sum:2", [np.nan, 3.0, np.nan, np.nan, 9.0, 11.0]),
-    ("ma:2", [np.nan, 1.5, np.nan, np.nan, 4.5, 5.5]),
+    ("sum:2", [np.nan, 3.0, np.inf, np.inf, 9.0, 11.0]),
+    ("ma:2", [np.nan, 1.5, np.inf, np.inf, 4.5, 5.5]),
     ("var:2", [np.nan, 0.25, np.nan, np.nan, 0.25, 0.25]),
     ("stddev:2", [np.nan, 0.5, np.nan, np.nan, 0.5, 0.5]),
 ])
-def test_window_holding_inf_is_missing_then_recovers(directive, want):
-    got = _closes([1, 2, np.inf, 4, 5, 6]).exec(directive).tolist()
-    assert_exact(got, want)
+def test_window_includes_inf_then_recovers(directive, want):
+    got = _closes([1, 2, np.inf, 4, 5, 6])[directive]
+    assert_exact(got.to_numpy(), want)
+    assert got.iloc[0] is volas.NA
+    assert got.notna().to_list() == [False, True, True, True, True, True]
 
 
 @pytest.mark.parametrize("directive", ["sum:3", "ma:3", "var:3", "stddev:3", "wma:3", "linearreg:3"])
 def test_window_holding_nan_is_nan_then_recovers(directive):
-    got = np.asarray(_closes([1, 2, np.nan, 4, 5, 6]).exec(directive, dtype='float64'), float)
-    assert np.isnan(got[2:5]).all()
-    assert np.isfinite(got[5])
+    got = _closes([1, 2, np.nan, 4, 5, 6])[directive]
+    assert got.notna().to_list() == [False, False, True, True, True, True]
+    assert got.isnan().to_list() == [False, False, True, True, True, False]
+    assert np.isfinite(got.iloc[5])
 
 
 def test_opposite_infinities_in_one_window_are_nan():
-    got = _closes([1, np.inf, -np.inf, 4, 5]).exec("sum:2").tolist()
-    assert_exact(got, [np.nan, np.nan, np.nan, np.nan, 9.0])
+    got = _closes([1, np.inf, -np.inf, 4, 5])["sum:2"]
+    assert_exact(got.to_numpy(), [np.nan, np.inf, np.nan, -np.inf, 9.0])
+    assert got.iloc[0] is volas.NA and got.notna().iloc[2]
 
 
-# --- pandas-semantics rolling: NaN and ±inf are missing (skipped) ---
+# --- positional rolling windows include infinities ---
 
 @pytest.mark.parametrize("method,want", [
-    ("sum", [np.nan, 3.0, np.nan, np.nan, 9.0, 11.0]),
-    ("mean", [np.nan, 1.5, np.nan, np.nan, 4.5, 5.5]),
+    ("sum", [np.nan, 3.0, np.inf, np.inf, 9.0, 11.0]),
+    ("mean", [np.nan, 1.5, np.inf, np.inf, 4.5, 5.5]),
 ])
 def test_rolling_recovers_after_inf_leaves(method, want):
     s = DataFrame({"x": [1.0, 2.0, np.inf, 4.0, 5.0, 6.0]})["x"]
-    got = getattr(s.rolling(2), method)().to_numpy().tolist()
-    assert_exact(got, want)
+    got = getattr(s.rolling(2), method)()
+    assert_exact(got.to_numpy(), want)
+    assert got.iloc[0] is volas.NA and got.notna().to_list()[1:] == [True] * 5
 
 
 def test_rolling_mixed_infinities_are_nan_then_recover():
     s = DataFrame({"x": [1.0, np.inf, -np.inf, 4.0, 5.0]})["x"]
-    got = s.rolling(2).sum().to_numpy().tolist()
-    assert_exact(got, [np.nan, np.nan, np.nan, np.nan, 9.0])
+    got = s.rolling(2).sum()
+    assert_exact(got.to_numpy(), [np.nan, np.inf, np.nan, -np.inf, 9.0])
+    assert got.notna().to_list() == [False, True, True, True, True]
+    assert s.rolling(2).count().to_list()[1:] == [2, 2, 2, 2]
+
+
+def test_real_na_uses_the_configured_window_basis():
+    values = [1.0, 2.0, volas.NA, 4.0, 5.0]
+    frame = DataFrame({"close": values})
+    expected = [volas.NA, 1.5, volas.NA, volas.NA, 4.5]
+    assert frame["close"].rolling(2).mean().to_list() == expected
+    assert frame.exec("ma:2", dtype="object", window_basis="rows").tolist() == expected
+    assert frame["ma:2"].to_list() == [volas.NA, 1.5, volas.NA, 3.0, 4.5]
 
 
 @pytest.mark.parametrize("key", _FINITE_KEYS)
@@ -478,13 +505,20 @@ def test_mfi_flat_bars_next_to_an_infinity():
     tp = np.r_[np.full(10, 100.0), np.linspace(100, 110, n - 10)]
     data = dict(high=tp + 1, low=tp - 1, close=tp.copy(), volume=np.full(n, 50.0))
     clean = np.asarray(DataFrame(data).exec("mfi:5", dtype='float64'), float)
-    data["close"] = data["close"].copy()
-    data["close"][2] = np.inf
-    got = np.asarray(DataFrame(data).exec("mfi:5", dtype='float64'), float)
+    missing = {**data, "close": _mark_na(data["close"], 2)}
+    gap = DataFrame(missing).exec("mfi:5", dtype='object', window_basis='rows')
     # Both flows reading bar 2 (rows 2 and 3) are missing; the five-flow windows
     # holding either reach row 7. Flat complete bars take the zero-flow branch.
-    assert np.isnan(got[5:8]).all()
-    np.testing.assert_allclose(got[8:], clean[8:], rtol=1e-9, atol=1e-9)
+    assert gap[5:8].tolist() == [volas.NA] * 3
+    np.testing.assert_allclose(gap[8:].astype(float), clean[8:], rtol=1e-9, atol=1e-9)
+    data["close"][2] = np.inf
+    got = DataFrame(data)["mfi:5"]
+    # The up-flow at row 2 is positive infinity and contributes through row 6.
+    # Its ratio is inf/inf. By row 7 only the finite down-flow remains.
+    assert got.notna().to_list()[5:8] == [True] * 3
+    assert got.isnan().to_list()[5:8] == [True, True, False]
+    assert got.iloc[7] == 0.0
+    np.testing.assert_allclose(got.to_numpy()[8:], clean[8:], rtol=1e-9, atol=1e-9)
 
 
 # --- the incremental refresh continues the same recursion as a full recompute ---
@@ -497,7 +531,7 @@ def test_incremental_refresh_after_a_leading_gap_matches_a_full_recompute(key):
     directive = _directive(key)
     data = {k: v.copy() for k, v in BASE.items()}
     for k in PRICE_VOLUME:
-        data[k][:LEAD] = np.nan
+        data[k] = _mark_na(data[k], slice(LEAD))
     seed = 150
     df = DataFrame({k: v[:seed] for k, v in data.items()})
     df[directive]  # cache it: the carried state is captured here
@@ -505,14 +539,28 @@ def test_incremental_refresh_after_a_leading_gap_matches_a_full_recompute(key):
         df.append(DataFrame({k: v[i:i + 1] for k, v in data.items()}))
         df.fulfill()
     got = np.asarray(df[directive], dtype=float)
-    full = np.asarray(DataFrame(data).exec(directive, dtype='float64'), dtype=float)
+    complete = DataFrame(data)
+    full = np.asarray(complete.exec(directive, dtype='float64'), dtype=float)
+    assert df[directive].isna().to_list() == complete[directive].isna().to_list()
     np.testing.assert_allclose(got, full, rtol=1e-9, atol=1e-9)
 
 
 # --- candlestick patterns: a missing candle reaches only the bars that read it ---
 
-_CDL_SRC = (ROOT / "crates/volas-compute/src/raw/indicators/candles/mod.rs").read_text()
-CANDLES = re.findall(r'"([a-z0-9]+)"', re.search(r"pub const CANDLE_PATTERNS[^=]*=\s*&\[(.*?)\];", _CDL_SRC, re.S).group(1))
+CANDLES = (
+    "doji", "marubozu", "closingmarubozu", "longline", "shortline", "highwave",
+    "spinningtop", "dragonflydoji", "gravestonedoji", "longleggeddoji", "rickshawman",
+    "belthold", "hammer", "hangingman", "invertedhammer", "shootingstar", "takuri",
+    "engulfing", "harami", "haramicross", "piercing", "darkcloudcover", "dojistar",
+    "homingpigeon", "matchinglow", "inneck", "onneck", "thrusting", "kicking",
+    "kickingbylength", "separatinglines", "counterattack", "morningstar", "eveningstar",
+    "3inside", "3outside", "3whitesoldiers", "3blackcrows", "morningdojistar",
+    "eveningdojistar", "abandonedbaby", "2crows", "upsidegap2crows", "advanceblock",
+    "stalledpattern", "identical3crows", "sticksandwich", "tristar", "unique3river",
+    "gapsidesidewhite", "tasukigap", "3starsinsouth", "3linestrike", "breakaway",
+    "ladderbottom", "concealbabyswall", "mathold", "risefall3methods", "xsidegap3methods",
+    "hikkake", "hikkakemod",
+)
 _r = np.random.default_rng(7)
 _cc = 100.0 + np.cumsum(_r.standard_normal(N))
 _co = _cc + _r.normal(0.0, 0.8, N)
@@ -535,11 +583,21 @@ def test_every_candle_pattern_is_covered():
 @pytest.mark.parametrize("column", ("open", "high", "low", "close"))
 @pytest.mark.parametrize("pattern", CANDLES)
 def test_a_candle_pattern_is_missing_exactly_while_it_reads_a_missing_candle(pattern, column, bad):
-    """A candle with a missing or infinite price makes a pattern NaN on the bars whose
-    lookback holds it; every other bar is exactly what clean data gives (a candle
-    average never carries it further)."""
+    """A missing price affects only the bars that read it."""
     directive = f"cdl.{pattern}"
-    clean, got = _cdl(directive), _cdl(directive, column, bad)
+    absent = {**CDL_BASE, column: _mark_na(CDL_BASE[column], K)}
     span = volas.directive_lookback(directive) + 1
-    assert np.isnan(got[K:K + span]).all()
-    assert_exact(np.delete(got, range(K, K + span)), np.delete(clean, range(K, K + span)))
+    affected = range(K, K + span)
+    plain = DataFrame(CDL_BASE).exec(directive, dtype='object', window_basis='rows')
+    gapped = DataFrame(absent).exec(directive, dtype='object', window_basis='rows')
+    assert all(gapped[row] is volas.NA for row in affected)
+    assert_exact(np.delete(gapped, affected), np.delete(plain, affected))
+    values = CDL_BASE[column].copy()
+    values[K] = bad
+    frame = DataFrame({**CDL_BASE, column: values})
+    got = frame[directive]
+    present = got.notna().to_list()
+    assert all(present[row] for row in affected)
+    exported = got.to_numpy(dtype='object')
+    assert_exact(np.delete(exported, affected), np.delete(plain, affected))
+    assert_exact(exported, frame.exec(directive, dtype='object'))

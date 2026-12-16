@@ -19,8 +19,6 @@ Besides:
 Each probe runs in a child process; none allocates host-sized memory.
 """
 
-import re
-
 import pytest
 
 from test.test_frame_budget_bounds_built_bytes import BUDGET, N, SPARE, outcome, text_bytes
@@ -34,17 +32,9 @@ def budget(setup):
         _host_memory_bytes() - 8 * rows
 
 
-def left_out(rows, built, left):
-    return (f"MemoryError: cannot reserve {rows} str values: {built} bytes exceed the {left} bytes "
-            "the frame's other inputs leave of the host's physical memory")
-
-
-def held_to_budget(refused, built, left):
-    """Whether `refused` is the refusal of a six-row string column of `built` bytes
-    before it is copied, within at most the `left` bytes the filler leaves the frame (the
-    six-row index takes its share)."""
-    found = re.fullmatch(left_out(N, built, r'(\d+)'), refused)
-    return found is not None and int(found.group(1)) <= left
+def string_budget_refusal():
+    return (f"MemoryError: cannot reserve {N} str values: exceeds "
+            f"the host's physical memory of {_host_memory_bytes()} bytes")
 
 
 # -- an input that grows another route after it was planned --------------------------------
@@ -87,7 +77,8 @@ def test_an_array_like_growing_an_arrow_array_stays_within_the_frame_budget():
     setup += 'def change(): col.grown = True\n'
     refused, arrow = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
                              after='print("arrow", arrow_calls)').splitlines()
-    assert held_to_budget(refused, text_bytes(10_000), left), refused
+    assert text_bytes(10_000) > left
+    assert refused == string_budget_refusal()
     assert arrow == 'arrow 0'
 
 
@@ -123,7 +114,8 @@ def test_an_array_like_turning_into_a_pandas_series_stays_within_the_frame_budge
     setup += 'def change(): Turns.turned = True\n'
     refused, isna = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
                             after='print("isna", isna_calls)').splitlines()
-    assert held_to_budget(refused, text_bytes(10_000), left), refused
+    assert text_bytes(10_000) > left
+    assert refused == string_budget_refusal()
     assert isna == 'isna 0'
 
 
@@ -163,13 +155,13 @@ def test_a_pandas_series_whose_type_changed_after_admission_is_refused():
 
 TO_NUMPY = '''
 class Hands(pd.Series):
-    """A categorical Series whose `to_numpy()` hands back {result}."""
+    """A NumPy-backed Series whose `to_numpy()` hands back {result}."""
     @property
     def _constructor(self):
         return Hands
     def to_numpy(self, *args, **kwargs):
         return {result}
-col = Hands(pd.Categorical(["a"] * n))
+col = Hands(np.ones(n, dtype=np.float64))
 def change(): pass
 '''
 
@@ -191,7 +183,12 @@ def test_a_two_dimensional_to_numpy_array_is_refused():
 
 
 def test_a_to_numpy_numpy_array_is_built():
-    setup = TO_NUMPY.format(result='np.array(["x"] * n, dtype=object)')
+    setup = TO_NUMPY.format(result='np.arange(n, dtype=np.float64)')
+    assert outcome(setup, 'volas.DataFrame({"a": col})') == "built 6 {'a': 'float64'}"
+
+
+def test_a_categorical_build_uses_codes_and_categories():
+    setup = TO_NUMPY.format(result='1 / 0').replace('np.ones(n, dtype=np.float64)', 'pd.Categorical(["a"] * n)')
     assert outcome(setup, 'volas.DataFrame({"a": col})') == "built 6 {'a': 'str'}"
 
 
@@ -265,9 +262,9 @@ def test_a_sequence_iterating_once_is_built(items, dtype):
 
 # -- one refusal for every element kind volas has no dtype for -----------------------------
 
-COMPLEX = 'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
-BYTES = 'TypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'
-TIMEDELTA = ("TypeError: timedelta values have no volas dtype; convert them explicitly, e.g. "
+COMPLEX = 'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
+BYTES = 'UnsupportedDTypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'
+TIMEDELTA = ("UnsupportedDTypeError: timedelta values have no volas dtype; convert them explicitly, e.g. "
              "arr / np.timedelta64(1, 's') for float seconds or arr.astype('int64') for integer counts "
              "of the array's unit")
 
@@ -305,3 +302,93 @@ def test_an_array_like_of_an_unsupported_kind_is_refused_wherever_it_is_read(dty
 def test_a_masked_array_of_an_unsupported_kind_is_refused_wherever_it_is_read(dtype, refused, build):
     setup = f'col = np.ma.array(np.zeros(n, {dtype!r}))\ndf = volas.DataFrame({{"a": list(range(n))}})\ndef change(): pass'
     assert outcome(setup, build) == refused
+
+
+
+def test_projection_admits_the_visible_copy_beside_the_staged_frame(host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        import numpy as np
+        from volas import DataFrame
+        raw = np.arange(8_000, dtype=np.float64)
+        assert raw.nbytes == 64_000 and cap == 98_304
+        for window, lookback in [(4_000, 4_000), (4_500, 3_500)]:
+            frame = DataFrame({"x": raw}, window=window, max_lookback=lookback)
+            for project in (lambda: frame[["x"]], lambda: DataFrame(frame, columns=["x"])):
+                copy_bytes = 8 * window
+                if raw.nbytes + copy_bytes <= cap:
+                    out = project()
+                    assert out.shape == (window, 1)
+                    assert out.iat[0, 0] == 8_000 - window
+                    assert out.iat[-1, 0] == 7_999
+                else:
+                    try:
+                        project()
+                    except MemoryError:
+                        pass
+                    else:
+                        raise AssertionError("a live copy and its staged frame exceeded the cap")
+                assert frame.shape == (window, 1)
+                assert frame.iat[-1, 0] == 7_999
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]
+
+
+def test_known_overcommit_refuses_before_requesting_later_arrow_capsules(host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        import numpy as np
+        from volas import DataFrame
+        calls = []
+        class Later:
+            def __arrow_c_array__(self, schema=None):
+                calls.append(schema)
+                raise AssertionError("unreachable producer")
+        values = np.arange(8_000, dtype=np.float64)
+        assert values.nbytes == 64_000 and cap == 98_304
+        try:
+            DataFrame({"x": values, "y": values, "later": Later()})
+        except MemoryError as error:
+            assert "frame input bytes" in str(error)
+        else:
+            raise AssertionError("two independent owned columns exceeded the cap")
+        assert calls == []
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]
+
+
+
+def test_label_uniqueness_uses_the_frame_build_ceiling_for_dict_and_pandas(host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        import numpy as np
+        import pandas as pd
+        from volas import DataFrame
+        n = 5_000
+        values = np.arange(n, dtype=np.int64)
+        labels = values * 2
+        assert values.nbytes + labels.nbytes == 80_000 < cap == 98_304
+        for build in (lambda index: DataFrame({"x": values}, index=index),
+                      lambda index: DataFrame.from_pandas(pd.DataFrame({"x": values}, index=index))):
+            frame = build(labels)
+            assert frame.at[2, "x"] == 1
+            assert frame.at[9_998, "x"] == 4_999
+            # Interior inversion forces a uniqueness table. Its int64 keys
+            # alone require at least 40,000 bytes beside the 80,000 live bytes.
+            unordered = labels.copy()
+            unordered[10:12] = unordered[10:12][::-1]
+            assert 2 * values.nbytes + n * 8 > cap
+            try:
+                build(unordered)
+            except MemoryError as error:
+                assert str(cap) in str(error), error
+            else:
+                raise AssertionError("index construction escaped the admission ceiling")
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]

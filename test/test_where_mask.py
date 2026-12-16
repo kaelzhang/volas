@@ -37,9 +37,9 @@ def test_series_condition_with_other_labels_raises(method):
 
 # --- Series.where / mask ----------------------------------------------------
 
-def test_series_where_keeps_true_else_nan():
+def test_series_where_keeps_true_else_na():
     x = _s([1.0, -2.0, 3.0, -4.0])
-    np.testing.assert_array_equal(x.where(x > 0).to_numpy(), [1, nan, 3, nan])
+    assert x.where(x > 0).to_list() == [1, volas.NA, 3, volas.NA]
 
 
 def test_series_where_scalar_other():
@@ -135,19 +135,20 @@ def test_int_series_assignment_keeps_int64():
 
 
 def test_int_series_assignment_na_keeps_int_dtype():
-    # writing NA (NaN) into an int series via a boolean mask keeps the int dtype
-    # (the NA model: a missing int stays int with a validity bit, no float upcast)
     z = _si([1, 2, 3, 4])
-    z[z > 2] = float("nan")
+    with pytest.raises(ValueError, match="NaN is not exactly representable as int64"):
+        z[z > 2] = float("nan")
+    assert z.to_list() == [1, 2, 3, 4]
+    z[z > 2] = volas.NA
     assert z.dtype == "int64"
     assert z.isna().to_list() == [False, False, True, True]
-    # to_numpy still exports the NA as NaN (float), like pandas Int64.to_numpy()
-    np.testing.assert_array_equal(z.to_numpy(), [1, 2, nan, nan])
+    assert z.to_list() == [1, 2, volas.NA, volas.NA]
+    np.testing.assert_array_equal(z.to_numpy(dtype="float64"), [1, 2, nan, nan])
 
 
 def test_int_series_lossy_assignment_raises():
     z = _si([1, 2, 3, 4])
-    with pytest.raises(TypeError):
+    with pytest.raises(volas.errors.PrecisionLossError):
         z[z > 2] = 2.5  # non-integral cannot fit int64 -> raise (no silent upcast)
 
 
@@ -168,7 +169,7 @@ def test_frame_mixed_dtype_row_assignment_keeps_per_column():
 
 def test_frame_lossy_row_assignment_raises_and_leaves_frame_unchanged():
     d = volas.DataFrame({"i": np.array([1, 2, 3], dtype=np.int64), "f": [1.0, 2.0, 3.0]})
-    with pytest.raises(TypeError):
+    with pytest.raises(volas.errors.PrecisionLossError):
         d[d["i"] > 1] = 0.5  # lossy for the int column
     # atomic: nothing was written
     assert d["i"].dtype == "int64"
@@ -178,17 +179,19 @@ def test_frame_lossy_row_assignment_raises_and_leaves_frame_unchanged():
 # --- DataFrame.where / mask -------------------------------------------------
 
 def test_frame_where_and_mask_via_isna():
-    df = volas.DataFrame({"a": [1.0, nan, 3.0], "b": [nan, 5.0, 6.0]})
+    df = volas.DataFrame({"a": [1.0, None, 3.0], "b": [None, 5.0, 6.0]})
     np.testing.assert_array_equal(df.where(df.notna(), 0.0).to_numpy(),
                                   [[1, 0], [0, 5], [3, 6]])
     np.testing.assert_array_equal(df.mask(df.isna(), -1.0).to_numpy(),
                                   [[1, -1], [-1, 5], [3, 6]])
 
 
-def test_frame_where_default_other_is_nan():
+def test_frame_where_default_other_is_na():
     df = volas.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]})
     cond = df.isna()  # all-False -> where keeps nothing
-    np.testing.assert_array_equal(df.where(cond).to_numpy(), [[nan, nan], [nan, nan]])
+    result = df.where(cond)
+    for name in ("a", "b"):
+        assert all(value is volas.NA for value in result[name].to_list())
 
 
 def test_frame_where_shape_mismatch_raises():
@@ -207,9 +210,13 @@ def test_frame_row_mask_assignment_sets_whole_rows():
 
 
 def test_frame_cell_mask_assignment():
-    d = volas.DataFrame({"a": [1.0, nan, 3.0], "b": [nan, 5.0, 6.0]})
+    d = volas.DataFrame({"a": [1.0, None, 3.0], "b": [None, 5.0, 6.0]})
     d[d.isna()] = 0.0
     np.testing.assert_array_equal(d.to_numpy(), [[1, 0], [0, 5], [3, 6]])
+    d = volas.DataFrame({"a": [1.0, nan, 3.0], "b": [nan, 5.0, 6.0]})
+    d[d.isna()] = 0.0
+    np.testing.assert_array_equal(d.to_numpy(), [[1, nan], [nan, 5], [3, 6]])
+    assert d["a"].notna().to_list() == d["b"].notna().to_list() == [True, True, True]
 
 
 def test_frame_column_assignment_still_works():

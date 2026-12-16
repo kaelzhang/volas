@@ -49,13 +49,21 @@ pub(super) enum Token<'a> {
     Field(Spec),
 }
 
-pub(super) fn tokens(fmt: &str) -> Option<Vec<Token<'_>>> {
-    let mut out = Vec::new();
-    tokenize(fmt, &mut out)?;
-    Some(out)
+pub(super) fn tokens_in_budget<'a>(
+    fmt: &'a str,
+    budget: &crate::MemoryBudget,
+    role: &'static str,
+) -> Result<Option<Vec<Token<'a>>>> {
+    let mut count = 0;
+    if tokenize(fmt, &mut |_| count += 1).is_none() {
+        return Ok(None);
+    }
+    let mut tokens = budget.workspace(role).alloc_vec(count, 0)?;
+    tokenize(fmt, &mut |token| tokens.push(token)).expect("validated datetime format");
+    Ok(Some(tokens))
 }
 
-fn tokenize<'a>(fmt: &'a str, out: &mut Vec<Token<'a>>) -> Option<()> {
+pub(super) fn tokenize<'a>(fmt: &'a str, emit: &mut impl FnMut(Token<'a>)) -> Option<()> {
     let mut at = 0;
     while at < fmt.len() {
         let ch = fmt[at..].chars().next()?;
@@ -69,7 +77,7 @@ fn tokenize<'a>(fmt: &'a str, out: &mut Vec<Token<'a>>) -> Option<()> {
                 }
                 at += ch.len_utf8();
             }
-            out.push(if space {
+            emit(if space {
                 Token::Space(&fmt[start..at])
             } else {
                 Token::Literal(&fmt[start..at])
@@ -130,9 +138,9 @@ fn tokenize<'a>(fmt: &'a str, out: &mut Vec<Token<'a>>) -> Option<()> {
             _ => None,
         };
         if let Some(fmt) = expanded {
-            tokenize(fmt, out)?;
+            tokenize(fmt, emit)?;
         } else {
-            out.push(match code {
+            emit(match code {
                 '%' => Token::Literal("%"),
                 't' => Token::Space("\t"),
                 'n' => Token::Space("\n"),
@@ -187,7 +195,6 @@ const VAR_SLOTS: usize = 23;
 /// each variable-width directive so [`Strftime::output_bytes`] is exact in O(1).
 struct OutputWidth {
     fixed_bytes: u128,
-    min_bytes: u128,
     var_mask: u32,
     counts: [usize; VAR_SLOTS],
     has_alternate: bool,
@@ -197,7 +204,6 @@ impl OutputWidth {
     fn from_tokens(tokens: &[Token<'_>]) -> Self {
         let mut width = Self {
             fixed_bytes: 0,
-            min_bytes: 0,
             var_mask: 0,
             counts: [0; VAR_SLOTS],
             has_alternate: false,
@@ -207,21 +213,18 @@ impl OutputWidth {
                 Token::Literal(s) | Token::Space(s) => {
                     let n = s.len() as u128;
                     width.fixed_bytes = width.fixed_bytes.saturating_add(n);
-                    width.min_bytes = width.min_bytes.saturating_add(n);
                 }
                 Token::Field(spec) => {
                     if spec.alternate {
                         width.has_alternate = true;
                         continue;
                     }
-                    if let Some((slot, min)) = var_slot(spec) {
+                    if let Some(slot) = var_slot(spec) {
                         width.var_mask |= 1u32 << slot;
                         width.counts[slot] = width.counts[slot].saturating_add(1);
-                        width.min_bytes = width.min_bytes.saturating_add(min as u128);
                     } else {
                         let n = fixed_field_bytes(spec) as u128;
                         width.fixed_bytes = width.fixed_bytes.saturating_add(n);
-                        width.min_bytes = width.min_bytes.saturating_add(n);
                     }
                 }
             }
@@ -230,16 +233,16 @@ impl OutputWidth {
     }
 }
 
-fn var_slot(spec: Spec) -> Option<(usize, usize)> {
+fn var_slot(spec: Spec) -> Option<usize> {
     Some(match spec.code {
-        '+' => (0, 25),
-        'A' => (1, 6),
-        'B' => (2, 3),
-        'f' if spec.dot && spec.digits == 0 => (3, 0),
-        'f' if spec.pad == Some('-') => (4, 1),
-        'z' => (5 + spec.colons, 0),
-        'Z' => (9, 0),
-        's' => (10, 1),
+        '+' => 0,
+        'A' => 1,
+        'B' => 2,
+        'f' if spec.dot && spec.digits == 0 => 3,
+        'f' if spec.pad == Some('-') => 4,
+        'z' => 5 + spec.colons,
+        'Z' => 9,
+        's' => 10,
         c if spec.pad == Some('-') => {
             let norm = match c {
                 'e' => 'd',
@@ -248,7 +251,7 @@ fn var_slot(spec: Spec) -> Option<(usize, usize)> {
                 other => other,
             };
             let pos = UNPADDED_CODES.iter().position(|&k| k == norm)?;
-            (11 + pos, 1)
+            11 + pos
         }
         _ => return None,
     })
@@ -280,20 +283,19 @@ pub struct Strftime<'a> {
 }
 
 impl<'a> Strftime<'a> {
-    /// Compile once. Validation stays at the first non-NaT value, as on the scalar path.
-    pub fn new(fmt: &'a str) -> Self {
-        let tokens = tokens(fmt);
+    pub fn new_in_budget(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Self> {
+        Ok(Self::compiled(fmt, tokens_in_budget(fmt, budget, "strftime format tokens")?))
+    }
+
+    fn compiled(fmt: &'a str, tokens: Option<Vec<Token<'a>>>) -> Self {
         let width = tokens
             .as_deref()
             .map_or_else(|| OutputWidth::from_tokens(&[]), OutputWidth::from_tokens);
         Self { fmt, tokens, width }
     }
 
-    /// Sound lower bound on UTF-8 bytes emitted for each formatted non-NaT instant
-    /// when the format compiled cleanly (`None` for an invalid format).
-    #[inline]
-    pub fn min_output_bytes(&self) -> Option<u128> {
-        (self.tokens.is_some() && !self.width.has_alternate).then_some(self.width.min_bytes)
+    pub(crate) fn token_bytes(&self) -> u128 {
+        self.tokens.as_ref().map_or(0, |tokens| tokens.capacity() as u128 * size_of::<Token<'_>>() as u128)
     }
 
     /// Whether every non-NaT instant in any valid zone produces the same byte length.
@@ -313,7 +315,7 @@ impl<'a> Strftime<'a> {
             return Err(invalid());
         }
         let off = tz.offset_secs_at(ns);
-        if off.unsigned_abs() >= 86_400 {
+        if off.unsigned_abs() > crate::tz::MAX_ABS_OFFSET_SECS as u32 {
             return Err(invalid());
         }
         let mut total = self.width.fixed_bytes;
@@ -347,24 +349,41 @@ impl<'a> Strftime<'a> {
 
     /// Format one value with the shared compiled vocabulary.
     pub fn format(&self, ns: i64, tz: &Tz) -> Result<String> {
+        self.format_in_budget(ns, tz, &crate::MemoryBudget::host_default())
+    }
+
+    pub(super) fn format_in_budget(&self, ns: i64, tz: &Tz, budget: &crate::MemoryBudget) -> Result<String> {
         let mut out = String::new();
-        self.format_into(ns, tz, &mut out)?;
+        self.format_into_in_budget(ns, tz, &mut out, budget)?;
         Ok(out)
     }
 
     /// Format one value into a caller-owned scratch string (cleared first), admitting
     /// its exact byte length against host memory before reserving.
     pub fn format_into(&self, ns: i64, tz: &Tz, out: &mut String) -> Result<()> {
+        self.format_into_in_budget(ns, tz, out, &crate::MemoryBudget::host_default())
+    }
+
+    fn format_into_in_budget(&self, ns: i64, tz: &Tz, out: &mut String, budget: &crate::MemoryBudget) -> Result<()> {
+        out.clear();
+        let exact = self.output_bytes(ns, tz)?;
+        budget.workspace("strftime bytes")
+            .check(1, self.token_bytes() + exact.max(out.capacity() as u128))?;
+        let need = usize::try_from(exact).map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
+        if out.capacity() < need {
+            crate::reserve_row_storage(need, "strftime bytes", |n| out.try_reserve_exact(n))?;
+        }
+        self.write_prepared(ns, tz, out);
+        debug_assert_eq!(out.len() as u128, exact);
+        Ok(())
+    }
+
+    /// Write into scratch sized for the already validated format and instant.
+    pub(crate) fn write_prepared(&self, ns: i64, tz: &Tz, out: &mut String) {
         out.clear();
         if ns == NAT {
             out.push_str("NaT");
-            return Ok(());
-        }
-        let exact = self.output_bytes(ns, tz)?;
-        crate::admit_bytes(1, exact, "strftime bytes")?;
-        let need = usize::try_from(exact).unwrap_or(usize::MAX);
-        if out.capacity() < need {
-            crate::reserve_row_storage(need, "strftime bytes", |n| out.try_reserve_exact(n))?;
+            return;
         }
         let tokens = self.tokens.as_ref().expect("validated by output_bytes");
         let off = tz.offset_secs_at(ns);
@@ -424,8 +443,6 @@ impl<'a> Strftime<'a> {
                 }
             }
         }
-        debug_assert_eq!(out.len() as u128, exact);
-        Ok(())
     }
 }
 

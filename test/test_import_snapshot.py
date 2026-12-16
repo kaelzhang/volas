@@ -163,7 +163,7 @@ def test_dictionary_decode_writes_final_snapshot(key, value_type):
 def test_zero_copy_timestamp_rejects_a_present_nat_sentinel():
     a = pa.Array.from_buffers(pa.timestamp('ns'), 1,
                              [None, pa.py_buffer(np.array([-(2**63)], dtype='int64'))])
-    with pytest.raises(ValueError):
+    with pytest.raises(OverflowError, match="datetime epoch is out of range"):
         Series.from_arrow(a, copy=False)
 
 

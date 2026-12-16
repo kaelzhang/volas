@@ -8,8 +8,9 @@ use crate::materialization::{AdmittedPlan, BufferKind, PlanSlot, ValiditySpec};
 use super::*;
 
 /// One contiguous segment contributing rows to a lossless columnar join.
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) enum ColumnSegment<'a> {
+pub enum ColumnSegment<'a> {
     /// Rows `range` from an existing column.
     Slice(&'a Column, Range<usize>),
     /// `len` all-missing rows (no source column held for this range).
@@ -18,27 +19,36 @@ pub(crate) enum ColumnSegment<'a> {
 
 impl ColumnSegment<'_> {
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    #[doc(hidden)]
+    pub fn len(&self) -> usize {
         match self {
-            ColumnSegment::Slice(_, r) => r.end - r.start,
+            ColumnSegment::Slice(_, r) => r.end.saturating_sub(r.start),
             ColumnSegment::Missing(n) => *n,
         }
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
 /// Planned dtype and exact buffer specification for joining a sequence of segments.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct JoinSegmentPlan {
-    pub(crate) dtype: DType,
-    pub(crate) total_len: usize,
-    pub(crate) has_nulls: bool,
-    pub(crate) str_payload: u128,
+pub struct JoinSegmentPlan {
+    pub dtype: DType,
+    pub total_len: usize,
+    pub has_nulls: bool,
+    pub str_payload: u128,
 }
 
 impl JoinSegmentPlan {
     /// Exact [`BufferKind`] for materializing this joined column in one exact allocation.
     #[inline]
-    pub(crate) fn buffer_kind(&self) -> BufferKind {
+    #[doc(hidden)]
+    pub fn buffer_kind(&self) -> BufferKind {
         let validity = if self.has_nulls {
             ValiditySpec::Bitmap { rows: self.total_len }
         } else {
@@ -66,49 +76,60 @@ impl JoinSegmentPlan {
 impl Column {
     /// Validate lossless common dtype (and exact `I64 -> F64` representability)
     /// across `segments` and return their exact single-allocation buffer plan.
-    pub(crate) fn plan_join_segments(
+    #[doc(hidden)]
+    pub fn plan_join_segments(
         segments: &[ColumnSegment<'_>],
         fallback_dtype: DType,
     ) -> Result<JoinSegmentPlan> {
         let mut common: Option<DType> = None;
         let mut total_len = 0usize;
         for seg in segments {
-            total_len = total_len.saturating_add(seg.len());
-            if let ColumnSegment::Slice(col, _) = seg {
-                common = Some(match common {
-                    None => col.dtype(),
-                    Some(prev) => Column::history_join_dtype(prev, col.dtype())?,
-                });
-            }
+            let seg_len = match seg {
+                ColumnSegment::Slice(col, r) => {
+                    let len = crate::bounds::check_range(r.start, r.end, col.len(), "join segment range")?;
+                    common = Some(match common {
+                        None => col.dtype(),
+                        Some(prev) => Column::history_join_dtype(prev, col.dtype())?,
+                    });
+                    len
+                }
+                ColumnSegment::Missing(n) => *n,
+            };
+            total_len = total_len
+                .checked_add(seg_len)
+                .ok_or_else(|| crate::materialization::capacity_overflow("joined column length"))?;
         }
         let dtype = common.unwrap_or(fallback_dtype);
         if dtype == DType::F64 {
             for seg in segments {
                 if let ColumnSegment::Slice(col, r) = seg {
                     if let Some(value) = col.inexact_i64_for_float(r.start, r.end) {
-                        return Err(VolasError::DType(format!(
-                            "{value} is not exactly representable as F64"
-                        )));
+                        return Err(crate::numeric::err_precision_loss(&value, crate::numeric::ExactTarget::F64));
                     }
                 }
             }
         }
-        let nullable = matches!(dtype, DType::Bool | DType::I64 | DType::I32 | DType::Utf8);
         let mut has_nulls = false;
         let mut str_payload = 0u128;
         for seg in segments {
             match seg {
                 ColumnSegment::Missing(n) => {
-                    if nullable && *n > 0 {
+                    if *n > 0 {
                         has_nulls = true;
                     }
                 }
                 ColumnSegment::Slice(col, r) => {
-                    if nullable && !r.is_empty() && col.has_missing() {
+                    if !r.is_empty() && col.has_missing() {
                         has_nulls = true;
                     }
-                    if let ColumnData::Str(buf, _) = &col.data {
-                        str_payload = str_payload.saturating_add(buf.slice_payload_bytes(r.start, r.end));
+                    if let ColumnValues::Str(buf) = &col.data {
+                        let valid = &col.validity;
+                        let bytes = if valid.has_nulls() {
+                            r.clone().filter(|&i| valid.is_valid_in_bounds(i)).map(|i| buf.get(i).len() as u128).sum()
+                        } else {
+                            buf.slice_payload_bytes(r.start, r.end)
+                        };
+                        str_payload = str_payload.saturating_add(bytes);
                     }
                 }
             }
@@ -122,7 +143,8 @@ impl Column {
     }
 
     /// Materialize `segments` into one exact-capacity column redeemed from `admitted`.
-    pub(crate) fn join_segments_admitted(
+    #[doc(hidden)]
+    pub fn join_segments_admitted(
         segments: &[ColumnSegment<'_>],
         plan: JoinSegmentPlan,
         admitted: &mut AdmittedPlan,
@@ -147,7 +169,7 @@ impl Column {
                 ColumnSegment::Missing(_) => false,
                 ColumnSegment::Slice(col, r) => {
                     r.is_empty()
-                        || col.known_has_nan() == Some(false)
+                        || (!col.has_missing() && col.known_has_nan() == Some(false))
                         || (!col.dtype().is_float() && !col.has_missing())
                 }
             });
@@ -156,56 +178,59 @@ impl Column {
                 let mut out = admitted.alloc_vec::<f64>(slot, n)?;
                 for seg in segments {
                     match seg {
-                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, f64::NAN),
-                        ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnData::F64(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
-                            ColumnData::F32(b) => {
-                                out.extend(b.as_slice()[r.clone()].iter().map(|&x| f64::from(x)));
-                            }
-                            ColumnData::I64(b, v) => {
-                                for i in r.clone() {
-                                    out.push(if v.is_valid_in_bounds(i) { b[i] as f64 } else { f64::NAN });
+                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, 0.0),
+                        ColumnSegment::Slice(col, r) => {
+                            let v = &col.validity;
+                            match &col.data {
+                                ColumnValues::F64(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
+                                ColumnValues::F32(b) => {
+                                    out.extend(r.clone().map(|i| if v.is_valid_in_bounds(i) { f64::from(b[i]) } else { 0.0 }));
                                 }
-                            }
-                            ColumnData::I32(b, v) => {
-                                for i in r.clone() {
-                                    out.push(if v.is_valid_in_bounds(i) { f64::from(b[i]) } else { f64::NAN });
+                                ColumnValues::I64(b) => {
+                                    for i in r.clone() {
+                                        out.push(if v.is_valid_in_bounds(i) { b[i] as f64 } else { 0.0 });
+                                    }
                                 }
-                            }
-                            ColumnData::Bool(b, v) => {
-                                for i in r.clone() {
-                                    out.push(if v.is_valid_in_bounds(i) {
-                                        if b[i] { 1.0 } else { 0.0 }
-                                    } else {
-                                        f64::NAN
-                                    });
+                                ColumnValues::I32(b) => {
+                                    for i in r.clone() {
+                                        out.push(if v.is_valid_in_bounds(i) { f64::from(b[i]) } else { 0.0 });
+                                    }
                                 }
+                                ColumnValues::Bool(b) => {
+                                    for i in r.clone() {
+                                        out.push(if v.is_valid_in_bounds(i) {
+                                            if b[i] { 1.0 } else { 0.0 }
+                                        } else {
+                                            0.0
+                                        });
+                                    }
+                                }
+                                _ => unreachable!("checked common F64 dtype"), // LCOV_EXCL_LINE
                             }
-                            _ => unreachable!("checked common F64 dtype"), // LCOV_EXCL_LINE
-                        },
+                        }
                     }
                 }
                 if all_clean {
-                    Column { data: ColumnData::F64(Buffer::from_vec_no_nan(out)) }
+                    Column { data: ColumnValues::F64(Buffer::from_vec_no_nan(out)), validity: build_validity(admitted)? }
                 } else {
-                    Column::f64(out)
+                    Column::f64_with(out, build_validity(admitted)?)?
                 }
             }
             DType::F32 => {
                 let mut out = admitted.alloc_vec::<f32>(slot, n)?;
                 for seg in segments {
                     match seg {
-                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, f32::NAN),
+                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, 0.0),
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnData::F32(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
+                            ColumnValues::F32(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
                             _ => unreachable!("checked common F32 dtype"), // LCOV_EXCL_LINE
                         },
                     }
                 }
                 if all_clean {
-                    Column { data: ColumnData::F32(Buffer::from_vec_no_nan(out)) }
+                    Column { data: ColumnValues::F32(Buffer::from_vec_no_nan(out)), validity: build_validity(admitted)? }
                 } else {
-                    Column::f32(out)
+                    Column::f32_with(out, build_validity(admitted)?)?
                 }
             }
             DType::I64 => {
@@ -214,11 +239,11 @@ impl Column {
                     match seg {
                         ColumnSegment::Missing(k) => out.resize(out.len() + *k, 0),
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnData::I64(b, _) => out.extend_from_slice(&b.as_slice()[r.clone()]),
-                            ColumnData::I32(b, _) => {
+                            ColumnValues::I64(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
+                            ColumnValues::I32(b) => {
                                 out.extend(b.as_slice()[r.clone()].iter().map(|&x| i64::from(x)));
                             }
-                            ColumnData::Bool(b, _) => {
+                            ColumnValues::Bool(b) => {
                                 out.extend(b.as_slice()[r.clone()].iter().map(|&x| i64::from(x)));
                             }
                             _ => unreachable!("checked common I64 dtype"), // LCOV_EXCL_LINE
@@ -234,8 +259,8 @@ impl Column {
                     match seg {
                         ColumnSegment::Missing(k) => out.resize(out.len() + *k, 0),
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnData::I32(b, _) => out.extend_from_slice(&b.as_slice()[r.clone()]),
-                            ColumnData::Bool(b, _) => {
+                            ColumnValues::I32(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
+                            ColumnValues::Bool(b) => {
                                 out.extend(b.as_slice()[r.clone()].iter().map(|&x| i32::from(x)));
                             }
                             _ => unreachable!("checked common I32 dtype"), // LCOV_EXCL_LINE
@@ -251,7 +276,7 @@ impl Column {
                     match seg {
                         ColumnSegment::Missing(k) => out.resize(out.len() + *k, false),
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnData::Bool(b, _) => out.extend_from_slice(&b.as_slice()[r.clone()]),
+                            ColumnValues::Bool(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
                             _ => unreachable!("checked common Bool dtype"), // LCOV_EXCL_LINE
                         },
                     }
@@ -263,18 +288,18 @@ impl Column {
                 let mut out = admitted.alloc_vec::<i64>(slot, n)?;
                 for seg in segments {
                     match seg {
-                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, i64::MIN),
+                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, 0),
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnData::Datetime(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
+                            ColumnValues::Datetime(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
                             _ => unreachable!("checked common Datetime dtype"), // LCOV_EXCL_LINE
                         },
                     }
                 }
-                Column::datetime(out)
+                Column::datetime_with(out, build_validity(admitted)?)?
             }
             DType::Utf8 => {
                 let payload = usize::try_from(plan.str_payload)
-                    .map_err(|_| crate::materialization::reservation_error(n, "string bytes"))?;
+                    .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
                 let mut builder = admitted.alloc_str_builder(slot, n, 0, payload, 0)?;
                 for seg in segments {
                     match seg {
@@ -284,9 +309,10 @@ impl Column {
                             }
                         }
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnData::Str(b, _) => {
+                            ColumnValues::Str(b) => {
+                                let valid = &col.validity;
                                 for i in r.clone() {
-                                    builder.push(b.get(i));
+                                    builder.push(if valid.is_valid_in_bounds(i) { b.get(i) } else { "" });
                                 }
                             }
                             _ => unreachable!("checked common Utf8 dtype"), // LCOV_EXCL_LINE
@@ -295,7 +321,8 @@ impl Column {
                 }
                 let valid = build_validity(admitted)?;
                 Column {
-                    data: ColumnData::Str(builder.finish(), valid),
+                    data: ColumnValues::Str(builder.finish()),
+                    validity: valid,
                 }
             }
         })
@@ -311,4 +338,175 @@ fn either_iter<'a>(
         Some(c) => c.is_valid_in_bounds(i),
         None => default_valid,
     })
+}
+
+impl Column {
+    /// Place missing rows before this column under the caller's memory budget.
+    #[doc(hidden)]
+    pub fn prepend_missing_in_budget(
+        &self,
+        rows: usize,
+        resident: u128,
+        budget: &mut crate::MemoryBudget,
+    ) -> Result<Column> {
+        let total = rows.checked_add(self.len()).ok_or_else(|| {
+            crate::materialization::capacity_overflow("padded column bytes")
+        })?;
+        let segments = [
+            ColumnSegment::Missing(rows),
+            ColumnSegment::Slice(self, 0..self.len()),
+        ];
+        let join_plan = Column::plan_join_segments(&segments, self.dtype())?;
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "padded column bytes",
+            total,
+            join_plan.buffer_kind(),
+        );
+        let mut scope = budget.scope();
+        scope.charge_persistent(
+            total,
+            self.storage_bytes().saturating_add(resident),
+            "padded column bytes",
+        )?;
+        let mut admitted = plan.admit(&mut scope)?;
+        let out = Column::join_segments_admitted(&segments, join_plan, &mut admitted, slot)?;
+        admitted.finish();
+        scope.commit_net(total, out.allocated_bytes(), "padded column bytes")?;
+        Ok(out)
+    }
+
+    /// Materialize the join within the workspace of the replay that needs it.
+    #[doc(hidden)]
+    pub fn join_lossless_in(
+        self,
+        tail: &Column,
+        workspace: &crate::materialization::AdmittedWorkspace,
+        live_bytes: u128,
+    ) -> Result<Column> {
+        let segments = [
+            ColumnSegment::Slice(&self, 0..self.len()),
+            ColumnSegment::Slice(tail, 0..tail.len()),
+        ];
+        let join_plan = Column::plan_join_segments(&segments, self.dtype())?;
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "joined column bytes",
+            join_plan.total_len,
+            join_plan.buffer_kind(),
+        );
+        let mut admitted = plan.admit_in_workspace(workspace, live_bytes)?;
+        let out = Column::join_segments_admitted(&segments, join_plan, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
+    }
+
+    /// Validate a history join without copying or converting either side.
+    #[doc(hidden)]
+    pub fn check_join_lossless(&self, tail: &Column) -> Result<()> {
+        if self.join_dtype(tail)? != DType::F64 {
+            return Ok(());
+        }
+        match self
+            .inexact_i64_for_float(0, self.len())
+            .or_else(|| tail.inexact_i64_for_float(0, tail.len()))
+        {
+            Some(value) => Err(crate::numeric::err_precision_loss(
+                &value,
+                crate::numeric::ExactTarget::F64,
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The lossless common dtype of two historical segments of one column, if any.
+    #[doc(hidden)]
+    pub fn history_join_dtype(a: DType, b: DType) -> Result<DType> {
+        if a == b {
+            return Ok(a);
+        }
+        let numeric = |dtype: DType| dtype.is_numeric() || dtype == DType::Bool;
+        if !numeric(a) || !numeric(b) {
+            return Err(VolasError::DType(format!(
+                "{a} and {b} values have no common dtype"
+            )));
+        }
+        Ok(binary_supertype(a, b))
+    }
+
+    fn join_dtype(&self, tail: &Column) -> Result<DType> {
+        Self::history_join_dtype(self.dtype(), tail.dtype())
+    }
+
+    #[doc(hidden)]
+    pub fn inexact_i64_for_float(&self, from: usize, end: usize) -> Option<i64> {
+        let ColumnValues::I64(values) = &self.data else {
+            return None;
+        };
+        let valid = &self.validity;
+        (from..end).find_map(|row| {
+            let value = values[row];
+            (valid.is_valid(row) && i64_to_f64_exact(value).is_none()).then_some(value)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests_join_nan {
+    use super::*;
+    use crate::{MaterializationPlan, MemoryBudget};
+
+    #[test]
+    fn join_segments_does_not_mark_no_nan_when_missing_float_slots_hold_raw_nan() {
+        let valid = Validity::from_valid_iter(2, [true, false]).unwrap();
+
+        let col_f64 = Column::f64_with(vec![1.0, f64::NAN], valid.clone()).unwrap();
+        assert!(!col_f64.has_nan());
+        assert_eq!(col_f64.known_has_nan(), Some(false));
+        let segs_f64 = [ColumnSegment::Slice(&col_f64, 0..2)];
+        let plan = Column::plan_join_segments(&segs_f64, DType::F64).unwrap();
+        let (mat, slot) = MaterializationPlan::single("join f64", 2, plan.buffer_kind());
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope).unwrap();
+        let joined_f64 =
+            Column::join_segments_admitted(&segs_f64, plan, &mut admitted, slot).unwrap();
+        admitted.finish();
+        scope.commit();
+        match &joined_f64.data {
+            ColumnValues::F64(buf) => {
+                assert!(buf.as_slice()[1].is_nan());
+                assert_ne!(
+                    buf.known_has_nan(),
+                    Some(false),
+                    "buffer containing raw NaN in missing slot must not be marked NO_NAN"
+                );
+                assert!(buf.has_nan());
+            }
+            _ => panic!("expected F64"),
+        }
+
+        let col_f32 = Column::f32_with(vec![1.0_f32, f32::NAN], valid).unwrap();
+        assert!(!col_f32.has_nan());
+        assert_eq!(col_f32.known_has_nan(), Some(false));
+        let segs_f32 = [ColumnSegment::Slice(&col_f32, 0..2)];
+        let plan = Column::plan_join_segments(&segs_f32, DType::F32).unwrap();
+        let (mat, slot) = MaterializationPlan::single("join f32", 2, plan.buffer_kind());
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope).unwrap();
+        let joined_f32 =
+            Column::join_segments_admitted(&segs_f32, plan, &mut admitted, slot).unwrap();
+        admitted.finish();
+        scope.commit();
+        match &joined_f32.data {
+            ColumnValues::F32(buf) => {
+                assert!(buf.as_slice()[1].is_nan());
+                assert_ne!(
+                    buf.known_has_nan(),
+                    Some(false),
+                    "f32 buffer containing raw NaN in missing slot must not be marked NO_NAN"
+                );
+                assert!(buf.has_nan());
+            }
+            _ => panic!("expected F32"),
+        }
+    }
 }

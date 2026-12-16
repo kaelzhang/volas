@@ -76,5 +76,5 @@ def test_tz_aware_nat_renders_nat():
     assert np.isnat(vf['time'].to_numpy()[1])
     assert vf['time'].isna().to_list() == [False, True]
     # The same missing instant cannot label a row.
-    with pytest.raises(ValueError, match="without NaT"):
+    with pytest.raises(ValueError, match="a missing label has no datetime representation"):
         volas.DataFrame.from_pandas(pd.DataFrame({'v': [1, 2]}, index=times))

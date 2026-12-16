@@ -1,6 +1,7 @@
 [package]
 name = "volas-io"
-description = "File readers (CSV) for volas"
+description = "Internal sub-crate of volas: file readers (CSV)"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,4 +12,3 @@ repository.workspace = true
 
 [dependencies]
 volas-core = { workspace = true }
-csv-core = "0.1.13"

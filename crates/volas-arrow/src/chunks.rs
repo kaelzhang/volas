@@ -5,17 +5,17 @@ use arrow_array::types::*;
 use arrow_array::{Array, ArrayRef, OffsetSizeTrait};
 use arrow_buffer::i256;
 use arrow_data::ArrayData;
-use arrow_schema::{ArrowError, DataType, TimeUnit};
+use arrow_schema::{DataType, TimeUnit};
 use volas_core::{
-    datetime, AdmittedPlan, Buffer, BufferKind, Column, DType, PlanSlot, StrBufferBuilder,
-    TextCastCell, TextCastPrice, Validity, ValidityBuilder, ValiditySpec,
+    datetime, AdmittedPlan, Buffer, BufferKind, Column, DType, FloatNaNMode, PlanSlot, Result,
+    StrBufferBuilder, TextCastCell, TextCastPrice, Validity, ValidityBuilder, ValiditySpec,
+    VolasError,
 };
 use volas_numeric::decimal;
 
 use crate::align;
 use crate::import::Imported;
-use crate::refused;
-use crate::rows::{cell, dtype, valid};
+use crate::rows::{cell, dtype};
 
 #[derive(Clone, Copy)]
 enum IntegerSource {
@@ -65,7 +65,7 @@ enum CellSource {
 }
 
 impl Source {
-    fn of(source: &DataType) -> Result<Self, ArrowError> {
+    fn of(source: &DataType) -> Result<Self> {
         use CellSource::*;
         Ok(Self::Value(match dtype(source) {
             DataType::Float64 => F64,
@@ -91,84 +91,134 @@ impl Source {
             DataType::UInt16 => I64(IntegerSource::Unsigned16),
             DataType::UInt32 => I64(IntegerSource::Unsigned32),
             DataType::UInt64 => I64(IntegerSource::Unsigned64),
-            other => return Err(ArrowError::NotYetImplemented(format!(
-                "volas cannot import an Arrow {other:?} column"
-            ))),
+            other => {
+                return Err(VolasError::UnsupportedDType(format!(
+                    "volas cannot import an Arrow {other:?} column"
+                )))
+            }
         }))
     }
 
     fn dtype(&self) -> DType {
         match self {
-            Self::Value(source) => source.dtype(),
+            Self::Value(
+                CellSource::F64
+                | CellSource::Decimal128(_)
+                | CellSource::Decimal256(_)
+                | CellSource::Null,
+            ) => DType::F64,
+            Self::Value(CellSource::F32) => DType::F32,
+            Self::Value(CellSource::I64(_)) => DType::I64,
+            Self::Value(CellSource::I32) => DType::I32,
+            Self::Value(CellSource::Instant(_)) => DType::Datetime,
+            Self::Value(CellSource::Bool) => DType::Bool,
             Self::Text(_) => DType::Utf8,
         }
     }
 }
 
+pub(crate) fn target_dtype(dtype: &DataType) -> Result<DType> {
+    Ok(Source::of(dtype)?.dtype())
+}
+
+pub(crate) fn owned_lower_bound(dtype: &DataType, rows: usize) -> Result<u128> {
+    let source = Source::of(dtype)?;
+    let mask = rows != 0 && matches!(source, Source::Value(CellSource::Null));
+    Ok(Owned { rows, source, text: 0, mask, mode: FloatNaNMode::Preserve }.storage().bytes())
+}
+
 impl CellSource {
-    fn dtype(self) -> DType {
-        match self {
-            Self::F64 | Self::Decimal128(_) | Self::Decimal256(_) | Self::Null => DType::F64,
-            Self::F32 => DType::F32,
-            Self::I64(_) => DType::I64,
-            Self::I32 => DType::I32,
-            Self::Instant(_) => DType::Datetime,
-            Self::Bool => DType::Bool,
-        }
-    }
-
-    fn missing(self) -> TextCastCell {
-        match self {
-            Self::F64 | Self::Decimal128(_) | Self::Decimal256(_) | Self::Null => TextCastCell::F64(f64::NAN),
-            Self::F32 => TextCastCell::F32(f32::NAN),
-            Self::Instant(_) => TextCastCell::Datetime(datetime::NAT),
-            Self::I64(_) | Self::I32 | Self::Bool => TextCastCell::Missing,
-        }
-    }
-
-    fn text_cell(self, data: &ArrayData, i: usize) -> Result<TextCastCell, ArrowError> {
+    fn text_cell(
+        self,
+        data: &ArrayData,
+        i: usize,
+        mode: FloatNaNMode,
+    ) -> Result<TextCastCell> {
         let Some((a, i)) = align::leaf_row(data, i)?.filter(|(a, i)| a.is_valid(*i)) else {
-            return Ok(self.missing());
+            return Ok(TextCastCell::Missing);
         };
         let leaf = Leaf::Bytes(a, i);
-        Ok(match self {
+        let cell = match self {
             Self::F64 => TextCastCell::F64(leaf.primitive::<Float64Type, 8>(f64::from_ne_bytes)?),
             Self::F32 => TextCastCell::F32(leaf.primitive::<Float32Type, 4>(f32::from_ne_bytes)?),
             Self::Decimal128(scale) => TextCastCell::F64(decimal128(leaf, scale)?),
             Self::Decimal256(scale) => TextCastCell::F64(decimal256(leaf, scale)?),
-            Self::Null => self.missing(),
-            Self::I64(width) => TextCastCell::I64(width.read(leaf, || true)?),
+            Self::Null => TextCastCell::Missing,
+            Self::I64(width) => TextCastCell::I64(width.read(leaf)?),
             Self::I32 => TextCastCell::I32(leaf.primitive::<Int32Type, 4>(i32::from_ne_bytes)?),
-            Self::Bool => TextCastCell::Bool(align::bit(a, i)?),
+            Self::Bool => TextCastCell::Bool(leaf.boolean()?),
             Self::Instant(unit) => TextCastCell::Datetime(unit.read(leaf)?),
+        };
+        Ok(match cell {
+            TextCastCell::F64(x) if mode.is_na(x) => TextCastCell::Missing,
+            TextCastCell::F32(x) if mode.is_na(x) => TextCastCell::Missing,
+            _ => cell,
         })
     }
 }
 
 /// The same conversion reads either a checked byte window before admission
 /// or a validated Arrow array while writing the final column.
+#[derive(Clone, Copy)]
 enum Leaf<'a> {
     Bytes(&'a ArrayData, usize),
     Validated(&'a ArrayRef, usize),
 }
 
 impl Leaf<'_> {
+    fn boolean(self) -> Result<bool> {
+        match self {
+            Self::Bytes(a, i) => align::bit(a, i),
+            Self::Validated(a, i) => Ok(a.as_boolean().value(i)),
+        }
+    }
+
+    fn f32(self) -> Result<f32> {
+        match self {
+            Self::Bytes(a, i) => Ok(f32::from_ne_bytes(align::item::<4>(a, i)?)),
+            Self::Validated(a, i) => Ok(a.as_primitive::<Float32Type>().value(i)),
+        }
+    }
+
+    fn f64(self) -> Result<f64> {
+        match self {
+            Self::Bytes(a, i) => Ok(f64::from_ne_bytes(align::item::<8>(a, i)?)),
+            Self::Validated(a, i) => Ok(a.as_primitive::<Float64Type>().value(i)),
+        }
+    }
+
+    /// Single owner of the row-level Arrow cell presence rule across planning,
+    /// writing, and borrowing: an invalid cell, a `Null`-typed cell, or a NaN
+    /// float under `FloatNaNMode::AsNA` is absent.
+    fn present(self, mode: FloatNaNMode) -> Result<bool> {
+        let (valid, dtype) = match self {
+            Self::Bytes(a, i) => (a.is_valid(i), a.data_type()),
+            Self::Validated(a, i) => (a.is_valid(i), a.data_type()),
+        };
+        if !valid {
+            return Ok(false);
+        }
+        Ok(match dtype {
+            DataType::Null => false,
+            DataType::Float32 if mode == FloatNaNMode::AsNA => !mode.is_na(self.f32()?),
+            DataType::Float64 if mode == FloatNaNMode::AsNA => !mode.is_na(self.f64()?),
+            _ => true,
+        })
+    }
+
     fn primitive<P: ArrowPrimitiveType, const N: usize>(
-        self, decode: impl FnOnce([u8; N]) -> P::Native,
-    ) -> Result<P::Native, ArrowError> {
-        let bytes = match self {
-            Self::Bytes(a, i) => align::item(a, i),
-            Self::Validated(a, i) => {
-                // The scalar buffer already represents the array's logical window.
-                align::buffer_item(Some(a.as_primitive::<P>().values().inner()), 0, i)
-            }
-        }?;
-        Ok(decode(bytes))
+        self,
+        decode: impl FnOnce([u8; N]) -> P::Native,
+    ) -> Result<P::Native> {
+        match self {
+            Self::Bytes(a, i) => Ok(decode(align::item(a, i)?)),
+            Self::Validated(a, i) => Ok(a.as_primitive::<P>().value(i)),
+        }
     }
 }
 
 impl IntegerSource {
-    fn read(self, leaf: Leaf<'_>, present: impl FnOnce() -> bool) -> Result<i64, ArrowError> {
+    fn read(self, leaf: Leaf<'_>) -> Result<i64> {
         Ok(match self {
             Self::Signed8 => i64::from(leaf.primitive::<Int8Type, 1>(i8::from_ne_bytes)?),
             Self::Signed16 => i64::from(leaf.primitive::<Int16Type, 2>(i16::from_ne_bytes)?),
@@ -178,8 +228,8 @@ impl IntegerSource {
             Self::Unsigned32 => i64::from(leaf.primitive::<UInt32Type, 4>(u32::from_ne_bytes)?),
             Self::Unsigned64 => {
                 let v = leaf.primitive::<UInt64Type, 8>(u64::from_ne_bytes)?;
-                if v > i64::MAX as u64 && present() {
-                    return Err(ArrowError::InvalidArgumentError(format!(
+                if v > i64::MAX as u64 {
+                    return Err(VolasError::Overflow(format!(
                         "Arrow UInt64 value {v} exceeds i64::MAX; volas has no unsigned \
                          64-bit column dtype — narrow it upstream first"
                     )));
@@ -191,44 +241,72 @@ impl IntegerSource {
 }
 
 impl InstantSource {
-    fn read(self, leaf: Leaf<'_>) -> Result<i64, ArrowError> {
+    fn read(self, leaf: Leaf<'_>) -> Result<i64> {
         let (value, unit) = match self {
-            Self::Nanoseconds => (leaf.primitive::<TimestampNanosecondType, 8>(i64::from_ne_bytes)?, "ns"),
-            Self::Microseconds => (leaf.primitive::<TimestampMicrosecondType, 8>(i64::from_ne_bytes)?, "us"),
-            Self::Milliseconds => (leaf.primitive::<TimestampMillisecondType, 8>(i64::from_ne_bytes)?, "ms"),
-            Self::Seconds => (leaf.primitive::<TimestampSecondType, 8>(i64::from_ne_bytes)?, "s"),
-            Self::Date32 => (i64::from(leaf.primitive::<Date32Type, 4>(i32::from_ne_bytes)?), "D"),
-            Self::Date64 => (leaf.primitive::<Date64Type, 8>(i64::from_ne_bytes)?, "ms"),
+            Self::Nanoseconds => (
+                leaf.primitive::<TimestampNanosecondType, 8>(i64::from_ne_bytes)?,
+                datetime::TimeUnit::NANOSECOND,
+            ),
+            Self::Microseconds => (
+                leaf.primitive::<TimestampMicrosecondType, 8>(i64::from_ne_bytes)?,
+                datetime::TimeUnit::MICROSECOND,
+            ),
+            Self::Milliseconds => (
+                leaf.primitive::<TimestampMillisecondType, 8>(i64::from_ne_bytes)?,
+                datetime::TimeUnit::MILLISECOND,
+            ),
+            Self::Seconds => (
+                leaf.primitive::<TimestampSecondType, 8>(i64::from_ne_bytes)?,
+                datetime::TimeUnit::SECOND,
+            ),
+            Self::Date32 => (
+                i64::from(leaf.primitive::<Date32Type, 4>(i32::from_ne_bytes)?),
+                datetime::TimeUnit::DAY,
+            ),
+            Self::Date64 => (
+                leaf.primitive::<Date64Type, 8>(i64::from_ne_bytes)?,
+                datetime::TimeUnit::MILLISECOND,
+            ),
         };
-        datetime::datetime64_to_ns(value, unit, 1).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))
+        if value == datetime::NAT {
+            return datetime::instant(Some(value));
+        }
+        datetime::epoch_value_to_ns(value, unit)
     }
 }
 
-fn decimal128(leaf: Leaf<'_>, scale: i32) -> Result<f64, ArrowError> {
+fn decimal128(leaf: Leaf<'_>, scale: i32) -> Result<f64> {
     let mantissa = leaf.primitive::<Decimal128Type, 16>(i128::from_ne_bytes)?;
     decimal_f64(i256::from_i128(mantissa), scale)
 }
 
-fn decimal256(leaf: Leaf<'_>, scale: i32) -> Result<f64, ArrowError> {
+fn decimal256(leaf: Leaf<'_>, scale: i32) -> Result<f64> {
     let mantissa = leaf.primitive::<Decimal256Type, 32>(align::decimal256)?;
     decimal_f64(mantissa, scale)
 }
 
-fn decimal_f64(mantissa: i256, scale: i32) -> Result<f64, ArrowError> {
+fn decimal_f64(mantissa: i256, scale: i32) -> Result<f64> {
     let value = match mantissa.to_i128() {
         Some(m) => decimal::scaled_to_f64(m, scale),
         None => decimal::scaled_text_to_f64(&mantissa.to_string(), scale),
     };
-    value.ok_or_else(|| ArrowError::InvalidArgumentError(format!("an Arrow decimal of scale {scale} is past the float range")))
+    value.ok_or_else(|| {
+        VolasError::Overflow(format!(
+            "an Arrow decimal of scale {scale} is past the float range"
+        ))
+    })
 }
 
 /// Price a cast from unmaterialized Arrow cells. Text columns are already strings.
-pub(crate) fn text_cast_price(data: &ArrayData) -> Result<Option<TextCastPrice>, ArrowError> {
+pub(crate) fn text_cast_price(
+    data: &ArrayData,
+    mode: FloatNaNMode,
+) -> Result<Option<TextCastPrice>> {
     let Source::Value(source) = Source::of(data.data_type())? else {
         return Ok(None);
     };
     let mut error = None;
-    let cells = (0..data.len()).map_while(|i| match source.text_cell(data, i) {
+    let cells = (0..data.len()).map_while(|i| match source.text_cell(data, i, mode) {
         Ok(cell) => Some(cell),
         Err(e) => {
             error = Some(e);
@@ -239,21 +317,88 @@ pub(crate) fn text_cast_price(data: &ArrayData) -> Result<Option<TextCastPrice>,
     error.map_or(Ok(Some(price)), Err)
 }
 
+/// Resolve validity before reading a payload, including through dictionary keys.
+pub(crate) fn present(src: &ArrayRef, i: usize, mode: FloatNaNMode) -> bool {
+    cell(src, i).is_some_and(|(a, i)| {
+        Leaf::Validated(a, i)
+            .present(mode)
+            .expect("validated Arrow leaf is in range")
+    })
+}
+
+pub(crate) fn needs_validity(src: &Imported, mode: FloatNaNMode) -> Result<bool> {
+    if src.null_count() != 0 {
+        return Ok(true);
+    }
+    match (src, src.data_type()) {
+        (_, DataType::Null) => Ok(!src.is_empty()),
+        (Imported::Readable(array), DataType::Dictionary(..)) => {
+            Ok((0..array.len()).any(|row| !present(array, row, mode)))
+        }
+        (Imported::Unaligned { data, .. }, DataType::Dictionary(..)) => {
+            for row in 0..data.len() {
+                let is_present = match align::leaf_row(data, row)? {
+                    Some((leaf, i)) => Leaf::Bytes(leaf, i).present(mode)?,
+                    None => false,
+                };
+                if !is_present {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        (Imported::Readable(array), DataType::Float32) if mode == FloatNaNMode::AsNA => Ok(array
+            .as_primitive::<Float32Type>()
+            .values()
+            .iter()
+            .any(|&v| mode.is_na(v))),
+        (Imported::Readable(array), DataType::Float64) if mode == FloatNaNMode::AsNA => Ok(array
+            .as_primitive::<Float64Type>()
+            .values()
+            .iter()
+            .any(|&v| mode.is_na(v))),
+        (Imported::Unaligned { data, .. }, DataType::Float32 | DataType::Float64)
+            if mode == FloatNaNMode::AsNA =>
+        {
+            for row in 0..data.len() {
+                if !Leaf::Bytes(data, row).present(mode)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Final storage, computed from the stream height and each batch's logical text bytes.
 pub(crate) struct Owned {
     rows: usize,
     source: Source,
     text: u128,
+    mask: bool,
+    mode: FloatNaNMode,
 }
 
 impl Owned {
     pub(crate) fn plan<'a>(
-        dtype: &DataType, rows: usize, chunks: impl Iterator<Item = &'a Imported>,
-    ) -> Result<Self, ArrowError> {
+        dtype: &DataType,
+        rows: usize,
+        chunks: impl Iterator<Item = &'a Imported>,
+        mode: FloatNaNMode,
+    ) -> Result<Self> {
         let source = Source::of(dtype)?;
         let mut text = 0u128;
-        if let Source::Text(layout) = source {
-            for src in chunks {
+        let mut mask = false;
+        for src in chunks {
+            if src.data_type() != dtype {
+                return Err(VolasError::Value(format!(
+                    "Arrow column chunks have mismatched types: {dtype:?} vs {:?}",
+                    src.data_type()
+                )));
+            }
+            mask |= src.needs_validity(mode)?;
+            if let Source::Text(layout) = source {
                 let bytes = match layout {
                     TextSource::Utf8 => string_bytes::<i32>(src)?,
                     TextSource::LargeUtf8 => string_bytes::<i64>(src)?,
@@ -262,7 +407,13 @@ impl Owned {
                 text = text.saturating_add(bytes);
             }
         }
-        Ok(Self { rows, source, text })
+        Ok(Self {
+            rows,
+            source,
+            text,
+            mask,
+            mode,
+        })
     }
 
     pub(crate) fn storage(&self) -> BufferKind {
@@ -271,32 +422,48 @@ impl Owned {
         let dtype = self.source.dtype();
         if dtype == DType::Utf8 {
             BufferKind::StrColumn {
-                rows, spare_rows: 0, payload_bytes: self.text, spare_bytes: 0, validity,
+                rows,
+                spare_rows: 0,
+                payload_bytes: self.text,
+                spare_bytes: 0,
+                validity,
             }
         } else {
-            BufferKind::FixedColumn { dtype, rows, spare: 0, validity }
+            BufferKind::FixedColumn {
+                dtype,
+                rows,
+                spare: 0,
+                validity,
+            }
         }
     }
 
     fn validity(&self) -> ValiditySpec {
-        match self.source.dtype() {
-            DType::F64 | DType::F32 | DType::Datetime => ValiditySpec::None,
-            _ => ValiditySpec::Bitmap { rows: self.rows },
+        if self.mask {
+            ValiditySpec::Bitmap { rows: self.rows }
+        } else {
+            ValiditySpec::None
         }
     }
 
-    pub(crate) fn allocate(self, slot: PlanSlot, admitted: &mut AdmittedPlan) -> Result<Writer, ArrowError> {
+    pub(crate) fn allocate(
+        self,
+        slot: PlanSlot,
+        admitted: &mut AdmittedPlan,
+    ) -> Result<Writer> {
         let rows = self.rows;
         let mask = self.validity();
         macro_rules! values {
-            () => { admitted.alloc_vec(slot, rows).map_err(refused)? };
+            () => {
+                admitted.alloc_vec(slot, rows)?
+            };
         }
         let values = match self.source {
             Source::Value(source) => match source {
                 CellSource::Null => {
-                    let out = admitted.alloc_vec(slot, rows).map_err(|error| {
-                        ArrowError::MemoryError(format!("cannot hold {rows} missing values: {error}"))
-                    })?;
+                    let out = admitted
+                        .alloc_vec(slot, rows)
+                        .map_err(|error| null_allocation_error(rows, error))?;
                     Values::Null(out)
                 }
                 CellSource::F64 => Values::F64(values!()),
@@ -309,45 +476,84 @@ impl Owned {
                 CellSource::Bool => Values::Bool(values!()),
             },
             Source::Text(layout) => {
-                let bytes = addressable_text(rows, self.text)?;
-                let out = admitted.alloc_str_builder(slot, rows, 0, bytes, 0).map_err(refused)?;
+                let bytes = addressable_text(self.text)?;
+                let out = admitted.alloc_str_builder(slot, rows, 0, bytes, 0)?;
                 Values::Text(out, layout)
             }
         };
         let validity = match mask {
             ValiditySpec::None => None,
-            _ => Some(admitted.alloc_validity_builder(slot, rows).map_err(refused)?),
+            _ => Some(admitted.alloc_validity_builder(slot, rows)?),
         };
-        Ok(Writer { values, validity })
+        Ok(Writer {
+            values,
+            validity,
+            mode: self.mode,
+        })
     }
 }
 
 /// Count the text of present cells. A dictionary may copy a leaf once per key,
 /// so the resulting total uses u128 even when all source buffers are small.
-fn string_bytes<O: OffsetSizeTrait>(src: &Imported) -> Result<u128, ArrowError> {
-    let s = src.array().ok_or_else(|| ArrowError::InvalidArgumentError("string offsets must be aligned".into()))?;
+fn string_bytes<O: OffsetSizeTrait>(src: &Imported) -> Result<u128> {
+    let s = src
+        .array()
+        .ok_or_else(|| VolasError::Value("string offsets must be aligned".into()))?;
     let mut leaf = s;
     while matches!(leaf.data_type(), DataType::Dictionary(..)) {
         leaf = leaf.as_any_dictionary().values();
     }
-    if leaf.is_empty() { return Ok(0); }
+    if leaf.is_empty() {
+        return Ok(0);
+    }
     let a = leaf.as_string::<O>();
     let offsets = a.value_offsets();
-    let first = offsets[0].to_usize();
-    let last = offsets[offsets.len() - 1].to_usize();
-    let (Some(first), Some(last)) = (first, last) else {
-        return Err(ArrowError::InvalidArgumentError("string offsets outside data buffer".into()));
+    let limit = a.value_data().len();
+    let (Some(first), Some(last)) = (offsets[0].to_usize(), offsets[offsets.len() - 1].to_usize())
+    else {
+        return Err(VolasError::Value(
+            "string offsets outside data buffer".into(),
+        ));
     };
-    if first > last || last > a.value_data().len() {
-        return Err(ArrowError::InvalidArgumentError("string offsets outside data buffer".into()));
+    if first > last || last > limit {
+        return Err(VolasError::Value(
+            "string offsets outside data buffer".into(),
+        ));
+    }
+    if !matches!(s.data_type(), DataType::Dictionary(..)) {
+        let mut total = 0u128;
+        let mut prev = first;
+        for (i, o) in offsets[1..].iter().enumerate() {
+            let Some(cur) = o.to_usize() else {
+                return Err(VolasError::Value(
+                    "string offsets outside data buffer".into(),
+                ));
+            };
+            if cur < prev {
+                return Err(VolasError::Value(
+                    "string offsets are not monotonic".into(),
+                ));
+            }
+            if a.is_valid(i) {
+                total += (cur - prev) as u128;
+            }
+            prev = cur;
+        }
+        return Ok(total);
     }
     if offsets.windows(2).any(|w| w[0] > w[1]) {
-        return Err(ArrowError::InvalidArgumentError("string offsets are not monotonic".into()));
+        return Err(VolasError::Value(
+            "string offsets are not monotonic".into(),
+        ));
     }
-    Ok((0..s.len()).filter_map(|i| cell(s, i)).filter(|(a, i)| a.is_valid(*i)).map(|(a, i)| {
-        let offsets = a.as_string::<O>().value_offsets();
-        (offsets[i + 1].as_usize() - offsets[i].as_usize()) as u128
-    }).sum())
+    Ok((0..s.len())
+        .filter_map(|i| cell(s, i))
+        .filter(|(a, i)| a.is_valid(*i))
+        .map(|(a, i)| {
+            let offsets = a.as_string::<O>().value_offsets();
+            (offsets[i + 1].as_usize() - offsets[i].as_usize()) as u128
+        })
+        .sum())
 }
 
 enum Values {
@@ -366,71 +572,37 @@ enum Values {
 pub(crate) struct Writer {
     values: Values,
     validity: Option<ValidityBuilder>,
+    mode: FloatNaNMode,
 }
 
 impl Writer {
-    pub(crate) fn copy(&mut self, src: &ArrayRef) -> Result<(), ArrowError> {
-        let dictionary = matches!(src.data_type(), DataType::Dictionary(..));
-        macro_rules! values {
-            ($out:ident, $ty:ty, $f:expr, $missing:expr) => {{
-                $out.extend((0..src.len()).map(|i| match cell(src, i) {
-                    Some((a, i)) => ($f)(a.as_primitive::<$ty>(), i),
-                    None => $missing,
-                }));
-            }};
-        }
+    pub(crate) fn copy(&mut self, src: &ArrayRef) -> Result<()> {
         macro_rules! native {
-            ($out:ident, $ty:ty) => {{
-                if dictionary {
-                    values!($out, $ty, |a: &arrow_array::PrimitiveArray<$ty>, i| a.value(i), 0);
-                } else {
+            ($out:ident, $ty:ty, $n:literal, $decode:expr, $zero:expr) => {{
+                if src.null_count() == 0 && !matches!(src.data_type(), DataType::Dictionary(..)) {
                     $out.extend_from_slice(src.as_primitive::<$ty>().values());
-                }
-            }};
-        }
-        macro_rules! float {
-            ($out:ident, $ty:ty, $nan:expr) => {{
-                if dictionary {
-                    $out.extend((0..src.len()).map(|i| match cell(src, i) {
-                        Some((a, i)) if a.is_valid(i) => a.as_primitive::<$ty>().value(i),
-                        _ => $nan,
-                    }));
                 } else {
-                    let a = src.as_primitive::<$ty>();
-                    if a.nulls().is_none() {
-                        $out.extend_from_slice(a.values());
-                    } else {
-                        $out.extend((0..a.len()).map(|i| if a.is_null(i) { $nan } else { a.value(i) }));
-                    }
+                    copy_present($out, src, $zero, |leaf| leaf.primitive::<$ty, $n>($decode))?;
                 }
             }};
         }
         match &mut self.values {
-            Values::F64(out) => float!(out, Float64Type, f64::NAN),
-            Values::F32(out) => float!(out, Float32Type, f32::NAN),
-            Values::I64(out, IntegerSource::Signed64) => native!(out, Int64Type),
-            Values::I32(out) => native!(out, Int32Type),
-            Values::I64(out, width) => {
-                for i in 0..src.len() {
-                    out.push(match cell(src, i) {
-                        Some((a, i)) => width.read(Leaf::Validated(a, i), || a.is_valid(i))?,
-                        None => 0,
-                    });
-                }
+            Values::F64(out) => native!(out, Float64Type, 8, f64::from_ne_bytes, 0.0),
+            Values::F32(out) => native!(out, Float32Type, 4, f32::from_ne_bytes, 0.0),
+            Values::I64(out, IntegerSource::Signed64) => {
+                native!(out, Int64Type, 8, i64::from_ne_bytes, 0)
             }
-            Values::Bool(out) => {
-                if dictionary {
-                    out.extend((0..src.len()).map(|i| cell(src, i).is_some_and(|(a, i)| a.as_boolean().value(i))));
-                } else {
-                    out.extend(src.as_boolean().values().iter());
-                }
+            Values::I32(out) => native!(out, Int32Type, 4, i32::from_ne_bytes, 0),
+            Values::I64(out, width) => copy_present(out, src, 0, |leaf| width.read(leaf))?,
+            Values::Bool(out) => copy_present(out, src, false, |leaf| leaf.boolean())?,
+            Values::Instant(out, unit) => copy_present(out, src, 0, |leaf| unit.read(leaf))?,
+            Values::Decimal128(out, scale) => {
+                copy_present(out, src, 0.0, |leaf| decimal128(leaf, *scale))?
             }
-            Values::Instant(out, unit) => {
-                copy_present(out, src, datetime::NAT, |leaf| unit.read(leaf))?;
+            Values::Decimal256(out, scale) => {
+                copy_present(out, src, 0.0, |leaf| decimal256(leaf, *scale))?
             }
-            Values::Decimal128(out, scale) => copy_present(out, src, f64::NAN, |leaf| decimal128(leaf, *scale))?,
-            Values::Decimal256(out, scale) => copy_present(out, src, f64::NAN, |leaf| decimal256(leaf, *scale))?,
-            Values::Null(out) => out.resize(out.len() + src.len(), f64::NAN),
+            Values::Null(out) => out.resize(out.len() + src.len(), 0.0),
             Values::Text(out, TextSource::Utf8) => strings::<i32>(out, src)?,
             Values::Text(out, TextSource::LargeUtf8) => strings::<i64>(out, src)?,
             Values::Text(out, TextSource::View) => {
@@ -443,31 +615,41 @@ impl Writer {
             }
         }
         if let Some(validity) = &mut self.validity {
-            validity.extend((0..src.len()).map(|i| valid(src, i)));
+            validity.extend((0..src.len()).map(|i| present(src, i, self.mode)));
         }
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Column {
-        let validity = self.validity.map_or_else(Validity::dense, ValidityBuilder::finish);
+    pub(crate) fn finish(self) -> volas_core::Result<Column> {
+        let validity = self
+            .validity
+            .map_or_else(Validity::dense, ValidityBuilder::finish);
         // Values and validity always advance by the same number of rows, from one plan.
         match self.values {
-            Values::F64(out) | Values::Null(out) | Values::Decimal128(out, _) | Values::Decimal256(out, _) => {
-                Column::from_f64_buffer(Buffer::from_vec(out))
+            Values::F64(out)
+            | Values::Null(out)
+            | Values::Decimal128(out, _)
+            | Values::Decimal256(out, _) => {
+                Column::from_f64_buffer(Buffer::from_vec(out), validity)
             }
-            Values::F32(out) => Column::from_f32_buffer(Buffer::from_vec(out)),
-            Values::Instant(out, _) => Column::from_datetime_buffer(Buffer::from_vec(out)),
-            Values::I64(out, _) => Column::from_i64_buffer(Buffer::from_vec(out), validity).expect("planned validity"),
-            Values::I32(out) => Column::from_i32_buffer(Buffer::from_vec(out), validity).expect("planned validity"),
-            Values::Bool(out) => Column::from_bool_buffer(Buffer::from_vec(out), validity).expect("planned validity"),
-            Values::Text(out, _) => Column::from_str_buffer(out.finish(), validity).expect("planned validity"),
+            Values::F32(out) => Column::from_f32_buffer(Buffer::from_vec(out), validity),
+            Values::Instant(out, _) => {
+                Column::from_datetime_buffer(Buffer::from_vec(out), validity)
+            }
+            Values::I64(out, _) => Column::from_i64_buffer(Buffer::from_vec(out), validity),
+            Values::I32(out) => Column::from_i32_buffer(Buffer::from_vec(out), validity),
+            Values::Bool(out) => Column::from_bool_buffer(Buffer::from_vec(out), validity),
+            Values::Text(out, _) => Column::from_str_buffer(out.finish(), validity),
         }
     }
 }
 
 fn copy_present<T: Copy>(
-    out: &mut Vec<T>, src: &ArrayRef, missing: T, mut read: impl FnMut(Leaf<'_>) -> Result<T, ArrowError>,
-) -> Result<(), ArrowError> {
+    out: &mut Vec<T>,
+    src: &ArrayRef,
+    missing: T,
+    mut read: impl FnMut(Leaf<'_>) -> Result<T>,
+) -> Result<()> {
     for i in 0..src.len() {
         out.push(match cell(src, i).filter(|(a, i)| a.is_valid(*i)) {
             Some((a, i)) => read(Leaf::Validated(a, i))?,
@@ -477,44 +659,71 @@ fn copy_present<T: Copy>(
     Ok(())
 }
 
-fn addressable_text(len: usize, bytes: u128) -> Result<usize, ArrowError> {
-    usize::try_from(bytes)
-        .map_err(|_| ArrowError::MemoryError(format!("cannot reserve {len} strings of {bytes} bytes: past the address space")))
+fn addressable_text(bytes: u128) -> Result<usize> {
+    usize::try_from(bytes).map_err(|_| volas_core::materialization::capacity_overflow("Arrow string payload"))
+}
+
+/// A UInt64 comparison probe preserves the unsigned value and ignores masked payloads.
+pub(crate) fn uint64_probe_at(data: &ArrayData, row: usize) -> Result<Option<u64>> {
+    let Some((leaf, index)) = align::leaf_row(data, row)? else {
+        return Ok(None);
+    };
+    let leaf = Leaf::Bytes(leaf, index);
+    if !leaf.present(FloatNaNMode::Preserve)? {
+        return Ok(None);
+    }
+    leaf.primitive::<UInt64Type, 8>(u64::from_ne_bytes).map(Some)
 }
 
 /// Offsets were checked during planning. Validate each present value's UTF-8 as it is copied.
 #[inline(never)]
-fn strings<O: OffsetSizeTrait>(out: &mut StrBufferBuilder, src: &ArrayRef) -> Result<(), ArrowError> {
-    let value = |s, i| -> Result<&str, ArrowError> {
-        let Some((a, i)) = cell(s, i) else { return Ok(""); };
-        if a.is_null(i) { return Ok(""); }
+fn strings<O: OffsetSizeTrait>(
+    out: &mut StrBufferBuilder,
+    src: &ArrayRef,
+) -> Result<()> {
+    let value = |s, i| -> Result<&str> {
+        let Some((a, i)) = cell(s, i) else {
+            return Ok("");
+        };
+        if a.is_null(i) {
+            return Ok("");
+        }
         let a = a.as_string::<O>();
         let offsets = a.value_offsets();
         let bytes = &a.value_data()[offsets[i].as_usize()..offsets[i + 1].as_usize()];
         std::str::from_utf8(bytes).map_err(|e| {
-            ArrowError::InvalidArgumentError(format!("invalid string buffer: invalid UTF-8: {e}"))
+            VolasError::Value(format!("invalid string buffer: invalid UTF-8: {e}"))
         })
     };
-    for i in 0..src.len() { out.push(value(src, i)?); }
+    for i in 0..src.len() {
+        out.push(value(src, i)?);
+    }
     Ok(())
+}
+
+fn null_allocation_error(rows: usize, error: VolasError) -> VolasError {
+    error.map_message(|m| format!("cannot hold {rows} missing values: {m}"))
 }
 
 #[cfg(test)]
 mod tests {
     use arrow_array::{Array, LargeStringArray, StringArray};
-    use arrow_schema::ArrowError;
+    use volas_core::VolasError;
 
     use super::{Imported, Owned};
 
     #[test]
     fn offset_text_planning_rejects_a_chunk_without_readable_offsets() {
-        for data in [StringArray::from(vec!["text"]).to_data(), LargeStringArray::from(vec!["text"]).to_data()] {
+        for data in [
+            StringArray::from(vec!["text"]).to_data(),
+            LargeStringArray::from(vec!["text"]).to_data(),
+        ] {
             let dtype = data.data_type().clone();
             // Exercise the planner boundary independently of the current alignment rules.
             let chunk = Imported::Unaligned { data, copies: 0 };
             assert!(matches!(
-                Owned::plan(&dtype, chunk.len(), std::iter::once(&chunk)),
-                Err(ArrowError::InvalidArgumentError(message)) if message == "string offsets must be aligned"
+                Owned::plan(&dtype, chunk.len(), std::iter::once(&chunk), volas_core::FloatNaNMode::Preserve),
+                Err(VolasError::Value(message)) if message == "string offsets must be aligned"
             ));
         }
     }
@@ -522,7 +731,35 @@ mod tests {
     #[test]
     fn a_text_past_the_address_space_is_refused_before_any_reservation() {
         let past = usize::MAX as u128 + 1;
-        let error = super::addressable_text(1, past).unwrap_err().to_string();
-        assert!(error.contains(&format!("cannot reserve 1 strings of {past} bytes: past the address space")), "{error}");
+        let error = super::addressable_text(past).unwrap_err();
+        assert!(matches!(error, VolasError::Overflow(message)
+            if message == "cannot reserve Arrow string payload: capacity overflow"));
+    }
+
+    #[test]
+    fn decimal_past_float_range_returns_volas_overflow() {
+        for mantissa in [
+            arrow_buffer::i256::from_i128(1),
+            arrow_buffer::i256::from_parts(0, 1),
+        ] {
+            let err = super::decimal_f64(mantissa, -400).unwrap_err();
+            assert!(matches!(
+                err,
+                VolasError::Overflow(msg) if msg.contains("past the float range")
+            ));
+        }
+    }
+
+    #[test]
+    fn null_column_allocation_error_has_no_display_variant_prefix() {
+        let err = super::null_allocation_error(
+            64,
+            VolasError::Memory("cannot allocate 512 bytes".into()),
+        );
+        let VolasError::Memory(msg) = err else {
+            panic!("expected VolasError::Memory, got {err:?}");
+        };
+        assert!(msg.contains("cannot hold 64 missing values:"), "{msg}");
+        assert!(!msg.contains("memory error:"), "{msg}");
     }
 }

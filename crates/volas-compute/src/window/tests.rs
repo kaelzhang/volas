@@ -1,5 +1,117 @@
 use super::*;
 
+type Values = volas_core::Result<Vec<f64>>;
+
+fn unpack(output: Column) -> Vec<f64> {
+    (0..output.len()).map(|row| if output.is_valid(row) { output.get_f64(row) } else { f64::NAN }).collect()
+}
+
+fn trailing(
+    data: &[f64], other: Option<&[f64]>, window: usize, minimum: usize, metric: WindowMetric,
+) -> Values {
+    validate_window(window, minimum)?;
+    if let Some(other) = other { validate_pair(data, other)?; }
+    let data = Column::f64(data.to_vec());
+    let other = other.map(|values| Column::f64(values.to_vec()));
+    let request = WindowRequest::Trailing {
+        window, min_periods: minimum, center: false, metric,
+        options: ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() },
+    };
+    Ok(unpack(request.run(&data, other.as_ref(), &mut MemoryBudget::host_default()).unwrap()))
+}
+
+macro_rules! trailing_fixture {
+    ($name:ident, $metric:expr $(, $param:ident: $type:ty)*) => {
+        fn $name(data: &[f64], window: usize, min: usize, $($param: $type),*) -> Values {
+            trailing(data, None, window, min, $metric)
+        }
+    };
+}
+
+trailing_fixture!(skew, WindowMetric::Skew);
+trailing_fixture!(kurt, WindowMetric::Kurt);
+trailing_fixture!(mode, WindowMetric::Mode);
+#[cfg(volas_test_work)]
+trailing_fixture!(median, WindowMetric::Median);
+trailing_fixture!(dev, WindowMetric::Dev);
+trailing_fixture!(var, WindowMetric::Var(ddof), ddof: usize);
+trailing_fixture!(std, WindowMetric::Std(ddof), ddof: usize);
+#[cfg(volas_test_work)]
+trailing_fixture!(quantile, WindowMetric::Quantile { q, interpolation }, q: f64, interpolation: QuantileInterpolation);
+trailing_fixture!(rank, WindowMetric::Rank { method, ascending, pct }, method: RankMethod, ascending: bool, pct: bool);
+
+fn cov(data: &[f64], other: &[f64], window: usize, min: usize, ddof: usize) -> Values {
+    trailing(data, Some(other), window, min, WindowMetric::Cov(ddof))
+}
+
+fn corr(data: &[f64], other: &[f64], window: usize, min: usize) -> Values {
+    trailing(data, Some(other), window, min, WindowMetric::Corr)
+}
+
+fn weighted(
+    x: &[f64], y: Option<&[f64]>, alpha: f64, adjust: bool, ignore_gaps: bool,
+    minimum: usize, metric: EwmMetric,
+) -> Values {
+    validate_alpha(alpha)?;
+    if let Some(y) = y { validate_pair(x, y)?; }
+    let x = Column::f64(x.to_vec());
+    let y = y.map(|values| Column::f64(values.to_vec()));
+    let clock = if ignore_gaps { Clock::Observations } else { Clock::Positions };
+    let request = WindowRequest::Ewm { alpha, adjust, clock, min_periods: minimum, metric, nan_policy: NanPolicy::Omit };
+    Ok(unpack(request.run(&x, y.as_ref(), &mut MemoryBudget::host_default()).unwrap()))
+}
+
+fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore: bool, min: usize) -> Values {
+    weighted(data, None, alpha, adjust, ignore, min, EwmMetric::Mean)
+}
+
+fn ewm_var(data: &[f64], alpha: f64, adjust: bool, ignore: bool, bias: bool, min: usize) -> Values {
+    weighted(data, None, alpha, adjust, ignore, min, EwmMetric::Var { bias })
+}
+
+fn ewm_std(data: &[f64], alpha: f64, adjust: bool, ignore: bool, bias: bool, min: usize) -> Values {
+    weighted(data, None, alpha, adjust, ignore, min, EwmMetric::Std { bias })
+}
+
+fn ewm_cov(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore: bool, bias: bool, min: usize) -> Values {
+    weighted(x, Some(y), alpha, adjust, ignore, min, EwmMetric::Cov { bias })
+}
+
+fn ewm_corr(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore: bool, min: usize) -> Values {
+    weighted(x, Some(y), alpha, adjust, ignore, min, EwmMetric::Corr)
+}
+
+/// Independent direct-window oracle used by the higher-moment tests.
+fn per_window(
+    data: &[f64],
+    window: usize,
+    min_periods: usize,
+    mut f: impl FnMut(&[f64]) -> f64,
+) -> Vec<f64> {
+    let n = data.len();
+    let mut out = vec![f64::NAN; n];
+    let mut buf: Vec<f64> = Vec::with_capacity(window.min(n));
+    for i in 0..n {
+        buf.clear();
+        #[cfg(volas_test_work)]
+        count_statistic_work(i + 1 - win_start(i, window));
+        for &x in &data[win_start(i, window)..=i] {
+            if !x.is_nan() {
+                buf.push(x);
+            }
+        }
+        if buf.len() >= min_periods.max(1) {
+            out[i] = f(&buf);
+        }
+    }
+    out
+}
+
+/// The window mean including its quotient residual, in the rows' binary units.
+fn window_center(rows: &[f64]) -> Center {
+    try_window_center(rows, &volas_numeric::SpillBudget::new(1 << 20)).expect("ordinary window expansion can grow")
+}
+
 /// The pre-slide evaluation: gather the present rows and compute their mean
 /// directly before reducing central powers in source row order. A window whose mean
 /// square deviation is outside `[2⁻²⁴⁰, 2²⁴⁰]` — its higher powers may have left the
@@ -40,14 +152,14 @@ fn direct_moment(data: &[f64], p: usize, min: usize, kurtosis: bool) -> Vec<f64>
             if trusted {
                 return value;
             }
-            return volas_numeric::moments::skew_present(b);
+            return volas_numeric::moments::try_skew(b, &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
         }
         let scale = volas_numeric::moments::sample_scale(b.iter().copied());
         let (value, _, trusted) = moment(&b.iter().map(|x| x / scale).collect::<Vec<_>>());
         if trusted {
             value
         } else {
-            volas_numeric::moments::skew_present(b)
+            volas_numeric::moments::try_skew(b, &volas_numeric::SpillBudget::new(1 << 20)).unwrap()
         }
     })
 }
@@ -96,7 +208,11 @@ fn sliding_moments_match_direct_windows_bit_for_bit() {
         for p in [0, 1, 2, 3, 4, 20, 200, usize::MAX] {
             for min in [0, 1, 3, 20] {
                 if p == 0 || min > p {
-                    let err = if p == 0 { WindowError::Window } else { WindowError::MinPeriods };
+                    let err: volas_core::VolasError = if p == 0 {
+                        WindowError::Window.into()
+                    } else {
+                        WindowError::MinPeriods.into()
+                    };
                     assert_eq!(skew(&data, p, min), Err(err.clone()));
                     assert_eq!(kurt(&data, p, min), Err(err));
                     continue;
@@ -123,7 +239,7 @@ fn sliding_moments_match_direct_windows_bit_for_bit() {
 
 #[test]
 fn recursive_ewm_keeps_constants_exact_and_uses_com_one_gap_weights() {
-    let data = [1.0, f64::NAN, f64::INFINITY, 1.0, f64::NAN, 3.0];
+    let mut data = [1.0, f64::NAN, f64::NAN, 1.0, f64::NAN, 3.0];
     let actual = ewm_mean(&data, 0.5, false, false, 0).unwrap();
     for (actual, expected) in actual.into_iter().zip([1.0_f64, 1.0, 1.0, 1.0, 1.0, 2.5]) {
         assert_eq!(actual.to_bits(), expected.to_bits());
@@ -133,11 +249,21 @@ fn recursive_ewm_keeps_constants_exact_and_uses_com_one_gap_weights() {
     for (actual, expected) in actual.into_iter().zip([1.0_f64, 1.0, 1.0, 1.0, 1.0, 2.0]) {
         assert_eq!(actual.to_bits(), expected.to_bits());
     }
+    assert_eq!(ewm_mean(&[1.0, f64::NAN, f64::NAN, 3.0], 0.5, false, false, 0).unwrap()[3], 2.75);
+    data[2] = f64::INFINITY;
+    for ignore in [false, true] {
+        let actual = ewm_mean(&data, 0.5, false, ignore, 0).unwrap();
+        assert_eq!(&actual[..2], &[1.0, 1.0]);
+        assert_eq!(&actual[2..], &[f64::INFINITY; 4]);
+    }
 }
 
+#[cfg(volas_test_work)]
 use volas_numeric::exact::work::measure_statistic_work;
+#[cfg(volas_test_work)]
 pub(super) use volas_numeric::exact::work::count_statistic_work;
 
+#[cfg(volas_test_work)]
 fn bounded_window_work(
     operation: impl Fn(&[f64], &[f64], usize) -> Vec<f64>,
     budget_per_row: usize,
@@ -158,6 +284,7 @@ fn bounded_window_work(
 
 macro_rules! complexity {
     ($name:ident, $budget:literal, $operation:expr) => {
+        #[cfg(volas_test_work)]
         #[test]
         fn $name() {
             bounded_window_work($operation, $budget);
@@ -171,8 +298,8 @@ complexity!(linear_cov_work, 20, |x, y, w| cov(x, y, w, 4, 1).unwrap());
 complexity!(linear_corr_work, 20, |x, y, w| corr(x, y, w, 4).unwrap());
 complexity!(logarithmic_dev_work, 160, |x, _, w| dev(x, w, 4).unwrap());
 complexity!(logarithmic_median_work, 160, |x, _, w| median(x, w, 4).unwrap());
-complexity!(logarithmic_quantile_work, 160, |x, _, w| quantile(x, w, 4, 0.95, "linear").unwrap());
-complexity!(logarithmic_rank_work, 160, |x, _, w| rank(x, w, 4, "average", true, true).unwrap());
+complexity!(logarithmic_quantile_work, 160, |x, _, w| quantile(x, w, 4, 0.95, QuantileInterpolation::Linear).unwrap());
+complexity!(logarithmic_rank_work, 160, |x, _, w| rank(x, w, 4, RankMethod::Average, true, true).unwrap());
 complexity!(logarithmic_mode_work, 160, |x, _, w| mode(x, w, 4).unwrap());
 
 #[test]
@@ -183,7 +310,7 @@ fn zero_cross_moment_needs_recovery() {
     for window in [6, usize::MAX] {
         assert_eq!(cov(&x, &y, window, 1, 1).unwrap()[5], 0.4);
     }
-    assert_eq!(volas_numeric::moments::cov(&x, &y, 1), 0.4);
+    assert_eq!(volas_numeric::moments::try_cov(&x, &y, 1, &volas_numeric::SpillBudget::new(1 << 20)).unwrap(), 0.4);
 }
 
 #[test]
@@ -320,8 +447,17 @@ fn long_pairwise_windows_recover_the_scale_and_remove_missing_pairs() {
             assert_eq!(got.to_bits(), volas_numeric::ieee::shift(original, 610).to_bits());
         }
         let got = corr(&scaled, &y, window, 4).unwrap();
-        for &got in &got[3..] {
-            assert!((got - 1.0).abs() < 2e-15);
+        for (row, &got) in got.iter().enumerate().skip(3) {
+            if row >= 255 && row - 255 < window {
+                assert!(got.is_nan(), "row {row}, window {window}");
+            } else {
+                assert!((got - 1.0).abs() < 2e-15);
+            }
+        }
+        let mut omitted = y.clone();
+        omitted[255] = f64::NAN;
+        for &value in &corr(&scaled, &omitted, window, 4).unwrap()[3..] {
+            assert!((value - 1.0).abs() < 2e-15);
         }
     }
 
@@ -379,7 +515,7 @@ fn ordered_windows_include_the_largest_key_and_keep_only_the_live_overlap() {
     let data: Vec<_> = (0..600).map(|i| {
         if i == 254 { f64::NAN } else { (i % 4) as f64 }
     }).collect();
-    let ranks = rank(&data, 4, 1, "max", true, false).unwrap();
+    let ranks = rank(&data, 4, 1, RankMethod::Max, true, false).unwrap();
     assert_eq!(ranks[255], 3.0);
     assert_eq!(ranks[259], 4.0);
     assert_eq!(ranks[599], 4.0);
@@ -435,6 +571,7 @@ fn long_higher_moments_are_scale_invariant_across_exponent_range() {
     }
 }
 
+#[cfg(volas_test_work)]
 #[test]
 fn wide_span_sliding_moments_stay_within_linear_window_work() {
     const N: usize = 320;
@@ -528,14 +665,14 @@ fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
         );
 
         let got_corr = corr(&xs, &ys, W, W).unwrap()[W - 1];
-        let ref_corr = volas_numeric::moments::corr(&xs, &ys);
+        let ref_corr = volas_numeric::moments::try_corr(&xs, &ys, &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
         assert!(
             (got_corr - ref_corr).abs() <= 1e-12,
             "{label} corr: {got_corr} vs {ref_corr}"
         );
 
         let got_cov = cov(&xs, &ys, W, W, 1).unwrap()[W - 1];
-        let ref_cov = volas_numeric::moments::cov(&xs, &ys, 1);
+        let ref_cov = volas_numeric::moments::try_cov(&xs, &ys, 1, &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
         assert!(
             (got_cov - ref_cov).abs() <= 1e-12 * ref_cov.abs().max(1.0),
             "{label} cov: {got_cov} vs {ref_cov}"
@@ -552,12 +689,13 @@ fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
         })
         .collect();
     symmetric[W - 1] = 1.0;
-    let mut p1 = volas_numeric::wide::WideSum::default();
-    let mut p2 = volas_numeric::wide::WideSum::default();
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
+    let mut p1 = volas_numeric::wide::WideExpansion::with_budget(&budget);
+    let mut p2 = volas_numeric::wide::WideExpansion::with_budget(&budget);
     for &v in &symmetric {
         let w = volas_numeric::wide::Wide::of(v);
-        p1.add(w);
-        p2.add_float_product(w, w);
+        p1.try_add(w).unwrap();
+        p2.try_add_float_product(w, w).unwrap();
     }
     assert!(p1.word_count() <= 3 && p2.word_count() > volas_numeric::wide::WideSum::INLINE_WORDS);
     let ref_kurt = direct_moment(&symmetric, W, W, true)[W - 1];
@@ -590,7 +728,7 @@ fn skew_cancellation_matches_across_direct_rows_boundary_and_extreme_scales() {
         padded.extend_from_slice(&xs);
         let direct_val = skew(&xs, 3, 3).unwrap()[2];
         let sliding_val = skew(&padded, 300, 3).unwrap()[299];
-        let whole_val = volas_numeric::moments::skew(&xs);
+        let whole_val = volas_numeric::moments::try_skew(&xs, &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
         assert_eq!(direct_val.to_bits(), sliding_val.to_bits(), "xs={xs:?}: direct={direct_val:e} sliding={sliding_val:e}");
         assert_eq!(whole_val.to_bits(), sliding_val.to_bits(), "xs={xs:?}: whole={whole_val:e} sliding={sliding_val:e}");
     }

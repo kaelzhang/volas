@@ -3,6 +3,8 @@
 //! fallibly, so that refusal is an import error, never an abort. The allocator here
 //! refuses requests of one exact size, as a host refuses the one allocation that
 //! crosses what it holds; the inputs are built before it is armed.
+#[path = "support/ffi_helpers.rs"]
+mod ffi_helpers;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -15,7 +17,8 @@ use arrow_array::{
 };
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_buffer::{Buffer, ScalarBuffer};
-use volas_arrow::{frame_from_c_stream_with, ImportOptions};
+use volas_arrow::ImportOptions;
+use ffi_helpers::frame_from_c_stream_with;
 
 thread_local! {
     static REFUSED: Cell<usize> = const { Cell::new(0) };
@@ -74,7 +77,7 @@ fn present(i: usize) -> bool {
 /// Import `column` while a request of `size` bytes is refused: the import's error.
 fn refused_import(column: ArrayRef, copy: bool, size: usize) -> String {
     REFUSED.with(|refused| refused.set(size));
-    let imported = volas_arrow::column_from_arrow_with(&column, ImportOptions { copy, max_bytes: None });
+    let imported = ffi_helpers::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None });
     REFUSED.with(|refused| refused.set(0));
     let error = imported.unwrap_err().to_string();
     assert!(error.contains(&format!("cannot reserve {}", if size == MASK { MASK / 8 } else { LEN })), "{error}");
@@ -91,8 +94,12 @@ fn dictionary(values: ArrayRef) -> ArrayRef {
 
 #[test]
 fn refused_float_values() {
-    refused_import(Arc::new((0..LEN).map(|i| present(i).then_some(i as f64)).collect::<Float64Array>()), false, 8 * LEN);
-    refused_import(Arc::new((0..LEN).map(|i| present(i).then_some(i as f32)).collect::<Float32Array>()), false, 4 * LEN);
+    let f64s = || Arc::new((0..LEN).map(|i| present(i).then_some(i as f64)).collect::<Float64Array>()) as ArrayRef;
+    let f32s = || Arc::new((0..LEN).map(|i| present(i).then_some(i as f32)).collect::<Float32Array>()) as ArrayRef;
+    refused_import(f64s(), true, 8 * LEN);
+    refused_import(f32s(), true, 4 * LEN);
+    refused_import(f64s(), false, MASK);
+    refused_import(f32s(), false, MASK);
     refused_import(dictionary(Arc::new(Float64Array::from(vec![1.0, 2.0]))), false, 8 * LEN);
 }
 
@@ -186,7 +193,7 @@ fn import_two_batches(max_bytes: u64) -> (String, (usize, bool)) {
     DESTINATION.set(Some((0, false)));
     // SAFETY: this test owns the fresh stream and its producer buffers are immutable.
     let imported = unsafe {
-        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions {
+        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve,
             copy: true,
             max_bytes: Some(max_bytes),
         })
@@ -198,15 +205,20 @@ fn import_two_batches(max_bytes: u64) -> (String, (usize, bool)) {
 
 #[test]
 fn stream_refusal_reports_the_whole_total_before_allocating_values() {
-    // A 268-byte float destination, a 536-byte integer destination and its 16-byte bitmap.
-    let (error, state_at_release) = import_two_batches(819);
-    assert!(error.contains("would materialize 820 bytes, over max_bytes=819"), "{error}");
+    // Both columns are dense. The 268-byte float destination and the 536-byte integer
+    // destination must be admitted together before any value allocation or conversion.
+    let peak = 804 + (ffi_helpers::stream_directory_bytes(2, 2, 2)
+        + ffi_helpers::stream_schema_bytes(&["price", "volume"], true, 0)) as u64;
+    let (error, state_at_release) = import_two_batches(peak - 1);
+    assert!(error.contains(&format!("would materialize {peak} bytes, over max_bytes={}", peak - 1)), "{error}");
     assert_eq!(state_at_release, (0, false));
 }
 
 #[test]
 fn stream_releases_the_first_batch_before_copying_the_second() {
-    let (error, (address, live)) = import_two_batches(820);
+    let peak = 804 + (ffi_helpers::stream_directory_bytes(2, 2, 2)
+        + ffi_helpers::stream_schema_bytes(&["price", "volume"], true, 0)) as u64;
+    let (error, (address, live)) = import_two_batches(peak);
     assert!(error.contains("exceeds i64::MAX"), "{error}");
     assert_ne!(address, 0, "the admitted value buffers were reserved");
     assert!(live, "the first producer batch was held until the later conversion failed");
@@ -231,12 +243,15 @@ fn refused_plan_bookkeeping_is_a_memory_error_within_budget() {
     REFUSED.set(9 * audit_entry_bytes);
     // SAFETY: a fresh stream over valid, immutable arrays.
     let imported = unsafe {
-        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions {
+        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve,
             copy: true,
-            max_bytes: Some(80),
+            max_bytes: Some(80 + (ffi_helpers::stream_directory_bytes(1, 1, 10)
+                + ffi_helpers::stream_schema_bytes(
+                    &["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9"], true, 0,
+                )) as u64),
         })
     };
     REFUSED.set(0);
     let error = imported.unwrap_err().to_string();
-    assert!(error.contains("cannot reserve 0 Arrow import"), "{error}");
+    assert!(error.contains("cannot reserve 1 Arrow import"), "{error}");
 }

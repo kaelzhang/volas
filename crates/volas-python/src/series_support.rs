@@ -1,29 +1,95 @@
 //! Free helpers backing the Series surface (arith / compare / logical
 //! resolution, the typed-scalar fill, slicing, and small constructors).
 
-use volas_core::ColumnView;
-use volas_core::column::selection::{Keep, Replacement, Selection, selection_peak_bytes};
+use volas_core::column::selection::{Keep, Replacement, Selection};
 use volas_core::materialization::MemoryBudget;
-use std::sync::Arc;
+use volas_core::ColumnView;
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PySlice, PyString};
-use volas_core::{
-    ArithOp, BinOp, BoolOp, CmpOp, Column, DType, Index, Operand, Series,
-};
+use volas_core::{ArithOp, BinOp, BoolOp, CmpOp, Column, DType, Index, Operand, Series};
 
-#[allow(unused_imports)]
-use crate::*;
+use crate::cell_scalar::CellScalar;
+use crate::coerce::pyany_to_column_named_in;
+use crate::convert::{borrowed, index_integer, slice_indices};
+use crate::errors::pyerr;
+use crate::series::PySeries;
 
-pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<PySeries> {
-    let len = s.len();
-    let info = slice_indices(slice, len)?;
-    let positions = crate::frame_index::positional_slice(&info).positions()?;
-    let index = Arc::new(s.index().take(&positions).map_err(pyerr)?);
-    let data = s.data().take(&positions).map_err(pyerr)?;
+pub(crate) type AliasSnapshot<T> = (Option<Py<T>>, Option<Py<T>>);
+
+/// Snapshot `key` / `value` when either aliases `slf` before taking an exclusive
+/// mutable borrow of `slf` for `__setitem__`.
+pub(crate) fn snapshot_self_alias<'py, T>(
+    slf: &Bound<'py, T>,
+    key: &Bound<'py, PyAny>,
+    value: &Bound<'py, PyAny>,
+    copy: impl Fn(&T) -> PyResult<T>,
+) -> PyResult<AliasSnapshot<T>>
+where
+    T: pyo3::PyClass + Into<pyo3::PyClassInitializer<T>>,
+{
+    let py = slf.py();
+    let own_key = if slf.as_any().is(key) {
+        Some(Py::new(py, copy(&*slf.try_borrow()?)?)?)
+    } else {
+        None
+    };
+    let own_value = if slf.as_any().is(value) {
+        Some(match &own_key {
+            Some(c) => c.clone_ref(py),
+            None => Py::new(py, copy(&*slf.try_borrow()?)?)?,
+        })
+    } else {
+        None
+    };
+    Ok((own_key, own_value))
+}
+
+pub(crate) fn slice_series(
+    s: &Series, slice: &Bound<'_, PySlice>, budget: &mut MemoryBudget,
+) -> PyResult<PySeries> {
+    let info = slice_indices(slice, s.len())?;
+    select_series_in(s, crate::frame_index::positional_slice(&info), budget)
+}
+
+pub(crate) fn select_series_in(
+    series: &Series, rows: crate::frame_derive::RowSel, budget: &mut MemoryBudget,
+) -> PyResult<PySeries> {
+    use crate::frame_derive::RowSel;
+
+    if let RowSel::Stride(stride) = &rows {
+        let source = series_frame(series)?;
+        if let Some((start, end)) = rows.selection().contiguous_range() {
+            let frame = source.slice_rows_in_budget(start, end, volas_core::SliceMode::ReadOnly, budget)
+                .map_err(pyerr)?;
+            return series_from_frame(series, &frame);
+        }
+        let frame = source.take_data_stride_in_budget(*stride, budget).map_err(pyerr)?;
+        return series_from_frame(series, &frame);
+    }
+    let positions = rows.checked_positions(budget)?;
+    let mut scope = budget.scope();
+    crate::frame_index::fund_positions(&positions, "selected row positions", &mut scope)?;
+    gather_series_in(series, &positions, &mut scope)
+}
+
+/// Gather the data and index together using the table's row materialization owner.
+pub(crate) fn gather_series_in(s: &Series, rows: &[usize], budget: &mut MemoryBudget) -> PyResult<PySeries> {
+    let source = series_frame(s)?;
+    let gathered = source.take_in_budget(rows, budget).map_err(pyerr)?;
+    series_from_frame(s, &gathered)
+}
+
+fn series_frame(series: &Series) -> PyResult<volas_core::DataFrame> {
+    volas_core::DataFrame::new(
+        vec![String::new()], vec![series.data().clone()], Some(series.index().as_ref().clone()),
+    ).map_err(pyerr)
+}
+
+fn series_from_frame(series: &Series, frame: &volas_core::DataFrame) -> PyResult<PySeries> {
     Ok(PySeries {
-        inner: Series::new(s.name().map(str::to_owned), data, index).map_err(pyerr)?,
+        inner: Series::new(series.name().map(str::to_owned), frame.columns()[0].clone(), frame.index().clone())
+            .map_err(pyerr)?,
     })
 }
 
@@ -34,20 +100,22 @@ pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<P
 /// `bool_series + True -> bool`, `int32_series + np.int32(1) -> int32`,
 /// `float32_series + np.float32(1) -> float32`, `int_series + 2 -> int64` and
 /// `+ 2.0 -> float64`, matching pandas / NumPy promotion. Anything else raises.
-pub(crate) fn series_rhs(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Rhs> {
+fn series_rhs(s: &Series, other: &Bound<'_, PyAny>, budget: &mut volas_core::BudgetScope<'_>) -> PyResult<Rhs> {
     if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
         return Ok(Rhs::Column(o.inner.data().clone()));
     }
-    if let Some(values) = array_operand(s, other)? {
+    if let Some(values) = array_operand_in(s, other, budget)? {
         return Ok(Rhs::Column(values));
     }
-    Ok(Rhs::Cell(CellScalar::of(other)?.arithmetic_operand(s.data().dtype())?))
+    let cell = CellScalar::of(other)?.arithmetic_operand(s.data().dtype())?;
+    budget.charge_persistent(1, cell.allocated_bytes(), "arithmetic scalar").map_err(pyerr)?;
+    Ok(Rhs::Cell(cell))
 }
 
 /// The right operand of a Series binary operator: a same-length column, or a
 /// scalar's one typed cell that every row reads in place.
-pub(crate) enum Rhs {
+enum Rhs {
     Column(Column),
     Cell(Column),
 }
@@ -55,31 +123,38 @@ pub(crate) enum Rhs {
 impl Rhs {
     /// Apply `op` with `left` on the left, or on the right when `swap` (the
     /// reflected `__radd__` etc.).
-    fn apply(&self, left: &Column, swap: bool, op: ArithOp) -> PyResult<Column> {
-        match self {
-            Rhs::Column(rhs) if swap => rhs.arith_in_budget(Operand::Column(left), op, &mut host()),
-            Rhs::Column(rhs) => left.arith_in_budget(Operand::Column(rhs), op, &mut host()),
-            Rhs::Cell(cell) => left.arith_in_budget(Operand::Cell { cell, reflected: swap }, op, &mut host()),
-        }
+    fn apply(&self, py: Python<'_>, left: &Column, swap: bool, op: ArithOp, budget: &mut MemoryBudget) -> PyResult<Column> {
+        py.detach(|| match self {
+            Rhs::Column(rhs) if swap => rhs.arith_in_budget(Operand::Column(left), op, budget),
+            Rhs::Column(rhs) => left.arith_in_budget(Operand::Column(rhs), op, budget),
+            Rhs::Cell(cell) => left.arith_in_budget(
+                Operand::Cell {
+                    cell,
+                    reflected: swap,
+                },
+                op,
+                budget,
+            ),
+        })
         .map_err(pyerr)
     }
-}
-
-fn host() -> volas_core::MemoryBudget {
-    volas_core::MemoryBudget::host_default()
 }
 
 /// An array operand of a Series binary operator (arithmetic, comparison, logic) — a
 /// 1-D NumPy array, a list or a tuple — as a column: it has no labels, so it pairs
 /// with the series by position and must have its length (a `ValueError` otherwise).
 /// `None` for any other operand (a scalar, a 0-d array).
-pub(crate) fn array_operand(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
+fn array_operand_in(
+    s: &Series, other: &Bound<'_, PyAny>, scope: &mut volas_core::BudgetScope<'_>,
+) -> PyResult<Option<Column>> {
     if !crate::array_like::is_array(other)? {
         return Ok(None);
     }
-    let values = pyany_to_column(other)?;
+    let values = scope.transient(|budget| pyany_to_column_named_in(other, None, None, budget))?;
+    scope.charge_persistent(values.len(), values.allocated_bytes(), "Series array operand")
+        .map_err(pyerr)?;
     if values.len() != s.len() {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::errors::val_err(format!(
             "operands have different lengths: a Series of {} and an array of {}",
             s.len(),
             values.len()
@@ -107,7 +182,10 @@ pub(crate) fn require_comparable_indexes(a: &Index, b: &Index) -> PyResult<()> {
     if !std::ptr::eq(a, b)
         && matches!((a.kind(), b.kind()), (volas_core::IndexKind::Datetime(..), volas_core::IndexKind::Datetime(..)))
     {
-        a.slice(0, 0).require_aligned(&b.slice(0, 0)).map_err(pyerr)?;
+        a.try_slice(0, 0)
+            .map_err(pyerr)?
+            .require_aligned(&b.try_slice(0, 0).map_err(pyerr)?)
+            .map_err(pyerr)?;
     }
     Ok(())
 }
@@ -121,22 +199,8 @@ pub(crate) fn indexes_equal(a: &Index, b: &Index) -> PyResult<bool> {
 /// Used by the dtype-preserving transforms (the typed Column ops decide dtype).
 pub(crate) fn col_to_series(s: &Series, data: Column) -> PyResult<PySeries> {
     Ok(PySeries {
-        inner: Series::new(s.name().map(str::to_owned), data, Arc::clone(s.index())).map_err(pyerr)?,
-    })
-}
-
-/// The pandas `describe` row labels (the index of a describe result).
-pub(crate) fn describe_labels() -> Vec<String> {
-    ["count", "mean", "std", "min", "25%", "50%", "75%", "max"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
-}
-
-/// A new Bool `Series` carrying `s`'s name and index.
-pub(crate) fn bool_series(s: &Series, out: Vec<bool>) -> PyResult<PySeries> {
-    Ok(PySeries {
-        inner: Series::new(s.name().map(str::to_owned), Column::bool(out), Arc::clone(s.index())).map_err(pyerr)?,
+        inner: Series::new(s.name().map(str::to_owned), data, s.index().clone())
+            .map_err(pyerr)?,
     })
 }
 
@@ -149,81 +213,144 @@ pub(crate) fn series_arith(
     op: BinOp,
     swap: bool,
 ) -> PyResult<PySeries> {
-    col_to_series(s, series_rhs(s, other)?.apply(s.data(), swap, ArithOp::Bin(op))?)
+    series_arith_op(s, other, ArithOp::Bin(op), swap)
 }
 
-/// A Series `/` op (always float). `swap` reflects it (`__rtruediv__`).
+/// A Series `/` op (always float).
 pub(crate) fn series_div(s: &Series, other: &Bound<'_, PyAny>, swap: bool) -> PyResult<PySeries> {
-    col_to_series(s, series_rhs(s, other)?.apply(s.data(), swap, ArithOp::Div)?)
+    series_arith_op(s, other, ArithOp::Div, swap)
 }
 
-/// A Series `//` op (floor division, dtype-preserving). `swap` reflects it
-/// (`__rfloordiv__`).
-pub(crate) fn series_floordiv(s: &Series, other: &Bound<'_, PyAny>, swap: bool) -> PyResult<PySeries> {
-    col_to_series(s, series_rhs(s, other)?.apply(s.data(), swap, ArithOp::FloorDiv)?)
+/// A Series `//` op (floor division, dtype-preserving).
+pub(crate) fn series_floordiv(
+    s: &Series, other: &Bound<'_, PyAny>, swap: bool,
+) -> PyResult<PySeries> {
+    series_arith_op(s, other, ArithOp::FloorDiv, swap)
+}
+
+fn series_arith_op(
+    s: &Series, other: &Bound<'_, PyAny>, op: ArithOp, swap: bool,
+) -> PyResult<PySeries> {
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
+    let rhs = series_rhs(s, other, &mut scope)?;
+    col_to_series(s, rhs.apply(other.py(), s.data(), swap, op, &mut scope)?)
 }
 
 /// Element-wise comparison -> bool Series (positional), dtype-aware via
 /// [`Column::compare`]: `str` / `datetime` / `bool` compare by native value (no f64
-/// funnel), numeric exactly (no float64 round trip). A missing slot follows IEEE (`!=` true, else false).
+/// funnel), numeric exactly (no float64 round trip). Missing slots produce unknown Booleans.
 /// The right operand is built to the left column's dtype (a str scalar for a str
 /// column, a parsed timestamp for a datetime column, a number for a numeric one).
 pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyResult<PySeries> {
-    let out = if let Some(o) = borrowed::<PySeries>(other)? {
+    let mut budget = MemoryBudget::host_default();
+    col_to_series(s, series_cmp_in(s, other, op, &mut budget)?)
+}
+
+pub(crate) fn series_cmp_in(
+    s: &Series, other: &Bound<'_, PyAny>, op: CmpOp, budget: &mut MemoryBudget,
+) -> PyResult<Column> {
+    let py = other.py();
+    let data = s.data();
+    let mut scope = budget.scope();
+    if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
-        s.data().compare(o.inner.data(), op).map_err(pyerr)?
-    } else if let Some(values) = array_operand(s, other)? {
-        s.data().compare(&values, op).map_err(pyerr)?
+        let rhs = o.inner.data().clone();
+        py.detach(|| data.compare_in_budget(Operand::Column(&rhs), op, &mut scope)).map_err(pyerr)
+    } else if let Some(values) = array_operand_in(s, other, &mut scope)? {
+        py.detach(|| data.compare_in_budget(Operand::Column(&values), op, &mut scope)).map_err(pyerr)
     } else {
-        CellScalar::of(other)?.compare_column(s.data(), op)?
-    };
-    col_to_series(s, out)
-}
-
-/// The non-NaN `f64` values of a column for the NaN-skipping float64 reduction
-/// `op` (an int64 past 2^53 raises).
-pub(crate) fn non_nan(col: &Column, op: &str) -> PyResult<Vec<f64>> {
-    Ok(col.to_f64_domain(op).map_err(pyerr)?.into_iter().filter(|x| !x.is_nan()).collect())
-}
-
-/// The position of the first maximum (`want_max`) or minimum present value,
-/// dtype-aware (numeric by value, str lexically, datetime by raw i64 — NOT the
-/// f64 funnel, which loses sub-256ns datetime ordering); errors on an all-NA
-/// column. Backs `Series.idxmax` / `idxmin`.
-pub(crate) fn argext(col: &Column, want_max: bool) -> PyResult<usize> {
-    col.arg_extreme(want_max)
-        .ok_or_else(|| PyValueError::new_err("Encountered all NA values"))
-}
-
-/// A boolean mask / condition column as a `Vec<bool>`, rejecting any missing cell. A
-/// missing condition is an *unknown* signal — silently reading it as `False`
-/// would drop a row (filtering) or fill it in the `False` direction (`where` /
-/// `mask`) exactly like a deliberate negative, which in a live system turns a
-/// data gap into a trade signal. The user must fill or drop the NA first.
-pub(crate) fn bool_mask_vec(col: &Column) -> PyResult<Vec<bool>> {
-    Ok(bool_mask_slice(col)?.to_vec())
-}
-
-pub(crate) fn bool_mask_slice(col: &Column) -> PyResult<&[bool]> {
-    let ColumnView::Bool(values, validity) = col.view() else {
-        return Err(PyTypeError::new_err("boolean mask/condition must be a boolean column"));
-    };
-    if validity.has_nulls() {
-        return Err(PyValueError::new_err(
-            "boolean mask/condition contains volas.NA; an unknown signal is not \
-             treated as False — fill or drop the NA before masking",
-        ));
+        CellScalar::of(other)?.compare_column_detached_in(py, data, op, &mut scope)
     }
-    Ok(values)
 }
 
-/// A recognized boolean-mask key's values. A NumPy bool array is read by value
-/// ([`crate::numpy_input::numpy_bools`]): its bytes are never seen as Rust `bool`s.
-pub(crate) struct BoolMask(Vec<bool>);
+/// Compare a datetime column against a text scalar using [`volas_core::datetime::locate_ns_in_tz`]
+/// and [`volas_core::datetime::TextInstant::cmp_target`].
+pub(crate) fn compare_datetime_text(
+    col: &Column, text: &str, op: CmpOp, budget: &mut MemoryBudget,
+) -> PyResult<Column> {
+    let Some(instant) = crate::cell_scalar::locate_datetime_operand(text)? else {
+        let cell = Column::na_of(DType::Datetime, 1).map_err(pyerr)?;
+        return col
+            .compare_in_budget(Operand::Cell { cell: &cell, reflected: false }, op, budget)
+            .map_err(pyerr);
+    };
+    match instant.cmp_target(op) {
+        volas_core::datetime::TextInstantCmp::Exact(cmp_op, ns) => {
+            let cell = Column::datetime(vec![ns]).map_err(pyerr)?;
+            col.compare_in_budget(Operand::Cell { cell: &cell, reflected: false }, cmp_op, budget)
+                .map_err(pyerr)
+        }
+        volas_core::datetime::TextInstantCmp::Const(value) => {
+            budget.check_transient(col.len(), col.len() as u128, "comparison result").map_err(pyerr)?;
+            let values = volas_core::repeat_rows(value, col.len(), "comparison result").map_err(pyerr)?;
+            Column::bool_with(values, col.validity().clone()).map_err(pyerr)
+        }
+    }
+}
+
+/// A one-dimensional boolean selector with its source validity intact.
+pub(crate) enum BoolMask {
+    Plain(Vec<bool>),
+    Column { data: Column, scratch: u128 },
+}
 
 impl BoolMask {
-    pub(crate) fn values(&self) -> std::borrow::Cow<'_, [bool]> {
-        std::borrow::Cow::Borrowed(&self.0)
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Plain(bits) => bits.len(),
+            Self::Column { data, .. } => data.len(),
+        }
+    }
+
+    pub(crate) fn scratch_bytes(&self) -> u128 {
+        match self {
+            Self::Plain(bits) => bits.capacity() as u128,
+            Self::Column { scratch, .. } => *scratch,
+        }
+    }
+
+    pub(crate) fn write_values(&self) -> PyResult<&[bool]> {
+        match self {
+            Self::Plain(bits) => Ok(bits),
+            Self::Column { data, .. } => {
+                let ColumnView::Bool(bits, validity) = data.view() else {
+                    return Err(pyerr(volas_core::VolasError::DType(
+                        "boolean mask must be a boolean column".into(),
+                    )));
+                };
+                if validity.has_nulls() {
+                    return Err(pyerr(volas_core::VolasError::Value(
+                        "boolean assignment mask contains volas.NA".into(),
+                    )));
+                }
+                Ok(bits)
+            }
+        }
+    }
+
+    pub(crate) fn positions(&self, writing: bool, budget: &mut MemoryBudget) -> PyResult<Vec<usize>> {
+        const ROLE: &str = "boolean selection";
+        if !writing {
+            if let Self::Column { data, scratch } = self {
+                return budget.transient(|scope| {
+                    scope.charge_persistent(data.len(), *scratch, ROLE)?;
+                    data.true_positions(scope)
+                }).map_err(pyerr);
+            }
+        }
+        let bits = self.write_values()?;
+        let scratch = self.scratch_bytes();
+        let hits = bits.iter().filter(|&&bit| bit).count();
+        budget.check_transient(hits, hits as u128 * size_of::<usize>() as u128 + scratch, ROLE)
+            .map_err(pyerr)?;
+        let mut positions = volas_core::reserve_rows(hits, ROLE).map_err(pyerr)?;
+        positions.extend(
+            bits.iter()
+                .enumerate()
+                .filter_map(|(i, &bit)| bit.then_some(i)),
+        );
+        Ok(positions)
     }
 }
 
@@ -232,14 +359,15 @@ impl BoolMask {
 /// selector. Other unrecognized keys fall through to label / position / column handling.
 pub(crate) fn bool_mask_key<'a>(
     key: &Bound<'_, PyAny>,
-    labels: impl FnOnce() -> PyResult<std::borrow::Cow<'a, Index>>,
+    budget: &mut MemoryBudget,
+    labels: impl FnOnce(&mut MemoryBudget) -> PyResult<std::borrow::Cow<'a, Index>>,
 ) -> PyResult<Option<BoolMask>> {
     if key.is_instance_of::<PyString>() || key.is_instance_of::<PySlice>() {
         return Ok(None);
     }
     if let Some(r) = crate::array_like::rank(key)? {
         if r >= 2 {
-            return Err(PyTypeError::new_err(format!(
+            return Err(crate::errors::type_err(format!(
                 "a {r}-D {} is not a one-dimensional selector",
                 key.get_type().name()?
             )));
@@ -248,31 +376,36 @@ pub(crate) fn bool_mask_key<'a>(
     if let Some(s) = borrowed::<PySeries>(key)? {
         return Ok(match s.inner.data().view() {
             ColumnView::Bool(..) => {
-                require_aligned(labels()?.as_ref(), s.inner.index())?;
-                Some(BoolMask(bool_mask_vec(s.inner.data())?))
-            },
+                budget.transient(|scope| require_aligned(labels(scope)?.as_ref(), s.inner.index()))?;
+                Some(BoolMask::Column { data: s.inner.data().clone(), scratch: 0 })
+            }
             _ => None,
         });
     }
-    if let Some(bits) = crate::numpy_input::numpy_bools(key)? {
-        // MaskedArray is an ndarray subclass: its validity is read with its buffer.
-        if let Some(col) = crate::coerce::masked_array_column(key)? {
-            return Ok(Some(BoolMask(bool_mask_vec(&col)?)));
+    if key.cast::<numpy::PyArray1<bool>>().is_ok() {
+        // Resolve a MaskedArray before reading raw ndarray values.
+        if let Some(col) = crate::coerce::masked_array_column(key, budget)? {
+            return Ok(Some(BoolMask::Column { scratch: col.allocated_bytes(), data: col }));
         }
-        return Ok(Some(BoolMask(bits)));
+        use numpy::PyUntypedArrayMethods;
+        let len = key.cast::<numpy::PyArray1<bool>>()?.len();
+        budget.check_transient(len, len as u128 * size_of::<bool>() as u128, "NumPy values")
+            .map_err(pyerr)?;
+        return Ok(crate::numpy_input::numpy_bools(key)?.map(BoolMask::Plain));
     }
-    match applies(crate::sequence::sequence_items::<bool>(key, "mask values"))? {
-        Some(m) if !m.is_empty() => Ok(Some(BoolMask(m))),
+    let values = crate::sequence::probe(crate::sequence::sequence_with_in(
+        key, "mask values", budget, |item| {
+            Ok(std::ops::ControlFlow::Continue(Some(item.extract::<bool>()?)))
+        },
+    ))?.flatten();
+    match values {
+        Some(m) if !m.is_empty() => Ok(Some(BoolMask::Plain(m))),
         _ => Ok(None),
     }
 }
 
-/// The `other` argument of `where` / `mask` / `fillna`, read once before any cell
-/// needs it: a missing value (the default `None`, `NaN`, `volas.NA`) is a dtype-
-/// preserving NA fill, a Series contributes its own column (index-aligned), and any
-/// other value must be a [`FillScalar`]. Reading it does not depend on the data, so a
-/// value that is no fill — or a misaligned Series — raises even where every cell is
-/// kept, and an error the value's own conversion raises propagates.
+/// Replacement admitted when a selection reads it. Symbolic NA preserves the
+/// source dtype. A Series contributes its index-aligned column.
 pub(crate) enum Fill<'a, 'py> {
     Na,
     Series(Column),
@@ -294,9 +427,6 @@ impl<'a, 'py> Fill<'a, 'py> {
     }
 
     pub(crate) fn apply_keep(&self, col: &Column, keep: Keep<'_>) -> PyResult<Column> {
-        if (0..col.len()).all(keep.predicate(col)) {
-            return Ok(col.clone());
-        }
         match self {
             Fill::Na => apply_selection(col, keep, Replacement::Missing),
             Fill::Series(other) => apply_selection(col, keep, Replacement::Aligned(other)),
@@ -318,11 +448,13 @@ enum FillKind<'py> {
     /// A `Timestamp`, `datetime` / `date` or `np.datetime64`, parsed for the datetime
     /// column it fills.
     Instant,
+    /// A `NaT` scalar (`pd.NaT`, `np.datetime64('NaT')`): missing for datetime only.
+    MissingInstant,
     Bool(bool),
     Int(i64),
     Float(f64),
-    /// The exact float64 encoding of an integer outside int64.
-    WideInt { integer: Bound<'py, PyInt>, exact: f64 },
+    /// An integer outside int64, converted to float only when filling a numeric column.
+    WideInt(Bound<'py, PyInt>),
 }
 
 /// A scalar fill: the shared typed-scalar rule of the Series and the (per-column)
@@ -350,17 +482,28 @@ impl<'a, 'py> FillScalar<'a, 'py> {
 
     fn admit(value: &'a Bound<'py, PyAny>, target: FillTarget) -> PyResult<Option<Self>> {
         let scalar = CellScalar::of(value)?;
-        if scalar.is_missing_symbol() {
+        if scalar.is_missing_symbol() && !scalar.is_missing_instant() {
             return Ok(None);
+        }
+        if scalar.is_missing_instant() {
+            return Ok(Some(FillScalar {
+                scalar,
+                kind: FillKind::MissingInstant,
+                target,
+            }));
         }
         let value = scalar.value();
         let invalid = || -> PyResult<PyErr> {
             let name = value.get_type().name()?;
             let expected = match target {
-                FillTarget::Series => "a number, a bool, a string, an instant, volas.NA or a Series",
+                FillTarget::Series => {
+                    "a number, a bool, a string, an instant, volas.NA or a Series"
+                }
                 FillTarget::Frame => "a number, a bool, a string, an instant or volas.NA",
             };
-            Ok(PyTypeError::new_err(format!("fill must be {expected}, not {name}")))
+            Ok(pyerr(volas_core::VolasError::DType(format!(
+                "fill must be {expected}, not {name}"
+            ))))
         };
         if crate::array_like::is_array(value)? {
             return Err(invalid()?);
@@ -372,21 +515,21 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         } else if let Some(b) = scalar.bool_value() {
             FillKind::Bool(b)
         } else if let Some(integer) = index_integer(value)? {
-            if let Some(i) = applies(integer.extract::<i64>())? {
+            if let Some(i) = crate::convert::try_py_int_i64(&integer) {
                 FillKind::Int(i)
             } else {
-                let exact = crate::cell_scalar::wide_integer_as_float(&integer, DType::F64)?;
-                FillKind::WideInt { integer, exact }
+                FillKind::WideInt(integer)
             }
         } else if let Some(x) = crate::cell_scalar::float_operand(value)? {
-            if x.is_nan() {
-                return Ok(None);
-            }
             FillKind::Float(x)
         } else {
             return Err(invalid()?);
         };
-        Ok(Some(FillScalar { scalar, kind, target }))
+        Ok(Some(FillScalar {
+            scalar,
+            kind,
+            target,
+        }))
     }
 
     /// The fill text, `None` for any other fill: read through the scalar, which unboxes
@@ -397,49 +540,70 @@ impl<'a, 'py> FillScalar<'a, 'py> {
     }
 
     fn not_numeric_err(&self) -> PyErr {
-        PyTypeError::new_err(match self.target {
-            FillTarget::Series => "fill must be a number, a matching-dtype scalar, or a Series",
-            FillTarget::Frame => "fill must be a number or a matching-dtype scalar",
-        })
+        pyerr(volas_core::VolasError::DType(
+            match self.target {
+                FillTarget::Series => "fill must be a number, a matching-dtype scalar, or a Series",
+                FillTarget::Frame => "fill must be a number or a matching-dtype scalar",
+            }
+            .into(),
+        ))
     }
 
     pub(crate) fn apply_keep(&self, col: &Column, keep: Keep<'_>) -> PyResult<Column> {
-        self.with_replacement(col.dtype(), |replacement| apply_selection(col, keep, replacement))
+        if let Keep::ValidOrBeyondLimit { limit } = keep {
+            if limit == Some(0) || !col.has_missing() {
+                if matches!(self.target, FillTarget::Series) {
+                    self.with_replacement(col.dtype(), |_| Ok(()))?;
+                }
+                return Ok(col.clone());
+            }
+        }
+        self.with_replacement(col.dtype(), |replacement| {
+            apply_selection(col, keep, replacement)
+        })
     }
 
-    fn with_replacement<T>(
+    pub(crate) fn with_replacement<T>(
         &self,
         dtype: DType,
         apply: impl FnOnce(Replacement<'_>) -> PyResult<T>,
     ) -> PyResult<T> {
+        self.scalar.require_missing_operand_dtype(dtype)?;
+        if matches!(self.kind, FillKind::MissingInstant) {
+            return apply(Replacement::Missing);
+        }
         if dtype == DType::Utf8 {
-            let text = self.text()?.ok_or_else(|| PyTypeError::new_err("fill for a str column must be a string"))?;
+            let text = self.text()?.ok_or_else(|| {
+                pyerr(volas_core::VolasError::DType(
+                    "fill for a str column must be a string".into(),
+                ))
+            })?;
             return apply(Replacement::Text(&text));
         }
         let cell = match (dtype, &self.kind) {
             (DType::Datetime, _) => {
-                let instant = self.scalar.datetime_candidate().ok_or_else(|| PyTypeError::new_err(
-                    "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number",
-                ))??;
-                Column::datetime(vec![instant])
+                let instant = self.scalar.datetime_candidate().ok_or_else(|| pyerr(volas_core::VolasError::DType(
+                    "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number".into(),
+                )))??;
+                if instant == volas_core::datetime::NAT {
+                    return apply(Replacement::Missing);
+                }
+                Column::datetime(vec![instant]).map_err(pyerr)?
             }
-            (_, FillKind::Text | FillKind::Instant) => return Err(self.not_numeric_err()),
-            (DType::Bool, FillKind::Bool(b)) => Column::bool(vec![*b]),
-            (DType::Bool, FillKind::Int(i)) if *i == 0 || *i == 1 => Column::bool(vec![*i == 1]),
-            (DType::Bool, FillKind::Float(x)) if *x == 0.0 || *x == 1.0 => Column::bool(vec![*x != 0.0]),
-            (DType::Bool, _) => return Err(PyTypeError::new_err("fill for a bool column must be a bool (or 0/1)")),
+            (_, FillKind::Text | FillKind::Instant | FillKind::MissingInstant) => {
+                return Err(self.not_numeric_err());
+            }
+            (DType::Bool, _) => self.scalar.bool_cell()?,
             (_, FillKind::Bool(b)) => Column::bool(vec![*b]),
             (_, FillKind::Int(i)) => Column::i64(vec![*i]),
-            (DType::F32, FillKind::WideInt { integer, exact }) => {
-                let narrow = *exact as f32;
-                if f64::from(narrow) != *exact {
-                    return Err(PyTypeError::new_err(format!(
-                        "{integer} is not exactly representable as float32"
-                    )));
-                }
+            (DType::F32, FillKind::WideInt(integer)) => {
+                let narrow = crate::cell_scalar::wide_integer_as_float(integer, DType::F32)? as f32;
                 Column::f32(vec![narrow])
             }
-            (_, FillKind::WideInt { exact, .. }) => Column::f64(vec![*exact]),
+            (_, FillKind::WideInt(integer)) => {
+                let exact = crate::cell_scalar::wide_integer_as_float(integer, DType::F64)?;
+                Column::f64(vec![exact])
+            }
             (_, FillKind::Float(x)) => Column::f64(vec![*x]),
         };
         apply(Replacement::Cell(&cell))
@@ -451,7 +615,10 @@ fn apply_selection(col: &Column, keep: Keep<'_>, replacement: Replacement<'_>) -
 }
 
 fn execute_selection(
-    col: &Column, keep: Keep<'_>, replacement: Replacement<'_>, budget: &mut MemoryBudget,
+    col: &Column,
+    keep: Keep<'_>,
+    replacement: Replacement<'_>,
+    budget: &mut MemoryBudget,
 ) -> PyResult<Column> {
     Selection::new(col, keep, replacement)
         .and_then(|selection| selection.execute(budget))
@@ -459,11 +626,11 @@ fn execute_selection(
 }
 
 pub(crate) fn select_with_budget(
-    col: &Column, keep: Keep<'_>, fill: Option<&FillScalar<'_, '_>>, budget: &mut MemoryBudget,
+    col: &Column,
+    keep: Keep<'_>,
+    fill: Option<&FillScalar<'_, '_>>,
+    budget: &mut MemoryBudget,
 ) -> PyResult<Column> {
-    if (0..col.len()).all(keep.predicate(col)) {
-        return Ok(col.clone());
-    }
     match fill {
         Some(fill) => fill.with_replacement(col.dtype(), |replacement| {
             execute_selection(col, keep, replacement, budget)
@@ -472,34 +639,64 @@ pub(crate) fn select_with_budget(
     }
 }
 
-/// Exact output storage for the frame caller's cumulative admission.
+/// Price the same three-state selection that will be executed.
 pub(crate) fn select_output_bytes(
     col: &Column,
+    keep: Keep<'_>,
     fill: Option<&FillScalar<'_, '_>>,
-    mut keep_at: impl FnMut(usize) -> bool,
 ) -> PyResult<u128> {
-    if let Some(fill) = fill {
-        fill.with_replacement(col.dtype(), |replacement| {
-            selection_peak_bytes(col, &replacement, &mut keep_at).map_err(pyerr)
-        })
-    } else {
-        selection_peak_bytes(col, &Replacement::Missing, &mut keep_at).map_err(pyerr)
+    fn price(col: &Column, keep: Keep<'_>, replacement: Replacement<'_>) -> PyResult<u128> {
+        Selection::new(col, keep, replacement)
+            .map(|selection| selection.peak_bytes())
+            .map_err(pyerr)
+    }
+    match fill {
+        Some(fill) => {
+            fill.with_replacement(col.dtype(), |replacement| price(col, keep, replacement))
+        }
+        None => price(col, keep, Replacement::Missing),
     }
 }
 
+/// Whether at least one known condition selects the replacement.
+pub(crate) fn needs_replacement(condition: &Column, keep_on_true: bool) -> bool {
+    let ColumnView::Bool(values, valid) = condition.view() else {
+        unreachable!("condition dtype was checked");
+    };
+    (0..condition.len()).any(|row| valid.is_valid(row) && values[row] != keep_on_true)
+}
+
 /// Element-wise bitwise operations over aligned columns or a single scalar cell.
-pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -> PyResult<PySeries> {
+pub(crate) fn series_logical(
+    s: &Series,
+    other: &Bound<'_, PyAny>,
+    op: BoolOp,
+) -> PyResult<PySeries> {
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
     let rhs = if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
         Rhs::Column(o.inner.data().clone())
-    } else if let Some(values) = array_operand(s, other)? {
+    } else if let Some(values) = array_operand_in(s, other, &mut scope)? {
         Rhs::Column(values)
     } else {
-        Rhs::Cell(CellScalar::bitwise_operand(other, s.dtype())?)
+        let cell = CellScalar::bitwise_operand(other, s.dtype())?;
+        scope.charge_persistent(1, cell.allocated_bytes(), "bitwise scalar").map_err(pyerr)?;
+        Rhs::Cell(cell)
     };
-    let operand = match &rhs {
-        Rhs::Column(column) => Operand::Column(column),
-        Rhs::Cell(cell) => Operand::Cell { cell, reflected: false },
-    };
-    col_to_series(s, s.data().logical(operand, op).map_err(pyerr)?)
+    let py = other.py();
+    let data = s.data();
+    let out = py
+        .detach(|| {
+            let operand = match &rhs {
+                Rhs::Column(column) => Operand::Column(column),
+                Rhs::Cell(cell) => Operand::Cell {
+                    cell,
+                    reflected: false,
+                },
+            };
+            data.logical_in_budget(operand, op, &mut scope)
+        })
+        .map_err(pyerr)?;
+    col_to_series(s, out)
 }

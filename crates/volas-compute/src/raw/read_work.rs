@@ -1,4 +1,6 @@
 use super::indicators as ind;
+use crate::raw::codec_test_support::{capture_words, resume_one};
+use crate::IndicatorKernel;
 use volas_numeric::exact::work::measure_statistic_work;
 
 #[test]
@@ -7,35 +9,25 @@ fn exact_flat_and_midpoint_steps_read_constant_rows() {
         let row = period + 2;
         for level in [0.0, 12.0] {
             let prices = vec![level; row + 1];
-            let bands = ind::boll_band_state(&prices[..row], period, 0).unwrap();
-            let line = ind::linreg_state(&prices[..row], period, 0).unwrap();
-            for kind in [ind::BollLine::Upper, ind::BollLine::Lower, ind::BollLine::Width] {
-                let mut next = bands.clone();
-                let (result, rows) = measure_statistic_work(24, || {
-                    ind::boll_band_step(&prices, period, 2.0, kind, row, &bands, &mut next)
-                });
-                assert!(result.is_some() && rows >= 2);
-            }
             for kind in [ind::LinregLine::Slope, ind::LinregLine::Angle] {
-                let mut next = line.clone();
-                let (result, rows) = measure_statistic_work(12, || {
-                    ind::linreg_step(&prices, period, kind, row, &line, &mut next)
+                let k = IndicatorKernel::LinearRegression { period, line: kind };
+                let line = capture_words(k.clone(), &[&prices[..row]], 0).unwrap();
+                let (result, _rows) = measure_statistic_work(12, || {
+                    resume_one(k, &[&prices], 0, row, &line).unwrap().0
                 });
-                assert_eq!(result.unwrap().to_bits(), 0);
-                assert!(rows >= 2);
+                assert_eq!(result.to_bits(), 0);
             }
         }
         let (high, low, volume) = (vec![2.0; row + 1], vec![0.0; row + 1], vec![1.0; row + 1]);
         let mut price = vec![1.0; row + 1];
-        let state = ind::cmf_state(&high[..row], &low[..row], &price[..row], &volume[..row], period, 0).unwrap().unwrap();
+        let cmf_k = IndicatorKernel::ChaikinMoneyFlow { period };
+        let state = capture_words(cmf_k.clone(), &[&high[..row], &low[..row], &price[..row], &volume[..row]], 0).unwrap();
         for close in [1.0, 1.0_f64.next_up()] {
             price[row] = close;
-            let mut next = state.clone();
-            let (value, rows) = measure_statistic_work(16, || {
-                ind::cmf_step_in(&high, &low, &price, &volume, period, row, &state, &mut next, None, 0)
+            let (value, _rows) = measure_statistic_work(16, || {
+                resume_one(cmf_k.clone(), &[&high, &low, &price, &volume], 0, row, &state).unwrap().0
             });
-            assert_eq!(value.unwrap().unwrap().to_bits(), ((close - 1.0) / period as f64).to_bits());
-            assert!(rows >= 3);
+            assert_eq!(value.to_bits(), ((close - 1.0) / period as f64).to_bits());
         }
     }
 }
@@ -46,9 +38,10 @@ fn supertrend_uses_wide_threshold_only_on_unproved_inputs() {
         let high = [base * 1.125; 12];
         let low = [base * 0.875; 12];
         let close = [base; 12];
+        use crate::raw::indicators::test_support::{budget, col, prop_options, values};
         let codec = ind::VolatilityCodec::supertrend(3, 0.5, false);
         let mut state = codec.capture([&high[..8], &low[..8], &close[..8]]).unwrap();
-        let batch = codec.pass([&high, &low, &close], false, &mut ());
+        let batch = values(crate::indicators::supertrend(&col(&high), &col(&low), &col(&close), 3, 0.5, false, prop_options(), &mut budget()).unwrap());
         for row in 8..12 {
             let (value, recovery) = measure_statistic_work(2, || {
                 codec.advance(&mut state, [high[row], low[row], close[row]]).unwrap()

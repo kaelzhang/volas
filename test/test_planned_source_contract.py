@@ -19,6 +19,8 @@ allocates host-sized memory: a probe filler declares host-sized values it never 
 and is refused when its column is built, so a pricing regression fails by that refusal.
 """
 
+from struct import calcsize
+
 import pytest
 
 from test.input_admission_fixtures import UNREADABLE
@@ -230,6 +232,11 @@ CONTRACT_CHANGES = {
                                    converted('pandas Series', '__arrow_array__()', 'pyarrow.lib.TimestampArray')),
     'pandas-arrow-datetime-rows': (ARROW_STAMPS + 'def change(): col.array._pa_array = pa.chunked_array([pa.array(range(n + 1), pa.timestamp("ns"))])',
                                    grown('pandas Series')),
+    'pandas-arrow-text-bytes': (
+        'col = pd.Series(pd.array(["a"] * n, dtype=pd.ArrowDtype(pa.string())))\n'
+        'def change(): col.array._pa_array = pa.chunked_array([pa.array(["x" * 1000] * n)])',
+        'ValueError: pandas Series Arrow values changed their memory use after admission',
+    ),
     # a pandas masked array read as its (values, mask) pair
     'pandas-masked-dtype': (swapped('pd.Series(pd.array([True] * n, dtype="boolean"))',
                                     'pd.Series(pd.array(list(range(n)), dtype="Int64"))'), retyped('pandas Series')),
@@ -266,17 +273,19 @@ def test_an_unchanged_source_of_every_kind_is_built():
 
 # -- conversion results of a data-dependent layout are within the contract --------------------
 
-@pytest.mark.parametrize(('values', 'dtype'), [
-    ('pd.Categorical([1, None, 2, 3, 4, 5])', 'float64'),
-    ('pd.Categorical(np.array([1, 2, 3, 4, 5, 6], np.int32), categories=np.array([1, 2, 3], np.int32))', 'float64'),
-    ('pd.Categorical([True, None, True, False, True, False])', 'bool'),
-    ('pd.arrays.SparseArray(np.array([1, 0, 2, 0, 3, 0], np.int8))', 'int64'),
-    ('pd.arrays.SparseArray(np.array([1, np.nan, 2, 0, 3, 0], np.float32))', 'float64'),
+@pytest.mark.parametrize(('values', 'dtype', 'cells'), [
+    ('pd.Categorical([1, None, 2, 3, 4, 5])', 'int64', '[1, <NA>, 2, 3, 4, 5]'),
+    ('pd.Categorical(np.array([1, 2, 3, 4, 5, 6], np.int32), categories=np.array([1, 2, 3], np.int32))',
+     'int32', '[1, 2, 3, <NA>, <NA>, <NA>]'),
+    ('pd.Categorical([True, None, True, False, True, False])', 'bool', '[True, <NA>, True, False, True, False]'),
+    ('pd.arrays.SparseArray(np.array([1, 0, 2, 0, 3, 0], np.int8))', 'int64', '[1, 0, 2, 0, 3, 0]'),
+    ('pd.arrays.SparseArray(np.array([1, np.nan, 2, 0, 3, 0], np.float32))', 'float32',
+     '[1.0, <NA>, 2.0, 0.0, 3.0, 0.0]'),
 ], ids=['int-categorical-missing', 'int32-categorical-missing', 'bool-categorical-missing', 'sparse-int8',
         'sparse-float32-missing'])
-def test_a_to_numpy_layout_its_missing_cells_decide_is_built(values, dtype):
+def test_a_to_numpy_layout_its_missing_cells_decide_is_built(values, dtype, cells):
     setup = f'col = pd.Series({values})\ndef change(): pass'
-    assert outcome(setup) == f"built 6 {{'a': '{dtype}'}}"
+    assert outcome(setup, after='print(df["a"].to_list())') == f"built 6 {{'a': '{dtype}'}}\n{cells}"
 
 
 # -- a sequence yields the rows it was priced at --------------------------------------------------
@@ -301,11 +310,12 @@ def test_a_sequence_yielding_fewer_rows_than_it_declared_is_refused(build):
     assert outcome(SHORT, build) == shrunk('sequence')
 
 
-# -- the layouts pandas' to_numpy() may produce for an extension dtype price it --------------------
+# -- the input plan prices the physical buffers of each extension route ---------------------------
 
+PRECISION_ROWS = 1000
 PRECISION = r'''
 import numpy as np, pandas as pd, pyarrow as pa, volas
-host, n = {host}, 1000
+host, n = {host}, {rows}
 {unreadable}
 col = pd.Series({values})
 def admitted(spare):
@@ -323,46 +333,49 @@ while high - low > 8:
 print(high, col.to_numpy().dtype)
 '''
 
+BITMAP = ((PRECISION_ROWS + 63) // 64) * 8
+GATHER = PRECISION_ROWS * 2 * calcsize('P')  # Option<usize> for each output row
+F32 = 4 * PRECISION_ROWS
+I64 = 8 * PRECISION_ROWS
+ARROW_INPUT_DESCRIPTOR = 192  # one retained chunk, including its schema and alignment padding
+
 
 @pytest.mark.parametrize(('values', 'peak', 'produced'), [
-    # bool either way: one byte a cell for the values, one for the bool column
-    ('pd.arrays.SparseArray(np.zeros(n, bool))', 2, 'bool'),
-    # float32 either way (a missing cell is NaN): four bytes a cell, twice
-    ('pd.Categorical(np.arange(n, dtype=np.float32) % 3)', 8, 'float32'),
-    ('pd.array(np.arange(n, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32()))', 8, 'float32'),
-    # int8, or int64 / float64 once a cell is filled or missing: eight bytes a cell, twice
-    ('pd.arrays.SparseArray(np.zeros(n, np.int8))', 16, 'int64'),
-    ('pd.Categorical(np.arange(n, dtype=np.int8) % 3)', 16, 'int8'),
-    # float32, or float64 once a cell is filled
-    ('pd.arrays.SparseArray(np.zeros(n, np.float32))', 16, 'float32'),
+    # Present sparse fills price the dense conversion and the nullable output.
+    ('pd.arrays.SparseArray(np.zeros(n, bool))', 2 * PRECISION_ROWS + BITMAP, 'bool'),
+    # A categorical keeps its three native category cells and gathers into a nullable column.
+    ('pd.Categorical(np.arange(n, dtype=np.float32) % 3)', GATHER + F32 + BITMAP + 3 * 4, 'float32'),
+    # A dense Arrow backing shares its input. Its descriptor and the F32 output coexist.
+    ('pd.array(np.arange(n, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32()))', F32 + ARROW_INPUT_DESCRIPTOR, 'float32'),
+    ('pd.arrays.SparseArray(np.zeros(n, np.int8))', 2 * I64 + BITMAP, 'int64'),
+    ('pd.Categorical(np.arange(n, dtype=np.int8) % 3)', GATHER + I64 + BITMAP + 3 * 8, 'int8'),
+    # With a missing fill, the packed sparse values, their i32 indices, and the result
+    # are priced alongside the gather positions. Here all zeros are explicitly stored.
+    ('pd.arrays.SparseArray(np.zeros(n, np.float32))', GATHER + 2 * (F32 + BITMAP) + 4 * PRECISION_ROWS, 'float32'),
 ], ids=['sparse-bool', 'categorical-float32', 'arrow-float32', 'sparse-int8', 'categorical-int8', 'sparse-float32'])
 def test_an_extension_column_is_priced_at_the_widest_layout_pandas_may_produce_for_its_dtype(values, peak, produced):
-    probe = PRECISION.format(host=_host_memory_bytes(), values=values, unreadable=UNREADABLE)
-    assert run_probe(probe).split() == [str(peak * 1000), produced]
+    probe = PRECISION.format(host=_host_memory_bytes(), rows=PRECISION_ROWS, values=values, unreadable=UNREADABLE)
+    quoted = (peak + 7) // 8 * 8  # the filler changes in whole int64 rows
+    assert run_probe(probe).split() == [str(quoted), produced]
 
 
-# -- an unplanned datetime array-like's values ---------------------------------------------------
+# -- a column assignment uses the same admitted array-like routes --------------------------------
 
-@pytest.mark.parametrize(('values', 'returned'), [
-    ('np.arange(n).astype("m8[D]")', 'a numpy.ndarray of dtype timedelta64[D]'),
+@pytest.mark.parametrize(('values', 'refused'), [
+    ('np.arange(n).astype("m8[D]")', retyped('array-like')),
     ('np.ma.array(np.arange(n).astype("M8[ns]"), mask=[1] + [0] * (n - 1))',
-     'a numpy.ma.MaskedArray of dtype datetime64[ns]'),
+     converted('array-like', '.values', 'numpy.ma.MaskedArray')),
 ], ids=['timedelta', 'masked'])
-def test_an_assigned_datetime_array_like_whose_values_are_no_datetime64_array_is_refused(values, returned):
+def test_an_assigned_datetime_array_like_whose_values_are_no_datetime64_array_is_refused(values, refused):
     setup = DATETIME_LIKE + f'col.values = {values}\ndf = volas.DataFrame({{"a": list(range(n))}})\ndef change(): pass'
-    assert outcome(setup, 'df.__setitem__("b", col) or df') == (
-        f"ValueError: a datetime64 array-like's .values returned {returned}, not a datetime64 NumPy array")
+    assert outcome(setup, 'df.__setitem__("b", col) or df') == refused
 
 
-@pytest.mark.parametrize(('like', 'refused'), [
-    (STAMPS_LIKE, "ValueError: a datetime64 array-like's numpy.asarray() returned a numpy.ma.MaskedArray of dtype "
-                  "datetime64[ns], not a datetime64 NumPy array"),
-    (UNSIGNED_LIKE, "ValueError: an unsigned array-like's numpy.asarray() returned a numpy.ma.MaskedArray of dtype "
-                    "uint32, not an unsigned NumPy array"),
-], ids=['datetime', 'unsigned'])
-def test_an_assigned_array_like_whose_array_is_masked_is_refused(like, refused):
+@pytest.mark.parametrize('like', [STAMPS_LIKE, UNSIGNED_LIKE], ids=['datetime', 'unsigned'])
+def test_an_assigned_array_like_whose_array_is_masked_is_refused(like):
     # NumPy's `asarray` would drop the mask: refused as a masked `.values` is
     setup = like + f'col.cells = {MASK}\ndf = volas.DataFrame({{"a": list(range(n))}})\ndef change(): pass'
+    refused = converted('array-like', 'numpy.asarray()', 'numpy.ma.MaskedArray')
     assert outcome(setup, 'df.__setitem__("b", col) or df') == refused
 
 
@@ -424,7 +437,7 @@ MIB = 1 << 20
 # A refusal as `held` prints it: what refusing a cell no column holds says, and what the
 # filler says once its column is built (the frame was admitted).
 COLUMN_VALUES = 'TypeError: ' + 'column values must be a 1-D numeric array, a list of numbers, or a list of strings'[:60]
-DECIMAL = 'TypeError: ' + 'Decimal has no exact volas dtype (no object dtype); convert explicitly'[:60]
+DECIMAL = 'UnsupportedDTypeError: ' + 'Decimal has no exact volas dtype (no object dtype); convert explicitly'[:60]
 
 
 @pytest.mark.parametrize('build', [

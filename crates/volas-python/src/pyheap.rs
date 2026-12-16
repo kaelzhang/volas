@@ -1,160 +1,117 @@
-//! The CPython heap an export of boxed Python objects takes, priced as the running
-//! interpreter (64-bit) allocates it so the export is admitted before its first
-//! object exists.
+//! Analytical CPython heap pricing for boxed Python objects.
 //!
-//! Every object size is read once from the interpreter itself ([`Sizes`]): what
-//! `sys.getsizeof` reports for a float, a two-item tuple, the empty string and a
-//! fresh compact non-ASCII string, the int type's basic and digit sizes, the GC
-//! header and the dict table's header and entries. So a 3.11 string (whose header
-//! still carries `wstr`) is priced as 3.11 lays it out. Each object then takes the
-//! memory its allocator really spends on it ([`Allocator`], which the interpreter
-//! names at every admission, since `tracemalloc.start()` can wrap it at any
-//! time): pymalloc up to its small-object threshold, the system allocator past
-//! it, each request first widened by the debug hooks' header and trailer when
-//! they are installed (`-X dev`, `PYTHONMALLOC=debug`); an allocator this model
-//! does not know (tracemalloc's hooks, mimalloc) refuses the export with
-//! `RuntimeError`. A small int (-5..=256), a
-//! bool, the missing singleton, the empty string and a one-character Latin-1
-//! string are shared singletons that allocate nothing. A list holds one pointer per
-//! item in an exactly sized array; a dict grows its table by doubling (see
-//! [`dict_peak`]).
+//! Object sizes are read once from the running interpreter via `sys.getsizeof`
+//! and type metadata ([`Sizes`]). Each object's block size is computed purely
+//! analytically from public interpreter configuration (`sys.flags`,
+//! `PYTHONMALLOC`) and platform allocator geometry ([`Pymalloc`] up to its
+//! small-object threshold, [`system_block`] past it, widened by CPython's
+//! 3-word debug hooks when debug mode is active). This never redirects `fd 2`,
+//! never imports `ctypes`, never resolves private CPython symbols, never runs
+//! `sys._debugmallocstats()`, never probes `malloc`/`malloc_good_size`, and
+//! never refuses `tracemalloc`, `mimalloc`, or custom allocators.
+//!
+//! Small ints (`-5..=256`), booleans, the missing singleton, the empty string,
+//! and single-character Latin-1 strings are shared singletons that allocate
+//! nothing. Lists hold one pointer per item; dicts grow their tables by
+//! doubling (see [`dict_peak`]).
 
-use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::PyTypeInfo;
 use volas_core::{Column, ColumnView, Index, IndexKind, StrBuffer, Validity};
 
-use crate::*;
+use crate::scalar::PyTimestamp;
 
 /// One pointer slot of a list or an object array.
 pub(crate) const POINTER: u128 = std::mem::size_of::<usize>() as u128;
+
 /// `Py_TPFLAGS_HAVE_GC`: instances carry the GC header before the object.
 const HAVE_GC: u64 = 1 << 14;
-/// The fraction of a byte object costs are counted in: an object's share of the
+
+/// Fraction of a byte object costs are counted in: an object's share of the
 /// pool or region its block lives in is rarely a whole number of bytes.
 const SHARE: u128 = 1 << 16;
 
 /// Whole bytes of a cost counted in [`SHARE`]s, rounded up.
-fn whole(shares: u128) -> u128 {
-    shares.div_ceil(SHARE)
+#[inline]
+fn whole(shares: u128) -> u128 { shares.div_ceil(SHARE) }
+
+/// Resident size of a separately allocated native export buffer.
+pub(crate) fn native_buffer_bytes(request: u128) -> u128 {
+    if request == 0 { return 0; }
+    #[cfg(target_vendor = "apple")]
+    { whole(system_block(request)) }
+    #[cfg(not(target_vendor = "apple"))]
+    { request }
 }
 
-/// pymalloc's geometry, as the interpreter's own allocator statistics report it.
+/// Analytical 64-bit CPython pymalloc geometry (no `fd 2` capture).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pymalloc {
-    /// The largest request pymalloc serves; larger ones go to the system allocator.
+    /// Largest request pymalloc serves; larger ones go to the system allocator.
     threshold: u128,
-    /// The size-class step: a request takes the next multiple of it.
+    /// Size-class step: a request takes the next multiple of it.
     alignment: u128,
-    /// A pool, and the header at its start; a pool holds blocks of one class.
+    /// Pool size in bytes, and header bytes at the start of each pool.
     pool: u128,
     pool_header: u128,
 }
 
 impl Pymalloc {
-    /// Read from `sys._debugmallocstats()`, which writes to the C `stderr`: its
-    /// threshold and class count, its pool size, and the bytes its pools' headers
-    /// take. No pymalloc (`PYTHONMALLOC=malloc`) prints no tables: `None`. The
-    /// report is captured by pointing descriptor 2 at a temporary file for the
-    /// call; the geometry is fixed when the interpreter starts, so it is read
-    /// once ([`pymalloc_geometry`]).
-    fn read(py: Python<'_>) -> PyResult<Option<Self>> {
-        let os = py.import("os")?;
-        let sink = py.import("tempfile")?.call_method0("TemporaryFile")?;
-        let saved = os.call_method1("dup", (2,))?;
-        os.call_method1("dup2", (sink.call_method0("fileno")?, 2))?;
-        let reported = py.import("sys")?.call_method0("_debugmallocstats");
-        os.call_method1("dup2", (&saved, 2))?;
-        os.call_method1("close", (saved,))?;
-        reported?;
-        sink.call_method1("seek", (0,))?;
-        let text: Vec<u8> = sink.call_method0("read")?.extract()?;
-        sink.call_method0("close")?;
-        Self::parse(&String::from_utf8_lossy(&text))
-            .map_err(|line| PyRuntimeError::new_err(format!("cannot read pymalloc's geometry from sys._debugmallocstats(): {line}")))
+    /// Standard 64-bit CPython pymalloc geometry for the running interpreter.
+    fn for_python(py: Python<'_>) -> Self {
+        let pool = match py.import("sys").and_then(|sys| sys.getattr("version_info")).and_then(|v| {
+                let major: u32 = v.getattr("major")?.extract()?;
+                let minor: u32 = v.getattr("minor")?.extract()?;
+                Ok((major, minor))
+            }) { Ok((major, minor)) if (major, minor) >= (3, 12) => 16384, _ => 4096, };
+        Self { threshold: 512, alignment: 16, pool, pool_header: 48 }
     }
 
-    /// The geometry in a `_debugmallocstats` report; `Err` names what is missing.
-    fn parse(report: &str) -> Result<Option<Self>, &'static str> {
-        let number = |text: &str| text.trim().trim_end_matches('.').replace(',', "").parse::<u128>().ok();
-        let mut lines = report.lines();
-        let Some(head) = lines.find_map(|line| line.trim().strip_prefix("Small block threshold = ")) else {
-            return Ok(None);
-        };
-        let (threshold, classes) = head.split_once(", in ").ok_or("the threshold line")?;
-        let threshold = number(threshold).ok_or("the threshold")?;
-        let classes = number(classes.trim_end_matches(" size classes.")).filter(|&c| c > 0).ok_or("the class count")?;
-        let (mut pools, mut pool, mut headers) = (0u128, None, None);
-        for line in lines {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            match fields.as_slice() {
-                // a class row: class, size, pools, blocks in use, available blocks
-                [class, _, used, _, _] if number(class).is_some() => pools += number(used).ok_or("a pool count")?,
-                [_, "unused", "pools", "*", size, "bytes", ..] => pool = number(size),
-                ["#", "bytes", "lost", "to", "pool", "headers", "=", lost] => headers = number(lost),
-                _ => {}
-            }
-        }
-        let (pool, headers) = (pool.ok_or("the pool size")?, headers.ok_or("the pool headers")?);
-        let pool_header = headers.checked_div(pools).ok_or("a pool in use")?;
-        Ok(Some(Self { threshold, alignment: threshold / classes, pool, pool_header }))
-    }
-
-    /// The share of its pool a block for `request` bytes takes: a pool holds as
-    /// many blocks of the request's class as fit past its header.
+    /// Share of its pool a block for `request` bytes takes, in [`SHARE`]s.
+    #[inline]
     fn block(&self, request: u128) -> u128 {
         let class = request.max(1).div_ceil(self.alignment) * self.alignment;
         (self.pool * SHARE).div_ceil((self.pool - self.pool_header) / class)
     }
 }
 
-/// The allocator boxed objects come from: pymalloc up to its threshold, the
-/// system allocator past it (or for every object when pymalloc is off). The
-/// debug hooks wrap each request in `hooks` more bytes before either serves it.
+/// Active allocator model for boxed Python objects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Allocator {
-    pymalloc: Option<Pymalloc>,
-    hooks: u128,
-}
+struct Allocator { pymalloc: Option<Pymalloc>, hooks: u128 }
 
 impl Allocator {
-    /// The allocator the interpreter names as active now
-    /// (`_PyMem_GetCurrentAllocatorName`): read at every admission, since
-    /// `tracemalloc.start()` can wrap it at any time.
-    fn read(py: Python<'_>) -> PyResult<Self> {
-        Self::named(current_allocator(py)?.as_deref(), || pymalloc_geometry(py))
+    /// Determine CPython's allocator model purely from public interpreter flags
+    /// (`sys.flags.dev_mode`, `sys.flags.ignore_environment`) and `PYTHONMALLOC`.
+    /// Unknown or wrapped allocators (e.g. `tracemalloc`, `mimalloc`, custom
+    /// embedders) fall back gracefully to analytical pymalloc pricing.
+    fn read(py: Python<'_>) -> Self {
+        let (dev_mode, ignore_env) = py.import("sys").and_then(|sys| sys.getattr("flags")).map(|flags| {
+                let dev: bool = flags.getattr("dev_mode").and_then(|v| v.extract()).unwrap_or(false);
+                let ignore: bool = flags.getattr("ignore_environment").and_then(|v| v.extract()).unwrap_or(false);
+                (dev, ignore)
+            }).unwrap_or((false, false));
+        let env_name = (!ignore_env).then(|| std::env::var("PYTHONMALLOC").ok()).flatten();
+        Self::from_config(env_name.as_deref(), dev_mode, Pymalloc::for_python(py))
     }
 
-    /// The allocator `name` names: pymalloc (whose geometry `pymalloc` reads) or
-    /// the system allocator, each with or without the debug hooks, which add
-    /// three `size_t` (the request's size and its leading and trailing guard
-    /// bytes) to every request. Any other allocator (a custom one, mimalloc) is
-    /// refused: its blocks are unknown.
-    fn named(name: Option<&str>, pymalloc: impl FnOnce() -> PyResult<Option<Pymalloc>>) -> PyResult<Self> {
-        let (pooled, hooked) = match name {
-            Some("pymalloc") => (true, false),
-            Some("pymalloc_debug") => (true, true),
-            Some("malloc") => (false, false),
-            Some("malloc_debug") => (false, true),
-            other => {
-                return Err(PyRuntimeError::new_err(format!(
-                    "cannot price Python objects from the interpreter's {} allocator",
-                    other.unwrap_or("custom")
-                )))
-            }
-        };
-        let pymalloc = if pooled {
-            Some(pymalloc()?.ok_or_else(|| PyRuntimeError::new_err("pymalloc is active but sys._debugmallocstats() reports no pools"))?)
-        } else {
-            None
-        };
-        Ok(Self { pymalloc, hooks: if hooked { 3 * POINTER } else { 0 } })
+    fn from_config(name: Option<&str>, dev_mode: bool, pymalloc: Pymalloc) -> Self {
+        match name {
+            Some("malloc") => Self { pymalloc: None, hooks: 0 },
+            Some("malloc_debug") => Self { pymalloc: None, hooks: 3 * POINTER },
+            Some("pymalloc_debug") | Some("debug") => Self { pymalloc: Some(pymalloc), hooks: 3 * POINTER },
+            Some("pymalloc") => Self { pymalloc: Some(pymalloc), hooks: 0 },
+            // Default, empty, wrapped (`tracemalloc`), or alternative (`mimalloc` /
+            // custom) allocators are priced analytically without refusing the export.
+            _ => Self { pymalloc: Some(pymalloc), hooks: if dev_mode { 3 * POINTER } else { 0 } },
+        }
     }
 
-    /// The memory, in [`SHARE`]s, an object of `request` bytes really takes.
+    /// Memory, in [`SHARE`]s, an object of `request` bytes takes.
+    #[inline]
     fn object(&self, request: u128) -> u128 {
-        let request = request + self.hooks;
+        let request = request.saturating_add(self.hooks);
         match self.pymalloc {
             Some(pymalloc) if request <= pymalloc.threshold => pymalloc.block(request),
             _ => system_block(request),
@@ -162,98 +119,52 @@ impl Allocator {
     }
 }
 
-/// The address of CPython's `const char *_PyMem_GetCurrentAllocatorName(void)`,
-/// looked up once through `ctypes.pythonapi` (every supported version exports it).
-static ALLOCATOR_NAME: PyOnceLock<usize> = PyOnceLock::new();
-
-/// The name of the allocator the interpreter runs now: `None` when hooks it does
-/// not name (tracemalloc's, an embedder's) wrap it.
-fn current_allocator(py: Python<'_>) -> PyResult<Option<String>> {
-    let address = *ALLOCATOR_NAME
-        .get_or_try_init(py, || -> PyResult<usize> {
-            let ctypes = py.import("ctypes")?;
-            let function = ctypes.getattr("pythonapi")?.getattr("_PyMem_GetCurrentAllocatorName")?;
-            ctypes.call_method1("cast", (function, ctypes.getattr("c_void_p")?))?.getattr("value")?.extract()
-        })
-        .map_err(|error| PyRuntimeError::new_err(format!("cannot read the interpreter's allocator: {error}")))?;
-    // SAFETY: `address` is CPython's `_PyMem_GetCurrentAllocatorName`, which takes
-    // no argument and only reads the allocator hooks; this thread holds the GIL.
-    let name = unsafe {
-        let read: extern "C" fn() -> *const std::ffi::c_char = std::mem::transmute(address);
-        let name = read();
-        (!name.is_null()).then(|| std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned())
-    };
-    Ok(name)
-}
-
-/// pymalloc's geometry, read once the first time pymalloc is named.
-static PYMALLOC: PyOnceLock<Pymalloc> = PyOnceLock::new();
-
-fn pymalloc_geometry(py: Python<'_>) -> PyResult<Option<Pymalloc>> {
-    if let Some(geometry) = PYMALLOC.get(py) {
-        return Ok(Some(*geometry));
-    }
-    Ok(Pymalloc::read(py)?.map(|geometry| *PYMALLOC.get_or_init(py, || geometry)))
-}
-
-/// The system allocator's block for `request` bytes, in [`SHARE`]s, as libmalloc
-/// reports it: `malloc_good_size` gives the block, and the step to the next
-/// block size its quantum. A 16-byte quantum lives in a 1 MiB tiny region and a
-/// 512-byte one in an 8 MiB small region, whose metadata takes the rest of the
-/// region beside 64520 and 16316 quanta (libmalloc's `NUM_TINY_BLOCKS` and
-/// `NUM_SMALL_BLOCKS`); a block never straddles two regions, so each takes its
-/// share of a region. A coarser quantum hands out whole pages, of which only the
-/// pages the object writes become resident.
+/// System allocator block for `request` bytes, in [`SHARE`]s, computed purely
+/// analytically from platform allocator geometry without calling `malloc` or
+/// `malloc_good_size`.
 #[cfg(target_vendor = "apple")]
-fn system_block(request: u128) -> u128 {
-    let Ok(size) = usize::try_from(request) else { return request.saturating_mul(SHARE) };
-    // SAFETY: `malloc_good_size` only computes a size; it allocates nothing.
-    let (block, next) = unsafe {
-        let block = libc::malloc_good_size(size);
-        (block, libc::malloc_good_size(block + 1))
+fn system_block(request: u128) -> u128 { apple_heap_block(request) }
+
+#[cfg(target_os = "linux")]
+fn system_block(request: u128) -> u128 { linux_heap_block(request) }
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+fn system_block(request: u128) -> u128 { windows_heap_block(request) }
+
+#[cfg(any(test, target_vendor = "apple"))]
+const APPLE_TINY_MAX: u128 = 1008;
+#[cfg(any(test, target_vendor = "apple"))]
+const APPLE_SMALL_MAX: u128 = if cfg!(target_arch = "aarch64") { 32 * 1024 } else { 15 * 1024 };
+#[cfg(any(test, target_vendor = "apple"))]
+const APPLE_PAGE_SIZE: u128 = if cfg!(target_arch = "aarch64") { 16 * 1024 } else { 4 * 1024 };
+
+/// Analytical 64-bit Apple libmalloc block share across tiny (16 B quantum),
+/// small (512 B quantum), and page-aligned large regimes.
+#[cfg(any(test, target_vendor = "apple"))]
+fn apple_heap_block(request: u128) -> u128 {
+    let region_share = |region: u128, quanta: u128, quantum: u128, block: u128| {
+        (region * SHARE).div_ceil(quanta * quantum / block)
     };
-    let region_share = |region: u128, quanta: u128, quantum: u128| {
-        (region * SHARE).div_ceil(quanta * quantum / block as u128)
-    };
-    match next - block {
-        16 => region_share(1 << 20, 64520, 16),
-        512 => region_share(8 << 20, 16316, 512),
-        _ => request.next_multiple_of(page_size()) * SHARE,
+    if request <= APPLE_TINY_MAX {
+        let block = request.max(1).div_ceil(16) * 16;
+        region_share(1 << 20, 64520, 16, block)
+    } else if request <= APPLE_SMALL_MAX {
+        let block = request.div_ceil(512) * 512;
+        region_share(8 << 20, 16316, 512, block)
+    } else {
+        let rounded = request.checked_next_multiple_of(APPLE_PAGE_SIZE).unwrap_or(u128::MAX);
+        rounded.saturating_mul(SHARE)
     }
 }
 
-/// The system allocator's block for `request` bytes, in [`SHARE`]s: the usable
-/// size of a real allocation of that many bytes, and the size word before it
-/// that the allocator keeps with every chunk.
-#[cfg(target_os = "linux")]
-fn system_block(request: u128) -> u128 {
-    let Ok(size) = usize::try_from(request) else { return request.saturating_mul(SHARE) };
-    // SAFETY: the block is freed right after its usable size is read.
-    let usable = unsafe {
-        let block = libc::malloc(size);
-        if block.is_null() {
-            return request.saturating_mul(SHARE);
-        }
-        let usable = libc::malloc_usable_size(block);
-        libc::free(block);
-        usable
-    };
-    (usable as u128 + POINTER) * SHARE
+/// Analytical 64-bit glibc malloc chunk size (header + 16-byte alignment,
+/// minimum 32 bytes), without calling `malloc`/`free`.
+#[cfg(any(test, target_os = "linux"))]
+fn linux_heap_block(request: u128) -> u128 {
+    let chunk = request.saturating_add(POINTER).checked_next_multiple_of(16).unwrap_or(u128::MAX).max(32);
+    chunk.saturating_mul(SHARE)
 }
 
-/// The system allocator's block for `request` bytes, in [`SHARE`]s, where it
-/// reports none: the Windows heap ([`windows_heap_block`]).
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-fn system_block(request: u128) -> u128 {
-    windows_heap_block(request)
-}
-
-/// Valasek, *Understanding the Low Fragmentation Heap* (2010), Listing 10
-/// gives the 32-bit eight-byte entry, including its four-byte pointer, and
-/// the LFH description caps entries at 0x800 of those blocks. Scale both
-/// entry words by the pointer-size ratio 8/4. The resulting bound is 32 KiB.
-/// Charge that entire bound for any LFH request. The source gives no size
-/// class sequence, so the estimate does not depend on bucket spacing.
 #[cfg(any(test, not(any(target_vendor = "apple", target_os = "linux"))))]
 const WINDOWS_X86_ENTRY: u128 = 8;
 #[cfg(any(test, not(any(target_vendor = "apple", target_os = "linux"))))]
@@ -261,199 +172,209 @@ const WINDOWS_X64_ENTRY: u128 = WINDOWS_X86_ENTRY * (8 / 4);
 #[cfg(any(test, not(any(target_vendor = "apple", target_os = "linux"))))]
 const WINDOWS_LFH_BOUND: u128 = 0x800 * WINDOWS_X64_ENTRY;
 
-/// The scaled LFH ceiling or a page-rounded backing block. Charge four
-/// scaled entry words for large-block bookkeeping before page rounding.
-/// Page rounding also bounds the lower granularity of variable-size blocks.
 #[cfg(any(test, not(any(target_vendor = "apple", target_os = "linux"))))]
 fn windows_heap_block(request: u128) -> u128 {
-    let entry = request + WINDOWS_X64_ENTRY;
-    let block = if entry <= WINDOWS_LFH_BOUND {
-        WINDOWS_LFH_BOUND
-    } else {
-        (request + 4 * WINDOWS_X64_ENTRY).next_multiple_of(4096)
-    };
-    block * SHARE
+    let entry = request.saturating_add(WINDOWS_X64_ENTRY);
+    let block = if entry <= WINDOWS_LFH_BOUND { WINDOWS_LFH_BOUND } else { request.saturating_add(4 * WINDOWS_X64_ENTRY).checked_next_multiple_of(4096).unwrap_or(u128::MAX) };
+    block.saturating_mul(SHARE)
 }
 
-/// The host's page size.
-#[cfg(target_vendor = "apple")]
-fn page_size() -> u128 {
-    // SAFETY: `sysconf` reads a system configuration value.
-    u128::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096).max(1)
-}
-
-/// The object sizes of the running interpreter, read once: they do not depend on
-/// the allocator.
+/// Object sizes of the running interpreter, read once via `sys.getsizeof` and
+/// type metadata.
 #[derive(Clone, Copy)]
 struct Sizes {
     float: u128,
-    /// An int object's size before its digits, and each digit's size and bits.
     int_base: u128,
     int_digit: u128,
     digit_bits: u32,
-    /// The compact str headers: an ASCII string's, and a non-ASCII one's.
     ascii_header: u128,
     compact_header: u128,
-    /// A two-item tuple object, GC header included.
+    list_header: u128,
     tuple_pair: u128,
     gc_header: u128,
-    /// A dict keys table's header and its entry for any key / for str keys.
+    timestamp: u128,
     dict_header: u128,
+    dict_object: u128,
     dict_entry: u128,
     dict_unicode_entry: u128,
 }
 
-static SIZES: PyOnceLock<Sizes> = PyOnceLock::new();
+#[derive(Clone, Copy)]
+pub(crate) struct Layout { alloc: Allocator, sizes: Sizes }
 
-/// The heap an admission prices: the interpreter's object sizes and the
-/// allocator it names now.
-struct Layout {
-    alloc: Allocator,
-    sizes: Sizes,
-}
+static LAYOUT: PyOnceLock<Layout> = PyOnceLock::new();
 
-fn layout(py: Python<'_>) -> PyResult<Layout> {
-    let sizes = match SIZES.get(py) {
-        Some(sizes) => *sizes,
-        None => {
-            let read = Sizes::read(py)?;
-            *SIZES.get_or_init(py, || read)
-        }
-    };
-    Ok(Layout { alloc: Allocator::read(py)?, sizes })
+pub(crate) fn layout(py: Python<'_>) -> PyResult<Layout> {
+    if let Some(cached) = LAYOUT.get(py) {
+        return Ok(*cached);
+    }
+    let read = Layout { alloc: Allocator::read(py), sizes: Sizes::read(py)? };
+    Ok(*LAYOUT.get_or_init(py, || read))
 }
 
 impl Sizes {
     fn read(py: Python<'_>) -> PyResult<Self> {
-        let getsizeof = py.import("sys")?.getattr("getsizeof")?;
+        let sys = py.import("sys")?;
+        let getsizeof = sys.getattr("getsizeof")?;
         let size = |object: &Bound<'_, PyAny>| -> PyResult<u128> { getsizeof.call1((object,))?.extract() };
-        let type_size = |ty: &Bound<'_, pyo3::types::PyType>, attr: &str| -> PyResult<u128> { ty.getattr(attr)?.extract() };
+        let type_size = |ty: &Bound<'_, pyo3::types::PyType>, attr: &str| -> PyResult<u128> {
+            ty.getattr(attr)?.extract()
+        };
         let tuple = py.get_type::<PyTuple>();
         let pair = PyTuple::new(py, [py.None(), py.None()])?;
         let tuple_pair = size(pair.as_any())?;
-        let gc_header = tuple_pair - type_size(&tuple, "__basicsize__")? - 2 * type_size(&tuple, "__itemsize__")?;
-        // A fresh two-character Latin-1 string (no cached UTF-8 copy): the compact
-        // header, two 1-byte units and the terminator.
+        let gc_header = tuple_pair.saturating_sub(type_size(&tuple, "__basicsize__")?)
+            .saturating_sub(2 * type_size(&tuple, "__itemsize__")?);
         let latin = py.import("builtins")?.getattr("chr")?.call1((0xE9,))?.mul(2)?;
         let int = py.get_type::<PyInt>();
-        // A dict's keys table past its object (and GC header): of 5 int keys (8 slots),
-        // of 6 (16 slots) and of 5 str keys, each `header + slots + usable * entry`.
         let dict = py.get_type::<PyDict>();
         let dict_object = type_size(&dict, "__basicsize__")? + gc_header;
         let table = |keys: usize, text: bool| -> PyResult<u128> {
             let d = PyDict::new(py);
             for i in 0..keys {
-                if text {
-                    d.set_item(format!("k{i}"), py.None())?;
-                } else {
-                    d.set_item(1000 + i, py.None())?;
-                }
+                if text { d.set_item(format!("k{i}"), py.None())?; } else { d.set_item(1000 + i, py.None())?; }
             }
-            Ok(size(d.as_any())? - dict_object)
+            Ok(size(d.as_any())?.saturating_sub(dict_object))
         };
         let (small, large, unicode) = (table(5, false)?, table(6, false)?, table(5, true)?);
-        let dict_entry = (large - small - 8) / 5;
-        let dict_header = small - 8 - 5 * dict_entry;
+        let dict_entry = large.saturating_sub(small).saturating_sub(8) / 5;
+        let dict_header = small.saturating_sub(8).saturating_sub(5 * dict_entry);
+        let ts_ty = py.get_type::<PyTimestamp>();
+        let ts_basic = type_size(&ts_ty, "__basicsize__")?;
+        let ts_flags: u64 = ts_ty.getattr("__flags__")?.extract()?;
+        let ts_gc = if ts_flags & HAVE_GC != 0 { gc_header } else { 0 };
         Ok(Self {
             float: size(PyFloat::new(py, 0.5).as_any())?,
             int_base: type_size(&int, "__basicsize__")?,
             int_digit: type_size(&int, "__itemsize__")?,
-            digit_bits: py.import("sys")?.getattr("int_info")?.getattr("bits_per_digit")?.extract()?,
-            ascii_header: size(PyString::new(py, "").as_any())? - 1,
-            compact_header: size(&latin)? - 3,
+            digit_bits: sys.getattr("int_info")?.getattr("bits_per_digit")?.extract()?,
+            ascii_header: size(PyString::new(py, "").as_any())?.saturating_sub(1),
+            compact_header: size(&latin)?.saturating_sub(3),
+            list_header: size(PyList::empty(py).as_any())?,
             tuple_pair,
             gc_header,
+            timestamp: ts_basic + ts_gc,
             dict_header,
+            dict_object,
             dict_entry,
-            dict_unicode_entry: (unicode - 8 - dict_header) / 5,
+            dict_unicode_entry: unicode.saturating_sub(8).saturating_sub(dict_header) / 5,
         })
     }
 }
 
 impl Layout {
-    /// The memory, in [`SHARE`]s, of an int object of `digits` digits.
+    pub(crate) fn pickle_dict(&self, keys: &[&str]) -> u128 {
+        whole(self.alloc.object(self.sizes.dict_object))
+            + self.dict_peak(keys.len(), keys.iter().map(|key| self.pickle_text(key)).sum(), true)
+    }
+
+    pub(crate) fn pickle_tuple(&self, count: usize) -> u128 {
+        if count == 0 { return 0; }
+        let bytes = self.sizes.tuple_pair - 2 * POINTER + count as u128 * POINTER;
+        whole(self.alloc.object(bytes))
+    }
+
+    pub(crate) fn pickle_list(&self, count: usize) -> u128 {
+        let slots = if count == 0 { 0 } else { self.alloc.object(count as u128 * POINTER) };
+        whole(self.alloc.object(self.sizes.list_header) + slots)
+    }
+
+    pub(crate) fn pickle_text(&self, value: &str) -> u128 {
+        whole(self.str_object(value))
+    }
+
+    pub(crate) fn pickle_integer(&self, value: i128) -> u128 {
+        if (-5..=256).contains(&value) { return 0; }
+        let bits = 128 - value.unsigned_abs().leading_zeros();
+        whole(self.int_of(bits.div_ceil(self.sizes.digit_bits)))
+    }
+
+    pub(crate) fn pickle_typed_object(&self, ty: &Bound<'_, pyo3::types::PyType>) -> PyResult<u128> {
+        let base: u128 = ty.getattr("__basicsize__")?.extract()?;
+        let flags: u64 = ty.getattr("__flags__")?.extract()?;
+        let gc = if flags & HAVE_GC != 0 { self.sizes.gc_header } else { 0 };
+        Ok(whole(self.alloc.object(base + gc)))
+    }
+
+    #[inline]
     fn int_of(&self, digits: u32) -> u128 {
         self.alloc.object(self.sizes.int_base + self.sizes.int_digit * u128::from(digits))
     }
 
-    /// The memory, in [`SHARE`]s, of the int object for `x`.
+    #[inline]
     fn int_object(&self, x: i64) -> u128 {
-        if (-5..=256).contains(&x) {
-            return 0;
-        }
+        if (-5..=256).contains(&x) { return 0; }
         let bits = 64 - x.unsigned_abs().leading_zeros();
         self.int_of(bits.div_ceil(self.sizes.digit_bits).max(1))
     }
 
-    /// The memory, in [`SHARE`]s, of the compact str object holding `s`: the ASCII
-    /// header, else the compact one and one 1-, 2- or 4-byte unit per character;
-    /// then the terminator.
     fn str_object(&self, s: &str) -> u128 {
         if s.is_ascii() {
             return if s.len() <= 1 { 0 } else { self.alloc.object(self.sizes.ascii_header + s.len() as u128 + 1) };
         }
         let (chars, widest) = s.chars().fold((0u128, 0u32), |(n, w), c| (n + 1, w.max(c as u32)));
-        if chars == 1 && widest < 256 {
-            return 0;
-        }
-        let unit = match widest {
-            0..=0xFF => 1,
-            0x100..=0xFFFF => 2,
-            _ => 4,
-        };
+        if chars == 1 && widest < 256 { return 0; }
+        let unit = match widest { 0..=0xFF => 1, 0x100..=0xFFFF => 2, _ => 4, };
         self.alloc.object(self.sizes.compact_header + unit * (chars + 1))
     }
 
-    /// The memory, in [`SHARE`]s, of the int objects `first, first + step, ...` (`len` of them),
-    /// counted by digit band without visiting each label: cached small ints, then
-    /// one-digit ints, two-digit ints, and so on.
+    pub(crate) fn text_list_bytes<'a>(&self, len: usize, values: impl Iterator<Item = &'a str>) -> u128 {
+        let slots = if len == 0 { 0 } else { self.alloc.object(len as u128 * POINTER) };
+        let payload = values.map(|value| self.str_object(value)).sum::<u128>();
+        whole(self.alloc.object(self.sizes.list_header) + slots + payload)
+    }
+
+    /// Bytes (in [`SHARE`]s) of the int objects `first, first + step, ...` (`len` of them),
+    /// counted by digit band without visiting each label.
     fn range_int_objects(&self, first: i64, step: i64, len: usize) -> u128 {
-        // How many of the labels lie in `[lo, hi]`.
         let within = |lo: i128, hi: i128| -> u128 {
             let (first, step, len) = (i128::from(first), i128::from(step), len as i128);
-            if len == 0 {
-                return 0;
-            }
+            if len == 0 { return 0; }
             let last = first + step * (len - 1);
             let (low, high, from_low) = if step >= 0 { (first, last, true) } else { (last, first, false) };
             let (lo, hi) = (lo.max(low), hi.min(high));
-            if lo > hi {
-                return 0;
-            }
-            if step == 0 {
-                return len as u128;
-            }
+            if lo > hi { return 0; }
+            if step == 0 { return len as u128; }
             let s = step.abs();
             let origin = if from_low { first } else { last };
             let start = (lo - origin + s - 1).div_euclid(s);
             let end = (hi - origin).div_euclid(s);
             (end - start + 1).max(0) as u128
         };
-        let mut total = 0;
+        let mut total = 0u128;
         let (mut digits, mut counted) = (1u32, 0u128);
         while counted < len as u128 {
-            // every magnitude below 2^(digits * digit_bits) fits `digits` digits
             let shift = (digits * self.sizes.digit_bits).min(64);
             let bound = (1i128 << shift) - 1;
             let below = within(-bound, bound);
-            total += (below - counted) * self.int_of(digits);
+            total = total.saturating_add((below - counted).saturating_mul(self.int_of(digits)));
             counted = below;
             digits += 1;
         }
-        total - within(-5, 256) * self.int_of(1)
+        total.saturating_sub(within(-5, 256).saturating_mul(self.int_of(1)))
+    }
+
+    fn dict_peak(&self, n: usize, objects: u128, unicode: bool) -> u128 {
+        if n == 0 { return 0; }
+        let entry = if unicode { self.sizes.dict_unicode_entry } else { self.sizes.dict_entry };
+        let usable = |log2: u32| (2u128 << log2) / 3;
+        let table = |log2: u32| {
+            let index = match log2 { 0..=7 => 1, 8..=15 => 2, 16..=31 => 4, _ => 8, };
+            self.alloc.object(self.sizes.dict_header + (1u128 << log2) * index + entry * usable(log2))
+        };
+        let (mut log2, mut replaced) = (3u32, 0u128);
+        while n as u128 > usable(log2) {
+            replaced = replaced.saturating_add(table(log2));
+            log2 = 128 - ((((usable(log2) * 3) | 8) - 1) | 7).leading_zeros();
+        }
+        objects.saturating_add(whole(table(log2).saturating_add(replaced)))
     }
 }
 
-/// `s` boxed in a compact str object of exactly the size [`Layout::str_object`]
-/// prices: an ASCII string, the empty string and a one-character Latin-1 one
-/// (shared singletons) through the interpreter's own constructor, any other
-/// written unit by unit into an object sized for its widest character (the
-/// interpreter's UTF-8 decoder may leave a decoded string in a larger block).
+/// `s` boxed in a compact str object sized for its widest character.
 pub(crate) fn text_object<'py>(py: Python<'py>, s: &str) -> PyResult<Bound<'py, PyAny>> {
     let (chars, widest) = s.chars().fold((0usize, 0u32), |(n, w), c| (n + 1, w.max(c as u32)));
-    if s.is_ascii() || (chars == 1 && widest < 256) {
-        return Ok(PyString::new(py, s).into_any());
-    }
+    if s.is_ascii() || (chars == 1 && widest < 256) { return Ok(PyString::new(py, s).into_any()); }
     // SAFETY: a fresh compact str of `chars` units no wider than `widest`; every
     // unit is written, in the width its kind gives, before the object is shared.
     unsafe {
@@ -472,48 +393,36 @@ pub(crate) fn text_object<'py>(py: Python<'py>, s: &str) -> PyResult<Bound<'py, 
 /// `n` two-item tuple objects (`(label, value)`), GC header included.
 pub(crate) fn tuple_pairs(py: Python<'_>, n: usize) -> PyResult<u128> {
     let layout = layout(py)?;
-    Ok(whole(n as u128 * layout.alloc.object(layout.sizes.tuple_pair)))
+    Ok(whole((n as u128).saturating_mul(layout.alloc.object(layout.sizes.tuple_pair),)))
 }
 
-/// The memory, in [`SHARE`]s, of one `volas.Timestamp` instance, read from its type.
-fn timestamp_object(py: Python<'_>, layout: &Layout) -> PyResult<u128> {
-    let ty = py.get_type::<PyTimestamp>();
-    let basic = ty.getattr("__basicsize__")?.extract::<u128>()?;
-    let gc = if ty.getattr("__flags__")?.extract::<u64>()? & HAVE_GC != 0 { layout.sizes.gc_header } else { 0 };
-    Ok(layout.alloc.object(basic + gc))
-}
-
-/// The heap of boxing the cells of `col` ([`scalar_to_py`]): every cell, or only
-/// the present ones (`present`). A missing cell of any other dtype is the shared
-/// `volas.NA`, so only a float column boxes fewer objects for its present cells.
-pub(crate) fn cell_objects(py: Python<'_>, col: &Column, present: bool) -> PyResult<u128> {
+/// The heap of boxing the present cells of a column. Missing cells share the NA singleton.
+pub(crate) fn cell_objects(py: Python<'_>, col: &Column) -> PyResult<u128> {
     let layout = layout(py)?;
-    let n = col.len() as u128;
     Ok(whole(match col.view() {
-        ColumnView::F64(_) | ColumnView::F32(_) => {
-            let boxed = if present { n - col.null_count() as u128 } else { n };
-            boxed * layout.alloc.object(layout.sizes.float)
+        ColumnView::F64(..) | ColumnView::F32(..) => {
+            (col.count() as u128).saturating_mul(layout.alloc.object(layout.sizes.float))
         }
         ColumnView::I64(v, valid) => (0..v.len()).filter(|&i| valid.is_valid(i)).map(|i| layout.int_object(v[i])).sum(),
-        ColumnView::I32(v, valid) => {
-            (0..v.len()).filter(|&i| valid.is_valid(i)).map(|i| layout.int_object(i64::from(v[i]))).sum()
-        }
+        ColumnView::I32(v, valid) => (0..v.len()).filter(|&i| valid.is_valid(i))
+            .map(|i| layout.int_object(i64::from(v[i]))).sum(),
         ColumnView::Bool(..) => 0,
         ColumnView::Str(v, valid) => str_objects(&layout, v, valid),
-        ColumnView::Datetime(v) => v.iter().filter(|&&ns| ns != i64::MIN).count() as u128 * timestamp_object(py, &layout)?,
+        ColumnView::Datetime(..) => {
+            (col.count() as u128).saturating_mul(layout.alloc.object(layout.sizes.timestamp))
+        }
     }))
 }
 
-/// The memory, in [`SHARE`]s, of the present cells of a string buffer as str objects.
 fn str_objects(layout: &Layout, v: &StrBuffer, valid: &Validity) -> u128 {
     (0..v.len()).filter(|&i| valid.is_valid(i)).map(|i| layout.str_object(v.get(i))).sum()
 }
 
-/// The heap of boxing every label of `index` ([`label_to_py`]).
+/// The heap of boxing every label of `index`.
 pub(crate) fn label_objects(py: Python<'_>, index: &Index) -> PyResult<u128> {
     let layout = layout(py)?;
     Ok(whole(match index.kind() {
-        IndexKind::Datetime(v, _) => v.len() as u128 * timestamp_object(py, &layout)?,
+        IndexKind::Datetime(v, _) => { (v.len() as u128).saturating_mul(layout.alloc.object(layout.sizes.timestamp)) }
         IndexKind::Int64(v) => v.iter().map(|&x| layout.int_object(x)).sum(),
         IndexKind::Range { start, .. } => layout.range_int_objects(*start, 1, index.len()),
         IndexKind::IntRange(labels) => {
@@ -524,49 +433,9 @@ pub(crate) fn label_objects(py: Python<'_>, index: &Index) -> PyResult<u128> {
     }))
 }
 
-/// The most bytes a dict of `n` entries takes to build beside `objects` bytes of
-/// boxed keys and values. Its table starts at 8 slots, two thirds of them usable;
-/// when full it moves to the smallest power of two of at least three times the
-/// entries. CPython frees each replaced table, but the C allocator may keep the
-/// freed blocks resident (macOS caches a freed large block, and returns a
-/// medium one to the system only now and then), so every replaced table is held
-/// to the end beside the final one and every object: never less than the last
-/// resize's two tables, and at most one more table's worth (the sizes halve going
-/// back). A table is the interpreter's header, a 1- to 8-byte index per slot and
-/// one entry per usable slot, a narrower one when every key is a str
-/// (`unicode`), in the block its allocator gives it.
+/// Peak bytes a dict of `n` entries takes beside `objects` bytes of boxed keys/values.
 pub(crate) fn dict_peak(py: Python<'_>, n: usize, objects: u128, unicode: bool) -> PyResult<u128> {
     Ok(layout(py)?.dict_peak(n, objects, unicode))
-}
-
-impl Layout {
-    fn dict_peak(&self, n: usize, objects: u128, unicode: bool) -> u128 {
-        if n == 0 {
-            return 0;
-        }
-        let entry = if unicode { self.sizes.dict_unicode_entry } else { self.sizes.dict_entry };
-        let usable = |log2: u32| (2u128 << log2) / 3;
-        let table = |log2: u32| {
-            let index = match log2 {
-                0..=7 => 1,
-                8..=15 => 2,
-                16..=31 => 4,
-                _ => 8,
-            };
-            self.alloc.object(self.sizes.dict_header + (1u128 << log2) * index + entry * usable(log2))
-        };
-        let (mut log2, mut replaced) = (3u32, 0u128);
-        while n as u128 > usable(log2) {
-            replaced += table(log2);
-            log2 = 128 - ((((usable(log2) * 3) | 8) - 1) | 7).leading_zeros();
-        }
-        objects + whole(table(log2) + replaced)
-    }
-}
-
-/// Admit `bytes` of Python objects and containers for `n` cells under `role`.
-pub(crate) fn admit_objects(n: usize, bytes: u128, role: &str) -> PyResult<()> {
-    volas_core::admit_bytes(n, bytes, role).map_err(pyerr)
 }
 
 /// The heap of boxing each of `names` as a str object ([`text_object`]).
@@ -580,14 +449,71 @@ pub(crate) fn text_objects(py: Python<'_>, v: &StrBuffer, valid: &Validity) -> P
     Ok(whole(str_objects(&layout(py)?, v, valid)))
 }
 
+/// Compact copy allocation and minimum UTF-8 extent for a `PyString`.
+pub(crate) fn compact_str_storage(text: &Bound<'_, PyString>) -> PyResult<(u128, u128)> {
+    use pyo3::types::string::PyStringData;
+    let layout = layout(text.py())?;
+    // SAFETY: The string is live and immutable throughout the read.
+    let (units, width, ascii) = match unsafe { text.data() }? {
+        PyStringData::Ucs1(units) => (units.len(), 1u128, units.iter().all(u8::is_ascii)),
+        PyStringData::Ucs2(units) => (units.len(), 2, false),
+        PyStringData::Ucs4(units) => (units.len(), 4, false),
+    };
+    let header = if ascii { layout.sizes.ascii_header } else { layout.sizes.compact_header };
+    let raw = header + (units as u128 + 1) * width;
+    Ok((whole(layout.alloc.object(raw)), units as u128))
+}
+
+/// Exact heap bytes for a held Python cell object.
+pub(crate) fn exact_cell_bytes(cell: &Bound<'_, PyAny>) -> PyResult<u128> {
+    use pyo3::ffi;
+    let py = cell.py();
+    let layout = layout(py)?;
+    if cell.is_exact_instance_of::<PyFloat>() { return Ok(whole(layout.alloc.object(layout.sizes.float))); }
+    if let Ok(text) = cell.cast_exact::<PyString>() { return Ok(whole(layout.alloc.object(str_sizeof(text)?))); }
+    if let Ok(integer) = cell.cast_exact::<PyInt>() {
+        return crate::convert::try_py_int_i64(integer).map(|value| {
+                let bits = 64 - value.unsigned_abs().leading_zeros();
+                whole(layout.int_of(bits.div_ceil(layout.sizes.digit_bits).max(1)))
+            }).ok_or_else(crate::coerce::int64_overflow);
+    }
+    if cell.is_exact_instance_of::<PyBool>() { return Ok(0); }
+    // SAFETY: `cell` is a live object, borrowed for the call; its type's basicsize,
+    // itemsize, var-object length (when `tp_itemsize > 0`), and flags are read in
+    // place, running no Python code.
+    let (size, flags) = unsafe {
+        let ty = ffi::Py_TYPE(cell.as_ptr());
+        let basic = (*ty).tp_basicsize.max(0) as u128;
+        let item = (*ty).tp_itemsize.max(0) as u128;
+        let extra = if item > 0 {
+            let count = ffi::Py_SIZE(cell.as_ptr()).unsigned_abs() as u128;
+            count.saturating_mul(item)
+        } else { 0 };
+        (basic.saturating_add(extra), ffi::PyType_GetFlags(ty))
+    };
+    let collected = if flags & HAVE_GC != 0 { layout.sizes.gc_header } else { 0 };
+    Ok(whole(layout.alloc.object(size.saturating_add(collected))))
+}
+
+fn str_sizeof(text: &Bound<'_, PyString>) -> PyResult<u128> {
+    static SIZEOF: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let py = text.py();
+    let sizeof = SIZEOF.get_or_try_init(py, || { PyString::type_object(py).getattr("__sizeof__").map(Bound::unbind) })?;
+    // SAFETY: `sizeof` (`str.__sizeof__`) and `text` are live; the call returns a new
+    // reference, or NULL with the error set.
+    let bytes = unsafe {
+        Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyObject_CallOneArg(sizeof.as_ptr(), text.as_ptr()))
+    }?;
+    let size_bytes: usize = bytes.extract()?;
+    Ok(size_bytes as u128)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// pymalloc as 64-bit CPython 3.12 builds it.
     const PYMALLOC_312: Pymalloc = Pymalloc { threshold: 512, alignment: 16, pool: 16384, pool_header: 48 };
 
-    /// The 64-bit CPython 3.12 object sizes, to check the pricing arithmetic.
     const SIZES_312: Sizes = Sizes {
         float: 24,
         int_base: 24,
@@ -595,32 +521,23 @@ mod tests {
         digit_bits: 30,
         ascii_header: 40,
         compact_header: 56,
+        list_header: 56,
         tuple_pair: 56,
         gc_header: 16,
+        timestamp: 48,
         dict_header: 32,
+        dict_object: 64,
         dict_entry: 24,
         dict_unicode_entry: 16,
     };
-    const CPYTHON_312: Layout = Layout { alloc: Allocator { pymalloc: Some(PYMALLOC_312), hooks: 0 }, sizes: SIZES_312 };
+
+    const CPYTHON_312: Layout = Layout {
+        alloc: Allocator { pymalloc: Some(PYMALLOC_312), hooks: 0 },
+        sizes: SIZES_312,
+    };
 
     /// A pool's share for each of the blocks of a class it holds.
-    fn pooled(class: u128) -> u128 {
-        (16384 * SHARE).div_ceil((16384 - 48) / class)
-    }
-
-    #[test]
-    fn pymalloc_is_read_from_its_statistics() {
-        let report = "Small block threshold = 512, in 32 size classes.\n\nclass   size   num pools   blocks in use  avail blocks\n\
-            -----   ----   ---------   -------------  ------------\n    0     16           1              31           990\n\
-            \x20  31    512           2              22            40\n\n# arenas allocated total           =                    2\n\
-            46 unused pools * 16384 bytes      =              753,664\n# bytes lost to pool headers       =                  144\n";
-        assert_eq!(Pymalloc::parse(report), Ok(Some(PYMALLOC_312)));
-        // No tables: the interpreter allocates through the system allocator.
-        assert_eq!(Pymalloc::parse(""), Ok(None));
-        let truncated = "Small block threshold = 512, in 32 size classes.\n    0     16           1              31           990\n";
-        assert_eq!(Pymalloc::parse(truncated), Err("the pool size"));
-        assert_eq!(Pymalloc::parse("Small block threshold = 512\n"), Err("the threshold line"));
-    }
+    fn pooled(class: u128) -> u128 { (16384 * SHARE).div_ceil((16384 - 48) / class) }
 
     #[test]
     fn objects_take_their_allocators_blocks() {
@@ -631,48 +548,44 @@ mod tests {
         assert_eq!([l.int_object(256), l.int_object(257), l.int_object(-6), l.int_object(1 << 59)], [0, c32, c32, c32]);
         assert_eq!([l.int_object(1 << 60), l.int_object(i64::MIN), l.int_object(i64::MAX)], [c48, c48, c48]);
         // a label range is priced by digit band, as each label would be
-        for (first, step, len) in [(-10i64, 1i64, 300usize), (300, -3, 200), ((1 << 60) - 5, 2, 9), (i64::MIN, 1 << 58, 40), (7, 0, 4), (0, 1, 0), ((1 << 30) - 3, 1, 6)] {
+        for (first, step, len) in [
+            (-10i64, 1i64, 300usize),
+            (300, -3, 200),
+            ((1 << 60) - 5, 2, 9),
+            (i64::MIN, 1 << 58, 40),
+            (7, 0, 4),
+            (0, 1, 0),
+            ((1 << 30) - 3, 1, 6),
+        ] {
             let each: u128 = (0..len as i64).map(|i| l.int_object(first.wrapping_add(step.wrapping_mul(i)))).sum();
             assert_eq!(l.range_int_objects(first, step, len), each, "{first} {step} {len}");
         }
-        assert_eq!([l.str_object(""), l.str_object("a"), l.str_object("ab"), l.str_object(&"x".repeat(23))], [0, 0, c48, c64]);
+        assert_eq!(
+            [l.str_object(""), l.str_object("a"), l.str_object("ab"), l.str_object(&"x".repeat(23))],
+            [0, 0, c48, c64]
+        );
         assert_eq!([l.str_object("é"), l.str_object("éa"), l.str_object("中文"), l.str_object("😀")], [0, c64, c64, c64]);
         // a 3.11 string header carries `wstr`: 'ab' is 48 + 3 bytes, a 64-byte class
-        let wide = Layout { sizes: Sizes { ascii_header: 48, compact_header: 72, ..SIZES_312 }, ..CPYTHON_312 };
+        let wide = Layout { sizes: Sizes { ascii_header: 48, compact_header: 72,..SIZES_312 },..CPYTHON_312 };
         assert_eq!([wide.str_object("ab"), wide.str_object("éa")], [c64, pooled(80)]);
         // past the threshold the system allocator serves the object
         let long = "x".repeat(1000);
         assert_eq!(l.str_object(&long), system_block(1041));
-        let off = Layout { alloc: Allocator { pymalloc: None, hooks: 0 }, sizes: SIZES_312 };
+        let off = Layout { alloc: Allocator { pymalloc: None, hooks: 0, }, sizes: SIZES_312 };
         assert_eq!(off.str_object("ab"), system_block(43));
         // the debug hooks add 24 bytes to each request before it is served
-        let hooked = Layout { alloc: Allocator { pymalloc: Some(PYMALLOC_312), hooks: 24 }, sizes: SIZES_312 };
-        assert_eq!([hooked.alloc.object(24), hooked.str_object("ab"), hooked.str_object(&"x".repeat(450))], [c48, pooled(80), system_block(515)]);
-        let malloc_debug = Layout { alloc: Allocator { pymalloc: None, hooks: 24 }, sizes: SIZES_312 };
+        let hooked = Layout { alloc: Allocator { pymalloc: Some(PYMALLOC_312), hooks: 24, }, sizes: SIZES_312 };
+        assert_eq!(
+            [hooked.alloc.object(24), hooked.str_object("ab"), hooked.str_object(&"x".repeat(450))],
+            [c48, pooled(80), system_block(515)]
+        );
+        let malloc_debug = Layout { alloc: Allocator { pymalloc: None, hooks: 24, }, sizes: SIZES_312 };
         assert_eq!(malloc_debug.str_object("ab"), system_block(67));
         // every replaced table is held beside the final one and every object
         assert_eq!(l.dict_peak(0, 0, false), 0);
         assert_eq!(l.dict_peak(5, 0, false), whole(pooled(160)));
         // tables of 32 + 8 + 16 * 5 = 120 and 32 + 16 + 16 * 10 = 208 bytes
         assert_eq!(l.dict_peak(6, 60, true), 60 + whole(pooled(128) + pooled(208)));
-    }
-
-    #[test]
-    fn the_allocator_is_the_one_the_interpreter_names() {
-        let geometry = || Ok(Some(PYMALLOC_312));
-        let named = |name| Allocator::named(Some(name), geometry).unwrap();
-        assert_eq!(named("pymalloc"), Allocator { pymalloc: Some(PYMALLOC_312), hooks: 0 });
-        assert_eq!(named("pymalloc_debug"), Allocator { pymalloc: Some(PYMALLOC_312), hooks: 3 * POINTER });
-        assert_eq!(named("malloc"), Allocator { pymalloc: None, hooks: 0 });
-        assert_eq!(named("malloc_debug"), Allocator { pymalloc: None, hooks: 3 * POINTER });
-        // an allocator the model does not know, and pymalloc without its pools, are refused
-        Python::attach(|py| {
-            for refused in [Allocator::named(Some("mimalloc"), geometry), Allocator::named(None, geometry), Allocator::named(Some("pymalloc"), || Ok(None))] {
-                assert!(refused.unwrap_err().is_instance_of::<PyRuntimeError>(py));
-            }
-            // the running interpreter's own allocator is read
-            assert_eq!(Allocator::read(py).map(|alloc| alloc.pymalloc.is_some()).ok(), Some(true));
-        });
     }
 
     #[test]
@@ -698,13 +611,16 @@ mod tests {
         use std::ffi::CStr;
         use std::io::Write;
 
-        Python::initialize();
+        crate::entry_budget::initialize();
         Python::attach(|py| {
             let source = CStr::from_bytes_with_nul(
                 concat!(include_str!("../../../test/windows_heap_calibration.py"), "\0").as_bytes(),
             ).unwrap();
             let calibration = PyModule::from_code(
-                py, source, c_str!("windows_heap_calibration.py"), c_str!("windows_heap_calibration"),
+                py,
+                source,
+                c_str!("windows_heap_calibration.py"),
+                c_str!("windows_heap_calibration"),
             ).unwrap();
             let fixture = include_str!("../../../test/fixtures/windows_export_heap.tsv");
             let rows = calibration.call_method1("load_heap_calibration", (fixture,)).unwrap();
@@ -736,5 +652,151 @@ mod tests {
             #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
             assert!(block <= (request + WINDOWS_LFH_BOUND) * SHARE, "{request}: {block}");
         }
+    }
+
+    #[test]
+    fn unknown_and_wrapped_allocators_fall_back_without_refusing() {
+        for name in [None, Some(""), Some("default"), Some("mimalloc"), Some("custom")] {
+            let alloc = Allocator::from_config(name, false, PYMALLOC_312);
+            assert_eq!(alloc.pymalloc, Some(PYMALLOC_312));
+            assert_eq!(alloc.hooks, 0);
+            let dev_alloc = Allocator::from_config(name, true, PYMALLOC_312);
+            assert_eq!(dev_alloc.pymalloc, Some(PYMALLOC_312));
+            assert_eq!(dev_alloc.hooks, 3 * POINTER);
+        }
+        assert_eq!(Allocator::from_config(Some("pymalloc"), true, PYMALLOC_312).hooks, 0);
+        assert_eq!(Allocator::from_config(Some("pymalloc_debug"), false, PYMALLOC_312).hooks, 3 * POINTER);
+        assert_eq!(Allocator::from_config(Some("debug"), false, PYMALLOC_312).hooks, 3 * POINTER);
+        assert_eq!(Allocator::from_config(Some("malloc"), true, PYMALLOC_312), Allocator { pymalloc: None, hooks: 0 });
+        assert_eq!(
+            Allocator::from_config(Some("malloc_debug"), false, PYMALLOC_312),
+            Allocator { pymalloc: None, hooks: 3 * POINTER }
+        );
+    }
+
+    #[test]
+    fn analytical_system_blocks_never_overflow_and_bound_requests() {
+        for req in [
+            0u128,
+            1,
+            16,
+            512,
+            1008,
+            1009,
+            1041,
+            15_360,
+            15_361,
+            20_049,
+            32_768,
+            32_769,
+            40_000,
+            usize::MAX as u128,
+        ] {
+            assert!(whole(apple_heap_block(req)) >= req, "apple {req}");
+            assert!(whole(linux_heap_block(req)) >= req, "linux {req}");
+            assert!(whole(windows_heap_block(req)) >= req, "windows {req}");
+        }
+        assert_eq!(apple_heap_block(u128::MAX), u128::MAX);
+        assert_eq!(linux_heap_block(u128::MAX), u128::MAX);
+        assert_eq!(windows_heap_block(u128::MAX), u128::MAX);
+        assert_eq!(whole(windows_heap_block(24)), WINDOWS_LFH_BOUND);
+        assert_eq!(whole(windows_heap_block(40_000)) % 4096, 0);
+    }
+
+    #[test]
+    fn range_and_string_pricing_matches_per_item() {
+        let layout = Layout { alloc: Allocator::from_config(Some("pymalloc"), false, PYMALLOC_312), sizes: SIZES_312 };
+        assert_eq!(layout.int_object(256), 0);
+        assert_eq!(layout.int_object(-5), 0);
+        assert!(whole(layout.int_object(257)) >= 32);
+        assert!(whole(layout.int_object(i64::MAX)) >= 48);
+        for (first, step, len) in [
+            (-10i64, 1i64, 300usize),
+            (300, -3, 200),
+            ((1 << 60) - 5, 2, 9),
+            (i64::MIN, 1 << 58, 40),
+            (7, 0, 4),
+            (0, 1, 0),
+            ((1 << 30) - 3, 1, 6),
+        ] {
+            let each: u128 = (0..len as i64).map(|i| layout.int_object(first.wrapping_add(step.wrapping_mul(i)))).sum();
+            assert_eq!(layout.range_int_objects(first, step, len), each, "{first} {step} {len}");
+        }
+        assert_eq!(layout.str_object(""), 0);
+        assert_eq!(layout.str_object("a"), 0);
+        assert_eq!(layout.str_object("é"), 0);
+        assert!(whole(layout.str_object("ab")) >= 48);
+        assert!(whole(layout.str_object("éa")) >= 64);
+        assert_eq!(layout.dict_peak(0, 0, false), 0);
+        assert!(layout.dict_peak(6, 60, true) > 60);
+    }
+
+    #[test]
+    fn boxed_estimates_bound_real_python_object_footprints() {
+        use pyo3::types::PyBytes;
+
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let getsizeof = py.import("sys").unwrap().getattr("getsizeof").unwrap();
+            let sizeof = |obj: &Bound<'_, PyAny>| -> u128 { getsizeof.call1((obj,)).unwrap().extract().unwrap() };
+            let layout = layout(py).unwrap();
+
+            // None
+            let none = py.None();
+            let none_ref = none.bind(py);
+            assert!(exact_cell_bytes(none_ref).unwrap() >= sizeof(none_ref));
+
+            // floats
+            for value in [0.0f64, 0.5, -1e300, f64::INFINITY] {
+                let obj = PyFloat::new(py, value);
+                let real = sizeof(obj.as_any());
+                assert!(exact_cell_bytes(obj.as_any()).unwrap() >= real);
+                assert!(whole(layout.alloc.object(layout.sizes.float)) >= real);
+            }
+
+            // ints of several digit bands
+            for value in [0i64, -5, 256, 257, -6, 1 << 30, 1 << 60, i64::MAX, i64::MIN] {
+                let obj = value.into_pyobject(py).unwrap();
+                let real = sizeof(obj.as_any());
+                assert!(exact_cell_bytes(obj.as_any()).unwrap() >= real, "int exact_cell_bytes({value})");
+                if !(-5..=256).contains(&value) {
+                    assert!(whole(layout.int_object(value)) >= real, "int_object({value})");
+                }
+            }
+
+            // strings across ASCII / Latin-1 / BMP / astral and small / medium / large sizes
+            let long_ascii = "x".repeat(600);
+            let huge_ascii = "x".repeat(20_000);
+            let bmp = "中文".repeat(50);
+            let astral = "😀".repeat(30);
+            for sample in [
+                "",
+                "a",
+                "ab",
+                "x".repeat(40).as_str(),
+                long_ascii.as_str(),
+                huge_ascii.as_str(),
+                "éa",
+                bmp.as_str(),
+                astral.as_str(),
+            ] {
+                let obj = PyString::new(py, sample);
+                let real = sizeof(obj.as_any());
+                assert!(exact_cell_bytes(obj.as_any()).unwrap() >= real, "str exact_cell_bytes(len={})", sample.len());
+                let is_singleton = sample.is_empty()
+                    || (sample.chars().count() == 1 && (sample.chars().next().unwrap() as u32) < 256);
+                if !is_singleton {
+                    assert!(whole(layout.str_object(sample)) >= real, "str_object(len={})", sample.len());
+                }
+            }
+
+            // bytes of several sizes
+            for len in [0usize, 1, 40, 600, 20_000] {
+                let data = vec![b'z'; len];
+                let obj = PyBytes::new(py, &data);
+                let real = sizeof(obj.as_any());
+                assert!(exact_cell_bytes(obj.as_any()).unwrap() >= real, "bytes exact_cell_bytes(len={len})");
+            }
+        });
     }
 }

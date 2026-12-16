@@ -107,7 +107,7 @@ class PlainMachine(FrameMachine):
                                   else (0.5, 'float64'))
             rows = [{**r, col: lossy} for r in rows]
             bar = build.frame(schema, rows, index, dtypes={col: lossy_dtype})
-            self.attempt(lambda: self.df.append(bar), expect_error=TypeError, label=f'append dtype {col}')
+            self.attempt(lambda: self.df.append(bar), expect_error=(TypeError, ValueError), label=f'append dtype {col}')
             return
         if kind == 'extra_column':
             bar = build.frame(schema, rows, index)
@@ -357,7 +357,7 @@ def _nat_index(df: volas.DataFrame, schema) -> volas.DataFrame:
     labels = np.asarray(df.index).astype('datetime64[ns]').copy()
     labels[-1] = np.datetime64('NaT')
     out = volas.DataFrame({c: df.get_column(c) for c in df.columns}, index=labels)
-    return out._set_index_tz(schema.tz) if schema.tz else out
+    return out.tz_localize('UTC').tz_convert(schema.tz) if schema.tz else out
 
 
 __all__ = ['PlainMachine', 'NS']

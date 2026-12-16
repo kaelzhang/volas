@@ -179,11 +179,6 @@ def train(stage=None):
                 c: a for c, a in W.generated_ohlcv(n, SEED).items() if c in W.COLUMNS
             }
             expected = fold(data) if tf else data
-            # Bucket aggregation uses the same left-to-right sum as the live feed.
-            if tf:
-                expected["volume"] = np.array(
-                    [sum(data["volume"][i : i + 15]) for i in range(0, n, 15)]
-                )
             verified.frame(df, expected, directives, window)
             view = df[-20:]
             verified.equal(

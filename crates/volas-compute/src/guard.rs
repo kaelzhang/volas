@@ -10,90 +10,11 @@
 //! holding a bad row emits NaN. Once the row leaves, the clean window reads only
 //! its finite running sums and recovers exactly.
 //!
-//! A kernel writes its loop **once**, generic over [`RowGuard`], and runs it twice at
-//! most: first with [`Unguarded`] — every guard call is a constant, so it compiles to
-//! the plain sliding loop with no per-row branch — and only if a running sum ended
-//! non-finite again with [`NonFiniteRows`]. That check is exact: NaN is absorbing, and
-//! an infinity turns into `inf − inf = NaN` when it leaves, so a sum that ever absorbed
-//! a bad row is non-finite at the end. Clean data therefore costs nothing extra and is
-//! bit-identical to the unguarded loop.
-//!
 //! Every running sum is an exact one ([`Csum`] — see [`volas_numeric::exact`]), so a window's
 //! sums are its own: the fast pass, the careful pass and a resume step agree bit for
 //! bit, and a bad row stops mattering once it has left the window.
 
-use volas_numeric::exact::{anchors_at, Csum};
-
-/// How a sliding kernel treats each row entering and leaving its window.
-pub(crate) trait RowGuard: Default {
-    /// Admit a row entering the window. `true` when it belongs in the running sums.
-    fn enter(&mut self, finite: bool) -> bool;
-    /// Retire a row leaving the window. `true` when it was in the running sums.
-    fn leave(&mut self, finite: bool) -> bool;
-    /// Whether the current window holds no bad row, so the running sums are its value.
-    fn clean(&self) -> bool;
-    /// Whether a row belongs in the running sums, without admitting it — for
-    /// re-anchoring the sums from the window's own rows.
-    fn counts(&self, finite: bool) -> bool;
-    /// Number of non-finite rows retained by the guard.
-    fn bad(&self) -> usize;
-}
-
-/// Trust every row — the fast pass. Compiles to the plain sliding loop.
-#[derive(Default)]
-pub(crate) struct Unguarded;
-
-impl RowGuard for Unguarded {
-    #[inline(always)]
-    fn bad(&self) -> usize { 0 }
-    #[inline(always)]
-    fn enter(&mut self, _finite: bool) -> bool {
-        true
-    }
-    #[inline(always)]
-    fn leave(&mut self, _finite: bool) -> bool {
-        true
-    }
-    #[inline(always)]
-    fn clean(&self) -> bool {
-        true
-    }
-    #[inline(always)]
-    fn counts(&self, _finite: bool) -> bool {
-        true
-    }
-}
-
-/// Keep non-finite rows out of the running sums and count those inside the window.
-#[derive(Default)]
-pub(crate) struct NonFiniteRows(usize);
-
-impl RowGuard for NonFiniteRows {
-    #[inline]
-    fn bad(&self) -> usize { self.0 }
-    #[inline]
-    fn enter(&mut self, finite: bool) -> bool {
-        if !finite {
-            self.0 += 1;
-        }
-        finite
-    }
-    #[inline]
-    fn leave(&mut self, finite: bool) -> bool {
-        if !finite {
-            self.0 -= 1;
-        }
-        finite
-    }
-    #[inline]
-    fn clean(&self) -> bool {
-        self.0 == 0
-    }
-    #[inline]
-    fn counts(&self, finite: bool) -> bool {
-        finite
-    }
-}
+use volas_numeric::exact::Csum;
 
 /// How a sliding kernel orders one row's update of its running sums. Each kernel keeps
 /// its own order (its parity tests pin the fast loop's), and every path of the kernel —
@@ -153,19 +74,6 @@ impl<const K: usize> Slide<K> {
         Slide { sums: [Csum::default(); K], bad: 0, pos: origin }
     }
 
-    /// Construct a `Slide` for a `len`-row unshifted pass: value-only passes
-    /// start at `0`, while state-capturing passes require `origin + len` to
-    /// fit in `usize`.
-    #[inline]
-    pub(crate) fn for_unshifted<S: crate::pass::StateSink>(origin: usize, len: usize) -> Option<Self> {
-        if S::CAPTURE {
-            origin.checked_add(len)?;
-            Some(Self::at(origin))
-        } else {
-            Some(Self::at(0))
-        }
-    }
-
     /// The state of an empty slide whose first row is at absolute position `origin`.
     pub(crate) fn initial(origin: usize) -> Vec<f64> {
         let mut v = vec![0.0; Self::STATE];
@@ -218,18 +126,6 @@ impl<const K: usize> Slide<K> {
         out[K * Csum::STATE + 1] = self.pos as f64;
     }
 
-    /// Append a publication to the kernel sink's existing buffer.
-    pub(crate) fn append_state(&self, out: &mut Vec<f64>) {
-        let at = out.len();
-        out.resize(at + Self::STATE, 0.0);
-        self.write_state(&mut out[at..]);
-    }
-
-    /// Append the batch loop's running components in this owner's wire layout.
-    pub(crate) fn append_components(out: &mut Vec<f64>, sums: [Csum; K], bad: usize, pos: usize) {
-        Self { sums, bad, pos }.append_state(out);
-    }
-
     /// This carried slide, if its count of non-finite rows agrees with the window
     /// capacity and the row its next step retires — the step over row `i` of
     /// `period`-row windows in `order`, `finite` the kernel's own test of a row.
@@ -254,11 +150,18 @@ impl<const K: usize> Slide<K> {
 
     /// Recompute the sums from the window's own rows `rows`, oldest first (the
     /// re-anchoring of [`volas_numeric::exact`]); the count of bad rows is unchanged.
-    fn reanchor(rows: std::ops::RangeInclusive<usize>, term: &impl Fn(usize) -> ([f64; K], bool)) -> [Csum; K] {
-        Csum::of_rows(rows.filter_map(|j| {
-            let (t, finite) = term(j);
-            finite.then_some(t)
-        }))
+    fn reanchor(
+        rows: std::ops::RangeInclusive<usize>,
+        term: &impl Fn(usize) -> ([f64; K], bool),
+        budget: &volas_numeric::SpillBudget,
+    ) -> Result<[Csum; K], volas_numeric::SpillExhausted> {
+        Csum::try_of_rows(
+            rows.filter_map(|j| {
+                let (t, finite) = term(j);
+                finite.then_some(t)
+            }),
+            budget,
+        )
     }
 
     /// Admit a row: its terms join the sums when `finite`, else it is counted.
@@ -298,11 +201,16 @@ impl<const K: usize> Slide<K> {
         &self,
         rows: std::ops::RangeInclusive<usize>,
         term: impl Fn(usize) -> [f64; K],
-    ) -> Option<[Csum; K]> {
+        budget: &volas_numeric::SpillBudget,
+    ) -> Result<Option<[Csum; K]>, volas_numeric::SpillExhausted> {
         if self.bad != 0 {
-            return None;
+            return Ok(None);
         }
-        Some(if self.exact() { self.sums } else { Csum::of_rows(rows.map(&term)) })
+        Ok(Some(if self.exact() {
+            self.sums
+        } else {
+            Csum::try_of_rows(rows.map(&term), budget)?
+        }))
     }
 
     fn read(&self) -> Window<K> {
@@ -326,8 +234,9 @@ impl<const K: usize> Slide<K> {
         period: usize,
         i: usize,
         term: impl Fn(usize) -> ([f64; K], bool),
-    ) -> Window<K> {
-        self.slide(order, period, i, false, &term, |rows| Self::reanchor(rows, &term))
+        budget: &volas_numeric::SpillBudget,
+    ) -> Result<Window<K>, volas_numeric::SpillExhausted> {
+        self.try_slide(order, period, i, &term, |rows| Self::reanchor(rows, &term, budget))
     }
 
     /// Slide unshifted terms with an external bounded recovery for inexact sums.
@@ -340,35 +249,22 @@ impl<const K: usize> Slide<K> {
         term: impl Fn(usize) -> ([f64; K], bool),
         recover: impl FnOnce(std::ops::RangeInclusive<usize>) -> [Csum; K],
     ) -> Window<K> {
-        self.slide(order, period, i, false, &term, recover)
-    }
-
-    /// [`row`](Self::row) for a shifted second moment: its window is also re-summed at
-    /// every anchor position (full or still filling), where its shift changes (see
-    /// [`volas_numeric::exact::shift_row`]).
-    #[inline]
-    pub(crate) fn row_shifted(
-        &mut self,
-        order: Order,
-        period: usize,
-        i: usize,
-        term: impl Fn(usize) -> ([f64; K], bool),
-    ) -> Window<K> {
-        self.slide(order, period, i, true, &term, |rows| Self::reanchor(rows, &term))
+        let Ok(window) = self.try_slide(order, period, i, &term, |rows| {
+            Ok::<_, std::convert::Infallible>(recover(rows))
+        });
+        window
     }
 
     #[inline(always)]
-    fn slide(
+    fn try_slide<E>(
         &mut self,
         order: Order,
         period: usize,
         i: usize,
-        shifted: bool,
         term: &impl Fn(usize) -> ([f64; K], bool),
-        recover: impl FnOnce(std::ops::RangeInclusive<usize>) -> [Csum; K],
-    ) -> Window<K> {
+        recover: impl FnOnce(std::ops::RangeInclusive<usize>) -> Result<[Csum; K], E>,
+    ) -> Result<Window<K>, E> {
         let full = i + 1 >= period;
-        let anchor = shifted && anchors_at(self.pos, period);
         self.pos += 1;
         let rows = (i + 1).saturating_sub(period)..=i;
         match order {
@@ -380,36 +276,104 @@ impl<const K: usize> Slide<K> {
                 if order == Order::AddDrop && i >= period {
                     self.leave(term(i - period));
                 }
-                if anchor || (full && !self.exact()) {
-                    self.sums = recover(rows);
+                if full && !self.exact() {
+                    self.sums = recover(rows)?;
                 }
-                if full { self.read() } else { Window::Partial }
+                Ok(if full { self.read() } else { Window::Partial })
             }
             Order::AddReadDrop => {
                 self.enter(term(i));
-                if anchor || (full && !self.exact()) {
-                    self.sums = recover(rows);
+                if full && !self.exact() {
+                    self.sums = recover(rows)?;
                 }
                 if !full {
-                    return Window::Partial;
+                    return Ok(Window::Partial);
                 }
                 let w = self.read();
                 self.leave(term(i + 1 - period));
-                w
+                Ok(w)
             }
         }
     }
 }
 
+/// Inspect or rebuild a slide from its retained rows in the kernel's clock.
+pub(crate) enum SlideRecord<'a> {
+    Inspect(&'a [f64]),
+    Rebuild(&'a mut [f64]),
+}
+
+impl<'a> SlideRecord<'a> {
+    pub(crate) fn sub(&mut self, range: std::ops::Range<usize>) -> SlideRecord<'_> {
+        match self {
+            Self::Inspect(words) => SlideRecord::Inspect(&words[range]),
+            Self::Rebuild(words) => SlideRecord::Rebuild(&mut words[range]),
+        }
+    }
+
+    pub(crate) fn scalar(&mut self, index: usize, value: f64) -> bool {
+        match self {
+            Self::Inspect(words) => words[index].to_bits() == value.to_bits(),
+            Self::Rebuild(words) => {
+                words[index] = value;
+                true
+            }
+        }
+    }
+
+    pub(crate) fn check<const K: usize>(
+        self, order: Order, period: usize, seen: usize, term: impl Fn(usize) -> [f64; K],
+    ) -> bool {
+        self.check_fallible(order, period, seen, |row| Some(term(row)))
+    }
+
+    pub(crate) fn check_fallible<const K: usize>(
+        self, order: Order, period: usize, seen: usize, mut term: impl FnMut(usize) -> Option<[f64; K]>,
+    ) -> bool {
+        let held = Slide::<K>::max_bad(order, period);
+        let rows = seen.saturating_sub(held)..seen;
+        if let Self::Inspect(words) = &self {
+            if Slide::<K>::from_state_for(order, period, words).is_none()
+                || decode_state_count(words[K * Csum::STATE + 1]) != Some(seen)
+            {
+                return false;
+            }
+        }
+        let mut totals = [crate::raw::exact_average::Numerator::default(); K];
+        let mut bad = 0;
+        for row in rows {
+            let Some(values) = term(row) else { return false; };
+            if values.iter().all(|value| value.is_finite()) {
+                for (total, value) in totals.iter_mut().zip(values) {
+                    total.add_product(value, 1);
+                }
+            } else {
+                bad += 1;
+            }
+        }
+        match self {
+            Self::Inspect(words) => {
+                decode_state_count(words[K * Csum::STATE]) == Some(bad)
+                    && totals.iter().zip(words.chunks_exact(Csum::STATE)).all(|(total, words)| {
+                        total.matches_sum(Csum::from_state(words).expect("validated slide channel"))
+                    })
+            }
+            Self::Rebuild(words) => {
+                let slide = Slide { sums: totals.map(|sum| sum.csum()), bad, pos: seen };
+                slide.write_state(words);
+                true
+            }
+        }
+    }
+
+}
+
 /// Decode a carried-state count word, such as a row count, a length or a position.
-/// Returns `None` unless `word` is a whole number in `0..=2⁵³`.
-///
-/// This checks the stored `f64` value. If the original integer was rounded to `f64`
-/// before decoding, the original value cannot be recovered. On targets with a
-/// narrower `usize`, the decoded count saturates at `usize::MAX`.
+/// Returns `None` unless `word` is a canonical unsigned integer in `0..=2⁵³`
+/// (rejecting `-0.0`, NaN, infinities, negative and fractional values).
 #[inline]
 pub fn decode_state_count(word: f64) -> Option<usize> {
-    ((0.0..=volas_core::numeric::F64_EXACT_INT as f64).contains(&word) && word.fract() == 0.0).then_some(word as usize)
+    volas_numeric::state_words::decode_unsigned(word)
 }
 
 /// Whether a frame holds the rows a carried window state reads at `row` (the frame's
@@ -425,49 +389,26 @@ pub(crate) fn holds_window(row: usize, seen: usize, period: usize) -> bool {
 /// `term`'s values with the default finiteness test: every term finite.
 #[inline]
 pub(crate) fn all_finite<const K: usize>(t: [f64; K]) -> ([f64; K], bool) {
-    (t, !crate::missing::any_of(&t))
+    (t, t.iter().all(|value| value.is_finite()))
 }
 
 /// Rebuild the first moment using a removable window after the fast sum
 /// loses exactness. Rows excluded by the slide guard contribute zero.
 #[cold]
 #[inline(never)]
-pub(crate) fn recover_slide_sums<const K: usize>(
-    wide: &mut Option<volas_numeric::window::SlidingWideSums<K>>, period: usize, row: usize,
+pub(crate) fn try_recover_slide_sums<'a, const K: usize>(
+    wide: &mut Option<volas_numeric::window::SlidingWideSums<'a, K>>,
+    period: usize,
+    row: usize,
+    budget: &'a volas_numeric::SpillBudget,
     term: impl Fn(usize) -> ([f64; K], bool),
-) -> [Csum; K] {
-    let wide = wide.get_or_insert_with(|| volas_numeric::window::SlidingWideSums::new(period));
-    wide.step_values(row, |i| {
+) -> Result<[Csum; K], volas_numeric::SpillExhausted> {
+    let wide = wide.get_or_insert_with(|| volas_numeric::window::SlidingWideSums::with_budget(period, budget));
+    wide.try_step_values(row, |i| {
         let (terms, admitted) = term(i);
         if admitted { terms } else { [0.0; K] }
-    });
-    wide.csum_states()
-}
-
-/// The careful path of a kernel built on trailing sums of `K` per-row terms (row 0 at
-/// absolute position `origin`): slide the running sums over finite rows only, and hand `emit` each full window's sums — the
-/// running ones for a clean window, the window's own sums when it holds a row with a
-/// non-finite term. A non-finite term therefore reaches exactly the windows holding it.
-/// `emit` is called for every `i` in `period-1..n`, in order, after `order`'s update.
-#[cold]
-#[inline(never)]
-pub(crate) fn window_sums_pass<const K: usize>(
-    n: usize, period: usize, order: Order, origin: usize,
-    term: impl Fn(usize) -> [f64; K], mut emit: impl FnMut(usize, [f64; K]),
-    states: &mut impl crate::pass::StateSink,
-) {
-    if period == 0 || period > n {
-        return;
-    }
-    let mut slide = Slide::<K>::at(origin);
-    for i in 0..n {
-        match slide.row(order, period, i, |j| all_finite(term(j))) {
-            Window::Partial => {}
-            Window::Sums(s) => emit(i, s.map(|c| c.value())),
-            Window::Bad => emit(i, own_sums(i + 1 - period..=i, &term)),
-        }
-        states.record(i, n, |out| slide.append_state(out));
-    }
+    })?;
+    wide.try_csum_states()
 }
 
 /// Sum internal arithmetic terms in row order. Input admission belongs to the
@@ -482,54 +423,11 @@ pub(crate) fn own_sums<const K: usize>(
     for j in rows {
         let values = term(j);
         for (o, v) in own.iter_mut().zip(values) { *o += v; }
+        if own.iter().all(|value| value.is_nan()) { break; }
     }
     own
 }
 
-/// The state after resuming `step` over rows `0..n` from `init` — the resumable form of
-/// a full computation, built from the very step that continues it. `None` if a step
-/// declines.
-pub(crate) fn state_after(
-    init: Vec<f64>,
-    n: usize,
-    mut step: impl FnMut(usize, &[f64], &mut [f64]) -> Option<f64>,
-) -> Option<Vec<f64>> {
-    try_state_after(init, n, |row, prev, next| Ok::<_, std::convert::Infallible>(step(row, prev, next)))
-        .unwrap_or_else(|err| match err {})
-}
-
-pub(crate) fn try_state_after<E>(
-    init: Vec<f64>,
-    n: usize,
-    mut step: impl FnMut(usize, &[f64], &mut [f64]) -> Result<Option<f64>, E>,
-) -> Result<Option<Vec<f64>>, E> {
-    let mut prev = init;
-    let mut next = prev.clone();
-    for row in 0..n {
-        if step(row, &prev, &mut next)?.is_none() { return Ok(None); }
-        std::mem::swap(&mut prev, &mut next);
-    }
-    Ok(Some(prev))
-}
-
-/// Walk a carried state over new rows. A refused step rolls back the entire append.
-macro_rules! append_state_rows {
-    ($state:expr, $out:ident, $item:pat in $rows:expr, |$prev:ident, $next:ident| $step:expr, $finish:expr) => {{
-        let mut $prev = $state;
-        let mut $next = $prev.clone();
-        let at = $out.len();
-        for $item in $rows {
-            let Some(value) = $step else {
-                $out.truncate(at);
-                return None;
-            };
-            $out.push(value);
-            std::mem::swap(&mut $prev, &mut $next);
-        }
-        $finish
-    }};
-}
-pub(crate) use append_state_rows;
 
 /// Shift a ring of the last `ring.len()` values of a stage's output by one row: drop the
 /// oldest, append `newest` (the ring as of the next row, written into `next`).
@@ -547,12 +445,29 @@ pub(crate) fn ring_push(ring: &[f64], newest: f64, next: &mut [f64]) {
 /// together to keep the per-row arithmetic free of that guard.
 #[inline(never)]
 pub(crate) fn finite_means(out: &[f64], first: usize) -> bool {
-    !volas_core::missing::any_missing(&out[first.min(out.len())..])
+    !volas_core::missing::any_nonfinite(&out[first.min(out.len())..])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window_sums_pass<const K: usize>(
+        n: usize, period: usize, order: Order, origin: usize,
+        term: impl Fn(usize) -> [f64; K], mut emit: impl FnMut(usize, [f64; K]),
+    ) {
+        if period == 0 || period > n {
+            return;
+        }
+        let mut slide = Slide::<K>::at(origin);
+        for i in 0..n {
+            match slide.row(order, period, i, |j| all_finite(term(j)), &volas_numeric::SpillBudget::new(1 << 20)).unwrap() {
+                Window::Partial => {}
+                Window::Sums(s) => emit(i, s.map(|c| c.value())),
+                Window::Bad => emit(i, own_sums(i + 1 - period..=i, &term)),
+            }
+        }
+    }
 
     #[test]
     fn carried_state_count_accepts_the_exact_boundary() {
@@ -584,26 +499,33 @@ mod tests {
     }
 
     #[test]
-    fn unguarded_trusts_every_row() {
-        let mut g = Unguarded;
-        assert!(g.enter(false) && g.leave(false) && g.clean() && g.counts(false));
-        assert!(!NonFiniteRows::default().counts(false));
+    fn dense_wma_reads_every_row_and_recovers_when_a_nan_expires() {
+        let budget = volas_core::MemoryBudget::host_default();
+        let workspace = budget.workspace("weighted window");
+        let values = crate::raw::indicators::wma_pass(&[2.0, f64::NAN, 4.0, 7.0], 2, &workspace).unwrap();
+        assert!(values[..3].iter().all(|value| value.is_nan()));
+        assert_eq!(values[3].to_bits(), 6.0_f64.to_bits());
     }
 
     #[test]
-    fn non_finite_rows_counts_what_the_window_holds() {
-        let mut g = NonFiniteRows::default();
-        assert!(g.enter(true) && g.clean());
-        assert!(!g.enter(false) && !g.clean());
-        assert!(!g.enter(false));
-        assert!(!g.leave(false) && !g.clean());
-        assert!(!g.leave(false) && g.clean());
-        assert!(g.leave(true) && g.clean());
+    fn slide_counts_bad_terms_until_each_expires() {
+        let terms = [1.0, f64::NAN, f64::INFINITY, 2.0, 3.0, 4.0];
+        let mut slide = Slide::<1>::at(0);
+        let budget = volas_numeric::SpillBudget::new(0);
+        let mut step = |i| slide.row(Order::DropAdd, 2, i, |j| all_finite([terms[j]]), &budget).unwrap();
+        assert_eq!(step(0), Window::Partial);
+        for i in 1..=3 {
+            assert_eq!(step(i), Window::Bad);
+        }
+        let Window::Sums([sum]) = step(4) else { panic!("expired bad terms"); };
+        assert_eq!(sum.value(), 5.0);
+        let Window::Sums([sum]) = step(5) else { panic!("clean window"); };
+        assert_eq!(sum.value(), 7.0);
     }
 
     fn sums(xs: &[f64], period: usize) -> Vec<(usize, f64)> {
         let mut out = Vec::new();
-        window_sums_pass(xs.len(), period, Order::AddDrop, 0, |i| [crate::missing::term(&[xs[i]], xs[i])], |i, [s]| out.push((i, s)), &mut ());
+        window_sums_pass(xs.len(), period, Order::AddDrop, 0, |i| [crate::missing::term(&[xs[i]], xs[i])], |i, [s]| out.push((i, s)));
         out
     }
 
@@ -611,8 +533,8 @@ mod tests {
     fn window_sums_confine_a_bad_term_to_its_windows() {
         let got = sums(&[1.0, 2.0, f64::INFINITY, 4.0, 5.0], 2);
         assert_eq!(got[0], (1, 3.0));
-        assert!(got[1].1.is_nan());
-        assert!(got[2].1.is_nan());
+        assert_eq!(got[1], (2, f64::INFINITY));
+        assert_eq!(got[2], (3, f64::INFINITY));
         assert_eq!(got[3], (4, 9.0));
         let got = sums(&[1.0, f64::NAN, 3.0, 4.0], 2);
         assert!(got[0].1.is_nan() && got[1].1.is_nan());
@@ -639,7 +561,7 @@ mod tests {
         for origin in [0, 1, 4] {
             let run = |xs: &[f64]| {
                 let mut out = Vec::new();
-                window_sums_pass(xs.len(), 4, Order::AddReadDrop, origin, |i| [xs[i]], |i, [s]| out.push((i, s)), &mut ());
+                window_sums_pass(xs.len(), 4, Order::AddReadDrop, origin, |i| [xs[i]], |i, [s]| out.push((i, s)));
                 out
             };
             let (ra, rb) = (run(&a), run(&b));
@@ -689,21 +611,21 @@ mod tests {
         for x in [1.0, 2.0] {
             exact_slide.enter(([x], true));
         }
-        assert_eq!(exact_slide.window(0..=1, |_| [f64::NAN]).unwrap()[0].value(), 3.0);
+        assert_eq!(exact_slide.window(0..=1, |_| [f64::NAN], &volas_numeric::SpillBudget::new(1 << 20)).unwrap().unwrap()[0].value(), 3.0);
 
         // Deserialized inexact sum (comp = NaN) re-sums from the window's rows.
-        let expected = Csum::of(win5);
+        let expected = Csum::try_of(win5, &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
         assert!(!expected.is_exact());
         let mut raw = [0.0; Slide::<1>::STATE];
         Slide { sums: [expected], bad: 0, pos: 5 }.write_state(&mut raw);
         assert!(raw[1].is_nan());
         let restored = Slide::<1>::from_state(&raw).unwrap();
-        let [got] = restored.window(0..=4, |k| [win5[k]]).unwrap();
+        let [got] = restored.window(0..=4, |k| [win5[k]], &volas_numeric::SpillBudget::new(1 << 20)).unwrap().unwrap();
         assert_eq!(got.mean(5.0).to_bits(), expected.mean(5.0).to_bits());
 
         // Slide holding a non-finite row returns None.
         let mut bad_slide = Slide::<1>::at(0);
         bad_slide.enter(([0.0], false));
-        assert!(bad_slide.window(0..=0, |_| [0.0]).is_none());
+        assert!(bad_slide.window(0..=0, |_| [0.0], &volas_numeric::SpillBudget::new(1 << 20)).unwrap().is_none());
     }
 }

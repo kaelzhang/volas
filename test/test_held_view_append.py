@@ -12,7 +12,7 @@ Storage identity is checked by address, never by a timer.
 import numpy as np
 import pytest
 
-from volas import NA, DataFrame
+from volas import NA, DataFrame, Series
 
 OHLCV = ("open", "high", "low", "close", "volume")
 T0 = np.datetime64("2026-01-01T00:00", "ns")
@@ -41,15 +41,25 @@ def _frame(index, name="close"):
 
 
 def _address(series):
-    return np.from_dlpack(series).__array_interface__["data"][0]
+    array = series.to_arrow()
+    return array.buffers()[1].address + array.offset * 8
 
 
 def _hold(df, name, how):
+    series = df[name]
     if how == "series":
-        return df[name]
+        return series, 0
     if how == "dlpack":
-        return np.from_dlpack(df[name])
-    return df[name].to_arrow()
+        offset = series.na_count()
+        if offset:
+            with pytest.raises(BufferError, match="missing values"):
+                np.from_dlpack(series)
+            assert series.isna().to_list() == [True] * offset + [False] * (len(series) - offset)
+            series = Series.from_arrow(series.to_arrow().slice(offset), copy=False)
+        held = np.from_dlpack(series)
+        assert held.__array_interface__["data"][0] == _address(df[name]) + offset * held.itemsize
+        return held, offset
+    return series.to_arrow(), 0
 
 
 def _values(held):
@@ -69,13 +79,13 @@ def test_append_keeps_the_column_storage_while_a_view_is_held(index, how, name):
     df = _frame(index, name)
     probe = "close" if name == "close > open" else name
     before = _address(df[probe])
-    held = _hold(df, name, how)
+    held, offset = _hold(df, name, how)
     snapshot = _values(held)
     for i in range(N + 1, N + 9):
         df.append(_rows(i, i + 1, index))
         assert _address(df[probe]) == before, f"bar {i}: the held {how} forced a column copy"
     assert len(df) == N + 9
-    assert len(held) == N + 1
+    assert len(held) == N + 1 - offset
     np.testing.assert_array_equal(_values(held), snapshot)
     fresh = _rows(0, N + 9, index)
     np.testing.assert_array_equal(df[name].to_numpy(), fresh[name].to_numpy())
@@ -85,14 +95,14 @@ def test_append_keeps_the_column_storage_while_a_view_is_held(index, how, name):
 @pytest.mark.parametrize("name", ["close", "ma:5", "rsi:14"])
 def test_a_forming_row_rewrite_is_invisible_to_a_held_view(how, name):
     df = _frame("datetime", name)
-    held = _hold(df, name, how)
+    held, offset = _hold(df, name, how)
     snapshot = _values(held)
     replacement = _rows(N + 40, N + 41, "range")
     df.append(DataFrame({k: replacement[k].to_numpy() for k in OHLCV}, index=[T0 + N * MINUTE]))
     assert len(df) == N + 1
     np.testing.assert_array_equal(_values(held), snapshot)
     assert df[name].to_numpy()[-1] != snapshot[-1]
-    np.testing.assert_array_equal(df[name].to_numpy()[:-5], snapshot[:-5])
+    np.testing.assert_array_equal(df[name].to_numpy()[offset:-5], snapshot[:-5])
 
 
 def _revise(df, row, salt):

@@ -113,8 +113,8 @@ impl Build {
     /// Run `construct`, a constructor outside volas (pandas, pyarrow) that
     /// itself allocates the listed `slots`, in the order the plan lists them:
     /// buffers the export prices but does not build.
-    pub(crate) fn constructed<T>(&mut self, slots: &[Buffer], construct: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
-        for &slot in slots {
+    pub(crate) fn constructed<T>(&mut self, slots: impl IntoIterator<Item = Buffer>, construct: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+        for slot in slots {
             self.take(slot)?;
         }
         construct()
@@ -152,12 +152,6 @@ impl Build {
 
     /// The missing mask of `col` (`True` exactly at its missing cells).
     pub(crate) fn mask<'py>(&mut self, py: Python<'py>, col: &volas_core::Column) -> PyResult<Bound<'py, PyAny>> {
-        self.values(py, || Ok(col.validity_mask(false)), col.len())
-    }
-
-    /// The inverse of a `cells`-cell `mask`, a new mask.
-    pub(crate) fn invert<'py>(&mut self, mask: &Bound<'py, PyAny>, cells: usize) -> PyResult<Bound<'py, PyAny>> {
-        self.take_array(cells, Cells::Bool)?;
-        mask.call_method0("__invert__")
+        self.values(py, || col.validity_mask(false).map_err(crate::errors::pyerr), col.len())
     }
 }

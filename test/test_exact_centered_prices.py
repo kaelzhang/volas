@@ -6,22 +6,23 @@ from __future__ import annotations
 
 import math
 import pickle
+import struct
 from fractions import Fraction
 
 import pytest
 
-from volas import DataFrame
+from volas import DataFrame, NA
+from volas_rs import NAType
 
 
-def _assert_series_bits(label: str, actual: list[float], expected: list[float]) -> None:
+def _assert_series_bits(label: str, actual: list[float | NAType], expected: list[float | NAType]) -> None:
     assert len(actual) == len(expected), f"{label}: length {len(actual)} != {len(expected)}"
     for i, (got, want) in enumerate(zip(actual, expected)):
-        if math.isnan(want):
-            assert math.isnan(got), f"{label}[{i}]: expected NaN, got {got!r}"
-        else:
-            assert got == want and math.copysign(1.0, got) == math.copysign(1.0, want), (
-                f"{label}[{i}]: got {got!r} != {want!r}"
-            )
+        if want is NA:
+            assert got is NA, f"{label}[{i}]: expected NA, got {got!r}"
+            continue
+        assert isinstance(got, float), f"{label}[{i}]: expected a valid float, got {got!r}"
+        assert struct.pack("d", got) == struct.pack("d", want), f"{label}[{i}]: got {got!r} != {want!r}"
 
 
 def _check_all_paths(
@@ -29,10 +30,10 @@ def _check_all_paths(
     directive: str,
     split: int,
     window: int | None = None,
-) -> list[float]:
+) -> list[float | NAType]:
     """Verify batch, first-cache, step append, batch append, pickle, slice and window paths."""
     full_df = DataFrame(data)
-    batch = full_df.exec(directive).tolist()
+    batch = full_df.exec(directive, dtype="object").tolist()
 
     # First cache on the full frame
     cached_df = DataFrame(data)
@@ -121,7 +122,7 @@ def test_smi_signal_mixed_narrow_to_wide_transition_all_paths() -> None:
         "close": [high, high, high, 1.0, low, 1.0],
     }
     out = _check_all_paths(data, "stoch_momentum.signal:1,1,3", split=3, window=3)
-    assert math.isnan(out[0]) and math.isnan(out[1])
+    assert out[0] is NA and out[1] is NA
     assert out[2] == 100.0
     assert out[3] == 50.0
 
@@ -134,7 +135,7 @@ def test_cci_narrow_linear_typical_price_all_paths() -> None:
         "close": [1.0, 1.0, 1.0, 1.0 + u, 1.0 + u, 1.0 + u],
     }
     out = _check_all_paths(data, "cci:3", split=3, window=3)
-    assert math.isnan(out[0]) and math.isnan(out[1])
+    assert out[0] is NA and out[1] is NA
     assert out[2:] == [100.0, 100.0, 100.0, 100.0]
 
 
@@ -147,7 +148,7 @@ def test_mfi_narrow_typical_price_direction_all_paths() -> None:
         "volume": [1.0, 1e6, 1.0, 1e6, 1.0],
     }
     out = _check_all_paths(data, "mfi:2", split=3, window=3)
-    assert math.isnan(out[0]) and math.isnan(out[1])
+    assert out[0] is NA and out[1] is NA
     # Exact Fraction check for bar 2: +u/3 bar (vol=1e6) followed by -2u/3 bar (vol=1).
     tp1 = (Fraction(data["high"][1]) + Fraction(data["low"][1]) + Fraction(data["close"][1])) / 3
     tp2 = (Fraction(data["high"][2]) + Fraction(data["low"][2]) + Fraction(data["close"][2])) / 3
@@ -166,7 +167,7 @@ def test_emv_narrow_midpoint_difference_all_paths() -> None:
         "volume": [1.0] * 5,
     }
     out = _check_all_paths(data, "emv:1", split=3, window=3)
-    assert math.isnan(out[0])
+    assert out[0] is NA
     uf = Fraction(u)
     want1 = float((uf / 2) * uf * Fraction(10**8))
     want2 = float(uf * uf * Fraction(10**8))
@@ -196,7 +197,7 @@ def test_dpo_narrow_sma_residual_all_paths() -> None:
     u = math.ulp(1.0)
     data = {"close": [1.0, 1.0, 1.0 + u, 1.0, 1.0, 1.0 + u]}
     out = _check_all_paths(data, "dpo:3", split=4, window=3)
-    assert math.isnan(out[0]) and math.isnan(out[1])
+    assert out[0] is NA and out[1] is NA
     assert math.isclose(out[2], -u / 3.0, rel_tol=1e-14)
     assert math.isclose(out[3], -u / 3.0, rel_tol=1e-14)
     assert math.isclose(out[4], 2.0 * u / 3.0, rel_tol=1e-14)

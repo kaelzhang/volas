@@ -72,11 +72,13 @@ fn replacing_a_published_row_reserves_a_copy_while_a_weak_owner_exists() {
         crate::BufferKind::Overhead { bytes },
     );
     let mut budget = crate::MemoryBudget::with_cap(Some(bytes as u64));
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     buffer
         .try_reserve_from_admitted(0, 0, &mut admitted, slot)
         .unwrap();
     admitted.finish();
+    scope.commit();
     assert!(buffer.is_reserved_from(0, 0));
     assert!(weak.upgrade().is_none());
     buffer.put(0, 2.0);
@@ -128,14 +130,16 @@ fn slice_with_spare_and_in_place_compaction_reject_overflow_and_shared_views() {
                 validity: crate::ValiditySpec::None,
             },
         );
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let out = buffer.try_slice_with_spare(0, 2, spare, &mut admitted, slot)?;
         admitted.finish();
+        scope.commit();
         Ok(out)
     };
     assert!(matches!(
         try_slice(usize::MAX),
-        Err(crate::VolasError::Memory(_))
+        Err(crate::VolasError::Overflow(message)) if message == "cannot reserve buffer slice values: capacity overflow"
     ));
     let over_host = (crate::host_memory() / 8 + 2) as usize;
     assert!(matches!(

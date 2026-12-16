@@ -208,8 +208,7 @@ def test_reentrant_series_setitem_raises_runtime_error(self_mask):
             series[key] = 9.0
             return 1.0
 
-    message = 'Already mutably borrowed' if self_mask else 'Already borrowed'
-    with pytest.raises(RuntimeError, match=f'^{message}$'):
+    with pytest.raises(RuntimeError, match='^Already borrowed$'):
         series[0] = Reenter()
     assert series.to_list() == [1.0, 2.0]
     series[0] = 3.0
@@ -295,14 +294,14 @@ def test_an_empty_string_array_is_checked_before_it_is_built(kind):
 
 # --- dates at the end of the calendar -------------------------------------------
 
-@pytest.mark.parametrize('text, fmt', [
-    ('+25252734927768524-W53-7', '%G-W%V-%u'),
-    ('-25252734927768524-W01-1', '%G-W%V-%u'),
-    ('25252734927768524 53 6', '%Y %U %w'),
-    ('25252734927768524 53 6', '%Y %W %w'),
+@pytest.mark.parametrize('text, fmt, exc, match', [
+    ('+25252734927768524-W53-7', '%G-W%V-%u', volas.errors.OutOfBoundsError, None),
+    ('-25252734927768524-W01-1', '%G-W%V-%u', volas.errors.OutOfBoundsError, None),
+    ('25252734927768524 53 6', '%Y %U %w', ValueError, 'does not match'),
+    ('25252734927768524 53 6', '%Y %W %w', ValueError, 'does not match'),
 ])
-def test_a_week_date_past_the_calendar_does_not_match(text, fmt):
-    with pytest.raises(ValueError, match='does not match'):
+def test_a_week_date_past_the_calendar_does_not_match(text, fmt, exc, match):
+    with pytest.raises(exc, match=match):
         volas.to_datetime([text], format=fmt)
     assert volas.to_datetime(['2026-W53-7'], format='%G-W%V-%u').to_list()[0].year == 2027
 
@@ -525,7 +524,7 @@ def test_dataframe_projection_preserves_cached_column_replaced_by_equal_data_in_
     assert source.columns == ['close', 'ema:2']
     source['close'] = [10.0, 20.0, 30.0]
     values = source['ema:2'].to_list()
-    assert math.isnan(values[0])
+    assert values[0] is volas.NA
     assert values[1:] == [1.5, 2.5]
 
 

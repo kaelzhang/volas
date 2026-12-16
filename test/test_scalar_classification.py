@@ -163,7 +163,7 @@ def test_zero_dim_datetime64_array_consistent_across_all_paths():
     df = DataFrame({"t": [t1, None]})
     assert df["t"].fillna(d_ns).to_list() == [t1, t2]
     assert df["t"].replace(d_s, d_ns).to_list() == [t2, NA]
-    assert (df["t"] == d_s).to_list() == [True, False]
+    assert (df["t"] == d_s).to_list() == [True, NA]
     df.iat[1, 0] = d_ns
     df.append({"t": d_be})
     assert df["t"].to_list() == [t1, t2, t3]
@@ -278,10 +278,18 @@ def test_dataframe_constructor_datetime_dtype_matches_astype(dtype_str, expected
 
 
 def test_dataframe_constructor_datetime_dtype_strings_floats_and_errors():
-    s_df = DataFrame({"s": ["2024-01-01"], "f": [1704067200.9]}, dtype="datetime64[s]")
+    import volas
+    from fractions import Fraction
+
+    epoch = 1704067200.9
+    s_df = DataFrame({"s": ["2024-01-01"], "i": [1704067200]}, dtype="datetime64[s]")
     want = [Timestamp("2024-01-01 00:00:00", tz="UTC")]
     assert s_df["s"].to_list() == want
-    assert s_df["f"].to_list() == want
+    assert s_df["i"].to_list() == want
+    with pytest.raises(TypeError, match="need int64"):
+        DataFrame({"f": [epoch]}, dtype="datetime64[s]")
+    expected = np.datetime64(round(Fraction(epoch) * 10**9), "ns")
+    assert volas.to_datetime([epoch], unit="s").to_numpy()[0] == expected
     with pytest.raises(TypeError):
         DataFrame({"b": [True]}, dtype="datetime64[s]")
 

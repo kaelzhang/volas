@@ -14,7 +14,7 @@ def series(values, **kwargs):
 
 @pytest.fixture
 def s():
-    return series([1.0, np.nan, 3.0, 6.0])
+    return series([1.0, NA, 3.0, 6.0])
 
 
 REDUCTIONS = ['sum', 'mean', 'max', 'min', 'prod', 'any', 'all']
@@ -35,7 +35,7 @@ def test_numpy_std_and_var_ask_for_the_population_form(s):
     assert np.std(s) == s.std(ddof=0) == pytest.approx(values.std())
     assert np.std(s, ddof=1) == s.std() == s.std(ddof=1) == pytest.approx(values.std(ddof=1))
     assert np.var(s, ddof=1) == s.var() == pytest.approx(values.var(ddof=1))
-    assert np.isnan(s.var(ddof=3)) and np.isnan(s.std(ddof=4))
+    assert s.var(ddof=3) is NA and s.std(ddof=4) is NA
     assert type(np.std(series(np.array([1, 2], dtype='float32')))) is np.float32
 
 
@@ -44,6 +44,13 @@ def test_the_pandas_oracle_agrees_on_numpy_reductions(s):
     oracle = pd.Series([1.0, np.nan, 3.0, 6.0])
     for name in REDUCTIONS + ['std', 'var']:
         assert getattr(np, name)(s) == pytest.approx(getattr(np, name)(oracle)), name
+
+
+def test_numpy_reductions_propagate_present_nan():
+    s = series([1.0, np.nan, 3.0, 6.0])
+    for name in ('sum', 'mean', 'max', 'min', 'prod', 'std', 'var'):
+        assert np.isnan(getattr(np, name)(s))
+    assert np.any(s) and np.all(s)
 
 
 @pytest.mark.parametrize('name', REDUCTIONS + ['std', 'var'])
@@ -139,7 +146,8 @@ def test_array_protocol_takes_any_dtype_spelling(dtype):
 def test_negation_keeps_the_dtype():
     # the sign flips, of zero and of NaN too, exactly as NumPy negates
     assert (-series([1.5, 0.0, np.nan])).to_numpy().tobytes() == (-np.array([1.5, 0.0, np.nan])).tobytes()
-    assert (-series([1.5, np.nan])).isna().to_list() == [False, True]
+    assert (-series([1.5, NA, np.nan])).isna().to_list() == [False, True, False]
+    assert (-series([1.5, NA, np.nan])).isnan().to_list() == [False, False, True]
     assert (-series(np.array([1.5, -2.0], dtype='float32'))).dtype == 'float32'
     assert (-series([1, None, -3])).to_list() == [-1, NA, 3]
     narrow = -series(np.array([1, -2], dtype='int32'))
@@ -179,12 +187,15 @@ def test_to_pandas_defaults_and_rejects_an_unknown_backend():
     pd = pytest.importorskip('pandas')
     plain = series([1, 2]).rename(None).to_pandas()
     assert plain.name is None and plain.tolist() == [1, 2] and list(plain.index) == [0, 1]
-    assert str(series([1, None]).to_pandas().dtype) == 'float64'
-    assert str(series([1, None]).to_pandas(dtype_backend='numpy_nullable').dtype) == 'Int64'
+    nullable = series([1, None])
+    assert str(nullable.to_pandas().dtype) == 'Int64'
+    assert str(nullable.to_pandas(dtype_backend='numpy_nullable').dtype) == 'Int64'
+    assert str(nullable.to_pandas(dtype_backend='numpy').dtype) == 'float64'
     assert isinstance(series(['a']).to_pandas(), pd.Series)
     for export in (series([1]).to_pandas, DataFrame({'a': [1]}).to_pandas):
-        with pytest.raises(ValueError, match="dtype_backend must be 'numpy' or 'numpy_nullable'"):
-            export(dtype_backend='pyarrow')
+        with pytest.raises(ValueError, match="dtype_backend must be 'numpy_nullable', 'numpy', or 'pyarrow'"):
+            export(dtype_backend='arrow')
+        assert 'int64[pyarrow]' in str(export(dtype_backend='pyarrow').dtypes)
 
 
 @pytest.mark.parametrize('dtype', ['(2,)f8', '(2,3)i8', 'f4'])

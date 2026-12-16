@@ -13,7 +13,7 @@ import warnings
 import numpy as np
 import pytest
 
-from volas import DataFrame, NA, Timestamp
+from volas import DataFrame, NA, Timestamp, errors
 
 
 @dataclass
@@ -27,31 +27,13 @@ class Source:
     def kind(self):
         return self.native.dtype.kind
 
-    def objects(self, default_string=False):
+    def objects(self):
         result = self.native.astype(object)
         if self.kind == 'M':
             result = np.array([NA if m else Timestamp(int(v), tz='UTC')
                                for v, m in zip(self.native.view('i8'), self.mask)], dtype=object)
-        elif self.kind in 'iUb':
-            result[self.mask] = None if default_string and self.kind == 'U' else NA
-        return result
-
-    def default(self):
-        if self.kind == 'b' and self.mask.any():
-            raise ValueError('bool NA needs a meaning')
-        if self.kind == 'i' and self.mask.any():
-            return self.float64()
-        if self.kind == 'U':
-            return self.objects(default_string=True)
-        return self.native.copy()
-
-    def float64(self):
-        if self.kind == 'i':
-            valid = self.native[~self.mask]
-            if ((valid < -(2**53)) | (valid > 2**53)).any():
-                raise TypeError('integer outside the default float64 export domain')
-        result = self.native.astype('f8')
-        result[self.mask] = np.nan
+        else:
+            result[self.mask] = NA
         return result
 
 
@@ -126,81 +108,158 @@ def fill_for(dtype):
         return 'missing value longer than native numeric widths'
     if kind == 'V' and np.dtype(dtype).fields is None and np.dtype(dtype).subdtype is None:
         return b'ab'
+    if kind == 'b':
+        return False
     return 0
 
 
-def default_column(source, fill, filled):
-    if source.kind == 'b' and source.mask.any() and filled:
-        result = source.objects()
-    else:
-        result = source.default()
-    if filled and source.mask.any():
-        result[source.mask] = fill
-    return result
+def check_exact_numeric(source, values, target):
+    if source.kind == 'U':
+        return
+    numeric = values.view('i8') if source.kind == 'M' else values
+    if target.kind == 'b':
+        if source.kind in 'ib':
+            return
+        if source.kind == 'f':
+            for value in numeric.tolist():
+                if np.isnan(value):
+                    raise ValueError('nan bool source')
+            return
+        if source.kind == 'M':
+            raise TypeError('datetime has no bool meaning')
+    if target.kind in 'iu':
+        lower, upper = np.iinfo(target).min, np.iinfo(target).max
+        for value in numeric.tolist():
+            if source.kind == 'f':
+                if np.isnan(value):
+                    raise ValueError('nan integer source')
+                if not np.isfinite(value):
+                    raise OverflowError('infinite integer source')
+                if value != int(value):
+                    raise ValueError('fractional float to integer')
+            if not lower <= int(value) <= upper:
+                raise OverflowError('integer range')
+    elif target.kind in 'fc':
+        finfo = np.finfo(target)
+        max_finite = int(finfo.max)
+        max_float = float(finfo.max)
+        mantissa_bits = finfo.nmant + 1
+        for value in numeric.tolist():
+            if isinstance(value, int):
+                if abs(value) > max_finite:
+                    raise OverflowError('integer outside float range')
+                if value != 0:
+                    mag = abs(value)
+                    sig_bits = mag.bit_length() - (mag & -mag).bit_length() + 1
+                    if sig_bits > mantissa_bits:
+                        raise ValueError('integer precision')
+            elif isinstance(value, float) and np.isfinite(value) and abs(value) > max_float:
+                raise OverflowError('float outside target range')
 
 
 def reference(columns, dtype, filled, frame):
     fill = fill_for(dtype)
     if dtype is None:
-        if not frame:
-            return default_column(columns[0], fill, filled)
-        kinds = {s.kind for s in columns}
-        if kinds <= set('ifb'):
-            arrays = [s.float64() for s in columns]
-        elif kinds == {'M'}:
-            arrays = [s.native.copy() for s in columns]
-        else:
-            arrays = [s.objects() for s in columns]
-        if filled:
-            for a, s in zip(arrays, columns):
-                a[s.mask] = fill
-        return np.column_stack(arrays)
+        if not filled and any(s.kind in 'ib' and s.mask.any() for s in columns):
+            raise TypeError('nullable integer or boolean needs an explicit export')
+        typed = len({s.native.dtype for s in columns}) == 1 and columns[0].kind != 'U'
+        if typed and filled and any(s.mask.any() for s in columns) and columns[0].kind in 'bM':
+            typed = False
+        arrays = [s.native.copy() if typed else s.objects() for s in columns]
+        for s, array in zip(columns, arrays):
+            if filled and s.mask.any():
+                array[s.mask] = fill
+        return np.column_stack(arrays) if frame else arrays[0]
 
     target = np.dtype(dtype)
-    if frame and target.kind in 'biufcMm' and any(s.kind == 'U' for s in columns):
-        raise ValueError('string column has no numeric meaning')
+    elem = target.base
+    if elem.kind == 'V' or elem.fields is not None:
+        raise errors.UnsupportedDTypeError(
+            f'NumPy void dtype {target} is not supported for export; '
+            'raw bytes are available via .to_numpy().view(...)'
+        )
+    if elem.kind in 'biufcMm' and any(s.kind == 'U' for s in columns):
+        raise TypeError('string column has no numeric or temporal meaning')
     arrays, holes = [], []
     for s in columns:
-        if not filled and s.mask.any():
-            if target.kind in 'biu' and not (frame and s.kind == 'M'):
-                raise ValueError('NA has no integer or boolean representation')
-            if s.kind == 'b' and target.kind not in 'fcO':
-                raise ValueError('bool NA needs a meaning')
+        if not filled and s.mask.any() and elem.kind not in 'fcMmO':
+            raise TypeError('target needs a fill for NA')
+        if s.kind == 'f' and elem.kind in 'Mm':
+            raise TypeError('floating values have no temporal unit')
+        if s.kind == 'b' and elem.kind in 'Mm':
+            raise TypeError('boolean values cannot be exported as datetime or timedelta')
+        if s.kind == 'M' and elem.kind == 'm':
+            raise TypeError('datetime values cannot be exported as timedelta')
         # The oracle converts native valid slots; it never calls default() for
         # explicit targets. Missing representations are independent source data.
-        native = s.objects() if target.kind == 'O' else s.native
-        if s.kind == 'U' and target.kind != 'O':
+        native = s.objects() if elem.kind == 'O' else s.native
+        if s.kind == 'U' and elem.kind != 'O':
             native = native.astype(object)  # storage is variable-width text
-        arrays.append(native[~s.mask] if s.mask.any() else native)
+        values = native[~s.mask] if s.mask.any() else native
+        if elem.kind in 'biufc':
+            check_exact_numeric(s, values, elem)
+        if elem.kind == 'S' and s.kind == 'U':
+            if any(not value.isascii() for value in values):
+                raise errors.InvalidCastValueError('non-ASCII text into bytes target')
+        arrays.append(values)
         if filled:
             holes.append(None)
-        elif target.kind == 'O':
+        elif elem.kind == 'O':
             holes.append(s.objects()[s.mask])
-        elif s.kind in 'ib' or (s.kind == 'M' and target.kind in 'fc'):
-            holes.append(np.full(s.mask.sum(), np.nan))
-        elif s.kind == 'U':
-            holes.append(np.full(s.mask.sum(), None, dtype=object))
+        elif elem.kind in 'Mm':
+            holes.append(np.full(s.mask.sum(), 'NaT', dtype=elem))
         else:
-            holes.append(s.native[s.mask])
+            holes.append(np.full(s.mask.sum(), np.nan))
 
     # NumPy determines source-dependent target metadata; combine metadata before
     # converting any numeric epoch count into the agreed time unit. Subarray
     # astype expands dimensions, so its requested descriptor must remain intact.
-    if target.itemsize == 0 or (target.kind in 'Mm' and np.datetime_data(target)[0] == 'generic'):
+    if target.itemsize == 0 or (elem.kind in 'Mm' and np.datetime_data(elem)[0] == 'generic'):
         resolved = np.result_type(*(a.astype(target).dtype for a in arrays))
-        if target.kind in 'US' and any(s.mask.any() for s in columns):
-            descriptors = [np.asarray(fill, dtype=target).dtype] if filled else [
-                h.astype(target).dtype for h, s in zip(holes, columns) if s.mask.any()]
-            resolved = np.result_type(resolved, *descriptors)
+        if elem.kind in 'US' and filled and any(s.mask.any() for s in columns):
+            resolved = np.result_type(resolved, np.asarray(fill, dtype=target).dtype)
     else:
         resolved = target
+    resolved_elem = resolved.base
+    for a, s in zip(arrays, columns):
+        if s.kind == 'M' and resolved_elem.kind == 'M' and np.any(a.astype(resolved_elem).astype('M8[ns]') != a):
+            if np.datetime_data(resolved_elem)[0] in ('ps', 'fs', 'as'):
+                raise OverflowError('datetime overflows finer unit')
+            raise ValueError('datetime loses its original precision')
+
+    if filled and resolved_elem.kind != 'O':
+        if resolved_elem.kind == 'S' and isinstance(fill, str) and not fill.isascii():
+            raise errors.InvalidCastValueError('non-ASCII fill into bytes target')
+        if (
+            resolved_elem.kind in 'Mm'
+            and isinstance(fill, (np.datetime64, np.timedelta64))
+            and not np.isnat(fill)
+            and np.datetime_data(resolved_elem)[0] != 'generic'
+        ):
+            unit = np.datetime_data(resolved_elem)[0]
+            if resolved_elem.kind == 'm' and unit in ('Y', 'M'):
+                raise TypeError('nonlinear timedelta unit')
+            src_dtype = 'M8[ns]' if resolved_elem.kind == 'M' else 'm8[ns]'
+            if fill.astype(resolved_elem).astype(src_dtype) != fill:
+                if unit in ('ps', 'fs', 'as'):
+                    raise OverflowError('temporal fill overflows finer unit')
+                raise ValueError('temporal fill loses its original precision')
+        if resolved_elem.kind == 'T' and not isinstance(fill, str):
+            raise TypeError('na_value for StringDType must be a str or na_object')
+        entered = np.empty(1, dtype=resolved)
+        entered[0] = fill
+        fill = entered[0]
+
     outputs = []
     for a, h, s in zip(arrays, holes, columns):
         cast = a.astype(resolved)
         if s.mask.any():
             output = np.empty((len(s.mask),) + cast.shape[1:], dtype=cast.dtype)
             output[~s.mask] = cast
-            output[s.mask] = fill if filled else h.astype(resolved)
+            if filled:
+                output[s.mask] = fill
+            else:
+                output[s.mask] = h.astype(resolved)
         else:
             output = cast
         outputs.append(output)
@@ -215,7 +274,7 @@ def assert_export(got, expected):
     assert got.dtype.itemsize == expected.dtype.itemsize
     if got.dtype.kind in 'Mm':
         assert np.datetime_data(got.dtype) == np.datetime_data(expected.dtype)
-    if got.dtype.kind in 'MmV':
+    if got.dtype.kind in 'Mm':
         assert got.tobytes() == expected.tobytes()
     elif got.dtype.kind == 'O':
         for g, e in zip(got.flat, expected.flat):

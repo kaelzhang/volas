@@ -71,7 +71,19 @@ t.dt.floor('15min')        # datetime Series aligned to the 15-minute bar
 ```
 
 Integer subscripts on a Series read and write by position. Use `series.loc[k]`
-to address an integer label. Linear `series.interpolate()` fills interior
+to address an integer label. On a `DatetimeIndex`, text with nonzero fractional
+digits beyond nanoseconds (position 10+) raises `KeyError` on exact lookup
+(`s.loc[T]`, `s.at[T]`), while label slicing `s.loc[T:]` starts at the first label
+`>= T` (`ceil`) and `s.loc[:T]` ends at the last label `<= T` (`floor`). Comparing
+a datetime Series with such text evaluates exactly against `floor` / `ceil`
+(`>=`/`>` use `ceil`, `<=`/`<` use `floor`, `==` all `False`, `!=` all `True`,
+preserving NA), while writes and value creation still raise `PrecisionLossError`
+(trailing zeros are exact). `Series.isin` accepts 1-D list-like containers —
+lists, tuples, ranges, `set` / `frozenset`, `Series`, and 1-D NumPy/pandas/Arrow
+arrays — and rejects scalars, strings, generators, and dict views with
+`TypeError`. Element matching follows `==` admission (parsing datetime text with
+`==`'s rules and raising `DTypeError` on incompatible dtypes, including `NaT` on
+non-datetime Series). Linear `series.interpolate()` fills interior
 gaps and leaves leading and trailing gaps missing. For pandas' default
 trailing fill, use `series.interpolate().ffill()`. See
 [Differences from pandas](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#at-a-glance).
@@ -96,7 +108,7 @@ promotion.
 
 Unary `~` preserves the boolean or integer dtype and validity. Float, text and
 datetime columns and present scalars of those types raise `TypeError`. Untyped
-missing scalars such as `None`, floating `NaN` and `volas.NA` keep the Series
+missing scalars such as `None` and `volas.NA` keep the Series
 dtype. In a boolean result, `False & volas.NA` is `False` and
 `True | volas.NA` is `True`.
 
@@ -119,15 +131,17 @@ rounds to zero or infinity only when the bounds certify that the exact
 product rounds out of range. If the bounds straddle a range threshold, the
 result stays finite and nonzero within the same error bound.
 
-All four methods skip NaN. The cumulative methods emit NaN at those positions
-and resume at the next present value. Input infinities follow IEEE arithmetic,
+All four methods skip NA by default. The cumulative methods emit NA at gap rows
+and retain the accumulator. Valid NaN propagates by default and can be omitted or
+rejected with `nan_policy`. Input infinities follow IEEE arithmetic,
 so adding opposite infinities or multiplying infinity by zero produces NaN.
-An empty or all-missing sum returns zero, and an empty or all-missing product
-returns one. Integer arithmetic keeps its checked overflow behavior.
+With the default `min_count=1`, a sum or product with no participating values
+returns NA. With `min_count=0`, the empty sum is zero and the empty product is
+one. Integer arithmetic keeps its checked overflow behavior.
 
 ## Series.from_arrow
 
-`Series.from_arrow(data, name=None, *, copy=False, max_bytes=None) -> Series`
+`Series.from_arrow(data, name=None, *, copy=False, max_bytes=None, nan_to_na=None) -> Series`
 
 A **volas-specific static method** that builds a `Series` from any object exposing the
 Arrow **C-Data** array protocol (`__arrow_c_array__`) or from a
@@ -140,6 +154,7 @@ data raises `ValueError`, as in [`DataFrame.from_arrow`](dataframe-api.md#datafr
 - **name?** `str | None = None` the name for the resulting `Series`.
 - **copy** keyword-only `bool = False`. `True` takes an owned snapshot. Arrow data is immutable: the producer and every alias must never write borrowed memory while imported objects or views survive. Conversion layouts still copy.
 - **max_bytes** keyword-only `SupportsIndex | None = None`. The most bytes the import may materialize, read and bounded as in [`DataFrame.from_arrow`](dataframe-api.md#dataframefrom_arrow).
+- **nan_to_na** keyword-only `bool | None = None`. Default (`None` or `False`) preserves valid Arrow floating-point `NaN`; `True` converts valid floating-point `NaN` to NA. Source nulls stay NA. See [NA and NaN at import and export](interop.md#na-and-nan-at-import-and-export).
 
 <!-- doc-example: setup
 import pyarrow as pa
@@ -151,85 +166,42 @@ s = Series.from_arrow(pa_array, name='close')   # pyarrow.Array -> Series
 
 ## series.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
-The column values as a 1-D NumPy array. A dense integer column keeps its native
-dtype by default. An integer column with missing cells uses float64 and raises
-`TypeError` if a present integer lies outside `±2**53`.
-
-- **dtype** `str | None` — an optional export cast. `None` (the default) gives the
-  column's native representation; otherwise any NumPy dtype string accepted by
-  `numpy.ndarray.astype`, the common values being:
-  - `'int64'`, `'int32'`, `'int16'`, `'int8'` (and the unsigned `'uint64'`, `'uint32'`,
-    `'uint16'`, `'uint8'`) — integer. Over a column with missing values this **raises**
-    unless `na_value` is given (an NA has no integer representation).
-  - `'float64'`, `'float32'`, `'float16'` — floating point; a missing cell is
-    `NaN`, a datetime `NaT` included (a present datetime is its epoch-ns count).
-
-  - `'bool'` — boolean. Over a column with missing values this **raises** unless
-    `na_value` is given (an NA has no boolean representation).
-  - `'datetime64[ns]'` — datetime nanoseconds; a missing cell is `NaT`, and so is
-    a float that names no instant (`NaN`, `+inf`, `-inf`). A finite float is its
-    integral part, held at the `int64` bounds when it lies outside them.
-  - `'object'` (or `'O'`) — Python objects, each cell its own typed value (lossless).
-- **na_value** `Any` — the value to substitute for each missing cell. Default: the
-  NA-model representation (`NaN` for floats; `None` for default string export).
-  Explicit `dtype='object'` preserves typed missing cells: int, bool, string and
-  datetime use `volas.NA`; float keeps its in-band `NaN`. With
-  an explicit integer `dtype`, the values stay **exact** (a large int is not funnelled
-  through `float64`) and the holes become `na_value`.
-
-```py
-series = DataFrame({'qty': [1, None, 3]})['qty']    # int64 with a missing value
-
-series.to_numpy()                          # -> array([ 1., nan,  3.])   (float64; a missing int -> NaN)
-series.to_numpy(dtype='int64', na_value=0) # -> array([1, 0, 3])         (int64; NA filled, dtype kept)
-series.to_numpy(na_value=-1)               # -> array([ 1., -1.,  3.])   (default float export, NA -> -1)
-
-# without na_value, an integer dtype over a missing value raises
-series.to_numpy(dtype='int64')   # ValueError: cannot convert a column with missing values to NumPy dtype 'int64' ...
-```
-
-Default string Series / `exec` exports use object arrays with `None`; explicit
-object exports use typed cells with `volas.NA`.
-
-```py
-from volas import DataFrame, NA
-
-text = DataFrame({'x': ['a', None]})['x']
-integer = DataFrame({'x': [1, None]})['x']
-assert text.to_numpy()[1] is None
-assert text.to_numpy(dtype='object')[1] is NA
-assert integer.to_numpy(dtype='object')[1] is NA
-```
-
-Notes:
-- The default (no `dtype`, no `na_value`) is the dtype-specific export: a missing
-  int / datetime cell collapses to `NaN` / `NaT` (NumPy has no `NA`), while a dense
-  column keeps its native dtype. A **bool** column with a missing cell has no default
-  export and **raises** — a `nan` / `None` placeholder would be read as `True` /
-  `False` by `np.where` or boolean indexing; pass `na_value=` (e.g. `False`, a bool
-  array), `dtype='float64'` (`NaN`) or `dtype='object'` (`volas.NA`). The same rule
-  covers `np.asarray(series)` and `df.exec(directive, dtype=..., na_value=...)`. A float `NaN` is in-band, so a float column
-  cast to an integer dtype likewise raises when any value is `NaN` (pass `na_value`).
-- Like pandas, `na_value` only changes the missing cells — without an explicit `dtype`
-  an int column with NA still exports `float64` (the default), and `na_value` simply
-  fills the `NaN` slots.
-- For a **lossless** NA round-trip that keeps the native dtype *and* the missing
-  positions (no fill, no float collapse), use the Arrow path (`series.to_arrow()` carries
-  the null bitmap) or `series.to_pandas(dtype_backend='numpy_nullable')`; the NA mask
-  alone is `series.isna().to_numpy()`.
-
-## series.to_pandas(dtype_backend='numpy') -> pandas.Series
-
-Export to a `pandas.Series` — the single-column form of
-[`df.to_pandas`](dataframe-api.md#dfto_pandasdtype_backendnumpy---pandasdataframe),
-with the same **dtype_backend** (`'numpy'`, or the lossless `'numpy_nullable'`): the
-values as that method exports the column, the index in its own zone, and the name.
-pandas is imported lazily, here only.
+Dense numeric and bool columns keep their width and dtype. A bare export of a
+nullable integer or bool column raises `DTypeError` (a `TypeError`). You can fill NA in the
+requested dtype with `na_value`, or preserve it using `dtype="object"`. A fill
+only affects NA. An ordinary floating array represents both NA and valid NaN
+as NaN. Datetime exports use `NaT` for missing instants.
+A bare string export preserves `volas.NA` in its object array.
 
 <!-- doc-example: illustrative -->
 ```py
-series.to_pandas()                                  # 'numpy' backend: a missing int -> float64 + NaN
-series.to_pandas(dtype_backend='numpy_nullable')    # masked Int64 / boolean / string, pd.NA kept
+from volas import DataFrame, NA
+
+s = DataFrame({'qty': [2**53 + 1, None]})['qty']
+s.to_numpy()                           # DTypeError (TypeError)
+s.to_numpy(dtype='int64', na_value=0)  # array([9007199254740993, 0])
+assert s.to_numpy(dtype='object')[1] is NA
+```
+
+`series.to_masked_array()` returns a one-dimensional NumPy masked array with
+separate validity and values. The [NumPy export rules](interop.md#numpy-export-rules)
+also apply to `np.asarray(series)` and `df.exec(directive, dtype=..., na_value=...)`.
+
+## series.to_pandas(dtype_backend='numpy_nullable') -> pandas.Series
+
+Export to a `pandas.Series` — the single-column form of
+[`df.to_pandas`](dataframe-api.md#dfto_pandasdtype_backendnumpy_nullable---pandasdataframe),
+with the same backends (`'numpy_nullable'`, `'numpy'` and `'pyarrow'`). It
+keeps the index in its own zone and preserves the Series name. The `'numpy'`
+backend raises `PrecisionLossError` (a `ValueError`) when a nullable integer column
+must be promoted to float64 and contains a value that `float64` cannot hold exactly
+(every integer within `±2**53` is exact; outside, values like `2**53 + 1` raise
+while exact values such as `2**60` are accepted). pandas is imported lazily.
+
+<!-- doc-example: illustrative -->
+```py
+series.to_pandas()                           # nullable dtype with a separate mask
+series.to_pandas(dtype_backend='pyarrow')    # Arrow-backed dtype
 ```
 
 ## series.to_arrow() -> pyarrow.Array
@@ -242,6 +214,9 @@ through the standard `__arrow_c_array__` PyCapsule protocol.
 
 ```py
 import pyarrow as pa
+from volas import DataFrame
+
+series = DataFrame({'value': [1.5, 2.0]})['value']
 arr = series.to_arrow()    # -> pyarrow.Array (shares the buffer)
 arr = pa.array(series)     # identical, via the __arrow_c_array__ protocol
 ```
@@ -251,8 +226,7 @@ via DLPack (`np.from_dlpack(series)`) — see
 [Arrow & DLPack interop](interop.md#arrow--dlpack-interop-zero-copy).
 
 
-`nlargest(n)` and `nsmallest(n)` keep missing values last (after every present value,
-in position order, as pandas 3.0.3 does; `DataFrame.nlargest(n, column)` selects the
-same rows) and validate only the final selection after truncation. With a datetime index, an empty or single-row result
+`nlargest(n)` and `nsmallest(n)` select ordinary values in stable order and
+validate the index of the final selection. NA and NaN are excluded. With a datetime index, an empty or single-row result
 is valid; a longer result must retain increasing timestamps, even if sorting all
 values would produce an invalid index.

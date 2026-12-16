@@ -1,22 +1,33 @@
-//! A directive's row-reach facts — its lookback (the rows before its first value), and
-//! the [`volas_core::Reach`] a cached column carries — derived from the specs of the
-//! commands in it ([`crate::spec::CommandSpec`]): each command line owns its lookback and
-//! history class, and this module only walks the tree.
+//! A directive's lookback for history retention and the [`Reach`]
+//! its cached columns carry. [`crate::spec::CommandSpec`] owns each command
+//! line's lookback and history class, and this module composes those facts.
 
 use std::borrow::Cow;
 
-use crate::spec::{CommandSpec, History, HistoryClass, Keep};
+use crate::spec::{CommandSpec, History};
 use crate::types::{ArgValue, Ast, BoundNode, Node};
+
+/// The rows a cached directive column reads around its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reach {
+    pub lookback: usize,
+    pub resume: usize,
+    pub continuation: usize,
+    pub history: History,
+}
+
+impl Reach {
+    pub fn lead(&self) -> usize {
+        self.continuation.max(self.resume).max(self.lookback + 1)
+    }
+}
 
 /// The spec and bound arguments of a command node, or of a bare name binding to a
 /// command (`None` for anything else: a column, a scalar, an operation).
 fn command_of(node: &BoundNode) -> Option<(Cow<'_, CommandSpec>, Cow<'_, [ArgValue]>)> {
-    match node {
-        Node::Command(c) if c.args.slot.is_none() => Some((Cow::Borrowed(&c.args.spec), Cow::Borrowed(&c.args.values[..]))),
-        Node::Name(name) => crate::bind::bind_command_node(name, None, &[], &[])
-            .ok()
-            .map(|c| (Cow::Owned(c.args.spec), Cow::Owned(c.args.values.into_vec()))),
-        _ => None,
+    match crate::exec_resume::as_command(node)? {
+        Cow::Borrowed(command) => Some((Cow::Borrowed(&command.args.spec), Cow::Borrowed(&command.args.values))),
+        Cow::Owned(command) => Some((Cow::Owned(command.args.spec), Cow::Owned(command.args.values.into_vec()))),
     }
 }
 
@@ -24,13 +35,12 @@ fn command_of(node: &BoundNode) -> Option<(Cow<'_, CommandSpec>, Cow<'_, [ArgVal
 /// among its series operands; an operator takes the max of its operands plus the earlier
 /// rows it reads itself ([`crate::types::Op::lookback`]: a cross reads one). The sums
 /// saturate, and a bound directive's is at most [`crate::spec::MAX_LOOKBACK`].
+/// The default KDJ lines can publish on the first bar and use a 27-row lookback
+/// when sizing the retention margin.
 pub fn lookback(node: &Ast) -> usize { lookback_node(node.node()) }
 
-/// The rows a consumer reads to be past a warm-up of `lookback` rows with a margin: twice
-/// the rows through the first value, `2·(lookback + 1)`. The head a one-pass computation
-/// seeds on, the window a continuation or a stateless recompute reads, the tail a chain
-/// keeps, and the longest unseeded tail a state carries are all this span. Saturating:
-/// past `usize` it is every row there is.
+/// Retained evaluation span, `2 * (lookback + 1)` rows, saturated at `usize::MAX`.
+/// This supports warm evaluation, replay and retained continuation input.
 pub fn warm_span(lookback: usize) -> usize {
     lookback.saturating_add(1).saturating_mul(2)
 }
@@ -79,10 +89,10 @@ pub(crate) fn evaluates_on_a_window_node(node: &BoundNode) -> bool {
     }
 }
 
-/// The rows a cached directive column reads around its own ([`volas_core::Reach`]),
+/// The rows a cached directive column reads around its own ([`Reach`]),
 /// fixed per directive: computed once when the column is cached, never per refresh.
-pub fn reach(node: &Ast) -> volas_core::Reach {
-    volas_core::Reach {
+pub fn reach(node: &Ast) -> Reach {
+    Reach {
         lookback: lookback_node(node.node()),
         resume: node.resume_rows(),
         continuation: continuation_reach(node.node()),
@@ -90,22 +100,15 @@ pub fn reach(node: &Ast) -> volas_core::Reach {
     }
 }
 
-/// The highest command history class, with recursive keeping derived solely from
-/// the stored continuation plan. Every recursive line publishes a continuation.
-pub fn history(node: &Ast) -> volas_core::History {
-    use crate::types::Continuation;
-    use volas_core::History;
-    let (class, recursions) = classes(node.node());
-    match class {
-        0 | 1 => return History::Window,
-        2 => return History::Accumulator,
-        _ if recursions == 0 => return History::Counted,
-        _ => {}
-    }
-    if matches!(node.continuation(), Continuation::None) {
+/// The highest command history class; every recursive line publishes a continuation.
+pub fn history(node: &Ast) -> History {
+    let history = highest_history(node.node());
+    if history == History::Recursive
+        && matches!(node.continuation(), crate::types::Continuation::None)
+    {
         unreachable!("every recursive line has a continuation"); // LCOV_EXCL_LINE
     }
-    History::Carried
+    history
 }
 
 /// The raw rows a continuation needs, and the input warm-up if it uses a carried tail.
@@ -142,24 +145,17 @@ fn operand_lookback(series: &[BoundNode]) -> usize {
     series.iter().map(lookback_node).max().unwrap_or(0)
 }
 
-/// The highest history class among a directive's commands (0 with none), and how many of
-/// them are recursions (class 3 not kept by its window). A bare name is the command it
-/// binds to; an unbindable one is a column.
-fn classes(node: &BoundNode) -> (u8, usize) {
+/// The highest history class among a directive's commands (`History::Window` with none).
+/// A bare name is the command it binds to; an unbindable one is a column.
+pub(crate) fn highest_history(node: &BoundNode) -> History {
     let own = |node: &BoundNode| {
-        command_of(node).map_or((0, 0), |(spec, args)| match spec.history_class(&args) {
-            HistoryClass::Window => (1, 0),
-            HistoryClass::Accumulator => (2, 0),
-            HistoryClass::Recursion(Keep::Window) => (3, 0),
-            HistoryClass::Recursion(_) => (3, 1),
-        })
+        command_of(node).map_or(History::Window, |(spec, args)| spec.history(&args))
     };
-    let join = |a: (u8, usize), b: (u8, usize)| (a.0.max(b.0), a.1 + b.1);
     match node {
         Node::Data(_) | Node::Scalar(_) | Node::Name(_) => own(node),
-        Node::Command(c) => c.series.iter().map(classes).fold(own(node), join),
-        Node::Unary { operand, .. } => classes(operand),
-        Node::Binary { left, right, .. } => join(classes(left), classes(right)),
+        Node::Command(c) => c.series.iter().map(highest_history).fold(own(node), History::max),
+        Node::Unary { operand, .. } => highest_history(operand),
+        Node::Binary { left, right, .. } => highest_history(left).max(highest_history(right)),
     }
 }
 
@@ -189,8 +185,10 @@ fn continuation_reach(node: &BoundNode) -> usize {
 /// Dataframe-agnostic: it validates the directive's form only — it never consults
 /// a column — so it stays a pure function of the directive, exactly like
 /// [`lookback`].
-pub fn indicator_lookback(node: &Ast) -> volas_core::Result<usize> { indicator_lookback_node(node.node()) }
+#[cfg(test)]
+fn indicator_lookback(node: &Ast) -> volas_core::Result<usize> { indicator_lookback_node(node.node()) }
 
+#[cfg(test)]
 fn indicator_lookback_node(node: &BoundNode) -> volas_core::Result<usize> {
     // Reject a bare sub-requiring name anywhere (e.g. `kdj`, or nested `ma:5@kdj`).
     crate::bind::check_bare_node(node)?;
@@ -394,14 +392,14 @@ mod resume_frame_reach_tests {
         let window = reach(&parse("ma:200").unwrap());
         assert_eq!(window.resume, 200, "a window resume still reads its outgoing row");
         let chain = reach(&parse("ma:3@(hhv:12-ema:3)").unwrap());
-        assert_eq!(chain.resume, 14, "the outgoing operand also needs its own lookback");
-        assert_eq!(parse("ma:3@(hhv:12-ema:3)").unwrap().resume_inputs(), 11);
+        assert_eq!(chain.resume, 11, "the largest carried window determines the frame reach");
+        assert_eq!(parse("ma:3@(hhv:12-ema:3)").unwrap().resume_inputs(), 0);
         let nested = reach(&parse("ema:5@(ma:200)").unwrap());
         assert_eq!(nested.resume, 200, "the inner window still reads its outgoing row");
         assert_eq!(parse("ema:5@(ma:200)").unwrap().resume_inputs(), 0);
         let sum = parse("ema:3+wma:600").unwrap();
         assert_eq!((sum.resume_rows(), sum.resume_inputs()), (600, 0));
         let mixed = parse("ema:3+wma:600+hhv:100@close").unwrap();
-        assert_eq!((mixed.resume_rows(), mixed.resume_inputs()), (600, 99));
+        assert_eq!((mixed.resume_rows(), mixed.resume_inputs()), (600, 0));
     }
 }

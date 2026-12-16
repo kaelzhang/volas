@@ -201,11 +201,13 @@ def stack_access_indices(function):
     ]
 
 
+SOURCE_INSTRUCTION = re.compile(r"^\s+[a-z][a-z0-9.]*\b(?:\s+.*)?$")
+
+
 def source_instructions(text):
     instructions = []
     for line in text.splitlines():
-        match = re.match(r"^\s+([a-z][a-z0-9.]*)\b(?:\s+.*)?$", line)
-        if match:
+        if SOURCE_INSTRUCTION.match(line):
             instructions.append(line.strip())
     if not instructions:
         raise ValueError("empty assembly body: no valid instructions")
@@ -229,15 +231,55 @@ def count_source(text, comparisons=None):
     raise ValueError("missing reviewed SIMD scan loop")
 
 
+def column_loop_span(text, function):
+    """Count through the last back edge to the reviewed arm64 column loop."""
+    instructions = source_instructions(text)
+    labels = {}
+    index = 0
+    for line in text.splitlines():
+        if match := re.fullmatch(r"(LBB\d+_\d+):", line):
+            labels[match[1]] = index
+        elif SOURCE_INSTRUCTION.match(line):
+            index += 1
+
+    back_edges = {}
+    for end, instruction in enumerate(instructions):
+        if match := re.match(r"(?:b(?:\.[a-z]+)?|[ct]bn?z)\s+.*?(LBB\d+_\d+)$", instruction):
+            begin = labels.get(match[1])
+            if begin is not None and begin < end:
+                back_edges[begin] = end
+
+    # Candidate iterates (dst, src, op) triples, 24 bytes per column,
+    # incrementing its observation index at the target and advancing
+    # the input pointer with an explicit add or a post-indexed load.
+    spans = []
+    for begin, end in back_edges.items():
+        head = " ".join(" ".join(op.split()) for op in instructions[begin:begin + 36])
+        if function == "CheckpointFold::candidate":
+            column_loop = re.match(r"add (x\d+), \1, #1\b", head) and re.search(
+                r"\b(?:ldr x\d+, \[x\d+\],|add (x\d+), \1,) #24\b", head
+            )
+        else:
+            raise ValueError(f"no column loop configured for {function}")
+        if column_loop:
+            spans.append(end - begin + 1)
+    if len(spans) != 1:
+        raise ValueError(f"{function}: expected one outer column loop, found {len(spans)}")
+    return spans[0]
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("binary", nargs="?")
     ap.add_argument("--source-count", action="store_true")
     ap.add_argument("--comparisons", type=int)
+    ap.add_argument("--column-loop")
     ap.add_argument("symbol", nargs="?")
     args = ap.parse_args()
     if args.source_count:
-        print(count_source(sys.stdin.read(), args.comparisons))
+        source = sys.stdin.read()
+        print(column_loop_span(source, args.column_loop) if args.column_loop
+              else count_source(source, args.comparisons))
         sys.exit(0)
     text = processes.child_output(
         [os.environ.get("OBJDUMP", "objdump"), "-d", args.binary], text=True

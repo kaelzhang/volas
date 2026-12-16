@@ -1,12 +1,12 @@
 """TA-Lib parity on edge datasets — constant, step, zero-range (H == L), ×1e-10, ×1e10,
-missing (NaN) and infinite inputs — with an exact NaN-mask comparison.
+missing inputs and IEEE non-finites, including exact validity comparisons.
 
 The oracle is TA-Lib itself, applied under volas's documented missing-value rules
 (INDICATORS.md "Missing and non-finite inputs"):
 
 * a recursive command skips a missing row and continues as if the bar did not exist,
   so its oracle is TA-Lib over the complete rows, scattered back (NaN on the missing
-  rows); NaN and both infinity signs are missing;
+  rows);
 * a finite-window command's value depends on its own window only, so its oracle is
   TA-Lib over exactly that window (NaN when the window holds a missing value).
 
@@ -144,7 +144,9 @@ CASES = [pytest.param(d, s, id=f'{d}-{s}') for d in MATRIX for s in DATASETS]
 @pytest.mark.parametrize('directive,dataset', CASES)
 def test_edge_dataset_matches_talib(directive, dataset):
     data = DATASETS[dataset]
-    got = np.asarray(volas.DataFrame(dict(data)).exec(directive), float)
+    masked = {k: np.ma.array(v, mask=~np.isfinite(v)) for k, v in data.items()}
+    options = {} if MATRIX[directive][2] else {'window_basis': 'rows'}
+    got = volas.DataFrame(masked).exec(directive, dtype='float64', **options)
     want = _oracle(directive, data)
     assert_exact(np.isnan(got), np.isnan(want), err_msg=f'{directive} on {dataset}: NaN mask')
     m = ~np.isnan(want)
@@ -152,3 +154,9 @@ def test_edge_dataset_matches_talib(directive, dataset):
         assert_exact(got[m], want[m], err_msg=f'{directive} on {dataset}')
     else:
         np.testing.assert_allclose(got[m], want[m], rtol=1e-9, atol=0, err_msg=f'{directive} on {dataset}')
+    if dataset in ('missing', 'infinite'):
+        frame = volas.DataFrame(data)
+        ieee = frame.exec(directive, dtype='object')
+        actual = frame[directive]
+        assert actual.isna().to_list() == [value is volas.NA for value in ieee]
+        assert_exact(actual.to_numpy(dtype='object'), ieee, err_msg=f'{directive} on {dataset}: IEEE')

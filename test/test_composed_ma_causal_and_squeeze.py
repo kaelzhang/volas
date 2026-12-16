@@ -8,7 +8,7 @@ import pickle
 import numpy as np
 import pytest
 
-from volas import DataFrame
+from volas import NA, DataFrame
 
 
 def _bits_equal(a: np.ndarray, b: np.ndarray, label: str) -> None:
@@ -89,12 +89,12 @@ def test_composed_ma_boolean_expression_preserves_tiny_prefix_truth() -> None:
         head_val = DataFrame({"close": head}).exec(expr, dtype="float64")[row]
         full_df = DataFrame({"close": head + tail})
         full_exec = full_df.exec(expr, dtype="float64")[row]
-        full_cached = full_df[expr].to_numpy(na_value=np.nan)[row]
+        full_cached = full_df[expr].to_numpy(dtype="float64", na_value=np.nan)[row]
 
         live = DataFrame({"close": head})
         _ = live[expr]
         live.append(DataFrame({"close": tail}))
-        live_val = live[expr].to_numpy(na_value=np.nan)[row]
+        live_val = live[expr].to_numpy(dtype="float64", na_value=np.nan)[row]
 
         assert head_val == 1.0
         assert full_exec == 1.0
@@ -162,11 +162,11 @@ def test_finite_composed_ma_boolean_recovers_after_extreme_leaves() -> None:
     for expr in ("dma.ama:1,3,1 > 0", "macdext.signal:1,0,3,0,1,0 > 0"):
         full = DataFrame({"close": extreme + tail})
         assert full.exec(expr, dtype="float64")[-1] == 1.0
-        assert full[expr].to_numpy(na_value=np.nan)[-1] == 1.0
+        assert full[expr].to_numpy(dtype="float64", na_value=np.nan)[-1] == 1.0
         live = DataFrame({"close": extreme})
         _ = live[expr]
         live.append(DataFrame({"close": tail}))
-        assert live[expr].to_numpy(na_value=np.nan)[-1] == 1.0
+        assert live[expr].to_numpy(dtype="float64", na_value=np.nan)[-1] == 1.0
 
 
 @pytest.mark.parametrize("power", [0, 1023, -1070])
@@ -194,3 +194,26 @@ def test_ttm_squeeze_on_is_power_of_two_scale_invariant(
     for label, vals in (("batch", batch), ("cached", cached), ("appended", appended)):
         assert math.isnan(vals[0]) and math.isnan(vals[1]), f"{label} warmup: {vals}"
         assert vals[2] == expected, f"{label} power={power} inverted={inverted}: {vals}"
+
+@pytest.mark.parametrize("basis", ["observations", "rows"])
+def test_ttm_squeeze_omits_generated_nan_true_range_before_comparing_widths(
+    basis: str,
+) -> None:
+    frame = DataFrame(
+        {
+            "high": [1.0, 3.0, 3.0, math.inf, 4.0, 5.0],
+            "low": [0.0, 0.0, 0.0, math.inf, 0.0, 0.0],
+            "close": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        }
+    )
+    directive = "ttm_squeeze.on:2,1,1"
+    with pytest.raises(ValueError):
+        frame.exec(directive, nan_policy="raise", window_basis=basis)
+
+    values = frame.exec(
+        directive, dtype="object", nan_policy="omit", window_basis=basis
+    ).tolist()
+    # The range at row 3 is NaN. The previous participating range is 3,
+    # and row 4 has range 4. The close deviation on row 4 is 1/2.
+    assert values[:4] == [NA, NA, 1.0, NA]
+    assert values[4:] == ([1.0, 1.0] if basis == "observations" else [NA, 1.0])

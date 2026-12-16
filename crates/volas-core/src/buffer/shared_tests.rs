@@ -379,3 +379,33 @@ fn a_run_of_appends_holds_the_end_and_gives_the_rest_back() {
     assert_ne!(behind.as_ptr(), at);
     assert_eq!(behind.as_slice(), &[1.0, 2.0, 9.0]);
 }
+#[test]
+fn a_unique_buffer_can_be_shared_from_two_threads() {
+    let mut values = Vec::with_capacity(8);
+    values.extend([1.0, 2.0, 3.0]);
+    let ptr = values.as_ptr();
+    let mut buffer = Buffer::from_unique_vec(values);
+    buffer.extend_from_slice(&[4.0]);
+    assert_eq!(buffer.as_ptr(), ptr);
+
+    let start = std::sync::Barrier::new(2);
+    let (snapshot, export) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            start.wait();
+            buffer.clone()
+        });
+        let b = scope.spawn(|| {
+            start.wait();
+            buffer.keepalive()
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(snapshot.as_ptr(), ptr);
+    assert_eq!(&*snapshot, &[1.0, 2.0, 3.0, 4.0]);
+    buffer.put(1, 9.0);
+    assert_ne!(buffer.as_ptr(), ptr);
+    drop(snapshot);
+    // SAFETY: the export owns the allocation and retains the original four rows.
+    assert_eq!(unsafe { std::slice::from_raw_parts(ptr, 4) }, &[1.0, 2.0, 3.0, 4.0]);
+    drop(export);
+}

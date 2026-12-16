@@ -33,9 +33,9 @@ no standard at all. `df[d]` and `directive_lookback` reject a directive that omi
 required argument; `directive_stringify` accepts it, because it only names the
 indicator. A trailing colon with nothing after it (`obv:`) means no arguments.
 
-**Input data.** NaN and both infinity signs are missing indicator inputs. Missing-value
-handling and exact sliding sums follow one set of rules for every indicator — see
-[Missing values and exact window sums](docs/indicator-inputs.md).
+**Input data.** Indicators distinguish missing cells from valid NaN and infinity.
+The default technical window counts observations across gaps. See the
+[input policies and window clocks](docs/indicator-inputs.md#missing-and-non-finite-inputs).
 
 ## Indicator families
 

@@ -343,20 +343,23 @@ def test_the_state_states_its_format_and_type():
     df = windowed_time_frame()
     df.fulfill()
     state = state_of(df)
-    assert state['format'] == 5 and state['type'] == 'DataFrame'
-    assert state['volas'] == volas.__version__
-    assert set(state) == {'format', 'type', 'volas', 'names', 'columns', 'index', 'origin',
-                          'stale_by_write', 'lead_rows', 'lead', 'computed', 'time_frame', 'window'}
+    assert state['type'] == 'DataFrame'
+    assert (state['format'], state['version']) == ('volas', 8)
+    assert set(state) == {'format', 'version', 'type', 'names', 'columns', 'index', 'origin',
+                          'stale_by_write', 'lead_rows', 'lead', 'computed', 'time_frame', 'window',
+                          'source_history'}
     assert state['window'] == {'window': 20, 'max_lookback': 14,
                                'declared': ['ema:12', 'atr:14', 'ma:5']}
     assert state['time_frame']['label'] == '5m' and state['time_frame']['default'] == 'last'
-    assert dict(state['time_frame']['cumulators'])['volume'] == 'sum'
+    assert state['time_frame']['ohlcv_defaults'] is True and state['time_frame']['by_name'] == []
     assert [c['name'] for c in state['computed']] == ['ema:12', 'atr:14', 'ma:5']
     assert state['origin'] > 0   # rows were dropped: the series position is carried
     assert {state_of(v)['type'] for v in (df['close'], df.iloc[0], Timestamp(0))} == {
         'Series', 'Row', 'Timestamp'}
-    assert all(state_of(v)['format'] == 5 for v in (df['close'], df.iloc[0], Timestamp(0)))
-    assert volas_rs._unpickle(state).equals(df)
+    restored = volas_rs._unpickle(state)
+    assert restored.equals(df)
+    # The last five-minute bucket contains minutes 997 through 999 of the input.
+    assert restored['volume'].iloc[-1] == sum(range(1_002, 1_005))
 
 
 def test_a_history_checkpoint_and_the_rows_before_the_frame_are_carried():
@@ -458,38 +461,27 @@ def test_pickle_refuses_an_origin_with_an_unrepresentable_end():
 
 def test_other_formats_types_and_versions_are_refused():
     df = plain()
-    with pytest.raises(ValueError, match='format 1; volas .* reads format 5 only'):
-        volas_rs._unpickle(altered(df, format=1))
-    with pytest.raises(ValueError, match='format 2; volas .* reads format 5 only'):
-        volas_rs._unpickle(altered(df, format=2))
-    with pytest.raises(ValueError, match='format 3; volas .* reads format 5 only'):
-        volas_rs._unpickle(altered(df, format=3))
-    with pytest.raises(ValueError, match='format 4; volas .* reads format 5 only'):
-        volas_rs._unpickle(altered(df, format=4))
-    with pytest.raises(ValueError, match='not a volas pickle of format 5: type "Panel"'):
+    for old_format in range(1, 6):
+        with pytest.raises(ValueError, match='format or schema version'):
+            volas_rs._unpickle(altered(df, format=old_format))
+    with pytest.raises(ValueError, match='type "Panel"'):
         volas_rs._unpickle(altered(df, type='Panel'))
-    with pytest.raises(ValueError, match='no "index" entry'):
+    with pytest.raises(ValueError, match='invalid object record fields'):
         volas_rs._unpickle({k: v for k, v in state_of(df).items() if k != 'index'})
-    with pytest.raises(ValueError, match='written by volas 0.0.1'):
-        volas_rs._unpickle(altered(df, volas='0.0.1'))
-    # data columns alone carry no version-bound state: any writer of this format reads
-    plain_data = bars(0, 10)
-    assert volas_rs._unpickle(altered(plain_data, volas='0.0.1')).equals(plain_data)
+    for change in (-1, 1):
+        with pytest.raises(ValueError, match='format or schema version'):
+            volas_rs._unpickle(altered(df, version=state_of(df)['version'] + change))
 
 
-def test_cached_columns_of_another_version_name_both_versions_and_the_remedy():
+def test_outdated_envelope_is_refused_with_or_without_cached_columns():
     df = bars(0, 50)
     df['ma:5']
     df['ema:3']
-    with pytest.raises(ValueError) as refused:
-        volas_rs._unpickle(altered(df, volas='0.0.1'))
-    message = str(refused.value)
-    assert 'written by volas 0.0.1' in message and f'this is volas {volas.__version__}' in message
-    assert "'ma:5', 'ema:3'" in message
-    assert "df.drop(['ma:5', 'ema:3'], axis=1)" in message and 'compute them again' in message
-    # the remedy: the frame without its cached columns reads in any version of the format
     without = df.drop(['ma:5', 'ema:3'], axis=1)
-    loaded = volas_rs._unpickle(altered(without, volas='0.0.1'))
+    for value in (df, without):
+        with pytest.raises(ValueError, match='format or schema version'):
+            volas_rs._unpickle(altered(value, version=state_of(value)['version'] - 1))
+    loaded = volas_rs._unpickle(state_of(without))
     assert loaded.equals(without)
     assert loaded['ma:5'].equals(df['ma:5'])
 
@@ -504,7 +496,7 @@ def test_a_state_that_is_not_a_frames_own_is_refused():
     names = ['EMA:12' if n == 'ema:12' else n for n in state['names']]
     with pytest.raises(ValueError, match='"EMA:12" is not the directive of that name'):
         volas_rs._unpickle(altered(df, computed=renamed, names=names))
-    with pytest.raises(ValueError, match='not its own'):
+    with pytest.raises(ValueError, match='the lead starts before the source history'):
         volas_rs._unpickle(altered(df, origin=0))
     with pytest.raises(ValueError, match='window must be a positive integer'):
         volas_rs._unpickle(altered(df, window={**state['window'], 'window': 0}))
@@ -552,8 +544,9 @@ def test_python_values_inside_a_frame_state_stay_plain():
         assert isinstance(values, (np.ndarray, list))
         assert valid is None or (isinstance(valid, np.ndarray) and valid.dtype == bool)
     assert state['index'] == {'name': None, 'kind': 'str', 'labels': ['x', 'y', 'z']}
-    assert state_of(Timestamp('2024-01-01', tz=zoneinfo.ZoneInfo('Asia/Tokyo'))) == {
-        'format': 5, 'type': 'Timestamp', 'ns': 1704034800000000000, 'tz': 'Asia/Tokyo'}
+    stamp = state_of(Timestamp('2024-01-01', tz=zoneinfo.ZoneInfo('Asia/Tokyo')))
+    assert set(stamp) == {'format', 'version', 'type', 'ns', 'tz'}
+    assert (stamp['type'], stamp['ns'], stamp['tz']) == ('Timestamp', 1704034800000000000, 'Asia/Tokyo')
     assert state_of(Timestamp(datetime.datetime(2024, 1, 1)))['tz'] is None
 
 

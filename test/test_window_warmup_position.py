@@ -6,7 +6,8 @@ import pickle
 import numpy as np
 import pytest
 
-from volas import DataFrame, directive_lookback
+import volas
+from volas import NA, DataFrame, directive_lookback
 
 
 PIVOT = 'pivothigh:1,1'
@@ -156,7 +157,7 @@ def test_new_finite_cache_can_ignore_an_expired_input_error(declared):
 
 def test_new_finite_cache_rejects_an_inexact_input_it_still_needs():
     frame = DataFrame({'close': [2**53 + 1, 1, 2, 3]}, window=2, max_lookback=2)
-    with pytest.raises(OverflowError, match=r'9007199254740993.*2\^53'):
+    with pytest.raises(volas.errors.PrecisionLossError, match=r'9007199254740993.*2\^53'):
         frame['roc:2']
     assert frame.columns == ['close']
 
@@ -177,7 +178,7 @@ def test_first_output_can_read_operands_from_a_contiguous_derived_frame():
 @pytest.mark.parametrize(('operator', 'row', 'value'), [('|', 1., True), ('&', -1., False)])
 def test_logical_short_circuit_can_warm_before_the_lookback(long_operand, operator, row, value):
     directive = f'(close > 0) {operator} (close > {long_operand})'
-    lazy = DataFrame({'close': [np.nan]}, window=1, max_lookback=[directive])
+    lazy = DataFrame({'close': [NA]}, window=1, max_lookback=[directive])
     eager = lazy.copy()
     lazy.append({'close': row})
     eager.append({'close': row})
@@ -240,7 +241,7 @@ WRITES = ['column', 'iloc', 'loc', 'iat', 'at']
     ('ma:2', 1.5), ('ema:2', 1.5), ('hhv:2@close', 2.), ('roc:1', 100.),
 ])
 def test_an_assigned_first_output_makes_the_window_ready(form, time_frame, directive, value):
-    lazy = _assignment_frame(directive, [1., np.nan], time_frame)
+    lazy = _assignment_frame(directive, [1., NA], time_frame)
     assert not lazy.ready
     eager = lazy.copy()
     _write_last_close(lazy, form, 2.)
@@ -254,12 +255,12 @@ def test_an_assigned_first_output_makes_the_window_ready(form, time_frame, direc
 @pytest.mark.parametrize('time_frame', [None, '5m'])
 def test_an_assignment_retracts_the_first_output_it_rewrote(form, time_frame):
     # ma:2 first reads two closes on the visible row: missing it again leaves no value.
-    lazy = _assignment_frame('ma:2', [np.nan, 1., 2.], time_frame)
+    lazy = _assignment_frame('ma:2', [NA, 1., 2.], time_frame)
     assert lazy.ready
     assert _first_present(lazy) == 2
     eager = lazy.copy()
-    _write_last_close(lazy, form, np.nan)
-    _write_last_close(eager, form, np.nan)
+    _write_last_close(lazy, form, NA)
+    _write_last_close(eager, form, NA)
     assert eager['ma:2'].isna().to_list() == [True]
     assert not lazy.ready and not eager.ready
     assert _first_present(lazy) is _first_present(eager) is None
@@ -286,7 +287,7 @@ def test_a_later_inexact_input_keeps_the_batch_prefix(directive, column, head, f
     for value in [*head[1:], bad]:
         rows.append({column: value})
     assert _first_present(batch) == _first_present(rows) == first
-    with pytest.raises(OverflowError, match='9007199254740993'):
+    with pytest.raises(volas.errors.PrecisionLossError, match='9007199254740993'):
         batch.fulfill()
     # Later rows push the inexact input out of the retained rows.
     for value in range(4, 20):
@@ -296,18 +297,19 @@ def test_a_later_inexact_input_keeps_the_batch_prefix(directive, column, head, f
         frame.fulfill()
         assert frame.ready
         assert _first_present(frame) == first
-    np.testing.assert_array_equal(np.array(batch[directive].to_list(), float), np.array(rows[directive].to_list(), float))
+    assert batch[directive].isna().to_list() == rows[directive].isna().to_list()
+    np.testing.assert_array_equal(batch[directive].to_numpy(dtype='float64'), rows[directive].to_numpy(dtype='float64'))
 
 
 def test_a_cold_recursive_cache_continues_from_its_last_append():
     # ema:3 over missing closes never seeds; each append continues its unseeded state.
-    frame = DataFrame({'close': [np.nan]}, window=4, max_lookback=['ema:3'])
+    frame = DataFrame({'close': [NA]}, window=4, max_lookback=['ema:3'])
     for _ in range(40):
-        frame.append({'close': np.nan})
+        frame.append({'close': NA})
         state = frame.__reduce__()[1][0]
         column = state['computed'][0]
         assert column['valid_rows'] == frame._physical_height
-        assert column['state'][0] == state['origin'] + frame._physical_height - 1
+        assert column['state']['binding']['covered'][1] == state['origin'] + frame._physical_height
         assert column['first_present'] is None
     assert not frame.ready
     frame.append({'close': 3.})

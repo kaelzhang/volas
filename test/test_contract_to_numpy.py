@@ -1,11 +1,9 @@
-"""DataFrame.to_numpy() must be an honest boundary, not route
-datetime through the f64 channel by default. Pandas-aligned:
-  * numeric/bool-only frame -> fast float64 matrix
+"""DataFrame.to_numpy() selects a target representation from the source dtype.
+  * homogeneous numeric or bool frame -> native dtype
   * datetime-only frame     -> 2-D datetime64[ns]
-  * any other mix (datetime+numeric / datetime+str / str+numeric / str-only)
-    -> object array, so no column is funnelled to f64
-An EXPLICIT dtype='float64' over datetime is an allowed lossy export,
-documented as such; over a str column it still raises."""
+  * heterogeneous or text frame -> typed object cells
+Explicit numeric targets require exact conversion of every valid slot.
+"""
 
 import numpy as np
 import pytest
@@ -36,10 +34,11 @@ def test_datetime_plus_numeric_frame_exports_object():
     assert arr[0, 1] == 1.0
 
 
-def test_all_numeric_frame_still_float64():
+def test_heterogeneous_numeric_frame_keeps_typed_cells():
     arr = DataFrame({"a": [1.0, 2.0], "b": [3, 4]}).to_numpy()
-    assert arr.dtype == np.float64
-    assert arr.tolist() == [[1.0, 3.0], [2.0, 4.0]]
+    assert arr.dtype == object
+    assert arr.tolist() == [[1.0, 3], [2.0, 4]]
+    assert type(arr[0, 0]) is float and type(arr[0, 1]) is int
 
 
 def test_datetime_plus_str_frame_object_unchanged():
@@ -52,11 +51,11 @@ def test_datetime_plus_str_frame_object_unchanged():
 
 # --- explicit dtype -----------------------------------------------------
 
-def test_explicit_float64_over_datetime_allowed_lossy():
-    # explicit cast is the user opting into the lossy epoch-ns export
+def test_explicit_float64_over_datetime_accepts_exact_values():
     arr = _dt_frame().to_numpy(dtype="float64")
     assert arr.dtype == np.float64
     assert arr.shape == (2, 2)
+    np.testing.assert_array_equal(arr, _dt_frame().to_numpy().view('int64').astype('float64'))
 
 
 def test_explicit_float64_over_str_raises():
@@ -106,15 +105,18 @@ def test_dtype_int64_over_datetime_is_exact_epoch_ns():
     arr = _dt_ns().to_numpy(dtype="int64")
     assert arr.dtype == np.int64
     assert arr.reshape(-1).tolist() == [NS123, NS456]  # EXACT ns, not via f64
-    # NaT maps to the i64::MIN sentinel (pandas-aligned), not 0
-    nat = DataFrame({"t": np.array([NS123, "NaT"], dtype="datetime64[ns]")}).to_numpy(dtype="int64")
+    frame = DataFrame({"t": np.array([NS123, "NaT"], dtype="datetime64[ns]")})
+    with pytest.raises(TypeError, match="missing values"):
+        frame.to_numpy(dtype="int64")
+    nat = frame.to_numpy(dtype="int64", na_value=np.iinfo(np.int64).min)
     assert nat[0, 0] == NS123 and nat[1, 0] == np.iinfo(np.int64).min
 
 
-def test_dtype_float64_over_datetime_stays_lossy_optin():
-    # the explicit float export remains the caller's sanctioned lossy opt-in
-    arr = _dt_ns().to_numpy(dtype="float64")
-    assert arr.dtype == np.float64 and arr.shape == (2, 1)
+def test_dtype_float64_over_datetime_rejects_precision_loss():
+    with pytest.raises(ValueError, match="is not exactly representable as float64"):
+        _dt_ns().to_numpy(dtype="float64")
+    arr = _dt_ns().to_numpy(dtype="int64")
+    assert arr.shape == (2, 1) and arr.ravel().tolist() == [NS123, NS456]
 
 
 def test_dtype_int64_over_str_raises():
@@ -149,17 +151,27 @@ def test_every_object_spelling_keeps_typed_cells(spelling):
     assert arr.ravel().tolist() == [1.5, 2.25]
 
 
-def test_bool_target_tests_the_float_value_not_a_truncated_int():
-    arr = DataFrame({"a": [0.5, -0.5, 0.0]}).to_numpy(dtype="bool")
-    assert arr.ravel().tolist() == [True, True, False]
+def test_bool_target_follows_float_truthiness_and_refuses_nan():
+    from volas import errors
+    arr = DataFrame({"a": [0.5, -0.5, 0.0, -0.0]}).to_numpy(dtype="bool")
+    assert arr.ravel().tolist() == [True, True, False, False]
+    with pytest.raises(errors.InvalidCastValueError) as ei:
+        DataFrame({"a": [1.0, float("nan")]}).to_numpy(dtype="bool")
+    assert isinstance(ei.value, ValueError)
 
 
 def test_bool_target_over_missing_raises_like_an_integer_target():
-    with pytest.raises(ValueError, match="missing"):
+    from volas import errors
+    with pytest.raises(TypeError, match="missing"):
         DataFrame({"a": [1, None]}).to_numpy(dtype="bool")
-    with pytest.raises(ValueError, match="missing"):
+    with pytest.raises(TypeError, match="missing"):
         DataFrame({"a": [1, None]})["a"].to_numpy(dtype="bool")
-    filled = DataFrame({"a": [1, None]}).to_numpy(dtype="bool", na_value=0)
+    with pytest.raises(errors.DTypeError) as ei:
+        DataFrame({"a": [1, None]}).to_numpy(dtype="bool", na_value="False")
+    assert isinstance(ei.value, TypeError)
+    filled_int = DataFrame({"a": [1, None]}).to_numpy(dtype="bool", na_value=0)
+    assert filled_int.ravel().tolist() == [True, False]
+    filled = DataFrame({"a": [1, None]}).to_numpy(dtype="bool", na_value=False)
     assert filled.ravel().tolist() == [True, False]
 
 

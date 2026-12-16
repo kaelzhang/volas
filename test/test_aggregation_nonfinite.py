@@ -1,4 +1,4 @@
-"""Non-finite aggregation inputs are missing; raw storage and IEEE sums survive."""
+"""Period folds skip NA, propagate valid NaN and include signed infinities."""
 import numpy as np
 import pandas as pd
 import pytest
@@ -9,33 +9,51 @@ from .exact import assert_exact
 
 def frame(values, start=0, dtype='float64', **kwargs):
     index = pd.date_range('2024-01-01', periods=start + len(values), freq='min')[start:]
-    return volas.DataFrame({'value': np.asarray(values, dtype=dtype)}, index=index, **kwargs)
+    payload = np.asarray([0 if value is None else value for value in values], dtype=dtype)
+    mask = [value is None for value in values]
+    return volas.DataFrame({'value': np.ma.array(payload, mask=mask)}, index=index, **kwargs)
+
+
+def assert_bucket(series, values, dtype, agg):
+    from .harness.ledger import _aggregate
+
+    expected = _aggregate(agg, values)
+    assert series.dtype == dtype
+    value = series.iloc[0]
+    if expected is None:
+        assert value is volas.NA
+    else:
+        assert series.notna().iloc[0]
+        assert_exact(np.asarray([value], dtype=dtype), np.asarray([expected], dtype=dtype))
 
 
 @pytest.mark.parametrize('dtype', ['float64', 'float32'])
 @pytest.mark.parametrize('agg', ['first', 'last', 'max', 'min', 'sum'])
-@pytest.mark.parametrize('bad', [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize('bad', [None, np.nan, np.inf, -np.inf])
 @pytest.mark.parametrize('position', [0, 1, 2])
-def test_every_aggregation_path_treats_nonfinite_inputs_as_missing(dtype, agg, bad, position):
+def test_every_aggregation_path_preserves_participation(dtype, agg, bad, position):
     values = [-0.0, 2.0, 3.0]
     values[position] = bad
     spec = {'value': agg}
     raw = frame(values, dtype=dtype)
     # Raw storage remains an exact snapshot, including infinities and signed zeros.
     assert_exact(raw['value'].to_numpy(), np.asarray(values, dtype=dtype))
-    assert np.isnan(raw.cumulate('5m', cumulators=spec)['value'].to_numpy()[0])
+    assert raw['value'].isna().to_list() == [value is None for value in values]
+    assert_bucket(raw.cumulate('5m', cumulators=spec)['value'], values, dtype, agg)
     live = frame([], dtype=dtype).cumulate('5m', cumulators=spec)
     for i, value in enumerate(values):
         live.append(frame([value], i, dtype))
         expected = raw.iloc[:i + 1].cumulate('5m', cumulators=spec)['value'].to_numpy()
         assert_exact(live['value'].to_numpy(), expected)
+        assert_bucket(live['value'], values[:i + 1], dtype, agg)
         # Re-send the current fine bar, then restore: exercises both checkpoints.
         live.append(frame([bad], i, dtype))
-        assert np.isnan(live['value'].to_numpy()[0])
+        assert_bucket(live['value'], values[:i] + [bad], dtype, agg)
         live.append(frame([value], i, dtype))
         assert_exact(live['value'].to_numpy(), expected)
     live.append(frame([4.0], 5, dtype))
-    assert_exact(live['value'].to_numpy(), np.asarray([np.nan, 4.0], dtype=dtype))
+    assert_bucket(live['value'], values, dtype, agg)
+    assert live['value'].iloc[1] == 4.0
 
 
 @pytest.mark.parametrize('dtype', ['float64', 'float32'])
@@ -45,12 +63,12 @@ def test_finite_sum_overflow_is_an_ieee_intermediate(dtype):
     raw = frame([maximum, maximum, -maximum], dtype=dtype)
     live = raw.iloc[:2].cumulate('5m', cumulators=spec)
     live.append(frame([-maximum], 2, dtype))
-    assert np.isposinf(live['value'].to_numpy()[0])
+    assert live['value'].iloc[0] == maximum
     assert_exact(live['value'].to_numpy(), raw.cumulate('5m', cumulators=spec)['value'].to_numpy())
     live.append(frame([np.inf], 2, dtype))
-    assert np.isnan(live['value'].to_numpy()[0])
+    assert np.isposinf(live['value'].iloc[0])
     live.append(frame([-maximum], 2, dtype))
-    assert np.isposinf(live['value'].to_numpy()[0])
+    assert live['value'].iloc[0] == maximum
 
 
 @pytest.mark.parametrize('agg', ['first', 'last', 'max', 'min', 'sum'])
@@ -60,13 +78,18 @@ def test_independent_aggregation_oracle_uses_the_nonfinite_input_contract(agg, b
     from .harness.ledger import _aggregate
     values = [1.0, 2.0, 3.0]
     values[position] = float(bad)
-    assert _aggregate(agg, values) is None
+    answer = _aggregate(agg, values)
+    if np.isnan(bad):
+        assert np.isnan(answer)
+    else:
+        expected = {'first': values[0], 'last': values[-1], 'max': max(values), 'min': min(values), 'sum': bad}
+        assert answer == expected[agg]
 
 
 def test_independent_aggregation_oracle_keeps_ieee_intermediates():
     from .harness.ledger import _aggregate
     maximum = float(np.finfo('float64').max)
-    assert np.isposinf(_aggregate('sum', [maximum, maximum, -maximum]))
+    assert _aggregate('sum', [maximum, maximum, -maximum]) == maximum
 
 
 @pytest.mark.parametrize('dtype', ['float64', 'float32'])
@@ -114,7 +137,8 @@ def test_unreduced_finite_seed_keeps_sum_overflow(dtype, entry, copy):
         live.append(frame([value], minute, dtype))
         raw = frame([maximum, maximum, -maximum][:minute + 1], dtype=dtype)
         assert_exact(live['value'].to_numpy(), raw.cumulate('5m', cumulators=spec)['value'].to_numpy())
-        assert np.isposinf(live['value'].to_numpy()[0])
+        expected = np.inf if minute == 1 else maximum
+        assert live['value'].iloc[0] == expected
 
 
 @pytest.mark.parametrize('dtype', ['float64', 'float32'])

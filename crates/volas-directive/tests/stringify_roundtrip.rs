@@ -23,7 +23,10 @@ fn ohlcv(n: usize) -> DataFrame {
         ("open", close.iter().map(|v| v - 0.3).collect::<Vec<_>>()),
         ("high", close.iter().map(|v| v + 1.2).collect()),
         ("low", close.iter().map(|v| v - 1.4).collect()),
-        ("volume", (0..n).map(|i| 1000.0 + (i % 7) as f64 * 10.0).collect()),
+        (
+            "volume",
+            (0..n).map(|i| 1000.0 + (i % 7) as f64 * 10.0).collect(),
+        ),
         ("close", close),
     ];
     DataFrame::new(
@@ -55,7 +58,16 @@ impl Rng {
 }
 
 const COLUMNS: &[&str] = &["open", "high", "low", "close", "volume"];
-const SCALARS: &[&str] = &["3", "2.5", "0.25", "-1.5", "-4", "100", "0.000001", "100000000000000000000"];
+const SCALARS: &[&str] = &[
+    "3",
+    "2.5",
+    "0.25",
+    "-1.5",
+    "-4",
+    "100",
+    "0.000001",
+    "100000000000000000000",
+];
 const BINARY: &[&str] = &[
     "+", "-", "*", "/", "<", "<=", ">", ">=", "==", "!=", "&", "|", "^", "//", "\\\\", "><",
 ];
@@ -120,14 +132,22 @@ fn expr(rng: &mut Rng, depth: usize) -> String {
         3 => format!("({})", expr(rng, depth - 1)),
         _ => {
             let sp = if rng.below(2) == 0 { " " } else { "" };
-            format!("{}{sp}{}{sp}{}", expr(rng, depth - 1), rng.pick(BINARY), expr(rng, depth - 1))
+            format!(
+                "{}{sp}{}{sp}{}",
+                expr(rng, depth - 1),
+                rng.pick(BINARY),
+                expr(rng, depth - 1)
+            )
         }
     }
 }
 
 fn same_column(a: &Column, b: &Column) -> bool {
     let (a, b) = (a.to_f64_vec().unwrap(), b.to_f64_vec().unwrap());
-    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
 }
 
 #[test]
@@ -140,11 +160,22 @@ fn a_canonical_name_reparses_to_the_same_directive() {
         let Ok(node) = parse(&d) else { continue }; // the generator may build a bind error
         let name = stringify(&*node);
         let again = parse(&name).unwrap_or_else(|e| panic!("case {case}: {d:?} -> {name:?}: {e}"));
-        assert_eq!(stringify(&*again), name, "case {case}: {d:?} is not a fixed point");
-        match (execute(&df, &node), execute(&df, &again)) {
+        assert_eq!(
+            stringify(&*again),
+            name,
+            "case {case}: {d:?} is not a fixed point"
+        );
+        match (
+            execute(&df, &node, Default::default()),
+            execute(&df, &again, Default::default()),
+        ) {
             (Ok(a), Ok(b)) => assert!(same_column(&a, &b), "case {case}: {d:?} vs {name:?}"),
             (Err(_), Err(_)) => {}
-            (a, b) => panic!("case {case}: {d:?} -> {name:?}: {:?} vs {:?}", a.is_ok(), b.is_ok()),
+            (a, b) => panic!(
+                "case {case}: {d:?} -> {name:?}: {:?} vs {:?}",
+                a.is_ok(),
+                b.is_ok()
+            ),
         }
         checked += 1;
     }
@@ -179,37 +210,102 @@ fn a_directive_without_defaults_reparses_to_the_same_tree() {
 fn bound_data_syntax_roundtrips_every_operator_unary_and_series_nesting() {
     use volas_directive::{bind_frame_resolved, canonical_data_name};
     let mut df = ohlcv(80);
-    let labels = ["open+close", "open*close", "open<close", "-(open+close)",
-        "ma:3@(open+close)", "ACCBANDS", "odd label"];
+    let labels = [
+        "open+close",
+        "open*close",
+        "open<close",
+        "-(open+close)",
+        "ma:3@(open+close)",
+        "ACCBANDS",
+        "odd label",
+    ];
     for label in labels {
-        df.set_column(label, Column::f64((0..80).map(|i| 1.0 + i as f64).collect())).unwrap();
+        df.set_column(
+            label,
+            Column::f64((0..80).map(|i| 1.0 + i as f64).collect()),
+        )
+        .unwrap();
     }
-    let resolve = |name: &str| df.names().iter().find(|n|
-        canonical_data_name(n).is_ok_and(|id| id == name)).cloned();
+    let resolve = |name: &str| {
+        df.names()
+            .iter()
+            .find(|n| canonical_data_name(n).is_ok_and(|id| id == name))
+            .cloned()
+    };
     for label in &labels[..labels.len() - 1] {
         for op in BINARY {
             let expr = format!("({label}){op}close");
-            for text in [expr.clone(), format!("close{op}({label})"),
-                format!("-({expr})"), format!("~({expr})"),
-                format!("ma:3@({expr})"), format!("ma:3@(-({expr}))"),
-                format!("ma:3@(ma:2@({expr}))"), format!("-({label})"),
-                format!("~({label})")] {
-                let node = bind_frame_resolved(&parse(&text).unwrap(), &resolve, &text).unwrap();
+            for text in [
+                expr.clone(),
+                format!("close{op}({label})"),
+                format!("-({expr})"),
+                format!("~({expr})"),
+                format!("ma:3@({expr})"),
+                format!("ma:3@(-({expr}))"),
+                format!("ma:3@(ma:2@({expr}))"),
+                format!("-({label})"),
+                format!("~({label})"),
+            ] {
+                let node = bind_frame_resolved(&parse(&text).unwrap(), &resolve).unwrap();
                 let name = stringify(&node);
                 assert_eq!(name, stringify(&*parse(&text).unwrap()), "{text}");
-                let again = bind_frame_resolved(&parse(&name).unwrap(), &resolve, &name).unwrap();
+                let again = bind_frame_resolved(&parse(&name).unwrap(), &resolve).unwrap();
                 assert_eq!(stringify(&again), name, "{text}");
-                match (execute(&df, &node), execute(&df, &again)) {
+                match (
+                    execute(&df, &node, Default::default()),
+                    execute(&df, &again, Default::default()),
+                ) {
                     (Ok(a), Ok(b)) => assert!(same_column(&a, &b), "{text} -> {name}"),
-                    (Err(_), Err(_)) => {},
+                    (Err(_), Err(_)) => {}
                     (a, b) => panic!("{text}: {:?} vs {:?}", a.is_ok(), b.is_ok()),
                 }
             }
         }
     }
-    let opaque = bind_frame_resolved(&parse("open").unwrap(), &|_| Some("odd label".into()), "").unwrap();
+    let opaque =
+        bind_frame_resolved(&parse("open").unwrap(), &|_| Some("odd label".into())).unwrap();
     assert_eq!(stringify(&opaque), "odd label");
-    let opaque_operand = bind_frame_resolved(&parse("-open").unwrap(),
-        &|name| (name == "open").then(|| "odd label".into()), "").unwrap();
+    let opaque_operand = bind_frame_resolved(&parse("-open").unwrap(), &|name| {
+        (name == "open").then(|| "odd label".into())
+    })
+    .unwrap();
     assert_eq!(stringify(&opaque_operand), "-odd label");
+}
+
+#[test]
+fn a_bare_default_resolves_through_the_same_column_precedence_as_checkpoint_binding() {
+    use volas_core::DType;
+    use volas_directive::exec::checkpoint_key;
+
+    let bare = parse("MACD").unwrap();
+    let explicit_default = parse("macd:12,26").unwrap();
+    assert_eq!(stringify(bare.as_ref()), "macd");
+    assert_eq!(stringify(explicit_default.as_ref()), "macd");
+    assert_eq!(volas_directive::lookback::lookback(&bare), 25);
+
+    let shadowed = DataFrame::new(
+        vec!["macd".into()], vec![Column::i64(vec![13, 21])], None,
+    ).unwrap();
+    let bound = volas_directive::bind_dataframe(&shadowed, &bare).unwrap();
+    let source = |name: &str| shadowed.column(name).ok().map(Column::dtype);
+    assert_eq!(checkpoint_key(&bare, source).unwrap(), checkpoint_key(&bound, source).unwrap());
+    assert_eq!(volas_directive::lookback::lookback(&bound), 0);
+    let result = execute(&shadowed, &bare, Default::default()).unwrap();
+    assert_eq!(result.dtype(), DType::I64);
+    assert_eq!(result.as_i64().unwrap(), &[13, 21]);
+    assert!((0..2).all(|row| result.is_valid(row)));
+
+    let plain = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 30])], None).unwrap();
+    let source = |name: &str| plain.column(name).ok().map(Column::dtype);
+    assert_eq!(checkpoint_key(&bare, source).unwrap(), checkpoint_key(&explicit_default, source).unwrap());
+    assert!(parse("not_a_column").is_ok());
+    assert!(matches!(execute(&plain, &parse("not_a_column").unwrap(), Default::default()),
+        Err(volas_core::VolasError::Directive(_))));
+}
+
+#[test]
+fn timeframe_defaults_are_elided_and_nondefault_units_are_normalized() {
+    for (input, canonical) in [("hv:10,1D", "hv:10"), ("hv:10,1W", "hv:10,1w")] {
+        assert_eq!(stringify(parse(input).unwrap().as_ref()), canonical);
+    }
 }

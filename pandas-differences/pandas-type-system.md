@@ -222,22 +222,19 @@ dtype('O')                                   # object — no longer a bool colum
 "I don't know" silently became "yes, enter" — the most expensive direction for the
 error to take, and invisible until it has already placed orders.
 
-volas keeps a bool column `bool` with the gap as `volas.NA`, and **refuses** to act
-on an NA-carrying mask rather than guess its truth value:
+volas keeps the column's `bool` dtype and stores the gap as `volas.NA`.
+Row selection keeps only rows whose mask is true.
 
 ```py
 >>> import volas
 >>> df = volas.DataFrame({'sig': [True, None, False], 'px': [1.0, 2.0, 3.0]})
 >>> df['sig'].dtype, df['sig'].to_list()
 ('bool', [True, <NA>, False])                # stays bool; the gap is volas.NA
->>> df[df['sig']]                            # using the gap as a row mask:
-ValueError: boolean mask/condition contains volas.NA; an unknown signal is not
-            treated as False — fill or drop the NA before masking
+>>> df[df['sig']]['px'].to_list()
+[1.0]
+>>> df[~df['sig']]['px'].to_list()
+[3.0]
 ```
 
-An unknown signal can never fire a trade by accident: you must resolve it
-explicitly (`df['sig'].fillna(False)`) before it is allowed to act.
-
-*Why the type system is built this way:* the absence of `object` means a bool column
-cannot decay into a bag of Python truth-values, and the NA-aware mask check turns
-"did a gap just place an order?" from a silent loss into a loud, fixable error.
+Both masks exclude the unknown signal. To assign gaps an explicit value before
+selecting rows, use `df['sig'].fillna(False)`.

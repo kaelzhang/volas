@@ -2,12 +2,13 @@
 //! such cells. Values that are not yet a column (NumPy values, held Python cells,
 //! Arrow values) use the same encoding and price as the column built from them.
 
-use crate::column::{Column, ColumnData};
+use super::{Column, ColumnValues};
 use crate::datetime;
 
-/// One cell a cast to `str` formats: a value of a volas dtype, or a missing cell
-/// (a float NaN and a datetime NaT are missing too). A datetime is its UTC epoch
-/// nanoseconds, written as the naive wall clock a datetime column formats to.
+/// One cell a cast to `str` formats: a present value of a volas dtype (including
+/// IEEE `NaN` in `F64` / `F32`), or a missing (`NA` / `NaT`) cell. A datetime is
+/// its UTC epoch nanoseconds, written as the naive wall clock a datetime column
+/// formats to.
 #[derive(Clone, Copy, Debug)]
 pub enum TextCastCell {
     F64(f64),
@@ -31,13 +32,7 @@ impl TextCastCell {
     /// Whether the cell is missing: written as no text under a cleared validity bit.
     #[inline]
     pub fn is_missing(self) -> bool {
-        match self {
-            Self::F64(x) => x.is_nan(),
-            Self::F32(x) => x.is_nan(),
-            Self::Datetime(ns) => ns == datetime::NAT,
-            Self::Missing => true,
-            Self::I64(_) | Self::I32(_) | Self::Bool(_) => false,
-        }
+        matches!(self, Self::Missing)
     }
 
     /// Write the cell's text into `out` (nothing for a missing cell).
@@ -126,21 +121,26 @@ impl Column {
     /// Visit the cells of a non-text column in row order as a cast to `str` reads
     /// them; `false` (nothing visited) for a text column, which a cast to `str` keeps.
     pub(crate) fn for_each_text_cell(&self, mut visit: impl FnMut(TextCastCell)) -> bool {
-        let masked = |valid: bool, cell: TextCastCell| if valid { cell } else { TextCastCell::Missing };
+        macro_rules! cells {
+            ($values:expr, $validity:expr, $variant:ident) => {
+                for row in 0..$values.len() {
+                    visit(if $validity.is_valid_in_bounds(row) {
+                        TextCastCell::$variant($values[row])
+                    } else {
+                        TextCastCell::Missing
+                    });
+                }
+            };
+        }
+        let valid = &self.validity;
         match &self.data {
-            ColumnData::F64(v) => v.iter().for_each(|&x| visit(TextCastCell::F64(x))),
-            ColumnData::F32(v) => v.iter().for_each(|&x| visit(TextCastCell::F32(x))),
-            ColumnData::I64(v, val) => {
-                v.iter().enumerate().for_each(|(i, &x)| visit(masked(val.is_valid_in_bounds(i), TextCastCell::I64(x))));
-            }
-            ColumnData::I32(v, val) => {
-                v.iter().enumerate().for_each(|(i, &x)| visit(masked(val.is_valid_in_bounds(i), TextCastCell::I32(x))));
-            }
-            ColumnData::Bool(v, val) => {
-                v.iter().enumerate().for_each(|(i, &b)| visit(masked(val.is_valid_in_bounds(i), TextCastCell::Bool(b))));
-            }
-            ColumnData::Datetime(v) => v.iter().for_each(|&ns| visit(TextCastCell::Datetime(ns))),
-            ColumnData::Str(..) => return false,
+            ColumnValues::F64(v) => cells!(v, valid, F64),
+            ColumnValues::F32(v) => cells!(v, valid, F32),
+            ColumnValues::I64(v) => cells!(v, valid, I64),
+            ColumnValues::I32(v) => cells!(v, valid, I32),
+            ColumnValues::Bool(v) => cells!(v, valid, Bool),
+            ColumnValues::Datetime(v) => cells!(v, valid, Datetime),
+            ColumnValues::Str(_) => return false,
         }
         true
     }
@@ -148,11 +148,55 @@ impl Column {
     /// The exact price of casting this column to `str` ([`text_cast_price`]); a text
     /// column keeps its own payload.
     pub(crate) fn text_cast_price(&self) -> TextCastPrice {
-        if let ColumnData::Str(buffer, validity) = &self.data {
-            return TextCastPrice { payload_bytes: buffer.buffers().1.len() as u128, has_missing: validity.has_nulls() };
+        if let ColumnValues::Str(buffer) = &self.data {
+            return TextCastPrice { payload_bytes: buffer.buffers().1.len() as u128, has_missing: self.validity.has_nulls() };
         }
         let mut price = TextCastPrice::default();
         self.for_each_text_cell(|cell| price.add_cell(cell));
         price
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CastTarget, Column, ColumnView, DType, Validity};
+
+    #[test]
+    fn text_cast_price_payload_bytes_is_exact_across_all_dtypes_and_missing_cells() {
+        let f64_c = Column::f64(vec![1.5, f64::NAN, 1e20, -0.0]);
+        let f32_c = Column::f32(vec![1.5, f32::NAN, -2.25]);
+        let i64_c = Column::i64_with(
+            vec![0, i64::MIN, i64::MAX, 42],
+            Validity::from_valid_iter(4, [true, true, true, false]).unwrap(),
+        )
+        .unwrap();
+        let i32_c = Column::i32_with(
+            vec![-100, 0, i32::MAX],
+            Validity::from_valid_iter(3, [true, false, true]).unwrap(),
+        )
+        .unwrap();
+        let bool_c = Column::bool_with(
+            vec![true, false, true],
+            Validity::from_valid_iter(3, [true, true, false]).unwrap(),
+        )
+        .unwrap();
+        let dt_c = {
+            let values = vec![0, crate::datetime::NAT, 1_700_000_000_000_000_000];
+            let valid = Validity::from_valid_iter(values.len(), values.iter().map(|&v| v != i64::MIN)).unwrap();
+            Column::datetime_with(values, valid).unwrap()
+        };
+        let str_c = Column::str(vec!["abc".into(), "de".into()]);
+
+        for col in [&f64_c, &f32_c, &i64_c, &i32_c, &bool_c, &dt_c, &str_c] {
+            let predicted = col.text_cast_price().payload_bytes;
+            let cast = col.astype(CastTarget::DType(DType::Utf8)).unwrap();
+            let ColumnView::Str(buf, _) = cast.view() else { unreachable!() };
+            assert_eq!(
+                buf.buffers().1.len() as u128,
+                predicted,
+                "exact UTF-8 payload mismatch for {:?}",
+                col.dtype()
+            );
+        }
     }
 }

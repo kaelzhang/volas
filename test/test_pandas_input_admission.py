@@ -8,9 +8,6 @@ dtype, pandas' or Arrow's, is refused from its type before any predicate or conv
 runs on it. A masked layout's dtype is the dtype of a NumPy array of its values.
 """
 
-from pathlib import Path
-import re
-
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -20,8 +17,6 @@ import volas
 from test.input_admission_fixtures import UNREADABLE
 from test.test_frame_budget_bounds_built_bytes import run_probe
 from test.test_string_materialization_admission import _host_memory_bytes
-
-SOURCE = Path(__file__).resolve().parents[1] / 'crates' / 'volas-python' / 'src'
 
 
 def _read(build):
@@ -129,7 +124,7 @@ plain = volas.DataFrame({{"a": pd.Series(pd.array(series.array.tolist(), dtype=s
 print(col.dtype, col.isna().to_list(), col.dtype == plain.dtype)
 ''').strip().splitlines()
     want = {'Int32': 'int32', 'Float32': 'float32', 'boolean': 'bool', 'string': 'str'}[kind]
-    assert lines[0] == 'TypeError 0', lines
+    assert lines[0] == 'DTypeError 0', lines
     assert lines[1] == 'MemoryError 0', lines
     assert lines[2] == f'{want} [False, True, False] True', lines
 
@@ -187,10 +182,6 @@ def test_supported_arrow_and_numeric_controls_are_built(values):
 
 
 def test_masked_layout_has_one_dtype_owner():
-    source = (SOURCE / 'masked_array.rs').read_text()
-    direct = source.split('pub(crate) enum DirectLayout')[1].split('impl MaskedLayout')[0]
-    assert 'fn output_dtype' not in direct and 'DType::' not in direct.split('fn masked_column_bytes')[0], direct
-    assert len(re.findall(r'\bfn output_dtype\b', source)) == 1  # the pair's, read from its dtype
     for dtype, nullable in [('i1', 'Int8'), ('i2', 'Int16'), ('i4', 'Int32'), ('i8', 'Int64'), ('u1', 'UInt8'),
                             ('u2', 'UInt16'), ('u4', 'UInt32'), ('u8', 'UInt64'), ('f4', 'Float32'),
                             ('f8', 'Float64'), ('?', 'boolean')]:

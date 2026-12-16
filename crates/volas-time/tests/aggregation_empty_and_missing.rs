@@ -1,0 +1,60 @@
+use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, ReductionOptions, Tz};
+use volas_time::{aggregate_period, Agg, AggSpec, Cumulator, TimeFrame};
+
+#[test]
+fn empty_reduction_returns_a_missing_cell() {
+    let result = Agg::First.reduce(&Column::f64(vec![]), &[], ReductionOptions::default()).unwrap();
+    assert_eq!(result.len(), 1);
+    assert!(!result.is_valid(0));
+}
+
+#[test]
+fn one_period_aggregator_rejects_multiple_periods() {
+    let frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![10., 20.])],
+        Some(Index::new(None, volas_core::IndexKind::Datetime(vec![0, 300_000_000_000].into(), Tz::Utc)).unwrap())).unwrap();
+    assert!(aggregate_period(&frame, &AggSpec::ohlcv(), TimeFrame::Min5, &Tz::Utc).is_err());
+}
+
+#[test]
+fn reduction_rejects_out_of_range_positions_for_every_aggregator() {
+    for agg in [Agg::First, Agg::Last, Agg::Min, Agg::Max, Agg::Sum, Agg::Count] {
+        let col = Column::i64(vec![1, 2]);
+        let empty = agg.reduce(&col, &[], ReductionOptions::default()).unwrap();
+        if agg == Agg::Count {
+            assert!(empty.is_valid(0));
+            assert_eq!(empty.as_i64().unwrap(), [0]);
+        } else {
+            assert!(!empty.is_valid(0));
+        }
+        assert!(agg.reduce(&col, &[0,2], ReductionOptions::default()).is_err());
+        assert!(agg.reduce(&col, &[usize::MAX], ReductionOptions::default()).is_err());
+    }
+}
+
+#[test]
+fn datetime_index_rejects_unordered_and_missing_timestamps() {
+    for ts in [vec![60_000_000_000, 0], vec![0, i64::MIN]] {
+        assert!(Index::new(None, volas_core::IndexKind::Datetime(ts.into(), Tz::Utc)).is_err());
+    }
+}
+
+#[test]
+fn one_period_aggregator_keeps_last_duplicate_and_grid_label() {
+    let bar = |ts: i64, open: f64, close: f64| {
+        DataFrame::new(
+            vec!["open".into(), "close".into()],
+            vec![Column::f64(vec![open]), Column::f64(vec![close])],
+            Some(Index::new(None, IndexKind::Datetime(vec![ts].into(), Tz::Utc)).unwrap()),
+        )
+        .unwrap()
+    };
+    let mut budget = MemoryBudget::host_default();
+    let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
+    cum.append(&bar(60_000_000_000, 1., 10.), &mut budget).unwrap();
+    cum.append(&bar(60_000_000_000, 2., 20.), &mut budget).unwrap();
+    cum.append(&bar(120_000_000_000, 3., 30.), &mut budget).unwrap();
+    let out = cum.into_frame(&mut budget).unwrap();
+    assert_eq!(out.column("open").unwrap().to_f64_vec().unwrap(), [2.]);
+    assert_eq!(out.column("close").unwrap().to_f64_vec().unwrap(), [30.]);
+    assert_eq!(out.index().to_column().unwrap().to_f64_vec().unwrap(), [0.]);
+}

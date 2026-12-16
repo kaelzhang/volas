@@ -11,7 +11,7 @@ pub(crate) fn dtype(mut dt: &DataType) -> &DataType {
 }
 
 /// Resolve a logical row to its leaf array and physical offset. A missing key
-/// has no payload to read; a leaf null keeps its physical payload for native ints.
+/// has no payload to read. Callers check the leaf validity before reading its value.
 pub(crate) fn cell(mut a: &ArrayRef, mut i: usize) -> Option<(&ArrayRef, usize)> {
     while let DataType::Dictionary(key, _) = a.data_type() {
         if a.is_null(i) { return None; }
@@ -33,8 +33,4 @@ pub(crate) fn cell(mut a: &ArrayRef, mut i: usize) -> Option<(&ArrayRef, usize)>
         a = dict.values();
     }
     Some((a, i))
-}
-
-pub(crate) fn valid(a: &ArrayRef, i: usize) -> bool {
-    cell(a, i).is_some_and(|(a, i)| a.is_valid(i))
 }

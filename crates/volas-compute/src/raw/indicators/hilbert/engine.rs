@@ -1,7 +1,7 @@
 //! The shared Hilbert-transform engine: the 4-bar WMA price smoother, the
 //! quadrature Hilbert channels, the homodyne-discriminator core state, the
 //! DC-phase accumulator, and the per-bar core (`ht_core`) every HT indicator
-//! derives from. Internal to the `hilbert` module (items are `pub(super)`).
+//! derives from. Internal to the `hilbert` module (items are `pub(crate)`).
 
 use volas_numeric::ieee::{BinaryScale, MOMENT_LOWEST, below_floor, is_ordinary, shift};
 use volas_numeric::scale::ScalePower;
@@ -10,32 +10,32 @@ use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 /// Hilbert weighting coefficients (`ta_utility.h`'s `DO_HILBERT_TRANSFORM`).
-pub(super) const A: f64 = 0.0962;
+pub(crate) const A: f64 = 0.0962;
 const B: f64 = 0.5769;
 /// `rad2Deg = 45/atan(1) = 180/π` and `deg2Rad = 1/rad2Deg`, both bit-equal to TA-Lib's.
-pub(super) const RAD2DEG: f64 = 180.0 / PI;
-pub(super) const DEG2RAD: f64 = PI / 180.0;
+pub(crate) const RAD2DEG: f64 = 180.0 / PI;
+pub(crate) const DEG2RAD: f64 = PI / 180.0;
 
 /// The first bar of the Hilbert recurrence for `HT_DCPERIOD` / `HT_PHASOR` / `MAMA`:
 /// TA-Lib primes the 4-bar WMA price smoother with 3 bars, then discards 9 pushes.
-pub(super) const PERIOD_START: usize = 12;
+pub(crate) const PERIOD_START: usize = 12;
 /// The first bar of the Hilbert recurrence for `HT_DCPHASE` / `HT_SINE` /
 /// `HT_TRENDLINE` / `HT_TRENDMODE`: the same 3-bar priming, then 34 discarded pushes.
 /// The recurrence (period, phase, trendline) therefore starts 25 bars later than the
 /// period family's, and its values never converge to the period family's.
-pub(super) const PHASE_START: usize = 37;
+pub(crate) const PHASE_START: usize = 37;
 /// Output lookback for `HT_DCPERIOD` / `HT_PHASOR` / `MAMA`.
-pub(super) const LB_PERIOD: usize = 32;
+pub(crate) const LB_PERIOD: usize = 32;
 /// Output lookback for `HT_DCPHASE` / `HT_SINE` / `HT_TRENDLINE` / `HT_TRENDMODE`
 /// (an extra 31 bars let the dominant-cycle phase / trend state stabilise).
-pub(super) const LB_PHASE: usize = 63;
+pub(crate) const LB_PHASE: usize = 63;
 /// Size of the rolling smoothed-price buffer used by the DC-phase computation.
-pub(super) const SMOOTH_PRICE_SIZE: usize = 50;
+pub(crate) const SMOOTH_PRICE_SIZE: usize = 50;
 
 /// One Hilbert-transform channel: separate 3-slot circular buffers for odd and
 /// even bars plus the carried previous output / input (TA-Lib's
 /// `INIT_HILBERT_VARIABLES` + `DO_HILBERT_TRANSFORM` macros).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HilbertVar {
     odd: [f64; 3],
     even: [f64; 3],
@@ -68,9 +68,9 @@ impl HilbertVar {
         debug_assert!(idx < 3);
         let temp = A * input;
         let buf = &mut self.even;
-        // `hilbert_idx` is a 0..3 ring cursor maintained by `HtCoreState::step`;
-        // avoid four bounds checks per bar across the Hilbert channels.
+        // SAFETY: `idx < 3 == self.even.len()` is maintained by `HtCoreState::step`.
         let mut out = -unsafe { *buf.get_unchecked(idx) };
+        // SAFETY: `idx < 3 == self.even.len()` is maintained by `HtCoreState::step`.
         unsafe {
             *buf.get_unchecked_mut(idx) = temp;
         }
@@ -89,8 +89,9 @@ impl HilbertVar {
         debug_assert!(idx < 3);
         let temp = A * input;
         let buf = &mut self.odd;
-        // Same invariant as the even channel: `idx` is the 3-slot Hilbert ring.
+        // SAFETY: `idx < 3 == self.odd.len()` is maintained by `HtCoreState::step`.
         let mut out = -unsafe { *buf.get_unchecked(idx) };
+        // SAFETY: `idx < 3 == self.odd.len()` is maintained by `HtCoreState::step`.
         unsafe {
             *buf.get_unchecked_mut(idx) = temp;
         }
@@ -114,7 +115,7 @@ impl HilbertVar {
     /// Reconstruct a channel from 10 consecutive state words at `s[*off..]`,
     /// advancing `off`. Inverse of [`HilbertVar::write_state`].
     #[inline]
-    pub(super) fn from_state(s: &[f64], off: &mut usize) -> Self {
+    pub(crate) fn from_state(s: &[f64], off: &mut usize) -> Self {
         let o = *off;
         let v = HilbertVar {
             odd: [s[o], s[o + 1], s[o + 2]],
@@ -136,6 +137,7 @@ impl HilbertVar {
 /// push ahead). It is loaded as `price[today - 3]` at bar `today` — the only price
 /// lookback the WMA needs — so on a resume the index is reconstructed from `today`
 /// (never carried as an absolute offset, which a head-dropping slice would shift).
+#[derive(Clone)]
 struct PriceWma {
     sub: f64,
     sum: f64,
@@ -166,18 +168,18 @@ impl PriceWma {
 /// first recurrence bar (`PERIOD_START` / `PHASE_START`); earlier entries are warm-up
 /// and never read.
 #[derive(Clone, Copy, Default)]
-pub(super) struct HtBar {
+pub(crate) struct HtBar {
     /// Smoothed dominant-cycle period (`HT_DCPERIOD` output).
-    pub(super) smooth_period: f64,
+    pub(crate) smooth_period: f64,
     /// The 4-bar WMA-smoothed price for this bar.
-    pub(super) smoothed: f64,
+    pub(crate) smoothed: f64,
     /// In-phase component `I1` (detrender delayed 3 bars).
-    pub(super) i1: f64,
+    pub(crate) i1: f64,
     /// Quadrature component `Q1`.
-    pub(super) q1: f64,
+    pub(crate) q1: f64,
     /// Units of the price-valued fields, and whether this bar changed those units.
-    pub(super) price_units: ScalePower,
-    pub(super) scale_change: i32,
+    pub(crate) price_units: ScalePower,
+    pub(crate) scale_change: i32,
 }
 
 /// The full mutable state of the shared Hilbert core *after* processing some bar
@@ -196,7 +198,8 @@ pub(super) struct HtBar {
 /// after a head-dropping slice rebases the price array. The even/odd alternation is
 /// carried (`even`), not read off `today`: it counts the series' own bars, so the
 /// recursion is the same wherever the series starts in the array.
-pub(super) struct HtCoreState {
+#[derive(Clone)]
+pub(crate) struct HtCoreState {
     wma: PriceWma,
     hilbert_idx: usize,
     /// Whether the next bar to [`step`](Self::step) is an even bar of the series.
@@ -226,7 +229,7 @@ pub(super) struct HtCoreState {
 
 /// Number of words in a serialized core (see the layout on [`HtCoreState`]).
 const CORE_SCALE_OFFSET: usize = 3 + 1 + 1 + 40 + 6 + 4 + 1;
-pub(super) const CORE_STATE_LEN: usize = CORE_SCALE_OFFSET + 2 * ScalePower::WORDS;
+pub(crate) const CORE_STATE_LEN: usize = CORE_SCALE_OFFSET + 2 * ScalePower::WORDS;
 
 const SPREAD_LIMIT: i32 = 1100;
 /// Reserve headroom for the smoother, delay channels and phase sums.
@@ -240,7 +243,7 @@ impl HtCoreState {
     /// bars, then `start - 3` discarded pushes), leaving the state positioned to
     /// [`step`](Self::step) bar `start` — [`PERIOD_START`] or [`PHASE_START`], as the
     /// TA-Lib function of the family primes it. Requires `price.len() > start`.
-    pub(super) fn seed(price: &[f64], start: usize) -> Self {
+    pub(crate) fn seed(price: &[f64], start: usize) -> Self {
         let mut core = HtCoreState {
             wma: PriceWma { sub: 0.0, sum: 0.0, trailing: 0.0 },
             hilbert_idx: 0,
@@ -285,7 +288,7 @@ impl HtCoreState {
     /// leaves the admitted range.
     #[cold]
     #[inline(never)]
-    pub(super) fn rescale_units(&mut self, change: i32) -> Option<()> {
+    pub(crate) fn rescale_units(&mut self, change: i32) -> Option<()> {
         let next_spread = self.spread.exponent().checked_sub(i64::from(change))?;
         if !Self::valid_spread(next_spread, self.price_units) {
             return None;
@@ -308,7 +311,7 @@ impl HtCoreState {
     }
 
     /// Whether every stored price-valued word in the core lies below `limit`.
-    pub(super) fn within_magnitude(&self, limit: f64) -> bool {
+    pub(crate) fn within_magnitude(&self, limit: f64) -> bool {
         let limit = self.price_units.input(limit);
         self.price_words_fit(|w| w.abs() < limit)
     }
@@ -451,7 +454,7 @@ impl HtCoreState {
     /// source of truth shared by the full compute and every resume, guaranteeing
     /// bit-identical continuation.
     #[inline(always)]
-    pub(super) fn step(&mut self, price: &[f64], today: usize) -> HtBar {
+    pub(crate) fn step(&mut self, price: &[f64], today: usize) -> HtBar {
         // TA-Lib's C source, expression by expression, in plain IEEE arithmetic — no fused
         // multiply-add: the same value on every platform, bit-identical to a TA-Lib build
         // that does not contract `x*y + z` (x86-64 without FMA, as the manylinux wheels
@@ -540,7 +543,7 @@ impl HtCoreState {
 
     /// Traverse a checked span using the same transition as one-row resume.
     #[inline(always)]
-    pub(super) fn steps(
+    pub(crate) fn steps(
         &mut self, price: &[f64], bars: std::ops::Range<usize>, mut each: impl FnMut(&Self, usize, HtBar),
     ) {
         assert!(bars.start >= 3 && bars.end <= price.len(), "Hilbert span {bars:?} outside {} bars", price.len());
@@ -550,23 +553,7 @@ impl HtCoreState {
         }
     }
 
-    /// Serialise to `CORE_STATE_LEN` `f64` words (see the type doc for the layout).
-    pub(super) fn serialize(&self) -> Vec<f64> {
-        let mut v = vec![0.0; CORE_STATE_LEN];
-        self.write_state(&mut v);
-        v
-    }
-
-    /// Serialise into a buffer that also holds a derived indicator's state.
-    pub(super) fn serialize_with_tail(&self, tail: &[f64]) -> Vec<f64> {
-        let mut v = vec![0.0; CORE_STATE_LEN + tail.len()];
-        let (core, rest) = v.split_at_mut(CORE_STATE_LEN);
-        self.write_state(core);
-        rest.copy_from_slice(tail);
-        v
-    }
-
-    pub(super) fn write_state(&self, v: &mut [f64]) {
+    pub(crate) fn write_state(&self, v: &mut [f64]) {
         v[..5].copy_from_slice(&[self.wma.sub, self.wma.sum, self.wma.trailing,
             self.hilbert_idx as f64, if self.even { 1.0 } else { 0.0 }]);
         for (i, channel) in [&self.detrender, &self.q1v, &self.ji, &self.jq].iter().enumerate() {
@@ -584,7 +571,7 @@ impl HtCoreState {
     /// Reconstruct the fixed-size core written by [`serialize`](Self::serialize).
     /// The ring cursor indexes the channels' rings unchecked, so validate it
     /// along with the other encoded state fields before returning the core.
-    pub(super) fn deserialize_in<const COMPLETE: bool>(s: &[f64; CORE_STATE_LEN]) -> Option<Self> {
+    pub(crate) fn deserialize_in<const COMPLETE: bool>(s: &[f64; CORE_STATE_LEN]) -> Option<Self> {
         const MIN_PERIOD: f64 = 0.2 * 6.0;
         const MIN_SMOOTH_PERIOD: f64 = 0.33 * MIN_PERIOD;
         if COMPLETE && !s.iter().all(|w| w.is_finite()) {
@@ -658,19 +645,6 @@ impl HtCoreState {
     }
 }
 
-/// Run TA-Lib's shared Hilbert core over the whole series from the family's first
-/// recurrence bar `start`. `out[i]` is meaningful for `i >= start` only.
-pub(super) fn ht_core(price: &[f64], start: usize) -> Vec<HtBar> {
-    let n = price.len();
-    let mut bars = vec![HtBar::default(); n];
-    if n <= start {
-        return bars;
-    }
-    let mut core = HtCoreState::seed(price, start);
-    core.steps(price, start..n, |_, today, bar| bars[today] = bar);
-    bars
-}
-
 /// Rolling Dominant-Cycle-Phase accumulator (shared by `HT_DCPHASE`, `HT_SINE`
 /// and `HT_TRENDMODE`). `push` consumes one bar and returns its DC phase in
 /// degrees; the phase carries across bars (the `imagPart == 0` branch nudges the
@@ -681,10 +655,10 @@ pub(super) fn ht_core(price: &[f64], start: usize) -> Vec<HtBar> {
 /// TA-Lib computes per bar instead of recomputing them. Row `p = 0` (a degenerate empty
 /// window) is never summed.
 type DftTwiddle = [[(f64, f64); SMOOTH_PRICE_SIZE]; SMOOTH_PRICE_SIZE + 1];
-static DFT_TWIDDLE: OnceLock<Box<DftTwiddle>> = OnceLock::new();
+static DFT_TWIDDLE: OnceLock<DftTwiddle> = OnceLock::new();
 
-fn build_dft_twiddle() -> Box<DftTwiddle> {
-    let mut t: Box<DftTwiddle> = Box::new([[(0.0, 0.0); SMOOTH_PRICE_SIZE]; SMOOTH_PRICE_SIZE + 1]);
+fn build_dft_twiddle() -> DftTwiddle {
+    let mut t = [[(0.0, 0.0); SMOOTH_PRICE_SIZE]; SMOOTH_PRICE_SIZE + 1];
     let deg2rad_by_360 = 1f64.atan() * 8.0;
     for (p, row) in t.iter_mut().enumerate().skip(1) {
         for (i, slot) in row.iter_mut().enumerate().take(p) {
@@ -722,14 +696,15 @@ fn fused_sin_cos(t: f64) -> (f64, f64) {
     t.sin_cos()
 }
 
-pub(super) struct DcPhase {
+#[derive(Clone)]
+pub(crate) struct DcPhase {
     smooth_price: [f64; SMOOTH_PRICE_SIZE],
     idx: usize,
     phase: f64,
 }
 
 impl DcPhase {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             smooth_price: [0.0; SMOOTH_PRICE_SIZE],
             idx: 0,
@@ -738,14 +713,14 @@ impl DcPhase {
     }
 
     #[inline(always)]
-    pub(super) fn bar(&mut self, bar: HtBar) -> f64 {
+    pub(crate) fn bar(&mut self, bar: HtBar) -> f64 {
         if bar.scale_change != 0 {
             self.smooth_price = self.smooth_price.map(|x| volas_numeric::ieee::shift(x, bar.scale_change));
         }
         self.push(bar.smoothed, bar.smooth_period)
     }
 
-    pub(super) fn push(&mut self, smoothed: f64, smooth_period: f64) -> f64 {
+    pub(crate) fn push(&mut self, smoothed: f64, smooth_period: f64) -> f64 {
         self.smooth_price[self.idx] = smoothed;
         let dc_period_int = (smooth_period + 0.5) as usize;
         let mut real_part = 0.0f64;
@@ -788,18 +763,16 @@ impl DcPhase {
         self.phase
     }
 
-    /// Append this accumulator's state (`phase`, `idx`, then the 50-slot
-    /// `smooth_price` ring) to `v`, for state-carry serialisation.
-    pub(super) fn push_state(&self, v: &mut Vec<f64>) {
-        v.push(self.phase);
-        v.push(self.idx as f64);
-        v.extend_from_slice(&self.smooth_price);
+    pub(crate) fn write_state(&self, words: &mut [f64]) {
+        words[0] = self.phase;
+        words[1] = self.idx as f64;
+        words[2..].copy_from_slice(&self.smooth_price);
     }
 
     /// Reconstruct from `DCPHASE_STATE_LEN` words at `s[off..]`, advancing `off`.
     /// Inverse of [`DcPhase::push_state`]; `None` if `s` is too short or the ring index
     /// is not one of `0..SMOOTH_PRICE_SIZE`.
-    pub(super) fn from_state_in<const COMPLETE: bool>(s: &[f64], off: &mut usize) -> Option<Self> {
+    pub(crate) fn from_state_in<const COMPLETE: bool>(s: &[f64], off: &mut usize) -> Option<Self> {
         let o = *off;
         let words = s.get(o..o + DCPHASE_STATE_LEN)?;
         if COMPLETE && !words.iter().all(|w| w.is_finite()) {
@@ -820,19 +793,7 @@ fn ring_index(word: f64, len: usize) -> Option<usize> {
 }
 
 /// Words in a serialised [`DcPhase`] (`phase` + `idx` + the 50-slot ring).
-pub(super) const DCPHASE_STATE_LEN: usize = 2 + SMOOTH_PRICE_SIZE;
-
-/// DC phase per bar (degrees) over a [`PHASE_START`] core; index `< PHASE_START` holds
-/// the pre-loop state `0.0` so `phase[i-1]` is valid at `i == PHASE_START`.
-pub(super) fn dcphase_all(core: &[HtBar]) -> Vec<f64> {
-    let n = core.len();
-    let mut out = vec![0.0f64; n];
-    let mut dc = DcPhase::new();
-    for i in PHASE_START..n {
-        out[i] = dc.bar(core[i]);
-    }
-    out
-}
+pub(crate) const DCPHASE_STATE_LEN: usize = 2 + SMOOTH_PRICE_SIZE;
 
 /// One trendline bar's dominant-cycle-window raw-price average: TA-Lib's backward
 /// rescan `price[today] + price[today-1] + …` over `DCPeriod` bars, divided by the
@@ -843,6 +804,9 @@ pub(super) fn dcphase_all(core: &[HtBar]) -> Vec<f64> {
 /// is bounded.
 #[inline]
 fn trendline_avg(price: &[f64], today: usize, smooth_period: f64, price_units: ScalePower) -> f64 {
+    if !smooth_period.is_finite() {
+        return f64::NAN;
+    }
     let dc_period_int = (smooth_period + 0.5) as usize;
     if dc_period_int == 0 {
         return 0.0;
@@ -862,7 +826,7 @@ fn trendline_avg(price: &[f64], today: usize, smooth_period: f64, price_units: S
 /// averages ([`trendline_avg`]): the one owner of the trendline value, shared by
 /// `HT_TRENDLINE`, `HT_TRENDMODE` and their resumes. Carries the last three averages.
 #[derive(Clone, Copy, Default)]
-pub(super) struct ITrend {
+pub(crate) struct ITrend {
     it1: f64,
     it2: f64,
     it3: f64,
@@ -870,12 +834,12 @@ pub(super) struct ITrend {
 
 impl ITrend {
     /// Words in a serialised [`ITrend`].
-    pub(super) const STATE_LEN: usize = 3;
+    pub(crate) const STATE_LEN: usize = 3;
 
     /// The trendline at bar `today`, advancing the recurrence: TA-Lib's
     /// `(4·avg + 3·it1 + 2·it2 + it3)/10`, left to right.
     #[inline]
-    pub(super) fn push(&mut self, price: &[f64], today: usize, bar: HtBar) -> f64 {
+    pub(crate) fn push(&mut self, price: &[f64], today: usize, bar: HtBar) -> f64 {
         if bar.scale_change != 0 {
             [self.it1, self.it2, self.it3] = self.words().map(|x| volas_numeric::ieee::shift(x, bar.scale_change));
         }
@@ -887,18 +851,13 @@ impl ITrend {
         value
     }
 
-    /// Append the three carried averages to `v`, for state-carry serialisation.
-    pub(super) fn push_state(&self, v: &mut Vec<f64>) {
-        v.extend_from_slice(&self.words());
-    }
-
-    pub(super) fn words(&self) -> [f64; Self::STATE_LEN] {
+    pub(crate) fn words(&self) -> [f64; Self::STATE_LEN] {
         [self.it1, self.it2, self.it3]
     }
 
     /// Reconstruct from [`ITrend::STATE_LEN`] words at `s[*off..]`, advancing `off`;
     /// `None` if `s` is too short. Inverse of [`ITrend::push_state`].
-    pub(super) fn from_state_in<const COMPLETE: bool>(s: &[f64], off: &mut usize) -> Option<Self> {
+    pub(crate) fn from_state_in<const COMPLETE: bool>(s: &[f64], off: &mut usize) -> Option<Self> {
         let &[it1, it2, it3] = s.get(*off..*off + Self::STATE_LEN)? else { return None };
         if COMPLETE && (!it1.is_finite() || !it2.is_finite() || !it3.is_finite()) {
             return None;

@@ -214,7 +214,7 @@ def test_empty_32bit_series_and_unsupported_numpy_scalars():
     s_i64 = DataFrame({"x": [0]})["x"]
     assert (s_i64 + np.uint64(2**63)).dtype == "float64"
     assert (s_i64 + np.uint64(2**63)).to_list() == [float(2**63)]
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         _ = s_i64 + np.uint64(2**63 + 1)
 
 
@@ -256,7 +256,9 @@ def test_32bit_numpy_scalars_in_comparisons_logical_and_replace():
         flags & np.float32(1e-40)
     with pytest.raises(TypeError, match="^bitwise operands require boolean or integer dtype$"):
         flags | np.float32(0.0)
-    assert (flags & np.float32("nan")).to_list() == [NA, False, NA]
+    with pytest.raises(TypeError, match="^bitwise operands require boolean or integer dtype$"):
+        flags & np.float32("nan")
+    assert (flags & NA).to_list() == [NA, False, NA]
     zero_i32_sub = np.array(0, dtype=">i4").view(_LyingScalarArray)
     with pytest.raises(TypeError, match="convert explicitly"):
         flags & zero_i32_sub

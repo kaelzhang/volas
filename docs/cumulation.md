@@ -38,11 +38,9 @@ The second row stamped `00:04` supersedes the first.
 Datetime row labels must strictly increase and contain no NaT. A plain frame
 cannot hold these duplicate timestamps. Normalize the raw rows before promoting
 `date` to the index; the final retransmission is the value of that fine bar.
-For Rust raw feeds, `RawFineInput::new(names, columns, timestamps, tz, index_name)`
-checks non-decreasing, NaT-free input and keeps the last consecutive equal-timestamp
-row. Ingest it with `Cumulator::from_raw` / `append_raw`; the ordinary frame entry
-uses the validated index's stored order fact. In Python, send updates through
-`append`, whose existing replacement / fold rules preserve a legal frame.
+In Python, send live updates through `append`, whose replacement / fold rules
+preserve a legal frame; in Rust, `volas::time::FormingBar` (`fold_bar` /
+`rollover` / `refold`) encapsulates live forming-bar updates.
 The first aggregate row uses the destination index name. An open aggregate keeps
 its index name when it starts a later period.
 
@@ -115,8 +113,9 @@ with_amount['amount'] = with_amount['close'] * with_amount['volume']
 with_amount.cumulate('1h', cumulators={'amount': 'sum'})
 ```
 
-The supported aggregators are `first`, `max`, `min`, `last` and `sum`. Each keeps
-its column's dtype, and each dtype supports:
+The supported aggregators are `first`, `max`, `min`, `last`, `sum` and `count`.
+`count` returns int64 for every input dtype. Other aggregators keep the
+column dtype and follow the table below.
 
 | dtype | `first` / `last` | `max` / `min` | `sum` |
 |---|---|---|---|
@@ -124,18 +123,16 @@ its column's dtype, and each dtype supports:
 | `datetime64[ns]` | ✓ | ✓ | — (`TypeError`) |
 | `bool` / `str` | ✓ | — (`TypeError`) | — (`TypeError`) |
 
-**A missing input is never skipped.** A period's `first` / `last` / `max` / `min` /
-`sum` is missing as soon as **any** of the period's values is missing — a `NaN`
-or `±inf` float, an int / bool / str `volas.NA`, a datetime `NaT` — whatever value
-a missing cell happens to carry, and an all-missing period is missing too. Finite
-inputs may still overflow an IEEE floating-point sum to `±inf`; that intermediate
-is not reclassified as a missing input. One `NaN` high inside a 15-minute bar thus
-gives that bar a `NaN` high (which the
-indicators then treat as a missing row) instead of the maximum of the known highs,
-which could understate the true range with no sign that data was missing. The live
-fold (`append` on a `time_frame` frame) and the batch `cumulate` run the same
-aggregation, so they always agree. pandas `resample` skips missing values instead
-(see [pandas compatibility](pandas-compatibility.md)).
+`cumulate(time_frame, cumulators=None, *, skipna=True, min_count=1, nan_policy="propagate")`
+and live folding use the same participation rules. By default, each column skips
+NA and returns NA when it has too few participating cells. A valid NaN propagates
+unless `nan_policy="omit"` or `"raise"` is selected. Infinity participates as a
+numeric value. The `count` aggregator counts valid cells, including NaN and
+infinity. `DataFrame(data, time_frame=...)` accepts the same options for later
+folds. Its input rows are already aggregated and are displayed as supplied.
+Appending a fresh fine bar or re-sending the latest bar applies the fold options.
+For example, a preaggregated `volume=2.0` seed displays `2.0` with `min_count=2`.
+Re-sending that lone bar folds one observation and displays `NA`.
 
 The `time_frame` may be a string label or a `TimeFrame` constant — see
 [TimeFrame](#timeframe) for the full list.
@@ -192,8 +189,9 @@ loop is then just:
 ### Watch the forming bar grow
 
 Build the 5-minute frame from the 1-minute `df` above one bar at a time. Seed it
-with the `00:00` bar (`DataFrame(df.iloc[0:1], time_frame='5m')` seeds it the same
-way: its last row is the forming bar), then fold in `00:01`. Both fall in the same `00:00`–`00:05`
+with the `00:00` bar, then fold in `00:01`. For this OHLCV row and the default
+options, `DataFrame(df.iloc[0:1], time_frame='5m')` displays the same starting
+bar. Both observations fall in the same `00:00`–`00:05`
 window, so the frame still holds **one** row — the forming bar — now updated
 (`high` rose to `332.0`, `close` to `331.0`, `volume` summed):
 
@@ -259,7 +257,8 @@ Two properties make this safe for a live feed:
   bar, matching exchanges that revise their most recent bar. An earlier timestamp
   raises and leaves the frame unchanged. Re-sending a bar of the frame's own time
   frame (`5m` here, stamped `00:05`) replaces the whole forming row while that bar
-  is the only one held in the period.
+  is the only one held in the period. The replacement is a fold and can change
+  the displayed values of a preaggregated seed under the selected fold options.
 
 Batch cumulation computes period boundaries once and builds each output column
 directly, preserving each period's input fold order. Live cumulation keeps the
@@ -284,9 +283,8 @@ data columns (every column except the cached indicator ones), the same way in ev
 append form — a `DataFrame`, a `Row` or a scalar dict: a column the bar leaves out is
 a missing value of that bar. The open period, the in-place fold and the re-cumulation
 after a re-sent bar all read that one bar, so leaving `volume` out of a bar gives the
-period a missing `volume` (a missing input is never skipped), exactly as a batch
-`cumulate` of the same bars does, and a re-send of the bar with its `volume` restores
-it.
+bar an NA `volume`. The default sum skips that cell. Re-sending the bar with
+its volume includes the corrected value, just as in batch `cumulate`.
 
 ### Writing to a time-frame frame
 
@@ -302,7 +300,7 @@ silently drop:
   `cumulate` result), or a cached indicator column overwritten — was never carried by
   the period's fine bars, so they hold it as missing. The forming cell keeps the
   written value until the next bar of the period arrives; that fold makes it missing
-  (a missing input is never skipped), so the value is visibly stale, never wrong. A
+  if the fine bars supply no participating cell for the column. A
   forming row that closes without another bar keeps the written value. Later bars
   that carry the column fold it as usual.
 - A **new forming value** of a column the bars carry is exact while the period holds
@@ -512,12 +510,15 @@ calls report its first-use source and version. The default key is `UTC`. String
 trading day — DST-aware for a named zone — while the raw `.index` numpy export
 stays UTC (matching pandas `.values`).
 
-Rust callers of `volas_time::aggregate_period` must supply a non-empty frame
+Rust callers of `volas::time::aggregate_period` must supply a non-empty frame
 with a checked, strictly increasing, NaT-free DatetimeIndex and every bar in the
-same grid period. Duplicate timestamps are accepted only by `RawFineInput`,
-which keeps the last consecutive re-send before checked frame construction.
-Invalid period inputs return `VolasError::Value`; `Agg::reduce` also rejects empty
-or out-of-range row selections.
+same grid period. An incompatible index variant returns `VolasError::DType`
+(`DTypeError`, a `TypeError`, in Python). Invalid period inputs such as an
+empty batch to `aggregate_period`, disordered labels or incompatible timezone
+awareness return `VolasError::Value` (`ValueError` in Python). For an empty
+row selection, `Agg::reduce` returns a valid zero for `Agg::Count` and for
+`Agg::Sum` with `min_count=0`. Other empty selections produce `NA`.
+Out-of-range row positions are errors.
 
 ## Live cumulation API
 
@@ -525,6 +526,26 @@ For **live** streaming, give a DataFrame a `time_frame` and `append` finer bars
 into it, instead of re-cumulating the whole frame each tick. `df.cumulate(tf)`
 returns such a frame (the forming period kept live), or build one directly with
 `DataFrame(data, time_frame=..., cumulators=...)` (requires a DatetimeIndex).
+
+Python time-frame construction and folding require a DatetimeIndex. An
+incompatible index kind raises `DTypeError` (a `TypeError`).
+
+An empty time-aware frame keeps the fine-bar column order, dtypes and time
+index through derivation and pickle round trips. The first append uses this raw
+schema for admission even when an aggregation changes the displayed dtype.
+For example, `count` displays `int64` for a `float32` source column.
+
+In Rust, live forming-bar state is owned by `volas::time::FormingBar` (`fold_bar`,
+`rollover`, `refold`). Use `Cumulator::from_frame_in_budget(&fine, tf, spec, &mut budget)`
+to ingest the initial datetime batch and reserve retained storage on the caller's
+ledger. `Cumulator::from_frame` uses the host physical memory limit. Both accept a
+valid zero-row datetime batch as the raw schema seed. From such a seed,
+`FormingBar::fold_bar` emits the first coarse row as `FoldOutcome::Updated`
+with `replaced_last_fine: false`. `FormingBar::rollover` can also open the
+first period and return its first coarse row.
+`Cumulator::append` validates the incoming schema and index before rejecting
+an empty batch. Once a schema is bound, appends may omit data columns. The
+omitted cells take the target column's dtype and are filled with `NA`.
 
 The frame keeps the bars of the **open period** in a small DataFrame of their own;
 its last row is their cumulation. On a tf-aware frame:
@@ -539,9 +560,8 @@ its last row is their cumulation. On a tf-aware frame:
   exchange `15m` kline pushed again and again while it forms — **replaces the
   last row whole** while it is the only bar held in the open period.
 - **Every bar is a complete bar of the frame's data columns.** A data column a bar
-  leaves out — in any append form — is a missing value of that bar, so the period's
-  aggregate of that column is missing, exactly as a batch `cumulate` of the same bars
-  gives. Re-sending the latest fine bar with the value replaces that bar.
+  leaves out supplies NA for that bar. Live folding applies the same
+  participation rules as batch `cumulate`. Re-sending the latest fine bar with the value replaces that bar.
 - **A write is taken only where the open period follows it exactly**: a new column
   enters the fine bars as missing (the next fold makes its forming cell missing), and
   a new forming value over several folded fine bars raises `ValueError` — see

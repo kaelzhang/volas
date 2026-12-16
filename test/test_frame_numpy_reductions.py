@@ -7,12 +7,12 @@ the Series reductions."""
 import numpy as np
 import pytest
 
-from volas import DataFrame, Timestamp
+from volas import DataFrame, NA, Timestamp
 
 pd = pytest.importorskip('pandas')
 
 FRAMES = {
-    'float': {'a': [1.0, np.nan, 3.0], 'b': [4.0, 5.0, 6.0]},
+    'float': {'a': [1.0, None, 3.0], 'b': [4.0, 5.0, 6.0]},
     'int': {'a': [1, 2, 3], 'b': [4, 5, 6]},
     'int and bool': {'a': [1, 2, 3], 'b': [True, False, True]},
     'bool': {'a': [True, False, True], 'b': [True, True, True]},
@@ -137,6 +137,18 @@ def test_whole_frame_integer_sums_stay_exact():
 
 def test_a_frame_without_reducible_cells():
     for df in (DataFrame({'a': np.array([], dtype=float)}), DataFrame({'s': ['x']})):
-        assert np.sum(df) == 0.0 and np.prod(df) == 1.0
-        assert np.isnan(np.mean(df)) and np.isnan(df.median(axis=None))
+        assert np.sum(df) is NA and np.prod(df) is NA
+        assert df.sum(axis=None, min_count=0) == 0.0
+        assert df.prod(axis=None, min_count=0) == 1.0
+        assert np.mean(df) is NA and df.median(axis=None) is NA
         assert not np.any(df) and np.all(df)
+
+
+def test_a_frame_reduction_counts_valid_nan_and_excludes_na():
+    frame = DataFrame({'a': [3.0, NA, np.nan, 1.0]})
+    assert frame.count().iloc[0] == 3
+    assert np.isnan(np.sum(frame)) and np.isnan(np.prod(frame))
+    assert frame.sum(axis=None, nan_policy='omit') == 4.0
+    assert frame.mean(axis=None, nan_policy='omit') == 2.0
+    empty = DataFrame({'a': [1.0, 2.0]}).where(DataFrame({'a': [False, False]}))
+    assert empty.sum(axis=None) is NA and empty.prod(axis=None) is NA

@@ -33,7 +33,7 @@ def test_declared_ingest_error_precedes_sibling_reads(host_cap_library):
         try:
             volas.DataFrame({"sibling": sibling, "flags": flags}, dtype="datetime64[s]")
         except TypeError as error:
-            assert str(error) == "cannot read a bool column as an epoch timestamp (need int64 / float64)", str(error)
+            assert str(error) == "cannot read a bool column as an epoch timestamp (need int64)", str(error)
             assert error.__notes__ == ["column 'flags'"]
         else:
             raise AssertionError("a declared boolean epoch was accepted")
@@ -66,7 +66,7 @@ def test_a_declared_cast_error_names_the_column_using_python_repr(prefix):
     name = "flag's\x01\n"
     with pytest.raises(TypeError) as refused:
         volas.DataFrame({**prefix, name: np.array([True])}, dtype="datetime64[s]")
-    assert str(refused.value) == "cannot read a bool column as an epoch timestamp (need int64 / float64)"
+    assert str(refused.value) == "cannot read a bool column as an epoch timestamp (need int64)"
     assert refused.value.__notes__ == [f"column {name!r}"]
 
 
@@ -118,6 +118,7 @@ def test_a_duplicate_pandas_column_declaration_names_the_stringified_label():
 def test_numeric_ingest_admits_the_exact_column_layout(host_cap_library):
     code, stdout, stderr, peak, killed = run_capped(r"""
         import numpy as np
+        import pytest
 
         # The source and destination each retain one int64 word per row.
         rows = cap // (2 * np.dtype("int64").itemsize)
@@ -127,9 +128,18 @@ def test_numeric_ingest_admits_the_exact_column_layout(host_cap_library):
         assert ingested.dt.tz == "UTC"
         np.testing.assert_array_equal(ingested.to_numpy().view("int64"), epochs * 1_000_000_000)
 
-        constructed = volas.DataFrame({"time": epochs}, dtype="datetime64[s]")["time"]
+        with pytest.raises(MemoryError, match="cast frame bytes"):
+            volas.DataFrame({"time": epochs}, dtype="datetime64[s]")
+
+        # The frame cast also owns one column descriptor, an ordered name,
+        # and its shared schema holder while both epoch buffers are live.
+        frame_overhead = 96 + 24 + len("time") + 72
+        frame_rows = (cap - frame_overhead) // 16
+        constructed = volas.DataFrame({"time": epochs[:frame_rows]}, dtype="datetime64[s]")["time"]
         assert constructed.dt.tz == ingested.dt.tz
-        np.testing.assert_array_equal(constructed.to_numpy(), ingested.to_numpy())
+        np.testing.assert_array_equal(constructed.to_numpy(), ingested.to_numpy()[:frame_rows])
+        with pytest.raises(MemoryError):
+            volas.DataFrame({"time": epochs[:frame_rows + 1]}, dtype="datetime64[s]")
 
         try:
             volas.to_datetime(np.arange(rows + 1, dtype="int64"), unit="s")

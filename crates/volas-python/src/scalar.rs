@@ -1,25 +1,21 @@
 //! Scalar Python types: `volas.Timestamp`, the `volas.NA` singleton, and its type.
 
 
-use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
 use volas_core::datetime::{Civil, Rounding};
 use volas_core::{
-    datetime, CmpOp, Index,
+    datetime, Index,
     IndexKind, Label, Tz,
 };
 
-use crate::array_like::NumpyKind;
 use crate::coerce::numpy_time_value;
+use crate::errors::pyerr;
 
-#[allow(unused_imports)]
-use crate::*;
+mod compare;
 
-/// `volas.NA` — the singleton missing-value marker shown to users and returned by
-/// element access on a missing int/bool cell. A pure symbol: physical storage
-/// stays dtype-optimal (a float keeps `NaN`, an int/bool a validity bit).
+/// `volas.NA` is the singleton returned for missing cells of every dtype.
 #[pyclass(frozen, name = "NAType", module = "volas_rs")]
 pub(crate) struct NaType;
 
@@ -37,13 +33,25 @@ impl NaType {
     // pandas' NA raises on truthiness; mirror it so `if s[i]:` can't silently
     // treat a missing value as False.
     fn __bool__(&self) -> PyResult<bool> {
-        Err(pyo3::exceptions::PyTypeError::new_err(
+        Err(crate::errors::type_err(
             "boolean value of volas.NA is ambiguous",
         ))
     }
 }
 
 pub(crate) static NA_SINGLETON: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static NUMPY_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+static DATETIME_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+
+pub(crate) fn numpy_module<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyModule>> {
+    let module = NUMPY_MODULE.get_or_try_init(py, || Ok::<_, PyErr>(py.import("numpy")?.unbind()))?;
+    Ok(module.bind(py).clone())
+}
+
+pub(crate) fn datetime_module<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyModule>> {
+    let module = DATETIME_MODULE.get_or_try_init(py, || Ok::<_, PyErr>(py.import("datetime")?.unbind()))?;
+    Ok(module.bind(py).clone())
+}
 
 /// The cached `volas.NA` singleton object.
 pub(crate) fn na(py: Python<'_>) -> Py<PyAny> {
@@ -58,7 +66,7 @@ pub(crate) fn na(py: Python<'_>) -> Py<PyAny> {
 /// arithmetic.
 fn delta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
     let unsupported = || {
-        PyTypeError::new_err(
+        crate::errors::type_err(
             "a Timestamp operand must be an np.timedelta64, a datetime.timedelta or an integer ns count",
         )
     };
@@ -67,29 +75,65 @@ fn delta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
         return Err(unsupported());
     }
     if let Some(integer) = crate::convert::index_integer(delta)? {
-        return integer.extract();
+        return <i64 as crate::convert::IntegerArgument>::from_py_int(&integer);
     }
-    if delta.is_instance_of::<pyo3::types::PyDelta>() {
+    if is_python_timedelta(delta) {
         return timedelta_ns(delta);
     }
     let (unit, count, raw) = numpy_time_value(delta, "m").ok_or_else(unsupported)??;
     datetime::timedelta64_to_ns(raw, &unit, count).map_err(pyerr)
 }
 
-/// A `datetime.timedelta` as nanoseconds, exactly, from its normalized components
-/// (plus the `nanoseconds` a `pd.Timedelta` carries); a duration past the i64
-/// nanosecond range is an `OverflowError`.
-fn timedelta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
-    let field = |name: &str| -> PyResult<i128> { delta.getattr(name)?.extract::<i64>().map(i128::from) };
+pub(crate) fn is_python_timedelta(value: &Bound<'_, PyAny>) -> bool {
+    value.is_instance_of::<pyo3::types::PyDelta>()
+}
+
+pub(crate) fn is_python_date(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(value.is_instance_of::<pyo3::types::PyDate>() && !is_pandas_nat(value)?)
+}
+
+/// Extract the exact nanosecond count of a `datetime.timedelta` (plus the
+/// `nanoseconds` a `pd.Timedelta` carries) via `volas_core::datetime::duration_parts_to_ns`.
+/// Returns `Ok(None)` if `delta` is not a `datetime.timedelta` instance.
+pub(crate) fn py_delta_parts_ns(delta: &Bound<'_, PyAny>) -> PyResult<Option<i128>> {
+    if !is_python_timedelta(delta) {
+        return Ok(None);
+    }
+    let field = |name: &str| -> PyResult<i128> {
+        let attr = delta.getattr(name)?;
+        let int = crate::convert::integer_argument(&attr, name)?;
+        int.extract::<i128>().map_err(|_| {
+            crate::pyerr(volas_core::VolasError::Overflow(
+                "the timedelta is outside the int64 nanosecond range".into(),
+            ))
+        })
+    };
     let nanos = if delta.hasattr("nanoseconds")? { field("nanoseconds")? } else { 0 };
     let (days, seconds, micros) = (field("days")?, field("seconds")?, field("microseconds")?);
-    // A negative duration's microseconds can scale below i64::MIN before the
-    // nonnegative nanosecond remainder brings the full value back in range.
-    let ns = ((days * 86_400 + seconds) * 1_000_000 + micros) * 1_000 + nanos;
-    i64::try_from(ns)
-        .map_err(|_| pyo3::exceptions::PyOverflowError::new_err(
-            "the timedelta is outside the int64 nanosecond range",
+    datetime::duration_parts_to_ns(days, seconds, micros, nanos).map(Some).map_err(pyerr)
+}
+
+/// Extract exact UTC epoch nanoseconds from a `datetime.datetime` / `datetime.date`
+/// (naive treated as UTC; aware shifted by its fixed UTC offset). Returns `Ok(None)`
+/// if `obj` is not a `datetime.date` (or is `pd.NaT`).
+pub(crate) fn py_date_utc_ns(obj: &Bound<'_, PyAny>) -> PyResult<Option<i128>> {
+    if !is_python_date(obj)? {
+        return Ok(None);
+    }
+    let (wall, offset) = datetime_wall_and_offset(obj)?;
+    Ok(Some(datetime::offset_wall_ns(&wall, offset.unwrap_or(0))))
+}
+
+/// A `datetime.timedelta` as nanoseconds, exactly, from its normalized components
+/// (plus the `nanoseconds` a `pd.Timedelta` carries); a duration past the i64
+/// nanosecond range is an `OutOfBoundsError`.
+fn timedelta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
+    let ns = py_delta_parts_ns(delta)?.expect("caller checked PyDelta");
+    i64::try_from(ns).map_err(|_| {
+        crate::pyerr(volas_core::VolasError::Overflow(
+            "the timedelta is outside the int64 nanosecond range".into(),
         ))
+    })
 }
 
 /// ``volas.Timestamp(value, tz=None)`` — a typed datetime scalar, either
@@ -146,7 +190,7 @@ impl PyTimestamp {
             None => zone_of(value)?,
         };
         Ok(PyTimestamp {
-            ns: parse_ts_in_tz(value, &tzv)?,
+            ns: parse_timestamp_arg(value, Some(&tzv))?,
             tz: tzv,
         })
     }
@@ -170,7 +214,7 @@ impl PyTimestamp {
     /// The instant as a NumPy `datetime64[ns]` **scalar** (UTC) — a scalar class
     /// converts to a scalar, matching the stub and pandas `Timestamp.to_numpy()`.
     fn to_numpy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        py.import("numpy")?
+        numpy_module(py)?
             .getattr("datetime64")?
             .call1((self.ns, "ns"))
     }
@@ -212,7 +256,7 @@ impl PyTimestamp {
     /// Microsecond component, 0..=999_999 (pandas `Timestamp.microsecond`).
     #[getter]
     pub(crate) fn microsecond(&self) -> i64 {
-        self.ns.rem_euclid(1_000_000_000) / 1_000
+        self.ns.rem_euclid(datetime::NS_PER_SEC) / 1_000
     }
     /// Nanosecond component, 0..=999 (pandas `Timestamp.nanosecond`).
     #[getter]
@@ -260,7 +304,8 @@ impl PyTimestamp {
     }
     /// The ISO calendar triple `(iso_year, iso_week, iso_weekday)` (stdlib / pandas `isocalendar()`).
     fn isocalendar(&self) -> (i64, i64, i64) {
-        self.civil().iso_calendar()
+        let (y, w, d) = datetime::isocalendar_ns(self.ns, &self.tz);
+        (i64::from(y), i64::from(w), i64::from(d))
     }
     /// Days in the timestamp's month, 28..=31 (pandas `Timestamp.days_in_month`).
     #[getter]
@@ -309,17 +354,17 @@ impl PyTimestamp {
     }
     /// The English day name, e.g. `"Monday"` (pandas `day_name()`).
     fn day_name(&self) -> &'static str {
-        day_name(&self.civil())
+        datetime::day_name_ns(self.ns, &self.tz)
     }
     /// The English month name, e.g. `"June"` (pandas `month_name()`).
     fn month_name(&self) -> &'static str {
-        month_name(&self.civil())
+        datetime::month_name_ns(self.ns, &self.tz)
     }
 
     /// The wall-clock calendar date as a python `datetime.date` (pandas `date()`).
     fn date<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let c = self.civil();
-        py.import("datetime")?.getattr("date")?.call1((c.year(), c.month(), c.day()))
+        datetime_module(py)?.getattr("date")?.call1((c.year(), c.month(), c.day()))
     }
     /// The wall-clock time-of-day as a Python `datetime.time`, with its fold.
     fn time<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -347,15 +392,15 @@ impl PyTimestamp {
     /// `'D' 'h' 'min' 's' 'ms' 'us' 'ns'` with an optional multiple (`'15min'`).
     /// A boundary skipped or repeated in the timestamp's zone raises `ValueError`.
     pub(crate) fn floor(&self, freq: &str) -> PyResult<Self> {
-        self.rounded(parse_freq_ns(freq)?, Rounding::Floor)
+        self.rounded(datetime::parse_freq_ns(freq).map_err(pyerr)?, Rounding::Floor)
     }
     /// Ceil to a frequency boundary (see `floor`).
     pub(crate) fn ceil(&self, freq: &str) -> PyResult<Self> {
-        self.rounded(parse_freq_ns(freq)?, Rounding::Ceil)
+        self.rounded(datetime::parse_freq_ns(freq).map_err(pyerr)?, Rounding::Ceil)
     }
     /// Round to the nearest frequency boundary (see `floor`), ties to even.
     pub(crate) fn round(&self, freq: &str) -> PyResult<Self> {
-        self.rounded(parse_freq_ns(freq)?, Rounding::HalfEven)
+        self.rounded(datetime::parse_freq_ns(freq).map_err(pyerr)?, Rounding::HalfEven)
     }
     /// Midnight of the timestamp's wall-clock day (see `floor`).
     pub(crate) fn normalize(&self) -> PyResult<Self> {
@@ -367,7 +412,7 @@ impl PyTimestamp {
     /// use `tz_convert`.
     fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<Self> {
         if self.tz.is_aware() {
-            return Err(PyTypeError::new_err(format!(
+            return Err(crate::errors::type_err(format!(
                 "Timestamp is already tz-aware ({}); use tz_convert",
                 self.tz.name()
             )));
@@ -381,7 +426,7 @@ impl PyTimestamp {
     /// timestamp errors — anchor it with `tz_localize` first.
     fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<Self> {
         if !self.tz.is_aware() {
-            return Err(PyTypeError::new_err(
+            return Err(crate::errors::type_err(
                 "cannot tz_convert a tz-naive Timestamp; use tz_localize to anchor it first",
             ));
         }
@@ -398,7 +443,7 @@ impl PyTimestamp {
         }
         let kwargs = PyDict::new(py);
         kwargs.set_item("seconds", self.tz.offset_secs_at(self.ns))?;
-        Ok(Some(py.import("datetime")?.getattr("timedelta")?.call((), Some(&kwargs))?))
+        Ok(Some(datetime_module(py)?.getattr("timedelta")?.call((), Some(&kwargs))?))
     }
     /// The zone name (`"UTC"` / `"+08:00"` / IANA), or `None` if naive (stdlib).
     fn tzname(&self) -> Option<String> {
@@ -412,7 +457,7 @@ impl PyTimestamp {
         }
         let kwargs = PyDict::new(py);
         kwargs.set_item("seconds", self.tz.dst_secs_at(self.ns))?;
-        Ok(Some(py.import("datetime")?.getattr("timedelta")?.call((), Some(&kwargs))?))
+        Ok(Some(datetime_module(py)?.getattr("timedelta")?.call((), Some(&kwargs))?))
     }
     /// The zone as a python `tzinfo` (`datetime.timezone` for UTC / fixed
     /// offsets, `zoneinfo.ZoneInfo` for IANA names), or `None` if naive.
@@ -432,25 +477,8 @@ impl PyTimestamp {
     }
     /// The ISO-8601 wall-clock string, with the offset suffix when aware
     /// (stdlib / pandas `isoformat()`).
-    fn isoformat(&self) -> String {
-        let c = self.civil();
-        let subsec = self.ns.rem_euclid(1_000_000_000);
-        let mut out = format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-            c.year(), c.month(), c.day(), c.hour(), c.minute(), c.second()
-        );
-        if subsec != 0 {
-            if subsec % 1_000 == 0 {
-                out.push_str(&format!(".{:06}", subsec / 1_000));
-            } else {
-                out.push_str(&format!(".{subsec:09}"));
-            }
-        }
-        if self.tz.is_aware() {
-            // second precision when the offset has seconds (LMT `+05:21:10`)
-            out.push_str(&volas_core::tz::format_offset(self.tz.offset_secs_at(self.ns), ":"));
-        }
-        out
+    fn isoformat(&self) -> PyResult<String> {
+        datetime::isoformat_ns(self.ns, &self.tz, 'T').map_err(pyerr)
     }
     /// The storage resolution, always `"ns"` (pandas `Timestamp.unit`).
     #[getter]
@@ -463,7 +491,7 @@ impl PyTimestamp {
         if unit == "ns" {
             Ok(PyTimestamp { ns: self.ns, tz: self.tz.clone() })
         } else {
-            Err(PyValueError::new_err(
+            Err(crate::errors::val_err(
                 "volas Timestamps are ns-resolution; only as_unit('ns') is supported",
             ))
         }
@@ -475,7 +503,7 @@ impl PyTimestamp {
     fn now(tz: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .map_err(|e| crate::errors::val_err(e.to_string()))?
             .as_nanos() as i64;
         let tzv = match tz {
             Some(obj) => tz_from_py(obj)?,
@@ -531,14 +559,13 @@ impl PyTimestamp {
     fn __sub__<'py>(&self, py: Python<'py>, other: &Bound<'py, PyAny>) -> PyResult<Py<PyAny>> {
         if let Ok(o) = other.extract::<PyRef<PyTimestamp>>() {
             if o.tz.is_aware() != self.tz.is_aware() {
-                return Err(PyTypeError::new_err(
+                return Err(crate::errors::type_err(
                     "Cannot subtract tz-naive and tz-aware timestamps",
                 ));
             }
             // a difference past the i64 range, or one on the NaT sentinel, raises
             let delta = datetime::instant(self.ns.checked_sub(o.ns)).map_err(pyerr)?;
-            return Ok(py
-                .import("numpy")?
+            return Ok(numpy_module(py)?
                 .getattr("timedelta64")?
                 .call1((delta, "ns"))?
                 .into_any()
@@ -582,12 +609,12 @@ impl PyTimestamp {
         op: pyo3::basic::CompareOp,
     ) -> PyResult<Py<PyAny>> {
         use pyo3::basic::CompareOp::{Eq, Ne};
-        let np = py.import("numpy")?;
         // a NumPy array by NumPy's own type check — never by its `__class__`
         if let Ok(array) = other.cast::<numpy::PyUntypedArray>() {
             if crate::coerce::numpy_ma(other)?.is_some() {
                 return Ok(py.NotImplemented()); // the masked array owns its mask
             }
+            let np = numpy_module(py)?;
             return self.compare_array(py, &np, array, op);
         }
         let (order, aware) = if let Some((ns, aware)) = comparable_instant(other)? {
@@ -617,7 +644,7 @@ impl PyTimestamp {
                 Eq => false,
                 Ne => true,
                 _ => {
-                    return Err(PyTypeError::new_err(
+                    return Err(crate::errors::type_err(
                         "Cannot compare tz-naive and tz-aware timestamps",
                     ))
                 }
@@ -656,9 +683,13 @@ fn comparable_instant(other: &Bound<'_, PyAny>) -> PyResult<Option<(i128, bool)>
             return Ok(None);
         }
         let offset = other.call_method0("utcoffset")?;
-        let aware = !offset.is_none();
-        let ns = datetime_wall(other)?.epoch_nanoseconds();
-        return Ok(Some((if aware { ns - i128::from(offset_ns(&offset)?) } else { ns }, aware)));
+        let wall = datetime_wall(other)?;
+        let (ns, aware) = if offset.is_none() {
+            (wall.epoch_nanoseconds(), false)
+        } else {
+            (datetime::offset_wall_ns_exact(&wall, offset_ns(&offset)?), true)
+        };
+        return Ok(Some((ns, aware)));
     }
     Ok(None)
 }
@@ -679,12 +710,14 @@ pub(crate) fn zone_of(value: &Bound<'_, PyAny>) -> PyResult<Tz> {
             return Ok(Tz::Naive);
         }
         let tzinfo = value.getattr("tzinfo")?;
-        if ["key", "zone"].iter().any(|name| {
-            tzinfo.getattr(*name).and_then(|key| key.extract::<String>()).is_ok()
-        }) {
-            return tz_from_py(&tzinfo);
+        for name in ["key", "zone"] {
+            if let Some(key) = tzinfo.getattr_opt(name)? {
+                if key.extract::<String>().is_ok() {
+                    return tz_from_py(&tzinfo);
+                }
+            }
         }
-        return tz_from_py(&tzinfo).or_else(|_| Tz::fixed(offset_secs(&offset)?).map_err(pyerr));
+        return Tz::fixed(offset_secs(&offset)?).map_err(pyerr);
     }
     Ok(match value.extract::<String>().ok().and_then(|s| datetime::offset_suffix_secs(&s)) {
         Some(off) => Tz::fixed(off).map_err(pyerr)?,
@@ -696,24 +729,27 @@ pub(crate) fn zone_of(value: &Bound<'_, PyAny>) -> PyResult<Tz> {
 fn offset_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
     use pyo3::types::{PyDelta, PyDeltaAccess};
     let delta = delta.cast::<PyDelta>()?;
-    let sec = i64::from(delta.get_days()) * 86_400 + i64::from(delta.get_seconds());
-    let ns = i128::from(sec) * 1_000_000_000 + i128::from(delta.get_microseconds()) * 1_000;
-    const DAY_NS: i128 = 86_400_000_000_000;
-    if !((-DAY_NS + 1)..DAY_NS).contains(&ns) {
-        return Err(PyValueError::new_err("a UTC offset must be under a day"));
-    }
-    Ok(ns as i64)
+    datetime::utc_offset_ns(
+        i128::from(delta.get_days()),
+        i128::from(delta.get_seconds()),
+        i128::from(delta.get_microseconds()),
+    )
+    .map_err(pyerr)
 }
 
 /// The stored timezone representation has whole-second precision.
 pub(crate) fn offset_secs(delta: &Bound<'_, PyAny>) -> PyResult<i32> {
-    let ns = offset_ns(delta)?;
-    if ns % 1_000_000_000 != 0 {
-        return Err(PyValueError::new_err(
-            "a UTC offset with a sub-second part is not supported (volas offsets have second precision)",
-        ));
-    }
-    Ok((ns / 1_000_000_000) as i32)
+    offset_parts(delta)?.map_err(pyerr)
+}
+
+fn offset_parts(delta: &Bound<'_, PyAny>) -> PyResult<volas_core::Result<i32>> {
+    use pyo3::types::{PyDelta, PyDeltaAccess};
+    let delta = delta.cast::<PyDelta>()?;
+    Ok(datetime::utc_offset_secs(
+        i128::from(delta.get_days()),
+        i128::from(delta.get_seconds()),
+        i128::from(delta.get_microseconds()),
+    ))
 }
 
 /// Recognize pandas' missing datetime even though pandas is optional.
@@ -728,37 +764,104 @@ pub(crate) fn is_pandas_nat(value: &Bound<'_, PyAny>) -> PyResult<bool> {
 
 /// Read civil components exactly, including pandas' extra nanosecond fraction.
 fn datetime_wall(value: &Bound<'_, PyAny>) -> PyResult<Civil> {
-    let field = |name: &str| -> PyResult<i64> { value.getattr(name)?.extract() };
+    datetime_wall_parts(value)?.map_err(pyerr)
+}
+
+fn datetime_wall_parts(value: &Bound<'_, PyAny>) -> PyResult<volas_core::Result<Civil>> {
+    let field = |name: &str| -> PyResult<i64> {
+        let attr = value.getattr(name)?;
+        let int = crate::convert::integer_argument(&attr, name)?;
+        crate::convert::try_py_int_i64(&int).ok_or_else(|| {
+            pyerr(volas_core::VolasError::Overflow(format!(
+                "datetime field {name} is outside the int64 range"
+            )))
+        })
+    };
     let is_dt = value.is_instance_of::<pyo3::types::PyDateTime>();
     let time = |name: &str| if is_dt { field(name) } else { Ok(0) };
     let fields = [field("year")?, field("month")?, field("day")?, time("hour")?, time("minute")?, time("second")?];
     let micros = i128::from(time("microsecond")?);
     let extra = if value.hasattr("nanosecond")? { i128::from(field("nanosecond")?) } else { 0 };
     let [y, m, d, h, min, sec] = fields;
-    u32::try_from(micros * 1_000 + extra).ok()
+    Ok(u32::try_from(micros * 1_000 + extra).ok()
         .and_then(|ns| Civil::new(y, m, d, h, min, sec, ns))
-        .ok_or_else(|| PyValueError::new_err(format!("{fields:?} is not a valid wall clock")))
+        .ok_or_else(|| volas_core::VolasError::Value(format!("{fields:?} is not a valid wall clock"))))
 }
 
 /// Read a Python datetime/date and its own offset, if supplied.
 pub(crate) fn datetime_wall_and_offset(value: &Bound<'_, PyAny>) -> PyResult<(Civil, Option<i32>)> {
+    datetime_components(value)?.map_err(pyerr)
+}
+
+/// Python protocol failures are distinct from civil and offset representation failures.
+fn datetime_components(value: &Bound<'_, PyAny>) -> PyResult<volas_core::Result<(Civil, Option<i32>)>> {
     if is_pandas_nat(value)? {
-        return Err(PyValueError::new_err("NaT is not a valid timestamp; a missing instant is volas.NA"));
+        return Ok(Err(volas_core::VolasError::Value(
+            "NaT is not a valid timestamp; a missing instant is volas.NA".into(),
+        )));
     }
-    let wall = datetime_wall(value)?;
+    let wall = match datetime_wall_parts(value)? {
+        Ok(wall) => wall,
+        Err(error) => return Ok(Err(error)),
+    };
     if value.is_instance_of::<pyo3::types::PyDateTime>() {
         let offset = value.call_method0("utcoffset")?;
         if !offset.is_none() {
-            return Ok((wall, Some(offset_secs(&offset)?)));
+            return Ok(offset_parts(&offset)?.map(|seconds| (wall, Some(seconds))));
         }
     }
-    Ok((wall, None))
+    Ok(Ok((wall, None)))
+}
+
+pub(crate) enum DatetimeFill {
+    Native(i64),
+    Object,
+}
+
+pub(crate) fn datetime_fill(fill: &Bound<'_, PyAny>) -> PyResult<DatetimeFill> {
+    if let Some(ts) = crate::convert::borrowed::<PyTimestamp>(fill)? {
+        return Ok(DatetimeFill::Native(ts.ns));
+    }
+    if is_pandas_nat(fill)? {
+        return Ok(DatetimeFill::Native(datetime::NAT));
+    }
+    let instant = if fill.is_instance_of::<pyo3::types::PyDate>() {
+        datetime_components(fill)?.and_then(|(wall, offset)| {
+            datetime::offset_wall_instant(&wall, offset.unwrap_or(0))
+        })
+    } else if crate::array_like::dtype_kind(fill)? == Some(crate::array_like::NumpyKind::Instant) {
+        let cell = crate::cell_scalar::CellScalar::of(fill)?;
+        if cell.is_missing_symbol() {
+            return Ok(DatetimeFill::Native(datetime::NAT));
+        }
+        let Some(value) = numpy_time_value(cell.value(), "M") else {
+            return Ok(DatetimeFill::Object);
+        };
+        let (unit, count, raw) = value?;
+        datetime::datetime64_to_ns(raw, &unit, count)
+    } else {
+        return Ok(DatetimeFill::Object);
+    };
+    Ok(match instant {
+        Ok(ns) => DatetimeFill::Native(ns),
+        Err(_) => DatetimeFill::Object,
+    })
+}
+
+/// Parse a Python timestamp argument (Timestamp, string, datetime/date, epoch-ns
+/// integer, or numpy datetime64 scalar) to UTC ns, interpreting naive wall clocks
+/// in `tz` (defaulting to [`Tz::Naive`]).
+pub(crate) fn parse_timestamp_arg<'py>(
+    obj: &Bound<'py, PyAny>,
+    tz: Option<&Tz>,
+) -> PyResult<i64> {
+    crate::convert::parse_timestamp_value(obj, tz.unwrap_or(&Tz::Naive))
 }
 
 /// Parse a Python timestamp (datetime string or epoch-ns integer) to UTC ns,
 /// interpreting a naive string's wall-clock as-is (zero offset).
 pub(crate) fn parse_ts(key: &Bound<'_, PyAny>) -> PyResult<i64> {
-    parse_ts_in_tz(key, &Tz::Naive)
+    parse_timestamp_arg(key, None)
 }
 
 /// Resolve a Python `tz=` argument: a string spec (IANA / `"+08:00"` / `"UTC"`),
@@ -783,7 +886,7 @@ pub(crate) fn tz_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Tz> {
             return Tz::fixed(offset_secs(&off)?).map_err(pyerr);
         }
     }
-    Err(PyTypeError::new_err(
+    Err(crate::errors::type_err(
         "tz must be a timezone string (IANA name, '+08:00', 'UTC'), a zoneinfo.ZoneInfo, or a tzinfo",
     ))
 }
@@ -820,7 +923,7 @@ impl<'py> From<LabelError<'py>> for crate::array_like::DeferredError<'py> {
 pub(crate) fn parse_label<'py>(key: &Bound<'py, PyAny>, index: &Index) -> Result<Label, LabelError<'py>> {
     match index.kind() {
         IndexKind::Str(_) => key.extract::<String>().map(Label::Str).map_err(|_| {
-            LabelError::Missing(crate::array_like::DeferredError::Ready(PyKeyError::new_err(
+            LabelError::Missing(crate::array_like::DeferredError::Ready(crate::errors::key_err(
                 "label must be a string for a string index",
             )))
         }),
@@ -841,138 +944,22 @@ pub(crate) fn parse_label<'py>(key: &Bound<'py, PyAny>, index: &Index) -> Result
     }
 }
 
-/// The English day name of a civil day, e.g. `"Monday"` (pandas `day_name()`).
-pub(crate) fn day_name(c: &Civil) -> &'static str {
-    ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-        [c.weekday() as usize]
-}
-
-/// The English month name of a civil day, e.g. `"June"` (pandas `month_name()`).
-pub(crate) fn month_name(c: &Civil) -> &'static str {
-    ["January", "February", "March", "April", "May", "June", "July",
-     "August", "September", "October", "November", "December"]
-        [(c.month() - 1) as usize]
-}
-
-/// Parse a pandas-style frequency spec (`'15min'`, `'D'`, `'h'`, `'s'`, …) to a
-/// span in nanoseconds.
-pub(crate) fn parse_freq_ns(freq: &str) -> PyResult<i64> {
-    let f = freq.trim();
-    let split = f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len());
-    let (mult_s, unit_s) = f.split_at(split);
-    let mult: i64 = if mult_s.is_empty() { 1 } else { mult_s.parse().map_err(|_| {
-        PyValueError::new_err(format!("invalid frequency {freq:?}"))
-    })? };
-    let unit_ns: i64 = match unit_s {
-        "D" | "d" => 86_400_000_000_000,
-        "h" | "H" => 3_600_000_000_000,
-        "min" | "T" | "m" => 60_000_000_000,
-        "s" | "S" => 1_000_000_000,
-        "ms" => 1_000_000,
-        "us" => 1_000,
-        "ns" => 1,
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "invalid frequency {freq:?} (use D/h/min/s/ms/us/ns with an optional multiple)"
-            )))
-        }
-    };
-    if mult <= 0 {
-        return Err(PyValueError::new_err(format!("invalid frequency {freq:?}")));
-    }
-    datetime::span_ns(mult, unit_ns).map_err(pyerr)
-}
-
 impl PyTimestamp {
     /// The instant as a `datetime.datetime` at microsecond precision in UTC — aware.
     fn utc_datetime<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let utc = py.import("datetime")?.getattr("timezone")?.getattr("utc")?;
+        let utc = datetime_module(py)?.getattr("timezone")?.getattr("utc")?;
         self.epoch_offset(py, Some(utc))
     }
 
     /// The Unix epoch in `zone` (naive for `None`) plus this instant's whole
     /// microseconds: a naive one's wall clock, an aware one's UTC instant.
     fn epoch_offset<'py>(&self, py: Python<'py>, zone: Option<Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyAny>> {
-        let dt = py.import("datetime")?;
+        let dt = datetime_module(py)?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("microseconds", self.ns.div_euclid(1_000))?;
         let delta = dt.getattr("timedelta")?.call((), Some(&kwargs))?;
         let epoch = dt.getattr("datetime")?.call1((1970, 1, 1, 0, 0, 0, 0, zone))?;
         epoch.call_method1("__add__", (delta,))
-    }
-
-    /// `self <op> array`, element-wise — pandas' `Timestamp` rule for an ndarray
-    /// operand: a `datetime64` array compares on its unit grid (an aware Timestamp against that naive array is
-    /// all-unequal, and ordering raises `TypeError`); an `object` array compares
-    /// each element with this Timestamp; any other array is all-unequal, and its
-    /// ordering is left to NumPy. The array is read as its base `ndarray` — its shape,
-    /// dtype and values as NumPy holds them — so a subclass (`np.matrix`, an override of
-    /// `dtype`, `shape` or `__array_ufunc__`) never decides the result, a plain `ndarray`.
-    fn compare_array(
-        &self,
-        py: Python<'_>,
-        np: &Bound<'_, PyModule>,
-        array: &Bound<'_, numpy::PyUntypedArray>,
-        op: pyo3::basic::CompareOp,
-    ) -> PyResult<Py<PyAny>> {
-        use numpy::PyUntypedArrayMethods;
-        use pyo3::basic::CompareOp::*;
-        let (name, cmp) = match op {
-            Lt => ("lt", CmpOp::Lt),
-            Le => ("le", CmpOp::Le),
-            Eq => ("eq", CmpOp::Eq),
-            Ne => ("ne", CmpOp::Ne),
-            Gt => ("gt", CmpOp::Gt),
-            Ge => ("ge", CmpOp::Ge),
-        };
-        let base = crate::coerce::base_ndarray(array.as_any())?;
-        let shape = pyo3::types::PyTuple::new(py, array.shape())?;
-        // the cells NumPy flattens (a copy, unless contiguous) are admitted first
-        let cells = Some(array.shape().iter().product());
-        let fill = |value: bool| -> PyResult<Py<PyAny>> {
-            let fun = if value { "ones" } else { "zeros" };
-            Ok(np.call_method1(fun, (&shape, np.getattr("bool_")?))?.unbind())
-        };
-        let operator = py.import("operator")?;
-        match NumpyKind::of_dtype(&array.dtype()) {
-            NumpyKind::Instant if self.tz.is_aware() => match op {
-                Eq => fill(false),
-                Ne => fill(true),
-                _ => Err(PyTypeError::new_err("Cannot compare tz-naive and tz-aware timestamps")),
-            },
-            NumpyKind::Instant => {
-                let (unit, count) = crate::coerce::numpy_time_dtype(array.dtype().as_any())?;
-                if (unit == "ns" && count == 1) || unit == "generic" {
-                    return Ok(operator.call_method1(name, (self.to_numpy(py)?, &base))?.unbind());
-                }
-                let grid = datetime::Datetime64Comparison::new(self.ns, &unit, count).map_err(pyerr)?;
-                let counts = crate::coerce::numpy_time_counts(array)?;
-                crate::sequence::admit_cells(cells, 8, "NumPy values")?;
-                let flat = crate::coerce::ndarray_method(&counts, "ravel", &[], None)?;
-                let raw = crate::numpy_input::numpy_input::<i64>(&flat)?
-                    .ok_or_else(|| PyTypeError::new_err("datetime64 counts must read as a flat int64 array"))?;
-                let cells = match raw.values() {
-                    crate::numpy_input::NumpyValues::Regular(values) => grid.compare_values(values.iter().copied(), cmp),
-                    crate::numpy_input::NumpyValues::Strided(values) => grid.compare_values(values, cmp),
-                };
-                Ok(crate::numpy_array::from_vec(py, cells)?.call_method1("reshape", (&shape,))?.unbind())
-            }
-            NumpyKind::Object => {
-                let me = Py::new(py, PyTimestamp { ns: self.ns, tz: self.tz.clone() })?;
-                crate::sequence::admit_cells(cells, crate::sequence::LIST_SLOT, "NumPy values")?;
-                let flat = crate::coerce::ndarray_method(&base, "ravel", &[], None)?;
-                let cells = flat
-                    .try_iter()?
-                    .map(|x| operator.call_method1(name, (&me, x?))?.is_truthy())
-                    .collect::<PyResult<Vec<bool>>>()?;
-                Ok(crate::numpy_array::from_vec(py, cells)?.call_method1("reshape", (&shape,))?.unbind())
-            }
-            _ => match op {
-                Eq => fill(false),
-                Ne => fill(true),
-                _ => Ok(py.NotImplemented()),
-            },
-        }
     }
 
     fn rounded(&self, unit_ns: i64, mode: Rounding) -> PyResult<Self> {

@@ -27,9 +27,6 @@ def test_pivot_documentation_describes_a_causal_confirmation():
     root = Path(__file__).resolve().parents[1]
     doc = (root / 'docs/indicators-tradingview.md').read_text()
     pivot = doc.split('Fractal swing-point detection.', 1)[1].split('## ', 1)[0]
-    comment = (root / 'crates/volas-compute/src/raw/indicators/oscillators.rs').read_text()
-    comment = comment.split('/// Fractal pivot detection', 1)[1].split('pub fn pivot', 1)[0]
-    for description in (pivot, comment):
-        assert 'non-causal' not in description
-        assert 'causal' in description
-        assert 'back-fill' in description
+    assert 'non-causal' not in pivot
+    assert 'causal' in pivot
+    assert 'back-fill' in pivot

@@ -38,9 +38,24 @@ def test_frame_fillna_na_is_noop():
     assert out["s"].isna().to_list() == [False, True, False]
 
 
-def test_frame_fillna_bool_zero_keeps_bool():
-    out = DataFrame({"b": [True, None, False]}).fillna(0.0)
+def test_frame_fillna_bool_only_accepts_bool():
+    out = DataFrame({"b": [True, None, False]}).fillna(False)
     assert out["b"].dtype == "bool" and out["b"].to_list() == [True, False, False]
+    with pytest.raises(volas.DTypeError):
+        DataFrame({"b": [True, None, False]}).fillna(0)
+    with pytest.raises(volas.DTypeError):
+        DataFrame({"b": [True, None, False]}).fillna(0.0)
+
+
+def test_series_where_rejects_numeric_series_into_bool():
+    series = DataFrame({"b": [False, False]})["b"]
+    other = DataFrame({"b": [0, 1]})["b"]
+    keep = DataFrame({"b": [True, False]})["b"]
+    with pytest.raises(volas.DTypeError):
+        series.where(keep, other)
+    with pytest.raises(volas.DTypeError):
+        series.where(~keep, DataFrame({"b": [2, 1]})["b"])
+    assert series.dtype == "bool" and series.to_list() == [False, False]
 
 
 # --- fillna: laziness + atomicity over mixed frames -------------------------

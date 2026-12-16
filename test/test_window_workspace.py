@@ -10,6 +10,7 @@ def test_frame_and_series_windows_use_the_same_admission(host_cap_library):
     code, stdout, stderr, peak, killed = run_capped("""
         import numpy as np
         import pyarrow as pa
+        from test.test_arrow_import_budget import _stream_directory_bytes
 
         table = pa.table({"narrow": pa.array([None, 2, 5, None, 9], type=pa.int32()),
                           "wide": pa.array([1.0, None, 4.0, 8.0, 16.0])})
@@ -30,7 +31,7 @@ def test_frame_and_series_windows_use_the_same_admission(host_cap_library):
 
         n = cap // 16
         values = np.arange(n, dtype=np.float64)
-        large = volas.DataFrame.from_arrow(pa.table({"x": values}), copy=False, max_bytes=0)
+        large = volas.DataFrame.from_arrow(pa.table({"x": values}), copy=False, max_bytes=_stream_directory_bytes(1))
         for owner in (large, large["x"]):
             for operation in (owner.rolling(n, min_periods=1, center=True).mean,
                               owner.expanding().median):

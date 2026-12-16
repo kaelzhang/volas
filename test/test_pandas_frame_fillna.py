@@ -21,17 +21,28 @@ nan = float("nan")
 # --- float fillna / ffill / bfill (the original float path, still valid) ----
 
 def test_fillna_value_fills_float_columns():
-    d = DataFrame({"a": [1.0, nan, 3.0], "b": [nan, 5.0, 6.0]})
+    d = DataFrame({"a": [1.0, volas.NA, 3.0], "b": [volas.NA, 5.0, 6.0]})
     out = d.fillna(0.0)
     np.testing.assert_array_equal(out["a"].to_numpy(), [1, 0, 3])
     np.testing.assert_array_equal(out["b"].to_numpy(), [0, 5, 6])
+    for name in d.columns:
+        assert out[name].dtype == d[name].dtype
+        assert out[name].index.tolist() == d[name].index.tolist()
 
 
 def test_ffill_bfill_float_per_column():
-    d = DataFrame({"a": [nan, 2.0, nan], "b": [1.0, nan, nan]})
+    d = DataFrame({"a": [volas.NA, 2.0, volas.NA], "b": [1.0, volas.NA, volas.NA]})
     np.testing.assert_array_equal(d.ffill()["a"].to_numpy(), [nan, 2, 2])
     np.testing.assert_array_equal(d.ffill()["b"].to_numpy(), [1, 1, 1])
     np.testing.assert_array_equal(d.bfill()["a"].to_numpy(), [2, 2, nan])
+    assert d.ffill()["a"].iloc[0] is volas.NA
+    assert d.bfill()["a"].iloc[2] is volas.NA
+    source = DataFrame({"a": [nan, volas.NA, 1.0]})
+    forwarded = source.ffill()["a"]
+    assert np.isnan(forwarded.iloc[1]) and forwarded.notna().iloc[1]
+    filled = source.fillna(0)["a"]
+    assert np.isnan(filled.iloc[0]) and filled.notna().iloc[0]
+    assert filled.iloc[1] == 0
 
 
 def test_fillna_requires_a_value():
@@ -72,10 +83,13 @@ def test_dataframe_isna_matches_series_isna():
 
 def test_fillna_fills_int_and_bool_dtype_preserving():
     # numeric-family columns only (str fillna is covered separately below)
-    out = DataFrame({"i": [1, None, 3], "b": [True, None, False], "f": [1.5, None, 3.0]}).fillna(0.0)
+    out = DataFrame({"i": [1, None, 3], "f": [1.5, None, 3.0]}).fillna(0.0)
     assert out["i"].to_list() == [1, 0, 3] and out["i"].dtype == "int64"  # 0 is integral -> stays int
-    assert out["b"].to_list() == [True, False, False] and out["b"].dtype == "bool"  # 0 -> False, keeps bool
     assert out["f"].to_list() == [1.5, 0.0, 3.0]
+    out_b = DataFrame({"b": [True, None, False]}).fillna(False)
+    assert out_b["b"].to_list() == [True, False, False] and out_b["b"].dtype == "bool"
+    with pytest.raises(volas.DTypeError):
+        DataFrame({"b": [True, None, False]}).fillna(0.0)
 
 
 def test_numeric_fillna_on_str_or_datetime_raises():

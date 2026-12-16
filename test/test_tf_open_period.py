@@ -8,8 +8,8 @@ cumulation is the forming row.
   leaves out is a missing value, the same in every append form and on every path
   (fast fold, refold, rollover), identical to a batch ``cumulate``.
 * A write never yields a wrong number: a column that becomes data (added, or a cached
-  column overwritten) enters the fine bars as missing, so the next fold makes its
-  forming cell missing; a new forming value of a column the bars carry rewrites the
+  column overwritten) enters the fine bars as missing. With ``skipna=False`` the next fold makes its
+  forming cell missing. A new forming value of a column the bars carry rewrites the
   period's bar when it holds one, and is refused when it holds several; writes to
   closed rows leave the open period as it is. Re-labelled or re-typed copies
   (``DataFrame(df, index=..., dtype=...)``) are the time-frame frames of their new rows.
@@ -93,7 +93,7 @@ def _seeded(volume=10.0):
 def test_a_bar_leaving_out_a_data_column_folds_it_as_missing_in_every_form(form):
     df = DataFrame(volas.DataFrame(
         {"t": [T0], "open": [10.0], "high": [12.0], "low": [9.0], "close": [11.0], "volume": [10.0]}
-    ).set_index("t"), time_frame="5m")
+    ).set_index("t"), time_frame="5m", skipna=False)
     late = frame([1], open=[11.0], high=[13.0], low=[10.0], close=[12.0])
     other = {"frame": late, "row": late.iloc[0],
              "dict": {"t": T0 + MINUTE, "open": 11.0, "high": 13.0, "low": 10.0, "close": 12.0}}[form]
@@ -118,7 +118,7 @@ def test_a_rollover_bar_leaving_out_a_column_does_not_fix_the_period_schema():
 
 
 def test_a_bar_leaving_out_a_column_is_completed_around_cached_columns():
-    df = DataFrame(frame([0, 5], close=[1.0, 2.0], volume=[1.0, 2.0]), time_frame="5m")
+    df = DataFrame(frame([0, 5], close=[1.0, 2.0], volume=[1.0, 2.0]), time_frame="5m", skipna=False)
     assert df["ma:2"].to_list()[1] == 1.5
     df.append(frame([6], close=[4.0]))  # no volume; the cached ma:2 is not data
     assert df["ma:2"].to_list()[1] == 2.5
@@ -145,12 +145,16 @@ def test_single_open_bar_can_be_rewritten_to_an_incompatible_dtype():
 
 
 def test_resend_repairs_an_integer_overflow_in_a_retyped_open_period():
-    # Each 50 is below half a float32 ULP at this magnitude. The displayed
-    # float32 sum stays at start, while the exact int32 sum would overflow
-    # only upon adding the third 50.
+    # Each 50 is below half a float32 ULP at this magnitude. The exact
+    # accumulated total rounds once and exceeds the int32 range.
     start = (1 << 31) - 128
     tf = frame([0, 1, 2, 3], volume=np.array([start, 50, 50, 50], dtype=np.float32)).cumulate("5m")
-    tf["volume"] = np.array([start], dtype=np.int32)
+    before = tf["volume"].to_list()
+    assert before == [float(np.float32(start + 150))]
+    with pytest.raises(ValueError, match="cumulation of the 4 fine bars"):
+        tf["volume"] = np.array([start], dtype=np.int32)
+    assert tf["volume"].to_list() == before
+    tf["volume"] = np.asarray(before, dtype=np.float64)
     tf.append(frame([3], volume=np.array([0], dtype=np.int32)))
     assert tf["volume"].to_list() == [start + 100]
 
@@ -163,9 +167,9 @@ def test_single_open_bar_can_be_rewritten_to_a_non_numeric_dtype():
 
 
 
-def _live():
+def _live(*, skipna=True):
     """A 5m frame whose open period holds the three fine bars 09:05, 09:06, 09:07."""
-    df = DataFrame(frame([0], close=[1.0], volume=[10.0]), time_frame="5m")
+    df = DataFrame(frame([0], close=[1.0], volume=[10.0]), time_frame="5m", skipna=skipna)
     for m, c, v in ((5, 2.0, 1.0), (6, 3.0, 2.0), (7, 4.0, 3.0)):
         df.append(frame([m], close=[c], volume=[v]))
     return df
@@ -173,7 +177,7 @@ def _live():
 
 def test_an_added_column_enters_the_fine_bars_as_missing():
     # a derived column on a cumulate() result (several fine bars in the open period)
-    df = _live()
+    df = _live(skipna=False)
     df["signal"] = [0.5, 0.7]
     assert rows(df)[1] == [4.0, 6.0, 0.7]  # as written, until the next fold
     df.append(frame([8], close=[5.0], volume=[4.0], signal=[0.9]))
@@ -269,7 +273,7 @@ def test_writes_that_change_no_forming_value_are_allowed_over_several_bars():
 
 
 def test_a_cached_column_overwritten_becomes_data_missing_in_the_fine_bars():
-    df = DataFrame(frame([0, 5], close=[1.0, 2.0], volume=[1.0, 2.0]), time_frame="5m")
+    df = DataFrame(frame([0, 5], close=[1.0, 2.0], volume=[1.0, 2.0]), time_frame="5m", skipna=False)
     df["ma:2"]
     df.iat[0, 2] = -1.0  # a closed cell of the cached column: the column becomes data
     assert not df.is_computed("ma:2")
@@ -291,7 +295,7 @@ def test_a_write_the_aggregator_cannot_fold_is_refused_unchanged():
 
 
 def test_a_column_added_to_an_empty_frame_is_in_its_first_bar():
-    df = DataFrame(frame([], close=np.array([], dtype=float)), time_frame="5m")
+    df = DataFrame(frame([], close=np.array([], dtype=float)), time_frame="5m", skipna=False)
     df["x"] = np.array([], dtype=float)
     df.append(frame([1], close=[2.0], x=[3.0]))
     df.append(frame([2], close=[4.0]))
@@ -344,10 +348,10 @@ def test_cumulate_does_not_carry_a_cached_column_as_data():
     fine["ma:2"]
     coarse = fine.cumulate("5m")
     assert coarse.columns == ["close"]
-    assert coarse["ma:2"].to_list()[1] == 5.0 and np.isnan(coarse["ma:2"].to_list()[0])
+    assert coarse["ma:2"].to_list() == [volas.NA, 5.0]
 
 
-# --- review: every write judged by the forming cell it leaves ----------------------------
+# Writes to the forming cell and to closed rows
 
 
 @pytest.mark.parametrize("via", ["iloc", "loc"])
@@ -385,9 +389,9 @@ def test_a_relabelled_copy_is_checked_like_a_time_frame_seed():
     base = DataFrame(frame([0, 5], close=[1.0, 2.0]), time_frame="5m")
     with pytest.raises(ValueError, match="monotonic"):
         DataFrame(base, index=np.array(["2024-01-01T10:00", "2024-01-01T09:00"], dtype="datetime64[ns]"))
-    with pytest.raises(ValueError, match="without NaT"):
+    with pytest.raises(ValueError, match="a missing label has no datetime representation"):
         DataFrame(base, index=np.array(["2024-01-01T10:00", "NaT"], dtype="datetime64[ns]"))
-    with pytest.raises(ValueError, match="requires a DatetimeIndex"):
+    with pytest.raises(volas.errors.DTypeError, match="requires a DatetimeIndex"):
         DataFrame(base, index=[1, 2])
 
 
@@ -417,7 +421,7 @@ def test_a_write_to_closed_rows_only_leaves_a_several_bar_period_exact(via):
 def test_a_closed_write_to_a_cached_column_still_turns_it_into_data():
     # the batch writes no forming cell, but a cached column: the data columns change, so
     # the next fold makes its forming cell missing, as for any column that becomes data
-    df = DataFrame(frame([0, 5], close=[1.0, 2.0], volume=[1.0, 2.0]), time_frame="5m")
+    df = DataFrame(frame([0, 5], close=[1.0, 2.0], volume=[1.0, 2.0]), time_frame="5m", skipna=False)
     df.append(frame([6], close=[4.0], volume=[3.0]))  # the forming period: two fine bars
     df["ma:2"]
     df.loc[np.array([True, False]), "ma:2"] = -1.0
@@ -503,10 +507,43 @@ def test_constructor_explicit_time_frame_overrides_source_tf_state_without_old_v
     assert cast_proj.dtypes == {"close": "float64", "close>1": "float64"}
 
     # Without an explicit time_frame, inherited validation and cumulators-requires-time_frame remain enforced.
-    with pytest.raises(ValueError, match="requires a DatetimeIndex"):
+    with pytest.raises(volas.errors.DTypeError, match="requires a DatetimeIndex"):
         DataFrame(tf_df, index=[1, 2, 3])
     with pytest.raises(TypeError, match="cannot sum the str column"):
         DataFrame(tf_df, dtype="str")
     with pytest.raises(ValueError, match="cumulators requires time_frame"):
         DataFrame(tf_df, dtype="str", cumulators={"close": "last", "volume": "last"})
 
+
+
+
+def test_explicit_cumulator_names_must_exist_with_optional_defaults():
+    raw = frame([0, 1, 5], close=[1.0, 2.0, 3.0])
+    with pytest.raises(ValueError, match='column "missing" does not exist'):
+        raw.cumulate("5m", cumulators={"missing": "sum"})
+    with pytest.raises(ValueError, match='column "missing" does not exist'):
+        DataFrame(raw, time_frame="5m", cumulators={"missing": "sum"})
+    assert raw.cumulate("5m")["close"].to_list() == [2.0, 3.0]
+
+
+def test_restored_empty_schema_handles_rollover_and_latest_fine_row_replacement():
+    import pickle
+
+    empty = DataFrame(
+        frame([], close=np.array([], dtype=float), volume=np.array([], dtype=float)),
+        time_frame="5m",
+        cumulators={"volume": "sum"},
+    )
+    restored = pickle.loads(pickle.dumps(empty))
+    restored.append(frame([0], close=[1.0], volume=[5.0]))
+    assert rows(restored) == [[1.0, 5.0]]
+    restored.append(frame([1, 5], close=[2.0, 3.0]))
+    assert rows(restored)[0] == [2.0, 5.0]
+    assert rows(restored)[1][0] == 3.0
+    assert restored["volume"].isna().to_list() == [False, True]
+
+    restored = pickle.loads(pickle.dumps(restored))
+    restored.append(frame([5], close=[4.0], volume=[7.0]))
+    assert rows(restored) == [[2.0, 5.0], [4.0, 7.0]]
+    restored.append(frame([6], close=[5.0], volume=[2.0]))
+    assert rows(restored) == [[2.0, 5.0], [5.0, 9.0]]

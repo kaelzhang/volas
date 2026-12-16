@@ -153,7 +153,9 @@ def test_bitwise_operands_follow_their_dtype():
     check(truth & flags, "bool", [True, False, na])
     check(truth | True, "bool", [True, True, True])
     check(flags.astype("int32") & narrow, "int32", [0, 0, na])
-    check(flags & float("nan"), "bool", [na, False, na])
+    check(flags & na, "bool", [na, False, na])
+    with pytest.raises(TypeError, match="bitwise operands require boolean or integer dtype"):
+        flags & float("nan")
     check(flags | na, "bool", [True, na, na])
     check(flags ^ na, "bool", [na, na, na])
 
@@ -176,20 +178,21 @@ def test_bitwise_operands_follow_their_dtype():
             flags & bad
         with pytest.raises(TypeError, match=dtype_error):
             flags & values
-        with pytest.raises(TypeError, match=dtype_error):
+        with pytest.raises(ValueError, match="truth value of a Series is ambiguous"):
             bool(bad.iloc[:1])
-        with pytest.raises(TypeError, match="NA is ambiguous"):
+        with pytest.raises(ValueError, match="truth value of a Series is ambiguous"):
             bool(bad.iloc[-1:])
 
     for value in (0.0, np.float32(0), "", np.datetime64("1970-01-01", "ns")):
         with pytest.raises(TypeError, match=dtype_error):
             flags ^ value
+    for subset in (narrow.iloc[-1:], narrow, narrow.iloc[:1], narrow.iloc[1:2]):
+        with pytest.raises(ValueError, match="truth value of a Series is ambiguous"):
+            bool(subset)
     with pytest.raises(TypeError, match="NA is ambiguous"):
-        bool(narrow.iloc[-1:])
-    with pytest.raises(ValueError, match="truth value of a Series is ambiguous"):
-        bool(narrow)
-    assert bool(narrow.iloc[:1]) is True
-    assert bool(narrow.iloc[1:2]) is False
+        bool(narrow.iloc[-1])
+    assert bool(narrow.iloc[0]) is True
+    assert bool(narrow.iloc[1]) is False
 
     numbers = volas.DataFrame({"x": [np.nan, -2.0]})["x"]
     assert bool(numbers.any()) is True

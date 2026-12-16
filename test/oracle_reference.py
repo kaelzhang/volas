@@ -147,17 +147,23 @@ def _atr(h, lo, c, n: int) -> pd.Series:
     """Wilder ATR (TA-Lib seeding): SMA of the first ``n`` true ranges (tr[0] is NaN), then
     Wilder smoothing. Matches volas's ``atr``."""
     tr = _true_range(h, lo, c).to_numpy()
-    if n == 1:
-        return pd.Series(tr)
     out = np.full(len(tr), np.nan)
-    if len(tr) > n:
-        total = 0.0
-        for value in tr[1:n + 1]:
-            total += value
-        out[n] = total / n
-        for i in range(n + 1, len(tr)):
-            out[i] = (out[i - 1] * (n - 1) + tr[i]) / n
+    out[1:] = _wilder(tr[1:], n)
     return pd.Series(out)
+
+
+def _wilder(values, n: int) -> np.ndarray:
+    if n == 1:
+        return values
+    out = np.full(len(values), np.nan)
+    if len(values) >= n:
+        total = 0.0
+        for value in values[:n]:
+            total += value
+        out[n - 1] = total / n
+        for i in range(n, len(values)):
+            out[i] = (out[i - 1] * (n - 1) + values[i]) / n
+    return out
 
 
 def _stddev(x, n: int) -> pd.Series:
@@ -523,13 +529,17 @@ def ichimoku(o, h, lo, c, v, tenkan=9, kijun=26, senkou_b=52, line='tenkan'):
 def wad(o, h, lo, c, v):
     """WAD Williams Accumulation/Distribution (cumulative): up close += C-min(prevC,L),
     down close += C-max(prevC,H). Source: Larry Williams / Tulip Indicators — Williams A/D."""
-    h, lo, c = _s(h), _s(lo), _s(c)
-    pc = c.shift(1)
-    up = c - np.minimum(pc, lo)
-    dn = c - np.maximum(pc, h)
-    step = pd.Series(np.where(c > pc, up, np.where(c < pc, dn, 0.0)))
-    step.iloc[0] = 0.0  # bar 0 has no prior close
-    return step.cumsum()
+    return pd.Series(wad_steps(h, lo, c)).cumsum()
+
+
+def wad_steps(h, lo, c):
+    """One increment per complete HLC observation."""
+    steps = np.zeros(len(c))
+    previous, current = c[:-1], c[1:]
+    up = current - np.minimum(previous, lo[1:])
+    down = current - np.maximum(previous, h[1:])
+    steps[1:] = np.where(current > previous, up, np.where(current < previous, down, 0.0))
+    return steps
 
 
 @_recursive('o', 'h', 'lo', 'c')
@@ -585,17 +595,18 @@ def supertrend(o, h, lo, c, v, period=10, mult=3.0, line='line'):
 
 def keltner(o, h, lo, c, v, ema_period=20, atr_period=10, mult=2.0, band=None):
     """Keltner Channels (modern): middle = EMA(close, ema_period); bands = middle ± mult*ATR.
-    Source: StockCharts ChartSchool — Keltner Channels. The middle line reads the close
-    only; a band reads high, low and close (and skips a row missing any of them)."""
+    Source: StockCharts ChartSchool — Keltner Channels."""
+
+    def project(high, low, close):
+        mid = _ema(close, ema_period)
+        ranges = _true_range(high, low, close)
+        atr = _row_deleted(lambda values: _wilder(values, atr_period), ranges)
+        sign = 1.0 if band == 'upper' else -1.0
+        return mid + sign * mult * atr
+
     if band is None:
         return _ema(c, ema_period)
-    return _keltner_band(o, h, lo, c, v, ema_period, atr_period, mult, band)
-
-
-@_recursive('h', 'lo', 'c')
-def _keltner_band(o, h, lo, c, v, ema_period, atr_period, mult, band):
-    sign = 1.0 if band == 'upper' else -1.0
-    return _ema(c, ema_period) + sign * mult * _atr(h, lo, c, atr_period)
+    return _row_deleted(project, h, lo, c)
 
 
 @_recursive('h', 'lo', 'c')
@@ -607,9 +618,8 @@ def stoch_momentum(o, h, lo, c, v, k=10, d=3, signal=3, line='smi'):
     hh = h.rolling(k, min_periods=k).max()
     ll = lo.rolling(k, min_periods=k).min()
     rdiff = c - (hh + ll) / 2.0
-    diff = hh - ll
     ds = _ema(_ema(rdiff, d), d)
-    dhl = _ema(_ema(diff, d), d)
+    dhl = _ema(_ema(hh - ll, d), d)
     smi = ds / (dhl * 0.5) * 100.0
     return _ema(smi, signal) if line == 'signal' else smi
 

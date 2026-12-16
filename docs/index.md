@@ -11,13 +11,14 @@ methodology, and supported pandas behavior.
 | Goal | Read |
 | --- | --- |
 | Look up the `DataFrame` / `Series` / `Row` API and the top-level functions | [DataFrame API](dataframe-api.md), [Series API](series-api.md), [Top-level functions](functions.md) |
+| Look up the exception taxonomy and `volas.errors` classes | [Errors](functions.md#errors) |
 | See what building a frame refuses, and when | [How a frame admits its inputs](frame-input-admission.md) |
 | Copy a frame, pickle it or send it to another process | [Copying and pickling](dataframe-api.md#copying-and-pickling) |
 | Cumulate bars, stream a live time frame, handle timezones | [Cumulation, time frames and timezones](cumulation.md) |
 | Write indicator directives and handle directive errors | [Directives](directives.md) |
-| Index, write and handle missing values the pandas way | [pandas-compatible API](pandas-compatibility.md) |
+| Index, write and work with missing values | [pandas-compatible API](pandas-compatibility.md) |
 | Check exact arithmetic, rounding and dtype conversion | [Numeric precision and conversions](pandas-numeric-precision.md) |
-| Exchange data with pandas, Arrow and DLPack | [Interop](interop.md) |
+| Choose import or export behavior for NA and NaN | [Interop](interop.md#na-and-nan-at-import-and-export), [中文](https://github.com/kaelzhang/volas/blob/main/docs/zh-CN/interop.md) |
 | Check benchmark claims and methodology | [Benchmark FAQ](benchmark-faq.md) |
 | Move TA-Lib calls into volas directives | [TA-Lib migration](migration-talib.md) |
 | Move a pandas OHLCV pipeline into volas | [pandas migration](migration-pandas.md) |

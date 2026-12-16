@@ -429,3 +429,44 @@ def test_setitem_does_not_corrupt_margin(pair):
     assert wf._physical_height == phys
     assert len(wf) == WINDOW
     assert wf.iloc[0, 0] == 123.0
+
+
+def test_drop_visibly_contiguous_disjoint_and_empty_rows():
+    frame = DataFrame({"x": [2, 3, 5, 7, 11, 13]}, index=[10, 20, 40, 41, 55, 70],
+                      window=4, max_lookback=2)
+    for dropped, labels, values in [
+        ([40, 41], [55, 70], [11, 13]),
+        ([41], [40, 55, 70], [5, 11, 13]),
+        ([40, 41, 55, 70], [], []),
+        ([20], [40, 41, 55, 70], [5, 7, 11, 13]),
+    ]:
+        result = frame.drop(dropped, errors="ignore")
+        assert result.index.tolist() == labels
+        assert result["x"].to_list() == values
+    with pytest.raises(KeyError):
+        frame.drop([20])
+    assert frame["x"].to_list() == [5, 7, 11, 13]
+
+
+def test_cumulation_of_visible_rows_installs_the_new_forming_period():
+    times = (_dt(7) + np.arange(7) * np.timedelta64(59, "s"))
+    frame = DataFrame({"close": [2., 3., 5., 7., 11., 13., 17.]}, index=times,
+                      window=4, max_lookback=3)
+    coarse = frame.cumulate("5m", cumulators={"close": "sum"})
+    assert coarse["close"].to_list() == [18., 30.]
+    coarse.append(DataFrame({"close": [19.]}, index=times[-1:]))
+    assert coarse["close"].to_list() == [18., 32.]
+    coarse.append(DataFrame({"close": [23.]}, index=_dt(1, start=7 * 60)))
+    assert coarse["close"].to_list() == [18., 55.]
+    assert frame["close"].to_list() == [7., 11., 13., 17.]
+
+
+def test_empty_bounded_cumulation_keeps_its_raw_seed_for_append():
+    empty = DataFrame({"volume": np.array([], dtype=np.float64)}, index=_dt(0),
+                      window=4, max_lookback=3)
+    coarse = empty.cumulate("5m")
+    assert coarse["volume"].to_list() == []
+    coarse.append(DataFrame({"volume": [3., 7.]}, index=_dt(2)))
+    assert coarse["volume"].to_list() == [10.]
+    coarse.append(DataFrame({"volume": [11.]}, index=_dt(1, start=1)))
+    assert coarse["volume"].to_list() == [14.]

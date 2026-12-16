@@ -20,6 +20,7 @@ Each probe runs in a child process and prints its outcome, under an RSS watchdog
 ([`run_probe`]); none allocates host-sized memory.
 """
 
+import struct
 import subprocess
 import sys
 import time
@@ -159,9 +160,9 @@ def test_a_masked_object_array_given_longer_strings_after_admission_is_refused()
 
 
 def test_a_pandas_object_series_given_longer_strings_after_admission_is_refused():
-    # an `object` Series in a dict is an array-like: its `object` values are read in place
+    # An object Series is planned through its pandas backing.
     setup = 'col = pd.Series(["a"] * n, dtype=object)\ndef change(): col.iloc[:] = "bb"'
-    assert outcome(setup) == changed('array-like', text_bytes(1), text_bytes(2))
+    assert outcome(setup) == changed('pandas Series', text_bytes(1), text_bytes(2))
 
 
 def test_a_pandas_python_string_series_is_read_from_its_backing_when_built():
@@ -171,12 +172,12 @@ def test_a_pandas_python_string_series_is_read_from_its_backing_when_built():
     setup = 'col = pd.Series(["a"] * n, dtype="string[python]")\ndef change(): col.iloc[:] = "bb"'
     assert outcome(setup, after='print(df["a"].to_list())') == \
         "built 6 {'a': 'str'}\n['bb', 'bb', 'bb', 'bb', 'bb', 'bb']"
-    filler_rows = (_host_memory_bytes() - SPARE) // 8
-    left = _host_memory_bytes() - 8 * filler_rows
+    host = _host_memory_bytes()
+    filler_rows = (host - SPARE) // 8
     setup = BUDGET.format(filler_rows=filler_rows, setup='col = pd.Series(["x" * 1000] * n, dtype="string[python]")')
     assert outcome(setup, 'volas.DataFrame({"a": col, "b": filler})') == (
-        f"MemoryError: cannot reserve {N} str values: {text_bytes(1000)} bytes exceed the {left} bytes "
-        "the frame's other inputs leave of the host's physical memory")
+        f"MemoryError: cannot reserve {N} str values: exceeds "
+        f"the host's physical memory of {host} bytes")
 
 
 LONGER = '''
@@ -217,7 +218,7 @@ def test_a_pandas_frame_column_whose_strings_outgrow_their_cells_is_refused(dtyp
 
 
 @pytest.mark.parametrize('setup', [
-    'col = ["a", None, np.str_("dd"), np.array("e"), pd.NA, pd.NaT]',
+    'col = ["a", None, np.str_("dd"), np.array("e"), pd.NA, volas.NA]',
     'col = ("a", "bb", None, "d", "e", "f")',
     'col = collections.UserList(["a", None, "c", "d", "e", "ff"])',
     'col = np.array(["a", None, pd.NA, "d", "e", "f"], dtype=object)',
@@ -279,13 +280,12 @@ col = Values()''',
 
 @pytest.mark.parametrize('source', UNPRICED)
 def test_text_a_conversion_makes_past_the_frame_budget_is_refused_before_it_is_built(source):
-    filler_rows = (_host_memory_bytes() - SPARE) // 8
-    left = _host_memory_bytes() - 8 * filler_rows
+    host = _host_memory_bytes()
+    filler_rows = (host - SPARE) // 8
     setup = BUDGET.format(filler_rows=filler_rows, setup=UNPRICED[source])
-    built = text_bytes(1000)
     assert outcome(setup, 'volas.DataFrame({"a": col, "b": filler})') == (
-        f"MemoryError: cannot reserve {N} str values: {built} bytes exceed the {left} bytes "
-        "the frame's other inputs leave of the host's physical memory")
+        f"MemoryError: cannot reserve {N} str values: exceeds "
+        f"the host's physical memory of {host} bytes")
 
 
 def test_an_arrow_column_is_priced_with_the_frame():
@@ -345,18 +345,18 @@ def test_to_datetime_refuses_values_without_a_length():
 
 
 @pytest.mark.parametrize(('setup', 'refused'), [
-    ('col = b"ab"', 'TypeError: bytes have no volas dtype; decode them to str, or pass a list of integers'),
+    ('col = b"ab"', 'UnsupportedDTypeError: bytes have no volas dtype; decode them to str, or pass a list of integers'),
     ('col = np.zeros((2, 3))', 'TypeError: column values must be a 1-D array'),
     ('col = "abc"', 'TypeError: column values must be a 1-D numeric array, a list of numbers, or a list of strings'),
     ('col = (i for i in range(n))',
      'TypeError: column values must be a 1-D numeric array, a list of numbers, or a list of strings'),
-    ('col = np.zeros(n, complex)', 'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
-    ('col = np.zeros(n, "S2")', 'TypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'),
+    ('col = np.zeros(n, complex)', 'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
+    ('col = np.zeros(n, "S2")', 'UnsupportedDTypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'),
     ('class Complex:\n    dtype = np.dtype(complex)\n    def __len__(self):\n        return n\ncol = Complex()',
-     'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
+     'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
     ('col = pd.arrays.SparseArray(np.ones(n, complex))',
-     'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
-    ('col = np.ma.array(np.zeros(n, "m8[s]"))', 'TypeError: timedelta values have no volas dtype; convert them '
+     'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
+    ('col = np.ma.array(np.zeros(n, "m8[s]"))', 'UnsupportedDTypeError: timedelta values have no volas dtype; convert them '
      "explicitly, e.g. arr / np.timedelta64(1, 's') for float seconds or arr.astype('int64') for integer counts "
      "of the array's unit"),
 ], ids=['bytes', 'two-dimensional', 'str', 'generator', 'complex', 'byte-string', 'complex-array-like',
@@ -368,15 +368,26 @@ def test_values_no_column_holds_keep_their_refusal(setup, refused):
 def test_a_pandas_frame_column_of_an_unsupported_kind_is_refused():
     setup = 'frame = pd.DataFrame({"a": np.ones(n, complex)})\ndef change(): pass'
     assert outcome(setup, 'volas.DataFrame.from_pandas(frame)') == \
-        'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
+        'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
 
 
-@pytest.mark.parametrize('build', ['df.__setitem__("b", bytearray(b"abcdef")) or df', 'df.isin(b"ab")'],
-                         ids=['assigned', 'membership'])
-def test_bytes_read_as_column_values_outside_a_plan_keep_their_refusal(build):
+@pytest.mark.parametrize(
+    ('build', 'expected'),
+    [
+        (
+            'df.__setitem__("b", bytearray(b"abcdef")) or df',
+            'UnsupportedDTypeError: bytes have no volas dtype; decode them to str, or pass a list of integers',
+        ),
+        (
+            'df.isin(b"ab")',
+            'TypeError: only list-like objects and sets are allowed to be passed to isin(), got bytes',
+        ),
+    ],
+    ids=['assigned', 'membership'],
+)
+def test_bytes_read_as_column_values_outside_a_plan_keep_their_refusal(build, expected):
     setup = 'df = volas.DataFrame({"a": list(range(n))})\ndef change(): pass'
-    assert outcome(setup, build) == \
-        'TypeError: bytes have no volas dtype; decode them to str, or pass a list of integers'
+    assert outcome(setup, build) == expected
 
 
 def test_a_half_precision_array_is_built_from_its_listed_cells():
@@ -388,7 +399,7 @@ def test_an_unsupported_kind_is_refused_before_another_column_is_built():
     # planning refuses it: the column before it, which no build accepts either, is never built
     setup = 'col = np.zeros(n, complex)\ndef change(): pass'
     assert outcome(setup, 'volas.DataFrame({"a": [1, "a", 2, 3, 4, 5], "b": col})') == \
-        'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
+        'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
 
 
 # -- reads past the admitted rows: refused at the first extra item ----------------------------
@@ -447,7 +458,72 @@ def test_an_assigned_sequence_yielding_past_its_length_is_refused_at_the_first_e
     assert outcome(setup, build, after='print("yielded", yielded)') == f'{more("sequence")}\nyielded {N + 1}'
 
 
-def test_a_sequence_without_a_length_is_still_read_where_one_column_is_built():
-    # assignment builds one column, admitted as its items are read
+def test_a_sequence_needs_a_length_before_a_single_column_is_built():
     setup = LENGTHLESS['sequence'] + '\ndf = volas.DataFrame({"a": list(range(n))})\ndef change(): pass'
-    assert outcome(setup, 'df.__setitem__("b", Col()) or df') == "built 6 {'a': 'int64', 'b': 'int64'}"
+    assert outcome(setup, 'df.__setitem__("b", Col()) or df', after='print(df.columns)') == f"{NO_LENGTH}\n['a']"
+    setup += '\nclass Sized(Col):\n    def __len__(self): return n'
+    assert outcome(setup, 'df.__setitem__("b", Sized()) or df', after='print(df["b"].to_list())') == (
+        "built 6 {'a': 'int64', 'b': 'int64'}\n[0, 1, 2, 3, 4, 5]"
+    )
+
+
+
+@pytest.mark.parametrize("storage", ["numpy", "arrow"])
+def test_bounded_construction_moves_the_admitted_column_to_its_final_holder(storage, host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    body = """
+        import numpy as np
+        from volas import DataFrame
+        values = np.arange(8_000, dtype=np.float64)
+        assert values.nbytes == 64_000
+        assert values.nbytes < cap == 98_304 < 2 * values.nbytes
+    """
+    if storage == "arrow":
+        body += """
+        import pyarrow as pa
+        values = pa.array(values)
+        """
+    body += """
+        frame = DataFrame({"x": values}, window=4_000, max_lookback=4_000)
+        assert frame.shape == (4_000, 1)
+        assert frame.iat[0, 0] == 4_000
+        assert frame.iat[-1, 0] == 7_999
+        assert frame.iloc[50:53, [0]]["x"].to_list() == [4050.0, 4051.0, 4052.0]
+        assert frame.loc[4_050:4_052, ["x"]]["x"].to_list() == [4050.0, 4051.0, 4052.0]
+    """
+    result = run_capped(body, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]
+
+
+def test_label_and_position_lists_share_the_ledger_with_their_gather(host_cap_library):
+    import os
+
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        import numpy as np
+        from volas import DataFrame
+
+        assert cap == 98_304
+        df = DataFrame({"close": np.arange(8000, dtype=np.float64)})
+        large = list(range(6999, -1, -1))
+        assert 56_000 < cap < 56_000 + 56_000
+        for indexer, column in ((df.iloc, 0), (df.loc, "close")):
+            for request in (large, range(6999, -1, -1)):
+                for selected in (slice(None), column):
+                    try:
+                        indexer[request, selected]
+                    except MemoryError:
+                        pass
+                    else:
+                        raise AssertionError("positions and output exceeded the peak cap")
+            rows = [725, 1, 4095]
+            assert indexer[rows, column].to_list() == [725.0, 1.0, 4095.0]
+            assert indexer[rows, :]["close"].to_list() == [725.0, 1.0, 4095.0]
+            assert indexer[725, column] == 725.0
+        assert df.shape == (8000, 1)
+        assert df.iat[7999, 0] == 7999.0
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]

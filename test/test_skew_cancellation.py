@@ -36,7 +36,7 @@ def test_skew_ordinary_cancellation_matches_fraction_across_entries(eps):
     expected3 = _exact_skew(xs3)
     df3 = DataFrame({'close': xs3})
     s3 = df3['close']
-    padded3 = DataFrame({'close': [float('nan')] * 297 + xs3})['close']
+    padded3 = DataFrame({'close': [None] * 297 + xs3})['close']
 
     results3 = {
         'series': s3.skew(),
@@ -73,8 +73,8 @@ def test_skew_ordinary_cancellation_matches_fraction_across_entries(eps):
 
 
 def test_expanding_skew_is_invariant_across_direct_rows_nan_boundary():
-    """A trailing NaN crossing DIRECT_ROWS=256 leaves the sample unchanged and must keep the exact skew."""
-    arr = [float('nan')] * 253 + [1.0, -1.0, 1e-16, float('nan')]
+    """A trailing NA crossing DIRECT_ROWS=256 leaves the sample unchanged and must keep the exact skew."""
+    arr = [None] * 253 + [1.0, -1.0, 1e-16, None]
     expected = _exact_skew([1.0, -1.0, 1e-16])
     df = DataFrame({'close': arr})
     series_exp = df['close'].expanding(min_periods=3).skew().to_list()
@@ -97,7 +97,7 @@ def test_skew_extreme_magnitudes_recover_through_cancellation(xs):
     expected = _exact_skew(xs)
     df = DataFrame({'close': xs})
     s = df['close']
-    padded = DataFrame({'close': [float('nan')] * 297 + xs})['close']
+    padded = DataFrame({'close': [None] * 297 + xs})['close']
     results = {
         'series': s.skew(),
         'frame_axis0': df.skew()['close'],

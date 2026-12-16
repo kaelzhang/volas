@@ -6,11 +6,10 @@
 //! dispatch, `lookback` and `stringify` read the same facts and never re-derive them.
 
 use std::borrow::Cow;
-
 use volas_time::TimeFrame;
-
-use crate::types::ArgValue;
-
+mod arg;
+pub(crate) use arg::number_token;
+pub use arg::{is_bare_command, ArgValue};
 /// A positional-argument default. `Required` means the argument has no default
 /// (the caller must supply it).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -173,6 +172,10 @@ const fn p2_req() -> Arg {
     Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(2) }
 }
 
+const fn min_req(min: usize) -> Arg {
+    Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(min) }
+}
+
 /// TA-Lib MA-type selector: 0 SMA, 1 EMA, 2 WMA, 3 DEMA, 4 TEMA, 5 TRIMA,
 /// 6 KAMA, 7 MAMA, 8 T3.
 const fn matype() -> Arg {
@@ -235,7 +238,7 @@ const fn session_minutes(n: usize) -> Arg {
 /// How a command's value at a row depends on the rows before it — the history class,
 /// one structural fact per bound output line, read by every consumer: the missing-row
 /// rule, the refresh's window recompute, resume dispatch and slice continuation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum History {
     /// A function of a fixed trailing window of its inputs whose computation carries
     /// nothing across windows: recomputing the window is exact.
@@ -244,34 +247,27 @@ pub enum History {
     /// series (a sliding sum, sum of squares, weighted sum, …): a refresh resumes it from
     /// the kernel's state rather than recomputing its last window.
     Accumulating,
+    /// A finite window whose values are counted from the history's start without
+    /// carrying a recursive state across windows.
+    Counted,
     /// Each value depends on every row before it (EMA / Wilder smoothing, cumulative
     /// lines, the Hilbert transform, SAR, …): it runs on the complete rows of its inputs
-    /// (see `volas_compute::missing`).
+    /// (see `volas_compute::resume`).
     Recursive,
 }
 
-/// How a class-3 line's history is kept by a frame that does not hold all of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Keep {
-    /// By the state its resume continues from: a checkpoint of that state replays it.
-    State,
-    /// By its window: its values are a function of a trailing window of its rows.
-    Window,
-}
+impl History {
+    pub fn class(self) -> u8 {
+        match self {
+            History::Window => 1,
+            History::Accumulating => 2,
+            History::Counted | History::Recursive => 3,
+        }
+    }
 
-/// A line's history class (how its value depends on the rows before it): class 1
-/// depends on a trailing window, class 2 on a running accumulator over a trailing window,
-/// class 3 on every row before — a recursion, a cumulative line or an unbounded count,
-/// with how it is kept. A bounded window computes a class-1 directive on request and the
-/// others only when declared.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HistoryClass {
-    /// Class 1.
-    Window,
-    /// Class 2.
-    Accumulator,
-    /// Class 3.
-    Recursion(Keep),
+    pub fn recursive(self) -> bool {
+        matches!(self, History::Recursive)
+    }
 }
 
 /// What continuing a cached column after new rows runs, beyond a recompute.
@@ -344,7 +340,7 @@ impl std::ops::Div<usize> for Rows {
 /// resume's, a recompute window's `2·(lookback + 1)`) is far inside `usize`.
 pub const MAX_LOOKBACK: usize = volas_core::MAX_ROWS;
 
-/// A command line's lookback (warm-up rows) from its bound arguments.
+/// A command line's lookback, the history margin derived from its bound arguments.
 pub type Lookback = fn(&[ArgValue]) -> Rows;
 
 /// The command a line runs as under its bound arguments, with that command's own
@@ -357,15 +353,6 @@ pub type RunsAs = fn(&[ArgValue]) -> Option<(&'static str, Vec<ArgValue>)>;
 enum LookbackRule {
     Of(Lookback),
     Fixed(usize),
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-enum CaptureLayout {
-    #[default]
-    Default,
-    Empty,
-    Sma,
-    TypedSma(usize),
 }
 
 /// The metadata of one output line — a command and its canonical sub-command: its
@@ -387,13 +374,17 @@ pub struct CommandSpec {
     reads_past: bool,
     resume_before: usize,
     resume_inputs: Option<Lookback>,
-    /// A count over its window (`increase`): class 3, kept by its window.
-    counted: bool,
     resume: Resume,
     projected_difference: bool,
-    window_operand: bool,
-    recovery_window: bool,
-    capture_layout: CaptureLayout,
+    /// Fixed position-clock window (ignores `Clock::Observations`).
+    position_clock: bool,
+    packed_window: bool,
+    packed_ma: bool,
+    bounded_batch: bool,
+    output_dtype: volas_core::DType,
+    native_operands: bool,
+    /// Subset of `series` slots actually read by this sub-command (`None` = all slots).
+    read_slots: Option<(u8, std::num::NonZeroU8)>,
     /// The recursive command a line runs as under the given arguments, with its
     /// arguments — `ma` at a recursive MA type is exactly that average's command.
     runs_as: Option<RunsAs>,
@@ -416,12 +407,15 @@ impl CommandSpec {
             reads_past: false,
             resume_before: 0,
             resume_inputs: None,
-            counted: false,
             resume: Resume::Recompute,
             projected_difference: false,
-            window_operand: false,
-            recovery_window: false,
-            capture_layout: CaptureLayout::Default,
+            position_clock: false,
+            packed_window: false,
+            packed_ma: false,
+            bounded_batch: false,
+            output_dtype: volas_core::DType::F64,
+            native_operands: false,
+            read_slots: None,
             runs_as: None,
         }
     }
@@ -474,7 +468,7 @@ impl CommandSpec {
 
     /// A count over its window: class 3, kept by its window.
     pub(crate) fn counted(mut self) -> Self {
-        self.counted = true;
+        self.history = HistoryRule::Fixed(History::Counted);
         self
     }
 
@@ -496,52 +490,14 @@ impl CommandSpec {
         self
     }
 
-    /// As an operand this line is evaluated over its consumer's retained window.
-    fn window_operand(mut self) -> Self {
-        self.window_operand = true;
-        self
-    }
-
-    fn recovery_window(mut self) -> Self {
-        self.recovery_window = true;
-        self
-    }
-
-    fn capture_layout(mut self, layout: CaptureLayout) -> Self {
-        self.capture_layout = layout;
-        self
-    }
-
     pub(crate) fn projects_difference(&self, args: &[ArgValue]) -> bool {
         self.projected_difference && match self.history {
             HistoryRule::Averages(slots, _) => slots.iter().all(|&(period, matype)| {
-                volas_compute::raw::indicators::MaStage::new(args[period].as_usize(), args[matype].as_usize())
+                volas_compute::metadata::MaStage::new(args[period].as_usize(), args[matype].as_usize())
                     .is_some_and(|stage| stage.reach() != 0)
             }),
             HistoryRule::Fixed(_) => true,
         }
-    }
-
-    pub(crate) fn keeps_chain_state(&self, args: &[ArgValue]) -> bool {
-        !self.window_operand && self.resume(args) != Resume::Recompute
-    }
-
-    pub(crate) fn uses_recovery_window(&self) -> bool {
-        self.recovery_window
-    }
-
-    pub(crate) fn captures_empty_kernel(&self) -> bool {
-        matches!(self.capture_layout, CaptureLayout::Empty)
-    }
-
-    pub(crate) fn sma_capture_period(&self, args: &[ArgValue]) -> Option<usize> {
-        match self.capture_layout {
-            CaptureLayout::Sma => {}
-            CaptureLayout::TypedSma(slot) if args[slot].as_usize() == 0 => {}
-            _ => return None,
-        }
-        let period = args[0].as_usize();
-        (period > 1).then_some(period)
     }
 
     /// Under some arguments it runs as another (recursive) command.
@@ -550,31 +506,93 @@ impl CommandSpec {
         self
     }
 
+    /// Its finite window always counts physical row positions.
+    pub(crate) fn position_clock(mut self) -> Self {
+        self.position_clock = true;
+        self
+    }
+
+    /// An exact comparison or truth operation over native inputs.
+    pub(crate) fn native_boolean(mut self) -> Self {
+        self.native_operands = true;
+        self.output_dtype = volas_core::DType::Bool;
+        self
+    }
+
+    pub(crate) fn output_dtype(&self) -> volas_core::DType {
+        self.output_dtype
+    }
+
+    /// Precision admission covers every declared Float64 input, including slots
+    /// whose values do not participate in this output's window.
+    pub(crate) fn precision_slots(&self) -> std::ops::Range<usize> {
+        0..if self.native_operands { 0 } else { self.series.len() }
+    }
+
+    /// Declare the subset of `series` slots read by this sub-command.
+    pub(crate) fn read_slots(mut self, slots: std::ops::Range<usize>) -> Self {
+        let start = u8::try_from(slots.start).expect("slot index fits u8");
+        let end = std::num::NonZeroU8::new(u8::try_from(slots.end).expect("slot end fits u8"))
+            .expect("read_slots range is non-empty");
+        self.read_slots = Some((start, end));
+        self
+    }
+
+    pub(crate) fn bounded_batch(mut self) -> Self {
+        self.bounded_batch = true;
+        self
+    }
+
+    pub(crate) fn has_bounded_batch(&self) -> bool {
+        self.bounded_batch
+    }
+
+    pub(crate) fn packed_window(mut self) -> Self {
+        self.packed_window = true;
+        self
+    }
+
+    pub(crate) fn packed_ma(mut self) -> Self {
+        self.packed_ma = true;
+        self
+    }
+
+    /// Whether a batch output is exact from the trailing participating inputs.
+    pub(crate) fn bounded_window(&self, args: &[ArgValue]) -> bool {
+        use volas_compute::resume::MaKind;
+
+        let history = self.history(args);
+        history != History::Recursive && (self.has_bounded_batch()
+            || self.packed_window
+            || self.packed_ma && matches!(
+                MaKind::from_matype(volas_compute::generic_ma_type(args[0].as_usize(), args[1].as_usize())),
+                Some(MaKind::Finite(_)),
+            )
+            || history == History::Window
+                && (self.emits_position() || self.uses_position_clock() || self.lookback_of(args) == 0))
+    }
+
+    pub(crate) fn uses_position_clock(&self) -> bool {
+        self.position_clock
+    }
+
+    pub(crate) fn read_slots_range(&self) -> std::ops::Range<usize> {
+        match self.read_slots {
+            Some((start, end)) => usize::from(start)..usize::from(end.get()),
+            None => 0..self.series.len(),
+        }
+    }
+
     /// The history class under the bound arguments `args`.
     pub fn history(&self, args: &[ArgValue]) -> History {
         match self.history {
             HistoryRule::Fixed(h) => h,
             HistoryRule::Averages(slots, otherwise) => {
                 let recursive = slots.iter().any(|&(p, m)| {
-                    volas_compute::raw::indicators::is_recursive_generic_ma(args[p].as_usize(), args[m].as_usize())
+                    volas_compute::metadata::is_recursive_generic_ma(args[p].as_usize(), args[m].as_usize())
                 });
                 if recursive { History::Recursive } else { otherwise }
             }
-        }
-    }
-
-    /// The history class under the bound arguments `args` ([`HistoryClass`]): a
-    /// count over its window is class 3 kept by its window; a recursion is class 3, kept
-    /// by its continuation state; a running accumulator class 2;
-    /// a pure window class 1.
-    pub fn history_class(&self, args: &[ArgValue]) -> HistoryClass {
-        if self.counted {
-            return HistoryClass::Recursion(Keep::Window);
-        }
-        match self.history(args) {
-            History::Recursive => HistoryClass::Recursion(Keep::State),
-            History::Accumulating => HistoryClass::Accumulator,
-            History::Window => HistoryClass::Window,
         }
     }
 
@@ -587,7 +605,7 @@ impl CommandSpec {
         )
     }
 
-    /// The lookback under the bound arguments `args`: the rows before its first value.
+    /// The retained history margin under the bound arguments `args`.
     pub fn lookback_of(&self, args: &[ArgValue]) -> usize {
         match self.lookback {
             LookbackRule::Of(f) => f(args).0,
@@ -649,313 +667,10 @@ impl CommandSpec {
     }
 }
 
-/// Canonicalize a sub-command alias (e.g. `macd.dif` -> main, `boll.u` ->
-/// `upper`). Returns the canonical sub, or `None` for the main command.
-pub fn canon_sub<'a>(name: &str, sub: Option<&'a str>) -> Option<Cow<'a, str>> {
-    let sub = sub.map(ascii_lowercase);
-    match (name, sub.as_deref()) {
-        ("macd" | "macdext" | "macdfix", None | Some("dif")) => None,
-        ("macd" | "macdext" | "macdfix", Some("s" | "signal" | "dea")) => Some("signal".into()),
-        ("macd" | "macdext" | "macdfix", Some("h" | "histogram" | "macd")) => {
-            Some("histogram".into())
-        }
-        ("aroon", Some("u" | "up")) => Some("up".into()),
-        ("aroon", Some("d" | "down")) => Some("down".into()),
-        ("stoch", Some("k" | "slowk")) => Some("k".into()),
-        ("stoch", Some("d" | "slowd")) => Some("d".into()),
-        ("stochf", Some("k" | "fastk")) => Some("k".into()),
-        ("stochf", Some("d" | "fastd")) => Some("d".into()),
-        ("stochrsi", Some("k" | "fastk")) => Some("k".into()),
-        ("stochrsi", Some("d" | "fastd")) => Some("d".into()),
-        ("boll" | "donchian", None | Some("middle" | "m")) => None,
-        ("boll" | "donchian", Some("u" | "upper")) => Some("upper".into()),
-        ("boll" | "donchian", Some("l" | "lower")) => Some("lower".into()),
-        ("accbands", None | Some("middle" | "m")) => None,
-        ("accbands", Some("u" | "upper")) => Some("upper".into()),
-        ("accbands", Some("l" | "lower")) => Some("lower".into()),
-        // Hilbert multi-output lines: primary line is the main command.
-        ("ht_phasor", None | Some("i" | "inphase")) => None,
-        ("ht_phasor", Some("q" | "quad" | "quadrature")) => Some("quadrature".into()),
-        ("ht_sine", None | Some("sine")) => None,
-        ("ht_sine", Some("lead" | "leadsine")) => Some("leadsine".into()),
-        ("mama", None | Some("mama")) => None,
-        ("mama", Some("fama")) => Some("fama".into()),
-        // DMA (China 平行线差): the DDD difference line is the main command; AMA is its signal.
-        ("dma", None | Some("ddd")) => None,
-        ("dma", Some("ama")) => Some("ama".into()),
-        // Vortex has no primary line — both outputs are required sub-commands.
-        ("vortex", Some("p" | "plus")) => Some("plus".into()),
-        ("vortex", Some("m" | "minus")) => Some("minus".into()),
-        // Keltner: middle line (main) plus upper / lower bands.
-        ("keltner", None | Some("middle" | "m")) => None,
-        ("keltner", Some("u" | "upper")) => Some("upper".into()),
-        ("keltner", Some("l" | "lower")) => Some("lower".into()),
-        // Pivot Points: the pivot itself is the main line; the R/S levels are sub-commands.
-        ("pivot_points", None | Some("p" | "pp")) => None,
-        // Ichimoku: five required lines, no primary — accept the English aliases too.
-        ("ichimoku", Some("tenkan" | "conversion")) => Some("tenkan".into()),
-        ("ichimoku", Some("kijun" | "base")) => Some("kijun".into()),
-        ("ichimoku", Some("senkou_a" | "span_a")) => Some("senkou_a".into()),
-        ("ichimoku", Some("senkou_b" | "span_b")) => Some("senkou_b".into()),
-        ("ichimoku", Some("chikou" | "lagging")) => Some("chikou".into()),
-        // Supertrend: the trailing line is the main output; `.direction` gives the +1/−1 trend.
-        ("supertrend", None | Some("line")) => None,
-        ("supertrend", Some("direction" | "trend" | "d")) => Some("direction".into()),
-        _ => sub,
-    }
-}
+mod validation;
 
-/// Every command name (the indicator vocabulary), as an enumerable list — the
-/// single source `is_command` checks against and `scripts/count_indicators.py`
-/// derives the documented indicator count from, so README / INDICATORS.md never
-/// drift from the actual command set.
-pub const COMMANDS: &[&str] = &[
-    "ma", "ema", "smma", "apo", "ppo", "macdext", "macdfix", "wma", "dema", "tema",
-    "trima", "t3", "kama", "mavp", "sar", "sarext", "accbands", "macd", "boll", "bbw",
-    "rsv", "kdj", "rsi", "bbi", "psy", "pvt", "nvi", "pvi", "dpo", "cmf",
-    "chop", "kst", "emv", "mass_index", "efi", "tsi", "crsi", "bias", "dma", "vortex",
-    "brar", "vr", "coppock", "relative_vigor", "dkx", "wvad", "cdp", "mike", "keltner",
-    "stoch_momentum", "ttm_squeeze", "pivot_points", "ichimoku", "wad", "asi", "supertrend",
-    "tr", "atr", "llv", "hhv", "donchian", "hv", "increase", "style", "repeat", "change",
-    "mom", "roc", "rocp", "rocr", "rocr100", "willr", "cmo", "cci", "trix", "imi", "mfi",
-    "ultosc", "stoch", "stochf", "stochrsi", "plus_dm", "minus_dm", "plus_di", "minus_di",
-    "dx", "adx", "adxr", "aroon", "aroonosc", "sum", "maxindex", "minindex", "minmax",
-    "minmaxindex", "natr", "bop", "midpoint", "midprice", "linearreg", "linearreg_slope",
-    "linearreg_intercept", "linearreg_angle", "tsf", "var", "stddev", "correl", "beta",
-    "median", "quantile", "rank", "skew", "kurt", "sem",
-    "vwma", "alma", "hma", "swma", "cog", "dev", "rci", "iii", "kcw", "mode",
-    "pivothigh", "pivotlow",
-    "obv", "ad", "adosc", "avgprice", "medprice", "typprice", "wclprice", "ht_dcperiod",
-    "ht_dcphase", "ht_phasor", "ht_sine", "ht_trendline", "ht_trendmode", "mama",
-];
-
-/// Whether `name` is a known command (regardless of sub-command).
-pub fn is_command(name: &str) -> bool {
-    COMMANDS.contains(&name)
-}
-
-/// Canonicalize a command name: case-insensitive, with `cdl` aliased to the
-/// `style` candlestick namespace. Borrows for the common already-lowercase case
-/// (every built-in name), so binding an ordinary command costs no allocation.
-pub fn normalize(name: &str) -> Cow<'_, str> {
-    if name.eq_ignore_ascii_case("cdl") {
-        Cow::Borrowed("style")
-    } else {
-        ascii_lowercase(name)
-    }
-}
-
-fn ascii_lowercase(token: &str) -> Cow<'_, str> {
-    if token.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(token.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(token)
-    }
-}
+pub use validation::{COMMANDS, canon_sub, is_command, normalize};
 
 mod table;
 
-pub use table::command_spec;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Every output line: each command with no sub-command and with every sub-command
-    /// token the table names.
-    fn every_line() -> Vec<(String, Option<String>, CommandSpec)> {
-        let src = include_str!("table.rs");
-        let mut tokens: Vec<String> = Vec::new();
-        for part in src.split('"').skip(1).step_by(2) {
-            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
-                tokens.push(part.to_string());
-            }
-        }
-        let mut out = Vec::new();
-        for &c in COMMANDS {
-            for sub in std::iter::once(None).chain(tokens.iter().map(|t| Some(t.clone()))) {
-                if let Some(spec) = command_spec(c, sub.as_deref()) {
-                    if !out.iter().any(|(n, s, _): &(String, Option<String>, CommandSpec)| n == c && *s == sub) {
-                        out.push((c.to_string(), sub, spec));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// The bound default arguments of a line (a required argument at its bound's
-    /// minimum).
-    fn defaults(spec: &CommandSpec) -> Vec<ArgValue> {
-        spec.args
-            .iter()
-            .map(|a| {
-                a.default.value().unwrap_or_else(|| match a.bound {
-                    ArgBound::IntMin(m) | ArgBound::IntRange(m, _) => ArgValue::Usize(m.max(2)),
-                    _ => unreachable!("every required argument is an integer"), // LCOV_EXCL_LINE
-                })
-            })
-            .collect()
-    }
-
-    /// A recursive line never emits a row position: the missing-row rule maps its
-    /// outputs back by row, which a position-valued output would not survive. And every
-    /// line's facts hold together: a position output, a resume that reads past the
-    /// lookback, a resume of the class it declares.
-    #[test]
-    fn the_line_facts_hold_together() {
-        let lines = every_line();
-        assert!(lines.len() > 150, "{}", lines.len());
-        let mut recursive = 0;
-        for (name, sub, spec) in &lines {
-            let args = defaults(spec);
-            let history = spec.history(&args);
-            recursive += usize::from(history == History::Recursive);
-            assert!(!(history == History::Recursive && spec.emits_position()), "{name}.{sub:?}");
-            if spec.accumulates() || spec.emits_position() {
-                assert!(spec.reads_past(), "{name}.{sub:?}");
-            }
-            // a line that steps is recursive or carries a running state, or a formula of
-            // its own row (the stateless price transforms and the momentum family)
-            let _ = spec.lookback_of(&args);
-            if spec.resume(&args) == Resume::Rows {
-                assert!(history == History::Recursive || spec.accumulates() || spec.emits_position(), "{name}.{sub:?}");
-            }
-        }
-        assert!(recursive >= 47, "{recursive}");
-    }
-
-    /// The history class is the bound sub-line's: `stochf.k` is a pure window whatever
-    /// its unused D-line type, `stoch.k` reads only its %K smoothing, and a generic
-    /// average decides by its own (period, type).
-    #[test]
-    fn the_history_class_is_the_lines() {
-        let u = ArgValue::Usize;
-        let k = command_spec("stochf", Some("k")).unwrap();
-        assert_eq!(k.history(&[u(5), u(3), u(1)]), History::Window);
-        let d = command_spec("stochf", Some("d")).unwrap();
-        assert_eq!(d.history(&[u(5), u(3), u(1)]), History::Recursive);
-        assert_eq!(d.history(&[u(5), u(3), u(0)]), History::Accumulating);
-        let sk = command_spec("stoch", Some("k")).unwrap();
-        assert_eq!(sk.history(&[u(5), u(3), u(0), u(3), u(1)]), History::Accumulating);
-        let sd = command_spec("stoch", Some("d")).unwrap();
-        assert_eq!(sd.history(&[u(5), u(3), u(0), u(3), u(1)]), History::Recursive);
-        let ma = command_spec("ma", None).unwrap();
-        assert_eq!(ma.history(&[u(5), u(1)]), History::Recursive);
-        assert_eq!(ma.history(&[u(1), u(1)]), History::Accumulating); // period 1: the identity
-        assert_eq!(ma.resume(&[u(5), u(7)]), Resume::Step); // MAMA can step once seeded
-        assert_eq!(ma.resume(&[u(5), u(1)]), Resume::Step); // EMA steps
-        assert_eq!(ma.runs_as_command(&[u(5), u(0)]), None);
-        let apo = command_spec("apo", None).unwrap();
-        assert_eq!(apo.resume(&[u(2), u(3), u(1)]), Resume::Rows);
-        let srd = command_spec("stochrsi", Some("d")).unwrap();
-        assert_eq!(srd.resume(&[u(14), u(5), u(3), u(0)]), Resume::Rows);
-        assert_eq!(srd.resume(&[u(14), u(5), u(3), u(2)]), Resume::Rows);
-    }
-
-    #[test]
-    fn the_spec_reports_the_bound_composite_row_kernel() {
-        for (name, sub, args, expected) in [
-            ("apo", None, &[2, 6, 0][..], Resume::Step),
-            ("apo", None, &[1, 1, 1][..], Resume::Step),
-            ("apo", None, &[2, 6, 1][..], Resume::Rows),
-            ("ppo", None, &[2, 6, 0][..], Resume::Rows),
-            ("macdext", None, &[2, 0, 6, 5][..], Resume::Step),
-            ("macdext", Some("signal"), &[2, 0, 6, 5, 3, 1][..], Resume::Rows),
-            ("macdext", Some("histogram"), &[2, 0, 6, 5, 3, 2][..], Resume::Step),
-            ("dma", Some("ama"), &[2, 6, 3][..], Resume::Step),
-        ] {
-            let spec = command_spec(name, sub).unwrap();
-            let args: Vec<_> = args.iter().copied().map(ArgValue::Usize).collect();
-            assert_eq!(spec.resume(&args), expected, "{name}.{sub:?} {args:?}");
-        }
-    }
-
-    /// A bare name is usable when every argument and every input has a default.
-    #[test]
-    fn bare_usability() {
-        assert!(command_spec("obv", None).unwrap().usable_bare());
-        assert!(command_spec("boll", None).unwrap().usable_bare());
-        assert!(!command_spec("ema", None).unwrap().usable_bare()); // required period
-        assert!(!command_spec("repeat", None).unwrap().usable_bare()); // required operand
-        assert!(!command_spec("correl", None).unwrap().usable_bare());
-    }
-
-    /// Each argument constructor pairs its default with its kind's bound. (The table
-    /// evaluates them at compile time; this checks the pairing itself.)
-    #[test]
-    fn argument_constructors_pair_default_and_bound() {
-        use ArgBound as B;
-        use ArgDefault as D;
-        let arg = |default, bound| Arg { default, bound };
-        assert_eq!(p(3), arg(D::Int(3), B::IntMin(1)));
-        assert_eq!(p_req(), arg(D::Required, B::IntMin(1)));
-        assert_eq!(p2(4), arg(D::Int(4), B::IntMin(2)));
-        assert_eq!(p2_req(), arg(D::Required, B::IntMin(2)));
-        assert_eq!(matype(), arg(D::Int(0), B::IntRange(0, 8)));
-        assert_eq!(prange_req(), arg(D::Required, B::IntRange(1, 100_000)));
-        assert_eq!(mult(2.0), arg(D::Float(2.0), B::Finite));
-        assert_eq!(fmin(0.5, 0.0), arg(D::Float(0.5), B::FloatMin(0.0)));
-        assert_eq!(fgt(3.0, 0.0), arg(D::Float(3.0), B::FloatGt(0.0)));
-        assert_eq!(frange(0.7, 0.0, 1.0), arg(D::Float(0.7), B::FloatRange(0.0, 1.0)));
-        assert_eq!(i64min(252, 1), arg(D::I64(252), B::I64Min(1)));
-        assert_eq!(one_of(1, &[-1, 1]), arg(D::I64(1), B::OneOfI64(&[-1, 1])));
-        assert_eq!(time_frame(TimeFrame::Day1), arg(D::TimeFrame(TimeFrame::Day1), B::TimeFrame));
-        assert_eq!(session_minutes(1440), arg(D::Int(1440), B::IntRange(1, 1440)));
-    }
-
-    #[test]
-    fn arg_default_value_per_kind() {
-        assert_eq!(ArgDefault::Required.value(), None);
-        assert_eq!(ArgDefault::Int(12).value(), Some(ArgValue::Usize(12)));
-        assert_eq!(ArgDefault::Float(2.5).value(), Some(ArgValue::F64(2.5)));
-        assert_eq!(ArgDefault::I64(-1).value(), Some(ArgValue::I64(-1)));
-        assert_eq!(
-            ArgDefault::TimeFrame(TimeFrame::Min15).value(),
-            Some(ArgValue::TimeFrame(TimeFrame::Min15))
-        );
-    }
-
-    #[test]
-    fn arg_bound_bind_per_kind() {
-        // Each kind parses once into its typed value, rejecting out-of-domain tokens.
-        // IntMin: the period rule (>= 1) and the second-moment rule (>= 2).
-        assert_eq!(ArgBound::IntMin(1).bind("1"), Ok(ArgValue::Usize(1)));
-        assert!(ArgBound::IntMin(1).bind("0").is_err());
-        assert!(ArgBound::IntMin(1).bind("-3").is_err()); // not a usize
-        assert!(ArgBound::IntMin(1).bind("abc").is_err());
-        assert!(ArgBound::IntMin(2).bind("2").is_ok());
-        assert!(ArgBound::IntMin(2).bind("1").is_err());
-        // IntRange: matype selector / mavp period ceiling.
-        assert_eq!(ArgBound::IntRange(0, 8).bind("0"), Ok(ArgValue::Usize(0)));
-        assert!(ArgBound::IntRange(0, 8).bind("8").is_ok());
-        assert!(ArgBound::IntRange(0, 8).bind("9").is_err());
-        // OneOfI64: increase's ±1 direction.
-        assert_eq!(ArgBound::OneOfI64(&[-1, 1]).bind("-1"), Ok(ArgValue::I64(-1)));
-        assert!(ArgBound::OneOfI64(&[-1, 1]).bind("0").is_err());
-        assert!(ArgBound::OneOfI64(&[-1, 1]).bind("x").is_err());
-        // I64Min: hv trading days.
-        assert_eq!(ArgBound::I64Min(1).bind("252"), Ok(ArgValue::I64(252)));
-        assert!(ArgBound::I64Min(1).bind("0").is_err());
-        // Finite: multipliers take any sign but never NaN / inf.
-        assert_eq!(ArgBound::Finite.bind("-2.5"), Ok(ArgValue::F64(-2.5)));
-        assert!(ArgBound::Finite.bind("nan").is_err());
-        assert!(ArgBound::Finite.bind("inf").is_err());
-        // FloatMin / FloatGt: SAR acceleration (>= 0) vs ASI divisor (> 0).
-        assert_eq!(ArgBound::FloatMin(0.0).bind("0"), Ok(ArgValue::F64(0.0)));
-        assert!(ArgBound::FloatMin(0.0).bind("-0.1").is_err());
-        assert!(ArgBound::FloatGt(0.0).bind("0.5").is_ok());
-        assert!(ArgBound::FloatGt(0.0).bind("0").is_err());
-        // FloatRange: T3 vfactor / KDJ seed / MAMA limits.
-        assert_eq!(ArgBound::FloatRange(0.0, 1.0).bind("0.7"), Ok(ArgValue::F64(0.7)));
-        assert!(ArgBound::FloatRange(0.0, 1.0).bind("1.5").is_err());
-        assert!(ArgBound::FloatRange(0.0, 100.0).bind("150").is_err());
-        // TimeFrame: the TimeFrame labels only (no rounding of seconds, no panic on a
-        // multibyte character).
-        assert_eq!(ArgBound::TimeFrame.bind("1d"), Ok(ArgValue::TimeFrame(TimeFrame::Day1)));
-        assert_eq!(ArgBound::TimeFrame.bind("1W"), Ok(ArgValue::TimeFrame(TimeFrame::Week1)));
-        for bad in ["30s", "10m", "0m", "5x", "xm", "1\u{e9}", ""] {
-            assert!(ArgBound::TimeFrame.bind(bad).is_err(), "{bad:?}");
-        }
-    }
-}
+pub use table::{canonical_outputs, command_spec};

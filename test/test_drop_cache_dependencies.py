@@ -3,7 +3,7 @@ import pickle
 import numpy as np
 import pytest
 
-from volas import DataFrame
+from volas import DataFrame, NA
 
 
 @pytest.mark.parametrize('kind', ['plain', 'slice', 'window', 'time_frame'])
@@ -31,7 +31,7 @@ def test_drop_input_pickles_values_and_keeps_an_unrelated_cache_live(kind):
     else:
         result.append({'open': 8.})
     result.fulfill()
-    assert np.isnan(result['ema:3'].iloc[-1])
+    assert result['ema:3'].iloc[-1] is NA
     assert result['ema:3@open'].iloc[-1] == 6.
     assert df.is_computed('ema:3') and df['close'].iloc[-1] == 30.
 
@@ -46,7 +46,7 @@ def test_reinserting_a_dropped_input_cannot_resume_the_old_cache():
 
     # The retained data column owns the name and receives a missing cell. Removing
     # it frees the name to compute with the replacement seed of 200 and new bar.
-    assert np.isnan(result['ema:3'].iloc[-1])
+    assert result['ema:3'].iloc[-1] is NA
     assert np.isnan(result.exec('ema:3')[-1])
     assert result.drop(['ema:3'], axis=1).exec('ema:3')[-1] == 300.
 

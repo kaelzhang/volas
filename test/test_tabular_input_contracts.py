@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from test.test_arrow_import_budget import _stream_directory_bytes
+
 import volas
 
 
@@ -86,11 +88,8 @@ def test_arrow_array_with_null_is_a_dict_column(value, arrow_dtype, dtype):
     pa = pytest.importorskip("pyarrow")
     col = volas.DataFrame({"x": pa.array([value, None], type=pa.type_for_alias(arrow_dtype))})["x"]
     assert col.dtype == dtype
-    if dtype == "float64":
-        assert col.to_list()[0] == value
-        assert np.isnan(col.to_list()[1])
-    else:
-        assert col.to_list() == [value, volas.NA]
+    assert col.to_list() == [value, volas.NA]
+    assert col.isna().to_list() == [False, True]
 
 
 @pytest.mark.parametrize("values", [pd.array([1, None], dtype="Int64"), [1, pd.NA]])
@@ -178,9 +177,11 @@ def test_pandas_object_numpy_nan_is_missing_before_column_inference():
 def test_arrow_chunked_series_obeys_the_import_budget():
     pa = pytest.importorskip("pyarrow")
     chunks = pa.chunked_array([[1.0], [2.0]])
-    with pytest.raises(ValueError, match="max_bytes=15"):
-        volas.Series.from_arrow(chunks, max_bytes=15)
-    assert volas.Series.from_arrow(chunks, max_bytes=16).to_list() == [1.0, 2.0]
+    word = np.dtype(np.intp).itemsize
+    peak = 16 + _stream_directory_bytes(1, 2, name_bytes=len("values")) - (3 * word + len("values"))
+    with pytest.raises(ValueError, match=f"would materialize {peak} bytes, over max_bytes={peak - 1}"):
+        volas.Series.from_arrow(chunks, max_bytes=peak - 1)
+    assert volas.Series.from_arrow(chunks, max_bytes=peak).to_list() == [1.0, 2.0]
 
 
 def test_a_missing_int32_label_is_rejected():

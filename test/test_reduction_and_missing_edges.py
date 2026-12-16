@@ -88,8 +88,9 @@ def test_logical_operators_keep_documented_truth_conversion_and_kleene_missing()
     with pytest.raises(TypeError, match='^bitwise operands require boolean or integer dtype$'):
         ~frame['s']
     assert (frame['x'] & 1).to_list() == [0, 0, volas.NA]
-    with pytest.raises(TypeError, match='^bitwise operands require boolean or integer dtype$'):
+    with pytest.raises(ValueError, match='The truth value of a Series is ambiguous'):
         bool(frame['s'].iloc[:1])
+    assert bool(frame['s'].iloc[0])
 
 
 @pytest.mark.parametrize('values,expected', [([True], [True, False]), ([0, True], [True, True]), ([0.0, True], [True, True])])
@@ -135,9 +136,14 @@ def test_datetime_conversion_reads_nat_text_with_or_without_an_explicit_format(f
 
 def test_csv_declared_datetime_reads_nat_text(tmp_path):
     path = tmp_path / 'dates.csv'
-    path.write_text('t\n2024-01-01\nNaT\n')
+    path.write_text('t\n2024-01-01\nNaT\nnAt\n')
     stamp = volas.Timestamp('2024-01-01', tz='UTC')
-    assert volas.read_csv(path, parse_dates=['t'])['t'].to_list() == [stamp, volas.NA]
+    assert volas.read_csv(path, parse_dates=['t'])['t'].to_list() == [stamp, volas.NA, volas.NA]
+    assert volas.read_csv(path, parse_dates=['t'], keep_default_na=False)['t'].to_list() == [
+        stamp,
+        volas.NA,
+        volas.NA,
+    ]
 
 
 def test_datetime_cell_text_nat_can_be_written_and_used_as_a_replacement_key():
@@ -151,11 +157,13 @@ def test_datetime_cell_text_nat_can_be_written_and_used_as_a_replacement_key():
         volas.Timestamp('NaT')
 
 
-def test_datetime_comparison_rejects_nat_text_as_a_missing_operand():
+def test_datetime_comparison_with_nat_text_returns_nullable_na():
     series = volas.DataFrame({'t': [volas.Timestamp('2024-01-01')]})['t']
     assert operator.eq(series, '2024-01-01').to_list() == [True]
-    with pytest.raises(TypeError, match='cannot compare with a missing value'):
-        operator.eq(series, 'NaT')
+    for op in (operator.eq, operator.ne, operator.lt):
+        result = op(series, 'NaT')
+        assert result.dtype == 'bool'
+        assert result.to_list() == [volas.NA]
 
 
 @pytest.mark.parametrize('first,second', [
@@ -163,10 +171,16 @@ def test_datetime_comparison_rejects_nat_text_as_a_missing_operand():
     (np.float64('nan'), volas.Timestamp('2024-01-01', tz='UTC')),
     (pd.NaT, np.float32('nan')),
 ])
-def test_nan_does_not_displace_datetime_list_inference(first, second):
-    series = volas.DataFrame({'t': [first, second]})['t']
-    assert series.dtype == 'datetime64[ns]'
+def test_valid_nan_cannot_populate_a_datetime_column(first, second):
+    values = [first, second]
+    if not any(isinstance(x, volas.Timestamp) for x in values):
+        values.append(volas.Timestamp('2024-01-01', tz='UTC'))
+    with pytest.raises(TypeError):
+        volas.DataFrame({'t': values})
     expected = [x if isinstance(x, volas.Timestamp) else volas.NA for x in (first, second)]
+    source = [x if isinstance(x, volas.Timestamp) else pd.NaT for x in (first, second)]
+    series = volas.DataFrame({'t': source})['t']
+    assert series.dtype == 'datetime64[ns]'
     assert series.to_list() == expected
 
 
@@ -181,9 +195,84 @@ def test_isin_matches_missing_cells_when_the_probe_contains_a_missing_value(valu
     assert frame.isin([probe])['x'].to_list() == [False, True]
 
 
+def test_isin_distinguishes_a_nan_key_from_a_missing_key():
+    frame = volas.DataFrame({'x': [1.0, None, np.nan]})
+    for probe, expected in [(volas.NA, [False, True, False]), (np.nan, [False, False, True])]:
+        assert frame['x'].isin([probe]).to_list() == expected
+        assert frame.isin([probe])['x'].to_list() == expected
+
+
 def test_frame_describe_includes_the_same_numeric_bool_summary_as_series():
     frame = volas.DataFrame({'b': [True, False]})
     actual = frame.describe()
     assert actual.shape == (8, 1)
     assert actual['b'].to_list() == frame['b'].describe().to_list()
     assert actual['b'].loc['mean'] == 0.5
+
+
+@pytest.mark.parametrize('operation,values', [
+    ('var', [np.nan]),
+    ('std', [np.nan]),
+    ('sem', [np.nan]),
+    ('skew', [np.nan, 2.0]),
+    ('kurt', [3.0, None, np.nan, 1.0]),
+])
+def test_a_valid_nan_precedes_the_statistic_sample_minimum(operation, values):
+    frame = volas.DataFrame({'x': values})
+    series = getattr(frame['x'], operation)
+    columns = getattr(frame, operation)
+
+    assert np.isnan(series())
+    assert np.isnan(columns(axis=None))
+    result = columns()
+    assert result.isna().to_list() == [False]
+    assert result.isnan().to_list() == [True]
+
+    for opts in (
+        {'min_count': len(values) + 1},
+        {'min_count': len(values) + 1, 'nan_policy': 'raise'},
+        {'nan_policy': 'omit'},
+    ):
+        assert series(**opts) is volas.NA
+        assert columns(axis=None, **opts) is volas.NA
+        assert columns(**opts).isna().to_list() == [True]
+
+    if None in values:
+        assert series(skipna=False) is volas.NA
+        assert columns(axis=None, skipna=False) is volas.NA
+        assert columns(skipna=False).isna().to_list() == [True]
+
+    for reduce in (series, columns, lambda **opts: columns(axis=None, **opts)):
+        with pytest.raises(ValueError, match='reduction input contains NaN'):
+            reduce(nan_policy='raise')
+
+
+@pytest.mark.parametrize('operation', ['corr', 'cov'])
+def test_a_single_nan_pair_propagates_as_valid_nan(operation):
+    frame = volas.DataFrame({'x': [np.nan], 'y': [4.0]})
+    pair = getattr(frame['x'], operation)
+    matrix = getattr(frame, operation)
+
+    assert np.isnan(pair(frame['y']))
+    assert matrix()['x'].isna().to_list() == [False, False]
+    assert matrix()['x'].isnan().to_list() == [True, True]
+    assert matrix()['y'].isna().to_list() == [False, True]
+    assert matrix()['y'].isnan().to_list() == [True, False]
+    for opts in ({'min_count': 2}, {'min_count': 2, 'nan_policy': 'raise'}, {'nan_policy': 'omit'}):
+        assert pair(frame['y'], **opts) is volas.NA
+        assert matrix(**opts)['x'].isna().to_list() == [True, True]
+    with pytest.raises(ValueError, match='reduction input contains NaN'):
+        pair(frame['y'], nan_policy='raise')
+    with pytest.raises(ValueError, match='reduction input contains NaN'):
+        matrix(nan_policy='raise')
+
+
+@pytest.mark.parametrize('values,expected', [
+    ([np.finfo('float64').max, -np.finfo('float64').max], np.finfo('float64').max),
+    ([float.fromhex('0x0.0000000000001p-1022'), 0.0, 0.0], 0.0),
+    ([0.0, 1.0, 2.0], float.fromhex('0x1.279a74590331dp-1')),
+])
+def test_sem_rounds_the_final_result_at_the_edges_and_keeps_ordinary_rounding(values, expected):
+    frame = volas.DataFrame({'x': values})
+    for actual in (frame['x'].sem(), frame.sem().loc['x'], frame.sem(axis=None)):
+        assert float(actual).hex() == float(expected).hex()

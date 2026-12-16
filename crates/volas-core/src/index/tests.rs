@@ -1,6 +1,7 @@
 //! Index behaviour: construction, lookup, slicing, alignment and the append rule.
 
 use super::*;
+use crate::datetime::NAT;
 
 #[test]
 fn resetting_a_stored_numeric_index_shares_its_label_storage() {
@@ -19,7 +20,7 @@ fn resetting_a_stored_numeric_index_shares_its_label_storage() {
 #[test]
 fn from_datetime_and_int_columns() {
     assert_eq!(
-        Index::from_column(&Column::datetime(vec![5, 6])).unwrap(),
+        Index::from_column(&Column::datetime(vec![5, 6]).unwrap()).unwrap(),
         Index::new(None, crate::IndexKind::Datetime(vec![5, 6].into(), Tz::Naive)).unwrap()
     );
     assert_eq!(
@@ -82,7 +83,7 @@ fn string_index_construction_and_ops() {
     assert_eq!(ix.len(), 4);
     assert!(!ix.is_empty());
     assert_eq!(ix.label_at(2), Label::Str("c".into()));
-    assert_eq!(ix.slice(1, 3), str_index(&["b", "c"]));
+    assert_eq!(ix.try_slice(1, 3).unwrap(), str_index(&["b", "c"]));
     assert_eq!(ix.take(&[3, 0]).unwrap(), str_index(&["d", "a"]));
 }
 
@@ -164,7 +165,7 @@ fn unlabelled_rows_continue_unique_checked_integer_labels() {
     ix.extend(&Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap()).unwrap(); // 21: past the largest, no scan needed
     assert_eq!(ix.to_i64_labels().unwrap().last(), Some(&21));
     // derived indexes keep their own largest label
-    assert_eq!(ix.slice(0, 4).continuation_clash(4, 0..4), Some(9));
+    assert_eq!(ix.try_slice(0, 4).unwrap().continuation_clash(4, 0..4), Some(9));
     assert_eq!(ix.take(&[0, 1]).unwrap().continuation_clash(1, 0..2), None);
     // other kinds, no rows, and an overflowing continuation find no clash here
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().continuation_clash(1, 0..3), None);
@@ -240,7 +241,7 @@ fn name_set_and_propagates_through_ops() {
     // an unnamed index reports None
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().name(), None);
     // the name rides through identity-preserving ops
-    assert_eq!(ix.slice(0, 2).name(), Some("date"));
+    assert_eq!(ix.try_slice(0, 2).unwrap().name(), Some("date"));
     assert_eq!(ix.take(&[0, 2]).unwrap().name(), Some("date"));
     assert_eq!(ix.clone().with_tz(Tz::Offset(28800)).name(), Some("date"));
     // extend keeps the growing index's name
@@ -268,32 +269,40 @@ fn label_accessors_and_numeric_label_at() {
 }
 
 #[test]
-fn index_kind_branch_coverage() {
-    // tz() / with_tz() are no-ops on a non-datetime index.
+fn positional_index_ignores_datetime_timezone_metadata() {
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().tz(), Tz::Naive);
     assert!(matches!(
         Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().with_tz(Tz::Utc).kind,
         IndexKind::Range { start: 0, len: 3 }
     ));
-    // slice over the non-range kinds.
+}
+
+#[test]
+fn slices_keep_the_selected_integer_datetime_and_text_labels() {
     assert_eq!(
-        Index::new(None, crate::IndexKind::Int64(vec![1, 2, 3].into())).unwrap().slice(0, 2),
+        Index::new(None, crate::IndexKind::Int64(vec![1, 2, 3].into())).unwrap().try_slice(0, 2).unwrap(),
         Index::new(None, crate::IndexKind::Int64(vec![1, 2].into())).unwrap()
     );
     assert!(matches!(
-        Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap().slice(0, 1).kind,
+        Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap().try_slice(0, 1).unwrap().kind,
         IndexKind::Datetime(_, _)
     ));
     assert_eq!(
-        Index::new(None, crate::IndexKind::Str(["a", "b"].into_iter().collect())).unwrap().slice(1, 2),
+        Index::new(None, crate::IndexKind::Str(["a", "b"].into_iter().collect())).unwrap().try_slice(1, 2).unwrap(),
         Index::new(None, crate::IndexKind::Str(["b"].into_iter().collect())).unwrap()
     );
-    // argsort lexicographically over a string index.
+}
+
+#[test]
+fn string_index_argsort_is_lexicographic() {
     assert_eq!(
         Index::new(None, crate::IndexKind::Str(["b", "a"].into_iter().collect())).unwrap().argsort(true).unwrap(),
         vec![1, 0]
     );
-    // to_column over every kind.
+}
+
+#[test]
+fn exporting_index_cells_keeps_their_row_count() {
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().to_column().unwrap().len(), 2);
     assert_eq!(Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap().to_column().unwrap().len(), 1);
     assert_eq!(Index::new(None, crate::IndexKind::Str(["x"].into_iter().collect())).unwrap().to_column().unwrap().len(), 1);
@@ -317,7 +326,7 @@ fn label_eq_value_semantics() {
 #[test]
 fn a_sliced_range_keeps_its_start_and_its_labels() {
     // a slice of positions stays positional, from its start (pandas RangeIndex)
-    let tail = Index::new(None, crate::IndexKind::Range { start: 0, len: 10 }).unwrap().slice(7, 10);
+    let tail = Index::new(None, crate::IndexKind::Range { start: 0, len: 10 }).unwrap().try_slice(7, 10).unwrap();
     assert!(matches!(tail.kind(), IndexKind::Range { start: 7, len: 3 }));
     assert_eq!(tail.label_at(0), Label::I64(7));
     assert_eq!(tail.position_of(&Label::I64(9)), Some(2));
@@ -350,4 +359,21 @@ fn a_sliced_range_keeps_its_start_and_its_labels() {
 #[should_panic(expected = "index position out of bounds")]
 fn range_label_rejects_the_first_out_of_bounds_position() {
     Index::positional(2).unwrap().label_at(2);
+}
+
+#[test]
+fn label_lookup_in_a_window_returns_physical_positions_and_excludes_hidden_rows() {
+    for index in [
+        Index::positional(4).unwrap(),
+        Index::new(None, IndexKind::Int64(vec![0, 1, 2, 3].into())).unwrap(),
+        Index::new(None, IndexKind::Datetime(vec![0, 1, 2, 3].into(), Tz::Utc)).unwrap(),
+    ] {
+        assert_eq!(index.position_in(&Label::I64(2), 1..3), Some(2));
+        assert_eq!(index.position_in(&Label::I64(0), 1..3), None);
+        assert_eq!(index.position_in(&Label::I64(3), 1..3), None);
+    }
+    let text = Index::new(None, IndexKind::Str(["c", "a", "b", "d"].into_iter().collect())).unwrap();
+    assert_eq!(text.position_in(&Label::Str("b".into()), 1..3), Some(2));
+    assert_eq!(text.position_in(&Label::Str("c".into()), 1..3), None);
+    assert_eq!(text.position_in(&Label::Str("d".into()), 1..3), None);
 }

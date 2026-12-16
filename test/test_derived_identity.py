@@ -3,7 +3,7 @@ import pickle
 
 import numpy as np
 import pytest
-from volas import DataFrame
+from volas import DataFrame, errors
 
 
 def bits(actual, expected):
@@ -319,7 +319,7 @@ def test_failed_tf_projection_preserves_source_freshness(form):
     with pytest.raises(ValueError, match='stale'):
         f.to_numpy()
     # The first staged refresh succeeds; the second cannot convert volume losslessly.
-    with pytest.raises(OverflowError):
+    with pytest.raises(errors.PrecisionLossError):
         if form == 'getitem':
             f[['close>open', 'obv']]
         else:
@@ -341,6 +341,6 @@ def test_time_frame_restore_rejects_legacy_cached_cumulator():
     f = DataFrame({'open': [0., 0., 0.], 'close': [1., 2., 3.]}, index=idx, time_frame='5m')
     f['close>open']
     restore, (legacy,) = f.__reduce__()
-    legacy['time_frame']['cumulators'].append(('close>open', 'sum'))
+    legacy['time_frame']['by_name'].append(('close>open', 'sum'))
     with pytest.raises(ValueError, match=r'cumulators.*close>open.*cached directive'):
         restore(legacy)

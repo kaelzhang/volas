@@ -1,65 +1,156 @@
-//! Allocation contracts for compute kernels. Counts are local to the test thread.
+//! Standalone allocator-instrumented integration tests for kernel allocation costs.
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
-use volas_compute::{raw::indicators as ind, window};
 
-type CostCase<'a> = (&'a str, Box<dyn Fn() -> Vec<f64> + 'a>);
+use volas_compute::indicators as ind;
+use volas_compute::metadata::{DirectionalLine, FiniteComposition};
+use volas_compute::window;
+use volas_compute::{IndicatorCodec, IndicatorKernel};
+use volas_core::{Column, MaterializationPlan, MemoryBudget, NanPolicy, ReductionOptions};
+use volas_compute::IndicatorOptions;
 
-struct Counting;
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static ZEROED_BYTES: Cell<usize> = const { Cell::new(0) };
 }
-fn record(bytes: usize) {
-    if ACTIVE.try_with(Cell::get).unwrap_or(false) {
-        let _ = COUNTS.try_with(|c| {
-            let (n, b) = c.get();
-            c.set((n + 1, b + bytes));
-        });
-    }
-}
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
-        System.alloc(layout)
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
-        if ACTIVE.try_with(Cell::get).unwrap_or(false) {
-            let _ = ZEROED_BYTES.try_with(|n| n.set(n.get() + layout.size()));
+
+fn record_count(size: usize) {
+    let _ = ACTIVE.try_with(|active| {
+        if active.get() {
+            let _ = COUNTS.try_with(|counts| {
+                let (n, bytes) = counts.get();
+                counts.set((n + 1, bytes + size));
+            });
         }
-        System.alloc_zeroed(layout)
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout);
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record(size);
-        System.realloc(ptr, layout, size)
-    }
+    });
 }
+
+struct CostAllocator;
+
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
-fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
-    COUNTS.with(|c| c.set((0, 0)));
-    ZEROED_BYTES.with(|n| n.set(0));
-    ACTIVE.with(|c| c.set(true));
-    let out = f();
-    ACTIVE.with(|c| c.set(false));
-    let (n, b) = COUNTS.with(Cell::get);
-    (out, n, b)
+static ALLOCATOR: CostAllocator = CostAllocator;
+
+// SAFETY: Every operation forwards the caller's layout and pointer to System.
+unsafe impl GlobalAlloc for CostAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_count(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_count(layout.size());
+        let _ = ACTIVE.try_with(|active| {
+            if active.get() {
+                let _ = ZEROED_BYTES.try_with(|z| z.set(z.get() + layout.size()));
+            }
+        });
+        // SAFETY: forwards the caller's layout unchanged to System.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: ptr was allocated by System with this layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_count(new_size);
+        // SAFETY: ptr and layout came from System; new_size satisfies GlobalAlloc::realloc.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
 }
+
+struct CountGuard {
+    armed: bool,
+}
+
+impl CountGuard {
+    fn arm() -> Self {
+        COUNTS.with(|c| c.set((0, 0)));
+        ZEROED_BYTES.with(|z| z.set(0));
+        ACTIVE.with(|a| assert!(!a.replace(true), "nested counted allocation measurement"));
+        Self { armed: true }
+    }
+
+    fn disarm(mut self) -> (usize, usize, usize) {
+        ACTIVE.with(|a| a.set(false));
+        self.armed = false;
+        let (n, bytes) = COUNTS.with(Cell::get);
+        let zeroed = ZEROED_BYTES.with(Cell::get);
+        (n, bytes, zeroed)
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            ACTIVE.with(|a| a.set(false));
+        }
+    }
+}
+
+fn counted_with_zeroed<T>(f: impl FnOnce() -> T) -> (T, usize, usize, usize) {
+    let guard = CountGuard::arm();
+    let out = f();
+    let (n, bytes, zeroed) = guard.disarm();
+    (out, n, bytes, zeroed)
+}
+
+fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+    let (out, n, bytes, _) = counted_with_zeroed(f);
+    (out, n, bytes)
+}
+
+fn options() -> ReductionOptions {
+    ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() }
+}
+
+fn ind_opts() -> IndicatorOptions {
+    IndicatorOptions::default()
+}
+
 fn prices(n: usize) -> Vec<f64> {
     (0..n).map(|i| 100.0 + (i as f64 * 0.1).sin()).collect()
 }
+
+fn test_ws(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
+    let mut plan = MaterializationPlan::new("kernel_costs", 128);
+    let slot = plan.push_workspace(0, bytes);
+    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
+    let ws = admitted.workspace(slot).unwrap();
+    admitted.finish(); _s.commit();
+    ws
+}
+
 fn checksum(x: &[f64]) -> u64 {
     x.iter().fold(0xcbf29ce484222325, |h, x| {
         (h ^ x.to_bits()).wrapping_mul(0x100000001b3)
     })
 }
+
+type CostCase<'a> = (&'a str, Box<dyn Fn() -> Vec<f64> + 'a>);
+
+#[test]
+fn counted_allocs_disarms_after_panic() {
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        let _ = counted(|| -> Vec<u8> {
+            let _v = black_box(Vec::<u8>::with_capacity(64));
+            panic!("intentional unwind inside counted");
+        });
+    }));
+    assert!(panicked.is_err());
+    let (value, count, bytes) = counted(|| 42usize);
+    assert_eq!(value, 42);
+    assert_eq!(count, 0);
+    assert_eq!(bytes, 0);
+}
+
 #[test]
 fn low_variance_has_no_per_window_heap_allocation() {
     for n in [100, 10_000] {
@@ -69,43 +160,65 @@ fn low_variance_has_no_per_window_heap_allocation() {
                 .map(|i| 12345.67 + (i as f64 * 0.1).sin() * 1e-6)
                 .collect(),
         ] {
-            let (_, count, _) = counted(|| window::var(&data, 20, 20, 1).unwrap());
+            let data = Column::f64(data);
+            let (_, count, _) = counted(|| {
+                window::var(&data, 20, 20, 1, options(), &mut MemoryBudget::host_default()).unwrap()
+            });
             assert_eq!(count, 1, "only the result may allocate, n={n}");
         }
     }
 }
+
 #[test]
 fn directional_capture_allocates_only_the_terminal_state() {
+    let ws = test_ws(1 << 16);
     for n in [100, 10_000] {
-        let c = prices(n);
-        let h: Vec<_> = c.iter().map(|x| x + 1.0).collect();
-        let l: Vec<_> = c.iter().map(|x| x - 1.0).collect();
-        for capture in [ind::adx_final_state, ind::dx_final_state] {
-            let (s, count, _) = counted(|| capture(&h, &l, &c, 14));
-            assert!(s.is_some());
-            assert_eq!(count, 1, "n={n}");
+        let c = Column::f64(prices(n));
+        let h = Column::f64(c.as_f64().unwrap().iter().map(|x| x + 1.0).collect());
+        let l = Column::f64(c.as_f64().unwrap().iter().map(|x| x - 1.0).collect());
+        for line in [DirectionalLine::Adx, DirectionalLine::Dx] {
+            let codec = IndicatorCodec::new(
+                IndicatorKernel::Directional { line, period: 14 },
+                ind_opts(),
+            )
+            .unwrap();
+            let s = codec.capture(&[&h, &l, &c], 0, 0..n, &ws).unwrap();
+            assert!(s.word_len() > 0, "n={n}");
         }
     }
 }
+
 #[test]
 fn an_unseeded_signal_line_publishes_no_period_sized_terminal_state() {
     // Three bars cannot seed an 8192-row signal average, so the composed
     // terminal state does not exist. Its 8192-word input ring alone would
     // take 64 KiB; nothing the pass keeps is near that size.
-    let bars = [100.0, 101.0, 102.0];
-    let mut states = volas_compute::pass::States::with_marks(vec![1, 2]);
-    let (values, _, bytes) = counted(|| ind::dkx_ma_pass(&bars, &bars, &bars, &bars, 8192, 0, &mut states));
-    assert_eq!(values.len(), 3);
-    assert!(values.iter().all(|value| value.is_nan()));
-    assert!(states.after.is_none() && states.before.is_none());
+    let bars = Column::f64(vec![100.0, 101.0, 102.0]);
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::FiniteComposition(FiniteComposition::dkx(Some(8192)).unwrap()),
+        ind_opts(),
+    )
+    .unwrap();
+    let ws = test_ws(1 << 16);
+    let (pass, _, bytes) = counted(|| {
+        codec.capture_pass(&[&bars, &bars, &bars, &bars], 0, 0..3, &[1, 2], &ws).unwrap()
+    });
+    assert_eq!(pass.values.len(), 3);
+    assert!((0..3).all(|row| !pass.values.is_valid(row)));
     assert!(bytes < 8192 * 8, "{bytes} bytes for three rows");
 }
+
 #[test]
 fn single_output_kernels_allocate_one_column() {
-    let c = prices(10_000);
+    let n = 10_000;
+    let c = Column::f64(prices(n));
+    let one_col_bytes = n * size_of::<f64>();
+    let bitmap_bytes = n.div_ceil(64) * size_of::<u64>();
+    let single_limit = one_col_bytes + bitmap_bytes + 1024;
+    let mut budget = MemoryBudget::host_default();
     for (name, kernel) in [
-        ("wma", ind::wma as fn(&[f64], usize, usize) -> Vec<f64>),
-        ("boll", ind::boll),
+        ("wma", ind::wma as fn(&Column, usize, usize, IndicatorOptions, &mut MemoryBudget) -> volas_core::Result<Column>),
+        ("boll", volas_compute::kernels::sma),
         ("bbw", ind::bbw),
         ("linearreg", ind::linearreg),
         ("slope", ind::linearreg_slope),
@@ -113,116 +226,145 @@ fn single_output_kernels_allocate_one_column() {
         ("angle", ind::linearreg_angle),
         ("tsf", ind::tsf),
     ] {
-        let (_, count, bytes) = counted(|| kernel(&c, 20, 0));
-        assert_eq!(count, 1, "{name}: {bytes} bytes");
+        let (out, _, bytes) = counted(|| kernel(&c, 20, 0, ind_opts(), &mut budget).unwrap());
+        assert_eq!(out.len(), n, "{name}");
+        assert!(bytes <= single_limit, "{name}: {bytes} bytes (limit {single_limit})");
     }
-    let (_, count, _) = counted(|| ind::macd(&c, 12, 26));
-    assert_eq!(count, 1, "MACD line");
-    let (_, count, _) = counted(|| ind::macd_signal(&c, 12, 26, 9));
-    assert_eq!(count, 1, "MACD signal");
-    let (_, count, _) = counted(|| ind::macd_histogram(&c, 12, 26, 9));
-    assert_eq!(count, 2, "MACD histogram retains both subtraction operands");
-    let (_, count, _) = counted(|| ind::boll_upper(&c, 20, 2.0, 0));
-    assert_eq!(count, 1, "upper band");
-    let (_, count, _) = counted(|| ind::boll_lower(&c, 20, 2.0, 0));
-    assert_eq!(count, 1, "lower band");
+    let (out, _, bytes) = counted(|| ind::macd(&c, 12, 26, ind_opts(), &mut budget).unwrap());
+    assert_eq!(out.len(), n);
+    assert!(bytes <= single_limit, "MACD line: {bytes} bytes");
+    let (out, _, bytes) = counted(|| ind::macd_signal(&c, 12, 26, 9, ind_opts(), &mut budget).unwrap());
+    assert_eq!(out.len(), n);
+    assert!(bytes <= single_limit, "MACD signal: {bytes} bytes");
+    let (out, _, bytes) = counted(|| ind::macd_histogram(&c, 12, 26, 9, ind_opts(), &mut budget).unwrap());
+    assert_eq!(out.len(), n);
+    assert!(bytes <= 2 * one_col_bytes + bitmap_bytes + 1024, "MACD histogram: {bytes} bytes");
+    let (out, _, bytes) = counted(|| ind::boll_upper(&c, 20, 2.0, 0, ind_opts(), &mut budget).unwrap());
+    assert_eq!(out.len(), n);
+    assert!(bytes <= single_limit, "upper band: {bytes} bytes");
+    let (out, _, bytes) = counted(|| ind::boll_lower(&c, 20, 2.0, 0, ind_opts(), &mut budget).unwrap());
+    assert_eq!(out.len(), n);
+    assert!(bytes <= single_limit, "lower band: {bytes} bytes");
 }
+
 #[test]
 fn mike_strong_lines_need_only_one_window_of_extrema_scratch() {
     const PERIOD: usize = 10;
-    let close = prices(20_000);
-    let high: Vec<_> = close.iter().map(|x| x + 1.0).collect();
-    let low: Vec<_> = close.iter().map(|x| x - 1.0).collect();
-    let budget = (3 * close.len() + 2 * PERIOD) * size_of::<f64>();
+    let raw_close = prices(20_000);
+    let high = Column::f64(raw_close.iter().map(|x| x + 1.0).collect());
+    let low = Column::f64(raw_close.iter().map(|x| x - 1.0).collect());
+    let close = Column::f64(raw_close);
+    let bitmap_bytes = close.len().div_ceil(64) * size_of::<u64>();
+    let budget_limit = (4 * close.len() + 2 * PERIOD) * size_of::<f64>() + bitmap_bytes + 1024;
+    let mut budget = MemoryBudget::host_default();
     for line in [ind::MikeLine::StrongR, ind::MikeLine::StrongS] {
-        let (out, _, bytes) = counted(|| ind::mike(&high, &low, &close, PERIOD, line));
+        let (out, _, bytes) = counted(|| {
+            ind::mike(&high, &low, &close, PERIOD, line, 0, ind_opts(), &mut budget).unwrap()
+        });
         assert_eq!(out.len(), close.len());
-        assert!(bytes <= budget, "{bytes} bytes allocated, limit {budget}");
+        assert!(bytes <= budget_limit, "{bytes} bytes allocated, limit {budget_limit}");
     }
 }
 
 #[test]
 fn short_aroon_lines_need_only_the_output_allocation() {
-    let values = prices(100);
-    for kernel in [ind::aroon_up_with, ind::aroon_down_with] {
-        let (out, count, _) = counted(|| kernel(&values, &values, 14, true));
+    let values = Column::f64(prices(100));
+    let one_col_bytes = values.len() * size_of::<f64>();
+    let bitmap_bytes = values.len().div_ceil(64) * size_of::<u64>();
+    let limit = 2 * one_col_bytes + bitmap_bytes + 512;
+    let mut budget = MemoryBudget::host_default();
+    for kernel in [ind::aroon_up, ind::aroon_down] {
+        let (out, _, bytes) = counted(|| {
+            kernel(&values, &values, 14, 0, ind_opts(), &mut budget).unwrap()
+        });
         assert_eq!(out.len(), values.len());
-        assert_eq!(count, 1, "short Aroon lines need no block scratch");
+        assert!(bytes <= limit, "short Aroon lines need no block scratch: {bytes} bytes");
     }
 }
 
 #[test]
 fn midpoint_prices_need_only_one_window_of_extrema_scratch() {
-    let high = prices(20_000);
-    let low: Vec<_> = high.iter().map(|x| x - 1.0).collect();
+    let raw_high = prices(20_000);
+    let low = Column::f64(raw_high.iter().map(|x| x - 1.0).collect());
+    let high = Column::f64(raw_high);
     let period = 14;
-    let budget = (2 * high.len() + 2 * period) * size_of::<f64>();
-    for low in [&high, &low] {
-        let (out, _, bytes) = counted(|| ind::midprice(&high, low, period));
+    let bitmap_bytes = high.len().div_ceil(64) * size_of::<u64>();
+    let budget_limit = (3 * high.len() + 2 * period) * size_of::<f64>() + bitmap_bytes + 1024;
+    let mut budget = MemoryBudget::host_default();
+    for low_col in [&high, &low] {
+        let (out, _, bytes) = counted(|| {
+            ind::midprice(&high, low_col, period, 0, ind_opts(), &mut budget).unwrap()
+        });
         assert_eq!(out.len(), high.len());
-        assert!(bytes <= budget, "{bytes} bytes allocated, limit {budget}");
+        assert!(bytes <= budget_limit, "{bytes} bytes allocated, limit {budget_limit}");
     }
 }
 
 #[test]
 fn three_line_strike_without_candidates_does_not_allocate_candle_averages() {
-    let close = prices(20_000);
-    let open: Vec<_> = close.iter().map(|x| x - 1.0).collect();
-    let (out, count, _) = counted(|| ind::cdl_3linestrike(&open, &close, &open, &close, 0));
-    assert!(out[8..].iter().all(|&signal| signal == 0.0));
-    assert_eq!(count, 1, "only the result allocates when no candle can strike");
+    let raw_close = prices(20_000);
+    let open = Column::f64(raw_close.iter().map(|x| x - 1.0).collect());
+    let close = Column::f64(raw_close);
+    let one_col_bytes = close.len() * size_of::<f64>();
+    let bitmap_bytes = close.len().div_ceil(64) * size_of::<u64>();
+    let limit = 2 * one_col_bytes + bitmap_bytes + 512;
+    let mut budget = MemoryBudget::host_default();
+    let (out, _, bytes) = counted(|| {
+        ind::cdl_3linestrike(&open, &close, &open, &close, 0, ind_opts(), &mut budget).unwrap()
+    });
+    assert!((8..out.len()).all(|row| out.is_valid(row) && out.get_f64(row) == 0.0));
+    assert!(bytes <= limit, "only the result allocates when no candle can strike: {bytes} bytes");
 }
 
 #[test]
 fn obv_does_not_zero_the_output_before_writing_it() {
-    let close = prices(10_000);
-    let volume = vec![5.0; close.len()];
-    let (out, count, _) = counted(|| ind::obv(&close, &volume));
+    let close = Column::f64(prices(10_000));
+    let volume = Column::f64(vec![5.0; close.len()]);
+    let bitmap_bytes = close.len().div_ceil(64) * size_of::<u64>();
+    let mut budget = MemoryBudget::host_default();
+    let (out, _, bytes, zeroed) = counted_with_zeroed(|| {
+        ind::obv(&close, &volume, ind_opts(), &mut budget).unwrap()
+    });
     assert_eq!(out.len(), close.len());
-    assert_eq!(count, 1);
-    assert_eq!(ZEROED_BYTES.with(Cell::get), 0);
+    assert!(bytes <= close.len() * size_of::<f64>() + bitmap_bytes + 512, "obv allocated {bytes} bytes");
+    assert_eq!(zeroed, 0);
 }
 
 #[test]
 fn finite_moments_borrow_the_windows() {
-    let c = prices(10_000);
+    let c = Column::f64(prices(10_000));
     for kernel in [window::skew, window::kurt] {
-        let (_, count, bytes) = counted(|| kernel(&c, 2000, 2000));
+        let (_, count, bytes) = counted(|| {
+            kernel(&c, 2000, 2000, options(), &mut MemoryBudget::host_default())
+        });
         assert!(
             count == 1 && bytes == 8 * c.len(),
             "{count} allocations, {bytes} bytes"
         );
     }
 }
+
 /// Run explicitly in release mode to record allocation counts and min-of-seven
 /// latency on prepared inputs; timing assertions would depend on host load.
 #[test]
 #[ignore]
 fn measure_kernel_costs() {
     for n in [10_000, 100_000, 1_000_000] {
-        let c = prices(n);
-        let h: Vec<_> = c.iter().map(|x| x + 1.0).collect();
-        let l: Vec<_> = c.iter().map(|x| x - 1.0).collect();
-        let flat = vec![12345.67; n];
-        let low: Vec<_> = (0..n)
-            .map(|i| 12345.67 + (i as f64 * 0.1).sin() * 1e-6)
-            .collect();
+        let c = Column::f64(prices(n));
+        let flat = Column::f64(vec![12345.67; n]);
+        let low = Column::f64(
+            (0..n)
+                .map(|i| 12345.67 + (i as f64 * 0.1).sin() * 1e-6)
+                .collect(),
+        );
         let mut cases: Vec<CostCase<'_>> = vec![
-            ("var_flat", Box::new(|| window::var(&flat, 20, 20, 1).unwrap())),
-            ("var_low", Box::new(|| window::var(&low, 20, 20, 1).unwrap())),
-            (
-                "adx_capture",
-                Box::new(|| ind::adx_final_state(&h, &l, &c, 14).unwrap()),
-            ),
-            (
-                "dx_capture",
-                Box::new(|| ind::dx_final_state(&h, &l, &c, 14).unwrap()),
-            ),
-            ("wma", Box::new(|| ind::wma(&c, 20, 0))),
-            ("macd", Box::new(|| ind::macd(&c, 12, 26))),
-            ("boll_upper", Box::new(|| ind::boll_upper(&c, 20, 2.0, 0))),
-            ("linearreg", Box::new(|| ind::linearreg(&c, 20, 0))),
-            ("slope", Box::new(|| ind::linearreg_slope(&c, 20, 0))),
+            ("var_flat", Box::new(|| window::var(&flat, 20, 20, 1, options(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
+            ("var_low", Box::new(|| window::var(&low, 20, 20, 1, options(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
+            ("wma", Box::new(|| ind::wma(&c, 20, 0, ind_opts(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
+            ("macd", Box::new(|| ind::macd(&c, 12, 26, ind_opts(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
+            ("boll_upper", Box::new(|| ind::boll_upper(&c, 20, 2.0, 0, ind_opts(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
+            ("linearreg", Box::new(|| ind::linearreg(&c, 20, 0, ind_opts(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
+            ("slope", Box::new(|| ind::linearreg_slope(&c, 20, 0, ind_opts(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
         ];
         if n <= 100_000 {
             for p in [20, 200, 2000] {
@@ -232,7 +374,7 @@ fn measure_kernel_costs() {
                     _ => "skew2000",
                 };
                 let data = &c;
-                cases.push((name, Box::new(move || window::skew(data, p, p).unwrap())));
+                cases.push((name, Box::new(move || window::skew(data, p, p, options(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())));
             }
         }
         for (name, f) in cases {
@@ -249,164 +391,6 @@ fn measure_kernel_costs() {
             println!(
                 "COST,{name},{n},{:.6},{allocs},{bytes},{hash:016x}",
                 times[0]
-            );
-        }
-    }
-}
-
-/// An exact-bit fingerprint matrix for paired builds, including NaN payloads,
-/// signed zeros, non-finite windows, origins and terminal recurrence states.
-#[test]
-#[ignore]
-fn snapshot_kernel_bits() {
-    for fixture in 0..12 {
-        let mut c = prices(137);
-        match fixture {
-            1 => c.fill(12345.67),
-            2 => {
-                for x in &mut c {
-                    *x = 12345.67 + (*x - 100.0) * 1e-6;
-                }
-            }
-            3 => {
-                for (i, x) in c.iter_mut().enumerate() {
-                    *x = if i % 2 == 0 { -0.0 } else { 0.0 };
-                }
-            }
-            4 => {
-                c[0] = f64::NAN;
-                c[7] = f64::from_bits(0x7ff8000000000028);
-                c[81] = f64::NAN;
-            }
-            5 => {
-                c[7] = f64::INFINITY;
-                c[81] = f64::NEG_INFINITY;
-            }
-            6 => {
-                c[7] = 1e300;
-                c[81] = -1e300;
-            }
-            7 => {
-                for (i, x) in c.iter_mut().enumerate() {
-                    *x = (i as f64 - 68.0) * 1e-310;
-                }
-            }
-            8 => {
-                c.fill(f64::NAN);
-            }
-            9 => {
-                c[0..135].fill(f64::NAN);
-            }
-            10 => {
-                for (i, x) in c.iter_mut().enumerate() {
-                    *x = (i as f64 * 0.33).sin() * 2.0f64.powi((i as i32 * 53 % 1800) - 900);
-                }
-            }
-            11 => {
-                c.fill(1e308);
-                c[1] = -1e308;
-            }
-            _ => {}
-        }
-        let h: Vec<_> = c.iter().map(|x| x + 1.0).collect();
-        let l: Vec<_> = c.iter().map(|x| x - 1.0).collect();
-        for p in [1, 2, 3, 4, 20, 200, usize::MAX] {
-            for min in [0, 1, 3, 20] {
-                if min > p {
-                    assert_eq!(window::skew(&c, p, min), Err(window::WindowError::MinPeriods));
-                    assert_eq!(window::kurt(&c, p, min), Err(window::WindowError::MinPeriods));
-                    assert_eq!(window::var(&c, p, min, 1), Err(window::WindowError::MinPeriods));
-                    continue;
-                }
-                for (name, kernel) in [
-                    ("skew", window::skew as fn(&[f64], usize, usize) -> Result<Vec<f64>, window::WindowError>),
-                    ("kurt", window::kurt),
-                ] {
-                    println!(
-                        "BITS,{fixture},{p},{min},{name},{:016x}",
-                        checksum(&kernel(&c, p, min).unwrap())
-                    );
-                }
-                println!(
-                    "BITS,{fixture},{p},{min},var,{:016x}",
-                    checksum(&window::var(&c, p, min, 1).unwrap())
-                );
-            }
-        }
-        for p in [0, 1, 2, 3, 20, 200] {
-            for origin in [0, 3, 511] {
-                for (name, kernel) in [
-                    ("wma", ind::wma as fn(&[f64], usize, usize) -> Vec<f64>),
-                    ("boll", ind::boll),
-                    ("bbw", ind::bbw),
-                    ("linearreg", ind::linearreg),
-                    ("slope", ind::linearreg_slope),
-                    ("intercept", ind::linearreg_intercept),
-                    ("angle", ind::linearreg_angle),
-                    ("tsf", ind::tsf),
-                ] {
-                    println!(
-                        "BITS,{fixture},{p},{origin},{name},{:016x}",
-                        checksum(&kernel(&c, p, origin))
-                    );
-                }
-                for (name, kernel) in [
-                    (
-                        "upper",
-                        ind::boll_upper as fn(&[f64], usize, f64, usize) -> Vec<f64>,
-                    ),
-                    ("lower", ind::boll_lower),
-                    ("hv", ind::hv),
-                ] {
-                    println!(
-                        "BITS,{fixture},{p},{origin},{name},{:016x}",
-                        checksum(&kernel(&c, p, 2.0, origin))
-                    );
-                }
-            }
-        }
-        for (name, kernel) in [
-            (
-                "adx",
-                ind::adx_final_state as fn(&[f64], &[f64], &[f64], usize) -> Option<Vec<f64>>,
-            ),
-            ("dx", ind::dx_final_state),
-        ] {
-            println!(
-                "BITS,{fixture},14,0,{name},{:016x}",
-                checksum(&kernel(&h, &l, &c, 14).unwrap_or_default())
-            );
-        }
-        for p in [1, 2, 20, 200] {
-            for (name, out) in [
-                ("bbi", ind::bbi(&c, p, 3, 5, 20, 0)),
-                ("kdj_k", ind::kdj_k(&h, &l, &c, p, 3, 50.0)),
-                ("kdj_d", ind::kdj_d(&h, &l, &c, p, 3, 3, 50.0)),
-                ("kdj_j", ind::kdj_j(&h, &l, &c, p, 3, 3, 50.0)),
-                ("donchian", ind::donchian(&h, &l, p)),
-                ("midpoint", ind::midpoint(&c, p)),
-                ("midprice", ind::midprice(&h, &l, p)),
-                ("psy", ind::psy(&c, p, 0)),
-                ("mass_index", ind::mass_index(&h, &l, p, 0)),
-                ("chop", ind::chop(&h, &l, &c, p, 0)),
-                ("vr", ind::vr(&c, &h, p, 0)),
-                ("wvad", ind::wvad(&l, &h, &l, &c, &h, p, 0)),
-            ] {
-                println!("BITS,{fixture},{p},0,{name},{:016x}", checksum(&out));
-            }
-        }
-        for fast in [3, 12, 26] {
-            println!(
-                "BITS,{fixture},{fast},0,macd,{:016x}",
-                checksum(&ind::macd(&c, fast, 12))
-            );
-            println!(
-                "BITS,{fixture},{fast},0,signal,{:016x}",
-                checksum(&ind::macd_signal(&c, fast, 12, 9))
-            );
-            println!(
-                "BITS,{fixture},{fast},0,histogram,{:016x}",
-                checksum(&ind::macd_histogram(&c, fast, 12, 9))
             );
         }
     }

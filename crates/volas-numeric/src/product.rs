@@ -5,6 +5,7 @@ use crate::ieee::{finite_parts, shift_wide_exp};
 /// Product of a sequence of IEEE values. Magnitude bounds have 64-bit
 /// significands and independent exponents. Zero, infinity, and NaN in the
 /// input follow IEEE multiplication, independent of the finite product's scale.
+#[derive(Clone)]
 pub struct ScaledProduct {
     lower: Magnitude,
     upper: Magnitude,

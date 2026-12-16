@@ -2,16 +2,17 @@
 
 /// The logical data type of a [`crate::Column`].
 ///
-/// Deliberately small (the OHLCV / numeric-time-series domain). Missing values
-/// are encoded per dtype: `F64` / `F32` use in-band `NaN` (matching stock-pandas
-/// / pandas float semantics), `Datetime` uses the `i64::MIN` `NaT` sentinel, and
-/// `Bool` / `I64` / `I32` / `Utf8` carry a validity bitmap ([`crate::Validity`])
-/// that marks each missing cell.
+/// Deliberately small (the OHLCV / numeric-time-series domain). Every dtype
+/// tracks missing cells (`NA`) uniformly through its [`crate::Validity`] bitmap,
+/// independent of present values (`NaN` in `F64` / `F32` is a present IEEE 754
+/// floating-point value, distinct from missingness; `Datetime` stores `i64`
+/// nanoseconds since the Unix epoch and tracks `NaT` in its [`crate::Validity`]
+/// bitmap).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum DType {
-    /// 64-bit float (the OHLCV / indicator type). `NaN` denotes a missing value.
+    /// 64-bit float (the OHLCV / indicator type).
     F64,
-    /// 32-bit float (narrow storage). `NaN` denotes a missing value.
+    /// 32-bit float (narrow storage).
     F32,
     /// Boolean (comparison / signal results).
     Bool,
@@ -41,6 +42,7 @@ impl DType {
     ];
 
     /// A short, stable name for the dtype.
+    #[doc(hidden)]
     pub fn name(&self) -> &'static str {
         match self {
             DType::F64 => "float64",
@@ -54,6 +56,7 @@ impl DType {
     }
 
     /// Whether this is a floating-point dtype (for promotion).
+    #[doc(hidden)]
     pub fn is_float(&self) -> bool {
         matches!(self, DType::F64 | DType::F32)
     }
@@ -62,6 +65,7 @@ impl DType {
     /// / `I64` / `I32`), but **not** `Bool`. The single predicate the DataFrame
     /// numeric APIs (`round`, `describe`, `corr` / `cov`, `sem` / `skew` / `kurt`)
     /// and assignment coercion share, so narrow dtypes are never silently dropped.
+    #[doc(hidden)]
     pub fn is_numeric(&self) -> bool {
         matches!(self, DType::F64 | DType::F32 | DType::I64 | DType::I32)
     }

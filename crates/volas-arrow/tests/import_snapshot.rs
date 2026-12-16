@@ -1,16 +1,19 @@
 //! Every Rust foreign import entry point borrows by default and offers explicit owned snapshots.
+#[path = "support/ffi_helpers.rs"]
+mod ffi_helpers;
 use volas_core::ColumnView;
 use std::ffi::c_void;
 use std::sync::Arc;
 use arrow_array::{ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, TimestampNanosecondArray};
 use volas_arrow::*;
+use ffi_helpers::{column_from_arrow, column_from_arrow_with, column_from_c_capsules_with, frame_from_c_stream_with};
 use volas_core::Column;
 
 fn borrowed(c: &Column) -> bool {
     match c.view() {
-        ColumnView::F64(b) => b.is_borrowed(),
-        ColumnView::F32(b) => b.is_borrowed(),
-        ColumnView::I64(b, _) | ColumnView::Datetime(b) => b.is_borrowed(),
+        ColumnView::F64(b, _) => b.is_borrowed(),
+        ColumnView::F32(b, _) => b.is_borrowed(),
+        ColumnView::I64(b, _) | ColumnView::Datetime(b, _) => b.is_borrowed(),
         ColumnView::I32(b, _) => b.is_borrowed(),
         _ => panic!("native primitive expected"),
     }
@@ -26,35 +29,51 @@ fn all_import_entry_points_default_to_borrowed() {
         Arc::new(TimestampNanosecondArray::from(vec![1, 2])),
     ];
     for a in arrays {
-        let owned = column_from_arrow_with(&a, ImportOptions { copy: true, max_bytes: None }).unwrap();
+        let owned = column_from_arrow_with(&a, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: true, max_bytes: None }).unwrap();
         assert!(!borrowed(&owned));
         assert!(borrowed(&column_from_arrow(&a).unwrap()));
-        let (array, schema) = column_to_c_data(&owned).unwrap();
+        let (mut array, schema) = column_to_c_data(&owned).unwrap();
         // SAFETY: fresh exported structs, kept alive for this call.
-        assert!(borrowed(&unsafe { column_from_c_data(array, &schema) }.unwrap()));
-        let (array, schema) = column_to_c_data(&owned).unwrap();
+        assert!(borrowed(&unsafe {
+            column_from_c_capsules_with(
+                &mut array as *mut _ as *mut c_void,
+                &schema as *const _ as *const c_void,
+                ImportOptions::default(),
+            )
+        }.unwrap()));
+        let (mut array, schema) = column_to_c_data(&owned).unwrap();
         // SAFETY: fresh exported structs; the owned source is immutable while shared.
-        assert!(borrowed(&unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: false, max_bytes: None }) }.unwrap()));
+        assert!(borrowed(&unsafe {
+            column_from_c_capsules_with(
+                &mut array as *mut _ as *mut c_void,
+                &schema as *const _ as *const c_void,
+                ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: None },
+            )
+        }.unwrap()));
         let (mut array, schema) = column_to_c_data(&owned).unwrap();
         // SAFETY: these fresh C-Data payloads live through the call; source is immutable.
         let capsule_column = unsafe {
-            column_from_c_capsules(
+            column_from_c_capsules_with(
                 &mut array as *mut _ as *mut c_void,
                 &schema as *const _ as *const c_void,
+                ImportOptions::default(),
             )
         }.unwrap();
         assert!(borrowed(&capsule_column));
         let names = vec!["close".into()];
+        let height = owned.len();
         let cols = vec![owned];
-        let mut stream = columns_to_c_stream(&names, &cols).unwrap();
+        let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::MemoryBudget::host_default()).unwrap();
         // SAFETY: fresh stream; immutable columns stay alive through the import.
-        let (_, got) = unsafe { columns_from_c_stream(&mut stream as *mut _ as *mut c_void) }.unwrap();
+        let (_, got, _) = unsafe {
+            frame_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions::default())
+        }.unwrap();
         assert!(borrowed(&got[0]));
         for copy in [true, false] {
-            let mut stream = columns_to_c_stream(&names, &cols).unwrap();
+            let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::MemoryBudget::host_default()).unwrap();
             // SAFETY: fresh stream with immutable source columns.
-            let (_, got) = unsafe {
-                columns_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions { copy, max_bytes: None })
+            let (_, got, _) = unsafe {
+                frame_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None })
             }.unwrap();
             assert_eq!(borrowed(&got[0]), !copy);
         }
@@ -74,5 +93,5 @@ fn negative_foreign_string_offsets_are_rejected_before_any_read() {
         )
     };
     let error = column_from_arrow(&(Arc::new(a) as ArrayRef)).unwrap_err();
-    assert!(error.to_string().contains("outside"));
+    assert!(error.to_string().contains("offset[0] (-1)"), "{error}");
 }

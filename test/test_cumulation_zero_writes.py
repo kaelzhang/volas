@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from volas import DataFrame
+from volas import DataFrame, NA
 from test.exact import assert_exact
 
 
@@ -86,12 +86,25 @@ def test_multibar_zero_rewrite_is_atomic_and_later_resends_keep_fine_history(dty
 def test_missing_payload_rewrite_keeps_multibar_history(dtype, word, payload, agg, entry):
     stamps = pd.date_range('2024-01-01', periods=2, freq='min')
     spec = {'v': agg}
-    live = fine([np.nan, 1.0], dtype, stamps).cumulate('5m', cumulators=spec)
+    missing = np.ma.array([0.0, 1.0], dtype=dtype, mask=[True, True])
+    live = DataFrame({'v': missing}, index=stamps).cumulate('5m', cumulators=spec)
     nan = np.array([payload], dtype=word).view(dtype)[0]
-    write(live, [nan], dtype, entry)
+    if entry == 'cell':
+        live.iloc[-1, 0] = NA
+    else:
+        live['v'] = np.ma.array([nan], dtype=dtype, mask=[True])
+    assert live['v'].iloc[0] is NA
     live.append(fine([2.0], dtype, stamps[1:]))
-    expected = fine([np.nan, 2.0], dtype, stamps).cumulate('5m', cumulators=spec)
+    replacement = np.ma.array([0.0, 2.0], dtype=dtype, mask=[True, False])
+    expected = DataFrame({'v': replacement}, index=stamps).cumulate('5m', cumulators=spec)
     assert_exact(live['v'], expected['v'])
+    assert live['v'].dtype == dtype and live['v'].notna().to_list() == [True]
+
+    valid_nan = fine([np.nan, 1.0], dtype, stamps).cumulate('5m', cumulators=spec)
+    with pytest.raises(ValueError, match='2 fine bars'):
+        write(valid_nan, [nan], dtype, entry)
+    assert valid_nan['v'].notna().to_list() == [True]
+    assert valid_nan['v'].isnan().to_list() == [True]
 
 
 @pytest.mark.parametrize('dtype', ['float32', 'float64'])

@@ -15,7 +15,6 @@ use numpy::npyffi::{
     get_type_object, npy_intp, NpyTypes, PyArrayObject, NPY_ARRAY_WRITEABLE, PY_ARRAY_API,
 };
 use numpy::{Element, PyArray, PyArray1, PyArray2, PyArrayDescr, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods};
-use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -30,6 +29,14 @@ struct OwnedBuffer {
     len: usize,
     cap: usize,
     drop_fn: unsafe fn(*mut u8, usize, usize),
+}
+
+pub(crate) fn pickle_array_metadata(py: Python<'_>, layout: &crate::pyheap::Layout) -> PyResult<u128> {
+    use pyo3::PyTypeInfo;
+    let array = layout.pickle_typed_object(&PyArray1::<f64>::type_object(py))?;
+    let owner = layout.pickle_typed_object(&py.get_type::<OwnedBuffer>())?;
+    // NumPy's one-dimensional shape and strides share a two-word allocation.
+    Ok(array + owner + crate::pyheap::native_buffer_bytes(2 * size_of::<npy_intp>() as u128))
 }
 
 // SAFETY: `OwnedBuffer` is built exclusively from `Vec<T>` where `T: Send + Sync`,
@@ -69,22 +76,10 @@ impl Drop for OwnedBuffer {
 /// signed `npy_intp` bound NumPy enforces). Checked before allocating buffers or
 /// calling NumPy so oversized zero-column shapes fail deterministically.
 pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<usize> {
-    let stride = itemsize.max(1);
-    let bytes = shape
-        .iter()
-        .filter(|&&d| d != 0)
-        .try_fold(stride, |bytes, &d| bytes.checked_mul(d));
-    if let Some(bytes) = bytes.filter(|&bytes| bytes <= isize::MAX as usize) {
-        return Ok(if shape.contains(&0) { 0 } else { bytes / stride });
-    }
-    Err(PyValueError::new_err(format!(
-        "a {shape:?} array of {itemsize}-byte cells is more than NumPy can hold"
-    )))
-}
-
-/// Admit an export's copy of `cells` values of `itemsize` bytes against the host.
-pub(crate) fn admit_copy(cells: usize, itemsize: usize, role: &str) -> PyResult<()> {
-    volas_core::admit_bytes(cells, cells as u128 * itemsize as u128, role).map_err(crate::pyerr)
+    volas_core::materialization::checked_array_cells(shape, itemsize, "matrix cells")
+        .map_err(|_| crate::errors::val_err(format!(
+            "a {shape:?} array of {itemsize}-byte cells is more than NumPy can hold"
+        )))
 }
 
 /// Allocate a C-contiguous, zero-initialized NumPy array of shape `shape`. The
@@ -95,7 +90,7 @@ pub(crate) fn zeros<'py, T: Element>(
 ) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
     const { assert!(size_of::<T>() > 0) };
     if shape.len() > MAX_NDIM {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::errors::val_err(format!(
             "cannot allocate a {}-D NumPy array (maximum {MAX_NDIM} dimensions)",
             shape.len()
         )));
@@ -119,7 +114,7 @@ pub(crate) fn empty<'py>(py: Python<'py>, dtype: &Bound<'py, PyArrayDescr>, shap
     }
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", dtype)?;
-    py.import("numpy")?.call_method("empty", (PyTuple::new(py, shape.iter().copied())?,), Some(&kwargs))
+    crate::scalar::numpy_module(py)?.call_method("empty", (PyTuple::new(py, shape.iter().copied())?,), Some(&kwargs))
 }
 
 /// Allocate a 1-D NumPy `object` array of length `len` and populate each slot
@@ -175,14 +170,17 @@ pub(crate) fn matrix_from_vec<'py, T: Element + Send + Sync>(
 ) -> PyResult<Bound<'py, PyArray2<T>>> {
     const { assert!(size_of::<T>() > 0) };
     if rows.checked_mul(cols) != Some(data.len()) {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::errors::val_err(format!(
             "cannot reshape {} cells into ({rows}, {cols})",
             data.len()
         )));
     }
     admit_shape(&[rows, cols], size_of::<T>())?;
     let mut dims = [rows as npy_intp, cols as npy_intp];
-    wrap_owned_vec::<T, Ix2>(py, data, &mut dims)
+    let array = wrap_owned_vec::<T, Ix2>(py, data, &mut dims);
+    #[cfg(test)]
+    crate::entry_budget::record_native_matrix_end();
+    array
 }
 
 fn wrap_owned_vec<'py, T: Element + Send + Sync, D: Dimension>(
@@ -214,9 +212,15 @@ fn wrap_owned_vec<'py, T: Element + Send + Sync, D: Dimension>(
 
 #[cold]
 fn numpy_error(py: Python<'_>, fallback: &'static str) -> PyErr {
-    PyErr::take(py).unwrap_or_else(|| PyMemoryError::new_err(fallback))
+    PyErr::take(py).unwrap_or_else(|| crate::errors::memory_err(fallback))
 }
 
+/// Wrap a newly owned NumPy C-API `PyObject*` as `Bound<'py, PyArray<T, D>>`.
+///
+/// # Safety
+/// If `ptr` is non-null, it must be a freshly owned reference (refcount owned by
+/// the caller) to a NumPy `ndarray` whose element type and dimensionality match
+/// `T` and `D`, created while holding the Python GIL (`py`).
 unsafe fn owned_array<'py, T: Element, D: Dimension>(
     py: Python<'py>,
     ptr: *mut ffi::PyObject,
@@ -232,7 +236,7 @@ unsafe fn owned_array<'py, T: Element, D: Dimension>(
 fn new_owner<'py>(py: Python<'py>, owner: OwnedBuffer) -> PyResult<Bound<'py, OwnedBuffer>> {
     #[cfg(test)]
     if test_hooks::inject_owner_err() {
-        return Err(PyMemoryError::new_err("NumPy buffer owner allocation failed"));
+        return Err(crate::errors::memory_err("NumPy buffer owner allocation failed"));
     }
     Bound::new(py, owner)
 }
@@ -400,6 +404,7 @@ mod tests {
             (&[MAX_ROWS, 0][..], 16),
             (&[1 << 62, 4][..], 8),
             (&[0, usize::MAX][..], 1),
+            (&[usize::MAX, 2][..], size_of::<i64>()),
         ] {
             assert!(admit_shape(shape, itemsize).is_err(), "{shape:?}");
         }
@@ -440,7 +445,7 @@ mod tests {
 
             let partial_err = object_1d(py, 4, |i| {
                 if i == 2 {
-                    Err(PyValueError::new_err("stop mid-fill"))
+                    Err(crate::errors::val_err("stop mid-fill"))
                 } else {
                     Ok(i.into_pyobject(py)?.into_any().unbind())
                 }

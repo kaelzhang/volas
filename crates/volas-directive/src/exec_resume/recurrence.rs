@@ -3,554 +3,691 @@
 use std::borrow::Cow;
 
 use crate::exec::{arg_f64, arg_usize};
-use crate::operands::{Frame, Operands};
-use crate::types::{ArgValue, Ast, Continuation};
-use volas_compute::missing::{any_missing, is_missing};
-use volas_compute::raw::indicators::{SmoothingCodec, SmoothingState, VolatilityCodec, VolatilityState};
-use volas_core::dataframe::{LiveState, StateBuffer};
+use crate::live::StateBuffer;
+use crate::exec::operands::Operands;
+use crate::operands::Frame;
+use crate::types::{Ast, Continuation};
+use volas_compute::metadata::{SmoothingCodec, VolatilityCodec};
+use volas_compute::resume::{IndicatorKernel, StepOutcome};
+use volas_compute::ring::RingLayout;
 use volas_core::materialization::StateWorkspace;
-use volas_core::{Column, DataFrame, Result};
+use volas_core::{Column, DType, Reduction, Result, Scalar, Validity, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 
-#[derive(Clone, Copy)]
-pub(super) enum Codec {
-    Smoothing(SmoothingCodec),
-    Volatility(VolatilityCodec),
-}
 
-pub(super) fn codec(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<Codec> {
-    let period = |i| arg_usize(args, i);
-    let mult = |i| arg_f64(args, i);
-    Some(match (name, sub) {
-        ("ema", None) => Codec::Smoothing(SmoothingCodec::ema(period(0))),
-        ("keltner", None) => Codec::Smoothing(SmoothingCodec::keltner_middle(period(0))),
-        ("smma", None) => Codec::Smoothing(SmoothingCodec::wilder(period(0))),
-        ("atr", None) => Codec::Volatility(VolatilityCodec::atr(period(0))),
-        ("natr", None) => Codec::Volatility(VolatilityCodec::natr(period(0))),
-        ("keltner", Some(band)) => Codec::Volatility(VolatilityCodec::keltner(period(0), period(1), mult(2), band == "upper")),
-        ("kcw", None) => Codec::Volatility(VolatilityCodec::width(period(0), period(1), mult(2))),
-        ("supertrend", line) => Codec::Volatility(VolatilityCodec::supertrend(period(0), mult(1), line.is_some())),
-        _ => return None,
-    })
-}
-
-impl Codec {
-    pub(super) fn seed_rows(self) -> usize {
-        match self {
-            Self::Smoothing(codec) => codec.layout().seed_rows,
-            Self::Volatility(codec) => codec.seed_rows(),
-        }
-    }
-
-    pub(super) fn words(self) -> usize {
-        match self {
-            Self::Smoothing(codec) => codec.words(),
-            Self::Volatility(codec) => codec.words(),
-        }
-    }
-
-    pub(super) fn working_bytes(self, undo: bool, cache: bool) -> u128 {
-        fn bytes<C: Recurrence>(_: C, undo: bool, cache: bool) -> u128 {
-            let live = (1 + usize::from(undo)) * size_of::<C::State>();
-            // The committed session keeps its own last-row record; a block or a
-            // first write to a shared session stages one candidate beside it.
-            let slots = if cache { 2 * StateBuffer::live_bytes::<ResumeSession<C>>() } else { 0 };
-            (live + slots) as u128
-        }
-        match self {
-            Self::Smoothing(codec) => bytes(codec, undo, cache),
-            Self::Volatility(codec) => bytes(codec, undo, cache),
-        }
-    }
-
-    pub(super) fn admits(self, snapshot: &[f64]) -> bool {
-        match self {
-            Self::Smoothing(codec) => codec.restore_bound(snapshot).is_some(),
-            Self::Volatility(codec) => codec.restore_bound(snapshot).is_some(),
-        }
-    }
-
-    pub(super) fn capture(self, ops: &Operands) -> Result<Option<Vec<f64>>> {
-        match self {
-            Self::Smoothing(codec) => capture(codec, ops),
-            Self::Volatility(codec) => capture(codec, ops),
-        }
-    }
-
-    pub(super) fn resume(
-        self, ops: &Operands, from: usize, prior: &[f64], out: &mut Vec<f64>, resident: u128,
-    ) -> Result<Option<Vec<f64>>> {
-        match self {
-            Self::Smoothing(codec) => resume(codec, ops, from, prior, out, resident),
-            Self::Volatility(codec) => resume(codec, ops, from, prior, out, resident),
-        }
-    }
-
-    pub(super) fn step(
-        self, snapshot: &[f64], next: &mut [f64], row: [f64; 3],
-    ) -> Option<f64> {
-        match self {
-            Self::Smoothing(codec) => step(codec, snapshot, next, row),
-            Self::Volatility(codec) => step(codec, snapshot, next, row),
-        }
-    }
-}
-
-const HEADER_WORDS: usize = 6;
-
-pub(crate) trait Recurrence: Copy + Send + Sync + 'static {
-    type State: Copy + Send + Sync;
-
-    const INPUTS: &'static [&'static str];
-
-    fn words(self) -> usize;
-    fn same_binding(self, other: Self) -> bool;
-    fn capture(self, data: [&[f64]; 3]) -> Option<Self::State>;
-    fn restore(self, snapshot: &[f64]) -> Option<Self::State>;
-    fn write(self, state: Self::State, words: &mut [f64]) -> Result<()>;
-    fn step(self, state: &mut Self::State, row: [f64; 3]) -> Result<f64>;
-    fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]) -> Result<()>;
-
-    /// The history rows a row needs before this recurrence advances by it once seeded:
-    /// `None` when any row advances it.
-    fn seed_gate(self) -> Option<usize> {
-        None
-    }
-
-    fn frame_words(self) -> usize {
-        HEADER_WORDS + self.words() + Self::INPUTS.len()
-    }
-}
-
-impl Recurrence for SmoothingCodec {
-    type State = SmoothingState;
-
-    const INPUTS: &'static [&'static str] = &["close"];
-
-    fn words(self) -> usize { SmoothingCodec::BOUND_WORDS }
-    fn same_binding(self, other: Self) -> bool { self.same_binding(other) }
-    fn capture(self, data: [&[f64]; 3]) -> Option<Self::State> { self.capture(data[0]) }
-    fn restore(self, snapshot: &[f64]) -> Option<Self::State> { self.restore_bound(snapshot) }
-    fn write(self, state: Self::State, words: &mut [f64]) -> Result<()> { self.write_bound(state, words) }
-    fn step(self, state: &mut Self::State, row: [f64; 3]) -> Result<f64> { self.advance(state, row[0]) }
-    fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]) -> Result<()> {
-        self.advance_block(state, data[0], values)
-    }
-}
-
-impl Recurrence for VolatilityCodec {
-    type State = VolatilityState;
-
-    const INPUTS: &'static [&'static str] = &["high", "low", "close"];
-
-    fn words(self) -> usize { self.bound_words() }
-    fn same_binding(self, other: Self) -> bool { self.same_binding(other) }
-    fn capture(self, data: [&[f64]; 3]) -> Option<Self::State> { self.capture(data) }
-    fn restore(self, snapshot: &[f64]) -> Option<Self::State> { self.restore_bound(snapshot) }
-    fn write(self, state: Self::State, words: &mut [f64]) -> Result<()> { self.write_bound(state, words) }
-    fn step(self, state: &mut Self::State, row: [f64; 3]) -> Result<f64> { self.advance(state, row) }
-    fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]) -> Result<()> {
-        self.advance_block(state, data, values)
-    }
-    fn seed_gate(self) -> Option<usize> { Some(self.seed_rows()) }
-}
-
-fn inputs<'a>(names: &[&str], ops: &'a Operands) -> Result<[Cow<'a, [f64]>; 3]> {
-    let mut data = std::array::from_fn(|_| Cow::Borrowed(&[] as &[f64]));
-    for (i, name) in names.iter().enumerate() {
-        data[i] = ops.f64(i, name)?;
-    }
-    Ok(data)
-}
-
-pub(super) fn bars<'a>(ops: &'a Operands) -> Result<[Cow<'a, [f64]>; 3]> {
-    inputs(VolatilityCodec::INPUTS, ops)
-}
-
-pub(super) fn enough_rows(origin: usize, row: usize, since: usize, required: usize) -> bool {
-    history_rows(origin, row, since).is_some_and(|rows| rows >= required)
-}
-
-/// The rows of a history starting at `since` through frame row `row`.
-fn history_rows(origin: usize, row: usize, since: usize) -> Option<usize> {
-    origin.checked_add(row).and_then(|at| at.checked_sub(since))
-}
-
-pub(super) fn has_volatility(name: &str, sub: Option<&str>, args: &[ArgValue]) -> bool {
-    matches!(codec(name, sub, args), Some(Codec::Volatility(_)))
-}
-
-pub(crate) fn volatility_values(
-    ops: &Operands, name: &str, sub: Option<&str>, args: &[ArgValue],
-) -> Option<Result<Column>> {
-    let Codec::Volatility(codec) = codec(name, sub, args)? else { return None; };
-    Some(bars(ops).and_then(|bars| {
-        // A multi-row normalized range can use the same bounded Wilder walk
-        // as ATR. The period-one projection still reads its lifted activity.
-        let bounded = (name == "atr" || (name == "natr" && arg_usize(args, 0) > 1))
-            && ops.all_bounded();
-        volas_compute::pass::ValueSink::run(ops.frame().storage(), |sink| {
-            Ok(Column::f64(codec.pass(bars.each_ref().map(Cow::as_ref), bounded, sink)))
-        })
-    }))
-}
-
-fn capture<C: Recurrence>(codec: C, ops: &Operands) -> Result<Option<Vec<f64>>> {
-    let data = continued!(super::propagate_memory(inputs(C::INPUTS, ops))?);
-    let live = continued!(codec.capture(data.each_ref().map(Cow::as_ref)));
-    let mut words = ops.frame().alloc(codec.words(), "recurrence snapshot", 0)?;
-    words.resize(codec.words(), 0.0);
-    codec.write(live, &mut words)?;
-    Ok(Some(words))
-}
-
-fn resume<C: Recurrence>(
-    codec: C, ops: &Operands, from: usize, snapshot: &[f64], out: &mut Vec<f64>, resident: u128,
-) -> Result<Option<Vec<f64>>> {
-    let mut live = continued!(codec.restore(snapshot));
-    let data = continued!(super::propagate_memory(inputs(C::INPUTS, ops))?);
-    if from > data[0].len() { return Ok(None); }
-    let values = data.each_ref().map(|v| v.get(from..).unwrap_or_default());
-    let frame = ops.frame();
-    let resident = resident + size_of_val(snapshot) as u128;
-    let mut next = frame.alloc(codec.words(), "recurrence snapshot", resident + out.capacity() as u128 * 8)?;
-    let row = out.len();
-    frame.reserve(out, values[0].len(), "directive output values", resident + next.capacity() as u128 * 8)?;
-    out.resize(row + values[0].len(), 0.0);
-    codec.advance(&mut live, values, &mut out[row..])?;
-    next.resize(codec.words(), 0.0);
-    codec.write(live, &mut next)?;
-    Ok(Some(next))
-}
-
-fn step<C: Recurrence>(codec: C, snapshot: &[f64], next: &mut [f64], row: [f64; 3]) -> Option<f64> {
-    let mut live = codec.restore(snapshot)?;
-    let value = advance_row(codec, &mut live, row).ok()?;
-    codec.write(live, next).ok().map(|()| value)
-}
-
-fn advance_row<C: Recurrence>(codec: C, live: &mut C::State, row: [f64; 3]) -> Result<f64> {
-    if row[..C::INPUTS.len()].iter().copied().any(is_missing) {
-        Ok(f64::NAN)
-    } else {
-        codec.step(live, row)
-    }
-}
-
-/// One cached recurrence: its activity at the last row and the short record of
-/// the row before, which a replaced last row or an export of that row reads.
-#[derive(Clone, Copy)]
-pub(crate) struct ResumeSession<C: Recurrence> {
-    codec: C,
-    activity: Activity<C::State>,
-    header: [f64; HEADER_WORDS],
-}
-
-/// What a cached recurrence carries at its last row.
-#[derive(Clone, Copy)]
-enum Activity<S> {
-    /// A seeded recurrence and, when kept, its activity at the row before.
-    Seeded { live: S, undo: Option<S> },
-    /// A recurrence still in its warm-up: `len` words, the session's storage, that
-    /// carry `rows` complete rows, and whether the row before carried the same words.
-    Unseeded { len: usize, rows: usize, undo: bool },
-}
-
-impl<C: Recurrence> LiveState for ResumeSession<C> {
-    type Item = f64;
-
-    fn snapshot_len(&self) -> usize {
-        match self.activity {
-            Activity::Seeded { .. } => self.codec.frame_words(),
-            Activity::Unseeded { len, .. } => len,
-        }
-    }
-
-    fn write_snapshot(&self, storage: &[f64], output: &mut [f64]) {
-        match self.activity {
-            Activity::Seeded { live, .. } => {
-                output[..HEADER_WORDS].copy_from_slice(&self.header);
-                // The session restored its activity with this codec and sized the output for it.
-                self.codec.write(live, &mut output[HEADER_WORDS..HEADER_WORDS + self.codec.words()])
-                    .expect("a resume session owns its activity");
-            }
-            Activity::Unseeded { .. } => output.copy_from_slice(storage),
-        }
-    }
-
-    fn previous(&self) -> Option<Self> {
-        let activity = match self.activity {
-            Activity::Seeded { undo: Some(live), .. } => Activity::Seeded { live, undo: None },
-            Activity::Unseeded { len, rows, undo: true } => Activity::Unseeded { len, rows, undo: false },
-            _ => return None,
-        };
-        Some(Self { activity, ..*self })
-    }
-
-    fn storage_len(&self) -> usize {
-        match self.activity {
-            Activity::Seeded { .. } => 0,
-            Activity::Unseeded { len, .. } => len,
-        }
-    }
-
-    fn seed_storage(&self, words: &[f64], storage: &mut [f64]) -> Option<()> {
-        let count = self.storage_len();
-        if storage.len() != count {
-            return None;
-        }
-        if count != 0 {
-            if words.len() != count {
-                return None;
-            }
-            storage.copy_from_slice(words);
-        }
-        Some(())
-    }
-}
-
-impl<C: Recurrence> ResumeSession<C> {
-    fn open(cmd: &super::BoundCommand, codec: C, state: &StateBuffer) -> Option<Self> {
-        if let Some(session) = state.live::<Self>() {
-            return codec.same_binding(session.codec).then_some(session);
-        }
-        Self::restore(cmd, codec, state.words()?)
-    }
-
-    /// A session of `words`: a seeded recurrence, or the complete rows of its warm-up.
-    fn restore(cmd: &super::BoundCommand, codec: C, words: &[f64]) -> Option<Self> {
-        let header = words.get(..HEADER_WORDS)?.try_into().ok()?;
-        let activity = match super::state::live_kernel(cmd, words) {
-            Some(kernel) => Activity::Seeded { live: codec.restore(kernel)?, undo: None },
-            None => Activity::Unseeded { len: words.len(), rows: super::state::warm_up_rows(cmd, words)?, undo: false },
-        };
-        Some(Self { codec, activity, header })
-    }
-
-    /// The seeded activity, when the session has one.
-    fn seeded(self) -> Option<C::State> {
-        match self.activity {
-            Activity::Seeded { live, .. } => Some(live),
-            Activity::Unseeded { .. } => None,
-        }
-    }
-
-    /// Advance one row, keeping the activity it leaves as the last-row record. A
-    /// recurrence gated by its seed rows declines a row with fewer `history` rows than
-    /// its seed (or than a warm-up carries); a warm-up advances only past a row with a
-    /// missing input, which keeps its words, and declines any other.
-    fn advance_one(&mut self, row: [f64; 3], history: Option<usize>) -> Result<Option<f64>> {
-        if let Some(seed) = self.codec.seed_gate() {
-            let required = match self.activity {
-                Activity::Seeded { .. } => seed,
-                Activity::Unseeded { rows, .. } => rows,
-            };
-            if history.is_none_or(|rows| rows < required) {
-                return Ok(None);
-            }
-        }
-        match &mut self.activity {
-            Activity::Seeded { live, undo } => {
-                *undo = Some(*live);
-                advance_row(self.codec, live, row).map(Some)
-            }
-            Activity::Unseeded { undo, .. } => {
-                if !row[..C::INPUTS.len()].iter().copied().any(is_missing) {
-                    return Ok(None);
-                }
-                *undo = true;
-                Ok(Some(f64::NAN))
-            }
-        }
-    }
-}
-
-fn advance_block<C: Recurrence>(codec: C, live: &mut C::State, data: [&[f64]; 3], values: &mut [f64]) -> Result<()> {
-    if data[..C::INPUTS.len()].iter().any(|&v| any_missing(v)) {
-        for (i, value) in values.iter_mut().enumerate() {
-            *value = advance_row(codec, live, data.map(|v| v.get(i).copied().unwrap_or(0.0)))?;
-        }
-        Ok(())
-    } else {
-        codec.advance(live, data, values)
-    }
-}
-
-/// A cache endpoint before it is placed: frozen words, or a live session with the
-/// words it was restored from (a warm-up keeps them as its storage).
-enum Endpoint {
-    Words(Vec<f64>),
-    Smoothing(ResumeSession<SmoothingCodec>, Vec<f64>),
-    Volatility(ResumeSession<VolatilityCodec>, Vec<f64>),
-}
-
-// The existing terminal-word allowance covers the fallback payloads.
-pub(super) const CACHE_ENDPOINT_HEADERS: u128 = {
-    let smoothing = StateBuffer::live_bytes::<ResumeSession<SmoothingCodec>>();
-    let volatility = StateBuffer::live_bytes::<ResumeSession<VolatilityCodec>>();
-    if smoothing > volatility { smoothing } else { volatility }
-} as u128;
-
-impl Endpoint {
-    fn bytes(&self) -> u128 {
-        match self {
-            Self::Words(words) => StateBuffer::FROZEN_HEADER_BYTES as u128 + words.capacity() as u128 * 8,
-            Self::Smoothing(session, _) => live_endpoint_bytes(session),
-            Self::Volatility(session, _) => live_endpoint_bytes(session),
-        }
-    }
-
-    fn materialize(self, workspace: &mut StateWorkspace) -> Result<StateBuffer> {
-        match self {
-            Self::Words(words) => StateBuffer::from_words_in(words, workspace),
-            Self::Smoothing(session, words) => place_live(session, &words, workspace),
-            Self::Volatility(session, words) => place_live(session, &words, workspace),
-        }
-    }
-}
-
-fn live_endpoint_bytes<C: Recurrence>(session: &ResumeSession<C>) -> u128 {
-    StateBuffer::live_bytes::<ResumeSession<C>>() as u128 + session.storage_len() as u128 * 8
-}
-
-fn place_live<C: Recurrence>(session: ResumeSession<C>, words: &[f64], workspace: &mut StateWorkspace) -> Result<StateBuffer> {
-    let mut slot = None;
-    StateBuffer::stage_live(&mut slot, session.storage_len(), workspace, |storage| {
-        session.seed_storage(words, storage).expect("restored continuation matches its storage");
-        session
-    })?;
-    Ok(slot.expect("staged continuation"))
-}
-
-/// One live session at the last row, placed as `live` with the words it was restored
-/// from. A restorable seeded earlier row becomes its record; an earlier row that is
-/// not one stays frozen words. Words no session restores stay frozen.
-fn session_pair<C: Recurrence>(
-    cmd: &super::BoundCommand, codec: C, after: Vec<f64>, before: Option<Vec<f64>>,
-    live: fn(ResumeSession<C>, Vec<f64>) -> Endpoint,
-) -> (Endpoint, Option<Vec<f64>>) {
-    let Some(mut session) = ResumeSession::restore(cmd, codec, &after) else { return (Endpoint::Words(after), before); };
-    if let Activity::Seeded { undo, .. } = &mut session.activity {
-        *undo = before.as_deref().and_then(|words| ResumeSession::restore(cmd, codec, words)).and_then(ResumeSession::seeded);
-    }
-    let before = before.filter(|_| session.previous().is_none());
-    (live(session, after), before)
-}
+pub(super) const CACHE_ENDPOINT_HEADERS: u128 = StateBuffer::FROZEN_HEADER_BYTES as u128;
 
 pub(super) fn cache_endpoints(
-    frame: Frame<'_>, node: &Ast, after: Option<Vec<f64>>, before: Option<Vec<f64>>,
+    frame: Frame<'_>, after: Option<Vec<f64>>, before: Option<Vec<f64>>,
 ) -> Result<[Option<StateBuffer>; 2]> {
-    let endpoints = endpoints(node, after, before);
-    let bytes = endpoints.iter().flatten().map(Endpoint::bytes).sum();
+    let bytes = StateBuffer::word_pair_bytes([after.as_ref(), before.as_ref()]);
     if bytes == 0 { return Ok([None, None]); }
-    let storage = frame.storage().expect("cache execution is admitted");
-    place(endpoints, &mut StateWorkspace::admit_in(&mut storage.state_credit("cache endpoints", 0, bytes)?)?)
+    let storage = frame.storage();
+    let mut workspace = StateWorkspace::admit_in(&mut storage.state_credit("cache endpoints", 0, bytes)?)?;
+    StateBuffer::word_pair_in_workspace([after, before], &mut workspace)
 }
 
-/// The endpoint words a resume of `node` left, placed as its cache holds them (see
-/// [`cache_endpoints`]) and admitted on the host with `resident` bytes still held.
-pub(crate) fn resumed_endpoints(node: &Ast, after: Vec<f64>, before: Vec<f64>, resident: u128) -> Result<[Option<StateBuffer>; 2]> {
-    let endpoints = endpoints(node, Some(after), Some(before));
-    let bytes = endpoints.iter().flatten().map(Endpoint::bytes).sum();
-    place(endpoints, &mut StateWorkspace::admit_host("continuation state", resident, bytes)?)
-}
-
-/// A recurrence's words become its live session (a warm-up included) with the row
-/// before as its record; any other words stay frozen.
-fn endpoints(node: &Ast, after: Option<Vec<f64>>, before: Option<Vec<f64>>) -> [Option<Endpoint>; 2] {
-    let bound = match node.continuation() {
-        Continuation::Own(cmd) => {
-            let cmd = super::bound(cmd);
-            codec(cmd.name, cmd.sub, cmd.args).map(|codec| (cmd, codec))
-        }
-        _ => None,
-    };
-    let (after, before) = match (&bound, after) {
-        (Some((cmd, Codec::Smoothing(codec))), Some(words)) => {
-            let (after, before) = session_pair(cmd, *codec, words, before, Endpoint::Smoothing);
-            (Some(after), before)
-        }
-        (Some((cmd, Codec::Volatility(codec))), Some(words)) => {
-            let (after, before) = session_pair(cmd, *codec, words, before, Endpoint::Volatility);
-            (Some(after), before)
-        }
-        (_, after) => (after.map(Endpoint::Words), before),
-    };
-    [after, before.map(Endpoint::Words)]
-}
-
-fn place([after, before]: [Option<Endpoint>; 2], workspace: &mut StateWorkspace) -> Result<[Option<StateBuffer>; 2]> {
-    let mut materialize = |endpoint: Option<Endpoint>| endpoint.map(|endpoint| endpoint.materialize(workspace)).transpose();
-    let after = materialize(after)?;
-    let before = match materialize(before)? {
-        Some(before) => Some(before),
-        None => after.as_ref().and_then(StateBuffer::previous),
-    };
-    Ok([after, before])
-}
-
-/// Whether this continuation can retain its active recurrence in the cache.
 #[doc(hidden)]
-pub fn uses_resume_cache(node: &Ast) -> bool {
+pub fn uses_resume_cache(node: &Ast, options: IndicatorOptions) -> bool {
     let Continuation::Own(cmd) = node.continuation() else { return false; };
-    let bc = super::bound(cmd);
-    codec(bc.name, bc.sub, bc.args).is_some()
+    let bound = super::bound(cmd);
+    typed_codec(&bound, options).is_ok_and(|codec| codec.is_some())
 }
 
-/// One row of a cached recurrence, read before its continuation is lent: the live
-/// session of its codec advances by these operands
-/// ([`crate::frame_runtime::advance_cached`]).
-pub(crate) enum LiveRow<'a> {
-    Smoothing(LiveStep<'a, SmoothingCodec>),
-    Volatility(LiveStep<'a, VolatilityCodec>),
-    /// The row holds no operands a session can advance by.
-    Unavailable,
+/// Single owner: whether a bound directive carries continuation state across
+/// compaction, slicing, and checkpoint replay.
+pub(crate) fn directive_carries_continuation(node: &Ast) -> bool {
+    !matches!(node.continuation(), Continuation::None)
 }
 
-/// The bound command, codec and operands of one live row, and the history rows
-/// through it.
-pub(crate) struct LiveStep<'a, C> {
-    cmd: super::BoundCommand<'a>,
-    codec: C,
-    values: [f64; 3],
-    history: Option<usize>,
+pub(crate) fn sum_kernel(period: usize) -> IndicatorKernel {
+    IndicatorKernel::WindowReduction { period, reduction: Reduction::Sum }
 }
 
-impl<C: Recurrence> LiveStep<'_, C> {
-    /// The committed session of this binding, or one restored from its words.
-    pub(crate) fn open(&self, state: &StateBuffer) -> Option<ResumeSession<C>> {
-        ResumeSession::open(&self.cmd, self.codec, state)
+/// The compute kernel for the bound command's real operand slots.
+pub(crate) fn kernel(cmd: &super::BoundCommand<'_>) -> Result<Option<IndicatorKernel>> {
+    use volas_compute::metadata::{
+        oscillator_order, BollLine, CumulativeVolume, DirectionalLine, FiniteComposition, GainLossCodec, HilbertLine,
+        KdjLine, LinregLine, MaStage, Momentum, RecursivePpo,
+    };
+
+    let p = |slot| arg_usize(cmd.args, slot);
+    let times = |slot| arg_f64(cmd.args, slot);
+    let ma = |period, matype| {
+        MaStage::new(period, matype)
+        .ok_or_else(|| volas_core::VolasError::Value("invalid moving average".into()))
+    };
+    let kernel = match (cmd.name, cmd.sub) {
+        ("ema", _) => IndicatorKernel::Smoothing(SmoothingCodec::ema(p(0))),
+        ("smma", _) => IndicatorKernel::Smoothing(SmoothingCodec::wilder(p(0))),
+        ("keltner", None) => IndicatorKernel::Smoothing(SmoothingCodec::keltner_middle(p(0))),
+        ("atr", _) => IndicatorKernel::Volatility(VolatilityCodec::atr(p(0))),
+        ("natr", _) => IndicatorKernel::Volatility(VolatilityCodec::natr(p(0))),
+        ("keltner", Some(band)) => IndicatorKernel::Volatility(VolatilityCodec::keltner(
+            p(0), p(1), times(2), band == "upper",
+        )),
+        ("kcw", _) => IndicatorKernel::Volatility(VolatilityCodec::width(p(0), p(1), times(2))),
+        ("supertrend", sub) => {
+            IndicatorKernel::Volatility(VolatilityCodec::supertrend(p(0), times(1), sub.is_some()))
+        }
+        ("apo" | "dma" | "macdext", sub) => {
+            let (fast, slow, signal) = match cmd.name {
+                "apo" => {
+                    let (fast, slow) = oscillator_order((p(0), p(2)), (p(1), p(2)));
+                    (ma(fast.0, fast.1)?, ma(slow.0, slow.1)?, None)
+                }
+                "dma" => (ma(p(0), 0)?, ma(p(1), 0)?, sub.map(|_| ma(p(2), 0)).transpose()?),
+                _ => {
+                    let (fast, slow) = oscillator_order((p(0), p(1)), (p(2), p(3)));
+                    let signal = sub.map(|_| ma(p(4), p(5))).transpose()?;
+                    (ma(fast.0, fast.1)?, ma(slow.0, slow.1)?, signal)
+                }
+            };
+            IndicatorKernel::MovingAverageDifference { fast, slow, signal, histogram: sub == Some("histogram") }
+        }
+        ("macd" | "macdfix", sub) => {
+            let (fast, slow, signal_slot) = if cmd.name == "macdfix" {
+                (12, 26, 0)
+            } else {
+                (p(0).min(p(1)), p(0).max(p(1)), 2)
+            };
+            IndicatorKernel::Macd {
+                fast, slow, signal: sub.map(|_| p(signal_slot)), histogram: sub == Some("histogram"),
+            }
+        }
+        ("tr", _) => IndicatorKernel::TrueRange,
+        ("kdj", sub) => {
+            let (line, period_d, init) = match sub {
+                Some("k") => (KdjLine::K, 1, times(2)),
+                Some("d") => (KdjLine::D, p(2), times(3)),
+                _ => (KdjLine::J, p(2), times(3)),
+            };
+            IndicatorKernel::Kdj { period_rsv: p(0), period_k: p(1), period_d, init, line }
+        }
+        ("crsi", _) => IndicatorKernel::ConnorsRsi { rsi_len: p(0), streak_len: p(1), rank_len: p(2) },
+        ("sar", _) => IndicatorKernel::Sar { acceleration: times(0), maximum: times(1) },
+        ("sarext", _) => IndicatorKernel::SarExt {
+            start_value: times(0), offset_on_reverse: times(1),
+            long: [times(2), times(3), times(4)], short: [times(5), times(6), times(7)],
+        },
+        ("asi", _) => IndicatorKernel::AccumulativeSwing { limit: times(0) },
+        ("efi", _) => IndicatorKernel::ElderForce { period: p(0) },
+        ("hv", _) => IndicatorKernel::HistoricalVolatility {
+            period: p(0), annualization: crate::exec::hv_annualization(cmd.args),
+        },
+        ("mom" | "roc" | "rocp" | "rocr" | "rocr100", _) => {
+            let metric = match cmd.name {
+                "mom" => Momentum::Mom,
+                "roc" => Momentum::Roc,
+                "rocp" => Momentum::Rocp,
+                "rocr" => Momentum::Rocr,
+                _ => Momentum::Rocr100,
+            };
+            IndicatorKernel::LaggedMomentum { period: p(0), metric }
+        }
+        ("change", _) => IndicatorKernel::LaggedMomentum {
+            period: p(0) - 1, metric: Momentum::Change,
+        },
+        ("increase", _) => IndicatorKernel::Increase {
+            repeat: p(0), direction: cmd.args[1].as_i64() as i32,
+        },
+        ("vwma", _) => IndicatorKernel::VolumeWeightedAverage { period: p(0) },
+        ("dpo", _) => IndicatorKernel::DetrendedPrice { period: p(0) },
+        ("willr", _) => IndicatorKernel::WilliamsR { period: p(0) },
+        ("maxindex" | "minindex" | "minmaxindex", sub) => IndicatorKernel::ExtremeIndex {
+            period: p(0), maximum: cmd.name == "maxindex" || sub == Some("max"),
+        },
+        ("linearreg" | "linearreg_slope" | "linearreg_intercept" | "linearreg_angle" | "tsf", _) => {
+            let line = match cmd.name {
+                "linearreg_slope" => LinregLine::Slope,
+                "linearreg_intercept" => LinregLine::Intercept,
+                "linearreg_angle" => LinregLine::Angle,
+                "tsf" => LinregLine::Forecast,
+                _ => LinregLine::Value,
+            };
+            IndicatorKernel::LinearRegression { period: p(0), line }
+        }
+        ("correl", _) => IndicatorKernel::Correlation { period: p(0) },
+        ("stddev", _) => IndicatorKernel::StandardDeviation { period: p(0), multiplier: times(1) },
+        ("cog", _) => IndicatorKernel::CenterOfGravity { period: p(0) },
+        ("cci", _) => IndicatorKernel::CommodityChannel { period: p(0) },
+        ("cmf", _) => IndicatorKernel::ChaikinMoneyFlow { period: p(0) },
+        ("vr", _) => IndicatorKernel::VolumeRatio { period: p(0) },
+        ("coppock", _) => IndicatorKernel::Coppock { period: p(0), long: p(1), short: p(2) },
+        ("mfi", _) => IndicatorKernel::MoneyFlowIndex { period: p(0) },
+        ("mass_index", _) => IndicatorKernel::MassIndex { period: p(0) },
+        ("kst", _) => IndicatorKernel::Kst,
+        ("tsi", _) => IndicatorKernel::Tsi { long: p(0), short: p(1) },
+        ("trix", _) => IndicatorKernel::Trix { period: p(0) },
+        ("accbands", Some(line @ ("upper" | "lower"))) => IndicatorKernel::AccelerationBand {
+            period: p(0), upper: line == "upper",
+        },
+        ("imi", _) => IndicatorKernel::IntradayMomentum { period: p(0) },
+        ("emv", _) => IndicatorKernel::EaseOfMovement { period: p(0) },
+        ("ultosc", _) => IndicatorKernel::UltimateOscillator { periods: [p(0), p(1), p(2)] },
+        ("wvad", _) => IndicatorKernel::WilliamsVariableAccumulationDistribution { period: p(0) },
+        ("beta", _) => IndicatorKernel::Beta { period: p(0) },
+        ("relative_vigor", sub) => IndicatorKernel::RelativeVigor {
+            period: p(0), signal: sub == Some("signal"),
+        },
+        ("avgprice", _) => IndicatorKernel::AveragePrice,
+        ("medprice", _) => IndicatorKernel::MedianPrice,
+        ("typprice", _) => IndicatorKernel::TypicalPrice,
+        ("wclprice", _) => IndicatorKernel::WeightedClosePrice,
+        ("bop", _) => IndicatorKernel::BalanceOfPower,
+        ("hma" | "bbi" | "dkx", sub) => {
+            let composition = match cmd.name {
+                "hma" => FiniteComposition::hma(p(0)),
+                "bbi" => FiniteComposition::bbi([p(0), p(1), p(2), p(3)]),
+                _ => FiniteComposition::dkx(sub.map(|_| p(0))),
+            }.ok_or_else(|| {
+                volas_core::VolasError::Value("invalid finite indicator stages".into())
+            })?;
+            IndicatorKernel::FiniteComposition(composition)
+        }
+        ("ppo" | "bias", _) => {
+            let (fast, slow, matype) = if cmd.name == "bias" {
+                (1, p(0), 0)
+            } else {
+                (p(0).min(p(1)), p(0).max(p(1)), p(2))
+            };
+            if let Some(ppo) = RecursivePpo::new(fast, slow, matype) {
+                IndicatorKernel::RecursivePpo(ppo)
+            } else {
+                let composition = FiniteComposition::percentage(ma(fast, matype)?, ma(slow, matype)?)
+                    .ok_or_else(|| {
+                            volas_core::VolasError::Value("invalid percentage oscillator stages".into())
+                        })?;
+                IndicatorKernel::FiniteComposition(composition)
+            }
+        }
+        ("rsv", _) => IndicatorKernel::Rsv { period: p(0) },
+        ("stoch" | "stochf" | "stochrsi", sub) => {
+            let (period, stages, rsi_period) = match (cmd.name, sub) {
+                ("stoch", Some("d")) => {
+                    (p(0), [Some(ma(p(1), p(2))?), Some(ma(p(3), p(4))?)], None)
+                }
+                ("stoch", _) | ("stochf", Some("d")) => (p(0), [Some(ma(p(1), p(2))?), None], None),
+                ("stochrsi", sub) => (p(1), [sub.filter(|line| *line == "d").map(|_| ma(p(2), p(3))).transpose()?, None], Some(p(0))),
+                _ => (p(0), [None; 2], None),
+            };
+            IndicatorKernel::Stochastic { period, stages, rsi_period }
+        }
+        ("stoch_momentum", sub) => IndicatorKernel::StochasticMomentum {
+            period: p(0), smoothing: p(1), signal: sub.map(|_| p(2)),
+        },
+        ("rsi", _) => IndicatorKernel::GainLoss(GainLossCodec::rsi(p(0))),
+        ("cmo", _) => IndicatorKernel::GainLoss(GainLossCodec::cmo(p(0))),
+        ("plus_dm" | "minus_dm" | "plus_di" | "minus_di" | "dx" | "adx" | "adxr", _) => {
+            let line = match cmd.name {
+                "plus_dm" => DirectionalLine::PlusMovement,
+                "minus_dm" => DirectionalLine::MinusMovement,
+                "plus_di" => DirectionalLine::PlusIndicator,
+                "minus_di" => DirectionalLine::MinusIndicator,
+                "dx" => DirectionalLine::Dx,
+                "adx" => DirectionalLine::Adx,
+                _ => DirectionalLine::Adxr,
+            };
+            IndicatorKernel::Directional { line, period: p(0) }
+        }
+        ("ht_dcperiod" | "ht_dcphase" | "ht_phasor" | "ht_sine" | "ht_trendline" | "ht_trendmode" | "mama", sub) => {
+            let line = match cmd.name {
+                "ht_dcperiod" => HilbertLine::DcPeriod,
+                "ht_dcphase" => HilbertLine::DcPhase,
+                "ht_phasor" => HilbertLine::Phasor,
+                "ht_sine" => HilbertLine::Sine,
+                "ht_trendline" => HilbertLine::TrendLine,
+                "ht_trendmode" => HilbertLine::TrendMode,
+                _ => HilbertLine::Mama { fast_limit: times(0), slow_limit: times(1) },
+            };
+            IndicatorKernel::Hilbert { line, second: sub.is_some() }
+        }
+        ("ad" | "adosc" | "obv" | "pvt" | "nvi" | "pvi" | "wad", _) => {
+            let kind = match cmd.name {
+                "ad" => CumulativeVolume::Ad,
+                "adosc" => CumulativeVolume::AdOsc { fast: p(0), slow: p(1) },
+                "obv" => CumulativeVolume::Obv,
+                "pvt" => CumulativeVolume::Pvt,
+                "nvi" => CumulativeVolume::Nvi,
+                "pvi" => CumulativeVolume::Pvi,
+                _ => CumulativeVolume::Wad,
+            };
+            IndicatorKernel::CumulativeVolume(kind)
+        }
+        ("t3", _) if times(1) != 0.7 => IndicatorKernel::Tillson { period: p(0), vfactor: times(1) },
+        ("ma" | "wma" | "dema" | "tema" | "trima" | "kama" | "t3", _) | ("boll" | "accbands", None) => {
+            let matype = match cmd.name {
+                "ma" => p(1),
+                "wma" => 2,
+                "dema" => 3,
+                "tema" => 4,
+                "trima" => 5,
+                "kama" => 6,
+                "t3" => 8,
+                _ => 0,
+            };
+            IndicatorKernel::MovingAverage(ma(p(0), matype)?)
+        }
+        ("boll", Some(line @ ("upper" | "lower"))) => IndicatorKernel::Bollinger {
+            period: p(0),
+            times: times(1),
+            line: if line == "upper" { BollLine::Upper } else { BollLine::Lower },
+        },
+        ("bbw", _) => IndicatorKernel::Bollinger { period: p(0), times: 2.0, line: BollLine::Width },
+        ("sum", _) => sum_kernel(p(0)),
+        ("hhv", _) | ("donchian", Some("upper")) | ("minmax", Some("max")) => {
+            IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Max }
+        }
+        ("llv", _) | ("donchian", Some("lower")) | ("minmax", Some("min")) => {
+            IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Min }
+        }
+        ("var", _) => IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Var { ddof: 0 } },
+        ("mavp", _) => super::mavp::Mavp::new(cmd.args).kernel()?,
+        _ => return Ok(None),
+    };
+    Ok(Some(kernel))
+}
+
+/// The math codec and clock for the bound command's real operand slots.
+pub(crate) fn typed_codec(
+    cmd: &super::BoundCommand<'_>, options: IndicatorOptions,
+) -> Result<Option<(volas_compute::resume::IndicatorCodec, Clock)>> {
+    let Some(kernel) = kernel(cmd)? else { return Ok(None); };
+    let codec = volas_compute::resume::IndicatorCodec::new(kernel, options)?;
+    let clock = codec.clock();
+    Ok(Some((codec, clock)))
+}
+
+pub(super) fn typed_work_bytes(
+    cmd: &super::BoundCommand<'_>, options: IndicatorOptions, rows: usize, prefix: usize,
+) -> Result<Option<u128>> {
+    let Some((codec, _)) = typed_codec(cmd, options)? else { return Ok(None); };
+    if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
+        return Ok(Some(0));
+    }
+    let words = codec.state_words_for_prefix(prefix)?.checked_add(1)
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("directive state words"))?;
+    let endpoints = 4 * (words as u128 * 16
+        + size_of::<crate::live::Checkpoint>() as u128 + volas_compute::StateWords::OWNED_HEADER_BYTES);
+    // Block execution reads the typed operands directly. The row flags live
+    // beside the output until they are packed into the column's validity.
+    // Live ring sessions have a separate admission when a cache row opens one.
+    let working = rows as u128 * (size_of::<f64>() + size_of::<bool>()) as u128
+        + rows.div_ceil(64) as u128 * 8;
+    Ok(Some(codec.peak_state_bytes_for_prefix(prefix)?.saturating_add(endpoints).saturating_add(working)))
+}
+
+pub(super) fn layout_buffer<'a>(
+    count: usize, inline: &'a mut [RingLayout], large: &'a mut Vec<RingLayout>,
+    admit: impl FnOnce(usize) -> Result<()>,
+) -> Result<&'a mut [RingLayout]> {
+    if count <= inline.len() { return Ok(&mut inline[..count]); }
+    admit(count)?;
+    volas_core::reserve_row_storage(count, "directive ring layouts", |count| {
+        large.try_reserve_exact(count)
+    })?;
+    large.resize(count, RingLayout::default());
+    Ok(large)
+}
+
+pub(super) struct TypedInputs<'a> {
+    columns: [Option<(Cow<'a, Column>, usize)>; crate::operands::SLOTS],
+    len: usize,
+    pub(super) bytes: u128,
+}
+
+impl<'a> TypedInputs<'a> {
+    fn new(ops: &'a Operands<'_>, cmd: &super::BoundCommand<'_>, borrow_range: bool) -> Result<Self> {
+        let names = cmd.spec.series;
+        let mut columns: [Option<(Cow<'_, Column>, usize)>; crate::operands::SLOTS] =
+            std::array::from_fn(|_| None);
+        let mut bytes = 0;
+        for (slot, name) in names.iter().enumerate() {
+            if let Some(prior) = crate::operands::repeated_literal(cmd.series, slot) {
+                columns[slot] = columns[prior].clone();
+                continue;
+            }
+            let (input, offset) = if borrow_range {
+                ops.input_in(slot, name, bytes)?
+            } else {
+                (ops.column_in(slot, name, bytes)?, 0)
+            };
+            if let Cow::Owned(column) = &input { bytes += column.allocated_bytes(); }
+            columns[slot] = Some((input, offset));
+        }
+        Ok(Self { columns, len: names.len(), bytes })
     }
 
-    /// Advance the session by the row, keeping the row before as its record.
-    pub(crate) fn advance(&self, session: &mut ResumeSession<C>) -> Result<Option<f64>> {
-        session.advance_one(self.values, self.history)
+    pub(super) fn columns(&self) -> [&Column; crate::operands::SLOTS] {
+        let first = self.columns[0].as_ref().expect("math kernel reads at least one column").0.as_ref();
+        self.columns.each_ref().map(|entry| entry.as_ref().map_or(first, |(column, _)| column.as_ref()))
+    }
+
+    pub(super) fn capture_range(&self, ops: &Operands<'_>) -> Option<(usize, std::ops::Range<usize>)> {
+        let (first, offset) = self.columns[0].as_ref()?;
+        if self.columns[..self.len].iter().flatten().any(|(column, at)| at != offset || column.len() != first.len()) {
+            return None;
+        }
+        Some((ops.origin().checked_sub(*offset)?, *offset..*offset + ops.len()))
+    }
+
+    pub(super) fn for_capture(ops: &'a Operands<'_>, cmd: &super::BoundCommand<'_>) -> Result<Self> {
+        let mut inputs = Self::new(ops, cmd, true)?;
+        if inputs.capture_range(ops).is_some() { return Ok(inputs); }
+        for (column, offset) in inputs.columns[..inputs.len].iter_mut().flatten() {
+            let end = *offset + ops.len();
+            if *offset == 0 && end == column.len() { continue; }
+            let workspace = ops.frame().with_resident(inputs.bytes).storage();
+            let slice = crate::exec::slice_operand(column, *offset, end, &workspace)?;
+            if let Cow::Owned(column) = column { inputs.bytes -= column.allocated_bytes(); }
+            inputs.bytes += slice.allocated_bytes();
+            *column = Cow::Owned(slice);
+            *offset = 0;
+        }
+        Ok(inputs)
+    }
+
+    fn row(&self, row: usize) -> Result<[Scalar; crate::operands::SLOTS]> {
+        let mut cells = [Scalar::NA(DType::F64); crate::operands::SLOTS];
+        for (cell, input) in cells.iter_mut().zip(&self.columns[..self.len]) {
+            let (column, offset) = input.as_ref().expect("resolved math operand");
+            *cell = column.numeric_scalar_at(offset + row)?;
+        }
+        Ok(cells)
     }
 }
 
-/// Row `row` of `node` as its live session advances it, reading operands from `df`
-/// (the frame, or the frame preceded by its lead). `None` when the node is not a
-/// recurrence, whose continuation is its live session alone.
-pub(crate) fn live_row<'a>(df: &DataFrame, node: &'a Ast, (row, since): (usize, usize)) -> Option<LiveRow<'a>> {
-    let Continuation::Own(cmd) = node.continuation() else { return None; };
-    let bc = super::bound(cmd);
-    let codec = codec(bc.name, bc.sub, bc.args)?;
-    Some(live_values(df, node, cmd, &bc, (row, since)).map_or(LiveRow::Unavailable, |(values, history)| match codec {
-        Codec::Smoothing(codec) => LiveRow::Smoothing(LiveStep { cmd: bc, codec, values, history }),
-        Codec::Volatility(codec) => LiveRow::Volatility(LiveStep { cmd: bc, codec, values, history }),
-    }))
+pub(super) use volas_compute::resume::input_error_at_row as row_error;
+
+pub(super) fn resume_value(result: Result<StepOutcome>, row: usize) -> Result<Option<Option<f64>>> {
+    match result {
+        Ok(StepOutcome::Value(value)) => Ok(Some(value)),
+        Ok(StepOutcome::RescaleDeclined) => Ok(None),
+        Err(error) => Err(row_error(error, row)),
+    }
 }
 
-/// The operands of row `row` and the history rows through it, when the frame holds them.
-fn live_values(
-    df: &DataFrame, node: &Ast, cmd: &crate::types::Command<crate::types::Bound>, bc: &super::BoundCommand,
-    (row, since): (usize, usize),
-) -> Option<([f64; 3], Option<usize>)> {
-    if row >= df.height() || !super::holds_operands(df, node, row, since) { return None; }
-    let mut values = [0.0; 3];
-    for (slot, &name) in bc.spec.series.iter().enumerate() {
-        values[slot] = super::row::operand(df, cmd, slot, name, row, &|_, _| None)?;
+pub(crate) fn typed_values(ops: &Operands<'_>, cmd: &super::BoundCommand<'_>) -> Result<Option<Column>> {
+    let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else { return Ok(None); };
+    if let [name] = cmd.spec.series {
+        let input = ops.column_in(0, name, 0)?;
+        let owned = match &input {
+            Cow::Owned(column) => column.allocated_bytes(),
+            Cow::Borrowed(_) => 0,
+        };
+        let mut budget = ops.frame().with_resident(owned).sub_budget(ops.len())?;
+        return codec.column(&[&input], ops.origin(), &mut budget).map(Some);
     }
-    Some((values, history_rows(df.origin(), row, since)))
+    let inputs = TypedInputs::new(ops, cmd, false)?;
+    let mut budget = ops.frame().with_resident(inputs.bytes).sub_budget(ops.len())?;
+    codec.column(&inputs.columns()[..inputs.len], ops.origin(), &mut budget)
+        .map(Some)
+}
+
+pub(super) fn typed_pass(
+    ops: &Operands<'_>, cmd: &super::BoundCommand<'_>, marks: &[usize], periodic: bool,
+) -> Result<Option<super::states::WithAnchors>> {
+    let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else { return Ok(None); };
+    let inputs = TypedInputs::for_capture(ops, cmd)?;
+    let storage = ops.frame().storage();
+    let (origin, rows) = inputs.capture_range(ops).expect("resolved capture range");
+    let columns = inputs.columns();
+    let mut marks = marks;
+    if periodic {
+        if let Some(&last) = marks.last() {
+            if let Some(earliest) = codec.earliest_seeded_mark(&columns[..inputs.len], rows.start..rows.start + last) {
+                marks = &marks[marks.partition_point(|&mark| mark < earliest)..];
+            }
+        }
+    }
+    let storage = storage.with_resident(inputs.bytes);
+    let first_mark = marks.first().map(|&end| end - 1);
+    let mut shifted = Vec::new();
+    let covered = codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix;
+    let offset = if covered { ops.origin() } else { rows.start };
+    let marks = if offset == 0 || marks.is_empty() { marks } else {
+        shifted = storage.alloc_vec(marks.len(), 0)?;
+        shifted.extend(marks.iter().map(|end| offset + end));
+        &shifted
+    };
+    let mark_bytes = shifted.capacity() as u128 * size_of::<usize>() as u128;
+    let storage = storage.with_resident(mark_bytes);
+    let volas_compute::resume::KernelPass { values, after: raw_after, before: raw_before, points: raw_points } =
+        if covered {
+            let end = ops.origin() + ops.len();
+            let keep_from = super::mavp::keep_from(ops.frame(), cmd, ops.origin(), end);
+            let source = super::mavp::source(&inputs, ops, keep_from)?;
+            super::mavp::capture(&codec, &source, ops.origin()..end, marks, &storage, None)?
+        } else {
+            codec.capture_pass(&columns[..inputs.len], origin, rows, marks, &storage)?
+        };
+    drop(shifted);
+    drop(inputs);
+    let output_frame = ops.frame().with_resident(values.allocated_bytes());
+    let frame = output_frame.with_resident(raw_points.allocated_bytes());
+    let pack = |mut words: Vec<f64>, other: u128, present| {
+        (present && !words.is_empty()).then(|| {
+            if words.capacity() != words.len() + 1 {
+                return super::state::wrap_typed(frame.with_resident(other + words.capacity() as u128 * 8), &words);
+            }
+                words.insert(0, super::state::TYPED_NODE);
+            Ok(words)
+        }).transpose()
+    };
+    let after = pack(raw_after, raw_before.capacity() as u128 * 8, ops.len() > 0)?;
+    let after_bytes = after.as_ref().map_or(0, Vec::capacity) as u128 * 8;
+    let before = pack(raw_before, after_bytes, ops.len() > 1)?;
+    if raw_points.is_empty() { return Ok(Some((values, after, before, Default::default()))); }
+    let finish = output_frame.with_resident(after_bytes + before.as_ref().map_or(0, Vec::capacity) as u128 * 8)
+        .storage();
+    let build = finish.with_resident(raw_points.allocated_bytes());
+    // Periodic checkpoints for observation-seeded kernels begin after the actual
+    // seed, which can occur later than the physical lookback.
+    let first_output = if periodic && codec.periodic_marks_wait_for_seed()
+        && first_mark.is_some_and(|row| !values.is_valid(row))
+    {
+        (0..values.len()).find(|&row| values.is_valid(row)).unwrap_or(values.len())
+    } else {
+        0
+    };
+    let retained = || {
+        raw_points.iter().filter(|(end, _)| *end > ops.origin() + first_output)
+    };
+    let (count, word_count, max_width) = retained().fold((0, 0usize, 0), |(count, total, max), (_, words)| {
+        let width = words.len() + 1;
+        (count + 1, total.saturating_add(width), max.max(width))
+    });
+    if count == 0 { return Ok(Some((values, after, before, Default::default()))); }
+    let mut points = if max_width.saturating_mul(count) == word_count {
+        super::state::FramedPoints::try_with_uniform(count, max_width, build)?
+    } else {
+        super::state::FramedPoints::try_with_plan(count, word_count, build)?
+    };
+    for (end, words) in retained() {
+        let end = end.checked_sub(ops.origin()).ok_or_else(|| volas_core::VolasError::Value("invalid directive mark".into()))?;
+        points.push_typed(end, words)?;
+    }
+    drop(raw_points);
+    Ok(Some((values, after, before, points.finish_in(finish)?)))
+}
+
+pub(super) fn typed_capture(
+    ops: &Operands<'_>, cmd: &super::BoundCommand<'_>,
+) -> Result<Option<Vec<f64>>> {
+    let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else { return Ok(None); };
+    if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
+        return super::mavp::capture_record(ops, cmd, &codec, None).map(Some);
+    }
+    let inputs = TypedInputs::for_capture(ops, cmd)?;
+    let (origin, rows) = inputs.capture_range(ops).expect("resolved capture range");
+    let frame = ops.frame().with_resident(inputs.bytes);
+    let storage = frame.storage();
+    let state = codec.capture(&inputs.columns()[..inputs.len], origin, rows, &storage)?;
+    drop(inputs);
+    write_typed(ops.frame(), &codec, &state, 0).map(Some)
+}
+
+fn write_typed(
+    frame: Frame<'_>, codec: &volas_compute::resume::IndicatorCodec,
+    state: &volas_compute::resume::IndicatorState, resident: u128,
+) -> Result<Vec<f64>> {
+    let len = state.word_len().checked_add(1)
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("directive state words"))?;
+    let cursor = state.cursor();
+    let activity = codec.peak_state_bytes_for_prefix(cursor.next_row - cursor.history_start)?;
+    let mut words = frame.repeat(0.0, len, "directive state words", resident.saturating_add(activity))?;
+    words[0] = super::state::TYPED_NODE;
+    codec.write_words(state, &mut words[1..])?;
+    Ok(words)
+}
+
+/// Replay a fixed kernel over already evaluated operands and optionally keep
+/// the state at a cut inside the replay span.
+pub(super) fn replay_window_stage(
+    ops: &Operands<'_>,
+    cmd: &super::BoundCommand<'_>,
+    codec: &volas_compute::resume::IndicatorCodec,
+    prior: &[f64],
+    mark: Option<usize>,
+) -> Result<(Column, Option<Vec<f64>>)> {
+    let invalid = || volas_core::VolasError::Value("invalid typed checkpoint stage".into());
+    let words = super::state::typed_words(prior).ok_or_else(invalid)?;
+    let inputs = TypedInputs::new(ops, cmd, false)?;
+    let frame = ops.frame().with_resident(inputs.bytes);
+    let storage = frame.storage();
+    let mut state = codec.restore(words, &storage)?;
+    if state.cursor().next_row != ops.origin() {
+        return Err(invalid());
+    }
+    let mut saved = mark.map(|end| {
+        let prefix = ops.origin() + end - state.cursor().history_start;
+        let width = codec.state_words_for_prefix(prefix)?.checked_add(1)
+            .ok_or_else(|| volas_core::materialization::capacity_overflow("checkpoint stage words"))?;
+        let activity = codec.peak_state_bytes_for_prefix(prefix)?;
+        storage.alloc_vec(width, activity)
+    }).transpose()?;
+    let mark_bytes = saved.as_ref().map_or(0, Vec::capacity) as u128 * size_of::<f64>() as u128;
+    let output = collect_rows(0..ops.len(), codec.output_dtype(), &storage.with_resident(mark_bytes), |row, workspace| {
+        let absolute = ops.origin() + row;
+        let cells = inputs.row(row)?;
+        let value = resume_value(codec.advance_scalar_row(&mut state, absolute, &cells[..inputs.len], codec.clock(), workspace), absolute)?;
+        if mark == Some(row + 1) {
+            let width = state.word_len().checked_add(1)
+                .ok_or_else(|| volas_core::materialization::capacity_overflow("checkpoint stage words"))?;
+            let words = saved.as_mut().expect("admitted checkpoint stage mark");
+            if width > words.capacity() { return Err(invalid()); }
+            words.resize(width, 0.0);
+            words[0] = super::state::TYPED_NODE;
+            codec.write_words(&state, &mut words[1..])?;
+        }
+        Ok(value)
+    })?.ok_or_else(invalid)?;
+    Ok((output, saved))
+}
+
+pub(super) fn resume_typed(
+    frame: Frame<'_>, node: &Ast, cmd: &super::BoundCommand<'_>, prior: &[f64],
+    rows: std::ops::Range<usize>, since: usize,
+) -> Result<Option<(Column, Vec<f64>)>> {
+    let Some((codec, clock)) = typed_codec(cmd, frame.options())? else { return Ok(None); };
+    let Some(words) = super::state::typed_words(prior) else { return Ok(None); };
+    let Some(first) = frame.origin().checked_add(rows.start) else { return Ok(None); };
+    let Ok(cursor) = codec.inspect_words(words.len(), |i| words[i]) else { return Ok(None); };
+    if cursor.history_start != since || cursor.next_row != first || rows.end > frame.height() { return Ok(None); }
+    let crate::types::Continuation::Own(command) = node.continuation() else { return Ok(None); };
+    if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
+        let start = super::mavp::resume_start(frame, command, rows.start, since);
+        let ops = Operands::rows(frame, cmd.series, start, rows.end);
+        let keep = super::mavp::keep_from(frame, cmd, ops.origin(), frame.origin() + rows.end);
+        let mut work = continued!(super::mavp::Continuation::restore(frame, cmd, &codec, words, &ops, keep)?);
+        return work.resume_rows(rows);
+    }
+    let start = super::window_start(command, rows.start);
+    let ops = Operands::rows(frame, cmd.series, start, rows.end);
+    let inputs = TypedInputs::new(&ops, cmd, true)?;
+    let advancing = frame.with_resident(inputs.bytes);
+    let prefix = first - since + rows.len();
+    let storage = advancing.storage();
+    let mut state = codec.restore(words, &storage)?;
+    // Reserve the successor record through the row loop so numerical recovery
+    // cannot use the part of the request needed to return the continuation.
+    let terminal = (codec.state_words_for_prefix(prefix)? as u128 + 1) * 8;
+    let advance = storage.with_resident(terminal);
+    let output = continued!(collect_rows(rows.start - start..rows.end - start, codec.output_dtype(), &advance, |row, workspace| {
+        let cells = inputs.row(row)?;
+        let absolute = ops.origin().checked_add(row)
+            .ok_or_else(|| VolasError::Value("invalid observation row".into()))?;
+        resume_value(codec.advance_scalar_row(&mut state, absolute, &cells[..inputs.len], clock, workspace), absolute)
+    })?);
+    drop(inputs);
+    let next = write_typed(frame, &codec, &state, output.allocated_bytes())?;
+    Ok(Some((output, next)))
+}
+
+pub(super) fn collect_rows(
+    rows: std::ops::Range<usize>,
+    dtype: DType,
+    storage: &volas_core::materialization::AdmittedWorkspace,
+    mut advance: impl FnMut(usize, &volas_core::materialization::AdmittedWorkspace) -> Result<Option<Option<f64>>>,
+) -> Result<Option<Column>> {
+    let rows_len = rows.len();
+    let mut values = storage.with_role("directive continuation output values").alloc_vec(rows_len, 0)?;
+    let allocated = values.capacity() as u128 * 8;
+    let mut valid = storage.alloc_vec(rows_len, allocated)?;
+    let output_bytes = row_output_bytes(&values, &valid, rows_len);
+    storage.check(rows_len, output_bytes)?;
+    let workspace = storage.with_resident(output_bytes);
+    for row in rows {
+        let value = continued!(advance(row, &workspace)?);
+        valid.push(value.is_some());
+        values.push(value.unwrap_or(0.0));
+    }
+    let valid = Validity::from_valid_iter(values.len(), valid)?;
+    if dtype == DType::Bool {
+        let bools: Vec<bool> = values.into_iter().map(volas_compute::resume::decode_bool_word).collect();
+        Column::bool_with(bools, valid).map(Some)
+    } else {
+        Column::f64_with(values, valid).map(Some)
+    }
+}
+
+pub(super) fn row_output_bytes(values: &Vec<f64>, valid: &Vec<bool>, rows: usize) -> u128 {
+    let output = volas_core::BufferKind::FixedColumn {
+        dtype: DType::F64, rows, spare: 0,
+        validity: volas_core::ValiditySpec::Bitmap { rows },
+    };
+    output.bytes()
+        + values.capacity().saturating_sub(rows) as u128 * size_of::<f64>() as u128
+        + valid.capacity() as u128
+        + output.vec_column_owner_bytes().expect("fixed continuation output")
+}
+
+pub(super) fn advance_cache_rows<C>(
+    ctx: &mut C,
+    rows: std::ops::Range<usize>,
+    mark: Option<usize>,
+    values: &mut Vec<f64>,
+    valid: &mut Vec<bool>,
+    mut snapshot: impl FnMut(&C, u128) -> Result<Vec<f64>>,
+    mut advance: impl FnMut(&mut C, usize, u128) -> Result<Option<Option<f64>>>,
+) -> Result<Option<super::states::EndpointWords>> {
+    let word_bytes = |words: Option<&Vec<f64>>| words.map_or(0, Vec::capacity) as u128 * 8;
+    let mut before = None;
+    let mut marked = None;
+    for row in rows.clone() {
+        let marked_bytes = word_bytes(marked.as_ref());
+        if row + 1 == rows.end {
+            before = Some(snapshot(ctx, marked_bytes)?);
+        }
+        let before_bytes = word_bytes(before.as_ref());
+        let value = continued!(advance(ctx, row, marked_bytes + before_bytes)?);
+        values.push(value.unwrap_or(0.0));
+        valid.push(value.is_some());
+        if mark == Some(row + 1) {
+            marked = Some(snapshot(ctx, before_bytes)?);
+        }
+    }
+    Ok(Some((before, marked)))
 }
 
 /// Values and the explicitly requested checkpoints from one cache continuation.
@@ -562,153 +699,121 @@ pub struct CacheResume {
     pub marked: Option<Vec<f64>>,
 }
 
-/// Reserve output and checkpoint slots before advancing a seeded cache entry.
+/// Reserve output and checkpoint slots within `budget` before advancing a seeded cache entry.
+/// `resident` includes any endpoint capacity the budget does not already cover.
+#[expect(clippy::too_many_arguments, reason = "the continuation entry admits an explicit range, checkpoint and workspace")]
 #[doc(hidden)]
-pub fn resume_cache(
-    df: &DataFrame, node: &Ast, previous: &StateBuffer, rows: std::ops::Range<usize>,
-    since: usize, mark: Option<usize>, resident: u128,
+pub fn resume_cache_in(
+    df: &crate::live::LiveFrame, node: &Ast, previous: &StateBuffer, rows: std::ops::Range<usize>,
+    since: usize, mark: Option<usize>, options: IndicatorOptions, resident: u128,
+    budget: &mut volas_core::MemoryBudget,
 ) -> Result<Option<CacheResume>> {
     let Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
-    let bc = super::bound(cmd);
-    if rows.is_empty() || rows.end > df.height() || !super::holds_operands(df, node, rows.start, since) {
+    if rows.is_empty() || rows.end > df.height()
+        || mark.is_some_and(|end| end <= rows.start || end > rows.end)
+        || !super::holds_operands(df.origin(), node, rows.start, since, options)
+    {
         return Ok(None);
     }
     df.check_computed_positions()?;
-    if since > df.origin() + rows.start || mark.is_some_and(|end| end <= rows.start || end > rows.end) {
-        return Ok(None);
+    let bc = super::bound(cmd);
+    crate::exec::special::validate_clocks(&bc, options)?;
+    let Some((codec, clock)) = typed_codec(&bc, options)? else { return Ok(None); };
+    let snapshot = previous.snapshot_for_resume(resident, budget)?;
+    let Some(words) = super::state::typed_words(&snapshot) else { return Ok(None); };
+    let Ok(cursor) = codec.inspect_words(words.len(), |i| words[i]) else { return Ok(None); };
+    if cursor.history_start != since || Some(cursor.next_row) != df.origin().checked_add(rows.start) { return Ok(None); }
+    let snapshot_bytes = if previous.words().is_some() { 0 } else { size_of_val(&*snapshot) as u128 };
+    if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
+        let ws = budget.workspace("cache resume");
+        let frame = Frame::live(df, &ws).with_options(options).with_resident(resident + snapshot_bytes);
+        let start = super::mavp::resume_start(frame, cmd, rows.start, since);
+        return super::mavp::resume_cache(frame, &bc, &codec, words, rows, mark, start, resident, budget);
     }
-    let start = super::window_start(node, cmd, rows.start);
-    match continued!(codec(bc.name, bc.sub, bc.args)) {
-        Codec::Smoothing(codec) => resume_cache_block(codec, &bc, df.into(), node, previous, rows, start, mark, resident),
-        Codec::Volatility(codec) => {
-            if !enough_rows(df.origin(), rows.start, since, codec.seed_rows()) { return Ok(None); }
-            resume_cache_block(codec, &bc, df.into(), node, previous, rows, start, mark, resident)
-        }
-    }
+    let start = super::window_start(cmd, rows.start);
+    let ws = budget.workspace("cache resume");
+    let frame = Frame::live(df, &ws).with_options(options);
+    let working = rows.end - start;
+    let live_bytes = resident + snapshot_bytes;
+    let prefix = df.origin() + rows.end - cursor.history_start;
+    let storage = super::plan::DirectiveExecPlan::resume_storage_in(frame, node, working, prefix, words.len(), live_bytes, budget)?;
+    let frame = frame.with_storage(&storage).with_resident(live_bytes);
+    let ops = Operands::rows(frame, bc.series, start, rows.end);
+    let inputs = TypedInputs::new(&ops, &bc, true)?;
+    let frame = frame.with_resident(inputs.bytes);
+    let storage = frame.storage();
+    let state = codec.restore(words, &storage)?;
+    let result = finish_cache_resume(
+        state,
+        storage,
+        0,
+        codec.output_dtype(),
+        rows,
+        mark,
+        resident,
+        budget,
+        |state, extra, output_bytes| write_typed(frame.with_resident(output_bytes), &codec, state, extra),
+        |state, row, extra, storage| {
+            let observed = inputs.row(row - start)?;
+            let candidate = storage.with_resident(extra);
+            let absolute = df.origin() + row;
+            resume_value(
+                codec.advance_scalar_row(
+                    state, absolute, &observed[..inputs.len], clock, &candidate,
+                ),
+                absolute,
+            )
+        },
+    );
+    drop(inputs);
+    drop(snapshot);
+    result
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resume_cache_block<C: Recurrence>(
-    codec: C, cmd: &super::BoundCommand, df: Frame<'_>, node: &Ast, previous: &StateBuffer,
-    rows: std::ops::Range<usize>, start: usize, mark: Option<usize>, resident: u128,
+#[expect(clippy::too_many_arguments, reason = "shared cache-resume shell for standard and mavp continuations")]
+pub(super) fn finish_cache_resume<S>(
+    mut state: S,
+    storage: volas_core::materialization::AdmittedWorkspace,
+    activity_bytes: u128,
+    dtype: DType,
+    rows: std::ops::Range<usize>,
+    mark: Option<usize>,
+    resident: u128,
+    budget: &mut volas_core::MemoryBudget,
+    mut write_state: impl FnMut(&S, u128, u128) -> Result<Vec<f64>>,
+    mut advance_row: impl FnMut(&mut S, usize, u128, &volas_core::materialization::AdmittedWorkspace) -> Result<Option<Option<f64>>>,
 ) -> Result<Option<CacheResume>> {
-    // A block advances a seeded recurrence; a warm-up is replayed from its rows.
-    let session = continued!(ResumeSession::open(cmd, codec, previous));
-    let mut live = continued!(session.seeded());
-    let resident = resident + previous.allocated_bytes();
-    let words = codec.frame_words();
-    let storage = super::plan::DirectiveExecPlan::resume_storage_in(df, node, rows.end - start, words, resident)?;
-    let frame = df.with_storage(Some(&storage)).with_resident(resident);
-    let operands = Operands::rows(frame, cmd.series, start, rows.end);
-    let data = continued!(super::propagate_memory(inputs(C::INPUTS, &operands))?);
-    let data = data.each_ref().map(|v| v.get(rows.start - start..).unwrap_or_default());
-    let frame = operands.frame();
-    let mut values = frame.alloc(rows.len(), "directive output values", 0)?;
-    values.resize(rows.len(), 0.0);
-    let values_bytes = values.capacity() as u128 * 8;
-    let mut marked = mark.map(|_| frame.alloc(words, "recurrence checkpoint", values_bytes)).transpose()?;
-    let resident = values_bytes + marked.as_ref().map_or(0, |words| words.capacity() as u128 * 8);
-    let bytes = StateBuffer::live_bytes::<ResumeSession<C>>() as u128;
-    let storage = frame.storage().expect("block continuation is admitted");
-    let mut workspace = StateWorkspace::admit_in(&mut storage.state_credit("live continuation state", resident, bytes)?)?;
-    // Provision the candidate before entering the recurrence. It is exclusive to
-    // this operation, so the committed session stays intact until publication.
-    let mut final_state = None;
-    let final_slot = StateBuffer::stage_live(&mut final_state, 0, &mut workspace, |_| session)?;
-    let mut position = 0;
-    let mut advance = |end: usize| -> Result<C::State> {
-        advance_block(codec, &mut live, data.map(|v| v.get(position..end).unwrap_or_default()), &mut values[position..end])?;
-        position = end;
-        Ok(live)
+    let mut values = storage.alloc_vec(rows.len(), 0)?;
+    let mut valid = storage.alloc_vec(rows.len(), values.capacity() as u128 * 8)?;
+    let output_bytes = row_output_bytes(&values, &valid, rows.len());
+    storage.check(rows.len(), output_bytes + activity_bytes)?;
+    let storage = storage.with_resident(output_bytes);
+    let (before, marked) = continued!(advance_cache_rows(
+        &mut state,
+        rows.clone(),
+        mark,
+        &mut values,
+        &mut valid,
+        |state, extra| write_state(state, extra, output_bytes),
+        |state, row, extra| advance_row(state, row, extra, &storage),
+    )?);
+    let before = before.expect("nonempty cache range");
+    let marked_bytes = marked.as_ref().map_or(0, Vec::capacity) as u128 * 8;
+    let after = write_state(&state, marked_bytes + before.capacity() as u128 * 8, output_bytes)?;
+    drop(state);
+    let valid = Validity::from_valid_iter(rows.len(), valid)?;
+    let output = if dtype == DType::Bool {
+        let bools: Vec<bool> = values.into_iter().map(volas_compute::resume::decode_bool_word).collect();
+        Column::bool_with(bools, valid)?
+    } else {
+        Column::f64_with(values, valid)?
     };
-    let seeded = |live, undo| ResumeSession { activity: Activity::Seeded { live, undo }, ..session };
-    if let (Some(end), Some(snapshot)) = (mark.filter(|&end| end < rows.end), &mut marked)
-    {
-        snapshot.resize(words, 0.0);
-        seeded(advance(end - rows.start)?, None).write_snapshot(&[], snapshot);
-    }
-    let before = advance(rows.len() - 1)?;
-    let last = seeded(advance(rows.len())?, Some(before));
-    *final_slot = last;
-    if let Some(snapshot) = marked.as_mut().filter(|_| mark == Some(rows.end)) {
-        snapshot.resize(words, 0.0);
-        last.write_snapshot(&[], snapshot);
-    }
-    let final_state = final_state.expect("staged final endpoint");
-    Ok(Some(CacheResume {
-        output: Column::f64(values),
-        before_last: final_state.previous().expect("a block keeps its last-row record"),
-        final_state,
-        marked,
-    }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn smoothing_reservations_count_the_prior_state_and_output() {
-        let prices = vec![2.0, 4.0, 8.0, 16.0];
-        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(prices.clone())], None).unwrap();
-        for codec in [SmoothingCodec::ema(2), SmoothingCodec::wilder(2)] {
-            let mut snapshot = Vec::new();
-            codec.snapshot_bound(codec.capture(&prices[..2]).unwrap(), &mut snapshot).unwrap();
-            let bytes = (2 * snapshot.len() + 1) * size_of::<f64>();
-            let workspace = super::super::plan::test_workspace(bytes);
-            let ops = Operands::new(Frame::from(&df).with_storage(Some(&workspace)), &[]);
-            let mut output = vec![-0.0_f64];
-            assert!(matches!(resume(codec, &ops, 2, &snapshot, &mut output, 0), Err(volas_core::VolasError::Memory(_))));
-            assert_eq!(output.len(), 1);
-            assert_eq!(output[0].to_bits(), (-0.0_f64).to_bits());
-        }
-    }
-
-    #[test]
-    fn cache_endpoint_reservation_counts_the_first_endpoint() {
-        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0, 4.0])], None).unwrap();
-        let node = crate::parse("ema:2").unwrap();
-        let Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
-        let cmd = super::super::bound(cmd);
-        let state = StateBuffer::try_from(super::super::initial_state(&df, &node, 2).unwrap().unwrap()).unwrap();
-        let live = ResumeSession::open(&cmd, SmoothingCodec::ema(2), &state).unwrap();
-        let workspace = super::super::plan::test_workspace(2 * StateBuffer::live_bytes::<ResumeSession<SmoothingCodec>>() - 1);
-        let size = StateBuffer::live_bytes::<ResumeSession<SmoothingCodec>>() as u128;
-        let mut admitted = StateWorkspace::admit_in(&mut workspace.state_credit("test endpoints", 0, 2 * size - 1).unwrap()).unwrap();
-        let mut before = None;
-        StateBuffer::stage_live(&mut before, 0, &mut admitted, |_| live).unwrap();
-        let mut after = None;
-        assert!(matches!(StateBuffer::stage_live(&mut after, 0, &mut admitted, |_| live), Err(volas_core::VolasError::Memory(_))));
-        assert_eq!(before.unwrap().snapshot(0, &mut volas_core::MemoryBudget::host_default()).unwrap().as_ref(), state.words().unwrap());
-    }
-
-    /// A volatility session advances by a row only once the history through it holds its
-    /// seed rows, or, in its warm-up, the rows it carries: a warm-up of three rows
-    /// declines a row with two history rows, or with none known.
-    #[test]
-    fn a_volatility_session_declines_a_row_its_history_cannot_hold() {
-        let prices = vec![2.0, 4.0, 6.0];
-        let df = DataFrame::new(["high", "low", "close"].map(str::to_owned).into(), vec![Column::f64(prices); 3], None).unwrap();
-        let node = crate::parse("atr:5").unwrap();
-        let Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
-        let cmd = super::super::bound(cmd);
-        let Some(Codec::Volatility(codec)) = codec(cmd.name, cmd.sub, cmd.args) else { panic!("expected a volatility codec"); };
-        let words = super::super::initial_state(&df, &node, 3).unwrap().unwrap();
-        let mut session = ResumeSession::restore(&cmd, codec, &words).unwrap();
-        assert!(matches!(session.activity, Activity::Unseeded { rows: 3, undo: false, .. }));
-        let missing = [f64::NAN; 3];
-        assert_eq!(session.advance_one(missing, Some(2)).unwrap(), None);
-        assert_eq!(session.advance_one(missing, None).unwrap(), None);
-        assert!(session.advance_one(missing, Some(3)).unwrap().unwrap().is_nan());
-        assert!(matches!(session.activity, Activity::Unseeded { rows: 3, undo: true, .. }));
-    }
-
-    #[test]
-    fn batch_resume_leaves_output_alone_when_the_smoothing_snapshot_is_invalid() {
-        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![8.0])], None).unwrap();
-        let ops = Operands::rows(&df, &[], 0, 1);
-        let mut output = vec![42.0];
-        assert!(resume(SmoothingCodec::ema(2), &ops, 0, &[], &mut output, 0).unwrap().is_none());
-        assert_eq!(output, [42.0]);
-    }
+    let [Some(final_state), Some(before_last)] = StateBuffer::word_pair_in_budget(
+        [Some(after), Some(before)],
+        resident + output.allocated_bytes() + marked_bytes,
+        budget,
+    )? else {
+        unreachable!("both endpoints were captured");
+    };
+    Ok(Some(CacheResume { output, final_state, before_last, marked }))
 }

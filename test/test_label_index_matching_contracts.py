@@ -1,0 +1,73 @@
+"""Label matching across index types, duplicate labels, and partial datetime keys.
+
+Label matching via .loc across index kinds (str / int64 / datetime), and the
+high-risk index shapes (missing label, duplicate label, datetime partial-string).
+Result: full-label lookup is sound across all kinds; the gaps are partial-string
+datetime indexing and duplicate-label .loc.
+
+Cell IDs:  indexing.loc/I=<kind> · indexing.loc/I=dup · indexing.loc/I=partial-str
+"""
+
+from __future__ import annotations
+
+import pytest
+
+import volas
+
+
+def _indexed(keys):
+    df = volas.DataFrame({"v": [10.0, 20.0, 30.0]})
+    df["k"] = volas.DataFrame({"k": list(keys)})["k"]
+    return df.set_index("k")
+
+
+def _dt_indexed():
+    df = volas.DataFrame({"v": [1.0, 2.0, 3.0]})
+    df["t"] = volas.to_datetime(volas.DataFrame(
+        {"t": ["2021-01-15", "2021-02-15", "2021-03-15"]})["t"])
+    return df.set_index("t")
+
+
+# --- full-label lookup across index kinds (sound) --------------------------
+def test_loc_str_index():
+    df = _indexed(["a", "b", "c"])
+    assert df.loc["b"]["v"] == 20.0
+    with pytest.raises(KeyError):
+        df.loc["z"]                          # missing label -> clean KeyError
+
+
+def test_loc_int64_index():
+    assert _indexed([10, 20, 30]).loc[20]["v"] == 20.0
+
+
+def test_loc_datetime_index():
+    df = _dt_indexed()
+    assert df.loc[volas.Timestamp("2021-02-15")]["v"] == 2.0   # Timestamp label
+    assert df.loc["2021-02-15"]["v"] == 2.0                    # full-date string label
+
+
+# partial-string datetime indexing — a year/month string selects
+# the period's rows (pandas parity); a missing period is a clean KeyError.
+def test_loc_datetime_partial_string():
+    assert _dt_indexed().loc["2021-02"].shape == (1, 1)        # the whole month
+    assert _dt_indexed().loc["2021"].shape == (3, 1)           # the whole year
+    with pytest.raises(KeyError):
+        _dt_indexed().loc["2022"]                              # empty period
+
+
+# set_index REJECTS a duplicate-label
+# int64/str column at creation (label access assumes unique labels — the same
+# creation-time guard as the missing-label rule), a datetime one too — consecutive or
+# not; only the fine bars a cumulation is fed keep their re-send semantics.
+def test_set_index_rejects_duplicate_labels():
+    with pytest.raises((ValueError, KeyError)):
+        _indexed([1, 1, 2])              # int64 duplicate label -> rejected
+
+
+@pytest.mark.parametrize("stamps", [["2021-01-01", "2021-01-01", "2021-01-02"],
+                                    ["2021-01-01", "2021-01-02", "2021-01-01"]])
+def test_set_index_rejects_a_duplicate_datetime(stamps):
+    df = volas.DataFrame({"v": [1.0, 2.0, 3.0]})
+    df["t"] = volas.to_datetime(volas.DataFrame({"t": stamps})["t"])
+    with pytest.raises(ValueError, match="duplicate labels"):
+        df.set_index("t")
