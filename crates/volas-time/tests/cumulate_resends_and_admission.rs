@@ -168,3 +168,21 @@ fn raw_admission_rejects_nat_disorder_and_malformed_schema() {
         0
     );
 }
+
+#[test]
+fn refusal_during_resend_preserves_the_published_frame_and_allows_retry() {
+    let mut budget = MemoryBudget::with_cap(Some(64 * 1024));
+    let seed = volume_frame(vec![0, 1], vec![10, 20]).unwrap();
+    let mut cum = Cumulator::from_frame_in_budget(&seed, TimeFrame::Sec1, AggSpec::ohlcv(), &mut budget).unwrap();
+    let prior = cum.frame(&mut budget).unwrap();
+    let remaining = budget.remaining();
+    let pressure = budget.workspace("held snapshot capacity").reserve(1, remaining).unwrap();
+    let resend = volume_frame(vec![1, 2], vec![30, 40]).unwrap();
+    assert!(matches!(cum.append(&resend, &mut budget), Err(VolasError::Memory(_))));
+    assert_eq!(budget.committed(), budget.limit());
+    assert_eq!(cum.forming_bar().unwrap().bars().unwrap().columns()[0].as_i64().unwrap(), [10, 20]);
+    drop(pressure);
+    cum.append(&resend, &mut budget).unwrap();
+    assert_eq!(prior.columns()[0].as_i64().unwrap(), [30]);
+    assert_eq!(cum.last(&mut budget).unwrap().unwrap().columns()[0].as_i64().unwrap(), [80]);
+}

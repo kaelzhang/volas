@@ -11,7 +11,9 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyType;
-use volas_core::{ValueConflict, VolasError};
+use volas_core::VolasError;
+use volas_directive::live::{LiveConflict, ServiceError};
+use volas_time::TimeError;
 
 struct ErrorClasses {
     dtype: Py<PyType>,
@@ -56,9 +58,9 @@ fn raise(select: impl FnOnce(&ErrorClasses) -> &Py<PyType>, message: String) -> 
 ///
 /// This table is the single owner of the `VolasError` → Python exception class
 /// mapping across `volas-python`.
-pub(crate) fn pyerr(e: VolasError) -> PyErr {
-    match e {
-        VolasError::ColumnNotFound(_) => PyKeyError::new_err(e.to_string()),
+pub(crate) fn pyerr(error: VolasError) -> PyErr {
+    match error {
+        VolasError::ColumnNotFound(_) => PyKeyError::new_err(error.to_string()),
         VolasError::Key(m) => PyKeyError::new_err(m),
         VolasError::DType(m) => raise(|c| &c.dtype, m),
         VolasError::UnsupportedDType(m) => raise(|c| &c.unsupported_dtype, m),
@@ -71,7 +73,7 @@ pub(crate) fn pyerr(e: VolasError) -> PyErr {
         VolasError::Index(m) => PyIndexError::new_err(m),
         VolasError::Shape(m) => PyValueError::new_err(m),
         VolasError::Value(m) => PyValueError::new_err(m),
-        VolasError::ValueConflict(conflict) => PyValueError::new_err(format_value_conflict(&conflict)),
+        VolasError::DuplicateIndexLabel { .. } => PyValueError::new_err(error.to_string()),
         // `OSError(errno, strerror, filename)`: Python picks the subclass the error
         // number names (`FileNotFoundError`, `PermissionError`, `IsADirectoryError`, …).
         VolasError::Io(failure) => PyOSError::new_err((failure.errno, failure.message, failure.path)),
@@ -138,186 +140,35 @@ fn quoted_list(names: &[String]) -> String {
     names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ")
 }
 
-/// Format a structured [`ValueConflict`] by extending the core sentence with
-/// Python-specific hints from its domain fields directly (no string parsing).
-fn format_value_conflict(conflict: &ValueConflict) -> String {
-    let lead = conflict.lead();
-    match conflict {
-        ValueConflict::CachedDirectiveUsesBuiltinCommand { cached, .. } => {
-            format!("{lead} — df.drop([{}], axis=1).", quoted_list(cached))
-        }
-        ValueConflict::AppendIncludesCachedDirectiveColumns { data, .. } => {
-            if data.is_empty() {
-                format!("{lead}.")
-            } else {
-                format!("{lead}, e.g. df.append(other[[{}]]).", quoted_list(data))
-            }
-        }
-        ValueConflict::RetainedInHiddenMargin { .. } => format!("{lead} (max_lookback)"),
-        ValueConflict::LabelOffTimeFrameGrid { interval, .. } => {
-            format!("{lead}; use df.cumulate('{interval}')")
+pub(crate) fn service_pyerr(error: ServiceError) -> PyErr {
+    match error {
+        ServiceError::Core(error) => pyerr(error),
+        ServiceError::Time(error) => time_pyerr(error),
+        ServiceError::Bound(rejection) => crate::frame_bounded::format_bound_rejection(rejection),
+        ServiceError::MissingInput { column } => directive_value_err(format!("column {column:?} not found")),
+        ServiceError::Continuation(_) => val_err(format!("invalid volas pickle: {error}")),
+        ServiceError::Conflict(ref conflict) => {
+            let lead = error.to_string();
+            val_err(match conflict {
+                LiveConflict::CachedDirectiveUsesBuiltinCommand { cached, .. } => {
+                    format!("{lead} — df.drop([{}], axis=1).", quoted_list(cached))
+                }
+                LiveConflict::AppendIncludesCachedDirectiveColumns { data, .. } if !data.is_empty() => {
+                    format!("{lead}, e.g. df.append(other[[{}]]).", quoted_list(data))
+                }
+                LiveConflict::AppendIncludesCachedDirectiveColumns { .. } => format!("{lead}."),
+                LiveConflict::RetainedLabel { .. } => format!("{lead} (max_lookback)"),
+            })
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use pyo3::exceptions::PyValueError;
-    use pyo3::prelude::*;
-    use volas_core::{ValueConflict, VolasError};
-
-    use super::pyerr;
-
-    fn pyerr_value_message(err: VolasError) -> String {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let py_err = pyerr(err);
-            assert!(py_err.is_instance_of::<PyValueError>(py));
-            py_err.value(py).to_string()
-        })
-    }
-
-    #[test]
-    fn composed_io_detail_keeps_os_subclass_and_filename() {
-        use pyo3::exceptions::PyFileNotFoundError;
-        use volas_core::IoFailure;
-
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let error = VolasError::Io(Box::new(IoFailure {
-                errno: Some(2),
-                message: "file missing".into(),
-                path: "quotes.csv".into(),
-            })).map_message(|message| format!("reading input: {message}"));
-            let error = pyerr(error);
-            assert!(error.is_instance_of::<PyFileNotFoundError>(py));
-            let value = error.value(py);
-            assert_eq!(value.getattr("errno").unwrap().extract::<i32>().unwrap(), 2);
-            assert_eq!(value.getattr("strerror").unwrap().extract::<String>().unwrap(), "reading input: file missing");
-            assert_eq!(value.getattr("filename").unwrap().extract::<String>().unwrap(), "quotes.csv");
-        });
-    }
-
-    #[test]
-    fn structured_conflict_keeps_its_python_hint_after_detail_mapping() {
-        let conflict = VolasError::value_conflict(ValueConflict::RetainedInHiddenMargin {
-            label: "20".into(),
-        });
-        let composed = conflict.map_message(|_| "unstructured detail".into());
-        let message = pyerr_value_message(composed);
-        assert!(message.contains("20"), "{message}");
-        assert!(message.ends_with(" (max_lookback)"), "{message}");
-    }
-
-    #[test]
-    fn formats_single_and_multiple_command_shadow_hints() {
-        let single = VolasError::value_conflict(ValueConflict::CachedDirectiveUsesBuiltinCommand {
-            column: "change".into(),
-            command: "change".into(),
-            cached: vec!["close*change".into()],
-        });
-        assert_eq!(
-            pyerr_value_message(single),
-            "cannot add column 'change': the cached directive 'close*change' uses the built-in \
-             command 'change' under that name. Rename the new column, or drop the cached directive \
-             first — df.drop(['close*change'], axis=1)."
-        );
-
-        let accbands =
-            VolasError::value_conflict(ValueConflict::CachedDirectiveUsesBuiltinCommand {
-                column: "accbands".into(),
-                command: "accbands".into(),
-                cached: vec!["-accbands".into()],
-            });
-        assert_eq!(
-            pyerr_value_message(accbands),
-            "cannot add column 'accbands': the cached directive '-accbands' uses the built-in \
-             command 'accbands' under that name. Rename the new column, or drop the cached \
-             directive first — df.drop(['-accbands'], axis=1)."
-        );
-
-        let multi = VolasError::value_conflict(ValueConflict::CachedDirectiveUsesBuiltinCommand {
-            column: "change".into(),
-            command: "change".into(),
-            cached: vec!["a".into(), "b".into()],
-        });
-        assert_eq!(
-            pyerr_value_message(multi),
-            "cannot add column 'change': the cached directives 'a', 'b' use the built-in command \
-             'change' under that name. Rename the new column, or drop the cached directives first \
-             — df.drop(['a', 'b'], axis=1)."
-        );
-    }
-
-    #[test]
-    fn formats_cached_directive_append_hint() {
-        let with_data =
-            VolasError::value_conflict(ValueConflict::AppendIncludesCachedDirectiveColumns {
-                cached: vec!["ema:2".into()],
-                data: vec![
-                    "open".into(),
-                    "high".into(),
-                    "low".into(),
-                    "close".into(),
-                    "volume".into(),
-                ],
-            });
-        assert_eq!(
-            pyerr_value_message(with_data),
-            "cannot append columns ['ema:2']: they are cached directives that this DataFrame \
-             computes itself. Select the data columns first, e.g. \
-             df.append(other[['open', 'high', 'low', 'close', 'volume']])."
-        );
-
-        let no_data =
-            VolasError::value_conflict(ValueConflict::AppendIncludesCachedDirectiveColumns {
-                cached: vec!["ema:2".into()],
-                data: vec![],
-            });
-        assert_eq!(
-            pyerr_value_message(no_data),
-            "cannot append columns ['ema:2']: they are cached directives that this DataFrame \
-             computes itself. Select the data columns first."
-        );
-    }
-
-    #[test]
-    fn formats_hidden_margin_label_message_with_max_lookback() {
-        let err = VolasError::value_conflict(ValueConflict::RetainedInHiddenMargin {
-            label: "20".into(),
-        });
-        assert_eq!(
-            pyerr_value_message(err),
-            "cannot append label 20: an earlier row with that label is still retained in the \
-             window's hidden margin (max_lookback)"
-        );
-    }
-
-    #[test]
-    fn formats_label_off_time_frame_grid_with_cumulate_hint() {
-        let min5 = VolasError::value_conflict(ValueConflict::LabelOffTimeFrameGrid {
-            interval: "5m".into(),
-            label: "2024-01-01 00:01:00".into(),
-        });
-        assert_eq!(
-            pyerr_value_message(min5),
-            "time_frame 5m: label 2024-01-01 00:01:00 is not a period start; use df.cumulate('5m')"
-        );
-
-        let hour1 = VolasError::value_conflict(ValueConflict::LabelOffTimeFrameGrid {
-            interval: "1h".into(),
-            label: "2024-01-01 09:30:00".into(),
-        });
-        assert_eq!(
-            pyerr_value_message(hour1),
-            "time_frame 1h: label 2024-01-01 09:30:00 is not a period start; use df.cumulate('1h')"
-        );
-    }
-
-    #[test]
-    fn plain_value_error_passes_through_without_string_parsing() {
-        let raw = "cannot append label 20: an earlier row with that label is still retained in \
-                   the window's hidden margin";
-        assert_eq!(pyerr_value_message(VolasError::Value(raw.into())), raw);
+pub(crate) fn time_pyerr(error: TimeError) -> PyErr {
+    match error {
+        TimeError::Core(error) => pyerr(error),
+        TimeError::MissingOverrideColumn { .. } => val_err(format!("cumulators: {error}")),
+        TimeError::LabelOffGrid { interval, .. } => {
+            val_err(format!("{error}; use df.cumulate('{}')", interval.label()))
+        }
     }
 }

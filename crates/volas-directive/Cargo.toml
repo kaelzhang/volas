@@ -12,7 +12,6 @@ repository.workspace = true
 exclude = [
     "tests/cache_transaction.rs",
     "tests/live_checkpoint_cost.rs",
-    "tests/owner_gates.rs",
 ]
 
 [dependencies]

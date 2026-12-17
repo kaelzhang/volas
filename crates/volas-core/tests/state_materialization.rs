@@ -1,20 +1,10 @@
 //! Pure `volas_core::materialization` workspace/credit tests.
 
-use volas_core::materialization::{
-    AdmittedWorkspace, MaterializationPlan, MemoryBudget, StateWorkspace,
-};
+use volas_core::materialization::{AdmittedWorkspace, MemoryBudget, StateWorkspace};
 use volas_core::VolasError;
 
 fn workspace(bytes: u64) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("test state", 1);
-    let slot = plan.push_workspace(0, u128::from(bytes));
-    let mut budget = MemoryBudget::with_cap(Some(bytes));
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope).unwrap();
-    let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish();
-    scope.commit();
-    workspace
+    MemoryBudget::with_cap(Some(bytes)).workspace("test state")
 }
 
 #[test]

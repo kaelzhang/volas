@@ -45,12 +45,6 @@ pub fn warm_span(lookback: usize) -> usize {
     lookback.saturating_add(1).saturating_mul(2)
 }
 
-/// The first row of a re-evaluated operand that matches its original history.
-/// A window at the history start reproduces the original warm-up rows too.
-pub(crate) fn first_real_row(origin: usize, since: usize, lookback: impl FnOnce() -> usize) -> usize {
-    if origin > since { lookback() } else { 0 }
-}
-
 pub(crate) fn lookback_node(node: &BoundNode) -> usize {
     match node {
         Node::Data(_) | Node::Scalar(_) => 0,

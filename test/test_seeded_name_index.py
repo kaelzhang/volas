@@ -246,7 +246,7 @@ def test_equivalent_directive_spellings_across_all_lookup_entries():
         d2.astype({'ma:2': 'float32', 'ma: 2': 'float64'})
     with pytest.raises(ValueError, match='conflicting keys'):
         d2.cumulate('5m', cumulators={'ma:2': 'sum', 'ma: 2': 'first'})
-    with pytest.raises(ValueError, match='does not exist in the frame'):
+    with pytest.raises(ValueError, match='is not in the input frame'):
         d2.cumulate('5m', cumulators={'missing': 'sum'})
 
 

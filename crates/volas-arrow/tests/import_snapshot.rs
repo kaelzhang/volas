@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use arrow_array::{ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, TimestampNanosecondArray};
 use volas_arrow::*;
-use ffi_helpers::{column_from_arrow, column_from_arrow_with, column_from_c_capsules_with, frame_from_c_stream_with};
+use ffi_helpers::{column_from_arrow, column_from_arrow_with, column_from_c_capsules_with, take_and_import_frame};
 use volas_core::Column;
 
 fn borrowed(c: &Column) -> bool {
@@ -65,17 +65,17 @@ fn all_import_entry_points_default_to_borrowed() {
         let cols = vec![owned];
         let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::MemoryBudget::host_default()).unwrap();
         // SAFETY: fresh stream; immutable columns stay alive through the import.
-        let (_, got, _) = unsafe {
-            frame_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions::default())
+        let got = unsafe {
+            take_and_import_frame(&mut stream as *mut _ as *mut c_void, ImportOptions::default())
         }.unwrap();
-        assert!(borrowed(&got[0]));
+        assert!(borrowed(&got.columns()[0]));
         for copy in [true, false] {
             let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::MemoryBudget::host_default()).unwrap();
             // SAFETY: fresh stream with immutable source columns.
-            let (_, got, _) = unsafe {
-                frame_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None })
+            let got = unsafe {
+                take_and_import_frame(&mut stream as *mut _ as *mut c_void, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None })
             }.unwrap();
-            assert_eq!(borrowed(&got[0]), !copy);
+            assert_eq!(borrowed(&got.columns()[0]), !copy);
         }
     }
 }

@@ -66,18 +66,10 @@ fn replacing_a_published_row_reserves_a_copy_while_a_weak_owner_exists() {
 
     let bytes = buffer.growth_bytes(0, 0).unwrap();
     assert!(bytes >= std::mem::size_of::<f64>() as u128);
-    let (plan, slot) = crate::MaterializationPlan::single(
-        "buffer replacement",
-        1,
-        crate::BufferKind::Overhead { bytes },
-    );
-    let mut budget = crate::MemoryBudget::with_cap(Some(bytes as u64));
+    let cap = (bytes + Buffer::<f64>::VEC_OWNER_BYTES as u128) as u64;
+    let mut budget = crate::MemoryBudget::with_cap(Some(cap));
     let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope).unwrap();
-    buffer
-        .try_reserve_from_admitted(0, 0, &mut admitted, slot)
-        .unwrap();
-    admitted.finish();
+    buffer.try_reserve_from_funded(0, 0, &mut scope).unwrap();
     scope.commit();
     assert!(buffer.is_reserved_from(0, 0));
     assert!(weak.upgrade().is_none());
@@ -120,20 +112,8 @@ fn slice_with_spare_and_in_place_compaction_reject_overflow_and_shared_views() {
     let buffer = Buffer::from_vec(vec![1.0_f64, 2.0, 3.0, 4.0]);
     let try_slice = |spare: usize| -> crate::Result<Buffer<f64>> {
         let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
-            "buffer slice values",
-            2,
-            crate::BufferKind::FixedColumn {
-                dtype: crate::DType::F64,
-                rows: 2,
-                spare,
-                validity: crate::ValiditySpec::None,
-            },
-        );
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let out = buffer.try_slice_with_spare(0, 2, spare, &mut admitted, slot)?;
-        admitted.finish();
+        let out = buffer.try_slice_with_spare_in(0, 2, spare, &mut scope)?;
         scope.commit();
         Ok(out)
     };

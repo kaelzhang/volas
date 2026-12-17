@@ -175,11 +175,8 @@ fn concatenated_cells_keep_a_shared_dtype_or_take_the_supertype_exactly() {
     assert_eq!(floats, Column::f64(vec![0.5, 2.0]));
     assert!(Column::f64(vec![0.5]).join_lossless_in(&Column::i64(vec![(1 << 53) + 1]), &workspace, 0).is_err());
     let segments = [];
-    let join = Column::plan_join_segments(&segments, DType::F64).unwrap();
-    let none = crate::materialization::with_single_admitted(
-        "joined column bytes", 0, join.buffer_kind(),
-        |admitted, slot| Column::join_segments_admitted(&segments, join, admitted, slot),
-    ).unwrap();
+    let mut join_budget = MemoryBudget::host_default();
+    let none = Column::join_segments_in(&segments, &mut join_budget).unwrap();
     assert_eq!((none.dtype(), none.len()), (DType::F64, 0));
 }
 

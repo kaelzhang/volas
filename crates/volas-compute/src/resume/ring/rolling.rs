@@ -400,7 +400,7 @@ fn first_matching(mut lo: usize, mut hi: usize, matches: impl Fn(usize) -> bool)
 #[cfg(test)]
 mod tests {
     use crate::resume::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{MaterializationPlan, MemoryBudget};
+    use volas_core::MemoryBudget;
     use crate::{Clock, IndicatorOptions};
 
     #[test]
@@ -408,12 +408,8 @@ mod tests {
         let clock = Clock::Positions;
         let options = IndicatorOptions { window_clock: clock, ..IndicatorOptions::default() };
         let codec = IndicatorCodec::new(IndicatorKernel::Beta { period: 2 }, options).unwrap();
-        let mut plan = MaterializationPlan::new("beta position jump", 1);
-        let slot = plan.push_workspace(0, 1 << 20);
-        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut admitted = plan.admit(&mut _s).unwrap();
-        let storage = admitted.workspace(slot).unwrap();
-        admitted.finish(); _s.commit();
+        let budget = MemoryBudget::host_default();
+        let storage = budget.workspace("beta position jump");
 
         let mut live = codec.start(0, &storage).unwrap();
         for row in 0..14 {

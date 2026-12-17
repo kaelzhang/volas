@@ -274,21 +274,6 @@ impl<'py> ExplicitTarget<'py> {
     }
 }
 
-/// Resolve and price an explicit target before creating row-sized output.
-pub(crate) fn explicit_export<'py>(
-    py: Python<'py>,
-    cols: &[Column],
-    names: ColumnNames<'_>,
-    height: usize,
-    dtype: &Bound<'py, PyAny>,
-    na_value: Option<&Bound<'py, PyAny>>,
-    frame: bool,
-) -> PyResult<ExplicitExport<'py>> {
-    let budget = MemoryBudget::host_default();
-    ExplicitTarget::prepare(py, dtype, na_value, cols.iter().map(Column::dtype), &budget)?
-        .plan(py, cols, names, height, frame, &budget)
-}
-
 impl<'py> ExplicitTarget<'py> {
     pub(crate) fn plan(
         self,
@@ -383,18 +368,6 @@ impl<'py> ExplicitTarget<'py> {
 }
 
 impl<'py> ExplicitExport<'py> {
-    /// The most bytes the export holds at once, if the values fit its target.
-    pub(crate) fn peak(&self, cols: &[Column], names: ColumnNames<'_>) -> PyResult<u128> {
-        Self::validate_values(
-            &self.explicit,
-            &self.requested,
-            self.fill.is_some(),
-            cols,
-            names,
-        )?;
-        Ok(self.plan.peak())
-    }
-
     fn validate_requested(
         requested: &Bound<'_, PyArrayDescr>,
         filled: bool,
@@ -432,13 +405,6 @@ impl<'py> ExplicitExport<'py> {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn peak_in(
-        &self, cols: &[Column], names: ColumnNames<'_>, budget: &MemoryBudget,
-    ) -> PyResult<u128> {
-        self.plan.check_in(self.capacity_role(), budget)?;
-        self.peak(cols, names)
     }
 
     fn capacity_role(&self) -> &'static str {
@@ -504,7 +470,7 @@ impl<'py> ExplicitExport<'py> {
 }
 
 /// The explicit export of `cols` (a frame's, or a Series' single column) as
-/// `dtype`, `na_value` at each missing cell ([`explicit_export`]).
+/// `dtype`, `na_value` at each missing cell .
 pub(crate) fn columns_to_numpy_with<'py>(
     py: Python<'py>,
     cols: &[Column],

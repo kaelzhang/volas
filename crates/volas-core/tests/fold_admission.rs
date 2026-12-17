@@ -9,7 +9,7 @@ use replacement_row::append_replacement;
 mod allocation;
 
 use volas_core::{
-    Column, ColumnView, CombineOp, DType, DataFrame, Index, IndexKind, Label, MaterializationPlan,
+    Column, ColumnView, CombineOp, DType, DataFrame, Index, IndexKind, Label,
     MemoryBudget, ReductionOptions, RowGroups, Tz, VolasError, MAX_ROWS,
 };
 
@@ -235,10 +235,8 @@ fn missing_string_fold_fits_only_offsets_and_validity() {
         .unwrap()
         .is_empty());
     let groups = groups.prefix(1);
-    let mut mat = MaterializationPlan::new("fold", 1);
     let fold = groups
         .plan_fold(
-            &mut mat,
             &col,
             CombineOp::Replace,
             ReductionOptions {
@@ -249,13 +247,8 @@ fn missing_string_fold_fits_only_offsets_and_validity() {
             0,
         )
         .unwrap();
-    assert_eq!(mat.peak_bytes(), 24);
-    let mut budget = MemoryBudget::with_cap(Some(24));
-    let mut scope = budget.scope();
-    let mut admitted = mat.admit(&mut scope).unwrap();
-    let output = fold.execute(&mut admitted).unwrap();
-    admitted.finish();
-    scope.commit();
+    let mut budget = MemoryBudget::host_default();
+    let output = fold.execute(&mut budget).unwrap();
     let ColumnView::Str(buf, _) = output.view() else {
         unreachable!()
     };
@@ -292,10 +285,8 @@ fn missing_string_endpoint_writes_empty_payload_not_first_cell() {
     let nested_vecs = vec![vec![0, 1], vec![2]];
     let nested = RowGroups::new(&nested_vecs, 3).unwrap();
     for op in [CombineOp::Keep, CombineOp::Replace] {
-        let mut mat = MaterializationPlan::new("fold", 2);
         let fold = groups
             .plan_fold(
-                &mut mat,
                 &col,
                 op,
                 ReductionOptions {
@@ -307,21 +298,16 @@ fn missing_string_endpoint_writes_empty_payload_not_first_cell() {
             )
             .unwrap();
         let mut budget = MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope).unwrap();
-        let reduced = fold.execute(&mut admitted).unwrap();
-        admitted.finish();
-        scope.commit();
+        let reduced = fold.execute(&mut budget).unwrap();
         assert!(!reduced.is_valid(0));
         assert!(reduced.is_valid(1));
         let ColumnView::Str(buf, _) = reduced.view() else {
             unreachable!()
         };
         assert_eq!(buf.buffers().1.as_slice(), b"ok");
-        let mut nested_plan = MaterializationPlan::new("fold", 2);
-        nested
+        let mut nested_budget = MemoryBudget::host_default();
+        let nested_out = nested
             .plan_fold(
-                &mut nested_plan,
                 &col,
                 op,
                 ReductionOptions {
@@ -331,27 +317,14 @@ fn missing_string_endpoint_writes_empty_payload_not_first_cell() {
                 2,
                 4,
             )
+            .unwrap()
+            .execute(&mut nested_budget)
             .unwrap();
-        let mut flat_plan = MaterializationPlan::new("fold", 2);
-        groups
-            .plan_fold(
-                &mut flat_plan,
-                &col,
-                op,
-                ReductionOptions {
-                    skipna: false,
-                    ..Default::default()
-                },
-                2,
-                4,
-            )
-            .unwrap();
-        assert_eq!(nested_plan.peak_bytes(), flat_plan.peak_bytes());
+        assert!(nested_out.equals(&reduced));
+        assert_eq!(nested_budget.committed(), budget.committed());
     }
-    let mut overflow_plan = MaterializationPlan::new("fold", 2);
     assert!(matches!(
         nested.plan_fold(
-            &mut overflow_plan,
             &col,
             CombineOp::Keep,
             ReductionOptions {
@@ -386,11 +359,11 @@ fn a_shared_timed_append_admits_index_and_values_against_one_budget() {
     assert!(target.equals(&snapshot));
     assert_eq!(tight.committed(), 0);
 
-    let mut exact = MemoryBudget::with_cap(Some(64));
+    let mut exact = MemoryBudget::with_cap(Some(728));
     target
         .append_new_with_budget(&incoming, &mut exact)
         .unwrap();
-    assert_eq!(exact.committed(), 64);
+    assert_eq!(exact.committed(), 632);
     assert_eq!(target.column("x").unwrap().as_f64().unwrap(), &[3.0, 5.0]);
     assert_eq!(target.index().label_at(1), Label::I64(20));
     assert_eq!(snapshot.column("x").unwrap().as_f64().unwrap(), &[3.0]);

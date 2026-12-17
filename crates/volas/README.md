@@ -185,16 +185,14 @@ the admitted source height via `groups.reduce(&column, op)` or
 cannot supply either admission proof. Dense selections reuse finite-input facts;
 sparse selections inspect only their selected values.
 
-Grouped reductions go through `RowGroups::reduce` with a `volas::CombineOp` such
-as the one returned by `volas::time::Agg::as_combine_op`. Raw fold commits are private.
+Grouped reductions go through `RowGroups::reduce` with a `volas::CombineOp`. Raw fold commits are private.
 
 ```rust
-use volas::{Column, RowGroups};
-use volas::time::Agg;
+use volas::{Column, CombineOp, RowGroups};
 let input = Column::i64(vec![2, 3]);
 let buckets = [vec![0, 1]];
 let groups = RowGroups::new(&buckets, input.len()).unwrap();
-let sum = groups.reduce(&input, Agg::Sum.as_combine_op()).unwrap();
+let sum = groups.reduce(&input, CombineOp::Sum).unwrap();
 assert_eq!(sum.as_i64(), Some(&[5][..]));
 ```
 
@@ -434,13 +432,12 @@ Fixed per-object metadata, such as directive syntax trees, name tables, and
 cached column descriptors, falls outside the reservation. Total heap use can
 exceed the budget ceiling because it also includes those allocations.
 
-Returned detached snapshots (`Cumulator::frame`, `Cumulator::last`, and emitted
-`FormingBar` rows) check transient peak admission without leaving a permanent
-charge. Reservations are admitted before publishing state changes, so a failed
-operation leaves both the live object and `committed()` unchanged, except
-`LiveFrame::refresh_cached(None, budget)`, which commits each refreshed
-computed column as it succeeds and retains the bytes of columns already
-published before a later column fails.
+Returned snapshots (`Cumulator::frame`, `Cumulator::last`, `Cumulator::into_frame`,
+and emitted `FormingBar` rows) retain their charge on the supplied budget until
+the last view of their storage drops. Shared backing capacity counts once per
+ledger. Reservations are admitted before publishing state changes, so a failed
+operation — including `LiveFrame::refresh_cached(None, budget)` — leaves both
+the live object and `committed()` unchanged.
 
 ```rust
 use volas::MemoryBudget;
@@ -579,8 +576,8 @@ coarse row in `FoldOutcome::Updated` with `replaced_last_fine: false`.
 `FormingBar::rollover` can also open the first period and emit that row.
 
 ```rust
-use volas::{Column, DataFrame, Index, IndexKind, MemoryBudget, TimeFrame, Tz, VolasError};
-use volas::time::{cumulate, Agg, AggSpec, Cumulator, FoldOutcome};
+use volas::{Column, CombineOp, DataFrame, Index, IndexKind, MemoryBudget, TimeFrame, Tz, VolasError};
+use volas::time::{cumulate, AggSpec, Cumulator, FoldOutcome};
 
 let bars = |labels: Vec<i64>, values: Vec<i64>| {
     let index = Index::new(None, IndexKind::Datetime(labels.into(), Tz::Utc)).unwrap();
@@ -591,7 +588,7 @@ let first = bars(vec![60_000_000_000], vec![42]);
 let tf = TimeFrame::Min5;
 for use_rollover in [false, true] {
     let mut budget = MemoryBudget::with_cap(Some(1 << 20));
-    let spec = AggSpec::new(Agg::Last, []);
+    let spec = AggSpec::new(CombineOp::Replace, []);
     let cumulator = Cumulator::from_frame_in_budget(&empty, tf, spec, &mut budget).unwrap();
     let (coarse, forming) = cumulator.into_parts(&mut budget).unwrap();
     assert_eq!(coarse.height(), 0);
@@ -615,7 +612,7 @@ for use_rollover in [false, true] {
 }
 
 let positions = DataFrame::from_columns(vec!["close".into()], vec![Column::i64(vec![42])], 1).unwrap();
-assert!(matches!(cumulate(&positions, tf, &AggSpec::new(Agg::Last, [])),
+assert!(matches!(cumulate(&positions, tf, &AggSpec::new(CombineOp::Replace, [])),
     Err(VolasError::DType(_))));
 ```
 
@@ -623,8 +620,8 @@ Python's `DataFrame(data, time_frame=...)` displays already aggregated rows as
 supplied. Folding a fresh or re-sent observation applies the aggregation options.
 See [live cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#live-cumulation-api).
 
-`time::Agg::reduce` rejects out-of-range positions. An empty selection yields
-`NA` by default. `Agg::Count` returns `0`, and `Agg::Sum` returns `0` when
+`Column::reduce_selection` rejects out-of-range positions. An empty selection yields
+`NA` by default. `CombineOp::Count` returns `0`, and `CombineOp::Sum` returns `0` when
 `min_count=0`.
 `time::aggregate_period` requires non-empty, strictly increasing, NaT-free datetime
 bars within one period; ordinary `Index` and `DataFrame` construction always
@@ -655,15 +652,16 @@ assert!(matches!(parse("ma:)"), Err(VolasError::Parse(_))));
   `RangeLabels`, `DType`, `Element`, `Scalar`, `Tz`, `ZoneRules`, `Validity`,
   `RowGroups`, `CombineOp`, `MemoryBudget`, `IndicatorOptions`, `Clock`,
   `NanPolicy`, `ReductionOptions`, `LiveFrame`, `Result`, `VolasError`,
-  `IoFailure`, `ValueConflict`), CSV IO (`read_csv`, `ReadCsvOptions`, `write_csv`,
+  `IoFailure`), CSV IO (`read_csv`, `ReadCsvOptions`, `write_csv`,
   `write_csv_path`, `WriteCsvOptions`, `FloatFormat`), and `TimeFrame`;
 - `directive` — `parse` / `execute` / `stringify` / `lookback`, `Ast`,
-  `Render`, and `LiveFrame`;
+  `Render`, `LiveFrame`, and `ServiceError`;
 - `compute::window` — position-based rolling, expanding, and EWM window
   statistics (`WindowRequest`, `WindowMetric`, `EwmMetric`, window functions,
   and validators);
 - `time` — time-frame cumulation (`cumulate`, `aggregate_period`, `Cumulator`,
-  `FormingBar`, `Agg`, `AggSpec`, `TimeFrame`, `Span`, `FoldOutcome`).
+  `FormingBar`, `CombineOp`, `AggSpec`, `TimeFrame`, `Span`, `FoldOutcome`,
+  `TimeError`).
 
 This crate is the sole user-facing entry point for the volas workspace behind
 one dependency. Internal workspace crates and `#[doc(hidden)]` items are not

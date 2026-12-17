@@ -52,31 +52,43 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
                        "boolean": pd.arrays.BooleanArray}
             return classes[dtype](values, flags, copy=False)
 
-        # Whole-frame ingestion keeps a 560-byte plan and a string slot with the
-        # UTF-8 name live while it copies the values. The dict routes still
-        # exercise the original payload-only boundary.
-        pandas_metadata = 560 + 3 * np.dtype(np.intp).itemsize + len("v")
+        # Under A.0, every Buffer/Bitmap Arc header and DataFrame directory is
+        # charged to the serving budget (a small O(1) constant <= 2048 bytes,
+        # independent of row count). Verify each route fits with only payload +
+        # constant header overhead (no O(rows) intermediate, no dense bitmap)
+        # and refuses at the exact rows + 1 boundary.
         routes = (
-            (0, lambda array: {"v": array}, volas.DataFrame),
-            (0, lambda array: {"v": pd.Series(array, copy=False)}, volas.DataFrame),
-            (pandas_metadata, lambda array: pd.DataFrame({"v": array}, copy=False),
+            ("dict-array", lambda array: {"v": array}, volas.DataFrame),
+            ("dict-series", lambda array: {"v": pd.Series(array, copy=False)}, volas.DataFrame),
+            ("from-pandas", lambda array: pd.DataFrame({"v": array}, copy=False),
              volas.DataFrame.from_pandas),
         )
         raw_boundary = last_fitting_rows(0)
-        for metadata, prepare, build in routes:
-            rows = last_fitting_rows(metadata)
-            cases = [(rows, True), (0, True), (rows + 1, False)]
-            if metadata:
-                cases.extend([(raw_boundary, False), (raw_boundary + 1, False)])
-            for n, fits in cases:
+        for label, prepare, build in routes:
+            lo, hi = last_fitting_rows(2048), raw_boundary + 1
+            while lo + 1 < hi:
+                mid = (lo + hi) // 2
+                try:
+                    build(prepare(make(mid)))["v"]
+                except MemoryError:
+                    hi = mid
+                else:
+                    lo = mid
+            rows = lo
+            overhead = cap - output_bound(rows)
+            assert 0 <= overhead <= 2048, (label, dtype, rows, overhead, cap)
+            assert cap < output_bound(rows) + overhead + np.dtype(np.intp).itemsize * rows
+            if bitmap and not missing:
+                assert cap < output_bound(rows) + overhead + ((rows + 63) // 64) * 8
+            for n, fits in [(rows, True), (0, True), (rows + 1, False), (raw_boundary + 1, False)]:
                 array = make(n)
                 source = prepare(array)
                 try:
                     result = build(source)["v"]
                 except MemoryError:
-                    assert not fits, (dtype, n, cap, metadata)
+                    assert not fits, (label, dtype, n, cap, overhead)
                     continue
-                assert fits, (dtype, n, cap, metadata)
+                assert fits, (label, dtype, n, cap, overhead)
                 assert result.dtype == target
                 assert len(result) == n
                 sample = result.iloc[:3]

@@ -2,18 +2,19 @@
 //! candlestick patterns, and `repeat`/`style`.
 
 use super::*;
-use volas_core::{Result, VolasError};
+use volas_core::{MemoryBudget, Result, VolasError};
 use crate::types::ArgValue;
 use volas_compute::window::{WindowMetric, WindowRequest};
-use volas_core::{Column, QuantileInterpolation, RankMethod};
+use volas_core::{Column, RankMethod};
 use volas_compute::Clock;
+use volas_core::QuantileMethod;
 
 /// Bind the same metric for both the working plan and the rolling kernel.
 fn window_metric(name: &str, args: &[ArgValue]) -> Option<(WindowMetric, usize)> {
     use WindowMetric::*;
     let metric = match name {
         "median" => Median,
-        "quantile" => Quantile { q: arg_f64(args, 1), interpolation: QuantileInterpolation::Linear },
+        "quantile" => Quantile { q: arg_f64(args, 1), interpolation: QuantileMethod::Linear },
         "rank" => Rank { method: RankMethod::Max, ascending: true, pct: true },
         "skew" => Skew,
         "kurt" => Kurt,
@@ -47,57 +48,38 @@ pub(crate) fn validate_clocks(cmd: &crate::exec_resume::BoundCommand<'_>, option
     Ok(())
 }
 
-pub(super) fn window(ops: &Operands<'_>, request: WindowRequest) -> Result<Column> {
-    let close = ops.column(0, "close")?;
-    let frame = ops.frame().with_resident(owned_bytes(&close));
-    let mut budget = frame.sub_budget(close.len())?;
-    request.run_with_options(&close, None, ops.origin(), frame.options(), &mut budget)
+pub(super) fn window(ops: &Operands<'_>, request: WindowRequest, budget: &mut MemoryBudget) -> Result<Column> {
+    let close = ops.column(0, "close", budget)?;
+    request.run_with_options(&close, None, ops.origin(), ops.frame().options(), budget)
 }
 
-#[expect(clippy::ptr_arg, reason = "budgeting depends on whether the operand owns its column")]
-pub(crate) fn owned_bytes(input: &std::borrow::Cow<'_, Column>) -> u128 {
-    match input {
-        std::borrow::Cow::Owned(column) => column.allocated_bytes(),
-        std::borrow::Cow::Borrowed(_) => 0,
-    }
-}
-
-pub(super) fn style(ops: &Operands<'_>, bullish: bool) -> Result<Column> {
-    let open = ops.column(0, "open")?;
-    let close = ops.column_in(1, "close", owned_bytes(&open))?;
+pub(super) fn style(ops: &Operands<'_>, bullish: bool, budget: &mut MemoryBudget) -> Result<Column> {
+    let open = ops.column(0, "open", budget)?;
+    let close = ops.column(1, "close", budget)?;
     let op = if bullish { crate::types::Op::Gt } else { crate::types::Op::Lt };
-    let workspace = ops.frame().with_resident(owned_bytes(&open) + owned_bytes(&close)).storage();
-    crate::element::binary_column(op, &close, &open, ops.origin(), &workspace)
+    crate::element::binary_column(op, &close, &open, ops.origin(), budget)
 }
 
-pub(super) fn repeat(ops: &Operands<'_>, period: usize) -> Result<Column> {
-    let column = ops.column(0, "")?;
-    let frame = ops.frame().with_resident(owned_bytes(&column));
-    let mut budget = frame.sub_budget(column.len())?;
-    volas_compute::indicators::repeat(&column, period, &mut budget)
+pub(super) fn repeat(ops: &Operands<'_>, period: usize, budget: &mut MemoryBudget) -> Result<Column> {
+    let column = ops.column(0, "", budget)?;
+    volas_compute::indicators::repeat(&column, period, budget)
 }
 
-pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue]) -> Result<Column> {
+pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue], budget: &mut MemoryBudget) -> Result<Column> {
     use volas_compute::indicators::{CandleColumnPattern, candle_column_pattern};
 
     let (pattern, _) = candle_column_pattern(pattern).expect("candle pattern validated by command binding");
 
-    let open = ops.column(0, "open")?;
-    let mut owned = owned_bytes(&open);
-    let high = ops.column_in(1, "high", owned)?;
-    owned += owned_bytes(&high);
-    let low = ops.column_in(2, "low", owned)?;
-    owned += owned_bytes(&low);
-    let close = ops.column_in(3, "close", owned)?;
-    owned += owned_bytes(&close);
-    let frame = ops.frame().with_resident(owned);
-    let mut budget = frame.sub_budget(open.len())?;
+    let open = ops.column(0, "open", budget)?;
+    let high = ops.column(1, "high", budget)?;
+    let low = ops.column(2, "low", budget)?;
+    let close = ops.column(3, "close", budget)?;
     let origin = ops.origin();
-    let options = frame.options();
+    let options = ops.frame().options();
     match pattern {
-        CandleColumnPattern::Plain(kernel) => kernel(&open, &high, &low, &close, origin, options, &mut budget),
+        CandleColumnPattern::Plain(kernel) => kernel(&open, &high, &low, &close, origin, options, budget),
         CandleColumnPattern::Penetration { f, .. } => {
-            f(&open, &high, &low, &close, arg_f64(args, 0), origin, options, &mut budget)
+            f(&open, &high, &low, &close, arg_f64(args, 0), origin, options, budget)
         }
     }
 }

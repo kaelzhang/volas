@@ -362,7 +362,10 @@ buffers stay live during planning and are outside this limit. After admission th
 import allocates the final columns, then aligns, validates and writes each batch
 and releases its buffers before processing the next.
 
-**What the producer guarantees.** Each buffer really holds the bytes that the array's
+**What the producer guarantees.** Both `copy=True` and `copy=False` require a live
+Arrow C Data or C Stream producer. It supplies readable structs and buffers,
+callbacks that follow the Arrow C ABI, and release callbacks that remain valid
+until consumption or release. Each buffer really holds the bytes that the array's
 `length` and `offset`, its string offsets and its string view sizes declare. An array
 that declares more than its producer allocated — a huge `offset` on an otherwise valid
 array, or a string view size larger than its buffer — makes the import read memory the
@@ -375,6 +378,9 @@ polars and other Arrow libraries keep this guarantee for the arrays they export.
 `validate(full=True)`, and import the resulting pyarrow objects with a `max_bytes`
 that fits what the process may spend: valid IPC can still declare more cells than its
 messages carry (see the memory budget above).
+
+See [Copying and pickling](dataframe-api.md#copying-and-pickling) for the trust
+boundary of Python pickle.
 
 ### NumPy export rules
 

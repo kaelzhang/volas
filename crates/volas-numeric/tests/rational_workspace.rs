@@ -4,10 +4,15 @@ use std::cell::Cell;
 use volas_numeric::quotient::QuotientSum;
 use volas_numeric::wide::{Wide, WideSum};
 use volas_numeric::window::SlidingQuotientSum;
-use volas_numeric::{SpillBudget, SpillExhausted};
+use volas_numeric::{SpillAccount, SpillBudget, SpillExhausted};
+
+#[path = "support/spill_account.rs"]
+mod spill_account;
+use spill_account::allowance;
 
 thread_local! {
     static USAGE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static REFUSE_NEXT: Cell<bool> = const { Cell::new(false) };
 }
 
 struct MeasuringAllocator;
@@ -18,6 +23,9 @@ static ALLOCATOR: MeasuringAllocator = MeasuringAllocator;
 // SAFETY: every pointer and layout is forwarded to the same allocator.
 unsafe impl GlobalAlloc for MeasuringAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if REFUSE_NEXT.try_with(|refuse| refuse.replace(false)).unwrap_or(false) {
+            return std::ptr::null_mut();
+        }
         // SAFETY: forwards the caller's layout unchanged to System.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
@@ -95,30 +103,30 @@ fn exact_division_admits_live_limbs_before_mutation() {
     assert!(peak > before_bytes);
     assert!(measured <= peak && peak * 10 <= measured * 11, "authorized {peak}, measured {measured}");
 
-    let short_step = SpillBudget::new(u128::MAX);
+    let (short_step, account) = allowance(u128::MAX);
     let mut retry = prepare(&short_step);
-    short_step.set_limit(peak - 1).unwrap();
+    account.set_cap(peak - 1);
     let (refused, measured) = measure(before_bytes, || retry.try_step_in(4, term));
     assert_eq!(refused, Err(SpillExhausted));
     assert!(measured < peak, "refusal allocated {measured} bytes");
     assert_eq!(retry.resident_bytes(), before_bytes);
-    short_step.set_limit(u128::MAX).unwrap();
+    account.set_cap(u128::MAX);
     assert_eq!(retry.try_divided_by_in(&divisor).unwrap().unwrap().to_bits(), before);
 
-    short_step.set_limit(peak).unwrap();
+    account.set_cap(peak);
     retry.try_step_in(4, term).unwrap();
-    short_step.set_limit(u128::MAX).unwrap();
+    account.set_cap(u128::MAX);
 
     step.reset_peak();
     let (projected, measured) = measure(exact.resident_bytes(), || exact.try_divided_by_in(&divisor));
     let bits = projected.unwrap().unwrap().to_bits();
     assert_eq!(bits, 0x7e08_8aec_64c5_1610);
     assert!(measured <= step.peak_bytes());
-    short_step.set_limit(step.peak_bytes() - 1).unwrap();
+    account.set_cap(step.peak_bytes() - 1);
     let (refused, observed) = measure(retry.resident_bytes(), || retry.try_divided_by_in(&divisor));
     assert_eq!(refused, Err(SpillExhausted));
     assert!(observed < step.peak_bytes());
-    short_step.set_limit(u128::MAX).unwrap();
+    account.set_cap(u128::MAX);
     assert_eq!(bits, retry.try_divided_by_in(&divisor).unwrap().unwrap().to_bits());
 
     let oracle_budget = SpillBudget::new(1 << 20);
@@ -137,32 +145,84 @@ fn exact_division_admits_live_limbs_before_mutation() {
 
 #[test]
 fn quotient_window_growth_keeps_the_old_and_new_allocations_debited() {
-    let budget = SpillBudget::new(u128::MAX);
+    let (budget, account) = allowance(u128::MAX);
+    let separate = SpillBudget::new(u128::MAX);
+    let mut probe = SlidingQuotientSum::<false, _>::new(8, &separate);
+    probe.try_step_in(0, |_, _| Ok(None)).unwrap();
+    let initial = probe.resident_bytes();
+    let (success, growth) = measure(initial, || probe.try_step_in(1, |_, _| Ok(None)));
+    success.unwrap();
+    let grown = probe.resident_bytes();
+    assert!(growth > grown && grown > initial);
+    drop(probe);
+
     let mut window = SlidingQuotientSum::<false, _>::new(8, &budget);
     let (first, single) = measure(0, || window.try_step_in(0, |_, _| Ok(None)));
     first.unwrap();
-    // The first table contains one row and the implicit denominator
-    // becomes one allocated u64. Growth doubles the one-row table.
-    let denominator = size_of::<u64>() as u128;
-    let row = single - denominator;
-    assert!(row > 0);
-    assert_eq!(window.resident_bytes(), row + denominator);
-    assert_eq!(budget.live_bytes(), row + denominator);
-    let growth = 3 * row + 2 * denominator;
-    budget.set_limit(growth - 1).unwrap();
-    let (refusal, measured) = measure(row + denominator, || window.try_step_in(1, |_, _| Ok(None)));
+    assert_eq!(single, initial);
+    assert_eq!(window.resident_bytes(), initial);
+    assert_eq!(budget.live_bytes(), initial);
+    account.set_cap(growth - 1);
+    let (refusal, measured) = measure(initial, || window.try_step_in(1, |_, _| Ok(None)));
     assert_eq!(refusal, Err(SpillExhausted));
     assert!(measured < growth);
-    assert_eq!(budget.live_bytes(), row + denominator);
-    budget.set_limit(growth).unwrap();
+    assert_eq!(budget.live_bytes(), initial);
+    account.set_cap(growth);
     budget.reset_peak();
-    let (result, measured) = measure(row + denominator, || window.try_step_in(1, |_, _| Ok(None)));
+    let (result, measured) = measure(initial, || window.try_step_in(1, |_, _| Ok(None)));
     result.unwrap();
     assert_eq!(measured, growth);
     assert_eq!(budget.peak_bytes(), growth);
-    assert_eq!(window.resident_bytes(), 2 * row + denominator);
-    assert_eq!(budget.live_bytes(), 2 * row + denominator);
+    assert_eq!(window.resident_bytes(), grown);
+    assert_eq!(budget.live_bytes(), grown);
     assert_eq!(window.try_divided_by_in(WideSum::of(1.0)), Ok(None));
     drop(window);
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn allocator_refusal_refunds_the_parent_debit_for_retry() {
+    use volas_numeric::exact::RecoveryBox;
+
+    let payload = [17_u64, 23, 42];
+    let (budget, _) = allowance(size_of_val(&payload) as u128);
+    REFUSE_NEXT.with(|refuse| refuse.set(true));
+    let refused = RecoveryBox::try_new(payload, &budget);
+    REFUSE_NEXT.with(|refuse| assert!(!refuse.get()));
+    assert!(matches!(refused, Err(SpillExhausted)));
+    assert_eq!(budget.live_bytes(), 0);
+
+    let owned = RecoveryBox::try_new(payload, &budget).unwrap();
+    assert_eq!(*owned, payload);
+    drop(owned);
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn fixed_and_dynamic_quotients_agree_at_binary64_midpoints() {
+    use volas_numeric::quotient::fixed::{round_ratio_f64, round_ratio_wide, FixedInt, FixedUint};
+    use volas_numeric::quotient::interpolate_linear_gap;
+
+    let budget = SpillBudget::new(4096);
+    let two = FixedUint::<4>::from_word(2);
+    for (steps, rounded) in [(1, 0), (3, 2), (5, 2), (7, 4)] {
+        let mut dynamic = [f64::NAN];
+        interpolate_linear_gap(0.0, f64::from_bits(steps), &mut dynamic, &budget).unwrap();
+        let numerator = FixedInt::new(FixedUint::from_word(steps), false);
+        assert_eq!(round_ratio_f64(&numerator, &two, -1074).to_bits(), rounded);
+        assert_eq!(dynamic[0].to_bits(), rounded);
+        let negative = FixedInt::new(numerator.magnitude, true);
+        assert_eq!(round_ratio_f64(&negative, &two, -1074).to_bits(), (1 << 63) | rounded);
+    }
+
+    for (a, b, expected) in [(1.0_f64.next_down(), 1.0, 1.0), (f64::MAX.next_down(), f64::MAX, f64::MAX.next_down())] {
+        let mut dynamic = [f64::NAN];
+        interpolate_linear_gap(a, b, &mut dynamic, &budget).unwrap();
+        assert_eq!(dynamic[0].to_bits(), expected.to_bits());
+    }
+    let carry = FixedInt::new(FixedUint::<4>::from_word((1 << 54) - 1), false);
+    assert_eq!(round_ratio_f64(&carry, &FixedUint::ONE, -54), 1.0);
+    assert_eq!(round_ratio_f64(&carry, &FixedUint::ONE, 970), f64::INFINITY);
+    assert_eq!(round_ratio_wide(&carry, &FixedUint::ONE, -1454).parts(), (1.0, -1400));
     assert_eq!(budget.live_bytes(), 0);
 }

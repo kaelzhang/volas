@@ -10,7 +10,8 @@ use crate::raw::smoothing::{ema_blend_plain, ema_k};
 use std::ops::Range;
 
 pub(super) mod covered;
-pub use covered::{MavpQuote, MavpSource, MavpStepQuote};
+#[cfg(test)]
+use covered::MavpSource;
 
 // The schema word binds MA type, clocks, NaN policy and the row layout.
 // Four pairs bind the period bounds and the absolute physical span.
@@ -28,7 +29,7 @@ pub(super) struct Warmup {
     observations: Vec<Observation>,
 }
 
-fn parameters(specs: StageSpecs) -> (usize, usize, crate::raw::indicators::MaKind) {
+pub(super) fn parameters(specs: StageSpecs) -> (usize, usize, crate::raw::indicators::MaKind) {
     let StageSpecs::Mavp {
         min_period,
         max_period,
@@ -161,7 +162,10 @@ impl<'a> DenseEma<'a> {
                 *previous = ema_blend_plain(*previous, price, factor);
             }
         }
-        (count >= max).then(|| self.values[(selector as usize).clamp(min, max) - min])
+        (count >= max)
+            .then(|| super::params::mavp_period(selector, min, max))
+            .flatten()
+            .map(|period| self.values[period - min])
     }
 
     pub(super) fn cursor(&self) -> IndicatorCursor {
@@ -216,11 +220,11 @@ impl<'a> DenseEma<'a> {
     }
 
     pub(super) fn into_bank(self, workspace: &AdmittedWorkspace) -> Result<Body> {
-        let resident =
+        let _resident =
             (self.values.capacity() + self.factors.capacity() + self.seeds.capacity()) as u128 * 8;
         let mut bank = self
             .specs
-            .start_bank(usize::MAX, &workspace.with_resident(resident))?;
+            .start_bank(usize::MAX, workspace)?;
         let Body::Bank { stages, .. } = &mut bank else {
             unreachable!("EMA stage bank")
         };
@@ -421,7 +425,7 @@ impl Warmup {
         } else {
             0
         };
-            let mut bank = specs.start_bank(usize::MAX, &workspace.with_resident(resident))?;
+            let mut bank = specs.start_bank(usize::MAX, workspace)?;
             let aligned = !(value.is_infinite() && can_seed_early(specs, options));
             let mut prior = IndicatorCursor::new(cursor.history_start);
             for (count, seen) in self.observations.iter().enumerate() {
@@ -471,7 +475,7 @@ impl Warmup {
                 .max(1)
                 .min(limit - 1);
             let additional = capacity - self.observations.len();
-            workspace.reserve(&mut self.observations, additional, resident)?;
+            crate::admission::reserve_vec(&mut self.observations, additional, resident, workspace)?;
         }
         self.observations.push(Observation { row, value });
         Ok((None, None))
@@ -557,7 +561,7 @@ fn replay_gaps(
 mod tests {
     use super::*;
     use crate::resume::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{MaterializationPlan, MemoryBudget};
+    use volas_core::MemoryBudget;
 
     #[test]
     fn dense_ema_captures_the_same_words_as_each_owned_transition() {
@@ -571,12 +575,8 @@ mod tests {
             options,
         )
         .unwrap();
-        let mut plan = MaterializationPlan::new("EMA bank comparison", 10);
-        let slot = plan.push_workspace(0, 64 * 1024);
-        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut admitted = plan.admit(&mut _s).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish(); _s.commit();
+        let budget = MemoryBudget::host_default();
+        let workspace = budget.workspace("EMA bank comparison");
 
         let prices = [2.0, 2.5, 2.7, 4.5, 2.3, 3.8, 2.9, 4.9];
         let selectors = [3.0, 2.0, 2.0, 2.0, 1.0, 2.0, 2.0, 3.0];
@@ -655,12 +655,8 @@ mod tests {
             options,
         )
         .unwrap();
-        let mut plan = MaterializationPlan::new("MAVP decode validation", 16);
-        let slot = plan.push_workspace(0, 64 * 1024);
-        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut admitted = plan.admit(&mut _s).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish(); _s.commit();
+        let budget = MemoryBudget::host_default();
+        let workspace = budget.workspace("MAVP decode validation");
 
         // Warmup record (fewer than max_period - 1 rows).
         let mut state = codec.start(10, &workspace).unwrap();

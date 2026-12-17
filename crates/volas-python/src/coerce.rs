@@ -176,7 +176,7 @@ pub(crate) fn numpy_time_value(
 
 /// Parse a pandas-style dtype string to a volas [`DType`].
 pub(crate) fn parse_dtype(s: &str) -> PyResult<DType> {
-    if let Some(dtype) = DType::ALL.into_iter().find(|dtype| dtype.name() == s) {
+    if let Some(dtype) = DType::from_name(s) {
         return Ok(dtype);
     }
     Ok(match s {
@@ -316,14 +316,10 @@ pub(crate) fn expect_list<'a, 'py>(raw: &'a Bound<'py, PyAny>, source: &str) -> 
 /// NumPy expands both before the column is read — the mask (a flag a cell, made when the
 /// array has none) and a copy of the data — so a cell's value and flag are admitted first.
 pub(crate) fn masked_array_column(
-    v: &Bound<'_, PyAny>, budget: &volas_core::MemoryBudget,
+    v: &Bound<'_, PyAny>, budget: &mut volas_core::MemoryBudget,
 ) -> PyResult<Option<Column>> {
     match crate::masked_array::MaskedArrayPlan::inspect(v, FloatNaNMode::Preserve)? {
-        Some(plan) => {
-            let child = budget.workspace(crate::masked_array::NUMPY_MASKED)
-                .sub_budget(0, 0).map_err(pyerr)?;
-            plan.build(CoerceDepth::ROOT, child, None).map(Some)
-        }
+        Some(plan) => plan.build(CoerceDepth::ROOT, budget, None).map(Some),
         None => Ok(None),
     }
 }

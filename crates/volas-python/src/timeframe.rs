@@ -4,7 +4,7 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use volas_time::{Agg, AggSpec, TimeFrame};
+use volas_time::{AggSpec, CombineOp, TimeError, TimeFrame};
 
 use crate::pyerr;
 
@@ -50,133 +50,49 @@ impl PyTimeFrame {
     fn __repr__(&self) -> String {
         format!("TimeFrame.{}", self.attribute())
     }
-    #[classattr]
-    fn s1() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Sec1,
-        }
-    }
-    #[classattr]
-    fn m1() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Min1,
-        }
-    }
-    #[classattr]
-    fn m3() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Min3,
-        }
-    }
-    #[classattr]
-    fn m5() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Min5,
-        }
-    }
-    #[classattr]
-    fn m15() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Min15,
-        }
-    }
-    #[classattr]
-    fn m30() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Min30,
-        }
-    }
-    #[classattr]
-    fn H1() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Hour1,
-        }
-    }
-    #[classattr]
-    fn H2() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Hour2,
-        }
-    }
-    #[classattr]
-    fn H4() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Hour4,
-        }
-    }
-    #[classattr]
-    fn H6() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Hour6,
-        }
-    }
-    #[classattr]
-    fn H8() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Hour8,
-        }
-    }
-    #[classattr]
-    fn H12() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Hour12,
-        }
-    }
-    #[classattr]
-    fn D1() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Day1,
-        }
-    }
-    #[classattr]
-    fn D3() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Day3,
-        }
-    }
-    #[classattr]
-    fn W1() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Week1,
-        }
-    }
-    #[classattr]
-    fn M1() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Month1,
-        }
-    }
-    #[classattr]
-    fn Y1() -> PyTimeFrame {
-        PyTimeFrame {
-            inner: TimeFrame::Year1,
-        }
-    }
 }
 
-impl PyTimeFrame {
-    /// The name of the class attribute holding this frame (see the `#[classattr]`s).
-    pub(crate) fn attribute(&self) -> &'static str {
-        match self.inner {
-            TimeFrame::Sec1 => "s1",
-            TimeFrame::Min1 => "m1",
-            TimeFrame::Min3 => "m3",
-            TimeFrame::Min5 => "m5",
-            TimeFrame::Min15 => "m15",
-            TimeFrame::Min30 => "m30",
-            TimeFrame::Hour1 => "H1",
-            TimeFrame::Hour2 => "H2",
-            TimeFrame::Hour4 => "H4",
-            TimeFrame::Hour6 => "H6",
-            TimeFrame::Hour8 => "H8",
-            TimeFrame::Hour12 => "H12",
-            TimeFrame::Day1 => "D1",
-            TimeFrame::Day3 => "D3",
-            TimeFrame::Week1 => "W1",
-            TimeFrame::Month1 => "M1",
-            TimeFrame::Year1 => "Y1",
+macro_rules! timeframe_attributes {
+    ($($name:ident => $period:ident),+ $(,)?) => {
+        #[pymethods]
+        #[allow(non_snake_case)]
+        impl PyTimeFrame {
+            $(
+                #[classattr]
+                fn $name() -> Self {
+                    Self { inner: TimeFrame::$period }
+                }
+            )+
         }
-    }
+
+        impl PyTimeFrame {
+            fn attribute(&self) -> &'static str {
+                match self.inner {
+                    $(TimeFrame::$period => stringify!($name)),+
+                }
+            }
+        }
+    };
+}
+
+timeframe_attributes! {
+    s1 => Sec1,
+    m1 => Min1,
+    m3 => Min3,
+    m5 => Min5,
+    m15 => Min15,
+    m30 => Min30,
+    H1 => Hour1,
+    H2 => Hour2,
+    H4 => Hour4,
+    H6 => Hour6,
+    H8 => Hour8,
+    H12 => Hour12,
+    D1 => Day1,
+    D3 => Day3,
+    W1 => Week1,
+    M1 => Month1,
+    Y1 => Year1,
 }
 
 /// Resolve a `TimeFrame` from a `PyTimeFrame` or a label string.
@@ -235,7 +151,7 @@ pub(crate) fn build_agg_spec_for(
             let agg_name: String = v.extract().map_err(|_| {
                 crate::errors::type_err("cumulator values must be aggregator names like 'sum'")
             })?;
-            spec.set(actual.to_string(), Agg::from_name(&agg_name).map_err(pyerr)?);
+            spec.set(actual.to_string(), CombineOp::from_name(&agg_name).map_err(pyerr)?);
         }
     }
     Ok(spec)
@@ -243,7 +159,7 @@ pub(crate) fn build_agg_spec_for(
 
 pub(crate) fn require_cumulator_column(name: &str, position: Option<usize>) -> PyResult<usize> {
     position.ok_or_else(|| {
-        crate::errors::val_err(format!("cumulators: column {name:?} does not exist in the frame"))
+        crate::errors::time_pyerr(TimeError::MissingOverrideColumn { column: name.to_owned() })
     })
 }
 

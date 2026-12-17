@@ -54,7 +54,7 @@ features = df.to_numpy()
 - ATR retains its decaying value through long flat runs. Keltner uses its active EMA and ATR to form each rail before rounding. Supertrend reads the active ATR when forming its trailing bands. Stochastic momentum, TSI, TRIX, Mass Index, Keltner width, recursive PPO and NATR retain representable ratios through long decays. [Indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 - Incremental refresh after `append`: **O(lookback)**, not O(n) — also while earlier
   Series or Arrow / DLPack exports of the frame are still held
-  ([snapshot contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy))
+  ([snapshot contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy)). `df.fulfill()` publishes all stale columns together.
 - Bounded frames retain the rows that declared chains need for exact continuation after batch appends. `ready` requires recoverable history for every declaration and reads each declaration's recorded first value, never depending on when you read the column. [Bounded rolling window](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#bounded-rolling-window)
 - Rust kernels, no pandas runtime dependency
 - pandas-shaped indexing: `.loc` / `.iloc` / `.at` / `read_csv` / `to_numpy`
@@ -293,6 +293,10 @@ the host's physical memory raises `MemoryError` naming its bytes before anything
 allocated. This holds for what Python or NumPy would expand on volas's behalf too (a
 sequence listed as cells, an `object` array's values, a masked array's mask), and a
 string is charged with the text it holds.
+
+Volas uses pickle state version 9. Load pickles from trusted sources because
+Python executes the pickle protocol before Volas validates its state.
+[Copying and pickling](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#copying-and-pickling)
 
 Arrow imports borrow matching buffers by default (`copy=False`) when they can
 borrow the input as one chunk. Multi-batch tables and layouts that require

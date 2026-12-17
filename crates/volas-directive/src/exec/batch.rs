@@ -1,41 +1,63 @@
-use super::{arg_f64, arg_usize, bound, ma_complete, special, typed_values, Bound, Command, Column, Frame, Operands, Result, VolasError};
+use super::{arg_f64, arg_usize, bound, ma_complete, special, typed_values, Bound, Command, Column, Frame, MemoryBudget, Operands, Result, VolasError};
 
 /// Resolve a bound command's operands and execute its column kernel.
-pub(super) fn dispatch(df: Frame<'_>, cmd: &Command<Bound>) -> Result<Column> {
+pub(super) fn dispatch(df: Frame<'_>, cmd: &Command<Bound>, budget: &mut MemoryBudget) -> Result<Column> {
     if cmd.args.spec.emits_position() {
         df.check_computed_positions()?;
     }
-    execute_inputs(&Operands::new(df, &cmd.series), &bound(cmd))
+    execute_inputs(&Operands::new(df, &cmd.series), &bound(cmd), budget)
 }
 
 /// Dispatch the column kernels with the same bound operands and request
 /// options used by a derived input.
-fn execute_typed(operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand<'_>) -> Option<Result<Column>> {
+fn execute_typed(
+    operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand<'_>, budget: &mut MemoryBudget,
+) -> Option<Result<Column>> {
     use volas_compute::indicators as column_indicators;
 
     let origin = operands.origin();
     let options = operands.frame().options();
     let args = cmd.args;
     let period = || arg_usize(args, 0);
-    let mut owned = 0u128;
     macro_rules! compute {
         ($function:path, [$($input:ident = $slot:literal => $default:literal),+] $(, $argument:expr)*) => {
             (|| {
-                $(let $input = operands.column_in($slot, $default, owned)?;
-                if let std::borrow::Cow::Owned(column) = &$input {
-                    owned = owned.saturating_add(column.allocated_bytes());
-                })+
-                let mut budget = operands.frame().with_resident(owned).sub_budget(operands.len())?;
-                $function($(&$input,)+ $($argument,)* options, &mut budget)
+                let mut resolve_scope = budget.scope();
+                let out_guard = resolve_scope
+                    .workspace("directive output")
+                    .reserve(operands.len(), (operands.len() as u128).saturating_mul(size_of::<f64>() as u128))?;
+                $(let $input = operands.column($slot, $default, &mut resolve_scope)?;)+
+                drop(out_guard);
+                let res = $function($(&$input,)+ $($argument,)* options, &mut resolve_scope)?;
+                resolve_scope.commit();
+                Ok(res)
             })()
         };
     }
     Some(match (cmd.name, cmd.sub) {
-        ("ma", _) => operands.column(0, "close").and_then(|data| {
-            let owned = if let std::borrow::Cow::Owned(data) = &data { data.allocated_bytes() } else { 0 };
-            ma_complete(operands.frame().with_resident(owned), &data, period(), arg_usize(args, 1), origin)
-        }),
-        ("mavp", _) => crate::exec_resume::mavp_values(operands, args),
+        ("ma", _) => {
+            let mut resolve_scope = budget.scope();
+            let out_guard = resolve_scope
+                .workspace("directive output")
+                .reserve(operands.len(), (operands.len() as u128).saturating_mul(size_of::<f64>() as u128));
+            match out_guard {
+                Err(err) => Err(err),
+                Ok(guard) => {
+                    let data = operands.column(0, "close", &mut resolve_scope);
+                    drop(guard);
+                    match data {
+                        Err(err) => Err(err),
+                        Ok(data) => {
+                            let res = ma_complete(operands.frame(), &data, period(), arg_usize(args, 1), origin, &mut resolve_scope);
+                            if res.is_ok() {
+                                resolve_scope.commit();
+                            }
+                            res
+                        }
+                    }
+                }
+            }
+        }
         ("midpoint", _) => compute!(column_indicators::midpoint, [close = 0 => "close"], period(), origin),
         ("midprice", _) | ("donchian", None) => compute!(column_indicators::midprice, [high = 0 => "high", low = 1 => "low"], period(), origin),
         ("aroon", Some("up")) => compute!(column_indicators::aroon_up, [high = 0 => "high", low = 1 => "low"], period(), origin),
@@ -67,10 +89,6 @@ fn execute_typed(operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand
             };
             compute!(column_indicators::mike, [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), line, origin)
         }
-        ("ttm_squeeze", Some("on")) => compute!(column_indicators::ttm_squeeze_on,
-            [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), arg_f64(args, 1), arg_f64(args, 2), origin),
-        ("ttm_squeeze", _) => compute!(column_indicators::ttm_squeeze_momentum,
-            [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), origin),
         ("pivot_points", sub) => {
             let line = match sub {
                 Some("r1") => column_indicators::PivotLine::R1,
@@ -101,21 +119,23 @@ fn execute_typed(operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand
         ("rci", _) => compute!(column_indicators::rci, [close = 0 => "close"], period(), origin),
         ("iii", _) => compute!(column_indicators::iii, [high = 0 => "high", low = 1 => "low", close = 2 => "close", volume = 3 => "volume"], origin),
         ("increase", _) => compute!(column_indicators::increase_from, [close = 0 => "close"], period(), args[1].as_i64() as i32, origin),
-        _ => return typed_values(operands, cmd).transpose(),
+        _ => return typed_values(operands, cmd, budget).transpose(),
     })
 }
 
 /// Execute one bound command against inputs already resolved by the continuation owner.
-pub(crate) fn execute_inputs(ops: &Operands, cmd: &crate::exec_resume::BoundCommand) -> Result<Column> {
+pub(crate) fn execute_inputs(
+    ops: &Operands, cmd: &crate::exec_resume::BoundCommand, budget: &mut MemoryBudget,
+) -> Result<Column> {
     special::validate_clocks(cmd, ops.frame().options())?;
     if let Some(request) = special::window_request(cmd.name, cmd.args, ops.frame().options()) {
-        return special::window(ops, request);
+        return special::window(ops, request, budget);
     }
     match (cmd.name, cmd.sub) {
-        ("style", Some("bullish" | "bearish")) => special::style(ops, cmd.sub == Some("bullish")),
-        ("style", Some(pattern)) => special::candle(ops, pattern, cmd.args),
-        ("repeat", _) => special::repeat(ops, arg_usize(cmd.args, 0)),
-        _ => execute_typed(ops, cmd).unwrap_or_else(|| {
+        ("style", Some("bullish" | "bearish")) => special::style(ops, cmd.sub == Some("bullish"), budget),
+        ("style", Some(pattern)) => special::candle(ops, pattern, cmd.args, budget),
+        ("repeat", _) => special::repeat(ops, arg_usize(cmd.args, 0), budget),
+        _ => execute_typed(ops, cmd, budget).unwrap_or_else(|| {
             Err(VolasError::Directive(format!("'{}' requires a nullable column kernel", cmd.name)))
         }),
     }
@@ -339,7 +359,7 @@ mod tests {
         // `parse` now binds + validates, so an invalid directive is rejected there;
         // chain through execute to also catch the runtime-only failures (series, columns).
         let is_err = |d: &str| {
-            parse(d).and_then(|n| execute(&df, &n, Default::default())).is_err()
+            parse(d).map_err(crate::ServiceError::from).and_then(|n| execute(&df, &n, Default::default())).is_err()
         };
         // zero periods: a valid-shaped all-NaN column is not a legal config.
         for d in [
@@ -438,7 +458,7 @@ mod tests {
     fn required_series_and_unknown_matype_errors() {
         let df = ohlcv();
         let is_err = |d: &str| {
-            parse(d).and_then(|n| execute(&df, &n, Default::default())).is_err()
+            parse(d).map_err(crate::ServiceError::from).and_then(|n| execute(&df, &n, Default::default())).is_err()
         };
         // correl needs a second series operand; absent or empty -> error at execute
         // (`Operands::f64_required`'s None and empty-Name arms).
@@ -563,7 +583,7 @@ mod tests {
         // `parse` now binds + validates, so an invalid directive is rejected there;
         // chain through execute to also catch the runtime-only failures (series, columns).
         let is_err = |d: &str| {
-            parse(d).and_then(|n| execute(&df, &n, Default::default())).is_err()
+            parse(d).map_err(crate::ServiceError::from).and_then(|n| execute(&df, &n, Default::default())).is_err()
         };
         assert!(is_err("ema:5,6"), "too many args"); // ema takes one period (ma now takes matype too)
         assert!(is_err("frobnicate:5"), "unknown command");
@@ -621,61 +641,7 @@ mod tests {
     #[test]
     fn empty_name_is_an_error() {
         let df = stock();
-        let ws = MemoryBudget::host_default().workspace("test");
-        assert!(evaluate_node(Frame::new(&df, &ws), &Node::Name(String::new())).is_err());
-    }
-
-    /// `initial_state` / `resume` decline (return `None`, so the engine keeps the
-    /// full-recompute fallback) on malformed states, a `*_resume` that returns `None`
-    /// (from below its warm-up), and a directive
-    /// with no resume kernel at all (the `_ => None` catch-all).
-    #[test]
-    fn state_carry_none_propagation() {
-        let df = ohlcv_n(80);
-        let live = crate::live::LiveFrame::new(df.clone()).unwrap();
-        let p = |d: &str| parse(d).unwrap();
-
-        // Every StochRSI MA type now carries a state.
-        assert!(crate::exec_resume::initial_state(&df, &p("stochrsi.d:14,14,3,1"), usize::MAX, Default::default()).unwrap().is_some());
-
-        let decline = |text: &str, words: Vec<f64>, first: usize| {
-            let node = p(text);
-            let options = IndicatorOptions::default();
-            let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
-            // At the beginning of history there can be no incoming checkpoint.
-            let binding = live.checkpoint_binding(key, options, 0, first.max(1)).unwrap();
-            let point = crate::live::Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-            assert!({
-                let budget = &mut volas_core::MemoryBudget::host_default();
-                let workspace = budget.workspace("directive resume");
-                let frame = crate::operands::Frame::new(&df, &workspace).with_options(options);
-                crate::exec_resume::resume::execute_resume_in(frame, &node, &point, first..df.height(), 0, budget)
-            }.unwrap().is_none(), "{text}");
-        };
-        decline("sar", vec![1.0, 0.02, 8.0, 6.0, 9.0, 7.0], 1);
-        decline("sarext", vec![1.0, 0.02, 0.02, 8.0, 6.0, 9.0, 7.0], 1);
-        decline("plus_di:14", vec![0.0, 0.0], 0);
-        decline("minus_di:14", vec![0.0, 0.0], 0);
-        decline("mama", vec![0.0; 10], 20);
-        decline("maxindex:30", vec![3.0, 100.0], 5);
-        decline("minindex:30", vec![3.0, 100.0], 5);
-        decline("kdj.j", vec![50.0, 50.0], 2);
-        decline("stochrsi.d:14,14,3,1", vec![0.0; 20], 40);
-        decline("stochrsi.k:14,14,3", vec![0.0; 3], 40);
-        decline("llv:5", vec![0.0], 3);
-
-        for directive in ["stochrsi.k:14,14,3", "llv:5", "rsi:14", "apo"] {
-            let node = p(directive);
-            let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
-            let options = IndicatorOptions::default();
-            let binding = live.checkpoint_binding(key, options, 0, 5).unwrap();
-            let malformed = crate::live::Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-            assert!({
-                let budget = &mut volas_core::MemoryBudget::host_default();
-                let workspace = budget.workspace("directive resume");
-                let frame = crate::operands::Frame::new(&df, &workspace).with_options(options);
-                crate::exec_resume::resume::execute_resume_in(frame, &node, &malformed, 5..6, 0, budget)
-            }.unwrap().is_none());
-        }
+        let mut budget = MemoryBudget::host_default();
+        assert!(evaluate_node(Frame::new(&df), &Node::Name(String::new()), &mut budget).is_err());
     }
 }

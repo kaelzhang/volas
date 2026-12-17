@@ -1,7 +1,8 @@
 //! Directional Wilder activity and the ADXR output lag.
+#![allow(dead_code)]
 
 use volas_numeric::state_words::decode_unsigned;
-use crate::ring::{RingLayout, RingNode, RingSeed, RingStep, RingTail};
+use crate::ring::{RingLayout, RingSeed, RingStep, RingTail};
 
 use super::activity::RowInput;
 use super::{
@@ -190,18 +191,14 @@ impl Direction {
             if self.lag.len() < self.period {
                 if self.lag.len() == self.lag.capacity() {
                     let needed = self.lag.len() + 1;
-                    let admitted =
-                        workspace.remaining_for(1, 0)? / Self::lag_bytes(1);
-                    let admitted = usize::try_from(admitted).unwrap_or(usize::MAX);
                     let capacity = self
                         .lag
                         .capacity()
                         .saturating_mul(2)
                         .min(self.scan_lag_bound)
-                        .min(admitted)
                         .max(needed);
                     let additional = capacity - self.lag.len();
-                    workspace.reserve(&mut self.lag, additional, 0)?;
+                    crate::admission::reserve_vec(&mut self.lag, additional, 0, workspace)?;
                 }
                 self.lag.push((absolute, adx));
             } else {
@@ -304,50 +301,6 @@ impl Direction {
             positions: &lag[COUNT..COUNT + count],
             ..RingSeed::default()
         };
-        Ok(())
-    }
-
-    pub(super) fn snapshot_rating(
-        core: RingNode<'_>,
-        lag: RingNode<'_>,
-        period: usize,
-        words: &mut [f64],
-    ) -> Result<()> {
-        let [core_layout, lag_layout] = Self::rating_layouts(period, usize::MAX);
-        if core.layout != core_layout
-            || lag.layout.slots != lag_layout.slots
-            || lag.layout.kernel_words != lag_layout.kernel_words
-            || lag.layout.reach > lag_layout.reach
-            || core.kernel.len() != core_layout.kernel_words
-            || core.count != 0
-            || lag.positions.len() != lag.count
-            || lag.count > lag.layout.reach
-        {
-            return Err(invalid_state());
-        }
-        let Some(payload_len) = words.len().checked_sub(core.kernel.len()) else {
-            return Err(invalid_state());
-        };
-        let min_payload = lag_words(lag.count)?;
-        if payload_len < min_payload
-            || !Self::admits_width(period, DirectionalStage::WORDS + payload_len)
-        {
-            return Err(invalid_state());
-        }
-        let values = lag.tails[0].ok_or_else(invalid_state)?;
-        if (0..lag.count)
-            .any(|i| values.get(i).flatten().is_none() || decode_unsigned(lag.positions[i]).is_none())
-        {
-            return Err(invalid_state());
-        }
-        let (kernel, payload) = words.split_at_mut(core.kernel.len());
-        kernel.copy_from_slice(core.kernel);
-        write_lag(payload, lag.count, |i| {
-            (
-                lag.positions[i] as usize,
-                values.get(i).flatten().expect("validated rating value"),
-            )
-        });
         Ok(())
     }
 
@@ -456,16 +409,11 @@ fn rating(prior: (usize, f64), row: usize, value: f64, period: usize, clock: Clo
 mod tests {
     use super::*;
     use crate::resume::IndicatorKernel;
-    use volas_core::{MaterializationPlan, MemoryBudget, VolasError};
+    use volas_core::{MemoryBudget, VolasError};
 
     fn make_workspace(bytes: u128) -> AdmittedWorkspace {
-        let mut plan = MaterializationPlan::new("direction decode test", 16);
-        let slot = plan.push_workspace(0, bytes);
-        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut admitted = plan.admit(&mut _s).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish(); _s.commit();
-        workspace
+        let cap = u64::try_from(bytes).ok();
+        MemoryBudget::with_cap(cap).workspace("direction decode test")
     }
 
     fn capture_directional_words(

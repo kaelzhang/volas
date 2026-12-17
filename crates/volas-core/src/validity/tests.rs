@@ -216,7 +216,7 @@ fn validity_flags_are_truncated_and_missing_flags_pad() {
 
 #[test]
 fn live_slices_preserve_every_validity_bit_across_word_boundaries() {
-    use crate::{BufferKind, Lifetime, MaterializationPlan, MemoryBudget, SharingMode};
+    use crate::MemoryBudget;
     for len in [63, 64, 65, 79, 128, 129] {
         for start in [0, 7] {
             for spare in [0, 64, 131] {
@@ -225,17 +225,10 @@ fn live_slices_preserve_every_validity_bit_across_word_boundaries() {
                     let validity = Validity::from_valid_iter(start + len + 1,
                         (0..start + len + 1).map(expected)).unwrap();
                     let mut budget = MemoryBudget::host_default();
-                    let mut plan = MaterializationPlan::new("live validity", len);
-                    let slot = plan.push(
-                        BufferKind::Overhead { bytes: Validity::live_slice_bytes(len, spare) },
-                        SharingMode::Owned,
-                        Lifetime::Persistent,
-                    );
                     let mut scope = budget.scope();
-                    let mut admitted = plan.admit(&mut scope).unwrap();
-                    let sliced = validity.live_slice_admitted(start, start + len, spare, &mut admitted, slot).unwrap();
+                    let sliced = validity.live_slice_in(start, start + len, spare, &mut scope).unwrap();
                     let cloned = sliced.clone();
-                    admitted.finish();
+                    scope.commit();
                     let mut nulls = 0;
                     for row in 0..len {
                         let present = expected(start + row);

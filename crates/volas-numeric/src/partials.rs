@@ -3,7 +3,11 @@ mod budget;
 
 use std::ops::{Deref, DerefMut};
 
-pub use budget::{SpillBudget, SpillExhausted};
+pub use budget::{SpillAccount, SpillBudget, SpillExhausted};
+
+#[cfg(test)]
+#[path = "../tests/support/spill_account.rs"]
+pub(crate) mod spill_account;
 pub(crate) use budget::{Charge, INLINE_ONLY, ordinary, try_box};
 
 pub(crate) const INLINE: usize = 16;

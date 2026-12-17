@@ -4,10 +4,12 @@ use std::borrow::Cow;
 
 #[cfg(any(test, volas_test_work))]
 use super::layout_work::count_window_layout_work;
-use crate::missing::{classify_row, validate_inputs_at, KernelClock, KernelRow, ObservationPlan, WindowClass};
+use crate::missing::{classify_row, validate_inputs_at, KernelClock, KernelRow, ObservationPlan, column_facts};
+use volas_core::missing::JointCellFact;
 use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
-use volas_core::{hashmap_table_bytes, AdmittedPlan, BufferKind, DType, Lifetime, MaterializationPlan, PlanSlot, SharingMode, VolasError};
-use volas_core::{Column, DataFrame, NanPolicy, QuantileInterpolation, RankMethod, Reduction, ReductionOptions, Result, Scalar, Validity, ValiditySpec};
+use volas_core::{hashmap_table_bytes, Buffer, DType, VolasError};
+use volas_core::{Column, DataFrame, NanPolicy, RankMethod, Reduction, ReductionOptions, Result, Scalar, Validity};
+use volas_numeric::QuantileMethod;
 use crate::Clock;
 use volas_numeric::window::PairStatistic;
 use volas_numeric::SpillBudget;
@@ -20,6 +22,83 @@ mod admission;
 mod observation;
 mod presence;
 use presence::{column_presence, distinct_values, positions};
+
+#[derive(Clone, Copy)]
+enum ValiditySpec {
+    None,
+    MissingPrefix,
+    Bitmap { rows: usize },
+}
+
+#[derive(Clone, Copy)]
+enum BufferKind {
+    FixedColumn { dtype: DType, rows: usize, spare: usize, validity: ValiditySpec },
+    StrColumn { rows: usize, spare_rows: usize, payload_bytes: u128, spare_bytes: u128, validity: ValiditySpec },
+}
+
+impl BufferKind {
+    fn f64_with_missing_prefix(rows: usize) -> Self {
+        Self::FixedColumn { dtype: DType::F64, rows, spare: 0, validity: ValiditySpec::MissingPrefix }
+    }
+    fn bytes(self) -> u128 {
+        let val = |v: ValiditySpec| match v {
+            ValiditySpec::None | ValiditySpec::MissingPrefix => 0,
+            ValiditySpec::Bitmap { rows } => rows.div_ceil(64) as u128 * 8,
+        };
+        match self {
+            Self::FixedColumn { dtype, rows, spare, validity } => {
+                let elem: u128 = match dtype {
+                    DType::Bool => 1,
+                    DType::I32 | DType::F32 => 4,
+                    _ => 8,
+                };
+                ((rows + spare) as u128).saturating_mul(elem).saturating_add(val(validity))
+            }
+            Self::StrColumn { rows, spare_rows, payload_bytes, spare_bytes, validity } => {
+                ((rows + spare_rows + 1) as u128 * 8)
+                    .saturating_add(payload_bytes)
+                    .saturating_add(spare_bytes)
+                    .saturating_add(val(validity))
+            }
+        }
+    }
+    fn vec_column_owner_bytes(self) -> Option<u128> {
+        let (data_owners, validity) = match self {
+            Self::FixedColumn { rows, validity, .. } => {
+                (if rows > 0 { volas_core::BUFFER_OWNER_BYTES } else { 0 }, validity)
+            }
+            Self::StrColumn { payload_bytes, validity, .. } => {
+                let data = volas_core::BUFFER_OWNER_BYTES
+                    + if payload_bytes > 0 { volas_core::BUFFER_OWNER_BYTES } else { 0 };
+                (data, validity)
+            }
+        };
+        let mask_owners = match validity {
+            ValiditySpec::Bitmap { rows } if rows > 0 => {
+                volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES
+            }
+            _ => 0,
+        };
+        Some(data_owners + mask_owners)
+    }
+}
+
+fn na_buffer_kind(dtype: DType, rows: usize) -> BufferKind {
+    BufferKind::FixedColumn { dtype, rows, spare: 0, validity: ValiditySpec::Bitmap { rows } }
+}
+
+fn optional_gather_kind(source: &Column, positions: impl ExactSizeIterator<Item = Option<usize>>) -> BufferKind {
+    let rows = positions.len();
+    let validity = ValiditySpec::Bitmap { rows };
+    if source.dtype() == DType::Utf8 {
+        let payload_bytes: u128 = positions
+            .filter_map(|p| p.filter(|&i| source.is_valid(i)).and_then(|i| source.str_at(i)).map(|s| s.len() as u128))
+            .sum();
+        BufferKind::StrColumn { rows, spare_rows: 0, payload_bytes, spare_bytes: 0, validity }
+    } else {
+        BufferKind::FixedColumn { dtype: source.dtype(), rows, spare: 0, validity }
+    }
+}
 
 fn column_owners(output: BufferKind) -> u128 { output.vec_column_owner_bytes().unwrap_or(32 * size_of::<usize>() as u128) }
 
@@ -69,7 +148,7 @@ pub enum WindowMetric {
     /// Last valid value in the window.
     Last,
     /// Empirical quantile at `q` in `[0, 1]` using `interpolation`.
-    Quantile { q: f64, interpolation: QuantileInterpolation },
+    Quantile { q: f64, interpolation: QuantileMethod },
     /// Rank of the last row in the clipped window, published at the output label.
     Rank { method: RankMethod, ascending: bool, pct: bool },
 }
@@ -177,15 +256,12 @@ impl WindowRequest {
         budget.check_transient(source.len(), column_peak(sizing.output, sizing.workspace, token), role)?;
         self.validate_operands(source, other, origin)?;
         let layout = self.layout_from_sizing(source, sizing);
+        let exact_quote = column_peak(layout.output, layout.workspace, workspace_owner_bytes(layout.output));
+        budget.check_transient(source.len(), exact_quote, role)?;
         if let Some(data) = self.borrowed_statistic_input(source) { return self.run_borrowed_statistic(data, &layout, role, budget); }
-        let (mut plan, slot) = MaterializationPlan::single(role, source.len(), layout.output);
-        let owners = column_owners(layout.output);
-        let scratch = plan.push_workspace(owners, token + layout.workspace.saturating_sub(owners));
-        let mut scope = budget.scope();
-        let (mut admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, scratch)?;
-        let workspace = workspace.with_resident(token);
-        let output = self.execute(source, other, &layout, &workspace, &mut admitted, slot)?;
-        admitted.finish();
+        let scope = budget.scope();
+        let workspace = scope.workspace(role);
+        let output = self.execute(source, other, &layout, &workspace)?;
         scope.commit();
         Ok(output)
     }
@@ -223,35 +299,18 @@ impl WindowRequest {
         let column_bytes = bytes::<Column>(width);
         let token = AdmittedWorkspace::owner_bytes();
         budget.check_transient(height, floor + layout_bytes + column_bytes + token + transient_floor, role)?;
-        let mut scope = budget.scope();
-        let mut preparation = MaterializationPlan::new(role, height);
-        let layout_slot = preparation.push_workspace(0, layout_bytes + token);
-        let mut preparation = preparation.admit(&mut scope)?;
-        let mut layouts = preparation.workspace(layout_slot)?.alloc_vec(width, token)?;
-        preparation.finish();
-
-        let mut plan = MaterializationPlan::new(role, height);
-        let first = plan.next_slot();
-        let mut transient = 0;
-        let mut owners = 0;
+        let scope = budget.scope();
+        let workspace = scope.workspace(role);
+        let mut layouts = workspace.vec(width)?;
         for source in frame.columns() {
             self.validate_operands(source, None, 0)?;
-            let layout = self.layout(source, None)?;
-            let result_owners = column_owners(layout.output);
-            transient = transient.max(layout.workspace.saturating_sub(result_owners));
-            owners += result_owners;
-            plan.push(layout.output, SharingMode::Owned, Lifetime::Persistent);
-            layouts.push(layout);
+            layouts.try_push(self.layout(source, None)?, &workspace)?;
         }
-        let scratch = plan.push_workspace(column_bytes + owners, token + layout_bytes + transient);
-        let (mut admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, scratch)?;
-        let mut columns = workspace.alloc_vec(width, layout_bytes + token)?;
-        for (pos, (source, layout)) in frame.columns().iter().zip(layouts).enumerate() {
-            let column_workspace = workspace.with_resident(layout_bytes + column_bytes + token + owners - column_owners(layout.output),);
-            columns.push(self.execute(source, None, &layout, &column_workspace, &mut admitted, first.offset(pos),)?);
+        let mut columns = workspace.vec(width)?;
+        for (source, layout) in frame.columns().iter().zip(layouts.as_slice()) {
+            columns.try_push(self.execute(source, None, layout, &workspace)?, &workspace)?;
         }
-        let output = frame.derive_new_series_columns(columns)?;
-        admitted.finish();
+        let output = frame.derive_new_series_columns(columns.into_parts().0)?;
         scope.commit();
         Ok(output)
     }
@@ -324,7 +383,7 @@ impl WindowRequest {
         {
             let forward = forward_padding(source.len(), window, center);
             let positions = positions(source, window, min_periods, forward, matches!(metric, WindowMetric::Last), options);
-            return Layout::without_scratch(source.optional_gather_kind(positions));
+            return Layout::without_scratch(optional_gather_kind(source, positions));
         }
         Layout { output: sizing.output, workspace: sizing.workspace, kernel: sizing.kernel }
     }
@@ -335,8 +394,6 @@ impl WindowRequest {
         other: Option<&Column>,
         layout: &Layout,
         workspace: &AdmittedWorkspace,
-        admitted: &mut AdmittedPlan,
-        slot: PlanSlot,
     ) -> Result<Column> {
         let n = source.len();
         if let Self::Ewm { alpha, adjust, clock, min_periods, metric,.. } = self
@@ -344,11 +401,12 @@ impl WindowRequest {
             let y = other.filter(|_| metric.paired()).and_then(crate::missing::dense_f64);
             if let Some(x) = crate::missing::dense_f64(source).filter(|_| !metric.paired() || y.is_some())
             {
-                let mut values = admitted.alloc_repeat(slot, 0.0, n)?;
-                ewm::ewm_into(x, y, alpha, adjust, clock == Clock::Observations, min_periods, metric, &mut values)?;
+                let mut values = workspace.vec(n)?;
+                for _ in 0..n { values.try_push(0.0, workspace)?; }
+                ewm::ewm_into(x, y, alpha, adjust, clock == Clock::Observations, min_periods, metric, values.as_mut_slice())?;
                 let missing = metric.first_present(min_periods, alpha).unwrap_or(n).min(n);
-                let validity = admitted.alloc_validity_with_missing_prefix(slot, n, missing)?;
-                return Column::f64_with(values, validity);
+                let validity = crate::column_kernel::missing_prefix_validity(n, missing, workspace)?;
+                return crate::column_kernel::f64_column_from_admitted(values, validity, workspace);
             }
         }
         let (forward, pair, policy) = match self {
@@ -357,18 +415,17 @@ impl WindowRequest {
                 match metric {
                     WindowMetric::First | WindowMetric::Last => {
                         let positions = positions(source, window, min_periods, forward, matches!(metric, WindowMetric::Last), options);
-                        return source.optional_gather_admitted(positions, layout.output, admitted, slot);
+                        return presence::optional_gather_in_workspace(source, positions, workspace);
                     }
                     WindowMetric::Count => {
                         let rows = column_presence(source, window, forward);
                         return integer_output(
                             rows.map(|row| { (row.covered >= min_periods && row.count >= options.min_count).then_some(row.count as i64) }),
-                            admitted,
-                            slot,
+                            workspace,
                         );
                     }
                     WindowMetric::Nunique => {
-                        return distinct_values(source, window, forward, min_periods, options, workspace, admitted, slot);
+                        return distinct_values(source, window, forward, min_periods, options, workspace);
                     }
                     _ => {}
                 }
@@ -376,7 +433,7 @@ impl WindowRequest {
                 {
                     let options = ReductionOptions { min_count: options.min_count.max(min_periods),..options };
                     if let Some((x, y)) = dense_reduction_operands(metric, source, other) {
-                        return dense_reduction(metric, x, y, forward, window, options.min_count, layout.kernel, workspace, admitted, slot);
+                        return dense_reduction(metric, x, y, forward, window, options.min_count, layout.kernel, workspace);
                     }
                     return sliding_values(
                         source,
@@ -386,8 +443,6 @@ impl WindowRequest {
                         reduction,
                         options,
                         workspace,
-                        admitted,
-                        slot,
                     );
                 }
                 (forward, metric.paired(), self.effective_nan_policy())
@@ -406,22 +461,21 @@ impl WindowRequest {
         let right_values = y.as_deref().unwrap_or(&x);
         match self {
             Self::Ewm { alpha, adjust, clock, min_periods, metric,.. } => {
-                let mut values = admitted.alloc_repeat(slot, 0.0, n)?;
-                let mut validity = admitted.alloc_validity_builder(slot, n)?;
-                ewm::evaluate(&x, right_values, &rows, alpha, adjust, clock, min_periods, metric, &mut values, &mut validity)?;
+                let mut values = workspace.vec(n)?;
+                for _ in 0..n { values.try_push(0.0, workspace)?; }
+                let mut validity = crate::column_kernel::AdmittedValidity::new(n, workspace)?;
+                ewm::evaluate(&x, right_values, &rows, alpha, adjust, clock, min_periods, metric, values.as_mut_slice(), &mut validity)?;
                 drop((x, y, rows));
-                Column::f64_with(values, validity.finish())
+                let validity = validity.finish(workspace)?;
+                crate::column_kernel::f64_column_from_admitted(values, validity, workspace)
             }
             Self::Trailing { window, min_periods, metric, options,.. } => {
                 let options = ReductionOptions { min_count: min_periods.max(options.min_count), ..options };
                 let mathematical = metric.mathematical_minimum();
                 let minimum = mathematical.max(options.min_count);
                 let dense_output = matches!(layout.output, BufferKind::FixedColumn { validity: ValiditySpec::None,..});
-                let validity = (!dense_output).then(|| admitted.alloc_validity_builder(slot, n)).transpose()?;
-                let centered = (forward != 0).then(|| admitted.alloc_vec(slot, n)).transpose()?;
-                let mut output = if forward == 0 { admitted.alloc_vec(slot, n)? } else { workspace.alloc_vec(x.len(), live)? };
-                // The floating kernels see all finite participants (and ordered
-                // infinities). The row plan supplies readiness and IEEE results.
+                let validity = (!dense_output).then(|| crate::column_kernel::AdmittedValidity::new(n, workspace)).transpose()?;
+                let mut output = workspace.alloc_vec(x.len(), live)?;
                 let staged_output = if forward != 0 { bytes::<f64>(output.capacity()) } else { 0 };
                 output = metric.execute(
                     &x,
@@ -438,7 +492,10 @@ impl WindowRequest {
                 drop((x, y));
                 let Some(mut valid) = validity else {
                     drop(rows);
-                    return Column::f64_with(output, Validity::dense());
+                    let mut output = output;
+                    output.truncate(n);
+                    let values = workspace.adopt_vec(output)?;
+                    return crate::column_kernel::f64_column_from_admitted(values, Validity::dense(), workspace);
                 };
                 let mut samples = Samples::default();
                 let mut start = 0;
@@ -465,15 +522,21 @@ impl WindowRequest {
                         Some(samples.read(metric, *value))
                     };
                     if let Some(result) = result { *value = result; }
-                    valid.extend([result.is_some()]);
+                    valid.push(result.is_some());
                 }
-                let validity = valid.finish();
+                let validity = valid.finish(workspace)?;
                 drop(rows);
-                if let Some(mut values) = centered {
-                    values.extend_from_slice(&output[forward..]);
+                let values = if forward == 0 {
+                    let mut output = output;
+                    output.truncate(n);
+                    workspace.adopt_vec(output)?
+                } else {
+                    let mut values = workspace.vec(n)?;
+                    values.try_extend_from_slice(&output[forward..forward + n], workspace)?;
                     drop(output);
-                    Column::f64_with(values, validity)
-                } else { Column::f64_with(output, validity) }
+                    values
+                };
+                crate::column_kernel::f64_column_from_admitted(values, validity, workspace)
             }
         }
     }
@@ -501,23 +564,20 @@ impl WindowRequest {
         else { unreachable!("borrowed trailing statistic"); };
         let n = data.len();
         let minimum = metric.mathematical_minimum().max(min_periods).max(options.min_count);
-        let (mut plan, slot) = MaterializationPlan::single(role, n, layout.output);
-        let scratch = layout.workspace;
-        let scratch_slot = plan.push(BufferKind::Overhead { bytes: scratch }, SharingMode::Owned, Lifetime::Transient { stage: 0 });
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
+        let scope = budget.scope();
         let workspace = scope.workspace(role);
-        let out = admitted.alloc_vec(slot, n)?;
-        admitted.claim_external(scratch_slot, scratch);
-        let spill = crate::admission::admit_wide_spill(n, &workspace, scratch)?;
+        let (out, _out_owner) = workspace.vec::<f64>(n)?.into_parts();
         let values = if matches!(metric, WindowMetric::Skew | WindowMetric::Kurt) {
+            let spill = workspace.admit_wide_spill()?;
             let (_, normalized) = layout.kernel.moment_buffers();
-            let normalized = workspace.alloc_vec(normalized, 0)?;
+            let (normalized, _norm_owner) = workspace.vec::<f64>(normalized)?.into_parts();
             metric.moment_values::<true>(data, window, minimum, out, Vec::new(), normalized, &spill, &workspace)?
-        } else { metric.variance_values((n, |row| data[row]), window, minimum, out, &spill, &workspace)? };
+        } else { metric.variance_values((n, |row| data[row]), window, minimum, out) };
         let missing = if minimum > window { n } else { minimum.saturating_sub(1) };
-        let output = Column::from_admitted_f64_with_missing_prefix(&mut admitted, slot, values, missing)?;
-        admitted.finish();
+        drop(_out_owner);
+        let admitted_values = workspace.adopt_vec(values)?;
+        let validity = crate::column_kernel::missing_prefix_validity(n, missing, &workspace)?;
+        let output = crate::column_kernel::f64_column_from_admitted(admitted_values, validity, &workspace)?;
         scope.commit();
         Ok(output)
     }
@@ -551,8 +611,6 @@ fn dense_reduction(
     minimum: usize,
     kernel: KernelLayout,
     workspace: &AdmittedWorkspace,
-    admitted: &mut AdmittedPlan,
-    slot: PlanSlot,
 ) -> Result<Column> {
     let n = source.len();
     let padded = n + forward;
@@ -561,33 +619,32 @@ fn dense_reduction(
     let x = dense_input(source, forward, workspace, &mut live)?;
     let y = (!std::ptr::eq(source, right)).then(|| dense_input(right, forward, workspace, &mut live)).transpose()?;
     let right_values = y.as_deref().unwrap_or(&x);
-    let out = admitted.alloc_vec(slot, padded)?;
-    let mut out = metric.execute(&x, right_values, n, window, minimum, out, workspace, live, kernel, forward == 0)?;
+    let (out, _out_owner) = workspace.vec::<f64>(padded)?.into_parts();
+    let out = metric.execute(&x, right_values, n, window, minimum, out, workspace, live, kernel, forward == 0)?;
     drop((x, y));
     let validity = if forward == 0 {
         let missing = if minimum > window { n } else { minimum.saturating_sub(1) };
-        if matches!(
-            metric,
-            WindowMetric::Var(_)
-                | WindowMetric::Std(_)
-                | WindowMetric::Sem(_)
-                | WindowMetric::Skew
-                | WindowMetric::Kurt
-        ) && crate::missing::dense_f64(source).is_some()
-        { return Column::from_admitted_f64_with_missing_prefix(admitted, slot, out, missing); }
-        admitted.alloc_validity_with_missing_prefix(slot, n, missing)?
+        crate::column_kernel::missing_prefix_validity(n, missing, workspace)?
     } else {
-        admitted.alloc_validity_from_iter(
-            slot,
-            n,
-            (0..n).map(|row| { let end = row + forward + 1; end.min(n) - end.saturating_sub(window) >= minimum }),
-        )?
+        let mut valid = crate::column_kernel::AdmittedValidity::new(n, workspace)?;
+        for row in 0..n {
+            let end = row + forward + 1;
+            valid.push(end.min(n) - end.saturating_sub(window) >= minimum);
+        }
+        valid.finish(workspace)?
     };
-    if forward != 0 {
-        out.copy_within(forward.., 0);
+    drop(_out_owner);
+    let values = if forward == 0 {
+        let mut out = out;
         out.truncate(n);
-    }
-    Column::f64_with(out, validity)
+        workspace.adopt_vec(out)?
+    } else {
+        let mut values = workspace.vec(n)?;
+        values.try_extend_from_slice(&out[forward..forward + n], workspace)?;
+        drop(out);
+        values
+    };
+    crate::column_kernel::f64_column_from_admitted(values, validity, workspace)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,20 +656,14 @@ fn sliding_values(
     reduction: Reduction,
     options: ReductionOptions,
     workspace: &AdmittedWorkspace,
-    admitted: &mut AdmittedPlan,
-    slot: PlanSlot,
 ) -> Result<Column> {
     let n = source.len();
     if n == 0 { return Ok(Column::f64(Vec::new())); }
     let active = window.min(n);
-    let spill = crate::admission::admit_wide_spill(
-        active,
-        workspace,
-        SlidingReduction::resident_bytes_for(reduction, source, active),
-    )?;
+    let spill = workspace.admit_wide_spill()?;
     let mut state = SlidingReduction::new(reduction, options, source.dtype(), other.map(Column::dtype), active, workspace, &spill, Some(source))?;
-    let mut values = admitted.alloc_vec(slot, n)?;
-    let mut validity = admitted.alloc_validity_builder(slot, n)?;
+    let mut values = workspace.vec(n)?;
+    let mut validity = crate::column_kernel::AdmittedValidity::new(n, workspace)?;
     let observation = |row| -> Result<SlidingObservation> {
         let left = source.numeric_scalar_at(row)?;
         Ok(if let Some(other) = other { SlidingObservation::Pair(left, other.numeric_scalar_at(row)?) } else { SlidingObservation::Single(left) })
@@ -631,11 +682,12 @@ fn sliding_values(
         }
         let value = state.current()?;
         let valid = !matches!(value, Scalar::NA(_));
-        values.push(if valid { project(value)? } else { 0.0 });
-        validity.extend([valid]);
+        values.try_push(if valid { project(value)? } else { 0.0 }, workspace)?;
+        validity.push(valid);
     }
     drop(state);
-    Column::f64_with(values, validity.finish())
+    let validity = validity.finish(workspace)?;
+    crate::column_kernel::f64_column_from_admitted(values, validity, workspace)
 }
 
 #[derive(Default)]
@@ -643,20 +695,20 @@ struct Samples { present: usize, gaps: usize, nans: usize, positive_infinity: us
 
 impl Samples {
     fn update(&mut self, inputs: &[&Column], rows: &ObservationPlan, row: usize, entering: bool) {
-        self.update_class(WindowClass::columns(inputs, row), rows.row(row) != KernelRow::Gap, entering);
+        self.update_class(column_facts(inputs, row), rows.row(row) != KernelRow::Gap, entering);
     }
 
-    fn update_class(&mut self, class: WindowClass, present: bool, entering: bool) {
+    fn update_class(&mut self, class: JointCellFact, present: bool, entering: bool) {
         let update = |count: &mut usize| {
             if entering { *count += 1; } else { *count -= 1; }
         };
-        if class == WindowClass::Gap { update(&mut self.gaps); } else if present {
+        if class == JointCellFact::Na { update(&mut self.gaps); } else if present {
             update(&mut self.present);
             match class {
-                WindowClass::Nan => update(&mut self.nans),
-                WindowClass::Positive => update(&mut self.positive_infinity),
-                WindowClass::Negative => update(&mut self.negative_infinity),
-                WindowClass::Mixed => {
+                JointCellFact::Nan => update(&mut self.nans),
+                JointCellFact::PositiveInfinity => update(&mut self.positive_infinity),
+                JointCellFact::NegativeInfinity => update(&mut self.negative_infinity),
+                JointCellFact::MixedInfinity => {
                     update(&mut self.positive_infinity);
                     update(&mut self.negative_infinity);
                 }
@@ -739,19 +791,18 @@ fn numeric_input<'a>(
 
 fn integer_output(
     cells: impl ExactSizeIterator<Item = Option<i64>> + Clone,
-    admitted: &mut AdmittedPlan,
-    slot: PlanSlot,
-) -> Result<Column> { let values = admitted.alloc_vec(slot, cells.len())?; finish_integer(values, cells, admitted, slot) }
-
-fn finish_integer(
-    mut values: Vec<i64>,
-    cells: impl ExactSizeIterator<Item = Option<i64>> + Clone,
-    admitted: &mut AdmittedPlan,
-    slot: PlanSlot,
+    workspace: &AdmittedWorkspace,
 ) -> Result<Column> {
-    values.extend(cells.clone().map(|value| value.unwrap_or_default()));
-    let valid = admitted.alloc_validity_from_iter(slot, cells.len(), cells.map(|value| value.is_some()))?;
-    Column::i64_with(values, valid)
+    let len = cells.len();
+    let mut values = workspace.vec(len)?;
+    let mut valid = crate::column_kernel::AdmittedValidity::new(len, workspace)?;
+    for cell in cells {
+        values.try_push(cell.unwrap_or_default(), workspace)?;
+        valid.push(cell.is_some());
+    }
+    let validity = valid.finish(workspace)?;
+    let buffer = Buffer::from_admitted(values, workspace)?;
+    Column::from_i64_buffer(buffer, validity)
 }
 
 pub(super) fn distinct_capacity(rows: usize, window: usize) -> usize {
@@ -811,6 +862,9 @@ impl WindowMetric {
         finite: bool,
     ) -> Result<Vec<f64>> {
         let rows = x.len();
+        if matches!(self, Self::Var(_) | Self::Std(_) | Self::Sem(_)) {
+            return Ok(self.variance_values((rows, |row| x[row]), window, minimum, out));
+        }
         let fixed = live.saturating_add(layout.bytes());
         let budget = crate::admission::admit_wide_spill(rows, workspace, fixed)?;
         let spill = &budget;
@@ -819,7 +873,7 @@ impl WindowMetric {
                 .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))?,
             Self::Mean => super::mean_into(x, window, minimum, out, spill)
                 .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))?,
-            Self::Var(_) | Self::Std(_) | Self::Sem(_) => { self.variance_values((rows, |row| x[row]), window, minimum, out, spill, workspace)? }
+            Self::Var(_) | Self::Std(_) | Self::Sem(_) => unreachable!("dispersion handled before spill admission"),
             Self::Median | Self::Quantile { .. } | Self::Rank { .. } | Self::Mode => {
                 let storage = order::Order::admitted(rows, window, matches!(self, Self::Mode), workspace, live, spill)?;
                 match self {
@@ -885,15 +939,15 @@ impl WindowMetric {
         window: usize,
         minimum: usize,
         out: Vec<f64>,
-        spill: &SpillBudget,
-        workspace: &AdmittedWorkspace,
-    ) -> Result<Vec<f64>> {
-        match self {
-            Self::Var(ddof) => { super::present_var(x, window, minimum, ddof, 2, |v, _| v, out, spill) }
-            Self::Std(ddof) => { super::present_var(x, window, minimum, ddof, 1, |v, _| v.sqrt(), out, spill) }
-            Self::Sem(ddof) => super::present_var(x, window, minimum, ddof, 1, |v, n| (v / n as f64).sqrt(), out, spill),
+    ) -> Vec<f64> {
+        use volas_numeric::moments::Dispersion;
+        let (ddof, kind) = match self {
+            Self::Var(ddof) => (ddof, Dispersion::Variance),
+            Self::Std(ddof) => (ddof, Dispersion::StandardDeviation),
+            Self::Sem(ddof) => (ddof, Dispersion::StandardError),
             _ => unreachable!("variance metric"),
-        }.map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))
+        };
+        super::present_var(x, window, minimum, ddof, kind, out)
     }
 
     #[allow(clippy::too_many_arguments)]

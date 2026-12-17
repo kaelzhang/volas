@@ -32,9 +32,14 @@ def budget(setup):
         _host_memory_bytes() - 8 * rows
 
 
-def string_budget_refusal():
-    return (f"MemoryError: cannot reserve {N} str values: exceeds "
-            f"the host's physical memory of {_host_memory_bytes()} bytes")
+def assert_string_budget_refusal(refused):
+    import re
+    host = _host_memory_bytes()
+    match = re.fullmatch(
+        rf"MemoryError: cannot reserve {N} str values: (\d+) bytes exceed the host's physical memory of {host} bytes",
+        refused,
+    )
+    assert match is not None and int(match.group(1)) > host, refused
 
 
 # -- an input that grows another route after it was planned --------------------------------
@@ -78,7 +83,7 @@ def test_an_array_like_growing_an_arrow_array_stays_within_the_frame_budget():
     refused, arrow = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
                              after='print("arrow", arrow_calls)').splitlines()
     assert text_bytes(10_000) > left
-    assert refused == string_budget_refusal()
+    assert_string_budget_refusal(refused)
     assert arrow == 'arrow 0'
 
 
@@ -115,7 +120,7 @@ def test_an_array_like_turning_into_a_pandas_series_stays_within_the_frame_budge
     refused, isna = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
                             after='print("isna", isna_calls)').splitlines()
     assert text_bytes(10_000) > left
-    assert refused == string_budget_refusal()
+    assert_string_budget_refusal(refused)
     assert isna == 'isna 0'
 
 

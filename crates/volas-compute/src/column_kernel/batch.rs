@@ -75,20 +75,48 @@ pub(crate) fn evaluate_projected<const N: usize>(
     project: impl Fn(f64) -> Option<f64>,
     kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace, &Layout<'_>) -> Result<Vec<f64>>,
 ) -> Result<Column> {
+    let scope = budget.scope();
+    let workspace = scope.workspace("indicator column bytes");
+    let column = evaluate_projected_in_workspace(
+        inputs, lookback, support, origin, options, &workspace, preserves_validity, project, kernel,
+    )?;
+    scope.commit();
+    Ok(column)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_projected_in_workspace<const N: usize>(
+    inputs: [&Column; N], lookback: usize, support: Option<[&[(usize, usize)]; N]>,
+    origin: usize, options: IndicatorOptions, workspace: &AdmittedWorkspace,
+    preserves_validity: bool,
+    project: impl Fn(f64) -> Option<f64>,
+    kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace, &Layout<'_>) -> Result<Vec<f64>>,
+) -> Result<Column> {
     let len = inputs[0].len();
     let clock = KernelClock::Window { span: lookback.saturating_add(1) };
     if preserves_validity && inputs.iter().all(|input| is_dense_float(input)) {
         validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
         let staging = contiguous_inputs_bytes(&inputs);
-        let payload = volas_core::BufferKind::f64_with_missing_prefix(len).bytes();
-        return super::dense_output(len, lookback, staging + payload, budget, |workspace| {
-            let (operands, live) = stage_contiguous_inputs(inputs, workspace)?;
-            kernel(
+        let payload = len as u128 * size_of::<f64>() as u128;
+        workspace.check(len, staging + payload)?;
+        let (operands, _live) = stage_contiguous_inputs(inputs, workspace)?;
+        let missing = lookback.min(len);
+        let mut values = if len == 0 {
+            workspace.vec(0)?
+        } else {
+            let raw = kernel(
                 std::array::from_fn(|i| operands[i].as_ref()),
-                workspace.with_resident(live),
+                workspace.clone(),
                 &Layout::Positions(0..len),
-            )
-        });
+            )?;
+            if raw.len() != len {
+                return Err(volas_core::VolasError::Value("incomplete contiguous indicator output".into()));
+            }
+            workspace.adopt_vec(raw)?
+        };
+        values.as_mut_slice()[..missing].fill(0.0);
+        let validity = super::missing_prefix_validity(len, missing, workspace)?;
+        return super::f64_column_from_admitted(values, validity, workspace);
     }
     let positional_support = support.is_some() && options.window_clock == Clock::Positions;
     if positional_support {
@@ -100,8 +128,14 @@ pub(crate) fn evaluate_projected<const N: usize>(
             origin,
             options.nan_policy,
         )?;
+    } else {
+        validate_inputs_at(&inputs, &(0..len), origin, clock, options.nan_policy)?;
     }
-    super::run_with_validation(&inputs, origin, clock, options, 1, !positional_support, budget, |plan, workspace, admitted, first| {
+    let plan = ObservationPlan::classify(0..len, workspace, |row| {
+        crate::missing::classify_row(&inputs, row, options.nan_policy)
+    })?;
+    let plan = &plan;
+    {
         let layout = if options.window_clock == Clock::Positions {
             Layout::Positions(0..len)
         } else {
@@ -170,8 +204,8 @@ pub(crate) fn evaluate_projected<const N: usize>(
             }
         }
         workspace.check(count, live + count as u128 * size_of::<f64>() as u128)?;
-        let result = kernel(std::array::from_fn(|i| values[i].as_ref()), workspace.with_resident(live), &layout)?;
-        output(admitted, first, len, (0..len).map(|row| {
+        let result = kernel(std::array::from_fn(|i| values[i].as_ref()), workspace.clone(), &layout)?;
+        output(workspace, len, (0..len).map(|row| {
             if !positional_support && plan.row(row) == KernelRow::Gap {
                 return None;
             }
@@ -202,7 +236,7 @@ pub(crate) fn evaluate_projected<const N: usize>(
             }
             result.get(i).copied().and_then(&project)
         }))
-    })
+    }
 }
 
 fn validate_positional_support<const N: usize>(

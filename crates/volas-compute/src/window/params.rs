@@ -6,8 +6,6 @@ use volas_core::{RankMethod, Result, VolasError};
 /// Invalid window-helper input, rejected before the kernel reads any rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WindowError {
-    /// Rolling `window` was `0`.
-    Window,
     /// `min_periods` exceeded `window`.
     MinPeriods,
     /// EWM `alpha` was outside `(0, 1]`.
@@ -25,7 +23,6 @@ pub(crate) enum WindowError {
 impl fmt::Display for WindowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Window => f.write_str(crate::missing::ROLLING_WINDOW_ERR),
             Self::MinPeriods => f.write_str("min_periods must be <= window"),
             Self::Alpha => f.write_str("ewm alpha must satisfy 0 < alpha <= 1"),
             Self::DecaySpec(message) => f.write_str(message),
@@ -52,9 +49,7 @@ impl From<WindowError> for VolasError {
 ///
 /// Returns [`VolasError::Value`] if `window == 0` or `min_periods > window`.
 pub fn validate_window(window: usize, min_periods: usize) -> Result<()> {
-    if window == 0 {
-        return Err(WindowError::Window.into());
-    }
+    crate::resume::params::validate_period(window)?;
     if min_periods > window {
         return Err(WindowError::MinPeriods.into());
     }
@@ -132,7 +127,7 @@ pub(super) fn validate_pair(x: &[f64], y: &[f64]) -> Result<()> {
 ///
 /// Returns [`VolasError::Value`] if `q` is outside `[0, 1]` or `NaN`.
 pub fn validate_quantile(q: f64) -> Result<()> {
-    volas_core::validate_quantile(q).map_err(|_| WindowError::Quantile.into())
+    volas_numeric::validate_quantile(q).map_err(|_| WindowError::Quantile.into())
 }
 
 /// Validate the rank arguments independently of the data.

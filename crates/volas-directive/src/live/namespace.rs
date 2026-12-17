@@ -3,9 +3,9 @@
 
 use std::borrow::Cow;
 
-use volas_core::{Result, SeededHashMap, ValueConflict, VolasError};
+use volas_core::{Result, SeededHashMap, VolasError};
 
-use super::LiveFrame;
+use super::{LiveConflict, LiveFrame, ServiceError};
 
 /// Whether a column in a frame is a physical data column or a cached directive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,12 +131,24 @@ pub fn data_column_name_in(frame: &volas_core::DataFrame, name: &str, is_canonic
 
 /// Look up an exact data label, then its directive identity.
 pub fn data_column_label<'a>(frame: &'a LiveFrame, name: &str, is_canonical: bool) -> Option<&'a str> {
-    if frame.frame().has_column(name) && !frame.is_computed(name) {
-        return frame.frame().column_pos(name).map(|pos| frame.frame().names()[pos].as_str());
+    if !frame.is_computed(name) {
+        if let Some(pos) = frame.frame().column_pos(name) {
+            return Some(frame.frame().names()[pos].as_str());
+        }
     }
-    let canonical = if is_canonical { Cow::Borrowed(name) } else { data_identity(name) };
-    frame.frame().names().iter()
-        .find(|actual| !frame.is_computed(actual) && data_identity(actual) == canonical)
+    fn identity(label: &str) -> std::borrow::Cow<'_, str> {
+        crate::canonical_data_name(label).unwrap_or(std::borrow::Cow::Borrowed(label))
+    }
+    let canonical = if is_canonical {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        identity(name)
+    };
+    frame
+        .frame()
+        .names()
+        .iter()
+        .find(|actual| !frame.is_computed(actual) && identity(actual) == canonical)
         .map(String::as_str)
 }
 
@@ -150,7 +162,9 @@ pub fn identity_owner(frame: &LiveFrame, canonical: &str) -> Option<String> {
 
 /// Check whether introducing `introduced` data column names conflicts with existing columns
 /// or shadows a built-in command used by a surviving cached directive.
-pub fn check_introduced_columns(frame: &LiveFrame, introduced: &[&str]) -> Result<()> {
+pub(crate) fn check_introduced_columns(
+    frame: &LiveFrame, introduced: &[&str],
+) -> std::result::Result<(), ServiceError> {
     if introduced.is_empty() {
         return Ok(());
     }
@@ -184,8 +198,8 @@ pub fn check_introduced_columns(frame: &LiveFrame, introduced: &[&str]) -> Resul
         if users.is_empty() {
             continue;
         }
-        return Err(VolasError::value_conflict(
-            ValueConflict::CachedDirectiveUsesBuiltinCommand {
+        return Err(ServiceError::Conflict(
+            LiveConflict::CachedDirectiveUsesBuiltinCommand {
                 column: name.to_string(),
                 command: canonical.into_owned(),
                 cached: users,
@@ -197,11 +211,11 @@ pub fn check_introduced_columns(frame: &LiveFrame, introduced: &[&str]) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use volas_core::{Column, DataFrame, MemoryBudget, ValueConflict, VolasError};
+    use volas_core::{Column, DataFrame, MemoryBudget};
     use volas_compute::IndicatorOptions;
 
     use super::check_introduced_columns;
-    use crate::live::LiveFrame;
+    use crate::live::{LiveConflict, LiveFrame, ServiceError};
 
     #[test]
     fn check_introduced_columns_emits_structured_command_shadow_conflict() {
@@ -223,14 +237,11 @@ mod tests {
         .unwrap();
 
         let err = check_introduced_columns(&live, &["change"]).unwrap_err();
-        assert_eq!(
-            err,
-            VolasError::value_conflict(ValueConflict::CachedDirectiveUsesBuiltinCommand {
-                column: "change".into(),
-                command: "change".into(),
-                cached: vec!["close*change".into()],
-            })
-        );
+        assert!(matches!(
+            &err,
+            ServiceError::Conflict(LiveConflict::CachedDirectiveUsesBuiltinCommand { column, command, cached })
+                if column == "change" && command == "change" && cached == &["close*change"]
+        ));
         assert!(!err.to_string().contains("df.drop"));
     }
 }

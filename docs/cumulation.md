@@ -516,9 +516,13 @@ same grid period. An incompatible index variant returns `VolasError::DType`
 (`DTypeError`, a `TypeError`, in Python). Invalid period inputs such as an
 empty batch to `aggregate_period`, disordered labels or incompatible timezone
 awareness return `VolasError::Value` (`ValueError` in Python). For an empty
-row selection, `Agg::reduce` returns a valid zero for `Agg::Count` and for
-`Agg::Sum` with `min_count=0`. Other empty selections produce `NA`.
-Out-of-range row positions are errors.
+row selection, the checked column or grouped reduction yields zero for
+`CombineOp::Count` and for `CombineOp::Sum` with `min_count=0`. Other empty
+selections produce `NA`. Out-of-range row positions are errors.
+
+Construct `AggSpec` with `CombineOp::{Keep, Replace, Max, Min, Sum, Count}`.
+`CombineOp::from_name` accepts `"first"`, `"last"`, `"max"`, `"min"`, `"sum"`
+and `"count"`, the same names used by Python cumulators.
 
 ## Live cumulation API
 
@@ -535,8 +539,10 @@ index through derivation and pickle round trips. The first append uses this raw
 schema for admission even when an aggregation changes the displayed dtype.
 For example, `count` displays `int64` for a `float32` source column.
 
-In Rust, live forming-bar state is owned by `volas::time::FormingBar` (`fold_bar`,
-`rollover`, `refold`). Use `Cumulator::from_frame_in_budget(&fine, tf, spec, &mut budget)`
+In Rust, `LiveFrame::with_forming_bar(frame, forming, &mut budget)` attaches
+a forming period. `LiveFrame::append_rows` folds fine bars and updates the
+display frame, cached state and budget in one transaction.
+Use `Cumulator::from_frame_in_budget(&fine, tf, spec, &mut budget)`
 to ingest the initial datetime batch and reserve retained storage on the caller's
 ledger. `Cumulator::from_frame` uses the host physical memory limit. Both accept a
 valid zero-row datetime batch as the raw schema seed. From such a seed,

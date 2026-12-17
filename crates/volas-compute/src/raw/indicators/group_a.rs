@@ -18,8 +18,7 @@ pub(crate) fn psy_with_workspace(
         close.len(), 1, complete, workspace, 0,
         |i| [close[i], close[i - 1]], |_, [c, p]| psy_value(c, p),
     )?;
-    let up_live = up.capacity() as u128 * size_of::<f64>() as u128;
-    let mut out = kernels::sma_pass(&up, n, &workspace.with_resident(up_live))?;
+    let mut out = kernels::sma_pass(&up, n, workspace)?;
     for x in &mut out { *x *= 100.0; }
     Ok(out)
 }
@@ -47,9 +46,9 @@ pub fn cmf_pass(
     for row in 0..rows {
         flow.push(mfv_in(bars.map(|column| column[row]), workspace, term_budget)?);
     }
-    let (sum_vol, volume_finite) = super::sum_pass_with_finiteness(volume, n, &workspace.with_resident(flow_bytes))?;
+    let (sum_vol, volume_finite) = super::sum_pass_with_finiteness(volume, n, workspace)?;
     let volume_bytes = sum_vol.capacity() as u128 * 8;
-    let (mut sum_mfv, flow_finite) = super::sum_pass_with_finiteness(&flow, n, &workspace.with_resident(flow_bytes + volume_bytes))?;
+    let (mut sum_mfv, flow_finite) = super::sum_pass_with_finiteness(&flow, n, workspace)?;
     drop(flow);
     let live = sum_mfv.capacity() as u128 * 8 + volume_bytes;
     let mut wide = None;
@@ -107,13 +106,9 @@ fn cmf_wide_at(
     use volas_numeric::wide::Wide;
 
     let failure = |_| crate::admission::spill_error(workspace, "money flow recovery");
-    if let Some((flow, total_volume)) = wide.as_mut() {
-        let resident = live.saturating_add(total_volume.storage_bytes() as u128);
-        let limit = workspace.remaining_for(n, resident)?;
-        flow.budget().set_limit(limit).map_err(failure)?;
-    } else {
-        let ([ring], bytes) = admit_wide_rings::<1>(n, workspace, live, "money flow recovery")?;
-        let spill = crate::admission::admit_wide_spill(n, workspace, live.saturating_add(bytes))?;
+    if wide.is_none() {
+        let ([ring], _bytes) = admit_wide_rings::<1>(n, workspace, live, "money flow recovery")?;
+        let spill = workspace.admit_wide_spill()?;
         *wide = Some((SlidingQuotientSum::new(n, spill), ring));
     }
     let (flow, total_volume) = wide.as_mut().expect("admitted recovery workspaces");
@@ -270,7 +265,7 @@ pub(crate) fn cmf_step_at(
     let quote_fifo = || -> volas_core::Result<()> {
         let ring = SlidingWideSum::compact_storage(n)
             .ok_or_else(|| volas_core::materialization::capacity_overflow("money flow recovery"))?;
-        workspace.remaining_for(n, resident.saturating_add(ring as u128))?;
+        workspace.check(n, resident.saturating_add(ring as u128))?;
         Ok(())
     };
     if full.is_some() && horizon != 0 { quote_fifo()?; }
@@ -404,12 +399,8 @@ mod tests {
 
     #[test]
     fn final_state_declines_when_unseeded() {
-        let mut plan = volas_core::MaterializationPlan::new("empty cumulative", 0);
-        let slot = plan.push_workspace(0, 1 << 12);
-        let mut _b = volas_core::MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut admitted = plan.admit(&mut _s).unwrap();
-        let ws = admitted.workspace(slot).unwrap();
-        admitted.finish(); _s.commit();
+        let budget = volas_core::MemoryBudget::host_default();
+        let ws = budget.workspace("empty cumulative");
         let empty = volas_core::Column::f64(Vec::new());
         for kind in [
             crate::metadata::CumulativeVolume::Pvt,
@@ -421,7 +412,7 @@ mod tests {
             assert_eq!(state.cursor().last_observation, None);
         }
         let (high, low, _) = ohlc(20);
-        let mi_short = values(crate::indicators::mass_index(&col(&high), &col(&low), 25, 0, obs_options(), &mut budget()).unwrap());
+        let mi_short = values(crate::indicators::mass_index(&col(&high), &col(&low), 25, 0, obs_options(), &mut volas_core::MemoryBudget::host_default()).unwrap());
         assert!(mi_short.iter().all(|x| x.is_nan()));
     }
 

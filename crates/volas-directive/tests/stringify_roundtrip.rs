@@ -13,7 +13,7 @@
 //! every binary operator, unary `-` / `~`, and redundant parentheses.
 
 use volas_core::{Column, DataFrame};
-use volas_directive::{exec::execute, parse, stringify};
+use volas_directive::{execute, parse, stringify};
 
 fn ohlcv(n: usize) -> DataFrame {
     let close: Vec<f64> = (0..n)
@@ -273,9 +273,8 @@ fn bound_data_syntax_roundtrips_every_operator_unary_and_series_nesting() {
 }
 
 #[test]
-fn a_bare_default_resolves_through_the_same_column_precedence_as_checkpoint_binding() {
+fn a_bare_default_resolves_through_the_same_column_precedence() {
     use volas_core::DType;
-    use volas_directive::exec::checkpoint_key;
 
     let bare = parse("MACD").unwrap();
     let explicit_default = parse("macd:12,26").unwrap();
@@ -287,8 +286,6 @@ fn a_bare_default_resolves_through_the_same_column_precedence_as_checkpoint_bind
         vec!["macd".into()], vec![Column::i64(vec![13, 21])], None,
     ).unwrap();
     let bound = volas_directive::bind_dataframe(&shadowed, &bare).unwrap();
-    let source = |name: &str| shadowed.column(name).ok().map(Column::dtype);
-    assert_eq!(checkpoint_key(&bare, source).unwrap(), checkpoint_key(&bound, source).unwrap());
     assert_eq!(volas_directive::lookback::lookback(&bound), 0);
     let result = execute(&shadowed, &bare, Default::default()).unwrap();
     assert_eq!(result.dtype(), DType::I64);
@@ -296,11 +293,12 @@ fn a_bare_default_resolves_through_the_same_column_precedence_as_checkpoint_bind
     assert!((0..2).all(|row| result.is_valid(row)));
 
     let plain = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 30])], None).unwrap();
-    let source = |name: &str| plain.column(name).ok().map(Column::dtype);
-    assert_eq!(checkpoint_key(&bare, source).unwrap(), checkpoint_key(&explicit_default, source).unwrap());
+    let from_bare = execute(&plain, &bare, Default::default()).unwrap();
+    let from_explicit = execute(&plain, &explicit_default, Default::default()).unwrap();
+    assert!(from_bare.equals(&from_explicit));
     assert!(parse("not_a_column").is_ok());
     assert!(matches!(execute(&plain, &parse("not_a_column").unwrap(), Default::default()),
-        Err(volas_core::VolasError::Directive(_))));
+        Err(volas_directive::ServiceError::Core(volas_core::VolasError::Directive(_)))));
 }
 
 #[test]

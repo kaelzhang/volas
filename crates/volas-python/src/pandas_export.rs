@@ -15,7 +15,7 @@ use numpy::PyArrayDescr;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
 use volas_core::{
-    Column, ColumnView, DataFrame, Index, IndexKind, Series, StrBuffer, Tz, Validity,
+    Column, ColumnView, DataFrame, Index, IndexKind, MemoryBudget, Series, StrBuffer, Tz, Validity,
 };
 
 use crate::export_plan::{Buffer, Build, ExportPlan};
@@ -284,11 +284,7 @@ impl<'py> Pandas<'py> {
     ) -> PyResult<()> {
         let n = col.len();
         match self.column_route(col) {
-            ColumnRoute::PyArrow => {
-                for buffer in arrow_buffers(col) {
-                    plan.hold(buffer);
-                }
-            }
+            ColumnRoute::PyArrow => {}
             ColumnRoute::Datetime => {
                 let naive = plan.hold(Buffer::Values {
                     cells: n,
@@ -328,6 +324,7 @@ impl<'py> Pandas<'py> {
         py: Python<'py>,
         build: &mut Build,
         col: &Column,
+        budget: &mut MemoryBudget,
     ) -> PyResult<Bound<'py, PyAny>> {
         let n = col.len();
         let uncopied = || -> PyResult<Bound<'py, PyDict>> {
@@ -337,7 +334,7 @@ impl<'py> Pandas<'py> {
         };
         match self.column_route(col) {
             ColumnRoute::PyArrow => {
-                let array = crate::arrow::column_to_pyarrow(py, col, build)?;
+                let array = crate::arrow::column_to_pyarrow(py, col, budget)?;
                 self.pd
                     .getattr(pyo3::intern!(py, "arrays"))?
                     .getattr(pyo3::intern!(py, "ArrowExtensionArray"))?
@@ -613,36 +610,6 @@ impl<'py> Pandas<'py> {
     }
 }
 
-fn arrow_buffers(col: &Column) -> impl Iterator<Item = Buffer> {
-    volas_arrow::ColumnExportPlan::new(col)
-        .bitmap_allocations()
-        .map(Buffer::ArrowBitmap)
-}
-
-pub(crate) fn frame_plan(
-    py: Python<'_>,
-    df: &DataFrame,
-    backend: PandasBackend,
-) -> PyResult<ExportPlan> {
-    Pandas::new(py, backend, df.columns(), df.index())?.frame_plan(py, df)
-}
-
-pub(crate) fn series_plan(
-    py: Python<'_>,
-    series: &Series,
-    backend: PandasBackend,
-) -> PyResult<ExportPlan> {
-    Pandas::new(
-        py,
-        backend,
-        std::slice::from_ref(series.data()),
-        series.index(),
-    )?
-    .series_plan(py, series)
-}
-
-/// `DataFrame.to_pandas`: every column and the index exported into buffers the
-/// result owns, then one `pandas.DataFrame` built on them without a copy.
 pub(crate) fn frame_to_pandas<'py>(
     py: Python<'py>,
     df: &DataFrame,
@@ -654,7 +621,7 @@ pub(crate) fn frame_to_pandas<'py>(
     let mut build = plan.admit_in("pandas export cells", budget)?;
     let data = PyDict::new(py);
     for (name, col) in df.names().iter().zip(df.columns()) {
-        data.set_item(name, pandas.column(py, &mut build, col)?)?;
+        data.set_item(name, pandas.column(py, &mut build, col, budget)?)?;
     }
     let index = pandas.index(py, &mut build, df.index())?;
     // The default pandas dtype of an all-None object array is already object.
@@ -699,8 +666,9 @@ pub(crate) fn series_to_pandas<'py>(
         series.index(),
     )?;
     let plan = pandas.series_plan(py, series)?;
-    let mut build = plan.admit("pandas export cells")?;
-    let values = pandas.column(py, &mut build, series.data())?;
+    let mut budget = MemoryBudget::host_default();
+    let mut build = plan.admit_in("pandas export cells", &budget)?;
+    let values = pandas.column(py, &mut build, series.data(), &mut budget)?;
     let index = pandas.index(py, &mut build, series.index())?;
     let out = if pandas.backend == PandasBackend::PyArrow {
         let key = series.name().map_or_else(
@@ -728,33 +696,4 @@ pub(crate) fn series_to_pandas<'py>(
     };
     build.finish()?;
     Ok(out)
-}
-
-#[cfg(test)]
-mod arrow_bitmap_storage {
-    use super::*;
-
-    #[test]
-    fn pandas_arrow_allocates_the_listed_boolean_bitmap_and_requires_its_slot() {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            py.import("pyarrow").unwrap();
-            let column = Column::bool(vec![true]);
-            let mut empty = ExportPlan::new(1).admit("pandas Arrow cells").unwrap();
-            let missing_slot = crate::arrow::column_to_pyarrow(py, &column, &mut empty).unwrap_err();
-            assert!(missing_slot.to_string().contains("departs from its admitted plan"));
-
-            let mut plan = ExportPlan::new(1);
-            assert_eq!(volas_arrow::ColumnExportPlan::new(&column).bitmap_allocations().collect::<Vec<_>>(), [8]);
-            plan.hold(Buffer::ArrowBitmap(8));
-            let mut build = plan.admit("pandas Arrow cells").unwrap();
-            let (result, fired) = crate::entry_budget::refuse_next_layout(8, align_of::<u64>(), || {
-                crate::arrow::column_to_pyarrow(py, &column, &mut build)
-            });
-            assert!(fired);
-            let error = result.unwrap_err();
-            assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
-            assert!(error.to_string().contains("Arrow export"));
-        });
-    }
 }

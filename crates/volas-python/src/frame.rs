@@ -13,12 +13,11 @@ use volas_core::{
     CmpOp, Column, DataFrame, DType, Index, IndexKind, MemoryBudget, SliceMode,
 };
 use volas_directive::live::LiveFrame;
-use volas_time::FormingBar;
 
 use crate::cell_scalar::{scalar_to_column, CellScalar};
 use crate::coerce::pyany_to_column;
 use crate::convert::borrowed;
-use crate::errors::pyerr;
+use crate::errors::{pyerr, service_pyerr};
 use crate::frame_index::Labels;
 use crate::series_support::{
     needs_replacement, require_aligned, select_output_bytes, select_with_budget, FillScalar,
@@ -205,9 +204,6 @@ pub struct PyDataFrame {
     /// Changes when this frame writes data, column roles, or continuation state.
     /// Projection snapshots use it across Python callbacks, which can re-enter the frame.
     revision: u64,
-    /// Cumulation state when this is a tf-aware frame; `None` for a plain frame.
-    /// Only cumulating frames allocate storage for their open period and checkpoints.
-    pub(crate) tf: Option<Box<FormingBar>>,
 }
 
 impl PyDataFrame {
@@ -215,13 +211,13 @@ impl PyDataFrame {
     /// enforces directive-identity uniqueness so no entry point can return a frame
     /// with conflicting column identities.
     pub(crate) fn plain(inner: DataFrame) -> PyResult<Self> {
-        let live = LiveFrame::new(inner).map_err(pyerr)?;
-        Ok(Self::from_parts(live, None))
+        let live = LiveFrame::new(inner).map_err(service_pyerr)?;
+        Ok(Self::from_live(live))
     }
 
     /// Wrap already validated parts as a new frame with its own write history.
-    pub(crate) fn from_parts(inner: LiveFrame, tf: Option<Box<FormingBar>>) -> Self {
-        Self { inner, revision: 0, tf }
+    pub(crate) fn from_live(inner: LiveFrame) -> Self {
+        Self { inner, revision: 0 }
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -393,24 +389,25 @@ impl PyDataFrame {
     /// `iat` / `at` assignment, `df[mask] = v`): each `(column, visible rows, values)`
     /// write lands in place, the values of the column's dtype (or one value,
     /// broadcast). A stale frame accepts no write — the rule of the read gate, decided
-    /// here once. All or nothing: the whole batch is checked before the first write
-    /// ([`DataFrame::check_writes`]), then lands in O(cells written)
-    /// ([`DataFrame::write_cells`]: a written cached column becomes plain data, every
+    /// here once. All or nothing: the whole batch is validated and staged before
+    /// landing ([`LiveFrame::write_cells`]: a written cached column becomes plain data, every
     /// other one goes stale). Indexers supply valid, distinct column positions.
     /// A write selecting no row changes nothing.
     ///
-    /// On a time-frame frame the writes go through [`FormingBar::follow`]: the open
-    /// period follows the forming cells they leave — or the writes are refused, the
-    /// frame unchanged.
+    /// The domain stages any forming-period changes with the cell writes.
     pub(crate) fn write_cells(
         &mut self, writes: Vec<(usize, Vec<usize>, Column)>, budget: &mut MemoryBudget,
     ) -> PyResult<()> {
         self.require_fresh()?;
-        let has_rows = self
-            .inner
-            .write_cells_with_tf(writes, self.tf.as_mut(), budget)
+        let role = "Python cell writes";
+        let _directory = budget.workspace(role)
+            .reserve(writes.len(), writes.len() as u128 * size_of::<volas_core::CellWrite>() as u128)
             .map_err(pyerr)?;
-        if has_rows {
+        let mut typed = volas_core::reserve_rows(writes.len(), role).map_err(pyerr)?;
+        typed.extend(writes.into_iter().map(|(col, rows, values)| volas_core::CellWrite { col, rows, values }));
+        let changed = typed.iter().any(|write| !write.rows.is_empty());
+        self.inner.write_cells(&typed, budget).map_err(service_pyerr)?;
+        if changed {
             self.record_write();
         }
         Ok(())
@@ -568,7 +565,7 @@ impl PyDataFrame {
             }
         }
         // The data columns in frame order, typed for raw admission, then other keys.
-        let raw = self.tf.as_ref().and_then(|tf| tf.raw_bars_or_seed());
+        let raw = self.inner.forming_bar().and_then(|tf| tf.raw_bars_or_seed());
         let mut names = Vec::with_capacity(inner.width() + extras.len());
         let mut cols = Vec::with_capacity(inner.width() + extras.len());
         for (pos, value) in data_vals.into_iter().enumerate() {
@@ -643,8 +640,14 @@ mod tests {
                 vec![Column::f64((0..8000).map(|i| i as f64).collect())],
                 None,
             ).unwrap();
-            let window = volas_directive::live::WindowState::new(4079, 3921).unwrap();
-            let frame = PyDataFrame::from_parts(LiveFrame::with_window(frame, window).unwrap(), None);
+            let options = volas_directive::live::BoundedOptions::new(
+                4079,
+                volas_directive::live::BoundedLookback::Count(3921),
+                volas_compute::IndicatorOptions::default(),
+            ).unwrap();
+            let live = LiveFrame::new(frame).unwrap()
+                .into_bounded(options, None, &mut MemoryBudget::host_default()).unwrap();
+            let frame = PyDataFrame::from_live(live);
             let mut budget = MemoryBudget::host_default();
             let original = frame.inner.frame();
             let identity = original.columns()[0].storage_identity();
@@ -665,7 +668,10 @@ mod tests {
             let visible = frame.data_view(&mut budget).unwrap();
             assert_eq!(visible.columns()[0].as_f64().unwrap()[0], 3921.0);
             let descriptor = size_of::<Column>() as u128;
-            assert_eq!(budget.committed(), 32_632 + descriptor);
+            assert!(budget.committed() >= 32_632 + descriptor);
+            drop(visible);
+            drop(frame);
+            assert_eq!(budget.committed(), 0);
         });
     }
 

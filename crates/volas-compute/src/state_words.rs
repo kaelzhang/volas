@@ -1,17 +1,18 @@
 //! Immutable state words and arena ranges. The directive owns their encoding.
+#![allow(dead_code)]
 
 use std::fmt;
 use std::ops::{Deref, Range};
 
 use volas_core::materialization::{
-    state::{share_bytes, StateCharge, StateReservation, StateShare}, AdmittedWorkspace, BufferKind,
-    Lifetime, MaterializationPlan, MemoryBudget, SharingMode, StateWorkspace,
+    state::{share_bytes, StateCharge, StateReservation, StateShare}, AdmittedWorkspace,
+    MemoryBudget, StateWorkspace,
 };
 use volas_core::{Result, VolasError, materialization::capacity_overflow};
 
 /// An immutable range of a physically shared state word block.
 #[derive(Clone)]
-pub struct StateWords {
+pub(crate) struct StateWords {
     block: StateShare<Vec<f64>>,
     // Arena fragments fit in an arena page. A block larger than this index
     // width is only shared as a whole, marked by a maximal end.
@@ -34,11 +35,6 @@ impl StateWords {
     #[doc(hidden)]
     pub fn charged_state_bytes(&self, budget: &MemoryBudget) -> u128 {
         budget.state_bytes(&self.block)
-    }
-
-    #[doc(hidden)]
-    pub fn settle_state_credit(&mut self, reservation: &mut volas_core::materialization::MemoryReservation) {
-        reservation.settle_state_credit(&mut self.block);
     }
 
     /// Preserve the other owner's credit when this range enters a holder.
@@ -101,32 +97,22 @@ impl StateWords {
     /// Copy two checkpoint endpoints with the caller's uncovered live storage.
     #[doc(hidden)]
     pub fn copy_pair(
-        after: &Self, before: Option<&Self>, resident: u128, budget: &mut MemoryBudget,
+        after: &Self, before: Option<&Self>, _resident: u128, budget: &mut MemoryBudget,
     ) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
-        const ROLE: &str = "checkpoint replay words";
-        let mut plan = MaterializationPlan::new(ROLE, 1);
-        let mut plan_copy = |source: &Self| {
-            plan.push(
-                BufferKind::RawWords { count: source.len(), elem_bytes: std::mem::size_of::<f64>() },
-                SharingMode::Owned,
-                Lifetime::Persistent,
-            )
+        let scope = budget.scope();
+        let workspace = scope.workspace("checkpoint replay words");
+        let mut after_vec = workspace.vec(after.len())?;
+        after_vec.try_extend_from_slice(after, &workspace)?;
+        let before_vec = match before {
+            Some(source) => {
+                let mut words = workspace.vec(source.len())?;
+                words.try_extend_from_slice(source, &workspace)?;
+                Some(words.into_parts().0)
+            }
+            None => None,
         };
-        let after_slot = plan_copy(after);
-        let before_slot = before.map(&mut plan_copy);
-        let mut scope = budget.scope();
-        scope.charge_persistent(1, resident, ROLE)?;
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut copy = |source: &Self, slot| -> Result<Vec<f64>> {
-            let mut words = admitted.alloc_vec(slot, source.len())?;
-            words.extend_from_slice(source);
-            Ok(words)
-        };
-        let after = copy(after, after_slot)?;
-        let before = before.zip(before_slot).map(|(source, slot)| copy(source, slot)).transpose()?;
-        admitted.finish();
         scope.commit();
-        Ok((after, before))
+        Ok((after_vec.into_parts().0, before_vec))
     }
 }
 
@@ -154,7 +140,7 @@ pub(crate) fn validate_checkpoint_layout<T>(capacity: usize) -> Result<()> {
 
 /// An append cursor into a fixed-capacity, admitted word range.
 #[doc(hidden)]
-pub struct StateWordWriter<'a> {
+pub(crate) struct StateWordWriter<'a> {
     target: &'a mut Vec<f64>,
     start: usize,
     limit: usize,
@@ -238,7 +224,7 @@ impl<'a> StateWordWriter<'a> {
 /// An admitted publication pass. Ranges share their completed chunks, and an
 /// encoding receives only the part it can publish. A wide state owns its chunk.
 #[doc(hidden)]
-pub struct StateWordArena {
+pub(crate) struct StateWordArena {
     chunks: Vec<StateShare<Vec<f64>>>,
     ranges: Vec<(usize, Range<usize>)>,
     allocated_words: usize,
@@ -558,14 +544,8 @@ mod arena_tests {
 
     #[test]
     fn uniform_arena_checks_each_record_before_encoding() {
-        let mut budget = MemoryBudget::with_cap(Some(1 << 12));
-        let mut plan = volas_core::MaterializationPlan::new("uniform records", 2);
-        let publication = (2 * size_of::<StateWords>()) as u128;
-        let slot = plan.push_workspace(0, StateWordArena::uniform_bytes(2, 2).0 + publication);
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        let budget = MemoryBudget::with_cap(Some(1 << 12));
+        let workspace = budget.workspace("uniform records");
         let mut arena = StateWordArena::try_with_uniform_workspace(2, 2, workspace).unwrap();
         let before = arena.allocated_bytes();
         assert!(matches!(arena.try_write(3, |_| panic!("a wide record reached its encoder")), Err(VolasError::Value(_))));
@@ -689,13 +669,9 @@ mod arena_tests {
 
     #[test]
     fn arena_rolls_back_when_splitting_a_warm_chunk_would_exceed_its_budget() {
-        let mut budget = MemoryBudget::host_default();
-        let mut plan = MaterializationPlan::new("checkpoint workspace", 2);
-        let slot = plan.push_workspace(0, 7000 * 8 + StateWordArena::metadata_bytes(2));
-        let mut _s = budget.scope();
-        let mut admitted = plan.admit(&mut _s).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish(); _s.commit();
+        let cap = (7000 * 8 + StateWordArena::metadata_bytes(2)) as u64;
+        let budget = MemoryBudget::with_cap(Some(cap));
+        let workspace = budget.workspace("checkpoint workspace");
         let mut arena = StateWordArena::try_with_workspace(2, 7000, workspace).unwrap();
         assert!(arena.try_write(1, |words| { words.push(-0.0)?; Ok(true) }).unwrap());
         assert!(matches!(arena.try_write(1, |words| {
@@ -725,14 +701,8 @@ mod growing_tests {
     fn a_narrow_state_grows_the_workspace_tail_after_a_wide_state() {
         let width = StateWordArena::WORDS / 2 + 1;
         let bytes = (StateWordArena::WORDS * 16) as u64;
-        let mut plan = MaterializationPlan::new("state word arena", 2);
-        let slot = plan.push_workspace(0, u128::from(bytes));
-        let mut budget = MemoryBudget::with_cap(Some(bytes));
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
-        scope.commit();
+        let budget = MemoryBudget::with_cap(Some(bytes));
+        let workspace = budget.workspace("state word arena");
 
         let mut arena = StateWordArena::try_with_workspace(2, width + 1, workspace).unwrap();
         assert!(arena.try_write(width, |words| { words.resize(width, 7.0)?; Ok(true) }).unwrap());

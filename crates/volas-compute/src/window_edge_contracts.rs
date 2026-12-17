@@ -16,40 +16,40 @@ fn dispersion_threshold_crossings_keep_linear_work_and_exact_bits() {
         crate::raw::kernels::rolling_population_deviation(&data, W, &ws).unwrap()
     });
     assert!(used >= W);
-    // Exact integer comoments, rounded at an even binary exponent before
-    // division by 256² and square root.
+    // Exact integer comoments, divided by 256² and square-rooted with a single
+    // certified rounding (AR-14).
     let expected = [
         0x71c0_35b9_b8fd_dd19, 0x71c6_b229_d5b9_59a4, 0x71e0_e995_e876_2339, 0x71e7_3124_cb3e_fc96,
-        0x7200_f360_5dce_b805, 0x7207_3795_addf_7725, 0x7230_35bc_6d72_e570, 0x7236_b220_7cb7_c529,
+        0x7200_f360_5dce_b805, 0x7207_3795_addf_7725, 0x7230_35bc_6d72_e570, 0x7236_b220_7cb7_c528,
         0x7250_e991_56ff_1d55, 0x7257_311e_b3f9_c1f5, 0x7270_f35e_e6d3_f78a, 0x7277_3793_ebae_5156,
         0x72a0_35bc_43c9_c4ed, 0x72a6_b220_4867_4e87, 0x72c0_e991_4b0a_5587, 0x72c7_311e_a5bc_d058,
-        0x72e0_f35e_e3b8_fe77, 0x72f2_086c_5bc0_febf, 0x7310_90be_762e_4d3f, 0x7316_f213_d9af_37f6,
+        0x72e0_f35e_e3b8_fe77, 0x72f2_086c_5bc0_febf, 0x7310_90be_762e_4d3e, 0x7316_f213_d9af_37f5,
         0x7330_ee7c_2b49_7254, 0x7337_345c_a774_ff5f, 0x7350_f387_adbd_b6f5, 0x7362_0867_bf61_6345,
         0x7380_90ba_48d1_b787, 0x7386_f20e_0ba0_d6fc, 0x73a0_ee7a_bb80_c896, 0x73a7_345a_ea94_6a43,
-        0x73c0_f387_4b45_4b2c, 0x73d2_0867_8bd8_b9f7, 0x73f0_90ba_3d96_0584, 0x73f6_f20d_fdf0_ac6b,
+        0x73c0_f387_4b45_4b2b, 0x73d2_0867_8bd8_b9f7, 0x73f0_90ba_3d96_0584, 0x73f6_f20d_fdf0_ac6b,
         0x7410_ee7a_b874_26b1, 0x7417_345a_e6f9_c735, 0x7440_35b9_b8fd_dd19, 0x7446_b229_d5b9_59a4,
         0x7460_e995_e876_2339, 0x7467_3124_cb3e_fc96, 0x7480_f360_5dce_b805, 0x7487_3795_addf_7725,
-        0x74b0_35bc_6d72_e570, 0x74b6_b220_7cb7_c529, 0x74d0_e991_56ff_1d55, 0x74d7_311e_b3f9_c1f5,
+        0x74b0_35bc_6d72_e570, 0x74b6_b220_7cb7_c528, 0x74d0_e991_56ff_1d55, 0x74d7_311e_b3f9_c1f5,
         0x74f0_f35e_e6d3_f78a, 0x74f7_3793_ebae_5156, 0x7520_35bc_43c9_c4ed, 0x7526_b220_4867_4e87,
         0x7540_e991_4b0a_5587, 0x7547_311e_a5bc_d058, 0x7560_f35e_e3b8_fe77, 0x7572_086c_5bc0_febf,
-        0x7590_90be_762e_4d3f, 0x7596_f213_d9af_37f6, 0x75b0_ee7c_2b49_7254, 0x75b7_345c_a774_ff5f,
+        0x7590_90be_762e_4d3e, 0x7596_f213_d9af_37f5, 0x75b0_ee7c_2b49_7254, 0x75b7_345c_a774_ff5f,
         0x75d0_f387_adbd_b6f5, 0x75e2_0867_bf61_6345, 0x7600_90ba_48d1_b787, 0x7606_f20e_0ba0_d6fc,
-        0x7620_ee7a_bb80_c896, 0x7627_345a_ea94_6a43, 0x7640_f387_4b45_4b2c, 0x7652_0867_8bd8_b9f7,
+        0x7620_ee7a_bb80_c896, 0x7627_345a_ea94_6a43, 0x7640_f387_4b45_4b2b, 0x7652_0867_8bd8_b9f7,
         0x7670_90ba_3d96_0584, 0x7676_f20d_fdf0_ac6b, 0x7690_ee7a_b874_26b1, 0x7697_345a_e6f9_c735,
         0x76c0_35b9_b8fd_dd19, 0x76c6_b229_d5b9_59a4, 0x76e0_e995_e876_2339, 0x76e7_3124_cb3e_fc96,
-        0x7700_f360_5dce_b805, 0x7707_3795_addf_7725, 0x7730_35bc_6d72_e570, 0x7736_b220_7cb7_c529,
+        0x7700_f360_5dce_b805, 0x7707_3795_addf_7725, 0x7730_35bc_6d72_e570, 0x7736_b220_7cb7_c528,
         0x7750_e991_56ff_1d55, 0x7757_311e_b3f9_c1f5, 0x7770_f35e_e6d3_f78a, 0x7777_3793_ebae_5156,
         0x77a0_35bc_43c9_c4ed, 0x77a6_b220_4867_4e87, 0x77c0_e991_4b0a_5587, 0x77c7_311e_a5bc_d058,
-        0x77e0_f35e_e3b8_fe77, 0x77f2_086c_5bc0_febf, 0x7810_90be_762e_4d3f, 0x7816_f213_d9af_37f6,
+        0x77e0_f35e_e3b8_fe77, 0x77f2_086c_5bc0_febf, 0x7810_90be_762e_4d3e, 0x7816_f213_d9af_37f5,
         0x7830_ee7c_2b49_7254, 0x7837_345c_a774_ff5f, 0x7850_f387_adbd_b6f5, 0x7862_0867_bf61_6345,
         0x7880_90ba_48d1_b787, 0x7886_f20e_0ba0_d6fc, 0x78a0_ee7a_bb80_c896, 0x78a7_345a_ea94_6a43,
-        0x78c0_f387_4b45_4b2c, 0x78d2_0867_8bd8_b9f7, 0x78f0_90ba_3d96_0584, 0x78f6_f20d_fdf0_ac6b,
+        0x78c0_f387_4b45_4b2b, 0x78d2_0867_8bd8_b9f7, 0x78f0_90ba_3d96_0584, 0x78f6_f20d_fdf0_ac6b,
         0x7910_ee7a_b874_26b1, 0x7917_345a_e6f9_c735, 0x7940_35b9_b8fd_dd19, 0x7946_b229_d5b9_59a4,
         0x7960_e995_e876_2339, 0x7967_3124_cb3e_fc96, 0x7980_f360_5dce_b805, 0x7987_3795_addf_7725,
-        0x79b0_35bc_6d72_e570, 0x79b6_b220_7cb7_c529, 0x79d0_e991_56ff_1d55, 0x79d7_311e_b3f9_c1f5,
+        0x79b0_35bc_6d72_e570, 0x79b6_b220_7cb7_c528, 0x79d0_e991_56ff_1d55, 0x79d7_311e_b3f9_c1f5,
         0x79f0_f35e_e6d3_f78a, 0x79f7_3793_ebae_5156, 0x7a20_35bc_43c9_c4ed, 0x7a26_b220_4867_4e87,
         0x7a40_e991_4b0a_5587, 0x7a47_311e_a5bc_d058, 0x7a60_f35e_e3b8_fe77, 0x7a72_086c_5bc0_febf,
-        0x7a90_90be_762e_4d3f, 0x7a96_f213_d9af_37f6, 0x7ab0_ee7c_2b49_7254, 0x7ab7_345c_a774_ff5f,
+        0x7a90_90be_762e_4d3e, 0x7a96_f213_d9af_37f5, 0x7ab0_ee7c_2b49_7254, 0x7ab7_345c_a774_ff5f,
         0x7ad0_f387_adbd_b6f5, 0x7ae2_0867_bf61_6345, 0x7b00_90ba_48d1_b787, 0x7b06_f20e_0ba0_d6fc,
         0x7b20_ee7a_bb80_c896,
     ];
@@ -257,7 +257,8 @@ fn squeeze_keeps_the_unscaled_fit_before_the_first_overflowing_delta() {
 
 #[test]
 fn quantile_endpoints_preserve_the_selected_samples_bits() {
-    use volas_core::{Column, MemoryBudget, QuantileInterpolation as Q, Reduction, ReductionOptions, Scalar};
+    use volas_core::{Column, MemoryBudget, Reduction, ReductionOptions, Scalar};
+    use volas_numeric::QuantileMethod as Q;
 
     let cases: &[(&[f64], f64, Q, f64)] = &[
         (&[-0.0], 0.7, Q::Midpoint, -0.0),

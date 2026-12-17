@@ -193,13 +193,8 @@ fn invalid_period_and_operand_errors_precede_budget_and_pair_masks_hide_unused_v
 }
 
 fn admitted_math(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
-    let mut plan = volas_core::MaterializationPlan::new("indicator test workspace", 128);
-    let slot = plan.push_workspace(0, bytes);
-    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish(); _s.commit();
-    workspace
+    let cap = u64::try_from(bytes).ok();
+    MemoryBudget::with_cap(cap).workspace("indicator test workspace")
 }
 
 fn exact_row(column: &Column, row: usize, result: Option<f64>) {
@@ -388,7 +383,6 @@ fn short_mavp_records_share_only_jointly_observed_prices() {
 fn indexed_checkpoint_preflight_refuses_wrong_binding_counts_or_mask_without_a_write() {
     use volas_compute::metadata::MaStage;
     use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
-    use volas_compute::ring::RingSeed;
 
     let workspace = admitted_math(1 << 20);
     let thin = admitted_math(128);
@@ -410,15 +404,12 @@ fn indexed_checkpoint_preflight_refuses_wrong_binding_counts_or_mask_without_a_w
     assert!(codec.capture_pass(&[&data], 50, 1..34, &[1, 34], &workspace).is_err());
     assert!(codec.capture_pass(&[&data], 50, 0..34, &[34, 34], &workspace).is_err());
 
-    let mut seeds = [RingSeed::default(); 1];
-    codec.seed_ring(&words, &mut seeds).unwrap();
-    assert_eq!(seeds[0].positions, &(51..84).map(|row| row as f64).collect::<Vec<_>>());
-    assert_eq!(seeds[0].tails[0].unwrap().get(32), Some(Some(2.0)));
+    let restored = codec.restore(&words, &workspace).unwrap();
+    assert_eq!(restored.cursor(), state.cursor());
     let mut bad = words.clone();
     *bad.last_mut().unwrap() = 3.0;
     assert!(codec.inspect_words(bad.len(), |i| bad[i]).is_err());
-    assert!(codec.seed_ring(&bad, &mut seeds).is_err());
-    assert_eq!(seeds[0].tails[0].unwrap().get(32), Some(Some(2.0)));
+    assert!(codec.restore(&bad, &workspace).is_err());
     let mut old = words.clone();
     old[0] = 0.0;
     assert!(codec.restore(&old, &workspace).is_err());
@@ -444,73 +435,44 @@ fn row_policy_checks_joint_operands_and_leaves_the_checkpoint_unchanged_on_raise
 }
 
 #[test]
-fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
+fn position_clock_window_step_preserves_state_on_refusal_and_records_gap_rows() {
     use volas_compute::metadata::MaStage;
-    use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome, write_ring_state};
-    use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot};
-    use volas_core::materialization::StateWorkspace;
-
-    fn encode(snapshot: RingSnapshot<'_>, output: &mut [f64]) -> volas_core::Result<()> {
-        write_ring_state(snapshot, 0..1, output)
-    }
+    use volas_compute::resume::{CaptureRequest, IndicatorCodec, IndicatorInput, IndicatorKernel, IndicatorStep};
+    use volas_core::Scalar;
 
     let workspace = admitted_math(1 << 21);
     let period = 65;
     let options = IndicatorOptions { window_clock: Clock::Positions, ..IndicatorOptions::default() };
     let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(MaStage::new(period, 0).unwrap()), options).unwrap();
-    let input = samples(&[2.0; 68], &std::array::from_fn::<_, 68, _>(|row| row != 3));
-    let full = codec.capture_pass(&[&input], 0, 0..input.len(), &[], &workspace).unwrap();
-    let mut layouts = [RingLayout::default()];
-    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
-    let required = RingBuffer::required_bytes(&layouts).unwrap();
-    let mut state_ws = StateWorkspace::admit("test endpoints", 0, required * 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let mut reservation = state_ws.claim(1, required).unwrap();
-    let mut seeds = [RingSeed::default()];
-    codec.seed_ring(&full.after, &mut seeds).unwrap();
-    let mut ring = RingBuffer::open(&layouts, &seeds, full.after.len(), encode, &mut reservation)
+    let input = samples(&[2.0; 70], &std::array::from_fn::<_, 70, _>(|row| row != 3 && row != 69));
+    let cap = codec
+        .prepare_capture(CaptureRequest {
+            input: IndicatorInput { columns: &[&input], origin: 0 },
+            rows: 0..68,
+            marks: &[],
+            initial: None,
+        })
         .unwrap()
+        .capture(&workspace)
         .unwrap();
-
-    let snapshot_words = |ring: &RingBuffer| {
-        let mut words = vec![0.0; ring.snapshot_len(RingRow::Last)];
-        ring.write_snapshot(RingRow::Last, &mut words).unwrap();
-        words
-    };
-    let step = |ring: &mut RingBuffer, row, input: Option<f64>, reject| -> volas_core::Result<Option<f64>> {
-        let resident = ring.allocated_bytes();
-        let next_words = codec.state_words_for_prefix(usize::MAX)?;
-        let outcome = {
-            let mut s = ring.step(RingRow::Last, next_words);
-            let outcome = codec.advance_scalar_ring(&mut s, 0, row, &[input].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Positions, &workspace, resident)?;
-            if reject {
-                return Err(VolasError::Value("candidate refused".into()));
-            }
-            assert!(s.prepare());
-            outcome
-        };
-        assert!(ring.commit_staged());
-        match outcome {
-            StepOutcome::Value(v) => Ok(v),
-            StepOutcome::RescaleDeclined => Err(VolasError::Value("rescale declined".into())),
-        }
-    };
-
-    assert_eq!(step(&mut ring, 68, Some(2.0), false).unwrap(), Some(2.0));
-    let before = snapshot_words(&ring);
-    assert!(step(&mut ring, 69, None, true).is_err());
-    assert_eq!(snapshot_words(&ring), before);
-    #[cfg(volas_test_work)]
-    let (published, traffic) = volas_compute::ring::measure_ring_traffic(|| step(&mut ring, 69, None, false));
-    #[cfg(not(volas_test_work))]
-    let published = step(&mut ring, 69, None, false);
-    assert_eq!(published.unwrap(), None);
-    #[cfg(volas_test_work)]
-    assert!(traffic[0] + traffic[1] < 3 * period, "ring step touched {traffic:?} words");
-    let after = snapshot_words(&ring);
-    let mut result = [RingSeed::default()];
-    codec.seed_ring(&after, &mut result).unwrap();
-    assert_eq!(result[0].tails[0].unwrap().get(period - 1), Some(None));
-    assert_eq!(result[0].positions.last().copied(), Some(69.0));
+    let mut state = cap.end;
+    assert_eq!(
+        codec.step(&mut state, IndicatorInput { columns: &[&input], origin: 0 }, 68, &workspace).unwrap(),
+        IndicatorStep::Value(Scalar::F64(2.0)),
+    );
+    let mut before = workspace.vec(0).unwrap();
+    codec.encode_state(&state, &mut before, &workspace).unwrap();
+    // Out-of-order row must fail without mutating state.
+    assert!(codec.step(&mut state, IndicatorInput { columns: &[&input], origin: 0 }, 70, &workspace).is_err());
+    let mut after_err = workspace.vec(0).unwrap();
+    codec.encode_state(&state, &mut after_err, &workspace).unwrap();
+    assert_eq!(after_err.as_slice(), before.as_slice());
+    // Stepping row 69 (NA gap) under Position clock produces NA and advances cursor to 70.
+    assert_eq!(
+        codec.step(&mut state, IndicatorInput { columns: &[&input], origin: 0 }, 69, &workspace).unwrap(),
+        IndicatorStep::Value(Scalar::NA(DType::F64)),
+    );
+    assert_eq!(state.next_row(), 70);
 }
 
 #[test]

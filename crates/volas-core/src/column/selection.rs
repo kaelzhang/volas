@@ -1,10 +1,10 @@
 //! Typed column selection without broadcasting replacements or copying conditions.
 
+use crate::buffer::Buffer;
 use crate::{Column, DType, Result};
-use crate::materialization::MemoryBudget;
+use crate::materialization::{BudgetScope, MemoryBudget};
 
-use super::{ColumnValues, Validity};
-use crate::materialization::{AdmittedPlan, BufferKind, MaterializationPlan, PlanSlot, ValiditySpec};
+use super::{ColumnValues, StrBuffer, Validity};
 use crate::numeric::{binary_supertype, exact_into, fits, ExactTarget, ExactValue};
 use crate::VolasError;
 
@@ -98,9 +98,8 @@ impl<'a> Selection<'a> {
         if self.retained == 0 {
             return Ok(self.source.clone());
         }
+        budget.check_transient(self.source.len(), self.retained, "selected column bytes")?;
         let rows = self.source.len();
-        let role = "selected column bytes";
-        budget.check_transient(rows, self.retained, role)?;
         let source = self.source;
         let replacement = &self.replacement;
         let replace_nan = self.replace_nan;
@@ -112,13 +111,8 @@ impl<'a> Selection<'a> {
                 keep_at(i)
             }))
         };
-        let kind = layout(self.target, rows, cells());
-        let (plan, slot) = MaterializationPlan::single(role, rows, kind);
-        debug_assert_eq!(plan.peak_bytes(), self.retained);
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let output = build(self.target, rows, kind, cells, &mut admitted, slot)?;
-        admitted.finish();
+        let output = build_in(self.target, rows, cells, &mut scope)?;
         scope.commit();
         Ok(output)
     }
@@ -195,7 +189,7 @@ fn price(
         }
     }
     Ok(if changed || target != source.dtype() {
-        storage(target, source.len(), missing, payload).bytes()
+        storage_bytes(target, source.len(), missing, payload)
     } else {
         0
     })
@@ -271,81 +265,114 @@ fn picked<'a>(source: &'a Column, replacement: &'a Replacement<'_>, i: usize, ke
     }
 }
 
-pub(crate) fn storage(target: DType, rows: usize, missing: bool, payload_bytes: u128) -> BufferKind {
+pub(crate) fn storage_bytes(target: DType, rows: usize, missing: bool, payload_bytes: u128) -> u128 {
     let validity = if missing {
-        ValiditySpec::Bitmap { rows }
-    } else {
-        ValiditySpec::None
-    };
-    if target == DType::Utf8 {
-        BufferKind::StrColumn { rows, spare_rows: 0, payload_bytes, spare_bytes: 0, validity }
-    } else {
-        BufferKind::FixedColumn { dtype: target, rows, spare: 0, validity }
-    }
-}
-
-fn layout<'a>(target: DType, rows: usize, cells: impl Iterator<Item = Cell<'a>>) -> BufferKind {
-    let mut missing = false;
-    let mut payload = 0u128;
-    for cell in cells {
-        missing |= matches!(cell, Cell::Missing);
-        if let Cell::Text(text) = cell {
-            payload += text.len() as u128;
+        let words = crate::validity::words_for(rows) as u128 * 8;
+        if words > 0 {
+            words
+                .saturating_add(crate::BUFFER_OWNER_BYTES)
+                .saturating_add(crate::VALIDITY_OWNER_BYTES)
+        } else {
+            0
         }
-    }
-    storage(target, rows, missing, payload)
+    } else {
+        0
+    };
+    let payload = if target == DType::Utf8 {
+        let offsets = (rows as u128 + 1)
+            .saturating_mul(8)
+            .saturating_add(crate::BUFFER_OWNER_BYTES);
+        let data = if payload_bytes > 0 {
+            payload_bytes.saturating_add(crate::BUFFER_OWNER_BYTES)
+        } else {
+            0
+        };
+        offsets.saturating_add(data)
+    } else {
+        let elem = (rows as u128).saturating_mul(super::capacity::fixed_elem_bytes(target) as u128);
+        if elem > 0 {
+            elem.saturating_add(crate::BUFFER_OWNER_BYTES)
+        } else {
+            0
+        }
+    };
+    payload.saturating_add(validity)
 }
 
-fn build<'a, I: Iterator<Item = Cell<'a>>>(
+fn build_in<'a, I: Iterator<Item = Cell<'a>>>(
     target: DType,
     rows: usize,
-    kind: BufferKind,
     cells: impl Fn() -> I,
-    admitted: &mut AdmittedPlan,
-    slot: PlanSlot,
+    scope: &mut BudgetScope<'_>,
 ) -> Result<Column> {
-    let validity = match kind {
-        BufferKind::StrColumn { validity, .. } | BufferKind::FixedColumn { validity, .. } => validity,
-        _ => unreachable!("selection storage"),
-    };
-    let valid = if matches!(validity, ValiditySpec::Bitmap { .. }) {
-        admitted.alloc_validity_from_iter(slot, rows, cells().map(|cell| !matches!(cell, Cell::Missing)))?
+    let mut missing = false;
+    let mut payload_bytes = 0u128;
+    for cell in cells() {
+        missing |= matches!(cell, Cell::Missing);
+        if let Cell::Text(text) = cell {
+            payload_bytes += text.len() as u128;
+        }
+    }
+    let workspace = scope.workspace("selected column bytes");
+    let valid = if missing {
+        let words_ws = workspace.with_role("validity words");
+        let count = crate::validity::words_for(rows);
+        let mut words = words_ws.vec(count)?;
+        for _ in 0..count {
+            words.try_push(0u64, &words_ws)?;
+        }
+        for (row, cell) in cells().enumerate() {
+            if !matches!(cell, Cell::Missing) {
+                words.as_mut_slice()[row / 64] |= 1u64 << (row % 64);
+            }
+        }
+        Validity::from_admitted_words(words, rows, &words_ws)?
     } else {
         Validity::dense()
     };
     macro_rules! values {
         ($variant:ident, $ty:ty, $missing:expr, $map:expr) => {{
-            let mut output = admitted.alloc_vec::<$ty>(slot, rows)?;
+            let mut output = workspace.vec::<$ty>(rows)?;
             for cell in cells() {
-                output.push(match cell.cast(target)? {
+                let val = match cell.cast(target)? {
                     Cell::$variant(value) => ($map)(value),
                     Cell::Missing => $missing,
                     _ => unreachable!("selected cell converted to the output dtype"),
-                });
+                };
+                output.try_push(val, &workspace)?;
             }
-            output
+            Buffer::from_admitted(output, &workspace)?
         }};
     }
     Ok(match target {
-        DType::F64 => Column::f64_with(values!(Float, f64, 0.0, std::convert::identity), valid)?,
-        DType::F32 => Column::f32_with(values!(Float32, f32, 0.0, std::convert::identity), valid)?,
-        DType::Datetime => Column::datetime_with(values!(Instant, i64, 0, std::convert::identity), valid)?,
-        DType::Bool => Column::bool_masked(values!(Bool, bool, false, std::convert::identity), valid),
-        DType::I32 => Column::i32_masked(values!(Int, i32, 0, |value: i64| value as i32), valid),
-        DType::I64 => Column::i64_masked(values!(Int, i64, 0, std::convert::identity), valid),
+        DType::F64 => Column { data: ColumnValues::F64(values!(Float, f64, 0.0, std::convert::identity)), validity: valid },
+        DType::F32 => Column { data: ColumnValues::F32(values!(Float32, f32, 0.0, std::convert::identity)), validity: valid },
+        DType::Datetime => Column::from_datetime_buffer(values!(Instant, i64, 0, std::convert::identity), valid)?,
+        DType::Bool => Column { data: ColumnValues::Bool(values!(Bool, bool, false, std::convert::identity)), validity: valid },
+        DType::I32 => Column { data: ColumnValues::I32(values!(Int, i32, 0, |value: i64| value as i32)), validity: valid },
+        DType::I64 => Column { data: ColumnValues::I64(values!(Int, i64, 0, std::convert::identity)), validity: valid },
         DType::Utf8 => {
-            let BufferKind::StrColumn { payload_bytes, .. } = kind else { unreachable!() };
             let payload = usize::try_from(payload_bytes)
                 .map_err(|_| crate::materialization::capacity_overflow("selected string bytes"))?;
-            let mut output = admitted.alloc_str_builder(slot, rows, 0, payload, 0)?;
+            let off_ws = workspace.with_role("string offsets");
+            let data_ws = workspace.with_role("selected string bytes");
+            let off_cap = rows.checked_add(1)
+                .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+            let mut offsets = off_ws.vec::<i64>(off_cap)?;
+            offsets.try_push(0, &off_ws)?;
+            let mut data = data_ws.vec::<u8>(payload)?;
             for cell in cells() {
-                output.push(match cell.cast(target)? {
+                let text = match cell.cast(target)? {
                     Cell::Text(value) => value,
                     Cell::Missing => "",
                     _ => unreachable!("selected string cell"),
-                });
+                };
+                data.try_extend_from_slice(text.as_bytes(), &data_ws)?;
+                let offset = i64::try_from(data.len())
+                    .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
+                offsets.try_push(offset, &off_ws)?;
             }
-            Column { data: ColumnValues::Str(output.finish()), validity: valid }
+            Column { data: ColumnValues::Str(StrBuffer::from_admitted_parts(offsets, data, &workspace)?), validity: valid }
         }
     })
 }
@@ -362,47 +389,31 @@ impl Column {
             Some(true) => {
                 check_shape(self, &replacement)?;
                 check_domain(self.dtype(), &replacement)?;
-                // Any replacement of a valid NaN requires a new column, and
-                // neither promotion nor UTF-8 offsets can make its rows narrower.
-                let lower = storage(self.dtype(), self.len(), false, 0);
-                budget.check_transient(self.len(), lower.bytes(), "selected column bytes")?;
+                let lower = storage_bytes(self.dtype(), self.len(), false, 0);
+                budget.check_transient(self.len(), lower, "selected column bytes")?;
             }
             None => {}
         }
         Selection::plan(self, Keep::ValidOrBeyondLimit { limit: None }, replacement, true)?.execute(budget)
     }
 
-    /// Price a dtype-preserving gather whose missing positions have no source row.
+    /// Build a dtype-preserving gather whose missing positions have no source row on `budget`.
     #[doc(hidden)]
-    pub fn optional_gather_kind(&self, mut positions: impl ExactSizeIterator<Item = Option<usize>>) -> BufferKind {
-        let rows = positions.len();
-        let dtype = self.dtype();
-        if dtype == DType::Utf8 {
-            layout(dtype, rows, positions.map(|i| i.map_or(Cell::Missing, |i| Cell::read(self, i))))
-        } else {
-            let missing = positions.any(|i| i.is_none_or(|i| !self.is_valid_in_bounds(i)));
-            storage(dtype, rows, missing, 0)
-        }
-    }
-
-    /// Build the optional gather directly in the admitted result slot.
-    #[doc(hidden)]
-    pub fn optional_gather_admitted(
+    pub fn optional_gather_in(
         &self,
         positions: impl ExactSizeIterator<Item = Option<usize>> + Clone,
-        kind: BufferKind,
-        admitted: &mut AdmittedPlan,
-        slot: PlanSlot,
+        budget: &mut MemoryBudget,
     ) -> Result<Column> {
         crate::bounds::check_optional_positions(positions.clone(), self.len(), "column gather position")?;
-        build(
+        let mut scope = budget.scope();
+        let out = build_in(
             self.dtype(),
             positions.len(),
-            kind,
             || positions.clone().map(|i| i.map_or(Cell::Missing, |i| Cell::read(self, i))),
-            admitted,
-            slot,
-        )
+            &mut scope,
+        )?;
+        scope.commit();
+        Ok(out)
     }
 }
 

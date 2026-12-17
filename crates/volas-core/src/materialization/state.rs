@@ -1,4 +1,4 @@
-//! Capacity claimed by state storage from a materialization plan.
+//! Capacity claimed by shared state storage on a budget ledger.
 
 use std::alloc::{alloc, Layout};
 use std::num::NonZeroUsize;
@@ -18,7 +18,7 @@ use super::{reservation_error, AdmittedWorkspace, MemoryBudget};
 ///
 /// Tracks one unified ledger for `used` (`plan_committed + reservation_committed +
 /// live StateShare bytes`) alongside sub-counters for `plan_committed`
-/// ([`super::BudgetScope`] / [`super::AdmittedPlan`]) and `reservation_committed`
+/// ([`super::BudgetScope`]) and `reservation_committed`
 /// ([`super::MemoryReservation`]). `StateShare` allocations update `used` via RAII
 /// `Credit::drop`.
 #[derive(Debug)]
@@ -77,6 +77,10 @@ impl Capacity {
         self.used.load(Ordering::Relaxed)
     }
 
+    pub(super) fn remaining(&self) -> u128 {
+        u128::from(self.limit.saturating_sub(self.used()))
+    }
+
     pub(super) fn plan_committed(&self) -> u64 {
         self.plan_committed.load(Ordering::Relaxed)
     }
@@ -101,34 +105,12 @@ impl Capacity {
         self.used.fetch_sub(bytes, Ordering::Relaxed);
     }
 
-    pub(super) fn can_adopt_reservation(&self, budget: &MemoryBudget, bytes: u64) -> bool {
-        self.used() == bytes
-            && self.reservation_committed.load(Ordering::Relaxed) == bytes
-            && self.limit as u128 == budget.ceiling()
-            && self.parent_limit == budget.limit()
-            && self.cap_source == budget.cap_source()
-    }
-
     pub(super) fn reserve_reservation(&self, bytes: u64) -> std::result::Result<(), u64> {
         self.reserve(bytes, bytes)?;
         if bytes > 0 {
             self.reservation_committed.fetch_add(bytes, Ordering::Relaxed);
         }
         Ok(())
-    }
-
-    pub(super) fn reservation_to_plan(&self, bytes: u64) {
-        self.reservation_committed.fetch_sub(bytes, Ordering::Relaxed);
-        self.plan_committed.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    pub(super) fn plan_to_reservation(&self, bytes: u64) {
-        self.plan_committed.fetch_sub(bytes, Ordering::Relaxed);
-        self.reservation_committed.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    fn state_to_reservation(&self, bytes: u64) {
-        self.reservation_committed.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub(super) fn refund_reservation(&self, bytes: u64) {
@@ -243,7 +225,7 @@ impl MemoryBudget {
     fn share_state_bytes<T>(
         &mut self, role: &'static str, resident: u128, payload_bytes: u128, value: T,
     ) -> Result<StateShare<T>> {
-        if self.state_capacity.is_some() || self.cold_bytes() != 0 {
+        if self.has_shared_state() {
             return self.adopt_state(role, resident, payload_bytes, value);
         }
         let bytes = payload_bytes.saturating_add(StateShare::<T>::header_bytes(true) as u128);
@@ -251,7 +233,7 @@ impl MemoryBudget {
         let bytes = u64::try_from(bytes).map_err(|_| super::capacity_overflow(role))?;
         let ticket = Ticket::new();
         let state = StateShare::try_cold(value, ticket, bytes, role)?;
-        self.cold_state = Some(ticket);
+        self.set_cold_state(ticket);
         Ok(state)
     }
 
@@ -263,9 +245,6 @@ impl MemoryBudget {
         let bytes = payload_bytes.saturating_add(share_bytes::<T>() as u128);
         self.check_transient(1, resident.saturating_add(bytes), role)?;
         let bytes = u64::try_from(bytes).map_err(|_| super::capacity_overflow(role))?;
-        // Allocate the candidate before promoting a cold credit. A refusal of
-        // either allocation leaves the old credit and physical owner in place.
-        let state = StateShare::try_new(value, None, role)?;
         let capacity = self.state_capacity(role)?;
         let mut budget = Credit::reserve(&capacity, 1, bytes, resident, role)?;
         let charge = StateCharge {
@@ -273,9 +252,7 @@ impl MemoryBudget {
             _budget: Some(budget),
             _upstream: None,
         };
-        // SAFETY: The newly allocated state has not been shared or published.
-        unsafe { state.block().as_mut().charge = Some(charge) };
-        Ok(state)
+        StateShare::try_new(value, Some(charge), role)
     }
 }
 
@@ -307,12 +284,11 @@ impl StateCredit {
         let bytes = u64::try_from(bytes)
             .map_err(|_| workspace.cap_source().workspace_exhausted(1, role))?;
         let capacity = workspace.state_capacity(role)?;
-        let occupied = u128::from(capacity.get().limit).saturating_sub(workspace.capacity());
-        let credit = Credit::reserve(capacity, 1, bytes, resident.saturating_add(occupied), role)?;
+        let credit = Credit::reserve(capacity, 1, bytes, resident, role)?;
         Ok(Self {
             role,
             credit: Some(credit),
-            budget: workspace.state_budget().cloned(),
+            budget: None,
         })
     }
 }
@@ -328,7 +304,6 @@ pub struct StateWorkspace {
     capacity: StateShare<Capacity>,
     budget: Option<StateShare<Capacity>>,
     upstream: Option<StateShare<Credit>>,
-    local_resident: u128,
     budget_resident: u128,
 }
 
@@ -352,7 +327,6 @@ impl StateWorkspace {
             )?,
             budget,
             upstream: None,
-            local_resident: 0,
             budget_resident: 0,
         })
     }
@@ -403,13 +377,11 @@ impl StateWorkspace {
     #[doc(hidden)]
     pub fn within(role: &'static str, workspace: &AdmittedWorkspace) -> Result<Self> {
         let capacity = workspace.state_capacity(role)?.clone();
-        let local_resident = u128::from(capacity.get().limit).saturating_sub(workspace.capacity());
         Ok(Self {
             role,
             capacity,
-            budget: workspace.state_budget().cloned(),
+            budget: None,
             upstream: None,
-            local_resident,
             budget_resident: 0,
         })
     }
@@ -425,8 +397,6 @@ impl StateWorkspace {
         if self.capacity.identity() != workspace.state_capacity(self.role)?.identity() {
             return Err(state_protocol_error(self.role, "phase belongs to a different state ledger"));
         }
-        self.local_resident =
-            u128::from(self.capacity.get().limit).saturating_sub(workspace.capacity());
         Ok(())
     }
 
@@ -442,7 +412,6 @@ impl StateWorkspace {
         bytes: u128,
         resident: u128,
     ) -> Result<StateReservation<'_>> {
-        let resident = resident.saturating_add(self.local_resident);
         let peak = bytes.saturating_add(resident);
         let cap = self.capacity.get();
         let used = cap.used();
@@ -758,32 +727,6 @@ impl<T> StateShare<T> {
         self.charge().and_then(|charge| charge._budget.as_ref()).is_some_and(|credit| credit.bytes != 0)
     }
 
-    /// Remove a standalone credit once an exclusive value has landed in a holder.
-    /// A credit on the holder's ledger is reclassified without changing its total.
-    /// A credit on another ledger is refunded after the holder has admitted the value.
-    pub(super) fn settle_budget_credit(&mut self, capacity: &StateShare<Capacity>) -> u64 {
-        // SAFETY: One reference and an exclusive borrow let us take the block's
-        // charge without touching values or credits still owned by another reader.
-        let credit = unsafe {
-            let mut block = self.block();
-            if block.as_ref().refs.load(Ordering::Acquire) != 1 {
-                return 0;
-            }
-            if let Some(cold) = self.cold_block() {
-                cold.as_ref().credit.take()
-            } else {
-                block.as_mut().charge.as_mut().and_then(|charge| charge._budget.take())
-            }
-        };
-        let Some(mut credit) = credit else { return 0; };
-        if credit.capacity.identity() != capacity.identity() {
-            return 0;
-        }
-        let bytes = std::mem::take(&mut credit.bytes);
-        capacity.get().state_to_reservation(bytes);
-        bytes
-    }
-
     #[doc(hidden)]
     pub fn try_unwrap(self) -> std::result::Result<T, Self> {
         // SAFETY: the handle owns a live reference. If that is the only
@@ -846,51 +789,6 @@ impl<T> StateShare<T> {
     }
 }
 
-impl super::MemoryReservation {
-    /// Return temporary reservation credit to the surrounding operation.
-    #[doc(hidden)]
-    pub fn return_to_plan(self) {
-        self.commit_to_plan();
-    }
-
-    /// Publish a resident allocation while the candidate is still charged to its
-    /// rollback scope. A successful callback transfers plan credit on the same
-    /// ledger and releases any former credit on a different ledger.
-    #[doc(hidden)]
-    pub fn publish_from_scope<E: From<crate::VolasError>>(
-        &mut self,
-        mut scope: super::BudgetScope<'_>,
-        count: usize,
-        peak: u128,
-        retained: u128,
-        role: &'static str,
-        publish: impl FnOnce(&mut super::MemoryBudget) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        let covered = self.covered_bytes(&scope);
-        let extra = peak.max(retained).saturating_sub(covered);
-        let active = super::MemoryReservation::active_plan_bytes(&scope);
-        let workspace = scope.added_bytes().min(active);
-        scope.charge_persistent(count, extra.saturating_sub(workspace), role)?;
-        let ledger = Self::try_reserve(&mut scope, count, 0, role)?;
-        let candidate = Self::hold_plan_bytes(&mut scope, retained.saturating_sub(covered), role)?;
-        let before_publish = Self::active_plan_bytes(&scope);
-        publish(&mut scope)?;
-        let published = Self::active_plan_bytes(&scope).saturating_sub(before_publish);
-        if covered != 0 {
-            std::mem::take(self).commit_to_plan();
-        }
-        candidate.commit_to_plan();
-        *self = if retained == 0 {
-            ledger
-        } else {
-            Self::hold_plan_bytes(&mut scope, retained, role)
-                .expect("publication preflight funds the resident allocation")
-        };
-        scope.commit_net(count, published, role).expect("callback plan credit is retained");
-        Ok(())
-    }
-}
-
 impl<T> std::ops::Deref for StateShare<T> {
     type Target = T;
 
@@ -939,13 +837,12 @@ impl<T: std::fmt::Debug> std::fmt::Debug for StateShare<T> {
 
 #[cfg(test)]
 #[test]
-fn zero_sized_state_allocations_and_debug_views_preserve_the_ledger() {
+fn zero_sized_state_allocations_preserve_the_ledger() {
     let mut budget = MemoryBudget::with_cap(Some(32));
     let mut workspace = StateWorkspace::admit("zero sized state", 0, 0, &mut budget).unwrap();
     let mut claim = workspace.claim(1, 0).unwrap();
     assert_eq!(size_of_val(&*claim.alloc_box(()).unwrap()), 0);
     assert_eq!(budget.committed(), 0);
-    assert!(format!("{budget:?}").contains("used: 0"));
 }
 
 #[cfg(test)]

@@ -3,8 +3,11 @@
 use std::ops::Range;
 
 mod codec;
+#[cfg(test)]
+mod extent_tests;
 
 use super::{parameters, Observation};
+use crate::resume::retention::MavpHistory;
 use crate::resume::pipeline::{self, Update};
 use crate::resume::{
     capacity_error, invalid_state, read_integer, write_integer, AdmittedWorkspace, Clock, Column,
@@ -95,27 +98,6 @@ struct Lane {
     state: StageState,
 }
 
-#[derive(Clone, Copy)]
-enum History {
-    DormantRecursive,
-    FiniteObservations(usize),
-    FinitePositions(usize),
-    Complete,
-}
-
-impl History {
-    fn for_lanes(specs: StageSpecs, options: IndicatorOptions, lanes: usize) -> Self {
-        if lanes == specs.len() { return Self::Complete; }
-        let (_, max, kind) = parameters(specs);
-        if !kind.is_finite() { return Self::DormantRecursive; }
-        let lookback = MaStage::from_kind(max, kind).expect("validated MAVP period").lookback();
-        match options.window_clock {
-            Clock::Observations => Self::FiniteObservations(lookback),
-            Clock::Positions => Self::FinitePositions(lookback),
-        }
-    }
-}
-
 /// Number of evicted observations that can still enter a dormant finite seed.
 fn evicted_lookback(trailing: usize, visible: usize) -> usize {
     trailing.saturating_sub(visible)
@@ -155,7 +137,7 @@ pub(in crate::resume) struct Covered {
 }
 
 impl Covered {
-    fn new(start: usize) -> Self {
+    pub(in crate::resume) fn new(start: usize) -> Self {
         Self {
             count: 0,
             run: 0,
@@ -165,6 +147,14 @@ impl Covered {
             lanes: Vec::new(),
             candidates: Vec::new(),
         }
+    }
+
+    pub(in crate::resume) fn seeded_lanes(&self) -> usize {
+        self.lanes.len()
+    }
+
+    pub(in crate::resume) fn retained_to(&self) -> usize {
+        self.retained_to
     }
 
     fn price(inputs: [f64; 2]) -> f64 {
@@ -178,10 +168,10 @@ impl Covered {
 
     fn selection(specs: StageSpecs, operands: [f64; 2]) -> Option<usize> {
         let (min, max, _) = parameters(specs);
-        crate::raw::indicators::mavp_period(operands[1], min, max).map(|period| period - min)
+        crate::resume::params::mavp_period(operands[1], min, max).map(|period| period - min)
     }
 
-    fn stage_growth<T>(
+    pub(super) fn prepare_growth<T>(
         items: &Vec<T>,
         needed: usize,
         workspace: &AdmittedWorkspace,
@@ -226,7 +216,7 @@ impl Covered {
         source: &MavpSource,
         cursor: IndicatorCursor,
         policy: NanPolicy,
-        history: History,
+        history: MavpHistory,
         entering: bool,
     ) -> Result<Retention> {
         let cursor_end = cursor.next_row;
@@ -234,7 +224,7 @@ impl Covered {
             return Err(invalid_state());
         }
         let end = source.keep_from.min(cursor_end).max(self.retained_to);
-        if matches!(history, History::Complete) {
+        if matches!(history, MavpHistory::Complete) {
             return Ok(Retention {
                 end: cursor_end, visible: 0, discard: self.prefix.len(), append: end..end,
                 count: 0, release: true,
@@ -250,13 +240,13 @@ impl Covered {
         let mut discard = 0;
         let mut added = 0;
         match history {
-            History::Complete => unreachable!("released covered history"),
-            History::FinitePositions(trailing) => {
+            MavpHistory::Complete => unreachable!("released covered history"),
+            MavpHistory::FinitePositions(trailing) => {
                 let first = positional_cutoff(cursor_end, trailing);
                 discard = self.prefix.partition_point(|seen| seen.row < first);
                 append.start = append.start.max(first.min(end));
             }
-            History::FiniteObservations(trailing) => {
+            MavpHistory::FiniteObservations(trailing) => {
                 let needed = evicted_lookback(trailing, visible);
                 let mut first = end;
                 for row in append.clone().rev() {
@@ -269,9 +259,9 @@ impl Covered {
                 append.start = first;
                 discard = self.prefix.len().saturating_sub(needed - added);
             }
-            History::DormantRecursive => {}
+            MavpHistory::DormantRecursive => {}
         }
-        if !matches!(history, History::FiniteObservations(_)) {
+        if !matches!(history, MavpHistory::FiniteObservations(_)) {
             for row in append.clone() {
                 added += usize::from(source.observation(row, policy)?.is_some());
             }
@@ -324,7 +314,7 @@ impl Covered {
         Ok(Successor { cursor, price: input.map(Self::price), count, run, selection, insert, selector_nan })
     }
 
-    fn advance(
+    pub(in crate::resume) fn advance(
         &mut self,
         specs: StageSpecs,
         cursor: IndicatorCursor,
@@ -338,7 +328,7 @@ impl Covered {
         let resident = self.resident();
         let mut new_lane = if let Some((at, index)) = step.insert {
             let spec = specs.at(index);
-            let storage = workspace.with_role("MAVP lane replay").with_resident(resident);
+            let storage = workspace.with_role("MAVP lane replay");
             let lane = self.replay(specs, index, cursor, source, options, &storage, rows)?;
             let bytes = match &lane {
                 StageState::Window(window) => window.allocated_bytes(),
@@ -350,19 +340,19 @@ impl Covered {
         };
         let new_bytes = new_lane.as_ref().map_or(0, |(_, _, bytes)| *bytes);
         let lane_count = self.lanes.len() + usize::from(new_lane.is_some());
-        let history = History::for_lanes(specs, options, lane_count);
+        let history = MavpHistory::for_lanes(specs, options, lane_count);
         let retain = self.retention(source, step.cursor, options.nan_policy, history, step.price.is_some())?;
         let mut resident = resident + new_bytes;
-        let next_prefix = Self::stage_growth(
+        let next_prefix = Self::prepare_growth(
             &self.prefix, retain.count, &workspace.with_role("MAVP retained observations"), resident,
         )?;
         resident += capacity_bytes(next_prefix.as_ref());
-        let next_lanes = Self::stage_growth(
+        let next_lanes = Self::prepare_growth(
             &self.lanes, lane_count, &workspace.with_role("MAVP lane directory"), resident,
         )?;
         resident += capacity_bytes(next_lanes.as_ref());
         let mut next_candidates =
-            Self::stage_growth(&self.candidates, self.lanes.len(), workspace, resident)?;
+            Self::prepare_growth(&self.candidates, self.lanes.len(), workspace, resident)?;
         resident += capacity_bytes(next_candidates.as_ref());
 
         let candidates = next_candidates.as_mut().unwrap_or(&mut self.candidates);
@@ -389,7 +379,7 @@ impl Covered {
                 #[cfg(volas_test_work)]
                 volas_numeric::exact::work::count_work(1);
                 let spec = specs.at(lane.index);
-                let storage = workspace.with_resident(resident - new_bytes);
+                let storage = workspace.clone();
                 output = lane.state.advance(spec, cursor, row, step.price, options.recursive_clock, options, &storage)?;
             }
             Ok(output)
@@ -439,9 +429,9 @@ impl Covered {
         let mut state = spec.for_prefix(rows).start(workspace)?;
         let skip = alignment(specs, index);
         let mut count = 0usize;
-        let first = match History::for_lanes(specs, options, self.lanes.len()) {
-            History::FinitePositions(trailing) => positional_cutoff(cursor.next_row, trailing).max(cursor.history_start),
-            History::FiniteObservations(trailing) => {
+        let first = match MavpHistory::for_lanes(specs, options, self.lanes.len()) {
+            MavpHistory::FinitePositions(trailing) => positional_cutoff(cursor.next_row, trailing).max(cursor.history_start),
+            MavpHistory::FiniteObservations(trailing) => {
                 let mut remaining = trailing;
                 let mut first = cursor.next_row;
                 for row in (self.retained_to..cursor.next_row).rev() {
@@ -536,12 +526,12 @@ impl Covered {
         retained_to: usize,
         kept: usize,
         visible: usize,
-        history: History,
+        history: MavpHistory,
         mut on_obs: impl FnMut(Observation),
     ) -> Result<()> {
         let mut previous = None;
         let finite_run_start = match history {
-            History::FinitePositions(trailing) => {
+            MavpHistory::FinitePositions(trailing) => {
                 positional_cutoff(cursor.next_row, run.min(trailing)).max(cursor.history_start)
             }
             _ => retained_to,
@@ -550,7 +540,7 @@ impl Covered {
         for i in 0..kept {
             let seen = read_observation(words, i).ok_or_else(invalid_state)?;
             if !(cursor.history_start..retained_to).contains(&seen.row)
-                || matches!(history, History::FinitePositions(trailing) if seen.row < positional_cutoff(cursor.next_row, trailing))
+                || matches!(history, MavpHistory::FinitePositions(trailing) if seen.row < positional_cutoff(cursor.next_row, trailing))
                 || previous.is_some_and(|row| row >= seen.row)
                 || cursor.last_observation.is_none_or(|row| seen.row > row)
                 || (codec.options.nan_policy != NanPolicy::Propagate && seen.value.is_nan())
@@ -562,14 +552,14 @@ impl Covered {
             on_obs(seen);
         }
         let invalid_history = match history {
-            History::Complete => kept != 0 || visible != 0 || retained_to != cursor.next_row,
-            History::DormantRecursive => kept + visible != count
+            MavpHistory::Complete => kept != 0 || visible != 0 || retained_to != cursor.next_row,
+            MavpHistory::DormantRecursive => kept + visible != count
                 || (visible == 0 && previous != cursor.last_observation),
-            History::FiniteObservations(trailing) => {
+            MavpHistory::FiniteObservations(trailing) => {
                 kept != evicted_lookback(trailing.min(count), visible)
                     || (trailing != 0 && visible == 0 && previous != cursor.last_observation)
             }
-            History::FinitePositions(trailing) => kept > trailing
+            MavpHistory::FinitePositions(trailing) => kept > trailing
                 || retained_run != retained_to.saturating_sub(finite_run_start)
                 || cursor.last_observation.is_some_and(|row| {
                     (positional_cutoff(cursor.next_row, trailing)..retained_to).contains(&row)
@@ -620,7 +610,7 @@ impl Covered {
         let lane_count = Self::walk_lanes(specs, cursor, words, kept, count, |_, spec, lane| {
             spec.inspect(lane, cursor).then_some(()).ok_or_else(invalid_state)
         })?;
-        let history = History::for_lanes(specs, codec.options, lane_count);
+        let history = MavpHistory::for_lanes(specs, codec.options, lane_count);
         Self::walk_prefix(codec, words, cursor, count, run, retained_to, kept, visible, history, |_| {})?;
         Ok((cursor, retained_to))
     }
@@ -657,9 +647,31 @@ impl Covered {
         source: Option<&MavpSource>,
         workspace: &AdmittedWorkspace,
     ) -> Result<(IndicatorCursor, Self)> {
+        Self::decode_inner(codec, specs, words, source, true, workspace)
+    }
+
+    pub(in crate::resume) fn decode_trusted(
+        codec: &IndicatorCodec,
+        specs: StageSpecs,
+        words: Words<'_>,
+        workspace: &AdmittedWorkspace,
+    ) -> Result<(IndicatorCursor, Self)> {
+        Self::decode_inner(codec, specs, words, None, false, workspace)
+    }
+
+    fn decode_inner(
+        codec: &IndicatorCodec,
+        specs: StageSpecs,
+        words: Words<'_>,
+        source: Option<&MavpSource>,
+        validate: bool,
+        workspace: &AdmittedWorkspace,
+    ) -> Result<(IndicatorCursor, Self)> {
         Self::inspect(codec, specs, words)?;
         let (cursor, count, run, retained_to, kept, visible) = read_header(codec, words)?;
-        Self::validate_visible(source, cursor, retained_to, visible, codec.options.nan_policy)?;
+        if validate {
+            Self::validate_visible(source, cursor, retained_to, visible, codec.options.nan_policy)?;
+        }
         let mut state = Self::new(cursor.history_start);
         state.count = count;
         state.run = run;
@@ -672,9 +684,9 @@ impl Covered {
         Self::walk_lanes(specs, cursor, words, kept, count, |index, spec, lane| {
             let resident = state.resident();
             let needed = state.lanes.len() + 1;
-            let replacement = Self::stage_growth(&state.lanes, needed, workspace, resident)?;
+            let replacement = Self::prepare_growth(&state.lanes, needed, workspace, resident)?;
             Self::install_growth(&mut state.lanes, replacement);
-            let activity = spec.decode(lane, cursor, &workspace.with_resident(state.resident()))?;
+            let activity = spec.decode(lane, cursor, workspace)?;
             state.lanes.push(Lane { index, state: activity });
             Ok(())
         })?;
@@ -837,16 +849,11 @@ fn quote_scratch_words(specs: StageSpecs, rows: usize) -> usize {
 mod tests {
     use super::*;
     use crate::resume::IndicatorKernel;
-    use volas_core::{MaterializationPlan, MemoryBudget};
+    use volas_core::MemoryBudget;
 
     fn workspace(bytes: u128) -> AdmittedWorkspace {
-        let mut plan = MaterializationPlan::new("covered MAVP test", 1);
-        let slot = plan.push_workspace(0, bytes);
-        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut storage = plan.admit(&mut _s).unwrap();
-        let workspace = storage.workspace(slot).unwrap();
-        storage.finish(); _s.commit();
-        workspace
+        let cap = u64::try_from(bytes).ok();
+        MemoryBudget::with_cap(cap).workspace("covered MAVP test")
     }
 
     fn codec(max_period: usize, matype: usize, options: IndicatorOptions) -> IndicatorCodec {

@@ -116,42 +116,71 @@ def test_a_duplicate_pandas_column_declaration_names_the_stringified_label():
 
 
 def test_numeric_ingest_admits_the_exact_column_layout(host_cap_library):
-    code, stdout, stderr, peak, killed = run_capped(r"""
-        import numpy as np
-        import pytest
+    measured = []
+    for pages in (1, 2):
+        code, stdout, stderr, peak, killed = run_capped(r"""
+            import numpy as np
+            import pytest
 
-        # The source and destination each retain one int64 word per row.
-        rows = cap // (2 * np.dtype("int64").itemsize)
-        epochs = np.arange(rows, dtype="int64")
-        ingested = volas.to_datetime(epochs, unit="s")
-        assert ingested.dtype == "datetime64[ns]"
-        assert ingested.dt.tz == "UTC"
-        np.testing.assert_array_equal(ingested.to_numpy().view("int64"), epochs * 1_000_000_000)
+            # The source and destination each retain one int64 word per row, plus O(1) A.0
+            # header reservations for the owned buffers and frame directory.
+            upper = cap // (2 * np.dtype("int64").itemsize)
+            lo, hi = 0, upper
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                try:
+                    volas.to_datetime(np.arange(mid, dtype="int64"), unit="s")
+                except MemoryError:
+                    hi = mid - 1
+                else:
+                    lo = mid
+            rows = lo
+            assert upper - 32 <= rows <= upper, (rows, upper)
+            epochs = np.arange(rows, dtype="int64")
+            ingested = volas.to_datetime(epochs, unit="s")
+            assert ingested.dtype == "datetime64[ns]"
+            assert ingested.dt.tz == "UTC"
+            np.testing.assert_array_equal(ingested.to_numpy().view("int64"), epochs * 1_000_000_000)
 
-        with pytest.raises(MemoryError, match="cast frame bytes"):
-            volas.DataFrame({"time": epochs}, dtype="datetime64[s]")
+            with pytest.raises(MemoryError, match="cast columns"):
+                volas.DataFrame({"time": epochs}, dtype="datetime64[s]")
 
-        # The frame cast also owns one column descriptor, an ordered name,
-        # and its shared schema holder while both epoch buffers are live.
-        frame_overhead = 96 + 24 + len("time") + 72
-        frame_rows = (cap - frame_overhead) // 16
-        constructed = volas.DataFrame({"time": epochs[:frame_rows]}, dtype="datetime64[s]")["time"]
-        assert constructed.dt.tz == ingested.dt.tz
-        np.testing.assert_array_equal(constructed.to_numpy(), ingested.to_numpy()[:frame_rows])
-        with pytest.raises(MemoryError):
-            volas.DataFrame({"time": epochs[:frame_rows + 1]}, dtype="datetime64[s]")
+            # The frame cast also owns one column descriptor, an ordered name,
+            # and its shared schema holder while both epoch buffers are live.
+            f_lo, f_hi = 0, rows - 1
+            while f_lo < f_hi:
+                mid = (f_lo + f_hi + 1) // 2
+                try:
+                    volas.DataFrame({"time": epochs[:mid]}, dtype="datetime64[s]")
+                except MemoryError:
+                    f_hi = mid - 1
+                else:
+                    f_lo = mid
+            frame_rows = f_lo
+            assert 0 < rows - frame_rows <= 96, (frame_rows, rows)
+            constructed = volas.DataFrame({"time": epochs[:frame_rows]}, dtype="datetime64[s]")["time"]
+            assert constructed.dt.tz == ingested.dt.tz
+            np.testing.assert_array_equal(constructed.to_numpy(), ingested.to_numpy()[:frame_rows])
+            with pytest.raises(MemoryError, match="cast values|cast columns"):
+                volas.DataFrame({"time": epochs[:frame_rows + 1]}, dtype="datetime64[s]")
 
-        try:
-            volas.to_datetime(np.arange(rows + 1, dtype="int64"), unit="s")
-        except MemoryError as error:
-            assert "frame input bytes" in str(error), str(error)
-        else:
-            raise AssertionError("the source and cast output exceeded the cap")
-        print("exact input and output layout admitted")
-    """, host_cap_library, pages=1)
-    assert not killed, (peak, stdout, stderr)
-    assert code == 0, (stdout, stderr)
-    assert "exact input and output layout admitted" in stdout
+            try:
+                volas.to_datetime(np.arange(rows + 1, dtype="int64"), unit="s")
+            except MemoryError as error:
+                assert "frame input bytes" in str(error), str(error)
+            else:
+                raise AssertionError("the source and cast output exceeded the cap")
+            print(f"MEASURED {cap} {rows} {frame_rows}")
+        """, host_cap_library, pages=pages)
+        assert not killed, (peak, stdout, stderr)
+        assert code == 0, (stdout, stderr)
+        line = next(ln for ln in stdout.splitlines() if ln.startswith("MEASURED "))
+        measured.append(tuple(int(tok) for tok in line.split()[1:]))
+    (cap1, rows1, frame_rows1), (cap2, rows2, frame_rows2) = measured
+    assert cap2 == 2 * cap1, (cap1, cap2)
+    assert rows2 - rows1 == cap1 // 16, (rows1, rows2, cap1)
+    assert frame_rows2 - frame_rows1 == cap1 // 16, (frame_rows1, frame_rows2, cap1)
+    assert (rows1 - frame_rows1) == (rows2 - frame_rows2), measured
 
 
 def test_text_datetime_cast_and_ingest_agree_on_values_and_timezone():

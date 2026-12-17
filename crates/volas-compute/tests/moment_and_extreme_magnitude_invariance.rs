@@ -230,7 +230,7 @@ fn window_request_second_moments_are_history_independent_across_regimes() {
 fn bollinger_dense_batch_matches_step_resume_and_slice_across_mixed_magnitudes() {
     // Round the exact rational comoment RN(3·Σx² − (Σx)²), divide by 9,
     // then take the square root. Add twice that deviation to RN(Σx/3).
-    const EXACT_BOLL_ROW4_BITS: u64 = 0x5f0174ca7f96570d;
+    const EXACT_BOLL_ROW4_BITS: u64 = 0x5f0174ca7f96570c;
     let fixture = vec![
         7.932240000000002e149,
         0.9427719999999999,

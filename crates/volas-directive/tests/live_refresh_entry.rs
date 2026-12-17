@@ -1,6 +1,6 @@
 use volas_compute::IndicatorOptions;
 use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
-use volas_directive::{bind_live_frame, parse, LiveFrame};
+use volas_directive::{bind_live_frame, parse, LiveFrame, ServiceError};
 
 fn close_frame(values: &[f64]) -> DataFrame {
     DataFrame::new(
@@ -59,7 +59,7 @@ fn refresh_cached_under_tiny_budget_errors_and_leaves_column_unchanged() {
     let mut tiny = MemoryBudget::with_cap(Some(1));
     let err = live.refresh_cached(None, &mut tiny).unwrap_err();
     assert!(
-        matches!(err, VolasError::Memory(_)),
+        matches!(err, ServiceError::Core(VolasError::Memory(_))),
         "expected Memory error under 1-byte budget, got: {err:?}"
     );
     assert_eq!(tiny.committed(), 0);
@@ -84,21 +84,22 @@ fn refresh_prices_the_source_only_on_a_ledger_that_does_not_hold_it() {
     let node = bind_live_frame(&frame, &parse(name).unwrap()).unwrap();
     frame.install_computed(name, node, Default::default(), &mut owner).unwrap();
     frame.append_rows(&rows(64, 68), &mut owner).unwrap();
-    let before = owner.transient(|scope| frame.continuation(scope)).unwrap();
+    let before = frame.encode_continuation(&mut owner).unwrap().as_bytes().to_vec();
     let old_credit = owner.committed();
     let old_values = frame.frame().column(name).unwrap().clone();
     assert!(old_credit >= 16_384 * size_of::<f64>() as u128);
 
     let mut foreign = MemoryBudget::with_cap(Some(8192));
-    assert!(matches!(frame.refresh_cached(Some(name), &mut foreign), Err(VolasError::Memory(_))));
+    assert!(matches!(frame.refresh_cached(Some(name), &mut foreign), Err(ServiceError::Core(VolasError::Memory(_)))));
     assert_eq!(foreign.committed(), 0);
     assert_eq!(owner.committed(), old_credit);
-    assert_eq!(owner.transient(|scope| frame.continuation(scope)).unwrap(), before);
+    assert_eq!(frame.encode_continuation(&mut owner).unwrap().as_bytes(), before);
     assert!(frame.frame().column(name).unwrap().equals(&old_values));
 
     let held = owner.remaining() - 8192;
-    let ballast = volas_core::materialization::MemoryReservation::try_reserve(&mut owner, 1, held, "retained refresh fixture").unwrap();
-    frame.refresh_cached(Some(name), &mut owner).unwrap();
+    let mut ballast_scope = owner.scope();
+    let ballast = ballast_scope.workspace("retained refresh fixture").reserve(1, held).unwrap();
+    frame.refresh_cached(Some(name), &mut ballast_scope).unwrap();
     let column = frame.frame().column(name).unwrap();
     for (row, expected) in (64..68).zip([64.0_f64, 65.0, 66.0, 67.0]) {
         assert!(column.is_valid(row));
@@ -106,6 +107,8 @@ fn refresh_prices_the_source_only_on_a_ledger_that_does_not_hold_it() {
     }
     assert!(!frame.has_stale_computed());
     drop(ballast);
+    ballast_scope.commit();
+    drop(old_values);
     drop(frame);
     assert_eq!(owner.committed(), 0);
 }

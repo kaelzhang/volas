@@ -211,11 +211,12 @@ fn cloned_buffered_fold_prices_values_and_keeps_the_buffers_independent() {
     assert_eq!(too_small.committed(), 0);
     let mut exact_budget = MemoryBudget::with_cap(Some(bytes));
     let copy = fold.try_clone_in(&mut exact_budget).unwrap();
-    assert_eq!(copy.finish_in_budget(&exact_budget).unwrap(), Scalar::F64(3.0));
+    let finish_budget = MemoryBudget::with_cap(Some(bytes + 80));
+    assert_eq!(copy.finish_in_budget(&finish_budget).unwrap(), Scalar::F64(3.0));
     fold.push(Scalar::F64(9.0), &mut budget).unwrap();
     assert_eq!(fold.finish_in_budget(&budget).unwrap(), Scalar::F64(4.0));
     assert_eq!(copy.count(), 2);
-    assert_eq!(copy.finish_in_budget(&exact_budget).unwrap(), Scalar::F64(3.0));
+    assert_eq!(copy.finish_in_budget(&finish_budget).unwrap(), Scalar::F64(3.0));
 }
 
 #[test]

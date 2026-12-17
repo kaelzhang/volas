@@ -411,106 +411,87 @@ impl Column {
     #[doc(hidden)]
     pub fn drop_nans_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
         let role = "drop NaN values";
-        let layout = |rows| (
-            super::plan::fixed_maybe_masked(self.dtype(), rows, self.has_missing()),
-            crate::BufferKind::RawWords { count: rows, elem_bytes: size_of::<usize>() },
-        );
-        // A known NaN rules out zero-copy. All NA rows must survive the gather.
-        if self.known_has_nan() == Some(true) {
-            let rows = self.null_count();
-            let (kind, positions) = layout(rows);
-            budget.check_transient(rows, kind.bytes() + positions.bytes(), role)?;
-        }
         if !self.dtype().is_float() || !self.has_nan() {
             return Ok(self.clone());
         }
         let is_kept = |row| !self.valid_float_at(row).is_some_and(f64::is_nan);
         let rows = (0..self.len()).filter(|&row| is_kept(row)).count();
-        let (kind, positions) = layout(rows);
-        let mut plan = crate::MaterializationPlan::new(role, rows);
-        let out = plan.push(kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
-        let indices = plan.push(positions, crate::SharingMode::Owned, crate::Lifetime::Transient { stage: 0 });
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut kept = admitted.alloc_vec(indices, rows)?;
-        kept.extend((0..self.len()).filter(|&row| is_kept(row)));
-        let result = self.gather_admitted(kept.iter().copied(), 0, 0, &mut admitted, out)?;
-        admitted.finish();
+        let workspace = scope.workspace(role);
+        let mut kept = workspace.vec::<usize>(rows)?;
+        for row in 0..self.len() {
+            if is_kept(row) {
+                kept.try_push(row, &workspace)?;
+            }
+        }
+        let result = self.gather_in(kept.as_slice().iter().copied(), 0, 0, &mut scope)?;
         scope.commit();
         Ok(result)
     }
 
-    /// Interpolate between present neighbors in one admitted float buffer.
+    /// Interpolate between present neighbors in one funded float buffer.
     #[doc(hidden)]
     pub fn interpolate(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
         self.require_numeric()?;
-        let plan = super::ColumnOpPlan::for_columns(
-            std::slice::from_ref(self), super::ColumnOp::Interpolate, "interpolated column bytes",
-        );
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let slot = admitted.slot(0);
-        let output = self.interpolate_admitted(admitted.plan_mut(), slot, &scope)?;
-        admitted.finish();
-        scope.commit();
-        Ok(output)
-    }
-
-    /// Interpolate into storage admitted by a cumulative column plan.
-    #[doc(hidden)]
-    pub fn interpolate_admitted(
-        &self,
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
-        budget: &crate::MemoryBudget,
-    ) -> Result<Column> {
-        self.require_numeric()?;
+        let workspace = scope.workspace("interpolated column bytes");
+        let mut out = workspace.vec::<f64>(self.len())?;
         self.check_f64_domain("interpolate")?;
-        let mut out = admitted.alloc_vec(slot, self.len())?;
-        out.extend((0..self.len()).map(|i| if self.is_valid_in_bounds(i) { self.get_f64(i) } else { 0.0 }));
-        let spill = volas_numeric::SpillBudget::new(budget.remaining());
+        for i in 0..self.len() {
+            let val = if self.is_valid_in_bounds(i) { self.get_f64(i) } else { 0.0 };
+            out.try_push(val, &workspace)?;
+        }
+        let spill = workspace.with_role("linear interpolation recovery").admit_wide_spill()?;
         let mut previous = None;
-        for i in 0..out.len() {
+        let slice = out.as_mut_slice();
+        for i in 0..slice.len() {
             if self.is_valid_in_bounds(i) {
                 if let Some(left) = previous {
                     if i > left + 1 {
-                        let (a, b) = (out[left], out[i]);
+                        let (a, b) = (slice[left], slice[i]);
                         volas_numeric::quotient::interpolate_linear_gap(
-                            a, b, &mut out[left + 1..i], &spill,
+                            a, b, &mut slice[left + 1..i], &spill,
                         )
-                        .map_err(|_| budget.spill_over_budget(self.len(), "linear interpolation recovery"))?;
+                        .map_err(|_| scope.spill_over_budget(self.len(), "linear interpolation recovery"))?;
                     }
                 }
                 previous = Some(i);
             }
         }
-        let first = (0..out.len()).find(|&i| self.is_valid_in_bounds(i));
+        let first = (0..slice.len()).find(|&i| self.is_valid_in_bounds(i));
         let validity = if self.has_missing() {
-            admitted.alloc_validity_from_iter(slot, out.len(), (0..out.len()).map(|i| {
-                first.zip(previous).is_some_and(|(first, last)| (first..=last).contains(&i))
-            }))?
+            Validity::from_flags_in(
+                (0..self.len()).map(|i| {
+                    first.zip(previous).is_some_and(|(first, last)| (first..=last).contains(&i))
+                }),
+                false,
+                &mut scope,
+            )?
         } else {
             Validity::dense()
         };
-        Column::f64_with(out, validity)
+        let col = Column { data: ColumnValues::F64(Buffer::from_admitted(out, &workspace)?), validity };
+        scope.commit();
+        Ok(col)
     }
 
     /// Evaluate a float-domain transform directly in its admitted result buffer.
     #[doc(hidden)]
     pub fn math_transform(&self, map: impl Fn(f64) -> f64, budget: &mut crate::MemoryBudget) -> Result<Column> {
         self.require_numeric()?;
-        let plan = super::ColumnOpPlan::for_fixed_output(DType::F64, self.len(), false, "math transform bytes");
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
+        let workspace = scope.workspace("math transform bytes");
+        let mut out = workspace.vec::<f64>(self.len())?;
         self.check_f64_domain("a math transform")?;
-        let slot = admitted.slot(0);
-        let mut out = admitted.plan_mut().alloc_vec(slot, self.len())?;
-        out.extend((0..self.len()).map(|i| {
-            if self.is_valid_in_bounds(i) { map(self.get_f64(i)) } else { 0.0 }
-        }));
-        admitted.finish();
+        for i in 0..self.len() {
+            let v = if self.is_valid_in_bounds(i) { map(self.get_f64(i)) } else { 0.0 };
+            out.try_push(v, &workspace)?;
+        }
+        let validity = self.validity().clone();
+        validity.admit_storage_in(&mut scope)?;
+        let col = Column { data: ColumnValues::F64(Buffer::from_admitted(out, &workspace)?), validity };
         scope.commit();
-        Column::f64_with(out, self.validity().clone())
+        Ok(col)
     }
 
     /// Share the value buffer and intersect the existing validity with a row predicate.

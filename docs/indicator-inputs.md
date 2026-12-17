@@ -32,19 +32,19 @@ as `ma:)`. An explicit command such as `unknown_indicator:5` raises
 arguments, including a missing period in `ma:`, raise the same variant.
 A bare name such as `close` parses before it is resolved against a frame.
 Execution first looks for a matching data column, then tries the name as a
-command. If resolution fails, execution returns `VolasError::Directive`.
+command. An unresolved column operand produces `ServiceError::MissingInput`.
 Periods must be positive.
 `linearreg`, `linearreg_slope`, `linearreg_intercept`, `linearreg_angle`, and
 `tsf` require `period >= 2`.
 
-`volas::directive::execute` returns `VolasError::Directive` for an unresolved
-operand such as a missing `close` column in `ma:5`, `VolasError::DType` for an
-unsupported input dtype, and `VolasError::PrecisionLoss` when a Float64 consumer receives a valid
-int64 value outside `±2**53`. A valid NaN encountered with
-`IndicatorOptions::nan_policy = NanPolicy::Raise` returns `VolasError::Value`.
+`volas::directive::execute` exposes a `ServiceError::Core` cause for input
+failures such as `VolasError::DType` for an unsupported dtype or
+`VolasError::PrecisionLoss` when a Float64 consumer receives a valid int64
+value outside `±2**53`. A valid NaN encountered with
+`IndicatorOptions::nan_policy = NanPolicy::Raise` gives a `VolasError::Value` cause.
 An already seeded recursive stage handles valid NaN according to that policy.
-For a cached continuation, `LiveFrame::refresh_cached` returns
-`VolasError::Shape` if the frame lacks the history required to recompute exactly.
+`LiveFrame::refresh_cached` fails if the frame lacks the history required to
+recompute exactly. A failed refresh preserves the previous cache and budget.
 
 EMA, SMMA, `ma` with EMA, and the Keltner middle line retain their activity
 as a significand and a binary exponent. Each output is a binary64 projection.
@@ -56,7 +56,7 @@ exceeds the float64 range cannot change previously computed rows.
 
 Row positions must fit within `usize` (and `origin + height <= 2^53` for cached
 directives on a `LiveFrame`); allocations are checked against the memory budget
-and return `Err(VolasError::Memory(_))` if exceeded. See
+and report a `VolasError::Memory` cause if exceeded. See
 [Rust API and carried state](migration-3-to-4.md#rust-api-and-carried-state).
 
 ## Missing and non-finite inputs
@@ -227,6 +227,9 @@ Directive windows recover when the product used to centre a moment overflows,
 even if the accumulated sums fit in float64. Two identical nonconstant return
 series still have beta `1`. Rolling and expanding variance, standard deviation
 and standard error use the same exact centered difference on scaled rows.
+Whole-column and rolling SEM use `sqrt(M2 / ((n - ddof) * n))`, where `n`
+is the selected finite sample size and `M2` is its sum of squared deviations.
+Normalization precedes the final float64 rounding.
 Whole-column and window covariance and correlation use the same cross-sum
 recovery threshold, including cancellation to zero. They use separate binary
 units for each side before retaining the individual product exponents. The cross

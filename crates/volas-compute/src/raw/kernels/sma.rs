@@ -205,11 +205,9 @@ fn sma_pair_checked<T>(
         left_in.push(x);
         right_in.push(y);
     }
-    let inputs_live = left_bytes + right_in.capacity() as u128 * 8;
-    let left = sma_internal_pass(&left_in, period, &workspace.with_resident(inputs_live))?;
+    let left = sma_internal_pass(&left_in, period, workspace)?;
     drop(left_in);
-    let right_live = right_in.capacity() as u128 * 8 + left.capacity() as u128 * 8;
-    let right = sma_internal_pass(&right_in, period, &workspace.with_resident(right_live))?;
+    let right = sma_internal_pass(&right_in, period, workspace)?;
     drop(right_in);
     let pairs_live = (left.capacity() + right.capacity()) as u128 * 8;
     let mut out = workspace.alloc_vec::<T>(len, pairs_live)?;

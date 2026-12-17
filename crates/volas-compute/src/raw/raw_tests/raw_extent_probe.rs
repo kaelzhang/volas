@@ -38,7 +38,6 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("wvad_pass_with", 5, |input, _state| ind::wvad_pass_with(input[0], input[1], input[2], input[3], input[4], 3, None, &ws));
     probe!("ichimoku_with_workspace", 3, |input, _state| ind::ichimoku_with_workspace(input[0], input[1], input[2], 3, 3, 3, ind::IchimokuLine::Tenkan, false, &ws).unwrap());
     probe!("mfi_pass", 4, |input, _state| ind::mfi_pass(input[0], input[1], input[2], input[3], 3, 0, &ws));
-    probe!("mfi_pass_with", 4, |input, _state| ind::mfi_pass_with(input[0], input[1], input[2], input[3], 3, 0, None, &ws));
     probe!("imi_pass", 2, |input, _state| ind::imi_pass(input[0], input[1], 3, 0, &ws));
     probe!("imi_pass_with", 2, |input, _state| ind::imi_pass_with(input[0], input[1], 3, 0, false, &ws));
     probe!("cci_pass", 3, |input, _state| ind::cci_pass(input[0], input[1], input[2], 3, &ws));

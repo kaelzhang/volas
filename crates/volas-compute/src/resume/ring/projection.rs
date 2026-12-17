@@ -1,8 +1,9 @@
 //! Indicator values projected from the window summary and retained samples.
 
-use super::{AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Numerator, PowerSums, Reduction,
+use super::{AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Numerator, Reduction,
     Result, Sample, Wide, WindowKind, WindowSpec, Words, extrema, invalid_state, previous_position};
 use volas_numeric::exact::{Csum, certified_comoment};
+use volas_numeric::moments::Dispersion;
 use crate::raw::{exact_average::average_factors, indicators::FiniteKind};
 
 impl WindowSpec {
@@ -178,7 +179,7 @@ impl WindowSpec {
                         }
                     }
                 }
-                math.pair_moments().fixed_comoments(math.len, true)
+                math.pair_moments().comoments(math.len, true)
             };
             Ok(Some(match this.kind {
                 WindowKind::CommodityChannel | WindowKind::RelativeVigor { .. } => unreachable!("price bar window"),
@@ -202,11 +203,10 @@ impl WindowSpec {
                 WindowKind::StandardDeviation { multiplier, ddof } => {
                     if nonfinite { return Ok(Some(f64::NAN)); }
                     if math.flat == this.period { return Ok(Some(0.0)); }
-                    let sums = [math.sums[0], math.sums[1], math.sums[5]];
-                    crate::raw::kernels::read_scaled_deviation(
-                        &sums, math.len, ddof, multiplier,
-                        || Ok::<_, volas_core::VolasError>(math.dispersion().readout(math.len).1),
-                    )?
+                    let sample = math.dispersion().readout(math.len).expect("complete finite window");
+                    sample.variance_wide(ddof).map_or(f64::NAN, |variance| {
+                        variance.sqrt().product_value(Wide::of(multiplier))
+                    })
                 }
                 WindowKind::Correlation => {
                     if nonfinite { return Ok(Some(f64::NAN)); }
@@ -302,41 +302,30 @@ impl WindowSpec {
                 }
                 WindowKind::Boll(times, line) => {
                     let flat = math.flat == this.period;
-                    let mut cached = None;
-                    let mut recover = || {
-                        if let Some(moment) = cached { return Ok(moment); }
-                        let moment = math.dispersion().readout(math.len);
-                        cached = Some(moment);
-                        Ok(moment)
-                    };
+                    let sample = if nonfinite || flat { None } else { math.dispersion().readout(math.len) };
                     let (mean, std) = if nonfinite {
                         (sum(), f64::NAN)
                     } else if flat {
                         (newest.values[0].unwrap(), 0.0)
                     } else {
-                        crate::raw::kernels::read_certified_mean_std(
-                            &[math.sums[0], math.sums[1], math.sums[5]], math.len, 0, &mut recover,
-                        )?
+                        let sample = sample.as_ref().expect("complete finite window");
+                        (sample.mean_wide().value(), sample.project(0, Dispersion::StandardDeviation).expect("positive period"))
                     };
-                    crate::raw::indicators::project_bollinger(mean, std, times, line, this.period, flat, recover)?
+                    crate::raw::indicators::project_bollinger(mean, std, times, line, flat, sample.as_ref())
                 }
                 WindowKind::Reduction(reduction) => match reduction {
                     Reduction::Sum => sum(),
                     Reduction::Mean => mean(),
                     Reduction::Var { ddof } | Reduction::Std { ddof } | Reduction::Sem { ddof } => {
                         if nonfinite { return Ok(Some(f64::NAN)); }
-                        let finish = |variance: f64, _: usize| match reduction {
-                            Reduction::Var { .. } => variance,
-                            Reduction::Sem { .. } => (variance / count).sqrt(),
-                            _ => variance.sqrt(),
+                        let kind = match reduction {
+                            Reduction::Var { .. } => Dispersion::Variance,
+                            Reduction::Sem { .. } => Dispersion::StandardError,
+                            _ => Dispersion::StandardDeviation,
                         };
-                        if math.flat == this.period { return Ok(Some(finish(0.0, math.len))); }
-                        let sums = [math.sums[0], math.sums[1], math.sums[5]];
-                        let degree = if matches!(reduction, Reduction::Var { .. }) { 2 } else { 1 };
-                        crate::raw::kernels::read_variance_statistic(
-                            &sums, math.len, ddof, degree, &finish,
-                            || Ok::<_, volas_core::VolasError>(math.dispersion().readout(math.len).1),
-                        )?
+                        math.dispersion().readout(math.len)
+                            .and_then(|sample| sample.project(ddof, kind))
+                            .unwrap_or(f64::NAN)
                     }
                     Reduction::Cov { ddof } => {
                         if nonfinite { f64::NAN } else {
@@ -352,7 +341,7 @@ impl WindowSpec {
                                     }
                                 }
                             }
-                            let xy = math.pair_moments().fixed_comoments(math.len, false)[2];
+                            let xy = math.pair_moments().comoments(math.len, false)[2];
                             (xy / Wide::of(count) / Wide::of((math.len - ddof) as f64)).value()
                         }
                     }
@@ -365,8 +354,8 @@ impl WindowSpec {
                         let kurt = reduction == Reduction::Kurt;
                         if nonfinite { f64::NAN } else {
                             let at = |i| auxiliary[i];
-                            PowerSums::read(Words { at: &at, start: 0, len: auxiliary.len() }, kurt)
-                                .expect("validated running powers").project(math.len, kurt, budget)
+                            super::checkpoint::read_powers(Words { at: &at, start: 0, len: auxiliary.len() }, kurt)
+                                .expect("validated running powers").project(math.len, budget)
                                 .map_err(|_| crate::admission::spill_error(workspace, "window moment recovery"))?
                         }
                     }

@@ -519,9 +519,9 @@ def test_constructor_explicit_time_frame_overrides_source_tf_state_without_old_v
 
 def test_explicit_cumulator_names_must_exist_with_optional_defaults():
     raw = frame([0, 1, 5], close=[1.0, 2.0, 3.0])
-    with pytest.raises(ValueError, match='column "missing" does not exist'):
+    with pytest.raises(ValueError, match='column "missing" is not in the input frame'):
         raw.cumulate("5m", cumulators={"missing": "sum"})
-    with pytest.raises(ValueError, match='column "missing" does not exist'):
+    with pytest.raises(ValueError, match='column "missing" is not in the input frame'):
         DataFrame(raw, time_frame="5m", cumulators={"missing": "sum"})
     assert raw.cumulate("5m")["close"].to_list() == [2.0, 3.0]
 

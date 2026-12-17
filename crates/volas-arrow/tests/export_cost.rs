@@ -6,25 +6,83 @@ mod ffi_helpers;
 use volas_core::{Column, DType};
 
 #[test]
-fn stream_export_reuses_shared_boolean_value_and_null_bitmaps() {
+fn stream_export_shares_bitmap_capacity_for_aliased_columns() {
     use arrow_array::ffi_stream::ArrowArrayStreamReader;
     use arrow_array::cast::AsArray;
+    use arrow_array::Array;
+    use volas_core::{MemoryBudget, Validity};
+
+    const ROWS: usize = 8192;
+    let bools = || Column::bool_with(
+        vec![true; ROWS], Validity::from_valid_iter(ROWS, (0..ROWS).map(|row| row != 2)).unwrap(),
+    ).unwrap();
+    let shared = bools();
+    let names = ["first".into(), "second".into()];
+    let mut shared_budget = MemoryBudget::host_default();
+    let mut distinct_budget = MemoryBudget::host_default();
+    let shared_stream = volas_arrow::frame_to_c_stream_in_budget(
+        &names, &[shared.clone(), shared], ROWS, &mut shared_budget,
+    ).unwrap();
+    let distinct_stream = volas_arrow::frame_to_c_stream_in_budget(
+        &names, &[bools(), bools()], ROWS, &mut distinct_budget,
+    ).unwrap();
+    assert!(shared_budget.committed() < distinct_budget.committed());
+
+    for stream in [shared_stream, distinct_stream] {
+        let batch = ArrowArrayStreamReader::try_new(stream).unwrap().next().unwrap().unwrap();
+        for column in batch.columns() {
+            let array = column.as_boolean();
+            assert_eq!(array.len(), ROWS);
+            assert_eq!(array.null_count(), 1);
+            assert!(array.value(0) && array.is_null(2));
+        }
+    }
+    assert_eq!(shared_budget.committed(), 0);
+    assert_eq!(distinct_budget.committed(), 0);
+}
+
+#[test]
+fn aliased_nullable_floats_share_the_export_mask_after_append() {
+    use volas_core::MemoryBudget;
+
+    let values = || {
+        let validity = volas_core::Validity::from_valid_iter(8192, (0..8192).map(|row| row != 2)).unwrap();
+        let mut column = Column::f64_with(vec![1.0; 8192], validity).unwrap();
+        column.append(&Column::na_of(DType::F64, 1).unwrap()).unwrap();
+        column
+    };
+    let first = values();
+    let names = ["first".into(), "second".into()];
+    let mut shared_budget = MemoryBudget::host_default();
+    let mut distinct_budget = MemoryBudget::host_default();
+    let shared = volas_arrow::frame_to_c_stream_in_budget(
+        &names, &[first.clone(), first], 8193, &mut shared_budget,
+    ).unwrap();
+    let distinct = volas_arrow::frame_to_c_stream_in_budget(
+        &names, &[values(), values()], 8193, &mut distinct_budget,
+    ).unwrap();
+    assert!(shared_budget.committed() < distinct_budget.committed());
+    for stream in [shared, distinct] {
+        let frame = unsafe { volas_arrow::import_frame_stream(stream, volas_arrow::ImportOptions::default()) }.unwrap();
+        assert_eq!(frame.height(), 8193);
+        for column in frame.columns() {
+            assert!(column.is_valid(8191) && !column.is_valid(8192));
+        }
+    }
+}
+
+#[test]
+fn export_retains_validity_after_the_source_appends_and_drops() {
     use volas_core::Validity;
 
-    let bools = || {
-        Column::bool_with(vec![true, false], Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap()
-    };
-    let shared = bools();
-    let names = ["first".into(), "alias".into(), "separate".into()];
-    let stream = volas_arrow::frame_to_c_stream_in_budget(&names, &[shared.clone(), shared, bools()], 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let batch = ArrowArrayStreamReader::try_new(stream).unwrap().next().unwrap().unwrap();
-    let bitmaps = |i| {
-        use arrow_array::Array;
-        let array = batch.column(i).as_boolean();
-        (array.values().inner().as_ptr(), array.nulls().unwrap().buffer().as_ptr())
-    };
-    assert_eq!(bitmaps(0), bitmaps(1));
-    assert_ne!(bitmaps(0), bitmaps(2));
+    let validity = Validity::from_valid_iter(65, (0..65).map(|row| row != 2)).unwrap();
+    let mut column = Column::f64_with(vec![1.0; 65], validity).unwrap();
+    let exported = ffi_helpers::column_to_arrow(&column).unwrap();
+    column.append(&Column::na_of(DType::F64, 1).unwrap()).unwrap();
+    drop(column);
+    assert_eq!(exported.len(), 65);
+    assert_eq!(exported.null_count(), 1);
+    assert!(exported.is_null(2) && exported.is_valid(64));
 }
 
 #[test]
@@ -52,21 +110,18 @@ fn c_data_float_export_keeps_values_and_owner() {
 }
 
 #[test]
-fn dense_float_export_does_not_allocate_a_bitmap() {
+fn dense_float_export_space_is_independent_of_row_count() {
     for dtype in [DType::F64, DType::F32] {
-        let c = Column::f64(vec![1.; 100_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
-        assert!(!c.has_nan());
-        let (array, _, bytes) = allocation::measure(|| ffi_helpers::column_to_arrow(&c).unwrap());
-        assert_eq!(array.null_count(), 0);
-        assert!(array.nulls().is_none());
-        assert!(bytes < 1024, "{dtype}: {bytes} bytes");
-        let (direct, calls, bytes) = allocation::measure(|| volas_arrow::column_to_c_data(&c));
-        let (indirect, old_calls, old_bytes) = allocation::measure(|| {
-            arrow_array::ffi::to_ffi(&ffi_helpers::column_to_arrow(&c).unwrap().to_data())
-        });
-        assert!(direct.is_ok() && indirect.is_ok());
-        assert!(calls < old_calls);
-        assert!(bytes < old_bytes);
+        let export = |rows| {
+            let c = Column::f64(vec![1.; rows]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
+            let ((array, schema), _, bytes) = allocation::measure(|| volas_arrow::column_to_c_data(&c).unwrap());
+            let data = unsafe { arrow_array::ffi::from_ffi(array, &schema) }.unwrap();
+            assert_eq!(data.null_count(), 0);
+            assert!(data.nulls().is_none());
+            assert_eq!(data.len(), rows);
+            bytes
+        };
+        assert_eq!(export(1000), export(100_000));
     }
 }
 

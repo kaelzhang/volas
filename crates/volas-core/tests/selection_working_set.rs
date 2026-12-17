@@ -12,7 +12,7 @@ fn scalar_fill_admits_exact_bytes_and_preserves_wide_integers() {
     let prepare = || Selection::new(
         series.data(), Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(&cell),
     ).unwrap();
-    let peak = 3 * size_of::<i64>() as u64;
+    let peak = (3 * size_of::<i64>()) as u64 + volas_core::BUFFER_OWNER_BYTES as u64;
     assert_eq!(prepare().peak_bytes(), u128::from(peak));
     let mut short = MemoryBudget::with_cap(Some(peak - 1));
     assert!(matches!(prepare().execute(&mut short), Err(VolasError::Memory(_))));
@@ -31,7 +31,9 @@ fn drop_missing_admits_positions_data_and_index_together() {
     let data_bytes = 2 * size_of::<i64>();
     let index_bytes = 3 * size_of::<i64>() + 2; // Offsets and UTF-8 payload.
     let positions_bytes = 2 * size_of::<usize>();
-    let peak = (data_bytes + index_bytes + positions_bytes) as u64;
+    let peak = (data_bytes + index_bytes + positions_bytes) as u64
+        + 3 * volas_core::BUFFER_OWNER_BYTES as u64
+        + 184;
     let mut short = MemoryBudget::with_cap(Some(peak - 1));
     assert!(matches!(series.drop_missing(&mut short), Err(VolasError::Memory(_))));
     assert_eq!(short.committed(), 0);

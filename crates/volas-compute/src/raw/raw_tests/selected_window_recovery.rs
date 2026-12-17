@@ -35,8 +35,7 @@ fn squeeze_selected_residuals_respect_workspace_cap() {
     let tight = budget.workspace("selected Squeeze residuals");
     // Both extrema fit under the same headroom before residual admission begins.
     let high_max = crate::raw::kernels::rolling_max_in(bars[0], period, &tight).unwrap();
-    let low_min = crate::raw::kernels::rolling_min_in(bars[1], period,
-        &tight.with_resident(high_max.capacity() as u128 * 8)).unwrap();
+    let low_min = crate::raw::kernels::rolling_min_in(bars[1], period, &tight).unwrap();
     let resident = (high_max.capacity() + low_min.capacity()) as u128 * 8;
     tight.check(len, resident + len as u128 * 8).unwrap();
     drop((high_max, low_min));
@@ -520,7 +519,7 @@ mod operation_counts {
     #[test]
     fn linreg_resume_stays_linear_on_extreme_magnitudes() {
         use crate::{IndicatorCodec, IndicatorKernel};
-        use volas_core::{MaterializationPlan, MemoryBudget};
+        use volas_core::MemoryBudget;
         use crate::Clock;
 
         let a = 2.0_f64.powi(1023);
@@ -538,13 +537,8 @@ mod operation_counts {
             IndicatorKernel::LinearRegression { period: W, line: ind::LinregLine::Value },
             prop_options(),
         ).unwrap();
-        let mut plan = MaterializationPlan::new("linreg resume work", 1);
-        let slot = plan.push_workspace(0, 0);
-        let mut mem = MemoryBudget::host_default();
-        let mut scope = mem.scope();
-        let (admitted, ws) = plan.admit_with_conditional_workspace(&mut scope, slot).unwrap();
-        admitted.finish();
-        scope.commit();
+        let mem = MemoryBudget::host_default();
+        let ws = mem.workspace("linreg resume work");
         let pc = col(&data);
         let (resumed, used) = measure_work(BUDGET, || {
             let mut state = codec.capture(&[&pc], 0, 0..0, &ws).unwrap();

@@ -4,7 +4,7 @@ use volas_core::{
     arith_f64, compare_numeric, kleene, neg_numeric, plan_cast_unbuilt, ArithOp, BinOp, BoolOp,
     CastTarget, CellKey, CmpOp, Column, ColumnView, DType, DatetimeParseErrors, FloatNaNMode,
     MemoryBudget, Operand, Placement, RankMethod, ReductionOptions, Replacement, Scalar,
-    SortOptions, Tz, Validity, ValiditySpec, VolasError,
+    SortOptions, Tz, Validity, VolasError,
 };
 
 #[test]
@@ -198,13 +198,14 @@ fn scalar_negation_preserves_numeric_width_and_checked_overflow() {
 fn comparison_budget_includes_the_bitmap_when_it_must_be_built() {
     let source = Column::f64_with(vec![0.0; 65], Validity::from_valid_iter(65, (0..65).map(|i| i != 64)).unwrap()).unwrap();
     let rhs = Column::f64(vec![0.0]);
-    let mut shared = MemoryBudget::with_cap(Some(65));
+    let cap = 65 + volas_core::BUFFER_OWNER_BYTES as u64;
+    let mut shared = MemoryBudget::with_cap(Some(cap));
     let result = source.compare_in_budget(Operand::Cell { cell: &rhs, reflected: false }, CmpOp::Eq, &mut shared).unwrap();
     assert_eq!(result.validity_mask(true).unwrap(), source.validity_mask(true).unwrap());
-    assert_eq!(shared.committed(), 65);
+    assert_eq!(shared.committed(), u128::from(cap));
 
     let rhs = Column::f64_with(vec![0.0; 65], Validity::from_valid_iter(65, (0..65).map(|i| i != 0)).unwrap()).unwrap();
-    let mut budget = MemoryBudget::with_cap(Some(65));
+    let mut budget = MemoryBudget::with_cap(Some(cap));
     let result = source.compare_in_budget((&rhs).into(), CmpOp::Eq, &mut budget);
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert_eq!(budget.committed(), 0);
@@ -319,7 +320,10 @@ fn datetime_ingest_prices_new_bitmap_and_keeps_dtype_and_range_errors() {
     for source in [Column::f32(vec![1.5, f32::NAN]), Column::f64(vec![1.5, f64::NAN])] {
         let rows = source.len();
         let values_bytes = (rows * size_of::<i64>()) as u64;
-        let peak = u128::from(values_bytes) + (ValiditySpec::Bitmap { rows }).bytes();
+        let peak = u128::from(values_bytes)
+            + (rows.div_ceil(64) as u128 * 8)
+            + 2 * volas_core::BUFFER_OWNER_BYTES
+            + volas_core::VALIDITY_OWNER_BYTES;
         let mut budget = MemoryBudget::host_default();
         assert!(matches!(source.astype_in_budget(target(Raise, Preserve), &mut budget), Err(VolasError::InvalidCastValue(_))));
         assert_eq!(budget.committed(), 0);
@@ -375,39 +379,38 @@ fn keys_normalize_nan_and_zero_independently_of_na() {
 }
 
 #[test]
-fn membership_keys_unify_only_exact_numeric_values() {
-    let flags = Column::bool(vec![false, true]);
-    let small = Column::i32(vec![0, 1]);
-    let narrow = Column::f32(vec![0.0, 1.0, f32::NAN]);
+fn membership_matches_exact_numeric_values_and_preserves_na_and_nan() {
+    use volas_core::{MembershipInput, MembershipValue};
+    let mut budget = MemoryBudget::host_default();
     let wide = Column::f64_with(
         vec![-0.0, 1.0, f64::from_bits(0xfff8_0000_0000_1234), 1.0],
         mask(&[true, true, true, false]),
     ).unwrap();
-    for row in 0..2 {
-        let key = Some(CellKey::Int(row as i64));
-        for column in [&flags, &small, &narrow, &wide] {
-            assert_eq!(column.membership_key(row), key);
-        }
+    let flags = Column::bool(vec![false, true]);
+    let small = Column::i32(vec![0, 1]);
+    let narrow = Column::f32(vec![0.0, 1.0, f32::NAN]);
+    for (source, expected) in [
+        (&flags, [true, true, false, false]),
+        (&small, [true, true, false, false]),
+        (&narrow, [true, true, true, false]),
+    ] {
+        let result = wide.isin_many(&[MembershipInput::Column(source)], &mut budget).unwrap();
+        assert_eq!(result.as_bool().unwrap(), expected);
     }
-    assert_eq!(flags.cell_key(1), Some(CellKey::Bool(true)));
-    assert_eq!(wide.membership_key(2), narrow.membership_key(2));
-    assert_ne!(wide.membership_key(2), wide.membership_key(3));
-    assert_eq!(wide.membership_key(3), None);
+    let missing = [MembershipValue::Scalar(Scalar::NA(DType::F64))];
+    let result = wide.isin_many(&[MembershipInput::Values(&missing)], &mut budget).unwrap();
+    assert_eq!(result.as_bool().unwrap(), [false, false, false, true]);
 
     let large = 1_i64 << 53;
     let ints = Column::i64(vec![large, large + 1, i64::MIN, i64::MAX]);
     let floats = Column::f64(vec![large as f64, i64::MIN as f64, i64::MAX as f64, 0.5, f64::INFINITY]);
-    assert_eq!(ints.membership_key(0), floats.membership_key(0));
-    assert_ne!(ints.membership_key(1), floats.membership_key(0));
-    assert_eq!(ints.membership_key(2), floats.membership_key(1));
-    assert_ne!(ints.membership_key(3), floats.membership_key(2));
-    for row in 2..floats.len() {
-        assert_eq!(floats.membership_key(row), floats.cell_key(row));
-    }
-    let text = Column::str(vec!["1".into()]);
+    let membership = ints.isin_many(&[MembershipInput::Column(&floats)], &mut budget).unwrap();
+    assert_eq!(membership.as_bool().unwrap(), [true, false, true, false]);
+
     let dates = Column::datetime(vec![1]).unwrap();
-    assert_eq!(text.membership_key(0), Some(CellKey::Str("1")));
-    assert_eq!(dates.membership_key(0), Some(CellKey::Datetime(1)));
+    let text = Column::str(vec!["1970-01-01T00:00:00.000000001Z".into()]);
+    assert_eq!(dates.isin_many(&[MembershipInput::Column(&text)], &mut budget).unwrap().as_bool().unwrap(), [true]);
+    assert_eq!(text.isin_many(&[MembershipInput::Column(&text)], &mut budget).unwrap().as_bool().unwrap(), [true]);
 }
 
 #[test]

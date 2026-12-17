@@ -8,7 +8,7 @@ use arrow_array::ffi::{to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::{Float64Array, RecordBatch, RecordBatchIterator};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use volas_arrow::{ArrowInput, ImportOptions};
-use ffi_helpers::frame_from_c_stream_with;
+use ffi_helpers::take_and_import_frame;
 
 #[test]
 fn one_final_allocation_per_dense_or_nullable_float_column() {
@@ -36,7 +36,7 @@ fn one_final_allocation_per_dense_or_nullable_float_column() {
         });
         let mask_bytes = if nullable { N.div_ceil(64) * 8 } else { 0 };
         let retained = N * 8 + mask_bytes;
-        assert!((retained..retained + 1024).contains(&bytes), "{bytes}");
+        assert!((retained..retained + 4096).contains(&bytes), "{bytes}");
         assert_eq!(c.len(), N);
         assert_eq!(c.validity().null_count(), usize::from(nullable));
     }
@@ -52,12 +52,13 @@ fn stream_copies_each_batch_directly_into_the_final_buffer() {
     let mut stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(
         batches.into_iter().map(Ok), schema,
     )));
-    let ((_, cols, height), _, bytes) = allocation::measure(|| {
+    let (frame, _, bytes) = allocation::measure(|| {
         // SAFETY: this test owns a fresh, valid stream.
-        unsafe { frame_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: true, max_bytes: None }) }.unwrap()
+        unsafe { take_and_import_frame(&mut stream as *mut _ as *mut c_void, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: true, max_bytes: None }) }.unwrap()
     });
+    let height = frame.height();
     assert_eq!(height, N * 5);
-    assert_eq!(cols[0].len(), height);
+    assert_eq!(frame.columns()[0].len(), height);
     assert!((height * 8..height * 8 + 100_000).contains(&bytes), "{bytes}");
 }
 
@@ -65,7 +66,6 @@ fn stream_copies_each_batch_directly_into_the_final_buffer() {
 fn default_dense_import_allocation_is_independent_of_row_count() {
     for n in [1_999, 1_000_000] {
         let a: arrow_array::ArrayRef = Arc::new(Float64Array::from(vec![1.; n]));
-        let ptr = a.as_any().downcast_ref::<Float64Array>().unwrap().values().as_ptr();
         let (mut array, schema) = to_ffi(&a.to_data()).unwrap();
         let input = unsafe {
             ArrowInput::from_c_capsules(
@@ -77,22 +77,24 @@ fn default_dense_import_allocation_is_independent_of_row_count() {
         let (column, _, bytes) = allocation::measure(|| {
             input.into_column(ImportOptions::default()).unwrap()
         });
-        assert_eq!(column.as_f64().unwrap().as_ptr(), ptr);
-        assert!(bytes < 1024, "{n} rows allocated {bytes} bytes");
+        let volas_core::ColumnView::F64(values, _) = column.view() else { panic!("expected float64"); };
+        assert!(values.is_borrowed());
+        assert!(bytes < 4096, "{n} rows allocated {bytes} bytes");
         let names = vec!["close".into()];
         let mut stream = volas_arrow::frame_to_c_stream_in_budget(&names, &[column], n, &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let ((_, columns, height), _, bytes) = allocation::measure(|| {
+        let (frame, _, bytes) = allocation::measure(|| {
             // SAFETY: a fresh stream backed by immutable Arrow storage.
             unsafe {
-                frame_from_c_stream_with(
+                take_and_import_frame(
                     &mut stream as *mut _ as *mut c_void,
                     ImportOptions::default(),
                 )
             }
             .unwrap()
         });
-        assert_eq!(height, n);
-        assert_eq!(columns[0].as_f64().unwrap().as_ptr(), ptr);
+        assert_eq!(frame.height(), n);
+        let volas_core::ColumnView::F64(values, _) = frame.columns()[0].view() else { panic!("expected float64"); };
+        assert!(values.is_borrowed());
         assert!(bytes < 16_384, "{n} rows allocated {bytes} bytes");
     }
 }

@@ -2,7 +2,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use volas_core::{Column, DataFrame};
-use volas_directive::{live::LiveFrame, parse, PreparedCache};
+use volas_directive::{live::LiveFrame, parse};
 
 struct Counter;
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -58,11 +58,10 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
     let mut budget = volas_core::MemoryBudget::host_default();
     let mut frame = LiveFrame::new(df.slice_data(0, height - 2).unwrap()).unwrap();
     let node = volas_directive::bind_frame(&parse(d).unwrap(), &|name| frame.frame().has_column(name)).unwrap();
-    PreparedCache::prepare_in(&frame, &node, d, 0, Default::default(), &mut budget).unwrap().publish_in(&mut frame, &mut budget).unwrap();
+    frame.install_computed(d, node.clone(), Default::default(), &mut budget).unwrap();
     frame.append_rows(&df.slice_data(height - 2, height - 1).unwrap(), &mut budget).unwrap();
-    let (published, result) = frame.refresh_cached_reporting(Some(d), &mut budget);
-    result.unwrap();
-    assert!(published);
+    let outcome = frame.refresh_cached(Some(d), &mut budget).unwrap();
+    assert!(outcome.changed);
     let mut same_budget = (!fresh_caller).then_some(budget);
     let incoming = df.slice_data(height - 1, height).unwrap();
     let expected = volas_directive::execute(&df, &node, Default::default()).unwrap();
@@ -77,10 +76,9 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
         } else {
             &mut volas_core::MemoryBudget::host_default()
         };
-        let (published, result) = frame.refresh_cached_reporting(Some(d), step_budget);
+        let outcome = frame.refresh_cached(Some(d), step_budget).unwrap();
         ENABLED.store(false, Ordering::Relaxed);
-        result.unwrap();
-        assert!(published, "{d}");
+        assert!(outcome.changed, "{d}");
         let value = frame.frame().column(d).unwrap().slice(height - 1, height).unwrap();
         assert!(value.equals(&expected.slice(height - 1, height).unwrap()), "{d}");
     }

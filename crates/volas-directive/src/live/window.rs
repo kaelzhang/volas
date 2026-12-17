@@ -6,13 +6,15 @@ use volas_compute::IndicatorOptions;
 use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
 
 use super::history::History;
-use super::LiveFrame;
+use super::{
+    BoundRejection, BoundRejectionKind, BoundedError, DeclarableConflict,
+    DeclarableConflictKind, LiveFrame, ServiceError,
+};
 use crate::types::Ast;
 
 /// A bounded frame's retention configuration.
-#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WindowState {
+pub(crate) struct WindowState {
     /// The output window M — the logical row count once warmed.
     window: usize,
     /// The hidden margin (`max_lookback`), shared by evaluation and continuation.
@@ -171,6 +173,7 @@ impl WindowState {
     }
 
     /// The window and its margin, `window + lookback` rows.
+    #[allow(dead_code)]
     #[inline]
     pub fn window_and_margin(&self) -> usize {
         self.window + self.lookback
@@ -194,6 +197,7 @@ impl WindowState {
     }
 
     /// Validate a restored window state against the frame's height and cached columns.
+    #[allow(dead_code)]
     pub fn admit_restored<'a>(
         &self,
         height: usize,
@@ -236,21 +240,6 @@ fn origin_overflow(origin: usize, height: usize) -> VolasError {
 #[inline(never)]
 fn carried_origin_overflow(origin: usize, height: usize) -> VolasError {
     VolasError::Overflow(format!("{height} rows at position {origin} exceed the float64-exact absolute row limit (2^53)"))
-}
-
-#[cold]
-#[inline(never)]
-fn kept_margin_error(text: &str, kept: usize, required: usize) -> VolasError {
-    VolasError::Value(format!(
-        "cannot keep '{text}' on a windowed frame with lookback={kept}: it reads {required} \
-         rows before each row. Declare it in the window lookback, or drop the column first."
-    ))
-}
-
-#[cold]
-#[inline(never)]
-fn missing_directive_declaration() -> VolasError {
-    VolasError::Value("non-default indicator options require a declared directive".into())
 }
 
 /// Lookback configuration for a bounded [`LiveFrame`]: either an explicit
@@ -340,152 +329,6 @@ impl BoundedOptions {
     }
 }
 
-/// Structured cause of a [`BoundRejection`].
-#[doc(hidden)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BoundRejectionKind {
-    WindowLookback { required: usize, kept: usize },
-    Accumulating,
-    Counted,
-    Recursive { capacity: usize },
-}
-
-/// Structured reason why a directive cannot be computed on-demand on a bounded [`LiveFrame`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BoundRejection {
-    /// Original directive text as requested by the caller.
-    pub text: String,
-    /// Structured reason the directive exceeds the bounded frame's policy.
-    pub kind: BoundRejectionKind,
-    /// Canonical directive spelling.
-    pub canonical: String,
-    /// Whether the directive is already materialized as a computed column on the frame.
-    pub is_declared: bool,
-    /// The frame's logical output window length.
-    pub window: usize,
-}
-
-impl BoundRejectionKind {
-    /// The common domain reason, before an entry point adds its calling syntax.
-    #[doc(hidden)]
-    pub fn reason(&self) -> std::borrow::Cow<'static, str> {
-        match *self {
-            Self::WindowLookback { required, kept } => format!(
-                "it reads {required} rows before each row, more than the {kept} rows kept"
-            ).into(),
-            Self::Accumulating => "it carries a running accumulator (a class-2 directive)".into(),
-            Self::Counted => "it counts a run of rows (a class-3 directive)".into(),
-            Self::Recursive { capacity } => format!(
-                "each of its values depends on every row before it, and the frame keeps only its \
-                 last {capacity} rows"
-            ).into(),
-        }
-    }
-}
-
-impl From<BoundRejection> for VolasError {
-    fn from(rejection: BoundRejection) -> Self {
-        let reason = rejection.kind.reason();
-        if rejection.is_declared {
-            VolasError::Value(format!(
-                "cannot compute '{}' from this windowed frame's rows: {reason}. It is declared — \
-                 read its column '{}'.",
-                rejection.text, rejection.canonical
-            ))
-        } else {
-            VolasError::Value(format!(
-                "cannot compute '{}' on this windowed frame: {reason}. Declare it when constructing \
-                 the frame, or compute it on an unbounded frame.",
-                rejection.text
-            ))
-        }
-    }
-}
-
-/// Structured conflict when a declared directive's canonical column name collides with
-/// a physical data column (either by exact name or shared directive identity).
-#[doc(hidden)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeclarableConflict {
-    pub text: String,
-    pub canonical: String,
-    pub data_column: String,
-    pub kind: DeclarableConflictKind,
-}
-
-/// How the physical label collides with the declaration.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeclarableConflictKind {
-    ExactName,
-    SharedDirectiveIdentity,
-}
-
-impl From<DeclarableConflict> for VolasError {
-    fn from(conflict: DeclarableConflict) -> Self {
-        if conflict.kind == DeclarableConflictKind::ExactName {
-            VolasError::Value(format!(
-                "cannot declare '{}': its column name '{}' is a data column of this frame. \
-                 Rename the data column or declare another directive.",
-                conflict.text, conflict.canonical
-            ))
-        } else {
-            VolasError::Value(format!(
-                "cannot declare '{}': its column name '{}' shares directive identity with data \
-                 column '{}' of this frame. Rename the data column or declare another directive.",
-                conflict.text, conflict.canonical, conflict.data_column
-            ))
-        }
-    }
-}
-
-/// Structured domain error returned by bounded-frame construction (`into_bounded` / `bounded_with`),
-/// allowing language bindings to format binding-specific hints while keeping `volas-directive`
-/// language-neutral.
-#[doc(hidden)]
-#[derive(Debug)]
-pub enum BoundedError {
-    EmptyDirectives,
-    DeclarableConflict(DeclarableConflict),
-    KeptMarginExceeded {
-        text: String,
-        kept: usize,
-        required: usize,
-    },
-    MissingDirectiveDeclaration,
-    Core(VolasError),
-}
-
-impl From<VolasError> for BoundedError {
-    fn from(err: VolasError) -> Self {
-        Self::Core(err)
-    }
-}
-
-impl From<DeclarableConflict> for BoundedError {
-    fn from(conflict: DeclarableConflict) -> Self {
-        Self::DeclarableConflict(conflict)
-    }
-}
-
-impl From<BoundedError> for VolasError {
-    fn from(err: BoundedError) -> Self {
-        match err {
-            BoundedError::EmptyDirectives => VolasError::Value(
-                "window lookback directives must not be empty".into(),
-            ),
-            BoundedError::DeclarableConflict(conflict) => conflict.into(),
-            BoundedError::KeptMarginExceeded {
-                text,
-                kept,
-                required,
-            } => kept_margin_error(&text, kept, required),
-            BoundedError::MissingDirectiveDeclaration => missing_directive_declaration(),
-            BoundedError::Core(err) => err,
-        }
-    }
-}
-
 impl LiveFrame {
     /// Construct a bounded [`LiveFrame`] that keeps the last `window` logical rows
     /// plus the hidden lookback margin derived from `declared`. Commits the resulting
@@ -551,12 +394,12 @@ impl LiveFrame {
         reservation: Option<volas_core::materialization::MemoryReservation>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, BoundedError> {
-        self.adopt_reservation(reservation, budget)?;
+        drop(reservation);
         self.install_window_structured(state, budget)?;
         let mut nodes = Vec::with_capacity(declared.len());
         for text in &declared {
             let parsed = crate::parse(text)?;
-            let node = super::bind_live_frame(&self, &parsed)?;
+            let node = super::bind_live_frame(&self, &parsed).map_err(ServiceError::execution)?;
             if matches!(node.node(), crate::types::Node::Data(_)) {
                 continue;
             }
@@ -574,10 +417,7 @@ impl LiveFrame {
             if self.is_computed(canonical) {
                 self.require_cached_options(canonical, options)?;
             } else {
-                let prepared = budget.transient(|scope| {
-                    crate::PreparedCache::prepare_declaration_in(&self, node, canonical, options, scope)
-                })?;
-                self.cache_prepared_in(prepared, budget)?;
+                self.install_computed(canonical, node.clone(), options, budget)?;
             }
             self.declare_window_column(canonical.clone());
         }
@@ -615,20 +455,36 @@ impl LiveFrame {
                 state.check_kept_structured(directive, name)?;
             }
         }
-        let (candidate, ()) = self.stage_mutation_in(budget, |frame, scope| {
-            let staged = frame.stage_carried_checkpoints(scope)?;
-            frame.commit_carried_checkpoints(staged)?;
-            frame.set_window(state);
-            Ok(())
-        })?;
-        self.commit_staged_candidate(candidate, None, budget)?;
+        let mut scope = budget.scope();
+        let mut tx = super::transaction::FrameTransaction::begin(self, &mut scope)?;
+        let candidate = tx.candidate_mut();
+        let retained_start = candidate.retained_start();
+        for meta in candidate.computed.values_mut() {
+            if meta.checkpoint.is_none()
+                && meta.lost.is_none()
+                && meta.since < retained_start
+            {
+                if let (Some(st), Some(binding)) = (&meta.state, &meta.state_binding) {
+                    if candidate.source.proves_binding(binding) {
+                        if let Ok(cp) =
+                            super::Checkpoint::with_state(binding.clone(), std::sync::Arc::clone(st))
+                        {
+                            meta.checkpoint = Some(std::sync::Arc::new(cp));
+                        }
+                    }
+                }
+            }
+        }
+        candidate.set_window(state);
+        let _ = tx.publish();
+        scope.commit();
         Ok(())
     }
 
     /// Install a bounded [`WindowState`], verify every already-cached computed column fits
-    /// within its lookback margin, and seed checkpoints for carried states within `budget`.
-    #[doc(hidden)]
-    pub fn install_window(&mut self, state: WindowState, budget: &mut MemoryBudget) -> Result<()> {
+    /// within its lookback margin.
+    #[allow(dead_code)]
+    pub(crate) fn install_window(&mut self, state: WindowState, budget: &mut MemoryBudget) -> Result<()> {
         self.install_window_structured(state, budget)
             .map_err(VolasError::from)
     }
@@ -677,75 +533,6 @@ impl LiveFrame {
         })
     }
 
-    /// Find an execution input that proves the first visible value. Try the
-    /// physical frame first and materialize older retained rows only if needed.
-    pub(crate) fn visible_execution_input(
-        &self,
-        node: &Ast,
-        options: IndicatorOptions,
-        budget: &mut volas_core::materialization::BudgetScope<'_>,
-    ) -> Result<(Option<Self>, usize)> {
-        if self.window.is_none() || self.height() == 0 {
-            return Ok((None, 0));
-        }
-        let (visible, _) = self.logical_range();
-        let start = self.visible_suffix_start(node, visible, options, budget)?;
-        if start != 0 || self.origin == 0 {
-            return Ok((None, start));
-        }
-        if let (Some(lead), crate::types::Node::Command(cmd)) = (&self.lead, node.node()) {
-            let slots = cmd.args.spec.read_slots_range();
-            if slots.len() == 1 && crate::lookback::history(node) == History::Window {
-                let name = match crate::exec::operand(&cmd.series, slots.start) {
-                    Some(crate::types::Node::Data(name)) => Some(name.as_str()),
-                    None => Some(cmd.args.spec.series[slots.start]),
-                    _ => None,
-                };
-                // A name added since the retained input schema was recorded
-                // has no earlier observations in that history.
-                if name.is_some_and(|name| !lead.recorded_name(name)) {
-                    return Ok((None, 0));
-                }
-            }
-        }
-        let exact = |input: &Self, offset, budget: &mut MemoryBudget| {
-            crate::exec_resume::window_context::window_context_is_exact(
-                input.frame(), node, (input.origin(), visible + offset, 0),
-                options, 0, budget,
-            )
-        };
-        if exact(self, 0, budget)? {
-            return Ok((None, 0));
-        }
-        if self.lead_rows() != 0 {
-            let led = self.led_in(self, self.lead_rows(), budget)?;
-            let offset = self.origin() - led.origin();
-            let start = led.visible_suffix_start(node, visible + offset, options, budget)?;
-            if start != 0 || led.origin() == 0 || exact(&led, offset, budget)? {
-                return Ok((Some(led), start));
-            }
-        }
-        Err(crate::exec_resume::window_context::missing_observation_history(&crate::stringify(node)))
-    }
-
-    /// Start a finite evaluation at the most recent complete physical warm-up.
-    /// Gapped windows can still request older rows from the normal lead owner.
-    pub(crate) fn visible_suffix_start(
-        &self, node: &Ast, visible: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
-    ) -> Result<usize> {
-        let reach = crate::lookback::reach(node);
-        if reach.history != crate::spec::History::Window {
-            return Ok(0);
-        }
-        let start = visible.saturating_sub(reach.lookback);
-        if start != 0 && crate::exec_resume::window_context::retained_prefix_is_exact(
-            self.frame(), node, self.origin(), start..visible, 0, options, budget,
-        )? {
-            return Ok(start);
-        }
-        Ok(0)
-    }
-
     /// Prepare a whole-column assignment over visible rows, returning the physical column
     /// and the number of leading hidden-margin rows whose raw history is preserved.
     ///
@@ -777,7 +564,7 @@ impl LiveFrame {
             )));
         }
         let mut input = budget.scope();
-        self.admit_column_input(&values, &mut input)?;
+        values.admit_storage_in(&mut input)?;
         let budget = &mut *input;
         let dtype = values.dtype();
         let hidden_msg = || {
@@ -788,8 +575,7 @@ impl LiveFrame {
         };
         let (mut col, protected_rows) = match self.frame.column(name) {
             Ok(old) => {
-                let workspace = budget.workspace("visible column history");
-                let hidden = crate::exec::slice_operand(old, 0, start, &workspace)?;
+                let hidden = crate::exec::slice_operand(old, 0, start, budget)?;
                 let kept = hidden
                     .convert_lossless(dtype, budget)
                     .map_err(|error| match error {
@@ -797,7 +583,12 @@ impl LiveFrame {
                         _ => error.with_message(hidden_msg()),
                     })?;
                 let preserves_raw = if hidden.dtype().is_numeric() && kept.dtype().is_numeric() {
-                    if !super::computed::same_indicator_f64_prefix(&hidden, &kept, start) {
+                    let same_prefix = (0..start).all(|i| {
+                        hidden.is_valid(i) == kept.is_valid(i)
+                            && (!hidden.is_valid(i)
+                                || hidden.get_f64(i).to_bits() == kept.get_f64(i).to_bits())
+                    });
+                    if !same_prefix {
                         return Err(VolasError::PrecisionLoss(hidden_msg()));
                     }
                     !self.is_computed(name)

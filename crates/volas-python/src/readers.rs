@@ -4,9 +4,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyString};
 
 use volas_core::{FloatNaNMode, MemoryBudget, Tz};
-use volas_io::DateParse;
+use volas_io::{CsvIndexOptions, CsvIndexSelector, CsvReadSelection, DateParse};
 
-use crate::convert::norm_idx;
 use crate::errors::pyerr;
 use crate::frame::PyDataFrame;
 use crate::sequence::string_items_in_budget;
@@ -189,24 +188,20 @@ pub fn read_csv(
         keep_default_na,
         nan_to_na: crate::reduction::nan_mode(nan_to_na).unwrap_or(FloatNaNMode::Preserve),
     };
-    let table = py.detach(|| volas_io::read_csv_table_in(&path, &opts, budget).map_err(pyerr))?;
-
-    let index = match &index_col {
-        Some(IndexColArg::Name(name)) => Some(volas_io::CsvIndex::Name(name)),
-        Some(IndexColArg::Position(i)) => {
-            Some(volas_io::CsvIndex::Position(norm_idx(*i, table.names().len())?))
-        }
-        None => None,
-    };
-    // Index-specific epoch or timezone settings take precedence over parse_dates.
-    let index_parse = index.as_ref().filter(|_| tzv.is_some() || date_unit.is_some()).map(|_| {
-        match epoch_unit {
-            Some(unit) => DateParse::Epoch(unit),
-            None => DateParse::Text(tzv.clone().unwrap_or_default()),
-        }
+    let index = index_col.as_ref().map(|col| {
+        let selector = match col {
+            IndexColArg::Name(name) => CsvIndexSelector::Name(name),
+            IndexColArg::Position(pos) => CsvIndexSelector::Position(*pos),
+        };
+        let parse = match epoch_unit {
+            Some(unit) => Some(DateParse::Epoch(unit)),
+            None => tzv.as_ref().map(|tz| DateParse::Text(tz.clone())),
+        };
+        CsvIndexOptions { selector, tz: tzv.clone().unwrap_or_default(), parse }
     });
-    let index = index.map(|pos| (pos, tzv.unwrap_or_default()));
-    let frame = py.detach(|| table.into_frame_with_index(&dates, index, index_parse.as_ref()).map_err(pyerr))?;
+    let selection = CsvReadSelection { dates: &dates, index };
+    let frame = py.detach(|| volas_io::read_csv_path_in(&path, &opts, selection, &mut budget))
+        .map_err(pyerr)?;
     PyDataFrame::plain(frame)
 }
 

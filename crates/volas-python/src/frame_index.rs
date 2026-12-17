@@ -18,7 +18,6 @@ use crate::frame_row::PyRow;
 use crate::scalar::parse_label;
 use crate::series::PySeries;
 use crate::series_support::{bool_mask_key, require_aligned};
-use volas_directive::live::{Derivation, TfDerivation};
 
 mod label_bounds;
 pub(crate) use label_bounds::{label_rows, loc_positions};
@@ -42,7 +41,7 @@ fn column_bool_mask(
         for name in names {
             labels.push(name);
         }
-        let index = Index::new_in_budget(None, IndexKind::Str(labels.finish()), &scope).map_err(pyerr)?;
+        let index = Index::new_in_budget(None, IndexKind::Str(labels.finish()), &mut scope).map_err(pyerr)?;
         scope.commit();
         Ok(std::borrow::Cow::Owned(index))
     })
@@ -529,14 +528,6 @@ fn select_2d(
                     "selected column names",
                 ).map_err(pyerr)?;
             }
-            let contiguous_plain = sel.selection().contiguous_range()
-                .filter(|_| !pf.inner.has_computed() && pf.tf.is_none());
-            if let Some((first, end)) = contiguous_plain {
-                let projected = pf.derive_transformed_in(TfDerivation::Project, &mut scope, |budget| {
-                    df.project_in_budget(&names, start + first, start + end, budget).map_err(pyerr)
-                })?;
-                return Ok(Py::new(py, projected)?.into_any());
-            }
             let rows = pf.derive_rows_in(view, &sel, &mut scope)?;
             drop(sel);
             if let Some(cached) = names
@@ -545,10 +536,13 @@ fn select_2d(
             {
                 return Err(uncarried_cached(cached));
             }
-            let inner = rows.inner.into_projection(&names, &mut scope).map_err(pyerr)?;
-            let result = PyDataFrame::derive_frame_in(
-                inner, Derivation::NewSeries, rows.tf.as_deref(), TfDerivation::Project, &mut scope,
-            )?;
+            let role = "Python projection selectors";
+            let _selectors = scope.workspace(role)
+                .reserve(names.len(), names.len() as u128 * size_of::<&str>() as u128).map_err(pyerr)?;
+            let mut refs = volas_core::reserve_rows(names.len(), role).map_err(pyerr)?;
+            refs.extend(names.iter().map(String::as_str));
+            let inner = rows.inner.project_columns(&refs, &mut scope).map_err(crate::errors::service_pyerr)?;
+            let result = PyDataFrame::from_live(inner);
             Ok(Py::new(py, result)?.into_any())
         }
     }

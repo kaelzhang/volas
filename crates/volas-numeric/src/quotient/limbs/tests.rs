@@ -165,11 +165,11 @@ fn rolling_limb_rationals_refusal_preserves_state_on_add_and_remove() {
     let add_peak = probe.peak_bytes() - add_live;
 
     for limit in (0..add_peak).step_by(8) {
-        let tight = SpillBudget::new(1 << 20);
+        let (tight, account) = crate::partials::spill_account::allowance(1 << 20);
         let mut r = RollingLimbRationals::<1>::with_budget(&tight);
         r.try_add(&r1, [1]).unwrap();
         let resident = tight.live_bytes();
-        tight.set_limit(resident + limit).unwrap();
+        account.set_cap(resident + limit);
         if r.try_add(&r2, [1]).is_err() {
             assert_eq!(tight.live_bytes(), resident);
             let after_val = r.try_value(0, &ample).unwrap();
@@ -202,12 +202,12 @@ fn rolling_limb_rationals_refusal_preserves_state_on_add_and_remove() {
     let rm_peak = probe_rm.peak_bytes() - rm_live;
 
     for limit in (0..rm_peak).step_by(8) {
-        let tight = SpillBudget::new(1 << 20);
+        let (tight, account) = crate::partials::spill_account::allowance(1 << 20);
         let mut r = RollingLimbRationals::<1>::with_budget(&tight);
         r.try_add(&r1, [1]).unwrap();
         r.try_add(&r2, [1]).unwrap();
         let resident = tight.live_bytes();
-        tight.set_limit(resident + limit).unwrap();
+        account.set_cap(resident + limit);
         if r.try_remove(&r1, [1]).is_err() {
             assert_eq!(tight.live_bytes(), resident);
             let after = r.try_value(0, &ample).unwrap().try_round(&ample).unwrap();

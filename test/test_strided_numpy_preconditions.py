@@ -79,16 +79,16 @@ def test_unpickle_rejects_stride_overflow_in_datetime_index() -> None:
 def test_unpickle_rejects_stride_overflow_in_column_payload() -> None:
     # Single-column payload rejection.
     state = volas.DataFrame({"a": [1, 2, 3]}).__reduce__()[1][0]
-    kind, _values, valid = state["columns"][0]
-    state["columns"][0] = (kind, _overflowing_i64_array(), valid)
+    name, (kind, _values, valid) = state["columns"][0]
+    state["columns"][0] = (name, (kind, _overflowing_i64_array(), valid))
     with pytest.raises(ValueError, match=f"^{NUMPY_STRIDE_MSG}$"):
         volas_rs._unpickle(state)
 
     # Phase-1 admission must reject column 0's overflowing stride before inspecting column 1.
     two_col = volas.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]}).__reduce__()[1][0]
-    kind0, _values0, valid0 = two_col["columns"][0]
-    two_col["columns"][0] = (kind0, _overflowing_i64_array(), valid0)
-    two_col["columns"][1] = ("bogus_dtype", np.array([4, 5, 6], dtype=np.int64), None)
+    name0, (kind0, _values0, valid0) = two_col["columns"][0]
+    two_col["columns"][0] = (name0, (kind0, _overflowing_i64_array(), valid0))
+    two_col["columns"][1] = ("b", ("bogus_dtype", np.array([4, 5, 6], dtype=np.int64), None))
     with pytest.raises(ValueError, match=f"^{NUMPY_STRIDE_MSG}$"):
         volas_rs._unpickle(two_col)
 
@@ -97,9 +97,9 @@ def test_unpickle_rejects_stride_overflow_in_datetime_column() -> None:
     _assert_unpickle_raises_in_subprocess(
         'ts = np.array([10, 20, 30], dtype="datetime64[ns]")\n'
         'state = volas.DataFrame({"ts": ts, "b": [1, 2, 3]}).__reduce__()[1][0]\n'
-        'kind, _values, valid = state["columns"][0]\n'
-        'state["columns"][0] = (kind, _overflowing_i64_array(), valid)\n'
-        'state["columns"][1] = ("bogus_dtype", np.array([1, 2, 3], dtype=np.int64), None)',
+        'name, (kind, _values, valid) = state["columns"][0]\n'
+        'state["columns"][0] = (name, (kind, _overflowing_i64_array(), valid))\n'
+        'state["columns"][1] = ("b", ("bogus_dtype", np.array([1, 2, 3], dtype=np.int64), None))',
         NUMPY_STRIDE_MSG,
     )
 
@@ -183,10 +183,10 @@ def test_strided_and_reversed_ndarray_and_unpickle_roundtrip() -> None:
     assert df["x"].to_list() == [60, 40, 20]
     assert df["flag"].to_list() == [False, True, False]
 
-    state = volas.DataFrame({"a": [1, 2, 3]}, index=[100, 200, 300]).__reduce__()[1][0]
+    state = volas.DataFrame({"a": [60, 40, 20]}, index=[100, 200, 300]).__reduce__()[1][0]
     state["index"]["labels"] = np.array([300, 200, 100], dtype=">i8")[::-1]
-    kind, _values, valid = state["columns"][0]
-    state["columns"][0] = (kind, arr, valid)
+    name, (kind, _values, valid) = state["columns"][0]
+    state["columns"][0] = (name, (kind, arr, valid))
     restored = volas_rs._unpickle(state)
     assert restored.index.tolist() == [100, 200, 300]
     assert restored["a"].to_list() == [60, 40, 20]

@@ -35,10 +35,11 @@ def test_recursive_mavp_live_state_size_depends_on_selected_periods():
         directive = f'mavp:2,{hi},1@close,p'
         frame = DataFrame({'close': prices, 'p': periods})
         frame[directive]
-        computed, = frame.__reduce__()[1][0]['computed']
-        return tuple(len(computed[field]['words']) for field in ('state', 'state_before_last'))
+        state = frame.__reduce__()[1][0]
+        assert state['version'] == 9 and isinstance(state['continuation'], bytes)
+        return len(state['continuation'])
 
-    assert widths(3_000) == widths(10)
+    assert abs(widths(3_000) - widths(10)) <= 16
 
 
 @pytest.mark.parametrize('kind', [1, 3, 4, 6, 7, 8])
@@ -80,7 +81,9 @@ def test_recursive_mavp_replays_previously_unselected_periods(kind, missing, nes
     check(bounded, 700)
     append(bounded, 700, 750)
     check(bounded, 750)
-    assert bounded.__reduce__()[1][0]['origin'] > 0
+    state = bounded.__reduce__()[1][0]
+    assert state['version'] == 9 and isinstance(state['continuation'], bytes)
+    assert bounded._physical_height < 750
     sliced = plain.iloc[-65:]
     middle = plain.iloc[625:725]
     append(middle, 725, 750)

@@ -4,33 +4,9 @@
 //! so both rolling and expanding windows stay `O(n)` under extreme magnitudes
 //! and spikes without per-window rescans.
 
-use super::win_start;
-use volas_numeric::window::{SlidingSumState, UnanchoredVariance};
+use volas_numeric::window::SlidingSumState;
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
-
-/// The present rows of the window ending at `i`.
-fn present(at: &impl Fn(usize) -> f64, window: usize, i: usize) -> impl DoubleEndedIterator<Item = f64> + Clone + '_ {
-    (win_start(i, window)..=i).map(at).filter(|&x| !crate::missing::is_nan(x))
-}
-
-/// Whether the present values of the window ending at `i` are constant.
-#[cold]
-#[inline(never)]
-pub(super) fn is_constant_window(
-    at: &impl Fn(usize) -> f64,
-    window: usize,
-    i: usize,
-    run: &mut volas_numeric::window::FlatRun,
-) -> bool {
-    let start = win_start(i, window);
-    let newest = present(at, window, i).next_back().unwrap_or(f64::NAN);
-    let same = |j: usize| {
-        let value = at(j);
-        crate::missing::is_nan(value) || value == newest
-    };
-    run.window(i, start, newest, same)
-}
 
 /// Finish a rolling / expanding `sum` pass from `start_i` in amortized `O(n)`.
 #[cold]
@@ -77,55 +53,6 @@ pub(super) fn finish_mean(
         } else {
             f64::NAN
         });
-    }
-    Ok(())
-}
-
-/// Finish a rolling / expanding `var` / `std` / `sem` pass from `start_i` in
-/// amortized `O(n)` using [`UnanchoredVariance`].
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn finish_var(
-    (n, at): (usize, &impl Fn(usize) -> f64),
-    window: usize,
-    min_periods: usize,
-    (ddof, degree): (usize, u8),
-    start_i: usize,
-    read: &impl Fn(f64, usize) -> f64,
-    out: &mut Vec<f64>,
-    budget: &SpillBudget,
-) -> Result<(), SpillExhausted> {
-    let mut run = volas_numeric::window::FlatRun::default();
-    let mut amort = UnanchoredVariance::with_budget(budget);
-    let mut last_present = f64::NAN;
-    for i in start_i..n {
-        let value = at(i);
-        if !crate::missing::is_nan(value) {
-            last_present = value;
-        } else if last_present.is_nan() {
-            last_present = present(at, window, i).next_back().unwrap_or(f64::NAN);
-        }
-        amort.try_advance(i, window, n, at)?;
-        let count = amort.count();
-        if count < min_periods {
-            out.push(f64::NAN);
-            continue;
-        }
-        let start = win_start(i, window);
-        let newest = last_present;
-        let same = |j: usize| {
-            let value = at(j);
-            crate::missing::is_nan(value) || value == newest
-        };
-        if run.window(i, start, newest, same) {
-            out.push(read(0.0, count));
-            continue;
-        }
-        out.push(crate::raw::kernels::read_variance_statistic(
-            &[volas_numeric::exact::Csum::from_parts(0.0, 0.0, false); 3], count, ddof, degree, read,
-            || amort.try_moment(),
-        )?);
     }
     Ok(())
 }

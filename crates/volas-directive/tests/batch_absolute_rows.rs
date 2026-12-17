@@ -1,12 +1,61 @@
-#[path = "support/checkpoints.rs"]
-mod checkpoints;
-
-#[path = "support/session.rs"]
-mod session;
-use session::TestFrameExecution;
-use volas_core::{Column, DataFrame, NanPolicy, Validity, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, Validity, VolasError};
 use volas_compute::IndicatorOptions;
-use volas_directive::{live::LiveFrame, parse};
+use volas_directive::{live::LiveFrame, parse, stringify, Ast, ServiceError};
+
+fn with_origin(raw: DataFrame, origin: usize) -> LiveFrame {
+    let mut budget = MemoryBudget::host_default();
+    let mut cols = Vec::with_capacity(raw.width());
+    for col in raw.columns() {
+        let joined = Column::join_segments_in(
+            &[
+                volas_core::column::ColumnSegment::Missing(origin),
+                volas_core::column::ColumnSegment::Slice(col, 0..col.len()),
+            ],
+            &mut budget,
+        )
+        .unwrap();
+        cols.push(joined);
+    }
+    let full = DataFrame::new(raw.names().to_vec(), cols, None).unwrap();
+    let live = LiveFrame::new(full).unwrap();
+    live.slice_rows(origin, origin + raw.height(), &mut budget).unwrap()
+}
+
+trait TestFrameExecution {
+    fn execute_from(
+        &self,
+        _frame: &DataFrame,
+        _offset: usize,
+        node: &Ast,
+        options: IndicatorOptions,
+        _extra: usize,
+    ) -> volas_core::Result<Column>;
+}
+
+impl TestFrameExecution for LiveFrame {
+    fn execute_from(
+        &self,
+        _frame: &DataFrame,
+        _offset: usize,
+        node: &Ast,
+        options: IndicatorOptions,
+        _extra: usize,
+    ) -> volas_core::Result<Column> {
+        let mut budget = MemoryBudget::host_default();
+        let mut live = self.slice_rows(0, self.height(), &mut budget).unwrap();
+        let req = stringify(node);
+        live.with_series(
+            &req,
+            Some(options),
+            &mut budget,
+            |err| match err {
+                ServiceError::Core(e) => e,
+                other => VolasError::Value(other.to_string()),
+            },
+            |series, _| Ok(series.data().clone()),
+        )
+    }
+}
 
 const ORIGIN: usize = 400;
 const BAD: usize = 120;
@@ -20,7 +69,7 @@ fn frame(column: impl Fn() -> Column) -> LiveFrame {
         None,
     )
     .unwrap();
-    checkpoints::with_origin(raw, ORIGIN)
+    with_origin(raw, ORIGIN)
 }
 
 #[test]
@@ -422,7 +471,7 @@ fn mavp_reports_the_absolute_row_of_an_invalid_period_operand() {
         None,
     )
     .unwrap();
-    let data = checkpoints::with_origin(raw, ORIGIN);
+    let data = with_origin(raw, ORIGIN);
     let expected = format!(" at row {}", ORIGIN + BAD);
     let options = IndicatorOptions {
         nan_policy: NanPolicy::Raise,

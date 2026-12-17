@@ -112,14 +112,8 @@ fn wide_stage_marked_pass_past_host_memory_declines_without_aborting() {
     let smi_cols = [Column::f64(vec![100.0; 16]), Column::f64(vec![100.0; 16]), Column::f64(vec![100.0; 16])];
     let smi_refs: Vec<&Column> = smi_cols.iter().collect();
     let smi_marks: Vec<usize> = (1..=16).collect();
-    let mut plan = volas_core::MaterializationPlan::new("tiny smi workspace", 16);
-    let slot = plan.push_workspace(0, 128);
-    let mut budget = volas_core::MemoryBudget::with_cap(Some(1024));
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope).unwrap();
-    let tiny_ws = admitted.workspace(slot).unwrap();
-    admitted.finish();
-    scope.commit();
+    let budget = volas_core::MemoryBudget::with_cap(Some(128));
+    let tiny_ws = budget.workspace("tiny smi workspace");
     assert!(
         matches!(
             smi_codec.capture_pass(&smi_refs, 0, 0..16, &smi_marks, &tiny_ws),

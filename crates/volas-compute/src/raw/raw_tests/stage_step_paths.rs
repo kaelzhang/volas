@@ -118,7 +118,7 @@ mod column_admission {
             "value-only pass must admit try_scatter growth against workspace"
         );
         let expected_leading = kama.pass(&leading, &workspace(1 << 20)).unwrap().unwrap();
-        let got_leading = kama.pass(&leading, &workspace(full_bytes))
+        let got_leading = kama.pass(&leading, &workspace(full_bytes + 80))
             .expect("full-length workspace must admit leading-NaN scatter")
             .unwrap();
         check_bits(&got_leading, &expected_leading);

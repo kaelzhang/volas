@@ -1,32 +1,7 @@
 //! `Column` dtype casting and datetime conversion (`astype` / `to_datetime`).
 
 use super::*;
-use crate::{datetime::EpochUnit, FloatNaNMode, Tz, ValidityBuilder};
-
-/// A checked lossless cast and its slots in the caller's allocation plan.
-pub struct LosslessCast<'a> {
-    source: &'a Column,
-    to: DType,
-    slots: Option<(crate::PlanSlot, crate::PlanSlot)>,
-}
-
-impl LosslessCast<'_> {
-    /// Convert the input using the admitted output and scratch storage.
-    pub fn execute(self, admitted: &mut crate::AdmittedPlan) -> Result<Column> {
-        match self.slots {
-            Some((values, scratch)) => self.source.convert_lossless_admitted(self.to, admitted, values, scratch),
-            None => Ok(self.source.clone()),
-        }
-    }
-
-    /// Consume the optional cast's slots when the caller no longer needs its result.
-    pub fn discard(self, admitted: &mut crate::AdmittedPlan) {
-        if let Some((values, scratch)) = self.slots {
-            admitted.claim_external(values, 0);
-            admitted.claim_external(scratch, 0);
-        }
-    }
-}
+use crate::{datetime::EpochUnit, FloatNaNMode, Tz};
 
 /// How ingestion handles a datetime cell that fails to parse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,201 +154,119 @@ fn unreadable_epoch(dtype: DType, conversion: EpochConversion) -> VolasError {
 }
 
 impl Column {
-    /// Parse this column into a [`Column`] of datetime values (epoch ns, UTC). `Str`
-    /// cells are parsed via [`datetime::parse_ns_in_tz`] (a naive string is read
-    /// in `tz`, an offset-aware one is absolute); an already-`Datetime` column is
-    /// shared back (cheap). Errors on an unparseable cell or an unsupported dtype.
-    pub(crate) fn to_datetime_in(&self, tz: &crate::tz::Tz) -> Result<Column> {
+    #[cfg(test)]
+    pub(crate) fn to_datetime_in(&self, tz: &Tz) -> Result<Column> {
         self.dtype().check_cast(DType::Datetime)?;
-        self.parse_datetime(None, tz, DatetimeParseErrors::Raise, &MemoryBudget::host_default())
-    }
-
-    fn parse_datetime(&self, format: Option<&str>, tz: &Tz, errors: DatetimeParseErrors, budget: &MemoryBudget) -> Result<Column> {
-        let ColumnValues::Str(values) = &self.data else {
-            return Ok(self.clone());
-        };
-        let mut parser = None;
-        self.convert_datetime_cells(|row| {
-            let text = values.get(row);
-            if text.trim().is_empty() || datetime::is_nat_text(text) {
-                return Ok(None);
-            }
-            let parsed = if let Some(format) = format {
-                if parser.is_none() {
-                    parser = Some(datetime::Strptime::new_in_budget(format, budget)?);
-                }
-                return parser.as_ref().expect("compiled explicit format")
-                    .parse_in_budget(text, tz, errors, budget);
-            } else {
-                datetime::parse_ns_in_tz(text, tz)
-            };
-            errors.cell(parsed)
+        self.astype(CastTarget::Ingest {
+            unit: EpochUnit::Nanoseconds, format: None, tz, errors: DatetimeParseErrors::Raise,
+            nan_to_na: FloatNaNMode::Preserve,
         })
     }
 
-    /// Cast integer epochs in the given unit to nanosecond timestamps.
+    #[cfg(test)]
     pub(crate) fn epoch_to_datetime(&self, unit: EpochUnit) -> Result<Column> {
         self.dtype().check_epoch_cast()?;
-        self.convert_datetime_cells(|row| unit.integer_to_ns(self.get_i64(row)).map(Some))
+        self.astype(CastTarget::Datetime { unit })
     }
 
-    /// Ingest float epochs rounded to the nearest nanosecond, preserving sub-`unit` fractions (matching
-    /// `pandas.to_datetime(..., unit=...)`). Ingestion accepts 32- and 64-bit
-    /// integers and floats.
-    fn ingest_epoch(&self, unit: EpochUnit, errors: DatetimeParseErrors, nan_to_na: FloatNaNMode) -> Result<Column> {
-        self.dtype().check_epoch(EpochConversion::Ingest)?;
-        self.convert_datetime_cells(|row| {
-            let Some(value) = self.valid_float_at(row) else {
-                return unit.integer_to_ns(self.get_i64(row)).map(Some);
-            };
-            if nan_to_na.is_na(value) {
-                return Ok(None);
-            }
-            errors.cell(datetime::epoch_float_to_ns(value, unit))
-        })
-    }
-
-    /// Share the source mask until conversion introduces a new missing cell.
-    fn convert_datetime_cells(&self, mut convert: impl FnMut(usize) -> Result<Option<i64>>) -> Result<Column> {
-        let rows = self.len();
-        let mut values = crate::reserve_rows(rows, "datetime values")?;
-        let mut mask = None;
-        for row in 0..rows {
-            let present = self.is_valid_in_bounds(row);
-            let instant = if present { convert(row)? } else { None };
-            if present && instant.is_none() && mask.is_none() {
-                let words = crate::repeat_rows(0, rows.div_ceil(u64::BITS as usize), "validity words")?;
-                let mut builder = ValidityBuilder::new(words, rows);
-                builder.extend((0..row).map(|i| self.is_valid_in_bounds(i)));
-                mask = Some(builder);
-            }
-            if let Some(mask) = &mut mask {
-                mask.extend([instant.is_some()]);
-            }
-            values.push(instant.unwrap_or(0));
+    fn parse_datetime_cell<'a>(
+        text: &str, format: Option<&'a str>, tz: &Tz, errors: DatetimeParseErrors,
+        parser: &mut Option<datetime::Strptime<'a>>, budget: &MemoryBudget,
+    ) -> Result<Option<i64>> {
+        if text.trim().is_empty() || datetime::is_nat_text(text) {
+            return Ok(None);
         }
-        let validity = mask.map_or_else(|| self.validity().clone(), ValidityBuilder::finish);
-        Column::datetime_with(values, validity)
+        if let Some(format) = format {
+            if parser.is_none() {
+                *parser = Some(datetime::Strptime::new_in_budget(format, budget)?);
+            }
+            return parser.as_ref().expect("compiled explicit format").parse_in_budget(text, tz, errors, budget);
+        }
+        errors.cell(datetime::parse_ns_in_tz(text, tz))
     }
 
-    /// Cast to `target` (pandas `astype`, `pandas.to_datetime`) after admitting the
-    /// cast column against `budget`; a dtype the cast does not take is refused before
-    /// the admission, and a refused plan allocates nothing. The one entry of every
-    /// dtype conversion: it admits the checked action the target derives for this
-    /// column ([`CastTarget::action`]).
+    fn convert_datetime_cells(
+        &self, scope: &mut crate::BudgetScope<'_>,
+        mut convert: impl FnMut(usize, &MemoryBudget) -> Result<Option<i64>>,
+    ) -> Result<Column> {
+        let workspace = scope.workspace("datetime values");
+        let mut values = workspace.vec(self.len())?;
+        let mut introduced_missing = false;
+        for row in 0..self.len() {
+            let present = self.is_valid_in_bounds(row);
+            let instant = if present { convert(row, scope)? } else { None };
+            introduced_missing |= present && instant.is_none();
+            values.try_push(instant.unwrap_or(datetime::NAT), &workspace)?;
+        }
+        let validity = if introduced_missing {
+            Validity::from_flags_in(values.as_slice().iter().map(|&ns| ns != datetime::NAT), false, scope)?
+        } else {
+            self.validity.clone()
+        };
+        for value in values.as_mut_slice() {
+            if *value == datetime::NAT { *value = 0; }
+        }
+        Column::from_datetime_buffer(Buffer::from_admitted(values, &workspace)?, validity)
+    }
+
+    /// Cast after checking eligibility and funding the physical output.
     #[doc(hidden)]
     pub fn astype_in_budget(&self, target: CastTarget<'_>, budget: &mut MemoryBudget) -> Result<Column> {
         let dtype = self.dtype();
         target.check(dtype)?;
-        let layout = super::plan::cast_layout(target, dtype, self.len());
-        let lower = layout.preflight();
+        if dtype == target.dtype() || can_cast_fixed_numeric(dtype, target.dtype()) {
+            return self.realize_fixed_cast(target.dtype(), false, budget);
+        }
+        let lower = super::plan::cast_layout(target, dtype, self.len()).preflight();
         budget.check_transient(self.len(), lower.persistent_bytes() + lower.transient_bytes(), target.role())?;
-        let plan = super::plan::ColumnOpPlan::for_action(self.len(), layout.for_column(self), target.role());
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let output = self.cast_to(target, &scope)?;
-        admitted.record_output(0, self, &output);
-        admitted.finish();
+        let output = match (target, &self.data) {
+            (CastTarget::DType(to), ColumnValues::Str(values)) if to.is_numeric() => {
+                Self::cast_str_to_numeric(values, self.validity(), to, &mut scope)?
+            }
+            (CastTarget::DType(DType::I64), ColumnValues::Datetime(values)) => {
+                self.admit_storage_in(&mut scope)?;
+                Column::from_i64_buffer(values.clone(), self.validity.clone())?
+            }
+            (CastTarget::DType(DType::Utf8), _) => self.cast_utf8_in(&mut scope)?,
+            (target, ColumnValues::Str(values)) => {
+                let (format, tz, errors) = match target {
+                    CastTarget::Ingest { format, tz, errors, .. } => (format, tz, errors),
+                    _ => (None, &Tz::Utc, DatetimeParseErrors::Raise),
+                };
+                let mut parser = None;
+                self.convert_datetime_cells(&mut scope, |row, budget| {
+                    Self::parse_datetime_cell(values.get(row), format, tz, errors, &mut parser, budget)
+                })?
+            }
+            (CastTarget::Datetime { unit }, _) => {
+                self.convert_datetime_cells(&mut scope, |row, _| unit.integer_to_ns(self.get_i64(row)).map(Some))?
+            }
+            (CastTarget::Ingest { unit, errors, nan_to_na, .. }, _) => {
+                self.convert_datetime_cells(&mut scope, |row, _| {
+                    let Some(value) = self.valid_float_at(row) else {
+                        return unit.integer_to_ns(self.get_i64(row)).map(Some);
+                    };
+                    if nan_to_na.is_na(value) {
+                        return Ok(None);
+                    }
+                    errors.cell(datetime::epoch_float_to_ns(value, unit))
+                })?
+            }
+            _ => unreachable!("checked cast"),
+        };
         scope.commit();
         Ok(output)
     }
 
-    /// [`astype_in_budget`](Self::astype_in_budget) against the host's physical memory.
     #[doc(hidden)]
     pub fn astype(&self, target: CastTarget<'_>) -> Result<Column> {
-        self.astype_in_budget(target, &mut crate::MemoryBudget::host_default())
+        self.astype_in_budget(target, &mut MemoryBudget::ephemeral_host())
     }
 
-    /// The cast kernel of [`astype`](Self::astype), run inside an admission.
-    pub(crate) fn cast_to(&self, target: CastTarget<'_>, budget: &MemoryBudget) -> Result<Column> {
-        match (target, &self.data) {
-            (CastTarget::DType(dtype), _) => self.cast(dtype),
-            (CastTarget::Datetime { .. }, ColumnValues::Datetime(_) | ColumnValues::Str(_)) => self.to_datetime_in(&crate::tz::Tz::Utc),
-            (CastTarget::Ingest { format, tz, errors, .. }, ColumnValues::Datetime(_) | ColumnValues::Str(_)) => {
-                self.parse_datetime(format, tz, errors, budget)
-            }
-            (CastTarget::Datetime { unit }, _) => self.epoch_to_datetime(unit),
-            (CastTarget::Ingest { unit, errors, nan_to_na, .. }, _) => self.ingest_epoch(unit, errors, nan_to_na),
-        }
-    }
-
-    /// Cast to another dtype. A no-op when already the target dtype.
+    #[cfg(test)]
     pub(crate) fn cast(&self, to: DType) -> Result<Column> {
-        if self.dtype() == to {
-            return Ok(self.clone());
-        }
-        self.dtype().check_cast(to)?;
-        // An int/bool source to an int/bool target keeps its missing cells and
-        // converts present values exactly (no f64 round-trip; range-checked).
-        if matches!(self.data, ColumnValues::I64(_) | ColumnValues::I32(_) | ColumnValues::Bool(_))
-            && matches!(to, DType::I64 | DType::I32 | DType::Bool)
-        {
-            return self.cast_int_bool(to);
-        }
-        // `astype` is an EXPLICIT cast, so a str source to a numeric target parses
-        // each cell rather than funnelling to a silent all-NaN (`to_f64_vec` reads
-        // a str column as NaN): a valid numeric string converts, an empty/missing
-        // cell becomes NA, any other non-empty string raises.
-        if let ColumnValues::Str(v) = &self.data {
-            if matches!(to, DType::F64 | DType::F32 | DType::I64 | DType::I32) {
-                return Self::cast_str_to_numeric(v, &self.validity, to);
-            }
-        }
-        match to {
-            // a numeric / bool source to a float target: the lossless conversion
-            // (an int past the float's exact range raises instead of rounding, a
-            // finite float past float32's range raises instead of becoming inf).
-            // Runs inside the caller's already-admitted plan without re-admitting
-            // against host_default().
-            DType::F64 => self.cast_to_f64(),
-            DType::F32 => self.cast_to_f32(),
-            DType::I64 => match &self.data {
-                // Exact conversion for either float width: fractional floats raise
-                // PrecisionLoss, NaN raises InvalidCastValue, out-of-range raises Overflow.
-                ColumnValues::F64(_) | ColumnValues::F32(_) => {
-                    let values = stats::try_collect(self.len(), (0..self.len()).map(|i| {
-                        if !self.is_valid_in_bounds(i) { return Ok(0); }
-                        exact_into(ExactValue::Float(self.get_f64(i)), ExactTarget::I64)
-                            .map(ExactConverted::as_i64)
-                    }))?;
-                    Column::i64_with(values, self.validity.clone())
-                }
-                // int/bool sources are handled by `cast_int_bool` above.
-                // The exact epoch nanoseconds; a NaT cell stays missing in the
-                // int64 validity instead of surfacing the i64::MIN sentinel
-                // as a value (pandas raises here; volas's native-NA int carries it).
-                ColumnValues::Datetime(v) => Column::from_i64_buffer(v.clone(), self.validity.clone()),
-                // unreachable: int/bool go through cast_int_bool, str through
-                // cast_str_to_numeric, and F64/F32/Datetime are handled above.
-                _ => unreachable!("non-numeric int64 cast handled earlier"), // LCOV_EXCL_LINE
-            },
-            // Numeric truthiness preserves validity and delegates every present value to
-            // the single exactness owner: valid float NaN raises InvalidCastValueError,
-            // ±inf and nonzero finite values convert to true, 0.0 / -0.0 convert to false.
-            DType::Bool => {
-                let values = stats::try_collect(self.len(), (0..self.len()).map(|i| {
-                    if !self.is_valid_in_bounds(i) {
-                        return Ok(false);
-                    }
-                    crate::numeric::float_to_bool_at(i, self.get_f64(i))
-                }))?;
-                Column::bool_with(values, self.validity().clone())
-            }
-            DType::I32 => {
-                let values = stats::try_collect(self.len(), (0..self.len()).map(|i| {
-                    if !self.is_valid_in_bounds(i) { return Ok(0); }
-                    exact_into(ExactValue::Float(self.get_f64(i)), ExactTarget::I32)
-                        .map(ExactConverted::as_i32)
-                }))?;
-                Column::i32_with(values, self.validity().clone())
-            }
-            DType::Utf8 => {
-                let super::TextCastPrice { payload_bytes: payload, has_missing: has_nulls } =
-                    self.text_cast_price();
-                self.cast_utf8_pre_admitted(payload, has_nulls)
-            }
-            DType::Datetime => self.to_datetime_in(&crate::tz::Tz::Utc),
-        }
+        self.astype(CastTarget::DType(to))
     }
 
     /// Check that every present float cell in this column converts cleanly to
@@ -402,52 +295,39 @@ impl Column {
         }
     }
 
-    fn cast_to_f64(&self) -> Result<Column> {
-        let n = self.len();
-        let values = match &self.data {
-            ColumnValues::F32(v) => stats::try_collect(n, (0..n).map(|i| {
-                Ok(if self.validity.is_valid_in_bounds(i) { f64::from(v[i]) } else { 0.0 })
-            }))?,
-            _ => stats::try_collect(n, (0..n).map(|i| {
-                if !self.is_valid(i) { return Ok(0.0); }
-                exact_into(ExactValue::Int(i128::from(self.get_i64(i))), ExactTarget::F64)
-                    .map(ExactConverted::as_f64)
-            }))?,
-        };
-        Ok(Column::f64(values).with_validity(self.validity.clone()))
-    }
-
-    fn cast_to_f32(&self) -> Result<Column> {
-        let n = self.len();
-        let values = match &self.data {
-            ColumnValues::F64(v) => stats::try_collect(n, (0..n).map(|i| {
-                if !self.validity.is_valid_in_bounds(i) { return Ok(0.0); }
-                exact_into(ExactValue::Float(v[i]), ExactTarget::F32).map(ExactConverted::as_f32)
-            }))?,
-            _ => stats::try_collect(n, (0..n).map(|i| {
-                if !self.is_valid(i) { return Ok(0.0); }
-                exact_into(ExactValue::Int(i128::from(self.get_i64(i))), ExactTarget::F32)
-                    .map(ExactConverted::as_f32)
-            }))?,
-        };
-        Ok(Column::f32(values).with_validity(self.validity.clone()))
-    }
-
-    fn cast_utf8_pre_admitted(&self, payload: u128, has_nulls: bool) -> Result<Column> {
-        let n = self.len();
-        let data_len = usize::try_from(payload)
+    fn cast_utf8_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<Column> {
+        let price = self.text_cast_price();
+        let bytes = usize::try_from(price.payload_bytes)
             .map_err(|_| crate::materialization::capacity_overflow("cast column bytes"))?;
-        let mut builder = crate::strbuf::StrBufferBuilder::try_with_capacities_admitted(n, data_len)?;
-        // Each cell's text and price follow the same encoding.
+        let capacity = (super::plan::astype_str_cell_max(self.dtype()) as usize).min(bytes);
+        let needed = super::selection::storage_bytes(DType::Utf8, self.len(), false, price.payload_bytes);
+        scope.check_transient(self.len(), needed, "cast string bytes")?;
+        let workspace = scope.workspace("cast string offsets");
+        let mut offsets = workspace.vec(self.len().checked_add(1)
+            .ok_or_else(|| crate::materialization::capacity_overflow("cast string offsets"))?)?;
+        offsets.try_push(0, &workspace)?;
+        let data_workspace = workspace.with_role("cast string bytes");
+        let mut data = data_workspace.vec(bytes)?;
+        let _scratch_charge = workspace.with_role("cast string cell").reserve(1, capacity as u128)?;
         let mut scratch = String::new();
-        let cells = self.for_each_text_cell(|cell| {
+        scratch.try_reserve_exact(capacity)
+            .map_err(|_| crate::materialization::reservation_error(capacity, "cast string cell"))?;
+        self.try_for_each_text_cell(|cell| {
             scratch.clear();
             cell.write(&mut scratch);
-            builder.push(&scratch);
-        });
-        debug_assert!(cells, "a text column is returned before its cast to text");
-        let validity = if has_nulls { self.validity.clone() } else { Validity::dense() };
-        Ok(Column { data: ColumnValues::Str(builder.finish()), validity })
+            data.try_extend_from_slice(scratch.as_bytes(), &data_workspace)?;
+            let end = i64::try_from(data.len())
+                .map_err(|_| crate::materialization::capacity_overflow("cast string offsets"))?;
+            offsets.try_push(end, &workspace)
+        })?;
+        drop(scratch);
+        drop(_scratch_charge);
+        let strings = StrBuffer::try_from_buffers(
+            Buffer::from_admitted(offsets, &workspace)?,
+            Buffer::from_admitted(data, &data_workspace)?,
+            self.validity(),
+        )?;
+        Ok(Column { data: ColumnValues::Str(strings), validity: self.validity.clone() })
     }
 
     /// Convert to `to` WITHOUT changing any present value — the one lossless
@@ -467,167 +347,109 @@ impl Column {
     /// before allocating.
     #[doc(hidden)]
     pub fn convert_lossless(&self, to: DType, budget: &mut MemoryBudget) -> Result<Column> {
-        if self.dtype() == to { return Ok(self.clone()); }
-        let mut mat = crate::MaterializationPlan::new("lossless cast bytes", self.len());
-        let cast = self.plan_lossless_cast(to, &mut mat, crate::Lifetime::Persistent, 0)?;
-        let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope)?;
-        let out = cast.execute(&mut admitted)?;
-        admitted.finish();
-        scope.commit();
-        Ok(out)
+        self.checked_lossless_cast(to, false, budget)
     }
 
-    /// Plan a lossless conversion, including its intermediate integer storage.
-    #[doc(hidden)]
-    pub fn plan_lossless_cast<'a>(
-        &'a self, to: DType, mat: &mut crate::MaterializationPlan, lifetime: crate::Lifetime, scratch_stage: u8,
-    ) -> Result<LosslessCast<'a>> {
-        let n = self.len();
-        let slots = if !to.accepts_write_from(self.dtype()) {
+    pub(crate) fn convert_for_write(&self, to: DType, budget: &mut MemoryBudget) -> Result<Column> {
+        self.checked_lossless_cast(to, true, budget)
+    }
+
+    fn checked_lossless_cast(&self, to: DType, staged: bool, budget: &mut MemoryBudget) -> Result<Column> {
+        if !to.accepts_write_from(self.dtype()) {
             return Err(VolasError::DType(format!("cannot store {} values in a {to} column", self.dtype())));
-        } else if self.dtype() == to {
-            None
-        } else {
-            let validity = if matches!(to, DType::I32 | DType::I64) {
-                crate::ValiditySpec::Bitmap { rows: n }
-            } else {
-                crate::ValiditySpec::None
-            };
-            let values = mat.push(
-                crate::BufferKind::FixedColumn { dtype: to, rows: n, spare: 0, validity },
-                crate::SharingMode::Owned, lifetime,
-            );
-            let scratch = if to == DType::I32 {
-                mat.push(crate::BufferKind::RawWords { count: n, elem_bytes: 8 },
-                    crate::SharingMode::Owned, crate::Lifetime::Transient { stage: scratch_stage })
-            } else {
-                values
-            };
-            Some((values, scratch))
-        };
-        Ok(LosslessCast { source: self, to, slots })
-    }
-
-    fn convert_lossless_admitted(
-        &self, to: DType, admitted: &mut crate::AdmittedPlan, values: crate::PlanSlot, scratch: crate::PlanSlot,
-    ) -> Result<Column> {
-        let n = self.len();
-        // each present cell as an exact integer or a float (never both)
-        let cell = |i: usize| -> Option<ExactValue> {
-            self.is_valid(i).then(|| match &self.data {
-                ColumnValues::F64(v) => ExactValue::Float(v[i]),
-                ColumnValues::F32(v) => ExactValue::Float(f64::from(v[i])),
-                _ => ExactValue::Int(i128::from(self.get_i64(i))),
-            })
-        };
-        Ok(match to {
-            DType::F64 => {
-                let mut out = admitted.alloc_vec(values, n)?;
-                match &self.data {
-                    ColumnValues::F32(v) =>
-                        out.extend((0..n).map(|i| if self.validity.is_valid_in_bounds(i) { f64::from(v[i]) } else { 0.0 })),
-                    _ => {
-                        for i in 0..n {
-                            out.push(if self.is_valid(i) {
-                                exact_into(ExactValue::Int(i128::from(self.get_i64(i))), ExactTarget::F64)?.as_f64()
-                            } else {
-                                0.0
-                            });
-                        }
-                    }
-                }
-                Column::f64(out).with_validity(self.validity.clone())
-            }
-            DType::F32 => {
-                let mut out = admitted.alloc_vec(values, n)?;
-                match &self.data {
-                    ColumnValues::F64(v) => {
-                        for i in 0..n {
-                            out.push(if self.is_valid_in_bounds(i) {
-                                exact_into(ExactValue::Float(v[i]), ExactTarget::F32)?.as_f32()
-                            } else { 0.0 });
-                        }
-                    }
-                    _ => {
-                        for i in 0..n {
-                            out.push(if self.is_valid(i) {
-                                exact_into(ExactValue::Int(i128::from(self.get_i64(i))), ExactTarget::F32)?.as_f32()
-                            } else {
-                                0.0
-                            });
-                        }
-                    }
-                }
-                Column::f32(out).with_validity(self.validity.clone())
-            }
-            _ => {
-                // I64 / I32 (the remaining numeric targets)
-                let target = ExactTarget::from_dtype(to).expect("integer lossless target");
-                let valid = admitted.alloc_validity_from_iter(values, n, (0..n).map(|i| self.is_valid(i)))?;
-                let mut ints = admitted.alloc_vec(scratch, n)?;
-                let mut narrow = if to == DType::I32 {
-                    admitted.alloc_vec(values, n)?
-                } else {
-                    Vec::new()
-                };
-                for i in 0..n {
-                    ints.push(match cell(i) {
-                        None => 0, // placeholder under the carried validity
-                        Some(v) => exact_into(v, target)?.as_i64(),
-                    });
-                }
-                if to == DType::I64 {
-                    Column::i64_masked(ints, valid)
-                } else {
-                    for x in ints {
-                        narrow.push(x as i32);
-                    }
-                    Column::i32_masked(narrow, valid)
-                }
-            }
-        })
-    }
-
-    /// Cast an int/bool column to another int/bool dtype, carrying its validity (a
-    /// missing cell stays missing) and converting present values exactly (no f64
-    /// round-trip). Only a present, out-of-range value (a large `i64` into `i32`)
-    /// errors; a missing cell never does.
-    fn cast_int_bool(&self, to: DType) -> Result<Column> {
-        let validity = self.validity().clone();
-        let narrow_i32 = |v: &[i64]| -> Result<Vec<i32>> {
-            stats::try_collect(v.len(), v.iter().enumerate().map(|(i, &x)| {
-                if validity.is_valid(i) {
-                    exact_into(ExactValue::Int(i128::from(x)), ExactTarget::I32).map(ExactConverted::as_i32)
-                } else {
-                    Ok(0)
-                }
-            }))
-        };
-        match (&self.data, to) {
-            (ColumnValues::I64(v), DType::I32) => Ok(Column::i32_masked(narrow_i32(v)?, validity)),
-            (ColumnValues::I64(v), DType::Bool) => Ok(Column::bool_masked(
-                stats::collect_rows(v.iter().map(|&x| x != 0))?,
-                validity,
-            )),
-            (ColumnValues::I32(v), DType::I64) => Ok(Column::i64_masked(
-                stats::collect_rows(v.iter().map(|&x| x as i64))?,
-                validity,
-            )),
-            (ColumnValues::I32(v), DType::Bool) => Ok(Column::bool_masked(
-                stats::collect_rows(v.iter().map(|&x| x != 0))?,
-                validity,
-            )),
-            (ColumnValues::Bool(v), DType::I64) => Ok(Column::i64_masked(
-                stats::collect_rows(v.iter().map(|&b| b as i64))?,
-                validity,
-            )),
-            (ColumnValues::Bool(v), DType::I32) => Ok(Column::i32_masked(
-                stats::collect_rows(v.iter().map(|&b| b as i32))?,
-                validity,
-            )),
-            _ => unreachable!("same-dtype is handled in cast"), // LCOV_EXCL_LINE
         }
+        self.realize_fixed_cast(to, staged, budget)
+    }
+
+    fn realize_fixed_cast(&self, to: DType, staged: bool, budget: &mut MemoryBudget) -> Result<Column> {
+        let mut scope = budget.scope();
+        if self.dtype() == to {
+            if !staged && !scope.is_ephemeral() {
+                self.admit_storage_in(&mut scope)?;
+            }
+            let output = self.clone();
+            scope.commit();
+            return Ok(output);
+        }
+        let needed = super::selection::storage_bytes(to, self.len(), staged && self.has_missing(), 0);
+        scope.check_transient(self.len(), needed, "cast values")?;
+        let data = match to {
+            DType::F64 => ColumnValues::F64(self.realize_numeric_values(
+                &mut scope, 0.0, ExactTarget::F64, ExactConverted::as_f64,
+            )?),
+            DType::F32 => ColumnValues::F32(self.realize_numeric_values(
+                &mut scope, 0.0, ExactTarget::F32, ExactConverted::as_f32,
+            )?),
+            DType::I64 => ColumnValues::I64(self.realize_numeric_values(
+                &mut scope, 0, ExactTarget::I64, ExactConverted::as_i64,
+            )?),
+            DType::I32 => ColumnValues::I32(self.realize_numeric_values(
+                &mut scope, 0, ExactTarget::I32, ExactConverted::as_i32,
+            )?),
+            DType::Bool => ColumnValues::Bool(self.realize_numeric_values(
+                &mut scope, false, ExactTarget::Bool, ExactConverted::as_bool,
+            )?),
+            _ => unreachable!("checked numeric cast"),
+        };
+        let validity = if staged && self.has_missing() {
+            Validity::from_flags_in((0..self.len()).map(|row| self.is_valid_in_bounds(row)), false, &mut scope)?
+        } else {
+            self.validity.clone()
+        };
+        let output = Column { data, validity };
+        scope.commit();
+        Ok(output)
+    }
+
+    fn realize_numeric_values<T: crate::Element>(
+        &self, scope: &mut crate::BudgetScope<'_>, missing: T,
+        target: ExactTarget, project: impl Fn(ExactConverted) -> T,
+    ) -> Result<Buffer<T>> {
+        if scope.is_ephemeral() {
+            let mut values = crate::reserve_rows::<T>(self.len(), "cast values")?;
+            for row in 0..self.len() {
+                let value = if !self.is_valid_in_bounds(row) {
+                    missing
+                } else {
+                    let cell = match &self.data {
+                        ColumnValues::F64(v) => ExactValue::Float(v[row]),
+                        ColumnValues::F32(v) => ExactValue::Float(f64::from(v[row])),
+                        _ => ExactValue::Int(i128::from(self.get_i64(row))),
+                    };
+                    let converted = match (cell, target) {
+                        (ExactValue::Float(value), ExactTarget::Bool) => {
+                            ExactConverted::Bool(crate::numeric::float_to_bool_at(row, value)?)
+                        }
+                        _ => exact_into(cell, target)?,
+                    };
+                    project(converted)
+                };
+                values.push(value);
+            }
+            return Ok(Buffer::from(values));
+        }
+        let workspace = scope.workspace("cast values");
+        let mut values = workspace.vec(self.len())?;
+        for row in 0..self.len() {
+            let value = if !self.is_valid_in_bounds(row) {
+                missing
+            } else {
+                let cell = match &self.data {
+                    ColumnValues::F64(v) => ExactValue::Float(v[row]),
+                    ColumnValues::F32(v) => ExactValue::Float(f64::from(v[row])),
+                    _ => ExactValue::Int(i128::from(self.get_i64(row))),
+                };
+                let converted = match (cell, target) {
+                    (ExactValue::Float(value), ExactTarget::Bool) => {
+                        ExactConverted::Bool(crate::numeric::float_to_bool_at(row, value)?)
+                    }
+                    _ => exact_into(cell, target)?,
+                };
+                project(converted)
+            };
+            values.try_push(value, &workspace)?;
+        }
+        Buffer::from_admitted(values, &workspace)
     }
 
     /// Parse a str column into a numeric target for explicit `astype`: a
@@ -635,11 +457,26 @@ impl Column {
     /// raises; float target -> float literal), an empty / whitespace / missing
     /// cell becomes NA, and any other non-empty string raises with the offending
     /// value. Never a silent NaN. `to` is numeric (caller guard).
-    fn cast_str_to_numeric(v: &StrBuffer, val: &Validity, to: DType) -> Result<Column> {
-        // Parse valid nonblank cells and mark the remaining cells missing.
-        let parse_me: Vec<bool> = stats::collect_rows(
-            (0..v.len()).map(|i| val.is_valid(i) && !v.get(i).trim().is_empty()),
-        )?;
+    fn cast_str_to_numeric(
+        v: &StrBuffer, val: &Validity, to: DType, scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<Column> {
+        fn parse<T: crate::Element + Default>(
+            values: &StrBuffer, valid: &Validity, scope: &mut crate::BudgetScope<'_>,
+            parse: impl Fn(usize, &str) -> Result<T>,
+        ) -> Result<Buffer<T>> {
+            let workspace = scope.workspace("cast values");
+            let mut out = workspace.vec(values.len())?;
+            for (row, text) in values.iter().enumerate() {
+                let text = text.trim();
+                let value = if valid.is_valid_in_bounds(row) && !text.is_empty() {
+                    parse(row, text)?
+                } else {
+                    T::default()
+                };
+                out.try_push(value, &workspace)?;
+            }
+            Buffer::from_admitted(out, &workspace)
+        }
         let bad = |i: usize, target: &str| {
             VolasError::InvalidCastValue(format!(
                 "cannot convert string {:?} to {target} (astype)",
@@ -662,65 +499,33 @@ impl Column {
                 bad(i, target)
             }
         };
-        let validity = Validity::from_valid_iter(v.len(), parse_me.iter().copied())?;
-        match to {
-            DType::F64 => {
-                let mut out = crate::repeat_rows(0.0_f64, v.len(), "cast values")?;
-                for (i, slot) in out.iter_mut().enumerate() {
-                    if parse_me[i] {
-                        let text = v.get(i).trim();
-                        let value = text.parse::<f64>().map_err(|_| bad(i, "float64"))?;
-                        if value.is_infinite() && !explicit_infinity(text) {
-                            return Err(overflow(i, "float64"));
-                        }
-                        *slot = value;
-                    }
+        let data = match to {
+            DType::F64 => ColumnValues::F64(parse(v, val, scope, |i, text| {
+                let value = text.parse::<f64>().map_err(|_| bad(i, "float64"))?;
+                if value.is_infinite() && !explicit_infinity(text) {
+                    return Err(overflow(i, "float64"));
                 }
-                Column::f64_with(out, validity)
-            }
-            DType::F32 => {
-                let mut out = crate::repeat_rows(0.0_f32, v.len(), "cast values")?;
-                for (i, slot) in out.iter_mut().enumerate() {
-                    if parse_me[i] {
-                        let text = v.get(i).trim();
-                        let value = text.parse::<f32>().map_err(|_| bad(i, "float32"))?;
-                        if value.is_infinite() && !explicit_infinity(text) {
-                            return Err(overflow(i, "float32"));
-                        }
-                        *slot = value;
-                    }
+                Ok(value)
+            })?),
+            DType::F32 => ColumnValues::F32(parse(v, val, scope, |i, text| {
+                let value = text.parse::<f32>().map_err(|_| bad(i, "float32"))?;
+                if value.is_infinite() && !explicit_infinity(text) {
+                    return Err(overflow(i, "float32"));
                 }
-                Column::f32_with(out, validity)
-            }
-            // int targets: parse an integer literal (no funnel, so "1.5" raises
-            // rather than truncating), carrying the blank/missing cells as NA.
-            DType::I32 => {
-                let mut out = crate::repeat_rows(0i32, v.len(), "cast values")?;
-                for (i, slot) in out.iter_mut().enumerate() {
-                    if parse_me[i] {
-                        *slot = v
-                            .get(i)
-                            .trim()
-                            .parse::<i32>()
-                            .map_err(|err| parse_int_err(i, "int32", err))?;
-                    }
-                }
-                Ok(Column::i32_masked(out, validity))
-            }
-            _ => {
-                let mut out = crate::repeat_rows(0i64, v.len(), "cast values")?;
-                for (i, slot) in out.iter_mut().enumerate() {
-                    if parse_me[i] {
-                        *slot = v
-                            .get(i)
-                            .trim()
-                            .parse::<i64>()
-                            .map_err(|err| parse_int_err(i, "int64", err))?;
-                    }
-                }
-                Ok(Column::i64_masked(out, validity))
-            }
-        }
+                Ok(value)
+            })?),
+            DType::I32 => ColumnValues::I32(parse(v, val, scope, |i, text| {
+                text.parse::<i32>().map_err(|err| parse_int_err(i, "int32", err))
+            })?),
+            DType::I64 => ColumnValues::I64(parse(v, val, scope, |i, text| {
+                text.parse::<i64>().map_err(|err| parse_int_err(i, "int64", err))
+            })?),
+            _ => unreachable!("numeric target checked before parsing"),
+        };
+        let validity = Validity::from_flags_in(
+            (0..v.len()).map(|i| val.is_valid_in_bounds(i) && !v.get(i).trim().is_empty()), false, scope,
+        )?;
+        Ok(Column { data, validity })
     }
 }
 
@@ -744,4 +549,8 @@ impl DType {
     pub fn accepts_write_from(self, source: DType) -> bool {
         self == source || (self.is_numeric() && (source.is_numeric() || source == DType::Bool))
     }
+}
+
+fn can_cast_fixed_numeric(from: DType, to: DType) -> bool {
+    (from.is_numeric() || from == DType::Bool) && (to.is_numeric() || to == DType::Bool)
 }

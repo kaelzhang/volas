@@ -233,7 +233,7 @@ pub(crate) fn convert_to_datetime(
     errors: &str,
     nan_to_na: Option<bool>,
 ) -> PyResult<PySeries> {
-    use crate::frame_budget::{materialize_plans, FrameBudget};
+    use crate::frame_budget::{materialize_plans_in, FrameBudget};
     use volas_core::{CastTarget, DatetimeParseErrors, FloatNaNMode, Index, IndexKind};
 
     let errors = match errors {
@@ -252,20 +252,21 @@ pub(crate) fn convert_to_datetime(
         errors,
         nan_to_na: mode.unwrap_or(FloatNaNMode::Preserve),
     };
-    let (input, name, index, mut budget) = if let Some(source) = crate::convert::borrowed::<PySeries>(obj)? {
+    let mut budget = MemoryBudget::host_default();
+    let (input, name, index, _credits) = if let Some(source) = crate::convert::borrowed::<PySeries>(obj)? {
         (
             source.inner.data().clone(),
             source.inner.name().map(str::to_owned),
             source.inner.index().clone(),
-            MemoryBudget::host_default(),
+            Vec::new(),
         )
     } else {
         let (plans, labels) = FrameBudget::plan(std::slice::from_ref(obj), None, Some(target), &[], mode)?;
-        let (mut columns, _, budget) = materialize_plans(plans, labels, Some(target), &[])?;
+        let (mut columns, _, credits) = materialize_plans_in(plans, labels, Some(target), &[], &mut budget)?;
         let input = columns.pop().expect("one datetime input");
         let rows = input.len();
         let index = Index::new(None, IndexKind::Range { start: 0, len: rows }).map_err(pyerr)?;
-        (input, None, SharedIndex::try_new(index).map_err(pyerr)?, budget)
+        (input, None, SharedIndex::try_new(index).map_err(pyerr)?, credits)
     };
     let output = obj.py().detach(|| input.astype_in_budget(target, &mut budget)).map_err(pyerr)?;
     Ok(PySeries { inner: Series::new(name, output, index).map_err(pyerr)? })

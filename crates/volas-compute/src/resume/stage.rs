@@ -24,9 +24,9 @@ impl StageSpecs {
         let mut stages = workspace.alloc_vec(self.len(), 0)?;
         let resident = stages.capacity() as u128 * size_of::<StageState>() as u128;
         let candidates = workspace.alloc_vec(self.len(), resident)?;
-        let resident =
+        let _resident =
             resident + candidates.capacity() as u128 * size_of::<pipeline::Update>() as u128;
-        let workspace = workspace.with_resident(resident);
+        let workspace = workspace.clone();
         for index in 0..self.len() {
             stages.push(self.at(index).for_prefix(rows).start(&workspace)?);
         }
@@ -56,9 +56,9 @@ impl StageSpecs {
         let mut stages = workspace.alloc_vec(self.len(), 0)?;
         let resident = stages.capacity() as u128 * size_of::<StageState>() as u128;
         let candidates = workspace.alloc_vec(self.len(), resident)?;
-        let resident =
+        let _resident =
             resident + candidates.capacity() as u128 * size_of::<pipeline::Update>() as u128;
-        let workspace = workspace.with_resident(resident);
+        let workspace = workspace.clone();
         let mut offset = 0usize;
         for index in 0..self.len() {
             let spec = self.at_prefix(index, rows);
@@ -95,9 +95,9 @@ impl StageSpecs {
                 ..
             } => {
                 let selector = if observed { values[1] } else { None };
-                let selected = selector.filter(|value| !value.is_nan()).map_or(0, |value| {
-                    (value as usize).clamp(min_period, max_period) - min_period
-                });
+                let selected = selector
+                    .and_then(|value| super::params::mavp_period(value, min_period, max_period))
+                    .map_or(0, |period| period - min_period);
                 let value = if selector.is_some_and(f64::is_nan) {
                     Some(f64::NAN)
                 } else {
@@ -315,17 +315,17 @@ impl StageSpec {
     pub(super) fn start(self, workspace: &AdmittedWorkspace) -> Result<StageState> {
         Ok(match self {
             Self::Smooth { codec, kind, .. } => {
-                StageState::Smooth([Stage::cascade(codec, kind.is_t3()); 6])
+                StageState::Smooth(Box::new([Stage::cascade(codec, kind.is_t3()); 6]))
             }
-            Self::Mama => StageState::Mama(HilbertActivity::new(MAMA_STAGE)),
-            Self::MassCascade => StageState::Smooth([Stage::periodic(mass_cascade()); 6]),
+            Self::Mama => StageState::Mama(Box::new(HilbertActivity::new(MAMA_STAGE))),
+            Self::MassCascade => StageState::Smooth(Box::new([Stage::periodic(mass_cascade()); 6])),
             Self::Initialized { period, init } => {
                 StageState::Initialized(Stage::initialized(period, init))
             }
             Self::Streak => StageState::Streak(Streak::default()),
             Self::GainLoss(_) => StageState::GainLoss(GainLossActivity::new()),
             Self::Momentum(period) => StageState::Momentum(Momentum::new(period)),
-            Self::Window(spec) => StageState::Window(Window::new(spec, None, workspace)?),
+            Self::Window(spec) => StageState::Window(Box::new(Window::new(spec, None, workspace)?)),
         })
     }
 
@@ -354,7 +354,7 @@ impl StageSpec {
                         .map_or(cursor.history_start, |row| row + 1);
                     *slot = stage;
                 }
-                Ok(StageState::Smooth(stages))
+                Ok(StageState::Smooth(Box::new(stages)))
             }
             Self::MassCascade => {
                 let first = self
@@ -372,7 +372,7 @@ impl StageSpec {
                 let mut stages = [Stage::periodic(mass_cascade()); 6];
                 stages[0] = first;
                 stages[1] = second;
-                Ok(StageState::Smooth(stages))
+                Ok(StageState::Smooth(Box::new(stages)))
             }
             Self::Mama => {
                 let maximum = cursor
@@ -380,7 +380,7 @@ impl StageSpec {
                     .map_or(0, |row| row - cursor.history_start + 1);
                 let activity = HilbertActivity::read(MAMA_STAGE, words, maximum)
                     .ok_or_else(super::invalid_state)?;
-                Ok(StageState::Mama(activity))
+                Ok(StageState::Mama(Box::new(activity)))
             }
             Self::Initialized { period, init } => {
                 let stage = Stage::read_initialized(
@@ -427,7 +427,7 @@ impl StageSpec {
         match self {
             Self::Window(spec) => {
                 let window = Window::decode(spec, None, words, cursor, crate::Clock::Observations, workspace)?;
-                Ok(StageState::Window(window))
+                Ok(StageState::Window(Box::new(window)))
             }
             _ => self.decode_fixed(words, cursor),
         }
@@ -465,6 +465,19 @@ impl StageSpec {
 }
 
 impl StageState {
+    pub(super) fn copy_from(&mut self, src: &Self) -> bool {
+        match (self, src) {
+            (Self::Smooth(d), Self::Smooth(s)) => { **d = **s; true }
+            (Self::Mama(d), Self::Mama(s)) => { d.clone_from(s); true }
+            (Self::Initialized(d), Self::Initialized(s)) => { *d = *s; true }
+            (Self::Streak(d), Self::Streak(s)) => { *d = *s; true }
+            (Self::GainLoss(d), Self::GainLoss(s)) => { d.clone_from(s); true }
+            (Self::Momentum(d), Self::Momentum(s)) => { *d = *s; true }
+            (Self::Window(d), Self::Window(s)) => d.copy_from(s),
+            _ => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(
         &mut self,
@@ -481,7 +494,7 @@ impl StageState {
                 let Some(value) = value else {
                     return Ok(None);
                 };
-                let mut next = *stages;
+                let mut next = **stages;
                 let output = borrowed::advance_smooth(
                     &mut next,
                     spec,
@@ -490,7 +503,7 @@ impl StageState {
                     clock,
                     options.nan_policy,
                 )?;
-                *stages = next;
+                **stages = next;
                 output
             }
             (Self::Mama(activity), StageSpec::Mama) => value.and_then(|value| {

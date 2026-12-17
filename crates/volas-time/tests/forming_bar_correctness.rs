@@ -1,7 +1,7 @@
 use volas_core::{
     Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError,
 };
-use volas_time::{Agg, AggSpec, FormingBar, TimeFrame};
+use volas_time::{CombineOp, AggSpec, FormingBar, TimeFrame};
 
 fn utc_bar(ts_sec: i64, names: Vec<&str>, cols: Vec<Column>) -> DataFrame {
     let idx = Index::new(
@@ -56,7 +56,7 @@ fn unseeded_forming_bar_does_not_panic_on_empty_seed_paths() {
 
 #[test]
 fn follow_rejects_non_i64_count_display_dtype() {
-    let spec = AggSpec::new(Agg::Count, []);
+    let spec = AggSpec::new(CombineOp::Count, []);
     let bar1 = utc_bar(0, vec!["c"], vec![Column::i64(vec![1])]);
     let bar2 = utc_bar(60, vec!["c"], vec![Column::i64(vec![20])]);
     let mut budget = MemoryBudget::host_default();
@@ -88,22 +88,26 @@ fn follow_rejects_non_i64_count_display_dtype() {
 
 #[test]
 fn empty_fold_keeps_the_target_and_empty_resampling_uses_display_dtype() {
-    let spec = AggSpec::new(Agg::Count, []);
+    let spec = AggSpec::new(CombineOp::Count, []);
     let seed = utc_bar(0, vec!["c"], vec![Column::i64(vec![1])]);
     let empty = empty_utc_frame(vec!["c"], vec![Column::f32(vec![])]);
     let mut budget = MemoryBudget::host_default();
     let mut fb = FormingBar::seeded(TimeFrame::Min5, spec, &seed, &mut budget).unwrap();
-    fb.fold_batch_into(
-        &mut (), &empty_utc_frame(vec!["c"], vec![Column::i64(vec![])]), &Tz::Utc,
-        Some("grid"), &mut budget,
-        |_, _, _| Ok(()), |_, _, _, _| panic!("empty input published rows"), |error| error,
+    let empty_fine = empty_utc_frame(vec!["c"], vec![Column::i64(vec![])]);
+    let mut scope = budget.scope();
+    let next = fb.prepare(
+        volas_time::FormingEdit::Append { fine: &empty_fine, tz: &Tz::Utc, index_name: Some("grid") },
+        |_, _| Ok(()), &mut scope,
     ).unwrap();
+    assert!(next.rows().is_none());
+    next.land();
+    scope.commit();
     let empty = DataFrame::new(
         empty.names().to_vec(),
         empty.columns().to_vec(),
         Some((**empty.index()).clone().with_name(Some("grid".into()))),
     ).unwrap();
-    let out = volas_time::Cumulator::from_frame(&empty, TimeFrame::Min5, AggSpec::new(Agg::Count, []))
+    let out = volas_time::Cumulator::from_frame(&empty, TimeFrame::Min5, AggSpec::new(CombineOp::Count, []))
         .unwrap().into_frame(&mut budget).unwrap();
     assert_eq!(out.height(), 0);
     assert_eq!(out.column("c").unwrap().dtype(), DType::I64);

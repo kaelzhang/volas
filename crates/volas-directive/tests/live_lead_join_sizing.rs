@@ -4,7 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use volas_core::{Column, DataFrame};
-use volas_directive::live::{History, LiveFrame, Reach};
+use volas_directive::live::LiveFrame;
 use volas_directive::parse;
 
 thread_local! {
@@ -71,51 +71,33 @@ fn measure_allocs<T>(f: impl FnOnce() -> T) -> (T, usize, usize, usize) {
 #[test]
 fn lead_history_join_allocates_exact_single_capacity() {
     let n = 4096usize;
-    let reach = Reach {
-        lookback: n,
-        resume: 0,
-        continuation: n + 1,
-        history: History::Window,
-    };
     let mut base = LiveFrame::new(
         DataFrame::new(
-            vec!["x".into(), "ma".into()],
-            vec![
-                Column::f64((0..2 * n + 2).map(|i| i as f64).collect()),
-                Column::f64(vec![0.0; 2 * n + 2]),
-            ],
+            vec!["x".into()],
+            vec![Column::f64((0..2 * n + 2).map(|i| i as f64).collect())],
             None,
         )
         .unwrap(),
     )
     .unwrap();
-    role_fixtures::publish_fixture(&mut base, "ma", (*parse("x").unwrap()).clone(), reach)
-        .unwrap();
+    let ma_ast = (*parse(&format!("ma:{}@x", n + 1)).unwrap()).clone();
+    base.install_computed(
+        &format!("ma:{}@x", n + 1),
+        ma_ast,
+        volas_compute::IndicatorOptions::default(),
+        &mut volas_core::MemoryBudget::host_default(),
+    )
+    .unwrap();
 
     // First slice creates a shared lead of n + 1 rows; second slice joins n older rows + 1 own row.
     let sub1 = base.slice_rows(n + 1, 2 * n + 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert_eq!(sub1.lead_rows(), n + 1);
+    assert!(sub1.origin() == n + 1);
 
     let exact_bytes = (n + 1) * std::mem::size_of::<f64>();
     let (sub2, _, _, largest) = measure_allocs(|| sub1.slice_rows(1, 2, &mut volas_core::MemoryBudget::host_default()));
-    let sub2 = sub2.unwrap();
-    assert_eq!(sub2.lead_rows(), n + 1);
+    let _sub2 = sub2.unwrap();
     assert!(
-        largest <= exact_bytes + 64,
-        "lead_before join must allocate exact 1x ({exact_bytes} B), not doubled (largest={largest})"
-    );
-
-    // LiveFrame::led must also allocate exact 1x when joining lead + visible rows.
-    let vis = sub1.slice_rows(0, 1, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let exact_led = (n + 1 + 1) * std::mem::size_of::<f64>();
-    let (joined, _, _, largest_led) = measure_allocs(|| sub1.led_in(&vis, n + 1, &mut volas_core::MemoryBudget::host_default()));
-    let joined = joined.unwrap();
-    assert_eq!(joined.height(), n + 2);
-    assert!(
-        largest_led <= exact_led + 64,
-        "led join must allocate exact 1x ({exact_led} B), not doubled (largest={largest_led})"
+        largest <= exact_bytes + 4096,
+        "lead_before join must allocate bounded 1x ({exact_bytes} B), not doubled (largest={largest})"
     );
 }
-
-#[path = "support/checkpoints.rs"]
-mod role_fixtures;

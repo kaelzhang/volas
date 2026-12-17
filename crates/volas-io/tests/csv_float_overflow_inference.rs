@@ -1,16 +1,14 @@
 use std::io::Write;
 
 use volas_core::{DType, DataFrame, MemoryBudget};
-use volas_io::{read_csv, read_csv_table_from_reader, ReadCsvOptions};
+use volas_io::{read_csv, read_csv_reader_in, CsvReadSelection, ReadCsvOptions};
 
 fn read_str(input: &str) -> DataFrame {
-    read_csv_table_from_reader(
+    read_csv_reader_in(
         input.as_bytes(),
         &ReadCsvOptions::default(),
-        MemoryBudget::with_cap(Some(1024 * 1024)),
+        CsvReadSelection { dates: &[], index: None }, &mut MemoryBudget::with_cap(Some(1024 * 1024)),
     )
-    .unwrap()
-    .into_frame(&[], None)
     .unwrap()
 }
 

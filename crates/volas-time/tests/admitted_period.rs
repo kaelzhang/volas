@@ -5,7 +5,7 @@ mod forming_bar;
 use forming_bar::restore_raw_period;
 
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz};
-use volas_time::{Agg, AggSpec, FoldOutcome, FormingBar, TimeFrame};
+use volas_time::{CombineOp, AggSpec, FoldOutcome, FormingBar, TimeFrame};
 const MIN: i64 = 60_000_000_000;
 fn bar(t: i64, v: f64) -> DataFrame {
     DataFrame::new(vec!["volume".into()], vec![Column::f64(vec![v])], Some(Index::new(None, IndexKind::Datetime(vec![t].into(), Tz::Utc)).unwrap())).unwrap()
@@ -59,7 +59,7 @@ fn first_correction_and_invalid_time_or_spec_preserve_checkpoints() {
     assert!(forming.fold_bar(&bar(-MIN, 9.), 0, &mut budget).is_err());
     assert_eq!(forming.refold(&mut budget).unwrap().columns()[0].get_f64(0), 4.);
     // An independent rollover starts a fresh period.
-    spec.set("volume", Agg::Sum);
+    spec.set("volume", CombineOp::Sum);
     let rolled = forming.rollover(&bar(5 * MIN, 1.), 0, &mut budget).unwrap();
     assert_eq!(rolled.columns()[0].get_f64(0), 1.);
 }

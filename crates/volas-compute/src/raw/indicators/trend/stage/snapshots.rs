@@ -66,13 +66,13 @@ impl NaNRows {
         match self {
             NaNRows::All => {}
             NaNRows::After(start) => {
-                workspace.reserve(&mut out, n.saturating_sub(len), 0)?;
+                crate::admission::reserve_vec(&mut out, n.saturating_sub(len), 0, workspace)?;
                 out.resize(n, f64::NAN);
                 out.copy_within(..len, *start);
                 out[..*start].fill(f64::NAN);
             }
             NaNRows::Kept(rows) => {
-                workspace.reserve(&mut out, n.saturating_sub(len), 0)?;
+                crate::admission::reserve_vec(&mut out, n.saturating_sub(len), 0, workspace)?;
                 out.resize(n, f64::NAN);
                 let mut end = n;
                 for (i, &row) in rows.iter().take(len).enumerate().rev() {

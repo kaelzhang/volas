@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::io::{self, Read};
 
 use volas_core::{datetime::{epoch_text_to_ns, EpochUnit}, DataFrame, MemoryBudget, Tz, VolasError};
-use volas_io::{read_csv_table_from_reader, DateParse, ReadCsvOptions};
+use volas_io::{read_csv_reader_in, CsvReadSelection, DateParse, ReadCsvOptions};
 
 thread_local! {
     static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -85,8 +85,7 @@ fn epoch_parsing_is_exact_without_joining_digits() {
 }
 
 fn csv_frame(input: &str, cap: u64, options: &ReadCsvOptions) -> volas_core::Result<DataFrame> {
-    read_csv_table_from_reader(input.as_bytes(), options, MemoryBudget::with_cap(Some(cap)))?
-        .into_frame(&[], None)
+    read_csv_reader_in(input.as_bytes(), options, CsvReadSelection { dates: &[], index: None }, &mut MemoryBudget::with_cap(Some(cap)))
 }
 
 fn assert_cap_tracks_peak(input: &str) {
@@ -101,14 +100,18 @@ fn assert_cap_tracks_peak(input: &str) {
             Err(error) => panic!("unexpected CSV error: {error}"),
         }
     }
-    let (frame, peak) = measure(|| csv_frame(input, high, &options));
+    let mut budget = MemoryBudget::with_cap(Some(high));
+    let _ = budget.workspace("warm").reserve(1, 0);
+    let (frame, peak) = measure(|| {
+        read_csv_reader_in(input.as_bytes(), &options, CsvReadSelection { dates: &[], index: None }, &mut budget)
+    });
     assert!(frame.is_ok());
     assert!(peak as u64 <= high && high * 10 <= peak as u64 * 11, "cap {high}, peak {peak}");
     assert!(matches!(csv_frame(input, high - 1, &options), Err(VolasError::Memory(_))));
 }
 
 #[test]
-fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
+fn numeric_inference_keeps_exact_values_and_respects_the_working_set() {
     const CAP: u64 = 1024 * 1024;
     let options = ReadCsvOptions::default();
     let input = "integer,float,mixed\r\n,1.25,-000\r\n-9223372036854775808,+inf,\r\n7,-inf,1.5\r\n-0,NA,18446744073709551616\r\n";
@@ -150,13 +153,7 @@ fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
     let prefix = format!("x\n{}", "12\n".repeat(4094));
     for (tail, typing_bytes) in [("no", 64 * 1024), ("12", 64 * 1024), (".5", 64 * 1024), (".5", 80 * 1024)] {
         let input = format!("{prefix}{tail}\n");
-        let table = read_csv_table_from_reader(
-            input.as_bytes(),
-            &options,
-            MemoryBudget::with_cap(Some(typing_bytes)),
-        )
-        .unwrap();
-        let result = table.into_frame(&[], None);
+        let result = csv_frame(&input, typing_bytes, &options);
         match (tail, result) {
             ("no", Ok(frame)) => {
                 let column = frame.column("x").unwrap();
@@ -193,8 +190,7 @@ fn quote_errors_report_the_start_of_the_record_across_reads() {
         let read = |remaining: &[u8], has_header| {
             let reader = ShortReads { remaining, max_bytes };
             let opts = ReadCsvOptions { has_header, ..Default::default() };
-            read_csv_table_from_reader(reader, &opts, MemoryBudget::host_default())?
-                .into_frame(&[], None)
+            read_csv_reader_in(reader, &opts, CsvReadSelection { dates: &[], index: None }, &mut MemoryBudget::host_default())
         };
         for (tail, reason) in [
             ("\"unterminated\r\n", "unterminated quoted field"),
@@ -248,15 +244,15 @@ fn missing_markers_apply_after_record_boundaries_and_unescaping() {
             };
             let options = ReadCsvOptions { delimiter: b';', na_values, ..Default::default() };
             let read = |remaining: &[u8]| {
-                read_csv_table_from_reader(
+                read_csv_reader_in(
                     ShortReads { remaining, max_bytes },
                     &options,
-                    MemoryBudget::host_default(),
+                    CsvReadSelection { dates: if enabled { &dates } else { &[] }, index: None },
+                    &mut MemoryBudget::host_default(),
                 )
             };
-            let table = read(input.as_bytes()).unwrap();
-            assert_eq!(table.names(), &["MISSING", "t", "e"]);
-            let frame = table.into_frame(if enabled { &dates } else { &[] }, None).unwrap();
+            let frame = read(input.as_bytes()).unwrap();
+            assert_eq!(frame.names(), &["MISSING", "t", "e"]);
             assert_eq!((frame.height(), frame.width()), (2, 3));
             let text = frame.column("MISSING").unwrap();
             assert_eq!(text.is_valid(0), !enabled);

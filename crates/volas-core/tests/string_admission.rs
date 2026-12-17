@@ -14,7 +14,7 @@ use volas_core::column::selection::{Keep, Replacement, Selection};
 
 #[test]
 fn frame_extreme_quote_matches_non_default_column_outputs() {
-    use volas_core::{ColumnOpPlan, MemoryBudget, NanPolicy, Reduction, ReductionOptions};
+    use volas_core::{column::ColumnOpPlan, MemoryBudget, NanPolicy, Reduction, ReductionOptions};
 
     let text = Column::str_from_options([
         Some("a long key".into()),
@@ -45,10 +45,13 @@ fn frame_extreme_quote_matches_non_default_column_outputs() {
             let bytes: u128 = columns
                 .iter()
                 .map(|column| {
-                    column
+                    let before = budget.committed();
+                    let out = column
                         .cumulatively_reduce(operation, options, &mut budget)
-                        .unwrap()
-                        .storage_bytes()
+                        .unwrap();
+                    let charged = budget.committed().saturating_sub(before);
+                    drop(out);
+                    charged
                 })
                 .sum();
             assert_eq!(plan.persistent_bytes(), bytes, "{options:?} {operation:?}");
@@ -259,7 +262,7 @@ fn selection_rejects_cross_domain_replacements_regardless_of_mask() {
 }
 
 #[test]
-fn compare_str_scalar_and_check_writes_string_atomicity() {
+fn compare_str_scalar_and_stage_cell_writes_string_atomicity() {
     let col = Column::str_from_options([Some("b".into()), None, Some("a".into())]);
     let eq = col.compare_str_scalar("a", CmpOp::Eq).unwrap();
     assert_eq!(eq.as_bool().unwrap(), &[false, false, true]);
@@ -285,7 +288,7 @@ fn compare_str_scalar_and_check_writes_string_atomicity() {
     )
     .unwrap();
     let batch = df
-        .check_writes(vec![
+        .stage_cell_writes(&[
             CellWrite {
                 col: 0,
                 rows: vec![0, 1],
@@ -322,7 +325,7 @@ fn compare_str_scalar_and_check_writes_string_atomicity() {
     )
     .unwrap();
     let all_rows: Vec<usize> = (0..rows).collect();
-    let err = wide.check_writes(vec![
+    let err = wide.stage_cell_writes(&[
         CellWrite {
             col: 0,
             rows: vec![0],
@@ -476,8 +479,7 @@ fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
 #[test]
 fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     use volas_core::{
-        index::RowStride, sum_column_bytes, BufferKind, DType, SliceMode,
-        ValiditySpec,
+        index::RowStride, sum_column_bytes, DType, SliceMode,
     };
 
     // ColumnIdentity distinguishes inline Bitmap bits for <= 64 rows.
@@ -506,49 +508,11 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     assert_eq!(s.cummax().unwrap().storage_bytes(), 4 * 8 + 9 + 8);
     assert_eq!(s.cummin().unwrap().storage_bytes(), 4 * 8 + 10 + 8);
     assert_eq!(s.take(&[1, 0]).unwrap().storage_bytes(), 3 * 8 + 5 + 8);
-    assert_eq!(s.gather_buffer_kind([2, 0].into_iter(), 0, 0).unwrap().bytes(), 3 * 8 + 9 + 8);
     assert_eq!(s.take(&[2, 0]).unwrap().storage_bytes(), 3 * 8 + 9);
-    assert_eq!(
-        BufferKind::FixedColumn {
-            dtype: DType::F64,
-            rows: 10,
-            spare: 0,
-            validity: ValiditySpec::None
-        }
-        .bytes(),
-        80
-    );
-    assert_eq!(
-        BufferKind::FixedColumn {
-            dtype: DType::F32,
-            rows: 10,
-            spare: 0,
-            validity: ValiditySpec::None
-        }
-        .bytes(),
-        40
-    );
-    assert_eq!(
-        BufferKind::FixedColumn {
-            dtype: DType::Bool,
-            rows: 10,
-            spare: 0,
-            validity: ValiditySpec::None
-        }
-        .bytes(),
-        10
-    );
-    assert!(
-        BufferKind::StrColumn {
-            rows: 10,
-            spare_rows: 0,
-            payload_bytes: 10,
-            spare_bytes: 0,
-            validity: ValiditySpec::None,
-        }
-        .bytes()
-            > 80
-    );
+    assert_eq!(Column::f64(vec![0.0; 10]).storage_bytes(), 80);
+    assert_eq!(Column::f32(vec![0.0; 10]).storage_bytes(), 40);
+    assert_eq!(Column::bool(vec![false; 10]).storage_bytes(), 10);
+    assert!(Column::str(vec!["x".into(); 10]).storage_bytes() > 80);
 
     // Streaming Column::cast(DType::Utf8) across every dtype + missing cells.
     let f_cast = Column::f64_with(
@@ -639,7 +603,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
         Err(VolasError::Memory(_))
     ));
 
-    // Multi-column check_writes on shared columns refuses before rebuilding any column.
+    // Multi-column stage_cell_writes on shared columns refuses before rebuilding any column.
     let one = Column::str(vec!["y".into()]);
     let writes: Vec<CellWrite> = (0..cols_n)
         .map(|col| CellWrite {
@@ -649,11 +613,11 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
         })
         .collect();
     assert!(matches!(
-        df.check_writes(writes, &mut volas_core::MemoryBudget::host_default()),
+        df.stage_cell_writes(&writes, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
 
-    // Multi-row unsorted duplicate check_writes on a small Str column preserves exact last-write-wins.
+    // Multi-row unsorted duplicate stage_cell_writes on a small Str column preserves exact last-write-wins.
     let mut small = DataFrame::new(
         vec!["s".into()],
         vec![Column::str(vec!["aa".into(), "bbb".into(), "cccc".into()])],
@@ -661,7 +625,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     )
     .unwrap();
     let batch = small
-        .check_writes(vec![CellWrite {
+        .stage_cell_writes(&[CellWrite {
             col: 0,
             rows: vec![2, 0, 2],
             values: Column::str(vec!["first".into(), "zero".into(), "last".into()]),

@@ -1,13 +1,11 @@
 //! Column-level datetime calendar components, predicates, formatting, rounding,
 //! and ISO calendar decomposition.
 
+use crate::buffer::Buffer;
 use crate::datetime::{self, Civil, Rounding};
-use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::materialization::{
-    BufferKind, Lifetime, MaterializationPlan, MemoryBudget, SharingMode,
-    ValiditySpec,
-};
+use crate::materialization::MemoryBudget;
+use crate::strbuf::StrBuffer;
 use crate::tz::Tz;
 use crate::validity::Validity;
 
@@ -57,32 +55,25 @@ impl Column {
         }
     }
 
-    fn map_datetime_fixed<T: Default>(
+    fn map_datetime_fixed<T: Default + crate::Element>(
         &self,
-        dtype: DType,
         role: &'static str,
         budget: &mut MemoryBudget,
         f: impl Fn(i64) -> Result<T>,
-        build: impl FnOnce(Vec<T>, Validity) -> Result<Column>,
+        build: impl FnOnce(Buffer<T>, Validity) -> Result<Column>,
     ) -> Result<Column> {
         let ns = self.datetime_ns()?;
         let n = ns.len();
         let source_validity = &self.validity;
-        let kind = BufferKind::FixedColumn {
-            dtype,
-            rows: n,
-            spare: 0,
-            validity: ValiditySpec::None,
-        };
         let mut scope = budget.scope();
-        let (plan, slot) = MaterializationPlan::single(role, n, kind);
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut out = admitted.alloc_vec::<T>(slot, n)?;
+        let workspace = scope.workspace(role);
+        let mut out = workspace.vec::<T>(n)?;
         for (row, &instant) in ns.iter().enumerate() {
-            out.push(if source_validity.is_valid(row) { f(instant)? } else { T::default() });
+            let value = if source_validity.is_valid(row) { f(instant)? } else { T::default() };
+            out.try_push(value, &workspace)?;
         }
-        admitted.finish();
-        let col = build(out, source_validity.clone())?;
+        source_validity.admit_storage_in(&mut scope)?;
+        let col = build(Buffer::from_admitted(out, &workspace)?, source_validity.clone())?;
         scope.commit();
         Ok(col)
     }
@@ -114,11 +105,10 @@ impl Column {
             }
         };
         self.map_datetime_fixed(
-            DType::I64,
             "datetime component bytes",
             budget,
             |ns| Ok(eval(ns)),
-            Column::i64_with,
+            |buf, validity| Ok(Column { data: ColumnValues::I64(buf), validity }),
         )
     }
 
@@ -136,11 +126,10 @@ impl Column {
             DatetimePredicate::IsLeapYear => Civil::is_leap_year,
         };
         self.map_datetime_fixed(
-            DType::Bool,
             "datetime predicate bytes",
             budget,
             |ns| Ok(eval(&Tz::DATETIME_COLUMN.civil(ns))),
-            Column::bool_with,
+            |buf, validity| Ok(Column { data: ColumnValues::Bool(buf), validity }),
         )
     }
 
@@ -161,27 +150,15 @@ impl Column {
                 total_bytes = total_bytes.saturating_add(eval(instant, &Tz::DATETIME_COLUMN).len() as u128);
             }
         }
-        let kind = BufferKind::StrColumn {
-            rows: n,
-            spare_rows: 0,
-            payload_bytes: total_bytes,
-            spare_bytes: 0,
-            validity: ValiditySpec::None,
-        };
+        let data_len = usize::try_from(total_bytes)
+            .map_err(|_| crate::materialization::capacity_overflow("datetime name bytes"))?;
         let mut scope = budget.scope();
-        let (plan, slot) = MaterializationPlan::single("datetime name bytes", n, kind);
-        let mut admitted = plan.admit(&mut scope)?;
-        let data_len = usize::try_from(total_bytes).map_err(|_| crate::materialization::capacity_overflow("datetime name bytes"))?;
-        let mut builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
-        for (row, &instant) in ns.iter().enumerate() {
-            if source_validity.is_valid(row) {
-                builder.push(eval(instant, &Tz::DATETIME_COLUMN));
-            } else {
-                builder.push("");
-            }
-        }
-        admitted.finish();
-        let col = Column::from_str_buffer(builder.finish(), source_validity.clone())?;
+        let cells = ns.iter().enumerate().map(|(row, &instant)| {
+            Ok(if source_validity.is_valid(row) { eval(instant, &Tz::DATETIME_COLUMN) } else { "" })
+        });
+        let strbuf = StrBuffer::build_in_budget(n, data_len, cells, &mut scope)?;
+        source_validity.admit_storage_in(&mut scope)?;
+        let col = Column::from_str_buffer(strbuf, source_validity.clone())?;
         scope.commit();
         Ok(col)
     }
@@ -197,11 +174,10 @@ impl Column {
             ));
         }
         self.map_datetime_fixed(
-            DType::Datetime,
             "rounded datetime values",
             budget,
             |ns| datetime::round_wall(ns, &Tz::DATETIME_COLUMN, unit_ns, mode),
-            Column::datetime_with,
+            Column::from_datetime_buffer,
         )
     }
 
@@ -247,40 +223,39 @@ impl Column {
                 (sum, largest)
             }
         };
-        let kind = BufferKind::StrColumn {
-            rows: n,
-            spare_rows: 0,
-            payload_bytes: total_bytes,
-            spare_bytes: 0,
-            validity: ValiditySpec::None,
-        };
-        let data_len = usize::try_from(total_bytes).map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
-        let scratch_len = usize::try_from(scratch_bytes).map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
+        let data_len = usize::try_from(total_bytes)
+            .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
+        let scratch_len = usize::try_from(scratch_bytes)
+            .map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
         let token_bytes = formatter.as_ref().map_or(0, datetime::Strftime::token_bytes);
-        let mut plan = MaterializationPlan::new("string bytes", n);
-        let slot = plan.push(kind, SharingMode::Owned, Lifetime::Persistent);
-        let scratch_slot = plan.push(
-            BufferKind::Overhead { bytes: scratch_bytes + token_bytes },
-            SharingMode::Owned,
-            Lifetime::Transient { stage: 0 },
-        );
+        let output_bytes = super::selection::storage_bytes(crate::DType::Utf8, n, false, total_bytes);
+        let peak = output_bytes.saturating_add(scratch_bytes).saturating_add(token_bytes);
+        budget.check_transient(n, peak, "strftime bytes")?;
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        admitted.claim_external(scratch_slot, token_bytes);
-        let mut builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
-        let mut scratch = String::from_utf8(admitted.alloc_vec(scratch_slot, scratch_len)?)
-            .expect("empty UTF-8 scratch");
+        let workspace = scope.workspace("string bytes");
+        let _token_guard = workspace.with_role("strftime tokens").reserve(1, token_bytes)?;
+        let scratch_vec = workspace.with_role("strftime bytes").vec::<u8>(scratch_len)?;
+        let (scratch_raw, _scratch_owner) = scratch_vec.into_parts();
+        let mut scratch = String::from_utf8(scratch_raw).expect("empty UTF-8 scratch");
+        let off_ws = workspace.with_role("string offsets");
+        let count = n.checked_add(1)
+            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+        let mut offsets = off_ws.vec::<i64>(count)?;
+        offsets.try_push(0, &off_ws)?;
+        let mut data = workspace.vec::<u8>(data_len)?;
         for (row, &instant) in ns.iter().enumerate() {
-            if !source_validity.is_valid(row) {
-                builder.push("");
-            } else {
+            if source_validity.is_valid(row) {
                 formatter.as_ref().expect("present datetime")
                     .write_prepared(instant, &Tz::DATETIME_COLUMN, &mut scratch);
-                builder.push(&scratch);
+                data.try_extend_from_slice(scratch.as_bytes(), &workspace)?;
             }
+            let offset = i64::try_from(data.len())
+                .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
+            offsets.try_push(offset, &off_ws)?;
         }
-        admitted.finish();
-        let col = Column::from_str_buffer(builder.finish(), source_validity.clone())?;
+        source_validity.admit_storage_in(&mut scope)?;
+        let strbuf = StrBuffer::from_admitted_parts(offsets, data, &workspace)?;
+        let col = Column::from_str_buffer(strbuf, source_validity.clone())?;
         scope.commit();
         Ok(col)
     }
@@ -292,38 +267,28 @@ impl Column {
         let ns = self.datetime_ns()?;
         let n = ns.len();
         let source_validity = &self.validity;
-        let mut mat = MaterializationPlan::new("isocalendar frame bytes", n);
-        let col_kind = BufferKind::FixedColumn {
-            dtype: DType::I64,
-            rows: n,
-            spare: 0,
-            validity: ValiditySpec::None,
-        };
-        let year_slot = mat.push(col_kind, SharingMode::Owned, Lifetime::Persistent);
-        let week_slot = mat.push(col_kind, SharingMode::Owned, Lifetime::Persistent);
-        let day_slot = mat.push(col_kind, SharingMode::Owned, Lifetime::Persistent);
         let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope)?;
-        let mut years = admitted.alloc_vec::<i64>(year_slot, n)?;
-        let mut weeks = admitted.alloc_vec::<i64>(week_slot, n)?;
-        let mut days = admitted.alloc_vec::<i64>(day_slot, n)?;
+        let workspace = scope.workspace("isocalendar frame bytes");
+        let mut years = workspace.vec::<i64>(n)?;
+        let mut weeks = workspace.vec::<i64>(n)?;
+        let mut days = workspace.vec::<i64>(n)?;
         for (row, &instant) in ns.iter().enumerate() {
             if !source_validity.is_valid(row) {
-                years.push(0);
-                weeks.push(0);
-                days.push(0);
+                years.try_push(0, &workspace)?;
+                weeks.try_push(0, &workspace)?;
+                days.try_push(0, &workspace)?;
             } else {
                 let (y, w, d) = datetime::isocalendar_ns(instant, &Tz::DATETIME_COLUMN);
-                years.push(i64::from(y));
-                weeks.push(i64::from(w));
-                days.push(i64::from(d));
+                years.try_push(i64::from(y), &workspace)?;
+                weeks.try_push(i64::from(w), &workspace)?;
+                days.try_push(i64::from(d), &workspace)?;
             }
         }
-        admitted.finish();
+        source_validity.admit_storage_in(&mut scope)?;
         let cols = [
-            Column::i64_with(years, source_validity.clone())?,
-            Column::i64_with(weeks, source_validity.clone())?,
-            Column::i64_with(days, source_validity.clone())?,
+            Column { data: ColumnValues::I64(Buffer::from_admitted(years, &workspace)?), validity: source_validity.clone() },
+            Column { data: ColumnValues::I64(Buffer::from_admitted(weeks, &workspace)?), validity: source_validity.clone() },
+            Column { data: ColumnValues::I64(Buffer::from_admitted(days, &workspace)?), validity: source_validity.clone() },
         ];
         scope.commit();
         Ok(cols)

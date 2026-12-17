@@ -1,6 +1,6 @@
 use crate::{raw::indicators as raw, IndicatorCodec, IndicatorKernel};
 use crate::raw::indicators::test_support::values as col_values;
-use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
+use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
 use volas_core::VolasError;
 use crate::IndicatorOptions;
 
@@ -11,14 +11,7 @@ pub(super) fn encode_words(codec: &IndicatorCodec, state: &crate::IndicatorState
 }
 
 pub(super) fn workspace(cap: u64) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("kernel recovery", 1);
-    let slot = plan.push_workspace(0, 0);
-    let mut budget = MemoryBudget::with_cap(Some(cap));
-    let mut scope = budget.scope();
-    let (admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, slot).unwrap();
-    admitted.finish();
-    scope.commit();
-    workspace
+    MemoryBudget::with_cap(Some(cap)).workspace("kernel recovery")
 }
 
 pub(super) fn check_bits(actual: &[f64], expected: &[f64]) {
@@ -63,18 +56,22 @@ fn promoted_sum_and_variance_boxes_stay_charged_until_drop() {
     let mut sum = SlidingSumState::with_budget(&budget);
     assert_eq!(sum.try_step(1, 2, 2, &row), Err(SpillExhausted));
     assert_eq!(budget.live_bytes(), 0);
-    budget.set_limit(box_bytes).unwrap();
+    drop(sum);
+    let budget = SpillBudget::new(box_bytes);
+    let mut sum = SlidingSumState::with_budget(&budget);
     sum.try_step(1, 2, 2, &row).unwrap();
     assert_eq!(budget.live_bytes(), box_bytes);
     drop(sum);
     assert_eq!(budget.live_bytes(), 0);
 
+    let budget = SpillBudget::new(2 * box_bytes - 1);
     let mut variance = UnanchoredVariance::with_budget(&budget);
-    budget.set_limit(2 * box_bytes - 1).unwrap();
     assert_eq!(variance.try_advance(1, 2, 2, &row), Err(SpillExhausted));
     assert_eq!(budget.live_bytes(), 0);
     assert_eq!(variance.count(), 0);
-    budget.set_limit(2 * box_bytes).unwrap();
+    drop(variance);
+    let budget = SpillBudget::new(2 * box_bytes);
+    let mut variance = UnanchoredVariance::with_budget(&budget);
     variance.try_advance(1, 2, 2, &row).unwrap();
     assert_eq!(budget.live_bytes(), 2 * box_bytes);
     drop(variance);
@@ -189,7 +186,7 @@ fn dense_sma_and_vr_recovery_respect_request_budget() {
     let vr_cap = minimal_admitted_cap(|budget| {
         indicators::vr(&close, &ordinary_vol, period, 0, IndicatorOptions::default(), budget)
     });
-    let mut tight = MemoryBudget::with_cap(Some(vr_cap));
+    let mut tight = MemoryBudget::with_cap(Some(vr_cap.saturating_sub(volas_core::BUFFER_OWNER_BYTES as u64)));
     assert!(matches!(
         indicators::vr(&close, &spanning_vol, period, 0, IndicatorOptions::default(), &mut tight),
         Err(VolasError::Memory(_))
@@ -478,7 +475,7 @@ fn group_wide_ring_recoveries_respect_request_budget() {
     // TTM Squeeze momentum & on (use period = 12 so lookback 2*12-2 = 22 < n = 32)
     let sq_period = 12;
     let cap = minimal_admitted_cap(|b| indicators::ttm_squeeze_momentum(&ord_h, &ord_l, &ord_c, sq_period, 0, opts, b));
-    let mut tight = MemoryBudget::with_cap(Some(cap));
+    let mut tight = MemoryBudget::with_cap(Some(cap.saturating_sub(volas_core::BUFFER_OWNER_BYTES as u64)));
     // A flat extreme window fits the same inline expansion as an ordinary one.
     // Isolated exponents keep more independent terms live in the exact fit.
     let spread = Column::f64((0..n).map(|i| 2.0_f64.powi(1020 - 64 * (i % 23) as i32)).collect());
@@ -538,17 +535,17 @@ fn brar_and_vortex_settle_admit_all_buffers_against_workspace() {
     let close: Vec<f64> = (0..n).map(|i| 101.0 + i as f64).collect();
     let line = (n * size_of::<f64>()) as u64;
 
-    // BRAR holds inputs (2 lines) + means (2 lines) = 4 lines simultaneously.
+    // BRAR holds inputs + means simultaneously.
     assert!(
         matches!(
-            raw::brar_ar_with_workspace(&open, &high, &low, 4, &workspace(4 * line - 1)),
+            raw::brar_ar_with_workspace(&open, &high, &low, 4, &workspace(2 * line - 1)),
             Err(VolasError::Memory(_))
         ),
         "brar_ar must admit inputs + means against workspace"
     );
     assert!(
         matches!(
-            raw::brar_br_with_workspace(&high, &low, &close, 4, &workspace(4 * line - 1)),
+            raw::brar_br_with_workspace(&high, &low, &close, 4, &workspace(2 * line - 1)),
             Err(VolasError::Memory(_))
         ),
         "brar_br must admit inputs + means against workspace"
@@ -584,7 +581,7 @@ fn wma_pass_infinite_input_admits_output_against_workspace() {
         "wma_pass infinite-input path must admit output against workspace"
     );
     let expected = raw::wma_pass(&data, 2, &workspace(1 << 20)).unwrap();
-    let got = raw::wma_pass(&data, 2, &workspace(line)).unwrap();
+    let got = raw::wma_pass(&data, 2, &workspace(line + 160)).unwrap();
     check_bits(&got, &expected);
 }
 

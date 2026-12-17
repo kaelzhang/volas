@@ -38,13 +38,13 @@ def _capped(body: str, library: Path, pages: int = 64) -> list[dict]:
     return [json.loads(line[len(MARKER):]) for line in stdout.splitlines() if line.startswith(MARKER)]
 
 
-# One capped export, reported as a MARKER line: its plan, its refusal or
+# One capped export, reported as a MARKER line: its refusal or
 # result, and the measured interval peak or its error.
 _REPORT = """
 import json
 from test.export_peak_measurement import measure_interval
 
-def report(name, plan, operation):
+def report(name, operation):
     result = None
     with measure_interval() as measurement:
         try:
@@ -54,7 +54,7 @@ def report(name, plan, operation):
         else:
             refusal = None
     print("EXPORT_ALLOCATION " + json.dumps({
-        "name": name, "plan": plan, "refusal": refusal, **measurement, "cap": cap,
+        "name": name, "refusal": refusal, **measurement, "cap": cap,
         "values": None if result is None or refusal else repr(result[:3].tolist()),
     }), flush=True)
     del result
@@ -105,9 +105,8 @@ def test_explicit_export_uses_one_admitted_working_set(host_cap_library):
     exec_frame = volas.DataFrame({"x": np.array([0.5, 1.5, -3.0])})
     assert exec_frame.exec("x", dtype="float32").tolist() == np.array([0.5, 1.5, -3.0], dtype="float32").tolist()
     assert exec_frame.exec("x", dtype="float32").dtype == np.float32
-    assert exec_frame._export_plan("exec_dtype", directive="x", dtype="float32") == 3 * (8 + 4)
 
-    # The whole working set is admitted at once: a plan exactly at the cap is
+    # The whole working set is admitted at once: an export exactly at the cap is
     # admitted, one past it refused before anything is allocated.
     results = _capped("""
         import numpy as np, pyarrow as pa
@@ -116,8 +115,13 @@ def test_explicit_export_uses_one_admitted_working_set(host_cap_library):
         n = cap // 12
         for name, rows in (("float32 at cap", n), ("float32 past cap", n + 1)):
             s = volas.Series.from_arrow(pa.array(np.arange(rows) * 0.5), copy=False)
-            report(name, s._export_plan("to_numpy_dtype", dtype="float32"), lambda: s.to_numpy(dtype="float32"))
+            report(name, lambda: s.to_numpy(dtype="float32"))
             del s
+        n_exec = (cap - 2048) // 12
+        for name, rows in (("exec float32 at cap", n_exec), ("exec float32 past cap", cap // 12 + 1)):
+            f = volas.DataFrame.from_arrow(pa.table({"x": pa.array(np.arange(rows) * 0.5)}), copy=False)
+            report(name, lambda: f.exec("x", dtype="float32"))
+            del f
         # Import text while its offsets and payload fit the cap. The direct
         # fixed-width export can still reach it and exceed it by exactly one byte.
         cases = (
@@ -127,22 +131,19 @@ def test_explicit_export_uses_one_admitted_working_set(host_cap_library):
         )
         for name, rows, dtype in cases:
             t = volas.Series.from_arrow(pa.array(["a"] * rows, type=pa.large_string()))
-            report(name, t._export_plan("to_numpy_dtype", dtype=dtype), lambda: t.to_numpy(dtype=dtype))
+            report(name, lambda: t.to_numpy(dtype=dtype))
             del t
     """, host_cap_library, pages=24)
     by_name = {result["name"]: result for result in results}
     assert set(by_name) == {
-        "float32 at cap", "float32 past cap", "text at cap", "text one row past cap", "text one byte past cap",
+        "float32 at cap", "float32 past cap",
+        "exec float32 at cap", "exec float32 past cap",
+        "text at cap", "text one row past cap", "text one byte past cap",
     }, results
     cap = results[0]["cap"]
-    assert by_name["float32 at cap"]["plan"] == cap - cap % 12
-    assert by_name["float32 past cap"]["plan"] == cap - cap % 12 + 12
-    assert by_name["text at cap"]["plan"] == cap
-    assert by_name["text one row past cap"]["plan"] == cap + 16
-    assert by_name["text one byte past cap"]["plan"] == cap + 1
-    for name in ("float32 at cap", "text at cap"):
+    for name in ("float32 at cap", "exec float32 at cap", "text at cap"):
         assert by_name[name]["refusal"] is None, by_name[name]
-    for name in ("float32 past cap", "text one row past cap", "text one byte past cap"):
+    for name in ("float32 past cap", "exec float32 past cap", "text one row past cap", "text one byte past cap"):
         result = by_name[name]
         assert result["refusal"] is not None and "physical memory" in result["refusal"], result
         peak = required_interval_peak(result)
@@ -176,27 +177,23 @@ def test_many_short_strings_pay_for_the_actual_conversion(host_cap_library):
         else:
             raise AssertionError("a fixed-width text target needs a fill value")
         for name, series, kwargs in cases:
-            export = "to_numpy_object" if kwargs["dtype"] == "object" else "to_numpy_dtype"
-            plan_kwargs = {k: v for k, v in kwargs.items() if not (export == "to_numpy_object" and k == "dtype")}
-            report(name, series._export_plan(export, **plan_kwargs), lambda: series.to_numpy(**kwargs))
+            report(name, lambda: series.to_numpy(**kwargs))
     """, host_cap_library)
     by_name = {result["name"]: result for result in results}
     assert len(by_name) == 6, results
     for name in ("U", "S", "U2 missing"):
         result = by_name[name]
         assert result["refusal"] is None, result
-        assert result["plan"] <= result["cap"], result
         peak = required_interval_peak(result)
         assert peak <= result["cap"], result
     for name in ("T", "text object", "number object"):
         result = by_name[name]
-        assert result["plan"] > result["cap"], result
         assert result["refusal"] is not None and "physical memory" in result["refusal"], result
         peak = required_interval_peak(result)
         assert peak < result["cap"] // 8, result
 
 
-def test_tracing_allows_direct_and_boxed_exports_with_analytic_pricing():
+def test_tracing_allows_direct_and_boxed_exports_with_analytic_pricing(host_cap_library):
     out = run_child(child_prelude() + textwrap.dedent("""
         import json, tracemalloc, numpy as np, pyarrow as pa, volas
         cells = ["ab", None, "çé", "2020-01-01"]
@@ -218,36 +215,53 @@ def test_tracing_allows_direct_and_boxed_exports_with_analytic_pricing():
             "T": lambda: boxed_text.to_numpy(dtype="T", na_value=""),
             "object": lambda: numbers.to_numpy(dtype="object"),
         }
-        boxed_plans = {
-            "T": lambda: boxed_text._export_plan("to_numpy_dtype", dtype="T", na_value=""),
-            "object": lambda: numbers._export_plan("to_numpy_object"),
-        }
         untraced_direct = {name: export().tolist() for name, export in direct.items()}
         untraced_boxed = {name: repr(export().tolist()) for name, export in boxed.items()}
-        untraced_plans = {name: plan() for name, plan in boxed_plans.items()}
         tracemalloc.start()
         traced_direct = {name: export().tolist() for name, export in direct.items()}
         traced_boxed = {name: repr(export().tolist()) for name, export in boxed.items()}
-        traced_plans = {name: plan() for name, plan in boxed_plans.items()}
         tracemalloc.stop()
         print(json.dumps({
             "direct_same": traced_direct == untraced_direct,
             "boxed_same": traced_boxed == untraced_boxed,
-            "plans_same": traced_plans == untraced_plans,
             "traced_boxed": traced_boxed,
-            "traced_plans": traced_plans,
             "untraced_direct": repr(untraced_direct),
         }))
     """))
     result = json.loads(out.splitlines()[-1])
     assert result["direct_same"], result
     assert result["boxed_same"], result
-    assert result["plans_same"], result
     assert result["traced_boxed"]["T"] == repr(["2020-01-01", ""])
     assert result["traced_boxed"]["object"] == repr(["1.5", "2"])
-    # Analytic pricing charges boxed string objects beyond raw pointer/output buffers.
-    assert result["traced_plans"]["T"] > 2 * 8, result
-    assert result["traced_plans"]["object"] > 2 * 8, result
+
+    # Admission under tracemalloc matches untraced admission: at a cap that fits
+    # n * 8 pointer bytes but not the boxed objects, T and object refuse both
+    # untraced and under tracemalloc; at a cap fitting the boxed peak, both succeed.
+    results = _capped("""
+        import tracemalloc, numpy as np, pyarrow as pa
+        n_over = cap // 24
+        n_fit = cap // 512
+        for mode in ("untraced", "traced"):
+            if mode == "traced":
+                tracemalloc.start()
+            t_over = volas.Series.from_arrow(pa.array(["2020-01-01"] * n_over, type=pa.large_string()), copy=False)
+            t_fit = volas.Series.from_arrow(pa.array(["2020-01-01"] * n_fit, type=pa.large_string()), copy=False)
+            report(f"{mode} T over", lambda: t_over.to_numpy(dtype="T", na_value=""))
+            report(f"{mode} object over", lambda: t_over.to_numpy(dtype="object"))
+            report(f"{mode} T fit", lambda: t_fit.to_numpy(dtype="T", na_value=""))
+            report(f"{mode} object fit", lambda: t_fit.to_numpy(dtype="object"))
+            del t_over, t_fit
+            if mode == "traced":
+                tracemalloc.stop()
+    """, host_cap_library, pages=64)
+    by_name = {entry["name"]: entry for entry in results}
+    for mode in ("untraced", "traced"):
+        for kind in ("T", "object"):
+            over = by_name[f"{mode} {kind} over"]
+            assert over["refusal"] is not None and "physical memory" in over["refusal"], over
+            assert required_interval_peak(over) < over["cap"] // 8, over
+            fit = by_name[f"{mode} {kind} fit"]
+            assert fit["refusal"] is None, fit
 
 
 def test_filled_native_export_prices_output_and_mask_together(host_cap_library):
@@ -261,40 +275,41 @@ def test_filled_native_export_prices_output_and_mask_together(host_cap_library):
         dense = np.arange(n) * 0.5
         s = volas.Series.from_arrow(pa.array(dense, mask=np.arange(n) % 7 == 3), copy=False)
         d = volas.Series.from_arrow(pa.array(dense), copy=False)
+        nan_vals = dense.copy()
+        nan_vals[3::7] = np.nan
+        nan_only = volas.Series.from_arrow(pa.array(nan_vals), copy=False)
         h = cap // 16 - 1
-        both = volas.DataFrame({"x": s.iloc[:h], "y": s.iloc[:h]})
-        mixed = volas.DataFrame({"x": s.iloc[:h], "y": d.iloc[:h]})
-        exact = s.iloc[: cap // 9]
+        sh = volas.Series.from_arrow(pa.array(dense[:h], mask=np.arange(h) % 7 == 3), copy=False)
+        dh = volas.Series.from_arrow(pa.array(dense[:h]), copy=False)
+        both = volas.DataFrame({"x": sh, "y": sh})
+        mixed = volas.DataFrame({"x": sh, "y": dh})
+        ne = cap // 9
+        exact = volas.Series.from_arrow(pa.array(dense[:ne], mask=np.arange(ne) % 7 == 3), copy=False)
         cases = [
             ("series filled", s, dict(dtype="float64", na_value=0.0)),
             ("series unfilled", s, dict(dtype="float64")),
             ("series dense filled", d, dict(dtype="float64", na_value=0.0)),
+            ("series valid_nan filled", nan_only, dict(dtype="float64", na_value=0.0)),
             ("frame filled", both, dict(dtype="float64", na_value=0.0)),
             ("frame mixed filled", mixed, dict(dtype="float64", na_value=0.0)),
             ("series exact", exact, dict(dtype="float64", na_value=0.0)),
         ]
         for name, owner, kwargs in cases:
-            report(name, owner._export_plan("to_numpy_dtype", **kwargs), lambda: owner.to_numpy(**kwargs))
+            report(name, lambda: owner.to_numpy(**kwargs))
     """, host_cap_library, pages=72)
     by_name = {result["name"]: result for result in results}
-    assert len(by_name) == 6, results
+    assert len(by_name) == 7, results
     cap = results[0]["cap"]
-    n, h = cap // 8 - 1, cap // 16 - 1
-    assert by_name["series filled"]["plan"] == 9 * n
-    assert by_name["series unfilled"]["plan"] == by_name["series dense filled"]["plan"] == 8 * n
-    assert by_name["frame filled"]["plan"] == by_name["frame mixed filled"]["plan"] == 17 * h
-    assert by_name["series exact"]["plan"] == 9 * (cap // 9) == cap
     for name in ("series filled", "frame filled", "frame mixed filled"):
         result = by_name[name]
         assert result["refusal"] is not None and "physical memory" in result["refusal"], result
         peak = required_interval_peak(result)
         assert peak < cap // 8, result
-    for name in ("series unfilled", "series dense filled", "series exact"):
+    for name in ("series unfilled", "series dense filled", "series valid_nan filled", "series exact"):
         assert by_name[name]["refusal"] is None, by_name[name]
 
 
 def test_row_exports_are_catalogued_and_admitted(host_cap_library):
-    assert volas.Row._export_catalog() == ["to_numpy", "to_numpy_object", "to_numpy_dtype", "to_dict"]
     frame = volas.DataFrame.from_arrow(pa.table({
         "b": pa.array([2.5]), "a": pa.array([7], type=pa.int64()), "t": pa.array(["xy"]),
         "d": pa.array([0], type=pa.timestamp("ns")), "k": pa.array([True]), "n": pa.array([None], type=pa.int64()),
@@ -306,26 +321,19 @@ def test_row_exports_are_catalogued_and_admitted(host_cap_library):
     assert got["a"] == 7 and type(got["a"]) is int
     assert got["t"] == "xy" and isinstance(got["d"], volas.Timestamp) and got["k"] is True
     assert got["n"] is volas.NA
-    assert row._export_plan("to_dict") > 0
     with pytest.raises(TypeError, match="missing values"):
         row.to_numpy()
-    with pytest.raises(TypeError, match="missing values"):
-        row._export_plan("to_numpy")
     assert row.to_numpy(dtype="object")[-1] is volas.NA
-    assert row._export_plan("to_numpy_object") > 0
     numeric = volas.DataFrame.from_arrow(pa.table({"x": pa.array([1.5]), "y": pa.array([3], type=pa.int32())})).iloc[0]
     result = numeric.to_numpy()
     assert result.tolist() == [1.5, 3] and result.dtype == object and type(result[1]) is int
     assert numeric.to_numpy(dtype="float64").tolist() == [1.5, 3.0]
-    assert numeric._export_plan("to_numpy_dtype", dtype="float64") == 2 * 8
     wide = volas.DataFrame.from_arrow(pa.table({"x": pa.array([2**60], type=pa.int64())})).iloc[0]
     assert wide.to_numpy().dtype == np.int64 and wide.to_numpy().tolist() == [2**60]
     assert wide.to_numpy(dtype="float64").tolist() == [float(2**60)]
     inexact = volas.DataFrame({"x": [2**60 + 1]}).iloc[0]
     with pytest.raises(ValueError, match="not exactly representable"):
         inexact.to_numpy(dtype="float64")
-    with pytest.raises(ValueError):
-        row._export_plan("items")
 
     # A wide row: its float array fits the cap, its dict (boxed names, boxed
     # values and the dict's tables) does not, and is refused before it exists.
@@ -342,28 +350,44 @@ def test_row_exports_are_catalogued_and_admitted(host_cap_library):
         def as_array(export):
             out = export()
             return out if hasattr(out, "tolist") else __import__("numpy").array(list(out.values()))
-        report("to_numpy", row._export_plan("to_numpy"), lambda: as_array(row.to_numpy))
-        report("to_dict", row._export_plan("to_dict"), lambda: as_array(row.to_dict))
+        report("to_numpy", lambda: as_array(row.to_numpy))
+        report("to_dict", lambda: as_array(row.to_dict))
     """, host_cap_library)
     by_name = {result["name"]: result for result in results}
-    assert by_name["to_numpy"]["refusal"] is None and by_name["to_numpy"]["plan"] == 8 * (by_name["to_numpy"]["cap"] // 3600)
-    assert by_name["to_dict"]["plan"] > by_name["to_dict"]["cap"]
+    assert by_name["to_numpy"]["refusal"] is None
     assert by_name["to_dict"]["refusal"] is not None and "physical memory" in by_name["to_dict"]["refusal"]
+    assert required_interval_peak(by_name["to_dict"]) < by_name["to_dict"]["cap"] // 8
 
-    # A dict's plan holds every table it replaced: its measured peak stays
-    # within the plan's upper bound.
+    # Measuring a large row dict export succeeds within an independent byte model
+    # of its 60,000 boxed keys, boxed floats, and CPython dict keys table.
     out = run_measuring_child(textwrap.dedent("""
-        import gc, json, pyarrow as pa, volas
-        frame = volas.DataFrame.from_arrow(pa.table({f"column{j:06d}": pa.array([j + 0.5]) for j in range(60_000)}))
+        import gc, json, sys, pyarrow as pa, volas
+        n = 60_000
+        frame = volas.DataFrame.from_arrow(pa.table({f"column{j:06d}": pa.array([j + 0.5]) for j in range(n)}))
         row = frame.iloc[0]
-        plan = row._export_plan("to_dict")
         row.to_dict()
         gc.collect()
         gc.disable()
         with measure_interval() as measurement:
             out = row.to_dict()
-        print(json.dumps({"plan": plan, **measurement}))
+        print(json.dumps({
+            "count": len(out),
+            "key_size": sys.getsizeof("column000000"),
+            "val_size": sys.getsizeof(0.5),
+            **measurement,
+        }))
     """))
     result = json.loads(out.splitlines()[-1])
-    plan, peak = result["plan"], required_interval_peak(result)
-    assert peak <= plan * 1.01, (plan, peak)
+    peak = required_interval_peak(result)
+    assert result["count"] == 60_000
+    # 60,000 entries need 131,072 dict slots (2/3 * 131072 = 87381 >= 60000):
+    # 4-byte index + 3 * 8 bytes per usable slot, up to 2x for table growth.
+    slots = 131_072
+    table_least = slots * 4 + 3 * 8 * (2 * slots // 3)
+    table_most = table_least + 64 + 4096
+    # Round each object size up to 16-byte pymalloc quantum for the upper bound.
+    key_q = ((result["key_size"] + 15) // 16) * 16
+    val_q = ((result["val_size"] + 15) // 16) * 16
+    lower = 60_000 * (result["key_size"] + result["val_size"]) + table_least
+    upper = int((60_000 * (key_q + val_q) + 2 * table_most) * 1.15)
+    assert lower * 0.90 <= peak <= upper, (peak, lower, upper)

@@ -2,18 +2,12 @@
 
 use crate::resume::StepOutcome;
 use crate::{IndicatorCodec, IndicatorKernel};
-use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
+use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Column, MemoryBudget, Result, VolasError};
 use crate::IndicatorOptions;
 
 pub(crate) fn workspace() -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("indicator codec test", 1 << 20);
-    let scratch = plan.push_workspace(0, 16 << 20);
-    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let workspace = admitted.workspace(scratch).unwrap();
-    admitted.finish(); _s.commit();
-    workspace
+    MemoryBudget::host_default().workspace("indicator codec test")
 }
 
 pub(crate) fn to_columns(inputs: &[&[f64]]) -> Vec<Column> {

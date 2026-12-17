@@ -31,7 +31,7 @@ fn interior_float_copies_keep_column_nan_facts_and_independent_writes() {
     assert!(!copy.column("mixed").unwrap().has_nan());
     assert_eq!(copy.column("mixed").unwrap().known_has_nan(), Some(false));
     df.set_column("mixed", Column::f64(vec![9.0; 4])).unwrap();
-    copy.check_writes(vec![CellWrite { col: 0, rows: vec![0], values: Column::f64(vec![8.0]) }], &mut crate::MemoryBudget::host_default())
+    copy.stage_cell_writes(&[CellWrite { col: 0, rows: vec![0], values: Column::f64(vec![8.0]) }], &mut crate::MemoryBudget::host_default())
         .unwrap()
         .land();
     assert_eq!(copy.column("clean").unwrap().to_f64_vec().unwrap(), vec![8.0, 3.0]);
@@ -54,7 +54,7 @@ fn an_interior_float_copy_releases_its_source_and_memoizes_only_its_own_bytes() 
     let copy = df.slice_rows_in_budget(1, 3, SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap();
     assert_eq!(copy.column("a").unwrap().known_has_nan(), None);
     assert!(!copy.column("a").unwrap().has_nan());
-    df.check_writes(vec![CellWrite { col: 0, rows: vec![1], values: Column::f64(vec![f64::NAN]) }], &mut crate::MemoryBudget::host_default())
+    df.stage_cell_writes(&[CellWrite { col: 0, rows: vec![1], values: Column::f64(vec![f64::NAN]) }], &mut crate::MemoryBudget::host_default())
         .unwrap()
         .land();
     assert_eq!(copy.column("a").unwrap().known_has_nan(), Some(false));

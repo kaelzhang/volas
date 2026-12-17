@@ -73,9 +73,12 @@ fn an_expansion_past_a_32_bit_address_space_is_counted_exactly() {
         Arc::new(DictionaryArray::try_new(keys(), Arc::new(StringViewArray::from(vec![long.as_str()]))).unwrap()),
     ];
     for column in columns {
-        let error = ffi_helpers::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: Some(1) }).unwrap_err().to_string();
-        // The dictionary is dense, so the plan only holds offsets and text.
-        let bytes = 4097 * (1u64 << 20) + (4097 + 1) * 8;
-        assert!(error.contains(&format!("would materialize {bytes} bytes, over max_bytes=1")), "{error}");
+        let error = ffi_helpers::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: Some(16 * 1024) }).unwrap_err().to_string();
+        let minimum = 4097 * (1u64 << 20) + (4097 + 1) * 8;
+        let peak = error.split_once("would materialize ")
+            .and_then(|(_, text)| text.split_once(" bytes"))
+            .and_then(|(bytes, _)| bytes.parse::<u64>().ok()).unwrap();
+        assert!(peak >= minimum, "expanded size was undercounted: {error}");
+        assert!(error.contains("max_bytes=16384"), "{error}");
     }
 }

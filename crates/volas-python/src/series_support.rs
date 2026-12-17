@@ -57,14 +57,22 @@ pub(crate) fn select_series_in(
 ) -> PyResult<PySeries> {
     use crate::frame_derive::RowSel;
 
-    if let RowSel::Stride(stride) = &rows {
-        let source = series_frame(series)?;
-        if let Some((start, end)) = rows.selection().contiguous_range() {
-            let frame = source.slice_rows_in_budget(start, end, volas_core::SliceMode::ReadOnly, budget)
-                .map_err(pyerr)?;
-            return series_from_frame(series, &frame);
+    let contiguous = match &rows {
+        RowSel::Contiguous(range) => Some((range.start, range.end)),
+        RowSel::Stride(stride) => {
+            let (start, count, step) = stride.parts();
+            (step == 1 || count <= 1).then(|| (start, start.saturating_add(count)))
         }
-        let frame = source.take_data_stride_in_budget(*stride, budget).map_err(pyerr)?;
+        RowSel::Positions(_) => None,
+    };
+    if let Some((start, end)) = contiguous {
+        let source = series_frame(series)?;
+        let frame = source.slice_rows_in_budget(start, end, volas_core::SliceMode::ReadOnly, budget)
+            .map_err(pyerr)?;
+        return series_from_frame(series, &frame);
+    }
+    if let RowSel::Stride(stride) = &rows {
+        let frame = series_frame(series)?.take_data_stride_in_budget(*stride, budget).map_err(pyerr)?;
         return series_from_frame(series, &frame);
     }
     let positions = rows.checked_positions(budget)?;
@@ -78,6 +86,107 @@ pub(crate) fn gather_series_in(s: &Series, rows: &[usize], budget: &mut MemoryBu
     let source = series_frame(s)?;
     let gathered = source.take_in_budget(rows, budget).map_err(pyerr)?;
     series_from_frame(s, &gathered)
+}
+
+/// Gather cells from `source` at `positions` (`None` produces NA), funding
+/// output buffers directly through `AdmittedWorkspace` and `Buffer::from_admitted`.
+pub(crate) fn optional_gather_column_in(
+    source: &Column,
+    positions: impl ExactSizeIterator<Item = Option<usize>> + Clone,
+    role: &'static str,
+    budget: &mut MemoryBudget,
+) -> volas_core::Result<Column> {
+    for pos in positions.clone().flatten() {
+        if pos >= source.len() {
+            return Err(volas_core::VolasError::Index(format!(
+                "column gather position {pos} out of bounds for length {}",
+                source.len()
+            )));
+        }
+    }
+    let rows = positions.len();
+    let scope = budget.scope();
+    let workspace = scope.workspace(role);
+
+    let has_missing = positions
+        .clone()
+        .any(|pos| pos.is_none_or(|i| !source.is_valid(i)));
+    let validity = if has_missing && rows > 0 {
+        let word_count = rows.div_ceil(64);
+        let mut words = workspace.vec::<u64>(word_count)?;
+        for _ in 0..word_count {
+            words.try_push(0, &workspace)?;
+        }
+        let slice = words.as_mut_slice();
+        for (idx, pos) in positions.clone().enumerate() {
+            if let Some(src) = pos {
+                if source.is_valid(src) {
+                    slice[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+        }
+        volas_core::Validity::from_admitted_words(words, rows, &workspace)?
+    } else {
+        volas_core::Validity::dense()
+    };
+
+    macro_rules! gather_fixed {
+        ($src:expr, $ty:ty, $ctor:ident) => {{
+            let mut out = workspace.vec::<$ty>(rows)?;
+            for pos in positions {
+                let value = match pos {
+                    Some(i) if source.is_valid(i) => $src[i],
+                    _ => Default::default(),
+                };
+                out.try_push(value, &workspace)?;
+            }
+            Column::$ctor(volas_core::Buffer::from_admitted(out, &workspace)?, validity)?
+        }};
+    }
+
+    let column = match source.view() {
+        ColumnView::F64(values, _) => gather_fixed!(values, f64, from_f64_buffer),
+        ColumnView::F32(values, _) => gather_fixed!(values, f32, from_f32_buffer),
+        ColumnView::I64(values, _) => gather_fixed!(values, i64, from_i64_buffer),
+        ColumnView::I32(values, _) => gather_fixed!(values, i32, from_i32_buffer),
+        ColumnView::Bool(values, _) => gather_fixed!(values, bool, from_bool_buffer),
+        ColumnView::Datetime(values, _) => gather_fixed!(values, i64, from_datetime_buffer),
+        ColumnView::Str(values, _) => {
+            let mut total_bytes = 0usize;
+            for i in positions.clone().flatten() {
+                if source.is_valid(i) {
+                    total_bytes = total_bytes
+                        .checked_add(values.get(i).len())
+                        .ok_or_else(|| volas_core::VolasError::Overflow("string bytes overflow".into()))?;
+                }
+            }
+            let _ = i64::try_from(total_bytes)
+                .map_err(|_| volas_core::VolasError::Overflow("string bytes overflow".into()))?;
+            let offset_len = rows
+                .checked_add(1)
+                .ok_or_else(|| volas_core::VolasError::Overflow("string offsets overflow".into()))?;
+            let mut offsets = workspace.vec::<i64>(offset_len)?;
+            let mut data = workspace.vec::<u8>(total_bytes)?;
+            offsets.try_push(0, &workspace)?;
+            let mut cursor = 0i64;
+            for pos in positions {
+                if let Some(i) = pos {
+                    if source.is_valid(i) {
+                        let bytes = values.get(i).as_bytes();
+                        data.try_extend_from_slice(bytes, &workspace)?;
+                        cursor += bytes.len() as i64;
+                    }
+                }
+                offsets.try_push(cursor, &workspace)?;
+            }
+            let offsets = volas_core::Buffer::from_admitted(offsets, &workspace)?;
+            let data = volas_core::Buffer::from_admitted(data, &workspace)?;
+            let str_buf = volas_core::StrBuffer::try_from_buffers(offsets, data, &validity)?;
+            Column::from_str_buffer(str_buf, validity)?
+        }
+    };
+    scope.commit();
+    Ok(column)
 }
 
 fn series_frame(series: &Series) -> PyResult<volas_core::DataFrame> {

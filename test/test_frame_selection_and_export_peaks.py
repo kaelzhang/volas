@@ -64,26 +64,33 @@ def test_eval_and_copying_numpy_export_share_one_peak(host_cap_library):
         moved = frame.exec("ma:5")
         assert np.isnan(moved[:4]).all()
         np.testing.assert_allclose(moved[[4, -1]], [2., 5997.])
-        assert frame._export_plan("exec", directive="ma:5") == 0
-        for kind, target in (("exec", {}), ("exec_dtype", {"dtype": "float64"}),
-                             ("exec_object", {"dtype": "object"})):
+        for target in ({}, {"dtype": "float64"}, {"dtype": "object"}):
             with pytest.raises(MemoryError, match="NumPy"):
                 frame.exec("ma:5", na_value=0.0, **target)
-            plan_args = target if kind == "exec_dtype" else {}
-            with pytest.raises(MemoryError, match="NumPy"):
-                frame._export_plan(kind, directive="ma:5", na_value=0.0, **plan_args)
         small = volas.DataFrame({"close": [2., 3., 5., 7., 11., 13.]})
         expected = [0., 0., 0., 0., 5.6, 7.8]
         for target in ({}, {"dtype": "float64"}):
             np.testing.assert_allclose(small.exec("ma:5", na_value=0.0, **target), expected)
-        assert small._export_plan("exec", directive="ma:5", na_value=0.) == 6 * 8
-        assert small._export_plan("exec_dtype", directive="ma:5", dtype="float64", na_value=0.) == 6 * 9
-        assert small._export_plan("exec_object", directive="ma:5", na_value=0.) > 0
         converted = small.exec("ma:5", dtype="object", na_value=0.0)
         assert converted.dtype == np.dtype("object")
         np.testing.assert_allclose(np.asarray(converted, dtype=float), expected)
         assert frame.iat[-1, 0] == 5999.0
         assert "ma:5" not in frame.columns
+
+        # exec(..., na_value=0.0) writes fill directly into the 8-byte output,
+        # whereas exec(..., dtype="float64", na_value=0.0) also admits a 1-byte mask (9 bytes/row).
+        import pyarrow as pa
+        n8 = (cap - 4096) // 8
+        na_arr = pa.array(np.arange(n8, dtype=np.float64), mask=np.arange(n8) % 7 == 3)
+        f8 = volas.DataFrame.from_arrow(pa.table({"x": na_arr}), copy=False)
+        out8 = f8.exec("x", na_value=0.0)
+        assert len(out8) == n8 and out8[3] == 0.0
+        with pytest.raises(MemoryError, match="physical memory"):
+            f8.exec("x", dtype="float64", na_value=0.0)
+        n9 = (cap - 4096) // 9
+        f9 = volas.DataFrame.from_arrow(pa.table({"x": na_arr.slice(0, n9)}), copy=False)
+        out9 = f9.exec("x", dtype="float64", na_value=0.0)
+        assert len(out9) == n9 and out9[3] == 0.0
     """, host_cap_library)
 
 
@@ -129,7 +136,26 @@ def test_two_axis_writes_keep_selector_budgets_and_leave_failed_targets_unchange
         import numpy as np
         import pytest
 
-        n = 850
+        def exceeds_cap(size):
+            probe = volas.DataFrame({{"a": np.zeros(size, dtype=np.int64), "b": np.ones(size, dtype=np.int64), "c": np.zeros(size, dtype=np.int64)}})
+            try:
+                getattr(probe, {accessor!r})[np.ones(size, dtype=bool), [True, True, False]] = 9
+            except MemoryError:
+                return True
+            assert probe.iat[0, 0] == 9 and probe.iat[size - 1, 1] == 9 and probe.iat[0, 2] == 0
+            return False
+
+        lo, hi = 1, cap // 64 + 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if exceeds_cap(mid):
+                hi = mid
+            else:
+                lo = mid + 1
+        n = lo
+        # True peak is 72n + O(1) headers (~2.35-2.9 KB): pin n so dropping an 8n selector charge fails.
+        assert 64 * n + 4096 < cap < 72 * n + 4096, (n, cap)
+        assert not exceeds_cap(n - 1), (n - 1, cap)
         frame = volas.DataFrame({{"a": np.zeros(n, dtype=np.int64), "b": np.ones(n, dtype=np.int64), "c": np.zeros(n, dtype=np.int64)}})
         rows = np.ones(n, dtype=bool)
         with pytest.raises(MemoryError):
@@ -199,11 +225,9 @@ def test_datetime_index_query_and_getter_admit_the_same_two_buffers(host_cap_lib
         frame = volas.DataFrame({}, index=labels, window=rows, max_lookback=1)
         assert 2 * rows * 8 == 112000
         if cap < 112000:
-            for get in (lambda: frame.index, lambda: frame._export_plan("index")):
-                with pytest.raises(MemoryError):
-                    get()
+            with pytest.raises(MemoryError):
+                _ = frame.index
         else:
-            assert frame._export_plan("index") == 112000
             actual = frame.index
             assert actual.dtype == np.dtype("datetime64[ns]")
             np.testing.assert_array_equal(actual.view(np.int64), np.arange(1, rows + 1))

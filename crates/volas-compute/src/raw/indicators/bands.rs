@@ -1,5 +1,6 @@
 
 use crate::raw::kernels;
+use volas_numeric::moments::CertifiedMoments;
 use volas_numeric::wide::Wide;
 
 // ---------------------------------------------------------------------------
@@ -41,14 +42,14 @@ fn boll_project_wide(mean: Wide, std: Wide, times: f64, line: BollLine) -> f64 {
 }
 
 pub(crate) fn project_bollinger(
-    mean: f64, std: f64, times: f64, line: BollLine, period: usize, flat: bool,
-    recover: impl FnOnce() -> volas_core::Result<(Wide, Wide)>,
-) -> volas_core::Result<f64> {
+    mean: f64, std: f64, times: f64, line: BollLine, flat: bool, sample: Option<&CertifiedMoments>,
+) -> f64 {
     if flat || !boll_needs_wide(mean, std, times, line) {
-        return Ok(boll_project(mean, std, times, line));
+        return boll_project(mean, std, times, line);
     }
-    let (mean, moment) = recover()?;
-    Ok(boll_project_wide(mean, moment.sqrt() / Wide::of(period as f64), times, line))
+    let sample = sample.expect("a finite, nonflat Bollinger sample");
+    let deviation = sample.variance_wide(0).expect("positive period").sqrt();
+    boll_project_wide(sample.mean_wide(), deviation, times, line)
 }
 
 /// Bollinger band projection admitted under `workspace`.
@@ -61,7 +62,7 @@ pub fn boll_band_pass(
 ) -> volas_core::Result<Vec<f64>> {
     kernels::rolling_dispersion_projected(
         close, period, workspace,
-        |mean, std, flat, recover| project_bollinger(mean, std, times, line, period, flat, recover),
+        |mean, std, flat, sample| project_bollinger(mean, std, times, line, flat, sample),
     )
 }
 
@@ -160,7 +161,7 @@ pub fn accbands_band_pass(
     let mut out = kernels::sma_internal_pass(
         &raw,
         period,
-        &workspace.with_resident(raw.capacity() as u128 * 8),
+        workspace,
     )?;
     drop(raw);
     if !finite {

@@ -1,6 +1,6 @@
 use volas_compute::metadata::CumulativeVolume;
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
-use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
+use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Column, MemoryBudget};
 use volas_compute::{Clock, IndicatorOptions};
 
@@ -14,13 +14,8 @@ fn cases() -> [([f64; 4], [f64; 4], [f64; 4]); 2] {
 }
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("volume index extents", 16);
-    let slot = plan.push_workspace(0, bytes);
-    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let ws = admitted.workspace(slot).unwrap();
-    admitted.finish(); _s.commit();
-    ws
+    let cap = u64::try_from(bytes).ok();
+    MemoryBudget::with_cap(cap).workspace("volume index extents")
 }
 
 fn assert_bits(actual: &[f64], expected: &[f64]) {

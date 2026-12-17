@@ -134,31 +134,43 @@ def test_bounded_cache_keeps_its_bound_options_through_checkpoint_and_pickle():
     source = volas.DataFrame({"close": seed}, window=3, max_lookback=[directive], **options)
     assert source._physical_height == 5
 
-    # Keep the computed endpoint as the only continuation for the truncated history.
-    restore, (state,) = source.__reduce__()
-    (cached,) = state["computed"]
-    assert cached["since"] < state["origin"] - state["lead_rows"]
-    binding = cached["state"]["binding"]
-    assert binding["options"]["nan_policy"] == "omit"
-    assert binding["options"]["recursive_clock"] == "positions"
-    cached["checkpoint"] = None
-    state["window"] = None
-    bounded = volas.DataFrame(restore(state), window=3, max_lookback=2)
-    _, (bounded_state,) = bounded.__reduce__()
-    (bounded_cache,) = bounded_state["computed"]
-    assert bounded_cache["checkpoint"]["binding"] == binding
+    # Public slicing drops the window, leaving a 5-row unwindowed frame with carried continuation;
+    # re-windowing to capacity 5 promotes it while preserving the bound options.
+    sliced = volas.DataFrame({"close": seed}, window=5, max_lookback=[directive], **options).iloc[:]
+    assert sliced._physical_height == 5 and len(sliced) == 5
+    promoted = volas.DataFrame(sliced, window=3, max_lookback=2)
+    assert promoted._physical_height == 5
+    assert promoted[directive].to_list() == source[directive].to_list()
+    with pytest.raises(ValueError, match="different options"):
+        promoted.exec(directive, nan_policy="raise")
 
-    restored = pickle.loads(pickle.dumps(bounded))
+    # Re-window through an integer lookback so the carried continuation keeps the bound options.
+    _, (state,) = source.__reduce__()
+    assert state["version"] == 9 and isinstance(state["continuation"], bytes)
+    bounded = volas.DataFrame(source, window=3, max_lookback=2)
+    _, (bounded_state,) = bounded.__reduce__()
+    assert bounded_state["version"] == 9 and isinstance(bounded_state["continuation"], bytes)
+
+    restored = pickle.loads(pickle.dumps(promoted))
+    assert restored._physical_height == 5
     assert restored[directive].to_list() == source[directive].to_list()
+    with pytest.raises(ValueError, match="different options"):
+        restored.exec(directive, nan_policy="raise")
 
     extra = [float("nan"), 20.0, 22.0, 24.0, 26.0]
     new_rows = volas.DataFrame({"close": extra}, index=list(range(len(seed), len(seed) + len(extra))))
+    full = volas.DataFrame({"close": seed + extra})
+    expected = full.exec(directive, **options)[-3:]
+
+    promoted.append(new_rows)
+    promoted.fulfill()
+    assert promoted._physical_height == 5
+    np.testing.assert_array_equal(promoted[directive].to_numpy(), expected)
+
     restored.append(new_rows)
     restored.fulfill()
     assert restored._physical_height == 5
-
-    full = volas.DataFrame({"close": seed + extra})
-    np.testing.assert_array_equal(restored[directive].to_numpy(), full.exec(directive, **options)[-3:])
+    np.testing.assert_array_equal(restored[directive].to_numpy(), expected)
 
 
 def test_projection_policy_keeps_default_directive_values_on_source():
@@ -196,7 +208,7 @@ def test_constructor_indicator_options_require_a_directive_declaration(options):
         (source, {"window": 2, "max_lookback": ["close"]}),
     ]
     for seed, shape in cases:
-        with pytest.raises(ValueError, match="require a directive"):
+        with pytest.raises(ValueError, match="require a declared directive"):
             volas.DataFrame(seed, **shape, **options)
 
 
@@ -297,9 +309,11 @@ def test_empty_time_frame_derivation_and_pickle_keep_raw_schema(construct):
     restored = pickle.loads(pickle.dumps(derived))
     for frame in (derived, restored):
         _, (state,) = frame.__reduce__()
-        assert state["time_frame"]["raw_schema"] == [
-            ("trades", "int32"), ("size", "float32"), ("flag", "bool"),
-        ]
+        assert state["version"] == 9 and isinstance(state["continuation"], bytes)
+        with pytest.raises(OverflowError, match="float32"):
+            frame.append({"stamp": "2024-01-01T00:01:00Z", "size": 2.0**128, "flag": True})
+        with pytest.raises(OverflowError, match="int32"):
+            frame.append({"stamp": "2024-01-01T00:01:00Z", "trades": 2**40, "size": 1.25, "flag": True})
         frame.append({"stamp": "2024-01-01T00:01:00Z", "size": 1.25, "flag": True})
         assert frame["trades"].dtype == frame["size"].dtype == "int64"
         assert frame["trades"].to_list() == [0]
@@ -372,8 +386,9 @@ def test_restore_time_frame_accepts_a_count_display_with_float_raw_bars():
 
 
 def test_restore_time_frame_rejects_a_display_dtype_inconsistent_with_the_aggregator():
-    live = bars([0, 1], [1.25, 2.5]).cumulate("5m")
+    live = bars([0, 1], [1.25, 2.5]).cumulate("5m", cumulators={"volume": "count"})
     restore, (state,) = live.__reduce__()
-    state["time_frame"]["by_name"].append(("volume", "count"))
-    with pytest.raises(ValueError, match="open.*forming period"):
-        restore(state)
+    assert state["version"] == 9 and isinstance(state["continuation"], bytes)
+    corrupt = {**state, "columns": [("volume", ("float64", np.array([2.0], dtype="float64"), None))]}
+    with pytest.raises(ValueError, match='live continuation does not match the data for column "volume"'):
+        restore(corrupt)

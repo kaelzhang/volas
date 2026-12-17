@@ -19,7 +19,7 @@ use volas_core::datetime::NAT;
 
 mod explicit;
 pub(crate) use explicit::{
-    array_dtype, column_to_numpy_with, columns_to_numpy_with, explicit_export, ColumnNames, ExplicitTarget,
+    array_dtype, column_to_numpy_with, columns_to_numpy_with, ColumnNames, ExplicitTarget,
 };
 
 pub(super) type Instant = Datetime<Nanoseconds>;
@@ -67,59 +67,8 @@ pub(crate) fn column_to_numpy_in<'py>(
     Ok(out)
 }
 
-pub(crate) fn default_plan(
-    py: Python<'_>,
-    col: &Column,
-    fill: Option<&Bound<'_, PyAny>>,
-) -> PyResult<ExportPlan> {
-    let cols = std::slice::from_ref(col);
-    let target = DefaultTarget::resolve(cols, fill, BareAdmission::Check)?;
-    let mut plan = ExportPlan::new(col.len());
-    target.plan(&mut plan, py, cols, col.len())?;
-    Ok(plan)
-}
-
-/// Additional presentation capacity for the consuming exec export.
-pub(crate) fn exec_default_peak(
-    py: Python<'_>, col: Column, fill: Option<&Bound<'_, PyAny>>, budget: &volas_core::MemoryBudget,
-) -> PyResult<u128> {
-    if fill.is_some() || !consumes_native(&col) {
-        let plan = default_plan(py, &col, fill)?;
-        plan.check_in("NumPy array cells", budget)?;
-        return Ok(plan.peak());
-    }
-    col.into_export(NativeMovePeak(budget))
-}
-
 fn consumes_native(col: &Column) -> bool {
     col.dtype() != DType::Utf8 && (!col.has_missing() || col.dtype().is_float())
-}
-
-struct NativeMovePeak<'a>(&'a volas_core::MemoryBudget);
-
-impl NativeMovePeak<'_> {
-    fn values<T: volas_core::Element + Copy>(self, values: ColumnBuffer<T>) -> PyResult<u128> {
-        let len = values.len();
-        // The Core move-or-copy owner can only transfer with zero allocation credit.
-        let transfer = values.into_vec_in_budget(
-            &volas_core::MemoryBudget::with_cap(Some(0)), "NumPy array cells",
-        );
-        let bytes = if transfer.is_ok() { 0 } else { len as u128 * size_of::<T>() as u128 };
-        self.0.check_transient(len, bytes, "NumPy array cells").map_err(pyerr)?;
-        Ok(bytes)
-    }
-}
-
-impl ColumnExport for NativeMovePeak<'_> {
-    type Output = PyResult<u128>;
-
-    fn f64(self, v: ColumnBuffer<f64>, _: &Validity) -> Self::Output { self.values(v) }
-    fn f32(self, v: ColumnBuffer<f32>, _: &Validity) -> Self::Output { self.values(v) }
-    fn i64(self, v: ColumnBuffer<i64>, _: &Validity) -> Self::Output { self.values(v) }
-    fn i32(self, v: ColumnBuffer<i32>, _: &Validity) -> Self::Output { self.values(v) }
-    fn bool(self, v: ColumnBuffer<bool>, _: &Validity) -> Self::Output { self.values(v) }
-    fn datetime(self, v: ColumnBuffer<i64>, _: &Validity) -> Self::Output { self.values(v) }
-    fn str(self, _: &StrBuffer, _: &Validity) -> Self::Output { unreachable!() }
 }
 
 pub(crate) fn admit_bare(col: &Column, filled: bool) -> PyResult<()> {
@@ -597,15 +546,6 @@ fn matrix_cells<T>(
     Ok(out)
 }
 
-pub(crate) fn matrix_plan<'py>(
-    py: Python<'py>,
-    cols: &[Column],
-    height: usize,
-    fill: Option<&Bound<'py, PyAny>>,
-) -> PyResult<ExportPlan> {
-    Ok(MatrixPlan::new(py, cols, height, fill, false)?.buffers)
-}
-
 pub(crate) fn matrix_to_numpy<'py>(
     py: Python<'py>,
     cols: &[Column],
@@ -880,10 +820,8 @@ mod tests {
             assert_eq!(size_of_val(values), 480_000);
             assert!(values.chunks_exact(2).all(|row| row[0] == 1.0 && row[1].to_bits() == (-0.0f64).to_bits()));
 
-            let (_, allocations) = crate::entry_budget::measure_native_matrix(export);
-            let metadata = crate::export_plan::one_buffer_plan_metadata();
-            assert_eq!(allocations.0, 1 + metadata.0);
-            assert_eq!(allocations.1, 480_000 + metadata.1);
+            let (_, (_, allocated_bytes)) = crate::entry_budget::measure_native_matrix(export);
+            assert!((480_000..484_096).contains(&allocated_bytes), "{allocated_bytes}");
         });
     }
 

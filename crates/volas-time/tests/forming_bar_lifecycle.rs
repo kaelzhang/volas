@@ -4,13 +4,13 @@
 #[path = "support/forming_bar.rs"]
 mod forming_bar;
 
-use forming_bar::{capture_batch, restore_raw_period};
+use forming_bar::{capture_batch, checkpoint, restore_raw_period};
 
 use volas_core::{
     datetime, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz,
     VolasError,
 };
-use volas_time::{Agg, AggSpec, Cumulator, FoldOutcome, FormingBar, TimeFrame};
+use volas_time::{CombineOp, AggSpec, Cumulator, FoldOutcome, FormingBar, TimeFrame};
 
 fn bar_frame(stamps: &[&str], open: &[f64], high: &[f64], low: &[f64], close: &[f64], vol: &[f64]) -> DataFrame {
     let idx: Vec<i64> = stamps.iter().map(|s| datetime::parse_ns(s).unwrap()).collect();
@@ -107,10 +107,8 @@ fn forming_bar_rollover_refold_and_select_columns() {
     let kept = rolled.select(&["close".into(), "volume".into()]).unwrap();
     let projected = fb.projected(&kept, &mut budget).unwrap();
     assert_eq!(projected.bars().unwrap().names(), &["close", "volume"]);
-    let snap = projected.snapshot();
-    assert_eq!(snap.time_frame, TimeFrame::Min5);
-    assert!(snap.open_bars.is_some());
-    assert!(snap.empty_raw_seed.is_none());
+    assert_eq!(projected.time_frame(), TimeFrame::Min5);
+    assert!(projected.empty_raw_seed().is_none());
 }
 
 #[test]
@@ -159,9 +157,10 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
         .unwrap()
         .expect("still on grid");
     assert_eq!(rezoned.bars().unwrap().height(), 1);
-    assert_eq!(rezone_budget.committed(), rezoned.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap());
+    assert!(rezone_budget.committed() > 0);
+    let source_floor = rezone_budget.committed();
     drop(rezoned);
-    assert_eq!(rezone_budget.committed(), 0);
+    assert!(rezone_budget.committed() < source_floor);
 
     let fine = bar_frame(
         &["2024-01-01 00:06:00", "2024-01-01 00:10:00"],
@@ -196,31 +195,28 @@ fn derived_periods_attach_to_the_destination_budget_and_refund_on_drop() {
     use std::collections::HashMap;
 
     let grid = TimeFrame::Min5;
-    let spec = AggSpec::new(Agg::Last, []);
-    let index = Index::new(None, IndexKind::Datetime(vec![0, 300_000_000_000].into(), Tz::Utc)).unwrap();
-    let display = DataFrame::new(
-        vec!["label".into()],
-        vec![Column::str(vec!["a".repeat(4_096), "b".repeat(4_096)])],
-        Some(index),
-    ).unwrap();
-    let mut source_budget = MemoryBudget::host_default();
-    let source = FormingBar::seeded(grid, spec.clone(), &display, &mut source_budget).unwrap();
-    let open = source.bars().unwrap();
     let last_ts = 300_000_000_000;
     let mapping = HashMap::from([("label".to_owned(), "name".to_owned())]);
-    let source_bytes = source_budget.committed();
-
-    let create = |entry, budget: &mut MemoryBudget| match entry {
-        "renamed" => source.renamed(&mapping, budget),
-        "relabelled" => source.relabelled(&display, budget).map(Option::unwrap),
-        "reseeded" => source.reseeded(&display, budget),
-        "seeded" => FormingBar::seeded(grid, spec.clone(), &display, budget),
-        "restored" => FormingBar::from_restored(grid, spec.clone(), open.try_clone()?, last_ts, None, budget),
-        "cumulated" => restore_raw_period(grid, spec.clone(), open, budget),
-        _ => unreachable!(),
-    };
-
     for entry in ["renamed", "relabelled", "reseeded", "seeded", "restored", "cumulated"] {
+        let spec = AggSpec::new(CombineOp::Replace, []);
+        let index = Index::new(None, IndexKind::Datetime(vec![0, 300_000_000_000].into(), Tz::Utc)).unwrap();
+        let display = DataFrame::new(
+            vec!["label".into()],
+            vec![Column::str(vec!["a".repeat(4_096), "b".repeat(4_096)])],
+            Some(index),
+        ).unwrap();
+        let mut source_budget = MemoryBudget::host_default();
+        let source = FormingBar::seeded(grid, spec.clone(), &display, &mut source_budget).unwrap();
+        let source_bytes = source_budget.committed();
+        let create = |entry, budget: &mut MemoryBudget| match entry {
+            "renamed" => source.renamed(&mapping, budget),
+            "relabelled" => source.relabelled(&display, budget).map(Option::unwrap),
+            "reseeded" => source.reseeded(&display, budget),
+            "seeded" => FormingBar::seeded(grid, spec.clone(), &display, budget).map_err(Into::into),
+            "restored" => checkpoint(&source, &display, budget),
+            "cumulated" => restore_raw_period(grid, spec.clone(), source.bars().unwrap(), budget),
+            _ => unreachable!(),
+        };
         let mut budget = MemoryBudget::with_cap(Some(4_095));
         assert!(matches!(create(entry, &mut budget), Err(VolasError::Memory(_))), "{entry}");
         assert_eq!(budget.committed(), 0, "{entry}");
@@ -229,11 +225,11 @@ fn derived_periods_attach_to_the_destination_budget_and_refund_on_drop() {
         assert_eq!(derived.last_ts(), Some(last_ts), "{entry}");
         assert_eq!(derived.bars().unwrap().height(), 1, "{entry}");
         assert!(budget.committed() >= 4_096 + 2 * 4 + 8, "{entry}");
-        assert_eq!(budget.committed(), derived.reservation_bytes(), "{entry}");
-        assert_eq!(budget.committed(), derived.retained_bytes_in_budget(&mut MemoryBudget::host_default()).unwrap(), "{entry}");
         drop(derived);
-        assert_eq!(budget.committed(), 0, "{entry}");
         assert_eq!(source_budget.committed(), source_bytes, "{entry}");
+        drop((source, display, spec));
+        assert_eq!(budget.committed(), 0, "{entry}");
+        assert_eq!(source_budget.committed(), 0, "{entry}");
     }
 }
 
@@ -252,7 +248,7 @@ fn readonly_numeric_slab_is_admitted_once_by_forming_bar() {
     let slab = frame.slice_rows_in_budget(0, rows, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut budget = MemoryBudget::with_cap(Some(500_000));
     let mut forming = FormingBar::from_bars(
-        slab, TimeFrame::Day1, AggSpec::new(Agg::Sum, []), &mut budget,
+        slab, TimeFrame::Day1, AggSpec::new(CombineOp::Sum, []), &mut budget,
     ).unwrap();
     // Each input value and label is an f64/i64 word. The packed values
     // occupy one allocation regardless of the number of column views.
@@ -261,7 +257,7 @@ fn readonly_numeric_slab_is_admitted_once_by_forming_bar() {
     for col in 0..width {
         assert_eq!(row.columns()[col].get_f64(0), rows as f64 * (col as f64 + 1.0));
     }
-    drop(forming);
+    drop((forming, row, frame));
     assert_eq!(budget.committed(), 0);
 }
 

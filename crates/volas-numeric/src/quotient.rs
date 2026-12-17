@@ -8,6 +8,7 @@
 //! the rounding undetermined, the exact rational value is computed from the
 //! original finite binary inputs and rounded once to `f64`.
 
+pub mod fixed;
 pub(crate) mod limbs;
 pub use limbs::interpolate_linear_gap;
 pub(crate) use limbs::{
@@ -18,6 +19,29 @@ use crate::ieee::shift;
 use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::{SpillBudget, SpillExhausted};
 use limbs::{centered_ratio_limbs, sum_limb_ratios, Dyadic, LimbRatio};
+use std::cmp::Ordering;
+
+/// Exponent of a positive integer ratio with the binary scale applied.
+fn binary_exponent(num: &[u64], den: &[u64], binary_units: i64) -> i64 {
+    let diff = limbs::bits(num) as i64 - limbs::bits(den) as i64;
+    let below = if diff >= 0 {
+        limbs::cmp_shifted(num, den, diff as usize).is_lt()
+    } else {
+        limbs::cmp_shifted(den, num, (-diff) as usize).is_gt()
+    };
+    binary_units.saturating_add(diff - i64::from(below))
+}
+
+/// Increase an integer significand when its exact tail crosses the midpoint.
+pub(crate) fn round_significand(value: u64, remainder_vs_half: Ordering) -> u64 {
+    value + u64::from(remainder_vs_half.is_gt() || (remainder_vs_half.is_eq() && value & 1 != 0))
+}
+
+/// Pack a rounded significand, including a carry into the next binade.
+pub(crate) fn pack_binary64(sign: u64, exponent: i64, significand: u64) -> f64 {
+    let binade = (exponent + 1022).max(0) as u64;
+    f64::from_bits(sign | ((binade << 52) + significand))
+}
 
 /// An exact finite binary value or quotient `num / den + offset` of finite binary values.
 #[derive(Clone, Copy, Debug)]

@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use volas_core::{Column, NanPolicy, Result, Scalar, VolasError};
 
-use crate::missing::{KernelRow, WindowClass};
+use crate::missing::KernelRow;
+use volas_core::missing::CellFact;
 use crate::raw::kernels::clock;
 use crate::state_words::{read_integer, read_optional_row, read_u32, write_integer, write_optional_row};
 
@@ -67,11 +68,11 @@ pub(crate) enum Deferred {
 }
 
 impl Deferred {
-    fn class(value: Option<Self>) -> WindowClass {
+    fn class(value: Option<Self>) -> CellFact {
         match value {
-            Some(Self::OutsideFloatDomain(_)) => WindowClass::Finite,
-            Some(Self::Number(value)) => WindowClass::value(Some(value)),
-            None => WindowClass::Gap,
+            Some(Self::OutsideFloatDomain(_)) => CellFact::Finite,
+            Some(Self::Number(value)) => CellFact::of_f64(Some(value)),
+            None => CellFact::Na,
         }
     }
 
@@ -183,7 +184,7 @@ impl RowInput<'_> {
                 }
             }
         };
-        (Deferred::class(Some(value)).row(policy) != KernelRow::Gap).then_some(value)
+        (clock::participation([Deferred::class(Some(value))], policy) != KernelRow::Gap).then_some(value)
     }
 
     pub(crate) fn read<const N: usize>(

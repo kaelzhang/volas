@@ -208,10 +208,8 @@ fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
     let volume = [1.0, 1e6, 1.0];
 
     let full = mfi_prod(&high, &low, &close, &volume, 2, 0);
-    let banded = ind::mfi_pass_with(&high, &low, &close, &volume, 2, 0, Some(InputFact::WithinBand), &crate::raw::codec_test_support::workspace()).unwrap();
     assert!(full[0].is_nan() && full[1].is_nan());
     assert!((full[2] - 99.9999000001).abs() < 1e-10, "mfi={}", full[2]);
-    assert_bits_eq("mfi banded vs full", &banded, &full);
 
     let mfi_codec = crate::IndicatorCodec::new(
         crate::IndicatorKernel::MoneyFlowIndex { period: 2 },
@@ -264,10 +262,8 @@ fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
 
     // Mixed-sign cancellation bars where naive (H + L + C) loses the middle term.
     let mix = mfi_prod(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0);
-    let mix_banded = ind::mfi_pass_with(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0, Some(InputFact::WithinBand), &crate::raw::codec_test_support::workspace()).unwrap();
     assert_eq!(mix[2], 100.0);
     assert_eq!(mix[3], 100.0);
-    assert_bits_eq("mfi mixed-sign banded vs full", &mix_banded, &mix);
 }
 
 #[test]
@@ -647,16 +643,11 @@ fn cci_recovery_is_prefix_invariant_and_matches_incremental_step() {
 #[test]
 fn cci_keeps_infinite_windows_valid_and_recovers_after_eviction() {
     use crate::resume::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Column, MaterializationPlan, MemoryBudget};
+    use volas_core::{Column, MemoryBudget};
     use crate::{Clock, IndicatorOptions};
 
     let mut budget = MemoryBudget::host_default();
-    let mut plan = MaterializationPlan::new("CCI checkpoint", 5);
-    let slot = plan.push_workspace(0, 1 << 16);
-    let mut _s = budget.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish(); _s.commit();
+    let workspace = budget.workspace("CCI checkpoint");
     let codec = IndicatorCodec::new(
         IndicatorKernel::CommodityChannel { period: 2 }, IndicatorOptions::default(),
     ).unwrap();

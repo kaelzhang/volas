@@ -1,4 +1,4 @@
-use volas::time::{Agg, AggSpec, Cumulator, FoldOutcome, FormingBar};
+use volas::time::{AggSpec, CombineOp, Cumulator, FoldOutcome, FormingBar};
 use volas::{Column, DataFrame, Index, IndexKind, MemoryBudget, ReductionOptions, Tz};
 
 #[test]
@@ -46,7 +46,7 @@ fn invalid_column_write(action: usize) {
     let src = Column::i64(vec![9]);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match action {
         0 => col.set_last_from(&src, 1),
-        _ => col.write_rows(3, &src, &volas_core::MemoryBudget::host_default()),
+        _ => col.write_rows(3, &src, &MemoryBudget::host_default()),
     }));
     assert!(result.is_ok(), "action {action} panicked");
     assert!(result.unwrap().is_err());
@@ -167,7 +167,7 @@ fn aggregate_admissions_preserve_schema_grid_and_latest_bar() {
 
 #[test]
 fn checked_reduction_validates_the_whole_selection_before_publication() {
-    let op = Agg::Sum.as_combine_op();
+    let op = CombineOp::Sum;
     let options = ReductionOptions::default();
     let source = Column::i64(vec![2, 3]);
     assert!(source.reduce_selection(op, &[0, 2], options).is_err());

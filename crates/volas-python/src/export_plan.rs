@@ -11,13 +11,12 @@
 //! consumed once, by the allocation that builds it; an allocation the plan does
 //! not list next is refused before it allocates, and so is a plan with a buffer
 //! left unbuilt. So one description both prices the export and is the script it
-//! builds by. The catalogs ([`SeriesExport`], [`FrameExport`], [`RowExport`])
-//! name every export with a plan (`_export_plan`, `_export_catalog`).
+//! builds by.
 
 mod alloc;
 
 #[cfg(test)]
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 use crate::pyheap::POINTER;
@@ -38,8 +37,6 @@ pub(crate) enum Buffer {
     Mask(usize),
     /// A typed NumPy array of `cells` values of `itemsize` bytes.
     Values { cells: usize, itemsize: usize },
-    /// The native allocation for one packed Arrow bitmap.
-    ArrowBitmap(usize),
 }
 
 /// What one cell of an allocated array holds, read from its dtype.
@@ -62,7 +59,6 @@ impl Buffer {
             Self::Pointers(n) => Some(cells(n, 1) * POINTER),
             Self::Mask(n) => Some(cells(n, 1)),
             Self::Values { cells: n, itemsize } => Some(cells(n, itemsize)),
-            Self::ArrowBitmap(bytes) => Some(crate::pyheap::native_buffer_bytes(bytes as u128)),
             Self::Objects(_) | Self::Pairs(_) | Self::Tables(_) => None,
         }
     }
@@ -75,7 +71,7 @@ impl Buffer {
             }
             Self::Mask(n) => n == count && cells == Cells::Bool,
             Self::Pointers(n) => n == count && cells == Cells::Object,
-            Self::Objects(_) | Self::Pairs(_) | Self::Tables(_) | Self::ArrowBitmap(_) => false,
+            Self::Objects(_) | Self::Pairs(_) | Self::Tables(_) => false,
         }
     }
 }
@@ -84,12 +80,6 @@ impl Buffer {
 enum Step {
     Build(Buffer, u128),
     Release(usize),
-}
-
-#[cfg(test)]
-pub(crate) fn one_buffer_plan_metadata() -> (usize, usize) {
-    // The first Vec::push reserves four Steps and admission collects one Buffer.
-    (2, 4 * size_of::<Step>() + size_of::<Buffer>())
 }
 
 /// The buffers an export builds, in order, and the most it holds at once.
@@ -166,13 +156,9 @@ impl ExportPlan {
         self.admit_in(role, &volas_core::MemoryBudget::host_default())
     }
 
-    pub(crate) fn check_in(&self, role: &'static str, budget: &volas_core::MemoryBudget) -> PyResult<()> {
-        budget.check_transient(self.cells, self.peak(), role).map_err(crate::pyerr)
-    }
-
     /// Admit the same plan against the caller's export budget.
     pub(crate) fn admit_in(self, role: &'static str, budget: &volas_core::MemoryBudget) -> PyResult<Build> {
-        self.check_in(role, budget)?;
+        let credit = budget.workspace(role).reserve(self.cells, self.peak()).map_err(crate::pyerr)?;
         let count = self.steps.iter().filter(|step| matches!(step, Step::Build(..))).count();
         let mut listed = Vec::new();
         volas_core::reserve_row_storage(count, "export plan entries", |n| listed.try_reserve_exact(n))
@@ -181,7 +167,7 @@ impl ExportPlan {
             Step::Build(buffer, _) => Some(buffer),
             Step::Release(_) => None,
         }));
-        Ok(Build { listed, next: 0 })
+        Ok(Build { listed, next: 0, _credit: credit })
     }
 }
 
@@ -191,6 +177,7 @@ pub(crate) struct Build {
     listed: Vec<Buffer>,
     /// The next listed buffer: every earlier one is built.
     next: usize,
+    _credit: volas_core::MemoryReservation,
 }
 
 /// The error of an export that departs from its plan: a defect, never data.
@@ -209,11 +196,6 @@ impl Build {
             }
             listed => Err(drift(format!("it builds {buffer:?} where the plan lists {listed:?}"))),
         }
-    }
-
-    pub(crate) fn arrow_bitmap(&mut self, bytes: usize) -> PyResult<Vec<u64>> {
-        self.take(Buffer::ArrowBitmap(bytes))?;
-        volas_core::reserve_rows(bytes / size_of::<u64>(), "Arrow export").map_err(crate::pyerr)
     }
 
     /// Consume the next listed buffer for an array of `count` cells holding
@@ -235,217 +217,6 @@ impl Build {
             None => Ok(()),
             Some(left) => Err(drift(format!("it never builds the listed {left:?}"))),
         }
-    }
-}
-
-/// A catalog of the exports with a plan, by the name `_export_plan` gives each.
-/// A variant is constructed only through its catalog's [`ALL`](Catalog::ALL), so
-/// one left out of it is never constructed, which the build refuses as dead code.
-pub(crate) trait Catalog: Copy + 'static {
-    /// Every export of the catalog.
-    const ALL: &'static [Self];
-    fn name(self) -> &'static str;
-    /// Whether the export takes `na_value`.
-    fn fills(self) -> bool;
-    /// Whether the export is an explicit `dtype` conversion, which then
-    /// needs its dtype.
-    fn typed(self) -> bool {
-        false
-    }
-
-    /// The export named `name`, refusing a fill it does not take.
-    fn named(name: &str, filled: bool) -> PyResult<Self> {
-        let export = Self::ALL
-            .iter()
-            .copied()
-            .find(|export| export.name() == name)
-            .ok_or_else(|| crate::errors::val_err(format!("no export {name:?} has a plan here")))?;
-        if filled && !export.fills() {
-            return Err(crate::errors::val_err(format!("{name} takes no na_value")));
-        }
-        Ok(export)
-    }
-
-    /// The export named `name`, refusing a fill it does not take, a dtype it
-    /// does not take and a missing dtype it needs.
-    fn requested(name: &str, filled: bool, typed: bool) -> PyResult<Self> {
-        let export = Self::named(name, filled)?;
-        match (export.typed(), typed) {
-            (false, true) => Err(crate::errors::val_err(format!("{name} takes no dtype"))),
-            (true, false) => Err(crate::errors::val_err(format!("{name} needs its dtype"))),
-            _ => Ok(export),
-        }
-    }
-
-    /// The names of the catalog's exports.
-    fn names() -> Vec<&'static str> {
-        Self::ALL.iter().map(|export| export.name()).collect()
-    }
-}
-
-/// A Series' exports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SeriesExport {
-    /// `to_list()`.
-    List,
-    /// `items()`.
-    Items,
-    /// `to_dict()`.
-    Dict,
-    /// `to_numpy()` / `__array__()` without a dtype (`na_value` optional).
-    Numpy,
-    /// `to_numpy(dtype='object')` (`na_value` optional).
-    NumpyObject,
-    /// The `index` array.
-    Index,
-    /// `to_numpy(dtype=...)` / `__array__(dtype=...)` to any other dtype
-    /// (`na_value` optional).
-    NumpyDtype,
-    /// `to_pandas()`.
-    Pandas,
-    /// The explicit NumPy-backed pandas export.
-    PandasNumpy,
-    /// The Arrow-backed pandas export.
-    PandasArrow,
-    /// NumPy values and their missing mask.
-    Masked,
-}
-
-impl Catalog for SeriesExport {
-    const ALL: &'static [Self] = &[
-        Self::List,
-        Self::Items,
-        Self::Dict,
-        Self::Numpy,
-        Self::NumpyObject,
-        Self::Index,
-        Self::NumpyDtype,
-        Self::Pandas,
-        Self::PandasNumpy,
-        Self::PandasArrow,
-        Self::Masked,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::List => "to_list",
-            Self::Items => "items",
-            Self::Dict => "to_dict",
-            Self::Numpy => "to_numpy",
-            Self::NumpyObject => "to_numpy_object",
-            Self::Index => "index",
-            Self::NumpyDtype => "to_numpy_dtype",
-            Self::Pandas => "to_pandas",
-            Self::PandasNumpy => "to_pandas_numpy",
-            Self::PandasArrow => "to_pandas_arrow",
-            Self::Masked => "to_masked_array",
-        }
-    }
-
-    fn fills(self) -> bool {
-        matches!(self, Self::Numpy | Self::NumpyObject | Self::NumpyDtype)
-    }
-
-    fn typed(self) -> bool {
-        self == Self::NumpyDtype
-    }
-}
-
-/// A DataFrame's exports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FrameExport {
-    /// `to_numpy()` / `__array__()` without a dtype (`na_value` optional).
-    Numpy,
-    /// `to_numpy(dtype='object')` (`na_value` optional).
-    NumpyObject,
-    /// The `index` array.
-    Index,
-    /// `exec(directive)` without a dtype (`na_value` optional).
-    Exec,
-    /// `exec(directive, dtype='object')` (`na_value` optional).
-    ExecObject,
-    /// `to_numpy(dtype=...)` / `__array__(dtype=...)` to any other dtype
-    /// (`na_value` optional).
-    NumpyDtype,
-    /// `exec(directive, dtype=...)` to any other dtype (`na_value` optional).
-    ExecDtype,
-    /// `to_pandas()`.
-    Pandas,
-    /// The explicit NumPy-backed pandas export.
-    PandasNumpy,
-    /// The Arrow-backed pandas export.
-    PandasArrow,
-    /// NumPy values and their missing mask.
-    Masked,
-}
-
-impl Catalog for FrameExport {
-    const ALL: &'static [Self] = &[
-        Self::Numpy,
-        Self::NumpyObject,
-        Self::Index,
-        Self::Exec,
-        Self::ExecObject,
-        Self::NumpyDtype,
-        Self::ExecDtype,
-        Self::Pandas,
-        Self::PandasNumpy,
-        Self::PandasArrow,
-        Self::Masked,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Numpy => "to_numpy",
-            Self::NumpyObject => "to_numpy_object",
-            Self::Index => "index",
-            Self::Exec => "exec",
-            Self::ExecObject => "exec_object",
-            Self::NumpyDtype => "to_numpy_dtype",
-            Self::ExecDtype => "exec_dtype",
-            Self::Pandas => "to_pandas",
-            Self::PandasNumpy => "to_pandas_numpy",
-            Self::PandasArrow => "to_pandas_arrow",
-            Self::Masked => "to_masked_array",
-        }
-    }
-
-    fn fills(self) -> bool {
-        !matches!(self, Self::Index | Self::Pandas | Self::PandasNumpy | Self::PandasArrow | Self::Masked)
-    }
-
-    fn typed(self) -> bool {
-        matches!(self, Self::NumpyDtype | Self::ExecDtype)
-    }
-}
-
-/// A Row's exports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RowExport {
-    Numpy,
-    NumpyObject,
-    NumpyDtype,
-    Dict,
-}
-
-impl Catalog for RowExport {
-    const ALL: &'static [Self] = &[Self::Numpy, Self::NumpyObject, Self::NumpyDtype, Self::Dict];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Numpy => "to_numpy",
-            Self::NumpyObject => "to_numpy_object",
-            Self::NumpyDtype => "to_numpy_dtype",
-            Self::Dict => "to_dict",
-        }
-    }
-
-    fn fills(self) -> bool {
-        self != Self::Dict
-    }
-
-    fn typed(self) -> bool {
-        self == Self::NumpyDtype
     }
 }
 
@@ -504,33 +275,4 @@ mod tests {
         });
     }
 
-    #[test]
-    fn every_export_is_named_by_its_catalog() {
-        assert_eq!(
-            SeriesExport::names(),
-            ["to_list", "items", "to_dict", "to_numpy", "to_numpy_object", "index", "to_numpy_dtype", "to_pandas", "to_pandas_numpy", "to_pandas_arrow", "to_masked_array"]
-        );
-        assert_eq!(
-            FrameExport::names(),
-            ["to_numpy", "to_numpy_object", "index", "exec", "exec_object", "to_numpy_dtype", "exec_dtype", "to_pandas", "to_pandas_numpy", "to_pandas_arrow", "to_masked_array"]
-        );
-        assert_eq!(RowExport::names(), ["to_numpy", "to_numpy_object", "to_numpy_dtype", "to_dict"]);
-        assert_eq!(SeriesExport::named("to_numpy", true).unwrap(), SeriesExport::Numpy);
-        assert_eq!(FrameExport::named("exec_object", true).unwrap(), FrameExport::ExecObject);
-        assert_eq!(FrameExport::requested("exec_dtype", true, true).unwrap(), FrameExport::ExecDtype);
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            for refused in [SeriesExport::named("exec", false).err(), SeriesExport::named("items", true).err(), FrameExport::named("index", true).err()] {
-                assert!(refused.unwrap().is_instance_of::<PyValueError>(py));
-            }
-            for refused in [
-                SeriesExport::requested("to_numpy_dtype", false, false).err(),
-                FrameExport::requested("to_numpy", false, true).err(),
-                FrameExport::requested("to_pandas", true, false).err(),
-                RowExport::requested("to_dict", true, false).err(),
-            ] {
-                assert!(refused.unwrap().is_instance_of::<PyValueError>(py));
-            }
-        });
-    }
 }

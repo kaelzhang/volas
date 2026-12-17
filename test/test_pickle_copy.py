@@ -11,6 +11,7 @@ import copy
 import datetime
 import multiprocessing
 import pickle
+import re
 import zoneinfo
 
 import numpy as np
@@ -344,22 +345,22 @@ def test_the_state_states_its_format_and_type():
     df.fulfill()
     state = state_of(df)
     assert state['type'] == 'DataFrame'
-    assert (state['format'], state['version']) == ('volas', 8)
-    assert set(state) == {'format', 'version', 'type', 'names', 'columns', 'index', 'origin',
-                          'stale_by_write', 'lead_rows', 'lead', 'computed', 'time_frame', 'window',
-                          'source_history'}
-    assert state['window'] == {'window': 20, 'max_lookback': 14,
-                               'declared': ['ema:12', 'atr:14', 'ma:5']}
-    assert state['time_frame']['label'] == '5m' and state['time_frame']['default'] == 'last'
-    assert state['time_frame']['ohlcv_defaults'] is True and state['time_frame']['by_name'] == []
-    assert [c['name'] for c in state['computed']] == ['ema:12', 'atr:14', 'ma:5']
-    assert state['origin'] > 0   # rows were dropped: the series position is carried
+    assert (state['format'], state['version']) == ('volas', 9)
+    assert set(state) == {'format', 'version', 'type', 'index', 'columns', 'continuation'}
+    assert isinstance(state['continuation'], bytes) and len(state['continuation']) > 0
+    assert [c for c in df.columns if df.is_computed(c)] == ['ema:12', 'atr:14', 'ma:5']
+    assert df._physical_height < 200   # rows were dropped: bounded history is carried
     assert {state_of(v)['type'] for v in (df['close'], df.iloc[0], Timestamp(0))} == {
         'Series', 'Row', 'Timestamp'}
     restored = volas_rs._unpickle(state)
     assert restored.equals(df)
+    assert restored.ready
     # The last five-minute bucket contains minutes 997 through 999 of the input.
     assert restored['volume'].iloc[-1] == sum(range(1_002, 1_005))
+    # Window and 5m time-frame continuation survive round-trip.
+    restored.append(bars(1000, 1005))
+    restored.fulfill()
+    assert len(restored) == 20 and restored.ready
 
 
 def test_a_history_checkpoint_and_the_rows_before_the_frame_are_carried():
@@ -367,11 +368,20 @@ def test_a_history_checkpoint_and_the_rows_before_the_frame_are_carried():
     df = DataFrame(bars(0, 400), window=10, max_lookback=['ema:12', 'obv'])
     df.append(bars(400, 700))
     state = state_of(df)
-    held = {c['name']: c for c in state['computed']}
-    assert held['ema:12']['checkpoint'] is not None and held['ema:12']['since'] < state['origin']
-    sliced = state_of(plain().iloc[300:900])
-    assert sliced['origin'] == 300 and len(sliced['lead']) > 0
-    assert volas_rs._unpickle(sliced).equals(plain().iloc[300:900])
+    assert state['version'] == 9 and isinstance(state['continuation'], bytes)
+    assert df._physical_height < 700
+    assert df.is_computed('ema:12') and df.is_computed('obv')
+    restored_w = volas_rs._unpickle(state)
+    restored_w.fulfill()
+    df.fulfill()
+    assert restored_w.equals(df)
+    sliced_df = plain().iloc[300:900]
+    sliced = state_of(sliced_df)
+    assert sliced['version'] == 9 and isinstance(sliced['continuation'], bytes)
+    restored_s = volas_rs._unpickle(sliced)
+    assert restored_s.equals(sliced_df)
+    # Origin 300 is carried across the slice and pickle round-trip.
+    assert restored_s.exec('maxindex:2@close')[1] >= 300.0
 
 
 def test_a_write_stale_frame_keeps_its_cause():
@@ -399,7 +409,8 @@ def test_pickle_after_assigning_a_cached_column_as_data(write_cells):
     assert loaded.columns == ['close', 'ma:2']
     assert not loaded.is_computed('ma:2')
     assert loaded['ma:2'].to_list() == [20.0, 30.0]
-    assert state_of(loaded)['lead_rows'] == 0
+    assert state_of(loaded)['version'] == 9
+    assert loaded._physical_height == 2
 
 
 def test_pickle_after_dropping_a_directive_and_reusing_its_name_as_data():
@@ -424,7 +435,7 @@ def test_pickle_after_renaming_data_to_a_retired_directive_name():
     assert loaded.columns == ['ma:2']
     assert not loaded.is_computed('ma:2')
     assert loaded['ma:2'].to_list() == [4.0, 6.0]
-    assert state_of(loaded)['origin'] == 0
+    assert np.array_equal(loaded.exec('maxindex:2@(ma:2)'), [np.nan, 1.0], equal_nan=True)
 
 
 def altered(value, **changes):
@@ -444,29 +455,34 @@ def test_data_only_origin_round_trips_past_the_float_state_limit(derive):
     start = (1 << 53) + 1
     df = DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(start + 2)))
     result = derive(df)
-    assert state_of(result)['origin'] == start
+    assert state_of(result)['version'] == 9 and isinstance(state_of(result)['continuation'], bytes)
     restored = pickle.loads(pickle.dumps(result))
     assert_same(restored, result)
-    assert state_of(restored)['origin'] == start
+    assert list(restored.index) == [start, start + 1]
 
 
-def test_pickle_refuses_an_origin_with_an_unrepresentable_end():
-    import struct
-
+def test_pickle_refuses_unrepresentable_range_index_and_tampered_continuation():
+    # Forged usize::MAX origin overflow check is pinned in crates/volas-directive/tests/restore_invariants_coordinates.rs.
     df = bars(0, 2)
-    origin = (1 << (8 * struct.calcsize('P'))) - 1
-    with pytest.raises(ValueError, match=f'2 rows at position {origin}'):
-        volas_rs._unpickle(altered(df, origin=origin))
+    state = state_of(df)
+    with pytest.raises(volas.errors.OutOfBoundsError, match='range index labels overflow int64'):
+        volas_rs._unpickle(altered(df, index={'kind': 'range', 'name': None, 'start': (1 << 63) - 1, 'len': 2}))
+    with pytest.raises(ValueError, match='a frame holds at most'):
+        volas_rs._unpickle(altered(df, index={'kind': 'range', 'name': None, 'start': 0, 'len': 1 << 60}))
+    with pytest.raises(ValueError, match=re.escape('invalid volas pickle: malformed live continuation record')):
+        volas_rs._unpickle(altered(df, continuation=state['continuation'][:-1]))
 
 
 def test_other_formats_types_and_versions_are_refused():
     df = plain()
     for old_format in range(1, 6):
-        with pytest.raises(ValueError, match='format or schema version'):
+        with pytest.raises(ValueError, match=re.escape('invalid volas pickle: format or schema version does not match')):
             volas_rs._unpickle(altered(df, format=old_format))
+    with pytest.raises(ValueError, match='format or schema version'):
+        volas_rs._unpickle(altered(df, format='other'))
     with pytest.raises(ValueError, match='type "Panel"'):
         volas_rs._unpickle(altered(df, type='Panel'))
-    with pytest.raises(ValueError, match='invalid object record fields'):
+    with pytest.raises(ValueError, match='invalid record fields'):
         volas_rs._unpickle({k: v for k, v in state_of(df).items() if k != 'index'})
     for change in (-1, 1):
         with pytest.raises(ValueError, match='format or schema version'):
@@ -490,24 +506,28 @@ def test_a_state_that_is_not_a_frames_own_is_refused():
     df = windowed_time_frame()
     df.fulfill()
     state = state_of(df)
-    with pytest.raises(ValueError, match='index kind "float"'):
+    with pytest.raises(ValueError, match='unknown index kind'):
         volas_rs._unpickle(altered(df, index={**state['index'], 'kind': 'float'}))
-    renamed = [dict(c, name='EMA:12') if c['name'] == 'ema:12' else c for c in state['computed']]
-    names = ['EMA:12' if n == 'ema:12' else n for n in state['names']]
-    with pytest.raises(ValueError, match='"EMA:12" is not the directive of that name'):
-        volas_rs._unpickle(altered(df, computed=renamed, names=names))
-    with pytest.raises(ValueError, match='the lead starts before the source history'):
-        volas_rs._unpickle(altered(df, origin=0))
-    with pytest.raises(ValueError, match='window must be a positive integer'):
-        volas_rs._unpickle(altered(df, window={**state['window'], 'window': 0}))
-    with pytest.raises(ValueError, match="unknown aggregator 'median'"):
-        volas_rs._unpickle(altered(df, time_frame={**state['time_frame'], 'default': 'median'}))
+    renamed_cols = [('EMA:12' if n == 'ema:12' else n, col) for n, col in state['columns']]
+    with pytest.raises(ValueError, match='live continuation does not match the data'):
+        volas_rs._unpickle(altered(df, columns=renamed_cols))
+    with pytest.raises(ValueError, match=re.escape('invalid volas pickle: unsupported live continuation format')):
+        volas_rs._unpickle(altered(df, continuation=b'BADMAGIC' + state['continuation'][8:]))
+    with pytest.raises(ValueError, match=re.escape('invalid volas pickle: malformed live continuation record')):
+        volas_rs._unpickle(altered(df, continuation=state['continuation'][:-1]))
+    flipped = bytearray(state['continuation'])
+    flipped[-1] ^= 0xFF
+    with pytest.raises(ValueError, match=re.escape('invalid volas pickle: malformed live continuation record')):
+        volas_rs._unpickle(altered(df, continuation=bytes(flipped)))
+    dup_cols = [('close', col) for _, col in state['columns']]
     with pytest.raises(ValueError, match='duplicate column name'):
-        volas_rs._unpickle(altered(df, names=['close'] * len(state['names'])))
+        volas_rs._unpickle(altered(df, columns=dup_cols))
     row = df.iloc[0]
     two = state_of(df.iloc[:2][['close']])
+    two_names = [n for n, _ in two['columns']]
+    two_cols = [c for _, c in two['columns']]
     with pytest.raises(ValueError, match='a Row of other than one row'):
-        volas_rs._unpickle(altered(row, names=two['names'], columns=two['columns'], index=two['index']))
+        volas_rs._unpickle(altered(row, names=two_names, columns=two_cols, index=two['index']))
     with pytest.raises(OverflowError):   # the missing-instant sentinel is no Timestamp
         volas_rs._unpickle(altered(Timestamp(0), ns=-2**63))
     with pytest.raises(ValueError, match="unknown timezone 'Mars/Olympus'"):
@@ -517,29 +537,35 @@ def test_a_state_that_is_not_a_frames_own_is_refused():
 def test_a_lost_history_reads_back_with_its_reason():
     # a recursion whose history could not be checkpointed keeps the reason: it is
     # carried as written, through every later pickle
-    df = DataFrame(bars(0, 400), window=10, max_lookback=['ema:12'])
-    df.append(bars(400, 700))
-    state = state_of(df)
-    column = dict(state['computed'][0], checkpoint=None, state=None, state_before_last=None,
-                  lost=('overflow', 'the history left the float64 range'))
-    loaded = volas_rs._unpickle(altered(df, computed=[column]))
-    assert state_of(loaded)['computed'][0]['lost'] == ('overflow', 'the history left the float64 range')
-    assert state_of(pickle.loads(pickle.dumps(loaded)))['computed'][0]['lost'] == column['lost']
+    d = 'ema:2@v'
+    df = DataFrame({'v': [1, 2, 3, 4]}, window=2, max_lookback=[d])
+    for k in range(20):
+        df.append(DataFrame({'v': [2**60 if k == 3 else k]}))
+    with pytest.raises(volas.errors.PrecisionLossError, match=r'2\^53'):
+        df[d]
+    loaded = pickle.loads(pickle.dumps(df))
+    with pytest.raises(volas.errors.PrecisionLossError, match=r'2\^53'):
+        loaded[d]
+    again = pickle.loads(pickle.dumps(loaded))
+    with pytest.raises(volas.errors.PrecisionLossError, match=r'2\^53'):
+        again[d]
 
 
 def test_a_window_without_the_history_to_refresh_is_not_ready():
-    df = DataFrame(bars(0, 400), window=10, max_lookback=['ema:12'])
-    df.append(bars(400, 700))
-    column = dict(state_of(df)['computed'][0], checkpoint=None, state=None, state_before_last=None)
-    loaded = volas_rs._unpickle(altered(df, computed=[column]))
-    with pytest.raises(ValueError, match="cannot recompute 'ema:12' exactly"):
-        loaded['ema:12']
+    d = 'ema:2@v'
+    df = DataFrame({'v': [1, 2, 3, 4]}, window=2, max_lookback=[d])
+    for k in range(20):
+        df.append(DataFrame({'v': [2**60 if k == 3 else k]}))
+    loaded = pickle.loads(pickle.dumps(df))
+    with pytest.raises(volas.errors.PrecisionLossError, match=r'2\^53'):
+        loaded[d]
     assert not loaded.ready
 
 
 def test_python_values_inside_a_frame_state_stay_plain():
     state = state_of(DataFrame(typed(), index=INDEXES['str']))
-    for dtype, values, valid in state['columns']:
+    for name, (dtype, values, valid) in state['columns']:
+        assert isinstance(name, str)
         assert isinstance(dtype, str)
         assert isinstance(values, (np.ndarray, list))
         assert valid is None or (isinstance(valid, np.ndarray) and valid.dtype == bool)

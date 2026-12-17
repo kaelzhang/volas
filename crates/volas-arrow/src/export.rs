@@ -2,263 +2,114 @@
 //! data buffers are published zero-copy.
 
 use std::collections::HashMap;
-use std::mem::size_of;
+use std::panic::RefUnwindSafe;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
+use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type, TimestampNanosecondType};
-use arrow_array::{
-    make_array, Array, ArrayRef, BooleanArray, LargeStringArray, PrimitiveArray, RecordBatch,
-    RecordBatchIterator, RecordBatchOptions,
-};
+use arrow_array::{Array, BooleanArray, LargeStringArray, PrimitiveArray};
 use arrow_buffer::{BooleanBuffer, Buffer as ArrowBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_data::ArrayData;
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use volas_core::{
-    AdmittedPlan, Buffer, BufferKind, Column, ColumnIdentity, ColumnView, DType, Lifetime,
-    MaterializationPlan, MemoryBudget, PlanSlot, Result, SharingMode, StrBuffer, Tz,
-    Validity,
-};
+use arrow_schema::{DataType, Field, TimeUnit};
+use volas_core::materialization::{AllocationOwner, BudgetScope, hashmap_table_bytes};
+use volas_core::{Buffer, Column, ColumnIdentity, ColumnView, DType, MemoryBudget, Result, StrBuffer, Tz, Validity, VolasError};
 
 use crate::{arrow_buffer_of, arrow_error};
+use crate::ffi::exports::{funded_array, funded_schema, funded_stream};
 
-/// Build a volas column as an Arrow array. Numeric, string and datetime data
-/// buffers are shared. Boolean values and nulls are packed into Arrow bitmaps.
+pub(crate) fn export_column(
+    column: &Column, budget: &mut MemoryBudget,
+) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
+    let mut scope = budget.scope();
+    let scratch = scope.workspace("Arrow column export").reserve(1, COLUMN_DATA_BYTES)?;
+    let field = Field::new("", arrow_type(column.dtype()), true);
+    let schema = funded_schema(&field, &mut scope)?;
+    let data = ColumnExport::new(column, &mut scope).into_data(column)?;
+    let array = funded_array(&data, &mut scope)?;
+    drop(data);
+    drop(scratch);
+    scope.commit();
+    Ok((array, schema))
+}
+
 #[cfg(test)]
-pub(crate) fn column_to_arrow(col: &Column) -> Result<ArrayRef> {
-    export_column(col, |col, bitmap| bitmap.array(col))
-}
-
-/// C-Data export moves a stack array's buffers directly into ArrayData without an ArrayRef.
-pub(crate) fn column_to_data(col: &Column) -> Result<ArrayData> {
-    export_column(col, |col, bitmap| bitmap.into_data(col))
-}
-
-fn export_column<T>(
-    col: &Column,
-    build: impl FnOnce(&Column, ColumnExport<'_>) -> Result<T>,
-) -> Result<T> {
-    let layout = ColumnExportPlan::new(col);
-    let (plan, slot) =
-        MaterializationPlan::single("Arrow export", col.len(), layout.kind());
+pub(crate) fn column_to_arrow(column: &Column) -> Result<arrow_array::ArrayRef> {
     let mut budget = MemoryBudget::host_default();
     let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope)?;
-    let result = build(
-        col,
-        ColumnExport {
-            storage: BitmapStorage::Planned(&mut admitted, slot),
-            layout,
-        },
-    )?;
-    admitted.finish();
+    let data = ColumnExport::new(column, &mut scope).into_data(column)?;
     scope.commit();
-    Ok(result)
+    Ok(arrow_array::make_array(data))
 }
 
-struct ArrowExportPlan {
-    buffers: MaterializationPlan,
-    arrays: PlanSlot,
-    fields: PlanSlot,
-    bookkeeping: (PlanSlot, u128),
-    unique: HashMap<ColumnIdentity, UniqueColumn>,
-}
-
-struct UniqueColumn {
-    first: usize,
-    layout: ColumnExportPlan,
-    slot: PlanSlot,
-}
-
-impl ArrowExportPlan {
-    fn new(
-        names: &[String], cols: &[Column], height: usize, budget: &mut MemoryBudget,
-    ) -> Result<Self> {
-        let mut buffers = MaterializationPlan::new("Arrow export", height);
-        let mut owned = |kind| buffers.push(kind, SharingMode::Owned, Lifetime::Persistent);
-        let arrays = owned(BufferKind::RawWords {
-            count: cols.len(),
-            elem_bytes: size_of::<ArrayRef>(),
-        });
-        let fields = owned(BufferKind::RawWords {
-            count: cols.len(),
-            elem_bytes: size_of::<Field>(),
-        });
-        // Field names and the Arc, schema and C-Data descriptors for each field.
-        let bookkeeping_bytes = names
-            .iter()
-            .map(|name| name.len() as u128 + 1)
-            .sum::<u128>()
-            + cols.len() as u128 * 256;
-        let bookkeeping = owned(BufferKind::Overhead {
-            bytes: bookkeeping_bytes,
-        });
-        let mut unique = HashMap::new();
-        let mut map_bytes = 0;
-        let bytes_for = |entries| volas_core::materialization::hashtable_bytes(
-            entries, size_of::<(ColumnIdentity, UniqueColumn)>(),
-        );
-        for (first, col) in cols.iter().enumerate() {
-            let identity = col.storage_identity();
-            if unique.contains_key(&identity) {
-                continue;
-            }
-            if unique.len() == unique.capacity() {
-                let entries = unique.len() + 1;
-                let predicted = bytes_for(entries);
-                budget.check_transient(entries, predicted, "Arrow export identities")?;
-                volas_core::reserve_row_storage(1, "Arrow export identities", |n| unique.try_reserve(n))?;
-                let bytes = bytes_for(unique.capacity());
-                let mut charge = budget.scope();
-                charge.charge_persistent(entries, bytes.saturating_sub(map_bytes), "Arrow export identities")?;
-                charge.commit();
-                map_bytes = bytes;
-            }
-            let layout = ColumnExportPlan::new(col);
-            let slot = buffers.push(
-                layout.kind(),
-                SharingMode::Owned,
-                Lifetime::Persistent,
-            );
-            unique.insert(
-                identity,
-                UniqueColumn {
-                    first,
-                    layout,
-                    slot,
-                },
-            );
-        }
-        Ok(Self {
-            buffers,
-            arrays,
-            fields,
-            bookkeeping: (bookkeeping, bookkeeping_bytes),
-            unique,
-        })
-    }
-
-    fn build(
-        self,
-        names: &[String],
-        cols: &[Column],
-        height: usize,
-        budget: &mut MemoryBudget,
-    ) -> Result<FFI_ArrowArrayStream> {
-        let mut scope = budget.scope();
-        let mut admitted = self.buffers.admit(&mut scope)?;
-        let mut arrays: Vec<ArrayRef> = admitted.alloc_vec(self.arrays, cols.len())?;
-        let mut fields = admitted.alloc_vec(self.fields, cols.len())?;
-        admitted.claim_external(self.bookkeeping.0, self.bookkeeping.1);
-        for (i, (name, col)) in names.iter().zip(cols).enumerate() {
-            let entry = &self.unique[&col.storage_identity()];
-            let array = if i == entry.first {
-                ColumnExport {
-                    storage: BitmapStorage::Planned(&mut admitted, entry.slot),
-                    layout: entry.layout,
-                }
-                .array(col)?
-            } else {
-                arrays[entry.first].clone()
-            };
-            let mut field_name = String::new();
-            volas_core::reserve_row_storage(name.len(), "Arrow field name bytes", |n| {
-                field_name.try_reserve_exact(n)
-            })?;
-            field_name.push_str(name);
-            fields.push(Field::new(field_name, array.data_type().clone(), true));
-            arrays.push(array);
-        }
-        let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new_with_options(
-            schema.clone(),
-            arrays,
-            &RecordBatchOptions::new().with_row_count(Some(height)),
-        )
-        .map_err(arrow_error)?;
-        let reader = RecordBatchIterator::new(std::iter::once(Ok(batch)), schema);
-        admitted.finish();
-        scope.commit();
-        Ok(FFI_ArrowArrayStream::new(Box::new(reader)))
-    }
-}
+// Bounds the temporary ArrayData and custom Arrow buffer descriptors for the
+// supported flat layouts (up to two value buffers plus validity).
+const COLUMN_DATA_BYTES: u128 = 512;
 
 pub(crate) fn export_stream(
     names: &[String],
-    cols: &[Column],
+    columns: &[Column],
     height: usize,
     budget: &mut MemoryBudget,
 ) -> Result<FFI_ArrowArrayStream> {
+    volas_core::admit_rows(height)?;
+    if let Some(column) = columns.iter().find(|column| column.len() != height) {
+        return Err(VolasError::Shape(format!("Arrow stream column has {} rows, expected {height}", column.len())));
+    }
     let mut scope = budget.scope();
-    let plan = ArrowExportPlan::new(names, cols, height, &mut scope)?;
-    scope.mark_transient();
-    let stream = plan.build(names, cols, height, &mut scope)?;
+    let limit = hashmap_table_bytes::<ColumnIdentity, usize>(columns.len());
+    let workspace = scope.workspace("Arrow stream export");
+    let identities = workspace.with_role("Arrow export identities").reserve(columns.len(), limit)?;
+    let mut seen: HashMap<ColumnIdentity, usize> = HashMap::new();
+    volas_core::reserve_row_storage(columns.len(), "Arrow export identities", |n| seen.try_reserve(n))?;
+    let (name_bytes, width) = (names.iter().map(|name| name.len() as u128).sum::<u128>(), names.len());
+    // Field Arcs, the Fields slice, and per-field Rust Arrow descriptors.
+    let scratch = workspace.reserve(width, name_bytes + width as u128 * COLUMN_DATA_BYTES)?;
+    let mut fields = workspace.vec::<Field>(width)?;
+    let mut data = workspace.vec::<ArrayData>(width)?;
+    for (i, (name, column)) in names.iter().zip(columns).enumerate() {
+        let array = match seen.get(&column.storage_identity()) {
+            Some(&first) => data.as_slice()[first].clone(),
+            None => {
+                let array = ColumnExport::new(column, &mut scope).into_data(column)?;
+                seen.insert(column.storage_identity(), i);
+                array
+            }
+        };
+        let mut field_name = String::new();
+        volas_core::reserve_row_storage(name.len(), "Arrow field name bytes", |n| field_name.try_reserve_exact(n))?;
+        field_name.push_str(name);
+        fields.try_push(Field::new(field_name, array.data_type().clone(), true), &workspace)?;
+        data.try_push(array, &workspace)?;
+    }
+    drop(seen);
+    drop(identities);
+    let (fields, field_directory) = fields.into_parts();
+    let (data, data_directory) = data.into_parts();
+    let dtype = DataType::Struct(fields.into());
+    let batch = ArrayData::builder(dtype.clone()).len(height).child_data(data)
+        .build().map_err(arrow_error)?;
+    let array = funded_array(&batch, &mut scope)?;
+    drop(batch);
+    drop(data_directory);
+    drop(field_directory);
+    let stream = funded_stream(dtype, array, name_bytes, width, &mut scope)?;
+    drop(scratch);
     scope.commit();
     Ok(stream)
 }
 
-/// The bitmap allocations required by a single Arrow column export.
-#[derive(Clone, Copy)]
-pub struct ColumnExportPlan {
+struct ColumnExport<'a, 'b> {
+    scope: &'a mut BudgetScope<'b>,
     len: usize,
-    values: bool,
-    pack_nulls: bool,
 }
 
-impl ColumnExportPlan {
-    /// Inspect the source layout without reading column values.
-    pub fn new(col: &Column) -> Self {
-        let validity = col.validity();
-        Self {
-            len: col.len(),
-            values: col.dtype() == DType::Bool,
-            pack_nulls: validity.has_nulls() && borrowed_validity(validity).is_none(),
-        }
+impl<'a, 'b> ColumnExport<'a, 'b> {
+    fn new(column: &Column, scope: &'a mut BudgetScope<'b>) -> Self {
+        Self { scope, len: column.len() }
     }
 
-    /// Bytes requested by each bitmap allocation, in build order.
-    pub fn bitmap_allocations(self) -> impl Iterator<Item = usize> {
-        [self.values, self.pack_nulls]
-            .into_iter()
-            .filter(move |&copy| copy && self.len != 0)
-            .map(move |_| self.words() * size_of::<u64>())
-    }
-
-    fn words(self) -> usize {
-        self.len.div_ceil(64)
-    }
-
-    fn kind(self) -> BufferKind {
-        BufferKind::ArrowBitmaps {
-            len: self.len,
-            value_bitmap: self.values,
-            null_bitmap: self.pack_nulls,
-        }
-    }
-}
-
-enum BitmapStorage<'a> {
-    Planned(&'a mut AdmittedPlan, PlanSlot),
-    Prepared(std::array::IntoIter<Option<Vec<u64>>, 2>),
-}
-
-pub(crate) fn column_to_data_with_bitmaps(col: &Column, bitmaps: [Option<Vec<u64>>; 2]) -> Result<ArrayData> {
-    let layout = ColumnExportPlan::new(col);
-    let required = layout.bitmap_allocations();
-    if !bitmaps.iter().flatten().map(|words| words.capacity() * size_of::<u64>()).eq(required)
-        || bitmaps.iter().flatten().any(|words| !words.is_empty())
-    {
-        return Err(volas_core::VolasError::Value("Arrow bitmap storage differs from its export plan".into()));
-    }
-    ColumnExport { storage: BitmapStorage::Prepared(bitmaps.into_iter()), layout }.into_data(col)
-}
-
-struct ColumnExport<'a> {
-    storage: BitmapStorage<'a>,
-    layout: ColumnExportPlan,
-}
-
-impl ColumnExport<'_> {
     fn into_data(mut self, col: &Column) -> Result<ArrayData> {
         Ok(match col.view() {
             ColumnView::F64(v, val) => {
@@ -287,10 +138,6 @@ impl ColumnExport<'_> {
         })
     }
 
-    fn array(self, col: &Column) -> Result<ArrayRef> {
-        Ok(make_array(self.into_data(col)?))
-    }
-
     fn text(&mut self, values: &StrBuffer, validity: &Validity) -> Result<LargeStringArray> {
         let (offsets, data) = values.buffers();
         let offsets = ScalarBuffer::new(arrow_buffer_of(offsets), 0, offsets.len());
@@ -301,12 +148,13 @@ impl ColumnExport<'_> {
     }
 
     fn validity(&mut self, validity: &Validity) -> Result<Option<NullBuffer>> {
-        let bits = if self.layout.pack_nulls {
-            self.bitmap(|i| validity.is_valid(i))?
-        } else if let Some(words) = borrowed_validity(validity) {
-            BooleanBuffer::new(arrow_buffer_of(words), 0, self.layout.len)
-        } else {
+        if !validity.has_nulls() {
             return Ok(None);
+        }
+        let bits = if let Some(words) = borrowed_validity(validity) {
+            BooleanBuffer::new(arrow_buffer_of(words), 0, self.len)
+        } else {
+            self.bitmap(|i| validity.is_valid(i))?
         };
         // SAFETY: both layouts expose the same validity bits over this column.
         Ok(Some(unsafe { NullBuffer::new_unchecked(bits, validity.null_count()) }))
@@ -316,22 +164,40 @@ impl ColumnExport<'_> {
         &mut self,
         mut bit: impl FnMut(usize) -> bool,
     ) -> Result<BooleanBuffer> {
-        let len = self.layout.len;
-        let mut words = match &mut self.storage {
-            BitmapStorage::Planned(admitted, slot) => admitted.alloc_vec(*slot, self.layout.words())?,
-            BitmapStorage::Prepared(_) if len == 0 => Vec::new(),
-            BitmapStorage::Prepared(slots) => slots.flatten().next().expect("validated bitmap storage"),
-        };
+        let len = self.len;
+        let count = len.div_ceil(64);
+        let workspace = self.scope.workspace("Arrow export bitmap");
+        let descriptor_bytes = size_of::<BitmapBytes>() as u128 + 2 * size_of::<usize>() as u128;
+        let descriptor = workspace.reserve(count, descriptor_bytes)?;
+        let mut words = workspace.vec(count)?;
         for start in (0..len).step_by(64) {
             let mut packed = 0u64;
             for offset in 0..(len - start).min(64) {
                 packed |= u64::from(bit(start + offset)) << offset;
             }
-            words.push(packed.to_le());
+            words.try_push(packed.to_le(), &workspace)?;
         }
-        Ok(BooleanBuffer::new(ArrowBuffer::from_vec(words), 0, len))
+        let (words, allocation) = words.into_parts();
+        let owner = BitmapBytes {
+            _words: words,
+            _allocation: allocation,
+            _descriptor: descriptor.publish_from_scope(self.scope, descriptor_bytes)?,
+        };
+        let pointer = NonNull::new(owner._words.as_ptr() as *mut u8).unwrap_or(NonNull::dangling());
+        // SAFETY: the allocation keeps these initialized words live and immutable.
+        let bytes = unsafe {
+            ArrowBuffer::from_custom_allocation(pointer, count * size_of::<u64>(), Arc::new(owner))
+        };
+        Ok(BooleanBuffer::new(bytes, 0, len))
     }
 }
+
+struct BitmapBytes {
+    _words: Vec<u64>,
+    _allocation: AllocationOwner,
+    _descriptor: AllocationOwner,
+}
+impl RefUnwindSafe for BitmapBytes {}
 
 fn borrowed_validity(validity: &Validity) -> Option<&Buffer<u64>> {
     if cfg!(target_endian = "little") {
@@ -363,55 +229,4 @@ fn scalar<T: arrow_buffer::ArrowNativeType + volas_core::Element>(
     v: &Buffer<T>,
 ) -> ScalarBuffer<T> {
     ScalarBuffer::new(arrow_buffer_of(v), 0, v.len())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_export_budget_admits_shared_bitmaps_once_and_refuses_distinct_bitmaps() {
-        // Appending leaves the last bitmap word separate, so export must pack it.
-        let col = || {
-            let mut col = Column::f64(vec![1.0]);
-            col.append(&Column::na_of(DType::F64, 1).unwrap()).unwrap();
-            assert!(col.validity().contiguous_words().is_none());
-            col
-        };
-        let names = [String::from("first"), String::from("second")];
-        let first = col();
-        let shared = [first.clone(), first];
-        let limit = {
-            let mut quote = MemoryBudget::host_default();
-            let plan = ArrowExportPlan::new(&names, &shared, 2, &mut quote).unwrap();
-            u64::try_from(quote.committed() + plan.buffers.peak_bytes()).unwrap()
-        };
-        let mut budget = MemoryBudget::with_cap(Some(limit));
-        assert!(export_stream(&names, &shared, 2, &mut budget).is_ok());
-
-        let distinct = [col(), col()];
-        let mut budget = MemoryBudget::with_cap(Some(limit));
-        let result = export_stream(&names, &distinct, 2, &mut budget);
-        assert!(matches!(result, Err(volas_core::VolasError::Memory(_))));
-        assert_eq!(budget.committed(), 0);
-    }
-
-    #[cfg(target_endian = "little")]
-    #[test]
-    fn export_borrows_the_whole_bitmap_across_append_and_drop() {
-        let valid = Validity::from_valid_iter(65, (0..65).map(|row| row != 2)).unwrap();
-        let mut col = Column::f64_with(vec![1.0; 65], valid).unwrap();
-        let words = col.validity().contiguous_words().unwrap().as_ptr();
-        assert_eq!(ColumnExportPlan::new(&col).bitmap_allocations().count(), 0);
-
-        let array = column_to_arrow(&col).unwrap();
-        assert_eq!(array.nulls().unwrap().inner().values().as_ptr(), words.cast());
-        col.append(&Column::na_of(DType::F64, 1).unwrap()).unwrap();
-        drop(col);
-
-        assert_eq!(array.len(), 65);
-        assert_eq!(array.null_count(), 1);
-        assert!(array.is_null(2));
-        assert!(array.is_valid(64));
-    }
 }

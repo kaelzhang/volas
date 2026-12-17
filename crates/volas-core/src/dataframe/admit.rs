@@ -49,35 +49,26 @@ impl DataFrame {
             return Ok(admitted.rows);
         }
         let rows = admitted.rows.as_ref();
-        let mut plan = crate::MaterializationPlan::new("padded frame bytes", rows.height);
-        let mut pad_slots = Vec::new();
-        for (name, col) in self.names.iter().zip(&self.columns) {
-            if rows.column_pos(name).is_none() {
-                let slot = plan.push(
-                    Column::na_buffer_kind(col.dtype(), rows.height),
-                    crate::SharingMode::Owned,
-                    crate::Lifetime::Persistent,
-                );
-                pad_slots.push((name.as_str(), col.dtype(), slot));
-            }
+        let lower_bound = self.names.iter().zip(&self.columns)
+            .filter(|(name, _)| rows.column_pos(name).is_none())
+            .map(|(_, column)| crate::column::na_storage_bytes(column.dtype(), rows.height))
+            .fold(0u128, u128::saturating_add);
+        scope.check_transient(rows.height, lower_bound, "padded frame bytes")?;
+        let workspace = scope.workspace("padded frame columns");
+        let mut columns = workspace.vec(self.width())?;
+        for (name, target) in self.names.iter().zip(&self.columns) {
+            let column = match rows.column_pos(name) {
+                Some(pos) => rows.columns[pos].clone(),
+                None => Column::na_of_funded(target.dtype(), rows.height, &mut scope)?,
+            };
+            columns.try_push(column, &workspace)?;
         }
-        let mut admitted_plan = plan.admit(&mut scope)?;
-        let (mut names, mut columns) = (Vec::new(), Vec::new());
-        let mut next_pad = pad_slots.into_iter();
-        for (name, _col) in self.names.iter().zip(&self.columns) {
-            columns.push(match rows.column_pos(name) {
-                Some(j) => rows.columns[j].clone(),
-                None => {
-                    let (_, dtype, slot) = next_pad.next().expect("planned pad slot");
-                    Column::na_of_admitted(dtype, rows.height, &mut admitted_plan, slot)?
-                }
-            });
-            names.push(name.clone());
-        }
-        admitted_plan.finish();
-        let out = DataFrame::new(names, columns, Some((*rows.index).clone())).map(Cow::Owned)?;
+        let (columns, owner) = columns.into_parts();
+        let mut out = self.same_schema(columns, rows.index.clone())?;
+        out.columns_charge = crate::buffer::StorageCharge::owned(owner);
+        out.admit_storage_in(&mut scope)?;
         scope.commit();
-        Ok(out)
+        Ok(Cow::Owned(out))
     }
 
     /// Admit `rows` for appending to (or replacing the last row of) this frame — the
@@ -118,33 +109,16 @@ impl DataFrame {
         if !convert {
             return Ok(Admitted { rows: Cow::Borrowed(rows), leads: prefix, index });
         }
-        let mut plan = crate::MaterializationPlan::new("converted frame bytes", rows.height);
-        let mut casts = Vec::new();
-        for (k, (name, col)) in rows.names.iter().zip(&rows.columns).enumerate() {
-            let dtype = self.columns[self.name_to_idx[name]].dtype();
-            if col.dtype() != dtype {
-                let cast = col
-                    .plan_lossless_cast(dtype, &mut plan, crate::Lifetime::Persistent, 0)
-                    .map_err(|e| e.with_column(name))?;
-                casts.push((k, name.as_str(), cast));
-            }
-        }
         let mut scope = budget.scope();
-        let mut admitted_plan = plan.admit(&mut scope)?;
-        let mut columns = rows.columns.clone();
-        for (k, name, cast) in casts {
-            columns[k] = cast
-                .execute(&mut admitted_plan)
-                .map_err(|e| e.with_column(name))?;
+        let mut columns = scope.workspace("converted row columns").vec(rows.width())?;
+        for (name, col) in rows.names.iter().zip(&rows.columns) {
+            let dtype = self.columns[self.name_to_idx[name]].dtype();
+            let out = col.convert_for_write(dtype, &mut scope).map_err(|e| e.with_column(name))?;
+            columns.try_push(out, &scope.workspace("converted row columns"))?;
         }
-        admitted_plan.finish();
-        let converted = if prefix && rows.width() == self.width() {
-            self.same_schema(columns, rows.index.clone())?
-        } else {
-            let mut converted = rows.same_schema(columns, rows.index.clone())?;
-            converted.names = rows.copy_names_owner(&mut scope)?;
-            converted
-        };
+        let (columns, owner) = columns.into_parts();
+        let mut converted = rows.same_schema(columns, rows.index.clone())?;
+        converted.columns_charge = crate::buffer::StorageCharge::owned(owner);
         scope.commit();
         Ok(Admitted { rows: Cow::Owned(converted), leads: prefix, index })
     }

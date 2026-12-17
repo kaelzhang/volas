@@ -3,6 +3,8 @@
 use volas_core::datetime::{format_ns, NAT, NS_PER_SEC, SECS_PER_DAY};
 use volas_core::{DataFrame, Index, IndexKind, Result, Tz, VolasError};
 
+use crate::agg::TimeError;
+
 /// An OHLCV sampling period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeFrame {
@@ -42,63 +44,38 @@ pub enum TimeFrame {
     Year1,
 }
 
+const LABELS: &[(TimeFrame, &str, Option<&str>)] = &[
+    (TimeFrame::Sec1, "1s", Some("1S")),
+    (TimeFrame::Min1, "1m", None),
+    (TimeFrame::Min3, "3m", None),
+    (TimeFrame::Min5, "5m", None),
+    (TimeFrame::Min15, "15m", None),
+    (TimeFrame::Min30, "30m", None),
+    (TimeFrame::Hour1, "1h", Some("1H")),
+    (TimeFrame::Hour2, "2h", Some("2H")),
+    (TimeFrame::Hour4, "4h", Some("4H")),
+    (TimeFrame::Hour6, "6h", Some("6H")),
+    (TimeFrame::Hour8, "8h", Some("8H")),
+    (TimeFrame::Hour12, "12h", Some("12H")),
+    (TimeFrame::Day1, "1d", Some("1D")),
+    (TimeFrame::Day3, "3d", Some("3D")),
+    (TimeFrame::Week1, "1w", Some("1W")),
+    (TimeFrame::Month1, "1M", None),
+    (TimeFrame::Year1, "1y", Some("1Y")),
+];
+
 impl TimeFrame {
-    /// Parse a label (`"5m"`, `"1h"`, `"1d"`, `"1M"`, `"1w"`, `"1y"`, `"1s"`, plus
-    /// upper-case aliases).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VolasError::Value`] if `s` is not a recognized time-frame label.
-    pub fn from_label(s: &str) -> Result<TimeFrame> {
-        use TimeFrame::*;
-        Ok(match s {
-            "1s" | "1S" => Sec1,
-            "1m" => Min1,
-            "3m" => Min3,
-            "5m" => Min5,
-            "15m" => Min15,
-            "30m" => Min30,
-            "1h" | "1H" => Hour1,
-            "2h" | "2H" => Hour2,
-            "4h" | "4H" => Hour4,
-            "6h" | "6H" => Hour6,
-            "8h" | "8H" => Hour8,
-            "12h" | "12H" => Hour12,
-            "1d" | "1D" => Day1,
-            "3d" | "3D" => Day3,
-            "1w" | "1W" => Week1,
-            "1M" => Month1,
-            "1y" | "1Y" => Year1,
-            _ => {
-                return Err(VolasError::Value(format!(
-                    "\"{s}\" is an invalid time frame"
-                )))
-            }
-        })
+    /// Parse a canonical time-frame label or its supported upper-case alias.
+    pub fn from_label(label: &str) -> Result<Self> {
+        LABELS.iter().find_map(|&(interval, canonical, alias)| {
+            (label == canonical || alias == Some(label)).then_some(interval)
+        }).ok_or_else(|| VolasError::Value(format!("\"{label}\" is an invalid time frame")))
     }
 
     /// The canonical label, e.g. `"5m"`.
     pub fn label(&self) -> &'static str {
-        use TimeFrame::*;
-        match self {
-            Sec1 => "1s",
-            Min1 => "1m",
-            Min3 => "3m",
-            Min5 => "5m",
-            Min15 => "15m",
-            Min30 => "30m",
-            Hour1 => "1h",
-            Hour2 => "2h",
-            Hour4 => "4h",
-            Hour6 => "6h",
-            Hour8 => "8h",
-            Hour12 => "12h",
-            Day1 => "1d",
-            Day3 => "3d",
-            Week1 => "1w",
-            Month1 => "1M",
-            Year1 => "1y",
-        }
+        LABELS.iter().find_map(|&(interval, label, _)| (interval == *self).then_some(label))
+            .expect("every time frame has a canonical label")
     }
 
     /// The UTC epoch-ns instant at which the period holding `ns` **starts** on
@@ -294,6 +271,19 @@ pub(crate) fn require_datetime<'a>(
         return Err(VolasError::Value(diagnostic.into()));
     }
     Ok((labels.as_slice(), tz))
+}
+
+pub(crate) fn check_labels(
+    interval: TimeFrame, tz: &Tz, labels: &[i64],
+) -> std::result::Result<Option<i64>, TimeError> {
+    let mut cursor = interval.period_cursor(tz);
+    for &ns in labels {
+        if cursor.period_start(ns)? != ns {
+            let label = volas_core::datetime::format_ns_offset(ns, tz);
+            return Err(TimeError::LabelOffGrid { interval, label });
+        }
+    }
+    Ok(labels.last().copied())
 }
 
 pub(crate) fn period_key(period: &DataFrame, tf: TimeFrame, tz: &Tz) -> Result<i64> {

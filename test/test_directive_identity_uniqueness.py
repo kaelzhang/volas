@@ -145,15 +145,11 @@ def test_unpickle_rejects_cached_and_data_column_sharing_identity(cached, alias,
     tampered = copy.deepcopy(state)
     col_entry = ("float64", np.array([10.0, 20.0, 30.0], dtype=np.float64), None)
     if alias_first:
-        tampered["names"].insert(0, alias)
-        tampered["columns"].insert(0, col_entry)
+        tampered["columns"].insert(0, (alias, col_entry))
     else:
-        tampered["names"].append(alias)
-        tampered["columns"].append(col_entry)
-    tampered["computed"][0]["state"] = None
-    tampered["computed"][0]["state_before_last"] = None
+        tampered["columns"].append((alias, col_entry))
 
-    with pytest.raises(ValueError, match=f"both own directive identity '{re.escape(identity)}'"):
+    with pytest.raises(ValueError, match="live continuation does not match the data"):
         volas_rs._unpickle(tampered)
 
 
@@ -161,13 +157,9 @@ def test_unpickle_rejects_windowed_declared_cached_and_data_collision():
     df = vs.DataFrame({"close": [1.0, 2.0, 3.0, 4.0]}, window=2, max_lookback=["ema:2"])
     _, (state,) = df.__reduce__()
     tampered = copy.deepcopy(state)
-    tampered["names"].append("EMA:02")
-    tampered["columns"].append(("float64", np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64), None))
-    tampered["computed"][0]["state"] = None
-    tampered["computed"][0]["state_before_last"] = None
-    tampered["computed"][0]["checkpoint"] = None
+    tampered["columns"].append(("EMA:02", ("float64", np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64), None)))
 
-    with pytest.raises(ValueError, match="both own directive identity 'ema:2'"):
+    with pytest.raises(ValueError, match="live continuation does not match the data"):
         volas_rs._unpickle(tampered)
 
 
@@ -177,15 +169,11 @@ def test_unpickle_rejects_noncanonical_cached_name_colliding_with_data_column():
     _, (state,) = df.__reduce__()
     tampered = copy.deepcopy(state)
     # Rename the computed entry to a non-canonical alias and add a canonical data column.
-    idx = tampered["names"].index("ma:2")
-    tampered["names"][idx] = "MA:02"
-    tampered["computed"][0]["name"] = "MA:02"
-    tampered["names"].append("ma:2")
-    tampered["columns"].append(("float64", np.array([10.0, 20.0, 30.0], dtype=np.float64), None))
-    tampered["computed"][0]["state"] = None
-    tampered["computed"][0]["state_before_last"] = None
+    idx = [name for name, _ in tampered["columns"]].index("ma:2")
+    tampered["columns"][idx] = ("MA:02", tampered["columns"][idx][1])
+    tampered["columns"].append(("ma:2", ("float64", np.array([10.0, 20.0, 30.0], dtype=np.float64), None)))
 
-    with pytest.raises(ValueError, match="both own directive identity 'ma:2'"):
+    with pytest.raises(ValueError, match="live continuation does not match the data"):
         volas_rs._unpickle(tampered)
 
 
@@ -227,9 +215,8 @@ def test_wide_schema_enforces_computed_and_data_identity_uniqueness():
 
     _, (state,) = df.__reduce__()
     tampered = copy.deepcopy(state)
-    tampered["names"].append("1.0")
-    tampered["columns"].append(("float64", np.array([10.0, 20.0, 30.0], dtype=np.float64), None))
-    with pytest.raises(ValueError, match="both own directive identity '1'"):
+    tampered["columns"].append(("1.0", ("float64", np.array([10.0, 20.0, 30.0], dtype=np.float64), None)))
+    with pytest.raises(ValueError, match="live continuation does not match the data"):
         volas_rs._unpickle(tampered)
 
 

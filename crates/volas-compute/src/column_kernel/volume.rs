@@ -14,6 +14,7 @@ use crate::raw::kernels::clock;
 use crate::raw::smoothing;
 use crate::state_words::{read_integer, write_integer, Words};
 
+#[derive(Clone)]
 pub(crate) enum CumulativeActivity {
     Total {
         total: Total,

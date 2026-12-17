@@ -3,7 +3,8 @@
 //! `src/raw/indicators/parameter_guards_tests.rs`.
 
 use volas_compute::window::{self as w, WindowMetric, WindowRequest};
-use volas_core::{Column, DType, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions, VolasError};
+use volas_core::{Column, DType, MemoryBudget, NanPolicy, RankMethod, ReductionOptions, VolasError};
+use volas_numeric::QuantileMethod;
 use volas_compute::Clock;
 
 const WINDOW_ERR: &str = "rolling window must be >= 1";
@@ -116,7 +117,7 @@ fn quantile_rejects_infinite_q_without_panicking() {
                     2,
                     1,
                     q,
-                    QuantileInterpolation::Linear,
+                    QuantileMethod::Linear,
                     ReductionOptions::default(),
                     &mut budget,
                 ),
@@ -135,11 +136,11 @@ fn quantile_rejects_unknown_interpolation() {
         QUANTILE_ERR,
     );
     for mode in [
-        QuantileInterpolation::Linear,
-        QuantileInterpolation::Lower,
-        QuantileInterpolation::Higher,
-        QuantileInterpolation::Nearest,
-        QuantileInterpolation::Midpoint,
+        QuantileMethod::Linear,
+        QuantileMethod::Lower,
+        QuantileMethod::Higher,
+        QuantileMethod::Nearest,
+        QuantileMethod::Midpoint,
     ] {
         let data = Column::f64(vec![1., 3.]);
         assert_eq!(
@@ -178,7 +179,7 @@ fn every_rolling_entry_rejects_zero_and_impossible_min_periods() {
                     p,
                     min,
                     0.5,
-                    QuantileInterpolation::Linear,
+                    QuantileMethod::Linear,
                     options,
                     &mut budget,
                 ),

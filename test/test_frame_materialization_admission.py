@@ -63,6 +63,24 @@ def test_frame_cumulative_extremes_admit_non_default_outputs_together(host_cap_l
             """,
             id="frame_mode_shared",
         ),
+        pytest.param(
+            "frame_drop_duplicates_no_dup_shared_stays_bounded",
+            """
+            s = volas.DataFrame({"c": ["a" * CELL_LEN, "b"]})["c"]
+            df = volas.DataFrame({f"c{i}": s for i in range(ROWS)})
+            rss_units = 1 if sys.platform == "darwin" else 1024
+            before_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            out = df.drop_duplicates()
+            rss_growth = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before_rss) * rss_units
+            assert rss_growth < CELL_LEN, rss_growth
+            assert out.shape == (2, ROWS)
+            assert out.columns == df.columns
+            assert out.equals(df)
+            assert out["c0"].iloc[0] == "a" * CELL_LEN
+            assert out[f"c{ROWS - 1}"].iloc[1] == "b"
+            """,
+            id="frame_drop_duplicates_no_dup_shared",
+        ),
     ],
 )
 def test_shared_column_read_ops_stay_bounded_when_output_fits_memory(case_name, body):
@@ -258,7 +276,7 @@ def test_shared_column_read_ops_stay_bounded_when_output_fits_memory(case_name, 
         pytest.param(
             "frame_drop_duplicates_shared_refused",
             """
-            s = volas.DataFrame({"c": ["a" * CELL_LEN, "b"]})["c"]
+            s = volas.DataFrame({"c": ["a" * CELL_LEN, "a" * CELL_LEN]})["c"]
             df = volas.DataFrame({f"c{i}": s for i in range(ROWS)})
             try:
                 df.drop_duplicates()
@@ -757,7 +775,7 @@ def test_datetime_index_slice_and_numpy_output_share_admission(host_cap_library,
             with pytest.raises(MemoryError):
                 _ = frame.index
             with pytest.raises(MemoryError):
-                frame._export_plan("index")
+                frame.to_pandas()
         else:
             actual = frame.index
             assert actual.dtype == np.dtype("datetime64[ns]")

@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn floating_sum_and_cumsum_admit_the_co_resident_peak() {
-        use crate::{Column, ColumnOp, ColumnOpPlan, UnaryOp, VolasError};
+        use crate::{column::ColumnOpPlan, Column, ColumnOp, UnaryOp, VolasError};
 
         let separated: Vec<_> = (0..17).map(|i| 2f64.powi(60 * i)).collect();
         let huge = 2f64.powi(1023);
@@ -250,7 +250,7 @@ mod tests {
             let input = Column::f64(values.clone());
             let before = input.clone();
             let scratch = size_of::<SliceSum>() as u64;
-            let output = (values.len() * size_of::<f64>()) as u64;
+            let output = (values.len() * size_of::<f64>()) as u64 + crate::BUFFER_OWNER_BYTES as u64;
             let cap = |bytes| MemoryBudget::with_cap(Some(bytes));
             let plan = || ColumnOpPlan::for_columns(std::slice::from_ref(&input), ColumnOp::Unary(UnaryOp::CumSum), "cumsum");
 
@@ -260,7 +260,7 @@ mod tests {
                 let mut scope = too_small.scope();
                 assert!(matches!(plan().admit(&mut scope), Err(VolasError::Memory(_))));
             }
-            assert!(matches!(float_cumsum(&values, &too_small), Err(VolasError::Memory(_))));
+            assert!(matches!(float_cumsum(&values, &cap(scratch + (values.len() * size_of::<f64>()) as u64 - 1)), Err(VolasError::Memory(_))));
             assert_eq!(too_small.committed(), 0);
 
             let mut exact = cap(scratch + output);
@@ -269,6 +269,7 @@ mod tests {
             let result = Column::f64(float_cumsum(&values, &cap(scratch + output)).unwrap());
             admitted.record_output(0, &input, &result);
             admitted.finish();
+            result.admit_storage_in(&mut scope).unwrap();
             scope.commit();
             assert_eq!(exact.committed(), u128::from(output));
             assert_eq!(result.get_f64(values.len() - 1), expected);

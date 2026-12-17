@@ -1,9 +1,9 @@
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, ReductionOptions, Tz};
-use volas_time::{aggregate_period, Agg, AggSpec, Cumulator, TimeFrame};
+use volas_time::{aggregate_period, CombineOp, AggSpec, Cumulator, TimeFrame};
 
 #[test]
 fn empty_reduction_returns_a_missing_cell() {
-    let result = Agg::First.reduce(&Column::f64(vec![]), &[], ReductionOptions::default()).unwrap();
+    let result = Column::f64(vec![]).reduce_selection(CombineOp::Keep, &[], ReductionOptions::default()).unwrap();
     assert_eq!(result.len(), 1);
     assert!(!result.is_valid(0));
 }
@@ -17,17 +17,17 @@ fn one_period_aggregator_rejects_multiple_periods() {
 
 #[test]
 fn reduction_rejects_out_of_range_positions_for_every_aggregator() {
-    for agg in [Agg::First, Agg::Last, Agg::Min, Agg::Max, Agg::Sum, Agg::Count] {
+    for agg in [CombineOp::Keep, CombineOp::Replace, CombineOp::Min, CombineOp::Max, CombineOp::Sum, CombineOp::Count] {
         let col = Column::i64(vec![1, 2]);
-        let empty = agg.reduce(&col, &[], ReductionOptions::default()).unwrap();
-        if agg == Agg::Count {
+        let empty = col.reduce_selection(agg, &[], ReductionOptions::default()).unwrap();
+        if agg == CombineOp::Count {
             assert!(empty.is_valid(0));
             assert_eq!(empty.as_i64().unwrap(), [0]);
         } else {
             assert!(!empty.is_valid(0));
         }
-        assert!(agg.reduce(&col, &[0,2], ReductionOptions::default()).is_err());
-        assert!(agg.reduce(&col, &[usize::MAX], ReductionOptions::default()).is_err());
+        assert!(col.reduce_selection(agg, &[0,2], ReductionOptions::default()).is_err());
+        assert!(col.reduce_selection(agg, &[usize::MAX], ReductionOptions::default()).is_err());
     }
 }
 

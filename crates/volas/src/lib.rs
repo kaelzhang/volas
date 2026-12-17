@@ -8,35 +8,33 @@ mod chinese_readme {}
 
 pub use volas_core::{
     Buffer, Column, ColumnView, CombineOp, DType, DataFrame, Element, FloatNaNMode, Index,
-    IndexKind, IoFailure, MemoryBudget, NanPolicy, QuantileInterpolation, RangeLabels, RankMethod,
-    ReductionOptions, Result, RowGroups, Scalar, Series, StrBuffer, Tz, Validity, ValueConflict,
-    VolasError, ZoneRules,
+    IndexKind, IoFailure, MembershipInput, MembershipValue, MemoryBudget, NanPolicy,
+    QuantileMethod, RangeLabels, RankMethod, ReductionOptions, Result, RowGroups, Scalar, Series,
+    StagedCellWrites, StrBuffer, Tz, Validity, VolasError, ZoneRules,
 };
 #[doc(hidden)]
 pub use volas_core::{
-    AdmittedPlan, ArithOp, BinOp, Bitmap, BitmapView, BoolOp, BoolReduction, BudgetScope,
-    CastTarget, CellKey, CellReplacement, CellWrite, CellWrites, ClipBound, CmpOp, ColumnExport,
-    ColumnIdentity, ColumnOp, ColumnOpPlan, DatetimeField, DatetimeName, DatetimePredicate,
-    DuplicateKeep, FloatFacts, FoldPlan, FrameSlicePlan, IntBound, Label, Lifetime, LosslessCast,
-    MaterializationPlan, NumericSlice, Operand, PeriodGranularity, PeriodRows, Placement, PlanSlot,
-    Reduction, Replacement, SliceBound, SliceMode, SortOptions, UnaryOp,
+    ArithOp, BinOp, Bitmap, BitmapView, BoolOp, BoolReduction, BudgetScope, CastTarget, CellKey,
+    CellReplacement, CellWrite, ClipBound, CmpOp, ColumnExport, DatetimeField, DatetimeName,
+    DatetimePredicate, DuplicateKeep, FloatFacts, IntBound, Label, NumericSlice, Operand,
+    PeriodGranularity, PeriodRows, Placement, Reduction, Replacement, SliceBound, SliceMode,
+    SortOptions, UnaryOp,
 };
 pub use volas_compute::{Clock, IndicatorOptions};
+pub use volas_core::datetime::EpochUnit;
 #[doc(hidden)]
 pub use volas_core::datetime::{Civil, Rounding};
 #[doc(hidden)]
 pub use volas_core::index::{RowStride, SharedIndex};
 #[doc(hidden)]
-pub use volas_core::materialization::AdmittedWorkspace;
-#[doc(hidden)]
 pub use volas_core::missing::InputFact;
 #[doc(hidden)]
 pub use volas_core::tz::TzCursor;
-#[doc(hidden)]
-pub use volas_directive::live::{CachedColumn, ResolvedColumn};
 pub use volas_directive::LiveFrame;
 pub use volas_io::{
-    read_csv, write_csv, write_csv_path, FloatFormat, ReadCsvOptions, WriteCsvOptions,
+    frame_to_csv_string, read_csv, read_csv_path_in, read_csv_reader_in, write_csv, write_csv_in,
+    write_csv_path, write_csv_path_in, CsvIndexOptions, CsvIndexSelector, CsvReadSelection,
+    DateParse, FloatFormat, ReadCsvOptions, WriteCsvOptions,
 };
 pub use volas_time::TimeFrame;
 
@@ -45,13 +43,15 @@ pub use volas_time::TimeFrame;
 /// against a [`DataFrame`] to get a [`Column`].
 pub mod directive {
     pub use volas_directive::{
-        execute, lookback::lookback, parse, stringify, Ast, LiveFrame, Render,
+        execute, execute_in,
+        live::{BoundRejectionKind, DeclarableConflict, DeclarableConflictKind},
+        lookback::lookback, parse, stringify, Ast, BoundRejection, BoundedError, BoundedLookback,
+        BoundedOptions, ContinuationBytes, ContinuationError, FrameEdit, LiveConflict, LiveFrame,
+        RefreshOutcome, Render, RowSelection, ServiceError,
     };
     #[doc(hidden)]
     pub use volas_directive::{
-        bind_dataframe, bind_live_frame,
-        live::{CachedColumn, ResolvedColumn},
-        BoundedLookback, BoundedOptions, Op,
+        bind_dataframe, bind_live_frame, Op,
     };
 }
 
@@ -59,7 +59,6 @@ pub mod directive {
 /// Options control valid NaN handling and the clock used across missing rows.
 pub mod compute {
     /// Technical indicators governed by [`crate::IndicatorOptions`].
-    #[doc(hidden)]
     pub mod indicators {
         pub use volas_compute::indicators::{
             BollLine, CdpLine, IchimokuLine, KdjLine, LinregLine, MikeLine, Momentum, PivotLine,
@@ -95,22 +94,13 @@ pub mod compute {
         };
     }
 
-    /// Column primitives for moving averages, extrema and differences.
-    #[doc(hidden)]
-    pub mod kernels {
-        pub use volas_compute::kernels::{
-            diff, ema_cascade, ema_diff_seeded, ema_seeded, ewma_with_init, rolling_max,
-            rolling_max_min, rolling_mean_std, rolling_min, rolling_std, sma, wilder,
-        };
-    }
-
     /// Row-position windows with checked reduction and EWM options.
     pub mod window {
         pub use volas_compute::window::{
             EwmMetric, WindowMetric, WindowRequest, corr, count, cov, dev,
             ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_sum, ewm_var, kurt, max,
             mean, median, min, mode, nunique, quantile, rank, sem, skew, std, sum, validate_alpha,
-            validate_quantile, validate_rank, validate_window, var,
+            validate_rank, validate_window, var,
         };
     }
 }
@@ -119,11 +109,9 @@ pub mod compute {
 /// [`TimeFrame`].
 pub mod time {
     pub use volas_time::{
-        aggregate_period, cumulate, Agg, AggSpec, Cumulator, FoldOutcome, FormingBar, Span,
-        TimeFrame,
+        aggregate_period, cumulate, AggSpec, CombineOp, Cumulator, FoldOutcome, FormingBar,
+        FormingEdit, FormingTransition, Span, TimeError, TimeFrame,
     };
-    #[doc(hidden)]
-    pub use volas_time::{AggSpecSnapshot, FormingBarSnapshot, RestoredOpenMeta};
 }
 
 /// Checked values cannot be assembled through raw storage variants.

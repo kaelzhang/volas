@@ -41,6 +41,8 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize};
 pub(super) struct Allocation<T> {
     ptr: NonNull<T>,
     cap: usize,
+    pub(super) values_charge: StorageCharge,
+    pub(super) header_charge: StorageCharge,
     /// Where the unwritten end starts: no view or export holds more rows.
     tail: AtomicUsize,
     /// The largest length a clone or an export was created with.
@@ -60,6 +62,8 @@ impl<T> Allocation<T> {
             // SAFETY: a `Vec`'s pointer is never null.
             ptr: unsafe { NonNull::new_unchecked(values.as_mut_ptr()) },
             cap: values.capacity(),
+            values_charge: StorageCharge::default(),
+            header_charge: StorageCharge::default(),
             tail: AtomicUsize::new(values.len()),
             published: AtomicUsize::new(0),
         }
@@ -178,6 +182,8 @@ impl<T> SharedAllocation<T> {
         let candidate = Arc::into_raw(Arc::new(Allocation {
             ptr,
             cap: raw.addr() >> 2,
+            values_charge: StorageCharge::default(),
+            header_charge: StorageCharge::default(),
             tail: AtomicUsize::new(len),
             published: AtomicUsize::new(len),
         }))
@@ -197,6 +203,14 @@ impl<T> SharedAllocation<T> {
                 winner
             }
         }
+    }
+
+    pub(super) fn ensure_header(&self, ptr: NonNull<T>, len: usize) -> Option<&Allocation<T>> {
+        let raw = self.load();
+        if Self::tag(raw) == Self::UNIQUE {
+            return self.header_at(self.promote(raw, ptr, len));
+        }
+        self.header_at(raw)
     }
 
     pub(super) fn share(&self, ptr: NonNull<T>, len: usize) -> Self {
@@ -285,6 +299,13 @@ impl<T> Owner<T> {
         match self {
             Owner::Shared(alloc) => alloc.unique_capacity(),
             Owner::Foreign(_) => None,
+        }
+    }
+
+    fn is_sole_vec_owner(&self) -> bool {
+        match self {
+            Owner::Shared(alloc) => alloc.is_sole_vec_owner(),
+            Owner::Foreign(_) => false,
         }
     }
 }
@@ -412,6 +433,9 @@ impl<T: Element> Buffer<T> {
     /// Whether no other view or export can read rows `[from, len)` of this view.
     #[inline]
     pub(super) fn exclusive_from(&self, from: usize) -> bool {
+        if self.owner.is_sole_vec_owner() {
+            return true;
+        }
         self.owner
             .allocation()
             .map_or(!self.is_borrowed(), |alloc| {
@@ -572,6 +596,12 @@ impl<T: Element> Buffer<T> {
         // other view or export can read them (module docs), and `&mut self` rules
         // out this view's own readers.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(from), self.len - from) }
+    }
+
+    /// Whether row `i` can be overwritten in place without allocating or cloning.
+    #[inline]
+    pub(crate) fn can_put_in_place(&self, i: usize) -> bool {
+        !self.is_borrowed() && i < self.len && self.exclusive_from(i)
     }
 
     /// Overwrite row `i` — in place when no other view can read it, else

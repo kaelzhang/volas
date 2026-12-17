@@ -272,6 +272,21 @@ pub(super) struct Pipeline {
     stages: Vec<PipelineStage>,
 }
 
+impl Pipeline {
+    pub(super) fn copy_from(&mut self, src: &Self) -> bool {
+        if self.stages.len() != src.stages.len() {
+            return false;
+        }
+        for (dst, s) in self.stages.iter_mut().zip(&src.stages) {
+            if !dst.state.copy_from(&s.state) {
+                return false;
+            }
+            dst.last = s.last;
+        }
+        true
+    }
+}
+
 struct PipelineStage {
     state: StageState,
     last: Option<usize>,
@@ -283,8 +298,8 @@ struct PipelineStage {
 )]
 pub(super) enum Update {
     Hold,
-    Smooth([Stage; 6]),
-    Mama(HilbertActivity),
+    Smooth(Box<[Stage; 6]>),
+    Mama(Box<HilbertActivity>),
     Initialized(Stage),
     Streak(Streak),
     GainLoss(GainLossActivity),
@@ -303,7 +318,7 @@ impl Update {
     pub(super) fn commit(&mut self, state: &mut StageState) {
         match (self, state) {
             (Self::Hold, _) => {}
-            (Self::Smooth(next), StageState::Smooth(state)) => *state = *next,
+            (Self::Smooth(next), StageState::Smooth(state)) => **state = **next,
             (Self::Mama(next), StageState::Mama(state)) => state.clone_from(next),
             (Self::Initialized(next), StageState::Initialized(state)) => *state = *next,
             (Self::Streak(next), StageState::Streak(state)) => *state = *next,
@@ -352,10 +367,10 @@ impl Pipeline {
         let mut resident = stages.capacity() as u128 * size_of::<PipelineStage>() as u128;
         for i in 0..spec.len() {
             let stage = spec.at(i).for_prefix(rows);
-            let stage_ws = workspace.with_resident(resident);
+            let stage_ws = workspace.clone();
             let state = match stage {
                 StageSpec::Window(window) if packed => {
-                    StageState::Window(super::Window::scalar_capture(window, &stage_ws)?)
+                    StageState::Window(Box::new(super::Window::scalar_capture(window, &stage_ws)?))
                 }
                 _ => stage.start(&stage_ws)?,
             };
@@ -645,7 +660,7 @@ impl Pipeline {
         let mut stages = workspace.alloc_vec(spec.len(), 0)?;
         let mut resident = stages.capacity() as u128 * size_of::<PipelineStage>() as u128;
         spec.walk(words, cursor, |math, stage_words, local| {
-            let stage_ws = workspace.with_resident(resident);
+            let stage_ws = workspace.clone();
             let state = math.decode(stage_words, local, &stage_ws)?;
             resident = resident.saturating_add(stage_allocated_bytes(&state));
             stages.push(PipelineStage {
@@ -712,7 +727,7 @@ pub(super) fn preview(
     };
     let value = match (state, spec) {
         (StageState::Smooth(stages), StageSpec::Smooth { .. }) => {
-            let mut stages = *stages;
+            let mut stages = stages.clone();
             let result = super::borrowed::advance_smooth(
                 &mut stages,
                 spec,
@@ -725,7 +740,7 @@ pub(super) fn preview(
             result
         }
         (StageState::Smooth(stages), StageSpec::MassCascade) => {
-            let mut stages = *stages;
+            let mut stages = stages.clone();
             let value = mass_ratio(
                 &mut stages[..2],
                 row,
@@ -800,7 +815,7 @@ pub(super) fn elapsed(cursor: IndicatorCursor, absolute: usize, clock: crate::Cl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use volas_core::{MaterializationPlan, MemoryBudget, NanPolicy, Validity};
+    use volas_core::{MemoryBudget, NanPolicy, Validity};
 
     #[test]
     fn packed_scalar_capture_matches_owned_history_across_wrap_and_missing_values() {
@@ -811,12 +826,8 @@ mod tests {
             Validity::from_valid_iter(rows, (0..rows).map(|row| !matches!(row, 10 | 81))).unwrap();
         let input = Column::f64_with(values, validity).unwrap();
         let inputs = [&input];
-        let mut plan = MaterializationPlan::new("packed scalar checkpoint", rows);
-        let slot = plan.push_workspace(0, 1 << 20);
-        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut admitted = plan.admit(&mut _s).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish(); _s.commit();
+        let budget = MemoryBudget::host_default();
+        let workspace = budget.workspace("packed scalar checkpoint");
         let origin = 200;
         let marks = [64, 65, 66, 126];
         for rsi_period in [1, 2] {
@@ -867,13 +878,8 @@ mod tests {
         let inputs = [&input];
         let options = IndicatorOptions::default();
 
-        let mut plan = MaterializationPlan::new("pipeline causal decode", rows);
-        let slot = plan.push_workspace(0, 1 << 20);
-        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut admitted = plan.admit(&mut _s).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish(); _s.commit();
         let budget = MemoryBudget::host_default();
+        let workspace = budget.workspace("pipeline causal decode");
 
         // Case 1: Difference pipeline (MovingAverageDifference with signal: stages 0 and 1 are sources)
         let diff_kernel = IndicatorKernel::MovingAverageDifference {

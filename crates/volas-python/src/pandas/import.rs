@@ -8,7 +8,7 @@ use volas_core::{BudgetScope, DType, DataFrame, FloatNaNMode, Index, IndexKind, 
 
 use super::dtype::{declared_dtype, PandasInspectCtx};
 use super::PandasColumnPlan;
-use crate::errors::pyerr;
+use crate::errors::{pyerr, service_pyerr};
 use crate::frame::PyDataFrame;
 use crate::frame_budget::{materialize_plans_in, note_column_declaration_error};
 use crate::frame_input::{check_column_dtype, check_index_dtype, declared as input_declared, ColumnPlan};
@@ -29,7 +29,7 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>, mode: Op
 
     let columns = pdf.getattr_opt("columns")?.ok_or_else(type_error)?;
     let mut budget = MemoryBudget::host_default();
-    let (mut labels, names, mut labels_debit) = frame_columns(py, &columns, &mut budget)?;
+    let (mut labels, names, labels_debit) = frame_columns(py, &columns, &mut budget)?;
     let is_frame = pdf.is_instance(&pd.getattr("DataFrame")?)?;
     if is_frame {
         for (pos, dtype) in crate::sequence::sequence_iter(&pdf.getattr("dtypes")?)?.enumerate() {
@@ -55,24 +55,23 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>, mode: Op
     let mut col_plans = volas_core::reserve_rows(names.len(), "pandas column plans").map_err(pyerr)?;
     let mut inspected = 0u128;
     for series in labels {
-        let available = metadata.workspace("pandas columns").sub_budget(0, inspected).map_err(pyerr)?;
-        let plan = PandasColumnPlan::inspect(&ctx, &series, false, mode, &available)?;
+        let _pending = metadata.workspace("pandas columns").reserve(0, inspected).map_err(pyerr)?;
+        let plan = PandasColumnPlan::inspect(&ctx, &series, false, mode, &metadata)?;
         let price = plan.budget();
         inspected = inspected.saturating_add(price.retained).saturating_add(price.held);
         col_plans.push(plan);
     }
-    labels_debit.shrink_to(0);
+    drop(labels_debit);
     let index_plan = if is_range {
         None
     } else {
-        let available = metadata.workspace("pandas index").sub_budget(0, inspected).map_err(pyerr)?;
-        Some(PandasColumnPlan::inspect(&ctx, &idx, true, None, &available)?)
+        let _pending = metadata.workspace("pandas index").reserve(0, inspected).map_err(pyerr)?;
+        Some(PandasColumnPlan::inspect(&ctx, &idx, true, None, &metadata)?)
     };
     metadata.commit();
     let typed_datetime = index_plan.as_ref().is_some_and(|plan| plan.budget().dtype() == Some(DType::Datetime));
-    let mut reservation = MemoryReservation::untracked();
-    let (cols, labels, mut budget) = materialize_plans_in(
-        col_plans, index_plan, None, &names, budget, Some(&mut reservation),
+    let (cols, labels, credits) = materialize_plans_in(
+        col_plans, index_plan, None, &names, &mut budget,
     )?;
 
     // The index is built as an index directly — never routed through the column
@@ -90,14 +89,18 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>, mode: Op
         }
     };
     let index = match labels {
-        None => pandas_range_index(&idx, idx_name, &budget)?,
+        None => pandas_range_index(&idx, idx_name, &mut budget)?,
         Some(col) => {
             let zone = if typed_datetime { crate::convert::labels_zone(&idx)? } else { None };
-            col.into_index(zone.unwrap_or(Tz::Naive), idx_name, &mut budget, &mut reservation)?
+            Index::from_column_tz_in_budget(&col, zone.unwrap_or(Tz::Naive), &budget)
+                .map_err(pyerr)?.with_name(idx_name)
         }
     };
     // Index construction validates labels; keep the named default RangeIndex too.
-    PyDataFrame::plain(DataFrame::new(names, cols, Some(index)).map_err(pyerr)?)
+    drop(credits);
+    let frame = DataFrame::new_in_budget(names, cols, index, &mut budget).map_err(pyerr)?;
+    let live = volas_directive::live::LiveFrame::new_in(frame, &mut budget).map_err(service_pyerr)?;
+    Ok(PyDataFrame::from_live(live))
 }
 
 /// Retain each stringified name once. The directory owns its names until they
@@ -135,8 +138,8 @@ fn frame_columns<'py>(
         names[at] = name;
     }
     drop(scope);
-    let labels_debit = MemoryReservation::try_reserve(
-        budget, count, labels.capacity() as u128 * size_of::<Bound<'py, PyAny>>() as u128, ROLE,
+    let labels_debit = budget.workspace(ROLE).reserve(
+        count, labels.capacity() as u128 * size_of::<Bound<'py, PyAny>>() as u128,
     ).map_err(pyerr)?;
     let mut scope = budget.scope();
     scope.charge_persistent(count, key_bytes + names_bytes, ROLE).map_err(pyerr)?;
@@ -168,7 +171,7 @@ fn reserve_pandas_metadata(
     Ok(())
 }
 
-fn pandas_range_index(idx: &Bound<'_, PyAny>, name: Option<String>, budget: &MemoryBudget) -> PyResult<Index> {
+fn pandas_range_index(idx: &Bound<'_, PyAny>, name: Option<String>, budget: &mut MemoryBudget) -> PyResult<Index> {
     let len = idx.len()?;
     let raw_start = idx.getattr("start")?;
     let start_int = crate::convert::integer_argument(&raw_start, "start")?;

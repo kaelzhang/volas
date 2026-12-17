@@ -1,18 +1,11 @@
 use volas_compute::indicators;
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
-use volas_compute::ring::RingSeed;
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, MaterializationPlan, MemoryBudget, NanPolicy, Validity, VolasError};
+use volas_core::{Column, MemoryBudget, NanPolicy, Validity, VolasError};
 use volas_compute::{Clock, IndicatorOptions};
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("typed indicator checkpoint test", 1);
-    let slot = plan.push_workspace(0, bytes);
-    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let storage = admitted.workspace(slot).unwrap();
-    admitted.finish(); _s.commit();
-    storage
+    MemoryBudget::with_cap(Some(bytes as u64)).workspace("typed indicator checkpoint test")
 }
 
 fn bits(value: Option<f64>) -> Option<u64> {
@@ -70,9 +63,10 @@ fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], ex
             assert!(next.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
             assert_eq!(bits(value), bits(pass.values.is_valid(mark).then(|| pass.values.get_f64(mark))));
         } else {
-            let mut seeds = vec![RingSeed::default(); ring_nodes];
-            let seedable = name != "KST" || codec.ring_state_words().unwrap() == words.len();
-            assert_eq!(codec.seed_ring(words, &mut seeds).is_ok(), seedable, "{name} at {mark}");
+            let mut record = storage.vec::<u8>(0).unwrap();
+            codec.encode_state(&live, &mut record, &storage).unwrap();
+            let decoded = codec.decode_state(record.as_slice(), &storage).unwrap();
+            assert_eq!(decoded.cursor().next_row, absolute, "{name} at {mark}");
         }
         for row in mark..rows {
             let values: Vec<_> = inputs.iter().map(|col| col.is_valid(row).then(|| col.get_f64(row))).collect();

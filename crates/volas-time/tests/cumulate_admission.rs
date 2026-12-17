@@ -1,7 +1,7 @@
 //! Host-memory admission tests for cumulation, period aggregation, and raw fine input.
 
 use volas_core::{host_memory, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, Validity, VolasError};
-use volas_time::{aggregate_period, cumulate, Agg, AggSpec, Cumulator, FormingBar, TimeFrame};
+use volas_time::{aggregate_period, cumulate, CombineOp, AggSpec, Cumulator, FormingBar, TimeFrame};
 
 const SEC: i64 = 1_000_000_000;
 
@@ -34,7 +34,7 @@ fn cumulate_admits_materializing_and_non_materializing_outputs() {
     // Non-materializing Cumulator::append with oversized closed string columns (with Keep + Replace + nulls).
     let over_cols = (host_memory() as usize) / (closed * cell_len) + 2;
     let df_over = shared_str_dt_frame(ts.clone(), cell_len, over_cols, true);
-    let spec = AggSpec::new(Agg::Last, [("txt_0".to_string(), Agg::First)]);
+    let spec = AggSpec::new(CombineOp::Replace, [("txt_0".to_string(), CombineOp::Keep)]);
     let mut cum = Cumulator::new(TimeFrame::Sec1, spec);
     assert!(matches!(cum.append(&df_over, &mut MemoryBudget::host_default()), Err(VolasError::Memory(_))));
 
@@ -53,7 +53,7 @@ fn cumulate_admits_materializing_and_non_materializing_outputs() {
 fn single_period_aggregate_and_period_aggregate_admit_total_bytes() {
     let cell_len = 16_000_000;
     let over_cols = (host_memory() as usize) / cell_len + 2;
-    let spec = AggSpec::new(Agg::Last, [("txt_0".to_string(), Agg::First)]);
+    let spec = AggSpec::new(CombineOp::Replace, [("txt_0".to_string(), CombineOp::Keep)]);
 
     // Direct aggregate_period on present shared wide string columns refuses before reducing.
     let single = shared_str_dt_frame(vec![0, 500_000_000], cell_len, over_cols, false);
@@ -91,7 +91,7 @@ fn append_one_rollover_and_raw_fine_input_dedup_admit_total_bytes() {
     let seed_col = Column::str(vec![String::new()]);
     let seed_idx = Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap();
     let seed = DataFrame::new(names.clone(), vec![seed_col; over_cols], Some(seed_idx)).unwrap();
-    let mut cum_resend = Cumulator::from_frame(&seed, TimeFrame::Sec1, AggSpec::new(Agg::Last, [])).unwrap();
+    let mut cum_resend = Cumulator::from_frame(&seed, TimeFrame::Sec1, AggSpec::new(CombineOp::Replace, [])).unwrap();
     let resend = DataFrame::new(
         names.clone(),
         vec![Column::str(vec!["r".repeat(cell_len)]); over_cols],
@@ -100,7 +100,7 @@ fn append_one_rollover_and_raw_fine_input_dedup_admit_total_bytes() {
     assert!(matches!(cum_resend.append(&resend, &mut MemoryBudget::host_default()), Err(VolasError::Memory(_))));
 
     // Cumulator::append_one rollover slices bar 0 across all columns before opening the next period.
-    let mut cum = Cumulator::from_frame(&seed, TimeFrame::Sec1, AggSpec::new(Agg::Last, [])).unwrap();
+    let mut cum = Cumulator::from_frame(&seed, TimeFrame::Sec1, AggSpec::new(CombineOp::Replace, [])).unwrap();
 
     let next_col = Column::str(vec!["n".repeat(cell_len)]);
     let next_idx = Index::new(None, IndexKind::Datetime(vec![SEC].into(), Tz::Utc)).unwrap();
@@ -115,7 +115,7 @@ fn append_one_rollover_and_raw_fine_input_dedup_admit_total_bytes() {
         vec![Column::str(vec![String::new()]); half_cols],
         Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap()),
     ).unwrap();
-    let mut cum_half = Cumulator::from_frame(&seed_half, TimeFrame::Sec1, AggSpec::new(Agg::Last, [])).unwrap();
+    let mut cum_half = Cumulator::from_frame(&seed_half, TimeFrame::Sec1, AggSpec::new(CombineOp::Replace, [])).unwrap();
     let next_half = DataFrame::new(
         half_names,
         vec![Column::str(vec!["n".repeat(cell_len)]); half_cols],
@@ -127,7 +127,7 @@ fn append_one_rollover_and_raw_fine_input_dedup_admit_total_bytes() {
 #[test]
 fn append_inner_jointly_admits_open_slice_and_period_aggregate_and_propagates_memory() {
     let cell_len = 16_000_000;
-    let spec = AggSpec::new(Agg::Last, []);
+    let spec = AggSpec::new(CombineOp::Replace, []);
 
     // Single period [16M, "b"] across ~0.60x RAM columns: open slice (~0.60x) + checkpoint (~0.60x) > RAM.
     let cols60 = ((host_memory() as f64 * 0.60) as usize) / cell_len;

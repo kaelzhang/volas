@@ -155,9 +155,8 @@ def test_migration_guide_covers_breaking_changes(section, details, forbidden):
     ("Rust computed columns", (
         "`volas::LiveFrame`",
         "`volas::directive::Ast`",
-        "`LiveFrame::install_computed(&mut self, name, ast, options, budget) -> Result<()>`",
+        "`LiveFrame::install_computed(&mut self, name, directive, options, budget) -> std::result::Result<(), ServiceError>`",
         "`LiveFrame::bounded`",
-        "`LiveFrame::refresh_cached(&mut self, only, budget) -> Result<()>`",
         "`VolasError::Overflow`",
         "`2^53`",
     ), (
@@ -168,14 +167,18 @@ def test_migration_guide_covers_breaking_changes(section, details, forbidden):
         "with_continuation",
         "compact_tail",
     )),
+    ("Rust cached column refresh", (
+        "`LiveFrame::refresh_cached(&mut self, only: Option<&str>, budget: &mut MemoryBudget) -> std::result::Result<RefreshOutcome, ServiceError>`",
+        "`outcome.changed`",
+    ), ()),
     ("Core table and error APIs", (
         "`volas::DataFrame`",
         "`DataFrame::set_column`",
         "`VolasError::Io(_)`",
         "`volas::LiveFrame`",
-        "`volas::time::Agg::name`",
+        "`CombineOp::name`",
     ), (
-        "join_lossless", "top_positions", "Column::{neg",
+        "join_lossless", "top_positions", "Column::{neg", "volas::time::Agg",
     )),
     ("Names of cumulative indexes", (
         "The first aggregate row uses the destination index name",
@@ -186,7 +189,7 @@ def test_migration_guide_covers_breaking_changes(section, details, forbidden):
     ), ()),
 ], ids=[
     "raw-option", "directive-range", "raw-extents", "cached-state",
-    "computed-result", "lossless-join", "index-name", "subcommand-case",
+    "computed-result", "cached-refresh", "lossless-join", "index-name", "subcommand-case",
 ])
 def test_migration_guide_describes_current_rust_continuation_calls(area, details, forbidden):
     migration = (DOCS / "migration-3-to-4.md").read_text()

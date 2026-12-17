@@ -44,11 +44,18 @@ for name, run in operations.items():
 _FRAME_SELECTION = """
 import numpy as np
 import pyarrow as pa
-from test.test_arrow_import_budget import _stream_directory_bytes
+from test.test_arrow_import_budget import _find_exact_cap, _stream_directory_bytes
 
 n = cap // 12
 values = np.arange(n, dtype=np.float64)
-df = volas.DataFrame.from_arrow(pa.table({"a": values, "b": values.copy()}), copy=False, max_bytes=_stream_directory_bytes(2))
+probe_val = np.array([0.0], dtype=np.float64)
+probe_table = pa.table({"a": probe_val, "b": probe_val.copy()})
+overhead = _find_exact_cap(
+    lambda limit: volas.DataFrame.from_arrow(probe_table, copy=False, max_bytes=limit),
+    _stream_directory_bytes(2) + 2048,
+)
+assert _stream_directory_bytes(2) <= overhead <= _stream_directory_bytes(2) + 2 * 512, overhead
+df = volas.DataFrame.from_arrow(pa.table({"a": values, "b": values.copy()}), copy=False, max_bytes=overhead)
 mask = np.arange(n) % 2 == 0
 cond = volas.DataFrame({"a": mask, "b": ~mask})
 reversed_cond = volas.DataFrame({"b": ~mask, "a": mask})
@@ -71,7 +78,7 @@ for name, run in (("where", df.where), ("mask", df.mask)):
 _FRAME_FILLNA = """
 import numpy as np
 import pyarrow as pa
-from test.test_arrow_import_budget import _stream_directory_bytes
+from test.test_arrow_import_budget import _find_exact_cap, _stream_directory_bytes
 
 # One column fits easily inside `cap`, while two columns together exceed `cap`
 # when filled under a single shared DataFrame.fillna budget.
@@ -82,12 +89,26 @@ mask[0] = True
 bitmap_bytes = ((n + 63) // 64) * 8
 col_a = pa.array(values, mask=mask)
 col_b = pa.array(values.copy(), mask=mask)
-single = volas.DataFrame.from_arrow(pa.table({"a": col_a}), copy=False, max_bytes=bitmap_bytes + _stream_directory_bytes(1))
+probe_val = np.arange(2, dtype=np.float64)
+probe_mask = np.array([True, False], dtype=bool)
+probe_a = pa.array(probe_val, mask=probe_mask)
+probe_b = pa.array(probe_val.copy(), mask=probe_mask)
+overhead_1 = _find_exact_cap(
+    lambda limit: volas.DataFrame.from_arrow(pa.table({"a": probe_a}), copy=False, max_bytes=limit),
+    8 + _stream_directory_bytes(1) + 2048,
+) - 8
+assert _stream_directory_bytes(1) <= overhead_1 <= _stream_directory_bytes(1) + 1024, overhead_1
+single = volas.DataFrame.from_arrow(pa.table({"a": col_a}), copy=False, max_bytes=bitmap_bytes + overhead_1)
 assert single.fillna(0.0)["a"].iloc[0] == 0.0
+overhead_2 = _find_exact_cap(
+    lambda limit: volas.DataFrame.from_arrow(pa.table({"a": probe_a, "b": probe_b}), copy=False, max_bytes=limit),
+    16 + _stream_directory_bytes(2) + 2048,
+) - 16
+assert _stream_directory_bytes(2) <= overhead_2 <= _stream_directory_bytes(2) + 2 * 1024, overhead_2
 pair = volas.DataFrame.from_arrow(
     pa.table({"a": col_a, "b": col_b}),
     copy=False,
-    max_bytes=2 * bitmap_bytes + _stream_directory_bytes(2),
+    max_bytes=2 * bitmap_bytes + overhead_2,
 )
 try:
     pair.fillna(0.0)
@@ -101,10 +122,16 @@ else:
 _WINDOWS = """
 import numpy as np
 import pyarrow as pa
-from test.test_arrow_import_budget import _stream_directory_bytes
+from test.test_arrow_import_budget import _find_exact_cap, _stream_directory_bytes
 
 n = cap // 16
-df = volas.DataFrame.from_arrow(pa.table({"x": np.arange(n, dtype=np.float64)}), copy=False, max_bytes=_stream_directory_bytes(1))
+probe_table = pa.table({"x": np.array([0.0], dtype=np.float64)})
+overhead = _find_exact_cap(
+    lambda limit: volas.DataFrame.from_arrow(probe_table, copy=False, max_bytes=limit),
+    _stream_directory_bytes(1) + 2048,
+)
+assert _stream_directory_bytes(1) <= overhead <= _stream_directory_bytes(1) + 512, overhead
+df = volas.DataFrame.from_arrow(pa.table({"x": np.arange(n, dtype=np.float64)}), copy=False, max_bytes=overhead)
 operations = {}
 for name, data in (("series", df["x"]), ("frame", df)):
     operations[name + ".median"] = data.expanding().median

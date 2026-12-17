@@ -28,9 +28,13 @@ fn check_comparable_dtypes_full_matrix_matches_compare_and_isin() {
                 left == right || (is_numeric_or_bool(left) && is_numeric_or_bool(right));
             let owner = volas_core::column::pair::check_comparable_dtypes(left, right);
             let cmp_res = lcol.compare(&rcol, CmpOp::Eq);
-            let isin_res = lcol.isin_many(std::slice::from_ref(&rcol), &mut budget);
+            let isin_res = lcol.isin_many(&[volas_core::MembershipInput::Column(&rcol)], &mut budget);
             assert_eq!(owner.is_ok(), expected_ok, "({left}, {right})");
             assert_eq!(cmp_res.is_ok(), expected_ok, "compare ({left}, {right})");
+            if (left, right) == (DType::Datetime, DType::Utf8) {
+                assert!(matches!(isin_res, Err(volas_core::VolasError::Value(_))));
+                continue;
+            }
             assert_eq!(isin_res.is_ok(), expected_ok, "isin ({left}, {right})");
             if let Err(expected_err) = owner {
                 assert_eq!(cmp_res.unwrap_err(), expected_err, "compare ({left}, {right})");

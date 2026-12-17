@@ -3,12 +3,7 @@
 use volas_core::{Result, VolasError, materialization::{AdmittedWorkspace, capacity_overflow, reservation_error}};
 use volas_numeric::{SpillBudget, window::{SlidingWideSum, WideWindowError}};
 
-pub(crate) fn validate_period(value: usize) -> Result<()> {
-    if value == 0 {
-        return Err(VolasError::Value(crate::missing::ROLLING_WINDOW_ERR.into()));
-    }
-    Ok(())
-}
+use crate::resume::params::validate_period;
 
 /// Map a spill-budget exhaustion failure to a [`VolasError::Memory`] reporting the
 /// workspace's real parent budget cap and cap source.
@@ -50,7 +45,7 @@ pub(crate) fn lazy_sum_recovery<'a>(
 }
 
 /// Admit and construct `N` compact `SlidingWideSum` rings under `workspace`,
-/// charging `live + N * compact_storage(period)` against `workspace.remaining_for`.
+/// checking `live + N * compact_storage(period)` against `workspace`.
 pub(crate) fn admit_wide_rings<const N: usize>(
     period: usize,
     workspace: &AdmittedWorkspace,
@@ -64,7 +59,7 @@ pub(crate) fn admit_wide_rings<const N: usize>(
     let overflow = || capacity_overflow(role);
     let per_ring = SlidingWideSum::compact_storage(period).ok_or_else(overflow)?;
     let total = (N as u128).checked_mul(per_ring as u128).ok_or_else(overflow)?;
-    workspace.remaining_for(period, live.checked_add(total).ok_or_else(overflow)?)?;
+    workspace.check(period, live.checked_add(total).ok_or_else(overflow)?)?;
     let mut rings = [const { None }; N];
     let mut allocated = 0;
     for ring in &mut rings {
@@ -79,11 +74,31 @@ pub(crate) fn admit_wide_rings<const N: usize>(
 
 pub(crate) static INLINE_SPILL: SpillBudget = SpillBudget::new(0);
 
-/// Reserve a `SpillBudget` for `SlidingWideSums` / `WideExpansion` recovery under `workspace`.
+/// Create a parent-backed `SpillBudget` for `SlidingWideSums` / `WideExpansion` recovery under `workspace`.
 pub(crate) fn admit_wide_spill(
-    rows: usize,
+    _rows: usize,
     workspace: &AdmittedWorkspace,
-    live: u128,
+    _live: u128,
 ) -> Result<SpillBudget> {
-    Ok(SpillBudget::new(workspace.remaining_for(rows, live)?))
+    workspace.admit_wide_spill()
+}
+
+/// Reserve exact capacity for `additional` elements in `vec` after checking `workspace`.
+pub(crate) fn reserve_vec<T>(
+    vec: &mut Vec<T>,
+    additional: usize,
+    live_bytes: u128,
+    workspace: &AdmittedWorkspace,
+) -> Result<()> {
+    let target = vec.len().checked_add(additional).ok_or_else(|| capacity_overflow("compute vector"))?;
+    if target <= vec.capacity() {
+        return Ok(());
+    }
+    let bytes = std::alloc::Layout::array::<T>(target)
+        .map_err(|_| capacity_overflow("compute vector"))?
+        .size() as u128;
+    workspace.check(target, live_bytes.saturating_add(bytes))?;
+    vec.try_reserve_exact(target - vec.len())
+        .map_err(|_| reservation_error(target, "compute vector"))?;
+    Ok(())
 }

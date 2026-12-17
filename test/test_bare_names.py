@@ -16,9 +16,8 @@ VOLUME = rng.uniform(1, 100, N)
 CHANGE = rng.standard_normal(N)
 
 CANNOT_ADD = (
-    "cannot add column 'change': the cached directive 'close*change' uses the built-in "
-    "command 'change' under that name. Rename the new column, or drop the cached directive "
-    "first — df.drop(['close*change'], axis=1)."
+    'cannot add column "change": it shadows the built-in command "change" used by '
+    'cached directives ["close*change"] — df.drop([\'close*change\'], axis=1).'
 )
 
 
@@ -73,7 +72,7 @@ def test_a_cached_command_column_overwritten_with_data_is_checked_too():
     df = frame(change=False)
     df['obv']
     df['close - obv']
-    with pytest.raises(ValueError, match="cannot add column 'obv'"):
+    with pytest.raises(ValueError, match='cannot add column "obv"'):
         df['obv'] = np.zeros(N)
     assert df.is_computed('obv')
 
@@ -125,9 +124,9 @@ def test_several_cached_directives_are_named_together():
     df['change + 1']
     with pytest.raises(ValueError) as err:
         df['change'] = CHANGE
-    assert "the cached directives 'change+1', 'close*change' use" in str(err.value) or \
-        "the cached directives 'close*change', 'change+1' use" in str(err.value)
-    assert 'drop the cached directives first' in str(err.value)
+    assert 'used by cached directives ["change+1", "close*change"]' in str(err.value) or \
+        'used by cached directives ["close*change", "change+1"]' in str(err.value)
+    assert 'df.drop(' in str(err.value)
 
 
 def test_a_command_with_a_required_series_is_not_a_bare_command():
@@ -158,7 +157,7 @@ def test_added_equivalent_column_spelling_requires_dropping_the_cached_command(s
     before = state(df)
     with pytest.raises(ValueError) as err:
         df['CHANGE'] = CHANGE
-    assert str(err.value) == CANNOT_ADD.replace("column 'change'", "column 'CHANGE'")
+    assert str(err.value) == CANNOT_ADD.replace('column "change"', 'column "CHANGE"')
     assert state(df) == before
     assert df.is_computed('close*change')
     np.testing.assert_array_equal(df['close*change'],

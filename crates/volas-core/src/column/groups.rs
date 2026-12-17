@@ -1,9 +1,9 @@
 //! Immutable grouping proof: counts, nonempty groups and every position are
 //! checked once, then shared by all columns of the same height.
 use super::*;
-use crate::{AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, NanPolicy, PlanSlot, ReductionOptions, SharingMode, ValiditySpec};
+use crate::{MemoryBudget, NanPolicy, ReductionOptions};
 
-type GroupResult<T> = std::result::Result<T, (usize, VolasError)>;
+pub type GroupResult<T> = std::result::Result<T, (usize, VolasError)>;
 
 /// Checked row groups bound to a source height. Their immutable positions cannot
 /// change between validation and publication or lie about the output count.
@@ -106,38 +106,23 @@ impl<'a> RowGroups<'a> {
     }
 
     fn reduce_inner(&self, source: &Column, op: CombineOp, spare: usize, bytes: usize, headroom: bool) -> GroupResult<Column> {
-        let count = self.len();
         let capacity = FoldCapacity { spare, bytes, headroom };
-        let role = "column values";
         let mut budget = MemoryBudget::host_default();
-        if source.len() == self.source_len && op.supports(source.dtype()) && op.result_dtype(source.dtype()) == DType::Utf8 {
-            let lower = capacity.text_storage(count, 0, false).map_err(|error| (0, error))?;
-            let kind = lower.buffer_kind(DType::Utf8);
-            kind.check_layout(role).map_err(|error| (0, error))?;
-            budget.check_transient(count, kind.bytes(), role).map_err(|error| (0, error))?;
-        }
-        let mut mat = MaterializationPlan::new(role, count);
-        let fold = self.plan_fold_inner(&mut mat, source, op, ReductionOptions::default(), capacity)?;
-        let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope).map_err(|error| (0, error))?;
-        let reduced = fold.execute(&mut admitted)?;
-        admitted.finish();
-        scope.commit();
-        Ok(reduced)
+        let fold = self.plan_fold_inner(source, op, ReductionOptions::default(), capacity)?;
+        fold.execute(&mut budget)
     }
 
-    /// Bind one column's reduction and capacity to its slot in a shared plan.
+    /// Bind one column's reduction and capacity for budgeted execution.
     #[doc(hidden)]
     pub fn plan_fold<'c>(
         &self,
-        mat: &mut MaterializationPlan,
         source: &'c Column,
         op: CombineOp,
         options: ReductionOptions,
         spare: usize,
         bytes: usize,
     ) -> GroupResult<FoldPlan<'a, 'c>> {
-        self.plan_fold_inner(mat, source, op, options, FoldCapacity { spare, bytes, headroom: false })
+        self.plan_fold_inner(source, op, options, FoldCapacity { spare, bytes, headroom: false })
     }
 
     fn selections(self) -> impl ExactSizeIterator<Item = &'a [usize]> {
@@ -150,7 +135,6 @@ impl<'a> RowGroups<'a> {
 
     fn plan_fold_inner<'c>(
         &self,
-        mat: &mut MaterializationPlan,
         source: &'c Column,
         op: CombineOp,
         options: ReductionOptions,
@@ -177,7 +161,6 @@ impl<'a> RowGroups<'a> {
             let missing = count != 0 && op != CombineOp::Count && (source.has_missing()
                 || (dtype.is_float() && options.nan_policy == NanPolicy::Omit)
                 || (options.min_count > 1 && self.selections().any(|rows| rows.len() < options.min_count)));
-            let validity = bitmap(count, missing);
             count.checked_add(spare)
                 .ok_or_else(|| (0, crate::materialization::capacity_overflow("column values")))?;
             let rows = if output == DType::Bool {
@@ -185,15 +168,9 @@ impl<'a> RowGroups<'a> {
             } else {
                 super::fold::reserved_capacity::<u64>(count, spare)
             };
-            FoldStorage { rows, validity, ..FoldStorage::empty() }
+            FoldStorage { rows, has_nulls: missing, ..FoldStorage::empty() }
         };
-        let slot = mat.push(capacity.buffer_kind(output), SharingMode::Owned, Lifetime::Persistent);
-        let workspace = op.numeric_reduction().filter(|_| count != 0 && dtype.is_numeric()).map(|operation| {
-            let bytes = crate::NumericFold::workspace_bytes(dtype, operation);
-            let slot = mat.push(BufferKind::Overhead { bytes: bytes as u128 }, SharingMode::Owned, Lifetime::Transient { stage: 0 });
-            (slot, bytes)
-        });
-        Ok(FoldPlan { groups: *self, source, op, options, capacity, slot, workspace })
+        Ok(FoldPlan { groups: *self, source, op, options, capacity })
     }
 }
 
@@ -215,7 +192,7 @@ impl FoldCapacity {
             spare_rows: rows - count,
             payload_bytes: payload,
             spare_bytes: bytes - payload,
-            validity: bitmap(count, missing),
+            has_nulls: missing,
         })
     }
 }
@@ -225,21 +202,12 @@ pub(super) struct FoldStorage {
     pub spare_rows: usize,
     pub payload_bytes: u128,
     pub spare_bytes: u128,
-    pub validity: ValiditySpec,
+    pub has_nulls: bool,
 }
 
 impl FoldStorage {
     fn empty() -> Self {
-        Self { rows: 0, spare_rows: 0, payload_bytes: 0, spare_bytes: 0, validity: ValiditySpec::None }
-    }
-
-    fn buffer_kind(&self, dtype: DType) -> BufferKind {
-        let Self { rows, spare_rows, payload_bytes, spare_bytes, validity } = *self;
-        if dtype == DType::Utf8 {
-            BufferKind::StrColumn { rows, spare_rows, payload_bytes, spare_bytes, validity }
-        } else {
-            BufferKind::FixedColumn { dtype, rows, spare: 0, validity }
-        }
+        Self { rows: 0, spare_rows: 0, payload_bytes: 0, spare_bytes: 0, has_nulls: false }
     }
 }
 
@@ -250,28 +218,19 @@ pub struct FoldPlan<'g, 'c> {
     op: CombineOp,
     options: ReductionOptions,
     capacity: FoldStorage,
-    slot: PlanSlot,
-    workspace: Option<(PlanSlot, usize)>,
 }
 
 impl FoldPlan<'_, '_> {
-    /// Execute the operation and allocate from the slot registered by its plan.
-    pub fn execute(self, admitted: &mut AdmittedPlan) -> GroupResult<Column> {
-        let Self { groups, source, op, options, capacity, slot, workspace } = self;
-        // Numeric folds over these operations have fixed-size state. Their
-        // scratch budget is derived from the caller's admitted plan.
-        let bytes = workspace.map_or(0usize, |(slot, bytes)| {
-            admitted.claim_external(slot, bytes as u128);
-            bytes
-        });
-        let mut budget = admitted.derive_budget(bytes as u128);
-        let output = super::fold::FoldOutput { capacity, admitted, slot };
-        source.reduce_groups_admitted(op, options, groups.selections(), output, &mut budget)
+    /// Execute the operation and fund its output on `budget`.
+    pub fn execute(self, budget: &mut MemoryBudget) -> GroupResult<Column> {
+        let Self { groups, source, op, options, capacity } = self;
+        let mut scope = budget.scope();
+        let workspace = scope.workspace("column values");
+        let output = super::fold::FoldOutput { capacity, workspace };
+        let result = source.reduce_groups_in(op, options, groups.selections(), output, &mut scope)?;
+        scope.commit();
+        Ok(result)
     }
-}
-
-fn bitmap(rows: usize, needed: bool) -> ValiditySpec {
-    if needed { ValiditySpec::Bitmap { rows } } else { ValiditySpec::None }
 }
 
 fn validate<'a>(groups: impl Iterator<Item = &'a [usize]>, source_len: usize) -> GroupResult<()> {

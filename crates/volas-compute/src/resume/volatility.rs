@@ -17,6 +17,18 @@ enum VolatilityStep {
 }
 
 impl VolatilityActivity {
+    pub(super) fn copy_from(&mut self, src: &Self) -> bool {
+        if self.seed.capacity() < src.seed.len() {
+            return false;
+        }
+        self.seed.clear();
+        self.seed.extend_from_slice(&src.seed);
+        self.live = src.live;
+        self.poisoned = src.poisoned;
+        self.seen = src.seen;
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn step_transition(
         codec: VolatilityCodec,
@@ -123,7 +135,7 @@ impl VolatilityActivity {
             }
             VolatilityStep::Warmup { seen } => {
                 let old = if self.seed.len() == self.seed.capacity() { resident } else { 0 };
-                workspace.reserve(&mut self.seed, 1, old)?;
+                crate::admission::reserve_vec(&mut self.seed, 1, old, workspace)?;
                 self.seed.push(values);
                 self.seen = seen;
                 Ok(None)

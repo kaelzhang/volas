@@ -2,21 +2,21 @@
 //! `FFI_ArrowArrayStream` (one `RecordBatch`), backing the `__arrow_c_stream__`
 //! protocol so a whole DataFrame crosses the boundary in one handshake.
 
-use std::ffi::{c_int, c_void, CStr};
+use std::ffi::{c_int, CStr};
 
 use arrow_array::ffi::{from_ffi_and_data_type, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::new_empty_array;
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
-use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
+use volas_core::materialization::{AdmittedVec, BudgetScope};
+use volas_core::{Column, DataFrame, Index, MemoryBudget, Result, VolasError};
 
 use crate::arrow_error;
-use crate::{BudgetImportOptions, ImportOptions};
+use crate::import::{BudgetImportOptions, ImportOptions};
 use crate::export::export_stream;
 use crate::import::{
-    check_import_peak, grow_import_directory, materialize_batches, reserve_entries,
-    stream_materialization_directory, ImportBudget, Imported,
+    check_import_peak, import_vec, map_standalone_cap, materialize_batches, Imported,
 };
 use crate::ffi::{
     aligned_struct, check_array, check_schema, copy_stream_name, stream_fields, stream_schema_storage,
@@ -25,21 +25,18 @@ use crate::ffi::{
 
 /// Export a frame on the caller's budget.
 pub fn frame_to_c_stream_in_budget(
-    names: &[String],
-    cols: &[Column],
-    height: usize,
-    budget: &mut MemoryBudget,
+    names: &[String], columns: &[Column], height: usize, budget: &mut MemoryBudget,
 ) -> Result<FFI_ArrowArrayStream> {
     // Checked here, never inside the stream's `extern "C"` callbacks (a panic there
     // aborts the process): one name per column, none holding a NUL byte (the C
     // interface carries names as NUL-terminated strings).
-    named_columns(names, cols)?;
+    named_columns(names, columns)?;
     if let Some(bad) = names.iter().find(|n| n.contains('\0')) {
         return Err(VolasError::Value(format!(
             "column name {bad:?} contains a NUL byte, which the Arrow C interface cannot carry"
         )));
     }
-    export_stream(names, cols, height, budget)
+    export_stream(names, columns, height, budget)
 }
 
 /// A frame's columns as an export (or an export request) reads them: one name each.
@@ -57,7 +54,9 @@ pub(crate) fn named_columns(names: &[String], cols: &[Column]) -> Result<()> {
 /// # Safety
 /// `stream` must be null or point to a live `FFI_ArrowArrayStream` struct whose
 /// access is serialized by the caller (for example, while holding the Python GIL).
-pub unsafe fn take_c_stream(stream: *mut c_void) -> Result<FFI_ArrowArrayStream> {
+pub unsafe fn take_c_stream(
+    stream: *mut std::ffi::c_void,
+) -> Result<FFI_ArrowArrayStream> {
     let stream = stream.cast::<FFI_ArrowArrayStream>();
     aligned_struct(stream, "stream")?;
     // A null stream reads as a released one.
@@ -74,112 +73,85 @@ pub unsafe fn take_c_stream(stream: *mut c_void) -> Result<FFI_ArrowArrayStream>
     Ok(taken)
 }
 
-/// Consume an owned `FFI_ArrowArrayStream` with explicit options. Conversion layouts
-/// and multi-batch imports copy (many batches share no buffer to borrow). What every
-/// column of every batch would materialize is admitted together, before allocating
-/// column storage. A copied batch is released when its data has been written to the
-/// final columns.
+/// Consume an owned Arrow stream as a checked frame using the standalone cap.
 ///
 /// # Safety
-/// `stream` must be a valid Arrow C-Stream whose callbacks conform to the Arrow C
-/// Stream Interface. For `copy=false`, the producer and every alias must never write
-/// borrowed memory again while imported columns or views survive.
-pub unsafe fn frame_from_c_stream(
-    stream: FFI_ArrowArrayStream,
-    options: ImportOptions,
-) -> Result<(Vec<String>, Vec<Column>, usize)> {
-    materialize_stream(
-        stream,
-        options.data_options(),
-        ImportBudget::Standalone(options.max_bytes),
-        false,
-        false,
-    )
+/// The Arrow C Stream callbacks and all returned schemas and arrays must be live
+/// and satisfy the C ABI's pointer and extent requirements. For borrowing, the
+/// producer must keep retained values immutable until the last view drops.
+pub unsafe fn import_frame_stream(
+    stream: FFI_ArrowArrayStream, options: ImportOptions,
+) -> Result<DataFrame> {
+    let mut budget = MemoryBudget::with_cap(options.max_bytes);
+    unsafe { consume_frame(stream, options.data_options(), &mut budget, true) }
 }
 
-/// Consume a stream and assemble the Core frame on the same standalone ledger.
+/// Consume an owned Arrow stream as a checked frame on the caller's budget.
 ///
 /// # Safety
-/// The stream must satisfy [`frame_from_c_stream`]'s safety conditions.
-#[doc(hidden)]
-pub unsafe fn dataframe_from_c_stream(stream: FFI_ArrowArrayStream, options: ImportOptions) -> Result<DataFrame> {
-    ImportBudget::Standalone(options.max_bytes).run(|budget, standalone| {
-        let mut scope = budget.scope();
-        let (names, columns, height) = unsafe {
-            consume_batches(stream, options.data_options(), &mut scope, standalone, false, true)?
-        };
-        let input = names.capacity() as u128 * size_of::<String>() as u128
-            + names.iter().map(|name| name.capacity() as u128).sum::<u128>()
-            + columns.capacity() as u128 * size_of::<Column>() as u128;
-        let schema = DataFrame::quote_schema_storage(&names)?;
-        check_import_peak(&scope, standalone, height, input + schema, "Arrow frame schema")?;
-        scope.charge_persistent(height, input, "Arrow frame input directories")?;
-        DataFrame::from_columns_in_budget(names, columns, height, &mut scope)
-    })
+/// The stream must satisfy [`import_frame_stream`]'s safety conditions.
+pub unsafe fn import_frame_stream_in(
+    stream: FFI_ArrowArrayStream, options: BudgetImportOptions, budget: &mut MemoryBudget,
+) -> Result<DataFrame> {
+    unsafe { consume_frame(stream, options, budget, false) }
 }
 
-/// Import one Arrow stream column under the standalone `max_bytes` policy.
+unsafe fn consume_frame(
+    stream: FFI_ArrowArrayStream, options: BudgetImportOptions, budget: &mut MemoryBudget,
+    standalone: bool,
+) -> Result<DataFrame> {
+    let mut scope = budget.scope();
+    let (names, columns, height) = unsafe {
+        consume_batches(stream, options, &mut scope, standalone, false)?
+    };
+    let index = Index::positional(height)?;
+    let frame = DataFrame::from_admitted_parts(names, columns, index, &mut scope)
+        .map_err(|err| map_standalone_cap(&scope, standalone, err))?;
+    scope.commit();
+    Ok(frame)
+}
+
+/// Import one stream column under the standalone cap.
 ///
 /// # Safety
-/// `stream` must satisfy [`frame_from_c_stream`]'s safety conditions.
-pub unsafe fn column_from_c_stream(
-    stream: FFI_ArrowArrayStream,
-    options: ImportOptions,
+/// The stream must satisfy [`import_frame_stream`]'s safety conditions.
+pub unsafe fn import_column_stream(
+    stream: FFI_ArrowArrayStream, options: ImportOptions,
 ) -> Result<Column> {
-    unsafe {
-        materialize_single_column_stream(
-            stream,
-            options.data_options(),
-            ImportBudget::Standalone(options.max_bytes),
-        )
-    }
+    let mut budget = MemoryBudget::with_cap(options.max_bytes);
+    unsafe { consume_column(stream, options.data_options(), &mut budget, true) }
 }
 
-/// Import one Arrow stream column against the caller's budget.
+/// Import one stream column on the caller's budget.
 ///
 /// # Safety
-/// `stream` must satisfy [`frame_from_c_stream`]'s safety conditions.
-pub unsafe fn column_from_c_stream_in_budget(
-    stream: FFI_ArrowArrayStream,
-    options: BudgetImportOptions,
-    budget: &mut MemoryBudget,
+/// The stream must satisfy [`import_frame_stream`]'s safety conditions.
+pub unsafe fn import_column_stream_in(
+    stream: FFI_ArrowArrayStream, options: BudgetImportOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    unsafe { materialize_single_column_stream(stream, options, ImportBudget::Caller(budget)) }
+    unsafe { consume_column(stream, options, budget, false) }
 }
 
-unsafe fn materialize_single_column_stream(
-    stream: FFI_ArrowArrayStream,
-    options: BudgetImportOptions,
-    budget: ImportBudget<'_>,
+unsafe fn consume_column(
+    stream: FFI_ArrowArrayStream, options: BudgetImportOptions, budget: &mut MemoryBudget,
+    standalone: bool,
 ) -> Result<Column> {
-    let (_, mut cols, _) = unsafe { materialize_stream(stream, options, budget, true, false) }?;
-    Ok(cols.swap_remove(0))
-}
-
-/// Validate an owned stream and materialize its batches together.
-///
-/// # Safety
-/// `stream` must satisfy [`frame_from_c_stream`]'s safety conditions.
-unsafe fn materialize_stream(
-    stream: FFI_ArrowArrayStream,
-    options: BudgetImportOptions,
-    admission: ImportBudget<'_>,
-    single_column: bool,
-    build_frame: bool,
-) -> Result<(Vec<String>, Vec<Column>, usize)> {
-    admission.run(|budget, standalone| {
-        unsafe { consume_batches(stream, options, budget, standalone, single_column, build_frame) }
-    })
+    let mut scope = budget.scope();
+    let (_, columns, _) = unsafe {
+        consume_batches(stream, options, &mut scope, standalone, true)?
+    };
+    let column = columns.into_parts().0.swap_remove(0);
+    scope.commit();
+    Ok(column)
 }
 
 unsafe fn consume_batches(
     mut stream: FFI_ArrowArrayStream,
     options: BudgetImportOptions,
-    budget: &mut MemoryBudget,
+    scope: &mut BudgetScope<'_>,
     standalone: bool,
     single_column: bool,
-    build_frame: bool,
-) -> Result<(Vec<String>, Vec<Column>, usize)> {
+) -> Result<(AdmittedVec<String>, AdmittedVec<Column>, usize)> {
     // Drive the stream by hand rather than through arrow-rs's reader, which builds each
     // batch from the producer's buffers unchecked: every batch is admitted against the
     // stream's schema (`check_array`) before arrow-rs reads it, and each of its columns
@@ -202,31 +174,30 @@ unsafe fn consume_batches(
             "expected a single-column Arrow stream, got {width} columns"
         )));
     }
-    let (schema_bytes, name_bytes) = stream_schema_storage(&ffi_schema);
-    let name_bytes = if single_column { 0 } else { name_bytes };
+    let schema_bytes = stream_schema_storage(&ffi_schema);
     let field_scratch = width as u128 * size_of::<arrow_schema::FieldRef>() as u128;
-    let materialization = stream_materialization_directory(width);
-    let empty_directory = width as u128 * size_of::<Imported>() as u128;
-    let frame_inputs = name_bytes + width as u128 * size_of::<Column>() as u128;
-    check_import_peak(
-        budget, standalone, 0, schema_bytes + field_scratch.max(name_bytes + empty_directory + materialization),
-        "Arrow stream schema",
-    )?;
-    let mut directory = budget.scope();
-    directory.charge_persistent(width, schema_bytes + name_bytes, "Arrow stream schema")?;
+    let schema_peak = schema_bytes + field_scratch;
+    check_import_peak(scope, standalone, width, schema_peak, "Arrow stream schema")?;
+    let schema_charge = scope.workspace("Arrow stream schema").reserve(width, schema_peak)?;
     let fields = stream_fields(&ffi_schema)?;
-    let mut names = reserve_entries(if single_column { 0 } else { width }, "Arrow stream names")?;
+    let schema_owner = schema_charge.publish_from_scope(scope, schema_bytes)?;
+    let workspace = scope.workspace("Arrow stream batches");
+    let mut names = import_vec(scope, &workspace, if single_column { 0 } else { width }, standalone, "Arrow stream names")?;
+    let mut name_owners = import_vec(scope, &workspace, names.capacity(), standalone, "Arrow name owners")?;
     if !single_column {
         for field in &fields {
-            names.push(copy_stream_name(field.name())?);
+            let name = field.name();
+            let upper = name.len() as u128;
+            check_import_peak(scope, standalone, width, upper, "Arrow stream name text")?;
+            let reservation = workspace.with_role("Arrow stream name text").reserve(width, upper)?;
+            let name = copy_stream_name(name)?;
+            let owner = reservation.publish_from_scope(scope, name.capacity() as u128)?;
+            names.try_push(name, &workspace)?;
+            name_owners.try_push(owner, &workspace)?;
         }
     }
-    if build_frame {
-        let bytes = frame_inputs + DataFrame::quote_schema_storage(&names)?;
-        check_import_peak(&directory, standalone, 0, bytes.saturating_sub(directory.added_bytes()), "Arrow frame schema")?;
-    }
     let row_type = DataType::Struct(fields.clone());
-    let mut batches = Vec::new();
+    let mut batches = workspace.vec::<Batch>(0)?;
     let mut height = 0usize;
     loop {
         let mut array = FFI_ArrowArray::empty();
@@ -258,60 +229,69 @@ unsafe fn consume_batches(
         volas_core::admit_rows(height)?;
         if !fields.is_empty() {
             let must_copy = options.copy || !batches.is_empty();
-            let lower = fields.iter().try_fold(0u128, |bytes, field| {
-                let dtype = field.data_type();
-                if must_copy || !crate::import::can_borrow_type(dtype) {
-                    Ok::<_, VolasError>(bytes + crate::chunks::owned_lower_bound(dtype, height)?)
-                } else {
-                    Ok(bytes)
-                }
-            })?;
-            grow_import_directory(
-                &mut batches, usize::MAX, height, (empty_directory, lower + materialization),
-                standalone, &mut directory, "Arrow stream batches",
-            )?;
-            let columns = batch_columns(&data)?;
-            batches.push(columns);
+            let lower = fields.iter().map(|field| field.data_type())
+                .filter(|dtype| must_copy || !crate::import::can_borrow_type(dtype))
+                .try_fold(0u128, |bytes, dtype| {
+                    bytes.checked_add(crate::chunks::owned_lower_bound(dtype, height)?)
+                        .ok_or_else(|| volas_core::materialization::capacity_overflow("Arrow import"))
+                })?;
+            check_import_peak(scope, standalone, height, lower, "Arrow import")?;
+            let columns = batch_columns(&data, scope, standalone)?;
+            push_batch(&mut batches, columns, scope, standalone)?;
         }
     }
     if fields.is_empty() {
-        return Ok((Vec::new(), Vec::new(), height));
+        let cols = workspace.vec::<Column>(0)?;
+        return Ok((names, cols, height));
     }
-    let cols = if batches.is_empty() {
-        let bytes = fields.len() as u128 * size_of::<Imported>() as u128;
-        check_import_peak(&directory, standalone, height, bytes, "Arrow stream columns")?;
-        directory.charge_persistent(height, bytes, "Arrow stream columns")?;
-        let mut columns = reserve_entries(fields.len(), "Arrow stream columns")?;
-        columns.extend(fields.iter().map(|f| Imported::Readable(new_empty_array(f.data_type()))));
-        directory.mark_transient();
-        materialize_batches([columns], height, options, &mut directory, standalone, "Arrow import", materialization)?
-    } else {
-        directory.mark_transient();
-        materialize_batches(batches, height, options, &mut directory, standalone, "Arrow import", materialization)?
-    };
-    directory.commit();
+    if batches.is_empty() {
+        let mut columns = import_vec(scope, &workspace, width, standalone, "Arrow stream columns")?;
+        for field in &fields {
+            columns.try_push(Imported::Readable(new_empty_array(field.data_type())), &workspace)?;
+        }
+        push_batch(&mut batches, columns, scope, standalone)?;
+    }
+    drop(row_type);
+    drop(fields);
+    let (batches, _directory) = batches.into_parts();
+    let cols = materialize_batches(batches, height, options, scope, standalone)?;
+    drop(schema_owner);
+    drop(name_owners);
     Ok((names, cols, height))
 }
 
-/// Take ownership of a live stream capsule payload and consume it with explicit options.
-///
-/// # Safety
-/// `stream` must satisfy [`take_c_stream`] and [`frame_from_c_stream`]'s safety conditions.
-#[cfg(test)]
-pub(crate) unsafe fn frame_from_c_stream_with(
-    stream: *mut c_void,
-    options: ImportOptions,
-) -> Result<(Vec<String>, Vec<Column>, usize)> {
-    frame_from_c_stream(take_c_stream(stream)?, options)
+fn push_batch(
+    batches: &mut AdmittedVec<Batch>, columns: AdmittedVec<Imported>,
+    scope: &BudgetScope<'_>, standalone: bool,
+) -> Result<()> {
+    let count = batches.len().checked_add(1)
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("Arrow stream batches"))?;
+    let workspace = scope.workspace("Arrow stream batches");
+    if count > batches.capacity() {
+        let capacity = volas_core::materialization::growth_capacity(batches.capacity(), count);
+        let bytes = std::alloc::Layout::array::<Batch>(capacity)
+            .map_err(|_| volas_core::materialization::capacity_overflow("Arrow stream batches"))?.size();
+        check_import_peak(scope, standalone, count, bytes as u128, "Arrow stream batches")?;
+        batches.try_reserve_exact(capacity - batches.len(), &workspace)?;
+    }
+    batches.try_push(Batch(columns), &workspace)
 }
 
-/// A stream batch's columns, each the batch's window of its child, admitted as a
-/// column of its own (the batch's top-level null count was already checked).
-fn batch_columns(batch: &ArrayData) -> Result<Vec<Imported>> {
-    let mut columns = reserve_entries(batch.child_data().len(), "Arrow stream columns")?;
+impl AsRef<[Imported]> for Batch {
+    fn as_ref(&self) -> &[Imported] {
+        self.0.as_slice()
+    }
+}
+
+struct Batch(AdmittedVec<Imported>);
+
+/// Each column is the batch's window of that child. The checked top-level
+/// array guarantees the window lies inside every child.
+fn batch_columns(batch: &ArrayData, scope: &BudgetScope<'_>, standalone: bool) -> Result<AdmittedVec<Imported>> {
+    let workspace = scope.workspace("Arrow stream columns");
+    let mut columns = import_vec(scope, &workspace, batch.child_data().len(), standalone, "Arrow stream columns")?;
     for column in batch.child_data() {
-        // `check_array` admitted the batch's window inside every column
-        columns.push(Imported::foreign(column.slice(batch.offset(), batch.len()))?);
+        columns.try_push(Imported::foreign(column.slice(batch.offset(), batch.len()))?, &workspace)?;
     }
     Ok(columns)
 }
@@ -352,13 +332,14 @@ mod tests {
         let (a, b) = (batch("a"), batch("b"));
         for copy in [false, true] {
             let reader = RecordBatchIterator::new(vec![Ok(a.clone()), Ok(b.clone())], a.schema());
-            let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
-            let stream: *mut FFI_ArrowArrayStream = &mut stream;
+            let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+
             // SAFETY: a fresh stream owned by this test.
             let options = ImportOptions { copy, ..ImportOptions::default() };
-            let imported = std::panic::catch_unwind(|| unsafe { frame_from_c_stream_with(stream.cast(), options) })
+            let imported = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { import_frame_stream(stream, options) }))
                 .expect("an error, not a panic");
-            let (_, cols, height) = imported.unwrap();
+            let frame = imported.unwrap();
+            let (cols, height) = (frame.columns(), frame.height());
             let cells = (0..height).map(|i| cols[0].is_valid(i).then(|| cols[0].str_at(i)).flatten()).collect::<Vec<_>>();
             assert_eq!(cells, [Some("a0"), None, Some("a63"), Some("b0"), None, Some("b63")]);
         }
@@ -371,13 +352,10 @@ mod tests {
             Field::new("payload", DataType::FixedSizeBinary(64), true),
         ]));
         let batches = vec![Err(ArrowError::CDataInterface("a batch was requested".into()))];
-        let mut stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(batches, schema)));
+        let stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(batches, schema)));
         // SAFETY: a fresh stream owned by this test.
         let error = unsafe {
-            frame_from_c_stream_with(
-                (&mut stream as *mut FFI_ArrowArrayStream).cast(),
-                ImportOptions::default(),
-            )
+            import_frame_stream(stream, ImportOptions::default())
         }
             .unwrap_err()
             .to_string();
@@ -386,14 +364,10 @@ mod tests {
 
     #[test]
     fn zero_column_stream_keeps_rows_in_both_directions() {
-        let mut stream = frame_to_c_stream_in_budget(&[], &[], 3, &mut MemoryBudget::host_default()).unwrap();
+        let stream = frame_to_c_stream_in_budget(&[], &[], 3, &mut MemoryBudget::host_default()).unwrap();
         // SAFETY: a fresh stream owned by this test.
-        let (names, cols, height) = unsafe {
-            frame_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions::default())
-        }
-        .unwrap();
-        assert!(names.is_empty() && cols.is_empty());
-        assert_eq!(height, 3);
+        let frame = unsafe { import_frame_stream(stream, ImportOptions::default()) }.unwrap();
+        assert_eq!((frame.width(), frame.height()), (0, 3));
     }
 
     #[test]
@@ -408,10 +382,9 @@ mod tests {
             let batches = lengths.iter().map(|&n| RecordBatch::try_new_with_options(
                 schema.clone(), vec![], &RecordBatchOptions::new().with_row_count(Some(n)),
             )).collect::<Vec<_>>();
-            let mut stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(batches, schema)));
+            let stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(batches, schema)));
             // SAFETY: a fresh stream owned by this test, each batch length fits int64.
-            unsafe { frame_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions::default()) }
-                .map(|(_, _, height)| height)
+            unsafe { import_frame_stream(stream, ImportOptions::default()) }.map(|frame| frame.height())
         };
         let max = volas_core::MAX_ROWS;
         assert_eq!(import(&[max - 1, 1]).unwrap(), max);
@@ -427,7 +400,7 @@ mod tests {
         assert_send::<FFI_ArrowArrayStream>();
 
         let mut raw = frame_to_c_stream_in_budget(&["a".into()], &[Column::i64(vec![10, 20])], 2, &mut MemoryBudget::host_default()).unwrap();
-        let ptr = (&mut raw as *mut FFI_ArrowArrayStream).cast::<c_void>();
+        let ptr = (&mut raw as *mut FFI_ArrowArrayStream).cast::<std::ffi::c_void>();
         // SAFETY: `raw` is a fresh stream owned by this test.
         let owned = unsafe { take_c_stream(ptr) }.unwrap();
         assert!(raw.release.is_none(), "source stream slot must be emptied on take");
@@ -436,15 +409,15 @@ mod tests {
         assert!(second.contains("already released"), "{second}");
         drop(raw);
 
-        let (names, cols, height) = std::thread::spawn(move || {
+        let frame = std::thread::spawn(move || {
             // SAFETY: `owned` is exclusively owned and detached from the original slot.
-            unsafe { frame_from_c_stream(owned, ImportOptions::default()) }
+            unsafe { import_frame_stream(owned, ImportOptions::default()) }
         })
         .join()
         .unwrap()
         .unwrap();
-        assert_eq!(names, ["a"]);
-        assert_eq!(height, 2);
-        assert_eq!(cols[0].as_i64().unwrap(), &[10, 20]);
+        assert_eq!(frame.names(), ["a"]);
+        assert_eq!(frame.height(), 2);
+        assert_eq!(frame.column("a").unwrap().as_i64().unwrap(), &[10, 20]);
     }
 }

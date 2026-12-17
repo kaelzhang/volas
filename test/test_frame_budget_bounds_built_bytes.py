@@ -172,12 +172,16 @@ def test_a_pandas_python_string_series_is_read_from_its_backing_when_built():
     setup = 'col = pd.Series(["a"] * n, dtype="string[python]")\ndef change(): col.iloc[:] = "bb"'
     assert outcome(setup, after='print(df["a"].to_list())') == \
         "built 6 {'a': 'str'}\n['bb', 'bb', 'bb', 'bb', 'bb', 'bb']"
+    import re
     host = _host_memory_bytes()
     filler_rows = (host - SPARE) // 8
     setup = BUDGET.format(filler_rows=filler_rows, setup='col = pd.Series(["x" * 1000] * n, dtype="string[python]")')
-    assert outcome(setup, 'volas.DataFrame({"a": col, "b": filler})') == (
-        f"MemoryError: cannot reserve {N} str values: exceeds "
-        f"the host's physical memory of {host} bytes")
+    refused = outcome(setup, 'volas.DataFrame({"a": col, "b": filler})')
+    match = re.fullmatch(
+        rf"MemoryError: cannot reserve {N} str values: (\d+) bytes exceed the host's physical memory of {host} bytes",
+        refused,
+    )
+    assert match is not None and int(match.group(1)) > host, refused
 
 
 LONGER = '''
@@ -280,12 +284,16 @@ col = Values()''',
 
 @pytest.mark.parametrize('source', UNPRICED)
 def test_text_a_conversion_makes_past_the_frame_budget_is_refused_before_it_is_built(source):
+    import re
     host = _host_memory_bytes()
     filler_rows = (host - SPARE) // 8
     setup = BUDGET.format(filler_rows=filler_rows, setup=UNPRICED[source])
-    assert outcome(setup, 'volas.DataFrame({"a": col, "b": filler})') == (
-        f"MemoryError: cannot reserve {N} str values: exceeds "
-        f"the host's physical memory of {host} bytes")
+    refused = outcome(setup, 'volas.DataFrame({"a": col, "b": filler})')
+    match = re.fullmatch(
+        rf"MemoryError: cannot reserve {N} str values: (\d+) bytes exceed the host's physical memory of {host} bytes",
+        refused,
+    )
+    assert match is not None and int(match.group(1)) > host, refused
 
 
 def test_an_arrow_column_is_priced_with_the_frame():

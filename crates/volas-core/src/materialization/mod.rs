@@ -1,4 +1,4 @@
-//! Unified memory budgets, materialization plans, and fallible allocation tokens.
+//! Shared memory budgets and fallible allocation ownership.
 
 mod alloc;
 #[doc(hidden)]
@@ -9,19 +9,16 @@ pub use state_lock::StateLock;
 pub use state::{StateCredit, StateWorkspace};
 pub(crate) use state::try_box;
 mod budget;
-mod plan;
-mod reservation;
+mod ownership;
+
+#[cfg(test)]
+mod ownership_tests;
 
 #[cfg(test)]
 pub(crate) use alloc::fail_next_alloc_vec;
-pub use alloc::{AdmittedPlan, AdmittedWorkspace, WorkspaceSlot};
+pub use alloc::AdmittedWorkspace;
 pub use budget::{BudgetScope, MemoryBudget};
-pub use reservation::{MemoryReservation, ReservationCommit, ReservationStage};
-pub use plan::{
-    hashtable_bytes, BufferKind, Lifetime, MaterializationPlan, PlanSlot, ShareKey, SharingMode,
-    ValiditySpec,
-};
-pub(crate) use plan::fixed_elem_bytes;
+pub use ownership::{AdmittedVec, AllocationOwner, MemoryReservation};
 
 use crate::{Result, VolasError};
 
@@ -31,33 +28,37 @@ pub const BUFFER_OWNER_BYTES: u128 = crate::Buffer::<u8>::VEC_OWNER_BYTES as u12
 /// Heap header overhead of a shared [`crate::validity::Bitmap`].
 pub const VALIDITY_OWNER_BYTES: u128 = crate::validity::Bitmap::SHARED_BYTES as u128;
 
-/// Byte footprint of a [`crate::DataFrame`]'s schema lookup table, column name
-/// keys, and `Arc` container shells.
-#[inline]
-pub fn frame_shell_bytes(width: usize, name_bytes: usize) -> u128 {
-    let owners = (std::mem::size_of::<Vec<String>>()
-        + std::mem::size_of::<crate::SeededHashMap<String, usize>>()
-        + std::mem::size_of::<crate::Index>()
-        + 6 * std::mem::size_of::<usize>()) as u128;
-    plan::hashtable_bytes(width, std::mem::size_of::<(String, usize)>())
-        .saturating_add(name_bytes as u128)
-        .saturating_add(owners)
-}
-
 /// Initial slot budget for progressive hash-table reservations so early
 /// duplicates do not materialize a full-size table on the first rows.
 const INITIAL_HASH_CAP: usize = 4096;
 
+/// Conservative byte footprint of a hashbrown table holding `entries` slots of
+/// `slot_bytes` each (plus one control byte per bucket and the 16-byte
+/// mirrored SwissTable control tail).
+#[inline]
+pub const fn hashtable_bytes(entries: usize, slot_bytes: usize) -> u128 {
+    if entries == 0 {
+        return 0;
+    }
+    let min_buckets = (entries as u128).saturating_mul(8).div_ceil(7);
+    let min_buckets = if min_buckets < 4 { 4 } else { min_buckets };
+    // A usize holds at most 64 bits, so rounding ceil(entries * 8 / 7) uses at most 2^65.
+    let buckets = min_buckets.next_power_of_two();
+    buckets
+        .saturating_mul((slot_bytes as u128).saturating_add(1))
+        .saturating_add(16)
+}
+
 /// Conservative byte footprint of a `HashSet<K>` holding `count` entries.
 #[inline]
 pub fn hashset_table_bytes<K>(count: usize) -> u128 {
-    plan::hashtable_bytes(count, std::mem::size_of::<K>())
+    hashtable_bytes(count, std::mem::size_of::<K>())
 }
 
 /// Conservative byte footprint of a `HashMap<K, V>` holding `count` entries.
 #[inline]
 pub fn hashmap_table_bytes<K, V>(count: usize) -> u128 {
-    plan::hashtable_bytes(count, std::mem::size_of::<(K, V)>())
+    hashtable_bytes(count, std::mem::size_of::<(K, V)>())
 }
 
 /// Progressively admit against `budget` (including `existing_transient` bytes
@@ -149,34 +150,22 @@ fn next_hash_target(len: usize, cap: usize, total: usize) -> usize {
     }
 }
 
-/// Admit a single-slot persistent owned plan against host physical memory and
-/// execute `f` with the admitted plan and its slot handle.
-#[inline]
-pub(crate) fn with_single_admitted<R>(
-    role: &'static str,
-    row_count: usize,
-    kind: BufferKind,
-    f: impl FnOnce(&mut AdmittedPlan, PlanSlot) -> Result<R>,
-) -> Result<R> {
-    let (plan, slot) = MaterializationPlan::single(role, row_count, kind);
-    let mut admitted = plan.admit_host_ephemeral()?;
-    let out = f(&mut admitted, slot)?;
-    admitted.finish();
-    Ok(out)
-}
-
-/// Prepare storage for `count` rows of `T` via a single-slot [`MaterializationPlan`].
+/// Prepare storage for `count` rows of `T` against host physical memory.
 #[inline]
 pub fn reserve_rows<T>(count: usize, storage: &'static str) -> Result<Vec<T>> {
-    with_single_admitted(
-        storage,
-        count,
-        BufferKind::RawWords {
-            count,
-            elem_bytes: std::mem::size_of::<T>(),
-        },
-        |admitted, slot| admitted.alloc_vec(slot, count),
-    )
+    let bytes = std::alloc::Layout::array::<T>(count)
+        .map_err(|_| capacity_overflow(storage))?
+        .size() as u128;
+    admit_bytes(count, bytes, storage)?;
+    #[cfg(test)]
+    if alloc::should_fail_alloc_vec() {
+        return Err(reservation_error(count, storage));
+    }
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| reservation_error(count, storage))?;
+    Ok(values)
 }
 
 /// Give an existing collection a fallible reservation before writing rows.
@@ -189,18 +178,12 @@ pub fn reserve_row_storage(
     reserve(count).map_err(|_| reservation_error(count, storage))
 }
 
-/// Materialize `count` copies of `value` via a single-slot [`MaterializationPlan`].
+/// Materialize `count` copies of `value` against host physical memory.
 #[inline]
 pub fn repeat_rows<T: Copy>(value: T, count: usize, storage: &'static str) -> Result<Vec<T>> {
-    with_single_admitted(
-        storage,
-        count,
-        BufferKind::RawWords {
-            count,
-            elem_bytes: std::mem::size_of::<T>(),
-        },
-        |admitted, slot| admitted.alloc_repeat(slot, value, count),
-    )
+    let mut values = reserve_rows(count, storage)?;
+    values.resize(count, value);
+    Ok(values)
 }
 
 /// Admit `bytes` for `count` items against host physical memory before allocating.
@@ -249,7 +232,7 @@ pub fn growth_capacity(held: usize, needed: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{host_memory, DType};
+    use crate::host_memory;
 
     #[test]
     fn storage_past_the_host_memory_is_refused_before_any_reservation() {
@@ -311,117 +294,5 @@ mod tests {
         }
         grow_hashmap_with_base(&host_budget, 0, &mut map, 10_000, "frequency table").unwrap();
         assert!(map.capacity() >= 10_000);
-    }
-
-    #[test]
-    fn budget_scope_and_materialization_plan_contracts() {
-        let mut budget = MemoryBudget::with_cap(Some(256));
-        assert_eq!(budget.limit(), 256);
-        assert_eq!(budget.committed(), 0);
-        assert_eq!(budget.remaining(), 256);
-        assert_eq!(MemoryBudget::with_cap(None).limit(), u128::from(host_memory()));
-        assert_eq!(MemoryBudget::with_cap(Some(u64::MAX)).limit(), u128::from(host_memory()));
-
-        // Uncommitted scope rolls back on drop.
-        {
-            let mut scope = budget.scope();
-            scope.charge_persistent(10, 100, "stage").unwrap();
-            assert_eq!(scope.committed(), 100);
-            assert_eq!(scope.remaining(), 156);
-            assert!(scope.check_transient(10, 156, "tmp").is_ok());
-            assert!(scope.check_transient(10, 157, "tmp").is_err());
-        }
-        assert_eq!(budget.committed(), 0);
-
-        // Committed scope persists charges.
-        {
-            let mut scope = budget.scope();
-            scope.charge_persistent(10, 64, "stage").unwrap();
-            scope.commit();
-        }
-        assert_eq!(budget.committed(), 64);
-
-        // Shared deduplication, ZeroCopy, and transient stage peak separation.
-        let mut plan = MaterializationPlan::new("test plan", 8);
-        let key = ShareKey::ExternalPtr { tag: 1, ptr: 0x1000, len: 8 };
-        let s0 = plan.push(
-            BufferKind::FixedColumn {
-                dtype: DType::F64,
-                rows: 8,
-                spare: 0,
-                validity: ValiditySpec::None,
-            },
-            SharingMode::Shared(key),
-            Lifetime::Persistent,
-        );
-        let _s1 = plan.push(
-            BufferKind::FixedColumn {
-                dtype: DType::F64,
-                rows: 8,
-                spare: 0,
-                validity: ValiditySpec::None,
-            },
-            SharingMode::Shared(key),
-            Lifetime::Persistent,
-        );
-        let _s2 = plan.push(
-            BufferKind::RawWords { count: 8, elem_bytes: 8 },
-            SharingMode::ZeroCopy,
-            Lifetime::Persistent,
-        );
-        let s3 = plan.push(
-            BufferKind::RawWords { count: 4, elem_bytes: 8 },
-            SharingMode::Owned,
-            Lifetime::Transient { stage: 0 },
-        );
-        let s4 = plan.push(
-            BufferKind::RawWords { count: 6, elem_bytes: 8 },
-            SharingMode::Owned,
-            Lifetime::Transient { stage: 1 },
-        );
-        assert_eq!(plan.persistent_bytes(), 64);
-        assert_eq!(plan.peak_bytes(), 64 + 48);
-        assert!(!plan.is_zero_cost());
-
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope).unwrap();
-        assert_eq!(scope.committed(), 128);
-        let _v0 = admitted.alloc_vec::<f64>(s0, 8).unwrap();
-        let mut v3 = Vec::<f64>::new();
-        admitted.reserve_existing(s3, &mut v3, 4).unwrap();
-        admitted.claim_external(s4, 48);
-        admitted.finish();
-        scope.commit();
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "overran budget")]
-    fn debug_admitted_plan_panics_on_slot_overrun() {
-        let mut budget = MemoryBudget::with_cap(Some(1024));
-        let (plan, slot) = MaterializationPlan::single(
-            "overrun",
-            4,
-            BufferKind::RawWords { count: 4, elem_bytes: 4 },
-        );
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope).unwrap();
-        let _ = admitted.alloc_vec::<u64>(slot, 4);
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "was never consumed")]
-    fn debug_admitted_plan_panics_on_unconsumed_slot() {
-        let mut budget = MemoryBudget::with_cap(Some(1024));
-        let (plan, _slot) = MaterializationPlan::single(
-            "unconsumed",
-            4,
-            BufferKind::RawWords { count: 4, elem_bytes: 4 },
-        );
-        let mut scope = budget.scope();
-        let admitted = plan.admit(&mut scope).unwrap();
-        admitted.finish();
-        scope.commit();
     }
 }

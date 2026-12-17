@@ -104,7 +104,7 @@ assert_eq!(ma[4], 4.5); // (4.0 + 5.0) / 2
 
 Rust 写入会在发布前检查完整选择：`Column::scatter` 检查位置和值数量，`DataFrame::append` 在提交前检查 schema、值和一份索引接纳计划。实时累积与未闭合形成柱由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold`）统一封装，内部折叠布局与开盘周期辅助均为 crate 私有；带缓存指令执行与有界窗口状态由 `volas::directive::LiveFrame` 承担，`DataFrame` 保持纯列式表格。`Series::from_column` 和 `DataFrame::from_columns` 根据接纳的形状构建受检位置索引；NumPy 与 DLPack 导出由 Column owner 完成一次类型分派。DLPack tensor、shape 和 keepalive 共用一份分配；Series factory 继承物理列存储的长度可表示性，任意独立位置长度仍需受检。
 
-分组归约通过 `RowGroups::reduce` 执行，操作参数为 `volas::CombineOp`（例如由 `volas::time::Agg::as_combine_op` 获得）。底层折叠提交路径均为私有。
+分组归约通过 `RowGroups::reduce` 执行，操作参数为 `volas::CombineOp`。底层折叠提交路径均为私有。
 
 Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任意 Clone 迭代器。`RowGroups::new` / `from_offsets` 一次验证分组数量、非空及每个位置；不可变凭证经 `groups.reduce(&column, op)` / `groups.reduce_with_spare(&column, op, spare_rows, spare_bytes)` 可供同一已接纳源高度的各列复用。密集选择复用输入有限性事实，稀疏选择不会扫描整列。
 
@@ -258,7 +258,7 @@ assert!(matches!(err, VolasError::Value(_)));
 
 每个对象的固定元数据，例如指令语法树、名称表和缓存列描述，均在预留范围之外。总堆占用包含这部分分配，因此可能超过预算上限。
 
-返回给调用方的独立快照（`Cumulator::frame`、`Cumulator::last` 与产出的 `FormingBar` 行）只做瞬时峰值准入，释放后无需退还持久额度。预留额度在发布状态变更前完成准入，因此操作失败时对象和 `committed()` 保持不变。`LiveFrame::refresh_cached(None, budget)` 按列提交，后续列失败时，先前已发布的列及其驻留字节仍然保留。
+返回给调用方的快照（`Cumulator::frame`、`Cumulator::last`、`Cumulator::into_frame` 与产出的 `FormingBar` 行）在所传入的预算上保留其驻留额度，直至该存储的最后一个视图被释放；同一账本上的共享容量只计一次。预留额度在发布状态变更前完成准入，因此包括 `LiveFrame::refresh_cached(None, budget)` 在内的任何操作失败时，对象与 `committed()` 均保持不变。
 
 ```rust
 use volas::MemoryBudget;
@@ -358,7 +358,7 @@ Rust 增量输入可用 `volas::time::Cumulator::append(&mut self, fine, &mut bu
 
 空 datetime 批次作为种子时，`FormingBar::fold_bar` 将首根粗 bar 作为 `FoldOutcome::Updated` 返回，其中 `replaced_last_fine` 为 `false`。`FormingBar::rollover` 也可以开启首个周期并返回首根粗 bar。
 
-`time::Agg::reduce` 拒绝越界位置。空选择默认返回 `NA`，`Agg::Count` 返回 `0`，`Agg::Sum` 在 `min_count=0` 时也返回 `0`。`time::aggregate_period` 要求同一周期内非空、严格递增且不含 NaT 的 datetime bar。普通 `Index` 与 `DataFrame` 构造始终要求标签唯一。
+`Column::reduce_selection` 拒绝越界位置。空选择默认返回 `NA`，`CombineOp::Count` 返回 `0`，`CombineOp::Sum` 在 `min_count=0` 时也返回 `0`。`time::aggregate_period` 要求同一周期内非空、严格递增且不含 NaT 的 datetime bar。普通 `Index` 与 `DataFrame` 构造始终要求标签唯一。
 
 ## 错误处理
 
@@ -377,10 +377,10 @@ assert!(matches!(parse("ma:)"), Err(VolasError::Parse(_))));
 
 ## crate 结构
 
-- 顶层——数据模型（`DataFrame`、`Series`、`Column`、`Index`、`RangeLabels`、`DType`、`Element`、`Scalar`、`Tz`、`ZoneRules`、`Validity`、`RowGroups`、`CombineOp`、`MemoryBudget`、`IndicatorOptions`、`Clock`、`NanPolicy`、`ReductionOptions`、`LiveFrame`、`Result`、`VolasError`、`IoFailure`、`ValueConflict`）、CSV 读写（`read_csv`、`ReadCsvOptions`、`write_csv`、`write_csv_path`、`WriteCsvOptions`、`FloatFormat`）以及 `TimeFrame`；
-- `directive`——`parse` / `execute` / `stringify` / `lookback`、`Ast`、`Render` 与 `LiveFrame`；
+- 顶层——数据模型（`DataFrame`、`Series`、`Column`、`Index`、`RangeLabels`、`DType`、`Element`、`Scalar`、`Tz`、`ZoneRules`、`Validity`、`RowGroups`、`CombineOp`、`MemoryBudget`、`IndicatorOptions`、`Clock`、`NanPolicy`、`ReductionOptions`、`LiveFrame`、`Result`、`VolasError`、`IoFailure`）、CSV 读写（`read_csv`、`ReadCsvOptions`、`write_csv`、`write_csv_path`、`WriteCsvOptions`、`FloatFormat`）以及 `TimeFrame`；
+- `directive`——`parse` / `execute` / `stringify` / `lookback`、`Ast`、`Render`、`LiveFrame` 与 `ServiceError`；
 - `compute::window`——基于行位置的滚动、扩展与 EWM 窗口统计（`WindowRequest`、`WindowMetric`、`EwmMetric`、窗口函数与参数校验器）；
-- `time`——时间框架累积（`cumulate`、`aggregate_period`、`Cumulator`、`FormingBar`、`Agg`、`AggSpec`、`TimeFrame`、`Span`、`FoldOutcome`）。
+- `time`——时间框架累积（`cumulate`、`aggregate_period`、`Cumulator`、`FormingBar`、`CombineOp`、`AggSpec`、`TimeFrame`、`Span`、`FoldOutcome`、`TimeError`）。
 
 本 crate 是 volas 工作区唯一的公开用户入口，通过单一依赖提供受检接口。内部子 crate 与 `#[doc(hidden)]` 项不属于公开文档 API。
 

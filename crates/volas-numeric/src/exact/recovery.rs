@@ -57,10 +57,14 @@ impl<'a> ExactExpansion<'a> {
 
 #[test]
 fn native_overflow_box_stays_charged_until_drop() {
-    use crate::partials::Partials;
-
-    let box_bytes = size_of::<Partials<'_, Wide>>() as u128;
-    let budget = SpillBudget::new(box_bytes - 1);
+    let probe = SpillBudget::new(u128::MAX);
+    let mut measured = ExactExpansion::with_budget(&probe);
+    measured.try_add(f64::MAX).unwrap();
+    measured.try_add(f64::MAX).unwrap();
+    let box_bytes = probe.live_bytes();
+    assert!(box_bytes > 0);
+    drop(measured);
+    let (budget, account) = crate::partials::spill_account::allowance(box_bytes - 1);
     let mut sum = ExactExpansion::with_budget(&budget);
     sum.try_add(f64::MAX).unwrap();
     assert_eq!(sum.try_add(f64::MAX), Err(SpillExhausted));
@@ -70,7 +74,7 @@ fn native_overflow_box_stays_charged_until_drop() {
     );
     assert_eq!(budget.live_bytes(), 0);
 
-    budget.set_limit(box_bytes).unwrap();
+    account.set_cap(box_bytes);
     sum.try_add(f64::MAX).unwrap();
     assert_eq!(budget.live_bytes(), box_bytes);
     assert_eq!(budget.peak_bytes(), box_bytes);

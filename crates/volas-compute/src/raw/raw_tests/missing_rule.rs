@@ -4,7 +4,7 @@ use crate::kernels as kern;
 use crate::raw::{indicators as raw, kernels as raw_kern};
 use crate::{IndicatorCodec, IndicatorKernel, IndicatorState};
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, MaterializationPlan, MemoryBudget, Validity};
+use volas_core::{Column, MemoryBudget, Validity};
 use crate::{Clock, IndicatorOptions};
 
 const N: usize = 400;
@@ -159,13 +159,7 @@ fn codec(name: &str) -> IndicatorCodec {
 }
 
 fn workspace() -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("indicator test", N);
-    let slot = plan.push_workspace(0, 1 << 23);
-    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish(); _s.commit();
-    workspace
+    MemoryBudget::host_default().workspace("indicator test")
 }
 
 fn words(codec: &IndicatorCodec, state: &IndicatorState) -> Vec<u64> {

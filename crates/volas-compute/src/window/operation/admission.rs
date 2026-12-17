@@ -18,7 +18,7 @@ impl WindowRequest {
             } => {
                 let rows = source.len();
                 let dtype = source.dtype();
-                let validity = volas_core::ValiditySpec::None;
+                let validity = ValiditySpec::None;
                 if dtype == DType::Utf8 {
                     BufferKind::StrColumn {
                         rows,

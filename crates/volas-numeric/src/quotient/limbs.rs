@@ -126,9 +126,8 @@ fn trim(words: &mut Limbs<'_>) {
 }
 
 pub(crate) fn bits(words: &[u64]) -> usize {
-    words.last().map_or(0, |&top| {
-        64 * (words.len() - 1) + (64 - top.leading_zeros() as usize)
-    })
+    words.iter().rposition(|&word| word != 0)
+        .map_or(0, |i| 64 * (i + 1) - words[i].leading_zeros() as usize)
 }
 
 pub(crate) fn cmp(left: &[u64], right: &[u64]) -> Ordering {
@@ -228,14 +227,16 @@ fn shifted_word(words: &[u64], shift: usize, index: usize) -> u64 {
 }
 
 pub(crate) fn cmp_shifted(left: &[u64], right: &[u64], shift: usize) -> Ordering {
-    let right_bits = if right.is_empty() { 0 } else { bits(right) + shift };
-    bits(left).cmp(&right_bits).then_with(|| {
-        (0..left.len()).rev().map(|index| left[index].cmp(&shifted_word(right, shift, index)))
+    let left_bits = bits(left);
+    let right_bits = bits(right);
+    let right_bits = if right_bits == 0 { 0 } else { right_bits + shift };
+    left_bits.cmp(&right_bits).then_with(|| {
+        (0..left_bits.div_ceil(64)).rev().map(|index| left[index].cmp(&shifted_word(right, shift, index)))
             .find(|order| *order != Ordering::Equal).unwrap_or(Ordering::Equal)
     })
 }
 
-fn sub_shifted(left: &mut [u64], right: &[u64], shift: usize) {
+pub(super) fn sub_shifted(left: &mut [u64], right: &[u64], shift: usize) {
     let mut borrow = false;
     for (i, word) in left.iter_mut().enumerate().skip(shift / 64) {
         let (difference, first) = word.overflowing_sub(shifted_word(right, shift, i));

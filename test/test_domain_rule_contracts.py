@@ -178,37 +178,42 @@ def test_continuation_lead_refusal_has_no_variant_prefix():
     part = DataFrame({"close": close})
     _ = part["ema:5"]
     state = part.iloc[100:].__reduce_ex__(4)[1][0]
-    assert state["lead"]
+    assert state["version"] == 9
+    assert isinstance(state["continuation"], bytes) and state["continuation"]
 
-    # Inexact int64 lead before a float64 visible column: preflight passes,
-    # core with_continuation rejects with PrecisionLoss detail (no "precision loss:").
-    inexact_lead = [
+    # Inexact int64 visible column against a float64 continuation binding:
+    # LiveFrame::restore refuses via ContinuationError::Binding (no variant prefixes).
+    inexact_cols = [
         (name, ("int64", np.full(len(values), 2**53 + 1, dtype=np.int64), None))
-        for name, (_, values, _) in state["lead"]
+        if name == "close"
+        else (name, payload)
+        for name, payload in state["columns"]
+        for _, values, _ in [payload]
     ]
     with pytest.raises(ValueError) as ei:
-        volas_rs._unpickle({**state, "lead": inexact_lead})
+        volas_rs._unpickle({**state, "columns": inexact_cols})
     msg = str(ei.value)
-    assert "the frame's continuation is not its own:" in msg
+    assert msg == 'invalid volas pickle: live continuation does not match the data for column "close"'
     assert "precision loss:" not in msg
     assert "dtype error:" not in msg
 
-    # Incompatible str lead before a float64 visible column: preflight rejects
-    # via the same core refusal owner (no "dtype error:").
-    str_lead = [
+    # Incompatible str visible column against a float64 continuation binding:
+    # LiveFrame::restore refuses via ContinuationError::Binding (no variant prefixes).
+    str_cols = [
         (name, ("str", [str(i) for i in range(len(values))], None))
-        for name, (_, values, _) in state["lead"]
+        if name == "close"
+        else (name, payload)
+        for name, payload in state["columns"]
+        for _, values, _ in [payload]
     ]
     with pytest.raises(ValueError) as ei:
-        volas_rs._unpickle({**state, "lead": str_lead})
+        volas_rs._unpickle({**state, "columns": str_cols})
     msg = str(ei.value)
-    assert "the frame's continuation is not its own:" in msg
+    assert msg == 'invalid volas pickle: live continuation does not match the data for column "close"'
     assert "dtype error:" not in msg
 
 
 def test_check_lead_dtype_and_checkpoint_error_have_no_variant_prefix():
-    from test.harness.continuation import raw_checkpoint_for
-
     # check_lead_dtype -> check_join_lossless branch (str write over float64 lead)
     df = DataFrame({"close": [1.0, 2.0, 3.0, 4.0]}, window=2, max_lookback=["ma:2"])
     _ = df["ma:2"]
@@ -220,16 +225,12 @@ def test_check_lead_dtype_and_checkpoint_error_have_no_variant_prefix():
     assert isinstance(ei.value, TypeError)
     assert "dtype error:" not in msg
 
-    # checkpoint_error branch: frame with a raw checkpoint on float64 "close" and no lead
+    # checkpoint_error branch: sliced frame with retained float64 warmup history
+    # refuses an inexact int64 column write without Display variant prefixes.
     close = np.arange(1.0, 120.0)
     full = DataFrame({"close": close})
-    _ = full["ema:144"]
-    state = full.iloc[99:].__reduce_ex__(4)[1][0]
-    col_state = dict(state["computed"][0])
-    end = state["origin"]
-    raw_rows = ("float64", close[:end].copy(), None)
-    col_state["checkpoint"] = raw_checkpoint_for(state, col_state, end, [("close", raw_rows)])
-    restored = volas_rs._unpickle({**state, "lead": [], "lead_rows": 0, "computed": [col_state]})
+    _ = full["ma:144"]
+    restored = full.iloc[99:]
     with pytest.raises(errors.PrecisionLossError) as ei:
         restored["close"] = [2**53 + 1] * len(restored)
     msg = str(ei.value)

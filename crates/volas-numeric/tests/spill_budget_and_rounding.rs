@@ -5,6 +5,7 @@ use std::mem::size_of;
 
 use volas_numeric::decimal::scaled_text_to_f64;
 use volas_numeric::isa;
+use volas_numeric::moments::{Dispersion, FixedNumerator};
 use volas_numeric::quotient::{
     Quotient, QuotientSum, centered_quotient_ratio, interpolate_linear_gap,
 };
@@ -13,9 +14,13 @@ use volas_numeric::wide::{Wide, WideExpansion, WideSum, try_wide_mean_in};
 use volas_numeric::window::{
     PairStatistic, PeakWindow, SlidingBetaState, SlidingLinearState, SlidingPairState,
     SlidingShiftedSums, SlidingWideSums, SlidingWmaState, UnanchoredVariance,
-    try_repair_wide_means, variance_from_moment,
+    try_repair_wide_means,
 };
-use volas_numeric::{SpillBudget, SpillExhausted};
+use volas_numeric::{SpillAccount, SpillBudget, SpillExhausted};
+
+#[path = "support/spill_account.rs"]
+mod spill_account;
+use spill_account::allowance;
 
 #[test]
 fn try_wide_mean_in_charges_ordered_mean_under_tight_budget() {
@@ -92,13 +97,9 @@ fn window_variance_single_window_respects_spill_budget() {
         let n = rows.len();
         let mut state = UnanchoredVariance::with_budget(budget);
         state.try_advance(n - 1, n, n, &|i| rows[i])?;
-        let (mean, moment) = state.try_mean_and_moment()?;
-        let stat = if ddof == 0 {
-            variance_from_moment(moment, n, ddof, 2, &|v, _| v)
-        } else {
-            variance_from_moment(moment, n, ddof, 1, &|v, _| v.sqrt())
-        };
-        Ok((mean.value(), stat))
+        let certified = state.try_certified()?.unwrap();
+        let kind = if ddof == 0 { Dispersion::Variance } else { Dispersion::StandardDeviation };
+        Ok((certified.mean_wide().value(), certified.project(ddof, kind).unwrap()))
     };
 
     let n = wide_rows.len();
@@ -113,15 +114,12 @@ fn window_variance_single_window_respects_spill_budget() {
             reference.try_add_float_product_bounded((-x).scale_pow2(1), Wide::of(other)).unwrap();
         }
     }
-    let (sig, exp) = reference.try_rounded_wide().unwrap().parts();
     let mean = (16.0_f64 / 9.0).next_up() * 2.0_f64.powi(430);
+    let variance = reference.try_divided_by(Wide::of((n * n) as f64)).unwrap();
+    // Nearest binary64 root of the exact squared result with divisor 18·17.
+    let std = f64::from_bits(0x5afe_2b7d_ddfe_fa66);
     for ddof in [0, 1] {
-        let expected_stat = if ddof == 0 {
-            Wide::new(sig / (n * n) as f64, exp).value()
-        } else {
-            let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
-            Wide::new((norm / (n * (n - ddof)) as f64).sqrt(), exp.div_euclid(2)).value()
-        };
+        let expected_stat = if ddof == 0 { variance } else { std };
         let expected = (mean.to_bits(), expected_stat.to_bits());
         let ample = SpillBudget::new(u128::MAX);
         let actual = read(&wide_rows, &ample, ddof).unwrap();
@@ -145,7 +143,8 @@ fn window_variance_single_window_respects_spill_budget() {
     assert_eq!(read(&narrow_rows, &narrow_budget, 0).unwrap(), (3.75, 7.1875));
     let mut narrow = UnanchoredVariance::with_budget(&narrow_budget);
     narrow.try_advance(3, 4, 4, &|i| narrow_rows[i]).unwrap();
-    assert_eq!(narrow.try_population_std_wide().unwrap().value(), 7.1875_f64.sqrt());
+    assert_eq!(narrow.try_certified().unwrap().unwrap().project(0, Dispersion::StandardDeviation),
+        Some(7.1875_f64.sqrt()));
     assert_eq!(narrow_budget.live_bytes(), 0);
 }
 
@@ -366,10 +365,10 @@ fn unanchored_variance_and_isa_fma_work_cross_platform() {
     let budget = SpillBudget::new(u128::MAX);
     let mut var = UnanchoredVariance::with_budget(&budget);
     var.try_advance(2, 3, data.len(), &|i| data[i]).unwrap();
-    let (mean, moment) = var.try_mean_and_moment().unwrap();
-    assert_eq!(mean.value(), 2.0 * scale);
-    assert_eq!(var.try_population_std_wide().unwrap().value(), (2.0_f64 / 3.0).sqrt() * scale);
-    assert!(moment.parts().0 > 0.0);
+    let certified = var.try_certified().unwrap().unwrap();
+    assert_eq!(certified.mean_wide().value(), 2.0 * scale);
+    assert_eq!(certified.project(0, Dispersion::StandardDeviation), Some((2.0_f64 / 3.0).sqrt() * scale));
+    assert!(certified.variance_wide(0).unwrap().parts().0 > 0.0);
 }
 
 #[test]
@@ -385,7 +384,7 @@ fn variance_correlation_shifted_sums_and_peaks_respect_spill_budget() {
     let mut var_ample = UnanchoredVariance::with_budget(&ample);
     var_ample.try_advance(23, 24, 24, &|i| wide_rows[i]).unwrap();
     assert!(ample.live_bytes() > 0);
-    assert!(var_ample.try_population_std_wide().unwrap().value().is_finite());
+    assert!(var_ample.try_certified().unwrap().unwrap().project(0, Dispersion::StandardDeviation).unwrap().is_finite());
     drop(var_ample);
     assert_eq!(ample.live_bytes(), 0);
 
@@ -471,7 +470,7 @@ fn covariance_rejects_insufficient_degrees_before_centering() {
 fn paired_updates_refund_the_entire_failed_candidate() {
     use volas_numeric::window::{PairStatistic, SlidingPairState};
     for (x_spills_first, cap) in [(true, 0), (false, 0), (true, 2 * 16 * size_of::<Wide>() as u128)] {
-        let budget = SpillBudget::new(cap);
+        let (budget, account) = allowance(cap);
         let mut pairs = SlidingPairState::with_budget(&budget);
         let values = |i| {
             let value = 2.0_f64.powi(-1000 + 120 * i);
@@ -489,7 +488,7 @@ fn paired_updates_refund_the_entire_failed_candidate() {
         }
         if cap == 0 {
             // One side is constant on both fixtures, so the cross-moment is zero.
-            budget.set_limit(1 << 20).unwrap();
+            account.set_cap(1 << 20);
             assert_eq!(pairs.try_read(PairStatistic::Covariance(1)).unwrap().to_bits(), 0);
             pairs.try_update(values(16), true, false).unwrap();
             assert_eq!(pairs.count(), 17);
@@ -500,7 +499,7 @@ fn paired_updates_refund_the_entire_failed_candidate() {
 
 #[test]
 fn copied_quotient_expansions_share_storage_credit_and_refund_failed_copies() {
-    let ledger = SpillBudget::new(1 << 20);
+    let (ledger, account) = allowance(1 << 20);
     let mut numerator = WideExpansion::with_budget(&ledger);
     for i in 0..18 {
         numerator.try_add_bounded(Wide::new(1.0, i * 60)).unwrap();
@@ -513,20 +512,110 @@ fn copied_quotient_expansions_share_storage_credit_and_refund_failed_copies() {
     let extra = (term + box_bytes + copy_bytes) as u128;
     let mut quotient = QuotientSum::default();
 
-    ledger.set_limit(source + extra - 1).unwrap();
+    account.set_cap(source + extra - 1);
     assert_eq!(
         quotient.try_add_weighted_expansion_ratio_in(&numerator, &unit, Wide::of(1.0), &ledger),
         Err(SpillExhausted)
     );
     assert_eq!(ledger.live_bytes(), source);
-    ledger.set_limit(source + extra).unwrap();
+    account.set_cap(source + extra);
     quotient.try_add_weighted_expansion_ratio_in(&numerator, &unit, Wide::of(1.0), &ledger).unwrap();
     assert_eq!(ledger.live_bytes(), source + extra);
     drop(numerator);
     assert_eq!(ledger.live_bytes(), extra);
-    ledger.set_limit(1 << 20).unwrap();
+    account.set_cap(1 << 20);
     // The next term is sixty exponents below the highest term, so only
     // 2^1020 contributes to the rounded numerator. Division by two is exact.
     assert_eq!(quotient.try_total_in(&ledger).unwrap().to_bits(), 2.0_f64.powi(1019).to_bits());
     assert_eq!(ledger.live_bytes(), 0);
+}
+#[test]
+fn exact_recovery_box_admits_and_refunds_its_payload_bytes() {
+    use volas_numeric::{exact::RecoveryBox, SpillBudget, SpillExhausted};
+
+    let payload = [17_u64, 23, 42];
+    let bytes = std::mem::size_of_val(&payload) as u128;
+    let tight = SpillBudget::new(bytes - 1);
+    assert!(matches!(RecoveryBox::try_new(payload, &tight), Err(SpillExhausted)));
+    assert_eq!(tight.live_bytes(), 0);
+    assert_eq!(tight.peak_bytes(), 0);
+
+    let exact = SpillBudget::new(bytes);
+    let owned = RecoveryBox::try_new(payload, &exact).unwrap();
+    assert_eq!(*owned, [17, 23, 42]);
+    assert_eq!(exact.live_bytes(), bytes);
+    assert_eq!(exact.peak_bytes(), bytes);
+    assert!(matches!(RecoveryBox::try_new(payload, &exact), Err(SpillExhausted)));
+    assert_eq!(exact.live_bytes(), bytes);
+    drop(owned);
+    assert_eq!(exact.live_bytes(), 0);
+    assert_eq!(exact.peak_bytes(), bytes);
+}
+
+#[test]
+fn cumulative_sum_entries_fund_recovery_after_a_finite_overflow() {
+    use volas_numeric::{exact::Csum, SpillBudget, SpillExhausted};
+
+    // The mathematical sum is MAX even though the first two terms overflow.
+    let terms = [f64::MAX, f64::MAX, -f64::MAX];
+    let rows = terms.map(|value| [value, 1.0]);
+    let tight = SpillBudget::new(0);
+    assert!(matches!(Csum::try_of(terms, &tight), Err(SpillExhausted)));
+    assert!(matches!(Csum::try_of_rows(rows, &tight), Err(SpillExhausted)));
+    assert_eq!(tight.live_bytes(), 0);
+    assert_eq!(tight.peak_bytes(), 0);
+
+    let room = SpillBudget::new(4096);
+    let single = Csum::try_of(terms, &room).unwrap();
+    let [expanded, ordinary] = Csum::try_of_rows(rows, &room).unwrap();
+    assert_eq!(single.value().to_bits(), f64::MAX.to_bits());
+    assert_eq!(expanded.value().to_bits(), f64::MAX.to_bits());
+    assert_eq!(ordinary.value().to_bits(), 3.0_f64.to_bits());
+    assert_eq!(room.live_bytes(), 0);
+}
+
+#[test]
+fn fixed_numerator_resume_cancels_extreme_terms_and_rounds_the_retained_sum() {
+    use volas_numeric::exact::Csum;
+
+    let tiny = f64::from_bits(1);
+    let mut sum = FixedNumerator::new();
+    sum.add_product(f64::MAX, 2);
+    sum.add_wide_product(Wide::new(1.0, -1075), 1);
+    let mut bytes = [0; FixedNumerator::ENCODED_LEN];
+    assert!(sum.encode(&mut bytes));
+    assert!(FixedNumerator::decode(&bytes[..bytes.len() - 1]).is_none());
+    let mut resumed = FixedNumerator::decode(&bytes).unwrap();
+    let mut expired = FixedNumerator::new();
+    expired.add_product(f64::MAX, 2);
+    resumed.sub(expired);
+    assert_eq!(resumed.divide(1).to_bits(), 0);
+    let mut entering = FixedNumerator::new();
+    entering.add_product(tiny, 1);
+    resumed.add(entering);
+    assert_eq!(resumed.divide(1).to_bits(), 2);
+    assert!(entering.matches_sum(Csum::from_parts(tiny, 0.0, true)));
+    assert_eq!(entering.csum().value().to_bits(), 1);
+    let budget = SpillBudget::new(0);
+    assert_eq!(resumed.try_expansion(&budget).unwrap().try_divided_by(Wide::of(1.0)).unwrap().to_bits(), 2);
+}
+
+#[test]
+fn parent_account_credits_storage_across_numeric_operations() {
+    use volas_numeric::exact::RecoveryBox;
+
+    let payload = [1_u64; 4];
+    let bytes = size_of::<[u64; 4]>() as u128;
+    let (first, account) = allowance(bytes);
+    let second = SpillBudget::with_account(account);
+    let first_allocation = RecoveryBox::try_new(payload, &first).unwrap();
+    assert!(matches!(RecoveryBox::try_new(payload, &second), Err(SpillExhausted)));
+    assert_eq!(first.live_bytes(), bytes);
+    assert_eq!(second.live_bytes(), 0);
+    drop(first_allocation);
+    let second_allocation = RecoveryBox::try_new(payload, &second).unwrap();
+    assert!(matches!(RecoveryBox::try_new(payload, &first), Err(SpillExhausted)));
+    drop(second_allocation);
+    assert_eq!(first.live_bytes(), 0);
+    assert_eq!(second.live_bytes(), 0);
 }

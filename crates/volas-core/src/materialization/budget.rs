@@ -1,32 +1,12 @@
-//! Cumulative memory budget, rollback scope, and RAII live-object reservations.
-//!
-//! # Accounting Invariant
-//!
-//! Every [`MemoryBudget`] maintains one unified ledger against `limit`:
-//! - **Plan/scope charges** (`MaterializationPlan::admit`, [`BudgetScope::charge_persistent`]):
-//!   scoped to an enclosing [`BudgetScope`]. Dropping an uncommitted `BudgetScope`
-//!   refunds its plan charges automatically with zero heap allocation.
-//! - **RAII live-object reservations** ([`MemoryReservation`](super::MemoryReservation)): held by streaming
-//!   objects (`LiveFrame`, `FormingBar`, `Cumulator`), resized to measured resident
-//!   bytes (checking headroom before publishing), and refunded automatically on drop.
-//! - **RAII state shares** (`StateWorkspace` / `StateShare`): charged when allocated and
-//!   refunded automatically when the last handle drops.
-//!
-//! [`MemoryBudget::committed`] reports the exact sum of all live categories against
-//! [`MemoryBudget::limit`]. Callers use:
-//! - [`MemoryBudget::transient`] for pure-transient work (released on both `Ok` and `Err`);
-//! - [`BudgetScope::mark_transient`] + [`BudgetScope::commit`] when transient preparation
-//!   coexists with persistent allocation at peak and is dropped before committing;
-//! - [`BudgetScope::commit_net`] when a scope retains a single object whose measured size
-//!   replaces its peak intermediates;
-//! - [`MemoryReservation`](super::MemoryReservation) for all persistent live-object byte tracking across streaming
-//!   sessions.
+//! Shared byte accounting and rollback scopes.
 
 use std::ops::{Deref, DerefMut};
 
 use crate::{host_memory, Result, VolasError};
 
+use super::ownership::PendingAdmission;
 use super::state::{Capacity, StateShare, Ticket};
+use super::{AdmittedWorkspace, StateLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CapSource {
@@ -62,36 +42,47 @@ impl CapSource {
             )),
         }
     }
+
+    pub(super) fn is_explicit_cap_refusal(self, error: &VolasError) -> bool {
+        let (Self::ExplicitCap { cap, .. }, VolasError::Memory(message)) = (self, error) else {
+            return false;
+        };
+        let Some(rest) = message.strip_suffix(" bytes") else {
+            return false;
+        };
+        let Some((prefix, tail)) = rest.rsplit_once("the memory budget of ") else {
+            return false;
+        };
+        (prefix.ends_with("exceed ") || prefix.ends_with("exceeds "))
+            && tail.parse::<u64>() == Ok(cap)
+    }
 }
 
-/// Limit covered transient peaks and live resident capacity against the host's
-/// physical memory or a lower explicit cap.
-///
-/// In a streaming session, each live holder attached to the budget reserves
-/// allocated data and state buffer capacity, including spare capacity.
-/// Shared buffers are charged at full capacity to each holder. Dropping a
-/// holder releases its reservation. Fixed object metadata is outside these
-/// reservations, so total heap use can exceed the budget.
-///
-/// Detached snapshots are admitted as transient peaks. A failed admission
-/// leaves the live object and `committed()` unchanged. Refreshing every cached
-/// column with `LiveFrame::refresh_cached(None, budget)` commits each column
-/// independently, so a later error preserves already published columns and
-/// their charges.
+/// Shared limit for live allocations and scoped peak charges.
 #[derive(Debug)]
 pub struct MemoryBudget {
     limit: u128,
-    /// A local ceiling for a child using capacity already admitted by its parent.
-    workspace_ceiling: Option<u128>,
-    /// Inline plan-committed counter used until `state_capacity` is materialized.
-    /// Always `0` once `state_capacity` is `Some`.
-    pub(super) inline_plan_committed: u128,
     cap_source: CapSource,
-    pub(super) state_capacity: Option<StateShare<Capacity>>,
-    pub(super) cold_state: Option<Ticket>,
+    state: StateLock<BudgetState>,
+    admissions: Vec<PendingAdmission>,
+    scope_depth: usize,
+    ephemeral: bool,
 }
 
-impl Drop for MemoryBudget {
+#[derive(Debug, Default)]
+struct BudgetState {
+    inline_plan_committed: u128,
+    capacity: Option<StateShare<Capacity>>,
+    cold_state: Option<Ticket>,
+}
+
+impl BudgetState {
+    fn cold_bytes(&self) -> u128 {
+        self.cold_state.map_or(0, |ticket| u128::from(ticket.bytes()))
+    }
+}
+
+impl Drop for BudgetState {
     fn drop(&mut self) {
         if let Some(ticket) = self.cold_state {
             ticket.detach();
@@ -99,22 +90,15 @@ impl Drop for MemoryBudget {
     }
 }
 
-/// Rollback guard for a multi-step operation sharing one [`MemoryBudget`].
-///
-/// Dropping a `BudgetScope` without committing restores `plan_committed` to its
-/// entry baseline (while any dropped RAII `StateShare` or `MemoryReservation`
-/// refunds itself on drop), leaving `committed()` unchanged on failure.
-///
-/// Calling [`BudgetScope::mark_transient`] records the exact transient prefix
-/// charged so far in this scope; it remains charged while subsequent persistent
-/// allocations check peak memory, and [`BudgetScope::commit`] infallibly refunds
-/// that exact transient byte count.
-#[must_use = "commit a BudgetScope with commit() or commit_net(), or use MemoryBudget::transient()"]
+/// Rolls back newly attached cross-ledger charges if staging is abandoned.
+/// A nested commit leaves its admissions subject to the enclosing scope.
+#[must_use = "commit a BudgetScope to retain staged admissions"]
 #[derive(Debug)]
 pub struct BudgetScope<'a> {
     budget: &'a mut MemoryBudget,
     entry_plan: u128,
     entry_committed: u128,
+    entry_admissions: usize,
     transient_bytes: u128,
     committed: bool,
 }
@@ -126,11 +110,26 @@ impl MemoryBudget {
         let host = host_memory();
         Self {
             limit: u128::from(host),
-            workspace_ceiling: None,
-            inline_plan_committed: 0,
-            state_capacity: None,            cold_state: None,
+            state: StateLock::default(),
+            admissions: Vec::new(),
+            scope_depth: 0,
             cap_source: CapSource::HostPhysical(host),
+            ephemeral: false,
         }
+    }
+
+    /// Ephemeral host-bounded budget for unbudgeted convenience methods whose
+    /// budget is dropped immediately on return.
+    #[inline]
+    pub(crate) fn ephemeral_host() -> Self {
+        let mut budget = Self::host_default();
+        budget.ephemeral = true;
+        budget
+    }
+
+    #[inline]
+    pub(crate) fn is_ephemeral(&self) -> bool {
+        self.ephemeral
     }
 
     /// Budget capped at `min(max_bytes, host_memory())`. Never permits raising
@@ -141,35 +140,38 @@ impl MemoryBudget {
         match max_bytes {
             Some(cap) if cap < host => Self {
                 limit: u128::from(cap),
-                workspace_ceiling: None,
-                inline_plan_committed: 0,
-                state_capacity: None,                cold_state: None,
+                state: StateLock::default(),
+                admissions: Vec::new(),
+                scope_depth: 0,
                 cap_source: CapSource::ExplicitCap { cap, host },
+                ephemeral: false,
             },
             _ => Self {
                 limit: u128::from(host),
-                workspace_ceiling: None,
-                inline_plan_committed: 0,
-                state_capacity: None,                cold_state: None,
+                state: StateLock::default(),
+                admissions: Vec::new(),
+                scope_depth: 0,
                 cap_source: CapSource::HostPhysical(host),
+                ephemeral: false,
             },
         }
     }
 
-    /// Effective caller cap (`min(cap, host_memory())`). A derived workspace
-    /// budget can have less local headroom.
+    /// Effective caller cap (`min(cap, host_memory())`).
     #[inline]
     pub fn limit(&self) -> u128 {
         self.limit
     }
 
+    /// Returns `true` iff `error` was produced by an explicit cap refusal on
+    /// this `MemoryBudget::with_cap(Some(_))` rather than host physical memory
+    /// or allocator OOM.
     #[inline]
-    pub(super) fn ceiling(&self) -> u128 {
-        self.workspace_ceiling.unwrap_or(self.limit)
+    pub fn is_explicit_cap_refusal(&self, error: &VolasError) -> bool {
+        self.cap_source.is_explicit_cap_refusal(error)
     }
 
-    /// Derive a read-only workspace ceiling from this budget's remaining capacity,
-    /// preserving the source budget's effective limit and cap source.
+    /// Share allocation access to this budget's ledger.
     #[doc(hidden)]
     #[inline]
     pub fn workspace(&self, role: &'static str) -> super::AdmittedWorkspace {
@@ -177,63 +179,37 @@ impl MemoryBudget {
     }
 
     #[inline]
-    pub(super) fn from_derived(parent_limit: u128, remaining: u128, cap_source: CapSource) -> Self {
-        Self {
-            limit: parent_limit,
-            workspace_ceiling: Some(remaining.min(parent_limit)),
-            inline_plan_committed: 0,
-            cap_source,
-            state_capacity: None,            cold_state: None,
-        }
-    }
-
-    #[inline]
     pub(super) fn cap_source(&self) -> CapSource {
         self.cap_source
     }
 
-    /// Run `f` against this budget and return both its result and the net
-    /// committed byte delta produced during the call.
-    #[inline]
-    pub(crate) fn measure_committed<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<(T, u128)> {
-        let before = self.committed();
-        let value = f(self)?;
-        Ok((value, self.committed().saturating_sub(before)))
-    }
-
-    /// Bytes currently charged to this budget (unified total of active
-    /// plan/scope charges, live RAII [`MemoryReservation`](super::MemoryReservation) handles sized to
-    /// allocated capacity, and live RAII `StateShare` allocations).
-    /// Dropping a live object or shrinking its reservation during compaction
-    /// or rollover refunds the released capacity automatically.
+    /// Bytes currently charged on this ledger.
     #[inline]
     pub fn committed(&self) -> u128 {
-        self.state_capacity
-            .as_ref()
-            .map_or_else(|| self.inline_plan_committed + self.cold_bytes(), |capacity| {
-                u128::from(capacity.get().used())
-            })
+        let state = self.state.lock();
+        state.capacity.as_ref().map_or_else(
+            || state.inline_plan_committed + state.cold_bytes(),
+            |capacity| u128::from(capacity.get().used()),
+        )
     }
 
     /// Bytes currently held by live `StateShare` allocations charged to this budget.
     #[doc(hidden)]
     #[inline]
     pub fn state_committed(&self) -> u128 {
-        self.state_capacity
-            .as_ref()
-            .map_or_else(|| self.cold_bytes(), |capacity| u128::from(capacity.get().state_committed()))
+        let state = self.state.lock();
+        state.capacity.as_ref().map_or_else(
+            || state.cold_bytes(),
+            |capacity| u128::from(capacity.get().state_committed()),
+        )
     }
 
     #[inline]
     fn plan_committed(&self) -> u128 {
-        self.state_capacity
-            .as_ref()
-            .map_or(self.inline_plan_committed, |capacity| {
-                u128::from(capacity.get().plan_committed())
-            })
+        let state = self.state.lock();
+        state.capacity.as_ref().map_or(state.inline_plan_committed, |capacity| {
+            u128::from(capacity.get().plan_committed())
+        })
     }
 
     #[inline]
@@ -242,10 +218,11 @@ impl MemoryBudget {
         if bytes == 0 {
             return;
         }
-        if let Some(capacity) = &self.state_capacity {
+        let state = self.state.get_mut();
+        if let Some(capacity) = &state.capacity {
             capacity.get().refund_plan(bytes as u64);
         } else {
-            self.inline_plan_committed -= bytes;
+            state.inline_plan_committed -= bytes;
         }
     }
 
@@ -254,65 +231,70 @@ impl MemoryBudget {
         if bytes == 0 {
             return;
         }
-        if let Some(capacity) = &self.state_capacity {
+        let state = self.state.get_mut();
+        if let Some(capacity) = &state.capacity {
             capacity.get().restore_plan(bytes as u64);
         } else {
-            self.inline_plan_committed = self.inline_plan_committed.saturating_add(bytes);
+            state.inline_plan_committed += bytes;
         }
     }
 
-    pub(super) fn cold_bytes(&self) -> u128 {
-        self.cold_state.map_or(0, |ticket| u128::from(ticket.bytes()))
+    pub(super) fn has_shared_state(&mut self) -> bool {
+        let state = self.state.get_mut();
+        state.capacity.is_some() || state.cold_bytes() != 0
     }
 
-    fn new_state_capacity(&self) -> Capacity {
-        Capacity::new(
-            self.ceiling() as u64,
-            self.inline_plan_committed as u64,
+    pub(super) fn set_cold_state(&mut self, ticket: Ticket) {
+        self.state.get_mut().cold_state = Some(ticket);
+    }
+
+    pub(super) fn state_capacity(&self, role: &'static str) -> Result<StateShare<Capacity>> {
+        let mut state = self.state.lock();
+        if let Some(capacity) = &state.capacity {
+            return Ok(capacity.clone());
+        }
+        let capacity = StateShare::try_new(Capacity::new(
+            self.limit as u64,
+            state.inline_plan_committed as u64,
             self.limit,
             self.cap_source,
-            self.workspace_ceiling.is_none(),
-        )
-    }
-
-    pub(super) fn state_capacity(&mut self, role: &'static str) -> Result<StateShare<Capacity>> {
-        if self.state_capacity.is_none() {
-            let cap = StateShare::try_new(self.new_state_capacity(), None, role)?;
-            if let Some(ticket) = self.cold_state.take() {
-                ticket.promote(&cap);
-            }
-            self.inline_plan_committed = 0;
-            self.state_capacity = Some(cap);
+            true,
+        ), None, role)?;
+        if let Some(ticket) = state.cold_state.take() {
+            ticket.promote(&capacity);
         }
-        Ok(self.state_capacity.as_ref().expect("initialized capacity").clone())
+        state.inline_plan_committed = 0;
+        state.capacity = Some(capacity.clone());
+        Ok(capacity)
     }
 
     #[doc(hidden)]
     pub fn state_bytes<T>(&self, share: &StateShare<T>) -> u128 {
-        if let Some(ticket) = self.cold_state {
+        let state = self.state.lock();
+        if let Some(ticket) = state.cold_state {
             return if share.cold_ticket() == Some(ticket) { u128::from(ticket.bytes()) } else { 0 };
         }
-        self.state_capacity
-            .as_ref()
-            .map_or(0, |capacity| share.charged_bytes_on(capacity))
+        state.capacity.as_ref().map_or(0, |capacity| share.charged_bytes_on(capacity))
     }
 
     /// Remaining bytes available before hitting [`Self::limit`].
     #[inline]
     pub fn remaining(&self) -> u128 {
-        self.ceiling().saturating_sub(self.committed())
+        self.limit.saturating_sub(self.committed())
     }
 
     /// Begin a rollback-protected nested scope on this budget.
-    #[doc(hidden)]
     #[inline]
     pub fn scope(&mut self) -> BudgetScope<'_> {
         let entry_plan = self.plan_committed();
         let entry_committed = self.committed();
+        let entry_admissions = self.admissions.len();
+        self.scope_depth += 1;
         BudgetScope {
             budget: self,
             entry_plan,
             entry_committed,
+            entry_admissions,
             transient_bytes: 0,
             committed: false,
         }
@@ -341,7 +323,7 @@ impl MemoryBudget {
     #[inline]
     pub(crate) fn check_transient_str(&self, count: usize, bytes: u128, role: &str) -> Result<()> {
         let total = self.committed().saturating_add(bytes);
-        if total <= self.ceiling() {
+        if total <= self.limit {
             Ok(())
         } else {
             Err(self.over_limit(count, role, total))
@@ -387,17 +369,17 @@ impl MemoryBudget {
         role: &'static str,
     ) -> Result<()> {
         let peak = peak.max(persistent);
-        if peak > self.ceiling() {
+        if peak > self.limit {
             return Err(self.over_limit(count, role, self.committed().saturating_add(peak)));
         }
-        if let Some(capacity) = &self.state_capacity {
+        if let Some(capacity) = &self.state.get_mut().capacity {
             capacity
                 .get()
                 .reserve_plan(peak as u64, persistent as u64)
                 .map_err(|used| self.over_limit(count, role, u128::from(used) + peak))?;
         } else {
             self.check_transient(count, peak, role)?;
-            self.inline_plan_committed = self.inline_plan_committed.saturating_add(persistent);
+            self.state.get_mut().inline_plan_committed += persistent;
         }
         Ok(())
     }
@@ -413,7 +395,7 @@ impl MemoryBudget {
         cap_label: &str,
     ) -> Option<String> {
         let bytes = self.committed().saturating_add(peak);
-        if bytes <= self.ceiling() {
+        if bytes <= self.limit {
             return None;
         }
         let over = match self.cap_source {
@@ -422,11 +404,7 @@ impl MemoryBudget {
                 format!("the host's physical memory of {host} bytes")
             }
         };
-        Some(if self.workspace_ceiling.is_some() {
-            format!("{action} exceeds {over}")
-        } else {
-            format!("{action} would materialize {bytes} bytes, over {over}")
-        })
+        Some(format!("{action} would materialize {bytes} bytes, over {over}"))
     }
 
     /// Build a [`VolasError::Memory`] reporting this budget's real cap when a
@@ -438,15 +416,29 @@ impl MemoryBudget {
     }
 
     pub(super) fn over_limit(&self, count: usize, role: &str, bytes: u128) -> VolasError {
-        if self.workspace_ceiling.is_some() {
-            self.cap_source.workspace_exhausted(count, role)
-        } else {
-            self.cap_source.over_limit(count, role, bytes)
-        }
+        self.cap_source.over_limit(count, role, bytes)
     }
 }
 
 impl BudgetScope<'_> {
+    /// Share the ledger for the full lifetime of the workspace's allocations.
+    pub fn workspace(&self, role: &'static str) -> AdmittedWorkspace {
+        AdmittedWorkspace::from_budget(role, self.budget)
+    }
+
+    pub(super) fn matches_ledger(&self, capacity: &StateShare<Capacity>) -> bool {
+        self.budget.state.lock().capacity.as_ref()
+            .is_some_and(|ledger| ledger.identity() == capacity.identity())
+    }
+
+    pub(super) fn reserve_admission(&mut self, role: &'static str) -> Result<()> {
+        self.budget.admissions.try_reserve(1).map_err(|_| super::reservation_error(1, role))
+    }
+
+    pub(super) fn record_admission(&mut self, admission: PendingAdmission) {
+        self.budget.admissions.push(admission);
+    }
+
     /// Charge `bytes` of persistent storage to this scope (for streaming /
     /// progressive paths). Rolled back automatically if the scope is dropped
     /// uncommitted; leaves `committed` unchanged on error.
@@ -489,9 +481,10 @@ impl BudgetScope<'_> {
     /// If [`Self::mark_transient`] was called, the recorded transient byte count
     /// is infallibly refunded regardless of any inner refunds.
     #[inline]
-    pub fn commit(mut self) {
-        self.budget.refund_plan(self.transient_bytes);
-        self.committed = true;
+    pub fn commit(self) {
+        let mut scope = self;
+        scope.budget.refund_plan(scope.transient_bytes);
+        scope.committed = true;
     }
 
     /// Commit the measured `persistent` byte size of the retained object(s)
@@ -540,12 +533,19 @@ impl Drop for BudgetScope<'_> {
     #[inline]
     fn drop(&mut self) {
         if !self.committed {
+            for admission in self.budget.admissions.drain(self.entry_admissions..).rev() {
+                admission.cancel();
+            }
             let current = self.budget.plan_committed();
             if current >= self.entry_plan {
                 self.budget.refund_plan(current - self.entry_plan);
             } else {
                 self.budget.restore_plan(self.entry_plan - current);
             }
+        }
+        self.budget.scope_depth -= 1;
+        if self.budget.scope_depth == 0 {
+            self.budget.admissions = Vec::new();
         }
     }
 }
@@ -554,7 +554,6 @@ impl Drop for BudgetScope<'_> {
 mod tests {
     use super::*;
     use crate::materialization::state::{share_bytes, StateWorkspace};
-    use crate::materialization::{BufferKind, MaterializationPlan};
 
     fn charge_base(budget: &mut MemoryBudget, bytes: u128, role: &'static str) {
         let mut scope = budget.scope();
@@ -573,24 +572,20 @@ mod tests {
     }
 
     #[test]
-    fn dropped_scope_with_abandoned_admitted_plan_refunds_budget() {
+    fn dropped_scope_refunds_uncommitted_charges() {
         let mut budget = MemoryBudget::with_cap(Some(1024));
         {
             let mut scope = budget.scope();
-            let (plan, _slot) = MaterializationPlan::single("abandoned plan", 16, BufferKind::RawWords { count: 16, elem_bytes: 8 });
-            let admitted = plan.admit(&mut scope).unwrap();
+            scope.charge_persistent(16, 128, "abandoned charge").unwrap();
             assert_eq!(scope.committed(), 128);
-            drop(admitted);
         }
         assert_eq!(budget.committed(), 0, "dropping an uncommitted BudgetScope must refund its persistent charge");
 
         charge_base(&mut budget, 32, "baseline");
         {
             let mut scope = budget.scope();
-            let (plan2, _slot2) = MaterializationPlan::single("abandoned scoped plan", 8, BufferKind::RawWords { count: 8, elem_bytes: 8 });
-            let admitted2 = plan2.admit(&mut scope).unwrap();
+            scope.charge_persistent(8, 64, "abandoned scoped charge").unwrap();
             assert_eq!(scope.committed(), 32 + 64);
-            drop(admitted2);
         }
         assert_eq!(budget.committed(), 32);
     }
@@ -732,68 +727,53 @@ mod tests {
 
     #[test]
     fn admit_committed_semantics_across_scope_and_state_capacity_matrix() {
-        let make_plan = || MaterializationPlan::single("matrix plan", 8, BufferKind::RawWords { count: 8, elem_bytes: 8 });
         let (plan_bytes, base_plan, share_cost) = (64u128, 32u128, share_bytes::<u64>() as u128);
 
-        // 1. Uncommitted scope (abandoned plan), without existing state_capacity.
+        // 1. Uncommitted scope, without existing state_capacity.
         {
             let mut budget = MemoryBudget::with_cap(Some(256));
             charge_base(&mut budget, base_plan, "base");
-            assert!(budget.state_capacity.is_none());
             assert_eq!(budget.committed(), base_plan);
             {
                 let mut scope = budget.scope();
-                let (plan, _slot) = make_plan();
-                let admitted = plan.admit(&mut scope).unwrap();
-                assert!(scope.state_capacity.is_none());
+                scope.charge_persistent(8, plan_bytes, "matrix charge").unwrap();
                 assert_eq!(scope.committed(), base_plan + plan_bytes);
-                drop(admitted);
             }
             assert_eq!(budget.committed(), base_plan);
-            assert!(budget.state_capacity.is_none());
         }
 
-        // 2. Committed scope (finished plan), without existing state_capacity.
+        // 2. Committed scope, without existing state_capacity.
         {
             let mut budget = MemoryBudget::with_cap(Some(256));
             charge_base(&mut budget, base_plan, "base");
-            assert!(budget.state_capacity.is_none());
             {
                 let mut scope = budget.scope();
-                let (plan, slot) = make_plan();
-                let mut admitted = plan.admit(&mut scope).unwrap();
-                assert!(scope.state_capacity.is_none());
-                let _v = admitted.alloc_vec::<u64>(slot, 8).unwrap();
-                admitted.finish();
+                scope.charge_persistent(8, plan_bytes, "matrix charge").unwrap();
                 assert_eq!(scope.committed(), base_plan + plan_bytes);
                 scope.commit();
             }
             assert_eq!(budget.committed(), base_plan + plan_bytes);
-            assert!(budget.state_capacity.is_none());
         }
 
-        // 3. Uncommitted scope (abandoned plan), with existing state_capacity (and live StateShare).
+        // 3. Uncommitted scope, with existing state_capacity (and live StateShare).
         {
             let mut budget = MemoryBudget::with_cap(Some(512));
             charge_base(&mut budget, base_plan, "base");
             let mut ws = StateWorkspace::admit("state", 0, share_cost, &mut budget).unwrap();
             let held = ws.claim(1, share_cost).unwrap().share(7u64).unwrap();
-            assert!(budget.state_capacity.is_some());
             let base = base_plan + share_cost;
             assert_eq!(budget.committed(), base);
             {
                 let mut scope = budget.scope();
-                let (plan, _slot) = make_plan();
-                let admitted = plan.admit(&mut scope).unwrap();
+                scope.charge_persistent(8, plan_bytes, "matrix charge").unwrap();
                 assert_eq!(scope.committed(), base + plan_bytes);
-                drop(admitted);
             }
             assert_eq!(budget.committed(), base);
             drop(held);
             assert_eq!(budget.committed(), base_plan);
         }
 
-        // 4. Committed scope (finished plan), with existing state_capacity (and live StateShare).
+        // 4. Committed scope, with existing state_capacity (and live StateShare).
         {
             let mut budget = MemoryBudget::with_cap(Some(512));
             charge_base(&mut budget, base_plan, "base");
@@ -803,10 +783,7 @@ mod tests {
             assert_eq!(budget.committed(), base);
             {
                 let mut scope = budget.scope();
-                let (plan, slot) = make_plan();
-                let mut admitted = plan.admit(&mut scope).unwrap();
-                let _v = admitted.alloc_vec::<u64>(slot, 8).unwrap();
-                admitted.finish();
+                scope.charge_persistent(8, plan_bytes, "matrix charge").unwrap();
                 assert_eq!(scope.committed(), base + plan_bytes);
                 scope.commit();
             }
@@ -814,37 +791,6 @@ mod tests {
             drop(held);
             assert_eq!(budget.committed(), base_plan + plan_bytes);
         }
-    }
-
-    #[test]
-    fn workspace_sub_budget_preserves_caller_cap_source_and_limit() {
-        let mut budget = MemoryBudget::with_cap(Some(1024));
-        charge_base(&mut budget, 400, "base");
-        let ws = budget.workspace("derived");
-        assert_eq!(ws.remaining_for(1, 124).unwrap(), 500);
-        let sub = ws.sub_budget(1, 124).unwrap();
-        assert_eq!(sub.limit(), 1024);
-        assert_eq!(sub.remaining(), 500);
-        assert_eq!(sub.committed(), 0);
-        let err = sub.check_transient(1, 501, "child").unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("memory budget of 1024 bytes"), "expected caller cap 1024 in {msg:?}");
-        assert!(!msg.contains("500 bytes"), "must not forge local remaining cap in {msg:?}");
-
-        // Over-budget at sub_budget boundary fails immediately without fabricating 0 bytes.
-        let err = ws.sub_budget(1, 700).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("cannot reserve 1 derived"), "unexpected {msg:?}");
-        assert!(!msg.contains("memory budget of 0 bytes"), "unexpected {msg:?}");
-
-        // Host-default workspace never reports an explicit memory budget.
-        let host_budget = MemoryBudget::host_default();
-        let host_ws = host_budget.workspace("host derived");
-        let host_sub = host_ws.sub_budget(1, 64).unwrap();
-        let err = host_sub.check_transient(1, u128::from(host_memory()), "too big").unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("physical memory"), "expected physical memory in {msg:?}");
-        assert!(!msg.contains("memory budget of"), "must not forge explicit cap in {msg:?}");
     }
 
     #[test]

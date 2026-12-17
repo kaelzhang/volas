@@ -10,7 +10,7 @@ def test_empty_declaration_preserves_the_window_error_order():
         DataFrame({'close': [2.0]}, window=0, max_lookback=[])
     with pytest.raises(ValueError, match='window must be a positive integer'):
         DataFrame({'close': [2.0]}, window=0, max_lookback=-1)
-    with pytest.raises(ValueError, match=r'max_lookback=\[\] declares no directive'):
+    with pytest.raises(ValueError, match=r'window lookback directives must not be empty\. Pass max_lookback=0 for an empty lookback\.'):
         DataFrame({'close': [2.0]}, window=2, max_lookback=[])
 
 

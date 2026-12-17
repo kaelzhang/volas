@@ -41,14 +41,10 @@ impl PySeries {
     /// raise `DTypeError`; integers beyond int64 follow `==` (`f64`-exact by value,
     /// else `PrecisionLossError`); datetime text is parsed via `locate_ns_in_tz`.
     pub(crate) fn isin(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<PySeries> {
-        let dtype = self.inner.data().dtype();
         let mut budget = MemoryBudget::host_default();
-        let source = crate::isin::prepare_isin_source(values, &mut budget)?;
-        let probes = crate::isin::admit_isin_source(dtype, &source, &mut budget)?;
-        drop(source);
-        let out = py
-            .detach(|| self.inner.data().isin_many(&probes, &mut budget))
-            .map_err(pyerr)?;
+        let out = crate::isin::with_membership(values, &mut budget, |inputs, budget| {
+            py.detach(|| self.inner.data().isin_many(inputs, budget))
+        })?;
         col_to_series(&self.inner, out)
     }
 }
@@ -145,11 +141,26 @@ fn replaced_cell(
 /// Integral floats and integers match exactly in replacements. Bool keeps its
 /// own keys, while NA and NaN keep the two distinct missing/value keys.
 pub(crate) fn replacement_key(col: &Column, row: usize) -> Option<CellKey<'_>> {
+    let key = col.cell_key(row)?;
     if col.dtype() == DType::Bool {
-        col.cell_key(row)
-    } else {
-        col.membership_key(row)
+        return Some(key);
     }
+    Some(match key {
+        CellKey::Bool(value) => CellKey::Int(i64::from(value)),
+        key @ CellKey::Float(bits) => {
+            let x = f64::from_bits(bits);
+            if x.is_finite()
+                && x.fract() == 0.0
+                && x >= i64::MIN as f64
+                && x < 9223372036854775808.0
+            {
+                CellKey::Int(x as i64)
+            } else {
+                key
+            }
+        }
+        key => key,
+    })
 }
 
 #[pymethods]
@@ -421,7 +432,8 @@ impl PySeries {
     /// `'datetime64[ns]'` / ...), pandas `astype`.
     pub(crate) fn astype(&self, py: Python<'_>, dtype: &str) -> PyResult<PySeries> {
         let target = parse_cast_target(dtype)?;
-        let col = py.detach(|| self.inner.data().astype(target)).map_err(pyerr)?;
+        let mut budget = MemoryBudget::host_default();
+        let col = py.detach(|| self.inner.data().astype_in_budget(target, &mut budget)).map_err(pyerr)?;
         Ok(PySeries {
             inner: Series::new(self.inner.name().map(str::to_owned), col, self.inner.index().clone()).map_err(pyerr)?,
         })

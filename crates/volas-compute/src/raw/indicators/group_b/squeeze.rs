@@ -1,6 +1,7 @@
 //! TTM Squeeze momentum and channel containment.
 use crate::admission::{admit_wide_rings, admit_wide_spill};
 use crate::raw::{indicators as ind, kernels};
+use crate::resume::retention::range_participates;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_numeric::ieee::MOMENT_LOWEST;
 use volas_numeric::wide::Wide;
@@ -26,7 +27,7 @@ pub(crate) fn ttm_squeeze_momentum_with_workspace(
         return alloc_squeeze_nan(len, workspace, 0);
     }
     let hh = kernels::rolling_max_in(high, n, workspace)?;
-    let ll = kernels::rolling_min_in(low, n, &workspace.with_resident(hh.capacity() as u128 * 8))?;
+    let ll = kernels::rolling_min_in(low, n, workspace)?;
     let live = (hh.capacity() + ll.capacity()) as u128 * 8;
     squeeze_momentum_fit(close, &hh, &ll, n, workspace, live)
 }
@@ -150,99 +151,6 @@ fn squeeze_momentum_fit(
     Ok(out)
 }
 
-/// Whether a generated range advances the observation-clock ATR under Omit.
-fn range_participates(range: f64) -> bool {
-    !range.is_nan()
-}
-
-/// The raw observation and generated-range clocks of Squeeze containment.
-#[doc(hidden)]
-pub struct SqueezeObservations<'a> {
-    inputs: [&'a volas_core::Column; 3],
-    period: usize,
-}
-
-impl<'a> SqueezeObservations<'a> {
-    pub fn new(inputs: [&'a volas_core::Column; 3], period: usize) -> Self {
-        Self { inputs, period }
-    }
-
-    fn rows(&self, rows: std::ops::Range<usize>) -> impl DoubleEndedIterator<Item = usize> + '_ {
-        rows.filter(|&row| {
-            crate::missing::classify_row(&self.inputs, row, volas_core::NanPolicy::Omit)
-                != crate::missing::KernelRow::Gap
-        })
-    }
-
-    fn range_at(&self, row: usize, previous: usize) -> bool {
-        let [high, low, close] = self.inputs;
-        range_participates(ind::projected_true_range([
-            high.get_f64(row), low.get_f64(row), close.get_f64(previous),
-        ]))
-    }
-
-    /// Upper bound for close observations, prior true ranges and their witnesses.
-    pub fn frontier_limit(period: usize, closes: usize) -> usize {
-        closes.saturating_add(period.saturating_sub(1).saturating_mul(2))
-    }
-
-    /// First position after a prefix that supplies both warm-up clocks.
-    pub fn earliest(&self, rows: std::ops::Range<usize>, closes: usize) -> usize {
-        let need_ranges = closes.saturating_sub(1).max(self.period.saturating_sub(1));
-        let mut previous = None;
-        let mut ranges = 0;
-        for (index, row) in self.rows(rows).enumerate() {
-            if previous.is_some_and(|previous| self.range_at(row, previous)) {
-                ranges += 1;
-            }
-            if index + 1 >= closes && ranges >= need_ranges {
-                return row + 1;
-            }
-            previous = Some(row);
-        }
-        usize::MAX
-    }
-
-    /// Emit a bounded raw-coordinate representation in reverse order.
-    ///
-    /// Keep each participating range together with its immediate close witness.
-    /// A hole inside this range suffix can contain only omitted ranges. Such a
-    /// range has equal infinite high and low and remains omitted for every
-    /// preceding close. This makes the retained raw rows equivalent on replay.
-    pub fn frontier(
-        &self, rows: std::ops::Range<usize>, closes: usize, mut push: impl FnMut(usize),
-    ) {
-        let mut closes = closes;
-        let mut ranges = self.period.saturating_sub(1);
-        let mut newer = None;
-        let mut last = None;
-        let mut keep = |row| {
-            if last != Some(row) {
-                push(row);
-                last = Some(row);
-            }
-        };
-        for row in self.rows(rows).rev() {
-            let mut witness = false;
-            if ranges != 0 {
-                if let Some(newer) = newer.filter(|&newer| self.range_at(newer, row)) {
-                    keep(newer);
-                    ranges -= 1;
-                    witness = true;
-                }
-            }
-            if witness || closes != 0 {
-                keep(row);
-            }
-            closes = closes.saturating_sub(1);
-            if closes == 0 && ranges == 0 {
-                break;
-            }
-            newer = Some(row);
-        }
-    }
-}
-
 /// Calculate containment using the generated true range admitted for this row.
 pub(crate) fn ttm_squeeze_on_projected(
     [high, low, close]: [&[f64]; 3],
@@ -281,9 +189,9 @@ pub(crate) fn ttm_squeeze_on_projected(
         tr_bytes += selected_ranges.capacity() as u128 * size_of::<usize>() as u128;
     }
     let prices = |j: usize| raw_prices(selected_ranges.get(j).copied().unwrap_or(j));
-    let atr = kernels::sma_internal_pass(&tr, n, &workspace.with_resident(tr_bytes))?;
+    let atr = kernels::sma_internal_pass(&tr, n, workspace)?;
     let live = tr_bytes + atr.capacity() as u128 * 8;
-    let mut out = kernels::rolling_population_deviation(close, n, &workspace.with_resident(live))?;
+    let mut out = kernels::rolling_population_deviation(close, n, workspace)?;
     out[..n].fill(f64::NAN);
     let mut live = live + out.capacity() as u128 * 8;
     let spill = admit_wide_spill(n, workspace, live)?;
@@ -316,7 +224,9 @@ pub(crate) fn ttm_squeeze_on_projected(
             || (deviation_at_row < MOMENT_LOWEST && !flat_close.equal(i, n, close[i] + 0.0, |j| close[j]))
         {
             deviation.try_advance(i, n, len, &|j| close[j]).map_err(|_| memory())?;
-            deviation.try_population_std_wide().map_err(|_| memory())?
+            deviation.try_certified().map_err(|_| memory())?
+                .and_then(|sample| sample.variance_wide(0))
+                .expect("complete finite close window").sqrt()
         } else {
             Wide::of(deviation_at_row)
         };
@@ -359,15 +269,12 @@ fn squeeze_range_rings<'a, const N: usize>(
     period: usize,
     workspace: &AdmittedWorkspace,
     live: &mut u128,
-    spill: &volas_numeric::SpillBudget,
+    _spill: &volas_numeric::SpillBudget,
 ) -> volas_core::Result<&'a mut [SlidingWideSum; N]> {
     if rings.is_none() {
-        let admitted = workspace.with_resident(spill.live_bytes());
         let (allocated, bytes) =
-            admit_wide_rings::<N>(period, &admitted, *live, "ttm squeeze range recovery")?;
+            admit_wide_rings::<N>(period, workspace, *live, "ttm squeeze range recovery")?;
         *live += bytes;
-        spill.set_limit(workspace.remaining_for(period, *live)?)
-            .map_err(|_| crate::admission::spill_error(workspace, "ttm squeeze range recovery"))?;
         *rings = Some(allocated);
     }
     Ok(rings.as_mut().expect("admitted squeeze range"))
@@ -385,12 +292,12 @@ mod tests {
             -1073
         );
         let data = [min_sub, 3.0 * min_sub];
-        let budget = volas_core::MemoryBudget::with_cap(Some(0));
+        let budget = volas_core::MemoryBudget::with_cap(Some(80));
         let workspace = budget.workspace("inline variance");
         let spill = crate::admission::admit_wide_spill(2, &workspace, 0).unwrap();
         let mut variance = UnanchoredVariance::with_budget(&spill);
         variance.try_advance(1, 2, data.len(), &|i| data[i]).unwrap();
-        let sd = variance.try_population_std_wide().unwrap();
+        let sd = variance.try_certified().unwrap().and_then(|sample| sample.variance_wide(0)).unwrap().sqrt();
         assert_eq!(sd.value(), min_sub);
     }
 }

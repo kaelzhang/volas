@@ -71,8 +71,7 @@ pub(crate) fn macd_histogram_pass(
     if line.iter().any(|x| x.is_infinite()) {
         return macd_signal_scaled(close, line, fast, slow, signal, true, workspace);
     }
-    let line_bytes = line.capacity() as u128 * size_of::<f64>() as u128;
-    let sig = kernels::ema_seeded_in(&line, signal, &workspace.with_resident(line_bytes))?;
+    let sig = kernels::ema_seeded_in(&line, signal, workspace)?;
     for (x, s) in line.iter_mut().zip(sig) { *x -= s; }
     Ok(line)
 }

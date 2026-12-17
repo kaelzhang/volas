@@ -4,14 +4,15 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
-use crate::missing::WindowClass;
+use volas_core::missing::{CellFact, JointCellFact, joint_cell_fact};
 use crate::raw::exact_average::Numerator;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Column, DType, NanPolicy, Reduction, ReductionOptions, Result, Scalar, VolasError};
 use volas_numeric::exact::{Csum, SliceSum};
+use volas_numeric::moments::{Dispersion, FixedVariance};
 use volas_numeric::wide::Wide;
 use volas_numeric::window::{
-    PairStatistic, SlidingPairState, SlidingPowerState, UnanchoredVariance,
+    PairStatistic, SlidingPairState, SlidingPowerState,
 };
 
 #[derive(Clone, Copy)]
@@ -24,7 +25,7 @@ pub(super) enum SlidingObservation {
 struct Entry {
     row: usize,
     original: SlidingObservation,
-    class: WindowClass,
+    class: JointCellFact,
     x: f64,
     y: f64,
 }
@@ -41,89 +42,9 @@ enum Accumulator<'a> {
         exact: Numerator,
     },
     Extreme(VecDeque<(usize, Scalar)>),
-    Variance {
-        narrow: [Csum; 3],
-        recovery: RefCell<VarianceRecovery<'a>>,
-    },
+    Variance(FixedVariance),
     Pair(SlidingPairState<'a>, RefCell<DirectScratch<(f64, f64)>>),
     Power(SlidingPowerState<'a>, RefCell<DirectScratch<f64>>),
-}
-
-// Retain the scaled moment between consecutive reads. The old first entry
-// supplies the departing observation after the deque has removed it.
-struct VarianceRecovery<'a> {
-    moment: UnanchoredVariance<'a>,
-    spill: &'a volas_numeric::SpillBudget,
-    base: usize,
-    first: usize,
-    end: usize,
-    removed: Option<Entry>,
-}
-
-impl<'a> VarianceRecovery<'a> {
-    fn new(spill: &'a volas_numeric::SpillBudget) -> Self {
-        Self {
-            moment: UnanchoredVariance::with_budget(spill),
-            spill,
-            base: 0,
-            first: 0,
-            end: 0,
-            removed: None,
-        }
-    }
-
-    fn read(
-        &mut self,
-        rows: &VecDeque<Entry>,
-        borrowed: Option<(&Column, &[f64])>,
-        active: usize,
-        end: usize,
-        window: usize,
-        workspace: &AdmittedWorkspace,
-    ) -> Result<Wide> {
-        let first = end - active;
-        if self.end != end || self.first != first {
-            let continued = self.end.checked_add(1) == Some(end)
-                && first == self.base.max(end.saturating_sub(window))
-                && (self.first == first
-                    || self.first + 1 == first && (borrowed.is_some() || self.removed.is_some()));
-            if !continued {
-                self.moment = UnanchoredVariance::with_budget(self.spill);
-                self.base = first;
-            }
-            let base = self.base;
-            self.moment
-                .try_advance(end - base - 1, window, end - base, &|index| {
-                    let index = base + index;
-                    if let Some((col, data)) = borrowed {
-                        if col.is_valid(index) && data[index].is_finite() {
-                            data[index]
-                        } else {
-                            f64::NAN
-                        }
-                    } else {
-                        let entry = if index < first {
-                            self.removed
-                                .as_ref()
-                                .expect("the previous window supplies its departing entry")
-                        } else {
-                            &rows[index - first]
-                        };
-                        if entry.class == WindowClass::Finite {
-                            entry.x
-                        } else {
-                            f64::NAN
-                        }
-                    }
-                })
-                .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))?;
-            self.first = first;
-            self.end = end;
-        }
-        self.moment
-            .try_moment()
-            .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))
-    }
 }
 
 struct DirectScratch<T> {
@@ -173,32 +94,6 @@ impl<'a> SlidingReduction<'a> {
         ) && source.as_f64().is_some()
     }
 
-    pub(super) fn resident_bytes_for(reduction: Reduction, source: &Column, window: usize) -> u128 {
-        if Self::can_borrow(reduction, source) {
-            return 0;
-        }
-        Self::resident_bytes(reduction, window)
-    }
-
-    pub(super) fn resident_bytes(reduction: Reduction, window: usize) -> u128 {
-        let rows = window as u128 * size_of::<Entry>() as u128;
-        let scratch = match reduction {
-            Reduction::Min | Reduction::Max => {
-                window as u128 * size_of::<(usize, Scalar)>() as u128
-            }
-            Reduction::Cov { .. } | Reduction::Corr => {
-                window.min(super::moments::DIRECT_ROWS) as u128
-                    * 2
-                    * size_of::<(f64, f64)>() as u128
-            }
-            Reduction::Skew | Reduction::Kurt => {
-                window.min(super::moments::DIRECT_ROWS) as u128 * 2 * size_of::<f64>() as u128
-            }
-            _ => 0,
-        };
-        rows + scratch
-    }
-
     pub(super) fn workspace_bytes_for(reduction: Reduction, source: &Column, window: usize) -> u128 {
         if Self::can_borrow(reduction, source) {
             return 0;
@@ -217,10 +112,7 @@ impl<'a> SlidingReduction<'a> {
             Reduction::Cov { .. }
             | Reduction::Corr
             | Reduction::Skew
-            | Reduction::Kurt
-            | Reduction::Var { .. }
-            | Reduction::Std { .. }
-            | Reduction::Sem { .. } => {
+            | Reduction::Kurt => {
                 window.min(1024) as u128 * 64 * size_of::<Wide>() as u128
                     + window.min(super::moments::DIRECT_ROWS) as u128
                         * 2
@@ -302,10 +194,7 @@ impl<'a> SlidingReduction<'a> {
                 SlidingPowerState::with_budget(spill),
                 DirectScratch::new(window, workspace, resident)?,
             ),
-            _ => Accumulator::Variance {
-                narrow: [Csum::default(); 3],
-                recovery: RefCell::new(VarianceRecovery::new(spill)),
-            },
+            _ => Accumulator::Variance(FixedVariance::new()),
         };
         let result_dtype = match reduction {
             Reduction::Sum if integer(dtype) => DType::I64,
@@ -392,9 +281,6 @@ impl<'a> SlidingReduction<'a> {
         };
         self.update(entry, false)?;
         if self.borrowed.is_none() {
-            if let Accumulator::Variance { recovery, .. } = &mut self.accumulator {
-                recovery.get_mut().removed = Some(entry);
-            }
             self.rows.pop_front();
         }
         self.active -= 1;
@@ -411,13 +297,13 @@ impl<'a> SlidingReduction<'a> {
                 "sliding observation dtype differs from the request".into(),
             ));
         }
-        let class = WindowClass::joint(
-            std::iter::once(WindowClass::scalar(left)).chain(right.map(WindowClass::scalar)),
+        let class = joint_cell_fact(
+            std::iter::once(CellFact::of_scalar(left)).chain(right.map(CellFact::of_scalar)),
         );
-        if class == WindowClass::Nan && self.options.nan_policy == NanPolicy::Raise {
+        if class == JointCellFact::Nan && self.options.nan_policy == NanPolicy::Raise {
             return Err(crate::missing::nan_input_error_at_row(row));
         }
-        let (x, y) = if matches!(class, WindowClass::Finite)
+        let (x, y) = if matches!(class, JointCellFact::Finite)
             && !matches!(
                 &self.accumulator,
                 Accumulator::Integer(_) | Accumulator::Extreme(_)
@@ -446,9 +332,9 @@ impl<'a> SlidingReduction<'a> {
             super::tests::count_statistic_work(1);
             let count = |n: &mut usize| if entering { *n += 1 } else { *n -= 1 };
             match entry.class {
-                WindowClass::Gap => { count(&mut this.gaps); return Ok(()); }
-                WindowClass::Nan => {
-                    if entry.class.row(this.options.nan_policy) != crate::missing::KernelRow::Gap {
+                JointCellFact::Na => { count(&mut this.gaps); return Ok(()); }
+                JointCellFact::Nan => {
+                    if this.options.nan_policy != NanPolicy::Omit {
                         count(&mut this.present);
                         count(&mut this.nans);
                     }
@@ -456,9 +342,9 @@ impl<'a> SlidingReduction<'a> {
                 }
                 class => {
                     count(&mut this.present);
-                    if matches!(class, WindowClass::Positive | WindowClass::Mixed) { count(&mut this.positive); }
-                    if matches!(class, WindowClass::Negative | WindowClass::Mixed) { count(&mut this.negative); }
-                    if class != WindowClass::Finite && !matches!(&this.accumulator, Accumulator::Extreme(_)) {
+                    if matches!(class, JointCellFact::PositiveInfinity | JointCellFact::MixedInfinity) { count(&mut this.positive); }
+                    if matches!(class, JointCellFact::NegativeInfinity | JointCellFact::MixedInfinity) { count(&mut this.negative); }
+                    if class != JointCellFact::Finite && !matches!(&this.accumulator, Accumulator::Extreme(_)) {
                         return Ok(());
                     }
                 }
@@ -492,12 +378,7 @@ impl<'a> SlidingReduction<'a> {
                         queue.pop_front();
                     }
                 }
-                Accumulator::Variance { narrow, .. } => {
-                    for (total, term) in narrow.iter_mut().zip(volas_numeric::exact::square_terms(entry.x)) {
-                        total.add(sign * term);
-                    }
-                    if this.present == 0 { *narrow = [Csum::default(); 3]; }
-                }
+                Accumulator::Variance(moments) => moments.update(entry.x, entering),
                 Accumulator::Pair(sums, _) => sums
                     .try_update((entry.x, entry.y), entering, this.reduction == Reduction::Corr)
                     .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?,
@@ -559,7 +440,7 @@ impl<'a> SlidingReduction<'a> {
                     Scalar::F64(mean)
                 }
                 Accumulator::Extreme(queue) => queue.front().expect("an eligible window has an extremum").1,
-                Accumulator::Variance { narrow, recovery } => Scalar::F64(this.variance(narrow, recovery)?),
+                Accumulator::Variance(moments) => Scalar::F64(this.variance(moments)),
                 Accumulator::Pair(sums, scratch) => {
                     let statistic = match this.reduction {
                         Reduction::Cov { ddof } => PairStatistic::Covariance(ddof),
@@ -568,7 +449,7 @@ impl<'a> SlidingReduction<'a> {
                     let value = if this.rows.len() <= super::moments::DIRECT_ROWS {
                         let DirectScratch { values, .. } = &mut *scratch.borrow_mut();
                         values.clear();
-                        values.extend(this.rows.iter().filter(|entry| entry.class == WindowClass::Finite)
+                        values.extend(this.rows.iter().filter(|entry| entry.class == JointCellFact::Finite)
                             .map(|entry| (entry.x, entry.y)));
                         super::pair::direct_present(values, minimum, statistic, this.spill)
                             .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
@@ -583,7 +464,7 @@ impl<'a> SlidingReduction<'a> {
                     let value = if this.rows.len() <= super::moments::DIRECT_ROWS {
                         let DirectScratch { values, normalized } = &mut *scratch.borrow_mut();
                         values.clear();
-                        values.extend(this.rows.iter().filter(|entry| entry.class == WindowClass::Finite)
+                        values.extend(this.rows.iter().filter(|entry| entry.class == JointCellFact::Finite)
                             .map(|entry| entry.x));
                         if kurtosis {
                             super::moments::direct_present::<true>(values, normalized, minimum, this.spill)
@@ -605,27 +486,16 @@ impl<'a> SlidingReduction<'a> {
         current(self)
     }
 
-    fn variance(
-        &self,
-        narrow: &[Csum; 3],
-        recovery: &RefCell<VarianceRecovery<'a>>,
-    ) -> Result<f64> {
-        let ddof = match self.reduction {
-            Reduction::Var { ddof } | Reduction::Std { ddof } | Reduction::Sem { ddof } => ddof,
-            _ => unreachable!(),
+    fn variance(&self, moments: &FixedVariance) -> f64 {
+        let (ddof, kind) = match self.reduction {
+            Reduction::Var { ddof } => (ddof, Dispersion::Variance),
+            Reduction::Std { ddof } => (ddof, Dispersion::StandardDeviation),
+            Reduction::Sem { ddof } => (ddof, Dispersion::StandardError),
+            _ => unreachable!("variance reduction"),
         };
-        let degree = if matches!(self.reduction, Reduction::Var { .. }) { 2 } else { 1 };
-        crate::raw::kernels::read_variance_statistic(
-            narrow, self.present, ddof, degree,
-            &|value, count| match self.reduction {
-                Reduction::Sem { .. } => (value / count as f64).sqrt(),
-                Reduction::Std { .. } => value.sqrt(),
-                _ => value,
-            },
-            || recovery.borrow_mut().read(
-                &self.rows, self.borrowed, self.active, self.inserted, self.window, self.workspace,
-            ),
-        )
+        moments.readout(self.present)
+            .and_then(|sample| sample.project(ddof, kind))
+            .unwrap_or(f64::NAN)
     }
 
     fn float(&self, value: f64) -> Scalar {
@@ -708,16 +578,10 @@ fn compare(value: Scalar, old: Scalar) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use volas_core::{MaterializationPlan, MemoryBudget};
+    use volas_core::MemoryBudget;
 
     fn workspace() -> AdmittedWorkspace {
-        let mut plan = MaterializationPlan::new("sliding test workspace", 8);
-        let slot = plan.push_workspace(0, 65536);
-        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut plan = plan.admit(&mut _s).unwrap();
-        let space = plan.workspace(slot).unwrap();
-        plan.finish(); _s.commit();
-        space
+        MemoryBudget::host_default().workspace("sliding test workspace")
     }
 
     #[test]
@@ -784,14 +648,8 @@ mod tests {
     #[test]
     fn pair_and_power_respect_spill_budget() {
         let window = super::super::moments::DIRECT_ROWS + 4;
-        let mut plan = MaterializationPlan::new("tight spill workspace", window);
-        let needed = SlidingReduction::workspace_bytes(Reduction::Corr, window)
-            .max(SlidingReduction::workspace_bytes(Reduction::Kurt, window));
-        let slot = plan.push_workspace(0, needed);
-        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut admitted = plan.admit(&mut _s).unwrap();
-        let space = admitted.workspace(slot).unwrap();
-        admitted.finish(); _s.commit();
+        let budget = MemoryBudget::host_default();
+        let space = budget.workspace("tight spill workspace");
         let zero_spill = volas_numeric::SpillBudget::new(0);
         let options = ReductionOptions::default();
 

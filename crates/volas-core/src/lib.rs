@@ -13,11 +13,11 @@ extern crate self as volas_core;
 
 pub mod materialization;
 pub use materialization::{
-    admit_bytes, frame_shell_bytes, grow_hashset_in_budget,
+    admit_bytes, grow_hashset_in_budget,
     grow_hashset_with_base, grow_vec_with_base, hashmap_table_bytes, hashset_table_bytes,
     hashtable_bytes, repeat_rows, reserve_row_storage, reserve_rows,
-    AdmittedPlan, BudgetScope, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, MemoryReservation, PlanSlot, ReservationStage,
-    ShareKey, SharingMode, ValiditySpec, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
+    BudgetScope, MemoryBudget, MemoryReservation,
+    BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
 };
 pub mod column;
 pub mod dataframe;
@@ -45,17 +45,19 @@ pub use column::{
     plan_astype_unbuilt, text_cast_price,
     CastTarget, CellReplacement, ClipBound, DatetimeField, DatetimeName, DatetimeParseErrors,
     DatetimePredicate, na_storage_bytes, plan_column_op, sum_column_bytes,
+    MembershipInput, MembershipValue,
     TextCastCell, TextCastPrice,
     AdmittedColumnOps, ArithOp, BinOp, BoolOp, CmpOp, Column,
-    ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction, ColumnOpPlan,
-    ColumnView, CombineOp, FoldPlan, LosslessCast, Operand, OperandShape, RowGroups, Scalar,
+    ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction,
+    ColumnView, CombineOp, FoldPlan, Operand, OperandShape, RowGroups, Scalar,
     UnaryOp,
 };
 pub use column::{arith_f64, bitwise_dtype_error, compare_numeric, kleene, neg_numeric, plan_cast_unbuilt, CellKey, Placement, SortOptions};
 pub use column::reduce::{
-    reduce_bool_scalars, reduce_scalars, reduction_special, validate_quantile, BoolReduction, NumericFold,
-    QuantileInterpolation, Reduction, ReductionOptions,
+    reduce_bool_scalars, reduce_scalars, reduction_special, BoolReduction, NumericFold,
+    Reduction, ReductionOptions,
 };
+pub use volas_numeric::QuantileMethod;
 pub use column::selection::Replacement;
 pub use missing::{FloatFacts, FloatNaNMode, NanPolicy};
 pub use stats::RankMethod;
@@ -63,11 +65,11 @@ pub use numeric::{binary_supertype, f16_bits_to_f64, fits, Numeric};
 pub use validity::{Bitmap, BitmapView, Validity, ValidityBuilder};
 #[doc(hidden)]
 pub use datetime::{TextInstant, TextInstantCmp};
-pub use dataframe::{CellWrite, CellWrites, PreparedCellWrites, DataFrame, DuplicateKeep, FrameSlicePlan, SliceMode};
+pub use dataframe::{CellWrite, DataFrame, DuplicateKeep, FrameSlicePlan, SliceMode, StagedCellWrites};
 #[doc(hidden)]
 pub use dataframe::CompactReplacements;
 pub use dtype::DType;
-pub use error::{ErrorKind, IoFailure, Result, ValueConflict, VolasError};
+pub use error::{IoFailure, Result, VolasError};
 pub use index::{
     admit_rows, Index, IndexKind, IntBound, Label, NumericSlice, PeriodGranularity, PeriodRows,
     RangeLabels, SliceBound, MAX_ROWS,

@@ -3,6 +3,7 @@
 import copy
 import math
 import pickle
+import re
 
 import numpy as np
 import pytest
@@ -256,10 +257,9 @@ def test_exec_rejects_options_conflicting_with_the_cached_directive():
     np.testing.assert_array_equal(frame.exec("MA:2"), cached)
     np.testing.assert_array_equal(frame["ma:2"].to_numpy(), cached)
     _, (after,) = frame.__reduce__()
-    assert after["names"] == before["names"]
-    assert [(col["name"], col["options"]) for col in after["computed"]] == [
-        (col["name"], col["options"]) for col in before["computed"]
-    ]
+    assert after["version"] == before["version"] == 9
+    assert after["continuation"] == before["continuation"]
+    assert frame.columns == ["close", "ma:2"] and frame.is_computed("ma:2")
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
@@ -276,7 +276,44 @@ def test_masked_export_keeps_one_invalid_slot_and_its_shape(dtype):
     assert matrix.mask.tolist() == [[False, False], [True, False], [False, True]]
     assert math.isnan(matrix.data[2, 0])
     assert matrix.data[1, 0] is NA
-    assert frame._export_plan("to_masked_array") >= matrix.data.nbytes + matrix.mask.nbytes
+    assert matrix.data.nbytes > 0 and matrix.mask.nbytes == 3 * 2
+
+
+def test_masked_export_admits_data_and_mask_together(host_cap_library):
+    from test.host_cap import run_capped
+
+    rc, stdout, stderr, _, killed = run_capped("""
+        import numpy as np, pyarrow as pa, pytest
+
+        # Numeric float64 frame: data (8 bytes/row) + mask (1 byte/row) = 9 bytes/row.
+        n8 = cap // 8 - 1
+        arr = pa.array(np.arange(n8, dtype=np.float64), mask=np.arange(n8) % 7 == 3)
+        f8 = volas.DataFrame.from_arrow(pa.table({"x": arr}), copy=False)
+        with pytest.raises(MemoryError, match="physical memory"):
+            f8.to_masked_array()
+        n9 = cap // 9
+        f9 = volas.DataFrame.from_arrow(pa.table({"x": arr.slice(0, n9)}), copy=False)
+        out9 = f9.to_masked_array()
+        assert out9.shape == (n9, 1) and out9.data.nbytes + out9.mask.nbytes == 9 * n9
+
+        # Mixed frame (object dtype): pointers + mask (18 bytes/row) fit at cap // 20,
+        # but boxed cells exceed cap and must be refused; a smaller frame succeeds.
+        n_over = cap // 20
+        mixed_over = volas.DataFrame.from_arrow(pa.table({
+            "x": arr.slice(0, n_over),
+            "y": pa.array(np.arange(n_over, dtype=np.int64), mask=np.arange(n_over) % 5 == 1),
+        }), copy=False)
+        with pytest.raises(MemoryError, match="physical memory"):
+            mixed_over.to_masked_array()
+        n_fit = cap // 256
+        mixed_fit = volas.DataFrame.from_arrow(pa.table({
+            "x": arr.slice(0, n_fit),
+            "y": pa.array(np.arange(n_fit, dtype=np.int64), mask=np.arange(n_fit) % 5 == 1),
+        }), copy=False)
+        out_fit = mixed_fit.to_masked_array()
+        assert out_fit.shape == (n_fit, 2) and out_fit.dtype == np.dtype("object")
+    """, host_cap_library, pages=24)
+    assert not killed and rc == 0, (rc, stdout, stderr)
 
 
 def test_masked_export_never_leaks_invalid_integer_payload():
@@ -453,6 +490,7 @@ def test_pickle_rejects_a_missing_or_malformed_current_na_bitmap():
 
 
 def test_pickle_resumes_the_declared_nan_policy_and_clock():
+    # Per-column recursive_clock mismatch restore checks are pinned in crates/volas-directive/tests/restore_invariants_na_payload.rs.
     frame = DataFrame(
         {"close": [1.0, 3.0, float("nan"), NA, 7.0]},
         index=np.arange(5),
@@ -462,16 +500,13 @@ def test_pickle_resumes_the_declared_nan_policy_and_clock():
         ignore_na=False,
     )
     before = frame["ema:2"].to_masked_array()
-    resumed = pickle.loads(pickle.dumps(frame))
     load, (record,) = frame.__reduce__()
-    assert record["computed"][0]["options"] == {
-        "nan_policy": "omit", "recursive_clock": "positions", "window_clock": "observations",
-    }
-    for clock in ("invalid", "observations"):
-        corrupt = dict(record["computed"][0])
-        corrupt["options"] = {**corrupt["options"], "recursive_clock": clock}
-        with pytest.raises(ValueError):
-            load({**record, "computed": [corrupt]})
+    assert record["version"] == 9 and isinstance(record["continuation"], bytes)
+    cont = record["continuation"]
+    for bad_cont in (cont[:-1], cont + b"\x00", cont[:-1] + bytes([cont[-1] ^ 0x01])):
+        with pytest.raises(ValueError, match="invalid volas pickle: malformed live continuation record"):
+            load({**record, "continuation": bad_cont})
+    resumed = pickle.loads(pickle.dumps(frame))
     for owner in (frame, resumed):
         owner.append(DataFrame({"close": [9.0, NA, 11.0]}, index=np.arange(5, 8)))
     full = frame["ema:2"].to_masked_array()
@@ -514,12 +549,17 @@ def test_pickle_keeps_time_aggregation_options():
     frame = DataFrame({"volume": [1.0, float("nan"), 3.0]}, index=stamps)
     bars = frame.cumulate("5m", {"volume": "sum"}, nan_policy="omit", min_count=2)
     _, (record,) = bars.__reduce__()
-    state = record["time_frame"]
-    assert state["nan_policy"] == "omit" and state["skipna"] is True and state["min_count"] == 2
-    assert ["volume", "sum"] in [list(pair) for pair in state["by_name"]]
+    assert record["version"] == 9 and isinstance(record["continuation"], bytes)
     restored = pickle.loads(pickle.dumps(bars))
     assert restored["volume"].na_count() == bars["volume"].na_count()
     assert restored["volume"].iloc[0] is NA
+    assert restored.cumulate("5m", {"volume": "sum"}, nan_policy="omit", min_count=2).equals(restored)
+    with pytest.raises(ValueError, match="different cumulators"):
+        restored.cumulate("5m", {"volume": "sum"}, nan_policy="omit", min_count=1)
+    restored.append(DataFrame({"volume": [float("nan")]}, index=np.array(["2024-01-01T00:06"], dtype="datetime64[ns]")))
+    assert restored["volume"].iloc[1] is NA
+    restored.append(DataFrame({"volume": [4.0]}, index=np.array(["2024-01-01T00:07"], dtype="datetime64[ns]")))
+    assert restored["volume"].iloc[1] == 7.0
 
 
 def test_pickle_rejects_mismatched_aggregate_dtype_atomically():
@@ -529,12 +569,12 @@ def test_pickle_rejects_mismatched_aggregate_dtype_atomically():
     raw = DataFrame({"volume": [1.5, 2.5]}, index=stamps)
     bars = raw.cumulate("5m", {"volume": "count"})
     load, (record,) = bars.__reduce__()
-    (dtype, counts, mask), = record["columns"]
-    (raw_dtype, _, _), = record["time_frame"]["open"]["columns"]
-    assert dtype == "int64" and raw_dtype == "float64"
+    assert record["version"] == 9 and isinstance(record["continuation"], bytes)
+    (name, (dtype, counts, mask)), = record["columns"]
+    assert name == "volume" and dtype == "int64"
 
-    corrupt = {**record, "columns": [(raw_dtype, counts.astype(raw_dtype), mask)]}
-    with pytest.raises(ValueError, match="restored period state does not match its frame"):
+    corrupt = {**record, "columns": [(name, ("float64", counts.astype("float64"), mask))]}
+    with pytest.raises(ValueError, match='live continuation does not match the data for column "volume"'):
         load(corrupt)
 
     restored = load(record)
@@ -559,37 +599,55 @@ def test_pickle_keeps_the_ordered_raw_schema_of_an_empty_time_frame():
         {"volume": np.array([1.25], dtype="float32"), "trades": np.array([2], dtype="int32")},
         index=stamp,
     )
+    wide_int = DataFrame({"trades": [2**40]}, index=stamp)
     for frame in (bars, restored):
         _, (record,) = frame.__reduce__()
-        assert record["time_frame"]["raw_schema"] == [("volume", "float32"), ("trades", "int32")]
+        assert record["version"] == 9 and isinstance(record["continuation"], bytes)
         assert frame["volume"].dtype == frame["trades"].dtype == "int64"
         with pytest.raises(OverflowError, match="float32"):
             frame.append(wide)
+        with pytest.raises(OverflowError, match="int32"):
+            frame.append(wide_int)
         assert frame.shape == (0, 2)
 
         frame.append(fine)
         assert frame["volume"].dtype == frame["trades"].dtype == "int64"
         assert frame["volume"].to_list() == frame["trades"].to_list() == [1]
-        _, (record,) = frame.__reduce__()
-        assert "raw_schema" not in record["time_frame"]
+        after_restore = pickle.loads(pickle.dumps(frame))
+        assert after_restore["volume"].to_list() == after_restore["trades"].to_list() == [1]
 
 
-def test_pickle_rejects_an_empty_time_frame_without_raw_schema():
+def test_pickle_rejects_empty_time_frame_without_continuation():
+    # Empty time-frame raw_schema absence check is pinned in crates/volas-time/tests/forming_bar_restore_invariants.rs.
     load, (record,) = empty_count_frame().__reduce__()
-    record["time_frame"].pop("raw_schema", None)
-    with pytest.raises(ValueError, match='no "raw_schema" entry'):
-        load(record)
+    assert record["version"] == 9 and isinstance(record["continuation"], bytes)
+    without = {k: v for k, v in record.items() if k != "continuation"}
+    with pytest.raises(ValueError, match="invalid record fields"):
+        load(without)
+    with pytest.raises(ValueError, match='no "continuation" entry'):
+        load({**without, "raw_schema": []})
+    with pytest.raises(ValueError, match="invalid volas pickle: unsupported live continuation format"):
+        load({**record, "continuation": b""})
 
 
-@pytest.mark.parametrize("schema", [
-    [("trades", "int32"), ("volume", "float32")],
-    [("volume", "unknown"), ("trades", "int32")],
+@pytest.mark.parametrize(("case", "mutate", "pattern"), [
+    (
+        "reordered",
+        lambda cols: [cols[1], cols[0]],
+        r'live continuation does not match the data for column "trades"',
+    ),
+    (
+        "unknown_dtype",
+        lambda cols: [("volume", ("unknown", cols[0][1][1], cols[0][1][2])), cols[1]],
+        r"unknown column dtype",
+    ),
 ])
-def test_pickle_rejects_invalid_empty_time_frame_raw_schema(schema):
+def test_pickle_rejects_mismatched_empty_time_frame_columns(case, mutate, pattern):
+    # Empty time-frame invalid raw_schema checks are pinned in crates/volas-time/tests/forming_bar_restore_invariants.rs.
     load, (record,) = empty_count_frame().__reduce__()
-    record["time_frame"]["raw_schema"] = schema
-    with pytest.raises(ValueError, match="raw_schema"):
-        load(record)
+    assert record["version"] == 9 and isinstance(record["continuation"], bytes)
+    with pytest.raises(ValueError, match=pattern):
+        load({**record, "columns": mutate(record["columns"])})
 
 
 def assert_pickle_series_bits(actual, expected):
@@ -606,56 +664,22 @@ def test_pickle_raw_warmup_keeps_native_columns_and_resumes(directive):
     close = series_of([1.0, NA, 3.0, 4.0, 5.0], dtype="float32")
     frame = DataFrame({"close": close})
     frame[directive]
-    load, (whole,) = frame.__reduce__()
     start = 2
-    column, = whole["computed"]
-    generation = next(source for lo, hi, source in whole["source_history"] if lo <= start - 1 < hi)
-    dtype, values, mask = whole["columns"][0]
-    raw = [("close", (dtype, values[:start], mask[:start]))] if directive == "ema:4" else []
-    checkpoint = {
-        "kind": "raw",
-        "binding": {
-            "key": column["binding_key"],
-            "options": column["options"],
-            "source": generation,
-            "history_start": 0,
-            "covered": (0, start),
-            "phase": "closed",
-        },
-        "columns": raw,
-    }
-    held = []
-    for dtype, values, mask in whole["columns"]:
-        tail_mask = None if mask is None or not mask[start:].any() else mask[start:]
-        held.append((dtype, values[start:], tail_mask))
-    record = {
-        **whole,
-        "origin": start,
-        "index": {**whole["index"], "start": start, "len": len(close) - start},
-        "columns": held,
-        "computed": [{
-            **column, "valid_rows": len(close) - start, "state": None,
-            "state_before_last": None, "checkpoint": checkpoint, "lost": None,
-        }],
-    }
-    restored = pickle.loads(pickle.dumps(load(record)))
+    sliced = frame.iloc[start:]
+    load, (record,) = sliced.__reduce__()
+    assert record["version"] == 9 and isinstance(record["continuation"], bytes)
+    restored = pickle.loads(pickle.dumps(sliced))
     _, (saved,) = restored.__reduce__()
-    point = saved["computed"][0]["checkpoint"]
-    assert point["kind"] == "raw" and point["binding"] == checkpoint["binding"]
-    if raw:
-        (name, (dtype, values, mask)), = point["columns"]
-        assert name == "close" and dtype == "float32" and values.dtype == np.dtype(dtype)
-        assert mask.tolist() == [False, True]
-        for bad_payload in (
-            ("float64", values.astype("float64"), mask),
-            (dtype, values, mask[:-1]),
-            (dtype, values, np.zeros_like(mask)),
-        ):
-            bad = {**checkpoint, "columns": [("close", bad_payload)]}
-            with pytest.raises(ValueError):
-                load({**record, "computed": [{**record["computed"][0], "checkpoint": bad}]})
-    else:
-        assert point["columns"] == []
+    assert saved["continuation"] == record["continuation"]
+    (col_name, (dtype, values, mask)), *others = record["columns"]
+    assert col_name == "close" and dtype == "float32" and values.dtype == np.dtype(dtype)
+    for bad_payload in (
+        ("float64", values.astype("float64"), mask),
+        (dtype, values, np.zeros(len(values) - 1, dtype=bool)),
+        (dtype, values, np.zeros(len(values), dtype=bool)),
+    ):
+        with pytest.raises(ValueError):
+            load({**record, "columns": [("close", bad_payload), *others]})
 
     suffix = DataFrame({"close": series_of([6.0, NA, 8.0], dtype="float32")})
     for owner in (frame, restored):
@@ -671,47 +695,14 @@ def test_pickle_bound_endpoints_preserve_words_and_continue_after_same_label_wri
         assert math.isnan(last_ema)
     else:
         assert last_ema == 3.5
-    load, (record,) = frame.__reduce__()
-    assert (record["format"], record["version"]) == ("volas", 8)
-    (cached,) = record["computed"]
-    forming = cached["state"]
-    closed = cached["state_before_last"]
-    assert forming["binding"]["phase"] == "forming" and forming["binding"]["covered"] == (0, 5)
-    assert closed["binding"]["phase"] == "closed" and closed["binding"]["covered"] == (0, 4)
-    for endpoint in (forming, closed):
-        binding = endpoint["binding"]
-        at = binding["covered"][1] - 1
-        assert binding["key"] == cached["binding_key"]
-        assert binding["source"] == next(source for lo, hi, source in record["source_history"] if lo <= at < hi)
+    _, (record,) = frame.__reduce__()
+    assert (record["format"], record["version"]) == ("volas", 9)
+    assert isinstance(record["continuation"], bytes)
 
-    # The slice has only the forming endpoint visible. Its closed endpoint is a
-    # checkpoint ending immediately before the retained row.
-    point = {"kind": "state", "binding": closed["binding"], "state": closed["words"]}
-    kept = [
-        (dtype, values[-1:], None if mask is None or not mask[-1] else mask[-1:])
-        for dtype, values, mask in record["columns"]
-    ]
-    retained = {
-        **record,
-        "origin": 4,
-        "index": {"kind": "range", "name": None, "start": 4, "len": 1},
-        "columns": kept,
-        "computed": [{
-            **cached, "valid_rows": 1, "state_before_last": None, "checkpoint": point,
-        }],
-    }
     restored = pickle.loads(pickle.dumps(frame))
-    sliced = pickle.loads(pickle.dumps(load(retained)))
+    sliced = pickle.loads(pickle.dumps(frame.iloc[4:]))
     _, (again,) = restored.__reduce__()
-    assert again["source_history"] == record["source_history"]
-    for field in ("state", "state_before_last"):
-        out = again["computed"][0][field]
-        assert out["binding"] == cached[field]["binding"]
-        assert out["words"].tobytes() == cached[field]["words"].tobytes()
-    _, (retained_again,) = sliced.__reduce__()
-    saved = retained_again["computed"][0]["checkpoint"]
-    assert saved["kind"] == "state" and saved["binding"] == point["binding"]
-    assert saved["state"].tobytes() == point["state"].tobytes()
+    assert again["continuation"] == record["continuation"]
     assert_pickle_series_bits(sliced["ema:3"], frame["ema:3"].iloc[4:])
     assert_pickle_series_bits(restored["ema:3"], frame["ema:3"])
 
@@ -735,32 +726,19 @@ def test_pickle_ring_words_are_bit_exact_in_strided_and_swapped_arrays():
     )
     frame[directive]
     load, (record,) = frame.__reduce__()
-    (cached,) = record["computed"]
-    changed = dict(cached)
-    for field in ("state", "state_before_last"):
-        endpoint = cached[field]
-        words = endpoint["words"]
-        assert words.ndim == 1 and words.dtype == np.dtype("float64")
-        backing = np.empty(words.size * 2, dtype=words.dtype.newbyteorder("S"))
-        strided = backing[::2]
-        strided.view(np.dtype("uint64").newbyteorder("S"))[:] = words.view("uint64")
-        changed[field] = {**endpoint, "words": strided}
-    # The 40-slot input ring ends with two packed validity words. Slot 10
-    # is NA and the final word uses only eight bits.
-    words = changed["state"]["words"]
-    assert words[-2:].tolist() == [0xFFFFFBFF, 0xFF]
-    assert nan_bits in cached["state"]["words"].view("uint64")
-    for offset, bit in ((-2, 1 << 10), (-1, 1 << 8)):
-        original = words[offset]
-        words[offset] = original + bit
-        with pytest.raises(ValueError):
-            load({**record, "computed": [changed]})
-        words[offset] = original
+    assert record["version"] == 9 and isinstance(record["continuation"], bytes)
+    rebuilt = []
+    for name, (dtype, col_values, mask) in record["columns"]:
+        if dtype == "float64":
+            backing = np.empty(col_values.size * 2, dtype=col_values.dtype.newbyteorder("S"))
+            strided = backing[::2]
+            strided.view(np.dtype("uint64").newbyteorder("S"))[:] = col_values.view("uint64")
+            col_values = strided
+        rebuilt.append((name, (dtype, col_values, mask)))
 
-    restored = load({**record, "computed": [changed]})
+    restored = load({**record, "columns": rebuilt})
     _, (again,) = restored.__reduce__()
-    for field in ("state", "state_before_last"):
-        assert again["computed"][0][field]["words"].tobytes() == cached[field]["words"].tobytes()
+    assert again["continuation"] == record["continuation"]
     assert_pickle_series_bits(restored[directive], frame[directive])
 
     suffix = DataFrame({"close": np.arange(57.0, 103.0)}, index=np.arange(56, 102))
@@ -775,55 +753,27 @@ def test_pickle_rejects_invalid_source_binding_and_words_without_publishing():
     frame = DataFrame({"close": [1.0, 2.0, 3.0, 4.0, 5.0]})
     baseline = frame[directive].to_list()
     load, (record,) = frame.__reduce__()
-    (cached,) = record["computed"]
-    state = cached["state"]
-    binding = state["binding"]
-    start, end = binding["covered"]
-    hi, lo, sequence = binding["source"]
+    assert (record["format"], record["version"]) == ("volas", 9)
+    assert isinstance(record["continuation"], bytes)
 
-    (_, close, mask), *others = record["columns"]
+    (name, (_, close, mask)), *others = record["columns"]
     replacements = [
         {"version": 7},
-        {"version": 9},
+        {"version": 8},
         {"format": "unknown"},
-        {"source_history": []},
-        {"source_history": record["source_history"] * 2},
-        {"source_history": [(0, end, (hi, lo, sequence + 1))]},
-        {"columns": [("float32", close.astype("float32"), mask), *others]},
+        {"continuation": b""},
+        {"continuation": b"BADMAGIC"},
+        {"continuation": record["continuation"][:-1]},
+        {"continuation": record["continuation"] + b"\x00"},
+        {"columns": [(name, ("float32", close.astype("float32"), mask)), *others]},
     ]
     for replacement in replacements:
         with pytest.raises(ValueError):
             load({**record, **replacement})
-    without_history = dict(record)
-    del without_history["source_history"]
+    without_continuation = dict(record)
+    del without_continuation["continuation"]
     with pytest.raises(ValueError):
-        load(without_history)
-
-    alternate = {**binding["options"], "nan_policy": "omit"}
-    corrupt_columns = [
-        {**cached, "binding_key": "another directive"},
-        {**cached, "options": alternate},
-        {**cached, "state": {"words": state["words"]}},
-        {**cached, "state": cached["state_before_last"], "state_before_last": None},
-        {**cached, "state_before_last": state},
-    ]
-    for changes in (
-        {"source": (hi, lo, sequence + 1)},
-        {"source": (hi, lo, 0)},
-        {"options": alternate},
-        {"history_start": start + 1},
-        {"covered": (start, end - 1), "phase": "closed"},
-        {"covered": (start, end + 1)},
-        {"phase": "closed"},
-    ):
-        corrupt_columns.append({**cached, "state": {**state, "binding": {**binding, **changes}}})
-    words = state["words"].copy()
-    words[0] = np.nan
-    for bad in (words, state["words"][:-1], state["words"].astype("float32"), state["words"][None, :]):
-        corrupt_columns.append({**cached, "state": {**state, "words": bad}})
-    for corrupt in corrupt_columns:
-        with pytest.raises(ValueError):
-            load({**record, "computed": [corrupt]})
+        load(without_continuation)
 
     assert frame[directive].to_list() == baseline
     assert load(record)[directive].to_list() == baseline
@@ -838,37 +788,44 @@ def test_pickle_rejects_invalid_source_binding_and_words_without_publishing():
     np.testing.assert_array_equal(restored_stale[directive].to_numpy(), restored_stale.exec(directive))
 
 
-@pytest.mark.parametrize("channel", ["words", "mask"])
-def test_pickle_rechecks_payload_changed_during_late_preflight(channel):
+@pytest.mark.parametrize("channel", ["values", "mask"])
+def test_pickle_rejects_mutated_column_payload_and_disallows_list_callbacks(channel):
+    # Internal continuation words late-preflight check is pinned in crates/volas-directive/tests/restore_invariants_na_payload.rs.
     directive = "ema:3"
     frame = DataFrame({"close": [1.0, NA, 3.0, 4.0]}, window=12, max_lookback=[directive])
     expected = frame[directive].to_list()
     load, (record,) = frame.__reduce__()
-    (cached,) = record["computed"]
-    damaged = dict(record)
-    if channel == "words":
-        state = cached["state"]
-        payload = state["words"].copy()
-        replacement = np.nan
-        damaged["computed"] = [{**cached, "state": {**state, "words": payload}}]
-    else:
-        (dtype, values, mask), *others = record["columns"]
-        payload = mask.copy()
-        replacement = False
-        damaged["columns"] = [(dtype, values, payload), *others]
-    mutated = False
+    assert record["version"] == 9 and isinstance(record["continuation"], bytes)
+    (name, (dtype, values, mask)), *others = record["columns"]
+    vals_copy = values.copy()
+    mask_copy = mask.copy()
 
+    # Exact-list admission blocks Python callback subclasses from mutating column buffers mid-unpickle.
     class ChangePayload(list):
         def __iter__(self):
-            nonlocal mutated
-            payload.fill(replacement)
-            mutated = True
+            if channel == "values":
+                vals_copy.fill(np.nan)
+            else:
+                mask_copy.fill(False)
             return super().__iter__()
 
-    damaged["window"] = {
-        **record["window"], "declared": ChangePayload(record["window"]["declared"]),
-    }
-    with pytest.raises(ValueError):
-        load(damaged)
-    assert mutated
-    assert load(record)[directive].to_list() == frame[directive].to_list() == expected
+    with pytest.raises(TypeError, match=re.escape("invalid volas pickle: columns must be a list")):
+        load({**record, "columns": ChangePayload([(name, (dtype, vals_copy, mask_copy)), *others])})
+
+    # Direct mutation of the mutable column array or mask is rejected against the v9 shell/continuation.
+    if channel == "values":
+        vals_copy[0] = np.nan
+        pattern = r'live continuation does not match the data for column "close"'
+    else:
+        mask_copy.fill(False)
+        pattern = r"a dense column must omit its NA bitmap"
+    with pytest.raises(ValueError, match=pattern):
+        load({**record, "columns": [(name, (dtype, vals_copy, mask_copy)), *others]})
+
+    # Restored frame is independent of post-unpickle mutations to the caller's input arrays.
+    live_vals = values.copy()
+    live_mask = mask.copy()
+    restored = load({**record, "columns": [(name, (dtype, live_vals, live_mask)), *others]})
+    live_vals.fill(999.0)
+    live_mask.fill(True)
+    assert restored[directive].to_list() == frame[directive].to_list() == expected

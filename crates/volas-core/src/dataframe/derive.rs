@@ -4,94 +4,39 @@
 use std::collections::HashMap;
 use crate::index::SharedIndex;
 
-use crate::column::Column;
+use crate::buffer::StorageCharge;
+use crate::column::{Column, MembershipInput};
 use crate::error::{Result, VolasError};
-use crate::index::{Index, IndexKind};
+use crate::index::{Index, IndexKind, RowStride};
 use crate::materialization::MemoryBudget;
 
 use super::{admit_layout, DataFrame};
 
-fn gather_columns_lower_bytes(columns: &[Column], rows: usize) -> u128 {
-    columns.iter().fold(0u128, |bytes, col| {
-        let layout = crate::column::selection::storage(col.dtype(), rows, col.has_missing(), 0);
-        bytes.saturating_add(layout.bytes())
-    })
-}
-
-/// An owned frame slice bound to the input and the planned allocations.
+/// An owned frame slice bound to the input range.
 pub struct FrameSlicePlan<'a> {
     source: &'a DataFrame,
-    storage: SliceStorage<'a>,
+    start: usize,
+    end: usize,
 }
 
 impl FrameSlicePlan<'_> {
-    /// Copy the admitted slice as a new table with the given index metadata.
+    /// Copy the slice as a new table with the given index metadata on `budget`.
     pub fn execute(
         self,
-        admitted: &mut crate::AdmittedPlan,
         name: Option<String>,
         tz: crate::Tz,
+        budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        let (columns, index) = self.storage.execute(admitted)?;
-        self.source
-            .same_schema(columns, SharedIndex::try_new(index.with_name(name).with_tz(tz))?)
-    }
-}
-
-pub(super) fn slice_columns_kind(width: usize) -> crate::BufferKind {
-    crate::BufferKind::RawWords { count: width, elem_bytes: size_of::<Column>() }
-}
-
-struct SliceStorage<'a> {
-    columns: &'a [Column],
-    index: &'a Index,
-    start: usize,
-    end: usize,
-    column_slots: crate::PlanSlot,
-    index_slot: crate::PlanSlot,
-    vector_slot: crate::PlanSlot,
-}
-
-impl<'a> SliceStorage<'a> {
-    fn new(
-        columns: &'a [Column],
-        index: &'a Index,
-        start: usize,
-        end: usize,
-        mat: &mut crate::MaterializationPlan,
-    ) -> Self {
-        use crate::{Lifetime::Persistent, SharingMode::Owned};
-        let index_slot = mat.push(index.slice_buffer_kind(start, end), Owned, Persistent);
-        let vector_slot = mat.push(slice_columns_kind(columns.len()), Owned, Persistent);
-        let column_slots = mat.next_slot();
-        for col in columns {
-            mat.push(col.slice_buffer_kind(start, end, 0), Owned, Persistent);
-        }
-        Self {
-            columns,
-            index,
-            start,
-            end,
-            column_slots,
-            index_slot,
-            vector_slot,
-        }
-    }
-
-    fn execute(self, admitted: &mut crate::AdmittedPlan) -> Result<(Vec<Column>, Index)> {
-        let mut columns = admitted.alloc_vec(self.vector_slot, self.columns.len())?;
-        for (i, col) in self.columns.iter().enumerate() {
-            columns.push(col.slice_admitted(
-                self.start,
-                self.end,
-                admitted,
-                self.column_slots.offset(i),
-            )?);
-        }
-        let index =
-            self.index
-                .try_slice_admitted(self.start, self.end, admitted, self.index_slot)?;
-        Ok((columns, index))
+        let mut scope = budget.scope();
+        let (columns, columns_owner, index) = self
+            .source
+            .slice_columns_and_index_in(&self.source.columns, self.start, self.end, &mut scope)?;
+        let index = SharedIndex::try_new_in(index.with_name(name).with_tz(tz), &mut scope)?;
+        let mut frame = self.source.same_schema(columns, index)?;
+        frame.columns_charge = StorageCharge::owned(columns_owner);
+        frame.admit_schema_in(&mut scope)?;
+        scope.commit();
+        Ok(frame)
     }
 }
 
@@ -108,6 +53,8 @@ impl DataFrame {
         Ok(DataFrame {
             names: self.names.clone(),
             name_to_idx: self.name_to_idx.clone(),
+            schema_charge: self.schema_charge.clone(),
+            columns_charge: crate::buffer::StorageCharge::default(),
             columns,
             index,
             height,
@@ -164,14 +111,22 @@ impl DataFrame {
         start: usize,
         end: usize,
         workspace: &crate::materialization::AdmittedWorkspace,
-        resident: u128,
+        _resident: u128,
     ) -> Result<(DataFrame, u128)> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        let mut budget = workspace.sub_budget(end - start, resident)?;
-        let ((columns, index), bytes) = budget
-            .measure_committed(|b| self.slice_columns_in_budget(&self.columns, start, end, b))?;
-        let frame = self.same_schema(columns, SharedIndex::try_new(index)?)?;
+        let mut columns = workspace.with_role("frame columns").vec(self.columns.len())?;
+        let mut bytes = 0u128;
+        for col in &self.columns {
+            let sliced = col.slice_workspace(start, end, workspace)?;
+            bytes = bytes.saturating_add(sliced.allocated_bytes());
+            columns.try_push(sliced, workspace)?;
+        }
+        let index = self.index.try_slice_workspace(start, end, workspace)?;
+        bytes = bytes.saturating_add(index.allocated_bytes());
+        let (columns, owner) = columns.into_parts();
+        let mut frame = self.same_schema(columns, SharedIndex::try_new(index)?)?;
+        frame.columns_charge = StorageCharge::owned(owner);
         Ok((frame, bytes))
     }
 
@@ -181,40 +136,40 @@ impl DataFrame {
         start: usize,
         end: usize,
     ) -> Result<(Vec<Column>, Index)> {
-        self.slice_columns_in_budget(columns, start, end, &mut MemoryBudget::host_default())
-    }
-
-    fn slice_columns_in_budget(
-        &self,
-        columns: &[Column],
-        start: usize,
-        end: usize,
-        budget: &mut MemoryBudget,
-    ) -> Result<(Vec<Column>, Index)> {
-        let mut mat = crate::MaterializationPlan::new("frame slice bytes", end - start);
-        let plan = SliceStorage::new(columns, &self.index, start, end, &mut mat);
+        let mut budget = MemoryBudget::host_default();
         let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope)?;
-        let (columns, index) = plan.execute(&mut admitted)?;
-        admitted.finish();
+        let (columns, _owner, index) = self.slice_columns_and_index_in(columns, start, end, &mut scope)?;
         scope.commit();
         Ok((columns, index))
     }
 
-    /// Plan an owned slice inside a larger materialization.
+    pub(super) fn slice_columns_and_index_in(
+        &self,
+        columns: &[Column],
+        start: usize,
+        end: usize,
+        scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<(Vec<Column>, crate::materialization::AllocationOwner, Index)> {
+        let workspace = scope.workspace("frame slice bytes");
+        let mut out = workspace.with_role("frame columns").vec(columns.len())?;
+        for col in columns {
+            out.try_push(col.slice_in(start, end, scope)?, &workspace)?;
+        }
+        let index = self.index.try_slice_in(start, end, scope)?;
+        let (columns, owner) = out.into_parts();
+        Ok((columns, owner, index))
+    }
+
+    /// Plan an owned slice for budgeted execution.
     #[doc(hidden)]
     pub fn plan_owned_slice<'a>(
         &'a self,
         start: usize,
         end: usize,
-        mat: &mut crate::MaterializationPlan,
     ) -> FrameSlicePlan<'a> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        FrameSlicePlan {
-            source: self,
-            storage: SliceStorage::new(&self.columns, &self.index, start, end, mat),
-        }
+        FrameSlicePlan { source: self, start, end }
     }
 
     // --- selections of rows by position --------------------------------------------------
@@ -224,38 +179,22 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn take_data_stride_in_budget(
         &self,
-        stride: crate::index::RowStride,
-        budget: &mut MemoryBudget,
-    ) -> Result<DataFrame> {
-        stride.check(self.height)?;
-        let count = stride.iter().len();
-        let role = "gathered frame bytes";
-        if let Some(index) = self.strided_index_without_label_storage(stride)? {
-            let columns = self.columns();
-            budget.check_transient(count, gather_columns_lower_bytes(columns, count), role)?;
-            let mut mat = crate::MaterializationPlan::new(role, count);
-            let first_slot = plan_gather_columns(columns, stride.iter(), &mut mat)?;
-            let mut scope = budget.scope();
-            let vector_slot = mat.push(slice_columns_kind(columns.len()), crate::SharingMode::Owned, crate::Lifetime::Persistent);
-            let mut admitted = mat.admit(&mut scope)?;
-            let out = gather_columns_admitted(columns, stride.iter(), &mut admitted, first_slot, vector_slot)?;
-            admitted.finish();
-            let frame = self.settle_gather(out, index, scope)?;
-            Ok(frame)
+        rows: RowStride, budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        rows.check(self.height)?;
+        let mut scope = budget.scope();
+        let frame = if let Some(index) = self.strided_index_without_label_storage(rows)? {
+            self.gather_funded(rows.iter(), index, &mut scope)?
         } else {
-            let mut scope = budget.scope();
-            scope.charge_persistent(count, count as u128 * size_of::<usize>() as u128, "gather positions")?;
-            let mut positions = Vec::new();
-            crate::materialization::reserve_row_storage(count, "gather positions", |count| {
-                positions.try_reserve_exact(count)
-            })?;
-            positions.extend(stride.iter());
-            scope.mark_transient();
-            let frame = self.take_in_budget(&positions, &mut scope)?;
-            drop(positions);
-            scope.commit();
-            Ok(frame)
-        }
+            let workspace = scope.workspace("gather positions");
+            let mut positions = workspace.vec(rows.iter().len())?;
+            for row in rows.iter() {
+                positions.try_push(row, &workspace)?;
+            }
+            self.take_in_budget(positions.as_slice(), &mut scope)?
+        };
+        scope.commit();
+        Ok(frame)
     }
 
     // If the selected step does not fit i64, the label buffer must be
@@ -275,53 +214,41 @@ impl DataFrame {
     }
 
     #[doc(hidden)]
-    pub fn take_in_budget(&self, positions: &[usize], budget: &mut MemoryBudget) -> Result<DataFrame> {
-        self.index.validate_take(positions, budget)?;
-        let columns = self.columns();
-        let role = "gathered frame bytes";
-        let count = positions.len();
-        let labels = self
-            .index
-            .take_layout_for_count(count)
-            .buffer_kind()
-            .bytes();
-        budget.check_transient(
-            count,
-            labels.saturating_add(gather_columns_lower_bytes(columns, count)),
-            role,
-        )?;
-        let labels = self.index.take_layout(positions.iter().copied());
-        let index_kind = labels.buffer_kind();
-        let mut mat = crate::MaterializationPlan::new(role, count);
-        let index_slot = mat.push(
-            index_kind,
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-        let first_slot = plan_gather_columns(columns, positions.iter().copied(), &mut mat)?;
-        let vector_slot = mat.push(slice_columns_kind(columns.len()), crate::SharingMode::Owned, crate::Lifetime::Persistent);
+    pub fn take_in_budget(&self, rows: &[usize], budget: &mut MemoryBudget) -> Result<Self> {
+        self.index.validate_take(rows, budget)?;
         let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope)?;
-        let index = Index::take_prepriced_admitted(positions, labels, &mut admitted, index_slot)?;
-        let out = gather_columns_admitted(columns, positions.iter().copied(), &mut admitted, first_slot, vector_slot)?;
-        admitted.finish();
-        self.settle_gather(out, index, scope)
+        let index = self.index.gather_funded(rows.iter().copied(), &mut scope)?;
+        let frame = self.gather_funded(rows.iter().copied(), index, &mut scope)?;
+        scope.commit();
+        Ok(frame)
     }
 
-    fn settle_gather(
-        &self, columns: Vec<Column>, index: Index, mut scope: crate::BudgetScope<'_>,
-    ) -> Result<DataFrame> {
-        let bytes = Self::allocated_storage_bytes_in_budget(&columns, Some(&index), &mut scope)?;
-        let frame = self.same_schema(columns, SharedIndex::try_new(index)?)?;
-        scope.commit_net(frame.height(), bytes, "gathered frame bytes")?;
+    fn gather_funded(
+        &self, rows: impl ExactSizeIterator<Item = usize> + Clone, index: Index,
+        scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<Self> {
+        let directory = (self.width() as u128).saturating_mul(size_of::<Column>() as u128);
+        let col_bytes = self.columns.iter().fold(0u128, |sum, column| {
+            sum.saturating_add(column.gather_output_bytes(rows.clone()))
+        });
+        scope.check_transient(rows.len(), col_bytes.saturating_add(directory), "selected frame columns")?;
+        let workspace = scope.workspace("selected frame columns");
+        let mut columns = workspace.vec(self.width())?;
+        for column in &self.columns {
+            columns.try_push(column.gather_funded(rows.clone(), scope)?, &workspace)?;
+        }
+        let index = SharedIndex::try_new_in(index, scope)?;
+        let (columns, owner) = columns.into_parts();
+        let mut frame = self.same_schema(columns, index)?;
+        frame.columns_charge = crate::buffer::StorageCharge::owned(owner);
+        frame.admit_storage_in(scope)?;
         Ok(frame)
     }
 
     // --- column projections ----------------------------------------------------------------
 
     /// Build a new frame over this frame's column names and index holding freshly
-    /// transformed or cast `columns`. Retires the shared `names` schema identity
-    /// because column dtypes may differ from `self`.
+    /// transformed or cast `columns`.
     #[doc(hidden)]
     pub fn derive_new_series_columns(&self, columns: Vec<Column>) -> Result<DataFrame> {
         if columns.len() != self.names.len() {
@@ -341,22 +268,7 @@ impl DataFrame {
             }
             admit_layout(n, c)?;
         }
-        let mut budget = MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        self.derive_cast_schema(columns, &mut scope)
-    }
-
-    fn derive_cast_schema(&self, columns: Vec<Column>, scope: &mut crate::BudgetScope<'_>) -> Result<DataFrame> {
-        let df = DataFrame {
-            names: self.copy_names_owner(scope)?,
-            name_to_idx: self.name_to_idx.clone(),
-            columns,
-            index: self.index.clone(),
-            height: self.height,
-        };
-        #[cfg(debug_assertions)]
-        df.debug_check();
-        Ok(df)
+        self.same_schema(columns, self.index.clone())
     }
 
     /// Select columns `names`, in that order, over all rows.
@@ -369,35 +281,70 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn project_in_budget(
         &self, names: &[String], start: usize, end: usize, budget: &mut MemoryBudget,
-    ) -> Result<DataFrame> {
+    ) -> Result<Self> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
+        let mut scope = budget.scope();
         if names == self.names() {
-            return self.slice_rows_in_budget(start, end, crate::SliceMode::ReadOnly, budget);
+            if start == 0 && end == self.height {
+                let frame = self.try_clone_in_budget(&mut scope)?;
+                scope.commit();
+                return Ok(frame);
+            }
+            let index = self.index.slice_funded(start, end, &mut scope)?;
+            let frame = self.gather_funded(start..end, index, &mut scope)?;
+            scope.commit();
+            return Ok(frame);
         }
         Self::validate_schema_names(names.iter().map(String::as_str), |name| {
             self.require_column_pos(name).map(drop)
-        }, budget)?;
-        let mut scope = budget.scope();
-        let mut descriptors = scope.scope();
-        descriptors.charge_persistent(names.len(), slice_columns_kind(names.len()).bytes(), "projected frame columns")?;
-        let mut selected = crate::reserve_rows(names.len(), "projected frame columns")?;
-        selected.extend(names.iter().map(|name| self.columns[self.name_to_idx[name]].clone()));
-        let (columns, index) = if start == 0 && end == self.height {
-            descriptors.commit();
-            (selected, self.index.clone())
+        }, &scope)?;
+        let whole = start == 0 && end == self.height;
+        let workspace = scope.workspace("projected frame columns");
+        let mut columns = workspace.vec(names.len())?;
+        for name in names {
+            let column = &self.columns[self.name_to_idx[name]];
+            let selected = if whole { column.clone() } else { column.gather_funded(start..end, &mut scope)? };
+            columns.try_push(selected, &workspace)?;
+        }
+        let index = if whole {
+            self.index.clone()
         } else {
-            descriptors.mark_transient();
-            let (columns, index) = self.slice_columns_in_budget(&selected, start, end, &mut descriptors)?;
-            descriptors.charge_persistent(end - start, Self::index_holder_bytes(), "frame shared index")?;
-            drop(selected);
-            descriptors.commit();
-            (columns, SharedIndex::try_new(index)?)
+            let index = self.index.slice_funded(start, end, &mut scope)?;
+            SharedIndex::try_new_in(index, &mut scope)?
         };
+        let (columns, owner) = columns.into_parts();
         let copied = Self::fund_names(names.len(), names.iter().map(String::as_str), &mut scope)?;
-        let result = Self::assemble_schema(copied, columns, index, end - start, &mut scope)?;
+        let mut frame = Self::assemble_schema(copied, columns, index, end - start, &mut scope)?;
+        frame.columns_charge = crate::buffer::StorageCharge::owned(owner);
+        frame.admit_storage_in(&mut scope)?;
         scope.commit();
-        Ok(result)
+        Ok(frame)
+    }
+
+    pub fn isin_many(
+        &self, candidates: &[MembershipInput<'_>], budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        let mut scope = budget.scope();
+        let mut lookups: [_; crate::DType::ALL.len()] = std::array::from_fn(|_| None);
+        let workspace = scope.workspace("membership result columns");
+        let mut columns = workspace.vec(self.width())?;
+        for column in &self.columns {
+            let dtype = column.dtype();
+            let index = crate::DType::ALL.iter().position(|&value| value == dtype).expect("canonical dtype");
+            let probes = &mut lookups[index];
+            if probes.is_none() {
+                *probes = Some(crate::column::Membership::new(dtype, candidates, &mut scope)?);
+            }
+            let output = probes.as_ref().expect("dtype probes").apply(column, &mut scope)?;
+            columns.try_push(output, &workspace)?;
+        }
+        let (columns, owner) = columns.into_parts();
+        let mut frame = self.same_schema(columns, self.index.clone())?;
+        frame.columns_charge = StorageCharge::owned(owner);
+        frame.admit_storage_in(&mut scope)?;
+        scope.commit();
+        Ok(frame)
     }
 
     /// Remove the named columns, ignoring absent names.
@@ -430,10 +377,15 @@ impl DataFrame {
         Self::validate_schema_names(renamed.clone(), |_| Ok(()), budget)?;
         let mut scope = budget.scope();
         let names = Self::fund_names(self.width(), renamed, &mut scope)?;
-        scope.charge_persistent(self.width(), slice_columns_kind(self.width()).bytes(), "renamed frame columns")?;
-        let mut columns = crate::reserve_rows(self.width(), "renamed frame columns")?;
-        columns.extend(self.columns.iter().cloned());
-        let frame = Self::assemble_schema(names, columns, self.index.clone(), self.height(), &mut scope)?;
+        let workspace = scope.workspace("renamed frame columns");
+        let mut columns = workspace.vec(self.width())?;
+        for column in &self.columns {
+            columns.try_push(column.clone(), &workspace)?;
+        }
+        let (columns, owner) = columns.into_parts();
+        let mut frame = Self::assemble_schema(names, columns, self.index.clone(), self.height(), &mut scope)?;
+        frame.columns_charge = StorageCharge::owned(owner);
+        frame.admit_storage_in(&mut scope)?;
         scope.commit();
         Ok(frame)
     }
@@ -479,35 +431,34 @@ impl DataFrame {
     ) -> Result<DataFrame> {
         self.validate_cast_positions(targets, budget)?;
         let mut retained = 0u128;
-        let mut scratch = 0;
+        let mut scratch = 0u128;
+        let mut last: Option<(crate::column::ColumnIdentity, crate::DType, crate::column::ColumnOpAction)> = None;
         for &(pos, target) in targets {
-            let col = &self.columns()[pos];
-            let layout = crate::column::plan::cast_lower_bound(col, target)?;
-            retained = retained.saturating_add(layout.persistent_bytes());
-            scratch = scratch.max(layout.transient_bytes());
+            target.check(self.columns[pos].dtype())?;
+            let id = self.columns[pos].storage_identity();
+            let action = match last {
+                Some((prev_id, prev_dtype, prev_action))
+                    if prev_id == id && prev_dtype == target.dtype() =>
+                {
+                    prev_action
+                }
+                _ => {
+                    let act = target.action(&self.columns[pos])?;
+                    last = Some((id, target.dtype(), act));
+                    act
+                }
+            };
+            retained = retained.saturating_add(action.persistent_bytes());
+            scratch = scratch.max(action.transient_bytes());
+            budget.check_transient(self.height(), retained.saturating_add(scratch), "cast columns")?;
         }
-        let role = "cast frame bytes";
-        budget.check_transient(self.height(), retained.saturating_add(scratch), role)?;
-        let plan = crate::ColumnOpPlan::for_astype(self.columns(), targets, 0, role);
         let mut scope = budget.scope();
-        scope.charge_persistent(self.width(), slice_columns_kind(self.width()).bytes(), role)?;
-        let mut columns = crate::reserve_rows(self.width(), "cast frame columns")?;
-        if targets.is_empty() {
-            let frame = self.clone_into_vec(columns);
-            scope.commit();
-            return Ok(frame);
+        let mut result = self.try_clone_in_budget(&mut scope)?;
+        for &(pos, target) in targets {
+            result.columns[pos] = self.columns[pos].astype_in_budget(target, &mut scope)?;
         }
-        columns.extend(self.columns().iter().cloned());
-        let mut admitted = plan.admit(&mut scope)?;
-        for (idx, &(pos, target)) in targets.iter().enumerate() {
-            let out = columns[pos].cast_to(target, &scope)?;
-            admitted.record_output(idx, &columns[pos], &out);
-            columns[pos] = out;
-        }
-        admitted.finish();
-        let frame = self.derive_cast_schema(columns, &mut scope)?;
         scope.commit();
-        Ok(frame)
+        Ok(result)
     }
 
     /// Apply one column operation to every column after admitting `op`'s planned
@@ -529,7 +480,7 @@ impl DataFrame {
             scratch = scratch.max(lower.transient_bytes());
         }
         budget.check_transient(self.height(), retained.saturating_add(scratch), role)?;
-        let plan = crate::ColumnOpPlan::for_columns(self.columns(), op, role);
+        let plan = crate::column::ColumnOpPlan::for_columns(self.columns(), op, role);
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope)?;
         let mut columns = Vec::with_capacity(self.width());
@@ -550,44 +501,51 @@ impl DataFrame {
     /// Linearly interpolate every numeric column under one `budget`.
     #[doc(hidden)]
     pub fn interpolate_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<DataFrame> {
-        let plan = crate::ColumnOpPlan::for_columns(
-            self.columns(),
-            crate::ColumnOp::Interpolate,
-            "interpolated frame bytes",
-        );
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut cols = Vec::with_capacity(self.width());
-        for (pos, col) in self.columns().iter().enumerate() {
-            let slot = admitted.slot(pos);
-            cols.push(col.interpolate_admitted(admitted.plan_mut(), slot, &scope)?);
+        let workspace = scope.workspace("interpolated frame bytes");
+        let mut cols = workspace.vec(self.width())?;
+        for col in self.columns() {
+            cols.try_push(col.interpolate(&mut scope)?, &workspace)?;
         }
-        admitted.finish();
+        let (cols, owner) = cols.into_parts();
+        let mut frame = self.same_schema(cols, self.index.clone())?;
+        frame.columns_charge = StorageCharge::owned(owner);
+        frame.admit_schema_in(&mut scope)?;
+        self.index.admit_storage_in(&mut scope)?;
         scope.commit();
-        self.same_schema(cols, self.index.clone())
+        Ok(frame)
     }
 
     /// Move column `name` into the row index on the caller's budget.
     #[doc(hidden)]
-    pub fn set_index_in_budget(&self, name: &str, budget: &mut MemoryBudget) -> Result<DataFrame> {
+    pub fn set_index_in_budget(&self, name: &str, budget: &mut MemoryBudget) -> Result<Self> {
         let pos = self.require_column_pos(name)?;
         let labels = &self.columns[pos];
-        // The index constructor checks labels while the widened buffer is live.
-        // Retain that buffer's debit through the rest of this derivation.
+        labels.dtype().check_label()?;
         let mut scope = budget.scope();
-        let index = Index::from_column_tz_in_budget(labels, crate::tz::Tz::Naive, &scope)?;
-        if labels.dtype() == crate::DType::I32 {
-            scope.charge_persistent(self.height, index.allocated_bytes(), "integer index labels")?;
-        }
-        scope.charge_persistent(self.height, Self::index_holder_bytes() + name.len() as u128, "frame index storage")?;
-        let index = SharedIndex::try_new(index.with_name(Some(Self::copy_name(name)?)))?;
         let width = self.width() - 1;
         let names = Self::fund_names(width, self.names.iter().enumerate()
             .filter(|&(i, _)| i != pos).map(|(_, name)| name.as_str()), &mut scope)?;
-        scope.charge_persistent(width, slice_columns_kind(width).bytes(), "set_index frame columns")?;
-        let mut columns = crate::reserve_rows(width, "set_index frame columns")?;
-        columns.extend(self.columns.iter().enumerate().filter(|&(i, _)| i != pos).map(|(_, col)| col.clone()));
-        let frame = Self::assemble_schema(names, columns, index, self.height, &mut scope)?;
+        let index_name_workspace = scope.workspace("index name");
+        let index_name_storage = index_name_workspace.reserve(1, name.len() as u128)?;
+        let index_name = Self::copy_name(name)?;
+        let labels = if labels.dtype() == crate::DType::I32 {
+            let widened = labels.convert_lossless(crate::DType::I64, &mut scope)?;
+            Index::from_column_tz_in_budget(&widened, crate::Tz::Naive, &scope)?
+        } else {
+            Index::from_column_tz_in_budget(labels, crate::Tz::Naive, &scope)?
+        };
+        let index = SharedIndex::try_new_in(labels.with_name(Some(index_name)), &mut scope)?;
+        drop(index_name_storage);
+        let workspace = scope.workspace("set_index frame columns");
+        let mut columns = workspace.vec(width)?;
+        for (i, column) in self.columns.iter().enumerate() {
+            if i != pos { columns.try_push(column.clone(), &workspace)?; }
+        }
+        let (columns, owner) = columns.into_parts();
+        let mut frame = Self::assemble_schema(names, columns, index, self.height, &mut scope)?;
+        frame.columns_charge = crate::buffer::StorageCharge::owned(owner);
+        frame.admit_storage_in(&mut scope)?;
         scope.commit();
         Ok(frame)
     }
@@ -615,31 +573,32 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn reset_index_in_budget(
         &self, label: Option<&str>, budget: &mut MemoryBudget,
-    ) -> Result<DataFrame> {
-        let mut scope = budget.scope();
-        let (mut names, mut columns) = self.data_parts();
+    ) -> Result<Self> {
         if let Some(label) = label {
             if self.has_column(label) {
                 return Err(VolasError::Value(format!(
                     "reset_index: column name {label:?} already exists (would duplicate)"
                 )));
             }
-            names.insert(0, label.to_string());
-            columns.insert(0, self.index.to_column_in_budget(&mut scope)?);
         }
-        let result = DataFrame::new_series(
-            names,
-            columns,
-            Index::new(
-                None,
-                crate::IndexKind::Range {
-                    start: 0,
-                    len: self.height,
-                },
-            )?,
-        )?;
+        let mut scope = budget.scope();
+        let width = self.width() + usize::from(label.is_some());
+        let names = Self::fund_names(width, label.into_iter().chain(self.names.iter().map(String::as_str)), &mut scope)?;
+        let workspace = scope.workspace("reset_index frame columns");
+        let mut columns = workspace.vec(width)?;
+        if label.is_some() {
+            columns.try_push(self.index.to_column_in_budget(&mut scope)?, &workspace)?;
+        }
+        for column in &self.columns {
+            columns.try_push(column.clone(), &workspace)?;
+        }
+        let index = SharedIndex::try_new_in(Index::positional(self.height)?, &mut scope)?;
+        let (columns, owner) = columns.into_parts();
+        let mut frame = Self::assemble_schema(names, columns, index, self.height, &mut scope)?;
+        frame.columns_charge = crate::buffer::StorageCharge::owned(owner);
+        frame.admit_storage_in(&mut scope)?;
         scope.commit();
-        Ok(result)
+        Ok(frame)
     }
 
     /// Change the DatetimeIndex's **display / matching** timezone without moving any
@@ -676,41 +635,4 @@ impl DataFrame {
         let (names, columns) = self.data_parts();
         DataFrame::new_series(names, columns, index)
     }
-}
-
-fn plan_gather_columns(
-    columns: &[Column],
-    positions: impl ExactSizeIterator<Item = usize> + Clone,
-    mat: &mut crate::MaterializationPlan,
-) -> Result<crate::PlanSlot> {
-    let mut cache: [Option<(crate::ColumnIdentity, crate::BufferKind)>; 4] = [None; 4];
-    let mut next_cache = 0usize;
-    let first_slot = mat.next_slot();
-    for col in columns {
-        let id = col.storage_identity();
-        let kind = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == id) {
-            *cached
-        } else {
-            let computed = col.gather_buffer_kind(positions.clone(), 0, 0)?;
-            cache[next_cache] = Some((id, computed));
-            next_cache = (next_cache + 1) & 3;
-            computed
-        };
-        mat.push(kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
-    }
-    Ok(first_slot)
-}
-
-fn gather_columns_admitted(
-    columns: &[Column],
-    positions: impl ExactSizeIterator<Item = usize> + Clone,
-    admitted: &mut crate::AdmittedPlan,
-    first_slot: crate::PlanSlot,
-    vector_slot: crate::PlanSlot,
-) -> Result<Vec<Column>> {
-    let mut output = admitted.alloc_vec(vector_slot, columns.len())?;
-    for (i, column) in columns.iter().enumerate() {
-        output.push(column.gather_admitted(positions.clone(), 0, 0, admitted, first_slot.offset(i))?);
-    }
-    Ok(output)
 }

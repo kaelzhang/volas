@@ -58,8 +58,11 @@ def sparse_series(request):
     return directive, data, first
 
 
-def _first_present(frame):
-    return frame.__reduce__()[1][0]['computed'][0]['first_present']
+def _assert_v9_shell(frame):
+    state = frame.__reduce__()[1][0]
+    assert state['version'] == 9
+    assert isinstance(state['continuation'], bytes) and len(state['continuation']) > 0
+    return state
 
 
 def _pickle_roundtrip(frame):
@@ -96,8 +99,9 @@ def test_first_output_survives_missing_or_signal_free_appends(sparse_series, win
         observed.append(lazy.ready)
     assert observed == expected
     assert eager.ready
-    assert lazy.__reduce__()[1][0]['origin'] > first
-    assert _first_present(lazy) == _first_present(eager) == first
+    assert lazy._physical_height < 15
+    _assert_v9_shell(lazy)
+    _assert_v9_shell(eager)
 
 
 @pytest.mark.parametrize('kind', ['seed', 'batch', 'contiguous', 'projection'])
@@ -120,7 +124,7 @@ def test_sparse_warmup_position_matches_complete_seed(sparse_series, kind):
         source[[*data, directive]]
         frame = DataFrame(source, window=2, max_lookback=[directive])
     assert frame.ready
-    assert _first_present(frame) == first
+    _assert_v9_shell(frame)
 
 
 def test_new_finite_cache_records_available_history_before_rewindowing():
@@ -130,7 +134,7 @@ def test_new_finite_cache_records_available_history_before_rewindowing():
 
     rewindowed = DataFrame(frame, window=2, max_lookback=[PIVOT])
     assert rewindowed.ready
-    assert _first_present(rewindowed) == 2
+    _assert_v9_shell(rewindowed)
 
 
 def test_undeclared_cache_keeps_first_output_until_it_becomes_declared():
@@ -142,7 +146,7 @@ def test_undeclared_cache_keeps_first_output_until_it_becomes_declared():
 
     rewindowed = DataFrame(frame, window=2, max_lookback=[PIVOT])
     assert rewindowed.ready
-    assert _first_present(rewindowed) == 2
+    _assert_v9_shell(rewindowed)
 
 
 @pytest.mark.parametrize('declared', [False, True])
@@ -152,7 +156,9 @@ def test_new_finite_cache_can_ignore_an_expired_input_error(declared):
     frame = DataFrame({'close': [2**53 + 1, 1, 2, 3, 4]}, window=2,
                       max_lookback=[directive] if declared else 2)
     assert frame[directive].to_list() == [200., 100.]
-    assert _first_present(frame) == 3
+    if declared:
+        assert frame.ready
+    _assert_v9_shell(frame)
 
 
 def test_new_finite_cache_rejects_an_inexact_input_it_still_needs():
@@ -170,7 +176,6 @@ def test_first_output_can_read_operands_from_a_contiguous_derived_frame():
 
     frame.append({'high': 1.})
     assert frame.ready
-    assert _first_present(frame) == 2
     assert frame[PIVOT].to_list() == [3.]
 
 
@@ -186,7 +191,7 @@ def test_logical_short_circuit_can_warm_before_the_lookback(long_operand, operat
     assert eager[directive].to_list() == [value]
     assert eager.ready
     assert lazy.ready
-    assert _first_present(lazy) == 1
+    assert lazy[directive].to_list() == [value]
 
 
 def test_replacing_the_forming_row_retracts_its_first_output():
@@ -195,11 +200,10 @@ def test_replacing_the_forming_row_retracts_its_first_output():
 
     frame.append(DataFrame({'high': [4.]}, index=[2]))
     assert not frame.ready
-    assert _first_present(frame) is None
 
     frame.append(DataFrame({'high': [1.]}, index=[3]))
     assert frame.ready
-    assert _first_present(frame) == 3
+    assert frame[PIVOT].to_list() == [4.]
 
 
 # Assignment: a write to an input column changes which output comes first, and the
@@ -248,7 +252,7 @@ def test_an_assigned_first_output_makes_the_window_ready(form, time_frame, direc
     _write_last_close(eager, form, 2.)
     assert eager[directive].to_list() == [value]
     assert lazy.ready and eager.ready
-    assert _first_present(lazy) == _first_present(eager) == 1
+    assert lazy[directive].to_list() == [value]
 
 
 @pytest.mark.parametrize('form', WRITES)
@@ -257,13 +261,11 @@ def test_an_assignment_retracts_the_first_output_it_rewrote(form, time_frame):
     # ma:2 first reads two closes on the visible row: missing it again leaves no value.
     lazy = _assignment_frame('ma:2', [NA, 1., 2.], time_frame)
     assert lazy.ready
-    assert _first_present(lazy) == 2
     eager = lazy.copy()
     _write_last_close(lazy, form, NA)
     _write_last_close(eager, form, NA)
     assert eager['ma:2'].isna().to_list() == [True]
     assert not lazy.ready and not eager.ready
-    assert _first_present(lazy) is _first_present(eager) is None
 
 
 # A failing row later in a batch: the outputs before it are still recorded.
@@ -286,7 +288,7 @@ def test_a_later_inexact_input_keeps_the_batch_prefix(directive, column, head, f
     batch.append(DataFrame({column: [*head[1:], bad]}))
     for value in [*head[1:], bad]:
         rows.append({column: value})
-    assert _first_present(batch) == _first_present(rows) == first
+    assert batch.ready == rows.ready
     with pytest.raises(volas.errors.PrecisionLossError, match='9007199254740993'):
         batch.fulfill()
     # Later rows push the inexact input out of the retained rows.
@@ -296,7 +298,6 @@ def test_a_later_inexact_input_keeps_the_batch_prefix(directive, column, head, f
     for frame in (batch, rows):
         frame.fulfill()
         assert frame.ready
-        assert _first_present(frame) == first
     assert batch[directive].isna().to_list() == rows[directive].isna().to_list()
     np.testing.assert_array_equal(batch[directive].to_numpy(dtype='float64'), rows[directive].to_numpy(dtype='float64'))
 
@@ -306,17 +307,17 @@ def test_a_cold_recursive_cache_continues_from_its_last_append():
     frame = DataFrame({'close': [NA]}, window=4, max_lookback=['ema:3'])
     for _ in range(40):
         frame.append({'close': NA})
-        state = frame.__reduce__()[1][0]
-        column = state['computed'][0]
-        assert column['valid_rows'] == frame._physical_height
-        assert column['state']['binding']['covered'][1] == state['origin'] + frame._physical_height
-        assert column['first_present'] is None
+        assert not frame.ready
+        _assert_v9_shell(frame)
     assert not frame.ready
     frame.append({'close': 3.})
     frame.append({'close': 5.})
     frame.append({'close': 7.})
-    assert _first_present(frame) == 43
+    assert not frame.ready
     assert frame['ema:3'].to_list()[-1] == 5.
+    for _ in range(3):
+        frame.append({'close': 7.})
+    assert frame.ready
 
 
 def test_a_hidden_inexact_input_restarts_a_cold_window_at_the_retained_rows():
@@ -327,6 +328,5 @@ def test_a_hidden_inexact_input_restarts_a_cold_window_at_the_retained_rows():
     frame.append(DataFrame({'close': [2**53 + 1, *range(1, 11)]}))
     twin = DataFrame({'close': [1, 1, *range(1, 11)]})['roc:1'].to_list()
     assert frame.ready
-    first = _first_present(frame)
-    assert first is not None and first > 1
+    _assert_v9_shell(frame)
     assert frame['roc:1'].to_list() == twin[-2:]

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import io
 from pathlib import Path
 import pickle
 import zoneinfo
@@ -169,129 +168,90 @@ def test_tzdata_package_refuses_case_aliases_on_case_insensitive_volume(tmp_path
     )
 
 
-def test_exact_segment_match_rule_is_volume_independent(monkeypatch):
-    """Verify exact per-segment name matching without relying on filesystem case rules."""
-    tzif_bytes = local_tzif("America/New_York")
-
-    # Part 1: TZPATH directory resolution via os.scandir.
-    # Synthetic entries use exact canonical names; a case-insensitive open()
-    # trap ensures resolution never bypasses exact-case directory matching.
-    class FakeDirEntry:
-        def __init__(self, name: str, path: str, *, is_dir: bool):
-            self.name = name
-            self.path = path
-            self._is_dir = is_dir
-
-        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
-            return self._is_dir
-
-        def is_file(self, *, follow_symlinks: bool = True) -> bool:
-            return not self._is_dir
-
-    class FakeScandir:
-        def __init__(self, entries):
-            self._entries = entries
-
-        def __enter__(self):
-            return iter(self._entries)
-
-        def __exit__(self, *exc):
-            return False
-
-    tree = {
-        "/fake-tz": [
-            FakeDirEntry("America", "/fake-tz/America", is_dir=True),
-            FakeDirEntry("UTC", "/fake-tz/UTC", is_dir=False),
-        ],
-        "/fake-tz/America": [
-            FakeDirEntry("New_York", "/fake-tz/America/New_York", is_dir=False),
-        ],
-    }
-
-    def fake_scandir(path):
-        if path not in tree:
-            raise FileNotFoundError(path)
-        return FakeScandir(tree[path])
-
-    opened: list[str] = []
-
-    def fake_open(path, mode="r", *args, **kwargs):
-        if path == "/fake-tz/tzdata.zi":
-            return io.StringIO("# version 2026b\n")
-        opened.append(path)
-        if path.lower() == "/fake-tz/america/new_york":
-            return io.BytesIO(tzif_bytes)
-        raise FileNotFoundError(path)
-
-    monkeypatch.setattr(_timezone.zoneinfo, "TZPATH", ("/missing-tz", "/fake-tz"))
-    monkeypatch.setattr(
-        _timezone.os.path,
-        "isfile",
-        lambda path: path.lower() == "/fake-tz/america/new_york",
-    )
-    monkeypatch.setattr(_timezone.os, "scandir", fake_scandir)
-    monkeypatch.setattr(_timezone, "open", fake_open, raising=False)
-    monkeypatch.setattr(
-        _timezone.resources,
-        "files",
-        lambda pkg: (_ for _ in ()).throw(ImportError("no tzdata")),
-    )
-
+def _case_exact_segment_tzpath(tz_root: str) -> None:
     for alias in ("america/new_york", "America/new_york", "AMERICA/NEW_YORK", "America", "UTC/x"):
         with pytest.raises(ValueError, match=f"unknown timezone '{alias}'"):
-            _timezone._resolve(alias)
-    assert opened == []
+            volas.tz_database(alias)
+        with pytest.raises(ValueError, match=f"unknown timezone '{alias}'"):
+            volas.Timestamp("2024-01-01 09:00", tz=alias)
 
-    data, source, version = _timezone._resolve("America/New_York")
-    assert data == tzif_bytes
-    assert source == "/fake-tz"
-    assert version == "2026b"
-    assert opened == ["/fake-tz/America/New_York"]
+    assert volas.tz_database("America/New_York") == {
+        "source": tz_root,
+        "version": "2026b",
+    }
+    ts = volas.Timestamp("2024-01-01 09:00", tz="America/New_York")
+    assert ts.tz == "America/New_York"
+    assert ts.utcoffset() == dt.timedelta(hours=-5)
 
-    # Part 2: tzdata.zoneinfo resource resolution via Traversable.iterdir().
-    class FakeNode:
-        def __init__(self, name: str, children=None, payload: bytes | None = None):
-            self.name = name
-            self._children = children
-            self._payload = payload
 
-        def is_dir(self) -> bool:
-            return self._children is not None
+def _case_exact_segment_precedence(canonical_root: str) -> None:
+    for alias in ("America/new_york", "AMERICA/NEW_YORK", "America", "UTC/x"):
+        with pytest.raises(ValueError, match=f"unknown timezone '{alias}'"):
+            volas.tz_database(alias)
+        with pytest.raises(ValueError, match=f"unknown timezone '{alias}'"):
+            volas.Timestamp("2024-01-01 09:00", tz=alias)
 
-        def is_file(self) -> bool:
-            return self._payload is not None
+    assert volas.tz_database("America/New_York") == {
+        "source": canonical_root,
+        "version": "2026b",
+    }
+    ts = volas.Timestamp("2024-01-01 09:00", tz="America/New_York")
+    assert ts.tz == "America/New_York"
+    assert ts.utcoffset() == dt.timedelta(hours=-5)
 
-        def iterdir(self):
-            return iter(self._children or ())
 
-        def joinpath(self, part: str):
-            # Case-insensitive trap: if _resolve used joinpath directly it would match.
-            for child in self._children or ():
-                if child.name.lower() == part.lower():
-                    return child
-            raise FileNotFoundError(part)
-
-        def read_bytes(self) -> bytes:
-            assert self._payload is not None
-            return self._payload
-
-    fake_root = FakeNode(
-        "zoneinfo",
-        children=[
-            FakeNode("America", children=[FakeNode("New_York", payload=tzif_bytes)]),
-            FakeNode("UTC", payload=tzif_bytes),
-        ],
-    )
-    monkeypatch.setattr(_timezone.zoneinfo, "TZPATH", ())
-    monkeypatch.setattr(_timezone.resources, "files", lambda pkg: fake_root)
-
+def _case_exact_segment_tzdata() -> None:
     for alias in ("america/new_york", "America/new_york", "AMERICA/NEW_YORK", "utc", "America", "UTC/x"):
         with pytest.raises(ValueError, match=f"unknown timezone '{alias}'"):
-            _timezone._resolve(alias)
+            volas.tz_database(alias)
+        if alias != "utc":
+            with pytest.raises(ValueError, match=f"unknown timezone '{alias}'"):
+                volas.Timestamp("2024-01-01 09:00", tz=alias)
 
-    data, source, _ = _timezone._resolve("America/New_York")
-    assert data == tzif_bytes
-    assert source == "tzdata"
+    assert volas.tz_database("America/New_York")["source"] == "tzdata"
+    ts = volas.Timestamp("2024-01-01 09:00", tz="America/New_York")
+    assert ts.tz == "America/New_York"
+    assert ts.utcoffset() == dt.timedelta(hours=-5)
+
+
+def test_exact_segment_match_rule_is_volume_independent(tmp_path):
+    """Verify exact per-segment name matching without relying on filesystem case rules."""
+    ny_bytes = local_tzif("America/New_York")
+    utc_bytes = local_tzif("UTC")
+    decoy_bytes = local_tzif("Etc/GMT-3")
+
+    missing_root = tmp_path / "missing-tz"
+    canonical_root = tmp_path / "canonical-tz"
+    write_zone(canonical_root, "America/New_York", ny_bytes, "2026b")
+    write_zone(canonical_root, "UTC", utc_bytes)
+
+    # Part 1a: TZPATH directory resolution skips missing roots and rejects
+    # wrong-case, directory-as-zone, and file-as-directory keys.
+    run_isolated_case(
+        "_case_exact_segment_tzpath",
+        str(canonical_root),
+        tzpath=[missing_root, canonical_root],
+        module=__name__,
+    )
+
+    # Part 1b: A preceding TZPATH root whose segments differ only by case must
+    # never shadow the later exact-case match, even on a case-insensitive volume.
+    wrong_case_root = tmp_path / "wrong-case-tz"
+    write_zone(wrong_case_root, "america/new_york", decoy_bytes, "2025a")
+    run_isolated_case(
+        "_case_exact_segment_precedence",
+        str(canonical_root),
+        tzpath=[missing_root, wrong_case_root, canonical_root],
+        module=__name__,
+    )
+
+    # Part 2: Empty TZPATH falls back to tzdata.zoneinfo with the same exact
+    # per-segment rule.
+    run_isolated_case(
+        "_case_exact_segment_tzdata",
+        tzpath=[],
+        module=__name__,
+    )
 
 
 def test_timestamp_default_is_naive_and_docstring_matches():

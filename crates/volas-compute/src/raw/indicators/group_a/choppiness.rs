@@ -103,20 +103,14 @@ fn chop_finish_wide(
 mod tests {
     use super::*;
     use volas_core::{MemoryBudget, VolasError};
-    use volas_core::materialization::MaterializationPlan;
 
     #[test]
     fn chop_with_workspace_admits_sum_output() {
         let high = [12.0; 16];
         let low = [10.0; 16];
         let close = [11.0; 16];
-        let mut budget = MemoryBudget::with_cap(Some(64));
-        let mut plan = MaterializationPlan::new("chop test", high.len());
-        let scratch = plan.push_workspace(0, 64);
-        let mut scope = budget.scope();
-        let (_admitted, workspace) = plan
-            .admit_with_conditional_workspace(&mut scope, scratch)
-            .expect("tiny workspace admits");
+        let budget = MemoryBudget::with_cap(Some(64));
+        let workspace = budget.workspace("chop test");
         let err = chop_with_workspace(
             &high, &low, &close, 4, Some(InputFact::WithinBand), &workspace,
         )

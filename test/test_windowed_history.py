@@ -183,8 +183,9 @@ def test_a_recursion_requested_late_raises_naming_the_two_paths():
     w = volas.DataFrame(rows(bars(40), 0, 40), window=5, max_lookback=['ma:20'])
     for read in (lambda: w['ema:10'], lambda: w[['close', 'ema:10']], lambda: w.exec('ema:10')):
         with pytest.raises(ValueError, match=r"cannot compute 'ema:10' on this windowed frame: each of its "
-                                             r"values depends on every row before it.*max_lookback=\[\.\.\., "
-                                             r"'ema:10'\].*or compute it on an unbounded frame"):
+                                             r"values depends on every row before it.*or compute it on an "
+                                             r"unbounded frame\. Use DataFrame\(data, window=5, "
+                                             r"max_lookback=\[\.\.\., 'ema:10'\]\) and read df\['ema:10'\]\."):
             read()
     assert 'ema:10' not in w.columns
     # an int margin declares nothing: every recursion is late
@@ -201,7 +202,7 @@ def test_a_window_directive_past_the_margin_raises():
     assert same(w.exec('mom:10'), expected)
     for read in (lambda: w['mom:11'], lambda: w.exec('mom:11')):
         with pytest.raises(ValueError, match=r"'mom:11' .* reads 11 rows before each row, more than the 10 "
-                                             r"it keeps \(max_lookback\)"):
+                                             r"rows kept\..*max_lookback=\[\.\.\., 'mom:11'\]"):
             read()
 
 
@@ -241,7 +242,7 @@ def test_class_2_and_3_must_be_declared(d, why):
     declared = volas.DataFrame(rows(bars(40), 0, 40), window=5, max_lookback=['ma:20', d])
     assert same(declared[d].to_numpy(dtype='float64'), rows(bars(40), 0, 40)[d].to_numpy(dtype='float64')[-5:])
     # exec of a declared directive points to its column
-    with pytest.raises(ValueError, match=r"It is declared — read its column df\['"):
+    with pytest.raises(ValueError, match=r"It is declared — read its column '.*'\. Use df\['"):
         declared.exec(d)
 
 
@@ -300,8 +301,8 @@ def test_a_copied_cached_column_must_be_kept_by_the_window():
     assert same(copied['ema:3-ema:5'], u.exec('ema:3-ema:5')[-3:])
     v = rows(bars(30), 0, 30)
     v['ma:20']
-    with pytest.raises(ValueError, match=r"cannot keep 'ma:20' on a windowed frame with max_lookback=5: it "
-                                         r"reads 19 rows"):
+    with pytest.raises(ValueError, match=r"cannot keep 'ma:20' on a windowed frame with lookback=5: it "
+                                         r'reads 19 rows.*Add "ma:20" to max_lookback'):
         volas.DataFrame(v, window=3, max_lookback=5)
     v['ema:4']
     w = volas.DataFrame(v, window=3, max_lookback=['ma:20'])  # carried over, kept exactly
@@ -336,7 +337,7 @@ def test_a_declaration_named_like_a_data_column_keeps_its_data_owner(declared):
 
 
 def test_an_empty_declaration_raises():
-    with pytest.raises(ValueError, match=r'max_lookback=\[\] declares no directive'):
+    with pytest.raises(ValueError, match=r'window lookback directives must not be empty\. Pass max_lookback=0 for an empty lookback\.'):
         volas.DataFrame(F([1.0]), window=1, max_lookback=[])
 
 
@@ -690,7 +691,7 @@ def test_rewindowed_frame_with_carried_recursion_keeps_visible_length_and_histor
     fresh_ma = volas.DataFrame({'close': [8., 9., 10.]}, window=3, max_lookback=['ma:2'])
     assert same(re_mix['ma:2'], fresh_ma['ma:2'])
 
-    with pytest.raises(ValueError, match="cannot keep 'ema:3' on a windowed frame with max_lookback=0"):
+    with pytest.raises(ValueError, match=r"cannot keep 'ema:3' on a windowed frame with lookback=0:.*Add \"ema:3\" to max_lookback"):
         volas.DataFrame(wf, window=10, max_lookback=0)
 
 

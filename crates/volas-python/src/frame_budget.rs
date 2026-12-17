@@ -144,8 +144,9 @@ impl<'a> FrameBudget<'a> {
         let mut retained = 0u128;
         let mut held = 0u128;
         for value in values {
-            let available = budget.workspace(STORAGE).sub_budget(0, retained + held).map_err(pyerr)?;
-            let input = Inspected::inspect(value, mode, &available)?;
+            let reserved = budget.workspace(STORAGE).reserve(0, retained.saturating_add(held)).map_err(pyerr)?;
+            let input = Inspected::inspect(value, mode, budget)?;
+            drop(reserved);
             let price = match &input {
                 Inspected::Planned(plan) => single(plan.as_ref(), budget.limit())?,
                 Inspected::Pending(..) => input.budget(),
@@ -159,8 +160,8 @@ impl<'a> FrameBudget<'a> {
             inspected.push(input);
         }
         let index = index.map(|value| {
-            let available = budget.workspace(STORAGE).sub_budget(0, retained + held).map_err(pyerr)?;
-            Inspected::inspect(value, None, &available)
+            let _reserved = budget.workspace(STORAGE).reserve(0, retained.saturating_add(held)).map_err(pyerr)?;
+            Inspected::inspect(value, None, budget)
         }).transpose()?;
         let mut frame = Self::new(
             inspected.iter().map(Inspected::budget).collect(),
@@ -209,17 +210,15 @@ impl<'a> FrameBudget<'a> {
     /// Admit the frame — an input past the host's physical memory by itself refused by
     /// its own admission ([`ColumnPlan::admit_single`]), then the frame's peak — and start
     /// building it.
-    fn admit<'b, P: ColumnPlan, E: ColumnPlan>(
-        plans: &[P], index: Option<&E>, cast: Option<CastTarget<'a>>, budget: MemoryBudget,
-        reservation: Option<&'b mut MemoryReservation>,
-    ) -> PyResult<FrameBuild<'a, 'b>> {
+    fn admit<P: ColumnPlan, E: ColumnPlan>(
+        plans: &[P], index: Option<&E>, cast: Option<CastTarget<'a>>, budget: &MemoryBudget,
+    ) -> PyResult<Self> {
         let host = budget.limit();
         let columns = plans.iter().map(|plan| single(plan, host)).collect::<PyResult<Vec<_>>>()?;
         let index = index.map(|plan| single(plan, host)).transpose()?;
         let frame = Self::new(columns, index, cast);
         budget.check_transient(frame.rows(), frame.peak()?, STORAGE).map_err(pyerr)?;
-        let held_later = frame.columns.iter().chain(&frame.index).fold(0u128, |held, b| held.saturating_add(b.held));
-        Ok(FrameBuild { remaining: frame.retained(), held_later, budget, frame, reservation })
+        Ok(frame)
     }
 }
 
@@ -283,186 +282,62 @@ fn single(plan: &impl ColumnPlan, host: u128) -> PyResult<ColumnBudget> {
     Ok(b)
 }
 
-/// A frame being built from its admitted plans, in order — its columns, then its index —
-/// against its [`FrameBudget`]: what the inputs built so far use, what the columns not
-/// yet built are priced at, and what the inputs not yet built hold.
-struct FrameBuild<'a, 'b> {
-    frame: FrameBudget<'a>,
-    budget: volas_core::MemoryBudget,
-    remaining: u128,
-    held_later: u128,
-    reservation: Option<&'b mut MemoryReservation>,
-}
-
-impl FrameBuild<'_, '_> {
-    /// Admit building the column of budget `b` next, and the derived budget the frame
-    /// leaves it: the host's memory less what the columns built use, what the columns
-    /// after it are priced at, and what they and the index hold or retain.
-    fn column(&mut self, b: ColumnBudget) -> PyResult<volas_core::MemoryBudget> {
-        self.remaining = self.remaining.saturating_sub(b.retained);
-        self.held_later = self.held_later.saturating_sub(b.held);
-        self.budget
-            .check_transient(b.rows, b.peak.saturating_add(self.held_later), STORAGE)
-            .map_err(pyerr)?;
-        self.budget
-            .workspace(STORAGE)
-            .sub_budget(b.rows, self.pending())
-            .map_err(pyerr)
-    }
-
-    /// Count the column `col` of budget `b` built, refusing the frame once what it uses
-    /// exceeds the host's memory.
-    fn column_built(&mut self, b: ColumnBudget, col: &Column) -> PyResult<()> {
-        if b.borrowed {
-            return Ok(());
-        }
-        let bytes = col.allocated_bytes();
-        self.budget
-            .check_transient(col.len(), bytes.saturating_add(self.pending()), STORAGE)
-            .map_err(pyerr)?;
-        self.retain(col.len(), bytes)
-    }
-
-    /// What the inputs not yet built are priced at or hold.
-    fn pending(&self) -> u128 {
-        self.remaining
-            .saturating_add(self.held_later)
-            .saturating_add(self.frame.index.map_or(0, ColumnBudget::index_retained))
-    }
-
-    /// Admit building the index of budget `eb` (after every column), and the derived
-    /// budget the frame leaves it: the host's memory less what the columns built use.
-    fn index(&self, eb: ColumnBudget) -> PyResult<volas_core::MemoryBudget> {
-        self.budget
-            .check_transient(eb.rows, eb.index_peak(), STORAGE)
-            .map_err(pyerr)?;
-        self.budget
-            .workspace(STORAGE)
-            .sub_budget(eb.rows, 0)
-            .map_err(pyerr)
-    }
-
-    fn retain(&mut self, rows: usize, bytes: u128) -> PyResult<()> {
-        if let Some(reservation) = &mut self.reservation {
-            let total = reservation.bytes().saturating_add(bytes);
-            reservation.try_resize(&mut self.budget, rows, total, STORAGE).map_err(pyerr)
-        } else {
-            let mut scope = self.budget.scope();
-            scope.charge_persistent(rows, bytes, STORAGE).map_err(pyerr)?;
-            scope.commit();
-            Ok(())
-        }
-    }
-
-}
-
-/// Admit and build a frame from its planned columns `plans` and optional planned
-/// `index`, its columns to be cast by `cast` (a `dtype=` cast, a `to_datetime`
-/// ingestion) once built — all against the one [`FrameBudget`], after the refusals the
-/// dtypes decide ([`ColumnBudget::check_index`], [`ColumnBudget::check_column`]: a dtype
-/// the values decided is checked by the same rule [`preflight`] checked a declared one by):
-/// - any single over-host input is refused by its own zero-allocation `admit_single`, then
-///   the frame's peak (building each column while the inputs planned after it hold what
-///   they hold, building the index, rewriting the columns) before column 0 allocates;
-/// - each column is built from its plan, in order, and may take what the frame leaves it
-///   ([`FrameBuild::column`]); then the index.
-///
-/// A column whose values its declared dtype does not hold is refused naming it, by its
-/// entry in `names`. Returns the columns, the index labels, and
-/// the bytes they use (what the cast after them starts from).
-pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
-    plans: Vec<P>,
-    index: Option<E>,
-    cast: Option<CastTarget<'_>>,
-    names: &[String],
-) -> PyResult<(Vec<Column>, Option<Column>, volas_core::MemoryBudget)> {
-    let (columns, labels, budget) =
-        materialize_plans_in(plans, index, cast, names, MemoryBudget::host_default(), None)?;
-    Ok((columns, labels.map(|labels| labels.column), budget))
-}
-
-/// Retain a copied visible slice while the enclosing operation derives its result.
-pub(crate) fn hold_visible_slice(
-    frame: &volas_core::DataFrame,
-    visible: (usize, usize),
-    physical_rows: usize,
-    budget: &mut MemoryBudget,
-) -> PyResult<Option<MemoryReservation>> {
-    if visible == (0, physical_rows) {
-        return Ok(None);
-    }
-    let bytes = volas_core::DataFrame::allocated_storage_bytes_in_budget(
-        frame.columns(), Some(frame.index().as_ref()), budget,
-    ).map_err(pyerr)?;
-    MemoryReservation::try_reserve(budget, frame.height(), bytes, "frame slice bytes")
-        .map(Some)
-        .map_err(pyerr)
-}
-
-pub(crate) struct BuiltLabels {
-    pub(crate) column: Column,
-    charged: u128,
-}
-
-impl BuiltLabels {
-    pub(crate) fn into_index(
-        self,
-        tz: volas_core::Tz,
-        name: Option<String>,
-        budget: &mut MemoryBudget,
-        credit: &mut MemoryReservation,
-    ) -> PyResult<volas_core::Index> {
-        let index = volas_core::Index::from_column_tz_in_budget(&self.column, tz, budget)
-            .map_err(pyerr)?
-            .with_name(name);
-        let added = if self.charged != 0 || self.column.dtype() == DType::I32 {
-            index.allocated_bytes()
-        } else {
-            0
-        };
-        drop(self.column);
-        let bytes = credit.bytes().saturating_sub(self.charged).saturating_add(added);
-        credit.try_resize(budget, index.len(), bytes, STORAGE).map_err(pyerr)?;
-        Ok(index)
-    }
-}
-
+/// Materialize source plans on the serving ledger. The temporary reservations
+/// cover Python-created native columns until checked construction adopts them.
 pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
     plans: Vec<P>,
     index: Option<E>,
     cast: Option<CastTarget<'_>>,
     names: &[String],
-    budget: MemoryBudget,
-    reservation: Option<&mut MemoryReservation>,
-) -> PyResult<(Vec<Column>, Option<BuiltLabels>, MemoryBudget)> {
-    // Refusals the dtypes alone decide come before any admission or value: an input
-    // with no volas dtype, an index dtype that labels no row, a column dtype the cast
-    // does not take — the cast's own rule, for a `dtype=` cast and an ingestion alike.
+    budget: &mut MemoryBudget,
+) -> PyResult<(Vec<Column>, Option<Column>, Vec<MemoryReservation>)> {
     if let Some(index) = &index {
         index.budget().check_index()?;
     }
     for plan in &plans {
         plan.budget().check_column(cast)?;
     }
-    let mut build = FrameBudget::admit(&plans, index.as_ref(), cast, budget, reservation)?;
-    let mut cols = Vec::with_capacity(plans.len());
+    let frame = FrameBudget::admit(&plans, index.as_ref(), cast, budget)?;
+    let mut scope = budget.scope();
+    let workspace = scope.workspace(STORAGE);
+    let count = plans.len() + usize::from(index.is_some());
+    let _directory = workspace.reserve(count, count as u128 * size_of::<(Column, MemoryReservation)>() as u128)
+        .map_err(pyerr)?;
+    let mut credits = volas_core::reserve_rows(count, STORAGE).map_err(pyerr)?;
+    let mut cols = volas_core::reserve_rows(plans.len(), STORAGE).map_err(pyerr)?;
+    let mut later = frame.columns.iter().chain(&frame.index).fold(0u128, |bytes, price| {
+        bytes.saturating_add(price.held).saturating_add(price.retained)
+    });
     for (at, plan) in plans.into_iter().enumerate() {
-        let b = plan.budget();
-        let col = plan.build(build.column(b)?, names.get(at).map(String::as_str))?;
-        build.column_built(b, &col)?;
-        cols.push(col);
+        let name = names.get(at).map(String::as_str);
+        cols.push(build_source(plan, name, &mut later, &mut credits, &mut scope)?);
     }
-    let labels = match index {
-        Some(plan) => {
-            let eb = plan.budget();
-            let col = plan.build(build.index(eb)?, None)?;
-            let charged = if eb.borrowed { 0 } else { col.allocated_bytes() };
-            build.retain(col.len(), charged)?;
-            Some(BuiltLabels { column: col, charged })
-        }
-        None => None,
-    };
-    Ok((cols, labels, build.budget))
+    let labels = index.map(|plan| build_source(plan, None, &mut later, &mut credits, &mut scope)).transpose()?;
+    scope.commit();
+    Ok((cols, labels, credits))
+}
+
+
+fn build_source(
+    plan: impl ColumnPlan,
+    name: Option<&str>,
+    later: &mut u128,
+    credits: &mut Vec<MemoryReservation>,
+    scope: &mut volas_core::BudgetScope<'_>,
+) -> PyResult<Column> {
+    let price = plan.budget();
+    *later = later.saturating_sub(price.held.saturating_add(price.retained));
+    let workspace = scope.workspace(STORAGE);
+    let pending = workspace.reserve(price.rows, *later).map_err(pyerr)?;
+    let before = scope.committed();
+    let column = plan.build(scope, name)?;
+    let covered = scope.committed().saturating_sub(before);
+    drop(pending);
+    if !price.borrowed {
+        let bytes = column.allocated_bytes().saturating_sub(covered);
+        credits.push(workspace.reserve(column.len(), bytes).map_err(pyerr)?);
+    }
+    Ok(column)
 }
 
 #[cfg(test)]
@@ -473,76 +348,60 @@ mod tests {
     use volas_core::{DatetimeParseErrors, MemoryBudget, Tz};
 
     #[test]
-    fn datetime_ingest_reserves_each_possible_output_bitmap() {
+    fn datetime_and_arrow_sources_cancel_a_refused_build_and_retry() {
         crate::entry_budget::initialize();
         Python::attach(|py| {
             let inputs = PyModule::from_code(py, c_str!(r#"
 import numpy as np
 
-f32 = np.full(65, np.nan, dtype=np.float32)
-f64 = np.full(65, np.nan, dtype=np.float64)
-index = np.arange(65, dtype=np.int32)
-"#), c_str!("datetime_frame_budget.py"), c_str!("datetime_frame_budget")).unwrap();
-            let values = [inputs.getattr("f32").unwrap(), inputs.getattr("f64").unwrap()];
-            let index = inputs.getattr("index").unwrap();
-            let names = ["f32".to_owned(), "f64".to_owned()];
-            let dense_peak = 65 * (4 + 8 + 8 + 2 * 8);
-            // Each output bitmap needs two words for 65 rows.
-            let masked_peak = dense_peak + 2 * 16;
+f32 = np.full(1024, np.nan, dtype=np.float32)
+f64 = np.arange(1024, dtype=np.float64)
 
-            for (errors, nan_to_na, peak) in [
-                (DatetimeParseErrors::Coerce, FloatNaNMode::Preserve, masked_peak),
-                (DatetimeParseErrors::Raise, FloatNaNMode::AsNA, masked_peak),
-                (DatetimeParseErrors::Raise, FloatNaNMode::Preserve, dense_peak),
-            ] {
-                let target = Some(CastTarget::Ingest { unit: volas_core::datetime::EpochUnit::Nanoseconds, format: None, tz: &Tz::Utc, errors, nan_to_na });
-                let plan = |cap| {
-                    let budget = MemoryBudget::with_cap(Some(cap));
-                    let (columns, labels) = FrameBudget::plan(&values, Some(&index), target, &names, None)?;
-                    let price = FrameBudget::new(columns.iter().map(ColumnPlan::budget).collect(),
-                        labels.as_ref().map(ColumnPlan::budget), target);
-                    let result = budget.check_transient(price.rows(), price.peak()?, STORAGE).map_err(pyerr);
-                    assert_eq!(budget.committed(), 0);
-                    result
-                };
-                let Err(error) = plan(peak - 1) else {
-                    panic!("the datetime cast should exceed the frame cap for {errors:?}, {nan_to_na:?}");
-                };
+try:
+    import pandas as pd
+    import pyarrow as pa
+except ImportError:
+    arrows = []
+else:
+    arrows = [
+      pa.chunked_array([[None], [1.0] * 1023], type=pa.float32()),
+      pd.array([None] + ['payload' * 8] * 1023, dtype='string[pyarrow]'),
+    ]
+"#), c_str!("frame_ingest.py"), c_str!("frame_ingest")).unwrap();
+            let names = ["signal".to_owned()];
+            let build = |value: Bound<'_, PyAny>, cast, budget: &mut MemoryBudget| {
+                let (plans, index) = FrameBudget::plan_in(&[value], None, cast, &names, None, budget)?;
+                materialize_plans_in(plans, index, cast, &names, budget)
+            };
+            let target = CastTarget::Ingest {
+                unit: volas_core::datetime::EpochUnit::Nanoseconds,
+                format: None,
+                tz: &Tz::Utc,
+                errors: DatetimeParseErrors::Coerce,
+                nan_to_na: FloatNaNMode::Preserve,
+            };
+            for (name, missing) in [("f32", true), ("f64", false)] {
+                let source = inputs.getattr(name).unwrap();
+                let mut cap = MemoryBudget::with_cap(Some(128));
+                let error = build(source.clone(), Some(target), &mut cap).err().unwrap();
                 assert!(error.is_instance_of::<PyMemoryError>(py));
-                assert!(plan(peak).is_ok(), "the frame should fit for {errors:?}, {nan_to_na:?}");
+                assert_eq!(cap.committed(), 0);
+                let mut budget = MemoryBudget::host_default();
+                let (cols, _, _credits) = build(source, Some(target), &mut budget).unwrap();
+                let dates = cols[0].astype_in_budget(target, &mut budget).unwrap();
+                assert_eq!(dates.dtype(), DType::Datetime);
+                assert_eq!(dates.has_missing(), missing);
             }
-        });
-    }
-
-    #[test]
-    fn arrow_chunks_and_pandas_arrow_price_the_frame_before_building() {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            if py.import("pyarrow").is_err() {
-                return;
-            }
-            let inputs = PyModule::from_code(py, c_str!(r#"
-import pandas as pd
-import pyarrow as pa
-
-numeric = pa.chunked_array([[None], [1.0] * 64], type=pa.float32())
-text = pa.chunked_array([[None], ['x' * 32] * 64], type=pa.string())
-pandas_text = pd.array(text, dtype=pd.ArrowDtype(text.type))
-"#), c_str!("arrow_frame_budget.py"), c_str!("arrow_frame_budget")).unwrap();
-
-            let numeric_bytes = 65 * 4 + 16;
-            let text_bytes = (65 + 1) * 8 + 64 * 32 + 16;
-            let numeric = inputs.getattr("numeric").unwrap();
-            let names = ["numeric".to_owned(), "text".to_owned()];
-            for name in ["text", "pandas_text"] {
-                let values = [numeric.clone(), inputs.getattr(name).unwrap()];
-                let (plans, _) = FrameBudget::plan(&values, None, None, &names, None).unwrap();
-                let cap = MemoryBudget::with_cap(Some(numeric_bytes + text_bytes - 1));
-                let price = FrameBudget::new(plans.iter().map(ColumnPlan::budget).collect(), None, None);
-                let error = cap.check_transient(price.rows(), price.peak().unwrap(), STORAGE).map_err(pyerr).unwrap_err();
+            for source in inputs.getattr("arrows").unwrap().try_iter().unwrap() {
+                let source = source.unwrap();
+                let mut cap = MemoryBudget::with_cap(Some(1024));
+                let error = build(source.clone(), None, &mut cap).err().unwrap();
                 assert!(error.is_instance_of::<PyMemoryError>(py));
-                assert_eq!(plans[0].budget().retained, u128::from(numeric_bytes));
-                assert_eq!(plans[1].budget().retained, u128::from(text_bytes));
+                assert_eq!(cap.committed(), 0);
+                let (cols, _, _credits) = build(source, None, &mut MemoryBudget::host_default()).unwrap();
+                assert_eq!(cols[0].len(), 1024);
+                assert!(!cols[0].is_valid(0));
+                assert!(cols[0].is_valid(1023));
             }
         });
     }

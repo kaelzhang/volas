@@ -1,37 +1,65 @@
-//! Execute directives and capture typed checkpoints from the same pass.
+//! Unified directive capture, step, and history queries over Compute's `IndicatorCodec`.
 
-use crate::live::{Checkpoint, StateBuffer};
-use volas_compute::ring::RingLayout;
-use volas_compute::StateWords;
-use volas_core::{Column, Result};
-#[cfg(test)]
-use volas_core::DataFrame;
+use std::ops::Range;
+
+use volas_compute::resume::{HistoryNeed, IndicatorStep};
 use volas_compute::IndicatorOptions;
+use volas_core::{Column, MemoryBudget, Result, VolasError};
 
-use super::plan::{AnchorSchedule, DirectiveExecPlan, ExecMode};
 use crate::exec::operands::Operands;
+use crate::live::state_buffer::CarriedState;
 use crate::operands::Frame;
 use crate::types::{Ast, Continuation};
-use volas_core::materialization::{MemoryBudget, StateWorkspace};
 
-/// The terminal and penultimate continuation states, when available.
-pub(crate) type TerminalStates = (Option<StateWords>, Option<StateWords>);
+/// Output of capturing a directive over a row range: values, terminal state,
+/// penultimate state (when `rows.len() >= 2`), and periodic anchor states.
+pub(crate) struct CapturedDirective {
+    pub(crate) values: Column,
+    pub(crate) state: Option<CarriedState>,
+    pub(crate) state_before_last: Option<CarriedState>,
+    pub(crate) marks: Vec<(usize, CarriedState)>,
+}
 
-/// A column's values and its carried states `(state, state_before_last)`.
-pub type WithStates = (Column, Option<StateWords>, Option<StateWords>);
-/// Values, terminal states, and same-pass framed continuation snapshots.
-pub(super) type WithAnchors = (
-    Column,
-    Option<Vec<f64>>,
-    Option<Vec<f64>>,
-    super::state::FramedBatch,
-);
-/// Public result with checkpoints owned by the continuation representation.
-pub type WithCheckpoints<T = StateWords> = (Column, Option<T>, Option<T>, Vec<Checkpoint>);
+fn all_commands_have_codec(node: &crate::types::BoundNode, options: IndicatorOptions) -> bool {
+    use crate::types::Node;
+    match node {
+        Node::Data(_) | Node::Scalar(_) => true,
+        Node::Name(_) => super::as_command(node).is_none_or(|cmd| {
+            super::recurrence::typed_codec(&super::bound(&cmd), options)
+                .is_ok_and(|codec| codec.is_some())
+        }),
+        Node::Command(cmd) => {
+            (cmd.args.slot.is_some()
+                || super::recurrence::typed_codec(&super::bound(cmd), options)
+                    .is_ok_and(|codec| codec.is_some()))
+                && cmd.series.iter().all(|s| all_commands_have_codec(s, options))
+        }
+        Node::Unary { operand, .. } => all_commands_have_codec(operand, options),
+        Node::Binary { left, right, .. } => {
+            all_commands_have_codec(left, options) && all_commands_have_codec(right, options)
+        }
+    }
+}
 
-/// Terminal states selected for the destination's valid rows. Replay inputs can
-/// include hidden lead and raw history, including the penultimate row of a
-/// one-row destination.
+/// Whether `node` can carry a Compute-backed `CarriedState` under `options`.
+pub(crate) fn can_carry(node: &Ast, options: IndicatorOptions) -> bool {
+    if !crate::lookback::history(node).recursive()
+        && !all_commands_have_codec(node.node(), options)
+    {
+        return false;
+    }
+    match node.continuation() {
+        Continuation::None => false,
+        Continuation::Own(cmd) => super::recurrence::typed_codec(&super::bound(cmd), options)
+            .is_ok_and(|codec| codec.is_some()),
+        Continuation::Chain(plan) => plan
+            .nodes
+            .iter()
+            .all(|stage| can_carry(stage, options)),
+    }
+}
+
+/// Select valid terminal endpoints for `valid_rows`.
 pub(crate) fn publication_endpoints<T>(
     [after, before]: [Option<T>; 2],
     valid_rows: usize,
@@ -43,289 +71,258 @@ pub(crate) fn publication_endpoints<T>(
     [after, before]
 }
 
-#[cfg(test)]
-pub(super) fn scheduled_plan<'a>(
-    df: Frame<'a>,
-    node: &'a Ast,
-    want_anchors: bool,
-) -> (DirectiveExecPlan, impl ExactSizeIterator<Item = usize> + 'a) {
-    cache_plan(df, node, want_anchors, 0)
-}
-
-fn cache_plan<'a>(
-    df: Frame<'a>,
-    node: &'a Ast,
-    want_anchors: bool,
-    extra: u128,
-) -> (DirectiveExecPlan, impl ExactSizeIterator<Item = usize> + 'a) {
-    let stop = if want_anchors { df.height() } else { 0 };
-    let (marks, capture) = AnchorSchedule::new(node).cache_range(df, node, stop);
-    let plan = DirectiveExecPlan::prepare(
-        Some(df),
-        node,
-        df.height(),
-        ExecMode::ForCache {
-            anchors: want_anchors,
-        },
-        capture,
-        extra.saturating_add(node.binding_bytes()),
-    );
-    (plan, marks)
-}
-
-/// The full computation of `node` over `df` and its carried states: the state as of the
-/// last row and the one before (`None` for a directive with no resume).
-#[cfg(test)]
-pub fn execute_with_states(
-    df: &DataFrame,
-    node: &Ast,
-    options: IndicatorOptions,
-) -> Result<WithStates> {
-    let node = crate::bind::bind_for_execution(df, node)?;
-    let ws = MemoryBudget::host_default().workspace("directive states");
-    let frame = Frame::new(df, &ws).with_options(options);
-    crate::exec::validate_clocks(frame.data(), frame.options(), node.node())?;
-    let (column, state, before, _) = execute_marked(frame, &node, &[])?;
-    let frame = frame.with_resident(column.allocated_bytes());
-    let (state, before) = super::mavp::seal_endpoints(frame, &node, df.height(), state, before)?;
-    let (state, before) = freeze_endpoints(frame, state, before)?;
-    Ok((column, state, before))
-}
-
-pub(crate) fn execute_for_live_cache_in(
+/// Capture values, terminal/penultimate states, and requested periodic `marks`
+/// over absolute `rows` in one pass.
+pub(crate) fn capture_directive(
     frame: Frame<'_>,
     node: &Ast,
-    resident: u128,
+    rows: Range<usize>,
+    marks: &[usize],
+    initial: Option<&CarriedState>,
     budget: &mut MemoryBudget,
-) -> Result<WithCheckpoints<StateBuffer>> {
+) -> Result<CapturedDirective> {
     frame.check_computed_positions()?;
-    let df = frame.data();
-    if df.width() == 0 {
-        DirectiveExecPlan::check_unbacked_values(frame, node)?;
-    }
-    let options = frame.options();
-    let node = match frame.proof() {
-        Some(live) => crate::live::bind_for_live(live, node)?,
-        None => crate::bind::bind_for_execution(df, node)?,
-    };
     crate::exec::validate_clocks(frame.data(), frame.options(), node.node())?;
-    if !can_carry(&node, options) {
-        let values = crate::exec::execute_frame_in(frame, &node, resident, budget)?;
-        return Ok((values, None, None, Vec::new()));
+
+    if !can_carry(node, frame.options()) {
+        let rel_start = rows
+            .start
+            .checked_sub(frame.origin())
+            .ok_or_else(|| VolasError::Index("capture range precedes frame origin".into()))?;
+        let rel_end = rows
+            .end
+            .checked_sub(frame.origin())
+            .ok_or_else(|| VolasError::Index("capture range precedes frame origin".into()))?;
+        let values = if rel_start == 0 && rel_end == frame.height() {
+            crate::exec::execute_frame_in(frame, node, budget)?
+        } else {
+            let sliced = frame.data().slice_rows_in_budget(
+                rel_start,
+                rel_end,
+                volas_core::SliceMode::ReadOnly,
+                budget,
+            )?;
+            crate::exec::execute_frame_in(frame.sliced(&sliced, rel_start), node, budget)?
+        };
+        return Ok(CapturedDirective {
+            values,
+            state: None,
+            state_before_last: None,
+            marks: Vec::new(),
+        });
     }
-    use super::state::inline::{self, InlineRecurrence};
-    let recurrence = match node.continuation() {
-        Continuation::Own(command) => {
-            super::recurrence::typed_codec(&super::bound(command), options)?
-                .filter(|(codec, _)| codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed)
-                .map(|(codec, _)| {
-                    let ring_nodes = codec.ring_node_count()?;
-                    if ring_nodes != 0 {
-                        return Ok::<_, volas_core::VolasError>(None);
-                    }
-                    let width = codec.ring_state_words()?;
-                    let base = df.height().saturating_sub(1).max(1);
-                    let both_full = codec.state_words_for_prefix(base)? == width;
-                    Ok(Some((ring_nodes, width, both_full)))
-                })
-                .transpose()?
-                .flatten()
+
+    // Build sorted unique marks that also include `rows.end - 1` (for `state_before_last`)
+    // when `rows.len() >= 2`.
+    let before_end = (rows.len() >= 2).then_some(rows.end - 1);
+    let mut all_marks = Vec::with_capacity(marks.len() + 1);
+    for &mark in marks {
+        if mark > rows.start && mark <= rows.end && all_marks.last() != Some(&mark) {
+            all_marks.push(mark);
         }
-        _ => None,
-    };
-    let inline = recurrence.is_some_and(|(ring_nodes, width, _)| {
-        InlineRecurrence::supports(ring_nodes, width.saturating_add(1))
-    });
-    let wide_kernel = recurrence
-        .filter(|&(ring_nodes, _, full)| ring_nodes == 0 && !inline && full && df.height() > 0)
-        .map(|(_, width, _)| width);
-    let headers = if inline {
-        inline::HEADER_BYTES
-    } else if let Some(kernel_words) = wide_kernel {
-        volas_compute::ring::RingBuffer::required_bytes(&[RingLayout {
-            reach: 0,
-            slots: 0,
-            kernel_words,
-        }])?
-        .saturating_add(StateBuffer::FROZEN_HEADER_BYTES as u128)
-    } else {
-        super::recurrence::CACHE_ENDPOINT_HEADERS
-    };
-    let mut workspace = budget.workspace("live cache preparation").sub_budget(df.height(), 0)?;
-    let prepared = cache_pass_in_budget(
-        frame,
-        &node,
-        resident,
-        (crate::lookback::history(&node).recursive(), headers),
-        &mut workspace,
-        |frame, after, before| {
-            if let (true, Some(after)) = (inline, after.as_ref()) {
-                if InlineRecurrence::supports(0, after.len())
-                    && before
-                        .as_ref()
-                        .is_none_or(|b| InlineRecurrence::supports(0, b.len()))
-                {
-                    return inline::cache_endpoints(frame, after, before.as_ref());
-                }
+    }
+    if let Some(before) = before_end {
+        if before > rows.start {
+            match all_marks.binary_search(&before) {
+                Ok(_) => {}
+                Err(idx) => all_marks.insert(idx, before),
             }
-            if let (Some(width), Some(after_words)) = (wide_kernel, after.as_ref()) {
-                let kernel =
-                    super::state::typed_words(after_words).filter(|words| words.len() == width);
-                let previous = before
-                    .as_deref()
-                    .and_then(super::state::typed_words)
-                    .filter(|words| words.len() == width);
-                if let Some(kernel) = kernel.filter(|_| before.is_none() || previous.is_some()) {
-                    let input = (after_words.capacity() + before.as_ref().map_or(0, Vec::capacity))
-                        as u128
-                        * 8;
-                    let storage = frame.storage();
-                    let mut workspace = StateWorkspace::admit_in(&mut storage.state_credit(
-                        "cache recurrence endpoints",
-                        input,
-                        headers,
-                    )?)?;
-                    return StateBuffer::kernel_ring_in_workspace(
-                        kernel,
-                        previous,
-                        after_words.len(),
-                        super::state::ring::encode_recurrence,
-                        &mut workspace,
-                    );
-                }
-            }
-            super::recurrence::cache_endpoints(frame, after, before)
-        },
-    )?;
-    let (values, after, before, anchors) = &prepared;
-    let state = StateBuffer::resident_bytes([after.as_ref(), before.as_ref()]);
-    let bytes = values.allocated_bytes() + state + super::history::anchors_bytes(anchors, anchors.capacity());
-    let mut scope = budget.scope();
-    scope.charge_persistent(values.len(), bytes, "prepared live cache")?;
-    scope.commit();
-    Ok(prepared)
-}
+        }
+    }
 
-pub(crate) fn freeze_endpoints(
-    frame: Frame<'_>,
-    after: Option<Vec<f64>>,
-    before: Option<Vec<f64>>,
-) -> Result<TerminalStates> {
-    let before_bytes = before
-        .as_ref()
-        .map_or(0, |words| words.capacity() as u128 * 8);
-    let after = after
-        .map(|words| super::history::freeze_in(frame.with_resident(before_bytes), words))
-        .transpose()?;
-    let after_bytes = after.as_ref().map_or(0, StateWords::allocated_bytes);
-    let before = before
-        .map(|words| super::history::freeze_in(frame.with_resident(after_bytes), words))
-        .transpose()?;
-    Ok((after, before))
-}
+    let before_was_periodic = before_end.is_some_and(|b| marks.contains(&b));
 
-pub(crate) fn cache_pass_in_budget<T>(
-    frame: Frame<'_>,
-    node: &Ast,
-    resident: u128,
-    (want_anchors, endpoint_headers): (bool, u128),
-    budget: &mut MemoryBudget,
-    endpoints: impl FnOnce(Frame<'_>, Option<Vec<f64>>, Option<Vec<f64>>) -> Result<[Option<T>; 2]>,
-) -> Result<WithCheckpoints<T>> {
-    frame.check_computed_positions()?;
-    crate::exec::validate_clocks(frame.data(), frame.options(), node.node())?;
-    let (plan, marks) = cache_plan(
-        frame,
-        node,
-        want_anchors,
-        resident.saturating_add(endpoint_headers),
-    );
-    let mut scope = budget.scope();
-    let requested = plan.admit(&mut scope, Some(marks))?;
-    let frame = frame
-        .with_storage(&requested.storage)
-        .with_resident(resident);
-    let (column, state, before, points) = execute_planned(frame, node, &requested.marks, true)?;
-    drop(requested.marks);
-    let [state, before] = publication_endpoints([state, before], frame.height());
-    let live = publication_inputs(&column, state.as_ref(), before.as_ref());
-    let (anchors, anchor_bytes) =
-        super::history::publish_checkpoints(frame.with_resident(live), node, points)?;
-    let publication = column.allocated_bytes() + anchor_bytes;
-    let [state, before] = endpoints(frame.with_resident(publication), state, before)?;
-    scope.commit();
-    Ok((column, state, before, anchors))
-}
-
-fn publication_inputs(
-    column: &Column,
-    after: Option<&Vec<f64>>,
-    before: Option<&Vec<f64>>,
-) -> u128 {
-    column.allocated_bytes()
-        + (after.map_or(0, Vec::capacity) as u128 + before.map_or(0, Vec::capacity) as u128) * 8
-}
-
-pub(super) fn execute_marked(
-    df: Frame<'_>,
-    node: &Ast,
-    requested: &[usize],
-) -> Result<WithAnchors> {
-    execute_planned(df, node, requested, false)
-}
-
-/// The kernel carries its own history. Any unevaluated operand must be readable
-/// from a bounded physical tail or from an earlier node's output ring.
-pub(super) fn can_carry(node: &Ast, options: IndicatorOptions) -> bool {
-    can_carry_prefix(node, options, None)
-}
-
-pub(super) fn can_carry_prefix(
-    node: &Ast,
-    options: IndicatorOptions,
-    full_prefix: Option<usize>,
-) -> bool {
-    let needs_prefix =
-        |node: &crate::types::BoundNode| super::needs_observation_prefix(node, options);
     match node.continuation() {
         Continuation::Own(cmd) => {
-            let bound = super::bound(cmd);
-            !cmd.series.iter().any(needs_prefix)
-                && super::recurrence::typed_codec(&bound, options)
-                    .is_ok_and(|codec| codec.is_some())
+            let init = match initial {
+                None => None,
+                Some(CarriedState::Single(s)) => Some(s),
+                Some(CarriedState::Chain(_)) => {
+                    return Err(VolasError::Value("initial state kind mismatch".into()));
+                }
+            };
+            let ops = Operands::new(frame, &cmd.series);
+            let capture = super::recurrence::capture_command(
+                &ops,
+                &super::bound(cmd),
+                rows.clone(),
+                &all_marks,
+                init,
+                budget,
+            )?
+            .ok_or_else(|| VolasError::Value("indicator lacks codec".into()))?;
+
+            let scope = budget.scope();
+            let workspace = scope.workspace("capture marks");
+            let (raw_marks, _owner) = capture.marks.into_parts();
+            let mut state_before_last = None;
+            let mut out_marks = Vec::with_capacity(marks.len());
+            for (mark_end, st) in raw_marks {
+                if before_end == Some(mark_end) {
+                    if before_was_periodic {
+                        let forked = st.fork(&workspace)?;
+                        out_marks.push((mark_end, CarriedState::Single(forked)));
+                    }
+                    state_before_last = Some(CarriedState::Single(st));
+                } else {
+                    out_marks.push((mark_end, CarriedState::Single(st)));
+                }
+            }
+            scope.commit();
+            let [state, state_before_last] = publication_endpoints(
+                [Some(CarriedState::Single(capture.end)), state_before_last],
+                rows.len(),
+            );
+            Ok(CapturedDirective {
+                values: capture.values,
+                state,
+                state_before_last,
+                marks: out_marks,
+            })
         }
-        Continuation::Chain(plan) => {
-            // An observation window can evaluate from a complete output prefix.
-            (!needs_prefix(&plan.top) || full_prefix.is_some_and(|rows| rows <= plan.span))
-                && plan.nodes.iter().all(|child| can_carry(child, options))
+        Continuation::Chain(_) => {
+            let init = match initial {
+                None => None,
+                Some(CarriedState::Chain(c)) => Some(c),
+                Some(CarriedState::Single(_)) => {
+                    return Err(VolasError::Value("initial state kind mismatch".into()));
+                }
+            };
+            let (values, end_chain, raw_marks) =
+                super::chain::capture_chain(frame, node, rows.clone(), &all_marks, init, budget)?;
+            let scope = budget.scope();
+            let workspace = scope.workspace("chain marks");
+            let mut state_before_last = None;
+            let mut out_marks = Vec::with_capacity(marks.len());
+            for (mark_end, st) in raw_marks {
+                let carried = CarriedState::Chain(st);
+                if before_end == Some(mark_end) {
+                    if before_was_periodic {
+                        let forked = carried.fork(&workspace)?;
+                        out_marks.push((mark_end, forked));
+                    }
+                    state_before_last = Some(carried);
+                } else {
+                    out_marks.push((mark_end, carried));
+                }
+            }
+            scope.commit();
+            let [state, state_before_last] = publication_endpoints(
+                [Some(CarriedState::Chain(end_chain)), state_before_last],
+                rows.len(),
+            );
+            Ok(CapturedDirective {
+                values,
+                state,
+                state_before_last,
+                marks: out_marks,
+            })
         }
-        Continuation::None => false,
+        Continuation::None => unreachable!("checked can_carry above"),
     }
 }
 
-pub(super) fn execute_planned(
-    df: Frame<'_>,
+/// Step a carried state by one absolute `row`. On `ReplayRequired` or error,
+/// `state` is left unchanged.
+pub(crate) fn step_directive(
+    frame: Frame<'_>,
     node: &Ast,
-    requested: &[usize],
-    periodic: bool,
-) -> Result<WithAnchors> {
-    if !can_carry(node, df.options()) {
-        let column = crate::exec::evaluate_node(df, node.node())?;
-        return Ok((column, None, None, Default::default()));
-    }
-    if super::chain::chained(node) {
-        return super::chain::evaluate(df, node, requested);
-    }
-    if let Continuation::Own(cmd) = node.continuation() {
-        let cmd = super::bound(cmd);
-        crate::exec::special::validate_clocks(&cmd, df.options())?;
-        let ops = Operands::new(df, cmd.series);
-        if let Some(pass) = super::recurrence::typed_pass(&ops, &cmd, requested, periodic)? {
-            return Ok(pass);
+    state: &mut CarriedState,
+    row: usize,
+    budget: &mut MemoryBudget,
+) -> Result<IndicatorStep> {
+    match (node.continuation(), state) {
+        (Continuation::Own(cmd), CarriedState::Single(inner)) => {
+            let ops = Operands::new(frame, &cmd.series);
+            super::recurrence::step_command(&ops, &super::bound(cmd), inner, row, budget)?
+                .ok_or_else(|| VolasError::Value("indicator lacks codec".into()))
         }
+        (Continuation::Chain(_), CarriedState::Chain(inner)) => {
+            super::chain::step_chain(frame, node, inner, row, budget)
+        }
+        _ => Err(VolasError::Value("carried state kind does not match directive".into())),
     }
-    let column = crate::exec::evaluate_node(df, node.node())?;
-    Ok((column, None, None, Default::default()))
 }
 
-pub(super) type EndpointWords = (Option<Vec<f64>>, Option<Vec<f64>>);
+/// Query Compute's required history for `node` at absolute `row` with optional `state`.
+pub(crate) fn required_history(
+    frame: Frame<'_>,
+    node: &Ast,
+    row: usize,
+    state: Option<&CarriedState>,
+    budget: &mut MemoryBudget,
+) -> Result<Option<HistoryNeed>> {
+    match (node.continuation(), state) {
+        (Continuation::Own(cmd), None) => {
+            let ops = Operands::new(frame, &cmd.series);
+            super::recurrence::required_history_command(&ops, &super::bound(cmd), row, None, budget)
+        }
+        (Continuation::Own(cmd), Some(CarriedState::Single(inner))) => {
+            let ops = Operands::new(frame, &cmd.series);
+            super::recurrence::required_history_command(
+                &ops,
+                &super::bound(cmd),
+                row,
+                Some(inner),
+                budget,
+            )
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Retain covered MAVP raw prices up to `keep_from` on any MAVP stage before eviction.
+pub(crate) fn retain_mavp_prefix(
+    frame: Frame<'_>,
+    node: &Ast,
+    state: &mut CarriedState,
+    keep_from: usize,
+    budget: &mut MemoryBudget,
+) -> Result<()> {
+    if !state.has_mavp_covered() {
+        return Ok(());
+    }
+    match (node.continuation(), state) {
+        (Continuation::Own(cmd), CarriedState::Single(inner)) => {
+            let ops = Operands::new(frame, &cmd.series);
+            super::recurrence::retain_mavp_command(&ops, &super::bound(cmd), inner, keep_from, budget)
+        }
+        (Continuation::Chain(plan), CarriedState::Chain(chain)) => {
+            let last_mavp = chain
+                .stages
+                .as_slice()
+                .iter()
+                .rposition(|s| s.state.is_mavp_covered() && !s.state.is_mavp_packed());
+            let Some(last_mavp) = last_mavp else {
+                return Ok(());
+            };
+            let mut slot_cols: Vec<Column> = Vec::with_capacity(last_mavp);
+            for (idx, (stage_node, stage_state)) in
+                plan.nodes.iter().zip(chain.stages.as_mut_slice()).enumerate()
+            {
+                let stage_frame = Frame::with_slots(frame.data(), &slot_cols)
+                    .with_origin(frame.origin())
+                    .with_source(frame.source())
+                    .with_options(frame.options());
+                if stage_state.state.is_mavp_covered() && !stage_state.state.is_mavp_packed() {
+                    if let Continuation::Own(cmd) = stage_node.continuation() {
+                        let ops = Operands::new(stage_frame, &cmd.series);
+                        super::recurrence::retain_mavp_command(
+                            &ops,
+                            &super::bound(cmd),
+                            &mut stage_state.state,
+                            keep_from,
+                            budget,
+                        )?;
+                    }
+                }
+                if idx < last_mavp {
+                    let col = crate::exec::execute_frame_in(stage_frame, stage_node, budget)?;
+                    slot_cols.push(col);
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}

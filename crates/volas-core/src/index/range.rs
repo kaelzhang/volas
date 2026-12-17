@@ -93,7 +93,7 @@ impl RangeLabels {
         }
     }
 
-    pub(super) fn checked(first: i64, step: i64, len: usize) -> Result<Self> {
+    pub(crate) fn checked(first: i64, step: i64, len: usize) -> Result<Self> {
         admit_rows(len)?;
         if step == 0 {
             return Err(VolasError::Value("range index step cannot be zero".into()));
@@ -178,14 +178,10 @@ impl RangeLabels {
     }
 
     pub(super) fn materialize(self, budget: &mut crate::MemoryBudget) -> Result<Vec<i64>> {
-        let role = "integer index labels";
-        let (plan, slot) = crate::MaterializationPlan::single(
-            role, self.len, crate::BufferKind::RawWords { count: self.len, elem_bytes: size_of::<i64>() },
-        );
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut labels = admitted.alloc_vec(slot, self.len)?;
-        admitted.finish();
+        let scope = budget.scope();
+        let workspace = scope.workspace("integer index labels");
+        let labels = workspace.vec::<i64>(self.len)?;
+        let (mut labels, _owner) = labels.into_parts();
         // A plain integer range avoids adding its first label in each SIMD chunk.
         // The last i64 label can exist even when its exclusive end cannot.
         if let Some(end) = self.first.checked_add(self.len as i64).filter(|_| self.step == 1) {
@@ -292,7 +288,7 @@ mod tests {
         let range = Index::integer_range(None, 20, -2, 5).unwrap();
         let overlap = Index::integer_range(None, 13, 3, 4).unwrap();
         let mut target = range.clone();
-        assert!(matches!(target.extend(&overlap), Err(VolasError::Value(_))));
+        assert!(matches!(target.extend(&overlap), Err(VolasError::DuplicateIndexLabel { .. })));
         assert_eq!(target, range);
         assert_eq!(range.continuation_clash(8, 0..5), Some(20));
         assert_eq!(range.continuation_clash(8, 1..4), Some(18));

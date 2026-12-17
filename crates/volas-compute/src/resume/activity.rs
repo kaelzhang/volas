@@ -18,23 +18,39 @@ use crate::raw::indicators::{Parabolic, ParabolicSpec};
     reason = "retain inline storage without an additional heap allocation"
 )]
 pub(super) enum Activity {
-    Channel(ChannelActivity),
-    GainLoss(GainLossActivity),
-    Hilbert(HilbertActivity),
+    Channel(Box<ChannelActivity>),
+    GainLoss(Box<GainLossActivity>),
+    Hilbert(Box<HilbertActivity>),
     Cumulative(CumulativeActivity),
-    Tillson([Stage; 6]),
+    Tillson(Box<[Stage; 6]>),
     TrueRange(TrueRange),
-    Macd(Macd),
+    Macd(Box<Macd>),
     Pointwise,
     Parabolic(Parabolic),
     Swing(Swing),
     Force(Force),
-    Tsi(Tsi),
-    Trix(Trix),
+    Tsi(Box<Tsi>),
+    Trix(Box<Trix>),
     Increase(Increase),
 }
 
 impl Activity {
+    pub(super) fn copy_from(&mut self, src: &Self) -> bool {
+        match (self, src) {
+            (Self::GainLoss(d), Self::GainLoss(s)) => { d.clone_from(s); true }
+            (Self::Hilbert(d), Self::Hilbert(s)) => { d.clone_from(s); true }
+            (Self::Cumulative(d), Self::Cumulative(s)) => { d.clone_from(s); true }
+            (Self::Tillson(d), Self::Tillson(s)) => { **d = **s; true }
+            (Self::Macd(d), Self::Macd(s)) => { **d = **s; true }
+            (Self::Pointwise, Self::Pointwise) => true,
+            (Self::Parabolic(d), Self::Parabolic(s)) => { *d = *s; true }
+            (Self::Tsi(d), Self::Tsi(s)) => { **d = **s; true }
+            (Self::Trix(d), Self::Trix(s)) => { **d = **s; true }
+            (Self::Increase(d), Self::Increase(s)) => { *d = *s; true }
+            _ => false,
+        }
+    }
+
     pub(super) fn width(kernel: &IndicatorKernel) -> Option<usize> {
         match *kernel {
             IndicatorKernel::Volatility(codec) if codec.channel() => Some(ChannelActivity::WORDS),
@@ -62,17 +78,17 @@ impl Activity {
     pub(super) fn new(kernel: &IndicatorKernel) -> Option<Self> {
         match *kernel {
             IndicatorKernel::Volatility(codec) if codec.channel() => {
-                Some(Self::Channel(ChannelActivity::new(codec)))
+                Some(Self::Channel(Box::new(ChannelActivity::new(codec))))
             }
-            IndicatorKernel::GainLoss(_) => Some(Self::GainLoss(GainLossActivity::new())),
+            IndicatorKernel::GainLoss(_) => Some(Self::GainLoss(Box::new(GainLossActivity::new()))),
             IndicatorKernel::Tillson { period, .. } => Some(Self::Tillson(
-                [Stage::cascade(SmoothingCodec::ema(period), true); 6],
+                Box::new([Stage::cascade(SmoothingCodec::ema(period), true); 6]),
             )),
             IndicatorKernel::CumulativeVolume(kind) => {
                 Some(Self::Cumulative(CumulativeActivity::new(kind)))
             }
             IndicatorKernel::Hilbert { line, .. } => {
-                Some(Self::Hilbert(HilbertActivity::new(line)))
+                Some(Self::Hilbert(Box::new(HilbertActivity::new(line))))
             }
             IndicatorKernel::TrueRange => Some(Self::TrueRange(TrueRange::default())),
             IndicatorKernel::Sar { .. } | IndicatorKernel::SarExt { .. } => {
@@ -82,9 +98,9 @@ impl Activity {
             IndicatorKernel::ElderForce { period } => Some(Self::Force(Force::new(period))),
             IndicatorKernel::Macd {
                 fast, slow, signal, ..
-            } => Some(Self::Macd(Macd::new(fast, slow, signal))),
-            IndicatorKernel::Tsi { long, short } => Some(Self::Tsi(Tsi::new(long, short))),
-            IndicatorKernel::Trix { period } => Some(Self::Trix(Trix::new(period))),
+            } => Some(Self::Macd(Box::new(Macd::new(fast, slow, signal)))),
+            IndicatorKernel::Tsi { long, short } => Some(Self::Tsi(Box::new(Tsi::new(long, short)))),
+            IndicatorKernel::Trix { period } => Some(Self::Trix(Box::new(Trix::new(period)))),
             IndicatorKernel::Increase { .. } => Some(Self::Increase(Increase::default())),
             IndicatorKernel::AveragePrice
             | IndicatorKernel::MedianPrice
@@ -182,7 +198,7 @@ impl Activity {
                 let Some([value]) = input.read([0], options.nan_policy)? else {
                     return Ok((false, None));
                 };
-                let mut next = *stages;
+                let mut next = **stages;
                 let output = super::borrowed::advance_cascade(
                     &mut next,
                     absolute,
@@ -194,7 +210,7 @@ impl Activity {
                 .map(|values| {
                     crate::raw::indicators::t3_projection(*period, *vfactor, &values.rounded)
                 });
-                *stages = next;
+                **stages = next;
                 Ok((true, output))
             }
             (Self::TrueRange(state), IndicatorKernel::TrueRange) => {
@@ -294,10 +310,10 @@ impl Activity {
                 let midline = kernel
                     .activity_smooth_spec(0)?
                     .read_smooth(&words.array::<{ Stage::WORDS }>(0), &cursor.range())?;
-                ChannelActivity::read(codec, midline, words, cursor).map(Self::Channel)
+                ChannelActivity::read(codec, midline, words, cursor).map(|v| Self::Channel(Box::new(v)))
             }
             IndicatorKernel::GainLoss(codec) => {
-                GainLossActivity::read(codec, words, cursor).map(Self::GainLoss)
+                GainLossActivity::read(codec, words, cursor).map(|v| Self::GainLoss(Box::new(v)))
             }
             IndicatorKernel::Tillson { period, .. } => {
                 let codec = SmoothingCodec::ema(period);
@@ -315,7 +331,7 @@ impl Activity {
                     }
                     last = stage.last_observation();
                 }
-                Some(Self::Tillson(stages))
+                Some(Self::Tillson(Box::new(stages)))
             }
             IndicatorKernel::CumulativeVolume(kind) => {
                 CumulativeActivity::read(kind, words, cursor).map(Self::Cumulative)
@@ -324,7 +340,7 @@ impl Activity {
                 let maximum = cursor
                     .last_observation
                     .map_or(0, |row| row - cursor.history_start + 1);
-                HilbertActivity::read(line, words, maximum).map(Self::Hilbert)
+                HilbertActivity::read(line, words, maximum).map(|h| Self::Hilbert(Box::new(h)))
             }
             IndicatorKernel::TrueRange => TrueRange::read(words, cursor).map(Self::TrueRange),
             IndicatorKernel::Increase { .. } => Increase::read(words, cursor).map(Self::Increase),
@@ -364,10 +380,10 @@ impl Activity {
             }
             IndicatorKernel::Tsi { .. } => {
                 let specs = [kernel.activity_smooth_spec(0)?, kernel.activity_smooth_spec(1)?];
-                Tsi::read(specs, words, cursor).map(Self::Tsi)
+                Tsi::read(specs, words, cursor).map(|v| Self::Tsi(Box::new(v)))
             }
             IndicatorKernel::Trix { .. } => {
-                Trix::read(kernel.activity_smooth_spec(0)?, words, cursor).map(Self::Trix)
+                Trix::read(kernel.activity_smooth_spec(0)?, words, cursor).map(|v| Self::Trix(Box::new(v)))
             }
             IndicatorKernel::Macd { .. } => Macd::read(
                 kernel.activity_smooth_spec(0)?,
@@ -376,7 +392,7 @@ impl Activity {
                 words,
                 cursor,
             )
-            .map(Self::Macd),
+            .map(|v| Self::Macd(Box::new(v))),
             IndicatorKernel::AveragePrice
             | IndicatorKernel::MedianPrice
             | IndicatorKernel::TypicalPrice

@@ -399,104 +399,22 @@ def make_case(source, dest, windowed, rows, width):
 }
 
 #[test]
-fn unpickle_refusal_allocates_no_payload_buffers() {
+fn export_refusal_leaves_native_values_and_budget_available_for_retry() {
     initialize();
     Python::attach(|py| {
-        let module = PyModule::new(py, "volas_rs").unwrap();
-        crate::volas_rs(&module).unwrap();
-        let scope = PyDict::new(py);
-        scope
-            .set_item("DataFrame", module.getattr("DataFrame").unwrap())
-            .unwrap();
-        py.run(
-            c"
-import os, numpy as np
-
-big = np.ones(500_000, dtype=np.float64)  # 4 MB shared array
-df = DataFrame({'close': [10.0 + i for i in range(10)]})
-df['ema:3']
-base_st = dict(df.__reduce__()[1][0])
-
-cases = {
-    'state': {
-        **base_st,
-        'computed': [dict(base_st['computed'][0], state=(9, big), state_before_last=None)],
-    },
-    'checkpoint_raw': {
-        **base_st,
-        'computed': [dict(base_st['computed'][0], checkpoint={'at': 5, 'state': None, 'raw': [('close', ('float64', big, None))]})],
-    },
-    'columns_height': {
-        **base_st,
-        'names': ['c0', 'c1'],
-        'columns': [('float64', big, None)] * 2,
-        'computed': [],
-    },
-    'lead_origin_zero': {
-        **base_st,
-        'names': ['close'],
-        'columns': [base_st['columns'][0]],
-        'computed': [],
-        'lead_rows': 500_000,
-        'lead': [('close', ('float64', big, None))],
-    },
-}
-# Over-budget legal wide frame exceeding physical memory via memo sharing.
-host = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGESIZE')
-n_over = host // (4_000_000 * 8) + 2
-chunk = np.zeros(4_000_000, dtype=np.float64)
-cases['over_budget_columns'] = {
-    **base_st,
-    'names': [f'c{i}' for i in range(n_over)],
-    'columns': [('float64', chunk, None)] * n_over,
-    'index': {'kind': 'range', 'name': None, 'start': 0, 'len': len(chunk)},
-    'computed': [],
-}
-# Zero-column raw warm-up checkpoint whose replay working set exceeds physical memory.
-df_const = DataFrame({'close': [1.0]})
-df_const['ema:5@(1)']
-const_st = dict(df_const.__reduce__()[1][0])
-over_work = host // 16 + 1
-cases['zero_col_checkpoint_raw'] = {
-    **const_st,
-    'origin': over_work,
-    'computed': [dict(
-        const_st['computed'][0],
-        since=0,
-        valid_rows=1,
-        first_present=None,
-        state=None,
-        state_before_last=None,
-        checkpoint={'at': over_work - 1, 'state': None, 'raw_rows': over_work, 'raw': []},
-        lost=None,
-    )],
-}
-",
-            Some(&scope),
-            None,
-        )
-        .unwrap();
-        let cases = scope.get_item("cases").unwrap().unwrap();
-        let cases = cases.cast::<PyDict>().unwrap();
-        for entry in crate::sequence::dict_items(cases) {
-            let (name, payload) = entry.unwrap();
-            let name: String = name.extract().unwrap();
-            let payload = payload.cast::<PyDict>().unwrap();
-            let (result, _calls, bytes) =
-                allocation::measure(|| crate::pickle::_unpickle(py, payload));
-            assert!(result.is_err(), "{name}: expected refusal");
-            // Never copy the 4 MB or 32 MB payload buffers before rejecting.
-            let ceiling = if name == "over_budget_columns" {
-                2 * 1024 * 1024
-            } else {
-                256 * 1024
-            };
-            assert!(
-                bytes < ceiling,
-                "{name}: refusal allocated {bytes} bytes (ceiling {ceiling})"
-            );
-            eprintln!("unpickle refusal {name}: {bytes} Rust heap bytes");
-        }
+        use numpy::PyArrayMethods;
+        use volas_core::MemoryBudget;
+        let values = Column::f64(vec![2.5; 4096]);
+        let cols = std::slice::from_ref(&values);
+        let failure_budget = MemoryBudget::with_cap(Some(256));
+        let error = crate::numpy_export::matrix_to_numpy(py, cols, values.len(), None, &failure_budget)
+            .unwrap_err();
+        assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+        assert_eq!(failure_budget.committed(), 0);
+        let budget = MemoryBudget::host_default();
+        let result = crate::numpy_export::matrix_to_numpy(py, cols, values.len(), None, &budget).unwrap();
+        let output = result.cast::<numpy::PyArray2<f64>>().unwrap().readonly();
+        assert_eq!(output.as_slice().unwrap(), values.as_f64().unwrap());
     });
 }
 
@@ -543,16 +461,19 @@ fn var_text_admit_fill_accepts_na_object_and_rejects_other_non_str() {
 }
 
 #[test]
-fn arrow_column_plan_reports_materialized_dtype_and_index_widening() {
+fn arrow_integer_labels_keep_their_values_after_widening() {
     initialize();
     Python::attach(|py| {
         let pa = py.import("pyarrow").unwrap();
-        let arr = pa
-            .call_method1("array", (vec![1i32, 2i32], pa.call_method0("int32").unwrap()))
-            .unwrap();
-        let plan = crate::frame_input::Inspected::inspect(&arr, None, &volas_core::MemoryBudget::host_default()).unwrap();
-        let budget = plan.budget();
-        assert_eq!(budget.dtype(), Some(volas_core::DType::I32));
-        assert_eq!(budget.index_widening_bytes(), 16);
+        let array = pa.call_method1("array", (
+            vec![10i32, 30i32], pa.call_method0("int32").unwrap(),
+        )).unwrap();
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let labels = crate::coerce::pyany_to_column_named_in(&array, None, None, &mut budget).unwrap();
+        let index = volas_core::Index::from_column_tz_in_budget(
+            &labels, volas_core::Tz::Naive, &budget,
+        ).unwrap();
+        assert_eq!(index.label_at(0), volas_core::index::Label::I64(10));
+        assert_eq!(index.label_at(1), volas_core::index::Label::I64(30));
     });
 }

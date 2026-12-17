@@ -4,22 +4,15 @@
 use volas_compute::metadata::DirectionalLine;
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
-use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
+use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
 use volas_core::Column;
 use volas_compute::{Clock, IndicatorOptions};
 
 const SENTINEL: f64 = 12345.6789;
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("raw ieee state admission", 64);
-    let slot = plan.push_workspace(0, bytes);
-    let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope).expect("admit workspace");
-    let ws = admitted.workspace(slot).expect("workspace");
-    admitted.finish();
-    scope.commit();
-    ws
+    let cap = u64::try_from(bytes).ok();
+    MemoryBudget::with_cap(cap).workspace("raw ieee state admission")
 }
 
 fn assert_bits_opt(got: Option<f64>, want: Option<f64>, label: &str) {

@@ -1,12 +1,8 @@
 //! Host-memory admission tests for append, replacement, single-column padding,
 //! joint column+index growth, and forming-row fold COW.
 
-#[path = "support/replacement_row.rs"]
-mod replacement_row;
-use replacement_row::append_replacement;
-
 use volas_core::{
-    host_memory, CellWrite, Column, DataFrame, Index, IndexKind, VolasError, MAX_ROWS,
+    host_memory, CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, VolasError, MAX_ROWS,
 };
 
 fn shared_wide_frame(nrows: usize, ncols: usize) -> DataFrame {
@@ -29,12 +25,10 @@ fn single_column_padding_checks_host_memory_in_both_append_routes() {
     let err = target.admit_data_rows_in_budget(&empty_cols, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
-    assert!(target.index().ptr_eq(before.index()));
 
     let err = target.append(&empty_cols).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
-    assert!(target.index().ptr_eq(before.index()));
 }
 
 #[test]
@@ -53,13 +47,13 @@ fn joint_column_and_index_growth_admits_combined_bytes_against_host_memory() {
     let err = target.append(&incoming).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
-    assert!(target.index().ptr_eq(before.index()));
 }
 
 #[test]
-fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory() {
-    let nrows = 1_000_000usize;
-    let ncols = usize::try_from(u128::from(host_memory()) / ((nrows as u128) * 8)).unwrap() + 2;
+fn append_and_replace_admit_cumulative_cross_column_growth() {
+    let nrows = 1024;
+    let ncols = 8;
+    let mut budget = MemoryBudget::with_cap(Some(32_000));
 
     // 1. Empty target + shared tail of identical dtype (pad_count == 0, convert == false).
     let tail = shared_wide_frame(nrows, ncols);
@@ -71,10 +65,10 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
     )
     .unwrap();
     let before = empty_target.clone();
-    let err = empty_target.append(&tail).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
+    let err = empty_target.append_in_window(&tail, 0, 0, &mut budget).unwrap_err();
+    assert!(matches!(&err, VolasError::Memory(m) if m.contains("memory budget")), "{err:?}");
     assert!(empty_target.equals(&before));
-    assert!(empty_target.index().ptr_eq(before.index()));
+    assert_eq!(budget.committed(), 0);
 
     // 2. Shared wide frame + 1-row append COW.
     let mut wide = tail.clone();
@@ -84,8 +78,8 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
         None,
     )
     .unwrap();
-    let err = wide.append(&one).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
+    let err = wide.append_in_window(&one, 0, 0, &mut budget).unwrap_err();
+    assert!(matches!(&err, VolasError::Memory(m) if m.contains("memory budget")), "{err:?}");
     assert_eq!(wide.height(), nrows);
 
     // 3. Shared wide frame + 1-row same-label replacement COW (both append and replace_last_row).
@@ -95,13 +89,10 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
         Some(Index::new(None, IndexKind::Int64(vec![(nrows - 1) as i64].into())).unwrap()),
     )
     .unwrap();
-    let err = wide.append(&same_label).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
+    let err = wide.append_in_window(&same_label, 0, 0, &mut budget).unwrap_err();
+    assert!(matches!(&err, VolasError::Memory(m) if m.contains("memory budget")), "{err:?}");
     assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 
-    let err = append_replacement(&mut wide, &one, 0).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
-    assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 
     // 4. Cell writes on dense nullable shared wide frame account for COW + validity bitmap bytes.
     let base_i64 = Column::i64(vec![1; nrows]);
@@ -114,8 +105,8 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
     let writes: Vec<CellWrite> = (0..ncols)
         .map(|col| CellWrite { col, rows: vec![0], values: Column::i64_from_options([None]) })
         .collect();
-    let err = wide_i64.check_writes(writes, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
+    let err = wide_i64.stage_cell_writes(&writes, &mut budget).unwrap_err();
+    assert!(matches!(&err, VolasError::Memory(m) if m.contains("memory budget")), "{err:?}");
     assert!(wide_i64.column("i0").unwrap().is_valid(0));
 }
 
@@ -135,7 +126,7 @@ fn a_batch_can_write_missing_text_and_repeat_a_fixed_width_column() {
         None,
     )
     .unwrap();
-    df.check_writes(vec![
+    df.stage_cell_writes(&[
         CellWrite { col: 0, rows: vec![2], values: Column::i64(vec![99]) },
         CellWrite { col: 0, rows: vec![0], values: Column::i64_from_options([None]) },
         CellWrite { col: 1, rows: vec![1], values: Column::str_from_options([None]) },

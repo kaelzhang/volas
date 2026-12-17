@@ -296,7 +296,7 @@ fn a_rejected_index_leaves_the_columns_unchanged() {
     let err = unsorted
         .append(&labelled(Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap(), 2.0))
         .unwrap_err();
-    assert!(err.to_string().contains("already in the index"), "{err}");
+    assert!(matches!(err, VolasError::DuplicateIndexLabel { ref label, position: 0 } if label == "1"), "{err}");
     assert_eq!(unsorted.height(), 2);
     // an empty positional frame is still positional: timestamps are another index kind
     let mut empty = labelled(Index::new(None, crate::IndexKind::Range { start: 0, len: 0 }).unwrap(), 0.0);
@@ -403,9 +403,9 @@ fn zero_rows_pad_the_columns_they_lack_with_canonical_empty_columns() {
 fn cross_dtype_append_releases_transient_conversion_from_budget() {
     // Column::append_in_budget: peak covers converted + growth, committed keeps only growth.
     let mut col = Column::f64(vec![]);
-    let mut budget = crate::MemoryBudget::with_cap(Some(28_000));
+    let mut budget = crate::MemoryBudget::with_cap(Some(28_000 + 3 * crate::BUFFER_OWNER_BYTES as u64));
     col.append_in_budget(&Column::i64(vec![1; 1000]), &mut budget).unwrap();
-    assert_eq!(budget.committed(), 8_000);
+    assert_eq!(budget.committed(), 8_000 + crate::BUFFER_OWNER_BYTES);
     col.append_in_budget(&Column::i64(vec![2; 500]), &mut budget).unwrap();
     assert_eq!(col.len(), 1500);
 
@@ -413,9 +413,9 @@ fn cross_dtype_append_releases_transient_conversion_from_budget() {
     let mut df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], None).unwrap();
     let first_rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1; 1000])], None).unwrap();
     let second_rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2; 500])], None).unwrap();
-    let mut df_budget = crate::MemoryBudget::with_cap(Some(28_000));
+    let mut df_budget = crate::MemoryBudget::with_cap(Some(28_760));
     df.append_in_window(&first_rows, 0, 0, &mut df_budget).unwrap();
-    assert_eq!(df_budget.committed(), 8_000);
+    assert_eq!(df_budget.committed(), 8_000 + crate::BUFFER_OWNER_BYTES);
     df.append_in_window(&second_rows, 0, 0, &mut df_budget).unwrap();
     assert_eq!(df.height(), 1500);
 
@@ -436,8 +436,15 @@ fn cross_dtype_append_releases_transient_conversion_from_budget() {
         Some(Index::new(None, crate::IndexKind::Int64((1000..1500).collect::<Vec<i64>>().into())).unwrap()),
     ).unwrap();
     let mut new_budget = crate::MemoryBudget::with_cap(Some(56_000));
+    let before_new = new_budget.committed();
     df_new.append_new_with_budget(&new1, &mut new_budget).unwrap();
-    assert_eq!(new_budget.committed(), 16_000);
+    let after_new1 = new_budget.committed();
+    assert!(
+        after_new1 < before_new + 16_000 + 4 * crate::BUFFER_OWNER_BYTES,
+        "transient conversion leaked into committed: {after_new1}"
+    );
     df_new.append_new_with_budget(&new2, &mut new_budget).unwrap();
     assert_eq!(df_new.height(), 1500);
+    drop(df_new);
+    assert_eq!(new_budget.committed(), before_new);
 }

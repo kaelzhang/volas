@@ -55,8 +55,8 @@ def test_same_time_frame_cumulate_compares_effective_columns_and_drops_cached_co
 
 
 @pytest.mark.parametrize('spec,error', [
-    ({'absent': 'sum'}, 'does not exist'),
-    ({'volume': 'unknown'}, 'unknown aggregator'),
+    ({'absent': 'sum'}, 'column "absent" is not in the input frame'),
+    ({'volume': 'unknown'}, 'unknown aggregation "unknown"'),
 ])
 def test_same_time_frame_cumulate_validates_cumulators(spec, error):
     source = bar(0, 1).cumulate('5m')

@@ -532,15 +532,11 @@ pub(crate) fn code_point_copy(s: &Bound<'_, PyString>, role: &'static str) -> Py
 /// Exact physical byte footprint of a `len`-cell string column holding `data_bytes`
 /// of UTF-8 text and an optional validity bitmap.
 pub(crate) fn str_column_bytes(len: usize, data_bytes: u128, has_nulls: bool) -> u128 {
-    str_column_layout(len, data_bytes, has_nulls).bytes()
-}
-
-fn str_column_layout(len: usize, data_bytes: u128, has_nulls: bool) -> volas_core::BufferKind {
-    let validity = if has_nulls { volas_core::ValiditySpec::Bitmap { rows: len } }
-        else { volas_core::ValiditySpec::None };
-    volas_core::BufferKind::StrColumn {
-        rows: len, spare_rows: 0, payload_bytes: data_bytes, spare_bytes: 0, validity,
-    }
+    let offsets = (len as u128)
+        .saturating_add(1)
+        .saturating_mul(std::mem::size_of::<i64>() as u128);
+    let validity = if has_nulls { crate::frame_input::mask_bytes(len) } else { 0 };
+    offsets.saturating_add(data_bytes).saturating_add(validity)
 }
 
 /// Counts the UTF-8 bytes of Python strings from their code points: exact for any string
@@ -734,9 +730,16 @@ fn admit_str_column_builder(
     planned: Planned,
     budget: &volas_core::MemoryBudget,
 ) -> PyResult<StrBufferBuilder> {
-    let layout = str_column_layout(len, data_bytes, has_nulls);
-    layout.check_layout("string bytes").map_err(crate::pyerr)?;
-    let total = layout.bytes();
+    let limit = isize::MAX as u128;
+    let offsets_ok = (len as u128)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<i64>() as u128))
+        .is_some_and(|bytes| bytes <= limit);
+    let validity_ok = !has_nulls || crate::frame_input::mask_bytes(len) <= limit;
+    if !offsets_ok || data_bytes > limit || !validity_ok {
+        return Err(crate::pyerr(volas_core::materialization::capacity_overflow("string bytes")));
+    }
+    let total = str_column_bytes(len, data_bytes, has_nulls);
     if let Some(planned) = planned {
         planned.admit_text(len, total)?;
     }
@@ -804,16 +807,13 @@ pub(crate) fn repeated_str_column_in(
 pub(crate) fn repeat_column_cell_in(
     one: &Column, rows: usize, budget: &volas_core::MemoryBudget,
 ) -> PyResult<Column> {
-    let validity = if one.is_valid(0) { volas_core::ValiditySpec::None }
-        else { volas_core::ValiditySpec::Bitmap { rows } };
+    let nullable = !one.is_valid(0);
     let output = if one.dtype() == DType::Utf8 {
-        volas_core::BufferKind::StrColumn {
-            rows, spare_rows: 0, payload_bytes: 0, spare_bytes: 0, validity,
-        }
+        str_column_bytes(rows, 0, nullable)
     } else {
-        volas_core::BufferKind::FixedColumn { dtype: one.dtype(), rows, spare: 0, validity }
+        crate::frame_input::fixed_bytes(one.dtype(), rows, nullable)
     };
-    budget.check_transient(rows, one.allocated_bytes().saturating_add(output.bytes()), "broadcast values")
+    budget.check_transient(rows, one.allocated_bytes().saturating_add(output), "broadcast values")
         .map_err(crate::pyerr)?;
     one.repeat_first(rows).map_err(crate::pyerr)
 }

@@ -6,7 +6,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use volas_core::{datetime::EpochUnit, ColumnView, DType, DataFrame, IndexKind, MemoryBudget, Tz, VolasError};
-use volas_io::{read_csv, read_csv_table, read_csv_table_from_reader, DateParse, ReadCsvOptions};
+use volas_io::{read_csv, read_csv_path_in, read_csv_reader_in, CsvIndexOptions, CsvIndexSelector, CsvReadSelection, DateParse, ReadCsvOptions};
 
 thread_local! {
     static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -119,8 +119,8 @@ fn capped_reader_refuses_before_consuming_a_long_quoted_field() {
     input.extend_from_slice(b"\"\n");
     let delivered = Cell::new(0);
     let reader = Chunks { bytes: &input, chunk: 1024, delivered: &delivered };
-    let budget = MemoryBudget::with_cap(Some(64 * 1024));
-    let result = read_csv_table_from_reader(reader, &ReadCsvOptions::default(), budget);
+    let mut budget = MemoryBudget::with_cap(Some(64 * 1024));
+    let result = read_csv_reader_in(reader, &ReadCsvOptions::default(), plain_selection(), &mut budget);
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert!((3..256 * 1024).contains(&delivered.get()), "delivered {} bytes", delivered.get());
 }
@@ -134,8 +134,8 @@ enum Fixture {
 }
 
 fn csv_frame(input: &[u8], cap: u64) -> volas_core::Result<DataFrame> {
-    let budget = MemoryBudget::with_cap(Some(cap));
-    read_csv_table_from_reader(input, &ReadCsvOptions::default(), budget)?.into_frame(&[], None)
+    let mut budget = MemoryBudget::with_cap(Some(cap));
+    read_csv_reader_in(input, &ReadCsvOptions::default(), plain_selection(), &mut budget)
 }
 
 #[test]
@@ -160,7 +160,16 @@ fn csv_working_set_matches_the_measured_allocation_peak() {
             }
         }
         assert!(matches!(csv_frame(input.as_bytes(), upper - 1), Err(VolasError::Memory(_))));
-        let (frame, measured) = measure(|| csv_frame(input.as_bytes(), upper));
+        let mut budget = MemoryBudget::with_cap(Some(upper));
+        let _ = budget.workspace("warm").reserve(1, 0);
+        let (frame, measured) = measure(|| {
+            read_csv_reader_in(
+                input.as_bytes(),
+                &ReadCsvOptions::default(),
+                CsvReadSelection { dates: &[], index: None },
+                &mut budget,
+            )
+        });
         let frame = frame.unwrap();
         assert!(
             measured as u64 <= upper && upper * 10 <= measured as u64 * 11,
@@ -224,8 +233,11 @@ fn public_path_preserves_quoted_text_missingness_and_declared_utc_index() {
     assert_eq!(plain.column("when").unwrap().dtype(), DType::Utf8);
 
     let dates = [("when".to_owned(), DateParse::Text(Tz::Utc))];
-    let table = read_csv_table(&path.0, &opts).unwrap();
-    let frame = table.into_frame(&dates, Some(("when", Tz::Utc))).unwrap();
+    let selection = || CsvReadSelection {
+        dates: &dates,
+        index: Some(CsvIndexOptions { selector: CsvIndexSelector::Name("when"), tz: Tz::Utc, parse: None }),
+    };
+    let frame = read_csv_path_in(&path.0, &opts, selection(), &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(frame.names(), &["count", "msg", "blank"]);
     assert_eq!(frame.index().name(), Some("when"));
     let IndexKind::Datetime(ns, zone) = frame.index().kind() else { panic!("expected datetime index") };
@@ -242,8 +254,7 @@ fn public_path_preserves_quoted_text_missingness_and_declared_utc_index() {
 
     let delivered = Cell::new(0);
     let reader = Chunks { bytes: input.as_bytes(), chunk: 1, delivered: &delivered };
-    let table = read_csv_table_from_reader(reader, &opts, MemoryBudget::host_default()).unwrap();
-    let streamed = table.into_frame(&dates, Some(("when", Tz::Utc))).unwrap();
+    let streamed = read_csv_reader_in(reader, &opts, selection(), &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(delivered.get(), input.len());
     assert!(frame.equals(&streamed));
 }
@@ -271,8 +282,11 @@ fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_dete
     const ROOMY: u64 = 512 * 1024;
     let opts = ReadCsvOptions::default();
     let read_index = |input: &str, cap| {
-        read_csv_table_from_reader(input.as_bytes(), &opts, MemoryBudget::with_cap(Some(cap)))?
-            .into_frame(&[], Some(("k", Tz::Naive)))
+        let selection = CsvReadSelection {
+            dates: &[],
+            index: Some(CsvIndexOptions { selector: CsvIndexSelector::Name("k"), tz: Tz::Naive, parse: None }),
+        };
+        read_csv_reader_in(input.as_bytes(), &opts, selection, &mut MemoryBudget::with_cap(Some(cap)))
     };
     let make_input = |labels: &[i64]| {
         let mut input = String::from("k\n");
@@ -286,7 +300,7 @@ fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_dete
     let duplicate_input = make_input(&duplicate);
     assert!(matches!(
         read_index(&duplicate_input, CAP),
-        Err(VolasError::Value(message)) if message.contains("duplicate labels")
+        Err(VolasError::Value(ref m)) if m.contains("duplicate labels")
     ));
 
     let ordered: Vec<_> = (1..=COUNT as i64).collect();
@@ -311,7 +325,7 @@ fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_dete
         volas_core::Index::new_in_budget(
             None,
             IndexKind::Int64(unordered.clone().into()),
-            &MemoryBudget::with_cap(Some(CAP)),
+            &mut MemoryBudget::with_cap(Some(CAP)),
         ).unwrap()
     });
     let raw_labels = COUNT * size_of::<i64>();
@@ -355,11 +369,11 @@ fn declared_epoch_columns_use_exact_core_unit_conversion() {
     ] {
         let dates = [("t".to_string(), DateParse::Epoch(unit))];
         let read = |input: &str| {
-            read_csv_table_from_reader(
+            read_csv_reader_in(
                 input.as_bytes(),
                 &ReadCsvOptions::default(),
-                MemoryBudget::host_default(),
-            )?.into_frame(&dates, None)
+                CsvReadSelection { dates: &dates, index: None }, &mut MemoryBudget::host_default(),
+            )
         };
         let frame = read(&format!("t\n{exact}\nNA\n")).unwrap();
         let date = frame.column("t").unwrap();
@@ -378,11 +392,8 @@ fn datetime_csv_preserves_fractional_precision_errors_at_range_edges() {
     let dates = [("t".to_string(), DateParse::Text(Tz::Utc))];
     for text in ["2262-04-11T23:47:16.8547758075Z", "1677-09-21T00:12:43.1452241925Z"] {
         let input = format!("t\n{text}\n");
-        let table = read_csv_table_from_reader(
-            input.as_bytes(), &ReadCsvOptions::default(), MemoryBudget::host_default(),
-        ).unwrap();
         assert!(matches!(
-            table.into_frame(&dates, None),
+            read_csv_reader_in(input.as_bytes(), &ReadCsvOptions::default(), CsvReadSelection { dates: &dates, index: None }, &mut MemoryBudget::host_default()),
             Err(VolasError::PrecisionLoss(_))
         ));
     }
@@ -399,9 +410,10 @@ fn csv_date_text_reports_subnanosecond_precision_before_range() {
         let dates = [("t".to_owned(), parse)];
         let read = |token: &str| {
             let input = format!("t\n{token}\n");
-            read_csv_table_from_reader(
-                input.as_bytes(), &ReadCsvOptions::default(), MemoryBudget::host_default(),
-            )?.into_frame(&dates, None)
+            read_csv_reader_in(
+                input.as_bytes(), &ReadCsvOptions::default(), CsvReadSelection { dates: &dates, index: None },
+                &mut MemoryBudget::host_default(),
+            )
         };
         assert!(matches!(read(fractional), Err(VolasError::PrecisionLoss(_))), "{fractional}");
         assert!(matches!(read(whole), Err(VolasError::Overflow(_))), "{whole}");
@@ -418,14 +430,13 @@ fn csv_missing_marker_storage_overlaps_record_buffers() {
         ..Default::default()
     };
     let read = |options: &ReadCsvOptions, cap| {
-        read_csv_table_from_reader(&b"level\n7\n"[..], options, MemoryBudget::with_cap(Some(cap)))?
-            .into_frame(&[], None)
+        read_csv_reader_in(&b"level\n7\n"[..], options, plain_selection(), &mut MemoryBudget::with_cap(Some(cap)))
     };
     let control = read(&ReadCsvOptions::default(), CAP).unwrap();
     assert_eq!(control.column("level").unwrap().as_i64().unwrap(), &[7]);
     assert!(matches!(
         read(&opts, CAP),
-        Err(VolasError::Memory(message)) if message.contains("CSV input bytes")
+        Err(VolasError::Memory(message)) if message.contains("CSV record storage")
     ));
 
     let (result, peak) = measure(|| read(&opts, 2 * CAP));
@@ -438,7 +449,7 @@ fn csv_missing_marker_storage_overlaps_record_buffers() {
 fn csv_path_prepares_fallible_storage_before_opening_or_truncating() {
     use volas_core::datetime::FractionalSeconds;
     use volas_core::Column;
-    use volas_io::{write_csv_path, WriteCsvOptions};
+    use volas_io::{write_csv_path, write_csv_path_in, WriteCsvOptions};
 
     const WIDTH: usize = 137;
     let columns = (0..WIDTH).map(|_| Column::f64(vec![1.0])).collect();
@@ -467,11 +478,11 @@ fn csv_path_prepares_fallible_storage_before_opening_or_truncating() {
         }
         assert!(matches!(write_csv_path(frame, &invalid, &opts), Err(VolasError::Io(_))));
     }
-    let short = MemoryBudget::with_cap(Some(8191));
-    assert!(matches!(opts.write_path_in_budget(&empty, &invalid, &short), Err(VolasError::Memory(_))));
+    let mut short = MemoryBudget::with_cap(Some(8191));
+    assert!(matches!(write_csv_path_in(&empty, &invalid, &opts, &mut short), Err(VolasError::Memory(_))));
     assert_eq!(short.committed(), 0);
-    let exact = MemoryBudget::with_cap(Some(8192));
-    opts.write_path_in_budget(&empty, &absent, &exact).unwrap();
+    let mut exact = MemoryBudget::with_cap(Some(8192));
+    write_csv_path_in(&empty, &absent, &opts, &mut exact).unwrap();
     assert_eq!(std::fs::read(&absent).unwrap(), b"\"\"\n");
     assert_eq!(exact.committed(), 0);
     std::fs::remove_dir_all(root).unwrap();
@@ -499,4 +510,8 @@ fn csv_string_holds_maximum_precision_scratch_beside_output_growth() {
     let output = frame_to_csv_string(&frame, &opts, &mut exact).unwrap();
     assert_eq!(output.as_bytes(), expected.as_bytes());
     assert_eq!(exact.committed(), expected.len() as u128);
+}
+
+fn plain_selection() -> CsvReadSelection<'static> {
+    CsvReadSelection { dates: &[], index: None }
 }

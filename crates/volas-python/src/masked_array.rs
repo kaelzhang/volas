@@ -217,7 +217,7 @@ impl<'py> MaskedArrayPlan<'py> {
     pub(crate) fn build(
         self,
         depth: CoerceDepth,
-        budget: MemoryBudget,
+        budget: &mut MemoryBudget,
         column_name: Option<&str>,
     ) -> PyResult<Column> {
         self.admit_single()?;
@@ -239,17 +239,14 @@ impl<'py> MaskedArrayPlan<'py> {
                     .map_err(|_| pyerr(volas_core::VolasError::DType(MASK_NOT_BOOL.into())))?;
                 let data = base_ndarray(self.v.as_any())?.cast_into::<PyUntypedArray>()?;
                 let rows = self.contract.rows();
-                let sub = budget
-                    .workspace(NUMPY_MASKED)
-                    .sub_budget(rows, rows as u128)
-                    .map_err(pyerr)?;
+                let _mask = budget.workspace(NUMPY_MASKED).reserve(rows, rows as u128).map_err(pyerr)?;
                 MaskedPair::admit(NUMPY_MASKED, data, mask, &self.contract)?
-                    .read(self.contract.mode(), &sub)
+                    .read(self.contract.mode(), budget)
             }
         }
     }
 
-    fn build_cells(self, budget: MemoryBudget, column_name: Option<&str>) -> PyResult<Column> {
+    fn build_cells(self, budget: &mut MemoryBudget, column_name: Option<&str>) -> PyResult<Column> {
         let rows = self.contract.rows();
         let mask = self.ma.call_method1("getmaskarray", (&self.v,))?;
         let missing = numpy_bools(&mask)?
@@ -290,13 +287,10 @@ impl<'py> MaskedArrayPlan<'py> {
             })?;
             cells.push(cell);
         }
-        let sub = budget
-            .workspace(NUMPY_MASKED)
-            .sub_budget(rows, held)
-            .map_err(pyerr)?;
+        let _cells = budget.workspace(NUMPY_MASKED).reserve(rows, held).map_err(pyerr)?;
         let planned = self
             .contract
-            .within(sub)
+            .within(budget)
             .with_column_name(column_name);
         match planned.budget().dtype() {
             Some(dtype) => crate::sequence::declared_column(&cells, dtype, Some(&planned)),

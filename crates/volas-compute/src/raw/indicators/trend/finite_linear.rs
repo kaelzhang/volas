@@ -11,13 +11,11 @@ use volas_core::Result;
 use volas_numeric::{exact::Csum, wide::{Wide, WideSum},
 };
 
-mod integer;
-mod moments;
+mod coefficients;
 mod polynomial;
 mod trima;
 
-use integer::{Coeff, Divisor, Dyadic, Uint, SUM_BITS, SUM_WORDS};
-pub(crate) use moments::PowerSums;
+use coefficients::{Coeff, Divisor, Dyadic, Uint, SUM_BITS, SUM_WORDS};
 use polynomial::{Kernel, Polynomial};
 pub(super) use trima::TrimaNumerator;
 
@@ -62,16 +60,16 @@ pub(crate) fn mixed_average_difference(
     fast: (f64, Option<(crate::raw::exact_average::Numerator, [usize; 2])>),
     slow: (f64, Option<(crate::raw::exact_average::Numerator, [usize; 2])>),
 ) -> (f64, Wide, Wide) {
-    use crate::raw::exact_average::REMAINDER_BITS;
+    let remainder_bits = (-1074 - volas_numeric::moments::FixedNumerator::BINARY_UNITS) as usize;
     let integer = |(rounded, exact): (f64, Option<(crate::raw::exact_average::Numerator, [usize; 2])>)| {
         if let Some((numerator, factors)) = exact {
-            let (negative, magnitude) = numerator.magnitude();
+            let signed = numerator.signed_int();
             let mut divisor = Divisor::from_word(factors[0] as u64);
             divisor.mul_word(factors[1] as u64);
-            Some((Dyadic::new(Uint(magnitude).shifted(0), negative), divisor))
+            Some((Dyadic::new(signed.magnitude.shifted(0), signed.negative), divisor))
         } else if rounded.is_finite() {
             let mut numerator = Dyadic::ZERO;
-            numerator.add_product_shifted(rounded, &Coeff::ONE, REMAINDER_BITS);
+            coefficients::add_product(&mut numerator, rounded, &Coeff::ONE, remainder_bits);
             Some((numerator, Divisor::ONE))
         } else {
             None
@@ -84,17 +82,17 @@ pub(crate) fn mixed_average_difference(
     let mut numerator = a.scaled(&b_divisor.shifted(0), false);
     numerator.add(&b.scaled(&a_divisor.shifted(0), true));
     let divisor = a_divisor.mul(&b_divisor);
-    let rounded = numerator.round_with_remainder_bits(&divisor, REMAINDER_BITS);
+    let rounded = coefficients::project(&numerator, &divisor, remainder_bits);
     let project_wide = |numerator: Dyadic| {
-        numerator.round_wide(&divisor).scale_pow2(-(REMAINDER_BITS as i64))
+        coefficients::project_wide(&numerator, &divisor, remainder_bits)
     };
     let wide = if rounded.is_infinite() { project_wide(numerator) } else { Wide::of(rounded) };
     let residual = if rounded.is_finite() {
-        numerator.add_product_shifted(-rounded, &Coeff::new(divisor, false), REMAINDER_BITS);
+        coefficients::add_product(&mut numerator, -rounded, &Coeff::new(divisor, false), remainder_bits);
         project_wide(numerator)
     } else if wide.is_finite() {
         let (significand, power) = wide.parts();
-        numerator.add_product_shifted(-significand, &Coeff::new(divisor, false), REMAINDER_BITS + power as usize);
+        coefficients::add_product(&mut numerator, -significand, &Coeff::new(divisor, false), remainder_bits + power as usize);
         project_wide(numerator)
     } else {
         Wide::of(0.0)
@@ -103,9 +101,7 @@ pub(crate) fn mixed_average_difference(
 }
 
 pub(crate) fn wide_window_sum(numerator: crate::raw::exact_average::Numerator) -> Wide {
-    let (negative, magnitude) = numerator.magnitude();
-    Dyadic::new(Uint(magnitude).shifted(0), negative).round_wide(&Divisor::ONE)
-        .scale_pow2(-(crate::raw::exact_average::REMAINDER_BITS as i64))
+    numerator.wide()
 }
 
 /// Recover an integer-weighted window's exact quotient without heap storage.
@@ -116,7 +112,7 @@ pub(crate) fn exact_linear_window(
     let mut special = 0.0;
     for (value, weight) in rows {
         if value.is_finite() {
-            sum.add_product(value, &Coeff::new(Uint::from_word(weight as u64), false));
+            coefficients::add_product(&mut sum, value, &Coeff::new(Uint::from_word(weight as u64), false), 0);
         } else if weight != 0 {
             special += value;
         }
@@ -124,7 +120,7 @@ pub(crate) fn exact_linear_window(
     if !special.is_finite() { return special; }
     let mut divisor = Divisor::from_word(factors[0] as u64);
     divisor.mul_word(factors[1] as u64);
-    sum.round(&divisor)
+    coefficients::project(&sum, &divisor, 0)
 }
 
 
@@ -153,7 +149,7 @@ impl Checkpoint {
     #[cold]
     fn promote(&mut self, narrow: [Csum; ORDER]) {
         count_work(0, 1, 0);
-        self.sums = Sums::Wide(narrow.map(Dyadic::from_sum));
+        self.sums = Sums::Wide(narrow.map(coefficients::from_sum));
     }
 
     #[inline(always)]
@@ -175,7 +171,7 @@ impl Checkpoint {
             self.promote(exact);
         }
         if let Sums::Wide(sums) = &mut self.sums {
-            sums[index].add_product(value, weight);
+            coefficients::add_product(&mut sums[index], value, weight, 0);
         }
     }
 
@@ -201,7 +197,7 @@ impl Checkpoint {
         if let Sums::Wide(sums) = &self.sums {
             let mut narrow = [Csum::default(); ORDER];
             for (target, sum) in narrow[..order].iter_mut().zip(sums) {
-                let Some(sum) = sum.try_csum() else { return; };
+                let Some(sum) = coefficients::try_csum(sum) else { return; };
                 // The next difference shift adds two retained sums before
                 // applying the boundary terms.
                 if sum.words().0.abs() > f64::MAX / 2.0 { return; }
@@ -222,23 +218,23 @@ impl Checkpoint {
                     if lo == 0.0 { return if hi == 0.0 { 0.0 } else { hi / divisor }; }
                     if let Some(value) = certify_quotient(hi, lo, divisor) { return value; }
                 }
-                Dyadic::from_sum(sum).round(&composition.divisor)
+                coefficients::project(&coefficients::from_sum(sum), &composition.divisor, 0)
             }
-            Sums::Wide(sums) => sums[0].round(&composition.divisor),
+            Sums::Wide(sums) => coefficients::project(&sums[0], &composition.divisor, 0),
         }
     }
 
     fn wide_mean(&self, composition: &LinearComposition) -> Wide {
         let exact = match &self.sums {
-            Sums::Narrow(sums) => Dyadic::from_sum(sums[0]),
+            Sums::Narrow(sums) => coefficients::from_sum(sums[0]),
             Sums::Wide(sums) => sums[0],
         };
-        exact.round_wide(&composition.divisor)
+        coefficients::project_wide(&exact, &composition.divisor, 0)
     }
 
     fn matches(&self, expected: &Self, order: usize) -> bool {
         let exact = |state: &Self, index: usize| match &state.sums {
-            Sums::Narrow(sums) => Dyadic::from_sum(sums[index]),
+            Sums::Narrow(sums) => coefficients::from_sum(sums[index]),
             Sums::Wide(sums) => sums[index],
         };
         self.end == expected.end && self.bad == expected.bad
@@ -338,8 +334,8 @@ fn certify_quotient(hi: f64, lo: f64, divisor: f64) -> Option<f64> {
 #[derive(Clone)]
 pub struct FiniteComposition {
     parameters: [usize; 9],
-    first: LinearComposition,
-    base: Option<LinearComposition>,
+    first: Box<LinearComposition>,
+    base: Option<Box<LinearComposition>>,
 }
 
 #[derive(Clone)]
@@ -357,7 +353,7 @@ impl FiniteComposition {
     fn new(kernel: Kernel, sources: usize, parameters: [usize; 9]) -> Option<Self> {
         Some(Self {
             parameters,
-            first: LinearComposition::new(kernel, sources)?,
+            first: Box::new(LinearComposition::new(kernel, sources)?),
             base: None,
         })
     }
@@ -370,7 +366,7 @@ impl FiniteComposition {
         let mut composition = Self::new(Kernel::average(fast_kind, fast_period)?, 1, [
             6, fast_period, fast.parameters().1, slow_period, slow.parameters().1, 0, 0, 0, 0,
         ])?;
-        composition.base = Some(LinearComposition::new(Kernel::average(slow_kind, slow_period)?, 1)?);
+        composition.base = Some(Box::new(LinearComposition::new(Kernel::average(slow_kind, slow_period)?, 1)?));
         Some(composition)
     }
 
@@ -448,7 +444,7 @@ impl FiniteComposition {
 
     /// Fixed checkpoint width in f64 words, including space for promotion.
     pub fn state_words(&self) -> usize {
-        self.first.state_words() + self.base.as_ref().map_or(0, LinearComposition::state_words)
+        self.first.state_words() + self.base.as_deref().map_or(0, LinearComposition::state_words)
     }
 }
 
@@ -790,7 +786,7 @@ impl FiniteComposition {
             composition.cold(row, &at).is_some_and(|(expected, _)| current.matches(&expected, composition.order))
         };
         let (first, base) = state.split_at(self.first.state_words());
-        matches(&self.first, first) && self.base.as_ref().is_none_or(|composition| matches(composition, base))
+        matches(&self.first, first) && self.base.as_deref().is_none_or(|composition| matches(composition, base))
     }
 
 

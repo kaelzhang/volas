@@ -169,9 +169,9 @@ pub(crate) fn indicator_options(
 }
 
 pub(crate) fn quantile(q: f64) -> PyResult<volas_core::Reduction> {
-    volas_core::validate_quantile(q).map_err(pyerr)?;
+    volas_compute::window::validate_quantile(q).map_err(pyerr)?;
     Ok(volas_core::Reduction::Quantile {
         q,
-        interpolation: volas_core::QuantileInterpolation::Linear,
+        interpolation: volas_core::QuantileMethod::Linear,
     })
 }

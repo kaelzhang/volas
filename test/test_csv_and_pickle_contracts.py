@@ -93,15 +93,16 @@ def test_out_of_bounds_index_raises_index_error():
 def test_pickle_rejects_extra_keys_in_window_and_index_records():
     df = volas.DataFrame({"close": [1.0, 2.0, 3.0]}, window=2, max_lookback=1)
     _, (state,) = df.__reduce__()
+    assert state["version"] == 9
+    assert isinstance(state["continuation"], bytes)
 
-    bad_window = dict(state)
-    bad_window["window"] = dict(state["window"], extra_key=123)
-    with pytest.raises(ValueError, match="invalid window record fields"):
-        volas_rs._unpickle(bad_window)
+    bad_state = dict(state, extra_key=123)
+    with pytest.raises(ValueError, match="invalid record fields"):
+        volas_rs._unpickle(bad_state)
 
     bad_index = dict(state)
     bad_index["index"] = dict(state["index"], extra_key=456)
-    with pytest.raises(ValueError, match="invalid index record fields"):
+    with pytest.raises(ValueError, match="invalid record fields"):
         volas_rs._unpickle(bad_index)
 
 
@@ -109,13 +110,19 @@ def test_pickle_rejects_dict_subclass_for_window_and_index():
     class SubDict(dict):
         pass
 
+    class SubBytes(bytes):
+        pass
+
     df = volas.DataFrame({"close": [1.0, 2.0, 3.0]}, window=2, max_lookback=1)
     _, (state,) = df.__reduce__()
 
-    sub_window = dict(state)
-    sub_window["window"] = SubDict(state["window"])
     with pytest.raises(TypeError):
-        volas_rs._unpickle(sub_window)
+        volas_rs._unpickle(SubDict(state))
+
+    sub_continuation = dict(state)
+    sub_continuation["continuation"] = SubBytes(state["continuation"])
+    with pytest.raises(TypeError):
+        volas_rs._unpickle(sub_continuation)
 
     sub_index = dict(state)
     sub_index["index"] = SubDict(state["index"])
@@ -126,7 +133,7 @@ def test_pickle_rejects_dict_subclass_for_window_and_index():
 def test_pickle_distinguishes_wrong_field_type_from_invalid_schema_version():
     restore, (state,) = volas.DataFrame({"close": [4, 7]}).__reduce__()
     with pytest.raises(TypeError) as wrong_type:
-        restore(dict(state, origin="bad"))
+        restore(dict(state, continuation="bad"))
     assert type(wrong_type.value) is TypeError
 
     with pytest.raises(ValueError, match="format or schema version does not match") as wrong_version:

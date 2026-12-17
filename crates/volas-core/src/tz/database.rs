@@ -1,5 +1,4 @@
-//! Rust-only source adapter. Python supplies bytes from its own TZPATH/package
-//! resolver instead of consulting these OS paths.
+//! Timezone file grammar, exact-case lookup, and the Rust named-zone registry.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,7 +12,7 @@ struct Registry {
     load: Mutex<()>,
 }
 
-pub(super) fn valid_key(key: &str) -> bool {
+pub fn valid_key(key: &str) -> bool {
     !key.is_empty() && !key.contains('\\') && !key.contains('\0')
         && key.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
 }
@@ -46,8 +45,8 @@ fn read(key: &str) -> Result<Arc<ZoneRules>> {
 
 fn read_from(dirs: &[std::path::PathBuf], key: &str) -> Result<Arc<ZoneRules>> {
     for path in dirs {
-        if let Some(bytes) = exact_file(path, key).and_then(|file| std::fs::read(file).ok()) {
-            return ZoneRules::load(key, bytes, path.to_string_lossy().into_owned(), version(path));
+        if let Some(ZoneFile { bytes, release }) = read_zone_file(path, key)? {
+            return ZoneRules::load(key, bytes, path.to_string_lossy().into_owned(), release);
         }
     }
     Err(VolasError::Value(format!("unknown timezone {key:?}")))
@@ -77,9 +76,26 @@ fn directories(override_path: Option<std::ffi::OsString>) -> Vec<std::path::Path
     }
 }
 
-fn version(directory: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(directory.join("tzdata.zi")).ok()?;
-    text.lines().find_map(|line| line.strip_prefix("# version ").map(|v| v.trim().to_string()))
+pub struct ZoneFile {
+    pub bytes: Vec<u8>,
+    pub release: Option<String>,
+}
+
+pub fn parse_release(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| line.strip_prefix("# version "))?
+        .split_whitespace().next()
+}
+
+pub fn read_zone_file(root: &std::path::Path, key: &str) -> Result<Option<ZoneFile>> {
+    if !valid_key(key) {
+        return Err(VolasError::Value(format!("invalid timezone key {key:?}")));
+    }
+    let Some(bytes) = exact_file(root, key).and_then(|file| std::fs::read(file).ok()) else {
+        return Ok(None);
+    };
+    let release = std::fs::read_to_string(root.join("tzdata.zi")).ok()
+        .and_then(|text| parse_release(&text).map(str::to_owned));
+    Ok(Some(ZoneFile { bytes, release }))
 }
 
 #[cfg(test)]
@@ -143,6 +159,7 @@ mod tests {
         for key in ["", "/etc/passwd", "../UTC", "a/../UTC", "a/./UTC", "a//UTC", "UTC/", "a\\UTC", "a\0UTC"] {
             assert!(!valid_key(key), "{key:?}");
             assert!(load(key).is_err());
+            assert!(read_zone_file(Path::new("."), key).is_err());
         }
         assert!(valid_key("America/New_York"));
         assert!(load("Not/A_Timezone").is_err());
@@ -154,11 +171,12 @@ mod tests {
     fn version_is_optional_and_read_from_the_selected_directory() {
         let temp = std::env::temp_dir().join(format!("volas-tz-version-{}", std::process::id()));
         std::fs::create_dir_all(&temp).unwrap();
-        assert_eq!(version(&temp), None);
-        std::fs::write(temp.join("tzdata.zi"), "# source\n# version 2026b\n").unwrap();
-        assert_eq!(version(&temp).as_deref(), Some("2026b"));
+        std::fs::write(temp.join("UTC"), b"fixture").unwrap();
+        assert_eq!(read_zone_file(&temp, "UTC").unwrap().unwrap().release, None);
+        std::fs::write(temp.join("tzdata.zi"), "# source\n# version 2026b   fields\n# version ignored\n").unwrap();
+        assert_eq!(read_zone_file(&temp, "UTC").unwrap().unwrap().release.as_deref(), Some("2026b"));
         std::fs::write(temp.join("tzdata.zi"), "# unknown\n").unwrap();
-        assert_eq!(version(&temp), None);
+        assert_eq!(read_zone_file(&temp, "UTC").unwrap().unwrap().release, None);
         std::fs::remove_dir_all(temp).unwrap();
     }
 

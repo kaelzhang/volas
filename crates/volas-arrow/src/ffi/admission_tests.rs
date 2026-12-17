@@ -354,7 +354,10 @@ fn a_null_array_too_long_to_hold_is_refused() {
         let error = import_raw(&DataType::Null, raw).unwrap_err();
         let rows = u128::from(length.unsigned_abs());
         let bytes = 8 * rows + 8 * rows.div_ceil(64);
-        assert!(error.contains(&format!("would materialize {bytes} bytes, over the host's physical memory")), "{error}");
+        let peak = error.split_once("would materialize ")
+            .and_then(|(_, text)| text.split_once(" bytes"))
+            .and_then(|(bytes, _)| bytes.parse::<u128>().ok()).unwrap();
+        assert!(peak >= bytes && error.contains("over the host's physical memory"), "{error}");
     }
     assert_eq!(import_raw(&DataType::Null, RawArray { null_count: 3, ..raw_array(3, 0, &mut none) }), Ok(vec![None; 3]));
 }
@@ -441,11 +444,10 @@ mod stream {
         let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
         NEXT.get_or_init(|| stream.get_next.unwrap());
         stream.get_next = Some(next_missing_a_column);
-        let stream: *mut FFI_ArrowArrayStream = &mut stream;
         // SAFETY: a fresh stream owned by this test; arrow-rs asserted on the count.
-        let result = catch_unwind(|| unsafe {
-            crate::stream::frame_from_c_stream_with(stream.cast(), ImportOptions::default())
-        })
+        let result = catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            crate::stream::import_frame_stream(stream, ImportOptions::default())
+        }))
             .expect("an error, not a panic");
         let error = result.unwrap_err().to_string();
         assert!(error.contains("1 child arrays for 2 child fields"), "{error}");

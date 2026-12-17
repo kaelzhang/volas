@@ -1,6 +1,6 @@
 //! Window expiry and incremental updates to the mathematical summary.
 
-use super::{Class, Clock, ExactMath, IndicatorCursor, Math, Numerator, Reduction, Sample, WindowKind, WindowSpec, previous_position};
+use super::{JointCellFact, Clock, ExactMath, IndicatorCursor, Math, Numerator, Reduction, Sample, WindowKind, WindowSpec, previous_position};
 use volas_numeric::exact::{Csum, ExactExpansion, anchors_at, square_terms};
 
 impl WindowKind {
@@ -178,7 +178,7 @@ impl WindowSpec {
                         .map(&get)
                         .chain(std::iter::once(newest))
                         .filter_map(|row| {
-                            if row.class(this.slots) != Class::Finite { return None; }
+                            if row.class(this.slots) != JointCellFact::Finite { return None; }
                             let terms = this.narrow_terms(row);
                             Some([terms[2], terms[4], terms[6]])
                         });
@@ -415,14 +415,14 @@ impl Math {
                 if entering { *count += 1; } else { *count -= 1; }
             };
             match sample.class(spec.slots) {
-                Class::Gap => update(&mut this.gaps),
-                Class::Nan => update(&mut this.nans),
-                Class::Positive => update(&mut this.positive),
-                Class::Negative => update(&mut this.negative),
-                Class::Mixed => { update(&mut this.positive); update(&mut this.negative); }
-                Class::Finite if spec.kind.has_extrema_queue() || spec.kind.bar_window()
+                JointCellFact::Na => update(&mut this.gaps),
+                JointCellFact::Nan => update(&mut this.nans),
+                JointCellFact::PositiveInfinity => update(&mut this.positive),
+                JointCellFact::NegativeInfinity => update(&mut this.negative),
+                JointCellFact::MixedInfinity => { update(&mut this.positive); update(&mut this.negative); }
+                JointCellFact::Finite if spec.kind.has_extrema_queue() || spec.kind.bar_window()
                     || matches!(spec.kind, WindowKind::LaggedPair | WindowKind::Rolling(_) | WindowKind::LinearRegression(_)) => {}
-                Class::Finite if matches!(spec.kind, WindowKind::VolumeWeightedAverage)
+                JointCellFact::Finite if matches!(spec.kind, WindowKind::VolumeWeightedAverage)
                     || spec.kind.has_dispersion_moments() || spec.kind.has_univariate_reduction()
                     || spec.kind.has_pair_reduction() =>
                 {
@@ -432,11 +432,11 @@ impl Math {
                         sum.add(sign * term);
                     }
                 }
-                Class::Finite if spec.signal_terms() && spec.exact_width != 0 => {
+                JointCellFact::Finite if spec.signal_terms() && spec.exact_width != 0 => {
                     let sign = if entering { 1.0 } else { -1.0 };
                     spec.add_exact(&mut this.numerators_mut()[0], sample, sign, 1);
                 }
-                Class::Finite => {
+                JointCellFact::Finite => {
                     let sign = if entering { 1.0 } else { -1.0 };
                     let x = sample.values[0].expect("finite input");
                     this.exact.account(sample, entering);

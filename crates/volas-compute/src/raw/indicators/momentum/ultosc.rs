@@ -23,7 +23,7 @@ pub fn ultosc_pass_with(
     }
     let mut terms = workspace.alloc_vec::<[f64; 2]>(n - 1, 0)?;
     ultosc_terms(high, low, close, &mut terms);
-    let slide_ws = workspace.with_resident(terms.capacity() as u128 * size_of::<[f64; 2]>() as u128);
+    let slide_ws = workspace.clone();
     if bounded || volas_core::missing::input_fact(terms.as_flattened()).is_bounded() {
         ultosc_slide::<true>(&terms, bars, periods, lookback, origin, &slide_ws)
     } else {

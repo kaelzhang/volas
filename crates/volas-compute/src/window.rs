@@ -19,12 +19,14 @@ pub(crate) use params::WindowError;
 pub use params::{
     resolve_alpha, validate_alpha, validate_quantile, validate_rank, validate_window,
 };
-use volas_core::{Column, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions};
+use volas_core::{Column, MemoryBudget, NanPolicy, RankMethod, ReductionOptions};
+use volas_numeric::QuantileMethod;
 use crate::Clock;
 
 use std::collections::HashMap;
 use volas_numeric::exact::Center;
-use volas_numeric::exact::{read_certified_variance, square_terms, Csum};
+use volas_numeric::exact::Csum;
+use volas_numeric::moments::{Dispersion, FixedVariance};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
 /// The trailing window over `i`: `[start, i]`.
@@ -200,59 +202,39 @@ fn try_window_center(rows: &[f64], budget: &SpillBudget) -> Result<Center, Spill
     Ok(Center::from_sum(sum.words(), rows.len() as f64))
 }
 
-// Exact re-summing calls its iterator from a separately compiled function.
-volas_numeric::fma_dispatch! {
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
-fn recovery_square_terms(x: f64) -> [f64; 3] {
-    square_terms(x)
-}
-}
-
-volas_numeric::fma_dispatch! {
-/// The variance with `ddof` degrees of freedom of each window's present values, from
-/// their exact sums `[Σx, Σx²]` ([`square_terms`]): `(n·Σx² − (Σx)²) / (n·(n − ddof))`
-/// by [`read_certified_variance`] — bit-identical to the exact `Wide`
-/// fallback however the window's level dwarfs its spread, exactly zero for a constant
-/// window, NaN when the window holds no more than `ddof` values. A function of the
-/// window's values alone (no shift by an absolute position: this API is a stateless
-/// snapshot). Amortized `O(n)` across both ordinary and extreme-magnitude inputs:
-/// windows whose moments are uncertified or leave the trusted range
-/// ([`volas_numeric::window`]: squares that overflowed, underflowed, or sit near a
-/// rounding midpoint) either prove constant in amortized `O(1)` or hand off to
-/// segment-amortized scaled / wide sliding sums ([`volas_numeric::window`]), rebuilding
-/// at most once per window length (doubling segments for expanding windows).
-/// `read(variance, count)` is the statistic, of degree `degree` in the data (2 a
-/// variance, 1 a standard deviation or error).
-#[allow(clippy::too_many_arguments)]
+/// Read dispersion from the exact state of the selected finite sample.
 fn present_var(
-    data: (usize, impl Fn(usize) -> f64), window: usize, min_periods: usize, ddof: usize, degree: u8,
-    read: impl Fn(f64, usize) -> f64, out: Vec<f64>, budget: &SpillBudget,
-) -> Result<Vec<f64>, SpillExhausted> {
-    let (len, at) = data;
-    let mut run = volas_numeric::window::FlatRun::default();
-    present_sums_at(
-        (len, &at),
-        window,
-        min_periods,
-        (square_terms, recovery_square_terms),
-        |i, sums, n| {
-            let words = sums[0].words();
-            match read_certified_variance(
-                n, ddof, sums.iter().all(Csum::is_exact), words, words, &sums[1..],
-                || Err(()),
-            ) {
-                Ok(variance) => Ok(Some(read(variance, n))),
-                Err(()) if range::is_constant_window(&at, window, i, &mut run) => {
-                    Ok(Some(read(0.0, n)))
-                }
-                Err(()) => Ok(None),
+    (len, at): (usize, impl Fn(usize) -> f64), window: usize, min_periods: usize,
+    ddof: usize, kind: Dispersion, mut out: Vec<f64>,
+) -> Vec<f64> {
+    let mut moments = FixedVariance::new();
+    let mut count = 0;
+    let mut infinite = 0;
+    for row in 0..len {
+        if row >= window {
+            let old = at(row - window);
+            if old.is_finite() {
+                count -= 1;
+                moments.update(old, false);
+            } else if old.is_infinite() {
+                infinite -= 1;
             }
-        },
-        |start, out| range::finish_var((len, &at), window, min_periods, (ddof, degree), start, &read, out, budget),
-        out,
-        budget,
-    )
-}
+        }
+        let value = at(row);
+        if value.is_finite() {
+            count += 1;
+            moments.update(value, true);
+        } else if value.is_infinite() {
+            infinite += 1;
+        }
+        let value = if infinite == 0 && count >= min_periods {
+            moments.readout(count).and_then(|sample| sample.project(ddof, kind))
+        } else {
+            None
+        };
+        out.push(value.unwrap_or(f64::NAN));
+    }
+    out
 }
 
 #[inline(always)]
@@ -385,7 +367,7 @@ trailing!(nunique, WindowMetric::Nunique);
 trailing!(var, WindowMetric::Var(ddof), ddof: usize);
 trailing!(std, WindowMetric::Std(ddof), ddof: usize);
 trailing!(sem, WindowMetric::Sem(ddof), ddof: usize);
-trailing!(quantile, WindowMetric::Quantile { q, interpolation }, q: f64, interpolation: QuantileInterpolation);
+trailing!(quantile, WindowMetric::Quantile { q, interpolation }, q: f64, interpolation: QuantileMethod);
 trailing!(rank, WindowMetric::Rank { method, ascending, pct }, method: RankMethod, ascending: bool, pct: bool);
 
 /// Compute trailing rolling sample covariance between `x` and `y` within `budget`.

@@ -132,7 +132,7 @@ def test_the_replacement_path_checks_the_index_kind_and_awareness():
 
 def test_unlabelled_rows_never_repeat_or_overflow_an_integer_label():
     df = volas.DataFrame({'x': [10, 20]}, index=[1, 0])
-    with pytest.raises(ValueError, match='already in the index'):
+    with pytest.raises(ValueError, match='an earlier row has that label'):
         df.append(volas.DataFrame({'x': [30]}))
     assert df.index.tolist() == [1, 0]
     top = volas.DataFrame({'x': [10]}, index=[2**63 - 1])
@@ -144,8 +144,8 @@ def test_unlabelled_rows_never_repeat_or_overflow_an_integer_label():
 # --- cached directive columns are never appended -----------------------------------------
 
 INVALID_APPEND_INPUT = (
-    "cannot append columns ['ema:2']: they are cached directives that this DataFrame "
-    "computes itself. Select the data columns first, e.g. "
+    'cannot append cached directive columns ["ema:2"]; append data columns '
+    '["open", "high", "low", "close", "volume"], e.g. '
     "df.append(other[['open', 'high', 'low', 'close', 'volume']])."
 )
 

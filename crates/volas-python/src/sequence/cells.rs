@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyString};
 use volas_core::numeric::{exact_into, i64_to_f64_exact, ExactConverted, ExactTarget, ExactValue};
 use volas_core::{
-    BufferKind, Column, DType, FloatNaNMode, TextCastCell, TextCastPrice, Validity, ValiditySpec,
+    Column, DType, FloatNaNMode, TextCastCell, TextCastPrice, Validity,
 };
 
 use super::{admit_str_column_builder, str_column_bytes, SequenceSnapshot, Utf8Counter};
@@ -324,20 +324,7 @@ impl<'py> CellLayout<'py> {
     pub(crate) fn column_bytes(&self) -> u128 {
         match self.dtype {
             DType::Utf8 => str_column_bytes(self.rows, self.text_bytes, self.masked),
-            dtype => {
-                let validity = if self.masked && self.rows > 0 {
-                    ValiditySpec::Bitmap { rows: self.rows }
-                } else {
-                    ValiditySpec::None
-                };
-                BufferKind::FixedColumn {
-                    dtype,
-                    rows: self.rows,
-                    spare: 0,
-                    validity,
-                }
-                .bytes()
-            }
+            dtype => crate::frame_input::fixed_bytes(dtype, self.rows, self.masked && self.rows > 0),
         }
     }
 

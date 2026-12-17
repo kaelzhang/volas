@@ -221,8 +221,7 @@ def test_a_label_retained_in_the_hidden_margin_is_still_unique():
     assert w.index.tolist() == [30, 40]
     with pytest.raises(ValueError) as err:
         w.append(_labelled([20], [9.0]))
-    assert str(err.value) == ("cannot append label 20: an earlier row with that label is "
-                              "still retained in the window's hidden margin (max_lookback)")
+    assert str(err.value) == "label 20 is already in the retained lookback margin (max_lookback)"
     with pytest.raises(ValueError, match='an earlier row has that label'):
         w.append(_labelled([30], [9.0]))
 
@@ -246,7 +245,7 @@ def test_unlabelled_rows_continue_unique_over_the_retained_rows_only():
     assert w.index.tolist() == [10, 11]
     # a continued label a retained row still holds raises, frame unchanged
     w.append(_labelled([9], [6.0]))  # retained: 10 (margin), 11, 9
-    with pytest.raises(ValueError, match='the next label 10 is already in the index'):
+    with pytest.raises(ValueError, match='label 10 is already in the retained lookback margin'):
         w.append(volas.DataFrame({'close': [7.0]}))
     assert w.index.tolist() == [11, 9]
 

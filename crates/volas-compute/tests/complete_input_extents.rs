@@ -6,7 +6,7 @@ use volas_compute::metadata::CumulativeVolume;
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, MaterializationPlan, MemoryBudget, VolasError};
+use volas_core::{Column, MemoryBudget, VolasError};
 use volas_compute::{Clock, IndicatorOptions};
 
 fn obv_codec() -> (IndicatorCodec, AdmittedWorkspace) {
@@ -15,13 +15,8 @@ fn obv_codec() -> (IndicatorCodec, AdmittedWorkspace) {
         IndicatorOptions::default(),
     )
     .unwrap();
-    let mut plan = MaterializationPlan::new("OBV extent test", REAL.len());
-    let scratch = plan.push_workspace(0, codec.peak_state_bytes().unwrap());
-    let mut budget = MemoryBudget::host_default();
-    let mut _s = budget.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let workspace = admitted.workspace(scratch).unwrap();
-    admitted.finish(); _s.commit();
+    let budget = MemoryBudget::host_default();
+    let workspace = budget.workspace("OBV extent test");
     (codec, workspace)
 }
 

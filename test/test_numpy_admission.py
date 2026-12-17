@@ -429,7 +429,7 @@ def test_the_restore_reads_datetime_values_and_index_labels_by_their_layout():
         state = state_of(source)
         labels = laid_out(ns, 'int64', offset, stride).view(Overriding)
         state['index'] = {**state['index'], 'labels': labels}
-        state['columns'][1] = ('datetime64[ns]', laid_out(ns, 'int64', offset, stride), None)
+        state['columns'][1] = ('t', ('datetime64[ns]', laid_out(ns, 'int64', offset, stride), None))
         assert volas_rs._unpickle(state).equals(source)
         series_state = state_of(DataFrame({'x': [1.0, 2.0, 3.0]}, index=[5, 6, 7])['x'])
         series_state['index'] = {**series_state['index'], 'labels': laid_out([5, 6, 7], 'int64', offset, stride)}
@@ -468,13 +468,13 @@ def test_the_restore_refuses_a_validity_of_another_length_or_dtype():
             restored_column(dtype, values, np.ones(1, dtype=bool))
     with pytest.raises(ValueError, match='NA bitmap is not a 1-D bool array'):
         restored_column('int64', np.array([10, 20, 30]), np.ones(3, dtype='uint8'))
-    with pytest.raises(ValueError, match='int64 values are not a 1-D int64 array'):
+    with pytest.raises(ValueError, match='column values must be a one-dimensional array of the declared dtype'):
         restored_column('int64', np.array([1.0, 2.0, 3.0]))
     with pytest.raises(ValueError, match='bool values are not a 1-D bool array'):
         restored_column('bool', np.array([0, 1, 1], dtype='uint8'))
     state = state_of(DataFrame({'x': [1.0]}, index=[4])['x'])
     state['index'] = {**state['index'], 'labels': np.array([4.0])}
-    with pytest.raises(ValueError, match='the index labels are not a 1-D int64 array'):
+    with pytest.raises(ValueError, match='pickle index labels must be a one-dimensional array of the declared dtype'):
         volas_rs._unpickle(state)
 
 
@@ -484,33 +484,14 @@ def bars(n, start=0):
                       'volume': np.arange(start, start + n) + 5.0})
 
 
-def words_of(state):
-    """Every continuation word array of a frame state, by where it sits."""
-    found = {}
-    for column in state['computed']:
-        name = column['name']
-        if column['state'] is not None:
-            found[name, 'state'] = column['state']['words']
-        if column['state_before_last'] is not None:
-            found[name, 'state_before_last'] = column['state_before_last']['words']
-        if column['checkpoint'] is not None and column['checkpoint']['state'] is not None:
-            found[name, 'checkpoint'] = column['checkpoint']['state']
-    return found
-
-
 def relaid(state, offset, stride):
-    """`state` with every continuation word array moved to the layout."""
-    for column in state['computed']:
-        at = column['state']
-        if at is not None:
-            at['words'] = laid_out(at['words'], 'float64', offset, stride).view(Overriding)
-        previous = column['state_before_last']
-        if previous is not None:
-            previous['words'] = laid_out(previous['words'], 'float64', offset, stride)
-        point = column['checkpoint']
-        if point is not None and point['state'] is not None:
-            point['state'] = laid_out(point['state'], 'float64', offset, stride).view(Overriding)
-    return state
+    """`state` with every physical column value array moved to the layout."""
+    rebuilt = []
+    for name, (dtype, values, mask) in state['columns']:
+        if dtype in ('float64', 'float32', 'int64', 'int32'):
+            values = laid_out(values, dtype, offset, stride).view(Overriding)
+        rebuilt.append((name, (dtype, values, mask)))
+    return {**state, 'columns': rebuilt}
 
 
 def continued():
@@ -528,17 +509,21 @@ def windowed():
 
 @pytest.mark.parametrize('offset, stride', [(1, 9), (0, 9), (1, 8), (3, 16)])
 def test_the_restore_reads_continuation_state_and_checkpoints_by_their_layout(offset, stride):
-    kinds = set()
     for make in (continued, windowed):
         source = make()
-        expected = words_of(state_of(source))
-        kinds |= {kind for _, kind in expected}
-        loaded = volas_rs._unpickle(relaid(state_of(source), offset, stride))
-        read_back = words_of(state_of(loaded))
-        assert read_back.keys() == expected.keys()
-        for key, words in expected.items():
-            assert read_back[key].tobytes() == np.asarray(words).tobytes(), key
-    assert kinds == {'state', 'state_before_last', 'checkpoint'}
+        raw = state_of(source)
+        assert raw['version'] == 9 and isinstance(raw['continuation'], bytes)
+        loaded = volas_rs._unpickle(relaid(raw, offset, stride))
+        assert state_of(loaded)['continuation'] == raw['continuation']
+        extra = bars(5, 700)
+        source.append(extra)
+        loaded.append(extra)
+        for directive in ('ema:12', 'macd'):
+            np.testing.assert_array_equal(
+                loaded[directive].to_numpy().view('uint64'),
+                source[directive].to_numpy().view('uint64'),
+            )
+        assert loaded.equals(source)
     assert CALLS == []
 
 
@@ -911,8 +896,7 @@ def test_flexible_dtype_refusal_precedes_any_numpy_probe_with_visible_data_live(
             return orig_result_type(*args, **kwargs)
 
         for run in (lambda: frame.to_numpy(dtype="U", na_value=fill),
-                    lambda: frame.exec("x", dtype="U", na_value=fill),
-                    lambda: frame._export_plan("exec_dtype", directive="x", dtype="U", na_value=fill)):
+                    lambda: frame.exec("x", dtype="U", na_value=fill)):
             calls.clear()
             with patch.object(np, "empty", empty), patch.object(np, "result_type", result_type):
                 with pytest.raises(MemoryError, match="NumPy dtype probe"):

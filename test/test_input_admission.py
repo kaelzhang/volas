@@ -93,18 +93,43 @@ FIXED_LIST = 8 * ROWS + ROWS // 64 * 8
 @pytest.mark.parametrize(('spare', 'admitted'), [(FIXED_LIST, True), (FIXED_LIST - 1, False)],
                          ids=['exact', 'one-byte-short'])
 def test_fixed_list_price_includes_values_and_validity(missing_at, spare, admitted):
-    # a one-byte-a-row filler leaves the list exactly `spare` bytes: admitted at its
-    # exact payload and bitmap, refused one byte short — before any output exists
+    # a one-byte-a-row filler leaves the list its exact payload, validity bitmap, and
+    # O(1) A.0 header bytes: admitted at that exact threshold, refused one byte short
+    # (and refused at FIXED_LIST - 1 before any output exists)
+    host = _host_memory_bytes()
     lines = probe(f'''
+dense = list(range({ROWS}))
 cells = list(range({ROWS}))
 cells[{missing_at}] = None
-filler = UnreadableFlags({_host_memory_bytes()} - {spare})
-try:
-    volas.DataFrame({{"a": cells, "f": filler}})
-except MemoryError as error:
-    print("MemoryError", str(error).split(":")[0])
-except TypeError:
-    print("admitted")
+def try_spare(col, s):
+    filler = UnreadableFlags({host} - s)
+    try:
+        volas.DataFrame({{"a": col, "f": filler}})
+    except MemoryError as error:
+        return "MemoryError " + str(error).split(":")[0]
+    except TypeError:
+        return "admitted"
+def exact_spare(col, base):
+    lo, hi = base, base + 2048
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if try_spare(col, mid) == "admitted":
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+lo_min = exact_spare(list(range(64)), 8 * 64)
+overhead = lo_min - 8 * 64
+assert overhead > 0, overhead
+lo_dense = exact_spare(dense, 8 * {ROWS})
+lo_null = exact_spare(cells, {FIXED_LIST})
+assert lo_dense == 8 * {ROWS} + overhead, (lo_dense, overhead)
+assert lo_null == {FIXED_LIST} + overhead, (lo_null, overhead)
+assert lo_null - lo_dense == {ROWS // 64 * 8}, (lo_null, lo_dense)
+if not {admitted}:
+    assert try_spare(cells, {spare}).startswith("MemoryError cannot reserve")
+target = lo_null if {admitted} else lo_null - 1
+print(try_spare(cells, target))
 built = volas.DataFrame({{"a": cells}})["a"]
 print(built.dtype, built.isna().to_list().index(True), built.to_list()[{missing_at} ^ 1])
 ''')
@@ -234,15 +259,65 @@ width = values.dtype.itemsize
 column = (n + 1) * 8 + n * width if values.dtype.kind == "U" else n * width
 cast = 0 if values.dtype.kind == "U" else (n + 1) * 8 + payload + (8 if missing else 0)
 need = column + cast
-rows = ({host} - need - 8) // 12
-for extra in (0, 1):
-    filler = UnreadableText(rows + extra)
+upper = ({host} - need - 8) // 12
+def try_rows(r, arr=values):
+    filler = UnreadableText(r)
     try:
-        volas.DataFrame({{"a": values}}, index=filler, dtype="str")
+        volas.DataFrame({{"a": arr}}, index=filler, dtype="str")
     except MemoryError:
-        print("refused")
+        return "refused"
     except Exception:
-        print("admitted")
+        return "admitted"
+def exact_rows(arr):
+    arr_n = len(arr)
+    arr_text = volas.DataFrame({{"a": arr}}).astype({{"a": "str"}})["a"]
+    arr_payload = sum(len(c.encode()) for c in arr_text.to_list() if c is not volas.NA)
+    arr_missing = any(c is volas.NA for c in arr_text.to_list())
+    w = arr.dtype.itemsize
+    col_b = (arr_n + 1) * 8 + arr_n * w if arr.dtype.kind == "U" else arr_n * w
+    cast_b = 0 if arr.dtype.kind == "U" else (arr_n + 1) * 8 + arr_payload + (8 if arr_missing else 0)
+    arr_need = col_b + cast_b
+    up = ({host} - arr_need - 8) // 12
+    lo_r, hi_r = up - 64, max(({host} - 8) // 12, up + 1)
+    while lo_r < hi_r:
+        mid = (lo_r + hi_r + 1) // 2
+        if try_rows(mid, arr) == "refused":
+            hi_r = mid - 1
+        else:
+            lo_r = mid
+    assert try_rows(lo_r, arr) == "admitted", (lo_r, arr_need)
+    assert try_rows(lo_r + 1, arr) == "refused", (lo_r, arr_need)
+    return lo_r, arr_need, arr_payload
+
+lo, main_need, _ = exact_rows(values)
+if values.dtype.kind == "f":
+    lo_1, need_1, _ = exact_rows(np.array([0.0], dtype=values.dtype))
+    # UnreadableText steps by 12 bytes/row, pinning the constant overhead H to [h_lo, h_hi] of width 11.
+    h_hi = {host} - need_1 - 8 - lo_1 * 12
+    h_lo = h_hi - 11
+    assert ({host} - main_need - h_hi - 8) // 12 <= lo <= ({host} - main_need - h_lo - 8) // 12, (lo, main_need, h_lo, h_hi)
+    long_val = 2.2250738585072014e-308 if values.dtype == np.float64 else 1.17549435e-38
+    lo_short, short_need, short_p = exact_rows(np.array([0.0] * 1000, dtype=values.dtype))
+    lo_long, long_need, long_p = exact_rows(np.array([long_val] * 1000, dtype=values.dtype))
+    assert ({host} - short_need - h_hi - 8) // 12 <= lo_short <= ({host} - short_need - h_lo - 8) // 12, (lo_short, short_need, h_lo, h_hi)
+    assert ({host} - long_need - h_hi - 8) // 12 <= lo_long <= ({host} - long_need - h_lo - 8) // 12, (lo_long, long_need, h_lo, h_hi)
+    assert abs((lo_short - lo_long) * 12 - (long_p - short_p)) <= 11, (lo_short, lo_long, short_p, long_p)
+else:
+    lo_1, _, _ = exact_rows(np.array(["a"], dtype="U2"))
+    # Small fixed-width Unicode hits (n + 1) * 8 + constant header; large arrays hit preflight exactly.
+    hdr_hi = {host} - 8 - lo_1 * 12 - 2 * 8
+    hdr_lo = hdr_hi - 11
+    assert ({host} - (n + 1) * 8 - hdr_hi - 8) // 12 <= lo <= ({host} - (n + 1) * 8 - hdr_lo - 8) // 12, (lo, hdr_lo, hdr_hi)
+    narrow = np.array(["a"] * 1000, dtype="U2")
+    wide = np.array(["a"] * 1000, dtype="U16")
+    lo_narrow, narrow_need, _ = exact_rows(narrow)
+    lo_wide, wide_need, _ = exact_rows(wide)
+    assert lo_narrow == ({host} - narrow_need - 8) // 12, (lo_narrow, narrow_need)
+    assert lo_wide == ({host} - wide_need - 8) // 12, (lo_wide, wide_need)
+    assert try_rows(lo_narrow, narrow) == "admitted" and try_rows(lo_narrow + 1, narrow) == "refused"
+    assert try_rows(lo_wide, wide) == "admitted" and try_rows(lo_wide + 1, wide) == "refused"
+for extra in (0, 1):
+    print(try_rows(lo + extra))
 ''')
     assert lines == ['admitted', 'refused']
 
@@ -467,14 +542,44 @@ def test_fixed_and_variable_text_are_classified_once():
     host = _host_memory_bytes()
     lines = probe(f'''
 fixed = np.array(["ab"] * 6, "U8")
-for spare in (7 * 8 + 6 * 32, 7 * 8 + 6 * 32 - 1):
-    filler = UnreadableFlags({host} - spare)
+base = 7 * 8 + 6 * 32
+def try_fixed(arr, s):
+    filler = UnreadableFlags({host} - s)
     try:
-        volas.DataFrame({{"a": fixed, "f": filler}})
+        volas.DataFrame({{"a": arr, "f": filler}})
     except MemoryError:
-        print("fixed refused")
+        return "fixed refused"
     except TypeError:
-        print("fixed admitted")
+        return "fixed admitted"
+def exact_fixed(arr, upper):
+    lo, hi = 0, upper
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if try_fixed(arr, mid) == "fixed admitted":
+            hi = mid
+        else:
+            lo = mid + 1
+    assert lo > 0, lo
+    assert try_fixed(arr, lo - 1) == "fixed refused", lo
+    assert try_fixed(arr, lo) == "fixed admitted", lo
+    return lo
+header = exact_fixed(np.array(["ab"], "U2"), 2 * 8 + 8 + 512) - 2 * 8
+assert header > 0, header
+lo = exact_fixed(fixed, base + 512)
+assert lo == max(base, 7 * 8 + header), (lo, base, header)
+for spare in (lo, lo - 1):
+    print(try_fixed(fixed, spare))
+u2 = np.array(["ab"] * 100, "U2")
+u64 = np.array(["ab"] * 100, "U64")
+u2_expected = 101 * 8 + 100 * 8
+u64_expected = 101 * 8 + 100 * 256
+lo_u2 = exact_fixed(u2, u2_expected + 512)
+lo_u64 = exact_fixed(u64, u64_expected + 512)
+assert lo_u2 == u2_expected, lo_u2
+assert lo_u64 == u64_expected, lo_u64
+assert try_fixed(u2, u2_expected - 1) == "fixed refused" and try_fixed(u2, u2_expected) == "fixed admitted"
+assert try_fixed(u64, u64_expected - 1) == "fixed refused" and try_fixed(u64, u64_expected) == "fixed admitted"
+assert lo_u64 - lo_u2 == 100 * (256 - 8), (lo_u64, lo_u2)
 variable = np.array(["x" * 4096] * 6, np.dtypes.StringDType())
 filler = UnreadableFlags({host} - (7 * 8) - 1000)
 try:

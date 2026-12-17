@@ -62,8 +62,6 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         "columns": "metadata", "shape": "metadata", "index": "metadata", "dtypes": "metadata",
         "is_computed": "metadata", "ready": "metadata",
         "_physical_height": "ignore:windowed-internal (memory-bound test hook)",
-        "_export_plan": "ignore:export-internal (export plan test hook)",
-        "_export_catalog": "ignore:export-internal (export plan catalog test hook)",
         "head": "ordering", "tail": "ordering",
         # get_column is the
         # compute-free safe accessor — df[name] EXECUTES a directive when the
@@ -93,8 +91,6 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         "iloc": "indexing", "loc": "indexing",
         "to_numpy": "conversion and interchange", "to_list": "conversion and interchange", "astype": "conversion and interchange", "to_pandas": "conversion and interchange",
         "to_masked_array": "conversion and interchange",
-        "_export_plan": "ignore:export-internal (export plan test hook)",
-        "_export_catalog": "ignore:export-internal (export plan catalog test hook)",
         "to_arrow": "conversion and interchange", "from_arrow": "conversion and interchange",
         "__arrow_c_array__": "conversion and interchange", "__arrow_c_schema__": "conversion and interchange",
         "__dlpack__": "conversion and interchange", "__dlpack_device__": "conversion and interchange",
@@ -119,8 +115,6 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         **_ops(_COMPARE - {"__eq__", "__ne__"}, subject="ignore:Row ordering is unsupported"),
         "__hash__": "ignore:unhashable mapping", "__getitem__": "Row", "name": "Row", "to_numpy": "Row", "__array__": "Row", "to_dict": "Row",
         "__repr__": "metadata", "__str__": "metadata", "to_string": "metadata",
-        "_export_plan": "ignore:export-internal (export plan test hook)",
-        "_export_catalog": "ignore:export-internal (export plan catalog test hook)",
     },
     "Timestamp": {
         **_ops(_COMPARE, subject="datetime scalars"),

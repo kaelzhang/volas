@@ -55,6 +55,11 @@ impl DType {
         }
     }
 
+    /// Look up a canonical dtype name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|dtype| dtype.name() == name)
+    }
+
     /// Whether this is a floating-point dtype (for promotion).
     #[doc(hidden)]
     pub fn is_float(&self) -> bool {

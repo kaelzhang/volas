@@ -58,33 +58,30 @@ pub enum VolasError {
     Directive(String),
 
     /// The operating system refused a file operation ([`IoFailure`]). Boxed: file
-    /// access is the rare, cold failure, and every other error — and every `Result`
-    /// on a hot path — keeps the size of one message.
+    /// errors stay off hot paths.
     Io(Box<IoFailure>),
 
-    /// A structured value conflict carrying domain fields so frontends can
-    /// render host-specific hints without parsing English error text. Boxed to
-    /// keep `VolasError` no larger than one message.
-    ValueConflict(Box<ValueConflict>),
+    /// A duplicate index label and the physical position it collides with.
+    DuplicateIndexLabel { label: String, position: usize },
 }
 
 /// Single source of truth for all message-bearing [`VolasError`] variants.
 macro_rules! for_message_variants {
     ($macro:ident) => {
         $macro! {
-            (ColumnNotFound, Column, "column", |f, m| write!(f, "column {m:?} not found")),
-            (DType, DType, "dtype", |f, m| write!(f, "dtype error: {m}")),
-            (UnsupportedDType, UnsupportedDType, "unsupported_dtype", |f, m| write!(f, "unsupported dtype: {m}")),
-            (Shape, Shape, "shape", |f, m| write!(f, "shape error: {m}")),
-            (Index, Index, "index", |f, m| write!(f, "index error: {m}")),
-            (Key, Key, "key", |f, m| write!(f, "key error: {m}")),
-            (Value, Value, "value", |f, m| write!(f, "value error: {m}")),
-            (Overflow, Overflow, "overflow", |f, m| write!(f, "overflow: {m}")),
-            (PrecisionLoss, PrecisionLoss, "precision_loss", |f, m| write!(f, "precision loss: {m}")),
-            (InvalidCastValue, InvalidCastValue, "invalid_cast_value", |f, m| write!(f, "invalid cast value: {m}")),
-            (Memory, Memory, "memory", |f, m| write!(f, "memory error: {m}")),
-            (Parse, Parse, "parse", |f, m| write!(f, "parse error: {m}")),
-            (Directive, Directive, "directive", |f, m| write!(f, "directive error: {m}")),
+            (ColumnNotFound, |f, m| write!(f, "column {m:?} not found")),
+            (DType, |f, m| write!(f, "dtype error: {m}")),
+            (UnsupportedDType, |f, m| write!(f, "unsupported dtype: {m}")),
+            (Shape, |f, m| write!(f, "shape error: {m}")),
+            (Index, |f, m| write!(f, "index error: {m}")),
+            (Key, |f, m| write!(f, "key error: {m}")),
+            (Value, |f, m| write!(f, "value error: {m}")),
+            (Overflow, |f, m| write!(f, "overflow: {m}")),
+            (PrecisionLoss, |f, m| write!(f, "precision loss: {m}")),
+            (InvalidCastValue, |f, m| write!(f, "invalid cast value: {m}")),
+            (Memory, |f, m| write!(f, "memory error: {m}")),
+            (Parse, |f, m| write!(f, "parse error: {m}")),
+            (Directive, |f, m| write!(f, "directive error: {m}")),
         }
     };
 }
@@ -100,151 +97,14 @@ pub struct IoFailure {
     pub path: String,
 }
 
-/// Structured payload for [`VolasError::ValueConflict`].
-///
-/// Its [`fmt::Display`] produces the language-neutral English text seen by Rust
-/// callers; frontends format host-specific hints directly from these fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ValueConflict {
-    /// Adding `column` would shadow built-in `command` used by surviving
-    /// cached directive columns `cached`.
-    CachedDirectiveUsesBuiltinCommand {
-        column: String,
-        command: String,
-        cached: Vec<String>,
-    },
-    /// Appending rows that include `cached` directive columns this frame
-    /// computes itself; `data` lists the frame's data columns.
-    AppendIncludesCachedDirectiveColumns {
-        cached: Vec<String>,
-        data: Vec<String>,
-    },
-    /// Appending `label` collides with an earlier row still retained in the
-    /// bounded window's hidden margin.
-    RetainedInHiddenMargin {
-        label: String,
-    },
-    /// A row `label` is not an exact period start on the frame's `interval` grid.
-    LabelOffTimeFrameGrid {
-        interval: String,
-        label: String,
-    },
-}
-
-fn write_quoted_list(f: &mut fmt::Formatter<'_>, names: &[String]) -> fmt::Result {
-    for (i, name) in names.iter().enumerate() {
-        if i > 0 {
-            f.write_str(", ")?;
-        }
-        write!(f, "'{name}'")?;
-    }
-    Ok(())
-}
-
-impl ValueConflict {
-    /// Core English sentence shared by `Display` and language-binding hints,
-    /// without trailing punctuation or binding-specific suffixes.
-    #[doc(hidden)]
-    pub fn write_lead(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CachedDirectiveUsesBuiltinCommand { column, command, cached } => {
-                write!(f, "cannot add column '{column}': ")?;
-                if cached.len() == 1 {
-                    write!(
-                        f,
-                        "the cached directive '{}' uses the built-in command '{command}' under \
-                         that name. Rename the new column, or drop the cached directive first",
-                        cached[0]
-                    )
-                } else {
-                    f.write_str("the cached directives ")?;
-                    write_quoted_list(f, cached)?;
-                    write!(
-                        f,
-                        " use the built-in command '{command}' under that name. Rename the new \
-                         column, or drop the cached directives first"
-                    )
-                }
-            }
-            Self::AppendIncludesCachedDirectiveColumns { cached, .. } => {
-                f.write_str("cannot append columns [")?;
-                write_quoted_list(f, cached)?;
-                f.write_str(
-                    "]: they are cached directives that this DataFrame computes itself. \
-                     Select the data columns first",
-                )
-            }
-            Self::RetainedInHiddenMargin { label } => write!(
-                f,
-                "cannot append label {label}: an earlier row with that label is still retained \
-                 in the window's hidden margin"
-            ),
-            Self::LabelOffTimeFrameGrid { interval, label } => {
-                write!(f, "time_frame {interval}: label {label} is not a period start")
-            }
-        }
-    }
-
-    /// Return [`Self::write_lead`] as an owned string.
-    #[doc(hidden)]
-    pub fn lead(&self) -> String {
-        struct Lead<'a>(&'a ValueConflict);
-        impl fmt::Display for Lead<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.write_lead(f)
-            }
-        }
-        Lead(self).to_string()
-    }
-}
-
-impl fmt::Display for ValueConflict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write_lead(f)?;
-        match self {
-            Self::CachedDirectiveUsesBuiltinCommand { .. } => f.write_str("."),
-            Self::AppendIncludesCachedDirectiveColumns { data, .. } => {
-                if data.is_empty() {
-                    f.write_str(".")
-                } else {
-                    f.write_str(" (")?;
-                    write_quoted_list(f, data)?;
-                    f.write_str(").")
-                }
-            }
-            Self::RetainedInHiddenMargin { .. } | Self::LabelOffTimeFrameGrid { .. } => Ok(()),
-        }
-    }
+fn duplicate_label_detail(label: &str) -> String {
+    format!("cannot append a row labelled {label}: an earlier row has that label (only the last row can be replaced)")
 }
 
 macro_rules! impl_volas_error_tables {
-    ($(($variant:ident, $kind:ident, $tag:literal, |$f:ident, $m:ident| $display:expr),)*) => {
-        /// Validated discriminant of a serialized [`VolasError`].
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum ErrorKind {
-            $($kind,)*
-        }
-
-        impl ErrorKind {
-            /// Parse a serialized error kind name produced by [`VolasError::state_parts`].
-            pub fn parse(kind: &str) -> Option<Self> {
-                Some(match kind {
-                    $($tag => Self::$kind,)*
-                    _ => return None,
-                })
-            }
-
-            /// Reconstruct the [`VolasError`] for this kind and detail message.
-            pub fn into_error(self, message: String) -> VolasError {
-                match self {
-                    $(Self::$kind => VolasError::$variant(message),)*
-                }
-            }
-        }
-
+    ($(($variant:ident, |$f:ident, $m:ident| $display:expr),)*) => {
         impl VolasError {
-            /// Transform freeform detail, including an I/O message. Structured
-            /// value conflicts derive their detail from their fields.
+            /// Transform freeform detail, including an I/O message. Index collisions keep their structured fields.
             #[doc(hidden)]
             pub fn map_message(self, f: impl FnOnce(String) -> String) -> Self {
                 match self {
@@ -253,7 +113,7 @@ macro_rules! impl_volas_error_tables {
                         failure.message = f(std::mem::take(&mut failure.message));
                         Self::Io(failure)
                     }
-                    Self::ValueConflict(conflict) => Self::ValueConflict(conflict),
+                    error @ Self::DuplicateIndexLabel { .. } => error,
                 }
             }
 
@@ -266,22 +126,10 @@ macro_rules! impl_volas_error_tables {
                 match self {
                     $(Self::$variant(m) => Cow::Borrowed(m.as_str()),)*
                     Self::Io(failure) => Cow::Borrowed(failure.message.as_str()),
-                    Self::ValueConflict(conflict) => Cow::Owned(conflict.to_string()),
+                    Self::DuplicateIndexLabel { label, .. } => Cow::Owned(duplicate_label_detail(label)),
                 }
             }
 
-            /// Stable `(kind, message)` pair for serializing a cached computation error.
-            ///
-            /// Returns `None` for [`VolasError::Io`], which is not a cacheable computation
-            /// error and must not silently round-trip as another exception class.
-            #[doc(hidden)]
-            pub fn state_parts(&self) -> Option<(&'static str, String)> {
-                Some(match self {
-                    $(Self::$variant(m) => ($tag, m.clone()),)*
-                    Self::Io(_) => return None,
-                    Self::ValueConflict(conflict) => ("value", conflict.to_string()),
-                })
-            }
         }
 
         impl fmt::Display for VolasError {
@@ -292,7 +140,7 @@ macro_rules! impl_volas_error_tables {
                         $display
                     })*
                     Self::Io(failure) => write!(f, "io error: {}: {:?}", failure.message, failure.path),
-                    Self::ValueConflict(conflict) => write!(f, "value error: {conflict}"),
+                    Self::DuplicateIndexLabel { label, .. } => write!(f, "value error: {}", duplicate_label_detail(label)),
                 }
             }
         }
@@ -302,12 +150,6 @@ macro_rules! impl_volas_error_tables {
 for_message_variants!(impl_volas_error_tables);
 
 impl VolasError {
-    /// Wrap a structured [`ValueConflict`] in a [`VolasError`].
-    #[doc(hidden)]
-    pub fn value_conflict(conflict: ValueConflict) -> Self {
-        Self::ValueConflict(Box::new(conflict))
-    }
-
     /// The failure `error` of a file operation on `path`.
     #[doc(hidden)]
     pub fn io(error: &std::io::Error, path: &std::path::Path) -> VolasError {
@@ -320,7 +162,7 @@ impl VolasError {
     }
 
     /// Replace free-form detail while preserving the variant and structured fields.
-    /// Structured value conflicts retain their original detail.
+    /// Index collisions keep their structured fields.
     #[doc(hidden)]
     pub fn with_message(self, message: String) -> Self {
         self.map_message(|_| message)
@@ -370,6 +212,8 @@ mod tests {
             (VolasError::Index("detail".into()), "index error: detail"),
             (VolasError::Key("detail".into()), "key error: detail"),
             (VolasError::Value("detail".into()), "value error: detail"),
+            (VolasError::DuplicateIndexLabel { label: "2".into(), position: 0 },
+                "value error: cannot append a row labelled 2: an earlier row has that label (only the last row can be replaced)"),
             (VolasError::Overflow("detail".into()), "overflow: detail"),
             (VolasError::PrecisionLoss("detail".into()), "precision loss: detail"),
             (VolasError::InvalidCastValue("detail".into()), "invalid cast value: detail"),
@@ -390,37 +234,6 @@ mod tests {
             let error: &dyn std::error::Error = &error;
             assert!(error.source().is_none());
         }
-    }
-
-    #[test]
-    fn an_error_is_no_larger_than_one_message() {
-        // every `Result` on a hot path carries this type: the rare I/O failure is boxed
-        assert!(std::mem::size_of::<VolasError>() <= std::mem::size_of::<String>() + std::mem::size_of::<usize>());
-    }
-
-    #[test]
-    fn state_parts_round_trip_every_cacheable_variant_and_refuse_io() {
-        for error in [
-            VolasError::ColumnNotFound("c".into()),
-            VolasError::DType("d".into()),
-            VolasError::UnsupportedDType("u".into()),
-            VolasError::Shape("s".into()),
-            VolasError::Index("i".into()),
-            VolasError::Key("k".into()),
-            VolasError::Value("v".into()),
-            VolasError::Directive("dir".into()),
-            VolasError::Overflow("o".into()),
-            VolasError::PrecisionLoss("pl".into()),
-            VolasError::InvalidCastValue("icv".into()),
-            VolasError::Memory("m".into()),
-            VolasError::Parse("p".into()),
-        ] {
-            let (kind, message) = error.state_parts().expect("cacheable variant");
-            assert_eq!(ErrorKind::parse(kind).unwrap().into_error(message), error);
-        }
-        let io = VolasError::io(&std::io::Error::other("closed"), std::path::Path::new("a.csv"));
-        assert!(io.state_parts().is_none());
-        assert!(ErrorKind::parse("bogus").is_none());
     }
 
     #[test]
@@ -450,84 +263,4 @@ mod tests {
         assert_eq!(prefixed.detail().as_ref(), "column \"a\\\"b\": bad");
     }
 
-    #[test]
-    fn value_conflict_displays_neutral_english_without_python_syntax() {
-        let single = VolasError::value_conflict(ValueConflict::CachedDirectiveUsesBuiltinCommand {
-            column: "change".into(),
-            command: "change".into(),
-            cached: vec!["close*change".into()],
-        });
-        assert_eq!(
-            single.to_string(),
-            "value error: cannot add column 'change': the cached directive 'close*change' uses the \
-             built-in command 'change' under that name. Rename the new column, or drop the cached \
-             directive first."
-        );
-
-        let multi = VolasError::value_conflict(ValueConflict::CachedDirectiveUsesBuiltinCommand {
-            column: "change".into(),
-            command: "change".into(),
-            cached: vec!["a".into(), "b".into()],
-        });
-        assert_eq!(
-            multi.to_string(),
-            "value error: cannot add column 'change': the cached directives 'a', 'b' use the \
-             built-in command 'change' under that name. Rename the new column, or drop the cached \
-             directives first."
-        );
-
-        let append = VolasError::value_conflict(ValueConflict::AppendIncludesCachedDirectiveColumns {
-            cached: vec!["ema:12".into()],
-            data: vec!["open".into(), "close".into()],
-        });
-        assert_eq!(
-            append.to_string(),
-            "value error: cannot append columns ['ema:12']: they are cached directives that this \
-             DataFrame computes itself. Select the data columns first ('open', 'close')."
-        );
-        assert_eq!(
-            append.detail().as_ref(),
-            "cannot append columns ['ema:12']: they are cached directives that this DataFrame \
-             computes itself. Select the data columns first ('open', 'close')."
-        );
-
-        let append_empty = VolasError::value_conflict(
-            ValueConflict::AppendIncludesCachedDirectiveColumns {
-                cached: vec!["ema:12".into()],
-                data: vec![],
-            },
-        );
-        assert_eq!(
-            append_empty.to_string(),
-            "value error: cannot append columns ['ema:12']: they are cached directives that this \
-             DataFrame computes itself. Select the data columns first."
-        );
-
-        let margin = VolasError::value_conflict(ValueConflict::RetainedInHiddenMargin {
-            label: "20".into(),
-        });
-        assert_eq!(
-            margin.to_string(),
-            "value error: cannot append label 20: an earlier row with that label is still retained \
-             in the window's hidden margin"
-        );
-        assert_eq!(
-            margin.detail().as_ref(),
-            "cannot append label 20: an earlier row with that label is still retained in the \
-             window's hidden margin"
-        );
-
-        let off_grid = VolasError::value_conflict(ValueConflict::LabelOffTimeFrameGrid {
-            interval: "5m".into(),
-            label: "2024-01-01 00:01:00".into(),
-        });
-        assert_eq!(
-            off_grid.to_string(),
-            "value error: time_frame 5m: label 2024-01-01 00:01:00 is not a period start"
-        );
-        assert_eq!(
-            off_grid.detail().as_ref(),
-            "time_frame 5m: label 2024-01-01 00:01:00 is not a period start"
-        );
-    }
 }

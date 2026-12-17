@@ -9,13 +9,8 @@ pub(super) fn col_to_f64(col: volas_core::Column) -> Vec<f64> {
 }
 
 pub(super) fn test_ws(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
-    let mut plan = volas_core::MaterializationPlan::new("raw_tests", 128);
-    let slot = plan.push_workspace(0, bytes);
-    let mut _b = volas_core::MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let ws = admitted.workspace(slot).unwrap();
-    admitted.finish(); _s.commit();
-    ws
+    let cap = u64::try_from(bytes).ok();
+    volas_core::MemoryBudget::with_cap(cap).workspace("raw_tests")
 }
 
 pub(super) fn ttm_squeeze_on_f64(

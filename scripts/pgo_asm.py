@@ -49,25 +49,33 @@ def _unique_callsite(text, callee):
 
 
 def _execute_callsite(text):
-    if _forwarding_wrapper_call(text, "execute", "execute_with_resident_in") is None:
+    if _forwarding_wrapper_call(text, "execute", "execute_in") is None:
         return None
     match = re.search(
-        r"^pub fn execute_with_resident_in\b[^{}]*\{([^{}]*)\}", text, re.MULTILINE
+        r"^pub fn execute_in\b[^{}]*\{([^{}]*)\}", text, re.MULTILINE
     )
     if match is None:
         return None
-    body = match[1].strip().splitlines()
-    if (
-        len(body) != 3
-        or not re.fullmatch(
-            r"let node = crate::bind::bind_for_execution\(df, node\)\?;", body[0].strip()
-        )
-        or body[1].strip() != 'let ws = budget.workspace("directive execution");'
-    ):
+    body = [line.strip() for line in match[1].strip().splitlines() if line.strip()]
+    expected_prefix = [
+        "let mut scope = budget.scope();",
+        "let node = crate::bind::bind_for_execution(frame, directive).map_err(ServiceError::execution)?;",
+    ]
+    expected_call = (
+        "let values = execute_frame_in(Frame::new(frame).with_options(options), &node, &mut scope)"
+        ".map_err(ServiceError::execution)?;"
+    )
+    expected_suffix = [
+        "values.admit_storage_in(&mut scope)?;",
+        "scope.commit();",
+        "Ok(values)",
+    ]
+    if len(body) not in (6, 7) or body[:2] != expected_prefix or body[-3:] != expected_suffix:
         return None
-    statement = body[2].strip()
-    if statement != "execute_frame_in(Frame::new(df, &ws).with_options(options), &node, resident, budget)":
+    call_lines = body[2:-3]
+    if "".join(call_lines) != expected_call:
         return None
+    statement = call_lines[0]
     line = text.count("\n", 0, match.start(1) + match[1].index(statement)) + 1
     return line, statement
 

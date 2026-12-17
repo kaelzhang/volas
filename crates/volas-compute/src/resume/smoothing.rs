@@ -58,3 +58,6 @@ pub(super) fn write(codec: SmoothingCodec, options: IndicatorOptions, cursor: In
     cursor.write(&mut words[3..HEADER]);
     words[HEADER..].copy_from_slice(&payload[4..]);
 }
+
+#[cfg(test)]
+mod tests;

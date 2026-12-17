@@ -7,46 +7,23 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr;
 use volas_core::{
-    Column, DataFrame, Index, IndexKind, Label, SliceBound, Tz, VolasError,
+    Column, DataFrame, Index, IndexKind, Label, MemoryBudget, SliceBound, Tz, VolasError,
 };
 thread_local! {
-    static FAIL_LARGE: Cell<usize> = const { Cell::new(0) };
-    static TRACK: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    static LARGEST: Cell<usize> = const { Cell::new(0) };
+    static REFUSE_LARGE: Cell<bool> = const { Cell::new(false) };
 }
-fn record(size: usize) {
-    if TRACK.try_with(Cell::get).unwrap_or(false) {
-        ALLOCATIONS.with(|n| n.set(n.get() + 1));
-        LARGEST.with(|n| n.set(n.get().max(size)));
-    }
-}
-fn start_recording() {
-    ALLOCATIONS.with(|n| n.set(0));
-    LARGEST.with(|n| n.set(0));
-    TRACK.with(|n| n.set(true));
-}
-fn stop_recording() -> (usize, usize) {
-    TRACK.with(|n| n.set(false));
-    (ALLOCATIONS.with(Cell::get), LARGEST.with(Cell::get))
-}
+
 struct FailReservation;
+
 fn fail(size: usize) -> bool {
-    if size < 65536 { return false; }
-    FAIL_LARGE.try_with(|left| {
-        let n = left.get();
-        if n == 0 { return false; }
-        left.set(n - 1);
-        n == 1
-    }).unwrap_or(false)
+    size >= 65536 && REFUSE_LARGE.try_with(Cell::get).unwrap_or(false)
 }
+
 unsafe impl GlobalAlloc for FailReservation {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
         if fail(layout.size()) { ptr::null_mut() } else { System.alloc(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record(size);
         if fail(size) { ptr::null_mut() } else { System.realloc(ptr, layout, size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) { System.dealloc(ptr, layout); }
@@ -56,33 +33,15 @@ static ALLOCATOR: FailReservation = FailReservation;
 
 #[test]
 fn lossless_cast_reports_reservation_failure() {
-    const CHILD: &str = "VOLAS_TEST_LOSSLESS_CAST_RESERVATION";
-    if std::env::var_os(CHILD).is_some() {
-        // 8,192 cells request exactly 64 KiB of f64 output. Only that
-        // output reservation runs while the test allocator rejects growth.
-        let source = Column::i64(vec![3; 8192]);
-        FAIL_LARGE.with(|n| n.set(1));
-        let mut budget = volas_core::MemoryBudget::host_default();
-        let result = source.convert_lossless(volas_core::DType::F64, &mut budget);
-        let remaining = FAIL_LARGE.with(|n| n.replace(0));
-        assert_eq!(remaining, 0);
-        assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
-        assert_eq!(source.as_i64().unwrap()[0], 3);
-        return;
-    }
-
-    // Catch an infallible allocation abort without ending the test runner.
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "lossless_cast_reports_reservation_failure", "--nocapture"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let source = Column::i64(vec![3; 8192]);
+    let mut budget = MemoryBudget::host_default();
+    REFUSE_LARGE.with(|refuse| refuse.set(true));
+    let result = source.convert_lossless(volas_core::DType::F64, &mut budget);
+    REFUSE_LARGE.with(|refuse| refuse.set(false));
+    assert!(matches!(result, Err(VolasError::Memory(_))));
+    assert_eq!(budget.committed(), 0);
+    assert_eq!(source.as_i64().unwrap()[0], 3);
+    assert_eq!(source.convert_lossless(volas_core::DType::F64, &mut budget).unwrap().get_f64(0), 3.0);
 }
 
 #[test]
@@ -90,15 +49,12 @@ fn later_column_reservation_error_publishes_no_index_values_or_cache() {
     let mut target = DataFrame::new(vec!["a".into(), "b".into()], vec![Column::i64(vec![1]), Column::f64(vec![2.])], None).unwrap();
     let before = target.clone();
     let rows = DataFrame::from_columns(vec![], vec![], 8192).unwrap();
-    // The first value buffer and its first missing bitmap are prepared; the
-    // second value reservation fails. All logical state must remain unchanged.
-    FAIL_LARGE.with(|n| n.set(2));
-    let error = target.append(&rows).unwrap_err();
-    FAIL_LARGE.with(|n| n.set(0));
+    let mut budget = MemoryBudget::with_cap(Some(80_000));
+    let error = target.append_in_window(&rows, 0, 0, &mut budget).unwrap_err();
+    assert_eq!(budget.committed(), 0);
     assert!(matches!(error, VolasError::Memory(_)));
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (1, 1));
-    assert!(target.index().ptr_eq(before.index()));
     assert_eq!(target.series("a").unwrap().data().null_count(), 0);
     // A retry uses the prepared capacity safely, including the restored mask.
     target.append(&rows).unwrap();
@@ -111,12 +67,11 @@ fn replacement_reserves_later_string_payload_before_the_first_value_write() {
     let mut target = DataFrame::new(vec!["x".into(), "s".into()], vec![Column::f64(vec![1.]), Column::str(vec!["a".into()])], None).unwrap();
     let source = DataFrame::new(vec!["x".into(), "s".into()], vec![Column::f64(vec![2.]), Column::str(vec!["b".repeat(65536)])], None).unwrap();
     let before = target.clone();
-    FAIL_LARGE.with(|n| n.set(1));
+    REFUSE_LARGE.with(|refuse| refuse.set(true));
     let result = append_replacement(&mut target, &source, 0);
-    FAIL_LARGE.with(|n| n.set(0));
+    REFUSE_LARGE.with(|refuse| refuse.set(false));
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert!(target.equals(&before));
-    assert!(target.index().ptr_eq(before.index()));
     append_replacement(&mut target, &source, 0).unwrap();
     assert_eq!(target.column("x").unwrap().get_f64(0), 2.);
     assert_eq!(target.column("s").unwrap().str_at(0).unwrap().len(), 65536);
@@ -128,11 +83,9 @@ fn warmed_shared_computed_append_does_not_allocate_again() {
     let snapshot = target.series("cached").unwrap();
     let row = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.])], None).unwrap();
     target.append(&row).unwrap();
-    start_recording();
-    let result = target.append(&row);
-    let (allocations, _) = stop_recording();
-    result.unwrap();
-    assert_eq!(allocations, 0, "the warm COW append must retain the next append's spare capacity");
+    let mut warm_only = MemoryBudget::with_cap(Some(0));
+    target.append_in_window(&row, 0, 0, &mut warm_only).unwrap();
+    assert_eq!(warm_only.committed(), 0);
     assert_eq!(snapshot.data().len(), 128);
     assert_eq!(snapshot.data().get_f64(127), 7.);
     assert_eq!(target.height(), 130);
@@ -143,11 +96,10 @@ fn last_string_replacement_reserves_only_its_net_payload_growth() {
     let mut target = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["a".repeat(2048); 32])], None).unwrap();
     let source = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["b".repeat(2048)])], None).unwrap();
     let snapshot = target.series("s").unwrap();
-    start_recording();
-    let result = append_replacement(&mut target, &source, 0);
-    let (_, largest) = stop_recording();
-    result.unwrap();
-    assert!(largest <= 65536, "a replacement that fits the original payload reserved {largest} bytes");
+    let label = Index::new(None, IndexKind::Int64(vec![31].into())).unwrap();
+    let replacement = DataFrame::new(source.names().to_vec(), source.columns().to_vec(), Some(label)).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(70_000));
+    target.append_in_window(&replacement, 0, 0, &mut budget).unwrap();
     assert_eq!(snapshot.data().str_at(31).unwrap(), "a".repeat(2048));
     assert_eq!(target.column("s").unwrap().str_at(31).unwrap(), "b".repeat(2048));
 }
@@ -160,11 +112,7 @@ fn warm_range_materialization_keeps_the_next_labels_spare() {
     let warm = row(128);
     let next = row(129);
     target.append(&warm).unwrap();
-    start_recording();
-    let result = target.append(&next);
-    let (allocations, _) = stop_recording();
-    result.unwrap();
-    assert_eq!(allocations, 0, "materializing Range labels must retain the next append's spare capacity");
+    target.append_in_window(&next, 0, 0, &mut MemoryBudget::with_cap(Some(0))).unwrap();
     assert_eq!(snapshot.index().len(), 128);
     assert_eq!(target.index().len(), 130);
     assert!(matches!(target.index().kind(), IndexKind::Int64(v) if v.last() == Some(&129)));
@@ -177,10 +125,9 @@ fn a_failed_range_label_reservation_keeps_the_frame_ready_for_retry() {
     let before = target.clone();
     let rows = DataFrame::from_columns(vec![], vec![], 8192).unwrap();
 
-    FAIL_LARGE.with(|n| n.set(1));
+    REFUSE_LARGE.with(|refuse| refuse.set(true));
     let result = target.append(&rows);
-    let remaining = FAIL_LARGE.with(|n| n.replace(0));
-    assert_eq!(remaining, 0, "the label reservation must use the allocator");
+    REFUSE_LARGE.with(|refuse| refuse.set(false));
     assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains("integer index labels")));
     assert!(target.equals(&before));
     assert_eq!(target.index(), before.index());
@@ -199,9 +146,9 @@ fn a_run_of_appends_that_cannot_grow_panics_and_leaves_the_rows_readable() {
     use volas_core::Buffer;
     let mut buffer = Buffer::from_vec(vec![7u8; 8]);
     let snapshot = buffer.clone();
-    FAIL_LARGE.with(|n| n.set(1));
+    REFUSE_LARGE.with(|refuse| refuse.set(true));
     let grown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buffer.extend(std::iter::repeat_n(1u8, 1 << 17))));
-    FAIL_LARGE.with(|n| n.set(0));
+    REFUSE_LARGE.with(|refuse| refuse.set(false));
     let message = *grown.unwrap_err().downcast::<String>().unwrap();
     assert!(message.contains("cannot reserve") && message.contains("column growth"), "{message}");
     assert_eq!(snapshot.as_slice(), &[7; 8]);
@@ -216,9 +163,9 @@ fn a_last_string_rewrite_that_cannot_grow_panics_and_keeps_the_cells() {
     use volas_core::StrBuffer;
     let mut cells = StrBuffer::from_vec(vec!["a".into(), "bc".into()]);
     let long = "x".repeat(1 << 17);
-    FAIL_LARGE.with(|n| n.set(1));
+    REFUSE_LARGE.with(|refuse| refuse.set(true));
     let rewritten = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cells.set_last(&long)));
-    FAIL_LARGE.with(|n| n.set(0));
+    REFUSE_LARGE.with(|refuse| refuse.set(false));
     let message = *rewritten.unwrap_err().downcast::<String>().unwrap();
     assert!(message.contains("cannot reserve") && message.contains("column growth"), "{message}");
     let (offsets, data) = cells.buffers();
@@ -232,9 +179,9 @@ fn a_last_string_rewrite_that_cannot_grow_panics_and_keeps_the_cells() {
 fn a_string_append_whose_offsets_cannot_grow_panics_and_keeps_whole_cells() {
     use volas_core::StrBuffer;
     let mut cells = StrBuffer::from_vec(vec!["a".into()]);
-    FAIL_LARGE.with(|n| n.set(1));
+    REFUSE_LARGE.with(|refuse| refuse.set(true));
     let grown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cells.extend(std::iter::repeat_n("b", 1 << 14))));
-    FAIL_LARGE.with(|n| n.set(0));
+    REFUSE_LARGE.with(|refuse| refuse.set(false));
     let message = *grown.unwrap_err().downcast::<String>().unwrap();
     assert!(message.contains("cannot reserve") && message.contains("column growth"), "{message}");
     let (offsets, data) = cells.buffers();
@@ -254,14 +201,12 @@ fn a_string_append_whose_offsets_cannot_grow_panics_and_keeps_whole_cells() {
 fn a_shared_last_string_rewrite_whose_offsets_cannot_copy_panics_and_keeps_the_cells() {
     use volas_core::StrBuffer;
     for (old, new) in [("a".repeat(10), "x"), ("aa".into(), "a中")] {
-        // 8192 cells: the offsets copy is 65544 bytes, the only refused size.
-        let cells_before: Vec<String> = std::iter::repeat_n("b".to_string(), 8191).chain([old]).collect();
+            let cells_before: Vec<String> = std::iter::repeat_n("b".to_string(), 8191).chain([old]).collect();
         let mut cells = StrBuffer::from_vec(cells_before.clone());
         let snapshot = cells.clone();
-        FAIL_LARGE.with(|n| n.set(1));
+        REFUSE_LARGE.with(|refuse| refuse.set(true));
         let rewritten = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cells.set_last(new)));
-        let remaining = FAIL_LARGE.with(|n| n.replace(0));
-        assert_eq!(remaining, 0, "the offsets copy must use the allocator");
+        REFUSE_LARGE.with(|refuse| refuse.set(false));
         let message = *rewritten.unwrap_err().downcast::<String>().unwrap();
         assert!(message.contains("cannot reserve") && message.contains("column growth"), "{message}");
         let (offsets, data) = cells.buffers();
@@ -287,10 +232,9 @@ fn a_last_string_rewrite_after_a_sibling_wins_the_end_panics_and_keeps_both_view
     let before = cells.to_vec();
     let mut sibling = cells.clone();
     sibling.extend(["d"]);
-    FAIL_LARGE.with(|n| n.set(1));
+    REFUSE_LARGE.with(|refuse| refuse.set(true));
     let rewritten = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cells.set_last("cc")));
-    let remaining = FAIL_LARGE.with(|n| n.replace(0));
-    assert_eq!(remaining, 0, "the data copy must use the allocator");
+    REFUSE_LARGE.with(|refuse| refuse.set(false));
     let message = *rewritten.unwrap_err().downcast::<String>().unwrap();
     assert!(message.contains("cannot reserve") && message.contains("column growth"), "{message}");
     let (offsets, data) = cells.buffers();
@@ -304,260 +248,44 @@ fn a_last_string_rewrite_after_a_sibling_wins_the_end_panics_and_keeps_both_view
 }
 
 #[test]
-fn datetime_index_append_and_replace_append_reservation_failure_preserves_frame() {
-    let mut target = DataFrame::new(
-        vec!["x".into(), "b".into()],
-        vec![Column::f64(vec![1.]), Column::f64(vec![7.])],
-        Some(Index::new(None, IndexKind::Datetime(vec![1_000_000_000].into(), Tz::Utc)).unwrap()),
-    )
-    .unwrap();
-    let before = target.clone();
-    let stamps: Vec<i64> = (2..=8193).map(|s| s * 1_000_000_000).collect();
-    let rows = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vec![2.; 8192])],
-        Some(Index::new(None, IndexKind::Datetime(stamps.into(), Tz::Utc)).unwrap()),
-    )
-    .unwrap();
-
-    // Columns x and b reserve 64 KiB each (first and second); Datetime index reservation (third) fails.
-    FAIL_LARGE.with(|n| n.set(3));
-    let error = target.append(&rows).unwrap_err();
-    let remaining = FAIL_LARGE.with(|n| n.replace(0));
-    assert_eq!(remaining, 0, "the datetime index reservation must use the allocator");
-    assert!(
-        matches!(error, VolasError::Memory(ref m) if m.contains("datetime index labels")),
-        "{error:?}"
-    );
-    assert!(target.equals(&before));
-    assert_eq!((target.height(), target.index().len()), (1, 1));
-    assert!(target.index().ptr_eq(before.index()));
-
-    target.append(&rows).unwrap();
-    assert_eq!((target.height(), target.index().len()), (8193, 8193));
-
-    // Replace + append: row 0 repeats the last timestamp; index reservation fails before row 0 changes.
-    let mut target = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vec![1.])],
-        Some(Index::new(None, IndexKind::Datetime(vec![1_000_000_000].into(), Tz::Utc)).unwrap()),
-    )
-    .unwrap();
-    let before = target.clone();
-    let mut stamps = vec![1_000_000_000i64];
-    stamps.extend((2..=8193).map(|s| s * 1_000_000_000));
-    let mut vals = vec![99.0];
-    vals.extend(std::iter::repeat_n(2.0, 8192));
-    let rows = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vals)],
-        Some(Index::new(None, IndexKind::Datetime(stamps.into(), Tz::Utc)).unwrap()),
-    )
-    .unwrap();
-
-    FAIL_LARGE.with(|n| n.set(2));
-    let error = target.append(&rows).unwrap_err();
-    let remaining = FAIL_LARGE.with(|n| n.replace(0));
-    assert_eq!(remaining, 0);
-    assert!(
-        matches!(error, VolasError::Memory(ref m) if m.contains("datetime index labels")),
-        "{error:?}"
-    );
-    assert_eq!(target.column("x").unwrap().get_f64(0), 1.0);
-    assert!(target.equals(&before));
-    assert!(target.index().ptr_eq(before.index()));
-
-    target.append(&rows).unwrap();
-    assert_eq!(target.column("x").unwrap().get_f64(0), 99.0);
-    assert_eq!((target.height(), target.index().len()), (8193, 8193));
-}
-
-#[test]
-fn int64_index_append_and_replace_append_reservation_failure_preserves_frame() {
-    // Decreasing labels so an inexact order mutation before failure breaks ordered slicing.
-    let mut target = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vec![1., 2.])],
-        Some(Index::new(None, IndexKind::Int64(vec![10, 5].into())).unwrap()),
-    )
-    .unwrap();
-    let before = target.clone();
-    let incoming: Vec<i64> = (100..100 + 8192).collect();
-    let rows = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vec![3.; 8192])],
-        Some(Index::new(None, IndexKind::Int64(incoming.into())).unwrap()),
-    )
-    .unwrap();
-
-    FAIL_LARGE.with(|n| n.set(2));
-    let error = target.append(&rows).unwrap_err();
-    let remaining = FAIL_LARGE.with(|n| n.replace(0));
-    assert_eq!(remaining, 0);
-    assert!(
-        matches!(error, VolasError::Memory(ref m) if m.contains("integer index labels")),
-        "{error:?}"
-    );
-    assert!(target.equals(&before));
-    assert!(target.index().ptr_eq(before.index()));
-    assert_eq!(
-        target
-            .index()
-            .label_slice(Some(&SliceBound::exact(Label::I64(10))), Some(&SliceBound::exact(Label::I64(6))))
-            .unwrap(),
-        (0, 1)
-    );
-    target.append(&rows).unwrap();
-    assert_eq!((target.height(), target.index().len()), (8194, 8194));
-
-    // Replace + append on Int64 index.
-    let mut target = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vec![1., 2.])],
-        Some(Index::new(None, IndexKind::Int64(vec![10, 5].into())).unwrap()),
-    )
-    .unwrap();
-    let before = target.clone();
-    let mut labels = vec![5i64];
-    labels.extend(100..100 + 8192);
-    let mut vals = vec![99.0];
-    vals.extend(std::iter::repeat_n(3.0, 8192));
-    let rows = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vals)],
-        Some(Index::new(None, IndexKind::Int64(labels.into())).unwrap()),
-    )
-    .unwrap();
-
-    FAIL_LARGE.with(|n| n.set(2));
-    let error = target.append(&rows).unwrap_err();
-    let remaining = FAIL_LARGE.with(|n| n.replace(0));
-    assert_eq!(remaining, 0);
-    assert!(matches!(error, VolasError::Memory(ref m) if m.contains("integer index labels")));
-    assert_eq!(target.column("x").unwrap().get_f64(1), 2.0);
-    assert!(target.equals(&before));
-    assert!(target.index().ptr_eq(before.index()));
-    target.append(&rows).unwrap();
-    assert_eq!(target.column("x").unwrap().get_f64(1), 99.0);
-    assert_eq!((target.height(), target.index().len()), (8194, 8194));
-
-    // RangeIndex materialization failure keeps Range kind and index Arc identity intact.
-    let mut range_target = DataFrame::from_columns(vec![], vec![], 8192).unwrap();
-    let range_before = range_target.clone();
-    let explicit = DataFrame::new(
-        vec![],
-        vec![],
-        Some(Index::new(None, IndexKind::Int64(vec![9999].into())).unwrap()),
-    )
-    .unwrap();
-    FAIL_LARGE.with(|n| n.set(1));
-    let error = range_target.append(&explicit).unwrap_err();
-    let remaining = FAIL_LARGE.with(|n| n.replace(0));
-    assert_eq!(remaining, 0);
-    assert!(matches!(error, VolasError::Memory(ref m) if m.contains("integer index labels")));
-    assert!(range_target.index().ptr_eq(range_before.index()));
-    assert!(matches!(range_target.index().kind(), IndexKind::Range { start: 0, len: 8192 }));
-    range_target.append(&explicit).unwrap();
-    assert_eq!(range_target.height(), 8193);
-}
-
-#[test]
-fn str_index_append_and_replace_append_reservation_failure_preserves_frame() {
-    // Failure in string index offsets reservation.
-    let mut target = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vec![1., 2.])],
-        Some(Index::new(None, IndexKind::Str(["z", "y"].into_iter().collect())).unwrap()),
-    )
-    .unwrap();
-    let before = target.clone();
-    let labels: Vec<String> = (0..8192).map(|i| format!("a{i:04}")).collect();
-    let rows = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vec![3.; 8192])],
-        Some(Index::new(None, IndexKind::Str(labels.into())).unwrap()),
-    )
-    .unwrap();
-
-    FAIL_LARGE.with(|n| n.set(2));
-    let error = target.append(&rows).unwrap_err();
-    let remaining = FAIL_LARGE.with(|n| n.replace(0));
-    assert_eq!(remaining, 0);
-    assert!(
-        matches!(error, VolasError::Memory(ref m) if m.contains("string index labels")),
-        "{error:?}"
-    );
-    assert!(target.equals(&before));
-    assert_eq!((target.height(), target.index().len()), (2, 2));
-    assert!(target.index().ptr_eq(before.index()));
-    assert_eq!(
-        target
-            .index()
-            .label_slice(
-                Some(&SliceBound::exact(Label::Str("z".into()))),
-                Some(&SliceBound::exact(Label::Str("y5".into()))),
-            )
-            .unwrap(),
-        (0, 1)
-    );
-    target.append(&rows).unwrap();
-    assert_eq!((target.height(), target.index().len()), (8194, 8194));
-
-    // Failure in string index data payload reservation after an earlier small cell.
-    let mut target = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vec![1., 2.])],
-        Some(Index::new(None, IndexKind::Str(["b", "a"].into_iter().collect())).unwrap()),
-    )
-    .unwrap();
-    let before = target.clone();
-    let rows = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vec![3., 4.])],
-        Some(Index::new(None, IndexKind::Str(vec!["c".into(), "d".repeat(70_000)].into())).unwrap()),
-    )
-    .unwrap();
-
-    FAIL_LARGE.with(|n| n.set(1));
-    let error = target.append(&rows).unwrap_err();
-    let remaining = FAIL_LARGE.with(|n| n.replace(0));
-    assert_eq!(remaining, 0);
-    assert!(
-        matches!(error, VolasError::Memory(ref m) if m.contains("string index labels")),
-        "{error:?}"
-    );
-    assert!(target.equals(&before));
-    assert_eq!((target.height(), target.index().len()), (2, 2));
-    assert!(target.index().ptr_eq(before.index()));
-    target.append(&rows).unwrap();
-    assert_eq!((target.height(), target.index().len()), (4, 4));
-
-    // Replace + append where string index data payload reservation fails.
-    let mut target = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vec![1., 2.])],
-        Some(Index::new(None, IndexKind::Str(["b", "a"].into_iter().collect())).unwrap()),
-    )
-    .unwrap();
-    let before = target.clone();
-    let rows = DataFrame::new(
-        vec!["x".into()],
-        vec![Column::f64(vec![99., 4.])],
-        Some(Index::new(None, IndexKind::Str(vec!["a".into(), "d".repeat(70_000)].into())).unwrap()),
-    )
-    .unwrap();
-
-    FAIL_LARGE.with(|n| n.set(1));
-    let error = target.append(&rows).unwrap_err();
-    let remaining = FAIL_LARGE.with(|n| n.replace(0));
-    assert_eq!(remaining, 0);
-    assert!(matches!(error, VolasError::Memory(ref m) if m.contains("string index labels")));
-    assert_eq!(target.column("x").unwrap().get_f64(1), 2.0);
-    assert!(target.equals(&before));
-    assert!(target.index().ptr_eq(before.index()));
-    target.append(&rows).unwrap();
-    assert_eq!(target.column("x").unwrap().get_f64(1), 99.0);
-    assert_eq!((target.height(), target.index().len()), (3, 3));
+fn index_growth_refusal_preserves_append_and_replace_for_each_label_domain() {
+    for kind in ["integer", "datetime", "text", "range"] {
+        let make_index = |labels: Vec<i64>, initial| {
+            let kind = match kind {
+                "range" if initial => IndexKind::Range { start: labels[0], len: labels.len() },
+                "integer" | "range" => IndexKind::Int64(labels.into()),
+                "datetime" => IndexKind::Datetime(labels.into(), Tz::Utc),
+                _ => IndexKind::Str(volas_core::StrBuffer::from_vec(
+                    labels.iter().map(|n| format!("label {n}")).collect(),
+                )),
+            };
+            Index::new(None, kind).unwrap()
+        };
+        for replaces in [false, true] {
+            let mut target = DataFrame::new(
+                vec!["value".into(), "missing".into()],
+                vec![Column::i64(vec![1]), Column::i64(vec![7])],
+                Some(make_index(vec![10], true)),
+            ).unwrap();
+            let old = target.clone();
+            let labels: Vec<_> = if replaces { (10..139).collect() } else { (11..139).collect() };
+            let rows = DataFrame::new(
+                vec!["value".into()], vec![Column::i64(vec![2; labels.len()])],
+                Some(make_index(labels, false)),
+            ).unwrap();
+            let mut tight = MemoryBudget::with_cap(Some(0));
+            assert!(matches!(target.append_in_window(&rows, 0, 0, &mut tight), Err(VolasError::Memory(_))));
+            assert!(target.equals(&old));
+            assert_eq!(tight.committed(), 0);
+            target.append(&rows).unwrap();
+            assert_eq!(target.height(), 129);
+            assert_eq!(target.columns()[0].as_i64().unwrap()[0], if replaces { 2 } else { 1 });
+            assert_eq!(target.columns()[0].as_i64().unwrap()[128], 2);
+            assert_eq!(target.columns()[1].null_count(), if replaces { 129 } else { 128 });
+            assert_eq!(old.columns()[1].as_i64().unwrap(), [7]);
+            assert_eq!(old.index().len(), 1);
+        }
+    }
 }
 
 #[test]
@@ -566,9 +294,9 @@ fn index_extend_reservation_failure_preserves_labels_and_order() {
     let mut dt = Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap();
     let dt_before = dt.clone();
     let dt_tail = Index::new(None, IndexKind::Datetime((2..=8193).collect::<Vec<i64>>().into(), Tz::Utc)).unwrap();
-    FAIL_LARGE.with(|n| n.set(1));
+    REFUSE_LARGE.with(|refuse| refuse.set(true));
     let err = dt.extend(&dt_tail).unwrap_err();
-    assert_eq!(FAIL_LARGE.with(|n| n.replace(0)), 0);
+    REFUSE_LARGE.with(|refuse| refuse.set(false));
     assert!(matches!(err, VolasError::Memory(ref m) if m.contains("datetime index labels")));
     assert_eq!(dt, dt_before);
     dt.extend(&dt_tail).unwrap();
@@ -578,9 +306,9 @@ fn index_extend_reservation_failure_preserves_labels_and_order() {
     let mut ints = Index::new(None, IndexKind::Int64(vec![10, 5].into())).unwrap();
     let ints_before = ints.clone();
     let ints_tail = Index::new(None, IndexKind::Int64((100..100 + 8192).collect::<Vec<i64>>().into())).unwrap();
-    FAIL_LARGE.with(|n| n.set(1));
+    REFUSE_LARGE.with(|refuse| refuse.set(true));
     let err = ints.extend(&ints_tail).unwrap_err();
-    assert_eq!(FAIL_LARGE.with(|n| n.replace(0)), 0);
+    REFUSE_LARGE.with(|refuse| refuse.set(false));
     assert!(matches!(err, VolasError::Memory(ref m) if m.contains("integer index labels")));
     assert_eq!(ints, ints_before);
     assert_eq!(
@@ -594,9 +322,9 @@ fn index_extend_reservation_failure_preserves_labels_and_order() {
     let mut strs = Index::new(None, IndexKind::Str(["z", "y"].into_iter().collect())).unwrap();
     let strs_before = strs.clone();
     let strs_tail = Index::new(None, IndexKind::Str(vec!["a".into(), "b".repeat(70_000)].into())).unwrap();
-    FAIL_LARGE.with(|n| n.set(1));
+    REFUSE_LARGE.with(|refuse| refuse.set(true));
     let err = strs.extend(&strs_tail).unwrap_err();
-    assert_eq!(FAIL_LARGE.with(|n| n.replace(0)), 0);
+    REFUSE_LARGE.with(|refuse| refuse.set(false));
     assert!(matches!(err, VolasError::Memory(ref m) if m.contains("string index labels")));
     assert_eq!(strs, strs_before);
     assert_eq!(

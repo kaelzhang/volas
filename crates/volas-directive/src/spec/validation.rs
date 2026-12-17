@@ -107,16 +107,17 @@ fn ascii_lowercase(token: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use crate::fixture_matrix::spec_inventory;
 
     fn spec_line(name: &str, sub: Option<&str>, spec: CommandSpec) -> (String, Option<String>, CommandSpec) {
         (name.to_owned(), sub.map(str::to_owned), spec)
     }
 
     fn every_line() -> Vec<(String, Option<String>, CommandSpec)> {
-        spec_inventory::accepted(COMMANDS, |name, sub| {
-            command_spec(name, sub).map(|spec| spec_line(name, sub, spec))
-        })
+        canonical_outputs()
+            .filter_map(|(name, sub)| {
+                command_spec(name, sub).map(|spec| spec_line(name, sub, spec))
+            })
+            .collect()
     }
 
     #[test]

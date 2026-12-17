@@ -468,8 +468,17 @@ def test_drop_isin_io_export_and_constructor_options_reject_2d_containers(tmp_pa
 def test_pickle_sequence_fields_reject_2d_containers(factory):
     bad = factory()
     empty_state = dict(DataFrame({}).__reduce_ex__(4)[1][0])
-    for field in ("names", "columns", "computed", "lead"):
-        state = dict(empty_state)
-        state[field] = bad
+    with pytest.raises(TypeError):
+        volas_rs._unpickle(dict(empty_state, columns=bad))
+
+    row_state = dict(DataFrame({"a": [1.0]}).iloc[0].__reduce_ex__(4)[1][0])
+    for field in ("names", "columns"):
         with pytest.raises(TypeError):
-            volas_rs._unpickle(state)
+            volas_rs._unpickle(dict(row_state, **{field: bad}))
+
+    str_frame = DataFrame({"s": ["x", "y"]}, index=["i", "j"])
+    str_state = dict(str_frame.__reduce_ex__(4)[1][0])
+    with pytest.raises(TypeError):
+        volas_rs._unpickle(dict(str_state, index=dict(str_state["index"], labels=bad)))
+    with pytest.raises(TypeError):
+        volas_rs._unpickle(dict(str_state, columns=[("s", ("str", bad, None))]))

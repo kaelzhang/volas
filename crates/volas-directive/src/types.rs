@@ -303,6 +303,7 @@ impl Ast {
     pub fn resume_inputs(&self) -> usize { self.resume_inputs }
 
     /// Heap storage for the bound tree retained through an execution pass.
+    #[allow(dead_code)]
     pub(crate) fn binding_bytes(&self) -> u128 {
         fn command_bytes(command: &Command<Bound>) -> u128 {
             (command.name.capacity() + command.sub.as_ref().map_or(0, String::capacity)
@@ -359,6 +360,7 @@ pub struct ChainPlan {
     pub(crate) span: usize,
     pub(crate) frame_span: usize,
     pub(crate) input_span: usize,
+    #[allow(dead_code)]
     pub(crate) integer_result: bool,
 }
 

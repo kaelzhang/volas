@@ -3,7 +3,6 @@
 
 mod wma;
 
-use crate::missing;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::Result as VolasResult;
 use volas_numeric::exact::Csum;
@@ -488,18 +487,6 @@ pub(crate) fn wma_row_in(
     next[5] = (seen + 1).min(period) as f64;
     Ok(Some(value))
 }
-}
-
-/// The period `mavp` (TA-Lib MAVP) averages a row over: the row's `periods` value
-/// truncated toward zero and clamped to `[min_period, max_period]`. `None` when that value
-/// is missing — the row reads no average and is missing (the per-row term rule, see
-/// [`crate::missing`]); a cast would read it as `0` and clamp it to `min_period`.
-#[inline]
-pub(crate) fn mavp_period(value: f64, min_period: usize, max_period: usize) -> Option<usize> {
-    if missing::is_nan(value) {
-        return None;
-    }
-    Some((value as usize).clamp(min_period, max_period))
 }
 
 #[cfg(test)]

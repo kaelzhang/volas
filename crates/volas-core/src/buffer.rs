@@ -36,6 +36,8 @@ use std::sync::Arc;
 
 #[path = "buffer/shared.rs"]
 mod shared;
+mod charge;
+pub(crate) use charge::StorageCharge;
 use crate::missing::{self, scan_nan, InputFact};
 pub(crate) use shared::Appender;
 use shared::{Allocation, SharedAllocation};
@@ -55,7 +57,19 @@ enum Owner<T> {
     /// A volas-owned growable allocation, shared by every view cloned from it.
     Shared(SharedAllocation<T>),
     /// The guard of a zero-copy range of foreign or immutable Rust-owned memory.
-    Foreign(Arc<dyn Any + Send + Sync>),
+    Foreign(Arc<ForeignAllocation>),
+}
+
+struct ForeignAllocation {
+    guard: Arc<dyn Any + Send + Sync>,
+    #[allow(dead_code)]
+    charge: StorageCharge,
+    bytes: u128,
+    header_charge: StorageCharge,
+}
+
+impl ForeignAllocation {
+    const HEADER_BYTES: u128 = (size_of::<Self>() + 2 * size_of::<usize>()) as u128;
 }
 
 /// Whether the values hold a NaN: not yet known, known not to, or known to.
@@ -197,19 +211,6 @@ impl<T: Element> Buffer<T> {
         )
     }
 
-    /// An owned buffer from a `Vec` whose values are already known to hold no NaN.
-    #[inline]
-    pub(crate) fn from_vec_no_nan(v: Vec<T>) -> Self {
-        let len = v.len();
-        let alloc = Allocation::new(v);
-        Buffer::with(
-            alloc.ptr(),
-            len,
-            Owner::Shared(SharedAllocation::from_vec_owner(alloc)),
-            NO_NAN,
-        )
-    }
-
     /// A zero-copy borrow of foreign memory.
     ///
     /// # Safety
@@ -223,7 +224,12 @@ impl<T: Element> Buffer<T> {
         len: usize,
         guard: Arc<dyn Any + Send + Sync>,
     ) -> Self {
-        Buffer::with(ptr, len, Owner::Foreign(guard), UNKNOWN)
+        Buffer::with(ptr, len, Owner::Foreign(Arc::new(ForeignAllocation {
+            guard,
+            charge: StorageCharge::default(),
+            bytes: len as u128 * size_of::<T>() as u128,
+            header_charge: StorageCharge::default(),
+        })), UNKNOWN)
     }
 
     /// Number of elements in this buffer.
@@ -273,9 +279,7 @@ impl<T: Element> Buffer<T> {
     pub(crate) fn allocated_bytes(&self) -> u128 {
         let cap = match &self.owner {
             Owner::Shared(_) => self.capacity(),
-            Owner::Foreign(guard) => guard
-                .downcast_ref::<Vec<T>>()
-                .map_or(self.len, Vec::capacity),
+            Owner::Foreign(owner) => return owner.bytes,
         };
         (cap as u128).saturating_mul(std::mem::size_of::<T>() as u128)
     }
@@ -285,8 +289,8 @@ impl<T: Element> Buffer<T> {
             Owner::Shared(_) => BufferAllocation::RustVec(
                 self.owner.allocation().map_or(self.as_ptr() as usize, |owner| owner.ptr().as_ptr() as usize),
             ),
-            Owner::Foreign(guard) if guard.downcast_ref::<Vec<T>>().is_some() => {
-                BufferAllocation::RustVec(Arc::as_ptr(guard).cast::<()>() as usize)
+            Owner::Foreign(guard) if guard.guard.downcast_ref::<Vec<T>>().is_some() => {
+                BufferAllocation::RustVec(Arc::as_ptr(&guard.guard).cast::<()>() as usize)
             }
             Owner::Foreign(_) => BufferAllocation::ForeignRange(
                 self.as_ptr() as usize, self.len * std::mem::size_of::<T>(),
@@ -341,10 +345,16 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
         // A slice reference always has a non-null aligned pointer, including when empty.
         let ptr = NonNull::new(values.as_ptr() as *mut T).expect("slice pointer");
         let len = values.len();
+        let bytes = owner.capacity() as u128 * size_of::<T>() as u128;
         Some(Buffer::with(
             ptr,
             len,
-            Owner::Foreign(owner),
+            Owner::Foreign(Arc::new(ForeignAllocation {
+                guard: owner,
+                charge: StorageCharge::default(),
+                bytes,
+                header_charge: StorageCharge::default(),
+            })),
             IMMUTABLE_UNKNOWN,
         ))
     }

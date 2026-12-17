@@ -46,6 +46,18 @@ impl NanPolicy {
             Self::Raise => 2,
         }
     }
+
+    /// Decode a numeric code produced by [`Self::code`].
+    #[doc(hidden)]
+    #[inline]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Propagate),
+            1 => Some(Self::Omit),
+            2 => Some(Self::Raise),
+            _ => None,
+        }
+    }
 }
 
 /// Canonical float key bits for grouping, deduplication, and rolling `nunique`:

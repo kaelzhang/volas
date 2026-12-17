@@ -12,7 +12,11 @@ impl Index {
     /// Byte footprint of materializing `[start, end)` of this index.
     #[doc(hidden)] #[inline]
     pub fn slice_bytes(&self, start: usize, end: usize) -> u128 {
-        self.slice_buffer_kind(start, end).bytes()
+        match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
+            IndexKind::Int64(_) | IndexKind::Datetime(_, _) => ((end - start) as u128).saturating_mul(8),
+            IndexKind::Str(v) => v.slice_bytes(start, end),
+        }
     }
 
     /// Capacity of the backing label allocations held by this index.
@@ -52,7 +56,7 @@ impl Index {
         let held = self.len();
         let needed = held.checked_add(added).ok_or_else(|| capacity_overflow("integer index labels"))?;
         admit_rows(needed)?;
-        Ok(growth_capacity(held, needed))
+        Ok(growth_capacity(held, needed).min(crate::MAX_ROWS))
     }
 
     pub(crate) fn visit_frame_growth(

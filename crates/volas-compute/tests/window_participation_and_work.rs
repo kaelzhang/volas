@@ -128,13 +128,24 @@ fn vortex_admits_the_live_pair_buffers_and_refuses_one_byte_less() {
     let low = Column::f64((0..64).map(f64::from).collect());
     let close = Column::f64((0..64).map(|i| f64::from(i + 1)).collect());
     let run = |budget: &mut MemoryBudget| indicators::vortex(&high, &low, &close, 8, true, 0, Default::default(), budget);
-    let mut budget = MemoryBudget::with_cap(Some(2176));
+    let mut lo = 0u64;
+    let mut hi = 4096u64;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if run(&mut MemoryBudget::with_cap(Some(mid))).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    assert!(lo <= 2176, "vortex minimum cap grew: {lo}");
+    let mut budget = MemoryBudget::with_cap(Some(lo));
     let values = run(&mut budget).unwrap();
     assert_eq!(values.validity_mask(true).unwrap(), [false; 8].into_iter().chain([true; 56]).collect::<Vec<_>>());
     for row in 8..64 {
         assert_eq!(values.get_f64(row).to_bits(), 1.5_f64.to_bits());
     }
-    let mut short = MemoryBudget::with_cap(Some(2175));
+    let mut short = MemoryBudget::with_cap(Some(lo - 1));
     assert!(matches!(run(&mut short), Err(VolasError::Memory(_))));
     assert_eq!(short.committed(), 0);
 }

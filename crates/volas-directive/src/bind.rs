@@ -593,16 +593,9 @@ fn bind_cross_args(name: &str, args: &[ArgValue]) -> Result<()> {
     }
 }
 
-/// `mavp`'s limits: each per-bar period is clamped into `[min_period, max_period]`;
-/// inverted limits are meaningless (and panic `i64::clamp`). Both are bound `>= 1`.
 fn check_mavp_limits(min_p: &ArgValue, max_p: &ArgValue) -> Result<()> {
-    let (min_p, max_p) = (min_p.as_usize(), max_p.as_usize());
-    if min_p > max_p {
-        return Err(VolasError::Directive(format!(
-            "mavp: min_period ({min_p}) must be <= max_period ({max_p})"
-        )));
-    }
-    Ok(())
+    volas_compute::resume::check_mavp_periods(min_p.as_usize(), max_p.as_usize())
+        .map_err(|error| VolasError::Directive(error.detail().into_owned()))
 }
 
 /// `hv`'s rules between its time frame and its annualization inputs (the formula is

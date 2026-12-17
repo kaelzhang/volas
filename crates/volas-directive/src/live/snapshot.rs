@@ -1,575 +1,754 @@
-//! A [`LiveFrame`]'s continuation as plain data for cross-process serialization.
+//! Sole binary continuation envelope (`VOLASCT1`) for [`LiveFrame`].
 
-use std::collections::HashSet;
-use std::sync::Arc;
-
-use volas_core::materialization::StateWorkspace;
-use volas_core::{Column, DType, MemoryBudget, Result, SeededHashMap, VolasError};
 use volas_compute::IndicatorOptions;
+use volas_core::materialization::{AdmittedVec, AdmittedWorkspace};
+use volas_core::{Column, DType, DataFrame, IndexKind, MemoryBudget, Result, VolasError};
+use volas_time::FormingBar;
 
-use crate::types::Ast;
-
-use super::lead::{HistoryCompat, Lead};
+use super::generation::{SourceDirectory, SourceHistory};
+use super::state_buffer::CarriedState;
 use super::window::WindowState;
 use super::{
-    Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef, ComputedMeta,
-    LiveFrame, Reach, SourceHistory, StaleCause, StateBuffer,
+    Checkpoint, CheckpointBinding, CheckpointPhase, ComputedMeta, ContinuationError, LiveFrame,
+    ServiceError, StaleCause,
 };
 
-#[derive(Clone, Copy, Debug)]
-pub enum Carried<'a> {
-    State {
-        binding: &'a CheckpointBinding,
-        words: &'a [f64],
-    },
-    Checkpoint(&'a Checkpoint),
+mod decode;
+use decode::{
+    decode_computed_entries, decode_coordinates, decode_lead_columns, decode_source_history,
+    preflight_frame_binding, read_slice, read_u8, validate_frame_binding,
+};
+
+const MAGIC: &[u8; 8] = b"VOLASCT1";
+
+const TAG_FRAME_BINDING: u8 = 1;
+const TAG_COORDINATES: u8 = 2;
+const TAG_SOURCE_GENERATIONS: u8 = 3;
+const TAG_LEAD_COLUMNS: u8 = 4;
+const TAG_COMPUTED_ENTRIES: u8 = 5;
+const TAG_FORMING_BAR: u8 = 6;
+
+/// Budget-tracked binary continuation payload produced by [`LiveFrame::encode_continuation`].
+pub struct ContinuationBytes {
+    bytes: AdmittedVec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct BoundStateWords {
-    pub binding: CheckpointBinding,
-    pub words: Vec<f64>,
+impl ContinuationBytes {
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct ComputedContinuation {
-    pub name: String,
-    pub options: IndicatorOptions,
-    pub binding_key: Arc<str>,
-    pub valid_rows: usize,
-    pub since: usize,
-    pub first_present: Option<usize>,
-    pub state: Option<BoundStateWords>,
-    pub state_before_last: Option<BoundStateWords>,
-    pub checkpoint: Option<Checkpoint>,
-    pub lost: Option<VolasError>,
+struct EnvelopeSections<'a> {
+    frame_binding: &'a [u8],
+    coords: &'a [u8],
+    source: &'a [u8],
+    lead: &'a [u8],
+    computed: &'a [u8],
+    forming: Option<&'a [u8]>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct LiveContinuation {
-    pub origin: usize,
-    pub stale_by_write: bool,
-    pub lead_rows: usize,
-    pub lead: Vec<(String, Column)>,
-    pub computed: Vec<ComputedContinuation>,
-    pub source_history: SourceHistory,
-}
+fn parse_envelope(record: &[u8]) -> std::result::Result<EnvelopeSections<'_>, ServiceError> {
+    if record.len() < MAGIC.len() || &record[..MAGIC.len()] != MAGIC {
+        return Err(ServiceError::Continuation(ContinuationError::Format));
+    }
+    if record.len() < MAGIC.len() + 8 {
+        return Err(malformed());
+    }
+    let (body, trailer) = record.split_at(record.len() - 8);
+    let expected_digest = u64::from_le_bytes(trailer.try_into().expect("8 bytes"));
+    if envelope_digest(body) != expected_digest {
+        return Err(malformed());
+    }
+    let mut cursor = &body[MAGIC.len()..];
+    let mut seen_tags = [false; 7];
+    let mut frame_binding: Option<&[u8]> = None;
+    let mut coords: Option<&[u8]> = None;
+    let mut source: Option<&[u8]> = None;
+    let mut lead: Option<&[u8]> = None;
+    let mut computed: Option<&[u8]> = None;
+    let mut forming: Option<&[u8]> = None;
 
-impl LiveContinuation {
-    pub fn unheld_lead_bytes(
-        lead_rows: usize,
-        has_data_columns: bool,
-        unheld_data_dtypes: impl IntoIterator<Item = DType>,
-        computed_dtypes: impl IntoIterator<Item = DType>,
-    ) -> u128 {
-        if lead_rows == 0 {
-            return 0;
+    while !cursor.is_empty() {
+        let tag = read_u8(&mut cursor).map_err(|_| malformed())?;
+        let payload = read_slice(&mut cursor).map_err(|_| malformed())?;
+        let idx = usize::from(tag);
+        if idx == 0 || idx >= seen_tags.len() || seen_tags[idx] {
+            return Err(malformed());
         }
-        if has_data_columns {
-            unheld_data_dtypes.into_iter().fold(0u128, |sum, dt| {
-                sum.saturating_add(volas_core::na_storage_bytes(dt, lead_rows))
-            })
-        } else {
-            let mut count = 0usize;
-            let sum = computed_dtypes.into_iter().fold(0u128, |sum, dt| {
-                count += 1;
-                sum.saturating_add(volas_core::na_storage_bytes(dt, lead_rows))
-            });
-            if count > 0 {
-                sum
-            } else {
-                volas_core::na_storage_bytes(DType::F64, lead_rows)
-            }
+        seen_tags[idx] = true;
+        match tag {
+            TAG_FRAME_BINDING => frame_binding = Some(payload),
+            TAG_COORDINATES => coords = Some(payload),
+            TAG_SOURCE_GENERATIONS => source = Some(payload),
+            TAG_LEAD_COLUMNS => lead = Some(payload),
+            TAG_COMPUTED_ENTRIES => computed = Some(payload),
+            TAG_FORMING_BAR => forming = Some(payload),
+            _ => return Err(malformed()),
         }
     }
 
-    pub fn refuse(why: impl std::fmt::Display) -> VolasError {
-        VolasError::Value(format!("the frame's continuation is not its own: {why}"))
-    }
-
-    pub fn admit_origin_range(origin: usize, height: usize, carried: bool) -> Result<usize> {
-        WindowState::admit_origin(origin, height, carried)
-            .map_err(|_| Self::refuse(format!("{height} rows at position {origin}")))
-    }
-
-    pub fn admit_retained_start(origin: usize, lead_rows: usize) -> Result<usize> {
-        origin.checked_sub(lead_rows).ok_or_else(|| {
-            Self::refuse(format!(
-                "{lead_rows} rows before row 0, at position {origin}; the lead starts before the source history"
-            ))
-        })
-    }
-
-    pub fn refuse_lead_error(name: &str, error: &VolasError) -> VolasError {
-        let detail = error.detail();
-        Self::refuse(format!("\"lead\" rows of \"{name}\": {detail}"))
-    }
+    let (Some(frame_binding), Some(coords), Some(source), Some(lead), Some(computed)) =
+        (frame_binding, coords, source, lead, computed)
+    else {
+        return Err(malformed());
+    };
+    Ok(EnvelopeSections {
+        frame_binding,
+        coords,
+        source,
+        lead,
+        computed,
+        forming,
+    })
 }
 
 impl LiveFrame {
-    /// Export a continuation on the caller's ledger. The caller can enclose
-    /// export and encoding in one scope to release the exported image together.
-    #[doc(hidden)]
-    pub fn continuation(&self, budget: &mut MemoryBudget) -> Result<LiveContinuation> {
-        let mut scope = budget.scope();
-        self.admit_current_in(&mut scope)?;
-        scope.mark_transient();
-        let names = self.frame.names();
-        let height = self.frame.height();
-        let (lead_rows, lead) = match &self.lead {
-            Some(lead) if lead.len() > 0 => (lead.len(), lead.export_in(names, &mut scope)?),
-            _ => (0, Vec::new()),
-        };
-        let role = "continuation snapshot";
-        let count = self.computed.len();
-        scope.charge_persistent(count, count as u128 * size_of::<ComputedContinuation>() as u128, role)?;
-        let mut computed = volas_core::reserve_rows(count, role)?;
-        for name in names.iter() {
-            let Some(meta) = self.computed.get(name.as_str()) else { continue; };
-            scope.charge_persistent(1, name.len() as u128, role)?;
-            let mut endpoint = |previous, state: Option<&StateBuffer>| -> Result<_> {
-                let Some(state) = state else { return Ok(None); };
-                let mut workspace = StateWorkspace::admit(role, 0, state.snapshot_bytes(), &mut scope)?;
-                let record = self.snapshot_endpoint(name, previous, state, &mut workspace)?;
-                scope.charge_persistent(state.snapshot_len(), record.words.capacity() as u128 * size_of::<f64>() as u128, role)?;
-                Ok(Some(record))
-            };
-            let state = endpoint(false, meta.state.as_ref())?;
-            let state_before_last = endpoint(true, meta.state_before_last.as_ref())?;
-            let checkpoint = self.computed_checkpoint_ref(name).map(|point| {
-                let bytes = point.raw_copy_bytes();
-                let mut workspace = StateWorkspace::admit(role, 0, bytes, &mut scope)?;
-                let mut snapshot = point.copy_in(&mut workspace)?;
-                scope.charge_persistent(point.raw.len(), bytes, role)?;
-                if snapshot.binding().covered.end < self.origin + height {
-                    snapshot.set_phase_in(CheckpointPhase::Closed, &mut scope)?;
-                }
-                Ok::<_, VolasError>(snapshot)
-            }).transpose()?;
-            computed.push(ComputedContinuation {
-                name: name.clone(),
-                options: meta.options,
-                binding_key: meta.binding_key.clone(),
-                valid_rows: meta.valid_rows,
-                since: meta.since,
-                first_present: meta.first_present_row(),
-                state,
-                state_before_last,
-                checkpoint,
-                lost: meta.lost.clone(),
-            });
-        }
-        let retained = self.origin - lead_rows..self.origin + height;
-        let hidden = computed.iter().filter_map(|entry| entry.checkpoint.as_ref())
-            .flat_map(Checkpoint::source_ranges);
-        let source_history = scope.transient(|budget| {
-            self.source.select(retained.clone(), hidden, budget)?.snapshot_in(budget)
-        })?;
-        scope.charge_persistent(
-            source_history.spans.len(),
-            source_history.spans.capacity() as u128 * size_of::<super::GenerationSpan>() as u128,
-            "source history",
-        )?;
-        source_history.validate(retained)?;
-        scope.commit();
-        Ok(LiveContinuation {
-            origin: self.origin,
-            stale_by_write: self.stale_by == StaleCause::Write,
-            lead_rows,
-            lead,
-            computed,
-            source_history,
-        })
-    }
-
-    fn snapshot_endpoint(
+    /// Encode this live frame's continuation state into the sole `VOLASCT1` binary envelope.
+    pub fn encode_continuation(
         &self,
-        name: &str,
-        previous: bool,
-        state: &StateBuffer,
-        workspace: &mut StateWorkspace,
-    ) -> Result<BoundStateWords> {
-        let mut binding = self
-            .computed_state_binding(name, previous)
-            .cloned()
-            .ok_or_else(|| {
-                VolasError::Value(format!("computed state of \"{name}\" has no source proof"))
+        budget: &mut MemoryBudget,
+    ) -> std::result::Result<ContinuationBytes, ServiceError> {
+        let mut scope = budget.scope();
+        let workspace = scope.workspace("live continuation envelope");
+        let mut out = workspace.vec::<u8>(64)?;
+        out.try_extend_from_slice(MAGIC, &workspace)?;
+
+        // 1. Physical frame binding
+        write_section(&mut out, TAG_FRAME_BINDING, &workspace, |buf, ws| {
+            encode_frame_binding(self, buf, ws)
+        })?;
+
+        // 2. Coordinates, staleness, lead count, and optional bounded window
+        write_section(&mut out, TAG_COORDINATES, &workspace, |buf, ws| {
+            encode_coordinates(self, buf, ws)
+        })?;
+
+        // 3. Source generations in coordinate order
+        let retained = self.retained_start()..self.origin + self.height();
+        let source_history = self.source.snapshot(retained);
+        write_section(&mut out, TAG_SOURCE_GENERATIONS, &workspace, |buf, ws| {
+            encode_source_history(&source_history, buf, ws)
+        })?;
+
+        // 4. Retained lead columns in physical schema order
+        write_section(&mut out, TAG_LEAD_COLUMNS, &workspace, |buf, ws| {
+            encode_lead_columns(self, buf, ws, &mut scope)
+        })?;
+
+        // 5. Computed entries in physical schema order
+        write_section(&mut out, TAG_COMPUTED_ENTRIES, &workspace, |buf, ws| {
+            encode_computed_entries(self, buf, ws)
+        })?;
+
+        // 6. Optional Time subrecord
+        if let Some(forming) = &self.forming {
+            write_section(&mut out, TAG_FORMING_BAR, &workspace, |buf, ws| {
+                forming.encode_state(buf, ws)
             })?;
-        if binding.covered.end < self.origin + self.frame.height() {
-            binding.phase = CheckpointPhase::Closed;
         }
-        let words = state.snapshot_vec(workspace)?.into_owned();
-        Ok(BoundStateWords { binding, words })
+
+        // 7. Trailing 8-byte integrity digest over the entire envelope.
+        let digest = envelope_digest(out.as_slice());
+        write_u64(&mut out, digest, &workspace)?;
+
+        scope.commit();
+        Ok(ContinuationBytes { bytes: out })
     }
 
+    /// Validate the `VOLASCT1` envelope integrity and physical frame binding header
+    /// without requiring materialized column buffers.
     #[doc(hidden)]
-    pub fn with_continuation(
-        mut self,
-        continuation: LiveContinuation,
-        bind: impl Fn(&str) -> Result<(Ast, Reach)>,
-        admits: impl Fn(&Ast, Carried<'_>) -> bool,
-        reservation: volas_core::materialization::MemoryReservation,
+    pub fn preflight_continuation(
+        record: &[u8],
+        height: usize,
+        columns: &[(&str, DType)],
+        index_kind: u8,
+        index_name: Option<&str>,
+        index_tz: Option<&str>,
+    ) -> std::result::Result<(), ServiceError> {
+        let sections = parse_envelope(record)?;
+        preflight_frame_binding(
+            sections.frame_binding,
+            height,
+            columns,
+            index_kind,
+            index_name,
+            index_tz,
+        )
+    }
+
+    /// Restore a [`LiveFrame`] from physical `data` and a `VOLASCT1` continuation record.
+    pub fn restore(
+        data: DataFrame,
+        record: &[u8],
         budget: &mut MemoryBudget,
-    ) -> Result<LiveFrame> {
-        let LiveContinuation {
-            origin,
-            stale_by_write,
-            lead_rows,
-            lead,
-            computed,
-            source_history,
-        } = continuation;
-        if !self.computed.is_empty() || self.origin != 0 || self.lead.is_some() {
-            return Err(LiveContinuation::refuse(
-                "the frame already continues a series",
-            ));
-        }
-        let retained_start = LiveContinuation::admit_retained_start(origin, lead_rows)?;
-        if lead_rows == 0 && !lead.is_empty() {
-            return Err(LiveContinuation::refuse(format!(
-                "rows of \"{}\" before row 0",
-                lead[0].0
-            )));
-        }
-        let height = self.frame.height();
-        let held_end = LiveContinuation::admit_origin_range(origin, height, !computed.is_empty())?;
+    ) -> std::result::Result<Self, ServiceError> {
+        let EnvelopeSections {
+            frame_binding: frame_binding_bytes,
+            coords: coords_bytes,
+            source: source_bytes,
+            lead: lead_bytes,
+            computed: computed_bytes,
+            forming: forming_bytes,
+        } = parse_envelope(record)?;
+
+        let mut scope = budget.scope();
+        data.admit_storage_in(&mut scope)?;
+
+        let expected_computed = validate_frame_binding(&data, frame_binding_bytes, &mut scope)?;
+        let coords = decode_coordinates(coords_bytes)?;
+        let height = data.height();
+        let retained_start = coords
+            .origin
+            .checked_sub(coords.lead_rows)
+            .ok_or_else(malformed)?;
+        let held_end = WindowState::admit_origin(
+            coords.origin,
+            height,
+            !expected_computed.is_empty(),
+        )
+        .map_err(|_| malformed())?;
+
+        let source_history = decode_source_history(source_bytes)?;
         source_history
             .validate(retained_start..held_end)
-            .map_err(|error| LiveContinuation::refuse(error.detail()))?;
-        let preadmitted = reservation.is_tracked_by(budget);
-        self.adopt_reservation(Some(reservation), budget)?;
-        let names = self.frame.names();
-        let cols = self.frame.columns();
-        let data: HashSet<String> = {
-            let computed_names: HashSet<&str> = computed.iter().map(|c| c.name.as_str()).collect();
-            names
-                .iter()
-                .filter(|n| !computed_names.contains(n.as_str()))
-                .cloned()
-                .collect()
-        };
-        let mut held: Vec<Option<Column>> = vec![None; names.len()];
-        for (name, column) in lead {
-            let position = self.frame.column_pos(&name).filter(|&at| {
-                column.len() == lead_rows && data.contains(&name) && held[at].is_none()
-            });
-            let Some(position) = position else {
-                return Err(LiveContinuation::refuse(format!(
-                    "rows of \"{name}\" before row 0"
-                )));
-            };
-            held[position] = Some(column);
-        }
-        if lead_rows > 0 {
-            let unheld = LiveContinuation::unheld_lead_bytes(
-                lead_rows,
-                !data.is_empty(),
-                names
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, name)| held[i].is_none() && data.contains(name))
-                    .map(|(i, _)| cols[i].dtype()),
-                names
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, name)| !data.contains(name))
-                    .map(|(i, _)| cols[i].dtype()),
-            );
-            budget.check_transient(lead_rows, unheld, "lead rows")?;
-            volas_core::admit_rows(lead_rows)?;
-        }
-        let mut bound = Vec::with_capacity(computed.len());
-        {
-            let mut history: Vec<HistoryCompat<'_>> = cols.iter().map(HistoryCompat::of).collect();
-            if lead_rows > 0 {
-                for (pos, lead_col) in held.iter().enumerate() {
-                    if let Some(column) = lead_col {
-                        let name = &names[pos];
-                        history[pos]
-                            .admit(column)
-                            .map_err(|e| LiveContinuation::refuse_lead_error(name, &e))?;
-                    }
-                }
-            }
-            let mut seen_computed: HashSet<&str> = HashSet::with_capacity(computed.len());
-            let mut unbacked_raw_bytes = 0u128;
-            for column in &computed {
-                let name = column.name.as_str();
-                if column.valid_rows > height
-                    || column.since > origin
-                    || !self.frame.has_column(name)
-                    || !seen_computed.insert(name)
-                {
-                    return Err(LiveContinuation::refuse(format!(
-                        "the cached column \"{name}\""
-                    )));
-                }
-                let end = origin + column.valid_rows;
-                let bound_to_column = |binding: &CheckpointBinding| {
-                    binding.same_history(&column.binding_key, column.options, column.since)
-                        && source_history.proves(binding)
-                        && binding.fits_frame(origin, height)
-                };
-                let described = column.state.as_ref().is_none_or(|record| {
-                    column.valid_rows > 0
-                        && record.binding.covered.end == end
-                        && bound_to_column(&record.binding)
-                });
-                let earlier = column.state_before_last.as_ref().is_none_or(|record| {
-                    column.state.is_some()
-                        && column.valid_rows > 1
-                        && record.binding.covered.end == end - 1
-                        && bound_to_column(&record.binding)
-                });
-                if !(described && earlier) {
-                    return Err(LiveContinuation::refuse(format!(
-                        "the carried state of \"{name}\""
-                    )));
-                }
-                let (directive, reach) = bind(name)?;
-                let directive = if directive.frame_bound {
-                    directive
-                } else {
-                    crate::bind::bind_frame_resolved(&directive, &|candidate| {
-                        data.get(candidate).or_else(|| data.iter().find(|actual| {
-                            super::namespace::data_identity(actual) == candidate
-                        })).cloned()
-                    })?
-                };
-                let field = |field: &str| {
-                    LiveContinuation::refuse(format!("\"{field}\" of the cached column \"{name}\""))
-                };
-                if column.first_present.is_some_and(|at| at < column.since || at >= held_end) {
-                    return Err(field("first_present"));
-                }
-                let invalid_endpoint = |record: &BoundStateWords| {
-                    !matches!(directive.continuation(), crate::types::Continuation::None)
-                        && crate::exec_resume::state::validate_state_record_by(
-                        &directive, &record.binding.key, column.options, column.since,
-                        &record.binding, record.words.len(), |i| record.words[i],
-                    ).is_err()
-                };
-                if column.state.as_ref().is_some_and(|record| {
-                    invalid_endpoint(record) || !admits(
-                        &directive,
-                        Carried::State {
-                            binding: &record.binding,
-                            words: &record.words,
-                        },
-                    )
-                }) {
-                    return Err(field("state"));
-                }
-                if column.state_before_last.as_ref().is_some_and(|record| {
-                    invalid_endpoint(record) || !admits(
-                        &directive,
-                        Carried::State {
-                            binding: &record.binding,
-                            words: &record.words,
-                        },
-                    )
-                }) {
-                    return Err(field("state_before_last"));
-                }
-                if column.checkpoint.is_some() && column.lost.is_some() {
-                    return Err(field("lost"));
-                }
-                if let Some(point) = &column.checkpoint {
-                    let binding = point.binding();
-                    let same_key = binding.key == column.binding_key
-                        || (stale_by_write && crate::exec_resume::history::same_binding_lineage(
-                            &column.binding_key, &binding.key,
-                        ));
-                    let matches_checkpoint = same_key
-                        && binding.options == column.options
-                        && crate::exec_resume::history::checkpoint_history_start_matches(&directive, point, column.since)
-                        && source_history.proves_record(point)
-                        && binding.fits_frame(origin, height);
-                    if point.at.checked_add(1) != Some(binding.covered.end) || !matches_checkpoint {
-                        return Err(field("checkpoint.at"));
-                    }
-                    if !point.valid_record() {
-                        return Err(field("checkpoint.raw"));
-                    }
-                    if point.state.is_none()
-                        && !point.raw.iter().all(|(col_name, col)| {
-                                data.contains(col_name)
-                                    && self
-                                        .frame
-                                        .column_pos(col_name)
-                                        .is_some_and(|pos| history[pos].admit(col).is_ok())
-                            })
-                    {
-                        return Err(field("checkpoint.raw"));
-                    }
-                    let carries = crate::exec_resume::history::raw_checkpoint_supported(&directive, column.options)
-                        || !matches!(directive.continuation(), crate::types::Continuation::None);
-                    if (carries && crate::exec_resume::history::validate_checkpoint_record(
-                        &directive, &binding.key, column.options, column.since, point,
-                    ).is_err()) || !admits(&directive, Carried::Checkpoint(point)) {
-                        return Err(field(if point.state.is_some() {
-                            "checkpoint.state"
-                        } else {
-                            "checkpoint.raw"
-                        }));
-                    }
-                    if point.state.is_none() && point.raw.is_empty() {
-                        unbacked_raw_bytes = unbacked_raw_bytes
-                            .saturating_add(Checkpoint::unbacked_raw_bytes(point.raw_rows));
-                        budget.check_transient(
-                            point.raw_rows,
-                            unbacked_raw_bytes,
-                            "checkpoint raw rows",
-                        )?;
-                    }
-                }
-                bound.push((directive, reach));
-            }
-        }
-        if !computed.is_empty() {
-            self.frame.bump_schema_identity()?;
-        }
-        let mut restored =
-            SeededHashMap::with_capacity_and_hasher(computed.len(), Default::default());
-        for (column, (directive, reach)) in computed.into_iter().zip(bound) {
-            let ComputedContinuation {
-                name,
-                options,
-                binding_key,
-                valid_rows,
-                since,
-                first_present,
-                state,
-                state_before_last,
-                checkpoint,
-                lost,
-            } = column;
-            let mut state_bindings = [None, None];
-            let mut records = [state, state_before_last].into_iter();
-            let [state, before] = std::array::from_fn(|index| {
-                records.next().flatten().map(|record| {
-                    state_bindings[index] = Some(record.binding);
-                    record.words
-                })
-            });
-            let mut workspace = budget.workspace("restore endpoint state").sub_budget(1, 0)?;
-            let [state, state_before_last] = if preadmitted {
-                let bytes = StateBuffer::word_pair_bytes([state.as_ref(), before.as_ref()]);
-                let reserved = self.reservation.bytes();
-                let stage = self.reservation.stage_growth(budget, height, reserved, "restored frame")?;
-                let mut prepaid = stage.mutation_budget(budget, reserved.saturating_sub(bytes));
-                StateBuffer::word_pair_in_budget([state, before], 0, &mut prepaid)?
-            } else {
-                StateBuffer::word_pair_in_budget([state, before], 0, &mut workspace)?
-            };
-            let state_bindings =
-                super::state_binding::own_state_proofs_in(state_bindings, &workspace)?;
-            let endpoints = if preadmitted { 0 } else {
-                StateBuffer::resident_bytes([state.as_ref(), state_before_last.as_ref()])
-            };
-            let proofs = if state_bindings.is_some() { super::state_binding::STATE_PROOF_BYTES } else { 0 };
-            let bytes = self.reservation.bytes().saturating_add(endpoints).saturating_add(proofs);
-            self.reservation.try_resize(budget, height, bytes, "restore endpoint state")?;
-            let checkpoint_lead_rows = checkpoint
-                .as_ref()
-                .map(|point| point.lead_rows_required(&directive))
-                .transpose()?
-                .unwrap_or(0);
-            let checkpoint = checkpoint
-                .map(|mut point| {
-                    let mut workspace = budget.workspace("restore checkpoint").sub_budget(1, 0)?;
-                    if point.binding().covered.end < held_end {
-                        point.set_phase_in(CheckpointPhase::Closed, &mut workspace)?;
-                    }
-                    if !preadmitted {
-                        point.measure_detached_storage_in(&mut workspace)?;
-                    }
-                    let source_bytes = point.allocated_bytes();
-                    if let Some(words) = &mut point.state {
-                        let resident = if preadmitted {
-                            0
-                        } else {
-                            source_bytes.saturating_sub(words.charged_state_bytes(budget))
-                        };
-                        words.own_shared_credit_in(resident, &mut workspace)?;
-                    }
-                    let payload = point.allocated_bytes();
-                    let credit = point.state.as_ref().map_or(0, |words| words.charged_state_bytes(budget));
-                    let (point, added) = if preadmitted {
-                        (CheckpointRef::admit_staged(point, &mut workspace)?, 0)
-                    } else {
-                        (CheckpointRef::admit_owned(point, 0, &mut workspace)?, payload.saturating_sub(credit))
-                    };
-                    let bytes = self.reservation.bytes().saturating_add(added)
-                        .saturating_add(CheckpointRef::HEADER_BYTES as u128);
-                    self.reservation.try_resize(budget, height, bytes, "restore checkpoint")?;
-                    Ok::<_, VolasError>(point)
-                })
-                .transpose()?;
-            let mut record = ComputedMeta {
-                directive: Arc::new(directive),
-                reach,
-                options,
-                binding_key,
-                state_bindings,
-                valid_rows,
-                state,
-                state_before_last,
-                since,
-                checkpoint: None,
-                checkpoint_lead_rows: 0,
-                pending: None,
-                anchors: Anchors::default(),
-                forked_anchors: false,
-                lost: None,
-                first_present: first_present.and_then(|row| std::num::NonZeroUsize::new(row + 1)),
-            };
-            record.land_active_checkpoint(checkpoint.ok_or(lost), checkpoint_lead_rows);
-            restored.insert(Arc::from(name.as_str()), record);
-        }
-        self.replace_computed(restored);
-        self.origin = origin;
-        self.source = super::generation::SourceDirectory::restored(source_history);
-        self.stale_by = if stale_by_write {
-            StaleCause::Write
-        } else {
-            StaleCause::Append
-        };
-        self.refresh_first_computed();
-        if lead_rows > 0 {
-            self.lead = Some(Lead::holding(self.frame.name_directory(), held, lead_rows));
-        }
-        self.sync_reservation(budget)?;
-        for point in self.computed.values_mut().filter_map(|meta| meta.checkpoint.as_mut()) {
-            point.settle_boundary_credit(&mut self.reservation);
-        }
-        self.validate_restored_windows(budget)?;
-        Ok(self)
-    }
+            .map_err(|_| malformed())?;
 
-    /// Admit the same work serving refresh will need while the restored holder
-    /// and its checkpoint buffers are live. Keep the saved cache cursor and values.
-    fn validate_restored_windows(&self, budget: &mut MemoryBudget) -> Result<()> {
-        use crate::exec_resume::history;
-        for (name, meta) in self.computed_entries() {
-            let Some(point) = meta.checkpoint.as_deref()
-                .filter(|point| point.observation_positions().is_some()) else { continue; };
-            let next = point.binding().covered.end;
-            let end = self.origin + self.height();
-            // A checkpoint with no successor needs no replay scratch. A write-stale
-            // schema is restored as saved and rebinds on the next caller refresh.
-            if next == end || (self.is_stale_by_write()
-                && history::key_for(self, &meta.directive).ok().as_ref() != Some(&point.binding().key))
-            {
-                continue;
+        let lead = decode_lead_columns(
+            &data,
+            &expected_computed,
+            coords.lead_rows,
+            lead_bytes,
+            &mut scope,
+        )?;
+
+        let mut computed = decode_computed_entries(
+            &data,
+            &expected_computed,
+            &source_history,
+            lead.as_ref(),
+            coords.origin,
+            coords.stale_by_write,
+            computed_bytes,
+            &mut scope,
+        )?;
+        if coords.window.is_some() {
+            for (name, meta) in computed.iter_mut() {
+                if meta.reach.history.recursive()
+                    && meta.since < retained_start
+                    && meta.checkpoint.is_none()
+                    && meta.state.is_none()
+                    && meta.state_before_last.is_none()
+                    && meta.lost.is_none()
+                {
+                    meta.lost = Some(VolasError::Value(format!(
+                        "cannot recompute '{name}' exactly: its history before row {retained_start} is missing"
+                    )));
+                }
             }
-            crate::frame_runtime::validate_restored_window(
-                self, &meta.directive, point, meta.options, budget,
-            ).map_err(|error| match error {
-                VolasError::Memory(_) => error,
-                _ => LiveContinuation::refuse(format!("\"checkpoint.raw\" of the cached column \"{name}\"")),
-            })?;
         }
-        Ok(())
+
+        let mut live = Self {
+            frame: data,
+            forming: None,
+            computed,
+            first_computed: None,
+            origin: coords.origin,
+            stale_by: if coords.stale_by_write {
+                StaleCause::Write
+            } else {
+                StaleCause::Append
+            },
+            lead,
+            source: SourceDirectory::from_history(source_history),
+            window: coords.window.map(Box::new),
+        };
+        live.refresh_first_computed();
+        super::namespace::validate_schema(&live)?;
+        if let Some(window) = live.window.as_ref() {
+            window.admit_restored(
+                live.height(),
+                live.computed
+                    .iter()
+                    .map(|(name, meta)| (name.as_ref(), meta.directive.as_ref())),
+                |name| live.is_computed(name),
+            )?;
+        }
+
+        if let Some(forming_bytes) = forming_bytes {
+            let data_only = live.data_frame_in(&mut scope)?;
+            let forming = FormingBar::restore(&data_only, forming_bytes, &mut scope)?;
+            live.forming = Some(Box::new(forming));
+        }
+
+        scope.commit();
+        Ok(live)
     }
 }
+
+pub(super) fn malformed() -> ServiceError {
+    ServiceError::Continuation(ContinuationError::Malformed)
+}
+
+pub(super) fn binding_err(column: impl Into<String>) -> ServiceError {
+    ServiceError::Continuation(ContinuationError::Binding {
+        column: column.into(),
+    })
+}
+
+pub(super) fn history_err(column: impl Into<String>) -> ServiceError {
+    ServiceError::Continuation(ContinuationError::History {
+        column: column.into(),
+    })
+}
+
+fn write_section(
+    out: &mut AdmittedVec<u8>,
+    tag: u8,
+    workspace: &AdmittedWorkspace,
+    encode: impl FnOnce(&mut AdmittedVec<u8>, &AdmittedWorkspace) -> Result<()>,
+) -> Result<()> {
+    let mut payload = workspace.vec::<u8>(0)?;
+    encode(&mut payload, workspace)?;
+    out.try_push(tag, workspace)?;
+    write_u64(out, payload.len() as u64, workspace)?;
+    out.try_extend_from_slice(payload.as_slice(), workspace)
+}
+
+fn envelope_digest(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn fnv1a_extend(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+pub(super) fn column_digest(col: &Column) -> u64 {
+    use volas_core::{DType, Scalar};
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let dtype_tag: u8 = match col.dtype() {
+        DType::F64 => 0,
+        DType::F32 => 1,
+        DType::I64 => 2,
+        DType::I32 => 3,
+        DType::Bool => 4,
+        DType::Datetime => 5,
+        DType::Utf8 => 6,
+    };
+    fnv1a_extend(&mut hash, &[dtype_tag]);
+    fnv1a_extend(&mut hash, &(col.len() as u64).to_le_bytes());
+    let len = col.len();
+    for row in 0..len {
+        fnv1a_extend(&mut hash, &[u8::from(col.is_valid(row))]);
+    }
+    match col.dtype() {
+        DType::F64 => {
+            for (row, &v) in col.as_f64().expect("f64 column").iter().enumerate() {
+                let bits = if col.is_valid(row) { v.to_bits() } else { 0u64 };
+                fnv1a_extend(&mut hash, &bits.to_le_bytes());
+            }
+        }
+        DType::F32 => {
+            for row in 0..len {
+                let bits = if let Ok(Scalar::F32(v)) = col.numeric_scalar_at(row) {
+                    v.to_bits()
+                } else {
+                    0u32
+                };
+                fnv1a_extend(&mut hash, &bits.to_le_bytes());
+            }
+        }
+        DType::I64 => {
+            for (row, &v) in col.as_i64().expect("i64 column").iter().enumerate() {
+                let v = if col.is_valid(row) { v } else { 0i64 };
+                fnv1a_extend(&mut hash, &v.to_le_bytes());
+            }
+        }
+        DType::Datetime => {
+            for (row, &v) in col.as_datetime().expect("datetime column").iter().enumerate() {
+                let v = if col.is_valid(row) { v } else { 0i64 };
+                fnv1a_extend(&mut hash, &v.to_le_bytes());
+            }
+        }
+        DType::I32 => {
+            for row in 0..len {
+                let v = if let Ok(Scalar::I32(v)) = col.numeric_scalar_at(row) {
+                    v
+                } else {
+                    0i32
+                };
+                fnv1a_extend(&mut hash, &v.to_le_bytes());
+            }
+        }
+        DType::Bool => {
+            for (row, &v) in col.as_bool().expect("bool column").iter().enumerate() {
+                fnv1a_extend(&mut hash, &[u8::from(col.is_valid(row) && v)]);
+            }
+        }
+        DType::Utf8 => {
+            for row in 0..len {
+                let s = if col.is_valid(row) { col.str_at(row).unwrap_or("") } else { "" };
+                fnv1a_extend(&mut hash, &(s.len() as u64).to_le_bytes());
+                fnv1a_extend(&mut hash, s.as_bytes());
+            }
+        }
+    }
+    hash
+}
+
+fn encode_frame_binding(
+    live: &LiveFrame,
+    out: &mut AdmittedVec<u8>,
+    ws: &AdmittedWorkspace,
+) -> Result<()> {
+    write_u64(out, live.height() as u64, ws)?;
+    write_u64(out, live.width() as u64, ws)?;
+    for (name, col) in live.frame.names().iter().zip(live.frame.columns()) {
+        write_str(out, name, ws)?;
+        write_str(out, col.dtype().name(), ws)?;
+        out.try_push(u8::from(live.is_computed(name)), ws)?;
+        write_u64(out, column_digest(col), ws)?;
+    }
+    let index = live.frame.index();
+    match index.kind() {
+        IndexKind::Range { .. } | IndexKind::IntRange(_) => {
+            out.try_push(0, ws)?;
+            write_opt_str(out, index.name(), ws)?;
+        }
+        IndexKind::Int64(_) => {
+            out.try_push(1, ws)?;
+            write_opt_str(out, index.name(), ws)?;
+        }
+        IndexKind::Str(_) => {
+            out.try_push(2, ws)?;
+            write_opt_str(out, index.name(), ws)?;
+        }
+        IndexKind::Datetime(_, tz) => {
+            out.try_push(3, ws)?;
+            write_opt_str(out, index.name(), ws)?;
+            write_str(out, &tz.name(), ws)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_coordinates(
+    live: &LiveFrame,
+    out: &mut AdmittedVec<u8>,
+    ws: &AdmittedWorkspace,
+) -> Result<()> {
+    write_u64(out, live.origin as u64, ws)?;
+    out.try_push(u8::from(live.stale_by == StaleCause::Write), ws)?;
+    write_u64(out, live.lead_rows() as u64, ws)?;
+    match &live.window {
+        None => out.try_push(0, ws)?,
+        Some(w) => {
+            out.try_push(1, ws)?;
+            write_u64(out, w.window() as u64, ws)?;
+            write_u64(out, w.lookback() as u64, ws)?;
+            write_u64(out, w.declared().len() as u64, ws)?;
+            for name in w.declared() {
+                write_str(out, name, ws)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_source_history(
+    history: &SourceHistory,
+    out: &mut AdmittedVec<u8>,
+    ws: &AdmittedWorkspace,
+) -> Result<()> {
+    write_u64(out, history.spans.len() as u64, ws)?;
+    for span in &history.spans {
+        write_u64(out, span.rows.start as u64, ws)?;
+        write_u64(out, span.rows.end as u64, ws)?;
+        for word in span.generation.words() {
+            write_u64(out, word, ws)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_lead_columns(
+    live: &LiveFrame,
+    out: &mut AdmittedVec<u8>,
+    ws: &AdmittedWorkspace,
+    budget: &mut MemoryBudget,
+) -> Result<()> {
+    let entries = match &live.lead {
+        Some(lead) if lead.len() > 0 => lead.export_ordered_in(live.frame.names(), budget)?,
+        _ => Vec::new(),
+    };
+    let encoded_bytes: u128 = entries
+        .iter()
+        .fold(0u128, |acc, (_, col)| acc.saturating_add(col.storage_bytes()));
+    if encoded_bytes > 0 {
+        budget.check_transient(live.lead_rows(), encoded_bytes, "continuation lead")?;
+    }
+    write_u64(out, entries.len() as u64, ws)?;
+    for (name, col) in entries {
+        write_str(out, &name, ws)?;
+        let mut col_bytes = ws.vec::<u8>(0)?;
+        col.encode_record(&mut col_bytes, ws)?;
+        write_u64(out, col_bytes.len() as u64, ws)?;
+        out.try_extend_from_slice(col_bytes.as_slice(), ws)?;
+    }
+    Ok(())
+}
+
+fn encode_computed_entries(
+    live: &LiveFrame,
+    out: &mut AdmittedVec<u8>,
+    ws: &AdmittedWorkspace,
+) -> Result<()> {
+    let entries: Vec<(&String, &ComputedMeta)> = live
+        .frame
+        .names()
+        .iter()
+        .filter_map(|name| live.computed.get(name.as_str()).map(|meta| (name, meta)))
+        .collect();
+    write_u64(out, entries.len() as u64, ws)?;
+    let frame_end = live.origin + live.height();
+    for (name, meta) in entries {
+        let mut entry = ws.vec::<u8>(0)?;
+        write_str(&mut entry, name, ws)?;
+        write_str(&mut entry, &meta.binding_key, ws)?;
+        encode_options(meta.options, &mut entry, ws)?;
+        write_u64(&mut entry, meta.valid_rows as u64, ws)?;
+        write_u64(&mut entry, meta.since as u64, ws)?;
+        match meta.first_present_row() {
+            None => entry.try_push(0, ws)?,
+            Some(row) => {
+                entry.try_push(1, ws)?;
+                write_u64(&mut entry, row as u64, ws)?;
+            }
+        }
+        encode_opt_endpoint(
+            meta.state.as_deref(),
+            meta.state_binding.as_ref(),
+            &meta.directive,
+            meta.options,
+            frame_end,
+            &mut entry,
+            ws,
+        )?;
+        encode_opt_endpoint(
+            meta.state_before_last.as_deref(),
+            meta.state_before_last_binding.as_ref(),
+            &meta.directive,
+            meta.options,
+            frame_end,
+            &mut entry,
+            ws,
+        )?;
+        encode_opt_checkpoint(
+            meta.checkpoint.as_deref(),
+            &meta.directive,
+            meta.options,
+            frame_end,
+            &mut entry,
+            ws,
+        )?;
+        encode_opt_checkpoint(
+            meta.pending.as_deref(),
+            &meta.directive,
+            meta.options,
+            frame_end,
+            &mut entry,
+            ws,
+        )?;
+        // Periodic anchors are an ephemeral in-memory acceleration cache and are
+        // not carried across continuation serialization.
+        write_u64(&mut entry, 0u64, ws)?;
+        encode_opt_error(meta.lost.as_ref(), &mut entry, ws)?;
+
+        write_u64(out, entry.len() as u64, ws)?;
+        out.try_extend_from_slice(entry.as_slice(), ws)?;
+    }
+    Ok(())
+}
+
+fn encode_options(
+    options: IndicatorOptions,
+    out: &mut AdmittedVec<u8>,
+    ws: &AdmittedWorkspace,
+) -> Result<()> {
+    out.try_push(options.nan_policy.code(), ws)?;
+    out.try_push(options.recursive_clock.code(), ws)?;
+    out.try_push(options.window_clock.code(), ws)?;
+    Ok(())
+}
+
+fn encode_binding(
+    binding: &CheckpointBinding,
+    frame_end: usize,
+    out: &mut AdmittedVec<u8>,
+    ws: &AdmittedWorkspace,
+) -> Result<()> {
+    write_str(out, &binding.key, ws)?;
+    encode_options(binding.options, out, ws)?;
+    write_u64(out, binding.history_start as u64, ws)?;
+    write_u64(out, binding.covered.start as u64, ws)?;
+    write_u64(out, binding.covered.end as u64, ws)?;
+    let phase = if binding.covered.end < frame_end {
+        CheckpointPhase::Closed
+    } else {
+        binding.phase
+    };
+    out.try_push(u8::from(phase == CheckpointPhase::Forming), ws)?;
+    write_u64(out, binding.generations.len() as u64, ws)?;
+    for span in &binding.generations {
+        write_u64(out, span.rows.start as u64, ws)?;
+        write_u64(out, span.rows.end as u64, ws)?;
+        for w in span.generation.words() {
+            write_u64(out, w, ws)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_opt_endpoint(
+    state: Option<&CarriedState>,
+    binding: Option<&CheckpointBinding>,
+    directive: &crate::types::Ast,
+    options: IndicatorOptions,
+    frame_end: usize,
+    out: &mut AdmittedVec<u8>,
+    ws: &AdmittedWorkspace,
+) -> Result<()> {
+    match (state, binding) {
+        (Some(state), Some(binding)) => {
+            out.try_push(1, ws)?;
+            let mut b_buf = ws.vec::<u8>(0)?;
+            encode_binding(binding, frame_end, &mut b_buf, ws)?;
+            write_u64(out, b_buf.len() as u64, ws)?;
+            out.try_extend_from_slice(b_buf.as_slice(), ws)?;
+
+            let mut s_buf = ws.vec::<u8>(0)?;
+            state.encode(directive, options, &mut s_buf, ws)?;
+            write_u64(out, s_buf.len() as u64, ws)?;
+            out.try_extend_from_slice(s_buf.as_slice(), ws)?;
+            Ok(())
+        }
+        (None, None) => out.try_push(0, ws),
+        _ => Err(VolasError::Value("inconsistent endpoint state and binding".into())),
+    }
+}
+
+fn encode_opt_checkpoint(
+    cp: Option<&Checkpoint>,
+    directive: &crate::types::Ast,
+    options: IndicatorOptions,
+    frame_end: usize,
+    out: &mut AdmittedVec<u8>,
+    ws: &AdmittedWorkspace,
+) -> Result<()> {
+    match cp {
+        None => out.try_push(0, ws),
+        Some(cp) => {
+            out.try_push(1, ws)?;
+            let mut buf = ws.vec::<u8>(0)?;
+            encode_checkpoint(cp, directive, options, frame_end, &mut buf, ws)?;
+            write_u64(out, buf.len() as u64, ws)?;
+            out.try_extend_from_slice(buf.as_slice(), ws)
+        }
+    }
+}
+
+fn encode_checkpoint(
+    cp: &Checkpoint,
+    directive: &crate::types::Ast,
+    options: IndicatorOptions,
+    frame_end: usize,
+    out: &mut AdmittedVec<u8>,
+    ws: &AdmittedWorkspace,
+) -> Result<()> {
+    let mut b_buf = ws.vec::<u8>(0)?;
+    encode_binding(cp.binding(), frame_end, &mut b_buf, ws)?;
+    write_u64(out, b_buf.len() as u64, ws)?;
+    out.try_extend_from_slice(b_buf.as_slice(), ws)?;
+    match &cp.state {
+        Some(state) => {
+            out.try_push(1, ws)?;
+            let mut s_buf = ws.vec::<u8>(0)?;
+            state.encode(directive, options, &mut s_buf, ws)?;
+            write_u64(out, s_buf.len() as u64, ws)?;
+            out.try_extend_from_slice(s_buf.as_slice(), ws)?;
+        }
+        None => {
+            out.try_push(0, ws)?;
+            write_u64(out, cp.raw.len() as u64, ws)?;
+            for (name, col) in cp.raw.iter() {
+                write_str(out, name, ws)?;
+                let mut col_buf = ws.vec::<u8>(0)?;
+                col.encode_record(&mut col_buf, ws)?;
+                write_u64(out, col_buf.len() as u64, ws)?;
+                out.try_extend_from_slice(col_buf.as_slice(), ws)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_opt_error(
+    err: Option<&VolasError>,
+    out: &mut AdmittedVec<u8>,
+    ws: &AdmittedWorkspace,
+) -> Result<()> {
+    match err {
+        None => out.try_push(0, ws),
+        Some(err) => {
+            out.try_push(1, ws)?;
+            let (tag, msg): (u8, String) = match err {
+                VolasError::Value(m) => (1, m.clone()),
+                VolasError::DType(m) => (2, m.clone()),
+                VolasError::Shape(m) => (3, m.clone()),
+                VolasError::Index(m) => (4, m.clone()),
+                VolasError::Directive(m) => (5, m.clone()),
+                VolasError::Overflow(m) => (6, m.clone()),
+                VolasError::PrecisionLoss(m) => (7, m.clone()),
+                VolasError::ColumnNotFound(m) => (8, m.clone()),
+                other => (1, other.detail().into_owned()),
+            };
+            out.try_push(tag, ws)?;
+            write_str(out, &msg, ws)
+        }
+    }
+}
+
+fn write_u64(out: &mut AdmittedVec<u8>, value: u64, ws: &AdmittedWorkspace) -> Result<()> {
+    out.try_extend_from_slice(&value.to_le_bytes(), ws)
+}
+
+fn write_str(out: &mut AdmittedVec<u8>, value: &str, ws: &AdmittedWorkspace) -> Result<()> {
+    write_u64(out, value.len() as u64, ws)?;
+    out.try_extend_from_slice(value.as_bytes(), ws)
+}
+
+fn write_opt_str(
+    out: &mut AdmittedVec<u8>,
+    value: Option<&str>,
+    ws: &AdmittedWorkspace,
+) -> Result<()> {
+    match value {
+        None => out.try_push(0, ws),
+        Some(s) => {
+            out.try_push(1, ws)?;
+            write_str(out, s, ws)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

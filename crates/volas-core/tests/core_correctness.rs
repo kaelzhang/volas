@@ -262,7 +262,7 @@ fn integer_sum_and_prod_accumulate_widely_and_check_only_final_result() {
 
 #[test]
 fn float32_unary_reductions_return_float32_in_core() {
-    use volas_core::{reduce_scalars, MemoryBudget, QuantileInterpolation, Reduction, ReductionOptions, Scalar};
+    use volas_core::{reduce_scalars, MemoryBudget, QuantileMethod, Reduction, ReductionOptions, Scalar};
     let mut budget = MemoryBudget::host_default();
     let opts = ReductionOptions::default();
     let col = Column::f32(vec![1.0, 2.0, 3.0, 4.0]);
@@ -278,7 +278,7 @@ fn float32_unary_reductions_return_float32_in_core() {
         Reduction::Skew,
         Reduction::Kurt,
         Reduction::Median,
-        Reduction::Quantile { q: 0.5, interpolation: QuantileInterpolation::Linear },
+        Reduction::Quantile { q: 0.5, interpolation: QuantileMethod::Linear },
     ] {
         let val = col.reduce(op, None, opts, &mut budget).unwrap();
         assert_eq!(val.dtype(), DType::F32, "Column::reduce({op:?}) on F32 must return F32, got {val:?}");

@@ -21,8 +21,8 @@ pub(crate) enum Average {
 pub(crate) fn smooth<const N: usize>(
     data: &Column, length: usize, average: Average, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    crate::admission::validate_period(length)?;
-    crate::admission::validate_period(N)?;
+    crate::resume::params::validate_period(length)?;
+    crate::resume::params::validate_period(N)?;
     let len = data.len();
     let fast_path = match average {
         Average::Initialized(_) => is_dense_float(data),
@@ -50,9 +50,9 @@ pub(crate) fn smooth<const N: usize>(
         Average::Ema => Stage::periodic(SmoothingCodec::ema(length)),
         Average::Initialized(init) => Stage::initialized(length, init),
     };
-    run(&[data], 0, KernelClock::Recursive, options, 1, budget, |rows, _, admitted, slot| {
+    run(&[data], 0, KernelClock::Recursive, options, budget, |rows, workspace, _| {
         let mut stages = [initial; N];
-        output(admitted, slot, len, (0..len).map(|row| {
+        output(workspace, len, (0..len).map(|row| {
             if rows.row(row) == KernelRow::Gap {
                 return None;
             }

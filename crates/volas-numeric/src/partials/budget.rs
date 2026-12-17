@@ -1,10 +1,18 @@
 //! Byte allowance for live heap-backed expansion words.
 
 use std::cell::UnsafeCell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Parent ledger for the live allocations of a numeric operation.
+pub trait SpillAccount: Send + Sync {
+    fn try_acquire(&self, bytes: u128) -> std::result::Result<(), SpillExhausted>;
+    fn release(&self, bytes: u128);
+}
 
 /// The allowance shared by expansions within one request.
 pub struct SpillBudget {
+    account: Option<Arc<dyn SpillAccount>>,
     locked: AtomicBool,
     usage: UnsafeCell<Usage>,
 }
@@ -57,7 +65,11 @@ pub(crate) static INLINE_ONLY: SpillBudget = SpillBudget::new(0);
 
 impl SpillBudget {
     pub const fn new(bytes: u128) -> Self {
-        Self { locked: AtomicBool::new(false), usage: UnsafeCell::new(Usage { limit: bytes, live: 0, peak: 0 }) }
+        Self { account: None, locked: AtomicBool::new(false), usage: UnsafeCell::new(Usage { limit: bytes, live: 0, peak: 0 }) }
+    }
+
+    pub fn with_account(account: std::sync::Arc<dyn SpillAccount>) -> Self {
+        Self { account: Some(account), ..Self::new(u128::MAX) }
     }
 
     // These sections only update the three counters. On macOS, std::sync::Mutex
@@ -77,18 +89,6 @@ impl SpillBudget {
         let _unlock = Unlock(&self.locked);
         // SAFETY: this thread owns the lock until _unlock is dropped.
         update(unsafe { &mut *self.usage.get() })
-    }
-
-    /// Change the allowance when another phase takes or returns resident bytes.
-    #[doc(hidden)]
-    pub fn set_limit(&self, bytes: u128) -> Result<(), SpillExhausted> {
-        self.with_usage(|usage| {
-            if usage.live > bytes {
-                return Err(SpillExhausted);
-            }
-            usage.limit = bytes;
-            Ok(())
-        })
     }
 
     #[doc(hidden)]
@@ -112,19 +112,31 @@ impl SpillBudget {
     }
 
     pub(crate) fn charge(&self, bytes: u128) -> Result<(), SpillExhausted> {
-        self.with_usage(|usage| {
+        if bytes == 0 { return Ok(()); }
+        if let Some(account) = &self.account {
+            account.try_acquire(bytes)?;
+        }
+        let result = self.with_usage(|usage| {
             let live = usage.live.checked_add(bytes).filter(|&live| live <= usage.limit).ok_or(SpillExhausted)?;
             usage.live = live;
             usage.peak = usage.peak.max(live);
             Ok(())
-        })
+        });
+        if let (Err(_), Some(account)) = (result, &self.account) {
+            account.release(bytes);
+        }
+        result
     }
 
     pub(crate) fn release(&self, bytes: u128) {
+        if bytes == 0 { return; }
         self.with_usage(|usage| {
             debug_assert!(usage.live >= bytes, "SpillBudget underflow: live={} < release={}", usage.live, bytes);
-            usage.live = usage.live.saturating_sub(bytes);
+            usage.live -= bytes;
         });
+        if let Some(account) = &self.account {
+            account.release(bytes);
+        }
     }
 }
 

@@ -53,7 +53,7 @@ impl<'a> AppendTail<'a> {
 /// append never converts a `Range`/`IntRange` in place.
 pub(crate) enum PreparedIndex {
     InPlace,
-    Materialized(Vec<i64>),
+    Materialized(crate::Buffer<i64>),
 }
 
 impl RowPlan<'_> {
@@ -211,12 +211,12 @@ impl Index {
     }
 
     fn plan_routed<'a>(&self, other: &'a Index, mode: AppendMode, replaces: bool) -> Result<AppendPlan<'a>> {
-        let (from, shown) = match mode {
+        let from = match mode {
             AppendMode::Rows { from, shown } => {
                 self.check_append_window(from, shown)?;
-                (from, shown)
+                from
             }
-            _ => (0, 0),
+            _ => 0,
         };
         // Checked datetime sources already prove their internal order. Every
         // append mode shares the one cross-boundary comparison below.
@@ -248,8 +248,8 @@ impl Index {
                         };
                         plan.next = Some(continuation_from(last, len)?);
                         if let Some(dup) = self.continuation_clash(len, from..self.len()) {
-                            return Err(if matches!(mode, AppendMode::Extend) { duplicate_label_error("int64") }
-                                else { VolasError::Value(format!("cannot append unlabelled rows: the next label {dup} is already in the index (label the rows explicitly)")) });
+                            let position = self.find_integer(dup).expect("existing continuation label");
+                            return Err(VolasError::DuplicateIndexLabel { label: dup.to_string(), position });
                         }
                         if from > 0 && self.continuation_clash(len, 0..from).is_some() { compact = from; }
                     }
@@ -268,18 +268,18 @@ impl Index {
                 }
             }
             Labels::Int64(v) => {
-                for &label in *v { note_overlap(self.find_integer(label), &mut compact, from, shown, mode, "int64", || label.to_string())?; }
+                for &label in *v { note_overlap(self.find_integer(label), &mut compact, from, || label.to_string())?; }
             }
             Labels::Range { labels, .. } => {
                 let (dropped, retained) = self.range_overlaps(*labels, from);
                 if dropped { compact = from; }
                 if let Some((position, label)) = retained {
-                    note_overlap(Some(position), &mut compact, from, shown, mode, "int64", || label.to_string())?;
+                    note_overlap(Some(position), &mut compact, from, || label.to_string())?;
                 }
             }
             Labels::Str(v) => {
                 let IndexKind::Str(held) = &self.kind else { unreachable!() }; // LCOV_EXCL_LINE
-                for label in v.iter() { note_overlap(self.order.find(&held.cells(), label), &mut compact, from, shown, mode, "str", || format!("{label:?}"))?; }
+                for label in v.iter() { note_overlap(self.order.find(&held.cells(), label), &mut compact, from, || format!("{label:?}"))?; }
             }
         }
         plan.compact = if replaces { compact.min(self.len() - 1) } else { compact };
@@ -407,29 +407,6 @@ impl Index {
         }
     }
 
-    pub(crate) fn growth_count(&self, plan: &AppendPlan<'_>) -> Result<usize> {
-        let added = plan.appended();
-        if self.materializes_range(plan) {
-            self.materialized_range_capacity(added)
-        } else {
-            Ok(self.len() + added)
-        }
-    }
-
-    pub(crate) fn growth_bytes(&self, plan: &AppendPlan<'_>) -> Result<u128> {
-        let added = plan.appended();
-        let str_bytes = match &plan.labels.labels {
-            Labels::Str(labels) => labels.byte_len(),
-            _ => 0,
-        };
-        let mut bytes = 0;
-        self.visit_growth_allocations(
-            added, str_bytes, self.materializes_range(plan), false,
-            |part| bytes += part.publication_bytes,
-        )?;
-        Ok(bytes)
-    }
-
     pub(crate) fn growth_needs_staging(&self, plan: &AppendPlan<'_>) -> Result<bool> {
         match &plan.labels.labels {
             Labels::Str(labels) => self.string_growth_needs_staging(plan.appended(), labels.byte_len()),
@@ -440,69 +417,49 @@ impl Index {
     /// Fallibly admit and reserve every buffer [`commit_append`](Self::commit_append)
     /// will grow, without mutating labels, kind or order.
     pub(crate) fn prepare_append(&mut self, plan: &AppendPlan<'_>) -> Result<PreparedIndex> {
+        let mut budget = crate::MemoryBudget::host_default();
+        let mut scope = budget.scope();
         let mut staged = self.growth_needs_staging(plan)?.then(|| self.clone());
         let candidate = staged.as_mut().unwrap_or(&mut *self);
-        let bytes = candidate.growth_bytes(plan)?;
-        let mut budget = crate::MemoryBudget::host_default();
-        let (mat, slot) = crate::MaterializationPlan::single(
-            candidate.growth_role(),
-            candidate.growth_count(plan)?,
-            crate::BufferKind::Overhead { bytes },
-        );
-        let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope)?;
-        let out = candidate.prepare_append_admitted(plan, &mut admitted, slot)?;
+        let out = candidate.prepare_append_funded(plan, &mut scope)?;
         if let Some(staged) = staged {
             *self = staged;
         }
-        admitted.finish();
         scope.commit();
         Ok(out)
     }
 
-    /// Fallibly reserve index label buffers against an already-admitted [`crate::AdmittedPlan`].
-    pub(crate) fn prepare_append_admitted(
-        &mut self,
-        plan: &AppendPlan<'_>,
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
+    pub(crate) fn prepare_append_funded(
+        &mut self, plan: &AppendPlan<'_>, scope: &mut crate::BudgetScope<'_>,
     ) -> Result<PreparedIndex> {
         let added = plan.appended();
         match (&mut self.kind, &plan.labels.labels) {
-            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => Ok(PreparedIndex::InPlace),
-            (IndexKind::Datetime(a, _), Labels::Datetime(_, _)) => {
-                if added > 0 {
-                    a.try_reserve_from_admitted(a.len(), added, admitted, slot)
-                        .map_err(|err| index_reservation_error(err, added, "datetime index labels"))?;
-                }
-                Ok(PreparedIndex::InPlace)
+            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => (),
+            (IndexKind::Datetime(values, _), Labels::Datetime(_, _)) => {
+                values.try_reserve_from_funded(values.len(), added, scope)
+                    .map_err(|err| index_reservation_error(err, added, "datetime index labels"))?;
             }
-            (IndexKind::Int64(a), Labels::Int64(_))
-            | (IndexKind::Int64(a), Labels::Range { .. }) => {
-                if added > 0 {
-                    a.try_reserve_from_admitted(a.len(), added, admitted, slot)
-                        .map_err(|err| index_reservation_error(err, added, "integer index labels"))?;
-                }
-                Ok(PreparedIndex::InPlace)
+            (IndexKind::Int64(values), Labels::Int64(_) | Labels::Range { .. }) => {
+                values.try_reserve_from_funded(values.len(), added, scope)
+                    .map_err(|err| index_reservation_error(err, added, "integer index labels"))?;
             }
-            (IndexKind::Str(a), Labels::Str(b)) => {
-                if added > 0 {
-                    a.prepare_growth_admitted(added, b.byte_len(), false, admitted, slot)
+            (IndexKind::Str(values), Labels::Str(rows)) => {
+                if added != 0 {
+                    values.prepare_growth_funded(added, rows.byte_len(), false, scope)
                         .map_err(|err| index_reservation_error(err, added, "string index labels"))?;
                 }
-                Ok(PreparedIndex::InPlace)
             }
             (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
-                let held = self.range_labels().unwrap();
-                let cap = self.materialized_range_capacity(added)?;
-                let mut values = admitted
-                    .alloc_vec::<i64>(slot, cap)
-                    .map_err(|err| index_reservation_error(err, cap, "integer index labels"))?;
-                values.extend(held.iter());
-                Ok(PreparedIndex::Materialized(values))
+                let held = self.range_labels().expect("range kind");
+                let capacity = self.materialized_range_capacity(added)?;
+                let workspace = scope.workspace("integer index labels");
+                let mut labels = workspace.vec(capacity)?;
+                for label in held.iter() { labels.try_push(label, &workspace)?; }
+                return Ok(PreparedIndex::Materialized(crate::Buffer::from_admitted(labels, &workspace)?));
             }
-            _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
+            _ => unreachable!("kind admitted"),
         }
+        Ok(PreparedIndex::InPlace)
     }
 
     /// Consume the proof and prepared storage without allocating or failing.
@@ -555,13 +512,13 @@ impl Index {
                     Labels::Int64(v) => { values.extend_from_slice(v); (plan.labels.order, v.first().copied()) }
                     Labels::Range { labels, .. } => {
                         let labels = plan.next.map_or(labels, |next| RangeLabels::unit(next, added));
-                        labels.extend_at(&mut values, 0..labels.len());
+                        labels.append_prepared(&mut values);
                         (labels.order(), (added > 0).then(|| labels.at(0)))
                     }
                     _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
                 };
                 self.order = joined_order(order, held.last().as_ref(), tail_order, first.as_ref(), held.len() == 0, added == 0);
-                *kind = IndexKind::Int64(values.into());
+                *kind = IndexKind::Int64(values);
             }
             _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
         }
@@ -578,19 +535,13 @@ fn joined_order<T: Ord + ?Sized>(a: LabelOrder, last: Option<&T>, b: LabelOrder,
     }
 }
 
-fn note_overlap(position: Option<usize>, compact: &mut usize, from: usize, shown: usize, mode: AppendMode, kind: &str, text: impl FnOnce() -> String) -> Result<()> {
-    let Some(position) = position else { return Ok(());
-    };
-    if position < from { *compact = from; return Ok(()); }
-    if matches!(mode, AppendMode::Extend) { return Err(duplicate_label_error(kind)); }
-    Err(if position < shown {
-        VolasError::value_conflict(crate::ValueConflict::RetainedInHiddenMargin { label: text() })
-    } else {
-        VolasError::Value(format!(
-            "cannot append a row labelled {}: an earlier row has that label (only the last row can be replaced)",
-            text()
-        ))
-    })
+fn note_overlap(position: Option<usize>, compact: &mut usize, from: usize, text: impl FnOnce() -> String) -> Result<()> {
+    let Some(position) = position else { return Ok(()); };
+    if position < from {
+        *compact = from;
+        return Ok(());
+    }
+    Err(VolasError::DuplicateIndexLabel { label: text(), position })
 }
 
 fn label_text(label: &Label) -> String {

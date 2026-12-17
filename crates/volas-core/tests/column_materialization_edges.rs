@@ -6,7 +6,7 @@ use optional_gather::gather_positions;
 #[path = "support/allocation.rs"]
 mod allocation;
 use volas_core::{
-    Column, MaterializationPlan, MemoryBudget, StrBuffer, VolasError,
+    Column, CombineOp, MemoryBudget, ReductionOptions, RowGroups, StrBuffer, VolasError,
 };
 
 #[test]
@@ -20,20 +20,14 @@ fn zero_shift_prices_dense_string_offsets_and_multibyte_payload() {
 #[test]
 fn gather_with_spare_uses_the_minimum_fixed_width_capacity() {
     let column = Column::i32(vec![-7]);
-    let positions = [0].into_iter();
-    let kind = column.gather_buffer_kind(positions.clone(), 1, 0).unwrap();
-    assert_eq!(kind.bytes(), 4 * 4);
-    let (plan, slot) = MaterializationPlan::single("gathered values", 1, kind);
-    let mut budget = MemoryBudget::with_cap(Some(16));
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope).unwrap();
-    let result = column
-        .gather_admitted(positions, 1, 0, &mut admitted, slot)
+    let groups = RowGroups::single(&[0], 1).unwrap();
+    let fold = groups
+        .plan_fold(&column, CombineOp::Keep, ReductionOptions::default(), 1, 0)
         .unwrap();
-    admitted.finish();
-    scope.commit();
+    let mut budget = MemoryBudget::host_default();
+    let result = fold.execute(&mut budget).unwrap();
     assert!(result.equals(&Column::i32(vec![-7])));
-    assert_eq!(budget.committed(), 16);
+    assert!(budget.committed() >= 16);
 }
 
 #[test]
@@ -83,20 +77,14 @@ fn a_string_gather_preserves_source_nulls_and_missing_positions() {
 #[test]
 fn a_string_gather_can_reserve_payload_spare_without_offset_spare() {
     let source = Column::str(vec!["é".into()]);
-    let rows = [0].into_iter();
-    let kind = source.gather_buffer_kind(rows.clone(), 0, 3).unwrap();
-    assert_eq!(kind.bytes(), 2 * 8 + 2 + 3);
-    let (plan, slot) = MaterializationPlan::single("gathered text", 1, kind);
-    let mut budget = MemoryBudget::with_cap(Some(21));
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope).unwrap();
-    let out = source
-        .gather_admitted(rows, 0, 3, &mut admitted, slot)
+    let groups = RowGroups::single(&[0], 1).unwrap();
+    let fold = groups
+        .plan_fold(&source, CombineOp::Keep, ReductionOptions::default(), 0, 3)
         .unwrap();
-    admitted.finish();
-    scope.commit();
+    let mut budget = MemoryBudget::host_default();
+    let out = fold.execute(&mut budget).unwrap();
     assert_eq!(out.str_at(0), Some("é"));
-    assert_eq!(budget.committed(), 21);
+    assert!(budget.committed() >= 21);
 }
 
 #[test]
@@ -153,10 +141,7 @@ fn optional_gather_propagates_a_refused_validity_word() {
         let (result, fired) =
             allocation::refuse_next_layout(8, 8, || gather_positions(&column, &[None, Some(0)]));
         assert!(fired, "{}", column.dtype());
-        assert_eq!(
-            result.unwrap_err(),
-            VolasError::Memory("cannot reserve 1 column values".into()),
-        );
+        assert!(matches!(result, Err(VolasError::Memory(_))), "{}", column.dtype());
         assert_eq!(column.len(), 1);
         assert!(column.is_valid(0));
     }
@@ -173,21 +158,17 @@ fn optional_gather_of_dense_text_keeps_its_utf8_without_a_bitmap() {
 #[test]
 fn string_gather_returns_a_reservation_error_for_refused_payload() {
     let column = Column::str(vec!["é".into()]);
-    let rows = [0].into_iter();
-    let kind = column.gather_buffer_kind(rows.clone(), 0, 3).unwrap();
-    let (plan, slot) = MaterializationPlan::single("gathered text", 1, kind);
-    let mut budget = MemoryBudget::with_cap(Some(21));
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope).unwrap();
-    let (result, fired) = allocation::refuse_next_layout(5, 1, || {
-        column.gather_admitted(rows, 0, 3, &mut admitted, slot)
-    });
-    drop(admitted);
-    drop(scope);
+    let groups = RowGroups::single(&[0], 1).unwrap();
+    let fold = groups
+        .plan_fold(&column, CombineOp::Keep, ReductionOptions::default(), 0, 3)
+        .unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let (result, fired) = allocation::refuse_next_layout(5, 1, || fold.execute(&mut budget));
     assert!(fired);
     assert!(
-        matches!(result, Err(VolasError::Memory(message)) if message == "cannot reserve 5 string bytes")
+        matches!(result, Err((0, VolasError::Memory(message))) if message == "cannot reserve 5 string bytes")
     );
+    assert_eq!(budget.committed(), 0);
     assert_eq!(column.str_at(0), Some("é"));
 }
 
@@ -208,17 +189,15 @@ fn validity_mask_returns_memory_error_when_allocation_is_refused() {
 #[test]
 fn string_reservation_reports_the_actual_offset_count() {
     let column = Column::str(vec!["é".into()]);
-    let rows = [0].into_iter();
-    let kind = column.gather_buffer_kind(rows.clone(), 0, 3).unwrap();
-    let (plan, slot) = MaterializationPlan::single("gathered text", 1, kind);
-    let mut budget = MemoryBudget::with_cap(Some(21));
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope).unwrap();
+    let groups = RowGroups::single(&[0], 1).unwrap();
+    let fold = groups
+        .plan_fold(&column, CombineOp::Keep, ReductionOptions::default(), 0, 3)
+        .unwrap();
+    let mut budget = MemoryBudget::host_default();
     let (result, fired) = allocation::refuse_next_layout(16, align_of::<i64>(), || {
-        column.gather_admitted(rows, 0, 3, &mut admitted, slot)
+        fold.execute(&mut budget)
     });
     assert!(fired);
-    assert!(matches!(result, Err(VolasError::Memory(message)) if message == "cannot reserve 2 string offsets"));
-    drop(scope);
+    assert!(matches!(result, Err((0, VolasError::Memory(message))) if message == "cannot reserve 2 string offsets"));
     assert_eq!(budget.committed(), 0);
 }

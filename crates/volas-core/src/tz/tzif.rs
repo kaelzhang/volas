@@ -134,9 +134,9 @@ impl File {
             let at = b.integer(width)?;
             let correction = b.integer(4)?;
             if at < 0 || previous.is_some_and(|(t, c): (i64, i64)| {
-                at <= t || !((correction - c).abs() == 1
+                at <= t || !(correction.abs_diff(c) == 1
                     || (h.version == b'4' && i + 1 == h.leaps && correction == c))
-            }) || (previous.is_none() && h.version != b'4' && correction.abs() != 1) {
+            }) || (previous.is_none() && h.version != b'4' && correction.unsigned_abs() != 1) {
                 return Err(invalid("invalid leap-second record"));
             }
             previous = Some((at, correction));

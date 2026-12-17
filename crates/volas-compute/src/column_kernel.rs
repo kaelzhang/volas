@@ -1,7 +1,7 @@
 //! Storage and row mapping for typed indicator entry points.
 
-use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{AdmittedPlan, BufferKind, Column, DType, MaterializationPlan, MemoryBudget, PlanSlot, Result, ValiditySpec, VolasError, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES};
+use volas_core::materialization::{AdmittedVec, AdmittedWorkspace, BudgetScope};
+use volas_core::{Buffer, Column, MemoryBudget, Result, Validity, VolasError};
 use crate::IndicatorOptions;
 
 use crate::missing::{KernelClock, KernelRow, ObservationPlan, classify_row, validate_inputs_at};
@@ -16,6 +16,68 @@ pub(crate) mod technical;
 pub(crate) mod volatility_channel;
 pub(crate) mod volume;
 
+/// Funded validity bitmap builder backed by `AdmittedVec<u64>`.
+pub(crate) struct AdmittedValidity {
+    words: AdmittedVec<u64>,
+    len: usize,
+    all_valid: bool,
+}
+
+impl AdmittedValidity {
+    pub(crate) fn new(len: usize, workspace: &AdmittedWorkspace) -> Result<Self> {
+        let word_count = len.div_ceil(64);
+        let mut words = workspace.vec(word_count)?;
+        for _ in 0..word_count {
+            words.try_push(0, workspace)?;
+        }
+        Ok(Self { words, len: 0, all_valid: true })
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, valid: bool) {
+        let idx = self.len;
+        if valid {
+            self.words.as_mut_slice()[idx / 64] |= 1u64 << (idx % 64);
+        } else {
+            self.all_valid = false;
+        }
+        self.len = idx + 1;
+    }
+
+    pub(crate) fn finish(self, workspace: &AdmittedWorkspace) -> Result<Validity> {
+        if self.all_valid {
+            Ok(Validity::dense())
+        } else {
+            Validity::from_admitted_words(self.words, self.len, workspace)
+        }
+    }
+}
+
+pub(crate) fn missing_prefix_validity(
+    len: usize,
+    missing: usize,
+    _workspace: &AdmittedWorkspace,
+) -> Result<Validity> {
+    Ok(Validity::missing_prefix(len, missing))
+}
+
+pub(crate) fn f64_column_from_admitted(
+    values: AdmittedVec<f64>,
+    validity: Validity,
+    workspace: &AdmittedWorkspace,
+) -> Result<Column> {
+    let buffer = Buffer::from_admitted(values, workspace)?;
+    Column::from_f64_buffer(buffer, validity)
+}
+
+pub(crate) fn bool_column_from_admitted(
+    values: AdmittedVec<bool>,
+    validity: Validity,
+    workspace: &AdmittedWorkspace,
+) -> Result<Column> {
+    let buffer = Buffer::from_admitted(values, workspace)?;
+    Column::from_bool_buffer(buffer, validity)
+}
 
 pub(crate) fn contiguous_input<'a>(
     input: &'a Column, workspace: &AdmittedWorkspace, live: u128,
@@ -70,82 +132,66 @@ pub(crate) fn stage_contiguous_slice<'a>(
 /// Publish a contiguous batch kernel whose only allocation is the result Vec.
 pub(crate) fn dense_batch_output(
     rows: usize, lookback: usize, budget: &mut MemoryBudget,
-    calculate: impl FnOnce(&mut AdmittedPlan, PlanSlot) -> Result<Vec<f64>>,
+    calculate: impl FnOnce(&AdmittedWorkspace) -> Result<AdmittedVec<f64>>,
 ) -> Result<Column> {
-    try_dense_batch_output(rows, lookback, budget, |admitted, slot| {
-        calculate(admitted, slot).map(Some)
+    try_dense_batch_output(rows, lookback, budget, |workspace| {
+        calculate(workspace).map(Some)
     }).map(|column| column.expect("the batch calculation provides its output"))
 }
 
 /// Release the output reservation if a value-only kernel needs recovery.
 pub(crate) fn try_dense_batch_output(
     rows: usize, lookback: usize, budget: &mut MemoryBudget,
-    calculate: impl FnOnce(&mut AdmittedPlan, PlanSlot) -> Result<Option<Vec<f64>>>,
+    calculate: impl FnOnce(&AdmittedWorkspace) -> Result<Option<AdmittedVec<f64>>>,
 ) -> Result<Option<Column>> {
-    let kind = BufferKind::f64_with_missing_prefix(rows);
-    let (plan, slot) = MaterializationPlan::single("contiguous indicator column bytes", rows, kind);
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope)?;
+    let scope = budget.scope();
+    let workspace = scope.workspace("contiguous indicator column bytes");
     let missing = lookback.min(rows);
     let mut values = if rows <= lookback {
-        admitted.alloc_repeat(slot, 0.0, rows)?
+        let mut v = workspace.vec(rows)?;
+        for _ in 0..rows {
+            v.try_push(0.0, &workspace)?;
+        }
+        v
     } else {
-        let Some(values) = calculate(&mut admitted, slot)? else { return Ok(None); };
+        let Some(values) = calculate(&workspace)? else { return Ok(None); };
         if values.len() != rows {
             return Err(VolasError::Value("incomplete contiguous indicator output".into()));
         }
         values
     };
-    values[..missing].fill(0.0);
-    let column =
-        Column::from_admitted_f64_with_missing_prefix(&mut admitted, slot, values, missing)?;
-    admitted.finish();
+    values.as_mut_slice()[..missing].fill(0.0);
+    let validity = missing_prefix_validity(rows, missing, &workspace)?;
+    let column = f64_column_from_admitted(values, validity, &workspace)?;
     scope.commit();
     Ok(Some(column))
 }
 
 /// Admit the kernel's total live storage and publish its final allocation in place.
-/// `kernel_peak` includes the result payload. Only the excess over that payload is scratch.
 pub(crate) fn dense_output(
-    rows: usize, lookback: usize, kernel_peak: u128, budget: &mut MemoryBudget,
+    rows: usize, lookback: usize, _kernel_peak: u128, budget: &mut MemoryBudget,
     calculate: impl FnOnce(&AdmittedWorkspace) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    let role = "contiguous indicator column bytes";
-    let result_kind = BufferKind::f64_with_missing_prefix(rows);
-    let payload = result_kind.bytes();
-    let owner = AdmittedWorkspace::owner_bytes();
-    let scratch = if rows <= lookback { 0 } else { kernel_peak.saturating_sub(payload) };
-    let mut plan = MaterializationPlan::new(role, rows);
-    let slot = plan.push_workspace(payload, owner + scratch);
     let mut scope = budget.scope();
-    let (admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, slot)?;
-    let workspace = workspace.with_resident(owner);
-    let (result_plan, result_slot) = MaterializationPlan::single(role, rows, result_kind);
-    let mut result = result_plan.admit_in_workspace(&workspace, 0)?;
+    let workspace = scope.workspace("contiguous indicator column bytes");
     let missing = lookback.min(rows);
-    let mut values = if rows <= lookback {
-        result.alloc_repeat(result_slot, 0.0, rows)?
+    let validity = Validity::missing_prefix(rows, missing);
+    let column = if rows <= lookback {
+        let mut v = workspace.vec(rows)?;
+        for _ in 0..rows {
+            v.try_push(0.0, &workspace)?;
+        }
+        f64_column_from_admitted(v, validity, &workspace)?
     } else {
-        let values = calculate(&workspace)?;
-        if values.len() != rows {
+        let mut raw = calculate(&workspace)?;
+        if raw.len() != rows {
             return Err(VolasError::Value("incomplete contiguous indicator output".into()));
         }
-        if values.capacity() == rows {
-            result.claim_external(result_slot, payload);
-            values
-        } else {
-            // A compact copy requires space for the first allocation until the copy is done.
-            workspace.check(rows, values.capacity() as u128 * size_of::<f64>() as u128 + payload)?;
-            let mut compact = result.alloc_vec(result_slot, rows)?;
-            compact.extend(values);
-            compact
-        }
+        raw[..missing].fill(0.0);
+        let col = Column::from_f64_buffer(Buffer::from(raw), validity)?;
+        col.admit_storage_in(&mut scope)?;
+        col
     };
-    values[..missing].fill(0.0);
-    let column =
-        Column::from_admitted_f64_with_missing_prefix(&mut result, result_slot, values, missing)?;
-    result.finish();
-    admitted.finish();
     scope.commit();
     Ok(column)
 }
@@ -155,11 +201,10 @@ pub(crate) fn run<T>(
     origin: usize,
     clock: KernelClock,
     options: IndicatorOptions,
-    output_count: usize,
     budget: &mut MemoryBudget,
-    calculate: impl FnOnce(&ObservationPlan, &AdmittedWorkspace, &mut AdmittedPlan, PlanSlot) -> Result<T>,
+    calculate: impl FnOnce(&ObservationPlan, &AdmittedWorkspace, &mut BudgetScope<'_>) -> Result<T>,
 ) -> Result<T> {
-    run_with_validation(inputs, origin, clock, options, output_count, true, budget, calculate)
+    run_with_validation(inputs, origin, clock, options, true, budget, calculate)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,78 +213,47 @@ pub(crate) fn run_with_validation<T>(
     origin: usize,
     clock: KernelClock,
     options: IndicatorOptions,
-    output_count: usize,
     validate_rows: bool,
     budget: &mut MemoryBudget,
-    calculate: impl FnOnce(&ObservationPlan, &AdmittedWorkspace, &mut AdmittedPlan, PlanSlot) -> Result<T>,
+    calculate: impl FnOnce(&ObservationPlan, &AdmittedWorkspace, &mut BudgetScope<'_>) -> Result<T>,
 ) -> Result<T> {
     let len = inputs.first().map_or(0, |input| input.len());
     let range = 0..len;
     if validate_rows {
         validate_inputs_at(inputs, &range, origin, clock, options.nan_policy)?;
     }
-    admit(len, output_count, ObservationPlan::scratch_bytes(len), budget, |workspace, admitted, first| {
-        let observations = ObservationPlan::classify(range, workspace, |row| classify_row(inputs, row, options.nan_policy))?;
-        let workspace = workspace.with_resident(observations.allocated_bytes());
-        calculate(&observations, &workspace, admitted, first)
-    })
+    let mut scope = budget.scope();
+    let workspace = scope.workspace("indicator column bytes");
+    let observations = ObservationPlan::classify(range, &workspace, |row| classify_row(inputs, row, options.nan_policy))?;
+    let result = calculate(&observations, &workspace, &mut scope)?;
+    scope.commit();
+    Ok(result)
 }
 
 pub(crate) fn admit<T>(
-    len: usize,
-    output_count: usize,
-    scratch_bytes: u128,
     budget: &mut MemoryBudget,
-    calculate: impl FnOnce(&AdmittedWorkspace, &mut AdmittedPlan, PlanSlot) -> Result<T>,
+    calculate: impl FnOnce(&AdmittedWorkspace) -> Result<T>,
 ) -> Result<T> {
-    admit_dtype(len, DType::F64, output_count, scratch_bytes, budget, calculate)
-}
-
-pub(crate) fn admit_dtype<T>(
-    len: usize,
-    dtype: DType,
-    output_count: usize,
-    scratch_bytes: u128,
-    budget: &mut MemoryBudget,
-    calculate: impl FnOnce(&AdmittedWorkspace, &mut AdmittedPlan, PlanSlot) -> Result<T>,
-) -> Result<T> {
-    let role = "indicator column bytes";
-    let bookkeeping =
-        32 * size_of::<usize>() as u128 + output_count as u128 * (BUFFER_OWNER_BYTES + VALIDITY_OWNER_BYTES);
-    let output = BufferKind::FixedColumn {
-        dtype,
-        rows: len,
-        spare: 0,
-        validity: ValiditySpec::Bitmap { rows: len },
-    };
-    let mut plan = MaterializationPlan::new(role, len);
-    let first = plan.next_slot();
-    for _ in 0..output_count {
-        plan.push(output, volas_core::SharingMode::Owned, volas_core::Lifetime::Persistent);
-    }
-    let scratch = plan.push_workspace(bookkeeping, scratch_bytes);
-    let mut scope = budget.scope();
-    let (mut admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, scratch)?;
-    let workspace = workspace.with_resident(bookkeeping);
-    let result = calculate(&workspace, &mut admitted, first)?;
-    admitted.finish();
+    let scope = budget.scope();
+    let workspace = scope.workspace("indicator column bytes");
+    let result = calculate(&workspace)?;
     scope.commit();
     Ok(result)
 }
 
 pub(crate) fn output(
-    admitted: &mut AdmittedPlan,
-    slot: PlanSlot,
+    workspace: &AdmittedWorkspace,
     len: usize,
     result: impl IntoIterator<Item = Option<f64>>,
 ) -> Result<Column> {
-    let mut values = admitted.alloc_vec(slot, len)?;
-    let mut validity = admitted.alloc_validity_builder(slot, len)?;
+    let mut values = workspace.vec(len)?;
+    let mut validity = AdmittedValidity::new(len, workspace)?;
     for value in result {
-        values.push(value.unwrap_or_default());
-        validity.extend([value.is_some()]);
+        values.try_push(value.unwrap_or_default(), workspace)?;
+        validity.push(value.is_some());
     }
-    Column::f64_with(values, validity.finish())
+    let validity = validity.finish(workspace)?;
+    f64_column_from_admitted(values, validity, workspace)
 }
 
 pub(crate) fn pointwise<const N: usize>(
@@ -250,8 +264,8 @@ pub(crate) fn pointwise<const N: usize>(
     evaluate: impl Fn([f64; N]) -> f64,
 ) -> Result<Column> {
     let len = inputs[0].len();
-    run(&inputs, origin, KernelClock::Pointwise, options, 1, budget, |rows, _, admitted, slot| {
-        output(admitted, slot, len, (0..len).map(|row| match rows.row(row) {
+    run(&inputs, origin, KernelClock::Pointwise, options, budget, |rows, workspace, _| {
+        output(workspace, len, (0..len).map(|row| match rows.row(row) {
             KernelRow::Gap => None,
             KernelRow::NaN => Some(f64::NAN),
             KernelRow::Value => Some(evaluate(inputs.map(|input| input.get_f64(row)))),

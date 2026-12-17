@@ -6,7 +6,7 @@ use crate::column::Column;
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 use crate::index::Index;
-use crate::materialization::{BufferKind, Lifetime, MaterializationPlan, MemoryBudget, SharingMode};
+use crate::materialization::MemoryBudget;
 
 /// A one-dimensional, named, indexed column with opaque structure.
 ///
@@ -123,35 +123,56 @@ impl Series {
             return Ok(self.clone());
         }
         let role = "drop missing series bytes";
-        let positions = BufferKind::RawWords { count, elem_bytes: size_of::<usize>() };
-        let lower = crate::column::selection::storage(self.dtype(), count, false, 0);
-        let index = self.index.take_layout_for_count(count).buffer_kind();
-        budget.check_transient(count, lower.bytes() + index.bytes() + positions.bytes(), role)?;
-        let rows = RetainedRows {
-            positions: (0..self.len()).filter(|&i| self.data.is_valid(i)),
-            remaining: count,
+        let data_bytes = match self.data.dtype() {
+            crate::DType::Utf8 => {
+                let mut payload = 0u128;
+                for i in 0..self.len() {
+                    if self.data.is_valid(i) {
+                        payload += self.data.str_at(i).map_or(0, str::len) as u128;
+                    }
+                }
+                crate::column::selection::storage_bytes(crate::DType::Utf8, count, false, payload)
+            }
+            dtype => crate::column::selection::storage_bytes(dtype, count, false, 0),
         };
-        let data_kind = self.data.optional_gather_kind(rows.clone().map(Some));
-        // Filtering the positional range preserves bounds, uniqueness and order.
-        let index_layout = self.index.take_layout(rows.clone());
-        let mut plan = MaterializationPlan::new(role, count);
-        let data_slot = plan.push(data_kind, SharingMode::Owned, Lifetime::Persistent);
-        let index_slot = plan.push(index_layout.buffer_kind(), SharingMode::Owned, Lifetime::Persistent);
-        let position_slot = plan.push(
-            positions,
-            SharingMode::Owned,
-            Lifetime::Transient { stage: 0 },
-        );
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut retained = admitted.alloc_vec(position_slot, count)?;
-        retained.extend(rows);
-        let index = Index::take_prepriced_admitted(&retained, index_layout, &mut admitted, index_slot)?;
-        let data = self.data.optional_gather_admitted(
-            retained.iter().copied().map(Some), data_kind, &mut admitted, data_slot,
+        let index_bytes = match self.index.kind() {
+            crate::IndexKind::Str(s) => {
+                let mut payload = 0u128;
+                for i in 0..self.len() {
+                    if self.data.is_valid(i) {
+                        payload += s.get(i).len() as u128;
+                    }
+                }
+                crate::column::selection::storage_bytes(crate::DType::Utf8, count, false, payload)
+            }
+            crate::IndexKind::Int64(_) | crate::IndexKind::Datetime(_, _) => {
+                crate::column::selection::storage_bytes(crate::DType::I64, count, false, 0)
+            }
+            crate::IndexKind::Range { .. } | crate::IndexKind::IntRange(_) => 0,
+        };
+        let positions_bytes = (count as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
+        let shared_index_bytes = SharedIndex::BYTES
+            + self.index.name().map_or(0, str::len) as u128;
+        budget.check_transient(
+            count,
+            data_bytes
+                .saturating_add(index_bytes)
+                .saturating_add(positions_bytes)
+                .saturating_add(shared_index_bytes),
+            role,
         )?;
-        admitted.finish();
-        let result = Self::new(self.name.clone(), data, SharedIndex::try_new(index)?)?;
+        let mut scope = budget.scope();
+        let workspace = scope.workspace(role);
+        let mut retained = workspace.vec::<usize>(count)?;
+        for i in 0..self.len() {
+            if self.data.is_valid(i) {
+                retained.try_push(i, &workspace)?;
+            }
+        }
+        let index = self.index.gather_funded(retained.as_slice().iter().copied(), &mut scope)?;
+        let data = self.data.gather_funded(retained.as_slice().iter().copied(), &mut scope)?;
+        let index = SharedIndex::try_new_in(index, &mut scope)?;
+        let result = Self::new(self.name.clone(), data, index)?;
         scope.commit();
         Ok(result)
     }
@@ -187,28 +208,6 @@ impl Series {
         Ok(df)
     }
 }
-
-#[derive(Clone)]
-struct RetainedRows<I> {
-    positions: I,
-    remaining: usize,
-}
-
-impl<I: Iterator<Item = usize>> Iterator for RetainedRows<I> {
-    type Item = usize;
-
-    fn next(&mut self) -> Option<usize> {
-        let position = self.positions.next()?;
-        self.remaining -= 1;
-        Some(position)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl<I: Iterator<Item = usize>> ExactSizeIterator for RetainedRows<I> {}
 
 /// Formatting an invalid shape must not enlarge the successful constructor path.
 #[cold]

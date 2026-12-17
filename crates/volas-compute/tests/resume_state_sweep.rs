@@ -2,19 +2,13 @@
 
 use volas_compute::metadata::{BollLine, LinregLine, SmoothingCodec, VolatilityCodec};
 use volas_compute::{IndicatorCodec, IndicatorKernel};
-use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
+use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Column, MemoryBudget};
 use volas_compute::IndicatorOptions;
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("resume state sweep", 64);
-    let slot = plan.push_workspace(0, bytes);
-    let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
-    let mut _s = budget.scope();
-    let mut admitted = plan.admit(&mut _s).expect("admit workspace");
-    let ws = admitted.workspace(slot).expect("workspace");
-    admitted.finish(); _s.commit();
-    ws
+    let cap = u64::try_from(bytes).ok();
+    MemoryBudget::with_cap(cap).workspace("resume state sweep")
 }
 
 fn sample_series(n: usize) -> Column { Column::f64((0..n).map(|i| 100.0 + (i as f64 * 0.25).sin() * 5.0).collect()) }

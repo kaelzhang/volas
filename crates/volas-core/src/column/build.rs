@@ -3,7 +3,6 @@
 //! and the one boundary for values that arrive with a separate missing mask.
 
 use super::*;
-use crate::BufferKind;
 
 impl Column {
     /// Broadcast the first cell, retaining its exact dtype and missingness.
@@ -222,28 +221,6 @@ impl Column {
         Self::datetime_with(values, Validity::dense())
     }
 
-    /// Buffer specification for an all-missing column of `dtype` with `len` rows.
-    #[inline]
-    #[doc(hidden)]
-    pub fn na_buffer_kind(dtype: DType, len: usize) -> BufferKind {
-        let validity = if len > 0 {
-            crate::ValiditySpec::Bitmap { rows: len }
-        } else {
-            crate::ValiditySpec::None
-        };
-        if dtype == DType::Utf8 {
-            crate::BufferKind::StrColumn {
-                rows: len,
-                spare_rows: 0,
-                payload_bytes: 0,
-                spare_bytes: 0,
-                validity,
-            }
-        } else {
-            crate::BufferKind::FixedColumn { dtype, rows: len, spare: 0, validity }
-        }
-    }
-
     /// An all-missing column of `dtype` with `len` rows — the dtype-preserving
     /// default `other` for `where` / `mask` (so a kept value stays in its dtype
     /// and a replaced one becomes NA, never an f64-funnel NaN). Admitted against
@@ -254,56 +231,34 @@ impl Column {
     /// Returns [`VolasError::Overflow`] if the column layout cannot be represented
     /// or [`VolasError::Memory`] if it exceeds host physical memory.
     pub fn na_of(dtype: DType, len: usize) -> Result<Self> {
-        crate::materialization::with_single_admitted(
-            "missing column values",
-            len,
-            Self::na_buffer_kind(dtype, len),
-            |admitted, slot| Self::na_of_admitted(dtype, len, admitted, slot),
-        )
+        let mut budget = crate::MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        let out = Self::na_of_funded(dtype, len, &mut scope)?;
+        scope.commit();
+        Ok(out)
     }
 
-    /// Redeem an all-missing column of `dtype` with `len` rows from `admitted`.
-    #[doc(hidden)]
-    pub fn na_of_admitted(
-        dtype: DType,
-        len: usize,
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
-    ) -> Result<Column> {
-        Ok(match dtype {
-            DType::F64 => Column {
-                data: ColumnValues::F64(Buffer::from_vec(admitted.alloc_repeat(slot, 0.0, len)?)),
-                validity: admitted.alloc_validity_all_missing(slot, len)?,
-            },
-            DType::F32 => Column {
-                data: ColumnValues::F32(Buffer::from_vec(admitted.alloc_repeat(slot, 0.0, len)?)),
-                validity: admitted.alloc_validity_all_missing(slot, len)?,
-            },
-            DType::I64 => {
-                let values = admitted.alloc_repeat(slot, 0, len)?;
-                let valid = admitted.alloc_validity_all_missing(slot, len)?;
-                Column::i64_masked(values, valid)
-            }
-            DType::I32 => {
-                let values = admitted.alloc_repeat(slot, 0, len)?;
-                let valid = admitted.alloc_validity_all_missing(slot, len)?;
-                Column::i32_masked(values, valid)
-            }
-            DType::Bool => {
-                let values = admitted.alloc_repeat(slot, false, len)?;
-                let valid = admitted.alloc_validity_all_missing(slot, len)?;
-                Column::bool_masked(values, valid)
-            }
+    pub(crate) fn na_of_funded(dtype: DType, len: usize, scope: &mut crate::BudgetScope<'_>) -> Result<Column> {
+        fn values<T: crate::Element>(len: usize, value: T, scope: &mut crate::BudgetScope<'_>) -> Result<Buffer<T>> {
+            let workspace = scope.workspace("missing column values");
+            let mut values = workspace.vec(len)?;
+            for _ in 0..len { values.try_push(value, &workspace)?; }
+            Buffer::from_admitted(values, &workspace)
+        }
+        let data = match dtype {
+            DType::F64 => ColumnValues::F64(values(len, 0.0, scope)?),
+            DType::F32 => ColumnValues::F32(values(len, 0.0, scope)?),
+            DType::I64 => ColumnValues::I64(values(len, 0, scope)?),
+            DType::I32 => ColumnValues::I32(values(len, 0, scope)?),
+            DType::Bool => ColumnValues::Bool(values(len, false, scope)?),
+            DType::Datetime => ColumnValues::Datetime(values(len, 0, scope)?),
             DType::Utf8 => {
-                let buf = StrBuffer::empty_cells_admitted(len, admitted, slot)?;
-                let valid = admitted.alloc_validity_all_missing(slot, len)?;
-                Column { data: ColumnValues::Str(buf), validity: valid }
+                len.checked_add(1)
+                    .ok_or_else(|| crate::materialization::capacity_overflow("missing column values"))?;
+                ColumnValues::Str(StrBuffer::empty_cells_in(len, scope)?)
             }
-            DType::Datetime => Column {
-                data: ColumnValues::Datetime(Buffer::from_vec(admitted.alloc_repeat(slot, 0, len)?)),
-                validity: admitted.alloc_validity_all_missing(slot, len)?,
-            },
-        })
+        };
+        Ok(Column { data, validity: Validity::missing_prefix(len, len) })
     }
 
 }

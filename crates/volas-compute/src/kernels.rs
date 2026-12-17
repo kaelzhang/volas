@@ -11,7 +11,7 @@ use crate::window::WindowMetric;
 pub fn sma(
     data: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    crate::admission::validate_period(period)?;
+    crate::resume::params::validate_period(period)?;
     let stage = crate::raw::indicators::MaStage::new(period, 0)
         .ok_or_else(|| volas_core::VolasError::Value("unknown moving average type".into()))?;
     IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), options)?.column(&[data], origin, budget)

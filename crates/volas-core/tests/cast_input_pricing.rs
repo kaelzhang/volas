@@ -62,7 +62,18 @@ fn ingest_layout_has_one_fallible_owner() {
                     match action {
                         ColumnOpAction::ZeroCopy => assert_eq!(out.storage_identity(), col.storage_identity(), "{at}"),
                         ColumnOpAction::Materialize { .. } => {
-                            assert_eq!(built.persistent_bytes() + if col.has_missing() && built.persistent_bytes() == (col.len() * 8) as u128 { 8 } else { 0 }, out.storage_bytes(), "{at}");
+                            let val_owners = if col.has_missing() && built.persistent_bytes() == (col.len() * 8) as u128 + volas_core::BUFFER_OWNER_BYTES {
+                                8
+                            } else {
+                                0
+                            };
+                            let plan_owners = volas_core::BUFFER_OWNER_BYTES
+                                + if built.persistent_bytes() > (col.len() * 8) as u128 + volas_core::BUFFER_OWNER_BYTES {
+                                    volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES
+                                } else {
+                                    0
+                                };
+                            assert_eq!(built.persistent_bytes() - plan_owners + val_owners, out.storage_bytes(), "{at}");
                             assert_eq!(action.transient_bytes(), 0, "{at}");
                         }
                     }
@@ -76,7 +87,11 @@ fn ingest_layout_has_one_fallible_owner() {
         }
         // An input whose dtype is known only once built is planned at a row each.
         let unknown = plan_cast_unbuilt(target, None, 7).unwrap();
-        assert_eq!(unknown.persistent_bytes(), 7 * 8 + volas_core::ValiditySpec::Bitmap { rows: 7 }.bytes(), "{target:?}");
+        assert_eq!(
+            unknown.persistent_bytes(),
+            7 * 8 + 8 + 2 * volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES,
+            "{target:?}"
+        );
     }
     // Unit spelling is checked before an unbuilt or materialized cast target exists.
     assert!(matches!(volas_core::datetime::EpochUnit::parse("bogus"), Err(VolasError::Value(message))
@@ -131,7 +146,10 @@ fn readable_text_matches_built_plan() {
         let built = CastTarget::DType(DType::Utf8).action(&col).unwrap();
         assert_eq!(unbuilt, built, "{at}");
         let out = col.astype(CastTarget::DType(DType::Utf8)).unwrap();
-        assert_eq!(out.storage_bytes(), built.persistent_bytes(), "{at}");
+        let utf8_owners = volas_core::BUFFER_OWNER_BYTES
+            + if price.payload_bytes > 0 { volas_core::BUFFER_OWNER_BYTES } else { 0 };
+        let mask_words = if price.has_missing { (col.len().div_ceil(64) * 8) as u128 } else { 0 };
+        assert_eq!(out.storage_bytes() - mask_words + utf8_owners, built.persistent_bytes(), "{at}");
         assert_eq!(price.has_missing, out.has_missing(), "{at}");
         let bound = plan_astype_unbuilt(Some(col.dtype()), col.len(), DType::Utf8, None);
         assert!(bound.persistent_bytes() >= built.persistent_bytes(), "{at}");

@@ -99,17 +99,6 @@ impl ColdCredit {
         bucket.link(self.ticket).is_some()
             || unsafe { &*self.promoted.get() }.as_ref().is_some_and(|credit| credit.bytes != 0)
     }
-
-    pub(super) fn take(&self) -> Option<Credit> {
-        let mut bucket = self.ticket.lock();
-        if let Some(link) = bucket.link(self.ticket) {
-            // SAFETY: The owner keeps this node alive and the registry lock
-            // serializes removing its credit with ticket reads and promotion.
-            *link = unsafe { *self.next.get() };
-        }
-        // SAFETY: Every access to the promoted credit takes the registry lock.
-        unsafe { &mut *self.promoted.get() }.take()
-    }
 }
 
 const BUCKETS: usize = 64;

@@ -13,7 +13,7 @@
 use std::ops::Range;
 
 use crate::exact::Csum;
-use crate::ieee::{level, mean_of_words, shift, unbiased_exponent};
+use crate::ieee::{level, shift, unbiased_exponent};
 use crate::partials::ordinary;
 use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::SpillBudget;
@@ -34,6 +34,7 @@ pub use quotient::SlidingQuotientSum;
 pub use shifted::SlidingShiftedSums;
 pub use sum::{try_repair_wide_means, SlidingSumState};
 pub use variance::UnanchoredVariance;
+pub(crate) use variance::try_sample_moments;
 pub use weighted::{SlidingLinearState, SlidingWmaState};
 pub use wide_ring::{SlidingWideSum, SlidingWideSums, WideWindowError};
 
@@ -203,20 +204,6 @@ fn exact_mean_from_csum(sum: Csum, exp: i32, denom: f64) -> f64 {
     csum_to_wide_sum(sum, exp).divided_by_wide(Wide::of(denom))
 }
 
-/// Exact 53-bit `Wide` mean `(sum * 2^exp) / denom` from an exact scaled `Csum`,
-/// normalized to `[1, 2)` before `mean_of_words` so subnormal remainders never round early.
-#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline)]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-fn wide_mean_from_csum(sum: Csum, exp: i32, denom: f64) -> Wide {
-    let (hi, lo) = sum.words();
-    if hi == 0.0 {
-        return Wide::of(0.0);
-    }
-    let e = unbiased_exponent(hi).unwrap_or(0);
-    let m = mean_of_words((shift(hi, -e), shift(lo, -e)), denom);
-    Wide::new(m, i64::from(exp) + i64::from(e))
-}
-
 /// Convert a scaled exact `Csum` at `2^exp` into an unscaled `Csum` (for sum output
 /// and continuation state publication).
 fn csum_from_scaled(sum: Csum, exp: i32) -> Csum {
@@ -232,32 +219,6 @@ fn csum_from_scaled(sum: Csum, exp: i32) -> Csum {
     let exact =
         sum.is_exact() && (lo == 0.0 || (shift(lo_val, -exp) == lo && hi_val + lo_val == hi_val));
     Csum::from_parts(hi_val, lo_val, exact)
-}
-
-/// Evaluate a homogeneous variance statistic (`degree = 2` for variance, `1` for std/sem)
-/// from the exact rounded comoment `n·Σx² − (Σx)²`. Shared by scaled `Csum`, sliding
-/// `WideSum`, and single-window recovery so every path produces identical bits.
-#[inline]
-pub fn variance_from_moment(
-    moment: Wide,
-    n: usize,
-    ddof: usize,
-    degree: u8,
-    read: &impl Fn(f64, usize) -> f64,
-) -> f64 {
-    if moment <= Wide::of(0.0) {
-        return read(0.0, n);
-    }
-    let (variance, power) = normalized_variance_moment(moment, n, ddof);
-    Wide::new(read(variance, n), power * i64::from(degree)).value()
-}
-
-/// Variance in squared binary units and the exponent of its root's units.
-#[inline]
-pub fn normalized_variance_moment(moment: Wide, n: usize, ddof: usize) -> (f64, i64) {
-    let (sig, exp) = moment.parts();
-    let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
-    (norm / (n as f64 * (n - ddof) as f64), exp.div_euclid(2))
 }
 
 // --- Monotonic exponent tracker (O(1) amortized exact window min/max exp) -------

@@ -51,12 +51,12 @@ fn mavp_rejects_reversed_bounds_and_clamps_admitted_selectors() {
     assert!(crate::IndicatorCodec::new(crate::IndicatorKernel::Mavp {
         min_period: 10, max_period: 2, matype: crate::resume::MaKind::from_matype(0).unwrap(),
     }, crate::IndicatorOptions::default()).is_err());
-    assert_eq!(ind::mavp_period(5.0, 2, 10), Some(5));
-    assert_eq!(ind::mavp_period(50.0, 2, 10), Some(10));
-    assert_eq!(ind::mavp_period(f64::NAN, 2, 10), None);
+    assert_eq!(crate::resume::params::mavp_period(5.0, 2, 10), Some(5));
+    assert_eq!(crate::resume::params::mavp_period(50.0, 2, 10), Some(10));
+    assert_eq!(crate::resume::params::mavp_period(f64::NAN, 2, 10), None);
     // limits past the int64 range clamp like any other
-    assert_eq!(ind::mavp_period(5.0, 1, usize::MAX), Some(5));
-    assert_eq!(ind::mavp_period(1e300, 1, usize::MAX), Some(usize::MAX));
+    assert_eq!(crate::resume::params::mavp_period(5.0, 1, usize::MAX), Some(5));
+    assert_eq!(crate::resume::params::mavp_period(1e300, 1, usize::MAX), Some(usize::MAX));
 }
 
 #[test]
@@ -343,15 +343,15 @@ fn recursive_ppo_declines_extreme_positions_without_panicking() {
 #[cfg(target_pointer_width = "64")]
 fn mavp_period_keeps_unsigned_bounds() {
     let p = (i64::MAX as usize) + 1;
-    assert_eq!(ind::mavp_period(1.0, p, p), Some(p));
-    assert_eq!(ind::mavp_period(p as f64, 1, usize::MAX), Some(p));
-    assert_eq!(ind::mavp_period(1e300, 1, usize::MAX), Some(usize::MAX));
-    assert_eq!(ind::mavp_period(-5.0, 2, 10), Some(2));
-    assert_eq!(ind::mavp_period(-5.0, p, usize::MAX), Some(p));
-    assert_eq!(ind::mavp_period(7.9, 2, 10), Some(7));
-    assert_eq!(ind::mavp_period(f64::NAN, 2, 10), None);
-    assert_eq!(ind::mavp_period(f64::INFINITY, 2, 10), Some(10));
-    assert_eq!(ind::mavp_period(f64::NEG_INFINITY, 2, 10), Some(2));
+    assert_eq!(crate::resume::params::mavp_period(1.0, p, p), Some(p));
+    assert_eq!(crate::resume::params::mavp_period(p as f64, 1, usize::MAX), Some(p));
+    assert_eq!(crate::resume::params::mavp_period(1e300, 1, usize::MAX), Some(usize::MAX));
+    assert_eq!(crate::resume::params::mavp_period(-5.0, 2, 10), Some(2));
+    assert_eq!(crate::resume::params::mavp_period(-5.0, p, usize::MAX), Some(p));
+    assert_eq!(crate::resume::params::mavp_period(7.9, 2, 10), Some(7));
+    assert_eq!(crate::resume::params::mavp_period(f64::NAN, 2, 10), None);
+    assert_eq!(crate::resume::params::mavp_period(f64::INFINITY, 2, 10), Some(10));
+    assert_eq!(crate::resume::params::mavp_period(f64::NEG_INFINITY, 2, 10), Some(2));
     assert!(crate::IndicatorCodec::new(crate::IndicatorKernel::Mavp {
         min_period: p, max_period: p - 1, matype: crate::resume::MaKind::from_matype(0).unwrap(),
     }, crate::IndicatorOptions::default()).is_err());

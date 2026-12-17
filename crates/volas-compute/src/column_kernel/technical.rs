@@ -1,6 +1,6 @@
 //! Position and observation layouts share the same numeric window requests.
 
-use volas_core::{Column, MemoryBudget, ReductionOptions, Result, Validity, ValiditySpec, VolasError, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES};
+use volas_core::{Column, MemoryBudget, ReductionOptions, Result, Validity, VolasError};
 use crate::{Clock, IndicatorOptions};
 
 use crate::missing::{gather_f64_into, KernelClock, KernelRow};
@@ -19,7 +19,7 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
     budget: &mut MemoryBudget,
     project: impl Fn([Option<f64>; STATISTICS]) -> [Option<f64>; OUTPUTS],
 ) -> Result<[Column; OUTPUTS]> {
-    crate::admission::validate_period(span)?;
+    crate::resume::params::validate_period(span)?;
     let len = inputs[0].len();
     let reductions = ReductionOptions {
         skipna: false,
@@ -31,19 +31,17 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
         origin,
         KernelClock::Window { span },
         options,
-        OUTPUTS,
         budget,
-        |rows, workspace, admitted, first| {
+        |rows, workspace, scope| {
             let count = rows.observed_before(len);
             let gather = options.window_clock == Clock::Observations && count != len;
             let joint_mask = INPUTS > 1 && !gather && count != len;
-            let mut live = 0;
             let mask = if joint_mask {
-                let mask_bytes =
-                    ValiditySpec::Bitmap { rows: len }.bytes() + BUFFER_OWNER_BYTES + VALIDITY_OWNER_BYTES;
-                workspace.check(len, mask_bytes)?;
-                live += mask_bytes;
-                Validity::from_valid_iter(len, (0..len).map(|row| rows.row(row) != KernelRow::Gap))?
+                let mut valid = crate::column_kernel::AdmittedValidity::new(len, workspace)?;
+                for row in 0..len {
+                    valid.push(rows.row(row) != KernelRow::Gap);
+                }
+                valid.finish(workspace)?
             } else {
                 Validity::dense()
             };
@@ -51,24 +49,21 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
             if gather || joint_mask {
                 for (column, input) in compact.iter_mut().zip(inputs) {
                     let capacity = if gather { count } else { len };
-                    let owner = BUFFER_OWNER_BYTES;
-                    let mut values = workspace.alloc_vec(capacity, live + owner)?;
-                    if gather {
-                        gather_f64_into(input, rows.observations(), &mut values);
+                    let values = if gather {
+                        let mut tmp = workspace.alloc_vec(capacity, 0)?;
+                        gather_f64_into(input, rows.observations(), &mut tmp);
+                        workspace.adopt_vec(tmp)?
                     } else {
-                        values.extend((0..len).map(|row| {
-                            if mask.is_valid(row) {
-                                input.get_f64(row)
-                            } else {
-                                0.0
-                            }
-                        }));
-                    }
-                    live += values.capacity() as u128 * size_of::<f64>() as u128 + owner;
-                    *column = Column::f64_with(values, mask.clone())?;
+                        let mut values = workspace.vec(capacity)?;
+                        for row in 0..len {
+                            let val = if mask.is_valid(row) { input.get_f64(row) } else { 0.0 };
+                            values.try_push(val, workspace)?;
+                        }
+                        values
+                    };
+                    *column = crate::column_kernel::f64_column_from_admitted(values, mask.clone(), workspace)?;
                 }
             }
-            let mut scratch = workspace.sub_budget(len, live)?;
             let mut results: [Option<Column>; STATISTICS] = std::array::from_fn(|_| None);
             for (slot, (input, metric)) in results.iter_mut().zip(statistics) {
                 let request = WindowRequest::Trailing {
@@ -78,16 +73,14 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
                     metric,
                     options: reductions,
                 };
-                *slot = Some(request.run(&compact[input], None, &mut scratch)?);
+                *slot = Some(request.run(&compact[input], None, scope)?);
             }
             let results = results.map(|result| result.expect("each statistic ran"));
             let mut outputs: [Option<Column>; OUTPUTS] = std::array::from_fn(|_| None);
             for (index, result) in outputs.iter_mut().enumerate() {
-                let slot = first.offset(index);
                 let mut observed = 0;
                 *result = Some(output(
-                    admitted,
-                    slot,
+                    workspace,
                     len,
                     (0..len).map(|row| {
                         if rows.row(row) == KernelRow::Gap {
@@ -245,7 +238,7 @@ pub(crate) fn ppo_dense_column(
         budget,
         |workspace| {
             let prices = contiguous_input(data, workspace, 0)?;
-            ppo.pass(&prices, origin, fact.is_bounded(), &workspace.with_resident(input_bytes))
+            ppo.pass(&prices, origin, fact.is_bounded(), workspace)
         },
     )
     .map(Some)

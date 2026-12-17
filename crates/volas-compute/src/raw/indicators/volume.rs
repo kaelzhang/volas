@@ -23,8 +23,8 @@ impl CumulativeVolume {
         Ok(match self {
             Self::Ad => (0, 0, 0),
             Self::AdOsc { fast, slow } => {
-                crate::admission::validate_period(fast)?;
-                crate::admission::validate_period(slow)?;
+                crate::resume::params::validate_period(fast)?;
+                crate::resume::params::validate_period(slow)?;
                 (1, fast, slow)
             }
             Self::Obv => (2, 0, 0),
@@ -166,6 +166,7 @@ pub(super) fn add_money_flow_quotient_in<'a>(
 
 /// ADOSC carries the A/D line and its fast and slow EMAs. The batch pass and
 /// typed continuation share its seed, step and warm-up mask.
+#[derive(Clone)]
 pub(crate) struct Adosc(pub(crate) ScaledState<3>);
 
 /// Fixed coefficients for one full pass or continuation.

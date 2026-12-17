@@ -1,21 +1,18 @@
 //! `DataFrame` structural / row-reshaping ops (head/tail, sort, drop, rename,
 //! set_index, astype, dedup, nlargest, resample).
 
-use std::collections::HashMap;
-
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use volas_core::index::RowStride;
 use volas_core::{
     reserve_rows, Column, ColumnView, DataFrame, DuplicateKeep, MemoryBudget, Series,
 };
-use volas_directive::live::{Derivation, TfDerivation};
-use volas_time::Cumulator;
+use volas_directive::live::FrameEdit;
 
 use crate::coerce::parse_cast_target;
 use crate::convert::head_tail_window;
 use crate::scalar::LabelError;
-use crate::errors::pyerr;
+use crate::errors::{pyerr, service_pyerr};
 use crate::frame::{Fresh, PyDataFrame};
 use crate::frame_derive::RowSel;
 use crate::frame_index::{filtered_rows, index_order_in, top_positions_in};
@@ -157,14 +154,9 @@ impl PyDataFrame {
     /// (pandas `reset_index`); `drop=True` discards the old index.
     #[pyo3(signature = (drop = false))]
     pub(crate) fn reset_index(&self, drop: bool) -> PyResult<PyDataFrame> {
-        let view = self.read()?;
-        let mut budget = MemoryBudget::host_default();
-        let inner = budget.transient(|scope| {
-            let base = view.derive_data_in(Derivation::NewSeries, scope)?.into_frame();
-            let label = (!drop).then(|| base.index().name().unwrap_or("index"));
-            base.reset_index_in_budget(label, scope).map_err(pyerr)
-        })?;
-        self.derive_new_series_in(inner, TfDerivation::Relabel, None, &mut budget)
+        self.require_fresh()?;
+        let label = (!drop).then(|| self.inner.frame().index().name().unwrap_or("index"));
+        self.edit_frame(FrameEdit::ResetIndex { label }, &mut MemoryBudget::host_default())
     }
 
     /// Drop rows by index label (`axis=0`) or columns by name (`axis=1`) —
@@ -224,30 +216,7 @@ impl PyDataFrame {
                 drop_refs.extend(df.frame().names().iter().zip(dropped).filter_map(
                     |(name, drop)| drop.then_some(name.as_str()),
                 ));
-                if !drop_refs.iter().any(|name| df.is_computed(name)) {
-                    pf.require_fresh()?;
-                }
-                let budget = &mut *work;
-                let mut next_inner = pf.inner.try_clone(budget).map_err(pyerr)?;
-                // Refresh retained caches before removing their inputs. The result owns
-                // those refreshes, and the dropped caches never have to run.
-                for stale in df.stale_computed_names() {
-                    if !drop_refs.contains(&stale) {
-                        let (_, result) =
-                            next_inner.refresh_cached_reporting(Some(stale), budget);
-                        result.map_err(pyerr)?;
-                    }
-                }
-                next_inner = next_inner.drop_columns(&drop_refs, budget).map_err(pyerr)?;
-                let next = PyDataFrame::from_parts(next_inner, None);
-                let inner = next.read()?.derive_data_in(Derivation::Continue, budget)?;
-                return Ok(Self::derive_frame_in(
-                    inner,
-                    Derivation::Continue,
-                    pf.tf.as_deref(),
-                    TfDerivation::Project,
-                    budget,
-                )?);
+                return Ok(pf.edit_frame(FrameEdit::DropColumns(&drop_refs), &mut work)?);
             }
             let view = pf.read()?;
             let labels_view = pf.meta().labels();
@@ -352,142 +321,57 @@ impl PyDataFrame {
     ) -> PyResult<PyDataFrame> {
         let options = crate::reduction::options(skipna, min_count, nan_policy)?;
         let target = resolve_time_frame(time_frame)?;
-        let view = self.read()?;
-        if let Some(tfs) = &self.tf {
-            if !tfs.time_frame().can_coarsen(target) {
-                return Err(crate::errors::val_err(format!(
-                    "cannot cumulate {} -> {}: the target is not a whole multiple of the source frame",
-                    tfs.time_frame().label(),
-                    target.label()
-                )));
-            }
-        }
-        // The data columns only, starting a new series: a cached directive column is not
-        // data of the coarse frame — requested there, it is computed over the coarse bars.
-        let mut budget = MemoryBudget::host_default();
-        let base = budget.transient(|scope| view.derive_data_in(Derivation::NewSeries, scope))?.into_frame();
-        let spec = build_agg_spec_for(cumulators, view.physical().frame(), |n| view.physical().is_computed(n))?
+        self.require_fresh()?;
+        let spec = build_agg_spec_for(cumulators, self.inner.frame(), |name| self.inner.is_computed(name))?
             .with_reduction_options(options);
-        if let Some(tfs) = &self.tf {
-            if tfs.time_frame() == target {
-                if !tfs.same_cumulators(&spec, base.names()) {
-                    return Err(crate::errors::val_err(
-                        "cannot cumulate to the same time frame with different cumulators",
-                    ));
-                }
-                let credit = crate::frame_budget::hold_visible_slice(
-                    &base, view.range(), view.physical().height(), &mut budget,
-                )?;
-                return self.derive_new_series_in(base, TfDerivation::Keep, credit, &mut budget);
-            }
-        }
-        let (frame, tf) = py.detach(|| {
-            let cum = Cumulator::from_frame_in_budget(&base, target, spec, &mut budget).map_err(pyerr)?;
-            drop(base);
-            let (frame, forming) = cum.into_parts(&mut budget).map_err(pyerr)?;
-            let forming = forming.ok_or_else(|| crate::errors::runtime_err(
-                "a cumulator constructed from a frame must carry its forming state",
-            ))?;
-            Ok::<_, PyErr>((frame, Box::new(forming)))
-        })?;
-        self.derive_new_series_in(
-            frame,
-            TfDerivation::Replace(tf),
-            None,
-            &mut budget,
-        )
+        let live = py.detach(|| self.inner.cumulate(target, spec, &mut MemoryBudget::host_default()))
+            .map_err(service_pyerr)?;
+        Ok(Self::from_live(live))
     }
 
     /// Rename columns (pandas `rename(columns={old: new})`), returning a new
     /// frame.
     #[pyo3(signature = (columns))]
     pub(crate) fn rename(&self, columns: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
-        use pyo3::types::PyString;
-        let view = self.read()?;
+        self.require_fresh()?;
+        let base = self.inner.frame();
         let mut budget = MemoryBudget::host_default();
         let mut scope = budget.scope();
-        let base = view.data_columns_in(&mut scope)?;
-        let base_bytes = scope.added_bytes();
-        let count = columns.len();
-        let role = "rename columns";
-        let tables = [
-            (count, size_of::<(String, String)>()),
-            (count, size_of::<(usize, String)>()),
-            (base.width(), size_of::<&str>()),
-        ].into_iter().map(|(entries, slot_bytes)| {
-            volas_core::BufferKind::HashTable { entries, slot_bytes }.bytes()
-        }).sum::<u128>();
-        let pairs = crate::pyheap::tuple_pairs(columns.py(), count)?
-            .saturating_add(count as u128 * crate::pyheap::POINTER);
-        scope.charge_persistent(count, tables + pairs, role).map_err(pyerr)?;
-        let mut mapping = HashMap::new();
+        let role = "rename selectors";
         let mut sources = volas_core::SeededHashMap::default();
-        volas_core::reserve_row_storage(count, role, |n| mapping.try_reserve(n)).map_err(pyerr)?;
+        let count = columns.len();
+        let bytes = count as u128 * size_of::<(String, String)>() as u128
+            + volas_core::materialization::hashmap_table_bytes::<usize, String>(count)
+            + crate::pyheap::tuple_pairs(columns.py(), count)? + count as u128 * crate::pyheap::POINTER;
+        scope.charge_persistent(count, bytes, role).map_err(pyerr)?;
+        let mut mapping = volas_core::reserve_rows(count, role).map_err(pyerr)?;
         volas_core::reserve_row_storage(count, role, |n| sources.try_reserve(n)).map_err(pyerr)?;
         let mut utf8 = crate::sequence::Utf8Counter::default();
         for entry in crate::sequence::dict_items(columns) {
-            let (key, value) = entry?;
-            let from = key.cast::<PyString>()?;
-            let to = value.cast::<PyString>()?;
+            let (from, to) = entry?;
+            let from = from.cast::<pyo3::types::PyString>()?;
+            let to = to.cast::<pyo3::types::PyString>()?;
             let bytes = utf8.count(from)? as u128 + utf8.count(to)? as u128;
-            scope.check_transient(1, bytes, role).map_err(pyerr)?;
+            scope.charge_persistent(1, bytes, role).map_err(pyerr)?;
             let from = from.to_str()?;
-            let to = to.to_str()?;
-            if let Ok(pos) = Self::column_position(&base, from) {
-                let actual = base.names()[pos].as_str();
-                scope.charge_persistent(1, bytes + actual.len() as u128, role).map_err(pyerr)?;
-                record_unique_column_key(&mut sources, pos, from.to_owned(), actual, "rename")?;
-                mapping.insert(actual.to_owned(), to.to_owned());
+            if let Ok(pos) = self.live_column_position(from) {
+                let actual = &base.names()[pos];
+                if !self.inner.is_computed(actual) {
+                    scope.charge_persistent(1, actual.len() as u128, role).map_err(pyerr)?;
+                    record_unique_column_key(&mut sources, pos, from.to_owned(), actual, "rename")?;
+                    mapping.push((actual.clone(), to.to_str()?.to_owned()));
+                }
             }
         }
-        let names = || base.names().iter().map(|name| mapping.get(name).unwrap_or(name).as_str());
-        let mut seen = volas_core::SeededHashSet::default();
-        volas_core::reserve_row_storage(base.width(), role, |n| seen.try_reserve(n)).map_err(pyerr)?;
-        for name in names() {
-            if !seen.insert(name) {
-                return Err(crate::errors::val_err(format!("rename would produce duplicate column {name:?}")));
-            }
-        }
-        volas_directive::live::namespace::validate_data_names(names()).map_err(pyerr)?;
-        let width = base.width();
-        let source_names = base.names().iter().map(|name| name.len() as u128).sum::<u128>();
-        let result_names = names().map(|name| name.len() as u128).sum::<u128>();
-        let mapping_strings = mapping.iter().map(|(from, to)| from.len() as u128 + to.len() as u128).sum::<u128>();
-        let mapping_table = volas_core::BufferKind::HashTable {
-            entries: mapping.len(), slot_bytes: size_of::<(String, String)>(),
-        }.bytes();
-        let index_names = base.index().name().map_or(0, |name| name.len() as u128);
-        let schema_table = volas_core::BufferKind::HashTable {
-            entries: width, slot_bytes: size_of::<(String, usize)>(),
-        }.bytes();
-        let names_peak = (source_names + result_names).max(2 * result_names + schema_table);
-        let bytes = names_peak + mapping_strings + mapping_table + index_names
-            + width as u128 * (size_of::<String>() + size_of::<Column>()) as u128;
-        scope.check_transient(width, bytes, role).map_err(pyerr)?;
-        let inner = base.rename_in_budget(&mapping, &mut scope).map_err(pyerr)?;
-        drop(seen);
-        drop(sources);
-        drop(base);
-        let credit = volas_core::MemoryReservation::hold_plan_bytes(&mut scope, base_bytes, "renamed frame storage")
-            .map_err(pyerr)?;
-        drop(scope);
-        let mut scope = budget.scope();
-        let text = mapping.iter().map(|(from, to)| from.capacity() as u128 + to.capacity() as u128).sum::<u128>();
-        scope.charge_persistent(mapping.len(), mapping_table + text, role).map_err(pyerr)?;
-        self.derive_new_series_in(inner, TfDerivation::Rename(&mapping), Some(credit), &mut scope)
+        self.edit_frame(FrameEdit::RenameColumns(&mapping), &mut scope)
     }
 
     /// Move a column into the row index (pandas `set_index(col)`), returning a
     /// new frame. A datetime / int / string column becomes the matching index.
     #[pyo3(signature = (keys))]
     pub(crate) fn set_index(&self, keys: &str) -> PyResult<PyDataFrame> {
-        let view = self.read()?;
-        let mut budget = MemoryBudget::host_default();
-        self.derive_transformed_in(TfDerivation::Relabel, &mut budget, |scope| {
-            let base = view.data_columns_in(scope)?;
-            let pos = Self::column_position(&base, keys)?;
-            base.set_index_in_budget(&base.names()[pos], scope).map_err(pyerr)
-        })
+        self.require_fresh()?;
+        self.edit_frame(FrameEdit::SetIndex(keys), &mut MemoryBudget::host_default())
     }
 
     /// Cast columns to new dtypes (pandas `astype({col: dtype})`), returning a
@@ -495,51 +379,48 @@ impl PyDataFrame {
     /// recomputed from the cast columns when it is asked for again.
     pub(crate) fn astype(&self, dtypes: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
         use pyo3::types::PyString;
-        let view = self.read()?;
+        self.require_fresh()?;
+        let base = self.inner.frame();
         let mut budget = MemoryBudget::host_default();
-        self.derive_transformed_in(TfDerivation::Relabel, &mut budget, |scope| {
-            let base = view.data_columns_in(scope)?;
-            let mut selectors = scope.scope();
-            let count = dtypes.len();
-            let role = "astype selectors";
-            let pairs = crate::pyheap::tuple_pairs(dtypes.py(), count)?
-                .saturating_add(count as u128 * crate::pyheap::POINTER);
-            let table = volas_core::BufferKind::HashTable {
-                entries: count, slot_bytes: size_of::<(usize, String)>(),
-            }.bytes();
-            selectors.charge_persistent(
-                count, pairs + table + count as u128 * size_of::<(usize, volas_core::CastTarget<'_>)>() as u128,
-                role,
-            ).map_err(pyerr)?;
-            let mut targets = reserve_rows(count, role).map_err(pyerr)?;
-            let mut seen = volas_core::SeededHashMap::default();
-            volas_core::reserve_row_storage(count, role, |n| seen.try_reserve(n)).map_err(pyerr)?;
-            let mut utf8 = crate::sequence::Utf8Counter::default();
-            for entry in crate::sequence::dict_items(dtypes) {
-                let (key, value) = entry?;
-                let name = key.cast::<PyString>()?;
-                let dt = value.cast::<PyString>()?;
-                let name_bytes = utf8.count(name)?;
-                let dt_bytes = utf8.count(dt)?;
-                selectors.charge_persistent(1, name_bytes as u128 + dt_bytes as u128, role).map_err(pyerr)?;
-                let name = name.to_str()?;
-                let dt = dt.to_str()?;
-                let pos = Self::column_position(&base, name)?;
-                let actual = base.names()[pos].as_str();
-                record_unique_column_key(&mut seen, pos, name.to_owned(), actual, "astype")?;
-                targets.push((pos, parse_cast_target(dt)?));
+        let mut scope = budget.scope();
+        let count = dtypes.len();
+        let role = "astype selectors";
+        let pairs = crate::pyheap::tuple_pairs(dtypes.py(), count)?
+            + count as u128 * crate::pyheap::POINTER;
+        let table = volas_core::materialization::hashmap_table_bytes::<usize, String>(count);
+        scope.charge_persistent(
+            count, pairs + table + count as u128 * size_of::<(String, volas_core::CastTarget<'_>)>() as u128,
+            role,
+        ).map_err(pyerr)?;
+        let mut targets = reserve_rows(count, role).map_err(pyerr)?;
+        let mut seen = volas_core::SeededHashMap::default();
+        volas_core::reserve_row_storage(count, role, |n| seen.try_reserve(n)).map_err(pyerr)?;
+        let mut utf8 = crate::sequence::Utf8Counter::default();
+        for entry in crate::sequence::dict_items(dtypes) {
+            let (key, value) = entry?;
+            let name = key.cast::<PyString>()?;
+            let dtype = value.cast::<PyString>()?;
+            let bytes = utf8.count(name)? as u128 + utf8.count(dtype)? as u128;
+            scope.charge_persistent(1, bytes, role).map_err(pyerr)?;
+            let name = name.to_str()?;
+            let pos = Self::column_position(base, name)?;
+            let actual = &base.names()[pos];
+            if self.inner.is_computed(actual) {
+                return Err(pyerr(volas_core::VolasError::ColumnNotFound(name.to_owned())));
             }
-            selectors.mark_transient();
-            let result = base.cast_columns(&targets, &mut selectors).map_err(pyerr)?;
-            drop(targets);
-            drop(seen);
-            selectors.commit();
-            Ok(result)
-        })
+            scope.charge_persistent(1, actual.len() as u128, role).map_err(pyerr)?;
+            record_unique_column_key(&mut seen, pos, name.to_owned(), actual, "astype")?;
+            targets.push((actual.clone(), parse_cast_target(dtype.to_str()?)?));
+        }
+        self.edit_frame(FrameEdit::CastColumns(&targets), &mut scope)
     }
 }
 
 impl PyDataFrame {
+    pub(crate) fn edit_frame(&self, edit: FrameEdit<'_>, budget: &mut MemoryBudget) -> PyResult<Self> {
+        self.inner.edit(edit, budget).map(Self::from_live).map_err(service_pyerr)
+    }
+
     pub(crate) fn mode_frame_in_budget(df: &DataFrame, budget: &mut MemoryBudget) -> PyResult<PyDataFrame> {
         let mut cache: volas_core::SeededHashMap<volas_core::ColumnIdentity, Option<Column>> = Default::default();
         let mut winners = Vec::with_capacity(df.width());
@@ -600,13 +481,12 @@ impl PyDataFrame {
             if start == 0 && df.rows() == values.len() {
                 return top_positions_in(values, n, ascending, scope);
             }
-            let end = start + df.rows();
-            let (plan, slot) = volas_core::MaterializationPlan::single(
-                "top rows column", df.rows(), values.slice_buffer_kind(start, end, 0),
-            );
-            let mut admitted = plan.admit(scope).map_err(pyerr)?;
-            let visible = values.slice_admitted(start, end, &mut admitted, slot).map_err(pyerr)?;
-            admitted.finish();
+            let visible = crate::series_support::optional_gather_column_in(
+                values,
+                (start..start + df.rows()).map(Some),
+                "visible column values",
+                scope,
+            ).map_err(pyerr)?;
             top_positions_in(&visible, n, ascending, scope)
         })?;
         self.derive_rows_in(df, &RowSel::Positions(order), &mut budget)

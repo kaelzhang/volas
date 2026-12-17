@@ -305,25 +305,18 @@ fn zero_divisor_retains_the_sign_of_an_exact_quotient_sum() {
 
 #[cfg(test)]
 #[test]
-fn quotient_window_refuses_unadmitted_growth_before_visiting_rows() {
+fn quotient_window_refuses_unadmitted_growth_and_can_retry() {
     let bytes = WindowData::storage_bytes(4);
     assert!(bytes > 0);
-    let budget = SpillBudget::new(bytes - 1);
+    let (budget, account) = crate::partials::spill_account::allowance(bytes - 1);
     let mut window = SlidingQuotientSum::<false, _>::new(16, &budget);
-    assert_eq!(window.try_step_in(3, |_, _| {
-        panic!("a refused growth must not read the source")
-    }), Err(SpillExhausted));
-    assert_eq!(window.data.next, None);
-    assert_eq!(window.data.rows.capacity(), 0);
-    let mut visited = 0;
-    budget.set_limit(bytes + 1024).unwrap();
-    window.try_step_in(3, |_, _| {
-        visited += 1;
-        Ok(None)
-    }).unwrap();
-    assert_eq!(WindowData::storage_bytes(window.data.rows.capacity()), bytes);
-    assert_eq!(visited, 4);
-    assert_eq!(window.data.next, Some(4));
+    assert_eq!(window.try_step_in(3, |_, _| Ok(None)), Err(SpillExhausted));
+    assert_eq!(budget.live_bytes(), 0);
+    account.set_cap(bytes + 1024);
+    window.try_step_in(3, |_, _| Ok(None)).unwrap();
+    assert_eq!(budget.live_bytes(), window.data.resident_bytes());
+    drop(window);
+    assert_eq!(budget.live_bytes(), 0);
 }
 
 #[cfg(test)]

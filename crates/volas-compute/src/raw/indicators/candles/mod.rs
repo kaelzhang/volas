@@ -60,8 +60,8 @@ impl<'a> CandleMem<'a> {
         self.live = self.live.saturating_sub(bytes);
     }
 
-    fn with_resident(&self) -> AdmittedWorkspace {
-        self.workspace.with_resident(self.live)
+    fn workspace(&self) -> AdmittedWorkspace {
+        self.workspace.clone()
     }
 }
 
@@ -502,7 +502,7 @@ fn range_mean_for[const R: u8]::[R](
     mem.release(out_bytes);
     let mut ranges = mem.alloc::<f64>(n)?;
     ranges.extend((0..n).map(r));
-    let sma = kernels::sma_internal_pass(&ranges, p, &mem.with_resident())?;
+    let sma = kernels::sma_internal_pass(&ranges, p, &mem.workspace())?;
     let ranges_bytes = ranges.capacity() as u128 * size_of::<f64>() as u128;
     drop(ranges);
     mem.release(ranges_bytes);

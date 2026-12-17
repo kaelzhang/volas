@@ -48,7 +48,9 @@ def test_failed_refresh_keeps_a_lazy_slice_unrestored():
     middle = frame.iloc[2:6]
     middle.append(DataFrame({"close": [7, 2**53 + 1], "p": [2, 2]}, index=[6, 7]))
     before = pickle.dumps(middle)
-    assert middle.__reduce__()[1][0]["computed"][0]["state"] is None
+    state = middle.__reduce__()[1][0]
+    assert state["version"] == 9 and isinstance(state["continuation"], bytes)
+    assert middle.is_computed(name)
     with pytest.raises(ValueError, match="outside the float64-exact range"):
         middle.fulfill()
     assert pickle.dumps(middle) == before
@@ -59,7 +61,12 @@ def test_failed_lead_refresh_keeps_a_short_tail():
     frame = DataFrame({"close": [1, 2, 3, 4, 5]})
     frame[name]
     tail = frame.iloc[-1:]
-    assert tail.__reduce__()[1][0]["lead_rows"] > 0
+    state = tail.__reduce__()[1][0]
+    assert state["version"] == 9 and isinstance(state["continuation"], bytes)
+    # The 1-row tail still carries the lead rows needed to compute wma:3 on append.
+    probe = tail.copy()
+    probe.append(DataFrame({"close": [6]}, index=[5]))
+    assert probe[name].to_list() == [13 / 3, 16 / 3]
     tail.append(DataFrame({"close": [6, 2**53 + 1]}, index=[5, 6]))
     before = pickle.dumps(tail)
     with pytest.raises(ValueError, match="outside the float64-exact range"):

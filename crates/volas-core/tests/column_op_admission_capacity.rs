@@ -132,7 +132,12 @@ fn an_explicit_format_parses_into_one_exact_buffer_inside_its_admission() {
     }));
     let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Nanoseconds, format: Some("%Y/%m/%d"), tz: &Tz::Utc };
     let peak = cast_peak(&stamps, target);
-    assert_eq!(peak, (ROWS * 8) as u64 + volas_core::ValiditySpec::Bitmap { rows: ROWS }.bytes() as u64);
+    assert_eq!(
+        peak,
+        (ROWS * 8) as u64
+            + (ROWS.div_ceil(64) * 8) as u64
+            + (2 * volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES) as u64
+    );
     check("formatted str as datetime", peak, |budget| stamps.astype_in_budget(target, budget));
     let out = stamps.astype(target).unwrap();
     assert!([3, 5, 7].iter().all(|&i| !out.is_valid(i)) && out.is_valid(0));
@@ -150,7 +155,7 @@ fn a_replacement_counts_its_rows_then_admits_the_rewritten_column() {
             let hit = |i: usize| i % 3 == 1;
             let planned = col.plan_replace(hit, || Ok::<_, VolasError>(cell.clone())).unwrap().unwrap();
             let op = planned.op();
-            let peak = volas_core::ColumnOpPlan::for_columns(std::slice::from_ref(&col), op, op.role()).peak_bytes() as u64;
+            let peak = volas_core::column::ColumnOpPlan::for_columns(std::slice::from_ref(&col), op, op.role()).peak_bytes() as u64;
             check(&format!("{kind} replace (missing {missing})"), peak, |budget| {
                 col.plan_replace(hit, || Ok::<_, VolasError>(cell.clone())).unwrap().unwrap().run_in_budget(budget)
             });
@@ -207,10 +212,10 @@ fn an_ingested_epoch_of_every_width_collects_one_exact_buffer() {
     let single = Column::f32_with(vec![1.5, f32::NAN, 3.0], volas_core::Validity::from_valid_iter(3, [true, false, true]).unwrap()).unwrap();
     let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc };
     for (col, want) in [(narrow, [1_000_000_000, 2_000_000_000, 3_000_000_000]), (single, [1_500_000_000, i64::MIN, 3_000_000_000])] {
-        assert_eq!(cast_peak(&col, target), 3 * 8);
+        assert_eq!(cast_peak(&col, target), 3 * 8 + volas_core::BUFFER_OWNER_BYTES as u64);
         let (out, live) = measure_peak(|| col.astype(target).unwrap());
         assert!(out.equals(&Column::datetime_with(want.to_vec(), volas_core::Validity::from_valid_iter(3, want.map(|epoch| epoch != i64::MIN)).unwrap()).unwrap()), "{out:?}");
-        assert!(live <= 3 * 8 + 64, "{live}");
+        assert!(live <= 3 * 8 + volas_core::BUFFER_OWNER_BYTES as usize + 1024, "{live}");
     }
     // A datetime is shared back; a bool has no epoch: its cast is refused before any plan.
     let stamps = Column::datetime(vec![5]).unwrap();
@@ -243,7 +248,13 @@ fn an_ingestion_is_planned_from_the_input_dtype_before_the_input_exists() {
         assert_eq!(plan(Some(col.dtype()), ROWS).unwrap(), u128::from(cast_peak(col, target)), "{:?}", col.dtype());
     }
     // A dtype known only once the input is built is planned at one row each.
-    assert_eq!(plan(None, ROWS).unwrap(), (ROWS * 8) as u128 + volas_core::ValiditySpec::Bitmap { rows: ROWS }.bytes());
+    assert_eq!(
+        plan(None, ROWS).unwrap(),
+        (ROWS * 8) as u128
+            + (ROWS.div_ceil(64) * 8) as u128
+            + 2 * volas_core::BUFFER_OWNER_BYTES
+            + volas_core::VALIDITY_OWNER_BYTES
+    );
     let flags = Column::bool(vec![true; 4]);
     let (Err(VolasError::DType(planned)), Err(VolasError::DType(ran))) = (plan(Some(DType::Bool), usize::MAX), flags.astype(target)) else {
         panic!("a bool input is a dtype error");
@@ -285,7 +296,7 @@ fn unicode_extrema_admit_owned_text_and_typed_missing_values() {
     let text = "é".repeat(PAYLOAD / 2);
     let source = Column::str(vec![text.clone(), "🦋".into()]);
     let options = volas_core::ReductionOptions::default();
-    let cap = (PAYLOAD + 2 * size_of::<i64>()) as u64;
+    let cap = (PAYLOAD + 2 * size_of::<i64>()) as u64 + 2 * volas_core::BUFFER_OWNER_BYTES as u64;
     let mut tight = MemoryBudget::with_cap(Some(cap - 1));
     let (refused, _, allocated) = measure(|| source.reduce_extreme(false, options, &mut tight));
     assert!(matches!(refused, Err(VolasError::Memory(_))));
@@ -313,7 +324,7 @@ fn datetime_format_admits_the_output_and_its_live_scratch_together() {
     const PAYLOAD: usize = 1 << 20;
     let format = "é".repeat(PAYLOAD / 2);
     let source = Column::datetime(vec![0]).unwrap();
-    let output = PAYLOAD + 2 * size_of::<i64>();
+    let output = PAYLOAD + 2 * size_of::<i64>() + 2 * volas_core::BUFFER_OWNER_BYTES as usize;
     let lower_peak = output + PAYLOAD;
     let mut tight = MemoryBudget::with_cap(Some((lower_peak - 1) as u64));
     let (refused, _, allocated) = measure(|| source.dt_strftime(&format, &mut tight));
@@ -343,7 +354,7 @@ fn typed_epoch_units_reach_numeric_cast_and_decimal_text_conversion() {
         assert_eq!(unit.as_str(), spelling);
         let output = values.astype_in_budget(
             CastTarget::Datetime { unit },
-            &mut MemoryBudget::with_cap(Some(8)),
+            &mut MemoryBudget::with_cap(Some(8 + volas_core::BUFFER_OWNER_BYTES as u64)),
         ).unwrap();
         assert_eq!(output.as_datetime().unwrap(), [expected]);
         assert_eq!(epoch_text_to_ns("-2.0", unit).unwrap(), expected);

@@ -519,6 +519,7 @@ impl CommandSpec {
         self
     }
 
+    #[allow(dead_code)]
     pub(crate) fn output_dtype(&self) -> volas_core::DType {
         self.output_dtype
     }
@@ -543,6 +544,7 @@ impl CommandSpec {
         self
     }
 
+    #[allow(dead_code)]
     pub(crate) fn has_bounded_batch(&self) -> bool {
         self.bounded_batch
     }
@@ -558,6 +560,7 @@ impl CommandSpec {
     }
 
     /// Whether a batch output is exact from the trailing participating inputs.
+    #[allow(dead_code)]
     pub(crate) fn bounded_window(&self, args: &[ArgValue]) -> bool {
         use volas_compute::resume::MaKind;
 
@@ -572,10 +575,12 @@ impl CommandSpec {
                 && (self.emits_position() || self.uses_position_clock() || self.lookback_of(args) == 0))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn uses_position_clock(&self) -> bool {
         self.position_clock
     }
 
+    #[allow(dead_code)]
     pub(crate) fn read_slots_range(&self) -> std::ops::Range<usize> {
         match self.read_slots {
             Some((start, end)) => usize::from(start)..usize::from(end.get()),

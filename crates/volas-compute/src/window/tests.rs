@@ -37,7 +37,7 @@ trailing_fixture!(dev, WindowMetric::Dev);
 trailing_fixture!(var, WindowMetric::Var(ddof), ddof: usize);
 trailing_fixture!(std, WindowMetric::Std(ddof), ddof: usize);
 #[cfg(volas_test_work)]
-trailing_fixture!(quantile, WindowMetric::Quantile { q, interpolation }, q: f64, interpolation: QuantileInterpolation);
+trailing_fixture!(quantile, WindowMetric::Quantile { q, interpolation }, q: f64, interpolation: QuantileMethod);
 trailing_fixture!(rank, WindowMetric::Rank { method, ascending, pct }, method: RankMethod, ascending: bool, pct: bool);
 
 fn cov(data: &[f64], other: &[f64], window: usize, min: usize, ddof: usize) -> Values {
@@ -209,7 +209,7 @@ fn sliding_moments_match_direct_windows_bit_for_bit() {
             for min in [0, 1, 3, 20] {
                 if p == 0 || min > p {
                     let err: volas_core::VolasError = if p == 0 {
-                        WindowError::Window.into()
+                        volas_core::VolasError::Value("rolling window must be >= 1".into())
                     } else {
                         WindowError::MinPeriods.into()
                     };
@@ -298,7 +298,7 @@ complexity!(linear_cov_work, 20, |x, y, w| cov(x, y, w, 4, 1).unwrap());
 complexity!(linear_corr_work, 20, |x, y, w| corr(x, y, w, 4).unwrap());
 complexity!(logarithmic_dev_work, 160, |x, _, w| dev(x, w, 4).unwrap());
 complexity!(logarithmic_median_work, 160, |x, _, w| median(x, w, 4).unwrap());
-complexity!(logarithmic_quantile_work, 160, |x, _, w| quantile(x, w, 4, 0.95, QuantileInterpolation::Linear).unwrap());
+complexity!(logarithmic_quantile_work, 160, |x, _, w| quantile(x, w, 4, 0.95, QuantileMethod::Linear).unwrap());
 complexity!(logarithmic_rank_work, 160, |x, _, w| rank(x, w, 4, RankMethod::Average, true, true).unwrap());
 complexity!(logarithmic_mode_work, 160, |x, _, w| mode(x, w, 4).unwrap());
 

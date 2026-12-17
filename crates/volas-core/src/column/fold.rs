@@ -2,9 +2,7 @@
 
 use super::*;
 use crate::column::reduce::{classify, reduction_special, NumericFold, Reduction as NumericReduction, ReductionOptions, Row};
-use crate::{
-    AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, PlanSlot, SharingMode, ValiditySpec,
-};
+use crate::materialization::{AdmittedVec, AdmittedWorkspace};
 use super::groups::FoldStorage;
 
 pub(crate) fn same_fold_value(left: FoldValue<'_>, right: FoldValue<'_>) -> bool {
@@ -37,6 +35,13 @@ pub enum CombineOp {
 }
 
 impl CombineOp {
+    pub fn from_name(name: &str) -> Result<Self> {
+        [Self::Keep, Self::Replace, Self::Max, Self::Min, Self::Sum, Self::Count]
+            .into_iter()
+            .find(|op| op.name() == name)
+            .ok_or_else(|| VolasError::Value(format!("unknown aggregation {name:?}")))
+    }
+
     /// The aggregation support table, owned here once: `first` /
     /// `last` (`Keep` / `Replace`) take any dtype; `max` / `min` the four numeric
     /// dtypes and datetime; `sum` the four numeric dtypes only (a sum of instants is
@@ -65,8 +70,8 @@ impl CombineOp {
 
     /// The output dtype for a supported source dtype.
     #[doc(hidden)]
-    pub fn result_dtype(self, source_dtype: DType) -> DType {
-        if self == Self::Count { DType::I64 } else { source_dtype }
+    pub fn result_dtype(self, source: DType) -> DType {
+        if self == Self::Count { DType::I64 } else { source }
     }
 
     pub(super) fn numeric_reduction(self) -> Option<NumericReduction> {
@@ -199,12 +204,12 @@ impl Column {
         }
     }
 
-    pub(super) fn reduce_groups_admitted<'a>(
+    pub(super) fn reduce_groups_in<'a>(
         &self,
         op: CombineOp,
         options: ReductionOptions,
         groups: impl ExactSizeIterator<Item = &'a [usize]>,
-        output: FoldOutput<'_>,
+        output: FoldOutput,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Column, (usize, VolasError)> {
         let dtype = self.dtype();
@@ -273,36 +278,19 @@ impl FoldValue<'_> {
         }
     }
 
-    fn plan_output(self, dtype: DType, plan: &mut MaterializationPlan) -> PlanSlot {
-        let (validity, payload_bytes) = self.output_layout();
-        let kind = if dtype == DType::Utf8 {
-            BufferKind::StrColumn { rows: 1, spare_rows: 0, payload_bytes, spare_bytes: 0, validity }
-        } else {
-            BufferKind::FixedColumn { dtype, rows: 1, spare: 0, validity }
-        };
-        plan.push(kind, SharingMode::Owned, Lifetime::Persistent)
-    }
-
-    fn write_output(self, dtype: DType, admitted: &mut AdmittedPlan, slot: PlanSlot) -> Result<Column> {
-        let (validity, payload_bytes) = self.output_layout();
-        let capacity = FoldStorage { rows: 1, spare_rows: 0, payload_bytes, spare_bytes: 0, validity };
-        FoldOutput { capacity, admitted, slot }
-            .write(dtype, std::iter::once(Ok(self)))
-            .map_err(|(_, error)| error)
-    }
-
-    fn output_layout(self) -> (ValiditySpec, u128) {
-        let validity = if self.is_valid() { ValiditySpec::None } else { ValiditySpec::Bitmap { rows: 1 } };
-        (validity, self.text_bytes() as u128)
-    }
-
     fn materialize(self, dtype: DType, budget: &mut MemoryBudget) -> Result<Column> {
-        let mut plan = MaterializationPlan::new("column values", 1);
-        let slot = self.plan_output(dtype, &mut plan);
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let result = self.write_output(dtype, &mut admitted, slot)?;
-        admitted.finish();
+        let scope = budget.scope();
+        let workspace = scope.workspace("column values");
+        let capacity = FoldStorage {
+            rows: 1,
+            spare_rows: 0,
+            payload_bytes: self.text_bytes() as u128,
+            spare_bytes: 0,
+            has_nulls: !self.is_valid(),
+        };
+        let result = FoldOutput { capacity, workspace }
+            .write(dtype, std::iter::once(Ok(self)))
+            .map_err(|(_, error)| error)?;
         scope.commit();
         Ok(result)
     }
@@ -356,6 +344,7 @@ pub fn numeric_result<T>(dtype: DType, value: Scalar) -> Result<FoldCellValue<T>
 
 /// Participation and accumulator state before applying the output threshold.
 #[doc(hidden)]
+#[allow(clippy::large_enum_variant)]
 pub enum ColumnFold<T> {
     Count(i64),
     Numeric { dtype: DType, fold: NumericFold },
@@ -519,28 +508,34 @@ impl<T: AsRef<str>> FoldCellValue<T> {
     }
 }
 
-pub(super) struct FoldOutput<'a> {
+pub(super) struct FoldOutput {
     pub(super) capacity: FoldStorage,
-    pub(super) admitted: &'a mut AdmittedPlan,
-    pub(super) slot: PlanSlot,
+    pub(super) workspace: AdmittedWorkspace,
 }
 
-impl FoldOutput<'_> {
-    fn validity(&mut self, validity: ValiditySpec) -> Result<Validity> {
-        if let ValiditySpec::Bitmap { rows } = validity {
-            return self.admitted.alloc_validity_all_missing(self.slot, rows);
+impl FoldOutput {
+    fn alloc_validity_words(&self, len: usize) -> Result<Option<AdmittedVec<u64>>> {
+        if !self.capacity.has_nulls {
+            return Ok(None);
         }
-        Ok(Validity::dense())
+        let words_ws = self.workspace.with_role("validity words");
+        let count = crate::validity::words_for(len);
+        let mut words = words_ws.vec(count)?;
+        for _ in 0..count {
+            words.try_push(0u64, &words_ws)?;
+        }
+        Ok(Some(words))
     }
 
-    fn fixed<T>(&mut self) -> Result<(Vec<T>, Validity)> {
-        let FoldStorage { rows, validity, .. } = self.capacity;
-        let values = self.admitted.alloc_vec(self.slot, rows)?;
-        Ok((values, self.validity(validity)?))
+    fn finish_validity(&self, words: Option<AdmittedVec<u64>>, len: usize) -> Result<Validity> {
+        match words {
+            None => Ok(Validity::dense()),
+            Some(words) => Validity::from_admitted_words(words, len, &self.workspace.with_role("validity words")),
+        }
     }
 
     fn write<'a>(
-        mut self,
+        self,
         dtype: DType,
         cells: impl ExactSizeIterator<Item = Result<FoldValue<'a>>>,
     ) -> std::result::Result<Column, (usize, VolasError)> {
@@ -551,7 +546,8 @@ impl FoldOutput<'_> {
                     FoldValue::Missing => None,
                     _ => unreachable!("fold result has the planned dtype"),
                 })?;
-                Column { data: ColumnValues::$variant(Buffer::from_vec(values)), validity }
+                let buffer = Buffer::from_admitted(values, &self.workspace).map_err(|error| (0, error))?;
+                Column { data: ColumnValues::$variant(buffer), validity }
             }};
         }
 
@@ -565,12 +561,17 @@ impl FoldOutput<'_> {
             DType::Utf8 => {
                 let FoldStorage { rows, spare_rows, payload_bytes, spare_bytes, .. } = self.capacity;
                 let capacity_error = |_| (0, crate::materialization::capacity_overflow("string bytes"));
-                let mut builder = self.admitted.alloc_str_builder(
-                    self.slot, rows, spare_rows,
-                    usize::try_from(payload_bytes).map_err(capacity_error)?,
-                    usize::try_from(spare_bytes).map_err(capacity_error)?,
-                ).map_err(|error| (0, error))?;
-                let mut validity = self.validity(self.capacity.validity).map_err(|error| (0, error))?;
+                let total_rows = rows.checked_add(spare_rows).and_then(|n| n.checked_add(1))
+                    .ok_or_else(|| (0, crate::materialization::capacity_overflow("string offsets")))?;
+                let total_bytes = payload_bytes.checked_add(spare_bytes)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| capacity_error(()))?;
+                let off_ws = self.workspace.with_role("string offsets");
+                let data_ws = self.workspace.with_role("string bytes");
+                let mut offsets = off_ws.vec::<i64>(total_rows).map_err(|error| (0, error))?;
+                offsets.try_push(0, &off_ws).map_err(|error| (0, error))?;
+                let mut data = data_ws.vec::<u8>(total_bytes).map_err(|error| (0, error))?;
+                let mut words = self.alloc_validity_words(rows).map_err(|error| (0, error))?;
                 for (row, result) in cells.enumerate() {
                     let value = result.map_err(|error| (row, error))?;
                     let text = match value {
@@ -578,26 +579,42 @@ impl FoldOutput<'_> {
                         FoldValue::Missing => "",
                         _ => unreachable!("string fold result has the planned dtype"),
                     };
-                    builder.push(text);
-                    validity.set_in_bounds(row, rows, value.is_valid());
+                    data.try_extend_from_slice(text.as_bytes(), &data_ws).map_err(|error| (row, error))?;
+                    let offset = i64::try_from(data.len())
+                        .map_err(|_| (row, crate::materialization::capacity_overflow("string offsets")))?;
+                    offsets.try_push(offset, &off_ws).map_err(|error| (row, error))?;
+                    if value.is_valid() {
+                        if let Some(words) = words.as_mut() {
+                            words.as_mut_slice()[row / 64] |= 1u64 << (row % 64);
+                        }
+                    }
                 }
-                Column { data: ColumnValues::Str(builder.finish()), validity }
+                let validity = self.finish_validity(words, rows).map_err(|error| (0, error))?;
+                let strbuf = StrBuffer::from_admitted_parts(offsets, data, &self.workspace)
+                    .map_err(|error| (0, error))?;
+                Column { data: ColumnValues::Str(strbuf), validity }
             }
         })
     }
 
-    fn write_fixed<'a, T: Default>(
-        &mut self,
+    fn write_fixed<'a, T: Default + crate::Element>(
+        &self,
         cells: impl ExactSizeIterator<Item = Result<FoldValue<'a>>>,
         project: impl Fn(FoldValue<'a>) -> Option<T>,
-    ) -> std::result::Result<(Vec<T>, Validity), (usize, VolasError)> {
+    ) -> std::result::Result<(AdmittedVec<T>, Validity), (usize, VolasError)> {
         let len = cells.len();
-        let (mut values, mut validity) = self.fixed().map_err(|error| (0, error))?;
+        let mut values = self.workspace.vec::<T>(self.capacity.rows).map_err(|error| (0, error))?;
+        let mut words = self.alloc_validity_words(len).map_err(|error| (0, error))?;
         for (row, cell) in cells.enumerate() {
             let value = project(cell.map_err(|error| (row, error))?);
-            validity.set_in_bounds(row, len, value.is_some());
-            values.push(value.unwrap_or_default());
+            if value.is_some() {
+                if let Some(words) = words.as_mut() {
+                    words.as_mut_slice()[row / 64] |= 1u64 << (row % 64);
+                }
+            }
+            values.try_push(value.unwrap_or_default(), &self.workspace).map_err(|error| (row, error))?;
         }
+        let validity = self.finish_validity(words, len).map_err(|error| (0, error))?;
         Ok((values, validity))
     }
 

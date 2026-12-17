@@ -269,8 +269,8 @@ impl VolatilityCodec {
     }
 
     fn validate_periods(self) -> Result<()> {
-        crate::admission::validate_period(self.atr_period)?;
-        if self.channel() { crate::admission::validate_period(self.ema_period)?; }
+        crate::resume::params::validate_period(self.atr_period)?;
+        if self.channel() { crate::resume::params::validate_period(self.ema_period)?; }
         Ok(())
     }
 

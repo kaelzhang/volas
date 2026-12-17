@@ -1,4 +1,5 @@
 //! Mirrored circular tails for the two committed endpoints and one trial row.
+#![allow(dead_code)]
 
 use volas_core::materialization::capacity_overflow;
 use volas_core::materialization::state::StateReservation;
@@ -36,16 +37,16 @@ fn vec_bytes<T>(values: &Vec<T>) -> u128 {
 
 /// Endpoint selector matching the two committed projections of a continuation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RingRow {
+pub(crate) enum RingRow {
     Last,
     Previous,
 }
 
-pub type RingEncode = for<'a> fn(RingSnapshot<'a>, &mut [f64]) -> Result<()>;
+pub(crate) type RingEncode = for<'a> fn(RingSnapshot<'a>, &mut [f64]) -> Result<()>;
 
 /// Storage for a node with equally sized tails in its first `slots` operands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RingLayout {
+pub(crate) struct RingLayout {
     pub reach: usize,
     pub slots: u8,
     pub kernel_words: usize,
@@ -102,7 +103,7 @@ impl RingLayout {
 
 /// Chronological values and their validity, borrowed from a snapshot or a live ring.
 #[derive(Clone, Copy)]
-pub struct RingTail<'a> {
+pub(crate) struct RingTail<'a> {
     values: &'a [f64],
     validity: TailValidity<'a>,
 }
@@ -159,7 +160,7 @@ fn set_bit(words: &mut [u32], at: usize, present: bool) {
     record_traffic(1, 1);
 }
 
-pub struct RingOperands<'a> {
+pub(crate) struct RingOperands<'a> {
     pub tails: [Option<RingTail<'a>>; 8],
     pub positions: &'a [f64],
     pub prev_kernel: &'a [f64],
@@ -169,7 +170,7 @@ pub struct RingOperands<'a> {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct RingSeed<'a> {
+pub(crate) struct RingSeed<'a> {
     pub tails: [Option<RingTail<'a>>; 8],
     pub positions: &'a [f64],
     pub kernel: &'a [f64],
@@ -434,7 +435,7 @@ impl Node {
 }
 
 /// A read-only node of one committed endpoint.
-pub struct RingNode<'a> {
+pub(crate) struct RingNode<'a> {
     pub layout: RingLayout,
     pub tails: [Option<RingTail<'a>>; 8],
     pub positions: &'a [f64],
@@ -445,7 +446,7 @@ pub struct RingNode<'a> {
 
 /// The logical, oldest-first spans presented to the canonical encoder.
 #[derive(Clone, Copy)]
-pub struct RingSnapshot<'a> {
+pub(crate) struct RingSnapshot<'a> {
     buffer: &'a RingBuffer,
     row: RingRow,
 }
@@ -469,7 +470,7 @@ impl<'a> RingSnapshot<'a> {
     }
 }
 
-pub struct RingBuffer {
+pub(crate) struct RingBuffer {
     nodes: Vec<Node>,
     words: Vec<f64>,
     validity: Vec<u32>,
@@ -582,7 +583,7 @@ impl RingBuffer {
 }
 
 /// The private staging of a single rolling row.
-pub struct RingStep<'a> {
+pub(crate) struct RingStep<'a> {
     buffer: &'a mut RingBuffer,
     row: RingRow,
     next_snapshot_words: usize,
@@ -853,3 +854,6 @@ impl RingCapacity {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

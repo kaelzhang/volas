@@ -142,9 +142,9 @@ pub fn parse_freq_ns(spec: &str) -> Result<i64> {
         "h" | "H" => 3_600 * NS_PER_SEC,
         "min" | "T" | "m" => 60 * NS_PER_SEC,
         "s" | "S" => NS_PER_SEC,
-        "ms" => 1_000_000,
-        "us" => 1_000,
-        "ns" => 1,
+        "ms" => EpochUnit::Milliseconds.scale() as i64,
+        "us" => EpochUnit::Microseconds.scale() as i64,
+        "ns" => EpochUnit::Nanoseconds.scale() as i64,
         _ => {
             return Err(VolasError::Value(format!(
                 "invalid frequency {spec:?} (use D/h/min/s/ms/us/ns with an optional multiple)"

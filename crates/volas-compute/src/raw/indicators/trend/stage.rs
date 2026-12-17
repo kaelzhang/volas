@@ -569,7 +569,7 @@ impl RecursiveKind {
                     v
                 }
             };
-            return rows.try_scatter(data.len(), values, &workspace.with_resident(rows.allocated_bytes()));
+            return rows.try_scatter(data.len(), values, workspace);
         }
         // Preserve the raw kernel's NaN warm-up prefix without a second output
         // allocation for a kernel that skips such a prefix itself.
@@ -579,17 +579,17 @@ impl RecursiveKind {
             }
         }
         let gathered = rows.try_gather(data, workspace)?;
-        let gathered_bytes = match &gathered {
+        let _gathered_bytes = match &gathered {
             std::borrow::Cow::Borrowed(_) => 0,
             std::borrow::Cow::Owned(v) => v.capacity() as u128 * 8,
         };
         let values = self.compute_in(
             &gathered,
             p,
-            &workspace.with_resident(rows.allocated_bytes() + gathered_bytes),
+            workspace,
         )?;
         drop(gathered);
-        rows.try_scatter(data.len(), values, &workspace.with_resident(rows.allocated_bytes()))
+        rows.try_scatter(data.len(), values, workspace)
     }
 }
 
@@ -600,16 +600,11 @@ mod nonfinite_tests {
     #[test]
     fn stage_inputs_preserve_infinity_and_nan_in_batch_and_step() {
         use crate::resume::{IndicatorCodec, IndicatorKernel};
-        use volas_core::{Column, MaterializationPlan, MemoryBudget};
+        use volas_core::{Column, MemoryBudget};
         use crate::{Clock, IndicatorOptions};
 
         let mut budget = MemoryBudget::host_default();
-        let mut plan = MaterializationPlan::new("EMA continuation test", 8);
-        let slot = plan.push_workspace(0, 65536);
-        let mut _s = budget.scope();
-        let mut admitted = plan.admit(&mut _s).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish(); _s.commit();
+        let workspace = budget.workspace("EMA continuation test");
         let options = IndicatorOptions::default();
         let kernels = [IndicatorKernel::MovingAverage(MaStage::new(3, 1).unwrap()),
             IndicatorKernel::Smoothing(SmoothingCodec::ema(3))];

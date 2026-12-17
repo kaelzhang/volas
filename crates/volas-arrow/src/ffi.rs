@@ -14,32 +14,29 @@ use volas_core::{Column, MemoryBudget, Result, TextCastPrice, VolasError};
 use crate::align::{present, View};
 use crate::arrow_error;
 use crate::schema::ColumnSchema;
-use crate::import::{materialize_column, ImportBudget, Imported};
-use crate::{BudgetImportOptions, ImportOptions};
+use crate::import::{materialize_column, ImportOptions, Imported};
 
-/// A column as the two owned Arrow C-Data structs (array + schema). The data buffer is
-/// shared (no copy) — the structs carry a release callback that drops the keep-alive.
-pub fn column_to_c_data(col: &Column) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
-    export_data(crate::export::column_to_data(col)?)
+pub(crate) mod exports;
+
+/// Export owned C Data handles with the standalone host budget.
+pub fn column_to_c_data(column: &Column) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
+    column_to_c_data_in(column, &mut MemoryBudget::host_default())
 }
 
-#[doc(hidden)]
-pub fn column_to_c_data_with_bitmaps(
-    col: &Column, bitmaps: [Option<Vec<u64>>; 2],
+/// Export owned C Data handles whose allocations stay funded through release.
+pub fn column_to_c_data_in(
+    column: &Column, budget: &mut MemoryBudget,
 ) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
-    export_data(crate::export::column_to_data_with_bitmaps(col, bitmaps)?)
-}
-
-fn export_data(data: ArrayData) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
-    let schema = FFI_ArrowSchema::try_from(&Field::new("", data.data_type().clone(), true))
-        .map_err(arrow_error)?;
-    Ok((FFI_ArrowArray::new(&data), schema))
+    crate::export::export_column(column, budget)
 }
 
 /// Just the C-Data schema for a column (the `__arrow_c_schema__` half).
 pub fn column_to_c_schema(col: &Column) -> Result<FFI_ArrowSchema> {
-    FFI_ArrowSchema::try_from(&Field::new("", crate::export::arrow_type(col.dtype()), true))
-        .map_err(arrow_error)
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
+    let schema = exports::funded_schema(&Field::new("", crate::export::arrow_type(col.dtype()), true), &mut scope)?;
+    scope.commit();
+    Ok(schema)
 }
 
 /// Static layout properties for an admitted Arrow C-Data format string.
@@ -577,8 +574,7 @@ pub(crate) unsafe fn column_from_c_capsules_with(
 
 /// An Arrow array taken out of the two PyCapsule payload pointers of the
 /// `__arrow_c_array__` protocol and admitted, nothing of it materialized yet. Arrow
-/// data is immutable. [`crate::column_import_budget`] quotes the storage and
-/// alignment copies, and [`ArrowInput::text_cast_price`] prices a cast to text.
+/// data is immutable while a consumer reads it or holds a borrowed view.
 pub struct ArrowInput {
     imported: Imported,
     schema: ColumnSchema,
@@ -596,8 +592,7 @@ impl ArrowInput {
     /// (named `"arrow_array"` / `"arrow_schema"`), not yet consumed. For `copy=false`,
     /// all producer aliases must remain immutable for the borrow lifetime.
     pub unsafe fn from_c_capsules(
-        array: *mut c_void,
-        schema: *const c_void,
+        array: *mut std::ffi::c_void, schema: *const std::ffi::c_void,
     ) -> Result<Self> {
         let (array, schema) = (
             array.cast::<FFI_ArrowArray>(),
@@ -640,7 +635,7 @@ impl ArrowInput {
     }
 
     /// Read unsigned comparison probes without applying the signed storage bound.
-    pub fn uint64_probes(&self) -> impl Iterator<Item = Result<Option<u64>>> + '_ {
+    pub(crate) fn uint64_probes(&self) -> impl Iterator<Item = Result<Option<u64>>> + '_ {
         let data = self.imported.data();
         (0..data.len()).map(move |row| {
             if !self.schema.is_uint64() {
@@ -666,22 +661,7 @@ impl ArrowInput {
 
     /// Import the array, under the crate's ownership contract for `options.copy`.
     pub fn into_column(self, options: ImportOptions) -> Result<Column> {
-        materialize_column(
-            self.imported,
-            options.data_options(),
-            ImportBudget::Standalone(options.max_bytes),
-        )
-    }
-
-    /// Import the array under the crate's ownership contract for `options.copy`,
-    /// charging directly against `budget` and reporting its real cap.
-    pub fn into_column_in_budget(
-        self,
-        options: BudgetImportOptions,
-        budget: &mut MemoryBudget,
-        role: &'static str,
-    ) -> Result<Column> {
-        crate::import::import_column_inputs([self], options, budget, role)
+        materialize_column(self.imported, options)
     }
 }
 
@@ -871,17 +851,15 @@ unsafe fn check_schema_fields(s: &RawSchema, kind: SchemaKind) -> Result<()> {
 }
 
 /// Owned field, name and directory capacity needed for a validated stream schema.
-pub(crate) fn stream_schema_storage(schema: &FFI_ArrowSchema) -> (u128, u128) {
+pub(crate) fn stream_schema_storage(schema: &FFI_ArrowSchema) -> u128 {
     let width = schema.children().count() as u128;
     let names = schema.children().map(|child| child.name().map_or(0, str::len) as u128).sum::<u128>();
     let type_bytes = schema.children().map(schema_type_storage).sum::<u128>();
     let header = 2 * size_of::<usize>() as u128;
-    let schema_live = if width == 0 { 0 } else {
+    if width == 0 { 0 } else {
         header + width * (size_of::<Field>() as u128 + header + size_of::<arrow_schema::FieldRef>() as u128)
             + names + type_bytes
-    };
-    let output_names = width * size_of::<String>() as u128 + names;
-    (schema_live, output_names)
+    }
 }
 
 fn schema_type_storage(schema: &FFI_ArrowSchema) -> u128 {

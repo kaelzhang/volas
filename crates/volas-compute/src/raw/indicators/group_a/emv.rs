@@ -40,7 +40,7 @@ pub fn emv_pass_with(
     let mut out = kernels::sma_internal_pass(
         &terms,
         n,
-        &workspace.with_resident(terms.capacity() as u128 * 8),
+        workspace,
     )?;
     drop(terms);
     if !finite && n != 0 {

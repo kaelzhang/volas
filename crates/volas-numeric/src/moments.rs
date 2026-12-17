@@ -4,12 +4,20 @@ use crate::exact::Center;
 use crate::ieee::{binade, is_moment_safe, BinaryScale, MOMENT_LOWEST};
 #[cfg(test)]
 use crate::ieee::shift;
-use crate::wide::{Wide, WideExpansion};
 use crate::partials::ordinary;
+use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
+mod dispersion;
+mod fixed;
+
+pub use dispersion::{try_dispersion, CertifiedMoments, Dispersion};
+pub use fixed::{
+    FixedNumerator, FixedPairMoments, FixedPowerSums, FixedVariance, FIXED_NUMERATOR_LIMBS,
+};
+
 /// Interpolation between adjacent ranks in a sorted sample.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QuantileMethod {
     Linear,
     Lower,
@@ -18,20 +26,29 @@ pub enum QuantileMethod {
     Nearest,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidQuantile;
+
+pub fn validate_quantile(q: f64) -> std::result::Result<(), InvalidQuantile> {
+    (0.0..=1.0).contains(&q).then_some(()).ok_or(InvalidQuantile)
+}
+
 impl QuantileMethod {
     /// Project a quantile from a nonempty, NaN-free sample ordered by
-    /// [`f64::total_cmp`]. Exact ranks preserve the sample's original bits.
+    /// [`f64::total_cmp`]. Validate `q` with [`validate_quantile`] before projecting.
+    /// Exact ranks preserve the sample's original bits.
     pub fn project_sorted(self, len: usize, q: f64, select: impl Fn(usize) -> f64) -> f64 {
+        if q == 1.0 { return select(len - 1); }
         let position = q * (len - 1) as f64;
-        let low = position.floor() as usize;
-        let high = position.ceil() as usize;
+        let low = (position.floor() as usize).min(len - 1);
+        let high = (position.ceil() as usize).min(len - 1);
         if low == high {
             return select(low);
         }
         match self {
             Self::Lower => select(low),
             Self::Higher => select(high),
-            Self::Nearest => select(position.round_ties_even() as usize),
+            Self::Nearest => select((position.round_ties_even() as usize).min(high)),
             Self::Midpoint => crate::algebra::midpoint(select(low), select(high)),
             Self::Linear => {
                 let left = select(low);
@@ -70,66 +87,6 @@ pub fn sorted_median(sorted: &[f64]) -> f64 {
     }
 }
 
-/// Variance of the present values with `ddof` delta degrees of freedom: the
-/// squared deviations over `n - ddof`. Read out of range moments at their
-/// sample's binary scale and restore that scale after the division. Exact-sum
-/// recovery is bounded by `budget`.
-pub fn try_var_ddof(v: &[f64], ddof: usize, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
-    let (value, scale) = try_variance_at_scale(v, ddof, budget)?;
-    Ok(if scale == 1.0 { value } else { restore_product_scale(value, scale, scale) })
-}
-
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-fn try_squared_deviations(
-    xs: impl Iterator<Item = f64> + Clone, budget: &SpillBudget,
-) -> Result<f64, SpillExhausted> {
-    let center = Center::try_of(xs.clone(), budget)?;
-    Ok(xs.map(|x| {
-        let delta = center.deviation(x);
-        delta * delta
-    }).sum())
-}
-
-crate::fma_dispatch! {
-fn try_variance_iter(
-    xs: impl Iterator<Item = f64> + Clone, n: usize, ddof: usize, budget: &SpillBudget,
-) -> Result<(f64, f64), SpillExhausted> {
-    if n <= ddof {
-        return Ok((f64::NAN, 1.0));
-    }
-    let dof = (n - ddof) as f64;
-    let sum = try_squared_deviations(xs.clone(), budget)?;
-    if (MOMENT_LOWEST..=f64::MAX).contains(&sum) {
-        Ok((sum / dof, 1.0))
-    } else {
-        try_scaled_variance(xs, dof, budget)
-    }
-}
-}
-
-/// The variance of the sample divided by a power of two, and that power.
-/// The ordinary sum is read at scale 1. Otherwise normalize the same sample
-/// before computing its center or squaring any deviations.
-fn try_variance_at_scale(
-    v: &[f64], ddof: usize, budget: &SpillBudget,
-) -> Result<(f64, f64), SpillExhausted> {
-    if !v.iter().any(|x| x.is_nan()) {
-        return try_variance_iter(v.iter().copied(), v.len(), ddof, budget);
-    }
-    let xs = v.iter().copied().filter(|x| !x.is_nan());
-    let n = xs.clone().count();
-    try_variance_iter(xs, n, ddof, budget)
-}
-
-#[cold]
-#[inline(never)]
-fn try_scaled_variance(
-    xs: impl Iterator<Item = f64> + Clone, dof: f64, budget: &SpillBudget,
-) -> Result<(f64, f64), SpillExhausted> {
-    let scale = sample_scale(xs.clone());
-    Ok((try_squared_deviations(xs.map(|x| x / scale), budget)? / dof, scale))
-}
-
 /// The mean of the present values `v` in their order (pandas `mean`; NaN when there are
 /// none): `Σv / n`, and — where finite values carry the sum past the `f64` range
 /// although their mean is a number — a separate exponent carries each subtotal
@@ -157,47 +114,12 @@ fn mean_wide(v: &[f64]) -> f64 {
     crate::algebra::wide_ordered_mean(v.iter().copied(), v.len() as f64)
 }
 
-/// Standard deviation with `ddof` delta degrees of freedom: the root of [`try_var_ddof`],
-/// a number wherever the root fits `f64`, even if the variance does not.
-/// Exact-sum recovery is bounded by `budget`.
-pub fn try_std_ddof(v: &[f64], ddof: usize, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
-    let (root, scale) = try_std_at_scale(v, ddof, budget)?;
-    Ok(root * scale)
-}
-
-/// Standard error of the mean with the standard deviation's ordinary rounding.
-/// At the float range boundaries, apply the sample-size divisor before restoring scale.
-pub fn try_sem_ddof(v: &[f64], ddof: usize, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
-    let count = v.iter().filter(|x| !x.is_nan()).count();
-    let (root, scale) = try_std_at_scale(v, ddof, budget)?;
-    let divisor = (count as f64).sqrt();
-    let std = root * scale;
-    Ok(if std.is_normal() { std / divisor } else { (root / divisor) * scale })
-}
-
-fn try_std_at_scale(v: &[f64], ddof: usize, budget: &SpillBudget) -> Result<(f64, f64), SpillExhausted> {
-    let (value, scale) = try_variance_at_scale(v, ddof, budget)?;
-    Ok((value.sqrt(), scale))
-}
-
 /// The power of two used to normalize a sample before taking its moments.
 /// An all-zero sample has unit scale. An infinite input yields an infinite scale,
 /// so its normalized value is NaN.
 pub fn sample_scale(xs: impl Iterator<Item = f64>) -> f64 {
     let peak = xs.fold(0.0f64, |m, x| m.max(x.abs()));
     if peak == 0.0 { 1.0 } else { binade(peak) }
-}
-
-/// Restore the two binary scales of a product moment after division.
-fn restore_product_scale(value: f64, x: f64, y: f64) -> f64 {
-    let scale = x * y;
-    if scale.is_finite() && scale != 0.0 {
-        value * scale
-    } else {
-        // The exponents have the same sign here. Apply them without forming
-        // an out of range factor (which could turn a finite result into inf or 0).
-        value * x * y
-    }
 }
 
 /// Read a higher moment once its second moment is in the range that keeps
@@ -619,10 +541,10 @@ mod tests {
     use super::*;
 
     fn var_ddof(v: &[f64], ddof: usize) -> f64 {
-        try_var_ddof(v, ddof, &SpillBudget::new(1 << 20)).unwrap()
+        try_dispersion(v, ddof, Dispersion::Variance, &SpillBudget::new(1 << 20)).unwrap()
     }
     fn std_ddof(v: &[f64], ddof: usize) -> f64 {
-        try_std_ddof(v, ddof, &SpillBudget::new(1 << 20)).unwrap()
+        try_dispersion(v, ddof, Dispersion::StandardDeviation, &SpillBudget::new(1 << 20)).unwrap()
     }
     fn skew(v: &[f64]) -> f64 {
         try_skew(v, &SpillBudget::new(1 << 20)).unwrap()
@@ -661,6 +583,30 @@ mod tests {
     #[test]
     fn quantile_between_equal_infinities_is_infinite() {
         assert_eq!(sorted_quantile(&[f64::INFINITY, f64::INFINITY], 0.5), f64::INFINITY);
+    }
+
+    #[test]
+    fn quantile_validates_the_unit_interval_and_projects_from_sorted_ranks() {
+        for q in [-0.0, 0.0, 0.5, 1.0] {
+            assert_eq!(validate_quantile(q), Ok(()));
+        }
+        for q in [-f64::MIN_POSITIVE, 1.0_f64.next_up(), f64::NAN, f64::INFINITY] {
+            assert_eq!(validate_quantile(q), Err(InvalidQuantile));
+        }
+        let rows = [-0.0, 8.0, 20.0];
+        let select = |i| rows[i];
+        for (method, expected) in [
+            (QuantileMethod::Linear, 2.0),
+            (QuantileMethod::Lower, -0.0),
+            (QuantileMethod::Higher, 8.0),
+            (QuantileMethod::Midpoint, 4.0),
+            (QuantileMethod::Nearest, -0.0),
+        ] {
+            let actual = method.project_sorted(rows.len(), 0.125, select);
+            assert_eq!(actual.to_bits(), f64::to_bits(expected));
+        }
+        assert_eq!(QuantileMethod::Nearest.project_sorted(rows.len(), 0.25, select).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(QuantileMethod::Nearest.project_sorted(rows.len(), 0.75, select), 20.0);
     }
 
     fn nan() -> f64 {
@@ -717,7 +663,7 @@ mod tests {
         assert_eq!(Center::try_of([101.37; 20].into_iter(), &SpillBudget::new(1 << 20)).unwrap().deviation(101.37), 0.0);
         assert_eq!(Center::try_of([1.0, 2.0].into_iter(), &SpillBudget::new(1 << 20)).unwrap().deviation(1.5), 0.0);
         let flat = [101.37; 20];
-        let sem_of = |xs: &[f64]| std_ddof(xs, 1) / (xs.iter().filter(|x| !x.is_nan()).count() as f64).sqrt();
+        let sem_of = |xs: &[f64]| try_dispersion(xs, 1, Dispersion::StandardError, &SpillBudget::new(1 << 20)).unwrap();
         assert_eq!((var_ddof(&flat, 1), sem_of(&flat), skew(&flat), kurt(&flat)), (0.0, 0.0, 0.0, 0.0));
         assert_eq!(cov(&flat, &flat, 1), 0.0);
         assert!(corr(&flat, &flat).is_nan());
@@ -732,12 +678,11 @@ mod tests {
     fn moments_match_pandas() {
         // values cross-checked against pandas 3.0
         let v = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0];
-        let sem_of = |xs: &[f64]| std_ddof(xs, 1) / (xs.iter().filter(|x| !x.is_nan()).count() as f64).sqrt();
+        let sem_of = |xs: &[f64]| try_dispersion(xs, 1, Dispersion::StandardError, &SpillBudget::new(1 << 20)).unwrap();
         assert!(close(sem_of(&v), 0.755_928_946_018));
         assert!(close(skew(&v), 0.818_487_553_4));
         assert!(close(kurt(&v), 0.940_625));
-        // NaN is skipped before counting
-        assert!(close(sem_of(&[2.0, nan(), 4.0]), sem_of(&[2.0, 4.0])));
+        assert!(sem_of(&[2.0, nan(), 4.0]).is_nan());
         // too-few-values guards
         assert!(sem_of(&[5.0]).is_nan());
         assert!(skew(&[1.0, 2.0]).is_nan());
@@ -821,13 +766,13 @@ mod tests {
         let wide_gap: Vec<f64> = (-18..18).map(|k| shift(1.0, k * 54)).collect();
         let zero = SpillBudget::new(0);
         let ample = SpillBudget::new(1 << 20);
-        assert!(matches!(try_var_ddof(&wide_gap, 1, &zero), Err(SpillExhausted)));
-        assert!(matches!(try_std_ddof(&wide_gap, 1, &zero), Err(SpillExhausted)));
+        assert!(matches!(try_dispersion(&wide_gap, 1, Dispersion::Variance, &zero), Err(SpillExhausted)));
+        assert!(matches!(try_dispersion(&wide_gap, 1, Dispersion::StandardDeviation, &zero), Err(SpillExhausted)));
         assert!(matches!(try_kurt(&wide_gap, &zero), Err(SpillExhausted)));
         assert!(matches!(try_skew(&wide_gap, &zero), Err(SpillExhausted)));
         assert!(matches!(try_skew_present(&wide_gap, &zero), Err(SpillExhausted)));
-        assert_eq!(try_var_ddof(&wide_gap, 1, &ample).unwrap().to_bits(), var_ddof(&wide_gap, 1).to_bits());
-        assert_eq!(try_std_ddof(&wide_gap, 1, &ample).unwrap().to_bits(), std_ddof(&wide_gap, 1).to_bits());
+        assert_eq!(try_dispersion(&wide_gap, 1, Dispersion::Variance, &ample).unwrap().to_bits(), var_ddof(&wide_gap, 1).to_bits());
+        assert_eq!(try_dispersion(&wide_gap, 1, Dispersion::StandardDeviation, &ample).unwrap().to_bits(), std_ddof(&wide_gap, 1).to_bits());
         assert_eq!(try_kurt(&wide_gap, &ample).unwrap().to_bits(), kurt(&wide_gap).to_bits());
         assert_eq!(try_skew(&wide_gap, &ample).unwrap().to_bits(), skew(&wide_gap).to_bits());
         assert_eq!(try_skew_present(&wide_gap, &ample).unwrap().to_bits(), skew(&wide_gap).to_bits());
@@ -848,8 +793,6 @@ mod tests {
         let clean_x = [shift(1.0, 600), shift(2.0, 600), shift(5.0, 600), shift(9.0, 600)];
         let with_nan_y = [shift(9.0, 600), 1.0, shift(5.0, 600), shift(2.0, 600), shift(1.0, 600)];
         let clean_y = [shift(9.0, 600), shift(5.0, 600), shift(2.0, 600), shift(1.0, 600)];
-        assert_eq!(try_var_ddof(&with_nan_x, 1, &ample).unwrap().to_bits(), var_ddof(&clean_x, 1).to_bits());
-        assert_eq!(try_std_ddof(&with_nan_x, 1, &ample).unwrap().to_bits(), std_ddof(&clean_x, 1).to_bits());
         assert_eq!(try_skew(&with_nan_x, &ample).unwrap().to_bits(), skew(&clean_x).to_bits());
         assert_eq!(try_kurt(&with_nan_x, &ample).unwrap().to_bits(), kurt(&clean_x).to_bits());
         assert_eq!(try_cov(&with_nan_x, &with_nan_y, 1, &ample).unwrap().to_bits(), cov(&clean_x, &clean_y, 1).to_bits());

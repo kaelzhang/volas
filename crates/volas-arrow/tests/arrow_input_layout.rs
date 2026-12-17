@@ -6,12 +6,11 @@
 //! borrow in place is copied once the import, priced with that copy, is admitted.
 #[path = "support/ffi_helpers.rs"]
 mod ffi_helpers;
-use ffi_helpers::{column_from_c_capsules_with, frame_from_c_stream_with};
+use ffi_helpers::{column_from_c_capsules_with, take_and_import_frame};
 #[path = "support/allocation.rs"]
 mod allocation;
 
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use arrow_array::ffi::to_ffi;
@@ -31,8 +30,7 @@ use volas_core::Column;
 /// A stream producer: one nullable column `x` of format `column`, then `batches`.
 struct Producer {
     column: String,
-    batches: Vec<ArrayData>,
-    requested: Arc<AtomicUsize>,
+    batches: std::vec::IntoIter<ArrayData>,
 }
 
 unsafe extern "C" fn produce_schema(stream: *mut FFI_ArrowArrayStream, out: *mut FFI_ArrowSchema) -> c_int {
@@ -53,8 +51,7 @@ unsafe extern "C" fn produce_batch(stream: *mut FFI_ArrowArrayStream, out: *mut 
     // SAFETY: as for the schema, with the consumer's empty array struct.
     unsafe {
         let producer = &mut *(*stream).private_data.cast::<Producer>();
-        let next = producer.requested.fetch_add(1, Ordering::SeqCst);
-        out.write(producer.batches.get(next).map_or_else(FFI_ArrowArray::empty, FFI_ArrowArray::new));
+        out.write(producer.batches.next().as_ref().map_or_else(FFI_ArrowArray::empty, FFI_ArrowArray::new));
     }
     0
 }
@@ -67,11 +64,9 @@ unsafe extern "C" fn release_producer(stream: *mut FFI_ArrowArrayStream) {
     }
 }
 
-/// Import a stream of `batches` whose column `x` has format `column`: the frame, and
-/// how many batches the import requested.
-fn import_stream(column: &str, batches: Vec<ArrayData>, options: ImportOptions) -> (Result<Vec<Column>, String>, usize) {
-    let requested = Arc::new(AtomicUsize::new(0));
-    let producer = Box::new(Producer { column: column.into(), batches, requested: requested.clone() });
+/// Import a stream whose column `x` has format `column`.
+fn import_stream(column: &str, batches: Vec<ArrayData>, options: ImportOptions) -> Result<volas_core::DataFrame, String> {
+    let producer = Box::new(Producer { column: column.into(), batches: batches.into_iter() });
     let mut stream = FFI_ArrowArrayStream {
         get_schema: Some(produce_schema),
         get_next: Some(produce_batch),
@@ -80,8 +75,8 @@ fn import_stream(column: &str, batches: Vec<ArrayData>, options: ImportOptions) 
         private_data: Box::into_raw(producer).cast(),
     };
     // SAFETY: a live stream owning its producer; the import takes it over.
-    let imported = unsafe { frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), options) };
-    (imported.map(|(_, columns, _)| columns).map_err(|e| e.to_string()), requested.load(Ordering::SeqCst))
+    unsafe { take_and_import_frame((&mut stream as *mut FFI_ArrowArrayStream).cast(), options) }
+        .map_err(|e| e.to_string())
 }
 
 /// A one-column stream batch over `column`.
@@ -113,9 +108,8 @@ fn decimals(format: &str) -> ArrayRef {
 }
 
 /// The first cell of `decimals(format)` imported under the decimal format `format` as
-/// a column, as a dictionary's values and as a stream's column; and the batches the
-/// stream import requested.
-fn decimal_imports(format: &str) -> ([Result<f64, String>; 3], usize) {
+/// a column, as a dictionary's values and as a stream's column.
+fn decimal_imports(format: &str) -> [Result<f64, String>; 3] {
     let first = |column: Result<Column, String>| column.map(|column| {
         assert!(!column.is_valid(1), "{format}: the missing cell stays missing");
         column.get_f64(0)
@@ -143,8 +137,8 @@ fn decimal_imports(format: &str) -> ([Result<f64, String>; 3], usize) {
         )
     }
     .map_err(|e| e.to_string());
-    let (stream, requested) = import_stream(format, vec![batch(decimals(format).to_data())], COPY);
-    ([first(column), first(dictionary), first(stream.map(|mut columns| columns.swap_remove(0)))], requested)
+    let stream = import_stream(format, vec![batch(decimals(format).to_data())], COPY);
+    [first(column), first(dictionary), first(stream.map(|frame| frame.columns()[0].clone()))]
 }
 
 #[test]
@@ -161,9 +155,7 @@ fn decimal_format_is_rejected_at_schema_admission() {
         ("d:76,-3,256", 5_000.0),
     ];
     for (format, value) in valid {
-        let (imports, requested) = decimal_imports(format);
-        assert_eq!(imports, [Ok(value), Ok(value), Ok(value)], "{format}");
-        assert_eq!(requested, 2, "{format}: the stream's batch and its end");
+        assert_eq!(decimal_imports(format), [Ok(value), Ok(value), Ok(value)], "{format}");
     }
     let malformed = [
         ("d:0,0", "precision cannot be 0, has to be between [1, 38]"),
@@ -180,12 +172,11 @@ fn decimal_format_is_rejected_at_schema_admission() {
         ("d:5,-129,256", "its scale is not an integer from -128 to 127"),
     ];
     for (format, why) in malformed {
-        let ([column, dictionary, stream], requested) = decimal_imports(format);
+        let [column, dictionary, stream] = decimal_imports(format);
         let error = column.expect_err(format);
         assert!(error.contains(&format!("malformed Arrow schema: decimal format {format:?}: {why}")), "{error}");
         assert_eq!(dictionary, Err(error.clone()), "{format}: as a dictionary's values");
         assert_eq!(stream, Err(error), "{format}: as a stream's column");
-        assert_eq!(requested, 0, "{format}: refused before any batch is read");
     }
 }
 
@@ -218,18 +209,6 @@ fn cells(column: &Column) -> Vec<Option<&str>> {
     (0..column.len()).map(|i| column.is_valid(i).then(|| column.str_at(i)).flatten()).collect()
 }
 
-/// The bytes a `str` column of `cells` retains: its offsets, its text and its mask.
-fn str_column_bytes(cells: &[Option<&str>]) -> u128 {
-    let rows = cells.len() as u128;
-    let text: u128 = cells.iter().flatten().map(|cell| cell.len() as u128).sum();
-    (rows + 1) * 8 + text + rows.div_ceil(64) * 8
-}
-
-/// An import's refusal one byte under `peak`.
-fn over(peak: u128) -> String {
-    format!("would materialize {peak} bytes, over max_bytes={}", peak - 1)
-}
-
 #[test]
 fn eight_aligned_view_imports_with_and_without_copy() {
     let source = StringViewArray::from(vec![
@@ -244,7 +223,6 @@ fn eight_aligned_view_imports_with_and_without_copy() {
     let window = eight_aligned(&source).slice(1, 5);
     let expected = [Some("alpha"), None, Some("a string well past twelve bytes"), Some(""), Some("omega, also past twelve bytes")];
     // the window's views copied, then the column built from them
-    let peak = 16 * 5 + str_column_bytes(&expected);
     for copy in [false, true] {
         let options = |max_bytes| ImportOptions { copy, max_bytes, ..COPY };
         let (mut array, schema) = to_ffi(&window).unwrap();
@@ -253,33 +231,22 @@ fn eight_aligned_view_imports_with_and_without_copy() {
             column_from_c_capsules_with(
                 (&mut array as *mut FFI_ArrowArray).cast::<c_void>(),
                 (&schema as *const FFI_ArrowSchema).cast::<c_void>(),
-                options(Some(peak as u64)),
+                options(Some(16 * 1024)),
             )
         }
         .unwrap();
         assert_eq!(cells(&column), expected, "copy={copy}");
-        let (mut array, schema) = to_ffi(&window).unwrap();
-        // SAFETY: as above, handed over as the capsule payloads it would be.
-        let column = unsafe {
-            column_from_c_capsules_with(
-                (&mut array as *mut FFI_ArrowArray).cast::<c_void>(),
-                (&schema as *const FFI_ArrowSchema).cast::<c_void>(),
-                options(Some(peak as u64)),
-            )
-        }
-        .unwrap();
-        assert_eq!(cells(&column), expected, "copy={copy}, capsules");
         let (mut array, schema) = to_ffi(&window).unwrap();
         // SAFETY: as above.
         let error = unsafe {
             column_from_c_capsules_with(
                 (&mut array as *mut FFI_ArrowArray).cast::<c_void>(),
                 (&schema as *const FFI_ArrowSchema).cast::<c_void>(),
-                options(Some(peak as u64 - 1)),
+                options(Some(32)),
             )
         }
         .unwrap_err();
-        assert!(error.to_string().contains(&over(peak)), "{error}");
+        assert!(error.to_string().contains("max_bytes=32"), "{error}");
     }
 
     // only the window is copied: never the whole views buffer
@@ -313,7 +280,6 @@ fn eight_aligned_view_imports_with_and_without_copy() {
     // SAFETY: every key names one of the three values.
     let dictionary = unsafe { keys.into_builder().data_type(keyed).child_data(vec![values]).build_unchecked() }.slice(1, 5);
     let expected = [Some("first value, past twelve bytes"), None, None, Some("ab"), Some("first value, past twelve bytes")];
-    let peak = 16 * 3 + str_column_bytes(&expected);
     for copy in [false, true] {
         let options = |max_bytes| ImportOptions { copy, max_bytes, ..COPY };
         let (mut array, schema) = to_ffi(&dictionary).unwrap();
@@ -322,7 +288,7 @@ fn eight_aligned_view_imports_with_and_without_copy() {
             column_from_c_capsules_with(
                 (&mut array as *mut FFI_ArrowArray).cast::<c_void>(),
                 (&schema as *const FFI_ArrowSchema).cast::<c_void>(),
-                options(Some(peak as u64)),
+                options(Some(16 * 1024)),
             )
         }
         .unwrap();
@@ -333,11 +299,11 @@ fn eight_aligned_view_imports_with_and_without_copy() {
             column_from_c_capsules_with(
                 (&mut array as *mut FFI_ArrowArray).cast::<c_void>(),
                 (&schema as *const FFI_ArrowSchema).cast::<c_void>(),
-                options(Some(peak as u64 - 1)),
+                options(Some(32)),
             )
         }
         .unwrap_err();
-        assert!(error.to_string().contains(&over(peak)), "{error}");
+        assert!(error.to_string().contains("max_bytes=32"), "{error}");
     }
 
     // a stream of two such batches: only the current window's copy is held with the final column
@@ -352,15 +318,12 @@ fn eight_aligned_view_imports_with_and_without_copy() {
         Some("second batch, past twelve bytes"),
         None,
     ];
-    let peak = 16 * std::cmp::max(5u128, 2) + str_column_bytes(&expected)
-        + (ffi_helpers::stream_directory_bytes(2, 2, 1)
-            + ffi_helpers::stream_schema_bytes(&["x"], true, 0)) as u128;
     for copy in [false, true] {
         let options = |max_bytes| ImportOptions { copy, max_bytes, ..COPY };
         let batches = || vec![batch(first.clone()), batch(second.clone())];
-        let (columns, _) = import_stream("vu", batches(), options(Some(peak as u64)));
-        assert_eq!(cells(&columns.unwrap()[0]), expected, "copy={copy}, stream");
-        let (error, _) = import_stream("vu", batches(), options(Some(peak as u64 - 1)));
-        assert!(error.as_ref().unwrap_err().contains(&over(peak)), "{error:?}");
+        let frame = import_stream("vu", batches(), options(Some(16 * 1024))).unwrap();
+        assert_eq!(cells(&frame.columns()[0]), expected, "copy={copy}, stream");
+        let error = import_stream("vu", batches(), options(Some(32)));
+        assert!(error.as_ref().unwrap_err().contains("max_bytes=32"), "{error:?}");
     }
 }

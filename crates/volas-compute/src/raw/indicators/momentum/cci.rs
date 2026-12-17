@@ -40,7 +40,7 @@ pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bo
     if high.iter().chain(low).chain(close).any(|&x| x < 0.0) {
         settle_mixed_typical(&mut tp, bars);
     }
-    cci_slide(bars, &tp, period, &workspace.with_resident(tp.capacity() as u128 * 8))
+    cci_slide(bars, &tp, period, workspace)
 }
 }
 

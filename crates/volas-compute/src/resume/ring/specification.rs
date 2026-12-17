@@ -1,10 +1,14 @@
 //! Window kinds, extents, and storage layout.
+#![allow(dead_code)]
 
 use super::{
-    AdmittedWorkspace, Clock, COUNTS, DispersionMoments, FiniteComposition, IndicatorCursor,
-    ExactMath, Kama, Math, Numerator, PairMoments, PowerSums, Reduction, Result, Rolling, SUMMARY, Sample, Wide, WindowKind,
+    AdmittedWorkspace, Clock, COUNTS, FixedVariance, FiniteComposition, IndicatorCursor,
+    ExactMath, Kama, Math, Numerator, FixedPairMoments, FixedPowerSums, Reduction, Result, Rolling, SUMMARY, Sample, Wide, WindowKind,
     WindowSpec, Words, capacity_error, extrema, row_bytes, write_payload,
 };
+
+use super::checkpoint::{VARIANCE_WORDS, PAIR_MOMENT_WORDS, read_powers, write_powers,
+    write_variance, write_pair_moments};
 
 impl WindowSpec {
     pub(in crate::resume) fn new(period: usize, slots: usize, kind: WindowKind) -> Self {
@@ -58,7 +62,7 @@ impl WindowSpec {
     pub(super) fn auxiliary_offset(self) -> usize {
         let extra = match self.kind {
             WindowKind::Kama => Kama::WORDS,
-            kind if kind.has_dispersion_moments() => DispersionMoments::WORDS,
+            kind if kind.has_dispersion_moments() => VARIANCE_WORDS,
             _ => self.exact_width,
         };
         self.summary_words() + extra
@@ -68,8 +72,8 @@ impl WindowSpec {
         match self.kind {
             kind if kind.has_extrema_pair() => self.queue_words().saturating_mul(2),
             kind if kind.extreme_minimum().is_some() => self.queue_words(),
-            WindowKind::Reduction(Reduction::Skew) => PowerSums::word_len(false),
-            WindowKind::Reduction(Reduction::Kurt) => PowerSums::word_len(true),
+            WindowKind::Reduction(Reduction::Skew) => FixedPowerSums::encoded_len(false).div_ceil(4),
+            WindowKind::Reduction(Reduction::Kurt) => FixedPowerSums::encoded_len(true).div_ceil(4),
             WindowKind::Rolling(rolling) => rolling.words(),
             _ => 0,
         }
@@ -127,22 +131,22 @@ impl WindowSpec {
         }
         if let WindowKind::Reduction(reduction @ (Reduction::Skew | Reduction::Kurt)) = self.kind {
             let kurtosis = reduction == Reduction::Kurt;
-            let mut powers = if expired == old.len { PowerSums::default() } else {
+            let mut powers = if expired == old.len { FixedPowerSums::new(kurtosis) } else {
                 let at = |i| auxiliary[i];
-                PowerSums::read(Words { at: &at, start: 0, len: auxiliary.len() }, kurtosis)
+                read_powers(Words { at: &at, start: 0, len: auxiliary.len() }, kurtosis)
                     .expect("validated running powers")
             };
             if expired != old.len {
                 for i in 0..expired {
                     if let Some(value) = get(i).values[0].filter(|x| x.is_finite()) {
-                        powers.update(value, false, kurtosis);
+                        powers.update(value, false);
                     }
                 }
             }
             if let Some(value) = newest.values[0].filter(|x| x.is_finite()) {
-                powers.update(value, true, kurtosis);
+                powers.update(value, true);
             }
-            powers.write(auxiliary, kurtosis);
+            write_powers(&powers, auxiliary, kurtosis);
         }
         Ok(())
     }
@@ -205,9 +209,9 @@ impl WindowSpec {
 impl ExactMath {
     pub(super) fn borrowed_words(kind: WindowKind) -> usize {
         if kind.has_univariate_reduction() {
-            DispersionMoments::WORDS
+            VARIANCE_WORDS
         } else if kind.has_pair_reduction() {
-            PairMoments::WORDS
+            PAIR_MOMENT_WORDS
         } else {
             0
         }
@@ -216,8 +220,8 @@ impl ExactMath {
     pub(super) fn write_borrowed(&self, suffix: &mut [f64]) {
         if suffix.is_empty() { return; }
         match self {
-            Self::Dispersion(moments) => moments.write(suffix),
-            Self::Pair(moments) => moments.write(suffix),
+            Self::Dispersion(moments) => write_variance(moments, suffix),
+            Self::Pair(moments) => write_pair_moments(moments, suffix),
             _ => unreachable!("admitted moment suffix"),
         }
     }
@@ -229,9 +233,9 @@ impl ExactMath {
         } else if matches!(spec.kind, WindowKind::Kama) {
             Self::Kama(Kama::default())
         } else if spec.kind.has_dispersion_moments() || spec.kind.has_univariate_reduction() {
-            Self::Dispersion(DispersionMoments::default())
+            Self::Dispersion(FixedVariance::new())
         } else if spec.kind.has_pair_reduction() {
-            Self::Pair(PairMoments::default())
+            Self::Pair(FixedPairMoments::new())
         } else {
             Self::None
         }

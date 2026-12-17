@@ -698,7 +698,7 @@ fn arith_missing_scalar_preserves_result_dtype_and_plan_width() {
         rhs: Operand::Cell { cell: &na_f64, reflected: false }.shape(),
     };
     let action = plan_column_op(&i32_col, add_op);
-    assert_eq!(action.persistent_bytes(), Column::na_buffer_kind(DType::F64, 3).bytes());
+    assert_eq!(action.persistent_bytes(), crate::column::na_storage_bytes(DType::F64, 3));
     let add_out = i32_col
         .arith_in_budget(Operand::Cell { cell: &na_f64, reflected: false }, ArithOp::Bin(BinOp::Add), &mut budget)
         .unwrap();

@@ -1,13 +1,17 @@
 //! Validation proofs owned by Index. No caller can fabricate labels or an append
 //! plan; construction, contiguous derivation and append publish through this owner.
 use super::*;
-use crate::BufferKind;
 mod growth;
 pub use growth::{AppendMode, AppendPlan, AppendTail, IndexInput, RangeStep, Replacement, RowPlan};
 pub(crate) use growth::PreparedIndex;
 
 fn index_reservation_error(error: VolasError, rows: usize, role: &str) -> VolasError {
     match error {
+        VolasError::Memory(message)
+            if message.contains("memory budget") || message.contains("physical memory") =>
+        {
+            VolasError::Memory(message.replace("column growth", role))
+        }
         VolasError::Memory(_) => crate::materialization::reservation_error(rows, role),
         other => other,
     }
@@ -55,19 +59,11 @@ enum Labels<'a> {
     Str(StrCells<'a>),
 }
 
-/// Label source and exact storage for a validated selection.
-pub(crate) struct IndexTakeLayout<'a> {
-    name: &'a Option<String>,
-    rows: usize,
-    labels: IndexLabels<'a>,
-    str_payload: u128,
-}
-
 pub(super) enum IndexLabels<'a> {
     Range(RangeLabels),
     Int64(&'a [i64]),
-    Datetime(&'a [i64], &'a Tz),
-    Str(&'a StrBuffer),
+    Datetime(&'a [i64]),
+    Str,
 }
 
 impl IndexKind {
@@ -76,8 +72,8 @@ impl IndexKind {
             Self::Range { start, len } => IndexLabels::Range(RangeLabels::unit(*start, *len)),
             Self::IntRange(range) => IndexLabels::Range(*range),
             Self::Int64(values) => IndexLabels::Int64(values.as_slice()),
-            Self::Datetime(values, tz) => IndexLabels::Datetime(values.as_slice(), tz),
-            Self::Str(values) => IndexLabels::Str(values),
+            Self::Datetime(values, _) => IndexLabels::Datetime(values.as_slice()),
+            Self::Str(_) => IndexLabels::Str,
         }
     }
 
@@ -89,33 +85,19 @@ impl IndexKind {
     }
 }
 
-impl IndexTakeLayout<'_> {
-    pub(crate) fn buffer_kind(&self) -> BufferKind {
-        let rows = self.rows.saturating_add(usize::from(matches!(&self.labels, IndexLabels::Str(_))));
-        BufferKind::IndexStorage {
-            rows,
-            spare_rows: 0,
-            elem_bytes: size_of::<i64>(),
-            str_payload: self.str_payload,
-            str_spare: 0,
-        }
-    }
-}
-
 impl ValidatedSlice<'_> {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match &self.labels {
             Labels::Range { labels, .. } => labels.len(),
             Labels::Int64(v) | Labels::Datetime(v, _) => v.len(),
-            Labels::Str(v) => v.len(),
+            Labels::Str(s) => s.len(),
         }
     }
 
-    pub(super) fn to_index_admitted(
+    pub(super) fn to_index_workspace(
         &self,
         name: Option<String>,
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
+        workspace: &crate::materialization::AdmittedWorkspace,
     ) -> Result<Index> {
         let kind = match &self.labels {
             Labels::Range { labels, positional: true, .. } => {
@@ -124,21 +106,32 @@ impl ValidatedSlice<'_> {
             }
             Labels::Range { labels, positional: false, .. } => IndexKind::IntRange(*labels),
             Labels::Int64(v) => {
-                let mut out = admitted.alloc_vec::<i64>(slot, v.len())?;
-                out.extend_from_slice(v);
-                IndexKind::Int64(out.into())
+                let ws = workspace.with_role("integer index labels");
+                let mut out = ws.vec::<i64>(v.len())?;
+                out.try_extend_from_slice(v, &ws)?;
+                IndexKind::Int64(crate::Buffer::from_admitted(out, &ws)?)
             }
             Labels::Datetime(v, tz) => {
-                let mut out = admitted.alloc_vec::<i64>(slot, v.len())?;
-                out.extend_from_slice(v);
-                IndexKind::Datetime(out.into(), (*tz).clone())
+                let ws = workspace.with_role("datetime index labels");
+                let mut out = ws.vec::<i64>(v.len())?;
+                out.try_extend_from_slice(v, &ws)?;
+                IndexKind::Datetime(crate::Buffer::from_admitted(out, &ws)?, (*tz).clone())
             }
             Labels::Str(v) => {
-                let mut builder = admitted.alloc_str_builder(slot, v.len(), 0, v.byte_len(), 0)?;
+                let off_ws = workspace.with_role("string index labels");
+                let data_ws = workspace.with_role("string index labels");
+                let count = v.len().checked_add(1)
+                    .ok_or_else(|| crate::materialization::capacity_overflow("string index labels"))?;
+                let mut offsets = off_ws.vec::<i64>(count)?;
+                offsets.try_push(0, &off_ws)?;
+                let mut data = data_ws.vec::<u8>(v.byte_len())?;
                 for cell in v.iter() {
-                    builder.push(cell);
+                    data.try_extend_from_slice(cell.as_bytes(), &data_ws)?;
+                    let offset = i64::try_from(data.len())
+                        .map_err(|_| crate::materialization::capacity_overflow("string index labels"))?;
+                    offsets.try_push(offset, &off_ws)?;
                 }
-                IndexKind::Str(builder.finish())
+                IndexKind::Str(StrBuffer::from_admitted_parts(offsets, data, workspace)?)
             }
         };
         Ok(Index::from_validated(name, ValidatedLabels { kind, order: self.order }))
@@ -146,51 +139,28 @@ impl ValidatedSlice<'_> {
 }
 
 impl Index {
-    /// Exact [`crate::BufferKind`] for slicing `[start, end)` of this index.
-    #[inline]
-    #[doc(hidden)]
-    pub fn slice_buffer_kind(&self, start: usize, end: usize) -> crate::BufferKind {
-        let start = start.min(self.len());
-        let end = end.max(start).min(self.len());
-        match &self.kind {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => crate::BufferKind::IndexStorage {
-                rows: 0,
-                spare_rows: 0,
-                elem_bytes: 0,
-                str_payload: 0,
-                str_spare: 0,
-            },
-            IndexKind::Int64(_) | IndexKind::Datetime(_, _) => crate::BufferKind::IndexStorage {
-                rows: end - start,
-                spare_rows: 0,
-                elem_bytes: std::mem::size_of::<i64>(),
-                str_payload: 0,
-                str_spare: 0,
-            },
-            IndexKind::Str(v) => crate::BufferKind::IndexStorage {
-                rows: (end - start).saturating_add(1),
-                spare_rows: 0,
-                elem_bytes: std::mem::size_of::<i64>(),
-                str_payload: v.slice_payload_bytes(start, end),
-                str_spare: 0,
-            },
-        }
-    }
-
-    /// Fallible `[start, end)` slice redeemed from `admitted` under `slot`.
-    #[doc(hidden)]
-    pub fn try_slice_admitted(
+    pub(crate) fn try_slice_workspace(
         &self,
         start: usize,
         end: usize,
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
+        workspace: &crate::materialization::AdmittedWorkspace,
     ) -> Result<Index> {
+        let ws = workspace.with_role(self.growth_role());
         self.validated_slice(start, end)
-            .to_index_admitted(self.name.clone(), admitted, slot)
+            .to_index_workspace(self.name.clone(), &ws)
             .map_err(|error| index_reservation_error(
                 error, end.min(self.len()).saturating_sub(start), self.growth_role(),
             ))
+    }
+
+    pub(crate) fn try_slice_in(
+        &self,
+        start: usize,
+        end: usize,
+        scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<Index> {
+        let workspace = scope.workspace(self.growth_role());
+        self.try_slice_workspace(start, end, &workspace)
     }
 
     /// Fallible `[start, end)` slice admitted against `budget`.
@@ -201,15 +171,8 @@ impl Index {
         end: usize,
         budget: &mut crate::MemoryBudget,
     ) -> Result<Index> {
-        let start = start.min(self.len());
-        let end = end.max(start).min(self.len());
-        let (plan, slot) = crate::MaterializationPlan::single(
-            self.growth_role(), end - start, self.slice_buffer_kind(start, end),
-        );
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let index = self.try_slice_admitted(start, end, &mut admitted, slot)?;
-        admitted.finish();
+        let index = self.try_slice_in(start, end, &mut scope)?;
         scope.commit();
         Ok(index)
     }
@@ -278,69 +241,51 @@ impl Index {
         Ok(())
     }
 
-    /// Price the output for positions already known to satisfy this index's
-    /// bounds, uniqueness, and ordering rules.
-    pub(crate) fn take_layout(&self, positions: impl ExactSizeIterator<Item = usize>) -> IndexTakeLayout<'_> {
-        let mut layout = self.take_layout_for_count(positions.len());
-        if let IndexLabels::Str(values) = &layout.labels {
-            layout.str_payload = positions.map(|i| values.get(i).len() as u128).sum();
+    pub(crate) fn gather_funded(
+        &self, rows: impl ExactSizeIterator<Item = usize> + Clone, scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<Self> {
+        fn integers(
+            rows: impl ExactSizeIterator<Item = usize>, value: impl Fn(usize) -> i64,
+            scope: &mut crate::BudgetScope<'_>,
+        ) -> Result<crate::Buffer<i64>> {
+            let workspace = scope.workspace("selected index labels");
+            let mut labels = workspace.vec(rows.len())?;
+            for row in rows {
+                labels.try_push(value(row), &workspace)?;
+            }
+            crate::Buffer::from_admitted(labels, &workspace)
         }
-        layout
-    }
-
-    /// Price the fixed labels or string offsets before reading selected labels.
-    pub(crate) fn take_layout_for_count(&self, rows: usize) -> IndexTakeLayout<'_> {
-        IndexTakeLayout { name: &self.name, rows, labels: self.kind.labels(), str_payload: 0 }
-    }
-
-    /// Materialize the same positions that were used to price `layout`.
-    pub(crate) fn take_prepriced_admitted(
-        idx: &[usize],
-        layout: IndexTakeLayout<'_>,
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
-    ) -> Result<Index> {
-        let IndexTakeLayout { name, rows, labels, str_payload } = layout;
-        let (kind, order) = match labels {
-            IndexLabels::Range(range) => {
-                let mut labels = admitted
-                    .alloc_vec::<i64>(slot, rows)
-                    .map_err(|err| index_reservation_error(err, rows, "integer index labels"))?;
-                range.extend_at(&mut labels, idx.iter().copied());
-                let order = LabelOrder::of(labels.as_slice());
-                (IndexKind::Int64(labels.into()), order)
+        let kind = match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
+                let range = self.range_labels().expect("range kind");
+                IndexKind::Int64(integers(rows, |row| range.at(row), scope)?)
             }
-            IndexLabels::Int64(v) => {
-                let mut labels = admitted
-                    .alloc_vec::<i64>(slot, rows)
-                    .map_err(|err| index_reservation_error(err, rows, "integer index labels"))?;
-                labels.extend(idx.iter().map(|&i| v[i]));
-                let order = LabelOrder::of(labels.as_slice());
-                (IndexKind::Int64(labels.into()), order)
+            IndexKind::Int64(labels) => IndexKind::Int64(integers(rows, |row| labels[row], scope)?),
+            IndexKind::Datetime(labels, tz) => {
+                IndexKind::Datetime(integers(rows, |row| labels[row], scope)?, tz.clone())
             }
-            IndexLabels::Datetime(v, tz) => {
-                let mut labels = admitted
-                    .alloc_vec::<i64>(slot, rows)
-                    .map_err(|err| index_reservation_error(err, rows, "datetime index labels"))?;
-                labels.extend(idx.iter().map(|&i| v[i]));
-                let order = LabelOrder::ascending(labels.len());
-                (IndexKind::Datetime(labels.into(), tz.clone()), order)
-            }
-            IndexLabels::Str(values) => {
-                let payload = usize::try_from(str_payload)
-                    .map_err(|_| {
-                    crate::materialization::capacity_overflow("string index labels")
-                })?;
-                let mut builder = admitted.alloc_str_builder(slot, rows, 0, payload, 0)?;
-                for &i in idx {
-                    builder.push(values.get(i));
-                }
-                let taken = builder.finish();
-                let order = LabelOrder::of(&taken.cells());
-                (IndexKind::Str(taken), order)
+            IndexKind::Str(labels) => {
+                let cells = rows.clone().map(|row| labels.get(row));
+                let bytes = cells.clone().try_fold(0usize, |total, cell| total.checked_add(cell.len()))
+                    .ok_or_else(|| crate::materialization::capacity_overflow("index label bytes"))?;
+                IndexKind::Str(StrBuffer::build_in_budget(rows.len(), bytes, cells.map(Ok), scope)?)
             }
         };
-        Ok(Index::from_validated(name.clone(), ValidatedLabels { kind, order }))
+        Self::new_in_budget(self.name.clone(), kind, scope)
+    }
+
+    pub(crate) fn slice_funded(&self, start: usize, end: usize, scope: &mut crate::BudgetScope<'_>) -> Result<Self> {
+        if let Some(range) = self.range_labels() {
+            let labels = range.slice(start, end);
+            let (first, _, len) = labels.parts();
+            let kind = if matches!(self.kind, IndexKind::Range { .. }) {
+                IndexKind::Range { start: first, len }
+            } else {
+                IndexKind::IntRange(labels)
+            };
+            return Self::new_in_budget(self.name.clone(), kind, scope);
+        }
+        self.gather_funded(start..end, scope)
     }
 
     pub(super) fn take_validated(
@@ -349,14 +294,8 @@ impl Index {
         budget: &mut crate::MemoryBudget,
     ) -> Result<Index> {
         self.validate_take(idx, budget)?;
-        let role = self.growth_role();
-        budget.check_transient(idx.len(), self.take_layout_for_count(idx.len()).buffer_kind().bytes(), role)?;
-        let layout = self.take_layout(idx.iter().copied());
-        let (plan, slot) = crate::MaterializationPlan::single(role, idx.len(), layout.buffer_kind());
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let out = Self::take_prepriced_admitted(idx, layout, &mut admitted, slot)?;
-        admitted.finish();
+        let out = self.gather_funded(idx.iter().copied(), &mut scope)?;
         scope.commit();
         Ok(out)
     }

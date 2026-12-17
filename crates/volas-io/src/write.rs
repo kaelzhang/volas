@@ -7,8 +7,9 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use volas_core::datetime::{self, FractionalSeconds};
+use volas_core::materialization::{AdmittedVec, AdmittedWorkspace, AllocationOwner, BudgetScope};
 use volas_core::{
-    reserve_row_storage, reserve_rows, Column, ColumnView, DataFrame, Index, IndexKind,
+    reserve_row_storage, Column, ColumnView, DataFrame, Index, IndexKind,
     MemoryBudget, Result, VolasError,
 };
 
@@ -165,12 +166,19 @@ impl Default for WriteCsvOptions<'static> {
 /// fields are selected (`!opts.index` with zero columns), [`VolasError::Index`] if
 /// `opts.columns` contains an out-of-bounds position, or [`VolasError::Io`] on write failure.
 pub fn write_csv(
-    frame: &DataFrame,
-    writer: &mut dyn Write,
-    opts: &WriteCsvOptions<'_>,
+    frame: &DataFrame, writer: impl std::io::Write, opts: &WriteCsvOptions<'_>,
 ) -> Result<()> {
-    let mut workspace = CsvWorkspace::prepare(frame, opts, &MemoryBudget::host_default(), 0, false)?;
-    write_csv_rows(frame, writer, opts, &mut workspace, Path::new("<CSV stream>"))
+    write_csv_in(frame, writer, opts, &mut MemoryBudget::host_default())
+}
+
+pub fn write_csv_in(
+    frame: &DataFrame, writer: impl std::io::Write, opts: &WriteCsvOptions<'_>,
+    budget: &mut MemoryBudget,
+) -> Result<()> {
+    let mut writer = writer;
+    let mut scope = budget.scope();
+    let mut workspace = CsvWorkspace::prepare(frame, opts, &mut scope, false)?;
+    write_csv_rows(frame, &mut writer, opts, &mut workspace, Path::new("<CSV stream>"))
 }
 
 /// Stream `frame` as RFC-4180 CSV directly to `path` via a buffered file writer.
@@ -181,61 +189,50 @@ pub fn write_csv(
 /// fields are selected (`!opts.index` with zero columns), [`VolasError::Index`] if
 /// `opts.columns` contains an out-of-bounds position, or [`VolasError::Io`] if creating or
 /// writing `path` fails.
-pub fn write_csv_path(frame: &DataFrame, path: &Path, opts: &WriteCsvOptions<'_>) -> Result<()> {
-    opts.write_path_in_budget(frame, path, &MemoryBudget::host_default())
+pub fn write_csv_path(
+    frame: &DataFrame, path: &std::path::Path, opts: &WriteCsvOptions<'_>,
+) -> Result<()> {
+    write_csv_path_in(frame, path, opts, &mut MemoryBudget::host_default())
 }
 
-impl WriteCsvOptions<'_> {
-    /// Stream CSV to a path while the caller's selection and visible frame stay funded.
-    #[doc(hidden)]
-    pub fn write_path_in_budget(
-        &self,
-        frame: &DataFrame,
-        path: &Path,
-        budget: &MemoryBudget,
-    ) -> Result<()> {
-        let mut workspace = CsvWorkspace::prepare(frame, self, budget, FILE_BUFFER_BYTES, false)?;
-        let buffer = std::mem::take(&mut workspace.writer);
-        let file = File::create(path).map_err(|error| VolasError::io(&error, path))?;
-        let mut writer = CsvFileWriter { file, buffer };
-        write_csv_rows(frame, &mut writer, self, &mut workspace, path)?;
-        writer.flush().map_err(|error| VolasError::io(&error, path))
-    }
+pub fn write_csv_path_in(
+    frame: &DataFrame, path: &std::path::Path, opts: &WriteCsvOptions<'_>,
+    budget: &mut MemoryBudget,
+) -> Result<()> {
+    let mut scope = budget.scope();
+    let mut workspace = CsvWorkspace::prepare(frame, opts, &mut scope, false)?;
+    let (buffer, owner) = scope.workspace("CSV writer buffer").vec(FILE_BUFFER_BYTES)?.into_parts();
+    let file = File::create(path).map_err(|error| VolasError::io(&error, path))?;
+    let mut writer = CsvFileWriter { file, buffer, _owner: owner };
+    write_csv_rows(frame, &mut writer, opts, &mut workspace, path)?;
+    writer.flush().map_err(|error| VolasError::io(&error, path))
 }
 
 /// Serialize `frame` into a CSV `String` admitted against `budget`.
 pub fn frame_to_csv_string(
-    frame: &DataFrame,
-    opts: &WriteCsvOptions<'_>,
-    budget: &mut MemoryBudget,
+    frame: &DataFrame, opts: &WriteCsvOptions<'_>, budget: &mut MemoryBudget,
 ) -> Result<String> {
-    let mut workspace = CsvWorkspace::prepare(frame, opts, budget, 0, true)?;
-    let minimum = (frame.height() as u128)
-        .saturating_mul((workspace.precisions.len() + usize::from(opts.index)) as u128);
-    let mut out = String::new();
-    let initial = minimum.min(usize::MAX as u128) as usize;
-    if initial > 0 {
-        reserve_row_storage(initial, "CSV bytes", |n| out.try_reserve_exact(n))?;
+    let mut scope = budget.scope();
+    let mut workspace = CsvWorkspace::prepare(frame, opts, &mut scope, true)?;
+    let fields = workspace.precisions.len() + usize::from(opts.index);
+    let minimum = frame.height().checked_mul(fields)
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("CSV bytes"))?;
+    let output = scope.workspace("CSV bytes");
+    let mut writer = BudgetedStringWriter { bytes: output.vec(minimum)?, workspace: output, error: None };
+    let result = write_csv_rows(frame, &mut writer, opts, &mut workspace, Path::new("<CSV string>"));
+    if let Some(error) = writer.error {
+        return Err(error);
     }
-    let mut writer = BudgetedStringWriter {
-        out,
-        budget,
-        overhead: workspace.bytes,
-        error: None,
-    };
-    let res = write_csv_rows(frame, &mut writer, opts, &mut workspace, Path::new("<CSV string>"));
-    if let Some(err) = writer.error {
-        return Err(err);
-    }
-    res?;
-    let out = writer.out;
-    let bytes = out.capacity() as u128;
-    if bytes > 0 {
-        let mut scope = budget.scope();
-        scope.charge_persistent(frame.height(), bytes, "CSV bytes")?;
-        scope.commit();
-    }
-    Ok(out)
+    result?;
+    let (bytes, owner) = writer.bytes.into_parts();
+    let output = String::from_utf8(bytes).map_err(|_| VolasError::Value("non-UTF-8 CSV output".into()))?;
+    let capacity = owner.bytes();
+    drop(workspace);
+    drop(owner);
+    // The plain String leaves this writer with its capacity charged to the request.
+    scope.charge_persistent(frame.height(), capacity, "CSV bytes")?;
+    scope.commit();
+    Ok(output)
 }
 
 const FILE_BUFFER_BYTES: usize = 8 * 1024;
@@ -243,6 +240,7 @@ const FILE_BUFFER_BYTES: usize = 8 * 1024;
 struct CsvFileWriter {
     file: File,
     buffer: Vec<u8>,
+    _owner: AllocationOwner,
 }
 
 impl Write for CsvFileWriter {
@@ -267,20 +265,20 @@ impl Write for CsvFileWriter {
 }
 
 struct CsvWorkspace {
-    precisions: Vec<FractionalSeconds>,
+    precisions: AdmittedVec<FractionalSeconds>,
     field: String,
     rounded: String,
     index_format: Option<datetime::Strftime<'static>>,
-    writer: Vec<u8>,
-    bytes: u128,
+    _field_owner: AllocationOwner,
+    _rounded_owner: AllocationOwner,
+    _index_owner: Option<AllocationOwner>,
 }
 
 impl CsvWorkspace {
     fn prepare(
         frame: &DataFrame,
         opts: &WriteCsvOptions<'_>,
-        budget: &MemoryBudget,
-        writer_bytes: usize,
+        scope: &mut BudgetScope<'_>,
         string_output: bool,
     ) -> Result<Self> {
         validate_write_options(frame, opts)?;
@@ -318,17 +316,8 @@ impl CsvWorkspace {
                 }
             }
         }
-        let bytes = selected as u128 * size_of::<FractionalSeconds>() as u128
-            + field as u128 + rounded as u128 + index_tokens as u128;
-        let output = if string_output {
-            frame.height() as u128 * (selected + usize::from(opts.index)) as u128
-        } else {
-            writer_bytes as u128
-        };
-        let role = if string_output { "CSV bytes" } else { "CSV workspace" };
-        budget.check_transient(frame.height(), bytes.saturating_add(output), role)?;
-
-        let mut precisions = reserve_rows::<FractionalSeconds>(selected, "CSV column precisions")?;
+        let allocation = scope.workspace("CSV workspace");
+        let mut precisions = allocation.with_role("CSV column precisions").vec(selected)?;
         for k in 0..selected {
             let precision = match frame.columns()[pos_at(k)].view() {
                 ColumnView::Datetime(values, valid) => datetime_precision(
@@ -338,22 +327,35 @@ impl CsvWorkspace {
                 ),
                 _ => FractionalSeconds::Seconds,
             };
-            precisions.push(precision);
+            precisions.try_push(precision, &allocation)?;
         }
-        let mut field_buffer = String::new();
-        reserve_row_storage(field, "CSV field formatting", |n| field_buffer.try_reserve_exact(n))?;
-        let mut rounded_buffer = String::new();
-        reserve_row_storage(rounded, "CSV float rounding", |n| rounded_buffer.try_reserve_exact(n))?;
-        let index_format = if datetime_index {
-            let available = budget.workspace(role)
-                .sub_budget(frame.height(), bytes - index_tokens as u128 + output)?;
-            Some(datetime::Strftime::new_in_budget("%Y-%m-%d %H:%M:%S%.f%:z", &available)?)
+        let (field, field_owner) = formatting_buffer(field, scope, "CSV field formatting")?;
+        let (rounded, rounded_owner) = formatting_buffer(rounded, scope, "CSV float rounding")?;
+        let (index_format, index_owner) = if datetime_index {
+            let formatter = scope.workspace("CSV index format");
+            let format_budget = MemoryBudget::with_cap(Some(index_tokens));
+            let available = formatter.reserve(1, index_tokens as u128)?;
+            let format = datetime::Strftime::new_in_budget("%Y-%m-%d %H:%M:%S%.f%:z", &format_budget)?;
+            let owner = available.publish_from_scope(scope, index_tokens as u128)?;
+            (Some(format), Some(owner))
         } else {
-            None
+            (None, None)
         };
-        let writer = reserve_rows(writer_bytes, "CSV writer buffer")?;
-        Ok(Self { precisions, field: field_buffer, rounded: rounded_buffer, index_format, writer, bytes })
+        Ok(Self {
+            precisions, field, rounded, index_format,
+            _field_owner: field_owner, _rounded_owner: rounded_owner, _index_owner: index_owner,
+        })
     }
+}
+
+fn formatting_buffer(
+    capacity: usize, scope: &mut BudgetScope<'_>, role: &'static str,
+) -> Result<(String, AllocationOwner)> {
+    let reservation = scope.workspace(role).reserve(capacity, capacity as u128)?;
+    let mut buffer = String::new();
+    reserve_row_storage(capacity, role, |n| buffer.try_reserve_exact(n))?;
+    let owner = reservation.publish_from_scope(scope, buffer.capacity() as u128)?;
+    Ok((buffer, owner))
 }
 
 fn validate_write_options(frame: &DataFrame, opts: &WriteCsvOptions<'_>) -> Result<()> {
@@ -429,7 +431,7 @@ fn write_csv_rows(
                 row,
                 opts.na_rep,
                 opts.float_format,
-                workspace.precisions[k],
+                workspace.precisions.as_slice()[k],
                 &mut workspace.field,
                 &mut workspace.rounded,
             );
@@ -573,31 +575,19 @@ fn trim_fraction(s: &str) -> &str {
     }
 }
 
-struct BudgetedStringWriter<'a> {
-    out: String,
-    budget: &'a mut MemoryBudget,
-    overhead: u128,
+struct BudgetedStringWriter {
+    bytes: AdmittedVec<u8>,
+    workspace: AdmittedWorkspace,
     error: Option<VolasError>,
 }
 
-impl Write for BudgetedStringWriter<'_> {
+impl Write for BudgetedStringWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Ok(text) = std::str::from_utf8(buf) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "non-UTF-8 CSV output",
-            ));
-        };
-        let bytes = text.len();
-        if let Err(err) = self
-            .budget
-            .reserve_text(&mut self.out, bytes, self.overhead, "CSV bytes")
-        {
-            self.error = Some(err);
+        if let Err(error) = self.bytes.try_extend_from_slice(buf, &self.workspace) {
+            self.error = Some(error);
             return Err(io::Error::other("CSV budget exceeded"));
         }
-        self.out.push_str(text);
-        Ok(bytes)
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -717,25 +707,15 @@ mod tests {
     }
 
     #[test]
-    fn budgeted_string_writer_rejects_reallocation_peak_over_budget() {
+    fn csv_string_refuses_a_move_when_both_buffers_exceed_the_cap() {
+        let text = "a".repeat(60);
+        let frame = DataFrame::from_columns(vec!["x".into()], vec![Column::str(vec![text.clone()])], 1).unwrap();
+        let options = WriteCsvOptions { index: false, header: false, ..Default::default() };
         let mut budget = MemoryBudget::with_cap(Some(100));
-        let mut out = String::new();
-        out.try_reserve_exact(60).unwrap();
-        out.push_str(&"a".repeat(60));
-        let mut writer = BudgetedStringWriter {
-            out,
-            budget: &mut budget,
-            overhead: 0,
-            error: None,
-        };
-        // Writing 1 more byte needs 61 bytes, so reallocating from 60 -> >=61
-        // transiently holds 60 + 61 = 121 bytes, exceeding the 100-byte budget.
-        let err = writer.write(b"b");
-        assert!(err.is_err(), "expected reallocation peak to exceed budget");
-        assert!(
-            matches!(writer.error, Some(VolasError::Memory(_))),
-            "expected Memory error, got {:?}",
-            writer.error
-        );
+        let failure = frame_to_csv_string(&frame, &options, &mut budget);
+        assert!(matches!(failure, Err(VolasError::Memory(_))));
+        assert_eq!(budget.committed(), 0);
+        let output = frame_to_csv_string(&frame, &options, &mut MemoryBudget::with_cap(Some(128))).unwrap();
+        assert_eq!(output, format!("{text}\n"));
     }
 }

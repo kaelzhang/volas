@@ -72,7 +72,7 @@ def test_in_place_write_keeps_cached_values_and_window_declarations(path, scope,
         with pytest.raises(ValueError, match=r'call fulfill\(\)'):
             _write(frame, path)
     elif dependent and path != 'row-mask':
-        with pytest.raises(ValueError, match=r"cannot add column 'llv:2': .* uses the built-in command 'llv:2'"):
+        with pytest.raises(ValueError, match=r'cannot add column "llv:2": it shadows the built-in command "llv:2"'):
             _write(frame, path)
     else:
         _write(frame, path)
@@ -144,6 +144,6 @@ def test_a_cell_override_cannot_silently_rebind_a_recursive_cached_user():
     frame[base]
     frame[dependent]
     expected = {name: frame.exec(name) for name in frame.columns}
-    with pytest.raises(ValueError, match=r"cannot add column 'ma:2': .* uses the built-in command 'ma:2'"):
+    with pytest.raises(ValueError, match=r'cannot add column "ma:2": it shadows the built-in command "ma:2"'):
         frame.iat[0, 1] = 99.
     _check_round_trip(frame, expected, {base, dependent}, True)

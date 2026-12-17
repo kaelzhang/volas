@@ -7,10 +7,8 @@ mod moved_tests {
 
     #[test]
     fn zero_wide_moment_projects_to_zero_in_native_units() {
-        use crate::window::variance_from_moment;
-        use crate::wide::Wide;
-
-        let zero = variance_from_moment(Wide::of(0.0), 2, 1, 1, &|var, _| var.sqrt());
+        use crate::moments::{try_dispersion, Dispersion};
+        let zero = try_dispersion(&[-0.0, 0.0], 1, Dispersion::StandardDeviation, &crate::SpillBudget::new(0)).unwrap();
         assert_eq!(zero.to_bits(), 0.0_f64.to_bits());
     }
 
@@ -144,13 +142,13 @@ fn wide_ring_keeps_special_values_only_while_they_are_present() {
 }
 
 #[test]
-fn variance_read_passes_zero_when_the_moment_is_zero() {
-    use crate::wide::Wide;
-    let value = crate::window::variance_from_moment(Wide::of(0.0), 2, 1, 1, &|x, n| {
-        assert_eq!(n, 2);
-        x.sqrt()
-    });
-    assert_eq!(value.to_bits(), 0);
+fn variance_read_is_zero_for_a_constant_window() {
+    use crate::moments::Dispersion;
+    let budget = crate::SpillBudget::new(0);
+    let mut window = crate::window::UnanchoredVariance::with_budget(&budget);
+    window.try_advance(1, 2, 2, &|_| 7.125).unwrap();
+    let certified = window.try_certified().unwrap().unwrap();
+    assert_eq!(certified.project(1, Dispersion::StandardDeviation).unwrap().to_bits(), 0);
 }
 
 #[test]

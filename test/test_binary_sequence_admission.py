@@ -119,39 +119,29 @@ def test_read_csv_sequence_arguments_reject_binary_objects(tmp_path, bad):
 @pytest.mark.parametrize("bad", ALL_BINARY)
 def test_pickle_sequence_fields_reject_binary_objects(bad):
     empty_state = dict(DataFrame({}).__reduce_ex__(4)[1][0])
-    for field in ("names", "columns", "computed", "lead"):
-        state = dict(empty_state)
-        state[field] = bad
+    with pytest.raises(TypeError):
+        volas_rs._unpickle(dict(empty_state, columns=bad))
+
+    row_state = dict(DataFrame({"a": [1.0]}).iloc[0].__reduce_ex__(4)[1][0])
+    for field in ("names", "columns"):
         with pytest.raises(TypeError):
-            volas_rs._unpickle(state)
+            volas_rs._unpickle(dict(row_state, **{field: bad}))
 
     str_frame = DataFrame({"s": ["x", "y"]}, index=["i", "j"])
     str_state = dict(str_frame.__reduce_ex__(4)[1][0])
     bad_idx = dict(str_state, index=dict(str_state["index"], labels=bad))
     with pytest.raises(TypeError):
         volas_rs._unpickle(bad_idx)
-    bad_col = dict(str_state, columns=[("str", bad, None)])
+    bad_col = dict(str_state, columns=[("s", ("str", bad, None))])
     with pytest.raises(TypeError):
         volas_rs._unpickle(bad_col)
 
-    tf_frame = DataFrame(
-        {"close": [1.0, 2.0]},
-        index=np.array(["2024-01-01", "2024-01-02"], dtype="datetime64[ns]"),
-        time_frame="1d",
-    )
-    tf_state = dict(tf_frame.__reduce_ex__(4)[1][0])
-    bad_tf = dict(tf_state, time_frame=dict(tf_state["time_frame"], by_name=bad))
+    series_state = dict(str_frame["s"].__reduce_ex__(4)[1][0])
     with pytest.raises(TypeError):
-        volas_rs._unpickle(bad_tf)
-
-    win_frame = DataFrame({"close": [1.0, 2.0, 3.0]}, window=2, max_lookback=["ma:2"])
-    win_state = dict(win_frame.__reduce_ex__(4)[1][0])
-    bad_win = dict(win_state, window=dict(win_state["window"], declared=bad))
-    with pytest.raises(TypeError):
-        volas_rs._unpickle(bad_win)
+        volas_rs._unpickle(dict(series_state, column=("str", bad, None)))
 
 
-@pytest.mark.parametrize("field", ["columns", "computed"])
+@pytest.mark.parametrize(("kind", "field"), [("frame", "columns"), ("row", "names"), ("row", "columns")])
 @pytest.mark.parametrize(
     "bad",
     [
@@ -161,11 +151,12 @@ def test_pickle_sequence_fields_reject_binary_objects(bad):
         pytest.param(iter([]), id="iter-empty"),
     ],
 )
-def test_pickle_columns_and_computed_use_sequence_admission(field, bad):
-    empty_state = dict(DataFrame({}).__reduce_ex__(4)[1][0])
-    empty_state[field] = bad
+def test_pickle_columns_and_computed_use_sequence_admission(kind, field, bad):
+    base = DataFrame({}) if kind == "frame" else DataFrame({"a": [1.0]}).iloc[0]
+    state = dict(base.__reduce_ex__(4)[1][0])
+    state[field] = bad
     with pytest.raises(TypeError):
-        volas_rs._unpickle(empty_state)
+        volas_rs._unpickle(state)
 
 
 @pytest.mark.parametrize("bad", ALL_BINARY)

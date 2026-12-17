@@ -265,6 +265,7 @@ impl<'py, T: Plain> NumpyInput<'py, T> {
     }
 
     /// The values as a contiguous native slice when aligned and tightly packed.
+    #[allow(dead_code)]
     pub(crate) fn as_slice(&self) -> Option<&[T]> {
         match self.values() {
             NumpyValues::Regular(slice) => Some(slice),

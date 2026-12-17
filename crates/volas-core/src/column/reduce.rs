@@ -1,7 +1,9 @@
-use crate::{BufferKind, Column, DType, MemoryBudget, NanPolicy, Result, Scalar, VolasError};
-use volas_numeric::{exact::SliceSum, moments, SpillBudget};
+use crate::buffer::Buffer;
+use crate::column::ColumnValues;
+use crate::{Column, DType, MemoryBudget, NanPolicy, Result, Scalar, VolasError};
+use volas_numeric::{exact::SliceSum, moments, QuantileMethod};
 
-use super::{compare_numeric, plan::fixed_maybe_masked, ColumnOp, UnaryOp};
+use super::{compare_numeric, ColumnOp, UnaryOp};
 
 /// Options governing missing-value skipping, minimum observation count, and NaN handling in reductions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +35,7 @@ pub enum Reduction {
     Skew,
     Kurt,
     Median,
-    Quantile { q: f64, interpolation: QuantileInterpolation },
+    Quantile { q: f64, interpolation: QuantileMethod },
     Corr,
     Cov { ddof: usize },
 }
@@ -62,15 +64,6 @@ pub enum BoolReduction {
     All,
 }
 
-/// Validate a quantile parameter `q` in `[0.0, 1.0]`.
-#[inline]
-pub fn validate_quantile(q: f64) -> Result<()> {
-    if !(0.0..=1.0).contains(&q) {
-        return Err(VolasError::Value("q must be in [0, 1]".into()));
-    }
-    Ok(())
-}
-
 fn kleene_truth(values: impl IntoIterator<Item = Option<bool>>, want_any: bool, skipna: bool) -> Scalar {
     let mut unknown = false;
     for value in values {
@@ -85,21 +78,6 @@ fn kleene_truth(values: impl IntoIterator<Item = Option<bool>>, want_any: bool, 
     } else {
         Scalar::NA(DType::Bool)
     }
-}
-
-/// Interpolation method used when a requested quantile falls between two order statistics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum QuantileInterpolation {
-    /// Linear interpolation `i + (j - i) * fraction`.
-    Linear,
-    /// Lower order statistic `i`.
-    Lower,
-    /// Higher order statistic `j`.
-    Higher,
-    /// Midpoint `(i + j) / 2`.
-    Midpoint,
-    /// Nearest order statistic (ties round to the even index).
-    Nearest,
 }
 
 impl Column {
@@ -121,18 +99,23 @@ impl Column {
     ) -> Result<Column> {
         if matches!(self.dtype(), DType::Utf8 | DType::Datetime) {
             let selected = self.arg_extreme_with_options(want_max, options)?;
-            let kind = match selected {
-                Some(row) => self.slice_buffer_kind(row, row + 1, 0),
-                None => Self::na_buffer_kind(self.dtype(), 1),
+            let needed = match selected {
+                Some(row) => {
+                    let payload = if self.dtype() == DType::Utf8 {
+                        self.str_at(row).map_or(0, str::len) as u128
+                    } else {
+                        0
+                    };
+                    super::selection::storage_bytes(self.dtype(), 1, false, payload)
+                }
+                None => super::capacity::na_storage_bytes(self.dtype(), 1),
             };
-            let (plan, slot) = crate::MaterializationPlan::single("extreme column value", 1, kind);
+            budget.check_transient(1, needed, "extreme value")?;
             let mut scope = budget.scope();
-            let mut admitted = plan.admit(&mut scope)?;
             let value = match selected {
-                Some(row) => self.slice_admitted(row, row + 1, &mut admitted, slot)?,
-                None => Self::na_of_admitted(self.dtype(), 1, &mut admitted, slot)?,
+                Some(row) => self.slice_in(row, row + 1, &mut scope)?,
+                None => Self::na_of_funded(self.dtype(), 1, &mut scope)?,
             };
-            admitted.finish();
             scope.commit();
             return Ok(value);
         }
@@ -212,7 +195,7 @@ impl Column {
                         right.push(as_f64(other.numeric_scalar_at(row)?)?);
                     }
                 }
-                let spill = SpillBudget::new(scope.remaining());
+                let spill = scope.workspace("paired reduction spill").admit_wide_spill()?;
                 let spill_err = |_| scope.spill_over_budget(count, "paired reduction spill");
                 let value = match operation {
                     // An infinite observation participates. Centering its coordinate produces
@@ -287,27 +270,29 @@ impl Column {
         }
         let scratch = if operation == Reduction::Sum { crate::stats::sum_scratch_bytes(dtype, rows) } else { 0 };
         const ROLE: &str = "cumulative reduction values";
-        let known_mask = self.cumulative_known_mask(options);
-        budget.check_transient(rows, fixed_maybe_masked(dtype, rows, known_mask).bytes() + scratch, ROLE)?;
-
         let masked = self.cumulative_mask(options);
-        let kind = fixed_maybe_masked(dtype, rows, masked);
+        let needed = super::selection::storage_bytes(dtype, rows, masked, 0).saturating_add(scratch);
+        budget.check_transient(rows, needed, ROLE)?;
         let mut scope = budget.scope();
+        let workspace = scope.workspace(ROLE);
+        let _scratch = workspace.reserve(rows, scratch)?;
         let mut sum = SliceSum::default();
         let mut fold = FoldAccumulator::temporary(self.dtype(), operation, options, &mut sum)?;
         fold.dtype = dtype;
-        let (mut plan, slot) = crate::MaterializationPlan::single(ROLE, rows, kind);
-        let scratch_slot = plan.push(
-            BufferKind::Overhead { bytes: scratch },
-            crate::SharingMode::Owned,
-            crate::Lifetime::Transient { stage: 0 },
-        );
-        let mut admitted = plan.admit(&mut scope)?;
-        admitted.claim_external(scratch_slot, scratch);
-        let mut mask = if masked { Some(admitted.alloc_validity_builder(slot, rows)?) } else { None };
+        let words_ws = workspace.with_role("validity words");
+        let mut mask_words = if masked {
+            let count = crate::validity::words_for(rows);
+            let mut words = words_ws.vec(count)?;
+            for _ in 0..count {
+                words.try_push(0u64, &words_ws)?;
+            }
+            Some(words)
+        } else {
+            None
+        };
         macro_rules! build {
-            ($ty:ty, $variant:ident, $new:ident, $convert:expr) => {{
-                let mut values = admitted.alloc_vec::<$ty>(slot, rows)?;
+            ($ty:ty, $variant:ident, $col_variant:ident, $convert:expr) => {{
+                let mut values = workspace.vec::<$ty>(rows)?;
                 for row in 0..rows {
                     let value = self.numeric_scalar_at(row)?;
                     let class = classify(value, options.nan_policy);
@@ -317,27 +302,33 @@ impl Column {
                     } else {
                         fold.finish_in_budget(&scope)?
                     };
-                    if let Some(mask) = &mut mask {
-                        mask.extend([!matches!(result, Scalar::NA(_))]);
+                    if let Some(words) = &mut mask_words {
+                        if !matches!(result, Scalar::NA(_)) {
+                            words.as_mut_slice()[row / 64] |= 1u64 << (row % 64);
+                        }
                     }
-                    values.push(match result {
+                    let cell = match result {
                         Scalar::$variant(value) => ($convert)(value),
                         Scalar::NA(_) => <$ty>::default(),
                         _ => unreachable!("cumulative result dtype"),
-                    });
+                    };
+                    values.try_push(cell, &workspace)?;
                 }
-                Column::$new(values, mask.take().map_or_else(crate::Validity::dense, |mask| mask.finish()))?
+                let validity = match mask_words.take() {
+                    None => crate::Validity::dense(),
+                    Some(words) => crate::Validity::from_admitted_words(words, rows, &words_ws)?,
+                };
+                Column { data: ColumnValues::$col_variant(Buffer::from_admitted(values, &workspace)?), validity }
             }};
         }
         let out = match dtype {
-            DType::F32 => build!(f32, F32, f32_with, std::convert::identity),
-            DType::F64 => build!(f64, F64, f64_with, std::convert::identity),
-            DType::I32 => build!(i32, I32, i32_with, std::convert::identity),
-            DType::I64 => build!(i64, I64, i64_with, std::convert::identity),
-            DType::Bool => build!(bool, Bool, bool_with, std::convert::identity),
+            DType::F32 => build!(f32, F32, F32, std::convert::identity),
+            DType::F64 => build!(f64, F64, F64, std::convert::identity),
+            DType::I32 => build!(i32, I32, I32, std::convert::identity),
+            DType::I64 => build!(i64, I64, I64, std::convert::identity),
+            DType::Bool => build!(bool, Bool, Bool, std::convert::identity),
             _ => unreachable!("numeric input checked above"),
         };
-        admitted.finish();
         scope.commit();
         Ok(out)
     }
@@ -377,19 +368,10 @@ impl Column {
         options: ReductionOptions,
         budget: &mut MemoryBudget,
     ) -> Result<Column> {
-        const ROLE: &str = "cumulative extreme values";
-        let rows = self.len();
-        let lower = self.cumulative_extreme_lower_kind(options);
-        budget.check_transient(rows, lower.bytes(), ROLE)?;
+        let needed = self.cum_extreme_bytes(want_max, options);
+        budget.check_transient(self.len(), needed, "cumulative reduction values")?;
         let positions = self.cumulative_extreme_positions(want_max, options);
-        let kind = self.cum_extreme_buffer_kind(want_max, options);
-        let (plan, slot) = crate::MaterializationPlan::single(ROLE, rows, kind);
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let out = self.optional_gather_admitted(positions, kind, &mut admitted, slot)?;
-        admitted.finish();
-        scope.commit();
-        Ok(out)
+        self.optional_gather_in(positions, budget)
     }
 
     fn cumulative_known_mask(&self, options: ReductionOptions) -> bool {
@@ -401,16 +383,25 @@ impl Column {
         self.cumulative_known_mask(options) || (options.nan_policy == NanPolicy::Omit && self.has_nan())
     }
 
-    pub(super) fn cumulative_extreme_lower_kind(&self, options: ReductionOptions) -> BufferKind {
-        super::selection::storage(self.dtype(), self.len(), self.cumulative_known_mask(options), 0)
+    pub(super) fn cumulative_extreme_lower_bytes(&self, options: ReductionOptions) -> u128 {
+        super::selection::storage_bytes(self.dtype(), self.len(), self.cumulative_known_mask(options), 0)
     }
 
-    /// Output storage for a cumulative min/max under the execution's participation rules.
-    pub(super) fn cum_extreme_buffer_kind(&self, want_max: bool, options: ReductionOptions) -> BufferKind {
+    pub(super) fn cum_extreme_bytes(&self, want_max: bool, options: ReductionOptions) -> u128 {
         if self.dtype() == DType::Utf8 {
-            return self.optional_gather_kind(self.cumulative_extreme_positions(want_max, options));
+            let mut missing = false;
+            let mut payload = 0u128;
+            for pos in self.cumulative_extreme_positions(want_max, options) {
+                match pos {
+                    Some(i) if self.is_valid_in_bounds(i) => {
+                        payload += self.str_at(i).map_or(0, str::len) as u128;
+                    }
+                    _ => missing = true,
+                }
+            }
+            return super::selection::storage_bytes(DType::Utf8, self.len(), missing, payload);
         }
-        fixed_maybe_masked(self.dtype(), self.len(), self.cumulative_mask(options))
+        super::selection::storage_bytes(self.dtype(), self.len(), self.cumulative_mask(options), 0)
     }
 
     fn cumulative_extreme_positions(
@@ -446,7 +437,8 @@ use participation::{classify_row, Participation};
 
 fn check_operation(operation: Reduction) -> Result<()> {
     if let Reduction::Quantile { q, .. } = operation {
-        validate_quantile(q)?;
+        volas_numeric::validate_quantile(q)
+            .map_err(|_| VolasError::Value("q must be in [0, 1]".into()))?;
     }
     Ok(())
 }

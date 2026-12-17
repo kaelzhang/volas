@@ -200,14 +200,14 @@ mod view;
 pub use view::ColumnView;
 mod build;
 mod cast;
-pub use cast::{explicit_infinity, CastTarget, DatetimeParseErrors, LosslessCast};
+pub use cast::{explicit_infinity, CastTarget, DatetimeParseErrors};
 mod text_price;
 pub use text_price::{text_cast_price, TextCastCell, TextCastPrice};
 #[doc(hidden)]
 pub mod fold;
 pub use fold::CombineOp;
 mod groups;
-pub use groups::{FoldPlan, RowGroups};
+pub use groups::{FoldPlan, GroupResult, RowGroups};
 mod export;
 pub use export::ColumnExport;
 mod ops;
@@ -215,9 +215,14 @@ pub use ops::{arith_f64, bitwise_dtype_error};
 mod gather;
 #[doc(hidden)]
 pub mod join;
+#[doc(hidden)]
+pub use join::ColumnSegment;
 mod mutate;
-pub(crate) use mutate::StringScatterPlan;
 mod order;
+mod membership;
+pub(crate) mod record;
+pub use membership::{MembershipInput, MembershipValue};
+pub(crate) use membership::Membership;
 pub use order::DuplicateKeep;
 #[doc(hidden)]
 pub mod reduce;
@@ -361,20 +366,6 @@ impl Column {
         Ok(())
     }
 
-    /// Publish `f64` values already allocated under `slot` with a leading
-    /// `missing` warm-up prefix, without another allocation. The first clone or
-    /// export can share the values in place.
-    #[doc(hidden)]
-    pub fn from_admitted_f64_with_missing_prefix(
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
-        values: Vec<f64>,
-        missing: usize,
-    ) -> Result<Self> {
-        let validity = admitted.alloc_validity_with_missing_prefix(slot, values.len(), missing)?;
-        Self::from_f64_buffer(Buffer::from_unique_vec(values), validity)
-    }
-
     pub(crate) fn from_dense_i64_buffer(values: Buffer<i64>) -> Self {
         Self { data: ColumnValues::I64(values), validity: Validity::dense() }
     }
@@ -401,30 +392,19 @@ impl Column {
         })
     }
 
-    /// The key for membership tests, sharing exact integer keys across numeric widths and Bool.
-    #[doc(hidden)]
-    pub fn membership_key(&self, row: usize) -> Option<CellKey<'_>> {
-        Some(match self.cell_key(row)? {
-            CellKey::Bool(value) => CellKey::Int(i64::from(value)),
-            key @ CellKey::Float(bits) => { i64::try_from_f64(f64::from_bits(bits)).map_or(key, CellKey::Int) }
-            key => key,
-        })
-    }
-
     #[doc(hidden)]
     pub fn true_positions(&self, budget: &mut MemoryBudget) -> Result<Vec<usize>> {
         if self.dtype() != DType::Bool { return Err(VolasError::DType("filter requires a Boolean column".into())); }
         let count = (0..self.len()).filter(|&row| self.truth_at(row) == Some(true)).count();
-        let (plan, slot) = crate::MaterializationPlan::single(
-            "true positions",
-            count,
-            crate::BufferKind::RawWords { count, elem_bytes: size_of::<usize>() },
-        );
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut out = admitted.alloc_vec(slot, count)?;
-        out.extend((0..self.len()).filter(|&row| self.truth_at(row) == Some(true)));
-        admitted.finish();
+        let scope = budget.scope();
+        let workspace = scope.workspace("true positions");
+        let mut out = workspace.vec::<usize>(count)?;
+        for row in 0..self.len() {
+            if self.truth_at(row) == Some(true) {
+                out.try_push(row, &workspace)?;
+            }
+        }
+        let (out, _owner) = out.into_parts();
         scope.commit();
         Ok(out)
     }

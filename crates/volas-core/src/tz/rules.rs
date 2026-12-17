@@ -26,6 +26,7 @@ pub struct ZoneRules {
     /// The widest setback of the wall clock a transition can make, in seconds: the
     /// spread of the zone's offsets.
     setback: i64,
+    charge: crate::buffer::StorageCharge,
 }
 
 impl fmt::Debug for ZoneRules {
@@ -58,6 +59,37 @@ struct LocalSpan { start: i64, kind: Local }
 impl ZoneRules {
     pub(super) fn load(key: &str, bytes: Vec<u8>, source: String, version: Option<String>) -> Result<Arc<Self>> {
         Ok(Arc::new(Self::compile(key.to_string(), bytes, source, version)?))
+    }
+
+    pub(super) fn load_in_budget(
+        key: &str, bytes: &[u8], source: &str, release: Option<&str>,
+        scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<Arc<Self>> {
+        // TZif limits the designation directory to 256 referenced types.
+        // The nanosecond axis bounds recurring footer expansion to about 600
+        // years independently of the record. Include its events and sorting.
+        let metadata = key.len() as u128 + source.len() as u128 + release.map_or(0, |text| text.len()) as u128;
+        let peak = metadata + bytes.len() as u128 * 512 + 512 * 1024;
+        let reservation = scope.workspace("record timezone rules").reserve(1, peak)?;
+        let mut rules = Self::compile(key.to_owned(), bytes.to_vec(), source.to_owned(), release.map(str::to_owned))?;
+        let owner = reservation.publish_from_scope(scope, rules.storage_bytes())?;
+        rules.charge = crate::buffer::StorageCharge::owned(owner);
+        Ok(Arc::new(rules))
+    }
+
+    pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
+        self.charge.admit(scope, 1, self.storage_bytes(), "timezone rules")
+    }
+
+    fn storage_bytes(&self) -> u128 {
+        let strings = self.key.capacity() as u128 + self.source.capacity() as u128
+            + self.version.as_ref().map_or(0, |value| value.capacity()) as u128
+            + self.types.iter().map(|kind| kind.abbr.capacity() as u128).sum::<u128>();
+        strings + self.bytes.capacity() as u128
+            + self.types.capacity() as u128 * size_of::<TimeType>() as u128
+            + self.utc.capacity() as u128 * size_of::<UtcSpan>() as u128
+            + self.local.capacity() as u128 * size_of::<LocalSpan>() as u128
+            + (size_of::<Self>() + 2 * size_of::<usize>()) as u128
     }
 
     fn compile(key: String, bytes: Vec<u8>, source: String, version: Option<String>) -> Result<Self> {
@@ -107,7 +139,7 @@ impl ZoneRules {
         let local = local_index(&spans, &types, last + 1);
         let offsets = || spans.iter().map(|s| i64::from(types[s.kind].offset));
         let setback = offsets().max().unwrap_or(0) - offsets().min().unwrap_or(0);
-        Ok(Self { key, bytes, source, version, types, utc: spans, local, setback })
+        Ok(Self { key, bytes, source, version, types, utc: spans, local, setback, charge: Default::default() })
     }
 
     /// The name supplied with the snapshot (aliases keep their own names).

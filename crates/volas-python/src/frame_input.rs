@@ -85,9 +85,6 @@ pub(crate) enum PyColumnPlan<'py> {
     RemaskSeries(Column),
     Masked(MaskedArrayPlan<'py>),
     Pandas(Box<crate::pandas::PandasColumnPlan<'py>>),
-    /// An Arrow array (`__arrow_c_array__`), taken at planning: immutable, its import
-    /// priced exactly — the most it holds while converting, and what it retains — and,
-    /// for a cast to `str`, the exact text of its validated values.
     Arrow {
         py: Python<'py>,
         input: ArrowInput,
@@ -99,7 +96,6 @@ pub(crate) enum PyColumnPlan<'py> {
     ChunkedArrow {
         value: Bound<'py, PyAny>,
         arrow_type: Bound<'py, PyAny>,
-        input: crate::arrow::OwnedArrowInput,
         contract: PlannedSource<'py>,
     },
     Range {
@@ -274,9 +270,7 @@ impl<'py> Inspected<'py> {
                 copy: true,
                 nan_to_na: native_mode,
             };
-            let (peak, retained) =
-                volas_arrow::column_import_budget(std::slice::from_ref(&input), options)
-                    .map_err(pyerr)?;
+            let (peak, retained) = input.planned_bytes(options).map_err(pyerr)?;
             return Ok(Self::Planned(Box::new(PyColumnPlan::Arrow {
                 py: v.py(),
                 input,
@@ -288,14 +282,15 @@ impl<'py> Inspected<'py> {
         }
         if crate::arrow::chunked_array_module(v)?.is_some() {
             let arrow_type = v.getattr("type")?;
-            let (input, price) = crate::arrow::inspect_owned_arrow(v, native_mode, budget, None)?;
+            let rows = v.len()?;
+            let dtype = crate::arrow::arrow_materializes(&arrow_type)?;
+            let price = ColumnBudget::owned(rows, 0, 0, dtype);
             let contract = PlannedSource::new("chunked Arrow array", Layout::Any, price)
                 .typed(v)
                 .with_mode(native_mode);
             return Ok(Self::Planned(Box::new(PyColumnPlan::ChunkedArrow {
                 value: v.clone(),
                 arrow_type,
-                input,
                 contract,
             })));
         }
@@ -650,23 +645,30 @@ impl ColumnPlan for PyColumnPlan<'_> {
 
     fn materialize(
         self,
-        mut budget: volas_core::MemoryBudget,
+        budget: &mut volas_core::MemoryBudget,
         column_name: Option<&str>,
     ) -> PyResult<Column> {
         match self {
             Self::Borrowed(col) => Ok(col),
             Self::RemaskSeries(col) => col
-                .fill_nan_in_budget(volas_core::Replacement::Missing, &mut budget)
+                .fill_nan_in_budget(volas_core::Replacement::Missing, budget)
                 .map_err(pyerr),
             Self::Masked(plan) => {
                 plan.build(crate::coerce::CoerceDepth::ROOT, budget, column_name)
             }
             Self::Pandas(plan) => (*plan).materialize(budget, column_name),
-            Self::Arrow { py, input, options, .. } => py
-                .detach(|| input.into_column_in_budget(options, &mut budget, "Arrow import"))
-                .map_err(pyerr),
-            Self::ChunkedArrow { value, input, contract, .. } =>
-                input.build(value.py(), contract.mode(), &mut budget, "Arrow import"),
+            Self::Arrow { py, input, options, .. } => {
+                let mut scope = budget.scope();
+                let mut import = volas_arrow::ArrowColumnImport::new(options, &scope);
+                import.push(input).map_err(pyerr)?;
+                let column = py.detach(|| import.finish(&mut scope)).map_err(pyerr)?;
+                scope.commit();
+                Ok(column)
+            }
+            Self::ChunkedArrow { value, contract, .. } => {
+                let options = BudgetImportOptions { copy: true, nan_to_na: contract.mode() };
+                crate::arrow::column_from_arrow_obj_in_budget(&value, options, budget)
+            }
             Self::PlainNdarray {
                 array,
                 contract,
@@ -677,25 +679,19 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 } else {
                     0
                 };
-                let sub = budget
-                    .workspace(contract.source())
-                    .sub_budget(array.len(), slots)
-                    .map_err(pyerr)?;
-                let contract = contract.within(sub).with_column_name(column_name);
+                let _scratch = budget.workspace(contract.source()).reserve(array.len(), slots).map_err(pyerr)?;
+                let contract = contract.within(budget).with_column_name(column_name);
                 plain_ndarray_to_column(&array, CoerceDepth::ROOT.descend()?, Some(&contract))
             }
             Self::ArrayLike { v, route, contract } => {
                 let route = route.ok_or_else(column_value_error)?;
                 let col_budget = contract.budget();
                 let scratch = col_budget.peak.saturating_sub(col_budget.retained);
-                let sub = budget
-                    .workspace(contract.source())
-                    .sub_budget(col_budget.rows, scratch)
-                    .map_err(pyerr)?;
+                let _scratch = budget.workspace(contract.source()).reserve(col_budget.rows, scratch).map_err(pyerr)?;
                 route.read(
                     &v,
                     CoerceDepth::ROOT,
-                    Some(&contract.within(sub).with_column_name(column_name)),
+                    Some(&contract.within(budget).with_column_name(column_name)),
                 )
             }
             Self::Sequence {

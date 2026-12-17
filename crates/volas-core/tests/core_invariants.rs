@@ -17,9 +17,9 @@ use volas_core::datetime::{
 };
 use volas_core::{
     explicit_infinity, f16_bits_to_f64,
-    reduce_bool_scalars, reduce_scalars, validate_quantile, BoolReduction, CastTarget, CellWrite,
-    CmpOp, Column, CombineOp, DType, DataFrame, DuplicateKeep, Index, IndexKind, Lifetime,
-    MaterializationPlan, MemoryBudget, PeriodGranularity, Reduction, ReductionOptions, Replacement,
+    reduce_bool_scalars, reduce_scalars, BoolReduction, CastTarget, CellWrite,
+    CmpOp, Column, CombineOp, DType, DataFrame, DuplicateKeep, Index, IndexKind,
+    MemoryBudget, PeriodGranularity, Reduction, ReductionOptions, Replacement,
     RowGroups, Scalar, Series, TextInstant, TextInstantCmp, Tz,
     Validity, VolasError,
 };
@@ -39,7 +39,8 @@ fn sample_column(dtype: DType) -> Column {
 #[test]
 fn over_budget_for_spill_reports_real_budget_cap() {
     let budget = MemoryBudget::with_cap(Some(1024));
-    let ws = budget.workspace("spill test").with_resident(800);
+    let ws = budget.workspace("spill test");
+    let _held = ws.reserve(1, 800).unwrap();
     let err = ws.over_budget_for_spill("rolling spill");
     assert!(
         matches!(err, VolasError::Memory(ref msg) if msg.contains("1024 bytes") && msg.contains("rolling spill")),
@@ -159,13 +160,11 @@ fn write_domain_matrix_agrees_across_all_owners_and_entries() {
                 assert!(matches!(selection_res.err(), Some(VolasError::DType(_))));
             }
 
-            let mut mat = MaterializationPlan::new("write domain matrix", 1);
-            let cast_res =
-                source_col.plan_lossless_cast(target_dt, &mut mat, Lifetime::Persistent, 0);
+            let cast_res = source_col.convert_lossless(target_dt, &mut budget);
             assert_eq!(
                 cast_res.is_ok(),
                 owner,
-                "Column::plan_lossless_cast disagrees with DType::accepts_write_from for ({target_dt}, {source_dt})"
+                "Column::convert_lossless disagrees with DType::accepts_write_from for ({target_dt}, {source_dt})"
             );
             if !owner {
                 assert!(matches!(cast_res.err(), Some(VolasError::DType(_))));
@@ -182,7 +181,8 @@ fn column_isin_many_rejects_incomparable_dtypes_like_comparison() {
         for right_dt in DType::ALL {
             let right = sample_column(right_dt);
             let cmp_ok = left.compare(&right, CmpOp::Eq).is_ok();
-            let isin_res = left.isin_many(&[right], &mut budget);
+            if (left_dt, right_dt) == (DType::Datetime, DType::Utf8) { continue; }
+            let isin_res = left.isin_many(&[volas_core::MembershipInput::Column(&right)], &mut budget);
             assert_eq!(
                 isin_res.is_ok(),
                 cmp_ok,
@@ -334,15 +334,15 @@ fn bounds_and_oob_return_index_error() {
     assert!(matches!(append_replacement(&mut df, &source, 5), Err(VolasError::Index(_))));
     let mut budget = MemoryBudget::host_default();
     assert!(matches!(
-        df.check_writes(
-            vec![CellWrite { col: 1, rows: vec![0], values: Column::i64(vec![1]) }],
+        df.stage_cell_writes(
+            &[CellWrite { col: 1, rows: vec![0], values: Column::i64(vec![1]) }],
             &mut budget
         ),
         Err(VolasError::Index(_))
     ));
     assert!(matches!(
-        df.check_writes(
-            vec![CellWrite { col: 0, rows: vec![5], values: Column::i64(vec![1]) }],
+        df.stage_cell_writes(
+            &[CellWrite { col: 0, rows: vec![5], values: Column::i64(vec![1]) }],
             &mut budget
         ),
         Err(VolasError::Index(_))
@@ -433,6 +433,7 @@ fn column_fold_heap_bytes_matches_global_alloc_measurement() {
         (DType::F64, CombineOp::Count),
     ] {
         let mut budget = MemoryBudget::host_default();
+        let _ = budget.workspace("warm");
         let (fold, _calls, allocated_bytes) = allocation::measure(|| {
             ColumnFold::<()>::new(dtype, op, ReductionOptions::default(), &mut budget)
         });
@@ -536,11 +537,20 @@ fn reduction_any_and_all_follow_kleene_three_valued_logic() {
 
 #[test]
 fn validate_quantile_checks_unit_interval() {
-    assert!(validate_quantile(0.0).is_ok());
-    assert!(validate_quantile(0.5).is_ok());
-    assert!(validate_quantile(1.0).is_ok());
-    for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert!(matches!(validate_quantile(bad), Err(VolasError::Value(_))));
+    let input = Column::f64(vec![1.0, 2.0]);
+    let mut budget = MemoryBudget::host_default();
+    for q in [0.0, 0.5, 1.0, -0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let result = input.reduce(
+            Reduction::Quantile { q, interpolation: volas_core::QuantileMethod::Linear },
+            None,
+            ReductionOptions::default(),
+            &mut budget,
+        );
+        if (0.0..=1.0).contains(&q) {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(VolasError::Value(_))));
+        }
     }
 }
 
@@ -587,7 +597,7 @@ fn column_value_counts_mode_and_isin() {
         Validity::from_valid_iter(2, [true, false]).unwrap(),
     )
     .unwrap();
-    let mask = col.isin_many(std::slice::from_ref(&probe), &mut budget).unwrap();
+    let mask = col.isin_many(&[volas_core::MembershipInput::Column(&probe)], &mut budget).unwrap();
     assert_eq!(mask.as_bool(), Some(&[false, true, false, true, true, false][..]));
 }
 
@@ -709,12 +719,8 @@ fn fractional_text_just_outside_the_axis_has_mathematical_bounds() {
 
 #[test]
 fn mapping_error_detail_preserves_structured_payloads() {
-    let payload = volas_core::ValueConflict::AppendIncludesCachedDirectiveColumns {
-        cached: vec!["mean".into()],
-        data: vec!["close".into()],
-    };
-    let conflict = VolasError::ValueConflict(Box::new(payload.clone()));
-    assert!(matches!(conflict.with_column("close"), VolasError::ValueConflict(value) if *value == payload));
+    let conflict = VolasError::DuplicateIndexLabel { label: "10".into(), position: 2 };
+    assert_eq!(conflict.clone().with_column("close"), conflict);
 
     let error = VolasError::Io(Box::new(volas_core::IoFailure {
         errno: Some(2),

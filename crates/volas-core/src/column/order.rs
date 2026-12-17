@@ -11,6 +11,17 @@ pub enum DuplicateKeep {
     None,
 }
 
+impl CellKey<'_> {
+    /// Normalize grouping keys for exact comparisons across numeric storage widths.
+    pub(super) fn comparable(self) -> Self {
+        match self {
+            Self::Bool(value) => Self::Int(i64::from(value)),
+            Self::Float(bits) => i64::try_from_f64(f64::from_bits(bits)).map_or(self, Self::Int),
+            _ => self,
+        }
+    }
+}
+
 impl Column {
     /// Count valid cells, including NaN and infinity.
     #[doc(hidden)]
@@ -100,49 +111,29 @@ impl Column {
             });
         }
         let n = records.len();
-        let val_kind = self.gather_buffer_kind(records.iter().map(|&(first, _, _)| first), 0, 0)?;
-        let cnt_kind = crate::BufferKind::FixedColumn {
-            dtype: DType::I64,
-            rows: n,
-            spare: 0,
-            validity: crate::ValiditySpec::None,
-        };
         let live_bytes =
             (records.capacity() as u128).saturating_mul(size_of::<(usize, usize, bool)>() as u128);
-        let mut plan = crate::MaterializationPlan::new("value_counts", n);
-        let val_slot = plan.push(
-            val_kind,
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-        let cnt_slot = plan.push(
-            cnt_kind,
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-        let live_slot = plan.push(
-            crate::BufferKind::Overhead { bytes: live_bytes },
-            crate::SharingMode::Owned,
-            crate::Lifetime::Transient { stage: 0 },
-        );
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        admitted.claim_external(live_slot, live_bytes);
-        let values = self.gather_admitted(
+        let workspace = scope.workspace("value_counts");
+        let _live = workspace.reserve(n, live_bytes)?;
+        let values = self.gather_in(
             records.iter().map(|&(first, _, _)| first),
             0,
             0,
-            &mut admitted,
-            val_slot,
+            &mut scope,
         )?;
-        let mut counts = admitted.alloc_vec::<i64>(cnt_slot, n)?;
+        let mut counts = workspace.vec::<i64>(n)?;
         for &(_, count, _) in &records {
-            counts
-                .push(i64::try_from(count).map_err(|_| crate::materialization::capacity_overflow("top counts"))?);
+            let count = i64::try_from(count)
+                .map_err(|_| crate::materialization::capacity_overflow("top counts"))?;
+            counts.try_push(count, &workspace)?;
         }
-        admitted.finish();
+        let counts = Column {
+            data: ColumnValues::I64(Buffer::from_admitted(counts, &workspace)?),
+            validity: Validity::dense(),
+        };
         scope.commit();
-        Ok((values, Column::i64(counts)))
+        Ok((values, counts))
     }
 
     /// The most frequent distinct value(s) in ascending order (ties preserved).
@@ -177,98 +168,18 @@ impl Column {
                 }
             })
         });
-        let val_kind = self.gather_buffer_kind(records.iter().map(|&(first, _, _)| first), 0, 0)?;
         let live_bytes =
             (records.capacity() as u128).saturating_mul(size_of::<(usize, usize, bool)>() as u128);
-        let mut plan = crate::MaterializationPlan::new("mode", records.len());
-        let slot = plan.push(
-            val_kind,
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-        let live_slot = plan.push(
-            crate::BufferKind::Overhead { bytes: live_bytes },
-            crate::SharingMode::Owned,
-            crate::Lifetime::Transient { stage: 0 },
-        );
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        admitted.claim_external(live_slot, live_bytes);
-        let out = self.gather_admitted(
+        let _live = scope.workspace("mode").reserve(records.len(), live_bytes)?;
+        let out = self.gather_in(
             records.iter().map(|&(first, _, _)| first),
             0,
             0,
-            &mut admitted,
-            slot,
+            &mut scope,
         )?;
-        admitted.finish();
         scope.commit();
         Ok(out)
-    }
-
-    /// Element-wise membership across one or more probe columns, sharing one
-    /// deduplicated [`CellKey`] lookup set.
-    #[doc(hidden)]
-    pub fn isin_many(&self, values: &[Column], budget: &mut MemoryBudget) -> Result<Column> {
-        for probe in values {
-            super::pair::Pair::of(self, Operand::Column(probe)).check_comparable()?;
-        }
-        let mut seen = crate::SeededHashSet::<CellKey<'_>>::default();
-        let mut has_na = false;
-        for probe in values {
-            for row in 0..probe.len() {
-                match probe.membership_key(row) {
-                    None => has_na = true,
-                    Some(key) => {
-                        if !seen.contains(&key) {
-                            if seen.len() == seen.capacity() {
-                                // Only distinct probes need a slot in this table.
-                                let next = seen.len() + 1;
-                                crate::grow_hashset_in_budget(
-                                    budget,
-                                    &mut seen,
-                                    next,
-                                    "isin membership set",
-                                )?;
-                            }
-                            seen.insert(key);
-                        }
-                    }
-                }
-            }
-        }
-        let n = self.len();
-        let live_bytes =
-            crate::materialization::hashtable_bytes(seen.capacity(), size_of::<CellKey<'_>>());
-        let mut plan = crate::MaterializationPlan::new("isin result", n);
-        let slot = plan.push(
-            crate::BufferKind::FixedColumn {
-                dtype: DType::Bool,
-                rows: n,
-                spare: 0,
-                validity: crate::ValiditySpec::None,
-            },
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-        let live_slot = plan.push(
-            crate::BufferKind::Overhead { bytes: live_bytes },
-            crate::SharingMode::Owned,
-            crate::Lifetime::Transient { stage: 0 },
-        );
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        admitted.claim_external(live_slot, live_bytes);
-        let mut out = admitted.alloc_vec::<bool>(slot, n)?;
-        for row in 0..n {
-            out.push(match self.membership_key(row) {
-                None => has_na,
-                Some(key) => seen.contains(&key),
-            });
-        }
-        admitted.finish();
-        scope.commit();
-        Ok(Column::bool(out))
     }
 
     /// Dense boolean duplicate mask honoring `keep` (`First`, `Last`, or `None`).
@@ -285,40 +196,36 @@ impl Column {
         if n == 0 {
             return Ok(Column::bool(Vec::new()));
         }
-        let (plan, slot) = crate::MaterializationPlan::single(
-            "duplicate flags",
-            n,
-            crate::BufferKind::FixedColumn {
-                dtype: DType::Bool,
-                rows: n,
-                spare: 0,
-                validity: crate::ValiditySpec::None,
-            },
-        );
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let out = admitted.alloc_vec::<bool>(slot, n)?;
-        let out = match &self.data {
-            ColumnValues::I32(v) => mark_duplicates_typed(n, keep, out, &scope, |i| {
+        let scope = budget.scope();
+        let workspace = scope.workspace("duplicate flags");
+        let mut out = workspace.vec::<bool>(n)?;
+        for _ in 0..n {
+            out.try_push(false, &workspace)?;
+        }
+        match &self.data {
+            ColumnValues::I32(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| {
                 self.validity.is_valid_in_bounds(i).then(|| v[i])
             })?,
-            ColumnValues::I64(v) => mark_duplicates_typed(n, keep, out, &scope, |i| {
+            ColumnValues::I64(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| {
                 self.validity.is_valid_in_bounds(i).then(|| v[i])
             })?,
-            ColumnValues::Bool(v) => mark_duplicates_typed(n, keep, out, &scope, |i| {
+            ColumnValues::Bool(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| {
                 self.validity.is_valid_in_bounds(i).then(|| v[i])
             })?,
-            ColumnValues::Datetime(v) => mark_duplicates_typed(n, keep, out, &scope, |i| {
+            ColumnValues::Datetime(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| {
                 self.validity.is_valid_in_bounds(i).then(|| v[i])
             })?,
-            ColumnValues::Str(v) => mark_duplicates_typed(n, keep, out, &scope, |i| {
+            ColumnValues::Str(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| {
                 self.validity.is_valid_in_bounds(i).then(|| v.get(i))
             })?,
-            _ => mark_duplicates_typed(n, keep, out, &scope, |i| self.cell_key(i))?,
+            _ => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| self.cell_key(i))?,
         };
-        admitted.finish();
+        let col = Column {
+            data: ColumnValues::Bool(Buffer::from_admitted(out, &workspace)?),
+            validity: Validity::dense(),
+        };
         scope.commit();
-        Ok(Column::bool(out))
+        Ok(col)
     }
 
     /// Whether every cell in this column is distinct (stopping on the first duplicate).
@@ -365,19 +272,12 @@ impl Column {
         budget: &mut MemoryBudget,
     ) -> Result<Vec<usize>> {
         let n = self.len();
-        let mut plan = crate::MaterializationPlan::new("sort positions", n);
-        let idx_slot = plan.push(
-            crate::BufferKind::RawWords {
-                count: n,
-                elem_bytes: std::mem::size_of::<usize>(),
-            },
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut idx = admitted.alloc_vec::<usize>(idx_slot, n)?;
-        idx.extend(0..n);
+        let scope = budget.scope();
+        let workspace = scope.workspace("sort positions");
+        let mut idx = workspace.vec::<usize>(n)?;
+        for i in 0..n {
+            idx.try_push(i, &workspace)?;
+        }
         let category = |row| {
             if !self.is_valid_in_bounds(row) {
                 if options.na_position == Placement::First {
@@ -395,7 +295,7 @@ impl Column {
                 2
             }
         };
-        idx.sort_unstable_by(|&a, &b| {
+        idx.as_mut_slice().sort_unstable_by(|&a, &b| {
             let left = category(a);
             let right = category(b);
             left.cmp(&right)
@@ -410,7 +310,7 @@ impl Column {
                 })
                 .then_with(|| a.cmp(&b))
         });
-        admitted.finish();
+        let (idx, _owner) = idx.into_parts();
         scope.commit();
         Ok(idx)
     }
@@ -549,28 +449,26 @@ impl Column {
 fn mark_duplicates_typed<K: Eq + std::hash::Hash + Copy>(
     n: usize,
     keep: DuplicateKeep,
-    mut out: Vec<bool>,
+    out: &mut [bool],
     budget: &MemoryBudget,
     key_at: impl Fn(usize) -> K,
-) -> Result<Vec<bool>> {
+) -> Result<()> {
     match keep {
         DuplicateKeep::First => {
             let mut seen = crate::SeededHashSet::<K>::default();
-            for i in 0..n {
+            for (i, slot) in out.iter_mut().enumerate().take(n) {
                 let k = key_at(i);
                 if seen.contains(&k) {
-                    out.push(true);
+                    *slot = true;
                 } else {
                     if seen.len() == seen.capacity() {
                         crate::grow_hashset_in_budget(budget, &mut seen, n, "duplicate value set")?;
                     }
                     seen.insert(k);
-                    out.push(false);
                 }
             }
         }
         DuplicateKeep::Last => {
-            out.resize(n, false);
             let mut seen = crate::SeededHashSet::<K>::default();
             for i in (0..n).rev() {
                 let k = key_at(i);
@@ -585,7 +483,6 @@ fn mark_duplicates_typed<K: Eq + std::hash::Hash + Copy>(
             }
         }
         DuplicateKeep::None => {
-            out.resize(n, false);
             let mut first = crate::SeededHashMap::<K, usize>::default();
             for i in 0..n {
                 let k = key_at(i);
@@ -607,7 +504,7 @@ fn mark_duplicates_typed<K: Eq + std::hash::Hash + Copy>(
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn is_unique_typed<K: Eq + std::hash::Hash + Copy>(
@@ -638,7 +535,7 @@ mod tests_order_admission {
         // 20 distinct 200-byte strings: records Vec is live (>= 480 B) while gathering ~4 KiB output.
         let strings: Vec<String> = (0..20).map(|i| format!("{i:0200}")).collect();
         let col = Column::str(strings);
-        let val_bytes = col.gather_buffer_kind(0..20, 0, 0).unwrap().bytes();
+        let val_bytes = col.slice_bytes(0, 20);
         let cnt_bytes = (20 * size_of::<i64>()) as u128;
 
         let mut vc_budget = MemoryBudget::with_cap(Some((val_bytes + cnt_bytes + 64) as u64));
@@ -661,7 +558,7 @@ mod tests_order_admission {
         let probe = Column::i64((0..64).collect());
         let data = Column::i64((0..4000).collect());
         let mut isin_budget = MemoryBudget::with_cap(Some(4100));
-        let err = data.isin_many(std::slice::from_ref(&probe), &mut isin_budget).unwrap_err();
+        let err = data.isin_many(&[crate::column::MembershipInput::Column(&probe)], &mut isin_budget).unwrap_err();
         assert!(
             matches!(err, VolasError::Memory(_)),
             "isin should fail: {err:?}"
@@ -758,7 +655,7 @@ mod tests_order_admission {
 
         {
             let _guard = fail_next_alloc_vec(0);
-            let err = col.isin_many(std::slice::from_ref(&probe), &mut budget).unwrap_err();
+            let err = col.isin_many(&[crate::column::MembershipInput::Column(&probe)], &mut budget).unwrap_err();
             assert!(matches!(err, VolasError::Memory(_)));
         }
         assert_eq!(budget.committed(), 0, "isin leaked committed budget");

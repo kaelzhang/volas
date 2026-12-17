@@ -424,9 +424,8 @@ impl<'a> SlidingBetaState<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
 
-    use super::{BetaMode, SlidingBetaState, SpillBudget, SpillExhausted};
+    use super::{SlidingBetaState, SpillBudget, SpillExhausted};
     use crate::exact::work::measure_work;
     use crate::quotient::Quotient;
     use crate::wide::Wide;
@@ -488,93 +487,47 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum RefusedPhase {
-        Expiry,
-        Addition,
-        Readout,
-    }
+    #[test]
+    fn refused_beta_step_preserves_the_published_window_and_refunds_its_debit() {
+        use crate::partials::spill_account::allowance;
 
-    fn check_refused_beta_phase(phase: RefusedPhase) {
         const CAP: u128 = 1 << 20;
         const PERIOD: usize = 3;
         const ROW: usize = PERIOD;
-        const X: [(f64, f64); 5] = [(1., 3.), (1., 3.), (1., 3.), (2., 7.), (-3., 5.)];
-        const Y: [(f64, f64); 5] = [(3., 5.), (1., 7.), (-2., 3.), (5., 9.), (3., 5.)];
+        let x = [(1., 3.), (1., 3.), (1., 3.), (2., 7.), (-3., 5.)];
+        let y = [(3., 5.), (1., 7.), (-2., 3.), (5., 9.), (3., 5.)];
         let plain = |_| (f64::INFINITY, 1.0, true);
         let ratio = |(n, d)| Quotient::ratio_offset(Wide::of(n), Wide::of(d), 0.0);
-        let returns = |row: usize| (ratio(X[row]), ratio(Y[row]));
-        let budget = SpillBudget::new(CAP);
+        let returns = |row: usize| (ratio(x[row]), ratio(y[row]));
+        let (budget, account) = allowance(CAP);
         let mut beta = SlidingBetaState::with_budget(&budget);
-        assert_eq!(beta.try_step(ROW - 1, PERIOD, X.len(), &plain, &returns), Ok(0.0));
+        assert_eq!(beta.try_step(ROW - 1, PERIOD, x.len(), &plain, &returns), Ok(0.0));
         let resident = budget.live_bytes();
         assert!(resident > 0);
-
-        let snapshot = |state: &SlidingBetaState<'_>| {
-            let BetaMode::Exact(exact) = &state.mode else {
-                panic!("constant nondyadic returns must enter exact recovery");
-            };
-            // This includes every channel's limbs, sign, exponent, factors, and debit.
-            (state.next_j, state.seg_end, std::ptr::from_ref(&**exact).cast::<()>(), format!("{:?}", exact.sums))
-        };
         budget.reset_peak();
-        let before = snapshot(&beta);
-
-        let readout_limit = if matches!(phase, RefusedPhase::Readout) {
-            let mut candidate = beta.try_candidate().unwrap();
-            candidate.try_advance(ROW, PERIOD, X.len(), &plain, &returns).unwrap();
-            let before_read = budget.peak_bytes();
-            assert_eq!(candidate.try_read(ROW, PERIOD, &returns), Ok(-103.0 / 6.0));
-            assert!(budget.peak_bytes() > before_read);
-            before_read
-        } else {
-            CAP
-        };
-
-        let visited = Cell::new(0);
-        let restrict_at_operand = |row| {
-            let seen = visited.get();
-            assert_eq!(row, [ROW - PERIOD, ROW][seen]);
-            visited.set(seen + 1);
-            match (phase, row) {
-                (RefusedPhase::Expiry, 0) | (RefusedPhase::Addition, ROW) => {
-                    // The candidate and any preceding phase are already live.
-                    assert!(budget.live_bytes() > resident);
-                    budget.set_limit(budget.live_bytes()).unwrap();
-                }
-                (RefusedPhase::Readout, ROW) => budget.set_limit(readout_limit).unwrap(),
-                _ => (),
-            }
-            returns(row)
-        };
-        assert_eq!(beta.try_step(ROW, PERIOD, X.len(), &plain, &restrict_at_operand), Err(SpillExhausted));
-        assert_eq!(visited.get(), if matches!(phase, RefusedPhase::Expiry) { 1 } else { 2 });
-        assert_eq!(budget.live_bytes(), resident);
-        budget.set_limit(CAP).unwrap();
-        budget.reset_peak();
-        assert_eq!(snapshot(&beta), before);
-        assert_eq!(beta.try_read(ROW - 1, PERIOD, &returns), Ok(0.0));
-        assert_eq!(beta.try_step(ROW, PERIOD, X.len(), &plain, &returns), Ok(-103.0 / 6.0));
-        assert_eq!(
-            beta.try_step(ROW + 1, PERIOD, X.len(), &plain, &returns).unwrap().to_bits(),
-            0xbfe8_b3cc_6bc0_8b3d,
-        );
+        assert_eq!(beta.try_step(ROW, PERIOD, x.len(), &plain, &returns), Ok(-103.0 / 6.0));
+        let peak = budget.peak_bytes();
+        assert!(peak > resident);
         drop(beta);
-        assert_eq!(budget.live_bytes(), 0);
-    }
 
-    #[test]
-    fn refused_beta_expiry_keeps_the_published_window() {
-        check_refused_beta_phase(RefusedPhase::Expiry);
-    }
-
-    #[test]
-    fn refused_beta_addition_keeps_the_published_window() {
-        check_refused_beta_phase(RefusedPhase::Addition);
-    }
-
-    #[test]
-    fn refused_beta_readout_keeps_the_published_window() {
-        check_refused_beta_phase(RefusedPhase::Readout);
+        // Sweep the available debit across the update, including allocations
+        // for expiry, addition, and the candidate's final readout.
+        for limit in (resident..peak).step_by(8).chain(std::iter::once(peak - 1)) {
+            account.set_cap(CAP);
+            let mut beta = SlidingBetaState::with_budget(&budget);
+            assert_eq!(beta.try_step(ROW - 1, PERIOD, x.len(), &plain, &returns), Ok(0.0));
+            account.set_cap(limit);
+            assert_eq!(beta.try_step(ROW, PERIOD, x.len(), &plain, &returns), Err(SpillExhausted));
+            assert_eq!(budget.live_bytes(), resident);
+            account.set_cap(CAP);
+            assert_eq!(beta.try_read(ROW - 1, PERIOD, &returns), Ok(0.0));
+            assert_eq!(beta.try_step(ROW, PERIOD, x.len(), &plain, &returns), Ok(-103.0 / 6.0));
+            assert_eq!(
+                beta.try_step(ROW + 1, PERIOD, x.len(), &plain, &returns).unwrap().to_bits(),
+                0xbfe8_b3cc_6bc0_8b3d,
+            );
+            drop(beta);
+            assert_eq!(budget.live_bytes(), 0);
+        }
     }
 }

@@ -1,8 +1,8 @@
 //! Running-window schedules and the streamed sliding mean over exact sums.
 
 use super::Csum;
-use crate::ieee::{trusted, two_diff, two_prod, two_sum};
-use crate::window::variance_from_moment;
+use crate::ieee::{two_diff, two_prod, two_sum};
+use crate::moments::CertifiedMoments;
 use crate::wide::Wide;
 use crate::{SpillBudget, SpillExhausted};
 
@@ -213,31 +213,14 @@ pub fn certified_comoment(
     }
 }
 
-/// Normalize a certified second moment or recover it in extended exponent units.
-/// `a` and `b` are the words of the running sums, and `sab` contains the product
-/// sums. Set `exact` only when both running sums and the product inputs are exact.
-/// `recover` supplies the exact rounded `n·Σab − Σa·Σb` if the narrow read cannot
-/// certify a trusted moment. Returns NaN for `n <= ddof` without reading the sums.
-#[inline]
-pub fn read_certified_variance<E, F>(
-    n: usize,
-    ddof: usize,
-    exact: bool,
-    a: (f64, f64),
-    b: (f64, f64),
-    sab: &[Csum],
-    recover: F,
-) -> Result<f64, E>
-where
-    F: FnOnce() -> Result<crate::Wide, E>,
-{
-    if n <= ddof {
-        return Ok(f64::NAN);
-    }
-    let certified = if exact { certified_comoment(n as f64, a, b, sab) } else { None };
-    let moment = match certified {
-        Some(moment) if trusted(moment) => Wide::of(moment),
-        _ => recover()?,
+/// Lift exact compensated first and second sums at a common binary scale.
+pub(crate) fn certify_scaled_variance(count: usize, exp: i32, sums: &[Csum; 3]) -> CertifiedMoments {
+    debug_assert!(sums.iter().all(Csum::is_exact));
+    let words = |sum: Csum, power| {
+        let (high, low) = sum.words();
+        [Wide::new(high, power), Wide::new(low, power)]
     };
-    Ok(variance_from_moment(moment, n, ddof, 2, &|variance, _| variance))
+    let scale = i64::from(exp);
+    let squares = sums[1..].iter().copied().flat_map(|sum| words(sum, 2 * scale));
+    CertifiedMoments::from_terms(words(sums[0], scale), squares, count)
 }

@@ -600,6 +600,9 @@ See [Cumulation and DatetimeIndex](cumulation.md#cumulation-and-datetimeindex) f
 
 ### df.fulfill() -> None
 
+Refresh publishes all stale cached columns together. If any column fails, the
+frame, existing views and memory budget retain their pre-call state.
+
 Batch-refresh every cached indicator column's stale tail in place
 (`O(lookback + new rows)` each, not an `O(n)` recompute), and return `None`.
 
@@ -748,15 +751,21 @@ assert clone.equals(df) and copy.deepcopy(df).equals(df)
 assert pickle.loads(pickle.dumps(volas.NA)) is volas.NA
 ```
 
-After Python decodes the pickle, volas validates the current record format,
-column payloads and the typed state of cached directives before restoring them.
+Load pickles only from sources you trust. Python executes the outer pickle
+protocol before volas can validate its state.
+
+The supported volas pickle format is version 9. A DataFrame state has six
+fields: `format`, `version`, `type`, `index`, `columns` and `continuation`.
+The continuation is a `bytes` record starting with `VOLASCT1`. Volas validates
+it against the decoded data and complete index before restoring the frame.
 Wrong Python field types can raise `TypeError`. Invalid record fields, unknown
 stored dtype tags and schema-version mismatches raise `ValueError`. A dtype
 refusal from the library retains its specific `DTypeError` or
 `UnsupportedDTypeError` class. Layout arithmetic overflow raises
 `OutOfBoundsError` (`OverflowError`). Restoration that exceeds the memory budget
 or encounters an allocator refusal raises `MemoryError`. Recreate persisted data
-and caches from their source after upgrading to 4.0.0. [Exception classes](functions.md#errors)
+and caches from their source when upgrading from an older pickle format.
+[Exception classes](functions.md#errors)
 
 ### df.to_numpy(dtype=None, na_value=...) -> np.ndarray
 

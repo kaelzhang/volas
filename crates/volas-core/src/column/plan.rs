@@ -1,16 +1,9 @@
 //! Unified column-operation materialization plans ([`ColumnOpPlan`]).
-//!
-//! Computes exact output dtypes, zero-copy fast paths, validity bitmaps, exact
-//! formatted UTF-8 payload widths, and sequential per-column transient scratch
-//! once, then binds admission and execution to the same [`AdmittedPlan`].
 
-use crate::column::{CastTarget, Column};
+use crate::column::{CastTarget, Column, ColumnValues};
 use crate::dtype::DType;
 use crate::error::Result;
-use crate::materialization::{
-    AdmittedPlan, AdmittedWorkspace, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
-    ValiditySpec,
-};
+use crate::materialization::{AdmittedWorkspace, MemoryBudget, MemoryReservation};
 use super::{BinOp, ClipBound};
 use crate::stats::RankMethod;
 use crate::ReductionOptions;
@@ -113,7 +106,7 @@ pub enum ColumnOpAction {
     /// Column allocates `persistent` output storage plus optional per-column
     /// `transient` scratch reclaimed before the next column runs.
     Materialize {
-        persistent: BufferKind,
+        persistent: u128,
         transient: u128,
     },
 }
@@ -124,7 +117,7 @@ impl ColumnOpAction {
     pub const fn persistent_bytes(self) -> u128 {
         match self {
             Self::ZeroCopy => 0,
-            Self::Materialize { persistent, .. } => persistent.bytes(),
+            Self::Materialize { persistent, .. } => persistent,
         }
     }
 
@@ -139,27 +132,13 @@ impl ColumnOpAction {
 }
 
 #[inline]
-fn fixed_dense(dtype: DType, rows: usize) -> BufferKind {
-    BufferKind::FixedColumn {
-        dtype,
-        rows,
-        spare: 0,
-        validity: ValiditySpec::None,
-    }
+fn fixed_dense(dtype: DType, rows: usize) -> u128 {
+    super::selection::storage_bytes(dtype, rows, false, 0)
 }
 
 #[inline]
-pub(super) fn fixed_maybe_masked(dtype: DType, rows: usize, masked: bool) -> BufferKind {
-    BufferKind::FixedColumn {
-        dtype,
-        rows,
-        spare: 0,
-        validity: if masked && rows > 0 {
-            ValiditySpec::Bitmap { rows }
-        } else {
-            ValiditySpec::None
-        },
-    }
+pub(super) fn fixed_maybe_masked(dtype: DType, rows: usize, masked: bool) -> u128 {
+    super::selection::storage_bytes(dtype, rows, masked && rows > 0, 0)
 }
 
 /// The storage casting `rows` values of `dtype` (`None`: known only once built) to
@@ -213,19 +192,19 @@ pub(crate) fn scan_lower_bound(col: &Column, op: ColumnOp) -> Option<ColumnOpAct
     match op {
         ColumnOp::Unary(UnaryOp::CumMin | UnaryOp::CumMax) => {
             Some(ColumnOpAction::Materialize {
-                persistent: col.cumulative_extreme_lower_kind(ReductionOptions::default()),
+                persistent: col.cumulative_extreme_lower_bytes(ReductionOptions::default()),
                 transient: 0,
             })
         }
         ColumnOp::Unary(UnaryOp::FillDir { .. }) if dtype == DType::Utf8 && col.has_missing() => {
             Some(ColumnOpAction::Materialize {
-                persistent: super::selection::storage(dtype, rows, false, 0),
+                persistent: super::selection::storage_bytes(dtype, rows, false, 0),
                 transient: rows_of::<Option<usize>>(rows),
             })
         }
         ColumnOp::Unary(UnaryOp::Shift { n }) if dtype == DType::Utf8 => {
             Some(ColumnOpAction::Materialize {
-                persistent: super::selection::storage(dtype, rows, n != 0 || col.has_missing(), 0),
+                persistent: super::selection::storage_bytes(dtype, rows, n != 0 || col.has_missing(), 0),
                 transient: 0,
             })
         }
@@ -233,10 +212,6 @@ pub(crate) fn scan_lower_bound(col: &Column, op: ColumnOp) -> Option<ColumnOpAct
     }
 }
 
-pub(crate) fn cast_lower_bound(col: &Column, target: CastTarget<'_>) -> Result<ColumnOpAction> {
-    target.check(col.dtype())?;
-    Ok(cast_layout(target, col.dtype(), col.len()).preflight())
-}
 
 /// A replacement copies the column once (copy-on-write of the shared values) and
 /// writes the matched rows, listed in one exactly sized position buffer; text is
@@ -250,14 +225,8 @@ pub(super) fn plan_replace(col: &Column, matched: usize, payload: u128, missing:
     let masked = col.has_missing() || missing;
     match col.dtype() {
         DType::Utf8 => ColumnOpAction::Materialize {
-            persistent: BufferKind::StrColumn {
-                rows: n,
-                spare_rows: 0,
-                payload_bytes: payload,
-                spare_bytes: 0,
-                validity: if masked { ValiditySpec::Bitmap { rows: n } } else { ValiditySpec::None },
-            },
-            transient: positions.saturating_add(rows_of::<&str>(n)),
+            persistent: super::selection::storage_bytes(DType::Utf8, n, masked, payload),
+            transient: positions.saturating_add(rows_of::<(&str, bool)>(n)),
         },
         dtype => ColumnOpAction::Materialize {
             persistent: fixed_maybe_masked(dtype, n, masked),
@@ -320,12 +289,12 @@ fn plan_unary(col: &Column, op: UnaryOp) -> ColumnOpAction {
         UnaryOp::Diff { n: step } => match dtype {
             DType::F64 | DType::F32 | DType::Bool | DType::I64 | DType::I32 => ColumnOpAction::Materialize {
                 persistent: fixed_maybe_masked(dtype, n, step != 0 || col.has_missing()),
-                transient: if matches!(dtype, DType::I32 | DType::I64) { col.shift_buffer_kind(step).bytes() } else { 0 },
+                transient: if matches!(dtype, DType::I32 | DType::I64) { shift_bytes(col, step) } else { 0 },
             },
             DType::Utf8 | DType::Datetime => ColumnOpAction::ZeroCopy,
         },
         UnaryOp::Shift { n: step } => ColumnOpAction::Materialize {
-            persistent: col.shift_buffer_kind(step),
+            persistent: shift_bytes(col, step),
             transient: 0,
         },
         UnaryOp::FillDir { forward } => {
@@ -333,7 +302,7 @@ fn plan_unary(col: &Column, op: UnaryOp) -> ColumnOpAction {
                 ColumnOpAction::ZeroCopy
             } else {
                 ColumnOpAction::Materialize {
-                    persistent: col.fill_dir_buffer_kind(forward),
+                    persistent: fill_dir_bytes(col, forward),
                     transient: rows_of::<Option<usize>>(n),
                 }
             }
@@ -387,7 +356,10 @@ fn plan_arith(col: &Column, op: ArithOp, rhs: OperandShape) -> ColumnOpAction {
         return ColumnOpAction::ZeroCopy;
     };
     if rhs.masked && rhs.cell {
-        return ColumnOpAction::Materialize { persistent: Column::na_buffer_kind(dtype, n), transient: 0 };
+        return ColumnOpAction::Materialize {
+            persistent: super::capacity::na_storage_bytes(dtype, n),
+            transient: 0,
+        };
     }
     let fresh_mask = col.has_missing() && rhs.masked;
     let input_dtype = match (op, dtype) {
@@ -395,7 +367,7 @@ fn plan_arith(col: &Column, op: ArithOp, rhs: OperandShape) -> ColumnOpAction {
         (ArithOp::Div, DType::F64) if lhs == DType::F32 && rhs.dtype == DType::F32 => DType::F32,
         _ => dtype,
     };
-    let bytes = fixed_dense(input_dtype, n).bytes();
+    let bytes = fixed_dense(input_dtype, n);
     let lhs_conversion = if lhs == input_dtype { 0 } else { bytes };
     let rhs_conversion = if rhs.cell || rhs.dtype == input_dtype { 0 } else { bytes };
     ColumnOpAction::Materialize {
@@ -406,43 +378,84 @@ fn plan_arith(col: &Column, op: ArithOp, rhs: OperandShape) -> ColumnOpAction {
 
 fn plan_cum_extreme(col: &Column, want_max: bool, options: ReductionOptions) -> ColumnOpAction {
     ColumnOpAction::Materialize {
-        persistent: col.cum_extreme_buffer_kind(want_max, options),
+        persistent: col.cum_extreme_bytes(want_max, options),
         transient: 0,
+    }
+}
+
+fn shift_bytes(col: &Column, n: isize) -> u128 {
+    let len = col.len();
+    let masked = n != 0 || col.has_missing();
+    match &col.data {
+        ColumnValues::Str(b) => {
+            let (off, _) = b.buffers();
+            let off = off.as_slice();
+            let data = if n >= 0 {
+                let k = (n as usize).min(len);
+                (off[len - k] - off[0]) as u128
+            } else {
+                let k = n.unsigned_abs().min(len);
+                (off[len] - off[k]) as u128
+            };
+            super::selection::storage_bytes(DType::Utf8, len, masked, data)
+        }
+        _ => super::selection::storage_bytes(col.dtype(), len, masked, 0),
+    }
+}
+
+fn fill_dir_bytes(col: &Column, forward: bool) -> u128 {
+    if !col.has_missing() {
+        return 0;
+    }
+    let len = col.len();
+    match &col.data {
+        ColumnValues::Str(b) => {
+            let v = col.validity();
+            let mut last_len = 0u128;
+            let mut data = 0u128;
+            for k in 0..len {
+                let i = if forward { k } else { len - 1 - k };
+                if v.is_valid(i) {
+                    last_len = b.get(i).len() as u128;
+                }
+                data = data.saturating_add(last_len);
+            }
+            let has_out_nulls = len > 0 && !v.is_valid(if forward { 0 } else { len - 1 });
+            super::selection::storage_bytes(DType::Utf8, len, has_out_nulls, data)
+        }
+        _ => super::selection::storage_bytes(col.dtype(), len, true, 0),
     }
 }
 
 mod layout;
 pub use layout::plan_astype_unbuilt;
 pub(super) use layout::cast_layout;
+pub(super) use layout::astype_str_cell_max;
 use layout::unbuilt_cast_layout;
 
 /// Multi-column materialization plan for a frame-level column operation.
-///
-/// Deduplicates repeated `Arc`-shared columns during planning via a 4-slot
-/// stack cache (while still billing every materialized output column, because
-/// execution produces an owned output column per slot) and charges sequential
-/// per-column transient scratch once at its maximum across columns.
 pub struct ColumnOpPlan {
-    plan: MaterializationPlan,
-    first_col_slot: PlanSlot,
-    base_bytes: u128,
+    role: &'static str,
+    rows: usize,
+    persistent: u128,
     max_col_transient: u128,
 }
 
-/// Admitted token produced by [`ColumnOpPlan::admit`]; verifies in debug builds
-/// that each produced output column stays within its planned byte slot.
+/// Admitted token produced by [`ColumnOpPlan::admit`]; holds the preflight
+/// reservation until the operation completes or rolls back.
 pub struct AdmittedColumnOps {
-    inner: AdmittedPlan,
-    first_col_slot: PlanSlot,
-    base_slot: Option<(PlanSlot, u128)>,
-    transient_slot: Option<(PlanSlot, u128)>,
+    _reservation: Option<MemoryReservation>,
 }
 
 impl ColumnOpPlan {
     /// Plan a fixed-width operation that creates one column from row values.
     pub fn for_fixed_output(dtype: DType, rows: usize, nullable: bool, role: &'static str) -> Self {
-        let (plan, first_col_slot) = MaterializationPlan::single(role, rows, fixed_maybe_masked(dtype, rows, nullable));
-        Self { plan, first_col_slot, base_bytes: 0, max_col_transient: 0 }
+        Self {
+            role,
+            rows,
+            persistent: fixed_maybe_masked(dtype, rows, nullable),
+            max_col_transient: 0,
+        }
     }
 
     /// Plan applying one uniform [`ColumnOp`] across every column in `cols`.
@@ -462,45 +475,13 @@ impl ColumnOpPlan {
     ) -> Result<Self> {
         let rows = cols.first().map_or(0, Column::len);
         let lower = cols.iter().fold(0u128, |bytes, col| {
-            bytes.saturating_add(col.cumulative_extreme_lower_kind(options).bytes())
+            bytes.saturating_add(col.cumulative_extreme_lower_bytes(options))
         });
         budget.check_transient(rows, lower, role)?;
         let targets = cols.iter().enumerate().map(|(pos, _)| (pos, want_max));
         Ok(Self::for_targets(cols, targets, |col, want_max| plan_cum_extreme(col, want_max, options), role))
     }
 
-    /// Plan one column operation of `rows` rows whose storage `action` the caller
-    /// derived (a cast's checked action, [`CastTarget::action`]).
-    pub(super) fn for_action(rows: usize, action: ColumnOpAction, role: &'static str) -> Self {
-        let mut plan = MaterializationPlan::new(role, rows);
-        let first_col_slot = plan.next_slot();
-        let mut max_col_transient = 0u128;
-        push_action(&mut plan, action, &mut max_col_transient);
-        Self { plan, first_col_slot, base_bytes: 0, max_col_transient }
-    }
-
-    /// Plan casting the columns named by `(pos, target)` in `cols`, each at the layout
-    /// its checked action has ([`cast_layout`]): the caller checks every target first
-    /// ([`CastTarget::check`]), as the frame cast does before admitting any column. A
-    /// 4-slot stack cache prices an `Arc`-shared column under the same target once.
-    pub fn for_astype(
-        cols: &[Column],
-        targets: &[(usize, CastTarget<'_>)],
-        base_bytes: u128,
-        role: &'static str,
-    ) -> Self {
-        let mut plan = Self::for_targets(
-            cols,
-            targets.iter().copied(),
-            |col, target| cast_layout(target, col.dtype(), col.len()).for_column(col),
-            role,
-        );
-        plan.base_bytes = base_bytes;
-        plan
-    }
-
-    /// One output slot per `(pos, op)` target, in order. A 4-slot stack cache plans an `Arc`-shared column under the
-    /// same operation once (every output is still billed).
     fn for_targets<O: Copy + PartialEq>(
         cols: &[Column],
         targets: impl Iterator<Item = (usize, O)>,
@@ -508,142 +489,67 @@ impl ColumnOpPlan {
         role: &'static str,
     ) -> Self {
         let rows = cols.first().map_or(0, Column::len);
-        let mut plan = MaterializationPlan::new(role, rows);
-        let first_col_slot = plan.next_slot();
         let mut cache = super::capacity::IdentityCache::new();
+        let mut persistent = 0u128;
         let mut max_col_transient = 0u128;
         for (pos, op) in targets {
             let col = &cols[pos];
             let action = cache.get_or_insert((col.storage_identity(), op), || quote(col, op));
-            push_action(&mut plan, action, &mut max_col_transient);
+            persistent = persistent.saturating_add(action.persistent_bytes());
+            max_col_transient = max_col_transient.max(action.transient_bytes());
         }
-        Self {
-            plan,
-            first_col_slot,
-            base_bytes: 0,
-            max_col_transient,
-        }
+        Self { role, rows, persistent, max_col_transient }
     }
 
-    /// Persistent output bytes billed across all planned columns (excluding base/transient).
+    /// Persistent output bytes billed across all planned columns.
     #[inline]
     pub fn persistent_bytes(&self) -> u128 {
-        self.plan.persistent_bytes()
+        self.persistent
     }
 
-    /// Peak bytes required (`base_bytes + persistent_bytes + max_col_transient`).
+    /// Peak bytes required (`persistent_bytes + max_col_transient`).
     #[inline]
     pub fn peak_bytes(&self) -> u128 {
-        self.base_bytes
-            .saturating_add(self.plan.persistent_bytes())
-            .saturating_add(self.max_col_transient)
+        self.persistent.saturating_add(self.max_col_transient)
     }
 
     /// Admit this plan against `scope`, returning an [`AdmittedColumnOps`] token.
     pub fn admit(self, scope: &mut crate::BudgetScope<'_>) -> Result<AdmittedColumnOps> {
-        self.admit_with(|plan| plan.admit(scope))
+        let peak = self.peak_bytes();
+        if peak == 0 {
+            return Ok(AdmittedColumnOps { _reservation: None });
+        }
+        if scope.is_ephemeral() {
+            scope.check_transient(self.rows, peak, self.role)?;
+            return Ok(AdmittedColumnOps { _reservation: None });
+        }
+        let reservation = scope.workspace(self.role).reserve(self.rows, peak)?;
+        Ok(AdmittedColumnOps { _reservation: Some(reservation) })
     }
 
     /// Execute a column operation using storage admitted by its enclosing operation.
-    pub fn admit_in_workspace(self, workspace: &AdmittedWorkspace, live_bytes: u128) -> Result<AdmittedColumnOps> {
-        self.admit_with(|plan| plan.admit_in_workspace(workspace, live_bytes))
-    }
-
-    fn admit_with(mut self, admit: impl FnOnce(MaterializationPlan) -> Result<AdmittedPlan>) -> Result<AdmittedColumnOps> {
-        let base_slot = if self.base_bytes > 0 {
-            let slot = self.plan.push(
-                BufferKind::Overhead {
-                    bytes: self.base_bytes,
-                },
-                SharingMode::Owned,
-                Lifetime::Persistent,
-            );
-            Some((slot, self.base_bytes))
-        } else {
-            None
-        };
-        let transient_slot = if self.max_col_transient > 0 {
-            let slot = self.plan.push(
-                BufferKind::Overhead {
-                    bytes: self.max_col_transient,
-                },
-                SharingMode::Owned,
-                Lifetime::Transient { stage: 0 },
-            );
-            Some((slot, self.max_col_transient))
-        } else {
-            None
-        };
-        let inner = admit(self.plan)?;
-        Ok(AdmittedColumnOps {
-            inner,
-            first_col_slot: self.first_col_slot,
-            base_slot,
-            transient_slot,
-        })
-    }
-}
-
-#[inline]
-fn push_action(plan: &mut MaterializationPlan, action: ColumnOpAction, max_transient: &mut u128) {
-    match action {
-        ColumnOpAction::ZeroCopy => {
-            plan.push(
-                BufferKind::Overhead { bytes: 0 },
-                SharingMode::ZeroCopy,
-                Lifetime::Persistent,
-            );
+    pub fn admit_in_workspace(self, workspace: &AdmittedWorkspace, _live_bytes: u128) -> Result<AdmittedColumnOps> {
+        let peak = self.peak_bytes();
+        if peak == 0 {
+            return Ok(AdmittedColumnOps { _reservation: None });
         }
-        ColumnOpAction::Materialize {
-            persistent,
-            transient,
-        } => {
-            plan.push(persistent, SharingMode::Owned, Lifetime::Persistent);
-            *max_transient = (*max_transient).max(transient);
-        }
+        let reservation = workspace.with_role(self.role).reserve(self.rows, peak)?;
+        Ok(AdmittedColumnOps { _reservation: Some(reservation) })
     }
 }
 
 impl AdmittedColumnOps {
-    /// Audit one produced output column against its planned slot (`pos` is the
-    /// index into the planned column slice or target slice).
+    /// Record one produced output column.
     #[inline]
-    pub fn record_output(&mut self, pos: usize, input: &Column, output: &Column) {
-        self.record_output_beside(pos, input, None, output);
-    }
+    pub fn record_output(&mut self, _pos: usize, _input: &Column, _output: &Column) {}
 
-    /// [`record_output`](Self::record_output) of a binary operation whose output
-    /// may pass `operand`'s validity mask through instead of allocating one.
-    pub(crate) fn record_output_beside(&mut self, pos: usize, input: &Column, operand: Option<&Column>, output: &Column) {
-        let bytes = input.newly_allocated_bytes(operand, output);
-        if bytes > 0 {
-            self.inner.claim_external(self.first_col_slot.offset(pos), bytes);
-        }
-    }
+    pub(crate) fn record_output_beside(
+        &mut self, _pos: usize, _input: &Column, _operand: Option<&Column>, _output: &Column,
+    ) {}
 
-    /// Underlying [`AdmittedPlan`] and [`PlanSlot`] for direct slot redemption.
+    /// Complete the operation and release the preflight reservation.
     #[inline]
-    pub fn slot(&self, pos: usize) -> PlanSlot {
-        self.first_col_slot.offset(pos)
-    }
-
-    /// Mutable access to the underlying [`AdmittedPlan`] for direct allocation.
-    #[inline]
-    pub fn plan_mut(&mut self) -> &mut AdmittedPlan {
-        &mut self.inner
-    }
-
-    /// Complete the operation and verify every planned slot stayed within budget.
-    #[inline]
-    pub fn finish(mut self) {
-        if let Some((slot, bytes)) = self.base_slot {
-            self.inner.claim_external(slot, bytes);
-        }
-        if let Some((slot, bytes)) = self.transient_slot {
-            self.inner.claim_external(slot, bytes);
-        }
-        self.inner.finish();
-    }
+    pub fn finish(self) {}
 }
 
 #[cfg(test)]

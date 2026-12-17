@@ -37,7 +37,7 @@ fn sliced_frame() -> DataFrame {
 }
 
 #[test]
-fn derive_new_series_columns_retires_schema_and_validates_shape() {
+fn derive_new_series_columns_checks_shape_and_preserves_source_dtypes() {
     let mut base = sliced_frame();
     base.set_column("close", Column::f64(vec![31.0, 40.0, 50.0, 60.0])).unwrap();
 
@@ -47,7 +47,10 @@ fn derive_new_series_columns_retires_schema_and_validates_shape() {
             base.column("aux").unwrap().clone(),
         ])
         .unwrap();
-    assert_ne!(base.names_owner().identity(), cast.names_owner().identity());
+    assert_eq!(base.names(), cast.names());
+    assert_eq!(base.column("close").unwrap().dtype(), DType::F64);
+    assert!(matches!(cast.column("close").unwrap().view(), volas_core::ColumnView::F32(values, _) if values.as_slice() == [31.0, 40.0, 50.0, 60.0]));
+    assert_eq!(base.index().as_ref(), cast.index().as_ref());
     assert_eq!(cast.column("close").unwrap().dtype(), DType::F32);
 
     // Shape mismatches are rejected cleanly.

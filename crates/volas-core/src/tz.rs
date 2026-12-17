@@ -8,7 +8,7 @@ use crate::datetime::{self, Civil};
 use crate::error::{Result, VolasError};
 
 mod cursor;
-mod database;
+pub mod database;
 mod posix;
 mod rules;
 mod tzif;
@@ -105,6 +105,16 @@ impl Tz {
         }
         rules::ZoneRules::load(key, bytes, source, version).map(Tz::Named)
     }
+
+    pub(crate) fn from_record_rules(
+        key: &str, bytes: &[u8], source: &str, release: Option<&str>, scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<Tz> {
+        if !database::valid_key(key) {
+            return Err(VolasError::Value(format!("invalid timezone key {key:?}")));
+        }
+        ZoneRules::load_in_budget(key, bytes, source, release, scope).map(Tz::Named)
+    }
+
 
     /// Construct a fixed zone; zero is UTC and offsets must be under a day.
     ///

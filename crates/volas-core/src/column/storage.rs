@@ -71,6 +71,73 @@ impl AllocationGrowth {
 }
 
 impl Column {
+    /// Overwrite `row` in place with `scalar` if the column's value and validity
+    /// buffers are uniquely owned and require no allocation. Returns `true` on success.
+    #[doc(hidden)]
+    pub fn try_set_scalar_in_place(&mut self, row: usize, scalar: crate::Scalar) -> bool {
+        let len = self.len();
+        if row >= len {
+            return false;
+        }
+        let valid = &mut self.validity;
+        match (&mut self.data, scalar) {
+            (ColumnValues::F64(buf), crate::Scalar::F64(v)) => {
+                if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, true) {
+                    return false;
+                }
+                buf.put(row, v);
+                valid.set_in_bounds(row, len, true);
+                true
+            }
+            (ColumnValues::F64(buf), crate::Scalar::NA(crate::DType::F64)) => {
+                if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, false) {
+                    return false;
+                }
+                buf.put(row, 0.0);
+                valid.set_in_bounds(row, len, false);
+                true
+            }
+            (ColumnValues::Bool(buf), crate::Scalar::Bool(v)) => {
+                if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, true) {
+                    return false;
+                }
+                buf.put(row, v);
+                valid.set_in_bounds(row, len, true);
+                true
+            }
+            (ColumnValues::Bool(buf), crate::Scalar::NA(crate::DType::Bool)) => {
+                if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, false) {
+                    return false;
+                }
+                buf.put(row, false);
+                valid.set_in_bounds(row, len, false);
+                true
+            }
+            (ColumnValues::I64(buf), crate::Scalar::I64(v)) => {
+                if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, true) {
+                    return false;
+                }
+                buf.put(row, v);
+                valid.set_in_bounds(row, len, true);
+                true
+            }
+            (ColumnValues::I64(buf), crate::Scalar::NA(crate::DType::I64)) => {
+                if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, false) {
+                    return false;
+                }
+                buf.put(row, 0);
+                valid.set_in_bounds(row, len, false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
+        dispatch_fixed_buffer!(&self.data, values => values.admit_storage_in(scope), Str(values) => values.admit_storage_in(scope))?;
+        self.validity.admit_storage_in(scope)
+    }
+
     /// Convert a validated non-null label column into an [`crate::IndexKind`] without copying.
     pub(crate) fn to_index_kind(&self, tz: crate::Tz) -> Result<crate::IndexKind> {
         Ok(match &self.data {

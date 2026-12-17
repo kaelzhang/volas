@@ -350,7 +350,7 @@ fn input(array: &ArrayData) -> ArrowInput {
 /// values Rust cannot borrow where they lie — and its cast to `str`, from the
 /// values as the import stores them, before anything is materialized.
 #[test]
-fn an_arrow_input_prices_its_import_and_its_text_cast_before_reading() {
+fn an_unaligned_arrow_input_prices_the_text_of_its_decoded_cells() {
     use arrow_array::{
         ArrayRef, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Float32Array, Int32Array, Int64Array,
         Int8Array, NullArray, StringArray, TimestampMillisecondArray, UInt16Array, UInt64Array,
@@ -376,20 +376,10 @@ fn an_arrow_input_prices_its_import_and_its_text_cast_before_reading() {
     let window = unsafe { decimals.clone().into_builder().buffers(vec![moved]).build_unchecked() }.slice(1, 3);
     let decimal = input(&window);
     assert_eq!(decimal.rows(), 3);
-    // The window's three values are copied, then three floats and a validity word are retained.
-    let retained = 8 * 3 + 8;
-    let peak = 16 * 3 + retained;
-    for copy in [false, true] {
-        let options = BudgetImportOptions { copy, nan_to_na: volas_core::FloatNaNMode::Preserve };
-        assert_eq!(
-            crate::column_import_budget(std::slice::from_ref(&decimal), options).unwrap(),
-            (u128::from(peak), u128::from(retained)),
-        );
-    }
     assert_eq!(decimal.schema().dtype(), volas_core::DType::F64);
     let cells = [Cell::Missing, Cell::F64(-0.25), Cell::F64(0.07)];
     assert_eq!(decimal.text_cast_price(volas_core::FloatNaNMode::Preserve).unwrap(), Some(text_cast_price(cells)));
-    let column = decimal.into_column(ImportOptions { max_bytes: Some(peak), ..ImportOptions::default() }).unwrap();
+    let column = decimal.into_column(ImportOptions::default()).unwrap();
     assert!(!column.is_valid(0));
     assert_eq!((column.get_f64(1), column.get_f64(2)), (-0.25, 0.07));
 

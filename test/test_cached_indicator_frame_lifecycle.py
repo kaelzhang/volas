@@ -1,6 +1,7 @@
 """Regressions for cached indicators, windowed frames and time-frame metadata."""
 
 import pickle
+import re
 
 import numpy as np
 import pytest
@@ -81,7 +82,7 @@ def test_window_read_errors_expire_independently_of_compaction(directive):
         DataFrame(_frame(0, n), window=4, max_lookback=[directive])
         for n in [8, 11]
     ]
-    retained = 4 + frames[0].__reduce__()[1][0]['window']['max_lookback']
+    retained = 4 + volas.directive_lookback(directive)
     for frame in frames:
         frame[directive]
         frame.append(DataFrame({
@@ -203,25 +204,33 @@ def test_reintroduced_ohlcv_columns_use_the_default_on_append(operation, name, v
         assert frame['renamed'].to_list() == [10., values[0] if override else expected]
 
 
-def test_time_frame_restore_requires_the_ohlcv_policy_flag():
+def test_time_frame_restore_refuses_missing_or_corrupt_continuation():
+    # Time-frame header policy flag invariant is pinned in crates/volas-time/tests/forming_bar_restore_invariants.rs.
     source = DataFrame({'volume': [1.]}, index=_timestamps(0), time_frame='5m')
     restore, (state,) = source.__reduce__()
-    state['time_frame'].pop('ohlcv_defaults')
-    with pytest.raises(ValueError, match=r'invalid time frame record fields'):
-        restore(state)
+    assert state['version'] == 9 and isinstance(state['continuation'], bytes)
+    without_cont = {k: v for k, v in state.items() if k != 'continuation'}
+    with pytest.raises(ValueError, match=r'invalid record fields'):
+        restore(without_cont)
+    with pytest.raises(ValueError, match=r'invalid volas pickle: malformed live continuation record'):
+        restore({**state, 'continuation': state['continuation'][:-1]})
+    with pytest.raises(ValueError, match=r'format or schema version'):
+        restore({**state, 'version': 8})
 
 
 def test_time_frame_snapshot_keeps_an_explicit_default_equal_override():
     source = DataFrame({'volume': [1.]}, index=_timestamps(0), time_frame='5m',
                        cumulators={'volume': 'sum'})
     restore, (state,) = source.__reduce__()
-    assert state['time_frame']['by_name'] == [('volume', 'sum')]
-    assert state['time_frame']['ohlcv_defaults'] is True
-    assert restore(state)['volume'].to_list() == [1.0]
+    assert state['version'] == 9 and isinstance(state['continuation'], bytes)
+    restored_explicit = restore(state)
+    assert restored_explicit['volume'].to_list() == [1.0]
+    restored_explicit.append(DataFrame({'volume': [2.]}, index=_timestamps(1)))
+    assert restored_explicit['volume'].to_list() == [3.0]
 
     implicit = DataFrame({'volume': [1.]}, index=_timestamps(0), time_frame='5m')
     load_implicit, (implicit_state,) = implicit.__reduce__()
-    assert implicit_state['time_frame']['by_name'] == []
+    assert implicit_state['version'] == 9 and isinstance(implicit_state['continuation'], bytes)
     restored = load_implicit(implicit_state)
     restored.append(DataFrame({'volume': [2.]}, index=_timestamps(1)))
     assert restored['volume'].to_list() == [3.0]
@@ -231,22 +240,23 @@ def test_time_frame_snapshot_keeps_an_explicit_default_equal_override():
 def test_time_frame_restore_rejects_overrides_for_absent_columns(name, agg):
     source = DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m')
     restore, (state,) = source.__reduce__()
-    held = state['time_frame']
-    held['by_name'] = [(col, rule) for col, rule in held['by_name'] if col != name]
-    held['by_name'].append((name, agg))
-    with pytest.raises(ValueError, match=rf'(?:cumulators|aggregation spec): column "{name}" does not exist in the frame'):
+    with pytest.raises(ValueError, match=rf'cumulators: aggregation spec: column "{name}" is not in the input frame'):
         DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m', cumulators={name: agg})
-    with pytest.raises(ValueError, match=rf'aggregation spec: column "{name}" is not in the input frame'):
-        restore(state)
+    tampered = {**state, 'columns': [(name, state['columns'][0][1])]}
+    with pytest.raises(ValueError, match='live continuation does not match the data'):
+        restore(tampered)
 
 
-def test_time_frame_restore_rejects_absent_baseline_name_in_literal_policy():
+def test_time_frame_restore_rejects_mismatched_columns_and_absent_override():
+    # Literal-policy absent baseline name restore check is pinned in crates/volas-time/tests/forming_bar_restore_invariants.rs.
     source = DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m')
     restore, (state,) = source.__reduce__()
-    state['time_frame']['ohlcv_defaults'] = False
-    state['time_frame']['by_name'] = [('volume', 'sum')]
+    assert state['version'] == 9 and isinstance(state['continuation'], bytes)
     with pytest.raises(ValueError, match=r'aggregation spec: column "volume" is not in the input frame'):
-        restore(state)
+        DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m', cumulators={'volume': 'sum'})
+    tampered = {**state, 'columns': [*state['columns'], ('volume', state['columns'][0][1])]}
+    with pytest.raises(ValueError, match=r'live continuation does not match the data'):
+        restore(tampered)
 
 
 def test_time_frame_restore_preserves_explicit_volume_last_until_renamed():
@@ -311,11 +321,11 @@ def test_time_frame_constructor_rejects_labels_off_its_grid(minutes):
 
 @pytest.mark.parametrize('minutes', [(0, 1), (1, 5)])
 def test_time_frame_restore_rejects_any_label_off_its_grid(minutes):
-    source = DataFrame({'close': [1., 2.]}, index=_timestamps(*minutes), time_frame='1m')
+    source = DataFrame({'close': [1., 2.]}, index=_timestamps(0, 5), time_frame='5m')
     restore, (state,) = source.__reduce__()
-    state['time_frame']['label'] = '5m'
+    bad_index = {**state['index'], 'labels': _timestamps(*minutes).astype('datetime64[ns]').astype('int64')}
     with pytest.raises(ValueError, match=r'00:01.*cumulate'):
-        restore(state)
+        restore({**state, 'index': bad_index})
 
 
 def test_window_exec_respects_the_class_two_history_rule():
@@ -336,15 +346,16 @@ def test_pickle_rejects_an_invalid_cache_extent_and_preserves_stale_provenance()
     _ = source[name]
     source["close"] = np.full(2_000, 7, dtype=np.int64)
     _, (stale,) = source.__reduce__()
-    assert stale["stale_by_write"]
-    corrupt = dict(stale, computed=[dict(stale["computed"][0], valid_rows=2_001)])
-    with pytest.raises(ValueError, match="cached column"):
+    assert stale["version"] == 9 and isinstance(stale["continuation"], bytes)
+    with pytest.raises(ValueError, match="after a column write"):
+        source.to_numpy()
+    corrupt = dict(stale, continuation=stale["continuation"][:-1])
+    with pytest.raises(ValueError, match=re.escape("invalid volas pickle: malformed live continuation record")):
         volas_rs._unpickle(corrupt)
 
     restored = volas_rs._unpickle(stale)
-    _, (restored_state,) = restored.__reduce__()
-    assert restored_state["stale_by_write"]
-    assert restored_state["computed"][0]["binding_key"] == stale["computed"][0]["binding_key"]
+    with pytest.raises(ValueError, match="after a column write"):
+        restored.to_numpy()
     restored.fulfill()
     assert restored[name].iloc[-1] == 7.0
     assert restored["close"].iloc[0] == 7

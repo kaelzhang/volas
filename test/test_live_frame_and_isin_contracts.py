@@ -436,16 +436,15 @@ def test_python_bounded_frame_error_messages():
 
     with pytest.raises(
         ValueError,
-        match=r"max_lookback=\[\] declares no directive — pass the directives the frame "
-              r"computes, or an int \(max_lookback=0 for none\)",
+        match=r"window lookback directives must not be empty\. Pass max_lookback=0 for an empty lookback\.",
     ):
         DataFrame(data, window=3, max_lookback=[])
 
     with pytest.raises(
         ValueError,
         match=r"cannot declare '1\.0': its column name '1' is a data column of this "
-              r"DataFrame\. Rename the data column — df\.rename\(columns=\{'1': "
-              r"'1_data'\}\) — or declare another directive\.",
+              r"frame\. Rename the data column or declare another directive\. "
+              r'For example, df\.rename\(columns=\{"1": "1_data"\}\)\.',
     ):
         DataFrame(
             {"close": [10.0, 20.0, 30.0, 40.0], "1": [1.0, 2.0, 3.0, 4.0]},
@@ -457,9 +456,10 @@ def test_python_bounded_frame_error_messages():
     with pytest.raises(
         ValueError,
         match=r"cannot compute 'mom:10' on this windowed frame: it reads 10 rows before each "
-              r"row, more than the 5 it keeps \(max_lookback\)\. Declare it when constructing "
-              r"the frame — DataFrame\(data, window=5, max_lookback=\[\.\.\., 'mom:10'\]\) — "
-              r"and read its column df\['mom:10'\], or compute it on an unbounded frame\.",
+              r"row, more than the 5 rows kept\. Declare it when constructing "
+              r"the frame, or compute it on an unbounded frame\. Use "
+              r"DataFrame\(data, window=5, max_lookback=\[\.\.\., 'mom:10'\]\) "
+              r"and read df\['mom:10'\]\.",
     ):
         w.exec("mom:10")
 
@@ -468,7 +468,7 @@ def test_python_bounded_frame_error_messages():
         ValueError,
         match=r"cannot compute 'ema:5' from this windowed frame's rows: each of its values "
               r"depends on every row before it, and the frame keeps only its last \d+ rows\. "
-              r"It is declared — read its column df\['ema:5'\]\.",
+              r"It is declared — read its column 'ema:5'\. Use df\['ema:5'\]\.",
     ):
         w_ema.exec("ema:5")
 
@@ -476,8 +476,9 @@ def test_python_bounded_frame_error_messages():
     _ = unbounded["ma:10"]
     with pytest.raises(
         ValueError,
-        match=r"cannot keep 'ma:10' on a windowed frame with max_lookback=3: it reads 9 rows "
-              r"before each row\. Declare it in max_lookback, or drop the column first\.",
+        match=r"cannot keep 'ma:10' on a windowed frame with lookback=3: it reads 9 rows "
+              r"before each row\. Declare it in the window lookback, or drop the column first\. "
+              r'Add "ma:10" to max_lookback or drop the column first\.',
     ):
         DataFrame(unbounded, window=3, max_lookback=3)
 

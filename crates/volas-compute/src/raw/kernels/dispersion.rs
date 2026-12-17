@@ -1,115 +1,49 @@
-//! Rolling dispersion: sliding standard deviation, alone and fused with the mean
-//! (Bollinger bands / bandwidth need both).
+//! Dense rolling dispersion and Bollinger readouts.
 
-use crate::raw::exact_average::DispersionMoments;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::Result as VolasResult;
-use volas_numeric::exact::{anchors_at, read_certified_variance, square_terms, Csum};
-use volas_numeric::window::{normalized_variance_moment, variance_from_moment, UnanchoredVariance};
-use volas_numeric::wide::Wide;
+use volas_numeric::moments::{CertifiedMoments, Dispersion, FixedVariance};
 
-/// Apply a dispersion projection while the input window is available for recovery.
-///
-/// Both the dense batch path and the ring resume path read `(mean, std)` through
-/// [`read_certified_mean_std`] (backed by [`read_certified_variance`]
-/// and [`volas_numeric::window::UnanchoredVariance`]), so every window's output depends
-/// only on its own rows and is bit-identical across batch, incremental resume, and slices.
 pub(crate) fn rolling_dispersion_projected(
     data: &[f64], period: usize, workspace: &AdmittedWorkspace,
-    project: impl Fn(f64, f64, bool, &mut dyn FnMut() -> VolasResult<(Wide, Wide)>) -> VolasResult<f64>,
+    project: impl Fn(f64, f64, bool, Option<&CertifiedMoments>) -> f64,
 ) -> VolasResult<Vec<f64>> {
-    let mut unavailable = || unreachable!("missing dispersion has no moment");
-    let missing = project(f64::NAN, f64::NAN, true, &mut unavailable)?;
-    let mut out = crate::pass::alloc_filled(workspace, data.len(), missing, 0)?;
-    if period != 0 && period <= data.len() {
-        let spill = crate::admission::admit_wide_spill(period, workspace, out.capacity() as u128 * 8)?;
-        rolling_mean_std_each::<true>(data, period, 0, workspace, &spill, |i, mean, std, flat, recover| {
-            out[i] = project(mean, std, flat, recover)?;
-            Ok(())
-        })?;
+    let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
+    if period == 0 || period > data.len() {
+        return Ok(out);
+    }
+
+    let mut moments = FixedVariance::new();
+    let mut bad = super::NonFiniteCounts::default();
+    let mut run = 0;
+    for (row, &value) in data.iter().enumerate() {
+        run = super::flat_run_length(data, row, run, period);
+        if row >= period {
+            let old = data[row - period];
+            if old.is_finite() {
+                moments.update(old, false);
+            } else {
+                bad.remove(old);
+            }
+        }
+        if value.is_finite() {
+            moments.update(value, true);
+        } else {
+            bad.add(value);
+        }
+        if row + 1 < period { continue; }
+        out[row] = if bad.has_any() {
+            project(bad.sum_value(), f64::NAN, false, None)
+        } else if run == period {
+            project(value, 0.0, true, None)
+        } else {
+            let sample = moments.readout(period).expect("complete finite window");
+            let deviation = sample.project(0, Dispersion::StandardDeviation)
+                .expect("positive period");
+            project(sample.mean_wide().value(), deviation, false, Some(&sample))
+        };
     }
     Ok(out)
-}
-
-/// Apply the multiplier to the deviation before projecting back to binary64.
-pub(crate) fn read_scaled_deviation(
-    sums: &[Csum; 3], n: usize, ddof: usize, multiplier: f64,
-    recover: impl FnOnce() -> VolasResult<Wide>,
-) -> VolasResult<f64> {
-    let from_moment = |moment: Wide| {
-        let (variance, power) = normalized_variance_moment(moment, n, ddof);
-        Wide::new(variance.sqrt(), power)
-    };
-    let mut recover = Some(recover);
-    let mut wide = None;
-    let words = sums[0].words();
-    let variance = read_certified_variance(
-        n, ddof, sums.iter().all(Csum::is_exact), words, words, &sums[1..],
-        || {
-            let moment = recover.take().expect("single moment recovery")()?;
-            wide = Some(from_moment(moment));
-            Ok::<_, volas_core::VolasError>(moment)
-        },
-    )?;
-    let deviation = match wide {
-        Some(deviation) => deviation,
-        None if variance.is_normal() => Wide::of(variance.sqrt()),
-        None => from_moment(recover.expect("moment not recovered")()?),
-    };
-    Ok(deviation.product_value(Wide::of(multiplier)))
-}
-
-volas_numeric::fma_dispatch! {
-/// Apply a statistic to the certified variance. Degree-one statistics apply
-/// their square root in normalized units when the variance needs wide recovery.
-#[inline]
-pub(crate) fn read_variance_statistic[E, F: FnOnce() -> Result<Wide, E>, R: Fn(f64, usize) -> f64]::[E, F, R](
-    sums: &[Csum; 3],
-    n: usize,
-    ddof: usize,
-    degree: u8,
-    read: &R,
-    recover: F,
-) -> Result<f64, E> {
-    let (sum, squares) = sums.split_first().expect("sum and square terms");
-    let words = sum.words();
-    let mut recovered = None;
-    let variance = read_certified_variance(
-        n, ddof, sums.iter().all(Csum::is_exact), words, words, squares,
-        || {
-            let moment = recover()?;
-            recovered = Some(moment);
-            Ok::<_, E>(moment)
-        },
-    )?;
-    Ok(match recovered {
-        Some(moment) if degree == 1 => variance_from_moment(moment, n, ddof, degree, read),
-        _ => read(variance, n),
-    })
-}
-}
-
-/// Read the window's mean and deviation. Reuse the same wide accumulator
-/// for the mean when the second moment needs recovery.
-pub(crate) fn read_certified_mean_std(
-    sums: &[Csum; 3],
-    period: usize,
-    ddof: usize,
-    recover: impl FnOnce() -> VolasResult<(Wide, Wide)>,
-) -> VolasResult<(f64, f64)> {
-    let mut mean = sums[0].mean(period as f64);
-    let mut recover = Some(recover);
-    let std = read_variance_statistic(sums, period, ddof, 1, &|v, _| v.sqrt(), || {
-        let (wide_mean, moment) = recover.take().expect("first recovery")()?;
-        mean = wide_mean.value();
-        Ok::<_, volas_core::VolasError>(moment)
-    })?;
-    if !sums[0].is_exact() || !mean.is_finite() || (mean != 0.0 && mean.abs() <= f64::MIN_POSITIVE) {
-        if let Some(recover) = recover {
-            mean = recover()?.0.value();
-        }
-    }
-    Ok((mean, std))
 }
 
 /// Population deviation of each complete, finite window.
@@ -118,119 +52,7 @@ pub(crate) fn rolling_population_deviation(
     period: usize,
     workspace: &AdmittedWorkspace,
 ) -> VolasResult<Vec<f64>> {
-    let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
-    if period != 0 && period <= data.len() {
-        let spill = crate::admission::admit_wide_spill(period, workspace, out.capacity() as u128 * 8)?;
-        rolling_mean_std_each::<false>(data, period, 0, workspace, &spill, |i, _, std, _, _| {
-            out[i] = std;
-            Ok(())
-        })?;
-    }
-    Ok(out)
-}
-
-volas_numeric::fma_dispatch! {
-fn rolling_mean_std_each[const BOLLINGER: bool]::[BOLLINGER](
-    data: &[f64],
-    period: usize,
-    ddof: usize,
-    workspace: &AdmittedWorkspace,
-    spill: &volas_numeric::SpillBudget,
-    emit: impl FnMut(usize, f64, f64, bool, &mut dyn FnMut() -> VolasResult<(Wide, Wide)>) -> VolasResult<()>,
-) -> VolasResult<()> {
-    let mut emit = emit;
-    let n = data.len();
-    if period > n || period < (volas_core::Reduction::Std { ddof }).minimum_observations() {
-        return Ok(());
-    }
-    let memory = || crate::admission::spill_error(workspace, "dispersion recovery");
-    let mut sums = [Csum::default(); 3];
-    let mut bad = super::NonFiniteCounts::default();
-    let mut run = 0usize;
-    let mut overflow_count = 0usize;
-    let mut amort: Option<UnanchoredVariance<'_>> = None;
-    let mut exact: Option<DispersionMoments> = None;
-    for i in 0..n {
-        run = super::flat_run_length(data, i, run, period);
-        let x = data[i];
-        if x.is_finite() {
-            let terms = square_terms(x);
-            overflow_count += usize::from(!terms[1].is_finite());
-            for (s, t) in sums.iter_mut().zip(terms) {
-                s.add(t);
-            }
-        } else {
-            bad.add(x);
-        }
-        let mut leaving_overflow = false;
-        if i >= period {
-            let old = data[i - period];
-            if old.is_finite() {
-                let terms = square_terms(old);
-                leaving_overflow = !terms[1].is_finite();
-                overflow_count -= usize::from(leaving_overflow);
-                for (s, t) in sums.iter_mut().zip(terms) {
-                    s.sub(t);
-                }
-            } else {
-                bad.remove(old);
-            }
-        }
-        if let Some(moments) = &mut exact {
-            let outgoing = data[i - period];
-            if outgoing.is_finite() { moments.update(outgoing, false); }
-            if x.is_finite() { moments.update(x, true); }
-        }
-        let full = i + 1 >= period;
-        if !BOLLINGER && full
-            && !bad.has_any()
-            && run != period
-            && overflow_count == 0
-            // Once wide recovery exists, limit narrow re-sums to block boundaries.
-            && (anchors_at(i, period) || (leaving_overflow && amort.is_none() && exact.is_none()))
-            && !sums.iter().all(Csum::is_exact)
-        {
-            let rows = &data[i + 1 - period..=i];
-            sums = Csum::try_of_rows(rows.iter().copied().map(square_terms), spill)
-                .map_err(|_| memory())?;
-        }
-        if !full {
-            continue;
-        }
-        let flat = run == period;
-        let mut cached = None;
-        let mut recover = || {
-            if let Some(moment) = cached {
-                return Ok(moment);
-            }
-            let moment = if BOLLINGER {
-                let moments = exact.get_or_insert_with(|| {
-                    let mut moments = DispersionMoments::default();
-                    for &value in &data[i + 1 - period..=i] {
-                        moments.update(value, true);
-                    }
-                    moments
-                });
-                Ok(moments.readout(period))
-            } else {
-                let variance = amort.get_or_insert_with(|| UnanchoredVariance::with_budget(spill));
-                variance.try_advance(i, period, n, &|j| data[j])
-                    .and_then(|()| variance.try_mean_and_moment())
-            }.map_err(|_| memory())?;
-            cached = Some(moment);
-            Ok(moment)
-        };
-        let (m, d) = if bad.has_any() {
-            (bad.sum_value(), f64::NAN)
-        } else if flat {
-            (x, 0.0)
-        } else {
-            read_certified_mean_std(&sums, period, ddof, &mut recover)?
-        };
-        emit(i, m, d, flat, &mut recover)?;
-    }
-    Ok(())
-}
+    rolling_dispersion_projected(data, period, workspace, |_, deviation, _, _| deviation)
 }
 
 volas_numeric::fma_dispatch! {

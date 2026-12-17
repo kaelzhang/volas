@@ -1,9 +1,9 @@
-use crate::ring::{RingBuffer, RingLayout, RingRow, RingSeed};
+use crate::resume::{CaptureRequest, IndicatorInput, IndicatorStep};
 use crate::{
-    indicators, raw::indicators as raw, write_ring_state, IndicatorCodec, IndicatorKernel,
+    indicators, raw::indicators as raw, IndicatorCodec, IndicatorKernel,
 };
-use volas_core::materialization::{AdmittedWorkspace, StateWorkspace};
-use volas_core::{Column, MaterializationPlan, MemoryBudget, NanPolicy, Scalar, Validity, VolasError};
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::{Column, MemoryBudget, NanPolicy, Scalar, Validity, VolasError};
 use crate::{Clock, IndicatorOptions};
 
 fn samples(values: &[f64], present: &[bool]) -> Column {
@@ -25,13 +25,8 @@ fn exact(column: &Column, row: usize, value: Option<f64>) {
 }
 
 fn admits_workspace(bytes: u128) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("composite indicator test", 128);
-    let scratch = plan.push_workspace(0, bytes);
-    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let workspace = admitted.workspace(scratch).unwrap();
-    admitted.finish(); _s.commit();
-    workspace
+    let cap = u64::try_from(bytes).ok();
+    MemoryBudget::with_cap(cap).workspace("composite indicator test")
 }
 
 #[test]
@@ -124,43 +119,31 @@ fn percentage_checkpoint_preflight_and_borrowed_step_share_the_full_projection()
     let math = raw::FiniteComposition::percentage(first, second).unwrap();
     let codec = IndicatorCodec::new(IndicatorKernel::FiniteComposition(math), options).unwrap();
     let workspace = admits_workspace(1 << 22);
-    let pass = codec.capture_pass(&[&close], 0, 0..3, &[], &workspace).unwrap();
-    assert_eq!(codec.inspect_words(pass.after.len(), |index| pass.after[index]).unwrap().next_row, 3);
+    let full = Column::f64(vec![2.0 * unit, 3.0 * unit, 4.0 * unit, 4.0 * unit]);
+    let capture = codec
+        .prepare_capture(CaptureRequest {
+            input: IndicatorInput { columns: &[&close], origin: 0 },
+            rows: 0..3,
+            marks: &[],
+            initial: None,
+        })
+        .unwrap()
+        .capture(&workspace)
+        .unwrap();
+    assert_eq!(capture.end.next_row(), 3);
+    let mut encoded = workspace.vec(0).unwrap();
+    codec.encode_state(&capture.end, &mut encoded, &workspace).unwrap();
     let wrong_policy = IndicatorOptions { nan_policy: NanPolicy::Omit, ..options };
     let wrong_codec = IndicatorCodec::new(
         IndicatorKernel::FiniteComposition(raw::FiniteComposition::percentage(first, second).unwrap()),
         wrong_policy,
     ).unwrap();
-    assert!(wrong_codec.inspect_words(pass.after.len(), |index| pass.after[index]).is_err());
-    let mut seeds = [RingSeed::default(); 1];
-    codec.seed_ring(&pass.after, &mut seeds).unwrap();
-    assert_eq!(seeds[0].tails[0].unwrap().get(0), Some(Some(2.0 * unit)));
-    let mut layouts = [RingLayout::default()];
-    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
-    let required = RingBuffer::required_bytes(&layouts).unwrap();
-    let mut state_ws = StateWorkspace::admit("percentage test endpoints", 0, required * 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let mut reservation = state_ws.claim(1, required).unwrap();
-    let mut ring = RingBuffer::open(
-        &layouts,
-        &seeds,
-        pass.after.len(),
-        |snapshot, out| write_ring_state(snapshot, 0..1, out),
-        &mut reservation,
-    )
-    .unwrap()
-    .unwrap();
-    let resident = ring.allocated_bytes();
-    let next_words = codec.state_words_for_prefix(usize::MAX).unwrap();
-    let result = {
-        let mut s = ring.step(RingRow::Last, next_words);
-        let outcome = codec
-            .advance_scalar_ring(&mut s, 0, 3, &[Some(4.0 * unit)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &workspace, resident)
-            .unwrap();
-        assert!(s.prepare());
-        super::unwrap_step(outcome)
-    };
-    assert!(ring.commit_staged());
-    assert_eq!(result, Some((0.5 / 3.5) * 100.0));
+    assert!(wrong_codec.decode_state(encoded.as_slice(), &workspace).is_err());
+    let mut state = codec.decode_state(encoded.as_slice(), &workspace).unwrap();
+    let result = codec
+        .step(&mut state, IndicatorInput { columns: &[&full], origin: 0 }, 3, &workspace)
+        .unwrap();
+    assert_eq!(result, IndicatorStep::Value(Scalar::F64((0.5 / 3.5) * 100.0)));
 }
 
 #[test]
@@ -557,48 +540,41 @@ fn borrowed_mixed_signal_rolls_back_all_stages_on_internal_raise() {
     let storage = admits_workspace(1 << 22);
     let prefix = Column::f64(vec![1.0, 2.0]);
     let full = Column::f64(vec![1.0, 2.0, 3.0]);
-    let pass = codec.capture_pass(&[&prefix], 0, 0..2, &[], &storage).unwrap();
-    let expected = codec.capture_pass(&[&full], 0, 0..3, &[], &storage).unwrap();
-    let nodes = codec.ring_node_count().unwrap();
-    assert_eq!(nodes, 3);
-    let mut layouts = vec![RingLayout::default(); nodes];
-    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
-    let required = RingBuffer::required_bytes(&layouts).unwrap();
-    let mut state_ws = StateWorkspace::admit("signal endpoints", 0, required * 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let mut reservation = state_ws.claim(1, required).unwrap();
-    let mut seeds = vec![RingSeed::default(); nodes];
-    codec.seed_ring(&pass.after, &mut seeds).unwrap();
-    let mut ring = RingBuffer::open(
-        &layouts,
-        &seeds,
-        pass.after.len(),
-        |snapshot, out| write_ring_state(snapshot, 0..3, out),
-        &mut reservation,
-    )
-    .unwrap()
-    .unwrap();
-    let snapshot_words = |r: &RingBuffer| {
-        let mut out = vec![0.0; r.snapshot_len(RingRow::Last)];
-        r.write_snapshot(RingRow::Last, &mut out).unwrap();
-        out
-    };
-    let before = snapshot_words(&ring);
-    let attempt = |ring: &mut RingBuffer, price| -> volas_core::Result<Option<f64>> {
-        let resident = ring.allocated_bytes();
-        let next_words = codec.state_words_for_prefix(usize::MAX)?;
-        let outcome = {
-            let mut s = ring.step(RingRow::Last, next_words);
-            let outcome = codec.advance_scalar_ring(&mut s, 0, 2, &[Some(price)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &storage, resident)?;
-            assert!(s.prepare());
-            outcome
-        };
-        assert!(ring.commit_staged());
-        Ok(super::unwrap_step(outcome))
-    };
-    assert!(matches!(attempt(&mut ring, f64::INFINITY), Err(VolasError::Value(_))));
-    assert_eq!(snapshot_words(&ring), before);
-    let result = attempt(&mut ring, 3.0).unwrap();
-    assert_eq!(result, Some(expected.values.get_f64(2)));
+    let pass = codec
+        .prepare_capture(CaptureRequest {
+            input: IndicatorInput { columns: &[&prefix], origin: 0 },
+            rows: 0..2,
+            marks: &[],
+            initial: None,
+        })
+        .unwrap()
+        .capture(&storage)
+        .unwrap();
+    let expected = codec
+        .prepare_capture(CaptureRequest {
+            input: IndicatorInput { columns: &[&full], origin: 0 },
+            rows: 0..3,
+            marks: &[],
+            initial: None,
+        })
+        .unwrap()
+        .capture(&storage)
+        .unwrap();
+    let mut state = pass.end;
+    let mut before = storage.vec(0).unwrap();
+    codec.encode_state(&state, &mut before, &storage).unwrap();
+    let bad = Column::f64(vec![1.0, 2.0, f64::INFINITY]);
+    assert!(matches!(
+        codec.step(&mut state, IndicatorInput { columns: &[&bad], origin: 0 }, 2, &storage),
+        Err(VolasError::Value(_))
+    ));
+    let mut after_err = storage.vec(0).unwrap();
+    codec.encode_state(&state, &mut after_err, &storage).unwrap();
+    assert_eq!(after_err.as_slice(), before.as_slice());
+    let result = codec
+        .step(&mut state, IndicatorInput { columns: &[&full], origin: 0 }, 2, &storage)
+        .unwrap();
+    assert_eq!(result, IndicatorStep::Value(Scalar::F64(expected.values.get_f64(2))));
 }
 
 #[test]
@@ -624,7 +600,7 @@ fn stochastic_warmup_and_skipped_close_restore_each_stage_at_every_split() {
         for split in 0..close.len() {
             let pass = codec.capture_pass(&homes, 80, 0..split, &[], &storage).unwrap();
             let mut restored = codec.restore(&pass.after, &storage).unwrap();
-            let mut seeds = vec![RingSeed::default(); codec.ring_node_count().unwrap()];
+            let mut seeds = vec![crate::ring::RingSeed::default(); codec.ring_node_count().unwrap()];
             let seeded = codec.seed_ring(&pass.after, &mut seeds);
             assert_eq!(seeded.is_ok(), pass.after.len() == codec.ring_state_words().unwrap());
             for row in split..close.len() {

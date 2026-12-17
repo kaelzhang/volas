@@ -15,10 +15,11 @@ mod fold_plan;
 mod forming_bar;
 mod time_frame;
 
-pub use agg::{Agg, AggSpec, AggSpecSnapshot};
+pub use agg::{AggSpec, TimeError};
 pub use cumulate::{aggregate_period, cumulate, Cumulator};
-pub use forming_bar::{FoldOutcome, FormingBar, FormingBarSnapshot, RestoredOpenMeta};
+pub use forming_bar::{FoldOutcome, FormingBar, FormingEdit, FormingTransition};
 pub use time_frame::{Span, TimeFrame};
+pub use volas_core::CombineOp;
 
 #[cfg(test)]
 mod cumulate_fold_invariants;

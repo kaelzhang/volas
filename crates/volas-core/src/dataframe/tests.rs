@@ -74,12 +74,13 @@ fn append_extends() {
 }
 
 #[test]
-fn names_arc_is_pointer_stable_across_row_appends() {
+fn row_append_preserves_the_named_schema() {
     let mut df = sample();
-    let before = df.names_owner().identity();
-    assert_eq!(df.names_owner().as_slice(), df.names());
+    let original = df.try_clone().unwrap();
     df.append(&sample()).unwrap();
-    assert_eq!(before, df.names_owner().identity());
+    assert_eq!(df.names(), original.names());
+    assert_eq!(df.column("a").unwrap().dtype(), original.column("a").unwrap().dtype());
+    assert_eq!(df.column("b").unwrap().dtype(), original.column("b").unwrap().dtype());
 }
 
 #[test]

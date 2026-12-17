@@ -4,7 +4,6 @@
 
 use pyo3::prelude::*;
 use volas_core::{Column, ColumnIdentity, DType, MemoryBudget, UnaryOp};
-use volas_directive::live::TfDerivation;
 
 use crate::cell_scalar::CellScalar;
 use crate::convert::DecimalPlaces;
@@ -60,34 +59,12 @@ impl PyDataFrame {
     pub(crate) fn isin(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let mut budget = MemoryBudget::host_default();
         let df = &self.data_view(&mut budget)?;
-        let source = crate::isin::prepare_isin_source(values, &mut budget)?;
-        let mut by_dtype = crate::cell_scalar::PerDType::<Vec<volas_core::Column>>::new();
-        let probes: Vec<Vec<volas_core::Column>> = df
-            .columns()
-            .iter()
-            .map(|col| {
-                let dt = col.dtype();
-                by_dtype
-                    .get_or_try_init(dt, || {
-                        crate::isin::admit_isin_source(dt, &source, &mut budget)
-                    })
-                    .cloned()
-            })
-            .collect::<PyResult<_>>()?;
-        drop(source);
-        let out = py
-            .detach(|| {
-                let mut scope = budget.scope();
-                let mut cols = Vec::with_capacity(df.width());
-                for (col, col_probes) in df.columns().iter().zip(&probes) {
-                    cols.push(col.isin_many(col_probes, &mut scope)?);
-                }
-                let frame = df.same_schema(cols, df.index().clone())?;
-                scope.commit();
-                Ok::<_, volas_core::VolasError>(frame)
-            })
-            .map_err(pyerr)?;
-        PyDataFrame::plain(out)
+        let out = crate::isin::with_membership(values, &mut budget, |inputs, budget| {
+            py.detach(|| df.isin_many(inputs, budget))
+        })?;
+        let live = volas_directive::live::LiveFrame::new_in(out, &mut budget)
+            .map_err(crate::errors::service_pyerr)?;
+        Ok(Self::from_live(live))
     }
     /// Replace cells equal to `to_replace` with `value`, per column,
     /// dtype-preserving; a matched column that cannot hold the replacement raises.
@@ -97,7 +74,7 @@ impl PyDataFrame {
         value: &Bound<'_, PyAny>,
     ) -> PyResult<PyDataFrame> {
         let mut budget = MemoryBudget::host_default();
-        self.derive_transformed_in(TfDerivation::Drop, &mut budget, |budget| {
+        let frame = {
             let mut scope = budget.scope();
             let df = &self.data_view(&mut scope)?;
             let mut preparation = scope.scope();
@@ -139,8 +116,9 @@ impl PyDataFrame {
             preparation.commit();
             let out = df.derive_new_series_columns(cols).map_err(pyerr)?;
             scope.commit();
-            Ok(out)
-        })
+            out
+        };
+        PyDataFrame::plain(frame)
     }
     /// Linear interpolation per numeric column. Leading and trailing gaps stay missing.
     pub(crate) fn interpolate(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
@@ -516,7 +494,8 @@ impl PyDataFrame {
     fn cumulative(
         &self, py: Python<'_>, operation: volas_core::Reduction, options: volas_core::ReductionOptions,
     ) -> PyResult<PyDataFrame> {
-        use volas_core::{ColumnOp, ColumnOpPlan, Reduction};
+        use volas_core::column::ColumnOpPlan;
+        use volas_core::{ColumnOp, Reduction};
 
         let mut budget = MemoryBudget::host_default();
         let df = self.data_view(&mut budget)?;
@@ -533,7 +512,6 @@ impl PyDataFrame {
                 _ => None,
             };
             if let Some(plan) = plan {
-                // The per-column reduction still admits its own mask and scratch.
                 budget.check_transient(df.height(), plan.persistent_bytes(), role).map_err(pyerr)?;
             }
             let cols = df.columns().iter().map(|col| {

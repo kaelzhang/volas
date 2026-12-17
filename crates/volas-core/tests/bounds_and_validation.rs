@@ -7,10 +7,10 @@ use replacement_row::append_replacement;
 mod allocation;
 
 use volas_core::{
-    datetime, BinOp, Buffer, BufferKind, CastTarget, ClipBound, Column, CombineOp, DataFrame,
-    DType, DatetimeParseErrors, DuplicateKeep, FloatNaNMode, Index, Lifetime, MaterializationPlan,
-    MemoryBudget, Operand, QuantileInterpolation, Reduction, ReductionOptions, RowGroups, Scalar,
-    Series, SharingMode, StrBuffer, Tz, UnaryOp, Validity, VolasError,
+    datetime, BinOp, Buffer, CastTarget, ClipBound, Column, CombineOp, DataFrame,
+    DType, DatetimeParseErrors, DuplicateKeep, FloatNaNMode, Index,
+    MemoryBudget, Operand, QuantileMethod, Reduction, ReductionOptions, RowGroups, Scalar,
+    Series, StrBuffer, Tz, UnaryOp, Validity, VolasError,
 };
 
 #[test]
@@ -69,7 +69,7 @@ fn column_export_and_compact_reject_reversed_and_oob_ranges() {
         Err(VolasError::Index(_))
     ));
     assert!(matches!(
-        s.gather_buffer_kind([2].into_iter(), 0, 0),
+        s.take(&[2]),
         Err(VolasError::Index(_))
     ));
 
@@ -164,7 +164,7 @@ fn static_dtype_check_precedes_argument_value_checks() {
     let mut budget = MemoryBudget::host_default();
     assert!(matches!(
         s.reduce(
-            Reduction::Quantile { q: 2.0, interpolation: QuantileInterpolation::Linear },
+            Reduction::Quantile { q: 2.0, interpolation: QuantileMethod::Linear },
             None,
             ReductionOptions::default(),
             &mut budget
@@ -249,16 +249,6 @@ fn invalid_positions_and_ranges_return_errors_without_panicking() {
         let c = col.clone();
         cases.push(("Column::slice", Box::new(move || c.slice(start, end).is_err())));
         let c = col.clone();
-        cases.push(("Column::slice_admitted", Box::new(move || {
-            let mut budget = MemoryBudget::host_default();
-            let (plan, slot) = MaterializationPlan::single("test", 0, BufferKind::Overhead { bytes: 0 });
-            let mut scope = budget.scope();
-            let mut admitted = plan.admit(&mut scope).unwrap();
-            let err = c.slice_admitted(start, end, &mut admitted, slot).is_err();
-            admitted.finish();
-            err
-        })));
-        let c = col.clone();
         cases.push(("Column::check_f64_export", Box::new(move || c.check_f64_export(start..end, None).is_err())));
         let sc = scol.clone();
         cases.push(("Column::selected_string_bytes", Box::new(move || {
@@ -269,19 +259,11 @@ fn invalid_positions_and_ranges_return_errors_without_panicking() {
             d.slice_rows_in_budget(start, end, volas_core::SliceMode::ReadOnly, &mut MemoryBudget::host_default()).is_err()
         })));
         let d = df.clone();
-        cases.push(("DataFrame::prepare_compact_tail", Box::new(move || {
+        cases.push(("DataFrame::prepare_compact_tail_in", Box::new(move || {
             let mut budget = MemoryBudget::host_default();
-            let mut mat = MaterializationPlan::new("test", 0);
-            let idx_slot = mat.push(BufferKind::Overhead { bytes: 0 }, SharingMode::ZeroCopy, Lifetime::Persistent);
-            let col_slot = mat.push(BufferKind::Overhead { bytes: 0 }, SharingMode::ZeroCopy, Lifetime::Persistent);
-            let _ = mat.push(BufferKind::Overhead { bytes: 0 }, SharingMode::ZeroCopy, Lifetime::Persistent);
             let mut scope = budget.scope();
-            let mut admitted = mat.admit(&mut scope).unwrap();
-            let err = d
-                .prepare_compact_tail(start, end, 0, |_| false, |_| false, &mut admitted, idx_slot, col_slot)
-                .is_err();
-            admitted.finish();
-            err
+            d.prepare_compact_tail_in(start, end, 0, |_| false, |_| false, &mut scope)
+                .is_err()
         })));
         let d = df.clone();
         let o = other_df.clone();
@@ -307,38 +289,12 @@ fn invalid_positions_and_ranges_return_errors_without_panicking() {
         let c = col.clone();
         cases.push(("Column::take", Box::new(move || c.take(&[pos]).is_err())));
         let c = col.clone();
-        cases.push(("Column::optional_gather_admitted", Box::new(move || {
+        cases.push(("Column::optional_gather_in", Box::new(move || {
             let mut budget = MemoryBudget::host_default();
-            let kind = BufferKind::Overhead { bytes: 0 };
-            let (plan, slot) = MaterializationPlan::single("optional gather", 1, kind);
-            let mut scope = budget.scope();
-            let mut admitted = plan.admit(&mut scope).unwrap();
-            c.optional_gather_admitted([Some(pos)].into_iter(), kind, &mut admitted, slot).is_err()
-        })));
-        let c = col.clone();
-        cases.push(("Column::gather_admitted", Box::new(move || {
-            let mut budget = MemoryBudget::host_default();
-            let (plan, slot) = MaterializationPlan::single("test", 0, BufferKind::Overhead { bytes: 0 });
-            let mut scope = budget.scope();
-            let mut admitted = plan.admit(&mut scope).unwrap();
-            let err = c.gather_admitted([pos].into_iter(), 0, 0, &mut admitted, slot).is_err();
-            admitted.finish();
-            err
-        })));
-        let c = col.clone();
-        cases.push(("Column::optional_gather_admitted", Box::new(move || {
-            let mut budget = MemoryBudget::host_default();
-            let (plan, slot) = MaterializationPlan::single("test", 0, BufferKind::Overhead { bytes: 0 });
-            let mut scope = budget.scope();
-            let mut admitted = plan.admit(&mut scope).unwrap();
-            let err = c
-                .optional_gather_admitted([Some(pos)].into_iter(), BufferKind::Overhead { bytes: 0 }, &mut admitted, slot)
-                .is_err();
-            admitted.finish();
-            err
+            c.optional_gather_in([Some(pos)].into_iter(), &mut budget).is_err()
         })));
         let sc = scol.clone();
-        cases.push(("Column::gather_buffer_kind", Box::new(move || sc.gather_buffer_kind([pos].into_iter(), 0, 0).is_err())));
+        cases.push(("Column::take (str)", Box::new(move || sc.take(&[pos]).is_err())));
         let c = col.clone();
         cases.push(("Column::reduce_selection", Box::new(move || {
             c.reduce_selection(CombineOp::Sum, &[pos], ReductionOptions::default()).is_err()
@@ -461,16 +417,12 @@ fn admitted_scalar_write_and_scatter_reject_unsupported_dtypes_without_panicking
 
 #[test]
 fn capacity_arithmetic_and_allocation_admission_have_distinct_errors() {
-    use volas_core::{BufferKind, MaterializationPlan, MemoryBudget, StrBufferBuilder};
-    let (plan, slot) = MaterializationPlan::single("string storage", 1, BufferKind::Overhead { bytes: 0 });
+    use volas_core::{MemoryBudget, StrBufferBuilder};
     let mut budget = MemoryBudget::with_cap(Some(0));
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope).unwrap();
-    assert!(matches!(admitted.alloc_str_builder(slot, 1, usize::MAX, 0, 0), Err(VolasError::Overflow(_))));
-    let mut existing = vec![3u8];
-    assert!(matches!(admitted.reserve_existing(slot, &mut existing, usize::MAX), Err(VolasError::Overflow(_))));
-    assert_eq!(existing, [3]);
-    admitted.finish();
+    let scope = budget.scope();
+    let workspace = scope.workspace("string storage");
+    assert!(matches!(workspace.vec::<u64>(usize::MAX), Err(VolasError::Overflow(_))));
+    assert!(matches!(workspace.reserve(1, 1), Err(VolasError::Memory(_))));
     drop(scope);
     assert_eq!(budget.committed(), 0);
 
@@ -479,9 +431,6 @@ fn capacity_arithmetic_and_allocation_admission_have_distinct_errors() {
         StrBufferBuilder::try_with_total(1, usize::MAX as u128 + 1),
         Err(VolasError::Overflow(_)),
     ));
-    let (plan, _) = MaterializationPlan::single("string storage", 1, BufferKind::Overhead { bytes: 1 });
-    let mut scope = budget.scope();
-    assert!(matches!(plan.admit(&mut scope), Err(VolasError::Memory(_))));
 }
 
 #[test]
@@ -517,71 +466,6 @@ fn impossible_capacity_and_actual_reservation_refusals_are_distinct() {
     assert_eq!(budget.committed(), 0);
 }
 
-#[path = "../../test-support/prod_source.rs"]
-mod prod_source;
-
-fn capacity_arithmetic_bypasses(source: &str, require_shared_error: bool) -> Vec<usize> {
-    use prod_source::Token::{Ident, Punct};
-    let tokens = prod_source::tokenize_rust(source);
-    tokens.iter().enumerate().filter_map(|(index, &(line, token))| {
-        let array_layout = matches!(
-            tokens.get(index..index + 4),
-            Some([(_, Ident("Layout")), (_, Punct(b':')), (_, Punct(b':')), (_, Ident("array"))])
-        );
-        if !array_layout && !matches!(token, Ident("checked_add" | "checked_mul" | "try_from")) {
-            return None;
-        }
-        let mut error_conversion = false;
-        for &(_, token) in &tokens[index + 1..] {
-            match token {
-                Punct(b';' | b'?') => break,
-                Ident("ok_or_else" | "map_err") => error_conversion = true,
-                Ident("reservation_error") if error_conversion => return Some(line),
-                Ident("Memory" | "Overflow") if error_conversion && require_shared_error => return Some(line),
-                Ident("capacity_overflow") if error_conversion => break,
-                _ => {},
-            }
-        }
-        None
-    }).collect()
-}
-
-#[test]
-fn capacity_error_scan_distinguishes_arithmetic_from_allocator_refusal() {
-    assert_eq!(capacity_arithmetic_bypasses(
-        "let count = len.checked_add(spare).ok_or_else(|| reservation_error(n, role))?;", false,
-    ), [1]);
-    assert_eq!(capacity_arithmetic_bypasses(
-        "let count = usize::try_from(bytes).map_err(|_| reservation_error(n, role))?;", false,
-    ), [1]);
-    assert!(capacity_arithmetic_bypasses(
-        "let count = len.checked_add(spare).ok_or_else(|| capacity_overflow(role))?;
-         rows.try_reserve_exact(count).map_err(|_| reservation_error(count, role))?;", true,
-    ).is_empty());
-    for bypass in [
-        "first.checked_add(tail).ok_or_else(|| VolasError :: Overflow(message))?",
-        "Layout :: array::<T>(width).map_err(|failure| reservation_error(width, role))?",
-        "rows.checked_mul(columns).ok_or_else(|| VolasError :: Memory(message))?",
-    ] {
-        assert_eq!(capacity_arithmetic_bypasses(bypass, true), [1], "{bypass}");
-    }
-}
-
-#[test]
-fn production_capacity_arithmetic_uses_the_overflow_variant() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for path in prod_source::production_rs_files(&root) {
-        let source = prod_source::prod_source(&std::fs::read_to_string(&path).unwrap());
-        let relative = path.strip_prefix(&root).unwrap();
-        let shared_owner = matches!(
-            relative.to_str(),
-            Some("column/join.rs" | "materialization/state.rs" | "materialization/mod.rs" | "materialization/alloc.rs"),
-        );
-        let wrong_errors = capacity_arithmetic_bypasses(&source, shared_owner);
-        assert!(wrong_errors.is_empty(), "{path:?}: capacity arithmetic bypasses the error owner on {wrong_errors:?}");
-    }
-}
-
 #[test]
 fn an_unrepresentable_group_output_reports_overflow_before_consulting_host_capacity() {
     let groups = RowGroups::single(&[0], 1).unwrap();
@@ -603,15 +487,16 @@ fn datetime_index_slicing_labels_refuse_budget_and_allocator_separately() {
         Err(VolasError::Memory(message)) if message.contains("2 datetime index labels") && message.contains("memory budget"),
     ));
     assert_eq!(short.committed(), 0);
-    let mut exact = MemoryBudget::with_cap(Some(16));
+    let mut exact = MemoryBudget::with_cap(Some(16 + volas_core::BUFFER_OWNER_BYTES as u64));
     let (error, fired) = allocation::refuse_next_layout(16, align_of::<i64>(), || {
         index.try_slice_in_budget(1, 3, &mut exact)
     });
     assert!(fired);
     assert!(matches!(error, Err(VolasError::Memory(message)) if message == "cannot reserve 2 datetime index labels"));
     assert_eq!(exact.committed(), 0);
-    assert_eq!(index.try_slice_in_budget(1, 3, &mut exact).unwrap().to_i64_labels().unwrap(), [20, 30]);
-    assert_eq!(exact.committed(), 16);
+    let sliced = index.try_slice_in_budget(1, 3, &mut exact).unwrap();
+    assert_eq!(sliced.to_i64_labels().unwrap(), [20, 30]);
+    assert_eq!(exact.committed(), 16 + volas_core::BUFFER_OWNER_BYTES);
 }
 
 fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {

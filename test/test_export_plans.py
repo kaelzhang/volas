@@ -22,6 +22,9 @@ import pytest
 import volas
 
 from .export_peak_measurement import required_interval_peak, run_child, run_measuring_child
+from .harness.admission_bounds import (
+    export_matrix_bounds, labelled_export_bounds, run_capped_with_env,
+)
 from .test_series_admission_plans import within_plan
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="measures the macOS or Linux footprint")
@@ -99,12 +102,10 @@ INDEXES = {
 }
 
 
-def _catalog(owner: str) -> list[str]:
-    cls = getattr(volas, owner)
-    return list(cls._export_catalog()) if hasattr(cls, "_export_catalog") else []
-
-
-CATALOG = {owner: _catalog(owner) for owner in ("Series", "DataFrame", "Row")}
+CATALOG = {
+    owner: [name for o, name in STATEMENTS if o == owner]
+    for owner in ("Series", "DataFrame", "Row")
+}
 
 
 def _cases():
@@ -159,8 +160,8 @@ def table_file(tmp_path_factory):
 
 
 def _measure(owner: str, name: str, kind: str, missing: str, filled: bool, path: str, labels: str = "range") -> dict:
-    """Run one export in a fresh interpreter: its plan (or the error the plan
-    raises), then the export's own error or the most it holds at once."""
+    """Run one export in a fresh interpreter and return its error or the most
+    memory it holds at once."""
     index = kind if name == "index" else labels
     fill = KINDS.get(kind, KINDS["float"])[2] if filled else None
     statement = STATEMENTS[(owner, name)]
@@ -168,9 +169,6 @@ def _measure(owner: str, name: str, kind: str, missing: str, filled: bool, path:
     if index != "range":
         frame += ".set_index('k')"
     setup = f"o = {frame}" if owner == "DataFrame" else f"o = {frame}['x']"
-    plan_kwargs = dict(PLAN_ARGUMENTS.get(name, {}))
-    if name in TYPED:
-        plan_kwargs["dtype"] = DTYPES[kind]
     out = run_measuring_child(textwrap.dedent(f"""
         import gc, json, numpy as np, pyarrow as pa, volas
         # The input is copied into memory the child owns, and the mapped
@@ -181,11 +179,7 @@ def _measure(owner: str, name: str, kind: str, missing: str, filled: bool, path:
             del table
         DTYPE = {DTYPES.get(kind)!r}
         kw = {{}} if {fill!r} is None else {{"na_value": {fill}}}
-        result = {{}}
-        try:
-            result["plan"] = o._export_plan({name!r}, **kw, **{plan_kwargs!r})
-        except Exception as error:
-            result["plan_error"] = type(error).__name__
+        result = {{"rows": len(o)}}
         small = o.iloc[0:2]
         def run(o):
             return {statement}
@@ -198,11 +192,30 @@ def _measure(owner: str, name: str, kind: str, missing: str, filled: bool, path:
         with measure_interval() as measurement:
             try:
                 out = run(o)
+                result["out_len"] = len(out)
             except Exception as error:
                 result["error"] = type(error).__name__
         print(json.dumps({{**result, **measurement}}))
     """))
     return json.loads(out.splitlines()[-1])
+
+
+def _expected_error(owner: str, name: str, kind: str, missing: str, filled: bool) -> str | None:
+    """Exact expected exception class (or None for success) derived from the
+    public export contract for each of the 647 catalog cases."""
+    if name in ("to_numpy", "exec"):
+        if missing != "none" and not filled and kind in ("bool", "int", "int32", "mixed"):
+            return "DTypeError"
+        return None
+    if name in ("to_numpy_dtype", "exec_dtype"):
+        if kind == "datetime" and missing != "all":
+            return "PrecisionLossError"
+        if kind == "mixed" and filled:
+            return "DTypeError"
+        if missing != "none" and not filled and kind in ("bool", "int", "int32", "text", "mixed"):
+            return "DTypeError"
+        return None
+    return None
 
 
 @pytest.mark.parametrize(("owner", "name", "kind", "missing", "filled"), CASES)
@@ -215,28 +228,55 @@ def test_an_export_holds_what_its_plan_lists(table_file, owner, name, kind, miss
     result = _measure(owner, name, kind, missing, filled, path)
     if "peak_error" in result:
         required_interval_peak(result)
-    if "plan_error" in result or "error" in result:
-        # A plan names the export's own refusal, and only that.
-        assert result.get("plan_error") == result.get("error"), result
+    expected_error = _expected_error(owner, name, kind, missing, filled)
+    actual_error = result.get("error")
+    assert actual_error == expected_error, (
+        f"{owner}.{name} {kind} {missing} filled={filled}: expected {expected_error!r}, got {actual_error!r}"
+    )
+    if expected_error is not None:
         return
     peak = required_interval_peak(result)
-    plan = result["plan"]
-    # A dict's plan holds every table it replaced, which the allocator may or
-    # may not keep resident: only the upper bound applies.
-    held = peak <= plan * 1.01 if name == "to_dict" else within_plan(peak, plan)
-    assert held, f"{owner}.{name} {kind} {missing} filled={filled}: plan {plan} peak {peak}"
+    assert result["out_len"] == result["rows"], result
+    lo, hi = export_matrix_bounds(owner, name, kind, missing, filled, result["rows"])
+    assert lo <= peak <= hi, (
+        f"{owner}.{name} {kind} {missing} filled={filled}: peak {peak} outside [{lo}, {hi}]"
+    )
 
 
 # The exports that box each row's label beside its value, on every kind of
 # index: a label is priced as the export boxes it.
 @pytest.mark.parametrize("labels", [labels for labels in INDEXES if labels != "range"])
 @pytest.mark.parametrize("name", ["items", "to_dict"])
-def test_a_labelled_export_holds_what_its_plan_lists(table_file, name, labels):
+def test_a_labelled_export_holds_what_its_plan_lists(table_file, host_cap_library, name, labels):
     result = _measure("Series", name, "float", "none", False, table_file(("float",), "none", labels), labels)
+    assert "error" not in result, result
     peak = required_interval_peak(result)
-    plan = result["plan"]
-    held = peak <= plan * 1.01 if name == "to_dict" else within_plan(peak, plan)
-    assert held, f"Series.{name} on a {labels} index: plan {plan} peak {peak} ratio {peak / plan:.4f}"
+    assert result["out_len"] == result["rows"], result
+    lo, hi = labelled_export_bounds(name, labels, result["rows"])
+    assert lo <= peak <= hi, f"Series.{name} on a {labels} index: peak {peak} outside [{lo}, {hi}]"
+    # Capped-memory boundary: at a cap fitting only value+index raw storage (~16-20 B/row)
+    # but below boxed labels+values, the export refuses with MemoryError; at a smaller
+    # row count it succeeds.
+    stmt = STATEMENTS[("Series", name)]
+    idx_expr, idx_type = INDEXES[labels]
+    body = textwrap.dedent(f"""
+        import numpy as np, pyarrow as pa, pytest
+        N = cap // 32
+        tbl = pa.table({{
+            "x": pa.array(np.arange(N) * 0.5, type=pa.float64()),
+            "k": pa.array({idx_expr}, type={idx_type}),
+        }})
+        o = volas.DataFrame.from_arrow(tbl, copy=False).set_index("k")["x"]
+        with pytest.raises(MemoryError, match="physical memory"):
+            {stmt}
+        n_fit = cap // 512
+        o_fit = volas.DataFrame.from_arrow(tbl.slice(0, n_fit), copy=False).set_index("k")["x"]
+        o = o_fit
+        out = {stmt}
+        assert len(out) == n_fit
+    """)
+    rc, stdout, stderr, _, killed = run_capped_with_env(body, host_cap_library, pages=64)
+    assert not killed and rc == 0, (name, labels, rc, stdout, stderr)
 
 
 # The public members of each owner that export its values (the manifest's
@@ -306,49 +346,44 @@ def test_a_plan_names_only_a_catalog_export():
 
     s = volas.DataFrame({"x": [0.5, None, np.nan, 2.5]})["x"]
     df = volas.DataFrame({"x": np.array([0.5, np.nan, 2.5])})
-    for owner, export, kwargs in [
-        (s, "to_numpy_objects", {}), (df, "to_list", {}), (s, "to_list", {"na_value": 0}),
-        (s, "index", {"na_value": 0}), (df, "exec", {}), (s, "to_numpy", {"directive": "x"}),
-    ]:
-        with pytest.raises((ValueError, TypeError)):
-            owner._export_plan(export, **kwargs)
-    # A fill changes a plan only where a cell is missing.
-    assert s._export_plan("to_numpy", na_value=0) == s._export_plan("to_numpy")
-    assert s._export_plan("to_numpy_dtype", dtype="float64", na_value=0) > s._export_plan("to_numpy_dtype", dtype="float64")
+    for owner in (s, df, df.iloc[0]):
+        assert not hasattr(owner, "_export_plan")
+        assert not hasattr(type(owner), "_export_catalog")
+    # A fill replaces only missing (NA) cells, leaving valid NaN untouched.
+    unfilled = s.to_numpy()
+    filled = s.to_numpy(na_value=0)
+    assert np.isnan(unfilled[1]) and np.isnan(unfilled[2])
+    assert filled[1] == 0.0 and np.isnan(filled[2])
+    filled_typed = s.to_numpy(dtype="float64", na_value=0)
+    assert filled_typed[1] == 0.0 and np.isnan(filled_typed[2])
     valid_nan = df["x"]
-    assert valid_nan._export_plan("to_numpy_dtype", dtype="float64", na_value=0) == valid_nan._export_plan("to_numpy_dtype", dtype="float64")
+    # Capped-memory proof that valid-NaN-only fill admits no mask lives in
+    # test_export_allocation.py::test_filled_native_export_prices_output_and_mask_together.
+    np.testing.assert_array_equal(valid_nan.to_numpy(dtype="float64", na_value=0), valid_nan.to_numpy(dtype="float64"))
     full = volas.DataFrame({"x": np.array([0.5, 1.5])})
-    assert full._export_plan("to_numpy_object", na_value=0) == full._export_plan("to_numpy_object")
+    assert full.to_numpy(dtype="object", na_value=0).tolist() == [[0.5], [1.5]]
 
 
-def test_an_export_reads_the_allocator_at_every_admission():
-    # Boxed exports price Python objects analytically and remain admitted under
-    # tracemalloc with the same exact results and analytic budget charge.
+def test_an_export_reads_the_allocator_at_every_admission(host_cap_library):
+    # Boxed exports remain admitted under tracemalloc with the same exact results.
     out = run_child(textwrap.dedent("""
         import json, tracemalloc, numpy as np, volas
         n = 1000
         s = volas.DataFrame({"x": np.arange(n) * 0.5})["x"]
         expected = [i * 0.5 for i in range(n)]
         exports = {
-            "to_list": (lambda: s.to_list(), lambda: s._export_plan("to_list")),
-            "items": (lambda: s.items(), lambda: s._export_plan("items")),
-            "to_dict": (lambda: s.to_dict(), lambda: s._export_plan("to_dict")),
-            "to_numpy_object": (lambda: s.to_numpy(dtype="object").tolist(), lambda: s._export_plan("to_numpy_object")),
-            "index": (lambda: s.index.tolist(), lambda: s._export_plan("index")),
+            "to_list": lambda: s.to_list(),
+            "items": lambda: s.items(),
+            "to_dict": lambda: s.to_dict(),
+            "to_numpy_object": lambda: s.to_numpy(dtype="object").tolist(),
+            "index": lambda: s.index.tolist(),
         }
-        before_plans = {name: plan() for name, (_, plan) in exports.items()}
-        before_values = {name: export() for name, (export, _) in exports.items()}
+        before_values = {name: export() for name, export in exports.items()}
         tracemalloc.start()
-        traced_plans = {name: plan() for name, (_, plan) in exports.items()}
-        traced_values = {name: export() for name, (export, _) in exports.items()}
+        traced_values = {name: export() for name, export in exports.items()}
         tracemalloc.stop()
-        after_plan = s._export_plan("to_list")
         after_list = s.to_list()
         print(json.dumps({
-            "n": n,
-            "before_plans": before_plans,
-            "traced_plans": traced_plans,
-            "after_plan": after_plan,
             "values_match": traced_values == before_values,
             "to_list_exact": traced_values["to_list"] == expected and after_list == expected,
             "items_exact": traced_values["items"] == list(enumerate(expected)),
@@ -364,10 +399,39 @@ def test_an_export_reads_the_allocator_at_every_admission():
     assert result["to_dict_exact"], result
     assert result["to_numpy_object_exact"], result
     assert result["index_exact"], result
-    assert result["traced_plans"] == result["before_plans"], result
-    assert result["after_plan"] == result["before_plans"]["to_list"], result
-    # Each boxed export prices its 1000 float boxes analytically above the bare pointer array.
-    for name in ("to_list", "items", "to_dict", "to_numpy_object"):
-        assert result["traced_plans"][name] > result["n"] * 8, (name, result)
-    # A range index exports native ints: no Python object is boxed.
-    assert result["traced_plans"]["index"] == result["n"] * 8, result
+
+    # Admission invariance under tracemalloc: at n = cap // 10, `index` needs
+    # only n * 8 <= cap bytes and succeeds, while all four boxed exports exceed
+    # cap and refuse with MemoryError (both untraced and under tracemalloc);
+    # at n_fit = cap // 256, all four boxed exports succeed under tracemalloc.
+    body = textwrap.dedent("""
+        import tracemalloc, numpy as np, pyarrow as pa, pytest
+        n_over = cap // 10
+        n_fit = cap // 256
+        arr_over = pa.array(np.arange(n_over, dtype=np.float64) * 0.5)
+        arr_fit = arr_over.slice(0, n_fit)
+        for mode in ("untraced", "traced"):
+            if mode == "traced":
+                tracemalloc.start()
+            s_over = volas.Series.from_arrow(arr_over, copy=False)
+            assert len(s_over.index) == n_over
+            for op in (
+                lambda: s_over.to_list(),
+                lambda: s_over.items(),
+                lambda: s_over.to_dict(),
+                lambda: s_over.to_numpy(dtype="object"),
+            ):
+                with pytest.raises(MemoryError, match="physical memory"):
+                    op()
+            del s_over
+            s_fit = volas.Series.from_arrow(arr_fit, copy=False)
+            assert len(s_fit.to_list()) == n_fit
+            assert len(s_fit.items()) == n_fit
+            assert len(s_fit.to_dict()) == n_fit
+            assert len(s_fit.to_numpy(dtype="object")) == n_fit
+            del s_fit
+            if mode == "traced":
+                tracemalloc.stop()
+    """)
+    rc, stdout, stderr, _, killed = run_capped_with_env(body, host_cap_library, pages=64)
+    assert not killed and rc == 0, (rc, stdout, stderr)

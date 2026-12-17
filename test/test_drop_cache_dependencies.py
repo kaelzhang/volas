@@ -76,5 +76,9 @@ def test_a_warming_slice_can_append_after_dropping_its_only_cache_input():
     assert result['open'].to_list() == [2., 3.]
     assert not result.is_computed('ema:3')
     assert np.isnan(result['ema:3'].to_numpy()).all()
+    assert result._physical_height == len(result)
     state = result.__reduce__()[1][0]
-    assert (state['lead_rows'], state['lead']) == (0, [])
+    assert state['version'] == 9 and isinstance(state['continuation'], bytes)
+    roundtrip = pickle.loads(pickle.dumps(result))
+    assert roundtrip._physical_height == len(roundtrip)
+    assert roundtrip['open'].to_list() == [2., 3.]

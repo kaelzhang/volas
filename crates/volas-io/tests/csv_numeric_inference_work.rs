@@ -1,10 +1,10 @@
 use volas_core::{DType, DataFrame, MemoryBudget};
-use volas_io::{read_csv_table_from_reader, ReadCsvOptions};
+use volas_io::{read_csv_reader_in, CsvReadSelection, ReadCsvOptions};
 
 fn read(input: &str) -> DataFrame {
-    read_csv_table_from_reader(
-        input.as_bytes(), &ReadCsvOptions::default(), MemoryBudget::with_cap(Some(1024 * 1024)),
-    ).unwrap().into_frame(&[], None).unwrap()
+    read_csv_reader_in(
+        input.as_bytes(), &ReadCsvOptions::default(), CsvReadSelection { dates: &[], index: None }, &mut MemoryBudget::with_cap(Some(1024 * 1024)),
+    ).unwrap()
 }
 
 #[test]
@@ -22,9 +22,7 @@ fn float_inference_preserves_exponents_and_signed_zero() {
 }
 
 #[test]
-fn winning_numeric_cells_are_not_reparsed() {
-    // The parser's unit test counts accesses by candidate and phase. The public
-    // reader must preserve the already-classified values through typing.
+fn numeric_inference_preserves_selected_values_after_promotion() {
     let frame = read("integer,promoted\nNA,-000\n-9223372036854775808,NA\n7,1e3\n-0,18446744073709551616\n");
     let ints = frame.column("integer").unwrap();
     assert!(!ints.is_valid(0));

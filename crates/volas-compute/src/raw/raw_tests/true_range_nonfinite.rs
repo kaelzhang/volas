@@ -109,17 +109,13 @@ fn atr_and_natr_captures_and_both_resumes_match_full_at_every_split() {
 fn smma_one_skips_missing_inputs_and_resumes() {
     let x = [-0., f64::INFINITY, 2., f64::NAN, f64::NEG_INFINITY, 3., -0.];
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Column, MaterializationPlan, MemoryBudget, NanPolicy};
+    use volas_core::{Column, MemoryBudget, NanPolicy};
     use crate::{Clock, IndicatorOptions};
     let want = x.map(|v| (!v.is_nan()).then_some(v));
     let options = IndicatorOptions { nan_policy: NanPolicy::Omit, ..IndicatorOptions::default() };
     let codec = IndicatorCodec::new(IndicatorKernel::Smoothing(raw::SmoothingCodec::wilder(1)), options).unwrap();
-    let mut plan = MaterializationPlan::new("SMMA checkpoint convergence", x.len());
-    let scratch = plan.push_workspace(0, 1 << 20);
-    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let workspace = admitted.workspace(scratch).unwrap();
-    admitted.finish(); _s.commit();
+    let budget = MemoryBudget::host_default();
+    let workspace = budget.workspace("SMMA checkpoint convergence");
     let input = Column::f64(x.to_vec());
     let pass = codec.capture_pass(&[&input], 0, 0..x.len(), &[], &workspace).unwrap();
     for (row, expected) in want.into_iter().enumerate() {

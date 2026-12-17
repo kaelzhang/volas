@@ -3,14 +3,13 @@
 
 use std::ops::Range;
 
-use volas_core::{BufferKind, DType, MaterializationPlan, ValiditySpec};
-
+use crate::resume::retention::MavpHistory as History;
 use super::{
     activity_bytes, evicted_lookback, positional_cutoff, quote_scratch_words, read_header, ready, record_words, retained_price_bytes,
-    Covered, History, MavpQuote, MavpSource, MavpStepQuote, RECORD,
+    Covered, MavpQuote, MavpSource, MavpStepQuote, RECORD,
 };
 use crate::resume::{
-    capacity_error, invalid_state, AdmittedWorkspace, Body, Column, IndicatorCodec,
+    capacity_error, invalid_state, AdmittedWorkspace, Body, IndicatorCodec,
     IndicatorCursor, IndicatorState, KernelPass, KernelPoints,
     Result, StageSpecs, Words,
 };
@@ -186,31 +185,17 @@ impl IndicatorCodec {
         let points =
             KernelPoints::uniform_capture_bytes(marks.len(), 0) + quote.point_words as u128 * 8;
         let terminals = (quote.after_words as u128 + quote.before_words as u128) * 8;
-        let column = BufferKind::FixedColumn {
-            dtype: DType::F64,
-            rows: rows.len(),
-            spare: 0,
-            validity: ValiditySpec::Bitmap { rows: rows.len() },
-        };
-        let output_bytes =
-            column.bytes() + column.vec_column_owner_bytes().expect("fixed F64 output");
+        let output_bytes = (rows.len() as u128) * 8 + (rows.len().div_ceil(64) as u128) * 8;
         let activity = quote.peak_state_bytes + quote.retained_price_bytes;
         workspace.check(rows.len(), output_bytes + points + terminals + activity)?;
-        let (plan, slot) = MaterializationPlan::single("MAVP values", rows.len(), column);
-        let mut storage = plan.admit_in_workspace(workspace, points + terminals + activity)?;
-        let mut values = storage.alloc_vec(slot, rows.len())?;
-        let mut validity = storage.alloc_validity_builder(slot, rows.len())?;
+        let mut values = workspace.vec(rows.len())?;
+        let mut validity = crate::column_kernel::AdmittedValidity::new(rows.len(), workspace)?;
         let mut points = KernelPoints::try_with_workspace(
             marks.len(),
             quote.point_words,
-            workspace.with_resident(output_bytes + terminals + activity),
+            workspace.clone(),
         )?;
-        let row_storage = workspace.with_resident(
-            output_bytes
-                + terminals
-                + KernelPoints::uniform_capture_bytes(marks.len(), 0)
-                + quote.point_words as u128 * 8,
-        );
+        let row_storage = workspace.clone();
         let mut state = Covered::new(rows.start);
         let mut cursor = IndicatorCursor::new(rows.start);
         let mut before = workspace.alloc_vec(quote.before_words, output_bytes)?;
@@ -231,8 +216,8 @@ impl IndicatorCodec {
             let (next, value) =
                 state.advance(specs, cursor, source, self.options, &row_storage)?;
             cursor = next;
-            values.push(value.unwrap_or_default());
-            validity.extend([value.is_some()]);
+            values.try_push(value.unwrap_or_default(), workspace)?;
+            validity.push(value.is_some());
             if requested.next_if_eq(&cursor.next_row).is_some() {
                 let width = state.word_len(specs, cursor);
                 points.try_capture(cursor.next_row, width, |words| {
@@ -241,8 +226,8 @@ impl IndicatorCodec {
             }
         }
         state.write(specs, &self.binding, cursor, &mut after);
-        let values = Column::f64_with(values, validity.finish())?;
-        storage.finish();
+        let validity = validity.finish(workspace)?;
+        let values = crate::column_kernel::f64_column_from_admitted(values, validity, workspace)?;
         Ok(KernelPass {
             values,
             before,
@@ -358,7 +343,7 @@ impl IndicatorCodec {
         Covered::validate_visible(Some(source), state.cursor, activity.retained_to, activity.visible, self.options.nan_policy)?;
         let history = History::for_lanes(specs, self.options, activity.lanes.len());
         let retention = activity.retention(source, state.cursor, self.options.nan_policy, history, false)?;
-        let replacement = Covered::stage_growth(&activity.prefix, retention.count, workspace, activity.resident())?;
+        let replacement = Covered::prepare_growth(&activity.prefix, retention.count, workspace, activity.resident())?;
         activity.install_retention(source, retention, self.options.nan_policy, replacement);
         Ok(())
     }

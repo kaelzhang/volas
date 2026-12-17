@@ -4,22 +4,27 @@
 //! and admitted against the import's shared memory budget before any of it is allocated.
 
 use std::borrow::Cow;
+use std::ptr::NonNull;
+use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type, TimestampNanosecondType};
 use arrow_array::{make_array, Array, ArrayRef};
+use arrow_buffer::{ArrowNativeType, ScalarBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, TimeUnit};
-use volas_core::materialization::{AdmittedWorkspace, WorkspaceSlot};
+use volas_core::materialization::{
+    capacity_overflow, AdmittedVec, AdmittedWorkspace, BudgetScope,
+};
 use volas_core::{
-    AdmittedPlan, BufferKind, Column, FloatNaNMode, Lifetime, MaterializationPlan, MemoryBudget,
-    PlanSlot, Result, SharingMode, TextCastPrice, Validity, ValiditySpec, VolasError,
+    Buffer, Column, DType, FloatNaNMode, MemoryBudget, MembershipInput, MembershipValue, Result,
+    Scalar, TextCastPrice, Validity, VolasError,
 };
 
 use crate::align;
-use crate::chunks::{self, Owned, Writer};
+use crate::chunks::{self, FundedValidity, Owned, Writer};
 use crate::ffi::validate_imported;
-use crate::borrow_primitive;
+use crate::ffi::ArrowInput;
 
 /// How an Arrow import takes its data: whether it borrows or copies, and how many bytes
 /// it may materialize.
@@ -28,9 +33,9 @@ pub struct ImportOptions {
     /// `false` borrows matching numeric and nanosecond datetime buffers.
     /// `true` takes an owned snapshot. Layout conversion allocates new buffers.
     pub copy: bool,
-    /// The materialization peak includes final column storage, any masks built for
-    /// borrowed columns, and the largest batch's alignment copies. Stream imports
-    /// also include their owned batch and column directories. `None` sets the
+    /// The materialization peak includes final column storage, retained foreign
+    /// values, rebuilt masks and alignment copies. Stream imports also include
+    /// their owned batch and column directories. `None` sets the
     /// budget to the host's physical memory, which a larger value does not raise.
     pub max_bytes: Option<u64>,
     /// Whether to mark present floating-point NaNs as missing.
@@ -65,23 +70,6 @@ pub struct BudgetImportOptions {
     pub nan_to_na: FloatNaNMode,
 }
 
-pub(crate) enum ImportBudget<'a> {
-    Standalone(Option<u64>),
-    Caller(&'a mut MemoryBudget),
-}
-
-impl ImportBudget<'_> {
-    pub(crate) fn run<T>(
-        self,
-        run: impl FnOnce(&mut MemoryBudget, bool) -> Result<T>,
-    ) -> Result<T> {
-        match self {
-            Self::Standalone(max_bytes) => run(&mut MemoryBudget::with_cap(max_bytes), true),
-            Self::Caller(budget) => run(budget, false),
-        }
-    }
-}
-
 /// Admit one peak using the public standalone error or the caller ledger's error.
 pub(crate) fn check_import_peak(
     budget: &MemoryBudget, standalone: bool, rows: usize, peak: u128, role: &'static str,
@@ -92,6 +80,24 @@ pub(crate) fn check_import_peak(
         }
     }
     budget.check_transient(rows, peak, role)
+}
+
+/// Map an explicit standalone `max_bytes` refusal to `VolasError::Value`,
+/// preserving host physical-memory and allocator refusals as `VolasError::Memory`.
+pub(crate) fn map_standalone_cap(
+    budget: &MemoryBudget,
+    standalone: bool,
+    err: VolasError,
+) -> VolasError {
+    if standalone && budget.is_explicit_cap_refusal(&err) {
+        if let VolasError::Memory(message) = err {
+            return VolasError::Value(format!(
+                "the Arrow import exceeds max_bytes={}: {message}",
+                budget.limit()
+            ));
+        }
+    }
+    err
 }
 
 /// Import immutable Arrow data, borrowing matching buffers by default.
@@ -110,8 +116,7 @@ pub(crate) fn column_from_arrow(src: &ArrayRef) -> Result<Column> {
 pub(crate) fn column_from_arrow_with(src: &ArrayRef, options: ImportOptions) -> Result<Column> {
     materialize_column(
         Imported::Readable(src.clone()),
-        options.data_options(),
-        ImportBudget::Standalone(options.max_bytes),
+        options,
     )
 }
 
@@ -181,97 +186,259 @@ impl Imported {
         }
     }
 
-    /// The column as an array read in place: an unaligned one first copied within
-    /// `scratch` (`live` bytes of which are held) and validated.
-    fn readable(&self, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<ArrayRef> {
+    /// Read in place, or realign the checked window on the serving ledger before validating it.
+    fn readable(&self, scope: &mut BudgetScope<'_>) -> Result<ArrayRef> {
         match self {
             Self::Readable(src) => Ok(src.clone()),
             Self::Unaligned { data, .. } => {
-                Ok(make_array(validate_imported(align::realigned(data, scratch, live)?)?))
+                Ok(make_array(validate_imported(align::realigned(data, scope)?)?))
             }
         }
     }
 }
 
-/// Import one column. A dense float borrow has a zero-byte peak and requires no
-/// materialization plan.
-pub(crate) fn materialize_column(
-    column: Imported,
+/// A checked, budgeted directory of consumed chunks. Chunks stay owned by
+/// the import until they have been read or their backing storage is transferred.
+pub struct ArrowColumnImport {
     options: BudgetImportOptions,
-    budget: ImportBudget<'_>,
-) -> Result<Column> {
-    if let Some(borrowed) = dense_float_borrow(&column, options) {
-        return borrowed;
+    workspace: AdmittedWorkspace,
+    inputs: Option<AdmittedVec<ArrowInput>>,
+    rows: usize,
+}
+
+impl ArrowColumnImport {
+    pub fn new(options: BudgetImportOptions, scope: &BudgetScope<'_>) -> Self {
+        Self::new_in(options, scope)
     }
+
+    pub fn new_in(options: BudgetImportOptions, budget: &MemoryBudget) -> Self {
+        Self { options, workspace: budget.workspace("Arrow import chunks"), inputs: None, rows: 0 }
+    }
+
+    pub fn push(&mut self, input: ArrowInput) -> Result<()> {
+        if let Some(first) = self.inputs.as_ref().and_then(|inputs| inputs.as_slice().first()) {
+            if first.imported().data_type() != input.imported().data_type() {
+                return Err(VolasError::DType("Arrow chunks must share a column schema".into()));
+            }
+        }
+        let rows = self.rows.checked_add(input.rows())
+            .ok_or_else(|| capacity_overflow("Arrow chunk row count"))?;
+        volas_core::admit_rows(rows)?;
+        if let Some(inputs) = &mut self.inputs {
+            inputs.try_push(input, &self.workspace)?;
+        } else {
+            let mut inputs = self.workspace.vec(1)?;
+            inputs.try_push(input, &self.workspace)?;
+            self.inputs = Some(inputs);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    pub fn push_standalone(&mut self, input: ArrowInput, budget: &MemoryBudget) -> Result<()> {
+        let next_len = self.inputs.as_ref().map_or(1, |inputs| inputs.len() + 1);
+        let cur_cap = self.inputs.as_ref().map_or(0, AdmittedVec::capacity);
+        if next_len > cur_cap {
+            let new_cap = if cur_cap == 0 {
+                1
+            } else {
+                let max = (budget.remaining().min(isize::MAX as u128) as usize)
+                    / size_of::<ArrowInput>();
+                next_len.max(cur_cap.saturating_mul(2).min(max))
+            };
+            let bytes = std::alloc::Layout::array::<ArrowInput>(new_cap)
+                .map_err(|_| capacity_overflow("Arrow import chunks"))?
+                .size();
+            check_import_peak(budget, true, next_len, bytes as u128, "Arrow import chunks")?;
+        }
+        self.push(input).map_err(|err| map_standalone_cap(budget, true, err))
+    }
+
+    pub fn planned_bytes(&self) -> Result<(u128, u128)> {
+        let Some(inputs) = &self.inputs else {
+            return Ok((0, 0));
+        };
+        let slice = inputs.as_slice();
+        if slice.is_empty() {
+            return Ok((0, 0));
+        }
+        let first = slice[0].imported();
+        let single = slice.len() == 1;
+        let (_storage, owned_bytes) = plan_column_storage(
+            first,
+            single,
+            self.rows,
+            self.options,
+            || slice.iter().map(ArrowInput::imported),
+        )?;
+        let alignment_bytes = alignment_bytes(slice.iter().map(AsRef::as_ref));
+        let descriptor_bytes = (slice.len() as u128)
+            .checked_mul(size_of::<ArrowInput>() as u128)
+            .ok_or_else(|| capacity_overflow("Arrow import"))?;
+        let peak = owned_bytes
+            .checked_add(alignment_bytes)
+            .and_then(|bytes| bytes.checked_add(descriptor_bytes))
+            .ok_or_else(|| capacity_overflow("Arrow import"))?;
+        Ok((peak, owned_bytes))
+    }
+
+    /// Planned `(peak, retained)` excluding the chunk directory already charged
+    /// to this import's workspace.
+    pub fn payload_bytes(&self) -> Result<(u128, u128)> {
+        let Some(inputs) = &self.inputs else {
+            return Ok((0, 0));
+        };
+        let slice = inputs.as_slice();
+        if slice.is_empty() {
+            return Ok((0, 0));
+        }
+        let first = slice[0].imported();
+        let single = slice.len() == 1;
+        let (_storage, owned_bytes) = plan_column_storage(
+            first,
+            single,
+            self.rows,
+            self.options,
+            || slice.iter().map(ArrowInput::imported),
+        )?;
+        let alignment_bytes = alignment_bytes(slice.iter().map(AsRef::as_ref));
+        let peak = owned_bytes
+            .checked_add(alignment_bytes)
+            .ok_or_else(|| capacity_overflow("Arrow import"))?;
+        Ok((peak, owned_bytes))
+    }
+
+    pub fn finish(self, scope: &mut BudgetScope<'_>) -> Result<Column> {
+        self.finish_with_role(scope, false, "Arrow import")
+    }
+
+    pub fn finish_standalone(self, scope: &mut BudgetScope<'_>) -> Result<Column> {
+        self.finish_with_role(scope, true, "Arrow import")
+    }
+
+    pub fn finish_on(self, scope: &mut BudgetScope<'_>) -> Result<Column> {
+        let (inputs, _directory) = self.inputs
+            .ok_or_else(|| VolasError::Value("expected at least one Arrow batch".into()))?
+            .into_parts();
+        materialize_batches_with_role(inputs, self.rows, self.options, scope, false, "Arrow import")
+            .map(|columns| columns.into_parts().0.swap_remove(0))
+    }
+
+    fn finish_with_role(
+        self, scope: &mut BudgetScope<'_>, standalone: bool, role: &'static str,
+    ) -> Result<Column> {
+        self.check_scope(scope)?;
+        let (inputs, _directory) = self.inputs
+            .ok_or_else(|| VolasError::Value("expected at least one Arrow batch".into()))?
+            .into_parts();
+        materialize_batches_with_role(inputs, self.rows, self.options, scope, standalone, role)
+            .map(|columns| columns.into_parts().0.swap_remove(0))
+    }
+
+    pub fn with_membership<R>(
+        self,
+        scope: &mut BudgetScope<'_>,
+        use_input: impl FnOnce(&[MembershipInput<'_>], &mut MemoryBudget) -> Result<R>,
+    ) -> Result<R> {
+        self.check_scope(scope)?;
+        let mut scope = scope.scope();
+        let is_empty = self.inputs.as_ref().is_none_or(|inputs| inputs.as_slice().is_empty());
+        let is_null = self
+            .inputs
+            .as_ref()
+            .and_then(|inputs| inputs.as_slice().first())
+            .is_some_and(|first| first.schema().is_untyped_null());
+        let is_uint64 = self
+            .inputs
+            .as_ref()
+            .and_then(|inputs| inputs.as_slice().first())
+            .is_some_and(|first| first.schema().is_uint64());
+        let result = if is_empty || (is_null && self.rows == 0) {
+            drop(self.inputs);
+            use_input(&[], &mut scope)?
+        } else if is_null {
+            drop(self.inputs);
+            let missing = [MembershipValue::Scalar(Scalar::NA(DType::F64))];
+            use_input(&[MembershipInput::Values(&missing)], &mut scope)?
+        } else if is_uint64 {
+            let probe_ws = scope.workspace("isin values");
+            let mut values = probe_ws.vec::<u64>(self.rows)?;
+            let mut has_na = false;
+            let (inputs, _directory) = self.inputs.expect("a first chunk exists").into_parts();
+            for input in inputs {
+                for value in input.uint64_probes() {
+                    match value? {
+                        Some(value) => values.try_push(value, &probe_ws)?,
+                        None => has_na = true,
+                    }
+                }
+            }
+            use_input(&[MembershipInput::U64s { values: values.as_slice(), has_na }], &mut scope)?
+        } else {
+            let column = self.finish_with_role(&mut scope, false, "isin values")?;
+            use_input(&[MembershipInput::Column(&column)], &mut scope)?
+        };
+        scope.commit();
+        Ok(result)
+    }
+
+    fn check_scope(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
+        let _same_ledger = self.workspace.reserve(0, 0)?.publish_from_scope(scope, 0)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn materialize_column(column: Imported, options: ImportOptions) -> Result<Column> {
     let rows = column.len();
-    budget.run(|budget, standalone| {
-        materialize_batches([[column]], rows, options, budget, standalone, "Arrow import", 0)
-            .map(|mut cols| cols.swap_remove(0))
-    })
-}
-
-fn dense_float_borrow(column: &Imported, options: BudgetImportOptions) -> Option<Result<Column>> {
-    let (src, layout) = borrowable(column, true, options)?;
-    (options.nan_to_na == FloatNaNMode::Preserve
-        && src.null_count() == 0 && matches!(layout, Shared::F64 | Shared::F32))
-        .then(|| borrow_values(src, layout, Validity::dense()))
-}
-
-/// Exact `(peak, retained)` bytes for one column, including all chunks and
-/// the largest chunk's alignment workspace.
-pub fn column_import_budget(
-    inputs: &[crate::ArrowInput],
-    options: BudgetImportOptions,
-) -> Result<(u128, u128)> {
-    if inputs.is_empty() {
-        return Ok((0, 0));
-    }
-    let rows = check_column_chunks(inputs)?;
-    let chunks = || inputs.iter().map(crate::ArrowInput::imported);
-    let (_, kind, sharing) = plan_column_storage(inputs[0].imported(), inputs.len() == 1, rows, options, chunks)?;
-    let mut buffers = MaterializationPlan::new("Arrow import", rows);
-    buffers.push(kind, sharing, Lifetime::Persistent);
-    if let Some(bytes) = alignment_bytes(inputs.iter().map(AsRef::as_ref)) {
-        buffers.push_workspace(0, bytes);
-    }
-    Ok((buffers.peak_bytes(), buffers.persistent_bytes()))
-}
-
-/// Import the already validated chunks used by the caller's column quote.
-pub fn column_from_inputs_in_budget(
-    inputs: Vec<crate::ArrowInput>,
-    options: BudgetImportOptions,
-    budget: &mut MemoryBudget,
-    role: &'static str,
-) -> Result<Column> {
-    import_column_inputs(inputs, options, budget, role)
-}
-
-pub(crate) fn import_column_inputs(
-    inputs: impl AsRef<[crate::ArrowInput]> + IntoIterator<Item = crate::ArrowInput>,
-    options: BudgetImportOptions,
-    budget: &mut MemoryBudget,
-    role: &'static str,
-) -> Result<Column> {
-    let rows = check_column_chunks(inputs.as_ref())?;
-    if let [input] = inputs.as_ref() {
-        if let Some(borrowed) = dense_float_borrow(input.imported(), options) {
-            return borrowed;
+    let data_options = options.data_options();
+    let mut budget = MemoryBudget::with_cap(options.max_bytes);
+    let (storage, bytes) =
+        plan_column_storage(&column, true, rows, data_options, || std::iter::once(&column))?;
+    let align = match &column {
+        Imported::Readable(_) => 0,
+        Imported::Unaligned { copies, .. } => *copies,
+    };
+    let peak = bytes.checked_add(align).ok_or_else(|| capacity_overflow("Arrow import"))?;
+    check_import_peak(&budget, true, rows, peak, "Arrow import")?;
+    let mut scope = budget.scope();
+    let data_ws = scope.workspace("Arrow import");
+    let result = match storage {
+        Storage::Borrow { src, layout, mask } => borrow_with_standalone(&src, layout, mask, data_options.nan_to_na, &data_ws, true)
+            .map_err(|err| map_standalone_cap(&scope, true, err))?,
+        Storage::Own(owned) => {
+            let mut writer = owned.allocate(&data_ws)
+                .map_err(|err| map_standalone_cap(&scope, true, err))?;
+            let readable = column.readable(&mut scope)
+                .map_err(|err| map_standalone_cap(&scope, true, err))?;
+            writer.copy(&readable, &data_ws)
+                .map_err(|err| map_standalone_cap(&scope, true, err))?;
+            writer.finish(&data_ws)
+                .map_err(|err| map_standalone_cap(&scope, true, err))?
         }
-    }
-    materialize_batches(inputs, rows, options, budget, false, role, 0)
-        .map(|mut cols| cols.swap_remove(0))
+    };
+    scope.commit();
+    Ok(result)
 }
 
-fn check_column_chunks(inputs: &[crate::ArrowInput]) -> Result<usize> {
-    let Some(first) = inputs.first() else { return Ok(0) };
-    inputs.iter().try_fold(0usize, |rows, input| {
-        if first.schema() != input.schema() || first.imported().data_type() != input.imported().data_type() {
-            return Err(VolasError::DType("Arrow chunks must share a column schema".into()));
-        }
-        rows.checked_add(input.rows())
-            .ok_or_else(|| volas_core::materialization::capacity_overflow("Arrow chunk row count"))
-    })
+impl ArrowInput {
+    pub fn planned_bytes(&self, options: BudgetImportOptions) -> Result<(u128, u128)> {
+        let imported = self.imported();
+        let (_storage, owned_bytes) = plan_column_storage(
+            imported,
+            true,
+            self.rows(),
+            options,
+            || std::iter::once(imported),
+        )?;
+        let alignment = match imported {
+            Imported::Readable(_) => 0,
+            Imported::Unaligned { copies, .. } => *copies,
+        };
+        let peak = owned_bytes
+            .checked_add(alignment)
+            .ok_or_else(|| capacity_overflow("Arrow import"))?;
+        Ok((peak, owned_bytes))
+    }
 }
 
 impl AsRef<[Imported]> for crate::ArrowInput {
@@ -280,124 +447,101 @@ impl AsRef<[Imported]> for crate::ArrowInput {
     }
 }
 
-/// Plan the import and admit it while its input directory is still funded.
+/// Plan and materialize while the consumed batches' directories are funded.
 pub(crate) fn materialize_batches<B: AsRef<[Imported]>>(
     batches: impl AsRef<[B]> + IntoIterator<Item = B>,
     rows: usize,
     options: BudgetImportOptions,
     budget: &mut MemoryBudget,
     standalone: bool,
-    role: &'static str,
-    directory_bytes: u128,
-) -> Result<Vec<Column>> {
-    if directory_bytes != 0 {
-        check_import_peak(budget, standalone, rows, directory_bytes, "Arrow import entries")?;
-    }
-    let planned = plan_import(batches.as_ref().iter().map(AsRef::as_ref), rows, options, role)?;
-    // Caller refusals use MaterializationPlan's original row-count diagnostic.
-    if standalone {
-        check_import_peak(budget, true, rows, planned.buffers.peak_bytes().saturating_add(directory_bytes), role)?;
-    }
-    let mut scope = budget.scope();
-    if directory_bytes != 0 {
-        scope.charge_persistent(rows, directory_bytes, "Arrow import entries")?;
-        scope.mark_transient();
-    }
-    let cols = admit_and_materialize(batches, planned, options.nan_to_na, &mut scope)?;
-    scope.commit();
-    Ok(cols)
+) -> Result<AdmittedVec<Column>> {
+    materialize_batches_with_role(batches, rows, options, budget, standalone, "Arrow import")
 }
 
-/// Admit final storage and the largest batch's alignment copies, then write and
-/// release one producer batch at a time.
-fn admit_and_materialize<B: AsRef<[Imported]>>(
-    batches: impl IntoIterator<Item = B>,
-    planned: Planned,
-    mode: FloatNaNMode,
+fn materialize_batches_with_role<B: AsRef<[Imported]>>(
+    batches: impl AsRef<[B]> + IntoIterator<Item = B>,
+    rows: usize,
+    options: BudgetImportOptions,
     budget: &mut MemoryBudget,
-) -> Result<Vec<Column>> {
-    let Planned { buffers, columns, copies } = planned;
-    let fallback_workspace = budget.workspace("arrow import alignment");
+    standalone: bool,
+    role: &'static str,
+) -> Result<AdmittedVec<Column>> {
+    let first = batches.as_ref().first()
+        .ok_or_else(|| VolasError::Value("expected at least one Arrow batch".into()))?;
+    let width = first.as_ref().len();
+    check_import_peak(
+        budget, standalone, rows, width as u128 * size_of::<Storage>() as u128,
+        "Arrow column planning",
+    )?;
     let mut scope = budget.scope();
-    let mut admitted = buffers.admit(&mut scope)?;
-    let scratch = match copies {
-        Some(slot) => admitted.workspace(slot)?,
-        None => fallback_workspace,
-    };
-    let mut builds = reserve_entries(columns.len(), "Arrow import entries")?;
-    for (storage, slot) in columns {
-        builds.push(match storage {
+    let workspace = scope.workspace("Arrow import directories");
+    let planned = plan_import(batches.as_ref().iter().map(AsRef::as_ref), rows, options, &workspace)
+        .map_err(|err| map_standalone_cap(&scope, standalone, err))?;
+    let mut builds = import_vec(&scope, &workspace, width, standalone, "Arrow import builders")?;
+    let mut output = import_vec(&scope, &workspace, width, standalone, "Arrow import output")?;
+    let peak = planned.owned_bytes
+        .checked_add(planned.alignment_bytes)
+        .ok_or_else(|| capacity_overflow(role))?;
+    check_import_peak(&scope, standalone, rows, peak, role)?;
+    let Planned { columns, .. } = planned;
+    let (columns, _plan_directory) = columns.into_parts();
+    let data_ws = scope.workspace(role);
+    for storage in columns {
+        let build = match storage {
             Storage::Borrow { src, layout, mask } => {
-                Build::Borrowed(borrow(&src, layout, slot, &mut admitted, mask, mode)?)
-            },
-            Storage::Own(owned) => Build::Writing(owned.allocate(slot, &mut admitted)?),
-        });
+                Build::Borrowed(
+                    borrow(&src, layout, mask, options.nan_to_na, &data_ws)
+                        .map_err(|err| map_standalone_cap(&scope, standalone, err))?,
+                )
+            }
+            Storage::Own(owned) => {
+                Build::Writing(
+                    owned.allocate(&data_ws)
+                        .map_err(|err| map_standalone_cap(&scope, standalone, err))?,
+                )
+            }
+        };
+        builds.try_push(build, &workspace)
+            .map_err(|err| map_standalone_cap(&scope, standalone, err))?;
     }
     for batch in batches {
-        // Scratch and producer references fall out of scope before the next batch.
-        let mut live = 0;
-        let batch = batch.as_ref();
-        let mut readable = reserve_entries(batch.len(), "Arrow import entries")?;
-        for column in batch {
-            readable.push(column.readable(&scratch, &mut live)?);
-        }
-        for (build, src) in builds.iter_mut().zip(&readable) {
+        for (build, column) in builds.as_mut_slice().iter_mut().zip(batch.as_ref()) {
             if let Build::Writing(writer) = build {
-                writer.copy(src)?;
+                let readable = column.readable(&mut scope)
+                    .map_err(|err| map_standalone_cap(&scope, standalone, err))?;
+                writer.copy(&readable, &data_ws)
+                    .map_err(|err| map_standalone_cap(&scope, standalone, err))?;
             }
         }
     }
-    let mut output = reserve_entries(builds.len(), "Arrow import entries")?;
+    let (builds, _build_directory) = builds.into_parts();
     for build in builds {
-        output.push(match build {
+        let column = match build {
             Build::Borrowed(column) => column,
-            Build::Writing(writer) => writer.finish()?,
-        });
+            Build::Writing(writer) => writer.finish(&data_ws)
+                .map_err(|err| map_standalone_cap(&scope, standalone, err))?,
+        };
+        column.admit_storage_in(&mut scope)
+            .map_err(|err| map_standalone_cap(&scope, standalone, err))?;
+        output.try_push(column, &workspace)
+            .map_err(|err| map_standalone_cap(&scope, standalone, err))?;
     }
-    admitted.finish();
     scope.commit();
     Ok(output)
 }
 
-/// Admit a directory replacement beside its old capacity and the allocations
-/// that will coexist with the new directory.
-#[doc(hidden)]
-pub fn grow_import_directory<T>(
-    entries: &mut Vec<T>, max: usize, rows: usize, (new_entry_bytes, lower): (u128, u128),
-    standalone: bool, budget: &mut MemoryBudget, role: &'static str,
-) -> Result<()> {
-    let count = entries.len().checked_add(1)
-        .ok_or_else(|| volas_core::materialization::capacity_overflow(role))?;
-    let old = entries.capacity();
-    let new = old.max(volas_core::materialization::growth_capacity(old, count).min(max));
-    let step = size_of::<T>() as u128;
-    let resize = if new > old { new as u128 * step } else { 0 };
-    let extra = (new - old) as u128 * step + new_entry_bytes;
-    std::alloc::Layout::array::<T>(new)
-        .map_err(|_| volas_core::materialization::capacity_overflow(role))?;
-    check_import_peak(budget, standalone, rows, resize.max(extra.saturating_add(lower)), role)?;
-    if new > old {
-        volas_core::reserve_row_storage(count, role, |_| entries.try_reserve_exact(new - entries.len()))?;
-    }
-    let actual = (entries.capacity() - old) as u128 * step + new_entry_bytes;
-    let mut charge = budget.scope();
-    charge.charge_persistent(rows, actual, role)?;
-    charge.commit();
-    Ok(())
-}
-
-/// At most one of the planning, active batch, and final output directories is
-/// live beside the builders. Each is reserved exactly to the schema width.
-pub(crate) fn stream_materialization_directory(width: usize) -> u128 {
-    let beside_builds = size_of::<(Storage, PlanSlot)>()
-        .max(size_of::<ArrayRef>())
-        .max(size_of::<Column>());
-    width as u128 * (size_of::<Build>() + beside_builds) as u128
+pub(crate) fn import_vec<T>(
+    budget: &MemoryBudget, workspace: &AdmittedWorkspace, capacity: usize,
+    standalone: bool, role: &'static str,
+) -> Result<AdmittedVec<T>> {
+    let bytes = std::alloc::Layout::array::<T>(capacity).map_err(|_| capacity_overflow(role))?.size();
+    check_import_peak(budget, standalone, capacity, bytes as u128, role)?;
+    workspace.with_role(role).vec(capacity)
 }
 
 pub(crate) fn reserve_entries<T>(len: usize, role: &'static str) -> Result<Vec<T>> {
     std::alloc::Layout::array::<T>(len)
-        .map_err(|_| volas_core::materialization::capacity_overflow(role))?;
+        .map_err(|_| capacity_overflow(role))?;
     let mut values = Vec::new();
     volas_core::reserve_row_storage(len, role, |n| values.try_reserve_exact(n))?;
     Ok(values)
@@ -418,13 +562,12 @@ enum Build {
     Writing(Writer),
 }
 
-/// An import's plan: each column's storage with its slot, and the workspace the
-/// copies of its unaligned columns take (all held together until their batch is
-/// written).
+/// The column layouts and the peak of the alignment copies held while writing
+/// one column of a batch.
 struct Planned {
-    buffers: MaterializationPlan,
-    columns: Vec<(Storage, PlanSlot)>,
-    copies: Option<WorkspaceSlot>,
+    columns: AdmittedVec<Storage>,
+    owned_bytes: u128,
+    alignment_bytes: u128,
 }
 
 /// Plan the import of `batches` (at least one, all with the first's columns).
@@ -432,57 +575,51 @@ fn plan_import<'a>(
     batches: impl ExactSizeIterator<Item = &'a [Imported]> + Clone,
     rows: usize,
     options: BudgetImportOptions,
-    role: &'static str,
+    workspace: &AdmittedWorkspace,
 ) -> Result<Planned> {
     let first = batches.clone().next().ok_or_else(|| {
         VolasError::Value("expected at least one Arrow batch".into())
     })?;
     let single = batches.len() == 1;
-    let mut buffers = MaterializationPlan::new(role, rows);
-    let mut columns = reserve_entries(first.len(), "Arrow import entries")?;
+    let mut columns = workspace.vec(first.len())?;
+    let mut owned_bytes = 0u128;
     for (i, column) in first.iter().enumerate() {
         let chunks = || batches.clone().map(move |batch| &batch[i]);
-        let (storage, kind, sharing) = plan_column_storage(column, single, rows, options, chunks)?;
-        let slot = buffers.push(kind, sharing, Lifetime::Persistent);
-        columns.push((storage, slot));
+        let (storage, bytes) = plan_column_storage(column, single, rows, options, chunks)?;
+        owned_bytes = owned_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| capacity_overflow("Arrow import"))?;
+        columns.try_push(storage, workspace)?;
     }
-    let copies = alignment_bytes(batches).map(|bytes| buffers.push_workspace(0, bytes));
-    Ok(Planned { buffers, columns, copies })
+    let alignment_bytes = alignment_bytes(batches);
+    Ok(Planned { columns, owned_bytes, alignment_bytes })
 }
 
 fn plan_column_storage<'a, I: Iterator<Item = &'a Imported>>(
     column: &'a Imported, single: bool, rows: usize, options: BudgetImportOptions,
     chunks: impl FnOnce() -> I,
-) -> Result<(Storage, BufferKind, SharingMode)> {
+) -> Result<(Storage, u128)> {
     let mode = options.nan_to_na;
     if let Some((src, layout)) = borrowable(column, single, options) {
         let mask = column.needs_validity(mode)?;
-        let (kind, sharing) = borrowed_storage(src.len(), mask);
-        Ok((Storage::Borrow { src: src.clone(), layout, mask }, kind, sharing))
+        let mask_bytes = if mask {
+            (src.len().div_ceil(64) as u128) * size_of::<u64>() as u128
+        } else {
+            0
+        };
+        Ok((Storage::Borrow { src: src.clone(), layout, mask }, mask_bytes))
     } else {
         let owned = Owned::plan(column.data_type(), rows, chunks(), mode)?;
-        let kind = owned.storage();
-        Ok((Storage::Own(owned), kind, SharingMode::Owned))
+        let bytes = owned.storage_bytes()?;
+        Ok((Storage::Own(owned), bytes))
     }
 }
 
-fn alignment_bytes<'a>(batches: impl Iterator<Item = &'a [Imported]>) -> Option<u128> {
-    batches.filter_map(|batch| {
-        batch.iter().filter_map(|column| match column {
-            Imported::Readable(_) => None,
-            Imported::Unaligned { copies, .. } => Some(*copies),
-        }).reduce(u128::saturating_add)
-    }).max()
-}
-
-/// What borrowing `src` builds: its missing-value mask, if it has missing values.
-fn borrowed_storage(rows: usize, mask: bool) -> (BufferKind, SharingMode) {
-    let (validity, sharing) = if mask {
-        (ValiditySpec::Bitmap { rows }, SharingMode::Owned)
-    } else {
-        (ValiditySpec::None, SharingMode::ZeroCopy)
-    };
-    (BufferKind::Overhead { bytes: validity.bytes() }, sharing)
+fn alignment_bytes<'a>(batches: impl Iterator<Item = &'a [Imported]>) -> u128 {
+    batches.flatten().filter_map(|column| match column {
+        Imported::Readable(_) => None,
+        Imported::Unaligned { copies, .. } => Some(*copies),
+    }).max().unwrap_or(0)
 }
 
 #[derive(Clone, Copy)]
@@ -521,28 +658,69 @@ fn shared(dtype: &DataType) -> Option<Shared> {
 
 /// A column over `src`'s buffers in the layout [`shared`] found.
 fn borrow(
-    src: &ArrayRef, layout: Shared, slot: PlanSlot, admitted: &mut AdmittedPlan, mask: bool, mode: FloatNaNMode,
+    src: &ArrayRef,
+    layout: Shared,
+    mask: bool,
+    mode: FloatNaNMode,
+    workspace: &AdmittedWorkspace,
 ) -> Result<Column> {
+    borrow_with_standalone(src, layout, mask, mode, workspace, false)
+}
+
+fn borrow_with_standalone(
+    src: &ArrayRef,
+    layout: Shared,
+    mask: bool,
+    mode: FloatNaNMode,
+    workspace: &AdmittedWorkspace,
+    standalone: bool,
+) -> Result<Column> {
+    let host_budget;
+    let validity_ws = if standalone {
+        host_budget = MemoryBudget::host_default();
+        host_budget.workspace("Arrow borrowed validity")
+    } else {
+        workspace.clone()
+    };
     let validity = if mask {
-        admitted.alloc_validity_from_iter(slot, src.len(), (0..src.len()).map(|i| {
-            chunks::present(src, i, mode)
-        }))?
+        let mut builder = FundedValidity::new(src.len(), &validity_ws)?;
+        builder.extend((0..src.len()).map(|i| chunks::present(src, i, mode)));
+        builder.finish(&validity_ws)?
     } else {
         Validity::dense()
     };
-    borrow_values(src, layout, validity)
-}
-
-fn borrow_values(src: &ArrayRef, layout: Shared, validity: Validity) -> Result<Column> {
     match layout {
-        Shared::F64 => Column::from_f64_buffer(borrow_primitive(src.as_primitive::<Float64Type>().values()), validity),
-        Shared::F32 => Column::from_f32_buffer(borrow_primitive(src.as_primitive::<Float32Type>().values()), validity),
-        Shared::I64 => Column::from_i64_buffer(borrow_primitive(src.as_primitive::<Int64Type>().values()), validity),
-        Shared::I32 => Column::from_i32_buffer(borrow_primitive(src.as_primitive::<Int32Type>().values()), validity),
+        Shared::F64 => Column::from_f64_buffer(
+            borrow_primitive(src.as_primitive::<Float64Type>().values()),
+            validity,
+        ),
+        Shared::F32 => Column::from_f32_buffer(
+            borrow_primitive(src.as_primitive::<Float32Type>().values()),
+            validity,
+        ),
+        Shared::I64 => Column::from_i64_buffer(
+            borrow_primitive(src.as_primitive::<Int64Type>().values()),
+            validity,
+        ),
+        Shared::I32 => Column::from_i32_buffer(
+            borrow_primitive(src.as_primitive::<Int32Type>().values()),
+            validity,
+        ),
         Shared::Instant => Column::from_datetime_buffer(
-            borrow_primitive(src.as_primitive::<TimestampNanosecondType>().values()), validity,
+            borrow_primitive(src.as_primitive::<TimestampNanosecondType>().values()),
+            validity,
         ),
     }
+}
+
+fn borrow_primitive<T: volas_core::Element + ArrowNativeType>(
+    values: &ScalarBuffer<T>,
+) -> Buffer<T> {
+    let pointer = NonNull::new(values.as_ptr() as *mut T).unwrap_or(NonNull::dangling());
+    let keepalive: Arc<dyn std::any::Any + Send + Sync> = Arc::new(values.inner().clone());
+    // SAFETY: the cloned Arrow allocation keeps the typed window initialized
+    // and alive. Import requires the producer to keep it immutable.
+    unsafe { Buffer::from_foreign(pointer, values.len(), keepalive) }
 }
 
 /// The price of casting the decoded Arrow cells to text, before materialization.
@@ -560,10 +738,9 @@ mod tests {
         let host_peak = u128::from(host);
         let limit = |max_bytes| ImportOptions { max_bytes, ..ImportOptions::default() };
         let guard = |cap, peak| {
-            ImportBudget::Standalone(cap).run(|budget, standalone| {
-                check_import_peak(budget, standalone, 0, peak, "Arrow import")?;
-                Ok(budget.limit())
-            })
+            let budget = MemoryBudget::with_cap(cap);
+            check_import_peak(&budget, true, 0, peak, "Arrow import")?;
+            Ok(budget.limit())
         };
         assert_eq!(guard(None, host_peak).unwrap(), host_peak);
         let error = guard(None, host_peak + 1).unwrap_err();
@@ -578,30 +755,24 @@ mod tests {
     }
 
     #[test]
-    fn a_float_remask_charges_only_validity_and_preserves_the_borrow() {
+    fn a_float_remask_preserves_the_borrow_and_nan_payload() {
         use arrow_array::Float32Array;
 
         let array = Float32Array::from(vec![1.0, f32::from_bits(0x7fc0_1234)]);
-        let pointer = array.values().as_ptr();
         let src: ArrayRef = std::sync::Arc::new(array);
-        let dense = column_from_arrow_with(&src, ImportOptions { max_bytes: Some(0), ..Default::default() }).unwrap();
+        let dense = column_from_arrow_with(&src, ImportOptions::default()).unwrap();
         let volas_core::ColumnView::F32(values, validity) = dense.view() else { panic!("expected float32") };
-        assert_eq!(values.as_ptr(), pointer);
+        assert!(values.is_borrowed());
         assert_eq!(values[1].to_bits(), 0x7fc0_1234);
         assert!(!validity.has_nulls());
 
-        let options = ImportOptions { max_bytes: Some(8), nan_to_na: FloatNaNMode::AsNA, ..Default::default() };
+        let options = ImportOptions { nan_to_na: FloatNaNMode::AsNA, ..Default::default() };
         let masked = column_from_arrow_with(&src, options).unwrap();
         let volas_core::ColumnView::F32(values, validity) = masked.view() else { panic!("expected float32") };
-        assert_eq!(values.as_ptr(), pointer);
+        assert!(values.is_borrowed());
         assert!(validity.is_valid(0) && !validity.is_valid(1));
         let error = column_from_arrow_with(&src, ImportOptions { max_bytes: Some(7), ..options }).unwrap_err();
-        assert!(error.to_string().contains("would materialize 8 bytes"));
-    }
-
-    #[test]
-    fn a_mask_holds_one_bit_per_cell_in_whole_words() {
-        assert_eq!([0, 1, 64, 65, 1 << 20].map(|rows| ValiditySpec::Bitmap { rows }.bytes()), [0, 8, 8, 16, 1 << 17]);
+        assert!(error.to_string().contains("max_bytes=7"));
     }
 
     #[test]

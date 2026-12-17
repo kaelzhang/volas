@@ -5,7 +5,7 @@ mod allocation;
 
 use allocation::{measure, measure_retained};
 use volas_core::{
-    frame_shell_bytes, hashtable_bytes, Column, DataFrame, Index, IndexKind, MemoryBudget,
+    hashtable_bytes, Column, DataFrame, Index, IndexKind, MemoryBudget,
     SliceMode, StrBufferBuilder, Tz, Validity, VolasError, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
 };
 
@@ -38,7 +38,6 @@ fn hashtable_bytes_and_owner_pricing_constants() {
 
     let idx = Index::new(None, IndexKind::Int64(vec![1, 2, 3].into())).unwrap();
     assert!(idx.slice_bytes(0, idx.len()) >= 24);
-    assert!(frame_shell_bytes(3, 12) >= 12);
 }
 
 #[test]
@@ -224,8 +223,10 @@ fn identity_census_uses_inline_storage_for_narrow_frames() {
         let expected = width as u128 * 8;
         assert_eq!(bytes, (expected, expected, expected));
         let mut budget = MemoryBudget::with_cap(Some((expected * 2) as u64));
-        let first = volas_core::MemoryReservation::try_reserve(&mut budget, 1, expected, "first holder").unwrap();
-        let second = volas_core::MemoryReservation::try_reserve(&mut budget, 1, expected, "second holder").unwrap();
+        let scope = budget.scope();
+        let first = scope.workspace("first holder").reserve(1, expected).unwrap();
+        let second = scope.workspace("second holder").reserve(1, expected).unwrap();
+        scope.commit();
         assert_eq!(budget.committed(), expected * 2);
         drop(first);
         assert_eq!(budget.committed(), expected);

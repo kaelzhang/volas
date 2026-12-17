@@ -50,21 +50,11 @@ fn column_concat_and_admit_data_rows_admit_cumulative_bytes() {
 
 fn join_columns(parts: &[&Column]) -> volas_core::Result<Column> {
     use volas_core::column::join::ColumnSegment;
-    use volas_core::{DType, MaterializationPlan, MemoryBudget};
+    use volas_core::MemoryBudget;
 
     let segments: Vec<_> = parts.iter()
         .map(|col| ColumnSegment::Slice(col, 0..col.len()))
         .collect();
-    let layout = Column::plan_join_segments(&segments, DType::F64)?;
-    let count = parts.iter().map(|column| column.len()).sum();
-    let (plan, slot) = MaterializationPlan::single(
-        "concatenated column bytes", count, layout.buffer_kind(),
-    );
     let mut budget = MemoryBudget::host_default();
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope)?;
-    let out = Column::join_segments_admitted(&segments, layout, &mut admitted, slot)?;
-    admitted.finish();
-    scope.commit();
-    Ok(out)
+    Column::join_segments_in(&segments, &mut budget)
 }

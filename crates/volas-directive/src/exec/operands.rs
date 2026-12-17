@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
-use volas_core::{Column, DataFrame, Result, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, Result, SliceMode, VolasError};
 
 use crate::exec::evaluate_node;
 use crate::operands::{input_column, operand, require_numeric, Frame};
@@ -15,7 +15,7 @@ pub(crate) struct Operands<'a> {
     series: &'a [BoundNode],
     start: usize,
     end: usize,
-    window: OnceCell<(DataFrame, u128)>,
+    window: OnceCell<DataFrame>,
 }
 
 impl<'a> Operands<'a> {
@@ -33,7 +33,7 @@ impl<'a> Operands<'a> {
     }
 
     pub(crate) fn frame(&self) -> Frame<'a> {
-        self.df.with_resident(self.window.get().map_or(0, |(_, bytes)| *bytes))
+        self.df
     }
 
     pub(crate) fn origin(&self) -> usize {
@@ -53,38 +53,29 @@ impl<'a> Operands<'a> {
         )))
     }
 
-    fn operand_frame<'b>(&'b self, budgeted: Frame<'b>) -> Result<Frame<'b>> {
+    fn operand_frame(&self, budget: &mut MemoryBudget) -> Result<Frame<'_>> {
         if self.whole() {
-            return Ok(self.df.inherit_storage(budgeted));
+            return Ok(self.df);
         }
         if self.window.get().is_none() {
-            let window = self.df.slice_data_for_execution(
-                self.start, self.end, &budgeted.storage(), 0,
-            )?;
+            let window = self.df.slice_rows_in_budget(self.start, self.end, SliceMode::ReadOnly, budget)?;
             let _ = self.window.set(window);
         }
-        let (window, bytes) = self.window.get().expect("operand range initialized");
-        Ok(self.df.sliced(window, self.start)
-            .inherit_storage(budgeted)
-            .with_resident(*bytes))
+        let window = self.window.get().expect("operand range initialized");
+        Ok(self.df.sliced(window, self.start))
     }
 
-    pub(crate) fn column(&self, slot: usize, default: &str) -> Result<Cow<'_, Column>> {
-        self.column_in(slot, default, 0)
-    }
-
-    pub(crate) fn column_in(&self, slot: usize, default: &str, resident: u128) -> Result<Cow<'_, Column>> {
-        let (input, start) = self.input_in(slot, default, resident)?;
+    pub(crate) fn column(&self, slot: usize, default: &str, budget: &mut MemoryBudget) -> Result<Cow<'_, Column>> {
+        let (input, start) = self.input(slot, default, budget)?;
         let end = start + self.len();
         if start == 0 && end == input.len() {
             return Ok(input);
         }
-        let workspace = self.frame().with_resident(resident).storage();
-        crate::exec::slice_operand(&input, start, end, &workspace).map(Cow::Owned)
+        crate::exec::slice_operand(&input, start, end, budget).map(Cow::Owned)
     }
 
     /// Resolve a typed operand and the first row of its requested range.
-    pub(crate) fn input_in(&self, slot: usize, default: &str, resident: u128) -> Result<(Cow<'_, Column>, usize)> {
+    pub(crate) fn input(&self, slot: usize, default: &str, budget: &mut MemoryBudget) -> Result<(Cow<'_, Column>, usize)> {
         let (input, start) = match operand(self.series, slot) {
             Some(Node::Data(name)) => (input_column(&self.df, name)?, self.start),
             Some(Node::Name(name)) if self.df.has_column(name) => (input_column(&self.df, name)?, self.start),
@@ -93,7 +84,8 @@ impl<'a> Operands<'a> {
                 (column, offset + self.start)
             }
             Some(node) => {
-                let column = evaluate_node(self.operand_frame(self.df.with_resident(resident))?, node)?;
+                let frame = self.operand_frame(budget)?;
+                let column = evaluate_node(frame, node, budget)?;
                 require_numeric(&column)?;
                 self.fit(slot, column.len(), self.len())?;
                 return Ok((Cow::Owned(column), 0));

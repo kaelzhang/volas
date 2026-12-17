@@ -9,7 +9,7 @@ use crate::raw::indicators::test_support::{budget, col, obs_options, prop_option
 use crate::window;
 use crate::{IndicatorCodec, IndicatorKernel};
 use volas_core::missing::InputFact;
-use volas_core::{Column, MaterializationPlan, MemoryBudget, NanPolicy, Reduction, Validity};
+use volas_core::{Column, MemoryBudget, NanPolicy, Reduction, Validity};
 use crate::{Clock, IndicatorOptions};
 
 const NORMAL_MIN: f64 = f64::MIN_POSITIVE; // 2^-1022
@@ -388,12 +388,8 @@ fn cci_and_mfi_do_not_zero_subnormal_typical_price() {
     assert_close(mfi_n, mfi_s, 1e-12, "mfi subnormal tp batch");
 
     let mfi_codec = IndicatorCodec::new(IndicatorKernel::MoneyFlowIndex { period: 1 }, IndicatorOptions::default()).unwrap();
-    let mut plan = MaterializationPlan::new("mfi subnormal tp step", 2);
-    let slot = plan.push_workspace(0, 1 << 16);
-    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let ws = admitted.workspace(slot).unwrap();
-    admitted.finish(); _s.commit();
+    let budget = MemoryBudget::host_default();
+    let ws = budget.workspace("mfi subnormal tp step");
     let (hc, lc, cc, vc) = (Column::f64(h.to_vec()), Column::f64(l.to_vec()), Column::f64(c.to_vec()), Column::f64(v.to_vec()));
     let mut st = mfi_codec.capture(&[&hc, &lc, &cc, &vc], 0, 0..1, &ws).unwrap();
     let crate::resume::StepOutcome::Value(Some(mfi_step)) = mfi_codec
@@ -553,12 +549,8 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
 
     // 5. Typed checkpoints reject forged legacy raw words without mutating candidate
     use raw::CumulativeVolume as Volume;
-    let mut plan = MaterializationPlan::new("missing-row checkpoint rejection", 2);
-    let scratch = plan.push_workspace(0, 1 << 20);
-    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let workspace = admitted.workspace(scratch).unwrap();
-    admitted.finish(); _s.commit();
+    let budget = MemoryBudget::host_default();
+    let workspace = budget.workspace("missing-row checkpoint rejection");
     for (kernel, operands, old) in [
         (IndicatorKernel::ElderForce { period: 2 }, &[None, Some(100.0)][..], &[1.0, 0.0, 0.0, 10.0][..]),
         (IndicatorKernel::CumulativeVolume(Volume::Nvi), &[None, Some(100.0)], &[1.953125, 9.0, 0.0, 10.0, 10.0]),

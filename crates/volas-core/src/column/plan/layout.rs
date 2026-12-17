@@ -3,7 +3,7 @@
 use crate::{Column, DatetimeParseErrors, FloatNaNMode};
 use crate::column::TextCastPrice;
 
-use super::{fixed_dense, fixed_maybe_masked, BufferKind, CastTarget, ColumnOpAction, DType, ValiditySpec};
+use super::{fixed_dense, fixed_maybe_masked, CastTarget, ColumnOpAction, DType};
 
 /// The destination layout known from the input declaration, including where
 /// evidence about the input cells can refine its price.
@@ -25,17 +25,9 @@ impl CastLayout {
             Self::Text { rows } => {
                 let price = text();
                 ColumnOpAction::Materialize {
-                    persistent: BufferKind::StrColumn {
-                        rows,
-                        spare_rows: 0,
-                        payload_bytes: price.payload_bytes,
-                        spare_bytes: 0,
-                        validity: if price.has_missing {
-                            ValiditySpec::Bitmap { rows }
-                        } else {
-                            ValiditySpec::None
-                        },
-                    },
+                    persistent: crate::column::selection::storage_bytes(
+                        DType::Utf8, rows, false, price.payload_bytes,
+                    ),
                     transient: 0,
                 }
             }
@@ -51,7 +43,7 @@ impl CastLayout {
     pub(in crate::column) fn preflight(self) -> ColumnOpAction {
         match self {
             Self::EpochIntegers { rows } => ColumnOpAction::Materialize {
-                persistent: fixed_dense(DType::I64, rows),
+                persistent: (rows as u128).saturating_mul(size_of::<i64>() as u128),
                 transient: 0,
             },
             _ => self.mandatory(),
@@ -82,7 +74,7 @@ pub(in crate::column) fn cast_layout(target: CastTarget<'_>, dtype: DType, n: us
         (DType::I64, DType::Datetime) => return CastLayout::EpochIntegers { rows: n },
         (DType::F32 | DType::F64 | DType::I64 | DType::I32, DType::Utf8) => ColumnOpAction::Materialize {
             persistent: fixed_maybe_masked(target, n, true),
-            transient: n as u128,
+            transient: 0,
         },
         (DType::F32 | DType::F64 | DType::I32 | DType::I64 | DType::Datetime | DType::Bool, _) => {
             ColumnOpAction::Materialize { persistent: fixed_dense(target, n), transient: 0 }
@@ -97,7 +89,7 @@ pub(in crate::column) fn cast_layout(target: CastTarget<'_>, dtype: DType, n: us
 /// than the type's least subnormal, or at most 309 / 39 integer digits — an integer's
 /// sign and digits, `False`, a datetime's `YYYY-MM-DD HH:MM:SS.fffffffff` (years
 /// 1677–2262), and a string's own bytes (no cast).
-pub(super) const fn astype_str_cell_max(dtype: DType) -> u128 {
+pub(in crate::column) const fn astype_str_cell_max(dtype: DType) -> u128 {
     match dtype {
         DType::F64 => 1 + 2 + 324,
         DType::F32 => 1 + 2 + 45,
@@ -137,5 +129,5 @@ pub(super) fn unbuilt_cast_layout(
     let (persistent, transient) = DType::ALL.into_iter().map(unbuilt).fold((0u128, 0u128), |(p, t), action| {
         (p.max(action.persistent_bytes()), t.max(action.transient_bytes()))
     });
-    ColumnOpAction::Materialize { persistent: BufferKind::Overhead { bytes: persistent }, transient }
+    ColumnOpAction::Materialize { persistent, transient }
 }

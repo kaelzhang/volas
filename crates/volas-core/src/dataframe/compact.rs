@@ -1,7 +1,5 @@
 //! Contiguous row-selection plans for [`DataFrame`].
 
-use std::sync::Arc;
-
 use crate::column::Column;
 use crate::dtype::DType;
 use crate::error::Result;
@@ -26,110 +24,48 @@ impl DataFrame {
     ) -> Result<DataFrame> {
         let kept = crate::bounds::check_range(start, end, self.height, "frame row range")?;
         if mode == SliceMode::ReadOnly && start == 0 && end == self.height {
-            let mut plan = crate::MaterializationPlan::new("frame slice bytes", kept);
-            let slot = plan.push(
-                super::derive::slice_columns_kind(self.width()),
-                crate::SharingMode::Owned,
-                crate::Lifetime::Persistent,
-            );
-            let mut scope = budget.scope();
-            let mut admitted = plan.admit(&mut scope)?;
-            let columns = admitted.alloc_vec(slot, self.width())?;
-            let frame = self.clone_into_vec(columns);
-            admitted.finish();
-            scope.commit();
-            return Ok(frame);
+            return self.try_clone_in_budget(budget);
         }
-        let spare = match mode {
-            SliceMode::ReadOnly => 0,
-            SliceMode::LiveAppend => kept,
-        };
-        let directory = super::derive::slice_columns_kind(self.width());
+        let spare = if mode == SliceMode::LiveAppend { kept } else { 0 };
+        let directory = (self.width() as u128).saturating_mul(size_of::<Column>() as u128);
         let col_index_bytes = self.slice_footprint(start, end, spare, false);
-        budget.check_transient(kept, col_index_bytes.saturating_add(directory.bytes()), "frame slice bytes")?;
+        budget.check_transient(kept, col_index_bytes.saturating_add(directory), "frame slice bytes")?;
 
-        let use_float_slab = mode == SliceMode::ReadOnly
-            && kept > 0
-            && self.width() > 1
-            && self
-                .columns
-                .iter()
-                .all(|c| c.dtype() == DType::F64 && !c.has_missing());
-
-        let mut mat = crate::MaterializationPlan::new("frame slice bytes", kept);
-        let index_slot = mat.push(
-            self.index.slice_buffer_kind(start, end),
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-
-        let vector_slot = mat.push(
-            directory,
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-        if use_float_slab {
-            let total = kept
-                .checked_mul(self.width())
-                .ok_or_else(|| crate::materialization::capacity_overflow("float slab values"))?;
-            let slab_slot = mat.push(
-                crate::BufferKind::RawWords {
-                    count: total,
-                    elem_bytes: std::mem::size_of::<f64>(),
-                },
-                crate::SharingMode::Owned,
-                crate::Lifetime::Persistent,
-            );
-            let mut scope = budget.scope();
-            let mut admitted = mat.admit(&mut scope)?;
-            let mut values = admitted.alloc_vec::<f64>(slab_slot, total)?;
-            for col in &self.columns {
-                values.extend_from_slice(&col.as_f64().expect("checked floats")[start..end]);
-            }
-            let owner = Arc::new(values);
-            let mut columns = admitted.alloc_vec(vector_slot, self.width())?;
-            for (i, col) in self.columns.iter().enumerate() {
-                let range = i * kept..(i + 1) * kept;
-                let buffer = crate::buffer::Buffer::from_shared_known_range(
-                    Arc::clone(&owner),
-                    range,
-                    col.known_has_nan() == Some(false),
-                    col.known_input_fact(),
-                ).expect("copied slab range");
-                columns.push(Column::from_f64_buffer(buffer, crate::Validity::dense())?);
-            }
-            let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
-            admitted.finish();
-            let df = self.same_schema(columns, crate::index::SharedIndex::try_new(index)?)?;
-            scope.commit();
-            #[cfg(debug_assertions)]
-            df.debug_check();
-            return Ok(df);
-        }
-
-        let first_col_slot = mat.next_slot();
-        for c in &self.columns {
-            mat.push(
-                c.slice_buffer_kind(start, end, spare),
-                crate::SharingMode::Owned,
-                crate::Lifetime::Persistent,
-            );
-        }
+        let use_float_slab = mode == SliceMode::ReadOnly && kept > 0 && self.width() > 1
+            && self.columns.iter().all(|c| c.dtype() == DType::F64 && !c.has_missing());
         let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope)?;
-        let mut columns = admitted.alloc_vec(vector_slot, self.width())?;
-        for (i, column) in self.columns.iter().enumerate() {
-            columns.push(column.slice_with_spare_admitted(
-                start, end, spare, &mut admitted, first_col_slot.offset(i),
-            )?);
+        let workspace = scope.workspace("frame slice columns");
+        let mut columns = workspace.vec(self.width())?;
+        if use_float_slab {
+            let total = kept.checked_mul(self.width())
+                .ok_or_else(|| crate::materialization::capacity_overflow("float slab values"))?;
+            let slab_workspace = workspace.with_role("float slab values");
+            let mut values = slab_workspace.vec(total)?;
+            for column in &self.columns {
+                values.try_extend_from_slice(&column.as_f64().expect("checked floats")[start..end], &slab_workspace)?;
+            }
+            let view = crate::Buffer::admitted_slab(values, &mut scope)?;
+            for (i, column) in self.columns.iter().enumerate() {
+                let buffer = view(i * kept..(i + 1) * kept, column.known_has_nan() == Some(false), column.known_input_fact())
+                    .expect("complete slab range");
+                columns.try_push(Column::from_f64_buffer(buffer, crate::Validity::dense())?, &workspace)?;
+            }
+        } else {
+            for column in &self.columns {
+                let selected = column.gather_with_spare_funded(start..end, spare, "frame slice bytes", &mut scope)?;
+                columns.try_push(selected, &workspace)?;
+            }
         }
-        let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
-        admitted.finish();
-        let df = self.same_schema(columns, crate::index::SharedIndex::try_new(index)?)?;
+        let index = self.index.slice_funded(start, end, &mut scope)?;
+        let index = crate::index::SharedIndex::try_new_in(index, &mut scope)?;
+        let (columns, owner) = columns.into_parts();
+        let mut frame = self.same_schema(columns, index)?;
+        frame.columns_charge = crate::buffer::StorageCharge::owned(owner);
+        frame.admit_storage_in(&mut scope)?;
         scope.commit();
         #[cfg(debug_assertions)]
-        df.debug_check();
-        Ok(df)
+        frame.debug_check();
+        Ok(frame)
     }
 
     /// Whether every column can compact `[start, end)` with `spare` in place without allocating.
@@ -140,84 +76,27 @@ impl DataFrame {
             .all(|c| c.can_compact_in_place(start, end, spare))
     }
 
-    /// Plan index and column storage for compacting `[start, end)` with `spare` capacity.
-    #[doc(hidden)]
-    pub fn plan_compact_tail(
-        &self,
-        start: usize,
-        end: usize,
-        spare: usize,
-        can_reuse: impl Fn(usize) -> bool,
-        reserve_live_bitmap: impl Fn(usize) -> bool,
-        mat: &mut crate::MaterializationPlan,
-    ) -> (crate::PlanSlot, crate::PlanSlot) {
-        let kept = end - start;
-        let index_slot = mat.push(
-            self.index.slice_buffer_kind(start, end),
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-        let first_col_slot = mat.next_slot();
-        for (pos, column) in self.columns.iter().enumerate() {
-            if can_reuse(pos) && column.can_compact_in_place(start, end, spare) {
-                mat.push(
-                    crate::BufferKind::Overhead { bytes: 0 },
-                    crate::SharingMode::ZeroCopy,
-                    crate::Lifetime::Persistent,
-                );
-            } else if reserve_live_bitmap(pos) {
-                let capacity = kept.saturating_add(spare);
-                let elem_bytes = if column.dtype() == DType::F64 {
-                    size_of::<f64>() as u128
-                } else {
-                    size_of::<f32>() as u128
-                };
-                mat.push(
-                    crate::BufferKind::Overhead {
-                        bytes: capacity as u128 * elem_bytes
-                            + crate::Validity::live_slice_bytes(kept, spare),
-                    },
-                    crate::SharingMode::Owned,
-                    crate::Lifetime::Persistent,
-                );
-            } else {
-                mat.push(
-                    column.slice_buffer_kind(start, end, spare),
-                    crate::SharingMode::Owned,
-                    crate::Lifetime::Persistent,
-                );
-            }
-        }
-        (index_slot, first_col_slot)
-    }
-
     /// Allocate index and non-reusable replacement columns for compacting `[start, end)`.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_compact_tail(
+    pub fn prepare_compact_tail_in(
         &self,
         start: usize,
         end: usize,
         spare: usize,
         can_reuse: impl Fn(usize) -> bool,
         reserve_live_bitmap: impl Fn(usize) -> bool,
-        admitted: &mut crate::AdmittedPlan,
-        index_slot: crate::PlanSlot,
-        first_col_slot: crate::PlanSlot,
+        scope: &mut crate::BudgetScope<'_>,
     ) -> Result<(crate::Index, CompactReplacements)> {
         crate::bounds::check_range(start, end, self.height, "compact slice")?;
-        let index = self
-            .index
-            .try_slice_admitted(start, end, admitted, index_slot)?;
+        let index = self.index.try_slice_in(start, end, scope)?;
         let mut replacements = CompactReplacements::new();
         for (pos, column) in self.columns.iter().enumerate() {
-            let slot = first_col_slot.offset(pos);
             let replacement = if can_reuse(pos) && column.can_compact_in_place(start, end, spare) {
                 None
             } else if reserve_live_bitmap(pos) {
-                Some(column.slice_live_float_admitted(start, end, spare, admitted, slot)?)
+                Some(column.slice_live_float_in(start, end, spare, scope)?)
             } else {
-                Some(column.slice_with_spare_admitted(start, end, spare, admitted, slot)?)
+                Some(column.slice_with_spare_in(start, end, spare, scope)?)
             };
             if let Some(replacement) = replacement {
                 replacements.push(pos, replacement)?;

@@ -135,7 +135,7 @@ thread_local! {
 ///
 /// ```
 /// use volas_core::{Column, DataFrame, VolasError};
-/// use volas_directive::{execute, parse};
+/// use volas_directive::{execute, parse, ServiceError};
 ///
 /// let bare = parse("closing_price").unwrap();
 /// let frame = DataFrame::from_columns(
@@ -147,7 +147,7 @@ thread_local! {
 ///
 /// let missing = parse("unlisted_price").unwrap();
 /// assert!(matches!(execute(&frame, &missing, Default::default()),
-///     Err(VolasError::Directive(_))));
+///     Err(ServiceError::Core(VolasError::Directive(_)))));
 /// assert!(matches!(parse("closing_price:5"), Err(VolasError::Directive(_))));
 /// assert!(matches!(parse("ma:)"), Err(VolasError::Parse(_))));
 /// ```

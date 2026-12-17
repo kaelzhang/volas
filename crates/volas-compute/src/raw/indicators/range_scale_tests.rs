@@ -55,12 +55,8 @@ fn resumed_boll_upper(data: &[f64], period: usize, times: f64, cut: usize) -> Ve
         crate::IndicatorOptions::default(),
     )
     .unwrap();
-    let mut plan = volas_core::MaterializationPlan::new("range_scale boll", data.len());
-    let slot = plan.push_workspace(0, 1 << 20);
-    let mut _b = volas_core::MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let ws = admitted.workspace(slot).unwrap();
-    admitted.finish(); _s.commit();
+    let budget = volas_core::MemoryBudget::host_default();
+    let ws = budget.workspace("range_scale boll");
     let col = volas_core::Column::f64(data.to_vec());
     let mut state = codec.capture(&[&col], 0, 0..cut, &ws).unwrap();
     (cut..data.len())

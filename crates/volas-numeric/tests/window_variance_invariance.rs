@@ -1,72 +1,44 @@
 //! Window variance history-independence, subnormal single-rounding,
 //! missing/infinite state handling, exact wide means, and budgeted settlement.
 
-use volas_numeric::exact::{certified_comoment, read_certified_variance, Csum, StreamMean};
+use volas_numeric::exact::{certified_comoment, Csum, StreamMean};
 use volas_numeric::ieee::two_prod;
+use volas_numeric::moments::{try_dispersion, Dispersion};
 use volas_numeric::wide::{Wide, WideExpansion, WideSum, try_wide_mean_in};
 use volas_numeric::window::{
     PairStatistic, SlidingPairState, SlidingSumState, SlidingWideSums, UnanchoredVariance,
     try_repair_wide_means,
-    variance_from_moment,
 };
 use volas_numeric::{SpillBudget, SpillExhausted};
 
-fn read_variance_stat(moment: Wide, count: usize, ddof: usize, degree: u8) -> f64 {
-    match degree {
-        2 => variance_from_moment(moment, count, ddof, 2, &|v, _| v),
-        1 => variance_from_moment(moment, count, ddof, 1, &|v, _| v.sqrt()),
-        _ => unreachable!(),
-    }
-}
-
 #[test]
 fn unanchored_variance_full_series_matches_standalone_window_bit_for_bit() {
-    // Mixed-scale prefix promotes the segment to Wide; the trailing 5-row window
-    // on its own stays in Scaled. Both modes must yield bit-identical moments,
-    // variances, and standard deviations for ddof = 0 and ddof = 1.
     let series = [
-        0.05,
-        1e-5,
-        2e-16,
-        0.0067209999999999995,
-        -0.009224999999999999,
-        -0.004961999999999999,
-        -0.009548,
-        -0.003646,
+        0.05, 1e-5, 2e-16, 0.0067209999999999995, -0.009224999999999999,
+        -0.004961999999999999, -0.009548, -0.003646,
     ];
-    let window = 5;
     let budget = SpillBudget::new(u128::MAX);
-    let mut full = UnanchoredVariance::with_budget(&budget);
-
-    for i in (window - 1)..series.len() {
-        full.try_advance(i, window, series.len(), &|j| series[j]).unwrap();
-        let full_moment = full.try_moment().unwrap();
-
-        let slice = &series[i + 1 - window..=i];
-        let mut solo = UnanchoredVariance::with_budget(&budget);
-        solo.try_advance(window - 1, window, slice.len(), &|j| slice[j]).unwrap();
-        let solo_moment = solo.try_moment().unwrap();
-
-        assert_eq!(
-            full_moment.parts().0.to_bits(),
-            solo_moment.parts().0.to_bits(),
-            "row {i}: significand mismatch"
-        );
-        assert_eq!(full_moment.parts().1, solo_moment.parts().1, "row {i}: exponent mismatch");
-
-        for ddof in [0usize, 1usize] {
-            for degree in [2u8, 1u8] {
-                let full_stat = read_variance_stat(full_moment, window, ddof, degree);
-                let solo_stat = read_variance_stat(solo_moment, window, ddof, degree);
-                assert_eq!(
-                    full_stat.to_bits(),
-                    solo_stat.to_bits(),
-                    "row {i}, ddof={ddof}, degree={degree}"
-                );
+    let compare = |data: &[f64], window: usize| {
+        let mut full = UnanchoredVariance::with_budget(&budget);
+        for i in (window - 1)..data.len() {
+            full.try_advance(i, window, data.len(), &|j| data[j]).unwrap();
+            let carried = full.try_certified().unwrap().unwrap();
+            let slice = &data[i + 1 - window..=i];
+            let mut solo = UnanchoredVariance::with_budget(&budget);
+            solo.try_advance(window - 1, window, slice.len(), &|j| slice[j]).unwrap();
+            let standalone = solo.try_certified().unwrap().unwrap();
+            assert_eq!(carried.mean_wide().parts(), standalone.mean_wide().parts());
+            for ddof in [0, 1] {
+                assert_eq!(carried.variance_wide(ddof).unwrap().parts(), standalone.variance_wide(ddof).unwrap().parts());
+                for kind in [Dispersion::Variance, Dispersion::StandardDeviation, Dispersion::StandardError] {
+                    let projected = carried.project(ddof, kind).unwrap().to_bits();
+                    assert_eq!(projected, standalone.project(ddof, kind).unwrap().to_bits(), "row {i}, ddof={ddof}, {kind:?}");
+                    assert_eq!(projected, try_dispersion(slice, ddof, kind, &budget).unwrap().to_bits());
+                }
             }
         }
-    }
-    drop(full);
+    };
+    compare(&series, 5);
 
     // Deterministic multi-scale sweep across window sizes 2, 3, 5, 7.
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -85,27 +57,7 @@ fn unanchored_variance_full_series_matches_standalone_window_bit_for_bit() {
             let scale = scales[(k + (bits as usize)) % scales.len()];
             data.push(frac * scale);
         }
-        let mut full = UnanchoredVariance::with_budget(&budget);
-        for i in (window - 1)..data.len() {
-            full.try_advance(i, window, data.len(), &|j| data[j]).unwrap();
-            let full_moment = full.try_moment().unwrap();
-
-            let slice = &data[i + 1 - window..=i];
-            let mut solo = UnanchoredVariance::with_budget(&budget);
-            solo.try_advance(window - 1, window, slice.len(), &|j| slice[j]).unwrap();
-            let solo_moment = solo.try_moment().unwrap();
-
-            assert_eq!(
-                (full_moment.parts().0.to_bits(), full_moment.parts().1),
-                (solo_moment.parts().0.to_bits(), solo_moment.parts().1),
-                "window={window} row={i}"
-            );
-            for ddof in [0usize, 1usize] {
-                let fv = read_variance_stat(full_moment, window, ddof, 2);
-                let sv = read_variance_stat(solo_moment, window, ddof, 2);
-                assert_eq!(fv.to_bits(), sv.to_bits(), "window={window} row={i} ddof={ddof}");
-            }
-        }
+        compare(&data, window);
     }
     assert_eq!(budget.live_bytes(), 0);
 }
@@ -331,53 +283,53 @@ fn csum_pair_sums(xs: &[f64], ys: &[f64], budget: &SpillBudget) -> (Csum, Csum, 
 #[test]
 fn certified_variance_matches_exact_wide_through_rounding_and_overflow() {
     let budget = SpillBudget::new(1 << 20);
-    let windows: &[(&[f64], Option<bool>)] = &[
-        (&[1.0, 2.0, 4.0], Some(false)),
-        // The exact squared difference is just above the midpoint below 1.
-        (&[1.0, 2.0_f64.powi(-55)], Some(true)),
-        // The exact squared difference is just above the midpoint above 1.
-        (&[1.0, -2.0_f64.powi(-54)], Some(true)),
-        // The exact moment is 2^1024, but the normalized variance fits in f64.
-        (&[0.0, 2.0_f64.powi(512)], Some(true)),
-        // Wide-spanning Bollinger window with the large negative row still present.
-        (&[-7.324560000000003e149, 0.0, 2.2162999999999924e-152], None),
+    let windows: &[&[f64]] = &[
+        &[1.0, 2.0, 4.0],
+        // Squared differences on opposite sides of the binade boundary.
+        &[1.0, 2.0_f64.powi(-55)],
+        &[1.0, -2.0_f64.powi(-54)],
+        // The exact centered numerator is outside binary64, but variance fits.
+        &[0.0, 2.0_f64.powi(512)],
+        &[-7.324560000000003e149, 0.0, 2.2162999999999924e-152],
     ];
-    for &(rows, needs_recovery) in windows {
-        let (sum, _, squares) = csum_pair_sums(rows, rows, &budget);
+    for &rows in windows {
         let n = rows.len();
-        let reference = exact_pair_comoment_reference(rows, rows);
-        let (significand, exponent) = reference.parts();
         for ddof in [0, 1] {
-            let expected = Wide::new(significand / (n * (n - ddof)) as f64, exponent).value();
-            let mut recovered = false;
-            let got = read_certified_variance(n, ddof, sum.is_exact(), sum.words(), sum.words(), &squares, || {
-                recovered = true;
-                let mut variance = UnanchoredVariance::with_budget(&budget);
-                variance.try_advance(n - 1, n, n, &|j| rows[j])?;
-                variance.try_moment()
-            })
-            .unwrap();
+            let expected = exact_pair_comoment_terms(rows, rows, &budget)
+                .try_divided_by(Wide::of((n * (n - ddof)) as f64)).unwrap();
+            let got = try_dispersion(rows, ddof, Dispersion::Variance, &budget).unwrap();
             assert_eq!(got.to_bits(), expected.to_bits(), "{rows:?}, ddof={ddof}");
-            if let Some(needs_recovery) = needs_recovery {
-                assert_eq!(recovered, needs_recovery, "{rows:?}, ddof={ddof}");
-            }
         }
     }
     assert_eq!(budget.live_bytes(), 0);
 }
 
 #[test]
-fn certified_variance_recovers_inexact_sums_and_propagates_spill_failure() {
-    let words = (3.0, 0.0);
-    let squares = [Csum::from_parts(5.0, 0.0, true)];
-    for (exact, squares) in [(false, squares), (true, [Csum::from_parts(5.0, 0.0, false)])] {
-        let result = read_certified_variance(2, 0, exact, words, words, &squares, || Err(SpillExhausted));
-        assert_eq!(result, Err(SpillExhausted));
+fn dispersion_propagates_spill_failure_and_checks_degrees_of_freedom_first() {
+    let rows: Vec<_> = (0..18).map(|i| 2.0_f64.powi(-500 + i * 60)).collect();
+    let budget = SpillBudget::new(0);
+    for kind in [Dispersion::Variance, Dispersion::StandardDeviation, Dispersion::StandardError] {
+        assert_eq!(try_dispersion(&rows, 0, kind, &budget), Err(SpillExhausted));
+        assert!(try_dispersion(&rows, rows.len(), kind, &budget).unwrap().is_nan());
+        assert_eq!(budget.live_bytes(), 0);
     }
-    let result = read_certified_variance::<SpillExhausted, _>(2, 2, true, words, words, &squares, || {
-        panic!("insufficient degrees of freedom must skip recovery")
-    });
-    assert!(result.unwrap().is_nan());
+}
+
+#[test]
+fn rolling_dispersion_uses_the_count_of_selected_finite_observations() {
+    let scale = 2.0_f64.powi(600);
+    let rows = [scale, f64::NAN, 2.0 * scale, 5.0 * scale, 9.0 * scale];
+    let selected = [rows[0], rows[2], rows[3], rows[4]];
+    let budget = SpillBudget::new(1 << 20);
+    let mut rolling = UnanchoredVariance::with_budget(&budget);
+    rolling.try_advance(4, 5, rows.len(), &|i| rows[i]).unwrap();
+    assert_eq!(rolling.count(), selected.len());
+    let certified = rolling.try_certified().unwrap().unwrap();
+    for kind in [Dispersion::Variance, Dispersion::StandardDeviation, Dispersion::StandardError] {
+        let expected = try_dispersion(&selected, 1, kind, &budget).unwrap();
+        assert_eq!(certified.project(1, kind).unwrap().to_bits(), expected.to_bits());
+        assert!(certified.project(selected.len(), kind).is_none());
+    }
 }
 
 #[test]

@@ -238,6 +238,7 @@ impl WideExpansion<'_> {
         Ok(Some(divide_partials(num_terms, div_terms, self.budget())?))
     }
 
+    #[cfg(test)]
     #[cold]
     pub(crate) fn try_comoment_wide_bounded(&self, a: &Self, b: &Self, count: f64) -> Result<Wide, SpillExhausted> {
         self.certify_bounded_comoment(
@@ -245,19 +246,17 @@ impl WideExpansion<'_> {
             b,
             count,
             |x| x.try_rounded_wide(),
-            |x, y| x.parts().0.to_bits() == y.parts().0.to_bits() && x.parts().1 == y.parts().1,
         )
     }
 
     #[cold]
-    fn certify_bounded_comoment<T: Copy>(
+    pub(super) fn certify_bounded_comoment(
         &self,
         a: &Self,
         b: &Self,
         count: f64,
-        read: impl Fn(&WideExpansion<'_>) -> Result<T, SpillExhausted>,
-        same: impl Fn(T, T) -> bool,
-    ) -> Result<T, SpillExhausted> {
+        read: impl Fn(&WideExpansion<'_>) -> Result<Wide, SpillExhausted>,
+    ) -> Result<Wide, SpillExhausted> {
         let len_max = self.0.len().max(a.0.len()).max(b.0.len());
         if len_max > TOP_WORDS
             && is_strictly_nonoverlapping(&self.0)
@@ -279,7 +278,7 @@ impl WideExpansion<'_> {
                     hi.compress();
                     let r_lo = read(&lo)?;
                     let r_hi = read(&hi)?;
-                    if same(r_lo, r_hi) {
+                    if r_lo.power == r_hi.power && r_lo.significand.to_bits() == r_hi.significand.to_bits() {
                         return Ok(r_lo);
                     }
                 }

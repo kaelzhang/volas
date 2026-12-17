@@ -57,7 +57,8 @@ pub use center::{Center, Compensated, ExactDeviation, StepWeights};
 mod recovery;
 pub use recovery::RecoveryBox;
 mod running;
-pub use running::{anchors_at, certified_comoment, read_certified_variance, Anchors, StreamMean};
+pub use running::{anchors_at, certified_comoment, Anchors, StreamMean};
+pub(crate) use running::certify_scaled_variance;
 
 #[cfg(any(test, volas_test_work))]
 #[doc(hidden)]
@@ -680,7 +681,7 @@ pub fn deviation(sum: &Csum, n: f64, k: f64) -> f64 {
 
 /// The per-row terms of an exact `[Σx, Σx²]`: `x`, and `x²` split into its rounded
 /// value and its rounding error ([`two_prod`]) — summed apart, so the squares' sum is
-/// exact for [`read_certified_variance`].
+/// exact after accumulation.
 #[inline(always)]
 pub fn square_terms(x: f64) -> [f64; 3] {
     let (h, l) = two_prod(x, x);

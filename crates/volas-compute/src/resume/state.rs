@@ -13,7 +13,35 @@ use super::{
 };
 
 impl IndicatorState {
+    /// Copy `src` into `self` in place without allocating. Returns `false` if the
+    /// state shapes or buffer capacities do not match.
+    pub fn copy_from(&mut self, src: &Self) -> bool {
+        if self.binding.map(f64::to_bits) != src.binding.map(f64::to_bits) {
+            return false;
+        }
+        let ok = match (&mut self.body, &src.body) {
+            (Body::Stage(d), Body::Stage(s)) => d.copy_from(s),
+            (Body::Window(d), Body::Window(s)) => d.copy_from(s),
+            (Body::Volatility(d), Body::Volatility(s)) => d.copy_from(s),
+            (Body::Activity(d), Body::Activity(s)) => d.copy_from(s),
+            (Body::Pipeline(d), Body::Pipeline(s)) => d.copy_from(s),
+            _ => false,
+        };
+        if ok {
+            self.cursor = src.cursor;
+        }
+        ok
+    }
+
     pub fn cursor(&self) -> IndicatorCursor { self.cursor }
+
+    pub fn is_mavp_covered(&self) -> bool {
+        matches!(self.body, Body::MavpCovered(_))
+    }
+
+    pub fn is_mavp_packed(&self) -> bool {
+        matches!(&self.body, Body::MavpCovered(c) if c.retained_to() == self.cursor.next_row)
+    }
 
     pub fn word_len(&self) -> usize {
         match &self.body {
@@ -42,8 +70,8 @@ impl IndicatorState {
         if !matches!(self.kernel, IndicatorKernel::Increase { .. }) {
             input.validate_f64(absolute)?;
         }
-        if matches!(self.body, Body::MavpCovered(_)) { return Err(invalid_state().into()); }
-        if matches!(self.body, Body::Activity(_) | Body::Pipeline(_) | Body::Direction(_)) {
+        if matches!(&self.body, Body::MavpCovered(_) | Body::TtmSqueeze) { return Err(invalid_state().into()); }
+        if matches!(&self.body, Body::Activity(_) | Body::Pipeline(_) | Body::Direction(_)) {
             let options = self.kernel.with_clock(self.options, clock);
             return self.step_activity(absolute, input, options, workspace);
         }
@@ -185,7 +213,7 @@ impl Body {
         workspace: &AdmittedWorkspace,
     ) -> StepResult<Option<f64>> {
         match self {
-            Self::Activity(_) | Self::Pipeline(_) | Self::Direction(_) | Self::MavpWarmup(_) | Self::MavpCovered(_) =>
+            Self::Activity(_) | Self::Pipeline(_) | Self::Direction(_) | Self::MavpWarmup(_) | Self::MavpCovered(_) | Self::TtmSqueeze =>
                 unreachable!("activity is advanced through its own operand path"),
             Self::Window(window) => {
                 let spec = kernel.window().expect("window state has a window specification");
@@ -214,6 +242,7 @@ impl Body {
     pub(super) fn write(&self, kernel: &IndicatorKernel, mut words: &mut [f64], cursor: IndicatorCursor) {
         match self {
             Self::MavpWarmup(_) | Self::MavpCovered(_) => unreachable!("MAVP writes its own record"),
+            Self::TtmSqueeze => {}
             Self::Activity(activity) => activity.write(words, cursor),
             Self::Direction(direction) => direction.write(words),
             Self::Pipeline(pipeline) => pipeline.write(PipelineSpec::of(kernel).expect("pipeline specification"), cursor, words),

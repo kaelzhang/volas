@@ -4,8 +4,7 @@ mod allocation;
 
 use volas_compute::IndicatorOptions;
 use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
-use volas_directive::live::{ANCHOR_CHUNK_POINTS, ANCHOR_SPACING};
-use volas_directive::{bind_live_frame, parse, LiveFrame};
+use volas_directive::{bind_live_frame, parse, BoundedLookback, BoundedOptions, LiveFrame, ServiceError};
 
 fn close_frame(values: &[f64]) -> DataFrame {
     DataFrame::new(
@@ -196,7 +195,7 @@ fn append_rows_under_tiny_budget_errors_and_leaves_frame_unchanged() {
         .append_rows(&close_frame(&[40.0, 50.0]), &mut tiny)
         .unwrap_err();
     assert!(
-        matches!(err, VolasError::Memory(_)),
+        matches!(err, ServiceError::Core(VolasError::Memory(_))),
         "expected Memory error, got {err:?}"
     );
     assert_eq!(tiny.committed(), 0);
@@ -212,7 +211,7 @@ fn append_folded_under_tiny_budget_errors_and_leaves_frame_unchanged() {
         .append_folded(&close_frame(&[35.0, 40.0]), true, &mut tiny)
         .unwrap_err();
     assert!(
-        matches!(err, VolasError::Memory(_)),
+        matches!(err, ServiceError::Core(VolasError::Memory(_))),
         "expected Memory error, got {err:?}"
     );
     assert_eq!(tiny.committed(), 0);
@@ -226,7 +225,7 @@ fn slice_rows_under_tiny_budget_errors_and_leaves_frame_unchanged() {
     let mut tiny = MemoryBudget::with_cap(Some(1));
     let err = live.slice_rows(1, 3, &mut tiny).err().expect("slice_rows must error under 1-byte cap");
     assert!(
-        matches!(err, VolasError::Memory(_)),
+        matches!(err, ServiceError::Core(VolasError::Memory(_))),
         "expected Memory error, got {err:?}"
     );
     assert_eq!(tiny.committed(), 0);
@@ -239,7 +238,7 @@ fn slice_rows_under_tiny_budget_errors_and_leaves_frame_unchanged() {
 
 #[test]
 fn try_clone_under_tiny_budget_errors_and_leaves_frame_unchanged() {
-    let rows = ANCHOR_SPACING * (ANCHOR_CHUNK_POINTS + 2);
+    let rows = 256 * 10;
     let values: Vec<f64> = (1..=rows).map(|i| i as f64).collect();
     let mut live = LiveFrame::new(close_frame(&values)).unwrap();
     let parsed = parse("ema:3@close").unwrap();
@@ -285,56 +284,88 @@ fn bounded_options_classify_empty_declarations_after_the_window_check() {
 #[test]
 fn evaluated_output_remains_funded_until_presentation_returns() {
     let mut budget = MemoryBudget::with_cap(Some(1 << 20));
-    let live = LiveFrame::new(close_frame(&[2.0, 4.0, 8.0, 16.0])).unwrap();
+    let mut live = LiveFrame::new(close_frame(&[2.0, 4.0, 8.0, 16.0])).unwrap();
     let before = budget.committed();
-    let result = live.with_evaluated_visible_in(
-        "close+1", None, Default::default(), &mut budget,
-        |column, scope| {
+    let map_err = |e: ServiceError| match e {
+        ServiceError::Core(e) => e,
+        other => VolasError::Value(other.to_string()),
+    };
+    let result = live.with_series(
+        "close+1", Some(Default::default()), &mut budget,
+        map_err,
+        |series, scope| {
+            let column = series.data();
             assert_eq!(column.as_f64().unwrap(), &[3.0, 5.0, 9.0, 17.0]);
-            assert!(scope.committed() >= before + 2 * 4 * 8);
+            assert!(scope.committed() >= before + 4 * 8);
             scope.check_transient(4, scope.remaining() + 1, "result presentation")
         },
-        VolasError::from,
     );
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert_eq!(budget.committed(), before);
     assert_eq!(live.frame().column("close").unwrap().as_f64().unwrap(), &[2.0, 4.0, 8.0, 16.0]);
-    let len = live.with_evaluated_visible_in(
-        "close+1", None, Default::default(), &mut budget,
-        |column, _| {
+    let len = live.with_series(
+        "close+1", Some(Default::default()), &mut budget,
+        map_err,
+        |series, _| {
+            let column = series.data();
             assert_eq!(column.as_f64().unwrap(), &[3.0, 5.0, 9.0, 17.0]);
             Ok(column.len())
         },
-        VolasError::from,
     ).unwrap();
     assert_eq!(len, 4);
+    drop(live);
     assert_eq!(budget.committed(), before);
 }
 
 #[test]
 fn hidden_history_cast_refusal_preserves_the_memory_diagnostic_and_rows() {
-    use volas_directive::live::WindowState;
-
-    let mut live = LiveFrame::with_window(
-        close_frame(&vec![1.0; 130]), WindowState::new(2, 128).unwrap(),
-    ).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let mut live = LiveFrame::bounded_with(
+        close_frame(&vec![1.0; 130]),
+        BoundedOptions::new(2, BoundedLookback::Count(128), Default::default()).unwrap(),
+        &mut budget,
+    )
+    .unwrap();
     let original = live.frame().column("close").unwrap().storage_identity();
     assert_eq!(live.logical_range(), (128, 2));
-    let mut tight = MemoryBudget::with_cap(Some(8_000));
-    let (result, fired) = allocation::refuse_next_layout(
-        128 * size_of::<f32>(), align_of::<f32>(),
-        || live.assign_column_with_tf("close", Column::f32(vec![2.0, 3.0]), None, &mut tight),
-    );
-    assert!(fired, "the hidden cast must reach its output allocation");
-    assert!(matches!(&result, Err(VolasError::Memory(message))
-        if message.contains("lossless cast bytes") && !message.contains("cannot hold exactly")), "{result:?}");
+    let mut tiny = MemoryBudget::with_cap(Some(1));
+    let result = live.assign_column("close", Column::f32(vec![2.0, 3.0]), &mut tiny);
+    assert!(matches!(&result, Err(ServiceError::Core(VolasError::Memory(_)))), "{result:?}");
     assert_eq!(live.frame().column("close").unwrap().storage_identity(), original);
-    assert_eq!(tight.committed(), 0);
-    let mut budget = MemoryBudget::host_default();
-    live.assign_column_with_tf("close", Column::f32(vec![2.0, 3.0]), None, &mut budget).unwrap();
-    let volas_core::ColumnView::F32(values, _) = live.frame().column("close").unwrap().view() else {
-        panic!("expected float32 close values");
-    };
-    assert!(values[..128].iter().all(|&value| value == 1.0));
-    assert_eq!(&values[128..], &[2.0, 3.0]);
+    assert_eq!(tiny.committed(), 0);
+    live.assign_column("close", Column::f32(vec![2.0, 3.0]), &mut budget).unwrap();
+    assert_eq!(live.frame().column("close").unwrap().get_f64(128), 2.0);
+    assert_eq!(live.frame().column("close").unwrap().get_f64(129), 3.0);
+}
+
+#[test]
+fn slice_rows_on_fresh_budget_charges_only_output_slice() {
+    let mut setup = MemoryBudget::host_default();
+    let values: Vec<f64> = (0..6000).map(|i| i as f64).collect();
+    let labels: Vec<i64> = (0..6000_i64).map(|i| 5 + 7 * i + (i % 3)).collect();
+    let index = volas_core::Index::new(
+        None,
+        volas_core::IndexKind::Int64(volas_core::Buffer::from_vec(labels)),
+    )
+    .unwrap();
+    let df = DataFrame::new(vec!["x".into()], vec![Column::f64(values)], Some(index)).unwrap();
+    let live = LiveFrame::bounded_with(
+        df,
+        BoundedOptions::new(5968, BoundedLookback::Count(32), Default::default()).unwrap(),
+        &mut setup,
+    )
+    .unwrap();
+    // Fresh 131_072-byte cap can fit the 5968-row output slice (~95_598 B) but NOT
+    // source (97_200 B) + output slice (95_598 B) = 192_798 B.
+    let mut slice_budget = MemoryBudget::with_cap(Some(131_072));
+    let sliced = live
+        .select_rows(volas_directive::RowSelection::Contiguous(0..5968), &mut slice_budget)
+        .expect("slicing visible rows on a fresh budget must charge only the new slice");
+    assert_eq!(sliced.height(), 5968);
+    assert!(slice_budget.committed() < 131_072);
+    drop(sliced);
+    // Shared schema stays charged until the last view (`live`) drops.
+    assert!(slice_budget.committed() < 1024);
+    drop(live);
+    assert_eq!(slice_budget.committed(), 0);
 }

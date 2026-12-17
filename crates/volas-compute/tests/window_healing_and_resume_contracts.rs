@@ -2,28 +2,17 @@
 
 use volas_compute::indicators;
 use volas_compute::metadata::{BollLine, DirectionalLine, KdjLine, MaStage};
-use volas_compute::resume::{
-    write_ring_state, IndicatorCodec, IndicatorKernel, StepOutcome,
-};
-use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot};
+use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 use volas_compute::window::{WindowMetric, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::materialization::{AdmittedWorkspace, StateWorkspace};
+use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{
-    Column, DType, MaterializationPlan, MemoryBudget, NanPolicy, Reduction, ReductionOptions,
-    Scalar, Validity, VolasError,
+    Column, DType, MemoryBudget, NanPolicy, Reduction, ReductionOptions,
+    Validity, VolasError,
 };
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("window healing and resume contracts", 128);
-    let slot = plan.push_workspace(0, bytes);
-    let mut b = MemoryBudget::host_default();
-    let mut s = b.scope();
-    let mut admitted = plan.admit(&mut s).unwrap();
-    let ws = admitted.workspace(slot).unwrap();
-    admitted.finish();
-    s.commit();
-    ws
+    MemoryBudget::with_cap(Some(bytes as u64)).workspace("window healing and resume contracts")
 }
 
 fn col_opt_f64(values: &[Option<f64>]) -> Column {
@@ -33,11 +22,7 @@ fn col_opt_f64(values: &[Option<f64>]) -> Column {
     Column::f64_with(payload, validity).unwrap()
 }
 
-fn encode_ring(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> volas_core::Result<()> {
-    write_ring_state(snapshot, 0..snapshot.len(), words)
-}
-
-/// `Direction` `adxr` ring snapshot round-trip with NA rows where `lag.count < reachable(rows)`.
+/// `Direction` `adxr` checkpoint round-trip with NA rows where `lag.count < reachable(rows)`.
 #[test]
 fn adxr_ring_snapshot_roundtrip_with_na_rows() {
     let ws = workspace(1 << 20);
@@ -73,47 +58,17 @@ fn adxr_ring_snapshot_roundtrip_with_na_rows() {
         .capture_pass(&[&ch, &cl, &cc], 0, 0..12, &[], &ws)
         .unwrap();
 
-    // Seed ring at split = 6 (where lag.count == 0 < reachable(6) == 1) and step through row 11.
+    // Restore at split = 6 (where lag.count == 0 < reachable(6) == 1) and step through row 11.
     let split = 6;
     let prefix = codec
         .capture_pass(&[&ch, &cl, &cc], 0, 0..split, &[], &ws)
         .unwrap();
-    let mut layouts = vec![RingLayout::default(); codec.ring_node_count().unwrap()];
-    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
-    let mut seeds = vec![RingSeed::default(); layouts.len()];
-    codec.seed_ring(&prefix.after, &mut seeds).unwrap();
-    let mut state_ws = StateWorkspace::admit("adxr na ring", 0, 1 << 20, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let mut res = state_ws
-        .claim(1, RingBuffer::required_bytes(&layouts).unwrap())
-        .unwrap();
-    let mut ring = RingBuffer::open(&layouts, &seeds, prefix.after.len(), encode_ring, &mut res)
-        .unwrap()
-        .expect("open adxr ring");
+    let mut state = codec.restore(&prefix.after, &ws).unwrap();
 
-    let next_words = codec.ring_state_words().unwrap();
     for row in split..12 {
-        let resident = ring.allocated_bytes();
-        let outcome = {
-            let mut step = ring.step(RingRow::Last, next_words);
-            let out = codec
-                .advance_scalar_ring(
-                    &mut step,
-                    0,
-                    row,
-                    &[
-                        h[row].map_or(Scalar::NA(volas_core::DType::F64), Scalar::F64),
-                        l[row].map_or(Scalar::NA(volas_core::DType::F64), Scalar::F64),
-                        c[row].map_or(Scalar::NA(volas_core::DType::F64), Scalar::F64),
-                    ],
-                    Clock::Observations,
-                    &ws,
-                    resident,
-                )
-                .unwrap();
-            assert!(step.prepare());
-            out
-        };
-        assert!(ring.commit_staged());
+        let outcome = codec
+            .advance_row(&mut state, row, &[h[row], l[row], c[row]], Clock::Observations, &ws)
+            .unwrap();
         let expected = full.values.is_valid(row).then(|| full.values.get_f64(row));
         match (outcome, expected) {
             (StepOutcome::Value(Some(g)), Some(w)) => {
@@ -122,14 +77,16 @@ fn adxr_ring_snapshot_roundtrip_with_na_rows() {
             (StepOutcome::Value(None), None) => {}
             other => panic!("adxr mismatch at row {row}: {other:?}"),
         }
-        // Round-trip snapshot through restore, restore, and seed_ring at every step.
-        let mut snap = vec![0.0; ring.snapshot_len(RingRow::Last)];
-        ring.write_snapshot(RingRow::Last, &mut snap).unwrap();
+        // Round-trip checkpoint through both write_words/restore and encode_state/decode_state.
+        let mut snap = vec![0.0; state.word_len()];
+        codec.write_words(&state, &mut snap).unwrap();
         let b = MemoryBudget::host_default();
         codec.restore(&snap, &b.workspace("indicator checkpoint")).unwrap();
         codec.restore(&snap, &ws).unwrap();
-        let mut re_seeds = vec![RingSeed::default(); layouts.len()];
-        codec.seed_ring(&snap, &mut re_seeds).unwrap();
+        let mut record = ws.vec::<u8>(0).unwrap();
+        codec.encode_state(&state, &mut record, &ws).unwrap();
+        let decoded = codec.decode_state(record.as_slice(), &ws).unwrap();
+        assert_eq!(decoded.cursor().next_row, row + 1);
     }
 }
 
@@ -672,7 +629,7 @@ fn spill_exhausted_reports_real_budget_cap_and_source() {
             lo = mid + 1;
         }
     }
-    let cap = lo + 32;
+    let cap = lo.saturating_sub(volas_core::BUFFER_OWNER_BYTES as u64) + 32;
     let mut tight = MemoryBudget::with_cap(Some(cap));
     let err = codec.column(&[&spanning], 0, &mut tight).unwrap_err();
     match &err {

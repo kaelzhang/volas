@@ -3,7 +3,7 @@
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Column, Result, VolasError, materialization::capacity_overflow};
 
-use crate::StateWordWriter;
+use crate::state_words::StateWordWriter;
 
 type PointRows = Vec<(usize, std::ops::Range<usize>)>;
 
@@ -87,7 +87,7 @@ impl KernelPoints {
     }
 
     /// Run a bounded encoder and publish only after it accepts its completed checkpoint.
-    pub fn try_capture_if(
+    pub(crate) fn try_capture_if(
         &mut self, end: usize, width: usize,
         write: impl FnOnce(&mut StateWordWriter<'_>) -> Result<bool>,
     ) -> Result<()> {

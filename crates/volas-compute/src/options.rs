@@ -22,6 +22,17 @@ impl Clock {
         }
     }
 
+    /// Decode a numeric code produced by [`Self::code`].
+    #[doc(hidden)]
+    #[inline]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Observations),
+            1 => Some(Self::Positions),
+            _ => None,
+        }
+    }
+
     /// Canonical state-serialization name (`"observations"` or `"positions"`).
     /// Note: the public `window_basis` parameter uses `"rows"` for [`Clock::Positions`].
     #[doc(hidden)]

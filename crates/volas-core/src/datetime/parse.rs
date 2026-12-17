@@ -745,16 +745,20 @@ impl<'a> Strptime<'a> {
         errors: crate::DatetimeParseErrors,
         budget: &crate::MemoryBudget,
     ) -> Result<Option<i64>> {
-        let scratch = budget.workspace("strptime format tokens")
-            .sub_budget(1, self.tokens.as_ref().and_then(|t| t.heap.as_ref()).map_or(0, vec_bytes))?;
+        let token_bytes = self.tokens.as_ref().and_then(|t| t.heap.as_ref()).map_or(0, vec_bytes);
+        let _guard = if token_bytes > 0 {
+            Some(budget.workspace("strptime format tokens").reserve(1, token_bytes)?)
+        } else {
+            None
+        };
         let parsed = match &self.tokens {
             None => Err(ExplicitFailure::Mismatch),
             Some(_) if self.zone_name => Err(ExplicitFailure::ZoneName),
-            Some(tokens) => read_tokens(s, tokens.as_slice(), tz, &scratch)?,
+            Some(tokens) => read_tokens(s, tokens.as_slice(), tz, budget)?,
         };
         match parsed {
             Ok(ns) => Ok(Some(ns)),
-            Err(failure) => failure.finish(s, self.fmt, tz, errors, &scratch),
+            Err(failure) => failure.finish(s, self.fmt, tz, errors, budget),
         }
     }
 }

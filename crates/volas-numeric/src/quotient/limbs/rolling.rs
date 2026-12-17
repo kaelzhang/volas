@@ -1,10 +1,8 @@
-use std::cmp::Ordering;
-
 use crate::wide::Wide;
 use crate::{SpillBudget, SpillExhausted};
 
 use super::super::Dyadic;
-use super::{bits, cmp, cmp_shifted, copy, div_rem, exact_div, mul, shl, storage, Buffer, LimbRatio};
+use super::{cmp, cmp_shifted, copy, div_rem, exact_div, mul, shl, storage, Buffer, LimbRatio};
 
 /// Sorted multiset of odd denominator factors shared by rolling rational totals.
 #[derive(Debug, Default)]
@@ -352,13 +350,7 @@ pub(super) fn round_limbs(
     if num.is_empty() {
         return Ok(f64::from_bits(sign));
     }
-    let diff = bits(num) as i64 - bits(den) as i64;
-    let lower = if diff >= 0 {
-        cmp_shifted(num, den, diff as usize) == Ordering::Less
-    } else {
-        cmp_shifted(den, num, (-diff) as usize) == Ordering::Greater
-    };
-    let mut exponent = exp + diff - i64::from(lower);
+    let exponent = crate::quotient::binary_exponent(num, den, exp);
     if exponent > 1023 {
         return Ok(f64::from_bits(sign | f64::INFINITY.to_bits()));
     }
@@ -369,24 +361,8 @@ pub(super) fn round_limbs(
     let scaled_num = shl(budget, num, shift.max(0) as usize)?;
     let scaled_den = shl(budget, den, (-shift).max(0) as usize)?;
     let (quotient, remainder) = div_rem(budget, &scaled_num, &scaled_den)?;
-    let mut q = quotient.first().copied().unwrap_or(0);
+    let q = quotient.first().copied().unwrap_or(0);
     debug_assert!(quotient.len() <= 1);
-    match cmp_shifted(&scaled_den, &remainder, 1) {
-        Ordering::Less => q += 1,
-        Ordering::Equal => q += q & 1,
-        Ordering::Greater => {}
-    }
-    if exponent < -1022 {
-        return Ok(f64::from_bits(sign | q));
-    }
-    if q == (1u64 << 53) {
-        q >>= 1;
-        exponent += 1;
-    }
-    if exponent > 1023 {
-        return Ok(f64::from_bits(sign | f64::INFINITY.to_bits()));
-    }
-    Ok(f64::from_bits(
-        sign | ((exponent + 1023) as u64) << 52 | (q & ((1u64 << 52) - 1)),
-    ))
+    let rounded = crate::quotient::round_significand(q, cmp_shifted(&scaled_den, &remainder, 1).reverse());
+    Ok(crate::quotient::pack_binary64(sign, exponent, rounded))
 }

@@ -329,8 +329,7 @@ fn trima_composed(
 ) -> VolasResult<Vec<f64>> {
     let (a, b) = trima_windows(period);
     let inner = kernels::sma_pass(data, a, workspace)?;
-    let resident = inner.capacity() as u128 * size_of::<f64>() as u128;
-    let mut out = kernels::sma_internal_pass(&inner, b, &workspace.with_resident(resident))?;
+    let mut out = kernels::sma_internal_pass(&inner, b, workspace)?;
     TrimaNumerator::new().project_rows(data, period, 0..data.len(), &mut out);
     Ok(out)
 }

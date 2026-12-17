@@ -2,7 +2,7 @@
 
 use numpy::PyUntypedArrayMethods;
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyList, PyString, PyTuple};
+use pyo3::types::{PyCapsule, PyList, PyTuple};
 use pyo3::Borrowed;
 use volas_core::{Column, ColumnView, DataFrame, MemoryBudget, VolasError};
 use volas_compute::IndicatorOptions;
@@ -11,7 +11,6 @@ use crate::convert::borrowed;
 use crate::errors::pyerr;
 use crate::frame::PyDataFrame;
 use crate::numpy_export::{column_into_numpy, column_to_numpy_in, ExplicitTarget};
-use crate::pandas_export::PandasBackend;
 use crate::parse_ff;
 use crate::series::PySeries;
 use crate::series_support::require_comparable_indexes;
@@ -380,7 +379,7 @@ impl PyDataFrame {
         };
         py.detach(|| match path {
             Some(p) => {
-                opts.write_path_in_budget(df, &p, &budget).map_err(pyerr)?;
+                volas_io::write_csv_path_in(df, &p, &opts, &mut budget).map_err(pyerr)?;
                 Ok(None)
             }
             None => {
@@ -436,8 +435,9 @@ impl PyDataFrame {
         crate::pandas::frame_from_pandas(py, pdf, crate::reduction::nan_mode(nan_to_na))
     }
 
-    /// Build a DataFrame from any object exposing the Arrow stream protocol
-    /// (`__arrow_c_stream__`) — a pyarrow `Table`, a polars `DataFrame`, … — matching buffers borrowed by default. Arrow data is immutable.
+    /// Build a DataFrame from an object implementing `__arrow_c_stream__`.
+    /// The producer must provide live native pointers and valid release
+    /// callbacks, including when copying.
     /// `copy=False` borrows matching buffers; `copy=True` takes an owned snapshot; the producer and every alias must never write
     /// borrowed memory again while imported objects or views survive. The result carries a fresh `RangeIndex`.
     /// An import that would materialize more than `max_bytes` (at most the host's physical memory, the default) raises `ValueError`.
@@ -452,11 +452,15 @@ impl PyDataFrame {
     ) -> PyResult<PyDataFrame> {
         let options = volas_arrow::ImportOptions {
             copy,
-            max_bytes: max_bytes.map(|m| m.0),
+            max_bytes: max_bytes.map(|cap| cap.0),
             nan_to_na: crate::reduction::nan_mode(nan_to_na)
                 .unwrap_or(volas_core::FloatNaNMode::Preserve),
         };
-        PyDataFrame::plain(crate::arrow::frame_from_arrow_obj(data, options)?)
+        let frame = crate::arrow::frame_from_arrow_obj(data, options)?;
+        let mut budget = MemoryBudget::host_default();
+        let live = volas_directive::live::LiveFrame::new_in(frame, &mut budget)
+            .map_err(crate::errors::service_pyerr)?;
+        Ok(Self::from_live(live))
     }
 
     /// Export as a `pyarrow.Table` (zero-copy where dtypes match; requires pyarrow).
@@ -487,99 +491,6 @@ impl PyDataFrame {
         let mut budget = MemoryBudget::host_default();
         let df = self.data_view(&mut budget)?;
         crate::numpy_export::to_masked_in(py, df.columns(), df.height(), true, &budget)
-    }
-
-    /// The bytes the export named `export` of the visible rows admits before its
-    /// first buffer exists: its plan's peak (`na_value` as the export takes it;
-    /// `directive` for the `exec` exports; `dtype` for `"to_numpy_dtype"` /
-    /// `"exec_dtype"`, which need it). One of [`_export_catalog`]; a plan raises
-    /// what its export raises. Exposed so the test suite can measure each plan
-    /// against the real export's peak.
-    #[pyo3(signature = (export, na_value = None, directive = None, dtype = None))]
-    pub(crate) fn _export_plan<'py>(
-        &self,
-        py: Python<'py>,
-        export: &str,
-        na_value: Option<Bound<'py, PyAny>>,
-        directive: Option<&str>,
-        dtype: Option<Bound<'py, PyAny>>,
-    ) -> PyResult<u128> {
-        use crate::export_plan::{Catalog, FrameExport};
-        let export = FrameExport::requested(export, na_value.is_some(), dtype.is_some())?;
-        let mut budget = MemoryBudget::host_default();
-        let mut budget = budget.scope();
-        let fill = na_value.as_ref();
-        let typed = dtype.unwrap_or_else(|| PyString::new(py, "object").into_any());
-        match export {
-            FrameExport::Index => {
-                let labels = self.meta().labels();
-                let index = labels.index_in(&mut budget)?;
-                let plan = crate::convert::index_plan(py, &index)?;
-                plan.check_in("NumPy index labels", &budget)?;
-                return Ok(budget.added_bytes() + plan.peak());
-            }
-            FrameExport::Exec | FrameExport::ExecObject | FrameExport::ExecDtype => {
-                let directive = directive
-                    .ok_or_else(|| crate::errors::val_err("an exec plan needs its directive"))?;
-                let target = if matches!(export, FrameExport::Exec) {
-                    None
-                } else {
-                    Some(self.prepare_exec_target(py, directive, &typed, fill, &budget)?)
-                };
-                let (target, bound) = target.map_or((None, None), |(target, bound)| (Some(target), Some(bound)));
-                return self.with_export(
-                    py, directive, bound.as_ref(), IndicatorOptions::default(), &mut budget,
-                    |col, scope| match target {
-                        Some(target) => {
-                            target.check_dtype(col.dtype())?;
-                            let names = crate::numpy_export::ColumnNames::Single(Some(directive));
-                            let cols = std::slice::from_ref(&col);
-                            target.plan(py, cols, names, col.len(), false, scope)?
-                                .peak_in(cols, names, scope)
-                        }
-                        None => crate::numpy_export::exec_default_peak(py, col, fill, scope),
-                    },
-                );
-            }
-            _ => {}
-        }
-        let visible = self.read()?;
-        if matches!(export, FrameExport::NumpyObject | FrameExport::NumpyDtype) {
-            let target = ExplicitTarget::prepare(
-                py, &typed, fill, visible.physical().frame().columns().iter().map(Column::dtype), &budget,
-            )?;
-            let df = visible.frame_in(&mut budget)?;
-            let names = crate::numpy_export::ColumnNames::Frame(df.names());
-            let peak = target.plan(py, df.columns(), names, df.height(), true, &budget)?
-                .peak(df.columns(), names)?;
-            return Ok(budget.added_bytes().saturating_add(peak));
-        }
-        let df = visible.frame_in(&mut budget)?;
-        let peak = match export {
-            FrameExport::Numpy => {
-                crate::numpy_export::matrix_plan(py, df.columns(), df.height(), fill)?.peak()
-            }
-            FrameExport::Masked => {
-                crate::numpy_export::masked_plan(py, df.columns(), df.height(), true)?.peak()
-            }
-            FrameExport::Pandas | FrameExport::PandasNumpy | FrameExport::PandasArrow => {
-                let backend = match export {
-                    FrameExport::PandasNumpy => PandasBackend::Numpy,
-                    FrameExport::PandasArrow => PandasBackend::PyArrow,
-                    _ => PandasBackend::NumpyNullable,
-                };
-                crate::pandas_export::frame_plan(py, &df, backend)?.peak()
-            }
-            _ => unreachable!("index and directive plans use their own inputs"),
-        };
-        Ok(budget.added_bytes().saturating_add(peak))
-    }
-
-    /// The exports [`_export_plan`] names.
-    #[staticmethod]
-    pub(crate) fn _export_catalog() -> Vec<&'static str> {
-        use crate::export_plan::{Catalog, FrameExport};
-        FrameExport::names()
     }
 
     /// NumPy array protocol. Exports the same 2-D values as `to_numpy`.
@@ -701,13 +612,7 @@ impl PyDataFrame {
 impl PyDataFrame {
     pub(crate) fn copy_in(&self, budget: &mut volas_core::MemoryBudget) -> PyResult<Self> {
         let inner = self.inner.try_clone(budget).map_err(pyerr)?;
-        let tf = self
-            .tf
-            .as_deref()
-            .map(|bar| bar.try_clone(budget).map(Box::new))
-            .transpose()
-            .map_err(pyerr)?;
-        Ok(Self::from_parts(inner, tf))
+        Ok(Self::from_live(inner))
     }
 
     /// The NumPy export of the visible rows ([`to_numpy`](Self::to_numpy)) as `dtype`
@@ -769,7 +674,7 @@ impl PyDataFrame {
         budget.transient(|scope| {
             let inner = &self.inner;
             let col = py.detach(|| inner.evaluate_visible_in(directive, bound, options, scope))
-                .map_err(crate::frame_bounded::format_service_error)?;
+                .map_err(crate::errors::service_pyerr)?;
             present(col, scope)
         })
     }
@@ -778,6 +683,7 @@ impl PyDataFrame {
 #[cfg(test)]
 mod static_export_tests {
     use super::*;
+    use pyo3::types::PyString;
 
     #[test]
     fn csv_writer_allocation_refusal_leaves_python_path_destinations_untouched() {
@@ -816,9 +722,14 @@ mod static_export_tests {
                 vec![Column::f64((0..8000).map(|row| row as f64).collect())],
                 None,
             ).unwrap();
-            let window = volas_directive::live::WindowState::new(4079, 3921).unwrap();
-            let live = volas_directive::live::LiveFrame::with_window(data, window).unwrap();
-            let frame = PyDataFrame::from_parts(live, None);
+            let options = volas_directive::live::BoundedOptions::new(
+                4079,
+                volas_directive::live::BoundedLookback::Count(3921),
+                IndicatorOptions::default(),
+            ).unwrap();
+            let live = volas_directive::live::LiveFrame::new(data).unwrap()
+                .into_bounded(options, None, &mut MemoryBudget::host_default()).unwrap();
+            let frame = PyDataFrame::from_live(live);
             let descrs = [("U", 42i64.into_pyobject(py).unwrap().into_any()),
                           ("float64", PyString::new(py, "invalid").into_any())];
             for (dtype, fill) in descrs {

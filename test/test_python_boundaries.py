@@ -53,10 +53,12 @@ def test_time_frame_rollover_pickle_keeps_target_index_metadata(zoned):
     restored = pickle.loads(pickle.dumps(df))
     assert restored.to_pandas().index.name == "time"
     assert restored.tz == "UTC"
-    state = restored.__reduce__()[1][0]["time_frame"]["open"]["index"]
-    assert (state["name"], state["tz"]) == ("time", "UTC")
+    state = restored.__reduce__()[1][0]
+    assert state["version"] == 9 and isinstance(state["continuation"], bytes)
     restored.append(vl.DataFrame({"close": [4.0]}, index=incoming[2:]))
     assert restored["close"].to_list() == [1.0, 4.0]
+    assert restored.to_pandas().index.name == "time"
+    assert restored.tz == "UTC"
 
 
 def _date_container(kind):

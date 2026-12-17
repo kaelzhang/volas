@@ -3,10 +3,8 @@ use volas_compute::metadata::{
     BollLine, CumulativeVolume, DirectionalLine, FiniteComposition, GainLossCodec, HilbertLine,
     KdjLine, LinregLine, MaStage, Momentum, RecursivePpo, SmoothingCodec, VolatilityCodec,
 };
-use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome, write_ring_state};
-use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingTail};
-use volas_core::materialization::state::StateWorkspace;
-use volas_core::{Column, MaterializationPlan, MemoryBudget, Reduction};
+use volas_compute::resume::{CaptureRequest, IndicatorCodec, IndicatorInput, IndicatorKernel, IndicatorStep, StepOutcome};
+use volas_core::{Column, MemoryBudget, Reduction};
 use volas_compute::IndicatorOptions;
 
 /// Exhaustive compile-time witness: every `IndicatorKernel` variant must be
@@ -70,6 +68,7 @@ fn kernel_variant_name(kernel: &IndicatorKernel) -> &'static str {
         IndicatorKernel::WilliamsVariableAccumulationDistribution { .. } => "WVAD",
         IndicatorKernel::Beta { .. } => "Beta",
         IndicatorKernel::Increase { .. } => "Increase",
+        IndicatorKernel::TtmSqueeze { .. } => "TtmSqueeze",
     }
 }
 
@@ -147,6 +146,7 @@ fn all_indicator_kernels() -> Vec<(IndicatorKernel, bool)> {
         (IndicatorKernel::WilliamsVariableAccumulationDistribution { period: 3 }, false),
         (IndicatorKernel::Beta { period: 3 }, false),
         (IndicatorKernel::Increase { repeat: 2, direction: 1 }, true),
+        (IndicatorKernel::TtmSqueeze { period: 3, bb_mult: 2.0, kc_mult: 1.5, on: true }, false),
     ]
 }
 
@@ -164,7 +164,8 @@ fn kernel_input_count(kernel: &IndicatorKernel) -> usize {
         | IndicatorKernel::WilliamsR { .. }
         | IndicatorKernel::CommodityChannel { .. }
         | IndicatorKernel::EaseOfMovement { .. }
-        | IndicatorKernel::UltimateOscillator { .. } => 3,
+        | IndicatorKernel::UltimateOscillator { .. }
+        | IndicatorKernel::TtmSqueeze { .. } => 3,
         IndicatorKernel::CumulativeVolume(CumulativeVolume::Ad | CumulativeVolume::AdOsc { .. })
         | IndicatorKernel::AveragePrice
         | IndicatorKernel::BalanceOfPower
@@ -248,13 +249,27 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
             let mut budget = MemoryBudget::host_default();
             let batch = codec.column(&refs, 0, &mut budget).unwrap();
 
-            let mut plan = MaterializationPlan::new("ieee infinity conformance", len);
-            let slot = plan.push_workspace(0, 2 * 1024 * 1024);
-            let mut scope = budget.scope();
-            let mut storage = plan.admit(&mut scope).unwrap();
-            let ws = storage.workspace(slot).unwrap();
-            storage.finish();
-            scope.commit();
+            let ws = budget.workspace("ieee infinity conformance");
+
+            if matches!(kernel, IndicatorKernel::TtmSqueeze { .. }) {
+                let cap = codec
+                    .prepare_capture(CaptureRequest {
+                        input: IndicatorInput { columns: &refs, origin: 0 },
+                        rows: 0..len,
+                        marks: &[split],
+                        initial: None,
+                    })
+                    .unwrap()
+                    .capture(&ws)
+                    .unwrap();
+                assert_eq!(cap.values.len(), batch.len());
+                let mut st = cap.marks.as_slice()[0].1.fork(&ws).unwrap();
+                assert_eq!(
+                    codec.step(&mut st, IndicatorInput { columns: &refs, origin: 0 }, split, &ws).unwrap(),
+                    IndicatorStep::ReplayRequired
+                );
+                continue;
+            }
 
             let pass = codec.capture_pass(&refs, 0, 0..split, &[], &ws).unwrap();
             let mut state = codec.restore(&pass.after, &ws).unwrap();
@@ -331,14 +346,8 @@ fn non_kernel_indicator_entries_propagate_signed_infinities() {
 
 #[test]
 fn malformed_ring_snapshots_and_carried_states_return_err_without_panicking() {
-    let mut budget = MemoryBudget::host_default();
-    let mut plan = MaterializationPlan::new("malformed state", 8);
-    let slot = plan.push_workspace(0, 64 * 1024);
-    let mut scope = budget.scope();
-    let mut storage = plan.admit(&mut scope).unwrap();
-    let ws = storage.workspace(slot).unwrap();
-    storage.finish();
-    scope.commit();
+    let budget = MemoryBudget::host_default();
+    let ws = budget.workspace("malformed state");
 
     // 1. Table of malformed carried state blobs passed to IndicatorCodec::restore.
     let codecs = [
@@ -360,42 +369,7 @@ fn malformed_ring_snapshots_and_carried_states_return_err_without_panicking() {
         for &blob in bad_blobs {
             assert!(codec.restore(blob, &ws).is_err(), "restore must reject malformed blob of len {}", blob.len());
         }
-    }
-
-    // 2. Malformed RingTail::from_snapshot inputs.
-    assert!(RingTail::from_snapshot(&[1.0], &[]).is_err());
-    assert!(RingTail::from_snapshot(&[1.0], &[f64::NAN]).is_err());
-    assert!(RingTail::from_snapshot(&[1.0], &[-0.0]).is_err());
-    assert!(RingTail::from_snapshot(&[1.0], &[3.0]).is_err()); // nonzero padding bits
-
-    // 3. Malformed RingBuffer -> write_ring_state table.
-    let mut header = vec![0.0; 34];
-    header[0] = 764_544.0;
-    header[4] = 13.0; // TAG_STOCHASTIC
-    header[8] = 1.0;
-    header[10] = 14.0;
-    header[12] = 0.0;
-    for kernel_words in [0usize, 1, 2, 3, 5] {
-        let layouts = [
-            RingLayout { reach: 0, slots: 0, kernel_words: header.len() },
-            RingLayout { reach: 1, slots: 1, kernel_words },
-        ];
-        let mut tails = [None; 8];
-        tails[0] = Some(RingTail::from_snapshot(&[], &[]).unwrap());
-        let kbuf = vec![0.0; kernel_words];
-        let seeds = [
-            RingSeed { kernel: &header, ..RingSeed::default() },
-            RingSeed { kernel: &kbuf, positions: &[], tails, ..RingSeed::default() },
-        ];
-        let bytes = RingBuffer::required_bytes(&layouts).unwrap();
-        let mut sws = StateWorkspace::admit("ring bad", 1, bytes, &mut budget).unwrap();
-        let mut res = sws.claim(1, bytes).unwrap();
-        fn noop(_: volas_compute::ring::RingSnapshot<'_>, _: &mut [f64]) -> volas_core::Result<()> { Ok(()) }
-        let ring = RingBuffer::open(&layouts, &seeds, 64, noop, &mut res).unwrap().unwrap();
-        let mut out = vec![0.0; 64];
-        assert!(
-            write_ring_state(ring.snapshot(RingRow::Last), 0..2, &mut out).is_err(),
-            "write_ring_state must reject kernel_words={kernel_words} without panicking"
-        );
+        assert!(codec.decode_state(&[], &ws).is_err());
+        assert!(codec.decode_state(b"VOLASIS1\x00\x00\x00\x00", &ws).is_err());
     }
 }

@@ -1,5 +1,5 @@
-use super::{
-    Checkpoint, Coeff, Divisor, Dyadic, HEADER, Sums, WIDE_WORDS,
+use super::{coefficients,
+    Checkpoint, Coeff, Divisor, HEADER, Sums, WIDE_WORDS,
     count_work, trima_windows,
 };
 use volas_numeric::exact::Csum;
@@ -22,7 +22,7 @@ impl Checkpoint {
             self.promote(previous);
         }
         if let Sums::Wide(sums) = &mut self.sums {
-            sums[index].add_product(value, &Coeff::ONE);
+            coefficients::add_product(&mut sums[index], value, &Coeff::ONE, 0);
         }
     }
 }
@@ -139,7 +139,7 @@ impl TrimaNumerator {
         }
         let candidate = match &self.0.sums {
             Sums::Narrow(sums) => return Self::correct_narrow(sums[0], rounded, a, b),
-            Sums::Wide(sums) => sums[0].round(&Divisor::from_double_word(a as u128 * b as u128)),
+            Sums::Wide(sums) => coefficients::project(&sums[0], &Divisor::from_double_word(a as u128 * b as u128), 0),
         };
         if candidate.abs() <= f64::MIN_POSITIVE { candidate } else { rounded }
     }
@@ -153,7 +153,7 @@ impl TrimaNumerator {
         let value = if let (0.0, Some(divisor)) = (lo, divisor.narrow()) {
             hi / divisor
         } else {
-            Dyadic::from_sum(sum).round(&divisor)
+            coefficients::project(&coefficients::from_sum(sum), &divisor, 0)
         };
         if value.abs() <= f64::MIN_POSITIVE { value } else { rounded }
     }
@@ -183,7 +183,7 @@ impl TrimaNumerator {
         let compact = if recoverable {
             match &self.0.sums {
                 Sums::Narrow(sums) => Some(sums[0]),
-                Sums::Wide(sums) => sums[0].try_csum(),
+                Sums::Wide(sums) => coefficients::try_csum(&sums[0]),
             }
         } else {
             None

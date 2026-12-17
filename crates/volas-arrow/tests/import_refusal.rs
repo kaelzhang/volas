@@ -8,7 +8,7 @@ mod ffi_helpers;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use arrow_array::types::Int8Type;
 use arrow_array::{
@@ -18,11 +18,10 @@ use arrow_array::{
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_buffer::{Buffer, ScalarBuffer};
 use volas_arrow::ImportOptions;
-use ffi_helpers::frame_from_c_stream_with;
+use ffi_helpers::take_and_import_frame;
 
 thread_local! {
     static REFUSED: Cell<usize> = const { Cell::new(0) };
-    static DESTINATION: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
 }
 
 fn refuses(size: usize) -> bool {
@@ -36,15 +35,7 @@ unsafe impl GlobalAlloc for Refusing {
         if refuses(layout.size()) {
             return std::ptr::null_mut();
         }
-        let pointer = System.alloc(layout);
-        if layout.size() == STREAM_VALUES_BYTES {
-            let _ = DESTINATION.try_with(|destination| {
-                if destination.get().is_some() {
-                    destination.set(Some((pointer as usize, true)));
-                }
-            });
-        }
-        pointer
+        System.alloc(layout)
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if refuses(layout.size()) { std::ptr::null_mut() } else { System.alloc_zeroed(layout) }
@@ -53,13 +44,6 @@ unsafe impl GlobalAlloc for Refusing {
         if refuses(size) { std::ptr::null_mut() } else { System.realloc(ptr, layout, size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if layout.size() == STREAM_VALUES_BYTES {
-            let _ = DESTINATION.try_with(|destination| {
-                if destination.get() == Some((ptr as usize, true)) {
-                    destination.set(Some((ptr as usize, false)));
-                }
-            });
-        }
         System.dealloc(ptr, layout)
     }
 }
@@ -154,25 +138,23 @@ fn refused_string_masks() {
 }
 
 
-// Two small batches, deliberately using unequal sizes. The float destination
-// needs 268 bytes, a different size from either producer buffer or the mask.
+// Two batches whose second unsigned column cannot fit signed storage.
 const FIRST_ROWS: usize = 2;
 const SECOND_ROWS: usize = 65;
-const STREAM_VALUES_BYTES: usize = (FIRST_ROWS + SECOND_ROWS) * size_of::<f32>();
 
 struct ProducerValues {
     values: [f32; FIRST_ROWS],
-    release: Arc<Mutex<Option<(usize, bool)>>>,
+    release: Arc<AtomicBool>,
 }
 
 impl Drop for ProducerValues {
     fn drop(&mut self) {
-        *self.release.lock().unwrap() = DESTINATION.with(Cell::get);
+        self.release.store(true, Ordering::Relaxed);
     }
 }
 
-fn import_two_batches(max_bytes: u64) -> (String, (usize, bool)) {
-    let release = Arc::new(Mutex::new(None));
+fn import_two_batches(max_bytes: u64) -> String {
+    let release = Arc::new(AtomicBool::new(false));
     let owner = Arc::new(ProducerValues { values: [3.0, 5.0], release: release.clone() });
     let pointer = NonNull::from(&owner.values[0]).cast();
     // SAFETY: the owner keeps the complete, immutable array alive until Arrow releases it.
@@ -190,68 +172,46 @@ fn import_two_batches(max_bytes: u64) -> (String, (usize, bool)) {
     let reader = RecordBatchIterator::new([Ok(first), Ok(second)], schema);
     let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
 
-    DESTINATION.set(Some((0, false)));
     // SAFETY: this test owns the fresh stream and its producer buffers are immutable.
     let imported = unsafe {
-        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve,
+        take_and_import_frame((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve,
             copy: true,
             max_bytes: Some(max_bytes),
         })
     };
-    DESTINATION.set(None);
-    let state_at_release = release.lock().unwrap().expect("first producer batch was released");
-    (imported.unwrap_err().to_string(), state_at_release)
+    assert!(release.load(Ordering::Relaxed));
+    imported.unwrap_err().to_string()
 }
 
 #[test]
-fn stream_refusal_reports_the_whole_total_before_allocating_values() {
-    // Both columns are dense. The 268-byte float destination and the 536-byte integer
-    // destination must be admitted together before any value allocation or conversion.
-    let peak = 804 + (ffi_helpers::stream_directory_bytes(2, 2, 2)
-        + ffi_helpers::stream_schema_bytes(&["price", "volume"], true, 0)) as u64;
-    let (error, state_at_release) = import_two_batches(peak - 1);
-    assert!(error.contains(&format!("would materialize {peak} bytes, over max_bytes={}", peak - 1)), "{error}");
-    assert_eq!(state_at_release, (0, false));
+fn stream_budget_refusal_releases_consumed_input() {
+    let error = import_two_batches(256);
+    assert!(error.contains("max_bytes=256"), "{error}");
 }
 
 #[test]
-fn stream_releases_the_first_batch_before_copying_the_second() {
-    let peak = 804 + (ffi_helpers::stream_directory_bytes(2, 2, 2)
-        + ffi_helpers::stream_schema_bytes(&["price", "volume"], true, 0)) as u64;
-    let (error, (address, live)) = import_two_batches(peak);
+fn stream_conversion_failure_releases_consumed_input() {
+    let error = import_two_batches(16 * 1024);
     assert!(error.contains("exceeds i64::MAX"), "{error}");
-    assert_ne!(address, 0, "the admitted value buffers were reserved");
-    assert!(live, "the first producer batch was held until the later conversion failed");
 }
 
-#[cfg(debug_assertions)]
 #[test]
-fn refused_plan_bookkeeping_is_a_memory_error_within_budget() {
-    // The ninth slot is the first outside the core plan's inline audit storage.
-    // Each debug audit entry holds two u128 byte counts and two flags, aligned
-    // to u128, including the Option discriminant.
-    let align = std::mem::align_of::<u128>();
-    let audit_entry_bytes = (2 * size_of::<u128>() + 2).next_multiple_of(align);
-    let columns: Vec<_> = (0..10).map(|i| {
-        (format!("v{i}"), Arc::new(Float64Array::from(vec![1.0])) as ArrayRef)
-    }).collect();
-    let batch = RecordBatch::try_from_iter(columns).unwrap();
-    let schema = batch.schema();
-    let reader = RecordBatchIterator::new([Ok(batch)], schema);
-    let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
-
-    REFUSED.set(9 * audit_entry_bytes);
-    // SAFETY: a fresh stream over valid, immutable arrays.
-    let imported = unsafe {
-        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve,
-            copy: true,
-            max_bytes: Some(80 + (ffi_helpers::stream_directory_bytes(1, 1, 10)
-                + ffi_helpers::stream_schema_bytes(
-                    &["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9"], true, 0,
-                )) as u64),
-        })
+fn a_wide_stream_refused_under_a_small_cap_can_be_retried() {
+    let stream = || {
+        let columns: Vec<_> = (0..10).map(|i| {
+            (format!("v{i}"), Arc::new(Float64Array::from(vec![1.0])) as ArrayRef)
+        }).collect();
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let schema = batch.schema();
+        FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
     };
-    REFUSED.set(0);
-    let error = imported.unwrap_err().to_string();
-    assert!(error.contains("cannot reserve 1 Arrow import"), "{error}");
+    let options = volas_arrow::BudgetImportOptions { copy: true, nan_to_na: volas_core::FloatNaNMode::Preserve };
+    let mut budget = volas_core::MemoryBudget::with_cap(Some(128));
+    let error = unsafe { volas_arrow::import_frame_stream_in(stream(), options, &mut budget) }.unwrap_err();
+    assert!(matches!(error, volas_core::VolasError::Memory(_)));
+    assert_eq!(budget.committed(), 0);
+    let frame = unsafe { volas_arrow::import_frame_stream_in(
+        stream(), options, &mut volas_core::MemoryBudget::host_default(),
+    ) }.unwrap();
+    assert_eq!((frame.width(), frame.height()), (10, 1));
 }

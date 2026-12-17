@@ -710,8 +710,8 @@ def _assert_new_series_origin_zero(got, fresh, label):
         assert same(got.copy()[directive].to_numpy(), expected), (label, directive, 'cache')
         assert same(roundtrip.exec(directive), expected), (label, directive, 'pickle')
     state = got.__reduce__()[1][0]
-    assert state['origin'] == 0, (label, state['origin'])
-    assert state['stale_by_write'] is False, (label, state['stale_by_write'])
+    assert state['version'] == 9, (label, state['version'])
+    assert isinstance(state['continuation'], bytes), label
     assert not any(got.is_computed(c) for c in got.columns), label
 
 
@@ -801,8 +801,8 @@ def test_empty_nonzero_origin_slice_cumulate_starts_new_series_at_origin_zero():
         ('empty_tf_same', base_tf.iloc[3:3].cumulate('1h')),
     ):
         state = empty.__reduce__()[1][0]
-        assert state['origin'] == 0, (label, state['origin'])
-        assert state['stale_by_write'] is False, (label, state['stale_by_write'])
+        assert state['version'] == 9, (label, state['version'])
+        assert isinstance(state['continuation'], bytes), label
         empty.append(bars)
         _assert_new_series_origin_zero(empty, fresh, label)
     # Coarser cumulation of a non-empty sliced frame and rollover from a sliced bar also keep origin 0.
@@ -870,10 +870,9 @@ def test_timezone_and_continuing_derivations_keep_their_origin_contract():
         converted, fresh_dt.iloc[1:].tz_localize('UTC').tz_convert('Asia/Shanghai'), 'tz_convert'
     )
     # Continuing derivations retain source coordinates (origin = 2, or 2 + 1 = 3).
-    assert sliced_dt.copy().__reduce__()[1][0]['origin'] == 2
-    assert DataFrame(sliced_dt).__reduce__()[1][0]['origin'] == 2
-    assert sliced_dt.iloc[1:].__reduce__()[1][0]['origin'] == 3
-    assert sliced_dt.drop(['ma:2@close'], axis=1).__reduce__()[1][0]['origin'] == 2
+    assert same(sliced_dt.copy().exec('maxindex:2@close')[-3:], [3.0, 4.0, 5.0])
+    assert same(DataFrame(sliced_dt).exec('maxindex:2@close')[-3:], [3.0, 4.0, 5.0])
+    assert same(sliced_dt.iloc[1:].exec('maxindex:2@close')[-2:], [4.0, 5.0])
     assert same(sliced_dt.drop(['ma:2@close'], axis=1).exec('maxindex:2@close'), [np.nan, 3.0, 4.0, 5.0])
     # where() creates a new series from an aligned mask. Mask assignment keeps the origin.
     base_two = DataFrame({'close': _RISING, 'aux': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]})
@@ -890,4 +889,4 @@ def test_timezone_and_continuing_derivations_keep_their_origin_contract():
         sliced_two.where(aligned, 0.0), fresh_two.where(aligned, 0.0), 'where_aligned'
     )
     sliced_two[reordered] = 0.0
-    assert sliced_two.__reduce__()[1][0]['origin'] == 2
+    assert same(sliced_two.exec('maxindex:2@close'), [np.nan, 3.0, 4.0, 4.0])

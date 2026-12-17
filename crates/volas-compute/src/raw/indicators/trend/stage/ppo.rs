@@ -25,8 +25,8 @@ pub struct RecursivePpo {
 impl RecursivePpo {
     /// Finite MA types keep the ordinary oscillator composition.
     pub fn new(fast: usize, slow: usize, matype: usize) -> Option<Self> {
-        crate::admission::validate_period(fast).ok()?;
-        crate::admission::validate_period(slow).ok()?;
+        crate::resume::params::validate_period(fast).ok()?;
+        crate::resume::params::validate_period(slow).ok()?;
         if fast.max(slow) == 1 {
             return None;
         }
@@ -63,7 +63,7 @@ impl RecursivePpo {
         };
         let Some(slow) = self
             .slow
-            .pass(data, &workspace.with_resident(fast.capacity() as u128 * 8))?
+            .pass(data, workspace)?
         else {
             return crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0);
         };
@@ -503,18 +503,14 @@ mod tests {
 
     #[test]
     fn ppo_pass_allocates_nothing_on_stage_oom() {
-        use volas_core::{MaterializationPlan, MemoryBudget, VolasError};
+        use volas_core::{MemoryBudget, VolasError};
 
         let ppo = RecursivePpo::new(4, 6, 1).unwrap();
         let data: Vec<f64> = (0..1024).map(|i| 100.0 + i as f64).collect();
-        let mut budget = MemoryBudget::with_cap(Some(12_000));
-        let mut plan = MaterializationPlan::new("ppo oom test", data.len());
-        let scratch = plan.push_workspace(0, 12_000);
-        let mut scope = budget.scope();
-        let (admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, scratch).unwrap();
+        let budget = MemoryBudget::with_cap(Some(4_000));
+        let workspace = budget.workspace("ppo oom test");
         let out = ppo.pass(&data, 0, false, &workspace);
         assert!(matches!(out, Err(VolasError::Memory(_))));
-        admitted.finish();
     }
 
     #[cfg(volas_test_work)]

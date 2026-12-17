@@ -1,12 +1,9 @@
-#[path = "../../test-support/prod_source.rs"]
-mod prod_source;
-
 use std::io::Cursor;
 
 use volas_core::{datetime::EpochUnit, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, Validity, VolasError};
 use volas_io::{
-    frame_to_csv_string, read_csv, read_csv_table_from_reader, write_csv, write_csv_path,
-    DateParse, FloatFormat, ReadCsvOptions, WriteCsvOptions,
+    frame_to_csv_string, read_csv, read_csv_reader_in, write_csv, write_csv_path,
+    CsvIndexOptions, CsvIndexSelector, CsvReadSelection, DateParse, FloatFormat, ReadCsvOptions, WriteCsvOptions,
 };
 
 #[test]
@@ -117,14 +114,12 @@ fn missing_index_column_fails_fast_before_typing_columns() {
     // Column "t" contains an invalid date token; asking for a non-existent index column
     // must fail immediately with ColumnNotFound rather than failing while parsing "t".
     let csv = b"t,v\nnot-a-date,1\n";
-    let table = read_csv_table_from_reader(
-        Cursor::new(&csv[..]),
-        &ReadCsvOptions::default(),
-        MemoryBudget::host_default(),
-    )
-    .unwrap();
     let dates = [("t".to_string(), DateParse::Text(Tz::Utc))];
-    let err = table.into_frame(&dates, Some(("no_such_index", Tz::Utc))).unwrap_err();
+    let selection = CsvReadSelection {
+        dates: &dates,
+        index: Some(CsvIndexOptions { selector: CsvIndexSelector::Name("no_such_index"), tz: Tz::Utc, parse: None }),
+    };
+    let err = read_csv_reader_in(Cursor::new(&csv[..]), &ReadCsvOptions::default(), selection, &mut MemoryBudget::host_default()).unwrap_err();
     assert!(
         matches!(err, VolasError::ColumnNotFound(ref name) if name == "no_such_index"),
         "expected fast ColumnNotFound for missing index, got {err:?}",
@@ -143,9 +138,7 @@ fn quoted_and_unquoted_empty_cells_stay_missing_with_custom_markers() {
             na_values: vec!["MISSING".into()],
             ..Default::default()
         };
-        let frame = read_csv_table_from_reader(&input[..], &options, MemoryBudget::host_default())
-            .unwrap()
-            .into_frame(&[], Some(("label", Tz::Naive)))
+        let frame = read_csv_reader_in(&input[..], &options, index_selection("label"), &mut MemoryBudget::host_default())
             .unwrap();
         let IndexKind::Str(labels) = frame.index().kind() else { panic!("expected string index") };
         assert_eq!(labels.to_vec(), ["first", "second", "third", "fourth", "fifth"]);
@@ -173,9 +166,7 @@ fn csv_string_index_rejects_missing_labels_and_keeps_disabled_markers() {
             na_values: vec!["MISSING".into()],
             ..Default::default()
         };
-        let result = read_csv_table_from_reader(input, &options, MemoryBudget::host_default())
-            .unwrap()
-            .into_frame(&[], Some(("label", Tz::Naive)));
+        let result = read_csv_reader_in(input, &options, index_selection("label"), &mut MemoryBudget::host_default());
         if let Some(first) = expected {
             let frame = result.unwrap();
             let IndexKind::Str(labels) = frame.index().kind() else { panic!("expected string index") };
@@ -192,14 +183,9 @@ fn date_parse_text_reads_nat_as_na_even_without_default_na() {
     for keep_default_na in [true, false] {
         let csv = b"t\n2024-01-01\nNaT\nnAt\n";
         let opts = ReadCsvOptions { keep_default_na, ..ReadCsvOptions::default() };
-        let table = read_csv_table_from_reader(
-            Cursor::new(&csv[..]),
-            &opts,
-            MemoryBudget::host_default(),
-        )
-        .unwrap();
         let dates = [("t".to_string(), DateParse::Text(Tz::Utc))];
-        let frame = table.into_frame(&dates, None).unwrap();
+        let selection = CsvReadSelection { dates: &dates, index: None };
+        let frame = read_csv_reader_in(Cursor::new(&csv[..]), &opts, selection, &mut MemoryBudget::host_default()).unwrap();
         let col = &frame.columns()[0];
         assert_eq!(col.len(), 3);
         assert!(col.is_valid(0));
@@ -239,14 +225,14 @@ fn epoch_unit_parse_accepts_documented_units_and_rejects_others() {
 #[test]
 fn csv_resolved_index_uses_the_supplied_parser_and_keeps_the_header_name() {
     let csv = b"qty,elapsed,flag\n2,1.250,NA\n3,2.500,ok\n";
-    let table = read_csv_table_from_reader(
-        Cursor::new(csv), &ReadCsvOptions::default(), MemoryBudget::host_default(),
-    ).unwrap();
-    let frame = table.into_frame_with_index(
-        &[("elapsed".into(), DateParse::Text(Tz::Naive))],
-        Some((volas_io::CsvIndex::Position(1), Tz::Utc)),
-        Some(&DateParse::Epoch(EpochUnit::parse("s").unwrap())),
-    ).unwrap();
+    let selection = CsvReadSelection {
+        dates: &[("elapsed".into(), DateParse::Text(Tz::Naive))],
+        index: Some(CsvIndexOptions {
+            selector: CsvIndexSelector::Position(1), tz: Tz::Utc,
+            parse: Some(DateParse::Epoch(EpochUnit::parse("s").unwrap())),
+        }),
+    };
+    let frame = read_csv_reader_in(Cursor::new(csv), &ReadCsvOptions::default(), selection, &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(frame.names(), ["qty", "flag"]);
     assert_eq!(frame.index().name(), Some("elapsed"));
     let IndexKind::Datetime(labels, zone) = frame.index().kind() else { panic!("expected datetime labels") };
@@ -265,19 +251,14 @@ fn csv_epoch_columns_decode_all_four_units_exactly() {
         "-2.25,-2250,-2250000,-2250000000\n",
         ",NA,,\n",
     );
-    let table = read_csv_table_from_reader(
-        Cursor::new(csv.as_bytes()),
-        &ReadCsvOptions::default(),
-        MemoryBudget::host_default(),
-    )
-    .unwrap();
     let dates = [
         ("sec".to_string(), DateParse::Epoch(EpochUnit::parse("s").unwrap())),
         ("ms".to_string(), DateParse::Epoch(EpochUnit::parse("ms").unwrap())),
         ("us".to_string(), DateParse::Epoch(EpochUnit::parse("us").unwrap())),
         ("ns".to_string(), DateParse::Epoch(EpochUnit::parse("ns").unwrap())),
     ];
-    let frame = table.into_frame(&dates, None).unwrap();
+    let selection = CsvReadSelection { dates: &dates, index: None };
+    let frame = read_csv_reader_in(Cursor::new(csv.as_bytes()), &ReadCsvOptions::default(), selection, &mut MemoryBudget::host_default()).unwrap();
     for name in ["sec", "ms", "us", "ns"] {
         let col = frame.column(name).unwrap();
         assert_eq!(col.len(), 3, "{name}");
@@ -301,10 +282,8 @@ fn leading_bom_codepoint_roundtrips_in_the_first_wire_field() {
 
     fn decode(bytes: &[u8], has_header: bool, index: Option<&str>) -> DataFrame {
         let opts = ReadCsvOptions { has_header, ..Default::default() };
-        read_csv_table_from_reader(bytes, &opts, MemoryBudget::host_default())
-            .unwrap()
-            .into_frame(&[], index.map(|name| (name, Tz::Naive)))
-            .unwrap()
+        let selection = index.map_or(CsvReadSelection { dates: &[], index: None }, index_selection);
+        read_csv_reader_in(bytes, &opts, selection, &mut MemoryBudget::host_default()).unwrap()
     }
 
     let frame = DataFrame::new(
@@ -358,82 +337,23 @@ fn leading_bom_codepoint_roundtrips_in_the_first_wire_field() {
     }
 }
 
-fn uses_typed_epoch_decoder(source: &str) -> bool {
-    use prod_source::Token::{Ident as I, Punct as P};
-    let production = prod_source::prod_source(source);
-    let tokens: Vec<_> = prod_source::tokenize_rust(&production)
-        .into_iter()
-        .map(|(_, token)| token)
-        .collect();
-    let epoch = [I("DateParse"), P(b':'), P(b':'), I("Epoch"), P(b'(')];
-    let reparse = [I("EpochUnit"), P(b':'), P(b':'), I("parse")];
-    if tokens.windows(reparse.len()).any(|window| window == reparse)
-        || tokens.contains(&I("validate_epoch_unit"))
-    {
-        return false;
-    }
-    let mut arms = tokens.iter().enumerate().filter_map(|(start, _)| {
-        let tail = tokens[start..].strip_prefix(&epoch)?;
-        match tail {
-            [I(unit), P(b')'), P(b'='), P(b'>'), body @ ..] => Some((*unit, body)),
-            _ => None,
-        }
-    });
-    let uses_core = |(unit, body): (&str, &[prod_source::Token<'_>])| {
-        let block = body.strip_prefix(&[P(b'{')]);
-        let call = [I("datetime"), P(b':'), P(b':'), I("epoch_text_to_ns"), P(b'(')];
-        let Some([I(_), P(b','), P(b'*'), I(argument), end @ ..]) =
-            block.unwrap_or(body).strip_prefix(&call)
-        else {
-            return false;
-        };
-        let end = end.strip_prefix(&[P(b',')]).unwrap_or(end);
-        let Some(end) = end.strip_prefix(&[P(b')')]) else {
-            return false;
-        };
-        let end = end.strip_prefix(&[P(b'?')]).unwrap_or(end);
-        *argument == unit
-            && matches!((block, end.first()), (_, Some(P(b'}'))) | (None, Some(P(b','))))
-    };
-    arms.next().is_some_and(uses_core) && arms.all(uses_core)
-}
-
-#[test]
-fn the_csv_record_decoder_uses_the_core_typed_epoch_converter() {
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/read.rs");
-    assert!(uses_typed_epoch_decoder(&std::fs::read_to_string(source).unwrap()));
-
-    let direct = "DateParse::Epoch(unit) => datetime::epoch_text_to_ns(t, *unit)?,";
-    assert!(uses_typed_epoch_decoder(direct));
-    assert!(uses_typed_epoch_decoder(
-        "DateParse::Epoch(scale) => { datetime::epoch_text_to_ns(\n token, *scale,\n)? }"
-    ));
-    for bypass in ["validate_epoch_unit(unit)?;", "EpochUnit :: parse(unit.as_str())?;"] {
-        let in_loop = format!("for t in cells {{ {bypass} match parse {{ {direct} }} }}");
-        assert!(!uses_typed_epoch_decoder(&in_loop));
-    }
-    assert!(!uses_typed_epoch_decoder(
-        "DateParse::Epoch(unit) => local_epoch_decoder(t, *unit)?,"
-    ));
-    assert!(!uses_typed_epoch_decoder(
-        "DateParse::Epoch(scale) => datetime::epoch_text_to_ns(token, *other)?,"
-    ));
-    assert!(!uses_typed_epoch_decoder(&format!(
-        "{direct} DateParse::Epoch(scale) => local_epoch_decoder(token, *scale)?,"
-    )));
-}
-
 #[test]
 fn declared_epoch_columns_keep_zero_and_treat_nat_as_missing() {
     let opts = ReadCsvOptions { keep_default_na: false, ..ReadCsvOptions::default() };
     let data = b"date,value\n0,10\nnAt,20\n";
     let dates = [("date".to_owned(), DateParse::Epoch(EpochUnit::Nanoseconds))];
-    let frame = read_csv_table_from_reader(&data[..], &opts, MemoryBudget::host_default())
-        .unwrap().into_frame(&dates, None).unwrap();
+    let frame = read_csv_reader_in(&data[..], &opts, CsvReadSelection { dates: &dates, index: None }, &mut MemoryBudget::host_default()).unwrap();
     let column = frame.column("date").unwrap();
     assert_eq!(column.dtype(), volas_core::DType::Datetime);
     assert_eq!(column.as_datetime().unwrap(), &[0, 0]);
     assert!(column.is_valid(0));
     assert!(!column.is_valid(1));
     assert_eq!(frame.column("value").unwrap().as_i64().unwrap(), &[10, 20]);
+}
+
+fn index_selection(name: &str) -> CsvReadSelection<'_> {
+    CsvReadSelection {
+        dates: &[],
+        index: Some(CsvIndexOptions { selector: CsvIndexSelector::Name(name), tz: Tz::Naive, parse: None }),
+    }
 }

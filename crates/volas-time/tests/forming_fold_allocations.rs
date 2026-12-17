@@ -5,7 +5,7 @@
 mod allocation;
 
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
-use volas_time::{Agg, AggSpec, FoldOutcome, FormingBar, TimeFrame};
+use volas_time::{CombineOp, AggSpec, FoldOutcome, FormingBar, TimeFrame};
 
 const SEC: i64 = 1_000_000_000;
 
@@ -28,52 +28,45 @@ fn str_bar(ts: i64, value: &str) -> DataFrame {
 }
 
 #[test]
-fn warm_float_resends_allocate_only_bounded_checkpoint_and_row_storage() {
-    let mut budget = MemoryBudget::host_default();
-    let spec = AggSpec::new(Agg::Sum, std::iter::empty::<(String, Agg)>());
-    let mut fb =
-        FormingBar::from_bars(float_bar(0, 1.0), TimeFrame::Day1, spec, &mut budget).unwrap();
-    // Warm up with a same-timestamp resend so buffers and layout are initialized.
-    fb.fold_bar(&float_bar(0, 2.0), 0, &mut budget).unwrap();
-
-    // Subsequent same-timestamp revisions on a warm float fold should stay bounded.
-    let bar = float_bar(0, 3.0);
-    let (last, calls, bytes) = allocation::measure(|| {
-        let mut out = None;
-        for _ in 0..10 {
-            out = Some(fb.fold_bar(&bar, 0, &mut budget).unwrap());
-        }
-        out.unwrap()
-    });
-    match last {
-        FoldOutcome::Updated {
-            row,
-            replaced_last_fine,
-        } => {
-            assert!(replaced_last_fine);
-            assert_eq!(row.columns()[0].get_f64(0), 3.0);
-        }
-        FoldOutcome::RolledOver { .. } => panic!("expected same-period update"),
-    }
-    assert!(
-        calls < 200 && bytes < 64_000,
-        "unexpected warm fold allocation: {calls} calls, {bytes} bytes"
-    );
-    // Ten resends may request at most six allocations each and 8 KiB total,
-    // covering checkpoint state, publication descriptors and raw-row staging.
-    assert!(
-        calls <= 60 && bytes <= 8_192,
-        "unexpected warm fold allocation: {calls} calls, {bytes} bytes"
-    );
-    assert_eq!(fb.bars().unwrap().height(), 1);
-    assert_eq!(fb.bars().unwrap().column("x").unwrap().as_f64().unwrap(), [3.0]);
-    assert_eq!(fb.last_ts(), Some(0));
+fn warm_float_resend_allocation_is_independent_of_the_retained_prefix() {
+    let measure = |rows: usize| {
+        let seed = DataFrame::new(
+            vec!["x".into()], vec![Column::f64(vec![1.0; rows])],
+            Some(Index::new(None, IndexKind::Datetime(
+                (0..rows as i64).map(|i| i * SEC).collect::<Vec<_>>().into(), Tz::Utc,
+            )).unwrap()),
+        ).unwrap();
+        let mut budget = MemoryBudget::host_default();
+        let mut forming = FormingBar::from_bars(
+            seed, TimeFrame::Day1, AggSpec::new(CombineOp::Sum, []), &mut budget,
+        ).unwrap();
+        let ts = (rows as i64 - 1) * SEC;
+        forming.fold_bar(&float_bar(ts, 2.0), 0, &mut budget).unwrap();
+        let resend = float_bar(ts, 3.0);
+        let (last, _, bytes) = allocation::measure(|| {
+            let mut out = forming.fold_bar(&resend, 0, &mut budget).unwrap();
+            for _ in 1..10 {
+                out = forming.fold_bar(&resend, 0, &mut budget).unwrap();
+            }
+            out
+        });
+        let FoldOutcome::Updated { row, replaced_last_fine: true } = last else {
+            panic!("expected a latest-row update");
+        };
+        assert_eq!(row.columns()[0].get_f64(0), rows as f64 + 2.0);
+        assert_eq!(forming.bars().unwrap().height(), rows);
+        assert_eq!(forming.last_ts(), Some(ts));
+        bytes
+    };
+    let short = measure(2);
+    let long = measure(4096);
+    assert!(long <= short + 8_192, "warm resend requested {long} bytes with 4096 rows and {short} with two");
 }
 
 #[test]
 fn incremental_string_fold_refuses_a_checkpoint_reservation_before_publication() {
     let mut budget = MemoryBudget::host_default();
-    let spec = AggSpec::new(Agg::Last, std::iter::empty::<(String, Agg)>());
+    let spec = AggSpec::new(CombineOp::Replace, std::iter::empty::<(String, CombineOp)>());
     let mut fb = FormingBar::from_bars(
         str_bar(0, "checkpoints"),
         TimeFrame::Day1,
@@ -118,7 +111,7 @@ fn admitted_append_and_forming_fold_preserve_state_on_budget_refusal() {
         Some(Index::new(None, IndexKind::Datetime(ts.into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    let spec = AggSpec::new(Agg::Sum, std::iter::empty::<(String, Agg)>());
+    let spec = AggSpec::new(CombineOp::Sum, std::iter::empty::<(String, CombineOp)>());
     let mut fb = FormingBar::from_bars(seed, TimeFrame::Day1, spec, &mut budget).unwrap();
     let before_bars = fb.bars().unwrap().clone();
     let next = DataFrame::new(

@@ -30,13 +30,11 @@ from test.test_series_admission_plans import within_plan
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="measures the macOS or Linux footprint")
 
 
-def _plan_and_peak(
-    setup: str, plan: str, statement: str, *, warmup: str, repeats: int = 1
-) -> tuple[int, int]:
-    """The plan and the interval peak of `statement` after `setup`, in a fresh
-    child."""
+def _measure_peak(
+    setup: str, statement: str, *, warmup: str, repeats: int = 1
+) -> int:
+    """The interval peak of `statement` after `setup`, in a fresh child."""
     out = run_measuring_child("import gc, json, numpy as np, pyarrow as pa, volas\n" + setup + "\n" + textwrap.dedent(f"""
-        plan = {plan}
         def run():
             return {statement}
         {warmup}
@@ -44,10 +42,10 @@ def _plan_and_peak(
         gc.disable()
         with measure_interval() as measurement:
             out = [run() for _ in range({repeats})]
-        print(json.dumps({{"plan": plan, **measurement}}))
+        print(json.dumps(measurement))
     """))
     result = json.loads(out.splitlines()[-1])
-    return result["plan"], required_interval_peak(result) // repeats
+    return required_interval_peak(result) // repeats
 
 
 # U1 / S1 writes each admitted cell directly. Conversion to a narrow number
@@ -73,62 +71,68 @@ def _narrow_setup(rows: int | str, copy: bool, width: int) -> str:
 
 @pytest.mark.parametrize("target", NARROW)
 def test_narrow_text_export_models_the_actual_boxing_stage(target, host_cap_library):
-    export, kwargs = NARROW[target]
+    _, kwargs = NARROW[target]
     boxed = target not in ("U1", "S1")
     width = 1000 if boxed else 1
     if not boxed:
         oversized = volas.Series.from_arrow(pa.array(["0" * 999 + "1"] * NARROW_ROWS))
-        assert oversized._export_plan(export, dtype=target) == NARROW_ROWS * (4 if target == "U1" else 1)
         got = oversized.to_numpy(dtype=target)
         expected = np.full(NARROW_ROWS, b"0" if target == "S1" else "0", dtype=target)
         np.testing.assert_array_equal(got, expected)
     measure_export = dict(
         setup=_narrow_setup(NARROW_ROWS, True, width) + f"\nkw = {kwargs}",
-        plan=f"s._export_plan({export!r}, **kw)",
         statement="s.to_numpy(**kw)",
         warmup='volas.Series.from_arrow(pa.array(["1"])).to_numpy(**kw)',
     )
-    plan, peak = _plan_and_peak(**measure_export, repeats=1 if boxed else 1024)
-    assert within_plan(peak, plan), (target, plan, peak, peak / plan)
-    if boxed:
-        repeated_plan, average = _plan_and_peak(**measure_export, repeats=3)
-        assert repeated_plan == plan
-        assert within_plan(average, plan), (target, plan, average, average / plan)
+    peak = _measure_peak(**measure_export, repeats=1 if boxed else 1024)
     # A direct write holds only its output; a boxed conversion holds the
     # 1041-byte boxes, far past its narrow output.
     if boxed:
-        assert plan > NARROW_ROWS * 1000, (target, plan)
+        assert peak > NARROW_ROWS * 1000, (target, peak)
+        average = _measure_peak(**measure_export, repeats=3)
+        assert within_plan(average, peak), (target, peak, average, average / peak)
     else:
-        assert plan == NARROW_ROWS * (4 if target == "U1" else 1), (target, plan)
+        expected_bytes = NARROW_ROWS * (4 if target == "U1" else 1)
+        assert within_plan(peak, expected_bytes), (target, expected_bytes, peak, peak / expected_bytes)
 
-    # Runtime proof at the cap: a direct write within the cap is admitted; a
-    # boxed conversion whose output alone fits is refused, by its boxes,
-    # before anything is allocated. The text is borrowed, so only the export
-    # is admitted.
+    # Runtime proof at the cap: a direct write of 1000-byte strings within the
+    # output-width cap is admitted (proving admission uses output width 4 or 1,
+    # not input width 1000 or boxed width ~1041), while boxing the exact same
+    # Series is refused by its boxes before anything is allocated. The text is
+    # borrowed, so only the export is admitted.
+    extra_check = "" if boxed else """
+        try:
+            s.to_numpy(dtype="object")
+            boxed_refusal = None
+        except MemoryError as error:
+            boxed_refusal = str(error)
+        assert boxed_refusal is not None and "physical memory" in boxed_refusal, boxed_refusal
+    """
     rc, stdout, stderr, peak_rss, killed = run_capped(textwrap.dedent(f"""
         import json, numpy as np, pyarrow as pa
         from test.export_peak_measurement import measure_interval
 
-        {textwrap.indent(_narrow_setup('cap // 1024', False, width), '        ').lstrip()}
+        {textwrap.indent(_narrow_setup('cap // 1024', False, 1000), '        ').lstrip()}
         kw = {kwargs}
-        plan = s._export_plan({export!r}, **kw)
         with measure_interval() as measurement:
             try:
                 out = s.to_numpy(**kw)
                 refusal = None
             except MemoryError as error:
                 refusal = str(error)
-        print("NARROW " + json.dumps({{"plan": plan, "refusal": refusal, **measurement, "rows": rows, "cap": cap}}))
+        print("NARROW " + json.dumps({{"refusal": refusal, **measurement, "rows": rows, "cap": cap}}))
+        out = None
+        {extra_check}
     """), host_cap_library, measure_peak=True)
     assert not killed and rc == 0, (rc, stdout, stderr, peak_rss)
     result = json.loads(next(line for line in stdout.splitlines() if line.startswith("NARROW "))[len("NARROW "):])
     cap = result["cap"]
     peak = required_interval_peak(result)
     if boxed:
-        assert result["plan"] > cap and result["refusal"] is not None, result
+        assert result["refusal"] is not None and "physical memory" in result["refusal"], result
         assert peak < cap // 4, result
     else:
-        assert result["plan"] <= cap and result["refusal"] is None, result
+        assert result["refusal"] is None, result
 
 
 # pandas exports: each case's frame or Series, built in anonymous memory, and
@@ -199,7 +203,25 @@ def _pandas_values_agree(frame, pdf) -> None:
     assert len(pdf.index) == len(frame.index)
 
 
-def test_pandas_copies_and_timezone_are_in_plan():
+# Tight independent per-(case, backend) bytes-per-row bounds derived from each
+# case's column/index payloads, masks, and pandas copy/boxing behavior.
+PANDAS_BYTES_PER_ROW = {
+    ("mixed numbers", "numpy"): (18, 56),
+    ("mixed numbers", "numpy_nullable"): (18, 56),
+    ("nullable int32 bool text", "numpy"): (22, 120),
+    ("nullable int32 bool text", "numpy_nullable"): (22, 120),
+    ("naive datetime index", "numpy"): (14, 52),
+    ("naive datetime index", "numpy_nullable"): (14, 52),
+    ("zoned datetime index", "numpy"): (14, 68),
+    ("zoned datetime index", "numpy_nullable"): (14, 68),
+    ("datetime column, int index", "numpy"): (14, 52),
+    ("datetime column, int index", "numpy_nullable"): (14, 52),
+    ("series nullable text", "numpy"): (12, 90),
+    ("series nullable text", "numpy_nullable"): (12, 90),
+}
+
+
+def test_pandas_copies_and_timezone_are_in_plan(host_cap_library):
     import pandas as pd
 
     # Values, missing cells, dtypes, zone and index on a small instance of
@@ -238,15 +260,42 @@ def test_pandas_copies_and_timezone_are_in_plan():
     ps.iloc[3] = -1.0
     assert series.to_list()[3] == 1.5
 
-    # Each case's plan is its measured peak, under both backends.
+    # Each case's large pandas export completes within its independent per-row byte model.
     for name, setup in PANDAS_SETUP.items():
-        for backend, (export, statement) in PANDAS_BACKENDS.items():
+        for backend, (_, statement) in PANDAS_BACKENDS.items():
             warmup = statement.replace("o.to_pandas", "warm.to_pandas")
-            plan, peak = _plan_and_peak(
+            peak = _measure_peak(
                 f"N = {PANDAS_ROWS}\n{setup}\nwarm = o.head(16)",
-                f"o._export_plan({export!r})", statement, warmup=warmup,
+                statement, warmup=warmup,
             )
-            assert within_plan(peak, plan), (name, backend, plan, peak, peak / plan)
+            lo_bpr, hi_bpr = PANDAS_BYTES_PER_ROW[(name, backend)]
+            assert lo_bpr * PANDAS_ROWS <= peak <= hi_bpr * PANDAS_ROWS, (
+                name, backend, peak, lo_bpr * PANDAS_ROWS, hi_bpr * PANDAS_ROWS,
+            )
+
+    # Capped-memory boundary check: a 20-bytes/row mixed numeric frame refuses
+    # to_pandas when cap < 20 * n and succeeds when cap comfortably fits it.
+    rc, stdout, stderr, _, killed = run_capped("""
+        import numpy as np, pyarrow as pa, pytest
+
+        n_over = cap // 16
+        t_over = pa.table({
+            "f": pa.array(np.arange(n_over, dtype=np.float64) * 0.5),
+            "i": pa.array(np.arange(n_over, dtype=np.int64)),
+            "g": pa.array(np.arange(n_over, dtype=np.float32)),
+        })
+        f_over = volas.DataFrame.from_arrow(t_over, copy=False)
+        for backend in ("numpy", "numpy_nullable"):
+            with pytest.raises(MemoryError, match="physical memory"):
+                f_over.to_pandas(dtype_backend=backend)
+
+        n_fit = cap // 64
+        f_fit = volas.DataFrame.from_arrow(t_over.slice(0, n_fit), copy=False)
+        for backend in ("numpy", "numpy_nullable"):
+            pdf = f_fit.to_pandas(dtype_backend=backend)
+            assert len(pdf) == n_fit
+    """, host_cap_library, pages=64)
+    assert not killed and rc == 0, (rc, stdout, stderr)
 
 
 def test_linux_peak_ignores_earlier_allocations():

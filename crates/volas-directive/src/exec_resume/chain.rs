@@ -1,511 +1,488 @@
-//! The bound continuation plan: commands run in post-order, followed by a scalar
-//! stateless remainder. Recursive and resumable window nodes retain their kernel and
-//! input tails; consumers read their output rings. A scalar step reads the plan directly
-//! into reused scratch, without constructing frames, columns or temporary vectors.
-//! Vector resume evaluates a bounded frame window. Both paths use `state` as their
-//! sole serialization owner and produce the same carried representation.
+//! Chained directive capture and step execution backed by Compute's `IndicatorCodec`.
 
-use volas_core::{Column, Result, Validity, VolasError};
+use std::ops::Range;
 
+use volas_compute::resume::IndicatorStep;
+use volas_core::column::ColumnSegment;
+use volas_core::{Buffer, Column, DType, MemoryBudget, Result, Scalar, Validity, VolasError};
+
+use crate::exec::operands::Operands;
+use crate::live::state_buffer::{ChainStageState, ChainState};
 use crate::operands::Frame;
-use crate::types::{Ast, Bound, ChainPlan, Command, Continuation};
-
-/// The decision is stored at binding time; this hot-path check never walks the tree.
-pub(super) fn chained(node: &Ast) -> bool {
-    matches!(node.continuation(), Continuation::Chain(_))
-}
+use crate::types::{Ast, ChainPlan, Continuation};
 
 fn chain_plan(node: &Ast) -> &ChainPlan {
     let Continuation::Chain(plan) = node.continuation() else {
-        unreachable!("a chained directive")
+        unreachable!("chained directive expected")
     };
     plan
 }
 
-fn keep(
-    df: Frame<'_>,
-    chain: &mut Vec<f64>,
-    state: &[f64],
-    math_nodes: usize,
-    col: &Column,
-    dtype: volas_core::DType,
-    (end, span): (usize, usize),
-) -> Result<()> {
-    let extra = super::state::chain_output_words(span)
-        .and_then(|width| width.checked_add(state.len())?.checked_add(2))
-        .ok_or_else(|| volas_core::materialization::capacity_overflow("chain state"))?;
-    df.reserve(
-        chain,
-        extra,
-        "chain continuation",
-        size_of_val(state) as u128 + col.allocated_bytes(),
-    )?;
-    chain.push(state.len() as f64);
-    chain.push(math_nodes as f64);
-    chain.extend_from_slice(state);
-    chain.extend(super::state::column_chain_output(col, dtype, df.origin(), end, span));
-    Ok(())
+fn slice_tail(col: &Column, end_rel: usize, span: usize, budget: &mut MemoryBudget) -> Result<Column> {
+    let keep = end_rel.min(span);
+    let start = end_rel - keep;
+    if start == 0 && end_rel == col.len() {
+        return Ok(col.clone());
+    }
+    Column::join_segments_in(&[ColumnSegment::Slice(col, start..end_rel)], budget)
 }
 
-pub(super) fn evaluate(
-    df: Frame<'_>,
+fn scalar_column(scalar: Scalar, budget: &mut MemoryBudget) -> Result<Column> {
+    let scope = budget.scope();
+    let workspace = scope.workspace("chain step scalar");
+    let col = match scalar {
+        Scalar::F64(v) => {
+            let mut vec = workspace.vec(1)?;
+            vec.try_push(v, &workspace)?;
+            Column::from_f64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
+        }
+        Scalar::Bool(v) => {
+            let mut vec = workspace.vec(1)?;
+            vec.try_push(v, &workspace)?;
+            Column::from_bool_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
+        }
+        Scalar::I64(v) => {
+            let mut vec = workspace.vec(1)?;
+            vec.try_push(v, &workspace)?;
+            Column::from_i64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
+        }
+        Scalar::NA(DType::Bool) => {
+            let mut vec = workspace.vec(1)?;
+            vec.try_push(false, &workspace)?;
+            let mut words = workspace.vec(1)?;
+            words.try_push(0u64, &workspace)?;
+            Column::from_bool_buffer(
+                Buffer::from_admitted(vec, &workspace)?,
+                Validity::from_admitted_words(words, 1, &workspace)?,
+            )?
+        }
+        Scalar::NA(DType::I64) => {
+            let mut vec = workspace.vec(1)?;
+            vec.try_push(0i64, &workspace)?;
+            let mut words = workspace.vec(1)?;
+            words.try_push(0u64, &workspace)?;
+            Column::from_i64_buffer(
+                Buffer::from_admitted(vec, &workspace)?,
+                Validity::from_admitted_words(words, 1, &workspace)?,
+            )?
+        }
+        Scalar::NA(_) | Scalar::F32(_) | Scalar::I32(_) => {
+            let mut vec = workspace.vec(1)?;
+            let mut words = workspace.vec(1)?;
+            match scalar {
+                Scalar::F32(v) => {
+                    vec.try_push(f64::from(v), &workspace)?;
+                    Column::from_f64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
+                }
+                Scalar::I32(v) => {
+                    vec.try_push(v as f64, &workspace)?;
+                    Column::from_f64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
+                }
+                _ => {
+                    vec.try_push(0.0f64, &workspace)?;
+                    words.try_push(0u64, &workspace)?;
+                    Column::from_f64_buffer(
+                        Buffer::from_admitted(vec, &workspace)?,
+                        Validity::from_admitted_words(words, 1, &workspace)?,
+                    )?
+                }
+            }
+        }
+    };
+    scope.commit();
+    Ok(col)
+}
+
+/// Capture values, end state, and mark states for a chained directive over `rows`.
+#[allow(clippy::type_complexity)]
+pub(super) fn capture_chain(
+    frame: Frame<'_>,
     node: &Ast,
+    rows: Range<usize>,
     marks: &[usize],
-) -> volas_core::Result<super::states::WithAnchors> {
-    df.check_computed_positions()?;
+    initial: Option<&ChainState>,
+    budget: &mut MemoryBudget,
+) -> Result<(Column, ChainState, Vec<(usize, ChainState)>)> {
     let plan = chain_plan(node);
-    let h = df.height();
-    let l = h.min(plan.span);
-    let prior_l = h.saturating_sub(1).min(plan.span);
-    let mut slots = df.alloc(plan.nodes.len(), "chain slots", 0)?;
-    let df = df.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
-    let mut after = if l == 0 {
-        None
+    let mut scope = budget.scope();
+    let workspace = scope.workspace("chain capture");
+
+    let mut slot_columns: Vec<Column> = Vec::with_capacity(plan.nodes.len());
+    let mut end_stages = workspace.vec(plan.nodes.len())?;
+    let mut mark_stages: Vec<(usize, volas_core::materialization::AdmittedVec<ChainStageState>)> =
+        Vec::new();
+
+    let prefix_len = initial
+        .and_then(|chain| chain.stages.as_slice().iter().map(|s| s.tail.len()).min())
+        .unwrap_or(0);
+    let slot_origin = rows.start.saturating_sub(prefix_len);
+
+    let stage_origin = slot_origin.max(frame.origin());
+    let stage_end = rows.end;
+    let stage_len = stage_end.saturating_sub(stage_origin);
+    let stage_sliced;
+    let stage_data = if stage_origin == frame.origin() && stage_end == frame.origin() + frame.height()
+    {
+        frame.data()
     } else {
-        Some(df.repeat(l as f64, 1, "continuation state", 0)?)
-    };
-    let mut before = if prior_l != 0 {
-        Some(df.repeat(prior_l as f64, 1, "continuation state", 8)?)
-    } else {
-        None
-    };
-    let mut points =
-        super::state::FramedPoints::try_with_plan(marks.len(), marks.len(), df.storage())?;
-    for &end in marks {
-        points.push(end, &[end.min(plan.span) as f64])?;
-    }
-    let carried_bytes = |after: &Option<Vec<f64>>, before: &Option<Vec<f64>>| {
-        (after.as_ref().map_or(0, Vec::capacity) + before.as_ref().map_or(0, Vec::capacity)) as u128
-            * 8
-    };
-    let mut slot_bytes = 0;
-    for own in &plan.nodes {
-        let carried = carried_bytes(&after, &before);
-        let live = df.with_resident(slot_bytes + carried + points.uncovered_bytes(df.storage_ref()));
-        let frame = Frame::with_slots(df.data(), &slots, df.storage_ref())
-            .with_origin(df.origin())
-            .with_proof_opt(df.proof())
-            .inherit_storage(live)
-            .with_retained_stage_inputs();
-        let Continuation::Own(command) = own.continuation() else {
-            unreachable!("chain stage");
-        };
-        let math_nodes = super::recurrence::typed_codec(&super::bound(command), df.options())?
-            .filter(|(codec, _)| codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed)
-            .map(|(codec, _)| codec.ring_node_count())
-            .transpose()?
-            .unwrap_or(0);
-        let (col, a, b, snapshots) = super::states::execute_planned(frame, own, marks, false)?;
-        let dtype = command.args.spec.output_dtype();
-        after = match after.zip(a.as_deref()) {
-            Some((mut chain, a)) => {
-                keep(df, &mut chain, a, math_nodes, &col, dtype, (h, l))?;
-                Some(chain)
-            }
-            None => None,
-        };
-        drop(a);
-        before = match before.zip(b.as_deref()) {
-            Some((mut chain, b)) => {
-                keep(
-                    df,
-                    &mut chain,
-                    b,
-                    math_nodes,
-                    &col,
-                    dtype,
-                    (h.saturating_sub(1), prior_l),
-                )?;
-                Some(chain)
-            }
-            None => None,
-        };
-        let mut widths = df.alloc(
-            marks.len(),
-            "checkpoint snapshots",
-            size_of_val(marks) as u128,
+        let rel_start = stage_origin - frame.origin();
+        let rel_end = stage_end - frame.origin();
+        stage_sliced = frame.data().slice_rows_in_budget(
+            rel_start,
+            rel_end,
+            volas_core::SliceMode::ReadOnly,
+            &mut scope,
         )?;
-        let state_at = |end, snapshots: &mut std::iter::Peekable<_>| {
-            if end == h - 1 {
-                b.as_deref()
-            } else {
-                while snapshots.peek().is_some_and(|&(row, _)| row < end) {
-                    snapshots.next();
-                }
-                snapshots
-                    .next_if(|&(row, _)| row == end)
-                    .map(|(_, state): (_, &volas_compute::StateWords)| &**state)
-            }
-        };
-        let mut captured = snapshots.iter().peekable();
-        for (end, chain) in points.iter() {
-            widths.push(state_at(end, &mut captured).map_or(0, |state| {
-                chain
-                    .len()
-                    .saturating_add(2)
-                    .saturating_add(state.len())
-                    .saturating_add(
-                        super::state::chain_output_words(end.min(plan.span)).unwrap_or(usize::MAX),
-                    )
-            }));
-        }
-        let carried = carried_bytes(&after, &before);
-        let transform_live = df.with_resident(
-            slot_bytes
-                + col.allocated_bytes()
-                + carried
-                + b.as_ref().map_or(0, Vec::capacity) as u128 * 8
-                + snapshots.allocated_bytes(),
-        );
-        let mut captured = snapshots.iter().peekable();
-        points.try_transform(widths, transform_live.storage(), |end, chain, words| {
-            // The transform visits only the nonzero widths planned by state_at.
-            let state = state_at(end, &mut captured).expect("planned checkpoint state");
-            let span = end.min(plan.span);
-            words.extend_from_slice(chain)?;
-            words.push(state.len() as f64)?;
-            words.push(math_nodes as f64)?;
-            words.extend_from_slice(state)?;
-            words.extend(super::state::column_chain_output(&col, dtype, df.origin(), end, span))?;
-            Ok(true)
-        })?;
-        slot_bytes += col.allocated_bytes();
-        slots.push(col);
-    }
-    let carried = carried_bytes(&after, &before);
-    let live = df.with_resident(slot_bytes + points.uncovered_bytes(df.storage_ref()) + carried);
-    let top = crate::exec::evaluate_node(
-        Frame::with_slots(df.data(), &slots, df.storage_ref())
-            .with_origin(df.origin())
-            .with_proof_opt(df.proof())
-            .inherit_storage(live),
-        &plan.top,
-    )?;
-    drop(slots);
-    let finish_live = df.with_resident(carried + top.allocated_bytes());
-    Ok((top, after, before, points.finish_in(finish_live.storage())?))
-}
-
-/// The chain of `node` as of `df`'s row `end - 1`.
-pub(super) fn capture(
-    df: Frame<'_>,
-    node: &Ast,
-    end: usize,
-) -> volas_core::Result<Option<Vec<f64>>> {
-    let head = if end == df.height() {
-        None
-    } else {
-        Some(df.slice_data_for_execution(0, end, &df.storage(), 0)?)
+        &stage_sliced
     };
-    let frame = head.as_ref().map_or(df, |(head, bytes)| df.sliced(head, 0).with_resident(*bytes));
-    let plan = chain_plan(node);
-    let span = end.min(plan.span);
-    let prove_top = span < end && super::needs_observation_prefix(&plan.top, frame.options());
-    let mut slots = frame.alloc(plan.nodes.len(), "chain slots", 0)?;
-    let frame = frame.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
-    let mut words = frame.repeat(span as f64, 1, "continuation state", 0)?;
-    let mut slot_bytes = 0;
-    for (index, stage) in plan.nodes.iter().enumerate() {
-        let Continuation::Own(command) = stage.continuation() else {
-            unreachable!("chain stage");
-        };
-        let bound = super::bound(command);
-        let live = frame.with_resident(slot_bytes + words.capacity() as u128 * 8);
-        let stage_frame = Frame::with_slots(frame.data(), &slots, frame.storage_ref())
-            .with_origin(frame.origin())
-            .with_proof_opt(frame.proof())
-            .inherit_storage(live)
-            .with_retained_stage_inputs();
-        let operands = crate::exec::operands::Operands::new(stage_frame, bound.series);
-        let Some(state) = super::recurrence::typed_capture(&operands, &bound)? else {
-            return Ok(None);
-        };
-        let values_frame = stage_frame.with_resident(state.capacity() as u128 * 8);
-        let col = crate::exec::evaluate_node(values_frame, stage.node())?;
-        let math_nodes = super::recurrence::typed_codec(&bound, frame.options())?
-            .filter(|(codec, _)| codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed)
-            .map(|(codec, _)| codec.ring_node_count())
-            .transpose()?
-            .unwrap_or(0);
-        // The final encoder only reads the last stage's output and state.
-        // Release the operand columns before growing the checkpoint vector.
-        let last = index + 1 == plan.nodes.len();
-        if last && !prove_top {
-            slots.clear();
-            slot_bytes = 0;
-        }
-        keep(frame.with_resident(slot_bytes), &mut words, &state, math_nodes, &col,
-            bound.spec.output_dtype(), (end, span))?;
-        if !last || prove_top {
-            slot_bytes += col.allocated_bytes();
-            slots.push(col);
-        }
-    }
-    if prove_top && !super::window_context::chain_prefix_is_exact(
-        frame.with_resident(slot_bytes + words.capacity() as u128 * 8),
-        &plan.top, &slots, end - span..end,
-    )? {
-        return Ok(None);
-    }
-    Ok(Some(words))
-}
 
-#[cfg(test)]
-pub(super) fn live(df: Frame<'_>, node: &Ast, words: &[f64]) -> Result<Option<Vec<f64>>> {
-    if !super::state::configured(node, words, df.options()) {
-        return Ok(None);
-    }
-    let mut live = df.alloc(words.len(), "live chain words", size_of_val(words) as u128)?;
-    live.extend_from_slice(words);
-    Ok(Some(live))
-}
-
-/// Continue the chained `node` from `chain` (as of row `from - 1`) over rows `[from,
-/// end)`: those rows' values and the chain as of row `end - 1`. `None` when the chain
-/// does not fit the directive or a node's resume declines (the caller recomputes).
-pub(super) fn resume(
-    df: Frame<'_>,
-    node: &Ast,
-    chain: &[f64],
-    rows: std::ops::Range<usize>,
-    since: usize,
-) -> volas_core::Result<Option<(Column, Vec<f64>)>> {
-    let (from, end) = (rows.start, rows.end);
-    let plan = chain_plan(node);
-    let l = continued!(super::state::chain_span(chain));
-    if l == 0 || l > plan.span {
-        return Ok(None);
-    }
-    let end = end.min(df.height());
-    if from > end {
-        return Ok(None);
-    }
-    let (new, held) = (end - from, from.min(l));
-    let total = continued!(held.checked_add(new));
-    let needed = plan
-        .input_span
-        .min((df.origin() + from).saturating_sub(since));
-    if held < needed {
-        return Ok(None);
-    }
-    let workspace = df.storage();
-    // The caller either owns this endpoint in its reservation or includes it
-    // in the frame resident passed here. Inner stages borrow slices of it.
-    let (win, window_bytes) =
-        df.slice_data_for_execution(from - held, end, &workspace, 0)?;
-    let df = df.with_resident(window_bytes);
-    let mut slots = df.alloc(plan.nodes.len(), "chain slots", 0)?;
-    let mut df = df.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
-    let next_l = l
-        .checked_add(new)
-        .map(|span| span.min(plan.span))
-        .ok_or_else(|| volas_core::materialization::capacity_overflow("chain range"))?;
-    let mut next = df.repeat(next_l as f64, 1, "continuation state", 0)?;
-    let mut at = 1;
-    for own in &plan.nodes {
-        let (state, ring) = continued!(super::state::chain_node(chain, &mut at, l));
-        let resident = next.capacity() as u128 * 8;
-        let frame = Frame::with_slots(&win, &slots, df.storage_ref())
-            .with_origin(df.origin() + from - held)
-            .with_proof_opt(df.proof())
-            .inherit_storage(df.with_resident(resident))
-            .with_retained_stage_inputs();
-        let replayed = if super::mavp::reads_raw(df, own) {
-            super::resume::resume_for(df.with_resident(resident), own, state, from..end, since)?
+    for (stage_idx, stage_node) in plan.nodes.iter().enumerate() {
+        let Continuation::Own(cmd) = stage_node.continuation() else {
+            return Err(VolasError::Value("invalid chain stage".into()));
+        };
+        let stage_initial = initial.map(|chain| &chain.stages.as_slice()[stage_idx]);
+        let aligned_slots: Vec<Column> = if stage_origin == slot_origin {
+            slot_columns.clone()
         } else {
-            super::resume::resume_for(frame, own, state, held..total, since)?
+            let slot_skip = stage_origin - slot_origin;
+            slot_columns
+                .iter()
+                .map(|c| {
+                    Column::join_segments_in(
+                        &[ColumnSegment::Slice(c, slot_skip..slot_skip + stage_len)],
+                        &mut scope,
+                    )
+                })
+                .collect::<Result<_>>()?
         };
-        let (col, state) = continued!(replayed);
-        let resident = next.capacity() as u128 * 8
-            + col.allocated_bytes()
-            + state.capacity() as u128 * 8;
-        let stored = l - held..l;
-        let expect = df
-            .origin()
-            .checked_add(from - held)
-            .ok_or_else(|| VolasError::Value("invalid chain range".into()))?;
-        if !ring.positions[stored.clone()]
-            .iter()
-            .zip(expect..)
-            .all(|(&saved, row)| super::state::matches_state_index(saved, row))
-        {
-            return Ok(None);
+        let stage_frame = Frame::with_slots(stage_data, &aligned_slots)
+            .with_origin(stage_origin)
+            .with_source(frame.source())
+            .with_options(frame.options());
+        let ops = Operands::new(stage_frame, &cmd.series);
+        let mut capture = super::recurrence::capture_command(
+            &ops,
+            &super::bound(cmd),
+            rows.clone(),
+            marks,
+            stage_initial.map(|s| &s.state),
+            &mut scope,
+        )?
+        .ok_or_else(|| VolasError::Value("chain stage lacks indicator codec".into()))?;
+
+        let (mut mark_vec, _owner) = capture.marks.into_parts();
+        if capture.end.is_mavp_covered() {
+            super::recurrence::retain_mavp_command(
+                &ops,
+                &super::bound(cmd),
+                &mut capture.end,
+                rows.end,
+                &mut scope,
+            )?;
+            for (mark_end, mark_state) in mark_vec.iter_mut() {
+                super::recurrence::retain_mavp_command(
+                    &ops,
+                    &super::bound(cmd),
+                    mark_state,
+                    *mark_end,
+                    &mut scope,
+                )?;
+            }
         }
-        df.storage().check(total, resident + total.div_ceil(64) as u128 * 8)?;
-        let valid = Validity::from_valid_iter(
-            total,
-            stored
-                .clone()
-                .map(|row| ring.tail.get(row).flatten().is_some())
-                .chain((0..col.len()).map(|row| col.is_valid(row))),
-        )?;
-        let Continuation::Own(command) = own.continuation() else { unreachable!("chain stage") };
-        let dtype = command.args.spec.output_dtype();
-        if col.dtype() != dtype {
-            return Err(VolasError::DType("chain stage output does not match its specification".into()));
-        }
-        let values = match dtype {
-            volas_core::DType::F64 => {
-                let mut values = df.alloc(total, "chain resume values", resident)?;
-                values.extend(
-                    stored
-                        .clone()
-                        .map(|row| ring.tail.get(row).flatten().unwrap_or(0.0)),
-                );
-                values.extend((0..col.len()).map(|row| {
-                    if col.is_valid(row) {
-                        col.get_f64(row)
-                    } else {
-                        0.0
-                    }
-                }));
-                let frame = df.with_resident(resident + values.capacity() as u128 * 8);
-                frame.storage().check(total, total.div_ceil(64) as u128 * 8)?;
-                Column::f64_with(values, valid)?
+
+        let full_stage_col = match stage_initial {
+            Some(prev) if prefix_len > 0 => {
+                let tail_start = prev.tail.len() - prefix_len;
+                Column::join_segments_in(
+                    &[
+                        ColumnSegment::Slice(&prev.tail, tail_start..prev.tail.len()),
+                        ColumnSegment::Slice(&capture.values, 0..capture.values.len()),
+                    ],
+                    &mut scope,
+                )?
             }
-            volas_core::DType::Bool => {
-                let mut values = df.alloc(total, "chain resume values", resident)?;
-                values.extend(
-                    stored
-                        .clone()
-                        .map(|row| ring.tail.get(row).flatten().is_some_and(volas_compute::resume::decode_bool_word)),
-                );
-                values.extend((0..col.len()).map(|row| col.is_valid(row) && volas_compute::resume::decode_bool_word(col.get_f64(row))));
-                let frame = df.with_resident(resident + values.capacity() as u128);
-                frame.storage().check(total, total.div_ceil(64) as u128 * 8)?;
-                Column::bool_with(values, valid)?
-            }
-            _ => {
-                return Err(VolasError::DType(
-                    "chain stage did not return float or bool values".into(),
-                ));
-            }
+            _ => capture.values,
         };
-        let retained = next_l.saturating_sub(new);
-        let recent = l - retained..l;
-        let next_width = super::state::chain_output_words(next_l)
-            .and_then(|width| width.checked_add(state.len())?.checked_add(2))
-            .ok_or_else(|| volas_core::materialization::capacity_overflow("chain state"))?;
-        df.with_resident(resident + values.allocated_bytes())
-            .reserve(&mut next, next_width, "chain continuation", 0)?;
-        next.push(state.len() as f64);
-        next.push(ring.layout[1]);
-        next.extend_from_slice(&state);
-        let start = df
-            .origin()
-            .checked_add(end)
-            .and_then(|end| end.checked_sub(next_l))
-            .ok_or_else(|| VolasError::Value("invalid chain output range".into()))?;
-        let appended_start = (held + new).saturating_sub(next_l.min(new));
-        super::state::extend_chain_output(
-            &mut next,
-            next_l,
-            |i| (start + i) as f64,
-            |i| {
-                if i < retained {
-                    ring.tail.get(recent.start + i).flatten()
-                } else {
-                    let row = appended_start + (i - retained);
-                    values.is_valid(row).then(|| values.get_f64(row))
-                }
+
+        let end_tail = slice_tail(&full_stage_col, full_stage_col.len(), plan.span, &mut scope)?;
+        end_stages.try_push(
+            ChainStageState {
+                state: capture.end,
+                tail: end_tail,
             },
-        );
-        df = df.with_resident(values.allocated_bytes());
-        slots.push(values);
-    }
-    if at != chain.len() {
-        return Ok(None);
-    }
-    let frame = Frame::with_slots(&win, &slots, df.storage_ref())
-        .with_origin(df.origin() + from - held)
-        .with_proof_opt(df.proof())
-        .inherit_storage(df.with_resident(next.capacity() as u128 * 8));
-    if super::needs_observation_prefix(&plan.top, frame.options()) {
-        let exact = |rows: std::ops::Range<usize>| {
-            if frame.origin().saturating_add(rows.start) <= since {
-                Ok(true)
-            } else {
-                super::window_context::chain_prefix_is_exact(frame, &plan.top, &slots, rows)
+            &workspace,
+        )?;
+
+        if stage_idx == 0 && !marks.is_empty() {
+            mark_stages.reserve(marks.len());
+            for &mark in marks {
+                mark_stages.push((mark, workspace.vec(plan.nodes.len())?));
             }
-        };
-        if !exact(0..held)? || !exact(total.saturating_sub(next_l)..total)? {
-            return Err(super::window_context::missing_observation_history(&crate::stringify(node)));
         }
+        for ((mark_end, mark_state), (expected_end, dest_stages)) in
+            mark_vec.into_iter().zip(mark_stages.iter_mut())
+        {
+            debug_assert_eq!(mark_end, *expected_end);
+            let rel_end = mark_end - slot_origin;
+            let tail = slice_tail(&full_stage_col, rel_end, plan.span, &mut scope)?;
+            dest_stages.try_push(
+                ChainStageState {
+                    state: mark_state,
+                    tail,
+                },
+                &workspace,
+            )?;
+        }
+
+        slot_columns.push(full_stage_col);
     }
-    let top = continued!(super::replay_or_decline(crate::exec::evaluate_node(
-        frame, &plan.top
-    ))?);
-    drop(slots);
-    drop(win);
-    let output = if held == 0 {
-        top
+
+    // Evaluate `plan.top` over `rows` (with lookback context if available).
+    let top_lookback = crate::lookback::lookback_node(&plan.top);
+    let eval_start = rows.start.saturating_sub(top_lookback).max(stage_origin);
+    let eval_len = rows.end - eval_start;
+    let rel_start = eval_start - frame.origin();
+    let rel_end = rows.end - frame.origin();
+    let sliced_data;
+    let eval_frame = if rel_start == 0 && rel_end == frame.height() && eval_start == slot_origin {
+        Frame::with_slots(frame.data(), &slot_columns)
+            .with_origin(frame.origin())
+            .with_source(frame.source())
+            .with_options(frame.options())
     } else {
-        let live = next.capacity() as u128 * 8 + top.allocated_bytes();
-        crate::exec::slice_operand(&top, held, held + new, &workspace.with_resident(live))?
+        sliced_data = frame.data().slice_rows_in_budget(
+            rel_start,
+            rel_end,
+            volas_core::SliceMode::ReadOnly,
+            &mut scope,
+        )?;
+        let slot_offset = eval_start - slot_origin;
+        let trimmed_slots: Vec<Column> = slot_columns
+            .iter()
+            .map(|c| {
+                Column::join_segments_in(
+                    &[ColumnSegment::Slice(c, slot_offset..slot_offset + eval_len)],
+                    &mut scope,
+                )
+            })
+            .collect::<Result<_>>()?;
+        slot_columns = trimmed_slots;
+        Frame::with_slots(&sliced_data, &slot_columns)
+            .with_origin(eval_start)
+            .with_source(frame.source())
+            .with_options(frame.options())
     };
-    Ok(Some((output, next)))
+    let raw_values = crate::exec::evaluate_node(eval_frame, &plan.top, &mut scope)?;
+    let values = if eval_start == rows.start {
+        raw_values
+    } else {
+        let skip = rows.start - eval_start;
+        crate::exec::slice_operand(&raw_values, skip, skip + rows.len(), &mut scope)?
+    };
+    let end_state = ChainState {
+        next_row: rows.end,
+        stages: end_stages,
+    };
+    let out_marks = mark_stages
+        .into_iter()
+        .map(|(mark_end, stages)| {
+            (
+                mark_end,
+                ChainState {
+                    next_row: mark_end,
+                    stages,
+                },
+            )
+        })
+        .collect();
+    scope.commit();
+    Ok((values, end_state, out_marks))
 }
 
-/// Visit the carried nodes in dependency order and publish the expression only
-/// after all its node outputs exist in the staged representation.
-pub(super) fn advance_row<C>(
-    df: &crate::live::LiveFrame,
-    plan: &ChainPlan,
+/// Step a chained directive by one absolute `row`. On `ReplayRequired` or error,
+/// `state` is left completely unchanged.
+pub(super) fn step_chain(
+    frame: Frame<'_>,
+    node: &Ast,
+    state: &mut ChainState,
     row: usize,
-    stages: &mut C,
-    mut advance: impl FnMut(&mut C, usize, &Command<Bound>) -> volas_core::Result<Option<()>>,
-    output: impl Fn(&C, usize, usize) -> Option<Option<f64>>,
-) -> volas_core::Result<Option<volas_core::Scalar>> {
-    if plan.integer_result || row >= df.height() {
-        return Ok(None);
+    budget: &mut MemoryBudget,
+) -> Result<IndicatorStep> {
+    if state.next_row != row {
+        return Ok(IndicatorStep::ReplayRequired);
     }
-    for (slot, own) in plan.nodes.iter().enumerate() {
-        let Continuation::Own(cmd) = own.continuation() else {
-            return Ok(None);
+    let plan = chain_plan(node);
+    let mut scope = budget.scope();
+    let workspace = scope.workspace("chain step");
+
+    let mut next_stages = workspace.vec(plan.nodes.len())?;
+    let mut slot_columns: Vec<Column> = Vec::with_capacity(plan.nodes.len());
+
+    let rel_row = row
+        .checked_sub(frame.origin())
+        .ok_or_else(|| VolasError::Index("chain step row precedes frame origin".into()))?;
+    for (stage_idx, stage_node) in plan.nodes.iter().enumerate() {
+        let Continuation::Own(cmd) = stage_node.continuation() else {
+            return Err(VolasError::Value("invalid chain stage".into()));
         };
-        continued!(advance(stages, slot, cmd)?);
+        let prev = &state.stages.as_slice()[stage_idx];
+        let mut forked = prev.state.fork(&workspace)?;
+        let stage_sliced;
+        let aligned_slots;
+        let (stage_data, stage_origin, slots_ref): (&volas_core::DataFrame, usize, &[Column]) =
+            if let Some(min_slot_len) = slot_columns.iter().map(Column::len).min() {
+                let common_len = (rel_row + 1).min(min_slot_len);
+                let data_start = rel_row + 1 - common_len;
+                let data_end = rel_row + 1;
+                let data_ref = if data_start == 0 && data_end == frame.height() {
+                    frame.data()
+                } else {
+                    stage_sliced = frame.data().slice_rows_in_budget(
+                        data_start,
+                        data_end,
+                        volas_core::SliceMode::ReadOnly,
+                        &mut scope,
+                    )?;
+                    &stage_sliced
+                };
+                aligned_slots = slot_columns
+                    .iter()
+                    .map(|col| {
+                        if col.len() == common_len {
+                            Ok(col.clone())
+                        } else {
+                            let start = col.len() - common_len;
+                            Column::join_segments_in(
+                                &[ColumnSegment::Slice(col, start..col.len())],
+                                &mut scope,
+                            )
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (data_ref, frame.origin() + data_start, &aligned_slots)
+            } else {
+                (frame.data(), frame.origin(), &slot_columns)
+            };
+        let stage_frame = Frame::with_slots(stage_data, slots_ref)
+            .with_origin(stage_origin)
+            .with_source(frame.source())
+            .with_options(frame.options());
+        let ops = Operands::new(stage_frame, &cmd.series);
+        let step = super::recurrence::step_command(
+            &ops,
+            &super::bound(cmd),
+            &mut forked,
+            row,
+            &mut scope,
+        )?
+        .ok_or_else(|| VolasError::Value("chain stage lacks indicator codec".into()))?;
+        let scalar = match step {
+            IndicatorStep::Value(v) => v,
+            IndicatorStep::ReplayRequired => return Ok(IndicatorStep::ReplayRequired),
+        };
+        let one = scalar_column(scalar, &mut scope)?;
+        let joined = if prev.tail.is_empty() {
+            one
+        } else {
+            let keep = prev.tail.len().min(plan.span.saturating_sub(1));
+            let drop_prefix = prev.tail.len() - keep;
+            Column::join_segments_in(
+                &[
+                    ColumnSegment::Slice(&prev.tail, drop_prefix..prev.tail.len()),
+                    ColumnSegment::Slice(&one, 0..1),
+                ],
+                &mut scope,
+            )?
+        };
+        slot_columns.push(joined.clone());
+        next_stages.try_push(
+            ChainStageState {
+                state: forked,
+                tail: joined,
+            },
+            &workspace,
+        )?;
     }
-    Ok(
-        super::row::evaluate(df.frame(), df.origin(), &plan.top, row, &|slot, wanted| {
-            output(stages, slot, wanted)
-        })?
-        .map(|value| value.scalar()),
-    )
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use volas_core::{Column, DataFrame};
-    use volas_compute::IndicatorOptions;
-
-    #[test]
-    fn resume_rejects_negative_zero_chain_position() {
-        let df = DataFrame::new(
-            vec!["close".into()],
-            vec![Column::f64(vec![1.0, 2.0, 3.0])],
+    // Evaluate `plan.top` over the trailing window ending at `row`.
+    let rel_row = row
+        .checked_sub(frame.origin())
+        .ok_or_else(|| VolasError::Index("chain step row precedes frame origin".into()))?;
+    let top_lookback = crate::lookback::lookback_node(&plan.top);
+    let min_slot_len = slot_columns.iter().map(Column::len).min().unwrap_or(0);
+    let available_rows = (rel_row + 1).max(min_slot_len);
+    let window_len = top_lookback
+        .saturating_add(1)
+        .min(plan.span.max(1))
+        .min(available_rows);
+    let data_take = window_len.min(rel_row + 1);
+    let data_pad = window_len - data_take;
+    let win_start = rel_row + 1 - data_take;
+    let sliced = if data_pad == 0 {
+        frame.data().slice_rows_in_budget(
+            win_start,
+            rel_row + 1,
+            volas_core::SliceMode::ReadOnly,
+            &mut scope,
+        )?
+    } else {
+        let mut names = workspace.vec::<String>(frame.data().width())?;
+        let mut cols = workspace.vec::<Column>(frame.data().width())?;
+        for (cname, ccol) in frame.data().names().iter().zip(frame.data().columns()) {
+            let joined = Column::join_segments_in(
+                &[
+                    ColumnSegment::Missing(data_pad),
+                    ColumnSegment::Slice(ccol, win_start..rel_row + 1),
+                ],
+                &mut scope,
+            )?;
+            names.try_push(cname.clone(), &workspace)?;
+            cols.try_push(joined, &workspace)?;
+        }
+        let idx = volas_core::Index::new_in_budget(
             None,
-        )
-        .unwrap();
-        let node = crate::bind_frame(
-            &crate::parse("ma:2@(ema:1)").unwrap(),
-            &|n| df.has_column(n),
-        )
-        .unwrap();
-        let options = IndicatorOptions::default();
-        let df1 = df.slice_data(0, 1).unwrap();
-        let (_, after1, _, _) = crate::session_fixtures::execute_for_cache(&df1, &node, options).unwrap();
-        let mut words = after1.expect("1-row chain state").to_vec();
-        let span = super::super::state::chain_span(&words).unwrap();
-        let mut at = 1;
-        let (state, _) = super::super::state::chain_node(&words, &mut at, span).unwrap();
-        let pos_idx = 3 + state.len();
-        assert_eq!(words[pos_idx], 0.0);
-        words[pos_idx] = -0.0;
+            volas_core::IndexKind::Range { start: 0, len: window_len },
+            &mut scope,
+        )?;
+        volas_core::DataFrame::from_admitted_parts(names, cols, idx, &mut scope)?
+    };
+    let aligned_slots: Vec<Column> = slot_columns
+        .iter()
+        .map(|col| {
+            let take = col.len().min(window_len);
+            let pad = window_len - take;
+            let start = col.len() - take;
+            if pad == 0 {
+                if start == 0 {
+                    Ok(col.clone())
+                } else {
+                    Column::join_segments_in(
+                        &[ColumnSegment::Slice(col, start..col.len())],
+                        &mut scope,
+                    )
+                }
+            } else {
+                Column::join_segments_in(
+                    &[
+                        ColumnSegment::Missing(pad),
+                        ColumnSegment::Slice(col, start..col.len()),
+                    ],
+                    &mut scope,
+                )
+            }
+        })
+        .collect::<Result<_>>()?;
+    let eval_frame = Frame::with_slots(&sliced, &aligned_slots)
+        .with_origin((row + 1).saturating_sub(window_len))
+        .with_source(frame.source())
+        .with_options(frame.options());
+    let top_col = crate::exec::evaluate_node(eval_frame, &plan.top, &mut scope)?;
+    let result_scalar = top_col.numeric_scalar_at(top_col.len() - 1)?;
 
-        let ws = volas_core::MemoryBudget::host_default().workspace("test");
-        let frame = Frame::new(&df, &ws).with_options(options);
-        let resumed = resume(frame, &node, &words, 1..3, 0).unwrap();
-        assert!(resumed.is_none(), "chain resume must reject -0.0 position word");
-    }
+    *state = ChainState {
+        next_row: row + 1,
+        stages: next_stages,
+    };
+    scope.commit();
+    Ok(IndicatorStep::Value(result_scalar))
 }

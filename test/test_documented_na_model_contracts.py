@@ -104,7 +104,7 @@ def test_window_count_counts_non_na_including_nan_and_inf_in_docs():
 
 def test_pickle_wire_format_docs_match_current_version():
     unpickle, (state,) = volas.DataFrame({"a": [1.0]}).__reduce__()
-    assert state["version"] == 8
+    assert state["version"] == 9
     stale = dict(state, version=4)
     with pytest.raises(
         ValueError,
@@ -306,11 +306,11 @@ def test_migration_and_interop_docs_cover_error_classes_and_float_widths():
         "Memory",
         "Directive",
         "Io",
-        "ValueConflict",
+        "DuplicateIndexLabel",
     ):
         assert f"`{variant}" in migration
     assert "SafeRescaleNotApplicable" not in migration
-    assert "adds nine variants over 3.0.4:" in migration_flat
+    assert "for the variants added since 3.0.4:" in migration_flat
 
     interop = " ".join(
         (_REPO / "docs" / "interop.md").read_text(encoding="utf-8").split()

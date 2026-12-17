@@ -8,60 +8,38 @@ fn rows_and_columns_transfer_shared_storage_to_the_result() {
 
     crate::entry_budget::initialize();
     Python::attach(|py| {
-        let values = [2.0, 3.0, 5.0, 7.0, 11.0];
+        let values = [2., 3., 5., 7., 11.];
         let labels = [10_i64, 11, 20, 40, 45];
-        let parent_bytes = (values.len() * (2 * size_of::<i64>() + size_of::<i32>())) as u64;
-        let projection_bytes = (values.len() * 2 * size_of::<i64>()) as u128;
-        let selector = size_of::<usize>() as u64;
-        // The new schema holds one column descriptor and two copies of its
-        // name. Its one-entry directory has four buckets and a control tail.
-        let schema_bytes = (size_of::<Column>() + size_of::<String>() + 2 * "price".len()
-            + 4 * (size_of::<(String, usize)>() + 1) + 16
-            + volas_core::materialization::state::share_bytes::<Vec<String>>()
-            + volas_core::materialization::state::share_bytes::<volas_core::SeededHashMap<String, usize>>()) as u64;
-        for same_ledger in [true, false] {
-            let source_charge = if same_ledger { parent_bytes } else { 0 };
-            let exact = source_charge + selector + schema_bytes;
-            for cap in [source_charge + parent_bytes + selector, exact - 1, exact] {
-                let mut source_budget = MemoryBudget::host_default();
-                let mut budget = MemoryBudget::with_cap(Some(cap));
-                let data = DataFrame::new(
-                    vec!["price".into(), "volume".into()],
-                    vec![Column::f64(values.to_vec()), Column::i32(vec![1; values.len()])],
-                    Some(Index::new(None, IndexKind::Int64(labels.to_vec().into())).unwrap()),
-                ).unwrap();
-                let funding = if same_ledger { &mut budget } else { &mut source_budget };
-                let parent = PyDataFrame::from_parts(LiveFrame::from_projected_in(data, None, funding).unwrap(), None);
-                let child = select_2d(
-                    py, &parent, &parent.read().unwrap(), RowAxis::Rows(RowSel::range(0, values.len())),
-                    ColumnAxis::Projection(vec![0]), &mut budget,
-                );
-                if cap < exact {
-                    assert!(child.unwrap_err().is_instance_of::<PyMemoryError>(py));
-                    assert_eq!(budget.committed(), u128::from(source_charge));
-                    assert_eq!(source_budget.committed(), u128::from(parent_bytes - source_charge));
-                    assert_eq!(parent.inner.frame().column("price").unwrap().as_f64().unwrap(), &values);
-                    continue;
-                }
-                let child = child.unwrap();
-                assert_eq!(budget.committed(), u128::from(source_charge) + projection_bytes);
-                assert_eq!(source_budget.committed(), u128::from(parent_bytes - source_charge));
-                drop(parent);
-                assert_eq!(source_budget.committed(), 0);
-                assert_eq!(budget.committed(), projection_bytes);
-                {
-                    let child = child.bind(py).cast::<PyDataFrame>().unwrap().borrow();
-                    let frame = child.inner.frame();
-                    assert_eq!(frame.names(), ["price"]);
-                    assert_eq!(frame.columns()[0].as_f64().unwrap(), &values);
-                    for (row, label) in labels.into_iter().enumerate() {
-                        assert_eq!(frame.index().label_at(row), Label::I64(label));
-                    }
-                }
-                drop(child);
-                assert_eq!(budget.committed(), 0);
+        let mut source = MemoryBudget::host_default();
+        let data = DataFrame::new(
+            vec!["price".into(), "volume".into()],
+            vec![Column::f64(values.to_vec()), Column::i32(vec![1; values.len()])],
+            Some(Index::new(None, IndexKind::Int64(labels.to_vec().into())).unwrap()),
+        ).unwrap();
+        let parent = PyDataFrame::from_live(LiveFrame::new_in(data, &mut source).unwrap());
+        let select = |budget: &mut MemoryBudget| {
+            select_2d(
+                py, &parent, &parent.read().unwrap(), RowAxis::Rows(RowSel::range(0, values.len())),
+                ColumnAxis::Projection(vec![0]), budget,
+            )
+        };
+        let before = source.committed();
+        let mut refused = MemoryBudget::with_cap(Some(0));
+        assert!(select(&mut refused).unwrap_err().is_instance_of::<PyMemoryError>(py));
+        assert_eq!(source.committed(), before);
+        assert_eq!(refused.committed(), 0);
+        let mut budget = MemoryBudget::host_default();
+        let child = select(&mut budget).unwrap();
+        drop(parent);
+        {
+            let child = child.bind(py).cast::<PyDataFrame>().unwrap().borrow();
+            assert_eq!(child.inner.frame().column("price").unwrap().as_f64().unwrap(), &values);
+            for (row, label) in labels.into_iter().enumerate() {
+                assert_eq!(child.inner.frame().index().label_at(row), Label::I64(label));
             }
         }
+        drop(child);
+        assert_eq!(budget.committed(), 0);
     });
 }
 
@@ -107,7 +85,7 @@ fn period_rows_returns_stride_without_allocating_position_vector() {
             || period_rows(&key, &labels),
         );
         assert!(!fired, "monotonic datetime index period_rows must not allocate a positions Vec");
-        assert!(matches!(res, Ok(Some(RowSel::Stride(_)))));
+        assert!(matches!(res, Ok(Some(RowSel::Stride(_) | RowSel::Contiguous(_)))));
     });
 }
 

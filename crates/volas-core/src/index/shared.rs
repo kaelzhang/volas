@@ -13,6 +13,7 @@ struct Allocation {
     // The live strong group owns one weak reference.
     weak: AtomicUsize,
     index: UnsafeCell<ManuallyDrop<Index>>,
+    charge: crate::buffer::StorageCharge,
 }
 
 /// A shared index with a fallible allocation and non-owning observers.
@@ -40,8 +41,29 @@ impl SharedIndex {
             strong: AtomicUsize::new(1),
             weak: AtomicUsize::new(1),
             index: UnsafeCell::new(ManuallyDrop::new(index)),
+            charge: Default::default(),
         }, "frame shared index")?;
         Ok(Self(NonNull::from(Box::leak(allocation))))
+    }
+
+    pub(crate) fn try_new_in(index: Index, scope: &mut crate::BudgetScope<'_>) -> Result<Self> {
+        let bytes = Self::BYTES + index.name.as_ref().map_or(0, |name| name.capacity() as u128);
+        let reservation = scope.workspace("frame shared index").reserve(1, bytes)?;
+        let owner = reservation.publish_from_scope(scope, bytes)?;
+        let allocation = try_box(Allocation {
+            strong: AtomicUsize::new(1),
+            weak: AtomicUsize::new(1),
+            index: UnsafeCell::new(ManuallyDrop::new(index)),
+            charge: crate::buffer::StorageCharge::owned(owner),
+        }, "frame shared index")?;
+        Ok(Self(NonNull::from(Box::leak(allocation))))
+    }
+
+    pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
+        let bytes = Self::BYTES + self.name.as_ref().map_or(0, |name| name.capacity() as u128);
+        // SAFETY: a live strong reference keeps the allocation alive.
+        unsafe { self.0.as_ref() }.charge.admit(scope, 1, bytes, "frame shared index")?;
+        self.as_ref().admit_storage_in(scope)
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {

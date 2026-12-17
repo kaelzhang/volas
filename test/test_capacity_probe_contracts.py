@@ -124,16 +124,16 @@ def test_an_unavailable_interval_peak_fails_the_plan_check(probe, monkeypatch, r
             if probe == "export":
                 plans.test_an_export_holds_what_its_plan_lists(table_file, "Series", "to_list", "float", "none", False)
             elif probe == "labelled-export":
-                plans.test_a_labelled_export_holds_what_its_plan_lists(table_file, "items", "int")
+                plans.test_a_labelled_export_holds_what_its_plan_lists(table_file, library, "items", "int")
             elif probe == "precision":
-                precision._plan_and_peak(setup, "s._export_plan('to_list')", "s.to_list()", warmup="run()")
+                precision._measure_peak(setup, "s.to_list()", warmup="run()")
             elif probe == "row":
                 allocation.test_row_exports_are_catalogued_and_admitted(library)
             elif probe == "series":
                 monkeypatch.setattr(series, "ROWS", 4)
                 series._peak_bytes("float", "s * 2")
             else:
-                series._export_plan_and_peak(setup, "to_list")
+                series._export_peak(setup, "to_list")
     except pytest.skip.Exception as error:
         pytest.fail(f"The missing interval peak skipped the plan check: {error}")
 

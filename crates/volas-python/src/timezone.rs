@@ -12,6 +12,15 @@ use volas_core::Tz;
 
 use crate::pyerr;
 
+#[pyfunction]
+pub(crate) fn _read_tzpath<'py>(
+    py: Python<'py>, directory: &str, key: &str,
+) -> PyResult<Option<(Bound<'py, PyBytes>, Option<String>)>> {
+    let zone = py.detach(|| volas_core::tz::database::read_zone_file(std::path::Path::new(directory), key))
+        .map_err(pyerr)?;
+    Ok(zone.map(|zone| (PyBytes::new(py, &zone.bytes), zone.release)))
+}
+
 fn adapter(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     py.import("volas._timezone")
 }
@@ -28,6 +37,9 @@ pub(crate) fn parse(py: Python<'_>, key: &str) -> PyResult<Tz> {
 static CACHE: OnceLock<Mutex<HashMap<String, Tz>>> = OnceLock::new();
 
 fn named(py: Python<'_>, key: &str) -> PyResult<Tz> {
+    if !volas_core::tz::database::valid_key(key) {
+        return Err(crate::errors::val_err(format!("unknown timezone {key:?}")));
+    }
     let cache = CACHE.get_or_init(Mutex::default);
     if let Some(zone) = cache.lock_py_attached(py)
         .unwrap_or_else(|error| error.into_inner()).get(key) {

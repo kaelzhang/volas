@@ -1,15 +1,16 @@
 use volas_core::NanPolicy;
 use crate::Clock;
 
-use crate::missing::{KernelRow, WindowClass};
+use crate::missing::KernelRow;
+use volas_core::missing::{CellFact, joint_cell_fact};
 
 /// A directive advances on the intersection of its operands' validity.
 /// Classify the intersection before applying NaN policy so a gap wins.
 #[inline]
 pub(crate) fn participation(
-    operands: impl IntoIterator<Item = WindowClass>, policy: NanPolicy,
+    operands: impl IntoIterator<Item = CellFact>, policy: NanPolicy,
 ) -> KernelRow {
-    WindowClass::joint(operands).row(policy)
+    crate::missing::participation(joint_cell_fact(operands), policy)
 }
 
 /// Read a stage's preceding endpoint on its window clock.

@@ -234,7 +234,7 @@ fn window_accumulators_propagate_infinities_and_skip_missing_pairs() {
     let d_var = [1.0, f64::INFINITY, 2.0, 3.0];
     var.try_advance(3, 4, d_var.len(), &|j| d_var[j]).unwrap();
     assert_eq!(var.count(), 4);
-    assert!(var.try_moment().unwrap().value().is_nan());
+    assert!(var.try_certified().unwrap().unwrap().project(0, volas_numeric::moments::Dispersion::Variance).unwrap().is_nan());
 
     let d_inf = [1.0, f64::INFINITY, 2.0];
     assert!(correlation(&d_inf, &d_inf).is_nan());

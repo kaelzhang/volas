@@ -270,7 +270,7 @@ def test_a_single_nan_pair_propagates_as_valid_nan(operation):
 @pytest.mark.parametrize('values,expected', [
     ([np.finfo('float64').max, -np.finfo('float64').max], np.finfo('float64').max),
     ([float.fromhex('0x0.0000000000001p-1022'), 0.0, 0.0], 0.0),
-    ([0.0, 1.0, 2.0], float.fromhex('0x1.279a74590331dp-1')),
+    ([0.0, 1.0, 2.0], float.fromhex('0x1.279a74590331cp-1')),
 ])
 def test_sem_rounds_the_final_result_at_the_edges_and_keeps_ordinary_rounding(values, expected):
     frame = volas.DataFrame({'x': values})

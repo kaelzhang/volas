@@ -1,48 +1,24 @@
 //! Application service operations on [`LiveFrame`]: directive resolution, caching,
 //! projection, write transactions with [`FormingBar`] follow, and window compaction.
 
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
-use volas_core::{CellWrite, Column, DataFrame, IndexKind, MemoryBudget, Result, Series, VolasError};
-use volas_time::FormingBar;
+use volas_core::{
+    CastTarget, CellWrite, Column, DataFrame, IndexKind, MemoryBudget, Result, Series,
+    VolasError,
+};
+use volas_time::{AggSpec, FormingBar, FormingEdit, TimeFrame};
 
-use crate::frame_runtime::{CacheWindow, PreparedCache};
+use crate::operands::Frame;
 use crate::types::Ast;
 
-use super::{namespace, BoundRejection, LiveFrame};
-
-/// Structured error returned by [`LiveFrame::materialize_refresh`] and [`LiveFrame::project_columns`].
-#[doc(hidden)]
-#[derive(Debug)]
-pub enum ServiceError {
-    Bound(BoundRejection),
-    Core(VolasError),
-}
-
-impl From<BoundRejection> for ServiceError {
-    fn from(rejection: BoundRejection) -> Self {
-        Self::Bound(rejection)
-    }
-}
-
-impl From<VolasError> for ServiceError {
-    fn from(err: VolasError) -> Self {
-        Self::Core(err)
-    }
-}
-
-impl From<ServiceError> for VolasError {
-    fn from(err: ServiceError) -> Self {
-        match err {
-            ServiceError::Bound(rejection) => rejection.into(),
-            ServiceError::Core(err) => err,
-        }
-    }
-}
+use super::publish::CacheChange;
+use super::transaction::FrameTransaction;
+use super::{namespace, LiveConflict, LiveFrame, ServiceError};
 
 /// A requested column or directive label resolved against a [`LiveFrame`].
-pub enum ResolvedColumn {
+enum ResolvedColumn {
     /// An existing physical column: plain data or a cached directive under its canonical name.
     Column(String),
     /// A new directive: original text, bound AST, and its canonical storage label.
@@ -54,64 +30,28 @@ pub enum ResolvedColumn {
 }
 
 /// Result of materializing or caching a directive column on a [`LiveFrame`].
-pub enum CachedColumn {
+pub(super) enum CachedColumn {
     /// Installed or already present in the frame under this column name.
     Frame(String),
-    /// Computed without modifying the frame because another column owns the canonical identity.
-    Detached(String, Column),
-}
-
-fn retain_projection_name(name: Cow<'_, str>, budget: &mut volas_core::BudgetScope<'_>) -> Result<String> {
-    let role = "projection name bytes";
-    let text = match name {
-        Cow::Owned(name) => {
-            budget.charge_persistent(name.len(), name.capacity() as u128, role)?;
-            return Ok(name);
-        }
-        Cow::Borrowed(text) => text,
-    };
-    let mut out = String::new();
-    budget.reserve_text(&mut out, text.len(), 0, role)?;
-    budget.charge_persistent(text.len(), out.capacity() as u128, role)?;
-    out.push_str(text);
-    Ok(out)
 }
 
 impl LiveFrame {
-    /// Window parameters for cache refresh when this frame is bounded.
-    pub(crate) fn cache_window(&self) -> Option<CacheWindow> {
-        self.window().map(|w| CacheWindow {
-            retained_start: self.retained_start(),
-            visible_start: self.logical_range().0,
-            capacity: w.capacity(),
-        })
-    }
-
     /// Resolve `name` against this live frame without mutating it.
-    #[doc(hidden)]
-    pub fn resolve_name(&self, name: &str) -> Result<ResolvedColumn> {
-        self.resolve_name_with(name, |text| Ok(text.into_owned()))
-    }
-
-    fn resolve_name_with(
-        &self,
-        name: &str,
-        mut retain: impl FnMut(Cow<'_, str>) -> Result<String>,
-    ) -> Result<ResolvedColumn> {
+    fn resolve_name(&self, name: &str) -> Result<ResolvedColumn> {
         if self.frame.has_column(name) {
-            return Ok(ResolvedColumn::Column(retain(Cow::Borrowed(name))?));
+            return Ok(ResolvedColumn::Column(name.to_owned()));
         }
         if let Some(actual) = namespace::data_column_label(self, name, false) {
-            return Ok(ResolvedColumn::Column(retain(Cow::Borrowed(actual))?));
+            return Ok(ResolvedColumn::Column(actual.to_owned()));
         }
         let parsed = crate::parse(name)?;
         let bound = super::bind_live_frame(self, &parsed)?;
-        let storage = retain(Cow::Owned(crate::stringify(&bound)))?;
+        let storage = crate::stringify(&bound);
         if self.is_computed(&storage) {
             return Ok(ResolvedColumn::Column(storage));
         }
         Ok(ResolvedColumn::New {
-            text: retain(Cow::Borrowed(name))?,
+            text: name.to_owned(),
             directive: Arc::new(bound),
             storage,
         })
@@ -154,159 +94,205 @@ impl LiveFrame {
         Ok(())
     }
 
-    pub(crate) fn cache_prepared_in(
-        &mut self,
-        prepared: PreparedCache,
-        budget: &mut MemoryBudget,
-    ) -> Result<(CachedColumn, bool)> {
-        if namespace::identity_owner(self, prepared.name()).is_some() {
-            let (name, col) = prepared.into_values();
-            return Ok((CachedColumn::Detached(name, col), false));
-        }
-        let name = prepared.publish_in(self, budget)?;
-        Ok((CachedColumn::Frame(name), true))
-    }
-
-    /// Compute and cache a new bound directive on this frame within `budget`.
-    /// Returns the cached handle and whether this frame was mutated.
-    #[doc(hidden)]
-    pub fn cache_new(
-        &mut self,
-        storage: &str,
-        node: &Ast,
-        options: IndicatorOptions,
-        budget: &mut MemoryBudget,
-    ) -> Result<(CachedColumn, bool)> {
-        let prepared = budget.transient(|scope| {
-            PreparedCache::prepare_in(self, node, storage, self.retained_start(), options, scope)
-        })?;
-        self.cache_prepared_in(prepared, budget)
-    }
-
-    /// Present a single read before publishing any new or refreshed cache entry.
-    #[doc(hidden)]
-    pub fn materialize_refresh_with<T, E>(
-        &mut self,
-        name: &str,
-        budget: &mut MemoryBudget,
-        present: impl FnOnce(&Self, CachedColumn, &mut MemoryBudget) -> std::result::Result<T, E>,
-        map_err: impl FnMut(ServiceError) -> E,
-    ) -> std::result::Result<(T, bool), E> {
-        let mut map_err = map_err;
-        let resolved = self.resolve_name(name).map_err(|e| map_err(e.into()))?;
-        self.materialize_resolved_with(resolved, budget, present, map_err)
-    }
-
-    /// Present a Series to a holder whose fallible setup can finish before it
-    /// receives the Series. A full-height cache read can then refresh its sole
-    /// writable view before publishing a snapshot of the refreshed column.
-    #[doc(hidden)]
-    pub fn materialize_series_with<T, E>(
-        &mut self,
-        name: &str,
-        budget: &mut MemoryBudget,
-        prepare: impl FnOnce() -> std::result::Result<T, E>,
-        set_series: impl FnOnce(&mut T, Series),
-        mut map_err: impl FnMut(ServiceError) -> E,
-    ) -> std::result::Result<(T, bool), E> {
-        let resolved = self.resolve_name(name).map_err(|e| map_err(e.into()))?;
-        if let ResolvedColumn::Column(name) = &resolved {
-            if self.logical_range() == (0, self.height()) {
-                let position = self.require_column_pos(name).map_err(|e| map_err(e.into()))?;
-                let mut holder = prepare()?;
-                let changed = if self.stale_computed_names().any(|stale| stale == name) {
-                    let (changed, result) = self.refresh_cached_reporting(Some(name), budget);
-                    result.map_err(|e| map_err(e.into()))?;
-                    changed
-                } else {
-                    false
-                };
-                set_series(&mut holder, self.frame.series_at(position));
-                return Ok((holder, changed));
-            }
-        }
-        let mut holder = prepare()?;
-        let (series, changed) = self.materialize_resolved_with(
-            resolved,
-            budget,
-            |live, cached, scope| live.present_series(cached, scope).map_err(ServiceError::from),
-            |error| error,
-        ).map_err(map_err)?;
-        set_series(&mut holder, series);
-        Ok((holder, changed))
-    }
-
-    #[doc(hidden)]
-    pub fn present_series(&self, cached: CachedColumn, budget: &mut MemoryBudget) -> Result<Series> {
-        match cached {
-            CachedColumn::Frame(name) => {
-                let (start, len) = self.logical_range();
-                if (start, len) == (0, self.height()) {
-                    self.frame.series(name)
-                } else {
-                    self.project(std::slice::from_ref(&name), start, start + len, budget)?.series(name)
-                }
-            }
-            CachedColumn::Detached(name, col) => self.present_detached(name, col, budget),
-        }
-    }
-
-    fn materialize_resolved_with<T, E>(
-        &mut self,
-        resolved: ResolvedColumn,
-        budget: &mut MemoryBudget,
-        present: impl FnOnce(&Self, CachedColumn, &mut MemoryBudget) -> std::result::Result<T, E>,
-        mut map_err: impl FnMut(ServiceError) -> E,
-    ) -> std::result::Result<(T, bool), E> {
-        match &resolved {
-            ResolvedColumn::Column(name) if !self.stale_computed_names().any(|stale| stale == name) => {
-                return budget.transient(|scope| present(self, CachedColumn::Frame(name.clone()), scope))
-                    .map(|out| (out, false));
-            }
-            ResolvedColumn::New { text, directive, .. } => {
-                self.check_bound_admission(directive, text).map_err(|e| map_err(e.into()))?;
-            }
-            _ => {}
-        }
-        self.with_cache_projection(
-            budget,
-            move |candidate, workspace, replaced, original, map_err| {
-                let (cached, changed) = match resolved {
-                    ResolvedColumn::Column(name) => {
-                        let (changed, result) = candidate.refresh_cached_reporting(Some(&name), workspace);
-                        result.map_err(|e| map_err(e.into()))?;
-                        (CachedColumn::Frame(name), changed)
-                    }
-                    ResolvedColumn::New { directive, storage, .. } => candidate
-                        .cache_new(&storage, &directive, IndicatorOptions::default(), workspace)
-                        .map_err(|e| map_err(e.into()))?,
-                };
-                if changed {
-                    original.admit_replaced_cache(candidate, replaced, workspace)
-                        .map_err(|e| map_err(e.into()))?;
-                }
-                present(candidate, cached, workspace).map(|out| (out, changed))
-            },
-            map_err,
-        )
-    }
-
-    /// Present a visible evaluation while its result and temporary inputs remain
-    /// funded by the caller's scope.
-    #[doc(hidden)]
-    pub fn with_evaluated_visible_in<T, E>(
+    /// Prepare a refresh change for cached column `name`, restarting from the
+    /// physical frame without expired lead rows on a windowed finite directive
+    /// when a recoverable error occurred in retained lead history.
+    pub(super) fn prepare_refresh_in(
         &self,
-        directive: &str,
-        bound: Option<&crate::Ast>,
+        name: &str,
+        budget: &mut MemoryBudget,
+    ) -> std::result::Result<Option<CacheChange>, ServiceError> {
+        match crate::frame_runtime::prepare_refresh_change(self, name, budget) {
+            Ok(change) => Ok(change),
+            Err(ServiceError::Core(err))
+                if self.window().is_some()
+                    && self.lead_rows() > 0
+                    && crate::frame_runtime::error_allows_retained_restart(&err)
+                    && self.computed.get(name).is_some_and(|meta| {
+                        !meta.reach.history.recursive()
+                            && self.logical_range().0 <= meta.reach.lookback
+                    }) =>
+            {
+                let mut probe = self.clone_untracked_in(budget)?;
+                probe.lead = None;
+                crate::frame_runtime::prepare_refresh_change(&probe, name, budget)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Install a computed directive column atomically under `name`.
+    pub fn install_computed(
+        &mut self,
+        name: &str,
+        directive: Ast,
         options: IndicatorOptions,
         budget: &mut MemoryBudget,
-        present: impl FnOnce(Column, &mut MemoryBudget) -> std::result::Result<T, E>,
-        map_err: impl FnMut(ServiceError) -> E,
-    ) -> std::result::Result<T, E> {
-        budget.transient(|scope| {
-            let col = self.evaluate_visible_in(directive, bound, options, scope).map_err(map_err)?;
-            present(col, scope)
-        })
+    ) -> std::result::Result<(), ServiceError> {
+        let mut scope = budget.scope();
+        let mut tx = FrameTransaction::begin(self, &mut scope)?;
+        let install =
+            crate::frame_runtime::prepare_install_change(tx.candidate(), &directive, options, &mut scope)?;
+        tx.stage_cache(name, CacheChange::Install(install), &mut scope)?;
+        let _ = tx.publish();
+        scope.commit();
+        Ok(())
+    }
+
+    pub fn with_series<R, E>(
+        &mut self,
+        request: &str,
+        options: Option<IndicatorOptions>,
+        budget: &mut MemoryBudget,
+        map_error: impl FnOnce(ServiceError) -> E,
+        materialize: impl FnOnce(&Series, &mut MemoryBudget) -> std::result::Result<R, E>,
+    ) -> std::result::Result<R, E> {
+        enum Failure<E> {
+            Service(ServiceError),
+            Materialize(E),
+        }
+
+        let run = || -> std::result::Result<R, Failure<E>> {
+            let resolved = self
+                .resolve_name(request)
+                .map_err(|error| Failure::Service(ServiceError::execution(error)))?;
+            if let ResolvedColumn::Column(name) = &resolved {
+                if let Some(requested) = options {
+                    self.require_cached_options(name, requested)
+                        .map_err(|error| Failure::Service(error.into()))?;
+                }
+            }
+            let effective_options = options.unwrap_or_default();
+
+            if let ResolvedColumn::Column(name) = &resolved {
+                if !self.stale_computed_names().any(|stale| stale == name) {
+                    let mut scope = budget.scope();
+                    self.admit_storage_in(&mut scope)
+                        .map_err(|e| Failure::Service(e.into()))?;
+                    let series = self
+                        .present_series(CachedColumn::Frame(name.clone()), &mut scope)
+                        .map_err(|e| Failure::Service(e.into()))?;
+                    let out = materialize(&series, &mut scope).map_err(Failure::Materialize)?;
+                    scope.commit();
+                    return Ok(out);
+                }
+                let mut scope = budget.scope();
+                let rollback = self.computed.get(name.as_str()).map(|m| {
+                    let pos = self.frame.column_pos(name);
+                    let prev_cell = pos
+                        .filter(|_| self.height() > 0)
+                        .map(|p| self.frame.columns()[p].dtype())
+                        .map(volas_core::Scalar::NA);
+                    (
+                        m.valid_rows,
+                        m.first_present,
+                        m.state.clone(),
+                        m.state_binding.clone(),
+                        m.state_before_last.clone(),
+                        m.state_before_last_binding.clone(),
+                        pos,
+                        prev_cell,
+                    )
+                });
+                if self
+                    .try_step_single_row_in_place(name, &mut scope)
+                    .map_err(Failure::Service)?
+                    .is_some()
+                {
+                    let res = self
+                        .present_series(CachedColumn::Frame(name.clone()), &mut scope)
+                        .map_err(|e| Failure::Service(e.into()))
+                        .and_then(|series| materialize(&series, &mut scope).map_err(Failure::Materialize));
+                    match res {
+                        Ok(out) => {
+                            scope.commit();
+                            return Ok(out);
+                        }
+                        Err(err) => {
+                            if let Some((vr, fp, st, sb, sbl, sblb, pos, prev_cell)) = rollback {
+                                if let (Some(p), Some(cell)) = (pos, prev_cell) {
+                                    let last_row = self.height() - 1;
+                                    if let Some(col) = self.frame.column_mut(p) {
+                                        let _ = col.try_set_scalar_in_place(last_row, cell);
+                                    }
+                                }
+                                if let Some(m) = self.computed.get_mut(name.as_str()) {
+                                    m.valid_rows = vr;
+                                    m.first_present = fp;
+                                    m.state = st;
+                                    m.state_binding = sb;
+                                    m.state_before_last = sbl;
+                                    m.state_before_last_binding = sblb;
+                                }
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+
+            let mut scope = budget.scope();
+            let mut tx = FrameTransaction::begin(self, &mut scope).map_err(Failure::Service)?;
+            let cached = match resolved {
+                ResolvedColumn::Column(name) => {
+                    if tx.candidate().is_computed(&name) {
+                        if let Some(change) =
+                            tx.candidate()
+                                .prepare_refresh_in(&name, &mut scope)
+                                .map_err(Failure::Service)?
+                        {
+                            tx.stage_cache(&name, change, &mut scope)
+                                .map_err(Failure::Service)?;
+                        }
+                    }
+                    CachedColumn::Frame(name)
+                }
+                ResolvedColumn::New {
+                    text,
+                    directive,
+                    storage,
+                } => {
+                    tx.candidate()
+                        .check_bound_admission(&directive, &text)
+                        .map_err(|e| Failure::Service(e.into()))?;
+                    let install = crate::frame_runtime::prepare_install_change(
+                        tx.candidate(),
+                        &directive,
+                        effective_options,
+                        &mut scope,
+                    )
+                    .map_err(Failure::Service)?;
+                    tx.stage_cache(&storage, CacheChange::Install(install), &mut scope)
+                        .map_err(Failure::Service)?;
+                    CachedColumn::Frame(storage)
+                }
+            };
+            let series = tx
+                .candidate()
+                .present_series(cached, &mut scope)
+                .map_err(|e| Failure::Service(e.into()))?;
+            let out = materialize(&series, &mut scope).map_err(Failure::Materialize)?;
+            let _ = tx.publish();
+            scope.commit();
+            Ok(out)
+        };
+
+        match run() {
+            Ok(output) => Ok(output),
+            Err(Failure::Service(error)) => Err(map_error(error)),
+            Err(Failure::Materialize(error)) => Err(error),
+        }
+    }
+
+    fn present_series(&self, cached: CachedColumn, budget: &mut MemoryBudget) -> Result<Series> {
+        let CachedColumn::Frame(name) = cached;
+        let (start, len) = self.logical_range();
+        if (start, len) == (0, self.height()) {
+            self.frame.series(name)
+        } else {
+            self.project(std::slice::from_ref(&name), start, start + len, budget)?
+                .series(name)
+        }
     }
 
     /// Evaluate visible rows and leave the output funded on the caller's operation scope.
@@ -323,7 +309,7 @@ impl LiveFrame {
             Some(bound) => bound,
             None => {
                 let parsed = crate::parse(directive)?;
-                owned = super::bind_live_frame(self, &parsed)?;
+                owned = super::bind_live_frame(self, &parsed).map_err(ServiceError::execution)?;
                 &owned
             }
         };
@@ -332,66 +318,99 @@ impl LiveFrame {
             self.require_cached_options(&storage, options)?;
         }
         self.check_bound_admission(bound, directive)?;
-        let mut operation = budget.scope();
-        self.admit_current_in(&mut operation)?;
-        let (col, bytes) = operation.transient(|scope| -> Result<(Column, u128)> {
-            let (start, len) = self.logical_range();
-            if self.window().is_some() {
-                crate::exec::validate_clocks(self.frame(), options, bound.node())?;
-                crate::exec::validate_visible_indicator_inputs(
-                    self.frame(), bound.node(), start..start + len, self.origin(),
+        let mut scope = budget.scope();
+        self.admit_storage_in(&mut scope)?;
+        let (start, len) = self.logical_range();
+        if self.window().is_some() {
+            crate::exec::validate_clocks(self.frame(), options, bound.node())
+                .map_err(ServiceError::execution)?;
+            crate::exec::validate_visible_indicator_inputs(
+                self.frame(),
+                bound.node(),
+                start..start + len,
+                self.origin(),
+            )
+            .map_err(ServiceError::execution)?;
+        }
+        let combined = if self.window().is_some() && self.lead_rows() > 0 {
+            Some(super::lead::lead_frame_in(self, &mut scope)?)
+        } else {
+            None
+        };
+        let (df, eval_origin) = match &combined {
+            Some(df) => (df, self.retained_start()),
+            None => (self.frame(), self.origin()),
+        };
+        let eval_frame = Frame::new(df)
+            .with_origin(eval_origin)
+            .with_source(Some(self.source_view()))
+            .with_options(options);
+        let full = match crate::exec::execute_frame_in(eval_frame, bound, &mut scope) {
+            Ok(col) => col,
+            Err(err)
+                if self.window().is_some()
+                    && crate::frame_runtime::error_allows_retained_restart(&err) =>
+            {
+                let reach = crate::lookback::reach(bound);
+                let restart_rel = start.saturating_sub(reach.lookback);
+                if reach.history.recursive()
+                    || (restart_rel == 0 && self.lead_rows() == 0)
+                    || restart_rel >= self.height()
+                {
+                    return Err(ServiceError::execution(err));
+                }
+                let sliced = self.frame().slice_rows_in_budget(
+                    restart_rel,
+                    self.height(),
+                    volas_core::SliceMode::ReadOnly,
+                    &mut scope,
                 )?;
+                let restart_origin = self.origin() + restart_rel;
+                let restart_frame = Frame::new(&sliced)
+                    .with_origin(restart_origin)
+                    .with_source(Some(self.source_view()))
+                    .with_options(options);
+                let sub = crate::exec::execute_frame_in(restart_frame, bound, &mut scope)
+                    .map_err(ServiceError::execution)?;
+                let visible_offset = start - restart_rel;
+                let result = if visible_offset == 0 && len == sub.len() {
+                    sub
+                } else {
+                    crate::exec::slice_operand(&sub, visible_offset, visible_offset + len, &mut scope)?
+                };
+                scope.commit();
+                return Ok(result);
             }
-            let (lead, offset) = self.visible_execution_input(bound, options, scope)?;
-            let input = lead.as_ref().unwrap_or(self);
-            let visible = start + self.origin() - input.origin();
-            let slice = if offset == 0 {
-                None
-            } else {
-                let workspace = scope.workspace("visible directive inputs");
-                Some(input.frame().slice_data_for_execution(offset, input.height(), &workspace, 0)?)
-            };
-            let (data, bytes) = slice.as_ref().map_or((input.frame(), 0), |(data, bytes)| (data, *bytes));
-            scope.charge_persistent(data.height(), bytes, "visible directive inputs")?;
-            let mut output = scope.scope();
-            let col = crate::frame_runtime::execute_at_in(input, data, offset, bound, options, 0, &mut output)?;
-            let mut output_bytes = output.added_bytes();
-            if output_bytes == 0 && (bytes != 0 || lead.is_some()) {
-                output_bytes = col.allocated_bytes();
-            }
-            let start = visible - offset;
-            if start == 0 && len == col.len() {
-                return Ok((col, output_bytes));
-            }
-            let workspace = output.workspace("visible directive output");
-            let result = crate::exec::slice_operand(&col, start, start + len, &workspace)?;
-            let bytes = result.allocated_bytes();
-            Ok((result, bytes))
-        })?;
-        operation.charge_persistent(col.len(), bytes, "visible directive output")?;
-        operation.commit();
-        Ok(col)
+            Err(err) => return Err(ServiceError::execution(err)),
+        };
+        let visible_offset = (self.origin() + start) - eval_origin;
+        let result = if visible_offset == 0 && len == full.len() {
+            full
+        } else {
+            crate::exec::slice_operand(&full, visible_offset, visible_offset + len, &mut scope)?
+        };
+        scope.commit();
+        Ok(result)
     }
 
     /// Resolve, validate (including bounded-window admission), compute, cache, refresh,
     /// and project a list of column/directive names over this frame's logical row range.
-    /// Returns `(projected_frame, mutated)`.
-    #[doc(hidden)]
-    pub fn project_columns(
+    pub(super) fn materialize_projection(
         &mut self,
         list: &[String],
         options: Option<IndicatorOptions>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<(DataFrame, bool), ServiceError> {
         let mut scope = budget.scope();
-        let count = list.len();
-        scope.charge_persistent(count, count as u128 * size_of::<ResolvedColumn>() as u128,
-            "resolved projection columns")?;
-        let mut resolved = volas_core::reserve_rows(count, "resolved projection columns")?;
+        let workspace = scope.workspace("resolved projection columns");
+        let mut resolved = workspace.vec::<ResolvedColumn>(list.len())?;
         for name in list {
-            resolved.push(self.resolve_name_with(name, |name| retain_projection_name(name, &mut scope))?);
+            let entry = self
+                .resolve_name(name)
+                .map_err(ServiceError::execution)?;
+            resolved.try_push(entry, &workspace)?;
         }
-        for entry in &resolved {
+        for entry in resolved.as_slice() {
             if let ResolvedColumn::New {
                 text, directive, ..
             } = entry
@@ -399,155 +418,74 @@ impl LiveFrame {
                 self.check_bound_admission(directive, text)?;
             }
         }
-        if let Some(options) = options {
-            for entry in &resolved {
+        if let Some(requested) = options {
+            for entry in resolved.as_slice() {
                 if let ResolvedColumn::Column(name) = entry {
-                    self.require_cached_options(name, options)?;
+                    self.require_cached_options(name, requested)?;
                 }
             }
         }
-        let options = options.unwrap_or_default();
-        scope.charge_persistent(count, count as u128 * size_of::<String>() as u128, "projection names")?;
-        let mut names = volas_core::reserve_rows(count, "projection names")?;
-        for entry in &resolved {
+        let effective_options = options.unwrap_or_default();
+        let mut names = workspace.vec::<String>(list.len())?;
+        for entry in resolved.as_slice() {
             let name = match entry {
                 ResolvedColumn::Column(name) | ResolvedColumn::New { storage: name, .. } => name,
             };
-            names.push(retain_projection_name(Cow::Borrowed(name), &mut scope)?);
+            names.try_push(name.clone(), &workspace)?;
         }
-        scope.mark_transient();
-        namespace::validate_data_names(names.iter().map(String::as_str))?;
-        let changes_cache = resolved.iter().any(|entry| matches!(entry, ResolvedColumn::New { .. }))
-            || self.stale_computed_names().any(|stale| names.iter().any(|name| name == stale));
+        namespace::validate_data_names(names.as_slice().iter().map(String::as_str))?;
+        let changes_cache = resolved
+            .as_slice()
+            .iter()
+            .any(|entry| matches!(entry, ResolvedColumn::New { .. }))
+            || self
+                .stale_computed_names()
+                .any(|stale| names.as_slice().iter().any(|name| name == stale));
         let (start, len) = self.logical_range();
         if !changes_cache {
-            let projected = self.project(&names, start, start + len, &mut scope)?;
+            let projected = self.project(names.as_slice(), start, start + len, &mut scope)?;
             drop(names);
             drop(resolved);
             scope.commit();
             return Ok((projected, false));
         }
-        let result = self.with_cache_projection(
-            &mut scope,
-            |candidate, workspace, replaced, original, _| {
-                let mut mutated = false;
-                for entry in resolved {
-                    if let ResolvedColumn::New { directive, storage, .. } = entry {
-                        let (_, changed) = candidate.cache_new(&storage, &directive, options, workspace)?;
-                        if changed {
-                            original.admit_replaced_cache(candidate, replaced, workspace)?;
-                            mutated = true;
-                        }
-                    }
+
+        let mut tx = FrameTransaction::begin(self, &mut scope)?;
+        let (resolved_vec, _owner) = resolved.into_parts();
+        for entry in resolved_vec {
+            if let ResolvedColumn::New {
+                directive, storage, ..
+            } = entry
+            {
+                let install = crate::frame_runtime::prepare_install_change(
+                    tx.candidate(),
+                    &directive,
+                    effective_options,
+                    &mut scope,
+                )?;
+                if namespace::identity_owner(tx.candidate(), &storage).is_none() {
+                    tx.stage_cache(&storage, CacheChange::Install(install), &mut scope)?;
                 }
-                for name in &names {
-                    let (published, result) = candidate.refresh_cached_reporting(Some(name), workspace);
-                    result?;
-                    if published {
-                        original.admit_replaced_cache(candidate, replaced, workspace)?;
-                        mutated = true;
-                    }
+            }
+        }
+        for name in names.as_slice() {
+            if tx.candidate().is_computed(name) {
+                if let Some(change) = tx.candidate().prepare_refresh_in(name, &mut scope)? {
+                    tx.stage_cache(name, change, &mut scope)?;
                 }
-                let projected = candidate.frame.project_in_budget(&names, start, start + len, workspace)?;
-                Ok((projected, mutated))
-            },
-            |error| error,
-        )?;
+            }
+        }
+        let projected =
+            tx.candidate()
+                .frame
+                .project_in_budget(names.as_slice(), start, start + len, &mut scope)?;
+        let outcome = tx.publish();
         drop(names);
         scope.commit();
-        Ok(result)
-    }
-
-    fn with_cache_projection<T, E, M>(
-        &mut self,
-        budget: &mut MemoryBudget,
-        run: impl FnOnce(
-            &mut Self,
-            &mut MemoryBudget,
-            &mut volas_core::materialization::MemoryReservation,
-            &Self,
-            &mut M,
-        ) -> std::result::Result<(T, bool), E>,
-        mut map_err: M,
-    ) -> std::result::Result<(T, bool), E>
-    where
-        M: FnMut(ServiceError) -> E,
-    {
-        let role = "live column projection";
-        let covered = self.reservation.covered_bytes(budget);
-        let peak = covered + budget.remaining();
-        let stage = self.reservation.stage_growth(budget, self.height(), peak, role)
-            .map_err(|e| map_err(e.into()))?;
-        let mut workspace = stage.mutation_budget(budget, 0);
-        let (mut candidate, ()) = self.stage_mutation_in(&mut workspace, |_, _| Ok(()))
-            .map_err(|e| map_err(e.into()))?;
-        let mut replaced = volas_core::materialization::MemoryReservation::untracked();
-        let (out, mutated) = run(&mut candidate, &mut workspace, &mut replaced, self, &mut map_err)?;
-        if mutated {
-            self.commit_staged_candidate(candidate, Some((stage, &mut workspace)), budget)
-                .map_err(|e| map_err(e.into()))?;
-        }
-        Ok((out, mutated))
-    }
-
-    fn admit_replaced_cache(
-        &self,
-        candidate: &Self,
-        replaced: &mut volas_core::materialization::MemoryReservation,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        let bytes = self.projection_old_bytes(candidate, budget)?;
-        replaced.try_resize(budget, candidate.height(), bytes, "live column projection")
-    }
-
-    /// Source allocations that the unpublished candidate has replaced remain
-    /// alive until the snapshot and the new holder can be published together.
-    fn projection_old_bytes(&self, candidate: &Self, budget: &mut MemoryBudget) -> Result<u128> {
-        let old_columns = self.frame.columns().iter()
-            .chain(self.lead.iter().flat_map(super::lead::Lead::columns));
-        let current_columns = || candidate.frame.columns().iter()
-            .chain(candidate.lead.iter().flat_map(super::lead::Lead::columns));
-        let index = Some(self.frame.index().as_ref());
-        let old_data = DataFrame::allocated_storage_bytes_in_budget(
-            old_columns.chain(current_columns()), index, budget,
-        )?.saturating_sub(DataFrame::allocated_storage_bytes_in_budget(current_columns(), index, budget)?);
-        self.computed.iter().try_fold(old_data, |bytes, (name, old)| {
-            let old_state = match candidate.computed.get(name) {
-                Some(current) => old.retained_with(current, budget)?.saturating_sub(current.retained_bytes(budget)?),
-                None => old.retained_bytes(budget)?,
-            };
-            Ok(bytes.saturating_add(old_state))
-        })
-    }
-
-    /// Wrap a detached column computation into a [`Series`] over this frame's logical row range.
-    #[doc(hidden)]
-    pub fn present_detached(&self, name: String, col: Column, budget: &mut MemoryBudget) -> Result<Series> {
-        let (data, index) = match self.window() {
-            Some(_) => {
-                let (start, len) = self.logical_range();
-                let end = start + len;
-                budget.transient(|scope| {
-                    let mut plan = volas_core::MaterializationPlan::new("detached directive series", len);
-                    let flags = (volas_core::SharingMode::Owned, volas_core::Lifetime::Persistent);
-                    let values = plan.push(col.slice_buffer_kind(start, end, 0), flags.0, flags.1);
-                    let index = self.frame.index();
-                    let labels = plan.push(index.slice_buffer_kind(start, end), flags.0, flags.1);
-                    scope.charge_persistent(col.len(), col.allocated_bytes(), "detached directive values")?;
-                    let mut admitted = plan.admit(scope)?;
-                    let col = col.slice_admitted(start, end, &mut admitted, values)?;
-                    let index = index.try_slice_admitted(start, end, &mut admitted, labels)?;
-                    admitted.finish();
-                    Ok::<_, VolasError>((col, volas_core::index::SharedIndex::try_new(index)?))
-                })?
-            }
-            None => (col, self.frame.index().clone()),
-        };
-        Series::new(Some(name), data, index)
+        Ok((projected, outcome.changed))
     }
 
     /// Compact the physical head once row count reaches the window's drop bound.
-    /// Returns whether compaction ran.
     #[doc(hidden)]
     pub fn maybe_compact_in(&mut self, budget: &mut MemoryBudget) -> Result<bool> {
         let Some(w) = self.window() else {
@@ -560,105 +498,201 @@ impl LiveFrame {
         Ok(false)
     }
 
-    /// Stage a [`FormingBar::follow`] transition from this frame's current forming row
-    /// to `after` (or `empty_next`), leaving the caller's state untouched on error.
-    pub(crate) fn stage_tf_follow(
-        &self,
-        tfs: &FormingBar,
-        after: Option<&DataFrame>,
-        empty_next: Option<&DataFrame>,
+    pub fn with_forming_bar(
+        frame: DataFrame,
+        forming: FormingBar,
         budget: &mut MemoryBudget,
-    ) -> Result<FormingBar> {
-        budget.transient(|scope| {
-            let before = self.height().checked_sub(1).map(|last| {
-                self.data_slice_in_budget(last, last + 1, scope)
-            }).transpose()?;
-            let mut staged = tfs.try_clone(scope)?;
-            staged.follow(before.as_ref(), after, empty_next, scope)?;
-            Ok(staged)
-        })
+    ) -> std::result::Result<Self, ServiceError> {
+        let mut scope = budget.scope();
+        let mut live = Self::new_in(frame, &mut scope)?;
+        let workspace = scope.workspace("forming state validation");
+        let mut record = workspace.vec(0)?;
+        forming.encode_state(&mut record, &workspace)?;
+        live.forming = Some(Box::new(FormingBar::restore(live.frame(), record.as_slice(), &mut scope)?));
+        scope.commit();
+        Ok(live)
     }
 
-    /// Fold incoming fine bars into a time-frame [`LiveFrame`] atomically.
-    pub(crate) fn fold_append_in(
+    pub fn attach_forming_bar(
         &mut self,
-        tf: &mut FormingBar,
-        fine: &DataFrame,
+        interval: TimeFrame,
+        spec: AggSpec,
         budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        self.check_data_rows(fine)?;
-        let target_tz = match self.frame.index().kind() {
-            IndexKind::Datetime(_, tz) => tz.clone(),
-            _ => fine.index().tz(),
-        };
-        let target_index_name = self.frame.index().name().map(str::to_owned);
-        tf.fold_batch_into(
-            self,
-            fine,
-            &target_tz,
-            target_index_name.as_deref(),
-            budget,
-            |inner, name, value| inner.check_history_integer(name, value),
-            |inner, rows, replaces_forming, b| {
-                if rows.height() > 0 {
-                    inner.append_folded(rows, replaces_forming, b)?;
+    ) -> std::result::Result<(), ServiceError> {
+        let mut scope = budget.scope();
+        self.admit_storage_in(&mut scope)?;
+        let data = self.data_frame_in(&mut scope)?;
+        let forming = FormingBar::seeded(interval, spec, &data, &mut scope)?;
+        let mut typed_frame = None;
+        if self.height() == 0 {
+            let needs_retype = self
+                .frame
+                .names()
+                .iter()
+                .zip(self.frame.columns())
+                .any(|(name, col)| {
+                    !self.is_computed(name)
+                        && forming.spec().op_for(name).result_dtype(col.dtype()) != col.dtype()
+                });
+            if needs_retype {
+                let mut cloned = self.frame.try_clone_in_budget(&mut scope)?;
+                for pos in 0..cloned.width() {
+                    let name = &self.frame.names()[pos];
+                    if self.is_computed(name) {
+                        continue;
+                    }
+                    let col = &self.frame.columns()[pos];
+                    let target = forming.spec().op_for(name).result_dtype(col.dtype());
+                    if target != col.dtype() {
+                        let empty =
+                            col.astype_in_budget(CastTarget::DType(target), &mut scope)?;
+                        cloned.replace_column_at(pos, empty)?;
+                    }
                 }
-                Ok(())
-            },
-            |e| e,
-        )
+                typed_frame = Some(cloned);
+            }
+        }
+        drop(data);
+        if let Some(frame) = typed_frame {
+            self.frame = frame;
+        }
+        self.forming = Some(Box::new(forming));
+        scope.commit();
+        Ok(())
     }
 
-    /// Append (or fold, when `tf` is `Some`) `rows` onto this frame. Warm-up observation
-    /// and drop-bound compaction are owned by [`LiveFrame::append_rows`] / [`LiveFrame::append_folded`].
-    /// Returns whether the frame was mutated.
-    #[doc(hidden)]
-    pub fn append_rows_with_tf(
+    pub fn forming_bar(&self) -> Option<&FormingBar> {
+        self.forming.as_deref()
+    }
+
+    pub fn append_rows(
         &mut self,
         rows: &DataFrame,
-        tf: Option<&mut FormingBar>,
         budget: &mut MemoryBudget,
-    ) -> Result<bool> {
-        if let Some(tf) = tf {
-            self.fold_append_in(tf, rows, budget)?;
-        } else {
-            self.append_rows(rows, budget)?;
+    ) -> std::result::Result<(), ServiceError> {
+        self.check_data_rows(rows)?;
+        let Some(mut forming) = self.forming.take() else {
+            return self
+                .append_physical_rows(rows, budget)
+                .map_err(|error| self.append_error(error));
+        };
+        let tz = match self.frame.index().kind() {
+            IndexKind::Datetime(_, tz) => tz.clone(),
+            _ => rows.index().tz(),
+        };
+        let index_name = self.frame.index().name().map(str::to_owned);
+        let mut scope = budget.scope();
+        let result = (|| {
+            let transition = forming.prepare(
+                FormingEdit::Append {
+                    fine: rows,
+                    tz: &tz,
+                    index_name: index_name.as_deref(),
+                },
+                |name, value| self.check_history_integer(name, value),
+                &mut scope,
+            )?;
+            if let Some(folded) = transition.rows() {
+                self.append_physical_folded(folded, transition.replaces_last(), &mut scope)
+                    .map_err(|error| self.append_error(error))?;
+            }
+            transition.land();
+            Ok(())
+        })();
+        self.forming = Some(forming);
+        if result.is_ok() {
+            scope.commit();
         }
-        Ok(rows.height() != 0)
+        result
     }
 
-    /// Validate whether a column assignment introducing `introduced` column names (and
-    /// possibly adding rows to an empty frame) is permitted.
-    #[doc(hidden)]
+    pub fn append_folded(
+        &mut self,
+        rows: &DataFrame,
+        replace_last: bool,
+        budget: &mut MemoryBudget,
+    ) -> std::result::Result<(), ServiceError> {
+        self.check_data_rows(rows)?;
+        if self.forming.is_none() {
+            return self
+                .append_physical_folded(rows, replace_last, budget)
+                .map_err(|error| self.append_error(error));
+        }
+        if rows.height() == 0 {
+            return Ok(());
+        }
+        let forming_label = self
+            .height()
+            .checked_sub(1)
+            .map(|last| self.frame.index().label_at(last));
+        if forming_label.is_some()
+            && (forming_label == Some(rows.index().label_at(0))) != replace_last
+        {
+            return Err(VolasError::Index(
+                "folded append does not match the forming row label and replacement mode".into(),
+            )
+            .into());
+        }
+        let mut scope = budget.scope();
+        let mut tx = FrameTransaction::begin(self, &mut scope)?;
+        let append_res = tx
+            .candidate_mut()
+            .append_physical_folded(rows, replace_last, &mut scope);
+        if let Err(error) = append_res {
+            return Err(tx.target().append_error(error));
+        }
+        tx.candidate_mut().forming = if rows.height() == 1 && replace_last && forming_label.is_some()
+        {
+            tx.target().follow_forming(tx.candidate(), &mut scope)?.map(Box::new)
+        } else {
+            let data = tx.candidate().data_frame_in(&mut scope)?;
+            let forming = tx.target().forming.as_ref().expect("forming bar checked");
+            Some(Box::new(forming.reseeded(&data, &mut scope)?))
+        };
+        let _ = tx.publish();
+        scope.commit();
+        Ok(())
+    }
+
+    fn append_error(&self, error: VolasError) -> ServiceError {
+        let margin_start = self
+            .window()
+            .map_or(0, |w| self.frame.height().saturating_sub(w.window_and_margin()));
+        match error {
+            VolasError::DuplicateIndexLabel { label, position }
+                if (margin_start..self.logical_range().0).contains(&position) =>
+            {
+                ServiceError::Conflict(LiveConflict::RetainedLabel { label })
+            }
+            error => ServiceError::Core(error),
+        }
+    }
+
     pub fn admit_assignment(
         &self,
         introduced: &[&str],
         adds_rows: bool,
-        has_tf: bool,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), ServiceError> {
         if adds_rows
-            && (has_tf
+            && (self.forming.is_some()
                 || (self.window().is_some()
                     && !matches!(self.frame.index().kind(), IndexKind::Range { .. })))
         {
             return Err(VolasError::Value(
                 "cannot add rows by assigning a column to this empty frame; append rows with a matching index"
                     .into(),
-            ));
+            )
+            .into());
         }
         namespace::check_introduced_columns(self, introduced)
     }
 
-    /// Atomically assign a whole column (visible rows on a bounded frame) with optional
-    /// [`FormingBar`] follow, declaration pruning, warm-up observation, and compaction.
-    #[doc(hidden)]
-    pub fn assign_column_with_tf(
+    pub fn assign_column(
         &mut self,
         name: &str,
         values: Column,
-        tf: Option<&mut Box<FormingBar>>,
         budget: &mut MemoryBudget,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), ServiceError> {
         let converts_cached_column = self.is_computed(name);
         let names = [name];
         let introduced = if converts_cached_column || !self.frame.has_column(name) {
@@ -666,117 +700,143 @@ impl LiveFrame {
         } else {
             &[]
         };
-        let adds_rows =
-            self.frame.height() == 0 && self.frame.width() == 0 && !values.is_empty();
-        self.admit_assignment(introduced, adds_rows, tf.is_some())?;
-        let (next, staged_tf) = self.stage_mutation_in(budget, |next, scope| {
-            let (col, protected_rows) = scope.transient(|prepare| next.prepare_whole_column_in(name, values, prepare))?;
-            next.stage_data_column_in(name, col, protected_rows, scope)?;
-            if converts_cached_column {
-                next.prune_window_declarations();
+        let adds_rows = self.height() == 0 && self.width() == 0 && !values.is_empty();
+        self.admit_assignment(introduced, adds_rows)?;
+        let mut scope = budget.scope();
+        let mut tx = FrameTransaction::begin(self, &mut scope)?;
+        let (col, protected_rows) = tx
+            .candidate()
+            .prepare_whole_column_in(name, values, &mut scope)?;
+        tx.candidate_mut()
+            .stage_data_column_in(name, col, protected_rows, &mut scope)?;
+        tx.candidate_mut().prune_window_declarations();
+        tx.candidate_mut().observe_warmup(&mut scope);
+        if adds_rows {
+            if let Some(keep) = tx
+                .candidate()
+                .window()
+                .and_then(|window| window.compaction_keep(tx.candidate().height()))
+            {
+                tx.candidate_mut().compact_to(keep, &mut scope)?;
             }
-            next.observe_warmup(scope);
-            if adds_rows {
-                if let Some(keep) = next.window().and_then(|w| w.compaction_keep(next.height())) {
-                    next.compact_to_untracked(keep, scope)?;
-                }
-            }
-            let staged_tf = match tf.as_deref() {
-                Some(tfs) => {
-                    let after = next
-                        .frame
-                        .height()
-                        .checked_sub(1)
-                        .map(|last| next.data_slice_in_budget(last, last + 1, scope))
-                        .transpose()?;
-                    let empty_next = if next.frame.height() == 0 {
-                        Some(next.data_slice_in_budget(0, 0, scope)?)
-                    } else {
-                        None
-                    };
-                    Some(self.stage_tf_follow(
-                        tfs,
-                        after.as_ref(),
-                        empty_next.as_ref(),
-                        scope,
-                    )?)
-                }
-                None => None,
-            };
-            Ok(staged_tf)
-        })?;
-        self.commit_staged_candidate(next, None, budget)?;
-        if let (Some(tfs), Some(staged)) = (tf, staged_tf) {
-            **tfs = staged;
         }
+        let followed = tx.target().follow_forming(tx.candidate(), &mut scope)?;
+        tx.candidate_mut().forming = followed.map(Box::new);
+        let _ = tx.publish();
+        scope.commit();
         Ok(())
     }
 
-    /// Atomically apply cell writes (in visible-row coordinates) with optional
-    /// [`FormingBar`] follow, declaration pruning, and warm-up observation.
-    /// Returns whether any row was written.
-    #[doc(hidden)]
-    pub fn write_cells_with_tf(
-        &mut self,
-        writes: Vec<(usize, Vec<usize>, Column)>,
-        tf: Option<&mut Box<FormingBar>>,
+    fn follow_forming(
+        &self,
+        next: &Self,
         budget: &mut MemoryBudget,
-    ) -> Result<bool> {
-        let mut operation = budget.scope();
-        let count = writes.len();
-        operation.charge_persistent(count, count as u128 * (size_of::<CellWrite>() + size_of::<&str>()) as u128,
-            "visible cell write directory")?;
-        let budget = &mut *operation;
-        let start = self.logical_range().0;
-        let mut introduced = volas_core::reserve_rows(count, "visible cell write names")?;
-        let mut has_rows = false;
-        let mut translated = volas_core::reserve_rows(count, "visible cell writes")?;
-        for (col, mut rows, values) in writes {
-            let name = self.frame.names().get(col).ok_or_else(|| {
-                VolasError::Shape(format!("cell write column {col} is outside the frame"))
-            })?;
-            if !rows.is_empty() {
-                has_rows = true;
-                if self.is_computed(name) {
-                    introduced.push(name.as_str());
-                }
-                if start != 0 {
-                    for r in &mut rows {
-                        *r = r.checked_add(start).ok_or_else(|| {
-                            VolasError::Shape("cell write row is outside the frame".into())
-                        })?;
-                    }
-                }
-            }
-            translated.push(CellWrite { col, rows, values });
-        }
-        self.admit_assignment(&introduced, false, tf.is_some())?;
-        let converts_cached_columns = !introduced.is_empty();
-        if let Some(tfs) = tf {
-            let staged = self.apply_prepared_cell_writes(translated, budget, |live, writes, scope| {
-                let last = live.height().checked_sub(1);
-                if last.is_some_and(|row| !live.may_change_data_row(writes, row)) {
-                    return Ok(None);
-                }
-                scope.transient(|scope| {
-                    let after = last
-                        .map(|last| live.preview_prepared_row(writes, last, scope))
-                        .transpose()?;
-                    live.stage_tf_follow(tfs, after.as_ref(), None, scope).map(Some)
-                })
-            })?;
-            if let Some(staged) = staged {
-                **tfs = staged;
-            }
+    ) -> std::result::Result<Option<FormingBar>, ServiceError> {
+        let Some(forming) = self.forming.as_ref() else {
+            return Ok(None);
+        };
+        let mut scope = budget.scope();
+        let before = self
+            .height()
+            .checked_sub(1)
+            .map(|row| self.data_slice_in_budget(row, row + 1, &mut scope))
+            .transpose()?;
+        let after = next
+            .height()
+            .checked_sub(1)
+            .map(|row| next.data_slice_in_budget(row, row + 1, &mut scope))
+            .transpose()?;
+        let empty_next = if next.height() == 0 {
+            Some(next.data_slice_in_budget(0, 0, &mut scope)?)
         } else {
-            self.apply_cell_writes(translated, budget)?;
+            None
+        };
+        let mut next_forming = forming.try_clone(&mut scope)?;
+        next_forming
+            .prepare(
+                FormingEdit::Follow {
+                    before: before.as_ref(),
+                    after: after.as_ref(),
+                    empty_next: empty_next.as_ref(),
+                },
+                |name, value| next.check_history_integer(name, value),
+                &mut scope,
+            )?
+            .land();
+        scope.commit();
+        Ok(Some(next_forming))
+    }
+
+    pub fn clear_forming_bar(&mut self) {
+        self.forming = None;
+    }
+
+    pub fn write_cells(
+        &mut self,
+        writes: &[CellWrite],
+        budget: &mut MemoryBudget,
+    ) -> std::result::Result<(), ServiceError> {
+        let (start, len) = self.logical_range();
+        let mut scope = budget.scope();
+        let workspace = scope.workspace("visible cell writes");
+        let mut introduced = workspace.vec(writes.len())?;
+        let mut physical = workspace.vec(writes.len())?;
+        let mut positions = workspace.vec(writes.len())?;
+        for write in writes {
+            let name = self.frame.names().get(write.col).ok_or_else(|| {
+                VolasError::Shape(format!("cell write column {} is outside the frame", write.col))
+            })?;
+            if write.rows.is_empty() {
+                continue;
+            }
+            if self.is_computed(name) && !introduced.as_slice().contains(&name.as_str()) {
+                introduced.try_push(name.as_str(), &workspace)?;
+            }
+            let mut rows = workspace.vec(write.rows.len())?;
+            for &row in &write.rows {
+                volas_core::bounds::check_pos(row, len, "row")?;
+                rows.try_push(start + row, &workspace)?;
+            }
+            let (rows, owner) = rows.into_parts();
+            positions.try_push(owner, &workspace)?;
+            physical.try_push(
+                CellWrite {
+                    col: write.col,
+                    rows,
+                    values: write.values.clone(),
+                },
+                &workspace,
+            )?;
         }
-        if converts_cached_columns {
-            self.prune_window_declarations();
+        self.admit_assignment(introduced.as_slice(), false)?;
+        if physical.is_empty() {
+            return Ok(());
         }
-        if has_rows {
-            self.observe_warmup(budget);
+        let (physical, _directory) = physical.into_parts();
+        let had_introduced = !introduced.is_empty();
+        drop(introduced);
+        let follows = self.forming.is_some()
+            && (had_introduced
+                || self
+                    .height()
+                    .checked_sub(1)
+                    .is_some_and(|row| self.may_change_data_row(&physical, row)));
+        if !follows && self.window.is_none() {
+            self.apply_cell_writes(&physical, &mut scope)?;
+            scope.commit();
+            return Ok(());
         }
-        Ok(has_rows)
+        let mut tx = FrameTransaction::begin(self, &mut scope)?;
+        tx.candidate_mut()
+            .apply_cell_writes(&physical, &mut scope)?;
+        tx.candidate_mut().prune_window_declarations();
+        tx.candidate_mut().observe_warmup(&mut scope);
+        if follows {
+            let followed = tx.target().follow_forming(tx.candidate(), &mut scope)?;
+            tx.candidate_mut().forming = followed.map(Box::new);
+        }
+        let _ = tx.publish();
+        scope.commit();
+        Ok(())
     }
 }

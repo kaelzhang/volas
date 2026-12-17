@@ -5,8 +5,8 @@
 use std::ops::Div;
 
 use super::{validate_alpha, validate_pair};
-use crate::missing::{KernelRow, ObservationPlan, WindowClass, is_nan};
-use volas_core::ValidityBuilder;
+use crate::missing::{KernelRow, ObservationPlan, is_nan};
+use volas_core::missing::{CellFact, JointCellFact, joint_cell_fact};
 use crate::Clock;
 use volas_numeric::exact::{Center, Compensated, StepWeights};
 use volas_numeric::ieee::{is_ordinary, two_sum};
@@ -551,16 +551,16 @@ impl EwmMetric {
 pub(super) fn evaluate(
     x: &[f64], y: &[f64], rows: &ObservationPlan,
     alpha: f64, adjust: bool, clock: Clock, minimum: usize, metric: EwmMetric,
-    out: &mut [f64], validity: &mut ValidityBuilder,
+    out: &mut [f64], validity: &mut crate::column_kernel::AdmittedValidity,
 ) -> volas_core::Result<()> {
     let paired = metric.paired();
     let finite = (0..x.len()).find(|&row| match rows.row(row) {
         KernelRow::Gap => false,
         KernelRow::NaN => true,
         KernelRow::Value => matches!(
-            WindowClass::joint([x[row], if paired { y[row] } else { x[row] }]
-                .map(|value| WindowClass::value(Some(value)))),
-            WindowClass::Positive | WindowClass::Negative | WindowClass::Mixed
+            joint_cell_fact([x[row], if paired { y[row] } else { x[row] }]
+                .map(|value| CellFact::of_f64(Some(value)))),
+            JointCellFact::PositiveInfinity | JointCellFact::NegativeInfinity | JointCellFact::MixedInfinity
         ),
     }).unwrap_or(x.len());
     let observations = clock == Clock::Observations;
@@ -600,7 +600,7 @@ pub(super) fn evaluate(
         }
         let result = super::classify::float_special(count, false, has_nan, options, mathematical)?;
         if let Some(Some(value)) = result { *slot = value; }
-        validity.extend([result != Some(None)]);
+        validity.push(result != Some(None));
     }
     Ok(())
 }

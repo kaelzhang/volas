@@ -10,7 +10,7 @@ def test_frame_and_series_windows_use_the_same_admission(host_cap_library):
     code, stdout, stderr, peak, killed = run_capped("""
         import numpy as np
         import pyarrow as pa
-        from test.test_arrow_import_budget import _stream_directory_bytes
+        from test.test_arrow_import_budget import _find_exact_cap, _stream_directory_bytes
 
         table = pa.table({"narrow": pa.array([None, 2, 5, None, 9], type=pa.int32()),
                           "wide": pa.array([1.0, None, 4.0, 8.0, 16.0])})
@@ -31,7 +31,13 @@ def test_frame_and_series_windows_use_the_same_admission(host_cap_library):
 
         n = cap // 16
         values = np.arange(n, dtype=np.float64)
-        large = volas.DataFrame.from_arrow(pa.table({"x": values}), copy=False, max_bytes=_stream_directory_bytes(1))
+        probe_table = pa.table({"x": np.array([0.0], dtype=np.float64)})
+        overhead = _find_exact_cap(
+            lambda limit: volas.DataFrame.from_arrow(probe_table, copy=False, max_bytes=limit),
+            _stream_directory_bytes(1) + 2048,
+        )
+        assert _stream_directory_bytes(1) <= overhead <= _stream_directory_bytes(1) + 512, overhead
+        large = volas.DataFrame.from_arrow(pa.table({"x": values}), copy=False, max_bytes=overhead)
         for owner in (large, large["x"]):
             for operation in (owner.rolling(n, min_periods=1, center=True).mean,
                               owner.expanding().median):

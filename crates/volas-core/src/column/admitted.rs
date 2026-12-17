@@ -67,6 +67,9 @@ impl Column {
         let out = kernel(self)?;
         admitted.record_output_beside(0, self, operand, &out);
         admitted.finish();
+        if !scope.is_ephemeral() {
+            out.admit_new_storage_in(self, operand, &mut scope)?;
+        }
         scope.commit();
         Ok(out)
     }
@@ -140,7 +143,7 @@ impl Column {
     /// [`unary_in_budget`](Self::unary_in_budget) against the host's physical memory.
     #[doc(hidden)]
     pub fn unary(&self, op: UnaryOp) -> Result<Column> {
-        self.unary_in_budget(op, &mut MemoryBudget::host_default())
+        self.unary_in_budget(op, &mut MemoryBudget::ephemeral_host())
     }
 
     /// Element-wise arithmetic with `rhs` after admitting the output and every
@@ -232,14 +235,14 @@ impl Column {
     /// lengths are a [`VolasError::Shape`] error. Admitted against the host.
     #[doc(hidden)]
     pub fn binary<'a>(&self, rhs: impl Into<Operand<'a>>, op: BinOp) -> Result<Column> {
-        self.arith_in_budget(rhs.into(), ArithOp::Bin(op), &mut MemoryBudget::host_default())
+        self.arith_in_budget(rhs.into(), ArithOp::Bin(op), &mut MemoryBudget::ephemeral_host())
     }
 
     /// True division `self / rhs` (pandas `/`): always float. `bool / bool` is
     /// an error, matching pandas (division is not defined on bool).
     #[doc(hidden)]
     pub fn div<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<Column> {
-        self.arith_in_budget(rhs.into(), ArithOp::Div, &mut MemoryBudget::host_default())
+        self.arith_in_budget(rhs.into(), ArithOp::Div, &mut MemoryBudget::ephemeral_host())
     }
 
     /// Floor division `self // rhs` (pandas `//`), dtype-preserving like pandas:
@@ -250,13 +253,13 @@ impl Column {
     /// true division.
     #[doc(hidden)]
     pub fn floordiv<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<Column> {
-        self.arith_in_budget(rhs.into(), ArithOp::FloorDiv, &mut MemoryBudget::host_default())
+        self.arith_in_budget(rhs.into(), ArithOp::FloorDiv, &mut MemoryBudget::ephemeral_host())
     }
 
     /// Compare matching cells in their exact value domains. NA yields Boolean NA.
     #[doc(hidden)]
     pub fn compare<'a>(&self, rhs: impl Into<Operand<'a>>, op: CmpOp) -> Result<Column> {
-        self.compare_in_budget(rhs.into(), op, &mut MemoryBudget::host_default())
+        self.compare_in_budget(rhs.into(), op, &mut MemoryBudget::ephemeral_host())
     }
 
     /// Bitwise `&` / `|` / `^`. Integer pairs propagate missing values and
@@ -267,7 +270,7 @@ impl Column {
     /// Unequal lengths raise [`VolasError::Shape`].
     #[doc(hidden)]
     pub fn logical<'a>(&self, rhs: impl Into<Operand<'a>>, op: BoolOp) -> Result<Column> {
-        self.logical_in_budget(rhs.into(), op, &mut MemoryBudget::host_default())
+        self.logical_in_budget(rhs.into(), op, &mut MemoryBudget::ephemeral_host())
     }
 
     /// Bitwise complement (`~`), preserving boolean or integer dtype and validity.

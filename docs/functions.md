@@ -214,7 +214,8 @@ exact-case canonical IANA zone key. The call initializes the key if it has not b
 used yet.
 
 - **`source`** is the selected `TZPATH` directory or `'tzdata'` for the Python package.
-- **`version`** is the IANA release string when available and `None` otherwise.
+- **`version`** is the first release token from the selected source's version
+  declaration, or `None` when the release is unavailable.
 
 See [reproducible timezone deployment](cumulation.md#reproducible-timezone-deployment)
 for source selection and how to pin the database across processes.

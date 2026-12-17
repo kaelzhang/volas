@@ -340,7 +340,10 @@ def test_time_frame_restore_rejects_legacy_cached_cumulator():
     idx = np.datetime64('2026-01-01', 'ns') + np.arange(3) * np.timedelta64(5, 'm')
     f = DataFrame({'open': [0., 0., 0.], 'close': [1., 2., 3.]}, index=idx, time_frame='5m')
     f['close>open']
-    restore, (legacy,) = f.__reduce__()
-    legacy['time_frame']['by_name'].append(('close>open', 'sum'))
     with pytest.raises(ValueError, match=r'cumulators.*close>open.*cached directive'):
+        DataFrame(f, time_frame='5m', cumulators={'close>open': 'sum'})
+    restore, (state,) = f.__reduce__()
+    assert state['version'] == 9 and isinstance(state['continuation'], bytes)
+    legacy = {**state, 'version': 8}
+    with pytest.raises(ValueError, match='format or schema version'):
         restore(legacy)

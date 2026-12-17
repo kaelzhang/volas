@@ -1,7 +1,7 @@
 //! Prepare phase for [`DataFrame`] row appends, last-row replacements, and
 //! forming-row folds: every column COW, validity mask, string payload, and index
-//! label reservation is admitted in a single [`MaterializationPlan`] and redeemed
-//! fallibly through [`AdmittedPlan`] so the commit phase never allocates or fails.
+//! label reservation is funded on a [`BudgetScope`] so the commit phase never
+//! allocates or fails.
 
 use crate::index::SharedIndex;
 use std::borrow::Borrow;
@@ -10,9 +10,7 @@ use crate::column::fold::FoldValue;
 use crate::column::CombineOp;
 use crate::error::Result;
 use crate::index::{AppendPlan, PreparedIndex, RowPlan};
-use crate::materialization::{
-    AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, MemoryReservation, PlanSlot, SharingMode,
-};
+use crate::materialization::{AdmittedVec, BudgetScope, MemoryBudget};
 
 use super::DataFrame;
 
@@ -36,24 +34,19 @@ pub struct PreparedRowAppend<'frame, 'rows> {
 
 struct PreparedRowStorage {
     index: PreparedFrameIndex,
-    columns: Vec<(usize, crate::Column)>,
-    credit: MemoryReservation,
+    columns: Option<AdmittedVec<(usize, crate::Column)>>,
 }
 
 impl PreparedRowAppend<'_, '_> {
-    /// Transfer the prepared allocation charge to a surrounding rollback scope.
-    #[doc(hidden)]
-    pub fn retain_prepared_charge(&mut self) {
-        std::mem::take(&mut self.storage.credit).commit_to_plan();
-    }
-
     /// Install the admitted buffers and land the bound rows.
     #[doc(hidden)]
     pub fn land(self) {
         let Self { frame, rows, leads, plan, storage } = self;
-        let PreparedRowStorage { index, columns, credit } = storage;
-        credit.commit_to_plan();
-        frame.install_staged_columns(columns);
+        let PreparedRowStorage { index, columns } = storage;
+        if let Some(columns) = columns {
+            let (columns, _owner) = columns.into_parts();
+            frame.install_staged_columns(columns);
+        }
         if plan.appended() != 0 || plan.replaces() {
             for column in &mut frame.columns {
                 column.mark_growth_prepared();
@@ -63,10 +56,10 @@ impl PreparedRowAppend<'_, '_> {
     }
 }
 
-/// Growth slots priced from the actual values a fold will publish.
+/// Growth targets derived from the actual values a fold will publish.
 #[doc(hidden)]
 pub struct FoldTargetPlan {
-    slots: Vec<(usize, usize, bool, PlanSlot)>,
+    slots: Vec<(usize, usize, bool)>,
 }
 
 impl FoldTargetPlan {
@@ -75,7 +68,6 @@ impl FoldTargetPlan {
         frame: &DataFrame,
         ops: O,
         values: impl IntoIterator<Item = FoldValue<'v>>,
-        mat: &mut MaterializationPlan,
     ) -> Result<Self>
     where
         O: IntoIterator,
@@ -97,14 +89,12 @@ impl FoldTargetPlan {
             if !missing && col.growth_is_prepared(0, true) {
                 continue;
             }
-            let bytes = col.staged_growth_bytes_with(0, text_bytes, missing, Some(!missing))?;
             if slots.len() == slots.capacity() {
                 slots
                     .try_reserve(1)
                     .map_err(|_| crate::materialization::reservation_error(frame.height, "fold target slots"))?;
             }
-            let slot = mat.push(BufferKind::Overhead { bytes }, SharingMode::Owned, Lifetime::Persistent);
-            slots.push((dst, text_bytes, missing, slot));
+            slots.push((dst, text_bytes, missing));
         }
         Ok(Self { slots })
     }
@@ -114,20 +104,20 @@ impl FoldTargetPlan {
         &self,
         frame: &'f mut DataFrame,
         ops: O,
-        admitted: &mut AdmittedPlan,
+        scope: &mut BudgetScope<'_>,
     ) -> Result<FoldCleanup<'f, O>>
     where
         O: IntoIterator + Clone,
         O::Item: Borrow<(usize, usize, CombineOp)>,
     {
-        for &(dst, _, _, _) in &self.slots {
+        for &(dst, _, _) in &self.slots {
             crate::bounds::check_pos(dst, frame.width(), "column position")?;
         }
         let mut guard = FoldCleanup { frame, ops, staged: Vec::new(), active: !self.slots.is_empty() };
         guard.staged = crate::reserve_rows(self.slots.len(), "staged fold columns")?;
-        for &(dst, text_bytes, missing, slot) in &self.slots {
+        for &(dst, text_bytes, missing) in &self.slots {
             if let Some(column) = guard.frame.columns[dst]
-                .stage_frame_growth_with(0, text_bytes, missing, Some(!missing), admitted, slot)?
+                .stage_fold_growth(0, text_bytes, missing, Some(!missing), scope)?
             {
                 guard.staged.push((dst, column));
             }
@@ -255,73 +245,69 @@ impl DataFrame {
                 && Self::source_of(&self.names[pos], pos, rows, leads)
                     .is_some_and(|source| !rows.columns[source].has_missing())
         });
-        let finish_index = |index: &SharedIndex| -> Result<_> {
-            Ok(match (append, extends_range) {
-                (Some(_), _) => PreparedFrameIndex::InPlace(PreparedIndex::InPlace),
-                (None, true) => PreparedFrameIndex::Range(
-                    shared_index.then(|| SharedIndex::try_new((**index).clone())).transpose()?,
-                ),
-                (None, false) => PreparedFrameIndex::Unchanged,
-            })
-        };
-        if cols_ready && !stage_index && !(shared_index && append.is_some()) {
-            return Ok(PreparedRowStorage {
-                index: finish_index(&self.index)?, columns: Vec::new(), credit: MemoryReservation::default(),
-            });
+        if cols_ready && !stage_index && !shared_index {
+            let index = if append.is_some() {
+                PreparedFrameIndex::InPlace(PreparedIndex::InPlace)
+            } else if extends_range {
+                PreparedFrameIndex::Range(None)
+            } else {
+                PreparedFrameIndex::Unchanged
+            };
+            return Ok(PreparedRowStorage { index, columns: None });
         }
 
-        let candidate = append.filter(|_| stage_index || shared_index).map(|_| (*self.index).clone());
-        let index_bytes = match (&candidate, append) {
-            (Some(candidate), Some(plan)) => candidate.growth_bytes(plan)?,
-            _ => 0,
-        };
-        let role = if index_bytes != 0 && cols_ready { self.index.growth_role() } else { "column growth" };
-        let count = self.height.saturating_add(added);
-        let mut mat = MaterializationPlan::new(role, count);
-        let first_col_slot = mat.next_slot();
+        let mut peak = 0u128;
         if !cols_ready {
             for (pos, column) in self.columns.iter().enumerate() {
                 let source = Self::source_of(&self.names[pos], pos, rows, leads)
                     .map(|index| &rows.columns[index]);
-                let bytes = column.staged_growth_bytes(added, source, None, replaces)?;
-                mat.push(BufferKind::Overhead { bytes }, SharingMode::Owned, Lifetime::Persistent);
+                peak = peak.saturating_add(column.staged_growth_bytes(added, source, None, replaces)?);
             }
         }
-        let index_slot = mat.push(
-            BufferKind::Overhead { bytes: index_bytes }, SharingMode::Owned, Lifetime::Persistent,
-        );
-        budget.check_transient(count, mat.peak_bytes(), role)?;
-        let mut workspace = budget.workspace(role).sub_budget(count, 0)?;
-        let mut local = workspace.scope();
-        let mut admitted = mat.admit(&mut local)?;
-        let bytes = local.added_bytes();
-        let credit = if bytes == 0 {
-            MemoryReservation::default()
+        if append.is_some() {
+            self.index.visit_frame_growth(&rows.index, added, replaces, shared_index, |part| {
+                peak = peak.saturating_add(part.publication_bytes);
+            })?;
+        }
+        let role = if self.columns.is_empty() {
+            self.index.growth_role()
         } else {
-            MemoryReservation::try_reserve(budget, count, bytes, role)?
+            "column growth"
         };
-        let mut columns = Vec::new();
+        budget.check_transient(self.height + added, peak, role)?;
+        let mut scope = budget.scope();
+        let mut columns = None;
         if !cols_ready {
+            let mut staged = None;
             for (pos, column) in self.columns.iter().enumerate() {
                 let source = Self::source_of(&self.names[pos], pos, rows, leads)
                     .map(|index| &rows.columns[index]);
-                let slot = first_col_slot.offset(pos);
-                if let Some(staged) = column.stage_row_growth(added, source, replaces, &mut admitted, slot)? {
-                    columns.try_reserve(1).map_err(|_| {
-                        crate::materialization::reservation_error(count, "staged frame columns")
-                    })?;
-                    columns.push((pos, staged));
+                if let Some(candidate) = column.stage_row_growth(added, source, replaces, &mut scope)? {
+                    if staged.is_none() {
+                        staged = Some(scope.workspace("staged frame columns").vec(1)?);
+                    }
+                    staged.as_mut().expect("staged directory")
+                        .try_push((pos, candidate), &scope.workspace("staged frame columns"))?;
                 }
             }
+            columns = staged;
         }
-        let index = if let (Some(mut candidate), Some(plan)) = (candidate, append) {
-            let prepared = candidate.prepare_append_admitted(plan, &mut admitted, index_slot)?;
-            PreparedFrameIndex::Staged(SharedIndex::try_new(candidate)?, prepared)
+        let index = if let Some(plan) = append {
+            if stage_index || shared_index {
+                let mut candidate = (*self.index).clone();
+                let prepared = candidate.prepare_append_funded(plan, &mut scope)?;
+                PreparedFrameIndex::Staged(SharedIndex::try_new_in(candidate, &mut scope)?, prepared)
+            } else {
+                PreparedFrameIndex::InPlace(PreparedIndex::InPlace)
+            }
+        } else if extends_range {
+            let candidate = shared_index.then(|| SharedIndex::try_new_in((*self.index).clone(), &mut scope)).transpose()?;
+            PreparedFrameIndex::Range(candidate)
         } else {
-            finish_index(&self.index)?
+            PreparedFrameIndex::Unchanged
         };
-        admitted.finish();
-        Ok(PreparedRowStorage { index, columns, credit })
+        scope.commit();
+        Ok(PreparedRowStorage { index, columns })
     }
 
     fn install_staged_columns(&mut self, staged: Vec<(usize, crate::Column)>) {
@@ -341,13 +327,11 @@ mod tests {
     #[test]
     fn fold_target_plan_rejects_empty_frame_without_panic() {
         let df = DataFrame::new(vec!["a".into()], vec![Column::i64(vec![])], None).unwrap();
-        let mut mat = MaterializationPlan::new("fold", 0);
         let ops = [(0, 0, CombineOp::Replace)];
         let err = FoldTargetPlan::new(
             &df,
             ops,
             [FoldValue::Number(crate::Scalar::I64(1))],
-            &mut mat,
         )
         .err()
         .expect("empty frame must be rejected");

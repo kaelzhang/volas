@@ -1,6 +1,6 @@
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, Scalar, Validity, VolasError};
-use volas_directive::{bind_live_frame, execute, parse, LiveFrame};
+use volas_directive::{bind_live_frame, execute, parse, LiveFrame, ServiceError};
 
 fn assert_column_bits_equal(actual: &Column, expected: &Column, label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label}: length");
@@ -225,7 +225,7 @@ fn increase_uses_exact_integers_and_nullable_kleene_runs() {
     let raise = IndicatorOptions { nan_policy: NanPolicy::Raise, ..Default::default() };
     assert!(matches!(
         execute(&floats, &parse("increase:1,-1").unwrap(), raise),
-        Err(VolasError::Value(_))
+        Err(ServiceError::Core(VolasError::Value(_)))
     ));
 }
 

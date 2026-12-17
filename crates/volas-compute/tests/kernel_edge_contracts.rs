@@ -1,41 +1,8 @@
 use volas_compute::indicators::change;
 use volas_compute::kernels;
-use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome, write_ring_state};
-use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingTail};
-use volas_core::materialization::state::StateWorkspace;
-use volas_core::{Column, MaterializationPlan, MemoryBudget, NanPolicy, Validity};
+use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
+use volas_core::{Column, MemoryBudget, NanPolicy, Validity};
 use volas_compute::{Clock, IndicatorOptions};
-
-#[test]
-fn write_ring_state_rejects_short_scalar_window_kernel_without_panicking() {
-    // Construct a 2-node Stochastic snapshot with fast_k = 1, rsi_period = 14, smoothing = 0
-    // so scalar_window == Some(1) and local == 3, while node 1 has slots = 1 and kernel_words = 1.
-    let mut header = vec![0.0; 34];
-    header[0] = 764_544.0; // SCHEMA_GENERAL
-    header[4] = 13.0; // TAG_STOCHASTIC
-    header[8] = 1.0; // arg 1: fast_k = 1
-    header[10] = 14.0; // arg 2: rsi_period = 14
-    header[12] = 0.0; // arg 3: smoothing = 0
-    let layouts = [
-        RingLayout { reach: 0, slots: 0, kernel_words: header.len() },
-        RingLayout { reach: 1, slots: 1, kernel_words: 1 },
-    ];
-    let mut tails = [None; 8];
-    tails[0] = Some(RingTail::from_snapshot(&[], &[]).unwrap());
-    let seeds = [
-        RingSeed { kernel: &header, ..RingSeed::default() },
-        RingSeed { kernel: &[0.0], positions: &[], tails, ..RingSeed::default() },
-    ];
-    let mut budget = MemoryBudget::host_default();
-    let bytes = RingBuffer::required_bytes(&layouts).unwrap();
-    let mut ws = StateWorkspace::admit("ring test", 1, bytes, &mut budget).unwrap();
-    let mut res = ws.claim(1, bytes).unwrap();
-    fn noop(_: volas_compute::ring::RingSnapshot<'_>, _: &mut [f64]) -> volas_core::Result<()> { Ok(()) }
-    let ring = RingBuffer::open(&layouts, &seeds, 64, noop, &mut res).unwrap().unwrap();
-    let mut out = vec![0.0; 64];
-    let result = write_ring_state(ring.snapshot(RingRow::Last), 0..2, &mut out);
-    assert!(result.is_err(), "malformed scalar_window kernel must return Err, not panic");
-}
 
 #[test]
 fn historical_volatility_omit_consecutive_pos_inf_does_not_count_as_return() {
@@ -57,13 +24,7 @@ fn historical_volatility_omit_consecutive_pos_inf_does_not_count_as_return() {
 
     // Batch vs resumed must match bit-for-bit.
     let batch = codec.column(&[&close], 0, &mut budget).unwrap();
-    let mut plan = MaterializationPlan::new("hv resume", 5);
-    let slot = plan.push_workspace(0, 64 * 1024);
-    let mut scope = budget.scope();
-    let mut storage = plan.admit(&mut scope).unwrap();
-    let workspace = storage.workspace(slot).unwrap();
-    storage.finish();
-    scope.commit();
+    let workspace = budget.workspace("hv resume");
     let pass = codec.capture_pass(&[&close], 0, 0..3, &[], &workspace).unwrap();
     let mut state = codec.restore(&pass.after, &workspace).unwrap();
     for i in 3..5 {
@@ -109,14 +70,8 @@ fn bollinger_resume_refuses_tight_recovery_budget() {
         line: volas_compute::metadata::BollLine::Upper,
     };
     let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
-    let mut ample = MemoryBudget::host_default();
-    let mut plan = MaterializationPlan::new("boll ample", 24);
-    let slot = plan.push_workspace(0, 1 << 20);
-    let mut scope = ample.scope();
-    let mut storage = plan.admit(&mut scope).unwrap();
-    let ws_ample = storage.workspace(slot).unwrap();
-    storage.finish();
-    scope.commit();
+    let ample = MemoryBudget::host_default();
+    let ws_ample = ample.workspace("boll ample");
 
     // Capture prefix 0..23, then advance row 23 under a tight workspace that fits live state
     // but cannot hold the WideSum recovery spill.
@@ -124,14 +79,8 @@ fn bollinger_resume_refuses_tight_recovery_budget() {
     let mut state = codec.restore(&pass.after, &ws_ample).unwrap();
     let live_bytes = codec.peak_state_bytes_for_prefix(24).unwrap();
     let cap = u64::try_from(live_bytes + 64).unwrap();
-    let mut tight_budget = MemoryBudget::with_cap(Some(cap));
-    let mut tight_plan = MaterializationPlan::new("boll tight", 24);
-    let tight_slot = tight_plan.push_workspace(0, live_bytes + 64);
-    let mut tight_scope = tight_budget.scope();
-    let mut tight_storage = tight_plan.admit(&mut tight_scope).unwrap();
-    let ws_tight = tight_storage.workspace(tight_slot).unwrap();
-    tight_storage.finish();
-    tight_scope.commit();
+    let tight_budget = MemoryBudget::with_cap(Some(cap));
+    let ws_tight = tight_budget.workspace("boll tight");
 
     let res = codec.advance_row(&mut state, 23, &[Some(vals[23])], codec.clock(), &ws_tight);
     assert!(matches!(res, Err(volas_core::VolasError::Memory(_))), "expected Memory error, got {res:?}");
@@ -154,13 +103,7 @@ fn linreg_resume_matches_batch_across_wide_promotion() {
             assert!(batch.get_f64(4).is_finite(), "Slope row 4 must be finite (~7.5e306), got {}", batch.get_f64(4));
         }
 
-        let mut plan = MaterializationPlan::new("linreg resume", vals.len());
-        let slot = plan.push_workspace(0, 256 * 1024);
-        let mut scope = budget.scope();
-        let mut storage = plan.admit(&mut scope).unwrap();
-        let ws = storage.workspace(slot).unwrap();
-        storage.finish();
-        scope.commit();
+        let ws = budget.workspace("linreg resume");
 
         let pass = codec.capture_pass(&[&col], 0, 0..3, &[], &ws).unwrap();
         let mut state = codec.restore(&pass.after, &ws).unwrap();
@@ -262,13 +205,7 @@ fn gain_loss_period_one_recovers_after_nan_in_batch_and_resume() {
         assert_eq!(batch.get_f64(3), 100.0, "{name} row 3 must recover after NaN at period 1");
 
         // Also test resume right after the NaN row (split at row 2).
-        let mut plan = MaterializationPlan::new("gl resume", vals.len());
-        let slot = plan.push_workspace(0, 64 * 1024);
-        let mut scope = budget.scope();
-        let mut storage = plan.admit(&mut scope).unwrap();
-        let ws = storage.workspace(slot).unwrap();
-        storage.finish();
-        scope.commit();
+        let ws = budget.workspace("gl resume");
         let pass = codec.capture_pass(&[&col], 0, 0..2, &[], &ws).unwrap();
         let mut state = codec.restore(&pass.after, &ws).unwrap();
         for (i, &val) in vals.iter().enumerate().skip(2) {
@@ -365,13 +302,7 @@ fn increase_batch_equals_resume_under_both_clocks() {
         Some(i64_base + 4),
     ]);
     let mut budget = MemoryBudget::host_default();
-    let mut plan = MaterializationPlan::new("increase resume", 16);
-    let slot = plan.push_workspace(0, 64 * 1024);
-    let mut scope = budget.scope();
-    let mut storage = plan.admit(&mut scope).unwrap();
-    let workspace = storage.workspace(slot).unwrap();
-    storage.finish();
-    scope.commit();
+    let workspace = budget.workspace("increase resume");
 
     for clock in [Clock::Observations, Clock::Positions] {
         for direction in [1, -1] {
@@ -453,28 +384,11 @@ fn scalar_resume_admits_every_integer_before_participation_or_publication() {
     }
     let mut words = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut words).unwrap();
-    let mut layouts = [RingLayout::default()];
-    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
-    let mut seeds = [RingSeed::default()];
-    codec.seed_ring(&words, &mut seeds).unwrap();
-    let bytes = RingBuffer::required_bytes(&layouts).unwrap();
-    let mut ring_budget = MemoryBudget::host_default();
-    let mut ring_workspace = StateWorkspace::admit("scalar precision ring", 1, bytes, &mut ring_budget).unwrap();
-    let mut reservation = ring_workspace.claim(1, bytes).unwrap();
-    let mut ring = RingBuffer::open(&layouts, &seeds, words.len(),
-        |snapshot, output| write_ring_state(snapshot, 0..1, output), &mut reservation,
-    ).unwrap().unwrap();
-    let resident = ring.allocated_bytes();
-    let committed = ring_budget.committed();
-    {
-        let mut step = ring.step(RingRow::Last, words.len());
-        assert!(is_precision_error(codec.advance_scalar_ring(
-            &mut step, 0, 81, &[gap, bad], codec.clock(), &workspace, resident,
-        ).unwrap_err()));
-    }
-    assert_eq!(ring_budget.committed(), committed);
+    assert!(is_precision_error(codec.advance_scalar_row(
+        &mut state, 81, &[gap, bad], codec.clock(), &workspace,
+    ).unwrap_err()));
     let mut unchanged = vec![0.0; words.len()];
-    ring.write_snapshot(RingRow::Last, &mut unchanged).unwrap();
+    codec.write_words(&state, &mut unchanged).unwrap();
     assert!(unchanged.iter().zip(words).all(|(a, b)| a.to_bits() == b.to_bits()));
 
     let increase = IndicatorCodec::new(IndicatorKernel::Increase { repeat: 1, direction: 1 }, Default::default()).unwrap();

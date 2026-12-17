@@ -118,9 +118,8 @@ pub fn text_cast_price(cells: impl IntoIterator<Item = TextCastCell>) -> TextCas
 }
 
 impl Column {
-    /// Visit the cells of a non-text column in row order as a cast to `str` reads
-    /// them; `false` (nothing visited) for a text column, which a cast to `str` keeps.
-    pub(crate) fn for_each_text_cell(&self, mut visit: impl FnMut(TextCastCell)) -> bool {
+    /// Visit the cells that a cast to text must format, in row order.
+    pub(crate) fn try_for_each_text_cell<E>(&self, mut visit: impl FnMut(TextCastCell) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
         macro_rules! cells {
             ($values:expr, $validity:expr, $variant:ident) => {
                 for row in 0..$values.len() {
@@ -128,7 +127,7 @@ impl Column {
                         TextCastCell::$variant($values[row])
                     } else {
                         TextCastCell::Missing
-                    });
+                    })?;
                 }
             };
         }
@@ -140,9 +139,9 @@ impl Column {
             ColumnValues::I32(v) => cells!(v, valid, I32),
             ColumnValues::Bool(v) => cells!(v, valid, Bool),
             ColumnValues::Datetime(v) => cells!(v, valid, Datetime),
-            ColumnValues::Str(_) => return false,
+            ColumnValues::Str(_) => (),
         }
-        true
+        Ok(())
     }
 
     /// The exact price of casting this column to `str` ([`text_cast_price`]); a text
@@ -152,7 +151,10 @@ impl Column {
             return TextCastPrice { payload_bytes: buffer.buffers().1.len() as u128, has_missing: self.validity.has_nulls() };
         }
         let mut price = TextCastPrice::default();
-        self.for_each_text_cell(|cell| price.add_cell(cell));
+        self.try_for_each_text_cell(|cell| {
+            price.add_cell(cell);
+            Ok::<(), std::convert::Infallible>(())
+        }).expect("counting text bytes is infallible");
         price
     }
 }

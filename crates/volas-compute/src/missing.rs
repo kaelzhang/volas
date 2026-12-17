@@ -1,12 +1,13 @@
 //! Participation and absolute row mapping for indicator and window kernels.
 
 #[cfg(test)]
-use volas_core::{BufferKind, MaterializationPlan, Validity, ValiditySpec};
+use volas_core::Validity;
 #[cfg(test)]
 use crate::IndicatorOptions;
 use std::ops::Range;
 
 use volas_core::materialization::AdmittedWorkspace;
+use volas_core::missing::{CellFact, JointCellFact, joint_cell_fact};
 use volas_core::{Column, NanPolicy, Result, VolasError};
 
 #[inline(always)]
@@ -25,59 +26,19 @@ pub(crate) enum KernelRow {
     NaN,
 }
 
-/// Classification of jointly read window operands before applying NaN policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WindowClass { Finite, Gap, Nan, Positive, Negative, Mixed }
+/// Classify the operands of a row whose physical bounds have been admitted.
+pub(crate) fn column_facts(inputs: &[&Column], row: usize) -> JointCellFact {
+    joint_cell_fact(inputs.iter().map(|column| {
+        column.cell_fact(row).expect("admitted indicator row")
+    }))
+}
 
-impl WindowClass {
-    pub(crate) fn value(value: Option<f64>) -> Self {
-        match value {
-            None => Self::Gap,
-            Some(value) if value.is_nan() => Self::Nan,
-            Some(value) if value == f64::INFINITY => Self::Positive,
-            Some(value) if value == f64::NEG_INFINITY => Self::Negative,
-            Some(_) => Self::Finite,
-        }
-    }
-
-    pub(crate) fn joint(values: impl IntoIterator<Item = Self>) -> Self {
-        use WindowClass::*;
-        values.into_iter().fold(Finite, |left, right| match (left, right) {
-            (Gap, _) | (_, Gap) => Gap,
-            (Nan, _) | (_, Nan) => Nan,
-            (Finite, other) | (other, Finite) => other,
-            (Positive, Positive) => Positive,
-            (Negative, Negative) => Negative,
-            _ => Mixed,
-        })
-    }
-
-    fn column(column: &Column, row: usize) -> Self {
-        if !column.is_valid(row) { return Self::Gap; }
-        if !column.dtype().is_float() { return Self::Finite; }
-        Self::value(Some(column.get_f64(row)))
-    }
-
-    pub(crate) fn columns(inputs: &[&Column], row: usize) -> Self {
-        Self::joint(inputs.iter().map(|input| Self::column(input, row)))
-    }
-
-    pub(crate) fn scalar(value: volas_core::Scalar) -> Self {
-        match value {
-            volas_core::Scalar::NA(_) => Self::Gap,
-            volas_core::Scalar::F64(value) => Self::value(Some(value)),
-            volas_core::Scalar::F32(value) => Self::value(Some(f64::from(value))),
-            _ => Self::Finite,
-        }
-    }
-
-    pub(crate) fn row(self, policy: NanPolicy) -> KernelRow {
-        match self {
-            Self::Gap => KernelRow::Gap,
-            Self::Nan if policy == NanPolicy::Omit => KernelRow::Gap,
-            Self::Nan => KernelRow::NaN,
-            _ => KernelRow::Value,
-        }
+pub(crate) fn participation(fact: JointCellFact, policy: NanPolicy) -> KernelRow {
+    match fact {
+        JointCellFact::Na => KernelRow::Gap,
+        JointCellFact::Nan if policy == NanPolicy::Omit => KernelRow::Gap,
+        JointCellFact::Nan => KernelRow::NaN,
+        _ => KernelRow::Value,
     }
 }
 
@@ -110,8 +71,6 @@ pub(crate) fn validate_inputs(
     validate_inputs_at(inputs, rows, 0, clock, policy)
 }
 
-pub(crate) const ROLLING_WINDOW_ERR: &str = "rolling window must be >= 1";
-
 pub(crate) fn validate_inputs_at(
     inputs: &[&Column],
     rows: &Range<usize>,
@@ -119,7 +78,7 @@ pub(crate) fn validate_inputs_at(
     clock: KernelClock,
     policy: NanPolicy,
 ) -> Result<()> {
-    if let KernelClock::Window { span } = clock { crate::admission::validate_period(span)?; }
+    if let KernelClock::Window { span } = clock { crate::resume::params::validate_period(span)?; }
     validate_numeric_shapes(inputs, rows, origin)?;
     validate_f64_inputs_in_range(inputs, rows.clone(), origin)?;
     if policy == NanPolicy::Raise {
@@ -182,7 +141,7 @@ pub(crate) fn validate_nan_row_at(
     report_row: usize,
     policy: NanPolicy,
 ) -> Result<()> {
-    admit_participation(inputs.iter().map(|input| WindowClass::column(input, row)), policy)
+    admit_joint(column_facts(inputs, row), policy)
         .map(|_| ())
         .map_err(|error| input_error_at_row(error, report_row))
 }
@@ -239,15 +198,19 @@ pub(crate) fn dense_f64(input: &Column) -> Option<&[f64]> {
 }
 
 pub(crate) fn classify_row(inputs: &[&Column], row: usize, policy: NanPolicy) -> KernelRow {
-    WindowClass::joint(inputs.iter().map(|input| WindowClass::column(input, row))).row(policy)
+    participation(column_facts(inputs, row), policy)
 }
 
 /// Apply `policy` to a joint observation, rejecting NaN under `NanPolicy::Raise`.
 pub(crate) fn admit_participation(
-    classes: impl IntoIterator<Item = WindowClass>,
+    facts: impl IntoIterator<Item = CellFact>,
     policy: NanPolicy,
 ) -> Result<KernelRow> {
-    let row = WindowClass::joint(classes).row(policy);
+    admit_joint(joint_cell_fact(facts), policy)
+}
+
+fn admit_joint(fact: JointCellFact, policy: NanPolicy) -> Result<KernelRow> {
+    let row = participation(fact, policy);
     if row == KernelRow::NaN && policy == NanPolicy::Raise {
         return Err(VolasError::Value(NAN_INPUT_MESSAGE.into()));
     }
@@ -256,7 +219,7 @@ pub(crate) fn admit_participation(
 
 /// Apply `policy` to a single optional float value, rejecting NaN under `NanPolicy::Raise`.
 pub(crate) fn admit_value(value: Option<f64>, policy: NanPolicy) -> Result<KernelRow> {
-    admit_participation([WindowClass::value(value)], policy)
+    admit_participation([CellFact::of_f64(value)], policy)
 }
 
 /// Row index immediately after the `prior`-th participating observation in `rows`,
@@ -362,28 +325,24 @@ pub(crate) fn scatter_f64_column(
     len: usize,
     positions: &[usize],
     compact: &Column,
-    admitted: &mut volas_core::AdmittedPlan,
-    slot: volas_core::PlanSlot,
+    workspace: &AdmittedWorkspace,
 ) -> Result<Column> {
-    let mut values = admitted.alloc_repeat(slot, 0.0, len)?;
+    let mut values = workspace.vec(len)?;
+    let mut validity = crate::column_kernel::AdmittedValidity::new(len, workspace)?;
     let mut obs = 0usize;
-    let validity = admitted.alloc_validity_from_iter(
-        slot,
-        len,
-        (0..len).map(|row| {
-            if obs < positions.len() && positions[obs] == row {
-                let ok = compact.is_valid(obs);
-                if ok {
-                    values[row] = compact.get_f64(obs);
-                }
-                obs += 1;
-                ok
-            } else {
-                false
-            }
-        }),
-    )?;
-    Column::f64_with(values, validity)
+    for row in 0..len {
+        if obs < positions.len() && positions[obs] == row {
+            let ok = compact.is_valid(obs);
+            values.try_push(if ok { compact.get_f64(obs) } else { 0.0 }, workspace)?;
+            validity.push(ok);
+            obs += 1;
+        } else {
+            values.try_push(0.0, workspace)?;
+            validity.push(false);
+        }
+    }
+    let validity = validity.finish(workspace)?;
+    crate::column_kernel::f64_column_from_admitted(values, validity, workspace)
 }
 
 /// Whether every input has the same length — the shape a multi-input kernel that reads
@@ -495,38 +454,22 @@ mod tests {
                 return Column::f64_with(values, validity);
             }
             let len = self.rows.len();
-            let live = self.allocated_bytes() + values.capacity() as u128 * size_of::<f64>() as u128
-                + ValiditySpec::Bitmap { rows: count }.bytes() * u128::from(validity.has_nulls());
-            let (plan, slot) = MaterializationPlan::single(
-                "indicator values",
-                len,
-                BufferKind::FixedColumn {
-                    dtype: volas_core::DType::F64, rows: len, spare: 0,
-                    validity: ValiditySpec::Bitmap { rows: len },
-                },
-            );
-            let mut admitted = plan.admit_in_workspace(workspace, live)?;
-            let mut output = admitted.alloc_repeat(slot, 0.0, len)?;
+            let mut output = workspace.vec(len)?;
+            let mut out_validity = crate::column_kernel::AdmittedValidity::new(len, workspace)?;
             let mut observed = 0;
             for absolute in self.rows.clone() {
                 if self.row(absolute) != KernelRow::Gap {
-                    if validity.is_valid(observed) {
-                        output[absolute - self.rows.start] = values[observed];
-                    }
+                    let ok = validity.is_valid(observed);
+                    output.try_push(if ok { values[observed] } else { 0.0 }, workspace)?;
+                    out_validity.push(ok);
                     observed += 1;
+                } else {
+                    output.try_push(0.0, workspace)?;
+                    out_validity.push(false);
                 }
             }
-            let mut observed = 0;
-            let validity = admitted.alloc_validity_from_iter(slot, len, self.rows.clone().map(|absolute| {
-                if self.row(absolute) == KernelRow::Gap {
-                    return false;
-                }
-                let valid = validity.is_valid(observed);
-                observed += 1;
-                valid
-            }))?;
-            admitted.finish();
-            Column::f64_with(output, validity)
+            let out_validity = out_validity.finish(workspace)?;
+            crate::column_kernel::f64_column_from_admitted(output, out_validity, workspace)
         }
     }
 
@@ -540,12 +483,8 @@ mod tests {
             vec![0.0, f64::INFINITY, NAN, NAN, 4.0],
             Validity::from_valid_iter(5, [true, true, false, true, true]).unwrap(),
         ).unwrap();
-        let mut budget = MemoryBudget::host_default();
-        let mut storage = MaterializationPlan::new("observation test workspace", 5);
-        let scratch = storage.push_workspace(AdmittedWorkspace::owner_bytes(), 512);
-        let mut scope = budget.scope();
-        let mut admitted = storage.admit(&mut scope).unwrap();
-        let workspace = admitted.workspace(scratch).unwrap().with_resident(AdmittedWorkspace::owner_bytes());
+        let budget = MemoryBudget::host_default();
+        let workspace = budget.workspace("observation test workspace");
         let rows = plan_observations(&[&source], 1..5, KernelClock::Recursive, IndicatorOptions::default(), &workspace).unwrap();
         assert!(matches!(rows.observations(), ObservationRows::Selected([1, 3, 4])));
         assert_eq!(rows.observed_before(3), 1);
@@ -557,8 +496,6 @@ mod tests {
         assert_eq!(output.validity_mask(true).unwrap(), [true, false, true, false]);
         assert_eq!(output.get_f64(0), f64::INFINITY);
         assert!(output.get_f64(2).is_nan());
-        admitted.finish();
-        scope.commit();
     }
 
     fn bits(v: &[f64]) -> Vec<u64> {

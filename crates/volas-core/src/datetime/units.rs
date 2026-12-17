@@ -46,9 +46,9 @@ impl EpochUnit {
         }
     }
 
-    const fn scale(self) -> i128 {
+    pub(super) const fn scale(self) -> i128 {
         match self {
-            Self::Seconds => 1_000_000_000,
+            Self::Seconds => NS_PER_SEC as i128,
             Self::Milliseconds => 1_000_000,
             Self::Microseconds => 1_000,
             Self::Nanoseconds => 1,
@@ -56,7 +56,7 @@ impl EpochUnit {
     }
 
     pub(crate) fn integer_to_ns(self, value: i64) -> Result<i64> {
-        instant_wide(i128::from(value) * self.scale())
+        scale_integer_epoch(value, self.scale())
             .map_err(|_| epoch_out_of_range(value, self.as_str()))
     }
 
@@ -416,7 +416,7 @@ pub fn timedelta64_to_ns(value: i64, unit: &str, count: i64) -> Result<i64> {
 /// `datetime64[ns]` range (or on the `NaT` sentinel).
 pub fn epoch_value_to_ns(value: i64, unit: TimeUnit) -> Result<i64> {
     if let Some(scale) = unit.ns_per_unit() {
-        return instant_wide(i128::from(value) * scale)
+        return scale_integer_epoch(value, scale)
             .map_err(|_| epoch_out_of_range(value, unit.epoch_unit_str().unwrap_or("unit")));
     }
     rescale_exact(
@@ -432,6 +432,10 @@ pub fn epoch_value_to_ns(value: i64, unit: TimeUnit) -> Result<i64> {
         VolasError::Overflow(_) => out_of_range(),
         other => other,
     })
+}
+
+fn scale_integer_epoch(value: i64, scale: i128) -> Result<i64> {
+    instant_wide(i128::from(value).checked_mul(scale).ok_or_else(out_of_range)?)
 }
 
 fn epoch_out_of_range(value: impl std::fmt::Display, unit: &str) -> VolasError {

@@ -34,27 +34,28 @@ impl HilbertLine {
             KernelClock::Recursive,
             options.nan_policy,
         )?;
-        admit(len, N, 0, budget, |_, admitted, first| {
+        admit(budget, |workspace| {
             let mut stage = HilbertActivity::new(self);
-            let mut values: [Vec<f64>; N] = std::array::from_fn(|_| Vec::new());
-            for (i, values) in values.iter_mut().enumerate() {
-                *values = admitted.alloc_vec(first.offset(i), len)?;
+            let mut values: [Option<volas_core::materialization::AdmittedVec<f64>>; N] = std::array::from_fn(|_| None);
+            for slot in &mut values {
+                *slot = Some(workspace.vec(len)?);
             }
-            let mut validity = admitted.alloc_validity_builder(first, len)?;
+            let mut values = values.map(|slot| slot.expect("initialized Hilbert values"));
+            let mut validity = crate::column_kernel::AdmittedValidity::new(len, workspace)?;
             for row in 0..len {
                 let value = match classify_row(&[price], row, options.nan_policy) {
                     KernelRow::Gap => None,
                     _ => stage.advance(price.get_f64(row)),
                 };
-                validity.extend([value.is_some()]);
+                validity.push(value.is_some());
                 for (destination, line) in values.iter_mut().zip(lines) {
-                    destination.push(value.map_or(0.0, |value| value[line]));
+                    destination.try_push(value.map_or(0.0, |value| value[line]), workspace)?;
                 }
             }
-            let validity = validity.finish();
+            let validity = validity.finish(workspace)?;
             let mut result: [Option<Column>; N] = std::array::from_fn(|_| None);
             for (destination, values) in result.iter_mut().zip(values) {
-                *destination = Some(Column::f64_with(values, validity.clone())?);
+                *destination = Some(crate::column_kernel::f64_column_from_admitted(values, validity.clone(), workspace)?);
             }
             Ok(result.map(|column| column.expect("each Hilbert line was written")))
         })

@@ -1,7 +1,7 @@
 //! Sparse difference polynomials for composing finite moving averages.
 
 use super::{FiniteKind, trima_windows};
-use super::integer::{Coeff, Divisor, Uint};
+use super::coefficients::{Coeff, Divisor, Uint};
 
 // Each lifted MA has at most four taps. Two legs share lag zero, so their
 // difference has at most seven. The lifted identity has at most three taps

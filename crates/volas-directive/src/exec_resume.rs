@@ -1,21 +1,10 @@
 //! Incremental directive resume support for cached computed columns.
-//!
-//! A recursive indicator's whole history compresses into a small fixed-size state (a
-//! `Vec<f64>`); a finite-window one carrying a running accumulator keeps its running
-//! sums; a formula of its own row keeps nothing. `initial_state` captures that state
-//! after a full compute and replay advances it through new rows.
-//! Which of them a command line has is its spec's fact ([`Resume`]); a line without one
-//! without a continuation returns `None`, and the caller recomputes.
-//!
-//! A continuation reads a trailing window of the frame — its lookback twice over, see
-//! [`window_start`] — so its cost is the window's, not the frame's height.
 
 use std::borrow::Cow;
 
 use crate::bind::bind_bare;
 use crate::spec::CommandSpec;
-use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Node};
-use states::can_carry;
+use crate::types::{ArgValue, Bound, BoundNode, Command, Node};
 
 /// A bound command: canonical name / sub, typed arguments, `@` series, its line's spec.
 #[derive(Clone, Copy)]
@@ -27,68 +16,13 @@ pub(crate) struct BoundCommand<'a> {
     pub(crate) spec: &'a CommandSpec,
 }
 
-// A declined continuation is distinct from a failed allocation.
-macro_rules! continued {
-    ($value:expr) => {{
-        let Some(value) = $value else {
-            return Ok(None);
-        };
-        value
-    }};
-}
-
-pub(crate) mod anchor_plan;
 mod chain;
-pub(crate) mod plan;
 pub(crate) mod history;
-pub(crate) mod initial_state;
-mod mavp;
-pub(crate) mod window_context;
-pub(crate) mod window_history;
-pub(crate) use mavp::{required_raw_from, values as mavp_values};
-#[cfg(test)]
-mod mavp_live_replay_tests;
-#[cfg(test)]
-mod mavp_tests;
-#[cfg(all(test, volas_test_work))]
-mod mavp_work_tests;
-#[cfg(all(test, volas_test_work))]
-mod projection_read_tests;
+pub(crate) mod plan;
 pub(crate) mod recurrence;
-pub(crate) mod resume;
-mod row;
-pub(crate) mod state;
 pub(crate) mod states;
-#[cfg(test)]
-mod working_set_tests;
-mod workset;
-pub(crate) use history::replay_or_decline;
-pub use history::{
-    checkpoint_cached, checkpoint_history_start_is_valid, checkpoint_history_start_matches, checkpoint_key, checkpoint_raw_columns,
-    validate_checkpoint_record,
-};
-#[cfg(test)]
-pub use initial_state::initial_state;
-pub(crate) use recurrence::typed_values;
-pub use recurrence::{resume_cache_in, uses_resume_cache, CacheResume};
-pub use state::validate_state_record_by;
-pub(crate) use states::execute_for_live_cache_in;
-#[cfg(test)]
-pub use states::execute_with_states;
-pub use states::{WithCheckpoints, WithStates};
-pub(crate) use states::{freeze_endpoints, publication_endpoints};
 
-/// True when any continuation stage in `node` uses a covered-prefix retention policy.
-pub(crate) fn uses_covered_prefix(node: &Ast) -> bool {
-    match node.continuation() {
-        crate::types::Continuation::Own(cmd) => recurrence::kernel(&bound(cmd))
-            .ok()
-            .flatten()
-            .is_some_and(|k| k.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix),
-        crate::types::Continuation::Chain(chain) => chain.nodes.iter().any(uses_covered_prefix),
-        crate::types::Continuation::None => false,
-    }
-}
+pub(crate) use recurrence::typed_values;
 
 /// The bound command run by a continuation, including a bare command name.
 pub(crate) fn as_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
@@ -99,7 +33,7 @@ pub(crate) fn as_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
     }
 }
 
-/// The bound command `cmd` as the missing-row rule and the arms read it.
+/// The bound command `cmd` as the execution and recurrence arms read it.
 pub(crate) fn bound(cmd: &Command<Bound>) -> BoundCommand<'_> {
     BoundCommand {
         name: &cmd.name,
@@ -108,43 +42,4 @@ pub(crate) fn bound(cmd: &Command<Bound>) -> BoundCommand<'_> {
         series: &cmd.series,
         spec: &cmd.args.spec,
     }
-}
-
-/// The first frame row read by a continuation: a bounded operand window. Binding
-/// excludes recursive operands without carried state, so no resume reads from row 0
-/// merely because its inputs contain a missing row.
-fn window_start(cmd: &Command<Bound>, row: usize) -> usize {
-    let lookback = operand_lookback(cmd);
-    let warm = if lookback == 0 {
-        0
-    } else {
-        crate::lookback::warm_span(lookback)
-    };
-    row.saturating_sub(warm)
-}
-
-fn operand_lookback(cmd: &Command<Bound>) -> usize {
-    cmd.series
-        .iter()
-        .map(crate::lookback::lookback_node)
-        .max()
-        .unwrap_or(0)
-}
-
-use window_context::needs_observation_prefix;
-
-fn holds_operands(
-    origin: usize,
-    node: &Ast,
-    from: usize,
-    since: usize,
-    options: volas_compute::IndicatorOptions,
-) -> bool {
-    let full_prefix = (origin == since).then_some(from);
-    states::can_carry_prefix(node, options, full_prefix)
-        && from
-            >= crate::lookback::first_real_row(origin, since, || match node.continuation() {
-                crate::types::Continuation::Own(cmd) => operand_lookback(cmd),
-                _ => node.resume_inputs(),
-            })
 }

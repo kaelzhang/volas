@@ -88,13 +88,15 @@ def test_wide_recursive_mavp_second_compaction_cpu_budget():
     frame = DataFrame(columns(prices, periods, capacity), window=100, max_lookback=[directive])
     for row in range(capacity, stop - 1):
         append_at(frame, prices, periods, row)
-    assert frame.__reduce__()[1][0]["origin"] == capacity
+    assert frame._physical_height < stop - 1
+    assert frame.__reduce__()[1][0]["version"] == 9
 
     started = time.process_time_ns()
     append_at(frame, prices, periods, stop - 1)
     elapsed_ms = (time.process_time_ns() - started) / 1e6
 
-    assert frame.__reduce__()[1][0]["origin"] == 2 * capacity
+    assert frame._physical_height <= capacity
+    assert isinstance(frame.__reduce__()[1][0]["continuation"], bytes)
     append_at(frame, prices, periods, stop)
     actual = frame[directive].to_numpy()
     expected = DataFrame(columns(prices, periods, stop + 1)).exec(directive, dtype="float64")
@@ -122,8 +124,9 @@ def test_recursive_mavp_checkpoint_matches_full_exec(path, kind, missing, nested
         directive = f"ema:3@(mavp:1,{hi},{kind}@(ema:4),p)"
     frame = boundary(path, columns(prices, periods, rows), directive)()
     state = frame.__reduce__()[1][0]
-    assert state["origin"] > 0
-    assert state["computed"][0]["checkpoint"]["state"].size > 0
+    assert state["version"] == 9
+    assert isinstance(state["continuation"], bytes) and len(state["continuation"]) > 0
+    assert frame._physical_height < rows
 
     for stop in range(rows, rows + 5):
         if stop > rows:
@@ -163,9 +166,9 @@ def test_recursive_mavp_checkpoint_matches_full_exec_at_extreme_magnitudes(path,
 
     frame = boundary(path, {k: v[:rows] for k, v in data.items()}, directive)()
     state = frame.__reduce__()[1][0]
-    assert state["origin"] > 0
-    checkpoint = state["computed"][0]["checkpoint"]
-    assert checkpoint is not None and checkpoint["state"].size > 0
+    assert state["version"] == 9
+    assert isinstance(state["continuation"], bytes) and len(state["continuation"]) > 0
+    assert frame._physical_height < rows
 
     for stop in range(rows, len(prices) + 1):
         if stop > rows:
@@ -187,10 +190,11 @@ def test_kama_checkpoint_recovers_extremes_that_arrive_between_compactions(magni
     frame = DataFrame(columns(prices, periods, capacity), window=window, max_lookback=[directive])
     for row in range(capacity, stop - 1):
         append_at(frame, prices, periods, row)
-    assert frame.__reduce__()[1][0]["origin"] == capacity
+    assert frame._physical_height < stop - 1
+    assert frame.__reduce__()[1][0]["version"] == 9
 
     append_at(frame, prices, periods, stop - 1)
-    assert frame.__reduce__()[1][0]["origin"] == 2 * capacity
+    assert frame._physical_height <= capacity
     append_at(frame, prices, periods, stop)
     expected = DataFrame(columns(prices, periods, stop + 1)).exec(directive, dtype="float64")
     equal_bits(frame[directive].to_numpy(), expected[-len(frame):])
@@ -206,18 +210,16 @@ def test_recursive_mavp_advances_a_checkpoint_from_before_warmup(kind):
     directive = f"mavp:1,{hi},{kind}@close,p"
     frame = DataFrame(columns(prices, periods, initial), window=16, max_lookback=[directive])
 
-    def checkpoint_origin():
+    def check_v9_compacted(total_rows):
         state = frame.__reduce__()[1][0]
-        checkpoint = state["computed"][0]["checkpoint"]
-        assert checkpoint["state"].size > 0
-        assert checkpoint["kind"] == "state" and "columns" not in checkpoint
-        return state["origin"]
+        assert state["version"] == 9
+        assert isinstance(state["continuation"], bytes) and len(state["continuation"]) > 0
+        assert frame._physical_height < total_rows
 
-    first = checkpoint_origin()
-    assert first > 0
+    check_v9_compacted(initial)
     for row in range(initial, stop + 1):
         append_at(frame, prices, periods, row)
-    assert checkpoint_origin() > first
+    check_v9_compacted(stop + 1)
     expected = DataFrame(columns(prices, periods, stop + 1)).exec(directive, dtype="float64")
     equal_bits(frame[directive].to_numpy(), expected[-len(frame):])
 

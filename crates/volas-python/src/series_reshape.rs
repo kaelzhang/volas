@@ -31,12 +31,10 @@ impl PySeries {
             let col = self.inner.data();
             let positions = col.unique_indices_in_budget(&scope).map_err(pyerr)?;
             fund_positions(&positions, "unique value positions", &mut scope)?;
-            let rows = positions.iter().copied();
-            let kind = col.gather_buffer_kind(rows.clone(), 0, 0).map_err(pyerr)?;
-            let (plan, slot) = volas_core::MaterializationPlan::single("unique values", positions.len(), kind);
-            let mut admitted = plan.admit(&mut scope).map_err(pyerr)?;
-            let data = col.gather_admitted(rows, 0, 0, &mut admitted, slot).map_err(pyerr)?;
-            admitted.finish();
+            let data = crate::series_support::optional_gather_column_in(
+                col, positions.iter().copied().map(Some), "unique values", &mut scope,
+            ).map_err(pyerr)?;
+            scope.commit();
             Ok(PySeries {
                 inner: Series::from_column(self.inner.name().map(str::to_owned), data).map_err(pyerr)?,
             })

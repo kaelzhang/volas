@@ -9,7 +9,7 @@ use forming_bar::{capture_batch, capture_checked, restore_raw_period};
 use volas_core::{
     datetime, Column, DataFrame, Index, IndexKind, MemoryBudget, ReductionOptions, Tz, VolasError,
 };
-use volas_time::{aggregate_period, cumulate, Agg, AggSpec, Cumulator, FormingBar, TimeFrame};
+use volas_time::{aggregate_period, cumulate, CombineOp, AggSpec, Cumulator, FormingBar, TimeFrame};
 
 const TF: TimeFrame = TimeFrame::Min5;
 
@@ -96,19 +96,19 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
 
     let spec = AggSpec::ohlcv();
 
-    // 1. Agg::reduce
+    // 1. Column::reduce_selection
     let str_col = Column::str(vec!["a".into()]);
     assert_same_error(
-        "Agg::reduce(Sum, str)",
-        Agg::Sum.reduce(&str_col, &[], ReductionOptions::default()).map(|_| ()),
-        Agg::Sum.reduce(&str_col, &[0], ReductionOptions::default()).map(|_| ()),
+        "Column::reduce_selection(Sum, str)",
+        str_col.reduce_selection(CombineOp::Sum, &[], ReductionOptions::default()).map(|_| ()),
+        str_col.reduce_selection(CombineOp::Sum, &[0], ReductionOptions::default()).map(|_| ()),
     );
 
     // 2. AggSpec::check
     assert_same_error(
         "AggSpec::check(utf8 volume)",
-        spec.check(&empty_utf8_vol),
-        spec.check(&one_utf8_vol),
+        spec.check(&empty_utf8_vol).map_err(Into::into),
+        spec.check(&one_utf8_vol).map_err(Into::into),
     );
 
     // 3. Cumulator::from_frame & cumulate
@@ -179,30 +179,22 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
         );
     }
 
-    // 7. FormingBar::from_cumulated admits open bars and empty raw seeds
-    for (label, empty_df, non_empty_df) in [
-        ("open_bars utf8 volume", &empty_utf8_vol, &one_utf8_vol),
-        ("open_bars range index", &empty_range, &one_range),
-    ] {
-        assert_same_error(
-            &format!("restore_raw_period({label})"),
-            restore_raw_period(TF, spec.clone(), empty_df, &mut MemoryBudget::host_default()).map(|_| ()),
-            restore_raw_period(TF, spec.clone(), non_empty_df, &mut MemoryBudget::host_default()).map(|_| ()),
-        );
-    }
-
     // 8. FormingBar::seeded / reseeded / relabelled
     let open_fb = make_open();
     let on_grid_utf8 = utf8_frame("volume", &[t0], Tz::Utc);
     assert_same_error(
         "FormingBar::seeded(utf8 volume)",
-        FormingBar::seeded(TF, spec.clone(), &empty_utf8_vol, &mut MemoryBudget::host_default()).map(|_| ()),
-        FormingBar::seeded(TF, spec.clone(), &on_grid_utf8, &mut MemoryBudget::host_default()).map(|_| ()),
+        FormingBar::seeded(TF, spec.clone(), &empty_utf8_vol, &mut MemoryBudget::host_default())
+            .map(|_| ()).map_err(VolasError::from),
+        FormingBar::seeded(TF, spec.clone(), &on_grid_utf8, &mut MemoryBudget::host_default())
+            .map(|_| ()).map_err(VolasError::from),
     );
     assert_same_error(
         "FormingBar::seeded(range index)",
-        FormingBar::seeded(TF, spec.clone(), &empty_range, &mut MemoryBudget::host_default()).map(|_| ()),
-        FormingBar::seeded(TF, spec.clone(), &one_range, &mut MemoryBudget::host_default()).map(|_| ()),
+        FormingBar::seeded(TF, spec.clone(), &empty_range, &mut MemoryBudget::host_default())
+            .map(|_| ()).map_err(VolasError::from),
+        FormingBar::seeded(TF, spec.clone(), &one_range, &mut MemoryBudget::host_default())
+            .map(|_| ()).map_err(VolasError::from),
     );
     assert_same_error(
         "FormingBar::reseeded(utf8 volume)",
@@ -251,37 +243,7 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
                 capture_checked(&mut make_fb(), non_empty_df, &Tz::Utc, Some("t"), &mut b4, |_, _| Ok(()))
                     .map(|_| ()),
             );
-            assert_eq!(b3.committed(), 0, "batch callback validation ({tag}) empty failure leaked budget");
-
-            let mut b5 = MemoryBudget::host_default();
-            let mut b6 = MemoryBudget::host_default();
-            let mut published = false;
-            let r_empty = make_fb().fold_batch_into(
-                &mut (),
-                empty_df,
-                &Tz::Utc,
-                Some("t"),
-                &mut b5,
-                |_, _, _| Ok(()),
-                |_, _, _, _| {
-                    published = true;
-                    Ok(())
-                },
-                |e| e,
-            );
-            assert!(!published, "fold_batch_into({tag}) must not publish on empty error");
-            assert_eq!(b5.committed(), 0, "fold_batch_into({tag}) empty failure leaked budget");
-            let r_non_empty = make_fb().fold_batch_into(
-                &mut (),
-                non_empty_df,
-                &Tz::Utc,
-                Some("t"),
-                &mut b6,
-                |_, _, _| Ok(()),
-                |_, _, _, _| Ok(()),
-                |e| e,
-            );
-            assert_same_error(&format!("fold_batch_into({tag})"), r_empty, r_non_empty);
+            assert_eq!(b3.committed(), 0, "batch history check ({tag}) empty failure leaked budget");
         }
     }
 
@@ -330,26 +292,10 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
             .projected(&utf8_frame("volume", &[t0], Tz::Utc), &mut MemoryBudget::host_default())
             .map(|_| ()),
     );
-
-    // 12. FormingBar::admit_restored_header & from_restored
-    assert_same_error(
-        "FormingBar::admit_restored_header(utf8 volume)",
-        FormingBar::admit_restored_header(false, Some(&Tz::Utc), None, &empty_utf8_vol, TF, &spec, false)
-            .map(|_| ()),
-        FormingBar::admit_restored_header(true, Some(&Tz::Utc), Some(t0), &on_grid_utf8, TF, &spec, true)
-            .map(|_| ()),
-    );
-    assert_same_error(
-        "FormingBar::from_restored(utf8 volume)",
-        FormingBar::from_restored(TF, spec.clone(), empty_utf8_vol.clone(), t0, None, &mut MemoryBudget::host_default())
-            .map(|_| ()),
-        FormingBar::from_restored(TF, spec.clone(), on_grid_utf8.clone(), t0, None, &mut MemoryBudget::host_default())
-            .map(|_| ()),
-    );
 }
 
 #[test]
-fn restoration_rejects_invalid_empty_raw_schemas() {
+fn seeding_rejects_invalid_empty_raw_schemas() {
     let spec = AggSpec::ohlcv();
 
     // Bad dtype on empty_raw_seed -> DType
@@ -379,11 +325,11 @@ fn rust_aggregation_entries_reject_explicit_unknown_columns() {
     };
     for labels in [&[][..], &[0][..]] {
         let rows = frame(labels);
-        let spec = AggSpec::new(Agg::Last, [("volum".to_owned(), Agg::Sum)]);
+        let spec = AggSpec::new(CombineOp::Replace, [("volum".to_owned(), CombineOp::Sum)]);
         assert!(matches!(Cumulator::from_frame(&rows, TF, spec.clone()),
             Err(VolasError::Value(message)) if message.contains("\"volum\"")));
         let mut budget = MemoryBudget::host_default();
-        assert!(matches!(FormingBar::from_restored(TF, spec, rows, 0, None, &mut budget),
+        assert!(matches!(restore_raw_period(TF, spec, &rows, &mut budget),
             Err(VolasError::Value(message)) if message.contains("\"volum\"")));
         assert_eq!(budget.committed(), 0);
     }
@@ -394,7 +340,7 @@ fn rust_aggregation_entries_reject_explicit_unknown_columns() {
 
 #[test]
 fn an_explicit_override_for_an_absent_column_is_rejected_at_every_time_entry() {
-    for (name, agg) in [("typo", Agg::Max), ("open", Agg::First)] {
+    for (name, agg) in [("typo", CombineOp::Max), ("open", CombineOp::Keep)] {
         let mut spec = AggSpec::ohlcv();
         spec.set(name, agg);
         let expected = VolasError::Value(format!("aggregation spec: column {name:?} is not in the input frame"));
@@ -403,11 +349,14 @@ fn an_explicit_override_for_an_absent_column_is_rejected_at_every_time_entry() {
             let mut budget = MemoryBudget::host_default();
             assert_eq!(cumulate(&frame, TF, &spec).unwrap_err(), expected);
             assert_eq!(aggregate_period(&frame, &spec, TF, &Tz::Utc).unwrap_err(), expected);
-            assert_eq!(FormingBar::seeded(TF, spec.clone(), &frame, &mut budget).err(), Some(expected.clone()));
+            assert!(matches!(
+                FormingBar::seeded(TF, spec.clone(), &frame, &mut budget).err(),
+                Some(volas_time::TimeError::MissingOverrideColumn { column }) if column == name
+            ));
             let mut cumulator = Cumulator::new(TF, spec.clone());
             assert_eq!(cumulator.append(&frame, &mut budget).unwrap_err(), expected);
             assert_eq!(budget.committed(), 0);
-    }
+        }
     }
 }
 
@@ -421,7 +370,7 @@ fn bound_append_pads_omitted_overrides_and_casts_before_aggregation() {
         Some(dt_index(&[0], Tz::Utc)),
     ).unwrap();
     let mut spec = AggSpec::ohlcv();
-    spec.set("volume", Agg::Sum);
+    spec.set("volume", CombineOp::Sum);
     for ticks in [&[1][..], &[1, 2][..]] {
         let mut budget = MemoryBudget::host_default();
         let mut cum = Cumulator::from_frame_in_budget(&start, TF, spec.clone(), &mut budget).unwrap();

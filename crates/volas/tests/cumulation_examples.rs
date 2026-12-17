@@ -1,6 +1,6 @@
 use std::mem::size_of;
 
-use volas::directive::{execute, parse};
+use volas::directive::{execute, parse, ServiceError};
 use volas::time::{cumulate, AggSpec, Cumulator};
 use volas::{
     Column, DataFrame, Index, IndexKind, IndicatorOptions, MemoryBudget, NanPolicy, TimeFrame, Tz,
@@ -57,8 +57,10 @@ fn batch_and_budgeted_cumulation_produce_utc_five_minute_ohlcv() {
     assert_eq!((budget.committed(), tight.committed()), (retained, 0));
 
     let streamed = live.into_frame(&mut budget).unwrap();
-    assert_eq!(budget.committed(), 0);
     assert_utc_five_minute_bars(&streamed);
+    assert!(budget.committed() > 0);
+    drop(streamed);
+    assert_eq!(budget.committed(), 0);
 }
 
 #[test]
@@ -104,31 +106,31 @@ fn directive_execute_reports_missing_operand_dtype_precision_and_nan_errors() {
     let ma = parse("ma:5").unwrap();
     let options = IndicatorOptions::default();
     let absent = frame("open", Column::f64(vec![1.0; 30]));
-    assert!(matches!(execute(&absent, &ma, options), Err(VolasError::Directive(_))));
+    assert!(matches!(execute(&absent, &ma, options), Err(ServiceError::MissingInput { column }) if column == "close"));
 
     let text = frame("close", Column::str(vec!["1".to_owned(); 30]));
-    assert!(matches!(execute(&text, &ma, options), Err(VolasError::DType(_))));
+    assert!(matches!(execute(&text, &ma, options), Err(ServiceError::Core(VolasError::DType(_)))));
 
     let wide = frame("close", Column::i64(vec![9_007_199_254_740_993; 30]));
-    assert!(matches!(execute(&wide, &ma, options), Err(VolasError::PrecisionLoss(_))));
+    assert!(matches!(execute(&wide, &ma, options), Err(ServiceError::Core(VolasError::PrecisionLoss(_)))));
 
     let mut values = vec![1.0; 30];
     values[10] = f64::NAN;
     let nan = frame("close", Column::f64(values));
     let raise = IndicatorOptions { nan_policy: NanPolicy::Raise, ..options };
-    assert!(matches!(execute(&nan, &ma, raise), Err(VolasError::Value(_))));
+    assert!(matches!(execute(&nan, &ma, raise), Err(ServiceError::Core(VolasError::Value(_)))));
 }
 
 #[test]
 fn empty_cumulation_seeds_the_first_published_coarse_row() {
-    let empty = DataFrame::new(
-        vec!["x".into()], vec![Column::i64(vec![])], Some(utc_index(vec![])),
-    ).unwrap();
-    let fine = DataFrame::new(
-        vec!["x".into()], vec![Column::i64(vec![42])], Some(utc_index(vec![60_000_000_000])),
-    ).unwrap();
     let mut budget = MemoryBudget::host_default();
     for rollover in [false, true] {
+        let empty = DataFrame::new(
+            vec!["x".into()], vec![Column::i64(vec![])], Some(utc_index(vec![])),
+        ).unwrap();
+        let fine = DataFrame::new(
+            vec!["x".into()], vec![Column::i64(vec![42])], Some(utc_index(vec![60_000_000_000])),
+        ).unwrap();
         let cum = Cumulator::from_frame_in_budget(&empty, TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
         let (closed, forming) = cum.into_parts(&mut budget).unwrap();
         assert_eq!(closed.height(), 0);
@@ -149,7 +151,13 @@ fn empty_cumulation_seeds_the_first_published_coarse_row() {
         assert_eq!(labels.as_slice(), &[0]);
         assert!(row.columns()[0].is_valid(0));
         assert_eq!(row.columns()[0].as_i64().unwrap(), [42]);
+        assert!(budget.committed() > 0);
+        drop(closed);
         drop(forming);
+        assert!(budget.committed() > 0);
+        drop(row);
+        drop(empty);
+        drop(fine);
         assert_eq!(budget.committed(), 0);
     }
 }

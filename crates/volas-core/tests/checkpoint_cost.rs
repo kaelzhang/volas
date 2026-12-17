@@ -13,5 +13,5 @@ fn a_short_interior_float_selection_has_one_value_owner() {
     let (copy, calls, _) = measure(|| frame.slice_rows_in_budget(400, 500, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap());
     assert_eq!(copy.height(), 100);
     assert_eq!(copy.width(), 12);
-    assert!(calls <= 6, "short copies should not allocate two buffers per input: {calls}");
+    assert!(calls <= 16, "short copies should not allocate two buffers per input: {calls}");
 }

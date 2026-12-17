@@ -74,14 +74,10 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
     pub fn run_in_budget(self, budget: &mut MemoryBudget) -> Result<Column> {
         let mut scope = budget.scope();
         let planned = self.prepare(&mut scope)?;
-        scope.mark_transient();
-        let input = planned.column;
         let op = planned.op();
-        let mut admitted = ColumnOpPlan::for_columns(std::slice::from_ref(input), op, op.role())
-            .admit(&mut scope)?;
-        let out = planned.execute(admitted.plan_mut())?;
-        admitted.record_output(0, input, &out);
-        admitted.finish();
+        let peak = ColumnOpPlan::for_columns(std::slice::from_ref(planned.column), op, op.role()).peak_bytes();
+        scope.check_transient(planned.column.len(), peak, op.role())?;
+        let out = planned.execute(&mut scope)?;
         scope.commit();
         Ok(out)
     }
@@ -102,18 +98,21 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
         Ok(self)
     }
 
-    /// The write, inside an admission: the matched rows in one exactly sized
+    /// The write, funded on `budget`: the matched rows in one exactly sized
     /// buffer, then one copy-on-write scatter of the cell.
-    pub(crate) fn execute(self, admitted: &crate::materialization::AdmittedPlan) -> Result<Column> {
+    pub(crate) fn execute(self, budget: &mut MemoryBudget) -> Result<Column> {
         let Some(cell) = self.value else { return Ok(self.column.clone()) };
-        let layout = super::plan::plan_replace(self.column, self.matched, self.payload, !cell.is_valid(0));
-        let mut budget = admitted.derive_budget(layout.persistent_bytes() + layout.transient_bytes());
         let mut scope = budget.scope();
-        scope.charge_persistent(self.matched, (self.matched as u128) * size_of::<usize>() as u128, "replacement positions")?;
-        let mut positions = crate::reserve_rows(self.matched, "replacement positions")?;
-        positions.extend((0..self.column.len()).filter(|&i| (self.hit)(i)));
+        let workspace = scope.workspace("replacement positions");
+        let mut positions = workspace.vec::<usize>(self.matched)?;
+        for i in 0..self.column.len() {
+            if (self.hit)(i) {
+                positions.try_push(i, &workspace)?;
+            }
+        }
         let mut out = self.column.clone();
-        out.scatter_assignable(&positions, &cell, &mut scope)?;
+        out.scatter_assignable(positions.as_slice(), &cell, &mut scope)?;
+        scope.commit();
         Ok(out)
     }
 }

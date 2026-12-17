@@ -418,7 +418,7 @@ fifteen_minute.append(new_candle_1m)
 
 ### df.fulfill() -> None
 
-就地批量刷新每个已缓存指标列过期的尾部（每列 `O(lookback + 新行数)`，不是 `O(n)` 整列重算），返回 `None`。
+就地批量刷新每个已缓存指标列过期的尾部，每列耗时 `O(lookback + 新行数)`，返回 `None`。所有列都成功后才提交。任一列刷新失败时，frame、已有视图与内存预算均保持调用前的状态。
 
 由于 `append` 是惰性的，缓存有两种方式变回最新：
 
@@ -471,7 +471,7 @@ assert clone.equals(df) and copy.deepcopy(df).equals(df)
 assert pickle.loads(pickle.dumps(volas.NA)) is volas.NA
 ```
 
-升级到 4.0.0 后，从源数据重新生成持久化数据和计算缓存。
+volas 使用第 9 版 pickle 状态格式。升级格式时，从源数据重新生成持久化数据与计算缓存。只加载可信来源的 pickle，因为 Python 会先执行外层 pickle 协议，再由 volas 校验状态。
 
 ### 实时累积——一个 tf-aware DataFrame
 

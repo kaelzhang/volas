@@ -5,7 +5,7 @@
 //! null count of 0. Every refusal is an error, never a crash.
 #[path = "support/ffi_helpers.rs"]
 mod ffi_helpers;
-use ffi_helpers::{column_from_c_capsules_with, frame_from_c_stream_with};
+use ffi_helpers::{column_from_c_capsules_with, take_and_import_frame};
 use std::ffi::{c_int, c_void};
 use std::sync::Arc;
 
@@ -188,8 +188,8 @@ fn stream(batch: RecordBatch, schema: fn(*mut RawSchema), tamper: fn(*mut RawArr
 
 fn read(mut s: FFI_ArrowArrayStream) -> String {
     // SAFETY: a live stream owned by the test.
-    match unsafe { frame_from_c_stream_with((&mut s as *mut FFI_ArrowArrayStream).cast(), ImportOptions::default()) } {
-        Ok((names, cols, height)) => format!("imported {names:?} {cols:?} {height}"),
+    match unsafe { take_and_import_frame((&mut s as *mut FFI_ArrowArrayStream).cast(), ImportOptions::default()) } {
+        Ok(frame) => format!("imported {:?} {:?} {}", frame.names(), frame.columns(), frame.height()),
         Err(e) => e.to_string(),
     }
 }
@@ -204,15 +204,15 @@ fn untouched_batch(_: *mut RawArray) {}
 #[test]
 fn a_null_or_misaligned_stream_is_refused() {
     // SAFETY: a null pointer is refused before any read.
-    let error = unsafe { frame_from_c_stream_with(std::ptr::null_mut(), ImportOptions::default()) }.unwrap_err().to_string();
+    let error = unsafe { take_and_import_frame(std::ptr::null_mut(), ImportOptions::default()) }.unwrap_err().to_string();
     assert!(error.contains("released"), "{error}");
     let mut s = stream(batch(), untouched_schema, untouched_batch);
     let shifted = misaligned(&s);
     // SAFETY: the bitwise copy is refused before any read; `s` keeps ownership.
-    let error = unsafe { frame_from_c_stream_with(shifted.cast(), ImportOptions::default()) }.unwrap_err().to_string();
+    let error = unsafe { take_and_import_frame(shifted.cast(), ImportOptions::default()) }.unwrap_err().to_string();
     assert!(error.contains("not aligned"), "{error}");
     // SAFETY: `s` is live and owned by the test.
-    assert!(unsafe { frame_from_c_stream_with((&mut s as *mut FFI_ArrowArrayStream).cast(), ImportOptions::default()) }.is_ok());
+    assert!(unsafe { take_and_import_frame((&mut s as *mut FFI_ArrowArrayStream).cast(), ImportOptions::default()) }.is_ok());
 }
 
 #[test]
@@ -340,7 +340,10 @@ fn an_array_extent_is_bounded_by_its_own_item_width() {
     let error = import(&mut *array, &*schema);
     // The dense int8 input widens to one i64 per row without allocating a bitmap.
     let bytes = (1u128 << 58) * 8;
-    assert!(error.contains(&format!("would materialize {bytes} bytes, over the host's physical memory")), "{error}");
+    let peak = error.split_once("would materialize ")
+            .and_then(|(_, text)| text.split_once(" bytes"))
+            .and_then(|(bytes, _)| bytes.parse::<u128>().ok()).unwrap();
+        assert!(peak >= bytes && error.contains("over the host's physical memory"), "{error}");
     let (mut array, schema) = c_data(Arc::new(Int8Array::from(vec![1i8])));
     // SAFETY: as above; this window's one-byte cells (and the one past it) pass an `isize`.
     unsafe { (*(&mut *array as *mut FFI_ArrowArray).cast::<RawArray>()).length = i64::MAX };

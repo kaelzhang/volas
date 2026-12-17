@@ -2,7 +2,7 @@
 //!
 //! Command and subcommand spellings are discovered from the production spec.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use volas_core::{Column, DataFrame};
 use volas_directive::spec::{canon_sub, command_spec, Arg, ArgBound, ArgDefault, CommandSpec, COMMANDS};
@@ -16,26 +16,6 @@ pub struct Line {
     pub args: Vec<Arg>,
     /// Extra `@series` some lines need to execute (a required second series).
     pub series: &'static str,
-}
-
-pub struct ResumeContract {
-    pub step_inputs: Option<usize>,
-    pub replay_inputs: Option<usize>,
-}
-
-/// Expected input prefixes for step and checkpoint replay, by directive variant.
-pub fn resume_contracts() -> BTreeMap<&'static str, ResumeContract> {
-    include_str!("resume_contracts.txt")
-        .lines()
-        .map(|line| {
-            let (directive, prefixes) = line.split_once('\t').expect("directive and input prefixes");
-            let (step, replay) = prefixes.split_once('\t').expect("step and replay input prefixes");
-            let prefix = |field: &str| {
-                (field != "-").then(|| field.parse::<usize>().expect("input prefix length"))
-            };
-            (directive, ResumeContract { step_inputs: prefix(step), replay_inputs: prefix(replay) })
-        })
-        .collect()
 }
 
 /// Every distinct output line of the language (aliases collapsed to the canonical sub).

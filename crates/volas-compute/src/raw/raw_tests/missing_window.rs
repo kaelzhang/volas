@@ -176,10 +176,10 @@ fn the_momentum_family_applies_its_zero_base_to_present_values_only() {
 
 #[test]
 fn a_missing_mavp_period_selects_no_average() {
-    assert_eq!(ind::mavp_period(7.9, 2, 30), Some(7));
-    assert_eq!(ind::mavp_period(0.0, 2, 30), Some(2));
-    assert_eq!(ind::mavp_period(99.0, 2, 30), Some(30));
-    assert_eq!(ind::mavp_period(NAN, 2, 30), None);
+    assert_eq!(crate::resume::params::mavp_period(7.9, 2, 30), Some(7));
+    assert_eq!(crate::resume::params::mavp_period(0.0, 2, 30), Some(2));
+    assert_eq!(crate::resume::params::mavp_period(99.0, 2, 30), Some(30));
+    assert_eq!(crate::resume::params::mavp_period(NAN, 2, 30), None);
 }
 
 /// `rsv` is missing before its first full window and while a window holds a missing

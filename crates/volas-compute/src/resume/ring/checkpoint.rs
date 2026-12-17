@@ -1,9 +1,72 @@
 //! Encoding, validation, and restoration of finite window checkpoints.
+#![allow(dead_code)]
 
 use volas_numeric::state_words::decode_unsigned;
-use super::{COUNTS, SUMMARY, SUMS, Class, Csum, DispersionMoments, ExactMath, FiniteComposition, IndicatorCursor, Kama,
-    Math, Numerator, PairMoments, PowerSums, Reduction, Rolling, Sample, Window, WindowKind, WindowSpec, Words, extrema,
+use super::{COUNTS, SUMMARY, SUMS, JointCellFact, Csum, FixedVariance, ExactMath, FiniteComposition, IndicatorCursor, Kama,
+    Math, Numerator, FixedPairMoments, FixedPowerSums, Reduction, Rolling, Sample, Window, WindowKind, WindowSpec, Words, extrema,
     read_integer, read_u32, write_integer};
+
+// Each link word holds four bytes of the Numeric payload exactly.
+pub(super) const VARIANCE_WORDS: usize = FixedVariance::ENCODED_LEN.div_ceil(4);
+pub(super) const PAIR_MOMENT_WORDS: usize = FixedPairMoments::ENCODED_LEN.div_ceil(4);
+const POWER_PAYLOAD_CAPACITY: usize = 4096;
+
+fn write_payload_bytes(bytes: &[u8], words: &mut [f64]) {
+    debug_assert_eq!(words.len(), bytes.len().div_ceil(4));
+    for (word, chunk) in words.iter_mut().zip(bytes.chunks(4)) {
+        let mut part = [0; 4];
+        part[..chunk.len()].copy_from_slice(chunk);
+        *word = f64::from(u32::from_le_bytes(part));
+    }
+}
+
+fn read_payload_bytes(words: Words<'_>, bytes: &mut [u8]) -> Option<()> {
+    if words.len != bytes.len().div_ceil(4) { return None; }
+    for (i, chunk) in bytes.chunks_mut(4).enumerate() {
+        let part = read_u32(words.get(i))?.to_le_bytes();
+        if part[chunk.len()..].iter().any(|&byte| byte != 0) { return None; }
+        chunk.copy_from_slice(&part[..chunk.len()]);
+    }
+    Some(())
+}
+
+pub(super) fn write_variance(moments: &FixedVariance, words: &mut [f64]) {
+    let mut bytes = [0; FixedVariance::ENCODED_LEN];
+    assert!(moments.encode(&mut bytes));
+    write_payload_bytes(&bytes, words);
+}
+
+fn read_variance(words: Words<'_>) -> Option<FixedVariance> {
+    let mut bytes = [0; FixedVariance::ENCODED_LEN];
+    read_payload_bytes(words, &mut bytes)?;
+    FixedVariance::decode(&bytes)
+}
+
+pub(super) fn write_pair_moments(moments: &FixedPairMoments, words: &mut [f64]) {
+    let mut bytes = [0; FixedPairMoments::ENCODED_LEN];
+    assert!(moments.encode(&mut bytes));
+    write_payload_bytes(&bytes, words);
+}
+
+fn read_pair_moments(words: Words<'_>) -> Option<FixedPairMoments> {
+    let mut bytes = [0; FixedPairMoments::ENCODED_LEN];
+    read_payload_bytes(words, &mut bytes)?;
+    FixedPairMoments::decode(&bytes)
+}
+
+pub(super) fn read_powers(words: Words<'_>, kurtosis: bool) -> Option<FixedPowerSums> {
+    let mut storage = [0; POWER_PAYLOAD_CAPACITY];
+    let bytes = storage.get_mut(..FixedPowerSums::encoded_len(kurtosis))?;
+    read_payload_bytes(words, bytes)?;
+    FixedPowerSums::decode(bytes, kurtosis)
+}
+
+pub(super) fn write_powers(powers: &FixedPowerSums, words: &mut [f64], kurtosis: bool) {
+    let mut storage = [0; POWER_PAYLOAD_CAPACITY];
+    let bytes = &mut storage[..FixedPowerSums::encoded_len(kurtosis)];
+    assert!(powers.encode(bytes));
+    write_payload_bytes(bytes, words);
+}
 
 impl Math {
     pub(super) fn write(self, spec: WindowSpec, words: &mut [f64]) {
@@ -32,7 +95,7 @@ impl Math {
             self.kama().write(&mut words[SUMMARY..SUMMARY + Kama::WORDS]);
         }
         if spec.kind.has_dispersion_moments() {
-            self.dispersion().write(&mut words[SUMMARY..SUMMARY + DispersionMoments::WORDS]);
+            write_variance(self.dispersion(), &mut words[SUMMARY..SUMMARY + VARIANCE_WORDS]);
         }
     }
 
@@ -51,7 +114,7 @@ impl Math {
             }
             ExactMath::Kama(kama) => *kama = Kama::read(words.sub(SUMMARY, Kama::WORDS))?,
             ExactMath::Dispersion(dispersion) if spec.kind.has_dispersion_moments() => {
-                *dispersion = DispersionMoments::read(words.sub(SUMMARY, DispersionMoments::WORDS))?;
+                *dispersion = read_variance(words.sub(SUMMARY, VARIANCE_WORDS))?;
             }
             _ => {}
         }
@@ -87,9 +150,9 @@ impl Math {
         let suffix = Words { at: &at, start: 0, len: words.len() - width };
         if suffix.len != ExactMath::borrowed_words(spec.kind) { return None; }
         if spec.kind.has_univariate_reduction() {
-            math.exact = ExactMath::Dispersion(DispersionMoments::read(suffix)?);
+            math.exact = ExactMath::Dispersion(read_variance(suffix)?);
         } else if spec.kind.has_pair_reduction() {
-            math.exact = ExactMath::Pair(PairMoments::read(suffix)?);
+            math.exact = ExactMath::Pair(read_pair_moments(suffix)?);
         }
         Some(math)
     }
@@ -138,7 +201,7 @@ impl WindowSpec {
         }
         let mut classes = [0; 4];
         let mut exact = [Numerator::default(); 4];
-        let mut dispersion = DispersionMoments::default();
+        let mut dispersion = FixedVariance::new();
         let mut narrow = [Numerator::default(); SUMS];
         let narrow_indices = self.narrow_indices();
         let triangle = matches!(self.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Trima))
@@ -160,16 +223,16 @@ impl WindowSpec {
                 && Self::signal(sample).is_none() {
                 return false;
             }
-            if self.exact_width != 0 && matches!(class, Class::Finite) {
+            if self.exact_width != 0 && matches!(class, JointCellFact::Finite) {
                 self.inspect_numerators(&mut exact, sample, i, math.len);
             }
             match class {
-                Class::Gap => classes[0] += 1,
-                Class::Nan => classes[1] += 1,
-                Class::Positive => classes[2] += 1,
-                Class::Negative => classes[3] += 1,
-                Class::Mixed => { classes[2] += 1; classes[3] += 1; }
-                Class::Finite => {
+                JointCellFact::Na => classes[0] += 1,
+                JointCellFact::Nan => classes[1] += 1,
+                JointCellFact::PositiveInfinity => classes[2] += 1,
+                JointCellFact::NegativeInfinity => classes[3] += 1,
+                JointCellFact::MixedInfinity => { classes[2] += 1; classes[3] += 1; }
+                JointCellFact::Finite => {
                     if self.kind.has_dispersion_moments() {
                         let value = sample.values[0].expect("finite dispersion price");
                         dispersion.update(value, true);
@@ -195,7 +258,7 @@ impl WindowSpec {
                         inner.add_product(-oldest.values[0].filter(|x| x.is_finite()).unwrap_or_default(), 1);
                     }
                 }
-            } else if class == Class::Finite && !narrow_indices.is_empty() {
+            } else if class == JointCellFact::Finite && !narrow_indices.is_empty() {
                 let terms = self.narrow_terms(sample);
                 for &index in narrow_indices {
                     if !math.sums[index].is_exact() { continue; }
@@ -209,7 +272,7 @@ impl WindowSpec {
                     narrow[index].add_product(term, 1);
                 }
             }
-            if !matches!(class, Class::Gap) { latest = Some(sample.row); }
+            if !matches!(class, JointCellFact::Na) { latest = Some(sample.row); }
             flat = if prev.is_some_and(|previous| self.same(previous, sample)) { flat + 1 } else { 1 };
             prev = Some(sample);
         }
@@ -259,12 +322,12 @@ impl WindowSpec {
             }
             WindowKind::Reduction(reduction @ (Reduction::Skew | Reduction::Kurt)) => {
                 let kurtosis = reduction == Reduction::Kurt;
-                let Some(current) = PowerSums::read(auxiliary, kurtosis) else { return false; };
-                let mut expected = PowerSums::default();
+                let Some(current) = read_powers(auxiliary, kurtosis) else { return false; };
+                let mut expected = FixedPowerSums::new(kurtosis);
                 for value in (0..math.len).filter_map(|i| self.read_sample(words, width, i).values[0])
                     .filter(|x| x.is_finite())
                 {
-                    expected.update(value, true, kurtosis);
+                    expected.update(value, true);
                 }
                 if current != expected { return false; }
             }
@@ -413,7 +476,7 @@ impl Window {
             let mut exact = ExactMath::for_window(spec);
             for i in 0..window.math.len {
                 let sample = window.rows.sample(i);
-                if matches!(sample.class(spec.slots), Class::Finite) {
+                if matches!(sample.class(spec.slots), JointCellFact::Finite) {
                     exact.account(sample, true);
                 }
             }

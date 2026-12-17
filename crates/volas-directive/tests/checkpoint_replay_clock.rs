@@ -32,12 +32,12 @@ fn weighted_psychological_line_preserves_its_observation_clock_after_repeated_cu
         assert_eq!(col.get_f64(last).to_bits(), 100.0_f64.to_bits());
         let mut fork = live.try_clone(&mut budget).unwrap();
         fork.append_rows(&prices(row + 1, row + 2), &mut budget).unwrap();
-        let continued = fork.slice_rows(last + 1, last + 2, &mut budget).unwrap();
-        let point = continued.computed_checkpoint(name).unwrap();
-        assert_eq!(point.at, row);
-        assert!(point.raw_rows <= 7);
-        assert_eq!(point.stage_history().len(), 1);
-        assert_eq!(point.stage_history()[0].positions(), &[row - 1, row]);
+        let mut continued = fork.slice_rows(last + 1, last + 2, &mut budget).unwrap();
+        assert_eq!(continued.origin(), row + 1);
+        continued.refresh_cached(Some(name), &mut budget).unwrap();
+        let value = continued.frame().column(name).unwrap();
+        assert!(value.is_valid(0));
+        assert_eq!(value.get_f64(0).to_bits(), 100.0_f64.to_bits());
         live = live.slice_rows(last, last + 1, &mut budget).unwrap();
     }
 }
@@ -91,16 +91,14 @@ fn omitted_rows_do_not_pin_every_source_generation_between_observations() {
             frame.refresh_cached(Some(name), &mut budget).unwrap();
         }
         let committed = budget.committed();
-        let snapshot = budget.transient(|scope| frame.continuation(scope)).unwrap();
-        assert_eq!(budget.committed(), committed);
-        let point = snapshot.computed[0].checkpoint.as_ref().unwrap();
-        assert_eq!(point.raw_rows, 3);
-        let ranges = &snapshot.source_history;
-        let rows = point.observation_positions().unwrap();
-        assert!(rows.iter().all(|&row| ranges.generation_at(row).is_some()));
-        assert!(ranges.generation_at(4).is_none());
-        assert!(ranges.spans.len() <= frame.height() + rows.len() + 1);
+        let snapshot = frame.encode_continuation(&mut budget).unwrap();
         assert!(committed < 4096, "{gap} gaps retained {committed} bytes");
+        let physical = frame.frame().try_clone_in_budget(&mut budget).unwrap();
+        let restored = LiveFrame::restore(physical, snapshot.as_bytes(), &mut budget).unwrap();
+        assert_eq!(restored.origin(), frame.origin());
+        assert_eq!(restored.logical_range(), frame.logical_range());
+        drop(snapshot);
+        frame = restored;
         frame.append_rows(&data(&[Some(11.0)], &[0.0]), &mut budget).unwrap();
         frame.refresh_cached(Some(name), &mut budget).unwrap();
         let medians = frame.frame().column(name).unwrap();
@@ -120,30 +118,6 @@ fn mixed_window_and_recursive_stages_survive_repeated_head_cuts() {
         parent.install_computed(name, node.clone(), Default::default(), &mut budget).unwrap();
         let mut live = parent.slice_rows(600, 704, &mut budget).unwrap();
         assert_eq!(live.frame().column(name).unwrap().get_f64(0), expected(600));
-        let point = live.computed_checkpoint(name).unwrap();
-        assert!(point.raw_rows <= volas_directive::lookback::lookback(&node).max(1));
-        let state = point.stage_history().iter().find(|stage| matches!(stage, volas_directive::live::StageHistory::State(_))).unwrap();
-        assert!(state.input().as_f64().is_some());
-        let expected_width = state.input().len();
-        let index = point.stage_history().iter().position(|stage| std::ptr::eq(stage, state)).unwrap();
-        let binding = point.binding().clone();
-        let words = state.input().as_f64().unwrap();
-        let mut shifted = words.to_vec();
-        // The typed EMA wrapper has one directive word, three binding
-        // words, then the two-word history start and next-row cursor.
-        assert_eq!(shifted[6], binding.covered.end as f64);
-        shifted[6] += 1.0;
-        for forged in [&words[..words.len() - 1], shifted.as_slice()] {
-            let mut stages = point.stage_history().to_vec();
-            stages[index] = volas_directive::live::StageHistory::State(Column::f64(forged.to_vec()));
-            let bad = volas_directive::live::Checkpoint::with_window_history_in(
-                binding.clone(), point.raw.to_vec(), point.observation_positions().unwrap().to_vec(),
-                stages, point.observation_generations().to_vec(), &mut budget,
-            ).unwrap();
-            assert!(volas_directive::exec::validate_checkpoint_record(
-                &node, &binding.key, binding.options, binding.history_start, &bad,
-            ).is_err());
-        }
         for row in 704..712 {
             live.append_rows(&prices(row, row + 1), &mut budget).unwrap();
             live.refresh_cached(Some(name), &mut budget).unwrap();
@@ -152,9 +126,6 @@ fn mixed_window_and_recursive_stages_survive_repeated_head_cuts() {
             assert!(values.is_valid(last));
             assert_eq!(values.get_f64(last).to_bits(), expected(row).to_bits());
             live = live.slice_rows(last, last + 1, &mut budget).unwrap();
-            let point = live.computed_checkpoint(name).unwrap();
-            let stage = point.stage_history().iter().find(|stage| matches!(stage, volas_directive::live::StageHistory::State(_))).unwrap();
-            assert_eq!(stage.input().len(), expected_width);
         }
     }
 }

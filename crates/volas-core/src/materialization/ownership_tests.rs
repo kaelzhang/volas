@@ -1,0 +1,164 @@
+use super::MemoryBudget;
+use crate::VolasError;
+
+#[test]
+fn publication_validates_the_ledger_and_the_funded_bound() {
+    let mut source = MemoryBudget::with_cap(Some(32));
+    let mut source_scope = source.scope();
+    let workspace = source_scope.workspace("storage");
+    let mut other = MemoryBudget::with_cap(Some(32));
+    let mut other_scope = other.scope();
+    // Even equal caps and an initialized destination cannot redeem a foreign debit.
+    let _other_workspace = other_scope.workspace("other storage");
+    let reservation = workspace.reserve(1, 32).unwrap();
+    assert!(matches!(
+        reservation.publish_from_scope(&mut other_scope, 32),
+        Err(VolasError::Value(_))
+    ));
+    assert_eq!((source_scope.committed(), other_scope.committed()), (0, 0));
+
+    let reservation = workspace.reserve(1, 16).unwrap();
+    assert!(matches!(
+        reservation.publish_from_scope(&mut source_scope, 17),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(source_scope.committed(), 0);
+
+    let owner = workspace.reserve(1, 32).unwrap().publish_from_scope(&mut source_scope, 24).unwrap();
+    assert_eq!(owner.bytes(), 24);
+    assert_eq!(source_scope.remaining(), 8);
+    source_scope.commit();
+    drop(owner);
+    assert_eq!(source.committed(), 0);
+}
+
+#[test]
+fn out_of_range_layout_differs_from_a_cap_refusal() {
+    let mut budget = MemoryBudget::with_cap(Some(8));
+    let scope = budget.scope();
+    let workspace = scope.workspace("vector");
+    assert!(matches!(workspace.vec::<u64>(usize::MAX), Err(VolasError::Overflow(_))));
+    assert!(matches!(
+        workspace.with_role("pair").vec::<u64>(2),
+        Err(VolasError::Memory(message)) if message.contains("pair") && message.contains("budget of 8 bytes")
+    ));
+    assert_eq!(scope.committed(), 0);
+
+    let host = MemoryBudget::host_default().limit();
+    let mut tiny = MemoryBudget::with_cap(Some(1));
+    let scope = tiny.scope();
+    assert!(matches!(
+        scope.workspace("payload").reserve(1, host + 1),
+        Err(VolasError::Memory(message)) if message.contains("physical memory")
+    ));
+    assert_eq!(MemoryBudget::with_cap(None).limit(), host);
+    assert_eq!(MemoryBudget::with_cap(Some(u64::MAX)).limit(), host);
+}
+
+#[test]
+fn typed_storage_does_not_fund_existing_spare_or_zero_sized_elements() {
+    let mut budget = MemoryBudget::with_cap(Some(4));
+    let scope = budget.scope();
+    let workspace = scope.workspace("values");
+    let mut values = workspace.vec(4).unwrap();
+    values.try_extend_from_slice(&[1u8, 2, 3], &workspace).unwrap();
+    values.try_reserve_exact(1, &workspace).unwrap();
+    values.try_push(4, &workspace).unwrap();
+    values.as_mut_slice()[0] = 10;
+    assert_eq!(values.as_slice(), [10, 2, 3, 4]);
+    assert_eq!(scope.committed(), 4);
+
+    let mut empty = workspace.vec::<u64>(0).unwrap();
+    assert_eq!(empty.len(), 0);
+    assert!(matches!(empty.try_push(0, &workspace), Err(VolasError::Memory(_))));
+    let mut units = workspace.vec::<()>(usize::MAX).unwrap();
+    units.try_extend_from_slice(&[(), ()], &workspace).unwrap();
+    assert!(matches!(units.try_reserve_exact(usize::MAX, &workspace), Err(VolasError::Overflow(_))));
+    assert_eq!(scope.committed(), 4);
+}
+
+#[test]
+fn publishing_to_live_storage_rolls_back_even_if_the_owner_survives() {
+    let mut budget = MemoryBudget::with_cap(Some(16));
+    let owner = {
+        let mut scope = budget.scope();
+        let workspace = scope.workspace("input");
+        let owner = workspace.reserve(1, 16).unwrap().publish_from_scope(&mut scope, 16).unwrap();
+        assert_eq!(scope.committed(), 16);
+        owner
+    };
+    assert_eq!(budget.committed(), 0);
+    let mut scope = budget.scope();
+    owner.admit_in(&mut scope).unwrap();
+    assert_eq!(scope.committed(), 16);
+    scope.commit();
+    drop(owner);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn into_owner_validates_bound_refunds_unused_and_releases_on_drop() {
+    let mut budget = MemoryBudget::with_cap(Some(32));
+    let owner = {
+        let scope = budget.scope();
+        let workspace = scope.workspace("owned");
+        let over = workspace.reserve(1, 16).unwrap().into_owner(17);
+        assert!(matches!(over, Err(VolasError::Memory(_))));
+        assert_eq!(scope.committed(), 0);
+
+        let zero = workspace.reserve(1, 16).unwrap().into_owner(0).unwrap();
+        assert_eq!(zero.bytes(), 0);
+        assert_eq!(scope.committed(), 0);
+        drop(zero);
+
+        let owner = workspace.reserve(1, 32).unwrap().into_owner(20).unwrap();
+        assert_eq!(owner.bytes(), 20);
+        assert_eq!(scope.committed(), 20);
+        assert_eq!(scope.remaining(), 12);
+        // Scope drops uncommitted; newly created owner still retains its debit.
+        owner
+    };
+    assert_eq!(budget.committed(), 20);
+    {
+        let mut scope = budget.scope();
+        owner.admit_in(&mut scope).unwrap();
+        assert_eq!(scope.committed(), 20);
+        scope.commit();
+    }
+    drop(owner);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn is_explicit_cap_refusal_distinguishes_cap_sources_and_errors() {
+    let mut capped = MemoryBudget::with_cap(Some(64));
+    let other_cap = MemoryBudget::with_cap(Some(128));
+    let mut host_budget = MemoryBudget::host_default();
+    let host = host_budget.limit();
+
+    let scope = capped.scope();
+    let workspace = scope.workspace("payload");
+    let cap_err = workspace.reserve(1, 65).unwrap_err();
+    let spill_err = workspace.over_budget_for_spill("spill");
+    let host_err_on_capped = workspace.reserve(1, host + 1).unwrap_err();
+    let alloc_err = super::reservation_error(1, "payload");
+    let overflow_err = workspace.vec::<u64>(usize::MAX).unwrap_err();
+    let value_err = VolasError::Value("not memory".into());
+    drop(scope);
+
+    assert!(capped.is_explicit_cap_refusal(&cap_err));
+    assert!(capped.is_explicit_cap_refusal(&spill_err));
+    assert!(!other_cap.is_explicit_cap_refusal(&cap_err));
+    assert!(!other_cap.is_explicit_cap_refusal(&spill_err));
+    assert!(!capped.is_explicit_cap_refusal(&host_err_on_capped));
+    assert!(!capped.is_explicit_cap_refusal(&alloc_err));
+    assert!(!capped.is_explicit_cap_refusal(&overflow_err));
+    assert!(!capped.is_explicit_cap_refusal(&value_err));
+
+    let host_scope = host_budget.scope();
+    let host_err = host_scope.workspace("payload").reserve(1, host + 1).unwrap_err();
+    drop(host_scope);
+    assert!(!host_budget.is_explicit_cap_refusal(&host_err));
+    assert!(!host_budget.is_explicit_cap_refusal(&cap_err));
+    assert!(!MemoryBudget::with_cap(Some(u64::MAX)).is_explicit_cap_refusal(&host_err));
+}

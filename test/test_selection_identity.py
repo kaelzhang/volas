@@ -13,7 +13,7 @@ def test_frame_missing_fill_shares_columns_under_the_cap(host_cap_library):
 
         import numpy as np
         import pyarrow as pa
-        from test.test_arrow_import_budget import _stream_directory_bytes
+        from test.test_arrow_import_budget import _find_exact_cap, _stream_directory_bytes
 
         n = cap // 10
         floats = np.arange(n, dtype=np.float64)
@@ -27,7 +27,21 @@ def test_frame_missing_fill_shares_columns_under_the_cap(host_cap_library):
         batch = pa.record_batch({"f": pa.array(floats, mask=float_mask), "i": pa.array(ints, mask=mask)})
         source_reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
         bitmap_bytes = ((n + 63) // 64) * 8
-        frame = volas.DataFrame.from_arrow(source_reader, copy=False, max_bytes=2 * bitmap_bytes + _stream_directory_bytes(2))
+        probe_mask = np.array([True, False], dtype=np.bool_)
+        probe_batch = pa.record_batch({
+            "f": pa.array(np.array([np.nan, 1.0], dtype=np.float64), mask=probe_mask),
+            "i": pa.array(np.array([0, 1], dtype=np.int32), mask=probe_mask),
+        })
+        overhead = _find_exact_cap(
+            lambda limit: volas.DataFrame.from_arrow(
+                pa.RecordBatchReader.from_batches(probe_batch.schema, [probe_batch]),
+                copy=False,
+                max_bytes=limit,
+            ),
+            16 + _stream_directory_bytes(2) + 2048,
+        ) - 16
+        assert _stream_directory_bytes(2) <= overhead <= _stream_directory_bytes(2) + 2 * 1024, overhead
+        frame = volas.DataFrame.from_arrow(source_reader, copy=False, max_bytes=2 * bitmap_bytes + overhead)
         source = frame.to_arrow()
 
         tracemalloc.start()

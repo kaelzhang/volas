@@ -62,7 +62,7 @@ pub(crate) fn sum_internal(
         return Ok(unsafe { out.finish() });
     }
     drop(out);
-    crate::raw::kernels::try_window_sum_careful::<false>(data, period, &workspace.with_resident(live))
+    crate::raw::kernels::try_window_sum_careful::<false>(data, period, workspace)
 }
 
 /// A failed proof of finiteness can also mean finite-input overflow.

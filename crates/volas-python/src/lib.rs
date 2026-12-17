@@ -12,6 +12,8 @@ use volas_directive::parse;
 #[cfg(test)]
 #[path = "../tests/entry_budget/mod.rs"]
 mod entry_budget;
+#[cfg(test)]
+mod adapter_contract_tests;
 
 mod array_like;
 mod arrow;
@@ -51,7 +53,6 @@ mod pandas;
 mod pandas_export;
 mod pickle;
 mod pickle_admit;
-mod pickle_continuation;
 mod pyheap;
 mod readers;
 mod reduction;
@@ -299,6 +300,7 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_csv, m)?)?;
     m.add_function(wrap_pyfunction!(to_datetime, m)?)?;
     m.add_function(wrap_pyfunction!(timezone::tz_database, m)?)?;
+    m.add_function(wrap_pyfunction!(timezone::_read_tzpath, m)?)?;
     m.add_function(wrap_pyfunction!(directive_stringify, m)?)?;
     m.add_function(wrap_pyfunction!(directive_lookback, m)?)?;
     m.add_function(wrap_pyfunction!(_directive_facts, m)?)?;

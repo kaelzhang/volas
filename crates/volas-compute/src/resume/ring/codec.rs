@@ -1,17 +1,17 @@
 //! Map a mathematical checkpoint's stages to the core ring transaction.
+#![allow(dead_code)]
 
 use volas_numeric::state_words::decode_unsigned;
-use std::ops::Range;
 
-use crate::ring::{RingLayout, RingNode, RingSeed, RingSnapshot, RingStep, RingTail};
+use crate::ring::{RingLayout, RingSeed, RingStep, RingTail};
 
 use super::{
     AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Result, SUMMARY,
-    Class, ExactMath, Rolling, Sample, WindowKind, WindowSpec, capacity_error, extrema, invalid_state, write_payload,
+    JointCellFact, ExactMath, Rolling, Sample, WindowKind, WindowSpec, extrema, invalid_state,
 };
 use crate::resume::{
     BINDING, HEADER, IndicatorCodec, SCHEMA, StageSpec, StageSpecs, StepOutcome, StepResult,
-    into_step_outcome, kernel, read_u32,
+    into_step_outcome,
 };
 use crate::resume::borrowed::advance_stage;
 use crate::resume::activity::RowInput;
@@ -79,13 +79,13 @@ impl<'a> NodeSpec<'a> {
 fn seed_moments(seed: RingSeed<'_>, suffix: &mut [f64]) {
     let slots = seed.tails.iter().take_while(|tail| tail.is_some()).count();
     let mut exact = if slots == 1 {
-        ExactMath::Dispersion(Default::default())
+        ExactMath::Dispersion(super::FixedVariance::new())
     } else {
-        ExactMath::Pair(Default::default())
+        ExactMath::Pair(super::FixedPairMoments::new())
     };
     for i in 0..seed.positions.len() {
         let sample = borrowed_sample(&seed.tails, seed.positions, i, slots).expect("authenticated retained row");
-        if matches!(sample.class(slots), Class::Finite) {
+        if matches!(sample.class(slots), JointCellFact::Finite) {
             exact.account(sample, true);
         }
     }
@@ -159,7 +159,7 @@ impl IndicatorCodec {
 
     /// Admit the ring for a successor with at most `rows` physical rows since
     /// its history start. Re-admit when a successor needs a larger layout.
-    pub fn ring_layouts_for_prefix(&self, rows: usize, out: &mut [RingLayout]) -> Result<()> {
+    pub(crate) fn ring_layouts_for_prefix(&self, rows: usize, out: &mut [RingLayout]) -> Result<()> {
         if out.len() != self.ring_node_count()? { return Err(invalid_state()); }
         if let Some(period) = self.rating_period() {
             let layouts = Direction::rating_layouts(period, rows);
@@ -180,7 +180,7 @@ impl IndicatorCodec {
         Ok(())
     }
 
-    pub fn seed_ring<'a>(&self, words: &'a [f64], out: &mut [RingSeed<'a>]) -> Result<()> {
+    pub(crate) fn seed_ring<'a>(&self, words: &'a [f64], out: &mut [RingSeed<'a>]) -> Result<()> {
         if out.len() != self.ring_node_count()?
             || (matches!(self.kernel, IndicatorKernel::Kst) && words.len() != self.ring_state_words()?)
             || words.first().map(|word| word.to_bits()) != Some(SCHEMA.to_bits()) { return Err(invalid_state()); }
@@ -225,7 +225,7 @@ impl IndicatorCodec {
 
     /// Stage a borrowed ring update from native numeric slots.
     #[allow(clippy::too_many_arguments)]
-    pub fn advance_scalar_ring(
+    pub(crate) fn advance_scalar_ring(
         &self, ring: &mut RingStep<'_>, first_node: usize, absolute: usize,
         values: &[volas_core::Scalar], clock: Clock, workspace: &AdmittedWorkspace,
         resident: u128,
@@ -500,148 +500,11 @@ fn borrowed_sample(tails: &[Option<RingTail<'_>>; 8], positions: &[f64], index: 
     Some(sample)
 }
 
-fn snapshot_window(
-    node: &RingNode<'_>, header: usize, prefix: usize, kernel_width: usize, tag: u32,
-) -> Result<(usize, usize)> {
-    let minimum = if tag == kernel::TAG_LINEAR_REGRESSION {
-        super::COUNTS + 2 * super::Numerator::WORDS
-    } else {
-        SUMMARY
-    };
-    let body = node.kernel.get(header..kernel_width).filter(|words| words.len() >= minimum)
-        .ok_or_else(invalid_state)?;
-    let at = |i| body[i];
-    let words = Words { at: &at, start: 0, len: body.len() };
-    let [len, ..] = Math::read_counts(words).ok_or_else(invalid_state)?;
-    if tag == kernel::TAG_LINEAR_REGRESSION {
-        for i in 0..2 {
-            super::Numerator::read(words.sub(super::COUNTS + i * super::Numerator::WORDS, super::Numerator::WORDS))
-                .ok_or_else(invalid_state)?;
-        }
-    } else {
-        for i in 0..super::SUMS {
-            Math::read_narrow(words.array(super::COUNTS + 3 * i)).ok_or_else(invalid_state)?;
-        }
-    }
-    let extent = node.layout.reach.min(prefix);
-    let start = node.count.checked_sub(len).ok_or_else(invalid_state)?;
-    if len > extent || node.positions.len() != node.count { return Err(invalid_state()); }
-    Ok((extent, start))
-}
-
-pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: &mut [f64]) -> Result<()> {
-    if nodes.is_empty() || nodes.end > snapshot.len() { return Err(invalid_state()); }
-    let first = snapshot.node(nodes.start).ok_or_else(invalid_state)?;
-    let binding = first.kernel.get(..BINDING).ok_or_else(invalid_state)?;
-    let tag = read_u32(binding[4]).ok_or_else(invalid_state)?;
-    if tag == kernel::TAG_DIRECTIONAL && kernel::binding_arg(binding, 0) == Some(DirectionalLine::Adxr.tag()) {
-        if nodes.len() != 2 || binding[0].to_bits() != SCHEMA.to_bits() { return Err(invalid_state()); }
-        let period = kernel::binding_arg(binding, 1).filter(|&period| period != 0).ok_or_else(invalid_state)?;
-        let lag = snapshot.node(nodes.start + 1).ok_or_else(invalid_state)?;
-        return Direction::snapshot_rating(first, lag, period, words);
-    }
-    let family = kernel::ring_family_descriptor(tag);
-    let count = match family.nodes {
-        kernel::RingNodeCount::Fixed(count) => count,
-        kernel::RingNodeCount::MavpSpan => {
-            let min = kernel::binding_arg(binding, 0).ok_or_else(invalid_state)?;
-            let max = kernel::binding_arg(binding, 1).ok_or_else(invalid_state)?;
-            max.checked_sub(min).and_then(|span| span.checked_add(1)).ok_or_else(invalid_state)?
-        }
-        kernel::RingNodeCount::OptionalArg { arg, base } => {
-            base + usize::from(kernel::binding_arg(binding, arg).ok_or_else(invalid_state)? != 0)
-        }
-        kernel::RingNodeCount::Stochastic => {
-            let rsi = kernel::binding_arg(binding, 2).ok_or_else(invalid_state)?;
-            let smoothing = kernel::binding_arg(binding, 3).ok_or_else(invalid_state)?;
-            1 + usize::from(rsi != 0) + smoothing
-        }
-    };
-    let local = if family.has_local { LOCAL } else { 0 };
-    if count != nodes.len() { return Err(invalid_state()); }
-    let cursor = IndicatorCursor::read(first.kernel.get(BINDING..HEADER).ok_or_else(invalid_state)?)
-        .ok_or_else(invalid_state)?;
-    let prefix = if family.unbounded_prefix { usize::MAX } else { cursor.range().len() };
-    let scalar_window = (family.has_scalar_window && kernel::binding_arg(binding, 1) == Some(1))
-        .then(|| usize::from(kernel::binding_arg(binding, 2).is_some_and(|period| period != 0)));
-    let derived = match tag {
-        kernel::TAG_WINDOW_REDUCTION => {
-            let op = kernel::binding_arg(binding, 1).ok_or_else(invalid_state)?;
-            let parameter = kernel::binding_arg(binding, 2).ok_or_else(invalid_state)?;
-            let reduction = super::reduction_from_parameters(op, parameter).ok_or_else(invalid_state)?;
-            ExactMath::borrowed_words(WindowKind::Reduction(reduction))
-        }
-        kernel::TAG_CORRELATION => ExactMath::borrowed_words(WindowKind::Correlation),
-        _ => 0,
-    };
-    let persisted_width = |i, header, live_width: usize| {
-        if scalar_window == Some(i) { Ok(header + SUMMARY) }
-        else { live_width.checked_sub(derived).ok_or_else(invalid_state) }
-    };
-    let mut expected = 0usize;
-    for (i, index) in nodes.clone().enumerate() {
-        let node = snapshot.node(index).ok_or_else(invalid_state)?;
-        let header = local + if i == 0 { HEADER } else { 0 };
-        let kernel_width = persisted_width(i, header, node.kernel.len())?;
-        if (node.kernel.len() != node.layout.kernel_words && node.kernel.len() != kernel_width)
-            || (i == 0 && (node.kernel.len() < HEADER || node.kernel[0].to_bits() != SCHEMA.to_bits()))
-        {
-            return Err(invalid_state());
-        }
-        let width = if node.layout.slots == 0 {
-            if node.count != 0 || node.layout.reach != 0 || scalar_window == Some(i) {
-                return Err(invalid_state());
-            }
-            node.kernel.len()
-        } else {
-            let (extent, start) = snapshot_window(&node, header, prefix, kernel_width, tag)?;
-            let slots = usize::from(node.layout.slots);
-            for j in start..node.count {
-                borrowed_sample(&node.tails, node.positions, j, slots).ok_or_else(invalid_state)?;
-            }
-            WindowSpec::payload_words(extent, slots)?.checked_add(kernel_width).ok_or_else(capacity_error)?
-        };
-        expected = expected.checked_add(width).ok_or_else(capacity_error)?;
-    }
-    if expected != words.len() { return Err(invalid_state()); }
-    let mut remaining = &mut *words;
-    for (i, index) in nodes.enumerate() {
-        let node = snapshot.node(index).ok_or_else(invalid_state)?;
-        let header = local + if i == 0 { HEADER } else { 0 };
-        let kernel_width = persisted_width(i, header, node.kernel.len())?;
-        let (kernel, tail) = remaining.split_at_mut(kernel_width);
-        kernel.copy_from_slice(node.kernel.get(..kernel_width).ok_or_else(invalid_state)?);
-        remaining = if node.layout.slots == 0 {
-            tail
-        } else {
-            let (extent, start) = snapshot_window(&node, header, prefix, kernel_width, tag)?;
-            let slots = usize::from(node.layout.slots);
-            let payload_width = WindowSpec::payload_words(extent, slots)?;
-            let (payload, tail) = tail.split_at_mut(payload_width);
-            write_payload(extent, slots, |i| {
-                borrowed_sample(&node.tails, node.positions, start + i, slots).unwrap_or_else(|| Sample::new(0, &[]))
-            }, node.count - start, payload);
-            tail
-        };
-    }
-    if tag == kernel::TAG_BETA {
-        let period = kernel::binding_arg(binding, 0).filter(|&value| value != 0).ok_or_else(invalid_state)?;
-        let clock = match read_u32(binding[3]) {
-            Some(0) => Clock::Observations,
-            Some(1) => Clock::Positions,
-            _ => return Err(invalid_state()),
-        };
-        let spec = Rolling::Beta(period).window().ok_or_else(invalid_state)?.for_prefix(prefix);
-        spec.canonicalize_beta(cursor, clock, &mut words[HEADER..])?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::raw::indicators::RecursivePpo;
-    use volas_core::{Column, MaterializationPlan, MemoryBudget};
+    use volas_core::{Column, MemoryBudget};
 
     #[test]
     fn ppo_kama_open_and_seed_use_the_reachable_physical_prefix() {
@@ -649,12 +512,8 @@ mod tests {
             IndicatorKernel::RecursivePpo(RecursivePpo::new(100_000_000, 5, 6).unwrap()),
             Default::default(),
         ).unwrap();
-        let mut plan = MaterializationPlan::new("compact PPO KAMA state", 11);
-        let slot = plan.push_workspace(0, 64 * 1024);
-        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut storage = plan.admit(&mut _s).unwrap();
-        let workspace = storage.workspace(slot).unwrap();
-        storage.finish(); _s.commit();
+        let budget = MemoryBudget::host_default();
+        let workspace = budget.workspace("compact PPO KAMA state");
 
         let prices = Column::f64((0..10).map(|row| 100.0 + row as f64).collect());
         let pass = codec.capture_pass(&[&prices], 40, 0..10, &[], &workspace).unwrap();
@@ -675,3 +534,6 @@ mod tests {
         assert_eq!(state.word_len(), codec.state_words_for_prefix(11).unwrap());
     }
 }
+
+#[cfg(test)]
+mod readout_tests;

@@ -56,9 +56,9 @@ pub(crate) fn lagged<const N: usize>(
         }
     };
     if lag == 1 {
-        return admit(len, 1, 0, budget, |_, admitted, slot| {
+        return admit(budget, |workspace| {
             let mut previous: Option<(usize, KernelRow)> = None;
-            output(admitted, slot, len, (0..len).map(|row| {
+            output(workspace, len, (0..len).map(|row| {
                 let current_class = classify(row);
                 if current_blocks_gap && current_class == KernelRow::Gap { return None; }
                 let (prior, prior_class) = if options.window_clock == Clock::Positions {
@@ -71,11 +71,11 @@ pub(crate) fn lagged<const N: usize>(
             }))
         });
     }
-    admit(len, 1, ObservationPlan::scratch_bytes(len), budget, |workspace, admitted, slot| {
+    admit(budget, |workspace| {
         let rows = ObservationPlan::classify(0..len, workspace, classify)?;
         let mut observed = 0usize;
         let observations = rows.observations();
-        output(admitted, slot, len, (0..len).map(|row| {
+        output(workspace, len, (0..len).map(|row| {
             let current_class = rows.row(row);
             if current_blocks_gap && current_class == KernelRow::Gap { return None; }
             let prior = if options.window_clock == Clock::Positions {
@@ -215,7 +215,7 @@ pub fn pivot(
 ) -> Result<Column> {
     let lookback = left.saturating_add(right);
     let len = source.len();
-    run(&[source], origin, KernelClock::Window { span: lookback.saturating_add(1) }, options, 1, budget, |rows, _, admitted, slot| {
+    run(&[source], origin, KernelClock::Window { span: lookback.saturating_add(1) }, options, budget, |rows, workspace, _| {
         let observations = rows.observations();
         let position = |row| match &observations {
             ObservationRows::Dense(positions) => positions.start + row,
@@ -223,7 +223,7 @@ pub fn pivot(
         };
         let positions = options.window_clock == Clock::Positions;
         let mut observed = 0usize;
-        output(admitted, slot, len, (0..len).map(|absolute| {
+        output(workspace, len, (0..len).map(|absolute| {
             if rows.row(absolute) == KernelRow::Gap {
                 return None;
             }
@@ -308,20 +308,13 @@ pub fn increase_from(
 pub fn repeat(
     data: &Column, period: usize, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    use volas_core::{BufferKind, DType, Lifetime, MaterializationPlan, SharingMode, ValiditySpec};
-
     validate_period(period)?;
     data.require_numeric()?;
     let rows = data.len();
-    let mut plan = MaterializationPlan::new("repeat output", rows);
-    let slot = plan.next_slot();
-    plan.push(BufferKind::FixedColumn {
-        dtype: DType::Bool, rows, spare: 0, validity: ValiditySpec::Bitmap { rows },
-    }, SharingMode::Owned, Lifetime::Persistent);
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope)?;
-    let mut values = admitted.alloc_vec(slot, rows)?;
-    let mut validity = admitted.alloc_validity_builder(slot, rows)?;
+    let scope = budget.scope();
+    let workspace = scope.workspace("repeat output");
+    let mut values = workspace.vec(rows)?;
+    let mut validity = crate::column_kernel::AdmittedValidity::new(rows, &workspace)?;
 
     let (mut observed, mut last_false, mut last_unknown) = (0usize, None, None);
     for row in 0..rows {
@@ -332,11 +325,11 @@ pub fn repeat(
             period,
             data.truth_at(row),
         );
-        values.push(out.unwrap_or(false));
-        validity.extend([out.is_some()]);
+        values.try_push(out.unwrap_or(false), &workspace)?;
+        validity.push(out.is_some());
     }
-    let result = Column::bool_with(values, validity.finish())?;
-    admitted.finish();
+    let validity = validity.finish(&workspace)?;
+    let result = crate::column_kernel::bool_column_from_admitted(values, validity, &workspace)?;
     scope.commit();
     Ok(result)
 }

@@ -94,15 +94,18 @@ def test_pickle_time_frame_omits_obsolete_refold_next_field():
     idx = np.array([0, 60], dtype='datetime64[s]')
     df = DataFrame({'close': [1.0, 2.0]}, index=idx, time_frame='1m')
     _, (state,) = df.__reduce_ex__(pickle.HIGHEST_PROTOCOL)
-    assert 'refold_next' not in state['time_frame']
+    assert state['version'] == 9
+    assert set(state) == {'format', 'version', 'type', 'index', 'columns', 'continuation'}
+    assert isinstance(state['continuation'], bytes)
     restored = pickle.loads(pickle.dumps(df))
     assert restored.equals(df)
 
     import volas_rs
 
-    state['time_frame']['refold_next'] = False
-    with pytest.raises(ValueError, match='invalid time frame record fields'):
-        volas_rs._unpickle(state)
+    with pytest.raises(ValueError, match='invalid record fields'):
+        volas_rs._unpickle({**state, 'refold_next': False})
+    with pytest.raises(ValueError, match='invalid record fields'):
+        volas_rs._unpickle({**state, 'time_frame': {'refold_next': False}})
 
 
 def test_numpy_string_dtype_export_rejects_non_str_na_value_except_na_object():
@@ -421,7 +424,7 @@ def test_csv_path_requires_writer_workspace_before_touching_destination(host_cap
                                     window=len(labels), max_lookback=1)
         existing, absent, invalid = map(Path, {[str(path), str(missing), str(invalid)]!r})
         for target in (existing, absent, invalid):
-            with pytest.raises(MemoryError, match="CSV workspace"):
+            with pytest.raises(MemoryError, match="CSV writer buffer"):
                 frame.to_csv(target)
         assert existing.read_bytes() == b"before"
         assert not absent.exists()

@@ -1,94 +1,86 @@
 //! Typed aggregators for cumulation (replaces stock-pandas's Python callables).
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use volas_core::materialization::{hashmap_table_bytes, AllocationOwner, BudgetScope};
+
+use crate::time_frame::TimeFrame;
 
 use volas_core::{
     Column, CombineOp, DType, DataFrame, ReductionOptions, Result, VolasError,
 };
 
-/// A column aggregator over a period's rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Agg {
-    /// First participating value.
-    First,
-    /// Maximum (numeric / datetime).
-    Max,
-    /// Minimum (numeric / datetime).
-    Min,
-    /// Last participating value.
-    Last,
-    /// Sum (numeric).
-    Sum,
-    /// Number of valid source cells, returned as I64.
-    Count,
+/// A failed time-grid or aggregation operation.
+#[derive(Debug)]
+pub enum TimeError {
+    Core(VolasError),
+    MissingOverrideColumn { column: String },
+    LabelOffGrid { interval: TimeFrame, label: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AggSpecSnapshot<Name = String> {
-    pub default: Agg,
-    pub ohlcv_defaults: bool,
-    pub by_name: Vec<(Name, Agg)>,
-    pub options: ReductionOptions,
-}
-
-impl Agg {
-    /// Parse an aggregator name (`first` / `max` / `min` / `last` / `sum` / `count`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VolasError::Value`] if `s` is not a supported aggregator name.
-    pub fn from_name(s: &str) -> Result<Agg> {
-        Ok(match s {
-            "first" => Agg::First,
-            "max" => Agg::Max,
-            "min" => Agg::Min,
-            "last" => Agg::Last,
-            "sum" => Agg::Sum,
-            "count" => Agg::Count,
-            _ => return Err(VolasError::Value(format!("unknown aggregator '{s}'"))),
-        })
-    }
-
-    /// The aggregator's name, as [`from_name`](Self::from_name) reads it.
-    pub fn name(&self) -> &'static str {
-        self.as_combine_op().name()
-    }
-
-    /// The core fold operation for this aggregator.
-    pub fn as_combine_op(&self) -> CombineOp {
+impl std::fmt::Display for TimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Agg::First => CombineOp::Keep,
-            Agg::Last => CombineOp::Replace,
-            Agg::Max => CombineOp::Max,
-            Agg::Min => CombineOp::Min,
-            Agg::Sum => CombineOp::Sum,
-            Agg::Count => CombineOp::Count,
+            Self::Core(error) => std::fmt::Display::fmt(error, f),
+            Self::MissingOverrideColumn { column } => {
+                write!(f, "aggregation spec: column {column:?} is not in the input frame")
+            }
+            Self::LabelOffGrid { interval, label } => write!(
+                f, "time_frame {}: label {label} is not a period start", interval.label(),
+            ),
         }
     }
+}
 
-    /// Reduce the values at `kept` positions of `col` to a one-row column.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if any index in `kept` is out of bounds, the column dtype does not
-    /// support this aggregator, a NaN policy rejects input, or reduction overflows.
-    pub fn reduce(&self, col: &Column, kept: &[usize], options: ReductionOptions) -> Result<Column> {
-        col.reduce_selection(self.as_combine_op(), kept, options)
+impl std::error::Error for TimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Core(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<VolasError> for TimeError {
+    fn from(error: VolasError) -> Self {
+        Self::Core(error)
+    }
+}
+
+impl From<TimeError> for VolasError {
+    fn from(error: TimeError) -> Self {
+        match error {
+            TimeError::Core(error) => error,
+            error => Self::Value(error.to_string()),
+        }
     }
 }
 
 /// Per-column aggregator assignment, with a default for unlisted columns.
 #[derive(Clone, Debug)]
 pub struct AggSpec {
-    default: Agg,
-    ohlcv_defaults: bool,
-    by_name: HashMap<String, Agg>,
-    options: ReductionOptions,
+    pub(crate) default: CombineOp,
+    pub(crate) ohlcv_defaults: bool,
+    overrides: Arc<Overrides>,
+    pub(crate) options: ReductionOptions,
 }
 
-const OHLCV_DEFAULTS: [(&str, Agg); 5] = [
-    ("open", Agg::First), ("high", Agg::Max), ("low", Agg::Min),
-    ("close", Agg::Last), ("volume", Agg::Sum),
+#[derive(Debug, Default)]
+struct Overrides {
+    data: HashMap<String, CombineOp>,
+    allocation: Mutex<Option<AllocationOwner>>,
+}
+
+impl Clone for Overrides {
+    fn clone(&self) -> Self {
+        Self { data: self.data.clone(), allocation: Mutex::new(None) }
+    }
+}
+
+const OHLCV_DEFAULTS: [(&str, CombineOp); 5] = [
+    ("open", CombineOp::Keep), ("high", CombineOp::Max), ("low", CombineOp::Min),
+    ("close", CombineOp::Replace), ("volume", CombineOp::Sum),
 ];
 
 impl AggSpec {
@@ -106,81 +98,66 @@ impl AggSpec {
     /// every other column falls back to `last`.
     pub fn ohlcv() -> Self {
         Self {
-            default: Agg::Last,
+            default: CombineOp::Replace,
             ohlcv_defaults: true,
-            by_name: HashMap::new(),
+            overrides: Arc::new(Overrides::default()),
             options: ReductionOptions::default(),
         }
     }
 
     /// A literal spec with a default aggregator and per-column overrides.
-    pub fn new(default: Agg, by_name: impl IntoIterator<Item = (String, Agg)>) -> Self {
+    pub fn new(default: CombineOp, by_name: impl IntoIterator<Item = (String, CombineOp)>) -> Self {
         AggSpec {
             default,
             ohlcv_defaults: false,
-            by_name: by_name.into_iter().collect(),
+            overrides: Arc::new(Overrides {
+                data: by_name.into_iter().collect(), allocation: Mutex::new(None),
+            }),
             options: ReductionOptions::default(),
         }
     }
 
-    /// Restore explicit overrides and derive the OHLCV baseline from its flag.
-    #[doc(hidden)]
-    pub fn from_assignments(snapshot: AggSpecSnapshot) -> Result<Self> {
-        let AggSpecSnapshot { default, ohlcv_defaults, by_name, options } = snapshot;
-        let mut overrides = HashMap::new();
-        volas_core::reserve_row_storage(by_name.len(), "aggregation override directory", |count| {
-            overrides.try_reserve(count)
-        })?;
-        for (name, op) in by_name {
-            if overrides.insert(name, op).is_some() {
-                return Err(VolasError::Value("aggregation spec: duplicate override".into()));
-            }
-        }
-        Ok(AggSpec { default, ohlcv_defaults, by_name: overrides, options })
-    }
-
-    /// Snapshot the fallback, OHLCV flag, sorted explicit overrides and reduction options.
-    #[doc(hidden)]
-    pub fn assignments(&self) -> AggSpecSnapshot {
-        let mut by_name: Vec<(String, Agg)> =
-            self.by_name.iter().map(|(name, &op)| (name.clone(), op)).collect();
-        by_name.sort_by(|a, b| a.0.cmp(&b.0));
-        AggSpecSnapshot {
-            default: self.default,
-            ohlcv_defaults: self.ohlcv_defaults,
-            by_name,
-            options: self.options,
-        }
-    }
-
-    /// Borrow sorted explicit override names for serialization.
-    #[doc(hidden)]
-    pub fn assignments_ref_in_budget<'a>(
-        &'a self,
-        budget: &mut volas_core::MemoryBudget,
-    ) -> Result<AggSpecSnapshot<&'a str>> {
-        let count = self.by_name.len();
-        let mut scope = budget.scope();
-        scope.charge_persistent(
-            count,
-            count as u128 * std::mem::size_of::<(&str, Agg)>() as u128,
-            "aggregation override references",
-        )?;
-        let mut by_name = volas_core::reserve_rows(count, "aggregation override references")?;
-        by_name.extend(self.by_name.iter().map(|(name, &op)| (name.as_str(), op)));
-        by_name.sort_unstable_by_key(|entry| entry.0);
-        scope.commit();
-        Ok(AggSpecSnapshot {
-            default: self.default,
-            ohlcv_defaults: self.ohlcv_defaults,
-            by_name,
-            options: self.options,
-        })
-    }
-
     /// Override (or add) a column's aggregator.
-    pub fn set(&mut self, name: impl Into<String>, agg: Agg) {
-        self.by_name.insert(name.into(), agg);
+    pub fn set(&mut self, name: impl Into<String>, op: CombineOp) {
+        self.mutable_overrides().insert(name.into(), op);
+    }
+
+    pub(crate) fn overrides(&self) -> &HashMap<String, CombineOp> {
+        &self.overrides.data
+    }
+
+    fn mutable_overrides(&mut self) -> &mut HashMap<String, CombineOp> {
+        let overrides = Arc::make_mut(&mut self.overrides);
+        *overrides.allocation.get_mut().unwrap_or_else(|error| error.into_inner()) = None;
+        &mut overrides.data
+    }
+
+    pub(crate) fn override_bytes(count: usize, name_bytes: u128) -> u128 {
+        hashmap_table_bytes::<String, CombineOp>(count) + name_bytes
+            + (size_of::<Overrides>() + 2 * size_of::<usize>()) as u128
+    }
+
+    pub(crate) fn with_decoded_overrides(
+        self, data: HashMap<String, CombineOp>, owner: AllocationOwner,
+    ) -> Self {
+        Self {
+            overrides: Arc::new(Overrides { data, allocation: Mutex::new(Some(owner)) }),
+            ..self
+        }
+    }
+
+    pub(crate) fn admit_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
+        let mut allocation = self.overrides.allocation.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(owner) = allocation.as_ref() {
+            return owner.admit_in(scope);
+        }
+        let data = self.overrides();
+        let bytes = Self::override_bytes(
+            data.capacity(), data.keys().map(|key| key.capacity() as u128).sum(),
+        );
+        let reservation = scope.workspace("aggregation overrides").reserve(data.len(), bytes)?;
+        *allocation = Some(reservation.publish_from_scope(scope, bytes)?);
+        Ok(())
     }
 
     /// Output dtype of aggregating a column with `name` and `raw` dtype.
@@ -194,20 +171,21 @@ impl AggSpec {
         source: &DataFrame,
         scope: &mut volas_core::BudgetScope<'_>,
     ) -> Result<DataFrame> {
-        let mut output = crate::forming_bar::clone_frame(source, scope, crate::fold_plan::ROLE)?;
+        let mut output = source.try_clone_in_budget(scope)?;
         for (name, column) in source.names().iter().zip(source.columns()) {
             let dtype = self.result_dtype(name, column.dtype());
             if dtype != column.dtype() {
-                output.set_column(name, Column::na_of(dtype, 0)?)?;
+                output.set_column_in_budget(name, Column::na_of(dtype, 0)?, scope)?;
             }
         }
+        output.admit_storage_in(scope)?;
         Ok(output)
     }
 
     /// Explicit per-column assignments.
     #[doc(hidden)]
     pub fn override_names(&self) -> impl Iterator<Item = &str> {
-        self.by_name.keys().map(String::as_str)
+        self.overrides().keys().map(String::as_str)
     }
 
     /// Preserve the source operation for each column the data rename changed.
@@ -215,10 +193,10 @@ impl AggSpec {
         let changed = || before.iter().zip(after).filter(|(old, new)| old != new);
         let mut spec = self.clone();
         for (old, _) in changed() {
-            spec.by_name.remove(old);
+            spec.mutable_overrides().remove(old);
         }
         for (old, new) in changed() {
-            spec.set(new.clone(), self.agg_for(old));
+            spec.set(new.clone(), self.op_for(old));
         }
         spec
     }
@@ -229,13 +207,15 @@ impl AggSpec {
         self.retain_overrides(|name| frame.has_column(name));
     }
 
-    fn retain_overrides(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.by_name.retain(|name, _| keep(name));
+    fn retain_overrides(&mut self, keep: impl Fn(&str) -> bool) {
+        if self.overrides().keys().any(|name| !keep(name)) {
+            self.mutable_overrides().retain(|name, _| keep(name));
+        }
     }
 
     /// The aggregator for a column (the default if unset).
-    pub fn agg_for(&self, name: &str) -> Agg {
-        self.by_name.get(name).copied().unwrap_or_else(|| {
+    pub fn op_for(&self, name: &str) -> CombineOp {
+        self.overrides().get(name).copied().unwrap_or_else(|| {
             if self.ohlcv_defaults {
                 OHLCV_DEFAULTS.into_iter().find_map(|(key, op)| (key == name).then_some(op))
                     .unwrap_or(self.default)
@@ -245,18 +225,12 @@ impl AggSpec {
         })
     }
 
-    /// The core combine operation for a column.
-    #[doc(hidden)]
-    pub fn op_for(&self, name: &str) -> CombineOp {
-        self.agg_for(name).as_combine_op()
-    }
-
     /// Whether both specs assign the same effective aggregator to every given
     /// data column and use the same reduction options.
     #[doc(hidden)]
     pub fn equivalent_for(&self, other: &Self, names: &[String]) -> bool {
         self.options == other.options
-            && names.iter().all(|name| self.agg_for(name) == other.agg_for(name))
+            && names.iter().all(|name| self.op_for(name) == other.op_for(name))
     }
 
     /// Check every column of `df` against the support table
@@ -264,13 +238,11 @@ impl AggSpec {
     /// spec asks for, say, the `max` of a `str` column is rejected up front, by
     /// `cumulate` and by a `time_frame` frame's construction alike.
     #[doc(hidden)]
-    pub fn check(&self, df: &DataFrame) -> Result<()> {
-        if let Some(name) = self.override_names().filter(|&name| !df.has_column(name)).min() {
-            return Err(VolasError::Value(format!(
-                "aggregation spec: column {name:?} is not in the input frame"
-            )));
+    pub fn check(&self, frame: &DataFrame) -> std::result::Result<(), TimeError> {
+        if let Some(name) = self.override_names().filter(|&name| !frame.has_column(name)).min() {
+            return Err(TimeError::MissingOverrideColumn { column: name.to_owned() });
         }
-        for (name, col) in df.names().iter().zip(df.columns()) {
+        for (name, col) in frame.names().iter().zip(frame.columns()) {
             check_aggregation_dtype(self.op_for(name), name, col.dtype())?;
         }
         Ok(())
@@ -311,57 +283,17 @@ impl Default for AggSpec {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../volas-core/tests/support/allocation.rs"]
-pub(crate) mod allocation;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn spec_defaults_and_overrides() {
         let mut spec = AggSpec::ohlcv();
-        assert_eq!(spec.agg_for("open"), Agg::First);
-        assert_eq!(spec.agg_for("volume"), Agg::Sum);
-        assert_eq!(spec.agg_for("anything"), Agg::Last);
-        spec.set("volume", Agg::Last);
-        assert_eq!(spec.agg_for("volume"), Agg::Last);
-    }
-
-    #[test]
-    fn assignments_round_trip_preserves_rename_and_projection() {
-        let names = ["open", "high", "low", "close", "volume", "custom"];
-        for baseline in [AggSpec::ohlcv(), AggSpec::new(Agg::First, [])] {
-            for agg in [Agg::First, Agg::Max, Agg::Min, Agg::Last, Agg::Sum] {
-                let mut original = baseline.clone();
-                for name in names {
-                    original.set(name, agg);
-                }
-                let restored = AggSpec::from_assignments(original.assignments()).unwrap();
-                assert_eq!(restored.assignments(), original.assignments());
-                for dropped in names {
-                    let mapping = HashMap::from([(dropped.to_owned(), "renamed".to_owned())]);
-                    let kept = names.into_iter().filter(|&name| name != dropped);
-                    let frame = DataFrame::new(
-                        kept.map(str::to_owned).collect(), vec![Column::f64(vec![0.]); names.len() - 1], None,
-                    ).unwrap();
-                    let (mut original_projected, mut restored_projected) = (original.clone(), restored.clone());
-                    original_projected.retain_columns(&frame);
-                    restored_projected.retain_columns(&frame);
-                    for name in names.into_iter().chain(["renamed", "unlisted"]) {
-                        assert_eq!(restored_projected.agg_for(name), original_projected.agg_for(name), "project {dropped}: {name}");
-                    }
-                    let from = names.map(str::to_owned);
-                    let to = from.clone().map(|name| mapping.get(&name).cloned().unwrap_or(name));
-                    let original_renamed = original.renamed(&from, &to);
-                    let restored_renamed = restored.renamed(&from, &to);
-                    for name in names.into_iter().chain(["renamed", "unlisted"]) {
-                        assert_eq!(restored_renamed.agg_for(name), original_renamed.agg_for(name), "rename {dropped}: {name}");
-                    }
-                }
-            }
-        }
+        assert_eq!(spec.op_for("open"), CombineOp::Keep);
+        assert_eq!(spec.op_for("volume"), CombineOp::Sum);
+        assert_eq!(spec.op_for("anything"), CombineOp::Replace);
+        spec.set("volume", CombineOp::Replace);
+        assert_eq!(spec.op_for("volume"), CombineOp::Replace);
     }
 
     #[test]
@@ -369,23 +301,23 @@ mod tests {
         let col = Column::f64(vec![3.0, 1.0, 4.0, 1.0]);
         let kept = [0, 1, 2, 3];
         assert_eq!(
-            Agg::First.reduce(&col, &kept, ReductionOptions::default()).unwrap(),
+            col.reduce_selection(CombineOp::Keep, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![3.0])
         );
         assert_eq!(
-            Agg::Last.reduce(&col, &kept, ReductionOptions::default()).unwrap(),
+            col.reduce_selection(CombineOp::Replace, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![1.0])
         );
         assert_eq!(
-            Agg::Max.reduce(&col, &kept, ReductionOptions::default()).unwrap(),
+            col.reduce_selection(CombineOp::Max, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![4.0])
         );
         assert_eq!(
-            Agg::Min.reduce(&col, &kept, ReductionOptions::default()).unwrap(),
+            col.reduce_selection(CombineOp::Min, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![1.0])
         );
         assert_eq!(
-            Agg::Sum.reduce(&col, &kept, ReductionOptions::default()).unwrap(),
+            col.reduce_selection(CombineOp::Sum, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![9.0])
         );
     }
@@ -393,73 +325,63 @@ mod tests {
     #[test]
     fn an_integer_sum_never_wraps() {
         let col = Column::i64(vec![i64::MAX, 1]);
-        let err = Agg::Sum.reduce(&col, &[0, 1], ReductionOptions::default()).unwrap_err();
+        let err = col.reduce_selection(CombineOp::Sum, &[0, 1], ReductionOptions::default()).unwrap_err();
         assert!(matches!(err, VolasError::Overflow(_)), "{err}");
-        assert_eq!(Agg::Sum.reduce(&col, &[0], ReductionOptions::default()).unwrap(), Column::i64(vec![i64::MAX]));
-    }
-
-    #[test]
-    fn as_combine_op_maps_each_aggregator() {
-        assert_eq!(Agg::First.as_combine_op(), CombineOp::Keep);
-        assert_eq!(Agg::Last.as_combine_op(), CombineOp::Replace);
-        assert_eq!(Agg::Max.as_combine_op(), CombineOp::Max);
-        assert_eq!(Agg::Min.as_combine_op(), CombineOp::Min);
-        assert_eq!(Agg::Sum.as_combine_op(), CombineOp::Sum);
-        assert_eq!(Agg::Count.as_combine_op(), CombineOp::Count);
+        assert_eq!(col.reduce_selection(CombineOp::Sum, &[0], ReductionOptions::default()).unwrap(), Column::i64(vec![i64::MAX]));
     }
 
     #[test]
     fn sum_on_string_errors() {
         let col = Column::str(vec!["a".into(), "b".into()]);
-        assert!(Agg::Sum.reduce(&col, &[0, 1], ReductionOptions::default()).is_err());
+        assert!(col.reduce_selection(CombineOp::Sum, &[0, 1], ReductionOptions::default()).is_err());
         // first/last still work on strings
         assert_eq!(
-            Agg::First.reduce(&col, &[0, 1], ReductionOptions::default()).unwrap(),
+            col.reduce_selection(CombineOp::Keep, &[0, 1], ReductionOptions::default()).unwrap(),
             Column::str(vec!["a".into()])
         );
     }
 
     #[test]
     fn from_name_parses_all_and_rejects_unknown() {
-        assert_eq!(Agg::from_name("first").unwrap(), Agg::First);
-        assert_eq!(Agg::from_name("max").unwrap(), Agg::Max);
-        assert_eq!(Agg::from_name("min").unwrap(), Agg::Min);
-        assert_eq!(Agg::from_name("last").unwrap(), Agg::Last);
-        assert_eq!(Agg::from_name("sum").unwrap(), Agg::Sum);
-        assert_eq!(Agg::from_name("count").unwrap(), Agg::Count);
-        assert!(Agg::from_name("median").is_err());
+        assert_eq!(CombineOp::from_name("first").unwrap(), CombineOp::Keep);
+        assert_eq!(CombineOp::from_name("max").unwrap(), CombineOp::Max);
+        assert_eq!(CombineOp::from_name("min").unwrap(), CombineOp::Min);
+        assert_eq!(CombineOp::from_name("last").unwrap(), CombineOp::Replace);
+        assert_eq!(CombineOp::from_name("sum").unwrap(), CombineOp::Sum);
+        assert_eq!(CombineOp::from_name("count").unwrap(), CombineOp::Count);
+        assert!(CombineOp::from_name("median").is_err());
     }
 
     #[test]
     fn reduce_over_i64_and_datetime_columns() {
         let ints = Column::i64(vec![3, 1, 4, 1]);
         assert_eq!(
-            Agg::Max.reduce(&ints, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
+            ints.reduce_selection(CombineOp::Max, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
             Column::i64(vec![4])
         );
         assert_eq!(
-            Agg::Min.reduce(&ints, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
+            ints.reduce_selection(CombineOp::Min, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
             Column::i64(vec![1])
         );
         assert_eq!(
-            Agg::Sum.reduce(&ints, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
+            ints.reduce_selection(CombineOp::Sum, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
             Column::i64(vec![9])
         );
 
         // Datetime max/min stay in the datetime dtype.
         let ts = Column::datetime(vec![100, 500, 200]).unwrap();
         assert_eq!(
-            Agg::Max.reduce(&ts, &[0, 1, 2], ReductionOptions::default()).unwrap(),
+            ts.reduce_selection(CombineOp::Max, &[0, 1, 2], ReductionOptions::default()).unwrap(),
             Column::datetime(vec![500]).unwrap()
         );
         assert_eq!(
-            Agg::Min.reduce(&ts, &[0, 1, 2], ReductionOptions::default()).unwrap(),
+            ts.reduce_selection(CombineOp::Min, &[0, 1, 2], ReductionOptions::default()).unwrap(),
             Column::datetime(vec![100]).unwrap()
         );
 
         // Sum on a bool column is a dtype error (hits the fallback arm).
         let flags = Column::bool(vec![true, false]);
-        assert!(Agg::Sum.reduce(&flags, &[0, 1], ReductionOptions::default()).is_err());
+        assert!(flags.reduce_selection(CombineOp::Sum, &[0, 1], ReductionOptions::default()).is_err());
     }
 
     #[test]
@@ -468,30 +390,30 @@ mod tests {
         let all = [0, 1, 2];
         // Default propagation keeps the NaN valid for every aggregate.
         let f = Column::f64(vec![1.0, f64::NAN, 3.0]);
-        for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
-            let out = agg.reduce(&f, &all, ReductionOptions::default()).unwrap();
+        for agg in [CombineOp::Keep, CombineOp::Replace, CombineOp::Max, CombineOp::Min, CombineOp::Sum] {
+            let out = f.reduce_selection(agg, &all, ReductionOptions::default()).unwrap();
             assert!(out.is_valid(0) && out.get_f64(0).is_nan(), "{agg:?}");
         }
-        assert_eq!(Agg::First.reduce(&f, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![1.0]));
-        assert_eq!(Agg::Last.reduce(&f, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![3.0]));
+        assert_eq!(f.reduce_selection(CombineOp::Keep, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![1.0]));
+        assert_eq!(f.reduce_selection(CombineOp::Replace, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![3.0]));
         let s = Column::str_from_options([Some("a".into()), None]);
-        assert_eq!(Agg::First.reduce(&s, &[0, 1], ReductionOptions::default()).unwrap(), Column::str(vec!["a".into()]));
-        assert!(!Agg::First.reduce(&s, &[1], ReductionOptions::default()).unwrap().is_valid(0));
+        assert_eq!(s.reduce_selection(CombineOp::Keep, &[0, 1], ReductionOptions::default()).unwrap(), Column::str(vec!["a".into()]));
+        assert!(!s.reduce_selection(CombineOp::Keep, &[1], ReductionOptions::default()).unwrap().is_valid(0));
         let nan = Column::f64(vec![f64::NAN]);
-        let out = Agg::Max.reduce(&nan, &[0], ReductionOptions::default()).unwrap();
+        let out = nan.reduce_selection(CombineOp::Max, &[0], ReductionOptions::default()).unwrap();
         assert!(out.is_valid(0) && out.get_f64(0).is_nan(), "all NaN");
         // NA payload does not participate, and the integer dtype is preserved.
         let ints = Column::i64_with(vec![-5, 999, 2], Validity::from_valid_iter(3, [true, false, true]).unwrap()).unwrap();
-        for (agg, expected) in [(Agg::Max, 2), (Agg::Min, -5), (Agg::Sum, -3)] {
-            let out = agg.reduce(&ints, &all, ReductionOptions::default()).unwrap();
+        for (agg, expected) in [(CombineOp::Max, 2), (CombineOp::Min, -5), (CombineOp::Sum, -3)] {
+            let out = ints.reduce_selection(agg, &all, ReductionOptions::default()).unwrap();
             assert_eq!(out, Column::i64(vec![expected]), "{agg:?}");
         }
-        assert_eq!(Agg::Max.reduce(&ints, &[0, 2], ReductionOptions::default()).unwrap(), Column::i64(vec![2]));
-        assert_eq!(Agg::Sum.reduce(&Column::f32(vec![1.5, 2.0]), &[0, 1], ReductionOptions::default()).unwrap(), Column::f32(vec![3.5]));
-        assert_eq!(Agg::Min.reduce(&Column::i32(vec![4, -2]), &[0, 1], ReductionOptions::default()).unwrap(), Column::i32(vec![-2]));
+        assert_eq!(ints.reduce_selection(CombineOp::Max, &[0, 2], ReductionOptions::default()).unwrap(), Column::i64(vec![2]));
+        assert_eq!(Column::f32(vec![1.5, 2.0]).reduce_selection(CombineOp::Sum, &[0, 1], ReductionOptions::default()).unwrap(), Column::f32(vec![3.5]));
+        assert_eq!(Column::i32(vec![4, -2]).reduce_selection(CombineOp::Min, &[0, 1], ReductionOptions::default()).unwrap(), Column::i32(vec![-2]));
         // the support table: a datetime has no sum
         let ts = Column::datetime(vec![100, 500]).unwrap();
-        assert!(Agg::Sum.reduce(&ts, &[0, 1], ReductionOptions::default()).is_err());
+        assert!(ts.reduce_selection(CombineOp::Sum, &[0, 1], ReductionOptions::default()).is_err());
     }
 
     #[test]
@@ -504,9 +426,9 @@ mod tests {
         .unwrap();
         let mut spec = AggSpec::ohlcv();
         spec.check(&df).unwrap(); // `sym` falls back to `last`
-        spec.set("sym", Agg::Max);
+        spec.set("sym", CombineOp::Max);
         assert_eq!(
-            spec.check(&df).unwrap_err(),
+            VolasError::from(spec.check(&df).unwrap_err()),
             VolasError::DType("aggregation spec: cannot max the str column \"sym\"".into())
         );
     }
@@ -541,8 +463,8 @@ mod tests {
             [2., 1., 9., 1., 0.],
         ];
         for (source, (col, count)) in cols.iter().zip([4, 4, 4, 3, 4, 3]).enumerate() {
-            for (operation, agg) in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum, Agg::Count].into_iter().enumerate() {
-                let batch = agg.reduce(col, &[0, 1, 2, 3], ReductionOptions::default());
+            for (operation, agg) in [CombineOp::Keep, CombineOp::Replace, CombineOp::Max, CombineOp::Min, CombineOp::Sum, CombineOp::Count].into_iter().enumerate() {
+                let batch = col.reduce_selection(agg, &[0, 1, 2, 3], ReductionOptions::default());
                 let mut budget = volas_core::MemoryBudget::host_default();
                 let folded = (0..4).try_fold(
                     Cumulator::new(TimeFrame::Sec1, AggSpec::new(agg, [])),
@@ -561,7 +483,7 @@ mod tests {
                             .columns()[0]
                             .clone();
                         assert!(b.equals(&fold), "{agg:?} {}", col.dtype());
-                        if agg == Agg::Count {
+                        if agg == CombineOp::Count {
                             assert_eq!(b.as_i64().unwrap(), [count]);
                             assert_eq!(fold.as_i64().unwrap(), [count]);
                             for output in [&b, &fold] {
@@ -569,7 +491,7 @@ mod tests {
                                 assert!(output.is_valid(0));
                             }
                         } else {
-                            assert_ne!((col.dtype(), agg), (DType::Datetime, Agg::Sum));
+                            assert_ne!((col.dtype(), agg), (DType::Datetime, CombineOp::Sum));
                             let value = expected[source][operation];
                             for output in [&b, &fold] {
                                 assert_eq!(output.dtype(), col.dtype());
@@ -585,7 +507,7 @@ mod tests {
                         }
                     }
                     Err(error) => {
-                        assert_eq!((col.dtype(), agg), (DType::Datetime, Agg::Sum));
+                        assert_eq!((col.dtype(), agg), (DType::Datetime, CombineOp::Sum));
                         assert!(matches!(error, VolasError::DType(_)));
                         assert!(matches!(folded, Err(VolasError::DType(_))), "{agg:?} {}", col.dtype());
                     }
@@ -596,64 +518,10 @@ mod tests {
 
     #[test]
     fn default_spec_and_max_min_dtype_errors() {
-        assert_eq!(AggSpec::default().agg_for("open"), Agg::First);
+        assert_eq!(AggSpec::default().op_for("open"), CombineOp::Keep);
         // Max / Min on a non-numeric column hit the dtype-error path (exercises name()).
         let flags = Column::bool(vec![true, false]);
-        assert!(Agg::Max.reduce(&flags, &[0, 1], ReductionOptions::default()).is_err());
-        assert!(Agg::Min.reduce(&flags, &[0, 1], ReductionOptions::default()).is_err());
+        assert!(flags.reduce_selection(CombineOp::Max, &[0, 1], ReductionOptions::default()).is_err());
+        assert!(flags.reduce_selection(CombineOp::Min, &[0, 1], ReductionOptions::default()).is_err());
     }
-}
-
-#[cfg(test)]
-#[test]
-fn borrowed_aggregation_snapshot_is_sorted_without_copying_names() {
-    use volas_core::{MemoryBudget, NanPolicy};
-
-    let options = ReductionOptions { skipna: false, min_count: 4, nan_policy: NanPolicy::Raise };
-    let names = ["open", "volume", "x"];
-    let values = [Agg::First, Agg::Count, Agg::Max];
-    let mut forward = AggSpec::ohlcv().with_reduction_options(options);
-    let mut reverse = forward.clone();
-    for (name, op) in names.into_iter().zip(values) {
-        forward.set(name, op);
-    }
-    for (name, op) in names.into_iter().zip(values).rev() {
-        reverse.set(name, op);
-    }
-    let bytes = names.len() * std::mem::size_of::<(&str, Agg)>();
-    let alignment = std::mem::align_of::<(&str, Agg)>();
-    let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
-    let (failed, fired) = allocation::refuse_next_layout(bytes, alignment, || {
-        forward.assignments_ref_in_budget(&mut budget)
-    });
-    assert!(fired);
-    assert!(matches!(failed, Err(VolasError::Memory(message)) if message.contains("aggregation override references")));
-    assert_eq!(budget.committed(), 0);
-
-    for spec in [&forward, &reverse] {
-        let owned = spec.assignments();
-        let ((), calls, requested) = allocation::measure(|| {
-            budget.transient(|scope| {
-                let snapshot = spec.assignments_ref_in_budget(scope).unwrap();
-                assert_eq!(scope.committed(), bytes as u128);
-                assert_eq!(snapshot.default, Agg::Last);
-                assert_eq!(snapshot.default, owned.default);
-                assert!(snapshot.ohlcv_defaults);
-                assert_eq!(snapshot.ohlcv_defaults, owned.ohlcv_defaults);
-                assert_eq!(snapshot.options, options);
-                assert_eq!(snapshot.options, owned.options);
-                assert_eq!(snapshot.by_name, [("open", Agg::First), ("volume", Agg::Count), ("x", Agg::Max)]);
-                for ((name, op), (owned_name, owned_op)) in snapshot.by_name.iter().zip(&owned.by_name) {
-                    assert_eq!((*name, *op), (owned_name.as_str(), *owned_op));
-                    let key = spec.by_name.get_key_value(*name).unwrap().0;
-                    assert_eq!(name.as_ptr(), key.as_ptr());
-                }
-            })
-        });
-        assert_eq!((calls, requested), (1, bytes));
-        assert_eq!(budget.committed(), 0);
-    }
-    let mut short = MemoryBudget::with_cap(Some(bytes as u64 - 1));
-    assert!(matches!(forward.assignments_ref_in_budget(&mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short.committed(), 0);
 }

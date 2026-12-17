@@ -570,8 +570,10 @@ impl<'a> WideExpansion<'a> {
         b: &Self,
         count: usize,
     ) -> Result<Wide, SpillExhausted> {
-        self.try_comoment_numerator(a, b, count as f64)?
-            .try_mean(count)
+        self.certify_bounded_comoment(
+            a, b, count as f64,
+            |moment| moment.try_mean(count),
+        )
     }
 
     #[cold]

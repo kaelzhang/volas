@@ -110,15 +110,16 @@ def test_pickle_rejects_a_different_volatility_observer():
     from .test_pickle_copy import state_of
 
     prices = [8.0, 12.0, 18.0, 10.0]
-    frame = DataFrame({"high": prices, "low": prices, "close": prices})
-    frame["atr:2"]
-    frame["natr:2"]
-    state = state_of(frame)
-    atr, natr = state["computed"]
-    assert atr["state"] is not None and natr["state"] is not None
-    atr["state"] = natr["state"]
-    with pytest.raises(ValueError, match='the frame.s continuation is not its own'):
-        volas_rs._unpickle(state)
+    atr_frame = DataFrame({"high": prices, "low": prices, "close": prices})
+    atr_frame["atr:2"]
+    natr_frame = DataFrame({"high": prices, "low": prices, "close": prices})
+    natr_frame["natr:2"]
+    atr_state = state_of(atr_frame)
+    natr_state = state_of(natr_frame)
+    assert atr_state["version"] == 9 and isinstance(atr_state["continuation"], bytes)
+    tampered = dict(atr_state, continuation=natr_state["continuation"])
+    with pytest.raises(ValueError, match="live continuation does not match"):
+        volas_rs._unpickle(tampered)
 
 
 def test_a_missing_high_in_a_cached_block_leaves_the_prior_close_intact():

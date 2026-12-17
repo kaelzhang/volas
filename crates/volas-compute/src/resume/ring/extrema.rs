@@ -1,4 +1,5 @@
 //! The monotone deque stored with a rolling minimum or maximum checkpoint.
+#![allow(dead_code)]
 
 use volas_numeric::state_words::decode_unsigned;
 use crate::ring::RingStep;

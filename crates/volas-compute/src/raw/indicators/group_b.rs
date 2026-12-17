@@ -130,8 +130,8 @@ pub(crate) fn vortex_with_workspace(
             super::tr_at(high, low, close, i),
         ]));
     }
-    let terms_live = terms.capacity() as u128 * size_of::<[f64; 2]>() as u128;
-    let means = kernels::sma_internal_pair(&terms, n, 1, &workspace.with_resident(terms_live), |pair| pair)?;
+    let _terms_live = terms.capacity() as u128 * size_of::<[f64; 2]>() as u128;
+    let means = kernels::sma_internal_pair(&terms, n, 1, workspace, |pair| pair)?;
     if !normal_ratio_operands::<false>(&means, n) && !vortex_terms_in_range(&terms) {
         return vortex_settle(means, terms, [high, low, close], n, plus, workspace);
     }
@@ -257,8 +257,8 @@ fn brar_with_workspace<const CLAMP: bool>(
         let clamp = |x: f64| if CLAMP { x.max(0.0) } else { x };
         [missing::term(&[high, base], clamp(high - base)), missing::term(&[base, low], clamp(base - low))]
     }));
-    let inputs_live = inputs.capacity() as u128 * size_of::<[f64; 2]>() as u128;
-    let means = kernels::sma_internal_pair(&inputs, n, start, &workspace.with_resident(inputs_live), |pair| pair)?;
+    let _inputs_live = inputs.capacity() as u128 * size_of::<[f64; 2]>() as u128;
+    let means = kernels::sma_internal_pair(&inputs, n, start, workspace, |pair| pair)?;
     drop(inputs);
     if normal_ratio_operands::<true>(&means, start.saturating_add(n.saturating_sub(1))) {
         let means_live = means.capacity() as u128 * size_of::<[f64; 2]>() as u128;
@@ -401,7 +401,7 @@ pub fn coppock_pass(close: &[f64], w: usize, roc_long: usize, roc_short: usize, 
 #[allow(clippy::too_many_arguments)]
 pub fn coppock_pass_with(close: &[f64], w: usize, roc_long: usize, roc_short: usize, complete: bool, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
     let rows = close.len();
-    for period in [w, roc_long, roc_short] { crate::admission::validate_period(period)?; }
+    for period in [w, roc_long, roc_short] { crate::resume::params::validate_period(period)?; }
     let mut recovery = None;
     crate::raw::working_set::try_row_pass(
         rows, workspace, &mut [0.0; COPPOCK_STATE_WORDS], &mut [0.0; COPPOCK_STATE_WORDS], 0,
@@ -419,16 +419,14 @@ pub fn coppock_pass_with(close: &[f64], w: usize, roc_long: usize, roc_short: us
 #[inline(never)]
 fn coppock_recover(
     close: &[f64], w: usize, lags: [usize; 2], row: usize,
-    recovery: &mut Option<SlidingQuotientSum<true>>, workspace: &AdmittedWorkspace, live: u128,
+    recovery: &mut Option<SlidingQuotientSum<true>>, workspace: &AdmittedWorkspace, _live: u128,
 ) -> volas_core::Result<f64> {
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::WideSum;
 
     let memory = |_| crate::admission::spill_error(workspace, "weighted change recovery");
-    if let Some(active) = recovery.as_mut() {
-        active.budget().set_limit(workspace.remaining_for(w, live)?).map_err(memory)?;
-    } else {
-        let spill = crate::admission::admit_wide_spill(w, workspace, live)?;
+    if recovery.is_none() {
+        let spill = workspace.admit_wide_spill()?;
         *recovery = Some(SlidingQuotientSum::new(w, spill));
     }
     let recovery = recovery.as_mut().expect("admitted weighted change recovery");
@@ -485,7 +483,7 @@ pub fn wvad_pass_with(open: &[f64],
     } else {
         wvad_flows(open, high, low, close, volume, workspace, 0)?.0
     };
-    let ws = workspace.with_resident(w.capacity() as u128 * 8);
+    let ws = workspace.clone();
     Ok(super::math_ops::sum_pass_with_finiteness(&w, n, &ws)?.0)
 }
 
@@ -565,16 +563,12 @@ mod tests;
 #[cfg(test)]
 mod wvad_admission_tests {
     use super::resume;
-    use volas_core::{MaterializationPlan, MemoryBudget, VolasError};
+    use volas_core::{MemoryBudget, VolasError};
 
     #[test]
     fn wvad_wide_respects_admitted_workspace() {
-        let mut plan = MaterializationPlan::new("zero workspace", 1);
-        let slot = plan.push_workspace(0, 0);
-        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-        let mut admitted = plan.admit(&mut _s).unwrap();
-        let tight = admitted.workspace(slot).unwrap();
-        admitted.finish(); _s.commit();
+        let budget = MemoryBudget::with_cap(Some(0));
+        let tight = budget.workspace("zero workspace");
         let err = resume::wvad_wide([-1e308, 1e308, 0.0, 1e308, 1e308], &tight, 0);
         assert!(
             matches!(err, Err(VolasError::Memory(_))),

@@ -736,11 +736,8 @@ fn bool_matches_pandas() {
 #[test]
 fn take_optional_every_dtype() {
     let gather = |column: Column, positions: &[Option<usize>]| {
-        let positions = positions.iter().copied();
-        let kind = column.optional_gather_kind(positions.clone());
-        crate::materialization::with_single_admitted("column values", positions.len(), kind, |plan, slot| {
-            column.optional_gather_admitted(positions, kind, plan, slot)
-        }).unwrap()
+        let mut budget = crate::MemoryBudget::host_default();
+        column.optional_gather_in(positions.iter().copied(), &mut budget).unwrap()
     };
     // `Some(i)` gathers row i, `None` is a dtype-preserving NA — every arm.
     let idx = [Some(1), None, Some(0)];

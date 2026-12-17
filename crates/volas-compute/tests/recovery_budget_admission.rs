@@ -1,7 +1,7 @@
 use volas_compute::{
     IndicatorCodec, IndicatorKernel, indicators as prod, metadata::LinregLine,
 };
-use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
+use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
 use volas_core::{Column, NanPolicy, ReductionOptions, VolasError};
 use volas_compute::indicators::{IchimokuLine, MikeLine};
 use volas_compute::window::{WindowMetric, WindowRequest};
@@ -16,16 +16,7 @@ fn prop_options() -> IndicatorOptions {
 }
 
 fn workspace(cap: u64) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("recovery budget test", 1);
-    let slot = plan.push_workspace(0, 0);
-    let mut budget = MemoryBudget::with_cap(Some(cap));
-    let mut scope = budget.scope();
-    let (admitted, workspace) = plan
-        .admit_with_conditional_workspace(&mut scope, slot)
-        .unwrap();
-    admitted.finish();
-    scope.commit();
-    workspace
+    MemoryBudget::with_cap(Some(cap)).workspace("recovery budget test")
 }
 
 fn wide_binade_prices(len: usize) -> Vec<f64> {
@@ -176,7 +167,7 @@ fn iii_batch_recovery_respects_tight_budget() {
     let close = [2.0_f64.powi(-700), 3.0 * 2.0_f64.powi(-675)];
     let (hc, lc, cc, vc) = (col(&[high; 2]), col(&[-high; 2]), col(&close), col(&[high; 2]));
     assert!(matches!(
-        prod::iii(&hc, &lc, &cc, &vc, 0, prop_options(), &mut MemoryBudget::with_cap(Some(cap))),
+        prod::iii(&hc, &lc, &cc, &vc, 0, prop_options(), &mut MemoryBudget::with_cap(Some(cap.saturating_sub(volas_core::BUFFER_OWNER_BYTES as u64)))),
         Err(VolasError::Memory(_))
     ));
 }

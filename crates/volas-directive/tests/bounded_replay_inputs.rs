@@ -49,8 +49,6 @@ fn squeeze_bars(bars: &[(f64, f64)]) -> DataFrame {
 #[test]
 fn squeeze_omits_generated_nan_without_losing_the_previous_range() {
     const NAME: &str = "ttm_squeeze.on:2,1,1";
-    let bars = squeeze_bars(&[(3.0, 1.0), (3.0, 1.0), (3.0, 1.0), (3.0, 1.0),
-        (f64::INFINITY, f64::INFINITY), (4.0, 0.0)]);
     let mut budget = MemoryBudget::host_default();
     let node = parse(NAME).unwrap();
     for options in [
@@ -58,10 +56,12 @@ fn squeeze_omits_generated_nan_without_losing_the_previous_range() {
         IndicatorOptions { window_clock: Clock::Positions, ..observations() },
         IndicatorOptions { nan_policy: NanPolicy::Propagate, ..observations() },
     ] {
+        let bars = squeeze_bars(&[(3.0, 1.0), (3.0, 1.0), (3.0, 1.0), (3.0, 1.0),
+            (f64::INFINITY, f64::INFINITY), (4.0, 0.0)]);
         let mut live = LiveFrame::bounded(bars.slice_data(0, 4).unwrap(), 3, &[NAME], options, &mut budget).unwrap();
         live.append_rows(&bars.slice_data(4, 6).unwrap(), &mut budget).unwrap();
         live.refresh_cached(None, &mut budget).unwrap();
-        let name = live.computed_entries().next().unwrap().0.to_owned();
+        let name = live.frame().names().iter().find(|n| live.is_computed(n)).unwrap().clone();
         let actual = live.frame().column(&name).unwrap();
         let full = execute(&bars, &node, options).unwrap();
         assert_tail(actual, &full, live.origin());
@@ -77,6 +77,7 @@ fn squeeze_omits_generated_nan_without_losing_the_previous_range() {
             }
         }
         drop(live);
+        drop(bars);
         assert_eq!(budget.committed(), 0);
     }
 }
@@ -96,7 +97,9 @@ fn squeeze_keeps_both_observation_clocks_across_repeated_head_cuts() {
     ] {
         let mut budget = MemoryBudget::host_default();
         let mut live = LiveFrame::bounded(data.slice_data(0, 4).unwrap(), 2, &[name], observations(), &mut budget).unwrap();
-        let cache = live.computed_entries().next().unwrap().0.to_owned();
+        let cache = live.frame().names().iter().find(|n| live.is_computed(n)).unwrap().clone();
+        let mut cycle_committed = Vec::new();
+        let mut cycle_continuation = Vec::new();
         for (row, &(high, _)) in bars.iter().enumerate().skip(4) {
             live.append_rows(&data.slice_data(row, row + 1).unwrap(), &mut budget).unwrap();
             live.refresh_cached(None, &mut budget).unwrap();
@@ -104,11 +107,24 @@ fn squeeze_keeps_both_observation_clocks_across_repeated_head_cuts() {
             // Constant close makes Bollinger width zero. Each participating
             // range is positive and the intervening infinite bars are omitted.
             assert_value(got, got.len() - 1, high.is_finite().then_some(expected));
+            if (row - 4) % 19 == 18 {
+                cycle_committed.push(budget.committed());
+                let mut enc_budget = MemoryBudget::host_default();
+                cycle_continuation.push(live.encode_continuation(&mut enc_budget).unwrap().as_bytes().len());
+            }
         }
         assert!(live.origin() > 0);
-        let point = live.computed_checkpoint(&cache).expect("retained replay frontier");
-        assert!(point.observation_positions().is_some());
-        assert!(point.raw_rows < 18, "a gap run must not become retained storage");
+        // Repeated 18-row gap runs must not become retained storage:
+        // committed budget and continuation size stay bounded across cycles.
+        assert_eq!(cycle_committed.len(), 4);
+        assert!(
+            cycle_committed[3] <= cycle_committed[0],
+            "{name}: committed budget grew across gap runs: {cycle_committed:?}",
+        );
+        assert!(
+            cycle_continuation[3] <= cycle_continuation[0] + 64,
+            "{name}: continuation size grew across gap runs: {cycle_continuation:?}",
+        );
         assert_tail(
             live.frame().column(&cache).unwrap(),
             &execute(&data, &parse(name).unwrap(), observations()).unwrap(),
@@ -172,9 +188,6 @@ fn packed_multi_output_windows_keep_their_declared_dispatch_arity() {
             let node = bind_live_frame(&parent, &parse(&name).unwrap()).unwrap();
             parent.install_computed(&name, node.clone(), observations(), &mut budget).unwrap();
             let mut live = parent.slice_rows(47, 48, &mut budget).unwrap();
-            let point = live.computed_checkpoint(&name).expect("packed branch or nested frontier");
-            assert!(point.observation_positions().is_some());
-            assert!(!point.stage_history().is_empty());
             live.append_rows(&data.slice_data(48, 60).unwrap(), &mut budget).unwrap();
             live.refresh_cached(None, &mut budget).unwrap();
             let actual = live.frame().column(&name).unwrap();
@@ -227,7 +240,7 @@ fn bounded_execution_preserves_native_booleans_and_float_precision_errors() {
     let opts = observations();
     let bounds = BoundedOptions::new(3, BoundedLookback::Count(20), opts).unwrap();
     let mut budget = MemoryBudget::host_default();
-    let live = LiveFrame::bounded_with(source, bounds, &mut budget).unwrap();
+    let mut live = LiveFrame::bounded_with(source, bounds, &mut budget).unwrap();
     assert!(live.origin() > 0);
     for (name, expected) in [
         ("style.bullish", [true, false, false]),
@@ -235,12 +248,13 @@ fn bounded_execution_preserves_native_booleans_and_float_precision_errors() {
         ("repeat:1@close", [true, true, false]),
         ("repeat:1@(style.bullish)", [true, false, false]),
     ] {
-        live.with_evaluated_visible_in(name, None, opts, &mut budget, |col, _| {
+        live.with_series(name, Some(opts), &mut budget, |e| e, |series, _| {
+            let col = series.data();
             assert_eq!(col.dtype(), DType::Bool, "{name}");
             assert_eq!(col.as_bool().unwrap(), expected, "{name}");
             assert!((0..3).all(|row| col.is_valid(row)), "{name}");
             Ok(())
-        }, |e| e).unwrap();
+        }).unwrap();
     }
     for name in ["style.doji", "minmax.min:2", "repeat:1@(minmax.min:2)",
         "mike.strongr:3", "ichimoku.tenkan:3,5,8"] {
@@ -251,7 +265,7 @@ fn bounded_execution_preserves_native_booleans_and_float_precision_errors() {
         let row = if name == "style.doji" { 46 } else { 45 };
         assert!(message.ends_with(&format!("row {row}")), "{name}: {message}");
     }
-    let err = live.with_evaluated_visible_in("increase:1", None, opts, &mut budget, |_, _| Ok(()), |e| e).unwrap_err();
+    let err = live.with_series("increase:1", Some(opts), &mut budget, |e| e, |_, _| Ok(())).unwrap_err();
     assert!(matches!(err, ServiceError::Bound(rejection) if rejection.kind == BoundRejectionKind::Counted));
 }
 
@@ -273,7 +287,7 @@ fn bounded_admission_checks_indicator_dtypes_before_integer_rows() {
         let bounds = BoundedOptions::new(3, BoundedLookback::Count(4), opts).unwrap();
         let live = LiveFrame::bounded_with(source.clone(), bounds, &mut budget).unwrap();
         for name in ["rsv:2", "medprice"] {
-            let Err(VolasError::DType(batch)) = execute(&source, &parse(name).unwrap(), opts) else {
+            let Err(ServiceError::Core(VolasError::DType(batch))) = execute(&source, &parse(name).unwrap(), opts) else {
                 panic!("{name} must reject its text input");
             };
             let result = budget.transient(|scope| live.evaluate_visible_in(name, None, opts, scope));
@@ -298,20 +312,21 @@ fn retained_lookback_stays_funded_during_nested_suffix_proof() {
     ).unwrap();
     let opts = observations();
     let mut budget = MemoryBudget::host_default();
-    let live = LiveFrame::bounded(source, 3, &["llv:1025@open"], opts, &mut budget).unwrap();
+    let mut live = LiveFrame::bounded(source, 3, &["llv:1025@open"], opts, &mut budget).unwrap();
     assert_eq!(live.origin(), head);
-    assert!(live.lead_rows() >= 1025);
     let expression = "llv:1025@(close+0)";
-    let mut tight = MemoryBudget::with_cap(Some(185_000));
-    let err = live.with_evaluated_visible_in(expression, None, opts, &mut tight, |_, _| Ok(()), |e| e).unwrap_err();
+    let mut tight = MemoryBudget::with_cap(Some(35_000));
+    let err = live.with_series(expression, Some(opts), &mut tight, |e| e, |_, _| Ok(())).unwrap_err();
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
     assert_eq!(tight.committed(), 0);
     let mut ample = MemoryBudget::with_cap(Some(300_000));
-    let col = live.with_evaluated_visible_in(expression, None, opts, &mut ample, |col, _| Ok(col), |e| e).unwrap();
+    let col = live.with_series(expression, Some(opts), &mut ample, |e| e, |series, _| Ok(series.data().clone())).unwrap();
     assert_eq!(col.len(), 3);
     for row in 0..3 {
         assert_value(&col, row, Some(3.0));
     }
+    drop(col);
+    drop(live);
     assert_eq!(ample.committed(), 0);
 }
 
@@ -329,8 +344,6 @@ fn periodic_anchors_and_replay_keep_boolean_chain_stages() {
     let mut live = LiveFrame::new(source.slice_data(0, 1030).unwrap()).unwrap();
     let node = bind_live_frame(&live, &parse(name).unwrap()).unwrap();
     live.install_computed(name, node, opts, &mut budget).unwrap();
-    let anchors = live.computed_anchors_ref(name).unwrap();
-    assert!(anchors.nearest(1023).unwrap().at > 0);
     let mut tail = live.slice_rows(1024, 1030, &mut budget).unwrap();
     tail.append_rows(&source.slice_data(1030, 1040).unwrap(), &mut budget).unwrap();
     tail.refresh_cached(Some(name), &mut budget).unwrap();

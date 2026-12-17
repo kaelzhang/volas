@@ -2,11 +2,11 @@
 //! `df.loc[label]`), a faithful 1-row frame carrying its typed cells + index label.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyList};
 use volas_core::{DataFrame, MemoryBudget};
 
 use crate::convert::{borrowed, label_to_py, np_scalar_to_py, scalar_to_py};
-use crate::export_plan::{Buffer, Catalog, ExportPlan, RowExport};
+use crate::export_plan::{Buffer, ExportPlan};
 use crate::format::render_row;
 use crate::frame::PyDataFrame;
 
@@ -115,33 +115,6 @@ impl PyRow {
         self.export_dict(py, &MemoryBudget::host_default())
     }
 
-    /// The bytes the export named `kind` (one of [`_export_catalog`]:
-    /// `to_numpy`, `to_dict`) admits before its first buffer exists: its plan's
-    /// peak. Exposed so the test suite can measure each plan against the real
-    /// export's peak.
-    #[pyo3(signature = (kind, na_value = None, dtype = None))]
-    pub(crate) fn _export_plan<'py>(
-        &self, py: Python<'py>, kind: &str, na_value: Option<Bound<'py, PyAny>>, dtype: Option<Bound<'py, PyAny>>,
-    ) -> PyResult<u128> {
-        let cols = self.inner.columns();
-        let peak = match RowExport::requested(kind, na_value.is_some(), dtype.is_some())? {
-            RowExport::Numpy => crate::numpy_export::matrix_plan(py, cols, 1, na_value.as_ref())?.peak(),
-            RowExport::NumpyObject | RowExport::NumpyDtype => {
-                let dtype = dtype.unwrap_or_else(|| PyString::new(py, "object").into_any());
-                let names = crate::numpy_export::ColumnNames::Frame(self.inner.names());
-                crate::numpy_export::explicit_export(py, cols, names, 1, &dtype, na_value.as_ref(), true)?.peak(cols, names)?
-            }
-            RowExport::Dict => self.dict_plan(py)?.peak(),
-        };
-        Ok(peak)
-    }
-
-    /// The exports [`_export_plan`] names.
-    #[staticmethod]
-    pub(crate) fn _export_catalog() -> Vec<&'static str> {
-        RowExport::names()
-    }
-
     /// Vertical repr — `column   value` lines plus a `Name: <row label>` footer.
     /// No `dtype:` is printed: a Row is a typed record, not a Series, and has no
     /// single dtype (pandas prints `dtype: object` only because its row IS an
@@ -230,19 +203,16 @@ fn a_wide_row_with_short_names_fits_as_numbers_but_exceeds_the_dict_budget() {
         let names = (0..width).map(|j| format!("c{j}")).collect();
         let columns = (0..width).map(|j| Column::f64(vec![j as f64 + 0.5])).collect();
         let row = PyRow::from_frame(DataFrame::new(names, columns, None).unwrap()).unwrap();
-        let host = MemoryBudget::host_default();
-        let budget = host.workspace("row export").sub_budget(width, host.remaining() - cap as u128).unwrap();
+        let budget = MemoryBudget::with_cap(Some(cap as u64));
         assert_eq!(budget.remaining(), cap as u128);
-        assert_eq!(row._export_plan(py, "to_numpy", None, None).unwrap(), 8 * width as u128);
         let matrix = crate::numpy_export::matrix_to_numpy(py, row.inner.columns(), 1, None, &budget).unwrap();
         let matrix = matrix.cast::<numpy::PyArray2<f64>>().unwrap().readonly();
         let values = matrix.as_slice().unwrap();
         assert_eq!(values.len(), width);
         assert!(values.iter().enumerate().all(|(j, &value)| value == j as f64 + 0.5));
-        assert!(row._export_plan(py, "to_dict", None, None).unwrap() > cap as u128);
         let error = row.export_dict(py, &budget).unwrap_err();
         assert!(error.is_instance_of::<PyMemoryError>(py));
-        assert!(error.to_string().contains("physical memory"), "{error}");
+        assert!(error.to_string().contains("memory budget"), "{error}");
     });
 }
 

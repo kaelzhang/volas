@@ -8,8 +8,9 @@ use super::pipeline::Projection;
 use volas_numeric::wide::Wide;
 
 pub(super) fn classify(values: &[Option<f64>], policy: NanPolicy) -> Result<bool> {
-    use crate::missing::{KernelRow, WindowClass, admit_participation};
-    Ok(admit_participation(values.iter().copied().map(WindowClass::value), policy)? != KernelRow::Gap)
+    use crate::missing::{KernelRow, admit_participation};
+    use volas_core::missing::CellFact;
+    Ok(admit_participation(values.iter().copied().map(CellFact::of_f64), policy)? != KernelRow::Gap)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -5,7 +5,7 @@ use volas_compute::window::{self, WindowMetric, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{
-    Column, DType, MaterializationPlan, MemoryBudget, NanPolicy, Reduction, ReductionOptions,
+    Column, DType, MemoryBudget, NanPolicy, Reduction, ReductionOptions,
     Scalar, Validity, VolasError,
 };
 
@@ -321,15 +321,8 @@ fn peak_bytes_for_extent_with_options_matches_peak_bytes_with_options_error_prec
 }
 
 fn test_workspace(bytes: u128) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("window precision and observation contracts", 128);
-    let slot = plan.push_workspace(0, bytes);
-    let mut b = MemoryBudget::host_default();
-    let mut s = b.scope();
-    let mut admitted = plan.admit(&mut s).unwrap();
-    let ws = admitted.workspace(slot).unwrap();
-    admitted.finish();
-    s.commit();
-    ws
+    let cap = u64::try_from(bytes).ok();
+    MemoryBudget::with_cap(cap).workspace("window precision and observation contracts")
 }
 
 #[test]

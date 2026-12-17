@@ -2,15 +2,16 @@
 //!
 //! When a common power-of-two scale keeps products exact, carry three
 //! compensated sums for `Σx` and the two words of `Σx²`. Wider windows carry
-//! exact expansions. Both modes read the same rounded comoment.
+//! exact expansions. Both modes supply the same exact centered numerator.
 
-use crate::exact::{square_terms, Csum, RecoveryBox};
+use crate::exact::{certify_scaled_variance, square_terms, Csum, RecoveryBox};
 use crate::ieee::shift;
+use crate::moments::CertifiedMoments;
 use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{
-    charge, decide_segment, fits_scale, pick_scale, segment_end, wide_mean_from_csum,
+    charge, decide_segment, fits_scale, pick_scale, segment_end,
     win_start, ScaleChoice, SegmentAction, QUAD_SPAN,
 };
 
@@ -198,25 +199,12 @@ impl<'a> UnanchoredVariance<'a> {
         let seg_end = segment_end(i, window, n);
         match pick_scale(start..seg_end, QUAD_SPAN, row) {
             ScaleChoice::Common(exp) => {
-                let mut sums = [Csum::default(); 3];
-                let mut count = 0usize;
-                let mut infinities = super::shifted::Infinities::default();
+                let mut sample = Observations::default();
                 charge(i + 1 - start);
-                for j in start..=i {
-                    let x = row(j);
-                    if x.is_finite() {
-                        count += 1;
-                        for (s, t) in sums.iter_mut().zip(square_terms(shift(x, -exp))) {
-                            s.add(t);
-                        }
-                    } else if x.is_infinite() {
-                        count += 1;
-                        infinities.account(x, true);
-                    }
-                }
-                if sums.iter().all(Csum::is_exact) {
-                    self.count = count;
-                    self.infinities = infinities;
+                let values = (start..=i).map(row).filter(|&x| sample.observe(x));
+                if let Some(sums) = scaled_sums(values, exp) {
+                    self.count = sample.count;
+                    self.infinities = sample.infinities;
                     self.mode = VarMode::Scaled { exp, sums };
                     self.seg_end = seg_end;
                     self.next_row = i + 1;
@@ -239,33 +227,16 @@ impl<'a> UnanchoredVariance<'a> {
         row: &impl Fn(usize) -> f64,
     ) -> Result<(), SpillExhausted> {
         let start = win_start(i, window);
-        let (mut sum, mut sq) = (
-            WideExpansion::with_budget(self.budget),
-            WideExpansion::with_budget(self.budget),
-        );
-        let mut count = 0usize;
-        let mut infinities = super::shifted::Infinities::default();
+        let mut sample = Observations::default();
         charge(i + 1 - start);
-        for j in start..=i {
-            let x = row(j);
-            if x.is_finite() {
-                count += 1;
-                let w = Wide::of(x);
-                sum.try_add_bounded(w)?;
-                sq.try_add_float_product_bounded(w, w)?;
-            } else if x.is_infinite() {
-                count += 1;
-                infinities.account(x, true);
-            }
-        }
-        sum.compress();
-        sq.compress();
+        let values = (start..=i).map(row).filter(|&x| sample.observe(x));
+        let (sum, sq) = try_wide_sums(values, self.budget)?;
         let mode = VarMode::Wide {
             sum: RecoveryBox::try_new(sum, self.budget)?,
             sq: RecoveryBox::try_new(sq, self.budget)?,
         };
-        self.count = count;
-        self.infinities = infinities;
+        self.count = sample.count;
+        self.infinities = sample.infinities;
         self.mode = mode;
         self.seg_end = if window == usize::MAX {
             n
@@ -276,51 +247,17 @@ impl<'a> UnanchoredVariance<'a> {
         Ok(())
     }
 
-    /// Comoment `count·Σx² − (Σx)²` in O(1), matching the exact rounded `Wide`
-    /// comoment bit for bit across both `VarMode::Scaled` and `VarMode::Wide`.
-    pub fn try_moment(&self) -> Result<Wide, SpillExhausted> {
-        crate::fma_dispatch! {
-        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
-        fn moment(this: &UnanchoredVariance<'_>) -> Result<Wide, SpillExhausted> {
-            if this.infinities.value().is_some() {
-                return Ok(Wide::of(f64::NAN));
-            }
-            let n = this.count as f64;
-            match &this.mode {
-                VarMode::Scaled { exp, sums } => {
-                    if let Some(certified) = certified_scaled_moment(n, *exp, sums) {
-                        return Ok(certified);
-                    }
-                    scaled_moment_exact(n, *exp, sums, this.budget)
-                }
-                VarMode::Wide { sum, sq } => sq.try_comoment_wide_bounded(sum, sum, n),
-            }
+    /// Read the mean and exact centered numerator of the current window.
+    pub fn try_certified(&self) -> std::result::Result<Option<CertifiedMoments>, SpillExhausted> {
+        if self.count == 0 { return Ok(None); }
+        if let Some(mean) = self.infinities.value() {
+            return Ok(Some(CertifiedMoments::undefined(Wide::of(mean), self.count)));
         }
-        }
-        moment(self)
-    }
-
-    /// Mean and comoment without narrowing their exponents.
-    pub fn try_mean_and_moment(&self) -> Result<(Wide, Wide), SpillExhausted> {
-        crate::fma_dispatch! {
-        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
-        fn mean_and_moment(this: &UnanchoredVariance<'_>) -> Result<(Wide, Wide), SpillExhausted> {
-            if let Some(mean) = this.infinities.value() {
-                return Ok((Wide::of(mean), Wide::of(f64::NAN)));
-            }
-            let mean = match &this.mode {
-                VarMode::Scaled { exp, sums } => wide_mean_from_csum(sums[0], *exp, this.count as f64),
-                VarMode::Wide { sum, .. } => sum.try_mean(this.count)?,
-            };
-            Ok((mean, this.try_moment()?))
-        }
-        }
-        mean_and_moment(self)
-    }
-
-    /// Read the population standard deviation without narrowing its exponent.
-    pub fn try_population_std_wide(&self) -> Result<Wide, SpillExhausted> {
-        Ok(population_std_from_moment(self.try_moment()?, self.count))
+        let readout = match &self.mode {
+            VarMode::Scaled { exp, sums } => certify_scaled_variance(self.count, *exp, sums),
+            VarMode::Wide { sum, sq } => try_certify_wide(sum, sq, self.count)?,
+        };
+        Ok(Some(readout))
     }
 
     /// Compare squared channel widths before rounding, with the common
@@ -350,37 +287,72 @@ impl<'a> UnanchoredVariance<'a> {
         let order = measured.cmp_zero();
         Ok(if deviation_multiplier.is_sign_negative() { order.reverse() } else { order })
     }
-
 }
 
-/// Fast-path certified rounding of `n·Σx² − (Σx)²` from exact scaled `Csum`s,
-/// delegating midpoint certification to [`crate::exact::certified_comoment`].
-/// Returns `Some(exact_rounded_wide)` only when the error bound proves the result
-/// is strictly closer to `est` than to any rounding midpoint, guaranteeing bit-for-bit
-/// agreement with `VarMode::Wide::try_comoment_wide_bounded`.
-#[inline(always)]
-fn certified_scaled_moment(n: f64, exp: i32, sums: &[Csum; 3]) -> Option<Wide> {
-    if !sums[0].is_exact() {
-        return None;
-    }
-    let s = sums[0].words();
-    let est = crate::exact::certified_comoment(n, s, s, &sums[1..])?;
-    if est < 0.0 {
-        return None;
-    }
-    Some(Wide::new(est, 2 * i64::from(exp)))
+#[derive(Default)]
+struct Observations {
+    count: usize,
+    infinities: super::shifted::Infinities,
 }
 
-#[cold]
-#[inline(never)]
-fn scaled_moment_exact(
-    n: f64,
-    exp: i32,
-    sums: &[Csum; 3],
-    budget: &SpillBudget,
-) -> Result<Wide, SpillExhausted> {
-    let (sum, sq) = scaled_moment_components(exp, sums, budget)?;
-    sq.try_comoment_wide_bounded(&sum, &sum, n)
+impl Observations {
+    fn observe(&mut self, value: f64) -> bool {
+        if !value.is_nan() {
+            self.count += 1;
+            self.infinities.account(value, true);
+        }
+        value.is_finite()
+    }
+}
+
+fn scaled_sums(values: impl Iterator<Item = f64>, exp: i32) -> Option<[Csum; 3]> {
+    let mut sums = [Csum::default(); 3];
+    for x in values {
+        for (sum, term) in sums.iter_mut().zip(square_terms(shift(x, -exp))) {
+            sum.add(term);
+        }
+    }
+    sums.iter().all(Csum::is_exact).then_some(sums)
+}
+
+fn try_wide_sums(
+    values: impl Iterator<Item = f64>, budget: &SpillBudget,
+) -> Result<(WideExpansion<'_>, WideExpansion<'_>), SpillExhausted> {
+    let mut sum = WideExpansion::with_budget(budget);
+    let mut square = WideExpansion::with_budget(budget);
+    for value in values {
+        let value = Wide::of(value);
+        sum.try_add_bounded(value)?;
+        square.try_add_float_product_bounded(value, value)?;
+    }
+    sum.compress();
+    square.compress();
+    Ok((sum, square))
+}
+
+fn try_certify_wide(
+    sum: &WideExpansion<'_>, square: &WideExpansion<'_>, count: usize,
+) -> Result<CertifiedMoments, SpillExhausted> {
+    if count as u128 <= (1 << f64::MANTISSA_DIGITS) {
+        let centered = square.try_comoment_numerator(sum, sum, count as f64)?;
+        Ok(CertifiedMoments::from_centered_terms(sum.as_ref(), centered.as_ref(), count))
+    } else {
+        Ok(CertifiedMoments::from_terms(sum.as_ref().iter().copied(), square.as_ref().iter().copied(), count))
+    }
+}
+
+/// Read one selected sample using temporary, unboxed expansions when needed.
+pub(crate) fn try_sample_moments(values: &[f64], budget: &SpillBudget) -> Result<CertifiedMoments, SpillExhausted> {
+    let count = values.len();
+    if let ScaleChoice::Common(exp) = pick_scale(0..count, QUAD_SPAN, &|i| values[i]) {
+        charge(count);
+        if let Some(sums) = scaled_sums(values.iter().copied(), exp) {
+            return Ok(certify_scaled_variance(count, exp, &sums));
+        }
+    }
+    charge(count);
+    let (sum, square) = try_wide_sums(values.iter().copied(), budget)?;
+    try_certify_wide(&sum, &square, count)
 }
 
 fn scaled_moment_components<'a>(
@@ -399,10 +371,4 @@ fn scaled_moment_components<'a>(
     }
     sq.compress();
     Ok((sum, sq))
-}
-
-#[inline]
-fn population_std_from_moment(moment: Wide, count: usize) -> Wide {
-    let (variance, power) = super::normalized_variance_moment(moment, count, 0);
-    Wide::new(variance.sqrt(), power)
 }

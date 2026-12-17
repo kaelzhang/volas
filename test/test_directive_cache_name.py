@@ -134,7 +134,7 @@ def test_a_cached_command_binding_is_protected_across_spellings():
     df = _frame()
     df['close - OBV']
     held = np.asarray(df['close-obv']).copy()
-    with pytest.raises(ValueError, match="cannot add column 'obv'"):
+    with pytest.raises(ValueError, match='cannot add column "obv"'):
         df['obv'] = np.zeros(N)
     np.testing.assert_array_equal(df['close-obv'], held)
     df = df.drop(['close-obv'], axis=1)
@@ -149,7 +149,7 @@ def test_a_cached_name_does_not_bypass_the_data_shadow_rule():
     df = _frame()
     df['close - OBV:']
     held = np.asarray(df['close-obv']).copy()
-    with pytest.raises(ValueError, match="cannot add column 'obv'"):
+    with pytest.raises(ValueError, match='cannot add column "obv"'):
         df['obv'] = np.zeros(N)
     np.testing.assert_array_equal(df['close-obv'], held)
     assert np.asarray(df['close - obv:']).shape == (N,)
@@ -228,9 +228,8 @@ def test_a_bare_command_collision_uses_its_canonical_identity(spelling, template
     with pytest.raises(ValueError) as err:
         df['accbands'] = np.zeros(N)
     assert str(err.value) == (
-        f"cannot add column 'accbands': the cached directive '{canonical}' uses the built-in "
-        "command 'accbands' under that name. Rename the new column, or drop the cached directive "
-        f"first — df.drop(['{canonical}'], axis=1)."
+        f'cannot add column "accbands": it shadows the built-in command "accbands" used by '
+        f'cached directives ["{canonical}"] — df.drop([\'{canonical}\'], axis=1).'
     )
     assert list(df.columns) == columns
     assert np.array_equal(df.to_numpy(), before, equal_nan=True)

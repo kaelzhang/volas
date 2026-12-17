@@ -10,7 +10,10 @@
 use arrow_buffer::{i256, Buffer};
 use arrow_data::{layout, ArrayData, BufferSpec};
 use arrow_schema::DataType;
-use volas_core::materialization::AdmittedWorkspace;
+use std::panic::RefUnwindSafe;
+use std::ptr::NonNull;
+use std::sync::Arc;
+use volas_core::materialization::{AllocationOwner, BudgetScope};
 use volas_core::{Result, VolasError};
 
 use crate::ffi::malformed;
@@ -80,15 +83,14 @@ fn role(dtype: &DataType) -> &'static str {
 }
 
 /// `data` (its children with it) with the live slice of every buffer
-/// [`unborrowable`] found copied into aligned memory reserved from `scratch`, every
-/// array holding one recentred on its window; `live` is what `scratch` already holds,
-/// and grows by the copies. Validity keeps its window; a string view's data buffers
+/// [`unborrowable`] found copied into admitted aligned memory, every array
+/// holding one recentred on its window. Validity keeps its window; a string view's data buffers
 /// stay where they lie (its views name them by position, not by the array's window).
 /// Nothing reads the result until the caller has validated it in full.
-pub(crate) fn realigned(data: &ArrayData, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<ArrayData> {
+pub(crate) fn realigned(data: &ArrayData, scope: &mut BudgetScope<'_>) -> Result<ArrayData> {
     let mut children = volas_core::reserve_rows(data.child_data().len(), "Arrow alignment children")?;
     for child in data.child_data() {
-        children.push(realigned(child, scratch, live)?);
+        children.push(realigned(child, scope)?);
     }
     let specs = layout(data.data_type()).buffers;
     let mut builder = data.clone().into_builder().child_data(children);
@@ -103,7 +105,7 @@ pub(crate) fn realigned(data: &ArrayData, scratch: &AdmittedWorkspace, live: &mu
                     if borrowable(buffer, spec) {
                         buffer.slice_with_length(start, bytes)
                     } else {
-                        copy(&buffer.as_slice()[start..start + bytes], byte_width, alignment, scratch, live)?
+                        copy(&buffer.as_slice()[start..start + bytes], byte_width, alignment, scope)?
                     }
                 }
                 Some(spec) => {
@@ -132,8 +134,8 @@ fn live_slice(buffer: &Buffer, offset: usize, len: usize, width: usize) -> Resul
 }
 
 /// `bytes` — items `byte_width` wide — copied into a fresh allocation on `alignment`,
-/// reserved fallibly within `scratch`.
-fn copy(bytes: &[u8], byte_width: usize, alignment: usize, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<Buffer> {
+/// reserved on the serving ledger.
+fn copy(bytes: &[u8], byte_width: usize, alignment: usize, scope: &mut BudgetScope<'_>) -> Result<Buffer> {
     const WORD: usize = size_of::<i128>();
     if alignment > align_of::<i128>() || !byte_width.is_multiple_of(WORD) {
         return Err(VolasError::UnsupportedDType(format!(
@@ -141,11 +143,31 @@ fn copy(bytes: &[u8], byte_width: usize, alignment: usize, scratch: &AdmittedWor
         )));
     }
     let words = bytes.len() / WORD;
-    let mut aligned: Vec<i128> = scratch.alloc_vec(words, *live)?;
-    aligned.extend(bytes.chunks_exact(WORD).map(|word| i128::from_ne_bytes(word.try_into().expect("a 16-byte word"))));
-    *live = live.saturating_add(bytes.len() as u128);
-    Ok(Buffer::from_vec(aligned))
+    let workspace = scope.workspace("Arrow aligned values");
+    let header_bytes = size_of::<AlignedValues>() as u128 + 2 * size_of::<usize>() as u128;
+    let header = workspace.reserve(1, header_bytes)?.into_owner(header_bytes)?;
+    let mut aligned = workspace.vec::<i128>(words)?;
+    for word in bytes.chunks_exact(WORD) {
+        aligned.try_push(i128::from_ne_bytes(word.try_into().expect("a 16-byte word")), &workspace)?;
+    }
+    let (words, owner) = aligned.into_parts();
+    let pointer = NonNull::new(words.as_ptr() as *mut u8).unwrap_or(NonNull::dangling());
+    // SAFETY: the typed vector covers the aligned bytes and lives in Arrow's owner.
+    Ok(unsafe {
+        Buffer::from_custom_allocation(
+            pointer,
+            bytes.len(),
+            Arc::new(AlignedValues { _words: words, _owner: owner, _header: header }),
+        )
+    })
 }
+
+struct AlignedValues {
+    _words: Vec<i128>,
+    _owner: AllocationOwner,
+    _header: AllocationOwner,
+}
+impl RefUnwindSafe for AlignedValues {}
 
 /// Item `i` of `a`'s window in its first buffer, `W` bytes wide, read where it lies.
 pub(crate) fn item<const W: usize>(a: &ArrayData, i: usize) -> Result<[u8; W]> {

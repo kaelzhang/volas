@@ -96,12 +96,13 @@ def test_pickle_rejects_a_snapshot_from_a_different_smoother():
 
     from .test_pickle_copy import state_of
 
-    df = DataFrame({"close": [8.0, 12.0, 18.0, 10.0]})
-    df["ema:2"]
-    df["smma:2"]
-    state = state_of(df)
-    ema, smma = state["computed"]
-    assert ema["state"] is not None and smma["state"] is not None
-    ema["state"] = smma["state"]
-    with pytest.raises(ValueError, match='the frame.s continuation is not its own'):
-        volas_rs._unpickle(state)
+    ema_df = DataFrame({"close": [8.0, 12.0, 18.0, 10.0]})
+    ema_df["ema:2"]
+    smma_df = DataFrame({"close": [8.0, 12.0, 18.0, 10.0]})
+    smma_df["smma:2"]
+    ema_state = state_of(ema_df)
+    smma_state = state_of(smma_df)
+    assert ema_state["version"] == 9 and isinstance(ema_state["continuation"], bytes)
+    tampered = dict(ema_state, continuation=smma_state["continuation"])
+    with pytest.raises(ValueError, match="live continuation does not match"):
+        volas_rs._unpickle(tampered)

@@ -356,7 +356,7 @@ fn trima_repairs_an_outer_sum_that_overflows_before_the_old_mean_leaves() {
 
 #[test]
 fn finite_sum_reserves_its_result_without_a_recovery_workspace() {
-    use volas_core::{BufferKind, MemoryBudget, Reduction, VolasError};
+    use volas_core::{MemoryBudget, Reduction, VolasError};
     use crate::IndicatorOptions;
 
     let prices = Column::f64(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0]);
@@ -364,7 +364,10 @@ fn finite_sum_reserves_its_result_without_a_recovery_workspace() {
         IndicatorKernel::WindowReduction { period: 3, reduction: Reduction::Sum },
         IndicatorOptions::default(),
     ).unwrap();
-    let bytes = BufferKind::f64_with_missing_prefix(prices.len()).bytes() as u64;
+    let mut probe = MemoryBudget::host_default();
+    let probe_col = codec.column(&[&prices], 0, &mut probe).unwrap();
+    let bytes = probe.committed() as u64;
+    drop(probe_col);
     let mut exact = MemoryBudget::with_cap(Some(bytes));
     let result = codec.column(&[&prices], 0, &mut exact).unwrap();
     assert_eq!(exact.committed(), u128::from(bytes));

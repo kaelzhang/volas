@@ -212,7 +212,8 @@ def test_a_count_past_the_address_space_is_refused_like_any_other():
 def test_a_zero_stride_array_past_the_host_is_refused_before_it_is_read(code, size):
     count = 2**45
     bitmap = count // 8 if "'M8[ns]'" in code else 0
-    _refused(code, count, size, "NumPy values", held=bitmap)
+    storage = "isin values" if "s.isin(" in code else "NumPy values"
+    _refused(code, count, size, storage, held=bitmap)
 
 
 # Int64 positions are read where the array holds them, straight into the positions they
@@ -271,7 +272,8 @@ class Shaped:
     ("outcome(lambda: DataFrame({'a': range(Z)}))", Z, 8, "int64 values"),
     ("outcome(lambda: DataFrame({'a': R}))", N, 8, "int64 values"),
     ("outcome(lambda: df.__setitem__('c', range(Z)))", Z, 8, "int64 values"),
-    ("outcome(lambda: s.isin(range(Z)))", Z, 8, "int64 values"),
+    ("outcome(lambda: s.isin(range(Z)))", Z, 16, "isin values"),
+    ("outcome(lambda: s.isin(zero_stride('O', Z)))", Z, 16, "isin values"),
     ("outcome(lambda: DataFrame({'a': [1.]}, index=range(Z)))", Z, 8, "int64 values"),
     *[(f"outcome(lambda: {call})", Z, 8, "NumPy values") for call in [
         "DataFrame({'a': zero_stride('>M8[ns]', Z)})",
@@ -279,7 +281,6 @@ class Shaped:
         "DataFrame({'a': [1.]}, index=zero_stride('>M8[ns]', Z))",
         "DataFrame({'a': zero_stride('O', Z)})",
         "df.__setitem__('c', zero_stride('O', Z))",
-        "s.isin(zero_stride('O', Z))",
         "s + zero_stride('O', Z)",
         "DataFrame({'a': zero_stride('i2', Z)})",
         "DataFrame({'a': zero_stride('U1', Z)})",
@@ -351,12 +352,12 @@ def test_a_zero_stride_array_past_the_host_is_never_materialized_by_overcommit()
 # zero-stride array where labels, names or column data belong is refused, not aborted.
 @pytest.mark.parametrize(("edit", "expected"), [
     ("st['index'] = dict(st['index'], labels=R)", "TypeError"),
-    ("st['names'] = R", "TypeError"),
+    ("st['columns'] = R", "TypeError"),
     ("st['index'] = dict(st['index'], labels=Lying('x'))", "MemoryError: cannot reserve 1125899906842624 index labels"),
-    ("st['names'] = Lying('a')", "MemoryError: cannot reserve 1125899906842624 column labels"),
-    ("st['columns'] = [('float64', F, None)]", "MemoryError: cannot reserve 35184372088832 NumPy values"),
-    ("st['columns'] = [('int64', B, M)]", "MemoryError: cannot reserve 35184372088832 NumPy values"),
-    ("st['columns'] = [('str', Lying('a'), None)]", "TypeError: 'Lying' object is not an instance of 'list'"),
+    ("st['columns'] = Lying(('a', ('float64', np.array([1., 2.]), None)))", "MemoryError: cannot reserve 1125899906842624 column labels"),
+    ("st['columns'] = [('a', ('float64', F, None))]", "MemoryError: cannot reserve 35184372088832 NumPy values"),
+    ("st['columns'] = [('a', ('int64', B, M))]", "MemoryError: cannot reserve 35184372088832 NumPy values"),
+    ("st['columns'] = [('a', ('str', Lying('a'), None))]", "MemoryError: cannot reserve 1125899906842624 pickle strings"),
 ])
 def test_a_pickle_state_declaring_lengths_without_memory_is_refused(edit, expected):
     code = f"{edit}\noutcome(lambda: unpickle(st))"

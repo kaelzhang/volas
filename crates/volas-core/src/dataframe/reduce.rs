@@ -1,44 +1,30 @@
 //! Table-level reductions: whole-frame, extreme-label, pairwise, and distinct counts.
 
+use crate::buffer::Buffer;
 use crate::index::SharedIndex;
 
 use crate::column::reduce::{
-    reduce_bool_scalars, reduce_scalars, BoolReduction, QuantileInterpolation, Reduction,
+    reduce_bool_scalars, reduce_scalars, BoolReduction, Reduction,
     ReductionOptions,
 };
 use crate::column::{Column, ColumnIdentity, Scalar};
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 use crate::index::{Index, IndexKind};
-use crate::materialization::{
-    grow_hashmap_with_base, reservation_error, BudgetScope, BufferKind, MaterializationPlan,
-    MemoryBudget, ValiditySpec,
-};
+use crate::materialization::{grow_hashmap_with_base, reservation_error, BudgetScope, MemoryBudget};
 use crate::seeded_hash::SeededHashMap;
 use crate::series::Series;
+use crate::strbuf::StrBuffer;
 use crate::validity::Validity;
 
 use super::DataFrame;
 
 fn str_index_in_budget(names: &[String], scope: &mut BudgetScope<'_>) -> Result<Index> {
-    let n = names.len();
     let payload_bytes: u128 = names.iter().map(|s| s.len() as u128).sum();
-    let kind = BufferKind::StrColumn {
-        rows: n,
-        spare_rows: 0,
-        payload_bytes,
-        spare_bytes: 0,
-        validity: ValiditySpec::None,
-    };
-    let (plan, slot) = MaterializationPlan::single("index string bytes", n, kind);
-    let mut admitted = plan.admit(scope)?;
-    let data_len = usize::try_from(payload_bytes).map_err(|_| crate::materialization::capacity_overflow("index string bytes"))?;
-    let mut builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
-    for name in names {
-        builder.push(name);
-    }
-    admitted.finish();
-    Index::new_in_budget(None, IndexKind::Str(builder.finish()), scope)
+    let data_len = usize::try_from(payload_bytes)
+        .map_err(|_| crate::materialization::capacity_overflow("index string bytes"))?;
+    let strbuf = StrBuffer::build_in_budget(names.len(), data_len, names.iter().map(|s| Ok(s.as_str())), scope)?;
+    Index::new_in_budget(None, IndexKind::Str(strbuf), scope)
 }
 
 /// Row labels emitted by [`Column::describe`] and [`DataFrame::describe`].
@@ -58,9 +44,9 @@ impl Column {
             reduce(Reduction::Mean)?,
             reduce(Reduction::Std { ddof: 1 })?,
             reduce(Reduction::Min)?,
-            reduce(Reduction::Quantile { q: 0.25, interpolation: QuantileInterpolation::Linear })?,
+            reduce(Reduction::Quantile { q: 0.25, interpolation: volas_numeric::QuantileMethod::Linear })?,
             reduce(Reduction::Median)?,
-            reduce(Reduction::Quantile { q: 0.75, interpolation: QuantileInterpolation::Linear })?,
+            reduce(Reduction::Quantile { q: 0.75, interpolation: volas_numeric::QuantileMethod::Linear })?,
             reduce(Reduction::Max)?,
         ];
         let parts = values.map(|value| (DType::F64, value));
@@ -188,20 +174,14 @@ impl DataFrame {
         // The flattened scalar slice is transient; dropping `scope` without
         // committing releases it once the scalar result is returned.
         let mut scope = budget.scope();
-        let (plan, slot) = MaterializationPlan::single(
-            "whole-frame reduction input",
-            count,
-            BufferKind::RawWords { count, elem_bytes: std::mem::size_of::<Scalar>() },
-        );
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut values = admitted.alloc_vec(slot, count)?;
+        let workspace = scope.workspace("whole-frame reduction input");
+        let mut values = workspace.vec::<Scalar>(count)?;
         for col in columns {
             for row in 0..col.len() {
-                values.push(col.numeric_scalar_at(row)?);
+                values.try_push(col.numeric_scalar_at(row)?, &workspace)?;
             }
         }
-        admitted.finish();
-        reduce_scalars(&values, operation, options, &mut scope)
+        reduce_scalars(values.as_slice(), operation, options, &mut scope)
     }
 
     /// Return a `Series` indexed by column names holding the row label of each
@@ -226,80 +206,42 @@ impl DataFrame {
             positions.push(col.arg_extreme_with_options(want_max, options)?);
         }
         let has_nulls = positions.iter().any(Option::is_none);
-        let validity_spec = if has_nulls {
-            ValiditySpec::Bitmap { rows: width }
+        let validity = if has_nulls {
+            Validity::from_flags_in(positions.iter().map(Option::is_some), false, &mut scope)?
         } else {
-            ValiditySpec::None
+            Validity::dense()
         };
         let labels = match self.index.kind() {
             IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
-                let kind = BufferKind::FixedColumn {
-                    dtype: DType::I64,
-                    rows: width,
-                    spare: 0,
-                    validity: validity_spec,
-                };
-                let (plan, slot) = MaterializationPlan::single("extreme integer labels", width, kind);
-                scope.check_transient(width, pos_bytes.saturating_add(plan.peak_bytes()), "extreme integer labels")?;
-                let mut admitted = plan.admit(&mut scope)?;
-                let mut values = admitted.alloc_vec::<i64>(slot, width)?;
-                values.extend(positions.iter().map(|p| p.map_or(0, |row| self.index.label_at(row).as_i64().unwrap())));
-                let validity = if has_nulls {
-                    admitted.alloc_validity_from_iter(slot, width, positions.iter().map(Option::is_some))?
-                } else {
-                    Validity::dense()
-                };
-                admitted.finish();
-                Column::i64_with(values, validity)?
+                let workspace = scope.workspace("extreme integer labels");
+                let mut values = workspace.vec::<i64>(width)?;
+                for p in &positions {
+                    values.try_push(p.map_or(0, |row| self.index.label_at(row).as_i64().unwrap()), &workspace)?;
+                }
+                Column::from_i64_buffer(Buffer::from_admitted(values, &workspace)?, validity)?
             }
             IndexKind::Datetime(values, _) => {
-                let kind = BufferKind::FixedColumn {
-                    dtype: DType::Datetime,
-                    rows: width,
-                    spare: 0,
-                    validity: validity_spec,
-                };
-                let (plan, slot) = MaterializationPlan::single("extreme datetime labels", width, kind);
-                scope.check_transient(width, pos_bytes.saturating_add(plan.peak_bytes()), "extreme datetime labels")?;
-                let mut admitted = plan.admit(&mut scope)?;
-                let mut instants = admitted.alloc_vec::<i64>(slot, width)?;
-                instants.extend(positions.iter().map(|p| p.map_or(0, |row| values[row])));
-                let validity = if has_nulls {
-                    admitted.alloc_validity_from_iter(slot, width, positions.iter().map(Option::is_some))?
-                } else {
-                    Validity::dense()
-                };
-                admitted.finish();
-                Column::datetime_with(instants, validity)?
+                let workspace = scope.workspace("extreme datetime labels");
+                let mut instants = workspace.vec::<i64>(width)?;
+                for p in &positions {
+                    instants.try_push(p.map_or(0, |row| values[row]), &workspace)?;
+                }
+                Column::from_datetime_buffer(Buffer::from_admitted(instants, &workspace)?, validity)?
             }
             IndexKind::Str(values) => {
                 let payload_bytes: u128 = positions
                     .iter()
                     .map(|p| p.map_or(0, |row| values.get(row).len() as u128))
                     .sum();
-                let kind = BufferKind::StrColumn {
-                    rows: width,
-                    spare_rows: 0,
-                    payload_bytes,
-                    spare_bytes: 0,
-                    validity: validity_spec,
-                };
-                let (plan, slot) = MaterializationPlan::single("extreme string labels", width, kind);
-                scope.check_transient(width, pos_bytes.saturating_add(plan.peak_bytes()), "extreme string labels")?;
-                let mut admitted = plan.admit(&mut scope)?;
                 let data_len = usize::try_from(payload_bytes)
                     .map_err(|_| crate::materialization::capacity_overflow("extreme string labels"))?;
-                let mut builder = admitted.alloc_str_builder(slot, width, 0, data_len, 0)?;
-                for p in &positions {
-                    builder.push(p.map_or("", |row| values.get(row)));
-                }
-                let validity = if has_nulls {
-                    admitted.alloc_validity_from_iter(slot, width, positions.iter().map(Option::is_some))?
-                } else {
-                    Validity::dense()
-                };
-                admitted.finish();
-                Column::from_str_buffer(builder.finish(), validity)?
+                let strbuf = StrBuffer::build_in_budget(
+                    width,
+                    data_len,
+                    positions.iter().map(|p| Ok(p.map_or("", |row| values.get(row)))),
+                    &mut scope,
+                )?;
+                Column::from_str_buffer(strbuf, validity)?
             }
         };
         drop(positions);
@@ -389,28 +331,17 @@ impl DataFrame {
                 }
                 Ok(())
             })?;
-            let kind = BufferKind::FixedColumn {
-                dtype: DType::F64,
-                rows: width,
-                spare: 0,
-                validity: if has_nulls {
-                    ValiditySpec::Bitmap { rows: width }
-                } else {
-                    ValiditySpec::None
-                },
-            };
-            let (plan, slot) = MaterializationPlan::single("pairwise output", width, kind);
-            scope.check_transient(width, loop_transient.saturating_add(plan.peak_bytes()), "pairwise output")?;
-            let mut admitted = plan.admit(&mut scope)?;
-            let mut values = admitted.alloc_vec::<f64>(slot, width)?;
-            values.extend(row_values.iter().map(|v| v.unwrap_or(0.0)));
+            let workspace = scope.workspace("pairwise output");
+            let mut values = workspace.vec::<f64>(width)?;
+            for v in &row_values {
+                values.try_push(v.unwrap_or(0.0), &workspace)?;
+            }
             let validity = if has_nulls {
-                admitted.alloc_validity_from_iter(slot, width, row_values.iter().map(Option::is_some))?
+                Validity::from_flags_in(row_values.iter().map(Option::is_some), false, &mut scope)?
             } else {
                 Validity::dense()
             };
-            admitted.finish();
-            columns.push(Column::f64_with(values, validity)?);
+            columns.push(Column::from_f64_buffer(Buffer::from_admitted(values, &workspace)?, validity)?);
         }
         drop(row_values);
         drop(sources);
@@ -426,15 +357,8 @@ impl DataFrame {
     pub fn nunique(&self, budget: &mut MemoryBudget) -> Result<Series> {
         let width = self.width();
         let mut scope = budget.scope();
-        let kind = BufferKind::FixedColumn {
-            dtype: DType::I64,
-            rows: width,
-            spare: 0,
-            validity: ValiditySpec::None,
-        };
-        let (plan, slot) = MaterializationPlan::single("nunique counts", width, kind);
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut counts = admitted.alloc_vec::<i64>(slot, width)?;
+        let workspace = scope.workspace("nunique counts");
+        let mut counts = workspace.vec::<i64>(width)?;
         let mut cache: SeededHashMap<ColumnIdentity, i64> = SeededHashMap::default();
         for col in &self.columns {
             let id = col.storage_identity();
@@ -456,12 +380,12 @@ impl DataFrame {
                     computed
                 }
             };
-            counts.push(count);
+            counts.try_push(count, &workspace)?;
         }
         drop(cache);
-        admitted.finish();
+        let col = Column::from_i64_buffer(Buffer::from_admitted(counts, &workspace)?, Validity::dense())?;
         let index = str_index_in_budget(&self.names, &mut scope)?;
-        let result = Series::new(None, Column::i64(counts), SharedIndex::try_new(index)?)?;
+        let result = Series::new(None, col, SharedIndex::try_new(index)?)?;
         scope.commit();
         Ok(result)
     }

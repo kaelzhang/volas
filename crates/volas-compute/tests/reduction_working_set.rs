@@ -97,10 +97,8 @@ fn wide_owned_variance_and_covariance_visit_only_entering_and_expiring_pairs() {
 }
 
 #[test]
-fn borrowed_extreme_reductions_preserve_validity_and_exact_successor_values() {
-    use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot};
-    use volas_compute::Clock;
-    use volas_core::materialization::StateWorkspace;
+fn extreme_reductions_preserve_validity_and_exact_successor_values() {
+    use volas_compute::resume::{CaptureRequest, IndicatorInput, IndicatorStep};
     use volas_core::{Column, Scalar};
 
     const PERIOD: usize = 32;
@@ -108,9 +106,9 @@ fn borrowed_extreme_reductions_preserve_validity_and_exact_successor_values() {
     let half_square = 2.0_f64.powi(1022);
     let price = |row| if row % 2 == 0 { big } else { 1.0 };
     let opposite = |row| if row % 2 == 0 { 1.0 } else { big };
-    let storage = MemoryBudget::with_cap(Some(1 << 20)).workspace("borrowed extreme reductions");
-    let prices = Column::f64((0..PERIOD).map(price).collect());
-    let reflected = Column::f64((0..PERIOD).map(opposite).collect());
+    let storage = MemoryBudget::with_cap(Some(1 << 20)).workspace("extreme reductions");
+    let prices = Column::f64((0..2 * PERIOD).map(price).collect());
+    let reflected = Column::f64((0..2 * PERIOD).map(opposite).collect());
     let reduction = |reduction| IndicatorKernel::WindowReduction { period: PERIOD, reduction };
     for (kernel, expected, paired) in [
         (reduction(Reduction::Var { ddof: 0 }), half_square, false),
@@ -121,55 +119,21 @@ fn borrowed_extreme_reductions_preserve_validity_and_exact_successor_values() {
         (IndicatorKernel::Correlation { period: PERIOD }, -1.0, true),
     ] {
         let codec = IndicatorCodec::new(kernel, Default::default()).unwrap();
-        let pass = codec.capture_pass(&[&prices, &reflected][..1+usize::from(paired)], 0, 0..PERIOD - 1, &[], &storage).unwrap();
-        assert!(!pass.values.is_valid(PERIOD - 2));
-        let mut layouts = [RingLayout::default()];
-        codec.ring_layouts_for_prefix(PERIOD, &mut layouts).unwrap();
-        let mut seeds = [RingSeed::default()];
-        codec.seed_ring(&pass.after, &mut seeds).unwrap();
-        // Binding/cursor and the seven count and eight three-word sum fields
-        // precede the derived moments. Each limb uses two u32-valued words.
-        const BASE_WORDS: usize = 31 + 2 * 7 + 3 * 8;
-        const FIRST_WORDS: usize = 2 * (2098 + usize::BITS as usize + 1).div_ceil(64);
-        const SECOND_WORDS: usize = 2 * (4196 + usize::BITS as usize + 1).div_ceil(64);
-        let added = if paired { 2 * FIRST_WORDS + 3 * SECOND_WORDS } else { FIRST_WORDS + SECOND_WORDS };
-        assert_eq!(layouts[0].kernel_words, BASE_WORDS + added);
-        let legacy = [RingLayout { kernel_words: BASE_WORDS, ..layouts[0] }];
-        let old_bytes = RingBuffer::required_bytes(&legacy).unwrap();
-        let bytes = RingBuffer::required_bytes(&layouts).unwrap();
-        // Three float64 kernel copies plus three u32 journal index lists.
-        assert_eq!(bytes - old_bytes, added as u128 * 36);
-        let mut owner = StateWorkspace::admit("borrowed extreme reductions", 0, bytes, &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let mut allocation = owner.claim(1, bytes).unwrap();
-        let encode = |snapshot: RingSnapshot<'_>, output: &mut [f64]| {
-            volas_compute::write_ring_state(snapshot, 0..1, output)
-        };
-        let (mut ring, heap) = allocation::measure_retained(|| {
-            RingBuffer::open(&layouts, &seeds, pass.after.len(), encode, &mut allocation).unwrap().unwrap()
-        });
-        assert_eq!(bytes, heap as u128 + size_of::<RingBuffer>() as u128);
-        assert_eq!(ring.allocated_bytes(), bytes);
-        let mut short = StateWorkspace::admit("legacy ring capacity", 0, old_bytes, &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let mut short = short.claim(1, old_bytes).unwrap();
-        let refusal = RingBuffer::open(&layouts, &seeds, pass.after.len(), encode, &mut short).err();
-        assert!(matches!(refusal, Some(VolasError::Memory(_))), "{refusal:?}");
+        let cols = [&prices, &reflected];
+        let input = IndicatorInput { columns: &cols[..1 + usize::from(paired)], origin: 0 };
+        let cap = codec
+            .prepare_capture(CaptureRequest { input, rows: 0..PERIOD - 1, marks: &[], initial: None })
+            .unwrap()
+            .capture(&storage)
+            .unwrap();
+        assert!(!cap.values.is_valid(PERIOD - 2));
+        let mut encoded = storage.vec(0).unwrap();
+        codec.encode_state(&cap.end, &mut encoded, &storage).unwrap();
+        let mut state = codec.decode_state(encoded.as_slice(), &storage).unwrap();
         for row in PERIOD - 1..2 * PERIOD {
-            let resident = ring.allocated_bytes();
-            let mut step = ring.step(RingRow::Last, codec.ring_state_words().unwrap());
-            let terms = [Scalar::F64(price(row)), Scalar::F64(opposite(row))];
-            let actual = codec.advance_scalar_ring(
-                &mut step, 0, row, &terms[..1+usize::from(paired)], Clock::Observations, &storage, resident,
-            ).unwrap();
-            // Every retained set has 16 of each level. Its exact population
-            // variance is (2^512 - 1)^2 / 4, which rounds to 2^1022.
-            assert_eq!(actual, StepOutcome::Value(Some(expected)));
-            assert!(step.prepare());
-            assert!(ring.commit_staged());
-            let mut record = vec![0.0; codec.ring_state_words().unwrap()];
-            assert_eq!(record.len(), ring.snapshot_len(RingRow::Last));
-            encode(ring.snapshot(RingRow::Last), &mut record).unwrap();
-            let cursor = codec.inspect_words(record.len(), |i| record[i]).unwrap();
-            assert_eq!(cursor.next_row, row + 1);
+            let actual = codec.step(&mut state, input, row, &storage).unwrap();
+            assert_eq!(actual, IndicatorStep::Value(Scalar::F64(expected)));
+            assert_eq!(state.next_row(), row + 1);
         }
     }
 }
@@ -210,37 +174,28 @@ fn owned_exponent_staircases_expire_without_reading_the_retained_window() {
 
 #[cfg(volas_test_work)]
 #[test]
-fn borrowed_overflow_expiry_and_block_anchors_read_only_the_ring_edges() {
+fn overflow_expiry_and_block_anchors_read_only_the_ring_edges() {
     use volas_compute::resume::work::measure_retained_ring_reads;
-    use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot};
-    use volas_compute::Clock;
-    use volas_core::materialization::StateWorkspace;
+    use volas_compute::resume::{CaptureRequest, IndicatorInput, IndicatorStep};
     use volas_core::{Column, Scalar};
 
-    let workspace = MemoryBudget::with_cap(Some(1 << 20)).workspace("borrowed moment work");
+    let workspace = MemoryBudget::with_cap(Some(1 << 20)).workspace("moment work");
     for period in [32, 256] {
         let price = |i| if i == 1 { 2.0_f64.powi(512) } else { 1.0 + (i % 3) as f64 };
-        let input = Column::f64((0..=period).map(price).collect());
+        let input_col = Column::f64((0..=2 * period).map(price).collect());
         for (reduction, paired) in [(Reduction::Var { ddof: 0 }, false), (Reduction::Cov { ddof: 0 }, true)] {
             let codec = IndicatorCodec::new(IndicatorKernel::WindowReduction { period, reduction }, Default::default()).unwrap();
-            let pass = codec.capture_pass(&[&input, &input][..1 + usize::from(paired)], 0, 0..period + 1, &[], &workspace).unwrap();
-            let mut layouts = [RingLayout::default()];
-            let mut seeds = [RingSeed::default()];
-            codec.ring_layouts_for_prefix(period + 1, &mut layouts).unwrap();
-            codec.seed_ring(&pass.after, &mut seeds).unwrap();
-            let bytes = RingBuffer::required_bytes(&layouts).unwrap();
-            let mut owner = StateWorkspace::admit("borrowed moment work", 0, bytes, &mut volas_core::MemoryBudget::host_default()).unwrap();
-            let mut lease = owner.claim(1, bytes).unwrap();
-            let encode = |snapshot: RingSnapshot<'_>, output: &mut [f64]| {
-                volas_compute::write_ring_state(snapshot, 0..1, output)
-            };
-            let mut ring = RingBuffer::open(&layouts, &seeds, pass.after.len(), encode, &mut lease).unwrap().unwrap();
+            let cols = [&input_col, &input_col];
+            let input = IndicatorInput { columns: &cols[..1 + usize::from(paired)], origin: 0 };
+            let cap = codec
+                .prepare_capture(CaptureRequest { input, rows: 0..period + 1, marks: &[], initial: None })
+                .unwrap()
+                .capture(&workspace)
+                .unwrap();
+            let mut state = cap.end;
             for row in period + 1..=2 * period {
-                let resident = ring.allocated_bytes();
-                let mut step = ring.step(RingRow::Last, codec.ring_state_words().unwrap());
-                let pair = [Scalar::F64(price(row)); 2];
                 let (value, reads) = measure_retained_ring_reads(|| {
-                    codec.advance_scalar_ring(&mut step, 0, row, &pair[..1 + usize::from(paired)], Clock::Observations, &workspace, resident)
+                    codec.step(&mut state, input, row, &workspace)
                 });
                 assert!(reads <= 6, "period {period}, row {row} read {reads} retained operands");
                 let range = row + 1 - period..=row;
@@ -248,9 +203,7 @@ fn borrowed_overflow_expiry_and_block_anchors_read_only_the_ring_edges() {
                 let square: f64 = range.map(|i| price(i) * price(i)).sum();
                 let n = period as f64;
                 let expected = (n * square - sum * sum) / (n * n);
-                assert_eq!(value.unwrap(), StepOutcome::Value(Some(expected)));
-                assert!(step.prepare());
-                assert!(ring.commit_staged());
+                assert_eq!(value.unwrap(), IndicatorStep::Value(Scalar::F64(expected)));
             }
         }
     }

@@ -3,21 +3,15 @@
 
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
-use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
+use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
 use volas_core::Column;
 use volas_compute::{Clock, IndicatorOptions};
 #[cfg(volas_test_work)]
 use volas_numeric::exact::work::measure_work;
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("dpo resume", 256);
-    let slot = plan.push_workspace(0, bytes);
-    let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
-    let mut _s = budget.scope();
-    let mut admitted = plan.admit(&mut _s).expect("admit workspace");
-    let ws = admitted.workspace(slot).expect("workspace");
-    admitted.finish(); _s.commit();
-    ws
+    let cap = u64::try_from(bytes).ok();
+    MemoryBudget::with_cap(cap).workspace("dpo resume")
 }
 
 #[test]

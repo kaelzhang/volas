@@ -367,30 +367,35 @@ def test_correl_cancellation_is_independent_of_origin_and_scale():
             assert _bits(result[-1]) == bits
 
 
-def test_supertrend_pickle_admits_exactly_the_nine_direction_encodings_per_sign():
+def test_supertrend_pickle_refuses_tampered_continuation_and_resumes():
+    # Supertrend nine-direction-encoding semantic check is pinned in crates/volas-compute/tests/continuation_decode_kernels.rs.
     frame = DataFrame({"high": [2.0, 2.0, 3.0], "low": [1.0, 1.0, 2.0], "close": [1.0, 1.0, 3.0]})
     directive = "supertrend:1,1"
     frame[directive]
     restore, (payload,) = frame.__reduce__()[:2]
-    entry = payload["computed"][0]
-    from test.harness.continuation import endpoint_with_words, kernel_words
+    assert payload["version"] == 9 and isinstance(payload["continuation"], bytes)
+    cont = payload["continuation"]
+    assert cont.startswith(b"VOLASCT1")
 
-    endpoint = entry["state"]
+    restored = restore(payload)
+    assert restored.is_computed(directive)
+    assert restored.equals(frame)
+    restored.append(DataFrame({"high": [4.0], "low": [2.5], "close": [3.5]}, index=[3]))
+    expected = DataFrame(
+        {"high": [2.0, 2.0, 3.0, 4.0], "low": [1.0, 1.0, 2.0, 2.5], "close": [1.0, 1.0, 3.0, 3.5]},
+    )[directive].to_numpy()
+    np.testing.assert_array_equal(restored[directive].to_numpy().view(np.uint64), expected.view(np.uint64))
 
-    def payload_with(magnitude, sign):
-        changed = endpoint["words"].copy()
-        kernel_words(changed)[3] = math.copysign(magnitude, sign)
-        updated = {
-            **entry, "state": endpoint_with_words(endpoint, changed),
-            "state_before_last": None, "checkpoint": None,
-        }
-        return {**payload, "computed": [updated]}
-
-    one = _bits(1.0)
-    for sign in (-1.0, 1.0):
-        for code in range(9):
-            magnitude = np.uint64(int(one) + code).view(np.float64)
-            assert restore(payload_with(magnitude, sign)).is_computed(directive)
-        for magnitude in (0.0, math.nextafter(1.0, 0.0), np.uint64(int(one) + 9).view(np.float64), math.inf, math.nan):
-            with pytest.raises(ValueError, match='"state" of the cached column'):
-                restore(payload_with(magnitude, sign))
+    flipped = cont[:-1] + bytes([cont[-1] ^ 0x01])
+    for bad_cont, pattern in (
+        (flipped, r"invalid volas pickle: malformed live continuation record"),
+        (cont[:-1], r"invalid volas pickle: malformed live continuation record"),
+        (cont + b"\x00", r"invalid volas pickle: malformed live continuation record"),
+        (b"VOLASCT0" + cont[8:], r"invalid volas pickle: unsupported live continuation format"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            restore({**payload, "continuation": bad_cont})
+    with pytest.raises(ValueError, match="format or schema version"):
+        restore({**payload, "version": 8})
+    with pytest.raises(ValueError, match="live continuation does not match the data"):
+        restore({**payload, "columns": [c for c in payload["columns"] if c[0] != "high"]})

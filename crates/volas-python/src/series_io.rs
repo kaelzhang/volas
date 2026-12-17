@@ -2,7 +2,7 @@
 
 
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple};
 use volas_core::{
     Series,
 };
@@ -65,8 +65,9 @@ impl PySeries {
         crate::arrow::column_c_array(py, self.inner.data(), requested_schema.as_ref())
     }
 
-    /// Build a Series from any object implementing the Arrow array protocol
-    /// (`__arrow_c_array__`) — such as a pyarrow `Array` — or a `pyarrow.ChunkedArray`; matching buffers borrowed by default. Arrow data is immutable.
+    /// Build a Series from an object implementing `__arrow_c_array__` or a
+    /// `pyarrow.ChunkedArray`. The producer must provide live native pointers
+    /// and valid release callbacks, including when copying.
     /// `copy=False` borrows matching buffers; `copy=True` takes an owned snapshot; the producer and every alias must never write
     /// borrowed memory again while imported objects or views survive. The result carries a fresh `RangeIndex`; `name` labels it.
     /// An import that would materialize more than `max_bytes` (at most the host's physical memory, the default) raises `ValueError`.
@@ -163,54 +164,6 @@ impl PySeries {
     /// Export values and their independent missing-value mask.
     pub(crate) fn to_masked_array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::numpy_export::to_masked(py, std::slice::from_ref(self.inner.data()), self.inner.len(), false)
-    }
-
-    /// The bytes the export named `export` admits before its first buffer
-    /// exists: its plan's peak, `na_value` as the export takes it (`dtype`
-    /// for `"to_numpy_dtype"`, which needs it). One of [`_export_catalog`]; a
-    /// plan raises what its export raises. Exposed so the test suite can
-    /// measure each plan against the real export's peak.
-    #[pyo3(signature = (export, na_value = None, dtype = None))]
-    pub(crate) fn _export_plan<'py>(
-        &self,
-        py: Python<'py>,
-        export: &str,
-        na_value: Option<Bound<'py, PyAny>>,
-        dtype: Option<Bound<'py, PyAny>>,
-    ) -> PyResult<u128> {
-        use crate::export_plan::{Catalog, SeriesExport};
-        let col = self.inner.data();
-        let export = SeriesExport::requested(export, na_value.is_some(), dtype.is_some())?;
-        let plan = match export {
-            SeriesExport::List => self.list_plan(py)?,
-            SeriesExport::Items => self.items_plan(py)?,
-            SeriesExport::Dict => self.dict_plan(py)?,
-            SeriesExport::Numpy => crate::numpy_export::default_plan(py, col, na_value.as_ref())?,
-            SeriesExport::NumpyObject | SeriesExport::NumpyDtype => {
-                let dtype = dtype.unwrap_or_else(|| PyString::new(py, "object").into_any());
-                let names = crate::numpy_export::ColumnNames::Single(self.inner.name());
-                let explicit = crate::numpy_export::explicit_export(py, std::slice::from_ref(col), names, col.len(), &dtype, na_value.as_ref(), false)?;
-                return explicit.peak(std::slice::from_ref(col), names);
-            }
-            SeriesExport::Index => crate::convert::index_plan(py, self.inner.index())?,
-            SeriesExport::Masked => crate::numpy_export::masked_plan(py, std::slice::from_ref(col), col.len(), false)?,
-            SeriesExport::Pandas | SeriesExport::PandasNumpy | SeriesExport::PandasArrow => {
-                let backend = match export {
-                    SeriesExport::PandasNumpy => crate::pandas_export::PandasBackend::Numpy,
-                    SeriesExport::PandasArrow => crate::pandas_export::PandasBackend::PyArrow,
-                    _ => crate::pandas_export::PandasBackend::NumpyNullable,
-                };
-                crate::pandas_export::series_plan(py, &self.inner, backend)?
-            }
-        };
-        Ok(plan.peak())
-    }
-
-    /// The exports [`_export_plan`] names.
-    #[staticmethod]
-    pub(crate) fn _export_catalog() -> Vec<&'static str> {
-        use crate::export_plan::{Catalog, SeriesExport};
-        SeriesExport::names()
     }
 
     /// Same labels, dtype and values (NaN equals NaN); names and display zones

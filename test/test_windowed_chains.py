@@ -155,7 +155,9 @@ def test_clean_windowed_finite_mavp_restarts_dormant_stages_after_compaction(mat
         equal(w[d], want[end - 3:end])
         pos = end
     assert w.ready
-    assert w.__reduce__()[1][0]['origin'] > 0
+    state = w.__reduce__()[1][0]
+    assert state['version'] == 9 and isinstance(state['continuation'], bytes)
+    assert w._physical_height < pos
 
 
 def test_sliced_weighted_psychological_line_keeps_its_observation_history():

@@ -215,7 +215,7 @@ df.cumulate(TimeFrame.m5)     # 与 df.cumulate('5m') 相同
 每个桶都按 **frame 所在时区的本地挂钟时间**对齐，但存储仍保持 UTC：日内小时桶（`2h`/`4h`/`6h`/`8h`/`12h`）从本地 `00` 开始，按本地小时步进；`3d` 从该时区下的 Unix 纪元日开始，计算连续 3 个本地民用日的桶（不在月边界重置）；`1w` 按本地民用时间从周一开始。因此日 / 周 bar 会跟随本地交易日，而具名时区会让小时桶具备 DST 意识（重复与被跳过的小时见 [bar 标签是周期起点](#bar-标签是周期起点)）。网格始终属于 **frame 自身**的时区：append 到 tf 感知 frame 的 bar 按其瞬时落到这张网格上，与该 bar 自身索引携带的时区无关。
 
 
-Rust 的 `volas::time::aggregate_period` 要求非空 frame，其受检 DatetimeIndex 严格递增且不含 NaT，所有 bar 须属于同一网格周期。索引类型不匹配时返回 `VolasError::DType`（Python 中为 `DTypeError`，是 `TypeError`）。空周期、标签顺序错误或时区感知状态不兼容等无效输入返回 `VolasError::Value`（Python 中为 `ValueError`）。`Agg::reduce` 拒绝越界位置。空选择默认返回 `NA`，`Agg::Count` 返回 `0`，`Agg::Sum` 在 `min_count=0` 时也返回 `0`。
+Rust 的 `volas::time::aggregate_period` 要求非空 frame，其受检 DatetimeIndex 严格递增且不含 NaT，所有 bar 须属于同一网格周期。索引类型不匹配时返回 `VolasError::DType`（Python 中为 `DTypeError`，是 `TypeError`）。空周期、标签顺序错误或时区感知状态不兼容等无效输入返回 `VolasError::Value`（Python 中为 `ValueError`）。受检的列归约或分组归约拒绝越界位置。空选择默认返回 `NA`，`CombineOp::Count` 返回 `0`，`CombineOp::Sum` 在 `min_count=0` 时也返回 `0`。`AggSpec` 接受 `CombineOp::{Keep, Replace, Max, Min, Sum, Count}`。
 
 `Cumulator::from_frame_in_budget(&fine, tf, spec, &mut budget)` 摄入初始 datetime 批次，并在调用方账本上预留驻留存储。`Cumulator::from_frame` 使用宿主机物理内存上限。两个构造器均接受带合法 DatetimeIndex 的空批次，用来保留初始 schema，等待首个周期。增量 `Cumulator::append` 要求非空输入。`into_frame` 返回独立的聚合结果，`into_parts` 还返回开放周期的细 bar 持有者，后者在调用方账本上保有驻留预留。 [Rust 累积接口](../../crates/volas/README.zh-CN.md#时间框架累积ohlcv-重采样)
 
@@ -223,4 +223,4 @@ Python 时间帧构造和折叠要求 DatetimeIndex。索引类型不匹配时�
 
 空的时间帧在派生及 pickle 往返后仍保留细 bar 的列序、dtype 和时间索引。首次追加按原始 schema 准入，例如源列为 `float32` 时，`count` 的显示列为 `int64`，追加值仍须满足 `float32` 的范围。
 
-Rust 侧的实时形成柱状态由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold`）维护。空批次种子尚无开放周期时，`fold_bar` 将首根粗 bar 作为 `FoldOutcome::Updated` 返回，其中 `replaced_last_fine` 为 `false`。`rollover` 也可以开启首个周期并返回首根粗 bar。
+Rust 的 `LiveFrame::with_forming_bar(frame, forming, &mut budget)` 可以附加形成中的周期。`LiveFrame::append_rows` 会在同一事务内折叠细 bar，并更新显示 frame、缓存与预算。空批次种子尚无开放周期时，单独调用 `FormingBar::fold_bar` 会将首根粗 bar 作为 `FoldOutcome::Updated` 返回，其中 `replaced_last_fine` 为 `false`。`FormingBar::rollover` 也可以开启首个周期并返回首根粗 bar。

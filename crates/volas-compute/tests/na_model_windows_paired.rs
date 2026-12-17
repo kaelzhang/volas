@@ -4,13 +4,8 @@ use volas_core::{Column, MemoryBudget, Reduction, ReductionOptions};
 use volas_compute::{Clock, IndicatorOptions};
 
 fn admitted_math(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
-    let mut plan = volas_core::MaterializationPlan::new("indicator test workspace", 128);
-    let slot = plan.push_workspace(0, bytes);
-    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
-    let mut admitted = plan.admit(&mut _s).unwrap();
-    let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish(); _s.commit();
-    workspace
+    let cap = u64::try_from(bytes).ok();
+    MemoryBudget::with_cap(cap).workspace("indicator test workspace")
 }
 
 #[test]
@@ -383,36 +378,6 @@ mod technical_indicator_participation {
         assert!(out_omit[2].is_some_and(f64::is_nan));
         assert!(out_omit[3].is_some_and(f64::is_nan));
         assert!(out_omit[4].is_some_and(|v| v.is_finite() && v > 0.0));
-    }
-}
-
-#[test]
-fn squeeze_applies_nan_policy_to_generated_true_range_under_both_clocks() {
-    use volas_compute::{Clock, IndicatorOptions};
-    use volas_compute::indicators::ttm_squeeze_on;
-    use volas_core::{Column, MemoryBudget, NanPolicy, VolasError};
-
-    let high = Column::f64(vec![1.0, f64::INFINITY, 4.0, 5.0]);
-    let low = Column::f64(vec![1.0, f64::INFINITY, 0.0, 0.0]);
-    let close = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
-    for window_clock in [Clock::Positions, Clock::Observations] {
-        for nan_policy in [NanPolicy::Raise, NanPolicy::Omit, NanPolicy::Propagate] {
-            let mut budget = MemoryBudget::with_cap(Some(1 << 20));
-            let options = IndicatorOptions { window_clock, nan_policy, ..Default::default() };
-            let output = ttm_squeeze_on(&high, &low, &close, 2, 1.0, 1.0, 0, options, &mut budget);
-            if nan_policy == NanPolicy::Raise {
-                assert!(matches!(output, Err(VolasError::Value(_))));
-                assert_eq!(budget.committed(), 0);
-                continue;
-            }
-            let output = output.unwrap();
-            assert!(!output.is_valid(0) && !output.is_valid(1));
-            assert_eq!(output.is_valid(2), nan_policy == NanPolicy::Propagate);
-            if output.is_valid(2) { assert!(output.get_f64(2).is_nan()); }
-            // The last prices differ by 1 and their two ranges are 4 and 5.
-            assert!(output.is_valid(3));
-            assert_eq!(output.get_f64(3), 1.0);
-        }
     }
 }
 

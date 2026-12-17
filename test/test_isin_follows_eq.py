@@ -1,5 +1,7 @@
 """isin follows == admission (isin([a, b]) means '== a or == b') on Series and DataFrame."""
 
+import pickle
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -367,16 +369,20 @@ def test_fulfill_clears_the_write_staleness_cause_before_the_next_append():
     frame.iloc[2, 0] = 30.0
     with pytest.raises(ValueError, match="after a column write"):
         frame.to_numpy()
-    assert frame.__reduce__()[1][0]["stale_by_write"] is True
+    state = frame.__reduce__()[1][0]
+    assert state["version"] == 9 and isinstance(state["continuation"], bytes)
+    with pytest.raises(ValueError, match="after a column write"):
+        pickle.loads(pickle.dumps(frame)).to_numpy()
 
     frame.fulfill()
     assert frame.ready
-    assert frame.__reduce__()[1][0]["stale_by_write"] is False
+    assert pickle.loads(pickle.dumps(frame)).ready
 
     frame.append({"close": 10.0})
     with pytest.raises(ValueError, match="after an append"):
         frame.to_numpy()
-    assert frame.__reduce__()[1][0]["stale_by_write"] is False
+    with pytest.raises(ValueError, match="after an append"):
+        pickle.loads(pickle.dumps(frame)).to_numpy()
     frame.fulfill()
     result = frame[directive].to_numpy()
     assert np.isnan(result[:2]).all()

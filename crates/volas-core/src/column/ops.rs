@@ -34,32 +34,47 @@ impl Column {
         Ok((values, validity))
     }
 
-    /// Stage validity without copying a value buffer or editing the original mask.
-    pub(crate) fn stage_scatter_validity(
-        &self, from: usize, missing: bool, bytes: u128,
-        admitted: &mut crate::AdmittedPlan, slot: crate::PlanSlot,
-    ) -> Result<Option<Validity>> {
-        if bytes == 0 {
-            return Ok(None);
-        }
-        let mut validity = self.validity.clone();
-        let staged = validity.stage_scatter_admitted(self.len(), from, missing, admitted, slot)?;
-        validity.install_staged(staged);
-        Ok(Some(validity))
+    pub(crate) fn stage_cell_scatter_in(
+        &self, from: usize, missing: bool, scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<(Option<Column>, Option<Validity>)> {
+        let workspace = scope.workspace("staged cell values");
+        self.stage_cell_scatter_workspace(from, missing, &workspace)
     }
 
-    pub(crate) fn stage_fixed_scatter(
-        &self, from: usize, missing: bool, (values, validity): (u128, u128),
-        admitted: &mut crate::AdmittedPlan, slot: crate::PlanSlot,
+    pub(crate) fn stage_cell_scatter_workspace(
+        &self, from: usize, missing: bool, workspace: &crate::materialization::AdmittedWorkspace,
     ) -> Result<(Option<Column>, Option<Validity>)> {
-        let data = if values != 0 {
-            let mut staged = Column { data: self.data.clone(), validity: Validity::dense() };
-            staged.stage_scatter_admitted(from, false, admitted, slot)?;
-            Some(staged)
-        } else {
+        fn copy<T: crate::Element>(
+            values: &Buffer<T>, workspace: &crate::materialization::AdmittedWorkspace,
+        ) -> Result<Buffer<T>> {
+            let mut output = workspace.vec(values.len())?;
+            output.try_extend_from_slice(values, workspace)?;
+            Buffer::from_admitted(output, workspace)
+        }
+        let (values, validity) = self.scatter_staging_bytes(from, missing)?;
+        let data = if values == 0 {
             None
+        } else {
+            let data = match &self.data {
+                ColumnValues::F64(v) => ColumnValues::F64(copy(v, workspace)?),
+                ColumnValues::F32(v) => ColumnValues::F32(copy(v, workspace)?),
+                ColumnValues::I64(v) => ColumnValues::I64(copy(v, workspace)?),
+                ColumnValues::I32(v) => ColumnValues::I32(copy(v, workspace)?),
+                ColumnValues::Bool(v) => ColumnValues::Bool(copy(v, workspace)?),
+                ColumnValues::Datetime(v) => ColumnValues::Datetime(copy(v, workspace)?),
+                ColumnValues::Str(_) => unreachable!("fixed-width scatter"),
+            };
+            Some(Column { data, validity: Validity::dense() })
         };
-        let validity = self.stage_scatter_validity(from, missing, validity, admitted, slot)?;
+        let validity = if validity == 0 {
+            None
+        } else {
+            Some(Validity::from_flags_workspace_with(
+                (0..self.len()).map(|row| self.is_valid_in_bounds(row)),
+                true,
+                workspace,
+            )?)
+        };
         Ok((data, validity))
     }
 
@@ -88,46 +103,72 @@ impl Column {
         if count == 0 {
             return Ok(());
         }
+        let end = from + count;
+        let final_valid = |row: usize| {
+            if (from..end).contains(&row) {
+                src.is_valid(row - from)
+            } else {
+                self.is_valid_in_bounds(row)
+            }
+        };
 
         if let (ColumnValues::Str(old), ColumnValues::Str(tail)) = (&self.data, &src.data) {
             let role = "cached string scatter";
-            let end = from + count;
             let payload = old.slice_payload_bytes(0, len) - old.slice_payload_bytes(from, end)
                 + tail.slice_payload_bytes(0, count);
             let payload_len = usize::try_from(payload)
                 .map_err(|_| crate::materialization::capacity_overflow(role))?;
-            let validity_bytes = self.validity.scatter_growth_bytes(len, from, src.has_missing())?;
-            let validity_bytes = if validity_bytes > 0 {
-                self.validity.scatter_growth_bytes_after_clone(len, from, src.has_missing())?
-            } else {
-                0
-            };
-            let (mut plan, data_slot) = crate::MaterializationPlan::single(role, count, crate::BufferKind::StrColumn {
-                rows: len, spare_rows: 0, payload_bytes: payload, spare_bytes: 0,
-                validity: crate::ValiditySpec::None,
-            });
-            let validity_slot = plan.push(crate::BufferKind::Overhead { bytes: validity_bytes },
-                crate::SharingMode::Owned, crate::Lifetime::Persistent);
-            let mut admitted = plan.admit_in_workspace(&budget.workspace(role), 0)?;
-            let mut text = admitted.alloc_str_builder(data_slot, len, 0, payload_len, 0)?;
+            let ws = budget.workspace(role);
+            let off_ws = ws.with_role("string offsets");
+            let off_cap = len.checked_add(1)
+                .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+            let mut offsets = off_ws.vec::<i64>(off_cap)?;
+            offsets.try_push(0, &off_ws)?;
+            let mut data = ws.vec::<u8>(payload_len)?;
             for row in 0..len {
-                text.push(if (from..end).contains(&row) { tail.get(row - from) } else { old.get(row) });
+                let text = if (from..end).contains(&row) { tail.get(row - from) } else { old.get(row) };
+                data.try_extend_from_slice(text.as_bytes(), &ws)?;
+                let offset = i64::try_from(data.len())
+                    .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
+                offsets.try_push(offset, &off_ws)?;
             }
-            let validity = self.stage_scatter_validity(from, src.has_missing(), validity_bytes, &mut admitted, validity_slot)?;
-            admitted.finish();
-            let text = text.finish();
-            self.install_fixed_scatter((None, validity));
+            let text = StrBuffer::from_admitted_parts(offsets, data, &ws)?;
+            let validity = Validity::from_flags_workspace((0..len).map(final_valid), &ws)?;
             self.data = ColumnValues::Str(text);
+            self.validity = validity;
+            return Ok(());
         } else {
             let role = "column write bytes";
-            let bytes = self.scatter_staging_bytes(from, src.has_missing())?;
-            let (plan, slot) = crate::MaterializationPlan::single(
-                role, count, crate::BufferKind::Overhead { bytes: bytes.0 + bytes.1 },
-            );
-            let mut admitted = plan.admit_in_workspace(&budget.workspace(role), 0)?;
-            let staged = self.stage_fixed_scatter(from, src.has_missing(), bytes, &mut admitted, slot)?;
-            admitted.finish();
-            self.install_fixed_scatter(staged);
+            let (values_bytes, validity_bytes) = self.scatter_staging_bytes(from, src.has_missing())?;
+            let ws = budget.workspace(role);
+            fn copy_ws<T: crate::Element>(
+                values: &Buffer<T>, ws: &crate::materialization::AdmittedWorkspace,
+            ) -> Result<Buffer<T>> {
+                let mut out = ws.vec(values.len())?;
+                out.try_extend_from_slice(values, ws)?;
+                Buffer::from_admitted(out, ws)
+            }
+            let staged_data = if values_bytes != 0 {
+                Some(match &self.data {
+                    ColumnValues::F64(v) => ColumnValues::F64(copy_ws(v, &ws)?),
+                    ColumnValues::F32(v) => ColumnValues::F32(copy_ws(v, &ws)?),
+                    ColumnValues::I64(v) => ColumnValues::I64(copy_ws(v, &ws)?),
+                    ColumnValues::I32(v) => ColumnValues::I32(copy_ws(v, &ws)?),
+                    ColumnValues::Bool(v) => ColumnValues::Bool(copy_ws(v, &ws)?),
+                    ColumnValues::Datetime(v) => ColumnValues::Datetime(copy_ws(v, &ws)?),
+                    ColumnValues::Str(_) => unreachable!("fixed-width scatter"),
+                })
+            } else {
+                None
+            };
+            let staged_validity = if validity_bytes != 0 {
+                Some(Validity::from_flags_workspace((0..len).map(final_valid), &ws)?)
+            } else {
+                None
+            };
+            if let Some(data) = staged_data {
+                self.data = data;
+            }
             macro_rules! copy_tail {
                 ($($variant:ident),+) => {
                     match (&mut self.data, &src.data) {
@@ -139,6 +180,10 @@ impl Column {
                 };
             }
             copy_tail!(F64, F32, Datetime, I64, I32, Bool);
+            if let Some(validity) = staged_validity {
+                self.validity = validity;
+                return Ok(());
+            }
         }
         for row in 0..count {
             self.validity.set_in_bounds(from + row, len, src.is_valid_in_bounds(row));
@@ -539,28 +584,10 @@ impl Column {
         };
         let n = parts.len();
         let has_na = parts.iter().any(|&(_, s)| matches!(s, Scalar::NA(_)));
-        let validity_spec = if has_na {
-            crate::ValiditySpec::Bitmap { rows: n }
-        } else {
-            crate::ValiditySpec::None
-        };
-        let kind = crate::BufferKind::FixedColumn {
-            dtype: target,
-            rows: n,
-            spare: 0,
-            validity: validity_spec,
-        };
-        let (plan, slot) = crate::MaterializationPlan::single("scalar reduction column", n, kind);
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
+        let workspace = scope.workspace("scalar reduction column");
         let validity = if has_na {
-            let mut val = admitted.alloc_validity_all_missing(slot, n)?;
-            for (i, &(_, s)) in parts.iter().enumerate() {
-                if !matches!(s, Scalar::NA(_)) {
-                    val.set_in_bounds(i, n, true);
-                }
-            }
-            val
+            Validity::from_flags_in(parts.iter().map(|&(_, s)| !matches!(s, Scalar::NA(_))), false, &mut scope)?
         } else {
             Validity::dense()
         };
@@ -576,7 +603,7 @@ impl Column {
         };
         let col = match target {
             DType::F64 => {
-                let mut values = admitted.alloc_vec::<f64>(slot, n)?;
+                let mut values = workspace.vec::<f64>(n)?;
                 for &(_, s) in parts {
                     let v = match s {
                         Scalar::NA(_) => 0.0,
@@ -584,24 +611,24 @@ impl Column {
                         Scalar::F32(x) => f64::from(x),
                         other => exact_into(scalar_to_exact(other), ExactTarget::F64)?.as_f64(),
                     };
-                    values.push(v);
+                    values.try_push(v, &workspace)?;
                 }
-                Column::f64_with(values, validity)?
+                Column { data: ColumnValues::F64(Buffer::from_admitted(values, &workspace)?), validity }
             }
             DType::F32 => {
-                let mut values = admitted.alloc_vec::<f32>(slot, n)?;
+                let mut values = workspace.vec::<f32>(n)?;
                 for &(_, s) in parts {
                     let v = match s {
                         Scalar::NA(_) => 0.0,
                         Scalar::F32(x) => x,
                         other => exact_into(scalar_to_exact(other), ExactTarget::F32)?.as_f32(),
                     };
-                    values.push(v);
+                    values.try_push(v, &workspace)?;
                 }
-                Column::f32_with(values, validity)?
+                Column { data: ColumnValues::F32(Buffer::from_admitted(values, &workspace)?), validity }
             }
             DType::I64 => {
-                let mut values = admitted.alloc_vec::<i64>(slot, n)?;
+                let mut values = workspace.vec::<i64>(n)?;
                 for &(_, s) in parts {
                     let v = match s {
                         Scalar::NA(_) => 0,
@@ -610,12 +637,12 @@ impl Column {
                         Scalar::Bool(b) => i64::from(b),
                         other => exact_into(scalar_to_exact(other), ExactTarget::I64)?.as_i64(),
                     };
-                    values.push(v);
+                    values.try_push(v, &workspace)?;
                 }
-                Column::i64_with(values, validity)?
+                Column { data: ColumnValues::I64(Buffer::from_admitted(values, &workspace)?), validity }
             }
             DType::I32 => {
-                let mut values = admitted.alloc_vec::<i32>(slot, n)?;
+                let mut values = workspace.vec::<i32>(n)?;
                 for &(_, s) in parts {
                     let v = match s {
                         Scalar::NA(_) => 0,
@@ -623,25 +650,24 @@ impl Column {
                         Scalar::Bool(b) => i32::from(b),
                         other => exact_into(scalar_to_exact(other), ExactTarget::I32)?.as_i32(),
                     };
-                    values.push(v);
+                    values.try_push(v, &workspace)?;
                 }
-                Column::i32_with(values, validity)?
+                Column { data: ColumnValues::I32(Buffer::from_admitted(values, &workspace)?), validity }
             }
             DType::Bool => {
-                let mut values = admitted.alloc_vec::<bool>(slot, n)?;
+                let mut values = workspace.vec::<bool>(n)?;
                 for &(_, s) in parts {
                     let v = match s {
                         Scalar::NA(_) => false,
                         Scalar::Bool(b) => b,
                         other => return Err(VolasError::DType(format!("cannot store {} values in a bool column", other.dtype()))),
                     };
-                    values.push(v);
+                    values.try_push(v, &workspace)?;
                 }
-                Column::bool_with(values, validity)?
+                Column { data: ColumnValues::Bool(Buffer::from_admitted(values, &workspace)?), validity }
             }
             DType::Utf8 | DType::Datetime => unreachable!("reduction result dtype checked above"),
         };
-        admitted.finish();
         scope.commit();
         Ok(col)
     }

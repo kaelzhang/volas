@@ -1,4 +1,5 @@
 use super::*;
+use crate::moments::Dispersion;
 use crate::exact::work::{measure_statistic_work, measure_work};
 use crate::quotient::{Quotient, QuotientSum};
 
@@ -103,10 +104,12 @@ fn scalar_windows(
         for i in period - 1..n {
             variance.try_advance(i, period, n, &row).unwrap();
             if read {
-                let (mean, moment) = variance.try_mean_and_moment().unwrap();
-                emit(i, "variance", wide_bits([mean, moment]));
-                let sample_std = variance_from_moment(moment, period, 1, 1, &|v, _| v.sqrt());
-                let population_std = variance.try_population_std_wide().unwrap().value();
+                let certified = variance.try_certified().unwrap().unwrap();
+                let mean = certified.mean_wide();
+                let wide = certified.variance_wide(0).unwrap_or(Wide::NAN);
+                emit(i, "variance", wide_bits([mean, wide]));
+                let sample_std = certified.project(1, Dispersion::StandardDeviation).unwrap_or(f64::NAN);
+                let population_std = certified.project(0, Dispersion::StandardDeviation).unwrap_or(f64::NAN);
                 emit(i, "variance readout", vec![mean.value().to_bits(), sample_std.to_bits(), population_std.to_bits()]);
             }
         }
@@ -257,11 +260,11 @@ fn sliding_owners_bound_work_across_threshold_oscillations() {
         sum.compress();
         squares.compress();
         let numerator = squares.try_comoment_numerator(&sum, &sum, W as f64).unwrap();
-        let expected = numerator.try_rounded_wide().unwrap();
-        let got = variance.try_moment().unwrap();
+        let expected = numerator.try_divided_by(Wide::of((W * W) as f64)).unwrap();
+        let got = variance.try_certified().unwrap().unwrap().project(0, Dispersion::Variance).unwrap();
         assert_eq!(
-            wide_bits([got]),
-            wide_bits([expected]),
+            got.to_bits(),
+            expected.to_bits(),
             "span at row {end}"
         );
     }
@@ -351,18 +354,16 @@ fn variance_replays_skipped_rows_and_supports_both_reads() {
     let mut variance = UnanchoredVariance::with_budget(&budget);
     variance.try_advance(2, 3, data.len(), &row).unwrap();
     variance.try_advance(4, 3, data.len(), &row).unwrap();
-    let (mean, moment) = variance.try_mean_and_moment().unwrap();
-    assert_eq!(mean.value(), 6.0);
-    assert_eq!(variance_from_moment(moment, 3, 1, 1, &|v, _| v.sqrt()), 2.0);
-    assert_eq!(
-        variance_from_moment(moment, 3, 0, 2, &|v, _| v).to_bits(),
-        (8.0_f64 / 3.0).to_bits()
-    );
+    let certified = variance.try_certified().unwrap().unwrap();
+    assert_eq!(certified.mean_wide().value(), 6.0);
+    assert_eq!(certified.project(1, Dispersion::StandardDeviation), Some(2.0));
+    assert_eq!(certified.project(0, Dispersion::Variance), Some(8.0 / 3.0));
 
     let mut direct = UnanchoredVariance::with_budget(&budget);
     direct.try_advance(4, 3, data.len(), &row).unwrap();
-    let (mean, moment) = direct.try_mean_and_moment().unwrap();
-    assert_eq!((mean, moment), (Wide::of(6.0), Wide::of(24.0)));
+    let certified = direct.try_certified().unwrap().unwrap();
+    assert_eq!(certified.mean_wide(), Wide::of(6.0));
+    assert_eq!(certified.variance_wide(0), Some(Wide::of(8.0 / 3.0)));
 }
 
 #[test]

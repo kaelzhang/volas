@@ -3,7 +3,7 @@
 use volas_core::{Column, MemoryBudget, Result, VolasError};
 use crate::IndicatorOptions;
 
-use crate::admission::validate_period;
+use crate::resume::params::validate_period;
 use crate::column_kernel::{batch, pointwise, technical};
 use crate::raw::indicators as raw;
 use crate::resume::{IndicatorCodec, IndicatorKernel};

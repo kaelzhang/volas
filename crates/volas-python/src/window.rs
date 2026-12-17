@@ -15,7 +15,7 @@ use crate::series_support::{col_to_series, require_aligned};
 
 use pyo3::prelude::*;
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowRequest};
-use volas_core::{MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions, Series};
+use volas_core::{MemoryBudget, NanPolicy, QuantileMethod, RankMethod, ReductionOptions, Series};
 use volas_compute::Clock;
 
 /// Single owner of `rolling(window, min_periods, center, skipna, min_count, nan_policy)`
@@ -102,13 +102,13 @@ pub(crate) fn parse_ewm_spec(
     })
 }
 
-pub(crate) fn parse_interpolation(spec: &str) -> PyResult<QuantileInterpolation> {
+pub(crate) fn parse_interpolation(spec: &str) -> PyResult<QuantileMethod> {
     match spec {
-        "linear" => Ok(QuantileInterpolation::Linear),
-        "lower" => Ok(QuantileInterpolation::Lower),
-        "higher" => Ok(QuantileInterpolation::Higher),
-        "nearest" => Ok(QuantileInterpolation::Nearest),
-        "midpoint" => Ok(QuantileInterpolation::Midpoint),
+        "linear" => Ok(QuantileMethod::Linear),
+        "lower" => Ok(QuantileMethod::Lower),
+        "higher" => Ok(QuantileMethod::Higher),
+        "nearest" => Ok(QuantileMethod::Nearest),
+        "midpoint" => Ok(QuantileMethod::Midpoint),
         other => Err(crate::errors::val_err(format!(
             "interpolation must be one of linear/lower/higher/nearest/midpoint, got {other:?}"
         ))),

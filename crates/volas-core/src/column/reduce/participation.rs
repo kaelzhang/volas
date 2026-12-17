@@ -4,11 +4,12 @@ use std::cmp::Ordering;
 
 use super::{
     as_f64, check_operation, compare_numeric, reduction_values_bytes, result_dtype, Column,
-    DType, MemoryBudget, NanPolicy, QuantileInterpolation, Reduction, ReductionOptions, Result,
+    DType, MemoryBudget, NanPolicy, Reduction, ReductionOptions, Result,
     Scalar, VolasError,
 };
+use crate::missing::{joint_cell_fact, CellFact, JointCellFact};
 use crate::CmpOp;
-use volas_numeric::{exact::SliceSum, moments, product::ScaledProduct, SpillBudget};
+use volas_numeric::{exact::SliceSum, moments::{self, Dispersion}, product::ScaledProduct};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::column) enum Row {
@@ -20,39 +21,23 @@ pub(in crate::column) enum Row {
 }
 
 pub(in crate::column) fn classify(value: Scalar, policy: NanPolicy) -> Row {
-    match value {
-        Scalar::NA(_) => Row::NA,
-        Scalar::F64(value) => classify_float(value, policy),
-        Scalar::F32(value) => classify_float(f64::from(value), policy),
-        _ => Row::Value,
-    }
+    classify_joint(joint_cell_fact([CellFact::of_scalar(value)]), policy)
 }
 
-fn classify_float(float: f64, policy: NanPolicy) -> Row {
-    if float.is_nan() {
-        if policy == NanPolicy::Omit { Row::Omitted } else { Row::NaN }
-    } else if float.is_infinite() {
-        Row::Infinite
-    } else {
-        Row::Value
+fn classify_joint(fact: JointCellFact, policy: NanPolicy) -> Row {
+    match fact {
+        JointCellFact::Na => Row::NA,
+        JointCellFact::Nan if policy == NanPolicy::Omit => Row::Omitted,
+        JointCellFact::Nan => Row::NaN,
+        JointCellFact::PositiveInfinity | JointCellFact::NegativeInfinity | JointCellFact::MixedInfinity => Row::Infinite,
+        JointCellFact::Finite => Row::Value,
     }
 }
 
 pub(super) fn classify_row(source: &Column, other: Option<&Column>, row: usize, policy: NanPolicy) -> Row {
-    if !source.is_valid_in_bounds(row) || other.is_some_and(|col| !col.is_valid_in_bounds(row)) {
-        return Row::NA;
-    }
-    let classify_present = |col: &Column| {
-        col.valid_float_at(row).map_or(Row::Value, |value| classify_float(value, policy))
-    };
-    let left = classify_present(source);
-    let Some(other) = other else { return left };
-    match (left, classify_present(other)) {
-        (Row::Omitted, _) | (_, Row::Omitted) => Row::Omitted,
-        (Row::NaN, _) | (_, Row::NaN) => Row::NaN,
-        (Row::Infinite, _) | (_, Row::Infinite) => Row::Infinite,
-        _ => Row::Value,
-    }
+    let facts = std::iter::once(source.cell_fact_in_bounds(row))
+        .chain(other.map(|col| col.cell_fact_in_bounds(row)));
+    classify_joint(joint_cell_fact(facts), policy)
 }
 
 /// Decide the result after missing and omitted rows have been classified.
@@ -120,6 +105,9 @@ pub struct FoldAccumulator<S> {
     options: ReductionOptions,
     pub(super) participation: Participation,
     state: FoldState<S>,
+    _owner: Option<crate::materialization::AllocationOwner>,
+    _copy_owner: Option<crate::materialization::AllocationOwner>,
+    _values_owner: Option<crate::materialization::AllocationOwner>,
 }
 
 enum FoldState<S> {
@@ -137,22 +125,28 @@ impl NumericFold {
         options: ReductionOptions,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        Self::new_with_sum(source_dtype, operation, options, || {
+        let mut sum_owner = None;
+        let mut fold = Self::new_with_sum(source_dtype, operation, options, || {
             const ROLE: &str = "exact reduction accumulator";
-            let mut scope = budget.scope();
-            scope.charge_persistent(1, size_of::<SliceSum>() as u128, ROLE)?;
+            let bytes = size_of::<SliceSum>() as u128;
+            let owner = budget.workspace(ROLE).reserve(1, bytes)?.into_owner(bytes)?;
             let sum = crate::materialization::try_box(SliceSum::default(), ROLE)?;
-            scope.commit();
+            sum_owner = Some(owner);
             Ok(sum)
-        })
+        })?;
+        fold._owner = sum_owner;
+        Ok(fold)
     }
 
     /// Copy the current accumulator and reserve budget for the independent state.
     pub fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
-        let mut scope = budget.scope();
-        scope.charge_persistent(1, size_of::<Self>() as u128, "reduction state copy")?;
-        let copy = self.try_clone_payload_in(&mut scope)?;
-        scope.commit();
+        let bytes = size_of::<Self>() as u128;
+        let copy_owner = budget
+            .workspace("reduction state copy")
+            .reserve(1, bytes)?
+            .into_owner(bytes)?;
+        let mut copy = self.try_clone_payload_in(budget)?;
+        copy._copy_owner = Some(copy_owner);
         Ok(copy)
     }
 
@@ -168,8 +162,11 @@ impl NumericFold {
             FoldState::Sum(_) => size_of::<SliceSum>() as u128,
             _ => buffered as u128 * 2 * size_of::<f64>() as u128,
         };
-        let mut scope = budget.scope();
-        scope.charge_persistent(1, bytes, ROLE)?;
+        let payload_owner = if bytes != 0 {
+            Some(budget.workspace(ROLE).reserve(1, bytes)?.into_owner(bytes)?)
+        } else {
+            None
+        };
         let state = match &self.state {
             FoldState::Sum(sum) => {
                 FoldState::Sum(crate::materialization::try_box((**sum).clone(), ROLE)?)
@@ -185,12 +182,22 @@ impl NumericFold {
                 FoldState::Values(copy)
             }
         };
-        scope.commit();
-        Ok(Self { state, ..*self })
-    }
-
-    pub(in crate::column) fn workspace_bytes(source: DType, operation: Reduction) -> usize {
-        size_of::<Self>() + sum_workspace(source, operation) as usize
+        let (sum_owner, values_owner) = match &state {
+            FoldState::Sum(_) => (payload_owner, None),
+            FoldState::Values(_) => (None, payload_owner),
+            _ => (None, None),
+        };
+        Ok(Self {
+            source: self.source,
+            dtype: self.dtype,
+            operation: self.operation,
+            options: self.options,
+            participation: self.participation,
+            state,
+            _owner: sum_owner,
+            _copy_owner: None,
+            _values_owner: values_owner,
+        })
     }
 }
 
@@ -227,7 +234,17 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
             Reduction::Min | Reduction::Max => FoldState::Extreme(None),
             _ => FoldState::Values(Vec::new()),
         };
-        Ok(Self { source: source_dtype, dtype, operation, options, participation: Participation::default(), state })
+        Ok(Self {
+            source: source_dtype,
+            dtype,
+            operation,
+            options,
+            participation: Participation::default(),
+            state,
+            _owner: None,
+            _copy_owner: None,
+            _values_owner: None,
+        })
     }
 
     pub fn push(&mut self, value: Scalar, budget: &mut MemoryBudget) -> Result<()> {
@@ -272,14 +289,17 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
                 let value = as_f64(value)?;
                 if values.len() == values.capacity() {
                     let increment = values.capacity().max(4);
-                    let mut scope = budget.scope();
+                    let next_cap = values.capacity().saturating_add(increment);
+                    let total_bytes = reduction_values_bytes(next_cap);
                     // Charge space for the buffered values and the statistics' working copy.
-                    scope.charge_persistent(values.len() + 1, reduction_values_bytes(increment), "reduction values")?;
-                    values.try_reserve_exact(increment)
-                        .map_err(|_| {
+                    let owner = budget
+                        .workspace("reduction values")
+                        .reserve(values.len() + 1, total_bytes)?
+                        .into_owner(total_bytes)?;
+                    values.try_reserve_exact(increment).map_err(|_| {
                         crate::materialization::reservation_error(values.len(), "reduction values")
                     })?;
-                    scope.commit();
+                    self._values_owner = Some(owner);
                 }
                 values.push(value);
             }
@@ -327,13 +347,13 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
             return Ok(f64::NAN);
         }
         let n = values.len();
-        let spill = SpillBudget::new(budget.remaining());
+        let spill = budget.workspace("reduction moment spill").admit_wide_spill()?;
         let spill_err = |_| budget.spill_over_budget(n, "reduction moment spill");
         let result = match self.operation {
             Reduction::Mean => moments::mean(values),
-            Reduction::Var { ddof } => moments::try_var_ddof(values, ddof, &spill).map_err(spill_err)?,
-            Reduction::Std { ddof } => moments::try_std_ddof(values, ddof, &spill).map_err(spill_err)?,
-            Reduction::Sem { ddof } => moments::try_sem_ddof(values, ddof, &spill).map_err(spill_err)?,
+            Reduction::Var { ddof } => moments::try_dispersion(values, ddof, Dispersion::Variance, &spill).map_err(spill_err)?,
+            Reduction::Std { ddof } => moments::try_dispersion(values, ddof, Dispersion::StandardDeviation, &spill).map_err(spill_err)?,
+            Reduction::Sem { ddof } => moments::try_dispersion(values, ddof, Dispersion::StandardError, &spill).map_err(spill_err)?,
             Reduction::Skew => moments::try_skew(values, &spill).map_err(spill_err)?,
             Reduction::Kurt => moments::try_kurt(values, &spill).map_err(spill_err)?,
             Reduction::Median | Reduction::Quantile { .. } => {
@@ -357,21 +377,5 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
 
     pub fn count(&self) -> usize {
         self.participation.count
-    }
-}
-
-impl QuantileInterpolation {
-    /// Project a quantile from the ascending ranks of a NaN-free sample.
-    #[doc(hidden)]
-    pub fn project_sorted(self, len: usize, q: f64, select: impl Fn(usize) -> f64) -> f64 {
-        use moments::QuantileMethod;
-        let method = match self {
-            Self::Linear => QuantileMethod::Linear,
-            Self::Lower => QuantileMethod::Lower,
-            Self::Higher => QuantileMethod::Higher,
-            Self::Midpoint => QuantileMethod::Midpoint,
-            Self::Nearest => QuantileMethod::Nearest,
-        };
-        method.project_sorted(len, q, select)
     }
 }

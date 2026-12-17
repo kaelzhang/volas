@@ -4,10 +4,9 @@
 
 use pyo3::prelude::*;
 use volas_compute::IndicatorOptions;
-use volas_core::{MemoryBudget, MemoryReservation};
+use volas_core::MemoryBudget;
 use volas_directive::live::{
-    BoundRejection, BoundRejectionKind, BoundedError, BoundedLookback, BoundedOptions,
-    ServiceError,
+    BoundRejection, BoundedError, BoundedLookback, BoundedOptions,
 };
 
 use crate::errors::pyerr;
@@ -36,74 +35,33 @@ impl<'py> FromPyObject<'_, 'py> for LookbackBound {
 }
 
 pub(crate) fn format_bound_rejection(rejection: BoundRejection) -> PyErr {
-    let reason = match &rejection.kind {
-        BoundRejectionKind::WindowLookback { required, kept } => format!(
-            "it reads {required} rows before each row, more than the {kept} it keeps (max_lookback)"
-        ).into(),
-        kind => kind.reason(),
+    let message = rejection.to_string();
+    let hint = if rejection.is_declared {
+        format!("Use df['{}'].", rejection.canonical)
+    } else {
+        format!("Use DataFrame(data, window={}, max_lookback=[..., '{}']) and read df['{}'].",
+            rejection.window, rejection.text, rejection.canonical)
     };
-    if rejection.is_declared {
-        return crate::errors::val_err(format!(
-            "cannot compute '{}' from this windowed frame's rows: {reason}. It is declared — \
-             read its column df['{}'].",
-            rejection.text, rejection.canonical
-        ));
-    }
-    crate::errors::val_err(format!(
-        "cannot compute '{}' on this windowed frame: {reason}. Declare it when constructing \
-         the frame — DataFrame(data, window={}, max_lookback=[..., '{}']) — and read its \
-         column df['{}'], or compute it on an unbounded frame.",
-        rejection.text, rejection.window, rejection.text, rejection.text
-    ))
+    crate::errors::val_err(format!("{message} {hint}"))
 }
 
-pub(crate) fn format_service_error(err: ServiceError) -> PyErr {
-    match err {
-        ServiceError::Bound(rejection) => format_bound_rejection(rejection),
-        ServiceError::Core(err) => pyerr(err),
-    }
-}
-
-pub(crate) fn format_bounded_error(err: BoundedError) -> PyErr {
-    match err {
-        BoundedError::EmptyDirectives => crate::errors::val_err(
-            "max_lookback=[] declares no directive — pass the directives the frame \
-             computes, or an int (max_lookback=0 for none)",
-        ),
-        BoundedError::DeclarableConflict(conflict) => {
-            if conflict.kind == volas_directive::live::DeclarableConflictKind::ExactName {
-                crate::errors::val_err(format!(
-                    "cannot declare '{}': its column name '{}' is a data column of this \
-                     DataFrame. Rename the data column — df.rename(columns={{'{}': \
-                     '{}_data'}}) — or declare another directive.",
-                    conflict.text, conflict.canonical, conflict.canonical, conflict.canonical
-                ))
-            } else {
-                crate::errors::val_err(format!(
-                    "cannot declare '{}': its column name '{}' shares directive identity \
-                     with data column '{}' of this DataFrame. Rename the data column — \
-                     df.rename(columns={{'{}': '{}_data'}}) — or declare another directive.",
-                    conflict.text,
-                    conflict.canonical,
-                    conflict.data_column,
-                    conflict.data_column,
-                    conflict.data_column
-                ))
-            }
-        }
-        BoundedError::KeptMarginExceeded {
-            text,
-            kept,
-            required,
-        } => crate::errors::val_err(format!(
-            "cannot keep '{text}' on a windowed frame with max_lookback={kept}: it reads \
-             {required} rows before each row. Declare it in max_lookback, or drop the column \
-             first."
+pub(crate) fn format_bounded_error(error: BoundedError) -> PyErr {
+    match error {
+        BoundedError::Core(error) => pyerr(error),
+        BoundedError::Service(error) => crate::errors::service_pyerr(error),
+        BoundedError::EmptyDirectives => crate::errors::val_err(format!(
+            "{error}. Pass max_lookback=0 for an empty lookback."
         )),
-        BoundedError::MissingDirectiveDeclaration => crate::errors::val_err(
-            "non-default indicator options require a directive in columns or max_lookback",
-        ),
-        BoundedError::Core(err) => pyerr(err),
+        BoundedError::DeclarableConflict(ref conflict) => crate::errors::val_err(format!(
+            "{error} For example, df.rename(columns={{{:?}: {:?}}}).",
+            conflict.data_column, format!("{}_data", conflict.data_column)
+        )),
+        BoundedError::KeptMarginExceeded { ref text, .. } => crate::errors::val_err(format!(
+            "{error} Add {text:?} to max_lookback or drop the column first."
+        )),
+        BoundedError::MissingDirectiveDeclaration => crate::errors::val_err(format!(
+            "{error} Supply a directive in columns or max_lookback."
+        )),
     }
 }
 
@@ -130,7 +88,9 @@ pub(crate) fn bounds(
         crate::convert::PyCount::Negative => 0,
         count => count.into_non_negative("window")?,
     };
-    volas_directive::live::WindowState::check_positive(w).map_err(pyerr)?;
+    if w == 0 {
+        BoundedOptions::new(0, BoundedLookback::Count(0), options).map_err(format_bounded_error)?;
+    }
     let lookback = match max_lookback {
         None => {
             return Err(crate::errors::val_err(
@@ -153,17 +113,15 @@ impl PyDataFrame {
     pub(crate) fn bounded(
         self,
         bounds: Option<BoundedOptions>,
-        reservation: Option<MemoryReservation>,
         budget: &mut MemoryBudget,
     ) -> PyResult<Self> {
-        let tf = self.tf;
         let inner = match bounds {
             Some(b) => self
                 .inner
-                .into_bounded(b, reservation, budget)
+                .into_bounded(b, None, budget)
                 .map_err(format_bounded_error)?,
             None => self.inner,
         };
-        Ok(Self::from_parts(inner, tf))
+        Ok(Self::from_live(inner))
     }
 }

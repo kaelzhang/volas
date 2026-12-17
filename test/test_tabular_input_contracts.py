@@ -175,13 +175,34 @@ def test_pandas_object_numpy_nan_is_missing_before_column_inference():
 
 
 def test_arrow_chunked_series_obeys_the_import_budget():
+    from test.test_arrow_import_budget import _assert_over_max_bytes, _find_exact_cap
+
     pa = pytest.importorskip("pyarrow")
     chunks = pa.chunked_array([[1.0], [2.0]])
-    word = np.dtype(np.intp).itemsize
-    peak = 16 + _stream_directory_bytes(1, 2, name_bytes=len("values")) - (3 * word + len("values"))
-    with pytest.raises(ValueError, match=f"would materialize {peak} bytes, over max_bytes={peak - 1}"):
-        volas.Series.from_arrow(chunks, max_bytes=peak - 1)
+    peak = _find_exact_cap(lambda cap: volas.Series.from_arrow(chunks, max_bytes=cap), 4096)
+    assert peak > 16, peak
+    assert _assert_over_max_bytes(
+        lambda: volas.Series.from_arrow(chunks, max_bytes=peak - 1), peak - 1
+    ) >= peak
     assert volas.Series.from_arrow(chunks, max_bytes=peak).to_list() == [1.0, 2.0]
+
+    # Adding 998 more f64 rows across the same 2 chunks adds exactly 998 * 8 bytes.
+    big = pa.chunked_array([[1.0] * 500, [2.0] * 500])
+    big_peak = _find_exact_cap(lambda cap: volas.Series.from_arrow(big, max_bytes=cap), peak + 998 * 8 + 512)
+    assert big_peak == peak + 998 * 8, (big_peak, peak)
+
+    # Inside one chunk-vector capacity bucket (9..16 chunks), peak scales linearly per chunk.
+    nine = pa.chunked_array([[1.0]] * 9)
+    ten = pa.chunked_array([[1.0]] * 10)
+    many = pa.chunked_array([[1.0]] * 16)
+    nine_peak = _find_exact_cap(lambda cap: volas.Series.from_arrow(nine, max_bytes=cap), 8192)
+    ten_peak = _find_exact_cap(lambda cap: volas.Series.from_arrow(ten, max_bytes=cap), 8192)
+    per_chunk = ten_peak - nine_peak
+    assert per_chunk > 8, (nine_peak, ten_peak)
+    many_peak = _find_exact_cap(
+        lambda cap: volas.Series.from_arrow(many, max_bytes=cap), nine_peak + 7 * per_chunk + 512
+    )
+    assert many_peak == nine_peak + 7 * per_chunk and many_peak > peak, (many_peak, nine_peak, ten_peak, peak)
 
 
 def test_a_missing_int32_label_is_rejected():

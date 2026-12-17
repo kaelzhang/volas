@@ -1,7 +1,7 @@
 //! Observation-clock execution and peak-memory pricing for statistic windows.
 
 use super::{
-    bytes, column_owners, numeric_output, workspace_owner_bytes, Column, DType, MaterializationPlan,
+    bytes, column_owners, numeric_output, workspace_owner_bytes, Column, DType,
     MemoryBudget, NanPolicy, Result, VolasError, WindowMetric, WindowRequest,
 };
 use crate::missing::{
@@ -176,7 +176,7 @@ impl WindowRequest {
         };
         let n = source.len();
         if layout.count == 0 {
-            let out = Column::na_buffer_kind(DType::F64, n);
+            let out = super::na_buffer_kind(DType::F64, n);
             return Ok(out.bytes() + column_owners(out) + workspace_owner_bytes(out));
         }
         let compact_peak = request.peak_bytes_for_extent(layout.count, layout.compact_dtype, None)?;
@@ -229,11 +229,12 @@ impl WindowRequest {
         let count = layout.count;
         let role = "windowed column bytes";
         if count == 0 {
-            let (plan, slot) = MaterializationPlan::single(role, n, Column::na_buffer_kind(DType::F64, n));
-            let mut scope = budget.scope();
-            let mut admitted = plan.admit(&mut scope)?;
-            let out = Column::na_of_admitted(DType::F64, n, &mut admitted, slot)?;
-            admitted.finish();
+            let scope = budget.scope();
+            let workspace = scope.workspace(role);
+            let mut values = workspace.vec(n)?;
+            for _ in 0..n { values.try_push(0.0, &workspace)?; }
+            let validity = crate::column_kernel::missing_prefix_validity(n, n, &workspace)?;
+            let out = crate::column_kernel::f64_column_from_admitted(values, validity, &workspace)?;
             scope.commit();
             return Ok(out);
         }
@@ -282,11 +283,9 @@ impl WindowRequest {
             compact_out
         };
         scope.mark_transient();
-        let (plan, slot) = MaterializationPlan::single(role, n, numeric_output(n, DType::F64));
-        let mut admitted = plan.admit(&mut scope)?;
-        let out = scatter_f64_column(n, &positions, &compact_out, &mut admitted, slot)?;
+        let workspace = scope.workspace(role);
+        let out = scatter_f64_column(n, &positions, &compact_out, &workspace)?;
         drop((compact_out, positions));
-        admitted.finish();
         scope.commit();
         Ok(out)
     }
