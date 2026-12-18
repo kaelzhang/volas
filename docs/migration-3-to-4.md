@@ -812,9 +812,20 @@ and missing-input rules.
   raises `ValueError` with the detail message directly (`cannot append a row
   labelled ...`) without a redundant `"value error: "` prefix.
 - **Construction-time validation for datetime formats and frame options**:
-  - `Strftime::new_in_budget` and `Strptime::new_in_budget` validate the format
-    string at construction time and immediately reject invalid formats (even when
-    formatting `NaT` values or parsing with `errors='coerce'`).
+  - In Rust, `Strftime::new_in_budget`, `Strptime::new_in_budget`,
+    `datetime::strftime`, and `Column::dt_strftime` validate the format string
+    eagerly and reject invalid formats immediately (including for `NaT` /
+    all-missing columns or `DatetimeParseErrors::Coerce`); `Column::astype` /
+    `Column::astype_in_budget` with `CastTarget::Ingest` defers constructing
+    `Strptime` when a string column has no parseable value (empty, all-missing,
+    blank/whitespace-only, or `NaT` text), returning an empty or all-missing
+    datetime column. In Python, `Timestamp.strftime(fmt)` validates eagerly,
+    while `Series.dt.strftime(fmt)` defers format validation on empty or
+    all-missing batches and `to_datetime(..., format=fmt)` defers validation on
+    batches with only missing, blank/whitespace, or `NaT` text (returning empty
+    or all-missing output without raising); once a batch has at least one value
+    to format or parse, both reject an invalid format immediately (including
+    under `errors='coerce'`).
   - `DataFrame(data, cumulators=...)` without `time_frame=` and non-contiguous
     2-D selections naming cached directive columns now fail before materializing
     input data.
