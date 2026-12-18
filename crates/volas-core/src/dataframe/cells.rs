@@ -105,7 +105,10 @@ impl DataFrame {
         }
         order.as_mut_slice().sort_unstable();
         let groups = order.as_slice().chunk_by(|a, b| a.0 == b.0);
-        let mut lower_bytes = 0u128;
+        let group_count = groups.clone().count();
+        let mut persistent =
+            crate::materialization::vec_bytes::<(usize, StagedColumn)>(group_count);
+        let mut max_text_scratch = 0u128;
         for group in groups.clone() {
             let target = &self.columns[group[0].0];
             if target.dtype() == DType::Utf8 {
@@ -113,7 +116,9 @@ impl DataFrame {
                     let write = &checked.as_slice()[i];
                     (&rows.as_slice()[write.rows.clone()], &write.values)
                 });
-                lower_bytes = lower_bytes.saturating_add(target.text_staging_bytes(writes));
+                let (out_bytes, scratch_bytes) = target.text_staging_bytes_and_scratch(writes);
+                persistent = persistent.saturating_add(out_bytes);
+                max_text_scratch = max_text_scratch.max(scratch_bytes);
             } else {
                 let from = group
                     .iter()
@@ -125,13 +130,22 @@ impl DataFrame {
                     .expect("nonempty column group");
                 let missing = group.iter().any(|&(_, i)| checked.as_slice()[i].values.has_missing());
                 let (values, validity) = target.scatter_staging_bytes(from, missing)?;
-                lower_bytes = lower_bytes.saturating_add(values).saturating_add(validity);
+                if values != 0 {
+                    persistent = persistent.saturating_add(
+                        crate::column::capacity::fixed_buffer_bytes(target.dtype(), self.height),
+                    );
+                }
+                if validity != 0 {
+                    persistent = persistent
+                        .saturating_add(crate::materialization::validity_bytes(self.height));
+                }
             }
         }
-        if lower_bytes > 0 {
-            scope.admit_peak_and_commit(self.height, lower_bytes, 0, "cell write bytes")?;
-        }
-        let mut columns = workspace.vec(groups.clone().count())?;
+        let peak = persistent.saturating_add(max_text_scratch);
+        let mut batch = scope
+            .workspace("cell write bytes")
+            .admit_batch(self.height, peak)?;
+        let mut columns = batch.take_vec(group_count, "staged cell writes")?;
         for group in groups {
             let col = group[0].0;
             let target = &self.columns[col];
@@ -140,15 +154,26 @@ impl DataFrame {
                 (&rows.as_slice()[write.rows.clone()], &write.values)
             });
             let candidate = if target.dtype() == DType::Utf8 {
-                StagedColumn::Text(target.stage_text_cells_in(writes(), &mut scope)?)
+                let (pre_reserved_out, _) = target.text_staging_bytes_and_scratch(writes());
+                StagedColumn::Text(target.stage_text_cells_in_batch(
+                    writes(),
+                    pre_reserved_out,
+                    &mut batch,
+                )?)
             } else {
                 let from = writes().flat_map(|(rows, _)| rows.iter().copied()).min().expect("nonempty checked write");
                 let missing = writes().any(|(_, values)| values.has_missing());
-                let (values, validity) = target.stage_cell_scatter_in(from, missing, &mut scope)?;
+                let (values, validity) = target.stage_cell_scatter_in_batch(
+                    from,
+                    missing,
+                    &mut batch,
+                    &mut scope,
+                )?;
                 StagedColumn::Fixed(values, validity)
             };
-            columns.try_push((col, candidate), &workspace)?;
+            columns.push_reserved((col, candidate));
         }
+        drop(batch);
         scope.commit();
         Ok(StagedCellWrites { frame: self, writes: checked, rows, columns })
     }
@@ -176,17 +201,17 @@ impl DataFrame {
             persistent = persistent.saturating_add(out);
             max_scratch = max_scratch.max(scratch);
         }
-        let dir_bytes = (plans.len() as u128).saturating_mul(std::mem::size_of::<Column>() as u128);
+        let dir_bytes = crate::materialization::vec_bytes::<Column>(plans.len());
         let peak = persistent.saturating_add(max_scratch).saturating_add(dir_bytes);
-        if peak > 0 {
-            scope.admit_peak_and_commit(self.height(), peak, 0, "replacement values")?;
-        }
-        let col_ws = scope.workspace("frame replacement columns");
-        let mut columns = col_ws.vec(plans.len())?;
+        let mut batch = scope
+            .workspace("replacement values")
+            .admit_batch(self.height(), peak)?;
+        let mut columns = batch.take_vec(plans.len(), "frame replacement columns")?;
         let (plans_vec, _plans_owner) = plans.into_parts();
         for planned in plans_vec {
-            columns.try_push(planned.execute(&mut scope)?, &col_ws)?;
+            columns.push_reserved(planned.execute_in_batch(&mut batch, &mut scope)?);
         }
+        drop(batch);
         scope.commit();
         Ok(Ok(columns.into_parts().0))
     }

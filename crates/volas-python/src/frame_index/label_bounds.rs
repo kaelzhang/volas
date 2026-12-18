@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PySlice, PyString};
-use volas_core::{Index, IndexKind, Label, MemoryBudget, SliceBound};
+use volas_core::{AdmittedVec, Index, IndexKind, Label, MemoryBudget, SliceBound};
 
 use super::{as_bool_mask, selection_positions, slice_step, stepped, Labels, RowAxis, RowSel};
 
@@ -167,7 +167,7 @@ fn label_sequence_positions<'py>(
     sel: &Bound<'py, PyAny>,
     labels: &Labels<'_>,
     budget: &MemoryBudget,
-) -> Result<Option<Vec<usize>>, crate::array_like::DeferredError<'py>> {
+) -> Result<Option<AdmittedVec<usize>>, crate::array_like::DeferredError<'py>> {
     if !crate::sequence::is_sequence(sel)? {
         return Ok(None);
     }
@@ -182,7 +182,10 @@ fn label_sequence_positions<'py>(
     if let Some(err) = pending {
         return Err(err);
     }
-    Ok(positions)
+    match positions {
+        Some(raw) => Ok(Some(super::fund_positions(&raw, "row labels", budget)?)),
+        None => Ok(None),
+    }
 }
 
 /// Resolve a `loc` row selector over `labels`: a single label reduces the axis
@@ -205,7 +208,7 @@ pub(crate) fn loc_row_axis_labels<'py>(
     if let Some(positions) = label_sequence_positions(sel, labels, budget)? {
         return Ok(RowAxis::Rows(RowSel::Positions(positions)));
     }
-    if let Some(period) = period_rows(sel, labels)? {
+    if let Some(period) = period_rows(sel, labels, budget)? {
         return Ok(RowAxis::Rows(period));
     }
     Ok(RowAxis::One(labels.locate(sel)?))
@@ -218,7 +221,7 @@ pub(crate) fn loc_positions<'py>(
     labels: &Labels<'_>,
     height: usize,
     budget: &mut MemoryBudget,
-) -> Result<Vec<usize>, crate::array_like::DeferredError<'py>> {
+) -> Result<AdmittedVec<usize>, crate::array_like::DeferredError<'py>> {
     let row = loc_row_axis_labels(sel, labels, height, true, budget)?;
     Ok(selection_positions(row, budget)?)
 }
@@ -227,7 +230,9 @@ pub(crate) fn loc_positions<'py>(
 /// whole period (pandas partial-string indexing), as positions among them; `None` for
 /// any other key. A period no row falls in is a `KeyError`. The one reading of a period
 /// key, for every `.loc` read and write.
-pub(crate) fn period_rows(key: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyResult<Option<RowSel>> {
+pub(crate) fn period_rows(
+    key: &Bound<'_, PyAny>, labels: &Labels<'_>, budget: &MemoryBudget,
+) -> PyResult<Option<RowSel>> {
     let Ok(text) = key.extract::<String>() else {
         return Ok(None);
     };
@@ -240,7 +245,9 @@ pub(crate) fn period_rows(key: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyResu
     };
     Ok(Some(match selected {
         volas_core::PeriodRows::Range(range) => RowSel::range(range.start, range.end),
-        volas_core::PeriodRows::Positions(positions) => RowSel::Positions(positions),
+        volas_core::PeriodRows::Positions(positions) => {
+            RowSel::Positions(super::fund_positions(&positions, "period row positions", budget)?)
+        }
     }))
 }
 

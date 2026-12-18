@@ -154,7 +154,7 @@ fn dt_names_and_strftime_cover_fixed_variable_empty_and_all_nat() {
     let all_nat = dt_col(&[None, None]);
     let out_nat = all_nat.dt_strftime("%Y-%m-%d", &mut budget).unwrap();
     assert_eq!(out_nat.len(), 2);
-    assert_eq!(out_nat.na_count(), 2);
+    assert_eq!(out_nat.null_count(), 2);
 }
 
 #[test]

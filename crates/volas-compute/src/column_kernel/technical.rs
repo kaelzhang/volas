@@ -38,11 +38,11 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
             let gather = options.window_clock == Clock::Observations && count != len;
             let joint_mask = INPUTS > 1 && !gather && count != len;
             let mask = if joint_mask {
-                let mut valid = crate::buf::AdmittedValidity::new(len, workspace)?;
+                let mut valid = volas_core::AdmittedValidityBuilder::new(len, workspace)?;
                 for row in 0..len {
-                    valid.push(rows.row(row) != KernelRow::Gap);
+                    valid.push(rows.row(row) != KernelRow::Gap)?;
                 }
-                valid.finish(workspace)?
+                valid.finish()?
             } else {
                 Validity::dense()
             };

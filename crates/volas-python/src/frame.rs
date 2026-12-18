@@ -409,9 +409,7 @@ impl PyDataFrame {
             .reserve(writes.len(), writes.len() as u128 * size_of::<volas_core::CellWrite>() as u128)
             .map_err(pyerr)?;
         let mut typed = Vec::new();
-        typed
-            .try_reserve_exact(writes.len())
-            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, role)))?;
+        crate::errors::reserve_exact_vec(&mut typed, writes.len(), role)?;
         typed.extend(writes.into_iter().map(|(col, rows, values)| volas_core::CellWrite { col, rows, values }));
         let changed = typed.iter().any(|write| !write.rows.is_empty());
         self.inner.write_cells(&typed, budget).map_err(service_pyerr)?;
@@ -445,7 +443,6 @@ impl PyDataFrame {
                 rows.try_push(i, &ws).map_err(pyerr)?;
             }
         }
-        let (rows, _rows_owner) = rows.into_parts();
         self.assign_columns(crate::frame_index::AssignmentColumns::All, rows, value, &mut scope)
     }
 
@@ -517,8 +514,7 @@ impl PyDataFrame {
             let col_true = vals.iter().filter(|&&m| m).count();
             if col_true > 0 {
                 let mut rows = Vec::new();
-                rows.try_reserve_exact(col_true)
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "cell-write positions")))?;
+                crate::errors::reserve_exact_vec(&mut rows, col_true, "cell-write positions")?;
                 rows.extend(vals.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)));
                 writes.push((j, rows, scalar_cache.get(value, col.dtype(), &mut scope)?));
             }
@@ -535,7 +531,10 @@ impl PyDataFrame {
             df,
             "missing-mask frame bytes",
             &mut budget,
-            |_, c, _| c.na_mask(!want_na).map_err(pyerr),
+            |_, c, budget| {
+                c.unary_in_budget(volas_core::UnaryOp::NaMask { present: !want_na }, budget)
+                    .map_err(pyerr)
+            },
         )
     }
 

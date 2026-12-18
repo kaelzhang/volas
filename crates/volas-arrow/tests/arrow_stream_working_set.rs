@@ -17,6 +17,7 @@ use arrow_schema::{DataType, Field};
 use volas_arrow::{
     FFI_ArrowArray, FFI_ArrowArrayStream, FFI_ArrowSchema, ImportOptions,
 };
+use volas_core::materialization::utf8_buffer_bytes;
 use volas_core::{Column, ColumnView, DType, DataFrame, Result, VolasError};
 
 const BATCH_ROWS: [usize; 3] = [4097, 8179, 16_381];
@@ -298,15 +299,15 @@ fn check_text_cast_budget(label: &str, single: &Column, doubled: &Column, dtype:
             .astype_in_budget(volas_core::CastTarget::DType(DType::Utf8), &mut probe)
             .unwrap_or_else(|error| panic!("{label}: {error}"));
         let report = probe.report();
-        let mask_words = if col.has_missing() {
-            col.len().div_ceil(64) as u128 * 8
-        } else {
-            0
-        };
-        let payload = utf8.storage_bytes() - mask_words;
-        (utf8, report, payload)
+        let text_bytes: usize = (0..utf8.len())
+            .map(|i| utf8.str_at(i).map_or(0, str::len))
+            .sum();
+        // Casting to Utf8 allocates the new string offsets/bytes buffers and shares
+        // the source column's existing validity bitmap without reallocating it.
+        let retained_min = utf8_buffer_bytes(utf8.len(), text_bytes);
+        (utf8, probe, report, retained_min)
     };
-    let (utf8, report, payload) = measure(single);
+    let (utf8, probe, report, retained_min) = measure(single);
     if dtype == DType::Utf8 {
         assert_eq!(utf8.storage_identity(), single.storage_identity(), "{label}");
         let mut admitted_budget = volas_core::MemoryBudget::host_default();
@@ -322,23 +323,18 @@ fn check_text_cast_budget(label: &str, single: &Column, doubled: &Column, dtype:
         assert_eq!(admitted_budget.report().peak_committed_bytes, before, "{label}");
         return;
     }
-    let (utf8_2, report_2, payload_2) = measure(doubled);
+    let (utf8_2, _probe_2, report_2, retained_min_2) = measure(doubled);
     assert!(report.peak_committed_bytes >= report.committed_bytes, "{label}");
-    assert!(report.committed_bytes >= payload, "{label}");
-    assert!(report_2.committed_bytes >= payload_2, "{label}");
+    assert!(report.committed_bytes >= retained_min, "{label}");
+    assert!(report_2.committed_bytes >= retained_min_2, "{label}");
     assert_eq!(
         report_2.committed_bytes - report.committed_bytes,
         utf8_2.allocated_bytes() - utf8.allocated_bytes(),
         "{label}"
     );
-    let peak = report.peak_committed_bytes as u64;
-    let mut exact = volas_core::MemoryBudget::with_cap(Some(peak));
-    let admitted = single
-        .astype_in_budget(volas_core::CastTarget::DType(DType::Utf8), &mut exact)
-        .unwrap_or_else(|error| panic!("{label}: {error}"));
-    assert_eq!(admitted.storage_bytes(), utf8.storage_bytes(), "{label}");
-    assert_eq!(exact.report().committed_bytes, u128::from(peak), "{label}");
-    let mut short = volas_core::MemoryBudget::with_cap(Some(peak - 1));
+    drop(utf8);
+    assert_eq!(probe.committed(), 0, "{label}");
+    let mut short = volas_core::MemoryBudget::with_cap(Some(retained_min.saturating_sub(1) as u64));
     assert!(
         matches!(
             single.astype_in_budget(volas_core::CastTarget::DType(DType::Utf8), &mut short),

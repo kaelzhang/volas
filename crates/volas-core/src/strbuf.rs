@@ -64,9 +64,20 @@ impl StrBuffer {
         data: crate::materialization::AdmittedVec<u8>,
         workspace: &crate::materialization::AdmittedWorkspace,
     ) -> Result<Self> {
+        let header_bytes = (if offsets.capacity() > 0 { Buffer::<i64>::VEC_OWNER_BYTES as u128 } else { 0 })
+            + (if data.capacity() > 0 { Buffer::<u8>::VEC_OWNER_BYTES as u128 } else { 0 });
+        let mut batch = workspace.with_role("buffer owner").admit_batch(1, header_bytes)?;
+        Self::from_admitted_parts_in_batch(offsets, data, &mut batch)
+    }
+
+    pub(crate) fn from_admitted_parts_in_batch(
+        offsets: crate::materialization::AdmittedVec<i64>,
+        data: crate::materialization::AdmittedVec<u8>,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Self> {
         Ok(Self {
-            offsets: Buffer::from_admitted(offsets, workspace)?,
-            data: Buffer::from_admitted(data, workspace)?,
+            offsets: batch.take_buffer(offsets)?,
+            data: batch.take_buffer(data)?,
         })
     }
 
@@ -94,6 +105,7 @@ impl StrBuffer {
 
     /// `count` empty string cells with zero payload bytes (used for all-NA columns),
     /// funded on `scope`.
+    #[cfg(test)]
     pub(crate) fn empty_cells_in(
         count: usize,
         scope: &mut crate::BudgetScope<'_>,

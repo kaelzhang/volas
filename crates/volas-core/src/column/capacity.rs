@@ -39,6 +39,18 @@ pub(super) fn written_from(len: usize, replaces: bool) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ColumnIdentity(u8, usize, usize, Option<(usize, u64)>, usize);
 
+impl ColumnIdentity {
+    #[inline]
+    pub(crate) fn data_key(self) -> (usize, usize, usize) {
+        (self.1, self.2, self.4)
+    }
+
+    #[inline]
+    pub(crate) fn validity_key(self) -> Option<(usize, u64)> {
+        self.3
+    }
+}
+
 /// Tiny 4-slot FIFO stack cache keyed by `K` so repeated `Arc`-shared columns
 /// are priced once in O(unique columns).
 pub(super) struct IdentityCache<K: Copy + PartialEq, V: Copy> {
@@ -140,14 +152,14 @@ impl Column {
         let out_id = self.storage_identity();
         let in_id = input.storage_identity();
         let mut bytes = 0u128;
-        if !(in_id.1 == out_id.1 && in_id.2 == out_id.2 && in_id.4 == out_id.4) {
+        if in_id.data_key() != out_id.data_key() {
             bytes = bytes.saturating_add(dispatch_fixed_buffer!(
                 &self.data,
                 b => b.allocated_bytes(),
                 Str(b) => b.allocated_bytes()
             ));
         }
-        if !(in_id.3.is_some() && in_id.3 == out_id.3) {
+        if !(in_id.validity_key().is_some() && in_id.validity_key() == out_id.validity_key()) {
             bytes = bytes.saturating_add(self.validity.allocated_bytes());
         }
         bytes
@@ -246,7 +258,7 @@ impl Column {
     /// Prepare COW and allocation before index/replacement/cache publication.
     /// Values and input facts stay unchanged, including on a reservation error.
     pub(crate) fn prepare_growth(&mut self, added: usize, source: Option<&Column>, cell: Option<usize>, replaces: bool) -> Result<()> {
-        self.prepare_growth_in_budget(added, source, cell, replaces, &mut crate::MemoryBudget::host_default())
+        self.prepare_growth_in_budget(added, source, cell, replaces, &mut crate::MemoryBudget::ephemeral_host())
     }
 
     pub(crate) fn prepare_growth_in_budget(
@@ -272,14 +284,14 @@ impl Column {
         Ok(())
     }
 
-    pub(crate) fn row_growth_bytes(
+    pub(crate) fn row_growth_plan_bytes(
         &self, added: usize, source: Option<&Self>, replaces: bool,
-    ) -> Result<u128> {
+    ) -> Result<(bool, u128)> {
         let bytes = source_str_bytes(source, None);
         let missing = missing(source, None);
         let replacement = replacement_valid(source, None, replaces);
         if !self.frame_growth_needs_staging(added, bytes, missing, replacement)? {
-            return Ok(0);
+            return Ok((false, 0));
         }
         let len = self.len();
         let data_bytes = dispatch_fixed_buffer!(
@@ -299,11 +311,16 @@ impl Column {
         } else {
             0
         };
-        Ok(data_bytes.saturating_add(validity_bytes))
+        Ok((true, data_bytes.saturating_add(validity_bytes)))
     }
 
-    pub(crate) fn stage_row_growth(
-        &self, added: usize, source: Option<&Self>, replaces: bool, scope: &mut crate::BudgetScope<'_>,
+    pub(crate) fn stage_row_growth_in_batch(
+        &self,
+        added: usize,
+        source: Option<&Self>,
+        replaces: bool,
+        batch: &mut crate::materialization::AdmittedBatch,
+        scope: &mut crate::BudgetScope<'_>,
     ) -> Result<Option<Self>> {
         let bytes = source_str_bytes(source, None);
         let missing = missing(source, None);
@@ -311,6 +328,8 @@ impl Column {
         if !self.frame_growth_needs_staging(added, bytes, missing, replacement)? {
             return Ok(None);
         }
+        let (_, col_bytes) = self.row_growth_plan_bytes(added, source, replaces)?;
+        batch.release(col_bytes);
         let mut column = self.clone();
         column.prepare_growth_funded(added, bytes, missing, replacement, scope)?;
         Ok(Some(column))
@@ -387,6 +406,18 @@ pub(crate) const fn fixed_elem_bytes(dtype: DType) -> usize {
         DType::F64 | DType::I64 | DType::Datetime => 8,
         DType::F32 | DType::I32 => 4,
         DType::Bool => 1,
+        DType::Utf8 => 0,
+    }
+}
+
+pub(crate) const fn fixed_buffer_bytes(dtype: DType, len: usize) -> u128 {
+    use crate::materialization::buffer_bytes;
+    match dtype {
+        DType::F64 => buffer_bytes::<f64>(len),
+        DType::F32 => buffer_bytes::<f32>(len),
+        DType::I64 | DType::Datetime => buffer_bytes::<i64>(len),
+        DType::I32 => buffer_bytes::<i32>(len),
+        DType::Bool => buffer_bytes::<bool>(len),
         DType::Utf8 => 0,
     }
 }

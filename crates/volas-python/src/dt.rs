@@ -179,13 +179,7 @@ impl PyDt {
     /// Format each element with a ``strftime`` pattern (pandas
     /// ``.dt.strftime``); str, preserves NA.
     fn strftime(&self, py: Python<'_>, fmt: &str) -> PyResult<PySeries> {
-        self.map(py, |c, b| {
-            if c.count() == 0 {
-                // Empty and all-missing Python batches defer format validation.
-                return c.dt_strftime("%Y", b);
-            }
-            c.dt_strftime(fmt, b)
-        })
+        self.map(py, |c, b| c.dt_strftime(fmt, b))
     }
 
     /// Midnight of each element's day (pandas ``.dt.normalize()``); datetime,

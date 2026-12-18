@@ -2,7 +2,7 @@
 //! resolution, the typed-scalar fill, slicing, and small constructors).
 
 use volas_core::column::selection::{Keep, Replacement, Selection};
-use volas_core::materialization::MemoryBudget;
+use volas_core::materialization::{AdmittedVec, MemoryBudget};
 use volas_core::ColumnView;
 
 use pyo3::prelude::*;
@@ -77,8 +77,7 @@ pub(crate) fn select_series_in(
     }
     let positions = rows.checked_positions(budget)?;
     let mut scope = budget.scope();
-    crate::frame_index::fund_positions(&positions, "selected row positions", &mut scope)?;
-    gather_series_in(series, &positions, &mut scope)
+    gather_series_in(series, positions.as_slice(), &mut scope)
 }
 
 /// Gather the data and index together using the table's row materialization owner.
@@ -396,9 +395,7 @@ pub(crate) fn compare_datetime_text(
         volas_core::datetime::TextInstantCmp::Const(value) => {
             let _guard = budget.workspace("comparison result").reserve(col.len(), col.len() as u128).map_err(pyerr)?;
             let mut values = Vec::new();
-            values
-                .try_reserve_exact(col.len())
-                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "comparison result")))?;
+            crate::errors::reserve_exact_vec(&mut values, col.len(), "comparison result")?;
             values.resize(col.len(), value);
             Column::bool_with(values, col.validity().clone()).map_err(pyerr)
         }
@@ -445,30 +442,31 @@ impl BoolMask {
         }
     }
 
-    pub(crate) fn positions(&self, writing: bool, budget: &mut MemoryBudget) -> PyResult<Vec<usize>> {
+    pub(crate) fn positions(&self, writing: bool, budget: &mut MemoryBudget) -> PyResult<AdmittedVec<usize>> {
         const ROLE: &str = "boolean selection";
         if !writing {
             if let Self::Column { data, scratch } = self {
                 let mut scope = budget.scope();
                 scope.charge_persistent(data.len(), *scratch, ROLE).map_err(pyerr)?;
-                return data.true_positions(&mut scope).map_err(pyerr);
+                let raw = data.true_positions(&mut scope).map_err(pyerr)?;
+                return crate::frame_index::fund_positions(&raw, ROLE, &scope);
             }
         }
         let bits = self.write_values()?;
         let scratch = self.scratch_bytes();
         let hits = bits.iter().filter(|&&bit| bit).count();
-        let _guard = budget.workspace(ROLE)
-            .reserve(hits, hits as u128 * size_of::<usize>() as u128 + scratch)
-            .map_err(pyerr)?;
-        let mut positions = Vec::new();
-        positions
-            .try_reserve_exact(hits)
-            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, ROLE)))?;
-        positions.extend(
-            bits.iter()
-                .enumerate()
-                .filter_map(|(i, &bit)| bit.then_some(i)),
-        );
+        let bytes = (hits as u128)
+            .checked_mul(size_of::<usize>() as u128)
+            .and_then(|pos_bytes| pos_bytes.checked_add(scratch))
+            .ok_or_else(|| pyerr(volas_core::materialization::capacity_overflow(ROLE)))?;
+        let ws = budget.workspace(ROLE);
+        let mut batch = ws.admit_batch(hits, bytes).map_err(pyerr)?;
+        let mut positions = batch.take_vec::<usize>(hits, ROLE).map_err(pyerr)?;
+        for (i, &bit) in bits.iter().enumerate() {
+            if bit {
+                positions.try_push(i, &ws).map_err(pyerr)?;
+            }
+        }
         Ok(positions)
     }
 }

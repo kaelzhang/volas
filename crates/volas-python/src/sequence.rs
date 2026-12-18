@@ -35,9 +35,7 @@ impl<'py> SequenceSnapshot<'py> {
         let len = list.len();
         admit_cells(Some(len), std::mem::size_of::<Bound<'py, PyAny>>(), "sequence snapshot")?;
         let mut items = Vec::new();
-        items
-            .try_reserve_exact(len)
-            .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, "sequence snapshot")))?;
+        crate::errors::reserve_exact_vec(&mut items, len, "sequence snapshot")?;
         items.extend(list.iter());
         if items.len() != len {
             return Err(crate::errors::val_err(format!(
@@ -53,9 +51,7 @@ impl<'py> SequenceSnapshot<'py> {
         let len = tuple.len();
         admit_cells(Some(len), std::mem::size_of::<Bound<'py, PyAny>>(), "sequence snapshot")?;
         let mut items = Vec::new();
-        items
-            .try_reserve_exact(len)
-            .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, "sequence snapshot")))?;
+        crate::errors::reserve_exact_vec(&mut items, len, "sequence snapshot")?;
         items.extend(tuple.iter());
         if items.len() != len {
             return Err(crate::errors::val_err(format!(
@@ -379,9 +375,7 @@ fn sequence_values_in<'py, T: Copy>(
                 .reserve(declared, declared as u128 * size_of::<T>() as u128 + held)
                 .map_err(crate::pyerr)?;
             values = Vec::new();
-            values
-                .try_reserve_exact(initial)
-                .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, storage)))?;
+            crate::errors::reserve_exact_vec(&mut values, initial, storage)?;
         }
         let Some(item) = item else { continue };
         if values.len() == values.capacity() {
@@ -398,9 +392,7 @@ fn sequence_values_in<'py, T: Copy>(
                 .workspace(storage)
                 .reserve(min_capacity, (old as u128 + new_capacity as u128) * size_of::<T>() as u128 + held)
                 .map_err(crate::pyerr)?;
-            values
-                .try_reserve_exact(new_capacity - old)
-                .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, storage)))?;
+            crate::errors::reserve_exact_vec(&mut values, new_capacity - old, storage)?;
         }
         values.push(item);
     }
@@ -482,9 +474,8 @@ pub(crate) fn string_items_in_budget<'py, T>(
             let capacity = count.max(handles.capacity().saturating_mul(2));
             check(budget, count, resident.saturating_add((capacity as u128).saturating_mul(handle)))?;
             check(budget, count, output.saturating_add((capacity as u128).saturating_mul(handle)))?;
-            handles
-                .try_reserve_exact(capacity - handles.len())
-                .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, role)))?;
+            let additional = capacity - handles.len();
+            crate::errors::reserve_exact_vec(&mut handles, additional, role)?;
         } else {
             check(budget, count, resident.saturating_add(output))?;
         }
@@ -520,8 +511,7 @@ fn budgeted_strings<'py, T, I: Iterator<Item = Bound<'py, PyAny>>>(
     drop(_temp);
     scope.charge_persistent(capacity, bytes, role).map_err(crate::pyerr)?;
     let mut out = Vec::new();
-    out.try_reserve_exact(capacity)
-        .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, role)))?;
+    crate::errors::reserve_exact_vec(&mut out, capacity, role)?;
     for item in items() {
         out.push(convert(code_point_copy(item.cast::<PyString>()?, role)?));
     }
@@ -537,8 +527,7 @@ pub(crate) fn code_point_copy(s: &Bound<'_, PyString>, role: &'static str) -> Py
     // place and nothing runs Python (or changes the immutable string) meanwhile.
     let data = unsafe { s.data() }?;
     let mut out = String::new();
-    out.try_reserve_exact(utf8_bytes(data))
-        .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, role)))?;
+    crate::errors::reserve_exact_string(&mut out, utf8_bytes(data), role)?;
     let mut push = |unit: u32| char::from_u32(unit).map(|c| out.push(c));
     let encoded = match data {
         PyStringData::Ucs1(units) => units.iter().all(|&unit| push(u32::from(unit)).is_some()),

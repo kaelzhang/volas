@@ -4,7 +4,8 @@
 //! ingestion: one [`CastTarget`]) rewrites the columns built.
 
 use pyo3::{prelude::*, types::PyString};
-use volas_core::{CastTarget, Column, DType, FloatNaNMode, MemoryBudget, MemoryReservation};
+use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, validity_bytes, vec_bytes};
+use volas_core::{CastTarget, Column, ColumnView, DType, FloatNaNMode, MemoryBudget, MemoryReservation};
 
 use crate::frame_input::{
     check_column_dtype, check_index_dtype, declared, ColumnBudget, ColumnPlan, Inspected, PyColumnPlan,
@@ -92,8 +93,7 @@ impl<'a> FrameBudget<'a> {
             return Ok(persistent);
         }
         let count = self.columns.len() + usize::from(self.index.is_some());
-        let directory = (count as u128)
-            .saturating_mul(size_of::<(Column, MemoryReservation)>() as u128);
+        let directory = vec_bytes::<(Column, MemoryReservation)>(count);
         Ok(persistent.saturating_add(cast_bytes).saturating_add(directory))
     }
 
@@ -305,7 +305,7 @@ pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
     let mut scope = budget.scope();
     let workspace = scope.workspace(STORAGE);
     let count = plans.len() + usize::from(index.is_some());
-    let _directory = workspace.reserve(count, count as u128 * size_of::<(Column, MemoryReservation)>() as u128)
+    let _directory = workspace.reserve(count, vec_bytes::<(Column, MemoryReservation)>(count))
         .map_err(pyerr)?;
     let mut credits = Vec::new();
     credits
@@ -361,11 +361,34 @@ fn astype_str_cell_max(dtype: DType) -> u128 {
     }
 }
 
-fn unbuilt_cast_bytes_for_dtype(
+fn fixed_column_bytes(dtype: DType, rows: usize, has_validity: bool) -> u128 {
+    let values = match dtype {
+        DType::F64 => buffer_bytes::<f64>(rows),
+        DType::F32 => buffer_bytes::<f32>(rows),
+        DType::I64 | DType::Datetime => buffer_bytes::<i64>(rows),
+        DType::I32 => buffer_bytes::<i32>(rows),
+        DType::Bool => buffer_bytes::<bool>(rows),
+        DType::Utf8 => 0,
+    };
+    let validity = if has_validity { validity_bytes(rows) } else { 0 };
+    values.saturating_add(validity)
+}
+
+fn utf8_column_bytes(rows: usize, payload_bytes: u128, has_validity: bool) -> u128 {
+    let storage = match usize::try_from(payload_bytes) {
+        Ok(payload) if rows < usize::MAX => utf8_buffer_bytes(rows, payload),
+        _ => u128::MAX,
+    };
+    let validity = if has_validity { validity_bytes(rows) } else { 0 };
+    storage.saturating_add(validity)
+}
+
+fn cast_bytes_for_dtype(
     target: CastTarget<'_>,
     dtype: DType,
     rows: usize,
     text: Option<crate::frame_input::TextCastPrice>,
+    has_validity: bool,
 ) -> u128 {
     let can_mask_epoch = matches!(
         target,
@@ -382,31 +405,110 @@ fn unbuilt_cast_bytes_for_dtype(
                 Some(price) => (price.payload_bytes, price.has_missing),
                 None => ((rows as u128).saturating_mul(astype_str_cell_max(dtype)), true),
             };
-            let offsets = (rows as u128).saturating_add(1).saturating_mul(8);
-            let validity = if has_missing { crate::frame_input::mask_bytes(rows) } else { 0 };
-            offsets.saturating_add(payload).saturating_add(validity)
+            utf8_column_bytes(rows, payload, has_missing)
         }
         (DType::I64, DType::Datetime) => 0,
         (DType::Datetime, source) if source == DType::Utf8 || can_mask_epoch => {
-            crate::frame_input::fixed_bytes(dst, rows, true)
+            fixed_column_bytes(dst, rows, true)
         }
         (DType::F32 | DType::F64 | DType::I64 | DType::I32, DType::Utf8) => {
-            crate::frame_input::fixed_bytes(dst, rows, true)
+            fixed_column_bytes(dst, rows, true)
         }
         (DType::F32 | DType::F64 | DType::I32 | DType::I64 | DType::Datetime | DType::Bool, _) => {
-            crate::frame_input::fixed_bytes(dst, rows, false)
+            fixed_column_bytes(dst, rows, has_validity)
         }
+    }
+}
+
+/// Exact output bytes for casting an already-built column slice `col[phys]` to `target`,
+/// priced through `volas-core` layout-cost functions with canonical `Datetime` max width
+/// (`29`) and actual validity presence.
+pub(crate) fn built_cast_bytes(
+    col: &Column,
+    phys: std::ops::Range<usize>,
+    target: CastTarget<'_>,
+) -> u128 {
+    let rows = phys.len();
+    let has_missing = col.has_missing() && phys.clone().any(|row| !col.is_valid(row));
+    let text = (target.dtype() == DType::Utf8 && col.dtype() != DType::Utf8)
+        .then(|| column_text_cast_price(col, phys, has_missing));
+    cast_bytes_for_dtype(target, col.dtype(), rows, text, has_missing)
+}
+
+fn column_text_cast_price(
+    col: &Column,
+    phys: std::ops::Range<usize>,
+    has_missing: bool,
+) -> crate::frame_input::TextCastPrice {
+    use std::fmt::Write;
+    struct ByteCounter(u128);
+    impl Write for ByteCounter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.saturating_add(s.len() as u128);
+            Ok(())
+        }
+    }
+    let mut counter = ByteCounter(0);
+    match col.view() {
+        ColumnView::F64(v, valid) => {
+            for row in phys {
+                if !has_missing || valid.is_valid(row) {
+                    let _ = write!(counter, "{}", v[row]);
+                }
+            }
+        }
+        ColumnView::F32(v, valid) => {
+            for row in phys {
+                if !has_missing || valid.is_valid(row) {
+                    let _ = write!(counter, "{}", v[row]);
+                }
+            }
+        }
+        ColumnView::I64(v, valid) => {
+            for row in phys {
+                if !has_missing || valid.is_valid(row) {
+                    let _ = write!(counter, "{}", v[row]);
+                }
+            }
+        }
+        ColumnView::I32(v, valid) => {
+            for row in phys {
+                if !has_missing || valid.is_valid(row) {
+                    let _ = write!(counter, "{}", v[row]);
+                }
+            }
+        }
+        ColumnView::Bool(v, valid) => {
+            for row in phys {
+                if !has_missing || valid.is_valid(row) {
+                    counter.0 = counter.0.saturating_add(if v[row] { 4 } else { 5 });
+                }
+            }
+        }
+        ColumnView::Datetime(_, valid) => {
+            let valid_rows = if has_missing {
+                phys.filter(|&row| valid.is_valid(row)).count()
+            } else {
+                phys.len()
+            };
+            counter.0 = (valid_rows as u128).saturating_mul(astype_str_cell_max(DType::Datetime));
+        }
+        ColumnView::Str(_, _) => {}
+    }
+    crate::frame_input::TextCastPrice {
+        payload_bytes: counter.0,
+        has_missing,
     }
 }
 
 fn unbuilt_cast_bytes(target: CastTarget<'_>, b: &ColumnBudget) -> PyResult<u128> {
     if let Some(dtype) = b.dtype() {
         target.check(dtype).map_err(pyerr)?;
-        return Ok(unbuilt_cast_bytes_for_dtype(target, dtype, b.rows, b.text));
+        return Ok(cast_bytes_for_dtype(target, dtype, b.rows, b.text, false));
     }
     if matches!(target, CastTarget::Ingest { .. }) && target.dtype() == DType::Datetime {
         target.check(DType::Utf8).map_err(pyerr)?;
-        return Ok(unbuilt_cast_bytes_for_dtype(target, DType::Utf8, b.rows, None));
+        return Ok(cast_bytes_for_dtype(target, DType::Utf8, b.rows, None, false));
     }
     let worst = [
         DType::F64,
@@ -418,7 +520,7 @@ fn unbuilt_cast_bytes(target: CastTarget<'_>, b: &ColumnBudget) -> PyResult<u128
         DType::Datetime,
     ]
     .into_iter()
-    .map(|dtype| unbuilt_cast_bytes_for_dtype(target, dtype, b.rows, b.text))
+    .map(|dtype| cast_bytes_for_dtype(target, dtype, b.rows, b.text, false))
     .max()
     .unwrap_or(0);
     Ok(worst)

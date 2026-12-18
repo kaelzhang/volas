@@ -14,6 +14,36 @@ impl MissingPrefix {
 }
 
 impl Validity {
+    /// Build a packed validity bitmap from `flags` carved out of `batch`
+    /// (returns `Dense` when all flags are true, otherwise always `Packed`).
+    pub(crate) fn from_packed_flags_in_batch(
+        mut flags: impl ExactSizeIterator<Item = bool>,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Self> {
+        let len = flags.len();
+        if len == 0 {
+            return Ok(Self::dense());
+        }
+        let nwords = words_for(len);
+        let mut words = batch.take_vec::<u64>(nwords, "validity words")?;
+        let mut present = 0usize;
+        for _ in 0..nwords {
+            let word = flags.by_ref().take(64).enumerate().fold(0u64, |w, (b, v)| w | (u64::from(v) << b));
+            present += word.count_ones() as usize;
+            words.push_reserved(word);
+        }
+        let nulls = len - present;
+        if nulls == 0 {
+            return Ok(Self::dense());
+        }
+        let full = batch.take_buffer(words)?;
+        let bitmap = batch.take_arc(
+            Bitmap { full, last: 0, len, nulls, fact_version: std::sync::OnceLock::new(), prepared: false, keep_capacity: false },
+            "validity owner",
+        )?;
+        Ok(Self(ValidityStorage::Packed(bitmap)))
+    }
+
     /// Publish a newly allocated validity word vector as a funded `Validity`,
     /// reserving the bitmap header from `workspace` via `into_owner`.
     pub fn from_admitted_words(
@@ -172,6 +202,33 @@ impl Validity {
         }
     }
 
+    pub(crate) fn slice_in_batch(
+        &self,
+        start: usize,
+        end: usize,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Self> {
+        if let ValidityStorage::Prefix(prefix) = self.0 {
+            return Ok(prefix.slice(start, end));
+        }
+        let Some(bm) = self.bitmap() else {
+            return Ok(Self::dense());
+        };
+        let len = end - start;
+        if len == 0 {
+            return Ok(Self::dense());
+        }
+        let nulls = (start..end).filter(|&i| !bm.get(i)).count();
+        if nulls == 0 {
+            return Ok(Self::dense());
+        }
+        if nulls == len {
+            return Ok(Self::missing_prefix(len, nulls));
+        }
+        Self::from_packed_flags_in_batch((start..end).map(|i| bm.get(i)), batch)
+    }
+
+    #[cfg(test)]
     pub(crate) fn live_slice_in(
         &self,
         start: usize,
@@ -183,8 +240,27 @@ impl Validity {
         let total = len
             .checked_add(spare)
             .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
+        let peak = if words_for(total) <= 1 {
+            Bitmap::SHARED_BYTES as u128
+        } else {
+            crate::materialization::validity_bytes(total)
+        };
+        let mut batch = scope.workspace("validity words").admit_batch(total, peak)?;
+        self.live_slice_in_batch(start, end, spare, &mut batch)
+    }
+
+    pub(crate) fn live_slice_in_batch(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Self> {
+        let len = end - start;
+        let total = len
+            .checked_add(spare)
+            .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
         let full_capacity = words_for(total).saturating_sub(1);
-        let workspace = scope.workspace("validity words");
         let (full, last, nulls) = if full_capacity == 0 {
             let last = match self.bitmap() {
                 None => u64::MAX.checked_shr((64 - len) as u32).unwrap_or(0),
@@ -194,7 +270,7 @@ impl Validity {
             };
             (Buffer::empty(), last, len - last.count_ones() as usize)
         } else {
-            let mut words = workspace.vec(full_capacity + 1)?;
+            let mut words = batch.take_vec::<u64>(full_capacity + 1, "validity words")?;
             let word_count = words_for(len);
             let mut nulls = 0usize;
             if let Some(bm) = self.bitmap() {
@@ -209,18 +285,29 @@ impl Validity {
                             nulls += 1;
                         }
                     }
-                    words.try_push(word, &workspace)?;
+                    words.push_reserved(word);
                 }
             } else {
                 for w in 0..word_count {
                     let remaining = len - w * 64;
                     let word = if remaining >= 64 { u64::MAX } else { (1u64 << remaining) - 1 };
-                    words.try_push(word, &workspace)?;
+                    words.push_reserved(word);
                 }
             }
-            (Buffer::from_admitted(words, &workspace)?, 0, nulls)
+            (batch.take_buffer(words)?, 0, nulls)
         };
-        let mut bitmap = Bitmap::into_admitted_arc(full, last, len, nulls, false, true, &workspace)?;
+        let mut bitmap = batch.take_arc(
+            Bitmap {
+                full,
+                last,
+                len,
+                nulls,
+                fact_version: std::sync::OnceLock::new(),
+                prepared: false,
+                keep_capacity: true,
+            },
+            "validity owner",
+        )?;
         AdmittedArc::get_mut(&mut bitmap).expect("new bitmap").split_tail();
         Ok(Self(ValidityStorage::Packed(bitmap)))
     }

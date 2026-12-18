@@ -142,12 +142,12 @@ impl LiveFrame {
                         })
                         .saturating_add(self.frame.index().slice_bytes(start, end))
                 };
-                scope.admit_peak_and_commit(
+                let workspace = scope.workspace("frame slice and lead bytes");
+                let batch = workspace.admit_batch(
                     new_height.max(want),
                     slice_bytes.saturating_add(lead_bytes),
-                    0,
-                    "frame slice and lead bytes",
                 )?;
+                drop(batch);
             }
         }
         let next_frame = self

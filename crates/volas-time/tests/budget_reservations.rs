@@ -6,6 +6,7 @@ mod forming_bar;
 
 use forming_bar::{capture_batch, restore_raw_period};
 
+use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes};
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_time::{CombineOp, AggSpec, Cumulator, FoldOutcome, FormingBar, TimeFrame};
 
@@ -254,7 +255,9 @@ fn detached_last_and_frame_hold_their_capacity_until_the_last_view() {
     let last_view = last.columns()[0].clone();
     let full_view = full.columns()[0].clone();
     drop((last, second, full, cumulator));
-    assert!(budget.committed() >= ("late".len() * 1024 + "earlylate".len() * 1024) as u128);
+    assert!(
+        budget.committed() >= utf8_buffer_bytes(1, 4096) + utf8_buffer_bytes(2, 5120 + 4096)
+    );
     assert_eq!(last_view.str_at(0).unwrap().len(), 4096);
     assert_eq!(full_view.str_at(0).unwrap().len(), 5120);
     drop((last_view, full_view));
@@ -278,7 +281,7 @@ fn returned_forming_row_keeps_storage_after_its_period_rolls_over() {
     let rolled = forming.rollover(&str_bars(&[MIN], vec!["new".into()]), 0, &mut budget).unwrap();
     assert_eq!(rolled.columns()[0].str_at(0), Some("new"));
     drop((rolled, forming));
-    assert!(budget.committed() >= 4096);
+    assert!(budget.committed() >= utf8_buffer_bytes(1, 4096));
     assert_eq!(view.str_at(0).unwrap().len(), 4096);
     drop(view);
     assert_eq!(budget.committed(), 0);
@@ -329,9 +332,40 @@ fn foreign_budget_refusal_preserves_source_and_retry_uses_the_serving_budget() {
     let mut foreign = MemoryBudget::host_default();
     let row = forming.rollover(&str_bars(&[5 * MIN], vec!["next".into()]), 0, &mut foreign).unwrap();
     assert_eq!(row.columns()[0].str_at(0), Some("next"));
-    assert!(source.committed() >= 12_288);
+    assert!(source.committed() >= utf8_buffer_bytes(1, 12_288));
     assert!(foreign.committed() > 0);
     drop((forming, old_view, row));
     assert_eq!(source.committed(), 0);
     assert_eq!(foreign.committed(), 0);
+}
+
+#[test]
+fn cumulator_snapshot_enforces_exact_buffer_layout_lower_bound() {
+    let payload_a = "a".repeat(2048);
+    let payload_b = "b".repeat(2048);
+    let source = str_bars(&[0, MIN], vec![payload_a, payload_b]);
+    let mut build_budget = MemoryBudget::host_default();
+    let cumulator = Cumulator::from_frame_in_budget(
+        &source, TimeFrame::Min1, AggSpec::new(CombineOp::Replace, []), &mut build_budget,
+    ).unwrap();
+    drop(source);
+
+    let min_snapshot = buffer_bytes::<i64>(2) + utf8_buffer_bytes(2, 4096);
+    let mut short = MemoryBudget::with_cap(Some((min_snapshot - 1) as u64));
+    assert!(matches!(cumulator.frame(&mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+
+    let mut serve = MemoryBudget::host_default();
+    let frame = cumulator.frame(&mut serve).unwrap();
+    assert_eq!(frame.height(), 2);
+    let served = serve.committed();
+    assert!(served >= min_snapshot);
+    drop(frame);
+    // `Cumulator::frame` admits `cumulator`'s closed and forming storage into `serve`,
+    // so dropping `frame` releases the snapshot's own buffers while `cumulator` keeps
+    // its admitted storage until dropped.
+    assert!(serve.committed() < served);
+    drop(cumulator);
+    assert_eq!(serve.committed(), 0);
+    assert_eq!(build_budget.committed(), 0);
 }

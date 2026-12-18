@@ -273,6 +273,10 @@ struct ArrayRelease {
 
 unsafe extern "C" fn release_array(raw: *mut RawArray) {
     let Some(raw) = (unsafe { raw.as_mut() }) else { return };
+    if raw.private_data.is_null() {
+        raw.release = None;
+        return;
+    }
     // SAFETY: this callback was installed with a live ArrayRelease context.
     let owner = unsafe { Box::from_raw(raw.private_data.cast::<ArrayRelease>()) };
     raw.private_data = owner.private_data;
@@ -314,6 +318,10 @@ fn attach_schema(mut schema: FFI_ArrowSchema, owner: AllocationOwner) -> FFI_Arr
 
 unsafe extern "C" fn release_schema(raw: *mut RawSchema) {
     let Some(raw) = (unsafe { raw.as_mut() }) else { return };
+    if raw.private_data.is_null() {
+        raw.release = None;
+        return;
+    }
     // SAFETY: this callback was installed with a live SchemaRelease context.
     let owner = unsafe { Box::from_raw(raw.private_data.cast::<SchemaRelease>()) };
     raw.private_data = owner.private_data;
@@ -375,7 +383,11 @@ unsafe extern "C" fn get_schema(
     stream: *mut FFI_ArrowArrayStream,
     out: *mut FFI_ArrowSchema,
 ) -> c_int {
-    let state = unsafe { &mut *(*stream).private_data.cast::<StreamExport>() };
+    let Some(stream) = (unsafe { stream.as_mut() }) else { return 22 };
+    if stream.private_data.is_null() || out.is_null() {
+        return 22; // EINVAL
+    }
+    let state = unsafe { &mut *stream.private_data.cast::<StreamExport>() };
     let Ok(reservation) = state.workspace.reserve(state.schema_nodes, state.schema_bytes) else {
         state.error = Some(c"Arrow stream schema exceeds the export budget");
         return 12; // ENOMEM
@@ -397,14 +409,22 @@ unsafe extern "C" fn get_next(
     stream: *mut FFI_ArrowArrayStream,
     out: *mut FFI_ArrowArray,
 ) -> c_int {
-    let state = unsafe { &mut *(*stream).private_data.cast::<StreamExport>() };
+    let Some(stream) = (unsafe { stream.as_mut() }) else { return 22 };
+    if stream.private_data.is_null() || out.is_null() {
+        return 22; // EINVAL
+    }
+    let state = unsafe { &mut *stream.private_data.cast::<StreamExport>() };
     unsafe { out.write(state.array.take().unwrap_or_else(FFI_ArrowArray::empty)) };
     state.error = None;
     0
 }
 
 unsafe extern "C" fn get_last_error(stream: *mut FFI_ArrowArrayStream) -> *const c_char {
-    let state = unsafe { &*(*stream).private_data.cast::<StreamExport>() };
+    let Some(stream) = (unsafe { stream.as_ref() }) else { return std::ptr::null() };
+    if stream.private_data.is_null() {
+        return std::ptr::null();
+    }
+    let state = unsafe { &*stream.private_data.cast::<StreamExport>() };
     state.error.map_or(std::ptr::null(), std::ffi::CStr::as_ptr)
 }
 
@@ -416,5 +436,32 @@ unsafe extern "C" fn release_stream(stream: *mut FFI_ArrowArrayStream) {
     stream.get_next = None;
     stream.get_last_error = None;
     stream.private_data = std::ptr::null_mut();
+    if context.is_null() {
+        return;
+    }
     drop(unsafe { Box::from_raw(context.cast::<StreamExport>()) });
+}
+
+#[cfg(test)]
+mod ffi_null_guard_tests {
+    use super::*;
+
+    #[test]
+    fn release_array_and_schema_ignore_null_private_data() {
+        let mut array = FFI_ArrowArray::empty();
+        let raw_array = (&mut array as *mut FFI_ArrowArray).cast::<RawArray>();
+        unsafe {
+            release_array(std::ptr::null_mut());
+            release_array(raw_array);
+            assert!((*raw_array).release.is_none());
+        }
+
+        let mut schema = FFI_ArrowSchema::empty();
+        let raw_schema = (&mut schema as *mut FFI_ArrowSchema).cast::<RawSchema>();
+        unsafe {
+            release_schema(std::ptr::null_mut());
+            release_schema(raw_schema);
+            assert!((*raw_schema).release.is_none());
+        }
+    }
 }

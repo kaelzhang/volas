@@ -3,7 +3,8 @@ use std::cell::Cell;
 use std::ptr;
 
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowRequest};
-use volas_core::{Column, DataFrame, DType, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
+use volas_core::materialization::{buffer_bytes, vec_bytes};
+use volas_core::{Buffer, Column, DataFrame, DType, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
 use volas_compute::Clock;
 use volas_numeric::wide::{Wide, WideSum};
 
@@ -77,9 +78,7 @@ fn measure<T>(work: impl FnOnce() -> T) -> (T, u128) {
 fn check(
     request: WindowRequest, x: &Column, y: Option<&Column>, expected: &[f64], dtype: DType,
 ) {
-    let mut probe = MemoryBudget::with_cap(None);
-    let _ = request.run(x, y, &mut probe).unwrap();
-    let peak = probe.report().peak_committed_bytes;
+    let peak = request.planned_bytes(x, y);
     let cap = u64::try_from(peak).unwrap();
     let mut short = MemoryBudget::with_cap(Some(cap - 1));
     let (refused, refusal_peak) = measure(|| request.run(x, y, &mut short));
@@ -243,16 +242,14 @@ fn frame_admission_counts_all_results_before_materializing_a_column() {
     let request = WindowRequest::Trailing {
         span: volas_compute::WindowSpan::Expanding, min_periods: volas_compute::ObsCount(1), center: false, metric: WindowMetric::Median, options: ReductionOptions::default(),
     };
-    let mut probe = MemoryBudget::with_cap(None);
-    let _ = request.run(&source, None, &mut probe).unwrap();
-    let single = probe.report().peak_committed_bytes as u64;
+    let single = request.planned_bytes(&source, None) as u64;
     let mut budget = MemoryBudget::with_cap(Some(single));
     let (refusal, allocated) = measure(|| request.run_frame(&frame, &mut budget));
     assert!(matches!(refusal, Err(VolasError::Memory(_))));
     assert_eq!(budget.committed(), 0);
     assert!(allocated < 4096, "allocated {allocated} bytes before refusal");
 
-    let cap = single + (rows * size_of::<f64>() + 1024) as u64;
+    let cap = single + (buffer_bytes::<f64>(rows) + vec_bytes::<Column>(2)) as u64;
     let output = request.run_frame(&frame, &mut MemoryBudget::with_cap(Some(cap))).unwrap();
     assert_eq!(output.columns()[0], output.columns()[1]);
 }
@@ -268,9 +265,7 @@ fn centered_frame_admits_the_typed_workset_of_unclassified_floats() {
     let request = WindowRequest::Trailing {
         span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(3), center: true, metric: WindowMetric::Mean, options: ReductionOptions::default(),
     };
-    let mut probe = MemoryBudget::with_cap(None);
-    let _ = request.run(&input(), None, &mut probe).unwrap();
-    let cap = probe.report().peak_committed_bytes as u64 + 1024;
+    let cap = (request.planned_bytes(&input(), None) + vec_bytes::<Column>(1)) as u64;
     let source = input();
     assert!(source.known_input_fact().is_none());
     let frame = DataFrame::new(vec!["x".into()], vec![source], None).unwrap();
@@ -308,9 +303,7 @@ fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
             metric,
             options: opts,
         };
-        let mut probe = MemoryBudget::with_cap(None);
-        let _ = request.run(&source, right, &mut probe).unwrap();
-        let quote = probe.report().peak_committed_bytes as u64;
+        let quote = request.planned_bytes(&source, right) as u64;
         let attempt = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
             let (output, measured) = measure(|| request.run(&source, right, &mut budget));
@@ -341,8 +334,8 @@ fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
 #[test]
 fn spill_grant_covers_clones_and_releases_finished_expansions() {
     let words = WideSum::INLINE_WORDS + 1;
-    let initial_spill = 2 * WideSum::INLINE_WORDS * size_of::<Wide>();
-    let copy = words * size_of::<Wide>();
+    let initial_spill = vec_bytes::<Wide>(2 * WideSum::INLINE_WORDS);
+    let copy = vec_bytes::<Wide>(words);
     let kernel = |bytes| -> Result<_, volas_numeric::SpillExhausted> {
         use volas_numeric::SpillBudget;
         use volas_numeric::wide::WideExpansion;
@@ -363,8 +356,8 @@ fn spill_grant_covers_clones_and_releases_finished_expansions() {
         let rebuilt = build()?;
         Ok(rebuilt.word_count())
     };
-    assert_eq!(kernel((initial_spill + copy - 1) as u128), Err(volas_numeric::SpillExhausted));
-    assert_eq!(kernel((initial_spill + copy) as u128), Ok(words));
+    assert_eq!(kernel(initial_spill + copy - 1), Err(volas_numeric::SpillExhausted));
+    assert_eq!(kernel(initial_spill + copy), Ok(words));
 }
 
 #[test]
@@ -389,12 +382,8 @@ fn sem_borrowed_sliding_reduction_uses_zero_extra_workspace() {
         metric: WindowMetric::Count,
         options,
     };
-    let mut probe_out = MemoryBudget::with_cap(None);
-    let _ = output_only.run(&source, None, &mut probe_out).unwrap();
-    let guessed = probe_out.report().peak_committed_bytes;
-    let mut probe_sem = MemoryBudget::with_cap(None);
-    let _ = sem.run(&source, None, &mut probe_sem).unwrap();
-    let actual = probe_sem.report().peak_committed_bytes;
+    let guessed = output_only.planned_bytes(&source, None);
+    let actual = sem.planned_bytes(&source, None);
     assert_eq!(actual, guessed, "ordinary SEM over an F64 column needs zero workspace beyond output");
     let cap = u64::try_from(actual).unwrap();
     let (refused, refusal_peak) = measure(|| sem.run(&source, None, &mut MemoryBudget::with_cap(Some(cap - 1))));
@@ -406,4 +395,74 @@ fn sem_borrowed_sliding_reduction_uses_zero_extra_workspace() {
     let result = result.unwrap();
     assert!(measured <= actual + 640, "measured {measured} > actual {actual} + 640");
     assert!((0..PERIOD - 1).chain(40..40 + PERIOD).all(|row| !result.is_valid(row)));
+}
+
+#[test]
+fn centered_dense_var_and_std_refuse_before_kernel_execution() {
+    const N: usize = 16_384;
+    const WINDOW: usize = 9;
+    let forward = (WINDOW - WINDOW / 2 - 1).min(N);
+    let padded = N + forward;
+    let source = Column::f64((0..N).map(|i| (i as f64) * 0.25).collect());
+    let short_cap = (vec_bytes::<f64>(padded) + 1) as u64;
+
+    for metric in [WindowMetric::Var(1), WindowMetric::Std(1)] {
+        let request = WindowRequest::Trailing {
+            span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(WINDOW)),
+            min_periods: volas_compute::ObsCount(WINDOW),
+            center: true,
+            metric,
+            options: ReductionOptions::default(),
+        };
+        let planned = request.planned_bytes(&source, None);
+        assert!(planned > u128::from(short_cap));
+
+        let mut short = MemoryBudget::with_cap(Some(short_cap));
+        let (refused, refusal_peak) = measure(|| request.run(&source, None, &mut short));
+        assert!(matches!(refused, Err(VolasError::Memory(_))), "{metric:?}: expected refusal");
+        assert_eq!(short.committed(), 0);
+        assert!(
+            refusal_peak < 4096,
+            "{metric:?}: refusal must precede kernel execution, allocated {refusal_peak} bytes"
+        );
+
+        let mut exact = MemoryBudget::with_cap(Some(u64::try_from(planned).unwrap()));
+        let out = request.run(&source, None, &mut exact).unwrap();
+        assert_eq!(out.len(), N);
+    }
+}
+
+#[test]
+fn utf8_first_and_last_refuse_before_gather_copy() {
+    const N: usize = 1024;
+    const WINDOW: usize = 5;
+    let payload = "x".repeat(512);
+    let source = Column::str((0..N).map(|_| payload.clone()).collect());
+    let offsets_only_cap = (vec_bytes::<i64>(N + 1) + Buffer::<i64>::VEC_OWNER_BYTES as u128) as u64;
+
+    for metric in [WindowMetric::First, WindowMetric::Last] {
+        let request = WindowRequest::Trailing {
+            span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(WINDOW)),
+            min_periods: volas_compute::ObsCount(1),
+            center: false,
+            metric,
+            options: ReductionOptions::default(),
+        };
+        let planned = request.planned_bytes(&source, None);
+        assert!(planned > u128::from(offsets_only_cap));
+
+        let mut short = MemoryBudget::with_cap(Some(offsets_only_cap));
+        let (refused, refusal_peak) = measure(|| request.run(&source, None, &mut short));
+        assert!(matches!(refused, Err(VolasError::Memory(_))), "{metric:?}: expected refusal");
+        assert_eq!(short.committed(), 0);
+        assert!(
+            refusal_peak < 4096,
+            "{metric:?}: refusal must precede gather copy, allocated {refusal_peak} bytes"
+        );
+
+        let mut exact = MemoryBudget::with_cap(Some(u64::try_from(planned).unwrap()));
+        let out = request.run(&source, None, &mut exact).unwrap();
+        assert_eq!(out.len(), N);
+        assert_eq!(out.str_at(0), Some(payload.as_str()));
+    }
 }

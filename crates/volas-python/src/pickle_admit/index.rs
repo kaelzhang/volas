@@ -2,11 +2,11 @@ use std::cmp::Ordering;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
-use volas_core::{datetime::NAT, Index, IndexKind, MemoryBudget, Tz};
+use volas_core::{datetime::NAT, Index, IndexKind, MemoryBudget, Tz, Validity};
 use volas_directive::live::ContinuationIndexKind;
 
 use super::{
-    admit_bytes_total, admit_numpy_bytes, field_count, read_array_checked,
+    admit_bytes_total, admit_numpy_bytes, field_count, read_admitted_buffer,
     read_strings_checked, require_unchanged, StrScan,
 };
 use crate::errors::pyerr;
@@ -263,11 +263,12 @@ impl<'py> IndexPlan<'py> {
                 return Index::integer_range(self.name, start, step, len).map_err(pyerr);
             }
             IndexPlanKind::Int64 { array, len } => {
-                let labels = read_array_checked::<i64>(&array, len, "pickle index labels", budget)?;
-                IndexKind::Int64(labels.into())
+                let labels =
+                    read_admitted_buffer::<i64>(&array, len, "pickle index labels", budget)?;
+                IndexKind::Int64(labels)
             }
             IndexPlanKind::Str { scan } => {
-                let labels = read_strings_checked(scan, budget)?;
+                let labels = read_strings_checked(scan, &Validity::dense(), budget)?;
                 IndexKind::Str(labels)
             }
             IndexPlanKind::Datetime {
@@ -281,8 +282,8 @@ impl<'py> IndexPlan<'py> {
                     None => tz_from_state(tz_obj.py(), &tz_obj)?,
                 };
                 let labels =
-                    read_array_checked::<i64>(&array, len, "pickle datetime labels", budget)?;
-                IndexKind::Datetime(labels.into(), tz)
+                    read_admitted_buffer::<i64>(&array, len, "pickle datetime labels", budget)?;
+                IndexKind::Datetime(labels, tz)
             }
         };
         Index::new_in_budget(self.name, kind, budget).map_err(pyerr)

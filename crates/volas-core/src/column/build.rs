@@ -242,7 +242,7 @@ impl Column {
     /// Returns [`VolasError::Overflow`] if the column layout cannot be represented
     /// or [`VolasError::Memory`] if it exceeds host physical memory.
     pub fn na_of(dtype: DType, len: usize) -> Result<Self> {
-        let mut budget = crate::MemoryBudget::host_default();
+        let mut budget = crate::MemoryBudget::ephemeral_host();
         let mut scope = budget.scope();
         let out = Self::na_of_funded(dtype, len, &mut scope)?;
         scope.commit();
@@ -250,39 +250,66 @@ impl Column {
     }
 
     pub(crate) fn na_of_funded(dtype: DType, len: usize, scope: &mut crate::BudgetScope<'_>) -> Result<Column> {
+        use crate::materialization::{buffer_bytes, capacity_overflow, utf8_buffer_bytes};
         let value_bytes = match dtype {
             DType::Utf8 => len.checked_add(1).and_then(|n| n.checked_mul(8)),
             DType::F64 | DType::I64 | DType::Datetime => len.checked_mul(8),
             DType::F32 | DType::I32 => len.checked_mul(4),
             DType::Bool => Some(len),
         }
-        .ok_or_else(|| crate::materialization::capacity_overflow("missing column values"))?;
-        let validity_bytes = crate::validity::words_for(len)
+        .ok_or_else(|| capacity_overflow("missing column values"))?;
+        let val_words_bytes = crate::validity::words_for(len)
             .checked_mul(8)
-            .ok_or_else(|| crate::materialization::capacity_overflow("missing column values"))?;
-        let combined = value_bytes
-            .checked_add(validity_bytes)
-            .ok_or_else(|| crate::materialization::capacity_overflow("missing column values"))?;
-        if combined > 0 {
-            scope.admit_peak_and_commit(len, combined as u128, 0, "missing column values")?;
-        }
-        fn values<T: crate::Element>(len: usize, value: T, scope: &mut crate::BudgetScope<'_>) -> Result<Buffer<T>> {
-            let workspace = scope.workspace("missing column values");
-            let mut values = workspace.vec(len)?;
-            for _ in 0..len { values.try_push(value, &workspace)?; }
-            Buffer::from_admitted(values, &workspace)
+            .ok_or_else(|| capacity_overflow("missing column values"))?;
+        value_bytes
+            .checked_add(val_words_bytes)
+            .ok_or_else(|| capacity_overflow("missing column values"))?;
+        let peak = match dtype {
+            DType::Utf8 => utf8_buffer_bytes(len, 0),
+            DType::F64 => buffer_bytes::<f64>(len),
+            DType::F32 => buffer_bytes::<f32>(len),
+            DType::I64 | DType::Datetime => buffer_bytes::<i64>(len),
+            DType::I32 => buffer_bytes::<i32>(len),
+            DType::Bool => buffer_bytes::<bool>(len),
+        };
+        let ws = scope.workspace("missing column values");
+        let mut batch = ws.admit_batch(len, peak)?;
+        Self::na_of_in_batch(dtype, len, &mut batch)
+    }
+
+    pub(crate) fn na_of_in_batch(
+        dtype: DType,
+        len: usize,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Column> {
+        macro_rules! fill {
+            ($value:expr) => {{
+                let mut values = batch.take_vec(len, "missing column values")?;
+                values.resize_within_capacity(len, $value);
+                batch.take_buffer(values)?
+            }};
         }
         let data = match dtype {
-            DType::F64 => ColumnValues::F64(values(len, 0.0, scope)?),
-            DType::F32 => ColumnValues::F32(values(len, 0.0, scope)?),
-            DType::I64 => ColumnValues::I64(values(len, 0, scope)?),
-            DType::I32 => ColumnValues::I32(values(len, 0, scope)?),
-            DType::Bool => ColumnValues::Bool(values(len, false, scope)?),
-            DType::Datetime => ColumnValues::Datetime(values(len, 0, scope)?),
+            DType::F64 => ColumnValues::F64(fill!(0.0f64)),
+            DType::F32 => ColumnValues::F32(fill!(0.0f32)),
+            DType::I64 => ColumnValues::I64(fill!(0i64)),
+            DType::I32 => ColumnValues::I32(fill!(0i32)),
+            DType::Bool => ColumnValues::Bool(fill!(false)),
+            DType::Datetime => ColumnValues::Datetime(fill!(0i64)),
             DType::Utf8 => {
-                len.checked_add(1)
-                    .ok_or_else(|| crate::materialization::capacity_overflow("missing column values"))?;
-                ColumnValues::Str(StrBuffer::empty_cells_in(len, scope)?)
+                let off_cap = len
+                    .checked_add(1)
+                    .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+                let mut offsets = batch.take_vec::<i64>(off_cap, "string offsets")?;
+                offsets.resize_within_capacity(off_cap, 0);
+                let data = batch.take_vec::<u8>(0, "missing column values")?;
+                let validity = Validity::missing_prefix(len, len);
+                let strbuf = StrBuffer::try_from_buffers(
+                    batch.take_buffer(offsets)?,
+                    batch.take_buffer(data)?,
+                    &validity,
+                )?;
+                return Ok(Column { data: ColumnValues::Str(strbuf), validity });
             }
         };
         Ok(Column { data, validity: Validity::missing_prefix(len, len) })

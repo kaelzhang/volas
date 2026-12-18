@@ -1,6 +1,7 @@
 //! `Column` arithmetic, comparison, logical, and reduction operations.
 
 use super::*;
+use crate::materialization::{AdmittedBatch, AdmittedVec, BudgetScope};
 
 // Pick the IEEE operator before entering a column loop so the loop can inline it.
 macro_rules! with_float_binop {
@@ -256,16 +257,18 @@ pub(super) fn float_floordiv(x: f64, y: f64) -> f64 {
 
 // Keep one batch kernel for both borrowed and converted operands.
 #[inline(never)]
-pub(super) fn float_floordiv_slice(a: &[f64], b: &[f64]) -> Result<Vec<f64>> {
+pub(super) fn float_floordiv_slice_in_batch(
+    a: &[f64],
+    b: &[f64],
+    batch: &mut AdmittedBatch,
+) -> Result<AdmittedVec<f64>> {
     const BLOCK: usize = 16;
     if a.len() < BLOCK {
-        return float_output(a, b, float_floordiv);
+        return super::pair::float_output_in_batch(a, b, float_floordiv, batch);
     }
-    let budget = MemoryBudget::ephemeral_host();
-    let ws = budget.workspace("floordiv values");
-    let mut out_buf = ws.vec::<f64>(a.len())?;
+    let mut out_buf = batch.take_vec::<f64>(a.len(), "floordiv values")?;
     for _ in 0..a.len() {
-        out_buf.try_push(0.0, &ws)?;
+        out_buf.push_reserved(0.0);
     }
     let out = out_buf.as_mut_slice();
     for ((xs, ys), floors) in a.chunks(BLOCK).zip(b.chunks(BLOCK)).zip(out.chunks_mut(BLOCK)) {
@@ -281,7 +284,7 @@ pub(super) fn float_floordiv_slice(a: &[f64], b: &[f64]) -> Result<Vec<f64>> {
             repair_float_floordiv(xs, ys, floors);
         }
     }
-    Ok(out_buf.into_parts().0)
+    Ok(out_buf)
 }
 
 #[cold]
@@ -430,29 +433,32 @@ impl<'a> BitwisePair<'a> {
         })
     }
 
-    pub(super) fn result_dtype(&self) -> DType {
-        match self {
-            Self::Bool(_, _) => DType::Bool,
-            Self::I32(_, _) => DType::I32,
-            Self::I64(_, _) | Self::I32I64(_, _) | Self::I64I32(_, _) => DType::I64,
-        }
-    }
-
     /// Apply a checked bitwise operation inside its admitted output plan.
-    pub(super) fn apply(self, op: BoolOp, rows: usize, scalar: bool) -> Result<Column> {
+    pub(super) fn apply(
+        self,
+        op: BoolOp,
+        rows: usize,
+        scalar: bool,
+        scope: &mut BudgetScope<'_>,
+    ) -> Result<Column> {
+        let ws = scope.workspace("column values");
         match self {
             Self::Bool(l, r) => {
+                let needs_val = l.valid.has_nulls() || r.as_ref().is_none_or(|right| right.valid.has_nulls());
+                let peak = crate::materialization::buffer_bytes::<bool>(rows)
+                    .saturating_add(if needs_val { crate::materialization::validity_bytes(rows) } else { 0 });
+                let mut batch = ws.admit_batch(rows, peak)?;
                 let cell = |i: usize| {
                     let j = if scalar { 0 } else { i };
                     kleene(l.cell(i), r.as_ref().and_then(|right| right.cell(j)), op)
                 };
-                let values = stats::collect_rows((0..rows).map(|i| cell(i).unwrap_or(false)))?;
-                let valid = if !l.valid.has_nulls() && r.as_ref().is_some_and(|right| !right.valid.has_nulls()) {
+                let values = stats::collect_rows_in_batch((0..rows).map(|i| cell(i).unwrap_or(false)), &mut batch)?;
+                let valid = if !needs_val {
                     Validity::dense()
                 } else {
-                    Validity::from_valid_iter(rows, (0..rows).map(|i| cell(i).is_some()))?
+                    Validity::from_packed_flags_in_batch((0..rows).map(|i| cell(i).is_some()), &mut batch)?
                 };
-                Ok(Column::bool_masked(values, valid))
+                Ok(Column { data: ColumnValues::Bool(batch.take_buffer(values)?), validity: valid })
             }
             Self::I32(l, r) => int_bitwise_column(
                 rows,
@@ -460,7 +466,8 @@ impl<'a> BitwisePair<'a> {
                 r.as_ref().map(|x| x.valid),
                 scalar,
                 bitwise_cells(l, r, rows, scalar, move |a, b| integer_bitwise(op, a, b)),
-                Column::i32_masked,
+                |buf, validity| Column { data: ColumnValues::I32(buf), validity },
+                scope,
             ),
             Self::I64(l, r) => int_bitwise_column(
                 rows,
@@ -468,7 +475,8 @@ impl<'a> BitwisePair<'a> {
                 r.as_ref().map(|x| x.valid),
                 scalar,
                 bitwise_cells(l, r, rows, scalar, move |a, b| integer_bitwise(op, a, b)),
-                Column::i64_masked,
+                |buf, validity| Column { data: ColumnValues::I64(buf), validity },
+                scope,
             ),
             Self::I32I64(l, r) => int_bitwise_column(
                 rows,
@@ -476,7 +484,8 @@ impl<'a> BitwisePair<'a> {
                 Some(r.valid),
                 scalar,
                 bitwise_cells(l, Some(r), rows, scalar, move |a, b| integer_bitwise(op, a.map(i64::from), b)),
-                Column::i64_masked,
+                |buf, validity| Column { data: ColumnValues::I64(buf), validity },
+                scope,
             ),
             Self::I64I32(l, r) => int_bitwise_column(
                 rows,
@@ -484,21 +493,27 @@ impl<'a> BitwisePair<'a> {
                 Some(r.valid),
                 scalar,
                 bitwise_cells(l, Some(r), rows, scalar, move |a, b| integer_bitwise(op, a, b.map(i64::from))),
-                Column::i64_masked,
+                |buf, validity| Column { data: ColumnValues::I64(buf), validity },
+                scope,
             ),
         }
     }
 }
 
-fn int_bitwise_column<T: Default>(
+fn int_bitwise_column<T: Default + crate::Element>(
     rows: usize,
     left_valid: &Validity,
     right_valid: Option<&Validity>,
     scalar: bool,
     cells: impl ExactSizeIterator<Item = Option<T>>,
-    build: fn(Vec<T>, Validity) -> Column,
+    build: fn(Buffer<T>, Validity) -> Column,
+    scope: &mut BudgetScope<'_>,
 ) -> Result<Column> {
-    let values = stats::collect_rows(cells.map(Option::unwrap_or_default))?;
+    let needs_val = matches!(right_valid, Some(rv) if !scalar && left_valid.has_nulls() && rv.has_nulls());
+    let peak = crate::materialization::buffer_bytes::<T>(rows)
+        .saturating_add(if needs_val { crate::materialization::validity_bytes(rows) } else { 0 });
+    let mut batch = scope.workspace("column values").admit_batch(rows, peak)?;
+    let values = stats::collect_rows_in_batch(cells.map(Option::unwrap_or_default), &mut batch)?;
     let valid = match right_valid {
         None => Validity::missing_prefix(rows, rows),
         Some(rv) if !left_valid.has_nulls() && !rv.has_nulls() => Validity::dense(),
@@ -511,9 +526,12 @@ fn int_bitwise_column<T: Default>(
         }
         Some(rv) if !rv.has_nulls() => left_valid.clone(),
         Some(rv) if !left_valid.has_nulls() => rv.clone(),
-        Some(rv) => left_valid.and(rv)?,
+        Some(rv) => Validity::from_packed_flags_in_batch(
+            (0..rows).map(|i| left_valid.is_valid_in_bounds(i) && rv.is_valid_in_bounds(i)),
+            &mut batch,
+        )?,
     };
-    Ok(build(values, valid))
+    Ok(build(batch.take_buffer(values)?, valid))
 }
 
 fn bitwise_cells<'a, L: Copy + 'a, R: Copy + 'a, T: 'a>(
@@ -574,7 +592,13 @@ impl Column {
     /// The arithmetic behind [`Column::binary`] / [`Column::div`] /
     /// [`Column::floordiv`], run inside its admitted plan. A cell operand is read
     /// once per row in place; it is never repeated into a row-sized column.
-    pub(super) fn arith_kernel(&self, rhs: Operand<'_>, op: ArithOp, zero_divisor: bool) -> Result<Column> {
+    pub(super) fn arith_kernel(
+        &self,
+        rhs: Operand<'_>,
+        op: ArithOp,
+        zero_divisor: bool,
+        scope: &mut BudgetScope<'_>,
+    ) -> Result<Column> {
         let pair = Pair::of(self, rhs);
         let (left, right) = (pair.left, pair.right);
         left.require_numeric()?;
@@ -583,26 +607,55 @@ impl Column {
         let dtype = arithmetic_dtype(left.dtype(), right.dtype(), op, mode)
             .ok_or_else(|| VolasError::DType("arithmetic operator is unsupported for two Boolean operands".into()))?;
         if matches!(rhs, Operand::Cell { cell, .. } if !cell.is_valid_in_bounds(0)) {
-            return Column::na_of(dtype, self.len());
+            return Column::na_of_funded(dtype, self.len(), scope);
         }
-        pair.arithmetic(op, dtype)
+        pair.arithmetic(op, dtype, scope)
+    }
+
+    /// Column-to-column arithmetic carved from a caller-funded `batch`.
+    pub(super) fn arith_kernel_in_batch(
+        &self,
+        rhs: Operand<'_>,
+        op: ArithOp,
+        zero_divisor: bool,
+        batch: &mut AdmittedBatch,
+    ) -> Result<Column> {
+        let pair = Pair::of(self, rhs);
+        let (left, right) = (pair.left, pair.right);
+        left.require_numeric()?;
+        right.require_numeric()?;
+        let mode = ArithmeticMode::Column { zero_divisor };
+        let dtype = arithmetic_dtype(left.dtype(), right.dtype(), op, mode)
+            .ok_or_else(|| VolasError::DType("arithmetic operator is unsupported for two Boolean operands".into()))?;
+        debug_assert!(!matches!(rhs, Operand::Cell { cell, .. } if !cell.is_valid_in_bounds(0)));
+        pair.arithmetic_in_batch(op, dtype, batch)
     }
 
     /// The comparison behind [`Column::compare`], run inside its admitted plan.
-    pub(super) fn compare_kernel(&self, rhs: Operand<'_>, op: CmpOp) -> Result<Column> {
+    pub(super) fn compare_kernel(
+        &self,
+        rhs: Operand<'_>,
+        op: CmpOp,
+        scope: &mut BudgetScope<'_>,
+    ) -> Result<Column> {
         let pair = Pair::of(self, rhs);
+        let needs_val = pair.cell.is_none() && pair.left.has_missing() && pair.right.has_missing();
+        let peak = crate::materialization::buffer_bytes::<bool>(pair.rows)
+            .saturating_add(if needs_val { crate::materialization::validity_bytes(pair.rows) } else { 0 });
+        let mut batch = scope.workspace("column values").admit_batch(pair.rows, peak)?;
         if pair.left.has_missing() || pair.right.has_missing() {
-            let validity = pair.nulls()?;
-            let values = pair.map_order_rows(|order| op.matches_optional(order))?;
-            return Column::bool_with(values, validity);
+            let validity = pair.nulls_in_batch(&mut batch)?;
+            let values = pair.map_order_rows_in_batch(|order| op.matches_optional(order), &mut batch)?;
+            return Ok(Column { data: ColumnValues::Bool(batch.take_buffer(values)?), validity });
         }
-        match (&pair.left.data, &pair.right.data, pair.cell) {
-            (ColumnValues::F64(a), ColumnValues::F64(b), None) => Ok(Column::bool(compare_floats(a, b, op)?)),
-            (ColumnValues::F32(a), ColumnValues::F32(b), None) => Ok(Column::bool(compare_floats(a, b, op)?)),
-            (ColumnValues::F64(a), ColumnValues::F64(b), Some(CellSide::Right)) => Ok(Column::bool(compare_float_cell(a, b[0], op)?)),
-            (ColumnValues::F32(a), ColumnValues::F32(b), Some(CellSide::Right)) => Ok(Column::bool(compare_float_cell(a, b[0], op)?)),
-            _ => pair.map_order_rows(|o| op.matches_optional(o)).map(Column::bool),
-        }
+        let values = match (&pair.left.data, &pair.right.data, pair.cell) {
+            (ColumnValues::F64(a), ColumnValues::F64(b), None) => compare_floats_in_batch(a, b, op, &mut batch)?,
+            (ColumnValues::F32(a), ColumnValues::F32(b), None) => compare_floats_in_batch(a, b, op, &mut batch)?,
+            (ColumnValues::F64(a), ColumnValues::F64(b), Some(CellSide::Right)) => compare_float_cell_in_batch(a, b[0], op, &mut batch)?,
+            (ColumnValues::F32(a), ColumnValues::F32(b), Some(CellSide::Right)) => compare_float_cell_in_batch(a, b[0], op, &mut batch)?,
+            _ => pair.map_order_rows_in_batch(|o| op.matches_optional(o), &mut batch)?,
+        };
+        Ok(Column { data: ColumnValues::Bool(batch.take_buffer(values)?), validity: Validity::dense() })
     }
 
     /// Element-wise comparison of a `Str` column against one scalar `&str`,
@@ -617,8 +670,19 @@ impl Column {
         };
         let av = &self.validity;
         let n = a.len();
-        let values = stats::collect_rows((0..n).map(|i| av.is_valid_in_bounds(i) && op.matches(a.get(i).cmp(target))))?;
-        Column::bool_with(values, av.clone())
+        let mut budget = MemoryBudget::ephemeral_host();
+        let mut scope = budget.scope();
+        let ws = scope.workspace("column values");
+        let values = stats::collect_rows(
+            (0..n).map(|i| av.is_valid_in_bounds(i) && op.matches(a.get(i).cmp(target))),
+            &mut scope,
+        )?;
+        let out = Column {
+            data: ColumnValues::Bool(Buffer::from_admitted(values, &ws)?),
+            validity: av.clone(),
+        };
+        scope.commit();
+        Ok(out)
     }
 
     /// The exact order of `self[i]` against `other[i]` for every row. `None` covers
@@ -632,7 +696,16 @@ impl Column {
     /// unequal lengths a [`VolasError::Shape`].
     #[doc(hidden)]
     pub fn order_rows(&self, other: &Column) -> Result<Vec<Option<Ordering>>> {
-        Pair::of(self, Operand::Column(other)).map_order_rows(|o| o)
+        self.require_same_len(other)?;
+        let mut budget = MemoryBudget::ephemeral_host();
+        let scope = budget.scope();
+        let mut batch = scope
+            .workspace("column values")
+            .admit_batch(self.len(), crate::materialization::vec_bytes::<Option<Ordering>>(self.len()))?;
+        let out = Pair::of(self, Operand::Column(other)).map_order_rows_in_batch(|o| o, &mut batch)?;
+        let (vec, _owner) = out.into_parts();
+        scope.commit();
+        Ok(vec)
     }
 
     /// Construct a losslessly promoted column, admitting its output and
@@ -773,19 +846,41 @@ impl Column {
     }
 
     /// Complement a checked boolean or integer column, carrying its validity.
-    pub(super) fn not_kernel(operand: BitwiseOperand<'_>) -> Result<Column> {
+    pub(super) fn not_kernel(operand: BitwiseOperand<'_>, scope: &mut BudgetScope<'_>) -> Result<Column> {
+        let ws = scope.workspace("column values");
         match operand {
             BitwiseOperand::Bool(v) => {
-                let values = stats::collect_rows((0..v.values.len()).map(|i| v.valid.is_valid_in_bounds(i) && !v.values[i]))?;
-                Ok(Column::bool_masked(values, v.valid.clone()))
+                let mut batch = ws.admit_batch(
+                    v.values.len(),
+                    crate::materialization::buffer_bytes::<bool>(v.values.len()),
+                )?;
+                let values = stats::collect_rows_in_batch(
+                    (0..v.values.len()).map(|i| v.valid.is_valid_in_bounds(i) && !v.values[i]),
+                    &mut batch,
+                )?;
+                Ok(Column { data: ColumnValues::Bool(batch.take_buffer(values)?), validity: v.valid.clone() })
             }
             BitwiseOperand::I32(v) => {
-                let values = stats::collect_rows((0..v.values.len()).map(|i| if v.valid.is_valid_in_bounds(i) { !v.values[i] } else { 0 }))?;
-                Ok(Column::i32_masked(values, v.valid.clone()))
+                let mut batch = ws.admit_batch(
+                    v.values.len(),
+                    crate::materialization::buffer_bytes::<i32>(v.values.len()),
+                )?;
+                let values = stats::collect_rows_in_batch(
+                    (0..v.values.len()).map(|i| if v.valid.is_valid_in_bounds(i) { !v.values[i] } else { 0 }),
+                    &mut batch,
+                )?;
+                Ok(Column { data: ColumnValues::I32(batch.take_buffer(values)?), validity: v.valid.clone() })
             }
             BitwiseOperand::I64(v) => {
-                let values = stats::collect_rows((0..v.values.len()).map(|i| if v.valid.is_valid_in_bounds(i) { !v.values[i] } else { 0 }))?;
-                Ok(Column::i64_masked(values, v.valid.clone()))
+                let mut batch = ws.admit_batch(
+                    v.values.len(),
+                    crate::materialization::buffer_bytes::<i64>(v.values.len()),
+                )?;
+                let values = stats::collect_rows_in_batch(
+                    (0..v.values.len()).map(|i| if v.valid.is_valid_in_bounds(i) { !v.values[i] } else { 0 }),
+                    &mut batch,
+                )?;
+                Ok(Column { data: ColumnValues::I64(batch.take_buffer(values)?), validity: v.valid.clone() })
             }
         }
     }
@@ -817,38 +912,49 @@ impl Column {
 /// Keep both closures statically dispatched so homogeneous comparisons can
 /// vectorize, without an indirect call per cell or an intermediate order vector.
 #[inline]
-pub(super) fn mapped_orders<T>(
+pub(super) fn mapped_orders_in_batch<T>(
     n: usize,
     map: &impl Fn(Option<Ordering>) -> T,
     key: impl Fn(usize) -> Option<Ordering>,
-) -> Result<Vec<T>> {
-    stats::collect_rows((0..n).map(key).map(map))
+    batch: &mut AdmittedBatch,
+) -> Result<AdmittedVec<T>> {
+    stats::collect_rows_in_batch((0..n).map(key).map(map), batch)
 }
 
 /// Native IEEE predicates for homogeneous floats. Select the operator once and
 /// write the bools directly, without computing a three-way order per value.
 /// The caller has checked the slice lengths.
-fn compare_floats<T: PartialOrd>(a: &[T], b: &[T], op: CmpOp) -> Result<Vec<bool>> {
+fn compare_floats_in_batch<T: PartialOrd>(
+    a: &[T],
+    b: &[T],
+    op: CmpOp,
+    batch: &mut AdmittedBatch,
+) -> Result<AdmittedVec<bool>> {
     let pairs = || a.iter().zip(b);
     match op {
-        CmpOp::Eq => stats::collect_rows(pairs().map(|(x, y)| x == y)),
-        CmpOp::Ne => stats::collect_rows(pairs().map(|(x, y)| x != y)),
-        CmpOp::Lt => stats::collect_rows(pairs().map(|(x, y)| x < y)),
-        CmpOp::Le => stats::collect_rows(pairs().map(|(x, y)| x <= y)),
-        CmpOp::Gt => stats::collect_rows(pairs().map(|(x, y)| x > y)),
-        CmpOp::Ge => stats::collect_rows(pairs().map(|(x, y)| x >= y)),
+        CmpOp::Eq => stats::collect_rows_in_batch(pairs().map(|(x, y)| x == y), batch),
+        CmpOp::Ne => stats::collect_rows_in_batch(pairs().map(|(x, y)| x != y), batch),
+        CmpOp::Lt => stats::collect_rows_in_batch(pairs().map(|(x, y)| x < y), batch),
+        CmpOp::Le => stats::collect_rows_in_batch(pairs().map(|(x, y)| x <= y), batch),
+        CmpOp::Gt => stats::collect_rows_in_batch(pairs().map(|(x, y)| x > y), batch),
+        CmpOp::Ge => stats::collect_rows_in_batch(pairs().map(|(x, y)| x >= y), batch),
     }
 }
 
-/// [`compare_floats`] of every row against one cell `y`.
-fn compare_float_cell<T: PartialOrd + Copy>(a: &[T], y: T, op: CmpOp) -> Result<Vec<bool>> {
+/// [`compare_floats_in_batch`] of every row against one cell `y`.
+fn compare_float_cell_in_batch<T: PartialOrd + Copy>(
+    a: &[T],
+    y: T,
+    op: CmpOp,
+    batch: &mut AdmittedBatch,
+) -> Result<AdmittedVec<bool>> {
     let rows = || a.iter();
     match op {
-        CmpOp::Eq => stats::collect_rows(rows().map(|&x| x == y)),
-        CmpOp::Ne => stats::collect_rows(rows().map(|&x| x != y)),
-        CmpOp::Lt => stats::collect_rows(rows().map(|&x| x < y)),
-        CmpOp::Le => stats::collect_rows(rows().map(|&x| x <= y)),
-        CmpOp::Gt => stats::collect_rows(rows().map(|&x| x > y)),
-        CmpOp::Ge => stats::collect_rows(rows().map(|&x| x >= y)),
+        CmpOp::Eq => stats::collect_rows_in_batch(rows().map(|&x| x == y), batch),
+        CmpOp::Ne => stats::collect_rows_in_batch(rows().map(|&x| x != y), batch),
+        CmpOp::Lt => stats::collect_rows_in_batch(rows().map(|&x| x < y), batch),
+        CmpOp::Le => stats::collect_rows_in_batch(rows().map(|&x| x <= y), batch),
+        CmpOp::Gt => stats::collect_rows_in_batch(rows().map(|&x| x > y), batch),
+        CmpOp::Ge => stats::collect_rows_in_batch(rows().map(|&x| x >= y), batch),
     }
 }

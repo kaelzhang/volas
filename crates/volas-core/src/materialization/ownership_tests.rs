@@ -164,3 +164,156 @@ fn is_explicit_cap_refusal_distinguishes_cap_sources_and_errors() {
     assert!(!host_budget.is_explicit_cap_refusal(&cap_err));
     assert!(!MemoryBudget::with_cap(Some(u64::MAX)).is_explicit_cap_refusal(&host_err));
 }
+
+#[test]
+fn untracked_owner_preserves_full_u64_byte_range_without_48bit_truncation() {
+    let huge = 1u128 << 50;
+    let owner = super::AllocationOwner::untracked_with_bytes(huge, "huge payload");
+    assert_eq!(owner.bytes(), huge);
+
+    let max_u64 = u128::from(u64::MAX);
+    let max_owner = super::AllocationOwner::untracked_with_bytes(max_u64, "max payload");
+    assert_eq!(max_owner.bytes(), max_u64);
+}
+
+#[test]
+fn admitted_batch_enforces_peak_reclaims_scratch_and_refunds_remainder() {
+    let peak = super::buffer_bytes::<u64>(4) + super::vec_bytes::<u64>(4);
+    let budget = MemoryBudget::with_cap(Some(peak as u64));
+    let ws = budget.workspace("batch");
+
+    assert!(matches!(ws.admit_batch(1, peak + 1), Err(VolasError::Memory(_))));
+    assert_eq!(budget.committed(), 0);
+
+    let mut batch = ws.admit_batch(8, peak).unwrap();
+    assert_eq!(budget.committed(), peak);
+    assert_eq!(batch.remaining(), peak);
+
+    let scratch = batch.take_vec::<u64>(4, "scratch").unwrap();
+    let mut out = batch.take_vec::<u64>(4, "out").unwrap();
+    out.try_extend_from_slice(&[1, 2, 3, 4], &ws).unwrap();
+    let buf = batch.take_buffer(out).unwrap();
+    assert_eq!(batch.remaining(), 0);
+    // Exhausted batch fails closed before allocating.
+    assert!(matches!(batch.take_vec::<u8>(1, "over"), Err(VolasError::Memory(_))));
+
+    // Reclaiming scratch returns its debit to the batch without releasing to Capacity.
+    batch.reclaim_scratch(scratch);
+    assert_eq!(batch.remaining(), super::vec_bytes::<u64>(4));
+    assert_eq!(budget.committed(), peak);
+
+    let phase2 = batch.take_vec::<u64>(2, "phase2").unwrap();
+    assert_eq!(batch.remaining(), super::vec_bytes::<u64>(2));
+    drop(batch);
+    // Unused 2 * 8 bytes refunded on drop; live `buf` + `phase2` remain charged.
+    assert_eq!(
+        budget.committed(),
+        super::buffer_bytes::<u64>(4) + super::vec_bytes::<u64>(2)
+    );
+    drop(phase2);
+    assert_eq!(budget.committed(), super::buffer_bytes::<u64>(4));
+    drop(buf);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn admitted_batch_release_refunds_immediately_and_drop_refunds_rest() {
+    let budget = MemoryBudget::with_cap(Some(100));
+    let ws = budget.workspace("batch");
+
+    let mut batch = ws.admit_batch(8, 64).unwrap();
+    assert_eq!(budget.committed(), 64);
+    assert_eq!(batch.remaining(), 64);
+
+    batch.release(24);
+    assert_eq!(batch.remaining(), 40);
+    assert_eq!(budget.committed(), 40);
+
+    batch.release(0);
+    assert_eq!(batch.remaining(), 40);
+    assert_eq!(budget.committed(), 40);
+
+    // Clamps to remaining without underflow or double-refund on drop.
+    batch.release(100);
+    assert_eq!(batch.remaining(), 0);
+    assert_eq!(budget.committed(), 0);
+    drop(batch);
+    assert_eq!(budget.committed(), 0);
+
+    let mut batch = ws.admit_batch(8, 64).unwrap();
+    batch.release(20);
+    assert_eq!(batch.remaining(), 44);
+    assert_eq!(budget.committed(), 44);
+    let kept = batch.take_vec::<u64>(2, "kept").unwrap();
+    assert_eq!(batch.remaining(), 28);
+    assert_eq!(budget.committed(), 44);
+    drop(batch);
+    assert_eq!(budget.committed(), 16);
+    drop(kept);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn admitted_batch_reserve_more_is_atomic_and_records_refusal() {
+    let budget = MemoryBudget::with_cap(Some(64));
+    let ws = budget.workspace("batch");
+
+    let mut batch = ws.admit_batch(4, 32).unwrap();
+    let before = budget.report();
+    assert_eq!(before.committed_bytes, 32);
+    assert_eq!(before.peak_committed_bytes, 32);
+    assert_eq!(before.refusal_count, 0);
+
+    let err = batch.reserve_more(4, 33, "extra").unwrap_err();
+    assert!(budget.is_explicit_cap_refusal(&err));
+    assert_eq!(batch.remaining(), 32);
+    let after_refusal = budget.report();
+    assert_eq!(after_refusal.committed_bytes, 32);
+    assert_eq!(after_refusal.peak_committed_bytes, 32);
+    assert_eq!(after_refusal.refusal_count, 1);
+
+    let overflow_err = batch
+        .reserve_more(1, u128::from(u64::MAX) + 1, "huge")
+        .unwrap_err();
+    assert!(matches!(overflow_err, VolasError::Memory(_)));
+    assert_eq!(batch.remaining(), 32);
+    let after_huge = budget.report();
+    assert_eq!(after_huge.committed_bytes, 32);
+    assert_eq!(after_huge.peak_committed_bytes, 32);
+    assert_eq!(after_huge.refusal_count, 2);
+
+    batch.reserve_more(0, 0, "zero").unwrap();
+    assert_eq!(batch.remaining(), 32);
+    assert_eq!(budget.committed(), 32);
+
+    batch.reserve_more(4, 32, "extra").unwrap();
+    assert_eq!(batch.remaining(), 64);
+    let after_grow = budget.report();
+    assert_eq!(after_grow.committed_bytes, 64);
+    assert_eq!(after_grow.peak_committed_bytes, 64);
+
+    batch.release(16);
+    assert_eq!(batch.remaining(), 48);
+    assert_eq!(budget.committed(), 48);
+    drop(batch);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn admitted_batch_take_string_carves_exact_capacity() {
+    let budget = MemoryBudget::with_cap(Some(16));
+    let ws = budget.workspace("batch");
+    let mut batch = ws.admit_batch(1, 16).unwrap();
+
+    let s = batch.take_string(10, "name").unwrap();
+    assert_eq!(s.capacity(), 10);
+    assert_eq!(batch.remaining(), 6);
+    assert!(matches!(
+        batch.take_string(7, "over"),
+        Err(VolasError::Memory(_))
+    ));
+    drop(batch);
+    assert_eq!(budget.committed(), 10);
+    drop(s);
+    assert_eq!(budget.committed(), 0);
+}

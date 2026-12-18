@@ -453,6 +453,21 @@ impl<'a> WideExpansion<'a> {
     /// the O(1) path while every sum stays at or below this bound.
     pub const INLINE_WORDS: usize = partials::INLINE;
 
+    /// Exact heap spill bytes allocated when an expansion stores `words`
+    /// nonoverlapping words.
+    pub const fn spill_bytes(words: usize) -> usize {
+        if words <= Self::INLINE_WORDS {
+            return 0;
+        }
+        let min_spill = Self::INLINE_WORDS * 2;
+        let cap = match words.checked_next_power_of_two() {
+            Some(power) if power > min_spill => power,
+            Some(_) => min_spill,
+            None => return usize::MAX,
+        };
+        cap.saturating_mul(std::mem::size_of::<Wide>())
+    }
+
     /// Number of nonoverlapping words currently stored in this expansion.
     #[inline(always)]
     pub fn word_count(&self) -> usize {
@@ -655,7 +670,7 @@ impl<'a> WideExpansion<'a> {
     }
 
     pub(crate) fn charged_bytes(&self) -> u128 {
-        self.spill_bytes()
+        self.0.spill_bytes()
     }
 }
 
@@ -717,10 +732,6 @@ impl WideExpansion<'_> {
             budget,
         )?;
         Ok(Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power))
-    }
-
-    pub(crate) fn spill_bytes(&self) -> u128 {
-        self.0.spill_bytes()
     }
 }
 

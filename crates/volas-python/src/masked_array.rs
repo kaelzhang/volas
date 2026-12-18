@@ -264,9 +264,7 @@ impl<'py> MaskedArrayPlan<'py> {
         let dtype = data.dtype();
         let sentinel = crate::array_like::NaSentinel::from_attr(dtype.as_any(), "na_object")?;
         let mut cells = Vec::new();
-        cells
-            .try_reserve_exact(rows)
-            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "unmasked NumPy values")))?;
+        crate::errors::reserve_exact_vec(&mut cells, rows, "unmasked NumPy values")?;
         let py = self.v.py();
         let mut held = (rows as u128).saturating_mul(2 + LIST_SLOT as u128);
         for (row, masked) in missing.into_iter().enumerate() {
@@ -608,8 +606,7 @@ fn read_direct(
     };
     fn reserve_vec<T>(n: usize) -> PyResult<Vec<T>> {
         let mut out = Vec::new();
-        out.try_reserve_exact(n)
-            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "NumPy values")))?;
+        crate::errors::reserve_exact_vec(&mut out, n, "NumPy values")?;
         Ok(out)
     }
     let reserve = reserve_vec::<i64>;

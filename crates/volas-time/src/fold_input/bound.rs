@@ -1,8 +1,10 @@
 //! Current and prior immutable fold branches for the open period.
 
-use volas_core::column::fold::{same_fold_value, ColumnFold, FoldValue};
+use volas_core::column::fold::{same_fold_value, ColumnFold, FoldCellValue, FoldValue};
 use volas_core::column::join::ColumnSegment;
-use volas_core::materialization::{AdmittedArc, AllocationOwner, BudgetScope};
+use volas_core::materialization::{
+    buffer_bytes, utf8_buffer_bytes, vec_bytes, AdmittedArc, AllocationOwner, BudgetScope,
+};
 use volas_core::{Buffer, Column, DataFrame, Element, MemoryBudget, Result, Scalar, StrBuffer, Validity};
 
 use crate::agg::AggSpec;
@@ -158,19 +160,25 @@ impl CheckpointFold {
                 };
                 acc.saturating_add(len)
             });
-        scope.admit_peak_and_commit(input.width(), advance_text_bytes, 0, "fold checkpoint text")?;
+        let prefund = scope
+            .workspace("fold checkpoint text")
+            .admit_batch(input.width(), advance_text_bytes)?;
+        drop(prefund);
         let branch = build_branch(input, spec, base, &[0], &mut scope)?;
-        let workspace = scope.workspace("fold result cells");
-        let mut values = workspace.vec(input.width())?;
+        let ws = scope.workspace("fold result cells");
+        let batch_bytes = vec_bytes::<FoldCellValue<FoldText>>(input.width())
+            .saturating_add(vec_bytes::<Column>(current.width()));
+        let mut batch = ws.admit_batch(input.width(), batch_bytes)?;
+        let mut values = batch.take_vec::<FoldCellValue<FoldText>>(input.width(), "fold result cells")?;
+        let mut columns = batch.take_vec::<Column>(current.width(), "fold output columns")?;
+        drop(batch);
         for (name, entry) in input.names().iter().zip(branch.entries()) {
             let value = entry.fold.finish_in_budget(&scope)?;
             if let FoldValue::Number(Scalar::I64(value)) = value.as_fold_value() {
                 check(name, value)?;
             }
-            values.try_push(value, &workspace)?;
+            values.try_push(value, &ws)?;
         }
-        let col_workspace = scope.workspace("fold output columns");
-        let mut columns = col_workspace.vec(current.width())?;
         for (col, cell) in current.columns().iter().zip(values.as_slice()) {
             let value = cell.as_fold_value();
             let next = if same_fold_value(col.fold_value_at(0), value) {
@@ -179,7 +187,7 @@ impl CheckpointFold {
             } else {
                 single_fold_column(col, value, &mut scope)?
             };
-            columns.try_push(next, &col_workspace)?;
+            columns.try_push(next, &ws)?;
         }
         drop(values);
         let (columns, directory) = columns.into_parts();
@@ -249,10 +257,12 @@ fn single_fixed<T: Element>(
     scope: &BudgetScope<'_>,
     build: impl FnOnce(Buffer<T>, Validity) -> Result<Column>,
 ) -> Result<Column> {
-    let workspace = scope.workspace("fold output cell");
-    let mut values = workspace.vec(1)?;
-    values.try_push(value, &workspace)?;
-    build(Buffer::from_admitted(values, &workspace)?, Validity::dense())
+    let ws = scope.workspace("fold output cell");
+    let mut batch = ws.admit_batch(1, buffer_bytes::<T>(1))?;
+    let mut values = batch.take_vec::<T>(1, "fold output cell")?;
+    values.try_push(value, &ws)?;
+    let buf = batch.take_buffer(values)?;
+    build(buf, Validity::dense())
 }
 
 fn single_fold_column(
@@ -272,17 +282,17 @@ fn single_fold_column(
         FoldValue::Number(Scalar::Bool(v)) => single_fixed(v, scope, Column::from_bool_buffer),
         FoldValue::Datetime(v) => single_fixed(v, scope, Column::from_datetime_buffer),
         FoldValue::Text(text) => {
-            let offset_ws = scope.workspace("fold text offsets");
-            let mut offsets = offset_ws.vec(2)?;
-            offsets.try_push(0i64, &offset_ws)?;
             let end = i64::try_from(text.len())
                 .map_err(|_| volas_core::materialization::capacity_overflow("fold text offsets"))?;
-            offsets.try_push(end, &offset_ws)?;
-            let data_ws = scope.workspace("fold text bytes");
-            let mut data = data_ws.vec(text.len())?;
-            data.try_extend_from_slice(text.as_bytes(), &data_ws)?;
-            let offsets = Buffer::from_admitted(offsets, &offset_ws)?;
-            let data = Buffer::from_admitted(data, &data_ws)?;
+            let ws = scope.workspace("fold text bytes");
+            let mut batch = ws.admit_batch(1, utf8_buffer_bytes(1, text.len()))?;
+            let mut offsets = batch.take_vec::<i64>(2, "fold text offsets")?;
+            offsets.try_push(0i64, &ws)?;
+            offsets.try_push(end, &ws)?;
+            let mut data = batch.take_vec::<u8>(text.len(), "fold text bytes")?;
+            data.try_extend_from_slice(text.as_bytes(), &ws)?;
+            let offsets = batch.take_buffer(offsets)?;
+            let data = batch.take_buffer(data)?;
             let validity = Validity::dense();
             let str_buf = StrBuffer::try_from_buffers(offsets, data, &validity)?;
             Column::from_str_buffer(str_buf, validity)

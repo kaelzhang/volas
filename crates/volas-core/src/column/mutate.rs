@@ -15,7 +15,7 @@ impl Column {
     /// Returns an error if `other` cannot be losslessly converted to `self`'s dtype, or if
     /// growing the column exceeds host physical memory.
     pub fn append(&mut self, other: &Column) -> Result<()> {
-        self.append_in_budget(other, &mut MemoryBudget::host_default())
+        self.append_in_budget(other, &mut MemoryBudget::ephemeral_host())
     }
 
     #[doc(hidden)]
@@ -105,7 +105,7 @@ impl Column {
         if self.dtype() != src.dtype() {
             let cell = src.slice(src_row, src_row + 1)?;
             let converted = cell
-                .convert_lossless(self.dtype(), &mut MemoryBudget::host_default())
+                .convert_lossless(self.dtype(), &mut MemoryBudget::ephemeral_host())
                 .map_err(|e| self.append_error(src, e))?;
             self.prepare_growth(0, Some(&converted), Some(0), true)?;
             self.set_last_from_admitted(last, &converted, 0);
@@ -267,7 +267,7 @@ impl Column {
     /// if `values.len() != 1 && values.len() != positions.len()`, or an error if `values`
     /// cannot be converted to `self`'s dtype or allocation fails.
     pub fn scatter(&mut self, positions: &[usize], values: &Column) -> Result<()> {
-        self.scatter_in_budget(positions, values, &mut MemoryBudget::host_default())
+        self.scatter_in_budget(positions, values, &mut MemoryBudget::ephemeral_host())
     }
 
     #[doc(hidden)]
@@ -320,16 +320,13 @@ impl Column {
         Ok(())
     }
 
-    pub(crate) fn text_staging_bytes<'a>(
+    pub(crate) fn text_staging_bytes_and_scratch<'a>(
         &'a self,
         writes: impl Iterator<Item = (&'a [usize], &'a Column)> + Clone,
-    ) -> u128 {
+    ) -> (u128, u128) {
         let ColumnValues::Str(values) = &self.data else {
-            return 0;
+            return (0, 0);
         };
-        let offsets = (self.len() as u128)
-            .saturating_add(1)
-            .saturating_mul(std::mem::size_of::<i64>() as u128);
         let total_rows = writes
             .clone()
             .map(|(r, _)| r.len())
@@ -345,6 +342,7 @@ impl Column {
                 0
             }
         };
+        let any_missing = self.has_missing() || writes.clone().any(|(_, src)| src.has_missing());
         let payload = if total_rows == 1 && !self.has_missing() {
             let (rows, src) = writes
                 .into_iter()
@@ -380,19 +378,41 @@ impl Column {
                 .max()
                 .unwrap_or(0)
         };
-        offsets.saturating_add(payload)
+        let payload_usize = usize::try_from(payload).unwrap_or(usize::MAX);
+        let val_bytes = if any_missing {
+            crate::materialization::validity_bytes(self.len())
+        } else {
+            0
+        };
+        let out_bytes = crate::materialization::utf8_buffer_bytes(self.len(), payload_usize)
+            .saturating_add(val_bytes);
+        let scratch_bytes = crate::materialization::vec_bytes::<(&str, bool)>(self.len());
+        (out_bytes, scratch_bytes)
     }
 
     pub(crate) fn stage_text_cells_in<'a>(
-        &'a self, writes: impl Iterator<Item = (&'a [usize], &'a Column)>,
+        &'a self,
+        writes: impl Iterator<Item = (&'a [usize], &'a Column)> + Clone,
         scope: &mut crate::BudgetScope<'_>,
     ) -> Result<Column> {
+        let (out_bytes, scratch_bytes) = self.text_staging_bytes_and_scratch(writes.clone());
+        let mut batch = scope
+            .workspace("text cell write views")
+            .admit_batch(self.len(), out_bytes.saturating_add(scratch_bytes))?;
+        self.stage_text_cells_in_batch(writes, out_bytes, &mut batch)
+    }
+
+    pub(crate) fn stage_text_cells_in_batch<'a>(
+        &'a self,
+        writes: impl Iterator<Item = (&'a [usize], &'a Column)>,
+        pre_reserved_out: u128,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Column> {
         let ColumnValues::Str(values) = &self.data else { unreachable!("text scatter") };
-        let workspace = scope.workspace("text cell write views");
-        let mut cells = workspace.vec(self.len())?;
+        let mut cells = batch.take_vec::<(&str, bool)>(self.len(), "text cell write views")?;
         for row in 0..self.len() {
             let valid = self.is_valid_in_bounds(row);
-            cells.try_push((if valid { values.get(row) } else { "" }, valid), &workspace)?;
+            cells.push_reserved((if valid { values.get(row) } else { "" }, valid));
         }
         for (rows, source) in writes {
             let ColumnValues::Str(values) = &source.data else { unreachable!("checked text source") };
@@ -402,12 +422,97 @@ impl Column {
                 cells.as_mut_slice()[row] = (if valid { values.get(i) } else { "" }, valid);
             }
         }
-        let cells = cells.as_slice();
-        let bytes = cells.iter().try_fold(0usize, |total, (text, _)| total.checked_add(text.len()))
+        let slice = cells.as_slice();
+        let bytes = slice
+            .iter()
+            .try_fold(0usize, |total, (text, _)| total.checked_add(text.len()))
             .ok_or_else(|| crate::materialization::capacity_overflow("string bytes"))?;
-        let data = StrBuffer::build_in_budget(cells.len(), bytes, cells.iter().map(|&(text, _)| Ok(text)), scope)?;
-        let validity = Validity::from_flags_in(cells.iter().map(|&(_, valid)| valid), false, scope)?;
-        Ok(Column { data: ColumnValues::Str(data), validity })
+        let mut seen_valid = false;
+        let mut needs_packed_validity = false;
+        for &(_, valid) in slice {
+            if valid {
+                seen_valid = true;
+            } else if seen_valid {
+                needs_packed_validity = true;
+                break;
+            }
+        }
+        let exact_out = crate::materialization::utf8_buffer_bytes(self.len(), bytes).saturating_add(
+            if needs_packed_validity {
+                crate::materialization::validity_bytes(self.len())
+            } else {
+                0
+            },
+        );
+        if exact_out > pre_reserved_out {
+            batch.reserve_more(self.len(), exact_out - pre_reserved_out, "string bytes")?;
+        }
+        let off_cap = self
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+        let mut offsets = batch.take_vec::<i64>(off_cap, "string offsets")?;
+        offsets.push_reserved(0);
+        let mut data = batch.take_vec::<u8>(bytes, "string bytes")?;
+        for &(text, _) in cells.as_slice() {
+            let start = data.len();
+            data.resize_within_capacity(start + text.len(), 0);
+            data.as_mut_slice()[start..].copy_from_slice(text.as_bytes());
+            let end = i64::try_from(data.len())
+                .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
+            offsets.push_reserved(end);
+        }
+        let strings = StrBuffer::from_admitted_parts_in_batch(offsets, data, batch)?;
+        let mut vb = batch.take_validity(self.len())?;
+        vb.extend(cells.as_slice().iter().map(|&(_, valid)| valid))?;
+        let validity = vb.finish()?;
+        batch.reclaim_scratch(cells);
+        Ok(Column { data: ColumnValues::Str(strings), validity })
+    }
+
+    pub(crate) fn stage_cell_scatter_in_batch(
+        &self,
+        from: usize,
+        missing: bool,
+        batch: &mut crate::materialization::AdmittedBatch,
+        scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<(Option<Column>, Option<Validity>)> {
+        fn copy_in_batch<T: crate::Element>(
+            values: &Buffer<T>,
+            batch: &mut crate::materialization::AdmittedBatch,
+        ) -> Result<Buffer<T>> {
+            let mut output = batch.take_vec::<T>(values.len(), "staged cell values")?;
+            for &v in values.as_slice() {
+                output.push_reserved(v);
+            }
+            batch.take_buffer(output)
+        }
+        let (values, validity) = self.scatter_staging_bytes(from, missing)?;
+        let data = if values == 0 {
+            None
+        } else {
+            let data = match &self.data {
+                ColumnValues::F64(v) => ColumnValues::F64(copy_in_batch(v, batch)?),
+                ColumnValues::F32(v) => ColumnValues::F32(copy_in_batch(v, batch)?),
+                ColumnValues::I64(v) => ColumnValues::I64(copy_in_batch(v, batch)?),
+                ColumnValues::I32(v) => ColumnValues::I32(copy_in_batch(v, batch)?),
+                ColumnValues::Bool(v) => ColumnValues::Bool(copy_in_batch(v, batch)?),
+                ColumnValues::Datetime(v) => ColumnValues::Datetime(copy_in_batch(v, batch)?),
+                ColumnValues::Str(_) => unreachable!("fixed-width scatter"),
+            };
+            Some(Column { data, validity: Validity::dense() })
+        };
+        let validity = if validity == 0 {
+            None
+        } else {
+            batch.release(crate::materialization::validity_bytes(self.len()));
+            Some(Validity::from_flags_workspace_with(
+                (0..self.len()).map(|row| self.is_valid_in_bounds(row)),
+                true,
+                &scope.workspace("staged cell values"),
+            )?)
+        };
+        Ok((data, validity))
     }
 
     /// In-place scatter for fixed-width columns whose source already matches `self`'s

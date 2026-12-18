@@ -429,14 +429,19 @@ impl<'a> TypedInputs<'a> {
             })
             .count();
         if distinct_scalars > 0 && ops.len() > 0 {
-            let out_elem: u128 = match cmd.spec.output_dtype() {
-                volas_core::DType::Bool => 1,
-                volas_core::DType::F32 | volas_core::DType::I32 => 4,
-                _ => 8,
+            use volas_core::materialization::buffer_bytes;
+            let out_bytes: u128 = match cmd.spec.output_dtype() {
+                volas_core::DType::Bool => buffer_bytes::<bool>(ops.len()),
+                volas_core::DType::F32 => buffer_bytes::<f32>(ops.len()),
+                volas_core::DType::I32 => buffer_bytes::<i32>(ops.len()),
+                _ => buffer_bytes::<f64>(ops.len()),
             };
-            let working = (ops.len() as u128)
-                .saturating_mul((distinct_scalars as u128).saturating_mul(8).saturating_add(out_elem));
-            resolve_scope.admit_peak_and_commit(ops.len(), working, 0, "literal values")?;
+            let working = (distinct_scalars as u128)
+                .saturating_mul(buffer_bytes::<f64>(ops.len()))
+                .saturating_add(out_bytes);
+            let workspace = resolve_scope.workspace("literal values");
+            let batch = workspace.admit_batch(ops.len(), working)?;
+            drop(batch);
         }
         let mut columns: [Option<(Cow<'_, Column>, usize)>; crate::operands::SLOTS] =
             std::array::from_fn(|_| None);

@@ -30,7 +30,7 @@ use operands::Operands;
 pub fn execute(
     frame: &DataFrame, directive: &Ast, options: IndicatorOptions,
 ) -> std::result::Result<Column, ServiceError> {
-    execute_in(frame, directive, options, &mut MemoryBudget::host_default())
+    execute_in(frame, directive, options, &mut MemoryBudget::ephemeral_host())
 }
 
 pub fn execute_in(
@@ -133,22 +133,28 @@ pub(crate) fn working_set_bytes(
     node: &BoundNode,
     rows: usize,
 ) -> u128 {
+    use volas_core::materialization::buffer_bytes;
     if rows == 0 {
         return 0;
     }
     match node {
         Node::Data(_) => return 0,
         Node::Name(name) if data.has_column(name) => return 0,
-        Node::Scalar(_) => return (rows as u128).saturating_mul(8),
+        Node::Scalar(_) => return buffer_bytes::<f64>(rows),
         _ => {}
     }
-    let out_elem: u128 = match crate::element::node_output_dtype(node, data) {
-        Some(volas_core::DType::Bool) => 1,
-        Some(volas_core::DType::F32 | volas_core::DType::I32) => 4,
-        _ => 8,
+    let out_bytes: u128 = match crate::element::node_output_dtype(node, data) {
+        Some(volas_core::DType::Bool) => buffer_bytes::<bool>(rows),
+        Some(volas_core::DType::F32) => buffer_bytes::<f32>(rows),
+        Some(volas_core::DType::I32) => buffer_bytes::<i32>(rows),
+        _ => buffer_bytes::<f64>(rows),
     };
-    let literal_elem: u128 = if has_scalar_operand(node) { 8 } else { 0 };
-    (rows as u128).saturating_mul(out_elem.saturating_add(literal_elem))
+    let literal_bytes: u128 = if has_scalar_operand(node) {
+        buffer_bytes::<f64>(rows)
+    } else {
+        0
+    };
+    out_bytes.saturating_add(literal_bytes)
 }
 
 /// Preflight directive output + literal working-set bytes on `budget` before allocating
@@ -161,8 +167,10 @@ pub(crate) fn preflight_directive_output(
 ) -> Result<()> {
     let bytes = working_set_bytes(data, node, rows);
     if bytes > 0 {
-        let mut scope = budget.scope();
-        scope.admit_peak_and_commit(rows, bytes, 0, "directive output")?;
+        let scope = budget.scope();
+        let workspace = scope.workspace("directive output");
+        let batch = workspace.admit_batch(rows, bytes)?;
+        drop(batch);
         scope.commit();
     }
     Ok(())
@@ -181,8 +189,10 @@ pub(crate) fn execute_frame_in(frame: Frame<'_>, node: &Ast, budget: &mut Memory
         } else {
             "directive output"
         };
-        let mut scope = budget.scope();
-        scope.admit_peak_and_commit(frame.height(), bytes, 0, role)?;
+        let scope = budget.scope();
+        let workspace = scope.workspace(role);
+        let batch = workspace.admit_batch(frame.height(), bytes)?;
+        drop(batch);
         scope.commit();
     }
     evaluate_node(frame, node.node(), budget)

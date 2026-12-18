@@ -1,16 +1,16 @@
 //! Column window requests and the storage used by their kernels.
 
-use crate::buf::{
-    AdmittedValidity, ContiguousSlice, f64_column_from_admitted, missing_prefix_validity,
-};
+use crate::buf::{ContiguousSlice, f64_column_from_admitted, missing_prefix_validity};
 use crate::missing::{
     classify_row, validate_inputs_at, KernelClock, KernelRow, ObservationPlan,
 };
 use crate::{Clock, ObsCount, WindowSpan};
-use volas_core::materialization::{AdmittedVec, AdmittedWorkspace, MemoryBudget};
+use volas_core::materialization::{
+    buffer_bytes, vec_bytes, AdmittedBatch, AdmittedVec, AdmittedWorkspace, MemoryBudget,
+};
 use volas_core::{
-    Buffer, Column, DType, DataFrame, NanPolicy, RankMethod, Reduction, ReductionOptions, Result,
-    Scalar, VolasError,
+    AdmittedValidityBuilder, Column, DType, DataFrame, NanPolicy, RankMethod, Reduction,
+    ReductionOptions, Result, Scalar, VolasError,
 };
 use volas_numeric::window::PairStatistic;
 use volas_numeric::{QuantileMethod, SpillBudget};
@@ -19,13 +19,13 @@ use super::sliding_reduction::{project, SlidingObservation, SlidingReduction};
 use super::{ewm, moments, order, pair, EwmMetric, WindowError};
 
 mod observation;
-mod preflight;
 mod presence;
-use preflight::{
-    borrowed_statistic_structural_bytes, dense_structural_bytes, has_trailing_null,
-    integer_output_structural_bytes, sliding_structural_bytes,
+use presence::{
+    column_presence, dense_batch_and_ws_bytes, distinct_values, has_trailing_null,
+    integer_output, positions, request_admission_bounds, request_admission_floor,
+    request_planned_bytes, request_retained_floor, request_retained_output_bytes,
+    sliding_structural_bytes, Samples,
 };
-use presence::{column_presence, distinct_values, positions, Samples};
 
 /// Statistic computed over each trailing or centered rolling window.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,6 +102,19 @@ fn span_rows(span: WindowSpan) -> usize {
 }
 
 impl WindowRequest {
+    /// Exact structural working-set peak in bytes planned for this window request.
+    pub fn planned_bytes(&self, source: &Column, other: Option<&Column>) -> u128 {
+        request_planned_bytes(*self, source, other)
+    }
+
+    fn retained_floor_bytes(self, source: &Column) -> u128 {
+        request_retained_floor(self, source)
+    }
+
+    fn retained_output_bytes(self, source: &Column) -> u128 {
+        request_retained_output_bytes(self, source)
+    }
+
     /// Execute this window request against `source` (and optional paired column `other`) within `budget`.
     ///
     /// # Errors
@@ -131,14 +144,18 @@ impl WindowRequest {
         let needs_preflight = budget.limit() < u128::from(volas_core::host_memory())
             || (source.len() as u128).saturating_mul(64) >= budget.remaining();
         if needs_preflight {
-            let (floor, quote) = self.preflight_bounds(source, other);
+            let (floor, quote) = request_admission_bounds(self, source, other);
             if floor > budget.remaining() {
-                let scope = budget.scope();
-                let workspace = scope.workspace(role);
-                drop(workspace.reserve(source.len(), quote)?);
+                drop(budget.scope().workspace(role).reserve(source.len(), quote)?);
             }
         }
         self.validate_operands(source, other, origin)?;
+        if needs_preflight {
+            let planned = self.planned_bytes(source, other);
+            if planned > budget.remaining() {
+                drop(budget.scope().workspace(role).reserve(source.len(), planned)?);
+            }
+        }
         if let Some(data) = self.borrowed_statistic_input(source) {
             return self.run_borrowed_statistic(data, role, budget);
         }
@@ -173,26 +190,17 @@ impl WindowRequest {
         }
         let scope = budget.scope();
         let workspace = scope.workspace("windowed frame bytes");
-        let retained_bytes = frame
-            .columns()
-            .iter()
-            .take(width.saturating_sub(1))
-            .map(|col| self.retained_output_bytes(col))
-            .fold(0u128, u128::saturating_add);
-        let max_col_work = frame
-            .columns()
-            .iter()
-            .map(|col| self.preflight_bounds(col, None).0)
-            .max()
-            .unwrap_or(0);
-        let frame_preflight = (width as u128)
-            .saturating_mul(size_of::<Column>() as u128)
-            .saturating_add(retained_bytes)
-            .saturating_add(max_col_work);
-        drop(workspace.reserve(frame.height(), frame_preflight)?);
+        let sum_frame = |retained: fn(Self, &Column) -> u128, work: fn(Self, &Column, Option<&Column>) -> u128| {
+            let ret = frame.columns().iter().take(width.saturating_sub(1))
+                .map(|col| retained(self, col)).fold(0u128, u128::saturating_add);
+            let peak = frame.columns().iter().map(|col| work(self, col, None)).max().unwrap_or(0);
+            vec_bytes::<Column>(width).saturating_add(ret).saturating_add(peak)
+        };
+        drop(workspace.reserve(frame.height(), sum_frame(Self::retained_floor_bytes, request_admission_floor))?);
         for source in frame.columns() {
             self.validate_operands(source, None, 0)?;
         }
+        drop(workspace.reserve(frame.height(), sum_frame(Self::retained_output_bytes, request_planned_bytes))?);
         let mut columns = workspace.vec(width)?;
         for source in frame.columns() {
             columns.try_push(self.execute(source, None, &workspace)?, &workspace)?;
@@ -381,13 +389,11 @@ impl WindowRequest {
             Self::Ewm { metric, nan_policy, .. } => (0, metric.paired(), nan_policy),
         };
         let right = other.filter(|right| pair && !std::ptr::eq(source, *right));
-        let extra = self.column_structural_bytes(source, other);
         let inputs = [source, right.unwrap_or(source)];
         let inputs = &inputs[..if right.is_some() { 2 } else { 1 }];
-        let rows = ObservationPlan::classify_with_preflight(
+        let rows = ObservationPlan::classify(
             0..n,
             workspace,
-            |_, _| extra,
             |row| classify_row(inputs, row, policy),
         )?;
         let x = numeric_input(source, forward, &rows, workspace)?;
@@ -399,7 +405,7 @@ impl WindowRequest {
                 for _ in 0..n {
                     values.try_push(0.0, workspace)?;
                 }
-                let mut validity = AdmittedValidity::new(n, workspace)?;
+                let mut validity = AdmittedValidityBuilder::new(n, workspace)?;
                 ewm::evaluate(
                     &x,
                     right_values,
@@ -413,7 +419,7 @@ impl WindowRequest {
                     &mut validity,
                 )?;
                 drop((x, y, rows));
-                let validity = validity.finish(workspace)?;
+                let validity = validity.finish()?;
                 f64_column_from_admitted(values, validity, workspace)
             }
             Self::Trailing { span, min_periods, metric, options, .. } => {
@@ -424,7 +430,7 @@ impl WindowRequest {
                 };
                 let mathematical = metric.mathematical_minimum();
                 let minimum = mathematical.max(options.min_count);
-                let mut valid = AdmittedValidity::new(n, workspace)?;
+                let mut valid = AdmittedValidityBuilder::new(n, workspace)?;
                 let mut output = alloc_zeroed_f64(x.len(), workspace)?;
                 metric.execute(
                     &x,
@@ -468,9 +474,9 @@ impl WindowRequest {
                     if let Some(result) = result {
                         *value = result;
                     }
-                    valid.push(result.is_some());
+                    valid.push(result.is_some())?;
                 }
-                let validity = valid.finish(workspace)?;
+                let validity = valid.finish()?;
                 drop(rows);
                 let values = if forward == 0 {
                     output
@@ -518,7 +524,7 @@ impl WindowRequest {
         let scope = budget.scope();
         let workspace = scope.workspace(role);
         if explicit_cap {
-            let preflight = borrowed_statistic_structural_bytes(n);
+            let preflight = buffer_bytes::<f64>(n);
             if preflight > 0 {
                 drop(workspace.reserve(n, preflight)?);
             }
@@ -603,18 +609,27 @@ fn dense_reduction(
     workspace: &AdmittedWorkspace,
 ) -> Result<Column> {
     let n = source.len();
-    let padded = n + forward;
-    let preflight = dense_structural_bytes(metric, source, right, forward, window);
-    if preflight > 0 {
-        drop(workspace.reserve(padded, preflight)?);
+    if n == 0 {
+        return Ok(Column::f64(Vec::new()));
     }
+    let padded = n + forward;
     let minimum = metric.mathematical_minimum().max(minimum);
-    let x = dense_input(source, forward, workspace)?;
+    let (batch_peak, metric_ws) =
+        dense_batch_and_ws_bytes(metric, source, right, forward, window, minimum);
+    if metric_ws > 0 {
+        drop(workspace.reserve(padded, batch_peak.saturating_add(metric_ws))?);
+    }
+    let mut batch = workspace.admit_batch(padded, batch_peak)?;
+    let role = "windowed column bytes";
+    let x = dense_input_from_batch(source, forward, &mut batch, workspace)?;
     let y = (!std::ptr::eq(source, right))
-        .then(|| dense_input(right, forward, workspace))
+        .then(|| dense_input_from_batch(right, forward, &mut batch, workspace))
         .transpose()?;
     let right_values: &[f64] = y.as_deref().unwrap_or(&x);
-    let mut out = alloc_zeroed_f64(padded, workspace)?;
+    let mut out = batch.take_vec::<f64>(padded, role)?;
+    for _ in 0..padded {
+        out.try_push(0.0, workspace)?;
+    }
     metric.execute(
         &x,
         right_values,
@@ -625,27 +640,41 @@ fn dense_reduction(
         workspace,
         forward == 0,
     )?;
-    drop((x, y));
+    if let ContiguousSlice::Owned(x) = x {
+        batch.reclaim_scratch(x);
+    }
+    if let Some(ContiguousSlice::Owned(y)) = y {
+        batch.reclaim_scratch(y);
+    }
     let validity = if forward == 0 {
         let missing = if minimum > window { n } else { minimum.saturating_sub(1) };
         missing_prefix_validity(n, missing, workspace)?
-    } else {
-        let mut valid = AdmittedValidity::new(n, workspace)?;
+    } else if has_trailing_null(n, window, forward, minimum) {
+        let mut valid = batch.take_validity(n)?;
         for row in 0..n {
             let end = row + forward + 1;
-            valid.push(end.min(n) - end.saturating_sub(window) >= minimum);
+            valid.push(end.min(n) - end.saturating_sub(window) >= minimum)?;
         }
-        valid.finish(workspace)?
+        valid.finish()?
+    } else {
+        let missing = (0..n)
+            .take_while(|&row| {
+                let end = row + forward + 1;
+                end.min(n) - end.saturating_sub(window) < minimum
+            })
+            .count();
+        missing_prefix_validity(n, missing, workspace)?
     };
     let values = if forward == 0 {
         out
     } else {
-        let mut values = workspace.vec(n)?;
+        let mut values = batch.take_vec::<f64>(n, role)?;
         values.try_extend_from_slice(&out.as_slice()[forward..forward + n], workspace)?;
-        drop(out);
+        batch.reclaim_scratch(out);
         values
     };
-    f64_column_from_admitted(values, validity, workspace)
+    let buffer = batch.take_buffer(values)?;
+    Column::from_f64_buffer(buffer, validity)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -663,7 +692,7 @@ fn sliding_values(
         return Ok(Column::f64(Vec::new()));
     }
     let active = window.min(n);
-    let preflight = sliding_structural_bytes(reduction, source, other, active, n);
+    let preflight = sliding_structural_bytes(reduction, source, other, window, forward, options.min_count, n);
     if preflight > 0 {
         drop(workspace.reserve(n, preflight)?);
     }
@@ -689,7 +718,7 @@ fn sliding_values(
         Some(source),
     )?;
     let mut values = workspace.vec(n)?;
-    let mut validity = AdmittedValidity::new(n, workspace)?;
+    let mut validity = AdmittedValidityBuilder::new(n, workspace)?;
     let observation = |row| -> Result<SlidingObservation> {
         let left = source.numeric_scalar_at(row)?;
         Ok(if let Some(other) = other {
@@ -713,10 +742,11 @@ fn sliding_values(
         let value = state.current()?;
         let valid = !matches!(value, Scalar::NA(_));
         values.try_push(if valid { project(value)? } else { 0.0 }, workspace)?;
-        validity.push(valid);
+        validity.push(valid)?;
     }
     drop(state);
-    let validity = validity.finish(workspace)?;
+    drop(owned_spill);
+    let validity = validity.finish()?;
     f64_column_from_admitted(values, validity, workspace)
 }
 
@@ -732,9 +762,10 @@ fn forward_padding(rows: usize, window: usize, center: bool) -> usize {
     if center { (window - window / 2 - 1).min(rows) } else { 0 }
 }
 
-fn dense_input<'a>(
+fn dense_input_from_batch<'a>(
     source: &'a Column,
     forward: usize,
+    batch: &mut AdmittedBatch,
     workspace: &AdmittedWorkspace,
 ) -> Result<ContiguousSlice<'a>> {
     if forward == 0 {
@@ -743,7 +774,7 @@ fn dense_input<'a>(
         }
     }
     let rows = source.len() + forward;
-    let mut values = workspace.vec(rows)?;
+    let mut values = batch.take_vec::<f64>(rows, "windowed column bytes")?;
     if let Some(data) = source.as_f64() {
         values.try_extend_from_slice(data, workspace)?;
     } else {
@@ -778,40 +809,6 @@ fn numeric_input<'a>(
         values.try_push(f64::NAN, workspace)?;
     }
     Ok(ContiguousSlice::Owned(values))
-}
-
-fn integer_output(
-    cells: impl ExactSizeIterator<Item = Option<i64>> + Clone,
-    has_interior_null: bool,
-    workspace: &AdmittedWorkspace,
-) -> Result<Column> {
-    let len = cells.len();
-    let preflight = integer_output_structural_bytes(len, has_interior_null);
-    if preflight > 0 {
-        drop(workspace.reserve(len, preflight)?);
-    }
-    let mut values = workspace.vec(len)?;
-    let mut valid = AdmittedValidity::new(len, workspace)?;
-    for cell in cells {
-        values.try_push(cell.unwrap_or_default(), workspace)?;
-        valid.push(cell.is_some());
-    }
-    let validity = valid.finish(workspace)?;
-    let buffer = Buffer::from_admitted(values, workspace)?;
-    Column::from_i64_buffer(buffer, validity)
-}
-
-pub(super) fn distinct_buckets(rows: usize, window: usize) -> usize {
-    let active = window.min(rows);
-    if active == 0 {
-        0
-    } else {
-        active
-            .saturating_mul(2)
-            .checked_next_power_of_two()
-            .unwrap_or(usize::MAX)
-            .max(4)
-    }
 }
 
 impl WindowMetric {

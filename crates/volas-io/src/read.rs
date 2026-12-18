@@ -76,7 +76,7 @@ pub fn read_csv(
             dates: &[],
             index: None,
         },
-        &mut MemoryBudget::host_default(),
+        &mut MemoryBudget::ephemeral_host(),
     )
 }
 

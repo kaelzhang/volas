@@ -48,37 +48,25 @@ use shared::{Allocation, SharedAllocation};
 mod input_fact;
 
 /// What keeps a view's bytes alive.
-enum Owner<T> {
+enum Owner<T: Copy> {
     /// A volas-owned growable allocation, shared by every view cloned from it.
     Shared(SharedAllocation<T>),
-    /// The guard of a zero-copy range of foreign or immutable Rust-owned memory.
+    /// The guard of a zero-copy range of foreign memory.
     Foreign(AdmittedArc<ForeignAllocation>),
+    /// An admitted immutable Rust-owned slab backing read-only column slices.
+    Slab(AdmittedArc<SlabAllocation<T>>),
+}
+
+struct SlabAllocation<T> {
+    // Drop values before releasing their ledger debit.
+    values: Vec<T>,
+    values_owner: AllocationOwner,
 }
 
 struct ForeignAllocation {
     guard: Arc<dyn Any + Send + Sync>,
     values_owner: AllocationOwner,
-    /// Stored as `(lo, hi)` so `ForeignAllocation` has 8-byte alignment and matches
-    /// `Allocation<T>`'s `ArcBlock` size (`104` bytes) without 16-byte padding.
-    bytes_lo: u64,
-    bytes_hi: u64,
-}
-
-impl ForeignAllocation {
-    #[inline]
-    fn from_bytes(guard: Arc<dyn Any + Send + Sync>, values_owner: AllocationOwner, bytes: u128) -> Self {
-        Self {
-            guard,
-            values_owner,
-            bytes_lo: bytes as u64,
-            bytes_hi: (bytes >> 64) as u64,
-        }
-    }
-
-    #[inline]
-    fn bytes(&self) -> u128 {
-        u128::from(self.bytes_lo) | (u128::from(self.bytes_hi) << 64)
-    }
+    bytes: u128,
 }
 
 /// Whether the values hold a NaN: not yet known, known not to, or known to.
@@ -237,11 +225,11 @@ impl<T: Element> Buffer<T> {
             ptr,
             len,
             Owner::Foreign(AdmittedArc::new_untracked(
-                ForeignAllocation::from_bytes(
+                ForeignAllocation {
                     guard,
-                    AllocationOwner::untracked("borrowed buffer values"),
-                    len as u128 * size_of::<T>() as u128,
-                ),
+                    values_owner: AllocationOwner::untracked("borrowed buffer values"),
+                    bytes: len as u128 * size_of::<T>() as u128,
+                },
                 "borrowed buffer owner",
             )),
             UNKNOWN,
@@ -281,7 +269,7 @@ impl<T: Element> Buffer<T> {
     #[doc(hidden)]
     #[inline]
     pub fn is_borrowed(&self) -> bool {
-        matches!(self.owner, Owner::Foreign(_))
+        matches!(self.owner, Owner::Foreign(_) | Owner::Slab(_))
     }
 
     /// Whether this buffer owns or guards immutable Rust memory whose facts may be cached.
@@ -295,7 +283,15 @@ impl<T: Element> Buffer<T> {
     pub(crate) fn allocated_bytes(&self) -> u128 {
         let cap = match &self.owner {
             Owner::Shared(_) => self.capacity(),
-            Owner::Foreign(owner) => return owner.bytes(),
+            Owner::Foreign(owner) => return owner.bytes,
+            Owner::Slab(slab) => {
+                let owner_bytes = slab.values_owner.bytes();
+                return if owner_bytes != 0 {
+                    owner_bytes
+                } else {
+                    (slab.values.capacity() as u128).saturating_mul(std::mem::size_of::<T>() as u128)
+                };
+            }
         };
         (cap as u128).saturating_mul(std::mem::size_of::<T>() as u128)
     }
@@ -352,11 +348,11 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
             ptr,
             len,
             Owner::Foreign(AdmittedArc::new_untracked(
-                ForeignAllocation::from_bytes(
-                    owner,
-                    AllocationOwner::untracked("borrowed buffer values"),
+                ForeignAllocation {
+                    guard: owner,
+                    values_owner: AllocationOwner::untracked("borrowed buffer values"),
                     bytes,
-                ),
+                },
                 "borrowed buffer owner",
             )),
             IMMUTABLE_UNKNOWN,
@@ -424,7 +420,8 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
     pub fn keepalive(&self) -> Arc<dyn Any + Send + Sync> {
         match &self.owner {
             Owner::Shared(alloc) => alloc.keepalive(self.len),
-            Owner::Foreign(guard) => guard.keepalive(),
+            Owner::Foreign(guard) => Arc::new(guard.clone()) as Arc<dyn Any + Send + Sync>,
+            Owner::Slab(slab) => Arc::new(slab.clone()) as Arc<dyn Any + Send + Sync>,
         }
     }
 }
@@ -832,6 +829,7 @@ impl<T: Element + Clone> Clone for Buffer<T> {
         let owner = match &self.owner {
             Owner::Shared(alloc) => Owner::Shared(alloc.share(self.len)),
             Owner::Foreign(guard) => Owner::Foreign(guard.clone()),
+            Owner::Slab(slab) => Owner::Slab(slab.clone()),
         };
         Buffer {
             ptr: self.ptr,

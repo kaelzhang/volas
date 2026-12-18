@@ -27,9 +27,9 @@ def test_frame_missing_fill_shares_columns_under_the_cap(host_cap_library):
         batch = pa.record_batch({"f": pa.array(floats, mask=float_mask), "i": pa.array(ints, mask=mask)})
         source_reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
         bitmap_bytes = ((n + 63) // 64) * 8
-        probe_mask = np.array([True, False], dtype=np.bool_)
+        probe_mask = np.array([False, True], dtype=np.bool_)
         probe_batch = pa.record_batch({
-            "f": pa.array(np.array([np.nan, 1.0], dtype=np.float64), mask=probe_mask),
+            "f": pa.array(np.array([1.0, np.nan], dtype=np.float64), mask=probe_mask),
             "i": pa.array(np.array([0, 1], dtype=np.int32), mask=probe_mask),
         })
         overhead = _find_exact_cap(

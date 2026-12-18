@@ -29,10 +29,11 @@ impl PySeries {
             let mut budget = MemoryBudget::host_default();
             let mut scope = budget.scope();
             let col = self.inner.data();
-            let positions = col.unique_indices_in_budget(&scope).map_err(pyerr)?;
-            fund_positions(&positions, "unique value positions", &mut scope)?;
+            let raw_positions = col.unique_indices_in_budget(&scope).map_err(pyerr)?;
+            let positions = fund_positions(&raw_positions, "unique value positions", &scope)?;
+            drop(raw_positions);
             let data = crate::series_support::optional_gather_column_in(
-                col, positions.iter().copied().map(Some), "unique values", &mut scope,
+                col, positions.as_slice().iter().copied().map(Some), "unique values", &mut scope,
             ).map_err(pyerr)?;
             scope.commit();
             Ok(PySeries {
@@ -60,7 +61,8 @@ impl PySeries {
             let mut budget = MemoryBudget::host_default();
             let order = {
                 let mut scope = budget.scope();
-                self.inner.data().argsort_in_budget(options, &mut scope).map_err(pyerr)?
+                let raw = self.inner.data().argsort_in_budget(options, &mut scope).map_err(pyerr)?;
+                fund_positions(&raw, "sort positions", &scope)?
             };
             select_series_in(&self.inner, RowSel::Positions(order), &mut budget)
         })

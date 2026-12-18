@@ -137,9 +137,99 @@ impl ValidatedSlice<'_> {
         };
         Ok(Index::from_validated(name, ValidatedLabels { kind, order: self.order }))
     }
+
+    pub(super) fn to_index_in_batch(
+        &self,
+        name: Option<String>,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Index> {
+        let kind = match &self.labels {
+            Labels::Range { labels, positional: true, .. } => {
+                let (start, _, len) = labels.parts();
+                IndexKind::Range { start, len }
+            }
+            Labels::Range { labels, positional: false, .. } => IndexKind::IntRange(*labels),
+            Labels::Int64(v) => {
+                let mut out = batch.take_vec::<i64>(v.len(), "integer index labels")?;
+                if !v.is_empty() {
+                    out.resize_within_capacity(v.len(), 0);
+                    out.as_mut_slice().copy_from_slice(v);
+                }
+                IndexKind::Int64(batch.take_buffer(out)?)
+            }
+            Labels::Datetime(v, tz) => {
+                let mut out = batch.take_vec::<i64>(v.len(), "datetime index labels")?;
+                if !v.is_empty() {
+                    out.resize_within_capacity(v.len(), 0);
+                    out.as_mut_slice().copy_from_slice(v);
+                }
+                IndexKind::Datetime(batch.take_buffer(out)?, (*tz).clone())
+            }
+            Labels::Str(v) => {
+                let count = v
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(|| crate::materialization::capacity_overflow("string index labels"))?;
+                let mut offsets = batch.take_vec::<i64>(count, "string index labels")?;
+                offsets.push_reserved(0);
+                let mut data = batch.take_vec::<u8>(v.byte_len(), "string index labels")?;
+                for cell in v.iter() {
+                    let prev = data.len();
+                    data.resize_within_capacity(prev + cell.len(), 0);
+                    data.as_mut_slice()[prev..].copy_from_slice(cell.as_bytes());
+                    let offset = i64::try_from(data.len())
+                        .map_err(|_| crate::materialization::capacity_overflow("string index labels"))?;
+                    offsets.push_reserved(offset);
+                }
+                IndexKind::Str(StrBuffer::from_admitted_parts_in_batch(offsets, data, batch)?)
+            }
+        };
+        Ok(Index::from_validated(name, ValidatedLabels { kind, order: self.order }))
+    }
 }
 
 impl Index {
+    pub(crate) fn slice_batch_bytes(&self, start: usize, end: usize) -> u128 {
+        let start = start.min(self.len());
+        let end = end.max(start).min(self.len());
+        let len = end - start;
+        match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
+            IndexKind::Int64(_) | IndexKind::Datetime(_, _) => {
+                crate::materialization::buffer_bytes::<i64>(len)
+            }
+            IndexKind::Str(v) => {
+                let payload = v.slice_payload_bytes(start, end) as usize;
+                crate::materialization::utf8_buffer_bytes(len, payload)
+            }
+        }
+    }
+
+    pub(crate) fn try_slice_in_batch(
+        &self,
+        start: usize,
+        end: usize,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Index> {
+        self.validated_slice(start, end)
+            .to_index_in_batch(self.name.clone(), batch)
+            .map_err(|error| {
+                index_reservation_error(
+                    error,
+                    end.min(self.len()).saturating_sub(start),
+                    self.growth_role(),
+                )
+            })
+    }
+
+    pub(crate) fn slice_in_batch(
+        &self,
+        start: usize,
+        end: usize,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Index> {
+        self.try_slice_in_batch(start, end, batch)
+    }
     pub(crate) fn try_slice_workspace(
         &self,
         start: usize,
@@ -181,7 +271,7 @@ impl Index {
     /// Fallible `[start, end)` slice admitted against host physical memory.
     #[doc(hidden)]
     pub fn try_slice(&self, start: usize, end: usize) -> Result<Index> {
-        self.try_slice_in_budget(start, end, &mut crate::MemoryBudget::host_default())
+        self.try_slice_in_budget(start, end, &mut crate::MemoryBudget::ephemeral_host())
     }
 
     pub(super) fn validated_slice(&self, start: usize, end: usize) -> ValidatedSlice<'_> {

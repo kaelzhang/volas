@@ -256,12 +256,8 @@ fn mixed_ordinary_and_spill_allocation_rolls_back_atomically_on_budget_cap() {
     prices.push(2.0_f64.powi(-1000));
     let input = Column::f64(prices.clone());
 
-    let owner_bytes = {
-        let p = MemoryBudget::host_default();
-        let _sb = p.workspace("probe").admit_wide_spill().unwrap();
-        p.committed()
-    };
-    let tight_cap = (prices.len() * size_of::<f64>()) as u128 + owner_bytes;
+    use volas_core::materialization::{vec_bytes, wide_spill_bytes};
+    let tight_cap = vec_bytes::<f64>(prices.len()) + wide_spill_bytes();
     let mut tight = MemoryBudget::with_cap(Some(tight_cap as u64));
     let err = codec.column(&[&input], volas_core::PhysicalRow(0), &mut tight).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");

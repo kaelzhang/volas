@@ -8,7 +8,8 @@ use arrow_data::ArrayData;
 use arrow_schema::{DataType, TimeUnit};
 use volas_core::materialization::{capacity_overflow, AdmittedVec, AdmittedWorkspace};
 use volas_core::{
-    datetime, Buffer, Column, DType, FloatNaNMode, Result, StrBuffer, Validity, VolasError,
+    datetime, AdmittedValidityBuilder, Buffer, Column, DType, FloatNaNMode, Result, StrBuffer,
+    Validity, VolasError,
 };
 use volas_numeric::decimal;
 
@@ -402,10 +403,10 @@ impl Owned {
         data_bytes.saturating_add(mask_bytes)
     }
 
-    pub(crate) fn allocate(
+    pub(crate) fn allocate<'a>(
         self,
-        workspace: &AdmittedWorkspace,
-    ) -> Result<Writer> {
+        workspace: &'a AdmittedWorkspace,
+    ) -> Result<Writer<'a>> {
         let rows = self.rows;
         let total_bytes = self.storage_bytes();
         if total_bytes > 0 {
@@ -446,7 +447,7 @@ impl Owned {
             }
         };
         let validity = if self.mask {
-            Some(FundedValidity::new(rows, workspace)?)
+            Some(AdmittedValidityBuilder::new(rows, workspace)?)
         } else {
             None
         };
@@ -489,41 +490,6 @@ fn string_bytes<O: OffsetSizeTrait>(src: &Imported) -> Result<u128> {
         .sum())
 }
 
-pub(crate) struct FundedValidity {
-    words: AdmittedVec<u64>,
-    len: usize,
-    written: usize,
-}
-
-impl FundedValidity {
-    pub(crate) fn new(rows: usize, workspace: &AdmittedWorkspace) -> Result<Self> {
-        let word_count = rows.div_ceil(64);
-        let ws = workspace.with_role("validity words");
-        let mut words = ws.vec::<u64>(word_count)?;
-        for _ in 0..word_count {
-            words.try_push(0, &ws)?;
-        }
-        Ok(Self { words, len: rows, written: 0 })
-    }
-
-    pub(crate) fn extend(&mut self, valid: impl IntoIterator<Item = bool>) {
-        let words = self.words.as_mut_slice();
-        for is_valid in valid {
-            if self.written >= self.len {
-                break;
-            }
-            if is_valid {
-                words[self.written / 64] |= 1u64 << (self.written % 64);
-            }
-            self.written += 1;
-        }
-    }
-
-    pub(crate) fn finish(self, workspace: &AdmittedWorkspace) -> Result<Validity> {
-        Validity::from_admitted_words(self.words, self.len, workspace)
-    }
-}
-
 enum Values {
     F64(AdmittedVec<f64>),
     Null(AdmittedVec<f64>),
@@ -541,13 +507,13 @@ enum Values {
     },
 }
 
-pub(crate) struct Writer {
+pub(crate) struct Writer<'a> {
     values: Values,
-    validity: Option<FundedValidity>,
+    validity: Option<AdmittedValidityBuilder<'a>>,
     mode: FloatNaNMode,
 }
 
-impl Writer {
+impl Writer<'_> {
     pub(crate) fn copy(&mut self, src: &ArrayRef, workspace: &AdmittedWorkspace) -> Result<()> {
         macro_rules! native {
             ($out:ident, $ty:ty, $n:literal, $decode:expr, $zero:expr) => {{
@@ -601,14 +567,14 @@ impl Writer {
             }
         }
         if let Some(validity) = &mut self.validity {
-            validity.extend((0..src.len()).map(|i| present(src, i, self.mode)));
+            validity.extend((0..src.len()).map(|i| present(src, i, self.mode)))?;
         }
         Ok(())
     }
 
     pub(crate) fn finish(self, workspace: &AdmittedWorkspace) -> volas_core::Result<Column> {
         let validity = match self.validity {
-            Some(builder) => builder.finish(workspace)?,
+            Some(builder) => builder.finish()?,
             None => Validity::dense(),
         };
         // Values and validity always advance by the same number of rows, from one plan.

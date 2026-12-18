@@ -46,7 +46,7 @@ impl Column {
     /// Number of distinct present values (pandas `nunique`, `dropna=True`).
     #[doc(hidden)]
     pub fn nunique(&self) -> Result<usize> {
-        self.nunique_in_budget(&crate::MemoryBudget::host_default())
+        self.nunique_in_budget(&crate::MemoryBudget::ephemeral_host())
     }
 
     /// Number of distinct present values bounded by `budget`.
@@ -64,7 +64,7 @@ impl Column {
     /// indices yields the distinct values with a single `NA` where present.
     #[doc(hidden)]
     pub fn unique_indices(&self) -> Result<Vec<usize>> {
-        self.unique_indices_in_budget(&crate::MemoryBudget::host_default())
+        self.unique_indices_in_budget(&crate::MemoryBudget::ephemeral_host())
     }
 
     /// First-appearance indices bounded by `budget`.
@@ -275,7 +275,7 @@ impl Column {
     /// Stably order positions with independently placed NA and NaN groups.
     #[doc(hidden)]
     pub fn argsort(&self, options: SortOptions) -> Result<Vec<usize>> {
-        self.argsort_in_budget(options, &mut crate::MemoryBudget::host_default())
+        self.argsort_in_budget(options, &mut crate::MemoryBudget::ephemeral_host())
     }
 
     /// Stable sort positions admitted against `budget`.
@@ -377,23 +377,30 @@ impl Column {
         method: stats::RankMethod,
         ascending: bool,
         pct: bool,
+        scope: &mut crate::BudgetScope<'_>,
     ) -> Result<Column> {
-        let mut ranks = stats::rank_by(
-            self.len(),
+        let n = self.len();
+        let peak = crate::materialization::vec_bytes::<usize>(n)
+            .saturating_add(crate::materialization::buffer_bytes::<f64>(n));
+        let mut batch = scope.workspace("rank values").admit_batch(n, peak)?;
+        let mut ranks = stats::rank_by_in_batch(
+            n,
             |i| self.is_valid_in_bounds(i) && !self.valid_float_at(i).is_some_and(f64::is_nan),
             |a, b| self.cmp_at(a, b),
             method,
             ascending,
             pct,
+            &mut batch,
+            scope,
         )?;
         if self.dtype().is_float() {
-            for (row, rank) in ranks.iter_mut().enumerate() {
+            for (row, rank) in ranks.as_mut_slice().iter_mut().enumerate() {
                 if let Some(value) = self.valid_float_at(row).filter(|value| value.is_nan()) {
                     *rank = value;
                 }
             }
         }
-        Column::f64_with(ranks, self.validity.clone())
+        Column::from_f64_buffer(batch.take_buffer(ranks)?, self.validity.clone())
     }
 
     /// Equality for change detection: present floats must have identical bits

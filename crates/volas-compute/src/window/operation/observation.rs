@@ -83,7 +83,7 @@ impl WindowRequest {
         self.validate_parameters()?;
         self.validate_operand_shapes(source, other)?;
         self.require_observation_trailing(other.is_some())?;
-        let floor = self.retained_output_bytes(source);
+        let floor = self.retained_floor_bytes(source);
         if floor > budget.remaining() {
             let scope = budget.scope();
             let workspace = scope.workspace("windowed column bytes");

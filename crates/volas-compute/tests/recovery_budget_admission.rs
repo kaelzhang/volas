@@ -1,7 +1,7 @@
 use volas_compute::{
     IndicatorCodec, IndicatorKernel, indicators as prod, metadata::LinregLine,
 };
-use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
+use volas_core::materialization::{buffer_bytes, vec_bytes, AdmittedWorkspace, MemoryBudget};
 use volas_core::{Column, NanPolicy, ReductionOptions, VolasError};
 use volas_compute::indicators::{IchimokuLine, MikeLine};
 use volas_compute::window::{WindowMetric, WindowRequest};
@@ -160,9 +160,12 @@ fn rvi_batch_and_resume_recovery_respect_tight_budget() {
 #[test]
 fn iii_batch_recovery_respects_tight_budget() {
     let ord = [col(&[2.0; 2]), col(&[1.0; 2]), col(&[1.5; 2]), col(&[10.0; 2])];
-    let cap = min_working_cap(|c| {
-        prod::iii(&ord[0], &ord[1], &ord[2], &ord[3], 0, prop_options(), &mut MemoryBudget::with_cap(Some(c))).is_ok()
-    });
+    let cap = buffer_bytes::<f64>(2) as u64;
+    assert!(prod::iii(&ord[0], &ord[1], &ord[2], &ord[3], 0, prop_options(), &mut MemoryBudget::with_cap(Some(cap))).is_ok());
+    assert!(matches!(
+        prod::iii(&ord[0], &ord[1], &ord[2], &ord[3], 0, prop_options(), &mut MemoryBudget::with_cap(Some(cap - 1))),
+        Err(VolasError::Memory(_))
+    ));
     let high = 2.0_f64.powi(400);
     let close = [2.0_f64.powi(-700), 3.0 * 2.0_f64.powi(-675)];
     let (hc, lc, cc, vc) = (col(&[high; 2]), col(&[-high; 2]), col(&close), col(&[high; 2]));
@@ -272,7 +275,7 @@ fn mike_and_ichimoku_senkou_enforce_workspace_budget() {
     let options = IndicatorOptions::default();
 
     for line in [MikeLine::WeakR, MikeLine::MidR, MikeLine::StrongR] {
-        let mut tight = MemoryBudget::with_cap(Some((n * 8) as u64));
+        let mut tight = MemoryBudget::with_cap(Some(vec_bytes::<f64>(n) as u64));
         let err = prod::mike(&high, &low, &close, 5, line, 0, options, &mut tight).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "mike {line:?}: expected Memory error, got {err:?}");
         assert_eq!(tight.committed(), 0);
@@ -283,7 +286,7 @@ fn mike_and_ichimoku_senkou_enforce_workspace_budget() {
     }
 
     for line in [IchimokuLine::SenkouA, IchimokuLine::SenkouB] {
-        let mut tight = MemoryBudget::with_cap(Some((n * 8) as u64));
+        let mut tight = MemoryBudget::with_cap(Some(vec_bytes::<f64>(n) as u64));
         let err = prod::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, &mut tight).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "ichimoku {line:?}: expected Memory error, got {err:?}");
         assert_eq!(tight.committed(), 0);

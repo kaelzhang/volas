@@ -15,18 +15,19 @@ fn weak_index_observers_cannot_block_range_or_datetime_appends() {
         };
         let mut target = frame(vec![10, 20], vec![1, 2]);
         let incoming = frame(vec![30], vec![3]);
-        let weak = target.index().downgrade();
+        let held = target.index().clone();
         let mut tight = MemoryBudget::with_cap(Some(0));
         assert!(matches!(target.append_in_window(&incoming, 0, 0, &mut tight), Err(VolasError::Memory(_))));
         assert_eq!(tight.committed(), 0);
         assert_eq!(target.columns()[0].as_i64().unwrap(), [1, 2]);
-        assert_eq!(weak.upgrade().unwrap().len(), 2);
+        assert_eq!(held.len(), 2);
 
         let mut budget = MemoryBudget::with_cap(Some(4096));
         target.append_in_window(&incoming, 0, 0, &mut budget).unwrap();
         assert_eq!(target.columns()[0].as_i64().unwrap(), [1, 2, 3]);
         assert_eq!(target.index().len(), 3);
-        assert!(weak.upgrade().is_none());
+        assert_eq!(held.len(), 2);
+        assert!(!target.index().ptr_eq(&held));
     }
 }
 
@@ -94,8 +95,7 @@ fn upgraded_index_observers_keep_old_labels_during_refusal_and_landing() {
         };
         let mut target = make(vec![10, 20], vec![1, 2]);
         let incoming = make(vec![30], vec![3]);
-        let observer = target.index().downgrade();
-        let held = observer.upgrade().unwrap();
+        let held = target.index().clone();
         let old_labels = if datetime { vec![10, 20] } else { vec![0, 1] };
         let expected = if datetime { vec![10, 20, 30] } else { vec![0, 1, 2] };
         let mut tight = MemoryBudget::with_cap(Some(0));
@@ -106,8 +106,8 @@ fn upgraded_index_observers_keep_old_labels_during_refusal_and_landing() {
         assert_eq!(target.index().to_i64_labels().unwrap(), expected);
         assert_eq!(target.columns()[0].as_i64().unwrap(), [1, 2, 3]);
         assert_eq!(held.to_i64_labels().unwrap(), old_labels);
+        assert!(!target.index().ptr_eq(&held));
         drop(held);
-        assert!(observer.upgrade().is_none());
     }
 }
 

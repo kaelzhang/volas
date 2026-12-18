@@ -23,7 +23,7 @@ from pathlib import Path
 import volas
 
 ROOT = Path(__file__).resolve().parent.parent
-SPEC_RS = ROOT / "crates/volas-directive/src/spec/validation.rs"
+SPEC_RS = ROOT / "crates/volas-directive/src/spec/table.rs"
 CANDLES_RS = ROOT / "crates/volas-compute/src/raw/indicators/candles/mod.rs"
 README = ROOT / "README.md"
 README_ZH = ROOT / "README.zh-CN.md"
@@ -44,6 +44,25 @@ SUB_TOKENS = [
 ]
 
 
+def _command_names(path: Path) -> list[str]:
+    """The deduplicated command names declared in `macro_rules! command_outputs`."""
+    src = path.read_text()
+    m = re.search(r"macro_rules!\s+command_outputs\s*\{(.*?)\n\}", src, re.S)
+    if not m:
+        sys.exit(f"error: could not find macro_rules! command_outputs in {path}")
+    arms = re.findall(r'^\s*\(((?:"[^"]+"\s*(?:\|\s*)?)+),\s*&\[', m.group(1), re.M)
+    if not arms:
+        sys.exit(f"error: could not parse command_outputs entries in {path}")
+    seen: set[str] = set()
+    names: list[str] = []
+    for arm in arms:
+        for lit in re.findall(r'"([^"]+)"', arm):
+            if lit not in seen:
+                seen.add(lit)
+                names.append(lit)
+    return names
+
+
 def _const_names(path: Path, const: str) -> list[str]:
     """The string literals of a `pub const <const>: &[&str] = &[ ... ];` block."""
     src = path.read_text()
@@ -62,7 +81,7 @@ def _canonical(form: str) -> str | None:
 
 
 def count() -> dict:
-    commands = _const_names(SPEC_RS, "COMMANDS")
+    commands = _command_names(SPEC_RS)
     patterns = _const_names(CANDLES_RS, "CANDLE_PATTERNS")
 
     mains: set[str] = set()

@@ -308,7 +308,7 @@ pub fn repeat(
     let scope = budget.scope();
     let workspace = scope.workspace("repeat output");
     let mut values = workspace.vec(rows)?;
-    let mut validity = crate::buf::AdmittedValidity::new(rows, &workspace)?;
+    let mut validity = volas_core::AdmittedValidityBuilder::new(rows, &workspace)?;
 
     let (mut observed, mut last_false, mut last_unknown) = (0usize, None, None);
     for row in 0..rows {
@@ -320,9 +320,9 @@ pub fn repeat(
             data.truth_at(row),
         );
         values.try_push(out.unwrap_or(false), &workspace)?;
-        validity.push(out.is_some());
+        validity.push(out.is_some())?;
     }
-    let validity = validity.finish(&workspace)?;
+    let validity = validity.finish()?;
     let result = crate::buf::bool_column_from_admitted(values, validity, &workspace)?;
     scope.commit();
     Ok(result)

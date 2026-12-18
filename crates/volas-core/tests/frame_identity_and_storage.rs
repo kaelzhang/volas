@@ -35,7 +35,7 @@ fn hashtable_bytes_and_owner_pricing_constants() {
     drop(empty_map);
     let map1 = ws.hash_map::<u64, u64>(1).unwrap();
     let bytes1 = budget.report().committed_bytes;
-    assert_eq!(bytes1, 4 * (size_of::<(u64, u64)>() as u128 + 1) + 16);
+    assert_eq!(bytes1, volas_core::materialization::hashmap_table_bytes::<u64, u64>(1));
     let map16 = ws.hash_map::<u64, u64>(16).unwrap();
     assert!(budget.report().committed_bytes > bytes1);
     drop((map1, map16));
@@ -264,13 +264,7 @@ fn wide_frame_admission_uses_bounded_stack_and_fallible_identity_workspace() {
         let frame = DataFrame::new((0..WIDTH).map(|pos| format!("c{pos}")).collect(), columns, Some(index)).unwrap();
         let before = frame.try_clone().unwrap();
         assert_eq!((frame.height(), frame.width()), (2, WIDTH));
-        let mut probe = MemoryBudget::host_default();
-        {
-            let mut scope = probe.scope();
-            frame.admit_storage_in(&mut scope).unwrap();
-            scope.commit();
-        }
-        let needed = probe.report().committed_bytes;
+        let needed = frame.admit_storage_bytes();
         assert!(needed >= expected_capacity);
         let mut tight = MemoryBudget::with_cap(Some(needed as u64 - 1));
         let refused = {
@@ -295,13 +289,7 @@ fn identity_workspace_allocator_refusal_preserves_the_frame_and_ledger() {
     ).unwrap();
     let snapshot = frame.try_clone().unwrap();
     let expected = 33 * 2 * size_of::<i64>() as u128;
-    let mut probe = MemoryBudget::host_default();
-    {
-        let mut scope = probe.scope();
-        frame.admit_storage_in(&mut scope).unwrap();
-        scope.commit();
-    }
-    let needed = probe.report().committed_bytes;
+    let needed = frame.admit_storage_bytes();
     assert!(needed >= expected);
     let mut tight = MemoryBudget::with_cap(Some(needed as u64 - 1));
     let refused = {

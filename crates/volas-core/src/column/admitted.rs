@@ -2,7 +2,7 @@
 
 use super::*;
 use super::ops::{arithmetic_dtype, ArithmeticMode, BitwisePair};
-use crate::materialization::MemoryBudget;
+use crate::materialization::{BudgetScope, MemoryBudget};
 use crate::ops::RankMethod;
 
 /// The right operand of an element-wise binary operation.
@@ -41,22 +41,17 @@ impl Operand<'_> {
 }
 
 impl Column {
-    /// Run a checked single-column operation, accounting for storage the output may
-    /// share with the right operand as well as with this column.
+    /// Run a checked single-column operation with live budget admission on `scope`,
+    /// accounting for storage the output may share with the right operand as well
+    /// as with this column.
     fn admitted_beside(
         &self,
         operand: Option<&Column>,
-        preflight: Option<(usize, u128, &'static str)>,
         budget: &mut MemoryBudget,
-        kernel: impl FnOnce(&Column) -> Result<Column>,
+        kernel: impl FnOnce(&Column, &mut BudgetScope<'_>) -> Result<Column>,
     ) -> Result<Column> {
         let mut scope = budget.scope();
-        if let Some((count, bytes, role)) = preflight {
-            if bytes > 0 {
-                drop(scope.workspace(role).reserve(count, bytes)?);
-            }
-        }
-        let out = kernel(self)?;
+        let out = kernel(self, &mut scope)?;
         if !scope.is_ephemeral() {
             out.admit_new_storage_in(self, operand, &mut scope)?;
         }
@@ -69,225 +64,15 @@ impl Column {
         budget: &mut MemoryBudget,
         kernel: impl FnOnce(&Column) -> Result<Column>,
     ) -> Result<Column> {
-        self.admitted_beside(None, None, budget, kernel)
+        self.admitted_beside(None, budget, |col, _| kernel(col))
     }
 
-    fn admitted_with_preflight(
+    fn admitted_in(
         &self,
-        preflight: Option<(usize, u128, &'static str)>,
         budget: &mut MemoryBudget,
-        kernel: impl FnOnce(&Column) -> Result<Column>,
+        kernel: impl FnOnce(&Column, &mut BudgetScope<'_>) -> Result<Column>,
     ) -> Result<Column> {
-        self.admitted_beside(None, preflight, budget, kernel)
-    }
-
-    fn unary_preflight(&self, op: UnaryOp) -> Result<Option<(usize, u128, &'static str)>> {
-        let rows = self.len();
-        let dtype = self.dtype();
-        match op {
-            UnaryOp::Abs => {
-                if dtype == DType::Bool {
-                    return Ok(None);
-                }
-                self.require_numeric()?;
-                let peak = selection::admitted_peak_bytes(dtype, rows, false, false, 0);
-                Ok((peak > 0).then_some((rows, peak, "column values")))
-            }
-            UnaryOp::Neg => {
-                if !matches!(dtype, DType::F64 | DType::F32 | DType::I64 | DType::I32) {
-                    return Err(VolasError::DType(format!("cannot negate a {dtype} column")));
-                }
-                let peak = selection::admitted_peak_bytes(dtype, rows, false, false, 0);
-                Ok((peak > 0).then_some((rows, peak, "column values")))
-            }
-            UnaryOp::Not => {
-                let peak = selection::admitted_peak_bytes(dtype, rows, false, false, 0);
-                Ok((peak > 0).then_some((rows, peak, "column values")))
-            }
-            UnaryOp::Round { decimals } => {
-                self.require_numeric()?;
-                if dtype == DType::Bool
-                    || (decimals >= 0 && matches!(dtype, DType::I32 | DType::I64))
-                {
-                    return Ok(None);
-                }
-                let peak = selection::admitted_peak_bytes(dtype, rows, false, false, 0);
-                Ok((peak > 0).then_some((rows, peak, "column values")))
-            }
-            UnaryOp::Clip { lower, upper } => {
-                let lower_clean = lower.filter(|b| !b.is_nan());
-                let upper_clean = upper.filter(|b| !b.is_nan());
-                let out_dtype = ClipBound::output_dtype(dtype, lower_clean, upper_clean)
-                    .ok_or_else(|| VolasError::DType(format!("cannot clip a {dtype} column")))?;
-                ClipBound::validate_interval(lower, upper)?;
-                let peak = selection::admitted_peak_bytes(out_dtype, rows, false, false, 0);
-                Ok((peak > 0).then_some((rows, peak, "column values")))
-            }
-            UnaryOp::Diff { n } => {
-                self.require_numeric()?;
-                let (missing, all_missing) = if rows == 0 {
-                    (false, false)
-                } else if !self.has_missing() {
-                    (n != 0, n.unsigned_abs() >= rows)
-                } else if n.unsigned_abs() >= rows || self.null_count() == rows {
-                    (true, true)
-                } else {
-                    (true, false)
-                };
-                let out_peak = selection::admitted_peak_bytes(dtype, rows, missing, all_missing, 0);
-                // Integer diff builds a shifted column first, then subtracts.
-                let extra = if matches!(dtype, DType::I32 | DType::I64) {
-                    selection::admitted_peak_bytes(
-                        dtype,
-                        rows,
-                        n != 0 || self.has_missing(),
-                        n.unsigned_abs() >= rows || self.null_count() == rows,
-                        0,
-                    )
-                } else {
-                    0
-                };
-                let peak = out_peak.saturating_add(extra);
-                Ok((peak > 0).then_some((rows, peak, "column values")))
-            }
-            UnaryOp::Shift { n } => {
-                if rows == 0 {
-                    return Ok(None);
-                }
-                let (missing, all_missing, payload) = match &self.data {
-                    ColumnValues::Str(v) => {
-                        let mut missing = false;
-                        let mut present = false;
-                        let mut payload = 0u128;
-                        for row in 0..rows {
-                            if let Some(src) = super::shift_source(row, n, rows).filter(|&s| self.is_valid_in_bounds(s)) {
-                                present = true;
-                                payload += v.get(src).len() as u128;
-                            } else {
-                                missing = true;
-                            }
-                        }
-                        (missing, missing && !present, payload)
-                    }
-                    _ if !self.has_missing() => (n != 0, n.unsigned_abs() >= rows, 0),
-                    _ if n.unsigned_abs() >= rows || self.null_count() == rows => (true, true, 0),
-                    _ => (true, false, 0),
-                };
-                let peak = selection::admitted_peak_bytes(dtype, rows, missing, all_missing, payload);
-                Ok((peak > 0).then_some((rows, peak, "shifted values")))
-            }
-            UnaryOp::FillDir { forward } => {
-                if !self.has_missing() || rows == 0 {
-                    return Ok(None);
-                }
-                let mut missing = false;
-                let mut present = false;
-                let mut last: Option<usize> = None;
-                let mut payload = 0u128;
-                let str_buf = match &self.data {
-                    ColumnValues::Str(v) => Some(v),
-                    _ => None,
-                };
-                for k in 0..rows {
-                    let i = if forward { k } else { rows - 1 - k };
-                    if self.is_valid_in_bounds(i) {
-                        last = Some(i);
-                    }
-                    if let Some(src) = last {
-                        present = true;
-                        if let Some(v) = str_buf {
-                            payload += v.get(src).len() as u128;
-                        }
-                    } else {
-                        missing = true;
-                    }
-                }
-                let out_peak = selection::admitted_peak_bytes(dtype, rows, missing, missing && !present, payload);
-                let src_scratch = (rows as u128).saturating_mul(std::mem::size_of::<Option<usize>>() as u128);
-                let peak = out_peak.saturating_add(src_scratch);
-                Ok((peak > 0).then_some((rows, peak, "column values")))
-            }
-            UnaryOp::Rank { .. } => {
-                let out_peak = selection::admitted_peak_bytes(DType::F64, rows, false, false, 0);
-                let idx_scratch = (rows as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
-                let peak = out_peak.saturating_add(idx_scratch);
-                Ok((peak > 0).then_some((rows, peak, "rank values")))
-            }
-            UnaryOp::NaMask { .. } => {
-                let peak = selection::admitted_peak_bytes(DType::Bool, rows, false, false, 0);
-                Ok((peak > 0).then_some((rows, peak, "column values")))
-            }
-            UnaryOp::CumSum | UnaryOp::CumProd | UnaryOp::CumMax | UnaryOp::CumMin => Ok(None),
-        }
-    }
-
-    fn arith_preflight(&self, rhs: Operand<'_>, op: ArithOp, dtype: DType) -> Option<(usize, u128, &'static str)> {
-        let rows = self.len();
-        if rows == 0 {
-            return None;
-        }
-        if matches!(rhs, Operand::Cell { cell, .. } if !cell.is_valid_in_bounds(0)) {
-            let peak = selection::admitted_peak_bytes(dtype, rows, true, true, 0);
-            return (peak > 0).then_some((rows, peak, "column values"));
-        }
-        let pair = Pair::of(self, rhs);
-        let new_validity = match pair.cell {
-            None => pair.left.has_missing() && pair.right.has_missing(),
-            Some(_) => false,
-        };
-        let out_peak = selection::admitted_peak_bytes(dtype, rows, new_validity, false, 0);
-        let side_scratch = |col: &Column, is_cell: bool| -> u128 {
-            if is_cell {
-                return 0;
-            }
-            match (op, dtype) {
-                (ArithOp::Bin(_), DType::I64) if col.dtype() != DType::I64 => (rows as u128) * 8,
-                (ArithOp::Bin(_), DType::I32) if col.dtype() != DType::I32 => (rows as u128) * 4,
-                (ArithOp::FloorDiv, DType::I64 | DType::I32) if col.dtype() != DType::I64 => (rows as u128) * 8,
-                (ArithOp::Div, DType::F64) if pair.left.dtype() == DType::F32 && pair.right.dtype() == DType::F32 => 0,
-                (_, DType::F64) if col.dtype() != DType::F64 => (rows as u128) * 8,
-                _ => 0,
-            }
-        };
-        let left_scratch = side_scratch(pair.left, pair.cell == Some(super::pair::CellSide::Left));
-        let right_scratch = side_scratch(pair.right, pair.cell == Some(super::pair::CellSide::Right));
-        let peak = out_peak.saturating_add(left_scratch).saturating_add(right_scratch);
-        (peak > 0).then_some((rows, peak, "column values"))
-    }
-
-    fn compare_preflight(&self, rhs: Operand<'_>) -> Option<(usize, u128, &'static str)> {
-        let rows = self.len();
-        if rows == 0 {
-            return None;
-        }
-        let pair = Pair::of(self, rhs);
-        let new_validity = match pair.cell {
-            None => pair.left.has_missing() && pair.right.has_missing(),
-            Some(super::pair::CellSide::Left) => !pair.left.is_valid_in_bounds(0),
-            Some(super::pair::CellSide::Right) => !pair.right.is_valid_in_bounds(0),
-        };
-        let all_missing = match pair.cell {
-            Some(super::pair::CellSide::Left) => !pair.left.is_valid_in_bounds(0),
-            Some(super::pair::CellSide::Right) => !pair.right.is_valid_in_bounds(0),
-            None => false,
-        };
-        let peak = selection::admitted_peak_bytes(DType::Bool, rows, new_validity, all_missing, 0);
-        (peak > 0).then_some((rows, peak, "column values"))
-    }
-
-    fn logical_preflight(&self, rhs: Operand<'_>, pair: &BitwisePair<'_>) -> Option<(usize, u128, &'static str)> {
-        let rows = self.len();
-        if rows == 0 {
-            return None;
-        }
-        let out_dtype = pair.result_dtype();
-        let other_missing = match rhs {
-            Operand::Column(c) => c.has_missing(),
-            Operand::Cell { cell, .. } => !cell.is_valid_in_bounds(0),
-        };
-        let has_missing = self.has_missing() || other_missing;
-        let peak = selection::admitted_peak_bytes(out_dtype, rows, has_missing, false, 0);
-        (peak > 0).then_some((rows, peak, "column values"))
+        self.admitted_beside(None, budget, kernel)
     }
 
     /// The values as float64 for a float64 computation (`op` names it in the
@@ -307,52 +92,48 @@ impl Column {
     #[doc(hidden)]
     pub fn unary_in_budget(&self, op: UnaryOp, budget: &mut MemoryBudget) -> Result<Column> {
         match op {
-            UnaryOp::Abs => {
-                let pre = self.unary_preflight(op)?;
-                self.admitted_with_preflight(pre, budget, Self::abs_kernel)
-            }
-            UnaryOp::Neg => {
-                let pre = self.unary_preflight(op)?;
-                self.admitted_with_preflight(pre, budget, Self::neg_kernel)
-            }
+            UnaryOp::Abs => self.admitted_in(budget, Self::abs_kernel),
+            UnaryOp::Neg => self.admitted_in(budget, Self::neg_kernel),
             UnaryOp::Not => {
                 let operand = self.checked_bitwise_operand()?;
-                let pre = self.unary_preflight(op)?;
-                self.admitted_with_preflight(pre, budget, |_| Self::not_kernel(operand))
+                self.admitted_in(budget, |_, scope| Self::not_kernel(operand, scope))
             }
             UnaryOp::Round { decimals } => {
-                let pre = self.unary_preflight(op)?;
-                self.admitted_with_preflight(pre, budget, |col| col.round_kernel(decimals))
+                self.admitted_in(budget, |col, scope| col.round_kernel(decimals, scope))
             }
             UnaryOp::CumSum | UnaryOp::CumProd | UnaryOp::CumMax | UnaryOp::CumMin => {
                 self.cumulative_unary_in_budget(op, budget)
             }
             UnaryOp::Clip { lower, upper } => {
-                let pre = self.unary_preflight(op)?;
-                self.admitted_with_preflight(pre, budget, |col| col.clip_kernel(lower, upper))
+                self.admitted_in(budget, |col, scope| col.clip_kernel(lower, upper, scope))
             }
             UnaryOp::Diff { n } => {
-                let pre = self.unary_preflight(op)?;
-                self.admitted_with_preflight(pre, budget, |col| col.diff_kernel(n))
+                self.admitted_in(budget, |col, scope| col.diff_kernel(n, scope))
             }
             UnaryOp::Shift { n } => {
-                let pre = self.unary_preflight(op)?;
-                self.admitted_with_preflight(pre, budget, |col| col.shift_kernel(n))
+                self.admitted_in(budget, |col, scope| col.shift_kernel(n, scope))
             }
             UnaryOp::FillDir { forward } => {
-                let pre = self.unary_preflight(op)?;
-                self.admitted_with_preflight(pre, budget, |col| col.fill_dir_kernel(forward))
+                self.admitted_in(budget, |col, scope| col.fill_dir_kernel(forward, scope))
             }
             UnaryOp::Rank { method, ascending, pct } => {
-                let pre = self.unary_preflight(op)?;
-                self.admitted_with_preflight(pre, budget, |col| col.rank_kernel(method, ascending, pct))
+                self.admitted_in(budget, |col, scope| col.rank_kernel(method, ascending, pct, scope))
             }
-            UnaryOp::NaMask { present } => {
-                let pre = self.unary_preflight(op)?;
-                self.admitted_with_preflight(pre, budget, |col| {
-                    Ok(Column::bool(stats::collect_rows((0..col.len()).map(|i| col.is_valid_in_bounds(i) == present))?))
+            UnaryOp::NaMask { present } => self.admitted_in(budget, |col, scope| {
+                let ws = scope.workspace("column values");
+                let mut batch = ws.admit_batch(
+                    col.len(),
+                    crate::materialization::buffer_bytes::<bool>(col.len()),
+                )?;
+                let values = stats::collect_rows_in_batch(
+                    (0..col.len()).map(|i| col.is_valid_in_bounds(i) == present),
+                    &mut batch,
+                )?;
+                Ok(Column {
+                    data: ColumnValues::Bool(batch.take_buffer(values)?),
+                    validity: Validity::dense(),
                 })
-            }
+            }),
         }
     }
 
@@ -376,13 +157,13 @@ impl Column {
         let zero_divisor = op == ArithOp::FloorDiv
             && matches!(dtype, DType::I32 | DType::I64)
             && pair.zero_divisor();
-        let out_dtype = if zero_divisor { DType::F64 } else { dtype };
-        let pre = self.arith_preflight(rhs, op, out_dtype);
         let operand = match rhs {
             Operand::Column(column) => Some(column),
             Operand::Cell { .. } => None,
         };
-        self.admitted_beside(operand, pre, budget, |col| col.arith_kernel(rhs, op, zero_divisor))
+        self.admitted_beside(operand, budget, |col, scope| {
+            col.arith_kernel(rhs, op, zero_divisor, scope)
+        })
     }
 
     /// Compare matching cells, admitting the Boolean output and its validity.
@@ -391,8 +172,9 @@ impl Column {
         rhs.require_rows(self.len())?;
         let pair = Pair::of(self, rhs);
         pair.check_comparable()?;
-        let pre = self.compare_preflight(rhs);
-        self.admitted_beside(Some(pair.right), pre, budget, |column| column.compare_kernel(rhs, op))
+        self.admitted_beside(Some(pair.right), budget, |column, scope| {
+            column.compare_kernel(rhs, op, scope)
+        })
     }
 
     /// Bitwise operations with `rhs` after admitting the typed result against `budget`.
@@ -406,9 +188,8 @@ impl Column {
             Operand::Cell { cell, .. } => Some(cell),
         };
         let pair = BitwisePair::checked(self, right)?;
-        let pre = self.logical_preflight(rhs, &pair);
         let scalar = matches!(rhs, Operand::Cell { .. });
-        self.admitted_with_preflight(pre, budget, |col| pair.apply(op, col.len(), scalar))
+        self.admitted_in(budget, |col, scope| pair.apply(op, col.len(), scalar, scope))
     }
 
     /// Binary `+ - *` against `rhs`, dtype-preserving via [`binary_supertype`]

@@ -45,7 +45,11 @@ impl F64Export for CollectF64 {
     type Output = Result<Vec<f64>>;
 
     fn write(self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output {
-        stats::collect_rows(values)
+        let mut budget = MemoryBudget::ephemeral_host();
+        let mut scope = budget.scope();
+        let out = stats::collect_rows(values, &mut scope)?;
+        scope.commit();
+        Ok(out.into_parts().0)
     }
 
     fn try_write(self, values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Self::Output> {

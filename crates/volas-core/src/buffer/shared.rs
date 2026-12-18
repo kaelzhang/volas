@@ -39,7 +39,7 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::AtomicUsize;
 
 /// A heap block of `cap` values of `T` taken from a `Vec`, shared by views.
-pub(super) struct Allocation<T> {
+pub(super) struct Allocation<T: Copy> {
     ptr: NonNull<T>,
     cap: usize,
     pub(super) values_owner: AllocationOwner,
@@ -49,12 +49,12 @@ pub(super) struct Allocation<T> {
     published: AtomicUsize,
 }
 
-// SAFETY: the block is plain `T` values; views read disjointly from the one writer
-// of any byte (module docs), and the two facts are atomics.
-unsafe impl<T: Send + Sync> Send for Allocation<T> {}
-unsafe impl<T: Send + Sync> Sync for Allocation<T> {}
+// SAFETY: the block is plain `Copy` `T` values; views read disjointly from the
+// one writer of any byte (module docs), and the two facts are atomics.
+unsafe impl<T: Copy + Send + Sync> Send for Allocation<T> {}
+unsafe impl<T: Copy + Send + Sync> Sync for Allocation<T> {}
 
-impl<T> Allocation<T> {
+impl<T: Copy> Allocation<T> {
     /// Take over `values`' heap block; its `len` rows are the first view's.
     pub(super) fn new(values: Vec<T>) -> Self {
         let mut values = ManuallyDrop::new(values);
@@ -94,22 +94,23 @@ impl<T> Allocation<T> {
     }
 }
 
-impl<T> Drop for Allocation<T> {
+impl<T: Copy> Drop for Allocation<T> {
     fn drop(&mut self) {
-        // SAFETY: `ptr` / `cap` came from a `Vec<T>`; elements are `Copy` data
-        // (`Element`), so none needs dropping and length 0 frees the block.
+        // SAFETY: `ptr` / `cap` came from a `Vec<T>`; `T: Copy` guarantees no
+        // element drop glue, so length 0 frees the backing block safely.
         drop(unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), 0, self.cap) });
     }
 }
 
 /// Shared handle to a volas-owned `Allocation<T>` backed by [`AdmittedArc`].
-pub(super) struct SharedAllocation<T>(Option<AdmittedArc<Allocation<T>>>);
+pub(super) struct SharedAllocation<T: Copy>(Option<AdmittedArc<Allocation<T>>>);
 
 impl<T: Element> Buffer<T> {
-    pub(crate) const VEC_OWNER_BYTES: usize = SharedAllocation::<T>::VEC_OWNER_BYTES;
+    /// Exact byte cost of the shared owner control block wrapping a `Buffer<T>`'s vector.
+    pub const VEC_OWNER_BYTES: usize = SharedAllocation::<T>::VEC_OWNER_BYTES;
 }
 
-impl<T> SharedAllocation<T> {
+impl<T: Copy> SharedAllocation<T> {
     pub(super) const VEC_OWNER_BYTES: usize = AdmittedArc::<Allocation<T>>::allocation_bytes() as usize;
 
     #[inline]
@@ -167,7 +168,7 @@ impl<T> SharedAllocation<T> {
         match &self.0 {
             Some(arc) => {
                 arc.publish(len);
-                arc.keepalive()
+                Arc::new(arc.clone()) as Arc<dyn Any + Send + Sync>
             }
             None => Arc::new(()),
         }
@@ -199,18 +200,18 @@ impl<T> SharedAllocation<T> {
     }
 }
 
-impl<T> Owner<T> {
+impl<T: Copy> Owner<T> {
     pub(super) fn allocation(&self) -> Option<&Allocation<T>> {
         match self {
             Owner::Shared(alloc) => alloc.header(),
-            Owner::Foreign(_) => None,
+            Owner::Foreign(_) | Owner::Slab(_) => None,
         }
     }
 
     fn is_sole_vec_owner(&self) -> bool {
         match self {
             Owner::Shared(alloc) => alloc.is_sole_vec_owner(),
-            Owner::Foreign(_) => false,
+            Owner::Foreign(_) | Owner::Slab(_) => false,
         }
     }
 }
@@ -307,7 +308,7 @@ impl<T: Element> Buffer<T> {
     pub(crate) fn capacity(&self) -> usize {
         match &self.owner {
             Owner::Shared(shared) => shared.capacity().unwrap_or(self.len),
-            Owner::Foreign(_) => self.len,
+            Owner::Foreign(_) | Owner::Slab(_) => self.len,
         }
     }
 
@@ -359,7 +360,7 @@ impl<T: Element> Buffer<T> {
                     .header()
                     .is_none_or(|alloc| from >= alloc.published.load(Ordering::Relaxed))
             }
-            Owner::Foreign(_) => false,
+            Owner::Foreign(_) | Owner::Slab(_) => false,
         }
     }
 

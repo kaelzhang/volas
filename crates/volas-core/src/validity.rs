@@ -52,13 +52,8 @@ pub struct Bitmap {
 impl Clone for Bitmap {
     fn clone(&self) -> Self {
         Self {
-            full: self.full.clone(),
-            last: self.last,
-            len: self.len,
-            nulls: self.nulls,
-            fact_version: self.fact_version.clone(),
-            prepared: self.prepared,
-            keep_capacity: self.keep_capacity,
+            full: self.full.clone(), last: self.last, len: self.len, nulls: self.nulls,
+            fact_version: self.fact_version.clone(), prepared: self.prepared, keep_capacity: self.keep_capacity,
         }
     }
 }
@@ -72,40 +67,22 @@ impl Bitmap {
     pub(crate) const SHARED_BYTES: usize = AdmittedArc::<Self>::allocation_bytes() as usize;
 
     pub(super) fn into_admitted_arc(
-        full: Buffer<u64>,
-        last: u64,
-        len: usize,
-        nulls: usize,
-        prepared: bool,
-        keep_capacity: bool,
-        workspace: &AdmittedWorkspace,
+        full: Buffer<u64>, last: u64, len: usize, nulls: usize,
+        prepared: bool, keep_capacity: bool, workspace: &AdmittedWorkspace,
     ) -> Result<AdmittedArc<Bitmap>> {
-        let bitmap = Bitmap {
-            full,
-            last,
-            len,
-            nulls,
-            fact_version: OnceLock::new(),
-            prepared,
-            keep_capacity,
-        };
+        let bitmap = Bitmap { full, last, len, nulls, fact_version: OnceLock::new(), prepared, keep_capacity };
         AdmittedArc::try_new(bitmap, &workspace.with_role("validity owner"))
     }
 
     pub(super) fn build_funded_arc(
-        mut flags: impl ExactSizeIterator<Item = bool>,
-        nulls: usize,
-        capacity: usize,
-        prepared: bool,
-        workspace: &AdmittedWorkspace,
+        mut flags: impl ExactSizeIterator<Item = bool>, nulls: usize,
+        capacity: usize, prepared: bool, workspace: &AdmittedWorkspace,
     ) -> Result<AdmittedArc<Bitmap>> {
         let len = flags.len();
         let words_ws = workspace.with_role("validity words");
         let mut words = words_ws.vec(capacity)?;
         for _ in 0..words_for(len) {
-            let word = flags.by_ref().take(64).enumerate().fold(0u64, |word, (bit, valid)| {
-                word | (u64::from(valid) << bit)
-            });
+            let word = flags.by_ref().take(64).enumerate().fold(0u64, |w, (b, v)| w | (u64::from(v) << b));
             words.try_push(word, &words_ws)?;
         }
         let full = Buffer::from_admitted(words, &words_ws)?;
@@ -283,6 +260,136 @@ impl ValidityBuilder {
     }
 }
 
+enum ValidityFunding<'a> {
+    Workspace(&'a AdmittedWorkspace),
+    Batch(&'a mut crate::materialization::AdmittedBatch),
+}
+
+enum AdmittedValidityState {
+    Dense,
+    Prefix { missing: usize, seen_valid: bool },
+    Packed(crate::materialization::AdmittedVec<u64>),
+}
+
+/// Budget-admitted validity mask builder with lazy `Dense` / `Prefix` / `Packed` storage.
+pub struct AdmittedValidityBuilder<'a> {
+    len: usize,
+    written: usize,
+    state: AdmittedValidityState,
+    funding: ValidityFunding<'a>,
+}
+
+impl<'a> AdmittedValidityBuilder<'a> {
+    /// Create a lazy validity builder funded from `ws`.
+    pub fn new(len: usize, ws: &'a AdmittedWorkspace) -> Result<Self> {
+        Ok(Self { len, written: 0, state: AdmittedValidityState::Dense, funding: ValidityFunding::Workspace(ws) })
+    }
+
+    pub(crate) fn from_batch(len: usize, batch: &'a mut crate::materialization::AdmittedBatch) -> Result<Self> {
+        Ok(Self { len, written: 0, state: AdmittedValidityState::Dense, funding: ValidityFunding::Batch(batch) })
+    }
+
+    fn alloc_packed(&mut self, valid_start: usize, valid_end: usize) -> Result<()> {
+        let count = words_for(self.len);
+        let mut words = match &mut self.funding {
+            ValidityFunding::Workspace(ws) => ws.with_role("validity words").vec::<u64>(count)?,
+            ValidityFunding::Batch(batch) => batch.take_vec::<u64>(count, "validity words")?,
+        };
+        words.resize_within_capacity(count, 0);
+        set_bit_range(words.as_mut_slice(), valid_start, valid_end);
+        self.state = AdmittedValidityState::Packed(words);
+        Ok(())
+    }
+
+    /// Push one validity flag (`true` = present, `false` = missing).
+    pub fn push(&mut self, valid: bool) -> Result<()> {
+        if self.written >= self.len { return Ok(()); }
+        let i = self.written;
+        match &mut self.state {
+            AdmittedValidityState::Dense if !valid => {
+                if i == 0 {
+                    self.state = AdmittedValidityState::Prefix { missing: 1, seen_valid: false };
+                } else {
+                    self.alloc_packed(0, i)?;
+                }
+            }
+            AdmittedValidityState::Dense => {}
+            AdmittedValidityState::Prefix { missing, seen_valid } => {
+                if valid {
+                    *seen_valid = true;
+                } else if !*seen_valid {
+                    *missing += 1;
+                } else {
+                    let start = *missing;
+                    self.alloc_packed(start, i)?;
+                }
+            }
+            AdmittedValidityState::Packed(words) => {
+                if valid { words.as_mut_slice()[i / 64] |= 1u64 << (i % 64); }
+            }
+        }
+        self.written = i + 1;
+        Ok(())
+    }
+
+    /// Extend the builder from an iterator of validity flags up to `len`.
+    pub fn extend(&mut self, iter: impl IntoIterator<Item = bool>) -> Result<()> {
+        for valid in iter {
+            if self.written >= self.len { break; }
+            self.push(valid)?;
+        }
+        Ok(())
+    }
+
+    /// Finish the mask. Any unwritten trailing entries are treated as missing.
+    pub fn finish(mut self) -> Result<Validity> {
+        if self.written < self.len {
+            match self.state {
+                AdmittedValidityState::Dense if self.written == 0 => return Ok(Validity::missing_prefix(self.len, self.len)),
+                AdmittedValidityState::Dense => { let end = self.written; self.alloc_packed(0, end)?; }
+                AdmittedValidityState::Prefix { seen_valid: false, .. } => return Ok(Validity::missing_prefix(self.len, self.len)),
+                AdmittedValidityState::Prefix { missing, seen_valid: true } => { let end = self.written; self.alloc_packed(missing, end)?; }
+                AdmittedValidityState::Packed(_) => {}
+            }
+        }
+        match self.state {
+            AdmittedValidityState::Dense => Ok(Validity::dense()),
+            AdmittedValidityState::Prefix { missing, .. } => Ok(Validity::missing_prefix(self.len, missing)),
+            AdmittedValidityState::Packed(mut words) => match self.funding {
+                ValidityFunding::Workspace(ws) => Validity::from_admitted_words(words, self.len, ws),
+                ValidityFunding::Batch(batch) => {
+                    if !self.len.is_multiple_of(64) {
+                        if let Some(last) = words.as_mut_slice().last_mut() { *last &= (1u64 << (self.len % 64)) - 1; }
+                    }
+                    let nulls = self.len - present_bits(words.as_slice());
+                    if nulls == 0 { return Ok(Validity::dense()); }
+                    if nulls == self.len { return Ok(Validity::missing_prefix(self.len, nulls)); }
+                    let full = batch.take_buffer(words)?;
+                    let bitmap = batch.take_arc(
+                        Bitmap { full, last: 0, len: self.len, nulls, fact_version: OnceLock::new(), prepared: false, keep_capacity: false },
+                        "validity owner",
+                    )?;
+                    Ok(Validity(ValidityStorage::Packed(bitmap)))
+                }
+            },
+        }
+    }
+}
+
+fn set_bit_range(words: &mut [u64], start: usize, end: usize) {
+    if start >= end { return; }
+    let (first, last) = (start / 64, (end - 1) / 64);
+    let start_mask = u64::MAX << (start % 64);
+    let end_mask = if end.is_multiple_of(64) { u64::MAX } else { (1u64 << (end % 64)) - 1 };
+    if first == last {
+        words[first] |= start_mask & end_mask;
+    } else {
+        words[first] |= start_mask;
+        words[first + 1..last].fill(u64::MAX);
+        words[last] |= end_mask;
+    }
+}
+
 /// An optional validity mask tracking which cells in a column are present (`true`)
 /// or missing (`false`).
 ///
@@ -311,6 +418,9 @@ fn make_mut_untracked(arc: &mut AdmittedArc<Bitmap>) -> &mut Bitmap {
 }
 
 impl Validity {
+    /// Exact byte cost of the shared owner control blocks for a materialized validity bitmap.
+    pub const OWNER_BYTES: usize = Buffer::<u64>::VEC_OWNER_BYTES + Bitmap::SHARED_BYTES;
+
     pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
         if let Some(bitmap) = self.packed() {
             bitmap.owner().admit_in(scope)?;
@@ -331,17 +441,11 @@ impl Validity {
     }
 
     fn packed(&self) -> Option<&AdmittedArc<Bitmap>> {
-        match &self.0 {
-            ValidityStorage::Packed(bitmap) => Some(bitmap),
-            _ => None,
-        }
+        match &self.0 { ValidityStorage::Packed(bitmap) => Some(bitmap), _ => None }
     }
 
     fn packed_mut(&mut self) -> Option<&mut AdmittedArc<Bitmap>> {
-        match &mut self.0 {
-            ValidityStorage::Packed(bitmap) => Some(bitmap),
-            _ => None,
-        }
+        match &mut self.0 { ValidityStorage::Packed(bitmap) => Some(bitmap), _ => None }
     }
 
     #[cfg(test)]
@@ -380,11 +484,7 @@ impl Validity {
     /// fast path is always taken when there are no missing values.
     #[doc(hidden)]
     pub fn from_bitmap(bm: Bitmap) -> Validity {
-        if bm.null_count() == 0 {
-            Self::dense()
-        } else {
-            Self(ValidityStorage::Packed(AdmittedArc::new_untracked(bm, "validity owner")))
-        }
+        if bm.null_count() == 0 { Self::dense() } else { Self(ValidityStorage::Packed(AdmittedArc::new_untracked(bm, "validity owner"))) }
     }
 
     /// Use the first `len` validity flags and treat omitted flags as missing.
@@ -399,33 +499,22 @@ impl Validity {
     /// budget or allocation fails.
     pub fn from_valid_iter(len: usize, valid: impl IntoIterator<Item = bool>) -> Result<Validity> {
         let mut valid = valid.into_iter();
-        let mut present = 0;
-        let mut exhausted = false;
+        let (mut present, mut exhausted) = (0, false);
         while present < len {
             match valid.next() {
                 Some(true) => present += 1,
                 Some(false) => break,
-                None => {
-                    exhausted = true;
-                    break;
-                }
+                None => { exhausted = true; break; }
             }
         }
-        if present == len {
-            return Ok(Validity::dense());
-        }
-        // Rows `..present` are present and row `present` is the first hole.
+        if present == len { return Ok(Validity::dense()); }
         let count = words_for(len);
         let mut words = try_alloc_host_vec::<u64>(count, "validity words")?;
         words.resize(count, 0);
         words[..present / 64].fill(u64::MAX);
-        if !present.is_multiple_of(64) {
-            words[present / 64] = (1u64 << (present % 64)) - 1;
-        }
+        if !present.is_multiple_of(64) { words[present / 64] = (1u64 << (present % 64)) - 1; }
         let mut builder = ValidityBuilder { words, len, written: present + 1 };
-        if !exhausted {
-            builder.extend(valid);
-        }
+        if !exhausted { builder.extend(valid); }
         Ok(builder.finish())
     }
 
@@ -612,11 +701,7 @@ impl Validity {
     }
 
     fn new_bitmap_bytes(&self, words: usize) -> u128 {
-        let owners = if self.has_inline_missing_prefix() {
-            Buffer::<u64>::VEC_OWNER_BYTES + Bitmap::SHARED_BYTES
-        } else {
-            0
-        };
+        let owners = if self.has_inline_missing_prefix() { Self::OWNER_BYTES } else { 0 };
         words as u128 * size_of::<u64>() as u128 + owners as u128
     }
 

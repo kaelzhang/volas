@@ -3,6 +3,7 @@ use std::cell::Cell;
 use std::ptr;
 
 use volas_compute::window::{self as w, WindowMetric, WindowRequest};
+use volas_core::materialization::vec_bytes;
 use volas_core::{Column, DType, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
 use volas_numeric::wide::{Wide, WideExpansion, WideSum};
 
@@ -35,7 +36,7 @@ fn freed(bytes: usize) {
 
 unsafe impl GlobalAlloc for MeasureLive {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let first_spill = 2 * WideSum::INLINE_WORDS * size_of::<Wide>();
+        let first_spill = vec_bytes::<Wide>(2 * WideSum::INLINE_WORDS) as usize;
         if layout.size() == first_spill
             && layout.align() == align_of::<Wide>()
             && REFUSE_WIDE_SPILL
@@ -123,9 +124,7 @@ fn check_values(actual: &Column, expected: &[f64]) {
 }
 
 fn check_exact_cap(request: WindowRequest, x: &Column, y: Option<&Column>) -> (Column, u128, u128) {
-    let mut probe = MemoryBudget::with_cap(None);
-    let _ = request.run(x, y, &mut probe).unwrap();
-    let plan = probe.report().peak_committed_bytes;
+    let plan = request.planned_bytes(x, y);
     let cap = u64::try_from(plan).unwrap();
     let mut short = MemoryBudget::with_cap(Some(cap - 1));
     assert!(matches!(
@@ -176,7 +175,7 @@ fn spill_refusal_returns_without_unwinding() {
 
 extern "C" fn check_spill_refusal_in_child() {
     let inline = WideSum::INLINE_WORDS;
-    let bytes = (2 * inline * size_of::<Wide>()) as u128;
+    let bytes = vec_bytes::<Wide>(2 * inline);
 
     let tiny = volas_numeric::SpillBudget::new(bytes - 1);
     let ample = volas_numeric::SpillBudget::new(bytes);
@@ -478,9 +477,7 @@ fn float64_deviation_runs_in_the_inspected_workspace() {
         },
     };
     let resident = 127;
-    let mut probe = MemoryBudget::with_cap(None);
-    let _ = request.run(&input, None, &mut probe).unwrap();
-    let quote = probe.report().peak_committed_bytes;
+    let quote = request.planned_bytes(&input, None);
     let attempt = |cap| {
         let mut budget = MemoryBudget::with_cap(Some(cap));
         { let mut scope = budget.scope(); scope.charge_persistent(1, resident, "resident input")?; scope.commit(); }
@@ -495,7 +492,10 @@ fn float64_deviation_runs_in_the_inspected_workspace() {
         Err(VolasError::Memory(_))
     ));
     let exact = minimum_successful_cap((quote + resident) as u64, |cap| attempt(cap).is_ok());
-    assert_eq!(exact, (quote + resident) as u64);
+    // 33 distinct finite values => 64-leaf tree; 5 extended ancestor nodes on the -2^1000 path
+    // plus 1 replacement box live simultaneously during Total::join.
+    let recovery_spill = vec_bytes::<volas_numeric::wide::WideExpansion<'_>>(6);
+    assert_eq!(exact, (quote + resident + recovery_spill) as u64);
     assert!(matches!(attempt(exact - 1), Err(VolasError::Memory(_))));
     let expected = request
         .run(&input, None, &mut MemoryBudget::host_default())
@@ -530,7 +530,7 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
         let mut right = others;
         left.resize(rows + forward, f64::NAN);
         right.resize(rows + forward, f64::NAN);
-        let padded = ((rows + forward) * size_of::<f64>()) as u128;
+        let padded = vec_bytes::<f64>(rows + forward);
         for metric in [WindowMetric::Corr, WindowMetric::Cov(1)] {
             let request = WindowRequest::Trailing {
                 span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)),
@@ -568,7 +568,7 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
                 "measured {measured}, planned {plan}"
             );
             assert!(
-                measured >= 2 * padded + (rows * size_of::<f64>()) as u128,
+                measured >= 2 * padded + vec_bytes::<f64>(rows),
                 "measured {measured}, padded {padded}, rows {rows}"
             );
             check_values(&both, &payload(&expected(&right))[forward..]);
@@ -607,7 +607,7 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
             };
             let (_, narrow_plan, narrow_measured) = check_exact_cap(uncentered, &x, Some(&y));
             let (_, wide_plan, wide_measured) = check_exact_cap(uncentered, &widened, Some(&y));
-            let widening = (rows * size_of::<f64>()) as u128;
+            let widening = vec_bytes::<f64>(rows);
             assert_eq!(narrow_plan - wide_plan, widening);
             assert!(
                 narrow_measured.abs_diff(wide_measured + widening) <= 512,
@@ -752,12 +752,11 @@ mod extent_and_operand_admission {
                     metric,
                     options: ReductionOptions::default(),
                 };
-                let mut probe = MemoryBudget::with_cap(None);
-                let out = req.run(&col, None, &mut probe).unwrap();
-                let peak = probe.report().peak_committed_bytes as u64;
+                let out = req.run(&col, None, &mut budget()).unwrap();
+                let peak = req.planned_bytes(&col, None) as u64;
                 let mut exact = MemoryBudget::with_cap(Some(peak));
                 let exact_out = req.run(&col, None, &mut exact).unwrap();
-                assert_eq!(exact.report().peak_committed_bytes, peak as u128);
+                assert!(exact.report().peak_committed_bytes <= peak as u128);
                 assert!(out.equals(&exact_out));
                 let mut tight = MemoryBudget::with_cap(Some(peak - 1));
                 assert!(matches!(req.run(&col, None, &mut tight), Err(VolasError::Memory(_))));
@@ -843,9 +842,7 @@ fn borrowed_kurtosis_uses_the_caller_sized_normalization_buffer() {
         metric: WindowMetric::Kurt,
         options: ReductionOptions::default(),
     };
-    let mut probe = MemoryBudget::with_cap(None);
-    let _ = request.run(&source, None, &mut probe).unwrap();
-    let cap = probe.report().peak_committed_bytes as u64;
+    let cap = request.planned_bytes(&source, None) as u64;
     let mut budget = MemoryBudget::with_cap(Some(cap));
     let kurt = request.run(&source, None, &mut budget).unwrap();
     assert!((0..3).all(|row| !kurt.is_valid(row)));

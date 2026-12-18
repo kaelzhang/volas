@@ -2,9 +2,10 @@
 //! `admit_external`, `MemoryReport`, and `Buffer::into_admitted_vec`.
 
 use volas_core::materialization::{
-    AdmittedArc, MemoryBudget, MemoryReport,
+    arc_bytes, buffer_bytes, hashmap_table_bytes, validity_bytes, vec_bytes, AdmittedArc,
+    MemoryBudget, MemoryReport,
 };
-use volas_core::{Buffer, VolasError};
+use volas_core::{AdmittedValidityBuilder, Buffer, VolasError};
 
 #[test]
 fn admitted_string_enforces_cap_tracks_peak_and_zeros_on_drop() {
@@ -119,17 +120,8 @@ fn admitted_arc_enforces_cap_on_creation_and_cow_and_zeros_on_drop() {
     assert_eq!(zero.report().committed_bytes, 0);
     assert_eq!(zero.report().refusal_count, 1);
 
-    // Measure one AdmittedArc<u64> footprint via report so a second clone can be refused.
-    let probe = MemoryBudget::host_default();
-    let one_arc_bytes = {
-        let a = probe.workspace("probe").arc(1u64).unwrap();
-        let bytes = probe.report().committed_bytes;
-        assert!(bytes > 0);
-        assert_eq!(a.owner().bytes(), bytes);
-        drop(a);
-        assert_eq!(probe.report().committed_bytes, 0);
-        bytes
-    };
+    let one_arc_bytes = arc_bytes::<u64>();
+    assert!(one_arc_bytes > 0);
 
     let tight = MemoryBudget::with_cap(Some(one_arc_bytes as u64));
     let ws = tight.workspace("arc");
@@ -242,4 +234,113 @@ fn buffer_into_admitted_vec_keeps_live_memory_charged_until_drop() {
     assert!(budget.report().committed_bytes > 0);
     drop(alias);
     assert_eq!(budget.report().committed_bytes, 0);
+}
+
+#[test]
+fn admitted_hash_map_tombstone_rehash_and_growth_are_governed_by_budget_allocator() {
+    // V1#1 regression: fill AdmittedHashMap to capacity, remove 1 key, then
+    // insert under a tight cap. BudgetAllocator must never allow committed or
+    // peak bytes to exceed the cap (in-place rehash allocates 0; any table
+    // allocation or growth past cap is refused fail-closed).
+    let initial_bytes = hashmap_table_bytes::<u64, u64>(7);
+    let budget = MemoryBudget::with_cap(Some(initial_bytes as u64));
+    let ws = budget.workspace("tombstone map");
+
+    let mut map = ws.hash_map::<u64, u64>(7).unwrap();
+    let cap = map.capacity();
+    assert!(cap >= 7);
+    let live_after_init = budget.report().committed_bytes;
+    assert!(live_after_init <= initial_bytes);
+
+    for k in 0..cap as u64 {
+        map.try_insert(k, k * 10, &ws).unwrap();
+    }
+    assert_eq!(map.len(), cap);
+    assert_eq!(map.remove(&0), Some(0));
+    assert_eq!(map.len(), cap - 1);
+
+    // Inserting a new key after tombstone removal either rehashes in place (0 extra bytes)
+    // or is refused by BudgetAllocator; peak must never exceed the tight cap.
+    let tight = MemoryBudget::with_cap(Some(1));
+    let tight_ws = tight.workspace("tombstone map");
+    let _ = map.try_insert(cap as u64 + 1, 999, &tight_ws);
+    assert!(tight.report().peak_committed_bytes <= 1);
+    assert!(budget.report().peak_committed_bytes <= initial_bytes);
+
+    // Growing past capacity MUST require a new table allocation and be refused.
+    while map.len() < cap {
+        let next_key = 10_000 + map.len() as u64;
+        map.try_insert(next_key, 1, &ws).unwrap();
+    }
+    assert!(matches!(
+        map.try_insert(99_999, 42, &tight_ws),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight.report().committed_bytes, 0);
+    assert_eq!(map.len(), cap);
+
+    drop(map);
+    assert_eq!(budget.report().committed_bytes, 0);
+}
+
+#[test]
+fn admitted_validity_builder_and_batch_respect_exact_cost_functions() {
+    // Dense and leading-prefix masks allocate zero bytes.
+    let zero = MemoryBudget::with_cap(Some(0));
+    let zero_ws = zero.workspace("validity");
+    let mut dense = AdmittedValidityBuilder::new(128, &zero_ws).unwrap();
+    dense.extend(std::iter::repeat_n(true, 128)).unwrap();
+    assert!(!dense.finish().unwrap().has_nulls());
+
+    let mut prefix = AdmittedValidityBuilder::new(128, &zero_ws).unwrap();
+    prefix.extend(std::iter::repeat_n(false, 5)).unwrap();
+    prefix.extend(std::iter::repeat_n(true, 123)).unwrap();
+    let prefix_val = prefix.finish().unwrap();
+    assert_eq!(prefix_val.null_count(), 5);
+    assert!(!prefix_val.is_valid(4));
+    assert!(prefix_val.is_valid(5));
+    assert_eq!(zero.report().committed_bytes, 0);
+
+    // Non-prefix hole materializes exact `validity_bytes(len)`.
+    let len = 130;
+    let exact_val = validity_bytes(len);
+    let short = MemoryBudget::with_cap(Some(exact_val as u64 - 1));
+    let short_ws = short.workspace("validity");
+    let mut batch_short = short_ws.admit_batch(1, exact_val - 1).unwrap();
+    let res = (|| -> volas_core::Result<_> {
+        let mut vb = batch_short.take_validity(len)?;
+        vb.push(true)?;
+        vb.push(false)?;
+        vb.extend(std::iter::repeat_n(true, len - 2))?;
+        vb.finish()
+    })();
+    assert!(matches!(res, Err(VolasError::Memory(_))));
+    drop(batch_short);
+    assert_eq!(short.report().committed_bytes, 0);
+
+    let peak = buffer_bytes::<f64>(len) + exact_val;
+    let exact = MemoryBudget::with_cap(Some(peak as u64));
+    let exact_ws = exact.workspace("batch");
+    let mut batch = exact_ws.admit_batch(len, peak).unwrap();
+    let mut vals = batch.take_vec::<f64>(len, "vals").unwrap();
+    vals.try_extend_from_slice(&vec![1.0; len], &exact_ws).unwrap();
+    let buf = batch.take_buffer(vals).unwrap();
+    let mut vb = batch.take_validity(len).unwrap();
+    vb.push(true).unwrap();
+    vb.push(false).unwrap();
+    vb.extend(std::iter::repeat_n(true, len - 2)).unwrap();
+    let validity = vb.finish().unwrap();
+    assert_eq!(batch.remaining(), 0);
+    drop(batch);
+    assert_eq!(exact.report().committed_bytes, peak);
+    assert_eq!(validity.null_count(), 1);
+    assert!(!validity.is_valid(1));
+    assert!(validity.is_valid(2));
+    drop(validity);
+    assert_eq!(exact.report().committed_bytes, buffer_bytes::<f64>(len));
+    drop(buf);
+    assert_eq!(exact.report().committed_bytes, 0);
+
+    // Sanity check vec_bytes helper.
+    assert_eq!(vec_bytes::<u64>(4), 32);
 }

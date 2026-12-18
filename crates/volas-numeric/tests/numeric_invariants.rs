@@ -179,15 +179,15 @@ fn exact_total_and_wide_sum_round_subnormals_once() {
     assert_eq!(e.try_total().unwrap().to_bits(), e.try_divided_by(Wide::of(1.0)).unwrap().to_bits());
 
     let mut w = WideSum::default();
-    w.add(Wide::new(1.0, -1075));
-    w.add(Wide::new(1.0, -1130));
-    assert_eq!(w.rounded_value().to_bits(), 1);
+    w.try_add(Wide::new(1.0, -1075)).unwrap();
+    w.try_add(Wide::new(1.0, -1130)).unwrap();
+    assert_eq!(w.try_rounded_value().unwrap().to_bits(), 1);
 
     // k = 1 boundary: 2^-1022 - 2^-1075 - 2^-1130 < midpoint -> largest subnormal.
     let mut w2 = WideSum::default();
-    w2.add(Wide::new(1.0 - 2.0_f64.powi(-53), -1022));
-    w2.add(Wide::new(-1.0, -1130));
-    assert_eq!(w2.rounded_value().to_bits(), 0x000f_ffff_ffff_ffff);
+    w2.try_add(Wide::new(1.0 - 2.0_f64.powi(-53), -1022)).unwrap();
+    w2.try_add(Wide::new(-1.0, -1130)).unwrap();
+    assert_eq!(w2.try_rounded_value().unwrap().to_bits(), 0x000f_ffff_ffff_ffff);
 }
 
 #[test]
@@ -289,10 +289,13 @@ fn exact_and_wide_subnormal_and_max_boundary_vectors() {
     ];
     for &(a_sig, a_exp, b_sig, b_exp, expected_bits) in cases {
         let mut w = WideSum::default();
-        w.add(Wide::new(a_sig, a_exp));
-        w.add(Wide::new(b_sig, b_exp));
-        assert_eq!(w.rounded_value().to_bits(), expected_bits);
-        assert_eq!(w.rounded_value().to_bits(), w.divided_by_wide(Wide::of(1.0)).to_bits());
+        w.try_add(Wide::new(a_sig, a_exp)).unwrap();
+        w.try_add(Wide::new(b_sig, b_exp)).unwrap();
+        assert_eq!(w.try_rounded_value().unwrap().to_bits(), expected_bits);
+        assert_eq!(
+            w.try_rounded_value().unwrap().to_bits(),
+            w.try_divided_by_wide(Wide::of(1.0)).unwrap().to_bits()
+        );
     }
 
     // 2. MAX overflow with exact Csum and mixed signs.

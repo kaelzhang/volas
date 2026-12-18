@@ -417,7 +417,7 @@ impl Index {
     /// Fallibly admit and reserve every buffer [`commit_append`](Self::commit_append)
     /// will grow, without mutating labels, kind or order.
     pub(crate) fn prepare_append(&mut self, plan: &AppendPlan<'_>) -> Result<PreparedIndex> {
-        let mut budget = crate::MemoryBudget::host_default();
+        let mut budget = crate::MemoryBudget::ephemeral_host();
         let mut scope = budget.scope();
         let mut staged = self.growth_needs_staging(plan)?.then(|| self.clone());
         let candidate = staged.as_mut().unwrap_or(&mut *self);
@@ -454,6 +454,41 @@ impl Index {
             }
             _ => unreachable!("kind admitted"),
         })
+    }
+
+    pub(crate) fn prepare_append_in_batch(
+        &mut self,
+        plan: &AppendPlan<'_>,
+        batch: &mut crate::materialization::AdmittedBatch,
+        scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<PreparedIndex> {
+        let added = plan.appended();
+        match (&mut self.kind, &plan.labels.labels) {
+            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => {
+                Ok(PreparedIndex::InPlace)
+            }
+            (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
+                let held = self.range_labels().expect("range kind");
+                let capacity = self.materialized_range_capacity(added)?;
+                let mut labels = batch.take_vec::<i64>(capacity, "integer index labels")?;
+                for label in held.iter() {
+                    labels.push_reserved(label);
+                }
+                if capacity > 0 {
+                    batch.reserve_more(
+                        capacity,
+                        crate::Buffer::<i64>::VEC_OWNER_BYTES as u128,
+                        "integer index labels",
+                    )?;
+                }
+                Ok(PreparedIndex::Materialized(batch.take_buffer(labels)?))
+            }
+            _ => {
+                let bytes = self.append_growth_bytes(plan)?;
+                batch.release(bytes);
+                self.prepare_append_funded(plan, scope)
+            }
+        }
     }
 
     pub(crate) fn prepare_append_funded(

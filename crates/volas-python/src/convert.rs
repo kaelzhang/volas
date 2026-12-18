@@ -885,9 +885,7 @@ pub(crate) fn build_index<'py>(py: Python<'py>, build: &mut crate::export_plan::
                 py,
                 || {
                     let mut out = Vec::new();
-                    out.try_reserve_exact(v.len()).map_err(|_| {
-                        pyerr(volas_core::materialization::reservation_error(0, "datetime index labels"))
-                    })?;
+                    crate::errors::reserve_exact_vec(&mut out, v.len(), "datetime index labels")?;
                     out.extend_from_slice(v);
                     Ok(out)
                 },

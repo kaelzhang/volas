@@ -121,12 +121,12 @@ source = pd.arrays.FloatingArray(np.array([np.nan, np.inf], dtype=np.float32),
         let inspect = |mode| PandasColumnPlan::inspect(&ctx, &array, false, mode, &MemoryBudget::host_default()).unwrap();
 
         let dense = inspect(None).materialize(&mut volas_core::MemoryBudget::with_cap(Some(8)), None).unwrap();
-        assert_eq!(dense.na_count(), 0);
+        assert_eq!(dense.null_count(), 0);
         assert_eq!(dense.nan_count(), 1);
         let error = inspect(Some(FloatNaNMode::AsNA)).materialize(&mut volas_core::MemoryBudget::with_cap(Some(15)), None).unwrap_err();
         assert!(error.is_instance_of::<PyMemoryError>(py));
         let masked = inspect(Some(FloatNaNMode::AsNA)).materialize(&mut volas_core::MemoryBudget::with_cap(Some(16)), None).unwrap();
-        assert_eq!(masked.na_count(), 1);
+        assert_eq!(masked.null_count(), 1);
         assert_eq!(masked.nan_count(), 0);
         assert_eq!(masked.get_f64(1), f64::INFINITY);
     });

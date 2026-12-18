@@ -564,6 +564,80 @@ macro_rules! output_groups {
     };
 }
 
+macro_rules! raw_command_names {
+    (($name:ident, $sub:ident); $(($($key:literal)|+, $outputs:expr) => $spec:block)*) => {
+        &[$($($key),+),*]
+    };
+}
+
+const RAW_COMMANDS: &[&str] = command_outputs!(raw_command_names, name, sub);
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn count_unique_commands() -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < RAW_COMMANDS.len() {
+        let mut dup = false;
+        let mut j = 0;
+        while j < i {
+            if str_eq(RAW_COMMANDS[j], RAW_COMMANDS[i]) {
+                dup = true;
+                break;
+            }
+            j += 1;
+        }
+        if !dup {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+const UNIQUE_COMMANDS_LEN: usize = count_unique_commands();
+
+const UNIQUE_COMMANDS: [&str; UNIQUE_COMMANDS_LEN] = {
+    let mut out = [""; UNIQUE_COMMANDS_LEN];
+    let mut pos = 0;
+    let mut i = 0;
+    while i < RAW_COMMANDS.len() {
+        let mut dup = false;
+        let mut j = 0;
+        while j < i {
+            if str_eq(RAW_COMMANDS[j], RAW_COMMANDS[i]) {
+                dup = true;
+                break;
+            }
+            j += 1;
+        }
+        if !dup {
+            out[pos] = RAW_COMMANDS[i];
+            pos += 1;
+        }
+        i += 1;
+    }
+    out
+};
+
+/// Every command name (the indicator vocabulary), derived directly from
+/// [`command_outputs!`] so the command set can never drift from the spec table.
+pub const COMMANDS: &[&str] = &UNIQUE_COMMANDS;
+
 /// Look up a canonical output. Binding uses this same dispatch to reject unknown outputs.
 pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
     command_outputs!(resolve_specs, name, sub)

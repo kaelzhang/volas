@@ -18,9 +18,10 @@ fn rows_and_columns_transfer_shared_storage_to_the_result() {
         ).unwrap();
         let parent = PyDataFrame::from_live(LiveFrame::new_in(data, &mut source).unwrap());
         let select = |budget: &mut MemoryBudget| {
+            let cols = fund_positions(&[0], "selected column positions", budget)?;
             select_2d(
                 py, &parent, &parent.read().unwrap(), RowAxis::Rows(RowSel::range(0, values.len())),
-                ColumnAxis::Projection(vec![0]), budget,
+                ColumnAxis::Projection(cols), budget,
             )
         };
         let before = source.committed();
@@ -57,12 +58,15 @@ fn assign_columns_returns_memory_error_when_allocator_refuses() {
             .unwrap(),
         )
         .unwrap();
-        let positions: Vec<usize> = (0..n).collect();
+        let mut budget = MemoryBudget::host_default();
+        let raw_positions: Vec<usize> = (0..n).collect();
+        let positions = fund_positions(&raw_positions, "cell-write positions", &budget).unwrap();
+        let cols = fund_positions(&[0, 1], "selected column positions", &budget).unwrap();
         let val = 9i64.into_pyobject(py).unwrap().into_any();
         let (res, fired) = crate::entry_budget::refuse_next_layout(
             n * std::mem::size_of::<usize>(),
             std::mem::align_of::<usize>(),
-            || df.assign_columns(AssignmentColumns::Many(vec![0, 1]), positions, &val, &mut MemoryBudget::host_default().scope()),
+            || df.assign_columns(AssignmentColumns::Many(cols), positions, &val, &mut budget.scope()),
         );
         assert!(fired, "expected assign_columns positions clone to hit refusal");
         assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
@@ -82,7 +86,7 @@ fn period_rows_returns_stride_without_allocating_position_vector() {
         let (res, fired) = crate::entry_budget::refuse_next_layout(
             n * std::mem::size_of::<usize>(),
             std::mem::align_of::<usize>(),
-            || period_rows(&key, &labels),
+            || period_rows(&key, &labels, &MemoryBudget::host_default()),
         );
         assert!(!fired, "monotonic datetime index period_rows must not allocate a positions Vec");
         assert!(matches!(res, Ok(Some(RowSel::Stride(_) | RowSel::Contiguous(_)))));

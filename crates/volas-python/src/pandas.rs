@@ -576,9 +576,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                     return Err(crate::errors::val_err("sparse values and indices have different lengths"));
                 }
                 let mut positions: Vec<Option<usize>> = Vec::new();
-                positions
-                    .try_reserve_exact(rows)
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "sparse positions")))?;
+                crate::errors::reserve_exact_vec(&mut positions, rows, "sparse positions")?;
                 positions.resize(rows, None);
                 let mut place = |at: usize, row: i32| -> PyResult<()> {
                     let row = usize::try_from(row).ok().and_then(|row| positions.get_mut(row))
@@ -631,9 +629,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 let py = self.obj.py();
                 let sentinel = crate::array_like::NaSentinel::from_attr(&self.dtype, "na_value")?;
                 let mut cells_vec = Vec::new();
-                cells_vec
-                    .try_reserve_exact(contract.rows())
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "pandas string cells")))?;
+                crate::errors::reserve_exact_vec(&mut cells_vec, contract.rows(), "pandas string cells")?;
                 for i in 0..contract.rows() {
                     let cell = cells.get_owned([i]).ok_or_else(|| {
                         crate::errors::val_err("pandas string values changed length during conversion")

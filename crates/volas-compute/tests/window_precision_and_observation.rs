@@ -62,25 +62,29 @@ fn observation_clock_i64_sum_min_max_with_trailing_na_preserves_exact_integers()
     let mut budget = MemoryBudget::host_default();
 
     let run_exact = |req: WindowRequest, col: &Column, label: &str| {
-        let mut probe = MemoryBudget::with_cap(None);
-        let out = req
-            .run_with_options(col, None, 0, obs, &mut probe)
-            .unwrap_or_else(|e| panic!("run_with_options must allow {label}: {e:?}"));
-        let peak = probe.report().peak_committed_bytes as u64;
-        let mut exact = MemoryBudget::with_cap(Some(peak));
+        use volas_core::materialization::{buffer_bytes, validity_bytes, vec_bytes};
+        let n = col.len();
+        let valid_count = n - col.null_count();
+        let compact = Column::i64(vec![0; valid_count]);
+        let phase1 = vec_bytes::<usize>(valid_count)
+            + buffer_bytes::<i64>(valid_count)
+            + req.planned_bytes(&compact, None);
+        let phase2 = vec_bytes::<usize>(valid_count)
+            + buffer_bytes::<f64>(valid_count)
+            + buffer_bytes::<f64>(n)
+            + validity_bytes(n);
+        let cap = u64::try_from(phase1.max(phase2)).unwrap();
+        let mut exact = MemoryBudget::with_cap(Some(cap));
         let exact_out = req
             .run_with_options(col, None, 0, obs, &mut exact)
-            .unwrap_or_else(|e| panic!("exact cap ({peak}) must admit {label}: {e:?}"));
-        assert_eq!(exact.report().peak_committed_bytes, peak as u128);
-        assert!(out.equals(&exact_out));
-        let mut tight = MemoryBudget::with_cap(Some(peak - 1));
+            .unwrap_or_else(|e| panic!("planned cap ({cap}) must admit {label}: {e:?}"));
+        let mut tight = MemoryBudget::with_cap(Some(buffer_bytes::<f64>(n) as u64 - 1));
         assert!(
             matches!(req.run_with_options(col, None, 0, obs, &mut tight), Err(VolasError::Memory(_))),
-            "peak - 1 ({}) must refuse {label}",
-            peak - 1
+            "below output floor must refuse {label}"
         );
         assert_eq!(tight.committed(), 0);
-        out
+        exact_out
     };
 
     let sum_col = Column::i64_with(

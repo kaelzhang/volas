@@ -51,15 +51,17 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         budget: &mut MemoryBudget,
     ) -> std::result::Result<RunningAggregate, FrameFoldError> {
         let mut scope = budget.scope();
-        scope.admit_peak_and_commit(
-            self.bars.width(),
-            self.output_bytes(spec),
-            0,
-            crate::fold_plan::ROLE,
-        )?;
+        let current_bytes = self.current.output_bytes();
+        let seed_bytes = CheckpointFold::seed_bytes(self.bars, self.positions, spec);
+        let mut prefund = scope
+            .workspace(crate::fold_plan::ROLE)
+            .admit_batch(self.bars.width(), current_bytes.saturating_add(seed_bytes))?;
         let index = self.index.execute(self.bars.index().name(), tz, &mut scope)?;
+        prefund.release(current_bytes);
         let current = self.current.execute(index, &mut scope, check_i64)?;
+        prefund.release(seed_bytes);
         let checkpoint = CheckpointFold::seed(self.bars, self.positions, spec, &mut scope)?;
+        drop(prefund);
         scope.commit();
         Ok(RunningAggregate { current, checkpoint })
     }

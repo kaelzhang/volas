@@ -132,6 +132,18 @@ pub(crate) fn memory_err(message: impl Into<String>) -> PyErr {
     PyMemoryError::new_err(message.into())
 }
 
+/// Reserve exact capacity on a plain boundary `Vec`, reporting the real element count on failure.
+pub(crate) fn reserve_exact_vec<T>(v: &mut Vec<T>, n: usize, role: &str) -> PyResult<()> {
+    v.try_reserve_exact(n)
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(n, role)))
+}
+
+/// Reserve exact byte capacity on a plain boundary `String`, reporting the real byte count on failure.
+pub(crate) fn reserve_exact_string(s: &mut String, n: usize, role: &str) -> PyResult<()> {
+    s.try_reserve_exact(n)
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(n, role)))
+}
+
 /// Explicit Python-protocol `TypeError` for non-domain argument/protocol errors
 /// (e.g. `bool(NA)`, `bool(Series)`, wrong Python container/argument type).
 pub(crate) fn type_err(message: impl Into<String>) -> PyErr {

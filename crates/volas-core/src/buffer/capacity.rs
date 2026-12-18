@@ -157,6 +157,36 @@ impl<T: Element + Clone> Buffer<T> {
         Ok(out)
     }
 
+    /// Copy `[start, end)` into its own mutable owner with room for `spare` future
+    /// appends, carved from `batch` and preserving NaN/input facts.
+    pub(crate) fn try_slice_with_spare_in_batch(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> crate::Result<Buffer<T>> {
+        let source = &self.as_slice()[start..end];
+        let total = source
+            .len()
+            .checked_add(spare)
+            .ok_or_else(|| crate::materialization::capacity_overflow("buffer slice values"))?;
+        let nan = if self.nan_state() == NO_NAN {
+            NO_NAN
+        } else {
+            UNKNOWN
+        };
+        let mut values = batch.take_vec::<T>(total, "buffer slice values")?;
+        if !source.is_empty() {
+            values.resize_within_capacity(source.len(), source[0]);
+            values.as_mut_slice().copy_from_slice(source);
+        }
+        let out = batch.take_buffer(values)?;
+        out.set_nan_state(nan);
+        out.set_input_state(self.subrange_input_state());
+        Ok(out)
+    }
+
     /// Whether compacting `[start, end)` with `spare` can shift values in place without
     /// allocating or pinning oversized capacity.
     #[inline]

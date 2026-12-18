@@ -152,7 +152,7 @@ fn cloned_fold_resumes_from_exact_state_under_the_budget() {
     fold.push(Scalar::F64(3.0), &mut budget).unwrap();
     assert_eq!(fold.finish_in_budget(&budget).unwrap(), Scalar::NA(DType::F64));
 
-    let bytes = (size_of::<NumericFold>() + size_of::<volas_numeric::exact::SliceSum>()) as u64;
+    let bytes = u64::try_from(fold.clone_bytes()).unwrap();
     let mut too_small = MemoryBudget::with_cap(Some(bytes - 1));
     assert!(matches!(fold.try_clone_in(&mut too_small), Err(VolasError::Memory(_))));
     assert_eq!(too_small.committed(), 0);
@@ -205,7 +205,7 @@ fn cloned_buffered_fold_prices_values_and_keeps_the_buffers_independent() {
     fold.push(Scalar::F64(2.0), &mut budget).unwrap();
     fold.push(Scalar::F64(4.0), &mut budget).unwrap();
 
-    let bytes = (size_of::<NumericFold>() + 4 * size_of::<f64>()) as u64;
+    let bytes = u64::try_from(fold.clone_bytes()).unwrap();
     let mut too_small = MemoryBudget::with_cap(Some(bytes - 1));
     assert!(matches!(fold.try_clone_in(&mut too_small), Err(VolasError::Memory(_))));
     assert_eq!(too_small.committed(), 0);

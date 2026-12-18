@@ -315,7 +315,13 @@ impl PySeries {
     ///     Series: a new series of the same length.
     #[pyo3(signature = (n = 1))]
     pub(crate) fn shift(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PySeries> {
-        let data = py.detach(|| self.inner.data().shift(n)).map_err(pyerr)?;
+        let data = py
+            .detach(|| {
+                self.inner
+                    .data()
+                    .unary_in_budget(volas_core::UnaryOp::Shift { n }, &mut MemoryBudget::host_default())
+            })
+            .map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }
 
@@ -329,7 +335,13 @@ impl PySeries {
     ///     Series: a new series of the same length.
     #[pyo3(signature = (n = 1))]
     pub(crate) fn diff(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PySeries> {
-        let data = py.detach(|| self.inner.data().diff(n)).map_err(pyerr)?;
+        let data = py
+            .detach(|| {
+                self.inner
+                    .data()
+                    .unary_in_budget(volas_core::UnaryOp::Diff { n }, &mut MemoryBudget::host_default())
+            })
+            .map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }
 
@@ -403,13 +415,27 @@ impl PySeries {
 
     /// Boolean mask of NA cells across every dtype.
     pub(crate) fn isna(&self, py: Python<'_>) -> PyResult<PySeries> {
-        let data = py.detach(|| self.inner.data().na_mask(false)).map_err(pyerr)?;
+        let data = py
+            .detach(|| {
+                self.inner.data().unary_in_budget(
+                    volas_core::UnaryOp::NaMask { present: false },
+                    &mut MemoryBudget::host_default(),
+                )
+            })
+            .map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }
 
     /// Boolean mask of present (non-missing) values.
     pub(crate) fn notna(&self, py: Python<'_>) -> PyResult<PySeries> {
-        let data = py.detach(|| self.inner.data().na_mask(true)).map_err(pyerr)?;
+        let data = py
+            .detach(|| {
+                self.inner.data().unary_in_budget(
+                    volas_core::UnaryOp::NaMask { present: true },
+                    &mut MemoryBudget::host_default(),
+                )
+            })
+            .map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }
 
@@ -488,7 +514,14 @@ impl PySeries {
     #[pyo3(signature = (decimals = DecimalPlaces(0)), text_signature = "($self, /, decimals=0)")]
     pub(crate) fn round(&self, py: Python<'_>, decimals: DecimalPlaces) -> PyResult<PySeries> {
         let decimals = decimals.0;
-        let data = py.detach(|| self.inner.data().round(decimals)).map_err(pyerr)?;
+        let data = py
+            .detach(|| {
+                self.inner.data().unary_in_budget(
+                    volas_core::UnaryOp::Round { decimals },
+                    &mut MemoryBudget::host_default(),
+                )
+            })
+            .map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }
 
@@ -501,13 +534,26 @@ impl PySeries {
         // rank is order-based, so it serves any ordered dtype (str lexically,
         // datetime by raw i64) — not the f64 funnel, which loses sub-256ns
         // datetime order. The rank VALUES are always float64 (pandas).
-        let data = py.detach(|| self.inner.data().rank(method, ascending, pct)).map_err(pyerr)?;
+        let data = py
+            .detach(|| {
+                self.inner.data().unary_in_budget(
+                    volas_core::UnaryOp::Rank { method, ascending, pct },
+                    &mut MemoryBudget::host_default(),
+                )
+            })
+            .map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }
 
     /// Element-wise absolute value (pandas `abs`), dtype-preserving.
     pub(crate) fn abs(&self, py: Python<'_>) -> PyResult<PySeries> {
-        let data = py.detach(|| self.inner.data().abs()).map_err(pyerr)?;
+        let data = py
+            .detach(|| {
+                self.inner
+                    .data()
+                    .unary_in_budget(volas_core::UnaryOp::Abs, &mut MemoryBudget::host_default())
+            })
+            .map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }
 
@@ -523,7 +569,14 @@ impl PySeries {
     ) -> PyResult<PySeries> {
         let data = self.inner.data();
         let (lower, upper) = crate::convert::clip_limits(lower, upper, || data.dtype() == volas_core::DType::Bool)?;
-        let out = py.detach(|| data.clip(lower, upper)).map_err(pyerr)?;
+        let out = py
+            .detach(|| {
+                data.unary_in_budget(
+                    volas_core::UnaryOp::Clip { lower, upper },
+                    &mut MemoryBudget::host_default(),
+                )
+            })
+            .map_err(pyerr)?;
         col_to_series(&self.inner, out)
     }
 

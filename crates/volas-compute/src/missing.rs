@@ -345,20 +345,20 @@ pub(crate) fn scatter_f64_column(
     workspace: &AdmittedWorkspace,
 ) -> Result<Column> {
     let mut values = workspace.vec(len)?;
-    let mut validity = crate::buf::AdmittedValidity::new(len, workspace)?;
+    let mut validity = volas_core::AdmittedValidityBuilder::new(len, workspace)?;
     let mut obs = 0usize;
     for row in 0..len {
         if obs < positions.len() && positions[obs] == row {
             let ok = compact.is_valid(obs);
             values.try_push(if ok { compact.get_f64(obs) } else { 0.0 }, workspace)?;
-            validity.push(ok);
+            validity.push(ok)?;
             obs += 1;
         } else {
             values.try_push(0.0, workspace)?;
-            validity.push(false);
+            validity.push(false)?;
         }
     }
-    let validity = validity.finish(workspace)?;
+    let validity = validity.finish()?;
     crate::buf::f64_column_from_admitted(values, validity, workspace)
 }
 
@@ -472,20 +472,20 @@ mod tests {
             }
             let len = self.rows.len();
             let mut output = workspace.vec(len)?;
-            let mut out_validity = crate::buf::AdmittedValidity::new(len, workspace)?;
+            let mut out_validity = volas_core::AdmittedValidityBuilder::new(len, workspace)?;
             let mut observed = 0;
             for absolute in self.rows.clone() {
                 if self.row(absolute) != KernelRow::Gap {
                     let ok = validity.is_valid(observed);
                     output.try_push(if ok { values[observed] } else { 0.0 }, workspace)?;
-                    out_validity.push(ok);
+                    out_validity.push(ok)?;
                     observed += 1;
                 } else {
                     output.try_push(0.0, workspace)?;
-                    out_validity.push(false);
+                    out_validity.push(false)?;
                 }
             }
-            let out_validity = out_validity.finish(workspace)?;
+            let out_validity = out_validity.finish()?;
             crate::buf::f64_column_from_admitted(output, out_validity, workspace)
         }
     }

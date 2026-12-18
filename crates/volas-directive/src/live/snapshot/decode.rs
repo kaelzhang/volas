@@ -215,12 +215,14 @@ pub(super) fn decode_lead_columns(
         return Err(malformed());
     }
     if lead_rows > 0 && cols.is_empty() {
-        budget.scope().admit_peak_and_commit(
+        let scope = budget.scope();
+        let workspace = scope.workspace("lead rows");
+        let batch = workspace.admit_batch(
             lead_rows,
-            (lead_rows as u128).saturating_mul(8),
-            0,
-            "lead rows",
+            volas_core::materialization::vec_bytes::<f64>(lead_rows),
         )?;
+        drop(batch);
+        scope.commit();
         return Ok(Some(Lead::new(cols, lead_rows)));
     }
     if lead_rows == 0 {

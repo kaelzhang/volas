@@ -3,8 +3,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use volas_core::materialization::MemoryBudget;
-use volas_core::{CastTarget, CellWrite, Column, DType, DataFrame, Index, IndexKind, Label, Scalar, Validity, VolasError};
+use volas_core::materialization::{arc_bytes, buffer_bytes, vec_bytes, MemoryBudget};
+use volas_core::{
+    Buffer, CastTarget, CellWrite, Column, DType, DataFrame, Index, IndexKind, Label, Scalar,
+    Validity, VolasError,
+};
 
 thread_local! {
     static HEAP: Cell<Option<(isize, usize)>> = const { Cell::new(None) };
@@ -130,47 +133,82 @@ fn funded_reservation_and_scope_settlement_do_not_allocate_on_the_hot_path() {
 
 #[test]
 fn cold_and_promoted_state_charges_release_with_the_last_view() {
-    let mut budget = MemoryBudget::host_default();
-    let (cold, cold_bytes, calls) = measure(|| budget.share_state("cold state", 0, 17u64).unwrap());
+    let budget = MemoryBudget::host_default();
+    let ws = budget.workspace("cold arc");
+    let expected = arc_bytes::<u64>();
+    let (cold, cold_bytes, calls) = measure(|| ws.arc(17u64).unwrap());
     assert_eq!(calls, 1);
-    assert!(cold_bytes > 0);
-    assert_eq!(budget.committed(), cold_bytes as u128);
+    assert_eq!(cold_bytes as u128, expected);
+    assert_eq!(budget.committed(), expected);
     let old_view = cold.clone();
-    let workspace = budget.scope().workspace("new capacity");
-    let scratch = workspace.vec::<u64>(3).unwrap();
-    assert_eq!(budget.committed(), cold_bytes as u128 + 24);
+    let scratch = ws.vec::<u64>(3).unwrap();
+    assert_eq!(budget.committed(), expected + vec_bytes::<u64>(3));
     drop(cold);
-    assert_eq!(*old_view.get(), 17);
-    assert_eq!(budget.committed(), cold_bytes as u128 + 24);
+    assert_eq!(*old_view, 17);
+    assert_eq!(budget.committed(), expected + vec_bytes::<u64>(3));
     let ((), released, _) = measure(|| drop(old_view));
     assert_eq!(released, -cold_bytes);
-    assert_eq!(budget.committed(), 24);
+    assert_eq!(budget.committed(), vec_bytes::<u64>(3));
     drop(scratch);
     assert_eq!(budget.committed(), 0);
 
-    let mut short = MemoryBudget::with_cap(Some(cold_bytes as u64 - 1));
-    assert!(matches!(short.share_state("cold state", 0, 17u64), Err(VolasError::Memory(_))));
+    let short = MemoryBudget::with_cap(Some(expected as u64 - 1));
+    assert!(matches!(
+        short.workspace("cold arc").arc(17u64),
+        Err(VolasError::Memory(_))
+    ));
     assert_eq!(short.committed(), 0);
 }
 
 #[test]
+fn eager_capacity_has_no_64_budget_slab_cliff() {
+    // AR3-05 regression: creating >64 live MemoryBudgets must show identical
+    // allocation counts for every budget (no 64-slot static slab cliff).
+    let mut budgets = Vec::with_capacity(80);
+    let mut first_calls = None;
+    for _ in 0..80 {
+        let (budget, _delta, calls) = measure(|| MemoryBudget::with_cap(Some(4096)));
+        assert!(calls >= 1);
+        match first_calls {
+            None => first_calls = Some(calls),
+            Some(expected) => assert_eq!(
+                calls, expected,
+                "every MemoryBudget must allocate identically with no 64-slot cliff"
+            ),
+        }
+        budgets.push(budget);
+    }
+    // Every budget's first AdmittedArc allocation does exactly 1 heap allocation.
+    for budget in &budgets {
+        let ws = budget.workspace("arc");
+        let (arc, delta, calls) = measure(|| ws.arc(7u64).unwrap());
+        assert_eq!(calls, 1);
+        assert_eq!(delta as u128, arc_bytes::<u64>());
+        drop(arc);
+        assert_eq!(budget.committed(), 0);
+    }
+}
+
+#[test]
 fn releasing_a_shared_vector_refunds_its_spare_and_retains_values_on_unwrap() {
-    let mut budget = MemoryBudget::host_default();
-    let mut values = Vec::with_capacity(7);
-    values.extend([23u64, 29]);
-    let payload = values.capacity() * size_of::<u64>();
-    let (share, header, _) = measure(|| budget.adopt_state_vec("state values", values).unwrap());
-    assert_eq!(budget.committed(), header as u128 + payload as u128);
-    let view = share.clone();
-    let share = share.try_unwrap().unwrap_err();
-    assert_eq!(view.get().as_slice(), [23, 29]);
+    let budget = MemoryBudget::host_default();
+    let ws = budget.workspace("buffer values");
+    let mut values = ws.vec::<u64>(7).unwrap();
+    values.try_extend_from_slice(&[23u64, 29], &ws).unwrap();
+    let payload = vec_bytes::<u64>(7);
+    let (buf, header, _) = measure(|| Buffer::from_admitted(values, &ws).unwrap());
+    assert_eq!(budget.committed(), buffer_bytes::<u64>(7));
+    assert_eq!(header as u128, Buffer::<u64>::VEC_OWNER_BYTES as u128);
+    let view = buf.clone();
+    assert_eq!(view.as_slice(), [23, 29]);
     drop(view);
-    let (values, released_header, _) = measure(|| share.try_unwrap().unwrap());
+    let (unwrapped, released_header, _) = measure(|| buf.into_admitted_vec(&ws).unwrap());
     assert_eq!(released_header, -header);
-    assert_eq!(values, [23, 29]);
-    assert_eq!(budget.committed(), 0);
-    let ((), released_payload, _) = measure(|| drop(values));
+    assert_eq!(unwrapped.as_slice(), [23, 29]);
+    assert_eq!(budget.committed(), payload);
+    let ((), released_payload, _) = measure(|| drop(unwrapped));
     assert_eq!(released_payload, -(payload as isize));
+    assert_eq!(budget.committed(), 0);
 }
 
 #[test]

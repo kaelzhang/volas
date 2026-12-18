@@ -22,8 +22,7 @@ fn reserve_text_in(out: &mut String, bytes: usize, role: &'static str, budget: &
     let additional = grown
         .saturating_sub(out.len() as u128)
         .min(usize::MAX as u128) as usize;
-    out.try_reserve_exact(additional)
-        .map_err(|_| crate::errors::pyerr(volas_core::materialization::reservation_error(additional, role)))
+    crate::errors::reserve_exact_string(out, additional, role)
 }
 
 #[test]

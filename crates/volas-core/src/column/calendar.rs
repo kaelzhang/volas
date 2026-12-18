@@ -192,18 +192,41 @@ impl Column {
 
     /// Format each element of a `datetime64[ns]` column with a `strftime`
     /// pattern, preserving missing cells as NA.
+    ///
+    /// Format compilation is deferred until there is at least one present value;
+    /// an empty or all-missing column returns an empty/all-missing `Utf8` column
+    /// without compiling `fmt`.
     #[doc(hidden)]
     pub fn dt_strftime(&self, fmt: &str, budget: &mut MemoryBudget) -> Result<Column> {
+        use crate::materialization::{utf8_buffer_bytes, vec_bytes};
         let ns = self.datetime_ns()?;
         let n = ns.len();
         let source_validity = &self.validity;
         let present = self.count();
         let mut scope = budget.scope();
         let workspace = scope.workspace("string bytes");
+        let count = n.checked_add(1)
+            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+        if present == 0 {
+            let mut batch = workspace.admit_batch(count, utf8_buffer_bytes(n, 0))?;
+            let off_ws = workspace.with_role("string offsets");
+            let mut offsets = batch.take_vec::<i64>(count, "string offsets")?;
+            for _ in 0..count {
+                offsets.try_push(0, &off_ws)?;
+            }
+            let data = batch.take_vec::<u8>(0, "string bytes")?;
+            source_validity.admit_storage_in(&mut scope)?;
+            let strbuf = StrBuffer::try_from_buffers(
+                batch.take_buffer(offsets)?,
+                batch.take_buffer(data)?,
+                source_validity,
+            )?;
+            let col = Column::from_str_buffer(strbuf, source_validity.clone())?;
+            scope.commit();
+            return Ok(col);
+        }
         let formatter = datetime::Strftime::new_in_budget(fmt, &workspace)?;
-        let (total_bytes, scratch_bytes) = if present == 0 {
-            (0, 0)
-        } else if formatter.is_fixed_width() {
+        let (total_bytes, scratch_bytes) = if formatter.is_fixed_width() {
             let sample = (0..n).find(|&row| source_validity.is_valid(row)).expect("present datetime");
             let per_row = formatter.output_bytes(ns[sample], &Tz::DATETIME_COLUMN)?;
             (per_row * present as u128, per_row)
@@ -223,21 +246,15 @@ impl Column {
             .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
         let scratch_len = usize::try_from(scratch_bytes)
             .map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
-        let count = n.checked_add(1)
-            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-        let peak = (scratch_len as u128)
-            .saturating_add((count as u128).saturating_mul(8))
-            .saturating_add(data_len as u128)
-            .saturating_add(Buffer::<i64>::VEC_OWNER_BYTES as u128)
-            .saturating_add(if data_len > 0 { Buffer::<u8>::VEC_OWNER_BYTES as u128 } else { 0 });
-        drop(workspace.reserve(count, peak)?);
-        let scratch_vec = workspace.with_role("strftime bytes").vec::<u8>(scratch_len)?;
+        let peak = vec_bytes::<u8>(scratch_len).saturating_add(utf8_buffer_bytes(n, data_len));
+        let mut batch = workspace.admit_batch(count, peak)?;
+        let scratch_vec = batch.take_vec::<u8>(scratch_len, "strftime bytes")?;
         let (scratch_raw, _scratch_owner) = scratch_vec.into_parts();
         let mut scratch = String::from_utf8(scratch_raw).expect("empty UTF-8 scratch");
         let off_ws = workspace.with_role("string offsets");
-        let mut offsets = off_ws.vec::<i64>(count)?;
+        let mut offsets = batch.take_vec::<i64>(count, "string offsets")?;
         offsets.try_push(0, &off_ws)?;
-        let mut data = workspace.vec::<u8>(data_len)?;
+        let mut data = batch.take_vec::<u8>(data_len, "string bytes")?;
         for (row, &instant) in ns.iter().enumerate() {
             if source_validity.is_valid(row) {
                 formatter.write_prepared(instant, &Tz::DATETIME_COLUMN, &mut scratch);
@@ -247,8 +264,14 @@ impl Column {
                 .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
             offsets.try_push(offset, &off_ws)?;
         }
+        drop(scratch);
+        drop(_scratch_owner);
         source_validity.admit_storage_in(&mut scope)?;
-        let strbuf = StrBuffer::from_admitted_parts(offsets, data, &workspace)?;
+        let strbuf = StrBuffer::try_from_buffers(
+            batch.take_buffer(offsets)?,
+            batch.take_buffer(data)?,
+            source_validity,
+        )?;
         let col = Column::from_str_buffer(strbuf, source_validity.clone())?;
         scope.commit();
         Ok(col)

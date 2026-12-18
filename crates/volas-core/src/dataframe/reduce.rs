@@ -268,39 +268,38 @@ impl DataFrame {
             }
         }
         let mut scope = budget.scope();
-        let output_bytes = (width as u128)
-            .saturating_mul(width as u128)
-            .saturating_mul(std::mem::size_of::<f64>() as u128);
-        if output_bytes > 0 {
-            scope.admit_peak_and_commit(width, output_bytes, 0, "pairwise output")?;
-        }
+        let peak = (width as u128)
+            .saturating_mul(crate::materialization::buffer_bytes::<f64>(width))
+            .saturating_add(crate::materialization::vec_bytes::<Column>(width))
+            .saturating_add(crate::materialization::vec_bytes::<Option<f64>>(width))
+            .saturating_add(crate::materialization::vec_bytes::<String>(width))
+            .saturating_add(crate::materialization::vec_bytes::<&Column>(width))
+            .saturating_add(name_bytes);
+        let mut batch = scope.workspace("pairwise output").admit_batch(width, peak)?;
         let names_ws = scope.workspace("pairwise column names");
-        let sources_ws = scope.workspace("pairwise source columns");
-        let cols_ws = scope.workspace("pairwise columns");
-        let row_ws = scope.workspace("pairwise reduction results");
-        let mut names = names_ws.vec::<String>(width)?;
-        let mut sources = sources_ws.vec::<&Column>(width)?;
+        let mut names = batch.take_vec::<String>(width, "pairwise column names")?;
+        let mut sources = batch.take_vec::<&Column>(width, "pairwise source columns")?;
         for (name, col) in self.names.iter().zip(&self.columns) {
             if col.require_numeric().is_ok() {
-                let mut owned = names_ws.string(name.len())?;
+                let mut owned = batch.take_string(name.len(), "pairwise column names")?;
                 owned.try_push_str(name, &names_ws)?;
-                names.try_push(owned.into_parts().0, &names_ws)?;
-                sources.try_push(col, &sources_ws)?;
+                names.push_reserved(owned.into_parts().0);
+                sources.push_reserved(col);
             }
         }
-        let mut columns = cols_ws.vec::<Column>(width)?;
+        let mut columns = batch.take_vec::<Column>(width, "pairwise columns")?;
         for right in sources.as_slice() {
-            let mut row_values = row_ws.vec::<Option<f64>>(width)?;
+            let mut row_values = batch.take_vec::<Option<f64>>(width, "pairwise reduction results")?;
             let mut has_nulls = false;
             {
                 let mut reduce_scope = scope.scope();
                 for left in sources.as_slice() {
                     match left.reduce(operation, Some(*right), options, &mut reduce_scope)? {
                         Scalar::NA(_) => {
-                            row_values.try_push(None, &row_ws)?;
+                            row_values.push_reserved(None);
                             has_nulls = true;
                         }
-                        Scalar::F64(v) => row_values.try_push(Some(v), &row_ws)?,
+                        Scalar::F64(v) => row_values.push_reserved(Some(v)),
                         other => {
                             return Err(VolasError::DType(format!(
                                 "unexpected pairwise reduction scalar: {other:?}"
@@ -309,19 +308,20 @@ impl DataFrame {
                     }
                 }
             }
-            let workspace = scope.workspace("pairwise output");
-            let mut values = workspace.vec::<f64>(width)?;
+            let mut values = batch.take_vec::<f64>(width, "pairwise output")?;
             for v in row_values.as_slice() {
-                values.try_push(v.unwrap_or(0.0), &workspace)?;
+                values.push_reserved(v.unwrap_or(0.0));
             }
             let validity = if has_nulls {
                 Validity::from_flags_in(row_values.as_slice().iter().map(Option::is_some), false, &mut scope)?
             } else {
                 Validity::dense()
             };
-            columns.try_push(Column::from_f64_buffer(Buffer::from_admitted(values, &workspace)?, validity)?, &cols_ws)?;
+            batch.reclaim_scratch(row_values);
+            columns.push_reserved(Column::from_f64_buffer(batch.take_buffer(values)?, validity)?);
         }
         drop(sources);
+        drop(batch);
         let index = str_index_in_budget(names.as_slice(), &mut scope)?;
         let df = DataFrame::new(names.into_parts().0, columns.into_parts().0, Some(index))?;
         scope.commit();

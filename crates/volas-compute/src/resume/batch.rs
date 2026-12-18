@@ -10,14 +10,14 @@ use super::{
     Activity, Body, IndicatorCodec, IndicatorCursor, IndicatorKernel, IndicatorState, StageSpecs,
 };
 use crate::buf::{
-    AdmittedValidity, admit_f64_vec, bool_column_from_admitted, contiguous_input,
+    admit_f64_vec, bool_column_from_admitted, contiguous_input,
     dense_batch_output, f64_column_from_admitted, stage_contiguous_inputs,
     stage_contiguous_slice, try_dense_batch_output,
 };
 use crate::missing::{validate_inputs_at, KernelClock};
 use crate::raw::indicators::MaStage;
 use volas_core::materialization::{AdmittedVec, AdmittedWorkspace};
-use volas_core::{Column, DType, MemoryBudget, NanPolicy, PhysicalRow, Reduction, Result, VolasError};
+use volas_core::{AdmittedValidityBuilder, Column, DType, MemoryBudget, NanPolicy, PhysicalRow, Reduction, Result, VolasError};
 use crate::Clock;
 
 /// Bound column operands anchored at an absolute `origin` row.
@@ -83,7 +83,7 @@ impl CapturePlan<'_> {
         } else {
             workspace.vec::<bool>(0)?
         };
-        let mut validity = AdmittedValidity::new(out_len, workspace)?;
+        let mut validity = AdmittedValidityBuilder::new(out_len, workspace)?;
 
         let scalar_tail = PipelineSpec::of(&self.codec.kernel).filter(|spec| spec.can_finish_from_scalar_tail());
         let fresh_mavp_warmup = request.initial.is_some_and(|initial| {
@@ -123,7 +123,7 @@ impl CapturePlan<'_> {
             } else {
                 f64_values.try_push(value.unwrap_or_default(), workspace)?;
             }
-            validity.push(value.is_some());
+            validity.push(value.is_some())?;
             let abs_end = origin + local_row + 1;
             if marks_iter.next_if_eq(&abs_end).is_some() {
                 let mark_state = state.fork_owned(&self.codec, workspace)?;
@@ -132,7 +132,7 @@ impl CapturePlan<'_> {
         }
 
         let end = state.into_owned(&self.codec, workspace)?;
-        let validity = validity.finish(workspace)?;
+        let validity = validity.finish()?;
         let values = if out_dtype == DType::Bool {
             bool_column_from_admitted(bool_values, validity, workspace)?
         } else {
@@ -219,7 +219,7 @@ impl IndicatorCodec {
             return Ok(IndicatorCapture { values, end: state, marks: marks_out });
         }
         let mut f64_values = workspace.vec::<f64>(out_len)?;
-        let mut validity = AdmittedValidity::new(out_len, workspace)?;
+        let mut validity = AdmittedValidityBuilder::new(out_len, workspace)?;
         let mut marks_iter = request.marks.iter().map(|m| m.0).peekable();
         let mut observers: [_; 2] = std::array::from_fn(|slot| {
             request.input.columns[slot].capture_nan_fact(local_start..local_end)
@@ -236,13 +236,13 @@ impl IndicatorCodec {
                 observe(local_row);
             }
             f64_values.try_push(value.unwrap_or_default(), workspace)?;
-            validity.push(value.is_some());
+            validity.push(value.is_some())?;
             let abs_end = row + 1;
             if marks_iter.next_if_eq(&abs_end).is_some() {
                 marks_out.try_push((abs_end, state.fork(workspace)?), workspace)?;
             }
         }
-        let validity = validity.finish(workspace)?;
+        let validity = validity.finish()?;
         let values = f64_column_from_admitted(f64_values, validity, workspace)?;
         Ok(IndicatorCapture { values, end: state, marks: marks_out })
     }
@@ -337,16 +337,16 @@ impl IndicatorCodec {
             &h_col, &l_col, &c_col, origin, period, bb_mult, kc_mult, on, workspace,
         )?;
         let mut f64_values = workspace.vec::<f64>(out_len)?;
-        let mut validity = AdmittedValidity::new(out_len, workspace)?;
+        let mut validity = AdmittedValidityBuilder::new(out_len, workspace)?;
         for local_row in local_start..local_end {
             let valid = full_out.is_valid(local_row);
             f64_values.try_push(if valid { full_out.get_f64(local_row) } else { 0.0 }, workspace)?;
-            validity.push(valid);
+            validity.push(valid)?;
         }
         for mark in request.marks {
             marks_out.try_push((mark.0, make_state(mark.0)), workspace)?;
         }
-        let validity = validity.finish(workspace)?;
+        let validity = validity.finish()?;
         let values = f64_column_from_admitted(f64_values, validity, workspace)?;
         Ok(IndicatorCapture { values, end: make_state(row_end), marks: marks_out })
     }
@@ -436,7 +436,7 @@ impl IndicatorCodec {
             let scope = budget.scope();
             let workspace = scope.workspace("indicator column bytes");
             let mut state = self.start_prefix(origin, len, &workspace)?;
-            let mut validity = AdmittedValidity::new(len, &workspace)?;
+            let mut validity = AdmittedValidityBuilder::new(len, &workspace)?;
             let col = match out_dtype {
                 DType::Bool => {
                     let mut values = workspace.vec(len)?;
@@ -444,9 +444,9 @@ impl IndicatorCodec {
                     for row in 0..len {
                         let value = state.step_columns(inputs, origin, row, &workspace)?;
                         values.try_push(value.is_some_and(super::decode_bool_word), &workspace)?;
-                        validity.push(value.is_some());
+                        validity.push(value.is_some())?;
                     }
-                    let validity = validity.finish(&workspace)?;
+                    let validity = validity.finish()?;
                     bool_column_from_admitted(values, validity, &workspace)?
                 }
                 _ => {
@@ -455,9 +455,9 @@ impl IndicatorCodec {
                     for row in 0..len {
                         let value = state.step_columns(inputs, origin, row, &workspace)?;
                         values.try_push(value.unwrap_or_default(), &workspace)?;
-                        validity.push(value.is_some());
+                        validity.push(value.is_some())?;
                     }
-                    let validity = validity.finish(&workspace)?;
+                    let validity = validity.finish()?;
                     f64_column_from_admitted(values, validity, &workspace)?
                 }
             };

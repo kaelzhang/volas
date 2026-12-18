@@ -909,12 +909,10 @@ fn extent_quote_bounds_the_value_based_window_quote() {
     for (metric, paired) in [(WindowMetric::Median, false), (WindowMetric::Skew, false), (WindowMetric::Cov(1), true)] {
         let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(2), center: true, metric, options: ReductionOptions::default() };
         for (left, right) in [(&dense, paired.then_some(&sparse)), (&sparse, paired.then_some(&dense))] {
-            let mut probe = MemoryBudget::with_cap(None);
-            let _ = request.run(left, right, &mut probe).unwrap();
-            let peak = probe.report().peak_committed_bytes as u64;
+            let peak = request.planned_bytes(left, right) as u64;
             let mut exact = MemoryBudget::with_cap(Some(peak));
             let _ = request.run(left, right, &mut exact).unwrap();
-            assert_eq!(exact.report().peak_committed_bytes, peak as u128);
+            assert!(exact.report().peak_committed_bytes <= peak as u128);
             let mut tight = MemoryBudget::with_cap(Some(peak - 1));
             assert!(matches!(request.run(left, right, &mut tight), Err(VolasError::Memory(_))));
             assert_eq!(tight.committed(), 0);

@@ -799,70 +799,77 @@ fn string_views_valid(data: &ArrayData) -> Result<()> {
 
 /// Byte estimate for the owned `Fields` built from a stream's `FFI_ArrowSchema`.
 pub(crate) fn stream_schema_storage(schema: &FFI_ArrowSchema) -> u128 {
-    let width = schema.children().count() as u128;
+    use volas_core::materialization::vec_bytes;
+
+    let width = schema.children().count();
+    if width == 0 {
+        return 0;
+    }
     let names = schema
         .children()
-        .map(|child| child.name().map_or(0, str::len) as u128)
-        .sum::<u128>();
-    let type_bytes = schema.children().map(schema_type_storage).sum::<u128>();
-    let header = 2 * size_of::<usize>() as u128;
-    if width == 0 {
-        0
-    } else {
-        header
-            + width * (size_of::<Field>() as u128 + header + size_of::<arrow_schema::FieldRef>() as u128)
-            + names
-            + type_bytes
-    }
+        .map(|child| vec_bytes::<u8>(child.name().map_or(0, str::len)))
+        .fold(0u128, u128::saturating_add);
+    let type_bytes = schema
+        .children()
+        .map(schema_type_storage)
+        .fold(0u128, u128::saturating_add);
+    let arc_header = vec_bytes::<usize>(2);
+    arc_header
+        .saturating_add(vec_bytes::<Field>(width))
+        .saturating_add(arc_header.saturating_mul(width as u128))
+        .saturating_add(vec_bytes::<arrow_schema::FieldRef>(width))
+        .saturating_add(names)
+        .saturating_add(type_bytes)
 }
 
 fn schema_type_storage(schema: &FFI_ArrowSchema) -> u128 {
+    use volas_core::materialization::vec_bytes;
+
     let zone = schema
         .format()
         .strip_prefix("ts")
         .and_then(|format| format.split_once(':'))
-        .map_or(0, |(_, zone)| {
+        .map_or(0u128, |(_, zone)| {
             if zone.is_empty() {
                 0
             } else {
-                zone.len() + 3 * size_of::<usize>() - 1
+                vec_bytes::<u8>(zone.len())
+                    .saturating_add(vec_bytes::<usize>(3))
+                    .saturating_sub(1)
             }
         });
-    let dictionary = schema.dictionary().map_or(0, |child| {
-        2 * size_of::<DataType>() as u128 + schema_type_storage(child)
+    let dictionary = schema.dictionary().map_or(0u128, |child| {
+        vec_bytes::<DataType>(2).saturating_add(schema_type_storage(child))
     });
-    zone as u128 + dictionary
+    zone.saturating_add(dictionary)
 }
 
 /// Build a stream schema's `Fields` after `stream_schema_storage` admission.
 pub(crate) fn stream_fields(schema: &FFI_ArrowSchema) -> Result<Fields> {
+    use volas_core::materialization::vec_bytes;
+
     let count = schema.children().count();
     if count == 0 {
         return Ok(Fields::empty());
     }
-    let mut fields = Vec::new();
-    fields.try_reserve_exact(count).map_err(|_| {
-        VolasError::memory_failure(
-            format!("cannot reserve {count} Arrow schema fields"),
-            false,
-            u128::from(volas_core::host_memory()),
-            0,
-        )
-    })?;
+    let name_bytes = schema
+        .children()
+        .map(|child| vec_bytes::<u8>(child.name().map_or(0, str::len)))
+        .fold(0u128, u128::saturating_add);
+    let peak = vec_bytes::<arrow_schema::FieldRef>(count).saturating_add(name_bytes);
+    let host = volas_core::MemoryBudget::host_default();
+    let ws = host.workspace("Arrow schema fields");
+    let mut batch = ws.admit_batch(count, peak)?;
+    let mut fields = batch.take_vec::<arrow_schema::FieldRef>(count, "Arrow schema fields")?;
     for child in schema.children() {
         let raw_name = child.name().unwrap_or("");
-        let mut name = String::new();
-        name.try_reserve_exact(raw_name.len()).map_err(|_| {
-            VolasError::memory_failure(
-                format!("cannot reserve {} Arrow schema name bytes", raw_name.len()),
-                false,
-                u128::from(volas_core::host_memory()),
-                0,
-            )
-        })?;
-        name.push_str(raw_name);
+        let mut name_buf = batch.take_vec::<u8>(raw_name.len(), "Arrow schema name bytes")?;
+        name_buf.try_extend_from_slice(raw_name.as_bytes(), &ws)?;
+        let (bytes, _owner) = name_buf.into_parts();
+        let name = String::from_utf8(bytes).expect("copied from &str");
         let dtype = DataType::try_from(child).map_err(arrow_error)?;
-        fields.push(std::sync::Arc::new(Field::new(name, dtype, child.nullable())));
+        fields.try_push(std::sync::Arc::new(Field::new(name, dtype, child.nullable())), &ws)?;
     }
+    let (fields, _owner) = fields.into_parts();
     Ok(fields.into())
 }

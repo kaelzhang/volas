@@ -26,7 +26,7 @@ fn read_rows(
 pub(crate) fn write_rows<'py>(
     parent: &Bound<'py, PySeries>,
     value: &Bound<'py, PyAny>,
-    select: impl FnOnce(&PySeries, &mut volas_core::MemoryBudget) -> Result<Vec<usize>, DeferredError<'py>>,
+    select: impl FnOnce(&PySeries, &mut volas_core::MemoryBudget) -> Result<volas_core::AdmittedVec<usize>, DeferredError<'py>>,
     scalar: bool,
 ) -> PyResult<()> {
     let py = value.py();
@@ -42,17 +42,16 @@ pub(crate) fn write_rows<'py>(
             let mut select_scope = scope.scope();
             select(&series, &mut select_scope)?
         };
-        fund_positions(&rows, "cell-write positions", &mut scope)?;
         let dtype = series.inner.dtype();
         let values = if scalar {
             assignment_scalar(value, dtype, &mut scope)?
         } else {
-            resolve_assignment(value, dtype, &Labels::whole(series.inner.index()), &rows, &mut scope)?
+            resolve_assignment(value, dtype, &Labels::whole(series.inner.index()), rows.as_slice(), &mut scope)?
         };
         Ok((rows, values))
     })();
     let (rows, values) = prepared.map_err(|err| err.into_pyerr(py))?;
-    parent.try_borrow_mut()?.inner.scatter_in_budget(&rows, &values, &mut scope).map_err(pyerr)
+    parent.try_borrow_mut()?.inner.scatter_in_budget(rows.as_slice(), &values, &mut scope).map_err(pyerr)
 }
 
 /// Positional Series selection and assignment.
@@ -118,9 +117,9 @@ impl SeriesIat {
     }
 
     fn __setitem__(&self, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        write_rows(self.parent.bind(value.py()), value, |s, _| {
+        write_rows(self.parent.bind(value.py()), value, |s, budget| {
             let key = key.extract::<Position>()?;
-            Ok(vec![norm_idx(key.0, s.inner.len())?])
+            Ok(fund_positions(&[norm_idx(key.0, s.inner.len())?], "cell-write positions", budget)?)
         }, true)
     }
 }
@@ -143,8 +142,9 @@ impl SeriesAt {
     }
 
     fn __setitem__(&self, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        write_rows(self.parent.bind(value.py()), value, |s, _| {
-            Ok(vec![scalar_label_position(key, &Labels::whole(s.inner.index()))?])
+        write_rows(self.parent.bind(value.py()), value, |s, budget| {
+            let pos = scalar_label_position(key, &Labels::whole(s.inner.index()))?;
+            Ok(fund_positions(&[pos], "cell-write positions", budget)?)
         }, true)
     }
 }

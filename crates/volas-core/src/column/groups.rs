@@ -107,7 +107,7 @@ impl<'a> RowGroups<'a> {
 
     fn reduce_inner(&self, source: &Column, op: CombineOp, spare: usize, bytes: usize, headroom: bool) -> GroupResult<Column> {
         let capacity = FoldCapacity { spare, bytes, headroom };
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::ephemeral_host();
         let fold = self.plan_fold_inner(source, op, ReductionOptions::default(), capacity)?;
         fold.execute(&mut budget)
     }

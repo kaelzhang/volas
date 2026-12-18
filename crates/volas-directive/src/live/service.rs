@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
 use volas_core::{
-    CastTarget, CellWrite, Column, DataFrame, IndexKind, MemoryBudget, Result, Series,
+    CastTarget, CellWrite, Column, DataFrame, IndexKind, MemoryBudget, PhysicalRow, Result, Series,
     VolasError,
 };
 use volas_time::{AggSpec, FormingBar, FormingEdit, TimeFrame};
@@ -13,7 +13,7 @@ use volas_time::{AggSpec, FormingBar, FormingEdit, TimeFrame};
 use crate::operands::Frame;
 use crate::types::Ast;
 
-use super::coords::{PhysRow, VisRow};
+use super::coords::VisRow;
 use super::publish::CacheChange;
 use super::state_buffer::CarriedState;
 use super::transaction::{FrameTransaction, InPlaceOutcome};
@@ -29,7 +29,7 @@ struct InPlaceStepGuard<'a> {
     live: &'a mut LiveFrame,
     name: String,
     pos: Option<usize>,
-    row: PhysRow,
+    row: PhysicalRow,
     prev_cell: Option<volas_core::Scalar>,
     valid_rows: usize,
     first_present: Option<std::num::NonZeroUsize>,
@@ -47,7 +47,7 @@ impl<'a> InPlaceStepGuard<'a> {
     fn capture(live: &'a mut LiveFrame, name: &str) -> Option<Self> {
         let m = live.computed.get(name)?;
         let pos = live.frame.column_pos(name);
-        let row = PhysRow(live.height().saturating_sub(1));
+        let row = PhysicalRow(live.height().saturating_sub(1));
         let prev_cell = pos.filter(|_| live.height() > 0).map(|p| {
             let col = &live.frame.columns()[p];
             if col.is_valid(row.as_usize()) {

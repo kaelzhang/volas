@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 use volas_core::index::RowStride;
-use volas_core::MemoryBudget;
+use volas_core::{AdmittedVec, MemoryBudget};
 use volas_directive::live::RowSelection;
 
 use crate::errors::{pyerr, service_pyerr};
@@ -13,8 +13,29 @@ pub(crate) enum RowSel {
     Contiguous(std::ops::Range<usize>),
     /// A regularly spaced selection in traversal order.
     Stride(RowStride),
-    /// The rows at these positions, in this order.
-    Positions(Vec<usize>),
+    /// The rows at these positions, in this order, charged to the caller's budget until drop.
+    Positions(AdmittedVec<usize>),
+}
+
+/// Materialize `stride` into an admitted position buffer charged to `budget` until drop.
+pub(crate) fn stride_positions(
+    stride: RowStride, role: &'static str, budget: &MemoryBudget,
+) -> PyResult<AdmittedVec<usize>> {
+    let (first, count, step) = stride.parts();
+    if step == 0 {
+        return Err(pyerr(volas_core::VolasError::Value("row stride cannot be zero".into())));
+    }
+    let last = first as i128 + step as i128 * count.saturating_sub(1) as i128;
+    if count > 0 && usize::try_from(last).is_err() {
+        return Err(pyerr(volas_core::VolasError::Index("row stride is out of bounds".into())));
+    }
+    let ws = budget.workspace(role);
+    let mut out = ws.vec(count).map_err(pyerr)?;
+    for idx in 0..count {
+        let pos = first.wrapping_add_signed(step.wrapping_mul(idx as isize));
+        out.try_push(pos, &ws).map_err(pyerr)?;
+    }
+    Ok(out)
 }
 
 impl RowSel {
@@ -23,16 +44,7 @@ impl RowSel {
         Self::Contiguous(start..end)
     }
 
-    /// The positions these rows are, in order.
-    pub(crate) fn positions(self) -> PyResult<Vec<usize>> {
-        match self {
-            RowSel::Contiguous(range) => RowStride::new(range.start, range.len(), 1).positions().map_err(pyerr),
-            RowSel::Stride(stride) => stride.positions().map_err(pyerr),
-            RowSel::Positions(p) => Ok(p),
-        }
-    }
-
-    pub(crate) fn checked_positions(self, budget: &MemoryBudget) -> PyResult<Vec<usize>> {
+    pub(crate) fn checked_positions(self, budget: &MemoryBudget) -> PyResult<AdmittedVec<usize>> {
         match self {
             Self::Positions(p) => Ok(p),
             Self::Contiguous(range) => {
@@ -41,17 +53,9 @@ impl RowSel {
                 for pos in range {
                     out.try_push(pos, &ws).map_err(pyerr)?;
                 }
-                Ok(out.into_parts().0)
+                Ok(out)
             }
-            Self::Stride(stride) => {
-                let (_, count, _) = stride.parts();
-                let ws = budget.workspace("selected row positions");
-                let mut out = ws.vec(count).map_err(pyerr)?;
-                for pos in stride.positions().map_err(pyerr)? {
-                    out.try_push(pos, &ws).map_err(pyerr)?;
-                }
-                Ok(out.into_parts().0)
-            }
+            Self::Stride(stride) => stride_positions(stride, "selected row positions", budget),
         }
     }
 
@@ -59,7 +63,7 @@ impl RowSel {
         match self {
             RowSel::Contiguous(range) => RowSelection::Contiguous(range.clone()),
             RowSel::Stride(stride) => RowSelection::Strided(*stride),
-            RowSel::Positions(p) => RowSelection::Positions(p),
+            RowSel::Positions(p) => RowSelection::Positions(p.as_slice()),
         }
     }
 }
@@ -73,9 +77,6 @@ impl PyDataFrame {
         &self, view: &Fresh, sel: &RowSel, budget: &mut MemoryBudget,
     ) -> PyResult<PyDataFrame> {
         let mut scope = budget.scope();
-        if let RowSel::Positions(positions) = sel {
-            crate::frame_index::fund_positions(positions, "selected row positions", &mut scope)?;
-        }
         scope.mark_transient();
         let result = view.physical().select_rows(sel.selection(), &mut scope).map_err(service_pyerr)?;
         scope.commit();

@@ -5,6 +5,7 @@ use std::cell::Cell;
 use volas_compute::metadata::{BollLine, LinregLine};
 use volas_compute::resume::{KernelPoints, StepOutcome};
 use volas_compute::{Clock, IndicatorCodec, IndicatorKernel};
+use volas_core::materialization::vec_bytes;
 use volas_core::{MemoryBudget, VolasError};
 
 #[derive(Clone, Copy)]
@@ -80,8 +81,8 @@ unsafe impl GlobalAlloc for Allocator {
 
 fn probe<T>(extent: usize, fail_values: bool, run: impl FnOnce() -> T) -> (T, Buffers) {
     BUFFERS.set(Some(Buffers {
-        positions: extent * size_of::<usize>(),
-        values: extent * size_of::<Option<f64>>(),
+        positions: vec_bytes::<usize>(extent) as usize,
+        values: vec_bytes::<Option<f64>>(extent) as usize,
         fail_values,
         fail_after_prefix: None,
         allocations: 0,
@@ -105,7 +106,7 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
         IndicatorKernel::Bollinger { period: 4, times: 2.0, line: BollLine::Upper },
         Default::default(),
     ).unwrap();
-    let row_bytes = size_of::<usize>() + size_of::<Option<f64>>();
+    let row_bytes = (vec_bytes::<usize>(1) + vec_bytes::<Option<f64>>(1)) as usize;
     let budget = MemoryBudget::with_cap(Some((3 * row_bytes) as u64 + 80));
     let storage = budget.workspace("growing window");
     let mut state = codec.start(0, &storage).unwrap();
@@ -130,7 +131,7 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
     });
     assert!(matches!(refused, Err(VolasError::Memory(message)) if message.message.contains("reserve 2 window entries")));
     assert_eq!((bytes.allocations, bytes.refusals, bytes.live), (1, 1, 0));
-    assert_eq!(bytes.peak as usize, 2 * size_of::<usize>());
+    assert_eq!(bytes.peak as u128, vec_bytes::<usize>(2));
     assert_eq!(checkpoint(&codec, &state), original);
     assert_eq!(state.cursor().next_row, cursor.next_row);
     assert_eq!(budget.committed(), committed_before);
@@ -156,7 +157,7 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
 #[test]
 fn projection_refusal_discards_both_candidate_buffers() {
     const PERIOD: usize = 32;
-    let row_bytes = size_of::<usize>() + size_of::<Option<f64>>();
+    let row_bytes = (vec_bytes::<usize>(1) + vec_bytes::<Option<f64>>(1)) as usize;
     let cap = ((2 * PERIOD - 1) * row_bytes) as u64 + 80;
     let budget = MemoryBudget::with_cap(Some(cap));
     let storage = budget.workspace("regression projection");
@@ -197,7 +198,7 @@ fn projection_refusal_discards_both_candidate_buffers() {
 
 #[test]
 fn an_overwide_capture_cannot_grow_the_admitted_buffer() {
-    let bytes = size_of::<(usize, std::ops::Range<usize>)>() + size_of::<f64>();
+    let bytes = KernelPoints::uniform_capture_bytes(1, 1);
     let budget = MemoryBudget::with_cap(Some(bytes as u64));
     let mut points = KernelPoints::try_with_uniform_workspace(1, 1, budget.workspace("one checkpoint")).unwrap();
     let mut called = false;
@@ -206,10 +207,10 @@ fn an_overwide_capture_cannot_grow_the_admitted_buffer() {
         Err(VolasError::Value(_)),
     ));
     assert!(!called && points.is_empty());
-    assert_eq!(points.allocated_bytes(), bytes as u128);
+    assert_eq!(points.allocated_bytes(), bytes);
     points.try_capture(1, 1, |words| words[0] = -0.0).unwrap();
     assert_eq!(points.at(1).unwrap()[0].to_bits(), (-0.0_f64).to_bits());
-    assert_eq!(budget.committed(), bytes as u128);
+    assert_eq!(budget.committed(), bytes);
     drop(points);
     assert_eq!(budget.committed(), 0);
 }

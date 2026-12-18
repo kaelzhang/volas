@@ -5,8 +5,8 @@ use std::cell::Cell;
 use std::ptr;
 use std::sync::Arc;
 
-use volas_core::materialization::MemoryBudget;
-use volas_core::VolasError;
+use volas_core::materialization::{wide_spill_bytes, MemoryBudget};
+use volas_core::{Buffer, Column, DataFrame, SliceMode, Validity, VolasError};
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
@@ -177,16 +177,8 @@ fn numeric_spill_and_ordinary_growth_compete_for_the_same_peak() {
     let spill = control.report().live_bytes;
     assert!(spill > 0);
 
-    let mut probe = MemoryBudget::host_default();
-    let spill_header = {
-        let scope = probe.scope();
-        let spill_budget = scope.workspace("probe spill").admit_wide_spill().unwrap();
-        let bytes = scope.committed();
-        assert!(bytes > 0);
-        drop(spill_budget);
-        assert_eq!(scope.committed(), 0);
-        bytes
-    };
+    let spill_header = wide_spill_bytes();
+    assert!(spill_header > 0);
 
     let mut budget = MemoryBudget::with_cap(Some((spill_header + spill + 7) as u64));
     let scope = budget.scope();
@@ -234,12 +226,7 @@ fn admit_wide_spill_refuses_zero_cap_before_allocating() {
     drop(scope);
     assert_eq!(zero.committed(), 0);
 
-    let mut probe = MemoryBudget::host_default();
-    let header_bytes = {
-        let scope = probe.scope();
-        let _spill = scope.workspace("probe").admit_wide_spill().unwrap();
-        scope.committed()
-    };
+    let header_bytes = wide_spill_bytes();
     assert!(header_bytes > 0);
 
     let mut tight = MemoryBudget::with_cap(Some((header_bytes - 1) as u64));
@@ -289,4 +276,90 @@ fn into_owner_and_explicit_cap_refusal_at_allocator_boundary() {
     assert!(matches!(host_err, VolasError::Memory(_)));
     assert!(!scope.is_explicit_cap_refusal(&host_err));
     assert_eq!(scope.committed(), 0);
+}
+
+#[test]
+fn cross_budget_clone_charges_slab_and_foreign_owned_header_and_payload() {
+    // V1 AR3-02 / V1#2 regression: ReadOnly slice of multi-column dense F64 DataFrame
+    // pools columns into an admitted_slab Owner::Slab buffer. Cloning into a tight
+    // budget_b (1 KB) must fail and must charge both header + payload when sufficient.
+    let rows = 1024usize;
+    let df = DataFrame::new(
+        vec!["a".into(), "b".into()],
+        vec![Column::f64(vec![1.5; rows]), Column::f64(vec![2.5; rows])],
+        None,
+    )
+    .unwrap();
+
+    let mut budget_a = MemoryBudget::host_default();
+    let slab_rows = rows - 1;
+    let sliced = df
+        .slice_rows_in_budget(0, slab_rows, SliceMode::ReadOnly, &mut budget_a)
+        .unwrap();
+    let slab_payload = (2 * slab_rows * std::mem::size_of::<f64>()) as u128;
+    assert!(budget_a.committed() > slab_payload);
+
+    let mut tight_b = MemoryBudget::with_cap(Some(1024));
+    assert!(matches!(
+        sliced.try_clone_in_budget(&mut tight_b),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight_b.committed(), 0);
+
+    let mut ample_b = MemoryBudget::host_default();
+    let cloned = sliced.try_clone_in_budget(&mut ample_b).unwrap();
+    assert!(
+        ample_b.committed() > slab_payload,
+        "cross-budget clone of admitted_slab must charge both slab header and payload"
+    );
+    drop(cloned);
+    drop(sliced);
+    drop(df);
+    assert_eq!(ample_b.committed(), 0);
+    assert_eq!(budget_a.committed(), 0);
+
+    // Same contract for Buffer::from_foreign_owned.
+    let foreign_a = MemoryBudget::host_default();
+    let foreign_bytes = (rows * std::mem::size_of::<f64>()) as u128;
+    let backing = Arc::new(vec![3.25_f64; rows]);
+    let owner = foreign_a
+        .workspace("foreign payload")
+        .reserve(rows, foreign_bytes)
+        .unwrap()
+        .into_owner(foreign_bytes)
+        .unwrap();
+    let foreign_buf = unsafe {
+        Buffer::from_foreign_owned(
+            std::ptr::NonNull::new(backing.as_ptr() as *mut f64).unwrap(),
+            rows,
+            Arc::clone(&backing) as Arc<dyn std::any::Any + Send + Sync>,
+            owner,
+            &foreign_a.workspace("foreign header"),
+        )
+        .unwrap()
+    };
+    let foreign_df = DataFrame::new(
+        vec!["f".into()],
+        vec![Column::from_f64_buffer(foreign_buf, Validity::dense()).unwrap()],
+        None,
+    )
+    .unwrap();
+
+    let mut tight_foreign_b = MemoryBudget::with_cap(Some(1024));
+    assert!(matches!(
+        foreign_df.try_clone_in_budget(&mut tight_foreign_b),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight_foreign_b.committed(), 0);
+
+    let mut ample_foreign_b = MemoryBudget::host_default();
+    let cloned_foreign = foreign_df.try_clone_in_budget(&mut ample_foreign_b).unwrap();
+    assert!(
+        ample_foreign_b.committed() > foreign_bytes,
+        "cross-budget clone of from_foreign_owned must charge both header and payload"
+    );
+    drop(cloned_foreign);
+    drop(foreign_df);
+    assert_eq!(ample_foreign_b.committed(), 0);
+    assert_eq!(foreign_a.committed(), 0);
 }

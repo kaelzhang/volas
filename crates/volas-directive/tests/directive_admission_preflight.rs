@@ -3,18 +3,13 @@
 //! and one-shot directive execution.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, VolasError};
+use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, vec_bytes};
+use volas_core::{Buffer, CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, VolasError};
 use volas_directive::live::{FrameEdit, LiveFrame};
 use volas_directive::{bind_live_frame, execute_in, parse, ServiceError};
 
 fn str_col(rows: &[&str]) -> Column {
     Column::str_from_options(rows.iter().map(|s| Some((*s).to_string())))
-}
-
-fn resident_bytes(live: &LiveFrame) -> u64 {
-    let mut probe = MemoryBudget::host_default();
-    let _cloned = live.try_clone(&mut probe).unwrap();
-    probe.report().committed_bytes as u64
 }
 
 fn shared_string_frame(nrows: usize, ncols: usize, string_col: Column) -> LiveFrame {
@@ -106,7 +101,7 @@ fn compact_tail_lead_before_bytes_refused_atomically_before_allocating() {
     // Kept tail [6..12] holds empty strings; 4-row lead [2..6] includes row 5's
     // 16 KiB string * 32 cols = 512 KiB. Cap fits 4 columns (~128 KiB) + existing
     // frame admission, so refusal must happen before allocating lead columns.
-    let base_bytes = resident_bytes(&live);
+    let base_bytes = live.frame().admit_storage_bytes() as u64;
     let cap = base_bytes + 128 * 1024;
     let mut tight = MemoryBudget::with_cap(Some(cap));
     let err = live.compact_to(6, &mut tight).unwrap_err();
@@ -142,7 +137,9 @@ fn lead_trimmed_drop_and_writes_refused_atomically_before_allocating() {
     let mut sub = live.slice_rows(nrows - 1, nrows, &mut setup).unwrap();
     let before = sub.frame().column("ma:7").unwrap().get_f64(0);
     let ma_pos = sub.frame().column_pos("ma:7").unwrap();
-    let base_bytes = resident_bytes(&sub);
+    let shared_lead_bytes =
+        buffer_bytes::<f64>(nrows) + utf8_buffer_bytes(nrows, (nrows - 1) * 8192);
+    let base_bytes = (sub.frame().admit_storage_bytes() + shared_lead_bytes) as u64;
 
     // 1. drop(["ma:7"]) trims lead from 6 -> 3 rows (~768 KiB). Cap allows ~128 KiB extra.
     let cap = base_bytes + 128 * 1024;
@@ -269,8 +266,8 @@ fn combined_half_cap_cached_and_exec_refused_before_allocating() {
     let df = DataFrame::new(vec![], vec![], Some(index)).unwrap();
     let mut live = LiveFrame::new(df.clone()).unwrap();
 
-    // Fits one 8-byte column (64 KiB) with room to spare, but NOT two (128 KiB).
-    let cap = (n as u64) * 16 - 1;
+    // Fits one f64 column buffer with room to spare, but NOT two.
+    let cap = (2 * buffer_bytes::<f64>(n) - 1) as u64;
     for expr in [
         "ema:5@(1)",
         "ma:5@(1)",
@@ -313,8 +310,8 @@ fn distinct_scalar_operands_mavp_refused_before_materializing_literals() {
     let n = 4096usize;
     let index = Index::new(None, IndexKind::Range { start: 0, len: n }).unwrap();
     let df = DataFrame::new(vec![], vec![], Some(index)).unwrap();
-    // Fits 2 columns (n * 16), does NOT fit 2 distinct literals + 1 output (n * 24).
-    let cap = (n as u64) * 24 - 1;
+    // Fits 2 f64 column buffers, does NOT fit 2 distinct literals + 1 output.
+    let cap = (3 * buffer_bytes::<f64>(n) - 1) as u64;
     let mut budget = MemoryBudget::with_cap(Some(cap));
     let ast = parse("mavp:2,3,1@(1),(2)").unwrap();
     let err = execute_in(&df, &ast, IndicatorOptions::default(), &mut budget).unwrap_err();
@@ -323,5 +320,53 @@ fn distinct_scalar_operands_mavp_refused_before_materializing_literals() {
     assert!(msg.contains("literal values"), "{msg}");
     let report = budget.report();
     assert_eq!(report.committed_bytes, 0);
+    assert!(report.refusal_count >= 1);
+}
+
+#[test]
+fn multi_column_lead_join_counts_owner_headers_upfront() {
+    let nrows = 20usize;
+    let ncols = 32usize;
+    let mut names = Vec::with_capacity(ncols + 1);
+    let mut cols = Vec::with_capacity(ncols + 1);
+    names.push("close".to_string());
+    cols.push(Column::f64((1..=nrows).map(|i| i as f64).collect()));
+    for i in 0..ncols {
+        names.push(format!("v_{i}"));
+        cols.push(Column::f64((0..nrows).map(|r| (i * nrows + r) as f64).collect()));
+    }
+    let df = DataFrame::new(names, cols, None).unwrap();
+    let mut live = LiveFrame::new(df).unwrap();
+    let mut setup = MemoryBudget::host_default();
+    install(&mut live, "ma:5", &mut setup).unwrap();
+
+    // Slicing the last row [19..20] needs 4 lead rows [15..19] across 33 data columns
+    // (2 * 4 < 20, so lead is copied via join_segments_batch).
+    let data_cols = ncols + 1;
+    let lead_rows = 4usize;
+    let slice_bytes: u128 = live
+        .frame()
+        .columns()
+        .iter()
+        .map(|col| col.slice_with_spare_bytes(nrows - 1, nrows, 0))
+        .sum();
+    let lead_payload_only = (data_cols as u128) * vec_bytes::<f64>(lead_rows);
+    let lead_exact = (data_cols as u128) * buffer_bytes::<f64>(lead_rows);
+    assert_eq!(
+        lead_exact - lead_payload_only,
+        (data_cols as u128) * (Buffer::<f64>::VEC_OWNER_BYTES as u128)
+    );
+
+    // Cap = slice_bytes + lead payload only (short by data_cols * VEC_OWNER_BYTES):
+    // must be refused upfront before slicing or materializing any column.
+    let mut short = MemoryBudget::with_cap(Some((slice_bytes + lead_payload_only) as u64));
+    let err = live
+        .slice_rows(nrows - 1, nrows, &mut short)
+        .err()
+        .expect("expected MemoryError when short by owner headers");
+    assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
+    let report = short.report();
+    assert_eq!(report.committed_bytes, 0);
+    assert_eq!(report.peak_committed_bytes, 0);
     assert!(report.refusal_count >= 1);
 }

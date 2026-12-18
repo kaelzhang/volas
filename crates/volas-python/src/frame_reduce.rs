@@ -60,9 +60,7 @@ impl PyDataFrame {
         per_column(op, axis)?;
         let view = self.data_view(&mut MemoryBudget::host_default())?;
         let mut counts = Vec::new();
-        counts
-            .try_reserve_exact(view.width())
-            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "column counts")))?;
+        crate::errors::reserve_exact_vec(&mut counts, view.width(), "column counts")?;
         counts.extend(view.columns().iter().map(|col| count(col) as i64));
         named_values(view.names().to_vec(), Column::i64(counts))
     }
@@ -424,7 +422,7 @@ impl PyDataFrame {
     /// Count missing cells.
     #[pyo3(signature = (axis = Axis::Index), text_signature = "($self, /, axis=0)")]
     pub(crate) fn na_count(&self, axis: Axis) -> PyResult<PySeries> {
-        self.count_slots("na_count", &axis, Column::na_count)
+        self.count_slots("na_count", &axis, Column::null_count)
     }
 
     /// Count valid floating-point NaN cells.

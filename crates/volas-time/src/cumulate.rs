@@ -3,9 +3,9 @@
 use std::borrow::Cow;
 
 use volas_core::column::join::ColumnSegment;
-use volas_core::materialization::{AdmittedVec, capacity_overflow};
+use volas_core::materialization::{buffer_bytes, capacity_overflow, vec_bytes, AdmittedVec};
 use volas_core::{
-    Buffer, DataFrame, IndexKind, InstantNs, MemoryBudget, Result, RowGroups, Tz, VolasError,
+    DataFrame, IndexKind, InstantNs, MemoryBudget, Result, RowGroups, Tz, VolasError,
 };
 
 use crate::agg::AggSpec;
@@ -282,31 +282,32 @@ fn concat_snapshot(
     let (open_ts, _) = cumulation_index(open)?;
     let width = closed.width();
     let mut scope = budget.scope();
-    let total_bytes = slice_copy_bytes(closed, 0..closed.height())
-        .saturating_add(slice_copy_bytes(open, 0..open.height()));
-    scope.admit_peak_and_commit(width, total_bytes, 0, ROLE)?;
-    let idx_ws = scope.workspace(ROLE);
-    let mut ts = idx_ws.vec(total_rows)?;
-    ts.try_extend_from_slice(closed_ts, &idx_ws)?;
-    ts.try_extend_from_slice(open_ts, &idx_ws)?;
+    let shell_bytes = buffer_bytes::<i64>(total_rows)
+        .saturating_add(vec_bytes::<volas_core::Column>(width))
+        .saturating_add(vec_bytes::<String>(width));
+    let ws = scope.workspace(ROLE);
+    let mut batch = ws.admit_batch(width, shell_bytes)?;
+    let mut ts = batch.take_vec::<i64>(total_rows, ROLE)?;
+    ts.try_extend_from_slice(closed_ts, &ws)?;
+    ts.try_extend_from_slice(open_ts, &ws)?;
+    let ts_buf = batch.take_buffer(ts)?;
+    let mut columns = batch.take_vec::<volas_core::Column>(width, ROLE)?;
+    let mut names = batch.take_vec::<String>(width, ROLE)?;
+    drop(batch);
     let index = volas_core::Index::new_in_budget(
         closed.index().name().map(str::to_owned),
-        IndexKind::Datetime(Buffer::from_admitted(ts, &idx_ws)?, tz.clone()),
+        IndexKind::Datetime(ts_buf, tz.clone()),
         &mut scope,
     )?;
-    let col_ws = scope.workspace(ROLE);
-    let mut columns = col_ws.vec(width)?;
     for (c_col, o_col) in closed.columns().iter().zip(open.columns()) {
         let segs = [
             ColumnSegment::Slice(c_col, 0..c_col.len()),
             ColumnSegment::Slice(o_col, 0..o_col.len()),
         ];
-        columns.try_push(volas_core::Column::join_segments_in(&segs, &mut scope)?, &col_ws)?;
+        columns.try_push(volas_core::Column::join_segments_in(&segs, &mut scope)?, &ws)?;
     }
-    let name_ws = scope.workspace(ROLE);
-    let mut names = name_ws.vec(width)?;
     for name in closed.names() {
-        names.try_push(name.clone(), &name_ws)?;
+        names.try_push(name.clone(), &ws)?;
     }
     let frame = DataFrame::from_admitted_parts(names, columns, index, &mut scope)?;
     scope.commit();
@@ -441,14 +442,18 @@ impl<'g, 's> CumulatePlan<'g, 's> {
         let total_bytes = closing_bytes
             .saturating_add(open_bytes)
             .saturating_add(agg_bytes);
-        scope.admit_peak_and_commit(self.source.width(), total_bytes, 0, ROLE)?;
+        let mut prefund = scope
+            .workspace(ROLE)
+            .admit_batch(self.source.width(), total_bytes)?;
         let name = self.source.index().name();
+        prefund.release(closing_bytes);
         let closing = match self.closing {
             Some((fold, labels)) => {
                 Some(fold.execute(labels.execute(name, tz, &mut scope)?, &mut scope, None)?)
             }
             None => None,
         };
+        prefund.release(open_bytes);
         let open = own_slice(
             self.source,
             self.open_start..self.source.height(),
@@ -457,7 +462,9 @@ impl<'g, 's> CumulatePlan<'g, 's> {
             tz,
             &mut scope,
         )?;
+        prefund.release(agg_bytes);
         let aggregate = defer_overflow(self.aggregate.execute(spec, tz, None, &mut scope))?;
+        drop(prefund);
         scope.commit();
         Ok((closing, open, aggregate))
     }

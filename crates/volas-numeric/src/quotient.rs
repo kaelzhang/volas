@@ -123,6 +123,11 @@ pub struct QuotientSum<'a> {
 }
 
 impl<'a> QuotientSum<'a> {
+    /// Exact byte size of one stored term.
+    pub fn term_bytes() -> usize {
+        std::mem::size_of::<ExactTerm<'_>>()
+    }
+
     pub(crate) fn special(&self) -> Option<f64> {
         (self.special != 0.0).then_some(self.special)
     }

@@ -3,14 +3,15 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use crate::materialization::{
-    AdmittedArc, AdmittedVec, AdmittedWorkspace, AllocationOwner, BudgetScope, StateLock,
+    AdmittedArc, AdmittedBatch, AdmittedVec, AdmittedWorkspace, AllocationOwner, BudgetScope,
+    StateLock,
 };
 use crate::missing::InputFact;
 use crate::Result;
 
 use super::{
-    Allocation, Buffer, Element, ForeignAllocation, Owner, SharedAllocation, IMMUTABLE_UNKNOWN,
-    NO_NAN, UNKNOWN,
+    Allocation, Buffer, Element, ForeignAllocation, Owner, SharedAllocation, SlabAllocation,
+    IMMUTABLE_UNKNOWN, NO_NAN, UNKNOWN,
 };
 
 /// Charge stored with the allocation and shared by its views.
@@ -23,7 +24,11 @@ impl StorageCharge {
     }
 
     pub(crate) fn admit(
-        &self, scope: &mut BudgetScope<'_>, count: usize, bytes: u128, role: &'static str,
+        &self,
+        scope: &mut BudgetScope<'_>,
+        count: usize,
+        bytes: u128,
+        role: &'static str,
     ) -> Result<()> {
         if bytes == 0 {
             return Ok(());
@@ -68,6 +73,29 @@ impl<T: Element> Buffer<T> {
         ))
     }
 
+    /// Publish a newly allocated `AdmittedVec<T>` as a `Buffer<T>`, carving
+    /// `Buffer::<T>::VEC_OWNER_BYTES` from `batch`.
+    pub(crate) fn from_admitted_in_batch(
+        values: AdmittedVec<T>,
+        batch: &mut AdmittedBatch,
+    ) -> Result<Self> {
+        let (values, owner) = values.into_parts();
+        if values.capacity() == 0 {
+            return Ok(Self::empty());
+        }
+        let len = values.len();
+        let mut allocation = Allocation::new(values);
+        allocation.values_owner = owner;
+        let ptr = allocation.ptr();
+        let shared = batch.take_arc(allocation, "buffer owner")?;
+        Ok(Self::with(
+            ptr,
+            len,
+            Owner::Shared(SharedAllocation::from_admitted_arc(shared)),
+            UNKNOWN,
+        ))
+    }
+
     pub(crate) fn from_admitted_no_nan(
         values: AdmittedVec<T>,
         workspace: &AdmittedWorkspace,
@@ -93,19 +121,20 @@ impl<T: Element> Buffer<T> {
     ) -> Result<Self> {
         let bytes = owner.bytes();
         let foreign = AdmittedArc::try_new(
-            ForeignAllocation::from_bytes(keepalive, owner, bytes),
+            ForeignAllocation {
+                guard: keepalive,
+                values_owner: owner,
+                bytes,
+            },
             &workspace.with_role("borrowed buffer owner"),
         )?;
         Ok(Buffer::with(ptr, len, Owner::Foreign(foreign), UNKNOWN))
     }
 
     /// Move a uniquely owned buffer into an `AdmittedVec<T>` preserving its
-    /// `AllocationOwner` with zero copy, or allocate and copy a shared/foreign
+    /// `AllocationOwner` with zero copy, or allocate and copy a shared/foreign/slab
     /// buffer on `ws`.
-    pub fn into_admitted_vec(
-        self,
-        ws: &AdmittedWorkspace,
-    ) -> Result<AdmittedVec<T>> {
+    pub fn into_admitted_vec(self, ws: &AdmittedWorkspace) -> Result<AdmittedVec<T>> {
         let ptr = self.ptr;
         let len = self.len;
         match self.owner {
@@ -143,6 +172,14 @@ impl<T: Element> Buffer<T> {
                 drop(guard);
                 Ok(out)
             }
+            Owner::Slab(slab) => {
+                // SAFETY: `slab` keeps the backing slab alive across the copy.
+                let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) };
+                let mut out = ws.vec(len)?;
+                out.try_extend_from_slice(slice, ws)?;
+                drop(slab);
+                Ok(out)
+            }
         }
     }
 
@@ -168,18 +205,22 @@ impl<T: Element> Buffer<T> {
         let len = slice.len();
         let bytes = (len as u128).saturating_mul(size_of::<T>() as u128);
         let foreign = AdmittedArc::try_new(
-            ForeignAllocation::from_bytes(
-                Arc::clone(&owner.guard),
-                AllocationOwner::untracked("borrowed buffer values"),
+            ForeignAllocation {
+                guard: Arc::clone(&owner.guard),
+                values_owner: AllocationOwner::untracked("borrowed buffer values"),
                 bytes,
-            ),
+            },
             &scope.workspace("borrowed buffer owner"),
         )?;
         let out = Buffer::with(
             ptr,
             len,
             Owner::Foreign(foreign),
-            if self.nan_state() == NO_NAN { NO_NAN } else { UNKNOWN },
+            if self.nan_state() == NO_NAN {
+                NO_NAN
+            } else {
+                UNKNOWN
+            },
         );
         out.set_input_state(self.subrange_input_state());
         Ok(Some(out))
@@ -195,42 +236,46 @@ impl<T: Element> Buffer<T> {
                 arc.values_owner
                     .admit_bytes_in(scope, self.len, self.allocated_bytes(), "buffer values")
             }
-            Owner::Foreign(owner) => owner.owner().admit_in(scope),
+            Owner::Foreign(owner) => {
+                owner.owner().admit_in(scope)?;
+                owner.values_owner.admit_in(scope)
+            }
+            Owner::Slab(slab) => {
+                slab.owner().admit_in(scope)?;
+                slab.values_owner.admit_in(scope)
+            }
         }
     }
 }
 
 impl<T: Element + Send + Sync + 'static> Buffer<T> {
-    pub(crate) fn admitted_slab(
+    pub(crate) fn admitted_slab_in_batch(
         values: AdmittedVec<T>,
-        scope: &mut BudgetScope<'_>,
+        batch: &mut AdmittedBatch,
     ) -> Result<impl Fn(std::ops::Range<usize>, bool, Option<InputFact>) -> Option<Self> + use<T>>
     {
-        let (values, owner) = values.into_parts();
-        let bytes = owner.bytes();
-        let ws = scope.workspace("float slab owner");
-        let values = AdmittedArc::try_new(values, &ws)?;
-        let allocation = AdmittedArc::try_new(
-            ForeignAllocation::from_bytes(values.keepalive(), owner, bytes),
-            &ws,
+        let (values, values_owner) = values.into_parts();
+        let slab = batch.take_arc(
+            SlabAllocation {
+                values,
+                values_owner,
+            },
+            "float slab owner",
         )?;
-        Ok(move |range: std::ops::Range<usize>, nan_free: bool, input: Option<InputFact>| {
-            let values = values.as_slice().get(range)?;
-            let ptr = NonNull::from(values).cast::<T>();
-            let buffer = Self::with(
-                ptr,
-                values.len(),
-                Owner::Foreign(allocation.clone()),
-                IMMUTABLE_UNKNOWN,
-            );
-            let absence = input.and_then(InputFact::subrange);
-            if nan_free || absence.is_some() {
-                buffer.set_nan_state(NO_NAN);
-            }
-            if let Some(fact) = absence {
-                buffer.set_input_state(fact as u8);
-            }
-            Some(buffer)
-        })
+        Ok(
+            move |range: std::ops::Range<usize>, nan_free: bool, input: Option<InputFact>| {
+                let values = slab.values.as_slice().get(range)?;
+                let ptr = NonNull::from(values).cast::<T>();
+                let buffer = Self::with(ptr, values.len(), Owner::Slab(slab.clone()), IMMUTABLE_UNKNOWN);
+                let absence = input.and_then(InputFact::subrange);
+                if nan_free || absence.is_some() {
+                    buffer.set_nan_state(NO_NAN);
+                }
+                if let Some(fact) = absence {
+                    buffer.set_input_state(fact as u8);
+                }
+                Some(buffer)
+            },
+        )
     }
 }

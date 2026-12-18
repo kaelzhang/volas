@@ -237,7 +237,9 @@ impl PySeries {
                 return Ok(mask.positions(true, budget)?);
             }
             if let Some(i) = position_key(key)? {
-                return Ok(vec![norm_idx(i, n)?]);
+                return Ok(crate::frame_index::fund_positions(
+                    &[norm_idx(i, n)?], "cell-write positions", budget,
+                )?);
             }
             Err(crate::errors::type_err(
                 "Series assignment takes a boolean mask or an integer position",

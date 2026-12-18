@@ -54,7 +54,7 @@ impl DataFrame {
     /// Copy the frame, sharing schema and copy-on-write column/index buffers.
     #[doc(hidden)]
     pub fn try_clone(&self) -> Result<Self> {
-        self.try_clone_in_budget(&mut MemoryBudget::host_default())
+        self.try_clone_in_budget(&mut MemoryBudget::ephemeral_host())
     }
 
     pub fn try_clone_in_budget(&self, budget: &mut MemoryBudget) -> Result<Self> {
@@ -129,7 +129,7 @@ impl DataFrame {
     /// Returns [`VolasError::Shape`] on mismatched column/index lengths, [`VolasError::Value`]
     /// on duplicate column names, or [`VolasError::Memory`] if allocation fails.
     pub fn new(names: Vec<String>, columns: Vec<Column>, index: Option<Index>) -> Result<Self> {
-        Self::admit(names, columns, index, None, &mut MemoryBudget::host_default())
+        Self::admit(names, columns, index, None, &mut MemoryBudget::ephemeral_host())
     }
 
     pub fn new_in_budget(
@@ -166,7 +166,7 @@ impl DataFrame {
     /// duplicate column names, or [`VolasError::Overflow`] / [`VolasError::Memory`] if the
     /// positional index cannot be represented or allocated.
     pub fn from_columns(names: Vec<String>, columns: Vec<Column>, height: usize) -> Result<Self> {
-        Self::from_columns_in_budget(names, columns, height, &mut MemoryBudget::host_default())
+        Self::from_columns_in_budget(names, columns, height, &mut MemoryBudget::ephemeral_host())
     }
 
     /// Assemble already-owned inputs on the caller's ledger.
@@ -527,7 +527,7 @@ impl DataFrame {
     /// Returns [`VolasError::Shape`] if `col.len()` does not match the frame height, or
     /// [`VolasError::Overflow`] / [`VolasError::Memory`] if building the default index fails.
     pub fn set_column(&mut self, name: &str, col: Column) -> Result<()> {
-        self.set_column_in_budget(name, col, &mut MemoryBudget::host_default())
+        self.set_column_in_budget(name, col, &mut MemoryBudget::ephemeral_host())
     }
 
     #[doc(hidden)]

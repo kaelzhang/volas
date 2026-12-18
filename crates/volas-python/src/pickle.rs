@@ -269,8 +269,7 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
         IndexKind::Int64(labels) => {
             state.set_item("kind", "int64")?;
             let mut copy = Vec::new();
-            copy.try_reserve_exact(labels.len())
-                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "int64 index labels")))?;
+            crate::errors::reserve_exact_vec(&mut copy, labels.len(), "int64 index labels")?;
             copy.extend_from_slice(labels);
             state.set_item("labels", from_vec(py, copy)?)?;
         }
@@ -281,8 +280,7 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
         IndexKind::Datetime(labels, tz) => {
             state.set_item("kind", "datetime")?;
             let mut copy = Vec::new();
-            copy.try_reserve_exact(labels.len())
-                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "datetime index labels")))?;
+            crate::errors::reserve_exact_vec(&mut copy, labels.len(), "datetime index labels")?;
             copy.extend_from_slice(labels);
             state.set_item("labels", from_vec(py, copy)?)?;
             state.set_item("tz", tz_state(tz))?;

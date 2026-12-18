@@ -436,7 +436,7 @@ fn capacity_arithmetic_and_allocation_admission_have_distinct_errors() {
 #[test]
 fn impossible_capacity_and_actual_reservation_refusals_are_distinct() {
     use volas_core::column::join::ColumnSegment;
-    use volas_core::materialization::{checked_array_cells, StateWorkspace};
+    use volas_core::materialization::checked_array_cells;
 
     assert!(matches!(
         Column::plan_join_segments(&[ColumnSegment::Missing(usize::MAX), ColumnSegment::Missing(1)], DType::I64),
@@ -460,8 +460,8 @@ fn impossible_capacity_and_actual_reservation_refusals_are_distinct() {
     assert!(matches!(result, Err(VolasError::Memory(message)) if message.message == "cannot reserve 1 state cells"));
     assert_eq!(ws.vec::<u64>(1).unwrap().capacity(), 1);
 
-    let mut budget = MemoryBudget::with_cap(Some(7));
-    let refusal = StateWorkspace::admit("state cells", 0, 8, &mut budget);
+    let budget = MemoryBudget::with_cap(Some(7));
+    let refusal = budget.workspace("state cells").admit_batch(1, 8);
     assert!(matches!(refusal, Err(VolasError::Memory(message)) if message.message.contains("memory budget")));
     assert_eq!(budget.committed(), 0);
 }
@@ -487,19 +487,8 @@ fn datetime_index_slicing_labels_refuse_budget_and_allocator_separately() {
         Err(VolasError::Memory(message)) if message.message.contains("2 datetime index labels") && message.message.contains("memory budget"),
     ));
     assert_eq!(short.committed(), 0);
-    let mut probe = MemoryBudget::host_default();
-    let probe_sliced = index.try_slice_in_budget(1, 3, &mut probe).unwrap();
-    let exact_bytes = probe.report().peak_committed_bytes;
-    assert_eq!(probe.report().committed_bytes, exact_bytes);
+    let exact_bytes = volas_core::materialization::buffer_bytes::<i64>(2);
     assert!(exact_bytes >= 16);
-    drop(probe_sliced);
-    let mut probe_three = MemoryBudget::host_default();
-    let probe_three_sliced = index.try_slice_in_budget(0, 3, &mut probe_three).unwrap();
-    assert_eq!(
-        probe_three.report().peak_committed_bytes - exact_bytes,
-        size_of::<i64>() as u128
-    );
-    drop(probe_three_sliced);
     let mut one_short = MemoryBudget::with_cap(Some(exact_bytes as u64 - 1));
     assert!(matches!(
         index.try_slice_in_budget(1, 3, &mut one_short),

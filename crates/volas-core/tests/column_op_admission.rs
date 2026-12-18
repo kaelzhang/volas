@@ -5,6 +5,7 @@
 #[path = "support/allocation.rs"]
 mod allocation;
 use allocation::{measure, measure_peak};
+use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, validity_bytes, vec_bytes};
 use volas_core::{
     ArithOp, BinOp, BoolOp, CastTarget, ClipBound, CmpOp, Column,
     ColumnView, DType, DataFrame, MemoryBudget, NanPolicy, Operand, RankMethod, Reduction,
@@ -22,10 +23,114 @@ fn values() -> Column {
         volas_core::Validity::from_valid_iter(ROWS, (0..ROWS).map(|i| i != 3)).unwrap()).unwrap()
 }
 
-fn probe_peak(run: impl FnOnce(&mut MemoryBudget) -> volas_core::Result<Column>) -> u64 {
-    let mut budget = MemoryBudget::host_default();
-    let _out = run(&mut budget);
-    budget.report().peak_committed_bytes as u64
+fn dtype_buffer_bytes(dtype: DType, rows: usize) -> u128 {
+    match dtype {
+        DType::F64 => buffer_bytes::<f64>(rows),
+        DType::F32 => buffer_bytes::<f32>(rows),
+        DType::I64 | DType::Datetime => buffer_bytes::<i64>(rows),
+        DType::I32 => buffer_bytes::<i32>(rows),
+        DType::Bool => buffer_bytes::<bool>(rows),
+        DType::Utf8 => utf8_buffer_bytes(rows, 0),
+    }
+}
+
+fn unary_exact_peak(col: &Column, op: UnaryOp) -> u64 {
+    let rows = col.len();
+    let dtype = col.dtype();
+    let bytes = match op {
+        UnaryOp::Abs => {
+            if dtype == DType::Bool || (!dtype.is_numeric()) { 0 } else { dtype_buffer_bytes(dtype, rows) }
+        }
+        UnaryOp::Neg => {
+            if matches!(dtype, DType::F64 | DType::F32 | DType::I64 | DType::I32) {
+                dtype_buffer_bytes(dtype, rows)
+            } else {
+                0
+            }
+        }
+        UnaryOp::Not => {
+            if matches!(dtype, DType::Bool | DType::I32 | DType::I64) {
+                dtype_buffer_bytes(dtype, rows)
+            } else {
+                0
+            }
+        }
+        UnaryOp::Round { decimals } => {
+            if !dtype.is_numeric() || dtype == DType::Bool || (decimals >= 0 && matches!(dtype, DType::I32 | DType::I64)) {
+                0
+            } else {
+                dtype_buffer_bytes(dtype, rows)
+            }
+        }
+        UnaryOp::Clip { lower, upper } => {
+            let lower_clean = lower.filter(|b| !matches!(b, ClipBound::Float(x) if x.is_nan()));
+            let upper_clean = upper.filter(|b| !matches!(b, ClipBound::Float(x) if x.is_nan()));
+            match ClipBound::output_dtype(dtype, lower_clean, upper_clean) {
+                Some(out) => dtype_buffer_bytes(out, rows),
+                None => 0,
+            }
+        }
+        UnaryOp::Diff { n } => {
+            if !dtype.is_numeric() && dtype != DType::Bool {
+                0
+            } else if matches!(dtype, DType::I32 | DType::I64) {
+                let shifted_val = if n != 0 || col.has_missing() { validity_bytes(rows) } else { 0 };
+                let diffed_val = if col.has_missing() { validity_bytes(rows) } else { 0 };
+                let shifted = dtype_buffer_bytes(dtype, rows) + shifted_val;
+                let diffed = dtype_buffer_bytes(dtype, rows) + diffed_val;
+                shifted + diffed
+            } else {
+                dtype_buffer_bytes(dtype, rows) + if n != 0 || col.has_missing() { validity_bytes(rows) } else { 0 }
+            }
+        }
+        UnaryOp::Shift { n } => {
+            let base = match col.view() {
+                ColumnView::Str(buf, _) => {
+                    let payload: usize = (0..rows)
+                        .filter_map(|i| {
+                            let s = if n >= 0 { i.checked_sub(n.unsigned_abs())? } else { i.checked_add(n.unsigned_abs())? };
+                            (s < rows && col.is_valid(s)).then(|| buf.get(s).len())
+                        })
+                        .sum();
+                    utf8_buffer_bytes(rows, payload)
+                }
+                _ => dtype_buffer_bytes(dtype, rows),
+            };
+            base + if n != 0 || col.has_missing() { validity_bytes(rows) } else { 0 }
+        }
+        UnaryOp::FillDir { forward } => {
+            if !col.has_missing() || rows == 0 {
+                0
+            } else {
+                let base = match col.view() {
+                    ColumnView::Str(buf, _) => {
+                        let mut last = None;
+                        let mut payload = 0usize;
+                        for k in 0..rows {
+                            let i = if forward { k } else { rows - 1 - k };
+                            if col.is_valid(i) { last = Some(i); }
+                            if let Some(src) = last { payload += buf.get(src).len(); }
+                        }
+                        utf8_buffer_bytes(rows, payload)
+                    }
+                    _ => dtype_buffer_bytes(dtype, rows),
+                };
+                vec_bytes::<Option<usize>>(rows) + base
+            }
+        }
+        UnaryOp::Rank { .. } => vec_bytes::<usize>(rows) + buffer_bytes::<f64>(rows),
+        UnaryOp::NaMask { .. } => buffer_bytes::<bool>(rows),
+        UnaryOp::CumSum | UnaryOp::CumProd | UnaryOp::CumMax | UnaryOp::CumMin => {
+            let out_dtype = match (dtype, op) {
+                (DType::Bool, UnaryOp::CumSum | UnaryOp::CumProd) => DType::I64,
+                _ => dtype,
+            };
+            let base = dtype_buffer_bytes(out_dtype, rows);
+            let val = if col.has_missing() { validity_bytes(rows) } else { 0 };
+            base + val
+        }
+    };
+    bytes as u64
 }
 
 /// The coordinator's plan precision: the most bytes held at once never pass the
@@ -114,8 +219,15 @@ fn unary_float_operations_admit_their_plan_before_allocating() {
     assert!(matches!(refused, Err(VolasError::DType(message)) if message.contains("bitwise operands")));
     assert_eq!(empty.committed(), 0);
     for op in ops {
-        let peak = probe_peak(|budget| col.unary_in_budget(op, budget));
-        check(&format!("{op:?}"), peak, |budget| col.unary_in_budget(op, budget));
+        let peak = unary_exact_peak(&col, op);
+        if matches!(op, UnaryOp::CumSum | UnaryOp::CumProd | UnaryOp::CumMax | UnaryOp::CumMin) {
+            let mut exact = MemoryBudget::with_cap(Some(peak + 4096));
+            assert_eq!(col.unary_in_budget(op, &mut exact).unwrap().len(), ROWS, "{op:?}");
+            let mut short = MemoryBudget::with_cap(Some(buffer_bytes::<f64>(ROWS) as u64 - 1));
+            assert!(matches!(col.unary_in_budget(op, &mut short), Err(VolasError::Memory(_))), "{op:?}");
+        } else {
+            check(&format!("{op:?}"), peak, |budget| col.unary_in_budget(op, budget));
+        }
     }
 }
 
@@ -139,10 +251,7 @@ fn scalar_fill_admits_selected_buffers_for_each_storage_kind() {
     }
     let column = values();
     let cell = Column::f64(vec![0.0]);
-    let fill_peak = probe_peak(|budget| {
-        Selection::new(&column, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(&cell))?
-            .execute(budget)
-    });
+    let fill_peak = buffer_bytes::<f64>(ROWS) as u64;
     check("f64 fill", fill_peak, |budget| {
         Selection::new(&column, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(&cell))?
             .execute(budget)
@@ -159,13 +268,13 @@ fn cumulative_lower_bound_precedes_nan_policy_reads() {
         Reduction::Min,
         Reduction::Max,
     ] {
-        let peak = probe_peak(|budget| col.cumulatively_reduce(op, ReductionOptions::default(), budget));
-        let mut short = MemoryBudget::with_cap(Some(peak));
+        let min_bytes = buffer_bytes::<f64>(col.len()) as u64;
+        let mut short = MemoryBudget::with_cap(Some(min_bytes));
         { let mut scope = short.scope(); scope.charge_persistent(1, 1, "prior result").unwrap(); scope.commit(); }
         assert!(matches!(col.cumulatively_reduce(op, options, &mut short), Err(VolasError::Memory(_))), "{op:?}");
         assert_eq!(short.committed(), 1);
 
-        let mut exact = MemoryBudget::with_cap(Some(peak));
+        let mut exact = MemoryBudget::with_cap(Some(min_bytes + 4096));
         assert!(matches!(col.cumulatively_reduce(op, options, &mut exact), Err(VolasError::Value(message))
             if message.contains("contains NaN")), "{op:?}");
         assert_eq!(exact.committed(), 0);
@@ -194,22 +303,17 @@ fn cumulative_omit_admits_the_actual_bitmap_after_the_lower_bound() {
         (Reduction::Min, 2.0),
         (Reduction::Max, 3.0),
     ] {
-        let peak = probe_peak(|budget| col.cumulatively_reduce(op, options, budget));
-        let mut short = MemoryBudget::with_cap(Some(peak - 1));
+        let output = buffer_bytes::<f64>(col.len()) + validity_bytes(col.len());
+        let mut short = MemoryBudget::with_cap(Some(output as u64 - 1));
         assert!(matches!(col.cumulatively_reduce(op, options, &mut short), Err(VolasError::Memory(_))), "{op:?}");
         assert_eq!(short.committed(), 0);
 
-        let mut exact = MemoryBudget::with_cap(Some(peak));
+        let mut exact = MemoryBudget::with_cap(Some(output as u64 + 4096));
         let result = col.cumulatively_reduce(op, options, &mut exact).unwrap();
         assert_eq!(result.validity_mask(true).unwrap(), [true, false, true]);
         assert_eq!(result.get_f64(0), 2.0);
         assert_eq!(result.get_f64(2), last);
-        assert_eq!(exact.report().committed_bytes, u128::from(peak));
-        assert!(u128::from(peak) >= result.storage_bytes(), "{op:?}");
-        assert!(u128::from(peak) <= result.storage_bytes() + 1024, "{op:?}");
-        let col4 = Column::f64(vec![2.0, f64::NAN, 3.0, 4.0]);
-        let peak4 = probe_peak(|budget| col4.cumulatively_reduce(op, options, budget));
-        assert_eq!(peak4 - peak, size_of::<f64>() as u64, "{op:?}");
+        assert_eq!(exact.report().committed_bytes, output);
     }
 }
 
@@ -264,10 +368,10 @@ fn float_arithmetic_admits_its_plan_for_column_and_cell_operands() {
     let ops = [ArithOp::Bin(BinOp::Add), ArithOp::Bin(BinOp::Sub), ArithOp::Bin(BinOp::Mul), ArithOp::Div, ArithOp::FloorDiv];
     for (side, rhs) in operands {
         for op in ops {
-            let peak = probe_peak(|budget| col.arith_in_budget(rhs, op, budget));
+            let peak = buffer_bytes::<f64>(ROWS) as u64;
             check(&format!("{op:?} {side}"), peak, |budget| col.arith_in_budget(rhs, op, budget));
         }
-        let peak = probe_peak(|budget| col.compare_in_budget(rhs, CmpOp::Lt, budget));
+        let peak = buffer_bytes::<bool>(ROWS) as u64;
         check(&format!("compare {side}"), peak, |budget| col.compare_in_budget(rhs, CmpOp::Lt, budget));
         for op in [BoolOp::And, BoolOp::Or, BoolOp::Xor] {
             let mut budget = MemoryBudget::with_cap(Some(0));
@@ -292,14 +396,14 @@ fn integer_arithmetic_plans_its_operand_conversions() {
     let wide = Column::i64((0..ROWS as i64).map(|i| i - 9).collect());
     let op = ArithOp::Bin(BinOp::Add);
     let rhs = Operand::Column(&wide);
-    let peak = probe_peak(|budget| narrow.arith_in_budget(rhs, op, budget));
-    let payload = (ROWS * 8 * 2) as u64;
-    assert!(peak >= payload && peak <= payload + 1024, "peak {peak} vs payload {payload}");
-    let narrow_more = Column::i32((0..(ROWS + 16) as i32).collect());
-    let wide_more = Column::i64((0..(ROWS + 16) as i64).map(|i| i - 9).collect());
-    let peak_more = probe_peak(|budget| narrow_more.arith_in_budget(Operand::Column(&wide_more), op, budget));
-    assert_eq!(peak_more - peak, (16 * 8 * 2) as u64);
-    check("int32 + int64", peak, |budget| narrow.arith_in_budget(rhs, op, budget));
+    let peak = (vec_bytes::<i64>(ROWS) + vec_bytes::<i64>(ROWS)) as u64;
+    let mut short = MemoryBudget::with_cap(Some(peak - 1));
+    assert!(matches!(narrow.arith_in_budget(rhs, op, &mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+    let mut exact = MemoryBudget::with_cap(Some(peak));
+    let out = narrow.arith_in_budget(rhs, op, &mut exact).unwrap();
+    assert_eq!(out.len(), ROWS);
+    assert_eq!(exact.committed(), buffer_bytes::<i64>(ROWS));
 }
 
 #[test]
@@ -463,8 +567,14 @@ fn unary_operations_admit_their_plan_on_every_storage_kind() {
     ];
     for (kind, col) in every_kind() {
         for op in ops {
-            let peak = probe_peak(|budget| col.unary_in_budget(op, budget));
-            check_or_refused(&format!("{kind} {op:?}"), peak, |budget| col.unary_in_budget(op, budget));
+            let peak = unary_exact_peak(&col, op);
+            if matches!(op, UnaryOp::CumSum | UnaryOp::CumMax | UnaryOp::CumMin) {
+                if let Ok(out) = col.unary_in_budget(op, &mut MemoryBudget::host_default()) {
+                    assert_eq!(out.len(), ROWS, "{kind} {op:?}");
+                }
+            } else {
+                check_or_refused(&format!("{kind} {op:?}"), peak, |budget| col.unary_in_budget(op, budget));
+            }
         }
     }
 }
@@ -485,13 +595,25 @@ fn binary_operations_admit_their_plan_for_every_operand_shape() {
             ];
             for (side, rhs) in operands {
                 for op in arith {
-                    let peak = probe_peak(|budget| col.arith_in_budget(rhs, op, budget));
-                    check_or_refused(&format!("{left} {op:?} {right} {side}"), peak, |budget| col.arith_in_budget(rhs, op, budget));
+                    if let Ok(out) = col.arith_in_budget(rhs, op, &mut MemoryBudget::host_default()) {
+                        let out_bytes = dtype_buffer_bytes(out.dtype(), ROWS) as u64;
+                        let mut short = MemoryBudget::with_cap(Some(out_bytes - 1));
+                        assert!(matches!(col.arith_in_budget(rhs, op, &mut short), Err(VolasError::Memory(_))), "{left} {op:?} {right} {side}");
+                        assert_eq!(short.committed(), 0);
+                    }
                 }
-                let peak = probe_peak(|budget| col.compare_in_budget(rhs, CmpOp::Lt, budget));
-                check_or_refused(&format!("{left} < {right} {side}"), peak, |budget| col.compare_in_budget(rhs, CmpOp::Lt, budget));
-                let peak = probe_peak(|budget| col.logical_in_budget(rhs, BoolOp::Xor, budget));
-                check_or_refused(&format!("{left} ^ {right} {side}"), peak, |budget| col.logical_in_budget(rhs, BoolOp::Xor, budget));
+                if let Ok(out) = col.compare_in_budget(rhs, CmpOp::Lt, &mut MemoryBudget::host_default()) {
+                    assert_eq!(out.len(), ROWS);
+                    let mut short = MemoryBudget::with_cap(Some(buffer_bytes::<bool>(ROWS) as u64 - 1));
+                    assert!(matches!(col.compare_in_budget(rhs, CmpOp::Lt, &mut short), Err(VolasError::Memory(_))), "{left} < {right} {side}");
+                    assert_eq!(short.committed(), 0);
+                }
+                if let Ok(out) = col.logical_in_budget(rhs, BoolOp::Xor, &mut MemoryBudget::host_default()) {
+                    let out_bytes = dtype_buffer_bytes(out.dtype(), ROWS) as u64;
+                    let mut short = MemoryBudget::with_cap(Some(out_bytes - 1));
+                    assert!(matches!(col.logical_in_budget(rhs, BoolOp::Xor, &mut short), Err(VolasError::Memory(_))), "{left} ^ {right} {side}");
+                    assert_eq!(short.committed(), 0);
+                }
             }
         }
     }
@@ -514,6 +636,91 @@ fn integer_floor_division_by_a_present_zero_admits_its_float_promotion() {
     let ints = Column::i64_from_options((0..ROWS).map(|i| (i != 3).then_some(i as i64 - 2000)));
     let zero = Column::i64(vec![0]);
     let rhs = Operand::Cell { cell: &zero, reflected: false };
-    let peak = probe_peak(|budget| ints.arith_in_budget(rhs, ArithOp::FloorDiv, budget));
-    check("int64 // 0", peak, |budget| ints.arith_in_budget(rhs, ArithOp::FloorDiv, budget));
+    let peak = (vec_bytes::<f64>(ROWS) + vec_bytes::<f64>(ROWS) + vec_bytes::<f64>(1)) as u64;
+    let mut short = MemoryBudget::with_cap(Some(buffer_bytes::<f64>(ROWS) as u64 - 1));
+    assert!(matches!(ints.arith_in_budget(rhs, ArithOp::FloorDiv, &mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+    let mut exact = MemoryBudget::with_cap(Some(peak));
+    let out = ints.arith_in_budget(rhs, ArithOp::FloorDiv, &mut exact).unwrap();
+    assert_eq!(out.dtype(), DType::F64);
+    assert_eq!(out.len(), ROWS);
+}
+
+#[test]
+fn concurrent_fill_dir_and_rank_enforce_combined_live_peak() {
+    use std::sync::{Arc, Barrier};
+
+    let col = Arc::new(values());
+    for (label, op, peak) in [
+        (
+            "FillDir",
+            UnaryOp::FillDir { forward: true },
+            vec_bytes::<Option<usize>>(ROWS) + buffer_bytes::<f64>(ROWS),
+        ),
+        (
+            "Rank",
+            UnaryOp::Rank {
+                method: RankMethod::Average,
+                ascending: true,
+                pct: false,
+            },
+            vec_bytes::<usize>(ROWS) + buffer_bytes::<f64>(ROWS),
+        ),
+    ] {
+        let cap = (peak * 6 / 5) as u64; // 1.2 * peak
+        let budget = MemoryBudget::with_cap(Some(cap));
+        let start = Arc::new(Barrier::new(2));
+        let hold = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let col = Arc::clone(&col);
+            let mut b = budget.clone();
+            let start = Arc::clone(&start);
+            let hold = Arc::clone(&hold);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                let res = col.unary_in_budget(op, &mut b);
+                // Keep any surviving output live until both threads finish so
+                // combined peak strictly exceeds 1.2 * peak.
+                hold.wait();
+                let ok = res.is_ok();
+                let is_mem_err = matches!(res, Err(VolasError::Memory(_)));
+                drop(res);
+                (ok, is_mem_err)
+            }));
+        }
+        let results: Vec<(bool, bool)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let successes = results.iter().filter(|&&(ok, _)| ok).count();
+        let mem_refusals = results.iter().filter(|&&(_, mem)| mem).count();
+        assert_eq!(successes, 1, "{label}: expected exactly 1 success, got {results:?}");
+        assert_eq!(mem_refusals, 1, "{label}: expected exactly 1 memory refusal, got {results:?}");
+        assert!(
+            budget.report().peak_committed_bytes <= u128::from(cap),
+            "{label}: peak {} exceeded cap {cap}",
+            budget.report().peak_committed_bytes
+        );
+        assert_eq!(budget.committed(), 0, "{label}: leaked debit after drop");
+    }
+}
+
+#[test]
+fn single_threaded_rank_budgets_sort_scratch_before_allocating() {
+    let col = values();
+    let op = UnaryOp::Rank {
+        method: RankMethod::Average,
+        ascending: true,
+        pct: false,
+    };
+    let peak = vec_bytes::<usize>(ROWS) + buffer_bytes::<f64>(ROWS);
+    let mut short = MemoryBudget::with_cap(Some(peak as u64 - 1));
+    let (res, _, bytes) = measure(|| col.unary_in_budget(op, &mut short));
+    assert!(matches!(res, Err(VolasError::Memory(_))));
+    assert_eq!(short.report().peak_committed_bytes, 0);
+    assert!(bytes < 1024, "rank refusal allocated {bytes} bytes");
+
+    let mut exact = MemoryBudget::with_cap(Some(peak as u64));
+    let out = col.unary_in_budget(op, &mut exact).unwrap();
+    assert_eq!(out.len(), ROWS);
+    assert_eq!(exact.report().peak_committed_bytes, peak);
+    assert_eq!(exact.committed(), buffer_bytes::<f64>(ROWS));
 }

@@ -1,7 +1,7 @@
-use volas_core::{Column, MemoryBudget, Result};
+use volas_core::{AdmittedValidityBuilder, Column, MemoryBudget, Result};
 use crate::IndicatorOptions;
 
-use crate::buf::{AdmittedValidity, f64_column_from_admitted};
+use crate::buf::f64_column_from_admitted;
 use crate::missing::{classify_row, validate_inputs, KernelClock, KernelRow};
 use crate::raw::indicators::hilbert::{
     mama_step, DcPhase, HilbertLine, HtCoreState, ITrend, MamaState, TrendMode, TrendModeRun,
@@ -42,18 +42,18 @@ impl HilbertLine {
             *slot = Some(workspace.vec(len)?);
         }
         let mut values = values.map(|slot| slot.expect("initialized Hilbert values"));
-        let mut validity = AdmittedValidity::new(len, &workspace)?;
+        let mut validity = AdmittedValidityBuilder::new(len, &workspace)?;
         for row in 0..len {
             let value = match classify_row(&[price], row, options.nan_policy) {
                 KernelRow::Gap => None,
                 _ => stage.advance(price.get_f64(row)),
             };
-            validity.push(value.is_some());
+            validity.push(value.is_some())?;
             for (destination, line) in values.iter_mut().zip(lines) {
                 destination.try_push(value.map_or(0.0, |value| value[line]), &workspace)?;
             }
         }
-        let validity = validity.finish(&workspace)?;
+        let validity = validity.finish()?;
         let mut result: [Option<Column>; N] = std::array::from_fn(|_| None);
         for (destination, values) in result.iter_mut().zip(values) {
             *destination = Some(f64_column_from_admitted(values, validity.clone(), &workspace)?);

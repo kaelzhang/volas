@@ -7,14 +7,15 @@ use volas_core::{BinOp, CmpOp, Column, DType};
 
 #[test]
 fn group_records_budget_includes_the_live_table_and_both_record_allocations() {
-    use volas_core::materialization::hashmap_table_bytes;
+    use volas_core::materialization::{hashmap_table_bytes, vec_bytes};
     use volas_core::{MemoryBudget, VolasError};
 
     let rows = 5_000;
     let source = Column::i32((0..rows as i32).rev().collect());
     let initial = 4_096;
     let peak = hashmap_table_bytes::<i32, usize>(initial)
-        + ((initial + rows) * size_of::<(usize, usize, bool)>()) as u128;
+        + vec_bytes::<(usize, usize, bool)>(initial)
+        + vec_bytes::<(usize, usize, bool)>(rows);
     let budget = MemoryBudget::with_cap(Some(peak as u64 - 1));
     assert!(matches!(source.group_records_in_budget(&budget), Err(VolasError::Memory(_))));
     let budget = MemoryBudget::with_cap(Some(peak as u64));
@@ -83,12 +84,13 @@ fn dense_fills_reuse_storage_and_leave_nan_fact_to_the_explicit_query() {
             let c = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
             assert_eq!(c.known_has_nan(), None);
             let fill = Column::f64(vec![2.0]);
+            let mut budget = volas_core::MemoryBudget::host_default();
             let (out, calls, _) = measure(|| match forward {
                 None => {
                     use volas_core::column::selection::{Keep, Replacement, Selection};
                     Selection::new(&c, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(&fill))
                         .unwrap()
-                        .execute(&mut volas_core::MemoryBudget::host_default())
+                        .execute(&mut budget)
                         .unwrap()
                 },
                 Some(dir) => c.fill_dir(dir).unwrap(),

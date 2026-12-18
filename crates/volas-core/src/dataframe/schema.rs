@@ -15,9 +15,9 @@ struct EmptySchema {
 fn empty_schema() -> &'static EmptySchema {
     static EMPTY: OnceLock<EmptySchema> = OnceLock::new();
     EMPTY.get_or_init(|| EmptySchema {
-        names: StateShare::try_new(Vec::new(), None, "empty frame names")
+        names: StateShare::try_new(Vec::new(), "empty frame names")
             .expect("empty frame names"),
-        directory: StateShare::try_new(SeededHashMap::default(), None, "empty frame directory")
+        directory: StateShare::try_new(SeededHashMap::default(), "empty frame directory")
             .expect("empty frame directory"),
         charge: Arc::new(SchemaCharges {
             names_vec: StorageCharge::default(),
@@ -75,6 +75,16 @@ fn directory_bytes(capacity: usize, keys: u128) -> u128 {
 }
 
 impl DataFrame {
+    pub(super) fn schema_admit_bytes(&self) -> u128 {
+        if self.width() == 0 {
+            return 0;
+        }
+        let keys = self.name_to_idx.keys().map(|name| name.capacity() as u128).sum();
+        FrameNames::vec_bytes(self.names.get())
+            .saturating_add(FrameNames::payload_bytes(self.names.get()))
+            .saturating_add(directory_bytes(self.name_to_idx.capacity(), keys))
+    }
+
     pub(super) fn admit_schema_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
         if self.width() == 0 {
             return Ok(());
@@ -167,8 +177,8 @@ impl DataFrame {
         }
         let keys = directory.keys().map(|key| key.capacity() as u128).sum();
         let owner = reservation.into_owner(directory_bytes(directory.capacity(), keys))?;
-        let names = StateShare::try_new(names, None, "frame shared names")?;
-        let name_to_idx = StateShare::try_new(directory, None, "frame shared name directory")?;
+        let names = StateShare::try_new(names, "frame shared names")?;
+        let name_to_idx = StateShare::try_new(directory, "frame shared name directory")?;
         let result = Self {
             names, columns, name_to_idx, index, height,
             columns_charge: StorageCharge::default(),

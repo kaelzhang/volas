@@ -222,8 +222,9 @@ fn a_refused_later_channel_does_not_publish_an_earlier_channels_sum() {
 #[test]
 fn peak_rebuild_refusal_preserves_the_old_deque_and_can_retry() {
     use volas_numeric::window::PeakWindow;
+    use volas_numeric::SpillDeque;
 
-    let old_bytes = 4 * size_of::<(usize, f64)>() as u128;
+    let old_bytes = SpillDeque::<(usize, f64)>::capacity_bytes(1) as u128;
     let (budget, account) = test_allowance(old_bytes);
     let mut peak = PeakWindow::with_budget(&budget);
     peak.try_advance(0, 5, 9.0).unwrap();

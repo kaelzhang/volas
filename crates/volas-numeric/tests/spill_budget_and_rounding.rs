@@ -37,7 +37,7 @@ fn try_wide_mean_in_charges_ordered_mean_under_tight_budget() {
     let peak = ample.report().peak_bytes;
     assert_eq!(ample.report().live_bytes, 0);
     // 18 non-overlapping terms spill Partials<Wide> (32 * 16 B) AND ordered_mean's Partials<f64> (32 * 8 B).
-    let wide_only = (32 * size_of::<Wide>()) as u128;
+    let wide_only = WideExpansion::spill_bytes(terms.len()) as u128;
     assert!(peak > wide_only, "expected peak ({peak}) > wide-only spill ({wide_only})");
 
     let tight_wide_only = SpillBudget::new(wide_only);
@@ -435,8 +435,8 @@ fn variance_correlation_shifted_sums_and_peaks_respect_spill_budget() {
 
 #[test]
 fn quotient_terms_charge_both_live_owners_until_release() {
-    // The first term's allocation is one tagged record with its widest inline variant.
-    let bytes = size_of::<(Wide, Wide, Wide, u64)>() as u128;
+    // The first term's allocation is one stored term record.
+    let bytes = QuotientSum::term_bytes() as u128;
     let ledger = SpillBudget::new(bytes);
     let mut first = QuotientSum::default();
     let mut second = QuotientSum::default();
@@ -469,7 +469,11 @@ fn covariance_rejects_insufficient_degrees_before_centering() {
 #[test]
 fn paired_updates_refund_the_entire_failed_candidate() {
     use volas_numeric::window::{PairStatistic, SlidingPairState};
-    for (x_spills_first, cap) in [(true, 0), (false, 0), (true, 2 * 16 * size_of::<Wide>() as u128)] {
+    for (x_spills_first, cap) in [
+        (true, 0),
+        (false, 0),
+        (true, WideExpansion::spill_bytes(WideSum::INLINE_WORDS + 1) as u128),
+    ] {
         let (budget, account) = allowance(cap);
         let mut pairs = SlidingPairState::with_budget(&budget);
         let values = |i| {
@@ -506,7 +510,7 @@ fn copied_quotient_expansions_share_storage_credit_and_refund_failed_copies() {
     }
     let unit = WideSum::of(2.0);
     let source = ledger.report().live_bytes;
-    let term = size_of::<(Wide, Wide, Wide, u64)>();
+    let term = QuotientSum::term_bytes();
     let box_bytes = size_of::<(WideSum, WideSum)>();
     let copy_bytes = 18 * size_of::<Wide>();
     let extra = (term + box_bytes + copy_bytes) as u128;

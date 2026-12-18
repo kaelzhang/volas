@@ -253,9 +253,8 @@ impl<'py> CellLayoutAccumulator<'py> {
                 .workspace("normalized column cells")
                 .reserve(count, bytes)
                 .map_err(pyerr)?;
-            self.held
-                .try_reserve(count.max(self.held.capacity()))
-                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "normalized column cells")))?;
+            let additional = count.max(self.held.capacity());
+            crate::errors::reserve_exact_vec(&mut self.held, additional, "normalized column cells")?;
         }
         self.held.push(HeldCell {
             at,
@@ -427,8 +426,7 @@ impl<'py> CellLayout<'py> {
             DType::Utf8 => self.build_text(cells, planned),
             DType::Datetime => {
                 let mut out = Vec::<i64>::new();
-                out.try_reserve_exact(n)
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "datetime values")))?;
+                crate::errors::reserve_exact_vec(&mut out, n, "datetime values")?;
                 for value in self.values(cells) {
                     if out.len() >= n {
                         return Err(row_count_changed(n, out.len() + 1));
@@ -451,8 +449,7 @@ impl<'py> CellLayout<'py> {
             }
             DType::Bool => {
                 let mut out = Vec::<bool>::new();
-                out.try_reserve_exact(n)
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "bool values")))?;
+                crate::errors::reserve_exact_vec(&mut out, n, "bool values")?;
                 for value in self.values(cells) {
                     if out.len() >= n {
                         return Err(row_count_changed(n, out.len() + 1));
@@ -478,8 +475,7 @@ impl<'py> CellLayout<'py> {
             }
             DType::I64 => {
                 let mut out = Vec::<i64>::new();
-                out.try_reserve_exact(n)
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "int64 values")))?;
+                crate::errors::reserve_exact_vec(&mut out, n, "int64 values")?;
                 for value in self.values(cells) {
                     if out.len() >= n {
                         return Err(row_count_changed(n, out.len() + 1));
@@ -506,8 +502,7 @@ impl<'py> CellLayout<'py> {
             }
             DType::F64 | DType::F32 | DType::I32 => {
                 let mut out = Vec::<f64>::new();
-                out.try_reserve_exact(n)
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "float64 values")))?;
+                crate::errors::reserve_exact_vec(&mut out, n, "float64 values")?;
                 for value in self.values(cells) {
                     if out.len() >= n {
                         return Err(row_count_changed(n, out.len() + 1));
@@ -740,8 +735,7 @@ impl<'py> CellLayout<'py> {
         let values = match self.dtype {
             DType::F64 => {
                 let mut out = Vec::<f64>::new();
-                out.try_reserve_exact(n)
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "float64 values")))?;
+                crate::errors::reserve_exact_vec(&mut out, n, "float64 values")?;
                 for (at, item) in cells.iter().enumerate() {
                     let cell = held.next_if(|cell| cell.at == at);
                     out.push(match class_of(cell, item)? {
@@ -769,8 +763,7 @@ impl<'py> CellLayout<'py> {
             }
             DType::I64 => {
                 let mut out = Vec::<i64>::new();
-                out.try_reserve_exact(n)
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "int64 values")))?;
+                crate::errors::reserve_exact_vec(&mut out, n, "int64 values")?;
                 for (at, item) in cells.iter().enumerate() {
                     let cell = held.next_if(|cell| cell.at == at);
                     out.push(match class_of(cell, item)? {
@@ -799,8 +792,7 @@ impl<'py> CellLayout<'py> {
             }
             DType::Bool | DType::F32 | DType::I32 | DType::Utf8 | DType::Datetime => {
                 let mut out = Vec::<bool>::new();
-                out.try_reserve_exact(n)
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "bool values")))?;
+                crate::errors::reserve_exact_vec(&mut out, n, "bool values")?;
                 for (at, item) in cells.iter().enumerate() {
                     let cell = held.next_if(|cell| cell.at == at);
                     out.push(match class_of(cell, item)? {

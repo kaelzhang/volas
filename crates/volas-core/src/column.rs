@@ -363,25 +363,36 @@ impl Column {
 
     #[doc(hidden)]
     pub fn isnan_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
-        self.admitted(budget, |col| {
-            Ok(Column::bool(stats::collect_rows(
-                (0..col.len()).map(|row| col.valid_float_at(row).is_some_and(f64::is_nan)),
-            )?))
-        })
+        let mut scope = budget.scope();
+        let ws = scope.workspace("column values");
+        let values = stats::collect_rows(
+            (0..self.len()).map(|row| self.valid_float_at(row).is_some_and(f64::is_nan)),
+            &mut scope,
+        )?;
+        let out = Column {
+            data: ColumnValues::Bool(Buffer::from_admitted(values, &ws)?),
+            validity: Validity::dense(),
+        };
+        scope.commit();
+        Ok(out)
     }
 
     #[doc(hidden)]
     pub fn isfinite_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
-        self.admitted(budget, |col| {
-            Ok(Column::bool(stats::collect_rows(
-                (0..col.len())
-                    .map(|row| col.is_valid_in_bounds(row) && col.valid_float_at(row).is_none_or(f64::is_finite)),
-            )?))
-        })
+        let mut scope = budget.scope();
+        let ws = scope.workspace("column values");
+        let values = stats::collect_rows(
+            (0..self.len())
+                .map(|row| self.is_valid_in_bounds(row) && self.valid_float_at(row).is_none_or(f64::is_finite)),
+            &mut scope,
+        )?;
+        let out = Column {
+            data: ColumnValues::Bool(Buffer::from_admitted(values, &ws)?),
+            validity: Validity::dense(),
+        };
+        scope.commit();
+        Ok(out)
     }
-
-    #[doc(hidden)]
-    pub fn na_count(&self) -> usize { self.null_count() }
 
     #[doc(hidden)]
     pub fn nan_count(&self) -> usize {
@@ -581,57 +592,6 @@ impl Column {
         }
     }
 
-    /// The column as `i64` values: an `I64` column directly (exact), otherwise via
-    /// lossless narrowing (errors if any value is non-integral / out of range).
-    /// Used by the int paths of `select` / `binary`, where the caller has already
-    /// established the values fit.
-    fn as_i64_vec(&self) -> Result<Vec<i64>> {
-        match &self.data {
-            ColumnValues::I64(v) => {
-                let budget = MemoryBudget::host_default();
-                let ws = budget.workspace("column values");
-                let mut out = ws.vec::<i64>(v.len())?;
-                out.try_extend_from_slice(v, &ws)?;
-                Ok(out.into_parts().0)
-            }
-            _ => {
-                let floats = self.project_f64_vec()?;
-                stats::try_collect(floats.len(), floats.iter().enumerate().map(|(i, &x)| {
-                    if self.is_valid(i) {
-                        exact_into(ExactValue::Float(x), ExactTarget::I64).map(ExactConverted::as_i64)
-                    } else {
-                        Ok(0) // placeholder for a missing value (masked by the result validity)
-                    }
-                }))
-            }
-        }
-    }
-
-    /// The column as `i32` values: an `I32` column directly, a `Bool` as 0/1,
-    /// otherwise via lossless narrowing (errors if out of range / non-integral).
-    fn as_i32_vec(&self) -> Result<Vec<i32>> {
-        match &self.data {
-            ColumnValues::I32(v) => {
-                let budget = MemoryBudget::host_default();
-                let ws = budget.workspace("column values");
-                let mut out = ws.vec::<i32>(v.len())?;
-                out.try_extend_from_slice(v, &ws)?;
-                Ok(out.into_parts().0)
-            }
-            ColumnValues::Bool(v) => stats::collect_rows(v.iter().map(|&b| b as i32)),
-            _ => {
-                let floats = self.project_f64_vec()?;
-                stats::try_collect(floats.len(), floats.iter().enumerate().map(|(i, &x)| {
-                    if self.is_valid(i) {
-                        exact_into(ExactValue::Float(x), ExactTarget::I32).map(ExactConverted::as_i32)
-                    } else {
-                        Ok(0) // placeholder for a missing value (masked by the result validity)
-                    }
-                }))
-            }
-        }
-    }
-
     /// Render each value as a `String` (test helper).
     #[cfg(test)]
     fn to_string_vec(&self) -> Vec<String> {
@@ -650,9 +610,10 @@ impl Column {
 mod kernels;
 pub(crate) use kernels::shift_source;
 use kernels::{
-    append_validity, binary_kernel, bool_running, clip_value, clip_vec, float_output, group_by,
-    ifloordiv, present, shift_fill,
+    append_validity, bool_running, clip_value, group_by, ifloordiv, present,
 };
+#[cfg(test)]
+use kernels::binary_kernel;
 pub use kernels::{compare_numeric, kleene};
 
 #[cfg(test)]

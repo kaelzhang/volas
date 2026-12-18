@@ -363,28 +363,29 @@ pub(super) fn step_chain(
     } else {
         let mut total_bytes = 0u128;
         for ccol in frame.data().columns() {
-            let bytes = crate::live::join_segments_bytes(&[
+            let bytes = crate::live::join_segments_exact_bytes(&[
                 ColumnSegment::Missing(data_pad),
                 ColumnSegment::Slice(ccol, win_start..rel_row + 1),
             ])?;
             total_bytes = total_bytes.saturating_add(bytes);
         }
-        if total_bytes > 0 {
-            scope.admit_peak_and_commit(window_len, total_bytes, 0, "chain step frame bytes")?;
-        }
+        let batch_ws = scope.workspace("chain step frame bytes");
+        let mut batch = batch_ws.admit_batch(window_len, total_bytes)?;
         let mut names = workspace.vec::<String>(frame.data().width())?;
         let mut cols = workspace.vec::<Column>(frame.data().width())?;
         for (cname, ccol) in frame.data().names().iter().zip(frame.data().columns()) {
-            let joined = Column::join_segments_in(
+            let joined = crate::live::join_segments_batch(
                 &[
                     ColumnSegment::Missing(data_pad),
                     ColumnSegment::Slice(ccol, win_start..rel_row + 1),
                 ],
-                &mut scope,
+                &mut batch,
+                &batch_ws,
             )?;
             names.try_push(cname.clone(), &workspace)?;
             cols.try_push(joined, &workspace)?;
         }
+        drop(batch);
         let idx = volas_core::Index::new_in_budget(
             None,
             volas_core::IndexKind::Range { start: 0, len: window_len },

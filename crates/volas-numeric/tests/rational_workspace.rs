@@ -134,7 +134,7 @@ fn exact_division_admits_live_limbs_before_mutation() {
     for row in 0..=4 {
         let (num, den) = inputs(row);
         let mut two_words = WideSum::from_wide(num);
-        two_words.add(Wide::new(1.0, -4000));
+        two_words.try_add(Wide::new(1.0, -4000)).unwrap();
         oracle
             .try_add_weighted_expansion_ratio_in(&two_words, &WideSum::from_wide(den), Wide::of((row + 1) as f64), &oracle_budget)
             .unwrap();

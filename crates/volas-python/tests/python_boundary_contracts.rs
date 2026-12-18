@@ -76,3 +76,63 @@ fn visible_view_and_continuation_index_kind_replace_raw_offsets_and_tags() {
     assert_eq!(ContinuationIndexKind::Str as u8, 2);
     assert_eq!(ContinuationIndexKind::Datetime as u8, 3);
 }
+
+#[test]
+fn multi_column_unary_transforms_enforce_shared_memory_budget() {
+    use volas_core::materialization::buffer_bytes;
+    use volas_core::{ClipBound, RankMethod, UnaryOp};
+
+    const ROWS: usize = 1024;
+    let col = || Column::f64((0..ROWS).map(|i| i as f64).collect());
+    let df = DataFrame::new(
+        vec!["a".into(), "b".into(), "c".into(), "d".into()],
+        vec![col(), col(), col(), col()],
+        None,
+    )
+    .unwrap();
+
+    // Each column is >30% of the cap (cap fits 2 columns, not 4).
+    let per_col = buffer_bytes::<f64>(ROWS);
+    let tight_cap = (per_col * 2) as u64;
+
+    let ops = [
+        UnaryOp::Clip {
+            lower: Some(ClipBound::Float(10.0)),
+            upper: Some(ClipBound::Float(500.0)),
+        },
+        UnaryOp::Diff { n: 1 },
+        UnaryOp::Shift { n: 1 },
+        UnaryOp::Rank {
+            method: RankMethod::Average,
+            ascending: true,
+            pct: false,
+        },
+    ];
+
+    for op in ops {
+        let mut tight = MemoryBudget::with_cap(Some(tight_cap));
+        let res = df.map_columns("unary frame op", &mut tight, |_, col, budget| {
+            col.unary_in_budget(op, budget)
+        });
+        let err = match res {
+            Err(e) | Ok(Err(e)) => e,
+            Ok(Ok(_)) => panic!("expected Memory refusal for {op:?} under tight cap {tight_cap}"),
+        };
+        assert!(
+            matches!(err, VolasError::Memory(_)),
+            "expected VolasError::Memory for {op:?}, got {err:?}"
+        );
+        assert_eq!(tight.report().committed_bytes, 0);
+
+        let mut ample = MemoryBudget::host_default();
+        let cols = df
+            .map_columns("unary frame op", &mut ample, |_, col, budget| {
+                col.unary_in_budget(op, budget)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(cols.len(), 4);
+        drop(cols);
+        assert_eq!(ample.report().committed_bytes, 0);
+    }
+}

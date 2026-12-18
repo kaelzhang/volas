@@ -68,7 +68,7 @@ pub(crate) fn admit_rendered_string(lines: usize, bytes: u128, budget: &MemoryBu
     let _g = budget.workspace("rendered text bytes").reserve(lines, bytes).map_err(crate::pyerr)?;
     let cap = usize::try_from(bytes).unwrap_or(usize::MAX);
     let mut out = String::new();
-    out.try_reserve_exact(cap).map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, "rendered text bytes")))?;
+    crate::errors::reserve_exact_string(&mut out, cap, "rendered text bytes")?;
     Ok(out)
 }
 
@@ -450,9 +450,7 @@ pub(crate) fn render_frame_in(
         .reserve(col_pos.len(), metadata_bytes + scratch.capacity() as u128)
         .map_err(crate::errors::pyerr)?;
     let mut columns = Vec::new();
-    columns
-        .try_reserve_exact(col_pos.len())
-        .map_err(|_| crate::errors::pyerr(volas_core::materialization::reservation_error(0, "text render preparation")))?;
+    crate::errors::reserve_exact_vec(&mut columns, col_pos.len(), "text render preparation")?;
     let mut body_utf8_extra = 0u128;
     let mut header_utf8_extra = 0u128;
     let mut na_width = None;
@@ -835,9 +833,7 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
         .reserve(width, metadata_bytes + 64)
         .map_err(crate::errors::pyerr)?;
     let mut col_fmts = Vec::new();
-    col_fmts
-        .try_reserve_exact(width)
-        .map_err(|_| crate::errors::pyerr(volas_core::materialization::reservation_error(0, "HTML render preparation")))?;
+    crate::errors::reserve_exact_vec(&mut col_fmts, width, "HTML render preparation")?;
     col_fmts.extend(df.columns().iter().map(|col| ColFmt::plan(col, &rows, None)));
     drop(_prep_guard);
     let mut scratch = admit_rendered_string(1, 64, budget)?;

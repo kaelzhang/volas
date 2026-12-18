@@ -10,7 +10,6 @@ use numpy::{
 use pyo3::prelude::*;
 
 use crate::array_like::NumpyKind;
-use crate::errors::pyerr;
 
 /// A NumPy element type every bit pattern of which is a value of the type — what Rust
 /// may read out of a foreign buffer as it is. `bool` is not one (a byte other than 0 /
@@ -302,8 +301,7 @@ impl<'py, T: Plain> NumpyInput<'py, T> {
         mut f: impl FnMut(T) -> PyResult<U>,
     ) -> PyResult<Vec<U>> {
         let mut out = Vec::new();
-        out.try_reserve_exact(self.len())
-            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, what)))?;
+        crate::errors::reserve_exact_vec(&mut out, self.len(), what)?;
         match self.values() {
             NumpyValues::Regular(values) => {
                 values.iter().try_for_each(|&v| f(v).map(|u| out.push(u)))?
@@ -342,8 +340,7 @@ fn numpy_values<T>(
     fill: impl FnOnce(&mut Vec<T>),
 ) -> PyResult<Vec<T>> {
     let mut out = Vec::new();
-    out.try_reserve_exact(len)
-        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, what)))?;
+    crate::errors::reserve_exact_vec(&mut out, len, what)?;
     fill(&mut out);
     Ok(out)
 }

@@ -3,9 +3,8 @@
 //! absolute-origin admission.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, PhysicalRow, Result, VolasError};
 
-use super::coords::PhysRow;
 use super::history::History;
 use super::{
     BoundRejection, BoundRejectionKind, BoundedError, DeclarableConflict,
@@ -182,9 +181,9 @@ impl WindowState {
 
     /// Visible `(phys_start, visible_len)` within a physical frame of `height` rows.
     #[inline]
-    pub(crate) fn visible_phys_span(&self, height: usize) -> (PhysRow, usize) {
+    pub(crate) fn visible_phys_span(&self, height: usize) -> (PhysicalRow, usize) {
         let len = height.min(self.window);
-        (PhysRow(height - len), len)
+        (PhysicalRow(height - len), len)
     }
 
     /// The exclusive end must fit in a row number and, for carried state, a float64 word.

@@ -1,4 +1,8 @@
-//! Internal sub-crate of [`volas`](https://crates.io/crates/volas); its API carries no stability promise — depend on `volas` instead.
+//! Arrow C-Data / C-Stream bridge for [`volas`](https://crates.io/crates/volas).
+//!
+//! Not re-exported by the `volas` facade (so `volas` stays free of `arrow-rs` dependencies);
+//! depend on `volas-arrow` directly if you need the Arrow bridge. Its API carries no stability
+//! promise across minor releases.
 //!
 //! A zero-copy bridge between volas `Column`s and Arrow arrays.
 //!

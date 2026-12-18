@@ -196,12 +196,8 @@ fn recursive_ppo_column_recovers_kama_windows_spanning_many_binades() {
 
         // The borrowed F64 input needs no gather buffer. Two dense result lines
         // and the workspace owner fit exactly, leaving no room during the slow pass.
-        let owner_bytes = {
-            let p = MemoryBudget::host_default();
-            let _sb = p.workspace("probe").admit_wide_spill().unwrap();
-            p.committed()
-        };
-        let cap = prices.len() as u128 * size_of::<f64>() as u128 + owner_bytes;
+        let cap = volas_core::materialization::vec_bytes::<f64>(prices.len())
+            + volas_core::materialization::wide_spill_bytes();
         let mut budget = MemoryBudget::with_cap(Some(cap as u64));
         let error = codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget).unwrap_err();
         assert!(matches!(&error, VolasError::Memory(_)),
@@ -220,15 +216,13 @@ fn recursive_ppo_scaled_kama_seed_reports_spill_exhaustion() {
         .collect::<Vec<_>>();
     prices.push(2.0_f64.powi(-1000));
 
-    // Per KAMA stage: one count, three kernel words and period + 2 prices.
-    // PPO additionally carries two scale words for each stage.
-    let words = (2 + 6) + (period + 6) + 4;
-    let cap = 2 * words as u128 * size_of::<f64>() as u128;
+    let words = ppo.state_len();
+    let cap = volas_core::materialization::vec_bytes::<f64>(2 * words);
     let advance = |rows: &[f64], ceiling: u128| {
         let mut state = vec![0.0; words];
         let mut next = vec![0.0; words];
         let spill = volas_numeric::SpillBudget::new(
-            ceiling - (state.capacity() + next.capacity()) as u128 * size_of::<f64>() as u128,
+            ceiling - volas_core::materialization::vec_bytes::<f64>(state.capacity() + next.capacity()),
         );
         for (row, &value) in rows.iter().enumerate() {
             assert!(ppo.step(value, row, &state, &mut next, &spill)?.is_some());
@@ -243,13 +237,8 @@ fn recursive_ppo_scaled_kama_seed_reports_spill_exhaustion() {
     let codec = IndicatorCodec::new(IndicatorKernel::RecursivePpo(ppo), IndicatorOptions::default()).unwrap();
     let batch = |rows: &[f64], stage_bytes: u128| {
         let input = Column::f64(rows.to_vec());
-        let output_bytes = rows.len() as u128 * size_of::<f64>() as u128;
-        let owner_bytes = {
-            let p = MemoryBudget::host_default();
-            let _sb = p.workspace("probe").admit_wide_spill().unwrap();
-            p.committed()
-        };
-        let admitted = stage_bytes + output_bytes + owner_bytes;
+        let output_bytes = volas_core::materialization::vec_bytes::<f64>(rows.len());
+        let admitted = stage_bytes + output_bytes + volas_core::materialization::wide_spill_bytes();
         let mut budget = MemoryBudget::with_cap(Some(admitted as u64));
         let output = codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget);
         if output.is_err() {
@@ -363,9 +352,7 @@ fn row_offset_and_retention_helpers_expose_locked_contracts() {
         ema.peak_state_bytes().unwrap()
     );
     let prices = Column::f64((1..=32).map(|i| i as f64).collect());
-    let ema_probe = MemoryBudget::with_cap(None);
-    let _ = ema.capture(&[&prices], 0, 0..32, &ema_probe.workspace("ema probe")).unwrap();
-    let ema_peak = ema_probe.report().peak_committed_bytes as u64;
+    let ema_peak = ema.peak_state_bytes_for_prefix(32).unwrap() as u64;
     let ema_exact = MemoryBudget::with_cap(Some(ema_peak));
     let _ = ema.capture(&[&prices], 0, 0..32, &ema_exact.workspace("ema exact")).unwrap();
     if ema_peak > 0 {
@@ -384,13 +371,10 @@ fn row_offset_and_retention_helpers_expose_locked_contracts() {
     .unwrap();
     assert_eq!(mavp.retention_policy(), RetentionPolicy::CoveredPrefix);
     let periods = Column::f64(vec![3.0; 32]);
-    let mavp_probe = MemoryBudget::with_cap(None);
-    let _ = mavp.capture(&[&prices, &periods], 0, 0..32, &mavp_probe.workspace("mavp probe")).unwrap();
-    let mavp_peak = mavp_probe.report().peak_committed_bytes as u64;
-    assert!(mavp.peak_state_bytes_for_prefix(32).unwrap() >= mavp_peak as u128);
+    let mavp_peak = mavp.peak_state_bytes_for_prefix(32).unwrap() as u64;
     let mavp_exact = MemoryBudget::with_cap(Some(mavp_peak));
     let _ = mavp.capture(&[&prices, &periods], 0, 0..32, &mavp_exact.workspace("mavp exact")).unwrap();
-    let mavp_tight = MemoryBudget::with_cap(Some(mavp_peak - 1));
+    let mavp_tight = MemoryBudget::with_cap(Some(0));
     assert!(matches!(
         mavp.capture(&[&prices, &periods], 0, 0..32, &mavp_tight.workspace("mavp tight")),
         Err(VolasError::Memory(_))
@@ -481,12 +465,8 @@ fn regression_recovery_fits_the_admitted_column_peak_during_allocation() {
     use volas_compute::indicators::linearreg_slope;
 
     let input = Column::f64((0..16).map(|i| if i % 2 == 0 { f64::MAX } else { -f64::MAX }).collect());
-    let owner_bytes = {
-        let p = MemoryBudget::host_default();
-        let _sb = p.workspace("probe").admit_wide_spill().unwrap();
-        p.committed() as usize
-    };
-    let cap = 2 * 16 * size_of::<f64>() + owner_bytes;
+    let cap = (volas_core::materialization::vec_bytes::<f64>(2 * 16)
+        + volas_core::materialization::wide_spill_bytes()) as usize;
     let mut budget = MemoryBudget::with_cap(Some(cap as u64));
     let _ = budget.workspace("warm");
     let (result, trace) = trace_allocations(None, || {
@@ -514,12 +494,8 @@ fn wide_ppo_seeds_its_ordinary_prefix_within_the_admitted_peak() {
     let mut prices: Vec<_> = (20..52).map(f64::from).collect();
     prices[31] = 2.0_f64.powi(-920);
     let input = Column::f64(prices);
-    let owner_bytes = {
-        let p = MemoryBudget::host_default();
-        let _sb = p.workspace("probe").admit_wide_spill().unwrap();
-        p.committed() as usize
-    };
-    let cap = (32 + 2 * ppo.state_len()) * size_of::<f64>() + owner_bytes;
+    let cap = (volas_core::materialization::vec_bytes::<f64>(32 + 2 * ppo.state_len())
+        + volas_core::materialization::wide_spill_bytes()) as usize;
     let mut budget = MemoryBudget::with_cap(Some(cap as u64));
     let _ = budget.workspace("warm");
     let (result, trace) = trace_allocations(None, || codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget));

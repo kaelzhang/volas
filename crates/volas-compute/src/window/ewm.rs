@@ -551,7 +551,7 @@ impl EwmMetric {
 pub(super) fn evaluate(
     x: &[f64], y: &[f64], rows: &ObservationPlan,
     alpha: f64, adjust: bool, clock: Clock, minimum: usize, metric: EwmMetric,
-    out: &mut [f64], validity: &mut crate::buf::AdmittedValidity<'_>,
+    out: &mut [f64], validity: &mut volas_core::AdmittedValidityBuilder<'_>,
 ) -> volas_core::Result<()> {
     let paired = metric.paired();
     let finite = (0..x.len()).find(|&row| match rows.row(row) {
@@ -600,7 +600,7 @@ pub(super) fn evaluate(
         }
         let result = super::classify::float_special(count, false, has_nan, options, mathematical)?;
         if let Some(Some(value)) = result { *slot = value; }
-        validity.push(result != Some(None));
+        validity.push(result != Some(None))?;
     }
     Ok(())
 }

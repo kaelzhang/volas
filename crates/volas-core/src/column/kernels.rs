@@ -2,38 +2,22 @@ use std::cmp::Ordering;
 
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::numeric::{cmp_i64_f64, overflow, Numeric};
+use crate::materialization::{AdmittedVec, BudgetScope};
+use crate::numeric::{cmp_i64_f64, Numeric};
+#[cfg(test)]
+use crate::numeric::overflow;
 use crate::stats;
 use crate::validity::Validity;
 
-use super::{BinOp, BoolOp, CmpOp, Scalar};
+use super::{BoolOp, CmpOp, Scalar};
+#[cfg(test)]
+use super::BinOp;
 
 /// The row a cell at `i` reads after a shift by `n` (`i - n`), when the column of `len`
 /// rows holds it: every `n` is a shift, however large.
 pub(crate) fn shift_source(i: usize, n: isize, len: usize) -> Option<usize> {
     let s = if n >= 0 { i.checked_sub(n.unsigned_abs())? } else { i.checked_add(n.unsigned_abs())? };
     (s < len).then_some(s)
-}
-
-/// Shift `v` by `n` (pandas `shift`), filling vacated cells with `fill`; the kept
-/// region moves as a single `memcpy`.
-pub(super) fn shift_fill<T: Copy>(v: &[T], n: isize, fill: T) -> Result<Vec<T>> {
-    let len = v.len();
-    let budget = crate::MemoryBudget::ephemeral_host();
-    let ws = budget.workspace("shifted values");
-    let mut out_buf = ws.vec::<T>(len)?;
-    for _ in 0..len {
-        out_buf.try_push(fill, &ws)?;
-    }
-    let out = out_buf.as_mut_slice();
-    if n >= 0 {
-        let n = (n as usize).min(len);
-        out[n..].copy_from_slice(&v[..len - n]);
-    } else {
-        let n = n.unsigned_abs().min(len);
-        out[..len - n].copy_from_slice(&v[n..]);
-    }
-    Ok(out_buf.into_parts().0)
 }
 
 /// Extend `av` (validity of an `alen`-long column) with `bv` (a `blen`-long
@@ -46,18 +30,6 @@ pub(super) fn append_validity(av: &mut Validity, alen: usize, bv: &Validity, row
 /// The present values of `v` under `val`, in order.
 pub(super) fn present<'a, T: Copy>(v: &'a [T], val: &'a Validity) -> impl Iterator<Item = T> + 'a {
     v.iter().enumerate().filter(|(i, _)| val.is_valid(*i)).map(|(_, &x)| x)
-}
-
-/// Clamp each element to `[lo, hi]` (either optional); missing passes through.
-/// Bounds have already been checked and converted to the column's output dtype.
-pub(super) fn clip_vec<T: Numeric>(v: &[T], valid: &Validity, lo: Option<T>, hi: Option<T>) -> Result<Vec<T>> {
-    if valid.has_nulls() {
-        stats::collect_rows((0..v.len()).map(|i| {
-            if valid.is_valid_in_bounds(i) { clip_value(v[i], lo, hi) } else { T::ZERO }
-        }))
-    } else {
-        stats::collect_rows(v.iter().map(|&x| clip_value(x, lo, hi)))
-    }
 }
 
 pub(super) fn clip_value<T: Numeric>(x: T, lo: Option<T>, hi: Option<T>) -> T {
@@ -116,35 +88,33 @@ pub(super) fn group_by<K: Eq + std::hash::Hash>(
 }
 
 /// Running OR (`or = true`, backs bool `cummax`) / running AND (`cummin`).
-pub(super) fn bool_running(v: &[bool], or: bool) -> Result<Vec<bool>> {
+pub(super) fn bool_running(
+    v: &[bool],
+    or: bool,
+    scope: &mut BudgetScope<'_>,
+) -> Result<AdmittedVec<bool>> {
     let mut acc = !or; // OR seeds false; AND seeds true
-    stats::collect_rows(v.iter().map(|&b| {
-        acc = if or { acc || b } else { acc && b };
-        acc
-    }))
-}
-
-/// Apply a typed operation to paired dense values.
-pub(super) fn float_output<T: Copy, U>(a: &[T], b: &[T], f: impl Fn(T, T) -> U) -> Result<Vec<U>> {
-    let budget = crate::MemoryBudget::ephemeral_host();
-    let ws = budget.workspace("column values");
-    let mut out = ws.vec::<U>(a.len())?;
-    for (&x, &y) in a.iter().zip(b) {
-        out.try_push(f(x, y), &ws)?;
-    }
-    Ok(out.into_parts().0)
+    stats::collect_rows(
+        v.iter().map(|&b| {
+            acc = if or { acc || b } else { acc && b };
+            acc
+        }),
+        scope,
+    )
 }
 
 /// Element-wise `a ∘ b` for `Add` / `Sub` / `Mul` over the positions `valid`
 /// marks present: checked, so an integer overflow at a present position is an
 /// error; a missing position holds a `0` placeholder (masked by the
 /// result validity) and is never computed, so its payload cannot raise.
+#[cfg(test)]
 pub(super) fn binary_kernel<T: Numeric>(
     n: usize,
     pair_at: impl Fn(usize) -> (T, T),
     op: BinOp,
     valid: &Validity,
-) -> Result<Vec<T>> {
+    scope: &mut BudgetScope<'_>,
+) -> Result<AdmittedVec<T>> {
     type Op<T> = fn(T, T) -> Option<T>;
     let (f, name): (Op<T>, &str) = match op {
         BinOp::Add => (T::checked_add, "`+`"),
@@ -152,14 +122,18 @@ pub(super) fn binary_kernel<T: Numeric>(
         BinOp::Mul => (T::checked_mul, "`*`"),
     };
     let dense = !valid.has_nulls();
-    stats::try_collect(n, (0..n).map(|i| {
-        if dense || valid.is_valid_in_bounds(i) {
-            let (x, y) = pair_at(i);
-            f(x, y).ok_or_else(|| overflow(T::DTYPE, name))
-        } else {
-            Ok(T::ZERO)
-        }
-    }))
+    stats::try_collect(
+        n,
+        (0..n).map(|i| {
+            if dense || valid.is_valid_in_bounds(i) {
+                let (x, y) = pair_at(i);
+                f(x, y).ok_or_else(|| overflow(T::DTYPE, name))
+            } else {
+                Ok(T::ZERO)
+            }
+        }),
+        scope,
+    )
 }
 
 pub fn compare_numeric(lhs: Scalar, rhs: Scalar, op: CmpOp) -> Result<Option<bool>> {

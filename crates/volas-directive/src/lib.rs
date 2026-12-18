@@ -22,7 +22,7 @@ pub use exec::{execute, execute_in};
 pub use live::{
     bind_live_frame, namespace, AbsRange, AbsRow, BoundRejection, BoundedError, BoundedLookback,
     BoundedOptions, ContinuationBytes, ContinuationError, ContinuationIndexKind, DirectiveError,
-    FrameEdit, LiveConflict, LiveFrame, PhysRow, RefreshOutcome, RowSelection, ServiceError,
+    FrameEdit, LiveConflict, LiveFrame, RefreshOutcome, RowSelection, ServiceError,
     VisRow, VisibleView,
 };
 pub use parser::{canonical_data_name, parse, parse_cst};

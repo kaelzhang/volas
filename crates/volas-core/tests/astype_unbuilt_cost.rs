@@ -1,6 +1,7 @@
 //! A cast priced before its column is built — from the column's rows and its dtype when
 //! known — never needs less than the same cast of the column once built.
-use volas_core::{CastTarget, Column, DType, MemoryBudget};
+use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, validity_bytes};
+use volas_core::{CastTarget, Column, ColumnView, DType, MemoryBudget};
 
 /// Columns of every dtype holding their widest cells, with and without a missing one.
 fn built() -> Vec<Column> {
@@ -44,19 +45,18 @@ fn a_cast_priced_before_its_column_is_built_needs_no_less_than_once_it_is() {
                                 assert_eq!(reused.storage_identity(), col.storage_identity(), "{at}");
                             }
                         } else {
-                            let mask_words = if col.has_missing() {
-                                col.len().div_ceil(64) as u128 * 8
-                            } else {
-                                0
+                            let n = out.len();
+                            let out_bytes = match out.view() {
+                                ColumnView::F64(_, _) => buffer_bytes::<f64>(n),
+                                ColumnView::F32(_, _) => buffer_bytes::<f32>(n),
+                                ColumnView::I64(_, _) | ColumnView::Datetime(_, _) => buffer_bytes::<i64>(n),
+                                ColumnView::I32(_, _) => buffer_bytes::<i32>(n),
+                                ColumnView::Bool(_, _) => buffer_bytes::<bool>(n),
+                                ColumnView::Str(buf, _) => utf8_buffer_bytes(n, buf.buffers().1.len()),
                             };
-                            let min_payload = out.storage_bytes() - mask_words;
-                            assert!(
-                                report.committed_bytes >= min_payload,
-                                "{at}: committed {} < {min_payload}",
-                                report.committed_bytes
-                            );
-                            assert!(report.peak_committed_bytes >= report.committed_bytes, "{at}");
-                            let peak = report.peak_committed_bytes as u64;
+                            let new_validity = col.dtype() == DType::Utf8 && target.is_numeric() && out.has_missing();
+                            let peak = (out_bytes + if new_validity { validity_bytes(n) } else { 0 }) as u64;
+                            assert_eq!(report.peak_committed_bytes, u128::from(peak), "{at}");
                             let mut exact = MemoryBudget::with_cap(Some(peak));
                             let admitted = col.astype_in_budget(cast_target, &mut exact).unwrap();
                             assert_eq!(admitted.storage_bytes(), out.storage_bytes(), "{at}");

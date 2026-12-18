@@ -319,6 +319,10 @@ impl Index {
         Ok(index)
     }
 
+    pub(crate) fn name_capacity(&self) -> u128 {
+        self.name.as_ref().map_or(0, |name| name.capacity() as u128)
+    }
+
     pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
         match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => Ok(()),
@@ -439,7 +443,7 @@ impl Index {
     /// each NA into its physical placeholder (`0` / `""`) — an ordinary label a
     /// `.loc` lookup can match. Datetime labels cannot contain `NaT`.
     #[doc(hidden)] pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
-        Self::from_column_tz_in_budget(col, tz, &crate::MemoryBudget::host_default())
+        Self::from_column_tz_in_budget(col, tz, &crate::MemoryBudget::ephemeral_host())
     }
 
     /// Build and validate column labels against the caller's remaining budget.
@@ -537,7 +541,7 @@ impl Index {
 
     /// Gather the given positions (preserving name and datetime tz). # Errors: `Index`/`Value`/`Memory` on out-of-bounds or invalid labels.
     pub fn take(&self, idx: &[usize]) -> Result<Index> {
-        self.take_in_budget(idx, &mut crate::MemoryBudget::host_default())
+        self.take_in_budget(idx, &mut crate::MemoryBudget::ephemeral_host())
     }
 
     #[doc(hidden)]
@@ -620,7 +624,7 @@ impl Index {
 
     /// Materialize the labels as a [`Column`] (for `reset_index`).
     #[doc(hidden)] pub fn to_column(&self) -> Result<Column> {
-        self.to_column_in_budget(&mut crate::MemoryBudget::host_default())
+        self.to_column_in_budget(&mut crate::MemoryBudget::ephemeral_host())
     }
 
     pub(crate) fn to_column_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
@@ -907,4 +911,4 @@ fn slice_bounds<R: LabelRun + ?Sized>(
 #[cfg(test)] mod tests_cost;
 
 mod shared;
-pub use shared::{SharedIndex, WeakIndex};
+pub use shared::SharedIndex;

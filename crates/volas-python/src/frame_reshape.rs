@@ -231,7 +231,7 @@ impl PyDataFrame {
             let height = view.rows();
             let mut budget = MemoryBudget::host_default();
             let selection = (|| -> Result<RowSel, crate::array_like::DeferredError<'py>> {
-                let mut scope = budget.scope();
+                let scope = budget.scope();
                 // Resolve only visible labels. Hidden rows cannot satisfy the drop.
                 let mut pending = None;
                 let row = |label: Bound<'py, PyAny>| -> PyResult<std::ops::ControlFlow<(), Option<usize>>> {
@@ -257,7 +257,9 @@ impl PyDataFrame {
                 dropped.dedup();
                 let remaining = height - dropped.len();
                 if remaining == 0 {
-                    return Ok(RowSel::Positions(Vec::new()));
+                    return Ok(RowSel::Positions(crate::frame_index::reserve_positions(
+                        0, "remaining row positions", &scope,
+                    )?));
                 }
                 let mut first = 0;
                 let mut end = height;
@@ -275,13 +277,18 @@ impl PyDataFrame {
                 if middle.is_empty() {
                     return Ok(RowSel::range(first, end));
                 }
-                crate::frame_index::fund_positions(&dropped, "dropped row positions", &mut scope)?;
+                let _dropped_admitted = crate::frame_index::fund_positions(&dropped, "dropped row positions", &scope)?;
+                let ws = scope.workspace("remaining row positions");
                 let mut positions = crate::frame_index::reserve_positions(remaining, "remaining row positions", &scope)?;
                 for &i in middle {
-                    positions.extend(first..i);
+                    for pos in first..i {
+                        positions.try_push(pos, &ws).map_err(pyerr)?;
+                    }
                     first = i + 1;
                 }
-                positions.extend(first..end);
+                for pos in first..end {
+                    positions.try_push(pos, &ws).map_err(pyerr)?;
+                }
                 Ok(RowSel::Positions(positions))
             })()?;
             Ok(pf.derive_rows_in(&view, &selection, &mut budget)?)
@@ -386,11 +393,20 @@ impl PyDataFrame {
     /// new frame — a new series: its data columns only, a cached directive being
     /// recomputed from the cast columns when it is asked for again.
     pub(crate) fn astype(&self, dtypes: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
+        self.astype_in(dtypes, &mut MemoryBudget::host_default())
+    }
+}
+
+impl PyDataFrame {
+    pub(crate) fn edit_frame(&self, edit: FrameEdit<'_>, budget: &mut MemoryBudget) -> PyResult<Self> {
+        self.inner.edit(edit, budget).map(Self::from_live).map_err(service_pyerr)
+    }
+
+    fn astype_in(&self, dtypes: &Bound<'_, PyDict>, budget: &mut MemoryBudget) -> PyResult<PyDataFrame> {
         use pyo3::types::PyString;
         let fresh = self.read()?;
         let base = fresh.view().physical_frame();
         let phys = fresh.phys_range();
-        let mut budget = MemoryBudget::host_default();
         let mut scope = budget.scope();
         let count = dtypes.len();
         let role = "astype selectors";
@@ -425,7 +441,7 @@ impl PyDataFrame {
                 Some((prev_id, prev_dtype, prev_bytes))
                     if prev_id == id && prev_dtype == target.dtype() => prev_bytes,
                 _ => {
-                    let bytes = cast_column_bytes(col, phys.clone(), target);
+                    let bytes = crate::frame_budget::built_cast_bytes(col, phys.clone(), target);
                     last_cast = Some((id, target.dtype(), bytes));
                     bytes
                 }
@@ -440,12 +456,6 @@ impl PyDataFrame {
             .reserve(phys.len(), cast_bytes)
             .map_err(pyerr)?;
         self.edit_frame(FrameEdit::CastColumns(targets.as_slice()), &mut scope)
-    }
-}
-
-impl PyDataFrame {
-    pub(crate) fn edit_frame(&self, edit: FrameEdit<'_>, budget: &mut MemoryBudget) -> PyResult<Self> {
-        self.inner.edit(edit, budget).map(Self::from_live).map_err(service_pyerr)
     }
 
     /// The `n` extreme rows by `column` (ascending for nsmallest).
@@ -473,47 +483,64 @@ impl PyDataFrame {
     }
 }
 
-fn cast_column_bytes(
-    col: &volas_core::Column,
-    phys: std::ops::Range<usize>,
-    target: volas_core::CastTarget<'_>,
-) -> u128 {
-    use volas_core::DType;
-    let dst = target.dtype();
-    if col.dtype() == dst || (dst == DType::I64 && col.dtype() == DType::Datetime) {
-        return 0;
-    }
-    let rows = phys.len();
-    if dst == DType::Utf8 {
-        use std::fmt::Write;
-        struct ByteCounter(u128);
-        impl Write for ByteCounter {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                self.0 = self.0.saturating_add(s.len() as u128);
-                Ok(())
-            }
-        }
-        let mut counter = ByteCounter(0);
-        let has_nulls = col.has_missing();
-        if let Some(v) = col.as_f64() {
-            for row in phys { if !has_nulls || col.is_valid(row) { let _ = write!(counter, "{}", v[row]); } }
-        } else if let Some(v) = col.as_i64() {
-            for row in phys { if !has_nulls || col.is_valid(row) { let _ = write!(counter, "{}", v[row]); } }
-        } else if let Some(v) = col.as_bool() {
-            for row in phys { if !has_nulls || col.is_valid(row) { counter.0 = counter.0.saturating_add(if v[row] { 4 } else { 5 }); } }
-        } else if col.dtype() == DType::Datetime {
-            for row in phys { if !has_nulls || col.is_valid(row) { counter.0 = counter.0.saturating_add(19); } }
-        } else {
-            for row in phys {
-                match col.numeric_scalar_at(row) {
-                    Ok(volas_core::Scalar::F32(v)) => { let _ = write!(counter, "{v}"); }
-                    Ok(volas_core::Scalar::I32(v)) => { let _ = write!(counter, "{v}"); }
-                    _ => {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::exceptions::PyMemoryError;
+    use volas_core::materialization::{utf8_buffer_bytes, validity_bytes};
+    use volas_core::{CastTarget, Column, DType, DataFrame, Validity};
+
+    #[test]
+    fn astype_subsecond_datetime_with_nulls_to_utf8_refuses_upfront_under_19_byte_cap() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let rows = 1024usize;
+            let valid_rows = rows - 1;
+            // 2024-01-01 00:00:00.123456789 UTC (29-byte UTF-8 representation).
+            let subsecond_ns = 1_704_067_200_123_456_789i64;
+            let mut values = vec![subsecond_ns; rows];
+            values[0] = 0;
+            let validity = Validity::from_valid_iter(rows, (0..rows).map(|i| i != 0)).unwrap();
+            let col = Column::datetime_with(values, validity).unwrap();
+
+            let expected = utf8_buffer_bytes(rows, valid_rows * 29) + validity_bytes(rows);
+            let measured = crate::frame_budget::built_cast_bytes(&col, 0..rows, CastTarget::DType(DType::Utf8));
+            assert_eq!(measured, expected);
+
+            // Cap sized for the old 19-byte / no-validity underestimate plus selector headroom.
+            let legacy_underestimate = ((rows as u128) + 1) * 8 + (valid_rows as u128) * 19;
+            let tight_cap = (legacy_underestimate + 2048) as u64;
+            assert!((tight_cap as u128) < expected);
+
+            let df = PyDataFrame::plain(
+                DataFrame::new(vec!["ts".into()], vec![col], None).unwrap(),
+            )
+            .unwrap();
+            let dtypes = PyDict::new(py);
+            dtypes.set_item("ts", "str").unwrap();
+
+            let mut cap = MemoryBudget::with_cap(Some(tight_cap));
+            let err = df.astype_in(&dtypes, &mut cap).err().unwrap();
+            assert!(err.is_instance_of::<PyMemoryError>(py));
+            let message = err.value(py).str().unwrap().to_str().unwrap().to_owned();
+            assert!(
+                message.contains("cast frame bytes"),
+                "expected upfront cast preflight refusal, got: {message}"
+            );
+            assert_eq!(cap.committed(), 0);
+
+            let mut host = MemoryBudget::host_default();
+            let cast_df = df.astype_in(&dtypes, &mut host).unwrap();
+            let out_col = &cast_df.inner.frame().columns()[0];
+            assert_eq!(out_col.dtype(), DType::Utf8);
+            match out_col.view() {
+                ColumnView::Str(strings, valid) => {
+                    assert!(!valid.is_valid(0));
+                    assert!(valid.is_valid(1));
+                    assert_eq!(strings.get(1), "2024-01-01 00:00:00.123456789");
                 }
+                _ => panic!("expected Utf8 column"),
             }
-        }
-        let offsets = (rows as u128).saturating_add(1).saturating_mul(8);
-        return offsets.saturating_add(counter.0);
+        });
     }
-    crate::frame_input::fixed_bytes(dst, rows, false)
 }

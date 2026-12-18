@@ -74,11 +74,7 @@ fn a_discarded_fraction_takes_priority_over_near_and_far_epoch_overflow() {
 fn explicit_format_tokens_must_fit_beside_the_output() {
     let fmt = format!("%F{}", "%%".repeat(16_384));
     let source = Column::str(vec![format!("1970-01-01{}", "%".repeat(16_384))]);
-    let mut baseline = MemoryBudget::host_default();
-    let _base_out = Column::str(vec!["1970-01-01".into()])
-        .astype_in_budget(target(Some("%F"), DatetimeParseErrors::Raise), &mut baseline)
-        .unwrap();
-    let cap = baseline.report().peak_committed_bytes as u64 + 128;
+    let cap = (volas_core::materialization::buffer_bytes::<i64>(1) + 256) as u64;
     assert!(cap < 1024, "tight baseline cap should stay below 1024, got {cap}");
     let mut small = MemoryBudget::with_cap(Some(cap));
     let mut large = MemoryBudget::with_cap(Some(2 * 1024 * 1024));

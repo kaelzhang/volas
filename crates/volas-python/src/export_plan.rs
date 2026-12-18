@@ -161,9 +161,7 @@ impl ExportPlan {
         let credit = budget.workspace(role).reserve(self.cells, self.peak()).map_err(crate::pyerr)?;
         let count = self.steps.iter().filter(|step| matches!(step, Step::Build(..))).count();
         let mut listed = Vec::new();
-        listed
-            .try_reserve_exact(count)
-            .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, "export plan entries")))?;
+        crate::errors::reserve_exact_vec(&mut listed, count, "export plan entries")?;
         listed.extend(self.steps.into_iter().filter_map(|step| match step {
             Step::Build(buffer, _) => Some(buffer),
             Step::Release(_) => None,

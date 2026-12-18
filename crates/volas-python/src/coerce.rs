@@ -36,8 +36,7 @@ fn datetime_array_column(values: &Bound<'_, PyUntypedArray>) -> PyResult<Column>
         let len = values.len();
         let validity = validity_for(len, values.clone().map(|raw| raw != datetime::NAT))?;
         let mut ns = Vec::new();
-        ns.try_reserve_exact(len)
-            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "datetime values")))?;
+        crate::errors::reserve_exact_vec(&mut ns, len, "datetime values")?;
         for raw in values {
             ns.push(if raw == datetime::NAT { 0 } else { datetime::datetime64_to_ns(raw, unit, count).map_err(pyerr)? });
         }
@@ -47,8 +46,7 @@ fn datetime_array_column(values: &Bound<'_, PyUntypedArray>) -> PyResult<Column>
         NumpyValues::Regular(values) if unit == "ns" && count == 1 => {
             let validity = validity_for(values.len(), values.iter().map(|&raw| raw != datetime::NAT))?;
             let mut ns = Vec::new();
-            ns.try_reserve_exact(values.len())
-                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "datetime values")))?;
+            crate::errors::reserve_exact_vec(&mut ns, values.len(), "datetime values")?;
             if validity.has_nulls() {
                 ns.extend(values.iter().enumerate().map(|(i, &raw)| if validity.is_valid(i) { raw } else { 0 }));
             } else {

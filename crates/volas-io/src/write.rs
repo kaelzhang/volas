@@ -8,7 +8,7 @@ use std::path::Path;
 
 use volas_core::datetime::{self, FractionalSeconds};
 use volas_core::materialization::{
-    capacity_overflow, AdmittedString, AdmittedVec, AdmittedWorkspace, AllocationOwner,
+    capacity_overflow, vec_bytes, AdmittedString, AdmittedVec, AdmittedWorkspace, AllocationOwner,
     BudgetScope,
 };
 use volas_core::{
@@ -215,6 +215,17 @@ impl Default for WriteCsvOptions<'static> {
     }
 }
 
+impl WriteCsvOptions<'_> {
+    /// Exact scratch buffer bytes (column precisions, field formatter, and float
+    /// rounding workspace) allocated when serializing `frame` with these options.
+    pub fn scratch_bytes(&self, frame: &DataFrame) -> u128 {
+        let plan = CsvScratchPlan::for_frame(frame, self);
+        vec_bytes::<FractionalSeconds>(plan.selected)
+            .saturating_add(vec_bytes::<u8>(plan.field_cap))
+            .saturating_add(vec_bytes::<u8>(plan.rounded_cap))
+    }
+}
+
 /// Stream `frame` as RFC-4180 CSV into `writer` without buffering the full output.
 ///
 /// # Errors
@@ -228,7 +239,7 @@ pub fn write_csv(
     writer: impl std::io::Write,
     opts: &WriteCsvOptions<'_>,
 ) -> std::result::Result<(), IoError> {
-    write_csv_in(frame, writer, opts, &mut MemoryBudget::host_default())
+    write_csv_in(frame, writer, opts, &mut MemoryBudget::ephemeral_host())
 }
 
 pub fn write_csv_in(
@@ -254,7 +265,7 @@ pub fn write_csv_path(
     path: &std::path::Path,
     opts: &WriteCsvOptions<'_>,
 ) -> std::result::Result<(), IoError> {
-    write_csv_path_in(frame, path, opts, &mut MemoryBudget::host_default())
+    write_csv_path_in(frame, path, opts, &mut MemoryBudget::ephemeral_host())
 }
 
 pub fn write_csv_path_in(
@@ -350,6 +361,56 @@ impl Write for CsvFileWriter {
     }
 }
 
+struct CsvScratchPlan {
+    selected: usize,
+    field_cap: usize,
+    rounded_cap: usize,
+    datetime_index: bool,
+}
+
+impl CsvScratchPlan {
+    fn for_frame(frame: &DataFrame, opts: &WriteCsvOptions<'_>) -> Self {
+        let selected = opts.columns.map_or(frame.width(), |cols| cols.len());
+        let mut field_cap = 0;
+        let mut rounded_cap = 0;
+        let datetime_index = frame.height() != 0
+            && opts.index
+            && matches!(frame.index().kind(), IndexKind::Datetime(..));
+        if frame.height() != 0 {
+            if opts.index {
+                match frame.index().kind() {
+                    IndexKind::Datetime(..) => field_cap = 38,
+                    IndexKind::Str(_) => {}
+                    _ => field_cap = 20,
+                }
+            }
+            for k in 0..selected {
+                let pos = opts.columns.map_or(k, |cols| cols[k]);
+                let Some(col) = frame.columns().get(pos) else {
+                    continue;
+                };
+                match col.view() {
+                    ColumnView::F64(..) | ColumnView::F32(..) => {
+                        let [formatted, scientific] =
+                            opts.float_format.map_or([32, 0], FloatFormat::workspace);
+                        field_cap = field_cap.max(formatted);
+                        rounded_cap = rounded_cap.max(scientific);
+                    }
+                    ColumnView::I64(..) | ColumnView::I32(..) => field_cap = field_cap.max(20),
+                    ColumnView::Datetime(..) => field_cap = field_cap.max(29),
+                    _ => {}
+                }
+            }
+        }
+        Self {
+            selected,
+            field_cap,
+            rounded_cap,
+            datetime_index,
+        }
+    }
+}
+
 struct CsvWorkspace {
     precisions: AdmittedVec<FractionalSeconds>,
     field: AdmittedString,
@@ -372,39 +433,12 @@ impl CsvWorkspace {
             ));
         }
 
-        let selected = opts.columns.map_or(frame.width(), |cols| cols.len());
+        let plan = CsvScratchPlan::for_frame(frame, opts);
         let pos_at = |k: usize| opts.columns.map_or(k, |cols| cols[k]);
-        let mut field_cap = 0;
-        let mut rounded_cap = 0;
-        let datetime_index = frame.height() != 0
-            && opts.index
-            && matches!(frame.index().kind(), IndexKind::Datetime(..));
-        if frame.height() != 0 {
-            if opts.index {
-                match frame.index().kind() {
-                    IndexKind::Datetime(..) => field_cap = 38,
-                    IndexKind::Str(_) => {}
-                    _ => field_cap = 20,
-                }
-            }
-            for k in 0..selected {
-                match frame.columns()[pos_at(k)].view() {
-                    ColumnView::F64(..) | ColumnView::F32(..) => {
-                        let [formatted, scientific] =
-                            opts.float_format.map_or([32, 0], FloatFormat::workspace);
-                        field_cap = field_cap.max(formatted);
-                        rounded_cap = rounded_cap.max(scientific);
-                    }
-                    ColumnView::I64(..) | ColumnView::I32(..) => field_cap = field_cap.max(20),
-                    ColumnView::Datetime(..) => field_cap = field_cap.max(29),
-                    _ => {}
-                }
-            }
-        }
         let allocation = scope.workspace("CSV workspace");
         let prec_ws = allocation.with_role("CSV column precisions");
-        let mut precisions = prec_ws.vec(selected)?;
-        for k in 0..selected {
+        let mut precisions = prec_ws.vec(plan.selected)?;
+        for k in 0..plan.selected {
             let precision = match frame.columns()[pos_at(k)].view() {
                 ColumnView::Datetime(values, valid) => datetime_precision(
                     (0..values.len())
@@ -417,11 +451,11 @@ impl CsvWorkspace {
         }
         let field = allocation
             .with_role("CSV field formatting")
-            .string(field_cap)?;
+            .string(plan.field_cap)?;
         let rounded = allocation
             .with_role("CSV float rounding")
-            .string(rounded_cap)?;
-        let index_format = if datetime_index {
+            .string(plan.rounded_cap)?;
+        let index_format = if plan.datetime_index {
             let formatter_ws = allocation.with_role("CSV index format");
             Some(datetime::Strftime::new_in_budget(
                 "%Y-%m-%d %H:%M:%S%.f%:z",

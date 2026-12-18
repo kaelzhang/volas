@@ -11,6 +11,28 @@ pub(crate) fn storage_bytes<T>(capacity: usize) -> u128 {
     capacity as u128 * size_of::<T>() as u128
 }
 
+#[inline]
+const fn deque_min_capacity<T>() -> usize {
+    if size_of::<T>() == 1 {
+        8
+    } else if size_of::<T>() <= 1024 {
+        4
+    } else {
+        1
+    }
+}
+
+#[inline]
+fn deque_upper_capacity<T>(capacity: usize) -> Result<usize, SpillExhausted> {
+    if capacity == 0 || size_of::<T>() == 0 {
+        return Ok(0);
+    }
+    capacity
+        .max(deque_min_capacity::<T>())
+        .checked_next_power_of_two()
+        .ok_or(SpillExhausted)
+}
+
 /// Heap-backed vector whose live capacity is charged to a [`SpillBudget`] until drop.
 #[derive(Debug)]
 pub struct SpillVec<'a, T> {
@@ -189,19 +211,35 @@ pub struct SpillDeque<'a, T> {
 }
 
 impl<'a, T> SpillDeque<'a, T> {
+    /// Exact heap byte budget required to reserve a deque of `cap` elements,
+    /// accounting for `VecDeque`'s power-of-two ring capacity.
+    pub const fn capacity_bytes(cap: usize) -> usize {
+        if cap == 0 || size_of::<T>() == 0 {
+            return 0;
+        }
+        let min_cap = deque_min_capacity::<T>();
+        let base = if cap > min_cap { cap } else { min_cap };
+        match base.checked_next_power_of_two() {
+            Some(upper) => upper.saturating_mul(size_of::<T>()),
+            None => usize::MAX,
+        }
+    }
+
     pub fn try_with_capacity(capacity: usize, budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
         if capacity == 0 {
             return Ok(Self { values: VecDeque::new(), budget, charged: 0 });
         }
-        let bytes = storage_bytes::<T>(capacity);
-        let grant = budget.hold(bytes)?;
+        let upper_cap = deque_upper_capacity::<T>(capacity)?;
+        let upper_bytes = storage_bytes::<T>(upper_cap);
+        let grant = budget.hold(upper_bytes)?;
         let mut values = VecDeque::new();
         values.try_reserve_exact(capacity).map_err(|_| SpillExhausted)?;
         let actual = storage_bytes::<T>(values.capacity());
-        let extra = actual.saturating_sub(bytes);
-        let extra_grant = budget.hold(extra)?;
+        debug_assert!(actual <= upper_bytes);
         std::mem::forget(grant);
-        std::mem::forget(extra_grant);
+        if actual < upper_bytes {
+            budget.release(upper_bytes - actual);
+        }
         Ok(Self { values, budget, charged: actual })
     }
 

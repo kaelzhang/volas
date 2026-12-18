@@ -198,3 +198,56 @@ fn the_c_schema_is_read_from_the_dtype_alone() {
         assert_eq!(&described, ffi_helpers::column_to_arrow(col).unwrap().data_type());
     }
 }
+
+#[test]
+fn c_stream_callbacks_reject_null_and_released_handles() {
+    use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
+    use arrow_array::ffi_stream::FFI_ArrowArrayStream;
+    use volas_core::MemoryBudget;
+
+    let mut budget = MemoryBudget::host_default();
+    let names = ["x".to_string()];
+    let columns = [Column::f64(vec![1.0, 2.0])];
+    let mut stream = volas_arrow::frame_to_c_stream_in_budget(
+        &names,
+        &columns,
+        2,
+        &mut budget,
+    )
+    .unwrap();
+
+    let get_schema = stream.get_schema.expect("stream exports get_schema");
+    let get_next = stream.get_next.expect("stream exports get_next");
+    let get_last_error = stream.get_last_error.expect("stream exports get_last_error");
+    let release = stream.release.expect("stream exports release");
+
+    let mut schema_out = FFI_ArrowSchema::empty();
+    let mut array_out = FFI_ArrowArray::empty();
+
+    unsafe {
+        assert_eq!(get_schema(std::ptr::null_mut(), &mut schema_out), 22);
+        assert_eq!(get_next(std::ptr::null_mut(), &mut array_out), 22);
+        assert!(get_last_error(std::ptr::null_mut()).is_null());
+        release(std::ptr::null_mut());
+
+        assert_eq!(get_schema(&mut stream, std::ptr::null_mut()), 22);
+        assert_eq!(get_next(&mut stream, std::ptr::null_mut()), 22);
+        assert!(budget.committed() > 0);
+
+        release(&mut stream);
+        assert!(stream.private_data.is_null());
+        assert_eq!(budget.committed(), 0);
+
+        // Releasing an already-released or zeroed stream must be a safe no-op.
+        release(&mut stream);
+        assert_eq!(get_schema(&mut stream, &mut schema_out), 22);
+        assert_eq!(get_next(&mut stream, &mut array_out), 22);
+        assert!(get_last_error(&mut stream).is_null());
+
+        let mut zeroed = FFI_ArrowArrayStream::empty();
+        release(&mut zeroed);
+        assert_eq!(get_schema(&mut zeroed, &mut schema_out), 22);
+        assert_eq!(get_next(&mut zeroed, &mut array_out), 22);
+        assert!(get_last_error(&mut zeroed).is_null());
+    }
+}

@@ -12,16 +12,16 @@ use arrow_array::{Array, ArrayRef};
 use arrow_buffer::{ArrowNativeType, ScalarBuffer};
 use arrow_schema::{DataType, TimeUnit};
 use volas_core::materialization::{
-    capacity_overflow, AdmittedVec, AdmittedWorkspace, BudgetScope,
+    capacity_overflow, vec_bytes, AdmittedVec, AdmittedWorkspace, BudgetScope,
 };
 use volas_core::{
-    Buffer, Column, DType, FloatNaNMode, MemoryBudget, MembershipInput, MembershipValue, Result,
-    Scalar, Validity, VolasError,
+    AdmittedValidityBuilder, Buffer, Column, DType, FloatNaNMode, MemoryBudget, MembershipInput,
+    MembershipValue, Result, Scalar, Validity, VolasError,
 };
 
 use crate::arrow_error;
 use crate::c_abi::{aligned_struct, check_array, released, validate_imported, Imported};
-use crate::chunks::{self, FundedValidity, Owned, Writer};
+use crate::chunks::{self, Owned, Writer};
 use crate::schema::ColumnSchema;
 
 /// How an Arrow import takes its data: whether it borrows or copies, and how many bytes
@@ -488,10 +488,10 @@ fn materialize_batches_with_role<B: AsRef<[Imported]>>(
     let workspace = scope.workspace("Arrow import directories");
     let planned = plan_import(batches.as_ref().iter().map(AsRef::as_ref), rows, options, &workspace)
         .map_err(|err| map_standalone_cap(&scope, standalone, err))?;
-    let mut builds = import_vec(&scope, &workspace, width, standalone, "Arrow import builders")?;
+    let data_ws = scope.workspace(role);
+    let mut builds = import_vec::<Build<'_>>(&scope, &workspace, width, standalone, "Arrow import builders")?;
     let mut output = import_vec(&scope, &workspace, width, standalone, "Arrow import output")?;
     let (columns, _plan_directory) = planned.into_parts();
-    let data_ws = scope.workspace(role);
     for storage in columns {
         let build = match storage {
             Storage::Borrow { src, layout, mask } => Build::Borrowed(
@@ -561,9 +561,9 @@ enum Storage {
 }
 
 /// A column being built.
-enum Build {
+enum Build<'a> {
     Borrowed(Column),
-    Writing(Writer),
+    Writing(Writer<'a>),
 }
 
 /// Plan the import of `batches` (at least one, all with the first's columns).
@@ -599,7 +599,7 @@ fn plan_column_storage<'a, I: Iterator<Item = &'a Imported>>(
     if let Some((src, layout)) = borrowable(column, single, options) {
         let mask = chunks::needs_validity(column, mode)?;
         let mask_bytes = if mask {
-            (src.len().div_ceil(64) as u128) * size_of::<u64>() as u128
+            vec_bytes::<u64>(src.len().div_ceil(64))
         } else {
             0
         };
@@ -681,9 +681,9 @@ fn borrow_with_standalone(
         workspace.with_role("Arrow borrowed validity")
     };
     let validity = if mask {
-        let mut builder = FundedValidity::new(src.len(), &validity_ws)?;
-        builder.extend((0..src.len()).map(|i| chunks::present(src, i, mode)));
-        builder.finish(&validity_ws)?
+        let mut builder = AdmittedValidityBuilder::new(src.len(), &validity_ws)?;
+        builder.extend((0..src.len()).map(|i| chunks::present(src, i, mode)))?;
+        builder.finish()?
     } else {
         Validity::dense()
     };

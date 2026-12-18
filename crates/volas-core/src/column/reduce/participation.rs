@@ -138,6 +138,18 @@ impl NumericFold {
         Ok(fold)
     }
 
+    /// Exact byte cost of [`Self::try_clone_in`] for this accumulator's current state.
+    pub fn clone_bytes(&self) -> u128 {
+        let payload = match &self.state {
+            FoldState::Sum(_) => size_of::<SliceSum>() as u128,
+            FoldState::Values(values) => (values.len() as u128)
+                .saturating_mul(2)
+                .saturating_mul(size_of::<f64>() as u128),
+            FoldState::Product(_) | FoldState::Integer { .. } | FoldState::Extreme(_) => 0,
+        };
+        (size_of::<Self>() as u128).saturating_add(payload)
+    }
+
     /// Copy the current accumulator and reserve budget for the independent state.
     pub fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let bytes = size_of::<Self>() as u128;

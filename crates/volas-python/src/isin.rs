@@ -283,9 +283,7 @@ fn wide_integer(value: &Bound<'_, PyInt>, workspace: &volas_core::materializatio
     let bytes = ty.getattr("to_bytes")?.call1((abs, len, "little"))?;
     let bytes = bytes.cast::<PyBytes>()?.as_bytes();
     let mut magnitude = Vec::new();
-    magnitude
-        .try_reserve_exact(len)
-        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, VALUES)))?;
+    crate::errors::reserve_exact_vec(&mut magnitude, len, VALUES)?;
     magnitude.extend_from_slice(bytes);
     Ok(Probe::Integer { negative, magnitude, _credit: credit })
 }

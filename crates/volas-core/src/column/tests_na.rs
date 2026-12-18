@@ -682,21 +682,21 @@ fn arith_missing_scalar_preserves_result_dtype_and_plan_width() {
         .unwrap();
     assert_eq!(div_out.dtype(), DType::F64);
     assert_eq!(div_out.len(), 3);
-    assert_eq!(div_out.na_count(), 3);
+    assert_eq!(div_out.null_count(), 3);
 
     // Reflected division of missing scalar by int32 also yields float64.
     let rdiv_out = i32_col
         .arith_in_budget(Operand::Cell { cell: &na_i32, reflected: true }, ArithOp::Div, &mut budget)
         .unwrap();
     assert_eq!(rdiv_out.dtype(), DType::F64);
-    assert_eq!(rdiv_out.na_count(), 3);
+    assert_eq!(rdiv_out.null_count(), 3);
 
     // Addition of int32 with missing float64 cell promotes to float64.
     let add_out = i32_col
         .arith_in_budget(Operand::Cell { cell: &na_f64, reflected: false }, ArithOp::Bin(BinOp::Add), &mut budget)
         .unwrap();
     assert_eq!(add_out.dtype(), DType::F64);
-    assert_eq!(add_out.na_count(), 3);
+    assert_eq!(add_out.null_count(), 3);
 }
 
 #[test]

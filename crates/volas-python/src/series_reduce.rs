@@ -353,7 +353,7 @@ impl PySeries {
 
     /// Count missing cells.
     pub(crate) fn na_count(&self) -> usize {
-        self.inner.data().na_count()
+        self.inner.data().null_count()
     }
 
     /// Count valid floating-point NaN cells.

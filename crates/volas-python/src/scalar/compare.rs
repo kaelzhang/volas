@@ -76,8 +76,7 @@ impl PyTimestamp {
                     pyerr(volas_core::materialization::capacity_overflow("NumPy comparison values"))
                 })?;
                 let mut out = Vec::<bool>::new();
-                out.try_reserve_exact(cells)
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "NumPy values")))?;
+                crate::errors::reserve_exact_vec(&mut out, cells, "NumPy values")?;
                 let mut items = flat.try_iter()?;
                 for item in items.by_ref().take(cells) {
                     out.push(operator.call_method1(name, (&me, item?))?.is_truthy()?);

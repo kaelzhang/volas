@@ -6,28 +6,47 @@ use volas_core::{
 };
 
 #[test]
-fn invalid_strftime_rejected_at_construction_and_on_nat() {
+fn strftime_two_tier_validation_eager_scalar_deferred_empty_or_all_na_column() {
     let budget = MemoryBudget::host_default();
     let ws = budget.workspace("strftime boundary");
 
-    // Invalid format strings must fail at construction time, before any instant (including NAT) is formatted.
+    // Tier 1 (scalar/compiler APIs): invalid format strings must fail eagerly at construction
+    // and in `datetime::strftime`, before any instant (including NAT) is formatted.
     for bad in ["%", "%Q", "%#z", "%Y-%"] {
         let err = match Strftime::new_in_budget(bad, &ws) {
             Err(e) => e,
             Ok(_) => panic!("expected Value error for {bad:?}"),
         };
         assert!(matches!(err, VolasError::Value(_)), "expected Value error for {bad:?}, got {err:?}");
+        let err = volas_core::datetime::strftime(NAT, &Tz::Utc, bad).unwrap_err();
+        assert!(matches!(err, VolasError::Value(_)), "expected Value error in datetime::strftime for {bad:?}, got {err:?}");
     }
 
-    // All-NA datetime column must also reject invalid strftime format.
+    // Tier 2 (batch column API): empty and all-NA datetime columns return empty/all-NA Utf8
+    // without compiling the format; a column with >= 1 present value rejects invalid formats.
+    let empty_dt = Column::datetime(vec![]).unwrap();
+    let mut col_budget = MemoryBudget::host_default();
+    let empty_out = empty_dt.dt_strftime("%Q", &mut col_budget).unwrap();
+    assert_eq!(empty_out.dtype(), volas_core::DType::Utf8);
+    assert!(empty_out.is_empty());
+
     let all_na = Column::datetime_with(
         vec![NAT, NAT],
         volas_core::Validity::from_valid_iter(2, [false, false]).unwrap(),
     ).unwrap();
-    let mut col_budget = MemoryBudget::host_default();
-    let err = all_na.dt_strftime("%Q", &mut col_budget).unwrap_err();
-    assert!(matches!(err, VolasError::Value(_)), "expected Value error on all-NA column, got {err:?}");
-    assert_eq!(col_budget.committed(), 0);
+    let all_na_out = all_na.dt_strftime("%Q", &mut col_budget).unwrap();
+    assert_eq!(all_na_out.dtype(), volas_core::DType::Utf8);
+    assert_eq!(all_na_out.len(), 2);
+    assert_eq!(all_na_out.null_count(), 2);
+
+    let with_present = Column::datetime_with(
+        vec![NAT, 0],
+        volas_core::Validity::from_valid_iter(2, [false, true]).unwrap(),
+    ).unwrap();
+    let mut reject_budget = MemoryBudget::host_default();
+    let err = with_present.dt_strftime("%Q", &mut reject_budget).unwrap_err();
+    assert!(matches!(err, VolasError::Value(_)), "expected Value error on column with present value, got {err:?}");
+    assert_eq!(reject_budget.committed(), 0);
 
     // Valid format formats NAT as "NaT" into AdmittedString.
     let valid = Strftime::new_in_budget("%Y-%m-%d", &ws).unwrap();

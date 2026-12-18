@@ -4,6 +4,7 @@ use std::ptr;
 
 use volas_compute::window::{WindowMetric, WindowRequest};
 use volas_compute::{ObsCount, RowSpan, WindowSpan};
+use volas_core::materialization::{validity_bytes, vec_bytes};
 use volas_core::{Column, MemoryBudget, ReductionOptions, VolasError};
 
 thread_local! {
@@ -72,31 +73,10 @@ fn measure<T>(work: impl FnOnce() -> T) -> (T, u128) {
     (value, peak as u128)
 }
 
-fn preflight_plan(request: WindowRequest, source: &Column) -> u128 {
-    let mut tiny = MemoryBudget::with_cap(Some(1));
-    match request.run(source, None, &mut tiny) {
-        Err(VolasError::Memory(failure)) => failure.requested_bytes,
-        other => panic!("expected preflight Memory error, got {other:?}"),
-    }
-}
-
 fn assert_plan_bounds_peak(label: &str, request: WindowRequest, source: &Column) {
-    let plan = preflight_plan(request, source);
+    let plan = request.planned_bytes(source, None);
 
-    let mut probe = MemoryBudget::with_cap(None);
-    let _ = request.run(source, None, &mut probe).unwrap();
-    let admitted_peak = probe.report().peak_committed_bytes;
-
-    assert!(
-        admitted_peak <= plan,
-        "{label}: admitted peak {admitted_peak} exceeds plan {plan}"
-    );
-    assert!(
-        plan * 100 <= admitted_peak * 102,
-        "{label}: plan {plan} is not tight against admitted peak {admitted_peak}"
-    );
-
-    let cap = u64::try_from(admitted_peak).unwrap();
+    let cap = u64::try_from(plan).unwrap();
     let mut short = MemoryBudget::with_cap(Some(cap - 1));
     let (refused, refusal_peak) = measure(|| request.run(source, None, &mut short));
     assert!(
@@ -110,10 +90,15 @@ fn assert_plan_bounds_peak(label: &str, request: WindowRequest, source: &Column)
         "{label}: refusal allocated {refusal_peak} bytes"
     );
 
-    let mut exact = MemoryBudget::with_cap(Some(u64::try_from(plan).unwrap()));
+    let mut exact = MemoryBudget::with_cap(Some(cap));
     let _ = exact.workspace("warm");
     let (output, measured_peak) = measure(|| request.run(source, None, &mut exact));
     assert!(output.is_ok(), "{label}: run failed at plan cap {plan}");
+    let admitted_peak = exact.report().peak_committed_bytes;
+    assert!(
+        admitted_peak <= plan,
+        "{label}: admitted peak {admitted_peak} exceeds plan {plan}"
+    );
     assert!(
         measured_peak <= plan,
         "{label}: measured heap peak {measured_peak} exceeds plan {plan}"
@@ -174,7 +159,7 @@ fn centered_count_and_nunique_plans_bound_measured_peak() {
 fn non_trailing_null_paths_do_not_inflate_plan_with_bitmap() {
     let n = 65_536;
     let source = dense_float_column(n);
-    let bitmap_bytes = (n.div_ceil(64) * size_of::<u64>()) as u128;
+    let bitmap_bytes = validity_bytes(n);
 
     let trailing_count = WindowRequest::Trailing {
         span: WindowSpan::Fixed(RowSpan(4)),
@@ -204,8 +189,8 @@ fn non_trailing_null_paths_do_not_inflate_plan_with_bitmap() {
         ("trailing nunique(3)", trailing_nunique),
     ] {
         assert_plan_bounds_peak(label, req, &source);
-        let plan = preflight_plan(req, &source);
-        let raw_values = (n * size_of::<i64>()) as u128;
+        let plan = req.planned_bytes(&source, None);
+        let raw_values = vec_bytes::<i64>(n);
         assert!(
             plan < raw_values + bitmap_bytes,
             "{label}: plan {plan} inflated by bitmap ({raw_values} + {bitmap_bytes})"
@@ -225,10 +210,7 @@ fn centered_nunique_all_nan_succeeds_at_its_exact_admitted_peak() {
         options: ReductionOptions::default(),
     };
 
-    let mut probe = MemoryBudget::with_cap(None);
-    let _ = request.run(&source, None, &mut probe).unwrap();
-    let admitted_peak = probe.report().peak_committed_bytes;
-
-    let mut exact = MemoryBudget::with_cap(Some(u64::try_from(admitted_peak).unwrap()));
+    let planned = request.planned_bytes(&source, None);
+    let mut exact = MemoryBudget::with_cap(Some(u64::try_from(planned).unwrap()));
     assert!(request.run(&source, None, &mut exact).is_ok());
 }

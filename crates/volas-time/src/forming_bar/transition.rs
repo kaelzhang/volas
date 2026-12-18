@@ -238,16 +238,16 @@ impl FormingBar {
                 } else {
                     0
                 };
-                scope.admit_peak_and_commit(
-                    run.width(),
-                    run_bytes.saturating_add(seed_bytes),
-                    0,
-                    ROLE,
-                )?;
+                let mut prefund = scope
+                    .workspace(ROLE)
+                    .admit_batch(run.width(), run_bytes.saturating_add(seed_bytes))?;
+                prefund.release(run_bytes);
                 let bars = own_run(&run, stamps, name, &tz, scope)?;
+                prefund.release(seed_bytes);
                 let aggregate = RunningAggregate::new_in_budget(
                     &bars, &self.spec, self.time_frame, &tz, Some(check), scope,
                 )?;
+                drop(prefund);
                 (bars, aggregate)
             };
             bars.admit_storage_in(scope)?;

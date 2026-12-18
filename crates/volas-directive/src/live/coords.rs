@@ -1,20 +1,15 @@
-//! Typed row coordinates (`AbsRow`, `PhysRow`, `VisRow`, `AbsRange`) and the
+//! Typed row coordinates (`AbsRow`, `PhysicalRow`, `VisRow`, `AbsRange`) and the
 //! read-only visible window view ([`VisibleView`]) owning all coordinate space
 //! conversions for [`super::LiveFrame`].
 
 use std::ops::Range;
 
-use volas_core::{DataFrame, MemoryBudget, Result, SliceMode};
+use volas_core::{DataFrame, MemoryBudget, PhysicalRow, Result, SliceMode};
 
 /// Absolute row coordinate across the full logical history of a [`super::LiveFrame`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct AbsRow(pub usize);
-
-/// Physical row coordinate inside a [`DataFrame`]'s backing columns.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct PhysRow(pub usize);
 
 /// Visible row coordinate inside a [`VisibleView`] (`0..visible_len`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,9 +51,9 @@ impl AbsRow {
     }
 
     #[inline]
-    pub const fn to_phys(self, origin: AbsRow) -> Option<PhysRow> {
+    pub const fn to_phys(self, origin: AbsRow) -> Option<PhysicalRow> {
         match self.0.checked_sub(origin.0) {
-            Some(v) => Some(PhysRow(v)),
+            Some(v) => Some(PhysicalRow(v)),
             None => None,
         }
     }
@@ -71,31 +66,6 @@ impl AbsRow {
     #[inline]
     pub const fn to_core_physical(self) -> volas_core::PhysicalRow {
         volas_core::PhysicalRow(self.0)
-    }
-}
-
-impl PhysRow {
-    #[inline]
-    pub const fn as_usize(self) -> usize {
-        self.0
-    }
-
-    #[inline]
-    pub const fn checked_add(self, offset: usize) -> Option<Self> {
-        match self.0.checked_add(offset) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub const fn saturating_sub(self, offset: usize) -> Self {
-        Self(self.0.saturating_sub(offset))
-    }
-
-    #[inline]
-    pub const fn to_abs(self, origin: AbsRow) -> Option<AbsRow> {
-        origin.checked_add(self.0)
     }
 }
 
@@ -148,7 +118,7 @@ impl AbsRange {
 #[derive(Clone, Copy, Debug)]
 pub struct VisibleView<'a> {
     frame: &'a DataFrame,
-    phys_start: PhysRow,
+    phys_start: PhysicalRow,
     visible_len: usize,
     origin: AbsRow,
 }
@@ -157,7 +127,7 @@ impl<'a> VisibleView<'a> {
     #[inline]
     pub(crate) fn new(
         frame: &'a DataFrame,
-        phys_start: PhysRow,
+        phys_start: PhysicalRow,
         visible_len: usize,
         origin: AbsRow,
     ) -> Self {
@@ -203,17 +173,17 @@ impl<'a> VisibleView<'a> {
     /// Map a visible row coordinate `row` to its physical row coordinate, or
     /// `None` if `row` is outside `0..self.height()`.
     #[inline]
-    pub fn resolve_visible_row(&self, row: VisRow) -> Option<PhysRow> {
-        (row.0 < self.visible_len).then(|| PhysRow(self.phys_start.0 + row.0))
+    pub fn resolve_visible_row(&self, row: VisRow) -> Option<PhysicalRow> {
+        (row.0 < self.visible_len).then(|| PhysicalRow(self.phys_start.0 + row.0))
     }
 
     /// Map a visible row slice `[start, start + len)` to its physical row range,
     /// or `None` if the slice overflows or exceeds `self.height()`.
     #[inline]
-    pub fn resolve_visible_slice(&self, start: VisRow, len: usize) -> Option<Range<PhysRow>> {
+    pub fn resolve_visible_slice(&self, start: VisRow, len: usize) -> Option<Range<PhysicalRow>> {
         let end = start.0.checked_add(len)?;
         (end <= self.visible_len)
-            .then(|| PhysRow(self.phys_start.0 + start.0)..PhysRow(self.phys_start.0 + end))
+            .then(|| PhysicalRow(self.phys_start.0 + start.0)..PhysicalRow(self.phys_start.0 + end))
     }
 
     /// Materialize the visible window as a read-only [`DataFrame`] slice charged
@@ -228,7 +198,7 @@ impl<'a> VisibleView<'a> {
     }
 
     #[inline]
-    pub(crate) fn phys_start(&self) -> PhysRow {
+    pub(crate) fn phys_start(&self) -> PhysicalRow {
         self.phys_start
     }
 

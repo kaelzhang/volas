@@ -414,8 +414,7 @@ fn encoded_f64(col: &Column, missing: f64) -> PyResult<Vec<f64>> {
         ColumnView::F64(v, valid) => encoded(v, valid, missing),
         _ => {
             let mut out = Vec::new();
-            out.try_reserve_exact(col.len())
-                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "export column cells")))?;
+            crate::errors::reserve_exact_vec(&mut out, col.len(), "export column cells")?;
             out.extend((0..col.len()).map(|row| cell_f64(col, row, missing)));
             Ok(out)
         }
@@ -447,8 +446,7 @@ fn encoded_i64(col: &Column, missing: i64) -> PyResult<Vec<i64>> {
         ColumnView::I64(v, valid) => encoded(v, valid, missing),
         _ => {
             let mut out = Vec::new();
-            out.try_reserve_exact(col.len())
-                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "export column cells")))?;
+            crate::errors::reserve_exact_vec(&mut out, col.len(), "export column cells")?;
             out.extend((0..col.len()).map(|row| cell_i64(col, row, missing)));
             Ok(out)
         }
@@ -477,8 +475,7 @@ pub(crate) fn source_dtype_size(dtype: DType) -> usize {
 
 pub(crate) fn encoded<T: Copy>(values: &[T], valid: &Validity, missing: T) -> PyResult<Vec<T>> {
     let mut out = Vec::new();
-    out.try_reserve_exact(values.len())
-        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "export column cells")))?;
+    crate::errors::reserve_exact_vec(&mut out, values.len(), "export column cells")?;
     if valid.has_nulls() {
         out.extend((0..values.len()).map(|row| {
             if valid.is_valid(row) {
@@ -546,8 +543,7 @@ fn matrix_cells<T>(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    out.try_reserve_exact(cells)
-        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "NumPy matrix cells")))?;
+    crate::errors::reserve_exact_vec(&mut out, cells, "NumPy matrix cells")?;
     for row in 0..height {
         out.extend(cols.iter().map(|col| value(col, row)));
     }

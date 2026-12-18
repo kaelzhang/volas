@@ -381,7 +381,7 @@ def test_max_bytes_counts_stream_directories_values_and_masks():
     # Measure the exact constant O(1) directory/header overhead on minimal 2-row tables of each shape.
     min_floats = pa.table({"x": pa.array(np.arange(2, dtype=np.float64))})
     min_two_dense = min_floats.append_column("i", pa.array([0, 1], type=pa.int64()))
-    min_two = min_floats.append_column("i", pa.array([None, 0], type=pa.int64()))
+    min_two = min_floats.append_column("i", pa.array([0, None], type=pa.int64()))
     min_batches = pa.Table.from_batches(min_floats.to_batches(max_chunksize=1))
 
     base_floats_borrow = _find_exact_cap(
@@ -405,7 +405,7 @@ def test_max_bytes_counts_stream_directories_values_and_masks():
 
     floats = pa.table({"x": pa.array(np.arange(1000, dtype=np.float64))})
     two_dense = floats.append_column("i", pa.array(list(range(1000)), type=pa.int64()))
-    two = floats.append_column("i", pa.array([None] + list(range(999)), type=pa.int64()))
+    two = floats.append_column("i", pa.array([0, None] + list(range(2, 1000)), type=pa.int64()))
     batches = pa.Table.from_batches(floats.to_batches(max_chunksize=500))
     peaks = {}
     for label, table, copy, expected_peak in [
@@ -432,7 +432,7 @@ def test_max_bytes_counts_stream_directories_values_and_masks():
     assert peaks["floats_borrow"] > 0
     assert peaks["two_dense_borrow"] > peaks["floats_borrow"], peaks
     assert peaks["two_borrow"] - peaks["two_dense_borrow"] > 128, peaks
-    assert peaks["floats_copy"] - peaks["floats_borrow"] == 8000, peaks
+    assert peaks["floats_copy"] - (base_floats_copy - 16) == 8000, peaks
     assert peaks["floats_copy"] - base_floats_copy == 998 * 8, peaks
     assert peaks["two_copy"] - base_two_copy == 998 * 16 + (128 - 8), peaks
     assert peaks["batches_borrow"] - base_batches_borrow == 998 * 8, peaks

@@ -73,61 +73,168 @@ impl Column {
         Ok(Column { data, validity })
     }
 
-    /// A contiguous `[start, end)` slice (a fresh buffer, admitting and reserving fallibly).
-    #[doc(hidden)]
-    pub fn slice(&self, start: usize, end: usize) -> Result<Column> {
-        let mut budget = crate::MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        let out = self.slice_in(start, end, &mut scope)?;
-        scope.commit();
-        Ok(out)
+    pub(crate) fn gather_in_batch(
+        &self,
+        rows: impl ExactSizeIterator<Item = usize> + Clone,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Column> {
+        self.gather_with_spare_in_batch(rows, 0, "selected column values", batch)
     }
 
-    pub(crate) fn slice_workspace(
+    pub(crate) fn gather_with_spare_in_batch(
         &self,
-        start: usize,
-        end: usize,
-        workspace: &crate::materialization::AdmittedWorkspace,
+        rows: impl ExactSizeIterator<Item = usize> + Clone,
+        spare: usize,
+        role: &'static str,
+        batch: &mut crate::materialization::AdmittedBatch,
     ) -> Result<Column> {
-        crate::bounds::check_range(start, end, self.len(), "column slice")?;
-        fn copy_slice<T: crate::Element>(
-            source: &[T],
-            workspace: &crate::materialization::AdmittedWorkspace,
+        fn select_in_batch<T: crate::Element>(
+            rows: impl ExactSizeIterator<Item = usize>,
+            values: &Buffer<T>,
+            spare: usize,
+            role: &'static str,
+            batch: &mut crate::materialization::AdmittedBatch,
         ) -> Result<Buffer<T>> {
-            let ws = workspace.with_role("column slice bytes");
-            let mut out = ws.vec(source.len())?;
-            out.try_extend_from_slice(source, &ws)?;
-            Buffer::from_admitted(out, &ws)
+            let capacity = rows
+                .len()
+                .checked_add(spare)
+                .ok_or_else(|| crate::materialization::capacity_overflow(role))?;
+            let mut out = batch.take_vec::<T>(capacity, role)?;
+            for row in rows {
+                out.push_reserved(values[row]);
+            }
+            batch.take_buffer(out)
         }
         let data = match &self.data {
-            ColumnValues::F64(v) => ColumnValues::F64(copy_slice(&v[start..end], workspace)?),
-            ColumnValues::F32(v) => ColumnValues::F32(copy_slice(&v[start..end], workspace)?),
-            ColumnValues::Bool(v) => ColumnValues::Bool(copy_slice(&v[start..end], workspace)?),
-            ColumnValues::I64(v) => ColumnValues::I64(copy_slice(&v[start..end], workspace)?),
-            ColumnValues::I32(v) => ColumnValues::I32(copy_slice(&v[start..end], workspace)?),
-            ColumnValues::Datetime(v) => ColumnValues::Datetime(copy_slice(&v[start..end], workspace)?),
+            ColumnValues::F64(v) => ColumnValues::F64(select_in_batch(rows.clone(), v, spare, role, batch)?),
+            ColumnValues::F32(v) => ColumnValues::F32(select_in_batch(rows.clone(), v, spare, role, batch)?),
+            ColumnValues::I64(v) => ColumnValues::I64(select_in_batch(rows.clone(), v, 0, role, batch)?),
+            ColumnValues::I32(v) => ColumnValues::I32(select_in_batch(rows.clone(), v, 0, role, batch)?),
+            ColumnValues::Bool(v) => ColumnValues::Bool(select_in_batch(rows.clone(), v, 0, role, batch)?),
+            ColumnValues::Datetime(v) => ColumnValues::Datetime(select_in_batch(rows.clone(), v, 0, role, batch)?),
             ColumnValues::Str(v) => {
-                let off_ws = workspace.with_role("string offsets");
-                let data_ws = workspace.with_role("string bytes");
-                let count = end - start;
-                let mut offsets = off_ws.vec::<i64>(count + 1)?;
-                offsets.try_push(0, &off_ws)?;
-                let mut data = data_ws.vec::<u8>(v.slice_payload_bytes(start, end) as usize)?;
-                for row in start..end {
-                    data.try_extend_from_slice(v.get(row).as_bytes(), &data_ws)?;
+                let count = rows.len();
+                let off_cap = count
+                    .checked_add(1)
+                    .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+                let cells = rows.clone().map(|row| if self.is_valid_in_bounds(row) { v.get(row) } else { "" });
+                let bytes = cells
+                    .clone()
+                    .try_fold(0usize, |total, cell| total.checked_add(cell.len()))
+                    .ok_or_else(|| crate::materialization::capacity_overflow("string bytes"))?;
+                let mut offsets = batch.take_vec::<i64>(off_cap, "string offsets")?;
+                offsets.push_reserved(0);
+                let mut data = batch.take_vec::<u8>(bytes, "string bytes")?;
+                for cell in cells {
+                    let prev = data.len();
+                    data.resize_within_capacity(prev + cell.len(), 0);
+                    data.as_mut_slice()[prev..].copy_from_slice(cell.as_bytes());
                     let offset = i64::try_from(data.len())
                         .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
-                    offsets.try_push(offset, &off_ws)?;
+                    offsets.push_reserved(offset);
                 }
-                ColumnValues::Str(StrBuffer::from_admitted_parts(offsets, data, workspace)?)
+                ColumnValues::Str(StrBuffer::from_admitted_parts_in_batch(offsets, data, batch)?)
             }
         };
         let validity = if self.has_missing() {
-            Validity::from_flags_workspace((start..end).map(|row| self.is_valid_in_bounds(row)), workspace)?
+            let count = rows.len();
+            if count == 0 {
+                Validity::dense()
+            } else {
+                let nulls = rows.clone().filter(|&row| !self.is_valid_in_bounds(row)).count();
+                if nulls == 0 {
+                    Validity::dense()
+                } else if nulls == count {
+                    Validity::missing_prefix(count, nulls)
+                } else {
+                    Validity::from_packed_flags_in_batch(
+                        rows.map(|row| self.is_valid_in_bounds(row)),
+                        batch,
+                    )?
+                }
+            }
         } else {
             Validity::dense()
         };
         Ok(Column { data, validity })
+    }
+
+    pub(crate) fn slice_with_spare_batch_bytes(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+    ) -> Result<u128> {
+        let count = end - start;
+        let payload = self.slice_payload_batch_bytes(start, end, spare)?;
+        let validity = if self.has_missing() && !self.validity.has_inline_missing_prefix() {
+            crate::materialization::validity_bytes(count)
+        } else {
+            0
+        };
+        Ok(payload.saturating_add(validity))
+    }
+
+    pub(crate) fn gather_slice_with_spare_batch_bytes(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+    ) -> Result<u128> {
+        let count = end - start;
+        let payload = self.slice_payload_batch_bytes(start, end, spare)?;
+        let validity = if self.has_missing() {
+            crate::materialization::validity_bytes(count)
+        } else {
+            0
+        };
+        Ok(payload.saturating_add(validity))
+    }
+
+    pub(crate) fn slice_live_float_batch_bytes(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+    ) -> Result<u128> {
+        if !matches!(&self.data, ColumnValues::F64(_) | ColumnValues::F32(_)) {
+            return self.slice_with_spare_batch_bytes(start, end, spare);
+        }
+        let payload = self.slice_payload_batch_bytes(start, end, spare)?;
+        let validity = live_validity_batch_bytes(end - start, spare)?;
+        Ok(payload.saturating_add(validity))
+    }
+
+    fn slice_payload_batch_bytes(&self, start: usize, end: usize, spare: usize) -> Result<u128> {
+        use crate::materialization::{buffer_bytes, utf8_buffer_bytes};
+        let count = end - start;
+        let float_cap = || {
+            count
+                .checked_add(spare)
+                .ok_or_else(|| crate::materialization::capacity_overflow("buffer slice values"))
+        };
+        Ok(match &self.data {
+            ColumnValues::F64(_) => buffer_bytes::<f64>(float_cap()?),
+            ColumnValues::F32(_) => buffer_bytes::<f32>(float_cap()?),
+            ColumnValues::Bool(_) => buffer_bytes::<bool>(count),
+            ColumnValues::I64(_) | ColumnValues::Datetime(_) => buffer_bytes::<i64>(count),
+            ColumnValues::I32(_) => buffer_bytes::<i32>(count),
+            ColumnValues::Str(v) => {
+                let bytes = usize::try_from(v.slice_payload_bytes(start, end))
+                    .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
+                utf8_buffer_bytes(count, bytes)
+            }
+        })
+    }
+
+    /// A contiguous `[start, end)` slice (a fresh buffer, admitting and reserving fallibly).
+    #[doc(hidden)]
+    pub fn slice(&self, start: usize, end: usize) -> Result<Column> {
+        let mut budget = crate::MemoryBudget::ephemeral_host();
+        let mut scope = budget.scope();
+        let out = self.slice_in(start, end, &mut scope)?;
+        scope.commit();
+        Ok(out)
     }
 
     pub(crate) fn slice_in(
@@ -162,6 +269,56 @@ impl Column {
         Ok(Column { data, validity })
     }
 
+    pub(crate) fn slice_in_batch(
+        &self,
+        start: usize,
+        end: usize,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Column> {
+        crate::bounds::check_range(start, end, self.len(), "column slice")?;
+        self.slice_with_spare_in_batch(start, end, 0, batch)
+    }
+
+    pub(crate) fn slice_with_spare_in_batch(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Column> {
+        let data = match &self.data {
+            ColumnValues::F64(v) => ColumnValues::F64(v.try_slice_with_spare_in_batch(start, end, spare, batch)?),
+            ColumnValues::F32(v) => ColumnValues::F32(v.try_slice_with_spare_in_batch(start, end, spare, batch)?),
+            ColumnValues::Bool(v) => ColumnValues::Bool(v.try_slice_with_spare_in_batch(start, end, 0, batch)?),
+            ColumnValues::I64(v) => ColumnValues::I64(v.try_slice_with_spare_in_batch(start, end, 0, batch)?),
+            ColumnValues::I32(v) => ColumnValues::I32(v.try_slice_with_spare_in_batch(start, end, 0, batch)?),
+            ColumnValues::Datetime(v) => ColumnValues::Datetime(v.try_slice_with_spare_in_batch(start, end, 0, batch)?),
+            ColumnValues::Str(v) => {
+                let count = end - start;
+                let off_cap = count
+                    .checked_add(1)
+                    .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+                let byte_len = usize::try_from(v.slice_payload_bytes(start, end))
+                    .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
+                let mut offsets = batch.take_vec::<i64>(off_cap, "string offsets")?;
+                offsets.push_reserved(0);
+                let mut data = batch.take_vec::<u8>(byte_len, "string bytes")?;
+                for row in start..end {
+                    let cell = v.get(row);
+                    let prev = data.len();
+                    data.resize_within_capacity(prev + cell.len(), 0);
+                    data.as_mut_slice()[prev..].copy_from_slice(cell.as_bytes());
+                    let offset = i64::try_from(data.len())
+                        .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
+                    offsets.push_reserved(offset);
+                }
+                ColumnValues::Str(StrBuffer::from_admitted_parts_in_batch(offsets, data, batch)?)
+            }
+        };
+        let validity = self.validity.slice_in_batch(start, end, batch)?;
+        Ok(Column { data, validity })
+    }
+
     /// Gather the given positions into a new column (fancy indexing).
     #[doc(hidden)]
     pub fn take(&self, idx: &[usize]) -> Result<Column> {
@@ -174,23 +331,23 @@ impl Column {
 
     /// A live float column may acquire missing rows when inputs are appended.
     /// Reserve its bitmap together with the writable value slice.
-    pub(crate) fn slice_live_float_in(
+    pub(crate) fn slice_live_float_in_batch(
         &self,
         start: usize,
         end: usize,
         spare: usize,
-        scope: &mut crate::BudgetScope<'_>,
+        batch: &mut crate::materialization::AdmittedBatch,
     ) -> Result<Column> {
         let data = match &self.data {
             ColumnValues::F64(values) => {
-                ColumnValues::F64(values.try_slice_with_spare_in(start, end, spare, scope)?)
+                ColumnValues::F64(values.try_slice_with_spare_in_batch(start, end, spare, batch)?)
             }
             ColumnValues::F32(values) => {
-                ColumnValues::F32(values.try_slice_with_spare_in(start, end, spare, scope)?)
+                ColumnValues::F32(values.try_slice_with_spare_in_batch(start, end, spare, batch)?)
             }
-            _ => return self.slice_with_spare_in(start, end, spare, scope),
+            _ => return self.slice_with_spare_in_batch(start, end, spare, batch),
         };
-        let validity = self.validity.live_slice_in(start, end, spare, scope)?;
+        let validity = self.validity.live_slice_in_batch(start, end, spare, batch)?;
         Ok(Column { data, validity })
     }
 
@@ -215,7 +372,7 @@ impl Column {
         spare: usize,
         bytes: usize,
     ) -> Result<Column> {
-        let mut budget = crate::MemoryBudget::host_default();
+        let mut budget = crate::MemoryBudget::ephemeral_host();
         let mut scope = budget.scope();
         let out = self.gather_in(rows, spare, bytes, &mut scope)?;
         scope.commit();
@@ -300,4 +457,15 @@ pub(crate) fn str_gather_capacities(
         .and_then(|n| n.checked_add(usize::from(spare != 0)))
         .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
     Ok((row_capacity, capacity))
+}
+
+fn live_validity_batch_bytes(len: usize, spare: usize) -> Result<u128> {
+    let total = len
+        .checked_add(spare)
+        .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
+    if crate::validity::words_for(total) <= 1 {
+        Ok(crate::Bitmap::SHARED_BYTES as u128)
+    } else {
+        Ok(crate::materialization::validity_bytes(total))
+    }
 }

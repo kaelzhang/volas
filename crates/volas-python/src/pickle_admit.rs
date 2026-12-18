@@ -5,7 +5,8 @@ use numpy::{PyArray1, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use volas_core::{
-    Column, DType, DataFrame, MemoryBudget, StrBuffer, StrBufferBuilder, Validity, VolasError,
+    AdmittedValidityBuilder, Buffer, Column, DType, DataFrame, Element, MemoryBudget, StrBuffer,
+    Validity, VolasError,
 };
 use volas_directive::live::LiveFrame;
 
@@ -109,25 +110,29 @@ fn array_len<T: Plain>(values: &Bound<'_, PyAny>) -> PyResult<usize> {
         })
 }
 
-pub(super) fn read_array_checked<T: Plain>(
+pub(super) fn read_admitted_buffer<T: Plain + Element>(
     values: &Bound<'_, PyAny>,
     expected_len: usize,
     role: &'static str,
-    budget: &mut MemoryBudget,
-) -> PyResult<Vec<T>> {
+    budget: &MemoryBudget,
+) -> PyResult<Buffer<T>> {
     let view = NumpyInput::<T>::inspect(values)?.ok_or_else(|| {
         malformed(&format!(
             "{role} must be a one-dimensional array of the declared dtype"
         ))
     })?;
     require_unchanged(view.len(), expected_len)?;
-    charge(
-        budget,
-        view.len(),
-        view.len() as u128 * size_of::<T>() as u128,
-        role,
-    )?;
-    view.into_vec()
+    let ws = budget.workspace(role);
+    let mut out = ws.vec(view.len()).map_err(pyerr)?;
+    match view.as_slice() {
+        Some(slice) => out.try_extend_from_slice(slice, &ws).map_err(pyerr)?,
+        None => {
+            for item in view.iter() {
+                out.try_push(item, &ws).map_err(pyerr)?;
+            }
+        }
+    }
+    Buffer::from_admitted(out, &ws).map_err(pyerr)
 }
 
 pub(super) struct StrScan<'py> {
@@ -171,21 +176,19 @@ impl<'py> StrScan<'py> {
 
 pub(super) fn read_strings_checked(
     scan: StrScan<'_>,
-    budget: &mut MemoryBudget,
+    validity: &Validity,
+    budget: &MemoryBudget,
 ) -> PyResult<StrBuffer> {
     require_unchanged(scan.list.len(), scan.len)?;
-    charge(
-        budget,
-        scan.len,
-        scan.data_bytes as u128 + (scan.len as u128 + 1) * size_of::<i64>() as u128,
-        "pickle strings",
-    )?;
     let _text = budget
         .workspace("pickle string encoding")
         .reserve(1, scan.largest as u128)
         .map_err(pyerr)?;
-    let mut builder =
-        StrBufferBuilder::try_with_capacities(scan.len, scan.data_bytes).map_err(pyerr)?;
+    let offset_ws = budget.workspace("string offsets");
+    let mut offsets = offset_ws.vec::<i64>(scan.len + 1).map_err(pyerr)?;
+    offsets.try_push(0, &offset_ws).map_err(pyerr)?;
+    let data_ws = budget.workspace("string bytes");
+    let mut data = data_ws.vec::<u8>(scan.data_bytes).map_err(pyerr)?;
     let mut count = 0usize;
     let mut written = 0usize;
     for value in scan.list.iter() {
@@ -196,12 +199,15 @@ pub(super) fn read_strings_checked(
         if count == scan.len || text.len() > scan.data_bytes - written {
             return Err(malformed("state mutated while unpickling"));
         }
-        builder.push(&text);
-        count += 1;
+        data.try_extend_from_slice(text.as_bytes(), &data_ws).map_err(pyerr)?;
         written += text.len();
+        offsets.try_push(written as i64, &offset_ws).map_err(pyerr)?;
+        count += 1;
     }
     require_unchanged(count, scan.len)?;
-    Ok(builder.finish())
+    let offsets = Buffer::from_admitted(offsets, &offset_ws).map_err(pyerr)?;
+    let data = Buffer::from_admitted(data, &data_ws).map_err(pyerr)?;
+    StrBuffer::try_from_buffers(offsets, data, validity).map_err(pyerr)
 }
 
 fn bool_view<'py>(array: &Bound<'py, PyAny>, subject: &str) -> PyResult<NumpyInput<'py, u8>> {
@@ -333,15 +339,12 @@ impl<'py> ColumnPlan<'py> {
                         self.rows
                     )));
                 }
-                charge(
-                    budget,
-                    bits.len(),
-                    (bits.len() as u128).div_ceil(64) * 8,
-                    "pickle validity",
-                )?;
-                let validity =
-                    Validity::from_valid_iter(bits.len(), bits.iter().map(|missing| missing == 0))
-                        .map_err(pyerr)?;
+                let validity_ws = budget.workspace("pickle validity");
+                let mut builder = AdmittedValidityBuilder::new(bits.len(), &validity_ws).map_err(pyerr)?;
+                builder
+                    .extend(bits.iter().map(|missing| missing == 0))
+                    .map_err(pyerr)?;
+                let validity = builder.finish().map_err(pyerr)?;
                 if !validity.has_nulls() {
                     return Err(malformed("a dense column must omit its NA bitmap"));
                 }
@@ -350,36 +353,41 @@ impl<'py> ColumnPlan<'py> {
         };
         const VALUES: &str = "pickle column values";
         match self.dtype {
-            DType::F64 => {
-                Column::f64_with(read_array_checked(&self.values, self.rows, VALUES, budget)?, valid)
-            }
-            DType::F32 => {
-                Column::f32_with(read_array_checked(&self.values, self.rows, VALUES, budget)?, valid)
-            }
-            DType::I64 => {
-                Column::i64_with(read_array_checked(&self.values, self.rows, VALUES, budget)?, valid)
-            }
-            DType::I32 => {
-                Column::i32_with(read_array_checked(&self.values, self.rows, VALUES, budget)?, valid)
-            }
-            DType::Datetime => Column::datetime_with(
-                read_array_checked(&self.values, self.rows, VALUES, budget)?,
+            DType::F64 => Column::from_f64_buffer(
+                read_admitted_buffer(&self.values, self.rows, VALUES, budget)?,
+                valid,
+            ),
+            DType::F32 => Column::from_f32_buffer(
+                read_admitted_buffer(&self.values, self.rows, VALUES, budget)?,
+                valid,
+            ),
+            DType::I64 => Column::from_i64_buffer(
+                read_admitted_buffer(&self.values, self.rows, VALUES, budget)?,
+                valid,
+            ),
+            DType::I32 => Column::from_i32_buffer(
+                read_admitted_buffer(&self.values, self.rows, VALUES, budget)?,
+                valid,
+            ),
+            DType::Datetime => Column::from_datetime_buffer(
+                read_admitted_buffer(&self.values, self.rows, VALUES, budget)?,
                 valid,
             ),
             DType::Bool => {
                 let view = bool_view(&self.values, "bool values are")?;
                 require_unchanged(view.len(), self.rows)?;
-                charge(budget, view.len(), view.len() as u128, VALUES)?;
-                let mut copied = Vec::new();
-                copied
-                    .try_reserve_exact(view.len())
-                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, VALUES)))?;
-                copied.extend(view.iter().map(|byte| byte != 0));
-                Column::bool_with(copied, valid)
+                let ws = budget.workspace(VALUES);
+                let mut copied = ws.vec::<bool>(view.len()).map_err(pyerr)?;
+                for byte in view.iter() {
+                    copied.try_push(byte != 0, &ws).map_err(pyerr)?;
+                }
+                let buffer = Buffer::from_admitted(copied, &ws).map_err(pyerr)?;
+                Column::from_bool_buffer(buffer, valid)
             }
             DType::Utf8 => {
                 let scan = self.str_scan.expect("utf8 column carries StrScan");
-                Column::from_str_buffer(read_strings_checked(scan, budget)?, valid)
+                let str_buf = read_strings_checked(scan, &valid, budget)?;
+                Column::from_str_buffer(str_buf, valid)
             }
         }
         .map_err(pyerr)
@@ -404,7 +412,7 @@ pub(crate) fn decode_frame(
     continuation: Option<&[u8]>,
     budget: &mut MemoryBudget,
 ) -> PyResult<DataFrame> {
-    let (names, columns, index) = {
+    {
         let mut scope = budget.scope();
         let mut total = 0u128;
         // Phase 1a: admit all index, column, and field budgets before any invariant check or copy.
@@ -506,11 +514,11 @@ pub(crate) fn decode_frame(
         for plan in col_plans {
             out_columns.try_push(plan.materialize(&mut scope)?, &col_ws).map_err(pyerr)?;
         }
-        let (out_names, _names_owner) = out_names.into_parts();
-        let (out_columns, _cols_owner) = out_columns.into_parts();
-        (out_names, out_columns, index)
-    };
-    DataFrame::new_in_budget(names, columns, index, budget).map_err(pyerr)
+        let frame = DataFrame::from_admitted_parts(out_names, out_columns, index, &mut scope)
+            .map_err(pyerr)?;
+        scope.commit();
+        Ok(frame)
+    }
 }
 
 #[cfg(test)]

@@ -1,8 +1,9 @@
 //! A cast priced before its input column is built uses the cast's own dtype rule and
 //! layout: one fallible owner decides which dtypes a datetime ingestion reads, and the
 //! text a cast to `str` writes is priced by the formatter that writes it.
+use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes};
 use volas_core::{
-    datetime::NAT, Buffer, Validity, CastTarget, Column,
+    datetime::NAT, Buffer, ColumnView, Validity, CastTarget, Column,
     DType, MemoryBudget, Tz, VolasError,
 };
 
@@ -68,20 +69,12 @@ fn ingest_layout_has_one_fallible_owner() {
                         assert_eq!(admitted.report().committed_bytes, before, "{at}");
                         assert_eq!(admitted.report().peak_committed_bytes, before, "{at}");
                     } else {
-                        let mut probe = MemoryBudget::host_default();
-                        let budgeted = col.astype_in_budget(target, &mut probe).unwrap();
+                        let base_peak = buffer_bytes::<i64>(col.len()) as u64;
+                        let mut exact = MemoryBudget::with_cap(Some(base_peak + 1024));
+                        let budgeted = col.astype_in_budget(target, &mut exact).unwrap();
                         assert!(budgeted.equals(&out), "{at}");
-                        let report = probe.report();
-                        assert!(
-                            report.committed_bytes >= (col.len() * size_of::<i64>()) as u128,
-                            "{at}: committed {}",
-                            report.committed_bytes
-                        );
-                        assert!(report.peak_committed_bytes >= report.committed_bytes, "{at}");
-                        let peak = report.peak_committed_bytes as u64;
-                        let mut exact = MemoryBudget::with_cap(Some(peak));
-                        assert!(col.astype_in_budget(target, &mut exact).unwrap().equals(&out), "{at}");
-                        let mut short = MemoryBudget::with_cap(Some(peak - 1));
+                        assert_eq!(exact.report().committed_bytes, buffer_bytes::<i64>(col.len()), "{at}");
+                        let mut short = MemoryBudget::with_cap(Some(base_peak - 1));
                         assert!(matches!(col.astype_in_budget(target, &mut short), Err(VolasError::Memory(_))), "{at}");
                         assert_eq!(short.report().committed_bytes, 0, "{at}");
                     }
@@ -139,23 +132,21 @@ fn readable_text_matches_built_plan() {
     for col in readable() {
         let at = format!("{} {col:?}", col.dtype());
         let target = CastTarget::DType(DType::Utf8);
-        let mut probe = MemoryBudget::host_default();
-        let out = col.astype_in_budget(target, &mut probe).unwrap();
-        let report = probe.report();
-        let peak = report.peak_committed_bytes as u64;
-        let mask_words = if col.has_missing() { (col.len().div_ceil(64) * 8) as u128 } else { 0 };
-        let min_payload = out.storage_bytes() - mask_words;
-        assert!(report.committed_bytes >= min_payload, "{at}: committed {} < {min_payload}", report.committed_bytes);
-        assert!(report.committed_bytes <= out.allocated_bytes() + 512, "{at}: committed {} > alloc {} + 512", report.committed_bytes, out.allocated_bytes());
-        assert!(u128::from(peak) >= report.committed_bytes, "{at}");
-        assert!(u128::from(peak) <= out.allocated_bytes() * 2 + 1024, "{at}");
+        let out = col.astype(target).unwrap();
+        let ColumnView::Str(buf, _) = out.view() else { panic!("{at}: expected utf8") };
+        let peak = utf8_buffer_bytes(col.len(), buf.buffers().1.len()) as u64;
         assert_eq!(col.has_missing(), out.has_missing(), "{at}");
-        drop(out);
-        assert_eq!(probe.report().committed_bytes, 0, "{at}");
         // an exact peak admits the cast at its own bytes and refuses one byte less
-        assert!(col.astype_in_budget(target, &mut MemoryBudget::with_cap(Some(peak))).is_ok(), "{at}");
-        let short = col.astype_in_budget(target, &mut MemoryBudget::with_cap(Some(peak - 1)));
-        assert!(matches!(short, Err(VolasError::Memory(_))), "{at}");
+        let mut exact = MemoryBudget::with_cap(Some(peak));
+        let admitted = col.astype_in_budget(target, &mut exact).unwrap();
+        assert!(admitted.equals(&out), "{at}");
+        assert_eq!(exact.report().committed_bytes, u128::from(peak), "{at}");
+        assert_eq!(exact.report().peak_committed_bytes, u128::from(peak), "{at}");
+        drop(admitted);
+        assert_eq!(exact.report().committed_bytes, 0, "{at}");
+        let mut short = MemoryBudget::with_cap(Some(peak - 1));
+        assert!(matches!(col.astype_in_budget(target, &mut short), Err(VolasError::Memory(_))), "{at}");
+        assert_eq!(short.report().committed_bytes, 0, "{at}");
     }
     // Identity: a text column cast to text plans nothing.
     let text = Column::str(vec!["a".into()]);

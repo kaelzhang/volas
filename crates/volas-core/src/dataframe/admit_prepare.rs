@@ -260,11 +260,16 @@ impl DataFrame {
 
         let mut scope = budget.scope();
         let mut peak = 0u128;
+        let mut staged_count = 0usize;
         if !cols_ready {
             for (pos, column) in self.columns.iter().enumerate() {
                 let source = Self::source_of(&self.names[pos], pos, rows, leads)
                     .map(|index| &rows.columns[index]);
-                peak = peak.saturating_add(column.row_growth_bytes(added, source, replaces)?);
+                let (needs_stage, bytes) = column.row_growth_plan_bytes(added, source, replaces)?;
+                if needs_stage {
+                    staged_count += 1;
+                    peak = peak.saturating_add(bytes);
+                }
             }
         }
         if let Some(plan) = append {
@@ -272,26 +277,38 @@ impl DataFrame {
                 peak = peak.saturating_add(self.index.append_growth_bytes(plan)?);
             }
         }
-        if peak > 0 {
-            let role = if self.columns.is_empty() {
-                self.index.growth_role()
-            } else {
-                "column growth"
-            };
-            scope.admit_peak_and_commit(self.height.saturating_add(added), peak, 0, role)?;
-        }
+        let role = if self.columns.is_empty() {
+            self.index.growth_role()
+        } else {
+            "column growth"
+        };
+        let mut batch = scope
+            .workspace(role)
+            .admit_batch(self.height.saturating_add(added), peak)?;
         let mut columns = None;
         if !cols_ready {
             let mut staged = None;
             for (pos, column) in self.columns.iter().enumerate() {
                 let source = Self::source_of(&self.names[pos], pos, rows, leads)
                     .map(|index| &rows.columns[index]);
-                if let Some(candidate) = column.stage_row_growth(added, source, replaces, &mut scope)? {
+                if let Some(candidate) = column.stage_row_growth_in_batch(
+                    added,
+                    source,
+                    replaces,
+                    &mut batch,
+                    &mut scope,
+                )? {
                     if staged.is_none() {
-                        staged = Some(scope.workspace("staged frame columns").vec(1)?);
+                        let dir_bytes = crate::materialization::vec_bytes::<(usize, crate::Column)>(
+                            staged_count,
+                        );
+                        batch.reserve_more(staged_count, dir_bytes, "staged frame columns")?;
+                        staged = Some(batch.take_vec(staged_count, "staged frame columns")?);
                     }
-                    staged.as_mut().expect("staged directory")
-                        .try_push((pos, candidate), &scope.workspace("staged frame columns"))?;
+                    staged
+                        .as_mut()
+                        .expect("staged directory")
+                        .push_reserved((pos, candidate));
                 }
             }
             columns = staged;
@@ -299,17 +316,27 @@ impl DataFrame {
         let index = if let Some(plan) = append {
             if stage_index || shared_index {
                 let mut candidate = (*self.index).clone();
-                let prepared = candidate.prepare_append_funded(plan, &mut scope)?;
-                PreparedFrameIndex::Staged(SharedIndex::try_new_in(candidate, &mut scope)?, prepared)
+                let prepared = candidate.prepare_append_in_batch(plan, &mut batch, &mut scope)?;
+                let index_bytes = SharedIndex::BYTES.saturating_add(candidate.name_capacity());
+                batch.reserve_more(1, index_bytes, "shared index")?;
+                PreparedFrameIndex::Staged(SharedIndex::try_new_in_batch(candidate, &mut batch)?, prepared)
             } else {
                 PreparedFrameIndex::InPlace(PreparedIndex::InPlace)
             }
         } else if extends_range {
-            let candidate = shared_index.then(|| SharedIndex::try_new_in((*self.index).clone(), &mut scope)).transpose()?;
+            let candidate = if shared_index {
+                let cloned = (*self.index).clone();
+                let index_bytes = SharedIndex::BYTES.saturating_add(cloned.name_capacity());
+                batch.reserve_more(1, index_bytes, "shared index")?;
+                Some(SharedIndex::try_new_in_batch(cloned, &mut batch)?)
+            } else {
+                None
+            };
             PreparedFrameIndex::Range(candidate)
         } else {
             PreparedFrameIndex::Unchanged
         };
+        drop(batch);
         scope.commit();
         Ok(PreparedRowStorage { index, columns })
     }

@@ -260,3 +260,65 @@ fn live_slices_preserve_every_validity_bit_across_word_boundaries() {
         }
     }
 }
+
+#[test]
+fn slice_in_batch_carves_exact_header_and_payload() {
+    use crate::materialization::validity_bytes;
+    use crate::{MemoryBudget, VolasError};
+
+    // Mixed flags over 80 rows: [0..10) all valid, [10..20) all missing, [20..80) alternating.
+    let validity = Validity::from_valid_iter(
+        80,
+        (0..80).map(|i| {
+            if i < 10 {
+                true
+            } else if i < 20 {
+                false
+            } else {
+                i % 3 != 0
+            }
+        }),
+    )
+    .unwrap();
+
+    // Dense and all-missing sub-ranges carve 0 bytes from the batch.
+    let zero_budget = MemoryBudget::with_cap(Some(0));
+    let mut zero_batch = zero_budget.workspace("validity").admit_batch(10, 0).unwrap();
+    let dense_slice = validity.slice_in_batch(0, 10, &mut zero_batch).unwrap();
+    assert!(!dense_slice.has_nulls());
+    let missing_slice = validity.slice_in_batch(10, 20, &mut zero_batch).unwrap();
+    assert_eq!(missing_slice.null_count(), 10);
+    assert_eq!(zero_batch.remaining(), 0);
+
+    // Mixed slice of 70 rows requires exact `validity_bytes(70)`.
+    let exact = validity_bytes(70);
+    let short_budget = MemoryBudget::with_cap(Some((exact - 1) as u64));
+    {
+        let mut short_batch = short_budget
+            .workspace("validity")
+            .admit_batch(70, exact - 1)
+            .unwrap();
+        assert!(matches!(
+            validity.slice_in_batch(10, 80, &mut short_batch),
+            Err(VolasError::Memory(_))
+        ));
+    }
+    assert_eq!(short_budget.committed(), 0);
+
+    let exact_budget = MemoryBudget::with_cap(Some(exact as u64));
+    let sliced = {
+        let mut batch = exact_budget
+            .workspace("validity")
+            .admit_batch(70, exact)
+            .unwrap();
+        let out = validity.slice_in_batch(10, 80, &mut batch).unwrap();
+        assert_eq!(batch.remaining(), 0);
+        out
+    };
+    assert_eq!(exact_budget.committed(), exact);
+    for i in 0..70 {
+        assert_eq!(sliced.is_valid(i), validity.is_valid(10 + i));
+    }
+    drop(sliced);
+    assert_eq!(exact_budget.committed(), 0);
+}

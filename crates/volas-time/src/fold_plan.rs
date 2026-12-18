@@ -2,10 +2,10 @@
 //! operation and storage slot are established before the first output allocation.
 
 use volas_core::column::join::ColumnSegment;
-use volas_core::materialization::{capacity_overflow, AdmittedVec};
+use volas_core::materialization::{buffer_bytes, capacity_overflow, vec_bytes, AdmittedVec};
 use volas_core::{
-    Buffer, Column, DType, DataFrame, FoldPlan, Index, IndexKind, MemoryBudget, Result,
-    RowGroups, Tz, VolasError,
+    Column, DType, DataFrame, FoldPlan, Index, IndexKind, MemoryBudget, Result, RowGroups, Tz,
+    VolasError,
 };
 
 use crate::AggSpec;
@@ -56,26 +56,32 @@ pub(crate) fn own_slice(
     tz: &Tz,
     budget: &mut MemoryBudget,
 ) -> Result<DataFrame> {
+    let width = source.width();
     let mut scope = budget.scope();
-    scope.admit_peak_and_commit(source.width(), slice_copy_bytes(source, range.clone()), 0, ROLE)?;
-    let idx_ws = scope.workspace(ROLE);
-    let mut ts = idx_ws.vec(timestamps.len())?;
-    ts.try_extend_from_slice(timestamps, &idx_ws)?;
+    let copy_bytes = slice_copy_bytes(source, range.clone());
+    let shell_bytes = buffer_bytes::<i64>(timestamps.len())
+        .saturating_add(vec_bytes::<Column>(width))
+        .saturating_add(vec_bytes::<String>(width));
+    let ws = scope.workspace(ROLE);
+    let mut batch = ws.admit_batch(width, shell_bytes.saturating_add(copy_bytes))?;
+    let mut ts = batch.take_vec::<i64>(timestamps.len(), ROLE)?;
+    ts.try_extend_from_slice(timestamps, &ws)?;
+    let ts_buf = batch.take_buffer(ts)?;
+    let mut columns = batch.take_vec::<Column>(width, ROLE)?;
+    let mut names = batch.take_vec::<String>(width, ROLE)?;
     let index = Index::new_in_budget(
         name.map(str::to_owned),
-        IndexKind::Datetime(Buffer::from_admitted(ts, &idx_ws)?, tz.clone()),
+        IndexKind::Datetime(ts_buf, tz.clone()),
         &mut scope,
     )?;
-    let col_ws = scope.workspace(ROLE);
-    let mut columns = col_ws.vec(source.width())?;
     for col in source.columns() {
+        batch.release(col.slice_bytes(range.start, range.end));
         let segs = [ColumnSegment::Slice(col, range.clone())];
-        columns.try_push(Column::join_segments_in(&segs, &mut scope)?, &col_ws)?;
+        columns.try_push(Column::join_segments_in(&segs, &mut scope)?, &ws)?;
     }
-    let name_ws = scope.workspace(ROLE);
-    let mut names = name_ws.vec(source.width())?;
+    drop(batch);
     for col_name in source.names() {
-        names.try_push(col_name.clone(), &name_ws)?;
+        names.try_push(col_name.clone(), &ws)?;
     }
     let frame = DataFrame::from_admitted_parts(names, columns, index, &mut scope)?;
     scope.commit();
@@ -182,9 +188,15 @@ impl<'g, 's> FrameFold<'g, 's> {
             self.check()?;
         }
         let mut scope = budget.scope();
-        scope.admit_peak_and_commit(self.source.width(), self.output_bytes(), 0, ROLE)?;
-        let col_ws = scope.workspace(ROLE);
-        let mut columns = col_ws.vec(self.folds.len())?;
+        let ws = scope.workspace(ROLE);
+        let shell_bytes = vec_bytes::<Column>(self.folds.len())
+            .saturating_add(vec_bytes::<String>(self.source.width()));
+        let mut batch = ws.admit_batch(
+            self.source.width(),
+            shell_bytes.saturating_add(self.output_bytes()),
+        )?;
+        let mut columns = batch.take_vec::<Column>(self.folds.len(), ROLE)?;
+        let mut names = batch.take_vec::<String>(self.source.width(), ROLE)?;
         let (folds, _folds_owner) = self.folds.into_parts();
         let mut first_error = None;
         let inputs = self.source.names().iter().zip(self.source.columns());
@@ -194,13 +206,16 @@ impl<'g, 's> FrameFold<'g, 's> {
                     original.admit_storage_in(&mut scope).map_err(|error| (0, error))?;
                     Ok(original.clone())
                 }
-                FoldColumn::Reduce(plan) => plan.execute(&mut scope),
+                FoldColumn::Reduce(plan) => {
+                    batch.release(plan.output_bytes());
+                    plan.execute(&mut scope)
+                }
             }) {
                 Ok(column) => {
                     if let Some(check) = check_i64.as_deref_mut() {
                         check_column_i64(name, &column, check)?;
                     }
-                    columns.try_push(column, &col_ws)?;
+                    columns.try_push(column, &ws)?;
                 }
                 Err((_, error @ VolasError::Memory(_))) => return Err(error.into()),
                 Err((0, error)) => return Err(FrameFoldError::Reduction(error)),
@@ -214,10 +229,8 @@ impl<'g, 's> FrameFold<'g, 's> {
         if let Some((_, error)) = first_error {
             return Err(FrameFoldError::Reduction(error));
         }
-        let name_ws = scope.workspace(ROLE);
-        let mut names = name_ws.vec(self.source.width())?;
         for name in self.source.names() {
-            names.try_push(name.clone(), &name_ws)?;
+            names.try_push(name.clone(), &ws)?;
         }
         let frame = DataFrame::from_admitted_parts(names, columns, index, &mut scope)?;
         scope.commit();
@@ -237,12 +250,15 @@ impl<'a> GridLabels<'a> {
 
     pub(crate) fn execute(self, name: Option<&str>, tz: &Tz, budget: &mut MemoryBudget) -> Result<Index> {
         let mut scope = budget.scope();
-        let workspace = scope.workspace(ROLE);
-        let mut keys = workspace.vec(self.capacity)?;
-        keys.try_extend_from_slice(self.keys, &workspace)?;
+        let ws = scope.workspace(ROLE);
+        let mut batch = ws.admit_batch(self.capacity, buffer_bytes::<i64>(self.capacity))?;
+        let mut keys = batch.take_vec::<i64>(self.capacity, ROLE)?;
+        keys.try_extend_from_slice(self.keys, &ws)?;
+        let buf = batch.take_buffer(keys)?;
+        drop(batch);
         let index = Index::new_in_budget(
             name.map(str::to_owned),
-            IndexKind::Datetime(Buffer::from_admitted(keys, &workspace)?, tz.clone()),
+            IndexKind::Datetime(buf, tz.clone()),
             &mut scope,
         )?;
         scope.commit();

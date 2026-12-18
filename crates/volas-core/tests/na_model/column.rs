@@ -196,18 +196,10 @@ fn scalar_negation_preserves_numeric_width_and_checked_overflow() {
 
 #[test]
 fn comparison_budget_includes_the_bitmap_when_it_must_be_built() {
+    use volas_core::materialization::buffer_bytes;
     let source = Column::f64_with(vec![0.0; 65], Validity::from_valid_iter(65, (0..65).map(|i| i != 64)).unwrap()).unwrap();
     let rhs = Column::f64(vec![0.0]);
-    let mut probe = MemoryBudget::host_default();
-    let probe_res = source.compare_in_budget(Operand::Cell { cell: &rhs, reflected: false }, CmpOp::Eq, &mut probe).unwrap();
-    let cap = probe.report().peak_committed_bytes as u64;
-    assert_eq!(probe.report().committed_bytes, u128::from(cap));
-    assert!(u128::from(cap) >= 65 && u128::from(cap) <= 65 + 512, "cap {cap} out of expected range");
-    drop(probe_res);
-    let source66 = Column::f64_with(vec![0.0; 66], Validity::from_valid_iter(66, (0..66).map(|i| i != 65)).unwrap()).unwrap();
-    let mut probe66 = MemoryBudget::host_default();
-    let _res66 = source66.compare_in_budget(Operand::Cell { cell: &rhs, reflected: false }, CmpOp::Eq, &mut probe66).unwrap();
-    assert_eq!(probe66.report().peak_committed_bytes - u128::from(cap), 1);
+    let cap = buffer_bytes::<bool>(65) as u64;
     let mut short = MemoryBudget::with_cap(Some(cap - 1));
     assert!(matches!(
         source.compare_in_budget(Operand::Cell { cell: &rhs, reflected: false }, CmpOp::Eq, &mut short),
@@ -340,21 +332,8 @@ fn datetime_ingest_prices_new_bitmap_and_keeps_dtype_and_range_errors() {
         assert_eq!(budget.committed(), 0);
 
         for cast in [target(Coerce, Preserve), target(Raise, AsNA)] {
-            let mut probe = MemoryBudget::host_default();
-            let probe_parsed = source.astype_in_budget(cast, &mut probe).unwrap();
-            let peak = probe.report().peak_committed_bytes;
-            let expected_storage = probe_parsed.storage_bytes();
-            assert_eq!(probe.report().committed_bytes, peak);
-            assert!(peak >= expected_storage, "peak {peak} < storage {expected_storage}");
-            assert!(peak <= expected_storage + 1024, "peak {peak} unexpectedly far above {expected_storage}");
-            drop(probe_parsed);
-            let source3 = match source.dtype() {
-                DType::F32 => Column::f32(vec![1.5, f32::NAN, 2.5]),
-                _ => Column::f64(vec![1.5, f64::NAN, 2.5]),
-            };
-            let mut probe3 = MemoryBudget::host_default();
-            let _parsed3 = source3.astype_in_budget(cast, &mut probe3).unwrap();
-            assert_eq!(probe3.report().peak_committed_bytes - peak, size_of::<i64>() as u128);
+            use volas_core::materialization::{buffer_bytes, validity_bytes};
+            let peak = buffer_bytes::<i64>(rows) + validity_bytes(rows);
             let mut tight = MemoryBudget::with_cap(Some(values_bytes));
             assert!(matches!(source.astype_in_budget(cast, &mut tight), Err(VolasError::Memory(_))));
             assert_eq!(tight.committed(), 0);
@@ -363,6 +342,7 @@ fn datetime_ingest_prices_new_bitmap_and_keeps_dtype_and_range_errors() {
             assert_eq!(one_short.committed(), 0);
             let mut exact = MemoryBudget::with_cap(Some(u64::try_from(peak).unwrap()));
             let parsed = source.astype_in_budget(cast, &mut exact).unwrap();
+            assert_eq!(exact.report().committed_bytes, peak);
             assert_eq!(parsed.validity_mask(true).unwrap(), [true, false]);
             assert_eq!(parsed.as_datetime().unwrap()[0], 1_500_000_000);
             assert!(source.is_valid(1));

@@ -145,7 +145,7 @@ fn fill_array<T: numpy::Element + Copy>(
     columns: &FillSelection<'_, '_>,
     out: &Bound<'_, PyAny>,
     fill: Option<&Bound<'_, PyAny>>,
-    budget: &MemoryBudget,
+    budget: Option<&MemoryBudget>,
     dtype: volas_core::DType,
     (convert, cell): (impl Fn(f64) -> T, impl Fn(&Column, usize) -> T),
 ) -> PyResult<()> {
@@ -161,6 +161,7 @@ fn fill_array<T: numpy::Element + Copy>(
         } else {
             numpy::dtype::<f64>(value.py())
         };
+        let budget = budget.expect("fill_into initializes budget whenever na_value is Some");
         if let Some(fill) = crate::export_target::prepare_fill(&target, Some(value), false, budget)? {
             filler = fill.extract()?;
         }
@@ -533,9 +534,9 @@ impl PyDataFrame {
         // Resolve every requested column first (so missing names raise KeyError
         // before dtype checks). Snapshot a mutable list when `na_value` may run
         // Python callbacks; otherwise keep the zero-allocation borrow.
-        let mut budget = MemoryBudget::host_default();
-        let budget = budget.scope();
-        let selection = if na_value.is_some() && matches!(columns, Some(FillNames::List(_))) {
+        let mut budget = na_value.is_some().then(MemoryBudget::host_default);
+        let budget = budget.as_mut().map(MemoryBudget::scope);
+        let selection = if let (Some(budget), Some(FillNames::List(_))) = (budget.as_ref(), columns) {
             let len = columns.map_or(0, FillNames::len);
             let ws = budget.workspace("fill_into columns");
             let mut indices = ws.vec(len).map_err(pyerr)?;
@@ -569,7 +570,7 @@ impl PyDataFrame {
                 &selection,
                 out,
                 na_value,
-                &budget,
+                budget.as_deref(),
                 volas_core::DType::F32,
                 (|x| x as f32, |col: &Column, row| match col.view() {
                     ColumnView::F32(values, _) => quiet_f32(values[row]),
@@ -583,7 +584,7 @@ impl PyDataFrame {
                 &selection,
                 out,
                 na_value,
-                &budget,
+                budget.as_deref(),
                 volas_core::DType::F64,
                 (|x| x, crate::export_target::float_value),
             );

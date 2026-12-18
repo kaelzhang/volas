@@ -5,6 +5,13 @@
 #[repr(transparent)]
 pub struct PhysicalRow(pub usize);
 
+impl PhysicalRow {
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
 /// Zero-based column position in a frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]

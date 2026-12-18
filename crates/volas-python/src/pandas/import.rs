@@ -133,9 +133,7 @@ fn frame_columns<'py>(
     let names_bytes = count as u128 * size_of::<String>() as u128;
     let _names_guard = scope.workspace(ROLE).reserve(count, names_bytes).map_err(pyerr)?;
     let mut names = Vec::new();
-    names
-        .try_reserve_exact(count)
-        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, ROLE)))?;
+    crate::errors::reserve_exact_vec(&mut names, count, ROLE)?;
     names.resize_with(count, String::new);
     for (name, at) in positions {
         names[at] = name;
@@ -160,9 +158,8 @@ fn reserve_pandas_metadata(
         let capacity = volas_core::materialization::growth_capacity(old, count);
         let slot = size_of::<Bound<'_, PyAny>>() as u128;
         let _guard = budget.workspace(ROLE).reserve(count, capacity as u128 * slot).map_err(pyerr)?;
-        labels
-            .try_reserve_exact(capacity - labels.len())
-            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, ROLE)))?;
+        let additional = capacity - labels.len();
+        crate::errors::reserve_exact_vec(labels, additional, ROLE)?;
         drop(_guard);
         budget.charge_persistent(count, (labels.capacity() - old) as u128 * slot, ROLE).map_err(pyerr)?;
     }
@@ -172,7 +169,7 @@ fn reserve_pandas_metadata(
         let _guard = budget.workspace(ROLE).reserve(count, bytes(count)).map_err(pyerr)?;
         positions
             .try_reserve(1)
-            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, ROLE)))?;
+            .map_err(|_| pyerr(volas_core::materialization::reservation_error(count, ROLE)))?;
         drop(_guard);
         budget.charge_persistent(count, bytes(positions.capacity()) - old, ROLE).map_err(pyerr)?;
     }

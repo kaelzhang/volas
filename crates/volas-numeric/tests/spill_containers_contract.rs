@@ -94,11 +94,7 @@ fn spill_vec_growth_and_reserve_failure_roll_back_cleanly() {
 #[test]
 fn spill_deque_growth_failure_rolls_back_cleanly() {
     // Allow enough bytes for an initial 4-element deque, but not enough to double it.
-    let probe = SpillBudget::new(1 << 16);
-    let initial = SpillDeque::<u64>::try_with_capacity(4, &probe).unwrap();
-    let initial_bytes = probe.report().live_bytes;
-    drop(initial);
-    assert_eq!(probe.report().live_bytes, 0);
+    let initial_bytes = SpillDeque::<u64>::capacity_bytes(4) as u128;
 
     let tight = SpillBudget::new(initial_bytes);
     let mut deque = SpillDeque::<u64>::try_with_capacity(4, &tight).unwrap();
@@ -128,4 +124,31 @@ fn spill_deque_growth_failure_rolls_back_cleanly() {
 
     drop(deque);
     assert_eq!(tight.report().live_bytes, 0);
+}
+
+#[test]
+fn spill_deque_refuses_power_of_two_overrun_before_allocating() {
+    // VecDeque rounds capacity 5 up to 8 u64s (64 B). Under a 48 B cap,
+    // reservation must be refused before any heap allocation occurs.
+    assert_eq!(SpillDeque::<u64>::capacity_bytes(5), 64);
+    let tight = SpillBudget::new(48);
+    assert_eq!(
+        SpillDeque::<u64>::try_with_capacity(5, &tight).unwrap_err(),
+        SpillExhausted
+    );
+    let report = tight.report();
+    assert_eq!(report.live_bytes, 0);
+    assert_eq!(report.peak_bytes, 0);
+    assert_eq!(report.refusal_count, 1);
+
+    let exact = SpillBudget::new(SpillDeque::<u64>::capacity_bytes(5) as u128);
+    let deque = SpillDeque::<u64>::try_with_capacity(5, &exact).unwrap();
+    let mut std_deque = std::collections::VecDeque::<u64>::new();
+    std_deque.reserve_exact(5);
+    let expected_live = (std_deque.capacity() * std::mem::size_of::<u64>()) as u128;
+    assert_eq!(exact.report().live_bytes, expected_live);
+    assert_eq!(exact.report().peak_bytes, 64);
+    assert_eq!(exact.report().refusal_count, 0);
+    drop(deque);
+    assert_eq!(exact.report().live_bytes, 0);
 }

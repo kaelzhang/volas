@@ -16,8 +16,9 @@ extern crate self as volas_core;
 
 pub mod materialization;
 pub use materialization::{
-    AdmittedArc, AdmittedDeque, AdmittedHashMap, AdmittedHashSet, AdmittedString, AdmittedVec,
-    AdmittedWorkspace, AllocationOwner, BudgetScope, MemoryBudget, MemoryReport, MemoryReservation,
+    AdmittedArc, AdmittedBatch, AdmittedDeque, AdmittedHashMap, AdmittedHashSet, AdmittedString,
+    AdmittedVec, AdmittedWorkspace, AllocationOwner, BudgetScope, MemoryBudget, MemoryReport,
+    MemoryReservation,
 };
 pub mod column;
 pub mod dataframe;
@@ -58,7 +59,7 @@ pub use volas_numeric::QuantileMethod;
 pub use column::selection::Replacement;
 pub use missing::{FloatFacts, FloatNaNMode, NanPolicy};
 pub use numeric::{binary_supertype, fits, Numeric};
-pub use validity::{Bitmap, BitmapView, Validity, ValidityBuilder};
+pub use validity::{AdmittedValidityBuilder, Bitmap, BitmapView, Validity, ValidityBuilder};
 pub use dataframe::{CellWrite, DataFrame, DuplicateKeep, SliceMode, StagedCellWrites};
 pub use dtype::DType;
 pub use error::{MemoryFailure, Result, VolasError};

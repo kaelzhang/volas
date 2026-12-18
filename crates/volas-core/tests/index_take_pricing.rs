@@ -1,5 +1,5 @@
 use volas_core::index::SharedIndex;
-
+use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, validity_bytes, vec_bytes};
 use volas_core::{Column, ColumnView, DType, Index, IndexKind, MemoryBudget, Series, StrBuffer, Tz, UnaryOp, VolasError};
 
 #[test]
@@ -13,15 +13,11 @@ fn column_admission_exposes_named_operations() {
     ));
     assert_eq!(short.committed(), 0);
 
-    let mut probe = MemoryBudget::host_default();
-    let probe_out = values.unary_in_budget(op, &mut probe).unwrap();
-    let peak = probe.report().peak_committed_bytes as u64;
-    assert_eq!(probe.report().committed_bytes, u128::from(peak));
-    assert!(u128::from(peak) >= probe_out.allocated_bytes());
-    drop(probe_out);
-    let mut probe4 = MemoryBudget::host_default();
-    let _out4 = Column::i32(vec![3, 4, 5, 6]).unary_in_budget(op, &mut probe4).unwrap();
-    assert_eq!(probe4.report().peak_committed_bytes - u128::from(peak), size_of::<i32>() as u128);
+    let peak = (buffer_bytes::<i32>(3) + validity_bytes(3)) as u64;
+    let mut too_small = MemoryBudget::with_cap(Some(peak - 1));
+    assert!(matches!(values.unary_in_budget(op, &mut too_small), Err(VolasError::Memory(_))));
+    assert_eq!(too_small.committed(), 0);
+
     let mut exact = MemoryBudget::with_cap(Some(peak));
     let output = values.unary_in_budget(op, &mut exact).unwrap();
     let ColumnView::I32(values, _) = output.view() else {
@@ -81,20 +77,24 @@ fn series_drop_and_index_take_share_label_layout() {
 
             let data_bytes = positions.len() * size_of::<i64>();
             let unchanged = positions.len() == series.len();
-            let mut probe = MemoryBudget::host_default();
-            let _probe_out = series.drop_missing(&mut probe).unwrap();
-            let probe_committed = probe.report().committed_bytes;
-            let peak = if unchanged {
-                assert_eq!(probe.report().peak_committed_bytes, 0);
+            let index_admitted = match index.kind() {
+                IndexKind::Str(_) => {
+                    let payload = positions.iter().map(|&i| labels[i].len()).sum::<usize>();
+                    utf8_buffer_bytes(positions.len(), payload)
+                }
+                _ => buffer_bytes::<i64>(positions.len()),
+            };
+            let name_bytes = index.name().map_or(0, |n| n.len() as u128);
+            let committed_expected = if unchanged {
                 0
             } else {
-                let p = probe.report().peak_committed_bytes as usize;
-                let min_peak = data_bytes + index_bytes + std::mem::size_of_val(positions);
-                assert!(p >= min_peak, "peak {p} < min {min_peak}");
-                assert!(p <= min_peak + 1024, "peak {p} unexpectedly far above {min_peak}");
-                p
+                buffer_bytes::<i64>(positions.len()) + index_admitted + SharedIndex::BYTES + name_bytes
             };
-            drop(_probe_out);
+            let peak = if unchanged {
+                0
+            } else {
+                (committed_expected + vec_bytes::<usize>(positions.len())) as usize
+            };
             if peak > 0 {
                 let mut short = MemoryBudget::with_cap(Some(peak as u64 - 1));
                 assert!(matches!(series.drop_missing(&mut short), Err(VolasError::Memory(_))));
@@ -134,9 +134,7 @@ fn series_drop_and_index_take_share_label_layout() {
                 assert_eq!(exact.committed(), 0);
             } else {
                 assert_eq!(out.index().slice_bytes(0, out.len()), index_bytes as u128);
-                assert_eq!(exact.committed(), probe_committed);
-                assert!(exact.committed() >= (data_bytes + index_bytes) as u128);
-                assert!(exact.committed() <= (data_bytes + index_bytes) as u128 + 1024);
+                assert_eq!(exact.committed(), committed_expected);
             }
         }
     }

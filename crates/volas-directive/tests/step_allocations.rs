@@ -70,12 +70,12 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
         let mut fresh = volas_core::MemoryBudget::host_default();
         frame.append_rows(&incoming, same_budget.as_mut().unwrap_or(&mut fresh)).unwrap();
         drop(fresh);
+        let mut fresh_step = fresh_caller.then(volas_core::MemoryBudget::host_default);
+        let step_budget = same_budget
+            .as_mut()
+            .or(fresh_step.as_mut())
+            .expect("step budget");
         ENABLED.store(true, Ordering::Relaxed);
-        let step_budget = if let Some(budget) = &mut same_budget {
-            budget
-        } else {
-            &mut volas_core::MemoryBudget::host_default()
-        };
         let outcome = frame.refresh_cached(Some(d), step_budget).unwrap();
         ENABLED.store(false, Ordering::Relaxed);
         assert!(outcome.changed, "{d}");

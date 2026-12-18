@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use volas_core::materialization::vec_bytes;
 use volas_core::{datetime::EpochUnit, ColumnView, DType, DataFrame, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_io::{read_csv, read_csv_path_in, read_csv_reader_in, CsvIndexOptions, CsvIndexSelector, CsvReadSelection, DateParse, ReadCsvOptions};
 
@@ -328,7 +329,7 @@ fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_dete
             &mut MemoryBudget::with_cap(Some(CAP)),
         ).unwrap()
     });
-    let raw_labels = COUNT * size_of::<i64>();
+    let raw_labels = vec_bytes::<i64>(COUNT) as usize;
     assert!(unique_peak > CAP as usize && unique_peak - raw_labels <= CAP as usize);
 
     // Keep the offset sentinel within the last power-of-two decoding buffer.
@@ -465,7 +466,7 @@ fn csv_path_prepares_fallible_storage_before_opening_or_truncating() {
     let opts = WriteCsvOptions::default();
 
     for (frame, layout, role) in [
-        (&data, (WIDTH * size_of::<FractionalSeconds>(), align_of::<FractionalSeconds>()), "CSV column precisions"),
+        (&data, (vec_bytes::<FractionalSeconds>(WIDTH) as usize, align_of::<FractionalSeconds>()), "CSV column precisions"),
         (&empty, (8192, align_of::<u8>()), "CSV writer buffer"),
     ] {
         for path in [&existing, &absent, &invalid] {
@@ -490,7 +491,7 @@ fn csv_path_prepares_fallible_storage_before_opening_or_truncating() {
 
 #[test]
 fn csv_string_holds_maximum_precision_scratch_beside_output_growth() {
-    use volas_core::{datetime::FractionalSeconds, Column};
+    use volas_core::Column;
     use volas_io::{frame_to_csv_string, FloatFormat, WriteCsvOptions};
 
     let frame = DataFrame::from_columns(vec!["x".into()], vec![Column::f64(vec![1.25])], 1).unwrap();
@@ -499,10 +500,10 @@ fn csv_string_holds_maximum_precision_scratch_beside_output_growth() {
         ..WriteCsvOptions::default()
     };
     let expected = format!("1.25{}\n", "0".repeat(1072));
-    // 309 integer digits, a sign and a point fit any finite f64. The last
-    // write grows the 1076-byte field buffer of the output by one delimiter byte.
-    let scratch = 1074 + 311 + size_of::<FractionalSeconds>();
-    let peak = scratch + (expected.len() - 1) + expected.len();
+    // Scratch is published by WriteCsvOptions::scratch_bytes; the final delimiter
+    // byte grows the output buffer from `expected.len() - 1` to `expected.len()`.
+    let scratch = opts.scratch_bytes(&frame);
+    let peak = scratch + (expected.len() - 1) as u128 + expected.len() as u128;
     let mut short = MemoryBudget::with_cap(Some((peak - 1) as u64));
     assert!(matches!(frame_to_csv_string(&frame, &opts, &mut short), Err(VolasError::Memory(_))));
     assert_eq!(short.committed(), 0);

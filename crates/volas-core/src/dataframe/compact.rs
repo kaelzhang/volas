@@ -31,38 +31,62 @@ impl DataFrame {
         let use_float_slab = mode == SliceMode::ReadOnly && kept > 0 && self.width() > 1
             && self.columns.iter().all(|c| c.dtype() == DType::F64 && !c.has_missing());
         let mut scope = budget.scope();
-        let slice_bytes = self
-            .columns
-            .iter()
-            .fold(0u128, |acc, col| acc.saturating_add(col.slice_with_spare_bytes(start, end, spare)))
-            .saturating_add(self.index.slice_bytes(start, end));
-        if slice_bytes > 0 {
-            scope.admit_peak_and_commit(kept, slice_bytes, 0, "frame slice bytes")?;
-        }
-        let workspace = scope.workspace("frame slice columns");
-        let mut columns = workspace.vec(self.width())?;
-        if use_float_slab {
-            let total = kept.checked_mul(self.width())
-                .ok_or_else(|| crate::materialization::capacity_overflow("float slab values"))?;
-            let slab_workspace = workspace.with_role("float slab values");
-            let mut values = slab_workspace.vec(total)?;
-            for column in &self.columns {
-                values.try_extend_from_slice(&column.as_f64().expect("checked floats")[start..end], &slab_workspace)?;
+        let slab_total = if use_float_slab {
+            Some(
+                kept.checked_mul(self.width())
+                    .ok_or_else(|| crate::materialization::capacity_overflow("float slab values"))?,
+            )
+        } else {
+            None
+        };
+        let columns_payload = if let Some(total) = slab_total {
+            crate::materialization::buffer_bytes::<f64>(total)
+        } else {
+            let mut total = 0u128;
+            for col in &self.columns {
+                total = total.saturating_add(col.gather_slice_with_spare_batch_bytes(start, end, spare)?);
             }
-            let view = crate::Buffer::admitted_slab(values, &mut scope)?;
+            total
+        };
+        let slice_bytes = columns_payload
+            .saturating_add(crate::materialization::vec_bytes::<Column>(self.width()))
+            .saturating_add(self.index.slice_batch_bytes(start, end))
+            .saturating_add(crate::index::SharedIndex::BYTES)
+            .saturating_add(self.index.name_capacity());
+        let mut batch = scope.workspace("frame slice bytes").admit_batch(kept, slice_bytes)?;
+        let mut columns = batch.take_vec::<Column>(self.width(), "frame slice columns")?;
+        if let Some(total) = slab_total {
+            let mut values = batch.take_vec::<f64>(total, "float slab values")?;
+            for column in &self.columns {
+                let slice = &column.as_f64().expect("checked floats")[start..end];
+                let prev = values.len();
+                values.resize_within_capacity(prev + slice.len(), 0.0);
+                values.as_mut_slice()[prev..].copy_from_slice(slice);
+            }
+            let view = crate::Buffer::admitted_slab_in_batch(values, &mut batch)?;
             for (i, column) in self.columns.iter().enumerate() {
-                let buffer = view(i * kept..(i + 1) * kept, column.known_has_nan() == Some(false), column.known_input_fact())
-                    .expect("complete slab range");
-                columns.try_push(Column::from_f64_buffer(buffer, crate::Validity::dense())?, &workspace)?;
+                let buffer = view(
+                    i * kept..(i + 1) * kept,
+                    column.known_has_nan() == Some(false),
+                    column.known_input_fact(),
+                )
+                .expect("complete slab range");
+                columns.push_reserved(Column::from_f64_buffer(buffer, crate::Validity::dense())?);
             }
         } else {
             for column in &self.columns {
-                let selected = column.gather_with_spare_funded(start..end, spare, "frame slice bytes", &mut scope)?;
-                columns.try_push(selected, &workspace)?;
+                let selected = column.gather_with_spare_in_batch(
+                    start..end,
+                    spare,
+                    "frame slice bytes",
+                    &mut batch,
+                )?;
+                columns.push_reserved(selected);
             }
         }
-        let index = self.index.slice_funded(start, end, &mut scope)?;
-        let index = crate::index::SharedIndex::try_new_in(index, &mut scope)?;
+        let index = self.index.slice_in_batch(start, end, &mut batch)?;
+        let index = crate::index::SharedIndex::try_new_in_batch(index, &mut batch)?;
+        drop(batch);
         let (columns, owner) = columns.into_parts();
         let mut frame = self.same_schema(columns, index)?;
         frame.columns_charge = crate::buffer::StorageCharge::owned(owner);
@@ -93,32 +117,37 @@ impl DataFrame {
         scope: &mut crate::BudgetScope<'_>,
     ) -> Result<(crate::Index, CompactReplacements)> {
         let kept = crate::bounds::check_range(start, end, self.height, "compact slice")?;
-        let preflight_bytes = self
-            .columns
-            .iter()
-            .enumerate()
-            .fold(self.index.slice_bytes(start, end), |acc, (pos, column)| {
-                if can_reuse(pos) && column.can_compact_in_place(start, end, spare) {
-                    acc
-                } else {
-                    acc.saturating_add(column.slice_with_spare_bytes(start, end, spare))
-                }
-            });
-        if preflight_bytes > 0 {
-            scope.admit_peak_and_commit(kept, preflight_bytes, 0, "compact slice")?;
+        let mut replacement_count = 0usize;
+        let mut preflight_bytes = self.index.slice_batch_bytes(start, end);
+        for (pos, column) in self.columns.iter().enumerate() {
+            if can_reuse(pos) && column.can_compact_in_place(start, end, spare) {
+                continue;
+            }
+            replacement_count += 1;
+            let col_bytes = if reserve_live_bitmap(pos) {
+                column.slice_live_float_batch_bytes(start, end, spare)?
+            } else {
+                column.slice_with_spare_batch_bytes(start, end, spare)?
+            };
+            preflight_bytes = preflight_bytes.saturating_add(col_bytes);
         }
-        let index = self.index.try_slice_in(start, end, scope)?;
-        let mut replacements = CompactReplacements::new();
+        if replacement_count > 4 {
+            preflight_bytes = preflight_bytes
+                .saturating_add(crate::materialization::vec_bytes::<(usize, Column)>(replacement_count));
+        }
+        let mut batch = scope.workspace("compact slice").admit_batch(kept, preflight_bytes)?;
+        let index = self.index.try_slice_in_batch(start, end, &mut batch)?;
+        let mut replacements = CompactReplacements::with_capacity_in_batch(replacement_count, &mut batch)?;
         for (pos, column) in self.columns.iter().enumerate() {
             let replacement = if can_reuse(pos) && column.can_compact_in_place(start, end, spare) {
                 None
             } else if reserve_live_bitmap(pos) {
-                Some(column.slice_live_float_in(start, end, spare, scope)?)
+                Some(column.slice_live_float_in_batch(start, end, spare, &mut batch)?)
             } else {
-                Some(column.slice_with_spare_in(start, end, spare, scope)?)
+                Some(column.slice_with_spare_in_batch(start, end, spare, &mut batch)?)
             };
             if let Some(replacement) = replacement {
-                replacements.push(pos, replacement)?;
+                replacements.push_reserved(pos, replacement);
             }
         }
         Ok((index, replacements))
@@ -177,42 +206,32 @@ pub enum CompactReplacements {
         len: usize,
         items: [Option<(usize, Column)>; 4],
     },
-    Heap(Vec<(usize, Column)>),
+    Heap(crate::materialization::AdmittedVec<(usize, Column)>),
 }
 
 impl CompactReplacements {
-    fn new() -> Self {
-        Self::Inline {
-            len: 0,
-            items: [None, None, None, None],
+    fn with_capacity_in_batch(
+        cap: usize,
+        batch: &mut crate::materialization::AdmittedBatch,
+    ) -> Result<Self> {
+        if cap <= 4 {
+            Ok(Self::Inline {
+                len: 0,
+                items: [None, None, None, None],
+            })
+        } else {
+            Ok(Self::Heap(batch.take_vec(cap, "compacted columns")?))
         }
     }
 
-    fn push(&mut self, pos: usize, col: Column) -> Result<()> {
+    fn push_reserved(&mut self, pos: usize, col: Column) {
         match self {
-            Self::Inline { len, items } if *len < 4 => {
+            Self::Inline { len, items } => {
                 items[*len] = Some((pos, col));
                 *len += 1;
-                Ok(())
-            }
-            Self::Inline { len, items } => {
-                let mut vec = Vec::new();
-                vec.try_reserve(*len + 1)
-                    .map_err(|_| crate::materialization::reservation_error(*len + 1, "compacted columns"))?;
-                for slot in items.iter_mut().take(*len) {
-                    if let Some(item) = slot.take() {
-                        vec.push(item);
-                    }
-                }
-                vec.push((pos, col));
-                *self = Self::Heap(vec);
-                Ok(())
             }
             Self::Heap(vec) => {
-                vec.try_reserve(1)
-                    .map_err(|_| crate::materialization::reservation_error(1, "compacted columns"))?;
-                vec.push((pos, col));
-                Ok(())
+                vec.push_reserved((pos, col));
             }
         }
     }
@@ -220,7 +239,13 @@ impl CompactReplacements {
     fn into_iter(self) -> CompactReplacementsIter {
         match self {
             Self::Inline { len, items } => CompactReplacementsIter::Inline { idx: 0, len, items },
-            Self::Heap(vec) => CompactReplacementsIter::Heap(vec.into_iter()),
+            Self::Heap(vec) => {
+                let (vec, owner) = vec.into_parts();
+                CompactReplacementsIter::Heap {
+                    iter: vec.into_iter(),
+                    _owner: owner,
+                }
+            }
         }
     }
 }
@@ -232,7 +257,10 @@ enum CompactReplacementsIter {
         len: usize,
         items: [Option<(usize, Column)>; 4],
     },
-    Heap(std::vec::IntoIter<(usize, Column)>),
+    Heap {
+        iter: std::vec::IntoIter<(usize, Column)>,
+        _owner: crate::materialization::AllocationOwner,
+    },
 }
 
 impl Iterator for CompactReplacementsIter {
@@ -249,7 +277,7 @@ impl Iterator for CompactReplacementsIter {
                     None
                 }
             }
-            Self::Heap(iter) => iter.next(),
+            Self::Heap { iter, .. } => iter.next(),
         }
     }
 }

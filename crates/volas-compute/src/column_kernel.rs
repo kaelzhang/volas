@@ -1,10 +1,10 @@
 //! Storage and row mapping for typed indicator entry points.
 
 use volas_core::materialization::{AdmittedWorkspace, BudgetScope};
-use volas_core::{Column, MemoryBudget, Result};
+use volas_core::{AdmittedValidityBuilder, Column, MemoryBudget, Result};
 use crate::IndicatorOptions;
 
-pub(crate) use crate::buf::{AdmittedValidity, f64_column_from_admitted};
+pub(crate) use crate::buf::f64_column_from_admitted;
 use crate::missing::{KernelClock, ObservationPlan, classify_row, validate_inputs_at};
 
 pub(crate) mod average;
@@ -62,12 +62,12 @@ pub(crate) fn output(
     result: impl IntoIterator<Item = Option<f64>>,
 ) -> Result<Column> {
     let mut values = workspace.vec(len)?;
-    let mut validity = AdmittedValidity::new(len, workspace)?;
+    let mut validity = AdmittedValidityBuilder::new(len, workspace)?;
     for value in result {
         values.try_push(value.unwrap_or_default(), workspace)?;
-        validity.push(value.is_some());
+        validity.push(value.is_some())?;
     }
-    let validity = validity.finish(workspace)?;
+    let validity = validity.finish()?;
     f64_column_from_admitted(values, validity, workspace)
 }
 

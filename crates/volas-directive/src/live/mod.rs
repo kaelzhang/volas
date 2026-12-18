@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
 use volas_core::materialization::BudgetScope;
-use volas_core::{DataFrame, MemoryBudget, Result, SeededHashMap, VolasError};
+use volas_core::{DataFrame, MemoryBudget, PhysicalRow, Result, SeededHashMap, VolasError};
 
 use crate::types::Ast;
 
@@ -27,13 +27,13 @@ pub(crate) mod state_buffer;
 mod transaction;
 mod window;
 
-pub use self::coords::{AbsRange, AbsRow, PhysRow, VisRow, VisibleView};
+pub use self::coords::{AbsRange, AbsRow, VisRow, VisibleView};
 pub(crate) use self::generation::SourceView;
 pub(crate) use self::history::{
     AnchorView, Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef, History,
     Reach, ANCHOR_SPACING,
 };
-pub(crate) use self::lead::{join_segments_bytes, lead_frame_in};
+pub(crate) use self::lead::{join_segments_batch, join_segments_exact_bytes, lead_frame_in};
 pub use self::diagnostics::{
     BoundRejection, BoundRejectionKind, BoundedError, ContinuationError, DeclarableConflict,
     DeclarableConflictKind, DirectiveError, LiveConflict, ServiceError,
@@ -128,7 +128,7 @@ pub(crate) fn bind_for_live<'a>(
 impl LiveFrame {
     /// Wrap a pure tabular [`DataFrame`] in a fresh [`LiveFrame`].
     pub fn new(frame: DataFrame) -> std::result::Result<Self, ServiceError> {
-        Self::new_in(frame, &mut MemoryBudget::host_default())
+        Self::new_in(frame, &mut MemoryBudget::ephemeral_host())
     }
 
     pub fn new_in(
@@ -211,7 +211,7 @@ impl LiveFrame {
         let height = self.frame.height();
         let (phys_start, visible_len) = match &self.window {
             Some(w) => w.visible_phys_span(height),
-            None => (PhysRow(0), height),
+            None => (PhysicalRow(0), height),
         };
         VisibleView::new(
             &self.frame,

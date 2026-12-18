@@ -4,8 +4,13 @@
 use std::sync::Arc;
 
 use volas_core::column::ColumnSegment;
-use volas_core::materialization::BudgetScope;
-use volas_core::{Column, DType, DataFrame, Index, MemoryBudget, Result, SeededHashMap};
+use volas_core::materialization::{
+    buffer_bytes, utf8_buffer_bytes, validity_bytes, AdmittedBatch, AdmittedWorkspace, BudgetScope,
+};
+use volas_core::{
+    Column, ColumnView, DType, DataFrame, Index, MemoryBudget, Result, SeededHashMap, StrBuffer,
+    Validity,
+};
 
 use super::{ComputedMeta, History, LiveFrame};
 
@@ -55,24 +60,246 @@ impl<'a> HistoryCompat<'a> {
     }
 }
 
-pub(crate) fn join_segments_bytes(segments: &[ColumnSegment<'_>]) -> Result<u128> {
+pub(crate) fn join_segments_exact_bytes(segments: &[ColumnSegment<'_>]) -> Result<u128> {
     let plan = Column::plan_join_segments(segments, DType::F64)?;
-    let n = plan.total_len as u128;
+    let n = plan.total_len;
     let data_bytes = match plan.dtype {
-        DType::F64 | DType::I64 | DType::Datetime => n.saturating_mul(8),
-        DType::F32 | DType::I32 => n.saturating_mul(4),
-        DType::Bool => n,
-        DType::Utf8 => n
-            .saturating_add(1)
-            .saturating_mul(8)
-            .saturating_add(plan.str_payload),
+        DType::F64 => buffer_bytes::<f64>(n),
+        DType::I64 | DType::Datetime => buffer_bytes::<i64>(n),
+        DType::F32 => buffer_bytes::<f32>(n),
+        DType::I32 => buffer_bytes::<i32>(n),
+        DType::Bool => buffer_bytes::<bool>(n),
+        DType::Utf8 => {
+            let payload = usize::try_from(plan.str_payload)
+                .map_err(|_| volas_core::materialization::capacity_overflow("string bytes"))?;
+            utf8_buffer_bytes(n, payload)
+        }
     };
-    let validity_bytes = if plan.has_nulls {
-        (plan.total_len.div_ceil(64) as u128).saturating_mul(8)
+    let valid_bytes = if plan.has_nulls {
+        validity_bytes(n)
     } else {
         0
     };
-    Ok(data_bytes.saturating_add(validity_bytes))
+    Ok(data_bytes.saturating_add(valid_bytes))
+}
+
+pub(crate) fn join_segments_batch(
+    segments: &[ColumnSegment<'_>],
+    batch: &mut AdmittedBatch,
+    ws: &AdmittedWorkspace,
+) -> Result<Column> {
+    let plan = Column::plan_join_segments(segments, DType::F64)?;
+    let n = plan.total_len;
+    let validity = if !plan.has_nulls {
+        Validity::dense()
+    } else {
+        let mut builder = batch.take_validity(n)?;
+        for seg in segments {
+            match seg {
+                ColumnSegment::Missing(k) => {
+                    for _ in 0..*k {
+                        builder.push(false)?;
+                    }
+                }
+                ColumnSegment::Slice(col, r) => {
+                    for i in r.clone() {
+                        builder.push(col.is_valid(i))?;
+                    }
+                }
+            }
+        }
+        builder.finish()?
+    };
+    match plan.dtype {
+        DType::F64 => {
+            let mut out = batch.take_vec::<f64>(n, "joined column bytes")?;
+            for seg in segments {
+                match seg {
+                    ColumnSegment::Missing(k) => {
+                        for _ in 0..*k {
+                            out.try_push(0.0, ws)?;
+                        }
+                    }
+                    ColumnSegment::Slice(col, r) => match col.view() {
+                        ColumnView::F64(b, _) => {
+                            out.try_extend_from_slice(&b.as_slice()[r.clone()], ws)?;
+                        }
+                        ColumnView::F32(b, v) => {
+                            for i in r.clone() {
+                                out.try_push(if v.is_valid(i) { f64::from(b[i]) } else { 0.0 }, ws)?;
+                            }
+                        }
+                        ColumnView::I64(b, v) => {
+                            for i in r.clone() {
+                                out.try_push(if v.is_valid(i) { b[i] as f64 } else { 0.0 }, ws)?;
+                            }
+                        }
+                        ColumnView::I32(b, v) => {
+                            for i in r.clone() {
+                                out.try_push(if v.is_valid(i) { f64::from(b[i]) } else { 0.0 }, ws)?;
+                            }
+                        }
+                        ColumnView::Bool(b, v) => {
+                            for i in r.clone() {
+                                let val = if v.is_valid(i) && b[i] { 1.0 } else { 0.0 };
+                                out.try_push(val, ws)?;
+                            }
+                        }
+                        _ => unreachable!("checked common F64 dtype"),
+                    },
+                }
+            }
+            Column::from_f64_buffer(batch.take_buffer(out)?, validity)
+        }
+        DType::F32 => {
+            let mut out = batch.take_vec::<f32>(n, "joined column bytes")?;
+            for seg in segments {
+                match seg {
+                    ColumnSegment::Missing(k) => {
+                        for _ in 0..*k {
+                            out.try_push(0.0, ws)?;
+                        }
+                    }
+                    ColumnSegment::Slice(col, r) => match col.view() {
+                        ColumnView::F32(b, _) => {
+                            out.try_extend_from_slice(&b.as_slice()[r.clone()], ws)?;
+                        }
+                        _ => unreachable!("checked common F32 dtype"),
+                    },
+                }
+            }
+            Column::from_f32_buffer(batch.take_buffer(out)?, validity)
+        }
+        DType::I64 => {
+            let mut out = batch.take_vec::<i64>(n, "joined column bytes")?;
+            for seg in segments {
+                match seg {
+                    ColumnSegment::Missing(k) => {
+                        for _ in 0..*k {
+                            out.try_push(0, ws)?;
+                        }
+                    }
+                    ColumnSegment::Slice(col, r) => match col.view() {
+                        ColumnView::I64(b, _) => {
+                            out.try_extend_from_slice(&b.as_slice()[r.clone()], ws)?;
+                        }
+                        ColumnView::I32(b, _) => {
+                            for &x in &b.as_slice()[r.clone()] {
+                                out.try_push(i64::from(x), ws)?;
+                            }
+                        }
+                        ColumnView::Bool(b, _) => {
+                            for &x in &b.as_slice()[r.clone()] {
+                                out.try_push(i64::from(x), ws)?;
+                            }
+                        }
+                        _ => unreachable!("checked common I64 dtype"),
+                    },
+                }
+            }
+            Column::from_i64_buffer(batch.take_buffer(out)?, validity)
+        }
+        DType::I32 => {
+            let mut out = batch.take_vec::<i32>(n, "joined column bytes")?;
+            for seg in segments {
+                match seg {
+                    ColumnSegment::Missing(k) => {
+                        for _ in 0..*k {
+                            out.try_push(0, ws)?;
+                        }
+                    }
+                    ColumnSegment::Slice(col, r) => match col.view() {
+                        ColumnView::I32(b, _) => {
+                            out.try_extend_from_slice(&b.as_slice()[r.clone()], ws)?;
+                        }
+                        ColumnView::Bool(b, _) => {
+                            for &x in &b.as_slice()[r.clone()] {
+                                out.try_push(i32::from(x), ws)?;
+                            }
+                        }
+                        _ => unreachable!("checked common I32 dtype"),
+                    },
+                }
+            }
+            Column::from_i32_buffer(batch.take_buffer(out)?, validity)
+        }
+        DType::Bool => {
+            let mut out = batch.take_vec::<bool>(n, "joined column bytes")?;
+            for seg in segments {
+                match seg {
+                    ColumnSegment::Missing(k) => {
+                        for _ in 0..*k {
+                            out.try_push(false, ws)?;
+                        }
+                    }
+                    ColumnSegment::Slice(col, r) => match col.view() {
+                        ColumnView::Bool(b, _) => {
+                            out.try_extend_from_slice(&b.as_slice()[r.clone()], ws)?;
+                        }
+                        _ => unreachable!("checked common Bool dtype"),
+                    },
+                }
+            }
+            Column::from_bool_buffer(batch.take_buffer(out)?, validity)
+        }
+        DType::Datetime => {
+            let mut out = batch.take_vec::<i64>(n, "joined column bytes")?;
+            for seg in segments {
+                match seg {
+                    ColumnSegment::Missing(k) => {
+                        for _ in 0..*k {
+                            out.try_push(0, ws)?;
+                        }
+                    }
+                    ColumnSegment::Slice(col, r) => match col.view() {
+                        ColumnView::Datetime(b, _) => {
+                            out.try_extend_from_slice(&b.as_slice()[r.clone()], ws)?;
+                        }
+                        _ => unreachable!("checked common Datetime dtype"),
+                    },
+                }
+            }
+            Column::from_datetime_buffer(batch.take_buffer(out)?, validity)
+        }
+        DType::Utf8 => {
+            let payload = usize::try_from(plan.str_payload)
+                .map_err(|_| volas_core::materialization::capacity_overflow("string bytes"))?;
+            let offsets_len = n
+                .checked_add(1)
+                .ok_or_else(|| volas_core::materialization::capacity_overflow("string offsets"))?;
+            let mut offsets = batch.take_vec::<i64>(offsets_len, "string offsets")?;
+            offsets.try_push(0, ws)?;
+            let mut data = batch.take_vec::<u8>(payload, "string bytes")?;
+            for seg in segments {
+                match seg {
+                    ColumnSegment::Missing(k) => {
+                        let cur = data.len() as i64;
+                        for _ in 0..*k {
+                            offsets.try_push(cur, ws)?;
+                        }
+                    }
+                    ColumnSegment::Slice(col, r) => match col.view() {
+                        ColumnView::Str(b, v) => {
+                            for i in r.clone() {
+                                if v.is_valid(i) {
+                                    data.try_extend_from_slice(b.get(i).as_bytes(), ws)?;
+                                }
+                                let offset = i64::try_from(data.len()).map_err(|_| {
+                                    volas_core::materialization::capacity_overflow("string offsets")
+                                })?;
+                                offsets.try_push(offset, ws)?;
+                            }
+                        }
+                        _ => unreachable!("checked common Utf8 dtype"),
+                    },
+                }
+            }
+            let offsets_buf = batch.take_buffer(offsets)?;
+            let data_buf = batch.take_buffer(data)?;
+            let str_buf = StrBuffer::try_from_buffers(offsets_buf, data_buf, &validity)?;
+            Column::from_str_buffer(str_buf, validity)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -131,29 +358,30 @@ impl Lead {
         budget: &mut MemoryBudget,
     ) -> Result<Vec<(String, Column)>> {
         let whole = self.is_whole();
-        let mut scope = budget.scope();
-        if !whole {
+        let scope = budget.scope();
+        let workspace = scope.workspace("lead export bytes");
+        let mut batch = if whole {
+            None
+        } else {
             let mut total_bytes = 0u128;
             for name in names {
                 if let Some(col) = self.columns.get(name) {
                     let seg = [ColumnSegment::Slice(col, self.from..self.to)];
-                    total_bytes = total_bytes.saturating_add(join_segments_bytes(&seg)?);
+                    total_bytes = total_bytes.saturating_add(join_segments_exact_bytes(&seg)?);
                 }
             }
-            if total_bytes > 0 {
-                scope.admit_peak_and_commit(self.len, total_bytes, 0, "lead export bytes")?;
-            }
-        }
+            Some(workspace.admit_batch(self.len, total_bytes)?)
+        };
         let mut out = Vec::new();
         for name in names {
             if let Some(col) = self.columns.get(name) {
-                let sliced = if whole {
-                    col.clone()
-                } else {
-                    Column::join_segments_in(
+                let sliced = match &mut batch {
+                    None => col.clone(),
+                    Some(batch) => join_segments_batch(
                         &[ColumnSegment::Slice(col, self.from..self.to)],
-                        &mut scope,
-                    )?
+                        batch,
+                        &workspace,
+                    )?,
                 };
                 out.push((name.clone(), sliced));
             }
@@ -204,20 +432,20 @@ impl Lead {
                 to: self.to,
             }));
         }
-        let mut scope = budget.scope();
+        let scope = budget.scope();
+        let workspace = scope.workspace("lead trim bytes");
         let mut total_bytes = 0u128;
         for col in self.columns.values() {
             let seg = [ColumnSegment::Slice(col, start..self.to)];
-            total_bytes = total_bytes.saturating_add(join_segments_bytes(&seg)?);
+            total_bytes = total_bytes.saturating_add(join_segments_exact_bytes(&seg)?);
         }
-        if total_bytes > 0 {
-            scope.admit_peak_and_commit(keep, total_bytes, 0, "lead trim bytes")?;
-        }
+        let mut batch = workspace.admit_batch(keep, total_bytes)?;
         let mut columns = SeededHashMap::default();
         for (name, col) in &self.columns {
-            let sliced = Column::join_segments_in(
+            let sliced = join_segments_batch(
                 &[ColumnSegment::Slice(col, start..self.to)],
-                &mut scope,
+                &mut batch,
+                &workspace,
             )?;
             columns.insert(name.clone(), sliced);
         }
@@ -266,19 +494,19 @@ impl Lead {
                 continue;
             }
             let bytes = match (from_existing, existing.and_then(|l| l.column(name)), from_frame) {
-                (0, _, f) => join_segments_bytes(&[ColumnSegment::Slice(
+                (0, _, f) => join_segments_exact_bytes(&[ColumnSegment::Slice(
                     col,
                     frame_start..frame_start + f,
                 )])?,
-                (e, Some(prev), 0) => join_segments_bytes(&[ColumnSegment::Slice(
+                (e, Some(prev), 0) => join_segments_exact_bytes(&[ColumnSegment::Slice(
                     prev,
                     existing_start..existing_start + e,
                 )])?,
-                (e, Some(prev), f) => join_segments_bytes(&[
+                (e, Some(prev), f) => join_segments_exact_bytes(&[
                     ColumnSegment::Slice(prev, existing_start..existing_start + e),
                     ColumnSegment::Slice(col, frame_start..frame_start + f),
                 ])?,
-                (e, None, f) => join_segments_bytes(&[
+                (e, None, f) => join_segments_exact_bytes(&[
                     ColumnSegment::Missing(e),
                     ColumnSegment::Slice(col, frame_start..frame_start + f),
                 ])?,
@@ -346,38 +574,41 @@ impl Lead {
         let existing_end = existing.map_or(0, Self::to);
         let existing_start = existing_end - from_existing;
 
-        let mut scope = budget.scope();
+        let scope = budget.scope();
+        let workspace = scope.workspace("lead history bytes");
         let total_bytes = Self::extended_from_frame_bytes(existing, frame, drop_rows, want)?;
-        if total_bytes > 0 {
-            scope.admit_peak_and_commit(keep, total_bytes, 0, "lead history bytes")?;
-        }
+        let mut batch = workspace.admit_batch(keep, total_bytes)?;
         let mut columns = SeededHashMap::default();
         for (name, col) in frame.frame.names().iter().zip(frame.frame.columns()) {
             if frame.is_computed(name) {
                 continue;
             }
             let joined = match (from_existing, existing.and_then(|l| l.column(name)), from_frame) {
-                (0, _, f) => Column::join_segments_in(
+                (0, _, f) => join_segments_batch(
                     &[ColumnSegment::Slice(col, frame_start..frame_start + f)],
-                    &mut scope,
+                    &mut batch,
+                    &workspace,
                 )?,
-                (e, Some(prev), 0) => Column::join_segments_in(
+                (e, Some(prev), 0) => join_segments_batch(
                     &[ColumnSegment::Slice(prev, existing_start..existing_start + e)],
-                    &mut scope,
+                    &mut batch,
+                    &workspace,
                 )?,
-                (e, Some(prev), f) => Column::join_segments_in(
+                (e, Some(prev), f) => join_segments_batch(
                     &[
                         ColumnSegment::Slice(prev, existing_start..existing_start + e),
                         ColumnSegment::Slice(col, frame_start..frame_start + f),
                     ],
-                    &mut scope,
+                    &mut batch,
+                    &workspace,
                 )?,
-                (e, None, f) => Column::join_segments_in(
+                (e, None, f) => join_segments_batch(
                     &[
                         ColumnSegment::Missing(e),
                         ColumnSegment::Slice(col, frame_start..frame_start + f),
                     ],
-                    &mut scope,
+                    &mut batch,
+                    &workspace,
                 )?,
             };
             columns.insert(name.clone(), joined);
@@ -449,21 +680,19 @@ pub(crate) fn lead_frame_prefix_in(
             continue;
         }
         let bytes = match lead_ref.and_then(|l| l.column(name)) {
-            Some(prev) => join_segments_bytes(&[
+            Some(prev) => join_segments_exact_bytes(&[
                 ColumnSegment::Slice(prev, lead_from..lead_to),
                 ColumnSegment::Slice(col, 0..take_rows),
             ])?,
-            None => join_segments_bytes(&[
+            None => join_segments_exact_bytes(&[
                 ColumnSegment::Missing(lead_len),
                 ColumnSegment::Slice(col, 0..take_rows),
             ])?,
         };
         total_bytes = total_bytes.saturating_add(bytes);
     }
-    if total_bytes > 0 {
-        scope.admit_peak_and_commit(total_rows, total_bytes, 0, "lead frame bytes")?;
-    }
-    let workspace = scope.workspace("lead frame");
+    let workspace = scope.workspace("lead frame bytes");
+    let mut batch = workspace.admit_batch(total_rows, total_bytes)?;
     let data_count = live
         .frame
         .names()
@@ -477,24 +706,27 @@ pub(crate) fn lead_frame_prefix_in(
             continue;
         }
         let joined = match lead_ref.and_then(|l| l.column(name)) {
-            Some(prev) => Column::join_segments_in(
+            Some(prev) => join_segments_batch(
                 &[
                     ColumnSegment::Slice(prev, lead_from..lead_to),
                     ColumnSegment::Slice(col, 0..take_rows),
                 ],
-                &mut scope,
+                &mut batch,
+                &workspace,
             )?,
-            None => Column::join_segments_in(
+            None => join_segments_batch(
                 &[
                     ColumnSegment::Missing(lead_len),
                     ColumnSegment::Slice(col, 0..take_rows),
                 ],
-                &mut scope,
+                &mut batch,
+                &workspace,
             )?,
         };
         names.try_push(name.clone(), &workspace)?;
         columns.try_push(joined, &workspace)?;
     }
+    drop(batch);
     let index = Index::new_in_budget(
         None,
         volas_core::IndexKind::Range { start: 0, len: total_rows },
@@ -619,5 +851,70 @@ impl LiveFrame {
     ) -> Result<Option<Lead>> {
         let want = wanted_of(metas.values(), new_origin);
         Lead::extended_from_frame(self.lead.as_ref(), self, drop_rows, want, budget)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{join_segments_batch, join_segments_exact_bytes};
+    use volas_core::column::ColumnSegment;
+    use volas_core::materialization::{buffer_bytes, vec_bytes};
+    use volas_core::{Buffer, Column, MemoryBudget, VolasError};
+
+    #[test]
+    fn multi_column_join_refused_without_owner_headers_and_succeeds_with_exact_cost() {
+        let k = 16usize;
+        let rows = 32usize;
+        let src: Vec<Column> = (0..k)
+            .map(|c| Column::f64((0..rows).map(|r| (c * rows + r) as f64).collect()))
+            .collect();
+
+        let payload_only = (k as u128) * vec_bytes::<f64>(rows);
+        let exact_total = (k as u128) * buffer_bytes::<f64>(rows);
+        assert_eq!(
+            exact_total - payload_only,
+            (k as u128) * (Buffer::<f64>::VEC_OWNER_BYTES as u128)
+        );
+
+        let mut planned = 0u128;
+        for col in &src {
+            planned += join_segments_exact_bytes(&[ColumnSegment::Slice(col, 0..rows)]).unwrap();
+        }
+        assert_eq!(planned, exact_total);
+
+        // Short by k * VEC_OWNER_BYTES: refused upfront before materializing any column.
+        let mut short = MemoryBudget::with_cap(Some(payload_only as u64));
+        {
+            let scope = short.scope();
+            let ws = scope.workspace("multi-column join");
+            let err = ws.admit_batch(rows, planned).unwrap_err();
+            assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
+        }
+        let short_report = short.report();
+        assert_eq!(short_report.committed_bytes, 0);
+        assert_eq!(short_report.peak_committed_bytes, 0);
+        assert_eq!(short_report.refusal_count, 1);
+
+        // Exact payload + exact owner headers: succeeds and commits exact_total.
+        let mut exact = MemoryBudget::with_cap(Some(exact_total as u64));
+        let mut joined = Vec::with_capacity(k);
+        {
+            let scope = exact.scope();
+            let ws = scope.workspace("multi-column join");
+            let mut batch = ws.admit_batch(rows, planned).unwrap();
+            for col in &src {
+                joined.push(
+                    join_segments_batch(&[ColumnSegment::Slice(col, 0..rows)], &mut batch, &ws)
+                        .unwrap(),
+                );
+            }
+            drop(batch);
+            scope.commit();
+        }
+        assert_eq!(joined.len(), k);
+        let exact_report = exact.report();
+        assert_eq!(exact_report.committed_bytes, exact_total);
+        assert_eq!(exact_report.peak_committed_bytes, exact_total);
+        assert_eq!(exact_report.refusal_count, 0);
     }
 }

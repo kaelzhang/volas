@@ -179,337 +179,323 @@ pub(crate) fn prepare_install_change(
     })
 }
 
-/// Prepare a [`CacheChange`] (`Advance` or `Rebind`) to bring stale cached column `name`
-/// up to `live.height()`. Returns `Ok(None)` if the column is already valid.
-pub(crate) fn prepare_refresh_change(
-    live: &LiveFrame,
-    name: &str,
-    budget: &mut MemoryBudget,
-) -> std::result::Result<Option<CacheChange>, ServiceError> {
-    let meta = live.require_computed(name)?;
-    if let Some(lost) = &meta.lost {
-        if meta.reach.history.recursive() {
-            return Err(lost.to_service_error());
-        }
+struct RefreshContext<'a> {
+    live: &'a LiveFrame,
+    name: &'a str,
+    meta: &'a crate::live::ComputedMeta,
+    origin: usize,
+    height: usize,
+    end: usize,
+    current_key: Arc<str>,
+    needs_rebind: bool,
+}
+
+fn eligible_endpoint<'a>(ctx: &'a RefreshContext<'a>) -> Option<(&'a Arc<CarriedState>, usize)> {
+    if ctx.needs_rebind
+        || ctx.meta.lost.is_some()
+        || !states::can_carry(&ctx.meta.directive, ctx.meta.options)
+        || ctx.meta.valid_rows == 0
+    {
+        return None;
     }
-    let height = live.height();
-    if meta.valid_rows >= height {
+    let (Some(endpoint), Some(ep_binding)) = (&ctx.meta.state, &ctx.meta.state_binding) else {
+        return None;
+    };
+    let resume_abs = ctx.origin + ctx.meta.valid_rows;
+    (ep_binding.covered.end == resume_abs
+        && endpoint.next_row() == resume_abs
+        && ctx.live.source_view().proves_binding(ep_binding))
+    .then_some((endpoint, resume_abs))
+}
+
+fn try_single_row_step(
+    ctx: &RefreshContext<'_>,
+    scope: &mut volas_core::materialization::BudgetScope<'_>,
+) -> std::result::Result<Option<CacheChange>, ServiceError> {
+    let Some((endpoint, resume_abs)) = eligible_endpoint(ctx) else {
+        return Ok(None);
+    };
+    if ctx.height - ctx.meta.valid_rows != 1 {
         return Ok(None);
     }
-    let origin = live.origin();
-    let end = origin
-        .checked_add(height)
-        .ok_or_else(|| VolasError::Overflow("computed column extent".into()))?;
-    let options = meta.options;
-    let current_key = live
-        .source_view()
-        .key_for(&meta.directive)
-        .map_err(ServiceError::execution)?;
-    let needs_rebind = current_key != meta.binding_key;
-
-    let mut scope = budget.scope();
-
-    // Fast path: same binding, single or few new rows, valid endpoint state at `origin + valid_rows`.
-    if !needs_rebind
-        && meta.lost.is_none()
-        && states::can_carry(&meta.directive, options)
-        && meta.valid_rows > 0
+    let options = ctx.meta.options;
+    let step_combined = if ctx.live.lead_rows() > 0 && ctx.meta.reach.lead() > 1 {
+        Some(crate::live::lead_frame_in(ctx.live, scope)?)
+    } else {
+        None
+    };
+    let frame = match &step_combined {
+        Some(df) => Frame::new(df)
+            .with_origin(ctx.live.retained_start())
+            .with_source(Some(ctx.live.source_view()))
+            .with_options(options),
+        None => Frame::live(ctx.live).with_options(options),
+    };
+    let workspace = scope.workspace("live step fork");
+    let mut next_state = endpoint.fork(&workspace)?;
+    match states::step_directive(frame, &ctx.meta.directive, &mut next_state, resume_abs, scope)
+        .map_err(ServiceError::map_missing_input)?
     {
-        if let (Some(endpoint), Some(ep_binding)) = (&meta.state, &meta.state_binding) {
-            let resume_abs = origin + meta.valid_rows;
-            if ep_binding.covered.end == resume_abs
-                && endpoint.next_row() == resume_abs
-                && live.source_view().proves_binding(ep_binding)
-            {
-                let stale_rows = height - meta.valid_rows;
-                let step_combined = if live.lead_rows() > 0 && meta.reach.lead() > 1 {
-                    Some(crate::live::lead_frame_in(live, &mut scope)?)
-                } else {
-                    None
-                };
-                let frame = match &step_combined {
-                    Some(df) => Frame::new(df)
-                        .with_origin(live.retained_start())
-                        .with_source(Some(live.source_view()))
-                        .with_options(options),
-                    None => Frame::live(live).with_options(options),
-                };
-
-                // Single-row incremental step path.
-                if stale_rows == 1 {
-                    let workspace = scope.workspace("live step fork");
-                    let mut next_state = endpoint.fork(&workspace)?;
-                    match states::step_directive(frame, &meta.directive, &mut next_state, resume_abs, &mut scope)
-                        .map_err(ServiceError::map_missing_input)?
-                    {
-                        IndicatorStep::Value(scalar) => {
-                            let tail = crate::exec_resume::scalar_to_unit_column(scalar, &mut scope)?;
-                            let (state, state_before_last) = bind_endpoints(
-                                frame,
-                                &meta.directive,
-                                meta.since,
-                                end,
-                                height,
-                                Some(next_state),
-                                Some(endpoint.fork(&workspace)?),
-                            )
-                            .map_err(ServiceError::execution)?;
-                            let schedule = AnchorSchedule::new(&meta.directive);
-                            let mut anchors = Vec::new();
-                            if meta.reach.history.recursive()
-                                && schedule.contains(meta.since, resume_abs)
-                            {
-                                let anchor_state = endpoint.fork(&workspace)?;
-                                anchors.push(
-                                    history::checkpoint_for_state(
-                                        frame,
-                                        &meta.directive,
-                                        meta.since,
-                                        anchor_state,
-                                        CheckpointPhase::Closed,
-                                    )
-                                    .map_err(ServiceError::execution)?,
-                                );
-                            }
-                            scope.commit();
-                            return Ok(Some(CacheChange::Advance(CacheAdvance {
-                                from: meta.valid_rows,
-                                tail,
-                                binding_key: current_key,
-                                since: meta.since,
-                                state,
-                                state_before_last,
-                                anchors,
-                                pending: None,
-                                replace_anchors: false,
-                            })));
-                        }
-                        IndicatorStep::ReplayRequired => {
-                            // Fall through to capture/replay below.
-                        }
-                    }
-                }
-
-                // Multi-row capture continuation from endpoint state.
-                frame.check_computed_positions().map_err(ServiceError::execution)?;
-                crate::exec::preflight_directive_output(
-                    frame.data(),
-                    meta.directive.node(),
-                    stale_rows,
-                    &mut scope,
-                )?;
-                let schedule = AnchorSchedule::new(&meta.directive);
-                let marks = if meta.reach.history.recursive() {
-                    schedule
-                        .marks_in_budget(meta.since, resume_abs, end.saturating_sub(1), &mut scope)
-                        .map_err(ServiceError::execution)?
-                } else {
-                    Vec::new()
-                };
-                let captured = states::capture_directive(
-                    frame,
-                    &meta.directive,
-                    resume_abs..end,
-                    &marks,
-                    Some(endpoint),
-                    &mut scope,
-                )
-                .map_err(ServiceError::map_missing_input)?;
-                let before = if stale_rows == 1 {
-                    let workspace = scope.workspace("penultimate endpoint");
-                    Some(endpoint.fork(&workspace)?)
-                } else {
-                    captured.state_before_last
-                };
-                let (state, state_before_last) = bind_endpoints(
-                    frame,
-                    &meta.directive,
-                    meta.since,
-                    end,
-                    height,
-                    captured.state,
-                    before,
-                )
-                .map_err(ServiceError::execution)?;
-                let mut anchors = Vec::with_capacity(captured.marks.len());
-                for (_, mark_state) in captured.marks {
-                    anchors.push(
-                        history::checkpoint_for_state(
-                            frame,
-                            &meta.directive,
-                            meta.since,
-                            mark_state,
-                            CheckpointPhase::Closed,
-                        )
-                        .map_err(ServiceError::execution)?,
-                    );
-                }
-                scope.commit();
-                return Ok(Some(CacheChange::Advance(CacheAdvance {
-                    from: meta.valid_rows,
-                    tail: captured.values,
-                    binding_key: current_key,
-                    since: meta.since,
-                    state,
-                    state_before_last,
-                    anchors,
-                    pending: None,
-                    replace_anchors: false,
-                })));
+        IndicatorStep::Value(scalar) => {
+            let tail = crate::exec_resume::scalar_to_unit_column(scalar, scope)?;
+            let (state, state_before_last) = bind_endpoints(
+                frame,
+                &ctx.meta.directive,
+                ctx.meta.since,
+                ctx.end,
+                ctx.height,
+                Some(next_state),
+                Some(endpoint.fork(&workspace)?),
+            )
+            .map_err(ServiceError::execution)?;
+            let schedule = AnchorSchedule::new(&ctx.meta.directive);
+            let mut anchors = Vec::new();
+            if ctx.meta.reach.history.recursive() && schedule.contains(ctx.meta.since, resume_abs) {
+                let anchor_state = endpoint.fork(&workspace)?;
+                anchors.push(
+                    history::checkpoint_for_state(
+                        frame,
+                        &ctx.meta.directive,
+                        ctx.meta.since,
+                        anchor_state,
+                        CheckpointPhase::Closed,
+                    )
+                    .map_err(ServiceError::execution)?,
+                );
             }
+            Ok(Some(CacheChange::Advance(CacheAdvance {
+                from: ctx.meta.valid_rows,
+                tail,
+                binding_key: Arc::clone(&ctx.current_key),
+                since: ctx.meta.since,
+                state,
+                state_before_last,
+                anchors,
+                pending: None,
+                replace_anchors: false,
+            })))
         }
+        IndicatorStep::ReplayRequired => Ok(None),
     }
+}
 
-    // General replay / full recompute path (handles lead rows, anchors, checkpoints, or rebind).
-    let combined_df = if live.lead_rows() > 0 {
-        Some(crate::live::lead_frame_in(live, &mut scope)?)
+fn try_multi_row_continue(
+    ctx: &RefreshContext<'_>,
+    scope: &mut volas_core::materialization::BudgetScope<'_>,
+) -> std::result::Result<Option<CacheChange>, ServiceError> {
+    let Some((endpoint, resume_abs)) = eligible_endpoint(ctx) else {
+        return Ok(None);
+    };
+    let stale_rows = ctx.height - ctx.meta.valid_rows;
+    let options = ctx.meta.options;
+    let step_combined = if ctx.live.lead_rows() > 0 && ctx.meta.reach.lead() > 1 {
+        Some(crate::live::lead_frame_in(ctx.live, scope)?)
     } else {
         None
     };
-    let (rows_df, rows_origin) = match &combined_df {
-        Some(df) => (df, live.retained_start()),
-        None => (live.frame(), origin),
+    let frame = match &step_combined {
+        Some(df) => Frame::new(df)
+            .with_origin(ctx.live.retained_start())
+            .with_source(Some(ctx.live.source_view()))
+            .with_options(options),
+        None => Frame::live(ctx.live).with_options(options),
     };
-    let rows_frame = Frame::new(rows_df)
-        .with_origin(rows_origin)
-        .with_source(Some(live.source_view()))
-        .with_options(options);
-
-    let replay_history = ReplayHistory {
-        node: &meta.directive,
-        since: meta.since,
-        anchors: meta.anchors.view(),
-        kept: meta.checkpoint.as_ref(),
-    };
-    let nearest = if meta.lost.is_none() {
-        replay_history
-            .nearest_in(rows_frame, origin.saturating_add(meta.valid_rows).saturating_sub(1), &mut scope)
-            .map_err(ServiceError::map_missing_input)?
+    frame.check_computed_positions().map_err(ServiceError::execution)?;
+    crate::exec::preflight_directive_output(frame.data(), ctx.meta.directive.node(), stale_rows, scope)?;
+    let schedule = AnchorSchedule::new(&ctx.meta.directive);
+    let marks = if ctx.meta.reach.history.recursive() {
+        schedule
+            .marks_in_budget(ctx.meta.since, resume_abs, ctx.end.saturating_sub(1), scope)
+            .map_err(ServiceError::execution)?
     } else {
-        None
+        Vec::new()
     };
-
-    // Raw participating-observation or raw-warmup checkpoint path.
-    if let Some(cp) = nearest.as_deref().filter(|cp| cp.state.is_none()) {
-        let cp_end = cp.binding().covered.end;
-        if cp_end >= rows_origin && cp_end <= end {
-            let raw_len = cp
-                .raw
-                .first()
-                .map_or_else(|| cp.binding().covered.len(), |(_, col)| col.len());
-            let tail_rel = cp_end - rows_origin;
-            let tail_len = end - cp_end;
-            let total_len = raw_len + tail_len;
-            let mut replay_bytes = 0u128;
-            for (cname, raw_col) in cp.raw.iter() {
-                let tail_col = rows_df.column(cname)?;
-                let bytes = crate::live::join_segments_bytes(&[
-                    volas_core::column::ColumnSegment::Slice(raw_col, 0..raw_len),
-                    volas_core::column::ColumnSegment::Slice(tail_col, tail_rel..tail_rel + tail_len),
-                ])?;
-                replay_bytes = replay_bytes.saturating_add(bytes);
-            }
-            if replay_bytes > 0 {
-                scope.admit_peak_and_commit(total_len, replay_bytes, 0, "raw checkpoint replay frame")?;
-            }
-            let workspace = scope.workspace("raw checkpoint replay frame");
-            let mut col_names = workspace.vec::<String>(cp.raw.len())?;
-            let mut col_data = workspace.vec::<Column>(cp.raw.len())?;
-            for (cname, raw_col) in cp.raw.iter() {
-                let tail_col = rows_df.column(cname)?;
-                let joined = volas_core::Column::join_segments_in(
-                    &[
-                        volas_core::column::ColumnSegment::Slice(raw_col, 0..raw_len),
-                        volas_core::column::ColumnSegment::Slice(tail_col, tail_rel..tail_rel + tail_len),
-                    ],
-                    &mut scope,
-                )?;
-                col_names.try_push(cname.clone(), &workspace)?;
-                col_data.try_push(joined, &workspace)?;
-            }
-            let index = volas_core::Index::new_in_budget(
-                None,
-                volas_core::IndexKind::Range { start: 0, len: total_len },
-                &mut scope,
-            )?;
-            let replay_df = volas_core::DataFrame::from_admitted_parts(col_names, col_data, index, &mut scope)?;
-            let replay_frame = Frame::new(&replay_df)
-                .with_origin(cp_end.saturating_sub(raw_len))
-                .with_source(Some(live.source_view()))
-                .with_options(options);
-            let evaluated = crate::exec::execute_frame_in(replay_frame, &meta.directive, &mut scope)
-                .map_err(ServiceError::map_missing_input)?;
-            let (from, tail) = if cp_end <= origin {
-                let skip = raw_len + (origin - cp_end);
-                (0, crate::exec::slice_operand(&evaluated, skip, skip + height, &mut scope)?)
-            } else {
-                let skip = raw_len;
-                (cp_end - origin, crate::exec::slice_operand(&evaluated, skip, skip + tail_len, &mut scope)?)
-            };
-            let change = if needs_rebind {
-                let full_values = if from == 0 && tail.len() == height {
-                    tail
-                } else {
-                    let existing = live.frame().column(name)?;
-                    volas_core::Column::join_segments_in(
-                        &[
-                            volas_core::column::ColumnSegment::Slice(existing, 0..from),
-                            volas_core::column::ColumnSegment::Slice(&tail, 0..tail.len()),
-                        ],
-                        &mut scope,
-                    )?
-                };
-                CacheChange::Rebind(CacheRebind {
-                    previous_binding_key: Arc::clone(&meta.binding_key),
-                    new_binding_key: current_key,
-                    values: full_values,
-                    since: meta.since,
-                    state: None,
-                    state_before_last: None,
-                    anchors: Vec::new(),
-                    checkpoint: meta.checkpoint.clone(),
-                    pending: None,
-                })
-            } else {
-                CacheChange::Advance(CacheAdvance {
-                    from,
-                    tail,
-                    binding_key: current_key,
-                    since: meta.since,
-                    state: None,
-                    state_before_last: None,
-                    anchors: Vec::new(),
-                    pending: None,
-                    replace_anchors: false,
-                })
-            };
-            scope.commit();
-            return Ok(Some(change));
-        }
+    let captured = states::capture_directive(
+        frame,
+        &ctx.meta.directive,
+        resume_abs..ctx.end,
+        &marks,
+        Some(endpoint),
+        scope,
+    )
+    .map_err(ServiceError::map_missing_input)?;
+    let before = if stale_rows == 1 {
+        let workspace = scope.workspace("penultimate endpoint");
+        Some(endpoint.fork(&workspace)?)
+    } else {
+        captured.state_before_last
+    };
+    let (state, state_before_last) = bind_endpoints(
+        frame,
+        &ctx.meta.directive,
+        ctx.meta.since,
+        ctx.end,
+        ctx.height,
+        captured.state,
+        before,
+    )
+    .map_err(ServiceError::execution)?;
+    let mut anchors = Vec::with_capacity(captured.marks.len());
+    for (_, mark_state) in captured.marks {
+        anchors.push(
+            history::checkpoint_for_state(
+                frame,
+                &ctx.meta.directive,
+                ctx.meta.since,
+                mark_state,
+                CheckpointPhase::Closed,
+            )
+            .map_err(ServiceError::execution)?,
+        );
     }
+    Ok(Some(CacheChange::Advance(CacheAdvance {
+        from: ctx.meta.valid_rows,
+        tail: captured.values,
+        binding_key: Arc::clone(&ctx.current_key),
+        since: ctx.meta.since,
+        state,
+        state_before_last,
+        anchors,
+        pending: None,
+        replace_anchors: false,
+    })))
+}
 
-    let (capture_start, initial_state, new_since) = match nearest.as_deref() {
+fn replay_from_raw_checkpoint(
+    ctx: &RefreshContext<'_>,
+    rows_df: &volas_core::DataFrame,
+    rows_origin: usize,
+    cp: &crate::live::Checkpoint,
+    scope: &mut volas_core::materialization::BudgetScope<'_>,
+) -> std::result::Result<Option<CacheChange>, ServiceError> {
+    let cp_end = cp.binding().covered.end;
+    if cp_end < rows_origin || cp_end > ctx.end {
+        return Ok(None);
+    }
+    let raw_len = cp
+        .raw
+        .first()
+        .map_or_else(|| cp.binding().covered.len(), |(_, col)| col.len());
+    let tail_rel = cp_end - rows_origin;
+    let tail_len = ctx.end - cp_end;
+    let total_len = raw_len + tail_len;
+    let mut replay_bytes = 0u128;
+    for (cname, raw_col) in cp.raw.iter() {
+        let tail_col = rows_df.column(cname)?;
+        let bytes = crate::live::join_segments_exact_bytes(&[
+            volas_core::column::ColumnSegment::Slice(raw_col, 0..raw_len),
+            volas_core::column::ColumnSegment::Slice(tail_col, tail_rel..tail_rel + tail_len),
+        ])?;
+        replay_bytes = replay_bytes.saturating_add(bytes);
+    }
+    let workspace = scope.workspace("raw checkpoint replay frame");
+    let mut batch = workspace.admit_batch(total_len, replay_bytes)?;
+    let mut col_names = workspace.vec::<String>(cp.raw.len())?;
+    let mut col_data = workspace.vec::<Column>(cp.raw.len())?;
+    for (cname, raw_col) in cp.raw.iter() {
+        let tail_col = rows_df.column(cname)?;
+        let joined = crate::live::join_segments_batch(
+            &[
+                volas_core::column::ColumnSegment::Slice(raw_col, 0..raw_len),
+                volas_core::column::ColumnSegment::Slice(tail_col, tail_rel..tail_rel + tail_len),
+            ],
+            &mut batch,
+            &workspace,
+        )?;
+        col_names.try_push(cname.clone(), &workspace)?;
+        col_data.try_push(joined, &workspace)?;
+    }
+    drop(batch);
+    let index = volas_core::Index::new_in_budget(
+        None,
+        volas_core::IndexKind::Range { start: 0, len: total_len },
+        scope,
+    )?;
+    let replay_df = volas_core::DataFrame::from_admitted_parts(col_names, col_data, index, scope)?;
+    let replay_frame = Frame::new(&replay_df)
+        .with_origin(cp_end.saturating_sub(raw_len))
+        .with_source(Some(ctx.live.source_view()))
+        .with_options(ctx.meta.options);
+    let evaluated = crate::exec::execute_frame_in(replay_frame, &ctx.meta.directive, scope)
+        .map_err(ServiceError::map_missing_input)?;
+    let (from, tail) = if cp_end <= ctx.origin {
+        let skip = raw_len + (ctx.origin - cp_end);
+        (0, crate::exec::slice_operand(&evaluated, skip, skip + ctx.height, scope)?)
+    } else {
+        (
+            cp_end - ctx.origin,
+            crate::exec::slice_operand(&evaluated, raw_len, raw_len + tail_len, scope)?,
+        )
+    };
+    let change = if ctx.needs_rebind {
+        let full_values = if from == 0 && tail.len() == ctx.height {
+            tail
+        } else {
+            let existing = ctx.live.frame().column(ctx.name)?;
+            volas_core::Column::join_segments_in(
+                &[
+                    volas_core::column::ColumnSegment::Slice(existing, 0..from),
+                    volas_core::column::ColumnSegment::Slice(&tail, 0..tail.len()),
+                ],
+                scope,
+            )?
+        };
+        CacheChange::Rebind(CacheRebind {
+            previous_binding_key: Arc::clone(&ctx.meta.binding_key),
+            new_binding_key: Arc::clone(&ctx.current_key),
+            values: full_values,
+            since: ctx.meta.since,
+            state: None,
+            state_before_last: None,
+            anchors: Vec::new(),
+            checkpoint: ctx.meta.checkpoint.clone(),
+            pending: None,
+        })
+    } else {
+        CacheChange::Advance(CacheAdvance {
+            from,
+            tail,
+            binding_key: Arc::clone(&ctx.current_key),
+            since: ctx.meta.since,
+            state: None,
+            state_before_last: None,
+            anchors: Vec::new(),
+            pending: None,
+            replace_anchors: false,
+        })
+    };
+    Ok(Some(change))
+}
+
+fn replay_from_state_or_restart(
+    ctx: &RefreshContext<'_>,
+    rows_frame: Frame<'_>,
+    nearest: Option<&crate::live::Checkpoint>,
+    scope: &mut volas_core::materialization::BudgetScope<'_>,
+) -> std::result::Result<CacheChange, ServiceError> {
+    let rows_origin = rows_frame.origin();
+    let (capture_start, initial_state, new_since) = match nearest {
         Some(cp) if cp.state.is_some() => (
             cp.binding().covered.end,
             cp.state.as_deref(),
-            meta.since,
+            ctx.meta.since,
         ),
-        _ if meta.since >= rows_origin => (meta.since, None, meta.since),
-        _ => (rows_origin, None, meta.since),
+        _ if ctx.meta.since >= rows_origin => (ctx.meta.since, None, ctx.meta.since),
+        _ => (rows_origin, None, ctx.meta.since),
     };
 
     rows_frame.check_computed_positions().map_err(ServiceError::execution)?;
-    let capture_rows = end.saturating_sub(capture_start);
+    let capture_rows = ctx.end.saturating_sub(capture_start);
     crate::exec::preflight_directive_output(
-        rows_df,
-        meta.directive.node(),
+        rows_frame.data(),
+        ctx.meta.directive.node(),
         capture_rows,
-        &mut scope,
+        scope,
     )?;
-    let schedule = AnchorSchedule::new(&meta.directive);
-    let marks = if meta.reach.history.recursive() && end > capture_start {
+    let schedule = AnchorSchedule::new(&ctx.meta.directive);
+    let marks = if ctx.meta.reach.history.recursive() && ctx.end > capture_start {
         schedule
-            .marks_in_budget(new_since, capture_start, end.saturating_sub(1), &mut scope)
+            .marks_in_budget(new_since, capture_start, ctx.end.saturating_sub(1), scope)
             .map_err(ServiceError::execution)?
     } else {
         Vec::new()
@@ -517,44 +503,45 @@ pub(crate) fn prepare_refresh_change(
 
     let captured = match states::capture_directive(
         rows_frame,
-        &meta.directive,
-        capture_start..end,
+        &ctx.meta.directive,
+        capture_start..ctx.end,
         &marks,
         initial_state,
-        &mut scope,
+        scope,
     ) {
         Ok(captured) => captured,
         Err(ServiceError::Core(err))
             if error_allows_retained_restart(&err)
-                && !meta.reach.history.recursive()
-                && live.window().is_some() =>
+                && !ctx.meta.reach.history.recursive()
+                && ctx.live.window().is_some() =>
         {
-            let restart_rel = live
+            let restart_rel = ctx
+                .live
                 .visible_view()
                 .phys_start()
                 .as_usize()
-                .saturating_sub(meta.reach.lookback);
-            if restart_rel == 0 || restart_rel >= height {
+                .saturating_sub(ctx.meta.reach.lookback);
+            if restart_rel == 0 || restart_rel >= ctx.height {
                 return Err(ServiceError::execution(err));
             }
-            let sliced = live.frame().slice_rows_in_budget(
+            let sliced = ctx.live.frame().slice_rows_in_budget(
                 restart_rel,
-                height,
+                ctx.height,
                 volas_core::SliceMode::ReadOnly,
-                &mut scope,
+                scope,
             )?;
-            let restart_origin = origin + restart_rel;
+            let restart_origin = ctx.origin + restart_rel;
             let restart_frame = Frame::new(&sliced)
                 .with_origin(restart_origin)
-                .with_source(Some(live.source_view()))
-                .with_options(options);
+                .with_source(Some(ctx.live.source_view()))
+                .with_options(ctx.meta.options);
             let sub = states::capture_directive(
                 restart_frame,
-                &meta.directive,
-                restart_origin..end,
+                &ctx.meta.directive,
+                restart_origin..ctx.end,
                 &[],
                 None,
-                &mut scope,
+                scope,
             )
             .map_err(ServiceError::map_missing_input)?;
             let values = volas_core::Column::join_segments_in(
@@ -562,44 +549,42 @@ pub(crate) fn prepare_refresh_change(
                     volas_core::column::ColumnSegment::Missing(restart_rel),
                     volas_core::column::ColumnSegment::Slice(&sub.values, 0..sub.values.len()),
                 ],
-                &mut scope,
+                scope,
             )?;
-            scope.commit();
-            return Ok(Some(CacheChange::Rebind(CacheRebind {
-                previous_binding_key: Arc::clone(&meta.binding_key),
-                new_binding_key: current_key,
+            return Ok(CacheChange::Rebind(CacheRebind {
+                previous_binding_key: Arc::clone(&ctx.meta.binding_key),
+                new_binding_key: Arc::clone(&ctx.current_key),
                 values,
-                since: origin,
+                since: ctx.origin,
                 state: None,
                 state_before_last: None,
                 anchors: Vec::new(),
                 checkpoint: None,
                 pending: None,
-            })));
+            }));
         }
         Err(err) => return Err(err.map_missing_input()),
     };
 
-    // Slice the captured values down to the frame's physical rows `origin..end` (or `from..height`).
-    let (from, tail) = if capture_start <= origin {
-        let skip = origin - capture_start;
-        let col = if skip == 0 && captured.values.len() == height {
+    let (from, tail) = if capture_start <= ctx.origin {
+        let skip = ctx.origin - capture_start;
+        let col = if skip == 0 && captured.values.len() == ctx.height {
             captured.values
         } else {
-            crate::exec::slice_operand(&captured.values, skip, skip + height, &mut scope)?
+            crate::exec::slice_operand(&captured.values, skip, skip + ctx.height, scope)?
         };
         (0, col)
     } else {
-        (capture_start - origin, captured.values)
+        (capture_start - ctx.origin, captured.values)
     };
 
-    let target_frame = Frame::live(live).with_options(options);
+    let target_frame = Frame::live(ctx.live).with_options(ctx.meta.options);
     let (state, state_before_last) = bind_endpoints(
         target_frame,
-        &meta.directive,
+        &ctx.meta.directive,
         new_since,
-        end,
-        height,
+        ctx.end,
+        ctx.height,
         captured.state,
         captured.state_before_last,
     )
@@ -610,7 +595,7 @@ pub(crate) fn prepare_refresh_change(
         anchors.push(
             history::checkpoint_for_state(
                 target_frame,
-                &meta.directive,
+                &ctx.meta.directive,
                 new_since,
                 mark_state,
                 CheckpointPhase::Closed,
@@ -619,22 +604,22 @@ pub(crate) fn prepare_refresh_change(
         );
     }
 
-    let change = if needs_rebind || meta.lost.is_some() {
-        let full_values = if from == 0 && tail.len() == height {
+    if ctx.needs_rebind || ctx.meta.lost.is_some() {
+        let full_values = if from == 0 && tail.len() == ctx.height {
             tail
         } else {
-            let existing = live.frame().column(name)?;
+            let existing = ctx.live.frame().column(ctx.name)?;
             volas_core::Column::join_segments_in(
                 &[
                     volas_core::column::ColumnSegment::Slice(existing, 0..from),
                     volas_core::column::ColumnSegment::Slice(&tail, 0..tail.len()),
                 ],
-                &mut scope,
+                scope,
             )?
         };
-        CacheChange::Rebind(CacheRebind {
-            previous_binding_key: Arc::clone(&meta.binding_key),
-            new_binding_key: current_key,
+        Ok(CacheChange::Rebind(CacheRebind {
+            previous_binding_key: Arc::clone(&ctx.meta.binding_key),
+            new_binding_key: Arc::clone(&ctx.current_key),
             values: full_values,
             since: new_since,
             state,
@@ -642,20 +627,120 @@ pub(crate) fn prepare_refresh_change(
             anchors,
             checkpoint: None,
             pending: None,
-        })
+        }))
     } else {
-        CacheChange::Advance(CacheAdvance {
+        Ok(CacheChange::Advance(CacheAdvance {
             from,
             tail,
-            binding_key: current_key,
+            binding_key: Arc::clone(&ctx.current_key),
             since: new_since,
             state,
             state_before_last,
             anchors,
             pending: None,
             replace_anchors: from == 0,
-        })
+        }))
+    }
+}
+
+impl<'a> RefreshContext<'a> {
+    fn prepare(
+        live: &'a LiveFrame,
+        name: &'a str,
+    ) -> std::result::Result<Option<Self>, ServiceError> {
+        let meta = live.require_computed(name)?;
+        if let Some(lost) = &meta.lost {
+            if meta.reach.history.recursive() {
+                return Err(lost.to_service_error());
+            }
+        }
+        let height = live.height();
+        if meta.valid_rows >= height {
+            return Ok(None);
+        }
+        let origin = live.origin();
+        let end = origin
+            .checked_add(height)
+            .ok_or_else(|| VolasError::Overflow("computed column extent".into()))?;
+        let current_key = live
+            .source_view()
+            .key_for(&meta.directive)
+            .map_err(ServiceError::execution)?;
+        Ok(Some(Self {
+            live,
+            name,
+            meta,
+            origin,
+            height,
+            end,
+            needs_rebind: current_key != meta.binding_key,
+            current_key,
+        }))
+    }
+}
+
+fn nearest_replay_checkpoint(
+    ctx: &RefreshContext<'_>,
+    rows_frame: Frame<'_>,
+    scope: &mut volas_core::materialization::BudgetScope<'_>,
+) -> std::result::Result<Option<crate::replay::ReplayPoint>, ServiceError> {
+    if ctx.meta.lost.is_some() {
+        return Ok(None);
+    }
+    ReplayHistory {
+        node: &ctx.meta.directive,
+        since: ctx.meta.since,
+        anchors: ctx.meta.anchors.view(),
+        kept: ctx.meta.checkpoint.as_ref(),
+    }
+    .nearest_in(
+        rows_frame,
+        ctx.origin.saturating_add(ctx.meta.valid_rows).saturating_sub(1),
+        scope,
+    )
+    .map_err(ServiceError::map_missing_input)
+}
+
+/// Prepare a [`CacheChange`] (`Advance` or `Rebind`) to bring stale cached column `name`
+/// up to `live.height()`. Returns `Ok(None)` if the column is already valid.
+pub(crate) fn prepare_refresh_change(
+    live: &LiveFrame,
+    name: &str,
+    budget: &mut MemoryBudget,
+) -> std::result::Result<Option<CacheChange>, ServiceError> {
+    let Some(ctx) = RefreshContext::prepare(live, name)? else {
+        return Ok(None);
     };
+    let mut scope = budget.scope();
+    if let Some(change) = try_single_row_step(&ctx, &mut scope)? {
+        scope.commit();
+        return Ok(Some(change));
+    }
+    if let Some(change) = try_multi_row_continue(&ctx, &mut scope)? {
+        scope.commit();
+        return Ok(Some(change));
+    }
+    let combined_df = if live.lead_rows() > 0 {
+        Some(crate::live::lead_frame_in(live, &mut scope)?)
+    } else {
+        None
+    };
+    let (rows_df, rows_origin) = match &combined_df {
+        Some(df) => (df, live.retained_start()),
+        None => (live.frame(), ctx.origin),
+    };
+    let rows_frame = Frame::new(rows_df)
+        .with_origin(rows_origin)
+        .with_source(Some(live.source_view()))
+        .with_options(ctx.meta.options);
+    let nearest = nearest_replay_checkpoint(&ctx, rows_frame, &mut scope)?;
+    if let Some(cp) = nearest.as_deref().filter(|cp| cp.state.is_none()) {
+        if let Some(change) = replay_from_raw_checkpoint(&ctx, rows_df, rows_origin, cp, &mut scope)? {
+            scope.commit();
+            return Ok(Some(change));
+        }
+    }
+    let change = replay_from_state_or_restart(&ctx, rows_frame, nearest.as_deref(), &mut scope)?;
     scope.commit();
     Ok(Some(change))
 }

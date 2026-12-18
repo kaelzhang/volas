@@ -2,11 +2,12 @@
 
 use crate::error::Result;
 
+use super::budget::BudgetLedger;
 use super::reservation_error;
 
 #[derive(Clone)]
 pub(super) enum WorkspaceLedger {
-    Shared(Option<super::state::StateShare<super::state::Capacity>>),
+    Shared(super::state::StateShare<super::state::Capacity>),
     Ephemeral { limit: u128 },
 }
 
@@ -19,12 +20,15 @@ pub struct AdmittedWorkspace {
 }
 
 impl AdmittedWorkspace {
+    /// Exact header byte cost charged when attaching a `volas_numeric::SpillBudget`
+    /// to this workspace's ledger via [`Self::admit_wide_spill`].
+    pub const WIDE_SPILL_HEADER_BYTES: u128 = super::ownership::LEDGER_SPILL_HEADER_BYTES;
+
     #[inline]
     pub(super) fn from_budget(role: &'static str, budget: &super::MemoryBudget) -> Self {
-        let ledger = if budget.is_ephemeral() {
-            WorkspaceLedger::Ephemeral { limit: budget.limit() }
-        } else {
-            WorkspaceLedger::Shared(budget.state_capacity(role).ok())
+        let ledger = match budget.ledger() {
+            BudgetLedger::Shared(capacity) => WorkspaceLedger::Shared(capacity.clone()),
+            BudgetLedger::Ephemeral { limit } => WorkspaceLedger::Ephemeral { limit: *limit },
         };
         Self {
             role,
@@ -40,7 +44,7 @@ impl AdmittedWorkspace {
 
     pub(crate) fn capacity(&self) -> u128 {
         match &self.ledger {
-            WorkspaceLedger::Shared(cap) => cap.as_ref().map_or(0, |capacity| capacity.get().remaining()),
+            WorkspaceLedger::Shared(capacity) => capacity.get().remaining(),
             WorkspaceLedger::Ephemeral { limit } => *limit,
         }
     }
@@ -58,27 +62,17 @@ impl AdmittedWorkspace {
         role: &'static str,
     ) -> Result<&super::state::StateShare<super::state::Capacity>> {
         match &self.ledger {
-            WorkspaceLedger::Shared(Some(capacity)) => Ok(capacity),
-            WorkspaceLedger::Shared(None) | WorkspaceLedger::Ephemeral { .. } => {
-                Err(reservation_error(1, role))
-            }
+            WorkspaceLedger::Shared(capacity) => Ok(capacity),
+            WorkspaceLedger::Ephemeral { .. } => Err(reservation_error(1, role)),
         }
-    }
-
-    /// Reserve a disjoint, single-use state allocation grant.
-    #[doc(hidden)]
-    pub fn state_credit(
-        &self,
-        role: &'static str,
-        resident: u128,
-        bytes: u128,
-    ) -> Result<super::StateCredit> {
-        super::StateCredit::reserve(role, resident, bytes, self)
     }
 
     /// Name the allocation for a refusal while preserving the admitted capacity.
     pub fn with_role(&self, role: &'static str) -> Self {
-        Self { role, ..self.clone() }
+        Self {
+            role,
+            ..self.clone()
+        }
     }
 }
 

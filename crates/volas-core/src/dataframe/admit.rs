@@ -31,6 +31,98 @@ struct Admitted<'a, 'target> {
 }
 
 impl DataFrame {
+    /// Exact bytes charged when admitting this frame's storage to a fresh budget
+    /// via [`DataFrame::admit_storage_in`].
+    pub fn admit_storage_bytes(&self) -> u128 {
+        use crate::column::ColumnView;
+        use crate::materialization::vec_bytes;
+        use crate::{Buffer, IndexKind, Validity};
+
+        let mut total = vec_bytes::<Column>(self.columns.capacity())
+            .saturating_add(self.schema_admit_bytes())
+            .saturating_add(crate::index::SharedIndex::BYTES)
+            .saturating_add(self.index.name_capacity());
+
+        let index_bytes = match self.index.kind() {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
+            IndexKind::Int64(v) | IndexKind::Datetime(v, _) => {
+                let b = v.allocated_bytes();
+                if b > 0 { b.saturating_add(Buffer::<i64>::VEC_OWNER_BYTES as u128) } else { 0 }
+            }
+            IndexKind::Str(v) => {
+                let b = v.allocated_bytes();
+                let off_owner = if v.buffers().0.allocated_bytes() > 0 {
+                    Buffer::<i64>::VEC_OWNER_BYTES as u128
+                } else {
+                    0
+                };
+                let data_owner = if v.buffers().1.allocated_bytes() > 0 {
+                    Buffer::<u8>::VEC_OWNER_BYTES as u128
+                } else {
+                    0
+                };
+                b.saturating_add(off_owner).saturating_add(data_owner)
+            }
+        };
+        total = total.saturating_add(index_bytes);
+
+        let mut seen_data = crate::SeededHashSet::default();
+        let mut seen_masks = crate::SeededHashSet::default();
+        for col in &self.columns {
+            let id = col.storage_identity();
+            if seen_data.insert(id.data_key()) {
+                let data_bytes = match col.view() {
+                    ColumnView::F64(b, _) => {
+                        let a = b.allocated_bytes();
+                        if a > 0 { a.saturating_add(Buffer::<f64>::VEC_OWNER_BYTES as u128) } else { 0 }
+                    }
+                    ColumnView::F32(b, _) => {
+                        let a = b.allocated_bytes();
+                        if a > 0 { a.saturating_add(Buffer::<f32>::VEC_OWNER_BYTES as u128) } else { 0 }
+                    }
+                    ColumnView::I64(b, _) | ColumnView::Datetime(b, _) => {
+                        let a = b.allocated_bytes();
+                        if a > 0 { a.saturating_add(Buffer::<i64>::VEC_OWNER_BYTES as u128) } else { 0 }
+                    }
+                    ColumnView::I32(b, _) => {
+                        let a = b.allocated_bytes();
+                        if a > 0 { a.saturating_add(Buffer::<i32>::VEC_OWNER_BYTES as u128) } else { 0 }
+                    }
+                    ColumnView::Bool(b, _) => {
+                        let a = b.allocated_bytes();
+                        if a > 0 { a.saturating_add(Buffer::<bool>::VEC_OWNER_BYTES as u128) } else { 0 }
+                    }
+                    ColumnView::Str(b, _) => {
+                        let a = b.allocated_bytes();
+                        let off_owner = if b.buffers().0.allocated_bytes() > 0 {
+                            Buffer::<i64>::VEC_OWNER_BYTES as u128
+                        } else {
+                            0
+                        };
+                        let data_owner = if b.buffers().1.allocated_bytes() > 0 {
+                            Buffer::<u8>::VEC_OWNER_BYTES as u128
+                        } else {
+                            0
+                        };
+                        a.saturating_add(off_owner).saturating_add(data_owner)
+                    }
+                };
+                total = total.saturating_add(data_bytes);
+            }
+            if let Some(mask_id) = id.validity_key() {
+                if seen_masks.insert(mask_id) {
+                    let mask_bytes = col.validity().allocated_bytes();
+                    if mask_bytes > 0 {
+                        total = total
+                            .saturating_add(mask_bytes)
+                            .saturating_add(Validity::OWNER_BYTES as u128);
+                    }
+                }
+            }
+        }
+        total
+    }
+
     /// Admit `rows` (`admit_rows`) and give them exactly this frame's columns,
     /// in this frame's order and dtypes: a column the rows lack becomes a missing
     /// cell of its dtype, the value an append pads it with. Borrowed when the rows
@@ -49,31 +141,31 @@ impl DataFrame {
             return Ok(admitted.rows);
         }
         let rows = admitted.rows.as_ref();
+        use crate::materialization::{utf8_buffer_bytes, vec_bytes};
         let pad_bytes = self
             .names
             .iter()
             .zip(&self.columns)
             .filter(|(name, _)| rows.column_pos(name).is_none())
-            .fold(0u128, |acc, (_, target)| {
-                let val_bytes = match target.dtype() {
-                    crate::DType::Utf8 => (rows.height as u128).saturating_add(1).saturating_mul(8),
-                    dtype => (rows.height as u128)
-                        .saturating_mul(crate::column::capacity::fixed_elem_bytes(dtype) as u128),
+            .fold(vec_bytes::<Column>(self.width()), |acc, (_, target)| {
+                let col_bytes = match target.dtype() {
+                    crate::DType::Utf8 => utf8_buffer_bytes(rows.height, 0),
+                    dtype => crate::column::capacity::fixed_buffer_bytes(dtype, rows.height),
                 };
-                acc.saturating_add(val_bytes)
+                acc.saturating_add(col_bytes)
             });
-        if pad_bytes > 0 {
-            scope.admit_peak_and_commit(rows.height, pad_bytes, 0, "padded frame bytes")?;
-        }
-        let workspace = scope.workspace("padded frame columns");
-        let mut columns = workspace.vec(self.width())?;
+        let mut batch = scope
+            .workspace("padded frame bytes")
+            .admit_batch(rows.height, pad_bytes)?;
+        let mut columns = batch.take_vec(self.width(), "padded frame columns")?;
         for (name, target) in self.names.iter().zip(&self.columns) {
             let column = match rows.column_pos(name) {
                 Some(pos) => rows.columns[pos].clone(),
-                None => Column::na_of_funded(target.dtype(), rows.height, &mut scope)?,
+                None => Column::na_of_in_batch(target.dtype(), rows.height, &mut batch)?,
             };
-            columns.try_push(column, &workspace)?;
+            columns.push_reserved(column);
         }
+        drop(batch);
         let (columns, owner) = columns.into_parts();
         let mut out = self.same_schema(columns, rows.index.clone())?;
         out.columns_charge = crate::buffer::StorageCharge::owned(owner);
@@ -120,28 +212,39 @@ impl DataFrame {
         if !convert {
             return Ok(Admitted { rows: Cow::Borrowed(rows), leads: prefix, index });
         }
-        let mut scope = budget.scope();
-        let convert_bytes = rows.names.iter().zip(&rows.columns).fold(0u128, |acc, (name, col)| {
-            let target_dtype = self.columns[self.name_to_idx[name]].dtype();
-            if col.dtype() == target_dtype {
-                return acc;
-            }
-            let bytes = match target_dtype {
-                crate::DType::Utf8 => (rows.height as u128).saturating_add(1).saturating_mul(8),
-                dtype => (rows.height as u128)
-                    .saturating_mul(crate::column::capacity::fixed_elem_bytes(dtype) as u128),
-            };
-            acc.saturating_add(bytes)
-        });
-        if convert_bytes > 0 {
-            scope.admit_peak_and_commit(rows.height, convert_bytes, 0, "converted row columns")?;
-        }
-        let mut columns = scope.workspace("converted row columns").vec(rows.width())?;
+        let scope = budget.scope();
+        use crate::materialization::{utf8_buffer_bytes, validity_bytes, vec_bytes};
+        let convert_bytes = rows.names.iter().zip(&rows.columns).fold(
+            vec_bytes::<Column>(rows.width()),
+            |acc, (name, col)| {
+                let target_dtype = self.columns[self.name_to_idx[name]].dtype();
+                if col.dtype() == target_dtype {
+                    return acc;
+                }
+                let val_bytes = match target_dtype {
+                    crate::DType::Utf8 => utf8_buffer_bytes(rows.height, 0),
+                    dtype => crate::column::capacity::fixed_buffer_bytes(dtype, rows.height),
+                };
+                let mask_bytes = if col.has_missing() && !col.validity().has_inline_missing_prefix() {
+                    validity_bytes(rows.height)
+                } else {
+                    0
+                };
+                acc.saturating_add(val_bytes).saturating_add(mask_bytes)
+            },
+        );
+        let mut batch = scope
+            .workspace("converted row columns")
+            .admit_batch(rows.height, convert_bytes)?;
+        let mut columns = batch.take_vec(rows.width(), "converted row columns")?;
         for (name, col) in rows.names.iter().zip(&rows.columns) {
             let dtype = self.columns[self.name_to_idx[name]].dtype();
-            let out = col.convert_for_write(dtype, &mut scope).map_err(|e| e.with_column(name))?;
-            columns.try_push(out, &scope.workspace("converted row columns"))?;
+            let out = col
+                .convert_for_write_in_batch(dtype, &mut batch)
+                .map_err(|e| e.with_column(name))?;
+            columns.push_reserved(out);
         }
+        drop(batch);
         let (columns, owner) = columns.into_parts();
         let mut converted = rows.same_schema(columns, rows.index.clone())?;
         converted.columns_charge = crate::buffer::StorageCharge::owned(owner);
@@ -162,7 +265,7 @@ impl DataFrame {
     /// Returns an error if schemas, dtypes, or index ordering/uniqueness are incompatible,
     /// or if growing the frame exceeds host physical memory.
     pub fn append(&mut self, other: &DataFrame) -> Result<()> {
-        self.append_in_window(other, 0, 0, &mut MemoryBudget::host_default())
+        self.append_in_window(other, 0, 0, &mut MemoryBudget::ephemeral_host())
     }
 
     /// Admit `other` for an in-place append with bounded-window retention bounds

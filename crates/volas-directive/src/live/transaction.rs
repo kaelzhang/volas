@@ -1,8 +1,8 @@
 //! Transactional cache publication (`FrameTransaction`) and atomic public refresh.
 
-use volas_core::MemoryBudget;
+use volas_core::{MemoryBudget, PhysicalRow};
 
-use super::coords::{AbsRow, PhysRow};
+use super::coords::AbsRow;
 use super::publish::CacheChange;
 use super::{LiveFrame, ServiceError};
 
@@ -212,7 +212,7 @@ impl LiveFrame {
             }
             return Ok(InPlaceOutcome::FallbackToTransaction);
         };
-        let last_phys = PhysRow(height - 1);
+        let last_phys = PhysicalRow(height - 1);
         let written = self
             .frame
             .column_mut(pos)
