@@ -53,13 +53,13 @@ pub(crate) fn project_bollinger(
 }
 
 /// Bollinger band projection admitted under `workspace`.
-pub fn boll_band_pass(
+pub(crate) fn boll_band_admitted(
     close: &[f64],
     period: usize,
     times: f64,
     line: BollLine,
     workspace: &volas_core::materialization::AdmittedWorkspace,
-) -> volas_core::Result<Vec<f64>> {
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     kernels::rolling_dispersion_projected(
         close, period, workspace,
         |mean, std, flat, sample| project_bollinger(mean, std, times, line, flat, sample),
@@ -70,11 +70,6 @@ pub fn boll_band_pass(
 #[inline]
 pub fn bbw_value(mean: f64, std: f64) -> f64 {
     volas_numeric::algebra::product_ratio(std, 4.0, mean)
-}
-
-/// An outer band's unsmoothed terms and output.
-pub fn accbands_workset(rows: usize) -> crate::raw::KernelWorkset {
-    crate::raw::KernelWorkset::with_scratch::<f64>(rows, rows)
 }
 
 /// The raw (pre-SMA) Acceleration Band edge for each bar: `high·(1 + 4·(h-l)/(h+l))`
@@ -152,7 +147,7 @@ pub fn accbands_band_pass(
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if high.len() != low.len() { return Ok(Vec::new()); }
-    let mut raw = workspace.alloc_vec::<f64>(high.len(), 0)?;
+    let (mut raw, raw_owner) = workspace.vec::<f64>(high.len())?.into_parts();
     let finite = if within_band {
         accbands_raw::<true>(high, low, upper, &mut raw)
     } else {
@@ -164,9 +159,9 @@ pub fn accbands_band_pass(
         workspace,
     )?;
     drop(raw);
+    drop(raw_owner);
     if !finite {
-        let live = out.capacity() as u128 * 8;
-        let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
+        let spill = workspace.admit_wide_spill()?;
         if volas_numeric::window::try_repair_wide_means(
             &mut out,
             period,
@@ -175,7 +170,7 @@ pub fn accbands_band_pass(
         )
         .is_err()
         {
-            return Err(crate::admission::spill_error(workspace, "accbands recovery"));
+            return Err(workspace.over_budget_for_spill("accbands recovery"));
         }
     }
     Ok(out)
@@ -216,7 +211,7 @@ pub(crate) fn accbands_step_at(
     period: usize, upper: bool, row: usize, get: impl Fn(usize) -> [f64; 2], state: &[f64], next: &mut [f64],
     budget: &volas_numeric::SpillBudget, workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Option<f64>> {
-    let memory = |_| crate::admission::spill_error(workspace, "acceleration band recovery");
+    let memory = |_| workspace.over_budget_for_spill("acceleration band recovery");
     let Some(value) = kernels::sma_step(period, row, |j| {
         let [high, low] = get(j);
         accband_edge::<false>(high, low, upper)

@@ -16,20 +16,8 @@ use crate::series_support::{
     col_to_series, needs_replacement, require_aligned, series_cmp_in, Fill,
 };
 
-pub(crate) fn parse_rank_method(method: &str) -> Option<RankMethod> {
-    Some(match method {
-        "average" => RankMethod::Average,
-        "min" => RankMethod::Min,
-        "max" => RankMethod::Max,
-        "first" => RankMethod::First,
-        "dense" => RankMethod::Dense,
-        _ => return None,
-    })
-}
-
 pub(crate) fn rank_method(method: &str) -> PyResult<RankMethod> {
-    parse_rank_method(method)
-        .ok_or_else(|| crate::errors::val_err(format!("rank: unknown method '{method}'")))
+    RankMethod::from_name(method).map_err(pyerr)
 }
 
 #[pymethods]
@@ -91,7 +79,10 @@ impl<'s, 'a, 'py> ReplacedCells<'s, 'a, 'py> {
     ) -> PyResult<Column> {
         let replacement = self.replacement;
         self.written.get_or_try_init(dtype, || {
-            let cell = budget.transient(|scope| replacement.write_in_budget(dtype, scope))?;
+            let cell = {
+                let mut scope = budget.scope();
+                replacement.write_in_budget(dtype, &mut scope)?
+            };
             budget.charge_persistent(1, cell.allocated_bytes(), "replace write scalar").map_err(pyerr)?;
             Ok(cell)
         }).cloned()

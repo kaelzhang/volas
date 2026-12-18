@@ -306,7 +306,7 @@ impl Rolling {
                 [a, b, c, d]
             }, period, row, current, candidate, workspace, resident)?,
             Rolling::AccelerationBand { period, upper } => {
-                let spill = crate::admission::admit_wide_spill(period, workspace, resident)?;
+                let spill = workspace.admit_wide_spill()?;
                 raw::accbands_step_at(period, upper, row, |j| {
                     let [high, low, ..] = bar(j);
                     [high, low]

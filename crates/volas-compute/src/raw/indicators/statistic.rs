@@ -13,18 +13,17 @@ fn linreg_fit_pass<const BOUNDED: bool>(
     period: usize,
     workspace: &volas_core::materialization::AdmittedWorkspace,
     line: LinregLine,
-) -> volas_core::Result<Vec<f64>> {
-    let mut output = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    let mut output = crate::buf::alloc_filled(workspace, data.len(), f64::NAN)?;
     debug_assert!(period >= crate::LINEAR_REGRESSION_MIN_PERIOD);
     if period > data.len() {
         return Ok(output);
     }
-    let live = output.capacity() as u128 * size_of::<f64>() as u128;
-    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
+    let spill = workspace.admit_wide_spill()?;
     let (mut sum, mut weighted) = (Numerator::default(), Numerator::default());
     let mut nonfinite = 0usize;
     let mut flat = 0usize;
-    for (row, slot) in output.iter_mut().enumerate() {
+    for (row, slot) in output.as_mut_slice().iter_mut().enumerate() {
         weighted.add(sum);
         if row >= period {
             let old = data[row - period];
@@ -45,7 +44,7 @@ fn linreg_fit_pass<const BOUNDED: bool>(
         }
         if row + 1 >= period && nonfinite == 0 {
             *slot = project_regression(&sum, &weighted, period, line, (flat == period).then_some(value), &spill)
-                .map_err(|_| crate::admission::spill_error(workspace, "linear regression recovery"))?;
+                .map_err(|_| workspace.over_budget_for_spill("linear regression recovery"))?;
         }
     }
     Ok(output)
@@ -87,13 +86,13 @@ pub enum LinregLine {
 }
 
 /// Linear regression with prices known bounded when `bounded` is true.
-pub fn linreg_pass_with(
+pub(crate) fn linreg_admitted_with(
     data: &[f64],
     period: usize,
     line: LinregLine,
     bounded: bool,
     workspace: &volas_core::materialization::AdmittedWorkspace,
-) -> volas_core::Result<Vec<f64>> {
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     if bounded {
         linreg_fit_pass::<true>(data, period, workspace, line)
     } else {

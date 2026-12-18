@@ -74,15 +74,6 @@ impl std::fmt::Debug for StagedCellWrites<'_> {
     }
 }
 
-fn directory<T>(
-    count: usize, scope: &mut crate::BudgetScope<'_>, role: &'static str,
-) -> Result<Vec<T>> {
-    let bytes = std::alloc::Layout::array::<T>(count)
-        .map_err(|_| crate::materialization::capacity_overflow(role))?.size() as u128;
-    scope.charge_persistent(count, bytes, role)?;
-    crate::reserve_rows(count, role)
-}
-
 impl DataFrame {
     pub fn stage_cell_writes<'a>(
         &'a mut self, writes: &[CellWrite], budget: &mut MemoryBudget,
@@ -124,16 +115,22 @@ impl DataFrame {
                 });
                 lower_bytes = lower_bytes.saturating_add(target.text_staging_bytes(writes));
             } else {
-                let writes = || group.iter().map(|&(_, i)| &checked.as_slice()[i]);
-                let from = writes().map(|write| {
-                    rows.as_slice()[write.rows.clone()].iter().copied().min().expect("nonempty checked write")
-                }).min().expect("nonempty column group");
-                let missing = writes().any(|write| write.values.has_missing());
+                let from = group
+                    .iter()
+                    .flat_map(|&(_, i)| {
+                        let write = &checked.as_slice()[i];
+                        rows.as_slice()[write.rows.clone()].iter().copied()
+                    })
+                    .min()
+                    .expect("nonempty column group");
+                let missing = group.iter().any(|&(_, i)| checked.as_slice()[i].values.has_missing());
                 let (values, validity) = target.scatter_staging_bytes(from, missing)?;
                 lower_bytes = lower_bytes.saturating_add(values).saturating_add(validity);
             }
         }
-        scope.check_transient(count, lower_bytes, "cell write bytes")?;
+        if lower_bytes > 0 {
+            scope.admit_peak_and_commit(self.height, lower_bytes, 0, "cell write bytes")?;
+        }
         let mut columns = workspace.vec(groups.clone().count())?;
         for group in groups {
             let col = group[0].0;
@@ -164,38 +161,34 @@ impl DataFrame {
         budget: &mut crate::MemoryBudget,
     ) -> Result<std::result::Result<Vec<Column>, E>> {
         let mut scope = budget.scope();
-        let mut plans = directory(self.width(), &mut scope, "frame replacement plans")?;
+        let plan_ws = scope.workspace("frame replacement plans");
+        let mut plans = plan_ws.vec(self.width())?;
         for (pos, col) in self.columns().iter().enumerate() {
             match plan(pos, col)? {
-                Ok(planned) => plans.push(planned.prepare(&mut scope)?),
+                Ok(planned) => plans.try_push(planned.prepare(&mut scope)?, &plan_ws)?,
                 Err(error) => return Ok(Err(error)),
             }
         }
         let mut persistent = 0u128;
         let mut max_scratch = 0u128;
-        for planned in &plans {
-            let op = planned.op();
-            let col_plan = crate::column::ColumnOpPlan::for_columns(
-                std::slice::from_ref(planned.column),
-                op,
-                op.role(),
-            );
-            persistent = persistent.saturating_add(col_plan.persistent_bytes());
-            let scratch = col_plan.peak_bytes().saturating_sub(col_plan.persistent_bytes());
+        for planned in plans.as_slice() {
+            let (out, scratch) = planned.output_and_scratch_bytes();
+            persistent = persistent.saturating_add(out);
             max_scratch = max_scratch.max(scratch);
         }
-        let dir_bytes = (plans.len() as u128).saturating_mul(size_of::<Column>() as u128);
-        scope.check_transient(
-            self.height(),
-            persistent.saturating_add(max_scratch).saturating_add(dir_bytes),
-            "replacement values",
-        )?;
-        let mut columns = directory(plans.len(), &mut scope, "frame replacement columns")?;
-        for planned in plans {
-            columns.push(planned.execute(&mut scope)?);
+        let dir_bytes = (plans.len() as u128).saturating_mul(std::mem::size_of::<Column>() as u128);
+        let peak = persistent.saturating_add(max_scratch).saturating_add(dir_bytes);
+        if peak > 0 {
+            scope.admit_peak_and_commit(self.height(), peak, 0, "replacement values")?;
+        }
+        let col_ws = scope.workspace("frame replacement columns");
+        let mut columns = col_ws.vec(plans.len())?;
+        let (plans_vec, _plans_owner) = plans.into_parts();
+        for planned in plans_vec {
+            columns.try_push(planned.execute(&mut scope)?, &col_ws)?;
         }
         scope.commit();
-        Ok(Ok(columns))
+        Ok(Ok(columns.into_parts().0))
     }
 }
 

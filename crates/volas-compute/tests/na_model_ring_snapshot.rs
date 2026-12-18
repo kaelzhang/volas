@@ -22,11 +22,11 @@ fn position_clock_capture_and_step_preserve_na_nan_and_negative_zero() {
     let budget = MemoryBudget::host_default();
     let ws = budget.workspace("position clock snapshot");
 
-    let full = codec.column(&[&prices6], 0, &mut MemoryBudget::host_default()).unwrap();
+    let full = codec.column(&[&prices6], volas_core::PhysicalRow(0), &mut MemoryBudget::host_default()).unwrap();
     let prefix = codec
         .prepare_capture(CaptureRequest {
-            input: IndicatorInput { columns: &[&prices6], origin: 0 },
-            rows: 0..4,
+            input: IndicatorInput { columns: &[&prices6], origin: volas_core::PhysicalRow(0) },
+            rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(4),
             marks: &[],
             initial: None,
         })
@@ -40,7 +40,7 @@ fn position_clock_capture_and_step_preserve_na_nan_and_negative_zero() {
 
     for row in 4..6 {
         let step = codec
-            .step(&mut state, IndicatorInput { columns: &[&prices6], origin: 0 }, row, &ws)
+            .step(&mut state, IndicatorInput { columns: &[&prices6], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(row), &ws)
             .unwrap();
         let expected = if full.is_valid(row) {
             Scalar::F64(full.get_f64(row))
@@ -72,9 +72,9 @@ fn acceleration_bands_and_sma_keep_compact_state_for_large_periods_on_short_pref
         let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
         let cap = codec
             .prepare_capture(CaptureRequest {
-                input: IndicatorInput { columns: &inputs, origin: 0 },
-                rows: 0..10,
-                marks: &[5],
+                input: IndicatorInput { columns: &inputs, origin: volas_core::PhysicalRow(0) },
+                rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(10),
+                marks: &[volas_core::PhysicalRow(5)],
                 initial: None,
             })
             .unwrap()
@@ -87,7 +87,7 @@ fn acceleration_bands_and_sma_keep_compact_state_for_large_periods_on_short_pref
         let mut state = codec.decode_state(bytes.as_slice(), &ws).unwrap();
         for row in 10..13 {
             let step = codec
-                .step(&mut state, IndicatorInput { columns: &inputs, origin: 0 }, row, &ws)
+                .step(&mut state, IndicatorInput { columns: &inputs, origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(row), &ws)
                 .unwrap();
             assert_eq!(step, IndicatorStep::Value(Scalar::NA(DType::F64)));
         }

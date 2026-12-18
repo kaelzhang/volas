@@ -3,7 +3,8 @@
 use volas_core::{Column, MemoryBudget, ReductionOptions, Result, Validity, VolasError};
 use crate::{Clock, IndicatorOptions};
 
-use crate::missing::{gather_f64_into, KernelClock, KernelRow};
+use crate::coords::{ObsCount, RowSpan, WindowSpan};
+use crate::missing::{KernelClock, KernelRow};
 use crate::window::{WindowMetric, WindowRequest};
 
 use super::{output, run};
@@ -19,7 +20,7 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
     budget: &mut MemoryBudget,
     project: impl Fn([Option<f64>; STATISTICS]) -> [Option<f64>; OUTPUTS],
 ) -> Result<[Column; OUTPUTS]> {
-    crate::resume::params::validate_period(span)?;
+    crate::params::validate_period(span)?;
     let len = inputs[0].len();
     let reductions = ReductionOptions {
         skipna: false,
@@ -37,7 +38,7 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
             let gather = options.window_clock == Clock::Observations && count != len;
             let joint_mask = INPUTS > 1 && !gather && count != len;
             let mask = if joint_mask {
-                let mut valid = crate::column_kernel::AdmittedValidity::new(len, workspace)?;
+                let mut valid = crate::buf::AdmittedValidity::new(len, workspace)?;
                 for row in 0..len {
                     valid.push(rows.row(row) != KernelRow::Gap);
                 }
@@ -50,9 +51,20 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
                 for (column, input) in compact.iter_mut().zip(inputs) {
                     let capacity = if gather { count } else { len };
                     let values = if gather {
-                        let mut tmp = workspace.alloc_vec(capacity, 0)?;
-                        gather_f64_into(input, rows.observations(), &mut tmp);
-                        workspace.adopt_vec(tmp)?
+                        let mut values = workspace.vec(capacity)?;
+                        match rows.observations() {
+                            crate::missing::ObservationRows::Dense(range) => {
+                                for row in range {
+                                    values.try_push(input.get_f64(row), workspace)?;
+                                }
+                            }
+                            crate::missing::ObservationRows::Selected(indices) => {
+                                for &row in indices {
+                                    values.try_push(input.get_f64(row), workspace)?;
+                                }
+                            }
+                        }
+                        values
                     } else {
                         let mut values = workspace.vec(capacity)?;
                         for row in 0..len {
@@ -61,14 +73,14 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
                         }
                         values
                     };
-                    *column = crate::column_kernel::f64_column_from_admitted(values, mask.clone(), workspace)?;
+                    *column = crate::buf::f64_column_from_admitted(values, mask.clone(), workspace)?;
                 }
             }
             let mut results: [Option<Column>; STATISTICS] = std::array::from_fn(|_| None);
             for (slot, (input, metric)) in results.iter_mut().zip(statistics) {
                 let request = WindowRequest::Trailing {
-                    window: span,
-                    min_periods: minimum,
+                    span: WindowSpan::Fixed(RowSpan(span)),
+                    min_periods: ObsCount(minimum),
                     center: false,
                     metric,
                     options: reductions,
@@ -130,8 +142,8 @@ pub(crate) fn statistic(
 ) -> Result<Column> {
     validate_origin(origin, data.len())?;
     let request = WindowRequest::Trailing {
-        window: span,
-        min_periods: span,
+        span: WindowSpan::Fixed(RowSpan(span)),
+        min_periods: ObsCount(span),
         center: false,
         metric: kind,
         options: ReductionOptions {
@@ -213,7 +225,7 @@ pub(crate) fn ppo_dense_column(
     origin: usize,
     budget: &mut MemoryBudget,
 ) -> Result<Option<Column>> {
-    use super::{contiguous_input, contiguous_input_bytes, dense_output};
+    use crate::buf::{admit_f64_vec, contiguous_input, dense_batch_output};
     use crate::missing::is_dense_within_band;
 
     // Scaled KAMA extends the dense PPO pass to finite prices outside the plain band.
@@ -227,18 +239,15 @@ pub(crate) fn ppo_dense_column(
         .checked_add(len)
         .ok_or_else(|| VolasError::Value("PPO range overflows".into()))?;
     let lookback = ppo.lookback();
-    let line_bytes = len as u128 * size_of::<f64>() as u128;
-    let state_bytes = ppo.state_len() as u128 * 2 * size_of::<f64>() as u128;
-    let input_bytes = contiguous_input_bytes(data);
-    let kernel_peak = (2 * line_bytes).max(line_bytes + state_bytes);
-    dense_output(
+    dense_batch_output(
         len,
         lookback,
-        input_bytes + kernel_peak,
         budget,
         |workspace| {
-            let prices = contiguous_input(data, workspace, 0)?;
-            ppo.pass(&prices, origin, fact.is_bounded(), workspace)
+            let prices = contiguous_input(data, workspace)?;
+            let raw = ppo.pass(&prices, origin, fact.is_bounded(), workspace)?;
+            drop(prices);
+            admit_f64_vec(raw, workspace)
         },
     )
     .map(Some)

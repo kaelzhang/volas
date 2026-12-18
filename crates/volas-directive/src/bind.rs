@@ -15,14 +15,16 @@
 //! command it names, with directive-shaped data references kept as data) and [`bind_form`] (lenient on an absent
 //! argument or operand, for `directive_stringify`).
 
+use crate::live::DirectiveError;
 use crate::spec::{
     canon_sub, command_spec, is_command, normalize, CommandSpec, HV_SESSION_MINUTES,
     HV_TRADING_DAYS, MAX_LOOKBACK,
 };
 use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Cst, Form, FormArgs, Node};
 use std::borrow::Cow;
-use volas_core::{Result, VolasError};
 use volas_time::Span;
+
+type Result<T> = std::result::Result<T, DirectiveError>;
 
 /// Lower a concrete syntax tree to a bound AST. A bare [`Node::Name`] is left
 /// unbound — without a frame it cannot be told apart from a column reference; see
@@ -54,24 +56,24 @@ pub(crate) fn bind_node(cst: &Cst) -> Result<BoundNode> {
 fn spec_of(name: &str, sub: Option<&str>) -> Result<CommandSpec> {
     match command_spec(name, sub) {
         Some(spec) => Ok(spec),
-        None if is_command(name) => Err(VolasError::Directive(match sub {
+        None if is_command(name) => Err(DirectiveError::Directive(match sub {
             Some(s) => format!("command \"{name}\" has no sub-command \"{s}\""),
             None => format!("command \"{name}\" requires a sub-command"),
         })),
-        None => Err(VolasError::Directive(format!("unknown command \"{name}\""))),
+        None => Err(DirectiveError::Directive(format!("unknown command \"{name}\""))),
     }
 }
 
 /// `Err` when `name` is given more arguments or operands than its spec has slots.
 fn check_counts(name: &str, spec: &CommandSpec, args: usize, series: usize) -> Result<()> {
     if args > spec.args.len() {
-        return Err(VolasError::Directive(format!(
+        return Err(DirectiveError::Directive(format!(
             "command \"{name}\" accepts at most {} argument(s), got {args}",
             spec.args.len()
         )));
     }
     if series > spec.series.len() {
-        return Err(VolasError::Directive(format!(
+        return Err(DirectiveError::Directive(format!(
             "command \"{name}\" accepts at most {} series operand(s), got {series}",
             spec.series.len()
         )));
@@ -84,7 +86,7 @@ fn bind_arg(name: &str, spec: &CommandSpec, i: usize, s: &str) -> Result<ArgValu
     spec.args[i]
         .bound
         .bind(s)
-        .map_err(|why| VolasError::Directive(format!("{name}: argument #{i} {why}, got '{s}'")))
+        .map_err(|why| DirectiveError::Directive(format!("{name}: argument #{i} {why}, got '{s}'")))
 }
 
 /// Whether an operand slot is filled: an absent slot or an empty name leaves it to the
@@ -120,7 +122,7 @@ pub(crate) fn bind_command_node(
         let value = match args.get(i).and_then(|o| o.as_deref()) {
             Some(s) => bind_arg(name, &spec, i, s)?,
             None => arg.default.value().ok_or_else(|| {
-                VolasError::Directive(format!("{name}: argument #{i} is required"))
+                DirectiveError::Directive(format!("{name}: argument #{i} is required"))
             })?,
         };
         bound.push(value);
@@ -129,7 +131,7 @@ pub(crate) fn bind_command_node(
     if let Some(i) =
         (0..spec.series.len()).find(|&i| spec.series[i].is_empty() && !filled(series, i))
     {
-        return Err(VolasError::Directive(format!(
+        return Err(DirectiveError::Directive(format!(
             "{name}: series argument #{i} is required"
         )));
     }
@@ -170,7 +172,7 @@ pub(crate) fn bind_bare(name: &str) -> Result<Command<Bound>> {
 /// user wrote (a column name is case-sensitive, so `Close` is not `close`).
 pub(crate) fn bind_unowned(name: &str) -> Result<Command<Bound>> {
     if !is_command(&normalize(name)) {
-        return Err(VolasError::Directive(format!(
+        return Err(DirectiveError::Directive(format!(
             "\"{name}\" is neither a column nor a built-in command"
         )));
     }
@@ -243,7 +245,7 @@ pub(crate) fn bind_for_execution<'a>(
 pub(crate) fn finish(node: BoundNode) -> Result<Ast> {
     let lookback = crate::lookback::lookback_node(&node);
     if lookback > MAX_LOOKBACK {
-        return Err(VolasError::Directive(format!(
+        return Err(DirectiveError::Directive(format!(
             "\"{}\" needs a lookback larger than a frame can hold (at most {MAX_LOOKBACK})",
             crate::stringify::stringify_node(&node)
         )));
@@ -257,7 +259,8 @@ pub(crate) fn seal_bound(root: BoundNode) -> Ast {
     Ast::new(root, continuation, resume_rows, resume_inputs)
 }
 
-fn continuation_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
+/// The bound command run by a node, including a bare command name.
+pub(crate) fn as_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
     match node {
         Node::Command(cmd) if cmd.args.slot.is_none() => Some(Cow::Borrowed(cmd)),
         Node::Name(name) if !name.is_empty() => Some(Cow::Owned(bind_bare(name).ok()?)),
@@ -269,7 +272,7 @@ fn keeps_continuation_state(node: &BoundNode, recursive_chain: bool) -> bool {
     if !matches!(node, Node::Command(_) | Node::Name(_)) {
         return false;
     }
-    continuation_command(node).is_some_and(|cmd| {
+    as_command(node).is_some_and(|cmd| {
         // A recursive chain keeps RSV's stochastic window with its other
         // stages, so consumers do not replay the discarded source prefix.
         cmd.args.spec.resume(&cmd.args) != crate::spec::Resume::Recompute
@@ -312,7 +315,7 @@ pub(crate) fn substitute_slots(node: &BoundNode, done: &[&BoundNode]) -> BoundNo
     if let Some(k) = done.iter().position(|d| std::ptr::eq(*d, node)) {
         let command = match node {
             Node::Command(command) => Cow::Borrowed(command),
-            _ => continuation_command(node).expect("a stateful command"),
+            _ => as_command(node).expect("a stateful command"),
         };
         let mut args = command.args.clone();
         args.slot = Some(k);
@@ -351,7 +354,7 @@ fn own_stage_node(nodes: &[&BoundNode], k: usize) -> BoundNode {
             args: c.args.clone(),
             series: c.series.iter().map(|s| substitute_slots(s, &nodes[..k])).collect(),
         }),
-        other => Node::Command(continuation_command(other).expect("a stateful command").into_owned()),
+        other => Node::Command(as_command(other).expect("a stateful command").into_owned()),
     }
 }
 
@@ -388,7 +391,7 @@ pub(crate) fn continuation_for(node: &BoundNode) -> crate::types::Continuation {
             input_span,
         });
     }
-    if let Some(c) = continuation_command(node)
+    if let Some(c) = as_command(node)
         .filter(|c| c.args.spec.resume(&c.args) != crate::spec::Resume::Recompute)
     {
         Continuation::Own(Box::new(c.into_owned()))
@@ -525,7 +528,7 @@ pub fn bind_form(cst: &Cst) -> Result<Form> {
         Node::Name(name) => {
             let canonical = normalize(name);
             if is_command(&canonical) && command_spec(&canonical, None).is_none() {
-                return Err(VolasError::Directive(format!(
+                return Err(DirectiveError::Directive(format!(
                     "command \"{canonical}\" requires a sub-command"
                 )));
             }
@@ -595,7 +598,7 @@ fn bind_cross_args(name: &str, args: &[ArgValue]) -> Result<()> {
 
 fn check_mavp_limits(min_p: &ArgValue, max_p: &ArgValue) -> Result<()> {
     volas_compute::resume::check_mavp_periods(min_p.as_usize(), max_p.as_usize())
-        .map_err(|error| VolasError::Directive(error.detail().into_owned()))
+        .map_err(|error| DirectiveError::Directive(error.detail().into_owned()))
 }
 
 /// `hv`'s rules between its time frame and its annualization inputs (the formula is
@@ -621,7 +624,7 @@ fn check_hv_args(time_frame: &ArgValue, trading_days: &ArgValue, session: &ArgVa
         ),
         _ => return Ok(()),
     };
-    Err(VolasError::Directive(format!("hv: {why}")))
+    Err(DirectiveError::Directive(format!("hv: {why}")))
 }
 
 #[cfg(test)]

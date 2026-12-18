@@ -72,7 +72,7 @@ fn a_fold_that_overflows_changes_nothing() {
     let overflow_bar = bar_i64(1, &["high", "volume"], &[50, 6]);
     assert!(matches!(
         fb.fold_bar(&overflow_bar, 0, &mut budget),
-        Err(VolasError::Overflow(_))
+        Err(volas_time::TimeError::Core(VolasError::Overflow(_)))
     ));
     assert!(fb.bars().unwrap().equals(&seed));
     assert_eq!(fb.last_ts(), Some(0));
@@ -108,7 +108,7 @@ fn a_fold_that_overflows_changes_nothing() {
     let bad_rev = bar_i64(1, &["high", "volume"], &[4, 1]);
     assert!(matches!(
         fb2.fold_bar(&bad_rev, 0, &mut budget),
-        Err(VolasError::Overflow(_))
+        Err(volas_time::TimeError::Core(VolasError::Overflow(_)))
     ));
     assert!(fb2.bars().unwrap().equals(&period));
 
@@ -221,11 +221,11 @@ fn history_and_reduction_errors_leave_the_period_unchanged() {
                     .unwrap_err();
                 if names[0] == "close" {
                     assert!(
-                        matches!(err, VolasError::PrecisionLoss(ref m) if m.contains("close")),
+                        matches!(err, volas_time::TimeError::Core(VolasError::PrecisionLoss(ref m)) if m.contains("close")),
                         "{err}"
                     );
                 } else {
-                    assert!(matches!(err, VolasError::Overflow(_)), "{err}");
+                    assert!(matches!(err, volas_time::TimeError::Core(VolasError::Overflow(_))), "{err}");
                 }
                 assert!(probe.bars().unwrap().equals(&snapshot_bars));
                 assert_eq!(probe.last_ts(), Some(if replace { 1 } else { 0 }));
@@ -274,7 +274,7 @@ fn defer_non_memory_propagates_memory_and_defers_other_errors() {
     let after_f64 = bar_f64(0, &["x"], &[1.0]);
     let mut zero_budget = MemoryBudget::with_cap(Some(0));
     let mem_err = fb_mem.follow(Some(&before), Some(&after_f64), None, &mut zero_budget);
-    assert!(matches!(mem_err, Err(VolasError::Memory(_))), "{mem_err:?}");
+    assert!(matches!(mem_err, Err(volas_time::TimeError::Core(VolasError::Memory(_)))), "{mem_err:?}");
 
     // 2. Non-memory cast failure (e.g. I64 -> Utf8) is deferred: follow succeeds and sets refold_next / replaces open bars.
     let mut fb_defer =
@@ -318,8 +318,8 @@ fn wrong_index_kind_is_rejected_before_row_bounds_or_publication() {
         ).unwrap();
         let committed = budget.committed();
         for row in [0, usize::MAX] {
-            assert!(matches!(forming.fold_bar(&non_datetime, row, &mut budget), Err(VolasError::DType(_))));
-            assert!(matches!(forming.rollover(&non_datetime, row, &mut budget), Err(VolasError::DType(_))));
+            assert!(matches!(forming.fold_bar(&non_datetime, row, &mut budget), Err(volas_time::TimeError::Core(VolasError::DType(_)))));
+            assert!(matches!(forming.rollover(&non_datetime, row, &mut budget), Err(volas_time::TimeError::Core(VolasError::DType(_)))));
         }
         let result = {
             let mut scope = budget.scope();

@@ -268,10 +268,10 @@ fn generated_kst_zero_base_ratio_infinity_matches_every_checkpoint_step() {
     let kst_codec = crate::IndicatorCodec::new(K::Kst, crate::IndicatorOptions::default()).unwrap();
     let mut state = kst_codec.capture(&[&col], 0, 0..45, &ws).unwrap();
     for (row, expected) in full.iter().enumerate().skip(45) {
-        let got = super::unwrap_step(
-            kst_codec.advance_row(&mut state, row, &[Some(close[row])], crate::Clock::Observations, &ws).unwrap(),
-        )
-        .unwrap_or(f64::NAN);
+        let crate::resume::StepOutcome::Value(got) =
+            kst_codec.advance_row(&mut state, row, &[Some(close[row])], crate::Clock::Observations, &ws).unwrap()
+        else { panic!("unexpected rescale decline at row {row}"); };
+        let got = got.unwrap_or(f64::NAN);
         assert_eq!(got.is_nan(), expected.is_nan(), "row {row}");
         if !expected.is_nan() { assert_eq!(got.to_bits(), expected.to_bits(), "row {row}"); }
     }

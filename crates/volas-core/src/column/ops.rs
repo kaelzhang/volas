@@ -193,21 +193,39 @@ impl Column {
     }
 }
 
-impl ArithOp {
-    pub(super) fn float_domain_name(self) -> &'static str {
-        match self {
-            Self::Bin(_) => "arithmetic",
-            Self::Div => "`/`",
-            Self::FloorDiv => "`//`",
-        }
+pub(super) enum ArithmeticMode {
+    Column { zero_divisor: bool },
+    Float64,
+}
+
+pub(super) fn arithmetic_dtype(lhs: DType, rhs: DType, op: ArithOp, mode: ArithmeticMode) -> Option<DType> {
+    let numeric = |d: DType| d.is_numeric() || d == DType::Bool;
+    if !numeric(lhs) || !numeric(rhs) {
+        return None;
     }
+    let zero_divisor = match mode {
+        ArithmeticMode::Column { zero_divisor } => zero_divisor,
+        ArithmeticMode::Float64 => return Some(DType::F64),
+    };
+    if lhs == DType::Bool && rhs == DType::Bool {
+        return match op {
+            ArithOp::Bin(BinOp::Add | BinOp::Mul) => Some(DType::Bool),
+            _ => None,
+        };
+    }
+    let common = crate::numeric::binary_supertype(lhs, rhs);
+    Some(match op {
+        ArithOp::Bin(_) => common,
+        ArithOp::FloorDiv if !zero_divisor && matches!(common, DType::I32 | DType::I64) => common,
+        _ => DType::F64,
+    })
 }
 
 /// Evaluate a scalar arithmetic pair in the float64 domain without allocating a column.
 /// Boolean operands are 0 or 1. A missing operand yields float64 NA. A present
 /// pair uses IEEE values and the same int64 precision gate as column arithmetic.
 pub fn arith_f64(lhs: Scalar, rhs: Scalar, op: ArithOp) -> Result<Scalar> {
-    let dtype = plan::arithmetic_dtype(lhs.dtype(), rhs.dtype(), op, plan::ArithmeticMode::Float64)
+    let dtype = arithmetic_dtype(lhs.dtype(), rhs.dtype(), op, ArithmeticMode::Float64)
         .ok_or_else(|| VolasError::DType("arithmetic requires numeric or Boolean operands".into()))?;
     if matches!(lhs, Scalar::NA(_)) || matches!(rhs, Scalar::NA(_)) {
         return Ok(Scalar::NA(dtype));
@@ -243,7 +261,13 @@ pub(super) fn float_floordiv_slice(a: &[f64], b: &[f64]) -> Result<Vec<f64>> {
     if a.len() < BLOCK {
         return float_output(a, b, float_floordiv);
     }
-    let mut out = crate::repeat_rows(0.0, a.len(), "floordiv values")?;
+    let budget = MemoryBudget::ephemeral_host();
+    let ws = budget.workspace("floordiv values");
+    let mut out_buf = ws.vec::<f64>(a.len())?;
+    for _ in 0..a.len() {
+        out_buf.try_push(0.0, &ws)?;
+    }
+    let out = out_buf.as_mut_slice();
     for ((xs, ys), floors) in a.chunks(BLOCK).zip(b.chunks(BLOCK)).zip(out.chunks_mut(BLOCK)) {
         let mut boundary = false;
         for ((&x, &y), floor) in xs.iter().zip(ys).zip(&mut *floors) {
@@ -257,7 +281,7 @@ pub(super) fn float_floordiv_slice(a: &[f64], b: &[f64]) -> Result<Vec<f64>> {
             repair_float_floordiv(xs, ys, floors);
         }
     }
-    Ok(out)
+    Ok(out_buf.into_parts().0)
 }
 
 #[cold]
@@ -406,32 +430,96 @@ impl<'a> BitwisePair<'a> {
         })
     }
 
+    pub(super) fn result_dtype(&self) -> DType {
+        match self {
+            Self::Bool(_, _) => DType::Bool,
+            Self::I32(_, _) => DType::I32,
+            Self::I64(_, _) | Self::I32I64(_, _) | Self::I64I32(_, _) => DType::I64,
+        }
+    }
+
     /// Apply a checked bitwise operation inside its admitted output plan.
     pub(super) fn apply(self, op: BoolOp, rows: usize, scalar: bool) -> Result<Column> {
         match self {
-            Self::Bool(l, r) => Column::try_bool_from_options(bitwise_cells(l, r, rows, scalar, move |a, b| {
-                kleene(a, b, op)
-            })),
-            Self::I32(l, r) => i32_bitwise_column(rows, bitwise_cells(l, r, rows, scalar, move |a, b| {
-                integer_bitwise(op, a, b)
-            })),
-            Self::I64(l, r) => Column::try_i64_from_options(bitwise_cells(l, r, rows, scalar, move |a, b| {
-                integer_bitwise(op, a, b)
-            })),
-            Self::I32I64(l, r) => Column::try_i64_from_options(bitwise_cells(l, Some(r), rows, scalar, move |a, b| {
-                integer_bitwise(op, a.map(i64::from), b)
-            })),
-            Self::I64I32(l, r) => Column::try_i64_from_options(bitwise_cells(l, Some(r), rows, scalar, move |a, b| {
-                integer_bitwise(op, a, b.map(i64::from))
-            })),
+            Self::Bool(l, r) => {
+                let cell = |i: usize| {
+                    let j = if scalar { 0 } else { i };
+                    kleene(l.cell(i), r.as_ref().and_then(|right| right.cell(j)), op)
+                };
+                let values = stats::collect_rows((0..rows).map(|i| cell(i).unwrap_or(false)))?;
+                let valid = if !l.valid.has_nulls() && r.as_ref().is_some_and(|right| !right.valid.has_nulls()) {
+                    Validity::dense()
+                } else {
+                    Validity::from_valid_iter(rows, (0..rows).map(|i| cell(i).is_some()))?
+                };
+                Ok(Column::bool_masked(values, valid))
+            }
+            Self::I32(l, r) => int_bitwise_column(
+                rows,
+                l.valid,
+                r.as_ref().map(|x| x.valid),
+                scalar,
+                bitwise_cells(l, r, rows, scalar, move |a, b| integer_bitwise(op, a, b)),
+                Column::i32_masked,
+            ),
+            Self::I64(l, r) => int_bitwise_column(
+                rows,
+                l.valid,
+                r.as_ref().map(|x| x.valid),
+                scalar,
+                bitwise_cells(l, r, rows, scalar, move |a, b| integer_bitwise(op, a, b)),
+                Column::i64_masked,
+            ),
+            Self::I32I64(l, r) => int_bitwise_column(
+                rows,
+                l.valid,
+                Some(r.valid),
+                scalar,
+                bitwise_cells(l, Some(r), rows, scalar, move |a, b| integer_bitwise(op, a.map(i64::from), b)),
+                Column::i64_masked,
+            ),
+            Self::I64I32(l, r) => int_bitwise_column(
+                rows,
+                l.valid,
+                Some(r.valid),
+                scalar,
+                bitwise_cells(l, Some(r), rows, scalar, move |a, b| integer_bitwise(op, a, b.map(i64::from))),
+                Column::i64_masked,
+            ),
         }
     }
+}
+
+fn int_bitwise_column<T: Default>(
+    rows: usize,
+    left_valid: &Validity,
+    right_valid: Option<&Validity>,
+    scalar: bool,
+    cells: impl ExactSizeIterator<Item = Option<T>>,
+    build: fn(Vec<T>, Validity) -> Column,
+) -> Result<Column> {
+    let values = stats::collect_rows(cells.map(Option::unwrap_or_default))?;
+    let valid = match right_valid {
+        None => Validity::missing_prefix(rows, rows),
+        Some(rv) if !left_valid.has_nulls() && !rv.has_nulls() => Validity::dense(),
+        Some(rv) if scalar => {
+            if rv.is_valid(0) {
+                left_valid.clone()
+            } else {
+                Validity::missing_prefix(rows, rows)
+            }
+        }
+        Some(rv) if !rv.has_nulls() => left_valid.clone(),
+        Some(rv) if !left_valid.has_nulls() => rv.clone(),
+        Some(rv) => left_valid.and(rv)?,
+    };
+    Ok(build(values, valid))
 }
 
 fn bitwise_cells<'a, L: Copy + 'a, R: Copy + 'a, T: 'a>(
     left: BitwiseSlice<'a, L>, right: Option<BitwiseSlice<'a, R>>, rows: usize, scalar: bool,
     apply: impl Fn(Option<L>, Option<R>) -> Option<T> + 'a,
-) -> impl Iterator<Item = Option<T>> + 'a {
+) -> impl ExactSizeIterator<Item = Option<T>> + 'a {
     (0..rows).map(move |i| {
         let j = if scalar { 0 } else { i };
         apply(left.cell(i), right.as_ref().and_then(|right| right.cell(j)))
@@ -448,18 +536,6 @@ where
         BoolOp::Or => a | b,
         BoolOp::Xor => a ^ b,
     })
-}
-
-/// Collect narrow integer values and their presence flags in one pass.
-fn i32_bitwise_column(rows: usize, cells: impl Iterator<Item = Option<i32>>) -> Result<Column> {
-    let mut values = crate::reserve_rows(rows, "column values")?;
-    let mut present = crate::reserve_rows(rows, "column validity")?;
-    for cell in cells {
-        present.push(cell.is_some());
-        values.push(cell.unwrap_or_default());
-    }
-    let valid = Validity::from_valid_iter(rows, present)?;
-    Ok(Column::i32_masked(values, valid))
 }
 
 impl Column {
@@ -503,8 +579,8 @@ impl Column {
         let (left, right) = (pair.left, pair.right);
         left.require_numeric()?;
         right.require_numeric()?;
-        let mode = plan::ArithmeticMode::Column { zero_divisor };
-        let dtype = plan::arithmetic_dtype(left.dtype(), right.dtype(), op, mode)
+        let mode = ArithmeticMode::Column { zero_divisor };
+        let dtype = arithmetic_dtype(left.dtype(), right.dtype(), op, mode)
             .ok_or_else(|| VolasError::DType("arithmetic operator is unsupported for two Boolean operands".into()))?;
         if matches!(rhs, Operand::Cell { cell, .. } if !cell.is_valid_in_bounds(0)) {
             return Column::na_of(dtype, self.len());
@@ -541,11 +617,8 @@ impl Column {
         };
         let av = &self.validity;
         let n = a.len();
-        let plan = ColumnOpPlan::for_fixed_output(DType::Bool, n, false, "comparison result");
-        self.admitted_plan(plan, &mut MemoryBudget::host_default(), |_| {
-            let values = stats::collect_rows((0..n).map(|i| av.is_valid_in_bounds(i) && op.matches(a.get(i).cmp(target))))?;
-            Column::bool_with(values, av.clone())
-        })
+        let values = stats::collect_rows((0..n).map(|i| av.is_valid_in_bounds(i) && op.matches(a.get(i).cmp(target))))?;
+        Column::bool_with(values, av.clone())
     }
 
     /// The exact order of `self[i]` against `other[i]` for every row. `None` covers
@@ -702,15 +775,18 @@ impl Column {
     /// Complement a checked boolean or integer column, carrying its validity.
     pub(super) fn not_kernel(operand: BitwiseOperand<'_>) -> Result<Column> {
         match operand {
-            BitwiseOperand::Bool(v) => Column::try_bool_from_options(
-                (0..v.values.len()).map(|i| v.cell(i).map(|cell| !cell)),
-            ),
-            BitwiseOperand::I32(v) => i32_bitwise_column(
-                v.values.len(), (0..v.values.len()).map(|i| v.cell(i).map(|cell| !cell)),
-            ),
-            BitwiseOperand::I64(v) => Column::try_i64_from_options(
-                (0..v.values.len()).map(|i| v.cell(i).map(|cell| !cell)),
-            ),
+            BitwiseOperand::Bool(v) => {
+                let values = stats::collect_rows((0..v.values.len()).map(|i| v.valid.is_valid_in_bounds(i) && !v.values[i]))?;
+                Ok(Column::bool_masked(values, v.valid.clone()))
+            }
+            BitwiseOperand::I32(v) => {
+                let values = stats::collect_rows((0..v.values.len()).map(|i| if v.valid.is_valid_in_bounds(i) { !v.values[i] } else { 0 }))?;
+                Ok(Column::i32_masked(values, v.valid.clone()))
+            }
+            BitwiseOperand::I64(v) => {
+                let values = stats::collect_rows((0..v.values.len()).map(|i| if v.valid.is_valid_in_bounds(i) { !v.values[i] } else { 0 }))?;
+                Ok(Column::i64_masked(values, v.valid.clone()))
+            }
         }
     }
 

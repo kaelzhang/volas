@@ -30,7 +30,12 @@ fn check_oracle(name: &str, kernel: K, inputs: &[Vec<f64>], expected: &[Option<f
     let codec = IndicatorCodec::new(kernel, opt).unwrap();
     let ws = workspace(8 << 20);
     let n = expected.len();
-    let pass = codec.capture_pass(&refs, 0, 0..n, &[], &ws).unwrap();
+    let pass = codec.prepare_capture(volas_compute::CaptureRequest {
+        input: volas_compute::IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) },
+        rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(n),
+        marks: &[],
+        initial: None,
+    }).unwrap().capture(&ws).unwrap();
     for (row, &want) in expected.iter().enumerate() {
         let got = pass.values.is_valid(row).then(|| pass.values.get_f64(row));
         assert_row_eq(name, "batch", row, got, want);
@@ -337,7 +342,12 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
                 ("ht_trendmode", HilbertLine::TrendMode),
             ] {
                 let codec = IndicatorCodec::new(K::Hilbert { line, second: false }, opt).unwrap();
-                let pass = codec.capture_pass(&[&col], 0, 0..data.len(), &[], &ws).unwrap();
+                let pass = codec.prepare_capture(volas_compute::CaptureRequest {
+                    input: volas_compute::IndicatorInput { columns: &[&col], origin: volas_core::PhysicalRow(0) },
+                    rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(data.len()),
+                    marks: &[],
+                    initial: None,
+                }).unwrap().capture(&ws).unwrap();
                 let lookback = if matches!(line, HilbertLine::DcPeriod) { 32 } else { 63 };
                 for row in pos.max(lookback)..data.len() {
                     assert!(

@@ -7,8 +7,6 @@ use volas_compute::{IndicatorCodec, IndicatorKernel};
 use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
 use volas_core::Column;
 use volas_compute::{Clock, IndicatorOptions};
-#[cfg(volas_test_work)]
-use volas_numeric::exact::work::measure_work;
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
     let cap = u64::try_from(bytes).ok();
@@ -116,7 +114,7 @@ fn directional_resume_is_bit_identical_to_full() {
             vec![&high, &low, &close]
         };
         let mut budget = MemoryBudget::with_cap(None);
-        let full = codec.column(&inputs, 0, &mut budget).expect(name);
+        let full = codec.column(&inputs, volas_core::PhysicalRow(0), &mut budget).expect(name);
         for &from in &[41usize, 45, 60, 90, 119] {
             let tail = resume_tail(&codec, &inputs, from, &ws);
             assert_bits_col(&tail, &full, from, &format!("{name} from={from}"));
@@ -194,7 +192,7 @@ fn adxr_batch_resume_moves_a_single_window() {
 
     let mut budget = MemoryBudget::with_cap(None);
     let full = codec
-        .column(&[&close, &close, &close], 0, &mut budget)
+        .column(&[&close, &close, &close], volas_core::PhysicalRow(0), &mut budget)
         .expect("full");
 
     let captured = codec
@@ -206,21 +204,18 @@ fn adxr_batch_resume_moves_a_single_window() {
         .expect("write words");
 
     let mut state = codec.restore(&initial, &budget.workspace("indicator checkpoint")).expect("decode");
-    let (batch, _) = measure_work(4 * (N - START + W), || {
-        let mut out = Vec::with_capacity(N - START);
-        for (offset, &val) in close_v[START..N].iter().enumerate() {
-            let row = START + offset;
-            let v = Some(val);
-            let StepOutcome::Value(got) = codec
-                .advance_row(&mut state, row, &[v, v, v], Clock::Observations, &ws)
-                .expect("advance_row")
-            else {
-                panic!("unexpected rescale decline at row {row}");
-            };
-            out.push(got);
-        }
-        out
-    });
+    let mut batch = Vec::with_capacity(N - START);
+    for (offset, &val) in close_v[START..N].iter().enumerate() {
+        let row = START + offset;
+        let v = Some(val);
+        let StepOutcome::Value(got) = codec
+            .advance_row(&mut state, row, &[v, v, v], Clock::Observations, &ws)
+            .expect("advance_row")
+        else {
+            panic!("unexpected rescale decline at row {row}");
+        };
+        batch.push(got);
+    }
 
     // Cross-check every row against a fresh restore + advance_row and full column.
     let mut prev_words = initial;

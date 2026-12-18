@@ -1,12 +1,10 @@
 //! Sparse signed binary integers for exact rolling sums across extended exponents.
 
-use crate::SpillExhausted;
+use crate::{SpillBudget, SpillExhausted, SpillVec};
 use std::mem::size_of;
 use std::ops::Range;
 
 use crate::wide::Wide;
-
-use super::super::charge;
 
 const DEPTH: usize = 58;
 const START: i64 = -(1_i64 << (DEPTH - 1));
@@ -45,14 +43,6 @@ enum Node {
     Limb(u64),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
-pub(super) struct Record {
-    pub first: i64,
-    pub len: u64,
-    pub bits: u64,
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct SparseCursor {
     root: Link,
@@ -67,29 +57,24 @@ impl Default for SparseCursor {
     }
 }
 
-#[derive(Default)]
-pub(super) struct SparseSum {
-    arena: Vec<Node>,
+pub(super) struct SparseSum<'a> {
+    arena: SpillVec<'a, Node>,
     cursor: SparseCursor,
     active: bool,
 }
 
-impl SparseSum {
+impl<'a> SparseSum<'a> {
+    pub(super) fn try_with_bytes(bytes: usize, budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
+        let arena = SpillVec::try_with_capacity(bytes / size_of::<Node>(), budget)?;
+        Ok(Self { arena, cursor: SparseCursor::default(), active: false })
+    }
+
     pub(super) fn max_bytes(window: usize) -> Option<usize> {
         node_limit(window)?.checked_mul(size_of::<Node>())
     }
 
     pub(super) fn capacity_bytes(&self) -> usize {
         self.arena.capacity() * size_of::<Node>()
-    }
-
-    pub(super) fn try_reserve_bytes(&mut self, bytes: usize) -> Result<(), SpillExhausted> {
-        self.arena.try_reserve_exact(bytes / size_of::<Node>()).map_err(|_| SpillExhausted)
-    }
-
-    #[cfg(test)]
-    pub(super) fn node_usage(&self) -> (usize, usize) {
-        (self.cursor.live, self.arena.capacity())
     }
 
     pub(super) fn is_active(&self) -> bool {
@@ -121,7 +106,7 @@ impl SparseSum {
     fn write(&mut self, index: usize, node: Node) {
         if index == self.arena.len() {
             debug_assert!(index < self.arena.capacity());
-            self.arena.push(Node::Limb(0));
+            self.arena.push_reserved(Node::Limb(0));
         }
         self.arena[index] = node;
     }
@@ -162,7 +147,6 @@ impl SparseSum {
 
     fn get(&self, mut link: Link, mut low: i64, mut high: i64, index: i64) -> u64 {
         loop {
-            charge(1);
             if let Some(bits) = link.value() {
                 return bits;
             }
@@ -189,7 +173,6 @@ impl SparseSum {
 
     fn replace(&mut self, link: Link, bounds: Range<i64>, range: &Range<i64>, bits: u64) -> Link {
         let Range { start: low, end: high } = bounds;
-        charge(1);
         if range.start >= high || range.end <= low {
             return link;
         }
@@ -241,7 +224,6 @@ impl SparseSum {
     fn find(
         &self, link: Link, low: i64, high: i64, range: &Range<i64>, skip: u64, reverse: bool,
     ) -> Option<i64> {
-        charge(1);
         if range.start >= high || range.end <= low || link.value() == Some(skip) {
             return None;
         }
@@ -342,45 +324,5 @@ impl SparseSum {
         let up = rem > den || (rem == den && (quo & 1 != 0 || has_tail()));
         let rounded = (quo + u128::from(up)) as f64;
         Wide::new(if sign == 0 { rounded } else { -rounded }, bit)
-    }
-
-    /// Visit nonzero records in position order, merging adjacent all-one limbs.
-    /// The high sign run of a negative integer reaches the implicit boundary.
-    #[cfg(test)]
-    pub(super) fn records(&self, mut emit: impl FnMut(Record)) {
-        let mut pending: Option<Record> = None;
-        self.walk(self.cursor.root, START, END, &mut |record| {
-            if let Some(last) = pending.as_mut() {
-                if last.bits == u64::MAX && record.bits == u64::MAX
-                    && last.first + last.len as i64 == record.first
-                {
-                    last.len += record.len;
-                    return;
-                }
-            }
-            if let Some(last) = pending.replace(record) {
-                emit(last);
-            }
-        });
-        if let Some(last) = pending {
-            emit(last);
-        }
-    }
-
-    #[cfg(test)]
-    fn walk(&self, link: Link, low: i64, high: i64, emit: &mut impl FnMut(Record)) {
-        charge(1);
-        match link {
-            Link::Zero => {}
-            Link::Ones => emit(Record { first: low, len: (high - low) as u64, bits: u64::MAX }),
-            Link::Node(index) => match self.arena[index] {
-                Node::Branch([left, right]) => {
-                    let middle = low + (high - low) / 2;
-                    self.walk(left, low, middle, emit);
-                    self.walk(right, middle, high, emit);
-                }
-                Node::Limb(bits) => emit(Record { first: low, len: 1, bits }),
-            },
-        }
     }
 }

@@ -12,7 +12,9 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyType;
 use volas_core::VolasError;
-use volas_directive::live::{LiveConflict, ServiceError};
+use volas_directive::live::{BoundRejection, LiveConflict, ServiceError};
+use volas_directive::DirectiveError;
+use volas_io::IoError;
 use volas_time::TimeError;
 
 struct ErrorClasses {
@@ -30,6 +32,8 @@ static ERROR_CLASSES: PyOnceLock<ErrorClasses> = PyOnceLock::new();
 impl ErrorClasses {
     fn get(py: Python<'_>) -> PyResult<&'static Self> {
         ERROR_CLASSES.get_or_try_init(py, || {
+            #[cfg(test)]
+            crate::ensure_test_volas_rs(py)?;
             let module = py.import("volas.errors")?;
             let load = |name: &str| -> PyResult<Py<PyType>> {
                 Ok(module.getattr(name)?.cast_into::<PyType>()?.unbind())
@@ -67,22 +71,45 @@ pub(crate) fn pyerr(error: VolasError) -> PyErr {
         VolasError::Overflow(m) => raise(|c| &c.out_of_bounds, m),
         VolasError::PrecisionLoss(m) => raise(|c| &c.precision_loss, m),
         VolasError::InvalidCastValue(m) => raise(|c| &c.invalid_cast_value, m),
-        VolasError::Directive(m) => raise(|c| &c.directive_value, m),
-        VolasError::Parse(m) => raise(|c| &c.directive_syntax, m),
-        VolasError::Memory(m) => PyMemoryError::new_err(m),
+        VolasError::Memory(failure) => PyMemoryError::new_err(failure.message),
         VolasError::Index(m) => PyIndexError::new_err(m),
         VolasError::Shape(m) => PyValueError::new_err(m),
         VolasError::Value(m) => PyValueError::new_err(m),
-        VolasError::DuplicateIndexLabel { .. } => PyValueError::new_err(error.to_string()),
+        VolasError::DuplicateIndexLabel { .. } => PyValueError::new_err(error.detail().into_owned()),
+    }
+}
+
+/// Map a [`DirectiveError`] to `DirectiveSyntaxError` or `DirectiveValueError`.
+pub(crate) fn directive_pyerr(error: DirectiveError) -> PyErr {
+    match error {
+        DirectiveError::Parse(m) => raise(|c| &c.directive_syntax, m),
+        DirectiveError::Directive(m) => raise(|c| &c.directive_value, m),
+    }
+}
+
+/// Map an [`IoError`] to a core Python error or `OSError(errno, strerror, filename)`.
+pub(crate) fn io_pyerr(error: IoError) -> PyErr {
+    match error {
+        IoError::Core(error) => pyerr(error),
         // `OSError(errno, strerror, filename)`: Python picks the subclass the error
         // number names (`FileNotFoundError`, `PermissionError`, `IsADirectoryError`, …).
-        VolasError::Io(failure) => PyOSError::new_err((failure.errno, failure.message, failure.path)),
+        IoError::Io { path, source } => {
+            let message = match source.raw_os_error() {
+                Some(code) => source.to_string().trim_end_matches(&format!(" (os error {code})")).to_string(),
+                None => source.to_string(),
+            };
+            PyOSError::new_err((
+                source.raw_os_error(),
+                message,
+                path.map(|p| p.display().to_string()).unwrap_or_default(),
+            ))
+        }
     }
 }
 
 /// Construct a `DirectiveValueError` directly for directive binding/option checks.
 pub(crate) fn directive_value_err(message: impl Into<String>) -> PyErr {
-    pyerr(VolasError::Directive(message.into()))
+    raise(|c| &c.directive_value, message.into())
 }
 
 /// Construct a `VolasError::Value` mapped through [`pyerr`].
@@ -100,9 +127,9 @@ pub(crate) fn overflow_err(message: impl Into<String>) -> PyErr {
     pyerr(VolasError::Overflow(message.into()))
 }
 
-/// Construct a `VolasError::Memory` mapped through [`pyerr`].
+/// Construct a Python `MemoryError`.
 pub(crate) fn memory_err(message: impl Into<String>) -> PyErr {
-    pyerr(VolasError::Memory(message.into()))
+    PyMemoryError::new_err(message.into())
 }
 
 /// Explicit Python-protocol `TypeError` for non-domain argument/protocol errors
@@ -140,11 +167,25 @@ fn quoted_list(names: &[String]) -> String {
     names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ")
 }
 
+pub(crate) fn format_bound_rejection(rejection: BoundRejection) -> PyErr {
+    let message = rejection.to_string();
+    let hint = if rejection.is_declared {
+        format!("Use df['{}'].", rejection.canonical)
+    } else {
+        format!(
+            "Use DataFrame(data, window={}, max_lookback=[..., '{}']) and read df['{}'].",
+            rejection.window, rejection.text, rejection.canonical
+        )
+    };
+    val_err(format!("{message} {hint}"))
+}
+
 pub(crate) fn service_pyerr(error: ServiceError) -> PyErr {
     match error {
         ServiceError::Core(error) => pyerr(error),
+        ServiceError::Directive(error) => directive_pyerr(error),
         ServiceError::Time(error) => time_pyerr(error),
-        ServiceError::Bound(rejection) => crate::frame_bounded::format_bound_rejection(rejection),
+        ServiceError::Bound(rejection) => format_bound_rejection(rejection),
         ServiceError::MissingInput { column } => directive_value_err(format!("column {column:?} not found")),
         ServiceError::Continuation(_) => val_err(format!("invalid volas pickle: {error}")),
         ServiceError::Conflict(ref conflict) => {
@@ -158,6 +199,11 @@ pub(crate) fn service_pyerr(error: ServiceError) -> PyErr {
                 }
                 LiveConflict::AppendIncludesCachedDirectiveColumns { .. } => format!("{lead}."),
                 LiveConflict::RetainedLabel { .. } => format!("{lead} (max_lookback)"),
+                LiveConflict::StaleComputed { columns, cause } => format!(
+                    "frame has stale computed (directive) columns after {cause}: {columns:?}; \
+                     call fulfill() before a bulk or positional read or write, or remove a failing \
+                     column with drop(axis=1)"
+                ),
             })
         }
     }
@@ -169,6 +215,9 @@ pub(crate) fn time_pyerr(error: TimeError) -> PyErr {
         TimeError::MissingOverrideColumn { .. } => val_err(format!("cumulators: {error}")),
         TimeError::LabelOffGrid { interval, .. } => {
             val_err(format!("{error}; use df.cumulate('{}')", interval.label()))
+        }
+        TimeError::CoarsenIncompatible { .. } | TimeError::InvalidFormingBar(_) => {
+            val_err(error.to_string())
         }
     }
 }

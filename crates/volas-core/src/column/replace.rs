@@ -63,20 +63,11 @@ fn replacement_payload(
 }
 
 impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
-    /// The planned operation; nothing is stored when no row matches.
-    pub fn op(&self) -> ColumnOp {
-        let missing = self.value.as_ref().is_some_and(|cell| !cell.is_valid(0));
-        ColumnOp::Replace { matched: self.matched, payload: self.payload, missing }
-    }
-
     /// Replace after admitting the rewritten column against `budget`; a refused
     /// plan allocates nothing.
     pub fn run_in_budget(self, budget: &mut MemoryBudget) -> Result<Column> {
         let mut scope = budget.scope();
         let planned = self.prepare(&mut scope)?;
-        let op = planned.op();
-        let peak = ColumnOpPlan::for_columns(std::slice::from_ref(planned.column), op, op.role()).peak_bytes();
-        scope.check_transient(planned.column.len(), peak, op.role())?;
         let out = planned.execute(&mut scope)?;
         scope.commit();
         Ok(out)
@@ -98,12 +89,129 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
         Ok(self)
     }
 
+    pub(crate) fn output_and_scratch_bytes(&self) -> (u128, u128) {
+        let Some(cell) = &self.value else {
+            return (0, 0);
+        };
+        let n = self.column.len();
+        if let ColumnValues::Str(_) = &self.column.data {
+            let cell_valid = cell.validity.is_valid(0);
+            let mut has_missing = false;
+            let mut has_present = false;
+            for i in 0..n {
+                let valid = if (self.hit)(i) {
+                    cell_valid
+                } else {
+                    self.column.is_valid_in_bounds(i)
+                };
+                if valid {
+                    has_present = true;
+                } else {
+                    has_missing = true;
+                }
+            }
+            let all_missing = has_missing && !has_present;
+            let persistent = super::selection::admitted_peak_bytes(
+                DType::Utf8,
+                n,
+                has_missing,
+                all_missing,
+                self.payload,
+            );
+            (persistent, 0)
+        } else {
+            let positions_bytes =
+                (self.matched as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
+            let will_have_missing = self.column.has_missing() || !cell.is_valid_in_bounds(0);
+            let persistent = super::selection::admitted_peak_bytes(
+                self.column.dtype(),
+                n,
+                will_have_missing,
+                false,
+                self.payload,
+            );
+            (persistent, positions_bytes)
+        }
+    }
+
     /// The write, funded on `budget`: the matched rows in one exactly sized
     /// buffer, then one copy-on-write scatter of the cell.
     pub(crate) fn execute(self, budget: &mut MemoryBudget) -> Result<Column> {
         let Some(cell) = self.value else { return Ok(self.column.clone()) };
         let mut scope = budget.scope();
+        if let ColumnValues::Str(src) = &self.column.data {
+            let n = self.column.len();
+            let cell_valid = cell.validity.is_valid(0);
+            let cell_text = match &cell.data {
+                ColumnValues::Str(s) if cell_valid => s.get(0),
+                _ => "",
+            };
+            let mut has_missing = false;
+            let mut has_present = false;
+            for i in 0..n {
+                let valid = if (self.hit)(i) { cell_valid } else { self.column.is_valid_in_bounds(i) };
+                if valid { has_present = true; } else { has_missing = true; }
+            }
+            let all_missing = has_missing && !has_present;
+            let peak = super::selection::admitted_peak_bytes(
+                DType::Utf8,
+                n,
+                has_missing,
+                all_missing,
+                self.payload,
+            );
+            let workspace = scope.workspace("replacement string bytes");
+            drop(workspace.reserve(n, peak)?);
+            let payload = usize::try_from(self.payload)
+                .map_err(|_| crate::materialization::capacity_overflow("replacement string bytes"))?;
+            let off_ws = workspace.with_role("string offsets");
+            let off_cap = n.checked_add(1)
+                .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+            let mut offsets = off_ws.vec::<i64>(off_cap)?;
+            offsets.try_push(0, &off_ws)?;
+            let mut data = workspace.vec::<u8>(payload)?;
+            for i in 0..n {
+                let (valid, text) = if (self.hit)(i) {
+                    (cell_valid, cell_text)
+                } else if self.column.is_valid_in_bounds(i) {
+                    (true, src.get(i))
+                } else {
+                    (false, "")
+                };
+                if valid {
+                    data.try_extend_from_slice(text.as_bytes(), &workspace)?;
+                }
+                let end = i64::try_from(data.len())
+                    .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
+                offsets.try_push(end, &off_ws)?;
+            }
+            let validity = if all_missing {
+                Validity::missing_prefix(n, n)
+            } else if has_missing {
+                Validity::from_flags_in(
+                    (0..n).map(|i| if (self.hit)(i) { cell_valid } else { self.column.is_valid_in_bounds(i) }),
+                    false,
+                    &mut scope,
+                )?
+            } else {
+                Validity::dense()
+            };
+            let strings = StrBuffer::from_admitted_parts(offsets, data, &workspace)?;
+            let out = Column::from_str_buffer(strings, validity)?;
+            scope.commit();
+            return Ok(out);
+        }
         let workspace = scope.workspace("replacement positions");
+        let positions_bytes = (self.matched as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
+        let will_have_missing = self.column.has_missing() || !cell.is_valid_in_bounds(0);
+        let col_peak = super::selection::admitted_peak_bytes(
+            self.column.dtype(),
+            self.column.len(),
+            will_have_missing,
+            false,
+            self.payload,
+        );
+        drop(workspace.reserve(self.matched, positions_bytes.saturating_add(col_peak))?);
         let mut positions = workspace.vec::<usize>(self.matched)?;
         for i in 0..self.column.len() {
             if (self.hit)(i) {

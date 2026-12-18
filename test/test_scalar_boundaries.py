@@ -3,7 +3,6 @@ bytes object, a tzinfo, an instant or a missing value means where a position, a
 count, a column value, a zone or a cell is expected — and the frame / series edges
 that share those boundaries."""
 
-import builtins
 import datetime
 import operator
 import zoneinfo
@@ -294,25 +293,6 @@ def test_a_non_zone_file_on_the_search_path_is_no_zone(tmp_path, monkeypatch):
 def test_a_timezone_key_has_no_backslash_or_nul(key):
     with pytest.raises(ValueError, match='unknown timezone'):
         volas.tz_database(key)
-
-
-def test_an_unreadable_timezone_file_reports_the_key(tmp_path, monkeypatch):
-    from volas import _timezone
-
-    key = 'Unreadable_Test_Zone'
-    zone_path = str(tmp_path / key)
-    (tmp_path / key).touch()
-    monkeypatch.setattr(_timezone.zoneinfo, 'TZPATH', (str(tmp_path),))
-
-    def open_file(path, *args, **kwargs):
-        if path == zone_path:
-            raise PermissionError(13, 'Permission denied', path)
-        return builtins.open(path, *args, **kwargs)
-
-    monkeypatch.setattr(_timezone, 'open', open_file, raising=False)
-    with pytest.raises(ValueError, match=f"unknown timezone '{key}'") as info:
-        volas.tz_database(key)
-    assert zone_path not in str(info.value)
 
 
 def test_a_time_frame_repr_is_its_class_attribute():

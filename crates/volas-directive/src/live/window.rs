@@ -5,10 +5,11 @@
 use volas_compute::IndicatorOptions;
 use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
 
+use super::coords::PhysRow;
 use super::history::History;
 use super::{
     BoundRejection, BoundRejectionKind, BoundedError, DeclarableConflict,
-    DeclarableConflictKind, LiveFrame, ServiceError,
+    DeclarableConflictKind, LiveFrame,
 };
 use crate::types::Ast;
 
@@ -179,11 +180,11 @@ impl WindowState {
         self.window + self.lookback
     }
 
-    /// Visible `(start, len)` within a physical frame of `height` rows.
+    /// Visible `(phys_start, visible_len)` within a physical frame of `height` rows.
     #[inline]
-    pub fn logical_range(&self, height: usize) -> (usize, usize) {
+    pub(crate) fn visible_phys_span(&self, height: usize) -> (PhysRow, usize) {
         let len = height.min(self.window);
-        (height - len, len)
+        (PhysRow(height - len), len)
     }
 
     /// The exclusive end must fit in a row number and, for carried state, a float64 word.
@@ -246,7 +247,6 @@ fn carried_origin_overflow(origin: usize, height: usize) -> VolasError {
 /// hidden-margin row count or a non-empty list of directive strings whose
 /// warm-up and resume reach determine the margin and which are materialized as
 /// declared computed columns.
-#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoundedLookback {
     /// An explicit hidden-margin row count (`0` keeps no margin beyond the window).
@@ -259,7 +259,6 @@ pub enum BoundedLookback {
 /// rolling output window with its lookback bound, indicator options, and
 /// optional requirement that at least one declared entry is a computed
 /// directive rather than a plain data column.
-#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct BoundedOptions {
     state: WindowState,
@@ -316,7 +315,6 @@ impl BoundedOptions {
     /// Enforce that at least one declared entry binds to a computed directive
     /// on an optional [`BoundedOptions`], rejecting `None` or an empty declaration
     /// list with [`BoundedError::MissingDirectiveDeclaration`].
-    #[doc(hidden)]
     pub fn require_directive_in(
         bounds: &mut Option<Self>,
     ) -> std::result::Result<(), BoundedError> {
@@ -335,7 +333,7 @@ impl LiveFrame {
     /// frame's resident bytes to `budget`.
     ///
     /// A bounded frame exposes at most `window` logical rows via
-    /// [`LiveFrame::logical_range`], while retaining an additional hidden margin
+    /// [`LiveFrame::visible_view`], while retaining an additional hidden margin
     /// equal to the largest lookback or replacement-row resume reach across
     /// `declared` (and compacting the head whenever physical rows reach the drop
     /// bound `2 * (window.max(2) + margin)`). Every non-data directive in
@@ -348,8 +346,8 @@ impl LiveFrame {
     /// - `window` is `0` (`VolasError::Value`),
     /// - `declared` is empty (`VolasError::Value`),
     /// - `frame` contains conflicting column directive identities (`VolasError::Value`),
-    /// - any directive in `declared` fails to parse or bind (`VolasError::Parse` /
-    ///   `VolasError::Directive` / `VolasError::ColumnNotFound`),
+    /// - any directive in `declared` fails to parse or bind (`DirectiveError::Parse` /
+    ///   `DirectiveError::Directive` / `VolasError::ColumnNotFound`),
     /// - a declared directive exceeds the derived margin (`VolasError::Value`),
     /// - a declared directive's canonical column name matches or shares directive
     ///   identity with a data column of `frame` (`VolasError::Value`),
@@ -370,7 +368,6 @@ impl LiveFrame {
     /// Construct a bounded [`LiveFrame`] from pre-validated [`BoundedOptions`]
     /// (supporting either declared directives or an explicit lookback row count
     /// and optional directive-declaration requirement).
-    #[doc(hidden)]
     pub fn bounded_with(
         frame: DataFrame,
         options: BoundedOptions,
@@ -382,7 +379,6 @@ impl LiveFrame {
     /// Apply pre-validated [`BoundedOptions`] to an existing [`LiveFrame`],
     /// installing the window, materializing declared directives, and running
     /// initial compaction if past the drop bound.
-    #[doc(hidden)]
     pub fn into_bounded(
         mut self,
         BoundedOptions {
@@ -399,7 +395,7 @@ impl LiveFrame {
         let mut nodes = Vec::with_capacity(declared.len());
         for text in &declared {
             let parsed = crate::parse(text)?;
-            let node = super::bind_live_frame(&self, &parsed).map_err(ServiceError::execution)?;
+            let node = super::bind_live_frame(&self, &parsed)?;
             if matches!(node.node(), crate::types::Node::Data(_)) {
                 continue;
             }
@@ -490,7 +486,6 @@ impl LiveFrame {
     }
 
     /// Verify that `node` fits within this frame's bounded lookback margin (no-op when unbounded).
-    #[doc(hidden)]
     pub fn check_kept(&self, node: &Ast, text: &str) -> Result<()> {
         match self.window.as_ref() {
             Some(w) => w.check_kept(node, text),
@@ -500,7 +495,6 @@ impl LiveFrame {
 
     /// Check whether a directive requested after construction can be computed on-demand
     /// on this frame, returning a structured [`BoundRejection`] if refused.
-    #[doc(hidden)]
     pub fn check_bound_admission(
         &self,
         bound: &Ast,
@@ -540,14 +534,15 @@ impl LiveFrame {
     /// rows only: its hidden margin keeps the history it holds — an existing column's own
     /// values converted losslessly into `values.dtype()` (including exact numeric
     /// narrowing) — or, for a new column, missing values.
-    #[doc(hidden)]
     pub fn prepare_whole_column_in(
         &self,
         name: &str,
         values: Column,
         budget: &mut MemoryBudget,
     ) -> Result<(Column, usize)> {
-        let (start, rows) = self.logical_range();
+        let view = self.visible_view();
+        let start = view.phys_start().as_usize();
+        let rows = view.height();
         if start == 0 {
             if (self.frame.width() > 0 || self.frame.height() > 0) && values.len() != rows {
                 return Err(VolasError::Shape(format!(
@@ -565,7 +560,6 @@ impl LiveFrame {
         }
         let mut input = budget.scope();
         values.admit_storage_in(&mut input)?;
-        let budget = &mut *input;
         let dtype = values.dtype();
         let hidden_msg = || {
             format!(
@@ -573,11 +567,11 @@ impl LiveFrame {
                  hidden lookback margin holds values {dtype} cannot hold exactly"
             )
         };
-        let (mut col, protected_rows) = match self.frame.column(name) {
+        let (col, protected_rows) = match self.frame.column(name) {
             Ok(old) => {
-                let hidden = crate::exec::slice_operand(old, 0, start, budget)?;
-                let kept = hidden
-                    .convert_lossless(dtype, budget)
+                let hidden = crate::exec::slice_operand(old, 0, start, &mut input)?;
+                let mut kept = hidden
+                    .convert_lossless(dtype, &mut input)
                     .map_err(|error| match error {
                         VolasError::Memory(_) => error,
                         _ => error.with_message(hidden_msg()),
@@ -595,16 +589,21 @@ impl LiveFrame {
                 } else {
                     !self.is_computed(name) && hidden.dtype() == kept.dtype()
                 };
+                kept.append_in_budget(&values, &mut input)?;
                 (kept, if preserves_raw { start } else { 0 })
             }
             Err(_) => {
-                let total_rows = start.saturating_add(values.len());
-                let total_bytes = volas_core::na_storage_bytes(dtype, start);
-                budget.check_transient(total_rows, total_bytes, "window column values")?;
-                (Column::na_of(dtype, start)?, 0)
+                let joined = Column::join_segments_in(
+                    &[
+                        volas_core::column::ColumnSegment::Missing(start),
+                        volas_core::column::ColumnSegment::Slice(&values, 0..values.len()),
+                    ],
+                    &mut input,
+                )?;
+                (joined, 0)
             }
         };
-        col.append_in_budget(&values, budget)?;
+        input.commit();
         Ok((col, protected_rows))
     }
 }

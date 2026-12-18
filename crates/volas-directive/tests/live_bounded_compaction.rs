@@ -109,7 +109,9 @@ fn bounded_stream_with_chained_comparison_refreshes_across_compaction() {
         None,
     )
     .unwrap();
-    let (vis_start, vis_end) = live.logical_range();
+    let view = live.visible_view();
+    let vis_start = view.resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
+    let vis_end = vis_start + view.height();
     let abs_start = live.origin() + vis_start;
     let abs_end = live.origin() + vis_end;
     for d in &directives {

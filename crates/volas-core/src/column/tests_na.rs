@@ -640,16 +640,16 @@ fn na_of_and_repeat_first_admit_combined_bytes_across_all_dtypes() {
         assert_eq!((zero.dtype(), zero.len(), zero.null_count()), (dtype, 0, 0));
         let two = Column::na_of(dtype, 2).unwrap();
         assert_eq!((two.dtype(), two.len(), two.null_count()), (dtype, 2, 2));
-        assert!(matches!(Column::na_of(dtype, over_u8), Err(VolasError::Memory(m)) if m.contains("physical memory")), "{dtype} {over_u8}");
+        assert!(matches!(Column::na_of(dtype, over_u8), Err(VolasError::Memory(f)) if f.message.contains("physical memory")), "{dtype} {over_u8}");
         assert!(matches!(Column::na_of(dtype, usize::MAX), Err(VolasError::Overflow(m)) if m == "cannot reserve missing column values: capacity overflow"), "{dtype}");
     }
     // Nullable value + validity combined bytes: values alone fit host_memory(), validity pushes past it.
-    assert!(matches!(Column::na_of(DType::I64, exact_i64), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-    assert!(matches!(Column::na_of(DType::Utf8, exact_i64), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+    assert!(matches!(Column::na_of(DType::I64, exact_i64), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
+    assert!(matches!(Column::na_of(DType::Utf8, exact_i64), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
     // Broadcasting a missing cell goes through the same na_of owner and admission rule.
     let one_na_i64 = Column::na_of(DType::I64, 1).unwrap();
     assert_eq!(one_na_i64.repeat_first(3).unwrap(), Column::na_of(DType::I64, 3).unwrap());
-    assert!(matches!(one_na_i64.repeat_first(exact_i64), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+    assert!(matches!(one_na_i64.repeat_first(exact_i64), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
     let one_na_str = Column::na_of(DType::Utf8, 1).unwrap();
     assert_eq!(one_na_str.repeat_first(2).unwrap(), Column::na_of(DType::Utf8, 2).unwrap());
     // Valid-scalar broadcast still retains dtype and value across numeric arms.
@@ -691,14 +691,7 @@ fn arith_missing_scalar_preserves_result_dtype_and_plan_width() {
     assert_eq!(rdiv_out.dtype(), DType::F64);
     assert_eq!(rdiv_out.na_count(), 3);
 
-    // Addition of int32 with missing float64 cell promotes to float64 and
-    // plans memory for the wider float64 result rather than int32.
-    let add_op = ColumnOp::Arith {
-        op: ArithOp::Bin(BinOp::Add),
-        rhs: Operand::Cell { cell: &na_f64, reflected: false }.shape(),
-    };
-    let action = plan_column_op(&i32_col, add_op);
-    assert_eq!(action.persistent_bytes(), crate::column::na_storage_bytes(DType::F64, 3));
+    // Addition of int32 with missing float64 cell promotes to float64.
     let add_out = i32_col
         .arith_in_budget(Operand::Cell { cell: &na_f64, reflected: false }, ArithOp::Bin(BinOp::Add), &mut budget)
         .unwrap();

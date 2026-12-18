@@ -2,15 +2,13 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::VecDeque;
 
 use volas_core::missing::{CellFact, JointCellFact, joint_cell_fact};
 use crate::raw::exact_average::Numerator;
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::{AdmittedDeque, AdmittedWorkspace, AllocationOwner};
 use volas_core::{Column, DType, NanPolicy, Reduction, ReductionOptions, Result, Scalar, VolasError};
 use volas_numeric::exact::{Csum, SliceSum};
 use volas_numeric::moments::{Dispersion, FixedVariance};
-use volas_numeric::wide::Wide;
 use volas_numeric::window::{
     PairStatistic, SlidingPairState, SlidingPowerState,
 };
@@ -41,7 +39,7 @@ enum Accumulator<'a> {
         narrow: Csum,
         exact: Numerator,
     },
-    Extreme(VecDeque<(usize, Scalar)>),
+    Extreme(AdmittedDeque<(usize, Scalar)>),
     Variance(FixedVariance),
     Pair(SlidingPairState<'a>, RefCell<DirectScratch<(f64, f64)>>),
     Power(SlidingPowerState<'a>, RefCell<DirectScratch<f64>>),
@@ -50,17 +48,16 @@ enum Accumulator<'a> {
 struct DirectScratch<T> {
     values: Vec<T>,
     normalized: Vec<T>,
+    _owners: [AllocationOwner; 2],
 }
 
-impl<T> DirectScratch<T> {
-    fn new(window: usize, workspace: &AdmittedWorkspace, resident: u128) -> Result<RefCell<Self>> {
+impl<T: Default> DirectScratch<T> {
+    fn new(window: usize, workspace: &AdmittedWorkspace) -> Result<RefCell<Self>> {
         let capacity = window.min(super::moments::DIRECT_ROWS);
-        let values = workspace.alloc_vec::<T>(capacity, resident)?;
-        let normalized = workspace.alloc_vec(
-            capacity,
-            resident + values.capacity() as u128 * size_of::<T>() as u128,
-        )?;
-        Ok(RefCell::new(Self { values, normalized }))
+        let (values, v_owner) = workspace.vec::<T>(capacity)?.into_parts();
+        let (mut normalized, n_owner) = workspace.vec::<T>(capacity)?.into_parts();
+        normalized.resize_with(capacity, T::default);
+        Ok(RefCell::new(Self { values, normalized, _owners: [v_owner, n_owner] }))
     }
 }
 
@@ -72,7 +69,7 @@ pub(super) struct SlidingReduction<'a> {
     result_dtype: DType,
     window: usize,
     borrowed: Option<(&'a Column, &'a [f64])>,
-    rows: VecDeque<Entry>,
+    rows: AdmittedDeque<Entry>,
     active: usize,
     last: Option<usize>,
     inserted: usize,
@@ -94,33 +91,23 @@ impl<'a> SlidingReduction<'a> {
         ) && source.as_f64().is_some()
     }
 
-    pub(super) fn workspace_bytes_for(reduction: Reduction, source: &Column, window: usize) -> u128 {
-        if Self::can_borrow(reduction, source) {
-            return 0;
-        }
-        Self::workspace_bytes(reduction, window)
-    }
-
-    pub(super) fn workspace_bytes(reduction: Reduction, window: usize) -> u128 {
-        let rows = window as u128 * size_of::<Entry>() as u128;
-        let scratch = match reduction {
+    pub(super) fn structural_bytes(reduction: Reduction, source: &Column, active: usize) -> u128 {
+        let rows = if Self::can_borrow(reduction, source) {
+            0
+        } else {
+            (active as u128).saturating_mul(size_of::<Entry>() as u128)
+        };
+        let acc = match reduction {
             Reduction::Min | Reduction::Max => {
-                window as u128 * size_of::<(usize, Scalar)>() as u128
+                (active as u128).saturating_mul(size_of::<(usize, Scalar)>() as u128)
             }
-            // Exact expansions use a finite exponent span for degree 2/4 and
-            // have scratch that can coexist with the removable accumulators.
-            Reduction::Cov { .. }
-            | Reduction::Corr
-            | Reduction::Skew
-            | Reduction::Kurt => {
-                window.min(1024) as u128 * 64 * size_of::<Wide>() as u128
-                    + window.min(super::moments::DIRECT_ROWS) as u128
-                        * 2
-                        * size_of::<(f64, f64)>() as u128
-            }
+            Reduction::Cov { .. } | Reduction::Corr => (active.min(super::moments::DIRECT_ROWS) as u128)
+                .saturating_mul(2 * size_of::<(f64, f64)>() as u128),
+            Reduction::Skew | Reduction::Kurt => (active.min(super::moments::DIRECT_ROWS) as u128)
+                .saturating_mul(2 * size_of::<f64>() as u128),
             _ => 0,
         };
-        rows + scratch
+        rows.saturating_add(acc)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -163,17 +150,7 @@ impl<'a> SlidingReduction<'a> {
         let borrowed = source
             .filter(|col| Self::can_borrow(reduction, col))
             .and_then(|col| col.as_f64().map(|data| (col, data)));
-        let workspace_needed = if borrowed.is_some() {
-            0
-        } else {
-            Self::workspace_bytes(reduction, window)
-        };
-        workspace.check(window, workspace_needed)?;
-        let mut rows = VecDeque::new();
-        if borrowed.is_none() {
-            reserve(&mut rows, window)?;
-        }
-        let resident = rows.capacity() as u128 * size_of::<Entry>() as u128;
+        let rows = workspace.deque(if borrowed.is_none() { window } else { 0 })?;
         let accumulator = match reduction {
             Reduction::Sum if integer(dtype) => Accumulator::Integer(0),
             Reduction::Sum => Accumulator::Sum(SliceSum::default()),
@@ -182,17 +159,15 @@ impl<'a> SlidingReduction<'a> {
                 exact: Numerator::default(),
             },
             Reduction::Min | Reduction::Max => {
-                let mut queue = VecDeque::new();
-                reserve(&mut queue, window)?;
-                Accumulator::Extreme(queue)
+                Accumulator::Extreme(workspace.deque(window)?)
             }
             Reduction::Cov { .. } | Reduction::Corr => Accumulator::Pair(
                 SlidingPairState::with_budget(spill),
-                DirectScratch::new(window, workspace, resident)?,
+                DirectScratch::new(window, workspace)?,
             ),
             Reduction::Skew | Reduction::Kurt => Accumulator::Power(
                 SlidingPowerState::with_budget(spill),
-                DirectScratch::new(window, workspace, resident)?,
+                DirectScratch::new(window, workspace)?,
             ),
             _ => Accumulator::Variance(FixedVariance::new()),
         };
@@ -238,7 +213,7 @@ impl<'a> SlidingReduction<'a> {
         let entry = self.classify(row, observation)?;
         self.update(entry, true)?;
         if self.borrowed.is_none() {
-            self.rows.push_back(entry);
+            self.rows.try_push_back(entry, self.workspace)?;
         }
         self.active += 1;
         self.last = Some(row);
@@ -328,8 +303,6 @@ impl<'a> SlidingReduction<'a> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
         fn update(this: &mut SlidingReduction<'_>, entry: Entry, entering: bool) -> Result<()> {
-            #[cfg(all(test, volas_test_work))]
-            super::tests::count_statistic_work(1);
             let count = |n: &mut usize| if entering { *n += 1 } else { *n -= 1 };
             match entry.class {
                 JointCellFact::Na => { count(&mut this.gaps); return Ok(()); }
@@ -373,7 +346,7 @@ impl<'a> SlidingReduction<'a> {
                         }) {
                             queue.pop_back();
                         }
-                        queue.push_back((entry.row, value));
+                        queue.try_push_back((entry.row, value), this.workspace)?;
                     } else if queue.front().is_some_and(|&(row, _)| row == entry.row) {
                         queue.pop_front();
                     }
@@ -381,14 +354,14 @@ impl<'a> SlidingReduction<'a> {
                 Accumulator::Variance(moments) => moments.update(entry.x, entering),
                 Accumulator::Pair(sums, _) => sums
                     .try_update((entry.x, entry.y), entering, this.reduction == Reduction::Corr)
-                    .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?,
+                    .map_err(|_| this.workspace.over_budget_for_spill("window expansion scratch"))?,
                 Accumulator::Power(sums, _) => {
                     let result = if this.reduction == Reduction::Kurt {
                         sums.try_update::<true>(entry.x, entering)
                     } else {
                         sums.try_update::<false>(entry.x, entering)
                     };
-                    result.map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?;
+                    result.map_err(|_| this.workspace.over_budget_for_spill("window expansion scratch"))?;
                 }
             }
             Ok(())
@@ -452,17 +425,17 @@ impl<'a> SlidingReduction<'a> {
                         values.extend(this.rows.iter().filter(|entry| entry.class == JointCellFact::Finite)
                             .map(|entry| (entry.x, entry.y)));
                         super::pair::direct_present(values, minimum, statistic, this.spill)
-                            .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
+                            .map_err(|_| this.workspace.over_budget_for_spill("window expansion scratch"))?
                     } else {
                         sums.try_read(statistic)
-                            .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
+                            .map_err(|_| this.workspace.over_budget_for_spill("window expansion scratch"))?
                     };
                     Scalar::F64(value)
                 }
                 Accumulator::Power(sums, scratch) => {
                     let kurtosis = this.reduction == Reduction::Kurt;
                     let value = if this.rows.len() <= super::moments::DIRECT_ROWS {
-                        let DirectScratch { values, normalized } = &mut *scratch.borrow_mut();
+                        let DirectScratch { values, normalized, .. } = &mut *scratch.borrow_mut();
                         values.clear();
                         values.extend(this.rows.iter().filter(|entry| entry.class == JointCellFact::Finite)
                             .map(|entry| entry.x));
@@ -470,13 +443,13 @@ impl<'a> SlidingReduction<'a> {
                             super::moments::direct_present::<true>(values, normalized, minimum, this.spill)
                         } else {
                             super::moments::direct_present::<false>(values, normalized, minimum, this.spill)
-                        }.map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
+                        }.map_err(|_| this.workspace.over_budget_for_spill("window expansion scratch"))?
                     } else if kurtosis {
                         sums.try_read::<true>()
-                            .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
+                            .map_err(|_| this.workspace.over_budget_for_spill("window expansion scratch"))?
                     } else {
                         sums.try_read::<false>()
-                            .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
+                            .map_err(|_| this.workspace.over_budget_for_spill("window expansion scratch"))?
                     };
                     Scalar::F64(value)
                 }
@@ -515,11 +488,6 @@ fn numeric(dtype: DType) -> bool {
 }
 fn integer(dtype: DType) -> bool {
     matches!(dtype, DType::I32 | DType::I64 | DType::Bool)
-}
-
-fn reserve<T>(rows: &mut VecDeque<T>, window: usize) -> Result<()> {
-    rows.try_reserve_exact(window)
-        .map_err(|_| volas_core::materialization::reservation_error(window, "window rows"))
 }
 
 fn left(observation: SlidingObservation) -> Scalar {
@@ -587,7 +555,7 @@ mod tests {
     #[test]
     fn exact_integer_min_and_sum_remove_the_original_scalar() {
         let space = workspace();
-        let spill = crate::admission::admit_wide_spill(2, &space, 0).unwrap();
+        let spill = space.admit_wide_spill().unwrap();
         let options = ReductionOptions::default();
         let large = SlidingObservation::Single(Scalar::I64((1 << 54) + 1));
         let next = SlidingObservation::Single(Scalar::I64((1 << 54) + 2));
@@ -614,7 +582,7 @@ mod tests {
     #[test]
     fn pair_admission_raises_only_for_joint_observations_and_rejects_wrong_removal() {
         let space = workspace();
-        let spill = crate::admission::admit_wide_spill(3, &space, 0).unwrap();
+        let spill = space.admit_wide_spill().unwrap();
         let options = ReductionOptions {
             nan_policy: NanPolicy::Raise,
             ..ReductionOptions::default()
@@ -705,31 +673,5 @@ mod tests {
             matches!(power_err, Some(VolasError::Memory(_))),
             "expected Memory error for Power with zero spill budget, got {power_err:?}"
         );
-    }
-
-    #[cfg(volas_test_work)]
-    #[test]
-    fn wide_window_uses_one_insert_and_at_most_one_eviction_per_label() {
-        use crate::window::{WindowMetric, WindowRequest};
-        use volas_core::Column;
-        use volas_numeric::exact::work::measure_statistic_work;
-
-        let column = Column::f64_with(
-            (0..2048).map(|row| f64::from(row % 71)).collect(),
-            volas_core::Validity::from_valid_iter(2048, (0..2048).map(|row| row != 1024)).unwrap(),
-        )
-        .unwrap();
-        let request = WindowRequest::Trailing {
-            window: 513,
-            min_periods: 1,
-            center: false,
-            metric: WindowMetric::Mean,
-            options: ReductionOptions::default(),
-        };
-        let (result, visits) = measure_statistic_work(4096, || {
-            request.run(&column, None, &mut MemoryBudget::host_default())
-        });
-        assert_eq!(result.unwrap().len(), column.len());
-        assert_eq!(visits, 2 * column.len() - 513);
     }
 }

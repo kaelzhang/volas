@@ -1,18 +1,15 @@
 //! Current and prior immutable fold branches for the open period.
 
-use volas_core::column::fold::{ColumnFold, FoldValue};
+use volas_core::column::fold::{same_fold_value, ColumnFold, FoldValue};
 use volas_core::column::join::ColumnSegment;
-use volas_core::materialization::{
-    AllocationOwner, BudgetScope, reservation_error,
-    state::{share_bytes, StateShare},
-};
+use volas_core::materialization::{AdmittedArc, AllocationOwner, BudgetScope};
 use volas_core::{Buffer, Column, DataFrame, Element, MemoryBudget, Result, Scalar, StrBuffer, Validity};
 
 use crate::agg::AggSpec;
 use crate::fold_plan::CheckI64;
 
 #[derive(Clone)]
-struct FoldText(StateShare<OwnedText>);
+struct FoldText(AdmittedArc<OwnedText>);
 
 struct OwnedText {
     text: String,
@@ -21,7 +18,7 @@ struct OwnedText {
 
 impl AsRef<str> for FoldText {
     fn as_ref(&self) -> &str {
-        &self.0.get().text
+        &self.0.text
     }
 }
 
@@ -32,24 +29,25 @@ struct Entry {
 }
 
 #[derive(Clone)]
-struct Branch(StateShare<(Vec<Entry>, AllocationOwner, AllocationOwner)>);
+struct Branch(AdmittedArc<(Vec<Entry>, AllocationOwner)>);
 
 impl Branch {
     fn admit_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
-        let (entries, directory, header) = self.0.get();
-        header.admit_in(scope)?;
+        self.0.owner().admit_in(scope)?;
+        let (entries, directory) = &*self.0;
         directory.admit_in(scope)?;
         for entry in entries {
             entry.payload.admit_in(scope)?;
             if let Some(text) = &entry.text {
-                text.0.get().owner.admit_in(scope)?;
+                text.0.owner().admit_in(scope)?;
+                text.0.owner.admit_in(scope)?;
             }
         }
         Ok(())
     }
 
     fn entries(&self) -> &[Entry] {
-        &self.0.get().0
+        &self.0.0
     }
 }
 
@@ -60,6 +58,45 @@ pub(crate) struct CheckpointFold {
 }
 
 impl CheckpointFold {
+    /// Lower-bound byte footprint of string payloads retained by `seed`.
+    pub(crate) fn seed_bytes(rows: &DataFrame, positions: &[usize], spec: &AggSpec) -> u128 {
+        let Some((&last, prefix)) = positions.split_last() else {
+            return 0;
+        };
+        let mut total = 0u128;
+        for (name, column) in rows.names().iter().zip(rows.columns()) {
+            if column.dtype() != volas_core::DType::Utf8 {
+                continue;
+            }
+            let op = spec.op_for(name);
+            if !matches!(op, volas_core::CombineOp::Keep | volas_core::CombineOp::Replace) {
+                continue;
+            }
+            let mut prefix_has_valid = false;
+            if !prefix.is_empty() {
+                let selected = if op == volas_core::CombineOp::Keep {
+                    prefix.iter().copied().find(|&pos| column.is_valid(pos))
+                } else {
+                    prefix.iter().copied().rev().find(|&pos| column.is_valid(pos))
+                };
+                if let Some(pos) = selected {
+                    prefix_has_valid = true;
+                    if let FoldValue::Text(s) = column.fold_value_at(pos) {
+                        total = total.saturating_add(s.len() as u128);
+                    }
+                }
+            }
+            if column.is_valid(last)
+                && (op == volas_core::CombineOp::Replace || !prefix_has_valid)
+            {
+                if let FoldValue::Text(s) = column.fold_value_at(last) {
+                    total = total.saturating_add(s.len() as u128);
+                }
+            }
+        }
+        total
+    }
+
     pub(crate) fn seed(
         rows: &DataFrame,
         positions: &[usize],
@@ -97,6 +134,31 @@ impl CheckpointFold {
     ) -> Result<(Self, DataFrame)> {
         let base = if replace { self.previous.as_ref() } else { Some(&self.current) };
         let mut scope = budget.scope();
+        let advance_text_bytes: u128 = input
+            .names()
+            .iter()
+            .zip(input.columns())
+            .enumerate()
+            .fold(0u128, |acc, (i, (name, col))| {
+                if col.dtype() != volas_core::DType::Utf8 || !col.is_valid(0) {
+                    return acc;
+                }
+                let op = spec.op_for(name);
+                let retains = match op {
+                    volas_core::CombineOp::Replace => true,
+                    volas_core::CombineOp::Keep => base.is_none_or(|b| b.entries()[i].text.is_none()),
+                    _ => false,
+                };
+                if !retains {
+                    return acc;
+                }
+                let len = match col.fold_value_at(0) {
+                    FoldValue::Text(s) => s.len() as u128,
+                    _ => 0,
+                };
+                acc.saturating_add(len)
+            });
+        scope.admit_peak_and_commit(input.width(), advance_text_bytes, 0, "fold checkpoint text")?;
         let branch = build_branch(input, spec, base, &[0], &mut scope)?;
         let workspace = scope.workspace("fold result cells");
         let mut values = workspace.vec(input.width())?;
@@ -170,36 +232,16 @@ fn build_branch(
         entries.try_push(Entry { fold, text, payload }, &workspace)?;
     }
     let (entries, directory) = entries.into_parts();
-    let bytes = share_bytes::<(Vec<Entry>, AllocationOwner, AllocationOwner)>() as u128;
-    let header = workspace.reserve(1, bytes)?.publish_from_scope(scope, bytes)?;
-    Ok(Branch(StateShare::try_new((entries, directory, header), None, ROLE)?))
+    Ok(Branch(workspace.arc((entries, directory))?))
 }
 
 fn retain_text(value: &str, budget: &mut MemoryBudget) -> Result<FoldText> {
     const ROLE: &str = "fold checkpoint text";
-    let mut scope = budget.scope();
-    let bytes = value.len() as u128 + share_bytes::<OwnedText>() as u128;
-    let reservation = scope.workspace(ROLE).reserve(1, bytes)?;
-    let mut text = String::new();
-    text.try_reserve_exact(value.len()).map_err(|_| reservation_error(value.len(), ROLE))?;
-    text.push_str(value);
-    let actual = text.capacity() as u128 + share_bytes::<OwnedText>() as u128;
-    let owner = reservation.publish_from_scope(&mut scope, actual)?;
-    let value = FoldText(StateShare::try_new(OwnedText { text, owner }, None, ROLE)?);
-    scope.commit();
-    Ok(value)
-}
-
-fn same_fold_value(left: FoldValue<'_>, right: FoldValue<'_>) -> bool {
-    match (left, right) {
-        (FoldValue::Missing, FoldValue::Missing) => true,
-        (FoldValue::Number(Scalar::F32(a)), FoldValue::Number(Scalar::F32(b))) => a.to_bits() == b.to_bits(),
-        (FoldValue::Number(Scalar::F64(a)), FoldValue::Number(Scalar::F64(b))) => a.to_bits() == b.to_bits(),
-        (FoldValue::Number(a), FoldValue::Number(b)) => a == b,
-        (FoldValue::Datetime(a), FoldValue::Datetime(b)) => a == b,
-        (FoldValue::Text(a), FoldValue::Text(b)) => a == b,
-        _ => false,
-    }
+    let workspace = budget.workspace(ROLE);
+    let mut owned = workspace.string(value.len())?;
+    owned.try_push_str(value, &workspace)?;
+    let (text, owner) = owned.into_parts();
+    Ok(FoldText(workspace.arc(OwnedText { text, owner })?))
 }
 
 fn single_fixed<T: Element>(

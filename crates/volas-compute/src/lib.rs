@@ -9,13 +9,14 @@
 //! payload. The resume module owns the live arithmetic and checkpoint format.
 //! The raw module supplies contiguous kernels and numerical recovery.
 
-mod admission;
 mod buf;
 mod column_kernel;
+pub mod coords;
 mod guard;
 mod missing;
 pub use missing::validate_f64_inputs_in_range;
 mod options;
+pub(crate) mod params;
 mod pass;
 mod raw;
 #[cfg(test)]
@@ -31,20 +32,16 @@ pub mod indicators;
 pub mod kernels;
 pub mod metadata;
 pub mod resume;
-mod ring;
 pub mod window;
 
+pub use coords::{ObsCount, RowSpan, WindowSpan};
 pub use options::{Clock, IndicatorOptions};
 
 /// Smallest period for a rolling least-squares fit.
 pub const LINEAR_REGRESSION_MIN_PERIOD: usize = 2;
 
 pub use raw::indicators::generic_ma_type;
-pub use resume::{IndicatorCodec, IndicatorKernel, IndicatorState};
-
-#[cfg(all(test, volas_test_work))]
-mod window_scale_tests;
-#[cfg(all(test, volas_test_work))]
-mod window_work;
-#[cfg(all(test, volas_test_work))]
-mod window_edge_contracts;
+pub use resume::{
+    CapturePlan, CaptureRequest, HistoryNeed, IndicatorCodec, IndicatorInput, IndicatorKernel,
+    IndicatorState, IndicatorStep,
+};

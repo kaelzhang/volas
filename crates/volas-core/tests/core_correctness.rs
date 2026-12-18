@@ -381,7 +381,8 @@ fn scalar_fits_dtype_reports_exact_lossless_fit() {
 
 fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
     let budget = volas_core::MemoryBudget::host_default();
-    Ok(volas_core::datetime::Strptime::new_in_budget(format, &budget)?
+    let ws = budget.workspace("strptime");
+    Ok(volas_core::datetime::Strptime::new_in_budget(format, &ws)?
         .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget)?
         .expect("strict explicit parse yields an instant"))
 }

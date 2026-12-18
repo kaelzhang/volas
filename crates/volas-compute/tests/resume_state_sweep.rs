@@ -150,6 +150,21 @@ fn no_resume_entry_panics_on_a_state_of_any_shape_or_value() {
     let codecs: Vec<(&str, IndicatorCodec, usize)> = kernels.into_iter()
         .map(|(name, k, n_in)| (name, IndicatorCodec::new(k, options).expect(name), n_in)).collect();
 
+    fn advance_words(
+        codec: &IndicatorCodec,
+        words: &[f64],
+        next: &mut [f64],
+        row: usize,
+        vals: &[Option<f64>],
+        clock: volas_compute::Clock,
+        ws: &volas_core::materialization::AdmittedWorkspace,
+    ) -> volas_core::Result<volas_compute::resume::StepOutcome> {
+        let mut state = codec.restore(words, ws)?;
+        let out = codec.advance_row(&mut state, row, vals, clock, ws)?;
+        codec.write_words(&state, next)?;
+        Ok(out)
+    }
+
     let budget = MemoryBudget::with_cap(None);
     for state in hostile_states() {
         let mut candidate = vec![0.0; state.len()];
@@ -158,7 +173,7 @@ fn no_resume_entry_panics_on_a_state_of_any_shape_or_value() {
             let r1 = catch_unwind(AssertUnwindSafe(|| codec.restore(&state, &budget.workspace("indicator checkpoint"))));
             assert!(r1.is_ok(), "{name} panicked in restore on len={}", state.len());
             let r2 = catch_unwind(AssertUnwindSafe(|| {
-                codec.advance_scalar_words(&state, &mut candidate, 40, &vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
+                advance_words(codec, &state, &mut candidate, 40, &vals, Clock::Observations, &ws)
             }));
             assert!(r2.is_ok(), "{name} panicked in advance_words on len={}", state.len());
         }
@@ -205,7 +220,10 @@ fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
         broken[days_idx] = bad;
         let run = catch_unwind(AssertUnwindSafe(|| {
             let mut next = vec![0.0; broken.len()];
-            codec.advance_scalar_words(&broken, &mut next, from, &[Some(price.get_f64(from))].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
+            let mut s = codec.restore(&broken, &ws)?;
+            let out = codec.advance_row(&mut s, from, &[Some(price.get_f64(from))], Clock::Observations, &ws)?;
+            codec.write_words(&s, &mut next)?;
+            Ok::<_, volas_core::VolasError>(out)
         }));
         assert!(matches!(run, Ok(Err(_))), "days = {bad}: {run:?}");
     }
@@ -213,7 +231,10 @@ fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
     longest[days_idx] = i32::MAX as f64;
     let run = catch_unwind(AssertUnwindSafe(|| {
         let mut next = vec![0.0; longest.len()];
-        codec.advance_scalar_words(&longest, &mut next, from, &[Some(price.get_f64(from))].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
+        let mut s = codec.restore(&longest, &ws)?;
+        let out = codec.advance_row(&mut s, from, &[Some(price.get_f64(from))], Clock::Observations, &ws)?;
+        codec.write_words(&s, &mut next)?;
+        Ok::<_, volas_core::VolasError>(out)
     }));
     assert!(matches!(run, Ok(Ok(_))), "days = i32::MAX: {run:?}");
 }
@@ -235,7 +256,12 @@ fn cog_declines_impossible_window_state() {
     impossible[0] = 2.0;
     if impossible.len() > 1 { impossible[1] = -1.0; }
     let mut next = vec![42.0; words.len()];
-    assert!(codec.advance_scalar_words(&impossible, &mut next, 2, &[Some(30.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
+    let res = codec.restore(&impossible, &ws).and_then(|mut s| {
+        let out = codec.advance_row(&mut s, 2, &[Some(30.0)], Clock::Observations, &ws)?;
+        codec.write_words(&s, &mut next)?;
+        Ok(out)
+    });
+    assert!(res.is_err());
     assert!(next.iter().all(|&x| x == 42.0));
 }
 
@@ -303,8 +329,13 @@ fn malformed_state_is_declined_before_a_missing_or_initial_row() {
         codec.write_words(&cap, &mut words).expect(name);
         words[0] = -1.0;
         let mut next = vec![42.0; words.len()];
+        let res = codec.restore(&words, &ws).and_then(|mut s| {
+            let out = codec.advance_row(&mut s, 0, &vals, Clock::Observations, &ws)?;
+            codec.write_words(&s, &mut next)?;
+            Ok(out)
+        });
         assert!(
-            codec.advance_scalar_words(&words, &mut next, 0, &vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err(),
+            res.is_err(),
             "{name}: invalid initial/missing-row state accepted"
         );
         assert!(next.iter().all(|&x| x == 42.0), "{name}: candidate mutated");
@@ -355,8 +386,13 @@ fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
         codec.write_words(&start, &mut bad).expect(name);
         bad[0] = -1.0;
         let mut next = vec![42.0; bad.len()];
+        let res = codec.restore(&bad, &ws).and_then(|mut s| {
+            let out = codec.advance_row(&mut s, 0, &vals, Clock::Observations, &ws)?;
+            codec.write_words(&s, &mut next)?;
+            Ok(out)
+        });
         assert!(
-            codec.advance_scalar_words(&bad, &mut next, 0, &vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err(),
+            res.is_err(),
             "{name}: malformed state accepted on missing row"
         );
         assert!(next.iter().all(|&x| x == 42.0), "{name}: candidate mutated");
@@ -383,14 +419,12 @@ fn smi_failure_preserves_an_existing_output_prefix() {
     // Corrupt a smoothing/signal count word while passing a missing close at row 40.
     state[0] = -1.0;
     let mut next = vec![42.0; state.len()];
-    assert!(codec.advance_scalar_words(
-            &state,
-            &mut next,
-            40,
-            &[Some(h.get_f64(40)), Some(l.get_f64(40)), None].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
-            Clock::Observations,
-            &ws
-        ).is_err());
+    let res = codec.restore(&state, &ws).and_then(|mut s| {
+        let out = codec.advance_row(&mut s, 40, &[Some(h.get_f64(40)), Some(l.get_f64(40)), None], Clock::Observations, &ws)?;
+        codec.write_words(&s, &mut next)?;
+        Ok(out)
+    });
+    assert!(res.is_err());
     assert!(next.iter().all(|&x| x == 42.0));
 }
 
@@ -450,8 +484,13 @@ fn resume_scale_markers_are_validated_before_reading() {
                 forged[pos] = lo;
                 forged[pos + 1] = hi;
                 let mut next = vec![42.0; forged.len()];
+                let res = codec.restore(&forged, &ws).and_then(|mut s| {
+                    let out = codec.advance_row(&mut s, 40, &row_vals, Clock::Observations, &ws)?;
+                    codec.write_words(&s, &mut next)?;
+                    Ok(out)
+                });
                 assert!(
-                    codec.advance_scalar_words(&forged, &mut next, 40, &row_vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err(),
+                    res.is_err(),
                     "{name}: invalid scale marker [{lo}, {hi}] accepted"
                 );
                 assert!(next.iter().all(|&x| x == 42.0), "{name}: candidate mutated");
@@ -477,14 +516,13 @@ fn resume_scale_markers_are_validated_before_reading() {
         let mut forged = atr_words.clone();
         forged[atr_pos] = bad;
         let mut next = vec![42.0; forged.len()];
+        let res = atr.restore(&forged, &ws).and_then(|mut s| {
+            let out = atr.advance_row(&mut s, 40, &[Some(h.get_f64(40)), Some(l.get_f64(40)), Some(c.get_f64(40))], Clock::Observations, &ws)?;
+            atr.write_words(&s, &mut next)?;
+            Ok(out)
+        });
         assert!(
-            atr.advance_scalar_words(
-                &forged,
-                &mut next,
-                40,
-                &[Some(h.get_f64(40)), Some(l.get_f64(40)), Some(c.get_f64(40))].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
-                Clock::Observations,
-                &ws).is_err(),
+            res.is_err(),
             "atr: negative value {bad} accepted"
         );
         assert!(next.iter().all(|&x| x == 42.0));
@@ -570,11 +608,13 @@ fn a_lowered_atr_state_from_the_kernel_is_admitted() {
     let budget = MemoryBudget::with_cap(None);
     assert!(codec.restore(&words3, &budget.workspace("indicator checkpoint")).is_ok());
 
-    let mut next = vec![0.0; words3.len()];
+    let mut next = vec![0.0_f64; words3.len()];
+    let mut state3 = codec.restore(&words3, &ws).expect("restore lowered atr");
     let StepOutcome::Value(Some(val)) = codec
-        .advance_scalar_words(&words3, &mut next, 3, &[Some(f64::MAX), Some(-f64::MAX), Some(0.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
+        .advance_row(&mut state3, 3, &[Some(f64::MAX), Some(-f64::MAX), Some(0.0)], Clock::Observations, &ws)
         .expect("advance lowered atr")
     else { panic!("expected infinity from lowered ATR"); };
+    codec.write_words(&state3, &mut next).expect("write lowered atr");
     assert_eq!(val, f64::INFINITY);
 
     let cap4 = codec.capture(&[&high, &low, &close], 0, 0..4, &ws).expect("capture 4");
@@ -614,7 +654,7 @@ fn raw_batch_resumes_with_invalid_extents_do_not_panic_or_append() {
         ("asi", IndicatorKernel::AccumulativeSwing { limit: 2.0 }, vec![&short, &data, &data, &data]),
     ] {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        assert!(codec.column(&inputs, 0, &mut budget).is_err(), "{name}: unaligned columns accepted");
+        assert!(codec.column(&inputs, volas_core::PhysicalRow(0), &mut budget).is_err(), "{name}: unaligned columns accepted");
     }
 }
 
@@ -636,8 +676,13 @@ fn raw_scalar_resumes_decline_unaligned_inputs_before_writing() {
         let mut words = vec![0.0; start.word_len()];
         codec.write_words(&start, &mut words).expect(name);
         let mut next = vec![42.0; words.len()];
+        let res = codec.restore(&words, &ws).and_then(|mut s| {
+            let out = codec.advance_row(&mut s, 1, &wrong_vals, Clock::Observations, &ws)?;
+            codec.write_words(&s, &mut next)?;
+            Ok(out)
+        });
         assert!(
-            codec.advance_scalar_words(&words, &mut next, 1, &wrong_vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err(),
+            res.is_err(),
             "{name}: wrong input arity accepted"
         );
         assert!(next.iter().all(|&x| x == 42.0), "{name}: candidate mutated");

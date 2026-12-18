@@ -84,7 +84,7 @@ fn squeeze_applies_nan_policy_to_generated_true_range_under_both_clocks() {
 #[test]
 fn mavp_clips_fractional_and_extreme_selectors_across_a_checkpoint() {
     use volas_compute::metadata::MaKind;
-    use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
+    use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
     use volas_core::Scalar;
 
     let prices = Column::f64((1..=9).map(f64::from).collect());
@@ -99,8 +99,8 @@ fn mavp_clips_fractional_and_extreme_selectors_across_a_checkpoint() {
     }, IndicatorOptions::default()).unwrap();
 
     let mut budget = MemoryBudget::host_default();
-    let expected = codec.column(&[&prices, &clipped], 20, &mut budget).unwrap();
-    let actual = codec.column(&[&prices, &selectors], 20, &mut budget).unwrap();
+    let expected = codec.column(&[&prices, &clipped], volas_core::PhysicalRow(20), &mut budget).unwrap();
+    let actual = codec.column(&[&prices, &selectors], volas_core::PhysicalRow(20), &mut budget).unwrap();
     for row in 0..prices.len() {
         assert_eq!(actual.is_valid(row), expected.is_valid(row));
         assert_eq!(actual.get_f64(row).to_bits(), expected.get_f64(row).to_bits());
@@ -112,14 +112,14 @@ fn mavp_clips_fractional_and_extreme_selectors_across_a_checkpoint() {
     let mut record = workspace.vec::<u8>(0).unwrap();
     codec.encode_state(&checkpoint, &mut record, &workspace).unwrap();
     let mut state = codec.decode_state(record.as_slice(), &workspace).unwrap();
+    let step_input = volas_compute::IndicatorInput { columns: &[&prices, &selectors], origin: volas_core::PhysicalRow(20) };
     for row in 5..prices.len() {
         assert_eq!(state.next_row(), 20 + row);
-        let StepOutcome::Value(value) = codec.advance_scalar_row(
-            &mut state, 20 + row, &[Scalar::F64(prices.get_f64(row)), Scalar::F64(selectors.get_f64(row))],
-            codec.clock(), &workspace,
+        let volas_compute::IndicatorStep::Value(Scalar::F64(value)) = codec.step(
+            &mut state, step_input, volas_core::PhysicalRow(20 + row), &workspace,
         ).unwrap() else { panic!("dense MAVP checkpoint requires replay") };
-        assert_eq!(value.is_some(), expected.is_valid(row));
-        assert_eq!(value.map(f64::to_bits), Some(expected.get_f64(row).to_bits()));
+        assert!(expected.is_valid(row));
+        assert_eq!(value.to_bits(), expected.get_f64(row).to_bits());
     }
 }
 
@@ -138,10 +138,10 @@ fn ttm_squeeze_capture_history_and_replay_required_preserve_state_and_budget() {
     ).unwrap();
 
     let mut budget = MemoryBudget::with_cap(Some(1 << 20));
-    let batch = codec.column(&[&high, &low, &close], 10, &mut budget).unwrap();
+    let batch = codec.column(&[&high, &low, &close], volas_core::PhysicalRow(10), &mut budget).unwrap();
 
-    let input = IndicatorInput { columns: &[&high, &low, &close], origin: 10 };
-    let need = codec.required_history(input, 16, None).unwrap();
+    let input = IndicatorInput { columns: &[&high, &low, &close], origin: volas_core::PhysicalRow(10) };
+    let need = codec.required_history(input, volas_core::PhysicalRow(16), None).unwrap();
     assert_eq!(need.earliest_exact_row, Some(13));
     assert_eq!(need.retain_from, 13);
     assert_eq!(need.first_mark, Some(11));
@@ -149,8 +149,8 @@ fn ttm_squeeze_capture_history_and_replay_required_preserve_state_and_budget() {
     let ws = budget.workspace("ttm squeeze capture");
     let plan = codec.prepare_capture(CaptureRequest {
         input,
-        rows: 10..15,
-        marks: &[12, 14],
+        rows: volas_core::PhysicalRow(10)..volas_core::PhysicalRow(15),
+        marks: &[volas_core::PhysicalRow(12), volas_core::PhysicalRow(14)],
         initial: None,
     }).unwrap();
     let mut capture = plan.capture(&ws).unwrap();
@@ -166,7 +166,7 @@ fn ttm_squeeze_capture_history_and_replay_required_preserve_state_and_budget() {
     let mut before = ws.vec::<u8>(0).unwrap();
     codec.encode_state(&capture.end, &mut before, &ws).unwrap();
     let committed_before = budget.committed();
-    let step = codec.step(&mut capture.end, input, 15, &ws).unwrap();
+    let step = codec.step(&mut capture.end, input, volas_core::PhysicalRow(15), &ws).unwrap();
     assert_eq!(step, IndicatorStep::ReplayRequired);
     assert_eq!(capture.end.next_row(), 15);
     assert_eq!(budget.committed(), committed_before);
@@ -209,13 +209,13 @@ fn replay_required_on_rescale_decline_leaves_state_and_budget_unchanged() {
     let step_row = series.len() - 1;
 
     let prices = Column::f64(series);
-    let input = IndicatorInput { columns: &[&prices], origin: 0 };
+    let input = IndicatorInput { columns: &[&prices], origin: volas_core::PhysicalRow(0) };
     let budget = MemoryBudget::with_cap(Some(1 << 20));
     let ws = budget.workspace("rescale decline test");
 
     let mut state = codec.prepare_capture(CaptureRequest {
         input,
-        rows: 0..step_row,
+        rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(step_row),
         marks: &[],
         initial: None,
     }).unwrap().capture(&ws).unwrap().end;
@@ -223,7 +223,7 @@ fn replay_required_on_rescale_decline_leaves_state_and_budget_unchanged() {
     let mut before = ws.vec::<u8>(0).unwrap();
     codec.encode_state(&state, &mut before, &ws).unwrap();
     let committed_before = budget.committed();
-    let outcome = codec.step(&mut state, input, step_row, &ws).unwrap();
+    let outcome = codec.step(&mut state, input, volas_core::PhysicalRow(step_row), &ws).unwrap();
     assert_eq!(outcome, IndicatorStep::ReplayRequired);
     assert_eq!(state.next_row(), step_row);
     assert_eq!(budget.committed(), committed_before);
@@ -256,15 +256,19 @@ fn mixed_ordinary_and_spill_allocation_rolls_back_atomically_on_budget_cap() {
     prices.push(2.0_f64.powi(-1000));
     let input = Column::f64(prices.clone());
 
-    let tight_cap = (prices.len() * size_of::<f64>()) as u128
-        + volas_core::BUFFER_OWNER_BYTES;
+    let owner_bytes = {
+        let p = MemoryBudget::host_default();
+        let _sb = p.workspace("probe").admit_wide_spill().unwrap();
+        p.committed()
+    };
+    let tight_cap = (prices.len() * size_of::<f64>()) as u128 + owner_bytes;
     let mut tight = MemoryBudget::with_cap(Some(tight_cap as u64));
-    let err = codec.column(&[&input], 0, &mut tight).unwrap_err();
+    let err = codec.column(&[&input], volas_core::PhysicalRow(0), &mut tight).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
     assert_eq!(tight.committed(), 0);
 
     let mut ample = MemoryBudget::with_cap(Some(1 << 20));
-    let ok = codec.column(&[&input], 0, &mut ample).unwrap();
+    let ok = codec.column(&[&input], volas_core::PhysicalRow(0), &mut ample).unwrap();
     assert_eq!(ok.len(), prices.len());
 }
 
@@ -289,22 +293,22 @@ fn mavp_required_history_and_step_track_dormant_periods() {
 
     let budget = MemoryBudget::with_cap(Some(1 << 20));
     let ws = budget.workspace("mavp history and step");
-    let input = IndicatorInput { columns: &[&prices, &periods], origin: 100 };
+    let input = IndicatorInput { columns: &[&prices, &periods], origin: volas_core::PhysicalRow(100) };
     let mut capture = codec.prepare_capture(CaptureRequest {
         input,
-        rows: 100..104,
-        marks: &[102],
+        rows: volas_core::PhysicalRow(100)..volas_core::PhysicalRow(104),
+        marks: &[volas_core::PhysicalRow(102)],
         initial: None,
     }).unwrap().capture(&ws).unwrap();
     assert_eq!(capture.marks.len(), 1);
 
     // At row 104, periods 3 and 4 are still dormant in Body::MavpCovered, so
     // prefix history from row 100 is required to replay them on first selection.
-    let need = codec.required_history(input, 104, Some(&capture.end)).unwrap();
+    let need = codec.required_history(input, volas_core::PhysicalRow(104), Some(&capture.end)).unwrap();
     assert_eq!(need.retain_from, 100);
     assert_eq!(need.earliest_exact_row, Some(104));
 
-    let step4 = codec.step(&mut capture.end, input, 104, &ws).unwrap();
+    let step4 = codec.step(&mut capture.end, input, volas_core::PhysicalRow(104), &ws).unwrap();
     assert!(matches!(step4, IndicatorStep::Value(Scalar::F64(_))));
     assert_eq!(capture.end.next_row(), 105);
 }

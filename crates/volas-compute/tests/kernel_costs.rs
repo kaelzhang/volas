@@ -198,7 +198,19 @@ fn an_unseeded_signal_line_publishes_no_period_sized_terminal_state() {
     .unwrap();
     let ws = test_ws(1 << 16);
     let (pass, _, bytes) = counted(|| {
-        codec.capture_pass(&[&bars, &bars, &bars, &bars], 0, 0..3, &[1, 2], &ws).unwrap()
+        codec
+            .prepare_capture(volas_compute::CaptureRequest {
+                input: volas_compute::IndicatorInput {
+                    columns: &[&bars, &bars, &bars, &bars],
+                    origin: volas_core::PhysicalRow(0),
+                },
+                rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(3),
+                marks: &[volas_core::PhysicalRow(1), volas_core::PhysicalRow(2)],
+                initial: None,
+            })
+            .unwrap()
+            .capture(&ws)
+            .unwrap()
     });
     assert_eq!(pass.values.len(), 3);
     assert!((0..3).all(|row| !pass.values.is_valid(row)));
@@ -288,7 +300,6 @@ fn midpoint_prices_need_only_one_window_of_extrema_scratch() {
     let bitmap_bytes = high.len().div_ceil(64) * size_of::<u64>();
     let budget_limit = (3 * high.len() + 2 * period) * size_of::<f64>()
         + bitmap_bytes
-        + volas_core::BUFFER_OWNER_BYTES as usize
         + 1280;
     let mut budget = MemoryBudget::host_default();
     for low_col in [&high, &low] {

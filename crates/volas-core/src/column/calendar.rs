@@ -198,55 +198,49 @@ impl Column {
         let n = ns.len();
         let source_validity = &self.validity;
         let present = self.count();
-        let formatter = if present == 0 {
-            None
+        let mut scope = budget.scope();
+        let workspace = scope.workspace("string bytes");
+        let formatter = datetime::Strftime::new_in_budget(fmt, &workspace)?;
+        let (total_bytes, scratch_bytes) = if present == 0 {
+            (0, 0)
+        } else if formatter.is_fixed_width() {
+            let sample = (0..n).find(|&row| source_validity.is_valid(row)).expect("present datetime");
+            let per_row = formatter.output_bytes(ns[sample], &Tz::DATETIME_COLUMN)?;
+            (per_row * present as u128, per_row)
         } else {
-            Some(datetime::Strftime::new_in_budget(fmt, budget)?)
-        };
-        let (total_bytes, scratch_bytes) = match &formatter {
-            None => (0, 0),
-            Some(formatter) if formatter.is_fixed_width() => {
-                let sample = (0..n).find(|&row| source_validity.is_valid(row)).expect("present datetime");
-                let per_row = formatter.output_bytes(ns[sample], &Tz::DATETIME_COLUMN)?;
-                (per_row * present as u128, per_row)
-            }
-            Some(formatter) => {
-                let mut sum = 0;
-                let mut largest = 0;
-                for (row, &instant) in ns.iter().enumerate() {
-                    if source_validity.is_valid(row) {
-                        let each = formatter.output_bytes(instant, &Tz::DATETIME_COLUMN)?;
-                        sum += each;
-                        largest = largest.max(each);
-                    }
+            let mut sum = 0;
+            let mut largest = 0;
+            for (row, &instant) in ns.iter().enumerate() {
+                if source_validity.is_valid(row) {
+                    let each = formatter.output_bytes(instant, &Tz::DATETIME_COLUMN)?;
+                    sum += each;
+                    largest = largest.max(each);
                 }
-                (sum, largest)
             }
+            (sum, largest)
         };
         let data_len = usize::try_from(total_bytes)
             .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
         let scratch_len = usize::try_from(scratch_bytes)
             .map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
-        let token_bytes = formatter.as_ref().map_or(0, datetime::Strftime::token_bytes);
-        let output_bytes = super::selection::storage_bytes(crate::DType::Utf8, n, false, total_bytes);
-        let peak = output_bytes.saturating_add(scratch_bytes).saturating_add(token_bytes);
-        budget.check_transient(n, peak, "strftime bytes")?;
-        let mut scope = budget.scope();
-        let workspace = scope.workspace("string bytes");
-        let _token_guard = workspace.with_role("strftime tokens").reserve(1, token_bytes)?;
+        let count = n.checked_add(1)
+            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+        let peak = (scratch_len as u128)
+            .saturating_add((count as u128).saturating_mul(8))
+            .saturating_add(data_len as u128)
+            .saturating_add(Buffer::<i64>::VEC_OWNER_BYTES as u128)
+            .saturating_add(if data_len > 0 { Buffer::<u8>::VEC_OWNER_BYTES as u128 } else { 0 });
+        drop(workspace.reserve(count, peak)?);
         let scratch_vec = workspace.with_role("strftime bytes").vec::<u8>(scratch_len)?;
         let (scratch_raw, _scratch_owner) = scratch_vec.into_parts();
         let mut scratch = String::from_utf8(scratch_raw).expect("empty UTF-8 scratch");
         let off_ws = workspace.with_role("string offsets");
-        let count = n.checked_add(1)
-            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
         let mut offsets = off_ws.vec::<i64>(count)?;
         offsets.try_push(0, &off_ws)?;
         let mut data = workspace.vec::<u8>(data_len)?;
         for (row, &instant) in ns.iter().enumerate() {
             if source_validity.is_valid(row) {
-                formatter.as_ref().expect("present datetime")
-                    .write_prepared(instant, &Tz::DATETIME_COLUMN, &mut scratch);
+                formatter.write_prepared(instant, &Tz::DATETIME_COLUMN, &mut scratch);
                 data.try_extend_from_slice(scratch.as_bytes(), &workspace)?;
             }
             let offset = i64::try_from(data.len())

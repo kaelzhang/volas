@@ -218,7 +218,7 @@ directive 引擎分别读取有效位与载荷。`volas::IndicatorOptions` 指�
 - **参数校验**：`validate_window`、`validate_alpha`、`validate_quantile` 与 `validate_rank` 可独立于数据校验参数。非法参数（如 `window == 0`、`min_periods > window`、`alpha` 超出 `(0, 1]`、`q` 超出 `[0, 1]`、不支持的 `RankMethod` 或配对列长度不一致）会在读取任何行前被拒绝，并以 `Err(VolasError::Value(_))` 返回。
 
 ```rust
-use volas::compute::window::{self, WindowMetric, WindowRequest};
+use volas::compute::window::{self, ObsCount, RowSpan, WindowMetric, WindowRequest, WindowSpan};
 use volas::{Column, MemoryBudget, ReductionOptions, VolasError};
 
 let values = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
@@ -231,8 +231,8 @@ assert_eq!(avg.to_f64_vec().unwrap()[3], 3.5);
 
 // 等价的类型化 WindowRequest（支持居中窗口与 run_frame）。
 let req = WindowRequest::Trailing {
-    window: 2,
-    min_periods: 2,
+    span: WindowSpan::Fixed(RowSpan(2)),
+    min_periods: ObsCount(2),
     center: false,
     metric: WindowMetric::Mean,
     options: ReductionOptions::default(),
@@ -365,14 +365,13 @@ Rust 增量输入可用 `volas::time::Cumulator::append(&mut self, fine, &mut bu
 可失败的函数返回 `Result<_, VolasError>`（单一错误枚举；`RowGroups` 操作返回 `Result<_, (usize, VolasError)>`，附带失败分组索引）——对非法输入不 panic。格式错误或显式写出的未知命令在 `parse` 处报错。单独的名称在执行时根据 frame 解析为列或命令。
 
 ```rust
-use volas::VolasError;
-use volas::directive::parse;
+use volas::directive::{parse, DirectiveError};
 
 let ok = parse("ma:2");
 assert!(ok.is_ok());
 
-assert!(matches!(parse("definitely_not_an_indicator:5"), Err(VolasError::Directive(_))));
-assert!(matches!(parse("ma:)"), Err(VolasError::Parse(_))));
+assert!(matches!(parse("definitely_not_an_indicator:5"), Err(DirectiveError::Directive(_))));
+assert!(matches!(parse("ma:)"), Err(DirectiveError::Parse(_))));
 ```
 
 ## crate 结构

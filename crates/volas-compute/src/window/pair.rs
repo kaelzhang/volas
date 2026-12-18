@@ -22,11 +22,9 @@ fn direct_at[const FINITE: bool]::[FINITE](
     i: usize,
     minimum: usize,
     statistic: PairStatistic,
-    present_rows: &mut Vec<(f64, f64)>,
+    present_rows: &mut [(f64, f64)],
     budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
-    #[cfg(all(test, volas_test_work))]
-    super::tests::count_statistic_work(i + 1 - start);
     let rows = x[start..=i].iter().copied().zip(y[start..=i].iter().copied());
     if FINITE {
         let n = rows.len();
@@ -35,9 +33,14 @@ fn direct_at[const FINITE: bool]::[FINITE](
         }
         return direct_rows(rows, n, statistic, budget);
     }
-    present_rows.clear();
-    present_rows.extend(rows.filter(|&row| present(row)));
-    direct_present(present_rows, minimum, statistic, budget)
+    let mut count = 0;
+    for row in rows {
+        if present(row) {
+            present_rows[count] = row;
+            count += 1;
+        }
+    }
+    direct_present(&present_rows[..count], minimum, statistic, budget)
 }
 }
 
@@ -77,12 +80,6 @@ fn direct_rows(
     }
 }
 
-pub(super) fn recovery_bytes(rows: usize, window: usize, finite: bool) -> u128 {
-    // Only non-finite inputs stage a filtered copy of present pairs.
-    let buffers = if finite { 0 } else { 1 };
-    buffers * rows.min(window) as u128 * size_of::<(f64, f64)>() as u128
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn slide_into<const FINITE: bool>(
     x: &[f64],
@@ -90,18 +87,18 @@ pub(super) fn slide_into<const FINITE: bool>(
     window: usize,
     minimum: usize,
     statistic: PairStatistic,
-    mut out: Vec<f64>,
-    mut present_rows: Vec<(f64, f64)>,
+    out: &mut [f64],
+    present_rows: &mut [(f64, f64)],
     budget: &SpillBudget,
-) -> Result<Vec<f64>, SpillExhausted> {
+) -> Result<(), SpillExhausted> {
     let mut read_direct = |start, i| {
-        direct_at::<FINITE>(x, y, start, i, minimum, statistic, &mut present_rows, budget)
+        direct_at::<FINITE>(x, y, start, i, minimum, statistic, present_rows, budget)
     };
     if window.min(x.len()) <= DIRECT_ROWS {
-        for i in 0..x.len() {
-            out.push(read_direct(win_start(i, window), i)?);
+        for (i, slot) in out.iter_mut().take(x.len()).enumerate() {
+            *slot = read_direct(win_start(i, window), i)?;
         }
-        return Ok(out);
+        return Ok(());
     }
     let correlation = matches!(statistic, PairStatistic::Correlation);
     let mut state = SlidingPairState::with_budget(budget);
@@ -111,14 +108,13 @@ pub(super) fn slide_into<const FINITE: bool>(
         }
         state.try_update((value, y[i]), true, correlation)?;
         let start = win_start(i, window);
-        let value = if state.count() < minimum {
+        out[i] = if state.count() < minimum {
             f64::NAN
         } else if i - start < DIRECT_ROWS || !state.can_slide() {
             read_direct(start, i)?
         } else {
             state.try_read(statistic)?
         };
-        out.push(value);
     }
-    Ok(out)
+    Ok(())
 }

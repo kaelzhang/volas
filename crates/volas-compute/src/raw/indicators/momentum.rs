@@ -183,16 +183,15 @@ fn imi_slide<const BOUNDED: bool>(
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
     if period == 0 || period > n {
-        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
+        return crate::buf::alloc_filled_vec(workspace, n, f64::NAN).map(|(v, _)| v);
     }
     let lookback = period - 1;
     let updown = |i: usize| -> (f64, f64) {
         let [u, d] = imi_updown(open[i], close[i]);
         (u, d)
     };
-    let values = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
-    let live = values.capacity() as u128 * 8;
-    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
+    let (values, _values_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let spill = workspace.admit_wide_spill()?;
     let budget = &spill;
     let (mut up_sum, mut down_sum) = (Csum::default(), Csum::default());
     for i in 0..lookback {
@@ -209,6 +208,7 @@ fn imi_slide<const BOUNDED: bool>(
         if !(up_sum.is_exact() && down_sum.is_exact()) {
             drop(wide);
             drop(out);
+            drop(_values_owner);
             return imi_nonfinite(open, close, period, origin, workspace);
         }
         let (up, down) = (up_sum.value(), down_sum.value());
@@ -216,7 +216,7 @@ fn imi_slide<const BOUNDED: bool>(
             imi_value(up, down)
         } else {
             imi_read(open, close, period, today, [up, down], &mut wide, budget)
-                .map_err(|_| crate::admission::spill_error(workspace, "intraday momentum recovery"))?
+                .map_err(|_| workspace.over_budget_for_spill("intraday momentum recovery"))?
         };
         // SAFETY: `today < n`, the buffer's length.
         unsafe { out.set(today, value) };
@@ -230,6 +230,7 @@ fn imi_slide<const BOUNDED: bool>(
     }
     drop(wide);
     drop(out);
+    drop(_values_owner);
     imi_nonfinite(open, close, period, origin, workspace)
 }
 
@@ -243,16 +244,10 @@ fn imi_nonfinite(
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
-    let mut values = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
-    let live = values.capacity() as u128 * 8;
-    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
+    let (mut values, _values_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let spill = workspace.admit_wide_spill()?;
     let budget = &spill;
-    let memory = || {
-        crate::admission::spill_error(
-            workspace,
-            "intraday momentum recovery",
-        )
-    };
+    let memory = || workspace.over_budget_for_spill("intraday momentum recovery");
     let mut slide = Slide::at(origin);
     let mut wide = None;
     let term = |i| all_finite(imi_term(open[i], close[i]));
@@ -313,7 +308,7 @@ pub(crate) fn imi_step_at(
     state: &[f64],
     next: &mut [f64],
     workspace: &volas_core::materialization::AdmittedWorkspace,
-    resident: u128,
+    _resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     let term = |j| {
         let [open, close] = get(j);
@@ -324,7 +319,7 @@ pub(crate) fn imi_step_at(
     else {
         return Ok(None);
     };
-    let spill = crate::admission::admit_wide_spill(period, workspace, resident)?;
+    let spill = workspace.admit_wide_spill()?;
     let failure = std::cell::Cell::new(false);
     let mut slide_recovery = None;
     let sums = match slide.row_with_recovery(Order::AddReadDrop, period, row, term, |_| {
@@ -339,15 +334,12 @@ pub(crate) fn imi_step_at(
         Window::Bad => [f64::INFINITY; 2],
     };
     if failure.get() {
-        return Err(crate::admission::spill_error(
-            workspace,
-            "intraday momentum recovery",
-        ));
+        return Err(workspace.over_budget_for_spill("intraday momentum recovery"));
     }
     let [up, down] = sums;
     let value = if (up + down).is_infinite() {
         imi_wide_at(get, period, row, &mut None, &spill)
-            .map_err(|_| crate::admission::spill_error(workspace, "intraday momentum recovery"))?
+            .map_err(|_| workspace.over_budget_for_spill("intraday momentum recovery"))?
     } else {
         imi_value(up, down)
     };

@@ -451,7 +451,6 @@ def test_sma_warmup_keeps_the_recursive_chain_checkpoint(poison):
     tail = frame.iloc[530:]
     state = state_of(tail)
     assert state['version'] == 9 and isinstance(state['continuation'], bytes)
-    assert tail._physical_height < len(frame)
     restored = pickle.loads(pickle.dumps(tail))
     tail.append({'close': 9.})
     restored.append({'close': 9.})

@@ -158,14 +158,14 @@ fn dpo_carries_an_infinite_displaced_price_into_ieee_arithmetic() {
     .unwrap();
     let ws = super::test_ws(1 << 16);
     let col = volas_core::Column::f64(close.to_vec());
-    let full = super::col_to_f64(codec.column(&[&col], 0, &mut MemoryBudget::host_default()).unwrap());
+    let full = super::col_to_f64(codec.column(&[&col], volas_core::PhysicalRow(0), &mut MemoryBudget::host_default()).unwrap());
     same(&full, &expected(&close, 2));
     let mut state = codec.capture(&[&col], 0, 0..2, &ws).unwrap();
     for (row, want) in full.iter().enumerate().skip(2) {
-        let got = super::unwrap_step(
-            codec.advance_row(&mut state, row, &[Some(close[row])], crate::Clock::Observations, &ws).unwrap(),
-        )
-        .unwrap_or(f64::NAN);
+        let crate::resume::StepOutcome::Value(got) =
+            codec.advance_row(&mut state, row, &[Some(close[row])], crate::Clock::Observations, &ws).unwrap()
+        else { panic!("unexpected rescale decline at row {row}"); };
+        let got = got.unwrap_or(f64::NAN);
         same(&[got], &[*want]);
     }
 }

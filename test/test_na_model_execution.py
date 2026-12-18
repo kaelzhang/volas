@@ -132,14 +132,12 @@ def test_bounded_cache_keeps_its_bound_options_through_checkpoint_and_pickle():
     options = {"nan_policy": "omit", "ignore_na": False}
     seed = [2.0, 4.0, float("nan"), 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0]
     source = volas.DataFrame({"close": seed}, window=3, max_lookback=[directive], **options)
-    assert source._physical_height == 5
 
     # Public slicing drops the window, leaving a 5-row unwindowed frame with carried continuation;
     # re-windowing to capacity 5 promotes it while preserving the bound options.
     sliced = volas.DataFrame({"close": seed}, window=5, max_lookback=[directive], **options).iloc[:]
-    assert sliced._physical_height == 5 and len(sliced) == 5
+    assert len(sliced) == 5
     promoted = volas.DataFrame(sliced, window=3, max_lookback=2)
-    assert promoted._physical_height == 5
     assert promoted[directive].to_list() == source[directive].to_list()
     with pytest.raises(ValueError, match="different options"):
         promoted.exec(directive, nan_policy="raise")
@@ -152,7 +150,6 @@ def test_bounded_cache_keeps_its_bound_options_through_checkpoint_and_pickle():
     assert bounded_state["version"] == 9 and isinstance(bounded_state["continuation"], bytes)
 
     restored = pickle.loads(pickle.dumps(promoted))
-    assert restored._physical_height == 5
     assert restored[directive].to_list() == source[directive].to_list()
     with pytest.raises(ValueError, match="different options"):
         restored.exec(directive, nan_policy="raise")
@@ -164,12 +161,10 @@ def test_bounded_cache_keeps_its_bound_options_through_checkpoint_and_pickle():
 
     promoted.append(new_rows)
     promoted.fulfill()
-    assert promoted._physical_height == 5
     np.testing.assert_array_equal(promoted[directive].to_numpy(), expected)
 
     restored.append(new_rows)
     restored.fulfill()
-    assert restored._physical_height == 5
     np.testing.assert_array_equal(restored[directive].to_numpy(), expected)
 
 

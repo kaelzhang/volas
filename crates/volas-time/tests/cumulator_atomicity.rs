@@ -15,7 +15,7 @@ fn a_large_prior_checkpoint_requires_room_before_initial_publication() {
     let mut budget = MemoryBudget::with_cap(Some(120_000));
     let mut cum = Cumulator::new(TimeFrame::Sec1, AggSpec::new(CombineOp::Replace, []));
     let result = cum.append(&fine, &mut budget);
-    assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
+    assert!(matches!(result, Err(volas_time::TimeError::Core(VolasError::Memory(_)))), "{result:?}");
     assert!(cum.forming_bar().is_none());
     assert!(cum.last(&mut budget).unwrap().is_none());
     assert_eq!(cum.frame(&mut budget).unwrap().height(), 0);
@@ -59,7 +59,7 @@ fn refused_period_growth_preserves_both_the_aggregate_and_raw_timestamps() {
     let committed = budget.committed();
     let ballast = budget.workspace("held data").reserve(1, budget.remaining()).unwrap();
     let error = cum.append(&next, &mut budget).unwrap_err();
-    assert!(matches!(error, VolasError::Memory(_)), "{error:?}");
+    assert!(matches!(error, volas_time::TimeError::Core(VolasError::Memory(_))), "{error:?}");
     assert_eq!(budget.committed(), budget.limit());
     drop(ballast);
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 8192);
@@ -123,9 +123,7 @@ fn explicit_overrides_are_checked_even_when_equal_to_the_baseline() {
         cumulate(&input, tf, &explicit).unwrap_err(),
         FormingBar::from_bars(input.clone(), tf, explicit.clone(), &mut budget).err().unwrap(),
     ] {
-        assert_eq!(err, VolasError::Value(
-            "aggregation spec: column \"volume\" is not in the input frame".into(),
-        ));
+        assert_eq!(err, volas_time::TimeError::MissingOverrideColumn { column: "volume".into() });
     }
     assert_eq!(cumulate(&input, tf, &AggSpec::ohlcv()).unwrap().columns()[0].as_f64().unwrap(), [1.0]);
 }

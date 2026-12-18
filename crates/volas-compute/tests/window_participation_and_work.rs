@@ -25,20 +25,20 @@ fn integer_domain_precedes_lagged_and_joint_participation() {
             IndicatorKernel::HistoricalVolatility { period: 3, annualization: 252.0 },
         ] {
             let codec = IndicatorCodec::new(kernel, options).unwrap();
-            assert_precision(codec.column(&[&lagged], 10, &mut budget).unwrap_err(), 10);
+            assert_precision(codec.column(&[&lagged], volas_core::PhysicalRow(10), &mut budget).unwrap_err(), 10);
         }
         for kernel in [
             IndicatorKernel::VolumeWeightedAverage { period: 2 },
             IndicatorKernel::Correlation { period: 2 },
         ] {
             let codec = IndicatorCodec::new(kernel, options).unwrap();
-            assert_precision(codec.column(&[&prices, &gap], 10, &mut budget).unwrap_err(), 11);
+            assert_precision(codec.column(&[&prices, &gap], volas_core::PhysicalRow(10), &mut budget).unwrap_err(), 11);
         }
 
         let high_gap = &gap;
         let low = Column::f64(vec![0.0; 5]);
         let atr = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(2)), options).unwrap();
-        assert_precision(atr.column(&[high_gap, &low, &prices], 10, &mut budget).unwrap_err(), 11);
+        assert_precision(atr.column(&[high_gap, &low, &prices], volas_core::PhysicalRow(10), &mut budget).unwrap_err(), 11);
         assert_precision(indicators::ttm_squeeze_on(
             high_gap, &low, &prices, 2, 2.0, 1.5, 10, options, &mut budget,
         ).unwrap_err(), 11);
@@ -49,8 +49,13 @@ fn integer_domain_precedes_lagged_and_joint_participation() {
         let workspace = budget.workspace("single scalar admission");
         let codec = IndicatorCodec::new(IndicatorKernel::VolumeWeightedAverage { period: 2 }, options).unwrap();
         let mut state = codec.start(10, &workspace).unwrap();
-        let input = [volas_core::Scalar::I64(LARGE), volas_core::Scalar::NA(volas_core::DType::F64)];
-        assert!(matches!(codec.advance_scalar_row(&mut state, 10, &input, clock, &workspace), Err(VolasError::PrecisionLoss(_))));
+        let single_large = Column::i64(vec![LARGE]);
+        let single_na = Column::f64_with(vec![0.0], Validity::from_valid_iter(1, [false]).unwrap()).unwrap();
+        let input = volas_compute::IndicatorInput {
+            columns: &[&single_large, &single_na],
+            origin: volas_core::PhysicalRow(10),
+        };
+        assert!(matches!(codec.step(&mut state, input, volas_core::PhysicalRow(10), &workspace), Err(VolasError::PrecisionLoss(_))));
         assert_eq!(state.cursor().next_row, 10);
     }
     assert_eq!(budget.committed(), 0);
@@ -70,7 +75,13 @@ fn participating_nan_precedes_mathematical_minimum_after_availability() {
     for metric in [WindowMetric::Var(1), WindowMetric::Std(1), WindowMetric::Sem(1), WindowMetric::Skew, WindowMetric::Kurt] {
         for center in [false, true] {
             let run = |min_periods, options, budget: &mut MemoryBudget| {
-                WindowRequest::Trailing { window: 3, min_periods, center, metric, options }.run(&data, None, budget)
+                WindowRequest::Trailing {
+                    span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+                    min_periods: volas_compute::ObsCount(min_periods),
+                    center,
+                    metric,
+                    options,
+                }.run(&data, None, budget)
             };
             let validity: &[bool] = if center { &[true, true, !matches!(metric, WindowMetric::Skew | WindowMetric::Kurt)] } else { &[true, true, true] };
             let nan_rows: &[usize] = if center { &[0, 1] } else { &[0, 1, 2] };
@@ -96,12 +107,12 @@ fn participating_nan_precedes_mathematical_minimum_after_availability() {
         for clock in [Clock::Positions, Clock::Observations] {
             let options = IndicatorOptions { window_clock: clock, ..Default::default() };
             let codec = IndicatorCodec::new(kernel.clone(), options).unwrap();
-            let result = codec.column(&[&data], 0, &mut budget).unwrap();
+            let result = codec.column(&[&data], volas_core::PhysicalRow(0), &mut budget).unwrap();
             assert_nan_rows(&result, &[true, dedicated, dedicated], &[0]);
             if dedicated { assert_eq!(result.get_f64(1).to_bits(), 0); }
             let omit = IndicatorOptions { nan_policy: NanPolicy::Omit, ..options };
             let codec = IndicatorCodec::new(kernel.clone(), omit).unwrap();
-            assert_nan_rows(&codec.column(&[&data], 0, &mut budget).unwrap(), &[false, dedicated, dedicated], &[]);
+            assert_nan_rows(&codec.column(&[&data], volas_core::PhysicalRow(0), &mut budget).unwrap(), &[false, dedicated, dedicated], &[]);
         }
     }
 }
@@ -165,7 +176,7 @@ fn rsv_and_kdj_use_the_same_percentage_while_stochastic_keeps_its_rounding() {
     ];
     for (kernel, expected) in cases {
         let codec = IndicatorCodec::new(kernel, Default::default()).unwrap();
-        let result = codec.column(&[&high, &low, &close], 0, &mut budget).unwrap();
+        let result = codec.column(&[&high, &low, &close], volas_core::PhysicalRow(0), &mut budget).unwrap();
         assert_eq!(result.validity_mask(true).unwrap(), [true, true]);
         for (row, expected) in expected.into_iter().enumerate() {
             assert_eq!(result.get_f64(row).to_bits(), expected);
@@ -267,7 +278,13 @@ fn first_and_last_propagate_valid_nans_without_widening_float32() {
     let mut budget = MemoryBudget::host_default();
     for metric in [WindowMetric::First, WindowMetric::Last] {
         let run = |window, min_periods, options, budget: &mut MemoryBudget| {
-            WindowRequest::Trailing { window, min_periods, center: false, metric, options }
+            WindowRequest::Trailing {
+                span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)),
+                min_periods: volas_compute::ObsCount(min_periods),
+                center: false,
+                metric,
+                options,
+            }
                 .run(&source, None, budget)
         };
         let check = |result: Column, expected: [Option<f32>; 3]| {

@@ -40,7 +40,6 @@ def test_packed_observations_restore_without_expanding_gaps(host_cap_library):
         _, (state,) = frame.__reduce__()
         assert state["version"] == 9
         assert isinstance(state["continuation"], bytes) and len(state["continuation"]) < cap
-        assert frame._physical_height < 18
         assert cap == 98_304
         restored = volas_rs._unpickle(state)
         assert restored[name].to_list() == [6.5]
@@ -74,7 +73,7 @@ def test_stale_checkpoint_uses_its_original_dtype_key_on_restore(host_cap_librar
         frame["close"] = np.full(frame.shape[0], 7, dtype=np.int64)
         _, (state,) = frame.__reduce__()
         assert cap == 98_304 and state["version"] == 9
-        assert isinstance(state["continuation"], bytes) and frame._physical_height < 90
+        assert isinstance(state["continuation"], bytes)
         assert state["columns"][0][1][0] == "int64"
         try:
             frame.to_numpy()
@@ -111,7 +110,6 @@ def test_nested_windows_restore_independent_observations_and_coordinates():
     frame = DataFrame({"close": values}, window=1, max_lookback=[name], nan_policy="omit")
     _, (state,) = frame.__reduce__()
     assert state["version"] == 9 and isinstance(state["continuation"], bytes)
-    assert frame._physical_height < len(values)
     restored = pickle.loads(pickle.dumps(frame))
     restored.append(DataFrame({"close": [4.0]}))
     # The first full outer window is [1, -inf, +inf].

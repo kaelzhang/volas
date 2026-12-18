@@ -61,7 +61,7 @@ pub(crate) fn resolve_assignment(
     let series = borrowed::<PySeries>(value)?;
     let col = if let Some(series) = &series {
         series.inner.data().clone()
-    } else if crate::array_like::is_array(value)? {
+    } else if crate::array_detect::is_array(value)? {
         let input = crate::frame_input::Inspected::inspect(value, None, budget)?;
         let borrowed = input.budget().borrowed;
         let column = crate::frame_budget::materialize_input_in_budget(input, None, None, budget)?;
@@ -80,11 +80,10 @@ pub(crate) fn resolve_assignment(
         )));
     }
     if let Some(series) = series {
-        budget.transient(|scope| {
-            let index = labels.index_in(scope)?;
-            let selected = index.take_in_budget(rows, scope).map_err(pyerr)?;
-            require_aligned(&selected, series.inner.index())
-        })?;
+        let mut scope = budget.scope();
+        let index = labels.index_in(&mut scope)?;
+        let selected = index.take_in_budget(rows, &mut scope).map_err(pyerr)?;
+        require_aligned(&selected, series.inner.index())?;
     }
     Ok(col)
 }
@@ -105,7 +104,10 @@ pub(crate) fn as_bool_mask<'a>(
     {
         return Ok(None);
     }
-    if let Some(mask) = budget.transient(|scope| bool_mask_key(sel, scope, labels))? {
+    if let Some(mask) = {
+        let mut scope = budget.scope();
+        bool_mask_key(sel, &mut scope, labels)?
+    } {
         if mask.len() != height {
             return Err(crate::errors::val_err(format!(
                 "boolean mask length {} != axis length {height}", mask.len()
@@ -122,9 +124,10 @@ pub(crate) fn as_bool_mask<'a>(
 pub(crate) fn assignment_scalar(
     value: &Bound<'_, PyAny>, dtype: DType, scope: &mut volas_core::BudgetScope<'_>,
 ) -> PyResult<Column> {
-    let column = scope.transient(|scope| {
-        crate::cell_scalar::CellScalar::of(value)?.write_in_budget(dtype, scope)
-    })?;
+    let column = {
+        let mut sub = scope.scope();
+        crate::cell_scalar::CellScalar::of(value)?.write_in_budget(dtype, &mut sub)?
+    };
     scope.charge_persistent(1, column.allocated_bytes(), "assignment value").map_err(pyerr)?;
     Ok(column)
 }
@@ -156,9 +159,14 @@ pub(crate) fn fund_positions(
 pub(crate) fn reserve_positions(
     count: usize, role: &'static str, budget: &MemoryBudget,
 ) -> PyResult<Vec<usize>> {
-    budget.check_transient(count, count as u128 * size_of::<usize>() as u128, role)
+    let _guard = budget
+        .workspace(role)
+        .reserve(count, count as u128 * size_of::<usize>() as u128)
         .map_err(pyerr)?;
-    volas_core::reserve_rows(count, role).map_err(pyerr)
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, role)))?;
+    Ok(out)
 }
 
 /// Keep a contiguous filter as a stride and only allocate for disjoint rows.
@@ -178,9 +186,10 @@ pub(crate) fn filtered_rows(
 
 /// Admit the position directory before handing ordering to Core.
 pub(crate) fn index_order_in(index: &Index, ascending: bool, budget: &MemoryBudget) -> PyResult<Vec<usize>> {
-    budget.check_transient(
-        index.len(), index.len() as u128 * size_of::<usize>() as u128, "row positions for index sorting",
-    ).map_err(pyerr)?;
+    let _guard = budget
+        .workspace("row positions for index sorting")
+        .reserve(index.len(), index.len() as u128 * size_of::<usize>() as u128)
+        .map_err(pyerr)?;
     index.argsort(ascending).map_err(pyerr)
 }
 
@@ -188,9 +197,10 @@ pub(crate) fn top_positions_in(
     column: &Column, n: usize, ascending: bool, budget: &MemoryBudget,
 ) -> PyResult<Vec<usize>> {
     column.require_numeric().map_err(pyerr)?;
-    budget.check_transient(
-        column.len(), column.len() as u128 * size_of::<usize>() as u128, "sort positions",
-    ).map_err(pyerr)?;
+    let _guard = budget
+        .workspace("sort positions")
+        .reserve(column.len(), column.len() as u128 * size_of::<usize>() as u128)
+        .map_err(pyerr)?;
     column.top_positions(n, ascending).map_err(pyerr)
 }
 
@@ -285,8 +295,7 @@ fn position_rows(
     if sel.is_exact_instance_of::<numpy::PyUntypedArray>() {
         if let Some(array) = crate::numpy_input::numpy_input::<i64>(sel)? {
             let len = array.len();
-            budget.check_transient(len, len as u128 * size_of::<usize>() as u128, ROLE).map_err(pyerr)?;
-            let mut positions = volas_core::reserve_rows(len, ROLE).map_err(pyerr)?;
+            let mut positions = reserve_positions(len, ROLE, budget)?;
             let mut read = |value: i64| -> PyResult<()> {
                 let value = isize::try_from(value).unwrap_or(if value < 0 { isize::MIN } else { isize::MAX });
                 positions.push(norm_idx(value, height)?);
@@ -350,7 +359,9 @@ fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame, budget: &mut MemoryBudg
         let info = slice_indices(slice, width)?;
         return ColumnAxis::slice(slice, info.step, |_, _| {
             let count = info.slicelength;
-            budget.check_transient(count, count as u128 * size_of::<usize>() as u128, "column positions")
+            let _guard = budget
+                .workspace("column positions")
+                .reserve(count, count as u128 * size_of::<usize>() as u128)
                 .map_err(pyerr)?;
             positional_slice(&info).positions()
         });
@@ -383,7 +394,7 @@ fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame, budget: &mut MemoryBudge
     if let Some(positions) = crate::sequence::probe(crate::sequence::sequence_with_in(
         sel, "column positions", budget, |item| {
             let text = item.cast::<PyString>()?;
-            budget.check_transient(1, utf8.count(text)? as u128, "column label").map_err(pyerr)?;
+            let _guard = budget.workspace("column label").reserve(1, utf8.count(text)? as u128).map_err(pyerr)?;
             let name = crate::sequence::code_point_copy(text, "column label")?;
             Ok(std::ops::ControlFlow::Continue(Some(pos_of(&name)?)))
         },
@@ -400,7 +411,9 @@ fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame, budget: &mut MemoryBudge
             let end = if stop.is_none() { df.width() } else { pos_of(&stop.extract::<String>()?)? + 1 };
             let stride = stepped(lo, end, step);
             let (_, count, _) = stride.parts();
-            budget.check_transient(count, count as u128 * size_of::<usize>() as u128, "column positions")
+            let _guard = budget
+                .workspace("column positions")
+                .reserve(count, count as u128 * size_of::<usize>() as u128)
                 .map_err(pyerr)?;
             stride.positions().map_err(pyerr)
         });
@@ -418,14 +431,13 @@ fn projection_names<'a>(
         [col] => return Ok(std::borrow::Cow::Borrowed(std::slice::from_ref(&df.names()[*col]))),
         _ => {}
     }
-    let mut seen = volas_core::SeededHashSet::default();
+    let ws = scope.workspace("selected columns");
+    let mut seen = ws.hash_set::<usize>(columns.len().min(df.width())).map_err(pyerr)?;
     for &column in columns {
         if seen.contains(&column) {
             return Err(crate::errors::val_err(format!("duplicate column name {:?}", df.names()[column])));
         }
-        volas_core::grow_hashset_in_budget(scope, &mut seen, columns.len().min(df.width()), "selected columns")
-            .map_err(pyerr)?;
-        seen.insert(column);
+        seen.try_insert(column, &ws).map_err(pyerr)?;
     }
     drop(seen);
     let text = columns.iter().map(|&col| df.names()[col].len() as u128).sum::<u128>();
@@ -433,7 +445,10 @@ fn projection_names<'a>(
         columns.len(), columns.len() as u128 * size_of::<String>() as u128 + text,
         "selected column names",
     ).map_err(pyerr)?;
-    let mut names = volas_core::reserve_rows(columns.len(), "selected column names").map_err(pyerr)?;
+    let mut names = Vec::new();
+    names
+        .try_reserve_exact(columns.len())
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "selected column names")))?;
     for &col in columns {
         let source = &df.names()[col];
         let mut name = String::new();
@@ -451,12 +466,11 @@ fn select_columns_in<T>(
     budget: &mut MemoryBudget,
     resolve: impl FnOnce(&mut volas_core::BudgetScope<'_>) -> PyResult<T>,
 ) -> PyResult<T> {
-    budget.transient(|scope| {
-        if let RowSel::Positions(positions) = rows {
-            fund_positions(positions, "selected row positions", scope)?;
-        }
-        resolve(scope)
-    })
+    let mut scope = budget.scope();
+    if let RowSel::Positions(positions) = rows {
+        fund_positions(positions, "selected row positions", &mut scope)?;
+    }
+    resolve(&mut scope)
 }
 
 impl RowAxis {
@@ -488,8 +502,8 @@ fn select_2d(
     budget: &mut MemoryBudget,
 ) -> PyResult<Py<PyAny>> {
     let mut scope = budget.scope();
-    let df = view.physical().frame();
-    let start = view.range().0;
+    let df = view.view().physical_frame();
+    let phys = view.phys_range();
     if let ColumnAxis::Projection(positions) = &cols {
         fund_positions(positions, "selected column positions", &mut scope)?;
     }
@@ -499,7 +513,7 @@ fn select_2d(
             let mut positions = rows.checked_positions(&scope)?;
             fund_positions(&positions, "selected row positions", &mut scope)?;
             for row in &mut positions {
-                *row += start;
+                *row = view.resolve_row(*row).ok_or_else(|| crate::errors::index_err("index out of range"))?;
             }
             let source = volas_core::Series::new(
                 Some(df.names()[j].clone()), df.columns()[j].clone(), df.index().clone(),
@@ -507,17 +521,22 @@ fn select_2d(
             let series = crate::series_support::gather_series_in(&source, &positions, &mut scope)?;
             Ok(Py::new(py, series)?.into_any())
         }
-        (RowAxis::One(i), ColumnAxis::WholeFrame) => Ok(Py::new(py, row_at_in(df, start + i, &mut scope)?)?.into_any()),
+        (RowAxis::One(i), ColumnAxis::WholeFrame) => {
+            let row = view.resolve_row(i).ok_or_else(|| crate::errors::index_err("index out of range"))?;
+            Ok(Py::new(py, row_at_in(df, row, &mut scope)?)?.into_any())
+        }
         (RowAxis::Rows(sel), ColumnAxis::WholeFrame) => Ok(Py::new(py, pf.derive_rows_in(view, &sel, &mut scope)?)?.into_any()),
         (RowAxis::One(i), ColumnAxis::Projection(c)) => {
+            let row = view.resolve_row(i).ok_or_else(|| crate::errors::index_err("index out of range"))?;
             let names = projection_names(df, &c, &mut scope)?;
             let columns = c.iter().map(|&j| df.columns()[j].clone()).collect();
             let projection = DataFrame::new(names.into_owned(), columns, Some(df.index().as_ref().clone()))
                 .map_err(pyerr)?;
-            let sub = projection.take_in_budget(&[start + i], &mut scope).map_err(pyerr)?;
+            let sub = projection.take_in_budget(&[row], &mut scope).map_err(pyerr)?;
             Ok(Py::new(py, PyRow { inner: sub })?.into_any())
         }
         (RowAxis::Rows(sel), ColumnAxis::Projection(c)) => {
+            let _ = phys;
             // The position vector stays live until projection has resolved its names.
             // Check names beside it and the row selector before deriving any rows.
             let names = select_columns_in(&sel, &mut scope, |scope| projection_names(df, &c, scope))?;
@@ -536,12 +555,12 @@ fn select_2d(
             {
                 return Err(uncarried_cached(cached));
             }
-            let role = "Python projection selectors";
-            let _selectors = scope.workspace(role)
-                .reserve(names.len(), names.len() as u128 * size_of::<&str>() as u128).map_err(pyerr)?;
-            let mut refs = volas_core::reserve_rows(names.len(), role).map_err(pyerr)?;
-            refs.extend(names.iter().map(String::as_str));
-            let inner = rows.inner.project_columns(&refs, &mut scope).map_err(crate::errors::service_pyerr)?;
+            let ws = scope.workspace("Python projection selectors");
+            let mut refs = ws.vec(names.len()).map_err(pyerr)?;
+            for name in names.iter() {
+                refs.try_push(name.as_str(), &ws).map_err(pyerr)?;
+            }
+            let inner = rows.inner.project_columns(refs.as_slice(), &mut scope).map_err(crate::errors::service_pyerr)?;
             let result = PyDataFrame::from_live(inner);
             Ok(Py::new(py, result)?.into_any())
         }
@@ -549,8 +568,8 @@ fn select_2d(
 }
 
 fn read_cell(py: Python<'_>, view: &Fresh<'_>, row: usize, column: usize) -> PyResult<Py<PyAny>> {
-    let (values, start) = view.cells(column);
-    np_scalar_to_py(py, values, start + row)
+    let phys = view.resolve_row(row).ok_or_else(|| crate::errors::index_err("index out of range"))?;
+    np_scalar_to_py(py, view.column(column), phys)
 }
 
 /// Split a `df.loc[rows, col]` / `df.iloc[rows, col]` assignment key into its two
@@ -648,7 +667,9 @@ impl CachedScalar {
 }
 
 pub(crate) fn clone_positions(positions: &[usize]) -> PyResult<Vec<usize>> {
-    let mut out = volas_core::reserve_rows(positions.len(), "cell-write positions").map_err(pyerr)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(positions.len())
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "cell-write positions")))?;
     out.extend_from_slice(positions);
     Ok(out)
 }
@@ -677,7 +698,7 @@ impl PyDataFrame {
             let values = resolve_assignment(value, frame.columns()[j].dtype(), &self.meta().labels(), &positions, scope)?;
             return self.write_cells(vec![(j, positions, values)], scope);
         }
-        if !matches!(columns, AssignmentColumns::All) && crate::array_like::is_array(value)? {
+        if !matches!(columns, AssignmentColumns::All) && crate::array_detect::is_array(value)? {
             return Err(crate::errors::type_err("array assignment requires a single selected column"));
         }
 
@@ -685,7 +706,10 @@ impl PyDataFrame {
         scope.charge_persistent(count, pos_bytes, "cell-write positions").map_err(pyerr)?;
         let mut scalar_cache = CachedScalar::new();
         let mut positions = positions;
-        let mut writes = volas_core::reserve_rows(count, "cell writes").map_err(pyerr)?;
+        let mut writes = Vec::new();
+        writes
+            .try_reserve_exact(count)
+            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "cell writes")))?;
         for i in 0..count {
             let j = if selected.is_empty() { i } else { selected[i] };
             let values = scalar_cache.get(value, frame.columns()[j].dtype(), scope)?;
@@ -727,7 +751,8 @@ pub(crate) fn slice_rows<'py>(
 ) -> Result<RowSel, crate::array_like::DeferredError<'py>> {
     let is_text = |o: &Bound<'_, PyAny>| o.is_instance_of::<PyString>();
     if is_text(&slice.getattr("start")?) || is_text(&slice.getattr("stop")?) {
-        budget.transient(|scope| label_rows(&*labels.index_in(scope)?, slice))
+        let mut scope = budget.scope();
+        label_rows(&*labels.index_in(&mut scope)?, slice)
     } else {
         Ok(positional_slice(&slice_indices(slice, labels.rows.len())?))
     }
@@ -807,7 +832,7 @@ impl DataFrameLoc {
                     AssignmentColumns::One(pf.live_column_position(&name)?)
                 }
             };
-            let len = pf.meta().range().1;
+            let len = pf.meta().height();
             let positions = loc_positions(&rows, &pf.meta().labels(), len, &mut scope)?;
             pf.assign_columns(columns, positions, value, &mut scope)?;
             Ok(())
@@ -840,7 +865,7 @@ impl DataFrameIat {
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let mut pf = self.parent.try_borrow_mut(py)?;
-        let i = norm_idx(key.0 .0, pf.meta().range().1)?;
+        let i = norm_idx(key.0 .0, pf.meta().height())?;
         let j = norm_idx(key.1 .0, pf.inner.frame().width())?;
         let target = pf.inner.frame().columns()[j].dtype();
         let mut budget = MemoryBudget::host_default();
@@ -903,7 +928,7 @@ pub(crate) fn scalar_label_position<'py>(
     key: &Bound<'py, PyAny>,
     labels: &Labels<'_>,
 ) -> Result<usize, crate::array_like::DeferredError<'py>> {
-    if key.is_instance_of::<PySlice>() || crate::array_like::is_array(key)? {
+    if key.is_instance_of::<PySlice>() || crate::array_detect::is_array(key)? {
         return Err(crate::errors::type_err("at requires a single row label").into());
     }
     labels.locate(key)

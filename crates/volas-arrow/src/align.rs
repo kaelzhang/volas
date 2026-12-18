@@ -16,7 +16,10 @@ use std::sync::Arc;
 use volas_core::materialization::{AllocationOwner, BudgetScope};
 use volas_core::{Result, VolasError};
 
-use crate::ffi::malformed;
+/// Malformed Arrow array error local to the alignment layer (keeps `align` a leaf module).
+fn malformed<T>(what: String) -> Result<T> {
+    Err(VolasError::Value(format!("malformed Arrow array: {what}")))
+}
 
 /// The widest alignment Arrow gives a buffer.
 const ARROW_ALIGNMENT: usize = 8;
@@ -88,16 +91,19 @@ fn role(dtype: &DataType) -> &'static str {
 /// stay where they lie (its views name them by position, not by the array's window).
 /// Nothing reads the result until the caller has validated it in full.
 pub(crate) fn realigned(data: &ArrayData, scope: &mut BudgetScope<'_>) -> Result<ArrayData> {
-    let mut children = volas_core::reserve_rows(data.child_data().len(), "Arrow alignment children")?;
+    let child_ws = scope.workspace("Arrow alignment children");
+    let mut children = child_ws.vec(data.child_data().len())?;
     for child in data.child_data() {
-        children.push(realigned(child, scope)?);
+        children.try_push(realigned(child, scope)?, &child_ws)?;
     }
+    let (children, _children_owner) = children.into_parts();
     let specs = layout(data.data_type()).buffers;
     let mut builder = data.clone().into_builder().child_data(children);
     if data.buffers().iter().zip(&specs).any(|(buffer, spec)| !borrowable(buffer, spec)) {
-        let mut buffers = volas_core::reserve_rows(data.buffers().len(), "Arrow alignment buffers")?;
+        let buf_ws = scope.workspace("Arrow alignment buffers");
+        let mut buffers = buf_ws.vec(data.buffers().len())?;
         for (i, buffer) in data.buffers().iter().enumerate() {
-            buffers.push(match specs.get(i) {
+            buffers.try_push(match specs.get(i) {
                 // a string view's data buffers, or a string's values: named by content
                 None | Some(BufferSpec::VariableWidth) => buffer.clone(),
                 Some(spec @ &BufferSpec::FixedWidth { byte_width, alignment }) => {
@@ -114,8 +120,9 @@ pub(crate) fn realigned(data: &ArrayData, scope: &mut BudgetScope<'_>) -> Result
                         data.data_type()
                     )))
                 }
-            });
+            }, &buf_ws)?;
         }
+        let (buffers, _buffers_owner) = buffers.into_parts();
         builder = builder.offset(0).buffers(buffers);
     }
     // SAFETY: the array is only moved here; the caller validates it in full before

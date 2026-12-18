@@ -97,7 +97,7 @@ fn forming_bar_rollover_refold_and_select_columns() {
 
     // Explicit rollover rejects same-period bar and accepts later-period bar.
     let same_period = bar_frame(&["2024-01-01 00:03:00"], &[1.0], &[1.0], &[1.0], &[1.0], &[1.0]);
-    assert!(matches!(fb.rollover(&same_period, 0, &mut budget), Err(VolasError::Value(_))));
+    assert!(matches!(fb.rollover(&same_period, 0, &mut budget), Err(volas_time::TimeError::Core(VolasError::Value(_)))));
 
     let later = bar_frame(&["2024-01-01 00:10:00"], &[20.0], &[22.0], &[19.0], &[21.0], &[5.0]);
     let rolled = fb.rollover(&later, 0, &mut budget).unwrap();
@@ -208,17 +208,19 @@ fn derived_periods_attach_to_the_destination_budget_and_refund_on_drop() {
         let mut source_budget = MemoryBudget::host_default();
         let source = FormingBar::seeded(grid, spec.clone(), &display, &mut source_budget).unwrap();
         let source_bytes = source_budget.committed();
-        let create = |entry, budget: &mut MemoryBudget| match entry {
-            "renamed" => source.renamed(&mapping, budget),
-            "relabelled" => source.relabelled(&display, budget).map(Option::unwrap),
-            "reseeded" => source.reseeded(&display, budget),
-            "seeded" => FormingBar::seeded(grid, spec.clone(), &display, budget).map_err(Into::into),
-            "restored" => checkpoint(&source, &display, budget),
-            "cumulated" => restore_raw_period(grid, spec.clone(), source.bars().unwrap(), budget),
-            _ => unreachable!(),
+        let create = |entry, budget: &mut MemoryBudget| -> Result<FormingBar, volas_time::TimeError> {
+            match entry {
+                "renamed" => source.renamed(&mapping, budget).map_err(Into::into),
+                "relabelled" => source.relabelled(&display, budget).map(Option::unwrap),
+                "reseeded" => source.reseeded(&display, budget),
+                "seeded" => FormingBar::seeded(grid, spec.clone(), &display, budget),
+                "restored" => checkpoint(&source, &display, budget),
+                "cumulated" => restore_raw_period(grid, spec.clone(), source.bars().unwrap(), budget),
+                _ => unreachable!(),
+            }
         };
         let mut budget = MemoryBudget::with_cap(Some(4_095));
-        assert!(matches!(create(entry, &mut budget), Err(VolasError::Memory(_))), "{entry}");
+        assert!(matches!(create(entry, &mut budget), Err(volas_time::TimeError::Core(VolasError::Memory(_)))), "{entry}");
         assert_eq!(budget.committed(), 0, "{entry}");
         let mut budget = MemoryBudget::with_cap(Some(32_768));
         let derived = create(entry, &mut budget).unwrap();

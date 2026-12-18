@@ -7,34 +7,26 @@
 mod chinese_readme {}
 
 pub use volas_core::{
-    Buffer, Column, ColumnView, CombineOp, DType, DataFrame, Element, FloatNaNMode, Index,
-    IndexKind, IoFailure, MembershipInput, MembershipValue, MemoryBudget, NanPolicy,
-    QuantileMethod, RangeLabels, RankMethod, ReductionOptions, Result, RowGroups, Scalar, Series,
-    StagedCellWrites, StrBuffer, Tz, Validity, VolasError, ZoneRules,
+    ArithOp, BinOp, Bitmap, BitmapView, BoolOp, BoolReduction, BudgetScope, Buffer, CastTarget,
+    CellKey, CellReplacement, CellWrite, ClipBound, CmpOp, Column, ColumnExport, ColumnView,
+    CombineOp, DType, DataFrame, DatetimeField, DatetimeName, DatetimePredicate, DuplicateKeep,
+    Element, FloatFacts, FloatNaNMode, Index, IndexKind, IntBound, Label, MembershipInput,
+    MembershipValue, MemoryBudget, NanPolicy, NumericSlice, Operand, PeriodGranularity, PeriodRows,
+    Placement, QuantileMethod, RangeLabels, RankMethod, Reduction, ReductionOptions, Replacement,
+    Result, RowGroups, Scalar, Series, SliceBound, SliceMode, SortOptions, StagedCellWrites,
+    StrBuffer, Tz, UnaryOp, Validity, VolasError, ZoneRules,
 };
-#[doc(hidden)]
-pub use volas_core::{
-    ArithOp, BinOp, Bitmap, BitmapView, BoolOp, BoolReduction, BudgetScope, CastTarget, CellKey,
-    CellReplacement, CellWrite, ClipBound, CmpOp, ColumnExport, DatetimeField, DatetimeName,
-    DatetimePredicate, DuplicateKeep, FloatFacts, IntBound, Label, NumericSlice, Operand,
-    PeriodGranularity, PeriodRows, Placement, Reduction, Replacement, SliceBound, SliceMode,
-    SortOptions, UnaryOp,
-};
+pub use volas_core::materialization::MemoryReport;
 pub use volas_compute::{Clock, IndicatorOptions};
-pub use volas_core::datetime::EpochUnit;
-#[doc(hidden)]
-pub use volas_core::datetime::{Civil, Rounding};
-#[doc(hidden)]
+pub use volas_core::datetime::{Civil, EpochUnit, Rounding};
 pub use volas_core::index::{RowStride, SharedIndex};
-#[doc(hidden)]
 pub use volas_core::missing::InputFact;
-#[doc(hidden)]
 pub use volas_core::tz::TzCursor;
 pub use volas_directive::LiveFrame;
 pub use volas_io::{
     frame_to_csv_string, read_csv, read_csv_path_in, read_csv_reader_in, write_csv, write_csv_in,
     write_csv_path, write_csv_path_in, CsvIndexOptions, CsvIndexSelector, CsvReadSelection,
-    DateParse, FloatFormat, ReadCsvOptions, WriteCsvOptions,
+    DateParse, FloatFormat, IoError, ReadCsvOptions, WriteCsvOptions,
 };
 pub use volas_time::TimeFrame;
 
@@ -43,15 +35,14 @@ pub use volas_time::TimeFrame;
 /// against a [`DataFrame`] to get a [`Column`].
 pub mod directive {
     pub use volas_directive::{
-        execute, execute_in,
-        live::{BoundRejectionKind, DeclarableConflict, DeclarableConflictKind},
+        bind_dataframe, bind_live_frame, execute, execute_in,
+        live::{
+            BoundRejectionKind, ContinuationIndexKind, DeclarableConflict, DeclarableConflictKind,
+            VisibleView,
+        },
         lookback::lookback, parse, stringify, Ast, BoundRejection, BoundedError, BoundedLookback,
-        BoundedOptions, ContinuationBytes, ContinuationError, FrameEdit, LiveConflict, LiveFrame,
-        RefreshOutcome, Render, RowSelection, ServiceError,
-    };
-    #[doc(hidden)]
-    pub use volas_directive::{
-        bind_dataframe, bind_live_frame, Op,
+        BoundedOptions, ContinuationBytes, ContinuationError, DirectiveError, FrameEdit,
+        LiveConflict, Op, RefreshOutcome, Render, RowSelection, ServiceError,
     };
 }
 
@@ -102,6 +93,7 @@ pub mod compute {
             mean, median, min, mode, nunique, quantile, rank, sem, skew, std, sum, validate_alpha,
             validate_rank, validate_window, var,
         };
+        pub use volas_compute::{ObsCount, RowSpan, WindowSpan};
     }
 }
 
@@ -109,8 +101,8 @@ pub mod compute {
 /// [`TimeFrame`].
 pub mod time {
     pub use volas_time::{
-        aggregate_period, cumulate, AggSpec, CombineOp, Cumulator, FoldOutcome, FormingBar,
-        FormingEdit, FormingTransition, Span, TimeError, TimeFrame,
+        aggregate_period, cumulate, AggSpec, Cumulator, FoldOutcome, FormingBar,
+        FormingEdit, FormingTransition, Span, TimeError,
     };
 }
 

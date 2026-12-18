@@ -19,9 +19,9 @@ pub fn ultosc_pass_with(
     let [p1, p2, p3] = periods;
     let lookback = p1.max(p2).max(p3);
     if periods.contains(&0) || lookback >= n {
-        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
+        return crate::buf::alloc_filled_vec(workspace, n, f64::NAN).map(|(v, _)| v);
     }
-    let mut terms = workspace.alloc_vec::<[f64; 2]>(n - 1, 0)?;
+    let (mut terms, _terms_owner) = workspace.vec::<[f64; 2]>(n - 1)?.into_parts();
     ultosc_terms(high, low, close, &mut terms);
     let slide_ws = workspace.clone();
     if bounded || volas_core::missing::input_fact(terms.as_flattened()).is_bounded() {
@@ -29,13 +29,6 @@ pub fn ultosc_pass_with(
     } else {
         ultosc_slide::<false>(&terms, bars, periods, lookback, origin, &slide_ws)
     }
-}
-
-/// The output and the buying-pressure/true-range pair per bar after the first.
-pub fn ultosc_workset(rows: usize, periods: [usize; 3]) -> crate::raw::KernelWorkset {
-    let realizable = !periods.contains(&0) && periods.into_iter().all(|period| period < rows);
-    let terms = if realizable { rows - 1 } else { 0 };
-    crate::raw::KernelWorkset::with_scratch::<[f64; 2]>(rows, terms)
 }
 
 fn ultosc_slide<const BOUNDED: bool>(
@@ -47,9 +40,8 @@ fn ultosc_slide<const BOUNDED: bool>(
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let n = terms.len() + 1;
-    let mut values = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
-    let live = values.capacity() as u128 * 8;
-    let spill = crate::admission::admit_wide_spill(lookback, workspace, live)?;
+    let (mut values, _values_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let spill = workspace.admit_wide_spill()?;
     let mut slides = [Slide::<2>::at(origin); 3];
     let mut wide = [None, None, None];
     let mut slide_recovery = [None, None, None];
@@ -58,7 +50,7 @@ fn ultosc_slide<const BOUNDED: bool>(
             |j| terms[j], |i| [bars[0][i], bars[1][i], bars[2][i], bars[2][i - 1]], periods, lookback, row,
             &mut slides, &mut wide, &mut slide_recovery, &spill,
         )
-        .map_err(|_| crate::admission::spill_error(workspace, "ultimate oscillator recovery"))?;
+        .map_err(|_| workspace.over_budget_for_spill("ultimate oscillator recovery"))?;
     }
     Ok(values)
 }
@@ -173,7 +165,7 @@ fn ultosc_wide<'a>(
 
 pub(crate) fn ultosc_step_at(
     periods: [usize; 3], row: usize, bar: impl Fn(usize) -> [f64; 4], state: &[f64], next: &mut [f64],
-    workspace: &volas_core::materialization::AdmittedWorkspace, resident: u128,
+    workspace: &volas_core::materialization::AdmittedWorkspace, _resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     const S: usize = Slide::<2>::STATE;
     let term = |j: usize| ultosc_term_at(bar(j + 1));
@@ -191,12 +183,12 @@ pub(crate) fn ultosc_step_at(
         }
     }
     let lookback = *periods.iter().max().expect("three periods");
-    let spill = crate::admission::admit_wide_spill(lookback, workspace, resident)?;
+    let spill = workspace.admit_wide_spill()?;
     let value = ultosc_row::<false>(
         term, &bar, periods, lookback, row, &mut slides,
         &mut [None, None, None], &mut [None, None, None], &spill,
     )
-    .map_err(|_| crate::admission::spill_error(workspace, "ultimate oscillator recovery"))?;
+    .map_err(|_| workspace.over_budget_for_spill("ultimate oscillator recovery"))?;
     for (k, slide) in slides.iter().enumerate() {
         slide.write_state(&mut next[k * S..(k + 1) * S]);
     }

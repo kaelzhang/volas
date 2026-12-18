@@ -1,6 +1,5 @@
 //! Admit jointly observed operands before dispatching a numerical kernel.
 
-use std::borrow::Cow;
 use std::ops::Range;
 
 use volas_core::materialization::AdmittedWorkspace;
@@ -9,7 +8,11 @@ use crate::{Clock, IndicatorOptions};
 
 use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, validate_inputs_at};
 
-use super::{contiguous_inputs_bytes, output, stage_contiguous_inputs};
+use crate::buf::{
+    admit_f64_vec, f64_column_from_admitted, missing_prefix_validity, stage_contiguous_inputs,
+    ContiguousSlice,
+};
+use super::output;
 use crate::missing::is_dense_float;
 
 pub(crate) enum Layout<'a> {
@@ -47,6 +50,40 @@ pub(crate) fn evaluate<const N: usize>(
     kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace) -> Result<Vec<f64>>,
 ) -> Result<Column> {
     evaluate_with_layout(inputs, lookback, None, origin, options, budget, |inputs, workspace, _| kernel(inputs, workspace))
+}
+
+/// Zero-copy variant of [`evaluate`] for kernels that return an [`volas_core::materialization::AdmittedVec`].
+pub(crate) fn evaluate_admitted<const N: usize>(
+    inputs: [&Column; N], lookback: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+    kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace) -> Result<volas_core::materialization::AdmittedVec<f64>>,
+) -> Result<Column> {
+    let len = inputs[0].len();
+    let clock = KernelClock::Window { span: lookback.saturating_add(1) };
+    if inputs.iter().all(|input| is_dense_float(input)) {
+        validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
+        let scope = budget.scope();
+        let workspace = scope.workspace("indicator column bytes");
+        let operands = stage_contiguous_inputs(inputs, &workspace)?;
+        let missing = lookback.min(len);
+        let mut values = if len == 0 {
+            workspace.vec(0)?
+        } else {
+            let raw = kernel(std::array::from_fn(|i| operands[i].as_ref()), workspace.clone())?;
+            if raw.len() != len {
+                return Err(volas_core::VolasError::Value("incomplete contiguous indicator output".into()));
+            }
+            drop(operands);
+            raw
+        };
+        values.as_mut_slice()[..missing].fill(0.0);
+        let validity = missing_prefix_validity(len, missing, &workspace)?;
+        let column = f64_column_from_admitted(values, validity, &workspace)?;
+        scope.commit();
+        return Ok(column);
+    }
+    evaluate(inputs, lookback, origin, options, budget, |slices, workspace| {
+        kernel(slices, workspace).map(|out| out.into_parts().0)
+    })
 }
 
 /// A position window can read different lag ranges from its operands.
@@ -96,10 +133,7 @@ pub(crate) fn evaluate_projected_in_workspace<const N: usize>(
     let clock = KernelClock::Window { span: lookback.saturating_add(1) };
     if preserves_validity && inputs.iter().all(|input| is_dense_float(input)) {
         validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
-        let staging = contiguous_inputs_bytes(&inputs);
-        let payload = len as u128 * size_of::<f64>() as u128;
-        workspace.check(len, staging + payload)?;
-        let (operands, _live) = stage_contiguous_inputs(inputs, workspace)?;
+        let operands = stage_contiguous_inputs(inputs, workspace)?;
         let missing = lookback.min(len);
         let mut values = if len == 0 {
             workspace.vec(0)?
@@ -112,11 +146,12 @@ pub(crate) fn evaluate_projected_in_workspace<const N: usize>(
             if raw.len() != len {
                 return Err(volas_core::VolasError::Value("incomplete contiguous indicator output".into()));
             }
-            workspace.adopt_vec(raw)?
+            drop(operands);
+            admit_f64_vec(raw, workspace)?
         };
         values.as_mut_slice()[..missing].fill(0.0);
-        let validity = super::missing_prefix_validity(len, missing, workspace)?;
-        return super::f64_column_from_admitted(values, validity, workspace);
+        let validity = missing_prefix_validity(len, missing, workspace)?;
+        return f64_column_from_admitted(values, validity, workspace);
     }
     let positional_support = support.is_some() && options.window_clock == Clock::Positions;
     if positional_support {
@@ -146,34 +181,37 @@ pub(crate) fn evaluate_projected_in_workspace<const N: usize>(
         };
         let count = layout.len();
         let class = |input: &Column, row| crate::missing::classify_row(&[input], row, options.nan_policy);
-        let mut live = 0;
-        let mut values: [Cow<'_, [f64]>; N] = std::array::from_fn(|_| Cow::Borrowed(&[] as &[f64]));
+        let mut values: [ContiguousSlice<'_>; N] = std::array::from_fn(|_| ContiguousSlice::Borrowed(&[]));
         for (destination, input) in values.iter_mut().zip(inputs) {
             if let Layout::Positions(rows) = &layout {
                 if plan.observed_before(rows.end) - plan.observed_before(rows.start) == rows.len() {
                     if let Some(data) = input.as_f64() {
-                        *destination = Cow::Borrowed(&data[rows.start..rows.end]);
+                        *destination = ContiguousSlice::Borrowed(&data[rows.start..rows.end]);
                         continue;
                     }
                 }
             }
-            let mut data = workspace.alloc_vec(count, live)?;
-            data.extend((0..count).map(|row| {
+            let mut data = workspace.vec(count)?;
+            for row in 0..count {
                 let position = layout.position(row);
                 let row = if positional_support { class(input, position) } else { plan.row(position) };
-                if row == KernelRow::Gap { 0.0 } else { input.get_f64(position) }
-            }));
-            live += data.capacity() as u128 * size_of::<f64>() as u128;
-            *destination = Cow::Owned(data);
+                let value = if row == KernelRow::Gap { 0.0 } else { input.get_f64(position) };
+                data.try_push(value, workspace)?;
+            }
+            *destination = ContiguousSlice::Owned(data);
         }
 
         // Tally the actual operand supports when they differ by lag.
         let mut classes = Vec::new();
+        let mut _classes_owner = None;
         let mut operand_classes = Vec::new();
+        let mut _operand_classes_owner = None;
         if (0..count).any(|i| plan.row(layout.position(i)) != KernelRow::Value) {
             let capacity = count.checked_add(1).ok_or_else(|| volas_core::materialization::capacity_overflow("indicator span"))?;
             if support.is_some() {
-                operand_classes = workspace.alloc_vec(capacity, live)?;
+                let (vec, owner) = workspace.vec(capacity)?.into_parts();
+                operand_classes = vec;
+                _operand_classes_owner = Some(owner);
                 let mut counts = [(0, 0); N];
                 operand_classes.push(counts);
                 for i in 0..count {
@@ -187,9 +225,10 @@ pub(crate) fn evaluate_projected_in_workspace<const N: usize>(
                     }
                     operand_classes.push(counts);
                 }
-                live += operand_classes.capacity() as u128 * size_of::<[(usize, usize); N]>() as u128;
             } else {
-                classes = workspace.alloc_vec(capacity, live)?;
+                let (vec, owner) = workspace.vec(capacity)?.into_parts();
+                classes = vec;
+                _classes_owner = Some(owner);
                 let (mut gaps, mut nans) = (0, 0);
                 classes.push((gaps, nans));
                 for i in 0..count {
@@ -200,10 +239,8 @@ pub(crate) fn evaluate_projected_in_workspace<const N: usize>(
                     }
                     classes.push((gaps, nans));
                 }
-                live += classes.capacity() as u128 * size_of::<(usize, usize)>() as u128;
             }
         }
-        workspace.check(count, live + count as u128 * size_of::<f64>() as u128)?;
         let result = kernel(std::array::from_fn(|i| values[i].as_ref()), workspace.clone(), &layout)?;
         output(workspace, len, (0..len).map(|row| {
             if !positional_support && plan.row(row) == KernelRow::Gap {

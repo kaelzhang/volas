@@ -1,121 +1,25 @@
 //! Fallible unsigned limb operations for exact quotient recovery.
 
 use std::cmp::Ordering;
-use std::ops::{Deref, DerefMut};
 
 use crate::wide::{Wide, WideSum};
-use crate::{SpillBudget, SpillExhausted};
-
-/// Allocation and its charge travel together until ownership moves to the
-/// window. A transition charges the existing window before staging any work.
-#[derive(Debug)]
-pub(crate) struct Buffer<'a, T> {
-    values: Vec<T>,
-    budget: &'a SpillBudget,
-}
-
-impl<'a, T> Buffer<'a, T> {
-    pub(crate) fn new(budget: &'a SpillBudget, capacity: usize) -> Result<Self, SpillExhausted> {
-        let bytes = storage::<T>(capacity);
-        let grant = budget.hold(bytes)?;
-        let mut values = Vec::new();
-        values.try_reserve_exact(capacity).map_err(|_| SpillExhausted)?;
-        let extra = storage::<T>(values.capacity()) - bytes;
-        budget.charge(extra)?;
-        std::mem::forget(grant);
-        Ok(Self { values, budget })
-    }
-
-    pub(crate) fn into_vec(mut self) -> Vec<T> {
-        self.budget.release(storage::<T>(self.values.capacity()));
-        std::mem::take(&mut self.values)
-    }
-
-    /// Move out the backing vector while keeping its bytes charged in `budget`.
-    /// The caller becomes responsible for releasing the returned byte count.
-    pub(crate) fn into_vec_charged(mut self) -> (Vec<T>, u128) {
-        let bytes = storage::<T>(self.values.capacity());
-        (std::mem::take(&mut self.values), bytes)
-    }
-
-    pub(super) fn belongs_to(&self, budget: &SpillBudget) -> bool {
-        std::ptr::eq(self.budget, budget)
-    }
-
-    pub(super) fn capacity(&self) -> usize {
-        self.values.capacity()
-    }
-
-    pub(super) fn append(&mut self, old: &mut Self) {
-        assert!(old.len() <= self.values.capacity() - self.values.len());
-        self.values.append(&mut old.values);
-    }
-
-    pub(crate) fn push(&mut self, value: T) {
-        assert!(self.values.len() < self.values.capacity());
-        self.values.push(value);
-    }
-
-    pub(crate) fn try_push(&mut self, value: T) -> Result<(), SpillExhausted> {
-        if self.values.len() == self.values.capacity() {
-            let next_cap = self.values.capacity().saturating_mul(2).max(4);
-            let mut replacement = Self::new(self.budget, next_cap)?;
-            for old in self.values.drain(..) {
-                replacement.push(old);
-            }
-            *self = replacement;
-        }
-        self.values.push(value);
-        Ok(())
-    }
-
-    pub(crate) fn pop(&mut self) -> Option<T> {
-        self.values.pop()
-    }
-
-    pub(crate) fn truncate(&mut self, len: usize) {
-        self.values.truncate(len);
-    }
-}
-
-impl<T> Deref for Buffer<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
-        &self.values
-    }
-}
-
-impl<T> DerefMut for Buffer<'_, T> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        &mut self.values
-    }
-}
-
-impl<T> Drop for Buffer<'_, T> {
-    fn drop(&mut self) {
-        let values = std::mem::take(&mut self.values);
-        let bytes = storage::<T>(values.capacity());
-        drop(values);
-        self.budget.release(bytes);
-    }
-}
+use crate::{SpillBudget, SpillExhausted, SpillVec};
 
 pub(crate) fn storage<T>(capacity: usize) -> u128 {
     capacity as u128 * size_of::<T>() as u128
 }
 
-pub(crate) type Limbs<'a> = Buffer<'a, u64>;
+pub(crate) type Limbs<'a> = SpillVec<'a, u64>;
 
 fn zeros(budget: &SpillBudget, len: usize) -> Result<Limbs<'_>, SpillExhausted> {
-    let mut words = Buffer::new(budget, len)?;
-    words.values.resize(len, 0);
+    let mut words = SpillVec::try_with_capacity(len, budget)?;
+    words.resize_reserved(len, 0);
     Ok(words)
 }
 
 pub(crate) fn copy<'a>(budget: &'a SpillBudget, words: &[u64]) -> Result<Limbs<'a>, SpillExhausted> {
-    let mut result = Buffer::new(budget, words.len())?;
-    result.values.extend_from_slice(words);
+    let mut result = SpillVec::try_with_capacity(words.len(), budget)?;
+    result.extend_from_slice_reserved(words);
     Ok(result)
 }
 
@@ -138,7 +42,7 @@ pub(crate) fn shl<'a>(
     budget: &'a SpillBudget, words: &[u64], shift: usize,
 ) -> Result<Limbs<'a>, SpillExhausted> {
     if words.is_empty() {
-        return Buffer::new(budget, 0);
+        return SpillVec::try_with_capacity(0, budget);
     }
     let whole = shift / 64;
     let partial = shift % 64;
@@ -171,15 +75,15 @@ pub(crate) fn strip_twos(words: &mut Limbs<'_>) -> usize {
 
 pub(crate) fn add<'a>(budget: &'a SpillBudget, left: &[u64], right: &[u64]) -> Result<Limbs<'a>, SpillExhausted> {
     let len = left.len().max(right.len());
-    let mut result = Buffer::new(budget, len.checked_add(1).ok_or(SpillExhausted)?)?;
+    let mut result = SpillVec::try_with_capacity(len.checked_add(1).ok_or(SpillExhausted)?, budget)?;
     let mut carry = 0u128;
     for i in 0..len {
         let sum = u128::from(left.get(i).copied().unwrap_or(0)) + u128::from(right.get(i).copied().unwrap_or(0)) + carry;
-        result.push(sum as u64);
+        result.push_reserved(sum as u64);
         carry = sum >> 64;
     }
     if carry != 0 {
-        result.push(carry as u64);
+        result.push_reserved(carry as u64);
     }
     Ok(result)
 }
@@ -193,7 +97,7 @@ pub(crate) fn sub<'a>(budget: &'a SpillBudget, left: &[u64], right: &[u64]) -> R
 
 pub(crate) fn mul<'a>(budget: &'a SpillBudget, left: &[u64], right: &[u64]) -> Result<Limbs<'a>, SpillExhausted> {
     if left.is_empty() || right.is_empty() {
-        return Buffer::new(budget, 0);
+        return SpillVec::try_with_capacity(0, budget);
     }
     if matches!(left, [1]) {
         return copy(budget, right);
@@ -252,7 +156,7 @@ pub(crate) fn div_rem<'a>(
 ) -> Result<(Limbs<'a>, Limbs<'a>), SpillExhausted> {
     debug_assert!(!denominator.is_empty());
     if cmp(numerator, denominator) == Ordering::Less {
-        return Ok((Buffer::new(budget, 0)?, copy(budget, numerator)?));
+        return Ok((SpillVec::try_with_capacity(0, budget)?, copy(budget, numerator)?));
     }
     if let [divisor] = denominator {
         let mut quotient = zeros(budget, numerator.len())?;
@@ -684,20 +588,20 @@ impl LimbRational {
 }
 
 fn reduce_tree<'a, T>(
-    mut items: Buffer<'a, T>,
+    mut items: SpillVec<'a, T>,
     budget: &'a SpillBudget,
     mut merge: impl FnMut(T, T) -> Result<T, SpillExhausted>,
 ) -> Result<T, SpillExhausted> {
     while items.len() > 1 {
-        let mut next = Buffer::new(budget, items.len().div_ceil(2))?;
+        let mut next = SpillVec::try_with_capacity(items.len().div_ceil(2), budget)?;
         {
-            let mut iter = items.values.drain(..);
-        while let Some(left) = iter.next() {
-            next.push(match iter.next() {
-                Some(right) => merge(left, right)?,
-                None => left,
-            });
-        }
+            let mut iter = items.drain_all();
+            while let Some(left) = iter.next() {
+                next.push_reserved(match iter.next() {
+                    Some(right) => merge(left, right)?,
+                    None => left,
+                });
+            }
         }
         items = next;
     }
@@ -706,11 +610,11 @@ fn reduce_tree<'a, T>(
 
 fn collect_sorted_nonzero<'a, 'b>(
     terms: &'b [LimbRatio<'a>], budget: &'a SpillBudget,
-) -> Result<Buffer<'a, &'b LimbRatio<'a>>, SpillExhausted> {
-    let mut active = Buffer::new(budget, terms.len())?;
+) -> Result<SpillVec<'a, &'b LimbRatio<'a>>, SpillExhausted> {
+    let mut active = SpillVec::try_with_capacity(terms.len(), budget)?;
     for term in terms {
         if !term.is_zero() {
-            active.push(term);
+            active.push_reserved(term);
         }
     }
     active.sort_unstable_by(|a, b| a.denominator().cmp(b.denominator()));
@@ -732,7 +636,7 @@ pub(crate) fn sum_limb_ratios<'a>(
             distinct += 1;
         }
     }
-    let mut groups: Buffer<'a, LimbRatio<'a>> = Buffer::new(budget, distinct)?;
+    let mut groups: SpillVec<'a, LimbRatio<'a>> = SpillVec::try_with_capacity(distinct, budget)?;
     let mut i = 0;
     while i < active.len() {
         let den = active[i].denominator();
@@ -742,7 +646,7 @@ pub(crate) fn sum_limb_ratios<'a>(
             i += 1;
         }
         if !sum.magnitude.is_empty() {
-            groups.push(LimbRatio { numerator: sum, denominator: copy(budget, den)? });
+            groups.push_reserved(LimbRatio { numerator: sum, denominator: copy(budget, den)? });
         }
     }
     drop(active);
@@ -783,7 +687,7 @@ fn sum_first_and_second_moments<'a>(
             distinct += 1;
         }
     }
-    let mut groups: Buffer<'a, MomentNode<'a>> = Buffer::new(budget, distinct)?;
+    let mut groups: SpillVec<'a, MomentNode<'a>> = SpillVec::try_with_capacity(distinct, budget)?;
     let mut i = 0;
     while i < active.len() {
         let den = active[i].denominator();
@@ -798,7 +702,7 @@ fn sum_first_and_second_moments<'a>(
         }
         let den_limbs = copy(budget, den)?;
         let den_sq = mul(budget, &den_limbs, &den_limbs)?;
-        groups.push(MomentNode { sum, sum_sq, den: den_limbs, den_sq });
+        groups.push_reserved(MomentNode { sum, sum_sq, den: den_limbs, den_sq });
     }
     drop(active);
     groups.sort_unstable_by_key(|g| g.sum_sq.exponent);
@@ -824,10 +728,10 @@ pub(crate) fn centered_ratio_limbs<'a>(
         return Ok(0.0);
     }
     let sum_y = sum_limb_ratios(ys, budget)?;
-    let mut xys: Buffer<'a, LimbRatio<'a>> = Buffer::new(budget, xs.len().min(ys.len()))?;
+    let mut xys: SpillVec<'a, LimbRatio<'a>> = SpillVec::try_with_capacity(xs.len().min(ys.len()), budget)?;
     for (x, y) in xs.iter().zip(ys) {
         if !x.is_zero() && !y.is_zero() {
-            xys.push(limb_product(x, y, budget)?);
+            xys.push_reserved(limb_product(x, y, budget)?);
         }
     }
     let sum_xy = sum_limb_ratios(&xys, budget)?;

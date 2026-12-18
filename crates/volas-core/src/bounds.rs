@@ -3,6 +3,29 @@
 
 use crate::{Result, VolasError};
 
+/// The most rows a frame (and the index it shares with its series) holds: every row of
+/// its widest representation — an 8-byte value or label per row — fits one allocation
+/// of at most `isize::MAX` bytes, the bound Rust and NumPy put on an array. Stored
+/// columns and labels never exceed it; a row count that arrives without storage (a
+/// range index, a zero-column batch, an append of unlabelled rows) is admitted against
+/// it ([`admit_rows`]) before anything is sized by it.
+pub const MAX_ROWS: usize = isize::MAX as usize / std::mem::size_of::<i64>();
+
+/// The row-capacity rule: `rows` is a height a frame can have, or a `Value` error.
+#[inline]
+pub fn admit_rows(rows: usize) -> Result<()> {
+    if rows > MAX_ROWS {
+        return Err(row_capacity_error(rows));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn row_capacity_error(rows: usize) -> VolasError {
+    VolasError::Value(format!("a frame holds at most {MAX_ROWS} rows, not {rows}"))
+}
+
 /// Validate a half-open range `[start, end)` against `len`, returning `end - start`.
 #[inline]
 pub(crate) fn check_range(start: usize, end: usize, len: usize, what: &str) -> Result<usize> {

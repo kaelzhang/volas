@@ -781,7 +781,6 @@ def test_datetime_index_slice_and_numpy_output_share_admission(host_cap_library,
             assert actual.dtype == np.dtype("datetime64[ns]")
             np.testing.assert_array_equal(actual.view("int64"), np.arange(1000, 8000))
             assert actual.view("int64")[[0, 1, -1]].tolist() == [1000, 1001, 7999]
-        assert frame._physical_height == 8000
 
         borrowed = volas.DataFrame({{}}, index=labels)
         absolute = borrowed.index

@@ -23,11 +23,11 @@ fn single_column_padding_checks_host_memory_in_both_append_routes() {
     let before = target.clone();
 
     let err = target.admit_data_rows_in_budget(&empty_cols, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
+    assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
 
     let err = target.append(&empty_cols).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
+    assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
 }
 
@@ -45,7 +45,7 @@ fn joint_column_and_index_growth_admits_combined_bytes_against_host_memory() {
     let before = target.clone();
 
     let err = target.append(&incoming).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
+    assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
 }
 
@@ -66,7 +66,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth() {
     .unwrap();
     let before = empty_target.clone();
     let err = empty_target.append_in_window(&tail, 0, 0, &mut budget).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("memory budget")), "{err:?}");
+    assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("memory budget")), "{err:?}");
     assert!(empty_target.equals(&before));
     assert_eq!(budget.committed(), 0);
 
@@ -79,7 +79,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth() {
     )
     .unwrap();
     let err = wide.append_in_window(&one, 0, 0, &mut budget).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("memory budget")), "{err:?}");
+    assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("memory budget")), "{err:?}");
     assert_eq!(wide.height(), nrows);
 
     // 3. Shared wide frame + 1-row same-label replacement COW (both append and replace_last_row).
@@ -90,7 +90,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth() {
     )
     .unwrap();
     let err = wide.append_in_window(&same_label, 0, 0, &mut budget).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("memory budget")), "{err:?}");
+    assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("memory budget")), "{err:?}");
     assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 
 
@@ -106,7 +106,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth() {
         .map(|col| CellWrite { col, rows: vec![0], values: Column::i64_from_options([None]) })
         .collect();
     let err = wide_i64.stage_cell_writes(&writes, &mut budget).unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("memory budget")), "{err:?}");
+    assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("memory budget")), "{err:?}");
     assert!(wide_i64.column("i0").unwrap().is_valid(0));
 }
 

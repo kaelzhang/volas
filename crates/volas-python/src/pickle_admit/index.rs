@@ -3,10 +3,11 @@ use std::cmp::Ordering;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
 use volas_core::{datetime::NAT, Index, IndexKind, MemoryBudget, Tz};
+use volas_directive::live::ContinuationIndexKind;
 
 use super::{
-    admit_bytes_total, admit_numpy_bytes, code_point_order, field_count, read_array_checked,
-    read_strings_checked, require_unchanged, scan_order, LabelScan, StrScan,
+    admit_bytes_total, admit_numpy_bytes, field_count, read_array_checked,
+    read_strings_checked, require_unchanged, StrScan,
 };
 use crate::errors::pyerr;
 use crate::numpy_input::NumpyInput;
@@ -144,17 +145,19 @@ impl<'py> IndexPlan<'py> {
                 match order {
                     LabelScan::Monotonic => {}
                     LabelScan::AdjacentDuplicate => {
-                        Index::new(None, IndexKind::Int64(vec![0, 0].into())).map_err(pyerr)?;
+                        let ws = budget.workspace("pickle index validation");
+                        Index::validate_i64_slice(&[0, 0], &ws).map_err(pyerr)?;
                     }
                     LabelScan::Unordered => {
-                        let table = volas_core::hashset_table_bytes::<&i64>(*len);
+                        let table = volas_core::materialization::hashset_table_bytes::<&i64>(*len);
                         let peak = total.checked_add(table).ok_or_else(|| {
                             pyerr(volas_core::materialization::capacity_overflow(
                                 "index label uniqueness table",
                             ))
                         })?;
-                        budget
-                            .check_transient(*len, peak, "index label uniqueness table")
+                        let _ = budget
+                            .workspace("index label uniqueness table")
+                            .reserve(*len, peak)
                             .map_err(pyerr)?;
                     }
                 }
@@ -162,22 +165,23 @@ impl<'py> IndexPlan<'py> {
             IndexPlanKind::Str { scan } => {
                 volas_core::admit_rows(scan.len).map_err(pyerr)?;
                 require_unchanged(scan.list.len(), scan.len)?;
-                let order = scan_str_order(&scan.list)?;
-                match order {
+                match scan_str_order(&scan.list)? {
                     LabelScan::Monotonic => {}
                     LabelScan::AdjacentDuplicate => {
-                        Index::new(None, IndexKind::Str(["a", "a"].into_iter().collect()))
-                            .map_err(pyerr)?;
+                        let ws = budget.workspace("pickle index validation");
+                        Index::validate_str_slice(&["a", "a"], &ws).map_err(pyerr)?;
                     }
                     LabelScan::Unordered => {
-                        let table = volas_core::hashset_table_bytes::<&str>(scan.len);
+                        let table =
+                            volas_core::materialization::hashset_table_bytes::<&str>(scan.len);
                         let peak = total.checked_add(table).ok_or_else(|| {
                             pyerr(volas_core::materialization::capacity_overflow(
                                 "index label uniqueness table",
                             ))
                         })?;
-                        budget
-                            .check_transient(scan.len, peak, "index label uniqueness table")
+                        let _ = budget
+                            .workspace("index label uniqueness table")
+                            .reserve(scan.len, peak)
                             .map_err(pyerr)?;
                     }
                 }
@@ -200,8 +204,8 @@ impl<'py> IndexPlan<'py> {
                     None => first_invalid_datetime(view.iter()),
                 };
                 if let Some(witness) = invalid {
-                    Index::new(None, IndexKind::Datetime(witness.into(), parsed_tz.clone()))
-                        .map_err(pyerr)?;
+                    let ws = budget.workspace("pickle index validation");
+                    Index::validate_datetime_slice(&witness, &parsed_tz, &ws).map_err(pyerr)?;
                 }
                 *tz = Some(parsed_tz);
             }
@@ -218,18 +222,20 @@ impl<'py> IndexPlan<'py> {
         }
     }
 
-    pub(crate) fn kind_tag(&self) -> u8 {
+    pub(crate) fn index_kind(&self) -> ContinuationIndexKind {
         match &self.kind {
-            IndexPlanKind::Range { .. } | IndexPlanKind::IntRange { .. } => 0,
+            IndexPlanKind::Range { .. } | IndexPlanKind::IntRange { .. } => {
+                ContinuationIndexKind::Range
+            }
             IndexPlanKind::Ready(idx) => match idx.kind() {
-                IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
-                IndexKind::Int64(_) => 1,
-                IndexKind::Str(_) => 2,
-                IndexKind::Datetime(_, _) => 3,
+                IndexKind::Range { .. } | IndexKind::IntRange(_) => ContinuationIndexKind::Range,
+                IndexKind::Int64(_) => ContinuationIndexKind::Int64,
+                IndexKind::Str(_) => ContinuationIndexKind::Str,
+                IndexKind::Datetime(_, _) => ContinuationIndexKind::Datetime,
             },
-            IndexPlanKind::Int64 { .. } => 1,
-            IndexPlanKind::Str { .. } => 2,
-            IndexPlanKind::Datetime { .. } => 3,
+            IndexPlanKind::Int64 { .. } => ContinuationIndexKind::Int64,
+            IndexPlanKind::Str { .. } => ContinuationIndexKind::Str,
+            IndexPlanKind::Datetime { .. } => ContinuationIndexKind::Datetime,
         }
     }
 
@@ -289,6 +295,38 @@ pub(crate) fn read_index(state: &Bound<'_, PyAny>, budget: &mut MemoryBudget) ->
     let mut plan = IndexPlan::admit_budget(state, &mut total, budget)?;
     plan.validate(&mut total, budget)?;
     plan.materialize(budget)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelScan {
+    Monotonic,
+    AdjacentDuplicate,
+    Unordered,
+}
+
+fn scan_order<T: Ord>(mut labels: impl Iterator<Item = T>) -> LabelScan {
+    let Some(mut prev) = labels.next() else {
+        return LabelScan::Monotonic;
+    };
+    let (mut inc, mut dec) = (true, true);
+    for cur in labels {
+        match prev.cmp(&cur) {
+            Ordering::Equal => return LabelScan::AdjacentDuplicate,
+            Ordering::Less => dec = false,
+            Ordering::Greater => inc = false,
+        }
+        if !inc && !dec {
+            return LabelScan::Unordered;
+        }
+        prev = cur;
+    }
+    LabelScan::Monotonic
+}
+
+fn code_point_order(a: &Bound<'_, PyString>, b: &Bound<'_, PyString>) -> Ordering {
+    // SAFETY: two live `str` objects borrowed for the call; the comparison runs no Python code.
+    let order = unsafe { pyo3::ffi::PyUnicode_Compare(a.as_ptr(), b.as_ptr()) };
+    order.cmp(&0)
 }
 
 fn scan_str_order(list: &Bound<'_, PyList>) -> PyResult<LabelScan> {

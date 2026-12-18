@@ -166,8 +166,9 @@ fn iii_batch_recovery_respects_tight_budget() {
     let high = 2.0_f64.powi(400);
     let close = [2.0_f64.powi(-700), 3.0 * 2.0_f64.powi(-675)];
     let (hc, lc, cc, vc) = (col(&[high; 2]), col(&[-high; 2]), col(&close), col(&[high; 2]));
+    let mut tight = MemoryBudget::with_cap(Some(cap.saturating_sub(1)));
     assert!(matches!(
-        prod::iii(&hc, &lc, &cc, &vc, 0, prop_options(), &mut MemoryBudget::with_cap(Some(cap.saturating_sub(volas_core::BUFFER_OWNER_BYTES as u64)))),
+        prod::iii(&hc, &lc, &cc, &vc, 0, prop_options(), &mut tight),
         Err(VolasError::Memory(_))
     ));
 }
@@ -345,8 +346,8 @@ fn window_nunique_canonicalizes_distinct_nan_payloads() {
     let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
     let col = Column::f64(vec![nan_a, nan_b, 1.0]);
     let request = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 1,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(1),
         center: false,
         metric: WindowMetric::Nunique,
         options: ReductionOptions { skipna: true, min_count: 1, nan_policy: NanPolicy::Propagate },

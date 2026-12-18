@@ -66,8 +66,9 @@ pub(super) fn assert_memory_error<T>(result: volas_core::Result<T>, context: &st
     match result {
         Err(VolasError::Memory(message)) => {
             assert!(
-                message.contains("cannot reserve") && message.contains("physical memory"),
-                "{context}: unexpected memory error message: {message}"
+                message.message.contains("cannot reserve") && message.message.contains("physical memory"),
+                "{context}: unexpected memory error message: {}",
+                message.message
             );
         }
         Err(other) => panic!("{context}: expected VolasError::Memory, got {other:?}"),

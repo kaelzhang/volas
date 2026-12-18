@@ -201,7 +201,7 @@ pub fn read_csv(
     });
     let selection = CsvReadSelection { dates: &dates, index };
     let frame = py.detach(|| volas_io::read_csv_path_in(&path, &opts, selection, &mut budget))
-        .map_err(pyerr)?;
+        .map_err(crate::errors::io_pyerr)?;
     PyDataFrame::plain(frame)
 }
 
@@ -212,9 +212,10 @@ enum IndexColArg {
 
 fn parse_index_col_option(obj: &Bound<'_, PyAny>, budget: &mut MemoryBudget) -> PyResult<IndexColArg> {
     if obj.is_instance_of::<PyString>() {
-        let mut names = budget.transient(|scope| {
-            crate::sequence::string_items_in_budget(obj, scope, 0, "CSV index label", |s| s)
-        })?;
+        let mut names = {
+            let mut scope = budget.scope();
+            crate::sequence::string_items_in_budget(obj, &mut scope, 0, "CSV index label", |s| s)?
+        };
         let name = names.pop().expect("one CSV index name");
         let mut scope = budget.scope();
         scope.charge_persistent(1, name.capacity() as u128, "CSV index label").map_err(pyerr)?;

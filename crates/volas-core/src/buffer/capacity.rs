@@ -1,5 +1,27 @@
 use super::*;
 
+pub(crate) fn try_alloc_host_vec<T>(capacity: usize, role: &str) -> crate::Result<Vec<T>> {
+    let bytes = std::alloc::Layout::array::<T>(capacity)
+        .map_err(|_| crate::materialization::capacity_overflow(role))?
+        .size() as u128;
+    let host = crate::host_memory();
+    if bytes > u128::from(host) {
+        return Err(crate::VolasError::memory_failure(
+            format!(
+                "cannot reserve {capacity} {role}: {bytes} bytes exceed the host's physical memory of {host} bytes"
+            ),
+            false,
+            u128::from(host),
+            bytes,
+        ));
+    }
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(capacity)
+        .map_err(|_| crate::materialization::reservation_error(capacity, role))?;
+    Ok(values)
+}
+
 #[derive(Clone, Copy)]
 enum BufferGrowth {
     Reset,
@@ -33,11 +55,23 @@ impl<T: Element + Clone> Buffer<T> {
     /// its copy here, so the write after an admitted reservation never allocates.
     #[inline]
     pub(crate) fn try_reserve_from(&mut self, from: usize, additional: usize) -> crate::Result<()> {
-        if self.is_reserved_from(from, additional) { return Ok(()); }
-        let mut budget = crate::MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        self.try_reserve_from_funded(from, additional, &mut scope)?;
-        scope.commit();
+        if self.is_reserved_from(from, additional) {
+            return Ok(());
+        }
+        let capacity = match self.plan_growth(additional)? {
+            BufferGrowth::Reset => {
+                self.with_sole_vec(|_| ()).expect("reset requires the sole buffer owner");
+                return Ok(());
+            }
+            BufferGrowth::Grow(capacity) | BufferGrowth::Copy(capacity) => capacity,
+        };
+        let mut values = try_alloc_host_vec::<T>(capacity, "column growth")?;
+        values.extend_from_slice(self.as_slice());
+        let output = Buffer::from_vec(values);
+        output.facts.update(u64::MAX, self.facts.load());
+        if output.nan_state() == IMMUTABLE_UNKNOWN { output.set_nan_state(UNKNOWN); }
+        if output.input_state() & !TESTED_FLOOR == IMMUTABLE_UNKNOWN { output.set_input_state(UNKNOWN); }
+        *self = output;
         Ok(())
     }
 
@@ -47,7 +81,7 @@ impl<T: Element + Clone> Buffer<T> {
     /// drops. The mutable write path acquires the sole allocation before touching it.
     #[inline]
     pub(crate) fn is_reserved_from(&self, from: usize, additional: usize) -> bool {
-        self.has_tail(additional) && (self.exclusive_from(from) || self.is_sole_owner())
+        self.has_tail(additional) && (self.is_exclusive_from(from) || self.is_sole_owner())
     }
 
     pub(crate) fn try_reserve_from_funded(
@@ -64,6 +98,8 @@ impl<T: Element + Clone> Buffer<T> {
             BufferGrowth::Grow(capacity) | BufferGrowth::Copy(capacity) => capacity,
         };
         let workspace = scope.workspace("column growth");
+        let bytes = (capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128);
+        drop(workspace.reserve(capacity, bytes)?);
         let mut values = workspace.vec(capacity)?;
         values.try_extend_from_slice(self.as_slice(), &workspace)?;
         let output = Self::from_admitted(values, &workspace)?;
@@ -79,10 +115,17 @@ impl<T: Element + Clone> Buffer<T> {
     #[doc(hidden)]
     pub fn slice(&self, start: usize, end: usize) -> crate::Result<Buffer<T>> {
         let _ = crate::bounds::check_range(start, end, self.len(), "buffer slice")?;
-        let mut budget = crate::MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        let out = self.try_slice_with_spare_in(start, end, 0, &mut scope)?;
-        scope.commit();
+        let source = &self.as_slice()[start..end];
+        let nan = if self.nan_state() == NO_NAN {
+            NO_NAN
+        } else {
+            UNKNOWN
+        };
+        let mut values = try_alloc_host_vec::<T>(source.len(), "buffer slice values")?;
+        values.extend_from_slice(source);
+        let out = Buffer::from_vec(values);
+        out.set_nan_state(nan);
+        out.set_input_state(self.subrange_input_state());
         Ok(out)
     }
 
@@ -197,7 +240,7 @@ impl<T: Element + Clone> Buffer<T> {
                 BufferGrowth::Reset
             } else {
                 let capacity = grow(capacity, needed);
-                if self.owner.allocation().is_some_and(|owner| owner.values_charge.is_attached()) {
+                if self.owner.allocation().is_some_and(|owner| owner.values_owner.is_tracked()) {
                     BufferGrowth::Copy(capacity)
                 } else {
                     BufferGrowth::Grow(capacity)
@@ -211,10 +254,6 @@ impl<T: Element + Clone> Buffer<T> {
     #[cold]
     #[inline(never)]
     pub(super) fn reserve_slow(&mut self, additional: usize) -> crate::Result<()> {
-        let mut budget = crate::MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        self.try_reserve_from_funded(self.len(), additional, &mut scope)?;
-        scope.commit();
-        Ok(())
+        self.try_reserve_from(self.len(), additional)
     }
 }

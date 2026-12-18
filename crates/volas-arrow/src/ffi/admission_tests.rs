@@ -5,10 +5,13 @@
 //! panic or a read outside the memory the array declares.
 
 use super::*;
-use arrow_array::ffi::to_ffi;
+use crate::c_abi::{check_array, check_schema_kind as check_schema, count, RawArray, RawSchema, SchemaKind};
+use crate::import::ImportOptions;
+use arrow_array::ffi::{to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::Array;
+use arrow_schema::DataType;
+use std::ffi::{c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::ffi::CStr;
 use std::ptr::null_mut;
 
 unsafe extern "C" fn release(array: *mut RawArray) {

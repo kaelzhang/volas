@@ -10,13 +10,15 @@
 
 mod agg;
 mod cumulate;
+mod error;
 mod fold_input;
 mod fold_plan;
 mod forming_bar;
 mod time_frame;
 
-pub use agg::{AggSpec, TimeError};
+pub use agg::AggSpec;
 pub use cumulate::{aggregate_period, cumulate, Cumulator};
+pub use error::TimeError;
 pub use forming_bar::{FoldOutcome, FormingBar, FormingEdit, FormingTransition};
 pub use time_frame::{Span, TimeFrame};
 pub use volas_core::CombineOp;

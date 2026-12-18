@@ -4,7 +4,7 @@
 //! thread (a main thread's default) even in an unoptimized build; one level or node
 //! past it must be a syntax error.
 
-use volas_core::{Column, DataFrame, VolasError};
+use volas_core::{Column, DataFrame};
 use volas_directive::parser::{MAX_NESTING, MAX_NODES};
 use volas_directive::{execute, lookback::lookback, parse, parse_cst, stringify};
 
@@ -63,7 +63,7 @@ fn one_level_past_the_budget_is_a_syntax_error() {
     on_main_sized_stack(|| {
         for d in shapes(N + 1) {
             match parse(&d) {
-                Err(VolasError::Parse(m)) => assert!(m.contains("nests deeper than"), "{m}"),
+                Err(volas_directive::DirectiveError::Parse(m)) => assert!(m.contains("nests deeper than"), "{m}"),
                 other => panic!("{d:.40}: {:?}", other.map(|_| ())),
             }
         }
@@ -86,7 +86,7 @@ fn one_node_past_the_budget_is_a_syntax_error() {
     assert!(parse_cst(&at).is_ok());
     let past = format!("{at}+close+close");
     match parse_cst(&past) {
-        Err(VolasError::Parse(m)) => assert!(m.contains("more than"), "{m}"),
+        Err(volas_directive::DirectiveError::Parse(m)) => assert!(m.contains("more than"), "{m}"),
         other => panic!("{:?}", other.map(|_| ())),
     }
 }

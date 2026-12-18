@@ -20,7 +20,6 @@ def test_no_override_constructor_preserves_snapshot_and_continuation(kind):
     for frame in (copied, reference):
         frame.fulfill()
     assert copied.equals(reference)
-    assert copied._physical_height == reference._physical_height
     original['close'] = [9.] * len(original)
     assert copied.equals(reference)
     for frame in (copied, reference):

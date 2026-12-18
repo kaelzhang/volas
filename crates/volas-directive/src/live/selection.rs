@@ -7,7 +7,8 @@ use volas_core::index::{RowSelection as CoreSelection, RowStride};
 use volas_core::{CastTarget, DataFrame, MemoryBudget, VolasError, Tz};
 use volas_time::{AggSpec, Cumulator, TimeFrame};
 
-use super::{LiveFrame, ServiceError};
+use super::coords::VisRow;
+use super::{LiveConflict, LiveFrame, ServiceError};
 
 pub enum RowSelection<'a> {
     Contiguous(std::ops::Range<usize>),
@@ -47,12 +48,16 @@ impl LiveFrame {
     pub fn select_rows(
         &self, selection: RowSelection<'_>, budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let (visible, len) = self.logical_range();
+        let view = self.visible_view();
+        let len = view.height();
         let check_range = |range: Range<usize>| {
-            if range.start > range.end || range.end > len {
+            if range.start > range.end {
                 return Err(VolasError::Index("row selection is out of bounds".into()));
             }
-            Ok((visible + range.start, visible + range.end))
+            let phys = view
+                .resolve_visible_slice(VisRow(range.start), range.end - range.start)
+                .ok_or_else(|| VolasError::Index("row selection is out of bounds".into()))?;
+            Ok((phys.start.as_usize(), phys.end.as_usize()))
         };
         let selection = match selection {
             RowSelection::Contiguous(range) => {
@@ -96,13 +101,17 @@ impl LiveFrame {
         let data = match selection {
             CoreSelection::Stride(stride) => {
                 let (first, count, step) = stride.parts();
-                self.take_data_stride_in_budget(RowStride::new(visible + first, count, step), &mut scope)?
+                let phys_first = view.phys_start().as_usize() + first;
+                self.take_data_stride_in_budget(RowStride::new(phys_first, count, step), &mut scope)?
             }
             CoreSelection::Positions(positions) => {
                 let workspace = scope.workspace("physical row positions");
                 let mut physical = workspace.vec(positions.len())?;
                 for &row in positions {
-                    physical.try_push(visible + row, &workspace)?;
+                    let phys = view
+                        .resolve_visible_row(VisRow(row))
+                        .ok_or_else(|| VolasError::Index("row selection is out of bounds".into()))?;
+                    physical.try_push(phys.as_usize(), &workspace)?;
                 }
                 self.take_data_in_budget(physical.as_slice(), &mut scope)?
             }
@@ -120,28 +129,29 @@ impl LiveFrame {
         &self, columns: &[&str], budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
         let mut scope = budget.scope();
-        let frame = scope.transient(|scope| {
+        let frame = {
             let workspace = scope.workspace("projected column names");
             let mut names = workspace.vec(columns.len())?;
             let mut text_owners = workspace.vec(columns.len())?;
             for &name in columns {
-                let mut text = workspace.vec(name.len())?;
-                text.try_extend_from_slice(name.as_bytes(), &workspace)?;
-                let (bytes, owner) = text.into_parts();
-                let name = String::from_utf8(bytes).expect("copied UTF-8 name");
+                let mut text = workspace.string(name.len())?;
+                text.try_push_str(name, &workspace)?;
+                let (name, owner) = text.into_parts();
                 names.try_push(name, &workspace)?;
                 text_owners.try_push(owner, &workspace)?;
             }
             if columns.iter().all(|name| {
                 self.frame.has_column(name) && !self.stale_computed_names().any(|stale| stale == *name)
             }) {
-                let (start, len) = self.logical_range();
-                return self.frame.project_in_budget(names.as_slice(), start, start + len, scope)
-                    .map_err(ServiceError::from);
+                let phys = self.visible_view().phys_range();
+                self.frame
+                    .project_in_budget(names.as_slice(), phys.start, phys.end, &mut scope)
+                    .map_err(ServiceError::from)?
+            } else {
+                let mut staged = self.clone_untracked_in(&mut scope)?;
+                staged.materialize_projection(names.as_slice(), None, &mut scope)?.0
             }
-            let mut staged = self.clone_untracked_in(scope)?;
-            staged.materialize_projection(names.as_slice(), None, scope).map(|(frame, _)| frame)
-        })?;
+        };
         let forming = self.forming.as_ref()
             .map(|forming| forming.projected(&frame, &mut scope))
             .transpose()?;
@@ -158,11 +168,11 @@ impl LiveFrame {
         if let FrameEdit::DropColumns(names) = edit {
             if let Some(cause) = self.stale_cause() {
                 if !names.iter().any(|name| self.stale_computed_names().any(|stale| stale == *name)) {
-                    let stale = std::fmt::from_fn(|f| f.debug_list().entries(self.stale_computed_names()).finish());
-                    return Err(VolasError::Value(format!(
-                        "frame has stale computed (directive) columns after {cause}: {stale}; call fulfill() \
-                         before a bulk or positional read or write, or remove a failing column with drop(axis=1)"
-                    )).into());
+                    let columns = self.stale_computed_names().map(str::to_owned).collect();
+                    return Err(ServiceError::Conflict(LiveConflict::StaleComputed {
+                        columns,
+                        cause,
+                    }));
                 }
             }
             let mut source = self.clone_untracked_in(&mut scope)?;
@@ -172,8 +182,8 @@ impl LiveFrame {
                 }
             }
             let selected = source.drop_columns(names, &mut scope)?;
-            let (start, len) = selected.logical_range();
-            let mut next = selected.slice_rows(start, start + len, &mut scope)?;
+            let phys = selected.visible_view().phys_range();
+            let mut next = selected.slice_rows(phys.start, phys.end, &mut scope)?;
             next.window = None;
             if let Some(forming) = self.forming.as_ref() {
                 let data = next.data_frame_in(&mut scope)?;
@@ -183,8 +193,8 @@ impl LiveFrame {
             return Ok(next);
         }
 
-        let (start, len) = self.logical_range();
-        let base = self.data_slice_in_budget(start, start + len, &mut scope)?;
+        let phys = self.visible_view().phys_range();
+        let base = self.data_slice_in_budget(phys.start, phys.end, &mut scope)?;
         let resolve = |name: &str| {
             super::namespace::data_column_name_in(&base, name, false)
                 .ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))
@@ -253,7 +263,7 @@ impl LiveFrame {
         Ok(live)
     }
 
-    fn relabel_forming(&self, data: &DataFrame, budget: &mut MemoryBudget) -> volas_core::Result<Option<volas_time::FormingBar>> {
+    fn relabel_forming(&self, data: &DataFrame, budget: &mut MemoryBudget) -> std::result::Result<Option<volas_time::FormingBar>, volas_time::TimeError> {
         self.forming.as_ref()
             .map(|forming| forming.relabelled(data, budget))
             .transpose()
@@ -264,16 +274,13 @@ impl LiveFrame {
         &self, target: TimeFrame, spec: AggSpec, budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
         let mut scope = budget.scope();
-        let (start, len) = self.logical_range();
-        let data = self.data_slice_in_budget(start, start + len, &mut scope)?;
+        let phys = self.visible_view().phys_range();
+        let data = self.data_slice_in_budget(phys.start, phys.end, &mut scope)?;
         spec.check(&data)?;
+        if let Some(forming) = self.forming.as_ref() {
+            forming.check_coarsen(target)?;
+        }
         let (frame, forming) = match self.forming.as_ref() {
-            Some(forming) if !forming.time_frame().can_coarsen(target) => {
-                return Err(VolasError::Value(format!(
-                    "cannot cumulate {} -> {}: the target is not a whole multiple of the source frame",
-                    forming.time_frame().label(), target.label(),
-                )).into());
-            }
             Some(forming) if forming.time_frame() == target => {
                 if !forming.same_cumulators(&spec, data.names()) {
                     return Err(VolasError::Value(

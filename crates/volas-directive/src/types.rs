@@ -288,18 +288,14 @@ impl Ast {
     }
 
     /// Read the validated root. A detached clone is not an executable directive.
-    #[doc(hidden)]
     pub fn node(&self) -> &Node<Bound> { &self.root }
     /// The continuation selected once when this directive was bound.
-    #[doc(hidden)]
     pub fn continuation(&self) -> &Continuation { &self.continuation }
     /// The raw frame rows a continuation needs before its first new row, fixed at binding.
-    #[doc(hidden)]
     pub fn resume_rows(&self) -> usize { self.resume_rows }
 
     /// The minimum raw frame rows a continuation needs before its first new row
     /// when finite-window nodes read their carried tails from state.
-    #[doc(hidden)]
     pub fn resume_inputs(&self) -> usize { self.resume_inputs }
 
     /// Heap storage for the bound tree retained through an execution pass.

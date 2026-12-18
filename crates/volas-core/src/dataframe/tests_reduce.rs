@@ -330,7 +330,7 @@ fn nunique_accounts_for_live_cache_during_column_nunique() {
 
     // Budget fits counts + cache peak (and counts + single column nunique separately),
     // but NOT counts + resident cache + column nunique simultaneously.
-    let counts_bytes = (width as u64) * 8 + crate::materialization::BUFFER_OWNER_BYTES as u64;
+    let counts_bytes = (width as u64) * 8;
     let cache_bytes = u64::try_from(
         crate::materialization::hashmap_table_bytes::<crate::ColumnIdentity, i64>(width)
     ).unwrap();

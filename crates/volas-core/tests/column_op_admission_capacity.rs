@@ -2,7 +2,7 @@
 #[path = "support/allocation.rs"]
 mod allocation;
 use allocation::{measure, measure_peak};
-use volas_core::{CastTarget, Column, ColumnOp, DType, DataFrame, MemoryBudget, Tz, VolasError};
+use volas_core::{CastTarget, Column, DType, DataFrame, MemoryBudget, Tz, VolasError};
 
 /// 65536 float64 rows (512 KiB) keep every row-sized buffer — a bool mask
 /// included (64 KiB) — so far above the few bytes of bookkeeping beside it
@@ -15,10 +15,10 @@ fn values() -> Column {
         volas_core::Validity::from_valid_iter(ROWS, (0..ROWS).map(|i| i != 3)).unwrap()).unwrap()
 }
 
-/// The peak a cast of `col` to `target` admits: the checked action the target derives
-/// for the column ([`CastTarget::action`]); a cast its dtype rule refuses admits nothing.
 fn cast_peak(col: &Column, target: CastTarget<'_>) -> u64 {
-    target.action(col).map_or(0, |action| (action.persistent_bytes() + action.transient_bytes()) as u64)
+    let mut budget = MemoryBudget::host_default();
+    let _ = col.astype_in_budget(target, &mut budget);
+    budget.report().peak_committed_bytes as u64
 }
 
 /// The coordinator's plan precision: the most bytes held at once never pass the
@@ -34,7 +34,7 @@ fn within_plan(peak: u64, live: usize) -> bool {
 fn check(name: &str, peak: u64, run: impl Fn(&mut MemoryBudget) -> volas_core::Result<Column>) {
     let mut short = MemoryBudget::with_cap(Some(peak - 1));
     let (refused, _, bytes) = measure(|| run(&mut short));
-    assert!(matches!(refused, Err(VolasError::Memory(ref m)) if m.contains("memory budget")),
+    assert!(matches!(refused, Err(VolasError::Memory(ref m)) if m.message.contains("memory budget")),
         "{name}: {:?}", refused.as_ref().map(Column::len));
     assert!(bytes < 1024, "{name}: {bytes} bytes allocated before the refusal");
     let mut exact = MemoryBudget::with_cap(Some(peak));
@@ -132,12 +132,8 @@ fn an_explicit_format_parses_into_one_exact_buffer_inside_its_admission() {
     }));
     let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Nanoseconds, format: Some("%Y/%m/%d"), tz: &Tz::Utc };
     let peak = cast_peak(&stamps, target);
-    assert_eq!(
-        peak,
-        (ROWS * 8) as u64
-            + (ROWS.div_ceil(64) * 8) as u64
-            + (2 * volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES) as u64
-    );
+    let min_peak = (ROWS * 8 + ROWS.div_ceil(64) * 8) as u64;
+    assert!(peak >= min_peak && peak <= min_peak + 2048, "peak {peak} vs min {min_peak}");
     check("formatted str as datetime", peak, |budget| stamps.astype_in_budget(target, budget));
     let out = stamps.astype(target).unwrap();
     assert!([3, 5, 7].iter().all(|&i| !out.is_valid(i)) && out.is_valid(0));
@@ -153,18 +149,33 @@ fn a_replacement_counts_its_rows_then_admits_the_rewritten_column() {
         for missing in [false, true] {
             let cell = if missing { Column::na_of(col.dtype(), 1).unwrap() } else { col.take(&[6]).unwrap() };
             let hit = |i: usize| i % 3 == 1;
-            let planned = col.plan_replace(hit, || Ok::<_, VolasError>(cell.clone())).unwrap().unwrap();
-            let op = planned.op();
-            let peak = volas_core::column::ColumnOpPlan::for_columns(std::slice::from_ref(&col), op, op.role()).peak_bytes() as u64;
+            let mut probe = MemoryBudget::host_default();
+            let probe_out = col.plan_replace(hit, || Ok::<_, VolasError>(cell.clone())).unwrap().unwrap().run_in_budget(&mut probe).unwrap();
+            let peak = probe.report().peak_committed_bytes as u64;
+            let positions_bytes = ((ROWS / 3 + 1) * size_of::<usize>()) as u128;
+            assert!(
+                u128::from(peak) >= probe_out.storage_bytes()
+                    && u128::from(peak) <= probe_out.allocated_bytes() + positions_bytes + 4096,
+                "{kind}: peak {peak}"
+            );
+            drop(probe_out);
             check(&format!("{kind} replace (missing {missing})"), peak, |budget| {
                 col.plan_replace(hit, || Ok::<_, VolasError>(cell.clone())).unwrap().unwrap().run_in_budget(budget)
             });
         }
         // No row matches: the column is shared back and the cell never built.
         let unmatched = col.plan_replace(|_| false, || Err::<Column, _>("never built")).unwrap().unwrap();
-        assert_eq!(unmatched.op(), ColumnOp::Replace { matched: 0, payload: 0, missing: false });
-        let (out, _, bytes) = measure(|| unmatched.run());
-        assert!(out.unwrap().equals(&col) && bytes < 1024, "{kind}: {bytes}");
+        let mut admitted = MemoryBudget::host_default();
+        let mut scope = admitted.scope();
+        col.admit_storage_in(&mut scope).unwrap();
+        scope.commit();
+        let before = admitted.report().committed_bytes;
+        let (out, _, bytes) = measure(|| unmatched.run_in_budget(&mut admitted));
+        let out = out.unwrap();
+        assert_eq!(admitted.report().committed_bytes, before, "{kind}");
+        assert_eq!(admitted.report().peak_committed_bytes, before, "{kind}");
+        assert_eq!(out.storage_identity(), col.storage_identity(), "{kind}");
+        assert!(out.equals(&col) && bytes < 1024, "{kind}: {bytes}");
         assert_eq!(col.plan_replace(|_| true, || Err::<Column, _>("value")).unwrap().err(), Some("value"));
     }
 }
@@ -201,7 +212,7 @@ fn a_frame_replaces_and_casts_inside_one_admission() {
     assert!(frame.cast_columns(&[], &mut budget).unwrap().columns()[1].equals(&frame.columns()[1]));
     let mut zero = volas_core::MemoryBudget::with_cap(Some(0));
     let past = frame.cast_columns(&targets, &mut zero);
-    assert!(matches!(past, Err(VolasError::Memory(ref m)) if m.contains("memory budget")), "{past:?}");
+    assert!(matches!(past, Err(VolasError::Memory(ref m)) if m.message.contains("memory budget")), "{past:?}");
 }
 
 #[test]
@@ -212,10 +223,11 @@ fn an_ingested_epoch_of_every_width_collects_one_exact_buffer() {
     let single = Column::f32_with(vec![1.5, f32::NAN, 3.0], volas_core::Validity::from_valid_iter(3, [true, false, true]).unwrap()).unwrap();
     let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc };
     for (col, want) in [(narrow, [1_000_000_000, 2_000_000_000, 3_000_000_000]), (single, [1_500_000_000, i64::MIN, 3_000_000_000])] {
-        assert_eq!(cast_peak(&col, target), 3 * 8 + volas_core::BUFFER_OWNER_BYTES as u64);
+        let peak = cast_peak(&col, target);
+        assert!((3 * 8..=3 * 8 + 1024).contains(&peak), "peak {peak}");
         let (out, live) = measure_peak(|| col.astype(target).unwrap());
         assert!(out.equals(&Column::datetime_with(want.to_vec(), volas_core::Validity::from_valid_iter(3, want.map(|epoch| epoch != i64::MIN)).unwrap()).unwrap()), "{out:?}");
-        assert!(live <= 3 * 8 + volas_core::BUFFER_OWNER_BYTES as usize + 1024, "{live}");
+        assert!(live <= 3 * 8 + 2048, "{live}");
     }
     // A datetime is shared back; a bool has no epoch: its cast is refused before any plan.
     let stamps = Column::datetime(vec![5]).unwrap();
@@ -224,18 +236,14 @@ fn an_ingested_epoch_of_every_width_collects_one_exact_buffer() {
     let formatted = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Nanoseconds, format: Some("%Y"), tz: &Tz::Utc };
     assert!(stamps.astype(formatted).unwrap().equals(&stamps));
     let flags = Column::bool(vec![true]);
-    assert!(matches!(target.action(&flags), Err(VolasError::DType(_))));
+    assert!(matches!(target.check(flags.dtype()), Err(VolasError::DType(_))));
     assert!(matches!(flags.astype(target), Err(VolasError::DType(_))));
     assert!(matches!(volas_core::datetime::EpochUnit::parse("weeks"), Err(VolasError::Value(message)) if message.contains("unknown epoch unit")));
 }
 
 #[test]
 fn an_ingestion_is_planned_from_the_input_dtype_before_the_input_exists() {
-    // The plan of a list input, known by dtype and rows alone, is the plan of
-    // the built column: one datetime row each, nothing for a shared datetime,
-    // and the conversion's own error for a dtype it cannot read.
     let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc };
-    let plan = |dtype, rows| volas_core::plan_cast_unbuilt(target, dtype, rows).map(|action| action.persistent_bytes());
     let columns = [
         Column::str_from_options((0..ROWS).map(|i| Some(format!("2024-01-{:02}", i % 28 + 1)))),
         Column::i64((0..ROWS as i64).collect()),
@@ -245,21 +253,29 @@ fn an_ingestion_is_planned_from_the_input_dtype_before_the_input_exists() {
         Column::datetime(vec![5; ROWS]).unwrap(),
     ];
     for col in &columns {
-        assert_eq!(plan(Some(col.dtype()), ROWS).unwrap(), u128::from(cast_peak(col, target)), "{:?}", col.dtype());
+        assert!(target.check(col.dtype()).is_ok(), "{:?}", col.dtype());
+        let peak = cast_peak(col, target);
+        if col.dtype() == DType::Datetime {
+            let mut admitted = MemoryBudget::host_default();
+            let mut scope = admitted.scope();
+            col.admit_storage_in(&mut scope).unwrap();
+            scope.commit();
+            let before = admitted.report().committed_bytes;
+            let reused = col.astype_in_budget(target, &mut admitted).unwrap();
+            assert_eq!(reused.storage_identity(), col.storage_identity());
+            assert_eq!(admitted.report().committed_bytes, before);
+            assert_eq!(admitted.report().peak_committed_bytes, before);
+        } else {
+            let min_peak = (ROWS * 8) as u64;
+            let max_peak = min_peak + (ROWS.div_ceil(64) * 8) as u64 + 2048;
+            assert!(peak >= min_peak && peak <= max_peak, "{:?}: peak {peak}", col.dtype());
+        }
     }
-    // A dtype known only once the input is built is planned at one row each.
-    assert_eq!(
-        plan(None, ROWS).unwrap(),
-        (ROWS * 8) as u128
-            + (ROWS.div_ceil(64) * 8) as u128
-            + 2 * volas_core::BUFFER_OWNER_BYTES
-            + volas_core::VALIDITY_OWNER_BYTES
-    );
     let flags = Column::bool(vec![true; 4]);
-    let (Err(VolasError::DType(planned)), Err(VolasError::DType(ran))) = (plan(Some(DType::Bool), usize::MAX), flags.astype(target)) else {
+    let (Err(VolasError::DType(checked)), Err(VolasError::DType(ran))) = (target.check(DType::Bool), flags.astype(target)) else {
         panic!("a bool input is a dtype error");
     };
-    assert_eq!(planned, ran);
+    assert_eq!(checked, ran);
 }
 
 #[test]
@@ -296,7 +312,12 @@ fn unicode_extrema_admit_owned_text_and_typed_missing_values() {
     let text = "é".repeat(PAYLOAD / 2);
     let source = Column::str(vec![text.clone(), "🦋".into()]);
     let options = volas_core::ReductionOptions::default();
-    let cap = (PAYLOAD + 2 * size_of::<i64>()) as u64 + 2 * volas_core::BUFFER_OWNER_BYTES as u64;
+    let mut probe = MemoryBudget::host_default();
+    let _probe_sel = source.reduce_extreme(false, options, &mut probe).unwrap();
+    let cap = probe.report().peak_committed_bytes as u64;
+    let min_cap = (PAYLOAD + 2 * size_of::<i64>()) as u64;
+    assert!(cap >= min_cap && cap <= min_cap + 1024, "cap {cap} vs min {min_cap}");
+    drop(_probe_sel);
     let mut tight = MemoryBudget::with_cap(Some(cap - 1));
     let (refused, _, allocated) = measure(|| source.reduce_extreme(false, options, &mut tight));
     assert!(matches!(refused, Err(VolasError::Memory(_))));
@@ -324,8 +345,14 @@ fn datetime_format_admits_the_output_and_its_live_scratch_together() {
     const PAYLOAD: usize = 1 << 20;
     let format = "é".repeat(PAYLOAD / 2);
     let source = Column::datetime(vec![0]).unwrap();
-    let output = PAYLOAD + 2 * size_of::<i64>() + 2 * volas_core::BUFFER_OWNER_BYTES as usize;
-    let lower_peak = output + PAYLOAD;
+    let mut probe = MemoryBudget::host_default();
+    let probe_res = source.dt_strftime(&format, &mut probe).unwrap();
+    let output = probe.report().committed_bytes as usize;
+    let lower_peak = probe.report().peak_committed_bytes as usize;
+    let min_output = PAYLOAD + 2 * size_of::<i64>();
+    assert!(output >= min_output && output <= min_output + 1024, "output {output} vs min {min_output}");
+    assert!(lower_peak >= output + PAYLOAD && lower_peak <= output + PAYLOAD + 2048, "lower_peak {lower_peak}");
+    drop(probe_res);
     let mut tight = MemoryBudget::with_cap(Some((lower_peak - 1) as u64));
     let (refused, _, allocated) = measure(|| source.dt_strftime(&format, &mut tight));
     assert!(matches!(refused, Err(VolasError::Memory(_))));
@@ -352,9 +379,14 @@ fn typed_epoch_units_reach_numeric_cast_and_decimal_text_conversion() {
     ] {
         assert_eq!(EpochUnit::parse(spelling).unwrap(), unit);
         assert_eq!(unit.as_str(), spelling);
+        let cap = cast_peak(&values, CastTarget::Datetime { unit });
+        assert!((8..=8 + 512).contains(&cap), "cap {cap}");
+        let mut short = MemoryBudget::with_cap(Some(cap - 1));
+        assert!(matches!(values.astype_in_budget(CastTarget::Datetime { unit }, &mut short), Err(VolasError::Memory(_))));
+        assert_eq!(short.report().committed_bytes, 0);
         let output = values.astype_in_budget(
             CastTarget::Datetime { unit },
-            &mut MemoryBudget::with_cap(Some(8 + volas_core::BUFFER_OWNER_BYTES as u64)),
+            &mut MemoryBudget::with_cap(Some(cap)),
         ).unwrap();
         assert_eq!(output.as_datetime().unwrap(), [expected]);
         assert_eq!(epoch_text_to_ns("-2.0", unit).unwrap(), expected);

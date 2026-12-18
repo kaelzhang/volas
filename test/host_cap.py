@@ -12,7 +12,7 @@ import time
 import pytest
 
 from test.export_peak_measurement import measuring_child_env
-from test.test_string_materialization_admission import RSS_LIMIT_BYTES, _child_rss_bytes
+from test.test_string_materialization_admission import RSS_LIMIT_BYTES, _sample_child_rss_or_fail
 
 
 def run_capped(
@@ -63,7 +63,10 @@ def run_capped(
         peak = 0
         deadline = time.monotonic() + 30.0
         while proc.poll() is None:
-            peak = max(peak, _child_rss_bytes(proc.pid))
+            rss = _sample_child_rss_or_fail(proc)
+            if rss is None:
+                break
+            peak = max(peak, rss)
             if peak >= RSS_LIMIT_BYTES:
                 killed_for_rss = True
                 proc.kill()

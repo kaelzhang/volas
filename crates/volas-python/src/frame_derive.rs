@@ -33,16 +33,26 @@ impl RowSel {
     }
 
     pub(crate) fn checked_positions(self, budget: &MemoryBudget) -> PyResult<Vec<usize>> {
-        let count = match &self {
-            Self::Contiguous(range) => range.len(),
-            Self::Stride(stride) => stride.parts().1,
-            Self::Positions(_) => 0,
-        };
-        if count != 0 {
-            budget.check_transient(count, count as u128 * size_of::<usize>() as u128, "selected row positions")
-                .map_err(pyerr)?;
+        match self {
+            Self::Positions(p) => Ok(p),
+            Self::Contiguous(range) => {
+                let ws = budget.workspace("selected row positions");
+                let mut out = ws.vec(range.len()).map_err(pyerr)?;
+                for pos in range {
+                    out.try_push(pos, &ws).map_err(pyerr)?;
+                }
+                Ok(out.into_parts().0)
+            }
+            Self::Stride(stride) => {
+                let (_, count, _) = stride.parts();
+                let ws = budget.workspace("selected row positions");
+                let mut out = ws.vec(count).map_err(pyerr)?;
+                for pos in stride.positions().map_err(pyerr)? {
+                    out.try_push(pos, &ws).map_err(pyerr)?;
+                }
+                Ok(out.into_parts().0)
+            }
         }
-        self.positions()
     }
 
     pub(crate) fn selection(&self) -> RowSelection<'_> {

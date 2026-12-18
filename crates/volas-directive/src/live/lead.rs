@@ -55,6 +55,26 @@ impl<'a> HistoryCompat<'a> {
     }
 }
 
+pub(crate) fn join_segments_bytes(segments: &[ColumnSegment<'_>]) -> Result<u128> {
+    let plan = Column::plan_join_segments(segments, DType::F64)?;
+    let n = plan.total_len as u128;
+    let data_bytes = match plan.dtype {
+        DType::F64 | DType::I64 | DType::Datetime => n.saturating_mul(8),
+        DType::F32 | DType::I32 => n.saturating_mul(4),
+        DType::Bool => n,
+        DType::Utf8 => n
+            .saturating_add(1)
+            .saturating_mul(8)
+            .saturating_add(plan.str_payload),
+    };
+    let validity_bytes = if plan.has_nulls {
+        (plan.total_len.div_ceil(64) as u128).saturating_mul(8)
+    } else {
+        0
+    };
+    Ok(data_bytes.saturating_add(validity_bytes))
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Lead {
     columns: SeededHashMap<String, Column>,
@@ -111,14 +131,18 @@ impl Lead {
         budget: &mut MemoryBudget,
     ) -> Result<Vec<(String, Column)>> {
         let whole = self.is_whole();
+        let mut scope = budget.scope();
         if !whole {
-            let total_bytes: u128 = names
-                .iter()
-                .filter_map(|name| self.columns.get(name))
-                .fold(0u128, |acc, col| {
-                    acc.saturating_add(col.slice_bytes(self.from, self.to))
-                });
-            budget.check_transient(self.len, total_bytes, "continuation lead")?;
+            let mut total_bytes = 0u128;
+            for name in names {
+                if let Some(col) = self.columns.get(name) {
+                    let seg = [ColumnSegment::Slice(col, self.from..self.to)];
+                    total_bytes = total_bytes.saturating_add(join_segments_bytes(&seg)?);
+                }
+            }
+            if total_bytes > 0 {
+                scope.admit_peak_and_commit(self.len, total_bytes, 0, "lead export bytes")?;
+            }
         }
         let mut out = Vec::new();
         for name in names {
@@ -128,12 +152,13 @@ impl Lead {
                 } else {
                     Column::join_segments_in(
                         &[ColumnSegment::Slice(col, self.from..self.to)],
-                        budget,
+                        &mut scope,
                     )?
                 };
                 out.push((name.clone(), sliced));
             }
         }
+        scope.commit();
         Ok(out)
     }
 
@@ -179,19 +204,24 @@ impl Lead {
                 to: self.to,
             }));
         }
-        let total_bytes: u128 = self
-            .columns
-            .values()
-            .fold(0u128, |acc, col| acc.saturating_add(col.slice_bytes(start, self.to)));
-        budget.check_transient(keep, total_bytes, "lead history bytes")?;
+        let mut scope = budget.scope();
+        let mut total_bytes = 0u128;
+        for col in self.columns.values() {
+            let seg = [ColumnSegment::Slice(col, start..self.to)];
+            total_bytes = total_bytes.saturating_add(join_segments_bytes(&seg)?);
+        }
+        if total_bytes > 0 {
+            scope.admit_peak_and_commit(keep, total_bytes, 0, "lead trim bytes")?;
+        }
         let mut columns = SeededHashMap::default();
         for (name, col) in &self.columns {
             let sliced = Column::join_segments_in(
                 &[ColumnSegment::Slice(col, start..self.to)],
-                budget,
+                &mut scope,
             )?;
             columns.insert(name.clone(), sliced);
         }
+        scope.commit();
         Ok(Some(Self {
             columns,
             len: keep,
@@ -200,36 +230,34 @@ impl Lead {
         }))
     }
 
-    pub(super) fn extension_copy_bytes(
+    pub(super) fn extended_from_frame_bytes(
         existing: Option<&Self>,
         frame: &LiveFrame,
         drop_rows: usize,
         want: usize,
-    ) -> u128 {
+    ) -> Result<u128> {
         let existing_len = existing.map_or(0, Self::len);
         let available = existing_len + drop_rows;
         let keep = want.min(available);
         if keep == 0 {
-            return 0;
+            return Ok(0);
         }
         let from_frame = keep.min(drop_rows);
         let from_existing = keep - from_frame;
+        let frame_start = drop_rows - from_frame;
         if from_existing == 0 && from_frame.saturating_mul(2) >= frame.frame.height() {
-            return 0;
+            return Ok(0);
         }
-        if from_frame == 0 {
-            if let Some(prev) = existing {
-                if prev
-                    .columns
+        if from_frame == 0
+            && existing.is_some_and(|prev| {
+                prev.columns
                     .values()
                     .next()
                     .is_some_and(|col| keep.saturating_mul(2) >= col.len())
-                {
-                    return 0;
-                }
-            }
+            })
+        {
+            return Ok(0);
         }
-        let frame_start = drop_rows - from_frame;
         let existing_end = existing.map_or(0, Self::to);
         let existing_start = existing_end - from_existing;
         let mut total_bytes = 0u128;
@@ -237,19 +265,27 @@ impl Lead {
             if frame.is_computed(name) {
                 continue;
             }
-            let col_bytes = match (from_existing, existing.and_then(|l| l.column(name)), from_frame) {
-                (0, _, f) => col.slice_bytes(frame_start, frame_start + f),
-                (e, Some(prev), 0) => prev.slice_bytes(existing_start, existing_start + e),
-                (e, Some(prev), f) => prev
-                    .slice_bytes(existing_start, existing_start + e)
-                    .saturating_add(col.slice_bytes(frame_start, frame_start + f)),
-                (e, None, f) => col
-                    .slice_bytes(frame_start, frame_start + f)
-                    .saturating_add((e as u128).saturating_mul(8)),
+            let bytes = match (from_existing, existing.and_then(|l| l.column(name)), from_frame) {
+                (0, _, f) => join_segments_bytes(&[ColumnSegment::Slice(
+                    col,
+                    frame_start..frame_start + f,
+                )])?,
+                (e, Some(prev), 0) => join_segments_bytes(&[ColumnSegment::Slice(
+                    prev,
+                    existing_start..existing_start + e,
+                )])?,
+                (e, Some(prev), f) => join_segments_bytes(&[
+                    ColumnSegment::Slice(prev, existing_start..existing_start + e),
+                    ColumnSegment::Slice(col, frame_start..frame_start + f),
+                ])?,
+                (e, None, f) => join_segments_bytes(&[
+                    ColumnSegment::Missing(e),
+                    ColumnSegment::Slice(col, frame_start..frame_start + f),
+                ])?,
             };
-            total_bytes = total_bytes.saturating_add(col_bytes);
+            total_bytes = total_bytes.saturating_add(bytes);
         }
-        total_bytes
+        Ok(total_bytes)
     }
 
     pub(super) fn extended_from_frame(
@@ -310,9 +346,11 @@ impl Lead {
         let existing_end = existing.map_or(0, Self::to);
         let existing_start = existing_end - from_existing;
 
-        let total_bytes = Self::extension_copy_bytes(existing, frame, drop_rows, want);
-        budget.check_transient(keep, total_bytes, "lead history bytes")?;
-
+        let mut scope = budget.scope();
+        let total_bytes = Self::extended_from_frame_bytes(existing, frame, drop_rows, want)?;
+        if total_bytes > 0 {
+            scope.admit_peak_and_commit(keep, total_bytes, 0, "lead history bytes")?;
+        }
         let mut columns = SeededHashMap::default();
         for (name, col) in frame.frame.names().iter().zip(frame.frame.columns()) {
             if frame.is_computed(name) {
@@ -321,29 +359,30 @@ impl Lead {
             let joined = match (from_existing, existing.and_then(|l| l.column(name)), from_frame) {
                 (0, _, f) => Column::join_segments_in(
                     &[ColumnSegment::Slice(col, frame_start..frame_start + f)],
-                    budget,
+                    &mut scope,
                 )?,
                 (e, Some(prev), 0) => Column::join_segments_in(
                     &[ColumnSegment::Slice(prev, existing_start..existing_start + e)],
-                    budget,
+                    &mut scope,
                 )?,
                 (e, Some(prev), f) => Column::join_segments_in(
                     &[
                         ColumnSegment::Slice(prev, existing_start..existing_start + e),
                         ColumnSegment::Slice(col, frame_start..frame_start + f),
                     ],
-                    budget,
+                    &mut scope,
                 )?,
                 (e, None, f) => Column::join_segments_in(
                     &[
                         ColumnSegment::Missing(e),
                         ColumnSegment::Slice(col, frame_start..frame_start + f),
                     ],
-                    budget,
+                    &mut scope,
                 )?,
             };
             columns.insert(name.clone(), joined);
         }
+        scope.commit();
         Ok(Some(Self {
             columns,
             len: keep,
@@ -401,6 +440,29 @@ pub(crate) fn lead_frame_prefix_in(
         return live.data_slice_in_budget(0, take_rows, budget);
     }
     let mut scope = budget.scope();
+    let total_rows = lead_len + take_rows;
+    let lead_ref = live.lead.as_ref();
+    let (lead_from, lead_to) = lead_ref.map_or((0, 0), |l| (l.from(), l.to()));
+    let mut total_bytes = 0u128;
+    for (name, col) in live.frame.names().iter().zip(live.frame.columns()) {
+        if live.is_computed(name) {
+            continue;
+        }
+        let bytes = match lead_ref.and_then(|l| l.column(name)) {
+            Some(prev) => join_segments_bytes(&[
+                ColumnSegment::Slice(prev, lead_from..lead_to),
+                ColumnSegment::Slice(col, 0..take_rows),
+            ])?,
+            None => join_segments_bytes(&[
+                ColumnSegment::Missing(lead_len),
+                ColumnSegment::Slice(col, 0..take_rows),
+            ])?,
+        };
+        total_bytes = total_bytes.saturating_add(bytes);
+    }
+    if total_bytes > 0 {
+        scope.admit_peak_and_commit(total_rows, total_bytes, 0, "lead frame bytes")?;
+    }
     let workspace = scope.workspace("lead frame");
     let data_count = live
         .frame
@@ -410,25 +472,6 @@ pub(crate) fn lead_frame_prefix_in(
         .count();
     let mut names = workspace.vec::<String>(data_count)?;
     let mut columns = workspace.vec::<Column>(data_count)?;
-    let total_rows = lead_len + take_rows;
-    let lead_ref = live.lead.as_ref();
-    let (lead_from, lead_to) = lead_ref.map_or((0, 0), |l| (l.from(), l.to()));
-    let mut total_bytes = 0u128;
-    for (name, col) in live.frame.names().iter().zip(live.frame.columns()) {
-        if live.is_computed(name) {
-            continue;
-        }
-        let col_bytes = match lead_ref.and_then(|l| l.column(name)) {
-            Some(prev) => prev
-                .slice_bytes(lead_from, lead_to)
-                .saturating_add(col.slice_bytes(0, take_rows)),
-            None => col
-                .slice_bytes(0, take_rows)
-                .saturating_add((lead_len as u128).saturating_mul(8)),
-        };
-        total_bytes = total_bytes.saturating_add(col_bytes);
-    }
-    scope.check_transient(total_rows, total_bytes, "lead history bytes")?;
     for (name, col) in live.frame.names().iter().zip(live.frame.columns()) {
         if live.is_computed(name) {
             continue;

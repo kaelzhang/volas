@@ -4,14 +4,16 @@
 //! compensated sums for `Σx` and the two words of `Σx²`. Wider windows carry
 //! exact expansions. Both modes supply the same exact centered numerator.
 
-use crate::exact::{certify_scaled_variance, square_terms, Csum, RecoveryBox};
+use crate::exact::{square_terms, Csum, RecoveryBox};
 use crate::ieee::shift;
-use crate::moments::CertifiedMoments;
+use crate::moments::{
+    certify_scaled_variance, scaled_sums, try_certify_wide, try_wide_sums, CertifiedMoments,
+};
 use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{
-    charge, decide_segment, fits_scale, pick_scale, segment_end,
+    decide_segment, fits_scale, pick_scale, segment_end,
     win_start, ScaleChoice, SegmentAction, QUAD_SPAN,
 };
 
@@ -135,7 +137,6 @@ impl<'a> UnanchoredVariance<'a> {
             let has_out = rolling && i >= window && leaving.is_finite();
             match &mut this.mode {
                 VarMode::Scaled { exp, sums } => {
-                    charge(1);
                     let e = *exp;
                     let mut staged = *sums;
                     if has_in {
@@ -154,7 +155,6 @@ impl<'a> UnanchoredVariance<'a> {
                     *sums = staged;
                 }
                 VarMode::Wide { sum, sq } => {
-                    charge(1);
                     let mut staged_sum = sum.try_clone()?;
                     let mut staged_sq = sq.try_clone()?;
                     if has_in {
@@ -200,7 +200,6 @@ impl<'a> UnanchoredVariance<'a> {
         match pick_scale(start..seg_end, QUAD_SPAN, row) {
             ScaleChoice::Common(exp) => {
                 let mut sample = Observations::default();
-                charge(i + 1 - start);
                 let values = (start..=i).map(row).filter(|&x| sample.observe(x));
                 if let Some(sums) = scaled_sums(values, exp) {
                     self.count = sample.count;
@@ -228,7 +227,6 @@ impl<'a> UnanchoredVariance<'a> {
     ) -> Result<(), SpillExhausted> {
         let start = win_start(i, window);
         let mut sample = Observations::default();
-        charge(i + 1 - start);
         let values = (start..=i).map(row).filter(|&x| sample.observe(x));
         let (sum, sq) = try_wide_sums(values, self.budget)?;
         let mode = VarMode::Wide {
@@ -303,56 +301,6 @@ impl Observations {
         }
         value.is_finite()
     }
-}
-
-fn scaled_sums(values: impl Iterator<Item = f64>, exp: i32) -> Option<[Csum; 3]> {
-    let mut sums = [Csum::default(); 3];
-    for x in values {
-        for (sum, term) in sums.iter_mut().zip(square_terms(shift(x, -exp))) {
-            sum.add(term);
-        }
-    }
-    sums.iter().all(Csum::is_exact).then_some(sums)
-}
-
-fn try_wide_sums(
-    values: impl Iterator<Item = f64>, budget: &SpillBudget,
-) -> Result<(WideExpansion<'_>, WideExpansion<'_>), SpillExhausted> {
-    let mut sum = WideExpansion::with_budget(budget);
-    let mut square = WideExpansion::with_budget(budget);
-    for value in values {
-        let value = Wide::of(value);
-        sum.try_add_bounded(value)?;
-        square.try_add_float_product_bounded(value, value)?;
-    }
-    sum.compress();
-    square.compress();
-    Ok((sum, square))
-}
-
-fn try_certify_wide(
-    sum: &WideExpansion<'_>, square: &WideExpansion<'_>, count: usize,
-) -> Result<CertifiedMoments, SpillExhausted> {
-    if count as u128 <= (1 << f64::MANTISSA_DIGITS) {
-        let centered = square.try_comoment_numerator(sum, sum, count as f64)?;
-        Ok(CertifiedMoments::from_centered_terms(sum.as_ref(), centered.as_ref(), count))
-    } else {
-        Ok(CertifiedMoments::from_terms(sum.as_ref().iter().copied(), square.as_ref().iter().copied(), count))
-    }
-}
-
-/// Read one selected sample using temporary, unboxed expansions when needed.
-pub(crate) fn try_sample_moments(values: &[f64], budget: &SpillBudget) -> Result<CertifiedMoments, SpillExhausted> {
-    let count = values.len();
-    if let ScaleChoice::Common(exp) = pick_scale(0..count, QUAD_SPAN, &|i| values[i]) {
-        charge(count);
-        if let Some(sums) = scaled_sums(values.iter().copied(), exp) {
-            return Ok(certify_scaled_variance(count, exp, &sums));
-        }
-    }
-    charge(count);
-    let (sum, square) = try_wide_sums(values.iter().copied(), budget)?;
-    try_certify_wide(&sum, &square, count)
 }
 
 fn scaled_moment_components<'a>(

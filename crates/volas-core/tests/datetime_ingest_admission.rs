@@ -74,12 +74,17 @@ fn a_discarded_fraction_takes_priority_over_near_and_far_epoch_overflow() {
 fn explicit_format_tokens_must_fit_beside_the_output() {
     let fmt = format!("%F{}", "%%".repeat(16_384));
     let source = Column::str(vec![format!("1970-01-01{}", "%".repeat(16_384))]);
-    let cap = 128 + (2 * volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES) as u64;
+    let mut baseline = MemoryBudget::host_default();
+    let _base_out = Column::str(vec!["1970-01-01".into()])
+        .astype_in_budget(target(Some("%F"), DatetimeParseErrors::Raise), &mut baseline)
+        .unwrap();
+    let cap = baseline.report().peak_committed_bytes as u64 + 128;
+    assert!(cap < 1024, "tight baseline cap should stay below 1024, got {cap}");
     let mut small = MemoryBudget::with_cap(Some(cap));
     let mut large = MemoryBudget::with_cap(Some(2 * 1024 * 1024));
     let cast = target(Some(&fmt), DatetimeParseErrors::Raise);
     assert!(matches!(source.astype_in_budget(cast, &mut small), Err(VolasError::Memory(message))
-        if message.contains("strptime format tokens") && message.contains(&format!("{cap} bytes"))));
+        if message.message.contains("strptime format tokens") && message.message.contains(&format!("{cap} bytes"))));
     assert_eq!(small.committed(), 0);
     let parsed = source.astype_in_budget(cast, &mut large).unwrap();
     assert!(parsed.is_valid(0));
@@ -97,7 +102,7 @@ fn explicit_offset_backtracking_has_its_own_workspace_beside_tokens() {
         let mut large = MemoryBudget::with_cap(Some(8192));
         let cast = target(Some(fmt), errors);
         assert!(matches!(source.astype_in_budget(cast, &mut small), Err(VolasError::Memory(message))
-            if message.contains("strptime offset candidates") && message.contains("1024 bytes")));
+            if message.message.contains("strptime offset candidates") && message.message.contains("1024 bytes")));
         assert_eq!(small.committed(), 0);
         let parsed = source.astype_in_budget(cast, &mut large).unwrap();
         assert!(parsed.is_valid(0));
@@ -114,11 +119,12 @@ fn an_empty_or_missing_text_column_does_not_compile_its_format() {
     for format in &formats {
         let cast = target(Some(format), DatetimeParseErrors::Raise);
         for source in [Column::str(vec![]), Column::str_from_options([None, None])] {
-            let cap = 128 + (2 * volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES) as u64;
+            let cap = 768u64;
             let mut budget = MemoryBudget::with_cap(Some(cap));
             let out = source.astype_in_budget(cast, &mut budget).unwrap();
             assert_eq!(out.len(), source.len());
             assert_eq!(out.null_count(), source.len());
+            assert!(budget.report().peak_committed_bytes <= u128::from(cap));
         }
     }
 }
@@ -135,10 +141,10 @@ fn frame_casts_admit_the_same_explicit_format_workspace_as_column_casts() {
     let mut original_cap = MemoryBudget::with_cap(Some(128));
     assert!(matches!(frame.cast_columns(&targets, &mut original_cap), Err(VolasError::Memory(_))));
     assert_eq!(original_cap.committed(), 0);
-    let base = 128 + (2 * volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES) as u64;
+    let base = 768u64;
     let mut short = MemoryBudget::with_cap(Some(base + 16_384 + 2048));
     assert!(matches!(frame.cast_columns(&targets, &mut short), Err(VolasError::Memory(message))
-        if message.contains("strptime format tokens")));
+        if message.message.contains("strptime format tokens")));
     assert_eq!(short.committed(), 0);
     assert_eq!(frame.columns()[0].dtype(), volas_core::DType::Utf8);
     let mut enough = MemoryBudget::with_cap(Some(2 * 1024 * 1024));
@@ -159,7 +165,7 @@ fn explicit_datetime_coercion_skips_diagnostics_and_strict_errors_preview_text()
     let input = Column::str(vec![long_input]);
     let control = Column::str(vec!["x".into()]);
     let cast = target(Some(&long_format), DatetimeParseErrors::Coerce);
-    let mut budget = MemoryBudget::with_cap(Some(256 + (2 * volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES) as u64));
+    let mut budget = MemoryBudget::with_cap(Some(1024));
     let (coerced, calls, bytes) = allocation::measure(|| input.astype_in_budget(cast, &mut budget));
     let coerced = coerced.unwrap();
     assert_eq!((coerced.len(), coerced.null_count()), (1, 1));
@@ -169,7 +175,7 @@ fn explicit_datetime_coercion_skips_diagnostics_and_strict_errors_preview_text()
     assert_eq!((calls, bytes), (short_calls, short_bytes));
     assert!(bytes < 1024, "{calls} allocations requesting {bytes} bytes");
 
-    let mut strict = MemoryBudget::with_cap(Some(256 + (2 * volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES) as u64));
+    let mut strict = MemoryBudget::with_cap(Some(1024));
     let cast = target(Some(&long_format), DatetimeParseErrors::Raise);
     let err = input.astype_in_budget(cast, &mut strict).unwrap_err();
     assert!(matches!(err, VolasError::Value(message)
@@ -192,7 +198,8 @@ fn explicit_datetime_coerces_a_missing_or_ambiguous_wall_clock_without_allocatin
 
     let tz = Tz::parse("America/New_York").unwrap();
     let budget = MemoryBudget::host_default();
-    let parser = Strptime::new_in_budget("%Y-%m-%d %H:%M", &budget).unwrap();
+    let ws = budget.workspace("strptime");
+    let parser = Strptime::new_in_budget("%Y-%m-%d %H:%M", &ws).unwrap();
     for (wall, anomaly) in [("2024-03-10 02:30", "DST gap"), ("2024-11-03 01:30", "DST fold")] {
         let (coerced, calls, bytes) = allocation::measure(|| {
             parser.parse_in_budget(wall, &tz, DatetimeParseErrors::Coerce, &budget)

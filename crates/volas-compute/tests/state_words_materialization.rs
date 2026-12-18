@@ -13,16 +13,17 @@ fn indicator_capture_and_encode_respect_budget_cap_and_roll_back_on_refusal() {
     )
     .unwrap();
     let prices = Column::f64((0..64).map(|i| 100.0 + i as f64).collect());
-    let input = IndicatorInput { columns: &[&prices], origin: 0 };
+    let input = IndicatorInput { columns: &[&prices], origin: volas_core::PhysicalRow(0) };
 
     // Tiny cap refuses capture and leaves committed budget at zero.
     let tiny = MemoryBudget::with_cap(Some(64));
     let tiny_ws = tiny.workspace("tiny capture");
+    let marks = [volas_core::PhysicalRow(16), volas_core::PhysicalRow(32), volas_core::PhysicalRow(48)];
     let plan = codec
         .prepare_capture(CaptureRequest {
             input,
-            rows: 0..64,
-            marks: &[16, 32, 48],
+            rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(64),
+            marks: &marks,
             initial: None,
         })
         .unwrap();
@@ -36,8 +37,8 @@ fn indicator_capture_and_encode_respect_budget_cap_and_roll_back_on_refusal() {
         let capture = codec
             .prepare_capture(CaptureRequest {
                 input,
-                rows: 0..64,
-                marks: &[16, 32, 48],
+                rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(64),
+                marks: &marks,
                 initial: None,
             })
             .unwrap()
@@ -55,7 +56,7 @@ fn indicator_capture_and_encode_respect_budget_cap_and_roll_back_on_refusal() {
         let mut forked = decoded.fork(&ws).unwrap();
         let extended = Column::f64((0..65).map(|i| 100.0 + i as f64).collect());
         let step = codec
-            .step(&mut forked, IndicatorInput { columns: &[&extended], origin: 0 }, 64, &ws)
+            .step(&mut forked, IndicatorInput { columns: &[&extended], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(64), &ws)
             .unwrap();
         assert_eq!(step, IndicatorStep::Value(Scalar::F64(162.0)));
     }
@@ -80,8 +81,8 @@ fn decode_state_rejects_corrupted_or_mismatched_records_without_leaking_debit() 
         let ws = budget.workspace("decode validation");
         let cap = sma
             .prepare_capture(CaptureRequest {
-                input: IndicatorInput { columns: &[&prices], origin: 0 },
-                rows: 0..5,
+                input: IndicatorInput { columns: &[&prices], origin: volas_core::PhysicalRow(0) },
+                rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(5),
                 marks: &[],
                 initial: None,
             })

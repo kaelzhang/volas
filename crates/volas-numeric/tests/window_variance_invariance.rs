@@ -59,7 +59,7 @@ fn unanchored_variance_full_series_matches_standalone_window_bit_for_bit() {
         }
         compare(&data, window);
     }
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn try_repair_wide_means_single_rounds_subnormal_quotients() {
     let mut out = [f64::NAN; 2];
     try_repair_wide_means(&mut out, 2, &budget, |i| compact_terms[i]).unwrap();
     assert_eq!(out[1].to_bits(), 3);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 
     // Sparse path: extreme negative exponent (-1500) forces SparseSum activation;
     // (1.75 * 2^-1072 - 2^-1500) / 2 is still strictly below 3.5 * 2^-1074 -> 0x3.
@@ -80,14 +80,14 @@ fn try_repair_wide_means_single_rounds_subnormal_quotients() {
     let mut out_sparse = [f64::NAN; 2];
     try_repair_wide_means(&mut out_sparse, 2, &budget, |i| sparse_terms[i]).unwrap();
     assert_eq!(out_sparse[1].to_bits(), 3);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 
     // Exact midpoint 3.5 * 2^-1074 rounds to even 4 * 2^-1074 (0x4).
     let tie_terms = [Wide::new(1.75, -1072), Wide::of(0.0)];
     let mut out_tie = [f64::NAN; 2];
     try_repair_wide_means(&mut out_tie, 2, &budget, |i| tie_terms[i]).unwrap();
     assert_eq!(out_tie[1].to_bits(), 4);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn shifted_csum_and_residual_words_single_round_subnormals() {
     assert_eq!(rem_center.low().to_bits(), 3);
     drop(state);
     drop(rem_state);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn try_wide_mean_in_matches_independent_exact_values() {
     // Infinity + finite terms yields IEEE infinity.
     let inf_terms = [Wide::of(f64::INFINITY), Wide::new(1.0, 2000)];
     assert_eq!(try_wide_mean_in(inf_terms, 2, &budget).unwrap().value(), f64::INFINITY);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }
 
 #[test]
@@ -225,7 +225,7 @@ fn csum_try_settle_enforces_spill_budget_and_matches_exact_sum() {
         Ok(())
     });
     assert_eq!(err, Err(SpillExhausted));
-    assert_eq!(tight.live_bytes(), 0);
+    assert_eq!(tight.report().live_bytes, 0);
 
     let ample = SpillBudget::new(u128::MAX);
     let [settled] = Csum::try_settle([fast], &ample, |acc| {
@@ -239,8 +239,8 @@ fn csum_try_settle_enforces_spill_budget_and_matches_exact_sum() {
     // rounded value is 2^435 and low word is 2^380.
     assert_eq!(settled.value(), 2.0_f64.powi(435));
     assert_eq!(settled.words().1, 2.0_f64.powi(380));
-    assert!(ample.peak_bytes() > 0);
-    assert_eq!(ample.live_bytes(), 0);
+    assert!(ample.report().peak_bytes > 0);
+    assert_eq!(ample.report().live_bytes, 0);
 }
 
 /// Independent exact `Wide` reference for `n * Σ(x_i * y_i) - (Σx_i)(Σy_i)`
@@ -301,7 +301,7 @@ fn certified_variance_matches_exact_wide_through_rounding_and_overflow() {
             assert_eq!(got.to_bits(), expected.to_bits(), "{rows:?}, ddof={ddof}");
         }
     }
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn dispersion_propagates_spill_failure_and_checks_degrees_of_freedom_first() {
     for kind in [Dispersion::Variance, Dispersion::StandardDeviation, Dispersion::StandardError] {
         assert_eq!(try_dispersion(&rows, 0, kind, &budget), Err(SpillExhausted));
         assert!(try_dispersion(&rows, rows.len(), kind, &budget).unwrap().is_nan());
-        assert_eq!(budget.live_bytes(), 0);
+        assert_eq!(budget.report().live_bytes, 0);
     }
 }
 
@@ -480,7 +480,7 @@ fn certified_comoment_matches_exact_wide_and_rejects_ambiguous_inputs() {
         }
     }
     assert!(certified_hits > 0, "expected certified_comoment fast path to certify ordinary windows");
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }
 
 #[test]
@@ -502,7 +502,7 @@ fn stream_mean_try_push_respects_spill_budget_and_matches_exact_mean() {
     }
     assert!(hit_exhausted, "expected StreamMean::<18>::try_push to exhaust zero SpillBudget");
     assert_eq!(tight_mean.mean(), None, "failed try_push must leave window state unchanged");
-    assert_eq!(tight.live_bytes(), 0);
+    assert_eq!(tight.report().live_bytes, 0);
 
     let ample = SpillBudget::new(u128::MAX);
     let mut exact_mean = StreamMean::<18>::new();
@@ -513,8 +513,8 @@ fn stream_mean_try_push_respects_spill_budget_and_matches_exact_mean() {
     // which rounds up by 1 ULP above 16/9 * 2^430.
     let expected = (16.0_f64 / 9.0).next_up() * 2.0_f64.powi(430);
     assert_eq!(exact_mean.mean().unwrap().to_bits(), expected.to_bits());
-    assert!(ample.peak_bytes() > 0);
-    assert_eq!(ample.live_bytes(), 0);
+    assert!(ample.report().peak_bytes > 0);
+    assert_eq!(ample.report().live_bytes, 0);
 
     // Small fixed window (W = 3) fits inline without spilling even under a zero budget.
     let mut small = StreamMean::<3>::new();
@@ -526,5 +526,5 @@ fn stream_mean_try_push_respects_spill_budget_and_matches_exact_mean() {
     assert_eq!(small.mean(), Some(2.0));
     small.try_push(4.0, &tight).unwrap();
     assert_eq!(small.mean(), Some(3.0));
-    assert_eq!(tight.live_bytes(), 0);
+    assert_eq!(tight.report().live_bytes, 0);
 }

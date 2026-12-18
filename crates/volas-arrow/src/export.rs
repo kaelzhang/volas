@@ -1,7 +1,8 @@
 //! Arrow export plans the repacked bitmaps once per shared column. Matching
-//! data buffers are published zero-copy.
+//! data buffers are published zero-copy, and C-Data / C-Stream handles carry
+//! their [`AllocationOwner`] through release.
 
-use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void};
 use std::panic::RefUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -13,14 +14,24 @@ use arrow_array::{Array, BooleanArray, LargeStringArray, PrimitiveArray};
 use arrow_buffer::{BooleanBuffer, Buffer as ArrowBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, TimeUnit};
-use volas_core::materialization::{AllocationOwner, BudgetScope, hashmap_table_bytes};
-use volas_core::{Buffer, Column, ColumnIdentity, ColumnView, DType, MemoryBudget, Result, StrBuffer, Tz, Validity, VolasError};
+use volas_core::materialization::{AdmittedWorkspace, AllocationOwner, BudgetScope};
+use volas_core::{
+    Buffer, Column, ColumnIdentity, ColumnView, DType, MemoryBudget, Result, StrBuffer, Tz,
+    Validity, VolasError,
+};
 
+use crate::c_abi::{RawArray, RawSchema};
 use crate::{arrow_buffer_of, arrow_error};
-use crate::ffi::exports::{funded_array, funded_schema, funded_stream};
+
+// Bounds the temporary ArrayData and custom Arrow buffer descriptors for the
+// supported flat layouts (up to two value buffers plus validity).
+const COLUMN_DATA_BYTES: u128 = 512;
+const ARRAY_NODE_BYTES: u128 = 640;
+const SCHEMA_NODE_BYTES: u128 = 256;
 
 pub(crate) fn export_column(
-    column: &Column, budget: &mut MemoryBudget,
+    column: &Column,
+    budget: &mut MemoryBudget,
 ) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
     let mut scope = budget.scope();
     let scratch = scope.workspace("Arrow column export").reserve(1, COLUMN_DATA_BYTES)?;
@@ -43,10 +54,6 @@ pub(crate) fn column_to_arrow(column: &Column) -> Result<arrow_array::ArrayRef> 
     Ok(arrow_array::make_array(data))
 }
 
-// Bounds the temporary ArrayData and custom Arrow buffer descriptors for the
-// supported flat layouts (up to two value buffers plus validity).
-const COLUMN_DATA_BYTES: u128 = 512;
-
 pub(crate) fn export_stream(
     names: &[String],
     columns: &[Column],
@@ -55,41 +62,48 @@ pub(crate) fn export_stream(
 ) -> Result<FFI_ArrowArrayStream> {
     volas_core::admit_rows(height)?;
     if let Some(column) = columns.iter().find(|column| column.len() != height) {
-        return Err(VolasError::Shape(format!("Arrow stream column has {} rows, expected {height}", column.len())));
+        return Err(VolasError::Shape(format!(
+            "Arrow stream column has {} rows, expected {height}",
+            column.len()
+        )));
     }
     let mut scope = budget.scope();
-    let limit = hashmap_table_bytes::<ColumnIdentity, usize>(columns.len());
     let workspace = scope.workspace("Arrow stream export");
-    let identities = workspace.with_role("Arrow export identities").reserve(columns.len(), limit)?;
-    let mut seen: HashMap<ColumnIdentity, usize> = HashMap::new();
-    volas_core::reserve_row_storage(columns.len(), "Arrow export identities", |n| seen.try_reserve(n))?;
-    let (name_bytes, width) = (names.iter().map(|name| name.len() as u128).sum::<u128>(), names.len());
+    let id_ws = workspace.with_role("Arrow export identities");
+    let mut seen = id_ws.hash_map::<ColumnIdentity, usize>(columns.len())?;
+    let (name_bytes, width) = (
+        names.iter().map(|name| name.len() as u128).sum::<u128>(),
+        names.len(),
+    );
     // Field Arcs, the Fields slice, and per-field Rust Arrow descriptors.
-    let scratch = workspace.reserve(width, name_bytes + width as u128 * COLUMN_DATA_BYTES)?;
+    let scratch = workspace.reserve(width, width as u128 * COLUMN_DATA_BYTES)?;
     let mut fields = workspace.vec::<Field>(width)?;
     let mut data = workspace.vec::<ArrayData>(width)?;
+    let name_ws = workspace.with_role("Arrow field name bytes");
     for (i, (name, column)) in names.iter().zip(columns).enumerate() {
         let array = match seen.get(&column.storage_identity()) {
             Some(&first) => data.as_slice()[first].clone(),
             None => {
                 let array = ColumnExport::new(column, &mut scope).into_data(column)?;
-                seen.insert(column.storage_identity(), i);
+                seen.try_insert(column.storage_identity(), i, &id_ws)?;
                 array
             }
         };
-        let mut field_name = String::new();
-        volas_core::reserve_row_storage(name.len(), "Arrow field name bytes", |n| field_name.try_reserve_exact(n))?;
-        field_name.push_str(name);
+        let mut field_name = name_ws.string(name.len())?;
+        field_name.try_push_str(name, &name_ws)?;
+        let (field_name, _name_owner) = field_name.into_parts();
         fields.try_push(Field::new(field_name, array.data_type().clone(), true), &workspace)?;
         data.try_push(array, &workspace)?;
     }
     drop(seen);
-    drop(identities);
     let (fields, field_directory) = fields.into_parts();
     let (data, data_directory) = data.into_parts();
     let dtype = DataType::Struct(fields.into());
-    let batch = ArrayData::builder(dtype.clone()).len(height).child_data(data)
-        .build().map_err(arrow_error)?;
+    let batch = ArrayData::builder(dtype.clone())
+        .len(height)
+        .child_data(data)
+        .build()
+        .map_err(arrow_error)?;
     let array = funded_array(&batch, &mut scope)?;
     drop(batch);
     drop(data_directory);
@@ -160,10 +174,7 @@ impl<'a, 'b> ColumnExport<'a, 'b> {
         Ok(Some(unsafe { NullBuffer::new_unchecked(bits, validity.null_count()) }))
     }
 
-    fn bitmap(
-        &mut self,
-        mut bit: impl FnMut(usize) -> bool,
-    ) -> Result<BooleanBuffer> {
+    fn bitmap(&mut self, mut bit: impl FnMut(usize) -> bool) -> Result<BooleanBuffer> {
         let len = self.len;
         let count = len.div_ceil(64);
         let workspace = self.scope.workspace("Arrow export bitmap");
@@ -229,4 +240,181 @@ fn scalar<T: arrow_buffer::ArrowNativeType + volas_core::Element>(
     v: &Buffer<T>,
 ) -> ScalarBuffer<T> {
     ScalarBuffer::new(arrow_buffer_of(v), 0, v.len())
+}
+
+pub(crate) fn funded_array(data: &ArrayData, scope: &mut BudgetScope<'_>) -> Result<FFI_ArrowArray> {
+    let nodes = 1 + data.child_data().len();
+    let bytes = nodes as u128 * ARRAY_NODE_BYTES + size_of::<ArrayRelease>() as u128;
+    let owner = scope
+        .workspace("Arrow C array")
+        .reserve(nodes, bytes)?
+        .publish_from_scope(scope, bytes)?;
+    let mut array = FFI_ArrowArray::new(data);
+    // SAFETY: RawArray is the same repr(C) struct. Save the original callback
+    // and its context before installing the callback that also drops the debit.
+    unsafe {
+        let raw = &mut *(&mut array as *mut FFI_ArrowArray).cast::<RawArray>();
+        raw.private_data = Box::into_raw(Box::new(ArrayRelease {
+            release: raw.release,
+            private_data: raw.private_data,
+            _owner: owner,
+        }))
+        .cast();
+        raw.release = Some(release_array);
+    }
+    Ok(array)
+}
+
+struct ArrayRelease {
+    release: Option<unsafe extern "C" fn(*mut RawArray)>,
+    private_data: *mut c_void,
+    _owner: AllocationOwner,
+}
+
+unsafe extern "C" fn release_array(raw: *mut RawArray) {
+    let Some(raw) = (unsafe { raw.as_mut() }) else { return };
+    // SAFETY: this callback was installed with a live ArrayRelease context.
+    let owner = unsafe { Box::from_raw(raw.private_data.cast::<ArrayRelease>()) };
+    raw.private_data = owner.private_data;
+    raw.release = owner.release;
+    if let Some(release) = owner.release {
+        unsafe { release(raw) };
+    }
+}
+
+struct SchemaRelease {
+    release: Option<unsafe extern "C" fn(*mut RawSchema)>,
+    private_data: *mut c_void,
+    _owner: AllocationOwner,
+}
+
+pub(crate) fn funded_schema(field: &Field, scope: &mut BudgetScope<'_>) -> Result<FFI_ArrowSchema> {
+    let bytes = SCHEMA_NODE_BYTES + field.name().len() as u128 + size_of::<SchemaRelease>() as u128;
+    let reservation = scope.workspace("Arrow C schema").reserve(1, bytes)?;
+    let schema = FFI_ArrowSchema::try_from(field).map_err(arrow_error)?;
+    let owner = reservation.publish_from_scope(scope, bytes)?;
+    Ok(attach_schema(schema, owner))
+}
+
+fn attach_schema(mut schema: FFI_ArrowSchema, owner: AllocationOwner) -> FFI_ArrowSchema {
+    // SAFETY: RawSchema mirrors the FFI schema layout. The wrapper restores both
+    // original callback fields before releasing the Arrow schema.
+    unsafe {
+        let raw = &mut *(&mut schema as *mut FFI_ArrowSchema).cast::<RawSchema>();
+        raw.private_data = Box::into_raw(Box::new(SchemaRelease {
+            release: raw.release,
+            private_data: raw.private_data,
+            _owner: owner,
+        }))
+        .cast();
+        raw.release = Some(release_schema);
+    }
+    schema
+}
+
+unsafe extern "C" fn release_schema(raw: *mut RawSchema) {
+    let Some(raw) = (unsafe { raw.as_mut() }) else { return };
+    // SAFETY: this callback was installed with a live SchemaRelease context.
+    let owner = unsafe { Box::from_raw(raw.private_data.cast::<SchemaRelease>()) };
+    raw.private_data = owner.private_data;
+    raw.release = owner.release;
+    if let Some(release) = owner.release {
+        unsafe { release(raw) };
+    }
+}
+
+struct StreamExport {
+    dtype: DataType,
+    array: Option<FFI_ArrowArray>,
+    workspace: AdmittedWorkspace,
+    schema_bytes: u128,
+    schema_nodes: usize,
+    error: Option<&'static std::ffi::CStr>,
+    _owner: AllocationOwner,
+}
+
+pub(crate) fn funded_stream(
+    dtype: DataType,
+    array: FFI_ArrowArray,
+    name_bytes: u128,
+    width: usize,
+    scope: &mut BudgetScope<'_>,
+) -> Result<FFI_ArrowArrayStream> {
+    let bytes = size_of::<StreamExport>() as u128 + name_bytes + width as u128 * 256;
+    let workspace = scope.workspace("Arrow stream export");
+    let owner = workspace
+        .reserve(width, bytes)?
+        .publish_from_scope(scope, bytes)?;
+    let schema_nodes = width + 1;
+    let schema_bytes = schema_nodes as u128 * SCHEMA_NODE_BYTES
+        + name_bytes
+        + size_of::<SchemaRelease>() as u128;
+    // Ensure at least one schema fits while the array and stream are live.
+    // Each callback funds its own returned schema, which the consumer can retain.
+    let workspace = workspace.with_role("Arrow stream schema");
+    let _first_schema = workspace.reserve(schema_nodes, schema_bytes)?;
+    let state = StreamExport {
+        dtype,
+        array: Some(array),
+        workspace,
+        schema_bytes,
+        schema_nodes,
+        error: None,
+        _owner: owner,
+    };
+    Ok(FFI_ArrowArrayStream {
+        get_schema: Some(get_schema),
+        get_next: Some(get_next),
+        get_last_error: Some(get_last_error),
+        release: Some(release_stream),
+        private_data: Box::into_raw(Box::new(state)).cast(),
+    })
+}
+
+unsafe extern "C" fn get_schema(
+    stream: *mut FFI_ArrowArrayStream,
+    out: *mut FFI_ArrowSchema,
+) -> c_int {
+    let state = unsafe { &mut *(*stream).private_data.cast::<StreamExport>() };
+    let Ok(reservation) = state.workspace.reserve(state.schema_nodes, state.schema_bytes) else {
+        state.error = Some(c"Arrow stream schema exceeds the export budget");
+        return 12; // ENOMEM
+    };
+    let Ok(schema) = FFI_ArrowSchema::try_from(&state.dtype) else {
+        state.error = Some(c"Arrow stream schema cannot be exported");
+        return 22; // EINVAL
+    };
+    let Ok(owner) = reservation.into_owner(state.schema_bytes) else {
+        state.error = Some(c"Arrow stream schema exceeds the export budget");
+        return 12; // ENOMEM
+    };
+    unsafe { out.write(attach_schema(schema, owner)) };
+    state.error = None;
+    0
+}
+
+unsafe extern "C" fn get_next(
+    stream: *mut FFI_ArrowArrayStream,
+    out: *mut FFI_ArrowArray,
+) -> c_int {
+    let state = unsafe { &mut *(*stream).private_data.cast::<StreamExport>() };
+    unsafe { out.write(state.array.take().unwrap_or_else(FFI_ArrowArray::empty)) };
+    state.error = None;
+    0
+}
+
+unsafe extern "C" fn get_last_error(stream: *mut FFI_ArrowArrayStream) -> *const c_char {
+    let state = unsafe { &*(*stream).private_data.cast::<StreamExport>() };
+    state.error.map_or(std::ptr::null(), std::ffi::CStr::as_ptr)
+}
+
+unsafe extern "C" fn release_stream(stream: *mut FFI_ArrowArrayStream) {
+    let Some(stream) = (unsafe { stream.as_mut() }) else { return };
+    let context = stream.private_data;
+    stream.release = None;
+    stream.get_schema = None;
+    stream.get_next = None;
+    stream.get_last_error = None;
+    stream.private_data = std::ptr::null_mut();
+    drop(unsafe { Box::from_raw(context.cast::<StreamExport>()) });
 }

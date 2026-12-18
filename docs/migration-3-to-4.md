@@ -791,13 +791,43 @@ and missing-input rules.
   columns or invalid directive binding / arguments). Errors raised while
   computing a bound directive keep their own class rather than being wrapped in
   `DirectiveValueError`.
-- In Rust, update exhaustive matches on `VolasError` for the variants added since
-  3.0.4: `UnsupportedDType(String)`, `Key(String)`, `Overflow(String)`,
-  `PrecisionLoss(String)`, `InvalidCastValue(String)`, `Memory(String)`,
-  `Directive(String)` (carrying directive binding / argument errors previously
-  reported under `VolasError::Value`), `Io(Box<IoFailure>)` (see core table and
-  error APIs above), and `DuplicateIndexLabel { label: String, position: usize }`.
-  The position refers to the physical axis. Directive execution and live
-  services report `ServiceError` with typed Core and Time causes, bound rejections,
-  and live conflicts. Match `ServiceError::MissingInput` for a missing directive
-  operand and `VolasError::ColumnNotFound(String)` for direct Core lookup.
+- In Rust, update exhaustive matches on `VolasError` for the variants added since 3.0.4:
+  - `VolasError` now carries core data-model errors only:
+    `ColumnNotFound(String)`, `DType(String)`, `UnsupportedDType(String)`,
+    `Shape(String)`, `Index(String)`, `Key(String)`, `Value(String)`,
+    `Overflow(String)`, `PrecisionLoss(String)`, `InvalidCastValue(String)`,
+    `Memory(Box<MemoryFailure>)`, and `DuplicateIndexLabel { label: String, position: usize }`.
+  - Directive syntax and binding errors moved out of `VolasError` into
+    `volas::directive::DirectiveError` (`Parse(String)` and `Directive(String)`).
+  - File I/O errors moved out of `VolasError` (removing `VolasError::Io` and
+    `IoFailure`) into `volas::IoError` (`Core(VolasError)` and
+    `Io { path: Option<PathBuf>, source: std::io::Error }`), returned by
+    `read_csv*` and `write_csv*`.
+  - Time-frame and forming-bar errors live in `volas::time::TimeError`
+    (including `CoarsenIncompatible` and `InvalidFormingBar`).
+  - Directive execution and live services report `ServiceError` with typed
+    `Core`, `Directive`, `Time`, `Bound`, `MissingInput`, `Conflict` (including
+    `LiveConflict::StaleComputed`), and `Continuation` causes.
+- **Duplicate index label error wording**: in Python, `DuplicateIndexLabel` now
+  raises `ValueError` with the detail message directly (`cannot append a row
+  labelled ...`) without a redundant `"value error: "` prefix.
+- **Construction-time validation for datetime formats and frame options**:
+  - `Strftime::new_in_budget` and `Strptime::new_in_budget` validate the format
+    string at construction time and immediately reject invalid formats (even when
+    formatting `NaT` values or parsing with `errors='coerce'`).
+  - `DataFrame(data, cumulators=...)` without `time_frame=` and non-contiguous
+    2-D selections naming cached directive columns now fail before materializing
+    input data.
+  - `drop_duplicates(keep='none')` and `duplicated(keep='none')` are now
+    accepted via `DuplicateKeep::from_name`.
+- **Removal of internal `_physical_height` hook and facade cleanup**:
+  - `DataFrame._physical_height` has been removed from Python. Windowed frames
+    expose their visible window through `len(df)` / `df.shape` (and in Rust via
+    `LiveFrame::visible_view()` returning `volas::directive::VisibleView`, which
+    replaces `LiveFrame::logical_range()`).
+  - In `crates/volas`, duplicate re-exports (`directive::LiveFrame`,
+    `time::CombineOp`, `time::TimeFrame`) were removed; `SharedIndex`,
+    `MemoryReport`, `IoError`, `directive::BoundedLookback`,
+    `directive::BoundedOptions`, `directive::VisibleView`,
+    `directive::ContinuationIndexKind`, and `directive::DirectiveError` are
+    formally public without `#[doc(hidden)]`.

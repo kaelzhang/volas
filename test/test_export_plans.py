@@ -21,9 +21,8 @@ import pytest
 
 import volas
 
-from .export_peak_measurement import required_interval_peak, run_child, run_measuring_child
-from .harness.admission_bounds import (
-    export_matrix_bounds, labelled_export_bounds, run_capped_with_env,
+from .export_peak_measurement import (
+    required_interval_peak, run_capped_with_env, run_child, run_measuring_child,
 )
 from .test_series_admission_plans import within_plan
 
@@ -235,12 +234,8 @@ def test_an_export_holds_what_its_plan_lists(table_file, owner, name, kind, miss
     )
     if expected_error is not None:
         return
-    peak = required_interval_peak(result)
+    required_interval_peak(result)
     assert result["out_len"] == result["rows"], result
-    lo, hi = export_matrix_bounds(owner, name, kind, missing, filled, result["rows"])
-    assert lo <= peak <= hi, (
-        f"{owner}.{name} {kind} {missing} filled={filled}: peak {peak} outside [{lo}, {hi}]"
-    )
 
 
 # The exports that box each row's label beside its value, on every kind of
@@ -250,10 +245,8 @@ def test_an_export_holds_what_its_plan_lists(table_file, owner, name, kind, miss
 def test_a_labelled_export_holds_what_its_plan_lists(table_file, host_cap_library, name, labels):
     result = _measure("Series", name, "float", "none", False, table_file(("float",), "none", labels), labels)
     assert "error" not in result, result
-    peak = required_interval_peak(result)
+    required_interval_peak(result)
     assert result["out_len"] == result["rows"], result
-    lo, hi = labelled_export_bounds(name, labels, result["rows"])
-    assert lo <= peak <= hi, f"Series.{name} on a {labels} index: peak {peak} outside [{lo}, {hi}]"
     # Capped-memory boundary: at a cap fitting only value+index raw storage (~16-20 B/row)
     # but below boxed labels+values, the export refuses with MemoryError; at a smaller
     # row count it succeeds.

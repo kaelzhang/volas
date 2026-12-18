@@ -356,16 +356,22 @@ fn progressive_hash_and_order_refusal_leave_inputs_available() {
     assert_eq!(tight.committed(), 0);
 
     let ample = MemoryBudget::with_cap(Some(4096));
-    let mut labels = volas_core::SeededHashSet::<i64>::default();
-    volas_core::grow_hashset_in_budget(&ample, &mut labels, 3, "labels").unwrap();
-    labels.extend([10, 20, 30]);
+    let ample_ws = ample.workspace("labels");
+    let mut labels = ample_ws.hash_set::<i64>(3).unwrap();
+    for key in [10, 20, 30] {
+        labels.try_insert(key, &ample_ws).unwrap();
+    }
     let tight = MemoryBudget::with_cap(Some(1));
+    let tight_ws = tight.workspace("labels");
     assert!(matches!(
-        volas_core::grow_hashset_in_budget(&tight, &mut labels, 6, "labels"),
+        labels.try_insert(40, &tight_ws),
         Err(VolasError::Memory(_))
     ));
+    assert_eq!(labels.len(), 3);
     assert!([10, 20, 30].iter().all(|key| labels.contains(key)));
-    volas_core::grow_hashset_in_budget(&ample, &mut labels, 6, "labels").unwrap();
-    labels.extend([40, 50, 60]);
+    assert!(!labels.contains(&40));
+    for key in [40, 50, 60] {
+        labels.try_insert(key, &ample_ws).unwrap();
+    }
     assert_eq!(labels.len(), 6);
 }

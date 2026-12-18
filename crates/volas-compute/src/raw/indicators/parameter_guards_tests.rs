@@ -1,5 +1,5 @@
 use crate::raw::raw_tests::kernel_contract_matrix::{step_with_retained_prices, step_from_shared_prices};
-use crate::column_kernel::gain_loss::GainLossCodec;
+use crate::resume::gain_loss::GainLossCodec;
 use crate::raw::indicators::{self as ind, KdjLine, MaStage, VolatilityCodec};
 use crate::raw::smoothing::SmoothingCodec;
 use crate::{IndicatorCodec, IndicatorKernel};

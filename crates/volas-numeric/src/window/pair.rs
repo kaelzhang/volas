@@ -3,7 +3,6 @@
 mod beta;
 pub use beta::SlidingBetaState;
 
-use super::charge_statistic;
 use crate::moments;
 use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::{SpillBudget, SpillExhausted};
@@ -46,7 +45,6 @@ impl<'a> SlidingPairState<'a> {
         enter: bool,
         correlation: bool,
     ) -> Result<(), SpillExhausted> {
-        charge_statistic(1);
         if row.0.is_nan() || row.1.is_nan() {
             return Ok(());
         }
@@ -85,9 +83,6 @@ impl<'a> SlidingPairState<'a> {
         if self.inf_count != 0 || !enough {
             return Ok(f64::NAN);
         }
-        charge_statistic(
-            self.sx.word_count() * self.sy.word_count() * self.sxy.word_count().max(1),
-        );
         let xy = self.sxy.try_comoment(&self.sx, &self.sy, self.n)?;
         Ok(match statistic {
             PairStatistic::Covariance(ddof) => {
@@ -97,12 +92,6 @@ impl<'a> SlidingPairState<'a> {
                 })
             }
             PairStatistic::Correlation => {
-                charge_statistic(
-                    self.sx.word_count() * self.sx.word_count() * self.sxx.word_count().max(1)
-                        + self.sy.word_count()
-                            * self.sy.word_count()
-                            * self.syy.word_count().max(1),
-                );
                 let xx = self.sxx.try_comoment(&self.sx, &self.sx, self.n)?;
                 let yy = self.syy.try_comoment(&self.sy, &self.sy, self.n)?;
                 if xx.is_zero() || yy.is_zero() {

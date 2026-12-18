@@ -1,9 +1,6 @@
 //! Read the plain Python pickle transport into checked physical Rust data
 //! using two-phase admission (budget + invariant validation before materialization).
 
-use std::cmp::Ordering;
-use std::collections::HashSet;
-
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
@@ -23,38 +20,6 @@ mod index;
 pub(crate) use index::IndexPlan;
 #[cfg(test)]
 pub(crate) use index::read_index;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum LabelScan {
-    Monotonic,
-    AdjacentDuplicate,
-    Unordered,
-}
-
-pub(super) fn scan_order<T: Ord>(mut labels: impl Iterator<Item = T>) -> LabelScan {
-    let Some(mut prev) = labels.next() else {
-        return LabelScan::Monotonic;
-    };
-    let (mut inc, mut dec) = (true, true);
-    for cur in labels {
-        match prev.cmp(&cur) {
-            Ordering::Equal => return LabelScan::AdjacentDuplicate,
-            Ordering::Less => dec = false,
-            Ordering::Greater => inc = false,
-        }
-        if !inc && !dec {
-            return LabelScan::Unordered;
-        }
-        prev = cur;
-    }
-    LabelScan::Monotonic
-}
-
-pub(super) fn code_point_order(a: &Bound<'_, PyString>, b: &Bound<'_, PyString>) -> Ordering {
-    // SAFETY: two live `str` objects borrowed for the call; the comparison runs no Python code.
-    let order = unsafe { pyo3::ffi::PyUnicode_Compare(a.as_ptr(), b.as_ptr()) };
-    order.cmp(&0)
-}
 
 pub(super) fn require_unchanged(actual: usize, expected: usize) -> PyResult<()> {
     if actual != expected {
@@ -119,7 +84,7 @@ pub(super) fn admit_bytes_total(
     let next = total
         .checked_add(bytes)
         .ok_or_else(|| pyerr(volas_core::materialization::capacity_overflow(role)))?;
-    budget.check_transient(count, next, role).map_err(pyerr)?;
+    let _ = budget.workspace(role).reserve(count, next).map_err(pyerr)?;
     *total = next;
     Ok(())
 }
@@ -405,7 +370,10 @@ impl<'py> ColumnPlan<'py> {
                 let view = bool_view(&self.values, "bool values are")?;
                 require_unchanged(view.len(), self.rows)?;
                 charge(budget, view.len(), view.len() as u128, VALUES)?;
-                let mut copied = volas_core::reserve_rows(view.len(), VALUES).map_err(pyerr)?;
+                let mut copied = Vec::new();
+                copied
+                    .try_reserve_exact(view.len())
+                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, VALUES)))?;
                 copied.extend(view.iter().map(|byte| byte != 0));
                 Column::bool_with(copied, valid)
             }
@@ -436,10 +404,11 @@ pub(crate) fn decode_frame(
     continuation: Option<&[u8]>,
     budget: &mut MemoryBudget,
 ) -> PyResult<DataFrame> {
-    let (names, columns, index) = budget.transient(|scope| -> PyResult<_> {
+    let (names, columns, index) = {
+        let mut scope = budget.scope();
         let mut total = 0u128;
         // Phase 1a: admit all index, column, and field budgets before any invariant check or copy.
-        let mut index_plan = IndexPlan::admit_budget(&entry(state, "index")?, &mut total, scope)?;
+        let mut index_plan = IndexPlan::admit_budget(&entry(state, "index")?, &mut total, &scope)?;
         let records = field_list(
             state,
             "columns",
@@ -467,7 +436,7 @@ pub(crate) fn decode_frame(
             width as u128 * size_of::<(String, Column)>() as u128,
             "pickle frame fields",
             &mut total,
-            scope,
+            &scope,
         )?;
         let mut name_objs = Vec::with_capacity(width.min(1024));
         let mut col_plans = Vec::with_capacity(width.min(1024));
@@ -483,35 +452,37 @@ pub(crate) fn decode_frame(
             };
             let name_py = require_str_owned(name_obj, "column name")?;
             let name_bytes = Utf8Counter::default().count(&name_py)? as u128;
-            admit_bytes_total(1, name_bytes, "pickle column name", &mut total, scope)?;
-            let plan = ColumnPlan::admit_budget(&values, &mut total, scope)?;
+            admit_bytes_total(1, name_bytes, "pickle column name", &mut total, &scope)?;
+            let plan = ColumnPlan::admit_budget(&values, &mut total, &scope)?;
             name_objs.push(name_py);
             col_plans.push(plan);
         }
 
         // Phase 1b: validate all invariants (index, Row height, duplicate names, column
         // shapes/NA bitmaps, and continuation envelope/binding) with zero payload copies.
-        index_plan.validate(&mut total, scope)?;
+        index_plan.validate(&mut total, &scope)?;
         if continuation.is_none() && index_plan.len() != 1 {
             return Err(malformed("a Row of other than one row"));
         }
-        let mut out_names = volas_core::reserve_rows(width, "pickle frame names").map_err(pyerr)?;
-        let mut seen = HashSet::with_capacity(width.min(1024));
+        let name_ws = scope.workspace("pickle frame names");
+        let mut out_names = name_ws.vec(width).map_err(pyerr)?;
+        let mut seen = name_ws.hash_set(width.min(1024)).map_err(pyerr)?;
         for name_py in &name_objs {
             let name = code_point_copy(name_py, "pickle column name")?;
-            if !seen.insert(name.clone()) {
+            if !seen.try_insert(name.clone(), &name_ws).map_err(pyerr)? {
                 return Err(pyerr(VolasError::Value(format!(
                     "duplicate column name \"{name}\""
                 ))));
             }
-            out_names.push(name);
+            out_names.try_push(name, &name_ws).map_err(pyerr)?;
         }
         let height = index_plan.len();
-        for (name, plan) in out_names.iter().zip(&col_plans) {
+        for (name, plan) in out_names.as_slice().iter().zip(&col_plans) {
             plan.validate(height, Some(name))?;
         }
         if let Some(record) = continuation {
             let col_meta: Vec<(&str, DType)> = out_names
+                .as_slice()
                 .iter()
                 .zip(&col_plans)
                 .map(|(name, plan)| (name.as_str(), plan.dtype))
@@ -521,7 +492,7 @@ pub(crate) fn decode_frame(
                 record,
                 height,
                 &col_meta,
-                index_plan.kind_tag(),
+                index_plan.index_kind(),
                 index_plan.name_str(),
                 tz_name.as_deref(),
             )
@@ -529,20 +500,16 @@ pub(crate) fn decode_frame(
         }
 
         // Phase 2: materialize admitted, validated index and columns.
-        charge(
-            scope,
-            width,
-            width as u128 * size_of::<(String, Column)>() as u128,
-            "pickle frame fields",
-        )?;
-        let index = index_plan.materialize(scope)?;
-        let mut out_columns =
-            volas_core::reserve_rows(width, "pickle frame columns").map_err(pyerr)?;
+        let index = index_plan.materialize(&mut scope)?;
+        let col_ws = scope.workspace("pickle frame columns");
+        let mut out_columns = col_ws.vec(width).map_err(pyerr)?;
         for plan in col_plans {
-            out_columns.push(plan.materialize(scope)?);
+            out_columns.try_push(plan.materialize(&mut scope)?, &col_ws).map_err(pyerr)?;
         }
-        Ok((out_names, out_columns, index))
-    })?;
+        let (out_names, _names_owner) = out_names.into_parts();
+        let (out_columns, _cols_owner) = out_columns.into_parts();
+        (out_names, out_columns, index)
+    };
     DataFrame::new_in_budget(names, columns, index, budget).map_err(pyerr)
 }
 

@@ -54,7 +54,7 @@ pub fn relative_vigor_batch(
     }
     let rows = close.len();
     if n == 0 {
-        return crate::pass::alloc_filled(workspace, rows, f64::NAN, 0);
+        return crate::buf::alloc_filled_vec(workspace, rows, f64::NAN).map(|(v, _)| v);
     }
     let slide = Slide::<1>::at(0);
     let mut previous = [0.0; 2 * SMA_STATE + 3];
@@ -63,24 +63,22 @@ pub fn relative_vigor_batch(
         slide.write_state(leg);
     }
     let words = resume::rvi_state_len(signal);
-    crate::raw::working_set::try_row_pass(
-        rows,
-        workspace,
-        &mut previous[..words],
-        &mut next[..words],
-        0,
-        |row, prev, next, live| {
-            if band == Some(true) {
-                resume::relative_vigor_row::<true>(
-                    open, high, low, close, n, signal, row, prev, next, workspace, live,
-                )
-            } else {
-                resume::relative_vigor_row::<false>(
-                    open, high, low, close, n, signal, row, prev, next, workspace, live,
-                )
-            }
-        },
-    )
+    let (mut out, _out_owner) = workspace.vec(rows)?.into_parts();
+    for row in 0..rows {
+        let value = if band == Some(true) {
+            resume::relative_vigor_row::<true>(
+                open, high, low, close, n, signal, row, &previous[..words], &mut next[..words], workspace, 0,
+            )?
+        } else {
+            resume::relative_vigor_row::<false>(
+                open, high, low, close, n, signal, row, &previous[..words], &mut next[..words], workspace, 0,
+            )?
+        }
+        .unwrap_or(f64::NAN);
+        out.push(value);
+        previous[..words].copy_from_slice(&next[..words]);
+    }
+    Ok(out)
 }
 
 #[inline]
@@ -90,14 +88,14 @@ pub(super) fn rvi_ratio(
     n: usize,
     row: usize,
     workspace: &AdmittedWorkspace,
-    live: u128,
+    _live: u128,
 ) -> volas_core::Result<f64> {
     if n == 0 || row < n.saturating_add(2) {
         return Ok(f64::NAN);
     }
     rvi_project_ratio([num, den], || {
-        let spill = crate::admission::admit_wide_spill(n, workspace, live)?;
-        let memory = |_| crate::admission::spill_error(workspace, "rvi quotient recovery");
+        let spill = workspace.admit_wide_spill()?;
+        let memory = |_| workspace.over_budget_for_spill("rvi quotient recovery");
         let Some((w_num, w_den)) = rvi_wide_parts_with(|i| prices.map(|values| values[i]), n, row, &spill).map_err(memory)? else {
             return Ok(None);
         };
@@ -153,12 +151,12 @@ pub(super) fn rvi_signal_wide(
     n: usize,
     row: usize,
     workspace: &AdmittedWorkspace,
-    live: u128,
+    _live: u128,
 ) -> volas_core::Result<f64> {
     if rows.iter().all(|v| v.is_finite()) {
         return Ok(resume::swma4_wide(rows));
     }
-    let spill = crate::admission::admit_wide_spill(n, workspace, live)?;
+    let spill = workspace.admit_wide_spill()?;
     rvi_signal_wide_with(rows, n, row, |i| prices.map(|values| values[i]), &spill, workspace)
 }
 
@@ -174,7 +172,7 @@ fn rvi_signal_wide_with(
     if rows.iter().all(|v| v.is_finite()) {
         return Ok(resume::swma4_wide(rows));
     }
-    let memory = |_| crate::admission::spill_error(workspace, "rvi quotient recovery");
+    let memory = |_| workspace.over_budget_for_spill("rvi quotient recovery");
     let mut sum = QuotientSum::default();
     for (lag, (value, weight)) in rows.into_iter().zip([1.0, 2.0, 2.0, 1.0]).enumerate() {
         let weight = Wide::of(weight);
@@ -202,7 +200,7 @@ pub(crate) fn rvi_borrowed(
 ) -> volas_core::Result<f64> {
     use volas_numeric::exact::Csum;
 
-    let memory = |_| crate::admission::spill_error(workspace, "rvi quotient recovery");
+    let memory = |_| workspace.over_budget_for_spill("rvi quotient recovery");
     let line = |row| -> volas_core::Result<f64> {
         let differences = |index| {
             let [open, high, low, close] = bar(index);

@@ -43,19 +43,18 @@ pub fn ema_state_admits(state: &[f64]) -> bool {
 pub fn wma_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
     let n = data.len();
     if period == 0 || period > n {
-        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
+        return crate::buf::alloc_filled_vec(workspace, n, f64::NAN).map(|(v, _)| v);
     }
     // Skip a leading-NaN warm-up prefix (derived inputs — e.g. the stochastic %K line —
     // warm up with NaN): compute from the first finite value onward, mirroring sma/ema.
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
     if period > n - start {
-        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
+        return crate::buf::alloc_filled_vec(workspace, n, f64::NAN).map(|(v, _)| v);
     }
-    let live = (n - start) as u128 * 8;
-    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
+    let spill = workspace.admit_wide_spill()?;
     let (values, finite) = wma_dense(&data[start..], period, workspace, &spill)?;
     let values = if finite {
-        values
+        values.into_parts().0
     } else {
         drop(values);
         wma_nonfinite(data, period, workspace, start)?
@@ -63,7 +62,7 @@ pub fn wma_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> V
     if start == 0 {
         Ok(values)
     } else {
-        let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, values.capacity() as u128 * 8)?;
+        let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
         out[start..].copy_from_slice(&values);
         Ok(out)
     }
@@ -78,9 +77,8 @@ fn wma_nonfinite(data: &[f64], period: usize, workspace: &AdmittedWorkspace, sta
     }
     // The finite accumulator excludes infinities. Preserve their IEEE results
     // and the exact same cache words as single-row continuation.
-    let mut out = workspace.alloc_vec::<f64>(data_tail.len(), 0)?;
-    let live = out.capacity() as u128 * 8;
-    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
+    let (mut out, _out_owner) = workspace.vec::<f64>(data_tail.len())?.into_parts();
+    let spill = workspace.admit_wide_spill()?;
     let mut prev = WMA_INITIAL;
     let mut next = WMA_INITIAL;
     for i in 0..data_tail.len() {
@@ -89,7 +87,7 @@ fn wma_nonfinite(data: &[f64], period: usize, workspace: &AdmittedWorkspace, sta
             Ok(Some(value)) => value,
             Ok(None) => return Ok(Vec::new()),
             Err(_) => {
-                return Err(crate::admission::spill_error(workspace, "weighted moving average recovery"));
+                return Err(workspace.over_budget_for_spill("weighted moving average recovery"));
             }
         };
         std::mem::swap(&mut prev, &mut next);
@@ -99,27 +97,38 @@ fn wma_nonfinite(data: &[f64], period: usize, workspace: &AdmittedWorkspace, sta
 }
 
 /// Dense finite WMA within the caller's already-admitted output and spill headroom.
+pub(crate) fn wma_finite_admitted(
+    data: &[f64],
+    period: usize,
+    workspace: &AdmittedWorkspace,
+    budget: &SpillBudget,
+) -> VolasResult<volas_core::materialization::AdmittedVec<f64>> {
+    let (mut values, finite) = wma_dense(data, period, workspace, budget)?;
+    if finite { return Ok(values); }
+    wma::wma_finite_wide_into(data, period, values.as_mut_slice());
+    Ok(values)
+}
+
+/// Dense finite WMA within the caller's already-admitted output and spill headroom.
 pub(crate) fn wma_finite_in(
     data: &[f64],
     period: usize,
     workspace: &AdmittedWorkspace,
     budget: &SpillBudget,
 ) -> VolasResult<Vec<f64>> {
-    let (mut values, finite) = wma_dense(data, period, workspace, budget)?;
-    if finite { return Ok(values); }
-    values.clear();
-    Ok(wma::wma_finite_wide(data, period, values))
+    wma_finite_admitted(data, period, workspace, budget).map(|out| out.into_parts().0)
 }
 
 volas_numeric::fma_dispatch! {
 /// Slide the dense WMA and report whether its running sums stayed finite.
-fn wma_dense(data: &[f64], period: usize, workspace: &AdmittedWorkspace, budget: &SpillBudget) -> VolasResult<(Vec<f64>, bool)> {
+fn wma_dense(data: &[f64], period: usize, workspace: &AdmittedWorkspace, budget: &SpillBudget) -> VolasResult<(volas_core::materialization::AdmittedVec<f64>, bool)> {
     let n = data.len();
-    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let mut out = crate::buf::alloc_filled(workspace, n, f64::NAN)?;
+    let dst = out.as_mut_slice();
     let denom = wma_weight_sum(period);
     let pf = period as f64;
     let mut finite = true;
-    let memory = |_| crate::admission::spill_error(workspace, "weighted moving average recovery");
+    let memory = |_| workspace.over_budget_for_spill("weighted moving average recovery");
     // Re-sum at an anchor or when a sum went inexact. The fast pass stops once a
     // non-finite row has poisoned it (the careful pass recomputes every row); the
     // careful pass, whose sums hold finite rows only, always re-sums.
@@ -142,7 +151,7 @@ fn wma_dense(data: &[f64], period: usize, workspace: &AdmittedWorkspace, budget:
         }
     }
     // SAFETY: both callers admit `1 <= period <= n`, so row `period - 1` is inside the buffer.
-    out[period - 1] = wma_mean_in(&wsum, denom, true, data[..period].iter().copied(), budget).map_err(memory)?;
+    dst[period - 1] = wma_mean_in(&wsum, denom, true, data[..period].iter().copied(), budget).map_err(memory)?;
     // Slide: dropping the oldest (weight 1) raises every retained weight by one.
     for i in period..n {
         let entering = data[i];
@@ -152,13 +161,13 @@ fn wma_dense(data: &[f64], period: usize, workspace: &AdmittedWorkspace, budget:
             return Ok((out, false));
         }
         // SAFETY: `i < n`, the buffer's length.
-        out[i] = wma_mean_in(&wsum, denom, true, data[i + 1 - period..=i].iter().copied(), budget).map_err(memory)?;
+        dst[i] = wma_mean_in(&wsum, denom, true, data[i + 1 - period..=i].iter().copied(), budget).map_err(memory)?;
     }
     if !(finite && sum.value().is_finite()) {
         // An input NaN may carry the debug buffer's unwritten-slot marker.
         return Ok((out, false));
     }
-    let finite = crate::guard::finite_means(&out, period - 1);
+    let finite = crate::guard::finite_means(dst, period - 1);
     Ok((out, finite))
 }
 }
@@ -231,19 +240,11 @@ volas_numeric::fma_dispatch! {
 /// Compensated sums for the selected rows of a weighted window.
 fn wma_sums_in(rows: impl Iterator<Item = f64>, admit: &impl Fn(f64) -> bool) -> [Csum; 2] {
     let (mut sum, mut wsum) = (Csum::default(), Csum::default());
-    #[cfg(all(test, volas_test_work))]
-    let mut visited = 0usize;
     for (j, x) in rows.enumerate() {
-        #[cfg(all(test, volas_test_work))]
-        {
-            visited += 1;
-        }
         if admit(x) {
             wma_seed(&mut sum, &mut wsum, j, x);
         }
     }
-    #[cfg(all(test, volas_test_work))]
-    volas_numeric::exact::work::count_work(visited);
     [sum, wsum]
 }
 }
@@ -290,7 +291,7 @@ pub(crate) fn vwma_recover_window(
     if rows.clone().any(|(price, volume)| crate::missing::any_of(&[price, volume])) {
         return Ok(f64::NAN);
     }
-    let memory = |_| crate::admission::spill_error(workspace, "VWMA recovery");
+    let memory = |_| workspace.over_budget_for_spill("VWMA recovery");
     let pv = try_wide_mean_in(rows.clone().map(|(price, volume)| Wide::of(price) * Wide::of(volume)), 1, budget).map_err(memory)?;
     let vv = try_wide_mean_in(rows.map(|(_, volume)| Wide::of(volume)), 1, budget).map_err(memory)?;
     Ok(if vv.is_zero() { f64::NAN } else { (pv / vv).value() })
@@ -314,7 +315,7 @@ fn swma_series<const SMALL: bool>(
 ) -> VolasResult<Vec<f64>> {
     let n = close.len();
     let start = 3.min(n);
-    let mut out = workspace.alloc_vec(n, 0)?;
+    let (mut out, _out_owner) = workspace.vec(n)?.into_parts();
     out.resize(start, f64::NAN);
     let rows = |i: usize| [close[i - 3], close[i - 2], close[i - 1], close[i]];
     let mut recover = false;
@@ -554,7 +555,7 @@ mod tests {
             else { low = cap; }
         }
         let mut budget = MemoryBudget::with_cap(Some(high));
-        assert!(matches!(run(&spanning, &mut budget), Err(VolasError::Memory(message)) if message.contains("weighted moving average recovery")));
+        assert!(matches!(run(&spanning, &mut budget), Err(VolasError::Memory(message)) if message.message.contains("weighted moving average recovery")));
         assert_eq!(budget.committed(), 0);
         let output = run(&spanning, &mut MemoryBudget::with_cap(Some(32 * 1024))).unwrap();
         assert_eq!(output.null_count(), period - 1);
@@ -575,13 +576,24 @@ mod tests {
         let bits = |v: &[f64]| v.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
         for data in [vec![f64::NAN; 8], vec![f64::NAN, f64::NAN, f64::NAN, f64::NAN, 2.0, 3.0, f64::INFINITY, 4.0]] {
             let dc = col(&data);
-            let pass = codec.capture_pass(&[&dc], 0, 0..data.len(), &[2, 4, 6], &ws).unwrap();
+            let cols = [&dc];
+            let marks = [
+                volas_core::PhysicalRow(2),
+                volas_core::PhysicalRow(4),
+                volas_core::PhysicalRow(6),
+            ];
+            let plan = codec.prepare_capture(crate::CaptureRequest {
+                input: crate::IndicatorInput { columns: &cols, origin: volas_core::PhysicalRow(0) },
+                rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(data.len()),
+                marks: &marks,
+                initial: None,
+            }).unwrap();
+            let captured = plan.capture(&ws).unwrap();
             let expected = |end| capture_words_with(IndicatorKernel::MovingAverage(stage), opt, &[&data[..end]], 0).unwrap();
-            for end in [2, 4, 6] {
-                assert_eq!(bits(pass.points.at(end).unwrap()), bits(&expected(end)));
-            }
-            for (state, end) in [(pass.before, 7), (pass.after, 8)] {
-                assert_eq!(bits(&state), bits(&expected(end)));
+            for (end, state) in captured.marks.as_slice() {
+                let mut words = vec![0.0; state.word_len()];
+                codec.write_words(state, &mut words).unwrap();
+                assert_eq!(bits(&words), bits(&expected(*end)));
             }
         }
     }

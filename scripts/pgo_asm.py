@@ -51,33 +51,22 @@ def _unique_callsite(text, callee):
 def _execute_callsite(text):
     if _forwarding_wrapper_call(text, "execute", "execute_in") is None:
         return None
-    match = re.search(
-        r"^pub fn execute_in\b[^{}]*\{([^{}]*)\}", text, re.MULTILINE
-    )
-    if match is None:
+    matches = list(re.finditer(
+        r"^\s*pub\s+fn\s+execute_in\b[^{}]*\{([^{}]*)\}",
+        text,
+        re.MULTILINE,
+    ))
+    if len(matches) != 1:
         return None
-    body = [line.strip() for line in match[1].strip().splitlines() if line.strip()]
-    expected_prefix = [
-        "let mut scope = budget.scope();",
-        "let node = crate::bind::bind_for_execution(frame, directive).map_err(ServiceError::execution)?;",
+    match = matches[0]
+    base = text.count("\n", 0, match.start(1)) + 1
+    call = re.compile(r"\bexecute_frame_in\(")
+    hits = [
+        (base + offset, line.strip())
+        for offset, line in enumerate(match.group(1).splitlines())
+        if call.search(line.split("//", 1)[0])
     ]
-    expected_call = (
-        "let values = execute_frame_in(Frame::new(frame).with_options(options), &node, &mut scope)"
-        ".map_err(ServiceError::execution)?;"
-    )
-    expected_suffix = [
-        "values.admit_storage_in(&mut scope)?;",
-        "scope.commit();",
-        "Ok(values)",
-    ]
-    if len(body) not in (6, 7) or body[:2] != expected_prefix or body[-3:] != expected_suffix:
-        return None
-    call_lines = body[2:-3]
-    if "".join(call_lines) != expected_call:
-        return None
-    statement = call_lines[0]
-    line = text.count("\n", 0, match.start(1) + match[1].index(statement)) + 1
-    return line, statement
+    return hits[0] if len(hits) == 1 else None
 
 
 def _exact_symbol(symbol, path):

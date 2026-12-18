@@ -8,10 +8,11 @@
 pub mod algebra;
 pub mod decimal;
 pub mod exact;
+pub use exact::try_csum_from_dyadic;
 pub mod ieee;
 pub mod isa;
 pub mod moments;
-pub use moments::{validate_quantile, InvalidQuantile, QuantileMethod};
+pub use moments::{certified_absolute_deviations, validate_quantile, InvalidQuantile, QuantileMethod};
 pub mod product;
 pub mod quotient;
 pub mod scale;
@@ -20,5 +21,5 @@ pub use wide::Wide;
 pub mod window;
 
 mod partials;
-pub use partials::{SpillAccount, SpillBudget, SpillExhausted};
+pub use partials::{SpillAccount, SpillBudget, SpillDeque, SpillExhausted, SpillReport, SpillVec};
 pub mod state_words;

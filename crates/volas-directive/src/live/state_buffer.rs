@@ -179,29 +179,13 @@ impl CarriedState {
                           stage_frame: Option<crate::operands::Frame<'_>>,
                           scope: &mut BudgetScope<'_>|
          -> Result<(volas_compute::resume::IndicatorCodec, IndicatorState)> {
-            let bound = crate::exec_resume::bound(cmd);
-            let Some((codec, _)) = crate::exec_resume::recurrence::typed_codec(&bound, options)? else {
-                return Err(VolasError::Value("directive has no indicator codec".into()));
-            };
-            let source = if cmd.name == "mavp" {
-                if let Some(frame) = stage_frame {
-                    let ops = crate::exec::operands::Operands::new(frame, &cmd.series);
-                    if let Ok(inputs) = crate::exec_resume::recurrence::TypedInputs::resolve(&ops, &bound, scope) {
-                        let (origin, range) = inputs.capture_range(&ops).expect("aligned capture range");
-                        let cols = inputs.columns();
-                        volas_compute::resume::MavpSource::new(cols[0], cols[1], origin..range.end, origin).ok()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let ws = scope.workspace("decoded carried state");
-            let state = codec.decode_state_with_mavp_source(payload, source.as_ref(), &ws)?;
-            Ok((codec, state))
+            crate::exec_resume::recurrence::decode_state_command(
+                &crate::exec_resume::bound(cmd),
+                options,
+                payload,
+                stage_frame,
+                scope,
+            )
         };
         let result = match (tag, node.continuation()) {
             (0, Continuation::Own(cmd)) => {

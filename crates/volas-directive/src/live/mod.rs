@@ -12,6 +12,7 @@ use crate::types::Ast;
 
 mod compact;
 pub(crate) mod computed;
+pub mod coords;
 mod diagnostics;
 mod generation;
 mod history;
@@ -26,21 +27,20 @@ pub(crate) mod state_buffer;
 mod transaction;
 mod window;
 
+pub use self::coords::{AbsRange, AbsRow, PhysRow, VisRow, VisibleView};
 pub(crate) use self::generation::SourceView;
 pub(crate) use self::history::{
     AnchorView, Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef, History,
     Reach, ANCHOR_SPACING,
 };
-pub(crate) use self::lead::lead_frame_in;
-pub use self::diagnostics::{BoundRejection, ContinuationError, LiveConflict, ServiceError};
-#[doc(hidden)]
+pub(crate) use self::lead::{join_segments_bytes, lead_frame_in};
 pub use self::diagnostics::{
-    BoundRejectionKind, BoundedError, DeclarableConflict, DeclarableConflictKind,
+    BoundRejection, BoundRejectionKind, BoundedError, ContinuationError, DeclarableConflict,
+    DeclarableConflictKind, DirectiveError, LiveConflict, ServiceError,
 };
 pub use self::selection::{FrameEdit, RowSelection};
-pub use self::snapshot::ContinuationBytes;
+pub use self::snapshot::{ContinuationBytes, ContinuationIndexKind};
 pub use self::transaction::RefreshOutcome;
-#[doc(hidden)]
 pub use self::window::{BoundedLookback, BoundedOptions};
 pub(crate) use self::window::WindowState;
 
@@ -55,6 +55,22 @@ impl StaleCause {
         match self {
             Self::Append => "an append",
             Self::Write => "a column write",
+        }
+    }
+}
+
+/// Retained failure recorded on a cached recursive directive whose history was lost.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum LostError {
+    Core(VolasError),
+    Directive(String),
+}
+
+impl LostError {
+    pub(crate) fn to_service_error(&self) -> ServiceError {
+        match self {
+            Self::Core(err) => ServiceError::Core(err.clone()),
+            Self::Directive(msg) => ServiceError::Directive(DirectiveError::Directive(msg.clone())),
         }
     }
 }
@@ -77,7 +93,7 @@ pub(crate) struct ComputedMeta {
     pub(crate) checkpoint: Option<CheckpointRef>,
     pub(crate) pending: Option<CheckpointRef>,
     pub(crate) anchors: Anchors,
-    pub(crate) lost: Option<VolasError>,
+    pub(crate) lost: Option<LostError>,
     pub(crate) first_present: Option<std::num::NonZeroUsize>,
 }
 
@@ -98,11 +114,14 @@ pub struct LiveFrame {
 
 /// Bind a directive against a [`LiveFrame`] by data identity (data columns only,
 /// excluding cached directive columns).
-pub fn bind_live_frame(frame: &LiveFrame, node: &Ast) -> Result<Ast> {
+pub fn bind_live_frame(frame: &LiveFrame, node: &Ast) -> std::result::Result<Ast, DirectiveError> {
     frame.source_view().bind_ast(node)
 }
 
-pub(crate) fn bind_for_live<'a>(frame: &LiveFrame, node: &'a Ast) -> Result<Cow<'a, Ast>> {
+pub(crate) fn bind_for_live<'a>(
+    frame: &LiveFrame,
+    node: &'a Ast,
+) -> std::result::Result<Cow<'a, Ast>, DirectiveError> {
     frame.source_view().bind(node)
 }
 
@@ -186,13 +205,20 @@ impl LiveFrame {
             .is_some_and(|name| self.computed.contains_key(name.as_str()))
     }
 
-    /// Visible `(start, len)` row range within the physical frame.
+    /// Read-only view of this frame's visible row window.
     #[inline]
-    pub fn logical_range(&self) -> (usize, usize) {
-        match &self.window {
-            Some(w) => w.logical_range(self.frame.height()),
-            None => (0, self.frame.height()),
-        }
+    pub fn visible_view(&self) -> VisibleView<'_> {
+        let height = self.frame.height();
+        let (phys_start, visible_len) = match &self.window {
+            Some(w) => w.visible_phys_span(height),
+            None => (PhysRow(0), height),
+        };
+        VisibleView::new(
+            &self.frame,
+            phys_start,
+            visible_len,
+            AbsRow(self.origin + phys_start.as_usize()),
+        )
     }
 
     /// Whether a bounded window has accumulated enough rows to fill its logical capacity.
@@ -201,7 +227,7 @@ impl LiveFrame {
         let Some(w) = &self.window else {
             return true;
         };
-        let first_visible = self.origin + self.logical_range().0;
+        let first_visible = self.visible_view().origin().as_usize();
         w.declared()
             .iter()
             .all(|name| self.computed_warmed_at(name, first_visible))

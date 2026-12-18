@@ -20,18 +20,6 @@ use volas_io::{datetime_precision, index_label_csv, FloatFormat};
 /// Default text for the NA singleton across data dtypes.
 pub(crate) const NA_REPR: &str = "<NA>";
 
-#[cfg(test)]
-fn reserve_text_in(
-    out: &mut String,
-    bytes: usize,
-    role: &'static str,
-    budget: &MemoryBudget,
-) -> PyResult<()> {
-    budget
-        .reserve_text(out, bytes, 0, role)
-        .map_err(crate::errors::pyerr)
-}
-
 /// pandas clamps min_rows to max_rows; 0 / None mean no explicit limit.
 /// A one-row budget displays the head only (pandas retains max_rows head rows).
 pub(crate) fn row_truncation(n: usize, max_rows: Option<usize>, min_rows: Option<usize>) -> Option<(usize, usize)> {
@@ -77,13 +65,10 @@ pub(crate) struct DisplayOpts<'a> {
 /// Admit `bytes` of rendered text against `budget` and reserve one output
 /// buffer fallibly before writing any padded lines.
 pub(crate) fn admit_rendered_string(lines: usize, bytes: u128, budget: &MemoryBudget) -> PyResult<String> {
-    budget
-        .check_transient(lines, bytes, "rendered text bytes")
-        .map_err(crate::pyerr)?;
+    let _g = budget.workspace("rendered text bytes").reserve(lines, bytes).map_err(crate::pyerr)?;
     let cap = usize::try_from(bytes).unwrap_or(usize::MAX);
     let mut out = String::new();
-    volas_core::reserve_row_storage(cap, "rendered text bytes", |n| out.try_reserve_exact(n))
-        .map_err(crate::pyerr)?;
+    out.try_reserve_exact(cap).map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, "rendered text bytes")))?;
     Ok(out)
 }
 
@@ -460,9 +445,14 @@ pub(crate) fn render_frame_in(
     }
 
     let metadata_bytes = col_pos.len() as u128 * size_of::<(ColFmt, usize, usize)>() as u128;
-    budget.check_transient(col_pos.len(), metadata_bytes + scratch.capacity() as u128, "text render preparation")
+    let _prep_guard = budget
+        .workspace("text render preparation")
+        .reserve(col_pos.len(), metadata_bytes + scratch.capacity() as u128)
         .map_err(crate::errors::pyerr)?;
-    let mut columns = volas_core::reserve_rows(col_pos.len(), "text render preparation").map_err(crate::errors::pyerr)?;
+    let mut columns = Vec::new();
+    columns
+        .try_reserve_exact(col_pos.len())
+        .map_err(|_| crate::errors::pyerr(volas_core::materialization::reservation_error(0, "text render preparation")))?;
     let mut body_utf8_extra = 0u128;
     let mut header_utf8_extra = 0u128;
     let mut na_width = None;
@@ -509,8 +499,12 @@ pub(crate) fn render_frame_in(
         .saturating_add(total_lines.saturating_sub(1) as u128)
         .saturating_add(footer.len() as u128);
 
-    budget.check_transient(total_lines, total_bytes + metadata_bytes + scratch.capacity() as u128 + footer.capacity() as u128,
-        "rendered text bytes").map_err(crate::errors::pyerr)?;
+    drop(_prep_guard);
+    let _render_guard = budget
+        .workspace("rendered text bytes")
+        .reserve(total_lines, total_bytes + metadata_bytes + scratch.capacity() as u128 + footer.capacity() as u128)
+        .map_err(crate::errors::pyerr)?;
+    drop(_render_guard);
     let mut out = admit_rendered_string(total_lines, total_bytes, budget)?;
     let mut wrote_line = false;
     if opts.header {
@@ -836,9 +830,16 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
     let rows = RowSlice::new(n, repr_row_truncation(n));
     let idx_fmt = IndexFmt::plan(df.index(), &rows);
     let metadata_bytes = width as u128 * size_of::<ColFmt>() as u128;
-    budget.check_transient(width, metadata_bytes + 64, "HTML render preparation").map_err(crate::errors::pyerr)?;
-    let mut col_fmts = volas_core::reserve_rows(width, "HTML render preparation").map_err(crate::errors::pyerr)?;
+    let _prep_guard = budget
+        .workspace("HTML render preparation")
+        .reserve(width, metadata_bytes + 64)
+        .map_err(crate::errors::pyerr)?;
+    let mut col_fmts = Vec::new();
+    col_fmts
+        .try_reserve_exact(width)
+        .map_err(|_| crate::errors::pyerr(volas_core::materialization::reservation_error(0, "HTML render preparation")))?;
     col_fmts.extend(df.columns().iter().map(|col| ColFmt::plan(col, &rows, None)));
+    drop(_prep_guard);
     let mut scratch = admit_rendered_string(1, 64, budget)?;
 
     let mut total = HTML_PREFIX.len() as u128;
@@ -866,8 +867,9 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
             };
             raw_lower = raw_lower.saturating_add(16).saturating_add(cell_min);
             if raw_lower > budget.limit() {
-                budget
-                    .check_transient(rows.body_rows(), raw_lower, "formatted HTML")
+                let _ = budget
+                    .workspace("formatted HTML")
+                    .reserve(rows.body_rows(), raw_lower)
                     .map_err(crate::errors::pyerr)?;
             }
         }
@@ -900,8 +902,9 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
             };
             total = total.saturating_add(16).saturating_add(cell_bytes);
             if total > budget.limit() {
-                budget
-                    .check_transient(rows.body_rows(), total, "formatted HTML")
+                let _ = budget
+                    .workspace("formatted HTML")
+                    .reserve(rows.body_rows(), total)
                     .map_err(crate::errors::pyerr)?;
             }
         }
@@ -921,8 +924,10 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
         .saturating_add(footer.len() as u128)
         .saturating_add(6);
 
-    budget.check_transient(rows.body_rows(), total + metadata_bytes + scratch.capacity() as u128 + footer.capacity() as u128,
-        "formatted HTML").map_err(crate::errors::pyerr)?;
+    let _ = budget
+        .workspace("formatted HTML")
+        .reserve(rows.body_rows(), total + metadata_bytes + scratch.capacity() as u128 + footer.capacity() as u128)
+        .map_err(crate::errors::pyerr)?;
     let mut s = admit_rendered_string(rows.body_rows(), total, budget)?;
     s.push_str(HTML_PREFIX);
     for name in df.names() {

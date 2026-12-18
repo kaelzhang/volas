@@ -128,7 +128,7 @@ fn raw_admission_rejects_nat_disorder_and_malformed_schema() {
         .append(&volume_frame(vec![1], vec![2]).unwrap(), &mut budget)
         .unwrap_err();
     assert!(
-        matches!(append_order_err, VolasError::Value(_)),
+        matches!(append_order_err, volas_time::TimeError::Core(VolasError::Value(_))),
         "unexpected error: {append_order_err:?}"
     );
     assert!(
@@ -154,7 +154,7 @@ fn raw_admission_rejects_nat_disorder_and_malformed_schema() {
     let non_dt = DataFrame::new(vec!["volume".into()], vec![Column::i64(vec![1])], None).unwrap();
     assert!(matches!(
         Cumulator::from_frame(&non_dt, TimeFrame::Min5, AggSpec::ohlcv()),
-        Err(VolasError::DType(_))
+        Err(volas_time::TimeError::Core(VolasError::DType(_)))
     ));
 
     // Empty valid datetime input produces an empty cumulated frame.
@@ -178,7 +178,7 @@ fn refusal_during_resend_preserves_the_published_frame_and_allows_retry() {
     let remaining = budget.remaining();
     let pressure = budget.workspace("held snapshot capacity").reserve(1, remaining).unwrap();
     let resend = volume_frame(vec![1, 2], vec![30, 40]).unwrap();
-    assert!(matches!(cum.append(&resend, &mut budget), Err(VolasError::Memory(_))));
+    assert!(matches!(cum.append(&resend, &mut budget), Err(volas_time::TimeError::Core(VolasError::Memory(_)))));
     assert_eq!(budget.committed(), budget.limit());
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().columns()[0].as_i64().unwrap(), [10, 20]);
     drop(pressure);

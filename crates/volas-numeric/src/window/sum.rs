@@ -4,7 +4,7 @@ use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{
-    LINEAR_SPAN, ScaleChoice, SegmentAction, SlidingWideSum, charge, csum_from_scaled,
+    LINEAR_SPAN, ScaleChoice, SegmentAction, SlidingWideSum, csum_from_scaled,
     decide_segment, exact_mean_from_csum, fits_scale,
     pick_scale, segment_end, win_start,
 };
@@ -64,7 +64,6 @@ impl<'a> SlidingSumState<'a> {
         let has_out = rolling && i >= window && leaving.is_finite();
         match &mut self.mode {
             SumMode::Scaled { exp, sum } => {
-                charge(1);
                 let e = *exp;
                 let mut staged = *sum;
                 if has_in {
@@ -79,7 +78,6 @@ impl<'a> SlidingSumState<'a> {
                 *sum = staged;
             }
             SumMode::Wide { sum } => {
-                charge(1);
                 let mut staged = sum.try_clone()?;
                 if has_in {
                     staged.try_add_bounded(Wide::of(entering))?;
@@ -111,7 +109,6 @@ impl<'a> SlidingSumState<'a> {
                 let mut sum = Csum::default();
                 let mut count = 0usize;
                 let mut infinities = super::shifted::Infinities::default();
-                charge(i + 1 - start);
                 for j in start..=i {
                     let x = row(j);
                     if x.is_finite() {
@@ -143,7 +140,6 @@ impl<'a> SlidingSumState<'a> {
         let mut sum = WideExpansion::with_budget(self.budget);
         let mut count = 0usize;
         let mut infinities = super::shifted::Infinities::default();
-        charge(i + 1 - start);
         for j in start..=i {
             let x = row(j);
             if x.is_finite() {
@@ -254,11 +250,10 @@ pub fn try_repair_wide_means(
     }
     let compact = SlidingWideSum::compact_storage(period).ok_or(SpillExhausted)?;
     let max = SlidingWideSum::max_storage(period).unwrap_or(compact);
-    let (storage, _charge) = match budget.hold(max as u128) {
-        Ok(charge) => (max, charge),
-        Err(_) => (compact, budget.hold(compact as u128)?),
+    let mut sum = match SlidingWideSum::try_new(period, max, budget) {
+        Ok(sum) => sum,
+        Err(_) => SlidingWideSum::try_new(period, compact, budget).map_err(|_| SpillExhausted)?,
     };
-    let mut sum = SlidingWideSum::try_new(period, storage).map_err(|_| SpillExhausted)?;
     for (i, value) in out.iter_mut().enumerate().skip(period - 1) {
         if !value.is_finite() {
             sum.try_step(i, &term).map_err(|_| SpillExhausted)?;

@@ -40,7 +40,8 @@ fn out_of_range_layout_differs_from_a_cap_refusal() {
     assert!(matches!(workspace.vec::<u64>(usize::MAX), Err(VolasError::Overflow(_))));
     assert!(matches!(
         workspace.with_role("pair").vec::<u64>(2),
-        Err(VolasError::Memory(message)) if message.contains("pair") && message.contains("budget of 8 bytes")
+        Err(VolasError::Memory(failure))
+            if failure.explicit_cap && failure.limit_bytes == 8 && failure.requested_bytes == 16
     ));
     assert_eq!(scope.committed(), 0);
 
@@ -49,7 +50,8 @@ fn out_of_range_layout_differs_from_a_cap_refusal() {
     let scope = tiny.scope();
     assert!(matches!(
         scope.workspace("payload").reserve(1, host + 1),
-        Err(VolasError::Memory(message)) if message.contains("physical memory")
+        Err(VolasError::Memory(failure))
+            if !failure.explicit_cap && failure.limit_bytes == host && failure.requested_bytes == host + 1
     ));
     assert_eq!(MemoryBudget::with_cap(None).limit(), host);
     assert_eq!(MemoryBudget::with_cap(Some(u64::MAX)).limit(), host);

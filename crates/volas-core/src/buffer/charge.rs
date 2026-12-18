@@ -1,8 +1,10 @@
 use std::any::Any;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use crate::materialization::{AdmittedVec, AdmittedWorkspace, AllocationOwner, BudgetScope};
+use crate::materialization::{
+    AdmittedArc, AdmittedVec, AdmittedWorkspace, AllocationOwner, BudgetScope, StateLock,
+};
 use crate::missing::InputFact;
 use crate::Result;
 
@@ -13,11 +15,11 @@ use super::{
 
 /// Charge stored with the allocation and shared by its views.
 #[derive(Default)]
-pub(crate) struct StorageCharge(Mutex<Option<AllocationOwner>>);
+pub(crate) struct StorageCharge(StateLock<Option<AllocationOwner>>);
 
 impl StorageCharge {
     pub(crate) fn owned(owner: AllocationOwner) -> Self {
-        Self(Mutex::new(Some(owner)))
+        Self(StateLock::new(Some(owner)))
     }
 
     pub(crate) fn admit(
@@ -26,17 +28,13 @@ impl StorageCharge {
         if bytes == 0 {
             return Ok(());
         }
-        let mut owner = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut owner = self.0.lock();
         if let Some(owner) = owner.as_ref() {
             return owner.admit_in(scope);
         }
         let reservation = scope.workspace(role).reserve(count, bytes)?;
         *owner = Some(reservation.publish_from_scope(scope, bytes)?);
         Ok(())
-    }
-
-    pub(crate) fn is_attached(&self) -> bool {
-        self.0.lock().unwrap_or_else(|error| error.into_inner()).is_some()
     }
 }
 
@@ -48,7 +46,7 @@ impl std::fmt::Debug for StorageCharge {
 
 impl<T: Element> Buffer<T> {
     /// Publish a newly allocated `AdmittedVec<T>` as a funded `Buffer<T>`,
-    /// reserving the `Arc` header from `workspace` via `into_owner`.
+    /// funding the shared header via `AdmittedArc::try_new`.
     pub fn from_admitted(
         values: AdmittedVec<T>,
         workspace: &AdmittedWorkspace,
@@ -57,19 +55,15 @@ impl<T: Element> Buffer<T> {
         if values.capacity() == 0 {
             return Ok(Self::empty());
         }
-        let header_bytes = Self::VEC_OWNER_BYTES as u128;
-        let header = workspace
-            .with_role("buffer owner")
-            .reserve(1, header_bytes)?
-            .into_owner(header_bytes)?;
         let len = values.len();
         let mut allocation = Allocation::new(values);
-        allocation.values_charge = StorageCharge::owned(owner);
-        allocation.header_charge = StorageCharge::owned(header);
+        allocation.values_owner = owner;
+        let ptr = allocation.ptr();
+        let shared = AdmittedArc::try_new(allocation, &workspace.with_role("buffer owner"))?;
         Ok(Self::with(
-            allocation.ptr(),
+            ptr,
             len,
-            Owner::Shared(SharedAllocation::from_vec_owner(allocation)),
+            Owner::Shared(SharedAllocation::from_admitted_arc(shared)),
             UNKNOWN,
         ))
     }
@@ -97,36 +91,59 @@ impl<T: Element> Buffer<T> {
         owner: AllocationOwner,
         workspace: &AdmittedWorkspace,
     ) -> Result<Self> {
-        let header = workspace
-            .with_role("borrowed buffer owner")
-            .reserve(1, ForeignAllocation::HEADER_BYTES)?
-            .into_owner(ForeignAllocation::HEADER_BYTES)?;
         let bytes = owner.bytes();
-        Ok(Buffer::with(
-            ptr,
-            len,
-            Owner::Foreign(Arc::new(ForeignAllocation {
-                guard: keepalive,
-                charge: StorageCharge::owned(owner),
-                bytes,
-                header_charge: StorageCharge::owned(header),
-            })),
-            UNKNOWN,
-        ))
+        let foreign = AdmittedArc::try_new(
+            ForeignAllocation::from_bytes(keepalive, owner, bytes),
+            &workspace.with_role("borrowed buffer owner"),
+        )?;
+        Ok(Buffer::with(ptr, len, Owner::Foreign(foreign), UNKNOWN))
     }
 
     /// Move a uniquely owned buffer into an `AdmittedVec<T>` preserving its
-    /// `AllocationOwner`, or allocate and copy a shared buffer on `workspace`.
+    /// `AllocationOwner` with zero copy, or allocate and copy a shared/foreign
+    /// buffer on `ws`.
     pub fn into_admitted_vec(
         self,
-        workspace: &AdmittedWorkspace,
-    ) -> Result<AdmittedVec<T>>
-    where
-        T: Clone,
-    {
-        let mut out = workspace.vec(self.len())?;
-        out.try_extend_from_slice(self.as_slice(), workspace)?;
-        Ok(out)
+        ws: &AdmittedWorkspace,
+    ) -> Result<AdmittedVec<T>> {
+        let ptr = self.ptr;
+        let len = self.len;
+        match self.owner {
+            Owner::Shared(shared) => match shared.try_into_sole_allocation() {
+                Ok(Some(mut alloc)) => {
+                    let values = alloc.take_vec(len);
+                    let owner = if alloc.values_owner.is_tracked() {
+                        std::mem::replace(
+                            &mut alloc.values_owner,
+                            AllocationOwner::untracked("buffer values"),
+                        )
+                    } else {
+                        let actual = std::alloc::Layout::array::<T>(values.capacity())
+                            .map_err(|_| crate::materialization::capacity_overflow("buffer values"))?
+                            .size() as u128;
+                        ws.reserve(values.capacity(), actual)?.into_owner(actual)?
+                    };
+                    Ok(AdmittedVec::from_parts(values, owner))
+                }
+                Ok(None) => ws.vec(0),
+                Err(shared) => {
+                    // SAFETY: `shared` keeps the backing storage alive across the copy.
+                    let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) };
+                    let mut out = ws.vec(len)?;
+                    out.try_extend_from_slice(slice, ws)?;
+                    drop(shared);
+                    Ok(out)
+                }
+            },
+            Owner::Foreign(guard) => {
+                // SAFETY: `guard` keeps the foreign range alive across the copy.
+                let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) };
+                let mut out = ws.vec(len)?;
+                out.try_extend_from_slice(slice, ws)?;
+                drop(guard);
+                Ok(out)
+            }
+        }
     }
 
     /// Slice an uncharged foreign buffer zero-copy, funding only the small
@@ -141,7 +158,7 @@ impl<T: Element> Buffer<T> {
         let Owner::Foreign(owner) = &self.owner else {
             return Ok(None);
         };
-        if owner.charge.is_attached() {
+        if owner.values_owner.is_tracked() {
             return Ok(None);
         }
         let Some(slice) = self.as_slice().get(start..end) else {
@@ -150,19 +167,18 @@ impl<T: Element> Buffer<T> {
         let ptr = NonNull::new(slice.as_ptr() as *mut T).unwrap_or(NonNull::dangling());
         let len = slice.len();
         let bytes = (len as u128).saturating_mul(size_of::<T>() as u128);
-        let header = scope
-            .workspace("borrowed buffer owner")
-            .reserve(1, ForeignAllocation::HEADER_BYTES)?
-            .into_owner(ForeignAllocation::HEADER_BYTES)?;
+        let foreign = AdmittedArc::try_new(
+            ForeignAllocation::from_bytes(
+                Arc::clone(&owner.guard),
+                AllocationOwner::untracked("borrowed buffer values"),
+                bytes,
+            ),
+            &scope.workspace("borrowed buffer owner"),
+        )?;
         let out = Buffer::with(
             ptr,
             len,
-            Owner::Foreign(Arc::new(ForeignAllocation {
-                guard: Arc::clone(&owner.guard),
-                charge: StorageCharge::default(),
-                bytes,
-                header_charge: StorageCharge::owned(header),
-            })),
+            Owner::Foreign(foreign),
             if self.nan_state() == NO_NAN { NO_NAN } else { UNKNOWN },
         );
         out.set_input_state(self.subrange_input_state());
@@ -172,27 +188,14 @@ impl<T: Element> Buffer<T> {
     pub(crate) fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
         match &self.owner {
             Owner::Shared(shared) => {
-                let Some(allocation) = shared.ensure_header(self.ptr, self.len) else {
+                let Some(arc) = shared.arc() else {
                     return Ok(());
                 };
-                allocation.header_charge.admit(
-                    scope,
-                    1,
-                    Self::VEC_OWNER_BYTES as u128,
-                    "buffer owner",
-                )?;
-                allocation
-                    .values_charge
-                    .admit(scope, self.len, self.allocated_bytes(), "buffer values")
+                arc.owner().admit_in(scope)?;
+                arc.values_owner
+                    .admit_bytes_in(scope, self.len, self.allocated_bytes(), "buffer values")
             }
-            Owner::Foreign(owner) => {
-                owner.header_charge.admit(
-                    scope,
-                    1,
-                    ForeignAllocation::HEADER_BYTES,
-                    "borrowed buffer owner",
-                )
-            }
+            Owner::Foreign(owner) => owner.owner().admit_in(scope),
         }
     }
 }
@@ -205,19 +208,12 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
     {
         let (values, owner) = values.into_parts();
         let bytes = owner.bytes();
-        let header_bytes =
-            ForeignAllocation::HEADER_BYTES + (size_of::<Vec<T>>() + 2 * size_of::<usize>()) as u128;
-        let header = scope
-            .workspace("float slab owner")
-            .reserve(1, header_bytes)?
-            .into_owner(header_bytes)?;
-        let values = Arc::new(values);
-        let allocation = Arc::new(ForeignAllocation {
-            guard: values.clone(),
-            charge: StorageCharge::owned(owner),
-            bytes,
-            header_charge: StorageCharge::owned(header),
-        });
+        let ws = scope.workspace("float slab owner");
+        let values = AdmittedArc::try_new(values, &ws)?;
+        let allocation = AdmittedArc::try_new(
+            ForeignAllocation::from_bytes(values.keepalive(), owner, bytes),
+            &ws,
+        )?;
         Ok(move |range: std::ops::Range<usize>, nan_free: bool, input: Option<InputFact>| {
             let values = values.as_slice().get(range)?;
             let ptr = NonNull::from(values).cast::<T>();

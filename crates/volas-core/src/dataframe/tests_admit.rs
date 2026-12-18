@@ -401,13 +401,16 @@ fn zero_rows_pad_the_columns_they_lack_with_canonical_empty_columns() {
 
 #[test]
 fn cross_dtype_append_releases_transient_conversion_from_budget() {
-    // Column::append_in_budget: peak covers converted + growth, committed keeps only growth.
+    let owner = crate::Buffer::<f64>::VEC_OWNER_BYTES as u128;
+    // Column::append_in_budget: peak covers converted + growth, committed drops back to retained.
     let mut col = Column::f64(vec![]);
-    let mut budget = crate::MemoryBudget::with_cap(Some(28_000 + 3 * crate::BUFFER_OWNER_BYTES as u64));
+    let mut budget = crate::MemoryBudget::with_cap(Some(28_000 + 3 * owner as u64));
     col.append_in_budget(&Column::i64(vec![1; 1000]), &mut budget).unwrap();
-    assert_eq!(budget.committed(), 8_000 + crate::BUFFER_OWNER_BYTES);
+    assert_eq!(budget.committed(), 8_000 + owner);
     col.append_in_budget(&Column::i64(vec![2; 500]), &mut budget).unwrap();
     assert_eq!(col.len(), 1500);
+    drop(col);
+    assert_eq!(budget.committed(), 0);
 
     // DataFrame::append_in_window: committed must not retain dropped converted column.
     let mut df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], None).unwrap();
@@ -415,9 +418,11 @@ fn cross_dtype_append_releases_transient_conversion_from_budget() {
     let second_rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2; 500])], None).unwrap();
     let mut df_budget = crate::MemoryBudget::with_cap(Some(28_760));
     df.append_in_window(&first_rows, 0, 0, &mut df_budget).unwrap();
-    assert_eq!(df_budget.committed(), 8_000 + crate::BUFFER_OWNER_BYTES);
+    assert_eq!(df_budget.committed(), 8_000 + owner);
     df.append_in_window(&second_rows, 0, 0, &mut df_budget).unwrap();
     assert_eq!(df.height(), 1500);
+    drop(df);
+    assert_eq!(df_budget.committed(), 0);
 
     // DataFrame::append_new_with_budget: committed must not retain dropped converted column.
     let mut df_new = DataFrame::new(
@@ -440,7 +445,7 @@ fn cross_dtype_append_releases_transient_conversion_from_budget() {
     df_new.append_new_with_budget(&new1, &mut new_budget).unwrap();
     let after_new1 = new_budget.committed();
     assert!(
-        after_new1 < before_new + 16_000 + 4 * crate::BUFFER_OWNER_BYTES,
+        after_new1 < before_new + 16_000 + 4 * owner,
         "transient conversion leaked into committed: {after_new1}"
     );
     df_new.append_new_with_budget(&new2, &mut new_budget).unwrap();

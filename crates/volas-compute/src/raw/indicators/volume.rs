@@ -23,8 +23,8 @@ impl CumulativeVolume {
         Ok(match self {
             Self::Ad => (0, 0, 0),
             Self::AdOsc { fast, slow } => {
-                crate::resume::params::validate_period(fast)?;
-                crate::resume::params::validate_period(slow)?;
+                crate::params::validate_period(fast)?;
+                crate::params::validate_period(slow)?;
                 (1, fast, slow)
             }
             Self::Obv => (2, 0, 0),
@@ -136,7 +136,7 @@ pub(crate) fn money_flow_volume_in<'a>(
     let mut term = volas_numeric::quotient::QuotientSum::default();
     add_money_flow_quotient_in(&mut term, location, high, low, volume, budget)
         .and_then(|()| term.try_total_in(budget))
-        .map_err(|_| crate::admission::spill_error(workspace, "money flow recovery"))
+        .map_err(|_| workspace.over_budget_for_spill("money flow recovery"))
 }
 
 pub(super) fn exact_flow_location(high: f64, low: f64, close: f64) -> volas_numeric::wide::WideSum {
@@ -203,16 +203,15 @@ impl Adosc {
 pub(crate) fn iii_with_workspace(
     high: &[f64], low: &[f64], close: &[f64], volume: &[f64],
     workspace: &volas_core::materialization::AdmittedWorkspace,
-) -> volas_core::Result<Vec<f64>> {
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     if !crate::missing::same_len(&[high, low, close, volume]) {
-        return Ok(Vec::new());
+        return workspace.vec(0);
     }
-    let mut out = workspace.alloc_vec(close.len(), 0)?;
-    let live = out.capacity() as u128 * 8;
+    let mut out = workspace.vec(close.len())?;
     let cell = std::cell::OnceCell::new();
-    let budget = || crate::admission::lazy_sum_recovery(&cell, 1, workspace, live);
+    let budget = || crate::buf::lazy_spill(&cell, workspace);
     for i in 0..close.len() {
-        out.push(money_flow_volume_in([high[i], low[i], close[i], volume[i]], workspace, budget)?);
+        out.try_push(money_flow_volume_in([high[i], low[i], close[i], volume[i]], workspace, budget)?, workspace)?;
     }
     Ok(out)
 }

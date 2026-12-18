@@ -2,6 +2,7 @@ use volas_core::column::join::ColumnSegment;
 use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
 
 use crate::agg::check_display_dtype;
+use crate::error::TimeError;
 use crate::time_frame::period_key;
 
 use super::{
@@ -17,7 +18,7 @@ impl FormingBar {
         after: Option<&DataFrame>,
         empty_next: Option<&DataFrame>,
         budget: &mut MemoryBudget,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), TimeError> {
         let mut scope = budget.scope();
         self.prepare(FormingEdit::Follow { before, after, empty_next }, |_, _| Ok(()), &mut scope)?
             .land();
@@ -31,10 +32,10 @@ impl FormingBar {
         after: Option<&DataFrame>,
         empty_next: Option<&DataFrame>,
         budget: &mut MemoryBudget,
-    ) -> Result<Option<FormingState>> {
+    ) -> std::result::Result<Option<FormingState>, TimeError> {
         let next_empty_seed = if let Some(frame) = empty_next {
             if frame.height() != 0 {
-                return Err(VolasError::Shape("an empty period seed requires an empty display".into()));
+                return Err(VolasError::Shape("an empty period seed requires an empty display".into()).into());
             }
             let seed = self.empty_seed_for(frame, budget)?;
             super::validate::validate_empty_raw_seed_input(&seed, &self.spec)?;
@@ -53,7 +54,7 @@ impl FormingBar {
             return Ok(next_state);
         };
         if before.height() != 1 || after.height() != 1 {
-            return Err(VolasError::Shape("a forming display edit requires one row".into()));
+            return Err(VolasError::Shape("a forming display edit requires one row".into()).into());
         }
         let FormingState::Open {
             bars: held,
@@ -63,24 +64,20 @@ impl FormingBar {
         else {
             let tz = validate_open_bars_input(after, &self.spec)?;
             let key = period_key(after, self.time_frame, &tz)?;
-            if last_timestamp(after)? != key {
-                return Err(VolasError::Value("forming display row must be on the time-frame grid".into()));
+            if last_timestamp(after)? != key.0 {
+                return Err(VolasError::Value("forming display row must be on the time-frame grid".into()).into());
             }
             let mut scope = budget.scope();
             let cloned = after.try_clone_in_budget(&mut scope)?;
             scope.commit();
-            return Ok(Some(FormingState::Open {
-                bars: cloned,
-                key,
-                aggregate: None,
-            }));
+            return Ok(Some(FormingState::open(cloned, key, None)));
         };
         let open_key = *open_key;
         let (_, after_tz) = crate::time_frame::require_datetime(
             after.index(), true, "forming display row requires a DatetimeIndex",
         )?;
-        if *after_tz != held.index().tz() || last_timestamp(after)? != open_key {
-            return Err(VolasError::Value("forming display row must match the open period".into()));
+        if *after_tz != held.index().tz() || last_timestamp(after)? != open_key.0 {
+            return Err(VolasError::Value("forming display row must match the open period".into()).into());
         }
         let n = held.height();
         for (name, cell) in after.names().iter().zip(after.columns()) {
@@ -108,7 +105,7 @@ impl FormingBar {
                         cell.admit_storage_in(&mut scope)?;
                         cell.clone()
                     } else {
-                        return Err(forming_row_overwrite_error(name, n));
+                        return Err(forming_row_overwrite_error(name, n).into());
                     }
                 }
                 Ok(bars) => {
@@ -128,7 +125,7 @@ impl FormingBar {
                             cell.admit_storage_in(&mut scope)?;
                             cell.clone()
                         }
-                        None => return Err(forming_row_overwrite_error(name, n)),
+                        None => return Err(forming_row_overwrite_error(name, n).into()),
                     }
                 }
                 Err(_) => {
@@ -143,11 +140,7 @@ impl FormingBar {
         drop(directory);
         bars.admit_storage_in(&mut scope)?;
         scope.commit();
-        Ok(Some(FormingState::Open {
-            bars,
-            key: open_key,
-            aggregate: None,
-        }))
+        Ok(Some(FormingState::open(bars, open_key, None)))
     }
 
     pub(super) fn empty_seed_for(&self, frame: &DataFrame, budget: &mut MemoryBudget) -> Result<DataFrame> {

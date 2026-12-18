@@ -114,14 +114,16 @@ impl FoldTargetPlan {
             crate::bounds::check_pos(dst, frame.width(), "column position")?;
         }
         let mut guard = FoldCleanup { frame, ops, staged: Vec::new(), active: !self.slots.is_empty() };
-        guard.staged = crate::reserve_rows(self.slots.len(), "staged fold columns")?;
+        let ws = scope.workspace("staged fold columns");
+        let mut staged = ws.vec(self.slots.len())?;
         for &(dst, text_bytes, missing) in &self.slots {
             if let Some(column) = guard.frame.columns[dst]
                 .stage_fold_growth(0, text_bytes, missing, Some(!missing), scope)?
             {
-                guard.staged.push((dst, column));
+                staged.try_push((dst, column), &ws)?;
             }
         }
+        guard.staged = staged.into_parts().0;
         Ok(guard)
     }
 }
@@ -256,26 +258,28 @@ impl DataFrame {
             return Ok(PreparedRowStorage { index, columns: None });
         }
 
+        let mut scope = budget.scope();
         let mut peak = 0u128;
         if !cols_ready {
             for (pos, column) in self.columns.iter().enumerate() {
                 let source = Self::source_of(&self.names[pos], pos, rows, leads)
                     .map(|index| &rows.columns[index]);
-                peak = peak.saturating_add(column.staged_growth_bytes(added, source, None, replaces)?);
+                peak = peak.saturating_add(column.row_growth_bytes(added, source, replaces)?);
             }
         }
-        if append.is_some() {
-            self.index.visit_frame_growth(&rows.index, added, replaces, shared_index, |part| {
-                peak = peak.saturating_add(part.publication_bytes);
-            })?;
+        if let Some(plan) = append {
+            if stage_index || shared_index {
+                peak = peak.saturating_add(self.index.append_growth_bytes(plan)?);
+            }
         }
-        let role = if self.columns.is_empty() {
-            self.index.growth_role()
-        } else {
-            "column growth"
-        };
-        budget.check_transient(self.height + added, peak, role)?;
-        let mut scope = budget.scope();
+        if peak > 0 {
+            let role = if self.columns.is_empty() {
+                self.index.growth_role()
+            } else {
+                "column growth"
+            };
+            scope.admit_peak_and_commit(self.height.saturating_add(added), peak, 0, role)?;
+        }
         let mut columns = None;
         if !cols_ready {
             let mut staged = None;

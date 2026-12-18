@@ -118,7 +118,7 @@ impl Macd {
         if let Some(signal) = &mut next.signal {
             output = None;
             if let Some(line) = line {
-                if super::classify(&[Some(line.value)], options.nan_policy)? {
+                if super::pipeline::classify(&[Some(line.value)], options.nan_policy)? {
                     let step = if line.is_extended() {
                         signal.advance_wide(absolute, line.signal_value(), clock)
                     } else {
@@ -380,7 +380,7 @@ impl Force {
             return Ok((false, None));
         };
         let force = raw::efi_force(price, prior, volume);
-        if !super::classify(&[Some(force)], policy)? {
+        if !super::pipeline::classify(&[Some(force)], policy)? {
             self.close = Some(close);
             return Ok((true, None));
         }
@@ -442,15 +442,15 @@ impl IncreasePrev {
                     filter_nan(col.get_f64(row))
                 }
             }
+            RowInput::Values(values) => values[0].and_then(filter_nan),
             RowInput::Scalars(values) => match values[0] {
                 volas_core::Scalar::NA(_) => None,
                 volas_core::Scalar::I64(v) => Some(Self::I64(v)),
-                volas_core::Scalar::I32(v) => Some(Self::F64(f64::from(v))),
                 volas_core::Scalar::F64(v) => filter_nan(v),
                 volas_core::Scalar::F32(v) => filter_nan(f64::from(v)),
-                volas_core::Scalar::Bool(b) => Some(Self::F64(f64::from(u8::from(b)))),
+                volas_core::Scalar::I32(v) => filter_nan(f64::from(v)),
+                volas_core::Scalar::Bool(v) => Some(Self::F64(f64::from(u8::from(v)))),
             },
-            RowInput::Values(values) => values[0].and_then(filter_nan),
         }
     }
 

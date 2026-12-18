@@ -191,15 +191,32 @@ fn validity_and_combines_holes() {
 #[test]
 fn validity_and_bitmap_constructors_refuse_lengths_past_host_memory() {
     let host = crate::host_memory();
+    let host_bytes = u128::from(host);
     let over_words = usize::try_from(host / 8).unwrap() + 1;
     let over_bits = over_words.saturating_mul(64);
     for len in [over_bits, usize::MAX] {
-        assert!(matches!(Bitmap::all_valid(len), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-        assert!(matches!(Bitmap::from_valid_iter(len, std::iter::empty()), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-        assert!(matches!(Validity::from_valid_iter(len, std::iter::empty()), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-        assert!(matches!(Validity::all_missing(len), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+        for result in [
+            Bitmap::all_valid(len).map(|_| ()),
+            Bitmap::from_valid_iter(len, std::iter::empty()).map(|_| ()),
+            Validity::from_valid_iter(len, std::iter::empty()).map(|_| ()),
+            Validity::all_missing(len).map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(VolasError::Memory(failure))
+                    if !failure.explicit_cap
+                        && failure.limit_bytes == host_bytes
+                        && failure.requested_bytes > host_bytes
+            ));
+        }
         let mut dense = Validity::dense();
-        assert!(matches!(dense.set(0, len, false), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+        assert!(matches!(
+            dense.set(0, len, false),
+            Err(VolasError::Memory(failure))
+                if !failure.explicit_cap
+                    && failure.limit_bytes == host_bytes
+                    && failure.requested_bytes > host_bytes
+        ));
         assert!(!dense.has_nulls());
     }
 }

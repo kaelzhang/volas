@@ -13,14 +13,15 @@ use volas_core::column::fold::ColumnFold;
 use volas_core::column::join::ColumnSegment;
 use volas_core::column::selection::{Keep, Selection};
 use volas_core::datetime::{
-    locate_ns_in_tz, parse_freq_ns, parse_ns, rescale_exact, TimeUnit,
+    locate_ns_in_tz, parse_freq_ns, parse_ns, rescale_exact, TextInstant, TextInstantCmp, TimeUnit,
 };
+use volas_core::numeric::f16_bits_to_f64;
 use volas_core::{
-    explicit_infinity, f16_bits_to_f64,
+    explicit_infinity,
     reduce_bool_scalars, reduce_scalars, BoolReduction, CastTarget, CellWrite,
     CmpOp, Column, CombineOp, DType, DataFrame, DuplicateKeep, Index, IndexKind,
     MemoryBudget, PeriodGranularity, Reduction, ReductionOptions, Replacement,
-    RowGroups, Scalar, Series, TextInstant, TextInstantCmp, Tz,
+    RowGroups, Scalar, Series, Tz,
     Validity, VolasError,
 };
 
@@ -43,7 +44,7 @@ fn over_budget_for_spill_reports_real_budget_cap() {
     let _held = ws.reserve(1, 800).unwrap();
     let err = ws.over_budget_for_spill("rolling spill");
     assert!(
-        matches!(err, VolasError::Memory(ref msg) if msg.contains("1024 bytes") && msg.contains("rolling spill")),
+        matches!(err, VolasError::Memory(ref msg) if msg.message.contains("1024 bytes") && msg.message.contains("rolling spill")),
         "expected real budget cap 1024 in message, got {err:?}"
     );
 }
@@ -64,7 +65,7 @@ fn column_reduce_var_and_corr_spill_errors_report_real_budget_cap() {
         matches!(
             var_err,
             VolasError::Memory(ref msg)
-                if msg.contains("64 bytes") && msg.contains("reduction moment spill")
+                if msg.message.contains("64 bytes") && msg.message.contains("reduction moment spill")
         ),
         "expected real budget cap 64 in Var spill error, got {var_err:?}"
     );
@@ -78,7 +79,7 @@ fn column_reduce_var_and_corr_spill_errors_report_real_budget_cap() {
         matches!(
             corr_err,
             VolasError::Memory(ref msg)
-                if msg.contains("64 bytes") && msg.contains("paired reduction spill")
+                if msg.message.contains("64 bytes") && msg.message.contains("paired reduction spill")
         ),
         "expected real budget cap 64 in Corr spill error, got {corr_err:?}"
     );
@@ -695,7 +696,8 @@ fn fractional_text_just_outside_the_axis_has_mathematical_bounds() {
             assert_eq!(location.cmp_target(op), TextInstantCmp::Const(expected));
         }
         let budget = volas_core::MemoryBudget::host_default();
-        let formatted = volas_core::datetime::Strptime::new_in_budget("%Y-%m-%d %H:%M:%S%.f", &budget).unwrap();
+        let ws = budget.workspace("strptime");
+        let formatted = volas_core::datetime::Strptime::new_in_budget("%Y-%m-%d %H:%M:%S%.f", &ws).unwrap();
         assert!(matches!(parse_ns(text), Err(VolasError::PrecisionLoss(_))));
         assert!(matches!(formatted.parse_in_budget(text, &Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget), Err(VolasError::PrecisionLoss(_))));
     }
@@ -722,20 +724,22 @@ fn mapping_error_detail_preserves_structured_payloads() {
     let conflict = VolasError::DuplicateIndexLabel { label: "10".into(), position: 2 };
     assert_eq!(conflict.clone().with_column("close"), conflict);
 
-    let error = VolasError::Io(Box::new(volas_core::IoFailure {
-        errno: Some(2),
-        message: "no such file".into(),
-        path: "prices.csv".into(),
+    let error = VolasError::Memory(Box::new(volas_core::MemoryFailure {
+        message: "out of cap".into(),
+        explicit_cap: true,
+        limit_bytes: 64,
+        requested_bytes: 128,
     }));
     let mapped = error.map_message(|message| format!("opening: {message}"));
-    assert!(matches!(mapped, VolasError::Io(failure)
-        if failure.errno == Some(2) && failure.path == "prices.csv"
-            && failure.message == "opening: no such file"));
+    assert!(matches!(mapped, VolasError::Memory(failure)
+        if failure.explicit_cap && failure.limit_bytes == 64 && failure.requested_bytes == 128
+            && failure.message == "opening: out of cap"));
 }
 
 fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
     let budget = volas_core::MemoryBudget::host_default();
-    Ok(volas_core::datetime::Strptime::new_in_budget(format, &budget)?
+    let ws = budget.workspace("strptime");
+    Ok(volas_core::datetime::Strptime::new_in_budget(format, &ws)?
         .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget)?
         .expect("strict explicit parse yields an instant"))
 }

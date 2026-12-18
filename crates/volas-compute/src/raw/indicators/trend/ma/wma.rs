@@ -16,12 +16,9 @@ pub(super) fn wma_careful(
     workspace: &AdmittedWorkspace,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
-    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
-    let live = out.capacity() as u128 * 8;
-    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let memory = || {
-        crate::admission::spill_error(workspace, "weighted moving average recovery")
-    };
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let spill = workspace.admit_wide_spill()?;
+    let memory = || workspace.over_budget_for_spill("weighted moving average recovery");
     let denom = wma_weight_sum(period);
     let pf = period as f64;
     let mut bad = 0usize;
@@ -124,17 +121,14 @@ pub(super) fn wma_careful(
 /// Reversible integer numerators keep the full binary64 span without growing
 /// spill storage after a finite pass has left the two-word lattice.
 #[cold]
-pub(super) fn wma_finite_wide(data: &[f64], period: usize, reserved: Vec<f64>) -> Vec<f64> {
+pub(super) fn wma_finite_wide_into(data: &[f64], period: usize, out: &mut [f64]) {
     use crate::raw::exact_average::RollingNumerator;
     let divisor = wma_weight_sum(period) as u128;
     let mut average = RollingNumerator::new(data, period, Some(crate::raw::indicators::FiniteKind::Wma)).expect("finite weighted average");
-    let mut out = crate::buf::OutBuf::from_reserved(reserved, data.len(), period - 1);
-    for row in 0..data.len() {
+    out[..period - 1].fill(f64::NAN);
+    for (row, slot) in out.iter_mut().enumerate() {
         if let Some((weighted, _)) = average.advance(row) {
-            // SAFETY: the output has the input's length.
-            unsafe { out.set(row, weighted.divide(divisor)) };
+            *slot = weighted.divide(divisor);
         }
     }
-    // SAFETY: every slot in `(period - 1)..data.len()` was written above.
-    unsafe { out.finish() }
 }

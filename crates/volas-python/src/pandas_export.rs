@@ -99,8 +99,10 @@ impl<'a> ArrowText<'a> {
         dtype: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         fn copy<T: Copy>(source: &[T]) -> PyResult<Vec<T>> {
-            let mut values = volas_core::reserve_rows(source.len(), "pandas string cells")
-                .map_err(crate::pyerr)?;
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(source.len())
+                .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, "pandas string cells")))?;
             values.extend_from_slice(source);
             Ok(values)
         }
@@ -115,8 +117,10 @@ impl<'a> ArrowText<'a> {
                 let bitmap = build.values(
                     py,
                     || {
-                        let mut bytes = volas_core::reserve_rows(cells, "pandas string validity")
-                            .map_err(crate::pyerr)?;
+                        let mut bytes = Vec::new();
+                        bytes
+                            .try_reserve_exact(cells)
+                            .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, "pandas string validity")))?;
                         bytes.extend((0..self.text.len()).step_by(8).map(|start| {
                             (start..(start + 8).min(self.text.len()))
                                 .enumerate()

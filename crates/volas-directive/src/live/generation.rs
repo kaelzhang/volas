@@ -326,7 +326,7 @@ impl<'a> SourceView<'a> {
         }
     }
 
-    pub(crate) fn bind_ast(self, node: &Ast) -> Result<Ast> {
+    pub(crate) fn bind_ast(self, node: &Ast) -> std::result::Result<Ast, super::DirectiveError> {
         crate::bind::bind_frame_resolved(node, &|candidate| {
             if let Some(actual) = super::namespace::data_column_label(self.live, candidate, false) {
                 return Some(actual.to_owned());
@@ -335,7 +335,7 @@ impl<'a> SourceView<'a> {
         })
     }
 
-    pub(crate) fn bind<'n>(self, node: &'n Ast) -> Result<std::borrow::Cow<'n, Ast>> {
+    pub(crate) fn bind<'n>(self, node: &'n Ast) -> std::result::Result<std::borrow::Cow<'n, Ast>, super::DirectiveError> {
         if node.frame_bound {
             Ok(std::borrow::Cow::Borrowed(node))
         } else {

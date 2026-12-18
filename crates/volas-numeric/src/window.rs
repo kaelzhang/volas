@@ -27,14 +27,14 @@ mod sum;
 mod variance;
 mod weighted;
 mod wide_ring;
+pub use crate::moments::read_kurt;
 pub use exp::PeakWindow;
 pub use pair::{PairStatistic, SlidingBetaState, SlidingPairState};
-pub use power::{read_kurt, SlidingPowerState};
+pub use power::SlidingPowerState;
 pub use quotient::SlidingQuotientSum;
 pub use shifted::SlidingShiftedSums;
 pub use sum::{try_repair_wide_means, SlidingSumState};
 pub use variance::UnanchoredVariance;
-pub(crate) use variance::try_sample_moments;
 pub use weighted::{SlidingLinearState, SlidingWmaState};
 pub use wide_ring::{SlidingWideSum, SlidingWideSums, WideWindowError};
 
@@ -78,22 +78,6 @@ fn win_start(i: usize, window: usize) -> usize {
     (i + 1).saturating_sub(window)
 }
 
-#[inline(always)]
-fn charge(visits: usize) {
-    #[cfg(any(test, volas_test_work))]
-    crate::exact::work::count_work(visits);
-    #[cfg(not(any(test, volas_test_work)))]
-    let _ = visits;
-}
-
-#[inline(always)]
-fn charge_statistic(visits: usize) {
-    #[cfg(any(test, volas_test_work))]
-    crate::exact::work::count_statistic_work(visits);
-    #[cfg(not(any(test, volas_test_work)))]
-    let _ = visits;
-}
-
 /// Binary scale decision for a segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScaleChoice {
@@ -104,7 +88,6 @@ enum ScaleChoice {
 /// Scan finite nonzero exponents in `range` and return `(min_exp, max_exp)`,
 /// or `None` when every row in `range` is zero or missing.
 fn scan_exponents(range: Range<usize>, row: &impl Fn(usize) -> f64) -> Option<(i32, i32)> {
-    charge(range.len());
     let mut lo = i32::MAX;
     let mut hi = i32::MIN;
     for j in range {
@@ -129,7 +112,6 @@ fn pick_scale(range: Range<usize>, max_span: i32, row: &impl Fn(usize) -> f64) -
 
 /// Whether every finite nonzero value in `range` fits inside `[exp - max_span, exp]`.
 fn fits_scale(exp: i32, max_span: i32, range: Range<usize>, row: &impl Fn(usize) -> f64) -> bool {
-    charge(range.len());
     for j in range {
         if let Some(e) = unbiased_exponent(row(j)) {
             if e > exp || exp - e > max_span {

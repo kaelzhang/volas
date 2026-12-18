@@ -3,11 +3,11 @@
 use std::borrow::Cow;
 
 use volas_core::dataframe::PreparedRowAppend;
-use volas_core::{BudgetScope, DataFrame, MemoryBudget, Result, SliceMode, Tz, VolasError};
+use volas_core::{BudgetScope, DataFrame, InstantNs, MemoryBudget, Result, SliceMode, Tz, VolasError};
 
-use crate::agg::TimeError;
-use crate::fold_input::single_row_slice;
-use crate::fold_plan::{check_column_i64, own_slice, CheckI64};
+use crate::error::TimeError;
+use crate::fold_input::{single_row_slice, CheckpointFold};
+use crate::fold_plan::{check_column_i64, own_slice, slice_copy_bytes, CheckI64, ROLE};
 use crate::time_frame::require_datetime;
 
 use super::{check_tz_awareness, FoldOutcome, FormingBar, FormingState, RunningAggregate};
@@ -148,8 +148,8 @@ impl FormingBar {
         let tz = raw.map_or_else(|| target_tz.clone(), |raw| raw.index().tz());
         check_tz_awareness(source_tz, &tz)?;
         let mut cursor = self.time_frame.period_cursor(&tz);
-        let first_key = cursor.period_start(timestamps[0])?;
-        let open_key = self.open_key();
+        let first_key = InstantNs(cursor.period_start(timestamps[0])?);
+        let open_key = self.open_key_ns();
         let last_ts = self.last_ts();
         let replaces = open_key == Some(first_key);
         if let (Some(key), Some(last)) = (open_key, last_ts) {
@@ -201,7 +201,7 @@ impl FormingBar {
             let mut end = start + 1;
             let mut next_key = None;
             while end < timestamps.len() {
-                let candidate = cursor.period_start(timestamps[end]);
+                let candidate = cursor.period_start(timestamps[end]).map(InstantNs);
                 if !candidate.as_ref().is_ok_and(|next| *next == key) {
                     next_key = Some(candidate);
                     break;
@@ -232,6 +232,18 @@ impl FormingBar {
                 };
                 (next, aggregate)
             } else {
+                let run_bytes = slice_copy_bytes(&run, 0..run.height());
+                let seed_bytes = if run.height() == 1 {
+                    CheckpointFold::seed_bytes(&run, &[0], &self.spec)
+                } else {
+                    0
+                };
+                scope.admit_peak_and_commit(
+                    run.width(),
+                    run_bytes.saturating_add(seed_bytes),
+                    0,
+                    ROLE,
+                )?;
                 let bars = own_run(&run, stamps, name, &tz, scope)?;
                 let aggregate = RunningAggregate::new_in_budget(
                     &bars, &self.spec, self.time_frame, &tz, Some(check), scope,
@@ -244,7 +256,7 @@ impl FormingBar {
             } else {
                 rows = Some(aggregate.current().try_clone_in_budget(scope)?);
             }
-            state = Some(FormingState::Open { bars, key, aggregate: Some(aggregate) });
+            state = Some(FormingState::open(bars, key, Some(aggregate)));
             start = end;
             if let Some(next_key) = next_key {
                 key = next_key?;
@@ -260,7 +272,7 @@ impl FormingBar {
         row: usize,
         budget: &mut MemoryBudget,
         check: &mut impl FnMut(&str, i64) -> Result<()>,
-    ) -> Result<FoldOutcome> {
+    ) -> std::result::Result<FoldOutcome, TimeError> {
         self.fold_one(bar, row, false, budget, check)
     }
 
@@ -271,7 +283,7 @@ impl FormingBar {
         rollover_only: bool,
         budget: &mut MemoryBudget,
         check: &mut impl FnMut(&str, i64) -> Result<()>,
-    ) -> Result<FoldOutcome> {
+    ) -> std::result::Result<FoldOutcome, TimeError> {
         let (_, incoming_tz) = require_datetime(bar.index(), false, "an open period needs a DatetimeIndex")?;
         let mut scope = budget.scope();
         if row >= bar.height() {
@@ -280,36 +292,14 @@ impl FormingBar {
         let fine = single_row_slice(bar, row, &mut scope)?;
         let (timestamps, _) = require_datetime(fine.index(), false, "an open period needs a DatetimeIndex")?;
         let tz = self.raw_bars_or_seed().map_or_else(|| incoming_tz.clone(), |raw| raw.index().tz());
-        let closed = self.open_key();
+        let closed = self.open_key_ns();
         let replace_fine = self.last_ts() == Some(timestamps[0]);
         self.admit_in(&mut scope)?;
-        let key = self.time_frame.period_start(timestamps[0], &tz)?;
+        let key = InstantNs(self.time_frame.period_start(timestamps[0], &tz)?);
         if rollover_only && closed.is_some_and(|closed| key <= closed) {
             return Err(VolasError::Value(
                 "period aggregate restart requires a later period on the same grid".into(),
-            ));
-        }
-        if Some(key) == closed {
-            let ts = timestamps[0];
-            if self.last_ts().is_some_and(|last| ts < last) {
-                return Err(period_order_error());
-            }
-            if let FormingState::Open { bars, aggregate: Some(aggregate), .. } = &mut self.state {
-                check_tz_awareness(incoming_tz, &tz)?;
-                let input = bars.admit_data_rows_in_budget(&fine, &mut scope)?;
-                let next = aggregate.advance(&input, &self.spec, replace_fine, check, &mut scope)?;
-                let row = next.current().try_clone_in_budget(&mut scope)?;
-                let plan = bars.index().admit_input(input.index())?.row_plan(0, 0)?;
-                let append = bars.prepare_row_append(&input, true, plan, &mut scope)?;
-                let transition = FormingTransition {
-                    publication: Publication::Tail { append, aggregate, next },
-                    rows: Some(row),
-                    replaces_last: true,
-                };
-                let row = transition.land_with_rows().expect("a fine bar produces a coarse row");
-                scope.commit();
-                return Ok(FoldOutcome::Updated { row, replaced_last_fine: replace_fine });
-            }
+            ).into());
         }
         let transition = self.prepare(
             FormingEdit::Append { fine: &fine, tz: &tz, index_name: bar.index().name() }, check, &mut scope,
@@ -317,7 +307,7 @@ impl FormingBar {
         let row = transition.land_with_rows().expect("a fine bar produces a coarse row");
         scope.commit();
         Ok(match closed.filter(|closed| *closed != key) {
-            Some(closed_key) => FoldOutcome::RolledOver { closed_key, new_row: row },
+            Some(closed_key) => FoldOutcome::RolledOver { closed_key: closed_key.0, new_row: row },
             None => FoldOutcome::Updated { row, replaced_last_fine: replace_fine },
         })
     }

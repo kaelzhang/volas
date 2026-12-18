@@ -93,7 +93,7 @@ def test_public_stub_methods_have_runtime_documentation(name):
 def test_dataframe_docstring_describes_the_actual_window_margin():
     # MA needs 49 rows to warm up and 50 rows to resume.
     frame = volas.DataFrame({"close": [1.] * 51}, window=1, max_lookback=["ma:50"])
-    assert frame._physical_height - len(frame) == 50
+    assert len(frame) == 1 and frame.ready and frame["ma:50"].to_list() == [1.0]
     assert "margin 50" in volas.DataFrame.__doc__
     text = " ".join((_REPO / "docs/dataframe-api.md").read_text(encoding="utf-8").split())
     assert "cached columns it carries only when their lookback fits the margin" in text

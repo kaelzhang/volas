@@ -49,11 +49,23 @@ impl From<WindowError> for VolasError {
 ///
 /// Returns [`VolasError::Value`] if `window == 0` or `min_periods > window`.
 pub fn validate_window(window: usize, min_periods: usize) -> Result<()> {
-    crate::resume::params::validate_period(window)?;
+    crate::params::validate_period(window)?;
     if min_periods > window {
         return Err(WindowError::MinPeriods.into());
     }
     Ok(())
+}
+
+/// Check typed rolling / expanding geometry.
+///
+/// # Errors
+///
+/// Returns [`VolasError::Value`] if a fixed span is `0` or `min_periods` exceeds it.
+pub(crate) fn validate_span(span: crate::WindowSpan, min_periods: crate::ObsCount) -> Result<()> {
+    match span {
+        crate::WindowSpan::Fixed(crate::RowSpan(window)) => validate_window(window, min_periods.0),
+        crate::WindowSpan::Expanding => Ok(()),
+    }
 }
 
 /// Check the resolved decay, including a decay supplied through another spelling.

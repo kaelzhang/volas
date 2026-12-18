@@ -378,17 +378,9 @@ pub fn try_mean_of_in(
     rows: impl Iterator<Item = (f64, f64)>, n: f64, budget: &crate::SpillBudget,
 ) -> Result<f64, crate::SpillExhausted> {
     let mut sum = crate::exact::ExactExpansion::with_budget(budget);
-    #[cfg(any(test, volas_test_work))]
-    let mut visited = 0usize;
     for (w, v) in rows {
-        #[cfg(any(test, volas_test_work))]
-        {
-            visited += 1;
-        }
         sum.try_add_product(w, v)?;
     }
-    #[cfg(any(test, volas_test_work))]
-    crate::exact::work::count_work(visited);
     sum.try_divided_by(Wide::of(n))
 }
 

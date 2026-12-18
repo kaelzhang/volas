@@ -37,30 +37,30 @@ fn volume_index_recovers_after_projected_range_excursions() {
         .unwrap();
         let close_col = Column::f64(close.to_vec());
         let volume_col = Column::f64(volume.to_vec());
-        let full = codec.column(&[&close_col, &volume_col], 0, &mut MemoryBudget::host_default()).unwrap();
+        let full = codec.column(&[&close_col, &volume_col], volas_core::PhysicalRow(0), &mut MemoryBudget::host_default()).unwrap();
         let got_full: Vec<f64> = (0..full.len()).map(|i| full.get_f64(i)).collect();
         assert_bits(&got_full, &expected);
 
         for cut in [2, 3] {
             let captured = codec.capture(&[&close_col, &volume_col], 0, 0..cut, &ws).unwrap();
-            let mut state = vec![0.0; captured.word_len()];
-            codec.write_words(&captured, &mut state).unwrap();
-            let mut next = vec![42.0; state.len()];
+            let mut words = vec![0.0; captured.word_len()];
+            codec.write_words(&captured, &mut words).unwrap();
             for (row, &value) in expected.iter().enumerate().skip(cut) {
-                let StepOutcome::Value(Some(got)) = codec
-                    .advance_scalar_words(
-                        &state,
-                        &mut next,
-                        row,
-                        &[Some(close[row]), Some(volume[row])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
-                        Clock::Observations,
-                        &ws)
+                let mut live = codec.restore(&words, &ws).unwrap();
+                let volas_compute::IndicatorStep::Value(volas_core::Scalar::F64(got)) = codec
+                    .step(
+                        &mut live,
+                        volas_compute::IndicatorInput { columns: &[&close_col, &volume_col], origin: volas_core::PhysicalRow(0) },
+                        volas_core::PhysicalRow(row),
+                        &ws,
+                    )
                     .unwrap()
                 else {
                     panic!("expected numeric value at row {row}");
                 };
                 assert_bits(&[got], &[value]);
-                std::mem::swap(&mut state, &mut next);
+                words.resize(live.word_len(), 0.0);
+                codec.write_words(&live, &mut words).unwrap();
             }
         }
     }
@@ -118,35 +118,30 @@ fn volume_index_wide_snapshots_replay_and_validate_atomically() {
                 .position(|w| w[0].to_bits() == expected_payload[0].to_bits())
                 .expect("wide volume-index payload in checkpoint");
             assert_bits(&state[payload_start..payload_start + 5], &expected_payload);
+            let sentinel = vec![42.0; state.len()];
             for (offset, malformed) in [(0, 2.0), (0, 0.0), (1, 0.5), (2, 4294967296.0)] {
                 let mut invalid = state.clone();
                 invalid[payload_start + offset] = malformed;
                 assert!(codec.restore(&invalid, &ws).is_err());
-                let mut next = vec![42.0; state.len()];
-                assert!(codec
-                    .advance_scalar_words(
-                        &invalid,
-                        &mut next,
-                        cut,
-                        &[Some(close[cut]), Some(volume[cut])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
-                        Clock::Observations,
-                        &ws)
-                    .is_err());
-                assert_bits(&next, &vec![42.0; state.len()]);
+                let mut next = sentinel.clone();
+                let res = codec.restore(&invalid, &ws).and_then(|mut live| {
+                    codec.advance_row(&mut live, cut, &[Some(close[cut]), Some(volume[cut])], Clock::Observations, &ws)?;
+                    codec.write_words(&live, &mut next)?;
+                    Ok(())
+                });
+                assert!(res.is_err());
+                assert_bits(&next, &sentinel);
             }
             let truncated = &state[..state.len() - 2];
             assert!(codec.restore(truncated, &ws).is_err());
-            let mut next = vec![42.0; state.len()];
-            assert!(codec
-                .advance_scalar_words(
-                    truncated,
-                    &mut next,
-                    cut,
-                    &[Some(close[cut]), Some(volume[cut])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
-                    Clock::Observations,
-                    &ws)
-                .is_err());
-            assert_bits(&next, &vec![42.0; state.len()]);
+            let mut next = sentinel.clone();
+            let res = codec.restore(truncated, &ws).and_then(|mut live| {
+                codec.advance_row(&mut live, cut, &[Some(close[cut]), Some(volume[cut])], Clock::Observations, &ws)?;
+                codec.write_words(&live, &mut next)?;
+                Ok(())
+            });
+            assert!(res.is_err());
+            assert_bits(&next, &sentinel);
         }
     }
 }

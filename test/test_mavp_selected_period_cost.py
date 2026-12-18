@@ -83,7 +83,6 @@ def test_recursive_mavp_replays_previously_unselected_periods(kind, missing, nes
     check(bounded, 750)
     state = bounded.__reduce__()[1][0]
     assert state['version'] == 9 and isinstance(state['continuation'], bytes)
-    assert bounded._physical_height < 750
     sliced = plain.iloc[-65:]
     middle = plain.iloc[625:725]
     append(middle, 725, 750)

@@ -30,7 +30,9 @@ fn bounded_window_compaction_matches_full_batch_across_appends() {
         live.refresh_cached(None, &mut budget).unwrap();
     }
     assert!(live.origin() > 0);
-    let (start, len) = live.logical_range();
+    let view = live.visible_view();
+    let len = view.height();
+    let start = view.resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
     assert_eq!(len, 4);
     let full = prices(0, 60);
     for expr in exprs {

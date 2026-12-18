@@ -53,8 +53,8 @@ fn borrowed_batch_leaves_other_inputs_and_errors_to_general_evaluation() {
         let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
         assert!(execute_borrowed_batch(view, bound.node(), &mut budget).is_none(), "{expr}");
     }
-    assert!(matches!(parse("sum:0"), Err(VolasError::Directive(_))));
-    assert!(matches!(parse("sum:2@close,open"), Err(VolasError::Directive(_))));
+    assert!(matches!(parse("sum:0"), Err(crate::DirectiveError::Directive(_))));
+    assert!(matches!(parse("sum:2@close,open"), Err(crate::DirectiveError::Directive(_))));
 
     let options = IndicatorOptions {
         recursive_clock: volas_compute::Clock::Positions,
@@ -62,7 +62,7 @@ fn borrowed_batch_leaves_other_inputs_and_errors_to_general_evaluation() {
     };
     let node = parse("sum:2@(ma:3,7)").unwrap();
     let error = execute_in(&df, &node, options, &mut MemoryBudget::with_cap(Some(0))).unwrap_err();
-    assert!(matches!(error, ServiceError::Core(VolasError::Directive(ref msg)) if msg.contains("recursive_clock=positions")));
+    assert!(matches!(error, ServiceError::Directive(crate::DirectiveError::Directive(ref msg)) if msg.contains("recursive_clock=positions")));
 }
 
 #[test]

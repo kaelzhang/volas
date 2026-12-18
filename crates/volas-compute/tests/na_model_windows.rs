@@ -106,7 +106,7 @@ fn lowered_minimum_reads_present_slots_at_a_missing_label_and_center_keeps_label
     let mut budget = MemoryBudget::host_default();
     let trailing = window::mean(&data, 2, 1, options, &mut budget).unwrap();
     assert_f64(&trailing, &[Some(1.0), Some(1.5), Some(2.0), Some(4.0), Some(4.5)]);
-    let centred = WindowRequest::Trailing { window: 3, min_periods: 1, center: true, metric: WindowMetric::Mean, options }
+    let centred = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(1), center: true, metric: WindowMetric::Mean, options }
         .run(&data, None, &mut budget).unwrap();
     assert_f64(&centred, &[Some(1.5), Some(1.5), Some(3.0), Some(4.5), Some(4.5)]);
     let expanding = window::mean(&data, usize::MAX, 1, options, &mut budget).unwrap();
@@ -185,7 +185,7 @@ fn invalid_period_and_operand_errors_precede_budget_and_pair_masks_hide_unused_v
     let x = Column::f64(vec![1.0, f64::NAN, 4.0]);
     let y = samples(&[2.0, f64::NAN, 8.0], &[true, false, true]);
     let options = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
-    let request = WindowRequest::Trailing { window: 3, min_periods: 2, center: false, metric: WindowMetric::Cov(1), options };
+    let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(2), center: false, metric: WindowMetric::Cov(1), options };
     assert!(matches!(request.run(&x, None, &mut budget), Err(VolasError::Value(_))));
     assert!(matches!(request.run(&x, Some(&Column::f64(vec![2.0])), &mut budget), Err(VolasError::Value(_))));
     assert_eq!(budget.committed(), 0);
@@ -218,15 +218,22 @@ fn smoothing_capture_restores_every_warmup_ready_and_poison_endpoint() {
         let options = IndicatorOptions { recursive_clock: clock, ..IndicatorOptions::default() };
         for kernel in [SmoothingCodec::ema(3), SmoothingCodec::wilder(3)] {
             let codec = IndicatorCodec::new(IndicatorKernel::Smoothing(kernel), options).unwrap();
-            let marks: Vec<_> = (1..=source.len()).collect();
             let origin = 410;
-            let full = codec.capture_pass(&[&source], origin, 0..source.len(), &marks, &workspace).unwrap();
+            let marks: Vec<_> = (1..=source.len()).map(|m| volas_core::PhysicalRow(origin + m)).collect();
+            let full = codec.prepare_capture(volas_compute::CaptureRequest {
+                input: volas_compute::IndicatorInput { columns: &[&source], origin: volas_core::PhysicalRow(origin) },
+                rows: volas_core::PhysicalRow(origin)..volas_core::PhysicalRow(origin + source.len()),
+                marks: &marks, initial: None,
+            }).unwrap().capture(&workspace).unwrap();
             for split in 0..=source.len() {
                 let prefix = codec.capture(&[&source], origin, 0..split, &workspace).unwrap();
                 let mut words = vec![0.0; prefix.word_len()];
                 codec.write_words(&prefix, &mut words).unwrap();
                 if split != 0 {
-                    assert_eq!(words.as_slice(), full.points.at(origin + split).unwrap());
+                    let m = &full.marks.as_slice().iter().find(|(r, _)| *r == origin + split).unwrap().1;
+                    let mut mw = vec![0.0; m.word_len()];
+                    codec.write_words(m, &mut mw).unwrap();
+                    assert_eq!(words.as_slice(), mw.as_slice());
                 }
                 let mut live = codec.restore(&words, &workspace).unwrap();
                 assert_eq!(live.cursor().next_row, origin + split);
@@ -237,7 +244,9 @@ fn smoothing_capture_restores_every_warmup_ready_and_poison_endpoint() {
                     exact_row(&full.values, row, got);
                 }
                 codec.write_words(&live, &mut words).unwrap();
-                assert_eq!(words, full.after);
+                let mut full_after = vec![0.0; full.end.word_len()];
+                codec.write_words(&full.end, &mut full_after).unwrap();
+                assert_eq!(words, full_after);
             }
         }
     }
@@ -320,7 +329,11 @@ fn mavp_restores_phases_that_the_selector_has_never_used() {
             let options = IndicatorOptions { recursive_clock: clock, window_clock: clock, ..IndicatorOptions::default() };
             let codec = IndicatorCodec::new(IndicatorKernel::Mavp { min_period: 2, max_period: 4, matype: volas_compute::resume::MaKind::from_matype(matype).unwrap() }, options).unwrap();
             let origin = 710;
-            let full = codec.capture_pass(&[&prices, &periods], origin, 0..values.len(), &[], &workspace).unwrap();
+            let full = codec.prepare_capture(volas_compute::CaptureRequest {
+                input: volas_compute::IndicatorInput { columns: &[&prices, &periods], origin: volas_core::PhysicalRow(origin) },
+                rows: volas_core::PhysicalRow(origin)..volas_core::PhysicalRow(origin + values.len()),
+                marks: &[], initial: None,
+            }).unwrap().capture(&workspace).unwrap();
             for split in 0..=values.len() {
                 let prefix = codec.capture(&[&prices, &periods], origin, 0..split, &workspace).unwrap();
                 let mut words = vec![0.0; prefix.word_len()];
@@ -359,11 +372,15 @@ fn short_mavp_records_share_only_jointly_observed_prices() {
     let workspace = admitted_math(codec.peak_state_bytes_for_prefix(10).unwrap() + 4096);
     let prices = Column::f64(vec![5.0; 10]);
     let selectors = Column::f64(vec![2.0; 10]);
-    let pass = codec.capture_pass(&[&prices, &selectors], 40, 0..10, &[1, 3, 10], &workspace).unwrap();
-    assert_eq!(pass.after.len(), 19);
-    assert_eq!(pass.before.len(), 18);
-    assert_eq!(pass.points.iter().map(|(end, words)| (end, words.len())).collect::<Vec<_>>(),
-        [(41, 10), (43, 12), (50, 19)]);
+    let initial = codec.start(40, &workspace).unwrap();
+    let pass = codec.prepare_capture(volas_compute::CaptureRequest {
+        input: volas_compute::IndicatorInput { columns: &[&prices, &selectors], origin: volas_core::PhysicalRow(40) },
+        rows: volas_core::PhysicalRow(40)..volas_core::PhysicalRow(50),
+        marks: &[41, 43, 49, 50].map(volas_core::PhysicalRow), initial: Some(&initial),
+    }).unwrap().capture(&workspace).unwrap();
+    assert_eq!(pass.end.word_len(), 19);
+    assert_eq!(pass.marks.as_slice().iter().map(|(end, s)| (*end, s.word_len())).collect::<Vec<_>>(),
+        [(41, 10), (43, 12), (49, 18), (50, 19)]);
     assert_eq!(pass.values.null_count(), 10);
 
     let selectors = samples(&[2.0; 3], &[false, false, true]);
@@ -401,8 +418,16 @@ fn indexed_checkpoint_preflight_refuses_wrong_binding_counts_or_mask_without_a_w
     let mut untouched = vec![17.0; words.len()];
     assert!(codec_for(32).write_words(&state, &mut untouched).is_err());
     assert!(untouched.iter().all(|&word| word == 17.0));
-    assert!(codec.capture_pass(&[&data], 50, 1..34, &[1, 34], &workspace).is_err());
-    assert!(codec.capture_pass(&[&data], 50, 0..34, &[34, 34], &workspace).is_err());
+    assert!(codec.prepare_capture(volas_compute::CaptureRequest {
+        input: volas_compute::IndicatorInput { columns: &[&data], origin: volas_core::PhysicalRow(50) },
+        rows: volas_core::PhysicalRow(51)..volas_core::PhysicalRow(84),
+        marks: &[51, 84].map(volas_core::PhysicalRow), initial: None,
+    }).and_then(|p| p.capture(&workspace)).is_err());
+    assert!(codec.prepare_capture(volas_compute::CaptureRequest {
+        input: volas_compute::IndicatorInput { columns: &[&data], origin: volas_core::PhysicalRow(50) },
+        rows: volas_core::PhysicalRow(50)..volas_core::PhysicalRow(84),
+        marks: &[84, 84].map(volas_core::PhysicalRow), initial: None,
+    }).and_then(|p| p.capture(&workspace)).is_err());
 
     let restored = codec.restore(&words, &workspace).unwrap();
     assert_eq!(restored.cursor(), state.cursor());
@@ -447,8 +472,8 @@ fn position_clock_window_step_preserves_state_on_refusal_and_records_gap_rows() 
     let input = samples(&[2.0; 70], &std::array::from_fn::<_, 70, _>(|row| row != 3 && row != 69));
     let cap = codec
         .prepare_capture(CaptureRequest {
-            input: IndicatorInput { columns: &[&input], origin: 0 },
-            rows: 0..68,
+            input: IndicatorInput { columns: &[&input], origin: volas_core::PhysicalRow(0) },
+            rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(68),
             marks: &[],
             initial: None,
         })
@@ -457,19 +482,19 @@ fn position_clock_window_step_preserves_state_on_refusal_and_records_gap_rows() 
         .unwrap();
     let mut state = cap.end;
     assert_eq!(
-        codec.step(&mut state, IndicatorInput { columns: &[&input], origin: 0 }, 68, &workspace).unwrap(),
+        codec.step(&mut state, IndicatorInput { columns: &[&input], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(68), &workspace).unwrap(),
         IndicatorStep::Value(Scalar::F64(2.0)),
     );
     let mut before = workspace.vec(0).unwrap();
     codec.encode_state(&state, &mut before, &workspace).unwrap();
     // Out-of-order row must fail without mutating state.
-    assert!(codec.step(&mut state, IndicatorInput { columns: &[&input], origin: 0 }, 70, &workspace).is_err());
+    assert!(codec.step(&mut state, IndicatorInput { columns: &[&input], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(70), &workspace).is_err());
     let mut after_err = workspace.vec(0).unwrap();
     codec.encode_state(&state, &mut after_err, &workspace).unwrap();
     assert_eq!(after_err.as_slice(), before.as_slice());
     // Stepping row 69 (NA gap) under Position clock produces NA and advances cursor to 70.
     assert_eq!(
-        codec.step(&mut state, IndicatorInput { columns: &[&input], origin: 0 }, 69, &workspace).unwrap(),
+        codec.step(&mut state, IndicatorInput { columns: &[&input], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(69), &workspace).unwrap(),
         IndicatorStep::Value(Scalar::NA(DType::F64)),
     );
     assert_eq!(state.next_row(), 70);
@@ -486,17 +511,39 @@ fn atr_raise_checks_the_first_complete_bar_and_skips_an_incomplete_one() {
     let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
     let workspace = admitted_math(1 << 20);
     let codec = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(2)), options).unwrap();
-    assert!(matches!(codec.capture_pass(&[&high, &low, &close], 700, 0..4, &[1, 2, 3], &workspace),
-        Err(VolasError::Value(_))));
+    let bad_req = volas_compute::CaptureRequest {
+        input: volas_compute::IndicatorInput {
+            columns: &[&high, &low, &close],
+            origin: volas_core::PhysicalRow(700),
+        },
+        rows: volas_core::PhysicalRow(700)..volas_core::PhysicalRow(704),
+        marks: &[volas_core::PhysicalRow(701), volas_core::PhysicalRow(702), volas_core::PhysicalRow(703)],
+        initial: None,
+    };
+    assert!(matches!(codec.prepare_capture(bad_req).and_then(|p| p.capture(&workspace)), Err(VolasError::Value(_))));
     let high = samples(&[f64::NAN, 6.0, 7.0, 9.0], &[false, true, true, true]);
-    let pass = codec.capture_pass(&[&high, &low, &close], 700, 0..4, &[1, 2, 3], &workspace).unwrap();
+    let pass = codec
+        .prepare_capture(volas_compute::CaptureRequest {
+            input: volas_compute::IndicatorInput {
+                columns: &[&high, &low, &close],
+                origin: volas_core::PhysicalRow(700),
+            },
+            rows: volas_core::PhysicalRow(700)..volas_core::PhysicalRow(704),
+            marks: &[volas_core::PhysicalRow(701), volas_core::PhysicalRow(702), volas_core::PhysicalRow(703)],
+            initial: None,
+        })
+        .unwrap()
+        .capture(&workspace)
+        .unwrap();
     assert_f64(&pass.values, &[None, None, None, Some(3.0)]);
     let batch = indicators::atr(&high, &low, &close, 2, options, &mut MemoryBudget::host_default()).unwrap();
     let expected = [None, None, None, Some(3.0)];
     for (row, value) in expected.into_iter().enumerate() { exact_row(&batch, row, value); }
     for split in 1..4 {
-        let prior = pass.points.at(700 + split).unwrap();
-        let mut live = codec.restore(prior, &workspace).unwrap();
+        let mark = &pass.marks.as_slice().iter().find(|(r, _)| *r == 700 + split).unwrap().1;
+        let mut prior = vec![0.0; mark.word_len()];
+        codec.write_words(mark, &mut prior).unwrap();
+        let mut live = codec.restore(&prior, &workspace).unwrap();
         for row in split..4 {
             let inputs = [&high, &low, &close].map(|input| Some(input.get_f64(row)));
             let StepOutcome::Value(got) = codec.advance_row(&mut live, 700 + row, &inputs, Clock::Observations, &workspace).unwrap() else {
@@ -553,7 +600,19 @@ fn bollinger_and_finite_composition_restore_gap_and_exact_recovery() {
             let is_band = matches!(&kernel, IndicatorKernel::Bollinger { .. });
             let codec = IndicatorCodec::new(kernel, options).unwrap();
             let origin = 20;
-            let pass = codec.capture_pass(&[&source], origin, 0..source.len(), &[], &workspace).unwrap();
+            let pass = codec
+                .prepare_capture(volas_compute::CaptureRequest {
+                    input: volas_compute::IndicatorInput {
+                        columns: &[&source],
+                        origin: volas_core::PhysicalRow(origin),
+                    },
+                    rows: volas_core::PhysicalRow(origin)..volas_core::PhysicalRow(origin + source.len()),
+                    marks: &[],
+                    initial: None,
+                })
+                .unwrap()
+                .capture(&workspace)
+                .unwrap();
             if is_band {
                 exact_row(&pass.values, 1, Some(f64::MAX));
                 exact_row(&pass.values, 6, Some(5.0));
@@ -594,13 +653,7 @@ fn rolling_rank_follows_nan_policy() {
     let err = window::rank(&data, 3, 1, volas_core::RankMethod::Max, true, false, raise, &mut budget).unwrap_err();
     assert!(matches!(err, volas_core::VolasError::Value(_)));
 
-    let req = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 3,
-        center: false,
-        metric: WindowMetric::Rank { method: volas_core::RankMethod::Max, ascending: true, pct: true },
-        options: ReductionOptions::default(),
-    };
+    let req = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(3), center: false, metric: WindowMetric::Rank { method: volas_core::RankMethod::Max, ascending: true, pct: true }, options: ReductionOptions::default() };
     let obs_omit = IndicatorOptions { window_clock: Clock::Observations, nan_policy: NanPolicy::Omit, ..IndicatorOptions::default() };
     let out = req.run_with_options(&data, None, 0, obs_omit, &mut budget).unwrap();
     assert_f64(&out, &[None, None, None, Some(1.0), None]);
@@ -630,7 +683,7 @@ fn infinity_in_dispersion_windows_is_valid_and_expires() {
         (WindowMetric::Kurt, -1.2),
         (WindowMetric::Dev, 1.0),
     ] {
-        let result = WindowRequest::Trailing { window: 4, min_periods: 4, center: false, metric, options }
+        let result = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(4)), min_periods: volas_compute::ObsCount(4), center: false, metric, options }
             .run(&source, None, &mut budget).unwrap();
         for row in 0..3 { exact_row(&result, row, None); }
         for row in 3..7 {
@@ -693,7 +746,7 @@ fn rolling_count_checks_window_coverage_and_valid_rows_independently() {
     let data = samples(&[9.0, f64::NAN, 9.0, f64::INFINITY, 4.0], &[false, true, false, true, true]);
     let options = ReductionOptions { min_count: 2, nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
     let mut budget = MemoryBudget::host_default();
-    let output = WindowRequest::Trailing { window: 3, min_periods: 3, center: false, metric: WindowMetric::Count, options }
+    let output = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(3), center: false, metric: WindowMetric::Count, options }
         .run(&data, None, &mut budget).unwrap();
     assert_eq!((0..output.len()).map(|i| output.is_valid(i)).collect::<Vec<_>>(), [false, false, false, true, true]);
     assert_eq!(&output.as_i64().unwrap()[3..], &[2, 2]);
@@ -747,9 +800,7 @@ fn dense_window_reductions_match_sliding_after_an_absent_prefix_expires() {
     {
         let paired = matches!(metric, WindowMetric::Cov(_) | WindowMetric::Corr);
         for center in [false, true] {
-            let request = WindowRequest::Trailing {
-                window: 4, min_periods: 4, center, metric, options: ReductionOptions::default(),
-            };
+            let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(4)), min_periods: volas_compute::ObsCount(4), center, metric, options: ReductionOptions::default() };
             let plain = request.run(&dense, paired.then_some(&dense_other), &mut budget).unwrap();
             let with_gap = request.run(&sparse, paired.then_some(&sparse_other), &mut budget).unwrap();
             for row in 0..values.len() {
@@ -808,7 +859,10 @@ fn rolling_reduction_checkpoint_restores_extrema_and_high_moments() {
         let state = codec.capture(&[&source], 80, 0..4, &workspace).unwrap();
         let mut words = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut words).unwrap();
-        let prefix = codec.capture_pass(&[&source], 80, 0..4, &[], &workspace).unwrap();
+        let prefix = codec.prepare_capture(volas_compute::CaptureRequest {
+            input: volas_compute::IndicatorInput { columns: &[&source], origin: volas_core::PhysicalRow(80) },
+            rows: volas_core::PhysicalRow(80)..volas_core::PhysicalRow(84), marks: &[], initial: None,
+        }).unwrap().capture(&workspace).unwrap();
         for row in 0..3 { exact_row(&prefix.values, row, None); }
         assert!(prefix.values.is_valid(3) && (prefix.values.get_f64(3) - expected).abs() <= 2e-15);
         let mut live = codec.restore(&words, &workspace).unwrap();
@@ -826,9 +880,7 @@ fn dense_float32_contiguous_windows_keep_the_sliding_result_bits() {
         Validity::from_valid_iter(6, [false, true, true, true, true, true]).unwrap()).unwrap();
     let mut budget = MemoryBudget::host_default();
     for metric in [WindowMetric::Sum, WindowMetric::Mean, WindowMetric::Var(0)] {
-        let request = WindowRequest::Trailing {
-            window: 3, min_periods: 3, center: false, metric, options: ReductionOptions::default(),
-        };
+        let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(3), center: false, metric, options: ReductionOptions::default() };
         let dense = request.run(&data, None, &mut budget).unwrap();
         let sparse = request.run(&gapped, None, &mut budget).unwrap();
         for row in 0..data.len() {
@@ -842,11 +894,9 @@ fn pairwise_windows_require_two_columns_before_reserving() {
     let source = Column::f64(vec![1.0, 2.0]);
     let mut budget = MemoryBudget::with_cap(Some(0));
     for metric in [WindowMetric::Cov(1), WindowMetric::Corr] {
-        let request = WindowRequest::Trailing {
-            window: 2, min_periods: 2, center: false, metric, options: ReductionOptions::default(),
-        };
-        assert!(matches!(request.peak_bytes(&source, None), Err(VolasError::Value(_))));
+        let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(2)), min_periods: volas_compute::ObsCount(2), center: false, metric, options: ReductionOptions::default() };
         assert!(matches!(request.run(&source, None, &mut budget), Err(VolasError::Value(_))));
+        assert!(matches!(request.run_with_options(&source, None, 0, IndicatorOptions::default(), &mut budget), Err(VolasError::Value(_))));
         assert_eq!(budget.committed(), 0);
     }
 }
@@ -857,12 +907,18 @@ fn extent_quote_bounds_the_value_based_window_quote() {
     let dense = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
     let sparse = samples(&[1.0, 2.0, 3.0, 4.0], &[true, false, true, true]);
     for (metric, paired) in [(WindowMetric::Median, false), (WindowMetric::Skew, false), (WindowMetric::Cov(1), true)] {
-        let request = WindowRequest::Trailing {
-            window: 3, min_periods: 2, center: true, metric, options: ReductionOptions::default(),
-        };
-        let bound = request.peak_bytes_for_extent(4, DType::F64, paired.then_some(DType::F64)).unwrap();
-        assert!(bound >= request.peak_bytes(&dense, paired.then_some(&sparse)).unwrap());
-        assert!(bound >= request.peak_bytes(&sparse, paired.then_some(&dense)).unwrap());
+        let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(2), center: true, metric, options: ReductionOptions::default() };
+        for (left, right) in [(&dense, paired.then_some(&sparse)), (&sparse, paired.then_some(&dense))] {
+            let mut probe = MemoryBudget::with_cap(None);
+            let _ = request.run(left, right, &mut probe).unwrap();
+            let peak = probe.report().peak_committed_bytes as u64;
+            let mut exact = MemoryBudget::with_cap(Some(peak));
+            let _ = request.run(left, right, &mut exact).unwrap();
+            assert_eq!(exact.report().peak_committed_bytes, peak as u128);
+            let mut tight = MemoryBudget::with_cap(Some(peak - 1));
+            assert!(matches!(request.run(left, right, &mut tight), Err(VolasError::Memory(_))));
+            assert_eq!(tight.committed(), 0);
+        }
     }
 }
 
@@ -874,9 +930,7 @@ fn higher_moments_agree_after_gaps_at_extreme_magnitudes() {
         let dense = Column::f64(data.to_vec());
         let sparse = samples(&[&[0.0][..], &data[..]].concat(), &[&[false][..], &[true; 8][..]].concat());
         for metric in [WindowMetric::Skew, WindowMetric::Kurt, WindowMetric::Std(1)] {
-            let request = WindowRequest::Trailing {
-                window: 4, min_periods: 4, center: false, metric, options: ReductionOptions::default(),
-            };
+            let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(4)), min_periods: volas_compute::ObsCount(4), center: false, metric, options: ReductionOptions::default() };
             let mut budget = MemoryBudget::host_default();
             let dense = request.run(&dense, None, &mut budget).unwrap();
             let sparse = request.run(&sparse, None, &mut budget).unwrap();
@@ -904,8 +958,7 @@ fn higher_moments_keep_result_bits_across_window_sizes_and_ieee_states() {
             for window in [3, 4, 5, 11, 64, 257] {
                 for metric in [WindowMetric::Skew, WindowMetric::Kurt, WindowMetric::Std(1)] {
                     for nan_policy in [NanPolicy::Propagate, NanPolicy::Omit, NanPolicy::Raise] {
-                        let request = WindowRequest::Trailing { window, min_periods: window, center: false,
-                            metric, options: ReductionOptions { nan_policy, ..ReductionOptions::default() } };
+                        let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)), min_periods: volas_compute::ObsCount(window), center: false, metric, options: ReductionOptions { nan_policy, ..ReductionOptions::default() } };
                         let mut budget = MemoryBudget::host_default();
                         if nan_policy == NanPolicy::Raise && replacements.is_some_and(|values| values.iter().any(|value| value.is_nan())) {
                             assert!(matches!(request.run(&dense, None, &mut budget), Err(VolasError::Value(_))));

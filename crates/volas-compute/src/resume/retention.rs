@@ -1,8 +1,11 @@
 //! Participation proofs shared by indicator execution and continuation.
 
-use volas_core::{Column, MemoryBudget, NanPolicy, Result, VolasError};
+use volas_core::{Column, MemoryBudget, NanPolicy, PhysicalRow, Result, VolasError};
 
-use super::{Body, Clock, IndicatorCodec, IndicatorInput, IndicatorKernel, IndicatorOptions, IndicatorState, MaStage, StageSpecs, invalid_state};
+use super::{
+    Body, Clock, IndicatorCodec, IndicatorInput, IndicatorKernel, IndicatorOptions, IndicatorState,
+    MaStage, StageSpecs, invalid_state,
+};
 use crate::raw::indicators as ind;
 
 /// Retention and exactness bounds for a bound indicator over a supplied prefix.
@@ -35,13 +38,75 @@ fn observation_retain_from(
     origin
 }
 
+fn squeeze_range_at(inputs: [&Column; 3], row: usize, previous: usize) -> bool {
+    let [high, low, close] = inputs;
+    crate::missing::range_participates(ind::projected_true_range([
+        high.get_f64(row),
+        low.get_f64(row),
+        close.get_f64(previous),
+    ]))
+}
+
+fn squeeze_earliest_and_retain(
+    inputs: [&Column; 3],
+    origin: usize,
+    local_end: usize,
+    period: usize,
+) -> (Option<usize>, usize) {
+    let rows = || {
+        (0..local_end).filter(|&row| {
+            crate::missing::classify_row(&inputs, row, NanPolicy::Omit) != crate::missing::KernelRow::Gap
+        })
+    };
+    let need_ranges = period.saturating_sub(1);
+    let mut previous = None;
+    let mut ranges = 0;
+    let mut earliest = None;
+    for (index, row) in rows().enumerate() {
+        if previous.is_some_and(|prev| squeeze_range_at(inputs, row, prev)) {
+            ranges += 1;
+        }
+        if index + 1 >= period && ranges >= need_ranges {
+            earliest = Some(origin + row + 1);
+            break;
+        }
+        previous = Some(row);
+    }
+
+    let mut closes = period;
+    let mut rem_ranges = period.saturating_sub(1);
+    let mut newer = None;
+    let mut min_r = local_end;
+    for row in rows().rev() {
+        let mut witness = false;
+        if rem_ranges != 0 {
+            if let Some(n) = newer.filter(|&n| squeeze_range_at(inputs, n, row)) {
+                min_r = min_r.min(n);
+                rem_ranges -= 1;
+                witness = true;
+            }
+        }
+        if witness || closes != 0 {
+            min_r = min_r.min(row);
+        }
+        closes = closes.saturating_sub(1);
+        if closes == 0 && rem_ranges == 0 {
+            break;
+        }
+        newer = Some(row);
+    }
+    (earliest, origin + min_r)
+}
+
 impl IndicatorCodec {
     pub fn required_history(
         &self,
         input: IndicatorInput<'_>,
-        row: usize,
+        row: PhysicalRow,
         state: Option<&IndicatorState>,
     ) -> Result<HistoryNeed> {
+        let origin = input.origin.0;
+        let row = row.0;
         if input.columns.len() != self.kernel.inputs() {
             return Err(VolasError::Shape("incorrect number of indicator operands".into()));
         }
@@ -49,14 +114,14 @@ impl IndicatorCodec {
         if input.columns.iter().any(|column| column.len() != len) {
             return Err(VolasError::Shape("indicator operand lengths differ".into()));
         }
-        let input_end = input.origin.checked_add(len).ok_or_else(invalid_state)?;
-        if row < input.origin || row > input_end {
+        let input_end = origin.checked_add(len).ok_or_else(invalid_state)?;
+        if row < origin || row > input_end {
             return Err(VolasError::Shape("invalid indicator history row".into()));
         }
         if let Some(st) = state {
             self.require_state(st)?;
         }
-        let local_end = row - input.origin;
+        let local_end = row - origin;
         let first_mark = if local_end == 0 {
             None
         } else if let IndicatorKernel::MovingAverage(stage) = self.kernel {
@@ -64,18 +129,18 @@ impl IndicatorCodec {
                 let (period, _) = stage.parameters();
                 let col = input.columns[0];
                 if !col.validity().has_nulls() && self.options.nan_policy != NanPolicy::Omit {
-                    (period <= local_end).then(|| input.origin + period)
+                    (period <= local_end).then(|| origin + period)
                 } else {
                     (0..local_end)
                         .filter(|&r| crate::missing::classify_row(&[col], r, self.options.nan_policy) != crate::missing::KernelRow::Gap)
                         .nth(period - 1)
-                        .map(|r| input.origin + r + 1)
+                        .map(|r| origin + r + 1)
                 }
             } else {
-                Some(input.origin + 1)
+                Some(origin + 1)
             }
         } else {
-            Some(input.origin + 1)
+            Some(origin + 1)
         };
 
         if let Some(st) = state {
@@ -89,10 +154,10 @@ impl IndicatorCodec {
                     };
                     let retain_from = match MavpHistory::for_lanes(specs, self.options, lanes) {
                         MavpHistory::Complete => st.next_row().min(row),
-                        MavpHistory::DormantRecursive => input.origin,
-                        MavpHistory::FinitePositions(lb) => row.saturating_sub(lb).max(input.origin),
+                        MavpHistory::DormantRecursive => origin,
+                        MavpHistory::FinitePositions(lb) => row.saturating_sub(lb).max(origin),
                         MavpHistory::FiniteObservations(lb) => {
-                            observation_retain_from(input.columns, input.origin, local_end, lb, self.options.nan_policy)
+                            observation_retain_from(input.columns, origin, local_end, lb, self.options.nan_policy)
                         }
                     };
                     return Ok(HistoryNeed {
@@ -115,20 +180,20 @@ impl IndicatorCodec {
                 let (earliest_exact_row, retain_from) = if self.options.window_clock == Clock::Observations
                     && self.options.nan_policy == NanPolicy::Omit
                 {
-                    let obs = SqueezeObservations::new([input.columns[0], input.columns[1], input.columns[2]], period);
-                    let rel = obs.earliest(0..local_end, period);
-                    let earliest = (rel != usize::MAX).then(|| input.origin + rel);
-                    let mut min_r = local_end;
-                    obs.frontier(0..local_end, period, |r| min_r = min_r.min(r));
-                    (earliest, input.origin + min_r)
+                    squeeze_earliest_and_retain(
+                        [input.columns[0], input.columns[1], input.columns[2]],
+                        origin,
+                        local_end,
+                        period,
+                    )
                 } else if self.options.window_clock == Clock::Observations {
                     let rel = crate::missing::observation_end(input.columns, 0..local_end, period, self.options.nan_policy);
-                    let earliest = (rel != usize::MAX).then(|| input.origin + rel);
-                    let retain = observation_retain_from(input.columns, input.origin, local_end, period, self.options.nan_policy);
+                    let earliest = (rel != usize::MAX).then(|| origin + rel);
+                    let retain = observation_retain_from(input.columns, origin, local_end, period, self.options.nan_policy);
                     (earliest, retain)
                 } else {
-                    let earliest = (local_end >= period).then(|| input.origin + period);
-                    let retain = row.saturating_sub(period).max(input.origin);
+                    let earliest = (local_end >= period).then(|| origin + period);
+                    let retain = row.saturating_sub(period).max(origin);
                     (earliest, retain)
                 };
                 return Ok(HistoryNeed { earliest_exact_row, retain_from, first_mark });
@@ -136,12 +201,12 @@ impl IndicatorCodec {
                 let lb = 2 * period.saturating_sub(1);
                 let (earliest_exact_row, retain_from) = if self.options.window_clock == Clock::Observations {
                     let rel = crate::missing::observation_end(input.columns, 0..local_end, lb, self.options.nan_policy);
-                    let earliest = (rel != usize::MAX).then(|| input.origin + rel);
-                    let retain = observation_retain_from(input.columns, input.origin, local_end, lb, self.options.nan_policy);
+                    let earliest = (rel != usize::MAX).then(|| origin + rel);
+                    let retain = observation_retain_from(input.columns, origin, local_end, lb, self.options.nan_policy);
                     (earliest, retain)
                 } else {
-                    let earliest = (local_end >= lb).then(|| input.origin + lb);
-                    let retain = row.saturating_sub(lb).max(input.origin);
+                    let earliest = (local_end >= lb).then(|| origin + lb);
+                    let retain = row.saturating_sub(lb).max(origin);
                     (earliest, retain)
                 };
                 return Ok(HistoryNeed { earliest_exact_row, retain_from, first_mark });
@@ -150,27 +215,27 @@ impl IndicatorCodec {
 
         if let Some(lb) = self.kernel.finite_lookback() {
             let earliest_exact_row = if lb == 0 {
-                Some(input.origin)
+                Some(origin)
             } else if !self.kernel.uses_observation_clock(self.options) {
-                (local_end >= lb).then(|| input.origin + lb)
+                (local_end >= lb).then(|| origin + lb)
             } else {
                 let mut budget = MemoryBudget::host_default();
                 let rel = self.kernel.earliest_exact_row(input.columns, 0..local_end, lb, self.options, &mut budget)?;
-                (rel != usize::MAX).then(|| input.origin + rel)
+                (rel != usize::MAX).then(|| origin + rel)
             };
             let retain_from = if lb == 0 {
                 row
             } else if !self.kernel.uses_observation_clock(self.options) {
-                row.saturating_sub(lb).max(input.origin)
+                row.saturating_sub(lb).max(origin)
             } else {
-                observation_retain_from(input.columns, input.origin, local_end, lb, self.options.nan_policy)
+                observation_retain_from(input.columns, origin, local_end, lb, self.options.nan_policy)
             };
             return Ok(HistoryNeed { earliest_exact_row, retain_from, first_mark });
         }
 
         Ok(HistoryNeed {
-            earliest_exact_row: (input.origin == 0).then_some(0),
-            retain_from: input.origin,
+            earliest_exact_row: (origin == 0).then_some(0),
+            retain_from: origin,
             first_mark,
         })
     }
@@ -186,107 +251,17 @@ pub(super) enum MavpHistory {
 
 impl MavpHistory {
     pub(super) fn for_lanes(specs: StageSpecs, options: IndicatorOptions, lanes: usize) -> Self {
-        if lanes == specs.len() { return Self::Complete; }
+        if lanes == specs.len() {
+            return Self::Complete;
+        }
         let (_, max, kind) = super::mavp::parameters(specs);
-        if !kind.is_finite() { return Self::DormantRecursive; }
+        if !kind.is_finite() {
+            return Self::DormantRecursive;
+        }
         let lookback = MaStage::from_kind(max, kind).expect("validated MAVP period").lookback();
         match options.window_clock {
             Clock::Observations => Self::FiniteObservations(lookback),
             Clock::Positions => Self::FinitePositions(lookback),
-        }
-    }
-}
-
-/// Whether a generated range advances the observation-clock ATR under Omit.
-#[inline]
-pub(crate) fn range_participates(range: f64) -> bool {
-    !range.is_nan()
-}
-
-/// The raw observation and generated-range clocks of Squeeze containment.
-#[doc(hidden)]
-pub struct SqueezeObservations<'a> {
-    inputs: [&'a volas_core::Column; 3],
-    period: usize,
-}
-
-impl<'a> SqueezeObservations<'a> {
-    pub fn new(inputs: [&'a volas_core::Column; 3], period: usize) -> Self {
-        Self { inputs, period }
-    }
-
-    fn rows(&self, rows: std::ops::Range<usize>) -> impl DoubleEndedIterator<Item = usize> + '_ {
-        rows.filter(|&row| {
-            crate::missing::classify_row(&self.inputs, row, volas_core::NanPolicy::Omit)
-                != crate::missing::KernelRow::Gap
-        })
-    }
-
-    fn range_at(&self, row: usize, previous: usize) -> bool {
-        let [high, low, close] = self.inputs;
-        range_participates(ind::projected_true_range([
-            high.get_f64(row), low.get_f64(row), close.get_f64(previous),
-        ]))
-    }
-
-    /// Upper bound for close observations, prior true ranges and their witnesses.
-    pub fn frontier_limit(period: usize, closes: usize) -> usize {
-        closes.saturating_add(period.saturating_sub(1).saturating_mul(2))
-    }
-
-    /// First position after a prefix that supplies both warm-up clocks.
-    pub fn earliest(&self, rows: std::ops::Range<usize>, closes: usize) -> usize {
-        let need_ranges = closes.saturating_sub(1).max(self.period.saturating_sub(1));
-        let mut previous = None;
-        let mut ranges = 0;
-        for (index, row) in self.rows(rows).enumerate() {
-            if previous.is_some_and(|previous| self.range_at(row, previous)) {
-                ranges += 1;
-            }
-            if index + 1 >= closes && ranges >= need_ranges {
-                return row + 1;
-            }
-            previous = Some(row);
-        }
-        usize::MAX
-    }
-
-    /// Emit a bounded raw-coordinate representation in reverse order.
-    ///
-    /// Keep each participating range together with its immediate close witness.
-    /// A hole inside this range suffix can contain only omitted ranges. Such a
-    /// range has equal infinite high and low and remains omitted for every
-    /// preceding close. This makes the retained raw rows equivalent on replay.
-    pub fn frontier(
-        &self, rows: std::ops::Range<usize>, closes: usize, mut push: impl FnMut(usize),
-    ) {
-        let mut closes = closes;
-        let mut ranges = self.period.saturating_sub(1);
-        let mut newer = None;
-        let mut last = None;
-        let mut keep = |row| {
-            if last != Some(row) {
-                push(row);
-                last = Some(row);
-            }
-        };
-        for row in self.rows(rows).rev() {
-            let mut witness = false;
-            if ranges != 0 {
-                if let Some(newer) = newer.filter(|&newer| self.range_at(newer, row)) {
-                    keep(newer);
-                    ranges -= 1;
-                    witness = true;
-                }
-            }
-            if witness || closes != 0 {
-                keep(row);
-            }
-            closes = closes.saturating_sub(1);
-            if closes == 0 && ranges == 0 {
-                break;
-            }
-            newer = Some(row);
         }
     }
 }

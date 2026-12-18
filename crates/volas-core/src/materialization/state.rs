@@ -1,41 +1,60 @@
 //! Capacity claimed by shared state storage on a budget ledger.
 
 use std::alloc::{alloc, Layout};
-use std::num::NonZeroUsize;
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+
+use volas_numeric::SpillAccount;
 
 use crate::Result;
 
-mod cold;
-pub(super) use cold::Ticket;
-use cold::ColdCredit;
-
 use super::budget::CapSource;
-use super::{reservation_error, AdmittedWorkspace, MemoryBudget};
+use super::{reservation_error, AdmittedWorkspace, MemoryBudget, StateLock};
+
+struct SpillSlot(StateLock<Option<Weak<dyn SpillAccount>>>);
+
+impl SpillSlot {
+    fn new() -> Self {
+        Self(StateLock::new(None))
+    }
+}
+
+impl std::fmt::Debug for SpillSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpillSlot")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CapacityCounters {
+    used: u64,
+    peak: u64,
+    refusal_count: u64,
+}
 
 /// Bytes held in a budget or in one admitted portion of a plan.
 ///
-/// Tracks one unified ledger for `used` (`plan_committed + reservation_committed +
-/// live StateShare bytes`) alongside sub-counters for `plan_committed`
-/// ([`super::BudgetScope`]) and `reservation_committed`
-/// ([`super::MemoryReservation`]). `StateShare` allocations update `used` via RAII
-/// `Credit::drop`.
+/// Tracks `used`, `peak`, and `refusal_count` under a single [`StateLock`]
+/// so concurrent readers never observe torn counters.
 #[derive(Debug)]
 pub(super) struct Capacity {
     limit: u64,
     parent_limit: u128,
     cap_source: CapSource,
     budget_ledger: bool,
-    used: AtomicU64,
-    plan_committed: AtomicU64,
-    reservation_committed: AtomicU64,
+    counters: StateLock<CapacityCounters>,
+    spill: SpillSlot,
 }
 
 impl Capacity {
     pub(super) fn new(
         limit: u64,
-        plan_committed: u64,
+        initial_used: u64,
+        initial_peak: u64,
+        initial_refusals: u64,
         parent_limit: u128,
         cap_source: CapSource,
         budget_ledger: bool,
@@ -45,10 +64,26 @@ impl Capacity {
             parent_limit,
             cap_source,
             budget_ledger,
-            used: AtomicU64::new(plan_committed),
-            plan_committed: AtomicU64::new(plan_committed),
-            reservation_committed: AtomicU64::new(0),
+            counters: StateLock::new(CapacityCounters {
+                used: initial_used,
+                peak: initial_peak.max(initial_used),
+                refusal_count: initial_refusals,
+            }),
+            spill: SpillSlot::new(),
         }
+    }
+
+    pub(super) fn try_cached_spill(
+        &self,
+        make: impl FnOnce() -> Result<Arc<dyn SpillAccount>>,
+    ) -> Result<Arc<dyn SpillAccount>> {
+        let mut slot = self.spill.0.lock();
+        if let Some(account) = slot.as_ref().and_then(Weak::upgrade) {
+            return Ok(account);
+        }
+        let account = make()?;
+        *slot = Some(Arc::downgrade(&account));
+        Ok(account)
     }
 
     pub(super) fn parent_limit(&self) -> u128 {
@@ -74,71 +109,57 @@ impl Capacity {
     }
 
     pub(super) fn used(&self) -> u64 {
-        self.used.load(Ordering::Relaxed)
+        self.counters.lock().used
     }
 
     pub(super) fn remaining(&self) -> u128 {
-        u128::from(self.limit.saturating_sub(self.used()))
+        u128::from(self.limit.saturating_sub(self.counters.lock().used))
     }
 
-    pub(super) fn plan_committed(&self) -> u64 {
-        self.plan_committed.load(Ordering::Relaxed)
+    pub(super) fn snapshot(&self) -> (u64, u64, u64) {
+        let c = *self.counters.lock();
+        (c.used, c.peak, c.refusal_count)
     }
 
-    pub(super) fn state_committed(&self) -> u64 {
-        self.used
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.plan_committed.load(Ordering::Relaxed))
-            .saturating_sub(self.reservation_committed.load(Ordering::Relaxed))
+    pub(super) fn reset_peak(&self) {
+        let mut c = self.counters.lock();
+        c.peak = c.used;
+    }
+
+    pub(super) fn record_refusal(&self) {
+        let mut c = self.counters.lock();
+        c.refusal_count = c.refusal_count.saturating_add(1);
     }
 
     pub(super) fn reserve(&self, peak: u64, retained: u64) -> std::result::Result<(), u64> {
         let peak = peak.max(retained);
-        self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (peak <= self.limit.saturating_sub(used)).then(|| used.saturating_add(retained))
-            })
-            .map(drop)
+        let mut c = self.counters.lock();
+        if peak > self.limit.saturating_sub(c.used) {
+            c.refusal_count = c.refusal_count.saturating_add(1);
+            return Err(c.used);
+        }
+        let high = c.used.saturating_add(peak);
+        if high > c.peak {
+            c.peak = high;
+        }
+        c.used = c.used.saturating_add(retained);
+        Ok(())
     }
 
     pub(super) fn refund(&self, bytes: u64) {
-        self.used.fetch_sub(bytes, Ordering::Relaxed);
-    }
-
-    pub(super) fn reserve_reservation(&self, bytes: u64) -> std::result::Result<(), u64> {
-        self.reserve(bytes, bytes)?;
         if bytes > 0 {
-            self.reservation_committed.fetch_add(bytes, Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
-    pub(super) fn refund_reservation(&self, bytes: u64) {
-        if bytes > 0 {
-            self.reservation_committed.fetch_sub(bytes, Ordering::Relaxed);
-            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            let mut c = self.counters.lock();
+            c.used = c.used.saturating_sub(bytes);
         }
     }
 
-    pub(super) fn reserve_plan(&self, peak: u64, retained: u64) -> std::result::Result<(), u64> {
-        self.reserve(peak, retained)?;
-        if retained > 0 {
-            self.plan_committed.fetch_add(retained, Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
-    pub(super) fn refund_plan(&self, bytes: u64) {
+    pub(super) fn restore(&self, bytes: u64) {
         if bytes > 0 {
-            self.plan_committed.fetch_sub(bytes, Ordering::Relaxed);
-            self.used.fetch_sub(bytes, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn restore_plan(&self, bytes: u64) {
-        if bytes > 0 {
-            self.plan_committed.fetch_add(bytes, Ordering::Relaxed);
-            self.used.fetch_add(bytes, Ordering::Relaxed);
+            let mut c = self.counters.lock();
+            c.used = c.used.saturating_add(bytes);
+            if c.used > c.peak {
+                c.peak = c.used;
+            }
         }
     }
 }
@@ -149,15 +170,16 @@ mod capacity_tests {
 
     #[test]
     fn capacity_reserve_enforces_peak_at_least_retained() {
-        let cap = Capacity::new(100, 0, 100, CapSource::ExplicitCap { cap: 100, host: 100 }, true);
+        let cap = Capacity::new(100, 0, 0, 0, 100, CapSource::ExplicitCap { cap: 100, host: 100 }, true);
         assert!(cap.reserve(50, 200).is_err());
         assert_eq!(cap.used(), 0);
+        assert_eq!(cap.snapshot(), (0, 0, 1));
     }
 
     #[test]
     fn capacity_reserve_saturates_when_used_exceeds_limit() {
-        let cap = Capacity::new(100, 0, 100, CapSource::ExplicitCap { cap: 100, host: 100 }, true);
-        cap.restore_plan(150);
+        let cap = Capacity::new(100, 0, 0, 0, 100, CapSource::ExplicitCap { cap: 100, host: 100 }, true);
+        cap.restore(150);
         assert_eq!(cap.used(), 150);
         assert_eq!(cap.reserve(1, 1), Err(150));
         assert_eq!(cap.used(), 150);
@@ -180,6 +202,7 @@ impl Credit {
         let peak_u128 = u128::from(bytes).saturating_add(resident);
         let Ok(peak) = u64::try_from(peak_u128) else {
             let cap = capacity.get();
+            cap.record_refusal();
             return Err(cap.over_budget_error(count, role, cap.used(), peak_u128));
         };
         capacity
@@ -211,7 +234,7 @@ impl MemoryBudget {
     /// Admit one shared state value directly on the caller's ledger.
     #[doc(hidden)]
     pub fn share_state<T>(&mut self, role: &'static str, resident: u128, value: T) -> Result<StateShare<T>> {
-        self.share_state_bytes(role, resident, 0, value)
+        self.adopt_state(role, resident, 0, value)
     }
 
     /// Adopt an already allocated payload and give its shared owner the
@@ -219,22 +242,7 @@ impl MemoryBudget {
     #[doc(hidden)]
     pub fn adopt_state_vec<T>(&mut self, role: &'static str, values: Vec<T>) -> Result<StateShare<Vec<T>>> {
         let bytes = values.capacity() as u128 * size_of::<T>() as u128;
-        self.share_state_bytes(role, 0, bytes, values)
-    }
-
-    fn share_state_bytes<T>(
-        &mut self, role: &'static str, resident: u128, payload_bytes: u128, value: T,
-    ) -> Result<StateShare<T>> {
-        if self.has_shared_state() {
-            return self.adopt_state(role, resident, payload_bytes, value);
-        }
-        let bytes = payload_bytes.saturating_add(StateShare::<T>::header_bytes(true) as u128);
-        self.check_transient(1, resident.saturating_add(bytes), role)?;
-        let bytes = u64::try_from(bytes).map_err(|_| super::capacity_overflow(role))?;
-        let ticket = Ticket::new();
-        let state = StateShare::try_cold(value, ticket, bytes, role)?;
-        self.set_cold_state(ticket);
-        Ok(state)
+        self.adopt_state(role, 0, bytes, values)
     }
 
     /// Move an existing payload directly onto the caller's state ledger.
@@ -243,7 +251,6 @@ impl MemoryBudget {
         &mut self, role: &'static str, resident: u128, payload_bytes: u128, value: T,
     ) -> Result<StateShare<T>> {
         let bytes = payload_bytes.saturating_add(share_bytes::<T>() as u128);
-        self.check_transient(1, resident.saturating_add(bytes), role)?;
         let bytes = u64::try_from(bytes).map_err(|_| super::capacity_overflow(role))?;
         let capacity = self.state_capacity(role)?;
         let mut budget = Credit::reserve(&capacity, 1, bytes, resident, role)?;
@@ -280,10 +287,11 @@ impl StateCredit {
         bytes: u128,
         workspace: &AdmittedWorkspace,
     ) -> Result<Self> {
-        workspace.check(1, resident.saturating_add(bytes))?;
-        let bytes = u64::try_from(bytes)
-            .map_err(|_| workspace.cap_source().workspace_exhausted(1, role))?;
         let capacity = workspace.state_capacity(role)?;
+        let Ok(bytes) = u64::try_from(bytes) else {
+            capacity.get().record_refusal();
+            return Err(workspace.cap_source().workspace_exhausted(1, role));
+        };
         let credit = Credit::reserve(capacity, 1, bytes, resident, role)?;
         Ok(Self {
             role,
@@ -320,9 +328,8 @@ impl StateWorkspace {
         })?;
         Ok(Self {
             role,
-            capacity: StateShare::try_new(
-                Capacity::new(bytes, 0, parent_limit, cap_source, false),
-                None,
+            capacity: StateShare::try_new_capacity(
+                Capacity::new(bytes, 0, 0, 0, parent_limit, cap_source, false),
                 role,
             )?,
             budget,
@@ -338,7 +345,12 @@ impl StateWorkspace {
         bytes: u128,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        budget.check_transient(1, resident.saturating_add(bytes), role)?;
+        let used = budget.committed();
+        let peak = resident.saturating_add(bytes);
+        if peak > budget.limit().saturating_sub(used) {
+            budget.record_refusal();
+            return Err(budget.over_limit(1, role, used.saturating_add(peak)));
+        }
         let parent_limit = budget.limit();
         let cap_source = budget.cap_source();
         let mut workspace = Self::new(
@@ -412,13 +424,11 @@ impl StateWorkspace {
         bytes: u128,
         resident: u128,
     ) -> Result<StateReservation<'_>> {
-        let peak = bytes.saturating_add(resident);
-        let cap = self.capacity.get();
-        let used = cap.used();
-        if peak > u128::from(cap.limit.saturating_sub(used)) {
-            return Err(cap.over_budget_error(count, self.role, used, peak));
-        }
-        let bytes = bytes as u64;
+        let Ok(bytes) = u64::try_from(bytes) else {
+            let cap = self.capacity.get();
+            cap.record_refusal();
+            return Err(cap.over_budget_error(count, self.role, cap.used(), bytes.saturating_add(resident)));
+        };
         let local = Credit::reserve(&self.capacity, count, bytes, resident, self.role)?;
         let budget = self
             .budget
@@ -481,28 +491,6 @@ impl StateReservation<'_> {
         self.hold(bytes as u64)?;
         self.pending += bytes as u64;
         Ok(())
-    }
-
-    #[doc(hidden)]
-    pub fn alloc_vec<T>(&mut self, count: usize) -> Result<Vec<T>> {
-        let role = self.workspace.role;
-        let layout = Layout::array::<T>(count).map_err(|_| super::capacity_overflow(role))?;
-        let bytes = layout.size();
-        self.allocate(bytes)?;
-        let mut values = Vec::new();
-        let reserve = values.try_reserve_exact(count).map_err(|_| reservation_error(count, role))
-            .and_then(|()| self.allocate(values.capacity() * size_of::<T>() - bytes));
-        if let Err(error) = reserve {
-            self.pending -= bytes as u64;
-            self.unused += bytes as u64;
-            return Err(error);
-        }
-        Ok(values)
-    }
-
-    #[doc(hidden)]
-    pub fn adopt_vec<T>(&mut self, values: &Vec<T>) -> Result<()> {
-        self.allocate(values.capacity().saturating_mul(size_of::<T>()))
     }
 
     #[doc(hidden)]
@@ -570,17 +558,74 @@ pub const fn share_bytes<T>() -> usize {
     Layout::new::<SharedBlock<T>>().size()
 }
 
-struct SharedBlock<T> {
+pub(super) struct SharedBlock<T> {
     refs: AtomicUsize,
     value: T,
     charge: Option<StateCharge>,
 }
 
-/// One allocation carries the first share and its independently tracked credit.
-#[repr(C)]
-struct ColdBlock<T> {
-    credit: ColdCredit,
-    state: SharedBlock<T>,
+const CAPACITY_SLAB_LEN: usize = 64;
+
+struct CapacitySlab {
+    in_use: AtomicU64,
+    slots: [UnsafeCell<MaybeUninit<SharedBlock<Capacity>>>; CAPACITY_SLAB_LEN],
+}
+
+// SAFETY: each slot is exclusively owned by the thread that claims its bit in
+// `in_use` (Acquire) until the last `StateShare<Capacity>` drops and clears it (Release).
+unsafe impl Sync for CapacitySlab {}
+
+static CAPACITY_SLAB: CapacitySlab = CapacitySlab {
+    in_use: AtomicU64::new(0),
+    slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; CAPACITY_SLAB_LEN],
+};
+
+#[inline]
+fn capacity_slab_index(addr: usize) -> Option<usize> {
+    let stride = size_of::<UnsafeCell<MaybeUninit<SharedBlock<Capacity>>>>();
+    let base = CAPACITY_SLAB.slots.as_ptr().addr();
+    let end = base + CAPACITY_SLAB_LEN * stride;
+    if addr >= base && addr < end {
+        Some((addr - base) / stride)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn release_capacity_slab_slot(idx: usize) {
+    CAPACITY_SLAB.in_use.fetch_and(!(1u64 << idx), Ordering::Release);
+}
+
+impl StateShare<Capacity> {
+    pub(super) fn try_new_capacity(value: Capacity, role: &'static str) -> Result<Self> {
+        let mut mask = CAPACITY_SLAB.in_use.load(Ordering::Relaxed);
+        while mask != u64::MAX {
+            let idx = (!mask).trailing_zeros() as usize;
+            let bit = 1u64 << idx;
+            match CAPACITY_SLAB.in_use.compare_exchange_weak(
+                mask,
+                mask | bit,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let slot = CAPACITY_SLAB.slots[idx].get();
+                    // SAFETY: we exclusively own `slot` via its claimed bit in `in_use`.
+                    let block_ptr = unsafe {
+                        (*slot).write(SharedBlock {
+                            refs: AtomicUsize::new(1),
+                            value,
+                            charge: None,
+                        }) as *mut SharedBlock<Capacity>
+                    };
+                    return Ok(Self(NonNull::new(block_ptr).expect("static slab slot is non-null")));
+                }
+                Err(current) => mask = current,
+            }
+        }
+        Self::try_new(value, None, role)
+    }
 }
 
 #[cfg(any(test, volas_test_work))]
@@ -629,9 +674,6 @@ unsafe impl<T: Send + Sync> Send for StateShare<T> {}
 // SAFETY: all mutation of T requires exclusive ownership of the allocation.
 unsafe impl<T: Send + Sync> Sync for StateShare<T> {}
 
-// SharedBlock alignment leaves one low address bit for the cold allocation.
-const COLD: usize = 1;
-
 impl<T> StateShare<T> {
     #[doc(hidden)]
     pub fn try_new(value: T, charge: Option<StateCharge>, role: &'static str) -> Result<Self> {
@@ -646,54 +688,14 @@ impl<T> StateShare<T> {
         Ok(Self(NonNull::from(Box::leak(block))))
     }
 
-    /// Layout used when the first shared state carries the cold credit.
-    #[doc(hidden)]
-    pub const fn cold_allocation_layout() -> Layout {
-        Layout::new::<ColdBlock<T>>()
-    }
-
-    const fn header_bytes(cold: bool) -> usize {
-        if cold { Self::cold_allocation_layout().size() } else { share_bytes::<T>() }
-    }
-
-    /// Heap capacity of this share's owner, including a cold credit if present.
+    /// Heap capacity of this share's owner.
     #[doc(hidden)]
     pub fn allocated_header_bytes(&self) -> usize {
-        Self::header_bytes(self.0.addr().get() & COLD != 0)
-    }
-
-    fn try_cold(value: T, ticket: Ticket, bytes: u64, role: &'static str) -> Result<Self> {
-        let block = try_box(ColdBlock {
-            credit: ColdCredit::new(ticket, bytes),
-            state: SharedBlock { refs: AtomicUsize::new(1), value, charge: None },
-        }, role)?;
-        let block = Box::into_raw(block);
-        // SAFETY: The registered credit stays at this address until the last
-        // reference releases the block. Both fields have been initialized.
-        unsafe {
-            ColdCredit::register(NonNull::new_unchecked(&raw mut (*block).credit));
-            let state = NonNull::new_unchecked(&raw mut (*block).state);
-            Ok(Self(state.map_addr(|address| address | NonZeroUsize::MIN)))
-        }
+        share_bytes::<T>()
     }
 
     fn block(&self) -> NonNull<SharedBlock<T>> {
-        self.0.map_addr(|address| NonZeroUsize::new(address.get() & !COLD).expect("block address"))
-    }
-
-    fn cold_block(&self) -> Option<NonNull<ColdBlock<T>>> {
-        if self.0.addr().get() & COLD == 0 {
-            return None;
-        }
-        // SAFETY: The tag identifies the state field in a live ColdBlock<T>.
-        Some(unsafe {
-            self.block().cast::<u8>().sub(std::mem::offset_of!(ColdBlock<T>, state)).cast()
-        })
-    }
-
-    pub(super) fn cold_ticket(&self) -> Option<Ticket> {
-        // SAFETY: This share keeps the block alive.
-        self.cold_block().map(|block| unsafe { block.as_ref().credit.ticket() })
+        self.0
     }
 
     fn charge(&self) -> Option<&StateCharge> {
@@ -702,10 +704,6 @@ impl<T> StateShare<T> {
     }
 
     pub(super) fn charged_bytes_on(&self, capacity: &StateShare<Capacity>) -> u128 {
-        if let Some(block) = self.cold_block() {
-            // SAFETY: The share keeps the block alive during the credit lookup.
-            return u128::from(unsafe { block.as_ref().credit.charged_bytes_on(capacity) });
-        }
         self.charge()
             .and_then(|charge| charge._budget.as_ref())
             .filter(|credit| credit.capacity.identity() == capacity.identity())
@@ -720,10 +718,6 @@ impl<T> StateShare<T> {
         if unsafe { self.block().as_ref().refs.load(Ordering::Acquire) } == 1 {
             return false;
         }
-        if let Some(cold) = self.cold_block() {
-            // SAFETY: The cold credit remains live as long as this handle.
-            return unsafe { cold.as_ref().credit.has_budget_credit() };
-        }
         self.charge().and_then(|charge| charge._budget.as_ref()).is_some_and(|credit| credit.bytes != 0)
     }
 
@@ -736,17 +730,15 @@ impl<T> StateShare<T> {
                 return Err(self);
             }
             let ptr = self.block().as_ptr();
-            let cold = self.cold_block();
             #[cfg(any(test, volas_test_work))]
             self.observe_release();
             std::mem::forget(self);
-            let SharedBlock { value, .. } = if let Some(block) = cold {
-                block.as_ref().credit.ticket().detach();
-                let ColdBlock { state, .. } = *Box::from_raw(block.as_ptr());
-                state
-            } else {
-                *Box::from_raw(ptr)
-            };
+            if let Some(slot) = capacity_slab_index(ptr.addr()) {
+                let SharedBlock { value, .. } = std::ptr::read(ptr);
+                release_capacity_slab_slot(slot);
+                return Ok(value);
+            }
+            let SharedBlock { value, .. } = *Box::from_raw(ptr);
             Ok(value)
         }
     }
@@ -787,6 +779,32 @@ impl<T> StateShare<T> {
     pub fn identity(&self) -> usize {
         self.block().as_ptr().addr()
     }
+
+    #[inline]
+    pub(super) fn into_raw(self) -> *mut SharedBlock<T> {
+        let ptr = self.0.as_ptr();
+        std::mem::forget(self);
+        ptr
+    }
+
+    #[inline]
+    pub(super) unsafe fn from_raw(ptr: *mut SharedBlock<T>) -> Self {
+        Self(NonNull::new_unchecked(ptr))
+    }
+
+    #[inline]
+    pub(super) unsafe fn borrow_raw<'a>(ptr: *const SharedBlock<T>) -> &'a T {
+        &(*ptr).value
+    }
+
+    #[inline]
+    pub(super) unsafe fn clone_raw(ptr: *mut SharedBlock<T>) -> Self {
+        let old = (*ptr).refs.fetch_add(1, Ordering::Relaxed);
+        if old > isize::MAX as usize {
+            std::process::abort();
+        }
+        Self(NonNull::new_unchecked(ptr))
+    }
 }
 
 impl<T> std::ops::Deref for StateShare<T> {
@@ -818,9 +836,9 @@ impl<T> Drop for StateShare<T> {
                 fence(Ordering::Acquire);
                 #[cfg(any(test, volas_test_work))]
                 self.observe_release();
-                if let Some(cold) = self.cold_block() {
-                    cold.as_ref().credit.ticket().detach();
-                    drop(Box::from_raw(cold.as_ptr()));
+                if let Some(slot) = capacity_slab_index(block.as_ptr().addr()) {
+                    std::ptr::drop_in_place(block.as_ptr());
+                    release_capacity_slab_slot(slot);
                 } else {
                     drop(Box::from_raw(block.as_ptr()));
                 }

@@ -25,6 +25,15 @@ struct Usage {
     limit: u128,
     live: u128,
     peak: u128,
+    refusals: u64,
+}
+
+/// Snapshot of live, peak, and refused allocations on a [`SpillBudget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpillReport {
+    pub live_bytes: u128,
+    pub peak_bytes: u128,
+    pub refusal_count: u64,
 }
 
 impl std::fmt::Debug for SpillBudget {
@@ -65,7 +74,11 @@ pub(crate) static INLINE_ONLY: SpillBudget = SpillBudget::new(0);
 
 impl SpillBudget {
     pub const fn new(bytes: u128) -> Self {
-        Self { account: None, locked: AtomicBool::new(false), usage: UnsafeCell::new(Usage { limit: bytes, live: 0, peak: 0 }) }
+        Self {
+            account: None,
+            locked: AtomicBool::new(false),
+            usage: UnsafeCell::new(Usage { limit: bytes, live: 0, peak: 0, refusals: 0 }),
+        }
     }
 
     pub fn with_account(account: std::sync::Arc<dyn SpillAccount>) -> Self {
@@ -91,17 +104,14 @@ impl SpillBudget {
         update(unsafe { &mut *self.usage.get() })
     }
 
-    #[doc(hidden)]
-    pub fn live_bytes(&self) -> u128 {
-        self.with_usage(|usage| usage.live)
+    pub fn report(&self) -> SpillReport {
+        self.with_usage(|usage| SpillReport {
+            live_bytes: usage.live,
+            peak_bytes: usage.peak,
+            refusal_count: usage.refusals,
+        })
     }
 
-    #[doc(hidden)]
-    pub fn peak_bytes(&self) -> u128 {
-        self.with_usage(|usage| usage.peak)
-    }
-
-    #[doc(hidden)]
     pub fn reset_peak(&self) {
         self.with_usage(|usage| usage.peak = usage.live);
     }
@@ -114,10 +124,18 @@ impl SpillBudget {
     pub(crate) fn charge(&self, bytes: u128) -> Result<(), SpillExhausted> {
         if bytes == 0 { return Ok(()); }
         if let Some(account) = &self.account {
-            account.try_acquire(bytes)?;
+            if let Err(err) = account.try_acquire(bytes) {
+                self.with_usage(|usage| {
+                    usage.refusals = usage.refusals.saturating_add(1);
+                });
+                return Err(err);
+            }
         }
         let result = self.with_usage(|usage| {
-            let live = usage.live.checked_add(bytes).filter(|&live| live <= usage.limit).ok_or(SpillExhausted)?;
+            let Some(live) = usage.live.checked_add(bytes).filter(|&live| live <= usage.limit) else {
+                usage.refusals = usage.refusals.saturating_add(1);
+                return Err(SpillExhausted);
+            };
             usage.live = live;
             usage.peak = usage.peak.max(live);
             Ok(())

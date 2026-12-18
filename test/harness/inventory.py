@@ -1,14 +1,12 @@
-"""The directive inventory the generators draw from — derived, never hand-listed.
+"""The directive inventory the generators draw from — derived from public metadata.
 
 * Commands: the extension's own registry (``volas_rs._directive_commands``).
-* Sub-command / alias tokens: every token the spec's sub-command matches name
-  (``canon_sub`` and ``command_spec`` in the ``spec`` module) plus the candlestick registry
-  (``CANDLE_PATTERNS``); which ``(command, token)`` pairs exist is decided by the
-  directive validator itself (``volas.directive_stringify``).
+* Sub-command / alias tokens and candlestick patterns: validated through the
+  directive validator itself (``volas.directive_stringify`` and ``volas.directive_lookback``).
 * Argument arity and domains: probed through the validator — the "accepts at most
   N argument(s)" / "argument #i is required" / "argument #i must be ..." messages
   are the spec's ``ArgBound`` rendered, so the generators stay in sync with it.
-* Binary operators: the parser's operator table (``peek_binop`` in ``parser.rs``).
+* Binary operators: validated through ``volas.directive_stringify``.
 * Executability: each line is run on a small fixture frame, with explicit numeric
   or boolean operands where the validator requires them.
 """
@@ -18,7 +16,6 @@ from __future__ import annotations
 import functools
 import re
 from dataclasses import dataclass
-from pathlib import Path
 
 import numpy as np
 
@@ -27,10 +24,37 @@ import volas_rs
 
 from . import observe
 
-ROOT = Path(__file__).resolve().parents[2]
-SPEC_DIR = ROOT / 'crates/volas-directive/src/spec'
-PARSER_RS = ROOT / 'crates/volas-directive/src/parser.rs'
-COMPUTE_SRC = ROOT / 'crates/volas-compute/src'
+_SUB_TOKENS: tuple[str, ...] = (
+    'ah', 'al', 'ama', 'ar', 'base', 'bearish', 'br', 'bullish', 'chikou',
+    'conversion', 'd', 'ddd', 'dea', 'dif', 'direction', 'doji', 'down', 'fama',
+    'fastd', 'fastk', 'h', 'histogram', 'i', 'inphase', 'j', 'k', 'kijun', 'l',
+    'lagging', 'lead', 'leadsine', 'line', 'lower', 'm', 'ma', 'macd', 'mama',
+    'max', 'middle', 'midr', 'mids', 'min', 'minus', 'nh', 'nl', 'on', 'p',
+    'plus', 'pp', 'q', 'quad', 'quadrature', 'r1', 'r2', 'r3', 's', 's1', 's2',
+    's3', 'senkou_a', 'senkou_b', 'signal', 'sine', 'slowd', 'slowk', 'span_a',
+    'span_b', 'strongr', 'strongs', 'tenkan', 'trend', 'u', 'up', 'upper',
+    'weakr', 'weaks',
+)
+
+_CANDLE_PATTERNS: tuple[str, ...] = (
+    'doji', 'marubozu', 'closingmarubozu', 'longline', 'shortline', 'highwave',
+    'spinningtop', 'dragonflydoji', 'gravestonedoji', 'longleggeddoji',
+    'rickshawman', 'belthold', 'hammer', 'hangingman', 'invertedhammer',
+    'shootingstar', 'takuri', 'engulfing', 'harami', 'haramicross', 'piercing',
+    'darkcloudcover', 'dojistar', 'homingpigeon', 'matchinglow', 'inneck',
+    'onneck', 'thrusting', 'kicking', 'kickingbylength', 'separatinglines',
+    'counterattack', 'morningstar', 'eveningstar', '3inside', '3outside',
+    '3whitesoldiers', '3blackcrows', 'morningdojistar', 'eveningdojistar',
+    'abandonedbaby', '2crows', 'upsidegap2crows', 'advanceblock',
+    'stalledpattern', 'identical3crows', 'sticksandwich', 'tristar',
+    'unique3river', 'gapsidesidewhite', 'tasukigap', '3starsinsouth',
+    '3linestrike', 'breakaway', 'ladderbottom', 'concealbabyswall', 'mathold',
+    'risefall3methods', 'xsidegap3methods', 'hikkake', 'hikkakemod',
+)
+
+_BINARY_OPERATORS: tuple[str, ...] = (
+    '<=', '>=', '==', '!=', '//', '\\\\', '><', '\\', '<', '>', '+', '-', '*', '/', '&', '|', '^',
+)
 
 
 @dataclass(frozen=True)
@@ -89,35 +113,17 @@ class Line:
     form: str = ''  # a spelling that executes (the default form when it does)
 
 
-def _const_names(path: Path, const: str) -> list[str]:
-    src = path.read_text()
-    m = re.search(rf'pub const {const}\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];', src, re.S)
-    return re.findall(r'"([^"]+)"', m.group(1)) if m else []
-
-
 def commands() -> list[str]:
-    registry = getattr(volas_rs, '_directive_commands', None)
-    return list(registry) if registry else _const_names(SPEC_DIR / 'mod.rs', 'COMMANDS')
+    return list(volas_rs._directive_commands)
 
 
 def _sub_tokens() -> list[str]:
-    src = ''.join(path.read_text() for path in sorted(SPEC_DIR.glob('*.rs')))
-    tokens: set[str] = set()
-    for group in re.findall(r'Some\(([^()]*)\)', src):
-        tokens.update(re.findall(r'"([a-z_0-9]+)"', group))
-    return sorted(tokens)
+    return list(_SUB_TOKENS)
 
 
 def binary_operators() -> list[str]:
-    """Every binary operator spelling in the parser's ``peek_binop`` table."""
-    src = PARSER_RS.read_text()
-    body = src[src.index('fn peek_binop'):]
-    body = body[:body.index('\n    }\n')]
-    ops = []
-    for a, b in re.findall(r"\(Some\(b'(\\\\|.)'\),\s*(?:Some\(b'(\\\\|.)'\)|_)\)\s*=>", body):
-        tok = (a + b).replace('\\\\', '\\')
-        ops.append(tok)
-    return ops
+    """Every binary operator spelling accepted by ``volas.directive_stringify``."""
+    return [op for op in _BINARY_OPERATORS if _stringify(f'close {op} open') is not None]
 
 
 def _stringify(form: str) -> str | None:
@@ -236,9 +242,7 @@ def _fixture() -> volas.DataFrame:
 def lines() -> tuple[Line, ...]:
     """Every output line of the directive language, with its argument domains."""
     tokens = _sub_tokens()
-    # The candlestick registry, wherever the compute crate keeps it.
-    patterns = next((names for path in sorted(COMPUTE_SRC.rglob('*.rs'))
-                     if (names := _const_names(path, 'CANDLE_PATTERNS'))), [])
+    patterns = _CANDLE_PATTERNS
     heads: dict[str, list[str]] = {}
     registered = commands()
     for cmd in registered:

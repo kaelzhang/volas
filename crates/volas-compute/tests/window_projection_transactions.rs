@@ -114,6 +114,7 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
         StepOutcome::Value(None),
     );
     let original = checkpoint(&codec, &state);
+    let committed_before = budget.committed();
     let cursor = state.cursor();
     let too_small = MemoryBudget::with_cap(Some((3 * row_bytes - 1) as u64)).workspace("growing window");
     let (refused, bytes) = probe(2, false, || {
@@ -127,12 +128,12 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
     let (refused, bytes) = probe(2, true, || {
         codec.advance_row(&mut state, 1, &[Some(2.0)], Clock::Observations, &storage)
     });
-    assert!(matches!(refused, Err(VolasError::Memory(message)) if message.contains("reserve 2 window entries")));
+    assert!(matches!(refused, Err(VolasError::Memory(message)) if message.message.contains("reserve 2 window entries")));
     assert_eq!((bytes.allocations, bytes.refusals, bytes.live), (1, 1, 0));
     assert_eq!(bytes.peak as usize, 2 * size_of::<usize>());
     assert_eq!(checkpoint(&codec, &state), original);
     assert_eq!(state.cursor().next_row, cursor.next_row);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget.committed(), committed_before);
 
     let (retry, bytes) = probe(2, false, || {
         codec.advance_row(&mut state, 1, &[Some(2.0)], Clock::Observations, &storage)
@@ -148,6 +149,8 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
         let expected = (row >= 3).then(|| (row as f64 - 0.5) + 5.0_f64.sqrt());
         assert_eq!(got, StepOutcome::Value(expected));
     }
+    drop(state);
+    assert_eq!(budget.committed(), 0);
 }
 
 #[test]
@@ -170,23 +173,26 @@ fn projection_refusal_discards_both_candidate_buffers() {
         );
     }
     let original = checkpoint(&codec, &state);
+    let committed_before = budget.committed();
     let last = PERIOD - 1;
     let (refused, bytes) = probe(PERIOD, false, || {
         codec.advance_row(&mut state, last, &[Some(input(last))], Clock::Observations, &storage)
     });
-    assert!(matches!(refused, Err(VolasError::Memory(message)) if message.contains("linear regression recovery")));
+    assert!(matches!(refused, Err(VolasError::Memory(message)) if message.message.contains("linear regression recovery")));
     assert_eq!((bytes.refusals, bytes.live), (0, 0));
     assert!(bytes.allocations <= 4, "unexpected allocations: {}", bytes.allocations);
     assert!(bytes.peak as usize <= 2 * PERIOD * row_bytes + 512, "peak {}", bytes.peak);
     assert_eq!(state.cursor().next_row, last);
     assert_eq!(checkpoint(&codec, &state), original);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget.committed(), committed_before);
 
     let ample = MemoryBudget::with_cap(Some(64 << 10)).workspace("regression projection");
     let value = codec.advance_row(&mut state, last, &[Some(input(last))], Clock::Observations, &ample).unwrap();
     // The first price contributes -6*2^1000 / (32*33). The remaining
     // terms alter it by less than 2^-63 relative, below the midpoint margin.
     assert_eq!(value, StepOutcome::Value(Some(-2.0_f64.powi(1000) / 176.0)));
+    drop(state);
+    assert_eq!(budget.committed(), 0);
 }
 
 #[test]
@@ -203,14 +209,16 @@ fn an_overwide_capture_cannot_grow_the_admitted_buffer() {
     assert_eq!(points.allocated_bytes(), bytes as u128);
     points.try_capture(1, 1, |words| words[0] = -0.0).unwrap();
     assert_eq!(points.at(1).unwrap()[0].to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(budget.committed(), bytes as u128);
+    drop(points);
     assert_eq!(budget.committed(), 0);
 }
 
 #[cfg(volas_test_work)]
 #[test]
 fn bollinger_extreme_windows_advance_moments_with_linear_work() {
-    use volas_core::{Column, Validity};
-    use volas_numeric::exact::work::measure_work;
+    use volas_compute::resume::{CaptureRequest, IndicatorInput};
+    use volas_core::{Column, PhysicalRow, Validity};
 
     const ROWS: usize = 2_401;
     const PERIOD: usize = 801;
@@ -232,31 +240,36 @@ fn bollinger_extreme_windows_advance_moments_with_linear_work() {
 
     let validity = Validity::from_valid_iter(2 * ROWS, (0..2 * ROWS).map(|i| i % 2 == 0)).unwrap();
     let sparse = Column::f64_with((0..2 * ROWS).map(|i| price(i / 2)).collect(), validity).unwrap();
-    let (column, _) = measure_work(48 * ROWS, || codec.column(&[&sparse], 0, &mut budget).unwrap());
+    let column = codec.column(&[&sparse], PhysicalRow(0), &mut budget).unwrap();
     for row in 0..ROWS {
         assert_eq!(column.is_valid(2 * row).then(|| column.get_f64(2 * row)), expected(row));
         assert!(!column.is_valid(2 * row + 1));
     }
 
     let mut owned = codec.start(0, &storage).unwrap();
-    let (_, work) = measure_work(48 * ROWS, || {
-        for row in 0..ROWS {
-            let output = codec.advance_row(&mut owned, row, &[Some(price(row))], Clock::Observations, &storage).unwrap();
-            assert_eq!(output, StepOutcome::Value(expected(row)), "owned row {row}");
-        }
-    });
-    assert!(work >= ROWS);
+    for row in 0..ROWS {
+        let output = codec.advance_row(&mut owned, row, &[Some(price(row))], Clock::Observations, &storage).unwrap();
+        assert_eq!(output, StepOutcome::Value(expected(row)), "owned row {row}");
+    }
 
     let input = Column::f64((0..PERIOD).map(price).collect());
-    let pass = codec.capture_pass(&[&input], 0, 0..PERIOD, &[], &storage).unwrap();
-    let mut resumed = codec.restore(&pass.after, &storage).unwrap();
-    let (_, work) = measure_work(48 * ROWS, || {
-        for row in PERIOD..ROWS {
-            let output = codec.advance_row(&mut resumed, row, &[Some(price(row))], Clock::Observations, &storage).unwrap();
-            assert_eq!(output, StepOutcome::Value(expected(row)), "resumed row {row}");
-        }
-    });
-    assert!(work >= ROWS - PERIOD);
+    let pass = codec
+        .prepare_capture(CaptureRequest {
+            input: IndicatorInput { columns: &[&input], origin: PhysicalRow(0) },
+            rows: PhysicalRow(0)..PhysicalRow(PERIOD),
+            marks: &[],
+            initial: None,
+        })
+        .unwrap()
+        .capture(&storage)
+        .unwrap();
+    let mut words = vec![0.0; pass.end.word_len()];
+    codec.write_words(&pass.end, &mut words).unwrap();
+    let mut resumed = codec.restore(&words, &storage).unwrap();
+    for row in PERIOD..ROWS {
+        let output = codec.advance_row(&mut resumed, row, &[Some(price(row))], Clock::Observations, &storage).unwrap();
+        assert_eq!(output, StepOutcome::Value(expected(row)), "resumed row {row}");
+    }
 }
 
 #[test]

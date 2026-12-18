@@ -7,7 +7,8 @@ use volas_core::{BinOp, CmpOp, Column, DType};
 
 #[test]
 fn group_records_budget_includes_the_live_table_and_both_record_allocations() {
-    use volas_core::{hashmap_table_bytes, MemoryBudget, VolasError};
+    use volas_core::materialization::hashmap_table_bytes;
+    use volas_core::{MemoryBudget, VolasError};
 
     let rows = 5_000;
     let source = Column::i32((0..rows as i32).rev().collect());

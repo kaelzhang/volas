@@ -1,7 +1,5 @@
 //! Exact sums over a retained FIFO, with resumable numeric state.
 
-#[cfg(test)]
-mod codec;
 mod indexed;
 mod sparse;
 #[cfg(test)]
@@ -12,9 +10,9 @@ pub use indexed::SlidingWideSums;
 use std::mem::size_of;
 
 use crate::wide::{Wide, WideExpansion, compact_mean, compress_words, divide_partials, grow_wide_prefix};
-use crate::{SpillBudget, SpillExhausted};
+use crate::{SpillBudget, SpillExhausted, SpillVec};
 
-use super::{charge, shifted::NonFinite};
+use super::shifted::NonFinite;
 use sparse::{SparseSum, EXPONENT_MARGIN};
 
 const COMPACT_TERMS: usize = 64;
@@ -93,15 +91,15 @@ struct Cursor {
 
 /// Exact finite expansion of a rolling window and its removable IEEE values.
 /// The queue stores wide values directly, including NaN payloads and signed zeros.
-pub struct SlidingWideSum {
+pub struct SlidingWideSum<'a> {
     window: usize,
-    values: Vec<Wide>,
+    values: SpillVec<'a, Wide>,
     cursor: Cursor,
-    sum: Vec<Wide>,
-    sparse: SparseSum,
+    sum: SpillVec<'a, Wide>,
+    sparse: SparseSum<'a>,
 }
 
-impl SlidingWideSum {
+impl<'a> SlidingWideSum<'a> {
     /// Maximum additional heap storage, including a sparse update's temporary
     /// nodes. Undo records have fixed inline size and are priced separately.
     pub fn max_storage(window: usize) -> Option<usize> {
@@ -118,10 +116,10 @@ impl SlidingWideSum {
             .checked_add(COMPACT_BYTES)
     }
 
-    /// Reserve storage under a caller-supplied heap-byte limit. A limit of
-    /// `max_storage(window)` covers every admitted input. Smaller reservations
+    /// Reserve storage under a caller-supplied heap-byte limit and [`SpillBudget`].
+    /// A limit of `max_storage(window)` covers every admitted input. Smaller reservations
     /// can refuse wide advances before updating the FIFO or its active sum.
-    pub fn try_new(window: usize, storage: usize) -> Result<Self, WideWindowError> {
+    pub fn try_new(window: usize, storage: usize, budget: &'a SpillBudget) -> Result<Self, WideWindowError> {
         if window == 0 || window as u64 > MAX_COUNT {
             return Err(WideWindowError::Invalid);
         }
@@ -135,14 +133,9 @@ impl SlidingWideSum {
         if sparse_bytes > isize::MAX as usize {
             return Err(WideWindowError::Capacity);
         }
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(window)
-            .map_err(|_| WideWindowError::Allocation(window))?;
-        let mut sum = Vec::new();
-        sum.try_reserve_exact(WORK_TERMS).map_err(|_| WideWindowError::Allocation(WORK_TERMS))?;
-        let mut sparse = SparseSum::default();
-        sparse.try_reserve_bytes(sparse_bytes).map_err(|_| WideWindowError::Allocation(sparse_bytes))?;
+        let values = SpillVec::try_with_capacity(window, budget)?;
+        let sum = SpillVec::try_with_capacity(WORK_TERMS, budget)?;
+        let sparse = SparseSum::try_with_bytes(sparse_bytes, budget)?;
         Ok(Self {
             window,
             values,
@@ -183,18 +176,17 @@ impl SlidingWideSum {
             if let Some(entry) = self.values.get_mut(slot) {
                 *entry = value;
             } else {
-                self.values.push(value);
+                self.values.push_reserved(value);
             }
             self.cursor.len += 1;
         }
         self.cursor.counts.add(value);
         self.add_finite(value);
-        charge(1);
     }
 
     #[cold]
     fn promote(&mut self) -> Result<(), WideWindowError> {
-        for &term in &self.sum {
+        for &term in self.sum.as_slice() {
             if let Err(error) = self.sparse.prepare().map_err(WideWindowError::from) {
                 self.sparse.discard_promotion();
                 return Err(error);
@@ -237,7 +229,7 @@ impl SlidingWideSum {
             self.sum.truncate(len);
             if !tail.is_zero() {
                 assert!(self.sum.len() < self.sum.capacity(), "reserved compact expansion capacity");
-                self.sum.push(tail);
+                self.sum.push_reserved(tail);
             }
             debug_assert!(self.sum.len() <= COMPACT_TERMS);
         }

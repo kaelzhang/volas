@@ -16,7 +16,6 @@ def test_raw_column_declaration_has_zero_lookback_and_survives_compaction(column
         assert frame.exec(column).tolist() == [float(value)]
         assert frame[column].to_list() == [float(value)]
         assert frame.ready
-    assert frame._physical_height < 4
 
 
 

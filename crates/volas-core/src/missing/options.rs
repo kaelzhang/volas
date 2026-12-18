@@ -13,14 +13,13 @@ pub enum NanPolicy {
 
 impl NanPolicy {
     /// Parse a user-facing `nan_policy` string (`"propagate"`, `"omit"`, or `"raise"`).
-    #[doc(hidden)]
-    pub fn parse(value: &str) -> crate::Result<Self> {
-        match value {
+    pub fn from_name(name: &str) -> crate::Result<Self> {
+        match name {
             "propagate" => Ok(Self::Propagate),
             "omit" => Ok(Self::Omit),
             "raise" => Ok(Self::Raise),
             _ => Err(crate::VolasError::Value(format!(
-                "nan_policy must be 'propagate', 'omit' or 'raise', got {value:?}"
+                "nan_policy must be 'propagate', 'omit' or 'raise', got {name:?}"
             ))),
         }
     }

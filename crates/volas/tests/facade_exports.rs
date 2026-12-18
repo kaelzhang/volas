@@ -43,7 +43,7 @@ fn facade_reexports_all_signature_types() {
         name::<volas::IndicatorOptions>(),
         name::<volas::InputFact>(),
         name::<volas::IntBound>(),
-        name::<volas::IoFailure>(),
+        name::<volas::IoError>(),
         name::<volas::Label>(),
         name::<volas::MembershipInput<'static>>(),
         name::<volas::MembershipValue<'static>>(),
@@ -92,7 +92,7 @@ fn facade_reexports_all_signature_types() {
         name::<volas::directive::ServiceError>(),
         // Time types reachable through volas::time
         name::<volas::time::AggSpec>(),
-        name::<volas::time::CombineOp>(),
+        name::<volas::CombineOp>(),
         name::<volas::time::Cumulator>(),
         name::<volas::time::FoldOutcome>(),
         name::<volas::time::FormingBar>(),
@@ -100,7 +100,7 @@ fn facade_reexports_all_signature_types() {
         name::<volas::time::FormingTransition<'static, 'static>>(),
         name::<volas::time::Span>(),
         name::<volas::time::TimeError>(),
-        name::<volas::time::TimeFrame>(),
+        name::<volas::TimeFrame>(),
         // Compute types reachable through volas::compute
         name::<volas::compute::indicators::BollLine>(),
         name::<volas::compute::indicators::CdpLine>(),

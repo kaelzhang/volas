@@ -110,7 +110,8 @@ fn wide_ring_retires_extreme_terms_without_growing_the_expansion() {
     use crate::window::SlidingWideSum;
 
     const N: usize = 10_002;
-    let mut ring = SlidingWideSum::try_new(6, SlidingWideSum::compact_storage(6).unwrap()).unwrap();
+    let budget = crate::SpillBudget::new(1 << 20);
+    let mut ring = SlidingWideSum::try_new(6, SlidingWideSum::compact_storage(6).unwrap(), &budget).unwrap();
     for i in 0..N {
         let value = match i % 3 {
             0 => 1e308,
@@ -129,7 +130,8 @@ fn wide_ring_retires_extreme_terms_without_growing_the_expansion() {
 fn wide_ring_keeps_special_values_only_while_they_are_present() {
     use crate::window::SlidingWideSum;
 
-    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::compact_storage(2).unwrap()).unwrap();
+    let budget = crate::SpillBudget::new(1 << 20);
+    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::compact_storage(2).unwrap(), &budget).unwrap();
     let values = [f64::INFINITY, f64::NEG_INFINITY, 1.0, 3.0];
     for (i, &expected) in [f64::INFINITY, f64::NAN, f64::NEG_INFINITY, 2.0].iter().enumerate() {
         ring.try_step(i, |j| crate::wide::Wide::of(values[j])).unwrap();
@@ -173,7 +175,8 @@ fn wide_ring_reads_a_requested_row_only_on_its_first_step() {
     use crate::wide::Wide;
     use crate::window::SlidingWideSum;
 
-    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::compact_storage(2).unwrap()).unwrap();
+    let budget = crate::SpillBudget::new(1 << 20);
+    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::compact_storage(2).unwrap(), &budget).unwrap();
     ring.try_step(1, |i| Wide::of(if i == 0 { 1.0 } else { 3.0 })).unwrap();
     ring.try_step(1, |_| panic!("already loaded")).unwrap();
     assert_eq!(ring.mean().value().to_bits(), 2.0_f64.to_bits());
@@ -184,7 +187,8 @@ fn wide_ring_keeps_negative_zero_until_a_positive_zero_enters() {
     use crate::wide::Wide;
     use crate::window::SlidingWideSum;
 
-    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::compact_storage(2).unwrap()).unwrap();
+    let budget = crate::SpillBudget::new(1 << 20);
+    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::compact_storage(2).unwrap(), &budget).unwrap();
     ring.try_push(Wide::of(-0.0)).unwrap();
     ring.try_push(Wide::of(-0.0)).unwrap();
     assert_eq!(ring.total().value().to_bits(), (-0.0_f64).to_bits());

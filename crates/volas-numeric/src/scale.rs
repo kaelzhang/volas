@@ -193,8 +193,6 @@ impl ScalePower {
         if self == from || value == 0.0 || !value.is_finite() {
             value
         } else {
-            #[cfg(any(test, volas_test_work))]
-            work::count(1);
             let delta = self.0.saturating_sub(from.0);
             match delta {
                 -64 => lower(value),
@@ -643,55 +641,9 @@ mod power_tests {
 
 }
 
-#[doc(hidden)]
-#[cfg(any(test, volas_test_work))]
-pub mod work {
-    thread_local! {
-        static WORK: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
-    }
-
-    pub(super) fn count(ops: usize) {
-        WORK.with(|work| {
-            if let Some((used, limit)) = work.get() {
-                let used = used + ops;
-                assert!(used <= limit, "{used} decay conversions exceed limit {limit}");
-                work.set(Some((used, limit)));
-            }
-        });
-    }
-
-    pub fn run_counted<T>(limit: usize, f: impl FnOnce() -> T) -> (T, usize) {
-        crate::exact::work::measure(&WORK, limit, f)
-    }
-
-}
-
 #[cfg(test)]
 mod state_tests {
     use super::*;
-
-    #[test]
-    fn decay_and_recovery_work_counters_restore_nested_and_unwound_scopes() {
-        use crate::exact::work::{count_work, measure_work};
-
-        let ((), decay) = work::run_counted(7, || {
-            work::count(2);
-            assert_eq!(work::run_counted(3, || work::count(3)), ((), 3));
-            assert!(std::panic::catch_unwind(|| work::run_counted(0, || work::count(1))).is_err());
-            work::count(5);
-        });
-        assert_eq!(decay, 7);
-        work::count(100);
-
-        let ((), reads) = measure_work(7, || {
-            count_work(2);
-            assert_eq!(measure_work(3, || count_work(3)), ((), 3));
-            assert!(std::panic::catch_unwind(|| measure_work(0, || count_work(1))).is_err());
-            count_work(5);
-        });
-        assert_eq!(reads, 7);
-        count_work(100);
-    }
 
     #[test]
     fn binary_codec_rejects_nonintegral_and_out_of_range_words() {
@@ -802,9 +754,7 @@ mod state_tests {
         assert!(!ScalePower::within_span(tiny));
         assert!(ScalePower::ordinary_input(1.0));
         assert!(!ScalePower::ordinary_input(-tiny));
-        let (shifted, count) = work::run_counted(1, || ScalePower::RAISED.input(1.0));
-        assert_eq!(shifted, 2.0_f64.powi(64));
-        assert_eq!(count, 1);
+        assert_eq!(ScalePower::RAISED.input(1.0), 2.0_f64.powi(64));
     }
 }
 

@@ -41,26 +41,8 @@ fn map_present<T: Numeric>(v: &[T], val: &Validity, f: impl Fn(T) -> Option<T>, 
     try_map_present(v, val, |x| f(x).ok_or_else(|| overflow(T::DTYPE, op)))
 }
 
-/// Numeric clip bound with its integer origin preserved until the output dtype is known.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ClipBound {
-    Integer(i64),
-    Float(f64),
-    /// The exact float64 encoding of an integer outside int64.
-    WideInteger(f64),
-}
-
-impl std::fmt::Display for ClipBound {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Integer(i) => i.fmt(f),
-            Self::Float(x) | Self::WideInteger(x) => x.fmt(f),
-        }
-    }
-}
-
 impl ClipBound {
-    fn is_nan(self) -> bool {
+    pub(super) fn is_nan(self) -> bool {
         matches!(self, Self::Float(x) if x.is_nan())
     }
 
@@ -130,7 +112,11 @@ impl ClipBound {
 impl Column {
     pub(super) fn cumsum_kernel(&self) -> Result<Column> {
         if let ColumnValues::Bool(values) = &self.data {
-            return Ok(Column::i64(stats::cumsum(&widen_i64(values)?)?));
+            let mut acc = 0i64;
+            return Ok(Column::i64(stats::collect_rows(values.iter().map(|&b| {
+                acc += i64::from(b);
+                acc
+            }))?));
         }
         numeric_dispatch!(self, values => Numeric::into_column(stats::cumsum(values)?))
     }
@@ -151,7 +137,11 @@ impl Column {
 
     pub(super) fn cumprod_kernel(&self) -> Result<Column> {
         if let ColumnValues::Bool(values) = &self.data {
-            return Ok(Column::i64(stats::cumprod(&widen_i64(values)?)?));
+            let mut acc = 1i64;
+            return Ok(Column::i64(stats::collect_rows(values.iter().map(|&b| {
+                acc &= i64::from(b);
+                acc
+            }))?));
         }
         numeric_dispatch!(self, values => Numeric::into_column(stats::cumprod(values)?))
     }
@@ -364,7 +354,13 @@ impl Column {
         }
         let len = self.len();
         // For each position, the source index of the value to carry in, or `None`.
-        let mut src = crate::repeat_rows(None, len, "fill direction sources")?;
+        let budget = MemoryBudget::ephemeral_host();
+        let ws = budget.workspace("fill direction sources");
+        let mut src_buf = ws.vec::<Option<usize>>(len)?;
+        for _ in 0..len {
+            src_buf.try_push(None, &ws)?;
+        }
+        let src = src_buf.as_mut_slice();
         let mut last: Option<usize> = None;
         for k in 0..len {
             let i = if forward { k } else { len - 1 - k };

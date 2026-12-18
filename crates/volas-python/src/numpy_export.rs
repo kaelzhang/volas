@@ -413,7 +413,9 @@ fn encoded_f64(col: &Column, missing: f64) -> PyResult<Vec<f64>> {
     match col.view() {
         ColumnView::F64(v, valid) => encoded(v, valid, missing),
         _ => {
-            let mut out = volas_core::reserve_rows(col.len(), "export column cells").map_err(pyerr)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(col.len())
+                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "export column cells")))?;
             out.extend((0..col.len()).map(|row| cell_f64(col, row, missing)));
             Ok(out)
         }
@@ -444,7 +446,9 @@ fn encoded_i64(col: &Column, missing: i64) -> PyResult<Vec<i64>> {
     match col.view() {
         ColumnView::I64(v, valid) => encoded(v, valid, missing),
         _ => {
-            let mut out = volas_core::reserve_rows(col.len(), "export column cells").map_err(pyerr)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(col.len())
+                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "export column cells")))?;
             out.extend((0..col.len()).map(|row| cell_i64(col, row, missing)));
             Ok(out)
         }
@@ -472,7 +476,9 @@ pub(crate) fn source_dtype_size(dtype: DType) -> usize {
 }
 
 pub(crate) fn encoded<T: Copy>(values: &[T], valid: &Validity, missing: T) -> PyResult<Vec<T>> {
-    let mut out = volas_core::reserve_rows(values.len(), "export column cells").map_err(pyerr)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(values.len())
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "export column cells")))?;
     if valid.has_nulls() {
         out.extend((0..values.len()).map(|row| {
             if valid.is_valid(row) {
@@ -539,7 +545,9 @@ fn matrix_cells<T>(
     if cols.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = volas_core::reserve_rows(cells, "NumPy matrix cells").map_err(pyerr)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cells)
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "NumPy matrix cells")))?;
     for row in 0..height {
         out.extend(cols.iter().map(|col| value(col, row)));
     }
@@ -754,7 +762,11 @@ impl<'py> NumpyExport<'py, '_> {
         self.1.values(
             self.0,
             || {
-                let mut values = v.into_vec_in_budget(self.2, "NumPy array cells").map_err(pyerr)?;
+                let mut values = v
+                    .into_admitted_vec(&self.2.workspace("NumPy array cells"))
+                    .map_err(pyerr)?
+                    .into_parts()
+                    .0;
                 valid.fill_missing(&mut values, nan);
                 Ok(values)
             },
@@ -767,7 +779,16 @@ impl<'py> NumpyExport<'py, '_> {
         v: ColumnBuffer<T>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let n = v.len();
-        self.1.values(self.0, || v.into_vec_in_budget(self.2, "NumPy array cells").map_err(pyerr), n)
+        self.1.values(
+            self.0,
+            || {
+                Ok(v.into_admitted_vec(&self.2.workspace("NumPy array cells"))
+                    .map_err(pyerr)?
+                    .into_parts()
+                    .0)
+            },
+            n,
+        )
     }
 }
 

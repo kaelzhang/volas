@@ -1,6 +1,6 @@
 //! Checkpoint fixtures and contracts that use production one-row transitions.
 
-use crate::raw::indicators::{MaStage, RecursivePpo};
+use crate::raw::indicators::MaStage;
 use volas_numeric::SpillBudget;
 
 pub(crate) fn capture_average_steps(
@@ -9,17 +9,6 @@ pub(crate) fn capture_average_steps(
     try_state_after(stage.initial(rows, origin)?, rows, |row, before, after| {
         stage.step(origin + row, |absolute| term(absolute - origin), before, after, spill)
     }).expect("test average workspace")
-}
-
-pub(crate) fn capture_ppo_steps(ppo: RecursivePpo, prices: &[f64], origin: usize) -> Option<Vec<f64>> {
-    origin.checked_add(prices.len())?;
-    if ppo.stages().0.iter().any(|stage| stage.initial(prices.len(), origin).is_none()) {
-        return None;
-    }
-    let spill = SpillBudget::new(1 << 20);
-    try_state_after(vec![0.0; ppo.state_len()], prices.len(), |row, before, after| {
-        ppo.step(prices[row], origin + row, before, after, &spill)
-    }).expect("test PPO workspace")
 }
 
 #[test]
@@ -70,7 +59,7 @@ fn small_finite_average_divisors_weights_and_checkpoint_values() {
             let stage = MaStage::new(period, matype).unwrap();
             let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), Default::default()).unwrap();
             let mut budget = MemoryBudget::with_cap(None);
-            let column = codec.column(&[&price], 0, &mut budget).unwrap();
+            let column = codec.column(&[&price], volas_core::PhysicalRow(0), &mut budget).unwrap();
             assert_eq!(column.get_f64(2), expected[i]);
             let mut state = codec.capture(&[&price], 0, 0..2, &workspace).unwrap();
             assert_eq!(

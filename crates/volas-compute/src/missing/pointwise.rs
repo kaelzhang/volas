@@ -31,46 +31,36 @@ pub(crate) fn map_terms_in<const K: usize>(
     warmup: usize,
     complete: bool,
     workspace: &volas_core::materialization::AdmittedWorkspace,
-    live: u128,
     reads: impl Fn(usize) -> [f64; K],
     value: impl Fn(usize, [f64; K]) -> f64,
-) -> volas_core::Result<Vec<f64>> {
-    let mut out = workspace.alloc_vec(len, live)?;
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    let mut out = workspace.vec(len)?;
     if warmup >= len {
-        out.resize(len, f64::NAN);
+        for _ in 0..len {
+            out.try_push(f64::NAN, workspace)?;
+        }
         return Ok(out);
     }
-    fill_terms(&mut out, len, warmup, complete, reads, |i, inputs| {
-        let witness = inputs.into_iter().reduce(|a, b| a + b).unwrap_or(0.0);
-        (value(i, inputs), witness)
-    });
-    Ok(out)
-}
-
-#[inline(always)]
-fn fill_terms<const K: usize>(
-    out: &mut Vec<f64>,
-    len: usize,
-    warmup: usize,
-    complete: bool,
-    reads: impl Fn(usize) -> [f64; K],
-    value_and_witness: impl Fn(usize, [f64; K]) -> (f64, f64),
-) {
-    let start = warmup;
-    out.extend(std::iter::repeat_n(f64::NAN, start));
+    for _ in 0..warmup {
+        out.try_push(f64::NAN, workspace)?;
+    }
     let mut missing = false;
     if complete {
-        out.extend((start..len).map(|i| value_and_witness(i, reads(i)).0));
+        for i in warmup..len {
+            out.try_push(value(i, reads(i)), workspace)?;
+        }
     } else {
-        out.extend((start..len).map(|i| {
-            let (value, witness) = value_and_witness(i, reads(i));
+        for i in warmup..len {
+            let inputs = reads(i);
+            let witness = inputs.into_iter().reduce(|a, b| a + b).unwrap_or(0.0);
             missing |= !witness.is_finite();
-            value
-        }));
+            out.try_push(value(i, inputs), workspace)?;
+        }
     }
     if missing {
-        repair_terms(out, start, reads);
+        repair_terms(out.as_mut_slice(), warmup, reads);
     }
+    Ok(out)
 }
 
 #[cold]

@@ -3,13 +3,28 @@
 //! Every check that depends only on schema, dtype, index kind, or `AggSpec`
 //! runs here before any empty-input short-circuit.
 
-use volas_core::{DataFrame, MemoryBudget, Result, Tz, VolasError};
+use volas_core::{DataFrame, InstantNs, MemoryBudget, Tz, VolasError};
 
-use crate::agg::{check_display_dtype, AggSpec, TimeError};
-
-use crate::time_frame::require_datetime;
+use crate::agg::{check_display_dtype, AggSpec};
+use crate::error::TimeError;
+use crate::time_frame::{require_datetime, TimeFrame};
 
 use super::{check_tz_awareness, FormingBar};
+
+pub(super) fn check_labels(
+    interval: TimeFrame,
+    tz: &Tz,
+    labels: &[i64],
+) -> std::result::Result<Option<InstantNs>, TimeError> {
+    let mut cursor = interval.period_cursor(tz);
+    for &ns in labels {
+        if cursor.period_start(ns)? != ns {
+            let label = volas_core::datetime::format_ns_offset(ns, tz);
+            return Err(TimeError::LabelOffGrid { interval, label });
+        }
+    }
+    Ok(labels.last().copied().map(InstantNs))
+}
 
 /// Validate the fine bars of an open period.
 /// Runs index-kind and `spec.check` before the non-empty check.
@@ -76,9 +91,8 @@ impl FormingBar {
         match self.raw_bars_or_seed() {
             None if fine.height() == 0 => self.spec.check(fine)?,
             Some(schema_src) if fine.height() == 0 => {
-                budget.transient(|scope| {
-                    schema_src.plan_append_in_window(fine, 0, 0, scope).map(drop)
-                })?;
+                let mut scope = budget.scope();
+                schema_src.plan_append_in_window(fine, 0, 0, &mut scope)?;
             }
             _ => {}
         }
@@ -91,18 +105,18 @@ impl FormingBar {
         &self,
         bar: &DataFrame,
         budget: &mut MemoryBudget,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), TimeError> {
         require_datetime(bar.index(), false, "an open period needs a DatetimeIndex")?;
         match self.raw_bars_or_seed() {
-            None => self.spec.check(bar).map_err(Into::into),
+            None => self.spec.check(bar),
             Some(schema_src) => {
-                budget.transient(|scope| {
-                    if bar.height() == 0 {
-                        schema_src.plan_append_in_window(bar, 0, 0, scope).map(drop)
-                    } else {
-                        schema_src.admit_data_rows_in_budget(bar, scope).map(drop)
-                    }
-                })
+                let mut scope = budget.scope();
+                if bar.height() == 0 {
+                    schema_src.plan_append_in_window(bar, 0, 0, &mut scope)?;
+                } else {
+                    schema_src.admit_data_rows_in_budget(bar, &mut scope)?;
+                }
+                Ok(())
             }
         }
     }

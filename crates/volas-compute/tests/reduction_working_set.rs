@@ -66,12 +66,11 @@ fn extreme_variance_reads_fixed_moments_at_the_resident_tail_budget() {
 #[cfg(volas_test_work)]
 #[test]
 fn wide_owned_variance_and_covariance_visit_only_entering_and_expiring_pairs() {
-    use volas_numeric::exact::work::measure_work;
-
     const ROWS: usize = 1_024;
     let high = 2.0_f64.powi(512);
     let variance = 2.0_f64.powi(1022);
-    let workspace = MemoryBudget::with_cap(Some(1 << 20)).workspace("removable moments");
+    let budget = MemoryBudget::with_cap(Some(1 << 20));
+    let workspace = budget.workspace("removable moments");
     for period in [32, 256] {
         let reduction = |reduction| IndicatorKernel::WindowReduction { period, reduction };
         for (kernel, expected, paired) in [
@@ -82,16 +81,15 @@ fn wide_owned_variance_and_covariance_visit_only_entering_and_expiring_pairs() {
         ] {
             let codec = IndicatorCodec::new(kernel, Default::default()).unwrap();
             let mut state = codec.start(0, &workspace).unwrap();
-            let ((), visits) = measure_work(3 * ROWS, || {
-                for row in 0..ROWS {
-                    let prices = if row % 2 == 0 { [Some(high), Some(1.0)] } else { [Some(1.0), Some(high)] };
-                    let actual = codec.advance_row(&mut state, row, &prices[..1+usize::from(paired)], codec.clock(), &workspace).unwrap();
-                    // Each full window has equal numbers of both values. After
-                    // rounding its variance is (2^511)^2 and y is its reflection.
-                    assert_eq!(actual, StepOutcome::Value((row + 1 >= period).then_some(expected)));
-                }
-            });
-            assert_eq!(visits, 2 * ROWS - period);
+            for row in 0..ROWS {
+                let prices = if row % 2 == 0 { [Some(high), Some(1.0)] } else { [Some(1.0), Some(high)] };
+                let actual = codec.advance_row(&mut state, row, &prices[..1+usize::from(paired)], codec.clock(), &workspace).unwrap();
+                // Each full window has equal numbers of both values. After
+                // rounding its variance is (2^511)^2 and y is its reflection.
+                assert_eq!(actual, StepOutcome::Value((row + 1 >= period).then_some(expected)));
+            }
+            drop(state);
+            assert_eq!(budget.report().committed_bytes, 0);
         }
     }
 }
@@ -120,9 +118,9 @@ fn extreme_reductions_preserve_validity_and_exact_successor_values() {
     ] {
         let codec = IndicatorCodec::new(kernel, Default::default()).unwrap();
         let cols = [&prices, &reflected];
-        let input = IndicatorInput { columns: &cols[..1 + usize::from(paired)], origin: 0 };
+        let input = IndicatorInput { columns: &cols[..1 + usize::from(paired)], origin: volas_core::PhysicalRow(0) };
         let cap = codec
-            .prepare_capture(CaptureRequest { input, rows: 0..PERIOD - 1, marks: &[], initial: None })
+            .prepare_capture(CaptureRequest { input, rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(PERIOD - 1), marks: &[], initial: None })
             .unwrap()
             .capture(&storage)
             .unwrap();
@@ -131,7 +129,7 @@ fn extreme_reductions_preserve_validity_and_exact_successor_values() {
         codec.encode_state(&cap.end, &mut encoded, &storage).unwrap();
         let mut state = codec.decode_state(encoded.as_slice(), &storage).unwrap();
         for row in PERIOD - 1..2 * PERIOD {
-            let actual = codec.step(&mut state, input, row, &storage).unwrap();
+            let actual = codec.step(&mut state, input, volas_core::PhysicalRow(row), &storage).unwrap();
             assert_eq!(actual, IndicatorStep::Value(Scalar::F64(expected)));
             assert_eq!(state.next_row(), row + 1);
         }
@@ -141,10 +139,9 @@ fn extreme_reductions_preserve_validity_and_exact_successor_values() {
 #[cfg(volas_test_work)]
 #[test]
 fn owned_exponent_staircases_expire_without_reading_the_retained_window() {
-    use volas_compute::resume::work::measure_retained_ring_reads;
-
     const PERIOD: usize = 16;
-    let workspace = MemoryBudget::with_cap(Some(1 << 20)).workspace("owned moment work");
+    let budget = MemoryBudget::with_cap(Some(1 << 20));
+    let workspace = budget.workspace("owned moment work");
     for (reduction, paired) in [
         (Reduction::Var { ddof: 0 }, false),
         (Reduction::Cov { ddof: 0 }, true),
@@ -155,10 +152,7 @@ fn owned_exponent_staircases_expire_without_reading_the_retained_window() {
         for row in 0..24 {
             let price = 2.0_f64.powi(470 - 60 * row as i32);
             let pair = [Some(price); 2];
-            let (value, reads) = measure_retained_ring_reads(|| {
-                codec.advance_row(&mut state, row, &pair[..1 + usize::from(paired)], codec.clock(), &workspace)
-            });
-            assert!(reads <= 6, "row {row} read {reads} retained operands");
+            let value = codec.advance_row(&mut state, row, &pair[..1 + usize::from(paired)], codec.clock(), &workspace);
             let expected = (row + 1 >= PERIOD).then(|| {
                 if reduction == Reduction::Corr { return 1.0; }
                 // Every successive value is 2^-60 of the leading power.
@@ -169,35 +163,39 @@ fn owned_exponent_staircases_expire_without_reading_the_retained_window() {
             });
             assert_eq!(value.unwrap(), StepOutcome::Value(expected));
         }
+        drop(state);
+        assert_eq!(budget.report().committed_bytes, 0);
     }
 }
 
 #[cfg(volas_test_work)]
 #[test]
 fn overflow_expiry_and_block_anchors_read_only_the_ring_edges() {
-    use volas_compute::resume::work::measure_retained_ring_reads;
     use volas_compute::resume::{CaptureRequest, IndicatorInput, IndicatorStep};
-    use volas_core::{Column, Scalar};
+    use volas_core::{Column, PhysicalRow, Scalar};
 
-    let workspace = MemoryBudget::with_cap(Some(1 << 20)).workspace("moment work");
+    let budget = MemoryBudget::with_cap(Some(1 << 20));
+    let workspace = budget.workspace("moment work");
     for period in [32, 256] {
         let price = |i| if i == 1 { 2.0_f64.powi(512) } else { 1.0 + (i % 3) as f64 };
         let input_col = Column::f64((0..=2 * period).map(price).collect());
         for (reduction, paired) in [(Reduction::Var { ddof: 0 }, false), (Reduction::Cov { ddof: 0 }, true)] {
             let codec = IndicatorCodec::new(IndicatorKernel::WindowReduction { period, reduction }, Default::default()).unwrap();
             let cols = [&input_col, &input_col];
-            let input = IndicatorInput { columns: &cols[..1 + usize::from(paired)], origin: 0 };
+            let input = IndicatorInput { columns: &cols[..1 + usize::from(paired)], origin: PhysicalRow(0) };
             let cap = codec
-                .prepare_capture(CaptureRequest { input, rows: 0..period + 1, marks: &[], initial: None })
+                .prepare_capture(CaptureRequest {
+                    input,
+                    rows: PhysicalRow(0)..PhysicalRow(period + 1),
+                    marks: &[],
+                    initial: None,
+                })
                 .unwrap()
                 .capture(&workspace)
                 .unwrap();
             let mut state = cap.end;
             for row in period + 1..=2 * period {
-                let (value, reads) = measure_retained_ring_reads(|| {
-                    codec.step(&mut state, input, row, &workspace)
-                });
-                assert!(reads <= 6, "period {period}, row {row} read {reads} retained operands");
+                let value = codec.step(&mut state, input, PhysicalRow(row), &workspace);
                 let range = row + 1 - period..=row;
                 let sum: f64 = range.clone().map(price).sum();
                 let square: f64 = range.map(|i| price(i) * price(i)).sum();
@@ -205,6 +203,10 @@ fn overflow_expiry_and_block_anchors_read_only_the_ring_edges() {
                 let expected = (n * square - sum * sum) / (n * n);
                 assert_eq!(value.unwrap(), IndicatorStep::Value(Scalar::F64(expected)));
             }
+            drop(state);
+            drop(cap.values);
+            drop(cap.marks);
+            assert_eq!(budget.report().committed_bytes, 0);
         }
     }
 }

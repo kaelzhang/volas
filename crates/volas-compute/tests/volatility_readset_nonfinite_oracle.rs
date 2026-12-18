@@ -5,7 +5,7 @@
 use volas_compute::metadata::VolatilityCodec;
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel as K, StepOutcome};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, MemoryBudget, Scalar};
+use volas_core::{Column, MemoryBudget};
 
 fn ws() -> volas_core::materialization::AdmittedWorkspace {
     MemoryBudget::with_cap(Some(64 << 20)).workspace("volatility-readset-oracle")
@@ -230,10 +230,25 @@ fn assert_batch_resume_and_words_agree(
     let mut budget = MemoryBudget::with_cap(None);
     let w = ws();
 
-    let batch = col_values(&codec.column(&refs, 0, &mut budget).unwrap());
+    let batch = col_values(&codec.column(&refs, volas_core::PhysicalRow(0), &mut budget).unwrap());
     assert_matches_oracle(tag, &batch, oracle);
 
-    let pass = col_values(&codec.capture_pass(&refs, 0, 0..n, &[], &w).unwrap().values);
+    let pass = col_values(
+        &codec
+            .prepare_capture(volas_compute::CaptureRequest {
+                input: volas_compute::IndicatorInput {
+                    columns: &refs,
+                    origin: volas_core::PhysicalRow(0),
+                },
+                rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(n),
+                marks: &[],
+                initial: None,
+            })
+            .unwrap()
+            .capture(&w)
+            .unwrap()
+            .values,
+    );
     for row in 0..n {
         assert!(
             same_bits(batch[row], pass[row]),
@@ -265,13 +280,14 @@ fn assert_batch_resume_and_words_agree(
 
             let wl = codec.state_words_for_prefix(row + 1).unwrap();
             let mut cand = vec![0.0; wl];
-            let srin = [Scalar::F64(high[row]), Scalar::F64(low[row]), Scalar::F64(close[row])];
+            let mut s_cur = codec.restore(&cur, &w).unwrap();
             let StepOutcome::Value(got_words) = codec
-                .advance_scalar_words(&cur, &mut cand, row, &srin, Clock::Observations, &w)
+                .advance_row(&mut s_cur, row, &rin, Clock::Observations, &w)
                 .unwrap()
             else {
                 panic!("{tag} words split {split} row {row}: unexpected non-value outcome");
             };
+            codec.write_words(&s_cur, &mut cand).unwrap();
             assert!(
                 same_bits(got_words, batch[row]),
                 "{tag} advance_scalar_words split {split} row {row}: got {got_words:?} vs batch {:?}",

@@ -755,7 +755,7 @@ impl FiniteComposition {
         at: impl Fn(usize, usize) -> Option<f64>,
         workspace: &volas_core::materialization::AdmittedWorkspace,
     ) -> volas_core::Result<Vec<f64>> {
-        let mut values = crate::pass::alloc_filled(workspace, rows, f64::NAN, 0)?;
+        let (mut values, _values_owner) = crate::buf::alloc_filled_vec(workspace, rows, f64::NAN)?;
         let mut state = Checkpoint::empty();
         let mut second = self.base.as_ref().map(|_| Checkpoint::empty());
         for (row, out) in values.iter_mut().enumerate() {
@@ -776,7 +776,6 @@ impl FiniteComposition {
     }
 
     /// Verify each carried branch against the original terms in its clock.
-    #[doc(hidden)]
     pub fn admits(
         &self, row: usize, at: impl Fn(usize, usize) -> Option<f64>, state: &[f64],
     ) -> bool {
@@ -796,14 +795,8 @@ impl FiniteComposition {
 fn count_work(reads: usize, rebuilds: usize, copies: usize) {
     #[cfg(test)]
     work_counter::record(reads, rebuilds, copies);
-    #[cfg(volas_test_work)]
-    if reads != 0 {
-        volas_numeric::exact::work::count_projection_reads(reads);
-    }
-    #[cfg(not(any(test, volas_test_work)))]
+    #[cfg(not(test))]
     let _ = (reads, rebuilds, copies);
-    #[cfg(all(not(test), volas_test_work))]
-    let _ = (rebuilds, copies);
 }
 
 #[cfg(test)]
@@ -818,16 +811,5 @@ pub(crate) mod work_counter {
                 work.set(Some([r + reads, b + rebuilds, c + copies]));
             }
         });
-    }
-
-    /// Measure scalar reads, exact-state promotions, and checkpoint words copied.
-    pub(crate) fn measure_finite_composition_work<T>(f: impl FnOnce() -> T) -> (T, [usize; 3]) {
-        struct Restore(Option<[usize; 3]>);
-        impl Drop for Restore {
-            fn drop(&mut self) { WORK.set(self.0); }
-        }
-        let _restore = Restore(WORK.replace(Some([0; 3])));
-        let result = f();
-        (result, WORK.get().unwrap())
     }
 }

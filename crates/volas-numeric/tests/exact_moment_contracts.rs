@@ -66,7 +66,7 @@ fn unanchored_variance_matches_exact_wide_reference_across_mixed_scales() {
             }
         }
     }
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }
 
 
@@ -106,40 +106,42 @@ fn simultaneous_expansions_share_one_allowance_and_refund_each_owner() {
     let measured = SpillBudget::new(4 << 10);
     let mut baseline = WideExpansion::with_budget(&measured);
     fill(&mut baseline).unwrap();
-    let one = measured.live_bytes();
+    let one = measured.report().live_bytes;
     assert!(one >= 17 * size_of::<Wide>() as u128);
     assert_eq!(baseline.try_rounded_wide().unwrap().parts(), (1.0, 960));
     drop(baseline);
-    assert_eq!(measured.live_bytes(), 0);
+    assert_eq!(measured.report().live_bytes, 0);
 
     let shared = SpillBudget::new(2 * one - 1);
     let mut first = WideExpansion::with_budget(&shared);
     let mut second = WideExpansion::with_budget(&shared);
     fill(&mut first).unwrap();
     assert_eq!(fill(&mut second), Err(SpillExhausted));
-    assert_eq!(shared.live_bytes(), one);
+    assert_eq!(shared.report().live_bytes, one);
     assert_eq!(first.try_rounded_wide().unwrap().parts(), (1.0, 960));
     drop(first);
-    assert_eq!(shared.live_bytes(), 0);
+    assert_eq!(shared.report().live_bytes, 0);
     let mut retry = WideExpansion::with_budget(&shared);
     fill(&mut retry).unwrap();
     assert_eq!(retry.try_rounded_wide().unwrap().parts(), (1.0, 960));
     drop(retry);
-    assert_eq!(shared.live_bytes(), 0);
+    assert_eq!(shared.report().live_bytes, 0);
 }
 
 #[test]
 fn wide_window_capacity_errors_are_distinct_from_small_storage_allowances() {
+    use volas_numeric::SpillBudget;
     use volas_numeric::window::{SlidingWideSum, WideWindowError};
 
+    let budget = SpillBudget::new(u128::MAX);
     let compact = SlidingWideSum::compact_storage(4).unwrap();
-    assert!(matches!(SlidingWideSum::try_new(4, compact - 1), Err(WideWindowError::Memory)));
-    assert!(matches!(SlidingWideSum::try_new(0, compact), Err(WideWindowError::Invalid)));
+    assert!(matches!(SlidingWideSum::try_new(4, compact - 1, &budget), Err(WideWindowError::Memory)));
+    assert!(matches!(SlidingWideSum::try_new(0, compact, &budget), Err(WideWindowError::Invalid)));
     #[cfg(target_pointer_width = "64")]
     {
         let count = 1usize << f64::MANTISSA_DIGITS;
         assert!(SlidingWideSum::compact_storage(count).is_some());
-        assert!(matches!(SlidingWideSum::try_new(count, compact), Err(WideWindowError::Capacity)));
+        assert!(matches!(SlidingWideSum::try_new(count, compact, &budget), Err(WideWindowError::Capacity)));
     }
 }
 

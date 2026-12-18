@@ -1,6 +1,6 @@
 //! A cast priced before its column is built — from the column's rows and its dtype when
 //! known — never needs less than the same cast of the column once built.
-use volas_core::{plan_astype_unbuilt, CastTarget, Column, ColumnOpAction, DType};
+use volas_core::{CastTarget, Column, DType, MemoryBudget};
 
 /// Columns of every dtype holding their widest cells, with and without a missing one.
 fn built() -> Vec<Column> {
@@ -23,14 +23,66 @@ fn built() -> Vec<Column> {
 fn a_cast_priced_before_its_column_is_built_needs_no_less_than_once_it_is() {
     for col in built() {
         for target in DType::ALL {
-            let cast = CastTarget::DType(target)
-                .action(&col)
-                .unwrap_or(ColumnOpAction::ZeroCopy);
-            for dtype in [Some(col.dtype()), None] {
-                let unbuilt = plan_astype_unbuilt(dtype, col.len(), target, None);
-                let at = format!("{} -> {target} priced as {dtype:?}", col.dtype());
-                assert!(unbuilt.persistent_bytes() >= cast.persistent_bytes(), "{at}");
-                assert!(unbuilt.transient_bytes() >= cast.transient_bytes(), "{at}");
+            let mut budget = MemoryBudget::host_default();
+            let cast_target = CastTarget::DType(target);
+            let at = format!("{} -> {target}", col.dtype());
+            if cast_target.check(col.dtype()).is_ok() {
+                let res = col.astype_in_budget(cast_target, &mut budget);
+                match res {
+                    Ok(out) => {
+                        let report = budget.report();
+                        if col.dtype() == target || (col.dtype() == DType::Datetime && target == DType::I64) {
+                            let mut admitted = MemoryBudget::host_default();
+                            let mut scope = admitted.scope();
+                            col.admit_storage_in(&mut scope).unwrap();
+                            scope.commit();
+                            let before = admitted.report().committed_bytes;
+                            let reused = col.astype_in_budget(cast_target, &mut admitted).unwrap();
+                            assert_eq!(admitted.report().committed_bytes, before, "{at}");
+                            assert_eq!(admitted.report().peak_committed_bytes, before, "{at}");
+                            if col.dtype() == target {
+                                assert_eq!(reused.storage_identity(), col.storage_identity(), "{at}");
+                            }
+                        } else {
+                            let mask_words = if col.has_missing() {
+                                col.len().div_ceil(64) as u128 * 8
+                            } else {
+                                0
+                            };
+                            let min_payload = out.storage_bytes() - mask_words;
+                            assert!(
+                                report.committed_bytes >= min_payload,
+                                "{at}: committed {} < {min_payload}",
+                                report.committed_bytes
+                            );
+                            assert!(report.peak_committed_bytes >= report.committed_bytes, "{at}");
+                            let peak = report.peak_committed_bytes as u64;
+                            let mut exact = MemoryBudget::with_cap(Some(peak));
+                            let admitted = col.astype_in_budget(cast_target, &mut exact).unwrap();
+                            assert_eq!(admitted.storage_bytes(), out.storage_bytes(), "{at}");
+                            let mut short = MemoryBudget::with_cap(Some(peak - 1));
+                            assert!(
+                                matches!(
+                                    col.astype_in_budget(cast_target, &mut short),
+                                    Err(volas_core::VolasError::Memory(_))
+                                ),
+                                "{at}"
+                            );
+                            assert_eq!(short.report().committed_bytes, 0, "{at}");
+                            drop(out);
+                            assert_eq!(budget.report().committed_bytes, 0, "{at}");
+                        }
+                    }
+                    Err(
+                        volas_core::VolasError::InvalidCastValue(_)
+                        | volas_core::VolasError::PrecisionLoss(_)
+                        | volas_core::VolasError::Overflow(_)
+                        | volas_core::VolasError::Value(_),
+                    ) => {
+                        assert_eq!(budget.report().committed_bytes, 0, "{at}");
+                    }
+                    Err(other) => panic!("{at}: unexpected error {other:?}"),
+                }
             }
         }
     }

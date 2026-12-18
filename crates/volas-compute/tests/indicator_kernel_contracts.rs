@@ -47,8 +47,8 @@ fn sliding_reduction_variance_recovery_respects_tight_budget() {
     let col = Column::f64_with(values, valid).unwrap();
 
     let request = WindowRequest::Trailing {
-        window: 32,
-        min_periods: 2,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(32)),
+        min_periods: volas_compute::ObsCount(2),
         center: false,
         metric: WindowMetric::Var(1),
         options: ReductionOptions::default(),

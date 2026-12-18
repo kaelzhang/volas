@@ -1,9 +1,11 @@
 //! Inline and heap storage shared by exact floating-point expansions.
 mod budget;
+mod containers;
 
 use std::ops::{Deref, DerefMut};
 
-pub use budget::{SpillAccount, SpillBudget, SpillExhausted};
+pub use budget::{SpillAccount, SpillBudget, SpillExhausted, SpillReport};
+pub use containers::{SpillDeque, SpillVec};
 
 #[cfg(test)]
 #[path = "../tests/support/spill_account.rs"]
@@ -383,22 +385,22 @@ mod tests {
         let mut refused = Partials::new(&tight);
         refused.try_push(1.0).unwrap();
         assert_eq!(refused.try_reserve(INLINE + 1), Err(SpillExhausted));
-        assert_eq!(tight.live_bytes(), 0);
+        assert_eq!(tight.report().live_bytes, 0);
         drop(refused);
-        assert_eq!(tight.live_bytes(), 0);
+        assert_eq!(tight.report().live_bytes, 0);
 
         let budget = SpillBudget::new(1024 * 1024);
         {
             let mut words = Partials::new(&budget);
             words.try_push(-0.0_f64).unwrap();
             words.try_reserve(INLINE + 1).unwrap();
-            let first_live = budget.live_bytes();
+            let first_live = budget.report().live_bytes;
             assert!(first_live >= ((INLINE + 1) * size_of::<f64>()) as u128);
             words.try_reserve(INLINE * 3).unwrap();
-            let second_live = budget.live_bytes();
+            let second_live = budget.report().live_bytes;
             assert!(second_live >= (INLINE * 3 * size_of::<f64>()) as u128);
             assert_eq!(words[0].to_bits(), (-0.0_f64).to_bits());
         }
-        assert_eq!(budget.live_bytes(), 0);
+        assert_eq!(budget.report().live_bytes, 0);
     }
 }

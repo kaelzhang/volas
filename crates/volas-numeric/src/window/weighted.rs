@@ -6,7 +6,7 @@ use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{
-    LINEAR_SPAN, ScaleChoice, SegmentAction, charge, csum_from_scaled,
+    LINEAR_SPAN, ScaleChoice, SegmentAction, csum_from_scaled,
     decide_segment, exact_mean_from_csum, fits_scale,
     pick_scale, segment_end,
 };
@@ -98,7 +98,6 @@ impl<'a> SlidingWmaState<'a> {
             }
             match &mut this.mode {
                 WmaMode::Scaled { exp, sum, wsum } => {
-                    charge(1);
                     let e = *exp;
                     let mut staged_sum = *sum;
                     let mut staged_weighted = *wsum;
@@ -119,7 +118,6 @@ impl<'a> SlidingWmaState<'a> {
                     *wsum = staged_weighted;
                 }
                 WmaMode::Wide { sum, wsum } => {
-                    charge(1);
                     let mut staged_sum = sum.try_clone()?;
                     let mut staged_weighted = wsum.try_clone()?;
                     if has_in {
@@ -154,7 +152,6 @@ impl<'a> SlidingWmaState<'a> {
         if let ScaleChoice::Common(exp) = pick_scale(start..seg_end, LINEAR_SPAN, &row) {
             let (mut sum, mut wsum) = (Csum::default(), Csum::default());
             let mut nonfinite = NonFinite::default();
-            charge(period);
             for (offset, &x) in data[start..=i].iter().enumerate() {
                 if x.is_finite() {
                     let s = shift(x, -exp);
@@ -182,7 +179,6 @@ impl<'a> SlidingWmaState<'a> {
         let mut sum = WideExpansion::with_budget(self.budget);
         let mut wsum = WideExpansion::with_budget(self.budget);
         let mut nonfinite = NonFinite::default();
-        charge(period);
         for (offset, &x) in data[start..=i].iter().enumerate() {
             if x.is_finite() {
                 let w = Wide::of(x);
@@ -329,7 +325,6 @@ impl<'a> SlidingLinearState<'a> {
             let has_out = leaving.is_finite();
             match &mut this.mode {
                 LinregMode::Scaled { exp, sum_y, sum_xy } => {
-                    charge(1);
                     let e = *exp;
                     let mut staged_sum = *sum_y;
                     let mut staged_weighted = *sum_xy;
@@ -350,7 +345,6 @@ impl<'a> SlidingLinearState<'a> {
                     *sum_xy = staged_weighted;
                 }
                 LinregMode::Wide { sum_y, sum_xy } => {
-                    charge(1);
                     let mut staged_sum = sum_y.try_clone()?;
                     let mut staged_weighted = sum_xy.try_clone()?;
                     staged_weighted.try_add_signed_sum(sum_y, 1.0)?;
@@ -387,7 +381,6 @@ impl<'a> SlidingLinearState<'a> {
     ) -> Result<(), SpillExhausted> {
         if let ScaleChoice::Common(exp) = choice {
             let (mut sum_y, mut sum_xy) = (Csum::default(), Csum::default());
-            charge(period);
             for j in 0..period {
                 let y = window(j);
                 if y.is_finite() {
@@ -417,7 +410,6 @@ impl<'a> SlidingLinearState<'a> {
     ) -> Result<(), SpillExhausted> {
         let mut sum_y = WideExpansion::with_budget(self.budget);
         let mut sum_xy = WideExpansion::with_budget(self.budget);
-        charge(period);
         for j in 0..period {
             let y = window(j);
             if y.is_finite() {

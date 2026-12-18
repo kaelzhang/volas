@@ -9,7 +9,7 @@ use crate::wide::Wide;
 use crate::{SpillBudget, SpillExhausted};
 
 use super::super::{
-    QUAD_SPAN, ScaleChoice, SegmentAction, charge, csum_to_wide, decide_segment, fits_scale,
+    QUAD_SPAN, ScaleChoice, SegmentAction, csum_to_wide, decide_segment, fits_scale,
     pick_scale, segment_end,
 };
 
@@ -236,7 +236,6 @@ impl<'a> SlidingBetaState<'a> {
             let budget = this.budget;
             match &mut this.mode {
                 BetaMode::Scaled { ex, ey, sums } => {
-                    charge(1);
                     let (ex_v, ey_v) = (*ex, *ey);
                     for (s, t) in sums.iter_mut().zip(beta_scaled_terms(shift(ax, -ex_v), shift(ay, -ey_v))) {
                         s.add(t);
@@ -249,14 +248,12 @@ impl<'a> SlidingBetaState<'a> {
                     }
                 }
                 BetaMode::Wide(wb) => {
-                    charge(1);
                     let (rx, ry) = wide_return(j);
                     wb.stage_terms(rx, ry, 1.0)?;
                     let (rx, ry) = wide_return(j - period);
                     wb.stage_terms(rx, ry, -1.0)?;
                 }
                 BetaMode::Exact(exact) => {
-                    charge(2);
                     exact.try_update(wide_return(j - period), false, budget)?;
                     exact.try_update(wide_return(j), true, budget)?;
                 }
@@ -281,7 +278,6 @@ impl<'a> SlidingBetaState<'a> {
         let start = j + 1 - period;
         let seg_end = segment_end(j, period, n_returns);
         let mut all_finite_returns = true;
-        charge(seg_end - start);
         for t in start..seg_end {
             let (a, b, ok) = plain_return(t);
             if ok && (!a.is_finite() || !b.is_finite()) {
@@ -311,7 +307,6 @@ impl<'a> SlidingBetaState<'a> {
                 pick_scale(start..seg_end, QUAD_SPAN, &ry),
             ) {
                 let mut sums = [Csum::default(); 6];
-                charge(period);
                 for t in start..=j {
                     let (a, b, _) = plain_return(t);
                     for (s, term) in sums
@@ -345,7 +340,6 @@ impl<'a> SlidingBetaState<'a> {
         let start = j + 1 - period;
         let mut wb =
             RecoveryBox::try_new(CenteredQuotientSums::with_budget(self.budget), self.budget)?;
-        charge(period);
         for t in start..=j {
             if plain_return(t).2 {
                 let (rx, ry) = wide_return(t);
@@ -412,7 +406,6 @@ impl<'a> SlidingBetaState<'a> {
         let budget = self.budget;
         let mut exact =
             RecoveryBox::try_new(ExactPairMoments::with_budget(self.budget), self.budget)?;
-        charge(period);
         for j in row + 1 - period..=row {
             exact.try_update(wide_return(j), true, budget)?;
         }
@@ -426,7 +419,6 @@ impl<'a> SlidingBetaState<'a> {
 mod tests {
 
     use super::{SlidingBetaState, SpillBudget, SpillExhausted};
-    use crate::exact::work::measure_work;
     use crate::quotient::Quotient;
     use crate::wide::Wide;
 
@@ -445,15 +437,12 @@ mod tests {
                 Quotient::of((i % 2) as f64),
             )
         };
-        let ((), used) = measure_work(8 * N, || {
-            for i in W - 1..N {
-                assert_eq!(
-                    beta.try_step(i, W, N, &plain, &wide).unwrap().to_bits(),
-                    0.0_f64.to_bits()
-                );
-            }
-        });
-        eprintln!("Beta: {used}");
+        for i in W - 1..N {
+            assert_eq!(
+                beta.try_step(i, W, N, &plain, &wide).unwrap().to_bits(),
+                0.0_f64.to_bits()
+            );
+        }
     }
 
     #[test]
@@ -502,11 +491,11 @@ mod tests {
         let (budget, account) = allowance(CAP);
         let mut beta = SlidingBetaState::with_budget(&budget);
         assert_eq!(beta.try_step(ROW - 1, PERIOD, x.len(), &plain, &returns), Ok(0.0));
-        let resident = budget.live_bytes();
+        let resident = budget.report().live_bytes;
         assert!(resident > 0);
         budget.reset_peak();
         assert_eq!(beta.try_step(ROW, PERIOD, x.len(), &plain, &returns), Ok(-103.0 / 6.0));
-        let peak = budget.peak_bytes();
+        let peak = budget.report().peak_bytes;
         assert!(peak > resident);
         drop(beta);
 
@@ -518,7 +507,7 @@ mod tests {
             assert_eq!(beta.try_step(ROW - 1, PERIOD, x.len(), &plain, &returns), Ok(0.0));
             account.set_cap(limit);
             assert_eq!(beta.try_step(ROW, PERIOD, x.len(), &plain, &returns), Err(SpillExhausted));
-            assert_eq!(budget.live_bytes(), resident);
+            assert_eq!(budget.report().live_bytes, resident);
             account.set_cap(CAP);
             assert_eq!(beta.try_read(ROW - 1, PERIOD, &returns), Ok(0.0));
             assert_eq!(beta.try_step(ROW, PERIOD, x.len(), &plain, &returns), Ok(-103.0 / 6.0));
@@ -527,7 +516,7 @@ mod tests {
                 0xbfe8_b3cc_6bc0_8b3d,
             );
             drop(beta);
-            assert_eq!(budget.live_bytes(), 0);
+            assert_eq!(budget.report().live_bytes, 0);
         }
     }
 }

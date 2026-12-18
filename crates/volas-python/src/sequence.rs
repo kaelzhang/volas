@@ -35,8 +35,9 @@ impl<'py> SequenceSnapshot<'py> {
         let len = list.len();
         admit_cells(Some(len), std::mem::size_of::<Bound<'py, PyAny>>(), "sequence snapshot")?;
         let mut items = Vec::new();
-        volas_core::reserve_row_storage(len, "sequence snapshot", |n| items.try_reserve_exact(n))
-            .map_err(crate::pyerr)?;
+        items
+            .try_reserve_exact(len)
+            .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, "sequence snapshot")))?;
         items.extend(list.iter());
         if items.len() != len {
             return Err(crate::errors::val_err(format!(
@@ -52,8 +53,9 @@ impl<'py> SequenceSnapshot<'py> {
         let len = tuple.len();
         admit_cells(Some(len), std::mem::size_of::<Bound<'py, PyAny>>(), "sequence snapshot")?;
         let mut items = Vec::new();
-        volas_core::reserve_row_storage(len, "sequence snapshot", |n| items.try_reserve_exact(n))
-            .map_err(crate::pyerr)?;
+        items
+            .try_reserve_exact(len)
+            .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, "sequence snapshot")))?;
         items.extend(tuple.iter());
         if items.len() != len {
             return Err(crate::errors::val_err(format!(
@@ -131,7 +133,11 @@ pub(crate) fn declared_cells(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
 /// memory, and what they expand is past any volas admission.
 pub(crate) fn admit_cells(count: Option<usize>, size: usize, storage: &'static str) -> PyResult<()> {
     let count = count.unwrap_or(0);
-    volas_core::admit_bytes(count, count as u128 * size as u128, storage).map_err(crate::pyerr)
+    let _ = volas_core::MemoryBudget::host_default()
+        .workspace(storage)
+        .reserve(count, count as u128 * size as u128)
+        .map_err(crate::pyerr)?;
+    Ok(())
 }
 
 /// The cells of the sequence `v` as a Python list, read one item at a time, their count
@@ -264,7 +270,7 @@ pub(crate) fn is_sequence(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
     if unsafe { pyo3::ffi::PySequence_Check(obj.as_ptr()) } == 0 {
         return Ok(false);
     }
-    Ok(crate::array_like::rank(obj)?.is_none_or(|r| r == 1))
+    Ok(crate::array_detect::rank(obj)?.is_none_or(|r| r == 1))
 }
 
 /// Check that `obj` is a 1-D Python sequence (not `str`, `bytes`, `bytearray`,
@@ -279,7 +285,7 @@ fn sequence_check(obj: &Bound<'_, PyAny>) -> PyResult<()> {
             obj.get_type().name()?
         )));
     }
-    if let Some(r) = crate::array_like::rank(obj)? {
+    if let Some(r) = crate::array_detect::rank(obj)? {
         if r != 1 {
             return Err(crate::errors::type_err(format!(
                 "Can't extract {r}-D `{}` as a 1-D sequence",
@@ -335,9 +341,10 @@ pub(crate) fn sequence_with_in<'py, T: Copy>(
     let snapshot_len = obj.cast_exact::<PyList>().ok().map(|list| list.len())
         .or_else(|| obj.cast_exact::<PyTuple>().ok().map(|tuple| tuple.len()));
     if let Some(len) = snapshot_len {
-        budget.check_transient(
-            len, len as u128 * size_of::<Bound<'py, PyAny>>() as u128, "sequence snapshot",
-        ).map_err(crate::pyerr)?;
+        let _ = budget
+            .workspace("sequence snapshot")
+            .reserve(len, len as u128 * size_of::<Bound<'py, PyAny>>() as u128)
+            .map_err(crate::pyerr)?;
     }
     if let Some(snapshot) = SequenceSnapshot::try_from_container(obj, "list")? {
         let held = snapshot.items.capacity() as u128 * size_of::<Bound<'py, PyAny>>() as u128;
@@ -367,9 +374,14 @@ fn sequence_values_in<'py, T: Copy>(
         let ControlFlow::Continue(item) = read(item?)? else { return Ok(None) };
         if values.is_empty() && values.capacity() == 0 {
             let initial = if snapshot.is_some() { declared } else { declared.clamp(1, INITIAL_ITEMS) };
-            budget.check_transient(declared, declared as u128 * size_of::<T>() as u128 + held, storage)
+            let _ = budget
+                .workspace(storage)
+                .reserve(declared, declared as u128 * size_of::<T>() as u128 + held)
                 .map_err(crate::pyerr)?;
-            values = volas_core::reserve_rows(initial, storage).map_err(crate::pyerr)?;
+            values = Vec::new();
+            values
+                .try_reserve_exact(initial)
+                .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, storage)))?;
         }
         let Some(item) = item else { continue };
         if values.len() == values.capacity() {
@@ -382,11 +394,13 @@ fn sequence_values_in<'py, T: Copy>(
                 let affordable = available.saturating_sub(old as u128).min(usize::MAX as u128) as usize;
                 old.saturating_mul(2).min(affordable).max(min_capacity)
             };
-            budget.check_transient(
-                min_capacity, (old as u128 + new_capacity as u128) * size_of::<T>() as u128 + held, storage,
-            ).map_err(crate::pyerr)?;
-            volas_core::reserve_row_storage(new_capacity - old, storage, |n| values.try_reserve_exact(n))
+            let _ = budget
+                .workspace(storage)
+                .reserve(min_capacity, (old as u128 + new_capacity as u128) * size_of::<T>() as u128 + held)
                 .map_err(crate::pyerr)?;
+            values
+                .try_reserve_exact(new_capacity - old)
+                .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, storage)))?;
         }
         values.push(item);
     }
@@ -441,7 +455,9 @@ pub(crate) fn string_items_in_budget<'py, T>(
     let declared = declared_len(obj)?.unwrap_or(0);
     let slot = std::mem::size_of::<T>() as u128;
     let handle = std::mem::size_of::<Bound<'_, PyAny>>() as u128;
-    let check = |budget: &volas_core::MemoryBudget, count: usize, bytes: u128| budget.check_transient(count, bytes, role).map_err(crate::pyerr);
+    let check = |budget: &volas_core::MemoryBudget, count: usize, bytes: u128| {
+        budget.workspace(role).reserve(count, bytes).map(|_| ()).map_err(crate::pyerr)
+    };
     let mut utf8 = Utf8Counter::default();
     let mut held = 0u128;
     let mut handles: Vec<Bound<'py, PyAny>> = Vec::new();
@@ -466,8 +482,9 @@ pub(crate) fn string_items_in_budget<'py, T>(
             let capacity = count.max(handles.capacity().saturating_mul(2));
             check(budget, count, resident.saturating_add((capacity as u128).saturating_mul(handle)))?;
             check(budget, count, output.saturating_add((capacity as u128).saturating_mul(handle)))?;
-            volas_core::reserve_row_storage(capacity - handles.len(), role, |n| handles.try_reserve_exact(n))
-                .map_err(crate::pyerr)?;
+            handles
+                .try_reserve_exact(capacity - handles.len())
+                .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, role)))?;
         } else {
             check(budget, count, resident.saturating_add(output))?;
         }
@@ -496,10 +513,15 @@ fn budgeted_strings<'py, T, I: Iterator<Item = Bound<'py, PyAny>>>(
         bytes = bytes.saturating_add(utf8.count(item.cast::<PyString>()?)? as u128);
     }
     let mut scope = budget.scope();
-    scope.check_transient(capacity, bytes.saturating_add(temporary), role).map_err(crate::pyerr)?;
+    let _temp = scope
+        .workspace(role)
+        .reserve(capacity, bytes.saturating_add(temporary))
+        .map_err(crate::pyerr)?;
+    drop(_temp);
     scope.charge_persistent(capacity, bytes, role).map_err(crate::pyerr)?;
     let mut out = Vec::new();
-    volas_core::reserve_row_storage(capacity, role, |n| out.try_reserve_exact(n)).map_err(crate::pyerr)?;
+    out.try_reserve_exact(capacity)
+        .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, role)))?;
     for item in items() {
         out.push(convert(code_point_copy(item.cast::<PyString>()?, role)?));
     }
@@ -515,7 +537,8 @@ pub(crate) fn code_point_copy(s: &Bound<'_, PyString>, role: &'static str) -> Py
     // place and nothing runs Python (or changes the immutable string) meanwhile.
     let data = unsafe { s.data() }?;
     let mut out = String::new();
-    volas_core::reserve_row_storage(utf8_bytes(data), role, |n| out.try_reserve_exact(n)).map_err(crate::pyerr)?;
+    out.try_reserve_exact(utf8_bytes(data))
+        .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, role)))?;
     let mut push = |unit: u32| char::from_u32(unit).map(|c| out.push(c));
     let encoded = match data {
         PyStringData::Ucs1(units) => units.iter().all(|&unit| push(u32::from(unit)).is_some()),
@@ -743,7 +766,7 @@ fn admit_str_column_builder(
     if let Some(planned) = planned {
         planned.admit_text(len, total)?;
     }
-    budget.check_transient(len, total, "str values").map_err(crate::pyerr)?;
+    let _guard = budget.workspace("str values").reserve(len, total).map_err(crate::pyerr)?;
     StrBufferBuilder::try_with_total(len, data_bytes).map_err(crate::pyerr)
 }
 
@@ -813,7 +836,9 @@ pub(crate) fn repeat_column_cell_in(
     } else {
         crate::frame_input::fixed_bytes(one.dtype(), rows, nullable)
     };
-    budget.check_transient(rows, one.allocated_bytes().saturating_add(output), "broadcast values")
+    let _guard = budget
+        .workspace("broadcast values")
+        .reserve(rows, one.allocated_bytes().saturating_add(output))
         .map_err(crate::pyerr)?;
     one.repeat_first(rows).map_err(crate::pyerr)
 }

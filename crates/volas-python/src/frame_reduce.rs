@@ -59,7 +59,10 @@ impl PyDataFrame {
     fn count_slots(&self, op: &str, axis: &Axis, count: fn(&Column) -> usize) -> PyResult<PySeries> {
         per_column(op, axis)?;
         let view = self.data_view(&mut MemoryBudget::host_default())?;
-        let mut counts = volas_core::reserve_rows(view.width(), "column counts").map_err(pyerr)?;
+        let mut counts = Vec::new();
+        counts
+            .try_reserve_exact(view.width())
+            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "column counts")))?;
         counts.extend(view.columns().iter().map(|col| count(col) as i64));
         named_values(view.names().to_vec(), Column::i64(counts))
     }

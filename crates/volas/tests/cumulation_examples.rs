@@ -69,7 +69,7 @@ fn cumulation_reports_memory_refusal_and_integer_overflow_separately() {
     let mut tight = MemoryBudget::with_cap(Some(1));
     assert!(matches!(
         Cumulator::from_frame_in_budget(&fine, TimeFrame::Min5, AggSpec::ohlcv(), &mut tight),
-        Err(VolasError::Memory(_))
+        Err(volas::time::TimeError::Core(VolasError::Memory(_)))
     ));
     assert_eq!(tight.committed(), 0);
 
@@ -82,19 +82,19 @@ fn cumulation_reports_memory_refusal_and_integer_overflow_separately() {
     let mut budget = MemoryBudget::with_cap(Some(1 << 20));
     assert!(matches!(
         Cumulator::from_frame_in_budget(&overflowing, TimeFrame::Min5, AggSpec::ohlcv(), &mut budget),
-        Err(VolasError::Overflow(_))
+        Err(volas::time::TimeError::Core(VolasError::Overflow(_)))
     ));
     assert_eq!(budget.committed(), 0);
 }
 
 #[test]
 fn directive_parse_distinguishes_syntax_from_command_and_argument_errors() {
-    assert!(matches!(parse("ma:)"), Err(VolasError::Parse(_))));
+    assert!(matches!(parse("ma:)"), Err(volas::directive::DirectiveError::Parse(_))));
     for source in [
         "ma:", "unknown_indicator:5", "linearreg:1", "supertrend:0,3",
         "stoch_momentum:0,3,3", "adosc:0,10", "kdj.k:0,3,3",
     ] {
-        assert!(matches!(parse(source), Err(VolasError::Directive(_))), "{source}");
+        assert!(matches!(parse(source), Err(volas::directive::DirectiveError::Directive(_))), "{source}");
     }
 }
 

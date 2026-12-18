@@ -49,18 +49,18 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>, mode: Op
                 .inspect_err(|error| note_column_declaration_error(py, error, Some(name)))?;
         }
     }
-    let mut metadata = budget.scope();
-    metadata.charge_persistent(names.len(), names.len() as u128 * size_of::<PandasColumnPlan<'_>>() as u128,
-        "pandas column plans").map_err(pyerr)?;
-    let mut col_plans = volas_core::reserve_rows(names.len(), "pandas column plans").map_err(pyerr)?;
+    let metadata = budget.scope();
+    let plan_ws = metadata.workspace("pandas column plans");
+    let mut col_plans = plan_ws.vec(names.len()).map_err(pyerr)?;
     let mut inspected = 0u128;
     for series in labels {
         let _pending = metadata.workspace("pandas columns").reserve(0, inspected).map_err(pyerr)?;
         let plan = PandasColumnPlan::inspect(&ctx, &series, false, mode, &metadata)?;
         let price = plan.budget();
         inspected = inspected.saturating_add(price.retained).saturating_add(price.held);
-        col_plans.push(plan);
+        col_plans.try_push(plan, &plan_ws).map_err(pyerr)?;
     }
+    let (col_plans, _col_plans_owner) = col_plans.into_parts();
     drop(labels_debit);
     let index_plan = if is_range {
         None
@@ -84,7 +84,7 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>, mode: Op
         } else {
             let text = n.str()?;
             let bytes = crate::sequence::Utf8Counter::default().count(&text)?;
-            budget.check_transient(1, bytes as u128, "pandas index name").map_err(pyerr)?;
+            let _guard = budget.workspace("pandas index name").reserve(1, bytes as u128).map_err(pyerr)?;
             Some(crate::sequence::code_point_copy(&text, "pandas index name")?)
         }
     };
@@ -131,8 +131,11 @@ fn frame_columns<'py>(
     }
     let count = labels.len();
     let names_bytes = count as u128 * size_of::<String>() as u128;
-    scope.check_transient(count, names_bytes, ROLE).map_err(pyerr)?;
-    let mut names = volas_core::reserve_rows(count, ROLE).map_err(pyerr)?;
+    let _names_guard = scope.workspace(ROLE).reserve(count, names_bytes).map_err(pyerr)?;
+    let mut names = Vec::new();
+    names
+        .try_reserve_exact(count)
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, ROLE)))?;
     names.resize_with(count, String::new);
     for (name, at) in positions {
         names[at] = name;
@@ -156,16 +159,21 @@ fn reserve_pandas_metadata(
         let old = labels.capacity();
         let capacity = volas_core::materialization::growth_capacity(old, count);
         let slot = size_of::<Bound<'_, PyAny>>() as u128;
-        budget.check_transient(count, capacity as u128 * slot, ROLE).map_err(pyerr)?;
-        volas_core::reserve_row_storage(count, ROLE, |_| labels.try_reserve_exact(capacity - labels.len()))
-            .map_err(pyerr)?;
+        let _guard = budget.workspace(ROLE).reserve(count, capacity as u128 * slot).map_err(pyerr)?;
+        labels
+            .try_reserve_exact(capacity - labels.len())
+            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, ROLE)))?;
+        drop(_guard);
         budget.charge_persistent(count, (labels.capacity() - old) as u128 * slot, ROLE).map_err(pyerr)?;
     }
     if positions.len() == positions.capacity() {
         let bytes = volas_core::materialization::hashmap_table_bytes::<String, usize>;
         let old = bytes(positions.capacity());
-        budget.check_transient(count, bytes(count), ROLE).map_err(pyerr)?;
-        volas_core::reserve_row_storage(count, ROLE, |_| positions.try_reserve(1)).map_err(pyerr)?;
+        let _guard = budget.workspace(ROLE).reserve(count, bytes(count)).map_err(pyerr)?;
+        positions
+            .try_reserve(1)
+            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, ROLE)))?;
+        drop(_guard);
         budget.charge_persistent(count, bytes(positions.capacity()) - old, ROLE).map_err(pyerr)?;
     }
     Ok(())

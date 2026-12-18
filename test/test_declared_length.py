@@ -57,8 +57,11 @@ def outcome(call):
 
 
 def _rss(pid):
-    out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
-    return int(out[0]) * 1024 if out else 0
+    out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True)
+    text = out.strip()
+    if not text.isdigit():
+        raise RuntimeError(f"unexpected ps output: {out!r}")
+    return int(text) * 1024
 
 
 def _outcome(code, timeout=120):
@@ -68,7 +71,25 @@ def _outcome(code, timeout=120):
                              stderr=subprocess.PIPE, text=True, cwd=_ROOT)
     deadline, peak = time.monotonic() + timeout, 0
     while child.poll() is None:
-        peak = max(peak, _rss(child.pid))
+        try:
+            rss = _rss(child.pid)
+        except (subprocess.CalledProcessError, RuntimeError) as exc:
+            if child.poll() is not None:
+                break
+            child.kill()
+            child.communicate(timeout=5)
+            pytest.fail(
+                f"cannot measure child RSS (ps unavailable: {exc}): "
+                "refusing to run an unbounded admission probe"
+            )
+        except OSError as exc:
+            child.kill()
+            child.communicate(timeout=5)
+            pytest.fail(
+                f"cannot measure child RSS (ps unavailable: {exc}): "
+                "refusing to run an unbounded admission probe"
+            )
+        peak = max(peak, rss)
         if peak > _RSS_LIMIT or time.monotonic() > deadline:
             child.kill()
             child.communicate()

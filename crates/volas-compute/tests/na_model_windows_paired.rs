@@ -30,8 +30,8 @@ fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() 
         let y = Column::f64(y_vals.clone());
         let period = 3;
         let batch = WindowRequest::Trailing {
-            window: period,
-            min_periods: period,
+            span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(period)),
+            min_periods: volas_compute::ObsCount(period),
             center: false,
             metric: WindowMetric::Corr,
             options: ReductionOptions::default(),
@@ -44,7 +44,7 @@ fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() 
             IndicatorKernel::Correlation { period },
         ] {
             let codec = IndicatorCodec::new(kernel, options).unwrap();
-            let col = codec.column(&[&x, &y], 0, &mut budget).unwrap();
+            let col = codec.column(&[&x, &y], volas_core::PhysicalRow(0), &mut budget).unwrap();
             for row in 0..x.len() {
                 assert_eq!(col.is_valid(row), batch.is_valid(row), "corr validity at row {row}");
                 if batch.is_valid(row) {
@@ -72,8 +72,8 @@ fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() 
     for ddof in [0usize, 1] {
         let period = 3;
         let batch = WindowRequest::Trailing {
-            window: period,
-            min_periods: period,
+            span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(period)),
+            min_periods: volas_compute::ObsCount(period),
             center: false,
             metric: WindowMetric::Cov(ddof),
             options: ReductionOptions::default(),
@@ -85,7 +85,7 @@ fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() 
             options,
         )
         .unwrap();
-        let col = codec.column(&[&x_sub, &y_sub], 0, &mut budget).unwrap();
+        let col = codec.column(&[&x_sub, &y_sub], volas_core::PhysicalRow(0), &mut budget).unwrap();
         for row in 0..x_sub.len() {
             assert_eq!(col.is_valid(row), batch.is_valid(row), "cov ddof={ddof} validity at row {row}");
             if batch.is_valid(row) {
@@ -112,8 +112,8 @@ fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() 
     let x_orth = Column::f64(near_orth_x);
     let y_orth = Column::f64(near_orth_y);
     let batch_orth = WindowRequest::Trailing {
-        window: 4,
-        min_periods: 4,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(4)),
+        min_periods: volas_compute::ObsCount(4),
         center: false,
         metric: WindowMetric::Corr,
         options: ReductionOptions::default(),
@@ -126,7 +126,7 @@ fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() 
         IndicatorKernel::Correlation { period: 4 },
     ] {
         let codec = IndicatorCodec::new(kernel, options).unwrap();
-        let col = codec.column(&[&x_orth, &y_orth], 0, &mut budget).unwrap();
+        let col = codec.column(&[&x_orth, &y_orth], volas_core::PhysicalRow(0), &mut budget).unwrap();
         assert_eq!(col.get_f64(3).to_bits(), batch_orth.get_f64(3).to_bits());
     }
 }
@@ -384,8 +384,7 @@ mod technical_indicator_participation {
 #[test]
 fn native_increase_compares_mixed_scalars_exactly_in_owned_and_word_states() {
     use volas_compute::{Clock, IndicatorCodec, IndicatorKernel, IndicatorOptions};
-    use volas_compute::resume::StepOutcome;
-    use volas_core::{MemoryBudget, Scalar};
+    use volas_core::MemoryBudget;
 
     let workspace = MemoryBudget::with_cap(Some(1 << 20)).workspace("native increase");
     for window_clock in [Clock::Positions, Clock::Observations] {
@@ -394,20 +393,34 @@ fn native_increase_compares_mixed_scalars_exactly_in_owned_and_word_states() {
             IndicatorOptions { window_clock, ..Default::default() },
         ).unwrap();
         let mut state = codec.start(0, &workspace).unwrap();
-        let mut current = vec![0.0; state.word_len()];
-        codec.write_words(&state, &mut current).unwrap();
-        let mut candidate = current.clone();
+        let mut words = vec![0.0; state.word_len()];
+        codec.write_words(&state, &mut words).unwrap();
         let bound = 1_i64 << 53;
-        for (row, (value, expected)) in [
-            (Scalar::I64(bound + 1), None),
-            (Scalar::F64(bound as f64), Some(1.0)),
-            (Scalar::I64(bound + 1), Some(0.0)),
+        let col_bad = Column::i64(vec![bound + 1]);
+        let col_f64 = Column::f64(vec![bound as f64]);
+        for (row, (col, expected)) in [
+            (&col_bad, volas_core::Scalar::NA(volas_core::DType::Bool)),
+            (&col_f64, volas_core::Scalar::Bool(true)),
+            (&col_bad, volas_core::Scalar::Bool(false)),
         ].into_iter().enumerate() {
-            assert_eq!(codec.advance_scalar_row(&mut state, row, &[value], codec.clock(), &workspace).unwrap(),
-                StepOutcome::Value(expected));
-            assert_eq!(codec.advance_scalar_words(&current, &mut candidate, row, &[value], codec.clock(), &workspace).unwrap(),
-                StepOutcome::Value(expected));
-            std::mem::swap(&mut current, &mut candidate);
+            let input = volas_compute::IndicatorInput { columns: &[col], origin: volas_core::PhysicalRow(row) };
+            assert_eq!(
+                codec.step(&mut state, input, volas_core::PhysicalRow(row), &workspace).unwrap(),
+                volas_compute::IndicatorStep::Value(expected),
+            );
+            let mut restored = codec.restore(&words, &workspace).unwrap();
+            assert_eq!(
+                codec.step(&mut restored, input, volas_core::PhysicalRow(row), &workspace).unwrap(),
+                volas_compute::IndicatorStep::Value(expected),
+            );
+            words.resize(restored.word_len(), 0.0);
+            codec.write_words(&restored, &mut words).unwrap();
+            let mut owned_words = vec![0.0; state.word_len()];
+            codec.write_words(&state, &mut owned_words).unwrap();
+            assert_eq!(
+                words.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+                owned_words.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+            );
         }
     }
 }

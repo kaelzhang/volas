@@ -121,7 +121,7 @@ fn missing_index_column_fails_fast_before_typing_columns() {
     };
     let err = read_csv_reader_in(Cursor::new(&csv[..]), &ReadCsvOptions::default(), selection, &mut MemoryBudget::host_default()).unwrap_err();
     assert!(
-        matches!(err, VolasError::ColumnNotFound(ref name) if name == "no_such_index"),
+        matches!(err, volas_io::IoError::Core(VolasError::ColumnNotFound(ref name)) if name == "no_such_index"),
         "expected fast ColumnNotFound for missing index, got {err:?}",
     );
 }
@@ -173,7 +173,7 @@ fn csv_string_index_rejects_missing_labels_and_keeps_disabled_markers() {
             assert_eq!(labels.to_vec(), [first, "ok"]);
             assert_eq!(frame.column("x").unwrap().as_i64().unwrap(), &[4, 7]);
         } else {
-            assert!(matches!(result, Err(VolasError::Value(message)) if message.contains("missing")));
+            assert!(matches!(result, Err(volas_io::IoError::Core(VolasError::Value(message))) if message.contains("missing")));
         }
     }
 }

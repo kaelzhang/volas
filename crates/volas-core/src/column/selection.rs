@@ -98,7 +98,6 @@ impl<'a> Selection<'a> {
         if self.retained == 0 {
             return Ok(self.source.clone());
         }
-        budget.check_transient(self.source.len(), self.retained, "selected column bytes")?;
         let rows = self.source.len();
         let source = self.source;
         let replacement = &self.replacement;
@@ -176,6 +175,7 @@ fn price(
 ) -> Result<u128> {
     let mut changed = false;
     let mut missing = false;
+    let mut present = false;
     let mut payload = 0u128;
     for i in 0..source.len() {
         let keep = keep_at(i);
@@ -183,13 +183,17 @@ fn price(
             changed |= source.is_valid_in_bounds(i) || keep == Some(false) && !matches!(replacement, Replacement::Missing);
         }
         let value = picked(source, replacement, i, keep).cast(target)?;
-        missing |= matches!(value, Cell::Missing);
+        if matches!(value, Cell::Missing) {
+            missing = true;
+        } else {
+            present = true;
+        }
         if let Cell::Text(s) = value {
             payload += s.len() as u128;
         }
     }
     Ok(if changed || target != source.dtype() {
-        storage_bytes(target, source.len(), missing, payload)
+        admitted_peak_bytes(target, source.len(), missing, missing && !present, payload)
     } else {
         0
     })
@@ -267,36 +271,61 @@ fn picked<'a>(source: &'a Column, replacement: &'a Replacement<'_>, i: usize, ke
 
 pub(crate) fn storage_bytes(target: DType, rows: usize, missing: bool, payload_bytes: u128) -> u128 {
     let validity = if missing {
-        let words = crate::validity::words_for(rows) as u128 * 8;
-        if words > 0 {
-            words
-                .saturating_add(crate::BUFFER_OWNER_BYTES)
-                .saturating_add(crate::VALIDITY_OWNER_BYTES)
-        } else {
-            0
-        }
+        crate::validity::words_for(rows) as u128 * 8
     } else {
         0
     };
     let payload = if target == DType::Utf8 {
+        let offsets = (rows as u128 + 1).saturating_mul(8);
+        offsets.saturating_add(payload_bytes)
+    } else {
+        (rows as u128).saturating_mul(super::capacity::fixed_elem_bytes(target) as u128)
+    };
+    payload.saturating_add(validity)
+}
+
+pub(crate) fn admitted_peak_bytes(
+    target: DType,
+    rows: usize,
+    missing: bool,
+    all_missing: bool,
+    payload_bytes: u128,
+) -> u128 {
+    let validity_packed = missing && !all_missing && rows > 0;
+    let validity = if validity_packed {
+        (crate::validity::words_for(rows) as u128)
+            .saturating_mul(8)
+            .saturating_add(Buffer::<u64>::VEC_OWNER_BYTES as u128)
+            .saturating_add(crate::validity::Bitmap::SHARED_BYTES as u128)
+    } else {
+        0
+    };
+    let data = if target == DType::Utf8 {
         let offsets = (rows as u128 + 1)
             .saturating_mul(8)
-            .saturating_add(crate::BUFFER_OWNER_BYTES);
-        let data = if payload_bytes > 0 {
-            payload_bytes.saturating_add(crate::BUFFER_OWNER_BYTES)
+            .saturating_add(Buffer::<i64>::VEC_OWNER_BYTES as u128);
+        let bytes = if payload_bytes > 0 {
+            payload_bytes.saturating_add(Buffer::<u8>::VEC_OWNER_BYTES as u128)
         } else {
             0
         };
-        offsets.saturating_add(data)
+        offsets.saturating_add(bytes)
+    } else if rows == 0 {
+        0
     } else {
-        let elem = (rows as u128).saturating_mul(super::capacity::fixed_elem_bytes(target) as u128);
-        if elem > 0 {
-            elem.saturating_add(crate::BUFFER_OWNER_BYTES)
-        } else {
-            0
-        }
+        let owner = match target {
+            DType::F64 => Buffer::<f64>::VEC_OWNER_BYTES,
+            DType::F32 => Buffer::<f32>::VEC_OWNER_BYTES,
+            DType::I64 | DType::Datetime => Buffer::<i64>::VEC_OWNER_BYTES,
+            DType::I32 => Buffer::<i32>::VEC_OWNER_BYTES,
+            DType::Bool => Buffer::<bool>::VEC_OWNER_BYTES,
+            DType::Utf8 => unreachable!(),
+        } as u128;
+        (rows as u128)
+            .saturating_mul(super::capacity::fixed_elem_bytes(target) as u128)
+            .saturating_add(owner)
     };
-    payload.saturating_add(validity)
+    data.saturating_add(validity)
 }
 
 fn build_in<'a, I: Iterator<Item = Cell<'a>>>(
@@ -306,15 +335,27 @@ fn build_in<'a, I: Iterator<Item = Cell<'a>>>(
     scope: &mut BudgetScope<'_>,
 ) -> Result<Column> {
     let mut missing = false;
+    let mut present = false;
     let mut payload_bytes = 0u128;
     for cell in cells() {
-        missing |= matches!(cell, Cell::Missing);
+        if matches!(cell, Cell::Missing) {
+            missing = true;
+        } else {
+            present = true;
+        }
         if let Cell::Text(text) = cell {
             payload_bytes += text.len() as u128;
         }
     }
+    let all_missing = missing && !present;
     let workspace = scope.workspace("selected column bytes");
-    let valid = if missing {
+    let peak = admitted_peak_bytes(target, rows, missing, all_missing, payload_bytes);
+    if peak > 0 {
+        drop(workspace.reserve(rows, peak)?);
+    }
+    let valid = if all_missing {
+        Validity::missing_prefix(rows, rows)
+    } else if missing {
         let words_ws = workspace.with_role("validity words");
         let count = crate::validity::words_for(rows);
         let mut words = words_ws.vec(count)?;
@@ -389,8 +430,6 @@ impl Column {
             Some(true) => {
                 check_shape(self, &replacement)?;
                 check_domain(self.dtype(), &replacement)?;
-                let lower = storage_bytes(self.dtype(), self.len(), false, 0);
-                budget.check_transient(self.len(), lower, "selected column bytes")?;
             }
             None => {}
         }

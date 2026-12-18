@@ -270,6 +270,7 @@ pub(super) fn local_cursor(
 
 pub(super) struct Pipeline {
     stages: Vec<PipelineStage>,
+    _owner: volas_core::materialization::AllocationOwner,
 }
 
 impl Pipeline {
@@ -362,9 +363,7 @@ impl Pipeline {
         workspace: &AdmittedWorkspace,
         packed: bool,
     ) -> Result<Self> {
-        workspace.check(rows, spec.sizes(rows)?.1)?;
-        let mut stages = workspace.alloc_vec(spec.len(), 0)?;
-        let mut resident = stages.capacity() as u128 * size_of::<PipelineStage>() as u128;
+        let (mut stages, _owner) = workspace.vec(spec.len())?.into_parts();
         for i in 0..spec.len() {
             let stage = spec.at(i).for_prefix(rows);
             let stage_ws = workspace.clone();
@@ -374,48 +373,9 @@ impl Pipeline {
                 }
                 _ => stage.start(&stage_ws)?,
             };
-            resident = resident.saturating_add(stage_allocated_bytes(&state));
             stages.push(PipelineStage { state, last: None });
         }
-        Ok(Self { stages })
-    }
-
-    pub(super) fn capture_scalar_tail(
-        mut self,
-        spec: PipelineSpec,
-        cursor: IndicatorCursor,
-        width: usize,
-        workspace: &AdmittedWorkspace,
-    ) -> Result<Vec<f64>> {
-        let final_stage = self.stages.pop().expect("scalar extrema stage");
-        let StageState::Window(mut window) = final_stage.state else {
-            unreachable!("scalar extrema stage")
-        };
-        window.discard_derived_queues();
-        let prior_stages = self.stages.len();
-        let mut prefix = [0.0; 2 * LOCAL + GainLossActivity::WORDS];
-        let start = if let Some(stage) = self.stages.first() {
-            write_optional_row(stage.last, &mut prefix[..LOCAL]);
-            let end = LOCAL + GainLossActivity::WORDS;
-            stage.state.write(spec.at(0), &mut prefix[LOCAL..end]);
-            end
-        } else {
-            0
-        };
-        write_optional_row(final_stage.last, &mut prefix[start..start + LOCAL]);
-        drop(self);
-        let mut words = workspace.alloc_vec(width, window.allocated_bytes())?;
-        words.resize(width, 0.0);
-        let offset = super::HEADER + start + LOCAL;
-        words[super::HEADER..offset].copy_from_slice(&prefix[..start + LOCAL]);
-        let StageSpec::Window(window_spec) = spec.at(prior_stages) else {
-            unreachable!("scalar extrema specification")
-        };
-        window.write(
-            window_spec.for_prefix(cursor.range().len()),
-            &mut words[offset..],
-        );
-        Ok(words)
+        Ok(Self { stages, _owner })
     }
 
     pub(super) fn allocated_bytes(&self) -> u128 {
@@ -437,7 +397,6 @@ impl Pipeline {
         workspace: &AdmittedWorkspace,
     ) -> super::StepResult<(bool, Option<f64>)> {
         let mut resident = self.allocated_bytes();
-        workspace.check(1, resident)?;
         let stochastic_tail = match spec {
             PipelineSpec::Stochastic {
                 rsi_period: None,
@@ -466,7 +425,7 @@ impl Pipeline {
                     // Both cascades are infallible once their shared input is
                     // admitted and generated NaNs cannot raise.
                     let value = Wide::of(value);
-                    let a = super::borrowed::advance_smooth(
+                    let a = advance_smooth(
                         fast_state,
                         spec.at(0),
                         absolute,
@@ -474,7 +433,7 @@ impl Pipeline {
                         options.recursive_clock,
                         options.nan_policy,
                     )?;
-                    let b = super::borrowed::advance_smooth(
+                    let b = advance_smooth(
                         slow_state,
                         spec.at(1),
                         absolute,
@@ -567,7 +526,7 @@ impl Pipeline {
                 // The price reads precede this final stage. Under these
                 // policies the projection cannot reject an IEEE NaN.
                 let output = match &mut average.state {
-                    StageState::Smooth(stages) => super::borrowed::advance_smooth(
+                    StageState::Smooth(stages) => advance_smooth(
                         stages,
                         stage,
                         absolute,
@@ -599,9 +558,7 @@ impl Pipeline {
                 last_observation: extrema.last,
                 ..cursor
             };
-            let spill = crate::admission::admit_wide_spill(
-                window_spec.period, workspace, resident,
-            )?;
+            let spill = workspace.admit_wide_spill()?;
             let Some(update) = window.preview(
                 window_spec,
                 local,
@@ -655,21 +612,17 @@ impl Pipeline {
         cursor: IndicatorCursor,
         workspace: &AdmittedWorkspace,
     ) -> Result<Self> {
-        let rows = cursor.range().len();
-        workspace.check(rows, spec.sizes(rows)?.1)?;
-        let mut stages = workspace.alloc_vec(spec.len(), 0)?;
-        let mut resident = stages.capacity() as u128 * size_of::<PipelineStage>() as u128;
+        let (mut stages, _owner) = workspace.vec(spec.len())?.into_parts();
         spec.walk(words, cursor, |math, stage_words, local| {
             let stage_ws = workspace.clone();
             let state = math.decode(stage_words, local, &stage_ws)?;
-            resident = resident.saturating_add(stage_allocated_bytes(&state));
             stages.push(PipelineStage {
                 state,
                 last: local.last_observation,
             });
             Ok(())
         })?;
-        Ok(Self { stages })
+        Ok(Self { stages, _owner })
     }
 }
 
@@ -695,28 +648,41 @@ pub(super) fn preview(
 ) -> super::StepResult<Option<Projection>> {
     *candidate = Update::Hold;
     if let (StageState::Window(window), StageSpec::Window(spec)) = (state, spec) {
-        let spill = crate::admission::admit_wide_spill(spec.period, workspace, resident)?;
-        let Some(update) = window.preview(
-            spec,
-            cursor,
-            row,
-            values,
-            options.window_clock,
-            options.recursive_clock,
-            &spill,
-            workspace,
-        )?
-        else {
+        let eval_with = |spill: &volas_numeric::SpillBudget| -> super::StepResult<Option<(WindowUpdate, Option<Projection>)>> {
+            let Some(update) = window.preview(
+                spec,
+                cursor,
+                row,
+                values,
+                options.window_clock,
+                options.recursive_clock,
+                spill,
+                workspace,
+            )?
+            else {
+                return Ok(None);
+            };
+            let output = window.project_pending(
+                window.storage_spec(spec),
+                &update,
+                options.window_clock,
+                cursor.history_start,
+                spill,
+                workspace,
+            )?;
+            Ok(Some((update, output)))
+        };
+        let evaluated = match eval_with(&crate::buf::INLINE_SPILL) {
+            Ok(res) => res,
+            Err(super::StepError::Error(volas_core::VolasError::Memory(_))) => {
+                let spill = workspace.admit_wide_spill()?;
+                eval_with(&spill)?
+            }
+            Err(err) => return Err(err),
+        };
+        let Some((update, output)) = evaluated else {
             return Ok(None);
         };
-        let output = window.project_pending(
-            window.storage_spec(spec),
-            &update,
-            options.window_clock,
-            cursor.history_start,
-            &spill,
-            workspace,
-        )?;
         let needed = spec.for_prefix(row + 1 - cursor.history_start);
         let growth = window.stage_extent(needed, workspace, resident)?;
         *candidate = Update::Window(spec, update, growth);
@@ -728,11 +694,11 @@ pub(super) fn preview(
     let value = match (state, spec) {
         (StageState::Smooth(stages), StageSpec::Smooth { .. }) => {
             let mut stages = stages.clone();
-            let result = super::borrowed::advance_smooth(
+            let result = advance_smooth(
                 &mut stages,
                 spec,
                 row,
-                super::borrowed::smooth_input(value, values),
+                smooth_input(value, values),
                 options.recursive_clock,
                 options.nan_policy,
             )?;
@@ -744,7 +710,7 @@ pub(super) fn preview(
             let value = mass_ratio(
                 &mut stages[..2],
                 row,
-                super::borrowed::smooth_input(value, values),
+                smooth_input(value, values),
                 options.recursive_clock,
                 options.nan_policy,
             )?;
@@ -767,7 +733,7 @@ pub(super) fn preview(
         (StageState::Mama(activity), StageSpec::Mama) => {
             let mut activity = activity.clone();
             let result =
-                match activity.advance_mama_wide(super::borrowed::smooth_input(value, values)) {
+                match activity.advance_mama_wide(smooth_input(value, values)) {
                     Ok(value) => value.map(|wide| Projection::wide(wide.value(), wide)),
                     Err(_) => return Err(super::StepError::RescaleDeclined),
                 };
@@ -792,6 +758,92 @@ pub(super) fn preview(
     Ok(value)
 }
 
+pub(super) fn classify(values: &[Option<f64>], policy: volas_core::NanPolicy) -> Result<bool> {
+    use crate::missing::{KernelRow, admit_participation};
+    use volas_core::missing::CellFact;
+    Ok(admit_participation(values.iter().copied().map(CellFact::of_f64), policy)? != KernelRow::Gap)
+}
+
+pub(super) fn smooth_input(value: f64, words: &[Option<f64>]) -> Wide {
+    match words {
+        [Some(significand), Some(low), Some(high)] => Wide::from_state_words([*significand, *low, *high])
+            .expect("pipeline supplies a canonical wide signal"),
+        _ => Wide::of(value),
+    }
+}
+
+pub(super) struct CascadeValues {
+    pub(super) rounded: [f64; 6],
+    pub(super) scaled: [Option<Wide>; 6],
+}
+
+pub(super) fn advance_cascade(
+    stages: &mut [Stage],
+    absolute: usize,
+    input: Wide,
+    clock: Clock,
+    policy: volas_core::NanPolicy,
+    wide_cascade: bool,
+) -> Result<Option<CascadeValues>> {
+    let mut outputs = [0.0; 6];
+    let mut scaled = [None; 6];
+    let mut value = input.value();
+    let mut incoming = (wide_cascade && input.is_finite() && input != Wide::of(value)).then_some(input);
+    for (i, stage) in stages.iter_mut().enumerate() {
+        if i != 0 && value.is_nan() && !classify(&[Some(value)], policy)? {
+            return Ok(None);
+        }
+        let next = if wide_cascade {
+            stage.advance_cascade_input(absolute, value, clock, incoming)
+        } else {
+            stage.advance_rounded_ema(absolute, value, clock)
+        };
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        value = next;
+        outputs[i] = next;
+        incoming = None;
+        if wide_cascade {
+            let live = stage.seeded().expect("the stage projected").scaled();
+            if !live.scale().is_plain() {
+                let wide = live.wide_values()[0];
+                scaled[i] = Some(wide);
+                incoming = (wide.is_finite() && wide != Wide::of(next)).then_some(wide);
+            }
+        }
+    }
+    Ok(Some(CascadeValues { rounded: outputs, scaled }))
+}
+
+pub(super) fn advance_smooth(
+    stages: &mut [Stage; 6],
+    spec: StageSpec,
+    absolute: usize,
+    value: Wide,
+    clock: Clock,
+    policy: volas_core::NanPolicy,
+) -> Result<Option<Projection>> {
+    let StageSpec::Smooth { codec, kind, stages: count, rounded, .. } = spec else {
+        unreachable!()
+    };
+    let period = codec.parameters().1;
+    Ok(advance_cascade(&mut stages[..count], absolute, value, clock, policy, !rounded)?.map(|output| {
+        let CascadeValues { rounded: value, scaled: wide } = output;
+        let rounded = super::MaStage::project_cascade(period, kind, value);
+        let needs_wide = wide.iter().any(Option::is_some)
+            || !rounded.is_finite()
+            || (value.iter().all(|value| value.abs() < f64::from_bits((1023 - 1000) << 52))
+                && value.iter().any(|&value| value != 0.0));
+        if needs_wide {
+            let wide = std::array::from_fn(|i| wide[i].unwrap_or_else(|| Wide::of(value[i])));
+            Projection::wide(rounded, super::MaStage::project_cascade_wide(period, kind, value, wide, rounded))
+        } else {
+            Projection::value(rounded)
+        }
+    }))
+}
+
 pub(super) fn mass_ratio(
     stages: &mut [Stage],
     row: usize,
@@ -800,7 +852,7 @@ pub(super) fn mass_ratio(
     policy: volas_core::NanPolicy,
 ) -> Result<Option<Projection>> {
     Ok(
-        super::borrowed::advance_cascade(stages, row, range, clock, policy, true)?.map(|values| {
+        advance_cascade(stages, row, range, clock, policy, true)?.map(|values| {
             let first = values.scaled[0].unwrap_or_else(|| Wide::of(values.rounded[0]));
             let second = values.scaled[1].unwrap_or_else(|| Wide::of(values.rounded[1]));
             Projection::value((first / second).value())
@@ -813,155 +865,4 @@ pub(super) fn elapsed(cursor: IndicatorCursor, absolute: usize, clock: crate::Cl
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use volas_core::{MemoryBudget, NanPolicy, Validity};
-
-    #[test]
-    fn packed_scalar_capture_matches_owned_history_across_wrap_and_missing_values() {
-        let rows = 145;
-        let mut values: Vec<_> = (0..rows).map(|row| (row % 13) as f64).collect();
-        values[80] = f64::NAN;
-        let validity =
-            Validity::from_valid_iter(rows, (0..rows).map(|row| !matches!(row, 10 | 81))).unwrap();
-        let input = Column::f64_with(values, validity).unwrap();
-        let inputs = [&input];
-        let budget = MemoryBudget::host_default();
-        let workspace = budget.workspace("packed scalar checkpoint");
-        let origin = 200;
-        let marks = [64, 65, 66, 126];
-        for rsi_period in [1, 2] {
-            for clock in [Clock::Observations, Clock::Positions] {
-                for nan_policy in [NanPolicy::Propagate, NanPolicy::Omit] {
-                    let options = IndicatorOptions {
-                        nan_policy,
-                        window_clock: clock,
-                        recursive_clock: clock,
-                    };
-                    let kernel = IndicatorKernel::Stochastic {
-                        period: 65,
-                        stages: [None; 2],
-                        rsi_period: Some(rsi_period),
-                    };
-                    let codec = super::super::IndicatorCodec::new(kernel, options).unwrap();
-                    let pass = codec
-                        .capture_pass(&inputs, origin, 0..rows, &marks, &workspace)
-                        .unwrap();
-                    for (end, actual) in pass.points.iter().chain([
-                        (origin + rows - 1, pass.before.as_slice()),
-                        (origin + rows, pass.after.as_slice()),
-                    ]) {
-                        let fresh = codec
-                            .capture(&inputs, origin, 0..end - origin, &workspace)
-                            .unwrap();
-                        let mut expected = vec![0.0; fresh.word_len()];
-                        codec.write_words(&fresh, &mut expected).unwrap();
-                        assert_eq!(actual.len(), expected.len());
-                        assert!(
-                            actual
-                                .iter()
-                                .zip(expected)
-                                .all(|(a, b)| a.to_bits() == b.to_bits()),
-                            "rsi={rsi_period} {clock:?} {nan_policy:?}, endpoint {end}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn pipeline_decode_rejects_non_causal_stage_observations_matching_inspect() {
-        let rows = 30;
-        let values: Vec<_> = (0..rows).map(|row| 100.0 + (row as f64) * 0.5).collect();
-        let input = Column::f64(values);
-        let inputs = [&input];
-        let options = IndicatorOptions::default();
-
-        let budget = MemoryBudget::host_default();
-        let workspace = budget.workspace("pipeline causal decode");
-
-        // Case 1: Difference pipeline (MovingAverageDifference with signal: stages 0 and 1 are sources)
-        let diff_kernel = IndicatorKernel::MovingAverageDifference {
-            fast: MaStage::ema(3),
-            slow: MaStage::ema(6),
-            signal: Some(MaStage::ema(3)),
-            histogram: false,
-        };
-        let diff = super::super::IndicatorCodec::new(diff_kernel.clone(), options).unwrap();
-        let state_full = diff.capture(&inputs, 0, 0..rows, &workspace).unwrap();
-        let state_prev = diff.capture(&inputs, 0, 0..rows - 1, &workspace).unwrap();
-        let mut words = vec![0.0; state_full.word_len()];
-        let mut prev_words = vec![0.0; state_prev.word_len()];
-        diff.write_words(&state_full, &mut words).unwrap();
-        diff.write_words(&state_prev, &mut prev_words).unwrap();
-        assert!(diff.inspect_words(words.len(), |i| words[i]).is_ok());
-
-        let spec = PipelineSpec::of(&diff_kernel).unwrap();
-        let header = super::super::HEADER;
-        let s0_offset = header;
-        let s0_len = LOCAL + spec.at(0).for_prefix(rows).word_len().unwrap();
-        let s1_offset = s0_offset + s0_len;
-        let s1_len = LOCAL + spec.at(1).for_prefix(rows).word_len().unwrap();
-
-        // 1a. Source stage 0 spliced from rows - 1: internally valid, but local.last_observation != cursor.last_observation
-        let mut bad_s0 = words.clone();
-        bad_s0[s0_offset..s0_offset + s0_len]
-            .copy_from_slice(&prev_words[s0_offset..s0_offset + s0_len]);
-        assert!(
-            diff.inspect_words(bad_s0.len(), |i| bad_s0[i]).is_err(),
-            "inspect_words must reject stage 0 mismatch"
-        );
-        assert!(
-            diff.restore(&bad_s0, &budget.workspace("indicator checkpoint")).is_err(),
-            "restore must reject stage 0 mismatch"
-        );
-
-        // 1b. Source stage 1 (in Difference pipeline) spliced from rows - 1
-        let mut bad_s1 = words.clone();
-        bad_s1[s1_offset..s1_offset + s1_len]
-            .copy_from_slice(&prev_words[s1_offset..s1_offset + s1_len]);
-        assert!(
-            diff.inspect_words(bad_s1.len(), |i| bad_s1[i]).is_err(),
-            "inspect_words must reject stage 1 mismatch"
-        );
-        assert!(
-            diff.restore(&bad_s1, &budget.workspace("indicator checkpoint")).is_err(),
-            "restore must reject stage 1 mismatch"
-        );
-
-        // Case 2: Non-Difference multi-stage pipeline (Stochastic with two EMA stages):
-        //         splice stage 1 from rows - 1 while keeping stage 2 at rows (downstream > upstream).
-        let stoch_kernel = IndicatorKernel::Stochastic {
-            period: 5,
-            stages: [Some(MaStage::ema(3)), Some(MaStage::ema(3))],
-            rsi_period: Some(2),
-        };
-        let stoch = super::super::IndicatorCodec::new(stoch_kernel.clone(), options).unwrap();
-        let s_full = stoch.capture(&inputs, 0, 0..rows, &workspace).unwrap();
-        let s_prev = stoch.capture(&inputs, 0, 0..rows - 1, &workspace).unwrap();
-        let mut s_words = vec![0.0; s_full.word_len()];
-        let mut s_prev_words = vec![0.0; s_prev.word_len()];
-        stoch.write_words(&s_full, &mut s_words).unwrap();
-        stoch.write_words(&s_prev, &mut s_prev_words).unwrap();
-        assert!(stoch.inspect_words(s_words.len(), |i| s_words[i]).is_ok());
-
-        let s_spec = PipelineSpec::of(&stoch_kernel).unwrap();
-        let t0_len = LOCAL + s_spec.at(0).for_prefix(rows).word_len().unwrap();
-        let t1_off = header + t0_len;
-        let t1_len = LOCAL + s_spec.at(1).for_prefix(rows).word_len().unwrap();
-        let mut bad_monotone = s_words.clone();
-        bad_monotone[t1_off..t1_off + t1_len]
-            .copy_from_slice(&s_prev_words[t1_off..t1_off + t1_len]);
-        assert!(
-            stoch
-                .inspect_words(bad_monotone.len(), |i| bad_monotone[i])
-                .is_err(),
-            "inspect_words must reject downstream > upstream"
-        );
-        assert!(
-            stoch.restore(&bad_monotone, &budget.workspace("indicator checkpoint")).is_err(),
-            "restore must reject downstream > upstream"
-        );
-    }
-}
+mod tests;

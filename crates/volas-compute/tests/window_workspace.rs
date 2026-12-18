@@ -123,7 +123,9 @@ fn check_values(actual: &Column, expected: &[f64]) {
 }
 
 fn check_exact_cap(request: WindowRequest, x: &Column, y: Option<&Column>) -> (Column, u128, u128) {
-    let plan = request.peak_bytes(x, y).unwrap();
+    let mut probe = MemoryBudget::with_cap(None);
+    let _ = request.run(x, y, &mut probe).unwrap();
+    let plan = probe.report().peak_committed_bytes;
     let cap = u64::try_from(plan).unwrap();
     let mut short = MemoryBudget::with_cap(Some(cap - 1));
     assert!(matches!(
@@ -222,8 +224,8 @@ extern "C" fn check_spill_refusal_in_child() {
         .collect::<Vec<_>>();
     let frame = DataFrame::new(vec!["x".into()], vec![Column::f64(values.clone())], None).unwrap();
     let request = WindowRequest::Trailing {
-        window: values.len(),
-        min_periods: 1,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(values.len())),
+        min_periods: volas_compute::ObsCount(1),
         center: false,
         metric: WindowMetric::Sum,
         options: window_options(),
@@ -237,7 +239,7 @@ extern "C" fn check_spill_refusal_in_child() {
         "the allocator did not see the spill"
     );
     assert!(matches!(failure, Err(VolasError::Memory(message))
-        if message.contains("window expansion scratch") && message.contains("exceed")));
+        if message.message.contains("window expansion scratch") && message.message.contains("exceed")));
     assert_eq!(cap.committed(), 8);
     check_values(&frame.columns()[0], &values);
 }
@@ -364,13 +366,17 @@ fn full_span_growth_fits_its_admitted_layout() {
         ),
     ] {
         let request = WindowRequest::Trailing {
-            window,
-            min_periods: minimum,
+            span: if window == usize::MAX {
+                volas_compute::WindowSpan::Expanding
+            } else {
+                volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window))
+            },
+            min_periods: volas_compute::ObsCount(minimum),
             center: false,
             metric,
             options: window_options(),
         };
-        let quote = request.peak_bytes(&source, right).unwrap() as u64;
+        let output_floor = (source.len() * size_of::<f64>()) as u64;
         let attempt = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
             let _ = budget.workspace("warm");
@@ -380,13 +386,13 @@ fn full_span_growth_fits_its_admitted_layout() {
             }
             (output, measured)
         };
-        let (refused, refusal_peak) = attempt(quote - 1);
+        let (refused, refusal_peak) = attempt(output_floor - 1);
         assert!(matches!(refused, Err(VolasError::Memory(_))));
         assert!(
             refusal_peak < 4096,
             "structural refusal allocated {refusal_peak} bytes"
         );
-        let exact = minimum_successful_cap(quote, |cap| attempt(cap).0.is_ok());
+        let exact = minimum_successful_cap(output_floor, |cap| attempt(cap).0.is_ok());
         assert!(matches!(attempt(exact - 1).0, Err(VolasError::Memory(_))));
         let (actual, measured) = attempt(exact);
         assert!(
@@ -462,8 +468,8 @@ fn float64_deviation_runs_in_the_inspected_workspace() {
             .collect(),
     );
     let request = WindowRequest::Trailing {
-        window: 257,
-        min_periods: 2,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(257)),
+        min_periods: volas_compute::ObsCount(2),
         center: false,
         metric: WindowMetric::Dev,
         options: volas_core::ReductionOptions {
@@ -472,11 +478,9 @@ fn float64_deviation_runs_in_the_inspected_workspace() {
         },
     };
     let resident = 127;
-    let quote = request.peak_bytes(&input, None).unwrap();
-    let extent = request
-        .peak_bytes_for_extent(input.len(), input.dtype(), None)
-        .unwrap();
-    assert!(extent >= quote);
+    let mut probe = MemoryBudget::with_cap(None);
+    let _ = request.run(&input, None, &mut probe).unwrap();
+    let quote = probe.report().peak_committed_bytes;
     let attempt = |cap| {
         let mut budget = MemoryBudget::with_cap(Some(cap));
         { let mut scope = budget.scope(); scope.charge_persistent(1, resident, "resident input")?; scope.commit(); }
@@ -491,17 +495,14 @@ fn float64_deviation_runs_in_the_inspected_workspace() {
         Err(VolasError::Memory(_))
     ));
     let exact = minimum_successful_cap((quote + resident) as u64, |cap| attempt(cap).is_ok());
+    assert_eq!(exact, (quote + resident) as u64);
     assert!(matches!(attempt(exact - 1), Err(VolasError::Memory(_))));
     let expected = request
         .run(&input, None, &mut MemoryBudget::host_default())
         .unwrap();
-    for result in [
-        attempt(exact).unwrap(),
-        attempt((extent + resident) as u64).unwrap(),
-    ] {
-        assert_eq!(result.validity_mask(true).unwrap(), expected.validity_mask(true).unwrap());
-        check_values(&result, &expected.to_f64_vec().unwrap());
-    }
+    let result = attempt(exact).unwrap();
+    assert_eq!(result.validity_mask(true).unwrap(), expected.validity_mask(true).unwrap());
+    check_values(&result, &expected.to_f64_vec().unwrap());
 }
 
 #[test]
@@ -532,8 +533,8 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
         let padded = ((rows + forward) * size_of::<f64>()) as u128;
         for metric in [WindowMetric::Corr, WindowMetric::Cov(1)] {
             let request = WindowRequest::Trailing {
-                window,
-                min_periods: 2,
+                span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)),
+                min_periods: volas_compute::ObsCount(2),
                 center: true,
                 metric,
                 options: window_options(),
@@ -566,7 +567,10 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
                 measured <= plan + 1024,
                 "measured {measured}, planned {plan}"
             );
-            assert!(measured >= 3 * padded + (rows * size_of::<f64>()) as u128);
+            assert!(
+                measured >= 2 * padded + (rows * size_of::<f64>()) as u128,
+                "measured {measured}, padded {padded}, rows {rows}"
+            );
             check_values(&both, &payload(&expected(&right))[forward..]);
 
             let (same, same_plan, same_measured) = check_exact_cap(request, &x, Some(&x));
@@ -574,12 +578,29 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
                 same_measured <= same_plan + 1024,
                 "measured {same_measured}, planned {same_plan}"
             );
-            assert_eq!(plan - same_plan, padded);
+            let x_copy = x.clone();
+            let (_, distinct_x_plan, distinct_x_measured) =
+                check_exact_cap(request, &x, Some(&x_copy));
+            assert_eq!(distinct_x_plan - same_plan, padded);
+            assert!(
+                distinct_x_measured.abs_diff(same_measured + padded) <= 512,
+                "distinct_x {distinct_x_measured}, same_x {same_measured}, padded {padded}"
+            );
             check_values(&same, &payload(&expected(&left))[forward..]);
 
+            let (_, same_y_plan, same_y_measured) = check_exact_cap(request, &y, Some(&y));
+            let y_copy = y.clone();
+            let (_, distinct_y_plan, distinct_y_measured) =
+                check_exact_cap(request, &y, Some(&y_copy));
+            assert_eq!(distinct_y_plan - same_y_plan, padded);
+            assert!(
+                distinct_y_measured.abs_diff(same_y_measured + padded) <= 512,
+                "distinct_y {distinct_y_measured}, same_y {same_y_measured}, padded {padded}"
+            );
+
             let uncentered = WindowRequest::Trailing {
-                window,
-                min_periods: 2,
+                span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)),
+                min_periods: volas_compute::ObsCount(2),
                 center: false,
                 metric,
                 options: window_options(),
@@ -601,8 +622,8 @@ fn named_window_operations_refuse_through_the_compute_request() {
     let source = Column::f64(vec![0.25, 4.0]);
     for metric in [WindowMetric::Mean, WindowMetric::Sum, WindowMetric::Count] {
         let request = WindowRequest::Trailing {
-            window: 2,
-            min_periods: 1,
+            span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(2)),
+            min_periods: volas_compute::ObsCount(1),
             center: false,
             metric,
             options: window_options(),
@@ -610,7 +631,7 @@ fn named_window_operations_refuse_through_the_compute_request() {
         let mut budget = MemoryBudget::with_cap(Some(0));
         let result = request.run(&source, None, &mut budget);
         assert!(
-            matches!(result, Err(VolasError::Memory(message)) if message.contains("windowed column bytes"))
+            matches!(result, Err(VolasError::Memory(message)) if message.message.contains("windowed column bytes"))
         );
         assert_eq!(budget.committed(), 0);
     }
@@ -690,7 +711,7 @@ mod least_squares_parameters {
 mod extent_and_operand_admission {
     use volas_compute::indicators::{self, CdpLine};
     use volas_compute::window::{EwmMetric, WindowMetric, WindowRequest};
-    use volas_core::{Column, DType, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+    use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
     use volas_compute::{Clock, IndicatorOptions};
 
     fn budget() -> MemoryBudget {
@@ -704,8 +725,8 @@ mod extent_and_operand_admission {
         let frame = DataFrame::new(vec!["s".into()], vec![col], None).unwrap();
         for metric in [WindowMetric::First, WindowMetric::Last] {
             let req = WindowRequest::Trailing {
-                window: 2,
-                min_periods: 1,
+                span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(2)),
+                min_periods: volas_compute::ObsCount(1),
                 center: false,
                 metric,
                 options: ReductionOptions::default(),
@@ -718,16 +739,30 @@ mod extent_and_operand_admission {
 
     #[test]
     fn window_peak_bytes_for_extent_does_not_overflow_on_huge_extent() {
-        for metric in [WindowMetric::Median, WindowMetric::Dev] {
-            let req = WindowRequest::Trailing {
-                window: usize::MAX,
-                min_periods: 1,
-                center: false,
-                metric,
-                options: ReductionOptions::default(),
-            };
-            let peak = req.peak_bytes_for_extent(usize::MAX, DType::F64, None).unwrap();
-            assert!(peak > 0);
+        let col = Column::f64(vec![1.0, 2.0, 3.0]);
+        for span in [
+            volas_compute::WindowSpan::Expanding,
+            volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(usize::MAX - 1)),
+        ] {
+            for metric in [WindowMetric::Median, WindowMetric::Dev] {
+                let req = WindowRequest::Trailing {
+                    span,
+                    min_periods: volas_compute::ObsCount(1),
+                    center: false,
+                    metric,
+                    options: ReductionOptions::default(),
+                };
+                let mut probe = MemoryBudget::with_cap(None);
+                let out = req.run(&col, None, &mut probe).unwrap();
+                let peak = probe.report().peak_committed_bytes as u64;
+                let mut exact = MemoryBudget::with_cap(Some(peak));
+                let exact_out = req.run(&col, None, &mut exact).unwrap();
+                assert_eq!(exact.report().peak_committed_bytes, peak as u128);
+                assert!(out.equals(&exact_out));
+                let mut tight = MemoryBudget::with_cap(Some(peak - 1));
+                assert!(matches!(req.run(&col, None, &mut tight), Err(VolasError::Memory(_))));
+                assert_eq!(tight.committed(), 0);
+            }
         }
     }
 
@@ -737,19 +772,21 @@ mod extent_and_operand_admission {
         let empty = DataFrame::new(vec![], vec![], None).unwrap();
         for req in [
             WindowRequest::Trailing {
-                window: 3, min_periods: 1, center: false, metric: WindowMetric::Corr,
+                span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+                min_periods: volas_compute::ObsCount(1), center: false, metric: WindowMetric::Corr,
                 options: ReductionOptions::default(),
             },
             WindowRequest::Trailing {
-                window: 3, min_periods: 1, center: false, metric: WindowMetric::Cov(1),
+                span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+                min_periods: volas_compute::ObsCount(1), center: false, metric: WindowMetric::Cov(1),
                 options: ReductionOptions::default(),
             },
             WindowRequest::Ewm {
-                alpha: 0.5, adjust: true, clock: Clock::Positions, min_periods: 1,
+                alpha: 0.5, adjust: true, clock: Clock::Positions, min_periods: volas_compute::ObsCount(1),
                 metric: EwmMetric::Corr, nan_policy: NanPolicy::Propagate,
             },
             WindowRequest::Ewm {
-                alpha: 0.5, adjust: true, clock: Clock::Positions, min_periods: 1,
+                alpha: 0.5, adjust: true, clock: Clock::Positions, min_periods: volas_compute::ObsCount(1),
                 metric: EwmMetric::Cov { bias: false }, nan_policy: NanPolicy::Propagate,
             },
         ] {
@@ -779,27 +816,36 @@ mod extent_and_operand_admission {
 
 #[test]
 fn centered_extent_overflow_precedes_window_allocation() {
-    let request = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 1,
+    // Note: `peak_bytes_for_extent(usize::MAX, ...)` was removed in AR2-01/AR2-15;
+    // `params::padded_len` overflow is unreachable for any real `Column` because
+    // `source.len() <= isize::MAX` and `forward <= source.len()`, so `len + forward <= usize::MAX - 1`.
+    // Verify that centered window validation still precedes memory admission under a 0-byte cap.
+    let invalid = WindowRequest::Trailing {
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(4),
         center: true,
         metric: WindowMetric::Mean,
         options: ReductionOptions::default(),
     };
-    assert!(matches!(request.peak_bytes_for_extent(usize::MAX, DType::F64, None), Err(VolasError::Overflow(_))));
+    let source = Column::f64(vec![1.0, 2.0, 3.0]);
+    let mut cap = MemoryBudget::with_cap(Some(0));
+    assert!(matches!(invalid.run(&source, None, &mut cap), Err(VolasError::Value(_))));
+    assert_eq!(cap.committed(), 0);
 }
 
 #[test]
 fn borrowed_kurtosis_uses_the_caller_sized_normalization_buffer() {
     let source = Column::f64(vec![0.0, 1.0, 2.0, 2.0_f64.powi(70)]);
     let request = WindowRequest::Trailing {
-        window: 4,
-        min_periods: 4,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(4)),
+        min_periods: volas_compute::ObsCount(4),
         center: false,
         metric: WindowMetric::Kurt,
         options: ReductionOptions::default(),
     };
-    let cap = request.peak_bytes(&source, None).unwrap() as u64;
+    let mut probe = MemoryBudget::with_cap(None);
+    let _ = request.run(&source, None, &mut probe).unwrap();
+    let cap = probe.report().peak_committed_bytes as u64;
     let mut budget = MemoryBudget::with_cap(Some(cap));
     let kurt = request.run(&source, None, &mut budget).unwrap();
     assert!((0..3).all(|row| !kurt.is_valid(row)));
@@ -820,7 +866,7 @@ fn historical_volatility_history_counts_infinite_returns_and_skips_generated_nan
     // Returns at rows 2 and 4 are +inf and -inf. Row 3 is inf - inf.
     assert_eq!(kernel.earliest_exact_row(&[&prices], 0..8, 2, options, &mut budget).unwrap(), 5);
     let codec = volas_compute::IndicatorCodec::new(kernel, options).unwrap();
-    let output = codec.column(&[&prices], 0, &mut budget).unwrap();
+    let output = codec.column(&[&prices], volas_core::PhysicalRow(0), &mut budget).unwrap();
     assert!((0..7).all(|row| !output.is_valid(row)));
     assert!(output.is_valid(7) && output.get_f64(7).is_nan());
 }

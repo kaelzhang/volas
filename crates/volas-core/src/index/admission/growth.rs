@@ -429,6 +429,33 @@ impl Index {
         Ok(out)
     }
 
+    pub(crate) fn append_growth_bytes(&self, plan: &AppendPlan<'_>) -> Result<u128> {
+        let added = plan.appended();
+        Ok(match (&self.kind, &plan.labels.labels) {
+            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => 0,
+            (IndexKind::Datetime(values, _), Labels::Datetime(_, _)) => {
+                values.growth_bytes(values.len(), added)?
+            }
+            (IndexKind::Int64(values), Labels::Int64(_) | Labels::Range { .. }) => {
+                values.growth_bytes(values.len(), added)?
+            }
+            (IndexKind::Str(values), Labels::Str(rows)) => {
+                if added == 0 {
+                    0
+                } else {
+                    let (offsets, data) = values.buffers();
+                    offsets
+                        .growth_bytes(offsets.len(), added)?
+                        .saturating_add(data.growth_bytes(data.len(), rows.byte_len())?)
+                }
+            }
+            (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
+                (self.materialized_range_capacity(added)? as u128).saturating_mul(8)
+            }
+            _ => unreachable!("kind admitted"),
+        })
+    }
+
     pub(crate) fn prepare_append_funded(
         &mut self, plan: &AppendPlan<'_>, scope: &mut crate::BudgetScope<'_>,
     ) -> Result<PreparedIndex> {

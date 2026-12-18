@@ -1,9 +1,9 @@
 //! Technical indicators over checked columns.
 
-use volas_core::{Column, MemoryBudget, Result, VolasError};
+use volas_core::{Column, MemoryBudget, PhysicalRow, Result, VolasError};
 use crate::IndicatorOptions;
 
-use crate::resume::params::validate_period;
+use crate::params::validate_period;
 use crate::column_kernel::{batch, pointwise, technical};
 use crate::raw::indicators as raw;
 use crate::resume::{IndicatorCodec, IndicatorKernel};
@@ -85,7 +85,7 @@ fn boll_band(
         },
         options,
     )?
-    .column(&[close], origin, budget)
+    .column(&[close], PhysicalRow(origin), budget)
 }
 
 pub fn hhv(
@@ -107,7 +107,7 @@ pub fn hhv_from(
     IndicatorCodec::new(
         IndicatorKernel::WindowReduction { period, reduction: volas_core::Reduction::Max },
         options,
-    )?.column(&[data], origin, budget)
+    )?.column(&[data], PhysicalRow(origin), budget)
 }
 
 pub fn llv(
@@ -129,7 +129,7 @@ pub fn llv_from(
     IndicatorCodec::new(
         IndicatorKernel::WindowReduction { period, reduction: volas_core::Reduction::Min },
         options,
-    )?.column(&[data], origin, budget)
+    )?.column(&[data], PhysicalRow(origin), budget)
 }
 
 pub fn midprice(
@@ -231,7 +231,7 @@ fn macd_column(
         },
         options,
     )?
-    .column(&[close], 0, budget)
+    .column(&[close], PhysicalRow(0), budget)
 }
 
 fn moving_average(period: usize, matype: usize) -> Result<raw::MaStage> {
@@ -247,10 +247,10 @@ pub fn rsi(
     budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(
-        IndicatorKernel::GainLoss(crate::column_kernel::gain_loss::GainLossCodec::rsi(period)),
+        IndicatorKernel::GainLoss(crate::resume::gain_loss::GainLossCodec::rsi(period)),
         options,
     )?
-    .column(&[close], 0, budget)
+    .column(&[close], PhysicalRow(0), budget)
 }
 
 pub fn cmo(
@@ -260,10 +260,10 @@ pub fn cmo(
     budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(
-        IndicatorKernel::GainLoss(crate::column_kernel::gain_loss::GainLossCodec::cmo(period)),
+        IndicatorKernel::GainLoss(crate::resume::gain_loss::GainLossCodec::cmo(period)),
         options,
     )?
-    .column(&[close], 0, budget)
+    .column(&[close], PhysicalRow(0), budget)
 }
 
 pub fn t3(
@@ -276,7 +276,7 @@ pub fn t3(
     validate_period(period)?;
     require_finite(&[vfactor])?;
     IndicatorCodec::new(IndicatorKernel::Tillson { period, vfactor }, options)?
-        .column(&[data], 0, budget)
+        .column(&[data], PhysicalRow(0), budget)
 }
 
 pub fn kama(
@@ -297,7 +297,7 @@ fn hilbert_column(
     budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::Hilbert { line, second }, options)?
-        .column(&[price], 0, budget)
+        .column(&[price], PhysicalRow(0), budget)
 }
 
 fn hilbert_pair(
@@ -401,7 +401,7 @@ fn cumulative_volume_column(
     budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::CumulativeVolume(kind), options)?
-        .column(inputs, 0, budget)
+        .column(inputs, PhysicalRow(0), budget)
 }
 
 pub fn ad(
@@ -452,7 +452,7 @@ macro_rules! directional_entry {
                 IndicatorKernel::Directional { line: raw::DirectionalLine::$line, period },
                 options,
             )?
-            .column(&[$($input),+], 0, budget)
+            .column(&[$($input),+], PhysicalRow(0), budget)
         }
     };
 }
@@ -477,7 +477,7 @@ pub fn stoch_fastk(
         IndicatorKernel::Stochastic { period, stages: [None, None], rsi_period: None },
         options,
     )?
-    .column(&[high, low, close], 0, budget)
+    .column(&[high, low, close], PhysicalRow(0), budget)
 }
 
 pub fn stoch_momentum(
@@ -519,7 +519,7 @@ fn stochastic_momentum(
         smoothing: d,
         signal,
     };
-    IndicatorCodec::new(kernel, options)?.column(&inputs, 0, budget)
+    IndicatorCodec::new(kernel, options)?.column(&inputs, PhysicalRow(0), budget)
 }
 
 pub fn stochrsi_from_rsi(
@@ -536,7 +536,7 @@ pub fn stochrsi_from_rsi(
         },
         options,
     )?
-    .column(&[rsi, rsi, rsi], 0, budget)
+    .column(&[rsi, rsi, rsi], PhysicalRow(0), budget)
 }
 
 pub fn stochrsi_fastk(
@@ -584,7 +584,7 @@ fn stochrsi(
         stages: [signal, None],
         rsi_period: Some(rsi_period),
     };
-    IndicatorCodec::new(kernel, options)?.column(&[close], origin, budget)
+    IndicatorCodec::new(kernel, options)?.column(&[close], PhysicalRow(origin), budget)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -603,7 +603,7 @@ pub fn keltner_band(
         IndicatorKernel::Volatility(raw::VolatilityCodec::keltner(ema_period, atr_period, mult, upper)),
         options,
     )?
-    .column(&[high, low, close], 0, budget)
+    .column(&[high, low, close], PhysicalRow(0), budget)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -621,7 +621,7 @@ pub fn kcw(
         IndicatorKernel::Volatility(raw::VolatilityCodec::width(ema_period, atr_period, mult)),
         options,
     )?
-    .column(&[high, low, close], 0, budget)
+    .column(&[high, low, close], PhysicalRow(0), budget)
 }
 
 pub fn avgprice(
@@ -634,7 +634,7 @@ pub fn avgprice(
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::AveragePrice, options)?.column(
         &[open, high, low, close],
-        0,
+        PhysicalRow(0),
         budget,
     )
 }
@@ -649,7 +649,7 @@ pub fn bop(
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::BalanceOfPower, options)?.column(
         &[open, high, low, close],
-        0,
+        PhysicalRow(0),
         budget,
     )
 }
@@ -660,7 +660,7 @@ pub fn medprice(
     options: IndicatorOptions,
     budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    IndicatorCodec::new(IndicatorKernel::MedianPrice, options)?.column(&[high, low], 0, budget)
+    IndicatorCodec::new(IndicatorKernel::MedianPrice, options)?.column(&[high, low], PhysicalRow(0), budget)
 }
 
 pub fn typprice(
@@ -672,7 +672,7 @@ pub fn typprice(
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::TypicalPrice, options)?.column(
         &[high, low, close],
-        0,
+        PhysicalRow(0),
         budget,
     )
 }
@@ -686,7 +686,7 @@ pub fn wclprice(
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::WeightedClosePrice, options)?.column(
         &[high, low, close],
-        0,
+        PhysicalRow(0),
         budget,
     )
 }

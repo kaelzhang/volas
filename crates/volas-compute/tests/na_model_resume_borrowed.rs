@@ -37,12 +37,12 @@ fn encode_decode_and_step_match_batch_across_gaps_nans_and_clocks() {
                     recursive_clock: clock,
                 };
                 let codec = IndicatorCodec::new(kernel.clone(), options).unwrap();
-                let batch = codec.column(&[&prices], 0, &mut MemoryBudget::host_default()).unwrap();
+                let batch = codec.column(&[&prices], volas_core::PhysicalRow(0), &mut MemoryBudget::host_default()).unwrap();
                 for cut in [0, 3, 5, 7] {
                     let cap = codec
                         .prepare_capture(CaptureRequest {
-                            input: IndicatorInput { columns: &[&prices], origin: 0 },
-                            rows: 0..cut,
+                            input: IndicatorInput { columns: &[&prices], origin: volas_core::PhysicalRow(0) },
+                            rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(cut),
                             marks: &[],
                             initial: None,
                         })
@@ -54,7 +54,7 @@ fn encode_decode_and_step_match_batch_across_gaps_nans_and_clocks() {
                     let mut state = codec.decode_state(encoded.as_slice(), &ws).unwrap();
                     for row in cut..prices.len() {
                         let IndicatorStep::Value(got) = codec
-                            .step(&mut state, IndicatorInput { columns: &[&prices], origin: 0 }, row, &ws)
+                            .step(&mut state, IndicatorInput { columns: &[&prices], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(row), &ws)
                             .unwrap()
                         else {
                             panic!("unexpected ReplayRequired for {name} at row {row}");

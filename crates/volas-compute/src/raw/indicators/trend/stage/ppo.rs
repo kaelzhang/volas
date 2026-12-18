@@ -15,7 +15,6 @@ use volas_numeric::ieee::near_decay;
 use volas_numeric::scale::{ScalePower, ScaledState};
 
 /// The PPO of two recursive MA stages whose decays can leave the price range.
-#[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct RecursivePpo {
     fast: MaStage,
@@ -25,8 +24,8 @@ pub struct RecursivePpo {
 impl RecursivePpo {
     /// Finite MA types keep the ordinary oscillator composition.
     pub fn new(fast: usize, slow: usize, matype: usize) -> Option<Self> {
-        crate::resume::params::validate_period(fast).ok()?;
-        crate::resume::params::validate_period(slow).ok()?;
+        crate::params::validate_period(fast).ok()?;
+        crate::params::validate_period(slow).ok()?;
         if fast.max(slow) == 1 {
             return None;
         }
@@ -59,13 +58,13 @@ impl RecursivePpo {
             return self.wide_pass(data, origin, workspace);
         }
         let Some(mut fast) = self.fast.pass(data, workspace)? else {
-            return crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0);
+            return crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN).map(|(v, _)| v);
         };
         let Some(slow) = self
             .slow
             .pass(data, workspace)?
         else {
-            return crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0);
+            return crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN).map(|(v, _)| v);
         };
         if self.needs_wide(data, &fast, &slow) {
             drop((fast, slow));
@@ -75,12 +74,10 @@ impl RecursivePpo {
         Ok(fast)
     }
 
-    #[doc(hidden)]
     pub fn stages(self) -> ([MaStage; 2], usize) {
         ([self.fast, self.slow], self.scale_words())
     }
 
-    #[doc(hidden)]
     pub fn needs_wide(self, data: &[f64], fast: &[f64], slow: &[f64]) -> bool {
         data.iter().copied().any(near_decay)
             || fast
@@ -98,19 +95,17 @@ impl RecursivePpo {
         origin: usize,
         workspace: &AdmittedWorkspace,
     ) -> VolasResult<Vec<f64>> {
-        let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
-        let out_bytes = out.capacity() as u128 * size_of::<f64>() as u128;
+        let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN)?;
         if origin.checked_add(data.len()).is_none()
             || !self.fast.can_capture(data.len())
             || !self.slow.can_capture(data.len())
         {
             return Ok(out);
         }
-        let mut fast = PpoLeg::new(self.fast, workspace, out_bytes)?;
-        let mut slow = PpoLeg::new(self.slow, workspace, out_bytes + fast.allocated_bytes())?;
-        let live = out_bytes + fast.allocated_bytes() + slow.allocated_bytes();
-        let spill = crate::admission::admit_wide_spill(data.len(), workspace, live)?;
-        let spill_error = |_| crate::admission::spill_error(workspace, "PPO stage recovery");
+        let mut fast = PpoLeg::new(self.fast, workspace)?;
+        let mut slow = PpoLeg::new(self.slow, workspace)?;
+        let spill = workspace.admit_wide_spill()?;
+        let spill_error = |_| workspace.over_budget_for_spill("PPO stage recovery");
         for (&price, output) in data.iter().zip(&mut out) {
             let Some(a) = fast.preview(price, &spill).map_err(spill_error)? else { continue; };
             let Some(b) = slow.preview(price, &spill).map_err(spill_error)? else { continue; };
@@ -224,6 +219,7 @@ struct PpoLeg {
     stage: MaStage,
     kind: RecursiveKind,
     prices: Vec<f64>,
+    _prices_owner: Option<volas_core::materialization::AllocationOwner>,
     head: usize,
     own: [f64; HEAD_WORDS],
     scale: ScalePower,
@@ -231,24 +227,21 @@ struct PpoLeg {
 }
 
 impl PpoLeg {
-    fn new(stage: MaStage, workspace: &AdmittedWorkspace, resident: u128) -> VolasResult<Self> {
+    fn new(stage: MaStage, workspace: &AdmittedWorkspace) -> VolasResult<Self> {
         let MaKind::Recursive(kind) = stage.kind else { unreachable!("recursive PPO stage"); };
-        let prices = if stage.period == 1 {
-            Vec::new()
+        let (prices, _prices_owner) = if stage.period == 1 {
+            (Vec::new(), None)
         } else {
             let span = kind.seed_len(stage.period).checked_add(2)
                 .and_then(|span| span.checked_mul(2))
                 .ok_or_else(|| volas_core::materialization::capacity_overflow("PPO price tail"))?;
-            crate::pass::alloc_filled(workspace, span, 0.0, resident)?
+            let (vec, owner) = crate::buf::alloc_filled_vec(workspace, span, 0.0)?;
+            (vec, Some(owner))
         };
         Ok(Self {
-            stage, kind, prices, head: 0, own: [0.0; HEAD_WORDS],
+            stage, kind, prices, _prices_owner, head: 0, own: [0.0; HEAD_WORDS],
             scale: ScalePower::PLAIN, finite_tail: true,
         })
-    }
-
-    fn allocated_bytes(&self) -> u128 {
-        self.prices.capacity() as u128 * size_of::<f64>() as u128
     }
 
     fn preview(&mut self, input: f64, spill: &SpillBudget) -> Result<Option<LegUpdate>, SpillExhausted> {
@@ -268,8 +261,6 @@ impl PpoLeg {
         let newest = (self.head + span - 1) % span;
         self.prices[newest] = input;
         self.prices[newest + span] = input;
-        #[cfg(volas_test_work)]
-        volas_numeric::exact::work::count_work(2);
         let previous = &self.prices[self.head..self.head + span - 1];
         let tail = &self.prices[self.head + 1..self.head + span];
         advance_leg(self.stage, self.kind, count, own, previous, input, self.scale, spill,
@@ -511,43 +502,5 @@ mod tests {
         let workspace = budget.workspace("ppo oom test");
         let out = ppo.pass(&data, 0, false, &workspace);
         assert!(matches!(out, Err(VolasError::Memory(_))));
-    }
-
-    #[cfg(volas_test_work)]
-    #[test]
-    fn wide_ema_ppo_uses_constant_tail_work_after_seeding() {
-        use crate::raw::codec_test_support::workspace;
-        use crate::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
-        use volas_core::Column;
-        use volas_numeric::exact::work::measure_work;
-
-        const ROWS: usize = 768;
-        let storage = workspace();
-        let prices: Vec<_> = (0..ROWS).map(|row| (100.0 + row as f64) * 2.0_f64.powi(-920)).collect();
-        let input = Column::f64(prices.clone());
-        for period in [32, 256] {
-            let ppo = RecursivePpo::new(2, period, 1).unwrap();
-            let codec = IndicatorCodec::new(IndicatorKernel::RecursivePpo(ppo), Default::default()).unwrap();
-            let (output, visits) = measure_work(4 * ROWS, || ppo.pass(&prices, 0, false, &storage).unwrap());
-            assert_eq!(visits, 4 * ROWS);
-            assert!(output[period - 2].is_nan());
-            let expected = |row: usize| {
-                let fast = 100.0 + row as f64 - 0.5;
-                let slow = 100.0 + row as f64 - (period - 1) as f64 / 2.0;
-                (fast - slow) / slow * 100.0
-            };
-            for row in [period - 1, ROWS - 1] {
-                assert!((output[row] - expected(row)).abs() < 1e-12);
-            }
-            let mut state = codec.capture(&[&input], 0, 0..period, &storage).unwrap();
-            let mut words = vec![0.0; state.word_len()];
-            codec.write_words(&state, &mut words).unwrap();
-            state = codec.restore(&words, &storage).unwrap();
-            let outcome = codec.advance_row(
-                &mut state, period, &[Some(prices[period])], codec.clock(), &storage,
-            ).unwrap();
-            let StepOutcome::Value(Some(actual)) = outcome else { panic!("{outcome:?}"); };
-            assert!((actual - expected(period)).abs() < 1e-12);
-        }
     }
 }

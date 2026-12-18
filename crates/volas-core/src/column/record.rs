@@ -78,7 +78,7 @@ impl Column {
     pub(crate) fn read_record(reader: &mut RecordReader<'_>, scope: &mut BudgetScope<'_>) -> Result<Self> {
         let tag = reader.byte()?;
         let rows = reader.len()?;
-        crate::index::admit_rows(rows)?;
+        crate::bounds::admit_rows(rows)?;
         let flags = reader.take(rows)?;
         if flags.iter().any(|&flag| flag > 1) {
             return Err(invalid_record("invalid validity flag"));

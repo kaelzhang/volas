@@ -19,7 +19,7 @@ use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_schema::DataType;
 use volas_core::{Column, DType, Result, VolasError};
 
-use crate::ffi::{live_schema, RawSchema, SchemaNode};
+use crate::c_abi::{live_schema, named_columns, RawSchema, SchemaNode};
 
 /// Admit a schema requested for one column of `dtype` (`__arrow_c_array__`): `Ok`
 /// means the native export serves it; an incompatible request is an error.
@@ -42,7 +42,7 @@ pub unsafe fn check_frame_request(
     names: &[String],
     cols: &[Column],
 ) -> Result<()> {
-    crate::stream::named_columns(names, cols)?;
+    named_columns(names, cols)?;
     let node = SchemaNode::read(live_schema(schema)?)?;
     if node.format != "+s" || node.dictionary.is_some() {
         return incompatible(format!("a frame exports a struct of its columns, not the format {:?}", node.format));

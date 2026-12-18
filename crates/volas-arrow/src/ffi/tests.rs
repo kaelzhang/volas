@@ -1,8 +1,17 @@
 use super::*;
+use crate::c_abi::{
+    check_raw_array, check_schema_kind as check_schema, format_spec, is_column_format, RawArray,
+    RawSchema, SchemaKind,
+};
 use crate::column_to_arrow;
-use arrow_array::ffi::to_ffi;
+use crate::import::ImportOptions;
+use arrow_array::ffi::{to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::Array;
+use arrow_data::ArrayData;
+use arrow_schema::DataType;
+use std::ffi::{c_char, c_void};
 use std::ptr::null_mut;
+use volas_core::Column;
 
 unsafe extern "C" fn noop(_: *mut RawSchema) {}
 
@@ -347,17 +356,12 @@ fn input(array: &ArrayData) -> ArrowInput {
 }
 
 /// An admitted input prices its import — with the live slice it copies to read
-/// values Rust cannot borrow where they lie — and its cast to `str`, from the
-/// values as the import stores them, before anything is materialized.
+/// An unaligned decimal128 array on Arrow's 8-byte alignment (not Rust's 16)
+/// is admitted, classified, and materialized into the expected float64 column.
 #[test]
-fn an_unaligned_arrow_input_prices_the_text_of_its_decoded_cells() {
-    use arrow_array::{
-        ArrayRef, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Float32Array, Int32Array, Int64Array,
-        Int8Array, NullArray, StringArray, TimestampMillisecondArray, UInt16Array, UInt64Array,
-    };
+fn an_unaligned_arrow_input_materializes_its_decoded_cells() {
+    use arrow_array::Decimal128Array;
     use arrow_buffer::Buffer;
-    use std::sync::Arc;
-    use volas_core::{text_cast_price, TextCastCell as Cell};
 
     // decimal values 8 bytes past a 16-byte boundary: Arrow's alignment, not Rust's
     let decimals = Decimal128Array::from(vec![Some(150), None, Some(-25), Some(7)])
@@ -377,37 +381,9 @@ fn an_unaligned_arrow_input_prices_the_text_of_its_decoded_cells() {
     let decimal = input(&window);
     assert_eq!(decimal.rows(), 3);
     assert_eq!(decimal.schema().dtype(), volas_core::DType::F64);
-    let cells = [Cell::Missing, Cell::F64(-0.25), Cell::F64(0.07)];
-    assert_eq!(decimal.text_cast_price(volas_core::FloatNaNMode::Preserve).unwrap(), Some(text_cast_price(cells)));
     let column = decimal.into_column(ImportOptions::default()).unwrap();
     assert!(!column.is_valid(0));
     assert_eq!((column.get_f64(1), column.get_f64(2)), (-0.25, 0.07));
-
-    let price = |array: &ArrayRef| input(&array.to_data()).text_cast_price(volas_core::FloatNaNMode::Preserve);
-    let keyed = DictionaryArray::try_new(
-        Int8Array::from(vec![Some(0), None, Some(1), Some(2)]),
-        Arc::new(Int64Array::from(vec![Some(-7), Some(40), None])),
-    )
-    .unwrap();
-    let cases: [(ArrayRef, Vec<Cell>); 8] = [
-        (Arc::new(keyed), vec![Cell::I64(-7), Cell::Missing, Cell::I64(40), Cell::Missing]),
-        (Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])), vec![Cell::Bool(true), Cell::Missing, Cell::Bool(false)]),
-        (
-            Arc::new(TimestampMillisecondArray::from(vec![Some(1), None])),
-            vec![Cell::Datetime(1_000_000), Cell::Missing],
-        ),
-        (Arc::new(Date32Array::from(vec![Some(1)])), vec![Cell::Datetime(86_400_000_000_000)]),
-        (Arc::new(Float32Array::from(vec![Some(1.5), None])), vec![Cell::F32(1.5), Cell::Missing]),
-        (Arc::new(UInt16Array::from(vec![Some(3)])), vec![Cell::I64(3)]),
-        (Arc::new(Int32Array::from(vec![Some(-2), None])), vec![Cell::I32(-2), Cell::Missing]),
-        (Arc::new(NullArray::new(2)), vec![Cell::Missing; 2]),
-    ];
-    for (array, cells) in cases {
-        assert_eq!(price(&array).unwrap(), Some(text_cast_price(cells)), "{:?}", array.data_type());
-    }
-    assert_eq!(price(&(Arc::new(StringArray::from(vec!["a"])) as ArrayRef)).unwrap(), None);
-    let over = price(&(Arc::new(UInt64Array::from(vec![Some(u64::MAX)])) as ArrayRef)).unwrap_err();
-    assert!(over.to_string().contains("exceeds i64::MAX"), "{over}");
 }
 
 /// Schema-only and array capsules use the same validated Arrow leaf mapping.

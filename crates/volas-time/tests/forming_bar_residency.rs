@@ -106,7 +106,7 @@ fn multi_object_shared_cap_rejects_before_resident_heap_exceeds_cap() {
                 &mut budget,
             ) {
                 Ok(fb) => fb,
-                Err(VolasError::Memory(_)) => {
+                Err(volas_time::TimeError::Core(VolasError::Memory(_))) => {
                     rejected = true;
                     break 'outer;
                 }
@@ -116,7 +116,7 @@ fn multi_object_shared_cap_rejects_before_resident_heap_exceeds_cap() {
                 let step = ohlcv_bars(&[i * SEC]);
                 match fb.fold_bar(&step, 0, &mut budget) {
                     Ok(_) => {}
-                    Err(VolasError::Memory(_)) => {
+                    Err(volas_time::TimeError::Core(VolasError::Memory(_))) => {
                         drop(step);
                         drop(fb);
                         rejected = true;

@@ -40,7 +40,7 @@ def is_stale(df: volas.DataFrame) -> bool:
 def structure(df: volas.DataFrame) -> None:
     """Structural assertions observable from Python: every column, the index and
     every validity mask have the frame's length; the name map, dtype map, iteration
-    order and membership agree; the physical height bounds the visible one."""
+    order and membership agree."""
     cols = df.columns
     n = len(df)
     assert len(set(cols)) == len(cols), f'duplicate column names {cols}'
@@ -48,8 +48,6 @@ def structure(df: volas.DataFrame) -> None:
     assert list(df) == cols, 'iteration order differs from columns'
     assert list(df.dtypes) == cols, f'dtypes keys {list(df.dtypes)} != columns {cols}'
     assert len(df.index) == n, f'index length {len(df.index)} != height {n}'
-    if hasattr(df, '_physical_height'):
-        assert df._physical_height >= n, 'physical height below the visible height'
     for c in cols:
         assert c in df, f'{c!r} listed but not a member'
         s = stored(df, c)
@@ -114,7 +112,6 @@ def raw_state(df: volas.DataFrame) -> dict:
         'columns': tuple(df.columns),
         'dtypes': dict(df.dtypes),
         'shape': df.shape,
-        'physical': getattr(df, '_physical_height', None),
         'index': _bytes(np.asarray(df.index)),
         'tz': df.tz,
         'computed': tuple(df.is_computed(c) for c in df.columns),

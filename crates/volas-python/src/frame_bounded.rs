@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use volas_compute::IndicatorOptions;
 use volas_core::MemoryBudget;
 use volas_directive::live::{
-    BoundRejection, BoundedError, BoundedLookback, BoundedOptions,
+    BoundedError, BoundedLookback, BoundedOptions,
 };
 
 use crate::errors::pyerr;
@@ -34,20 +34,10 @@ impl<'py> FromPyObject<'_, 'py> for LookbackBound {
     }
 }
 
-pub(crate) fn format_bound_rejection(rejection: BoundRejection) -> PyErr {
-    let message = rejection.to_string();
-    let hint = if rejection.is_declared {
-        format!("Use df['{}'].", rejection.canonical)
-    } else {
-        format!("Use DataFrame(data, window={}, max_lookback=[..., '{}']) and read df['{}'].",
-            rejection.window, rejection.text, rejection.canonical)
-    };
-    crate::errors::val_err(format!("{message} {hint}"))
-}
-
 pub(crate) fn format_bounded_error(error: BoundedError) -> PyErr {
     match error {
         BoundedError::Core(error) => pyerr(error),
+        BoundedError::Directive(error) => crate::errors::directive_pyerr(error),
         BoundedError::Service(error) => crate::errors::service_pyerr(error),
         BoundedError::EmptyDirectives => crate::errors::val_err(format!(
             "{error}. Pass max_lookback=0 for an empty lookback."

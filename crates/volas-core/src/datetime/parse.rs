@@ -9,7 +9,6 @@ use super::{
 use crate::{
     error::{Result, VolasError},
     tz::{parse_offset_seconds, Tz},
-    SeededHashSet,
 };
 use std::num::IntErrorKind;
 
@@ -517,9 +516,15 @@ fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> std::result::Resul
 /// A numeric offset can have several valid prefixes. Resume at the next token
 /// with the next candidate after a mismatch, using a stack independent of the
 /// call stack for arbitrarily long formats.
+/// Policy for handling unparseable text cells when parsing datetimes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatetimeParseErrors {
+    Raise,
+    Coerce,
+}
+
 enum ExplicitFailure {
     Mismatch,
-    ZoneName,
     Precision,
     Range,
     Localize(crate::tz::LocalWallFailure),
@@ -531,29 +536,28 @@ impl ExplicitFailure {
         input: &str,
         format: &str,
         tz: &Tz,
-        errors: crate::DatetimeParseErrors,
-        budget: &crate::MemoryBudget,
+        errors: DatetimeParseErrors,
+        ws: &crate::materialization::AdmittedWorkspace,
     ) -> Result<Option<i64>> {
         use ExplicitFailure::*;
-        if errors == crate::DatetimeParseErrors::Coerce && !matches!(self, Range) {
+        if errors == DatetimeParseErrors::Coerce && !matches!(self, Range) {
             return Ok(None);
         }
         let (input, input_suffix) = super::text_preview(input);
         let (format, format_suffix) = super::text_preview(format);
         let (parts, wrap): ([&str; 7], fn(String) -> VolasError) = match self {
             Mismatch => (["\"", input, input_suffix, "\" does not match format \"", format, format_suffix, "\""], VolasError::Value),
-            ZoneName => (["format \"", format, format_suffix, "\": %Z (a time-zone name) is not supported — use a numeric offset (%z / %:z), or parse without format= and localize", "", "", ""], VolasError::Value),
             Range => (["\"", input, input_suffix, "\" is outside the datetime64[ns] range", "", "", ""], VolasError::Overflow),
             Precision => return Err(super::sub_nanosecond_precision_loss()),
             Localize(failure) => return Err(failure.diagnostic(tz)),
         };
         let len = parts.iter().map(|part| part.len()).sum();
-        let bytes = budget.workspace("strptime diagnostic").alloc_vec::<u8>(len, 0)?;
-        let mut message = String::from_utf8(bytes).expect("empty diagnostic buffer");
+        let diag_ws = ws.with_role("strptime diagnostic");
+        let mut message = diag_ws.string(len)?;
         for part in parts {
-            message.push_str(part);
+            message.try_push_str(part, &diag_ws)?;
         }
-        Err(wrap(message))
+        Err(wrap(message.into_parts().0))
     }
 }
 
@@ -561,12 +565,12 @@ fn read_tokens(
     input: &str,
     mut tokens: &[Token<'_>],
     tz: &Tz,
-    budget: &crate::MemoryBudget,
+    ws: &crate::materialization::AdmittedWorkspace,
 ) -> Result<std::result::Result<i64, ExplicitFailure>> {
     let mut text = input;
-    const ROLE: &str = "strptime offset candidates";
+    let role_ws = ws.with_role("strptime offset candidates");
     let mut fields = Fields::default();
-    let mut alternatives = Vec::new();
+    let mut alternatives = role_ws.vec::<(&str, &[Token<'_>], Fields)>(0)?;
     let mut explored = None;
     let mut deferred_err = None;
     loop {
@@ -591,48 +595,43 @@ fn read_tokens(
                             .filter(|&(_, offset)| fields.offset.is_none_or(|previous| previous == offset));
                         let (rest, offset) = candidates.next()?;
                         if let Some(second) = candidates.next() {
-                            // Earlier alternatives can converge here. The lengths
-                            // identify suffixes of the original inputs, and the
-                            // fields capture everything read before this offset.
                             if !alternatives.is_empty() || explored.is_some() {
-                                let explored = explored.get_or_insert_with(SeededHashSet::default);
-                                let key = (text.len(), tokens.len(), fields.clone());
-                                if explored.contains(&key) {
-                                    return None;
-                                }
-                                if explored.len() == explored.capacity() {
-                                    let stack_bytes = vec_bytes(&alternatives);
-                                    let target = explored.len().saturating_mul(2).max(4);
-                                    if let Err(error) = crate::materialization::grow_hashset_with_base(
-                                        budget, stack_bytes, explored, target, ROLE,
-                                    ) {
-                                        allocation_error = Some(error);
-                                        return None;
-                                    }
-                                }
-                                explored.insert(key);
-                            }
-                            let start = alternatives.len();
-                            for (rest, offset) in std::iter::once(second).chain(candidates) {
-                                if alternatives.len() == alternatives.capacity() {
-                                    let capacity = alternatives.capacity().max(2).saturating_mul(2);
-                                    let live = vec_bytes(&alternatives) + explored.as_ref().map_or(0, hashset_bytes);
-                                    match budget.workspace(ROLE).alloc_vec(capacity, live) {
-                                        Ok(mut stack) => {
-                                            stack.append(&mut alternatives);
-                                            alternatives = stack;
-                                        }
+                                if explored.is_none() {
+                                    match role_ws.hash_set::<(usize, usize, Fields)>(0) {
+                                        Ok(set) => explored = Some(set),
                                         Err(error) => {
                                             allocation_error = Some(error);
                                             return None;
                                         }
                                     }
                                 }
+                                let explored_set = explored.as_mut().unwrap();
+                                let key = (text.len(), tokens.len(), fields.clone());
+                                match explored_set.try_insert(key, &role_ws) {
+                                    Ok(false) => return None,
+                                    Ok(true) => {}
+                                    Err(error) => {
+                                        allocation_error = Some(error);
+                                        return None;
+                                    }
+                                }
+                            }
+                            let start = alternatives.len();
+                            if alternatives.capacity() == 0 {
+                                if let Err(error) = alternatives.try_reserve_exact(4, &role_ws) {
+                                    allocation_error = Some(error);
+                                    return None;
+                                }
+                            }
+                            for (rest, offset) in std::iter::once(second).chain(candidates) {
                                 let mut option = fields.clone();
                                 option.offset = Some(offset);
-                                alternatives.push((rest, tokens, option));
+                                if let Err(error) = alternatives.try_push((rest, tokens, option), &role_ws) {
+                                    allocation_error = Some(error);
+                                    return None;
+                                }
                             }
-                            alternatives[start..].reverse();
+                            alternatives.as_mut_slice()[start..].reverse();
                         }
                         text = rest;
                         fields.offset = Some(offset);
@@ -670,19 +669,15 @@ fn read_tokens(
             Some(Err(err)) => deferred_err = Some(err),
             None => {},
         }
-        let Some(alternative) = alternatives.pop() else {
+        let len = alternatives.len();
+        if len == 0 {
             return Ok(Err(deferred_err.unwrap_or(ExplicitFailure::Mismatch)));
-        };
+        }
+        let (mut vec, owner) = alternatives.into_parts();
+        let alternative = vec.pop().unwrap();
+        alternatives = crate::materialization::AdmittedVec::from_parts(vec, owner);
         (text, tokens, fields) = alternative;
     }
-}
-
-fn vec_bytes<T>(values: &Vec<T>) -> u128 {
-    values.capacity() as u128 * size_of::<T>() as u128
-}
-
-fn hashset_bytes<T>(set: &SeededHashSet<T>) -> u128 {
-    crate::hashset_table_bytes::<T>(set.capacity())
 }
 
 const INLINE_TOKENS: usize = 8;
@@ -690,11 +685,11 @@ const INLINE_TOKENS: usize = 8;
 struct ParseTokens<'a> {
     inline: [Token<'a>; INLINE_TOKENS],
     len: usize,
-    heap: Option<Vec<Token<'a>>>,
+    heap: Option<crate::materialization::AdmittedVec<Token<'a>>>,
 }
 
 impl<'a> ParseTokens<'a> {
-    fn compile(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Option<Self>> {
+    fn compile(fmt: &'a str, ws: &crate::materialization::AdmittedWorkspace) -> Result<Self> {
         let mut inline = [Token::Literal(""); INLINE_TOKENS];
         let mut len = 0;
         if format::tokenize(fmt, &mut |token| {
@@ -703,37 +698,47 @@ impl<'a> ParseTokens<'a> {
             }
             len += 1;
         }).is_none() {
-            return Ok(None);
+            return Err(VolasError::Value(format!("invalid strptime format {fmt:?}")));
         }
         let heap = if len > INLINE_TOKENS {
-            format::tokens_in_budget(fmt, budget, "strptime format tokens")?
+            let token_ws = ws.with_role("strptime format tokens");
+            format::tokens_in_workspace(fmt, &token_ws)?
         } else {
             None
         };
-        Ok(Some(Self { inline, len, heap }))
+        Ok(Self { inline, len, heap })
     }
 
     fn as_slice(&self) -> &[Token<'a>] {
-        self.heap.as_deref().unwrap_or_else(|| &self.inline[..self.len])
+        match &self.heap {
+            Some(heap) => heap.as_slice(),
+            None => &self.inline[..self.len],
+        }
     }
 }
 
 /// An explicit format compiled once for a scalar or a batch of text values.
 pub struct Strptime<'a> {
     fmt: &'a str,
-    tokens: Option<ParseTokens<'a>>,
-    zone_name: bool,
+    tokens: ParseTokens<'a>,
 }
 
 impl<'a> Strptime<'a> {
-    /// Compile an explicit format against the operation's available workspace.
-    #[doc(hidden)]
-    pub fn new_in_budget(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Self> {
-        let tokens = ParseTokens::compile(fmt, budget)?;
-        let zone_name = tokens.as_ref().is_some_and(|tokens| {
-            tokens.as_slice().iter().any(|t| matches!(t, Token::Field(Spec { code: 'Z', .. })))
-        });
-        Ok(Self { fmt, tokens, zone_name })
+    /// Compile and validate an explicit format against `ws` at construction time.
+    /// Rejects invalid format strings and `%Z` immediately so `Coerce` never swallows format errors.
+    pub fn new_in_budget(fmt: &'a str, ws: &crate::materialization::AdmittedWorkspace) -> Result<Self> {
+        let tokens = ParseTokens::compile(fmt, ws)?;
+        if tokens
+            .as_slice()
+            .iter()
+            .any(|t| matches!(t, Token::Field(Spec { code: 'Z', .. })))
+        {
+            let (format, format_suffix) = super::text_preview(fmt);
+            return Err(VolasError::Value(format!(
+                "format \"{format}{format_suffix}\": %Z (a time-zone name) is not supported — use a numeric offset (%z / %:z), or parse without format= and localize"
+            )));
+        }
+        Ok(Self { fmt, tokens })
     }
 
     /// Parse one value, interpreting a zone-less wall clock in `tz`.
@@ -742,23 +747,13 @@ impl<'a> Strptime<'a> {
         &self,
         s: &str,
         tz: &Tz,
-        errors: crate::DatetimeParseErrors,
+        errors: DatetimeParseErrors,
         budget: &crate::MemoryBudget,
     ) -> Result<Option<i64>> {
-        let token_bytes = self.tokens.as_ref().and_then(|t| t.heap.as_ref()).map_or(0, vec_bytes);
-        let _guard = if token_bytes > 0 {
-            Some(budget.workspace("strptime format tokens").reserve(1, token_bytes)?)
-        } else {
-            None
-        };
-        let parsed = match &self.tokens {
-            None => Err(ExplicitFailure::Mismatch),
-            Some(_) if self.zone_name => Err(ExplicitFailure::ZoneName),
-            Some(tokens) => read_tokens(s, tokens.as_slice(), tz, budget)?,
-        };
-        match parsed {
+        let ws = budget.workspace("strptime parse");
+        match read_tokens(s, self.tokens.as_slice(), tz, &ws)? {
             Ok(ns) => Ok(Some(ns)),
-            Err(failure) => failure.finish(s, self.fmt, tz, errors, budget),
+            Err(failure) => failure.finish(s, self.fmt, tz, errors, &ws),
         }
     }
 }

@@ -1,7 +1,7 @@
-use super::{arg_f64, arg_usize, bound, ma_complete, special, typed_values, Bound, Command, Column, Frame, MemoryBudget, Operands, Result, VolasError};
+use super::{arg_f64, arg_usize, bound, ma_complete, special, typed_values, Bound, Command, Column, DirectiveError, ExecResult, Frame, MemoryBudget, Operands};
 
 /// Resolve a bound command's operands and execute its column kernel.
-pub(super) fn dispatch(df: Frame<'_>, cmd: &Command<Bound>, budget: &mut MemoryBudget) -> Result<Column> {
+pub(super) fn dispatch(df: Frame<'_>, cmd: &Command<Bound>, budget: &mut MemoryBudget) -> ExecResult<Column> {
     if cmd.args.spec.emits_position() {
         df.check_computed_positions()?;
     }
@@ -12,7 +12,7 @@ pub(super) fn dispatch(df: Frame<'_>, cmd: &Command<Bound>, budget: &mut MemoryB
 /// options used by a derived input.
 fn execute_typed(
     operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand<'_>, budget: &mut MemoryBudget,
-) -> Option<Result<Column>> {
+) -> Option<ExecResult<Column>> {
     use volas_compute::indicators as column_indicators;
 
     let origin = operands.origin();
@@ -21,13 +21,9 @@ fn execute_typed(
     let period = || arg_usize(args, 0);
     macro_rules! compute {
         ($function:path, [$($input:ident = $slot:literal => $default:literal),+] $(, $argument:expr)*) => {
-            (|| {
+            (|| -> ExecResult<Column> {
                 let mut resolve_scope = budget.scope();
-                let out_guard = resolve_scope
-                    .workspace("directive output")
-                    .reserve(operands.len(), (operands.len() as u128).saturating_mul(size_of::<f64>() as u128))?;
                 $(let $input = operands.column($slot, $default, &mut resolve_scope)?;)+
-                drop(out_guard);
                 let res = $function($(&$input,)+ $($argument,)* options, &mut resolve_scope)?;
                 resolve_scope.commit();
                 Ok(res)
@@ -36,27 +32,13 @@ fn execute_typed(
     }
     Some(match (cmd.name, cmd.sub) {
         ("ma", _) => {
-            let mut resolve_scope = budget.scope();
-            let out_guard = resolve_scope
-                .workspace("directive output")
-                .reserve(operands.len(), (operands.len() as u128).saturating_mul(size_of::<f64>() as u128));
-            match out_guard {
-                Err(err) => Err(err),
-                Ok(guard) => {
-                    let data = operands.column(0, "close", &mut resolve_scope);
-                    drop(guard);
-                    match data {
-                        Err(err) => Err(err),
-                        Ok(data) => {
-                            let res = ma_complete(operands.frame(), &data, period(), arg_usize(args, 1), origin, &mut resolve_scope);
-                            if res.is_ok() {
-                                resolve_scope.commit();
-                            }
-                            res
-                        }
-                    }
-                }
-            }
+            (|| -> ExecResult<Column> {
+                let mut resolve_scope = budget.scope();
+                let data = operands.column(0, "close", &mut resolve_scope)?;
+                let res = ma_complete(operands.frame(), &data, period(), arg_usize(args, 1), origin, &mut resolve_scope)?;
+                resolve_scope.commit();
+                Ok(res)
+            })()
         }
         ("midpoint", _) => compute!(column_indicators::midpoint, [close = 0 => "close"], period(), origin),
         ("midprice", _) | ("donchian", None) => compute!(column_indicators::midprice, [high = 0 => "high", low = 1 => "low"], period(), origin),
@@ -126,7 +108,7 @@ fn execute_typed(
 /// Execute one bound command against inputs already resolved by the continuation owner.
 pub(crate) fn execute_inputs(
     ops: &Operands, cmd: &crate::exec_resume::BoundCommand, budget: &mut MemoryBudget,
-) -> Result<Column> {
+) -> ExecResult<Column> {
     special::validate_clocks(cmd, ops.frame().options())?;
     if let Some(request) = special::window_request(cmd.name, cmd.args, ops.frame().options()) {
         return special::window(ops, request, budget);
@@ -136,7 +118,7 @@ pub(crate) fn execute_inputs(
         ("style", Some(pattern)) => special::candle(ops, pattern, cmd.args, budget),
         ("repeat", _) => special::repeat(ops, arg_usize(cmd.args, 0), budget),
         _ => execute_typed(ops, cmd, budget).unwrap_or_else(|| {
-            Err(VolasError::Directive(format!("'{}' requires a nullable column kernel", cmd.name)))
+            Err(DirectiveError::Directive(format!("'{}' requires a nullable column kernel", cmd.name)).into())
         }),
     }
 }

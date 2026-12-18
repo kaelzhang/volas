@@ -884,7 +884,10 @@ pub(crate) fn build_index<'py>(py: Python<'py>, build: &mut crate::export_plan::
             .values(
                 py,
                 || {
-                    let mut out = volas_core::reserve_rows(v.len(), "datetime index labels").map_err(pyerr)?;
+                    let mut out = Vec::new();
+                    out.try_reserve_exact(v.len()).map_err(|_| {
+                        pyerr(volas_core::materialization::reservation_error(0, "datetime index labels"))
+                    })?;
                     out.extend_from_slice(v);
                     Ok(out)
                 },
@@ -932,13 +935,9 @@ pub(crate) fn head_tail_window(n: isize, len: usize, is_head: bool) -> (usize, u
     }
 }
 
-/// Parse the `keep` option (`"first"` or `"last"`) shared by `duplicated` and `drop_duplicates`.
+/// Parse the `keep` option (`"first"`, `"last"`, or `"none"`) shared by `duplicated` and `drop_duplicates`.
 pub(crate) fn parse_duplicate_keep(keep: &str) -> PyResult<volas_core::DuplicateKeep> {
-    match keep {
-        "first" => Ok(volas_core::DuplicateKeep::First),
-        "last" => Ok(volas_core::DuplicateKeep::Last),
-        other => Err(crate::errors::val_err(format!("keep must be 'first' or 'last', got {other:?}"))),
-    }
+    volas_core::DuplicateKeep::from_name(keep).map_err(pyerr)
 }
 
 /// Resolve a possibly-negative index to `[0, len)`.

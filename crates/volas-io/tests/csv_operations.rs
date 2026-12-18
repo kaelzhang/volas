@@ -60,13 +60,13 @@ fn out_of_range_positions_and_malformed_records_leave_the_budget_intact() {
             index: Some(CsvIndexOptions { selector: CsvIndexSelector::Position(position), tz: Tz::Naive, parse: None }),
         };
         let result = read_csv_reader_in(&b"a,b\n1,2\n"[..], &options, selection, &mut budget);
-        assert!(matches!(result, Err(VolasError::Index(message)) if message.contains(&position.to_string())));
+        assert!(matches!(result, Err(volas_io::IoError::Core(VolasError::Index(message))) if message.contains(&position.to_string())));
         assert_eq!(budget.committed(), 0);
     }
     let result = read_csv_reader_in(
         Chunks { bytes: b"a,b\r\n1,\"unfinished", length: 1 }, &options, plain(), &mut budget,
     );
-    assert!(matches!(result, Err(VolasError::Value(message)) if message.contains("record 2") && message.contains("unterminated")));
+    assert!(matches!(result, Err(volas_io::IoError::Core(VolasError::Value(message))) if message.contains("record 2") && message.contains("unterminated")));
     assert_eq!(budget.committed(), 0);
 }
 
@@ -105,14 +105,14 @@ fn io_errors_preserve_the_frame_and_its_budget() {
     let frame = read_csv_reader_in(input, &read, plain(), &mut budget).unwrap();
     let before = budget.committed();
     let error = read_csv_reader_in(FailedRead(input), &read, plain(), &mut budget).unwrap_err();
-    assert!(matches!(&error, VolasError::Io(_)));
+    assert!(matches!(&error, volas_io::IoError::Io { .. }));
     assert!(error.to_string().contains("reader stopped"));
     assert_eq!(budget.committed(), before);
 
     let mut writer = FailedWrite::default();
     let options = WriteCsvOptions { index: false, ..Default::default() };
     let error = write_csv_in(&frame, &mut writer, &options, &mut budget).unwrap_err();
-    assert!(matches!(&error, VolasError::Io(_)));
+    assert!(matches!(&error, volas_io::IoError::Io { .. }));
     assert!(error.to_string().contains("writer stopped"));
     assert!(!writer.0.is_empty());
     assert_eq!(budget.committed(), before);
@@ -130,7 +130,7 @@ fn cap_refusal_allows_retry_on_the_same_ledger() {
     input.extend(std::iter::repeat_n(b'a', 64 * 1024));
     input.extend_from_slice(b"\"\n");
     let error = read_csv_reader_in(input.as_slice(), &options, plain(), &mut budget).unwrap_err();
-    assert!(matches!(error, VolasError::Memory(_)));
+    assert!(matches!(error, volas_io::IoError::Core(VolasError::Memory(_))));
     assert_eq!(budget.committed(), 0);
 
     let frame = read_csv_reader_in(&b"value\n7\n"[..], &options, plain(), &mut budget).unwrap();

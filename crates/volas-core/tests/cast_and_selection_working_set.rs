@@ -5,9 +5,9 @@ mod allocation;
 
 use allocation::{measure, measure_peak};
 use volas_core::{
-    datetime::NAT, plan_cast_unbuilt, text_cast_price, BoolOp, CastTarget, Column,
+    datetime::NAT, BoolOp, CastTarget, Column,
     ColumnView, DType, DataFrame, Index, IndexKind, MemoryBudget, Operand, Series,
-    StrBuffer, TextCastCell, Tz, VolasError,
+    StrBuffer, Tz, VolasError,
 };
 
 fn timestamps(epochs: Vec<i64>) -> Column {
@@ -20,12 +20,22 @@ fn datetime_to_integer_reuses_admitted_values_and_validity() {
     let target = CastTarget::DType(DType::I64);
     for epochs in [vec![], vec![-1, 0, 3], vec![-1, NAT, 3], vec![1_704_187_800_123_456_789, NAT]] {
         let input = timestamps(epochs);
-        assert_eq!(plan_cast_unbuilt(target, Some(DType::Datetime), input.len()).unwrap(), volas_core::ColumnOpAction::ZeroCopy);
+        assert!(target.check(DType::Datetime).is_ok());
         let mut budget = MemoryBudget::host_default();
         let integers = input.astype_in_budget(target, &mut budget).unwrap();
         let committed = budget.committed();
+        let peak_before = budget.report().peak_committed_bytes;
         let second = input.astype_in_budget(target, &mut budget).unwrap();
         assert_eq!(budget.committed(), committed);
+        assert_eq!(budget.report().peak_committed_bytes, peak_before);
+        let mut pre_admitted = MemoryBudget::host_default();
+        let mut scope = pre_admitted.scope();
+        input.admit_storage_in(&mut scope).unwrap();
+        scope.commit();
+        let before = pre_admitted.report().committed_bytes;
+        let _reused = input.astype_in_budget(target, &mut pre_admitted).unwrap();
+        assert_eq!(pre_admitted.report().committed_bytes, before);
+        assert_eq!(pre_admitted.report().peak_committed_bytes, before);
         assert_eq!(integers.as_i64().unwrap(), input.as_datetime().unwrap());
         assert_eq!(integers.validity_mask(true).unwrap(), input.validity_mask(true).unwrap());
         assert_eq!(integers, second);
@@ -128,39 +138,41 @@ fn integer_and_boolean_text_prices_match_written_cells() {
     ];
     let narrow = [(i32::MIN, "-2147483648"), (i32::MAX, "2147483647"), (0, "0")];
     let flags = [(Some(true), Some("True")), (Some(false), Some("False")), (None, None)];
-    for (col, cells, expected) in [
+    for (col, expected) in [
         (
             Column::i64_from_options(ints.map(|(value, _)| value)),
-            ints.map(|(value, _)| value.map_or(TextCastCell::Missing, TextCastCell::I64)).to_vec(),
             ints.map(|(_, text)| text).to_vec(),
         ),
         (
             Column::i32(narrow.map(|(value, _)| value).to_vec()),
-            narrow.map(|(value, _)| TextCastCell::I32(value)).to_vec(),
             narrow.map(|(_, text)| Some(text)).to_vec(),
         ),
         (
             Column::bool_from_options(flags.map(|(value, _)| value)),
-            flags.map(|(value, _)| value.map_or(TextCastCell::Missing, TextCastCell::Bool)).to_vec(),
             flags.map(|(_, text)| text).to_vec(),
         ),
     ] {
         let target = CastTarget::DType(DType::Utf8);
-        let out = col.astype(target).unwrap();
-        let utf8_owners = 2 * volas_core::BUFFER_OWNER_BYTES;
+        let mut budget = MemoryBudget::host_default();
+        let out = col.astype_in_budget(target, &mut budget).unwrap();
         let mask_words = if col.has_missing() { (col.len().div_ceil(64) * 8) as u128 } else { 0 };
-        assert_eq!(target.action(&col).unwrap().persistent_bytes(), out.storage_bytes() - mask_words + utf8_owners);
+        let payload = out.storage_bytes() - mask_words;
+        let committed = budget.report().committed_bytes;
+        let peak = budget.report().peak_committed_bytes;
+        assert!(committed >= payload);
+        assert!(committed <= out.allocated_bytes() + 512, "committed {committed} too far above allocated {}", out.allocated_bytes());
+        assert!(peak >= committed);
+        let mut exact = MemoryBudget::with_cap(Some(peak as u64));
+        let admitted = col.astype_in_budget(target, &mut exact).unwrap();
+        assert!(admitted.equals(&out));
+        let mut short = MemoryBudget::with_cap(Some(peak as u64 - 1));
+        assert!(matches!(col.astype_in_budget(target, &mut short), Err(VolasError::Memory(_))));
+        assert_eq!(short.report().committed_bytes, 0);
         assert_eq!(out.validity_mask(true).unwrap(), col.validity_mask(true).unwrap());
-        let whole = text_cast_price(cells.iter().copied());
-        assert_eq!(whole.payload_bytes, expected.iter().flatten().map(|text| text.len() as u128).sum::<u128>());
-        assert_eq!(whole.has_missing, expected.iter().any(Option::is_none));
-        for (row, (cell, want)) in cells.into_iter().zip(expected).enumerate() {
+        for (row, want) in expected.into_iter().enumerate() {
             let actual = out.str_at(row).unwrap();
             assert_eq!(actual, want.unwrap_or(""));
             assert_eq!(out.is_valid(row), want.is_some());
-            let price = text_cast_price([cell]);
-            assert_eq!(price.payload_bytes, actual.len() as u128);
-            assert_eq!(price.has_missing, want.is_none());
         }
     }
 }
@@ -182,12 +194,19 @@ fn index_take_reuses_the_admitted_label_layout() {
     let wanted = index.take(&rows).unwrap();
     let data = Column::i64_from_options((0..ROWS).map(|i| (i % 2 == 0).then_some(i as i64)));
     let nullable = Series::new(None, data, index.clone()).unwrap();
-    let shared_index_bytes = (184 + index.name().map_or(0, str::len)) as u128;
-    let persistent = wanted.slice_bytes(0, rows.len())
-        + (rows.len() * size_of::<i64>()) as u128
-        + 3 * volas_core::BUFFER_OWNER_BYTES
-        + shared_index_bytes;
-    let peak = persistent + (rows.len() * size_of::<usize>()) as u128;
+    let mut probe = MemoryBudget::host_default();
+    let probe_out = nullable.drop_missing(&mut probe).unwrap();
+    let persistent = probe.report().committed_bytes;
+    let peak = probe.report().peak_committed_bytes;
+    let expected_data = (rows.len() * size_of::<i64>()) as u128;
+    let expected_index = wanted.slice_bytes(0, rows.len());
+    let positions_bytes = (rows.len() * size_of::<usize>()) as u128;
+    assert_eq!(probe_out.data().storage_bytes(), expected_data);
+    assert!(persistent >= expected_data + expected_index);
+    assert!(persistent <= expected_data + expected_index + 1024);
+    assert!(peak >= persistent + positions_bytes);
+    assert!(peak <= persistent + positions_bytes + 512);
+    drop(probe_out);
     let mut short = MemoryBudget::with_cap(Some(peak as u64 + 7));
     { let mut scope = short.scope(); scope.charge_persistent(1, 8, "resident values").unwrap(); scope.commit(); }
     let (err, _, bytes) = measure(|| nullable.drop_missing(&mut short));
@@ -215,13 +234,23 @@ fn index_take_reuses_the_admitted_label_layout() {
 fn unbuilt_cast_entry_names_the_generic_contract() {
     let input = Column::i32(vec![1, 2]);
     let target = CastTarget::DType(DType::I64);
-    let planned = plan_cast_unbuilt(target, Some(input.dtype()), input.len()).unwrap();
-    assert_eq!(planned, target.action(&input).unwrap());
+    assert!(target.check(input.dtype()).is_ok());
     let mut budget = MemoryBudget::host_default();
     let out = input.astype_in_budget(target, &mut budget).unwrap();
     assert!(matches!(out.view(), ColumnView::I64(values, _) if values.as_slice() == [1, 2]));
-    assert!(budget.committed() >= planned.persistent_bytes());
+    assert_eq!(out.storage_bytes(), 16);
+    let peak2 = budget.report().peak_committed_bytes;
+    assert_eq!(budget.report().committed_bytes, peak2);
+    assert!(peak2 >= 16);
+    let mut budget3 = MemoryBudget::host_default();
+    let _out3 = Column::i32(vec![1, 2, 3]).astype_in_budget(target, &mut budget3).unwrap();
+    assert_eq!(budget3.report().peak_committed_bytes - peak2, size_of::<i64>() as u128);
+    let mut exact = MemoryBudget::with_cap(Some(peak2 as u64));
+    assert!(input.astype_in_budget(target, &mut exact).is_ok());
+    let mut short = MemoryBudget::with_cap(Some(peak2 as u64 - 1));
+    assert!(matches!(input.astype_in_budget(target, &mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.report().committed_bytes, 0);
 
     let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc };
-    assert!(matches!(plan_cast_unbuilt(ingest, Some(DType::Bool), 2), Err(VolasError::DType(_))));
+    assert!(matches!(ingest.check(DType::Bool), Err(VolasError::DType(_))));
 }

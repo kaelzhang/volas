@@ -1,6 +1,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use volas_numeric::SpillBudget;
 use volas_numeric::wide::Wide;
 use volas_numeric::window::SlidingWideSum;
 
@@ -36,7 +37,8 @@ fn allocations(run: impl FnOnce()) -> usize {
 #[test]
 fn reservation_covers_promotion_and_reset_without_allocating() {
     let capacity = SlidingWideSum::max_storage(2).unwrap();
-    let mut ring = SlidingWideSum::try_new(2, capacity).unwrap();
+    let budget = SpillBudget::new(u128::MAX);
+    let mut ring = SlidingWideSum::try_new(2, capacity, &budget).unwrap();
     assert_eq!(ring.storage_bytes(), capacity);
     ring.try_push(Wide::of(3.0)).unwrap();
     ring.try_push(Wide::of(-0.0)).unwrap();

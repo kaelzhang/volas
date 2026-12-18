@@ -100,7 +100,7 @@ fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
                 bounded.append_rows(&df.slice_data(chunk, (chunk + 4).min(n)).unwrap(), &mut budget).unwrap();
             }
             bounded.refresh_cached(None, &mut budget).unwrap();
-            let vis = bounded.logical_range().0;
+            let vis = bounded.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
             let (o, h) = (bounded.origin(), bounded.height());
             let col_name = bounded.frame().names().last().unwrap().as_str();
             assert_column_bits_equal(
@@ -120,7 +120,7 @@ fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
             bounded.append_rows(&nan_df.slice_data(chunk, (chunk + 5).min(n)).unwrap(), &mut budget).unwrap();
         }
         bounded.refresh_cached(None, &mut budget).unwrap();
-        let vis = bounded.logical_range().0;
+        let vis = bounded.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
         let (o, h) = (bounded.origin(), bounded.height());
         assert_column_bits_equal(
             &bounded.frame().column(expr).unwrap().slice(vis, h).unwrap(),
@@ -139,7 +139,7 @@ fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
         bounded.append_rows(&gap_df.slice_data(chunk, (chunk + 5).min(n)).unwrap(), &mut budget).unwrap();
     }
     bounded.refresh_cached(None, &mut budget).unwrap();
-    let vis = bounded.logical_range().0;
+    let vis = bounded.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
     let (o, h) = (bounded.origin(), bounded.height());
     let col_name = bounded.frame().names().last().unwrap().as_str();
     assert_column_bits_equal(

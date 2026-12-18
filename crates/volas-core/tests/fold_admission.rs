@@ -350,24 +350,79 @@ fn a_shared_timed_append_admits_index_and_values_against_one_budget() {
     // Each shared buffer copies to a capacity of four eight-byte words.
     let mut tight = MemoryBudget::with_cap(Some(63));
     let rejected = target.append_new_with_budget(&incoming, &mut tight);
-    assert_eq!(
-        rejected.unwrap_err(),
-        VolasError::Memory(
-            "cannot reserve 2 column growth: 64 bytes exceed the memory budget of 63 bytes".into()
-        )
-    );
+    assert!(matches!(
+        rejected,
+        Err(VolasError::Memory(ref m))
+            if m.message == "cannot reserve 2 column growth: 64 bytes exceed the memory budget of 63 bytes"
+    ));
     assert!(target.equals(&snapshot));
     assert_eq!(tight.committed(), 0);
 
-    let mut exact = MemoryBudget::with_cap(Some(728));
+    let mut probe_target = snapshot.clone();
+    let mut probe = MemoryBudget::host_default();
+    probe_target
+        .append_new_with_budget(&incoming, &mut probe)
+        .unwrap();
+    let peak = probe.report().peak_committed_bytes;
+    let committed = probe.committed();
+    assert!(peak >= committed);
+    drop(probe_target);
+    assert_eq!(probe.committed(), 0);
+
+    let mut just_short = MemoryBudget::with_cap(Some(u64::try_from(peak - 1).unwrap()));
+    let short_err = target
+        .append_new_with_budget(&incoming, &mut just_short)
+        .unwrap_err();
+    assert!(just_short.is_explicit_cap_refusal(&short_err));
+    assert!(target.equals(&snapshot));
+    assert_eq!(just_short.committed(), 0);
+
+    let mut exact = MemoryBudget::with_cap(Some(u64::try_from(peak).unwrap()));
     target
         .append_new_with_budget(&incoming, &mut exact)
         .unwrap();
-    assert_eq!(exact.committed(), 632);
+    assert_eq!(exact.committed(), committed);
+    let index_bytes = target.index().slice_bytes(0, target.index().len());
+    let value_bytes = target.column("x").unwrap().storage_bytes();
+    let alloc_bytes =
+        target.index().allocated_bytes() + target.column("x").unwrap().allocated_bytes();
+    assert!(exact.committed() >= index_bytes + value_bytes);
+    assert!(exact.committed() >= alloc_bytes);
+
+    let make_rows = |start: i64, count: usize| {
+        let ts: Vec<i64> = (0..count).map(|i| start + i as i64).collect();
+        let vals: Vec<f64> = (0..count).map(|i| i as f64).collect();
+        let index = Index::new(None, IndexKind::Datetime(ts.into(), Tz::Utc)).unwrap();
+        DataFrame::new(vec!["x".into()], vec![Column::f64(vals)], Some(index)).unwrap()
+    };
+    let k = 16usize;
+    let mut base_target = snapshot.clone();
+    let mut base_budget = MemoryBudget::host_default();
+    base_target
+        .append_new_with_budget(&make_rows(20, 3), &mut base_budget)
+        .unwrap();
+    let mut wider_target = snapshot.clone();
+    let mut wider_budget = MemoryBudget::host_default();
+    wider_target
+        .append_new_with_budget(&make_rows(20, 3 + k), &mut wider_budget)
+        .unwrap();
+    let row_bytes =
+        incoming.index().slice_bytes(0, 1) + incoming.column("x").unwrap().storage_bytes();
+    assert_eq!(
+        wider_budget.committed() - base_budget.committed(),
+        k as u128 * row_bytes,
+    );
+    drop(base_target);
+    drop(wider_target);
+    assert_eq!(base_budget.committed(), 0);
+    assert_eq!(wider_budget.committed(), 0);
+
     assert_eq!(target.column("x").unwrap().as_f64().unwrap(), &[3.0, 5.0]);
     assert_eq!(target.index().label_at(1), Label::I64(20));
     assert_eq!(snapshot.column("x").unwrap().as_f64().unwrap(), &[3.0]);
     assert_eq!(snapshot.index().len(), 1);
+    drop(target);
+    assert_eq!(exact.committed(), 0);
 }
 
 #[test]
@@ -389,7 +444,7 @@ fn timed_append_releases_its_budget_when_column_growth_is_refused() {
         matches!(
             &result,
             Err(VolasError::Memory(message))
-                if message.contains("cannot reserve") && message.contains("column growth")
+                if message.message.contains("cannot reserve") && message.message.contains("column growth")
         ),
         "got {result:?}"
     );

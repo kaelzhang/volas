@@ -52,6 +52,9 @@ impl PyDataFrame {
         let float_mode = crate::reduction::nan_mode(nan_to_na);
         let mut bounds = crate::frame_bounded::bounds(window, max_lookback, indicator_options)?;
         let defaults = IndicatorOptions::default();
+        if time_frame.is_none() && cumulators.is_some() {
+            return Err(crate::errors::val_err("cumulators requires time_frame"));
+        }
         if time_frame.is_none() && (!skipna || reduction_options.min_count != ReductionOptions::default().min_count) {
             return Err(crate::errors::val_err("non-default skipna or min_count requires time_frame"));
         }
@@ -144,7 +147,8 @@ impl PyDataFrame {
     ///     tuple[int, int]
     #[getter]
     pub(crate) fn shape(&self) -> (usize, usize) {
-        (self.logical_range().1, self.inner.frame().width())
+        let view = self.inner.visible_view();
+        (view.height(), view.width())
     }
 
     /// Whether every declared directive (``max_lookback=[...]``) in a windowed frame
@@ -157,15 +161,6 @@ impl PyDataFrame {
     #[getter]
     pub(crate) fn ready(&self) -> bool {
         self.inner.is_warmed()
-    }
-
-    /// The physical row count actually retained (at most twice the retention: the window
-    /// M and its margin, at least the margin + 2). Internal — equals ``len(df)`` for an unbounded
-    /// frame; exposed so the test suite can assert a windowed frame's memory stays
-    /// bounded across unbounded appends.
-    #[getter]
-    pub(crate) fn _physical_height(&self) -> usize {
-        self.inner.frame().height()
     }
 
     /// The row index as a NumPy array (``datetime64[ns]`` for a DatetimeIndex,
@@ -253,7 +248,7 @@ impl PyDataFrame {
     }
 
     pub(crate) fn __len__(&self) -> usize {
-        self.logical_range().1
+        self.inner.visible_view().height()
     }
 
     /// `name in df` — whether a column exists (exact name or equivalent directive spelling).
@@ -433,7 +428,7 @@ struct BuildSpec<'a, 'py> {
                 return source.copy_in(&mut budget);
             }
             source.require_fresh()?;
-            source.inner.select_rows(RowSelection::Contiguous(0..source.logical_range().1), &mut budget)
+            source.inner.select_rows(RowSelection::Contiguous(0..source.inner.visible_view().height()), &mut budget)
                 .map_err(service_pyerr)?
         };
         Self::assemble_source(df, spec, &mut budget)
@@ -448,33 +443,39 @@ struct BuildSpec<'a, 'py> {
             return Ok(None);
         }
         let view = self.read()?;
-        let (start, len) = view.range();
-        let frame = self.inner.frame();
-        let mut remask = volas_core::reserve_rows(frame.width(), "NaN column flags").map_err(pyerr)?;
+        let phys = view.phys_range();
+        let frame = view.view().physical_frame();
+        let flag_ws = budget.workspace("NaN column flags");
+        let mut remask = flag_ws.vec(frame.width()).map_err(pyerr)?;
         for (pos, col) in frame.columns().iter().enumerate() {
             if !self.inner.is_computed_at(pos) {
-                remask.push(col.dtype().is_float() && (start..start + len).any(|row| col.is_nan_at(row)));
+                remask.try_push(
+                    col.dtype().is_float() && phys.clone().any(|row| col.is_nan_at(row)),
+                    &flag_ws,
+                ).map_err(pyerr)?;
             }
         }
-        if !remask.iter().any(|&has_nan| has_nan) {
+        if !remask.as_slice().iter().any(|&has_nan| has_nan) {
             return Ok(None);
         }
         let mut scope = budget.scope();
-        let data = self.inner.data_slice_in_budget(start, start + len, &mut scope).map_err(pyerr)?;
-        let mut columns = volas_core::reserve_rows(data.width(), "NaN reclassified columns").map_err(pyerr)?;
-        for (col, has_nan) in data.columns().iter().zip(remask) {
+        let data = self.inner.data_slice_in_budget(phys.start, phys.end, &mut scope).map_err(pyerr)?;
+        let col_ws = scope.workspace("NaN reclassified columns");
+        let mut columns = col_ws.vec(data.width()).map_err(pyerr)?;
+        for (col, &has_nan) in data.columns().iter().zip(remask.as_slice()) {
             let col = if has_nan {
                 col.fill_nan_in_budget(volas_core::Replacement::Missing, &mut scope).map_err(pyerr)?
             } else {
                 col.clone()
             };
-            columns.push(col);
+            columns.try_push(col, &col_ws).map_err(pyerr)?;
         }
+        let (columns, _cols_owner) = columns.into_parts();
         let frame = DataFrame::new_in_budget(
             data.names().to_vec(), columns, data.index().as_ref().clone(), &mut scope,
         ).map_err(pyerr)?;
         let forming = self.inner.forming_bar().map(|forming| forming.reseeded(&frame, &mut scope))
-            .transpose().map_err(pyerr)?;
+            .transpose().map_err(crate::errors::time_pyerr)?;
         let live = Self::with_display(frame, forming, &mut scope)?;
         scope.commit();
         Ok(Some(Self::from_live(live)))
@@ -506,7 +507,7 @@ struct BuildSpec<'a, 'py> {
             ).map_err(pyerr)?;
             let forming = if spec.time_frame.is_none() {
                 df.forming_bar().map(|forming| forming.reseeded(&frame, &mut scope))
-                    .transpose().map_err(pyerr)?
+                    .transpose().map_err(crate::errors::time_pyerr)?
             } else {
                 None
             };
@@ -540,10 +541,12 @@ struct BuildSpec<'a, 'py> {
             return Err(crate::errors::val_err("cumulators requires time_frame"));
         }
         if let Some(target) = cast {
-            let mut targets = volas_core::reserve_rows(df.frame().width(), "construction casts").map_err(pyerr)?;
-            targets.extend(df.frame().names().iter().filter(|name| !df.is_computed(name))
-                .map(|name| (name.clone(), target)));
-            df = df.edit(FrameEdit::CastColumns(&targets), &mut scope).map_err(service_pyerr)?;
+            let ws = scope.workspace("construction casts");
+            let mut targets = ws.vec(df.frame().width()).map_err(pyerr)?;
+            for name in df.frame().names().iter().filter(|name| !df.is_computed(name)) {
+                targets.try_push((name.clone(), target), &ws).map_err(pyerr)?;
+            }
+            df = df.edit(FrameEdit::CastColumns(targets.as_slice()), &mut scope).map_err(service_pyerr)?;
         }
         if let Some(tf_obj) = spec.time_frame {
             let interval = resolve_time_frame(tf_obj)?;

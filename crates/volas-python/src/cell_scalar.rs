@@ -105,7 +105,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     pub(crate) fn require_supported(&self) -> PyResult<()> {
         let value = self.value();
         if matches!(self.source, Source::Other)
-            && (crate::array_like::is_array(value)?
+            && (crate::array_detect::is_array(value)?
                 || !(value.get_type().hasattr("__index__")?
                     || value.get_type().hasattr("__float__")?))
         {
@@ -243,7 +243,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             return Column::na_of(target, 1).map_err(pyerr);
         }
         let v = self.value();
-        if self.source == Source::Other && crate::array_like::is_array(v)? {
+        if self.source == Source::Other && crate::array_detect::is_array(v)? {
             return Err(pyerr(VolasError::DType(format!(
                 "a cell takes one value, not an array ({}) — pass the element itself",
                 v.get_type().name()?
@@ -444,7 +444,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         value: &Bound<'_, PyAny>, rows: usize, existing: Option<DType>,
         budget: &mut volas_core::MemoryBudget,
     ) -> PyResult<Option<Column>> {
-        if crate::array_like::is_array(value)? { return Ok(None); }
+        if crate::array_detect::is_array(value)? { return Ok(None); }
         // A masked 0-d MaskedArray keeps its own dtype and mask without inspecting
         // the hidden payload (e.g. `np.ma.array(np.int32(99), mask=True)` -> int32 NA).
         // A kind no volas dtype holds is refused as the cell it is, masked or not, before that.
@@ -513,7 +513,7 @@ pub(crate) fn normalize_numpy_scalar<'py>(
     match kind {
         NumpyKind::Object | NumpyKind::Other => {
             let item = crate::array_like::ndarray_method(array.as_any(), "item", &[], None)?;
-            if crate::array_like::is_array(&item)? || item.is_instance_of::<PyUntypedArray>() {
+            if crate::array_detect::is_array(&item)? || item.is_instance_of::<PyUntypedArray>() {
                 return Err(pyerr(VolasError::DType(
                     "a cell takes one value, not a nested array".into(),
                 )));
@@ -798,7 +798,7 @@ pub(crate) fn try_real_parameter<'a, 'py>(
         }
         Source::Text | Source::Missing | Source::MissingInstant => Ok(None),
         Source::Other => {
-            if crate::array_like::is_array(&value)? {
+            if crate::array_detect::is_array(&value)? {
                 return Ok(None);
             }
             let ty = value.get_type();

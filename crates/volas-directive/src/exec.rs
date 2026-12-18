@@ -1,14 +1,16 @@
 //! Execute a directive AST against a [`DataFrame`], producing a [`Column`].
 
 use crate::exec_resume::{bound, typed_values};
-use crate::live::ServiceError;
+use crate::live::{DirectiveError, ServiceError};
 use crate::operands::Frame;
 pub(crate) use crate::operands::{operand, require_numeric};
 use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Node, Number};
 use volas_core::column::ColumnSegment;
-use volas_core::{Buffer, Column, DataFrame, MemoryBudget, Result, Validity, VolasError};
+use volas_core::{Buffer, Column, DataFrame, MemoryBudget, PhysicalRow, Result, Validity, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_time::Span;
+
+pub(crate) type ExecResult<T> = std::result::Result<T, ServiceError>;
 
 pub(crate) mod operands;
 use operands::Operands;
@@ -35,9 +37,9 @@ pub fn execute_in(
     frame: &DataFrame, directive: &Ast, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> std::result::Result<Column, ServiceError> {
     let mut scope = budget.scope();
-    let node = crate::bind::bind_for_execution(frame, directive).map_err(ServiceError::execution)?;
+    let node = crate::bind::bind_for_execution(frame, directive)?;
     let values = execute_frame_in(Frame::new(frame).with_options(options), &node, &mut scope)
-        .map_err(ServiceError::execution)?;
+        .map_err(ServiceError::map_missing_input)?;
     values.admit_storage_in(&mut scope)?;
     scope.commit();
     Ok(values)
@@ -47,7 +49,7 @@ pub fn execute_in(
 /// Each instruction resolves its static operands before checking row precision.
 pub(crate) fn validate_visible_indicator_inputs(
     df: &DataFrame, node: &BoundNode, rows: std::ops::Range<usize>, origin: usize,
-) -> Result<()> {
+) -> ExecResult<()> {
     match node {
         Node::Unary { operand, .. } => validate_visible_indicator_inputs(df, operand, rows, origin),
         Node::Binary { left, right, .. } => {
@@ -55,7 +57,7 @@ pub(crate) fn validate_visible_indicator_inputs(
             validate_visible_indicator_inputs(df, right, rows, origin)
         }
         _ => {
-            let Some(cmd) = crate::exec_resume::as_command(node) else { return Ok(()); };
+            let Some(cmd) = crate::bind::as_command(node) else { return Ok(()); };
             let spec = &cmd.args.spec;
             let mut inputs = [None; crate::operands::SLOTS];
             for (slot, default) in spec.series.iter().enumerate() {
@@ -66,7 +68,7 @@ pub(crate) fn validate_visible_indicator_inputs(
                         continue;
                     }
                     None if default.is_empty() => {
-                        return Err(VolasError::Directive(format!("series argument #{slot} is required")));
+                        return Err(DirectiveError::Directive(format!("series argument #{slot} is required")).into());
                     }
                     None => crate::operands::input_column(df, default)?,
                 };
@@ -91,7 +93,7 @@ pub(crate) fn validate_visible_indicator_inputs(
 /// Check clock capabilities for the normalized commands before admission.
 pub(crate) fn validate_clocks(
     df: &DataFrame, options: IndicatorOptions, node: &BoundNode,
-) -> Result<()> {
+) -> ExecResult<()> {
     match node {
         Node::Command(cmd) if cmd.args.slot.is_none() => {
             special::validate_clocks(&bound(cmd), options)?;
@@ -112,11 +114,76 @@ pub(crate) fn validate_clocks(
     }
 }
 
+/// Whether evaluating `node` materializes at least one scalar literal column.
+pub(crate) fn has_scalar_operand(node: &BoundNode) -> bool {
+    match node {
+        Node::Scalar(_) => true,
+        Node::Command(cmd) => cmd.series.iter().any(has_scalar_operand),
+        Node::Unary { operand, .. } => has_scalar_operand(operand),
+        Node::Binary { left, right, .. } => {
+            has_scalar_operand(left) || has_scalar_operand(right)
+        }
+        Node::Data(_) | Node::Name(_) => false,
+    }
+}
+
+/// Lower-bound working-set bytes required to evaluate `node` over `rows` rows.
+pub(crate) fn working_set_bytes(
+    data: &DataFrame,
+    node: &BoundNode,
+    rows: usize,
+) -> u128 {
+    if rows == 0 {
+        return 0;
+    }
+    match node {
+        Node::Data(_) => return 0,
+        Node::Name(name) if data.has_column(name) => return 0,
+        Node::Scalar(_) => return (rows as u128).saturating_mul(8),
+        _ => {}
+    }
+    let out_elem: u128 = match crate::element::node_output_dtype(node, data) {
+        Some(volas_core::DType::Bool) => 1,
+        Some(volas_core::DType::F32 | volas_core::DType::I32) => 4,
+        _ => 8,
+    };
+    let literal_elem: u128 = if has_scalar_operand(node) { 8 } else { 0 };
+    (rows as u128).saturating_mul(out_elem.saturating_add(literal_elem))
+}
+
+/// Preflight directive output + literal working-set bytes on `budget` before allocating
+/// anchor schedules or operand columns.
+pub(crate) fn preflight_directive_output(
+    data: &DataFrame,
+    node: &BoundNode,
+    rows: usize,
+    budget: &mut MemoryBudget,
+) -> Result<()> {
+    let bytes = working_set_bytes(data, node, rows);
+    if bytes > 0 {
+        let mut scope = budget.scope();
+        scope.admit_peak_and_commit(rows, bytes, 0, "directive output")?;
+        scope.commit();
+    }
+    Ok(())
+}
+
 #[inline(never)]
-pub(crate) fn execute_frame_in(frame: Frame<'_>, node: &Ast, budget: &mut MemoryBudget) -> Result<Column> {
+pub(crate) fn execute_frame_in(frame: Frame<'_>, node: &Ast, budget: &mut MemoryBudget) -> ExecResult<Column> {
     validate_clocks(frame.data(), frame.options(), node.node())?;
     if let Some(result) = execute_borrowed_batch(frame, node.node(), budget) {
-        return result;
+        return result.map_err(ServiceError::from);
+    }
+    let bytes = working_set_bytes(frame.data(), node.node(), frame.height());
+    if bytes > 0 {
+        let role = if has_scalar_operand(node.node()) {
+            "literal values"
+        } else {
+            "directive output"
+        };
+        let mut scope = budget.scope();
+        scope.admit_peak_and_commit(frame.height(), bytes, 0, role)?;
+        scope.commit();
     }
     evaluate_node(frame, node.node(), budget)
 }
@@ -159,9 +226,9 @@ fn execute_borrowed_batch(
     Some(match cmd.name.as_str() {
         "ma" => kernels::sma(data, period, origin, options, budget),
         "ema" => IndicatorCodec::new(IndicatorKernel::Smoothing(SmoothingCodec::ema(period)), options)
-            .and_then(|codec| codec.column(&[data], origin, budget)),
+            .and_then(|codec| codec.column(&[data], PhysicalRow(origin), budget)),
         "sum" => IndicatorCodec::new(crate::exec_resume::recurrence::sum_kernel(period), options)
-            .and_then(|codec| codec.column(&[data], origin, budget)),
+            .and_then(|codec| codec.column(&[data], PhysicalRow(origin), budget)),
         _ => unreachable!("borrowed batch command"),
     })
 }
@@ -183,14 +250,14 @@ fn repeat_literal<T: volas_core::Element>(
     Ok(col)
 }
 
-pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode, budget: &mut MemoryBudget) -> Result<Column> {
+pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode, budget: &mut MemoryBudget) -> ExecResult<Column> {
     match node {
-        Node::Scalar(Number::Int(v)) => repeat_literal(*v, df.height(), budget, Column::from_i64_buffer),
-        Node::Scalar(Number::Float(v)) => repeat_literal(*v, df.height(), budget, Column::from_f64_buffer),
+        Node::Scalar(Number::Int(v)) => repeat_literal(*v, df.height(), budget, Column::from_i64_buffer).map_err(ServiceError::from),
+        Node::Scalar(Number::Float(v)) => repeat_literal(*v, df.height(), budget, Column::from_f64_buffer).map_err(ServiceError::from),
         Node::Data(name) => Ok(crate::operands::input_column(&df, name)?.clone()),
         Node::Name(name) => {
             if name.is_empty() {
-                return Err(VolasError::Directive("empty column / command name".into()));
+                return Err(DirectiveError::Directive("empty column / command name".into()).into());
             }
             if df.has_column(name) {
                 Ok(crate::operands::input_column(&df, name)?.clone())
@@ -207,21 +274,21 @@ pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode, budget: &mut Memory
                 if start == 0 && end == column.len() {
                     return Ok(column.clone());
                 }
-                slice_operand(column, start, end, budget)
+                slice_operand(column, start, end, budget).map_err(ServiceError::from)
             }
             None => dispatch(df, cmd, budget),
         },
         Node::Unary { op, operand } => {
             let c = evaluate_node(df, operand, budget)?;
             require_numeric(&c)?; // a str/datetime operand can't go through the f64 funnel
-            crate::element::unary_column(*op, &c, df.origin(), budget)
+            crate::element::unary_column(*op, &c, df.origin(), budget).map_err(ServiceError::from)
         }
         Node::Binary { left, op, right } => {
             let l = evaluate_node(df, left, budget)?;
             let r = evaluate_node(df, right, budget)?;
             require_numeric(&l)?; // both operands must be numeric (or bool); no
             require_numeric(&r)?; // silent str -> NaN arithmetic / comparison
-            crate::element::binary_column(*op, &l, &r, df.origin(), budget)
+            crate::element::binary_column(*op, &l, &r, df.origin(), budget).map_err(ServiceError::from)
         }
     }
 }
@@ -317,7 +384,7 @@ mod workspace_tests {
         for text in ["-close", "~close", "close + close", "close == close"] {
             let node = crate::parse(text).unwrap();
             let mut empty = MemoryBudget::with_cap(Some(0));
-            assert!(matches!(evaluate_node(frame, node.node(), &mut empty), Err(VolasError::Memory(_))), "{text}");
+            assert!(matches!(evaluate_node(frame, node.node(), &mut empty), Err(ServiceError::Core(VolasError::Memory(_)))), "{text}");
         }
         assert!(df.column("close").unwrap().as_f64().unwrap()[1].is_nan());
     }

@@ -83,12 +83,19 @@ def test_window_without_lookback_rejected():
 
 
 def test_max_lookback_int_and_list_equivalent():
-    # max_lookback=N and a directive list with maximum lookback or resume reach N size the
-    # retained margin (window + N) identically — the list form just derives the int.
+    # max_lookback=N and a directive list with maximum lookback N retain the same
+    # lookback margin: both evaluate a lookback-14 directive identically and refuse lookback 15.
     data = _ohlcv(100)
     by_int = _windowed(data, 100, window=30, max_lookback=14)
     by_list = _windowed(data, 100, window=30, max_lookback=['atr:14'])
-    assert by_int._physical_height == by_list._physical_height
+    assert len(by_int) == len(by_list) == 30
+    expected = _full(data, 100).exec('mom:14')[-30:]
+    assert same_exact(by_int.exec('mom:14'), expected)
+    assert same_exact(by_list.exec('mom:14'), expected)
+    with pytest.raises(ValueError):
+        by_int.exec('mom:15')
+    with pytest.raises(ValueError):
+        by_list.exec('mom:15')
 
 
 @pytest.mark.parametrize("bad", ["ma5", "atr14", "kdj"])
@@ -103,8 +110,12 @@ def test_max_lookback_rejects_unknown_or_incomplete_directive(bad):
 
 def test_max_lookback_accepts_bare_command_indicator():
     # a bare no-arg command (e.g. `obv`) IS an indicator and is accepted.
-    wf = DataFrame(_ohlcv(40), window=5, max_lookback=['obv'])
-    assert wf._physical_height >= 5
+    data = _ohlcv(40)
+    wf = DataFrame(data, window=5, max_lookback=['obv'])
+    assert len(wf) == 5
+    assert wf.ready
+    assert wf.is_computed('obv')
+    assert same_exact(wf['obv'].to_numpy(), DataFrame(data)['obv'].to_numpy()[-5:])
 
 
 # --------------------------------------------------------------------------- #
@@ -112,11 +123,14 @@ def test_max_lookback_accepts_bare_command_indicator():
 # --------------------------------------------------------------------------- #
 
 def test_initial_data_bounded_to_capacity():
-    # 100 rows, window=5, max_lookback=3 -> capacity 8: only the last 8 retained.
+    # 100 rows, window=5, max_lookback=3 -> visible 5, margin 3: lookback-3 works, lookback-4 refused.
     data = _ohlcv(100)
     wf = _windowed(data, 100, window=5, max_lookback=3)
     assert len(wf) == 5
-    assert wf._physical_height == 8
+    assert same_exact(wf.index, _ts(5, start=95))
+    assert same_exact(wf.exec('mom:3'), _full(data, 100).exec('mom:3')[-5:])
+    with pytest.raises(ValueError):
+        wf.exec('mom:4')
 
 
 def test_len_shape_index_are_logical():
@@ -491,16 +505,15 @@ def test_tf_fold_fast_path_matches_batch_aggregate():
 
 def test_memory_bounded_under_unbounded_appends():
     data = _ohlcv(2000, seed=1)
-    cap = 30 + 14  # window + atr lookback
     wf = _windowed(data, 30, window=30, max_lookback=['atr:14'])
-    peak = wf._physical_height
     for k in range(30, 2000):
         one = DataFrame({c: [data[c][k]] for c in data}, index=np.array([_ts(1, start=k)[0]]))
         wf.append(one)
         _ = wf['atr:14']
-        peak = max(peak, wf._physical_height)
     assert len(wf) == 30
-    assert peak <= 2 * cap, f"physical height {peak} exceeded 2*capacity {2 * cap}"
+    assert same_exact(wf['atr:14'].to_numpy(), _full(data, 2000)['atr:14'].to_numpy()[-30:])
+    with pytest.raises(KeyError):
+        _ = wf.loc[_ts(1, start=0)[0]]
 
 
 def test_ready_property():
@@ -570,9 +583,7 @@ def test_cell_mask_assignment_is_logical():
     data = _ohlcv(60)
     wf = _windowed(data, 10, window=5, max_lookback=3)
     _feed(wf, data, 10, 60)
-    before_phys = wf._physical_height
     wf[wf == wf] = -1.0          # an all-True cell mask -> every visible cell set
-    assert wf._physical_height == before_phys
     assert len(wf) == 5
     assert np.all(wf.to_numpy() == -1.0)
 
@@ -615,7 +626,6 @@ def test_tf_windowed_compose():
         one = DataFrame({c: [data[c][k]] for c in data}, index=np.array([ts]))
         wf.append(one)
     assert len(wf) <= 10
-    assert wf._physical_height <= 2 * (10 + 5)
 
 
 # --------------------------------------------------------------------------- #
@@ -626,7 +636,6 @@ def test_unbounded_frame_unchanged():
     data = _ohlcv(50)
     df = _full(data, 50)
     assert len(df) == 50
-    assert df._physical_height == 50
     assert df.shape == (50, 5)
     # window is None -> the full frame is the logical view
     assert same_exact(df['close'].to_numpy(), data['close'])

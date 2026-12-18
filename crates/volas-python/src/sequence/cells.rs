@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyString};
 use volas_core::numeric::{exact_into, i64_to_f64_exact, ExactConverted, ExactTarget, ExactValue};
 use volas_core::{
-    Column, DType, FloatNaNMode, TextCastCell, TextCastPrice, Validity,
+    Column, DType, FloatNaNMode, Validity,
 };
 
 use super::{admit_str_column_builder, str_column_bytes, SequenceSnapshot, Utf8Counter};
@@ -249,13 +249,13 @@ impl<'py> CellLayoutAccumulator<'py> {
             let count = self.held.len() + 1;
             let bytes =
                 (count as u128).saturating_mul(2 * std::mem::size_of::<HeldCell<'_>>() as u128);
-            volas_core::admit_bytes(count, bytes, "normalized column cells").map_err(pyerr)?;
-            volas_core::reserve_row_storage(
-                count.max(self.held.capacity()),
-                "normalized column cells",
-                |n| self.held.try_reserve(n),
-            )
-            .map_err(pyerr)?;
+            let _ = volas_core::MemoryBudget::host_default()
+                .workspace("normalized column cells")
+                .reserve(count, bytes)
+                .map_err(pyerr)?;
+            self.held
+                .try_reserve(count.max(self.held.capacity()))
+                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "normalized column cells")))?;
         }
         self.held.push(HeldCell {
             at,
@@ -331,47 +331,6 @@ impl<'py> CellLayout<'py> {
     /// The bytes the hold of normalized cells takes until the column is built.
     pub(crate) fn held_bytes(&self) -> u128 {
         (self.held.capacity() as u128).saturating_mul(std::mem::size_of::<HeldCell<'_>>() as u128)
-    }
-
-    /// The exact text a cast of the column to `str` writes, read from the cells and the
-    /// hold. Cells changed since they were read keep the cast's upper bound.
-    pub(crate) fn text_price(
-        &self,
-        cells: &[Bound<'py, PyAny>],
-    ) -> PyResult<Option<TextCastPrice>> {
-        if self.dtype == DType::Utf8 {
-            return Ok(None);
-        }
-        if cells.len() != self.rows {
-            return Err(row_count_changed(self.rows, cells.len()));
-        }
-        let dtype = self.dtype;
-        let mut outcome: PyResult<bool> = Ok(true);
-        let text = volas_core::text_cast_price(self.values(cells).map_while(|value| match value {
-            Ok(Some(class)) if self.is_missing(class) => Some(TextCastCell::Missing),
-            Ok(Some(class)) => match (dtype, class) {
-                (DType::Bool, Class::Bool(b)) => Some(TextCastCell::Bool(b)),
-                (DType::I64, Class::Bool(b)) => Some(TextCastCell::I64(i64::from(b))),
-                (DType::I64, Class::Int(x)) => Some(TextCastCell::I64(x)),
-                (DType::F64, Class::Bool(b)) => Some(TextCastCell::F64(f64::from(u8::from(b)))),
-                (DType::F64, Class::Int(x)) => Some(TextCastCell::F64(x as f64)),
-                (DType::F64, Class::Float(x)) => Some(TextCastCell::F64(x)),
-                (DType::Datetime, Class::Instant(ns)) => Some(TextCastCell::Datetime(ns)),
-                _ => {
-                    outcome = Ok(false);
-                    None
-                }
-            },
-            Ok(None) => {
-                outcome = Ok(false);
-                None
-            }
-            Err(error) => {
-                outcome = Err(error);
-                None
-            }
-        }));
-        Ok(outcome?.then_some(text))
     }
 
     /// Each cell's class, row by row: an exact builtin read again where it is, a held
@@ -467,8 +426,9 @@ impl<'py> CellLayout<'py> {
         match self.dtype {
             DType::Utf8 => self.build_text(cells, planned),
             DType::Datetime => {
-                let mut out =
-                    volas_core::reserve_rows::<i64>(n, "datetime values").map_err(pyerr)?;
+                let mut out = Vec::<i64>::new();
+                out.try_reserve_exact(n)
+                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "datetime values")))?;
                 for value in self.values(cells) {
                     if out.len() >= n {
                         return Err(row_count_changed(n, out.len() + 1));
@@ -490,7 +450,9 @@ impl<'py> CellLayout<'py> {
                     .map_err(pyerr)
             }
             DType::Bool => {
-                let mut out = volas_core::reserve_rows::<bool>(n, "bool values").map_err(pyerr)?;
+                let mut out = Vec::<bool>::new();
+                out.try_reserve_exact(n)
+                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "bool values")))?;
                 for value in self.values(cells) {
                     if out.len() >= n {
                         return Err(row_count_changed(n, out.len() + 1));
@@ -515,7 +477,9 @@ impl<'py> CellLayout<'py> {
                     .map_err(pyerr)
             }
             DType::I64 => {
-                let mut out = volas_core::reserve_rows::<i64>(n, "int64 values").map_err(pyerr)?;
+                let mut out = Vec::<i64>::new();
+                out.try_reserve_exact(n)
+                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "int64 values")))?;
                 for value in self.values(cells) {
                     if out.len() >= n {
                         return Err(row_count_changed(n, out.len() + 1));
@@ -541,8 +505,9 @@ impl<'py> CellLayout<'py> {
                     .map_err(pyerr)
             }
             DType::F64 | DType::F32 | DType::I32 => {
-                let mut out =
-                    volas_core::reserve_rows::<f64>(n, "float64 values").map_err(pyerr)?;
+                let mut out = Vec::<f64>::new();
+                out.try_reserve_exact(n)
+                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "float64 values")))?;
                 for value in self.values(cells) {
                     if out.len() >= n {
                         return Err(row_count_changed(n, out.len() + 1));
@@ -774,8 +739,9 @@ impl<'py> CellLayout<'py> {
         let mut held = self.held.iter().peekable();
         let values = match self.dtype {
             DType::F64 => {
-                let mut out =
-                    volas_core::reserve_rows::<f64>(n, "float64 values").map_err(pyerr)?;
+                let mut out = Vec::<f64>::new();
+                out.try_reserve_exact(n)
+                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "float64 values")))?;
                 for (at, item) in cells.iter().enumerate() {
                     let cell = held.next_if(|cell| cell.at == at);
                     out.push(match class_of(cell, item)? {
@@ -802,7 +768,9 @@ impl<'py> CellLayout<'py> {
                 Declared::Floats(out)
             }
             DType::I64 => {
-                let mut out = volas_core::reserve_rows::<i64>(n, "int64 values").map_err(pyerr)?;
+                let mut out = Vec::<i64>::new();
+                out.try_reserve_exact(n)
+                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "int64 values")))?;
                 for (at, item) in cells.iter().enumerate() {
                     let cell = held.next_if(|cell| cell.at == at);
                     out.push(match class_of(cell, item)? {
@@ -830,7 +798,9 @@ impl<'py> CellLayout<'py> {
                 Declared::Ints(volas_core::Buffer::from_vec(out))
             }
             DType::Bool | DType::F32 | DType::I32 | DType::Utf8 | DType::Datetime => {
-                let mut out = volas_core::reserve_rows::<bool>(n, "bool values").map_err(pyerr)?;
+                let mut out = Vec::<bool>::new();
+                out.try_reserve_exact(n)
+                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "bool values")))?;
                 for (at, item) in cells.iter().enumerate() {
                     let cell = held.next_if(|cell| cell.at == at);
                     out.push(match class_of(cell, item)? {

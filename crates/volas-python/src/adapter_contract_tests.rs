@@ -4,8 +4,13 @@ use pyo3::types::{PyDict, PyList, PyString};
 use volas_core::{Column, DataFrame, MemoryBudget};
 use volas_directive::live::LiveFrame;
 
-use crate::errors::pyerr;
+use crate::errors::{io_pyerr, pyerr};
 use crate::frame::PyDataFrame;
+
+fn init_python() {
+    crate::entry_budget::initialize();
+    Python::attach(|py| crate::ensure_test_volas_rs(py).unwrap());
+}
 
 fn frame(columns: &[(&str, Column)]) -> DataFrame {
     DataFrame::new(
@@ -17,7 +22,7 @@ fn frame(columns: &[(&str, Column)]) -> DataFrame {
 
 #[test]
 fn lookup_and_directive_inputs_have_distinct_exception_categories() {
-    crate::entry_budget::initialize();
+    init_python();
     Python::attach(|py| {
         let mut table = PyDataFrame::plain(frame(&[("close", Column::i64(vec![1, 2, 3]))])).unwrap();
         let direct = table.get_column(py, "absent").unwrap_err();
@@ -39,12 +44,13 @@ fn lookup_and_directive_inputs_have_distinct_exception_categories() {
 
 #[test]
 fn io_error_keeps_the_os_subclass_and_path() {
-    crate::entry_budget::initialize();
+    init_python();
     Python::attach(|py| {
-        let error = volas_core::VolasError::io(
-            &std::io::Error::from_raw_os_error(2), std::path::Path::new("quotes.csv"),
-        );
-        let error = pyerr(error);
+        let error = volas_io::IoError::Io {
+            path: Some(std::path::PathBuf::from("quotes.csv")),
+            source: std::io::Error::from_raw_os_error(2),
+        };
+        let error = io_pyerr(error);
         assert!(error.is_instance_of::<PyFileNotFoundError>(py));
         let value = error.value(py);
         assert_eq!(value.getattr("errno").unwrap().extract::<i32>().unwrap(), 2);
@@ -54,7 +60,7 @@ fn io_error_keeps_the_os_subclass_and_path() {
 
 #[test]
 fn callback_failure_cancels_cache_publication_and_preserves_a_previous_view() {
-    crate::entry_budget::initialize();
+    init_python();
     Python::attach(|py| {
         let mut budget = MemoryBudget::host_default();
         let mut table = PyDataFrame::from_live(LiveFrame::new_in(
@@ -93,7 +99,7 @@ fn callback_failure_cancels_cache_publication_and_preserves_a_previous_view() {
 
 #[test]
 fn failed_refresh_preserves_all_cached_values_and_the_revision() {
-    crate::entry_budget::initialize();
+    init_python();
     Python::attach(|py| {
         let mut budget = MemoryBudget::host_default();
         let mut table = PyDataFrame::from_live(LiveFrame::new_in(frame(&[
@@ -125,7 +131,7 @@ fn failed_refresh_preserves_all_cached_values_and_the_revision() {
 
 #[test]
 fn projection_refusal_leaves_source_available_for_retry() {
-    crate::entry_budget::initialize();
+    init_python();
     Python::attach(|py| {
         let mut budget = MemoryBudget::host_default();
         let mut table = PyDataFrame::plain(frame(&[("close", Column::f64(vec![2., 4., 8., 16.]))])).unwrap();
@@ -147,7 +153,7 @@ fn projection_refusal_leaves_source_available_for_retry() {
 
 #[test]
 fn unpickle_checks_the_outer_fields_and_exact_bytes() {
-    crate::entry_budget::initialize();
+    init_python();
     Python::attach(|py| {
         let table = PyDataFrame::plain(frame(&[("close", Column::i64(vec![1, 2, 3]))])).unwrap();
         let state = table.pickle_state_in(py, &mut MemoryBudget::host_default()).unwrap();
@@ -179,7 +185,7 @@ cases = [
 
 #[test]
 fn rejected_projection_preserves_the_open_period_and_cached_views() {
-    crate::entry_budget::initialize();
+    init_python();
     Python::attach(|py| {
         use volas_core::{Index, IndexKind, Tz};
         use volas_time::{AggSpec, FormingBar, TimeFrame};
@@ -221,7 +227,7 @@ fn rejected_projection_preserves_the_open_period_and_cached_views() {
 
 #[test]
 fn an_index_callback_cannot_publish_a_projection_over_a_new_revision() {
-    crate::entry_budget::initialize();
+    init_python();
     Python::attach(|py| {
         let table = PyDataFrame::plain(frame(&[("close", Column::f64(vec![0., 2., 4.]))])).unwrap();
         let source = Py::new(py, table).unwrap().into_bound(py);
@@ -253,7 +259,7 @@ fn refused_hidden_margin_cast_can_retry_without_changing_a_view() {
     use volas_compute::IndicatorOptions;
     use volas_directive::live::{BoundedLookback, BoundedOptions};
 
-    crate::entry_budget::initialize();
+    init_python();
     Python::attach(|py| {
         let data = frame(&[("close", Column::f64(vec![1.; 133]))]);
         let options = BoundedOptions::new(2, BoundedLookback::Count(131), IndicatorOptions::default()).unwrap();
@@ -274,5 +280,74 @@ fn refused_hidden_margin_cast_can_retry_without_changing_a_view() {
         assert_eq!(current.borrow(py).inner.data().dtype(), volas_core::DType::F32);
         assert_eq!(current.borrow(py).inner.data().to_f64_vec().unwrap(), vec![2., 3.]);
         assert_eq!(prior.borrow(py).inner.data().as_f64().unwrap(), &[1., 1.]);
+    });
+}
+
+#[test]
+fn duplicate_index_label_pyerr_has_no_redundant_value_error_prefix() {
+    init_python();
+    Python::attach(|py| {
+        let err = pyerr(volas_core::VolasError::DuplicateIndexLabel {
+            label: "2024-01-01".into(),
+            position: 1,
+        });
+        assert!(err.is_instance_of::<PyValueError>(py));
+        let msg = err.value(py).str().unwrap().to_string();
+        assert!(
+            !msg.starts_with("value error:"),
+            "unexpected redundant prefix in DuplicateIndexLabel message: {msg:?}"
+        );
+        assert!(msg.contains("2024-01-01"), "unexpected message: {msg:?}");
+    });
+}
+
+#[test]
+fn cumulators_without_time_frame_fails_before_reading_data() {
+    init_python();
+    Python::attach(|py| {
+        let cumulators = PyDict::new(py);
+        cumulators.set_item("close", "last").unwrap();
+        let bad_data = py.None().into_bound(py);
+        let err = PyDataFrame::new(
+            &bad_data,
+            None,
+            None,
+            None,
+            Some(&cumulators),
+            None,
+            None,
+            None,
+            None,
+            "propagate",
+            true,
+            "observations",
+            true,
+            crate::convert::PyCount::Valid(1),
+        )
+        .err()
+        .unwrap();
+        assert!(err.is_instance_of::<PyValueError>(py));
+        assert!(err.to_string().contains("cumulators requires time_frame"));
+    });
+}
+
+#[test]
+fn parse_duplicate_keep_accepts_none() {
+    assert_eq!(
+        crate::convert::parse_duplicate_keep("none").unwrap(),
+        volas_core::DuplicateKeep::None
+    );
+}
+
+#[test]
+fn dlpack_copy_obeys_memory_budget() {
+    init_python();
+    Python::attach(|py| {
+        let col = Column::f64(vec![1.5; 1024]);
+        let tight = MemoryBudget::with_cap(Some(64));
+        let err = crate::dlpack::column_to_dlpack_in(py, &col, Some((1, 0)), None, Some(true), false, &tight)
+            .unwrap_err();
+        assert!(err.is_instance_of::<PyMemoryError>(py));
+        assert_eq!(tight.report().committed_bytes, 0);
     });
 }

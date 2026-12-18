@@ -14,7 +14,7 @@ use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyRange, PyTuple};
 use volas_arrow::{ArrowInput, BudgetImportOptions};
-use volas_core::{Column, FloatNaNMode, TextCastPrice};
+use volas_core::{Column, FloatNaNMode};
 
 use crate::array_like::{Materializes, NumpyKind};
 use crate::coerce::{
@@ -36,6 +36,7 @@ use budget::sequence_min_bytes;
 pub(crate) use budget::{
     check_column_dtype, check_index_dtype, check_planned, declared, fixed_bytes, mask_bytes,
     object_array_bytes, object_values, ColumnBudget, ColumnPlan, Layout, Planned, PlannedSource,
+    TextCastPrice,
 };
 
 /// The cells of a planned sequence column: the caller's list (mutable: checked when it is
@@ -62,12 +63,6 @@ impl<'py> SequenceCells<'py> {
         CellLayout::read_snapshot(&snap, mode)
     }
 
-    /// The exact text a cast to `str` of the column `layout` builds from the cells writes.
-    fn text_price(&self, layout: &CellLayout<'py>) -> PyResult<Option<TextCastPrice>> {
-        let snap = self.snapshot()?;
-        layout.text_price(snap.as_slice())
-    }
-
     /// Build the column `layout` classified the cells to, from a fresh snapshot.
     fn build(&self, layout: &CellLayout<'py>, planned: Planned) -> PyResult<Column> {
         let snap = self.snapshot()?;
@@ -91,7 +86,6 @@ pub(crate) enum PyColumnPlan<'py> {
         options: BudgetImportOptions,
         peak: u128,
         retained: u128,
-        text: Option<TextCastPrice>,
     },
     ChunkedArrow {
         value: Bound<'py, PyAny>,
@@ -277,7 +271,6 @@ impl<'py> Inspected<'py> {
                 options,
                 peak,
                 retained,
-                text: None,
             })));
         }
         if crate::arrow::chunked_array_module(v)?.is_some() {
@@ -294,7 +287,7 @@ impl<'py> Inspected<'py> {
                 contract,
             })));
         }
-        let rank = crate::array_like::rank(v)?;
+        let rank = crate::array_detect::rank(v)?;
         if rank.is_some_and(|rank| rank != 1) {
             return Err(column_rank_error());
         }
@@ -463,50 +456,15 @@ impl<'py> PyColumnPlan<'py> {
         }
     }
 
-    /// Read the exact text a cast of the column to `str` writes from the values the plan
-    /// reads in place — a NumPy array's, an Arrow array's validated values, the cells a
-    /// sequence was read into — and price the cast at it. Values no plan reads in place
-    /// keep the cast's upper bound.
     pub(crate) fn read_text_price(&mut self) -> PyResult<()> {
-        match self {
-            Self::PlainNdarray {
-                array, contract, ..
-            } => {
-                if let Some(price) =
-                    crate::numpy_input::numpy_text_price(array.as_any(), contract.mode())?
-                {
-                    contract.set_cast_text(price);
-                }
+        if let Self::PlainNdarray { array, contract, .. } = self {
+            if let Some(price) = crate::numpy_input::numpy_text_price(array.as_any(), contract.mode())? {
+                contract.set_cast_text(price);
             }
-            Self::Arrow {
-                input,
-                options,
-                text,
-                ..
-            } => {
-                *text = input
-                    .text_cast_price(options.nan_to_na)
-                    .map_err(pyerr)?;
-            }
-            Self::Sequence {
-                cells,
-                layout,
-                contract,
-            } => {
-                if let Some(price) = cells.text_price(layout)? {
-                    contract.set_cast_text(price);
-                }
-            }
-            Self::Pandas(plan) => plan.read_text_price()?,
-            Self::Borrowed(_)
-            | Self::RemaskSeries(_)
-            | Self::Masked(_)
-            | Self::Range { .. }
-            | Self::ArrayLike { .. }
-            | Self::ChunkedArrow { .. } => {}
         }
         Ok(())
     }
+
 }
 
 /// The refusal of an input no [`PyColumnPlan`] holds: what converting it would raise —
@@ -517,7 +475,7 @@ fn unplannable(v: &Bound<'_, PyAny>) -> PyResult<PyErr> {
     if is_binary_scalar(v) {
         return Ok(crate::coerce::binary_column_error());
     }
-    if crate::array_like::rank(v)?.is_some_and(|rank| rank != 1) {
+    if crate::array_detect::rank(v)?.is_some_and(|rank| rank != 1) {
         return Ok(column_rank_error());
     }
     if declared_cells(v)?.is_none()
@@ -552,12 +510,13 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 input,
                 peak,
                 retained,
-                text,
                 ..
-            } => ColumnBudget {
-                text: *text,
-                ..ColumnBudget::owned(input.rows(), *peak, *retained, Materializes::To(input.schema().dtype()))
-            },
+            } => ColumnBudget::owned(
+                input.rows(),
+                *peak,
+                *retained,
+                Materializes::To(input.schema().dtype()),
+            ),
             Self::Range { len, .. } => {
                 let bytes = (*len as u128).saturating_mul(8);
                 ColumnBudget::owned(*len, bytes, bytes, Materializes::range(*len))
@@ -583,14 +542,22 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 if *list_slot {
                     admit_cells(Some(budget.rows), LIST_SLOT, "NumPy values")?;
                 }
-                volas_core::admit_bytes(budget.rows, budget.peak, "NumPy values").map_err(pyerr)
+                let _ = volas_core::MemoryBudget::host_default()
+                    .workspace("NumPy values")
+                    .reserve(budget.rows, budget.peak)
+                    .map_err(pyerr)?;
+                Ok(())
             }
             Self::ArrayLike { contract, .. } => {
                 let budget = contract.budget();
                 if budget.peak >= (budget.rows as u128).saturating_mul(8) {
                     admit_cells(Some(budget.rows), 8, "NumPy values")?;
                 }
-                volas_core::admit_bytes(budget.rows, budget.peak, "NumPy values").map_err(pyerr)
+                let _ = volas_core::MemoryBudget::host_default()
+                    .workspace("NumPy values")
+                    .reserve(budget.rows, budget.peak)
+                    .map_err(pyerr)?;
+                Ok(())
             }
             Self::Borrowed(_)
             | Self::RemaskSeries(_)
@@ -598,7 +565,11 @@ impl ColumnPlan for PyColumnPlan<'_> {
             | Self::Arrow { .. }
             | Self::ChunkedArrow { .. } => {
                 let b = self.budget();
-                volas_core::admit_bytes(b.rows, b.peak, "column values").map_err(pyerr)
+                let _ = volas_core::MemoryBudget::host_default()
+                    .workspace("column values")
+                    .reserve(b.rows, b.peak)
+                    .map_err(pyerr)?;
+                Ok(())
             }
         }
     }

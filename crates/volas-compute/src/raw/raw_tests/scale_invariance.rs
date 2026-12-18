@@ -46,7 +46,7 @@ fn period_one_keeps_a_tiny_range_for_the_keltner_multiplier() {
 
 #[test]
 fn gain_and_loss_return_to_price_units_once_both_averages_fit() {
-    use crate::column_kernel::gain_loss::GainLossCodec;
+    use crate::resume::gain_loss::GainLossCodec;
     use crate::raw::codec_test_support::{capture_words, resume_one};
     use crate::IndicatorKernel;
 

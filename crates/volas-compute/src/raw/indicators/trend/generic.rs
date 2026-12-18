@@ -70,7 +70,6 @@ impl MaKind {
         )
     }
 
-    #[doc(hidden)]
     pub fn is_finite(self) -> bool {
         matches!(self, Self::Finite(_))
     }
@@ -93,10 +92,6 @@ impl MaKind {
 
     pub(crate) fn is_sma(self) -> bool {
         matches!(self, Self::Finite(FiniteKind::Sma))
-    }
-
-    pub(crate) fn is_trima(self) -> bool {
-        matches!(self, Self::Finite(FiniteKind::Trima))
     }
 
     pub(crate) fn finite(self) -> Option<FiniteKind> {

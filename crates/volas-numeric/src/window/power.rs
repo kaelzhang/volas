@@ -2,7 +2,6 @@
 
 use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::{SpillBudget, SpillExhausted};
-use super::charge_statistic;
 
 /// Power sums with request-owned spill storage.
 pub struct SlidingPowerState<'a> {
@@ -21,7 +20,6 @@ impl<'a> SlidingPowerState<'a> {
     }
 
     pub fn try_update<const KURTOSIS: bool>(&mut self, x: f64, enter: bool) -> Result<(), SpillExhausted> {
-        charge_statistic(1);
         if x.is_nan() {
             return Ok(());
         }
@@ -60,9 +58,6 @@ impl<'a> SlidingPowerState<'a> {
         }
         let n = self.n as f64;
         let mean_squared = self.sum_squared()?;
-        charge_statistic(
-            self.p1.word_count() * self.p1.word_count() * mean_squared.word_count().max(1),
-        );
         let second = self.p2.try_scaled(n)?;
         let mut centered = second.try_clone()?;
         centered.try_add_scaled(&mean_squared, -1.0)?;
@@ -75,11 +70,6 @@ impl<'a> SlidingPowerState<'a> {
         // in the differences, including at adjacent floating-point levels.
         if !KURTOSIS {
             let cube = self.p3.try_centered_cube(&self.p1, &second, &mean_squared, n)?;
-            charge_statistic(
-                self.p1.word_count()
-                    * second.word_count().max(mean_squared.word_count()).max(1)
-                    * cube.word_count().max(1),
-            );
             return crate::moments::try_read_wide_skew(variance, cube, self.n);
         }
 
@@ -87,14 +77,8 @@ impl<'a> SlidingPowerState<'a> {
         inner.try_add_scaled(&mean_squared, -3.0)?;
         let mut middle = self.p3.try_scaled(n)?.try_scaled(n)?.try_scaled(4.0)?;
         middle.try_add_product(&self.p1, &inner, -1.0)?;
-        charge_statistic(
-            self.p1.word_count() * inner.word_count() * middle.word_count().max(1),
-        );
         let mut fourth = self.p4.try_scaled(n)?.try_scaled(n)?.try_scaled(n)?;
         fourth.try_add_product(&self.p1, &middle, -1.0)?;
-        charge_statistic(
-            self.p1.word_count() * middle.word_count() * fourth.word_count().max(1),
-        );
         let count = Wide::of(n);
         let higher = fourth.try_mean(self.n)? / count / count / count;
 
@@ -122,8 +106,4 @@ impl<'a> SlidingPowerState<'a> {
         square.try_add_product(&self.p1, &self.p1, 1.0)?;
         Ok(square)
     }
-}
-
-pub fn read_kurt(n: f64, m2: f64, higher: f64) -> f64 {
-    ((n + 1.0) * higher / (m2 * m2) - 3.0 * (n - 1.0)) * (n - 1.0) / ((n - 2.0) * (n - 3.0))
 }

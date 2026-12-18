@@ -112,10 +112,11 @@ impl DataFrame {
     }
 
     pub(super) fn copy_name(name: &str) -> Result<String> {
-        let mut key = String::new();
-        crate::reserve_row_storage(name.len(), "frame schema key bytes", |count| key.try_reserve_exact(count))?;
-        key.push_str(name);
-        Ok(key)
+        let budget = MemoryBudget::host_default();
+        let ws = budget.workspace("frame schema key bytes");
+        let mut key = ws.string(name.len())?;
+        key.try_push_str(name, &ws)?;
+        Ok(key.into_parts().0)
     }
 
     pub(super) fn validate_schema_names<'a>(
@@ -123,17 +124,13 @@ impl DataFrame {
         mut check_name: impl FnMut(&str) -> Result<()>,
         budget: &MemoryBudget,
     ) -> Result<()> {
-        let count = names.len();
-        let mut seen = crate::SeededHashSet::default();
+        let ws = budget.workspace("frame schema names");
+        let mut seen = ws.hash_set::<&str>(0)?;
         for name in names {
             check_name(name)?;
-            if seen.contains(name) {
+            if !seen.try_insert(name, &ws)? {
                 return Err(VolasError::Value(format!("duplicate column name \"{name}\"")));
             }
-            if seen.len() == seen.capacity() {
-                crate::materialization::grow_hashset_with_base(budget, 0, &mut seen, count, "frame schema names")?;
-            }
-            seen.insert(name);
         }
         Ok(())
     }

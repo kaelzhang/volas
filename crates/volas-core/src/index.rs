@@ -1,7 +1,9 @@
 //! Index: the row labels shared by a frame and the series drawn from it.
 
+use crate::bounds::admit_rows;
 use crate::column::Column;
 use crate::dtype::DType;
+use crate::materialization::AdmittedWorkspace;
 use crate::MemoryBudget;
 use crate::error::{Result, VolasError};
 use crate::strbuf::{StrBuffer, StrCells};
@@ -12,9 +14,7 @@ mod period;
 mod range;
 mod storage;
 use storage::{continuation, continuation_from, datetime_order_error, duplicate_label_error, range_overflow,
-    require_no_missing_labels, validate_labels, validate_range};
-#[cfg(test)]
-use storage::unique_unordered_labels;
+    require_no_missing_labels, require_unique_labels, validate_datetime_slice_order, validate_labels, validate_range};
 pub(crate) use admission::{AppendMode, AppendPlan, PreparedIndex};
 use admission::ValidatedLabels;
 #[doc(hidden)]
@@ -22,27 +22,6 @@ pub use admission::{AppendTail, IndexInput, RangeStep, Replacement, RowPlan};
 pub use numeric::{IntBound, NumericSlice};
 pub use period::{PeriodGranularity, PeriodRows};
 pub use range::{RangeLabels, RowSelection, RowStride};
-
-/// The most rows a frame (and the index it shares with its series) holds: every row of
-/// its widest representation — an 8-byte value or label per row — fits one allocation
-/// of at most `isize::MAX` bytes, the bound Rust and NumPy put on an array. Stored
-/// columns and labels never exceed it; a row count that arrives without storage (a
-/// range index, a zero-column batch, an append of unlabelled rows) is admitted against
-/// it ([`admit_rows`]) before anything is sized by it.
-pub const MAX_ROWS: usize = isize::MAX as usize / std::mem::size_of::<i64>();
-
-/// The row-capacity rule: `rows` is a height a frame can have, or a `Value` error.
-#[inline]
-pub fn admit_rows(rows: usize) -> Result<()> {
-    if rows > MAX_ROWS { return Err(row_capacity_error(rows)); }
-    Ok(())
-}
-
-#[cold]
-#[inline(never)]
-fn row_capacity_error(rows: usize) -> VolasError {
-    VolasError::Value(format!("a frame holds at most {MAX_ROWS} rows, not {rows}"))
-}
 
 /// Row labels plus an optional name.
 ///
@@ -191,6 +170,14 @@ impl LabelRun for StrCells<'_> {
     fn at(&self, i: usize) -> &str { self.get(i) }
 }
 
+impl LabelRun for [&str] {
+    type Label = str;
+    #[inline]
+    fn count(&self) -> usize { self.len() }
+    #[inline]
+    fn at(&self, i: usize) -> &str { self[i] }
+}
+
 /// The label storage backing an [`Index`].
 ///
 /// Defaults to an implicit `0..n` range; a `Datetime` kind is the common OHLCV
@@ -289,11 +276,32 @@ impl DType {
 }
 
 impl Index {
+    /// Validate an `int64` label slice against the index uniqueness and row-count invariants.
+    pub fn validate_i64_slice(values: &[i64], ws: &AdmittedWorkspace) -> Result<()> {
+        admit_rows(values.len())?;
+        require_unique_labels(values, "int64", ws)?;
+        Ok(())
+    }
+
+    /// Validate a string label slice against the index uniqueness and row-count invariants.
+    pub fn validate_str_slice(values: &[&str], ws: &AdmittedWorkspace) -> Result<()> {
+        admit_rows(values.len())?;
+        require_unique_labels(values, "str", ws)?;
+        Ok(())
+    }
+
+    /// Validate a UTC epoch-nanosecond datetime label slice against the `DatetimeIndex`
+    /// no-NaT, uniqueness, strictly-increasing, and row-count invariants.
+    pub fn validate_datetime_slice(values: &[i64], _tz: &Tz, ws: &AdmittedWorkspace) -> Result<()> {
+        admit_rows(values.len())?;
+        validate_datetime_slice_order(values, ws)?;
+        Ok(())
+    }
     /// Construct an index after validating every label invariant (datetime: no NaT, strictly
     /// increasing; integer/string: unique). # Errors: returns `Value`/`Overflow`/`Memory` on invalid labels or OOM.
     #[inline]
     pub fn new(name: Option<String>, kind: IndexKind) -> Result<Index> {
-        let budget = crate::MemoryBudget::host_default();
+        let budget = crate::MemoryBudget::ephemeral_host();
         let labels = ValidatedLabels::check_in_budget(kind, &budget)?;
         Ok(Self::from_validated(name, labels))
     }
@@ -450,13 +458,8 @@ impl Index {
             _ => unreachable!("refused by DType::check_label"), // LCOV_EXCL_LINE
         };
         require_no_missing_labels(col, kind_name)?;
-        let _widened = if col.dtype() == DType::I32 {
-            let bytes = col.len() as u128 * size_of::<i64>() as u128;
-            Some(budget.workspace("integer index labels").reserve(col.len(), bytes)?)
-        } else {
-            None
-        };
-        let kind = col.to_index_kind(tz)?;
+        let ws = budget.workspace("integer index labels");
+        let kind = col.to_index_kind(tz, &ws)?;
         ValidatedLabels::check_in_budget(kind, budget)
             .map(|labels| Self::from_validated(None, labels))
     }
@@ -522,9 +525,11 @@ impl Index {
         match self.kind.labels() {
             IndexLabels::Range(labels) => labels.materialize(&mut crate::MemoryBudget::host_default()),
             IndexLabels::Int64(v) | IndexLabels::Datetime(v) => {
-                let mut out = crate::reserve_rows(v.len(), "index labels")?;
-                out.extend_from_slice(v);
-                Ok(out)
+                let budget = crate::MemoryBudget::host_default();
+                let ws = budget.workspace("index labels");
+                let mut out = ws.vec::<i64>(v.len())?;
+                out.try_extend_from_slice(v, &ws)?;
+                Ok(out.into_parts().0)
             }
             IndexLabels::Str => Err(VolasError::DType("string indexes have no int64 labels".into())),
         }
@@ -591,8 +596,13 @@ impl Index {
     /// The positions that sort the index by label (`sort_index`). Numeric kinds
     /// sort numerically, a string index lexicographically.
     #[doc(hidden)] pub fn argsort(&self, ascending: bool) -> Result<Vec<usize>> {
-        let mut idx = crate::reserve_rows(self.len(), "row positions for index sorting")?;
-        idx.extend(0..self.len());
+        let budget = crate::MemoryBudget::host_default();
+        let ws = budget.workspace("row positions for index sorting");
+        let mut idx_buf = ws.vec::<usize>(self.len())?;
+        for i in 0..self.len() {
+            idx_buf.try_push(i, &ws)?;
+        }
+        let idx = idx_buf.as_mut_slice();
         let cmp_dir = |o: std::cmp::Ordering| if ascending { o } else { o.reverse() };
         match &self.kind {
             IndexKind::Str(v) => idx.sort_unstable_by(|&a, &b| cmp_dir(v.get(a).cmp(v.get(b)))),
@@ -605,7 +615,7 @@ impl Index {
                 }
             }
         }
-        Ok(idx)
+        Ok(idx_buf.into_parts().0)
     }
 
     /// Materialize the labels as a [`Column`] (for `reset_index`).

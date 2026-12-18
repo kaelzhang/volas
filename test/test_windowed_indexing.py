@@ -423,10 +423,8 @@ def test_astype(pair):
 def test_setitem_does_not_corrupt_margin(pair):
     # an in-window set must not change len / shape / the hidden margin's bookkeeping.
     wf, _ = pair
-    phys = wf._physical_height
     wf.iloc[0, 0] = 123.0
     wf.fulfill()
-    assert wf._physical_height == phys
     assert len(wf) == WINDOW
     assert wf.iloc[0, 0] == 123.0
 

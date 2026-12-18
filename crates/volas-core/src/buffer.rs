@@ -37,7 +37,9 @@ use std::sync::Arc;
 #[path = "buffer/shared.rs"]
 mod shared;
 mod charge;
+pub(crate) use capacity::try_alloc_host_vec;
 pub(crate) use charge::StorageCharge;
+use crate::materialization::{AdmittedArc, AllocationOwner};
 use crate::missing::{self, scan_nan, InputFact};
 pub(crate) use shared::Appender;
 use shared::{Allocation, SharedAllocation};
@@ -45,31 +47,38 @@ use shared::{Allocation, SharedAllocation};
 #[path = "buffer/input_fact.rs"]
 mod input_fact;
 
-/// Identity of the byte allocation charged to a resident frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum BufferAllocation {
-    RustVec(usize),
-    ForeignRange(usize, usize),
-}
-
 /// What keeps a view's bytes alive.
 enum Owner<T> {
     /// A volas-owned growable allocation, shared by every view cloned from it.
     Shared(SharedAllocation<T>),
     /// The guard of a zero-copy range of foreign or immutable Rust-owned memory.
-    Foreign(Arc<ForeignAllocation>),
+    Foreign(AdmittedArc<ForeignAllocation>),
 }
 
 struct ForeignAllocation {
     guard: Arc<dyn Any + Send + Sync>,
-    #[allow(dead_code)]
-    charge: StorageCharge,
-    bytes: u128,
-    header_charge: StorageCharge,
+    values_owner: AllocationOwner,
+    /// Stored as `(lo, hi)` so `ForeignAllocation` has 8-byte alignment and matches
+    /// `Allocation<T>`'s `ArcBlock` size (`104` bytes) without 16-byte padding.
+    bytes_lo: u64,
+    bytes_hi: u64,
 }
 
 impl ForeignAllocation {
-    const HEADER_BYTES: u128 = (size_of::<Self>() + 2 * size_of::<usize>()) as u128;
+    #[inline]
+    fn from_bytes(guard: Arc<dyn Any + Send + Sync>, values_owner: AllocationOwner, bytes: u128) -> Self {
+        Self {
+            guard,
+            values_owner,
+            bytes_lo: bytes as u64,
+            bytes_hi: (bytes >> 64) as u64,
+        }
+    }
+
+    #[inline]
+    fn bytes(&self) -> u128 {
+        u128::from(self.bytes_lo) | (u128::from(self.bytes_hi) << 64)
+    }
 }
 
 /// Whether the values hold a NaN: not yet known, known not to, or known to.
@@ -224,12 +233,19 @@ impl<T: Element> Buffer<T> {
         len: usize,
         guard: Arc<dyn Any + Send + Sync>,
     ) -> Self {
-        Buffer::with(ptr, len, Owner::Foreign(Arc::new(ForeignAllocation {
-            guard,
-            charge: StorageCharge::default(),
-            bytes: len as u128 * size_of::<T>() as u128,
-            header_charge: StorageCharge::default(),
-        })), UNKNOWN)
+        Buffer::with(
+            ptr,
+            len,
+            Owner::Foreign(AdmittedArc::new_untracked(
+                ForeignAllocation::from_bytes(
+                    guard,
+                    AllocationOwner::untracked("borrowed buffer values"),
+                    len as u128 * size_of::<T>() as u128,
+                ),
+                "borrowed buffer owner",
+            )),
+            UNKNOWN,
+        )
     }
 
     /// Number of elements in this buffer.
@@ -279,23 +295,9 @@ impl<T: Element> Buffer<T> {
     pub(crate) fn allocated_bytes(&self) -> u128 {
         let cap = match &self.owner {
             Owner::Shared(_) => self.capacity(),
-            Owner::Foreign(owner) => return owner.bytes,
+            Owner::Foreign(owner) => return owner.bytes(),
         };
         (cap as u128).saturating_mul(std::mem::size_of::<T>() as u128)
-    }
-
-    pub(crate) fn allocation_identity(&self) -> BufferAllocation {
-        match &self.owner {
-            Owner::Shared(_) => BufferAllocation::RustVec(
-                self.owner.allocation().map_or(self.as_ptr() as usize, |owner| owner.ptr().as_ptr() as usize),
-            ),
-            Owner::Foreign(guard) if guard.guard.downcast_ref::<Vec<T>>().is_some() => {
-                BufferAllocation::RustVec(Arc::as_ptr(&guard.guard).cast::<()>() as usize)
-            }
-            Owner::Foreign(_) => BufferAllocation::ForeignRange(
-                self.as_ptr() as usize, self.len * std::mem::size_of::<T>(),
-            ),
-        }
     }
 
     #[inline]
@@ -349,12 +351,14 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
         Some(Buffer::with(
             ptr,
             len,
-            Owner::Foreign(Arc::new(ForeignAllocation {
-                guard: owner,
-                charge: StorageCharge::default(),
-                bytes,
-                header_charge: StorageCharge::default(),
-            })),
+            Owner::Foreign(AdmittedArc::new_untracked(
+                ForeignAllocation::from_bytes(
+                    owner,
+                    AllocationOwner::untracked("borrowed buffer values"),
+                    bytes,
+                ),
+                "borrowed buffer owner",
+            )),
             IMMUTABLE_UNKNOWN,
         ))
     }
@@ -419,57 +423,17 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
     #[inline]
     pub fn keepalive(&self) -> Arc<dyn Any + Send + Sync> {
         match &self.owner {
-            Owner::Shared(alloc) => alloc.keepalive(self.ptr, self.len),
-            Owner::Foreign(guard) => guard.clone(),
+            Owner::Shared(alloc) => alloc.keepalive(self.len),
+            Owner::Foreign(guard) => guard.keepalive(),
         }
     }
 }
 
 impl Buffer<f64> {
-    /// Adopt an admitted result Vec. The shared header is created by the first
-    /// clone or export, while writes through the sole owner can use the Vec directly.
+    /// Adopt an admitted result Vec.
     pub(crate) fn from_unique_vec(values: Vec<f64>) -> Self {
         let (ptr, len, owner) = SharedAllocation::take_unique_vec(values);
         Self::with(ptr, len, Owner::Shared(owner), UNKNOWN)
-    }
-}
-
-impl<T: Element> Drop for Buffer<T> {
-    fn drop(&mut self) {
-        self.release_unique_storage();
-    }
-}
-
-impl<T: Element + Clone> Buffer<T> {
-    /// Consume into an owned `Vec` — no copy when uniquely owned, else one copy.
-    #[doc(hidden)]
-    #[inline]
-    pub fn into_vec(mut self) -> Vec<T> {
-        match self.with_sole_vec(std::mem::take) {
-            Some(values) => values,
-            None => self.as_slice().to_vec(),
-        }
-    }
-
-    /// Move a sole buffer into its Vec, or admit and copy a shared buffer.
-    #[doc(hidden)]
-    pub fn into_vec_in_budget(
-        mut self,
-        budget: &crate::MemoryBudget,
-        role: &'static str,
-    ) -> crate::Result<Vec<T>> {
-        if let Some(values) = self.with_sole_vec(std::mem::take) {
-            return Ok(values);
-        }
-        let len = self.len();
-        let bytes = std::alloc::Layout::array::<T>(len)
-            .map_err(|_| crate::materialization::capacity_overflow(role))?
-            .size() as u128;
-        budget.check_transient(len, bytes, role)?;
-        let mut result = Vec::new();
-        crate::reserve_row_storage(len, role, |n| result.try_reserve_exact(n))?;
-        result.extend_from_slice(self.as_slice());
-        Ok(result)
     }
 }
 
@@ -866,8 +830,8 @@ impl<T: Element + Clone> Clone for Buffer<T> {
     #[inline]
     fn clone(&self) -> Self {
         let owner = match &self.owner {
-            Owner::Shared(alloc) => Owner::Shared(alloc.share(self.ptr, self.len)),
-            Owner::Foreign(guard) => Owner::Foreign(Arc::clone(guard)),
+            Owner::Shared(alloc) => Owner::Shared(alloc.share(self.len)),
+            Owner::Foreign(guard) => Owner::Foreign(guard.clone()),
         };
         Buffer {
             ptr: self.ptr,

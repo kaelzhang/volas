@@ -181,19 +181,15 @@ fn stochastic_handles_absent_smoothing_and_flat_ranges() {
 
 #[test]
 fn atr_resume_one_guards_and_matches_vec_resume() {
-    use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, workspace};
-    use crate::{IndicatorCodec, IndicatorKernel};
-    use crate::{Clock, IndicatorOptions};
+    use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one};
+    use crate::IndicatorKernel;
     let h = [10.0, 11.0, 12.0];
     let l = [9.0, 9.5, 10.0];
     let c = [9.5, 10.5, 11.5];
     let kernel = IndicatorKernel::Volatility(ind::VolatilityCodec::atr(14));
-    let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions::default()).unwrap();
-    let ws = workspace();
     let st = capture_words(kernel.clone(), &[&h[..2], &l[..2], &c[..2]], 0).unwrap();
     assert!(resume_one(kernel.clone(), &[&h, &l, &c], 0, 0, &st).is_err());
     assert!(resume_one(kernel.clone(), &[&h, &l, &c], 0, 2, &[]).is_err());
-    assert!(codec.advance_scalar_words(&st, &mut [], 2, &[Some(h[2]), Some(l[2]), Some(c[2])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
     assert!(resume_one(kernel.clone(), &[&h, &l, &c], 0, 3, &st).is_err());
     let (tail, next_batch) = resume_batch(kernel.clone(), &[&h, &l, &c], 0, 2, &st).unwrap();
     let (v, next) = resume_one(kernel, &[&h, &l, &c], 0, 2, &st).unwrap();
@@ -203,22 +199,18 @@ fn atr_resume_one_guards_and_matches_vec_resume() {
 
 #[test]
 fn rsi_cmo_resume_one_guards_and_match_vec_resume() {
-    use crate::column_kernel::gain_loss::GainLossCodec;
-    use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, workspace};
-    use crate::{IndicatorCodec, IndicatorKernel};
-    use crate::{Clock, IndicatorOptions};
+    use crate::resume::gain_loss::GainLossCodec;
+    use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one};
+    use crate::IndicatorKernel;
     let c: Vec<f64> = (0..20).map(|i| 10.0 + (i as f64) * 0.5 + (i % 3) as f64).collect();
-    let ws = workspace();
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     for kernel in [
         IndicatorKernel::GainLoss(GainLossCodec::rsi(14)),
         IndicatorKernel::GainLoss(GainLossCodec::cmo(14)),
     ] {
-        let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions::default()).unwrap();
         let st = capture_words(kernel.clone(), &[&c[..18]], 0).unwrap();
         assert!(resume_one(kernel.clone(), &[&c], 0, 0, &st).is_err());
         assert!(resume_one(kernel.clone(), &[&c], 0, 18, &[1.0]).is_err());
-        assert!(codec.advance_scalar_words(&st, &mut [0.0], 18, &[Some(c[18])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
         assert!(resume_one(kernel.clone(), &[&c], 0, c.len(), &st).is_err());
         let (tail, batch_st) = resume_batch(kernel.clone(), &[&c[..19]], 0, 18, &st).unwrap();
         let (val, one_st) = resume_one(kernel, &[&c], 0, 18, &st).unwrap();

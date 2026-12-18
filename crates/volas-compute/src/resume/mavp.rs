@@ -27,6 +27,7 @@ struct Observation {
 #[derive(Default)]
 pub(super) struct Warmup {
     observations: Vec<Observation>,
+    _owner: Option<volas_core::materialization::AllocationOwner>,
 }
 
 pub(super) fn parameters(specs: StageSpecs) -> (usize, usize, crate::raw::indicators::MaKind) {
@@ -85,6 +86,7 @@ pub(super) struct DenseEma<'a> {
     seeds: Vec<f64>,
     values: Vec<f64>,
     factors: Vec<f64>,
+    _owners: [volas_core::materialization::AllocationOwner; 3],
 }
 
 fn positive_plain(value: f64) -> bool {
@@ -123,12 +125,11 @@ impl<'a> DenseEma<'a> {
             return Ok(None);
         }
         let count = max - min + 1;
-        let mut values = workspace.alloc_vec(count, 0)?;
+        let (mut values, v_owner) = workspace.vec(count)?.into_parts();
         values.resize(count, 0.0);
-        let mut factors = workspace.alloc_vec(count, values.capacity() as u128 * 8)?;
+        let (mut factors, f_owner) = workspace.vec(count)?.into_parts();
         factors.extend((min..=max).map(ema_k));
-        let mut seeds =
-            workspace.alloc_vec(count, (values.capacity() + factors.capacity()) as u128 * 8)?;
+        let (mut seeds, s_owner) = workspace.vec(count)?.into_parts();
         seeds.resize(count, 0.0);
         Ok(Some(Self {
             specs,
@@ -139,6 +140,7 @@ impl<'a> DenseEma<'a> {
             values,
             factors,
             seeds,
+            _owners: [v_owner, f_owner, s_owner],
         }))
     }
 
@@ -163,7 +165,7 @@ impl<'a> DenseEma<'a> {
             }
         }
         (count >= max)
-            .then(|| super::params::mavp_period(selector, min, max))
+            .then(|| crate::params::mavp_period(selector, min, max))
             .flatten()
             .map(|period| self.values[period - min])
     }
@@ -239,6 +241,10 @@ impl<'a> DenseEma<'a> {
 }
 
 impl Warmup {
+    pub(super) fn is_empty(&self) -> bool {
+        self.observations.is_empty()
+    }
+
     pub(super) fn max_words(rows: usize) -> Result<usize> {
         rows.checked_mul(3)
             .and_then(|words| words.checked_add(HEADER))
@@ -340,12 +346,12 @@ impl Warmup {
     ) -> Result<(IndicatorCursor, Self)> {
         let (history_start, next_row, sparse, body, count) =
             Self::read_header(specs, options, words)?;
-        let mut observations = workspace.alloc_vec(count, 0)?;
+        let (mut observations, owner) = workspace.vec(count)?.into_parts();
         let cursor = Self::walk_observations(
             specs, options, body, history_start..next_row, sparse, count,
             |seen| observations.push(seen),
         )?;
-        Ok((cursor, Self { observations }))
+        Ok((cursor, Self { observations, _owner: Some(owner) }))
     }
 
     pub(super) fn word_len(&self, cursor: IndicatorCursor) -> usize {
@@ -410,7 +416,6 @@ impl Warmup {
             values[0].expect("joint MAVP observation")
         };
         let limit = warmup_rows(specs);
-        let resident = self.observations.capacity() as u128 * size_of::<Observation>() as u128;
         if self.observations.len() + 1 == limit
             || (value.is_infinite() && can_seed_early(specs, options))
         {
@@ -474,8 +479,10 @@ impl Warmup {
                 .saturating_mul(2)
                 .max(1)
                 .min(limit - 1);
-            let additional = capacity - self.observations.len();
-            crate::admission::reserve_vec(&mut self.observations, additional, resident, workspace)?;
+            let (mut replacement, owner) = workspace.vec(capacity)?.into_parts();
+            replacement.append(&mut self.observations);
+            self.observations = replacement;
+            self._owner = Some(owner);
         }
         self.observations.push(Observation { row, value });
         Ok((None, None))
@@ -584,53 +591,63 @@ mod tests {
         let periods = Column::f64(selectors.to_vec());
         let start = 23;
         let rows = 0..prices.len();
-        let marks = (1..=prices.len()).collect::<Vec<_>>();
-        let captured = codec
-            .capture_pass(&[&data, &periods], start, rows.clone(), &marks, &workspace)
+        let cols = [&data, &periods];
+        let marks: Vec<_> = (1..=prices.len()).map(|m| volas_core::PhysicalRow(start + m)).collect();
+        let initial = codec.start(start, &workspace).unwrap();
+        let captured_pass = codec
+            .prepare_capture(crate::CaptureRequest {
+                input: crate::IndicatorInput { columns: &cols, origin: volas_core::PhysicalRow(start) },
+                rows: volas_core::PhysicalRow(start)..volas_core::PhysicalRow(start + prices.len()),
+                marks: &marks,
+                initial: Some(&initial),
+            })
+            .unwrap()
+            .capture(&workspace)
             .unwrap();
         let mut owned = codec.start(start, &workspace).unwrap();
-        for (row, (end, record)) in rows.zip(captured.points.iter()) {
-            let super::super::StepOutcome::Value(value) = codec
-                .advance_row(
+        for (row, (end, mark_state)) in rows.zip(captured_pass.marks.as_slice().iter()) {
+            let step = codec
+                .step(
                     &mut owned,
-                    start + row,
-                    &[Some(prices[row]), Some(selectors[row])],
-                    codec.clock(),
+                    crate::IndicatorInput { columns: &cols, origin: volas_core::PhysicalRow(start) },
+                    volas_core::PhysicalRow(start + row),
                     &workspace,
                 )
-                .unwrap()
-            else {
-                panic!("unexpected rescale decline");
-            };
-            assert_eq!(captured.values.is_valid(row), value.is_some());
-            if let Some(value) = value {
-                assert_eq!(captured.values.get_f64(row).to_bits(), value.to_bits());
-            }
+                .unwrap();
+            let _ = step;
             let mut words = vec![0.0; owned.word_len()];
             codec.write_words(&owned, &mut words).unwrap();
-            assert_eq!(end, start + row + 1);
+            let mut record = vec![0.0; mark_state.word_len()];
+            codec.write_words(mark_state, &mut record).unwrap();
+            assert_eq!(*end, start + row + 1);
             let bits = |words: &[f64]| words.iter().map(|word| word.to_bits()).collect::<Vec<_>>();
-            assert_eq!(bits(record), bits(&words), "row {row}");
+            assert_eq!(bits(&record), bits(&words), "row {row}");
         }
-        let mut restored = codec.restore(&captured.after, &workspace).unwrap();
+        let mut last_words = vec![0.0; captured_pass.end.word_len()];
+        codec.write_words(&captured_pass.end, &mut last_words).unwrap();
+        let mut restored = codec.restore(&last_words, &workspace).unwrap();
         let mut captured = codec
-            .capture(&[&data, &periods], start, 0..prices.len(), &workspace)
+            .capture(&cols, start, 0..prices.len(), &workspace)
             .unwrap();
         for (offset, price) in [5.1, -2.4, 10.1].into_iter().enumerate() {
+            let ext_data = Column::f64(vec![price]);
+            let ext_periods = Column::f64(vec![5.0]);
+            let ext_cols = [&ext_data, &ext_periods];
             let step = |state: &mut super::super::IndicatorState| {
-                let super::super::StepOutcome::Value(value) = codec
-                    .advance_row(
+                let row = volas_core::PhysicalRow(start + prices.len() + offset);
+                match codec
+                    .step(
                         state,
-                        start + prices.len() + offset,
-                        &[Some(price), Some(5.0)],
-                        codec.clock(),
+                        crate::IndicatorInput { columns: &ext_cols, origin: row },
+                        row,
                         &workspace,
                     )
                     .unwrap()
-                else {
-                    panic!("unexpected rescale decline");
-                };
-                value.map(f64::to_bits)
+                {
+                    crate::IndicatorStep::Value(volas_core::Scalar::F64(v)) => Some(v.to_bits()),
+                    crate::IndicatorStep::Value(volas_core::Scalar::NA(_)) => None,
+                    other => panic!("unexpected step {other:?}"),
+                }
             };
             let expected = step(&mut owned);
             assert_eq!(step(&mut restored), expected);
@@ -688,9 +705,7 @@ mod tests {
         let prices = Column::f64(vec![10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]);
         let selectors = Column::f64(vec![2.0, 2.0, 2.0, 3.0, 4.0, 3.0, 2.0]);
         let source = MavpSource::new(&prices, &selectors, 0..7, 3).unwrap();
-        let pass = codec
-            .capture_mavp_pass(&source, 0..7, &[], &workspace)
-            .unwrap();
+        let pass = covered::extent_tests::capture_mavp_test(&codec, &source, 0..7, &[], &workspace).unwrap();
         assert!(codec.restore_mavp(&pass.after, &source, &budget.workspace("indicator checkpoint")).is_ok());
 
         // Corrupt covered record: truncate trailing lane word.

@@ -7,16 +7,13 @@ use volas_numeric::exact::Csum;
 // ---------------------------------------------------------------------------
 
 /// A values-only sum that declines when its sliding total needs recovery.
-pub(crate) fn sum_without_recovery(data: &[f64], period: usize, reserved: Vec<f64>) -> Option<Vec<f64>> {
+pub(crate) fn sum_without_recovery_into(data: &[f64], period: usize, out: &mut [f64]) -> bool {
     let n = data.len();
-    let warm = if period == 0 { n } else { period - 1 };
-    let mut out = crate::buf::OutBuf::from_reserved(reserved, n, warm);
-    let exact = period == 0 || period > n || sum_slide(data, period, |row, value| {
-        // SAFETY: sum_slide visits rows in [period - 1, data.len()).
-        unsafe { out.set(row, value) };
-    });
-    // SAFETY: when `exact`, every slot in `warm..n` was written above.
-    exact.then(|| unsafe { out.finish() })
+    let warm = if period == 0 { n } else { period - 1 }.min(n);
+    out[..warm].fill(f64::NAN);
+    period == 0 || period > n || sum_slide(data, period, |row, value| {
+        out[row] = value;
+    })
 }
 
 /// Rolling sum of internal arithmetic terms that may carry leading warm-up NaNs:
@@ -24,17 +21,16 @@ pub(crate) fn sum_without_recovery(data: &[f64], period: usize, reserved: Vec<f6
 /// on the window-local careful fallback, matching [`try_sum_row_with_terms`] bit for bit.
 pub(crate) fn sum_internal(
     data: &[f64], period: usize,
-    workspace: &AdmittedWorkspace, live: u128,
+    workspace: &AdmittedWorkspace, _live: u128,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
-    let reserved = workspace.alloc_vec(n, live)?;
+    let (reserved, _owner) = workspace.vec::<f64>(n)?.into_parts();
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
     if period == 0 || period > n.saturating_sub(start) {
         // SAFETY: `warm == n`, so every slot is initialized.
         return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
     }
     let first = start + period - 1;
-    let out_bytes = reserved.capacity() as u128 * 8;
     let mut out = crate::buf::OutBuf::from_reserved(reserved, n, first);
     let mut total = Csum::default();
     let mut finite = true;
@@ -47,9 +43,9 @@ pub(crate) fn sum_internal(
         if !total.is_exact() {
             finite &= total.value().is_finite();
             if finite {
-                let budget = crate::admission::lazy_sum_recovery(&spill, period, workspace, live + out_bytes)?;
+                let budget = crate::buf::lazy_spill(&spill, workspace)?;
                 total = Csum::try_of(data[i + 1 - period..=i].iter().copied(), budget)
-                    .map_err(|_| crate::admission::spill_error(workspace, "indicator sum recovery"))?;
+                    .map_err(|_| workspace.over_budget_for_spill("indicator sum recovery"))?;
                 finite &= total.is_exact();
             }
         }
@@ -61,7 +57,7 @@ pub(crate) fn sum_internal(
         // SAFETY: every slot in `first..n` was written above.
         return Ok(unsafe { out.finish() });
     }
-    drop(out);
+    drop((out, _owner));
     crate::raw::kernels::try_window_sum_careful::<false>(data, period, workspace)
 }
 
@@ -87,7 +83,7 @@ fn sum_with(
     workspace: &AdmittedWorkspace,
 ) -> VolasResult<(Vec<f64>, bool)> {
     let n = data.len();
-    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let (mut out, _owner) = crate::buf::alloc_filled(workspace, n, f64::NAN)?.into_parts();
     if period == 0 || period > n {
         return Ok((out, true));
     }
@@ -157,7 +153,7 @@ pub(super) fn try_sum_row_with_terms<'a>(
         ([x], present(x))
     }, |rows| {
         let result = budget().and_then(|budget| {
-            let memory = |_| crate::admission::spill_error(workspace, "indicator sum recovery");
+            let memory = |_| workspace.over_budget_for_spill("indicator sum recovery");
             let first = *rows.start();
             let sum = Csum::try_of(rows.map(&recover_term).filter(|&x| present(x)), budget).map_err(memory)?;
             if !sum.is_exact() {

@@ -25,7 +25,7 @@ impl Reach {
 /// The spec and bound arguments of a command node, or of a bare name binding to a
 /// command (`None` for anything else: a column, a scalar, an operation).
 fn command_of(node: &BoundNode) -> Option<(Cow<'_, CommandSpec>, Cow<'_, [ArgValue]>)> {
-    match crate::exec_resume::as_command(node)? {
+    match crate::bind::as_command(node)? {
         Cow::Borrowed(command) => Some((Cow::Borrowed(&command.args.spec), Cow::Borrowed(&command.args.values))),
         Cow::Owned(command) => Some((Cow::Owned(command.args.spec), Cow::Owned(command.args.values.into_vec()))),
     }
@@ -180,10 +180,10 @@ fn continuation_reach(node: &BoundNode) -> usize {
 /// a column — so it stays a pure function of the directive, exactly like
 /// [`lookback`].
 #[cfg(test)]
-fn indicator_lookback(node: &Ast) -> volas_core::Result<usize> { indicator_lookback_node(node.node()) }
+fn indicator_lookback(node: &Ast) -> std::result::Result<usize, crate::DirectiveError> { indicator_lookback_node(node.node()) }
 
 #[cfg(test)]
-fn indicator_lookback_node(node: &BoundNode) -> volas_core::Result<usize> {
+fn indicator_lookback_node(node: &BoundNode) -> std::result::Result<usize, crate::DirectiveError> {
     // Reject a bare sub-requiring name anywhere (e.g. `kdj`, or nested `ma:5@kdj`).
     crate::bind::check_bare_node(node)?;
     // A standalone bare name must bind to a real command; an unbindable one is a

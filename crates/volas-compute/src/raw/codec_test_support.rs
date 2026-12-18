@@ -1,9 +1,8 @@
 //! Shared `IndicatorCodec` test helpers for migrating raw indicator tests onto the production resume path.
 
-use crate::resume::StepOutcome;
-use crate::{IndicatorCodec, IndicatorKernel};
+use crate::{IndicatorCodec, IndicatorInput, IndicatorKernel};
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, MemoryBudget, Result, VolasError};
+use volas_core::{Column, MemoryBudget, PhysicalRow, Result, VolasError};
 use crate::IndicatorOptions;
 
 pub(crate) fn workspace() -> AdmittedWorkspace {
@@ -27,7 +26,7 @@ pub(crate) fn column_values_with(
     let codec = IndicatorCodec::new(kernel, options)?;
     let cols = to_columns(inputs);
     let refs: Vec<&Column> = cols.iter().collect();
-    let out = codec.column(&refs, origin, &mut MemoryBudget::host_default())?;
+    let out = codec.column(&refs, PhysicalRow(origin), &mut MemoryBudget::host_default())?;
     Ok(col_to_vec(&out))
 }
 
@@ -73,20 +72,22 @@ pub(crate) fn resume_batch_with(
         return Err(VolasError::Value("resume start past input end".into()));
     }
     let ws = workspace();
+    let cols = to_columns(inputs);
+    let refs: Vec<&Column> = cols.iter().collect();
     let mut state = codec.restore(state_words, &ws)?;
-    let clock = codec.clock();
     let mut values = Vec::with_capacity(len - from);
-    let mut row_vals = vec![None; inputs.len()];
     for row in from..len {
-        for (dst, src) in row_vals.iter_mut().zip(inputs) {
-            *dst = Some(src[row]);
-        }
-        match codec.advance_row(&mut state, origin + row, &row_vals, clock, &ws)? {
-            StepOutcome::Value(v) => values.push(v.unwrap_or(f64::NAN)),
-            StepOutcome::RescaleDeclined => {
-                return Err(VolasError::Value("safe rescale not applicable".into()));
-            }
-        }
+        let step = codec.step(
+            &mut state,
+            IndicatorInput { columns: &refs, origin: PhysicalRow(origin) },
+            PhysicalRow(origin + row),
+            &ws,
+        )?;
+        values.push(match step {
+            crate::IndicatorStep::Value(volas_core::Scalar::F64(v)) => v,
+            crate::IndicatorStep::Value(volas_core::Scalar::NA(_)) => f64::NAN,
+            other => panic!("unexpected indicator step: {other:?}"),
+        });
     }
     let mut next_words = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut next_words)?;
@@ -117,14 +118,18 @@ pub(crate) fn resume_one_with(
         return Err(VolasError::Shape("row out of input range".into()));
     }
     let ws = workspace();
+    let cols = to_columns(inputs);
+    let refs: Vec<&Column> = cols.iter().collect();
     let mut state = codec.restore(state_words, &ws)?;
-    let clock = codec.clock();
-    let row_vals: Vec<Option<f64>> = inputs.iter().map(|s| Some(s[row])).collect();
-    let out = match codec.advance_row(&mut state, origin + row, &row_vals, clock, &ws)? {
-        StepOutcome::Value(v) => v.unwrap_or(f64::NAN),
-        StepOutcome::RescaleDeclined => {
-            return Err(VolasError::Value("safe rescale not applicable".into()));
-        }
+    let out = match codec.step(
+        &mut state,
+        IndicatorInput { columns: &refs, origin: PhysicalRow(origin) },
+        PhysicalRow(origin + row),
+        &ws,
+    )? {
+        crate::IndicatorStep::Value(volas_core::Scalar::F64(v)) => v,
+        crate::IndicatorStep::Value(volas_core::Scalar::NA(_)) => f64::NAN,
+        other => panic!("unexpected indicator step: {other:?}"),
     };
     let mut next_words = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut next_words)?;

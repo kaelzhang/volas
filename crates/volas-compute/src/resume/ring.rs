@@ -4,7 +4,7 @@ use volas_numeric::state_words::decode_unsigned;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::{AdmittedWorkspace, AllocationOwner};
 use volas_core::{Reduction, Result};
 use crate::Clock;
 use volas_numeric::exact::Csum;
@@ -21,7 +21,6 @@ use crate::raw::exact_average::Numerator;
 use volas_numeric::moments::{FixedVariance, FixedPairMoments, FixedPowerSums};
 
 mod checkpoint;
-mod codec;
 mod extrema;
 mod kama;
 mod projection;
@@ -29,7 +28,6 @@ pub(crate) mod rolling;
 mod specification;
 mod update;
 pub(super) use rolling::Rolling;
-use checkpoint::write_payload;
 use kama::Kama;
 
 const COUNTS: usize = 14;
@@ -214,20 +212,27 @@ pub(super) struct WindowUpdate {
 
 struct Rows {
     positions: VecDeque<usize>,
+    _positions_owner: AllocationOwner,
     values: RowValues,
     slots: usize,
 }
 
 enum RowValues {
-    Optional(VecDeque<Option<f64>>),
-    Packed { payload: Vec<f64>, validity: Vec<u64>, head: usize, len: usize },
+    Optional { values: VecDeque<Option<f64>>, _owner: AllocationOwner },
+    Packed {
+        payload: Vec<f64>,
+        validity: Vec<u64>,
+        head: usize,
+        len: usize,
+        _owners: [AllocationOwner; 2],
+    },
 }
 
 impl RowValues {
     fn get(&self, index: usize) -> Option<f64> {
         match self {
-            Self::Optional(values) => values[index],
-            Self::Packed { payload, validity, head, len } => {
+            Self::Optional { values, .. } => values[index],
+            Self::Packed { payload, validity, head, len, .. } => {
                 debug_assert!(index < *len);
                 let at = (head + index) % payload.len();
                 (validity[at / 64] & (1 << (at % 64)) != 0).then(|| payload[at])
@@ -237,8 +242,8 @@ impl RowValues {
 
     fn push(&mut self, value: Option<f64>) {
         match self {
-            Self::Optional(values) => values.push_back(value),
-            Self::Packed { payload, validity, head, len } => {
+            Self::Optional { values, .. } => values.push_back(value),
+            Self::Packed { payload, validity, head, len, .. } => {
                 debug_assert!(*len < payload.len());
                 let at = (*head + *len) % payload.len();
                 let bit = 1 << (at % 64);
@@ -253,7 +258,7 @@ impl RowValues {
     fn discard(&mut self, count: usize) {
         if count == 0 { return; }
         match self {
-            Self::Optional(values) => drop(values.drain(..count)),
+            Self::Optional { values, .. } => drop(values.drain(..count)),
             Self::Packed { payload, head, len, .. } => {
                 *head = (*head + count) % payload.len();
                 *len -= count;
@@ -263,42 +268,42 @@ impl RowValues {
 
     fn allocated_bytes(&self) -> u128 {
         match self {
-            Self::Optional(values) => values.capacity() as u128 * size_of::<Option<f64>>() as u128,
+            Self::Optional { values, .. } => values.capacity() as u128 * size_of::<Option<f64>>() as u128,
             Self::Packed { payload, validity, .. } => (payload.capacity() + validity.capacity()) as u128 * 8,
         }
     }
 }
 
 enum Auxiliary {
-    Fixed(Vec<f64>),
-    ScalarCapture([Vec<f64>; 2]),
+    Fixed { words: Vec<f64>, _owner: Option<AllocationOwner> },
+    ScalarCapture { queues: [Vec<f64>; 2], _owners: [AllocationOwner; 2] },
 }
 
 impl Auxiliary {
     fn fixed(&self) -> &[f64] {
-        let Self::Fixed(words) = self else { unreachable!("fixed window auxiliary") };
+        let Self::Fixed { words, .. } = self else { unreachable!("fixed window auxiliary") };
         words
     }
 
     fn fixed_mut(&mut self) -> &mut Vec<f64> {
-        let Self::Fixed(words) = self else { unreachable!("fixed window auxiliary") };
+        let Self::Fixed { words, .. } = self else { unreachable!("fixed window auxiliary") };
         words
     }
 
     fn pair(&self, width: usize) -> (&[f64], &[f64]) {
         match self {
-            Self::Fixed(words) => words.split_at(width),
-            Self::ScalarCapture([high, low]) => (high, low),
+            Self::Fixed { words, .. } => words.split_at(width),
+            Self::ScalarCapture { queues: [high, low], .. } => (high, low),
         }
     }
 
-    fn pair_mut(&mut self, width: usize) -> [extrema::QueueWords<'_, '_>; 2] {
+    fn pair_mut(&mut self, width: usize) -> [extrema::QueueWords<'_>; 2] {
         match self {
-            Self::Fixed(words) => {
+            Self::Fixed { words, .. } => {
                 let (high, low) = words.split_at_mut(width);
                 [extrema::QueueWords::Slice(high), extrema::QueueWords::Slice(low)]
             }
-            Self::ScalarCapture([high, low]) => {
+            Self::ScalarCapture { queues: [high, low], .. } => {
                 [extrema::QueueWords::Growing(high), extrema::QueueWords::Growing(low)]
             }
         }
@@ -306,8 +311,8 @@ impl Auxiliary {
 
     fn allocated_bytes(&self) -> u128 {
         let words = match self {
-            Self::Fixed(words) => words.capacity(),
-            Self::ScalarCapture([high, low]) => high.capacity() + low.capacity(),
+            Self::Fixed { words, .. } => words.capacity(),
+            Self::ScalarCapture { queues: [high, low], .. } => high.capacity() + low.capacity(),
         };
         words as u128 * size_of::<f64>() as u128
     }
@@ -318,6 +323,7 @@ pub(super) struct Window {
     math: Math,
     auxiliary: Auxiliary,
     composition: Vec<f64>,
+    _composition_owner: AllocationOwner,
     width: usize,
     extent: usize,
     prior_close: [f64; Rolling::CLOSE_WORDS],
@@ -331,7 +337,7 @@ impl Window {
             return false;
         }
         match (&mut self.rows.values, &src.rows.values) {
-            (RowValues::Optional(d), RowValues::Optional(s)) => {
+            (RowValues::Optional { values: d, .. }, RowValues::Optional { values: s, .. }) => {
                 if d.capacity() < s.len() {
                     return false;
                 }
@@ -339,8 +345,8 @@ impl Window {
                 d.extend(s.iter().copied());
             }
             (
-                RowValues::Packed { payload: dp, validity: dv, head: dh, len: dl },
-                RowValues::Packed { payload: sp, validity: sv, head: sh, len: sl },
+                RowValues::Packed { payload: dp, validity: dv, head: dh, len: dl, .. },
+                RowValues::Packed { payload: sp, validity: sv, head: sh, len: sl, .. },
             ) => {
                 if dp.capacity() < sp.len() || dv.capacity() < sv.len() {
                     return false;
@@ -355,14 +361,14 @@ impl Window {
             _ => return false,
         }
         match (&mut self.auxiliary, &src.auxiliary) {
-            (Auxiliary::Fixed(d), Auxiliary::Fixed(s)) => {
+            (Auxiliary::Fixed { words: d, .. }, Auxiliary::Fixed { words: s, .. }) => {
                 if d.capacity() < s.len() {
                     return false;
                 }
                 d.clear();
                 d.extend_from_slice(s);
             }
-            (Auxiliary::ScalarCapture([dh, dl]), Auxiliary::ScalarCapture([sh, sl])) => {
+            (Auxiliary::ScalarCapture { queues: [dh, dl], .. }, Auxiliary::ScalarCapture { queues: [sh, sl], .. }) => {
                 if dh.capacity() < sh.len() || dl.capacity() < sl.len() {
                     return false;
                 }
@@ -392,8 +398,6 @@ fn previous_position(math: Math, get: impl Fn(usize) -> Sample) -> Option<usize>
 
 impl Rows {
     fn sample(&self, index: usize) -> Sample {
-        #[cfg(volas_test_work)]
-        crate::resume::work::count_retained_ring_read();
         let mut sample = Sample::new(self.positions[index], &[]);
         for (slot, value) in sample.values[..self.slots].iter_mut().enumerate() {
             *value = self.values.get(index * self.slots + slot);
@@ -405,7 +409,7 @@ impl Rows {
         self.positions.push_back(sample.row);
         let payload = &sample.values[..self.slots];
         match &mut self.values {
-            RowValues::Optional(values) => values.extend(payload),
+            RowValues::Optional { values, .. } => values.extend(payload),
             packed => {
                 for &value in payload { packed.push(value); }
             }
@@ -415,7 +419,7 @@ impl Rows {
 
 pub(super) struct WindowGrowth {
     extent: usize,
-    positions: Option<VecDeque<usize>>,
+    positions: Option<(VecDeque<usize>, AllocationOwner)>,
     values: Option<RowValues>,
     auxiliary: Option<Auxiliary>,
     bytes: u128,
@@ -425,21 +429,7 @@ impl WindowGrowth {
     pub(super) fn allocated_bytes(&self) -> u128 { self.bytes }
 }
 
-fn allocate_deque<T>(count: usize, workspace: &AdmittedWorkspace, live: u128) -> Result<VecDeque<T>> {
-    use volas_core::materialization::reservation_error;
-    let layout = std::alloc::Layout::array::<T>(count).map_err(|_| capacity_error())?;
-    workspace.check(count, live + layout.size() as u128)?;
-    let mut deque = VecDeque::new();
-    deque.try_reserve_exact(count).map_err(|_| reservation_error(count, "window entries"))?;
-    workspace.check(count, live + deque.capacity() as u128 * size_of::<T>() as u128)?;
-    Ok(deque)
-}
-
 impl Window {
-    pub(super) fn discard_derived_queues(&mut self) {
-        self.auxiliary = Auxiliary::Fixed(Vec::new());
-    }
-
     pub(super) fn new(spec: WindowSpec, composition: Option<&FiniteComposition>, workspace: &AdmittedWorkspace) -> Result<Self> {
         Self::allocate(spec, composition, workspace, false)
     }
@@ -452,41 +442,50 @@ impl Window {
     fn allocate(spec: WindowSpec, composition: Option<&FiniteComposition>, workspace: &AdmittedWorkspace,
         packed: bool,
     ) -> Result<Self> {
-        workspace.check(spec.extent, spec.live_bytes(composition))?;
         let payload = spec.extent.checked_mul(spec.slots).ok_or_else(capacity_error)?;
-        let positions = allocate_deque::<usize>(spec.extent, workspace, 0)?;
-        let position_bytes = positions.capacity() as u128 * size_of::<usize>() as u128;
+        let (positions, _positions_owner) = crate::buf::alloc_deque::<usize>(spec.extent, workspace)?;
         let values = if packed {
-            let mut data = workspace.alloc_vec(payload, position_bytes)?;
-            let mut validity = workspace.alloc_vec(payload.div_ceil(64), position_bytes + data.capacity() as u128 * 8)?;
+            let (mut data, data_owner) = workspace.vec(payload)?.into_parts();
+            let (mut validity, validity_owner) = workspace.vec(payload.div_ceil(64))?.into_parts();
             data.resize(payload, 0.0);
             validity.resize(payload.div_ceil(64), 0);
-            RowValues::Packed { payload: data, validity, head: 0, len: 0 }
+            RowValues::Packed {
+                payload: data,
+                validity,
+                head: 0,
+                len: 0,
+                _owners: [data_owner, validity_owner],
+            }
         } else {
-            RowValues::Optional(allocate_deque(payload, workspace, position_bytes)?)
+            let (vals, vals_owner) = crate::buf::alloc_deque(payload, workspace)?;
+            RowValues::Optional { values: vals, _owner: vals_owner }
         };
         let width = composition.map_or(0, FiniteComposition::state_words);
-        let resident = position_bytes + values.allocated_bytes();
         let auxiliary = if packed {
-            // Reserve each derived queue's worst case. Only its head, length,
-            // and slots reached during capture need to be initialized.
             let width = spec.queue_words();
-            let mut high = workspace.alloc_vec(width, resident)?;
-            let mut low = workspace.alloc_vec(width, resident + high.capacity() as u128 * 8)?;
+            let (mut high, high_owner) = workspace.vec(width)?.into_parts();
+            let (mut low, low_owner) = workspace.vec(width)?.into_parts();
             high.extend([0.0; 2]);
             low.extend([0.0; 2]);
-            Auxiliary::ScalarCapture([high, low])
+            Auxiliary::ScalarCapture { queues: [high, low], _owners: [high_owner, low_owner] }
         } else {
-            let mut words = workspace.alloc_vec(spec.auxiliary_width(), resident)?;
+            let (mut words, words_owner) = workspace.vec(spec.auxiliary_width())?.into_parts();
             words.resize(spec.auxiliary_width(), 0.0);
-            Auxiliary::Fixed(words)
+            Auxiliary::Fixed { words, _owner: Some(words_owner) }
         };
-        let resident = resident + auxiliary.allocated_bytes();
-        let mut composition = workspace.alloc_vec(width, resident)?;
+        let (mut composition, _composition_owner) = workspace.vec(width)?.into_parts();
         composition.resize(width, 0.0);
-        let rows = Rows { positions, values, slots: spec.slots };
-        Ok(Self { rows, math: Math { exact: ExactMath::for_window(spec), ..Math::default() }, auxiliary, composition, width, extent: spec.extent,
-            prior_close: [0.0; Rolling::CLOSE_WORDS] })
+        let rows = Rows { positions, _positions_owner, values, slots: spec.slots };
+        Ok(Self {
+            rows,
+            math: Math { exact: ExactMath::for_window(spec), ..Math::default() },
+            auxiliary,
+            composition,
+            _composition_owner,
+            width,
+            extent: spec.extent,
+            prior_close: [0.0; Rolling::CLOSE_WORDS],
+        })
     }
 
     pub(super) fn allocated_bytes(&self) -> u128 {
@@ -500,31 +499,33 @@ impl Window {
         &self, spec: WindowSpec, workspace: &AdmittedWorkspace, resident: u128,
     ) -> Result<Option<WindowGrowth>> {
         if spec.extent <= self.extent { return Ok(None); }
+        let _resident_hold = (resident > 0 && !self.rows._positions_owner.shares_workspace(workspace))
+            .then(|| workspace.reserve(self.extent.max(1), resident))
+            .transpose()?;
         let payload = spec.extent.checked_mul(spec.slots).ok_or_else(capacity_error)?;
         let mut growth = WindowGrowth { extent: spec.extent, positions: None, values: None, auxiliary: None, bytes: 0 };
         if spec.extent > self.rows.positions.capacity() {
-            let mut next = allocate_deque::<usize>(spec.extent, workspace, resident)?;
+            let (mut next, owner) = crate::buf::alloc_deque::<usize>(spec.extent, workspace)?;
             next.extend(self.rows.positions.iter().copied());
             growth.bytes += next.capacity() as u128 * size_of::<usize>() as u128;
-            growth.positions = Some(next);
+            growth.positions = Some((next, owner));
         }
         match &self.rows.values {
-            RowValues::Optional(values) => {
+            RowValues::Optional { values, .. } => {
                 if payload > values.capacity() {
-                    let mut next = allocate_deque::<Option<f64>>(payload, workspace, resident + growth.bytes)?;
+                    let (mut next, owner) = crate::buf::alloc_deque::<Option<f64>>(payload, workspace)?;
                     next.extend(values.iter().copied());
                     growth.bytes += next.capacity() as u128 * size_of::<Option<f64>>() as u128;
-                    growth.values = Some(RowValues::Optional(next));
+                    growth.values = Some(RowValues::Optional { values: next, _owner: owner });
                 }
             }
             RowValues::Packed { len, .. } => {
-                let mut next_payload = workspace.alloc_vec(payload, resident + growth.bytes)?;
+                let (mut next_payload, p_owner) = workspace.vec(payload)?.into_parts();
                 let payload_bytes = next_payload.capacity() as u128 * size_of::<f64>() as u128;
                 let validity_words = payload.div_ceil(64);
-                let mut next_validity = workspace.alloc_vec(validity_words, resident + growth.bytes + payload_bytes)?;
+                let (mut next_validity, v_owner) = workspace.vec(validity_words)?.into_parts();
                 let validity_bytes = next_validity.capacity() as u128 * size_of::<u64>() as u128;
                 growth.bytes += payload_bytes + validity_bytes;
-                workspace.check(payload, resident + growth.bytes)?;
                 next_payload.resize(payload, 0.0);
                 next_validity.resize(validity_words, 0);
                 for i in 0..*len {
@@ -538,17 +539,17 @@ impl Window {
                     validity: next_validity,
                     head: 0,
                     len: *len,
+                    _owners: [p_owner, v_owner],
                 });
             }
         }
         match &self.auxiliary {
-            Auxiliary::Fixed(current) => {
+            Auxiliary::Fixed { words: current, .. } => {
                 let words = spec.auxiliary_width();
                 if words > current.len() {
                     std::alloc::Layout::array::<f64>(words).map_err(|_| capacity_error())?;
-                    let mut next = workspace.alloc_vec(words, resident + growth.bytes)?;
+                    let (mut next, owner) = workspace.vec(words)?.into_parts();
                     growth.bytes += next.capacity() as u128 * size_of::<f64>() as u128;
-                    workspace.check(words, resident + growth.bytes)?;
                     next.resize(words, 0.0);
                     if spec.kind.has_extrema_pair() {
                         let half = current.len() / 2;
@@ -557,18 +558,17 @@ impl Window {
                     } else {
                         next[..current.len()].copy_from_slice(current);
                     }
-                    growth.auxiliary = Some(Auxiliary::Fixed(next));
+                    growth.auxiliary = Some(Auxiliary::Fixed { words: next, _owner: Some(owner) });
                 }
             }
-            Auxiliary::ScalarCapture([high, low]) => {
+            Auxiliary::ScalarCapture { queues: [high, low], .. } => {
                 let queue_words = spec.queue_words();
                 std::alloc::Layout::array::<f64>(queue_words).map_err(|_| capacity_error())?;
-                let mut next_high = workspace.alloc_vec(queue_words, resident + growth.bytes)?;
+                let (mut next_high, h_owner) = workspace.vec(queue_words)?.into_parts();
                 let high_bytes = next_high.capacity() as u128 * size_of::<f64>() as u128;
-                let mut next_low = workspace.alloc_vec(queue_words, resident + growth.bytes + high_bytes)?;
+                let (mut next_low, l_owner) = workspace.vec(queue_words)?.into_parts();
                 let low_bytes = next_low.capacity() as u128 * size_of::<f64>() as u128;
                 growth.bytes += high_bytes + low_bytes;
-                workspace.check(queue_words, resident + growth.bytes)?;
                 for (dst, src) in [(&mut next_high, high), (&mut next_low, low)] {
                     let head = decode_unsigned(src[0]).unwrap_or(0);
                     let len = decode_unsigned(src[1]).unwrap_or(0);
@@ -577,7 +577,7 @@ impl Window {
                         dst.push(src[2 + (head + offset) % self.extent]);
                     }
                 }
-                growth.auxiliary = Some(Auxiliary::ScalarCapture([next_high, next_low]));
+                growth.auxiliary = Some(Auxiliary::ScalarCapture { queues: [next_high, next_low], _owners: [h_owner, l_owner] });
             }
         }
         Ok(Some(growth))
@@ -585,7 +585,10 @@ impl Window {
 
     pub(super) fn install_extent(&mut self, growth: Option<WindowGrowth>) {
         let Some(growth) = growth else { return; };
-        if let Some(positions) = growth.positions { self.rows.positions = positions; }
+        if let Some((positions, owner)) = growth.positions {
+            self.rows.positions = positions;
+            self.rows._positions_owner = owner;
+        }
         if let Some(values) = growth.values { self.rows.values = values; }
         if let Some(auxiliary) = growth.auxiliary { self.auxiliary = auxiliary; }
         self.extent = growth.extent;
@@ -677,7 +680,7 @@ impl Window {
         if decode_unsigned(absolute as f64) != Some(absolute) { return Err(invalid_state()); }
         let newest = Sample::new(absolute, values);
         let (math, expired) = spec.advance(self.math, cursor, newest, clock, recursive_clock, |i| self.rows.sample(i), true, budget)
-            .map_err(|_| crate::admission::spill_error(workspace, "window recovery"))?;
+            .map_err(|_| workspace.over_budget_for_spill("window recovery"))?;
         Ok(Some(WindowUpdate { math, expired, newest }))
     }
 
@@ -747,9 +750,19 @@ impl Window {
         workspace: &AdmittedWorkspace,
     ) -> Result<Option<f64>> {
         let resident = self.allocated_bytes();
-        let spill = workspace.admit_wide_spill()?;
-        let Some(update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock, &spill, workspace)? else {
-            return Ok(None);
+        let inline_spill = volas_numeric::SpillBudget::new(0);
+        let mut spill = None;
+        let update = match self.preview(spec, cursor, absolute, values, clock, recursive_clock, &inline_spill, workspace) {
+            Ok(Some(update)) => update,
+            Ok(None) => return Ok(None),
+            Err(volas_core::VolasError::Memory(_)) if inline_spill.report().refusal_count > 0 => {
+                let admitted = spill.insert(workspace.admit_wide_spill()?);
+                let Some(update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock, admitted, workspace)? else {
+                    return Ok(None);
+                };
+                update
+            }
+            Err(err) => return Err(err),
         };
         let mut growth = self.stage_extent(spec.for_prefix(absolute + 1 - cursor.history_start), workspace, resident)?;
         let storage = spec.for_prefix(growth.as_ref().map_or(self.extent, |growth| growth.extent));
@@ -769,16 +782,39 @@ impl Window {
             self.auxiliary.fixed_mut().copy_from_slice(next);
             value
         } else if spec.kind.bar_window() {
-            spec.project_bars(update.math, update.newest, clock, &spill, workspace, |i| {
-                if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
-            })?
+            let run = |budget: &volas_numeric::SpillBudget| {
+                spec.project_bars(update.math, update.newest, clock, budget, workspace, |i| {
+                    if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
+                })
+            };
+            match run(spill.as_ref().unwrap_or(&inline_spill)) {
+                Err(volas_core::VolasError::Memory(_))
+                    if spill.is_none() && inline_spill.report().refusal_count > 0 =>
+                {
+                    let admitted = spill.insert(workspace.admit_wide_spill()?);
+                    run(admitted)?
+                }
+                other => other?,
+            }
         } else {
             let auxiliary = growth.as_mut().and_then(|growth| growth.auxiliary.as_mut().map(Auxiliary::fixed_mut))
                 .unwrap_or_else(|| self.auxiliary.fixed_mut());
             storage.advance_auxiliary(auxiliary, self.math, update.expired, update.newest, |i| self.rows.sample(i))?;
-            storage.projection(update.math, update.newest, spec.clock(clock), cursor.history_start, auxiliary, &spill, workspace, |i| {
-                if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
-            })?.map(|output| output.value)
+            let run = |budget: &volas_numeric::SpillBudget| {
+                storage.projection(update.math, update.newest, spec.clock(clock), cursor.history_start, auxiliary, budget, workspace, |i| {
+                    if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
+                })
+            };
+            match run(spill.as_ref().unwrap_or(&inline_spill)) {
+                Err(volas_core::VolasError::Memory(_))
+                    if spill.is_none() && inline_spill.report().refusal_count > 0 =>
+                {
+                    let admitted = spill.insert(workspace.admit_wide_spill()?);
+                    run(admitted)?
+                }
+                other => other?,
+            }
+            .map(|output| output.value)
         };
         self.install_extent(growth);
         self.commit(update);

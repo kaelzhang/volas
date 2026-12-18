@@ -30,8 +30,21 @@ fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], ex
     let rows = expected.len();
     let storage = workspace(1 << 20);
     let marks = [1, 3, 12, 29, 44, 45, 58];
-    let pass = codec.capture_pass(inputs, ORIGIN, 0..rows, &marks, &storage).unwrap();
-    assert_eq!(pass.points.len(), marks.len());
+    let phys_marks: Vec<_> = marks.iter().map(|&m| volas_core::PhysicalRow(ORIGIN + m)).collect();
+    let pass = codec.prepare_capture(volas_compute::CaptureRequest {
+        input: volas_compute::IndicatorInput { columns: inputs, origin: volas_core::PhysicalRow(ORIGIN) },
+        rows: volas_core::PhysicalRow(ORIGIN)..volas_core::PhysicalRow(ORIGIN + rows),
+        marks: &phys_marks,
+        initial: None,
+    }).unwrap().capture(&storage).unwrap();
+    let mut pass_after = vec![0.0; pass.end.word_len()];
+    codec.write_words(&pass.end, &mut pass_after).unwrap();
+    let points: Vec<(usize, Vec<f64>)> = pass.marks.into_parts().0.into_iter().map(|(abs, st)| {
+        let mut w = vec![0.0; st.word_len()];
+        codec.write_words(&st, &mut w).unwrap();
+        (abs, w)
+    }).collect();
+    assert_eq!(points.len(), marks.len());
     for (row, &expected) in expected.iter().enumerate() {
         if expected.is_nan() {
             assert!(!pass.values.is_valid(row) || pass.values.get_f64(row).is_nan(), "{name} row {row}");
@@ -40,7 +53,8 @@ fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], ex
             assert_eq!(pass.values.get_f64(row).to_bits(), expected.to_bits(), "{name} row {row}");
         }
     }
-    for ((absolute, words), mark) in pass.points.iter().zip(marks) {
+    for ((absolute, words), mark) in points.iter().zip(marks) {
+        let absolute = *absolute;
         assert_eq!(absolute, ORIGIN + mark);
         let cap = codec.peak_state_bytes_for_prefix(mark).unwrap();
         assert_eq!(words.len(), codec.state_words_for_prefix(mark).unwrap());
@@ -50,19 +64,23 @@ fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], ex
         let mut live = codec.restore(words, &workspace(cap)).unwrap();
         assert_eq!(live.cursor().next_row, absolute);
         assert_eq!(live.cursor().history_start, ORIGIN);
-        let ring_nodes = codec.ring_node_count().unwrap();
-        if ring_nodes == 0 {
+        {
+            let step_ws = if cap == 0 { workspace(0) } else { workspace(1 << 20) };
+            let mut single = codec.restore(words, &step_ws).unwrap();
             let values: Vec<_> = inputs.iter().map(|col| col.is_valid(mark).then(|| col.get_f64(mark))).collect();
-            let mut next = vec![0.0; words.len()];
             let value = unwrap_value(
-                codec.advance_scalar_words(words, &mut next, absolute, &values.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), codec.clock(), &workspace(0)).unwrap(),
+                codec.advance_row(&mut single, absolute, &values, codec.clock(), &step_ws).unwrap(),
             );
+            let mut next = vec![0.0; single.word_len()];
+            codec.write_words(&single, &mut next).unwrap();
             let fresh = codec.capture(inputs, ORIGIN, 0..mark + 1, &storage).unwrap();
-            let mut expected = vec![0.0; fresh.word_len()];
-            codec.write_words(&fresh, &mut expected).unwrap();
-            assert!(next.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
-            assert_eq!(bits(value), bits(pass.values.is_valid(mark).then(|| pass.values.get_f64(mark))));
-        } else {
+            let mut fresh_words = vec![0.0; fresh.word_len()];
+            codec.write_words(&fresh, &mut fresh_words).unwrap();
+            assert_eq!(next.len(), fresh_words.len(), "{name} at {mark}");
+            assert!(next.iter().zip(&fresh_words).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} at {mark}");
+            assert_eq!(bits(value), bits(pass.values.is_valid(mark).then(|| pass.values.get_f64(mark))), "{name} at {mark}");
+        }
+        {
             let mut record = storage.vec::<u8>(0).unwrap();
             codec.encode_state(&live, &mut record, &storage).unwrap();
             let decoded = codec.decode_state(record.as_slice(), &storage).unwrap();
@@ -77,7 +95,7 @@ fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], ex
         }
         let mut after = vec![0.0; live.word_len()];
         codec.write_words(&live, &mut after).unwrap();
-        assert!(after.iter().zip(&pass.after).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(after.iter().zip(&pass_after).all(|(a, b)| a.to_bits() == b.to_bits()));
         assert!(codec.restore(&words[..words.len() - 1], &storage).is_err());
         let mut corrupted = words.to_vec();
         corrupted[4] = f64::NAN;
@@ -125,14 +143,22 @@ fn ema_oscillators_keep_a_fixed_record_while_unseeded() {
         let codec = IndicatorCodec::new(kernel, Default::default()).unwrap();
         assert_eq!(codec.peak_state_bytes_for_prefix(8).unwrap(), 0);
         assert_eq!(codec.state_words_for_prefix(0).unwrap(), codec.state_words_for_prefix(8).unwrap());
-        let pass = codec.capture_pass(&[&column], 19, 0..8, &[1, 4, 7], &workspace(8192)).unwrap();
+        let marks = [volas_core::PhysicalRow(20), volas_core::PhysicalRow(23), volas_core::PhysicalRow(26)];
+        let pass = codec.prepare_capture(volas_compute::CaptureRequest {
+            input: volas_compute::IndicatorInput { columns: &[&column], origin: volas_core::PhysicalRow(19) },
+            rows: volas_core::PhysicalRow(19)..volas_core::PhysicalRow(27),
+            marks: &marks,
+            initial: None,
+        }).unwrap().capture(&workspace(8192)).unwrap();
         assert_eq!(pass.values.null_count(), 8);
-        let mut live = codec.restore(&pass.after, &workspace(0)).unwrap();
+        let mut pass_after = vec![0.0; pass.end.word_len()];
+        codec.write_words(&pass.end, &mut pass_after).unwrap();
+        let mut live = codec.restore(&pass_after, &workspace(0)).unwrap();
         assert_eq!(
             codec.advance_row(&mut live, 27, &[Some(2.0)], Clock::Observations, &workspace(0)).unwrap(),
             StepOutcome::Value(None),
         );
-        let mut corrupted = pass.after;
+        let mut corrupted = pass_after;
         *corrupted.last_mut().unwrap() = f64::INFINITY;
         assert!(codec.restore(&corrupted, &workspace(0)).is_err());
     }
@@ -146,12 +172,22 @@ fn recursive_oscillator_state_distinguishes_na_and_valid_nan() {
     for kernel in [IndicatorKernel::Tsi { long: 2, short: 2 }, IndicatorKernel::Trix { period: 1 }] {
         for (policy, participates) in [(NanPolicy::Propagate, true), (NanPolicy::Omit, false)] {
             let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions { nan_policy: policy, ..Default::default() }).unwrap();
-            let pass = codec.capture_pass(&[&column], 5, 0..9, &[5, 7, 8], &workspace(10000)).unwrap();
+            let marks = [volas_core::PhysicalRow(10), volas_core::PhysicalRow(12), volas_core::PhysicalRow(13)];
+            let pass = codec.prepare_capture(volas_compute::CaptureRequest {
+                input: volas_compute::IndicatorInput { columns: &[&column], origin: volas_core::PhysicalRow(5) },
+                rows: volas_core::PhysicalRow(5)..volas_core::PhysicalRow(14),
+                marks: &marks,
+                initial: None,
+            }).unwrap().capture(&workspace(10000)).unwrap();
             assert!(!pass.values.is_valid(4));
             assert_eq!(pass.values.is_valid(7), participates);
             if participates { assert!(pass.values.get_f64(7).is_nan()); }
             assert!(pass.values.is_valid(8));
-            for (_, words) in pass.points.iter() { codec.restore(words, &workspace(0)).unwrap(); }
+            for (_, st) in pass.marks.into_parts().0 {
+                let mut words = vec![0.0; st.word_len()];
+                codec.write_words(&st, &mut words).unwrap();
+                codec.restore(&words, &workspace(0)).unwrap();
+            }
         }
     }
 }

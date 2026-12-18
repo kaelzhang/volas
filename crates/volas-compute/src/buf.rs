@@ -23,6 +23,329 @@
 //! running the suite, and `cargo miri test` in CI, for three independent,
 //! luck-free guards against an unwritten slot.
 
+use volas_core::materialization::{AdmittedVec, AdmittedWorkspace, capacity_overflow, reservation_error};
+use volas_core::{Buffer, Column, Result, Validity, VolasError};
+use volas_numeric::{SpillBudget, window::WideWindowError};
+
+/// Allocate a `VecDeque<T>` with exact admitted capacity and its paired [`AllocationOwner`].
+pub(crate) fn alloc_deque<T>(
+    count: usize,
+    workspace: &AdmittedWorkspace,
+) -> Result<(std::collections::VecDeque<T>, volas_core::materialization::AllocationOwner)> {
+    let exact_bytes = std::alloc::Layout::array::<T>(count)
+        .map_err(|_| capacity_overflow("window entries"))?
+        .size() as u128;
+    let reservation = workspace.reserve(count, exact_bytes)?;
+    let mut deque = std::collections::VecDeque::new();
+    deque
+        .try_reserve_exact(count)
+        .map_err(|_| reservation_error(count, "window entries"))?;
+    let actual = std::alloc::Layout::array::<T>(deque.capacity())
+        .map_err(|_| capacity_overflow("window entries"))?
+        .size() as u128;
+    let owner = reservation.into_owner(actual)?;
+    Ok((deque, owner))
+}
+
+/// Allocate an `AdmittedVec<f64>` of `len` elements filled with `fill`.
+#[inline]
+pub(crate) fn alloc_filled(
+    workspace: &AdmittedWorkspace,
+    len: usize,
+    fill: f64,
+) -> Result<AdmittedVec<f64>> {
+    let mut values = workspace.vec(len)?;
+    for _ in 0..len {
+        values.try_push(fill, workspace)?;
+    }
+    Ok(values)
+}
+
+/// Allocate a `Vec<f64>` of `len` elements filled with `fill`, keeping its owner paired.
+#[inline]
+pub(crate) fn alloc_filled_vec(
+    workspace: &AdmittedWorkspace,
+    len: usize,
+    fill: f64,
+) -> Result<(Vec<f64>, volas_core::materialization::AllocationOwner)> {
+    Ok(alloc_filled(workspace, len, fill)?.into_parts())
+}
+
+/// Admit and construct `N` compact `SlidingWideSum` rings under `spill`.
+pub(crate) fn admit_wide_rings<'a, const N: usize>(
+    period: usize,
+    spill: &'a SpillBudget,
+    workspace: &AdmittedWorkspace,
+    role: &'static str,
+) -> Result<[volas_numeric::window::SlidingWideSum<'a>; N]> {
+    crate::params::validate_period(period)?;
+    if period as u64 > volas_core::numeric::F64_EXACT_INT {
+        return Err(VolasError::Value(format!("invalid {role} window")));
+    }
+    let per_ring = volas_numeric::window::SlidingWideSum::compact_storage(period)
+        .ok_or_else(|| capacity_overflow(role))?;
+    let mut rings: [Option<volas_numeric::window::SlidingWideSum<'a>>; N] = [const { None }; N];
+    for ring in &mut rings {
+        let next = volas_numeric::window::SlidingWideSum::try_new(period, per_ring, spill)
+            .map_err(|err| wide_window_error(workspace, role, err))?;
+        *ring = Some(next);
+    }
+    Ok(rings.map(|ring| ring.expect("initialized ring")))
+}
+
+pub(crate) static INLINE_SPILL: SpillBudget = SpillBudget::new(0);
+
+/// Lazily attach a workspace-backed spill budget on first wide recovery.
+pub(crate) fn lazy_spill<'a>(
+    slot: &'a std::cell::OnceCell<Result<SpillBudget>>,
+    workspace: &AdmittedWorkspace,
+) -> Result<&'a SpillBudget> {
+    slot.get_or_init(|| workspace.admit_wide_spill())
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Map a [`WideWindowError`] failure to a [`VolasError`], reporting the
+/// workspace's real parent budget cap and cap source on spill exhaustion.
+#[cold]
+#[inline(never)]
+pub(crate) fn wide_window_error(
+    workspace: &AdmittedWorkspace,
+    role: &str,
+    err: WideWindowError,
+) -> VolasError {
+    match err {
+        WideWindowError::Memory => workspace.over_budget_for_spill(role),
+        WideWindowError::Invalid => VolasError::Value(format!("invalid {role} window")),
+        WideWindowError::Capacity => capacity_overflow(role),
+        WideWindowError::Allocation(count) => reservation_error(count, role),
+    }
+}
+
+/// Funded validity bitmap builder backed by `AdmittedVec<u64>`, allocated
+/// lazily only when a missing row appears after a valid row.
+pub(crate) struct AdmittedValidity<'a> {
+    workspace: &'a AdmittedWorkspace,
+    total_len: usize,
+    words: Option<AdmittedVec<u64>>,
+    len: usize,
+    prefix_missing: usize,
+    saw_valid: bool,
+    error: Option<VolasError>,
+}
+
+impl<'a> AdmittedValidity<'a> {
+    pub(crate) fn new(len: usize, workspace: &'a AdmittedWorkspace) -> Result<Self> {
+        Ok(Self {
+            workspace,
+            total_len: len,
+            words: None,
+            len: 0,
+            prefix_missing: 0,
+            saw_valid: false,
+            error: None,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, valid: bool) {
+        if self.error.is_some() {
+            return;
+        }
+        let idx = self.len;
+        if let Some(words) = &mut self.words {
+            if valid {
+                words.as_mut_slice()[idx / 64] |= 1u64 << (idx % 64);
+            }
+            self.len = idx + 1;
+            return;
+        }
+        if valid {
+            self.saw_valid = true;
+            self.len = idx + 1;
+        } else if !self.saw_valid {
+            self.prefix_missing += 1;
+            self.len = idx + 1;
+        } else {
+            let word_count = self.total_len.max(idx + 1).div_ceil(64);
+            let mut words = match self.workspace.vec(word_count) {
+                Ok(words) => words,
+                Err(err) => {
+                    self.error = Some(err);
+                    return;
+                }
+            };
+            for _ in 0..word_count {
+                if let Err(err) = words.try_push(0, self.workspace) {
+                    self.error = Some(err);
+                    return;
+                }
+            }
+            let slice = words.as_mut_slice();
+            for row in self.prefix_missing..idx {
+                slice[row / 64] |= 1u64 << (row % 64);
+            }
+            self.words = Some(words);
+            self.len = idx + 1;
+        }
+    }
+
+    pub(crate) fn finish(self, workspace: &AdmittedWorkspace) -> Result<Validity> {
+        if let Some(err) = self.error {
+            return Err(err);
+        }
+        match self.words {
+            None if self.prefix_missing == 0 => Ok(Validity::dense()),
+            None => Ok(Validity::missing_prefix(self.len, self.prefix_missing)),
+            Some(words) => Validity::from_admitted_words(words, self.len, workspace),
+        }
+    }
+}
+
+pub(crate) fn missing_prefix_validity(
+    len: usize,
+    missing: usize,
+    _workspace: &AdmittedWorkspace,
+) -> Result<Validity> {
+    Ok(Validity::missing_prefix(len, missing))
+}
+
+pub(crate) fn f64_column_from_admitted(
+    values: AdmittedVec<f64>,
+    validity: Validity,
+    workspace: &AdmittedWorkspace,
+) -> Result<Column> {
+    let buffer = Buffer::from_admitted(values, workspace)?;
+    Column::from_f64_buffer(buffer, validity)
+}
+
+pub(crate) fn bool_column_from_admitted(
+    values: AdmittedVec<bool>,
+    validity: Validity,
+    workspace: &AdmittedWorkspace,
+) -> Result<Column> {
+    let buffer = Buffer::from_admitted(values, workspace)?;
+    Column::from_bool_buffer(buffer, validity)
+}
+
+/// Contiguous f64 slice either borrowed from a column or materialized into an admitted buffer.
+pub(crate) enum ContiguousSlice<'a> {
+    Borrowed(&'a [f64]),
+    Owned(AdmittedVec<f64>),
+}
+
+impl std::ops::Deref for ContiguousSlice<'_> {
+    type Target = [f64];
+
+    #[inline]
+    fn deref(&self) -> &[f64] {
+        match self {
+            Self::Borrowed(slice) => slice,
+            Self::Owned(vec) => vec.as_slice(),
+        }
+    }
+}
+
+pub(crate) fn contiguous_input<'a>(
+    input: &'a Column,
+    workspace: &AdmittedWorkspace,
+) -> Result<ContiguousSlice<'a>> {
+    if let Some(data) = input.as_f64() {
+        return Ok(ContiguousSlice::Borrowed(data));
+    }
+    let mut data = workspace.vec(input.len())?;
+    for row in 0..input.len() {
+        data.try_push(input.get_f64(row), workspace)?;
+    }
+    Ok(ContiguousSlice::Owned(data))
+}
+
+fn stage_into<'a>(
+    inputs: &[&'a Column],
+    staged: &mut [ContiguousSlice<'a>],
+    workspace: &AdmittedWorkspace,
+) -> Result<()> {
+    for (destination, input) in staged.iter_mut().zip(inputs) {
+        *destination = contiguous_input(input, workspace)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_contiguous_inputs<'a, const N: usize>(
+    inputs: [&'a Column; N],
+    workspace: &AdmittedWorkspace,
+) -> Result<[ContiguousSlice<'a>; N]> {
+    let mut staged: [ContiguousSlice<'a>; N] =
+        std::array::from_fn(|_| ContiguousSlice::Borrowed(&[]));
+    stage_into(&inputs, &mut staged, workspace)?;
+    Ok(staged)
+}
+
+pub(crate) fn stage_contiguous_slice<'a>(
+    inputs: &[&'a Column],
+    workspace: &AdmittedWorkspace,
+) -> Result<[ContiguousSlice<'a>; 8]> {
+    let mut staged: [ContiguousSlice<'a>; 8] =
+        std::array::from_fn(|_| ContiguousSlice::Borrowed(&[]));
+    stage_into(inputs, &mut staged, workspace)?;
+    Ok(staged)
+}
+
+/// Copy a plain `Vec<f64>` produced by a raw kernel into a budget-admitted vector.
+pub(crate) fn admit_f64_vec(
+    values: Vec<f64>,
+    workspace: &AdmittedWorkspace,
+) -> Result<AdmittedVec<f64>> {
+    let mut out = workspace.vec(values.len())?;
+    out.try_extend_from_slice(&values, workspace)?;
+    Ok(out)
+}
+
+/// Publish a contiguous batch kernel whose result is allocated in `AdmittedVec<f64>`.
+pub(crate) fn dense_batch_output(
+    rows: usize,
+    lookback: usize,
+    budget: &mut volas_core::MemoryBudget,
+    calculate: impl FnOnce(&AdmittedWorkspace) -> Result<AdmittedVec<f64>>,
+) -> Result<Column> {
+    try_dense_batch_output(rows, lookback, budget, |workspace| {
+        calculate(workspace).map(Some)
+    })
+    .map(|column| column.expect("the batch calculation provides its output"))
+}
+
+/// Release the output reservation if a value-only kernel needs recovery.
+pub(crate) fn try_dense_batch_output(
+    rows: usize,
+    lookback: usize,
+    budget: &mut volas_core::MemoryBudget,
+    calculate: impl FnOnce(&AdmittedWorkspace) -> Result<Option<AdmittedVec<f64>>>,
+) -> Result<Option<Column>> {
+    let scope = budget.scope();
+    let workspace = scope.workspace("contiguous indicator column bytes");
+    let missing = lookback.min(rows);
+    let mut values = if rows <= lookback {
+        let mut v = workspace.vec(rows)?;
+        for _ in 0..rows {
+            v.try_push(0.0, &workspace)?;
+        }
+        v
+    } else {
+        let Some(values) = calculate(&workspace)? else {
+            return Ok(None);
+        };
+        if values.len() != rows {
+            return Err(VolasError::Value("incomplete contiguous indicator output".into()));
+        }
+        values
+    };
+    values.as_mut_slice()[..missing].fill(0.0);
+    let validity = missing_prefix_validity(rows, missing, &workspace)?;
+    let column = f64_column_from_admitted(values, validity, &workspace)?;
+    scope.commit();
+    Ok(Some(column))
+}
+
 /// A NaN with a recognisable payload — never a legitimate indicator value (warm-up
 /// is the canonical `f64::NAN`, `0x7ff8_0000_0000_0000`; outputs are finite or that
 /// NaN), so a surviving poison slot is unambiguously an unwritten one.

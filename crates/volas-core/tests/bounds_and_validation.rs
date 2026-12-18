@@ -447,22 +447,22 @@ fn impossible_capacity_and_actual_reservation_refusals_are_distinct() {
         Err(VolasError::Overflow(message)) if message.contains("matrix cells")
     ));
 
-    let mut workspace = StateWorkspace::admit("state cells", 0, 8, &mut MemoryBudget::host_default()).unwrap();
-    let mut reservation = workspace.claim(1, 8).unwrap();
+    let host = MemoryBudget::host_default();
+    let ws = host.workspace("state cells");
     assert!(matches!(
-        reservation.alloc_vec::<u64>(isize::MAX as usize / size_of::<u64>() + 1),
+        ws.vec::<u64>(isize::MAX as usize / size_of::<u64>() + 1),
         Err(VolasError::Overflow(message)) if message.contains("state cells")
     ));
     let (result, fired) = allocation::refuse_next_layout(size_of::<u64>(), align_of::<u64>(), || {
-        reservation.alloc_vec::<u64>(1)
+        ws.vec::<u64>(1)
     });
     assert!(fired);
-    assert!(matches!(result, Err(VolasError::Memory(message)) if message == "cannot reserve 1 state cells"));
-    assert_eq!(reservation.alloc_vec::<u64>(1).unwrap().capacity(), 1);
+    assert!(matches!(result, Err(VolasError::Memory(message)) if message.message == "cannot reserve 1 state cells"));
+    assert_eq!(ws.vec::<u64>(1).unwrap().capacity(), 1);
 
     let mut budget = MemoryBudget::with_cap(Some(7));
     let refusal = StateWorkspace::admit("state cells", 0, 8, &mut budget);
-    assert!(matches!(refusal, Err(VolasError::Memory(message)) if message.contains("memory budget")));
+    assert!(matches!(refusal, Err(VolasError::Memory(message)) if message.message.contains("memory budget")));
     assert_eq!(budget.committed(), 0);
 }
 
@@ -484,24 +484,44 @@ fn datetime_index_slicing_labels_refuse_budget_and_allocator_separately() {
     let mut short = MemoryBudget::with_cap(Some(15));
     assert!(matches!(
         index.try_slice_in_budget(1, 3, &mut short),
-        Err(VolasError::Memory(message)) if message.contains("2 datetime index labels") && message.contains("memory budget"),
+        Err(VolasError::Memory(message)) if message.message.contains("2 datetime index labels") && message.message.contains("memory budget"),
     ));
     assert_eq!(short.committed(), 0);
-    let mut exact = MemoryBudget::with_cap(Some(16 + volas_core::BUFFER_OWNER_BYTES as u64));
+    let mut probe = MemoryBudget::host_default();
+    let probe_sliced = index.try_slice_in_budget(1, 3, &mut probe).unwrap();
+    let exact_bytes = probe.report().peak_committed_bytes;
+    assert_eq!(probe.report().committed_bytes, exact_bytes);
+    assert!(exact_bytes >= 16);
+    drop(probe_sliced);
+    let mut probe_three = MemoryBudget::host_default();
+    let probe_three_sliced = index.try_slice_in_budget(0, 3, &mut probe_three).unwrap();
+    assert_eq!(
+        probe_three.report().peak_committed_bytes - exact_bytes,
+        size_of::<i64>() as u128
+    );
+    drop(probe_three_sliced);
+    let mut one_short = MemoryBudget::with_cap(Some(exact_bytes as u64 - 1));
+    assert!(matches!(
+        index.try_slice_in_budget(1, 3, &mut one_short),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(one_short.report().committed_bytes, 0);
+    let mut exact = MemoryBudget::with_cap(Some(exact_bytes as u64));
     let (error, fired) = allocation::refuse_next_layout(16, align_of::<i64>(), || {
         index.try_slice_in_budget(1, 3, &mut exact)
     });
     assert!(fired);
-    assert!(matches!(error, Err(VolasError::Memory(message)) if message == "cannot reserve 2 datetime index labels"));
+    assert!(matches!(error, Err(VolasError::Memory(message)) if message.message == "cannot reserve 2 datetime index labels"));
     assert_eq!(exact.committed(), 0);
     let sliced = index.try_slice_in_budget(1, 3, &mut exact).unwrap();
     assert_eq!(sliced.to_i64_labels().unwrap(), [20, 30]);
-    assert_eq!(exact.committed(), 16 + volas_core::BUFFER_OWNER_BYTES);
+    assert_eq!(exact.report().committed_bytes, exact_bytes);
 }
 
 fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
     let budget = volas_core::MemoryBudget::host_default();
-    Ok(volas_core::datetime::Strptime::new_in_budget(format, &budget)?
+    let ws = budget.workspace("strptime");
+    Ok(volas_core::datetime::Strptime::new_in_budget(format, &ws)?
         .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget)?
         .expect("strict explicit parse yields an instant"))
 }

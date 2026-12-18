@@ -15,10 +15,10 @@ pub(crate) fn psy_with_workspace(
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let up = missing::map_terms_in(
-        close.len(), 1, complete, workspace, 0,
+        close.len(), 1, complete, workspace,
         |i| [close[i], close[i - 1]], |_, [c, p]| psy_value(c, p),
     )?;
-    let mut out = kernels::sma_pass(&up, n, workspace)?;
+    let mut out = kernels::sma_pass(up.as_slice(), n, workspace)?;
     for x in &mut out { *x *= 100.0; }
     Ok(out)
 }
@@ -39,18 +39,17 @@ pub fn cmf_pass(
     if !crate::missing::same_len(&[high, low, close, volume]) { return Ok(Vec::new()); }
     let bars = [high, low, close, volume];
     let rows = close.len();
-    let mut flow = workspace.alloc_vec::<f64>(rows, 0)?;
-    let flow_bytes = flow.capacity() as u128 * 8;
+    let (mut flow, flow_owner) = workspace.vec::<f64>(rows)?.into_parts();
     let term_scratch = std::cell::OnceCell::new();
-    let term_budget = || crate::admission::lazy_sum_recovery(&term_scratch, rows, workspace, flow_bytes);
+    let term_budget = || crate::buf::lazy_spill(&term_scratch, workspace);
     for row in 0..rows {
         flow.push(mfv_in(bars.map(|column| column[row]), workspace, term_budget)?);
     }
     let (sum_vol, volume_finite) = super::sum_pass_with_finiteness(volume, n, workspace)?;
-    let volume_bytes = sum_vol.capacity() as u128 * 8;
     let (mut sum_mfv, flow_finite) = super::sum_pass_with_finiteness(&flow, n, workspace)?;
     drop(flow);
-    let live = sum_mfv.capacity() as u128 * 8 + volume_bytes;
+    drop(flow_owner);
+    let spill = workspace.admit_wide_spill()?;
     let mut wide = None;
     let mut horizon = 0;
     for (i, (flow, vol)) in sum_mfv.iter_mut().zip(sum_vol).enumerate() {
@@ -60,7 +59,7 @@ pub fn cmf_pass(
             || (!volume_finite && vol.is_infinite())
             || (!flow_finite && flow.is_infinite()))
         {
-            cmf_wide(bars, n, i, value, &mut wide, workspace, live)?
+            cmf_wide(bars, n, i, value, &mut wide, &spill, workspace)?
         } else {
             value
         };
@@ -68,15 +67,8 @@ pub fn cmf_pass(
     Ok(sum_mfv)
 }
 
-/// Money-flow terms, volume sums and the flow sums reused as the output.
-pub fn cmf_workset(rows: usize) -> crate::raw::KernelWorkset {
-    crate::raw::KernelWorkset::with_scratch::<f64>(rows, rows.saturating_mul(2))
-}
-
 #[inline]
 fn cmf_recovery_horizon(bar: [f64; 4], n: usize, previous: usize) -> usize {
-    #[cfg(all(test, volas_test_work))]
-    volas_numeric::exact::work::count_statistic_work(1);
     if super::volume::money_flow_needs_recovery(bar) {
         n
     } else {
@@ -86,30 +78,32 @@ fn cmf_recovery_horizon(bar: [f64; 4], n: usize, previous: usize) -> usize {
 
 #[cold]
 #[inline(never)]
-fn cmf_wide(
+fn cmf_wide<'a>(
     [high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: f64,
-    wide: &mut Option<(volas_numeric::window::SlidingQuotientSum<false>, SlidingWideSum)>,
-    workspace: &volas_core::materialization::AdmittedWorkspace, live: u128,
+    wide: &mut Option<(volas_numeric::window::SlidingQuotientSum<false>, SlidingWideSum<'a>)>,
+    spill: &'a volas_numeric::SpillBudget,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<f64> {
-    cmf_wide_at(|row| [high[row], low[row], close[row], volume[row]], n, i, value, wide, workspace, live)
+    cmf_wide_at(|row| [high[row], low[row], close[row], volume[row]], n, i, value, wide, spill, workspace)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cmf_wide_at(
+fn cmf_wide_at<'a>(
     bar: impl Fn(usize) -> [f64; 4], n: usize, i: usize, value: f64,
-    wide: &mut Option<(volas_numeric::window::SlidingQuotientSum<false>, SlidingWideSum)>,
-    workspace: &volas_core::materialization::AdmittedWorkspace, live: u128,
+    wide: &mut Option<(volas_numeric::window::SlidingQuotientSum<false>, SlidingWideSum<'a>)>,
+    spill: &'a volas_numeric::SpillBudget,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<f64> {
-    use crate::admission::admit_wide_rings;
+    use crate::buf::admit_wide_rings;
     use volas_numeric::window::SlidingQuotientSum;
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::Wide;
 
-    let failure = |_| crate::admission::spill_error(workspace, "money flow recovery");
+    let failure = |_| workspace.over_budget_for_spill("money flow recovery");
     if wide.is_none() {
-        let ([ring], _bytes) = admit_wide_rings::<1>(n, workspace, live, "money flow recovery")?;
-        let spill = workspace.admit_wide_spill()?;
-        *wide = Some((SlidingQuotientSum::new(n, spill), ring));
+        let [ring] = admit_wide_rings::<1>(n, spill, workspace, "money flow recovery")?;
+        let q_spill = workspace.admit_wide_spill()?;
+        *wide = Some((SlidingQuotientSum::new(n, q_spill), ring));
     }
     let (flow, total_volume) = wide.as_mut().expect("admitted recovery workspaces");
     flow.try_step_in(i, |j, budget| {
@@ -126,7 +120,7 @@ fn cmf_wide_at(
         Ok(Some(term))
     }).map_err(failure)?;
     total_volume.try_step(i, |j| Wide::of(bar(j)[3]))
-        .map_err(|err| crate::admission::wide_window_error(workspace, "money flow recovery", err))?;
+        .map_err(|err| crate::buf::wide_window_error(workspace, "money flow recovery", err))?;
     if !total_volume.total().is_finite() { return Ok(value); }
     let divisor = total_volume.finite_expansion().expect("compact input domain");
     Ok(flow.try_divided_by_in(divisor).map_err(failure)?.unwrap_or(value))
@@ -150,14 +144,20 @@ pub fn kst_pass_with(
     let rows = close.len();
     let slide = Slide::<1>::at(0);
     let mut previous = [0.0; KST_STATE_WORDS];
+    let mut next = [0.0; KST_STATE_WORDS];
     for stage in previous.chunks_exact_mut(kernels::SMA_STATE) { slide.write_state(stage); }
-    crate::raw::working_set::try_row_pass(rows, workspace, &mut previous, &mut [0.0; KST_STATE_WORDS], 0, |row, prev, next, live| {
-        if complete {
-            kst_step_at::<true>(|j| close[j], row, prev, next, workspace, live)
+    let (mut out, _out_owner) = workspace.vec(rows)?.into_parts();
+    for row in 0..rows {
+        let value = if complete {
+            kst_step_at::<true>(|j| close[j], row, &previous, &mut next, workspace, 0)?
         } else {
-            kst_step_at::<false>(|j| close[j], row, prev, next, workspace, live)
+            kst_step_at::<false>(|j| close[j], row, &previous, &mut next, workspace, 0)?
         }
-    })
+        .unwrap_or(f64::NAN);
+        out.push(value);
+        previous.copy_from_slice(&next);
+    }
+    Ok(out)
 }
 
 #[inline(always)]
@@ -241,15 +241,13 @@ fn mfv_in<'a>(
     workspace: &volas_core::materialization::AdmittedWorkspace,
     budget: impl FnOnce() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
 ) -> volas_core::Result<f64> {
-    #[cfg(all(test, volas_test_work))]
-    volas_numeric::exact::work::count_statistic_work(1);
     super::volume::money_flow_volume_in(bar, workspace, budget)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmf_step_at(
     bar: impl Fn(usize) -> [f64; 4], n: usize, row: usize,
-    state: &[f64], next: &mut [f64], workspace: &volas_core::materialization::AdmittedWorkspace, resident: u128,
+    state: &[f64], next: &mut [f64], workspace: &volas_core::materialization::AdmittedWorkspace, _resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     const S: usize = super::SUM_STATE;
     if n == 0 || row == usize::MAX || state.len() != CMF_STATE_WORDS || next.len() != CMF_STATE_WORDS {
@@ -265,21 +263,14 @@ pub(crate) fn cmf_step_at(
     let quote_fifo = || -> volas_core::Result<()> {
         let ring = SlidingWideSum::compact_storage(n)
             .ok_or_else(|| volas_core::materialization::capacity_overflow("money flow recovery"))?;
-        workspace.check(n, resident.saturating_add(ring as u128))?;
+        let _probe = workspace.reserve(n, ring as u128)?;
         Ok(())
     };
     if full.is_some() && horizon != 0 { quote_fifo()?; }
-    let volume = |j| {
-        #[cfg(all(test, volas_test_work))]
-        volas_numeric::exact::work::count_statistic_work(1);
-        bar(j)[3]
-    };
+    let volume = |j| bar(j)[3];
     let scratch = std::cell::OnceCell::new();
     let Some(vol) = super::math_ops::try_sum_row_with_terms(
         n, row, |j| Ok(volume(j)), &state[S..2 * S], n_vol, workspace, || {
-            // The staged sum may need an exact re-sum before it can report
-            // overflow. If the FIFO cannot fit, decide that prerequisite with
-            // a fixed-size sum of the same finite terms.
             if let (Some(end), Err(refusal)) = (full, quote_fifo()) {
                 let mut total = volas_numeric::exact::SliceSum::default();
                 let all_finite = (end - n..end).map(volume).all(|value| {
@@ -289,11 +280,11 @@ pub(crate) fn cmf_step_at(
                 });
                 if all_finite && total.total().is_infinite() { return Err(refusal); }
             }
-            crate::admission::lazy_sum_recovery(&scratch, n, workspace, resident)
+            crate::buf::lazy_spill(&scratch, workspace)
         },
     )? else { return Ok(None); };
     if vol.is_infinite() { quote_fifo()?; }
-    let budget = || crate::admission::lazy_sum_recovery(&scratch, n, workspace, resident);
+    let budget = || crate::buf::lazy_spill(&scratch, workspace);
     let Some(flow) = super::math_ops::try_sum_row_with_terms(
         n, row, |j| mfv_in(bar(j), workspace, budget), &state[..S], n_mfv, workspace, budget,
     )? else { return Ok(None); };
@@ -301,7 +292,13 @@ pub(crate) fn cmf_step_at(
     staged[2 * S] = horizon as f64;
     let recover = full.is_some() && (flow.is_infinite() || vol.is_infinite() || horizon != 0);
     drop(scratch);
-    let value = if recover { cmf_wide_at(bar, n, row, value, &mut None, workspace, resident)? } else { value };
+    let value = if recover {
+        let spill = workspace.admit_wide_spill()?;
+        let mut wide = None;
+        cmf_wide_at(bar, n, row, value, &mut wide, &spill, workspace)?
+    } else {
+        value
+    };
     next.copy_from_slice(&staged);
     Ok(Some(value))
 }
@@ -314,13 +311,13 @@ pub const KST_STATE_WORDS: usize = 4 * kernels::SMA_STATE;
 
 pub(crate) fn kst_step_at<const COMPLETE: bool>(
     close: impl Fn(usize) -> f64, row: usize, state: &[f64], next: &mut [f64],
-    workspace: &volas_core::materialization::AdmittedWorkspace, resident: u128,
+    workspace: &volas_core::materialization::AdmittedWorkspace, _resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     const S: usize = kernels::SMA_STATE;
     if state.len() != KST_STATE_WORDS || next.len() != KST_STATE_WORDS { return Ok(None); }
     let spill = std::cell::OnceCell::new();
     let get_spill = || -> volas_core::Result<&volas_numeric::SpillBudget> {
-        crate::admission::lazy_sum_recovery(&spill, row + 1, workspace, resident)
+        crate::buf::lazy_spill(&spill, workspace)
     };
     let mut staged = [0.0; KST_STATE_WORDS];
     let mut legs = [0.0; 4];
@@ -329,7 +326,7 @@ pub(crate) fn kst_step_at<const COMPLETE: bool>(
         let term = |j| kst_term::<COMPLETE>(&close, roc, j);
         let budget = get_spill()?;
         let Some(leg) = kernels::sma_step(sma, row, term, &state[range.clone()], &mut staged[range], budget)
-            .map_err(|_| crate::admission::spill_error(workspace, "KST recovery"))?
+            .map_err(|_| workspace.over_budget_for_spill("KST recovery"))?
         else {
             return Ok(None);
         };
@@ -341,7 +338,7 @@ pub(crate) fn kst_step_at<const COMPLETE: bool>(
     } else {
         let budget = get_spill()?;
         kst_value_wide(close, row, legs, budget)
-            .map_err(|_| crate::admission::spill_error(workspace, "KST recovery"))?
+            .map_err(|_| workspace.over_budget_for_spill("KST recovery"))?
     };
     next.copy_from_slice(&staged);
     Ok(Some(value))
@@ -371,7 +368,7 @@ pub(crate) fn cmf_checkpoint(
             if v == 0.0 { return Some([if location.is_negative() { -v } else { v }]); }
             let mut range = WideSum::of(h);
             range.add_f64(-l);
-            QuotientSum::try_project_weighted_ratio(&location, &range, Wide::of(v), &crate::admission::INLINE_SPILL).ok().map(|term| [term])
+            QuotientSum::try_project_weighted_ratio(&location, &range, Wide::of(v), &crate::buf::INLINE_SPILL).ok().map(|term| [term])
         })
         && state.scalar(2 * S, horizon as f64)
 }

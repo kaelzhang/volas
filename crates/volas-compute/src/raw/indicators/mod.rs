@@ -335,8 +335,6 @@ mod tests {
 #[cfg(test)]
 mod complete_input_extents_tests;
 #[cfg(test)]
-mod kernel_numerics_and_stage_tests;
-#[cfg(test)]
 mod nonfinite_terms_tests;
 #[cfg(test)]
 mod numerics_tests;

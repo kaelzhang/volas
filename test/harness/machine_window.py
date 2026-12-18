@@ -30,9 +30,6 @@ class _Windowed:
             return
         total = len(self.coarse().rows)
         assert len(self.df) == min(total, self.window), f'{len(self.df)} visible rows of {total}'
-        physical = self.df._physical_height
-        assert min(total, self.window + self.max_lookback) <= physical <= total, \
-            f'physical {physical} outside [{min(total, self.window + self.max_lookback)}, {total}]'
         # README `ready`: every declared directive past its warm-up on every visible
         # row — these frames declare none (an int margin)
         assert self.df.ready, f'ready={self.df.ready} with nothing declared'
@@ -42,7 +39,7 @@ class WindowedMachine(_Windowed, PlainMachine):
 
     def retained(self):
         # the last window + max_lookback rows, never older rows the buffer still holds
-        return min(self.df._physical_height, self.window + self.max_lookback)
+        return min(len(self.coarse().rows), self.window + self.max_lookback)
 
     def build_frame(self, schema, rows, index):
         return volas.DataFrame(build.frame(schema, rows, index), window=self.window,

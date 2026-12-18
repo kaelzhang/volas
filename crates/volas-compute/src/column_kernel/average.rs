@@ -7,9 +7,8 @@ use crate::missing::{KernelClock, KernelRow};
 use crate::raw::smoothing::SmoothingCodec;
 use crate::raw::smoothing::Stage;
 
-use super::{
-    contiguous_input, contiguous_input_bytes, dense_output, output, run,
-};
+use crate::buf::{admit_f64_vec, contiguous_input, dense_batch_output};
+use super::{output, run};
 use crate::missing::{is_dense_float, is_dense_within_band};
 
 #[derive(Clone, Copy)]
@@ -21,8 +20,8 @@ pub(crate) enum Average {
 pub(crate) fn smooth<const N: usize>(
     data: &Column, length: usize, average: Average, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    crate::resume::params::validate_period(length)?;
-    crate::resume::params::validate_period(N)?;
+    crate::params::validate_period(length)?;
+    crate::params::validate_period(N)?;
     let len = data.len();
     let fast_path = match average {
         Average::Initialized(_) => is_dense_float(data),
@@ -33,17 +32,14 @@ pub(crate) fn smooth<const N: usize>(
             Average::Initialized(_) => 0,
             _ => N.saturating_mul(length - 1),
         };
-        let scratch = len as u128 * size_of::<f64>() as u128 + contiguous_input_bytes(data);
-        return dense_output(len, lookback, scratch, budget, |workspace| {
-            let values = contiguous_input(data, workspace, 0)?;
-            let resident = match &values {
-                std::borrow::Cow::Borrowed(_) => 0,
-                std::borrow::Cow::Owned(buf) => buf.capacity() as u128 * size_of::<f64>() as u128,
+        return dense_batch_output(len, lookback, budget, |workspace| {
+            let values = contiguous_input(data, workspace)?;
+            let raw = match average {
+                Average::Initialized(init) => crate::raw::kernels::ewma_with_init_in(&values, length, init, workspace, 0)?,
+                _ => crate::raw::kernels::ema_cascade_in::<N>(&values, length, workspace, 0)?,
             };
-            match average {
-                Average::Initialized(init) => crate::raw::kernels::ewma_with_init_in(&values, length, init, workspace, resident),
-                _ => crate::raw::kernels::ema_cascade_in::<N>(&values, length, workspace, resident),
-            }
+            drop(values);
+            admit_f64_vec(raw, workspace)
         });
     }
     let initial = match average {

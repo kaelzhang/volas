@@ -26,7 +26,7 @@ pub struct ZoneRules {
     /// The widest setback of the wall clock a transition can make, in seconds: the
     /// spread of the zone's offsets.
     setback: i64,
-    charge: crate::buffer::StorageCharge,
+    charge: crate::materialization::StateLock<Option<crate::materialization::AllocationOwner>>,
 }
 
 impl fmt::Debug for ZoneRules {
@@ -73,12 +73,22 @@ impl ZoneRules {
         let reservation = scope.workspace("record timezone rules").reserve(1, peak)?;
         let mut rules = Self::compile(key.to_owned(), bytes.to_vec(), source.to_owned(), release.map(str::to_owned))?;
         let owner = reservation.publish_from_scope(scope, rules.storage_bytes())?;
-        rules.charge = crate::buffer::StorageCharge::owned(owner);
+        rules.charge = crate::materialization::StateLock::new(Some(owner));
         Ok(Arc::new(rules))
     }
 
     pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
-        self.charge.admit(scope, 1, self.storage_bytes(), "timezone rules")
+        let bytes = self.storage_bytes();
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut slot = self.charge.lock();
+        if let Some(owner) = slot.as_ref() {
+            return owner.admit_in(scope);
+        }
+        let reservation = scope.workspace("timezone rules").reserve(1, bytes)?;
+        *slot = Some(reservation.publish_from_scope(scope, bytes)?);
+        Ok(())
     }
 
     fn storage_bytes(&self) -> u128 {

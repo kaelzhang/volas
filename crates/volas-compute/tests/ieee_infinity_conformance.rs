@@ -247,16 +247,16 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
             let cols = build_inputs(&kernel, len, inf_rows);
             let refs: Vec<&Column> = cols.iter().collect();
             let mut budget = MemoryBudget::host_default();
-            let batch = codec.column(&refs, 0, &mut budget).unwrap();
+            let batch = codec.column(&refs, volas_core::PhysicalRow(0), &mut budget).unwrap();
 
             let ws = budget.workspace("ieee infinity conformance");
 
             if matches!(kernel, IndicatorKernel::TtmSqueeze { .. }) {
                 let cap = codec
                     .prepare_capture(CaptureRequest {
-                        input: IndicatorInput { columns: &refs, origin: 0 },
-                        rows: 0..len,
-                        marks: &[split],
+                        input: IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) },
+                        rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(len),
+                        marks: &[volas_core::PhysicalRow(split)],
                         initial: None,
                     })
                     .unwrap()
@@ -265,14 +265,16 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
                 assert_eq!(cap.values.len(), batch.len());
                 let mut st = cap.marks.as_slice()[0].1.fork(&ws).unwrap();
                 assert_eq!(
-                    codec.step(&mut st, IndicatorInput { columns: &refs, origin: 0 }, split, &ws).unwrap(),
+                    codec.step(&mut st, IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(split), &ws).unwrap(),
                     IndicatorStep::ReplayRequired
                 );
                 continue;
             }
 
-            let pass = codec.capture_pass(&refs, 0, 0..split, &[], &ws).unwrap();
-            let mut state = codec.restore(&pass.after, &ws).unwrap();
+            let captured = codec.capture(&refs, 0, 0..split, &ws).unwrap();
+            let mut words = vec![0.0; captured.word_len()];
+            codec.write_words(&captured, &mut words).unwrap();
+            let mut state = codec.restore(&words, &ws).unwrap();
 
             for i in split..len {
                 let row_vals: Vec<Option<f64>> = cols.iter().map(|c| Some(c.get_f64(i))).collect();

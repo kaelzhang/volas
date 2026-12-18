@@ -1,10 +1,11 @@
 //! Volatility warm-up and bound activity words.
 
+use volas_core::materialization::AdmittedVec;
 use super::{AdmittedWorkspace, IndicatorCursor, Result, VolatilityCodec, Words,
     capacity_error, invalid_state, read_integer, read_u32, write_integer};
 
 pub(super) struct VolatilityActivity {
-    seed: Vec<[f64; 3]>,
+    seed: Option<AdmittedVec<[f64; 3]>>,
     live: Option<crate::raw::indicators::VolatilityState>,
     poisoned: bool,
     pub(super) seen: usize,
@@ -18,11 +19,12 @@ enum VolatilityStep {
 
 impl VolatilityActivity {
     pub(super) fn copy_from(&mut self, src: &Self) -> bool {
-        if self.seed.capacity() < src.seed.len() {
+        let src_slice = src.seed.as_ref().map_or(&[][..], AdmittedVec::as_slice);
+        if src_slice.is_empty() {
+            self.seed = None;
+        } else {
             return false;
         }
-        self.seed.clear();
-        self.seed.extend_from_slice(&src.seed);
         self.live = src.live;
         self.poisoned = src.poisoned;
         self.seen = src.seen;
@@ -37,9 +39,8 @@ impl VolatilityActivity {
         live: Option<crate::raw::indicators::VolatilityState>,
         values: [f64; 3],
         elapsed: usize,
-        prior: impl Fn(usize, &mut Vec<f64>),
+        prior: &[ [f64; 3] ],
         workspace: &AdmittedWorkspace,
-        resident: u128,
     ) -> Result<VolatilityStep> {
         let minimum = codec.seed_rows();
         let next_seen = seen.saturating_add(1).min(minimum);
@@ -81,7 +82,7 @@ impl VolatilityActivity {
                 output,
             });
         }
-        let seeded = Self::seed(codec, values, prior, workspace, resident)?;
+        let seeded = Self::seed(codec, values, prior, workspace)?;
         let output = seeded.map_or(f64::NAN, |state| codec.project(state, values[2]));
         let live = seeded.filter(|state| !carry_nan && (codec.is_memoryless_tr() || !state.is_poisoned()));
         Ok(VolatilityStep::Bound { seen: next_seen, live, output })
@@ -106,14 +107,15 @@ impl VolatilityActivity {
     }
 
     pub(super) fn new(codec: VolatilityCodec, rows: usize, workspace: &AdmittedWorkspace) -> Result<Self> {
-        let seed = workspace.alloc_vec(rows.min(codec.seed_rows() - 1), 0)?;
+        let cap = rows.min(codec.seed_rows() - 1);
+        let seed = if cap > 0 { Some(workspace.vec(cap)?) } else { None };
         Ok(Self { seed, live: None, poisoned: false, seen: 0 })
     }
 
     pub(super) fn advance(&mut self, codec: VolatilityCodec, values: [f64; 3], elapsed: usize,
         workspace: &AdmittedWorkspace,
     ) -> Result<Option<f64>> {
-        let resident = self.seed.capacity() as u128 * size_of::<[f64; 3]>() as u128;
+        let prior = self.seed.as_ref().map_or(&[][..], AdmittedVec::as_slice);
         let step = Self::step_transition(
             codec,
             self.seen,
@@ -121,27 +123,28 @@ impl VolatilityActivity {
             self.live,
             values,
             elapsed,
-            |slot, scratch| scratch.extend(self.seed.iter().map(|bar| bar[slot])),
+            prior,
             workspace,
-            resident,
         )?;
         match step {
             VolatilityStep::Poisoned { seen, output } => {
                 self.poisoned = true;
-                self.seed = Vec::new();
+                self.seed = None;
                 self.live = None;
                 self.seen = seen;
                 Ok(output)
             }
             VolatilityStep::Warmup { seen } => {
-                let old = if self.seed.len() == self.seed.capacity() { resident } else { 0 };
-                crate::admission::reserve_vec(&mut self.seed, 1, old, workspace)?;
-                self.seed.push(values);
+                let seed = match &mut self.seed {
+                    Some(seed) => seed,
+                    None => self.seed.insert(workspace.vec(1)?),
+                };
+                seed.try_push(values, workspace)?;
                 self.seen = seen;
                 Ok(None)
             }
             VolatilityStep::Bound { seen, live, output } => {
-                self.seed = Vec::new();
+                self.seed = None;
                 self.seen = seen;
                 self.live = live;
                 self.poisoned = live.is_none();
@@ -151,70 +154,21 @@ impl VolatilityActivity {
     }
 
     fn seed(
-        codec: VolatilityCodec, values: [f64; 3], prior: impl Fn(usize, &mut Vec<f64>),
-        workspace: &AdmittedWorkspace, resident: u128,
+        codec: VolatilityCodec, values: [f64; 3], prior: &[[f64; 3]],
+        workspace: &AdmittedWorkspace,
     ) -> Result<Option<crate::raw::indicators::VolatilityState>> {
         let rows = codec.seed_rows();
         let capacity = rows.checked_mul(3).ok_or_else(capacity_error)?;
-        let mut scratch = workspace.alloc_vec(capacity, resident)?;
+        let mut scratch = workspace.vec(capacity)?;
         for (slot, value) in values.into_iter().enumerate() {
-            prior(slot, &mut scratch);
-            scratch.push(value);
+            for bar in prior {
+                scratch.try_push(bar[slot], workspace)?;
+            }
+            scratch.try_push(value, workspace)?;
         }
-        let bars = std::array::from_fn(|slot| &scratch[slot * rows..(slot + 1) * rows]);
+        let slice = scratch.as_slice();
+        let bars = std::array::from_fn(|slot| &slice[slot * rows..(slot + 1) * rows]);
         Ok(codec.capture(bars))
-    }
-
-    pub(super) fn advance_words(codec: VolatilityCodec, current: &[f64], candidate: &mut [f64],
-        values: [f64; 3], elapsed: usize, workspace: &AdmittedWorkspace) -> Result<Option<f64>> {
-        workspace.check(1, 0)?;
-        let seen = read_integer(&current[1..3]).ok_or_else(invalid_state)?;
-        let width = codec.bound_words();
-        let live = if current[0] == 1.0 {
-            Some(codec.restore_typed(&current[3..3 + width]).ok_or_else(invalid_state)?)
-        } else {
-            None
-        };
-        let step = Self::step_transition(
-            codec,
-            seen,
-            current[0] == 2.0,
-            live,
-            values,
-            elapsed,
-            |slot, scratch| {
-                scratch.extend(current[3..3 + seen * 3].chunks_exact(3).map(|bar| bar[slot]));
-            },
-            workspace,
-            0,
-        )?;
-        match step {
-            VolatilityStep::Poisoned { seen: next_seen, output } => {
-                candidate.fill(0.0);
-                candidate[0] = 2.0;
-                write_integer(next_seen, &mut candidate[1..3]);
-                Ok(output)
-            }
-            VolatilityStep::Warmup { seen: next_seen } => {
-                candidate.fill(0.0);
-                candidate[..3 + seen * 3].copy_from_slice(&current[..3 + seen * 3]);
-                write_integer(next_seen, &mut candidate[1..3]);
-                candidate[3 + seen * 3..3 + next_seen * 3].copy_from_slice(&values);
-                Ok(None)
-            }
-            VolatilityStep::Bound { seen: next_seen, live: keep_live, output } => {
-                // Encode into a fixed local buffer before touching the candidate.
-                let mut words = [0.0; VolatilityCodec::MAX_BOUND_WORDS];
-                if let Some(live) = keep_live {
-                    codec.write_bound(live, &mut words[..width])?;
-                }
-                candidate.fill(0.0);
-                candidate[0] = if keep_live.is_some() { 1.0 } else { 2.0 };
-                write_integer(next_seen, &mut candidate[1..3]);
-                candidate[3..3 + width].copy_from_slice(&words[..width]);
-                Ok(Some(output))
-            }
-        }
     }
 
     pub(super) fn write(&self, codec: VolatilityCodec, words: &mut [f64]) {
@@ -223,8 +177,8 @@ impl VolatilityActivity {
         write_integer(self.seen, &mut words[1..3]);
         if let Some(live) = self.live {
             codec.write_bound(live, &mut words[3..3 + codec.bound_words()]).expect("bound activity");
-        } else {
-            for (row, dest) in self.seed.iter().zip(words[3..].chunks_exact_mut(3)) { dest.copy_from_slice(row); }
+        } else if let Some(seed) = &self.seed {
+            for (row, dest) in seed.as_slice().iter().zip(words[3..].chunks_exact_mut(3)) { dest.copy_from_slice(row); }
         }
     }
 
@@ -268,7 +222,13 @@ impl VolatilityActivity {
         let mut activity = Self::new(codec, rows, workspace)?;
         activity.seen = seen;
         match tag {
-            0 => activity.seed.extend((0..seen).map(|row| words.array::<3>(3 + 3 * row))),
+            0 => {
+                if let Some(seed) = &mut activity.seed {
+                    for row in 0..seen {
+                        seed.try_push(words.array::<3>(3 + 3 * row), workspace)?;
+                    }
+                }
+            }
             1 => activity.live = live,
             2 => activity.poisoned = true,
             _ => return Err(invalid_state()),

@@ -137,20 +137,11 @@ pub fn parse_freq_ns(spec: &str) -> Result<i64> {
     let f = spec.trim();
     let split = f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len());
     let (mult_s, unit_s) = f.split_at(split);
-    let unit_ns: i64 = match unit_s {
-        "D" | "d" => NS_PER_DAY,
-        "h" | "H" => 3_600 * NS_PER_SEC,
-        "min" | "T" | "m" => 60 * NS_PER_SEC,
-        "s" | "S" => NS_PER_SEC,
-        "ms" => EpochUnit::Milliseconds.scale() as i64,
-        "us" => EpochUnit::Microseconds.scale() as i64,
-        "ns" => EpochUnit::Nanoseconds.scale() as i64,
-        _ => {
-            return Err(VolasError::Value(format!(
-                "invalid frequency {spec:?} (use D/h/min/s/ms/us/ns with an optional multiple)"
-            )));
-        }
-    };
+    let unit_ns = units::freq_unit_ns(unit_s).ok_or_else(|| {
+        VolasError::Value(format!(
+            "invalid frequency {spec:?} (use D/h/min/s/ms/us/ns with an optional multiple)"
+        ))
+    })?;
     let mult: i64 = if mult_s.is_empty() {
         1
     } else {
@@ -645,8 +636,9 @@ pub fn month_name_ns(epoch_ns: i64, tz: &Tz) -> &'static str {
 /// format is a `Value` error, never a panic.
 pub fn strftime(ns: i64, tz: &Tz, fmt: &str) -> Result<String> {
     let budget = crate::MemoryBudget::host_default();
-    let formatter = Strftime::new_in_budget(fmt, &budget)?;
-    formatter.format_in_budget(ns, tz, &budget)
+    let ws = budget.workspace("strftime");
+    let formatter = Strftime::new_in_budget(fmt, &ws)?;
+    formatter.format_in_workspace(ns, tz, &ws)
 }
 
 #[cfg(test)]
@@ -688,7 +680,7 @@ mod tests {
 
     #[test]
     fn datetime64_batch_comparison_agrees_at_every_threshold_edge() {
-        use crate::column::CmpOp::*;
+        use crate::ops::CmpOp::*;
         let values = [NAT, NAT + 1, -2, -1, 0, 1, 2, i64::MAX];
         for (ns, unit, count) in [(0, "ns", 1), (-1, "ns", 2), (NAT + 1, "as", 1), (i64::MAX, "as", 1)] {
             let grid = Datetime64Comparison::new(ns, unit, count).unwrap();
@@ -716,7 +708,7 @@ mod tests {
 pub mod civil;
 mod format;
 pub use format::Strftime;
-pub use parse::Strptime;
+pub use parse::{DatetimeParseErrors, Strptime};
 mod parse;
 pub use civil::Civil;
 

@@ -35,7 +35,7 @@ fn assert_codec_resume_parity(name: &str, kernel: IndicatorKernel, inputs: &[&Co
     let options = IndicatorOptions::default();
     let codec = IndicatorCodec::new(kernel, options).expect("valid codec");
     let mut budget = MemoryBudget::with_cap(None);
-    let full = codec.column(inputs, 0, &mut budget).expect("full batch");
+    let full = codec.column(inputs, volas_core::PhysicalRow(0), &mut budget).expect("full batch");
 
     let workspace = budget.workspace("resume workspace");
 
@@ -215,7 +215,7 @@ fn check_codec_splits(name: &str, kernel: IndicatorKernel, inputs: &[&Column], o
     let options = IndicatorOptions::default();
     let codec = IndicatorCodec::new(kernel, options).expect(name);
     let mut budget = MemoryBudget::with_cap(None);
-    let full = codec.column(inputs, origin, &mut budget).expect(name);
+    let full = codec.column(inputs, volas_core::PhysicalRow(origin), &mut budget).expect(name);
 
     let ws = budget.workspace("window resume");
 
@@ -611,12 +611,13 @@ fn a_malformed_state_or_argument_declines() {
             codec.restore(&short, &budget.workspace("indicator checkpoint")).is_err(),
             "{name}: short decode"
         );
-        assert!(
-            codec
-                .advance_scalar_words(&short, &mut big[..1], 5, &vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
-                .is_err(),
-            "{name}: short advance_words"
-        );
+        let mut state_err = codec.restore(&short, &ws).and_then(|mut s| {
+            let out = codec.advance_row(&mut s, 5, &vals, Clock::Observations, &ws)?;
+            codec.write_words(&s, &mut big[..1])?;
+            Ok(out)
+        });
+        assert!(state_err.is_err(), "{name}: short advance_words");
+        let _ = &mut state_err;
         assert_eq!(big[0], 42.0, "{name}: candidate untouched");
     }
 
@@ -627,7 +628,7 @@ fn a_malformed_state_or_argument_declines() {
         options,
     )
     .expect("hma1");
-    let full = hma1.column(&[&identity], 0, &mut budget).expect("hma1 col");
+    let full = hma1.column(&[&identity], volas_core::PhysicalRow(0), &mut budget).expect("hma1 col");
     assert_eq!(full.get_f64(0).to_bits(), (-0.0_f64).to_bits());
     assert_eq!(full.get_f64(1), f64::INFINITY);
     let mut state = hma1.start(0, &ws).expect("hma1 start");
@@ -746,7 +747,7 @@ fn an_extreme_before_the_frame_is_rebuilt() {
             options,
         )
         .unwrap();
-        let full = codec.column(&[col], 0, &mut budget).unwrap();
+        let full = codec.column(&[col], volas_core::PhysicalRow(0), &mut budget).unwrap();
         let head = col.slice(0, 5).unwrap();
         let cap = codec.capture(&[&head], 0, 0..5, &ws).unwrap();
         let mut words = vec![0.0; cap.word_len()];

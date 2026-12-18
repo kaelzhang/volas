@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use crate::buffer::{Appender, Buffer};
+use crate::buffer::{try_alloc_host_vec, Appender, Buffer};
 use crate::error::{Result, VolasError};
 use crate::validity::Validity;
 
@@ -314,11 +314,22 @@ impl StrBuffer {
     #[doc(hidden)]
     pub fn slice(&self, start: usize, end: usize) -> Result<StrBuffer> {
         let _ = crate::bounds::check_range(start, end, self.len(), "string buffer slice")?;
-        let mut budget = crate::MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        let out = self.slice_in(start, end, &mut scope)?;
-        scope.commit();
-        Ok(out)
+        let off = self.offsets.as_slice();
+        let count = end - start;
+        let base = off[start];
+        let byte_start = base as usize;
+        let byte_end = off[end] as usize;
+        let mut offsets = try_alloc_host_vec::<i64>(count + 1, "string offsets")?;
+        offsets.push(0);
+        for &o in &off[start + 1..=end] {
+            offsets.push(o - base);
+        }
+        let mut data = try_alloc_host_vec::<u8>(byte_end - byte_start, "string bytes")?;
+        data.extend_from_slice(&self.data.as_slice()[byte_start..byte_end]);
+        Ok(StrBuffer {
+            offsets: Buffer::from_vec(offsets),
+            data: Buffer::from_vec(data),
+        })
     }
 
     /// A contiguous sub-range `[start, end)` funded on `scope`.
@@ -333,13 +344,20 @@ impl StrBuffer {
         let base = off[start];
         let byte_start = base as usize;
         let byte_end = off[end] as usize;
+        let byte_len = byte_end - byte_start;
         let workspace = scope.workspace("string bytes");
+        let peak = ((count + 1) as u128)
+            .saturating_mul(8)
+            .saturating_add(Buffer::<i64>::VEC_OWNER_BYTES as u128)
+            .saturating_add(byte_len as u128)
+            .saturating_add(if byte_len > 0 { Buffer::<u8>::VEC_OWNER_BYTES as u128 } else { 0 });
+        drop(workspace.reserve(count + 1, peak)?);
         let mut offsets = workspace.with_role("string offsets").vec(count + 1)?;
         offsets.try_push(0, &workspace)?;
         for &o in &off[start + 1..=end] {
             offsets.try_push(o - base, &workspace)?;
         }
-        let mut data = workspace.vec(byte_end - byte_start)?;
+        let mut data = workspace.vec(byte_len)?;
         data.try_extend_from_slice(&self.data.as_slice()[byte_start..byte_end], &workspace)?;
         Self::from_admitted_parts(offsets, data, &workspace)
     }
@@ -551,9 +569,17 @@ impl StrBufferBuilder {
         let total = offsets_bytes
             .checked_add(data_bytes)
             .ok_or_else(|| crate::materialization::capacity_overflow("string bytes"))?;
-        let mut budget = crate::MemoryBudget::host_default();
-        let scope = budget.scope();
-        let _guard = scope.workspace("string bytes").reserve(n, total)?;
+        let host = crate::host_memory();
+        if total > u128::from(host) {
+            return Err(VolasError::memory_failure(
+                format!(
+                    "cannot reserve {n} string bytes: {total} bytes exceed the host's physical memory of {host} bytes"
+                ),
+                false,
+                u128::from(host),
+                total,
+            ));
+        }
         Self::try_with_capacities_admitted(n, data_len)
     }
 
@@ -562,14 +588,13 @@ impl StrBufferBuilder {
             .checked_add(1)
             .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
         let mut offsets = Vec::new();
-        crate::materialization::reserve_row_storage(offsets_len, "string offsets", |count| {
-            offsets.try_reserve_exact(count)
-        })?;
+        offsets
+            .try_reserve_exact(offsets_len)
+            .map_err(|_| crate::materialization::reservation_error(offsets_len, "string offsets"))?;
         offsets.push(0);
         let mut data = Vec::new();
-        crate::materialization::reserve_row_storage(data_len, "string bytes", |count| {
-            data.try_reserve_exact(count)
-        })?;
+        data.try_reserve_exact(data_len)
+            .map_err(|_| crate::materialization::reservation_error(data_len, "string bytes"))?;
         Ok(StrBufferBuilder { offsets, data })
     }
     /// Reserve exactly `n` cells of `bytes` UTF-8 bytes, or fail — never abort — when
@@ -587,9 +612,13 @@ impl StrBufferBuilder {
     /// offsets and UTF-8 bytes against the host's physical memory.
     #[inline]
     pub fn try_push(&mut self, s: &str) -> Result<()> {
-        let budget = crate::MemoryBudget::host_default();
         let live_bytes = self.capacity_bytes();
-        self.try_push_in_budget(s, &budget, live_bytes)
+        let before = live_bytes;
+        reserve_streaming_host(&mut self.offsets, 1, live_bytes, "string offsets")?;
+        let live_bytes = live_bytes + (self.capacity_bytes() - before);
+        reserve_streaming_host(&mut self.data, s.len(), live_bytes, "string bytes")?;
+        self.push(s);
+        Ok(())
     }
 
     /// Bytes reserved for the offsets and UTF-8 data, including spare capacity.
@@ -622,6 +651,38 @@ impl StrBufferBuilder {
     }
 }
 
+fn reserve_streaming_host<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    live_bytes: u128,
+    role: &'static str,
+) -> Result<()> {
+    let len = values.len();
+    let required = len
+        .checked_add(additional)
+        .ok_or_else(|| crate::materialization::capacity_overflow(role))?;
+    if required > values.capacity() {
+        let target = crate::materialization::growth_capacity(values.capacity(), required);
+        let total = live_bytes
+            .saturating_add((target as u128).saturating_mul(std::mem::size_of::<T>() as u128));
+        let host = crate::host_memory();
+        if total > u128::from(host) {
+            return Err(VolasError::memory_failure(
+                format!(
+                    "cannot reserve {target} {role}: {total} bytes exceed the host's physical memory of {host} bytes"
+                ),
+                false,
+                u128::from(host),
+                total,
+            ));
+        }
+        values
+            .try_reserve_exact(target - len)
+            .map_err(|_| crate::materialization::reservation_error(target - len, role))?;
+    }
+    Ok(())
+}
+
 fn reserve_streaming<T>(
     values: &mut Vec<T>,
     additional: usize,
@@ -630,16 +691,17 @@ fn reserve_streaming<T>(
     role: &'static str,
 ) -> Result<()> {
     let len = values.len();
-    let required = len.checked_add(additional)
+    let required = len
+        .checked_add(additional)
         .ok_or_else(|| crate::materialization::capacity_overflow(role))?;
     if required > values.capacity() {
         let target = crate::materialization::growth_capacity(values.capacity(), required);
-        budget.check_transient(
-            target,
-            live_bytes.saturating_add((target as u128).saturating_mul(std::mem::size_of::<T>() as u128)),
-            role,
-        )?;
-        crate::reserve_row_storage(target - len, role, |n| values.try_reserve_exact(n))?;
+        let peak = live_bytes
+            .saturating_add((target as u128).saturating_mul(std::mem::size_of::<T>() as u128));
+        let _guard = budget.workspace(role).reserve(target, peak)?;
+        values
+            .try_reserve_exact(target - len)
+            .map_err(|_| crate::materialization::reservation_error(target - len, role))?;
     }
     Ok(())
 }
@@ -777,8 +839,15 @@ mod tests {
             Ok(out)
         };
         let host = crate::host_memory();
+        let host_bytes = u128::from(host);
         let over = usize::try_from(host / 8).unwrap();
-        assert!(matches!(empty_cells(over), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+        assert!(matches!(
+            empty_cells(over),
+            Err(VolasError::Memory(failure))
+                if !failure.explicit_cap
+                    && failure.limit_bytes == host_bytes
+                    && failure.requested_bytes > host_bytes
+        ));
         assert!(matches!(empty_cells(usize::MAX), Err(VolasError::Overflow(message)) if message.contains("capacity overflow")));
         assert!(empty_cells(0).unwrap().is_empty());
         assert_eq!(empty_cells(2).unwrap().to_vec(), vec![String::new(), String::new()]);

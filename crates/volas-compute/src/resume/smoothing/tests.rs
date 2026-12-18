@@ -2,9 +2,9 @@
 
 use crate::metadata::{MaStage, SmoothingCodec};
 use crate::resume::{IndicatorCodec, IndicatorKernel};
-use crate::{Clock, IndicatorOptions};
+use crate::IndicatorOptions;
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, MemoryBudget, Scalar, VolasError};
+use volas_core::{Column, MemoryBudget, VolasError};
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
     let cap = u64::try_from(bytes).ok();
@@ -32,23 +32,6 @@ fn assert_all_decode_paths_reject(codec: &IndicatorCodec, words: &[f64], ws: &Ad
         codec.inspect_words(words.len(), |i| words[i]),
         &format!("{label}: inspect_words"),
     );
-
-    let mut candidate = vec![0.0; words.len()];
-    assert_invalid_state(
-        codec.advance_scalar_words(words, &mut candidate, 3, &[Some(104.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, ws),
-        &format!("{label}: advance_words"),
-    );
-    assert_invalid_state(
-        codec.advance_scalar_words(
-            words,
-            &mut candidate,
-            3,
-            &[Scalar::F64(104.0)],
-            Clock::Observations,
-            ws,
-        ),
-        &format!("{label}: advance_scalar_words"),
-    );
 }
 
 #[test]
@@ -60,8 +43,9 @@ fn smoothing_malformed_seed_residual_rejected_on_every_decode_path() {
     )
     .unwrap();
     let input = Column::f64(vec![100.0, 101.0, 102.0]);
-    let captured = codec.capture_pass(&[&input], 0, 0..3, &[], &ws).unwrap();
-    let words = captured.after;
+    let state = codec.capture(&[&input], 0, 0..3, &ws).unwrap();
+    let mut words = vec![0.0; state.word_len()];
+    codec.write_words(&state, &mut words).unwrap();
 
     // Compact smoothing layout: 10-word header + (Stage::WORDS - 4) tail.
     // Stage seed residual sits at stage[10..13], i.e. words[16..19].
@@ -69,25 +53,11 @@ fn smoothing_malformed_seed_residual_rejected_on_every_decode_path() {
     assert_eq!(&words[10..12], &[2.0, 0.0], "expected remaining=2 seeding stage");
     assert_eq!(&words[RESIDUAL_OFFSET..RESIDUAL_OFFSET + 3], &[0.0, 0.0, 0.0]);
 
-    // Sanity-check: untampered checkpoint decodes and advances cleanly on every path.
+    // Sanity-check: untampered checkpoint decodes cleanly on every path.
     let budget = MemoryBudget::host_default();
     assert!(codec.restore(&words, &budget.workspace("indicator checkpoint")).is_ok());
     assert!(codec.restore(&words, &ws).is_ok());
     codec.inspect_words(words.len(), |i| words[i]).unwrap();
-    let mut candidate = vec![0.0; words.len()];
-    codec
-        .advance_scalar_words(&words, &mut candidate, 3, &[Some(104.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
-        .unwrap();
-    codec
-        .advance_scalar_words(
-            &words,
-            &mut candidate,
-            3,
-            &[Scalar::F64(104.0)],
-            Clock::Observations,
-            &ws,
-        )
-        .unwrap();
 
     // Narrow seed range for plain f64 input: wide in -1074..=1088, residual in -1127..=1088.
     let malformed_residuals = [
@@ -113,8 +83,9 @@ fn moving_average_ema_malformed_seed_residual_rejected_on_every_decode_path() {
     )
     .unwrap();
     let input = Column::f64(vec![100.0, 101.0, 102.0]);
-    let captured = codec.capture_pass(&[&input], 0, 0..3, &[], &ws).unwrap();
-    let words = captured.after;
+    let state = codec.capture(&[&input], 0, 0..3, &ws).unwrap();
+    let mut words = vec![0.0; state.word_len()];
+    codec.write_words(&state, &mut words).unwrap();
 
     // Standard layout: 31-word header (BINDING=24 + cursor=7) + Stage::WORDS (13).
     // Stage seed residual sits at stage[10..13], i.e. words[41..44].

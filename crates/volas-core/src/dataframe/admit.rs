@@ -49,11 +49,22 @@ impl DataFrame {
             return Ok(admitted.rows);
         }
         let rows = admitted.rows.as_ref();
-        let lower_bound = self.names.iter().zip(&self.columns)
+        let pad_bytes = self
+            .names
+            .iter()
+            .zip(&self.columns)
             .filter(|(name, _)| rows.column_pos(name).is_none())
-            .map(|(_, column)| crate::column::na_storage_bytes(column.dtype(), rows.height))
-            .fold(0u128, u128::saturating_add);
-        scope.check_transient(rows.height, lower_bound, "padded frame bytes")?;
+            .fold(0u128, |acc, (_, target)| {
+                let val_bytes = match target.dtype() {
+                    crate::DType::Utf8 => (rows.height as u128).saturating_add(1).saturating_mul(8),
+                    dtype => (rows.height as u128)
+                        .saturating_mul(crate::column::capacity::fixed_elem_bytes(dtype) as u128),
+                };
+                acc.saturating_add(val_bytes)
+            });
+        if pad_bytes > 0 {
+            scope.admit_peak_and_commit(rows.height, pad_bytes, 0, "padded frame bytes")?;
+        }
         let workspace = scope.workspace("padded frame columns");
         let mut columns = workspace.vec(self.width())?;
         for (name, target) in self.names.iter().zip(&self.columns) {
@@ -110,6 +121,21 @@ impl DataFrame {
             return Ok(Admitted { rows: Cow::Borrowed(rows), leads: prefix, index });
         }
         let mut scope = budget.scope();
+        let convert_bytes = rows.names.iter().zip(&rows.columns).fold(0u128, |acc, (name, col)| {
+            let target_dtype = self.columns[self.name_to_idx[name]].dtype();
+            if col.dtype() == target_dtype {
+                return acc;
+            }
+            let bytes = match target_dtype {
+                crate::DType::Utf8 => (rows.height as u128).saturating_add(1).saturating_mul(8),
+                dtype => (rows.height as u128)
+                    .saturating_mul(crate::column::capacity::fixed_elem_bytes(dtype) as u128),
+            };
+            acc.saturating_add(bytes)
+        });
+        if convert_bytes > 0 {
+            scope.admit_peak_and_commit(rows.height, convert_bytes, 0, "converted row columns")?;
+        }
         let mut columns = scope.workspace("converted row columns").vec(rows.width())?;
         for (name, col) in rows.names.iter().zip(&rows.columns) {
             let dtype = self.columns[self.name_to_idx[name]].dtype();

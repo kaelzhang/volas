@@ -89,8 +89,6 @@ impl Threshold {
     #[cold]
     #[inline(never)]
     fn wide(atr: Atr, [high, low]: [f64; 2], width: Wide, mult: f64) -> Self {
-        #[cfg(all(test, volas_test_work))]
-        volas_numeric::exact::work::count_statistic_work(1);
         if !high.is_finite() || !low.is_finite() || !width.is_finite() || !mult.is_finite() {
             return Self { rounded: band_value(atr, midpoint(high, low), mult), side: Ordering::Equal };
         }
@@ -269,8 +267,8 @@ impl VolatilityCodec {
     }
 
     fn validate_periods(self) -> Result<()> {
-        crate::resume::params::validate_period(self.atr_period)?;
-        if self.channel() { crate::resume::params::validate_period(self.ema_period)?; }
+        crate::params::validate_period(self.atr_period)?;
+        if self.channel() { crate::params::validate_period(self.ema_period)?; }
         Ok(())
     }
 

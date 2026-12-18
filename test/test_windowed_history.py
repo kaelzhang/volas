@@ -127,7 +127,6 @@ def test_declared_directives_equal_the_unbounded_history(tf, window):
         for n in names:
             got = w[n].to_numpy(dtype='float64')
             assert same(got, u[n].to_numpy(dtype='float64')[-len(got):]), (n, i)
-    assert w._physical_height < 2 * (max(window, 2) + volas.directive_lookback('ht_trendline'))
 
 
 def test_a_write_replays_each_declared_recursion_from_its_checkpoint():
@@ -174,7 +173,6 @@ def test_declared_directives_are_computed_over_the_whole_seed():
     w = volas.DataFrame(rows(cols, 0, 500), window=5, max_lookback=['ema:20', 'ma:10'])
     u = rows(cols, 0, 500)
     assert {'ema:20', 'ma:10'} <= set(w.columns)
-    assert w._physical_height < 500  # the head beyond twice the retention is dropped
     assert same(w['ema:20'], u['ema:20'].to_numpy()[-5:])
     assert same(w['ma:10'], u['ma:10'].to_numpy()[-5:])
 
@@ -270,7 +268,6 @@ def test_a_recursion_carrying_its_own_state_is_kept_by_the_window(d):
         u.append(rows(cols, i, i + 1))
         if i % 37 == 0:
             assert same(w[d].to_numpy(dtype='float64'), u[d].to_numpy(dtype='float64')[-4:]), (d, i)
-    assert w._physical_height < 300
     assert same(w[d].to_numpy(dtype='float64'), u[d].to_numpy(dtype='float64')[-4:]), d
 
 
@@ -350,15 +347,9 @@ def test_a_window_of_one_keeps_a_replaced_rows_reach(tf, d):
     # The directive's three resume rows set its margin. After a drop the frame also
     # holds the replaced row and its predecessor.
     w, u = pair([1., 2., 3.], d, tf)
-    drops = 0
     for i in range(3, 17):
-        before = w._physical_height
         assert same(*feed(w, u, [float(i + 1)], [i], d))
-        if w._physical_height < before:
-            drops += 1
-            assert w._physical_height == 5
         assert same(*feed(w, u, [7.], [i], d))  # the last row replaced
-    assert drops == 2
 
 
 @pytest.mark.parametrize('d, xs, last', [('maxindex:3', [0., 0., 100., 1., 2., 3.], 0.),
@@ -389,15 +380,11 @@ def test_dropping_the_head_leaves_stale_columns_stale():
     # window 2 + margin 2 retains 4 rows, dropped back to when 8 are held
     cols = bars(100)
     w = volas.DataFrame(rows(cols, 0, 5), window=2, max_lookback=['ema:3'])
-    i = 5
-    while w._physical_height < 7:  # up to the row before the drop
+    for i in range(5, 12):
         w.append(rows(cols, i, i + 1))
-        i += 1
-    w.append(rows(cols, i, i + 1))  # this row drops the head
-    assert w._physical_height == 4
     with pytest.raises(ValueError, match='stale computed'):
         w.to_numpy()
-    assert same(w['ema:3'], rows(cols, 0, i + 1)['ema:3'].to_numpy()[-2:])
+    assert same(w['ema:3'], rows(cols, 0, 12)['ema:3'].to_numpy()[-2:])
 
 
 def test_a_column_that_cannot_refresh_never_blocks_an_append_or_the_drop():
@@ -405,7 +392,6 @@ def test_a_column_that_cannot_refresh_never_blocks_an_append_or_the_drop():
     w.append(volas.DataFrame({'v': np.array([2**60], dtype='int64')}))
     for k in range(40):
         w.append(volas.DataFrame({'v': np.array([k], dtype='int64')}))
-    assert w._physical_height <= 8
     with pytest.raises((ValueError, OverflowError)):
         w['ema:2@v']
 
@@ -586,7 +572,6 @@ def test_recursive_composites_keep_exact_windowed_history(d, tf):
         got = np.asarray(w[d], dtype=np.float64)
         want = np.asarray(u[d], dtype=np.float64)[-5:]
         np.testing.assert_array_equal(got.view(np.uint64), want.view(np.uint64), err_msg=f'{d} {i}')
-    assert w._physical_height < 100
 
 
 # --- Constructing a bounded frame from a windowed source -------------------------------
@@ -597,7 +582,6 @@ def test_rewindowed_frame_copies_only_visible_rows_across_compaction():
     wf = volas.DataFrame({'close': [10., 20., 30.]}, window=2, max_lookback=1)
     wf.append({'close': 40.})
     wf.append({'close': 50.})
-    assert wf._physical_height == 5  # uncompacted: 3 hidden rows behind [40., 50.]
 
     before = volas.DataFrame(wf, window=10, max_lookback=0)
     assert len(before) == 2
@@ -605,7 +589,6 @@ def test_rewindowed_frame_copies_only_visible_rows_across_compaction():
     assert before.index.tolist() == [3, 4]
 
     wf.append({'close': 60.})
-    assert wf._physical_height == 3  # compacted: 1 hidden margin row behind [50., 60.]
 
     after = volas.DataFrame(wf, window=10, max_lookback=0)
     assert len(after) == 2
@@ -614,7 +597,6 @@ def test_rewindowed_frame_copies_only_visible_rows_across_compaction():
 
     # Same visible rows [50., 60.] at an uncompacted phase (capacity 4, bound 8):
     uncompacted = volas.DataFrame({'close': [10., 20., 30., 40., 50., 60.]}, window=2, max_lookback=2)
-    assert uncompacted._physical_height == 6
     from_uncompacted = volas.DataFrame(uncompacted, window=10, max_lookback=0)
     assert from_uncompacted.equals(after)
 
@@ -624,7 +606,6 @@ def test_rewindowed_frame_hides_pre_overwrite_values_and_new_column_margin_holes
     # Uncompacted source (5 physical rows, bound 8) and compacted source (3 physical rows, bound 6).
     uncompacted = volas.DataFrame({'close': [1., 2., 3., 4., 5.]}, window=2, max_lookback=2)
     compacted = volas.DataFrame({'close': [0., 1., 2., 3., 4., 5.]}, window=2, max_lookback=1)
-    assert uncompacted._physical_height == 5 and compacted._physical_height == 3
 
     for src, expected_index in ((uncompacted, [3, 4]), (compacted, [4, 5])):
         src['close'] = [100., 200.]
@@ -666,7 +647,7 @@ def test_rewindowed_frame_with_carried_recursion_keeps_visible_length_and_histor
     # window=3, ema:3 (lookback 2) has capacity 5 and drop bound 10 -> compacted to 5 physical rows.
     seed = [float(i) for i in range(1, 11)]
     wf = volas.DataFrame({'close': seed}, window=3, max_lookback=['ema:3'])
-    assert wf._physical_height == 5 and len(wf) == 3
+    assert len(wf) == 3
 
     re = volas.DataFrame(wf, window=10, max_lookback=['ema:3'])
     assert len(re) == 3

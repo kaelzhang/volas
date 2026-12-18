@@ -61,7 +61,9 @@ impl ExactSizeIterator for KeptRows<'_> {}
 
 /// The cells of `rows`, each mapped by `cell`, in one exactly sized vector.
 fn kept<T: Copy, U>(values: &[T], rows: KeptRows<'_>, cell: impl Fn(T) -> U) -> PyResult<Vec<U>> {
-    let mut out = volas_core::reserve_rows(rows.len(), "NumPy export values").map_err(crate::pyerr)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(rows.len())
+        .map_err(|_| crate::pyerr(volas_core::materialization::reservation_error(0, "NumPy export values")))?;
     out.extend(rows.map(|row| cell(values[row])));
     Ok(out)
 }

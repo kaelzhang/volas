@@ -10,27 +10,23 @@ use super::classic::Streak;
 use super::ring::{Window, WindowKind, WindowSpec};
 use super::stochastic_momentum::Momentum;
 use super::{
-    borrowed, capacity_error, mass_cascade, pipeline, ring, Body, IndicatorCursor,
+    capacity_error, mass_cascade, pipeline, ring, Body, IndicatorCursor,
     IndicatorOptions, Projection, StageSpec, StageSpecs, StageState, Words, MAMA_STAGE,
 };
-use crate::column_kernel::gain_loss::GainLossActivity;
-use crate::column_kernel::hilbert::HilbertActivity;
+use super::gain_loss::GainLossActivity;
+use super::hilbert::HilbertActivity;
 use crate::raw::indicators::{FiniteKind, MaKind, MaStage, RecursiveKind};
 use crate::raw::smoothing::{SmoothingCodec, Stage};
 
 impl StageSpecs {
     pub(super) fn start_bank(self, rows: usize, workspace: &AdmittedWorkspace) -> Result<Body> {
-        workspace.check(self.len(), self.sizes(rows)?.1)?;
-        let mut stages = workspace.alloc_vec(self.len(), 0)?;
-        let resident = stages.capacity() as u128 * size_of::<StageState>() as u128;
-        let candidates = workspace.alloc_vec(self.len(), resident)?;
-        let _resident =
-            resident + candidates.capacity() as u128 * size_of::<pipeline::Update>() as u128;
+        let (mut stages, stages_owner) = workspace.vec(self.len())?.into_parts();
+        let (candidates, candidates_owner) = workspace.vec(self.len())?.into_parts();
         let workspace = workspace.clone();
         for index in 0..self.len() {
             stages.push(self.at(index).for_prefix(rows).start(&workspace)?);
         }
-        Ok(Body::Bank { stages, candidates })
+        Ok(Body::Bank { stages, candidates, _owners: [stages_owner, candidates_owner] })
     }
 
     pub(super) fn len(self) -> usize {
@@ -52,12 +48,8 @@ impl StageSpecs {
         cursor: IndicatorCursor,
         workspace: &AdmittedWorkspace,
     ) -> Result<Body> {
-        workspace.check(self.len(), self.sizes(rows)?.1)?;
-        let mut stages = workspace.alloc_vec(self.len(), 0)?;
-        let resident = stages.capacity() as u128 * size_of::<StageState>() as u128;
-        let candidates = workspace.alloc_vec(self.len(), resident)?;
-        let _resident =
-            resident + candidates.capacity() as u128 * size_of::<pipeline::Update>() as u128;
+        let (mut stages, stages_owner) = workspace.vec(self.len())?.into_parts();
+        let (candidates, candidates_owner) = workspace.vec(self.len())?.into_parts();
         let workspace = workspace.clone();
         let mut offset = 0usize;
         for index in 0..self.len() {
@@ -72,7 +64,7 @@ impl StageSpecs {
         if offset != words.len {
             return Err(super::invalid_state());
         }
-        Ok(Body::Bank { stages, candidates })
+        Ok(Body::Bank { stages, candidates, _owners: [stages_owner, candidates_owner] })
     }
 
     pub(super) fn advance(
@@ -96,7 +88,7 @@ impl StageSpecs {
             } => {
                 let selector = if observed { values[1] } else { None };
                 let selected = selector
-                    .and_then(|value| super::params::mavp_period(value, min_period, max_period))
+                    .and_then(|value| crate::params::mavp_period(value, min_period, max_period))
                     .map_or(0, |period| period - min_period);
                 let value = if selector.is_some_and(f64::is_nan) {
                     Some(f64::NAN)
@@ -106,10 +98,6 @@ impl StageSpecs {
                 let mut result = None;
                 let mut ready = true;
                 for index in 0..self.len() {
-                    #[cfg(volas_test_work)]
-                    if index != selected {
-                        crate::resume::work::count_unselected_mavp_work();
-                    }
                     let output = step(index, self.at(index), value)?;
                     ready &= output.is_some();
                     if index == selected {
@@ -495,7 +483,7 @@ impl StageState {
                     return Ok(None);
                 };
                 let mut next = **stages;
-                let output = borrowed::advance_smooth(
+                let output = pipeline::advance_smooth(
                     &mut next,
                     spec,
                     absolute,

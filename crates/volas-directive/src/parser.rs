@@ -9,8 +9,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::bind::bind_node;
+use super::live::DirectiveError;
 use super::types::{is_ident_char, is_ident_start, Ast, Command, Cst, LiteralError, Node, Number, Op, UnaryOp};
-use volas_core::{Result, SeededHashMap, VolasError};
+use volas_core::SeededHashMap;
+
+type Result<T> = std::result::Result<T, DirectiveError>;
 
 /// The deepest a directive may nest. Every parenthesised group, `@(...)` series
 /// group, unary operator and binary operator adds a level to the parse tree, and the
@@ -128,14 +131,14 @@ thread_local! {
 ///
 /// # Errors
 ///
-/// Returns [`VolasError::Parse`] for invalid syntax, [`VolasError::Directive`] for an
-/// unknown explicit command or subcommand or invalid arguments, and
-/// [`VolasError::Memory`] if allocation fails. An unresolved bare name produces
-/// [`VolasError::Directive`] when evaluated against a frame.
+/// Returns [`DirectiveError::Parse`] for invalid syntax and
+/// [`DirectiveError::Directive`] for an unknown explicit command or subcommand or
+/// invalid arguments. An unresolved bare name produces
+/// [`DirectiveError::Directive`] when evaluated against a frame.
 ///
 /// ```
-/// use volas_core::{Column, DataFrame, VolasError};
-/// use volas_directive::{execute, parse, ServiceError};
+/// use volas_core::{Column, DataFrame};
+/// use volas_directive::{execute, parse, DirectiveError, ServiceError};
 ///
 /// let bare = parse("closing_price").unwrap();
 /// let frame = DataFrame::from_columns(
@@ -147,9 +150,9 @@ thread_local! {
 ///
 /// let missing = parse("unlisted_price").unwrap();
 /// assert!(matches!(execute(&frame, &missing, Default::default()),
-///     Err(ServiceError::Core(VolasError::Directive(_)))));
-/// assert!(matches!(parse("closing_price:5"), Err(VolasError::Directive(_))));
-/// assert!(matches!(parse("ma:)"), Err(VolasError::Parse(_))));
+///     Err(ServiceError::Directive(DirectiveError::Directive(_)))));
+/// assert!(matches!(parse("closing_price:5"), Err(DirectiveError::Directive(_))));
+/// assert!(matches!(parse("ma:)"), Err(DirectiveError::Parse(_))));
 /// ```
 pub fn parse(input: &str) -> Result<Rc<Ast>> {
     let memoize = input.len() <= MEMO_MAX_INPUT_BYTES;
@@ -270,7 +273,7 @@ impl<'a> Parser<'a> {
     }
 
     /// A syntax error annotated with the current 1-based line / column.
-    fn err(&self, message: impl Into<String>) -> VolasError {
+    fn err(&self, message: impl Into<String>) -> DirectiveError {
         let consumed = &self.s[..self.i.min(self.s.len())];
         let line = 1 + consumed.iter().filter(|&&b| b == b'\n').count();
         let line_start = consumed
@@ -279,12 +282,12 @@ impl<'a> Parser<'a> {
             .map(|p| p + 1)
             .unwrap_or(0);
         let column = self.i - line_start + 1;
-        VolasError::Parse(format!("{} (line {line}, column {column})", message.into()))
+        DirectiveError::Parse(format!("{} (line {line}, column {column})", message.into()))
     }
 
     // --- budget (see [`MAX_NESTING`] / [`MAX_NODES`]) ---
 
-    fn too_deep(&self) -> VolasError {
+    fn too_deep(&self) -> DirectiveError {
         self.err(format!("directive nests deeper than {MAX_NESTING} levels"))
     }
 
@@ -754,7 +757,7 @@ mod tests {
             format!("{big}.5"),
         ] {
             match parse_cst(&d) {
-                Err(VolasError::Parse(m)) => assert!(m.contains("out of range"), "{m}"),
+                Err(DirectiveError::Parse(m)) => assert!(m.contains("out of range"), "{m}"),
                 other => panic!("{d}: {other:?}"), // LCOV_EXCL_LINE
             }
         }
@@ -772,7 +775,7 @@ mod tests {
         assert_eq!(int("007.0"), Node::Scalar(Number::Int(7)));
         for t in ["18446744073709551617", "18446744073709551617.0", "-36893488147419103233.00"] {
             match parse_cst(t) {
-                Err(VolasError::Parse(m)) => assert!(m.contains("holds it exactly"), "{m}"),
+                Err(DirectiveError::Parse(m)) => assert!(m.contains("holds it exactly"), "{m}"),
                 other => panic!("{t}: {other:?}"), // LCOV_EXCL_LINE
             }
         }
@@ -793,7 +796,7 @@ mod tests {
         let series = format!("{}close{}", "ema:2@(".repeat(5_000), ")".repeat(5_000));
         for d in [paren, not, neg, chain, series] {
             match parse_cst(&d) {
-                Err(VolasError::Parse(m)) => assert!(m.contains("nests deeper than"), "{m}"),
+                Err(DirectiveError::Parse(m)) => assert!(m.contains("nests deeper than"), "{m}"),
                 other => panic!("{:?}", other.map(|_| ())), // LCOV_EXCL_LINE
             }
         }
@@ -897,7 +900,7 @@ mod syntax_edge_tests {
             for head in ["ema:3@", "mavp:2,5@close,", "ma:3,"] {
                 let directive = format!("{head}{op}close");
                 assert!(
-                    matches!(parse_cst(&directive), Err(VolasError::Parse(_))),
+                    matches!(parse_cst(&directive), Err(DirectiveError::Parse(_))),
                     "{directive}"
                 );
             }

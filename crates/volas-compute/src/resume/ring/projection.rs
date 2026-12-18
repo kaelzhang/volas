@@ -7,25 +7,6 @@ use volas_numeric::moments::Dispersion;
 use crate::raw::{exact_average::average_factors, indicators::FiniteKind};
 
 impl WindowSpec {
-    pub(super) fn project_scalar_tail(self, math: Math, newest: Sample, clock: Clock, history_start: usize,
-        retained: impl Fn(usize) -> Sample,
-    ) -> Option<crate::resume::pipeline::Projection> {
-        extrema::project_pair(self, math, newest, clock, history_start, retained(0).row, || {
-            if math.flat == math.len {
-                let value = newest.values[0].expect("complete flat scalar window");
-                return (value, value);
-            }
-            let mut high = f64::NEG_INFINITY;
-            let mut low = f64::INFINITY;
-            for i in 0..math.len {
-                let value = retained(i).values[0].expect("complete scalar window");
-                high = high.max(value);
-                low = low.min(value);
-            }
-            (high, low)
-        })
-    }
-
     pub(super) fn project_bars(
         self, math: Math, newest: Sample, clock: Clock, budget: &volas_numeric::SpillBudget,
         workspace: &AdmittedWorkspace, get: impl Fn(usize) -> Sample,
@@ -234,7 +215,7 @@ impl WindowSpec {
                     let [sum, weighted, ..] = math.numerators();
                     let flat = (math.flat == this.period).then(|| newest.values[0].expect("flat regression window"));
                     crate::raw::indicators::statistic::project_regression(sum, weighted, this.period, line, flat, budget)
-                        .map_err(|_| crate::admission::spill_error(workspace, "linear regression recovery"))?
+                        .map_err(|_| workspace.over_budget_for_spill("linear regression recovery"))?
                 }
                 WindowKind::CenterOfGravity => {
                     let total = math.sums[0];
@@ -285,7 +266,7 @@ impl WindowSpec {
                         let mut sum = Numerator::default();
                         WindowSpec::visit_triangle_inner_means(inner, this.period, |i| get(i).values[0].unwrap(),
                             budget, |mean| sum.add_product(mean, 1))
-                            .map_err(|_| crate::admission::spill_error(workspace, "TRIMA recovery"))?;
+                            .map_err(|_| workspace.over_budget_for_spill("TRIMA recovery"))?;
                         sum.mean([outer, 1])
                     };
                     if rounded.abs() > f64::MIN_POSITIVE || this.period == 1 {
@@ -356,7 +337,7 @@ impl WindowSpec {
                             let at = |i| auxiliary[i];
                             super::checkpoint::read_powers(Words { at: &at, start: 0, len: auxiliary.len() }, kurt)
                                 .expect("validated running powers").project(math.len, budget)
-                                .map_err(|_| crate::admission::spill_error(workspace, "window moment recovery"))?
+                                .map_err(|_| workspace.over_budget_for_spill("window moment recovery"))?
                         }
                     }
                     _ => unreachable!("validated reduction"),

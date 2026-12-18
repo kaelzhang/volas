@@ -13,9 +13,107 @@ use volas_time::{AggSpec, FormingBar, FormingEdit, TimeFrame};
 use crate::operands::Frame;
 use crate::types::Ast;
 
+use super::coords::{PhysRow, VisRow};
 use super::publish::CacheChange;
-use super::transaction::FrameTransaction;
-use super::{namespace, LiveConflict, LiveFrame, ServiceError};
+use super::state_buffer::CarriedState;
+use super::transaction::{FrameTransaction, InPlaceOutcome};
+use super::{
+    namespace, CheckpointBinding, DirectiveError, LiveConflict, LiveFrame, ServiceError,
+};
+
+/// RAII rollback guard for the single-row in-place step fast path in
+/// [`LiveFrame::with_series`]. Restores all 8 carried-state metadata fields and
+/// the target cell if stepping falls back, errors, or the materialization
+/// callback fails.
+struct InPlaceStepGuard<'a> {
+    live: &'a mut LiveFrame,
+    name: String,
+    pos: Option<usize>,
+    row: PhysRow,
+    prev_cell: Option<volas_core::Scalar>,
+    valid_rows: usize,
+    first_present: Option<std::num::NonZeroUsize>,
+    state: Option<Arc<CarriedState>>,
+    state_binding: Option<CheckpointBinding>,
+    state_before_last: Option<Arc<CarriedState>>,
+    state_before_last_binding: Option<CheckpointBinding>,
+    spare_state: Option<Arc<CarriedState>>,
+    spare_binding: Option<CheckpointBinding>,
+    prev_anchors: Option<super::Anchors>,
+    armed: bool,
+}
+
+impl<'a> InPlaceStepGuard<'a> {
+    fn capture(live: &'a mut LiveFrame, name: &str) -> Option<Self> {
+        let m = live.computed.get(name)?;
+        let pos = live.frame.column_pos(name);
+        let row = PhysRow(live.height().saturating_sub(1));
+        let prev_cell = pos.filter(|_| live.height() > 0).map(|p| {
+            let col = &live.frame.columns()[p];
+            if col.is_valid(row.as_usize()) {
+                col.numeric_scalar_at(row.as_usize())
+                    .unwrap_or_else(|_| volas_core::Scalar::NA(col.dtype()))
+            } else {
+                volas_core::Scalar::NA(col.dtype())
+            }
+        });
+        let valid_rows = m.valid_rows;
+        let first_present = m.first_present;
+        let state = m.state.clone();
+        let state_binding = m.state_binding.clone();
+        let state_before_last = m.state_before_last.clone();
+        let state_before_last_binding = m.state_before_last_binding.clone();
+        let spare_state = m.spare_state.clone();
+        let spare_binding = m.spare_binding.clone();
+        Some(Self {
+            live,
+            name: name.to_owned(),
+            pos,
+            row,
+            prev_cell,
+            valid_rows,
+            first_present,
+            state,
+            state_binding,
+            state_before_last,
+            state_before_last_binding,
+            spare_state,
+            spare_binding,
+            prev_anchors: None,
+            armed: true,
+        })
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InPlaceStepGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let (Some(p), Some(cell)) = (self.pos, self.prev_cell) {
+            if let Some(col) = self.live.frame.column_mut(p) {
+                let _ = col.try_set_scalar_in_place(self.row.as_usize(), cell);
+            }
+        }
+        if let Some(m) = self.live.computed.get_mut(self.name.as_str()) {
+            m.valid_rows = self.valid_rows;
+            m.first_present = self.first_present;
+            m.state = self.state.take();
+            m.state_binding = self.state_binding.take();
+            m.state_before_last = self.state_before_last.take();
+            m.state_before_last_binding = self.state_before_last_binding.take();
+            m.spare_state = self.spare_state.take();
+            m.spare_binding = self.spare_binding.take();
+            if let Some(anchors) = self.prev_anchors.take() {
+                m.anchors = anchors;
+            }
+        }
+    }
+}
 
 /// A requested column or directive label resolved against a [`LiveFrame`].
 enum ResolvedColumn {
@@ -37,7 +135,7 @@ pub(super) enum CachedColumn {
 
 impl LiveFrame {
     /// Resolve `name` against this live frame without mutating it.
-    fn resolve_name(&self, name: &str) -> Result<ResolvedColumn> {
+    fn resolve_name(&self, name: &str) -> std::result::Result<ResolvedColumn, ServiceError> {
         if self.frame.has_column(name) {
             return Ok(ResolvedColumn::Column(name.to_owned()));
         }
@@ -59,7 +157,6 @@ impl LiveFrame {
 
     /// An existing physical column named by exact label or an equivalent directive.
     /// Never computes; data columns take precedence over cached directives.
-    #[doc(hidden)]
     pub fn column_name(&self, name: &str) -> Option<String> {
         match self.resolve_name(name).ok()? {
             ResolvedColumn::Column(actual) => Some(actual),
@@ -68,7 +165,6 @@ impl LiveFrame {
     }
 
     /// Column position by exact label (O(1)), data identity, or cached directive.
-    #[doc(hidden)]
     #[inline]
     pub fn column_position(&self, name: &str) -> Result<usize> {
         if let Some(position) = self.frame.column_pos(name) {
@@ -80,16 +176,20 @@ impl LiveFrame {
     }
 
     /// Reject a request whose options conflict with an already cached directive column.
-    #[doc(hidden)]
-    pub fn require_cached_options(&self, name: &str, requested: IndicatorOptions) -> Result<()> {
+    pub fn require_cached_options(
+        &self,
+        name: &str,
+        requested: IndicatorOptions,
+    ) -> std::result::Result<(), ServiceError> {
         if self.is_computed(name)
             && self
                 .computed_options(name)
                 .is_some_and(|opts| opts != requested)
         {
-            return Err(VolasError::Directive(format!(
+            return Err(DirectiveError::Directive(format!(
                 "cached directive {name:?} has different options; rebuild its declaration or use another name"
-            )));
+            ))
+            .into());
         }
         Ok(())
     }
@@ -110,7 +210,7 @@ impl LiveFrame {
                     && crate::frame_runtime::error_allows_retained_restart(&err)
                     && self.computed.get(name).is_some_and(|meta| {
                         !meta.reach.history.recursive()
-                            && self.logical_range().0 <= meta.reach.lookback
+                            && self.visible_view().phys_start().as_usize() <= meta.reach.lookback
                     }) =>
             {
                 let mut probe = self.clone_untracked_in(budget)?;
@@ -146,20 +246,20 @@ impl LiveFrame {
         budget: &mut MemoryBudget,
         map_error: impl FnOnce(ServiceError) -> E,
         materialize: impl FnOnce(&Series, &mut MemoryBudget) -> std::result::Result<R, E>,
-    ) -> std::result::Result<R, E> {
+    ) -> std::result::Result<(R, bool), E> {
         enum Failure<E> {
             Service(ServiceError),
             Materialize(E),
         }
 
-        let run = || -> std::result::Result<R, Failure<E>> {
+        let run = || -> std::result::Result<(R, bool), Failure<E>> {
             let resolved = self
                 .resolve_name(request)
-                .map_err(|error| Failure::Service(ServiceError::execution(error)))?;
+                .map_err(|error| Failure::Service(error.map_missing_input()))?;
             if let ResolvedColumn::Column(name) = &resolved {
                 if let Some(requested) = options {
                     self.require_cached_options(name, requested)
-                        .map_err(|error| Failure::Service(error.into()))?;
+                        .map_err(Failure::Service)?;
                 }
             }
             let effective_options = options.unwrap_or_default();
@@ -174,60 +274,30 @@ impl LiveFrame {
                         .map_err(|e| Failure::Service(e.into()))?;
                     let out = materialize(&series, &mut scope).map_err(Failure::Materialize)?;
                     scope.commit();
-                    return Ok(out);
+                    return Ok((out, false));
                 }
                 let mut scope = budget.scope();
-                let rollback = self.computed.get(name.as_str()).map(|m| {
-                    let pos = self.frame.column_pos(name);
-                    let prev_cell = pos
-                        .filter(|_| self.height() > 0)
-                        .map(|p| self.frame.columns()[p].dtype())
-                        .map(volas_core::Scalar::NA);
-                    (
-                        m.valid_rows,
-                        m.first_present,
-                        m.state.clone(),
-                        m.state_binding.clone(),
-                        m.state_before_last.clone(),
-                        m.state_before_last_binding.clone(),
-                        pos,
-                        prev_cell,
-                    )
-                });
-                if self
-                    .try_step_single_row_in_place(name, &mut scope)
-                    .map_err(Failure::Service)?
-                    .is_some()
-                {
-                    let res = self
-                        .present_series(CachedColumn::Frame(name.clone()), &mut scope)
-                        .map_err(|e| Failure::Service(e.into()))
-                        .and_then(|series| materialize(&series, &mut scope).map_err(Failure::Materialize));
-                    match res {
-                        Ok(out) => {
-                            scope.commit();
-                            return Ok(out);
-                        }
-                        Err(err) => {
-                            if let Some((vr, fp, st, sb, sbl, sblb, pos, prev_cell)) = rollback {
-                                if let (Some(p), Some(cell)) = (pos, prev_cell) {
-                                    let last_row = self.height() - 1;
-                                    if let Some(col) = self.frame.column_mut(p) {
-                                        let _ = col.try_set_scalar_in_place(last_row, cell);
-                                    }
-                                }
-                                if let Some(m) = self.computed.get_mut(name.as_str()) {
-                                    m.valid_rows = vr;
-                                    m.first_present = fp;
-                                    m.state = st;
-                                    m.state_binding = sb;
-                                    m.state_before_last = sbl;
-                                    m.state_before_last_binding = sblb;
-                                }
-                            }
-                            return Err(err);
-                        }
+                if let Some(mut guard) = InPlaceStepGuard::capture(self, name) {
+                    if let InPlaceOutcome::Stepped {
+                        outcome,
+                        prev_anchors,
+                    } = guard
+                        .live
+                        .try_step_single_row_in_place(name, &mut scope)
+                        .map_err(Failure::Service)?
+                    {
+                        guard.prev_anchors = prev_anchors;
+                        let series = guard
+                            .live
+                            .present_series(CachedColumn::Frame(name.clone()), &mut scope)
+                            .map_err(|e| Failure::Service(e.into()))?;
+                        let out =
+                            materialize(&series, &mut scope).map_err(Failure::Materialize)?;
+                        scope.commit();
+                        guard.disarm();
+                        return Ok((out, outcome.changed));
                     }
+                    // Guard drops armed on FallbackToTransaction, restoring any touched fields.
                 }
             }
 
@@ -272,9 +342,9 @@ impl LiveFrame {
                 .present_series(cached, &mut scope)
                 .map_err(|e| Failure::Service(e.into()))?;
             let out = materialize(&series, &mut scope).map_err(Failure::Materialize)?;
-            let _ = tx.publish();
+            let outcome = tx.publish();
             scope.commit();
-            Ok(out)
+            Ok((out, outcome.changed))
         };
 
         match run() {
@@ -286,17 +356,17 @@ impl LiveFrame {
 
     fn present_series(&self, cached: CachedColumn, budget: &mut MemoryBudget) -> Result<Series> {
         let CachedColumn::Frame(name) = cached;
-        let (start, len) = self.logical_range();
-        if (start, len) == (0, self.height()) {
+        let view = self.visible_view();
+        if view.is_full_physical_frame() {
             self.frame.series(name)
         } else {
-            self.project(std::slice::from_ref(&name), start, start + len, budget)?
+            let phys = view.phys_range();
+            self.project(std::slice::from_ref(&name), phys.start, phys.end, budget)?
                 .series(name)
         }
     }
 
     /// Evaluate visible rows and leave the output funded on the caller's operation scope.
-    #[doc(hidden)]
     pub fn evaluate_visible_in(
         &self,
         directive: &str,
@@ -309,7 +379,7 @@ impl LiveFrame {
             Some(bound) => bound,
             None => {
                 let parsed = crate::parse(directive)?;
-                owned = super::bind_live_frame(self, &parsed).map_err(ServiceError::execution)?;
+                owned = super::bind_live_frame(self, &parsed)?;
                 &owned
             }
         };
@@ -320,17 +390,19 @@ impl LiveFrame {
         self.check_bound_admission(bound, directive)?;
         let mut scope = budget.scope();
         self.admit_storage_in(&mut scope)?;
-        let (start, len) = self.logical_range();
+        let view = self.visible_view();
+        let start = view.phys_start().as_usize();
+        let len = view.height();
         if self.window().is_some() {
             crate::exec::validate_clocks(self.frame(), options, bound.node())
-                .map_err(ServiceError::execution)?;
+                .map_err(ServiceError::map_missing_input)?;
             crate::exec::validate_visible_indicator_inputs(
                 self.frame(),
                 bound.node(),
                 start..start + len,
                 self.origin(),
             )
-            .map_err(ServiceError::execution)?;
+            .map_err(ServiceError::map_missing_input)?;
         }
         let combined = if self.window().is_some() && self.lead_rows() > 0 {
             Some(super::lead::lead_frame_in(self, &mut scope)?)
@@ -347,7 +419,7 @@ impl LiveFrame {
             .with_options(options);
         let full = match crate::exec::execute_frame_in(eval_frame, bound, &mut scope) {
             Ok(col) => col,
-            Err(err)
+            Err(ServiceError::Core(err))
                 if self.window().is_some()
                     && crate::frame_runtime::error_allows_retained_restart(&err) =>
             {
@@ -371,7 +443,7 @@ impl LiveFrame {
                     .with_source(Some(self.source_view()))
                     .with_options(options);
                 let sub = crate::exec::execute_frame_in(restart_frame, bound, &mut scope)
-                    .map_err(ServiceError::execution)?;
+                    .map_err(ServiceError::map_missing_input)?;
                 let visible_offset = start - restart_rel;
                 let result = if visible_offset == 0 && len == sub.len() {
                     sub
@@ -381,7 +453,7 @@ impl LiveFrame {
                 scope.commit();
                 return Ok(result);
             }
-            Err(err) => return Err(ServiceError::execution(err)),
+            Err(err) => return Err(err.map_missing_input()),
         };
         let visible_offset = (self.origin() + start) - eval_origin;
         let result = if visible_offset == 0 && len == full.len() {
@@ -407,7 +479,7 @@ impl LiveFrame {
         for name in list {
             let entry = self
                 .resolve_name(name)
-                .map_err(ServiceError::execution)?;
+                .map_err(ServiceError::map_missing_input)?;
             resolved.try_push(entry, &workspace)?;
         }
         for entry in resolved.as_slice() {
@@ -441,9 +513,9 @@ impl LiveFrame {
             || self
                 .stale_computed_names()
                 .any(|stale| names.as_slice().iter().any(|name| name == stale));
-        let (start, len) = self.logical_range();
+        let phys = self.visible_view().phys_range();
         if !changes_cache {
-            let projected = self.project(names.as_slice(), start, start + len, &mut scope)?;
+            let projected = self.project(names.as_slice(), phys.start, phys.end, &mut scope)?;
             drop(names);
             drop(resolved);
             scope.commit();
@@ -478,7 +550,7 @@ impl LiveFrame {
         let projected =
             tx.candidate()
                 .frame
-                .project_in_budget(names.as_slice(), start, start + len, &mut scope)?;
+                .project_in_budget(names.as_slice(), phys.start, phys.end, &mut scope)?;
         let outcome = tx.publish();
         drop(names);
         scope.commit();
@@ -486,7 +558,6 @@ impl LiveFrame {
     }
 
     /// Compact the physical head once row count reaches the window's drop bound.
-    #[doc(hidden)]
     pub fn maybe_compact_in(&mut self, budget: &mut MemoryBudget) -> Result<bool> {
         let Some(w) = self.window() else {
             return Ok(false);
@@ -505,10 +576,9 @@ impl LiveFrame {
     ) -> std::result::Result<Self, ServiceError> {
         let mut scope = budget.scope();
         let mut live = Self::new_in(frame, &mut scope)?;
-        let workspace = scope.workspace("forming state validation");
-        let mut record = workspace.vec(0)?;
-        forming.encode_state(&mut record, &workspace)?;
-        live.forming = Some(Box::new(FormingBar::restore(live.frame(), record.as_slice(), &mut scope)?));
+        forming.validate_against(live.frame())?;
+        let forming = forming.try_clone(&mut scope)?;
+        live.forming = Some(Box::new(forming));
         scope.commit();
         Ok(live)
     }
@@ -658,9 +728,10 @@ impl LiveFrame {
         let margin_start = self
             .window()
             .map_or(0, |w| self.frame.height().saturating_sub(w.window_and_margin()));
+        let visible_start = self.visible_view().phys_start().as_usize();
         match error {
             VolasError::DuplicateIndexLabel { label, position }
-                if (margin_start..self.logical_range().0).contains(&position) =>
+                if (margin_start..visible_start).contains(&position) =>
             {
                 ServiceError::Conflict(LiveConflict::RetainedLabel { label })
             }
@@ -776,7 +847,8 @@ impl LiveFrame {
         writes: &[CellWrite],
         budget: &mut MemoryBudget,
     ) -> std::result::Result<(), ServiceError> {
-        let (start, len) = self.logical_range();
+        let view = self.visible_view();
+        let len = view.height();
         let mut scope = budget.scope();
         let workspace = scope.workspace("visible cell writes");
         let mut introduced = workspace.vec(writes.len())?;
@@ -795,7 +867,10 @@ impl LiveFrame {
             let mut rows = workspace.vec(write.rows.len())?;
             for &row in &write.rows {
                 volas_core::bounds::check_pos(row, len, "row")?;
-                rows.try_push(start + row, &workspace)?;
+                let phys = view
+                    .resolve_visible_row(VisRow(row))
+                    .ok_or_else(|| VolasError::Index("row write is out of bounds".into()))?;
+                rows.try_push(phys.as_usize(), &workspace)?;
             }
             let (rows, owner) = rows.into_parts();
             positions.try_push(owner, &workspace)?;

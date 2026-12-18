@@ -231,7 +231,6 @@ def test_retention_is_the_last_window_plus_margin_rows_not_the_buffer():
     # retained window + max_lookback rows: accepted, whenever compaction happens
     w = volas.DataFrame(_labelled([10, 20, 30], [1.0, 2.0, 3.0]), window=2, max_lookback=1)
     w.append(_labelled([40], [4.0]))
-    assert w._physical_height == 4
     w.append(_labelled([10], [9.0]))
     assert w.index.tolist() == [40, 10]
 
@@ -240,7 +239,6 @@ def test_unlabelled_rows_continue_unique_over_the_retained_rows_only():
     # 11 continues 10, and is held only by a row past retention (still in the buffer)
     w = volas.DataFrame(_labelled([11, 20, 30], [1.0, 2.0, 3.0]), window=2, max_lookback=1)
     w.append(_labelled([10], [4.0]))  # retained: 20 (margin), 30, 10
-    assert w._physical_height == 4
     w.append(volas.DataFrame({'close': [5.0]}))
     assert w.index.tolist() == [10, 11]
     # a continued label a retained row still holds raises, frame unchanged
@@ -254,7 +252,6 @@ def test_a_label_no_longer_retained_is_accepted():
     w = volas.DataFrame(_labelled([10, 20, 30], [1.0, 2.0, 3.0]), window=2, max_lookback=1)
     for label in (40, 50, 60):
         w.append(_labelled([label], [float(label)]))
-    assert w._physical_height <= 6
     w.append(_labelled([10], [99.0]))  # 10 left the retained rows
     assert w.index.tolist()[-1] == 10
 

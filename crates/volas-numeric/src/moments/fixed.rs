@@ -8,7 +8,8 @@ pub use powers::FixedPowerSums;
 
 use crate::ieee::finite_parts;
 use crate::quotient::fixed::{round_ratio_wide, FixedInt, FixedUint};
-use crate::wide::Wide;
+use crate::wide::{Wide, WideExpansion};
+use crate::{SpillBudget, SpillExhausted};
 
 use super::CertifiedMoments;
 
@@ -44,8 +45,6 @@ impl FixedVariance {
         let mantissa = u128::from(mantissa);
         accumulate(&mut self.sum, mantissa, shift, value.is_sign_negative() == entering);
         accumulate(&mut self.square, mantissa * mantissa, 2 * shift, !entering);
-        #[cfg(volas_test_work)]
-        crate::exact::work::count_work(1);
     }
 
     pub fn readout(&self, count: usize) -> Option<CertifiedMoments> {
@@ -95,8 +94,6 @@ impl FixedPairMoments {
             accumulate(sum, u128::from(a) * u128::from(b), (ae + be + 2148) as usize,
                 (values[x].is_sign_negative() == values[y].is_sign_negative()) != entering);
         }
-        #[cfg(volas_test_work)]
-        crate::exact::work::count_work(1);
     }
 
     /// Centered products multiplied by the sample size, in extended binary units.
@@ -140,6 +137,21 @@ pub(super) fn center_product(mut total: Moment, x: Moment, y: Moment, count: usi
     total.magnitude.mul_word(count as u64);
     total.add(&Moment::new(x.magnitude.mul(&y.magnitude), x.negative == y.negative));
     total
+}
+
+pub(super) fn try_fixed_int_expansion<'a, const N: usize>(
+    value: &FixedInt<N>,
+    binary_units: i64,
+    budget: &'a SpillBudget,
+) -> std::result::Result<WideExpansion<'a>, SpillExhausted> {
+    let sign = if value.negative { -1.0 } else { 1.0 };
+    let mut sum = WideExpansion::with_budget(budget);
+    for (i, &word) in value.magnitude.0.iter().enumerate().filter(|&(_, &word)| word != 0) {
+        let exponent = binary_units + 64 * i as i64;
+        sum.try_add_bounded(Wide::new(sign * f64::from(word as u32), exponent))?;
+        sum.try_add_bounded(Wide::new(sign * f64::from((word >> 32) as u32), exponent + 32))?;
+    }
+    Ok(sum)
 }
 
 fn signed_words<const N: usize, const M: usize>(words: &[u64; N]) -> FixedInt<M> {

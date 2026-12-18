@@ -1,7 +1,8 @@
 //! Arithmetic labels: describe, slice and compare a row axis without storage.
 
-use super::{admit_rows, range_overflow, LabelOrder};
-use crate::{reserve_rows, Result, VolasError};
+use super::{range_overflow, LabelOrder};
+use crate::bounds::admit_rows;
+use crate::{MemoryBudget, Result, VolasError};
 
 /// A regularly spaced selection of row positions in traversal order.
 #[derive(Clone, Copy)]
@@ -48,9 +49,13 @@ impl RowStride {
         if usize::try_from(self.last()?).is_err() {
             return Err(VolasError::Index("row stride is out of bounds".into()));
         }
-        let mut positions = reserve_rows(self.len, "strided row positions")?;
-        positions.extend(self.iter());
-        Ok(positions)
+        let budget = MemoryBudget::host_default();
+        let ws = budget.workspace("strided row positions");
+        let mut positions = ws.vec::<usize>(self.len)?;
+        for pos in self.iter() {
+            positions.try_push(pos, &ws)?;
+        }
+        Ok(positions.into_parts().0)
     }
 }
 
@@ -93,7 +98,7 @@ impl RangeLabels {
         }
     }
 
-    pub(crate) fn checked(first: i64, step: i64, len: usize) -> Result<Self> {
+    pub fn checked(first: i64, step: i64, len: usize) -> Result<Self> {
         admit_rows(len)?;
         if step == 0 {
             return Err(VolasError::Value("range index step cannot be zero".into()));

@@ -1,9 +1,7 @@
 //! Time frames and their period grid.
 
 use volas_core::datetime::{format_ns, NAT, NS_PER_SEC, SECS_PER_DAY};
-use volas_core::{DataFrame, Index, IndexKind, Result, Tz, VolasError};
-
-use crate::agg::TimeError;
+use volas_core::{DataFrame, Index, IndexKind, InstantNs, Result, Tz, VolasError};
 
 /// An OHLCV sampling period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,38 +42,52 @@ pub enum TimeFrame {
     Year1,
 }
 
-const LABELS: &[(TimeFrame, &str, Option<&str>)] = &[
-    (TimeFrame::Sec1, "1s", Some("1S")),
-    (TimeFrame::Min1, "1m", None),
-    (TimeFrame::Min3, "3m", None),
-    (TimeFrame::Min5, "5m", None),
-    (TimeFrame::Min15, "15m", None),
-    (TimeFrame::Min30, "30m", None),
-    (TimeFrame::Hour1, "1h", Some("1H")),
-    (TimeFrame::Hour2, "2h", Some("2H")),
-    (TimeFrame::Hour4, "4h", Some("4H")),
-    (TimeFrame::Hour6, "6h", Some("6H")),
-    (TimeFrame::Hour8, "8h", Some("8H")),
-    (TimeFrame::Hour12, "12h", Some("12H")),
-    (TimeFrame::Day1, "1d", Some("1D")),
-    (TimeFrame::Day3, "3d", Some("3D")),
-    (TimeFrame::Week1, "1w", Some("1W")),
-    (TimeFrame::Month1, "1M", None),
-    (TimeFrame::Year1, "1y", Some("1Y")),
+struct TimeFrameSpec {
+    frame: TimeFrame,
+    label: &'static str,
+    alias: Option<&'static str>,
+    span: Span,
+}
+
+const SPECS: &[TimeFrameSpec] = &[
+    TimeFrameSpec { frame: TimeFrame::Sec1, label: "1s", alias: Some("1S"), span: Span::Seconds(1) },
+    TimeFrameSpec { frame: TimeFrame::Min1, label: "1m", alias: None, span: Span::Seconds(60) },
+    TimeFrameSpec { frame: TimeFrame::Min3, label: "3m", alias: None, span: Span::Seconds(180) },
+    TimeFrameSpec { frame: TimeFrame::Min5, label: "5m", alias: None, span: Span::Seconds(300) },
+    TimeFrameSpec { frame: TimeFrame::Min15, label: "15m", alias: None, span: Span::Seconds(900) },
+    TimeFrameSpec { frame: TimeFrame::Min30, label: "30m", alias: None, span: Span::Seconds(1800) },
+    TimeFrameSpec { frame: TimeFrame::Hour1, label: "1h", alias: Some("1H"), span: Span::Seconds(3600) },
+    TimeFrameSpec { frame: TimeFrame::Hour2, label: "2h", alias: Some("2H"), span: Span::Seconds(7200) },
+    TimeFrameSpec { frame: TimeFrame::Hour4, label: "4h", alias: Some("4H"), span: Span::Seconds(14400) },
+    TimeFrameSpec { frame: TimeFrame::Hour6, label: "6h", alias: Some("6H"), span: Span::Seconds(21600) },
+    TimeFrameSpec { frame: TimeFrame::Hour8, label: "8h", alias: Some("8H"), span: Span::Seconds(28800) },
+    TimeFrameSpec { frame: TimeFrame::Hour12, label: "12h", alias: Some("12H"), span: Span::Seconds(43200) },
+    TimeFrameSpec { frame: TimeFrame::Day1, label: "1d", alias: Some("1D"), span: Span::Days(1) },
+    TimeFrameSpec { frame: TimeFrame::Day3, label: "3d", alias: Some("3D"), span: Span::Days(3) },
+    TimeFrameSpec { frame: TimeFrame::Week1, label: "1w", alias: Some("1W"), span: Span::Weeks(1) },
+    TimeFrameSpec { frame: TimeFrame::Month1, label: "1M", alias: None, span: Span::Months(1) },
+    TimeFrameSpec { frame: TimeFrame::Year1, label: "1y", alias: Some("1Y"), span: Span::Years(1) },
 ];
 
 impl TimeFrame {
+    fn spec(self) -> &'static TimeFrameSpec {
+        SPECS
+            .iter()
+            .find(|entry| entry.frame == self)
+            .expect("every time frame has a spec")
+    }
+
     /// Parse a canonical time-frame label or its supported upper-case alias.
     pub fn from_label(label: &str) -> Result<Self> {
-        LABELS.iter().find_map(|&(interval, canonical, alias)| {
-            (label == canonical || alias == Some(label)).then_some(interval)
-        }).ok_or_else(|| VolasError::Value(format!("\"{label}\" is an invalid time frame")))
+        SPECS
+            .iter()
+            .find_map(|entry| (label == entry.label || entry.alias == Some(label)).then_some(entry.frame))
+            .ok_or_else(|| VolasError::Value(format!("\"{label}\" is an invalid time frame")))
     }
 
     /// The canonical label, e.g. `"5m"`.
     pub fn label(&self) -> &'static str {
-        LABELS.iter().find_map(|&(interval, label, _)| (interval == *self).then_some(label))
-            .expect("every time frame has a canonical label")
+        self.spec().label
     }
 
     /// The UTC epoch-ns instant at which the period holding `ns` **starts** on
@@ -167,21 +179,7 @@ impl TimeFrame {
         if self == dst {
             return true;
         }
-        let day_aligned = matches!(
-            self,
-            Sec1 | Min1
-                | Min3
-                | Min5
-                | Min15
-                | Min30
-                | Hour1
-                | Hour2
-                | Hour4
-                | Hour6
-                | Hour8
-                | Hour12
-                | Day1
-        );
+        let day_aligned = matches!(self.span(), Span::Seconds(_) | Span::Days(1));
         match dst {
             Year1 => self == Month1 || day_aligned,
             Month1 => day_aligned,
@@ -196,26 +194,7 @@ impl TimeFrame {
     /// The step on the local grid in seconds, days, weeks, months or years.
     /// Elapsed time between grid boundaries can vary across offset transitions.
     pub fn span(self) -> Span {
-        use TimeFrame::*;
-        match self {
-            Sec1 => Span::Seconds(1),
-            Min1 => Span::Seconds(60),
-            Min3 => Span::Seconds(180),
-            Min5 => Span::Seconds(300),
-            Min15 => Span::Seconds(900),
-            Min30 => Span::Seconds(1800),
-            Hour1 => Span::Seconds(3600),
-            Hour2 => Span::Seconds(7200),
-            Hour4 => Span::Seconds(14400),
-            Hour6 => Span::Seconds(21600),
-            Hour8 => Span::Seconds(28800),
-            Hour12 => Span::Seconds(43200),
-            Day1 => Span::Days(1),
-            Day3 => Span::Days(3),
-            Week1 => Span::Weeks(1),
-            Month1 => Span::Months(1),
-            Year1 => Span::Years(1),
-        }
+        self.spec().span
     }
 
     /// Express the local grid step in seconds for frames through weeks.
@@ -273,20 +252,7 @@ pub(crate) fn require_datetime<'a>(
     Ok((labels.as_slice(), tz))
 }
 
-pub(crate) fn check_labels(
-    interval: TimeFrame, tz: &Tz, labels: &[i64],
-) -> std::result::Result<Option<i64>, TimeError> {
-    let mut cursor = interval.period_cursor(tz);
-    for &ns in labels {
-        if cursor.period_start(ns)? != ns {
-            let label = volas_core::datetime::format_ns_offset(ns, tz);
-            return Err(TimeError::LabelOffGrid { interval, label });
-        }
-    }
-    Ok(labels.last().copied())
-}
-
-pub(crate) fn period_key(period: &DataFrame, tf: TimeFrame, tz: &Tz) -> Result<i64> {
+pub(crate) fn period_key(period: &DataFrame, tf: TimeFrame, tz: &Tz) -> Result<InstantNs> {
     let (ts, _) = require_datetime(
         period.index(), false, "cumulation period must have a DatetimeIndex",
     )?;
@@ -302,7 +268,7 @@ pub(crate) fn period_key(period: &DataFrame, tf: TimeFrame, tz: &Tz) -> Result<i
             ));
         }
     }
-    Ok(start_ns)
+    Ok(InstantNs(start_ns))
 }
 
 #[cfg(test)]

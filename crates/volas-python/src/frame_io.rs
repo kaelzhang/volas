@@ -170,11 +170,12 @@ fn fill_array<T: numpy::Element + Copy>(
             "fill_into needs a float destination, not {dtype}"
         )))
     })?;
+    let phys = view.phys_range();
     columns.visit(frame, |_, source| {
-        let (col, start) = view.cells(source);
+        let col = view.column(source);
         crate::export_target::check_float(
             col,
-            start..start + rows,
+            phys.clone(),
             exact,
             Some(&frame.names()[source]),
         )
@@ -190,12 +191,12 @@ fn fill_array<T: numpy::Element + Copy>(
         return Ok(());
     };
     columns.visit(frame, |dest, source| {
-        let (col, start) = view.cells(source);
+        let col = view.column(source);
         let mut col_out = array.column_mut(dest).ok_or_else(|| {
             crate::errors::val_err(format!("fill_into: destination column {dest} out of range"))
         })?;
         for (offset, slot) in col_out.iter_mut().enumerate() {
-            let row = start + offset;
+            let row = phys.start + offset;
             *slot = if col.is_valid(row) {
                 cell(col, row)
             } else {
@@ -355,14 +356,12 @@ impl PyDataFrame {
             let ff = parse_ff(float_format)?;
             let sep_byte = crate::readers::csv_delimiter(sep)?;
             let positions = columns.as_ref().map(|cols| {
-                prep.charge_persistent(
-                    cols.len(), cols.len() as u128 * size_of::<usize>() as u128, "CSV column positions",
-                ).map_err(pyerr)?;
-                let mut positions = volas_core::reserve_rows(cols.len(), "CSV column positions").map_err(pyerr)?;
+                let ws = prep.workspace("CSV column positions");
+                let mut positions = ws.vec(cols.len()).map_err(pyerr)?;
                 for name in cols {
-                    positions.push(Self::column_position(&view, name)?);
+                    positions.try_push(Self::column_position(&view, name)?, &ws).map_err(pyerr)?;
                 }
-                Ok::<_, PyErr>(positions)
+                Ok::<_, PyErr>(positions.into_parts().0)
             }).transpose()?;
             drop(columns);
             prep.commit();
@@ -379,7 +378,7 @@ impl PyDataFrame {
         };
         py.detach(|| match path {
             Some(p) => {
-                volas_io::write_csv_path_in(df, &p, &opts, &mut budget).map_err(pyerr)?;
+                volas_io::write_csv_path_in(df, &p, &opts, &mut budget).map_err(crate::errors::io_pyerr)?;
                 Ok(None)
             }
             None => {
@@ -535,17 +534,15 @@ impl PyDataFrame {
         // before dtype checks). Snapshot a mutable list when `na_value` may run
         // Python callbacks; otherwise keep the zero-allocation borrow.
         let mut budget = MemoryBudget::host_default();
-        let mut budget = budget.scope();
+        let budget = budget.scope();
         let selection = if na_value.is_some() && matches!(columns, Some(FillNames::List(_))) {
             let len = columns.map_or(0, FillNames::len);
-            let bytes = (len as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
-            budget.charge_persistent(len, bytes, "fill_into columns").map_err(pyerr)?;
-            let mut indices = volas_core::reserve_rows(len, "fill_into columns").map_err(pyerr)?;
+            let ws = budget.workspace("fill_into columns");
+            let mut indices = ws.vec(len).map_err(pyerr)?;
             visit_fill_columns(df, columns, |_, j| {
-                indices.push(j);
-                Ok(())
+                indices.try_push(j, &ws).map_err(pyerr)
             })?;
-            FillSelection::Snapshot(indices)
+            FillSelection::Snapshot(indices.into_parts().0)
         } else {
             visit_fill_columns(df, columns, |_, _| Ok(()))?;
             FillSelection::Borrowed(columns)
@@ -555,7 +552,7 @@ impl PyDataFrame {
         }
         let float_target = numpy::dtype::<f64>(out.py());
         selection.visit(df, |_, j| {
-            let dtype = view.cells(j).0.dtype();
+            let dtype = view.column(j).dtype();
             let name = df.names()[j].as_str();
             crate::export_target::admit_dtypes(
                 &float_target,
@@ -652,7 +649,7 @@ impl PyDataFrame {
     ) -> PyResult<(ExplicitTarget<'py>, volas_directive::Ast)> {
         let bound = volas_directive::parse(directive)
             .and_then(|node| volas_directive::live::bind_live_frame(&self.inner, &node))
-            .map_err(pyerr)?;
+            .map_err(crate::errors::directive_pyerr)?;
         let declared = match bound.node() {
             volas_directive::types::Node::Data(name) => {
                 self.inner.frame().column(name).ok().map(Column::dtype)
@@ -671,12 +668,11 @@ impl PyDataFrame {
         budget: &mut MemoryBudget,
         present: impl FnOnce(Column, &mut MemoryBudget) -> PyResult<T>,
     ) -> PyResult<T> {
-        budget.transient(|scope| {
-            let inner = &self.inner;
-            let col = py.detach(|| inner.evaluate_visible_in(directive, bound, options, scope))
-                .map_err(crate::errors::service_pyerr)?;
-            present(col, scope)
-        })
+        let mut scope = budget.scope();
+        let inner = &self.inner;
+        let col = py.detach(|| inner.evaluate_visible_in(directive, bound, options, &mut scope))
+            .map_err(crate::errors::service_pyerr)?;
+        present(col, &mut scope)
     }
 }
 

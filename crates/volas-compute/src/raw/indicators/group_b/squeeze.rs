@@ -1,7 +1,7 @@
 //! TTM Squeeze momentum and channel containment.
-use crate::admission::{admit_wide_rings, admit_wide_spill};
+use crate::buf::admit_wide_rings;
 use crate::raw::{indicators as ind, kernels};
-use crate::resume::retention::range_participates;
+use crate::missing::range_participates;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_numeric::ieee::MOMENT_LOWEST;
 use volas_numeric::wide::Wide;
@@ -10,9 +10,8 @@ use volas_numeric::window::{FlatRun, SlidingWideSum, UnanchoredVariance};
 fn alloc_squeeze_nan(
     len: usize,
     workspace: &AdmittedWorkspace,
-    live: u128,
 ) -> volas_core::Result<Vec<f64>> {
-    crate::pass::alloc_filled(workspace, len, f64::NAN, live)
+    crate::buf::alloc_filled_vec(workspace, len, f64::NAN).map(|(v, _)| v)
 }
 
 volas_numeric::fma_dispatch! {
@@ -24,12 +23,11 @@ pub(crate) fn ttm_squeeze_momentum_with_workspace(
     let len = high.len();
     validate_momentum_period(n)?;
     if n > len {
-        return alloc_squeeze_nan(len, workspace, 0);
+        return alloc_squeeze_nan(len, workspace);
     }
     let hh = kernels::rolling_max_in(high, n, workspace)?;
     let ll = kernels::rolling_min_in(low, n, workspace)?;
-    let live = (hh.capacity() + ll.capacity()) as u128 * 8;
-    squeeze_momentum_fit(close, &hh, &ll, n, workspace, live)
+    squeeze_momentum_fit(close, &hh, &ll, n, workspace)
 }
 }
 
@@ -49,25 +47,17 @@ fn squeeze_momentum_fit(
     ll: &[f64],
     n: usize,
     workspace: &AdmittedWorkspace,
-    live: u128,
 ) -> volas_core::Result<Vec<f64>> {
-    use crate::admission::admit_wide_spill;
     use crate::raw::indicators::statistic::linreg_recovery::try_linreg_exact_with_unit;
-    use std::collections::VecDeque;
     use volas_numeric::wide::WideExpansion;
 
-    let memory = || {
-        crate::admission::spill_error(
-            workspace,
-            "ttm squeeze momentum recovery",
-        )
-    };
-    let out_bytes = (close.len() as u128).saturating_mul(8);
-    let deque_bytes =
-        (n as u128).saturating_mul(std::mem::size_of::<Option<WideExpansion<'_>>>() as u128);
-    let fixed_live = live.saturating_add(out_bytes).saturating_add(deque_bytes);
-    let ([mut close_sum], ring_bytes) =
-        admit_wide_rings::<1>(n, workspace, fixed_live, "ttm squeeze momentum recovery")?;
+    let memory = || workspace.over_budget_for_spill("ttm squeeze momentum recovery");
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, close.len(), f64::NAN)?;
+    let spill = workspace.admit_wide_spill()?;
+    let (mut residuals, _residuals_owner) =
+        crate::buf::alloc_deque::<Option<WideExpansion<'_>>>(n, workspace)?;
+    let [mut close_sum] =
+        admit_wide_rings::<1>(n, &spill, workspace, "ttm squeeze momentum recovery")?;
     let try_add_scaled_bounded =
         |acc: &mut WideExpansion<'_>, other: &[Wide], factor: f64| {
             acc.try_add_scaled(other, factor)?;
@@ -76,17 +66,6 @@ fn squeeze_momentum_fit(
             }
             Ok::<(), volas_numeric::SpillExhausted>(())
         };
-    let mut out = crate::pass::alloc_filled(workspace, close.len(), f64::NAN, live.saturating_add(ring_bytes))?;
-    let mut queued_residuals = VecDeque::<Option<WideExpansion<'_>>>::new();
-    std::alloc::Layout::array::<Option<WideExpansion<'_>>>(n)
-        .map_err(|_| volas_core::materialization::capacity_overflow("squeeze residuals"))?;
-    let resident = live + ring_bytes + out.capacity() as u128 * 8;
-    workspace.check(n, resident + deque_bytes)?;
-    queued_residuals.try_reserve_exact(n)
-        .map_err(|_| volas_core::materialization::reservation_error(n, "squeeze residuals"))?;
-    let resident = resident + queued_residuals.capacity() as u128 * size_of::<Option<WideExpansion<'_>>>() as u128;
-    let spill = admit_wide_spill(close.len(), workspace, resident)?;
-    let mut residuals = queued_residuals;
     let (mut total, mut ages) = (
         WideExpansion::with_budget(&spill),
         WideExpansion::with_budget(&spill),
@@ -165,19 +144,21 @@ pub(crate) fn ttm_squeeze_on_projected(
     }
     let len = high.len();
     if n == 0 || n >= len {
-        return alloc_squeeze_nan(len, workspace, 0);
+        return alloc_squeeze_nan(len, workspace);
     }
     let raw_prices = |j: usize| [high[j], low[j], close[j - 1]];
-    let mut tr = workspace.alloc_vec(len, 0)?;
+    let (mut tr, _tr_owner) = workspace.vec(len)?.into_parts();
     tr.push(f64::NAN);
     for j in 1..len {
         tr.push(true_range(j, ind::projected_true_range(raw_prices(j)))?);
     }
-    let mut tr_bytes = tr.capacity() as u128 * 8;
     let mut selected_ranges = Vec::new();
+    let mut _selected_owner = None;
     if omit_range_observations && tr[1..].iter().any(|&range| !range_participates(range)) {
         let present = tr[1..].iter().filter(|&&range| range_participates(range)).count();
-        selected_ranges = workspace.alloc_vec(present + 1, tr_bytes)?;
+        let (vec, owner) = workspace.vec(present + 1)?.into_parts();
+        selected_ranges = vec;
+        _selected_owner = Some(owner);
         selected_ranges.push(0);
         for row in 1..len {
             if range_participates(tr[row]) {
@@ -186,16 +167,13 @@ pub(crate) fn ttm_squeeze_on_projected(
             }
         }
         tr.truncate(selected_ranges.len());
-        tr_bytes += selected_ranges.capacity() as u128 * size_of::<usize>() as u128;
     }
     let prices = |j: usize| raw_prices(selected_ranges.get(j).copied().unwrap_or(j));
     let atr = kernels::sma_internal_pass(&tr, n, workspace)?;
-    let live = tr_bytes + atr.capacity() as u128 * 8;
     let mut out = kernels::rolling_population_deviation(close, n, workspace)?;
     out[..n].fill(f64::NAN);
-    let mut live = live + out.capacity() as u128 * 8;
-    let spill = admit_wide_spill(n, workspace, live)?;
-    let memory = || crate::admission::spill_error(workspace, "ttm squeeze widths");
+    let spill = workspace.admit_wide_spill()?;
+    let memory = || workspace.over_budget_for_spill("ttm squeeze widths");
     let mut deviation = UnanchoredVariance::with_budget(&spill);
     let mut wide_range = None;
     let mut endpoints = None;
@@ -233,7 +211,7 @@ pub(crate) fn ttm_squeeze_on_projected(
         let atr = if average_range.is_infinite()
             || (average_range < MOMENT_LOWEST && !flat_range.equal(range_index, n, 0.0, |j| tr[j]))
         {
-            let [range] = squeeze_range_rings(&mut wide_range, n, workspace, &mut live, &spill)?;
+            let [range] = squeeze_range_rings(&mut wide_range, n, workspace, &spill)?;
             range.try_step(range_index, |j| ind::tr_wide(prices(j))).map_err(|_| memory())?;
             range.mean()
         } else {
@@ -249,7 +227,7 @@ pub(crate) fn ttm_squeeze_on_projected(
             && (bb - kc).abs() <= bb.abs().max(kc.abs()) * bound;
         let inside = if close_widths {
             deviation.try_advance(i, n, len, &|j| close[j]).map_err(|_| memory())?;
-            let [upper, lower] = squeeze_range_rings(&mut endpoints, n, workspace, &mut live, &spill)?;
+            let [upper, lower] = squeeze_range_rings(&mut endpoints, n, workspace, &spill)?;
             upper.try_step(range_index, |j| Wide::of(ind::tr_endpoints(prices(j))[0])).map_err(|_| memory())?;
             lower.try_step(range_index, |j| Wide::of(ind::tr_endpoints(prices(j))[1])).map_err(|_| memory())?;
             let upper = upper.finite_expansion().expect("finite upper range endpoints");
@@ -264,23 +242,20 @@ pub(crate) fn ttm_squeeze_on_projected(
     Ok(out)
 }
 
-fn squeeze_range_rings<'a, const N: usize>(
-    rings: &'a mut Option<[SlidingWideSum; N]>,
+fn squeeze_range_rings<'a, 's, const N: usize>(
+    rings: &'a mut Option<[SlidingWideSum<'s>; N]>,
     period: usize,
     workspace: &AdmittedWorkspace,
-    live: &mut u128,
-    _spill: &volas_numeric::SpillBudget,
-) -> volas_core::Result<&'a mut [SlidingWideSum; N]> {
+    spill: &'s volas_numeric::SpillBudget,
+) -> volas_core::Result<&'a mut [SlidingWideSum<'s>; N]> {
     if rings.is_none() {
-        let (allocated, bytes) =
-            admit_wide_rings::<N>(period, workspace, *live, "ttm squeeze range recovery")?;
-        *live += bytes;
+        let allocated = admit_wide_rings::<N>(period, spill, workspace, "ttm squeeze range recovery")?;
         *rings = Some(allocated);
     }
     Ok(rings.as_mut().expect("admitted squeeze range"))
 }
 
-#[cfg(all(test, volas_test_work))]
+#[cfg(test)]
 mod tests {
     use volas_numeric::window::UnanchoredVariance;
 
@@ -294,7 +269,7 @@ mod tests {
         let data = [min_sub, 3.0 * min_sub];
         let budget = volas_core::MemoryBudget::with_cap(Some(80));
         let workspace = budget.workspace("inline variance");
-        let spill = crate::admission::admit_wide_spill(2, &workspace, 0).unwrap();
+        let spill = workspace.admit_wide_spill().unwrap();
         let mut variance = UnanchoredVariance::with_budget(&spill);
         variance.try_advance(1, 2, data.len(), &|i| data[i]).unwrap();
         let sd = variance.try_certified().unwrap().and_then(|sample| sample.variance_wide(0)).unwrap().sqrt();

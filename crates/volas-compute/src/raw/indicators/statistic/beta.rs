@@ -25,7 +25,7 @@ pub(crate) fn beta_selected_pass(
     };
     let reach = positions.last().copied().unwrap_or(0);
     if period == 0 || period >= n || origin.checked_add(reach).is_none() {
-        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
+        return crate::buf::alloc_filled_vec(workspace, n, f64::NAN).map(|(v, _)| v);
     }
     beta_careful_with(x, y, period, origin, Some(positions), workspace)
 }
@@ -46,7 +46,7 @@ pub fn beta_pass(
         return Ok(Vec::new());
     };
     if period == 0 || period >= n || origin.checked_add(n - 1).is_none() {
-        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
+        return crate::buf::alloc_filled_vec(workspace, n, f64::NAN).map(|(v, _)| v);
     }
     let mut pass = BetaPass {
         sums: [Csum::default(); 4],
@@ -56,20 +56,18 @@ pub fn beta_pass(
         prev: (x[0], y[0]),
         next_slot: 0,
     };
-    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
-    let out_bytes = out.capacity() as u128 * 8;
-    let mut ring = workspace.alloc_vec::<(f64, f64)>(period, out_bytes)?;
-    let live = out_bytes + ring.capacity() as u128 * size_of::<(f64, f64)>() as u128;
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let (mut ring, _ring_owner) = workspace.vec::<(f64, f64)>(period)?.into_parts();
     ring.resize(period, (0.0, 0.0));
-    if !beta_span(&mut pass, 0, &x[1..n], &y[1..n], &mut ring, &mut out, workspace, live)? {
-        drop((ring, out));
+    if !beta_span(&mut pass, 0, &x[1..n], &y[1..n], &mut ring, &mut out, workspace)? {
+        drop((ring, _ring_owner, out, _out_owner));
         return beta_careful(x, y, period, origin, workspace);
     }
     // Retiring the final return can overflow the state after a valid reading.
     if pass.sums.iter().all(|a| a.value().is_finite()) {
         return Ok(out);
     }
-    drop((ring, out));
+    drop((ring, _ring_owner, out, _out_owner));
     beta_careful(x, y, period, origin, workspace)
 }
 
@@ -97,7 +95,6 @@ fn beta_span(
     ring: &mut [(f64, f64)],
     out: &mut [f64],
     workspace: &volas_core::materialization::AdmittedWorkspace,
-    live: u128,
 ) -> volas_core::Result<bool> {
     let BetaPass { mut sums, mut y_peak, mut anchors, mut shift, mut prev, mut next_slot } = *pass;
     let period = ring.len();
@@ -125,9 +122,9 @@ fn beta_span(
         if anchor || (full && !sums.iter().all(Csum::is_exact)) {
             let start = if full { next_slot } else { 0 };
             let used = (j + 1).min(period);
-            let budget = crate::admission::lazy_sum_recovery(&spill, period, workspace, live)?;
+            let budget = crate::buf::lazy_spill(&spill, workspace)?;
             (sums, y_peak) = beta_rebuild(&ring[..used], start, shift, if anchor { 0.0 } else { y_peak }, budget)
-                .map_err(|_| crate::admission::spill_error(workspace, "beta recovery"))?;
+                .map_err(|_| workspace.over_budget_for_spill("beta recovery"))?;
             if !sums.iter().all(Csum::is_exact) {
                 return Ok(false);
             }
@@ -195,12 +192,9 @@ fn beta_careful_with(
     let n = x.len();
     let n_ret = n - 1;
     let p = period as f64;
-    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
-    let live = out.capacity() as u128 * 8;
-    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let memory = || {
-        crate::admission::spill_error(workspace, "beta recovery")
-    };
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let spill = workspace.admit_wide_spill()?;
+    let memory = || workspace.over_budget_for_spill("beta recovery");
     let mut shifted = volas_numeric::window::SlidingShiftedSums::<4>::with_budget(&spill);
     let mut y_peak = 0.0_f64;
     let mut bad = 0usize;
@@ -399,8 +393,6 @@ fn beta_settle(
 }
 
 fn beta_y_peak_at(y: impl Fn(usize) -> f64, ky: f64, j: usize, period: usize) -> f64 {
-    #[cfg(all(test, volas_test_work))]
-    volas_numeric::exact::work::count_work((j + 1).min(period));
     ((j + 1).saturating_sub(period)..=j).fold(0.0_f64, |max, i| {
         let dy = beta_return::<true>([y(i), y(i + 1)]) - ky;
         max.max(dy * dy)
@@ -425,11 +417,9 @@ fn beta_recover_at(
     j: usize,
     period: usize,
     workspace: &volas_core::materialization::AdmittedWorkspace,
-    resident: u128,
+    _resident: u128,
 ) -> volas_core::Result<f64> {
-    #[cfg(all(test, volas_test_work))]
-    volas_numeric::exact::work::count_work(period);
-    let spill = crate::admission::admit_wide_spill(period, workspace, resident)?;
+    let spill = workspace.admit_wide_spill()?;
     let rows = j + 1 - period..=j;
     centered_quotient_ratio(
         rows.map(|i| {
@@ -439,7 +429,7 @@ fn beta_recover_at(
         }),
         &spill,
     )
-    .map_err(|_| crate::admission::spill_error(workspace, "beta quotient recovery"))
+    .map_err(|_| workspace.over_budget_for_spill("beta quotient recovery"))
 }
 
 volas_numeric::fma_dispatch! {
@@ -471,7 +461,7 @@ fn beta_row(slide: &mut Slide<4>, y_peak: &mut f64, bar: impl Fn(usize) -> [f64;
     }
     let incoming = term(j);
     *y_peak = y_peak.max(incoming.1);
-    let spill = crate::admission::admit_wide_spill(period, workspace, resident)?;
+    let spill = workspace.admit_wide_spill()?;
     let window = slide
         .row(
             Order::AddReadDrop,
@@ -483,7 +473,7 @@ fn beta_row(slide: &mut Slide<4>, y_peak: &mut f64, bar: impl Fn(usize) -> [f64;
             },
             &spill,
         )
-        .map_err(|_| crate::admission::spill_error(workspace, "beta recovery"))?;
+        .map_err(|_| workspace.over_budget_for_spill("beta recovery"))?;
     match window {
         Window::Partial | Window::Bad => Ok(f64::NAN),
         Window::Sums(s) => match beta_of_sums(&s, k, period as f64, *y_peak) {

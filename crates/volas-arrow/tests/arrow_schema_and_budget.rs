@@ -186,6 +186,7 @@ fn capsule_arrow_input_import_charges_and_reports_parent_budget() {
         .unwrap_err();
     match &err {
         VolasError::Memory(msg) => {
+            let msg = &msg.message;
             assert!(msg.contains("1024"), "expected parent cap 1024 in error: {msg}");
             assert!(!msg.contains("max_bytes"), "must not forge max_bytes label: {msg}");
             assert!(!msg.contains("of 64 bytes"), "must not report local remaining 64 as cap: {msg}");
@@ -232,6 +233,7 @@ fn import_column_stream_in_reports_parent_real_cap_and_charges_budget() {
         .unwrap_err();
     match &err {
         VolasError::Memory(msg) => {
+            let msg = &msg.message;
             assert!(msg.contains("1024"), "expected parent cap 1024 in error: {msg}");
             assert!(!msg.contains("max_bytes"), "must not forge max_bytes label: {msg}");
             assert!(!msg.contains("of 64 bytes"), "must not report local remaining 64 as cap: {msg}");
@@ -297,6 +299,7 @@ fn standalone_imports_enforce_max_bytes_and_caller_import_uses_parent_budget() {
         .unwrap_err();
     match &budgeted_err {
         VolasError::Memory(msg) => {
+            let msg = &msg.message;
             assert!(msg.contains("1024"), "expected parent cap 1024 in error: {msg}");
             assert!(!msg.contains("max_bytes"), "must not forge max_bytes label: {msg}");
             assert!(!msg.contains("of 64 bytes"), "must not report local remaining 64 as cap: {msg}");
@@ -421,7 +424,7 @@ fn capsule_budget_errors_report_combined_rows_and_preserve_the_ledger() {
         let mut tight = MemoryBudget::with_cap(Some(8192));
         let rows = chunks * 4096;
         let error = import_chunks(&arrays, options, &mut tight).unwrap_err();
-        assert!(matches!(error, VolasError::Memory(message) if message.contains(&format!("cannot reserve {rows} "))));
+        assert!(matches!(error, VolasError::Memory(message) if message.message.contains(&format!("cannot reserve {rows} "))));
         assert_eq!(tight.committed(), 0);
         let column = import_chunks(&arrays, options, &mut MemoryBudget::host_default()).unwrap();
         for (chunk, values) in column.as_i64().unwrap().chunks_exact(4096).enumerate() {
@@ -468,7 +471,7 @@ fn arrow_export_funds_its_identity_map_and_reuses_aliased_bitmaps() {
     let cols = [aliased.clone(), aliased, separate];
     let mut tight = MemoryBudget::with_cap(Some(0));
     let denied = volas_arrow::frame_to_c_stream_in_budget(&names, &cols, 3, &mut tight);
-    assert!(matches!(denied, Err(VolasError::Memory(message)) if message.contains("Arrow export identities")));
+    assert!(matches!(denied, Err(VolasError::Memory(message)) if message.message.contains("Arrow export identities")));
     assert_eq!(tight.committed(), 0);
 
     let stream = volas_arrow::frame_to_c_stream_in_budget(&names, &cols, 3, &mut MemoryBudget::host_default())
@@ -492,7 +495,7 @@ fn arrow_export_field_name_refusal_preserves_the_ledger_and_reports_the_reservat
     let result = volas_arrow::frame_to_c_stream_in_budget(&names, &columns, 1, &mut budget);
     assert!(!REFUSE_NAME.with(std::cell::Cell::get), "the field-name refusal did not fire");
     assert!(matches!(result, Err(VolasError::Memory(message))
-        if message == "cannot reserve 4093 Arrow field name bytes"));
+        if message.message == "cannot reserve 4093 Arrow field name bytes"));
     assert_eq!(budget.committed(), 0);
 
     let stream = volas_arrow::frame_to_c_stream_in_budget(&names, &columns, 1, &mut budget).unwrap();

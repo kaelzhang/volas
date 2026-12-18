@@ -112,7 +112,11 @@ fn bounded_cold_error_survives_restore_with_its_structured_cause() {
     let record = live.encode_continuation(&mut budget).unwrap();
     let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
     let mut restored = LiveFrame::restore(data, record.as_bytes(), &mut budget).unwrap();
-    assert_eq!(restored.logical_range(), live.logical_range());
+    assert_eq!(restored.visible_view().height(), live.visible_view().height());
+    assert_eq!(
+        restored.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)),
+        live.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)),
+    );
     let before = budget.committed();
     assert!(matches!(
         restored.refresh_cached(Some(request), &mut budget),

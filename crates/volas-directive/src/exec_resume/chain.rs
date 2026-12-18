@@ -2,11 +2,12 @@
 
 use std::ops::Range;
 
-use volas_compute::resume::IndicatorStep;
+use volas_compute::resume::{HistoryNeed, IndicatorStep};
 use volas_core::column::ColumnSegment;
-use volas_core::{Buffer, Column, DType, MemoryBudget, Result, Scalar, Validity, VolasError};
+use volas_core::{Column, MemoryBudget, Result, VolasError};
 
 use crate::exec::operands::Operands;
+use crate::exec::ExecResult;
 use crate::live::state_buffer::{ChainStageState, ChainState};
 use crate::operands::Frame;
 use crate::types::{Ast, ChainPlan, Continuation};
@@ -27,72 +28,6 @@ fn slice_tail(col: &Column, end_rel: usize, span: usize, budget: &mut MemoryBudg
     Column::join_segments_in(&[ColumnSegment::Slice(col, start..end_rel)], budget)
 }
 
-fn scalar_column(scalar: Scalar, budget: &mut MemoryBudget) -> Result<Column> {
-    let scope = budget.scope();
-    let workspace = scope.workspace("chain step scalar");
-    let col = match scalar {
-        Scalar::F64(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_f64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
-        }
-        Scalar::Bool(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_bool_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
-        }
-        Scalar::I64(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_i64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
-        }
-        Scalar::NA(DType::Bool) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(false, &workspace)?;
-            let mut words = workspace.vec(1)?;
-            words.try_push(0u64, &workspace)?;
-            Column::from_bool_buffer(
-                Buffer::from_admitted(vec, &workspace)?,
-                Validity::from_admitted_words(words, 1, &workspace)?,
-            )?
-        }
-        Scalar::NA(DType::I64) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(0i64, &workspace)?;
-            let mut words = workspace.vec(1)?;
-            words.try_push(0u64, &workspace)?;
-            Column::from_i64_buffer(
-                Buffer::from_admitted(vec, &workspace)?,
-                Validity::from_admitted_words(words, 1, &workspace)?,
-            )?
-        }
-        Scalar::NA(_) | Scalar::F32(_) | Scalar::I32(_) => {
-            let mut vec = workspace.vec(1)?;
-            let mut words = workspace.vec(1)?;
-            match scalar {
-                Scalar::F32(v) => {
-                    vec.try_push(f64::from(v), &workspace)?;
-                    Column::from_f64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
-                }
-                Scalar::I32(v) => {
-                    vec.try_push(v as f64, &workspace)?;
-                    Column::from_f64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
-                }
-                _ => {
-                    vec.try_push(0.0f64, &workspace)?;
-                    words.try_push(0u64, &workspace)?;
-                    Column::from_f64_buffer(
-                        Buffer::from_admitted(vec, &workspace)?,
-                        Validity::from_admitted_words(words, 1, &workspace)?,
-                    )?
-                }
-            }
-        }
-    };
-    scope.commit();
-    Ok(col)
-}
-
 /// Capture values, end state, and mark states for a chained directive over `rows`.
 #[allow(clippy::type_complexity)]
 pub(super) fn capture_chain(
@@ -102,7 +37,7 @@ pub(super) fn capture_chain(
     marks: &[usize],
     initial: Option<&ChainState>,
     budget: &mut MemoryBudget,
-) -> Result<(Column, ChainState, Vec<(usize, ChainState)>)> {
+) -> ExecResult<(Column, ChainState, Vec<(usize, ChainState)>)> {
     let plan = chain_plan(node);
     let mut scope = budget.scope();
     let workspace = scope.workspace("chain capture");
@@ -138,7 +73,7 @@ pub(super) fn capture_chain(
 
     for (stage_idx, stage_node) in plan.nodes.iter().enumerate() {
         let Continuation::Own(cmd) = stage_node.continuation() else {
-            return Err(VolasError::Value("invalid chain stage".into()));
+            return Err(VolasError::Value("invalid chain stage".into()).into());
         };
         let stage_initial = initial.map(|chain| &chain.stages.as_slice()[stage_idx]);
         let aligned_slots: Vec<Column> = if stage_origin == slot_origin {
@@ -307,7 +242,7 @@ pub(super) fn step_chain(
     state: &mut ChainState,
     row: usize,
     budget: &mut MemoryBudget,
-) -> Result<IndicatorStep> {
+) -> ExecResult<IndicatorStep> {
     if state.next_row != row {
         return Ok(IndicatorStep::ReplayRequired);
     }
@@ -323,7 +258,7 @@ pub(super) fn step_chain(
         .ok_or_else(|| VolasError::Index("chain step row precedes frame origin".into()))?;
     for (stage_idx, stage_node) in plan.nodes.iter().enumerate() {
         let Continuation::Own(cmd) = stage_node.continuation() else {
-            return Err(VolasError::Value("invalid chain stage".into()));
+            return Err(VolasError::Value("invalid chain stage".into()).into());
         };
         let prev = &state.stages.as_slice()[stage_idx];
         let mut forked = prev.state.fork(&workspace)?;
@@ -380,7 +315,7 @@ pub(super) fn step_chain(
             IndicatorStep::Value(v) => v,
             IndicatorStep::ReplayRequired => return Ok(IndicatorStep::ReplayRequired),
         };
-        let one = scalar_column(scalar, &mut scope)?;
+        let one = super::scalar_to_unit_column(scalar, &mut scope)?;
         let joined = if prev.tail.is_empty() {
             one
         } else {
@@ -426,6 +361,17 @@ pub(super) fn step_chain(
             &mut scope,
         )?
     } else {
+        let mut total_bytes = 0u128;
+        for ccol in frame.data().columns() {
+            let bytes = crate::live::join_segments_bytes(&[
+                ColumnSegment::Missing(data_pad),
+                ColumnSegment::Slice(ccol, win_start..rel_row + 1),
+            ])?;
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+        if total_bytes > 0 {
+            scope.admit_peak_and_commit(window_len, total_bytes, 0, "chain step frame bytes")?;
+        }
         let mut names = workspace.vec::<String>(frame.data().width())?;
         let mut cols = workspace.vec::<Column>(frame.data().width())?;
         for (cname, ccol) in frame.data().names().iter().zip(frame.data().columns()) {
@@ -485,4 +431,55 @@ pub(super) fn step_chain(
     };
     scope.commit();
     Ok(IndicatorStep::Value(result_scalar))
+}
+
+/// Query Compute's required history across every stage of a chained directive,
+/// delegating each stage to [`IndicatorCodec::required_history`] and returning
+/// the earliest required retention boundary.
+pub(super) fn required_history_chain(
+    frame: Frame<'_>,
+    node: &Ast,
+    row: usize,
+    state: Option<&ChainState>,
+    budget: &mut MemoryBudget,
+) -> ExecResult<Option<HistoryNeed>> {
+    let plan = chain_plan(node);
+    let mut earliest: Option<HistoryNeed> = None;
+    let mut scope = budget.scope();
+    let mut slot_columns: Vec<Column> = Vec::with_capacity(plan.nodes.len());
+    for (stage_idx, stage_node) in plan.nodes.iter().enumerate() {
+        let Continuation::Own(cmd) = stage_node.continuation() else {
+            return Err(VolasError::Value("invalid chain stage".into()).into());
+        };
+        let stage_state = state.and_then(|chain| {
+            chain
+                .stages
+                .as_slice()
+                .get(stage_idx)
+                .map(|stage| &stage.state)
+        });
+        let stage_frame = Frame::with_slots(frame.data(), &slot_columns)
+            .with_origin(frame.origin())
+            .with_source(frame.source())
+            .with_options(frame.options());
+        let ops = Operands::new(stage_frame, &cmd.series);
+        if let Some(need) = super::recurrence::required_history_command(
+            &ops,
+            &super::bound(cmd),
+            row,
+            stage_state,
+            &mut scope,
+        )? {
+            earliest = Some(match earliest {
+                Some(prev) if prev.retain_from <= need.retain_from => prev,
+                _ => need,
+            });
+        }
+        if stage_idx + 1 < plan.nodes.len() {
+            let col = crate::exec::execute_frame_in(stage_frame, stage_node, &mut scope)?;
+            slot_columns.push(col);
+        }
+    }
+    scope.commit();
+    Ok(earliest)
 }

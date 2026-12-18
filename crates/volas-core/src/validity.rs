@@ -10,9 +10,10 @@
 //! row write only copies a word when snapshots are held. Writes to a buffer word
 //! a snapshot or export can read copy the buffer first.
 
-use std::sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering}};
-use crate::buffer::Buffer;
+use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
+use crate::buffer::{try_alloc_host_vec, Buffer};
 use crate::error::{Result, VolasError};
+use crate::materialization::{AdmittedArc, AdmittedWorkspace};
 
 mod selection;
 
@@ -33,7 +34,6 @@ mod selection;
 pub struct Bitmap {
     /// All packed words, or all but the last for a growing mask.
     full: Buffer<u64>,
-    charge: crate::buffer::StorageCharge,
     /// The growing mask's last word, zero when all words live in the buffer.
     last: u64,
     len: usize,
@@ -53,7 +53,6 @@ impl Clone for Bitmap {
     fn clone(&self) -> Self {
         Self {
             full: self.full.clone(),
-            charge: Default::default(),
             last: self.last,
             len: self.len,
             nulls: self.nulls,
@@ -70,12 +69,54 @@ pub(crate) const fn words_for(len: usize) -> usize {
 }
 
 impl Bitmap {
-    pub(crate) const SHARED_BYTES: usize = size_of::<Self>() + 2 * size_of::<usize>();
+    pub(crate) const SHARED_BYTES: usize = AdmittedArc::<Self>::allocation_bytes() as usize;
+
+    pub(super) fn into_admitted_arc(
+        full: Buffer<u64>,
+        last: u64,
+        len: usize,
+        nulls: usize,
+        prepared: bool,
+        keep_capacity: bool,
+        workspace: &AdmittedWorkspace,
+    ) -> Result<AdmittedArc<Bitmap>> {
+        let bitmap = Bitmap {
+            full,
+            last,
+            len,
+            nulls,
+            fact_version: OnceLock::new(),
+            prepared,
+            keep_capacity,
+        };
+        AdmittedArc::try_new(bitmap, &workspace.with_role("validity owner"))
+    }
+
+    pub(super) fn build_funded_arc(
+        mut flags: impl ExactSizeIterator<Item = bool>,
+        nulls: usize,
+        capacity: usize,
+        prepared: bool,
+        workspace: &AdmittedWorkspace,
+    ) -> Result<AdmittedArc<Bitmap>> {
+        let len = flags.len();
+        let words_ws = workspace.with_role("validity words");
+        let mut words = words_ws.vec(capacity)?;
+        for _ in 0..words_for(len) {
+            let word = flags.by_ref().take(64).enumerate().fold(0u64, |word, (bit, valid)| {
+                word | (u64::from(valid) << bit)
+            });
+            words.try_push(word, &words_ws)?;
+        }
+        let full = Buffer::from_admitted(words, &words_ws)?;
+        Self::into_admitted_arc(full, 0, len, nulls, prepared, false, workspace)
+    }
+
     /// A mask of `len` bits from all of its packed words (the last one included).
     fn from_words(words: Vec<u64>, len: usize, nulls: usize) -> Bitmap {
         debug_assert_eq!(words.len(), words_for(len));
         Bitmap {
-            full: Buffer::from_vec(words), charge: Default::default(), last: 0, len, nulls, fact_version: OnceLock::new(),
+            full: Buffer::from_vec(words), last: 0, len, nulls, fact_version: OnceLock::new(),
             prepared: false, keep_capacity: false,
         }
     }
@@ -117,7 +158,7 @@ impl Bitmap {
     /// An all-present mask of `len` bits (every value valid), admitted against
     /// host physical memory before allocating.
     pub fn all_valid(len: usize) -> Result<Bitmap> {
-        let mut words = crate::reserve_rows(words_for(len), "validity words")?;
+        let mut words = try_alloc_host_vec::<u64>(words_for(len), "validity words")?;
         fill_present(&mut words, len);
         Ok(Bitmap::from_words(words, len, 0))
     }
@@ -125,7 +166,9 @@ impl Bitmap {
     /// Use the first `len` flags (true = present) and treat omitted flags as
     /// missing. Bitmap storage is admitted against host physical memory.
     pub fn from_valid_iter(len: usize, valid: impl IntoIterator<Item = bool>) -> Result<Bitmap> {
-        let words = crate::repeat_rows(0, words_for(len), "validity words")?;
+        let count = words_for(len);
+        let mut words = try_alloc_host_vec::<u64>(count, "validity words")?;
+        words.resize(count, 0);
         Ok(Bitmap::filled(words, len, valid))
     }
 
@@ -206,7 +249,7 @@ struct MissingPrefix {
 enum ValidityStorage {
     #[default]
     Dense,
-    Packed(Arc<Bitmap>),
+    Packed(AdmittedArc<Bitmap>),
     Prefix(MissingPrefix),
 }
 
@@ -252,7 +295,7 @@ impl Clone for Validity {
     fn clone(&self) -> Self {
         match &self.0 {
             ValidityStorage::Packed(bitmap) if !bitmap.keep_capacity || bitmap.nulls != 0 => {
-                Self(ValidityStorage::Packed(Arc::clone(bitmap)))
+                Self(ValidityStorage::Packed(bitmap.clone()))
             }
             ValidityStorage::Prefix(prefix) => Self(ValidityStorage::Prefix(*prefix)),
             _ => Self::dense(),
@@ -260,10 +303,17 @@ impl Clone for Validity {
     }
 }
 
+fn make_mut_untracked(arc: &mut AdmittedArc<Bitmap>) -> &mut Bitmap {
+    if AdmittedArc::get_mut(arc).is_none() {
+        *arc = AdmittedArc::new_untracked((**arc).clone(), "validity owner");
+    }
+    AdmittedArc::get_mut(arc).expect("sole AdmittedArc<Bitmap>")
+}
+
 impl Validity {
     pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
         if let Some(bitmap) = self.packed() {
-            bitmap.charge.admit(scope, 1, Bitmap::SHARED_BYTES as u128, "validity owner")?;
+            bitmap.owner().admit_in(scope)?;
             bitmap.full.admit_storage_in(scope)?;
         }
         Ok(())
@@ -280,38 +330,14 @@ impl Validity {
         Self::from_flags_workspace_with(flags, prepared, &workspace)
     }
 
-    fn build_funded_bitmap(
-        mut flags: impl ExactSizeIterator<Item = bool>, nulls: usize, capacity: usize, prepared: bool,
-        scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<Arc<Bitmap>> {
-        let len = flags.len();
-        let workspace = scope.workspace("validity words");
-        let mut words = workspace.vec(capacity)?;
-        for _ in 0..words_for(len) {
-            let word = flags.by_ref().take(64).enumerate().fold(0u64, |word, (bit, valid)| {
-                word | (u64::from(valid) << bit)
-            });
-            words.try_push(word, &workspace)?;
-        }
-        let full = Buffer::from_admitted(words, &workspace)?;
-        let bytes = Bitmap::SHARED_BYTES as u128;
-        let reservation = workspace.with_role("validity owner").reserve(1, bytes)?;
-        let charge = crate::buffer::StorageCharge::owned(reservation.into_owner(bytes)?);
-        let bitmap = Bitmap {
-            full, charge, last: 0, len, nulls, fact_version: OnceLock::new(),
-            prepared, keep_capacity: false,
-        };
-        Ok(Arc::new(bitmap))
-    }
-
-    fn packed(&self) -> Option<&Arc<Bitmap>> {
+    fn packed(&self) -> Option<&AdmittedArc<Bitmap>> {
         match &self.0 {
             ValidityStorage::Packed(bitmap) => Some(bitmap),
             _ => None,
         }
     }
 
-    fn packed_mut(&mut self) -> Option<&mut Arc<Bitmap>> {
+    fn packed_mut(&mut self) -> Option<&mut AdmittedArc<Bitmap>> {
         match &mut self.0 {
             ValidityStorage::Packed(bitmap) => Some(bitmap),
             _ => None,
@@ -357,7 +383,7 @@ impl Validity {
         if bm.null_count() == 0 {
             Self::dense()
         } else {
-            Self(ValidityStorage::Packed(Arc::new(bm)))
+            Self(ValidityStorage::Packed(AdmittedArc::new_untracked(bm, "validity owner")))
         }
     }
 
@@ -389,7 +415,9 @@ impl Validity {
             return Ok(Validity::dense());
         }
         // Rows `..present` are present and row `present` is the first hole.
-        let mut words = crate::repeat_rows(0, words_for(len), "validity words")?;
+        let count = words_for(len);
+        let mut words = try_alloc_host_vec::<u64>(count, "validity words")?;
+        words.resize(count, 0);
         words[..present / 64].fill(u64::MAX);
         if !present.is_multiple_of(64) {
             words[present / 64] = (1u64 << (present % 64)) - 1;
@@ -468,7 +496,7 @@ impl Validity {
         match &self.0 {
             ValidityStorage::Dense => valid,
             ValidityStorage::Packed(arc) => {
-                arc.get_in_bounds(i) == valid || Arc::strong_count(arc) == 1
+                arc.get_in_bounds(i) == valid || AdmittedArc::strong_count(arc) == 1
             }
             ValidityStorage::Prefix(prefix) => (i >= prefix.missing) == valid,
         }
@@ -490,7 +518,7 @@ impl Validity {
                 // dense — preserving the "Some ⇒ has a missing value" invariant that
                 // `has_nulls` / `null_count` / `PartialEq` / the NA-aware export paths
                 // rely on. The bitmap keeps its missing count, so this is O(1).
-                let bm = Arc::make_mut(arc);
+                let bm = make_mut_untracked(arc);
                 bm.set(i, valid);
                 if bm.null_count() == 0 && !bm.prepared && !bm.keep_capacity {
                     self.0 = ValidityStorage::Dense;
@@ -505,7 +533,7 @@ impl Validity {
     fn materialize_missing(&mut self, i: usize, len: usize) -> Result<()> {
         let mut bm = Bitmap::all_valid(len)?;
         bm.set(i, false);
-        self.0 = ValidityStorage::Packed(Arc::new(bm));
+        self.0 = ValidityStorage::Packed(AdmittedArc::new_untracked(bm, "validity owner"));
         Ok(())
     }
 
@@ -515,22 +543,18 @@ impl Validity {
         self.materialize_missing(i, len).expect("column length fits validity bitmap");
     }
 
-    pub(crate) fn keeps_capacity(&self) -> bool {
-        self.packed().is_some_and(|bits| bits.keep_capacity)
-    }
-
     pub(crate) fn growth_needs_staging(&self, len: usize, added: usize, missing: bool, replacement: Option<bool>) -> Result<bool> {
         if let Some(bits) = self.packed() {
             let total = len.checked_add(added)
                 .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
-            return Ok(Arc::strong_count(bits) != 1 || bits.growth_range(total, replacement)
+            return Ok(AdmittedArc::strong_count(bits) != 1 || bits.growth_range(total, replacement)
                 .is_some_and(|(from, spare)| !bits.full.is_reserved_from(from, spare)));
         }
         Ok(self.growth_bytes_for_edit(len, added, missing, replacement)? != 0)
     }
 
     pub(crate) fn mark_growth_prepared(&mut self) {
-        if let Some(bits) = self.packed_mut().and_then(Arc::get_mut) {
+        if let Some(bits) = self.packed_mut().and_then(AdmittedArc::get_mut) {
             bits.prepared = true;
         }
     }
@@ -548,8 +572,8 @@ impl Validity {
         let full = words_for(total).saturating_sub(1);
         if let Some(arc) = self.packed() {
             let Some((from, add)) = arc.growth_range(total, replacement) else { return Ok(0); };
-            if Arc::strong_count(arc) > 1 {
-                // `Arc::make_mut` will clone `arc.full`, so the allocation will no longer
+            if AdmittedArc::strong_count(arc) > 1 {
+                // Cloning `arc` will clone `arc.full`, so the allocation will no longer
                 // be uniquely owned even if `arc.full` currently has a single owner.
                 return arc.full.growth_bytes_after_clone(from, add);
             }
@@ -566,7 +590,7 @@ impl Validity {
     }
 
     /// Bytes [`stage_scatter_funded`](Self::stage_scatter_funded) will require
-    /// on a clone of `self` (where any packed `Arc<Bitmap>` is guaranteed shared).
+    /// on a clone of `self` (where any packed `AdmittedArc<Bitmap>` is guaranteed shared).
     pub(crate) fn scatter_growth_bytes_after_clone(&self, len: usize, from: usize, missing: bool) -> Result<u128> {
         self.scatter_growth_bytes_with(len, from, missing, true)
     }
@@ -578,7 +602,7 @@ impl Validity {
         if let Some(arc) = self.packed() {
             let cur = arc.full.len();
             let word = (from / 64).min(cur);
-            if cloned || Arc::strong_count(arc) > 1 {
+            if cloned || AdmittedArc::strong_count(arc) > 1 {
                 return arc.full.growth_bytes_after_clone(word, 0)
                     .map(|bytes| bytes + arc.tail_bytes());
             }
@@ -599,58 +623,37 @@ impl Validity {
     /// Fallibly make bits from `from` on exclusively writable without publishing
     /// a 0-null bitmap on `self`: when `self` is already masked its full words
     /// are made exclusive in place; when dense and `missing` is true, returns a
-    /// staged all-valid `Arc<Bitmap>` ready to install in O(1) at commit.
-    pub(crate) fn stage_scatter(&mut self, len: usize, from: usize, missing: bool) -> Result<Option<Arc<Bitmap>>> {
-        let mut budget = crate::MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        let staged = self.stage_scatter_funded(len, from, missing, &mut scope)?;
-        scope.commit();
-        Ok(staged)
-    }
-
-    pub(crate) fn stage_scatter_funded(
-        &mut self,
-        len: usize,
-        from: usize,
-        missing: bool,
-        scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<Option<Arc<Bitmap>>> {
+    /// staged `AdmittedArc<Bitmap>` ready to install in O(1) at commit.
+    pub(crate) fn stage_scatter(&mut self, len: usize, from: usize, missing: bool) -> Result<Option<AdmittedArc<Bitmap>>> {
         if self.is_unmasked_storage() && !missing {
             return Ok(None);
         }
         if let Some(arc) = self.packed_mut() {
             let word = (from / 64).min(arc.full.len());
-            let owner = if Arc::strong_count(arc) > 1 {
-                let bytes = Bitmap::SHARED_BYTES as u128;
-                let reservation = scope.workspace("validity owner").reserve(1, bytes)?;
-                Some(reservation.into_owner(bytes)?)
-            } else {
-                None
-            };
-            let bitmap = Arc::make_mut(arc);
-            if let Some(owner) = owner {
-                bitmap.charge = crate::buffer::StorageCharge::owned(owner);
-            }
-            bitmap.full.try_reserve_from_funded(word, 0, scope)?;
+            let bitmap = make_mut_untracked(arc);
+            bitmap.full.try_reserve_from(word, 0)?;
             return Ok(None);
         }
-        let nulls = self.null_count();
-        let bitmap = Self::build_funded_bitmap(
-            (0..len).map(|row| self.is_valid_in_bounds(row)),
-            nulls,
-            words_for(len),
-            true,
-            scope,
-        )?;
-        Ok(Some(bitmap))
+        let count = words_for(len);
+        let mut words = try_alloc_host_vec::<u64>(count, "validity words")?;
+        let mut flags = (0..len).map(|row| self.is_valid_in_bounds(row));
+        for _ in 0..count {
+            let word = flags.by_ref().take(64).enumerate().fold(0u64, |word, (bit, valid)| {
+                word | (u64::from(valid) << bit)
+            });
+            words.push(word);
+        }
+        let mut bm = Bitmap::from_words(words, len, self.null_count());
+        bm.prepared = true;
+        Ok(Some(AdmittedArc::new_untracked(bm, "validity owner")))
     }
 
     /// Install a bitmap staged by [`stage_scatter`](Self::stage_scatter) or mark
     /// an already-exclusive bitmap prepared for a multi-write commit without allocating.
-    pub(crate) fn install_staged(&mut self, staged: Option<Arc<Bitmap>>) {
+    pub(crate) fn install_staged(&mut self, staged: Option<AdmittedArc<Bitmap>>) {
         if let Some(arc) = staged {
             self.0 = ValidityStorage::Packed(arc);
-        } else if let Some(bm) = self.packed_mut().and_then(Arc::get_mut) {
+        } else if let Some(bm) = self.packed_mut().and_then(AdmittedArc::get_mut) {
             bm.prepared = true;
         }
     }
@@ -681,18 +684,7 @@ impl Validity {
         let total = len.checked_add(added)
             .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
         if let Some(arc) = self.packed_mut() {
-            let needs_header = Arc::strong_count(arc) > 1;
-            let bytes = Bitmap::SHARED_BYTES as u128;
-            let owner = if needs_header {
-                let reservation = scope.workspace("validity owner").reserve(1, bytes)?;
-                Some(reservation.publish_from_scope(scope, bytes)?)
-            } else {
-                None
-            };
-            let bitmap = Arc::make_mut(arc);
-            if let Some(owner) = owner {
-                bitmap.charge = crate::buffer::StorageCharge::owned(owner);
-            }
+            let bitmap = AdmittedArc::try_make_mut(arc, &scope.workspace("validity owner"))?;
             if let Some((from, add)) = bitmap.growth_range(total, replacement) {
                 bitmap.full.try_reserve_from_funded(from, add, scope)?;
             }
@@ -700,17 +692,18 @@ impl Validity {
         } else {
             let target = crate::materialization::growth_capacity(words_for(len), words_for(total));
             let nulls = self.null_count();
-            let mut bitmap = Self::build_funded_bitmap(
-                (0..len).map(|row| self.is_valid_in_bounds(row)), nulls, target, true, scope,
+            let workspace = scope.workspace("validity words");
+            let mut bitmap = Bitmap::build_funded_arc(
+                (0..len).map(|row| self.is_valid_in_bounds(row)), nulls, target, true, &workspace,
             )?;
-            Arc::get_mut(&mut bitmap).expect("new bitmap").split_tail();
+            AdmittedArc::get_mut(&mut bitmap).expect("new bitmap").split_tail();
             self.0 = ValidityStorage::Packed(bitmap);
         }
         Ok(())
     }
 
     pub(crate) fn finish_growth(&mut self) {
-        if let Some(b) = self.packed_mut().and_then(Arc::get_mut) { b.prepared = false; }
+        if let Some(b) = self.packed_mut().and_then(AdmittedArc::get_mut) { b.prepared = false; }
         if self.packed().is_some_and(|b| b.nulls == 0 && !b.keep_capacity) {
             self.0 = ValidityStorage::Dense;
         }
@@ -744,13 +737,13 @@ impl Validity {
     fn bitmap_for_append(&mut self, len: usize) -> &mut Bitmap {
         if self.is_unmasked_storage() {
             let bitmap = Bitmap::all_valid(len).expect("admitted column length");
-            self.0 = ValidityStorage::Packed(Arc::new(bitmap));
+            self.0 = ValidityStorage::Packed(AdmittedArc::new_untracked(bitmap, "validity owner"));
         } else if self.has_inline_missing_prefix() {
             self.prepare_scatter(len, len, false).expect("admitted column length");
         }
         let arc = self.packed_mut().expect("bitmap prepared for append");
         debug_assert_eq!(arc.len(), len, "the mask covers the column");
-        Arc::make_mut(arc)
+        make_mut_untracked(arc)
     }
 
     /// Whether this validity masks exactly `len` values: a dense validity fits every

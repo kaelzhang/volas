@@ -11,7 +11,8 @@ use crate::{SpillBudget, SpillExhausted};
 mod dispersion;
 mod fixed;
 
-pub use dispersion::{try_dispersion, CertifiedMoments, Dispersion};
+pub use dispersion::{certified_absolute_deviations, try_dispersion, CertifiedMoments, Dispersion};
+pub(crate) use dispersion::{certify_scaled_variance, scaled_sums, try_certify_wide, try_wide_sums};
 pub use fixed::{
     FixedNumerator, FixedPairMoments, FixedPowerSums, FixedVariance, FIXED_NUMERATOR_LIMBS,
 };
@@ -117,7 +118,7 @@ fn mean_wide(v: &[f64]) -> f64 {
 /// The power of two used to normalize a sample before taking its moments.
 /// An all-zero sample has unit scale. An infinite input yields an infinite scale,
 /// so its normalized value is NaN.
-pub fn sample_scale(xs: impl Iterator<Item = f64>) -> f64 {
+fn sample_scale(xs: impl Iterator<Item = f64>) -> f64 {
     let peak = xs.fold(0.0f64, |m, x| m.max(x.abs()));
     if peak == 0.0 { 1.0 } else { binade(peak) }
 }
@@ -238,8 +239,7 @@ fn wide_skew(xs: impl Iterator<Item = f64>, n: usize, budget: &SpillBudget) -> R
 
 /// Read skewness from a nonzero exact wide variance `m2 = Σδ²/n` and exact
 /// unrounded centered cube `n²·Σx³ − 3n·Σx·Σx² + 2·(Σx)³`.
-#[doc(hidden)]
-pub fn try_read_wide_skew(
+pub(crate) fn try_read_wide_skew(
     variance: Wide, cube: WideExpansion<'_>, n: usize,
 ) -> Result<f64, SpillExhausted> {
     let nf = n as f64;
@@ -256,12 +256,16 @@ pub fn try_read_wide_skew(
     Ok(value)
 }
 
+/// Bias-corrected excess kurtosis from sample size, second central moment, and fourth central moment.
+pub fn read_kurt(n: f64, m2: f64, higher: f64) -> f64 {
+    ((n + 1.0) * higher / (m2 * m2) - 3.0 * (n - 1.0)) * (n - 1.0) / ((n - 2.0) * (n - 3.0))
+}
+
 /// Bias-corrected excess kurtosis from a wide variance and fourth centered moment.
-#[doc(hidden)]
-pub fn read_wide_kurt(variance: Wide, higher: Wide, count: usize) -> f64 {
+pub(crate) fn read_wide_kurt(variance: Wide, higher: Wide, count: usize) -> f64 {
     let (v, exponent) = variance.parts();
     let m2 = if exponent & 1 == 0 { v } else { v * 2.0 };
-    crate::window::read_kurt(count as f64, m2, higher.at(exponent.div_euclid(2) * 4))
+    read_kurt(count as f64, m2, higher.at(exponent.div_euclid(2) * 4))
 }
 
 /// Round a subnormal or near-subnormal asymmetry only after the variance and bias correction.
@@ -525,10 +529,7 @@ pub fn correlation_wide([sxx, syy, sxy]: [Wide; 3]) -> f64 {
 }
 
 /// Normalize an already staged sample by its largest binade.
-#[doc(hidden)]
 pub fn scale_in_place(rows: &mut [f64]) -> f64 {
-    #[cfg(any(test, volas_test_work))]
-    crate::exact::work::count_work(rows.len());
     let scale = sample_scale(rows.iter().copied());
     for row in rows {
         *row /= scale;

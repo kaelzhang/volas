@@ -1,82 +1,156 @@
 //! Typed aggregators for cumulation (replaces stock-pandas's Python callables).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use volas_core::materialization::{hashmap_table_bytes, AllocationOwner, BudgetScope};
-
-use crate::time_frame::TimeFrame;
-
+use volas_core::materialization::{AdmittedArc, AllocationOwner, BudgetScope};
 use volas_core::{
     Column, CombineOp, DType, DataFrame, ReductionOptions, Result, VolasError,
 };
 
-/// A failed time-grid or aggregation operation.
-#[derive(Debug)]
-pub enum TimeError {
-    Core(VolasError),
-    MissingOverrideColumn { column: String },
-    LabelOffGrid { interval: TimeFrame, label: String },
-}
-
-impl std::fmt::Display for TimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Core(error) => std::fmt::Display::fmt(error, f),
-            Self::MissingOverrideColumn { column } => {
-                write!(f, "aggregation spec: column {column:?} is not in the input frame")
-            }
-            Self::LabelOffGrid { interval, label } => write!(
-                f, "time_frame {}: label {label} is not a period start", interval.label(),
-            ),
-        }
-    }
-}
-
-impl std::error::Error for TimeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Core(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<VolasError> for TimeError {
-    fn from(error: VolasError) -> Self {
-        Self::Core(error)
-    }
-}
-
-impl From<TimeError> for VolasError {
-    fn from(error: TimeError) -> Self {
-        match error {
-            TimeError::Core(error) => error,
-            error => Self::Value(error.to_string()),
-        }
-    }
-}
+use crate::error::TimeError;
 
 /// Per-column aggregator assignment, with a default for unlisted columns.
 #[derive(Clone, Debug)]
 pub struct AggSpec {
     pub(crate) default: CombineOp,
     pub(crate) ohlcv_defaults: bool,
-    overrides: Arc<Overrides>,
+    overrides: Overrides,
     pub(crate) options: ReductionOptions,
 }
 
-#[derive(Debug, Default)]
-struct Overrides {
-    data: HashMap<String, CombineOp>,
-    allocation: Mutex<Option<AllocationOwner>>,
+#[derive(Clone, Debug)]
+enum Overrides {
+    Unadmitted(Arc<Vec<(String, CombineOp)>>),
+    Admitted(AdmittedArc<AdmittedOverrides>),
 }
 
-impl Clone for Overrides {
-    fn clone(&self) -> Self {
-        Self { data: self.data.clone(), allocation: Mutex::new(None) }
+#[derive(Debug)]
+pub(crate) struct AdmittedOverrides {
+    entries: Vec<(String, CombineOp, AllocationOwner)>,
+    vec_owner: AllocationOwner,
+}
+
+impl AdmittedOverrides {
+    pub(crate) fn from_pairs<'a>(
+        pairs: impl ExactSizeIterator<Item = (&'a str, CombineOp)>,
+        scope: &mut BudgetScope<'_>,
+    ) -> Result<AdmittedArc<Self>> {
+        let workspace = scope.workspace("aggregation overrides");
+        let mut entries = workspace.vec::<(String, CombineOp, AllocationOwner)>(pairs.len())?;
+        for (name, op) in pairs {
+            let mut owned = workspace.string(name.len())?;
+            owned.try_push_str(name, &workspace)?;
+            let (key, key_owner) = owned.into_parts();
+            entries.try_push((key, op, key_owner), &workspace)?;
+        }
+        let (entries, vec_owner) = entries.into_parts();
+        workspace.arc(Self { entries, vec_owner })
+    }
+
+    fn admit_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
+        self.vec_owner.admit_in(scope)?;
+        for (_, _, key_owner) in &self.entries {
+            key_owner.admit_in(scope)?;
+        }
+        Ok(())
     }
 }
+
+impl Overrides {
+    fn empty() -> Self {
+        Self::Unadmitted(Arc::new(Vec::new()))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Unadmitted(entries) => entries.len(),
+            Self::Admitted(admitted) => admitted.entries.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, name: &str) -> Option<CombineOp> {
+        match self {
+            Self::Unadmitted(entries) => entries
+                .binary_search_by(|(k, _)| k.as_str().cmp(name))
+                .ok()
+                .map(|i| entries[i].1),
+            Self::Admitted(admitted) => admitted
+                .entries
+                .binary_search_by(|(k, _, _)| k.as_str().cmp(name))
+                .ok()
+                .map(|i| admitted.entries[i].1),
+        }
+    }
+
+    fn iter(&self) -> OverridesIter<'_> {
+        match self {
+            Self::Unadmitted(entries) => OverridesIter::Unadmitted(entries.iter()),
+            Self::Admitted(admitted) => OverridesIter::Admitted(admitted.entries.iter()),
+        }
+    }
+
+    fn as_mutable_vec(&mut self) -> &mut Vec<(String, CombineOp)> {
+        if let Self::Admitted(admitted) = self {
+            let entries: Vec<(String, CombineOp)> = admitted
+                .entries
+                .iter()
+                .map(|(k, op, _)| (k.clone(), *op))
+                .collect();
+            *self = Self::Unadmitted(Arc::new(entries));
+        }
+        let Self::Unadmitted(arc) = self else {
+            unreachable!("converted to Unadmitted");
+        };
+        Arc::make_mut(arc)
+    }
+
+    fn insert(&mut self, name: String, op: CombineOp) {
+        let entries = self.as_mutable_vec();
+        match entries.binary_search_by(|(k, _)| k.as_str().cmp(name.as_str())) {
+            Ok(idx) => entries[idx].1 = op,
+            Err(idx) => entries.insert(idx, (name, op)),
+        }
+    }
+
+    fn remove(&mut self, name: &str) {
+        if self.get(name).is_none() {
+            return;
+        }
+        let entries = self.as_mutable_vec();
+        if let Ok(idx) = entries.binary_search_by(|(k, _)| k.as_str().cmp(name)) {
+            entries.remove(idx);
+        }
+    }
+}
+
+pub(crate) enum OverridesIter<'a> {
+    Unadmitted(std::slice::Iter<'a, (String, CombineOp)>),
+    Admitted(std::slice::Iter<'a, (String, CombineOp, AllocationOwner)>),
+}
+
+impl<'a> Iterator for OverridesIter<'a> {
+    type Item = (&'a str, CombineOp);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Unadmitted(iter) => iter.next().map(|(k, op)| (k.as_str(), *op)),
+            Self::Admitted(iter) => iter.next().map(|(k, op, _)| (k.as_str(), *op)),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Unadmitted(iter) => iter.size_hint(),
+            Self::Admitted(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for OverridesIter<'_> {}
 
 const OHLCV_DEFAULTS: [(&str, CombineOp); 5] = [
     ("open", CombineOp::Keep), ("high", CombineOp::Max), ("low", CombineOp::Min),
@@ -100,64 +174,87 @@ impl AggSpec {
         Self {
             default: CombineOp::Replace,
             ohlcv_defaults: true,
-            overrides: Arc::new(Overrides::default()),
+            overrides: Overrides::empty(),
             options: ReductionOptions::default(),
         }
     }
 
     /// A literal spec with a default aggregator and per-column overrides.
     pub fn new(default: CombineOp, by_name: impl IntoIterator<Item = (String, CombineOp)>) -> Self {
+        let mut overrides = Overrides::empty();
+        for (name, op) in by_name {
+            overrides.insert(name, op);
+        }
         AggSpec {
             default,
             ohlcv_defaults: false,
-            overrides: Arc::new(Overrides {
-                data: by_name.into_iter().collect(), allocation: Mutex::new(None),
-            }),
+            overrides,
             options: ReductionOptions::default(),
         }
     }
 
     /// Override (or add) a column's aggregator.
     pub fn set(&mut self, name: impl Into<String>, op: CombineOp) {
-        self.mutable_overrides().insert(name.into(), op);
+        self.overrides.insert(name.into(), op);
     }
 
-    pub(crate) fn overrides(&self) -> &HashMap<String, CombineOp> {
-        &self.overrides.data
+    pub(crate) fn overrides_len(&self) -> usize {
+        self.overrides.len()
     }
 
-    fn mutable_overrides(&mut self) -> &mut HashMap<String, CombineOp> {
-        let overrides = Arc::make_mut(&mut self.overrides);
-        *overrides.allocation.get_mut().unwrap_or_else(|error| error.into_inner()) = None;
-        &mut overrides.data
+    pub(crate) fn sorted_overrides(&self) -> OverridesIter<'_> {
+        self.overrides.iter()
     }
 
-    pub(crate) fn override_bytes(count: usize, name_bytes: u128) -> u128 {
-        hashmap_table_bytes::<String, CombineOp>(count) + name_bytes
-            + (size_of::<Overrides>() + 2 * size_of::<usize>()) as u128
-    }
-
-    pub(crate) fn with_decoded_overrides(
-        self, data: HashMap<String, CombineOp>, owner: AllocationOwner,
+    pub(crate) fn from_admitted_overrides(
+        default: CombineOp,
+        ohlcv_defaults: bool,
+        options: ReductionOptions,
+        admitted: AdmittedArc<AdmittedOverrides>,
     ) -> Self {
         Self {
-            overrides: Arc::new(Overrides { data, allocation: Mutex::new(Some(owner)) }),
-            ..self
+            default,
+            ohlcv_defaults,
+            overrides: Overrides::Admitted(admitted),
+            options,
         }
+    }
+
+    /// Return a clone of this spec whose override storage is admitted on `scope`.
+    pub(crate) fn admitted_in(&self, scope: &mut BudgetScope<'_>) -> Result<Self> {
+        let overrides = match &self.overrides {
+            Overrides::Admitted(admitted) => {
+                admitted.owner().admit_in(scope)?;
+                admitted.admit_in(scope)?;
+                Overrides::Admitted(admitted.clone())
+            }
+            Overrides::Unadmitted(entries) if entries.is_empty() => Overrides::empty(),
+            Overrides::Unadmitted(entries) => {
+                let pairs = entries.iter().map(|(k, op)| (k.as_str(), *op));
+                Overrides::Admitted(AdmittedOverrides::from_pairs(pairs, scope)?)
+            }
+        };
+        Ok(Self {
+            default: self.default,
+            ohlcv_defaults: self.ohlcv_defaults,
+            overrides,
+            options: self.options,
+        })
     }
 
     pub(crate) fn admit_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
-        let mut allocation = self.overrides.allocation.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(owner) = allocation.as_ref() {
-            return owner.admit_in(scope);
+        match &self.overrides {
+            Overrides::Admitted(admitted) => {
+                admitted.owner().admit_in(scope)?;
+                admitted.admit_in(scope)
+            }
+            Overrides::Unadmitted(entries) if entries.is_empty() => Ok(()),
+            Overrides::Unadmitted(entries) => {
+                let pairs = entries.iter().map(|(k, op)| (k.as_str(), *op));
+                let _ = AdmittedOverrides::from_pairs(pairs, scope)?;
+                Ok(())
+            }
         }
-        let data = self.overrides();
-        let bytes = Self::override_bytes(
-            data.capacity(), data.keys().map(|key| key.capacity() as u128).sum(),
-        );
-        let reservation = scope.workspace("aggregation overrides").reserve(data.len(), bytes)?;
-        *allocation = Some(reservation.publish_from_scope(scope, bytes)?);
-        Ok(())
     }
 
     /// Output dtype of aggregating a column with `name` and `raw` dtype.
@@ -169,10 +266,20 @@ impl AggSpec {
     pub(crate) fn empty_aggregate_frame(
         &self,
         source: &DataFrame,
-        scope: &mut volas_core::BudgetScope<'_>,
+        scope: &mut BudgetScope<'_>,
     ) -> Result<DataFrame> {
-        let mut output = source.try_clone_in_budget(scope)?;
-        for (name, column) in source.names().iter().zip(source.columns()) {
+        self.retype_empty_frame(source, source, scope)
+    }
+
+    /// Retype a 0-row `target` frame using the raw input column dtypes from `raw_schema`.
+    pub(crate) fn retype_empty_frame(
+        &self,
+        raw_schema: &DataFrame,
+        target: &DataFrame,
+        scope: &mut BudgetScope<'_>,
+    ) -> Result<DataFrame> {
+        let mut output = target.try_clone_in_budget(scope)?;
+        for (name, column) in raw_schema.names().iter().zip(raw_schema.columns()) {
             let dtype = self.result_dtype(name, column.dtype());
             if dtype != column.dtype() {
                 output.set_column_in_budget(name, Column::na_of(dtype, 0)?, scope)?;
@@ -185,7 +292,7 @@ impl AggSpec {
     /// Explicit per-column assignments.
     #[doc(hidden)]
     pub fn override_names(&self) -> impl Iterator<Item = &str> {
-        self.overrides().keys().map(String::as_str)
+        self.overrides.iter().map(|(name, _)| name)
     }
 
     /// Preserve the source operation for each column the data rename changed.
@@ -193,7 +300,7 @@ impl AggSpec {
         let changed = || before.iter().zip(after).filter(|(old, new)| old != new);
         let mut spec = self.clone();
         for (old, _) in changed() {
-            spec.mutable_overrides().remove(old);
+            spec.overrides.remove(old);
         }
         for (old, new) in changed() {
             spec.set(new.clone(), self.op_for(old));
@@ -208,14 +315,14 @@ impl AggSpec {
     }
 
     fn retain_overrides(&mut self, keep: impl Fn(&str) -> bool) {
-        if self.overrides().keys().any(|name| !keep(name)) {
-            self.mutable_overrides().retain(|name, _| keep(name));
+        if !self.overrides.is_empty() && self.overrides.iter().any(|(name, _)| !keep(name)) {
+            self.overrides.as_mutable_vec().retain(|(name, _)| keep(name));
         }
     }
 
     /// The aggregator for a column (the default if unset).
     pub fn op_for(&self, name: &str) -> CombineOp {
-        self.overrides().get(name).copied().unwrap_or_else(|| {
+        self.overrides.get(name).unwrap_or_else(|| {
             if self.ohlcv_defaults {
                 OHLCV_DEFAULTS.into_iter().find_map(|(key, op)| (key == name).then_some(op))
                     .unwrap_or(self.default)
@@ -427,10 +534,10 @@ mod tests {
         let mut spec = AggSpec::ohlcv();
         spec.check(&df).unwrap(); // `sym` falls back to `last`
         spec.set("sym", CombineOp::Max);
-        assert_eq!(
-            VolasError::from(spec.check(&df).unwrap_err()),
-            VolasError::DType("aggregation spec: cannot max the str column \"sym\"".into())
-        );
+        assert!(matches!(
+            spec.check(&df).unwrap_err(),
+            TimeError::Core(VolasError::DType(msg)) if msg == "aggregation spec: cannot max the str column \"sym\""
+        ));
     }
 
     #[test]
@@ -470,7 +577,7 @@ mod tests {
                     Cumulator::new(TimeFrame::Sec1, AggSpec::new(agg, [])),
                     |mut cum, r| {
                         cum.append(&one_row(col, r), &mut budget)?;
-                        Ok::<_, VolasError>(cum)
+                        Ok::<_, TimeError>(cum)
                     },
                 );
                 match batch {
@@ -509,7 +616,7 @@ mod tests {
                     Err(error) => {
                         assert_eq!((col.dtype(), agg), (DType::Datetime, CombineOp::Sum));
                         assert!(matches!(error, VolasError::DType(_)));
-                        assert!(matches!(folded, Err(VolasError::DType(_))), "{agg:?} {}", col.dtype());
+                        assert!(matches!(folded, Err(TimeError::Core(VolasError::DType(_)))), "{agg:?} {}", col.dtype());
                     }
                 }
             }

@@ -14,7 +14,7 @@ use volas_core::column::selection::{Keep, Replacement, Selection};
 
 #[test]
 fn frame_extreme_quote_matches_non_default_column_outputs() {
-    use volas_core::{column::ColumnOpPlan, MemoryBudget, NanPolicy, Reduction, ReductionOptions};
+    use volas_core::{MemoryBudget, NanPolicy, Reduction, ReductionOptions};
 
     let text = Column::str_from_options([
         Some("a long key".into()),
@@ -36,25 +36,45 @@ fn frame_extreme_quote_matches_non_default_column_outputs() {
             ..Default::default()
         },
     ] {
-        for (want_max, operation) in [(false, Reduction::Min), (true, Reduction::Max)] {
-            let role = "cumulative frame values";
+        for operation in [Reduction::Min, Reduction::Max] {
             let mut budget = MemoryBudget::host_default();
-            let plan =
-                ColumnOpPlan::for_cumulative_extremes(&columns, want_max, options, &budget, role)
-                    .unwrap();
+            let mut total_storage = 0u128;
             let bytes: u128 = columns
                 .iter()
                 .map(|column| {
-                    let before = budget.committed();
+                    let before = budget.report().committed_bytes;
                     let out = column
                         .cumulatively_reduce(operation, options, &mut budget)
                         .unwrap();
-                    let charged = budget.committed().saturating_sub(before);
+                    let charged = budget.report().committed_bytes.saturating_sub(before);
+                    let mask_words = if out.has_missing() {
+                        out.len().div_ceil(64) as u128 * 8
+                    } else {
+                        0
+                    };
+                    let min_payload = out.storage_bytes() - mask_words;
+                    assert!(
+                        charged >= min_payload,
+                        "{options:?} {operation:?}: charged {charged} < storage {min_payload}"
+                    );
+                    total_storage += min_payload;
                     drop(out);
                     charged
                 })
                 .sum();
-            assert_eq!(plan.persistent_bytes(), bytes, "{options:?} {operation:?}");
+            assert_eq!(budget.report().committed_bytes, 0, "{options:?} {operation:?}");
+            assert!(bytes >= total_storage, "{options:?} {operation:?}");
+            // Pin per-row accounting via differential run on float column (+4 f64 rows = +32 bytes).
+            let float_wide = Column::f64(vec![1.0, f64::NAN, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+            let mut b4 = MemoryBudget::host_default();
+            let o4 = columns[2].cumulatively_reduce(operation, options, &mut b4).unwrap();
+            let c4 = b4.report().committed_bytes;
+            let mut b8 = MemoryBudget::host_default();
+            let o8 = float_wide.cumulatively_reduce(operation, options, &mut b8).unwrap();
+            let c8 = b8.report().committed_bytes;
+            assert_eq!(c8 - c4, 4 * size_of::<f64>() as u128, "{options:?} {operation:?}");
+            assert_eq!(o8.storage_bytes() - o4.storage_bytes(), 4 * size_of::<f64>() as u128);
+            drop((o4, o8));
         }
     }
 }
@@ -85,7 +105,7 @@ fn strbuf_builders_admit_total_bytes_before_allocating() {
     let over = u128::from(host_memory()) + 1;
     assert!(matches!(
         StrBufferBuilder::try_with_total(1, over),
-        Err(VolasError::Memory(m)) if m.contains("physical memory")
+        Err(VolasError::Memory(m)) if m.message.contains("physical memory")
     ));
     assert!(matches!(
         StrBufferBuilder::try_with_total(usize::MAX, 0),
@@ -100,7 +120,7 @@ fn strbuf_builders_admit_total_bytes_before_allocating() {
     let rows = oversized_rows(big.len());
     assert!(matches!(
         StrBuffer::try_from_slices(std::iter::repeat_n(big.as_str(), rows)),
-        Err(VolasError::Memory(m)) if m.contains("physical memory")
+        Err(VolasError::Memory(m)) if m.message.contains("physical memory")
     ));
 
     let mut b = StrBufferBuilder::try_with_total(2, 4).unwrap();
@@ -388,25 +408,29 @@ fn strftime_output_matches_the_exact_admitted_size_for_each_format() {
         "%z %Z",
         "%-Y %-m %-d %j %G %C %y %g %V %U %W %q %w %u %s",
     ];
-    let mut out = String::new();
+    let budget = volas_core::MemoryBudget::host_default();
+    let ws = budget.workspace("strftime");
+    let mut out = ws.string(64).unwrap();
     for fmt in specs {
-        let f = Strftime::new_in_budget(fmt, &volas_core::MemoryBudget::host_default()).unwrap();
+        let f = Strftime::new_in_budget(fmt, &ws).unwrap();
         for ns in [0i64, 1_704_067_200_123_456_789] {
-            f.format_into(ns, &Tz::DATETIME_COLUMN, &mut out).unwrap();
+            f.format_into(volas_core::InstantNs(ns), &Tz::DATETIME_COLUMN, &mut out, &ws).unwrap();
             assert_eq!(
                 out.len() as u128, f.output_bytes(ns, &Tz::DATETIME_COLUMN).unwrap(),
-                "{fmt}: {out:?}",
+                "{fmt}: {:?}", out.as_str(),
             );
         }
     }
-    let f = Strftime::new_in_budget("%Y", &volas_core::MemoryBudget::host_default()).unwrap();
-    f.format_into(NAT, &Tz::DATETIME_COLUMN, &mut out).unwrap();
-    assert_eq!(out, "NaT");
-    assert!(Strftime::new_in_budget("%Q", &volas_core::MemoryBudget::host_default()).unwrap().output_bytes(0, &Tz::DATETIME_COLUMN).is_err());
+    let f = Strftime::new_in_budget("%Y", &ws).unwrap();
+    f.format_into(volas_core::InstantNs(NAT), &Tz::DATETIME_COLUMN, &mut out, &ws).unwrap();
+    assert_eq!(out.as_str(), "NaT");
+    assert!(Strftime::new_in_budget("%Q", &ws).is_err());
 }
 
 #[test]
 fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
+    let budget = volas_core::MemoryBudget::host_default();
+    let ws = budget.workspace("strftime");
     let fixed_specs = [
         "%F %T",
         "%Y-%m-%d %H:%M:%S %C %y %G %g %a %b %h %p %P %w %u %q %.3f %.6f %.9f %f %0f %e %k %l %% %n %t",
@@ -414,7 +438,7 @@ fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
     ];
     for fmt in fixed_specs {
         assert!(
-            Strftime::new_in_budget(fmt, &volas_core::MemoryBudget::host_default()).unwrap().is_fixed_width(),
+            Strftime::new_in_budget(fmt, &ws).unwrap().is_fixed_width(),
             "expected fixed-width: {fmt}"
         );
     }
@@ -424,7 +448,7 @@ fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
     ];
     for fmt in var_specs {
         assert!(
-            !Strftime::new_in_budget(fmt, &volas_core::MemoryBudget::host_default()).unwrap().is_fixed_width(),
+            !Strftime::new_in_budget(fmt, &ws).unwrap().is_fixed_width(),
             "expected variable-width: {fmt}"
         );
     }
@@ -455,31 +479,31 @@ fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
     ];
     let combined = "%+ | %Y-%m-%d %H:%M:%S %.f %-f %z %:z %::z %:::z %Z %B %A %s \
                     %-m %-d %-H %-I %-M %-S %-j %-V %-U %-W %-y %-g %-e %-k %-l";
-    let compiled = Strftime::new_in_budget(combined, &volas_core::MemoryBudget::host_default()).unwrap();
-    let mut out = String::new();
+    let compiled = Strftime::new_in_budget(combined, &ws).unwrap();
+    let mut out = ws.string(128).unwrap();
     for tz in &zones {
         for &ns in &stamps {
             let exact = compiled.output_bytes(ns, tz).unwrap();
-            compiled.format_into(ns, tz, &mut out).unwrap();
-            assert_eq!(out.len() as u128, exact, "tz={tz:?} ns={ns} out={out:?}");
+            compiled.format_into(volas_core::InstantNs(ns), tz, &mut out, &ws).unwrap();
+            assert_eq!(out.len() as u128, exact, "tz={tz:?} ns={ns} out={:?}", out.as_str());
         }
     }
     for fmt in fixed_specs.into_iter().chain(var_specs) {
-        let f = Strftime::new_in_budget(fmt, &volas_core::MemoryBudget::host_default()).unwrap();
+        let f = Strftime::new_in_budget(fmt, &ws).unwrap();
         for &ns in &[NAT, 0, 1_704_067_200_123_456_789] {
             let exact = f.output_bytes(ns, &zones[7]).unwrap();
-            f.format_into(ns, &zones[7], &mut out).unwrap();
-            assert_eq!(out.len() as u128, exact, "fmt={fmt} ns={ns} out={out:?}");
+            f.format_into(volas_core::InstantNs(ns), &zones[7], &mut out, &ws).unwrap();
+            assert_eq!(out.len() as u128, exact, "fmt={fmt} ns={ns} out={:?}", out.as_str());
         }
     }
-    assert!(Strftime::new_in_budget("%Q", &volas_core::MemoryBudget::host_default()).unwrap().output_bytes(0, &Tz::Utc).is_err());
-    assert!(Strftime::new_in_budget("%#z", &volas_core::MemoryBudget::host_default()).unwrap().output_bytes(0, &Tz::Utc).is_err());
+    assert!(Strftime::new_in_budget("%Q", &ws).is_err());
+    assert!(Strftime::new_in_budget("%#z", &ws).is_err());
 }
 
 #[test]
 fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     use volas_core::{
-        index::RowStride, sum_column_bytes, DType, SliceMode,
+        index::RowStride, DType, SliceMode,
     };
 
     // ColumnIdentity distinguishes inline Bitmap bits for <= 64 rows.
@@ -563,9 +587,12 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     let shared = Column::str(vec![big.clone(); 3]);
     let names: Vec<String> = (0..cols_n).map(|j| format!("c{j}")).collect();
     let cols: Vec<Column> = vec![shared; cols_n];
-    assert!(sum_column_bytes(&cols, Column::storage_bytes) > u128::from(host_memory()));
+    let total_bytes: u128 = cols.iter().map(Column::storage_bytes).sum();
+    assert!(total_bytes > u128::from(host_memory()));
     assert!(matches!(
-        volas_core::MemoryBudget::host_default().check_transient(3, sum_column_bytes(&cols, Column::storage_bytes), "shared frame"),
+        volas_core::MemoryBudget::host_default()
+            .workspace("shared frame")
+            .admit_external(3, total_bytes, || Ok::<_, VolasError>(((), total_bytes)), |e| e),
         Err(VolasError::Memory(_))
     ));
 

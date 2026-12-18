@@ -4,7 +4,7 @@ use std::ops::Range;
 
 mod codec;
 #[cfg(test)]
-mod extent_tests;
+pub(super) mod extent_tests;
 
 use super::{parameters, Observation};
 use crate::resume::retention::MavpHistory;
@@ -61,8 +61,6 @@ impl MavpSource {
     }
 
     fn observation(&self, row: usize, policy: NanPolicy) -> Result<Option<[f64; 2]>> {
-        #[cfg(volas_test_work)]
-        crate::resume::work::count_mavp_source_read();
         if !self.coverage.contains(&row) {
             return Err(invalid_state());
         }
@@ -73,24 +71,6 @@ impl MavpSource {
         .read([0, 1], policy)
         .map_err(|error| crate::missing::input_error_at_row(error, row))
     }
-}
-
-/// Per-prefix cost of a covered MAVP pass. Point and endpoint widths are exact.
-/// The activity bound includes simultaneous candidate updates and allocation growth.
-pub struct MavpQuote {
-    pub after_words: usize,
-    pub before_words: usize,
-    pub point_words: usize,
-    pub peak_state_bytes: u128,
-    pub retained_price_bytes: u128,
-    pub after_retained_prices: usize,
-}
-
-/// Storage for one covered successor checkpoint.
-pub struct MavpStepQuote {
-    pub words: usize,
-    pub peak_state_bytes: u128,
-    pub retained_price_bytes: u128,
 }
 
 struct Lane {
@@ -134,6 +114,7 @@ pub(in crate::resume) struct Covered {
     prefix: Vec<Observation>,
     lanes: Vec<Lane>,
     candidates: Vec<Update>,
+    _owners: [Option<volas_core::materialization::AllocationOwner>; 3],
 }
 
 impl Covered {
@@ -146,6 +127,7 @@ impl Covered {
             prefix: Vec::new(),
             lanes: Vec::new(),
             candidates: Vec::new(),
+            _owners: [None, None, None],
         }
     }
 
@@ -168,26 +150,31 @@ impl Covered {
 
     fn selection(specs: StageSpecs, operands: [f64; 2]) -> Option<usize> {
         let (min, max, _) = parameters(specs);
-        crate::resume::params::mavp_period(operands[1], min, max).map(|period| period - min)
+        crate::params::mavp_period(operands[1], min, max).map(|period| period - min)
     }
 
     pub(super) fn prepare_growth<T>(
         items: &Vec<T>,
         needed: usize,
         workspace: &AdmittedWorkspace,
-        resident: u128,
-    ) -> Result<Option<Vec<T>>> {
+        _resident: u128,
+    ) -> Result<Option<(Vec<T>, volas_core::materialization::AllocationOwner)>> {
         let Some(capacity) = replacement_capacity(items.capacity(), needed) else {
             return Ok(None);
         };
         std::alloc::Layout::array::<T>(capacity).map_err(|_| capacity_error())?;
-        workspace.alloc_vec(capacity, resident).map(Some)
+        workspace.vec(capacity).map(|v| Some(v.into_parts()))
     }
 
-    fn install_growth<T>(items: &mut Vec<T>, replacement: Option<Vec<T>>) {
-        if let Some(mut replacement) = replacement {
+    fn install_growth<T>(
+        items: &mut Vec<T>,
+        owner_slot: &mut Option<volas_core::materialization::AllocationOwner>,
+        replacement: Option<(Vec<T>, volas_core::materialization::AllocationOwner)>,
+    ) {
+        if let Some((mut replacement, owner)) = replacement {
             replacement.append(items);
             *items = replacement;
+            *owner_slot = Some(owner);
         }
     }
 
@@ -271,14 +258,16 @@ impl Covered {
 
     fn install_retention(
         &mut self, source: &MavpSource, plan: Retention, policy: NanPolicy,
-        replacement: Option<Vec<Observation>>,
+        replacement: Option<(Vec<Observation>, volas_core::materialization::AllocationOwner)>,
     ) {
         if plan.release {
             self.prefix = Vec::new();
+            self._owners[0] = None;
         } else {
-            if let Some(mut next) = replacement {
+            if let Some((mut next, owner)) = replacement {
                 next.extend_from_slice(&self.prefix[plan.discard..]);
                 self.prefix = next;
+                self._owners[0] = Some(owner);
             } else if plan.discard != 0 {
                 self.prefix.drain(..plan.discard);
             }
@@ -346,27 +335,20 @@ impl Covered {
         let next_prefix = Self::prepare_growth(
             &self.prefix, retain.count, &workspace.with_role("MAVP retained observations"), resident,
         )?;
-        resident += capacity_bytes(next_prefix.as_ref());
+        resident += capacity_bytes(next_prefix.as_ref().map(|(v, _)| v));
         let next_lanes = Self::prepare_growth(
             &self.lanes, lane_count, &workspace.with_role("MAVP lane directory"), resident,
         )?;
-        resident += capacity_bytes(next_lanes.as_ref());
+        resident += capacity_bytes(next_lanes.as_ref().map(|(v, _)| v));
         let mut next_candidates =
             Self::prepare_growth(&self.candidates, self.lanes.len(), workspace, resident)?;
-        resident += capacity_bytes(next_candidates.as_ref());
+        resident += capacity_bytes(next_candidates.as_ref().map(|(v, _)| v));
 
-        let candidates = next_candidates.as_mut().unwrap_or(&mut self.candidates);
+        let candidates = next_candidates.as_mut().map_or(&mut self.candidates, |(v, _)| v);
         candidates.resize_with(self.lanes.len(), || Update::Hold);
         let projected = (|| -> volas_core::Result<_> {
             let mut output = None;
             for (lane, candidate) in self.lanes.iter().zip(&mut *candidates) {
-                #[cfg(volas_test_work)]
-                {
-                    volas_numeric::exact::work::count_work(1);
-                    if step.selection != Some(lane.index) {
-                        crate::resume::work::count_unselected_mavp_work();
-                    }
-                }
                 let spec = specs.at(lane.index);
                 let projection = pipeline::preview(candidate, &lane.state, spec, cursor, row, &[step.price], options, workspace, resident)
                     .map_err(crate::resume::StepError::into_volas_error)?;
@@ -376,8 +358,6 @@ impl Covered {
                 }
             }
             if let Some((_, lane, _)) = &mut new_lane {
-                #[cfg(volas_test_work)]
-                volas_numeric::exact::work::count_work(1);
                 let spec = specs.at(lane.index);
                 let storage = workspace.clone();
                 output = lane.state.advance(spec, cursor, row, step.price, options.recursive_clock, options, &storage)?;
@@ -396,11 +376,12 @@ impl Covered {
             candidate.commit(&mut lane.state);
         }
         candidates.clear();
-        if let Some(candidates) = next_candidates {
+        if let Some((candidates, owner)) = next_candidates {
             self.candidates = candidates;
+            self._owners[2] = Some(owner);
         }
         self.install_retention(source, retain, options.nan_policy, next_prefix);
-        Self::install_growth(&mut self.lanes, next_lanes);
+        Self::install_growth(&mut self.lanes, &mut self._owners[1], next_lanes);
         if let Some((at, lane, _)) = new_lane {
             self.lanes.insert(at, lane);
         }
@@ -451,8 +432,6 @@ impl Covered {
         let mut prior = IndicatorCursor { next_row: first, ..IndicatorCursor::new(cursor.history_start) };
         let mut retained = self.prefix.iter().skip_while(|seen| seen.row < first).peekable();
         for row in first..cursor.next_row {
-            #[cfg(volas_test_work)]
-            volas_numeric::exact::work::count_work(1);
             let price = if row < self.retained_to {
                 retained
                     .next_if(|seen| seen.row == row)
@@ -677,7 +656,9 @@ impl Covered {
         state.run = run;
         state.retained_to = retained_to;
         state.visible = visible;
-        state.prefix = workspace.alloc_vec(kept, 0)?;
+        let (prefix, prefix_owner) = workspace.vec(kept)?.into_parts();
+        state.prefix = prefix;
+        state._owners[0] = Some(prefix_owner);
         for i in 0..kept {
             state.prefix.push(read_observation(words, i).ok_or_else(invalid_state)?);
         }
@@ -685,7 +666,7 @@ impl Covered {
             let resident = state.resident();
             let needed = state.lanes.len() + 1;
             let replacement = Self::prepare_growth(&state.lanes, needed, workspace, resident)?;
-            Self::install_growth(&mut state.lanes, replacement);
+            Self::install_growth(&mut state.lanes, &mut state._owners[1], replacement);
             let activity = spec.decode(lane, cursor, workspace)?;
             state.lanes.push(Lane { index, state: activity });
             Ok(())
@@ -810,17 +791,6 @@ fn read_lane(
     Ok((index, spec, width))
 }
 
-fn activity_bytes(
-    specs: StageSpecs,
-    rows: usize,
-    lanes: impl Iterator<Item = usize> + Clone,
-) -> u128 {
-    3 * lanes.clone().count() as u128 * (size_of::<Lane>() + size_of::<Update>()) as u128
-        + lanes
-            .map(|index| specs.at(index).for_prefix(rows).live_bytes())
-            .sum::<u128>()
-}
-
 fn capacity_bytes<T>(buffer: Option<&Vec<T>>) -> u128 {
     buffer.map_or(0, |items| items.capacity() as u128 * size_of::<T>() as u128)
 }
@@ -831,18 +801,6 @@ fn grown_capacity(current: usize, needed: usize) -> usize {
 
 fn replacement_capacity(current: usize, needed: usize) -> Option<usize> {
     (needed > current).then(|| grown_capacity(current, needed))
-}
-
-fn retained_price_bytes(rows: usize) -> u128 {
-    3 * rows as u128 * size_of::<Observation>() as u128
-}
-
-fn quote_scratch_words(specs: StageSpecs, rows: usize) -> usize {
-    let (_, max, kind) = parameters(specs);
-    let warm = MaStage::from_kind(max, kind)
-        .expect("validated MAVP period")
-        .lookback();
-    rows.saturating_sub(warm).min(specs.len())
 }
 
 #[cfg(test)]
@@ -876,7 +834,7 @@ mod tests {
         let codec = codec(3, 0, IndicatorOptions { nan_policy: NanPolicy::Omit, ..Default::default() });
         let budget = MemoryBudget::with_cap(Some(1 << 20));
         let workspace = budget.workspace("MAVP first selection");
-        let prefix = codec.capture_mavp_pass(&source, 0..3, &[], &workspace).unwrap();
+        let prefix = extent_tests::capture_mavp_test(&codec, &source, 0..3, &[], &workspace).unwrap();
         let mut state = codec.restore_mavp(&prefix.after, &source, &workspace).unwrap();
         let cursor = state.cursor();
         let credit = budget.committed();
@@ -891,7 +849,7 @@ mod tests {
         }
         assert!(fired, "the first period must reserve the directory after preparing its state");
         assert!(matches!(result, Err(volas_core::VolasError::Memory(message))
-            if message == "cannot reserve 1 MAVP lane directory"));
+            if message.message == "cannot reserve 1 MAVP lane directory"));
         assert_eq!(state.cursor(), cursor);
         assert_eq!(budget.committed(), credit);
         assert_eq!(output.len(), 1);
@@ -901,7 +859,7 @@ mod tests {
         assert!(words.iter().map(|word| word.to_bits()).eq(prefix.after.iter().map(|word| word.to_bits())));
 
         assert_eq!(codec.advance_mavp(&mut state, &source, &workspace).unwrap(), Some(30.0));
-        let full = codec.capture_mavp_pass(&source, 0..4, &[], &workspace).unwrap();
+        let full = extent_tests::capture_mavp_test(&codec, &source, 0..4, &[], &workspace).unwrap();
         words.resize(state.word_len(), 0.0);
         codec.write_words(&state, &mut words).unwrap();
         assert!(words.iter().map(|word| word.to_bits()).eq(full.after.iter().map(|word| word.to_bits())));
@@ -920,28 +878,15 @@ mod tests {
         let widths = [10, 3_000].map(|max| {
             let codec = codec(max, 1, IndicatorOptions::default());
             let marks = [102, 3_099, 3_101, 3_300];
-            let quote = codec
-                .quote_mavp(&source, source.coverage.clone(), &marks, &workspace)
+            let pass = extent_tests::capture_mavp_test(&codec, &source, source.coverage.clone(), &marks, &workspace)
                 .unwrap();
-            let pass = codec
-                .capture_mavp_pass(&source, source.coverage.clone(), &marks, &workspace)
-                .unwrap();
-            assert_eq!(pass.after.len(), quote.after_words);
-            assert_eq!(pass.before.len(), quote.before_words);
-            assert_eq!(
-                pass.points
-                    .iter()
-                    .map(|(_, words)| words.len())
-                    .sum::<usize>(),
-                quote.point_words
-            );
-            for (_, words) in pass.points.iter() {
+            for (_, words) in &pass.points {
                 codec.restore_mavp(words, &source, &workspace).unwrap();
             }
-            (quote.after_words, quote.before_words)
+            pass.after.len()
         });
         assert_eq!(widths[0], widths[1]);
-        assert!(widths[0].0 <= 122);
+        assert!(widths[0] <= 122);
     }
 
     #[test]
@@ -972,25 +917,21 @@ mod tests {
                 let codec = codec(8, matype, options);
                 let (full_price, full_selector) = (Column::f64(prices.clone()), Column::f64(selectors.clone()));
                 let source = MavpSource::new(&full_price, &full_selector, origin..end, origin ).unwrap();
-                let full = codec.capture_mavp_pass(&source, origin..end, &[], &workspace).unwrap();
-                let prefix = codec.capture_mavp_pass(&source, origin..end - 1, &[], &workspace).unwrap();
+                let full = extent_tests::capture_mavp_test(&codec, &source, origin..end, &[], &workspace).unwrap();
+                let prefix = extent_tests::capture_mavp_test(&codec, &source, origin..end - 1, &[], &workspace).unwrap();
                 let mut state = codec.restore_mavp(&prefix.after, &source, &workspace).unwrap();
                 let dropping = source.with_keep_from(origin + 55).unwrap();
                 codec.retain_mavp_prefix(&mut state, &dropping, &workspace).unwrap();
                 let mut record = vec![0.0; state.word_len()];
                 codec.write_words(&state, &mut record).unwrap();
                 let kind = crate::raw::indicators::MaKind::from_matype(matype).unwrap();
-                // The 35 visible complete inputs already cover the longest
-                // finite period's seven preceding observations under either clock.
                 let expected = if kind.is_finite() { 0 } else { 55 };
                 assert_eq!(record.len() - prefix.after.len(), expected * OBSERVATION_WORDS);
                 let (tail_price, tail_selector) = (Column::f64(prices[55..].to_vec()), Column::f64(selectors[55..].to_vec()));
                 let tail = MavpSource::new(&tail_price, &tail_selector, origin + 55..end, origin + 55 ).unwrap();
                 let mut state = codec.restore_mavp(&record, &tail, &workspace).unwrap();
-                let quote = codec.quote_mavp_step(&state, &tail).unwrap();
                 let stepped = codec.advance_mavp(&mut state, &tail, &workspace).unwrap();
                 assert_eq!(stepped.map(f64::to_bits), Some(full.values.get_f64(prices.len() - 1).to_bits()), "type {matype}");
-                assert_eq!(state.word_len(), quote.words);
             }
         }
     }

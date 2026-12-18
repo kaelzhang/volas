@@ -579,8 +579,10 @@ fn endpoint_only_continuation_promotes_to_checkpoint_when_rewindowed() {
     let bounded_data = bounded.frame().try_clone_in_budget(&mut budget).unwrap();
     let mut restored = LiveFrame::restore(bounded_data, bounded_enc.as_bytes(), &mut budget)
         .expect("re-windowed frame must round-trip");
-    let (s_start, s_len) = source.logical_range();
-    let (r_start, r_len) = restored.logical_range();
+    let s_view = source.visible_view();
+    let (s_start, s_len) = (s_view.resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0), s_view.height());
+    let r_view = restored.visible_view();
+    let (r_start, r_len) = (r_view.resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0), r_view.height());
     assert_eq!(s_len, r_len);
     assert_eq!(
         &restored.frame().column(directive).unwrap().as_f64().unwrap()[r_start..r_start + r_len],
@@ -598,7 +600,8 @@ fn endpoint_only_continuation_promotes_to_checkpoint_when_rewindowed() {
     let mut full_values = seed.to_vec();
     full_values.extend_from_slice(&extra);
     let expected_full = execute(&close_f64_frame(0, &full_values), &ast, options).unwrap();
-    let (vis_start, vis_len) = restored.logical_range();
+    let v = restored.visible_view();
+    let (vis_start, vis_len) = (v.resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0), v.height());
     assert_eq!(vis_len, 3);
     let actual_vis =
         &restored.frame().column(directive).unwrap().as_f64().unwrap()[vis_start..vis_start + vis_len];

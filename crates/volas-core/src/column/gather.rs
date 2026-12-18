@@ -9,26 +9,6 @@ impl Column {
         self.gather_with_spare_funded(rows, 0, "selected column values", scope)
     }
 
-    pub(crate) fn gather_output_bytes(&self, rows: impl ExactSizeIterator<Item = usize>) -> u128 {
-        let count = rows.len() as u128;
-        match &self.data {
-            ColumnValues::F64(v) => if v.is_borrowed() { 0 } else { count.saturating_mul(size_of::<f64>() as u128) },
-            ColumnValues::F32(v) => if v.is_borrowed() { 0 } else { count.saturating_mul(size_of::<f32>() as u128) },
-            ColumnValues::I64(v) => if v.is_borrowed() { 0 } else { count.saturating_mul(size_of::<i64>() as u128) },
-            ColumnValues::I32(v) => if v.is_borrowed() { 0 } else { count.saturating_mul(size_of::<i32>() as u128) },
-            ColumnValues::Bool(v) => if v.is_borrowed() { 0 } else { count },
-            ColumnValues::Datetime(v) => if v.is_borrowed() { 0 } else { count.saturating_mul(size_of::<i64>() as u128) },
-            ColumnValues::Str(v) => {
-                let offsets = count.saturating_add(1).saturating_mul(size_of::<i64>() as u128);
-                let payload = rows.fold(0u128, |sum, row| {
-                    let bytes = if self.is_valid_in_bounds(row) { v.get(row).len() as u128 } else { 0 };
-                    sum.saturating_add(bytes)
-                });
-                offsets.saturating_add(payload)
-            }
-        }
-    }
-
     pub(crate) fn gather_with_spare_funded(
         &self, rows: impl ExactSizeIterator<Item = usize> + Clone, spare: usize,
         role: &'static str,

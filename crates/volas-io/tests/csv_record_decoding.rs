@@ -84,7 +84,7 @@ fn epoch_parsing_is_exact_without_joining_digits() {
     }
 }
 
-fn csv_frame(input: &str, cap: u64, options: &ReadCsvOptions) -> volas_core::Result<DataFrame> {
+fn csv_frame(input: &str, cap: u64, options: &ReadCsvOptions) -> Result<DataFrame, volas_io::IoError> {
     read_csv_reader_in(input.as_bytes(), options, CsvReadSelection { dates: &[], index: None }, &mut MemoryBudget::with_cap(Some(cap)))
 }
 
@@ -96,7 +96,7 @@ fn assert_cap_tracks_peak(input: &str) {
         let cap = (low + high) / 2;
         match csv_frame(input, cap, &options) {
             Ok(_) => high = cap,
-            Err(VolasError::Memory(_)) => low = cap,
+            Err(volas_io::IoError::Core(VolasError::Memory(_))) => low = cap,
             Err(error) => panic!("unexpected CSV error: {error}"),
         }
     }
@@ -107,7 +107,7 @@ fn assert_cap_tracks_peak(input: &str) {
     });
     assert!(frame.is_ok());
     assert!(peak as u64 <= high && high * 10 <= peak as u64 * 11, "cap {high}, peak {peak}");
-    assert!(matches!(csv_frame(input, high - 1, &options), Err(VolasError::Memory(_))));
+    assert!(matches!(csv_frame(input, high - 1, &options), Err(volas_io::IoError::Core(VolasError::Memory(_)))));
 }
 
 #[test]
@@ -164,8 +164,8 @@ fn numeric_inference_keeps_exact_values_and_respects_the_working_set() {
                 let values = frame.column("x").unwrap().as_f64().unwrap();
                 assert_eq!((values[0], values[4094]), (12.0, 0.5));
             }
-            ("12" | ".5", Err(VolasError::Memory(message))) if typing_bytes == 64 * 1024 => {
-                assert!(message.contains("CSV integer values"));
+            ("12" | ".5", Err(volas_io::IoError::Core(VolasError::Memory(message)))) if typing_bytes == 64 * 1024 => {
+                assert!(message.message.contains("CSV integer values"));
             }
             (_, result) => panic!("unexpected CSV result for {tail} with {typing_bytes} bytes: {result:?}"),
         }
@@ -199,7 +199,7 @@ fn quote_errors_report_the_start_of_the_record_across_reads() {
             let input = format!("\u{feff}\r\nx\r\n\"first\r\nvalid\"\r\n\r\n{tail}");
             assert!(matches!(
                 read(input.as_bytes(), true),
-                Err(VolasError::Value(message))
+                Err(volas_io::IoError::Core(VolasError::Value(message)))
                     if message == format!("bad CSV record: record 3 (line 6): {reason}")
             ));
         }
@@ -207,7 +207,7 @@ fn quote_errors_report_the_start_of_the_record_across_reads() {
             let input = b"\r\n\"unclosed";
             assert!(matches!(
                 read(input, has_header),
-                Err(VolasError::Value(message)) if message == format!(
+                Err(volas_io::IoError::Core(VolasError::Value(message))) if message == format!(
                     "bad CSV {context}: record 1 (line 2): unterminated quoted field"
                 )
             ));
@@ -268,7 +268,7 @@ fn missing_markers_apply_after_record_boundaries_and_unescaping() {
             let wrong_width = format!("{input}only;two\r\n");
             assert!(matches!(
                 read(wrong_width.as_bytes()),
-                Err(VolasError::Value(message))
+                Err(volas_io::IoError::Core(VolasError::Value(message)))
                     if message == "bad CSV record: record 4 (line 5): found 2 fields, expected 3"
             ));
         }

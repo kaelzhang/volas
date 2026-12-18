@@ -357,8 +357,10 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
             Reduction::Skew => moments::try_skew(values, &spill).map_err(spill_err)?,
             Reduction::Kurt => moments::try_kurt(values, &spill).map_err(spill_err)?,
             Reduction::Median | Reduction::Quantile { .. } => {
-                let mut sorted = crate::reserve_rows(n, "quantile values")?;
-                sorted.extend_from_slice(values);
+                let q_ws = budget.workspace("quantile values");
+                let mut sorted = q_ws.vec::<f64>(n)?;
+                sorted.try_extend_from_slice(values, &q_ws)?;
+                let sorted = sorted.as_mut_slice();
                 match self.operation {
                     Reduction::Quantile { q, interpolation } => {
                         sorted.sort_unstable_by(f64::total_cmp);
@@ -366,7 +368,7 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
                     }
                     _ => {
                         sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-                        return Ok(moments::sorted_median(&sorted));
+                        return Ok(moments::sorted_median(sorted));
                     }
                 }
             }

@@ -126,7 +126,7 @@ pub(crate) fn require_list_owned<'py>(
     // `__len__` raises `MemoryError` (or `TypeError` if its first item has the wrong kind).
     if let Some(declared) = crate::sequence::declared_len(&value)? {
         let bytes = (declared as u128).saturating_mul(item_bytes as u128);
-        if let Err(err) = volas_core::admit_bytes(declared, bytes, role) {
+        if let Err(err) = MemoryBudget::host_default().workspace(role).reserve(declared, bytes) {
             if declared > 0 {
                 if let Ok(first) = value.get_item(0) {
                     if !first_item_ok(&first) {
@@ -268,7 +268,9 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
         }
         IndexKind::Int64(labels) => {
             state.set_item("kind", "int64")?;
-            let mut copy = volas_core::reserve_rows(labels.len(), "int64 index labels").map_err(pyerr)?;
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(labels.len())
+                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "int64 index labels")))?;
             copy.extend_from_slice(labels);
             state.set_item("labels", from_vec(py, copy)?)?;
         }
@@ -278,7 +280,9 @@ fn index_state<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyDic
         }
         IndexKind::Datetime(labels, tz) => {
             state.set_item("kind", "datetime")?;
-            let mut copy = volas_core::reserve_rows(labels.len(), "datetime index labels").map_err(pyerr)?;
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(labels.len())
+                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "datetime index labels")))?;
             copy.extend_from_slice(labels);
             state.set_item("labels", from_vec(py, copy)?)?;
             state.set_item("tz", tz_state(tz))?;
@@ -344,8 +348,9 @@ impl PyDataFrame {
         let frame = self.inner.frame();
         let heap = PickleHeap::new(py)?;
         let frame_bytes = pickle_frame_bytes(frame, heap.layout());
-        scope
-            .check_transient(frame.height(), frame_bytes, "pickle state bytes")
+        let _ = scope
+            .workspace("pickle state bytes")
+            .reserve(frame.height(), frame_bytes)
             .map_err(pyerr)?;
         let record = self.inner.encode_continuation(&mut scope).map_err(service_pyerr)?;
         let bytes = frame_bytes.saturating_add(heap.frame(py, frame, record.as_bytes().len())?);
@@ -427,7 +432,10 @@ impl PySeries {
         let bytes = pickle_column_bytes(self.inner.data(), layout)
             .saturating_add(pickle_index_bytes(self.inner.index(), self.inner.len(), layout))
             .saturating_add(heap.series(&self.inner));
-        volas_core::admit_bytes(self.inner.len(), bytes, "pickle state bytes").map_err(pyerr)?;
+        let _ = MemoryBudget::host_default()
+            .workspace("pickle state bytes")
+            .reserve(self.inner.len(), bytes)
+            .map_err(pyerr)?;
         let state = state_of(py, "Series")?;
         state.set_item("name", self.inner.name())?;
         state.set_item("column", column_state(py, self.inner.data())?)?;
@@ -457,12 +465,13 @@ impl PyRow {
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         let heap = PickleHeap::new(py)?;
-        volas_core::admit_bytes(
-            self.inner.height(),
-            pickle_frame_bytes(&self.inner, heap.layout()).saturating_add(heap.row(&self.inner)),
-            "pickle state bytes",
-        )
-        .map_err(pyerr)?;
+        let _ = MemoryBudget::host_default()
+            .workspace("pickle state bytes")
+            .reserve(
+                self.inner.height(),
+                pickle_frame_bytes(&self.inner, heap.layout()).saturating_add(heap.row(&self.inner)),
+            )
+            .map_err(pyerr)?;
         let state = state_of(py, "Row")?;
         frame_state(&state, &self.inner)?;
         reduced(state)
@@ -477,7 +486,10 @@ impl PyTimestamp {
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         let heap = PickleHeap::new(py)?;
-        volas_core::admit_bytes(1, heap.timestamp(self.ns, &self.tz), "pickle state bytes").map_err(pyerr)?;
+        let _ = MemoryBudget::host_default()
+            .workspace("pickle state bytes")
+            .reserve(1, heap.timestamp(self.ns, &self.tz))
+            .map_err(pyerr)?;
         let state = state_of(py, "Timestamp")?;
         state.set_item("ns", self.ns)?;
         state.set_item("tz", tz_state(&self.tz))?;

@@ -90,7 +90,7 @@ fn write_index(index: &Index, writer: &mut RecordWriter<'_>) -> Result<()> {
 fn read_index(reader: &mut RecordReader<'_>, scope: &mut BudgetScope<'_>) -> Result<Index> {
     let name = reader.optional_text()?;
     let rows = reader.len()?;
-    crate::index::admit_rows(rows)?;
+    crate::bounds::admit_rows(rows)?;
     let kind = match reader.byte()? {
         0 => IndexKind::Range { start: i64::from_le_bytes(reader.word()?), len: rows },
         1 => {

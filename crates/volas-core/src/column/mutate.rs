@@ -280,10 +280,9 @@ impl Column {
         if values.len() != 1 && values.len() != positions.len() {
             return Err(VolasError::Shape("Series assignment values length != selected rows".into()));
         }
-        budget.transient(|scope| {
-            let source = self.assignable(values, scope)?;
-            self.scatter_assignable(positions, &source, scope)
-        })
+        let mut scope = budget.scope();
+        let source = self.assignable(values, &mut scope)?;
+        self.scatter_assignable(positions, &source, &mut scope)
     }
 
     /// [`scatter`](Self::scatter) on a copy, returned (tests compare whole columns).
@@ -328,22 +327,43 @@ impl Column {
         let ColumnValues::Str(values) = &self.data else {
             return 0;
         };
-        let offsets = (self.len() as u128).saturating_add(1).saturating_mul(size_of::<i64>() as u128);
-        let total_rows = writes.clone().map(|(r, _)| r.len()).fold(0usize, usize::saturating_add);
+        let offsets = (self.len() as u128)
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<i64>() as u128);
+        let total_rows = writes
+            .clone()
+            .map(|(r, _)| r.len())
+            .fold(0usize, usize::saturating_add);
         let written_len = |src: &Column, i: usize| -> u128 {
-            let ColumnValues::Str(s) = &src.data else { return 0; };
+            let ColumnValues::Str(s) = &src.data else {
+                return 0;
+            };
             let idx = if src.len() == 1 { 0 } else { i };
-            if src.is_valid_in_bounds(idx) { s.get(idx).len() as u128 } else { 0 }
+            if src.is_valid_in_bounds(idx) {
+                s.get(idx).len() as u128
+            } else {
+                0
+            }
         };
         let payload = if total_rows == 1 && !self.has_missing() {
-            let (rows, src) = writes.into_iter().find(|(r, _)| !r.is_empty()).expect("nonempty write");
+            let (rows, src) = writes
+                .into_iter()
+                .find(|(r, _)| !r.is_empty())
+                .expect("nonempty write");
             let old = values.get(rows[0]).len() as u128;
             let new = written_len(src, 0);
-            values.slice_payload_bytes(0, self.len()).saturating_sub(old).saturating_add(new)
+            values
+                .slice_payload_bytes(0, self.len())
+                .saturating_sub(old)
+                .saturating_add(new)
         } else if (self.len() as u128).saturating_mul(total_rows as u128) <= 4096 {
             let mut sum = 0u128;
             for row in 0..self.len() {
-                let mut cell = if self.is_valid_in_bounds(row) { values.get(row).len() as u128 } else { 0 };
+                let mut cell = if self.is_valid_in_bounds(row) {
+                    values.get(row).len() as u128
+                } else {
+                    0
+                };
                 for (rows, src) in writes.clone() {
                     for (i, &r) in rows.iter().enumerate() {
                         if r == row {

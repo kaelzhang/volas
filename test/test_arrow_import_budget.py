@@ -22,8 +22,11 @@ _RSS_LIMIT = 2 << 30
 
 
 def _rss(pid):
-    out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
-    return int(out[0]) * 1024 if out else 0
+    out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True)
+    text = out.strip()
+    if not text.isdigit():
+        raise RuntimeError(f"unexpected ps output: {out!r}")
+    return int(text) * 1024
 
 
 def _guarded(code, timeout=120):
@@ -34,7 +37,25 @@ def _guarded(code, timeout=120):
                              text=True, cwd=root)
     deadline, peak = time.monotonic() + timeout, 0
     while child.poll() is None:
-        peak = max(peak, _rss(child.pid))
+        try:
+            rss = _rss(child.pid)
+        except (subprocess.CalledProcessError, RuntimeError) as exc:
+            if child.poll() is not None:
+                break
+            child.kill()
+            child.communicate(timeout=5)
+            pytest.fail(
+                f"cannot measure child RSS (ps unavailable: {exc}): "
+                "refusing to run an unbounded admission probe"
+            )
+        except OSError as exc:
+            child.kill()
+            child.communicate(timeout=5)
+            pytest.fail(
+                f"cannot measure child RSS (ps unavailable: {exc}): "
+                "refusing to run an unbounded admission probe"
+            )
+        peak = max(peak, rss)
         if peak > _RSS_LIMIT or time.monotonic() > deadline:
             child.kill()
             child.communicate()
@@ -366,11 +387,17 @@ def test_max_bytes_counts_stream_directories_values_and_masks():
     base_floats_borrow = _find_exact_cap(
         lambda cap: volas.DataFrame.from_arrow(min_floats, copy=False, max_bytes=cap), 4096
     )
+    base_floats_copy = _find_exact_cap(
+        lambda cap: volas.DataFrame.from_arrow(min_floats, copy=True, max_bytes=cap), 4096
+    )
     base_two_dense_borrow = _find_exact_cap(
         lambda cap: volas.DataFrame.from_arrow(min_two_dense, copy=False, max_bytes=cap), 4096
     )
     base_two_borrow = _find_exact_cap(
         lambda cap: volas.DataFrame.from_arrow(min_two, copy=False, max_bytes=cap), 4096
+    )
+    base_two_copy = _find_exact_cap(
+        lambda cap: volas.DataFrame.from_arrow(min_two, copy=True, max_bytes=cap), 4096
     )
     base_batches_borrow = _find_exact_cap(
         lambda cap: volas.DataFrame.from_arrow(min_batches, copy=False, max_bytes=cap), 4096
@@ -383,10 +410,10 @@ def test_max_bytes_counts_stream_directories_values_and_masks():
     peaks = {}
     for label, table, copy, expected_peak in [
         ("floats_borrow", floats, False, base_floats_borrow),
-        ("floats_copy", floats, True, base_floats_borrow + 8000),
+        ("floats_copy", floats, True, base_floats_copy + 998 * 8),
         ("two_dense_borrow", two_dense, False, base_two_dense_borrow),
         ("two_borrow", two, False, base_two_borrow + (128 - 8)),
-        ("two_copy", two, True, base_two_borrow + (128 - 8) + 16000),
+        ("two_copy", two, True, base_two_copy + 998 * 16 + (128 - 8)),
         ("batches_borrow", batches, False, base_batches_borrow + 998 * 8),
     ]:
         peak = _find_exact_cap(
@@ -406,7 +433,8 @@ def test_max_bytes_counts_stream_directories_values_and_masks():
     assert peaks["two_dense_borrow"] > peaks["floats_borrow"], peaks
     assert peaks["two_borrow"] - peaks["two_dense_borrow"] > 128, peaks
     assert peaks["floats_copy"] - peaks["floats_borrow"] == 8000, peaks
-    assert peaks["two_copy"] - peaks["two_borrow"] == 16000, peaks
+    assert peaks["floats_copy"] - base_floats_copy == 998 * 8, peaks
+    assert peaks["two_copy"] - base_two_copy == 998 * 16 + (128 - 8), peaks
     assert peaks["batches_borrow"] - base_batches_borrow == 998 * 8, peaks
 
 

@@ -16,15 +16,15 @@ pub(super) fn finish_sum(
     window: usize,
     min_periods: usize,
     start_i: usize,
-    out: &mut Vec<f64>,
+    out: &mut [f64],
     budget: &SpillBudget,
 ) -> Result<(), SpillExhausted> {
     let n = data.len();
     let row = |j: usize| data[j];
     let mut amort = SlidingSumState::with_budget(budget);
-    for i in start_i..n {
+    for (i, slot) in out.iter_mut().enumerate().take(n).skip(start_i) {
         amort.try_step(i, window, n, &row)?;
-        out.push(if amort.count() >= min_periods { amort.try_sum_value()? } else { f64::NAN });
+        *slot = if amort.count() >= min_periods { amort.try_sum_value()? } else { f64::NAN };
     }
     Ok(())
 }
@@ -37,22 +37,22 @@ pub(super) fn finish_mean(
     window: usize,
     min_periods: usize,
     start_i: usize,
-    out: &mut Vec<f64>,
+    out: &mut [f64],
     budget: &SpillBudget,
 ) -> Result<(), SpillExhausted> {
     let n = data.len();
     let row = |j: usize| data[j];
     let mut amort = SlidingSumState::with_budget(budget);
-    for i in start_i..n {
+    for (i, slot) in out.iter_mut().enumerate().take(n).skip(start_i) {
         amort.try_step(i, window, n, &row)?;
         let count = amort.count();
-        out.push(if count >= min_periods {
+        *slot = if count >= min_periods {
             let c = amort.try_csum_state()?;
             let m = c.mean(count as f64);
             if m.is_finite() { m } else { amort.try_mean_value(count as f64)? }
         } else {
             f64::NAN
-        });
+        };
     }
     Ok(())
 }

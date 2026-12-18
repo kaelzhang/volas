@@ -8,11 +8,6 @@ use crate::validity::Validity;
 
 use super::{BinOp, BoolOp, CmpOp, Scalar};
 
-/// A bool / i32 column widened to `i64` (for the i64-accumulator reductions).
-pub(super) fn widen_i64<T: Copy + Into<i64>>(v: &[T]) -> Result<Vec<i64>> {
-    stats::collect_rows(v.iter().map(|&x| x.into()))
-}
-
 /// The row a cell at `i` reads after a shift by `n` (`i - n`), when the column of `len`
 /// rows holds it: every `n` is a shift, however large.
 pub(crate) fn shift_source(i: usize, n: isize, len: usize) -> Option<usize> {
@@ -24,7 +19,13 @@ pub(crate) fn shift_source(i: usize, n: isize, len: usize) -> Option<usize> {
 /// region moves as a single `memcpy`.
 pub(super) fn shift_fill<T: Copy>(v: &[T], n: isize, fill: T) -> Result<Vec<T>> {
     let len = v.len();
-    let mut out = crate::repeat_rows(fill, len, "shifted values")?;
+    let budget = crate::MemoryBudget::ephemeral_host();
+    let ws = budget.workspace("shifted values");
+    let mut out_buf = ws.vec::<T>(len)?;
+    for _ in 0..len {
+        out_buf.try_push(fill, &ws)?;
+    }
+    let out = out_buf.as_mut_slice();
     if n >= 0 {
         let n = (n as usize).min(len);
         out[n..].copy_from_slice(&v[..len - n]);
@@ -32,7 +33,7 @@ pub(super) fn shift_fill<T: Copy>(v: &[T], n: isize, fill: T) -> Result<Vec<T>> 
         let n = n.unsigned_abs().min(len);
         out[..len - n].copy_from_slice(&v[n..]);
     }
-    Ok(out)
+    Ok(out_buf.into_parts().0)
 }
 
 /// Extend `av` (validity of an `alen`-long column) with `bv` (a `blen`-long
@@ -87,41 +88,31 @@ pub(super) fn group_by<K: Eq + std::hash::Hash>(
     budget: &crate::MemoryBudget,
     key: impl Fn(usize) -> Option<K>,
 ) -> Result<Vec<(usize, usize, bool)>> {
-    let mut order: Vec<(usize, usize, bool)> = Vec::new();
-    let mut seen: crate::SeededHashMap<K, usize> = Default::default();
+    let order_ws = budget.workspace("distinct group records");
+    let seen_ws = budget.workspace("distinct value table");
+    let mut order = order_ws.vec::<(usize, usize, bool)>(0)?;
+    let mut seen = seen_ws.hash_map::<K, usize>(0)?;
     let mut na: Option<usize> = None;
     for i in 0..len {
         match key(i) {
             None => match na {
-                Some(g) => order[g].1 += 1,
+                Some(g) => order.as_mut_slice()[g].1 += 1,
                 None => {
-                    if order.len() == order.capacity() {
-                        let map_bytes = crate::hashmap_table_bytes::<K, usize>(seen.capacity());
-                        crate::grow_vec_with_base(budget, map_bytes, &mut order, len, "distinct group records")?;
-                    }
                     na = Some(order.len());
-                    order.push((i, 1, true));
+                    order.try_push((i, 1, true), &order_ws)?;
                 }
             },
             Some(k) => match seen.get(&k) {
-                Some(&g) => order[g].1 += 1,
+                Some(&g) => order.as_mut_slice()[g].1 += 1,
                 None => {
-                    if seen.len() == seen.capacity() {
-                        let vec_bytes = (order.capacity() as u128)
-                            .saturating_mul(std::mem::size_of::<(usize, usize, bool)>() as u128);
-                        crate::materialization::grow_hashmap_with_base(budget, vec_bytes, &mut seen, len, "distinct value table")?;
-                    }
-                    if order.len() == order.capacity() {
-                        let map_bytes = crate::hashmap_table_bytes::<K, usize>(seen.capacity());
-                        crate::grow_vec_with_base(budget, map_bytes, &mut order, len, "distinct group records")?;
-                    }
-                    seen.insert(k, order.len());
-                    order.push((i, 1, false));
+                    let idx = order.len();
+                    seen.try_insert(k, idx, &seen_ws)?;
+                    order.try_push((i, 1, false), &order_ws)?;
                 }
             },
         }
     }
-    Ok(order)
+    Ok(order.into_parts().0)
 }
 
 /// Running OR (`or = true`, backs bool `cummax`) / running AND (`cummin`).
@@ -135,9 +126,13 @@ pub(super) fn bool_running(v: &[bool], or: bool) -> Result<Vec<bool>> {
 
 /// Apply a typed operation to paired dense values.
 pub(super) fn float_output<T: Copy, U>(a: &[T], b: &[T], f: impl Fn(T, T) -> U) -> Result<Vec<U>> {
-    let mut out = crate::reserve_rows(a.len(), "column values")?;
-    out.extend(a.iter().zip(b).map(|(&x, &y)| f(x, y)));
-    Ok(out)
+    let budget = crate::MemoryBudget::ephemeral_host();
+    let ws = budget.workspace("column values");
+    let mut out = ws.vec::<U>(a.len())?;
+    for (&x, &y) in a.iter().zip(b) {
+        out.try_push(f(x, y), &ws)?;
+    }
+    Ok(out.into_parts().0)
 }
 
 /// Element-wise `a ∘ b` for `Add` / `Sub` / `Mul` over the positions `valid`

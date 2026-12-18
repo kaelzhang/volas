@@ -54,7 +54,6 @@ impl LiveFrame {
     }
 
     /// Slice `[start, end)` of this frame's data columns only as a fresh tabular [`DataFrame`].
-    #[doc(hidden)]
     pub fn data_slice_in_budget(
         &self,
         start: usize,
@@ -70,7 +69,6 @@ impl LiveFrame {
     }
 
     /// Gather non-computed columns at arbitrary row `positions`.
-    #[doc(hidden)]
     pub fn take_data_in_budget(
         &self,
         positions: &[usize],
@@ -84,7 +82,6 @@ impl LiveFrame {
         Ok(result)
     }
 
-    #[doc(hidden)]
     pub fn take_data_stride_in_budget(
         &self,
         stride: RowStride,
@@ -99,7 +96,6 @@ impl LiveFrame {
     }
 
     /// Project `names` over rows `[start, end)` as a fresh tabular [`DataFrame`].
-    #[doc(hidden)]
     pub fn project(
         &self,
         names: &[String],
@@ -112,7 +108,6 @@ impl LiveFrame {
 
     /// Drop `names` from this live frame, demoting any cached column whose
     /// directive inputs are no longer present in the remaining schema to plain data.
-    #[doc(hidden)]
     pub fn drop_columns(&self, names: &[&str], budget: &mut MemoryBudget) -> Result<Self> {
         let mut scope = budget.scope();
         self.admit_storage_in(&mut scope)?;
@@ -245,23 +240,10 @@ impl LiveFrame {
     ) -> Result<()> {
         let mut scope = budget.scope();
         self.admit_storage_in(&mut scope)?;
-        let mut convert_bytes = 0u128;
-        for (name, col) in rows.names().iter().zip(rows.columns()) {
-            if let Ok(target) = self.frame.column(name) {
-                if col.dtype() != target.dtype() {
-                    convert_bytes = convert_bytes.saturating_add(
-                        volas_core::na_storage_bytes(target.dtype(), rows.height()),
-                    );
-                }
-            }
-        }
-        if convert_bytes > 0 {
-            scope.check_transient(rows.height(), convert_bytes, "converted row columns")?;
-        }
         let (from, shown) = match self.window() {
             Some(w) => (
                 self.frame.height().saturating_sub(w.window_and_margin()),
-                self.logical_range().0,
+                self.visible_view().phys_start().as_usize(),
             ),
             None => (0, 0),
         };
@@ -396,7 +378,7 @@ impl LiveFrame {
         if self.window.is_none() {
             return;
         }
-        let visible_start = self.logical_range().0;
+        let visible_start = self.visible_view().phys_start().as_usize();
         for meta in self.computed.values_mut() {
             if !meta.reach.history.recursive()
                 && meta.valid_rows < visible_start.saturating_sub(meta.reach.lookback)
@@ -466,15 +448,33 @@ impl LiveFrame {
         let prev_height = self.frame.height();
         let existed = self.frame.has_column(name);
         let was_computed = self.is_computed(name);
-        if was_computed {
-            self.computed.remove(name);
-            self.refresh_first_computed();
-            self.retrim_lead(&mut scope)?;
-        }
+        let trimmed_lead = if was_computed {
+            if let Some(lead) = &self.lead {
+                let want = super::lead::wanted_of(
+                    self.computed
+                        .iter()
+                        .filter(|(k, _)| k.as_ref() != name)
+                        .map(|(_, m)| m),
+                    self.origin,
+                );
+                Some(lead.trimmed(want, &mut scope)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Some(pos) = self.frame.column_pos(name) {
             self.frame.replace_column_at(pos, col)?;
         } else {
             self.frame.set_column_in_budget(name, col, &mut scope)?;
+        }
+        if was_computed {
+            self.computed.remove(name);
+            self.refresh_first_computed();
+            if let Some(next_lead) = trimmed_lead {
+                self.lead = next_lead;
+            }
         }
         let new_height = self.frame.height();
         if new_height > prev_height {

@@ -19,9 +19,6 @@ import pytest
 
 import volas_rs
 from volas import DataFrame
-from test.harness.continuation import (
-    KAMA_ACTIVITY, MASS_CASCADE, MAVP_LANE_INDEX_WORDS, WINDOW_SUMMARY, endpoint_with_words, kernel_words, mavp_body,
-)
 
 N = 240
 CLOSE = 100 + np.cumsum(np.random.default_rng(3).standard_normal(N))
@@ -306,7 +303,6 @@ def test_a_boundary_mavp_tail_holding_a_non_finite_input_is_refused(mode):
 def test_compaction_seals_a_carried_mavp_checkpoint_to_the_new_head():
     source = pickle.loads(pickle.dumps(mavp_frame()))
     bounded = DataFrame(source, window=20, max_lookback=[MAVP])
-    assert bounded._physical_height < N
     compacted = state_of(bounded)
     restored = volas_rs._unpickle(compacted)
     assert restored.equals(bounded)

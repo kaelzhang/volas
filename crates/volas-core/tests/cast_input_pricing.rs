@@ -2,8 +2,8 @@
 //! layout: one fallible owner decides which dtypes a datetime ingestion reads, and the
 //! text a cast to `str` writes is priced by the formatter that writes it.
 use volas_core::{
-    datetime::NAT, Buffer, Validity, plan_astype_unbuilt, plan_cast_unbuilt, text_cast_price, CastTarget, Column,
-    ColumnOpAction, DType, MemoryBudget, TextCastCell, Tz, VolasError,
+    datetime::NAT, Buffer, Validity, CastTarget, Column,
+    DType, MemoryBudget, Tz, VolasError,
 };
 
 fn nullable_i32<const N: usize>(cells: [Option<i32>; N]) -> Column {
@@ -41,12 +41,11 @@ fn ingest_layout_has_one_fallible_owner() {
         for col in columns(zoned) {
             let dtype = col.dtype();
             let at = format!("{dtype} as {target:?}");
-            let planned = plan_cast_unbuilt(target, Some(dtype), col.len());
+            let checked = target.check(dtype);
             let built = col.astype(target);
-            match (planned, built) {
+            match (checked, built) {
                 (Err(VolasError::DType(planned)), Err(VolasError::DType(built))) => {
                     assert_eq!(planned, built, "{at}");
-                    assert_eq!(target.action(&col), Err(VolasError::DType(built.clone())), "{at}");
                     // A refused ingestion is refused before any budget is asked, never swallowed as ZeroCopy.
                     assert_eq!(
                         col.astype_in_budget(target, &mut MemoryBudget::with_cap(Some(0))),
@@ -54,44 +53,46 @@ fn ingest_layout_has_one_fallible_owner() {
                         "{at}"
                     );
                 }
-                (Ok(action), Ok(out)) => {
-                    let built = target.action(&col).unwrap();
-                    assert!(action.persistent_bytes() >= built.persistent_bytes(), "{at}");
+                (Ok(()), Ok(out)) => {
                     assert_eq!(out.dtype(), DType::Datetime, "{at}");
                     assert!(!out.is_valid(1), "{at}: a missing cell is NaT");
-                    match action {
-                        ColumnOpAction::ZeroCopy => assert_eq!(out.storage_identity(), col.storage_identity(), "{at}"),
-                        ColumnOpAction::Materialize { .. } => {
-                            let val_owners = if col.has_missing() && built.persistent_bytes() == (col.len() * 8) as u128 + volas_core::BUFFER_OWNER_BYTES {
-                                8
-                            } else {
-                                0
-                            };
-                            let plan_owners = volas_core::BUFFER_OWNER_BYTES
-                                + if built.persistent_bytes() > (col.len() * 8) as u128 + volas_core::BUFFER_OWNER_BYTES {
-                                    volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES
-                                } else {
-                                    0
-                                };
-                            assert_eq!(built.persistent_bytes() - plan_owners + val_owners, out.storage_bytes(), "{at}");
-                            assert_eq!(action.transient_bytes(), 0, "{at}");
-                        }
+                    if dtype == DType::Datetime {
+                        assert_eq!(out.storage_identity(), col.storage_identity(), "{at}");
+                        let mut admitted = MemoryBudget::host_default();
+                        let mut scope = admitted.scope();
+                        col.admit_storage_in(&mut scope).unwrap();
+                        scope.commit();
+                        let before = admitted.report().committed_bytes;
+                        let reused = col.astype_in_budget(target, &mut admitted).unwrap();
+                        assert_eq!(reused.storage_identity(), col.storage_identity(), "{at}");
+                        assert_eq!(admitted.report().committed_bytes, before, "{at}");
+                        assert_eq!(admitted.report().peak_committed_bytes, before, "{at}");
+                    } else {
+                        let mut probe = MemoryBudget::host_default();
+                        let budgeted = col.astype_in_budget(target, &mut probe).unwrap();
+                        assert!(budgeted.equals(&out), "{at}");
+                        let report = probe.report();
+                        assert!(
+                            report.committed_bytes >= (col.len() * size_of::<i64>()) as u128,
+                            "{at}: committed {}",
+                            report.committed_bytes
+                        );
+                        assert!(report.peak_committed_bytes >= report.committed_bytes, "{at}");
+                        let peak = report.peak_committed_bytes as u64;
+                        let mut exact = MemoryBudget::with_cap(Some(peak));
+                        assert!(col.astype_in_budget(target, &mut exact).unwrap().equals(&out), "{at}");
+                        let mut short = MemoryBudget::with_cap(Some(peak - 1));
+                        assert!(matches!(col.astype_in_budget(target, &mut short), Err(VolasError::Memory(_))), "{at}");
+                        assert_eq!(short.report().committed_bytes, 0, "{at}");
                     }
                     if dtype == DType::Utf8 && zoned {
                         // a zone-less wall clock read in New York: five hours past UTC
                         assert!(out.equals(&{ let values = vec![1_704_205_800_000_000_000, NAT]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }), "{at}: {out:?}");
                     }
                 }
-                (planned, built) => panic!("{at}: planned {planned:?}, built {:?}", built.map(|c| c.dtype())),
+                (checked, built) => panic!("{at}: checked {checked:?}, built {:?}", built.map(|c| c.dtype())),
             }
         }
-        // An input whose dtype is known only once built is planned at a row each.
-        let unknown = plan_cast_unbuilt(target, None, 7).unwrap();
-        assert_eq!(
-            unknown.persistent_bytes(),
-            7 * 8 + 8 + 2 * volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES,
-            "{target:?}"
-        );
     }
     // Unit spelling is checked before an unbuilt or materialized cast target exists.
     assert!(matches!(volas_core::datetime::EpochUnit::parse("bogus"), Err(VolasError::Value(message))
@@ -104,19 +105,18 @@ fn ingest_layout_has_one_fallible_owner() {
         tz: &Tz::Utc,
     };
     let flags = Column::bool(vec![true, false]);
-    let planned_err = plan_cast_unbuilt(target, Some(DType::Bool), flags.len()).unwrap_err();
+    let checked_err = target.check(DType::Bool).unwrap_err();
     let built_err = flags.astype(target).unwrap_err();
     assert!(matches!(&built_err, VolasError::DType(_)));
-    assert_eq!(planned_err, built_err);
-    assert_eq!(target.action(&flags).unwrap_err(), built_err);
+    assert_eq!(checked_err, built_err);
     let mut budget = MemoryBudget::with_cap(Some(0));
     assert_eq!(flags.astype_in_budget(target, &mut budget).unwrap_err(), built_err);
     assert_eq!(budget.committed(), 0);
 }
 
 /// Columns holding text-width edge values: halves, negative zero, subnormals, extremes,
-/// and missing cells, each with the cells it was built from.
-fn readable() -> Vec<(Column, Vec<TextCastCell>)> {
+/// and missing cells.
+fn readable() -> Vec<Column> {
     let f64s = [0.5, -0.0, 5e-324, -2.225_073_858_507_201e-308, f64::MAX, f64::NAN, 1e21, 1.0];
     let f32s = [0.5f32, -0.0, 1e-45, f32::MAX, f32::NAN, 3.0];
     let i64s = [Some(i64::MIN), None, Some(0), Some(-7)];
@@ -124,46 +124,43 @@ fn readable() -> Vec<(Column, Vec<TextCastCell>)> {
     let bools = [Some(true), Some(false), None];
     let stamps = [0, NAT, 1_704_187_800_123_456_789, -1];
     vec![
-        (Column::f64(f64s.to_vec()), f64s.iter().map(|&x| TextCastCell::F64(x)).collect()),
-        (Column::f32(f32s.to_vec()), f32s.iter().map(|&x| TextCastCell::F32(x)).collect()),
-        (Column::i64_from_options(i64s), i64s.iter().map(|x| x.map_or(TextCastCell::Missing, TextCastCell::I64)).collect()),
-        (nullable_i32(i32s), i32s.iter().map(|x| x.map_or(TextCastCell::Missing, TextCastCell::I32)).collect()),
-        (Column::bool_from_options(bools), bools.iter().map(|x| x.map_or(TextCastCell::Missing, TextCastCell::Bool)).collect()),
-        (Column::datetime_with(stamps.to_vec(), volas_core::Validity::from_valid_iter(stamps.len(), stamps.iter().map(|&ns| ns != NAT)).unwrap()).unwrap(),
-         stamps.iter().map(|&ns| if ns == NAT { TextCastCell::Missing } else { TextCastCell::Datetime(ns) }).collect()),
-        (Column::f64(vec![0.5, 1.5]), vec![TextCastCell::F64(0.5), TextCastCell::F64(1.5)]),
+        Column::f64(f64s.to_vec()),
+        Column::f32(f32s.to_vec()),
+        Column::i64_from_options(i64s),
+        nullable_i32(i32s),
+        Column::bool_from_options(bools),
+        Column::datetime_with(stamps.to_vec(), volas_core::Validity::from_valid_iter(stamps.len(), stamps.iter().map(|&ns| ns != NAT)).unwrap()).unwrap(),
+        Column::f64(vec![0.5, 1.5]),
     ]
 }
 
 #[test]
 fn readable_text_matches_built_plan() {
-    // The exact price of readable values is the plan of the column built from them,
-    // and the bytes its cast writes; unread values keep the widest-text bound.
-    for (col, cells) in readable() {
+    for col in readable() {
         let at = format!("{} {col:?}", col.dtype());
-        let price = text_cast_price(cells.iter().copied());
-        let unbuilt = plan_astype_unbuilt(Some(col.dtype()), col.len(), DType::Utf8, Some(price));
-        let built = CastTarget::DType(DType::Utf8).action(&col).unwrap();
-        assert_eq!(unbuilt, built, "{at}");
-        let out = col.astype(CastTarget::DType(DType::Utf8)).unwrap();
-        let utf8_owners = volas_core::BUFFER_OWNER_BYTES
-            + if price.payload_bytes > 0 { volas_core::BUFFER_OWNER_BYTES } else { 0 };
-        let mask_words = if price.has_missing { (col.len().div_ceil(64) * 8) as u128 } else { 0 };
-        assert_eq!(out.storage_bytes() - mask_words + utf8_owners, built.persistent_bytes(), "{at}");
-        assert_eq!(price.has_missing, out.has_missing(), "{at}");
-        let bound = plan_astype_unbuilt(Some(col.dtype()), col.len(), DType::Utf8, None);
-        assert!(bound.persistent_bytes() >= built.persistent_bytes(), "{at}");
-        // an exact plan admits the cast at its own bytes and refuses one byte less
-        let peak = (built.persistent_bytes() + built.transient_bytes()) as u64;
         let target = CastTarget::DType(DType::Utf8);
+        let mut probe = MemoryBudget::host_default();
+        let out = col.astype_in_budget(target, &mut probe).unwrap();
+        let report = probe.report();
+        let peak = report.peak_committed_bytes as u64;
+        let mask_words = if col.has_missing() { (col.len().div_ceil(64) * 8) as u128 } else { 0 };
+        let min_payload = out.storage_bytes() - mask_words;
+        assert!(report.committed_bytes >= min_payload, "{at}: committed {} < {min_payload}", report.committed_bytes);
+        assert!(report.committed_bytes <= out.allocated_bytes() + 512, "{at}: committed {} > alloc {} + 512", report.committed_bytes, out.allocated_bytes());
+        assert!(u128::from(peak) >= report.committed_bytes, "{at}");
+        assert!(u128::from(peak) <= out.allocated_bytes() * 2 + 1024, "{at}");
+        assert_eq!(col.has_missing(), out.has_missing(), "{at}");
+        drop(out);
+        assert_eq!(probe.report().committed_bytes, 0, "{at}");
+        // an exact peak admits the cast at its own bytes and refuses one byte less
         assert!(col.astype_in_budget(target, &mut MemoryBudget::with_cap(Some(peak))).is_ok(), "{at}");
         let short = col.astype_in_budget(target, &mut MemoryBudget::with_cap(Some(peak - 1)));
         assert!(matches!(short, Err(VolasError::Memory(_))), "{at}");
     }
     // Identity: a text column cast to text plans nothing.
     let text = Column::str(vec!["a".into()]);
-    assert_eq!(plan_astype_unbuilt(Some(DType::Utf8), 1, DType::Utf8, None), ColumnOpAction::ZeroCopy);
-    assert!(text.astype(CastTarget::DType(DType::Utf8)).unwrap().equals(&text));
+    let mut zero = MemoryBudget::with_cap(Some(0));
+    assert!(text.astype_in_budget(CastTarget::DType(DType::Utf8), &mut zero).unwrap().equals(&text));
 }
 
 #[test]

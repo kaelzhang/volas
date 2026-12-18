@@ -29,7 +29,7 @@ from pathlib import Path
 import pytest
 
 from test.input_admission_fixtures import UNREADABLE
-from test.test_string_materialization_admission import _child_rss_bytes, _host_memory_bytes
+from test.test_string_materialization_admission import _host_memory_bytes, _sample_child_rss_or_fail
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -49,7 +49,9 @@ def run_probe(script, timeout=300):
             out, err = child.communicate(timeout=0.05)
             break
         except subprocess.TimeoutExpired:
-            rss = _child_rss_bytes(child.pid)
+            rss = _sample_child_rss_or_fail(child)
+            if rss is None:
+                continue
             if rss > RSS_CEILING or time.monotonic() > deadline:
                 child.kill()
                 child.communicate()

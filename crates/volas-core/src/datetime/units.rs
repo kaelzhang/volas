@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use volas_numeric::ieee::finite_parts;
 
-use crate::column::CmpOp;
+use crate::ops::CmpOp;
 use crate::error::{Result, VolasError};
 
 use super::{civil, instant_wide, out_of_range, text_preview, Civil, NAT, NS_PER_SEC};
@@ -364,21 +364,57 @@ impl Datetime64Comparison {
     /// so the element loops contain only integer tests and boolean stores.
     /// The counts are read once, in order, where they are (no copy of them is made).
     pub fn compare_values(&self, counts: impl ExactSizeIterator<Item = i64>, op: CmpOp) -> Result<Vec<bool>> {
-        use crate::stats::collect_rows;
         use CmpOp::*;
         let floor = self.floor;
         let on_floor = op.matches(self.on_floor);
+        let budget = crate::MemoryBudget::host_default();
+        let ws = budget.workspace("datetime comparison");
+        let n = counts.len();
+        let mut out = ws.vec::<bool>(n)?;
         match op {
-            Eq if on_floor => collect_rows(counts.map(|raw| raw == floor)),
-            Eq => crate::repeat_rows(false, counts.len(), "datetime comparison"),
-            Ne if on_floor => crate::repeat_rows(true, counts.len(), "datetime comparison"),
-            Ne => collect_rows(counts.map(|raw| raw != floor)),
-            Lt | Le if on_floor => collect_rows(counts.map(|raw| raw >= floor)),
-            Lt | Le => collect_rows(counts.map(|raw| raw > floor)),
-            Gt | Ge if on_floor => collect_rows(counts.map(|raw| raw != NAT && raw <= floor)),
-            Gt | Ge => collect_rows(counts.map(|raw| raw != NAT && raw < floor)),
+            Eq if on_floor => {
+                for raw in counts { out.try_push(raw == floor, &ws)?; }
+            }
+            Eq => {
+                for _ in 0..n { out.try_push(false, &ws)?; }
+            }
+            Ne if on_floor => {
+                for _ in 0..n { out.try_push(true, &ws)?; }
+            }
+            Ne => {
+                for raw in counts { out.try_push(raw != floor, &ws)?; }
+            }
+            Lt | Le if on_floor => {
+                for raw in counts { out.try_push(raw >= floor, &ws)?; }
+            }
+            Lt | Le => {
+                for raw in counts { out.try_push(raw > floor, &ws)?; }
+            }
+            Gt | Ge if on_floor => {
+                for raw in counts { out.try_push(raw != NAT && raw <= floor, &ws)?; }
+            }
+            Gt | Ge => {
+                for raw in counts { out.try_push(raw != NAT && raw < floor, &ws)?; }
+            }
         }
+        Ok(out.into_parts().0)
     }
+}
+
+/// Nanosecond duration of a frequency unit (`D`/`d`, `h`/`H`, `min`/`T`/`m`, `s`/`S`, `ms`, `us`, `ns`).
+pub(super) fn freq_unit_ns(unit: &str) -> Option<i64> {
+    let canonical = match unit {
+        "d" => "D",
+        "H" => "h",
+        "min" | "T" => "m",
+        "S" => "s",
+        "D" | "h" | "m" | "s" | "ms" | "us" | "ns" => unit,
+        _ => return None,
+    };
+    let TimeUnit::Fixed(atto) = TimeUnit::parse(canonical)? else {
+        return None;
+    };
+    i64::try_from(atto / AS_PER_NS).ok()
 }
 
 /// A NumPy `timedelta64[count unit]` value as a nanosecond duration. Its `NaT`

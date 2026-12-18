@@ -3,6 +3,29 @@ use super::*;
 use pyo3::exceptions::PyMemoryError;
 use pyo3::Python;
 
+fn reserve_text_in(out: &mut String, bytes: usize, role: &'static str, budget: &MemoryBudget) -> PyResult<()> {
+    let capacity = out.capacity();
+    if bytes <= capacity - out.len() {
+        return Ok(());
+    }
+    let old_cap = capacity as u128;
+    let needed = (out.len() as u128).saturating_add(bytes as u128);
+    let report = budget.report();
+    let remaining = report
+        .limit_bytes
+        .saturating_sub(report.committed_bytes)
+        .min(isize::MAX as u128);
+    let max_grown = remaining.saturating_sub(old_cap);
+    let grown = old_cap.saturating_mul(2).min(max_grown).max(needed);
+    let peak = old_cap.saturating_add(grown);
+    let _g = budget.workspace(role).reserve(bytes, peak).map_err(crate::errors::pyerr)?;
+    let additional = grown
+        .saturating_sub(out.len() as u128)
+        .min(usize::MAX as u128) as usize;
+    out.try_reserve_exact(additional)
+        .map_err(|_| crate::errors::pyerr(volas_core::materialization::reservation_error(additional, role)))
+}
+
 #[test]
 fn reserve_text_rejects_reallocation_peak_over_budget() {
     let budget = MemoryBudget::with_cap(Some(100));

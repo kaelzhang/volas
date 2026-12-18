@@ -176,10 +176,10 @@ fn the_momentum_family_applies_its_zero_base_to_present_values_only() {
 
 #[test]
 fn a_missing_mavp_period_selects_no_average() {
-    assert_eq!(crate::resume::params::mavp_period(7.9, 2, 30), Some(7));
-    assert_eq!(crate::resume::params::mavp_period(0.0, 2, 30), Some(2));
-    assert_eq!(crate::resume::params::mavp_period(99.0, 2, 30), Some(30));
-    assert_eq!(crate::resume::params::mavp_period(NAN, 2, 30), None);
+    assert_eq!(crate::params::mavp_period(7.9, 2, 30), Some(7));
+    assert_eq!(crate::params::mavp_period(0.0, 2, 30), Some(2));
+    assert_eq!(crate::params::mavp_period(99.0, 2, 30), Some(30));
+    assert_eq!(crate::params::mavp_period(NAN, 2, 30), None);
 }
 
 /// `rsv` is missing before its first full window and while a window holds a missing
@@ -189,7 +189,7 @@ fn rsv_and_kdj_share_one_rsv_with_their_own_warm_up() {
     let opt = prop_options();
     let (high, low, close) = ohlc(30);
     let rsv = values(crate::IndicatorCodec::new(crate::IndicatorKernel::Rsv { period: 9 }, opt)
-        .unwrap().column(&[&col(&high), &col(&low), &col(&close)], 0, &mut budget()).unwrap());
+        .unwrap().column(&[&col(&high), &col(&low), &col(&close)], volas_core::PhysicalRow(0), &mut budget()).unwrap());
     assert!(rsv[..8].iter().all(|v| v.is_nan()) && rsv[8..].iter().all(|v| v.is_finite()));
     let partial = |i: usize| {
         let lo = low[..=i].iter().copied().fold(f64::INFINITY, f64::min);
@@ -208,6 +208,6 @@ fn rsv_and_kdj_share_one_rsv_with_their_own_warm_up() {
     let k = values(prod::kdj_k(&col(&h), &col(&low), &col(&close), 9, 3, 50.0, opt, &mut budget()).unwrap());
     assert!(k[..3].iter().all(|v| v.is_finite()) && k[3..].iter().all(|v| v.is_nan()));
     let r = values(crate::IndicatorCodec::new(crate::IndicatorKernel::Rsv { period: 4 }, opt)
-        .unwrap().column(&[&col(&h), &col(&low), &col(&close)], 0, &mut budget()).unwrap());
+        .unwrap().column(&[&col(&h), &col(&low), &col(&close)], volas_core::PhysicalRow(0), &mut budget()).unwrap());
     assert!(r[3..7].iter().all(|v| v.is_nan()) && r[7].is_finite());
 }

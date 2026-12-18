@@ -325,8 +325,8 @@ fn maximum_scale_recursive_ratio_decodes_and_steps_exact_values() {
                 let step = c
                     .step(
                         &mut restored,
-                        IndicatorInput { columns: &step_cols, origin: n },
-                        n + offset,
+                        IndicatorInput { columns: &step_cols, origin: volas_core::PhysicalRow(n) },
+                        volas_core::PhysicalRow(n + offset),
                         ws,
                     )
                     .unwrap_or_else(|e| panic!("{label} step {offset} failed: {e:?}"));
@@ -363,7 +363,7 @@ fn maximum_scale_trix_scale_switch_row_decodes_and_steps_exact_inf() {
             .expect("max-scale trix:3 must be admitted");
         let next_col = Column::f64(vec![close_vals[n - 1] + 0.5]);
         let step = c
-            .step(&mut restored, IndicatorInput { columns: &[&next_col], origin: n }, n, ws)
+            .step(&mut restored, IndicatorInput { columns: &[&next_col], origin: volas_core::PhysicalRow(n) }, volas_core::PhysicalRow(n), ws)
             .expect("step max-scale trix:3");
         assert_eq!(step, IndicatorStep::Value(Scalar::F64(f64::INFINITY)));
     });

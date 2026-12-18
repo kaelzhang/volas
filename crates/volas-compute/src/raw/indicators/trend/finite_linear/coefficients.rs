@@ -45,33 +45,5 @@ pub(super) fn project_wide(sum: &Dyadic, divisor: &Divisor, remainder_bits: usiz
 }
 
 pub(super) fn try_csum(value: &Dyadic) -> Option<Csum> {
-    // Split into the leading 53 bits and an exact remainder. Each
-    // fragment must fit the binary64 exponent and significand lattice.
-    fn leading(magnitude: &mut Uint<SUM_WORDS>) -> Option<(f64, usize)> {
-        let shift = magnitude.bits().saturating_sub(53);
-        if shift > 2045 { return None; }
-        let (word, offset) = (shift / 64, shift % 64);
-        let high = (magnitude.0[word] >> offset)
-            | if offset == 0 { 0 } else { magnitude.0[word + 1] << (64 - offset) };
-        magnitude.0[word] &= (1_u64 << offset) - 1;
-        magnitude.0[word + 1..].fill(0);
-        Some((f64::from_bits(((shift as u64) << 52) + high), shift))
-    }
-    let mut remaining = value.magnitude;
-    let (mut high, shift) = leading(&mut remaining)?;
-    let mut remainder = remaining;
-    let (mut low, _) = leading(&mut remainder)?;
-    if remainder != Uint::ZERO {
-        // A value just below an exact power of two may need a negative
-        // low word even though its positive remainder does not fit.
-        high = high.next_up();
-        if !high.is_finite() { return None; }
-        let mut complement: Uint<SUM_WORDS> = Uint::<SUM_WORDS>::ONE.shifted(shift);
-        complement.sub(&remaining);
-        low = -leading(&mut complement)?.0;
-        if complement != Uint::ZERO { return None; }
-    }
-    let sign = if value.negative { -1.0 } else { 1.0 };
-    let sum = Csum::from_parts(sign * high, sign * low, true).canonical();
-    sum.is_exact().then_some(sum)
+    volas_numeric::try_csum_from_dyadic(value)
 }

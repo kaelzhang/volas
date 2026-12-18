@@ -27,11 +27,11 @@ pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bo
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let n = close.len();
     if period == 0 || period > n {
-        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
+        return crate::buf::alloc_filled_vec(workspace, n, f64::NAN).map(|(v, _)| v);
     }
     let bars = [high, low, close];
     let prices = |i: usize| [high[i], low[i], close[i]];
-    let mut tp = workspace.alloc_vec::<f64>(n, 0)?;
+    let (mut tp, _tp_owner) = workspace.vec::<f64>(n)?.into_parts();
     tp.extend((0..n).map(|i| {
         let bar = prices(i);
         let value = typical_of(bar);
@@ -43,17 +43,6 @@ pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bo
     cci_slide(bars, &tp, period, workspace)
 }
 }
-
-/// The typical prices and CCI output.
-pub fn cci_workset(rows: usize, period: usize) -> crate::raw::KernelWorkset {
-    let terms = if (1..=rows).contains(&period) {
-        rows
-    } else {
-        0
-    };
-    crate::raw::KernelWorkset::with_scratch::<f64>(rows, terms)
-}
-
 
 /// CCI's sliding pass over the typical prices `tp`, using the certified deviation where possible.
 #[inline(always)]
@@ -68,8 +57,8 @@ fn cci_slide(
     for &x in &tp[..period - 1] {
         sum.add(x);
     }
-    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
-    let spill = crate::admission::admit_wide_spill(period, workspace, out.capacity() as u128 * 8)?;
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let spill = workspace.admit_wide_spill()?;
     let mut clean = true;
     for i in (period - 1)..n {
         sum.add(tp[i]);
@@ -90,6 +79,7 @@ fn cci_slide(
         return Ok(out);
     }
     drop(out);
+    drop(_out_owner);
     cci_nonfinite(bars, tp, period, workspace)
 }
 
@@ -98,13 +88,13 @@ volas_numeric::fma_dispatch! {
 #[inline(never)]
 fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
     let n = tp.len();
-    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
     let mut sum = Csum::default();
     let mut bad = 0usize;
-    let memory = |_| crate::admission::spill_error(workspace, "deviation recovery");
+    let memory = |_| workspace.over_budget_for_spill("deviation recovery");
     let row = |j: usize| tp[j];
     let pf = period as f64;
-    let spill = crate::admission::admit_wide_spill(period, workspace, out.capacity() as u128 * 8)?;
+    let spill = workspace.admit_wide_spill()?;
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
     for i in 0..n {
         let x = tp[i];
@@ -240,7 +230,7 @@ fn cci_parts(
         .value();
     let Some(sum) = crate::raw::kernels::certified_absolute_deviations(
         prices, center, None, budget,
-    ).map_err(|_| crate::admission::spill_error(workspace, "deviation recovery"))? else {
+    ).map_err(|_| workspace.over_budget_for_spill("deviation recovery"))? else {
         return Ok(None);
     };
     let total = sum.value();
@@ -301,7 +291,7 @@ pub(crate) fn cci_borrowed(
     if prices.clone().any(|price| !price.is_finite()) {
         return Ok(f64::NAN);
     }
-    let memory = |_| crate::admission::spill_error(workspace, "deviation recovery");
+    let memory = |_| workspace.over_budget_for_spill("deviation recovery");
     let sum = Csum::try_of(prices.clone(), budget).map_err(memory)?;
     cci_value_with(prices, period, &sum, budget, workspace, |unit| {
         let mut slider = volas_numeric::window::SlidingSumState::with_budget(budget);
@@ -342,7 +332,7 @@ fn cci_exact_window_with(
         return Ok(0.0);
     }
     cci_exact_deviation(bar, rows, budget)
-        .map_err(|_| crate::admission::spill_error(workspace, "deviation recovery"))
+        .map_err(|_| workspace.over_budget_for_spill("deviation recovery"))
 }
 
 fn cci_exact_deviation(

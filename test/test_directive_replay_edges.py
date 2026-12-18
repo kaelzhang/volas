@@ -38,7 +38,6 @@ def test_stochrsi_mama_caches_state_without_retaining_inactive_period_rows(perio
     state = _state(tail)
     assert state['version'] == 9 and isinstance(state['continuation'], bytes)
     # Inactive period rows are not retained in the sliced continuation.
-    assert tail._physical_height == 100
     assert len(state['continuation']) < 8192
     tail.append({'close': values[-1]})
     want = DataFrame({'close': values})[directive]
@@ -55,7 +54,6 @@ def test_nested_slice_replays_from_a_history_that_started_at_nonzero_origin():
     state = _state(tail)
     assert state['version'] == 9 and isinstance(state['continuation'], bytes)
     assert tail.is_computed(directive)
-    assert tail._physical_height == len(tail)
     tail.iloc[0, 0] = 101.5
     replaced = {key: value[511:].copy() for key, value in values.items()}
     replaced['close'][515] = 101.5
@@ -430,7 +428,6 @@ def test_windowed_compaction_many_recursive_columns_and_mixed_raw_guard():
         unbounded.fulfill()
     snap = _state(win)
     assert snap['version'] == 9 and isinstance(snap['continuation'], bytes)
-    assert win._physical_height < len(seed) + len(appends)
     assert all(win.is_computed(d) for d in directives)
     for d in directives:
         assert_exact(win[d].to_numpy(), unbounded[d].to_numpy()[-1:])

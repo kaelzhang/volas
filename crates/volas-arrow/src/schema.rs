@@ -4,7 +4,7 @@ use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_schema::DataType;
 use volas_core::{DType, Result};
 
-use crate::ffi::{check_schema, SchemaKind};
+use crate::c_abi::{check_schema, SchemaKind};
 
 /// The imported dtype and the leaf properties needed for comparison probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +21,11 @@ impl ColumnSchema {
     /// A non-null, aligned and unreleased pointer must address a live Arrow
     /// C-Data schema with valid format, child and dictionary pointers.
     pub unsafe fn from_c_schema(schema: *const FFI_ArrowSchema) -> Result<Self> {
-        check_schema(schema, SchemaKind::Column)?;
+        if check_schema(schema)? != SchemaKind::Column {
+            return Err(volas_core::VolasError::UnsupportedDType(
+                "unsupported Arrow column format \"+s\"".into(),
+            ));
+        }
         let dtype = DataType::try_from(&*schema).map_err(crate::arrow_error)?;
         let leaf = crate::rows::dtype(&dtype);
         Ok(Self {

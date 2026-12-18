@@ -4,7 +4,7 @@
 //! ingestion: one [`CastTarget`]) rewrites the columns built.
 
 use pyo3::{prelude::*, types::PyString};
-use volas_core::{plan_astype_unbuilt, plan_cast_unbuilt, CastTarget, Column, DType, FloatNaNMode, MemoryBudget, MemoryReservation};
+use volas_core::{CastTarget, Column, DType, FloatNaNMode, MemoryBudget, MemoryReservation};
 
 use crate::frame_input::{
     check_column_dtype, check_index_dtype, declared, ColumnBudget, ColumnPlan, Inspected, PyColumnPlan,
@@ -50,7 +50,8 @@ impl HeldPeak {
         let bytes = self.before.saturating_add(held)
             .max(self.building.saturating_add(held).saturating_add(payload))
             .max(self.after.saturating_add(payload));
-        budget.check_transient(self.rows, bytes, role).map_err(pyerr)
+        let _guard = budget.workspace(role).reserve(self.rows, bytes).map_err(pyerr)?;
+        Ok(())
     }
 }
 
@@ -81,17 +82,19 @@ impl<'a> FrameBudget<'a> {
     /// at the most it needs once they are, at the exact text of the values already read.
     fn cast_peak(&self) -> PyResult<u128> {
         let Some(target) = self.cast else { return Ok(0) };
-        let mut persistent = self.retained().saturating_add(self.index.map_or(0, ColumnBudget::index_retained));
-        let mut transient = 0u128;
+        let persistent = self.retained().saturating_add(self.index.map_or(0, ColumnBudget::index_retained));
+        let mut cast_bytes = 0u128;
         for b in &self.columns {
-            let action = match target {
-                CastTarget::Ingest { .. } => plan_cast_unbuilt(target, b.dtype(), b.rows).map_err(pyerr)?,
-                _ => plan_astype_unbuilt(b.dtype(), b.rows, target.dtype(), b.text),
-            };
-            persistent = persistent.saturating_add(action.persistent_bytes());
-            transient = transient.max(action.transient_bytes());
+            let est = unbuilt_cast_bytes(target, b)?;
+            cast_bytes = cast_bytes.saturating_add(est);
         }
-        Ok(persistent.saturating_add(transient))
+        if cast_bytes == 0 {
+            return Ok(persistent);
+        }
+        let count = self.columns.len() + usize::from(self.index.is_some());
+        let directory = (count as u128)
+            .saturating_mul(size_of::<(Column, MemoryReservation)>() as u128);
+        Ok(persistent.saturating_add(cast_bytes).saturating_add(directory))
     }
 
     /// The frame's peak.
@@ -151,7 +154,8 @@ impl<'a> FrameBudget<'a> {
                 Inspected::Planned(plan) => single(plan.as_ref(), budget.limit())?,
                 Inspected::Pending(..) => input.budget(),
             };
-            budget.check_transient(price.rows, retained.saturating_add(held).saturating_add(price.peak), STORAGE)
+            let _ = budget.workspace(STORAGE)
+                .reserve(price.rows, retained.saturating_add(held).saturating_add(price.peak))
                 .map_err(pyerr)?;
             retained = retained.saturating_add(price.retained);
             if matches!(input, Inspected::Planned(_)) {
@@ -183,7 +187,7 @@ impl<'a> FrameBudget<'a> {
         if matches!(cast, Some(CastTarget::Ingest { .. })) {
             let frame = FrameBudget::new(frame.columns, index.as_ref().map(ColumnPlan::budget), cast);
             let peak = frame.peak()?;
-            budget.check_transient(frame.rows(), peak, STORAGE).map_err(pyerr)?;
+            let _ = budget.workspace(STORAGE).reserve(frame.rows(), peak).map_err(pyerr)?;
         }
         Ok((columns, index))
     }
@@ -217,7 +221,7 @@ impl<'a> FrameBudget<'a> {
         let columns = plans.iter().map(|plan| single(plan, host)).collect::<PyResult<Vec<_>>>()?;
         let index = index.map(|plan| single(plan, host)).transpose()?;
         let frame = Self::new(columns, index, cast);
-        budget.check_transient(frame.rows(), frame.peak()?, STORAGE).map_err(pyerr)?;
+        let _ = budget.workspace(STORAGE).reserve(frame.rows(), frame.peak()?).map_err(pyerr)?;
         Ok(frame)
     }
 }
@@ -236,7 +240,7 @@ pub(crate) fn materialize_input_in_budget(
         Inspected::Planned(plan) => *plan,
         pending => {
             let price = pending.budget();
-            budget.check_transient(price.rows, price.peak, role).map_err(pyerr)?;
+            let _ = budget.workspace(role).reserve(price.rows, price.peak).map_err(pyerr)?;
             let frame = FrameBudget::new(vec![price], None, None);
             pending.read(|| frame.held_peak(Some(0)), budget, role)?
         }
@@ -303,8 +307,13 @@ pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
     let count = plans.len() + usize::from(index.is_some());
     let _directory = workspace.reserve(count, count as u128 * size_of::<(Column, MemoryReservation)>() as u128)
         .map_err(pyerr)?;
-    let mut credits = volas_core::reserve_rows(count, STORAGE).map_err(pyerr)?;
-    let mut cols = volas_core::reserve_rows(plans.len(), STORAGE).map_err(pyerr)?;
+    let mut credits = Vec::new();
+    credits
+        .try_reserve_exact(count)
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, STORAGE)))?;
+    let mut cols = Vec::new();
+    cols.try_reserve_exact(plans.len())
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, STORAGE)))?;
     let mut later = frame.columns.iter().chain(&frame.index).fold(0u128, |bytes, price| {
         bytes.saturating_add(price.held).saturating_add(price.retained)
     });
@@ -338,6 +347,81 @@ fn build_source(
         credits.push(workspace.reserve(column.len(), bytes).map_err(pyerr)?);
     }
     Ok(column)
+}
+
+fn astype_str_cell_max(dtype: DType) -> u128 {
+    match dtype {
+        DType::F64 => 1 + 2 + 324,
+        DType::F32 => 1 + 2 + 45,
+        DType::I64 => 20,
+        DType::I32 => 11,
+        DType::Bool => 5,
+        DType::Datetime => 29,
+        DType::Utf8 => 0,
+    }
+}
+
+fn unbuilt_cast_bytes_for_dtype(
+    target: CastTarget<'_>,
+    dtype: DType,
+    rows: usize,
+    text: Option<crate::frame_input::TextCastPrice>,
+) -> u128 {
+    let can_mask_epoch = matches!(
+        target,
+        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Coerce, .. }
+    ) || (dtype.is_float()
+        && matches!(target, CastTarget::Ingest { nan_to_na: FloatNaNMode::AsNA, .. }));
+    let dst = target.dtype();
+    if dtype == dst {
+        return 0;
+    }
+    match (dst, dtype) {
+        (DType::Utf8, _) => {
+            let (payload, has_missing) = match text {
+                Some(price) => (price.payload_bytes, price.has_missing),
+                None => ((rows as u128).saturating_mul(astype_str_cell_max(dtype)), true),
+            };
+            let offsets = (rows as u128).saturating_add(1).saturating_mul(8);
+            let validity = if has_missing { crate::frame_input::mask_bytes(rows) } else { 0 };
+            offsets.saturating_add(payload).saturating_add(validity)
+        }
+        (DType::I64, DType::Datetime) => 0,
+        (DType::Datetime, source) if source == DType::Utf8 || can_mask_epoch => {
+            crate::frame_input::fixed_bytes(dst, rows, true)
+        }
+        (DType::F32 | DType::F64 | DType::I64 | DType::I32, DType::Utf8) => {
+            crate::frame_input::fixed_bytes(dst, rows, true)
+        }
+        (DType::F32 | DType::F64 | DType::I32 | DType::I64 | DType::Datetime | DType::Bool, _) => {
+            crate::frame_input::fixed_bytes(dst, rows, false)
+        }
+    }
+}
+
+fn unbuilt_cast_bytes(target: CastTarget<'_>, b: &ColumnBudget) -> PyResult<u128> {
+    if let Some(dtype) = b.dtype() {
+        target.check(dtype).map_err(pyerr)?;
+        return Ok(unbuilt_cast_bytes_for_dtype(target, dtype, b.rows, b.text));
+    }
+    if matches!(target, CastTarget::Ingest { .. }) && target.dtype() == DType::Datetime {
+        target.check(DType::Utf8).map_err(pyerr)?;
+        return Ok(unbuilt_cast_bytes_for_dtype(target, DType::Utf8, b.rows, None));
+    }
+    let worst = [
+        DType::F64,
+        DType::F32,
+        DType::I64,
+        DType::I32,
+        DType::Bool,
+        DType::Utf8,
+        DType::Datetime,
+    ]
+    .into_iter()
+    .map(|dtype| unbuilt_cast_bytes_for_dtype(target, dtype, b.rows, b.text))
+    .max()
+    .unwrap_or(0);
+    Ok(worst)
 }
 
 #[cfg(test)]

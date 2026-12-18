@@ -6,9 +6,9 @@ use std::collections::VecDeque;
 use crate::quotient::{LimbRational, LimbTotals, QuotientSum, limbs};
 #[cfg(test)]
 use crate::wide::WideSum;
-use crate::{SpillBudget, SpillExhausted};
+use crate::{SpillBudget, SpillExhausted, SpillVec};
 
-use super::{charge, shifted::NonFinite};
+use super::shifted::NonFinite;
 
 enum Row {
     Missing,
@@ -76,11 +76,10 @@ impl<const WEIGHTED: bool, B: Borrow<SpillBudget>> SlidingQuotientSum<WEIGHTED, 
         Self { data: WindowData::new(window), budget }
     }
 
-    #[doc(hidden)]
-    pub fn budget(&self) -> &SpillBudget { self.budget.borrow() }
-
-    #[doc(hidden)]
-    pub fn resident_bytes(&self) -> u128 { self.data.resident_bytes() }
+    /// Bytes currently charged by this window against its [`SpillBudget`].
+    pub fn resident_bytes(&self) -> u128 {
+        self.data.resident_bytes()
+    }
 
     /// Advance while the previous endpoint remains funded.
     pub fn try_step_in(
@@ -127,7 +126,7 @@ impl<const WEIGHTED: bool, B: Borrow<SpillBudget>> SlidingQuotientSum<WEIGHTED, 
             let special = self.data.specials.special();
             return Ok(Some(if special.is_nan() { f64::NAN } else { special / crate::wide::expansion_sign(divisor) }));
         }
-        self.data.totals.divided_by(WEIGHTED, divisor, self.budget()).map(Some)
+        self.data.totals.divided_by(WEIGHTED, divisor, self.budget.borrow()).map(Some)
     }
 }
 
@@ -159,11 +158,10 @@ impl WindowData {
         incoming: impl FnOnce() -> Result<Row, SpillExhausted>,
     ) -> Result<(), SpillExhausted> {
         let new_table = if capacity > self.rows.capacity() {
-            Some(limbs::Buffer::new(budget, capacity)?)
+            Some(SpillVec::try_with_capacity(capacity, budget)?)
         } else {
             None
         };
-        charge(1);
         let incoming = incoming()?;
         let added_bytes = incoming.finite().map_or(0, LimbRational::bytes);
         let incoming_charge = budget.hold(added_bytes)?;
@@ -311,12 +309,12 @@ fn quotient_window_refuses_unadmitted_growth_and_can_retry() {
     let (budget, account) = crate::partials::spill_account::allowance(bytes - 1);
     let mut window = SlidingQuotientSum::<false, _>::new(16, &budget);
     assert_eq!(window.try_step_in(3, |_, _| Ok(None)), Err(SpillExhausted));
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
     account.set_cap(bytes + 1024);
     window.try_step_in(3, |_, _| Ok(None)).unwrap();
-    assert_eq!(budget.live_bytes(), window.data.resident_bytes());
+    assert_eq!(budget.report().live_bytes, window.data.resident_bytes());
     drop(window);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }
 
 #[cfg(test)]

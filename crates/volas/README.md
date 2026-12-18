@@ -376,7 +376,7 @@ for column in [&batch, live.frame().column("rising").unwrap()] {
   rejected before reading rows and returned as `Err(VolasError::Value(_))`.
 
 ```rust
-use volas::compute::window::{self, WindowMetric, WindowRequest};
+use volas::compute::window::{self, ObsCount, RowSpan, WindowMetric, WindowRequest, WindowSpan};
 use volas::{Column, MemoryBudget, ReductionOptions, VolasError};
 
 let values = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
@@ -389,8 +389,8 @@ assert_eq!(avg.to_f64_vec().unwrap()[3], 3.5);
 
 // Equivalent typed WindowRequest (supports centered windows and run_frame).
 let req = WindowRequest::Trailing {
-    window: 2,
-    min_periods: 2,
+    span: WindowSpan::Fixed(RowSpan(2)),
+    min_periods: ObsCount(2),
     center: false,
     metric: WindowMetric::Mean,
     options: ReductionOptions::default(),
@@ -577,7 +577,7 @@ coarse row in `FoldOutcome::Updated` with `replaced_last_fine: false`.
 
 ```rust
 use volas::{Column, CombineOp, DataFrame, Index, IndexKind, MemoryBudget, TimeFrame, Tz, VolasError};
-use volas::time::{cumulate, AggSpec, Cumulator, FoldOutcome};
+use volas::time::{cumulate, AggSpec, Cumulator, FoldOutcome, TimeError};
 
 let bars = |labels: Vec<i64>, values: Vec<i64>| {
     let index = Index::new(None, IndexKind::Datetime(labels.into(), Tz::Utc)).unwrap();
@@ -613,7 +613,7 @@ for use_rollover in [false, true] {
 
 let positions = DataFrame::from_columns(vec!["close".into()], vec![Column::i64(vec![42])], 1).unwrap();
 assert!(matches!(cumulate(&positions, tf, &AggSpec::new(CombineOp::Replace, [])),
-    Err(VolasError::DType(_))));
+    Err(TimeError::Core(VolasError::DType(_)))));
 ```
 
 Python's `DataFrame(data, time_frame=...)` displays already aggregated rows as
@@ -636,14 +636,13 @@ panics on bad input. Malformed syntax and unknown explicit commands are reported
 at `parse`. Bare names are resolved against the frame during execution.
 
 ```rust
-use volas::VolasError;
-use volas::directive::parse;
+use volas::directive::{parse, DirectiveError};
 
 let ok = parse("ma:2");
 assert!(ok.is_ok());
 
-assert!(matches!(parse("definitely_not_an_indicator:5"), Err(VolasError::Directive(_))));
-assert!(matches!(parse("ma:)"), Err(VolasError::Parse(_))));
+assert!(matches!(parse("definitely_not_an_indicator:5"), Err(DirectiveError::Directive(_))));
+assert!(matches!(parse("ma:)"), Err(DirectiveError::Parse(_))));
 ```
 
 ## Crate layout

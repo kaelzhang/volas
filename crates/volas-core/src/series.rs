@@ -123,46 +123,41 @@ impl Series {
             return Ok(self.clone());
         }
         let role = "drop missing series bytes";
-        let data_bytes = match self.data.dtype() {
-            crate::DType::Utf8 => {
-                let mut payload = 0u128;
-                for i in 0..self.len() {
-                    if self.data.is_valid(i) {
-                        payload += self.data.str_at(i).map_or(0, str::len) as u128;
-                    }
-                }
-                crate::column::selection::storage_bytes(crate::DType::Utf8, count, false, payload)
-            }
-            dtype => crate::column::selection::storage_bytes(dtype, count, false, 0),
-        };
-        let index_bytes = match self.index.kind() {
-            crate::IndexKind::Str(s) => {
-                let mut payload = 0u128;
-                for i in 0..self.len() {
-                    if self.data.is_valid(i) {
-                        payload += s.get(i).len() as u128;
-                    }
-                }
-                crate::column::selection::storage_bytes(crate::DType::Utf8, count, false, payload)
-            }
-            crate::IndexKind::Int64(_) | crate::IndexKind::Datetime(_, _) => {
-                crate::column::selection::storage_bytes(crate::DType::I64, count, false, 0)
-            }
-            crate::IndexKind::Range { .. } | crate::IndexKind::IntRange(_) => 0,
-        };
-        let positions_bytes = (count as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
-        let shared_index_bytes = SharedIndex::BYTES
-            + self.index.name().map_or(0, str::len) as u128;
-        budget.check_transient(
-            count,
-            data_bytes
-                .saturating_add(index_bytes)
-                .saturating_add(positions_bytes)
-                .saturating_add(shared_index_bytes),
-            role,
-        )?;
         let mut scope = budget.scope();
         let workspace = scope.workspace(role);
+        let positions_bytes = (count as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
+        let data_payload = if let crate::ColumnView::Str(values, _) = self.data.view() {
+            (0..self.len())
+                .filter(|&i| self.data.is_valid(i))
+                .map(|i| values.get(i).len() as u128)
+                .sum()
+        } else {
+            0
+        };
+        let data_peak = crate::column::selection::admitted_peak_bytes(
+            self.data.dtype(),
+            count,
+            false,
+            false,
+            data_payload,
+        );
+        let index_peak = match self.index.kind() {
+            crate::IndexKind::Str(values) => {
+                let label_bytes: u128 = (0..self.len())
+                    .filter(|&i| self.data.is_valid(i))
+                    .map(|i| values.get(i).len() as u128)
+                    .sum();
+                crate::column::selection::admitted_peak_bytes(crate::DType::Utf8, count, false, false, label_bytes)
+            }
+            _ => crate::column::selection::admitted_peak_bytes(crate::DType::I64, count, false, false, 0),
+        };
+        let shared_index_bytes = SharedIndex::BYTES
+            .saturating_add(self.index.name().map_or(0, |name| name.len() as u128));
+        let total_peak = positions_bytes
+            .saturating_add(data_peak)
+            .saturating_add(index_peak)
+            .saturating_add(shared_index_bytes);
+        drop(workspace.reserve(count, total_peak)?);
         let mut retained = workspace.vec::<usize>(count)?;
         for i in 0..self.len() {
             if self.data.is_valid(i) {

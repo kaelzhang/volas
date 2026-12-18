@@ -1,14 +1,12 @@
 //! Window kinds, extents, and storage layout.
-#![allow(dead_code)]
 
 use super::{
-    AdmittedWorkspace, Clock, COUNTS, FixedVariance, FiniteComposition, IndicatorCursor,
-    ExactMath, Kama, Math, Numerator, FixedPairMoments, FixedPowerSums, Reduction, Result, Rolling, SUMMARY, Sample, Wide, WindowKind,
-    WindowSpec, Words, capacity_error, extrema, row_bytes, write_payload,
+    Clock, COUNTS, FixedVariance, FiniteComposition,
+    ExactMath, Kama, Math, Numerator, FixedPairMoments, FixedPowerSums, Reduction, Result, Rolling, Sample, Wide, WindowKind,
+    WindowSpec, Words, capacity_error, extrema, row_bytes,
 };
 
-use super::checkpoint::{VARIANCE_WORDS, PAIR_MOMENT_WORDS, read_powers, write_powers,
-    write_variance, write_pair_moments};
+use super::checkpoint::{VARIANCE_WORDS, read_powers, write_powers};
 
 impl WindowSpec {
     pub(in crate::resume) fn new(period: usize, slots: usize, kind: WindowKind) -> Self {
@@ -81,26 +79,6 @@ impl WindowSpec {
 
     pub(super) fn queue_words(self) -> usize { extrema::words(self.extent, self.kind.indexed_extrema()) }
 
-    pub(in crate::resume) fn finish_scalar(
-        self, cursor: IndicatorCursor, absolute: usize, value: Option<f64>,
-        clock: Clock, (current, next): (Words<'_>, &mut [f64]), workspace: &AdmittedWorkspace,
-    ) -> Result<Option<super::super::pipeline::Projection>> {
-        let prior = self.for_prefix(cursor.range().len());
-        let spec = self.for_prefix(absolute + 1 - cursor.history_start);
-        let old = Math::read(prior, current).expect("owned scalar checkpoint");
-        let get = |i| prior.read_sample(current, SUMMARY, i);
-        let newest = Sample::new(absolute, &[value]);
-        let push = clock == Clock::Positions || value.is_some();
-        let spill = crate::admission::admit_wide_spill(1, workspace, 0)?;
-        let (math, expired) = spec.advance(old, cursor, newest, clock, clock, get, push, &spill)
-            .map_err(|_| crate::admission::spill_error(workspace, "window recovery"))?;
-        let retained = |i| if push && i + 1 == math.len { newest } else { get(expired + i) };
-        math.write(spec, next);
-        write_payload(spec.extent, spec.slots, retained, math.len, &mut next[SUMMARY..]);
-        if !push { return Ok(None); }
-        Ok(spec.project_scalar_tail(math, newest, clock, cursor.history_start, retained))
-    }
-
     pub(super) fn math_width(self, composition: Option<&FiniteComposition>) -> usize {
         let stored = if self.kind.indexed_extrema() { 0 } else { self.auxiliary_width() };
         self.auxiliary_offset().saturating_add(stored)
@@ -152,7 +130,7 @@ impl WindowSpec {
     }
 
     pub(super) fn advance_scalar_queues(
-        self, [mut high, mut low]: [extrema::QueueWords<'_, '_>; 2],
+        self, [mut high, mut low]: [extrema::QueueWords<'_>; 2],
         old: Math, expired: usize, newest: Sample, get: impl Fn(usize) -> Sample,
     ) -> Result<()> {
         // IDs count all pushed slots, including gaps. The monotone queues
@@ -160,7 +138,7 @@ impl WindowSpec {
         let oldest = old.seen - old.len + 1;
         let first = oldest + expired;
         let row = old.seen + 1;
-        let read = |_: &extrema::QueueWords<'_, '_>, id| {
+        let read = |_: &extrema::QueueWords<'_>, id| {
             get(id - oldest).values[0].expect("retained scalar")
         };
         high.advance_indexed(self.extent, false, first, row, newest.values[0], read)?;
@@ -207,26 +185,6 @@ impl WindowSpec {
 
 
 impl ExactMath {
-    pub(super) fn borrowed_words(kind: WindowKind) -> usize {
-        if kind.has_univariate_reduction() {
-            VARIANCE_WORDS
-        } else if kind.has_pair_reduction() {
-            PAIR_MOMENT_WORDS
-        } else {
-            0
-        }
-    }
-
-    pub(super) fn write_borrowed(&self, suffix: &mut [f64]) {
-        if suffix.is_empty() { return; }
-        match self {
-            Self::Dispersion(moments) => write_variance(moments, suffix),
-            Self::Pair(moments) => write_pair_moments(moments, suffix),
-            _ => unreachable!("admitted moment suffix"),
-        }
-    }
-
-
     pub(super) fn for_window(spec: WindowSpec) -> Self {
         if spec.exact_width != 0 {
             Self::Numerators([Numerator::default(); 4])

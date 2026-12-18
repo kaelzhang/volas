@@ -136,10 +136,28 @@ pub fn capture_mavp_covered_record(
     rows: Range<usize>,
     ws: &AdmittedWorkspace,
 ) -> StateRecord {
-    let source = MavpSource::new(prices, periods, coverage, keep_from).expect("mavp source");
-    let pass = codec.capture_mavp_pass(&source, rows, &[], ws).expect("capture mavp pass");
-    let state = codec.restore_mavp(&pass.after, &source, ws).expect("restore mavp");
-    encode_record(codec, &state, ws)
+    let source = MavpSource::new(prices, periods, coverage.clone(), keep_from).expect("mavp source");
+    let mut captured = codec
+        .prepare_capture(volas_compute::CaptureRequest {
+            input: volas_compute::IndicatorInput {
+                columns: &[prices, periods],
+                origin: volas_core::PhysicalRow(coverage.start),
+            },
+            rows: volas_core::PhysicalRow(rows.start)..volas_core::PhysicalRow(rows.end),
+            marks: &[],
+            initial: None,
+        })
+        .expect("prepare mavp capture")
+        .capture(ws)
+        .expect("capture mavp");
+    codec
+        .retain_mavp_prefix(&mut captured.end, &source, ws)
+        .expect("retain mavp prefix");
+    let record = encode_record(codec, &captured.end, ws);
+    let restored = codec
+        .decode_state_with_mavp_source(&record.pack(), Some(&source), ws)
+        .expect("restore mavp");
+    encode_record(codec, &restored, ws)
 }
 
 /// Return `(obs_count, lane_start_offset)` for a `MAVP_COVERED` word buffer.

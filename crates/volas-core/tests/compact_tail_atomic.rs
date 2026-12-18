@@ -121,12 +121,12 @@ fn fold_reduce_with_spare_distinguishes_arithmetic_from_allocation_failure() {
     assert_eq!(rg.reduce_with_spare(&f64_col, CombineOp::Keep, 4, 0).unwrap().as_f64().unwrap(), &[1.0]);
     assert!(matches!(
         rg.reduce_with_spare(&f64_col, CombineOp::Keep, over_host, 0),
-        Err((0, VolasError::Memory(m))) if m.contains("physical memory")
+        Err((0, VolasError::Memory(m))) if m.message.contains("physical memory")
     ));
     let nan_f64 = Column::f64(vec![f64::NAN]);
     assert!(matches!(
         rg.reduce_with_spare(&nan_f64, CombineOp::Keep, over_host, 0),
-        Err((0, VolasError::Memory(m))) if m.contains("physical memory")
+        Err((0, VolasError::Memory(m))) if m.message.contains("physical memory")
     ));
     let (res, fired) = fail_alloc(32, 0, || rg.reduce_with_spare(&f64_col, CombineOp::Sum, 8, 0));
     assert!(fired);

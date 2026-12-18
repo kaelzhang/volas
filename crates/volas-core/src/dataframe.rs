@@ -605,7 +605,7 @@ impl DataFrame {
         if n == 0 {
             return Ok(Column::bool(Vec::new()));
         }
-        let mut scope = budget.scope();
+        let scope = budget.scope();
         let workspace = scope.workspace("row_duplicated result");
         let mut out = workspace.vec::<bool>(n)?;
         let empty_key = subset.map_or(self.columns.is_empty(), <[usize]>::is_empty);
@@ -641,82 +641,59 @@ impl DataFrame {
         // Two columns sharing storage_identity() have identical cells at every row;
         // deduplicating avoids rescanning shared wide columns on every hash/equality check.
         let total_cols = subset.map_or(self.columns.len(), <[usize]>::len);
-        let mut seen = crate::SeededHashSet::<crate::ColumnIdentity>::default();
-        let mut key_cols: Vec<&Column> = Vec::new();
-        for i in 0..total_cols {
-            let col = match subset {
-                Some(cols) => &self.columns[cols[i]],
-                None => &self.columns[i],
-            };
-            if seen.len() == seen.capacity() {
-                let key_bytes = (key_cols.capacity() as u128)
-                    .saturating_mul(std::mem::size_of::<&Column>() as u128);
-                crate::materialization::grow_hashset_with_base(
-                    &scope,
-                    key_bytes,
-                    &mut seen,
-                    total_cols,
-                    "row_duplicated column set",
-                )?;
-            }
-            if seen.insert(col.storage_identity()) {
-                if key_cols.len() == key_cols.capacity() {
-                    let seen_bytes = crate::materialization::hashset_table_bytes::<
-                        crate::ColumnIdentity,
-                    >(seen.capacity());
-                    crate::grow_vec_with_base(
-                        &scope,
-                        seen_bytes,
-                        &mut key_cols,
-                        total_cols,
-                        "row_duplicated key columns",
-                    )?;
+        let key_ws = scope.workspace("row_duplicated key columns");
+        let mut key_cols = key_ws.vec::<&Column>(0)?;
+        {
+            let seen_ws = scope.workspace("row_duplicated column set");
+            let mut seen = seen_ws.hash_set::<crate::ColumnIdentity>(0)?;
+            for i in 0..total_cols {
+                let col = match subset {
+                    Some(cols) => &self.columns[cols[i]],
+                    None => &self.columns[i],
+                };
+                if seen.try_insert(col.storage_identity(), &seen_ws)? {
+                    key_cols.try_push(col, &key_ws)?;
                 }
-                key_cols.push(col);
             }
         }
-        drop(seen);
-        let mut scratch = scope.scope();
-        let key_bytes = (key_cols.capacity() as u128)
-            .saturating_mul(std::mem::size_of::<&Column>() as u128);
-        scratch.charge_persistent(key_cols.len(), key_bytes, "row_duplicated key columns")?;
         let hasher = foldhash::fast::RandomState::default();
+        let key_slice = key_cols.as_slice();
         let hash_row = |row: usize| -> u64 {
             let mut state = hasher.build_hasher();
-            for col in &key_cols {
+            for col in key_slice {
                 col.cell_key(row).hash(&mut state);
             }
             state.finish()
         };
         let rows_eq = |a: usize, b: usize| -> bool {
-            key_cols
+            key_slice
                 .iter()
                 .all(|col| col.cell_key(a) == col.cell_key(b))
         };
+        let table_ws = scope.workspace("row_duplicated hash table");
         let initial_cap = 16usize;
-        let initial_bytes =
-            (initial_cap as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
-        scratch.check_transient(n, initial_bytes, "row_duplicated hash table")?;
-        let mut table = crate::repeat_rows(EMPTY, initial_cap, "row_duplicated hash table")?;
+        let mut table = table_ws.vec::<usize>(initial_cap)?;
+        for _ in 0..initial_cap {
+            table.try_push(EMPTY, &table_ws)?;
+        }
         let mut used = 0usize;
         let mut insert_or_mark = |row: usize, out: &mut [bool]| -> Result<()> {
             if used * 10 >= table.len() * 7 {
                 let next_cap = table.len().checked_mul(2).ok_or_else(|| {
                     crate::materialization::capacity_overflow("row_duplicated hash table")
                 })?;
-                let bytes = (table.len() as u128)
-                    .saturating_add(next_cap as u128)
-                    .saturating_mul(std::mem::size_of::<usize>() as u128);
-                scratch.check_transient(n, bytes, "row_duplicated hash table")?;
-                let mut next = crate::repeat_rows(EMPTY, next_cap, "row_duplicated hash table")?;
+                let mut next = table_ws.vec::<usize>(next_cap)?;
+                for _ in 0..next_cap {
+                    next.try_push(EMPTY, &table_ws)?;
+                }
                 let mask = next_cap - 1;
-                for &existing in &table {
+                for &existing in table.as_slice() {
                     if existing != EMPTY {
                         let mut slot = (hash_row(existing) as usize) & mask;
-                        while next[slot] != EMPTY {
+                        while next.as_slice()[slot] != EMPTY {
                             slot = (slot + 1) & mask;
                         }
-                        next[slot] = existing;
+                        next.as_mut_slice()[slot] = existing;
                     }
                 }
                 table = next;
@@ -724,9 +701,9 @@ impl DataFrame {
             let mask = table.len() - 1;
             let mut slot = (hash_row(row) as usize) & mask;
             loop {
-                let entry = table[slot];
+                let entry = table.as_slice()[slot];
                 if entry == EMPTY {
-                    table[slot] = row;
+                    table.as_mut_slice()[slot] = row;
                     used += 1;
                     return Ok(());
                 }
@@ -752,7 +729,8 @@ impl DataFrame {
                 }
             }
         }
-        drop(scratch);
+        drop(table);
+        drop(key_cols);
         let col = Column::from_bool_buffer(crate::Buffer::from_admitted(out, &workspace)?, crate::Validity::dense())?;
         scope.commit();
         Ok(col)
@@ -763,9 +741,6 @@ impl DataFrame {
 mod admit;
 mod admit_prepare;
 
-#[doc(hidden)]
-pub(crate) mod metrics;
-pub use metrics::RowGrowthLayout;
 #[doc(hidden)]
 pub use admit_prepare::{FoldCleanup, FoldTargetPlan, PreparedRowAppend};
 mod cells;

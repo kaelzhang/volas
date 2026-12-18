@@ -13,7 +13,6 @@ impl LiveFrame {
     /// Compact the head of this frame down to the last `keep` rows, staging every
     /// carried-state column's checkpoint at the new head atomically before dropping rows.
     /// On any error, `self` and `budget` are unchanged.
-    #[doc(hidden)]
     pub fn compact_to(&mut self, keep: usize, budget: &mut MemoryBudget) -> Result<()> {
         let height = self.frame.height();
         if keep >= height {
@@ -67,6 +66,7 @@ impl LiveFrame {
                             let ok = self
                                 .frame
                                 .slice_rows_in_budget(0, mid, SliceMode::ReadOnly, budget)
+                                .map_err(super::ServiceError::from)
                                 .and_then(|sliced| {
                                     let view = Frame::new(&sliced)
                                         .with_origin(self.origin)
@@ -108,20 +108,44 @@ impl LiveFrame {
         let new_origin = self.origin + start;
 
         let mut scope = budget.scope();
-        if start > 0 && new_height > 0 && !self.computed.is_empty() {
-            let spare = if mode == SliceMode::LiveAppend { new_height } else { 0 };
-            let slice_bytes = self.frame.slice_footprint(start, end, spare, false);
-            let want = super::lead::wanted_of(self.computed.values(), new_origin);
-            let lead_bytes = super::lead::Lead::extension_copy_bytes(
-                self.lead.as_ref(),
-                self,
-                start,
-                want,
-            );
+        if start > 0 && !self.computed.is_empty() {
+            let want = self
+                .computed
+                .values()
+                .filter(|m| m.since < new_origin)
+                .map(|m| {
+                    if new_height == 0 {
+                        0
+                    } else if m.reach.history == super::History::Recursive
+                        && m.lost.is_none()
+                        && crate::exec_resume::states::can_carry(&m.directive, m.options)
+                    {
+                        m.reach.resume.min(new_origin - m.since)
+                    } else {
+                        super::lead::wanted_of(std::iter::once(m), new_origin)
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            let lead_bytes =
+                super::lead::Lead::extended_from_frame_bytes(self.lead.as_ref(), self, start, want)?;
             if lead_bytes > 0 {
-                scope.check_transient(
-                    new_height.saturating_add(want),
+                let slice_bytes = if mode == SliceMode::ReadOnly && start == 0 && end == height {
+                    0
+                } else {
+                    let spare = if mode == SliceMode::LiveAppend { new_height } else { 0 };
+                    self.frame
+                        .columns()
+                        .iter()
+                        .fold(0u128, |acc, col| {
+                            acc.saturating_add(col.slice_with_spare_bytes(start, end, spare))
+                        })
+                        .saturating_add(self.frame.index().slice_bytes(start, end))
+                };
+                scope.admit_peak_and_commit(
+                    new_height.max(want),
                     slice_bytes.saturating_add(lead_bytes),
+                    0,
                     "frame slice and lead bytes",
                 )?;
             }
@@ -224,15 +248,23 @@ impl LiveFrame {
                                 next_meta.anchors.merge_in(staged.anchors, &workspace)?;
                             }
                             Ok(None) => {}
-                            Err(err)
+                            Err(super::ServiceError::Core(err))
                                 if crate::frame_runtime::error_allows_retained_restart(&err)
                                     && !matches!(err, volas_core::VolasError::Shape(_)) =>
                             {
-                                next_meta.lost = Some(err);
+                                next_meta.lost = Some(super::LostError::Core(err));
                                 next_meta.checkpoint = None;
                                 next_meta.clear_endpoints();
                             }
-                            Err(err) => return Err(err),
+                            Err(super::ServiceError::Directive(
+                                super::DirectiveError::Directive(msg),
+                            )) => {
+                                next_meta.lost = Some(super::LostError::Directive(msg));
+                                next_meta.checkpoint = None;
+                                next_meta.clear_endpoints();
+                            }
+                            Err(super::ServiceError::Core(err)) => return Err(err),
+                            Err(other) => return Err(volas_core::VolasError::Value(other.to_string())),
                         }
                     }
                 }
@@ -282,7 +314,11 @@ impl LiveFrame {
                             &mut forked,
                             new_origin,
                             scope,
-                        )?;
+                        )
+                        .map_err(|err| match err {
+                            super::ServiceError::Core(core) => core,
+                            other => volas_core::VolasError::Value(other.to_string()),
+                        })?;
                         *arc = Arc::new(forked);
                         Ok(())
                     };
@@ -376,11 +412,10 @@ impl LiveFrame {
             if col.has_missing() || col.has_nan() {
                 return false;
             }
-            match col.view() {
-                volas_core::ColumnView::F64(vals, _) => vals.iter().all(|v| v.is_finite()),
-                volas_core::ColumnView::F32(vals, _) => vals.iter().all(|v| v.is_finite()),
-                _ => true,
+            if !col.dtype().is_float() {
+                return true;
             }
+            (0..col.len()).all(|row| col.cell_fact(row) == Ok(volas_core::missing::CellFact::Finite))
         };
         inputs.iter().all(|name| {
             let Ok(col) = self.frame.column(name) else {

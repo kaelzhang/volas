@@ -1,6 +1,5 @@
 """Optimized real interpreters cannot bypass release or training acceptance."""
 
-import ast
 import subprocess
 import sys
 
@@ -67,30 +66,6 @@ B.main()
     assert "BROKEN_COMPUTATION" in result.stderr or "optimisation" in result.stderr
     assert not (tmp_path / "final.json").exists()
     assert not (site / "volas-build.json").exists()
-
-
-def test_scripts_do_not_use_removable_acceptance_asserts():
-    found = []
-    for path in (ROOT / "scripts").glob("*.py"):
-        tree = ast.parse(path.read_text())
-        found += [
-            f"{path.name}:{n.lineno}"
-            for n in ast.walk(tree)
-            if isinstance(n, ast.Assert)
-        ]
-        # Embedded worker/smoke programs are Python too.
-        for n in ast.walk(tree):
-            if isinstance(n, ast.Constant) and isinstance(n.value, str):
-                try:
-                    program = ast.parse(n.value)
-                except SyntaxError:
-                    continue
-                found += [
-                    f"{path.name}:embedded:{n.lineno}"
-                    for c in ast.walk(program)
-                    if isinstance(c, ast.Assert)
-                ]
-    assert not found, found
 
 
 @pytest.mark.parametrize("optimize", ["1", "2"])

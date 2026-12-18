@@ -16,9 +16,24 @@ use crate::pyerr;
 pub(crate) fn _read_tzpath<'py>(
     py: Python<'py>, directory: &str, key: &str,
 ) -> PyResult<Option<(Bound<'py, PyBytes>, Option<String>)>> {
-    let zone = py.detach(|| volas_core::tz::database::read_zone_file(std::path::Path::new(directory), key))
-        .map_err(pyerr)?;
+    let zone = py
+        .detach(|| volas_core::tz::database::read_zone_file(std::path::Path::new(directory), key))
+        .map_err(|error| match error {
+            volas_core::tz::database::ZoneReadError::InvalidKey(msg) => crate::errors::val_err(msg),
+            volas_core::tz::database::ZoneReadError::Io { path, source } => {
+                pyo3::exceptions::PyOSError::new_err((
+                    source.raw_os_error(),
+                    source.to_string(),
+                    path.display().to_string(),
+                ))
+            }
+        })?;
     Ok(zone.map(|zone| (PyBytes::new(py, &zone.bytes), zone.release)))
+}
+
+#[pyfunction]
+pub(crate) fn _canonicalize_tz(name: &str) -> PyResult<String> {
+    Tz::canonicalize(name).map_err(pyerr)
 }
 
 fn adapter(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {

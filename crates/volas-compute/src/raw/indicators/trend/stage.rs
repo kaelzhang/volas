@@ -99,16 +99,6 @@ impl MaStage {
         }))
     }
 
-    /// Peak storage of a value-only batch, including its result.
-    pub(crate) fn contiguous_bytes(self, rows: usize) -> u128 {
-        match self.kind {
-            MaKind::Finite(FiniteKind::Trima) => {
-                super::trima_workset(rows, self.period, None).peak_bytes
-            }
-            MaKind::Finite(_) | MaKind::Recursive(_) => rows as u128 * size_of::<f64>() as u128,
-        }
-    }
-
     /// The length of its state.
     pub fn state_len(&self) -> usize {
         match self.kind {
@@ -223,7 +213,6 @@ impl MaStage {
     }
 
     /// Check the carried words even when no new stage input needs processing.
-    #[doc(hidden)]
     #[cold]
     #[inline(never)]
     pub fn admits_chained(&self, state: &[f64]) -> bool {
@@ -301,7 +290,6 @@ impl MaStage {
     /// Evaluate this stage's current output as a `Wide` value from its carried state,
     /// avoiding spurious `±inf` when an overshooting MA (DEMA/TEMA/T3) exceeds `f64::MAX`.
     /// Returns `None` if `state` does not have this stage's admitted shape and domain.
-    #[doc(hidden)]
     #[cold]
     #[inline(never)]
     pub fn read_wide(&self, state: &[f64], plain: f64) -> Option<volas_numeric::wide::Wide> {
@@ -564,7 +552,7 @@ impl RecursiveKind {
             let values = match gathered {
                 std::borrow::Cow::Owned(v) => v,
                 std::borrow::Cow::Borrowed(s) => {
-                    let mut v = workspace.alloc_vec(s.len(), rows.allocated_bytes())?;
+                    let (mut v, _v_owner) = workspace.vec(s.len())?.into_parts();
                     v.extend_from_slice(s);
                     v
                 }
@@ -601,7 +589,7 @@ mod nonfinite_tests {
     fn stage_inputs_preserve_infinity_and_nan_in_batch_and_step() {
         use crate::resume::{IndicatorCodec, IndicatorKernel};
         use volas_core::{Column, MemoryBudget};
-        use crate::{Clock, IndicatorOptions};
+        use crate::IndicatorOptions;
 
         let mut budget = MemoryBudget::host_default();
         let workspace = budget.workspace("EMA continuation test");
@@ -615,19 +603,30 @@ mod nonfinite_tests {
                     let mut prices = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
                     prices[lane] = nonfinite;
                     let input = Column::f64(prices.clone());
-                    let column = codec.column(&[&input], 0, &mut budget).unwrap();
-                    let mut state = codec.capture(&[&input], 0, 0..0, &workspace).unwrap();
-                    for (row, price) in prices.into_iter().enumerate() {
-                        let got = codec.advance_row(&mut state, row, &[Some(price)], Clock::Observations, &workspace).unwrap();
-                        match (column.is_valid(row), got) {
-                            (true, crate::resume::StepOutcome::Value(Some(value))) => {
+                    let cols = [&input];
+                    let column = codec.column(&cols, volas_core::PhysicalRow(0), &mut budget).unwrap();
+                    let mut state = codec.capture(&cols, 0, 0..0, &workspace).unwrap();
+                    for row in 0..prices.len() {
+                        let step = codec.step(
+                            &mut state,
+                            crate::IndicatorInput { columns: &cols, origin: volas_core::PhysicalRow(0) },
+                            volas_core::PhysicalRow(row),
+                            &workspace,
+                        ).unwrap();
+                        let step_val = match step {
+                            crate::IndicatorStep::Value(volas_core::Scalar::F64(v)) => Some(v),
+                            crate::IndicatorStep::Value(volas_core::Scalar::NA(_)) => None,
+                            other => panic!("unexpected step {other:?}"),
+                        };
+                        match (column.is_valid(row), step_val) {
+                            (true, Some(value)) => {
                                 let batch = column.get_f64(row);
                                 assert!(batch.to_bits() == value.to_bits() || batch.is_nan() && value.is_nan());
                                 if row >= lane.max(2) {
                                     assert!(value == nonfinite || value.is_nan() && nonfinite.is_nan());
                                 }
                             }
-                            (false, crate::resume::StepOutcome::Value(None)) => assert!(row < 2),
+                            (false, None) => assert!(row < 2),
                             response => panic!("unexpected row {row}: {response:?}"),
                         }
                     }
@@ -657,7 +656,8 @@ mod leading_missing_tests {
                     data.extend_from_slice(&rest);
                     let dc = col(&data);
                     let plain = stage.pass(&data, &ws).unwrap().unwrap();
-                    let captured = values(codec.capture_pass(&[&dc], 0, 0..data.len(), &[], &ws).unwrap().values);
+                    let mut budget = volas_core::MemoryBudget::host_default();
+                    let captured = values(codec.column(&[&dc], volas_core::PhysicalRow(0), &mut budget).unwrap());
                     let mut state = stage.initial(data.len(), 0).unwrap();
                     let mut next = state.clone();
                     let mut stepped = Vec::new();

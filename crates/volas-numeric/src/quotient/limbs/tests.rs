@@ -137,13 +137,13 @@ fn rolling_limb_rationals_refusal_preserves_state_on_add_and_remove() {
         let mut tracked = RollingLimbRationals::<1>::with_budget(&resident_budget);
         tracked.try_add(&r1, [1]).unwrap();
         assert!(
-            resident_budget.live_bytes() > 0,
+            resident_budget.report().live_bytes > 0,
             "resident limbs must stay charged"
         );
         tracked.try_remove(&r1, [1]).unwrap();
     }
     assert_eq!(
-        resident_budget.live_bytes(),
+        resident_budget.report().live_bytes,
         0,
         "drop must release all resident bytes"
     );
@@ -160,18 +160,18 @@ fn rolling_limb_rationals_refusal_preserves_state_on_add_and_remove() {
     let probe = SpillBudget::new(1 << 20);
     let mut measure = RollingLimbRationals::<1>::with_budget(&probe);
     measure.try_add(&r1, [1]).unwrap();
-    let add_live = probe.live_bytes();
+    let add_live = probe.report().live_bytes;
     measure.try_add(&r2, [1]).unwrap();
-    let add_peak = probe.peak_bytes() - add_live;
+    let add_peak = probe.report().peak_bytes - add_live;
 
     for limit in (0..add_peak).step_by(8) {
         let (tight, account) = crate::partials::spill_account::allowance(1 << 20);
         let mut r = RollingLimbRationals::<1>::with_budget(&tight);
         r.try_add(&r1, [1]).unwrap();
-        let resident = tight.live_bytes();
+        let resident = tight.report().live_bytes;
         account.set_cap(resident + limit);
         if r.try_add(&r2, [1]).is_err() {
-            assert_eq!(tight.live_bytes(), resident);
+            assert_eq!(tight.report().live_bytes, resident);
             let after_val = r.try_value(0, &ample).unwrap();
             assert_eq!(
                 after_val.denominator(),
@@ -197,19 +197,19 @@ fn rolling_limb_rationals_refusal_preserves_state_on_add_and_remove() {
         .unwrap()
         .try_round(&ample)
         .unwrap();
-    let rm_live = probe_rm.live_bytes();
+    let rm_live = probe_rm.report().live_bytes;
     measure_rm.try_remove(&r1, [1]).unwrap();
-    let rm_peak = probe_rm.peak_bytes() - rm_live;
+    let rm_peak = probe_rm.report().peak_bytes - rm_live;
 
     for limit in (0..rm_peak).step_by(8) {
         let (tight, account) = crate::partials::spill_account::allowance(1 << 20);
         let mut r = RollingLimbRationals::<1>::with_budget(&tight);
         r.try_add(&r1, [1]).unwrap();
         r.try_add(&r2, [1]).unwrap();
-        let resident = tight.live_bytes();
+        let resident = tight.report().live_bytes;
         account.set_cap(resident + limit);
         if r.try_remove(&r1, [1]).is_err() {
-            assert_eq!(tight.live_bytes(), resident);
+            assert_eq!(tight.report().live_bytes, resident);
             let after = r.try_value(0, &ample).unwrap().try_round(&ample).unwrap();
             assert_eq!(
                 after.to_bits(),
@@ -227,7 +227,7 @@ fn rational_rounding_matches_ieee_boundaries_and_multi_limb_edges() {
     let budget = SpillBudget::new(1 << 20);
     let u = f64::from_bits(1);
 
-    let mut z = Buffer::new(&budget, 0).unwrap();
+    let mut z = SpillVec::try_with_capacity(0, &budget).unwrap();
     assert_eq!(strip_twos(&mut z), 0);
     assert!(sum_limb_ratios(&[], &budget).unwrap().is_zero());
     assert!(Dyadic::sum(&budget, WideSum::default())
@@ -442,10 +442,10 @@ fn hostile_distinct_denominators_stay_within_tree_cost_bound() {
         let terms = make_limb_terms(budget, w, base, alt_exp);
         let sum = sum_limb_ratios(&terms, budget).unwrap();
         let _ = sum.try_round(budget).unwrap();
-        let peak = budget.peak_bytes();
+        let peak = budget.report().peak_bytes;
         drop(sum);
         drop(terms);
-        assert_eq!(budget.live_bytes(), 0);
+        assert_eq!(budget.report().live_bytes, 0);
         peak
     };
 
@@ -476,7 +476,7 @@ fn hostile_distinct_denominators_stay_within_tree_cost_bound() {
     assert_eq!(dup_sum.denominator(), &[3]);
     drop(dup_sum);
     drop(same_den);
-    assert_eq!(dup_budget.live_bytes(), 0);
+    assert_eq!(dup_budget.report().live_bytes, 0);
 
     // Centered ratio over hostile distinct denominators stays within bounded tree cost.
     let make_quotients = |w: usize, base: u64| -> Vec<Quotient> {
@@ -497,8 +497,8 @@ fn hostile_distinct_denominators_stay_within_tree_cost_bound() {
         &b32,
     )
     .unwrap();
-    let cp32 = b32.peak_bytes();
-    assert_eq!(b32.live_bytes(), 0);
+    let cp32 = b32.report().peak_bytes;
+    assert_eq!(b32.report().live_bytes, 0);
 
     let b64 = SpillBudget::new(1 << 24);
     let _ = centered_quotient_ratio(
@@ -508,8 +508,8 @@ fn hostile_distinct_denominators_stay_within_tree_cost_bound() {
         &b64,
     )
     .unwrap();
-    let cp64 = b64.peak_bytes();
-    assert_eq!(b64.live_bytes(), 0);
+    let cp64 = b64.report().peak_bytes;
+    assert_eq!(b64.report().live_bytes, 0);
     assert!(
         cp64 * 10 <= cp32 * 45,
         "centered_quotient_ratio peak bytes grew super-quadratically: cp32={cp32}, cp64={cp64}"

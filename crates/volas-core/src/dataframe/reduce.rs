@@ -7,12 +7,11 @@ use crate::column::reduce::{
     reduce_bool_scalars, reduce_scalars, BoolReduction, Reduction,
     ReductionOptions,
 };
-use crate::column::{Column, ColumnIdentity, Scalar};
+use crate::column::{Column, ColumnIdentity, DuplicateKeep, Scalar};
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 use crate::index::{Index, IndexKind};
-use crate::materialization::{grow_hashmap_with_base, reservation_error, BudgetScope, MemoryBudget};
-use crate::seeded_hash::SeededHashMap;
+use crate::materialization::{BudgetScope, MemoryBudget};
 use crate::series::Series;
 use crate::strbuf::StrBuffer;
 use crate::validity::Validity;
@@ -196,18 +195,14 @@ impl DataFrame {
     ) -> Result<Series> {
         let width = self.width();
         let mut scope = budget.scope();
-        let pos_bytes = (width as u128).saturating_mul(std::mem::size_of::<Option<usize>>() as u128);
-        scope.check_transient(width, pos_bytes, "extreme row positions")?;
-        let mut positions = Vec::new();
-        positions
-            .try_reserve_exact(width)
-            .map_err(|_| reservation_error(width, "extreme row positions"))?;
+        let pos_ws = scope.workspace("extreme row positions");
+        let mut positions = pos_ws.vec::<Option<usize>>(width)?;
         for col in &self.columns {
-            positions.push(col.arg_extreme_with_options(want_max, options)?);
+            positions.try_push(col.arg_extreme_with_options(want_max, options)?, &pos_ws)?;
         }
-        let has_nulls = positions.iter().any(Option::is_none);
+        let has_nulls = positions.as_slice().iter().any(Option::is_none);
         let validity = if has_nulls {
-            Validity::from_flags_in(positions.iter().map(Option::is_some), false, &mut scope)?
+            Validity::from_flags_in(positions.as_slice().iter().map(Option::is_some), false, &mut scope)?
         } else {
             Validity::dense()
         };
@@ -215,7 +210,7 @@ impl DataFrame {
             IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
                 let workspace = scope.workspace("extreme integer labels");
                 let mut values = workspace.vec::<i64>(width)?;
-                for p in &positions {
+                for p in positions.as_slice() {
                     values.try_push(p.map_or(0, |row| self.index.label_at(row).as_i64().unwrap()), &workspace)?;
                 }
                 Column::from_i64_buffer(Buffer::from_admitted(values, &workspace)?, validity)?
@@ -223,13 +218,14 @@ impl DataFrame {
             IndexKind::Datetime(values, _) => {
                 let workspace = scope.workspace("extreme datetime labels");
                 let mut instants = workspace.vec::<i64>(width)?;
-                for p in &positions {
+                for p in positions.as_slice() {
                     instants.try_push(p.map_or(0, |row| values[row]), &workspace)?;
                 }
                 Column::from_datetime_buffer(Buffer::from_admitted(instants, &workspace)?, validity)?
             }
             IndexKind::Str(values) => {
                 let payload_bytes: u128 = positions
+                    .as_slice()
                     .iter()
                     .map(|p| p.map_or(0, |row| values.get(row).len() as u128))
                     .sum();
@@ -238,7 +234,7 @@ impl DataFrame {
                 let strbuf = StrBuffer::build_in_budget(
                     width,
                     data_len,
-                    positions.iter().map(|p| Ok(p.map_or("", |row| values.get(row)))),
+                    positions.as_slice().iter().map(|p| Ok(p.map_or("", |row| values.get(row)))),
                     &mut scope,
                 )?;
                 Column::from_str_buffer(strbuf, validity)?
@@ -272,56 +268,39 @@ impl DataFrame {
             }
         }
         let mut scope = budget.scope();
-        let names_bytes = (width as u128)
-            .saturating_mul(std::mem::size_of::<String>() as u128)
-            .saturating_add(name_bytes);
-        scope.charge_persistent(width, names_bytes, "pairwise column names")?;
-        let col_vec_bytes = (width as u128).saturating_mul(std::mem::size_of::<Column>() as u128);
-        scope.charge_persistent(width, col_vec_bytes, "pairwise columns")?;
-        let sources_bytes = (width as u128).saturating_mul(std::mem::size_of::<&Column>() as u128);
-        let scratch_bytes =
-            (width as u128).saturating_mul(std::mem::size_of::<Option<f64>>() as u128);
-        let loop_transient = sources_bytes.saturating_add(scratch_bytes);
-        scope.check_transient(width, loop_transient, "pairwise reduction scratch")?;
-        let mut names = Vec::new();
-        names
-            .try_reserve_exact(width)
-            .map_err(|_| reservation_error(width, "pairwise column names"))?;
-        let mut sources = Vec::new();
-        sources
-            .try_reserve_exact(width)
-            .map_err(|_| reservation_error(width, "pairwise source columns"))?;
+        let output_bytes = (width as u128)
+            .saturating_mul(width as u128)
+            .saturating_mul(std::mem::size_of::<f64>() as u128);
+        if output_bytes > 0 {
+            scope.admit_peak_and_commit(width, output_bytes, 0, "pairwise output")?;
+        }
+        let names_ws = scope.workspace("pairwise column names");
+        let sources_ws = scope.workspace("pairwise source columns");
+        let cols_ws = scope.workspace("pairwise columns");
+        let row_ws = scope.workspace("pairwise reduction results");
+        let mut names = names_ws.vec::<String>(width)?;
+        let mut sources = sources_ws.vec::<&Column>(width)?;
         for (name, col) in self.names.iter().zip(&self.columns) {
             if col.require_numeric().is_ok() {
-                let mut owned = String::new();
-                owned
-                    .try_reserve_exact(name.len())
-                    .map_err(|_| reservation_error(name.len(), "pairwise column name"))?;
-                owned.push_str(name);
-                names.push(owned);
-                sources.push(col);
+                let mut owned = names_ws.string(name.len())?;
+                owned.try_push_str(name, &names_ws)?;
+                names.try_push(owned.into_parts().0, &names_ws)?;
+                sources.try_push(col, &sources_ws)?;
             }
         }
-        let mut columns = Vec::new();
-        columns
-            .try_reserve_exact(width)
-            .map_err(|_| reservation_error(width, "pairwise columns"))?;
-        let mut row_values = Vec::new();
-        row_values
-            .try_reserve_exact(width)
-            .map_err(|_| reservation_error(width, "pairwise reduction results"))?;
-        for right in &sources {
-            row_values.clear();
+        let mut columns = cols_ws.vec::<Column>(width)?;
+        for right in sources.as_slice() {
+            let mut row_values = row_ws.vec::<Option<f64>>(width)?;
             let mut has_nulls = false;
-            scope.transient(|reduce_scope| -> Result<()> {
-                reduce_scope.charge_persistent(width, loop_transient, "pairwise reduction scratch")?;
-                for left in &sources {
-                    match left.reduce(operation, Some(*right), options, reduce_scope)? {
+            {
+                let mut reduce_scope = scope.scope();
+                for left in sources.as_slice() {
+                    match left.reduce(operation, Some(*right), options, &mut reduce_scope)? {
                         Scalar::NA(_) => {
-                            row_values.push(None);
+                            row_values.try_push(None, &row_ws)?;
                             has_nulls = true;
                         }
-                        Scalar::F64(v) => row_values.push(Some(v)),
+                        Scalar::F64(v) => row_values.try_push(Some(v), &row_ws)?,
                         other => {
                             return Err(VolasError::DType(format!(
                                 "unexpected pairwise reduction scalar: {other:?}"
@@ -329,24 +308,22 @@ impl DataFrame {
                         }
                     }
                 }
-                Ok(())
-            })?;
+            }
             let workspace = scope.workspace("pairwise output");
             let mut values = workspace.vec::<f64>(width)?;
-            for v in &row_values {
+            for v in row_values.as_slice() {
                 values.try_push(v.unwrap_or(0.0), &workspace)?;
             }
             let validity = if has_nulls {
-                Validity::from_flags_in(row_values.iter().map(Option::is_some), false, &mut scope)?
+                Validity::from_flags_in(row_values.as_slice().iter().map(Option::is_some), false, &mut scope)?
             } else {
                 Validity::dense()
             };
-            columns.push(Column::from_f64_buffer(Buffer::from_admitted(values, &workspace)?, validity)?);
+            columns.try_push(Column::from_f64_buffer(Buffer::from_admitted(values, &workspace)?, validity)?, &cols_ws)?;
         }
-        drop(row_values);
         drop(sources);
-        let index = str_index_in_budget(&names, &mut scope)?;
-        let df = DataFrame::new(names, columns, Some(index))?;
+        let index = str_index_in_budget(names.as_slice(), &mut scope)?;
+        let df = DataFrame::new(names.into_parts().0, columns.into_parts().0, Some(index))?;
         scope.commit();
         Ok(df)
     }
@@ -359,24 +336,18 @@ impl DataFrame {
         let mut scope = budget.scope();
         let workspace = scope.workspace("nunique counts");
         let mut counts = workspace.vec::<i64>(width)?;
-        let mut cache: SeededHashMap<ColumnIdentity, i64> = SeededHashMap::default();
+        let cache_ws = scope.workspace("nunique column cache");
+        let mut cache = cache_ws.hash_map::<ColumnIdentity, i64>(0)?;
         for col in &self.columns {
             let id = col.storage_identity();
             let count = match cache.get(&id) {
                 Some(&cached) => cached,
                 None => {
-                    let computed = scope.transient(|col_scope| -> Result<i64> {
-                        let cache_bytes = crate::materialization::hashmap_table_bytes::<
-                            ColumnIdentity,
-                            i64,
-                        >(cache.capacity());
-                        col_scope.charge_persistent(cache.len(), cache_bytes, "nunique column cache")?;
-                        Ok(col.nunique_in_budget(col_scope)? as i64)
-                    })?;
-                    if cache.len() == cache.capacity() {
-                        grow_hashmap_with_base(&scope, 0, &mut cache, width, "nunique column cache")?;
-                    }
-                    cache.insert(id, computed);
+                    let computed = {
+                        let col_scope = scope.scope();
+                        col.nunique_in_budget(&col_scope)? as i64
+                    };
+                    cache.try_insert(id, computed, &cache_ws)?;
                     computed
                 }
             };
@@ -388,5 +359,123 @@ impl DataFrame {
         let result = Series::new(None, col, SharedIndex::try_new(index)?)?;
         scope.commit();
         Ok(result)
+    }
+
+    /// Compute the mode of each column as a one-row DataFrame (or 0-row DataFrame
+    /// when no column has a mode), choosing the smallest value among tied modes.
+    pub fn mode_in_budget(&self, dropna: bool, budget: &mut MemoryBudget) -> Result<DataFrame> {
+        let mut scope = budget.scope();
+        let ws = scope.workspace("dataframe mode");
+        let mut cache = ws.hash_map::<ColumnIdentity, Option<Column>>(0)?;
+        let mut winners = ws.vec::<Option<Column>>(self.width())?;
+        let mut any_present = false;
+        for col in &self.columns {
+            let id = col.storage_identity();
+            let winner = match cache.get(&id) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let modes = col.mode(dropna, &mut scope)?;
+                    let first = if modes.is_empty() {
+                        None
+                    } else {
+                        Some(modes.slice(0, 1)?)
+                    };
+                    drop(modes);
+                    cache.try_insert(id, first.clone(), &ws)?;
+                    first
+                }
+            };
+            any_present |= winner.is_some();
+            winners.try_push(winner, &ws)?;
+        }
+        drop(cache);
+        let names_ws = scope.workspace("mode column names");
+        let mut names = names_ws.vec::<String>(self.width())?;
+        for name in self.names.iter() {
+            let mut owned = names_ws.string(name.len())?;
+            owned.try_push_str(name, &names_ws)?;
+            names.try_push(owned.into_parts().0, &names_ws)?;
+        }
+        let cols_ws = scope.workspace("mode columns");
+        let mut cols = cols_ws.vec::<Column>(self.width())?;
+        if !any_present {
+            for col in &self.columns {
+                cols.try_push(col.slice(0, 0)?, &cols_ws)?;
+            }
+            drop(winners);
+            let idx = crate::Index::new(None, crate::IndexKind::Range { start: 0, len: 0 })?;
+            let df = DataFrame::from_admitted_parts(names, cols, idx, &mut scope)?;
+            scope.commit();
+            return Ok(df);
+        }
+        let (winners_vec, _winners_owner) = winners.into_parts();
+        for (col, winner) in self.columns.iter().zip(winners_vec) {
+            let c = match winner {
+                Some(c) => c,
+                None => Column::na_of(col.dtype(), 1)?,
+            };
+            cols.try_push(c, &cols_ws)?;
+        }
+        let idx = crate::Index::new(None, crate::IndexKind::Range { start: 0, len: 1 })?;
+        let df = DataFrame::from_admitted_parts(names, cols, idx, &mut scope)?;
+        scope.commit();
+        Ok(df)
+    }
+
+    /// Return a new DataFrame with duplicate rows removed across `subset` (or all
+    /// columns when `subset` is `None`), honoring [`DuplicateKeep`]. Correctly
+    /// handles zero-column DataFrames and empty subsets.
+    pub fn drop_duplicates_in_budget(
+        &self,
+        subset: Option<&[&str]>,
+        keep: DuplicateKeep,
+        budget: &mut MemoryBudget,
+    ) -> Result<DataFrame> {
+        let mut scope = budget.scope();
+        let subset_positions = match subset {
+            Some(names) => {
+                let ws = scope.workspace("drop_duplicates subset");
+                let mut pos = ws.vec::<usize>(names.len())?;
+                for &name in names {
+                    let p = self.column_pos(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_string()))?;
+                    pos.try_push(p, &ws)?;
+                }
+                Some(pos)
+            }
+            None => None,
+        };
+        let n = self.height;
+        if n == 0 {
+            let df = self.take_in_budget(&[], &mut scope)?;
+            scope.commit();
+            return Ok(df);
+        }
+        let empty_key = subset_positions.as_ref().map_or(self.columns.is_empty(), |p| p.is_empty());
+        if empty_key {
+            let kept: &[usize] = match keep {
+                DuplicateKeep::First => &[0],
+                DuplicateKeep::Last => &[n - 1],
+                DuplicateKeep::None => if n == 1 { &[0] } else { &[] },
+            };
+            let df = self.take_in_budget(kept, &mut scope)?;
+            scope.commit();
+            return Ok(df);
+        }
+        let dup = self.row_duplicated(subset_positions.as_ref().map(|p| p.as_slice()), keep, &mut scope)?;
+        drop(subset_positions);
+        let crate::ColumnView::Bool(flags, _) = dup.view() else {
+            unreachable!("row_duplicated returns a bool column");
+        };
+        let rows_ws = scope.workspace("drop_duplicates kept rows");
+        let mut kept = rows_ws.vec::<usize>(n)?;
+        for (row, &is_dup) in flags.iter().enumerate() {
+            if !is_dup {
+                kept.try_push(row, &rows_ws)?;
+            }
+        }
+        drop(dup);
+        let df = self.take_in_budget(kept.as_slice(), &mut scope)?;
+        scope.commit();
+        Ok(df)
     }
 }

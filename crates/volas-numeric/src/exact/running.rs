@@ -2,8 +2,6 @@
 
 use super::Csum;
 use crate::ieee::{two_diff, two_prod, two_sum};
-use crate::moments::CertifiedMoments;
-use crate::wide::Wide;
 use crate::{SpillBudget, SpillExhausted};
 
 /// Whether the row at absolute position `pos` re-anchors a running sum over a window
@@ -211,16 +209,4 @@ pub fn certified_comoment(
     } else {
         None
     }
-}
-
-/// Lift exact compensated first and second sums at a common binary scale.
-pub(crate) fn certify_scaled_variance(count: usize, exp: i32, sums: &[Csum; 3]) -> CertifiedMoments {
-    debug_assert!(sums.iter().all(Csum::is_exact));
-    let words = |sum: Csum, power| {
-        let (high, low) = sum.words();
-        [Wide::new(high, power), Wide::new(low, power)]
-    };
-    let scale = i64::from(exp);
-    let squares = sums[1..].iter().copied().flat_map(|sum| words(sum, 2 * scale));
-    CertifiedMoments::from_terms(words(sums[0], scale), squares, count)
 }

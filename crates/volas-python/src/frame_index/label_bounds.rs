@@ -196,7 +196,8 @@ pub(crate) fn loc_row_axis_labels<'py>(
     budget: &mut MemoryBudget,
 ) -> Result<RowAxis, crate::array_like::DeferredError<'py>> {
     if let Ok(slice) = sel.cast::<PySlice>() {
-        return Ok(RowAxis::Rows(budget.transient(|scope| label_rows(&*labels.index_in(scope)?, slice))?));
+        let mut scope = budget.scope();
+        return Ok(RowAxis::Rows(label_rows(&*labels.index_in(&mut scope)?, slice)?));
     }
     if let Some(positions) = as_bool_mask(sel, height, "row", writing, budget, |scope| labels.index_in(scope))? {
         return Ok(RowAxis::Rows(RowSel::Positions(positions)));

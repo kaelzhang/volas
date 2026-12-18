@@ -58,11 +58,6 @@ mod recovery;
 pub use recovery::RecoveryBox;
 mod running;
 pub use running::{anchors_at, certified_comoment, Anchors, StreamMean};
-pub(crate) use running::certify_scaled_variance;
-
-#[cfg(any(test, volas_test_work))]
-#[doc(hidden)]
-pub mod work;
 
 use crate::ieee::{
     compensated_add, mean_of_words, product_error_lost, shift, shift_wide_exp, two_prod, two_sum,
@@ -332,19 +327,11 @@ impl Csum {
     {
         let rows = rows.into_iter();
         let mut sums = [Csum::default(); K];
-        #[cfg(any(test, volas_test_work))]
-        let mut visited = 0usize;
         for t in rows.clone() {
-            #[cfg(any(test, volas_test_work))]
-            {
-                visited += 1;
-            }
             for (s, x) in sums.iter_mut().zip(t) {
                 s.add(x);
             }
         }
-        #[cfg(any(test, volas_test_work))]
-        work::count_work(visited);
         for s in &mut sums {
             if s.exact {
                 *s = s.canonical();
@@ -651,17 +638,9 @@ fn resum_exactly<const K: usize>(
     for (k, s) in sums.iter_mut().enumerate() {
         if !s.exact {
             let mut e = ExactExpansion::with_budget(budget);
-            #[cfg(any(test, volas_test_work))]
-            let mut visited = 0usize;
             for t in rows.clone() {
-                #[cfg(any(test, volas_test_work))]
-                {
-                    visited += 1;
-                }
                 e.try_add(t[k])?;
             }
-            #[cfg(any(test, volas_test_work))]
-            work::count_work(visited);
             let (hi, lo, exact) = e.try_csum_words()?;
             *s = Csum::from_parts(hi, lo, exact);
         }
@@ -688,7 +667,61 @@ pub fn square_terms(x: f64) -> [f64; 3] {
     [x, h, l]
 }
 
+/// Convert a fixed-width signed dyadic integer (in units of `2^-1074`, the smallest
+/// positive binary64 subnormal) into a canonical exact [`Csum`] when it can be
+/// represented without rounding in two binary64 words.
+pub fn try_csum_from_dyadic<const N: usize>(
+    value: &crate::quotient::fixed::FixedInt<N>,
+) -> Option<Csum> {
+    use crate::quotient::fixed::FixedUint;
 
+    if value.magnitude == FixedUint::ZERO {
+        return Some(Csum::default());
+    }
+
+    // Split into the leading 53 bits and an exact remainder. Each
+    // fragment must fit the binary64 exponent and significand lattice.
+    fn leading<const N: usize>(magnitude: &mut FixedUint<N>) -> Option<(f64, usize)> {
+        let shift = magnitude.bits().saturating_sub(53);
+        if shift > 2045 {
+            return None;
+        }
+        let (word, offset) = (shift / 64, shift % 64);
+        let next_word = magnitude.0.get(word + 1).copied().unwrap_or(0);
+        let high = (magnitude.0[word] >> offset)
+            | if offset == 0 {
+                0
+            } else {
+                next_word << (64 - offset)
+            };
+        magnitude.0[word] &= (1_u64 << offset) - 1;
+        magnitude.0[word + 1..].fill(0);
+        Some((f64::from_bits(((shift as u64) << 52) + high), shift))
+    }
+
+    let mut remaining = value.magnitude;
+    let (mut high, shift) = leading(&mut remaining)?;
+    let mut remainder = remaining;
+    let (mut low, _) = leading(&mut remainder)?;
+    if remainder != FixedUint::ZERO {
+        // A value just below an exact power of two may need a negative
+        // low word even though its positive remainder does not fit.
+        high = high.next_up();
+        if !high.is_finite() {
+            return None;
+        }
+        let mut complement = FixedUint::<N>::ZERO;
+        complement.0[shift / 64] = 1_u64 << (shift % 64);
+        complement.sub(&remaining);
+        low = -leading(&mut complement)?.0;
+        if complement != FixedUint::ZERO {
+            return None;
+        }
+    }
+    let sign = if value.negative { -1.0 } else { 1.0 };
+    let sum = Csum::from_parts(sign * high, sign * low, true).canonical();
+    sum.is_exact().then_some(sum)
+}
 
 #[cfg(test)]
 mod running_tests;

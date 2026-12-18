@@ -3,10 +3,11 @@
 use volas_core::materialization::{AdmittedVec, AdmittedWorkspace};
 use volas_core::{CombineOp, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, Result, VolasError};
 
-use crate::agg::{check_display_dtype, AggSpec, TimeError};
-use crate::time_frame::{check_labels, period_key, require_datetime, TimeFrame};
+use crate::agg::{check_display_dtype, AdmittedOverrides, AggSpec};
+use crate::error::TimeError;
+use crate::time_frame::{period_key, require_datetime, TimeFrame};
 
-use super::validate::{validate_empty_raw_seed_input, validate_open_bars_input};
+use super::validate::{check_labels, validate_empty_raw_seed_input, validate_open_bars_input};
 use super::{FormingBar, FormingState, RunningAggregate};
 
 const FORMAT: u8 = 1;
@@ -24,19 +25,11 @@ impl FormingBar {
             u8::from(self.spec.ohlcv_defaults), u8::from(options.skipna), options.nan_policy.code(),
         ], workspace)?;
         write_len(&mut encoded, workspace, options.min_count)?;
-        let overrides = self.spec.overrides();
-        write_len(&mut encoded, workspace, overrides.len())?;
-        let assignments_workspace = workspace.with_role("aggregation assignments");
-        let mut assignments = assignments_workspace.vec(overrides.len())?;
-        for (name, &op) in overrides {
-            assignments.try_push((name.as_str(), op), &assignments_workspace)?;
-        }
-        assignments.as_mut_slice().sort_unstable_by(|left, right| left.0.cmp(right.0));
-        for &(name, op) in assignments.as_slice() {
+        write_len(&mut encoded, workspace, self.spec.overrides_len())?;
+        for (name, op) in self.spec.sorted_overrides() {
             write_text(&mut encoded, workspace, name)?;
             write_text(&mut encoded, workspace, op.name())?;
         }
-        drop(assignments);
         let tag = match &self.state {
             FormingState::Unseeded => 0,
             FormingState::EmptySeed(_) => 1,
@@ -95,7 +88,7 @@ impl FormingBar {
                     let aggregate = RunningAggregate::from_record(
                         &raw, display, &spec, tf, display_tz, &mut scope,
                     )?;
-                    FormingState::Open { bars: raw, key, aggregate: Some(aggregate) }
+                    FormingState::open(raw, key, Some(aggregate))
                 } else {
                     return Err(invalid("raw seed requires an empty display").into());
                 }
@@ -168,38 +161,29 @@ impl<'a> Reader<'a> {
         }
         let mut check = *self;
         let mut previous = None;
-        let mut name_bytes = 0;
         for _ in 0..count {
             let name = check.text()?;
             if previous.is_some_and(|previous| previous >= name) {
                 return Err(invalid("unordered or duplicate override"));
             }
             previous = Some(name);
-            name_bytes += name.len() as u128;
             CombineOp::from_name(check.text()?)?;
         }
 
-        let upper = AggSpec::override_bytes(count, name_bytes);
-        let reservation = scope.workspace("aggregation overrides").reserve(count, upper)?;
-        let mut entries = std::collections::HashMap::new();
-        entries.try_reserve(count)
-            .map_err(|_| volas_core::materialization::reservation_error(count, "aggregation overrides"))?;
-        let mut actual_names = 0;
+        let pairs_ws = scope.workspace("aggregation override pairs");
+        let mut pairs = pairs_ws.vec::<(&'a str, CombineOp)>(count)?;
         for _ in 0..count {
             let name = self.text()?;
             let op = CombineOp::from_name(self.text()?)?;
-            let mut owned = String::new();
-            owned.try_reserve_exact(name.len())
-                .map_err(|_| volas_core::materialization::reservation_error(1, "aggregation override name"))?;
-            owned.push_str(name);
-            actual_names += owned.capacity() as u128;
-            entries.insert(owned, op);
+            pairs.try_push((name, op), &pairs_ws)?;
         }
-        let actual = AggSpec::override_bytes(entries.capacity(), actual_names);
-        let owner = reservation.publish_from_scope(scope, actual)?;
-        let mut spec = AggSpec::new(default, []).with_decoded_overrides(entries, owner);
-        spec.ohlcv_defaults = ohlcv_defaults;
-        spec.options = ReductionOptions { skipna, min_count, nan_policy };
-        Ok(spec)
+        let admitted = AdmittedOverrides::from_pairs(pairs.as_slice().iter().copied(), scope)?;
+        drop(pairs);
+        Ok(AggSpec::from_admitted_overrides(
+            default,
+            ohlcv_defaults,
+            ReductionOptions { skipna, min_count, nan_policy },
+            admitted,
+        ))
     }
 }

@@ -470,7 +470,7 @@ fn stddev_narrow_dispersion_sum_inconsistent_with_samples_is_refused() {
         let mut restored = c.decode_state(&base.pack(), ws).expect("valid stddev:3 decodes");
         let extended = Column::f64(vec![1.0, 3.0, 5.0, 7.0, 9.0]);
         let step = c
-            .step(&mut restored, IndicatorInput { columns: &[&extended], origin: 0 }, 4, ws)
+            .step(&mut restored, IndicatorInput { columns: &[&extended], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(4), ws)
             .expect("step stddev:3");
         let IndicatorStep::Value(Scalar::F64(val)) = step else {
             panic!("expected F64 value from stddev:3 step, got {step:?}");
@@ -531,7 +531,7 @@ fn ht_trendmode_run_at_longest_count_continues_without_wrap_or_panic() {
             .decode_state(&record.pack(), ws)
             .expect("ht_trendmode max run count must be admitted");
         let step = c
-            .step(&mut restored, IndicatorInput { columns: &[&extended], origin: 0 }, n, ws)
+            .step(&mut restored, IndicatorInput { columns: &[&extended], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(n), ws)
             .expect("ht_trendmode step must not wrap or panic");
         let IndicatorStep::Value(Scalar::F64(val)) = step else {
             panic!("expected F64 value from ht_trendmode, got {step:?}");

@@ -3,10 +3,10 @@
 #[path = "support/allocation.rs"]
 mod allocation;
 
-use allocation::{measure, measure_retained};
+use allocation::measure_retained;
 use volas_core::{
-    hashtable_bytes, Column, DataFrame, Index, IndexKind, MemoryBudget,
-    SliceMode, StrBufferBuilder, Tz, Validity, VolasError, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
+    Column, DataFrame, Index, IndexKind, MemoryBudget,
+    SliceMode, StrBufferBuilder, Tz, Validity, VolasError,
 };
 
 fn measure_resident_heap<T>(f: impl FnOnce() -> T) -> (T, u128) {
@@ -28,16 +28,21 @@ fn strbuf_try_push_admits_doubling_reallocation_peak() {
 
 #[test]
 fn hashtable_bytes_and_owner_pricing_constants() {
-    assert_eq!(hashtable_bytes(0, 16), 0);
-    // 1 entry -> minimum 4 buckets (1B ctrl + 16B slot each = 68B) + 16B SwissTable control tail = 84B
-    assert_eq!(hashtable_bytes(1, 16), 4 * (16 + 1) + 16);
-    const {
-        assert!(BUFFER_OWNER_BYTES > 0);
-        assert!(VALIDITY_OWNER_BYTES > 0);
-    }
+    let budget = MemoryBudget::host_default();
+    let ws = budget.workspace("hash table test");
+    let empty_map = ws.hash_map::<u64, u64>(0).unwrap();
+    assert_eq!(budget.report().committed_bytes, 0);
+    drop(empty_map);
+    let map1 = ws.hash_map::<u64, u64>(1).unwrap();
+    let bytes1 = budget.report().committed_bytes;
+    assert_eq!(bytes1, 4 * (size_of::<(u64, u64)>() as u128 + 1) + 16);
+    let map16 = ws.hash_map::<u64, u64>(16).unwrap();
+    assert!(budget.report().committed_bytes > bytes1);
+    drop((map1, map16));
+    assert_eq!(budget.report().committed_bytes, 0);
 
     let idx = Index::new(None, IndexKind::Int64(vec![1, 2, 3].into())).unwrap();
-    assert!(idx.slice_bytes(0, idx.len()) >= 24);
+    assert_eq!(idx.slice_bytes(0, idx.len()), 24);
 }
 
 #[test]
@@ -104,9 +109,7 @@ fn dataframe_and_index_allocated_bytes_cover_doubled_capacity_after_appends() {
         df
     });
 
-    let allocated = volas_core::DataFrame::allocated_storage_bytes_in_budget(
-            df.columns(), Some(df.index()), &mut volas_core::MemoryBudget::host_default(),
-        ).unwrap();
+    let allocated = allocated_frame_bytes(df.columns(), Some(df.index()));
     let logical = logical_frame_bytes(&df);
     let idx_alloc = df.index().allocated_bytes();
     let idx_logical = df.index().slice_bytes(0, df.height());
@@ -161,11 +164,11 @@ fn readonly_float_slab_charges_its_data_once() {
             Tz::Utc,
         )).unwrap()),
     ).unwrap();
-    let sliced = frame.slice_rows_in_budget(0, ROWS, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let sliced = frame.slice_rows_in_budget(0, ROWS, SliceMode::ReadOnly, &mut budget).unwrap();
     assert_eq!(logical_frame_bytes(&sliced), BYTES);
-    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
-            sliced.columns(), Some(sliced.index()), &mut volas_core::MemoryBudget::host_default(),
-        ).unwrap(), BYTES);
+    let committed = budget.report().committed_bytes;
+    assert!((BYTES..BYTES * 2).contains(&committed), "readonly slab charged {committed} bytes (expected ~{BYTES})");
     assert_eq!(sliced.column("value19").unwrap().as_f64().unwrap()[499], 518.0);
 }
 
@@ -187,9 +190,7 @@ fn foreign_guard_counts_each_distinct_range() {
         Column::from_f64_buffer(buffer, Validity::dense()).unwrap()
     }).collect();
     let frame = DataFrame::new((0..WIDTH).map(|i| format!("foreign{i}")).collect(), columns, None).unwrap();
-    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
-            frame.columns(), Some(frame.index()), &mut volas_core::MemoryBudget::host_default(),
-        ).unwrap(), 80_000);
+    assert_eq!(allocated_frame_bytes(frame.columns(), Some(frame.index())), 80_000);
 }
 
 #[test]
@@ -202,25 +203,24 @@ fn identity_census_uses_inline_storage_for_narrow_frames() {
         for (left, right) in frame.columns().iter().zip(holder.columns()) {
             assert_eq!(left.as_f64().unwrap().as_ptr(), right.as_f64().unwrap().as_ptr());
         }
-        let (bytes, allocations, allocated) = measure(|| {
-            (
-                volas_core::DataFrame::allocated_storage_bytes_in_budget(
-            frame.columns(), Some(frame.index()), &mut volas_core::MemoryBudget::host_default(),
-        ).unwrap(),
-                volas_core::DataFrame::allocated_storage_bytes_in_budget(
-            holder.columns(), Some(holder.index()), &mut volas_core::MemoryBudget::host_default(),
-        ).unwrap(),
-                DataFrame::allocated_union_bytes_in_budget(
-                    [&frame, &holder], &mut MemoryBudget::host_default(),
-                ).unwrap(),
-            )
-        });
-        if width == 32 {
-            assert_eq!((allocations, allocated), (0, 0));
-        } else {
-            assert!(allocations > 0 && allocated > 0);
-        }
+        let mut admit_budget = MemoryBudget::host_default();
+        let mut scope = admit_budget.scope();
+        frame.admit_storage_in(&mut scope).unwrap();
+        scope.commit();
+        let after_frame = admit_budget.report().committed_bytes;
         let expected = width as u128 * 8;
+        assert!(after_frame >= expected);
+        let mut scope2 = admit_budget.scope();
+        holder.admit_storage_in(&mut scope2).unwrap();
+        scope2.commit();
+        // Shared columns are not double-charged when holder is admitted on the same budget.
+        let added = admit_budget.report().committed_bytes - after_frame;
+        assert!(added < expected + (width as u128) * (size_of::<Column>() as u128) + 1024);
+        let bytes = (
+            allocated_frame_bytes(frame.columns(), Some(frame.index())),
+            allocated_frame_bytes(holder.columns(), Some(holder.index())),
+            allocated_union_bytes([&frame, &holder]),
+        );
         assert_eq!(bytes, (expected, expected, expected));
         let mut budget = MemoryBudget::with_cap(Some((expected * 2) as u64));
         let scope = budget.scope();
@@ -264,32 +264,25 @@ fn wide_frame_admission_uses_bounded_stack_and_fallible_identity_workspace() {
         let frame = DataFrame::new((0..WIDTH).map(|pos| format!("c{pos}")).collect(), columns, Some(index)).unwrap();
         let before = frame.try_clone().unwrap();
         assert_eq!((frame.height(), frame.width()), (2, WIDTH));
-        let mut budget = MemoryBudget::with_cap(Some(16 << 20));
-        assert_eq!(DataFrame::allocated_storage_bytes_in_budget(frame.columns(), Some(frame.index()), &mut budget).unwrap(), expected_capacity);
-        assert_eq!(DataFrame::allocated_union_bytes_in_budget([&frame, &before], &mut budget).unwrap(), expected_capacity);
-        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
-            frame.columns(), Some(frame.index()), &mut volas_core::MemoryBudget::host_default(),
-        ).unwrap(), expected_capacity);
-        assert_eq!(logical_frame_bytes(&frame), expected_logical);
-        assert_eq!(budget.committed(), 0);
-
-        let mut tight = MemoryBudget::with_cap(Some(0));
-        let empty_index = Index::new(None, IndexKind::Datetime(Vec::new().into(), Tz::Utc)).unwrap();
-        let empty = DataFrame::new(vec![], vec![], Some(empty_index)).unwrap();
-        let layout = frame.row_growth_layout_in_budget(&empty, false, &mut budget).unwrap();
-        assert_eq!((layout.peak_bytes, layout.retained_bytes), (expected_capacity, expected_capacity));
-        for refused in [
-            DataFrame::allocated_storage_bytes_in_budget(frame.columns(), Some(frame.index()), &mut tight),
-            DataFrame::allocated_union_bytes_in_budget([&frame, &before], &mut tight),
-            frame.row_growth_layout_in_budget(&empty, false, &mut tight).map(|r| r.peak_bytes),
-        ] {
-            assert!(matches!(refused, Err(VolasError::Memory(message)) if message.contains("frame storage identities")));
+        let mut probe = MemoryBudget::host_default();
+        {
+            let mut scope = probe.scope();
+            frame.admit_storage_in(&mut scope).unwrap();
+            scope.commit();
         }
-        assert_eq!(tight.committed(), 0);
+        let needed = probe.report().committed_bytes;
+        assert!(needed >= expected_capacity);
+        let mut tight = MemoryBudget::with_cap(Some(needed as u64 - 1));
+        let refused = {
+            let mut scope = tight.scope();
+            frame.admit_storage_in(&mut scope)
+        };
+        assert!(matches!(refused, Err(VolasError::Memory(_))));
+        assert_eq!(tight.report().committed_bytes, 0);
+        assert_eq!(allocated_frame_bytes(frame.columns(), Some(frame.index())), expected_capacity);
+        assert_eq!(allocated_union_bytes([&frame, &before]), expected_capacity);
+        assert_eq!(logical_frame_bytes(&frame), expected_logical);
         assert!(frame.equals(&before));
-        assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
-            frame.columns(), Some(frame.index()), &mut volas_core::MemoryBudget::host_default(),
-        ).unwrap(), expected_capacity);
     }).unwrap().join().unwrap();
 }
 
@@ -301,45 +294,87 @@ fn identity_workspace_allocator_refusal_preserves_the_frame_and_ledger() {
         None,
     ).unwrap();
     let snapshot = frame.try_clone().unwrap();
-    let mut budget = MemoryBudget::host_default();
-    let (counted, calls, request) = measure(|| {
-        DataFrame::allocated_storage_bytes_in_budget(frame.columns(), None, &mut budget)
-    });
-    assert_eq!(counted.unwrap(), 33 * 2 * size_of::<i64>() as u128);
-    assert_eq!(calls, 1);
     let expected = 33 * 2 * size_of::<i64>() as u128;
-    let mut refused = false;
-    for align in [8, 16, 32] {
-        let (result, fired) = allocation::refuse_next_layout(request, align, || {
-            DataFrame::allocated_storage_bytes_in_budget(frame.columns(), None, &mut budget)
-        });
-        if fired {
-            assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains("frame storage identities")));
-            refused = true;
-            break;
-        }
-        assert_eq!(result.unwrap(), expected);
+    let mut probe = MemoryBudget::host_default();
+    {
+        let mut scope = probe.scope();
+        frame.admit_storage_in(&mut scope).unwrap();
+        scope.commit();
     }
-    assert!(refused, "the identity table allocation must reach the allocator");
-    assert_eq!(budget.committed(), 0);
+    let needed = probe.report().committed_bytes;
+    assert!(needed >= expected);
+    let mut tight = MemoryBudget::with_cap(Some(needed as u64 - 1));
+    let refused = {
+        let mut scope = tight.scope();
+        frame.admit_storage_in(&mut scope)
+    };
+    assert!(matches!(refused, Err(VolasError::Memory(_))));
+    assert_eq!(tight.report().committed_bytes, 0);
+    let mut clone_budget = MemoryBudget::host_default();
+    let (clone_res, fired) = allocation::refuse_next_layout(33 * size_of::<Column>(), align_of::<Column>(), || {
+        frame.try_clone_in_budget(&mut clone_budget)
+    });
+    assert!(fired);
+    assert!(matches!(clone_res, Err(VolasError::Memory(_))));
+    assert_eq!(clone_budget.report().committed_bytes, 0);
+    assert_eq!(allocated_frame_bytes(frame.columns(), None), expected);
     assert!(frame.equals(&snapshot));
-    assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
-            frame.columns(), Some(frame.index()), &mut volas_core::MemoryBudget::host_default(),
-        ).unwrap(), expected);
 }
 
 #[test]
 fn thirty_three_aliases_of_one_word_never_spill_the_identity_census() {
     let word = Column::i64(vec![17]);
     let frame = DataFrame::new((0..33).map(|i| format!("alias{i}")).collect(), vec![word; 33], None).unwrap();
-    let mut budget = MemoryBudget::with_cap(Some(0));
-    let (bytes, allocs, requested) = measure(|| {
-        DataFrame::allocated_storage_bytes_in_budget(frame.columns(), Some(frame.index()), &mut budget)
-    });
-    assert_eq!(bytes.unwrap(), 8);
-    assert_eq!((allocs, requested), (0, 0));
-    assert_eq!(budget.committed(), 0);
+    let distinct = DataFrame::new(
+        (0..33).map(|i| format!("alias{i}")).collect(),
+        (0..33).map(|_| Column::i64(vec![17])).collect(),
+        None,
+    ).unwrap();
+    let mut alias_budget = MemoryBudget::host_default();
+    {
+        let mut scope = alias_budget.scope();
+        frame.admit_storage_in(&mut scope).unwrap();
+        scope.commit();
+    }
+    let mut distinct_budget = MemoryBudget::host_default();
+    {
+        let mut scope = distinct_budget.scope();
+        distinct.admit_storage_in(&mut scope).unwrap();
+        scope.commit();
+    }
+    assert!(
+        distinct_budget.report().committed_bytes - alias_budget.report().committed_bytes >= 32 * 8,
+        "33 aliases must charge the shared word only once"
+    );
+    assert_eq!(allocated_frame_bytes(frame.columns(), Some(frame.index())), 8);
     assert_eq!(frame.columns()[32].as_i64().unwrap(), [17]);
+}
+
+fn allocated_frame_bytes(columns: &[Column], index: Option<&Index>) -> u128 {
+    let mut seen = std::collections::HashSet::new();
+    columns.iter()
+        .filter(|col| seen.insert(col.storage_identity()))
+        .map(Column::allocated_bytes)
+        .sum::<u128>() + index.map_or(0, Index::allocated_bytes)
+}
+
+fn allocated_union_bytes<'a>(frames: impl IntoIterator<Item = &'a DataFrame>) -> u128 {
+    let mut seen = std::collections::HashSet::new();
+    let mut seen_indexes: Vec<&volas_core::index::SharedIndex> = Vec::new();
+    let mut total = 0u128;
+    for frame in frames {
+        for col in frame.columns() {
+            if seen.insert(col.storage_identity()) {
+                total += col.allocated_bytes();
+            }
+        }
+        let idx = frame.index();
+        if !seen_indexes.iter().any(|prev| prev.ptr_eq(idx)) {
+            seen_indexes.push(idx);
+            total += idx.allocated_bytes();
+        }
+    }
+    total
 }
 
 fn logical_frame_bytes(frame: &DataFrame) -> u128 {

@@ -37,7 +37,10 @@ fn invalid_bool_stride_leaves_no_debit() {
         let values = crate::numpy_array::from_vec(py, vec![0_i64, 1, 2]).unwrap();
         let state = ("int64", values, mask).into_pyobject(py).unwrap();
         let mut budget = MemoryBudget::host_default();
-        let error = budget.transient(|scope| materialize_column(state.as_any(), 3, None, scope)).unwrap_err();
+        let error = {
+            let mut scope = budget.scope();
+            materialize_column(state.as_any(), 3, None, &mut scope).unwrap_err()
+        };
         assert!(error.to_string().contains("stride exceeds the addressable range"), "{error}");
         assert_eq!(budget.committed(), 0);
     });
@@ -55,7 +58,10 @@ fn a_missing_datetime_label_is_reported_even_after_duplicate_labels() {
             py, vec![0_i64, 0, volas_core::datetime::NAT],
         ).unwrap()).unwrap();
         let mut budget = MemoryBudget::host_default();
-        let error = budget.transient(|scope| read_index(state.as_any(), scope)).unwrap_err();
+        let error = {
+            let mut scope = budget.scope();
+            read_index(state.as_any(), &mut scope).unwrap_err()
+        };
         assert!(error.to_string().contains("NaT"), "{error}");
         assert_eq!(budget.committed(), 0);
     });

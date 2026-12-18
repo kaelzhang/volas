@@ -8,6 +8,7 @@ use std::sync::Arc;
 use volas_core::column::ColumnSegment;
 use volas_core::{Column, MemoryBudget, Result, VolasError};
 
+use crate::exec::ExecResult;
 use crate::live::state_buffer::CarriedState;
 use crate::live::{Checkpoint, CheckpointBinding, CheckpointPhase};
 use crate::operands::Frame;
@@ -58,24 +59,24 @@ pub(crate) fn checkpoint_for_state(
     Checkpoint::with_state(binding, Arc::new(state))
 }
 
-fn node_uses_squeeze(node: &crate::types::BoundNode) -> bool {
+fn node_omits_non_finite(node: &crate::types::BoundNode) -> bool {
     use crate::types::Node;
     match node {
         Node::Command(cmd) => {
-            cmd.name == "ttm_squeeze" || cmd.series.iter().any(node_uses_squeeze)
+            matches!(
+                super::recurrence::kernel(&super::bound(cmd)),
+                Ok(Some(volas_compute::resume::IndicatorKernel::TtmSqueeze { .. }))
+            ) || cmd.series.iter().any(node_omits_non_finite)
         }
-        Node::Unary { operand, .. } => node_uses_squeeze(operand),
-        Node::Binary { left, right, .. } => node_uses_squeeze(left) || node_uses_squeeze(right),
+        Node::Unary { operand, .. } => node_omits_non_finite(operand),
+        Node::Binary { left, right, .. } => {
+            node_omits_non_finite(left) || node_omits_non_finite(right)
+        }
         _ => false,
     }
 }
 
-fn row_participates(
-    cols: &[&Column],
-    row: usize,
-    omit_nan: bool,
-    omit_non_finite: bool,
-) -> bool {
+fn row_participates(cols: &[&Column], row: usize, omit_nan: bool, omit_non_finite: bool) -> bool {
     cols.iter().all(|col| {
         if !col.is_valid(row) {
             return false;
@@ -109,20 +110,21 @@ pub(crate) fn raw_checkpoint_limit(node: &Ast) -> usize {
 fn contains_dormant_recursive_mavp(node: &crate::types::BoundNode) -> bool {
     use crate::types::Node;
     match node {
-        Node::Unary { operand, .. } => contains_dormant_recursive_mavp(operand),
-        Node::Binary { left, right, .. } => {
-            contains_dormant_recursive_mavp(left) || contains_dormant_recursive_mavp(right)
-        }
-        _ => super::as_command(node).is_some_and(|cmd| {
+        Node::Command(cmd) => {
             matches!(
-                super::recurrence::kernel(&super::bound(&cmd)),
+                super::recurrence::kernel(&super::bound(cmd)),
                 Ok(Some(volas_compute::resume::IndicatorKernel::Mavp {
                     min_period,
                     max_period,
                     matype,
                 })) if min_period < max_period && !matype.is_finite()
             ) || cmd.series.iter().any(contains_dormant_recursive_mavp)
-        }),
+        }
+        Node::Unary { operand, .. } => contains_dormant_recursive_mavp(operand),
+        Node::Binary { left, right, .. } => {
+            contains_dormant_recursive_mavp(left) || contains_dormant_recursive_mavp(right)
+        }
+        _ => false,
     }
 }
 
@@ -171,7 +173,7 @@ pub(crate) fn checkpoint_raw(
 
     let observations = frame.options().window_clock == volas_compute::Clock::Observations;
     let omit_nan = frame.options().nan_policy == volas_core::NanPolicy::Omit;
-    let omit_non_finite = omit_nan && node_uses_squeeze(node.node());
+    let omit_non_finite = omit_nan && node_omits_non_finite(node.node());
 
     let mut raw = Vec::with_capacity(names.len());
     if observations {
@@ -198,6 +200,34 @@ pub(crate) fn checkpoint_raw(
         if dormant_mavp && truncated {
             return Err(dormant_mavp_err());
         }
+        let mut scope = budget.scope();
+        let mut total_bytes = 0u128;
+        for (name, col) in names.iter().zip(cols.iter()) {
+            let prior_col = prior_raw.and_then(|cp| {
+                cp.raw.iter().find(|(n, _)| n == name).map(|(_, c)| c)
+            });
+            let mut segments: Vec<ColumnSegment<'_>> = Vec::with_capacity(picked.len() + 1);
+            if need_prior > 0 {
+                if let Some(pcol) = prior_col {
+                    let take = need_prior.min(pcol.len());
+                    if take > 0 {
+                        segments.push(ColumnSegment::Slice(pcol, pcol.len() - take..pcol.len()));
+                    }
+                }
+            }
+            for &r in &picked {
+                segments.push(ColumnSegment::Slice(col, r..r + 1));
+            }
+            let bytes = if segments.is_empty() {
+                crate::live::join_segments_bytes(&[ColumnSegment::Slice(col, 0..0)])?
+            } else {
+                crate::live::join_segments_bytes(&segments)?
+            };
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+        if total_bytes > 0 {
+            scope.admit_peak_and_commit(keep, total_bytes, 0, "raw checkpoint bytes")?;
+        }
         for (name, col) in names.into_iter().zip(cols) {
             let prior_col = prior_raw.and_then(|cp| {
                 cp.raw.iter().find(|(n, _)| n == &name).map(|(_, c)| c)
@@ -215,14 +245,16 @@ pub(crate) fn checkpoint_raw(
                 segments.push(ColumnSegment::Slice(col, r..r + 1));
             }
             let slice = if segments.is_empty() {
-                Column::join_segments_in(&[ColumnSegment::Slice(col, 0..0)], budget)?
+                Column::join_segments_in(&[ColumnSegment::Slice(col, 0..0)], &mut scope)?
             } else {
-                Column::join_segments_in(&segments, budget)?
+                Column::join_segments_in(&segments, &mut scope)?
             };
             raw.push((name, slice));
         }
         let binding = source_binding(frame, node, since, since..end, phase)?;
-        Checkpoint::with_raw(binding, raw).map(Some)
+        let checkpoint = Checkpoint::with_raw(binding, raw)?;
+        scope.commit();
+        Ok(Some(checkpoint))
     } else {
         if dormant_mavp && end - since > keep {
             return Err(dormant_mavp_err());
@@ -233,33 +265,69 @@ pub(crate) fn checkpoint_raw(
             let Some(pcp) = prior_raw else {
                 return Ok(None);
             };
-            for (name, col) in names.into_iter().zip(cols) {
-                let Some(pcol) = pcp.raw.iter().find(|(n, _)| n == &name).map(|(_, c)| c) else {
+            let mut scope = budget.scope();
+            let mut total_bytes = 0u128;
+            for (name, col) in names.iter().zip(cols.iter()) {
+                let Some(pcol) = pcp.raw.iter().find(|(n, _)| n == name).map(|(_, c)| c) else {
                     return Ok(None);
                 };
                 if pcol.len() < need_prior {
                     return Ok(None);
                 }
+                let bytes = crate::live::join_segments_bytes(&[
+                    ColumnSegment::Slice(pcol, pcol.len() - need_prior..pcol.len()),
+                    ColumnSegment::Slice(col, 0..rel_end),
+                ])?;
+                total_bytes = total_bytes.saturating_add(bytes);
+            }
+            if total_bytes > 0 {
+                scope.admit_peak_and_commit(keep, total_bytes, 0, "raw checkpoint bytes")?;
+            }
+            for (name, col) in names.into_iter().zip(cols) {
+                let pcol = pcp
+                    .raw
+                    .iter()
+                    .find(|(n, _)| n == &name)
+                    .map(|(_, c)| c)
+                    .expect("validated prior column");
                 let slice = Column::join_segments_in(
                     &[
                         ColumnSegment::Slice(pcol, pcol.len() - need_prior..pcol.len()),
                         ColumnSegment::Slice(col, 0..rel_end),
                     ],
-                    budget,
+                    &mut scope,
                 )?;
                 raw.push((name, slice));
             }
             let binding = source_binding(frame, node, since, since..end, phase)?;
-            return Checkpoint::with_raw(binding, raw).map(Some);
+            let checkpoint = Checkpoint::with_raw(binding, raw)?;
+            scope.commit();
+            return Ok(Some(checkpoint));
         }
         let phys_start = start - frame.origin();
+        let mut scope = budget.scope();
+        let mut total_bytes = 0u128;
+        for col in &cols {
+            let bytes = crate::live::join_segments_bytes(&[ColumnSegment::Slice(
+                col,
+                phys_start..rel_end,
+            )])?;
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+        if total_bytes > 0 {
+            scope.admit_peak_and_commit(keep, total_bytes, 0, "raw checkpoint bytes")?;
+        }
         for (name, col) in names.into_iter().zip(cols) {
-            let slice =
-                Column::join_segments_in(&[ColumnSegment::Slice(col, phys_start..rel_end)], budget)?;
+            let slice = Column::join_segments_in(
+                &[ColumnSegment::Slice(col, phys_start..rel_end)],
+                &mut scope,
+            )?;
             raw.push((name, slice));
         }
         let binding = source_binding(frame, node, since, start..end, phase)?;
-        Checkpoint::with_raw(binding, raw).map(Some)
+        let checkpoint = Checkpoint::with_raw(binding, raw)?;
+        scope.commit();
+        Ok(Some(checkpoint))
     }
 }
 
@@ -305,7 +373,7 @@ pub(crate) fn replay_state_to(
     since: usize,
     marks: &[usize],
     budget: &mut MemoryBudget,
-) -> Result<Option<(Column, Checkpoint, Vec<Checkpoint>)>> {
+) -> ExecResult<Option<(Column, Checkpoint, Vec<Checkpoint>)>> {
     let Some(initial) = from.state.as_deref() else {
         return Ok(None);
     };

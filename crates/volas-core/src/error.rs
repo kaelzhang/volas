@@ -3,6 +3,15 @@
 use std::borrow::Cow;
 use std::fmt;
 
+/// Structured details for a [`VolasError::Memory`] refusal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryFailure {
+    pub message: String,
+    pub explicit_cap: bool,
+    pub limit_bytes: u128,
+    pub requested_bytes: u128,
+}
+
 /// Errors raised by the volas core. The Python binding maps each variant to a
 /// typed exception (see `volas-python`).
 #[derive(Debug, Clone, PartialEq)]
@@ -46,20 +55,7 @@ pub enum VolasError {
     InvalidCastValue(String),
 
     /// An allocation required to represent the output could not be reserved.
-    Memory(String),
-
-    /// A directive string that could not be tokenized / parsed (a *syntax* error,
-    /// annotated with line / column), as opposed to a [`Directive`](Self::Directive)
-    /// error for a well-formed directive with an invalid command / argument.
-    Parse(String),
-
-    /// A well-formed directive that failed command/argument/column binding or
-    /// validation (mapped to `DirectiveValueError` in Python).
-    Directive(String),
-
-    /// The operating system refused a file operation ([`IoFailure`]). Boxed: file
-    /// errors stay off hot paths.
-    Io(Box<IoFailure>),
+    Memory(Box<MemoryFailure>),
 
     /// A duplicate index label and the physical position it collides with.
     DuplicateIndexLabel { label: String, position: usize },
@@ -79,22 +75,8 @@ macro_rules! for_message_variants {
             (Overflow, |f, m| write!(f, "overflow: {m}")),
             (PrecisionLoss, |f, m| write!(f, "precision loss: {m}")),
             (InvalidCastValue, |f, m| write!(f, "invalid cast value: {m}")),
-            (Memory, |f, m| write!(f, "memory error: {m}")),
-            (Parse, |f, m| write!(f, "parse error: {m}")),
-            (Directive, |f, m| write!(f, "directive error: {m}")),
         }
     };
-}
-
-/// A file operation the operating system refused.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IoFailure {
-    /// The OS error number (`errno`), if the failure carried one.
-    pub errno: Option<i32>,
-    /// The OS's description of the failure.
-    pub message: String,
-    /// The path the operation named.
-    pub path: String,
 }
 
 fn duplicate_label_detail(label: &str) -> String {
@@ -104,14 +86,14 @@ fn duplicate_label_detail(label: &str) -> String {
 macro_rules! impl_volas_error_tables {
     ($(($variant:ident, |$f:ident, $m:ident| $display:expr),)*) => {
         impl VolasError {
-            /// Transform freeform detail, including an I/O message. Index collisions keep their structured fields.
+            /// Transform freeform detail, including a memory refusal message. Index collisions keep their structured fields.
             #[doc(hidden)]
             pub fn map_message(self, f: impl FnOnce(String) -> String) -> Self {
                 match self {
                     $(Self::$variant(m) => Self::$variant(f(m)),)*
-                    Self::Io(mut failure) => {
+                    Self::Memory(mut failure) => {
                         failure.message = f(std::mem::take(&mut failure.message));
-                        Self::Io(failure)
+                        Self::Memory(failure)
                     }
                     error @ Self::DuplicateIndexLabel { .. } => error,
                 }
@@ -121,15 +103,13 @@ macro_rules! impl_volas_error_tables {
             ///
             /// Use this when embedding a [`VolasError`] detail inside another error
             /// message across crate boundaries instead of `Display` / `to_string()`.
-            #[doc(hidden)]
             pub fn detail(&self) -> Cow<'_, str> {
                 match self {
                     $(Self::$variant(m) => Cow::Borrowed(m.as_str()),)*
-                    Self::Io(failure) => Cow::Borrowed(failure.message.as_str()),
+                    Self::Memory(failure) => Cow::Borrowed(failure.message.as_str()),
                     Self::DuplicateIndexLabel { label, .. } => Cow::Owned(duplicate_label_detail(label)),
                 }
             }
-
         }
 
         impl fmt::Display for VolasError {
@@ -139,7 +119,7 @@ macro_rules! impl_volas_error_tables {
                         let ($f, $m) = (f, message);
                         $display
                     })*
-                    Self::Io(failure) => write!(f, "io error: {}: {:?}", failure.message, failure.path),
+                    Self::Memory(failure) => write!(f, "memory error: {}", failure.message),
                     Self::DuplicateIndexLabel { label, .. } => write!(f, "value error: {}", duplicate_label_detail(label)),
                 }
             }
@@ -150,15 +130,20 @@ macro_rules! impl_volas_error_tables {
 for_message_variants!(impl_volas_error_tables);
 
 impl VolasError {
-    /// The failure `error` of a file operation on `path`.
-    #[doc(hidden)]
-    pub fn io(error: &std::io::Error, path: &std::path::Path) -> VolasError {
-        // the OS text without Rust's " (os error N)" suffix: the number is carried apart
-        let message = match error.raw_os_error() {
-            Some(code) => error.to_string().trim_end_matches(&format!(" (os error {code})")).to_string(),
-            None => error.to_string(),
-        };
-        VolasError::Io(Box::new(IoFailure { errno: error.raw_os_error(), message, path: path.display().to_string() }))
+    /// Construct a structured [`VolasError::Memory`].
+    #[inline]
+    pub fn memory_failure(
+        message: impl Into<String>,
+        explicit_cap: bool,
+        limit_bytes: u128,
+        requested_bytes: u128,
+    ) -> Self {
+        Self::Memory(Box::new(MemoryFailure {
+            message: message.into(),
+            explicit_cap,
+            limit_bytes,
+            requested_bytes,
+        }))
     }
 
     /// Replace free-form detail while preserving the variant and structured fields.
@@ -217,18 +202,7 @@ mod tests {
             (VolasError::Overflow("detail".into()), "overflow: detail"),
             (VolasError::PrecisionLoss("detail".into()), "precision loss: detail"),
             (VolasError::InvalidCastValue("detail".into()), "invalid cast value: detail"),
-            (VolasError::Memory("detail".into()), "memory error: detail"),
-            (VolasError::Parse("detail".into()), "parse error: detail"),
-            (VolasError::Directive("detail".into()), "directive error: detail"),
-            // an I/O failure keeps the OS text, its error number apart
-            (
-                VolasError::io(&std::io::Error::from_raw_os_error(2), std::path::Path::new("a.csv")),
-                "io error: No such file or directory: \"a.csv\"",
-            ),
-            (
-                VolasError::io(&std::io::Error::other("closed"), std::path::Path::new("a.csv")),
-                "io error: closed: \"a.csv\"",
-            ),
+            (VolasError::memory_failure("detail", false, 0, 0), "memory error: detail"),
         ] {
             assert_eq!(error.to_string(), text);
             let error: &dyn std::error::Error = &error;
@@ -262,5 +236,4 @@ mod tests {
         let prefixed = VolasError::Value("bad".into()).with_column(name);
         assert_eq!(prefixed.detail().as_ref(), "column \"a\\\"b\": bad");
     }
-
 }

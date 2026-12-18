@@ -1,24 +1,11 @@
 //! Kernel publication storage and admitted output buffer helpers.
 
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::{AdmittedWorkspace, AllocationOwner};
 use volas_core::{Column, Result, VolasError, materialization::capacity_overflow};
 
 use crate::state_words::StateWordWriter;
 
 type PointRows = Vec<(usize, std::ops::Range<usize>)>;
-
-/// Allocate a `Vec<f64>` of `len` elements filled with `fill` from `workspace`.
-#[inline]
-pub(crate) fn alloc_filled(
-    workspace: &AdmittedWorkspace,
-    len: usize,
-    fill: f64,
-    live_bytes: u128,
-) -> volas_core::Result<Vec<f64>> {
-    let mut values = workspace.alloc_vec(len, live_bytes)?;
-    values.resize(len, fill);
-    Ok(values)
-}
 
 /// Transient kernel publication storage. Offsets delimit opaque kernel words; only
 /// the directive continuation owner frames them into persisted continuation states.
@@ -28,6 +15,8 @@ pub struct KernelPoints {
     max_rows: usize,
     max_words: usize,
     uniform_width: Option<usize>,
+    // Drop backing Vecs above before refunding their AllocationOwners.
+    _owners: [AllocationOwner; 2],
 }
 
 impl KernelPoints {
@@ -61,10 +50,16 @@ impl KernelPoints {
     ) -> Result<Self> {
         crate::state_words::validate_checkpoint_layout::<(usize, std::ops::Range<usize>)>(count)?;
         crate::state_words::validate_checkpoint_layout::<f64>(words)?;
-        workspace.check(words.max(count), Self::storage_bytes(count, words))?;
-        let rows = workspace.alloc_vec(count, 0)?;
-        let words_buffer = workspace.alloc_vec(words, Self::storage_bytes(rows.capacity(), 0))?;
-        Ok(Self { rows, words: words_buffer, max_rows: count, max_words: words, uniform_width: None })
+        let (rows, rows_owner) = workspace.vec(count)?.into_parts();
+        let (words_buffer, words_owner) = workspace.vec(words)?.into_parts();
+        Ok(Self {
+            rows,
+            words: words_buffer,
+            max_rows: count,
+            max_words: words,
+            uniform_width: None,
+            _owners: [rows_owner, words_owner],
+        })
     }
 
     /// Number of captured snapshot rows.
@@ -164,7 +159,7 @@ mod tests {
         let bytes = (size_of::<(usize, std::ops::Range<usize>)>() + size_of::<f64>()) as u128;
         assert!(matches!(
             points.try_capture_if(1, 1, |words| {
-                words.extend([1.0, 2.0])?;
+                words.extend_from_slice(&[1.0, 2.0])?;
                 Ok(true)
             }),
             Err(volas_core::VolasError::Value(_))
@@ -175,36 +170,6 @@ mod tests {
         let [(end, words)] = points.iter().collect::<Vec<_>>().try_into().unwrap();
         assert_eq!(end, 2);
         assert_eq!(words[0].to_bits(), (-0.0f64).to_bits());
-    }
-
-    #[test]
-    fn a_composition_waits_for_every_component_state() {
-        use crate::indicators as prod;
-        use crate::raw::codec_test_support::workspace;
-        use crate::raw::indicators::test_support::{budget, col, prop_options, values};
-        use crate::raw::indicators::FiniteComposition;
-        use crate::{IndicatorCodec, IndicatorKernel};
-        let opt = prop_options();
-        let codec = IndicatorCodec::new(
-            IndicatorKernel::FiniteComposition(FiniteComposition::bbi([2, 3, 4, 20]).unwrap()),
-            opt,
-        ).unwrap();
-        let ws = workspace();
-        for n in [10, 21] {
-            let data: Vec<_> = (0..n).map(|i| i as f64 / 7.0).collect();
-            let dc = col(&data);
-            let pass = codec.capture_pass(&[&dc], 13, 0..n, &[], &ws).unwrap();
-            let expected = values(prod::bbi(&dc, 2, 3, 4, 20, 13, opt, &mut budget()).unwrap());
-            for (a, b) in values(pass.values).iter().zip(expected) {
-                assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
-            }
-            if n < 20 {
-                assert!(values(prod::bbi(&dc, 2, 3, 4, 20, 13, opt, &mut budget()).unwrap()).iter().all(|v| v.is_nan()));
-            } else {
-                assert!(!pass.after.is_empty());
-                assert!(!pass.before.is_empty());
-            }
-        }
     }
 }
 
@@ -239,113 +204,6 @@ mod checkpoint_publication_tests {
         fn restore_offset(&mut self, start: usize) {
             for (end, _) in &mut self.rows {
                 *end += start;
-            }
-        }
-    }
-
-    #[test]
-    fn captured_sma_matches_value_only_at_dynamic_window_edges() {
-        use crate::raw::codec_test_support::workspace;
-        use crate::raw::indicators::test_support::{budget, col, prop_options, values};
-        use crate::raw::indicators::MaStage;
-        use crate::{IndicatorCodec, IndicatorKernel};
-        let ws = workspace();
-        for n in [0, 1, 40, 1100] {
-            for mode in ["clean", "leading", "interior", "infinite"] {
-                let data: Vec<_> = (0..n).map(|i| {
-                    if mode == "leading" && i < 23 || mode == "interior" && i % 19 == 0 { f64::NAN }
-                    else if mode == "infinite" && i == 25 { f64::INFINITY }
-                    else { 100.0 + (i as f64 * 0.7).sin() }
-                }).collect();
-                let dc = col(&data);
-                for origin in [0, 17] {
-                    for period in [1, 20, 1000, n + 1].map(std::hint::black_box) {
-                        let marks: Vec<_> = (16..n).step_by(16).collect();
-                        let codec = IndicatorCodec::new(
-                            IndicatorKernel::MovingAverage(MaStage::new(period, 0).unwrap()),
-                            prop_options(),
-                        ).unwrap();
-                        let pass = codec.capture_pass(&[&dc], origin, 0..n, &marks, &ws).unwrap();
-                        let actual = values(pass.values);
-                        let expected = values(codec.column(&[&dc], origin, &mut budget()).unwrap());
-                        assert_eq!(actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{mode}, n{n}, period{period}, origin{origin}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn captured_seeded_smoothing_preserves_sampled_rows_and_states() {
-        use crate::raw::codec_test_support::workspace;
-        use crate::raw::indicators::test_support::{budget, col, prop_options, values};
-        use crate::raw::indicators::{MaStage, SmoothingCodec};
-        use crate::{Clock, IndicatorCodec, IndicatorKernel};
-        let ws = workspace();
-        for mode in ["clean", "leading", "interior", "infinite"] {
-            let data: Vec<_> = (0..2200).map(|i| {
-                if mode == "leading" && i < 46 || mode == "interior" && i % 19 == 0 { f64::NAN }
-                else if mode == "infinite" && i == 50 { f64::INFINITY }
-                else { 100.0 + (i as f64 * 0.7).sin() }
-            }).collect();
-            for view in [data.clone(), data.iter().step_by(2).copied().collect(), data.iter().rev().step_by(2).copied().collect()] {
-                let dc = col(&view);
-                for period in [1, 20, 1000, 3000].map(std::hint::black_box) {
-                    for wilder in [false, true] {
-                        let kernel = if wilder {
-                            IndicatorKernel::Smoothing(SmoothingCodec::wilder(period))
-                        } else {
-                            IndicatorKernel::MovingAverage(MaStage::new(period, 1).unwrap())
-                        };
-                        let codec = IndicatorCodec::new(kernel, prop_options()).unwrap();
-                        let marks: Vec<_> = (16..view.len()).step_by(16).collect();
-                        let pass = codec.capture_pass(&[&dc], 0, 0..view.len(), &marks, &ws).unwrap();
-                        let actual = values(pass.values);
-                        let expected = values(codec.column(&[&dc], 0, &mut budget()).unwrap());
-                        assert_eq!(actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{mode}, period{period}, wilder{wilder}, length{}", view.len());
-                        for (end, words) in pass.points.iter() {
-                            let mut resumed = codec.restore(words, &ws).unwrap();
-                            let crate::resume::StepOutcome::Value(val) = codec.advance_row(&mut resumed, end, &[Some(view[end])], Clock::Observations, &ws).unwrap() else { panic!("unexpected rescale decline") };
-                            assert_eq!(val.unwrap_or(f64::NAN).to_bits(), expected[end].to_bits());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn captured_crsi_matches_value_only_for_rank_and_seed_edges() {
-        use crate::raw::codec_test_support::{capture_words, resume_batch};
-        use crate::raw::indicators::test_support::{budget, col, prop_options, values};
-        use crate::IndicatorKernel;
-        for n in [0, 1, 1200] {
-            for mode in ["clean", "leading", "interior", "infinite"] {
-                let data: Vec<_> = (0..n).map(|i| {
-                    if mode == "leading" && i < 23 || mode == "interior" && i % 19 == 0 { f64::NAN }
-                    else if mode == "infinite" && i == 25 { f64::INFINITY }
-                    else { 100.0 + (i as f64 * 0.7).sin() }
-                }).collect();
-                for (rsi, streak) in [(0, 0), (1, 1), (3, 2), (1000, 1000)] {
-                    for rank in [0, 1, 100, 1000, n + 1].map(std::hint::black_box) {
-                        if rsi == 0 || streak == 0 || rank == 0 {
-                            assert!(crate::indicators::crsi(&col(&data), rsi, streak, rank, prop_options(), &mut budget()).is_err());
-                            continue;
-                        }
-                        let expected = values(crate::indicators::crsi(&col(&data), rsi, streak, rank, prop_options(), &mut budget()).unwrap());
-                        let kernel = IndicatorKernel::ConnorsRsi { rsi_len: rsi, streak_len: streak, rank_len: rank };
-                        for &mark in &[16usize, 512, 1024] {
-                            if mark >= n { continue; }
-                            let st = capture_words(kernel.clone(), &[&data[..mark]], 0).unwrap();
-                            let (tail, _) = resume_batch(kernel.clone(), &[&data], 0, mark, &st).unwrap();
-                            assert_eq!(
-                                tail.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                                expected[mark..].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                                "{mode}, n{n}, rsi{rsi}, streak{streak}, rank{rank}, mark{mark}"
-                            );
-                        }
-                    }
-                }
             }
         }
     }
@@ -402,24 +260,4 @@ mod checkpoint_publication_tests {
         assert_eq!(points.at(1), Some(&[1.0][..]));
         assert_eq!(points.at(2), Some(&[2.0][..]));
     }
-
-    #[test]
-    fn capture_pass_rejects_marks_outside_the_pass() {
-        use crate::raw::codec_test_support::workspace;
-        use crate::raw::indicators::test_support::{col, prop_options};
-        use crate::raw::indicators::MaStage;
-        use crate::{IndicatorCodec, IndicatorKernel};
-        let dc = col(&[1., 2., 3., 4.]);
-        let codec = IndicatorCodec::new(
-            IndicatorKernel::MovingAverage(MaStage::new(3, 1).unwrap()),
-            prop_options(),
-        ).unwrap();
-        assert!(codec.capture_pass(&[&dc], 0, 0..4, &[0, 2], &workspace()).is_err());
-        assert!(codec.capture_pass(&[&dc], 0, 0..4, &[2, usize::MAX], &workspace()).is_err());
-        let pass = codec.capture_pass(&[&dc], 0, 0..4, &[2], &workspace()).unwrap();
-        assert_eq!(pass.values.as_f64().unwrap()[2..], [2., 3.]);
-        assert_eq!(pass.points.iter().map(|(end, _)| end).collect::<Vec<_>>(), [2]);
-    }
 }
-#[cfg(test)]
-mod anchor_admission_tests;

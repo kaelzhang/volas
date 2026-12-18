@@ -1,74 +1,7 @@
 //! Physical buffer identities and allocation changes.
 
-use super::{capacity::written_from, Buffer, Column, ColumnValues, StrBuffer};
-use crate::{buffer::BufferAllocation, missing::InputFact, Result};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum ResidentAllocation {
-    Values(BufferAllocation),
-    ValidityTail(usize),
-}
-
-pub(crate) fn resident_buffer<T: crate::Element>(buffer: &Buffer<T>) -> (ResidentAllocation, u128) {
-    (ResidentAllocation::Values(buffer.allocation_identity()), buffer.allocated_bytes())
-}
-
-pub(crate) fn visit_string_allocations(
-    buffer: &StrBuffer,
-    mut visit: impl FnMut(ResidentAllocation, u128),
-) {
-    let (offsets, data) = buffer.buffers();
-    for (id, bytes) in [resident_buffer(offsets), resident_buffer(data)] {
-        visit(id, bytes);
-    }
-}
-
-pub(crate) fn string_growth_layout(
-    buffer: &StrBuffer,
-    added: usize,
-    bytes: usize,
-    replaces: bool,
-    cloned: bool,
-) -> Result<[AllocationGrowth; 2]> {
-    let (offsets, data) = buffer.buffers();
-    let last = written_from(buffer.len(), replaces);
-    let start = offsets.get(last).map_or(data.len(), |&offset| offset as usize);
-    let payload = if buffer.releases_empty_payload(added, bytes, replaces) {
-        let (id, current) = resident_buffer(data);
-        AllocationGrowth::new(id, current, Some(0))
-    } else {
-        buffer_growth_layout(data, start, bytes, cloned)?
-    };
-    Ok([
-        buffer_growth_layout(offsets, last + 1, added, cloned)?,
-        payload,
-    ])
-}
-
-pub(crate) fn buffer_growth_layout<T: crate::Element + Clone>(
-    buffer: &Buffer<T>,
-    from: usize,
-    added: usize,
-    cloned: bool,
-) -> Result<AllocationGrowth> {
-    let (id, current) = resident_buffer(buffer);
-    let replacement = buffer.growth_replacement_bytes(from, added, cloned)?;
-    Ok(AllocationGrowth::new(id, current, replacement))
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct AllocationGrowth {
-    pub id: ResidentAllocation,
-    pub current: u128,
-    pub replacement: Option<u128>,
-    pub publication_bytes: u128,
-}
-
-impl AllocationGrowth {
-    pub(crate) fn new(id: ResidentAllocation, current: u128, replacement: Option<u128>) -> Self {
-        Self { id, current, replacement, publication_bytes: replacement.unwrap_or(0) }
-    }
-}
+use super::{Column, ColumnValues};
+use crate::{missing::InputFact, Result};
 
 impl Column {
     /// Overwrite `row` in place with `scalar` if the column's value and validity
@@ -139,14 +72,20 @@ impl Column {
     }
 
     /// Convert a validated non-null label column into an [`crate::IndexKind`] without copying.
-    pub(crate) fn to_index_kind(&self, tz: crate::Tz) -> Result<crate::IndexKind> {
+    pub(crate) fn to_index_kind(
+        &self,
+        tz: crate::Tz,
+        ws: &crate::materialization::AdmittedWorkspace,
+    ) -> Result<crate::IndexKind> {
         Ok(match &self.data {
             ColumnValues::Datetime(v) => crate::IndexKind::Datetime(v.clone(), tz),
             ColumnValues::I64(v) => crate::IndexKind::Int64(v.clone()),
             ColumnValues::I32(v) => {
-                let mut labels = crate::reserve_rows::<i64>(v.len(), "integer index labels")?;
-                labels.extend(v.iter().copied().map(i64::from));
-                crate::IndexKind::Int64(labels.into())
+                let mut labels = ws.vec::<i64>(v.len())?;
+                for &x in v.iter() {
+                    labels.try_push(i64::from(x), ws)?;
+                }
+                crate::IndexKind::Int64(labels.into_parts().0.into())
             }
             ColumnValues::Str(v) => crate::IndexKind::Str(v.clone()),
             _ => unreachable!("refused by DType::check_label"), // LCOV_EXCL_LINE

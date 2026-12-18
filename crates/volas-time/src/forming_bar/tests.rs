@@ -1,5 +1,5 @@
 use super::*;
-use volas_core::{Index, IndexKind};
+use volas_core::{Column, Index, IndexKind};
 
 #[test]
 fn follow_respects_passed_budget_for_column_plans() {
@@ -24,7 +24,7 @@ fn follow_respects_passed_budget_for_column_plans() {
     let err = forming
         .follow(Some(&bar), Some(&bar), None, &mut tight)
         .unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "{err}");
+    assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "{err}");
     assert_eq!(tight.committed(), 0);
 }
 
@@ -123,7 +123,7 @@ fn follow_preserves_raw_dtype_for_count_and_rejects_count_overwrite() {
     .unwrap();
     assert!(matches!(
         fb1.follow(Some(&disp1), Some(&modified), None, &mut budget),
-        Err(VolasError::Value(_))
+        Err(TimeError::Core(VolasError::Value(_)))
     ));
 }
 
@@ -184,7 +184,7 @@ fn fold_bar_and_follow_are_atomic_on_error() {
             Err(VolasError::PrecisionLoss("too wide".into()))
         })
         .unwrap_err();
-    assert!(matches!(err, VolasError::PrecisionLoss(_)));
+    assert!(matches!(err, TimeError::Core(VolasError::PrecisionLoss(_))));
     assert!(
         fb.bars().is_none(),
         "fold_bar_checked mutated open_bars before check_i64"
@@ -234,7 +234,7 @@ fn fold_bar_and_follow_are_atomic_on_error() {
     let err = fb_follow
         .follow(Some(&bad_after), Some(&bad_after), None, &mut budget)
         .unwrap_err();
-    assert!(matches!(err, VolasError::DType(_)));
+    assert!(matches!(err, TimeError::Core(VolasError::DType(_))));
     assert!(
         fb_follow.bars().is_none(),
         "follow mutated open_bars on unsupported dtype"
@@ -262,14 +262,14 @@ fn fold_bar_rollover_and_projected_enforce_caller_budget_on_admit_and_slice() {
     // Earlier-period timestamp: bypassing budget in admit_cached would return Value instead of Memory.
     let mut tiny = MemoryBudget::with_cap(Some(512));
     let err = fb.fold_bar(&wide_i64(-SEC), 0, &mut tiny).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "fold_bar must enforce budget on admit_cached, got {err}");
+    assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "fold_bar must enforce budget on admit_cached, got {err}");
     assert_eq!(tiny.committed(), 0);
 
     // Same-period timestamp on rollover: bypassing budget in admit_cached would return Value.
     let wide_same = wide_i64(0);
     let mut tiny = MemoryBudget::with_cap(Some(512));
     let err = fb.rollover(&wide_same, 0, &mut tiny).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "rollover must enforce budget on admit_cached, got {err}");
+    assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "rollover must enforce budget on admit_cached, got {err}");
     assert_eq!(tiny.committed(), 0);
 
     // EmptySeed start_first_bar path must also enforce budget on admit_cached.
@@ -277,7 +277,7 @@ fn fold_bar_rollover_and_projected_enforce_caller_budget_on_admit_and_slice() {
     let mut seeded = FormingBar::seeded(TimeFrame::Min1, spec, &empty_seed, &mut MemoryBudget::host_default()).unwrap();
     let mut tiny = MemoryBudget::with_cap(Some(512));
     let err = seeded.fold_bar(&wide_same, 0, &mut tiny).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "start_first_bar must enforce budget on admit_cached, got {err}");
+    assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "start_first_bar must enforce budget on admit_cached, got {err}");
     assert_eq!(tiny.committed(), 0);
 
     // Multi-row slice with large string cell & earlier period timestamp:
@@ -287,11 +287,11 @@ fn fold_bar_rollover_and_projected_enforce_caller_budget_on_admit_and_slice() {
     let multi = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["a".into(), "x".repeat(4096)])], dt(vec![-2 * SEC, -SEC])).unwrap();
     let mut tiny = MemoryBudget::with_cap(Some(512));
     let err = str_fb.fold_bar(&multi, 1, &mut tiny).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "fold_bar must enforce budget on single_row_slice, got {err}");
+    assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "fold_bar must enforce budget on single_row_slice, got {err}");
     assert_eq!(tiny.committed(), 0);
 
     let mut tiny = MemoryBudget::with_cap(Some(512));
     let err = str_fb.projected(&multi, &mut tiny).err().expect("projected must enforce budget on slice_rows");
-    assert!(matches!(err, VolasError::Memory(_)), "projected must enforce budget on slice_rows, got {err}");
+    assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "projected must enforce budget on slice_rows, got {err}");
     assert_eq!(tiny.committed(), 0);
 }

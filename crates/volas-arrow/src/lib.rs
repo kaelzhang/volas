@@ -24,9 +24,10 @@
 //! imports take that decision alike.
 //!
 //! ## Memory budget
-//! An import plans the peak buffer capacity before allocating it. Standalone imports
-//! use the host's physical memory as their limit, which [`ImportOptions::max_bytes`]
-//! can lower. Imports with [`BudgetImportOptions`] use the caller's memory budget.
+//! All allocations flow through [`volas_core::materialization::AdmittedWorkspace`].
+//! Standalone imports use host physical memory as their limit, which
+//! [`ImportOptions::max_bytes`] can lower. Imports with [`BudgetImportOptions`] use
+//! the caller's memory budget.
 
 use std::any::Any;
 use std::panic::RefUnwindSafe;
@@ -43,6 +44,7 @@ use volas_core::Buffer;
 pub const DEFAULT_IMPORT_COPY: bool = false;
 
 mod align;
+mod c_abi;
 mod chunks;
 mod export;
 mod ffi;
@@ -54,15 +56,15 @@ mod stream;
 
 #[cfg(test)]
 pub(crate) use export::column_to_arrow;
-pub use ffi::{ArrowInput, column_to_c_data, column_to_c_data_in, column_to_c_schema};
+pub use ffi::{column_to_c_data, column_to_c_data_in, column_to_c_schema, ArrowInput};
 pub use import::{ArrowColumnImport, BudgetImportOptions, ImportOptions};
 #[cfg(test)]
 pub(crate) use import::{column_from_arrow, column_from_arrow_with};
 pub use request::{check_column_request, check_frame_request};
 pub use schema::ColumnSchema;
 pub use stream::{
-    frame_to_c_stream_in_budget, import_column_stream, import_column_stream_in, import_frame_stream,
-    import_frame_stream_in, take_c_stream,
+    frame_to_c_stream_in_budget, import_column_stream, import_column_stream_in,
+    import_frame_stream, import_frame_stream_in, take_c_stream,
 };
 // Re-exported so the Python layer wraps these in PyCapsules without depending on
 // arrow-rs directly — the bridge keeps arrow-rs entirely within this crate.
@@ -88,7 +90,14 @@ fn arrow_buffer_of<T: volas_core::Element + Send + Sync + 'static>(buf: &Buffer<
 /// Single mapping point from arrow-rs errors to `volas_core::VolasError`.
 pub(crate) fn arrow_error(error: arrow_schema::ArrowError) -> volas_core::VolasError {
     match error {
-        arrow_schema::ArrowError::MemoryError(message) => volas_core::VolasError::Memory(message),
+        arrow_schema::ArrowError::MemoryError(message) => {
+            volas_core::VolasError::Memory(Box::new(volas_core::MemoryFailure {
+                message,
+                explicit_cap: false,
+                limit_bytes: u128::from(volas_core::host_memory()),
+                requested_bytes: 0,
+            }))
+        }
         other => volas_core::VolasError::Value(format!("Arrow C-Data interface error: {other}")),
     }
 }

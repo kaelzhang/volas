@@ -128,7 +128,7 @@ fn a_failed_range_label_reservation_keeps_the_frame_ready_for_retry() {
     REFUSE_LARGE.with(|refuse| refuse.set(true));
     let result = target.append(&rows);
     REFUSE_LARGE.with(|refuse| refuse.set(false));
-    assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains("integer index labels")));
+    assert!(matches!(result, Err(VolasError::Memory(message)) if message.message.contains("integer index labels")));
     assert!(target.equals(&before));
     assert_eq!(target.index(), before.index());
     assert_eq!(target.height(), 1);
@@ -297,7 +297,7 @@ fn index_extend_reservation_failure_preserves_labels_and_order() {
     REFUSE_LARGE.with(|refuse| refuse.set(true));
     let err = dt.extend(&dt_tail).unwrap_err();
     REFUSE_LARGE.with(|refuse| refuse.set(false));
-    assert!(matches!(err, VolasError::Memory(ref m) if m.contains("datetime index labels")));
+    assert!(matches!(err, VolasError::Memory(ref m) if m.message.contains("datetime index labels")));
     assert_eq!(dt, dt_before);
     dt.extend(&dt_tail).unwrap();
     assert_eq!(dt.len(), 8193);
@@ -309,7 +309,7 @@ fn index_extend_reservation_failure_preserves_labels_and_order() {
     REFUSE_LARGE.with(|refuse| refuse.set(true));
     let err = ints.extend(&ints_tail).unwrap_err();
     REFUSE_LARGE.with(|refuse| refuse.set(false));
-    assert!(matches!(err, VolasError::Memory(ref m) if m.contains("integer index labels")));
+    assert!(matches!(err, VolasError::Memory(ref m) if m.message.contains("integer index labels")));
     assert_eq!(ints, ints_before);
     assert_eq!(
         ints.label_slice(Some(&SliceBound::exact(Label::I64(10))), Some(&SliceBound::exact(Label::I64(6)))).unwrap(),
@@ -325,7 +325,7 @@ fn index_extend_reservation_failure_preserves_labels_and_order() {
     REFUSE_LARGE.with(|refuse| refuse.set(true));
     let err = strs.extend(&strs_tail).unwrap_err();
     REFUSE_LARGE.with(|refuse| refuse.set(false));
-    assert!(matches!(err, VolasError::Memory(ref m) if m.contains("string index labels")));
+    assert!(matches!(err, VolasError::Memory(ref m) if m.message.contains("string index labels")));
     assert_eq!(strs, strs_before);
     assert_eq!(
         strs.label_slice(

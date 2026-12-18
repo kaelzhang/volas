@@ -13,7 +13,6 @@ pub enum Clock {
 
 impl Clock {
     /// Stable numeric code for state-word encoding (`0` = observations, `1` = positions).
-    #[doc(hidden)]
     #[inline]
     pub const fn code(self) -> u8 {
         match self {
@@ -23,7 +22,6 @@ impl Clock {
     }
 
     /// Decode a numeric code produced by [`Self::code`].
-    #[doc(hidden)]
     #[inline]
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
@@ -35,7 +33,6 @@ impl Clock {
 
     /// Canonical state-serialization name (`"observations"` or `"positions"`).
     /// Note: the public `window_basis` parameter uses `"rows"` for [`Clock::Positions`].
-    #[doc(hidden)]
     #[inline]
     pub const fn state_name(self) -> &'static str {
         match self {
@@ -45,7 +42,6 @@ impl Clock {
     }
 
     /// Parse a state-serialization name produced by [`Self::state_name`].
-    #[doc(hidden)]
     #[inline]
     pub fn parse_state_name(value: &str) -> Option<Self> {
         match value {

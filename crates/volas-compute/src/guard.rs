@@ -339,7 +339,7 @@ impl<'a> SlideRecord<'a> {
                 return false;
             }
         }
-        let mut totals = [crate::raw::exact_average::Numerator::default(); K];
+        let mut totals = [volas_numeric::moments::FixedNumerator::default(); K];
         let mut bad = 0;
         for row in rows {
             let Some(values) = term(row) else { return false; };

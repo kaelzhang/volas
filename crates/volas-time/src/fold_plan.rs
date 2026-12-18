@@ -15,8 +15,6 @@ pub(crate) const ROLE: &str = "cumulated frame bytes";
 pub(crate) struct FrameFold<'g, 's> {
     source: &'s DataFrame,
     folds: AdmittedVec<std::result::Result<FoldColumn<'g, 's>, (usize, VolasError)>>,
-    estimated_bytes: u128,
-    group_count: usize,
 }
 
 enum FoldColumn<'g, 's> {
@@ -32,15 +30,15 @@ pub(crate) struct OpenSpare {
 }
 
 impl OpenSpare {
-    fn preflight(&self, budget: &MemoryBudget) -> Result<()> {
+    fn check_overflow(&self) -> Result<()> {
         let total_rows = self.closed_groups.checked_add(self.rows)
             .ok_or_else(|| capacity_overflow(ROLE))?;
         let offset_count = total_rows.checked_add(1)
             .ok_or_else(|| capacity_overflow(ROLE))?;
-        let offset_bytes = (offset_count as u128)
+        let _ = (offset_count as u128)
             .checked_mul(std::mem::size_of::<i64>() as u128)
             .ok_or_else(|| capacity_overflow(ROLE))?;
-        budget.check_transient(total_rows.saturating_add(self.open.len()), offset_bytes, ROLE)
+        Ok(())
     }
 }
 
@@ -58,9 +56,8 @@ pub(crate) fn own_slice(
     tz: &Tz,
     budget: &mut MemoryBudget,
 ) -> Result<DataFrame> {
-    let total_bytes = slice_copy_bytes(source, range.clone());
-    budget.check_transient(range.len(), total_bytes, ROLE)?;
     let mut scope = budget.scope();
+    scope.admit_peak_and_commit(source.width(), slice_copy_bytes(source, range.clone()), 0, ROLE)?;
     let idx_ws = scope.workspace(ROLE);
     let mut ts = idx_ws.vec(timestamps.len())?;
     ts.try_extend_from_slice(timestamps, &idx_ws)?;
@@ -115,30 +112,10 @@ impl From<FrameFoldError> for VolasError {
     }
 }
 
-fn fixed_result_elem_bytes(dtype: DType) -> u128 {
-    match dtype {
-        DType::Bool => 1,
-        DType::F32 | DType::I32 => 4,
-        DType::F64 | DType::I64 | DType::Datetime => 8,
-        DType::Utf8 => 0,
-    }
-}
-
 impl<'g, 's> FrameFold<'g, 's> {
     pub(crate) fn new(
         source: &'s DataFrame,
         groups: RowGroups<'g>,
-        spec: &AggSpec,
-        spare: Option<OpenSpare>,
-        budget: &mut MemoryBudget,
-    ) -> Result<Self> {
-        Self::new_with_offsets(source, groups, None, spec, spare, budget)
-    }
-
-    pub(crate) fn new_with_offsets(
-        source: &'s DataFrame,
-        groups: RowGroups<'g>,
-        group_offsets: Option<&[usize]>,
         spec: &AggSpec,
         spare: Option<OpenSpare>,
         budget: &mut MemoryBudget,
@@ -150,7 +127,7 @@ impl<'g, 's> FrameFold<'g, 's> {
             if source.names().iter().zip(source.columns()).any(|(name, col)| {
                 col.dtype() == DType::Utf8 && selects_text(spec.op_for(name), col.dtype())
             }) {
-                spare.preflight(budget)?;
+                spare.check_overflow()?;
             }
         }
         let spare_rows = spare.as_ref().map_or(0, |spare| spare.rows);
@@ -161,8 +138,6 @@ impl<'g, 's> FrameFold<'g, 's> {
         let share_singleton = spare.is_none() && groups.covers_singleton()
             && spec.reduction_options().min_count <= 1
             && source.names().iter().all(|name| spec.op_for(name) == volas_core::CombineOp::Keep);
-        let group_count = group_offsets.map_or(1, |o| o.len().saturating_sub(1));
-        let mut estimated_bytes = 0u128;
         for (name, col) in source.names().iter().zip(source.columns()) {
             let op = spec.op_for(name);
             if share_singleton && col.dtype() == DType::Utf8 && !col.has_missing() && selects_text(op, col.dtype()) {
@@ -177,55 +152,17 @@ impl<'g, 's> FrameFold<'g, 's> {
             };
             match groups.plan_fold(col, op, spec.reduction_options(), spare_rows, bytes) {
                 Err((_, error @ VolasError::Memory(_))) => return Err(error),
-                fold => {
-                    if fold.is_ok() {
-                        let out_dtype = op.result_dtype(col.dtype());
-                        let col_est = if out_dtype == DType::Utf8 {
-                            let mut payload = 0u128;
-                            if let Some(offsets) = group_offsets {
-                                for win in offsets.windows(2) {
-                                    payload = payload.saturating_add(
-                                        col.selected_string_bytes(
-                                            op,
-                                            win[0]..win[1],
-                                            spec.reduction_options(),
-                                        )? as u128,
-                                    );
-                                }
-                            } else if group_count == 1 && !col.is_empty() {
-                                payload = col.selected_string_bytes(
-                                    op,
-                                    0..col.len(),
-                                    spec.reduction_options(),
-                                )? as u128;
-                            }
-                            let extra = bytes as u128;
-                            let cap = if spare_rows == 0 {
-                                payload.saturating_add(extra)
-                            } else {
-                                payload.saturating_mul(2).max(payload.saturating_add(extra))
-                            };
-                            let off_bytes = (group_count as u128)
-                                .saturating_add(spare_rows as u128)
-                                .saturating_add(1)
-                                .saturating_mul(8);
-                            cap.saturating_add(off_bytes)
-                        } else {
-                            (group_count as u128)
-                                .saturating_add(spare_rows as u128)
-                                .saturating_mul(fixed_result_elem_bytes(out_dtype))
-                        };
-                        estimated_bytes = estimated_bytes.saturating_add(col_est);
-                    }
-                    folds.try_push(fold.map(FoldColumn::Reduce), &workspace)?;
-                }
+                fold => folds.try_push(fold.map(FoldColumn::Reduce), &workspace)?,
             }
         }
-        Ok(Self { source, folds, estimated_bytes, group_count })
+        Ok(Self { source, folds })
     }
 
-    pub(crate) fn estimated_bytes(&self) -> u128 {
-        self.estimated_bytes
+    pub(crate) fn output_bytes(&self) -> u128 {
+        self.folds.as_slice().iter().fold(0u128, |acc, fold| match fold {
+            Ok(FoldColumn::Reduce(plan)) => acc.saturating_add(plan.output_bytes()),
+            _ => acc,
+        })
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -245,7 +182,7 @@ impl<'g, 's> FrameFold<'g, 's> {
             self.check()?;
         }
         let mut scope = budget.scope();
-        scope.check_transient(self.group_count, self.estimated_bytes, ROLE)?;
+        scope.admit_peak_and_commit(self.source.width(), self.output_bytes(), 0, ROLE)?;
         let col_ws = scope.workspace(ROLE);
         let mut columns = col_ws.vec(self.folds.len())?;
         let (folds, _folds_owner) = self.folds.into_parts();

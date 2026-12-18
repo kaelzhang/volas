@@ -2,7 +2,7 @@
 
 use crate::ieee::finite_parts;
 use crate::quotient::fixed::{round_ratio_wide, FixedInt, FixedUint};
-use crate::wide::{Wide, WideExpansion};
+use crate::wide::Wide;
 use crate::{SpillBudget, SpillExhausted};
 
 // A fourth power needs fewer than 8392 bits in subnormal units. The
@@ -99,13 +99,7 @@ impl FixedPowerSums {
             third.add(&first.scaled(&inner.magnitude, !inner.negative));
             // Keep the integer cube exact until the statistic applies its bias
             // correction and divides by the variance in the same scale.
-            let mut cube = WideExpansion::with_budget(budget);
-            for (i, &word) in third.magnitude.0.iter().enumerate() {
-                let sign = if third.negative { -1.0 } else { 1.0 };
-                let units = -3222 + 64 * i as i64;
-                cube.try_add_bounded(Wide::new(sign * f64::from(word as u32), units))?;
-                cube.try_add_bounded(Wide::new(sign * f64::from((word >> 32) as u32), units + 32))?;
-            }
+            let cube = super::try_fixed_int_expansion(&third, -3222, budget)?;
             return super::super::try_read_wide_skew(variance, cube, count);
         }
 

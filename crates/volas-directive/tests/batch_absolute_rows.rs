@@ -54,6 +54,7 @@ impl TestFrameExecution for LiveFrame {
             },
             |series, _| Ok(series.data().clone()),
         )
+        .map(|(col, _)| col)
     }
 }
 

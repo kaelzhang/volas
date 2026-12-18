@@ -92,14 +92,30 @@ fn recursive_ppo_checkpoints_preserve_both_ema_legs_on_a_ramp() {
 
     // Capture on either side of the slow seed.
     let pass = codec
-        .capture_pass(&[&prices], 0, 0..10, &[2, 5, 8], &ws)
+        .prepare_capture(volas_compute::CaptureRequest {
+            input: volas_compute::IndicatorInput {
+                columns: &[&prices],
+                origin: volas_core::PhysicalRow(0),
+            },
+            rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(10),
+            marks: &[
+                volas_core::PhysicalRow(2),
+                volas_core::PhysicalRow(5),
+                volas_core::PhysicalRow(8),
+            ],
+            initial: None,
+        })
+        .unwrap()
+        .capture(&ws)
         .unwrap();
-    assert_eq!(pass.points.len(), 3);
-    assert_eq!(pass.after.len(), codec.state_words_for_prefix(10).unwrap());
+    assert_eq!(pass.marks.len(), 3);
+    assert_eq!(pass.end.word_len(), codec.state_words_for_prefix(10).unwrap());
 
     // The ramp EMAs lag by 1.5 and 2.5 input steps, respectively.
+    let mut after_words = vec![0.0; pass.end.word_len()];
+    codec.write_words(&pass.end, &mut after_words).unwrap();
     let budget = MemoryBudget::with_cap(Some(1 << 20));
-    let mut decoded = codec.restore(&pass.after, &budget.workspace("indicator checkpoint")).unwrap();
+    let mut decoded = codec.restore(&after_words, &budget.workspace("indicator checkpoint")).unwrap();
     let step = codec
         .advance_row(&mut decoded, 10, &[Some(112.5)], codec.clock(), &ws)
         .unwrap();
@@ -109,7 +125,10 @@ fn recursive_ppo_checkpoints_preserve_both_ema_legs_on_a_ramp() {
     assert!(val.is_finite());
     assert_eq!(val, (110.625 - 109.375) / 109.375 * 100.0);
 
-    let mut early = codec.restore(pass.points.at(5).unwrap(), &ws).unwrap();
+    let mark5 = &pass.marks.as_slice().iter().find(|(row, _)| *row == 5).unwrap().1;
+    let mut mark5_words = vec![0.0; mark5.word_len()];
+    codec.write_words(mark5, &mut mark5_words).unwrap();
+    let mut early = codec.restore(&mark5_words, &ws).unwrap();
     let step = codec.advance_row(&mut early, 5, &[Some(106.25)], codec.clock(), &ws).unwrap();
     assert_eq!(step, StepOutcome::Value(Some((104.375 - 103.125) / 103.125 * 100.0)));
 }
@@ -162,7 +181,7 @@ fn recursive_ppo_column_recovers_kama_windows_spanning_many_binades() {
             IndicatorOptions::default(),
         ).unwrap();
         let input = Column::f64(prices.clone());
-        let output = codec.column(&[&input], 0, &mut MemoryBudget::with_cap(Some(1 << 20))).unwrap();
+        let output = codec.column(&[&input], volas_core::PhysicalRow(0), &mut MemoryBudget::with_cap(Some(1 << 20))).unwrap();
         assert_eq!(output.len(), prices.len());
         assert!((0..period).all(|row| !output.is_valid(row)));
         for row in period..period + 8 {
@@ -177,9 +196,14 @@ fn recursive_ppo_column_recovers_kama_windows_spanning_many_binades() {
 
         // The borrowed F64 input needs no gather buffer. Two dense result lines
         // and the workspace owner fit exactly, leaving no room during the slow pass.
-        let cap = prices.len() as u128 * size_of::<f64>() as u128 + AdmittedWorkspace::owner_bytes();
+        let owner_bytes = {
+            let p = MemoryBudget::host_default();
+            let _sb = p.workspace("probe").admit_wide_spill().unwrap();
+            p.committed()
+        };
+        let cap = prices.len() as u128 * size_of::<f64>() as u128 + owner_bytes;
         let mut budget = MemoryBudget::with_cap(Some(cap as u64));
-        let error = codec.column(&[&input], 0, &mut budget).unwrap_err();
+        let error = codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget).unwrap_err();
         assert!(matches!(&error, VolasError::Memory(_)),
             "period {period}: {error}");
         assert_eq!(budget.committed(), 0);
@@ -220,9 +244,14 @@ fn recursive_ppo_scaled_kama_seed_reports_spill_exhaustion() {
     let batch = |rows: &[f64], stage_bytes: u128| {
         let input = Column::f64(rows.to_vec());
         let output_bytes = rows.len() as u128 * size_of::<f64>() as u128;
-        let admitted = stage_bytes + output_bytes + AdmittedWorkspace::owner_bytes();
+        let owner_bytes = {
+            let p = MemoryBudget::host_default();
+            let _sb = p.workspace("probe").admit_wide_spill().unwrap();
+            p.committed()
+        };
+        let admitted = stage_bytes + output_bytes + owner_bytes;
         let mut budget = MemoryBudget::with_cap(Some(admitted as u64));
-        let output = codec.column(&[&input], 0, &mut budget);
+        let output = codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget);
         if output.is_err() {
             assert_eq!(budget.committed(), 0);
         }
@@ -329,7 +358,23 @@ fn row_offset_and_retention_helpers_expose_locked_contracts() {
     )
     .unwrap();
     assert_eq!(ema.retention_policy(), RetentionPolicy::Fixed);
-    assert_eq!(ema.planning_scratch_bytes(32, 32).unwrap(), ema.peak_state_bytes_for_prefix(32).unwrap());
+    assert_eq!(
+        ema.peak_state_bytes_for_prefix(32).unwrap(),
+        ema.peak_state_bytes().unwrap()
+    );
+    let prices = Column::f64((1..=32).map(|i| i as f64).collect());
+    let ema_probe = MemoryBudget::with_cap(None);
+    let _ = ema.capture(&[&prices], 0, 0..32, &ema_probe.workspace("ema probe")).unwrap();
+    let ema_peak = ema_probe.report().peak_committed_bytes as u64;
+    let ema_exact = MemoryBudget::with_cap(Some(ema_peak));
+    let _ = ema.capture(&[&prices], 0, 0..32, &ema_exact.workspace("ema exact")).unwrap();
+    if ema_peak > 0 {
+        let ema_tight = MemoryBudget::with_cap(Some(ema_peak - 1));
+        assert!(matches!(
+            ema.capture(&[&prices], 0, 0..32, &ema_tight.workspace("ema tight")),
+            Err(VolasError::Memory(_))
+        ));
+    }
     assert_eq!(ema.retained_prefix_end(0, |_| 0.0).unwrap(), None);
 
     let mavp = IndicatorCodec::new(
@@ -338,7 +383,18 @@ fn row_offset_and_retention_helpers_expose_locked_contracts() {
     )
     .unwrap();
     assert_eq!(mavp.retention_policy(), RetentionPolicy::CoveredPrefix);
-    assert_eq!(mavp.planning_scratch_bytes(32, 32).unwrap(), mavp.mavp_quote_scratch_bytes(32).unwrap());
+    let periods = Column::f64(vec![3.0; 32]);
+    let mavp_probe = MemoryBudget::with_cap(None);
+    let _ = mavp.capture(&[&prices, &periods], 0, 0..32, &mavp_probe.workspace("mavp probe")).unwrap();
+    let mavp_peak = mavp_probe.report().peak_committed_bytes as u64;
+    assert!(mavp.peak_state_bytes_for_prefix(32).unwrap() >= mavp_peak as u128);
+    let mavp_exact = MemoryBudget::with_cap(Some(mavp_peak));
+    let _ = mavp.capture(&[&prices, &periods], 0, 0..32, &mavp_exact.workspace("mavp exact")).unwrap();
+    let mavp_tight = MemoryBudget::with_cap(Some(mavp_peak - 1));
+    assert!(matches!(
+        mavp.capture(&[&prices, &periods], 0, 0..32, &mavp_tight.workspace("mavp tight")),
+        Err(VolasError::Memory(_))
+    ));
 }
 
 
@@ -347,7 +403,7 @@ mod checkpoint_validation {
     use volas_compute::{IndicatorCodec, IndicatorKernel};
     use volas_core::materialization::AdmittedWorkspace;
     use volas_core::{Column, MemoryBudget, NanPolicy};
-    use volas_compute::{Clock, IndicatorOptions};
+    use volas_compute::IndicatorOptions;
 
     fn budget() -> MemoryBudget {
         MemoryBudget::host_default()
@@ -410,7 +466,11 @@ mod checkpoint_validation {
         current[width - 1] = f64::NAN;
         let sentinel = vec![42.5; width];
         let mut candidate = sentinel.clone();
-        let res = codec.advance_scalar_words(&current, &mut candidate, 2, &[Some(3.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws);
+        let res = codec.restore(&current, &ws).and_then(|mut live| {
+            codec.advance_row(&mut live, 2, &[Some(3.0)], codec.clock(), &ws)?;
+            codec.write_words(&live, &mut candidate)?;
+            Ok(())
+        });
         assert!(res.is_err());
         assert_eq!(candidate, sentinel, "candidate must remain untouched when multi-stage advance fails");
     }
@@ -421,7 +481,12 @@ fn regression_recovery_fits_the_admitted_column_peak_during_allocation() {
     use volas_compute::indicators::linearreg_slope;
 
     let input = Column::f64((0..16).map(|i| if i % 2 == 0 { f64::MAX } else { -f64::MAX }).collect());
-    let cap = 2 * 16 * size_of::<f64>() + AdmittedWorkspace::owner_bytes() as usize;
+    let owner_bytes = {
+        let p = MemoryBudget::host_default();
+        let _sb = p.workspace("probe").admit_wide_spill().unwrap();
+        p.committed() as usize
+    };
+    let cap = 2 * 16 * size_of::<f64>() + owner_bytes;
     let mut budget = MemoryBudget::with_cap(Some(cap as u64));
     let _ = budget.workspace("warm");
     let (result, trace) = trace_allocations(None, || {
@@ -449,10 +514,15 @@ fn wide_ppo_seeds_its_ordinary_prefix_within_the_admitted_peak() {
     let mut prices: Vec<_> = (20..52).map(f64::from).collect();
     prices[31] = 2.0_f64.powi(-920);
     let input = Column::f64(prices);
-    let cap = (32 + 2 * ppo.state_len()) * size_of::<f64>() + AdmittedWorkspace::owner_bytes() as usize;
+    let owner_bytes = {
+        let p = MemoryBudget::host_default();
+        let _sb = p.workspace("probe").admit_wide_spill().unwrap();
+        p.committed() as usize
+    };
+    let cap = (32 + 2 * ppo.state_len()) * size_of::<f64>() + owner_bytes;
     let mut budget = MemoryBudget::with_cap(Some(cap as u64));
     let _ = budget.workspace("warm");
-    let (result, trace) = trace_allocations(None, || codec.column(&[&input], 0, &mut budget));
+    let (result, trace) = trace_allocations(None, || codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget));
     let column = result.unwrap();
     assert!(trace.peak <= cap + 512, "{} > {cap} + 512", trace.peak);
     assert!(column.is_valid(15));
@@ -462,7 +532,7 @@ fn wide_ppo_seeds_its_ordinary_prefix_within_the_admitted_peak() {
     assert!((column.get_f64(15) - expected).abs() < 1e-13);
 
     let mut budget = MemoryBudget::with_cap(Some(cap as u64));
-    let (failure, trace) = trace_allocations(Some(2), || codec.column(&[&input], 0, &mut budget));
+    let (failure, trace) = trace_allocations(Some(2), || codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget));
     assert!(matches!(failure, Err(VolasError::Memory(_))));
     assert_eq!(trace.refusals, 1);
     assert_eq!(budget.committed(), 0);
@@ -471,7 +541,8 @@ fn wide_ppo_seeds_its_ordinary_prefix_within_the_admitted_peak() {
 #[cfg(volas_test_work)]
 #[test]
 fn wide_ppo_updates_a_constant_number_of_tail_slots_and_retains_capture_words() {
-    use volas_numeric::exact::work::measure_work;
+    use volas_compute::resume::{CaptureRequest, IndicatorInput};
+    use volas_core::PhysicalRow;
 
     const ROWS: usize = 768;
     let storage = workspace(1 << 20);
@@ -482,10 +553,9 @@ fn wide_ppo_updates_a_constant_number_of_tail_slots_and_retains_capture_words() 
             IndicatorKernel::RecursivePpo(RecursivePpo::new(2, period, 6).unwrap()),
             Default::default(),
         ).unwrap();
-        let (output, visits) = measure_work(12 * ROWS, || {
-            codec.column(&[&prices], 0, &mut MemoryBudget::with_cap(Some(1 << 20))).unwrap()
-        });
-        assert!(visits >= 4 * ROWS);
+        let output = codec
+            .column(&[&prices], PhysicalRow(0), &mut MemoryBudget::with_cap(Some(1 << 20)))
+            .unwrap();
         let row = ROWS - 1;
         let fast = naive_kama(&normalized, 2);
         let slow = naive_kama(&normalized, period);
@@ -493,13 +563,24 @@ fn wide_ppo_updates_a_constant_number_of_tail_slots_and_retains_capture_words() 
         assert!(output.is_valid(row));
         assert!((output.get_f64(row) - expect).abs() < 1e-12);
 
-        let marks = [period + 1, 2 * period + 1];
-        let pass = codec.capture_pass(&[&prices], 0, 0..ROWS, &marks, &storage).unwrap();
-        assert_eq!(pass.points.len(), marks.len());
-        for end in marks {
-            let words = pass.points.at(end).unwrap();
-            assert_eq!(words.len(), codec.state_words_for_prefix(end).unwrap());
-            assert_eq!(codec.restore(words, &storage).unwrap().cursor().next_row, end);
+        let marks = [PhysicalRow(period + 1), PhysicalRow(2 * period + 1)];
+        let pass = codec
+            .prepare_capture(CaptureRequest {
+                input: IndicatorInput { columns: &[&prices], origin: PhysicalRow(0) },
+                rows: PhysicalRow(0)..PhysicalRow(ROWS),
+                marks: &marks,
+                initial: None,
+            })
+            .unwrap()
+            .capture(&storage)
+            .unwrap();
+        assert_eq!(pass.marks.len(), marks.len());
+        for (mark, (end, state)) in marks.iter().zip(pass.marks.as_slice().iter()) {
+            assert_eq!(*end, mark.0);
+            let mut words = vec![0.0; state.word_len()];
+            codec.write_words(state, &mut words).unwrap();
+            assert_eq!(words.len(), codec.state_words_for_prefix(*end).unwrap());
+            assert_eq!(codec.restore(&words, &storage).unwrap().cursor().next_row, *end);
         }
     }
 }

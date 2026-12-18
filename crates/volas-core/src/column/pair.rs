@@ -94,17 +94,6 @@ impl<'a> Pair<'a> {
         self.floats(a, b, valid, |a, b| float_output(a, b, &f), &f)
     }
 
-    /// Present only where both operands are: the missing-value rule for a
-    /// dtype-preserving binary op. A present cell keeps the column's validity; a
-    /// missing cell makes every row missing.
-    pub(super) fn allocates_validity(&self) -> bool {
-        match self.cell {
-            None => self.left.has_missing() && self.right.has_missing(),
-            Some(CellSide::Left) => !self.left.is_valid(0),
-            Some(CellSide::Right) => !self.right.is_valid(0),
-        }
-    }
-
     pub(super) fn nulls(&self) -> Result<Validity> {
         let (column, cell) = match self.cell {
             None => {
@@ -333,9 +322,13 @@ impl Column {
 
 /// `f` of every row into an exactly sized buffer.
 fn map_rows<T: Copy, U>(values: &[T], f: impl Fn(T) -> U) -> Result<Vec<U>> {
-    let mut out = crate::reserve_rows(values.len(), "column values")?;
-    out.extend(values.iter().map(|&x| f(x)));
-    Ok(out)
+    let budget = MemoryBudget::ephemeral_host();
+    let ws = budget.workspace("column values");
+    let mut out = ws.vec::<U>(values.len())?;
+    for &x in values {
+        out.try_push(f(x), &ws)?;
+    }
+    Ok(out.into_parts().0)
 }
 
 #[cfg(test)]

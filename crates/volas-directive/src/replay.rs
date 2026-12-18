@@ -2,12 +2,13 @@
 
 use std::borrow::Cow;
 
-use volas_core::{MemoryBudget, Result, VolasError};
+use volas_core::{MemoryBudget, VolasError};
 
+use crate::exec::ExecResult;
 use crate::exec_resume::history;
 use crate::exec_resume::plan::AnchorSchedule;
 use crate::exec_resume::states;
-use crate::live::{AnchorView, Checkpoint, CheckpointPhase, CheckpointRef};
+use crate::live::{AnchorView, Checkpoint, CheckpointPhase, CheckpointRef, ServiceError};
 use crate::operands::Frame;
 use crate::types::Ast;
 
@@ -40,7 +41,7 @@ pub(crate) fn usable_boundary<'a>(
     since: usize,
     point: &'a Checkpoint,
     budget: &mut MemoryBudget,
-) -> Result<Option<Cow<'a, Checkpoint>>> {
+) -> ExecResult<Option<Cow<'a, Checkpoint>>> {
     if point.binding().covered.end < frame.origin() {
         return Ok(None);
     }
@@ -80,7 +81,7 @@ impl ReplayHistory<'_> {
         target: Frame<'_>,
         at: usize,
         budget: &mut MemoryBudget,
-    ) -> Result<Option<StagedCheckpoint>> {
+    ) -> ExecResult<Option<StagedCheckpoint>> {
         let Some(last_row) = (target.origin() + target.height()).checked_sub(1) else {
             return Ok(None);
         };
@@ -166,8 +167,8 @@ impl ReplayHistory<'_> {
         frame: Frame<'_>,
         at: usize,
         budget: &mut MemoryBudget,
-    ) -> Result<Option<ReplayPoint>> {
-        let candidate = |cp: CheckpointRef, budget: &mut MemoryBudget| -> Result<Option<ReplayPoint>> {
+    ) -> ExecResult<Option<ReplayPoint>> {
+        let candidate = |cp: CheckpointRef, budget: &mut MemoryBudget| -> ExecResult<Option<ReplayPoint>> {
             if cp.at > at || cp.binding().covered.end < frame.origin() {
                 return Ok(None);
             }
@@ -175,7 +176,7 @@ impl ReplayHistory<'_> {
                 Ok(Some(Cow::Borrowed(_))) => Ok(Some(ReplayPoint::Shared(cp))),
                 Ok(Some(Cow::Owned(point))) => Ok(Some(ReplayPoint::Rebound(point))),
                 Ok(None) => Ok(None),
-                Err(error @ VolasError::Memory(_)) => Err(error),
+                Err(error @ ServiceError::Core(VolasError::Memory(_))) => Err(error),
                 Err(_) => Ok(None),
             }
         };

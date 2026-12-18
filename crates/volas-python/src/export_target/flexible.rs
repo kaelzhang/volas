@@ -250,7 +250,8 @@ fn admit_var_text_fill(fill: &Bound<'_, PyAny>, dtype: &Bound<'_, PyArrayDescr>)
 const PROBE_OVERHEAD: u128 = 128 * size_of::<usize>() as u128;
 
 fn check_probe(budget: &volas_core::MemoryBudget, payload: u128) -> PyResult<()> {
-    budget.check_transient(1, PROBE_OVERHEAD + 8 * payload, "NumPy dtype probe").map_err(crate::pyerr)
+    let _ = budget.workspace("NumPy dtype probe").reserve(1, PROBE_OVERHEAD + 8 * payload).map_err(crate::pyerr)?;
+    Ok(())
 }
 
 fn probe<T>(

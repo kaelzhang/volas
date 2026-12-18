@@ -5,7 +5,7 @@
 
 use super::{abs_dev, win_start};
 use volas_core::Result;
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::{AdmittedWorkspace, AllocationOwner};
 use volas_numeric::exact::{Csum, RecoveryBox};
 use crate::missing::is_nan;
 use volas_numeric::wide::{Wide, WideExpansion};
@@ -13,11 +13,13 @@ use volas_numeric::{SpillBudget, SpillExhausted};
 
 pub(super) struct Order<'a> {
     values: Vec<f64>,
-    leaves: usize,
     counts: Vec<usize>,
     modes: Vec<usize>,
     sums: Vec<Total<'a>>,
+    leaves: usize,
     budget: &'a SpillBudget,
+    // Drop backing Vecs above before refunding their AllocationOwners.
+    _owners: [Option<AllocationOwner>; 4],
 }
 
 /// Two words hold the usual totals. The full expansion is needed only for
@@ -98,6 +100,7 @@ impl<'a> Order<'a> {
         Self {
             values: Vec::new(), leaves: 0, counts: Vec::new(),
             modes: Vec::new(), sums: Vec::new(), budget,
+            _owners: [None, None, None, None],
         }
     }
 
@@ -105,11 +108,7 @@ impl<'a> Order<'a> {
         self.values.clear();
         self.values.extend(data.iter().copied().filter(|&x| order_present(mode, x))
             .map(|x| if mode == OrderMode::Mode { x + 0.0 } else { x }));
-        self.values.sort_unstable_by(|a, b| {
-            #[cfg(all(test, volas_test_work))]
-            super::tests::count_statistic_work(1);
-            a.total_cmp(b)
-        });
+        self.values.sort_unstable_by(|a, b| a.total_cmp(b));
         self.values.dedup_by(|a, b| a.to_bits() == b.to_bits());
         self.leaves = self.values.len().next_power_of_two();
         let size = 2 * self.leaves;
@@ -126,22 +125,28 @@ impl<'a> Order<'a> {
     }
 
     pub(super) fn admitted(
-        rows: usize, window: usize, mode: bool, workspace: &AdmittedWorkspace, live: u128, budget: &'a SpillBudget,
+        rows: usize, window: usize, mode: bool, workspace: &AdmittedWorkspace, budget: &'a SpillBudget,
     ) -> Result<Self> {
         let (coordinates, nodes) = scratch_sizes(rows, window);
         let coordinates = usize::try_from(coordinates)
             .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
         let nodes = usize::try_from(nodes)
             .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
-        let values = workspace.alloc_vec(coordinates, live)?;
-        let live = live + bytes::<f64>(coordinates);
-        let counts = workspace.alloc_vec(nodes, live)?;
-        let modes = if mode {
-            workspace.alloc_vec(nodes, live + bytes::<usize>(nodes))?
+        let (values, values_owner) = workspace.vec(coordinates)?.into_parts();
+        let (counts, counts_owner) = workspace.vec(nodes)?.into_parts();
+        let (modes, modes_owner) = if mode {
+            let (m, o) = workspace.vec(nodes)?.into_parts();
+            (m, Some(o))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
-        Ok(Self { values, counts, modes, ..Self::empty(budget) })
+        Ok(Self {
+            values,
+            counts,
+            modes,
+            _owners: [Some(values_owner), Some(counts_owner), modes_owner, None],
+            ..Self::empty(budget)
+        })
     }
 
     #[inline(always)]
@@ -149,11 +154,7 @@ impl<'a> Order<'a> {
         let key = if mode == OrderMode::Mode { x + 0.0 } else { x };
         let i = self
             .values
-            .binary_search_by(|probe| {
-                #[cfg(all(test, volas_test_work))]
-                super::tests::count_statistic_work(1);
-                probe.total_cmp(&key)
-            })
+            .binary_search_by(|probe| probe.total_cmp(&key))
             .expect("only present input rows update the multiset");
         let mut node = self.leaves + i;
         let count = &mut self.counts[node];
@@ -169,8 +170,6 @@ impl<'a> Order<'a> {
             self.sums[node] = Total::repeated(x, *count, self.budget)?;
         }
         while node > 1 {
-            #[cfg(all(test, volas_test_work))]
-            super::tests::count_statistic_work(1);
             node /= 2;
             let left = 2 * node;
             let right = left + 1;
@@ -202,8 +201,6 @@ impl<'a> Order<'a> {
     pub(super) fn select(&self, mut index: usize) -> f64 {
         let mut node = 1;
         while node < self.leaves {
-            #[cfg(all(test, volas_test_work))]
-            super::tests::count_statistic_work(1);
             node *= 2;
             let left = self.counts[node];
             if index >= left {
@@ -220,8 +217,6 @@ impl<'a> Order<'a> {
         let gap = n % 2;
         let mut node = 1;
         while node < self.leaves {
-            #[cfg(all(test, volas_test_work))]
-            super::tests::count_statistic_work(1);
             node *= 2;
             let left = self.counts[node];
             if lower >= left {
@@ -241,8 +236,6 @@ impl<'a> Order<'a> {
     fn midpoint_between(&self, left: usize) -> f64 {
         let (mut lo, mut hi) = (left, left + 1);
         while lo < self.leaves {
-            #[cfg(all(test, volas_test_work))]
-            super::tests::count_statistic_work(2);
             lo = 2 * lo + usize::from(self.counts[2 * lo + 1] != 0);
             hi = 2 * hi + usize::from(self.counts[2 * hi] == 0);
         }
@@ -254,11 +247,7 @@ impl<'a> Order<'a> {
     fn prefix<E>(
         &self, include: impl Fn(f64) -> bool, mut visit: impl FnMut(usize) -> std::result::Result<(), E>,
     ) -> std::result::Result<usize, E> {
-        let end = self.values.partition_point(|&x| {
-            #[cfg(all(test, volas_test_work))]
-            super::tests::count_statistic_work(1);
-            include(x)
-        });
+        let end = self.values.partition_point(|&x| include(x));
         if end == self.leaves {
             visit(1)?;
             return Ok(self.len());
@@ -266,8 +255,6 @@ impl<'a> Order<'a> {
         let mut node = self.leaves + end;
         let mut n = 0;
         while node > 1 {
-            #[cfg(all(test, volas_test_work))]
-            super::tests::count_statistic_work(1);
             if node % 2 == 1 {
                 n += self.counts[node - 1];
                 visit(node - 1)?;
@@ -310,50 +297,51 @@ fn scratch_sizes(rows: usize, window: usize) -> (u128, u128) {
     (coordinates, coordinates.next_power_of_two().saturating_mul(2))
 }
 
-use super::operation::bytes;
-
-pub(super) fn scratch_bytes(rows: usize, window: usize, mode: bool) -> u128 {
-    let (coordinates, nodes) = scratch_sizes(rows, window);
-    coordinates.saturating_mul(size_of::<f64>() as u128)
-        .saturating_add(nodes.saturating_mul(size_of::<usize>() as u128).saturating_mul(1 + u128::from(mode)))
-}
-
 fn dev_present_capacity(rows: usize, window: usize) -> usize {
     rows.min(window).min(super::moments::DIRECT_ROWS)
 }
 
-pub(super) fn dev_scratch_bytes(rows: usize, window: usize) -> u128 {
-    let present = bytes::<f64>(dev_present_capacity(rows, window));
-    if rows.min(window) <= super::moments::DIRECT_ROWS {
-        return present;
+pub(super) fn order_structural_bytes(rows: usize, window: usize, mode: bool) -> u128 {
+    let (coordinates, nodes) = scratch_sizes(rows, window);
+    coordinates
+        .saturating_mul(size_of::<f64>() as u128)
+        .saturating_add(nodes.saturating_mul(size_of::<usize>() as u128).saturating_mul(if mode { 2 } else { 1 }))
+}
+
+pub(super) fn dev_structural_bytes(rows: usize, window: usize) -> u128 {
+    let mut bytes = (dev_present_capacity(rows, window) as u128).saturating_mul(size_of::<f64>() as u128);
+    if rows.min(window) > super::moments::DIRECT_ROWS {
+        let (_, nodes) = scratch_sizes(rows, window);
+        bytes = bytes
+            .saturating_add(order_structural_bytes(rows, window, false))
+            .saturating_add(nodes.saturating_mul(size_of::<Total<'_>>() as u128));
     }
-    let (_, nodes) = scratch_sizes(rows, window);
-    present
-        .saturating_add(scratch_bytes(rows, window, false))
-        .saturating_add(nodes.saturating_mul(size_of::<Total<'_>>() as u128))
+    bytes
 }
 
 pub(super) struct DevStorage<'a> {
     present: Vec<f64>,
+    _present_owner: AllocationOwner,
     order: Order<'a>,
 }
 
 impl<'a> DevStorage<'a> {
     pub(super) fn admitted(
-        rows: usize, window: usize, workspace: &AdmittedWorkspace, live: u128, budget: &'a SpillBudget,
+        rows: usize, window: usize, workspace: &AdmittedWorkspace, budget: &'a SpillBudget,
     ) -> Result<Self> {
         let capacity = dev_present_capacity(rows, window);
-        let present = workspace.alloc_vec(capacity, live)?;
+        let (present, _present_owner) = workspace.vec(capacity)?.into_parts();
         if rows.min(window) <= super::moments::DIRECT_ROWS {
-            return Ok(Self { present, order: Order::empty(budget) });
+            return Ok(Self { present, _present_owner, order: Order::empty(budget) });
         }
-        let live = live + bytes::<f64>(capacity);
-        let mut order = Order::admitted(rows, window, false, workspace, live, budget)?;
+        let mut order = Order::admitted(rows, window, false, workspace, budget)?;
         let (_, nodes) = scratch_sizes(rows, window);
         let nodes = usize::try_from(nodes)
             .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
-        order.sums = workspace.alloc_vec(nodes, live + scratch_bytes(rows, window, false))?;
-        Ok(Self { present, order })
+        let (sums, sums_owner) = workspace.vec(nodes)?.into_parts();
+        order.sums = sums;
+        order._owners[3] = Some(sums_owner);
+        Ok(Self { present, _present_owner, order })
     }
 }
 
@@ -364,9 +352,9 @@ pub(super) fn slide_into(
     window: usize,
     minimum: usize,
     read: impl FnMut(&Order<'_>, usize) -> f64,
-    out: Vec<f64>,
+    out: &mut [f64],
     order: Order<'_>,
-) -> Vec<f64> {
+) {
     let mut read = read;
     try_slide_into(mode, data, window, minimum, |order, i| Ok(read(order, i)), out, order)
         .expect("ordinary order storage can grow")
@@ -379,9 +367,9 @@ fn try_slide_into(
     window: usize,
     minimum: usize,
     mut read: impl FnMut(&Order<'_>, usize) -> std::result::Result<f64, SpillExhausted>,
-    mut out: Vec<f64>,
+    out: &mut [f64],
     mut order: Order<'_>,
-) -> std::result::Result<Vec<f64>, SpillExhausted> {
+) -> std::result::Result<(), SpillExhausted> {
     let minimum = minimum.max(1);
     // Reuse the coordinate and tree buffers across blocks, including overlap.
     let block_size = block_size(data.len(), window);
@@ -401,14 +389,14 @@ fn try_slide_into(
             if order_present(mode, x) {
                 order.update(mode, x, true)?;
             }
-            out.push(if order.len() < minimum {
+            out[i] = if order.len() < minimum {
                 f64::NAN
             } else {
                 read(&order, i)?
-            });
+            };
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 volas_numeric::fma_dispatch! {
@@ -416,16 +404,14 @@ pub(super) fn dev_into(
     data: &[f64],
     window: usize,
     minimum: usize,
-    out: Vec<f64>,
+    out: &mut [f64],
     storage: DevStorage<'_>,
     workspace: &AdmittedWorkspace,
-) -> Result<Vec<f64>> {
-    let DevStorage { mut present, order } = storage;
+) -> Result<()> {
+    let DevStorage { mut present, _present_owner, order } = storage;
     let budget = order.budget;
     let mut direct_at = |i| -> std::result::Result<f64, SpillExhausted> {
         let rows = &data[win_start(i, window)..=i];
-        #[cfg(all(test, volas_test_work))]
-        super::tests::count_statistic_work(rows.len());
         present.clear();
         present.extend(rows.iter().copied().filter(|&x| !is_nan(x)));
         if present.len() < minimum.max(1) || present.iter().any(|x| x.is_infinite()) {
@@ -434,14 +420,11 @@ pub(super) fn dev_into(
         abs_dev(&present, budget)
     };
     if window.min(data.len()) <= super::moments::DIRECT_ROWS {
-        let mut out = out;
-        for i in 0..data.len() {
-            out.push(
-                direct_at(i)
-                    .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))?,
-            );
+        for (i, slot) in out.iter_mut().take(data.len()).enumerate() {
+            *slot = direct_at(i)
+                .map_err(|_| workspace.over_budget_for_spill("window expansion scratch"))?;
         }
-        return Ok(out);
+        return Ok(());
     }
     try_slide_into(OrderMode::Dev, data, window, minimum, |order, i| {
         if i - win_start(i, window) < super::moments::DIRECT_ROWS {
@@ -450,6 +433,6 @@ pub(super) fn dev_into(
             order.dev()
         }
     }, out, order)
-    .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))
+    .map_err(|_| workspace.over_budget_for_spill("window expansion scratch"))
 }
 }

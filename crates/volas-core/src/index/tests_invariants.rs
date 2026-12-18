@@ -1,5 +1,6 @@
 //! Index owns construction and derivation invariants before a frame can exist.
 use super::*;
+use crate::bounds::MAX_ROWS;
 use crate::datetime::NAT;
 use crate::DataFrame;
 
@@ -169,7 +170,7 @@ fn integer_extension_rejects_unmaterializable_range_without_mutation() {
     let mut integer = Index::new(None, IndexKind::Int64(vec![].into())).unwrap();
     let before = integer.clone();
     let result = integer.extend(&range);
-    assert!(matches!(&result, Err(VolasError::Memory(message)) if message.contains("integer index labels")), "{result:?}");
+    assert!(matches!(&result, Err(VolasError::Memory(f)) if f.message.contains("integer index labels")), "{result:?}");
     assert_eq!(integer, before);
 }
 
@@ -189,7 +190,7 @@ fn zero_column_frame_rejects_unmaterializable_append_without_mutation() {
     let rows = DataFrame::new(vec![], vec![], Some(index)).unwrap();
     let mut target = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Int64(vec![].into())).unwrap())).unwrap();
     let before = target.clone();
-    assert!(matches!(target.append(&rows), Err(VolasError::Memory(message)) if message.contains("integer index labels")));
+    assert!(matches!(target.append(&rows), Err(VolasError::Memory(f)) if f.message.contains("integer index labels")));
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (0, 0));
 }
@@ -200,7 +201,7 @@ fn wide_range_to_integer_extension_rejects_capacity_without_mutation() {
     // one row under the capacity: its labels are reserved, which no allocation holds
     let mut index = Index::new(None, IndexKind::Range { start: 0, len: MAX_ROWS - 1 }).unwrap();
     let before = index.clone();
-    assert!(matches!(index.extend(&added), Err(VolasError::Memory(message)) if message.contains("integer index labels")));
+    assert!(matches!(index.extend(&added), Err(VolasError::Memory(f)) if f.message.contains("integer index labels")));
     assert_eq!(index, before);
     // at the capacity: one more row is more than a frame holds
     let mut index = Index::new(None, IndexKind::Range { start: 0, len: MAX_ROWS }).unwrap();
@@ -276,7 +277,7 @@ fn every_storage_capacity_returns_error_without_publication() {
     for column in columns {
         let mut target = DataFrame::new(vec!["x".into()], vec![column], None).unwrap();
         let before = target.clone();
-        assert!(matches!(target.append(&rows), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+        assert!(matches!(target.append(&rows), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
         assert!(target.equals(&before));
         assert!(target.index().ptr_eq(before.index()));
         assert_eq!(target.height(), target.index().len());
@@ -300,42 +301,9 @@ fn completing_partial_rows_admits_missing_column_capacity() {
     let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
     let target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap();
     let before = target.clone();
-    assert!(matches!(target.admit_data_rows_in_budget(&rows, &mut crate::MemoryBudget::host_default()), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+    assert!(matches!(target.admit_data_rows_in_budget(&rows, &mut crate::MemoryBudget::host_default()), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
     assert!(target.equals(&before));
     assert!(target.index().ptr_eq(before.index()));
-}
-
-#[test]
-fn unordered_index_admits_hashset_bytes_against_host_memory_before_allocating() {
-    struct VirtualUnorderedRun {
-        len: usize,
-        labels: [i64; 3],
-    }
-
-    impl LabelRun for VirtualUnorderedRun {
-        type Label = i64;
-        fn count(&self) -> usize { self.len }
-        fn at(&self, i: usize) -> &i64 {
-            match i {
-                0 => &self.labels[0],
-                1 => &self.labels[1],
-                _ => &self.labels[2],
-            }
-        }
-    }
-
-    // Exceeds both HashSet capacity and host memory; must return VolasError::Memory
-    // before any reservation rather than panicking or aborting in HashSet::with_capacity.
-    let host = crate::host_memory();
-    let just_over_i64 = usize::try_from(host / 9).unwrap_or(usize::MAX).saturating_add(1);
-    for len in [just_over_i64, usize::MAX / 2] {
-        let run = VirtualUnorderedRun { len, labels: [2, 0, 1] };
-        let result = unique_unordered_labels(&run, "int64");
-        assert!(
-            matches!(&result, Err(VolasError::Memory(msg)) if msg.contains("physical memory")),
-            "expected MemoryError before allocating for len={len}, got {result:?}"
-        );
-    }
 }
 
 #[test]

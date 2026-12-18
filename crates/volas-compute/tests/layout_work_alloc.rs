@@ -100,8 +100,8 @@ fn frame_layout_peak_respects_admitted_memory_budget() {
         None,
     ).unwrap();
     let request = WindowRequest::Trailing {
-        window: 5,
-        min_periods: 1,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(5)),
+        min_periods: volas_compute::ObsCount(1),
         center: true,
         metric: WindowMetric::Mean,
         options: volas_core::ReductionOptions::default(),

@@ -94,10 +94,10 @@ impl Price for Wide {
         }
         let warm = (p - 1).min(c.len());
         mean.resize(warm, Self::NAN);
-        let spill = crate::admission::admit_wide_spill(p, mem.workspace, mem.live)?;
+        let spill = mem.workspace.admit_wide_spill()?;
         for i in warm..c.len() {
             mean.push(try_wide_mean_in((i + 1 - p..=i).map(r), p, &spill)
-                .map_err(|_| crate::admission::spill_error(mem.workspace, "candle range mean"))?);
+                .map_err(|_| mem.workspace.over_budget_for_spill("candle range mean"))?);
         }
         Ok(mean)
     }

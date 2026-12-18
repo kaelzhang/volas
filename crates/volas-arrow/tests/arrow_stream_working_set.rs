@@ -15,10 +15,9 @@ use arrow_buffer::{i256, Buffer, MutableBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field};
 use volas_arrow::{
-    ArrowInput, FFI_ArrowArray,
-    FFI_ArrowArrayStream, FFI_ArrowSchema, ImportOptions,
+    FFI_ArrowArray, FFI_ArrowArrayStream, FFI_ArrowSchema, ImportOptions,
 };
-use volas_core::{text_cast_price, Column, ColumnView, DType, DataFrame, Result, TextCastCell, VolasError};
+use volas_core::{Column, ColumnView, DType, DataFrame, Result, VolasError};
 
 const BATCH_ROWS: [usize; 3] = [4097, 8179, 16_381];
 const ROWS: usize = BATCH_ROWS[0] + BATCH_ROWS[1] + BATCH_ROWS[2];
@@ -251,12 +250,6 @@ fn stream_directories_stop_fragmented_ingest_at_the_first_unfunded_batch() {
     }
 }
 
-fn read_input(data: &ArrayData) -> Result<ArrowInput> {
-    let (mut array, schema) = to_ffi(data).map_err(|e| VolasError::Value(e.to_string()))?;
-    // SAFETY: the array and schema are live, disjoint and stay alive through the call.
-    unsafe { ArrowInput::from_c_capsules((&mut array as *mut FFI_ArrowArray).cast(), (&schema as *const FFI_ArrowSchema).cast()) }
-}
-
 fn read_column(data: &ArrayData, options: ImportOptions) -> Result<Column> {
     let (mut array, schema) = to_ffi(data).map_err(|e| VolasError::Value(e.to_string()))?;
     // SAFETY: this test hands over the array with its matching live schema.
@@ -298,17 +291,62 @@ fn check_cells(label: &str, col: &Column, dtype: DType, expected: &[Expected]) {
     }
 }
 
-fn check_prices(label: &str, data: &ArrayData, dtype: DType, expected: &[Expected]) {
-    let input = read_input(data).unwrap_or_else(|error| panic!("{label}: {error}"));
-    let wanted = (dtype != DType::Utf8).then(|| text_cast_price(expected.iter().map(|cell| match *cell {
-        Expected::I64(x) => TextCastCell::I64(x),
-        Expected::I32(x) => TextCastCell::I32(x),
-        Expected::Instant(x) => TextCastCell::Datetime(x),
-        Expected::F64(x) => TextCastCell::F64(x),
-        Expected::Missing => TextCastCell::Missing,
-        Expected::Str(_) => panic!("a text column does not have a cast price"),
-    })));
-    assert_eq!(input.text_cast_price(volas_core::FloatNaNMode::Preserve).unwrap(), wanted, "{label}");
+fn check_text_cast_budget(label: &str, single: &Column, doubled: &Column, dtype: DType) {
+    let measure = |col: &Column| {
+        let mut probe = volas_core::MemoryBudget::host_default();
+        let utf8 = col
+            .astype_in_budget(volas_core::CastTarget::DType(DType::Utf8), &mut probe)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let report = probe.report();
+        let mask_words = if col.has_missing() {
+            col.len().div_ceil(64) as u128 * 8
+        } else {
+            0
+        };
+        let payload = utf8.storage_bytes() - mask_words;
+        (utf8, report, payload)
+    };
+    let (utf8, report, payload) = measure(single);
+    if dtype == DType::Utf8 {
+        assert_eq!(utf8.storage_identity(), single.storage_identity(), "{label}");
+        let mut admitted_budget = volas_core::MemoryBudget::host_default();
+        let mut scope = admitted_budget.scope();
+        single.admit_storage_in(&mut scope).unwrap();
+        scope.commit();
+        let before = admitted_budget.report().committed_bytes;
+        let again = single
+            .astype_in_budget(volas_core::CastTarget::DType(DType::Utf8), &mut admitted_budget)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(again.storage_identity(), single.storage_identity(), "{label}");
+        assert_eq!(admitted_budget.report().committed_bytes, before, "{label}");
+        assert_eq!(admitted_budget.report().peak_committed_bytes, before, "{label}");
+        return;
+    }
+    let (utf8_2, report_2, payload_2) = measure(doubled);
+    assert!(report.peak_committed_bytes >= report.committed_bytes, "{label}");
+    assert!(report.committed_bytes >= payload, "{label}");
+    assert!(report_2.committed_bytes >= payload_2, "{label}");
+    assert_eq!(
+        report_2.committed_bytes - report.committed_bytes,
+        utf8_2.allocated_bytes() - utf8.allocated_bytes(),
+        "{label}"
+    );
+    let peak = report.peak_committed_bytes as u64;
+    let mut exact = volas_core::MemoryBudget::with_cap(Some(peak));
+    let admitted = single
+        .astype_in_budget(volas_core::CastTarget::DType(DType::Utf8), &mut exact)
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+    assert_eq!(admitted.storage_bytes(), utf8.storage_bytes(), "{label}");
+    assert_eq!(exact.report().committed_bytes, u128::from(peak), "{label}");
+    let mut short = volas_core::MemoryBudget::with_cap(Some(peak - 1));
+    assert!(
+        matches!(
+            single.astype_in_budget(volas_core::CastTarget::DType(DType::Utf8), &mut short),
+            Err(VolasError::Memory(_))
+        ),
+        "{label}"
+    );
+    assert_eq!(short.report().committed_bytes, 0, "{label}");
 }
 
 #[test]
@@ -330,7 +368,6 @@ fn arrow_leaf_dispatch_is_shared_by_both_import_shapes() {
     ];
 
     for (label, data, dtype, cells) in cases {
-        check_prices(label, &data, dtype, cells);
         for copy in [false, true] {
             let options = ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None };
             let single = read_column(&data, options).unwrap_or_else(|error| panic!("{label}: {error}"));
@@ -340,6 +377,7 @@ fn arrow_leaf_dispatch_is_shared_by_both_import_shapes() {
             assert_eq!(frame.height(), cells.len() * 2, "{label}");
             let cols = frame.columns();
             check_cells(label, &cols[0], dtype, &cells.repeat(2));
+            check_text_cast_budget(label, &single, &cols[0], dtype);
         }
     }
 
@@ -350,14 +388,25 @@ fn arrow_leaf_dispatch_is_shared_by_both_import_shapes() {
         ("four-byte float64", move_values(Float64Array::from(vec![1.0]).to_data(), 4), "values buffer is not aligned to 8 bytes"),
         ("two-byte int32", move_values(Int32Array::from(vec![1]).to_data(), 2), "values buffer is not aligned to 4 bytes"),
     ] {
-        let priced = read_input(&data).and_then(|input| input.text_cast_price(volas_core::FloatNaNMode::Preserve)).unwrap_err().to_string();
-        assert!(priced.contains(why), "{label}: {priced}");
         for copy in [false, true] {
             let options = ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None };
             let single = read_column(&data, options).unwrap_err().to_string();
             let streamed = import_stream(vec![batch(vec![data.clone()])], options).unwrap_err().to_string();
-            assert_eq!(single, priced, "{label}");
-            assert_eq!(streamed, priced, "{label}");
+            let mut budget = volas_core::MemoryBudget::host_default();
+            let budgeted = unsafe {
+                volas_arrow::import_column_stream_in(
+                    stream(vec![batch(vec![data.clone()])]),
+                    volas_arrow::BudgetImportOptions { copy, nan_to_na: volas_core::FloatNaNMode::Preserve },
+                    &mut budget,
+                )
+            }
+            .unwrap_err()
+            .to_string();
+            assert!(single.contains(why), "{label}: {single}");
+            assert_eq!(single, streamed, "{label}");
+            assert_eq!(single, budgeted, "{label}");
+            assert_eq!(budget.report().refusal_count, 0, "{label}");
+            assert_eq!(budget.report().committed_bytes, 0, "{label}");
         }
     }
 }
@@ -381,13 +430,15 @@ fn decimal_width_selects_the_validated_decoder() {
     ] {
         for offset in [0, 8] {
             let data = move_values(data.clone(), offset).slice(1, 3);
-            check_prices(label, &data, DType::F64, &cells);
             for copy in [false, true] {
                 let options = ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None };
-                check_cells(label, &read_column(&data, options).unwrap(), DType::F64, &cells);
+                let single = read_column(&data, options).unwrap();
+                check_cells(label, &single, DType::F64, &cells);
                 let frame = import_stream(vec![batch(vec![data.clone()]), batch(vec![data.clone()])], options).unwrap();
                 assert_eq!(frame.height(), cells.len() * 2, "{label}");
-                check_cells(label, &frame.columns()[0], DType::F64, &cells.repeat(2));
+                let doubled = &frame.columns()[0];
+                check_cells(label, doubled, DType::F64, &cells.repeat(2));
+                check_text_cast_budget(label, &single, doubled, DType::F64);
             }
         }
     }

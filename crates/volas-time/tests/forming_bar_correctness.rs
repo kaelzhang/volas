@@ -1,7 +1,7 @@
 use volas_core::{
     Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError,
 };
-use volas_time::{CombineOp, AggSpec, FormingBar, TimeFrame};
+use volas_time::{CombineOp, AggSpec, FormingBar, TimeError, TimeFrame};
 
 fn utc_bar(ts_sec: i64, names: Vec<&str>, cols: Vec<Column>) -> DataFrame {
     let idx = Index::new(
@@ -27,7 +27,7 @@ fn fold_bar_overflow_preserves_state_and_budget() {
     let mut fb = FormingBar::seeded(TimeFrame::Min5, AggSpec::ohlcv(), &seed, &mut budget).unwrap();
     let before = budget.committed();
     let err = fb.fold_bar(&bad, 0, &mut budget).unwrap_err();
-    assert!(matches!(err, VolasError::Overflow(_)), "expected overflow, got {err:?}");
+    assert!(matches!(err, TimeError::Core(VolasError::Overflow(_))), "expected overflow, got {err:?}");
     assert_eq!(budget.committed(), before);
     fb.fold_bar(&good, 0, &mut budget).unwrap();
 
@@ -67,14 +67,14 @@ fn follow_rejects_non_i64_count_display_dtype() {
     let before2 = utc_bar(0, vec!["c"], vec![Column::i64(vec![2])]);
     let after2 = utc_bar(0, vec!["c"], vec![Column::f64(vec![2.0])]);
     let err2 = fb2.follow(Some(&before2), Some(&after2), None, &mut budget).unwrap_err();
-    assert!(matches!(err2, VolasError::DType(_)), "expected DType, got {err2:?}");
+    assert!(matches!(err2, TimeError::Core(VolasError::DType(_))), "expected DType, got {err2:?}");
 
     // 1-bar open period: changing count display column to Str must fail with DType.
     let mut fb1 = FormingBar::seeded(TimeFrame::Min5, spec.clone(), &bar1, &mut budget).unwrap();
     let before1 = utc_bar(0, vec!["c"], vec![Column::i64(vec![1])]);
     let after1 = utc_bar(0, vec!["c"], vec![Column::str(vec!["x".into()])]);
     let err1 = fb1.follow(Some(&before1), Some(&after1), None, &mut budget).unwrap_err();
-    assert!(matches!(err1, VolasError::DType(_)), "expected DType, got {err1:?}");
+    assert!(matches!(err1, TimeError::Core(VolasError::DType(_))), "expected DType, got {err1:?}");
 
     // Adding a new count column with non-I64 dtype must fail with DType.
     let after_new = utc_bar(
@@ -83,7 +83,7 @@ fn follow_rejects_non_i64_count_display_dtype() {
         vec![Column::i64(vec![1]), Column::f64(vec![1.0])],
     );
     let err_new = fb1.follow(Some(&before1), Some(&after_new), None, &mut budget).unwrap_err();
-    assert!(matches!(err_new, VolasError::DType(_)), "expected DType, got {err_new:?}");
+    assert!(matches!(err_new, TimeError::Core(VolasError::DType(_))), "expected DType, got {err_new:?}");
 }
 
 #[test]

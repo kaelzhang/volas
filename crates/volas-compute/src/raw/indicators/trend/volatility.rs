@@ -9,13 +9,14 @@ use volas_numeric::wide::Wide;
 /// Fallible workspace-admitted version of [`tr_with`].
 pub(crate) fn tr_with_workspace(
     high: &[f64], low: &[f64], close: &[f64], complete: bool,
-    workspace: &volas_core::materialization::AdmittedWorkspace, live: u128,
+    workspace: &volas_core::materialization::AdmittedWorkspace, _live: u128,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     missing::map_terms_in(
-        high.len(), 1, complete, workspace, live,
+        high.len(), 1, complete, workspace,
         |i| [high[i], low[i], close[i - 1]], |_, inputs| tr_value(inputs),
     )
+    .map(|v| v.into_parts().0)
 }
 
 /// The true range of bar `i >= 1`: `max(high − low, |high − prev close|, |low − prev

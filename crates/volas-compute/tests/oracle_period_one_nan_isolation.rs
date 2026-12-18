@@ -76,7 +76,12 @@ fn period_one_nan_affects_only_own_step_all_kernels() {
         };
         let clean_cols: Vec<Column> = clean_inputs.iter().map(|v| Column::f64(v.clone())).collect();
         let clean_refs: Vec<&Column> = clean_cols.iter().collect();
-        let clean_pass = codec.capture_pass(&clean_refs, 0, 0..n, &[], &ws).unwrap();
+        let clean_pass = codec.prepare_capture(volas_compute::CaptureRequest {
+            input: volas_compute::IndicatorInput { columns: &clean_refs, origin: volas_core::PhysicalRow(0) },
+            rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(n),
+            marks: &[],
+            initial: None,
+        }).unwrap().capture(&ws).unwrap();
 
         for pos in [0, 3, n - 1] {
             for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -87,7 +92,12 @@ fn period_one_nan_affects_only_own_step_all_kernels() {
                 }
                 let cols: Vec<Column> = inputs.iter().map(|v| Column::f64(v.clone())).collect();
                 let refs: Vec<&Column> = cols.iter().collect();
-                let pass = codec.capture_pass(&refs, 0, 0..n, &[], &ws).unwrap();
+                let pass = codec.prepare_capture(volas_compute::CaptureRequest {
+                    input: volas_compute::IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) },
+                    rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(n),
+                    marks: &[],
+                    initial: None,
+                }).unwrap().capture(&ws).unwrap();
 
                 // Every row strictly outside [pos, pos + span) must equal the clean finite value!
                 for row in 0..n {

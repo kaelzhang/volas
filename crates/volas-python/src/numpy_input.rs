@@ -9,8 +9,6 @@ use numpy::{
 };
 use pyo3::prelude::*;
 
-use volas_core::{text_cast_price, FloatNaNMode, TextCastCell, TextCastPrice};
-
 use crate::array_like::NumpyKind;
 use crate::errors::pyerr;
 
@@ -303,7 +301,9 @@ impl<'py, T: Plain> NumpyInput<'py, T> {
         what: &'static str,
         mut f: impl FnMut(T) -> PyResult<U>,
     ) -> PyResult<Vec<U>> {
-        let mut out = volas_core::reserve_rows(self.len(), what).map_err(pyerr)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.len())
+            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, what)))?;
         match self.values() {
             NumpyValues::Regular(values) => {
                 values.iter().try_for_each(|&v| f(v).map(|u| out.push(u)))?
@@ -341,7 +341,9 @@ fn numpy_values<T>(
     what: &'static str,
     fill: impl FnOnce(&mut Vec<T>),
 ) -> PyResult<Vec<T>> {
-    let mut out = volas_core::reserve_rows(len, what).map_err(pyerr)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, what)))?;
     fill(&mut out);
     Ok(out)
 }
@@ -462,66 +464,97 @@ pub(crate) fn numpy_bools(v: &Bound<'_, PyAny>) -> PyResult<Option<Vec<bool>>> {
     bytes.map("NumPy values", |b| b != 0).map(Some)
 }
 
-/// The exact text a cast to `str` writes for the values of a 1-D NumPy array of a fixed
-/// width volas reads in place ([`volas_core::text_cast_price`], the formatter the cast
-/// writes with), read where they are and holding none of the text; `None` for values
-/// read otherwise (a datetime's unit, an unsigned past int64, a float NumPy holds at
-/// another width), which keep the cast's upper bound.
+/// Measure exact UTF-8 payload bytes and missingness for a readable 1-D NumPy
+/// array cast to `str`, matching `volas_core::Column::cast(DType::Utf8)`.
 pub(crate) fn numpy_text_price(
     v: &Bound<'_, PyAny>,
-    mode: FloatNaNMode,
-) -> PyResult<Option<TextCastPrice>> {
-    fn read<T: Plain>(
+    mode: volas_core::FloatNaNMode,
+) -> PyResult<Option<crate::frame_input::TextCastPrice>> {
+    use std::fmt::Write;
+    use crate::frame_input::TextCastPrice;
+
+    struct Counter(u128);
+    impl Write for Counter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.saturating_add(s.len() as u128);
+            Ok(())
+        }
+    }
+
+    fn measure<T: Plain>(
         v: &Bound<'_, PyAny>,
-        cell: impl Fn(T) -> TextCastCell,
+        mut add: impl FnMut(&mut Counter, &mut bool, T),
     ) -> PyResult<Option<TextCastPrice>> {
-        Ok(numpy_input::<T>(v)?.map(|input| match input.values() {
-            NumpyValues::Regular(values) => text_cast_price(values.iter().map(|&x| cell(x))),
-            NumpyValues::Strided(values) => text_cast_price(values.map(cell)),
+        let Some(input) = numpy_input::<T>(v)? else {
+            return Ok(None);
+        };
+        let mut counter = Counter(0);
+        let mut has_missing = false;
+        match input.values() {
+            NumpyValues::Regular(values) => {
+                for &x in values {
+                    add(&mut counter, &mut has_missing, x);
+                }
+            }
+            NumpyValues::Strided(values) => {
+                for x in values {
+                    add(&mut counter, &mut has_missing, x);
+                }
+            }
+        }
+        Ok(Some(TextCastPrice {
+            payload_bytes: counter.0,
+            has_missing,
         }))
     }
-    if let Some(price) = read::<f64>(v, |x| {
-        if mode.is_na(x) {
-            TextCastCell::Missing
-        } else {
-            TextCastCell::F64(x)
-        }
+
+    if let Some(price) = measure::<f64>(v, |c, m, x| {
+        if mode.is_na(x) { *m = true; } else { let _ = write!(c, "{x}"); }
     })? {
         return Ok(Some(price));
     }
-    if let Some(price) = read::<f32>(v, |x| {
-        if mode.is_na(x) {
-            TextCastCell::Missing
-        } else {
-            TextCastCell::F32(x)
-        }
+    if let Some(price) = measure::<f32>(v, |c, m, x| {
+        if mode.is_na(x) { *m = true; } else { let _ = write!(c, "{x}"); }
     })? {
         return Ok(Some(price));
     }
-    type Reader = fn(&Bound<'_, PyAny>) -> PyResult<Option<TextCastPrice>>;
-    let readers: [Reader; 7] = [
-        |v| read::<i64>(v, TextCastCell::I64),
-        |v| read::<i32>(v, TextCastCell::I32),
-        |v| read::<i16>(v, |x| TextCastCell::I64(x.into())),
-        |v| read::<i8>(v, |x| TextCastCell::I64(x.into())),
-        |v| read::<u32>(v, |x| TextCastCell::I64(x.into())),
-        |v| read::<u16>(v, |x| TextCastCell::I64(x.into())),
-        |v| read::<u8>(v, |x| TextCastCell::I64(x.into())),
-    ];
-    for reader in readers {
-        if let Some(price) = reader(v)? {
-            return Ok(Some(price));
-        }
+    if let Some(price) = measure::<i64>(v, |c, _, x| { let _ = write!(c, "{x}"); })? {
+        return Ok(Some(price));
     }
-    // a bool array is read by byte value, as its column reads it ([`numpy_bools`])
-    let Ok(array) = v.cast::<PyArray1<bool>>() else {
-        return Ok(None);
-    };
-    let bytes = NumpyInput::<u8>::from_untyped(array.as_untyped(), "NumPy array")?;
-    Ok(Some(match bytes.values() {
-        NumpyValues::Regular(values) => {
-            text_cast_price(values.iter().map(|&b| TextCastCell::Bool(b != 0)))
+    if let Some(price) = measure::<i32>(v, |c, _, x| { let _ = write!(c, "{x}"); })? {
+        return Ok(Some(price));
+    }
+    if let Some(price) = measure::<i16>(v, |c, _, x| { let _ = write!(c, "{x}"); })? {
+        return Ok(Some(price));
+    }
+    if let Some(price) = measure::<i8>(v, |c, _, x| { let _ = write!(c, "{x}"); })? {
+        return Ok(Some(price));
+    }
+    if let Some(price) = measure::<u32>(v, |c, _, x| { let _ = write!(c, "{x}"); })? {
+        return Ok(Some(price));
+    }
+    if let Some(price) = measure::<u16>(v, |c, _, x| { let _ = write!(c, "{x}"); })? {
+        return Ok(Some(price));
+    }
+    if let Some(price) = measure::<u8>(v, |c, _, x| { let _ = write!(c, "{x}"); })? {
+        return Ok(Some(price));
+    }
+    if let Ok(array) = v.cast::<PyArray1<bool>>() {
+        let bytes = NumpyInput::<u8>::from_untyped(array.as_untyped(), "NumPy array")?;
+        let mut payload = 0u128;
+        match bytes.values() {
+            NumpyValues::Regular(values) => {
+                for &b in values {
+                    payload = payload.saturating_add(if b != 0 { 4 } else { 5 });
+                }
+            }
+            NumpyValues::Strided(values) => {
+                for b in values {
+                    payload = payload.saturating_add(if b != 0 { 4 } else { 5 });
+                }
+            }
         }
-        NumpyValues::Strided(values) => text_cast_price(values.map(|b| TextCastCell::Bool(b != 0))),
-    }))
+        return Ok(Some(TextCastPrice { payload_bytes: payload, has_missing: false }));
+    }
+    Ok(None)
 }

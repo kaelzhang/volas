@@ -15,7 +15,7 @@ fn closing_and_both_open_checkpoints_share_one_budget() {
     let mut tight = MemoryBudget::with_cap(Some(28_000));
     assert!(matches!(
         Cumulator::from_frame_in_budget(&input, TimeFrame::Sec1, spec.clone(), &mut tight),
-        Err(VolasError::Memory(_)),
+        Err(TimeError::Core(VolasError::Memory(_))),
     ));
     assert_eq!(tight.committed(), 0);
     let mut budget = MemoryBudget::host_default();
@@ -344,7 +344,7 @@ fn a_rejected_append_changes_nothing() {
         .unwrap();
     let before = cum.frame(&mut budget).unwrap();
     let overflow = vol(&[at("2020-01-01 00:01:00"), at("2020-01-01 00:05:00")], &[1, 1]);
-    assert!(matches!(cum.append(&overflow, &mut budget).unwrap_err(), VolasError::Overflow(_)));
+    assert!(matches!(cum.append(&overflow, &mut budget).unwrap_err(), TimeError::Core(VolasError::Overflow(_))));
     assert!(Index::new(None, IndexKind::Datetime(vec![i64::MIN].into(), Tz::Utc)).is_err());
     assert!(cum.frame(&mut budget).unwrap().equals(&before));
     cum.append(&vol(&[at("2020-01-01 00:06:00")], &[2]), &mut budget).unwrap();
@@ -450,7 +450,7 @@ fn a_period_start_outside_the_range_is_an_error() {
     )
     .unwrap();
     let err = cumulate(&df, TimeFrame::Week1, &AggSpec::ohlcv()).unwrap_err();
-    assert!(matches!(err, VolasError::Overflow(_)), "{err}");
+    assert!(matches!(err, TimeError::Core(VolasError::Overflow(_))), "{err}");
 }
 
 #[test]
@@ -526,7 +526,7 @@ fn append_one_rollover_failure_preserves_forming_period_and_budget() {
     // enough for `closed.append_new_with_budget(&prev_row, ...)` to copy period 0 + 1.
     let mut tight = MemoryBudget::with_cap(Some(fold_only_bytes));
     let err = cum.append(&next, &mut tight).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "{err}");
+    assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "{err}");
     assert!(
         cum.frame(&mut budget).unwrap().equals(&before_frame),
         "failed rollover must not drop the previous open period"
@@ -558,7 +558,7 @@ fn aggregate_period_named_releases_row_positions_and_rolls_back_on_failure() {
     let mut tight = MemoryBudget::with_cap(Some(810));
     let err = super::aggregate_period_named(&p100, &spec, TimeFrame::Min1, &Tz::Utc, None, &mut tight)
         .unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "expected Memory, got {err}");
+    assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "expected Memory, got {err}");
     assert_eq!(tight.committed(), 0, "failed aggregate_period_named must roll back row_positions");
 
     // Success non-leak: committed bytes must reflect only the 1-row output, independent of input height.

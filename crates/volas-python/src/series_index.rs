@@ -38,7 +38,10 @@ pub(crate) fn write_rows<'py>(
     // A shared borrow refuses mutating reentry until preparation has finished.
     let prepared = (|| -> Result<_, DeferredError<'py>> {
         let series = parent.try_borrow().map_err(PyErr::from)?;
-        let rows = scope.transient(|select_scope| select(&series, select_scope))?;
+        let rows = {
+            let mut select_scope = scope.scope();
+            select(&series, &mut select_scope)?
+        };
         fund_positions(&rows, "cell-write positions", &mut scope)?;
         let dtype = series.inner.dtype();
         let values = if scalar {

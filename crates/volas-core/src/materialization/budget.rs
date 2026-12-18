@@ -5,8 +5,18 @@ use std::ops::{Deref, DerefMut};
 use crate::{host_memory, Result, VolasError};
 
 use super::ownership::PendingAdmission;
-use super::state::{Capacity, StateShare, Ticket};
+use super::state::{Capacity, StateShare};
 use super::{AdmittedWorkspace, StateLock};
+
+/// Public memory admission and peak report for observation and boundary contract assertions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryReport {
+    pub limit_bytes: u128,
+    pub committed_bytes: u128,
+    pub peak_committed_bytes: u128,
+    pub explicit_cap: bool,
+    pub refusal_count: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CapSource {
@@ -18,43 +28,60 @@ impl CapSource {
     #[cold]
     #[inline(never)]
     pub(super) fn workspace_exhausted(self, count: usize, role: &str) -> VolasError {
-        let limit = match self {
-            Self::HostPhysical(host) => format!("the host's physical memory of {host} bytes"),
-            Self::ExplicitCap { cap, .. } => format!("the memory budget of {cap} bytes"),
-        };
-        VolasError::Memory(format!("cannot reserve {count} {role}: exceeds {limit}"))
+        match self {
+            Self::HostPhysical(host) => VolasError::memory_failure(
+                format!("cannot reserve {count} {role}: exceeds the host's physical memory of {host} bytes"),
+                false,
+                u128::from(host),
+                0,
+            ),
+            Self::ExplicitCap { cap, .. } => VolasError::memory_failure(
+                format!("cannot reserve {count} {role}: exceeds the memory budget of {cap} bytes"),
+                true,
+                u128::from(cap),
+                0,
+            ),
+        }
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn over_limit(&self, count: usize, role: &str, bytes: u128) -> VolasError {
         match self {
-            CapSource::HostPhysical(host) => VolasError::Memory(format!(
-                "cannot reserve {count} {role}: {bytes} bytes exceed the host's physical memory of {host} bytes"
-            )),
-            CapSource::ExplicitCap { cap: _, host } if bytes > u128::from(*host) => {
-                VolasError::Memory(format!(
+            CapSource::HostPhysical(host) => VolasError::memory_failure(
+                format!(
                     "cannot reserve {count} {role}: {bytes} bytes exceed the host's physical memory of {host} bytes"
-                ))
+                ),
+                false,
+                u128::from(*host),
+                bytes,
+            ),
+            CapSource::ExplicitCap { cap: _, host } if bytes > u128::from(*host) => {
+                VolasError::memory_failure(
+                    format!(
+                        "cannot reserve {count} {role}: {bytes} bytes exceed the host's physical memory of {host} bytes"
+                    ),
+                    false,
+                    u128::from(*host),
+                    bytes,
+                )
             }
-            CapSource::ExplicitCap { cap, .. } => VolasError::Memory(format!(
-                "cannot reserve {count} {role}: {bytes} bytes exceed the memory budget of {cap} bytes"
-            )),
+            CapSource::ExplicitCap { cap, .. } => VolasError::memory_failure(
+                format!(
+                    "cannot reserve {count} {role}: {bytes} bytes exceed the memory budget of {cap} bytes"
+                ),
+                true,
+                u128::from(*cap),
+                bytes,
+            ),
         }
     }
 
     pub(super) fn is_explicit_cap_refusal(self, error: &VolasError) -> bool {
-        let (Self::ExplicitCap { cap, .. }, VolasError::Memory(message)) = (self, error) else {
+        let (Self::ExplicitCap { cap, .. }, VolasError::Memory(failure)) = (self, error) else {
             return false;
         };
-        let Some(rest) = message.strip_suffix(" bytes") else {
-            return false;
-        };
-        let Some((prefix, tail)) = rest.rsplit_once("the memory budget of ") else {
-            return false;
-        };
-        (prefix.ends_with("exceed ") || prefix.ends_with("exceeds "))
-            && tail.parse::<u64>() == Ok(cap)
+        failure.explicit_cap && failure.limit_bytes == u128::from(cap)
     }
 }
 
@@ -71,23 +98,10 @@ pub struct MemoryBudget {
 
 #[derive(Debug, Default)]
 struct BudgetState {
-    inline_plan_committed: u128,
+    plan_committed: u128,
+    peak_committed: u128,
+    refusal_count: u64,
     capacity: Option<StateShare<Capacity>>,
-    cold_state: Option<Ticket>,
-}
-
-impl BudgetState {
-    fn cold_bytes(&self) -> u128 {
-        self.cold_state.map_or(0, |ticket| u128::from(ticket.bytes()))
-    }
-}
-
-impl Drop for BudgetState {
-    fn drop(&mut self) {
-        if let Some(ticket) = self.cold_state {
-            ticket.detach();
-        }
-    }
 }
 
 /// Rolls back newly attached cross-ledger charges if staging is abandoned.
@@ -138,14 +152,27 @@ impl MemoryBudget {
     pub fn with_cap(max_bytes: Option<u64>) -> Self {
         let host = host_memory();
         match max_bytes {
-            Some(cap) if cap < host => Self {
-                limit: u128::from(cap),
-                state: StateLock::default(),
-                admissions: Vec::new(),
-                scope_depth: 0,
-                cap_source: CapSource::ExplicitCap { cap, host },
-                ephemeral: false,
-            },
+            Some(cap) if cap < host => {
+                let cap_source = CapSource::ExplicitCap { cap, host };
+                let capacity = StateShare::try_new_capacity(
+                    Capacity::new(cap, 0, 0, 0, u128::from(cap), cap_source, true),
+                    "memory budget",
+                )
+                .ok();
+                Self {
+                    limit: u128::from(cap),
+                    state: StateLock::new(BudgetState {
+                        plan_committed: 0,
+                        peak_committed: 0,
+                        refusal_count: 0,
+                        capacity,
+                    }),
+                    admissions: Vec::new(),
+                    scope_depth: 0,
+                    cap_source,
+                    ephemeral: false,
+                }
+            }
             _ => Self {
                 limit: u128::from(host),
                 state: StateLock::default(),
@@ -163,6 +190,47 @@ impl MemoryBudget {
         self.limit
     }
 
+    /// Snapshot of this budget's limit, live committed bytes, peak committed bytes, and refusals.
+    #[inline]
+    pub fn report(&self) -> MemoryReport {
+        let state = self.state.lock();
+        let (committed_bytes, peak_committed_bytes, refusal_count) = match &state.capacity {
+            Some(capacity) => {
+                let (used, peak, refusals) = capacity.get().snapshot();
+                (u128::from(used), u128::from(peak), refusals)
+            }
+            None => (state.plan_committed, state.peak_committed, state.refusal_count),
+        };
+        MemoryReport {
+            limit_bytes: self.limit,
+            committed_bytes,
+            peak_committed_bytes,
+            explicit_cap: matches!(self.cap_source, CapSource::ExplicitCap { .. }),
+            refusal_count,
+        }
+    }
+
+    /// Reset the recorded peak committed bytes to the current live committed bytes.
+    #[inline]
+    pub fn reset_peak(&self) {
+        let mut state = self.state.lock();
+        if let Some(capacity) = &state.capacity {
+            capacity.get().reset_peak();
+        } else {
+            state.peak_committed = state.plan_committed;
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_refusal(&self) {
+        let mut state = self.state.lock();
+        if let Some(capacity) = &state.capacity {
+            capacity.get().record_refusal();
+        } else {
+            state.refusal_count = state.refusal_count.saturating_add(1);
+        }
+    }
+
     /// Returns `true` iff `error` was produced by an explicit cap refusal on
     /// this `MemoryBudget::with_cap(Some(_))` rather than host physical memory
     /// or allocator OOM.
@@ -172,7 +240,6 @@ impl MemoryBudget {
     }
 
     /// Share allocation access to this budget's ledger.
-    #[doc(hidden)]
     #[inline]
     pub fn workspace(&self, role: &'static str) -> super::AdmittedWorkspace {
         super::AdmittedWorkspace::from_budget(role, self)
@@ -187,42 +254,27 @@ impl MemoryBudget {
     #[inline]
     pub fn committed(&self) -> u128 {
         let state = self.state.lock();
-        state.capacity.as_ref().map_or_else(
-            || state.inline_plan_committed + state.cold_bytes(),
+        state.capacity.as_ref().map_or(
+            state.plan_committed,
             |capacity| u128::from(capacity.get().used()),
-        )
-    }
-
-    /// Bytes currently held by live `StateShare` allocations charged to this budget.
-    #[doc(hidden)]
-    #[inline]
-    pub fn state_committed(&self) -> u128 {
-        let state = self.state.lock();
-        state.capacity.as_ref().map_or_else(
-            || state.cold_bytes(),
-            |capacity| u128::from(capacity.get().state_committed()),
         )
     }
 
     #[inline]
     fn plan_committed(&self) -> u128 {
-        let state = self.state.lock();
-        state.capacity.as_ref().map_or(state.inline_plan_committed, |capacity| {
-            u128::from(capacity.get().plan_committed())
-        })
+        self.state.lock().plan_committed
     }
 
     #[inline]
     fn refund_plan(&mut self, bytes: u128) {
-        let bytes = bytes.min(self.plan_committed());
+        let state = self.state.get_mut();
+        let bytes = bytes.min(state.plan_committed);
         if bytes == 0 {
             return;
         }
-        let state = self.state.get_mut();
+        state.plan_committed -= bytes;
         if let Some(capacity) = &state.capacity {
-            capacity.get().refund_plan(bytes as u64);
-        } else {
-            state.inline_plan_committed -= bytes;
+            capacity.get().refund(bytes as u64);
         }
     }
 
@@ -232,20 +284,13 @@ impl MemoryBudget {
             return;
         }
         let state = self.state.get_mut();
-        if let Some(capacity) = &state.capacity {
-            capacity.get().restore_plan(bytes as u64);
-        } else {
-            state.inline_plan_committed += bytes;
+        state.plan_committed += bytes;
+        if state.plan_committed > state.peak_committed {
+            state.peak_committed = state.plan_committed;
         }
-    }
-
-    pub(super) fn has_shared_state(&mut self) -> bool {
-        let state = self.state.get_mut();
-        state.capacity.is_some() || state.cold_bytes() != 0
-    }
-
-    pub(super) fn set_cold_state(&mut self, ticket: Ticket) {
-        self.state.get_mut().cold_state = Some(ticket);
+        if let Some(capacity) = &state.capacity {
+            capacity.get().restore(bytes as u64);
+        }
     }
 
     pub(super) fn state_capacity(&self, role: &'static str) -> Result<StateShare<Capacity>> {
@@ -253,17 +298,18 @@ impl MemoryBudget {
         if let Some(capacity) = &state.capacity {
             return Ok(capacity.clone());
         }
-        let capacity = StateShare::try_new(Capacity::new(
-            self.limit as u64,
-            state.inline_plan_committed as u64,
-            self.limit,
-            self.cap_source,
-            true,
-        ), None, role)?;
-        if let Some(ticket) = state.cold_state.take() {
-            ticket.promote(&capacity);
-        }
-        state.inline_plan_committed = 0;
+        let capacity = StateShare::try_new_capacity(
+            Capacity::new(
+                self.limit as u64,
+                state.plan_committed as u64,
+                state.peak_committed as u64,
+                state.refusal_count,
+                self.limit,
+                self.cap_source,
+                true,
+            ),
+            role,
+        )?;
         state.capacity = Some(capacity.clone());
         Ok(capacity)
     }
@@ -271,9 +317,6 @@ impl MemoryBudget {
     #[doc(hidden)]
     pub fn state_bytes<T>(&self, share: &StateShare<T>) -> u128 {
         let state = self.state.lock();
-        if let Some(ticket) = state.cold_state {
-            return if share.cold_ticket() == Some(ticket) { u128::from(ticket.bytes()) } else { 0 };
-        }
         state.capacity.as_ref().map_or(0, |capacity| share.charged_bytes_on(capacity))
     }
 
@@ -300,65 +343,6 @@ impl MemoryBudget {
         }
     }
 
-    /// Run `f` inside a transient-only scope: all plan charges made during `f`
-    /// count toward peak admission while `f` executes and are automatically
-    /// released when `f` returns (on both success and failure). Live RAII
-    /// `StateShare` allocations returned by `f` remain governed by their own
-    /// ownership lifetime.
-    #[doc(hidden)]
-    #[inline]
-    pub fn transient<R>(&mut self, f: impl FnOnce(&mut BudgetScope<'_>) -> R) -> R {
-        let mut scope = self.scope();
-        f(&mut scope)
-    }
-
-    /// Verify that `committed + bytes <= limit` without increasing `committed`.
-    #[doc(hidden)]
-    #[inline]
-    pub fn check_transient(&self, count: usize, bytes: u128, role: &'static str) -> Result<()> {
-        self.check_transient_str(count, bytes, role)
-    }
-
-    /// Internal dynamic-role variant used by single-shot checks.
-    #[inline]
-    pub(crate) fn check_transient_str(&self, count: usize, bytes: u128, role: &str) -> Result<()> {
-        let total = self.committed().saturating_add(bytes);
-        if total <= self.limit {
-            Ok(())
-        } else {
-            Err(self.over_limit(count, role, total))
-        }
-    }
-
-    /// Reserve room in `out` for `bytes` additional UTF-8 bytes under this budget,
-    /// accounting for `overhead` already-live transient bytes and capping geometric
-    /// doubling at the remaining headroom so peak `(overhead + old_cap + new_cap)`
-    /// stays within [`Self::limit`].
-    #[doc(hidden)]
-    pub fn reserve_text(
-        &self,
-        out: &mut String,
-        bytes: usize,
-        overhead: u128,
-        role: &'static str,
-    ) -> Result<()> {
-        let capacity = out.capacity();
-        if bytes <= capacity - out.len() {
-            return Ok(());
-        }
-        let old_cap = capacity as u128;
-        let needed = (out.len() as u128).saturating_add(bytes as u128);
-        let remaining = self.remaining().min(isize::MAX as u128);
-        let max_grown = remaining.saturating_sub(overhead.saturating_add(old_cap));
-        let grown = old_cap.saturating_mul(2).min(max_grown).max(needed);
-        let peak = overhead.saturating_add(old_cap).saturating_add(grown);
-        self.check_transient(bytes, peak, role)?;
-        let additional = grown
-            .saturating_sub(out.len() as u128)
-            .min(usize::MAX as u128) as usize;
-        super::reserve_row_storage(additional, role, |n| out.try_reserve_exact(n))
-    }
-
     /// Atomically check `committed + peak <= limit`, then commit `persistent`.
     #[inline]
     fn admit_peak_and_commit(
@@ -370,16 +354,26 @@ impl MemoryBudget {
     ) -> Result<()> {
         let peak = peak.max(persistent);
         if peak > self.limit {
+            self.record_refusal();
             return Err(self.over_limit(count, role, self.committed().saturating_add(peak)));
         }
-        if let Some(capacity) = &self.state.get_mut().capacity {
+        let state = self.state.get_mut();
+        if let Some(capacity) = &state.capacity {
             capacity
                 .get()
-                .reserve_plan(peak as u64, persistent as u64)
-                .map_err(|used| self.over_limit(count, role, u128::from(used) + peak))?;
+                .reserve(peak as u64, persistent as u64)
+                .map_err(|used| self.cap_source.over_limit(count, role, u128::from(used) + peak))?;
+            state.plan_committed += persistent;
         } else {
-            self.check_transient(count, peak, role)?;
-            self.state.get_mut().inline_plan_committed += persistent;
+            let total = state.plan_committed.saturating_add(peak);
+            if total > self.limit {
+                state.refusal_count = state.refusal_count.saturating_add(1);
+                return Err(self.cap_source.over_limit(count, role, total));
+            }
+            if total > state.peak_committed {
+                state.peak_committed = total;
+            }
+            state.plan_committed += persistent;
         }
         Ok(())
     }
@@ -591,31 +585,6 @@ mod tests {
     }
 
     #[test]
-    fn transient_scope_releases_on_success_and_error_and_checks_peak() {
-        let mut budget = MemoryBudget::with_cap(Some(200));
-        charge_base(&mut budget, 50, "base");
-
-        // Peak checked and released on success.
-        let val = budget.transient(|b| {
-            b.charge_persistent(1, 150, "tmp").unwrap();
-            assert_eq!(b.committed(), 200);
-            assert!(b.check_transient(1, 1, "over").is_err());
-            7usize
-        });
-        assert_eq!(val, 7);
-        assert_eq!(budget.committed(), 50);
-
-        // Released on error.
-        let res: Result<()> = budget.transient(|b| {
-            b.charge_persistent(1, 100, "tmp").unwrap();
-            assert_eq!(b.committed(), 150);
-            Err(VolasError::Value("boom".into()))
-        });
-        assert!(res.is_err());
-        assert_eq!(budget.committed(), 50);
-    }
-
-    #[test]
     fn mark_transient_commits_only_net_persistent_and_checks_coexisting_peak() {
         let mut budget = MemoryBudget::with_cap(Some(200));
         charge_base(&mut budget, 20, "base");
@@ -791,20 +760,5 @@ mod tests {
             drop(held);
             assert_eq!(budget.committed(), base_plan + plan_bytes);
         }
-    }
-
-    #[test]
-    fn reserve_text_caps_geometric_growth_at_remaining_budget() {
-        let budget = MemoryBudget::with_cap(Some(130));
-        let mut out = String::with_capacity(60);
-        out.push_str(&"a".repeat(60));
-        // Doubling to 120 would peak at 60 + 120 = 180 > 130, so growth caps at 70 (peak 130).
-        budget.reserve_text(&mut out, 1, 0, "text bytes").unwrap();
-        assert!(out.capacity() >= 61 && out.capacity() <= 70);
-        // With 10 bytes of overhead, peak 10 + cap + needed > 130 must fail.
-        let tight = MemoryBudget::with_cap(Some(100));
-        let mut s = String::with_capacity(60);
-        s.push_str(&"a".repeat(60));
-        assert!(matches!(tight.reserve_text(&mut s, 1, 0, "text bytes"), Err(VolasError::Memory(_))));
     }
 }

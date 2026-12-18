@@ -49,11 +49,13 @@ impl F64Export for CollectF64 {
     }
 
     fn try_write(self, values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Self::Output> {
-        let mut out = crate::reserve_rows(values.len(), "float64 values")?;
+        let budget = MemoryBudget::ephemeral_host();
+        let ws = budget.workspace("float64 values");
+        let mut out = ws.vec::<f64>(values.len())?;
         for value in values {
-            out.push(value?);
+            out.try_push(value?, &ws)?;
         }
-        Ok(Ok(out))
+        Ok(Ok(out.into_parts().0))
     }
 }
 

@@ -28,6 +28,37 @@ const TAG_LEAD_COLUMNS: u8 = 4;
 const TAG_COMPUTED_ENTRIES: u8 = 5;
 const TAG_FORMING_BAR: u8 = 6;
 
+/// Wire tag identifying a frame's index kind in `VOLASCT1` continuation headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ContinuationIndexKind {
+    Range = 0,
+    Int64 = 1,
+    Str = 2,
+    Datetime = 3,
+}
+
+impl ContinuationIndexKind {
+    pub(super) const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Range),
+            1 => Some(Self::Int64),
+            2 => Some(Self::Str),
+            3 => Some(Self::Datetime),
+            _ => None,
+        }
+    }
+
+    pub(super) fn from_index_kind(kind: &IndexKind) -> Self {
+        match kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => Self::Range,
+            IndexKind::Int64(_) => Self::Int64,
+            IndexKind::Str(_) => Self::Str,
+            IndexKind::Datetime(_, _) => Self::Datetime,
+        }
+    }
+}
+
 /// Budget-tracked binary continuation payload produced by [`LiveFrame::encode_continuation`].
 pub struct ContinuationBytes {
     bytes: AdmittedVec<u8>,
@@ -158,12 +189,11 @@ impl LiveFrame {
 
     /// Validate the `VOLASCT1` envelope integrity and physical frame binding header
     /// without requiring materialized column buffers.
-    #[doc(hidden)]
     pub fn preflight_continuation(
         record: &[u8],
         height: usize,
         columns: &[(&str, DType)],
-        index_kind: u8,
+        index_kind: ContinuationIndexKind,
         index_name: Option<&str>,
         index_tz: Option<&str>,
     ) -> std::result::Result<(), ServiceError> {
@@ -242,9 +272,9 @@ impl LiveFrame {
                     && meta.state_before_last.is_none()
                     && meta.lost.is_none()
                 {
-                    meta.lost = Some(VolasError::Value(format!(
+                    meta.lost = Some(super::LostError::Core(VolasError::Value(format!(
                         "cannot recompute '{name}' exactly: its history before row {retained_start} is missing"
-                    )));
+                    ))));
                 }
             }
         }
@@ -419,24 +449,11 @@ fn encode_frame_binding(
         write_u64(out, column_digest(col), ws)?;
     }
     let index = live.frame.index();
-    match index.kind() {
-        IndexKind::Range { .. } | IndexKind::IntRange(_) => {
-            out.try_push(0, ws)?;
-            write_opt_str(out, index.name(), ws)?;
-        }
-        IndexKind::Int64(_) => {
-            out.try_push(1, ws)?;
-            write_opt_str(out, index.name(), ws)?;
-        }
-        IndexKind::Str(_) => {
-            out.try_push(2, ws)?;
-            write_opt_str(out, index.name(), ws)?;
-        }
-        IndexKind::Datetime(_, tz) => {
-            out.try_push(3, ws)?;
-            write_opt_str(out, index.name(), ws)?;
-            write_str(out, &tz.name(), ws)?;
-        }
+    let index_kind = ContinuationIndexKind::from_index_kind(index.kind());
+    out.try_push(index_kind as u8, ws)?;
+    write_opt_str(out, index.name(), ws)?;
+    if let IndexKind::Datetime(_, tz) = index.kind() {
+        write_str(out, &tz.name(), ws)?;
     }
     Ok(())
 }
@@ -490,12 +507,6 @@ fn encode_lead_columns(
         Some(lead) if lead.len() > 0 => lead.export_ordered_in(live.frame.names(), budget)?,
         _ => Vec::new(),
     };
-    let encoded_bytes: u128 = entries
-        .iter()
-        .fold(0u128, |acc, (_, col)| acc.saturating_add(col.storage_bytes()));
-    if encoded_bytes > 0 {
-        budget.check_transient(live.lead_rows(), encoded_bytes, "continuation lead")?;
-    }
     write_u64(out, entries.len() as u64, ws)?;
     for (name, col) in entries {
         write_str(out, &name, ws)?;
@@ -702,7 +713,7 @@ fn encode_checkpoint(
 }
 
 fn encode_opt_error(
-    err: Option<&VolasError>,
+    err: Option<&super::LostError>,
     out: &mut AdmittedVec<u8>,
     ws: &AdmittedWorkspace,
 ) -> Result<()> {
@@ -711,15 +722,15 @@ fn encode_opt_error(
         Some(err) => {
             out.try_push(1, ws)?;
             let (tag, msg): (u8, String) = match err {
-                VolasError::Value(m) => (1, m.clone()),
-                VolasError::DType(m) => (2, m.clone()),
-                VolasError::Shape(m) => (3, m.clone()),
-                VolasError::Index(m) => (4, m.clone()),
-                VolasError::Directive(m) => (5, m.clone()),
-                VolasError::Overflow(m) => (6, m.clone()),
-                VolasError::PrecisionLoss(m) => (7, m.clone()),
-                VolasError::ColumnNotFound(m) => (8, m.clone()),
-                other => (1, other.detail().into_owned()),
+                super::LostError::Core(VolasError::Value(m)) => (1, m.clone()),
+                super::LostError::Core(VolasError::DType(m)) => (2, m.clone()),
+                super::LostError::Core(VolasError::Shape(m)) => (3, m.clone()),
+                super::LostError::Core(VolasError::Index(m)) => (4, m.clone()),
+                super::LostError::Directive(m) => (5, m.clone()),
+                super::LostError::Core(VolasError::Overflow(m)) => (6, m.clone()),
+                super::LostError::Core(VolasError::PrecisionLoss(m)) => (7, m.clone()),
+                super::LostError::Core(VolasError::ColumnNotFound(m)) => (8, m.clone()),
+                super::LostError::Core(other) => (1, other.detail().into_owned()),
             };
             out.try_push(tag, ws)?;
             write_str(out, &msg, ws)

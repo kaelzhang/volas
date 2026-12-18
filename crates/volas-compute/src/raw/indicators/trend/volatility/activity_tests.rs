@@ -86,7 +86,7 @@ fn unpaired_bar_columns_and_checkpoint_widths_are_rejected() {
                 let mut bars = [&rows[..]; 3];
                 bars[slot] = odd;
                 let [high, low, close] = bars.map(|source| Column::f64(source.to_vec()));
-                assert!(matches!(entry.column(&[&high, &low, &close], 0, &mut budget), Err(VolasError::Shape(_))), "{kind}: {:?}", bars.map(<[f64]>::len));
+                assert!(matches!(entry.column(&[&high, &low, &close], volas_core::PhysicalRow(0), &mut budget), Err(VolasError::Shape(_))), "{kind}: {:?}", bars.map(<[f64]>::len));
                 assert_eq!(budget.committed(), 0);
             }
         }
@@ -328,6 +328,8 @@ fn atr_warmup_growth_accounts_for_the_old_and_new_price_buffers() {
     let mut state = codec.start(15, &tight).unwrap();
     let bar = [Some(3.0), Some(1.0), Some(2.0)];
     assert_eq!(codec.advance_row(&mut state, 15, &bar, codec.clock(), &tight).unwrap(), StepOutcome::Value(None));
+    let committed_before = budget.committed();
+    assert_eq!(committed_before, size_of::<[f64; 3]>() as u128);
     let mut before = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut before).unwrap();
     assert!(matches!(codec.advance_row(&mut state, 16, &bar, codec.clock(), &tight), Err(VolasError::Memory(_))));
@@ -335,9 +337,11 @@ fn atr_warmup_growth_accounts_for_the_old_and_new_price_buffers() {
     codec.write_words(&state, &mut after).unwrap();
     assert_eq!(before, after);
     assert_eq!(state.cursor().next_row, 16);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget.committed(), committed_before);
 
     let exact = MemoryBudget::with_cap(Some(old_and_new)).workspace("ATR warmup");
     assert_eq!(codec.advance_row(&mut state, 16, &bar, codec.clock(), &exact).unwrap(), StepOutcome::Value(None));
     assert_eq!(state.cursor().next_row, 17);
+    drop(state);
+    assert_eq!(budget.committed(), 0);
 }

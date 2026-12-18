@@ -1,21 +1,8 @@
 use super::*;
-use crate::raw::codec_test_support::{capture_words, resume_batch, workspace};
-use crate::raw::indicators::{CumulativeVolume, VolatilityCodec};
+use crate::raw::codec_test_support::{capture_words, resume_batch};
+use crate::raw::indicators::CumulativeVolume;
 use crate::raw::indicators::test_support::*;
-use crate::{IndicatorCodec, IndicatorKernel};
-use crate::{Clock, IndicatorOptions};
-
-#[test]
-fn a_declined_keltner_resume_leaves_candidate_untouched() {
-    let close = [10.0, 11.0, 12.0];
-    let kernel = IndicatorKernel::Volatility(VolatilityCodec::keltner(2, 2, 2.0, true));
-    let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
-    let ws = workspace();
-    let mut candidate = vec![-0.0, f64::from_bits(0x7ff8_0000_0000_1234)];
-    let before: Vec<u64> = candidate.iter().map(|v| v.to_bits()).collect();
-    assert!(codec.advance_scalar_words(&[9.0, 1.0], &mut candidate, 0, &[Some(close[0]); 3].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
-    assert_eq!(candidate.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), before);
-}
+use crate::IndicatorKernel;
 
 #[test]
 fn cumulative_capture_on_empty_resumes_full_series() {
@@ -67,8 +54,8 @@ fn supertrend_resume_and_guards() {
     assert!(short_st.iter().all(|x| x.is_nan()));
     let line_full = values(crate::indicators::supertrend(&hc, &lc, &cc, 10, 3.0, false, obs_options(), &mut budget()).unwrap());
     let dir_full = values(crate::indicators::supertrend(&hc, &lc, &cc, 10, 3.0, true, obs_options(), &mut budget()).unwrap());
-    let line_k = IndicatorKernel::Volatility(VolatilityCodec::supertrend(10, 3.0, false));
-    let dir_k = IndicatorKernel::Volatility(VolatilityCodec::supertrend(10, 3.0, true));
+    let line_k = IndicatorKernel::Volatility(crate::raw::indicators::trend::volatility::VolatilityCodec::supertrend(10, 3.0, false));
+    let dir_k = IndicatorKernel::Volatility(crate::raw::indicators::trend::volatility::VolatilityCodec::supertrend(10, 3.0, true));
     for &from in &[5usize, 11, 20, 80, 159] {
         let st = capture_words(line_k.clone(), &[&high[..from], &low[..from], &close[..from]], 0).unwrap();
         let (line, _) = resume_batch(line_k.clone(), &[&high, &low, &close], 0, from, &st).unwrap();

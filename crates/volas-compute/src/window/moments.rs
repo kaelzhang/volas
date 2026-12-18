@@ -13,26 +13,29 @@ use volas_numeric::window::{read_kurt, SlidingPowerState};
 pub(super) const DIRECT_ROWS: usize = 256;
 
 fn direct<const KURTOSIS: bool, const FINITE: bool>(
-    rows: &[f64], present: &mut Vec<f64>, normalized: &mut Vec<f64>, minimum: usize, budget: &SpillBudget,
+    rows: &[f64], present: &mut [f64], normalized: &mut [f64], minimum: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
-    #[cfg(all(test, volas_test_work))]
-    super::tests::count_statistic_work(rows.len());
     if !FINITE && crate::missing::any_nan(rows) {
-        present.clear();
-        present.extend(rows.iter().copied().filter(|&x| !is_nan(x)));
-        return direct_present::<KURTOSIS>(present, normalized, minimum, budget);
+        let mut count = 0;
+        for &x in rows {
+            if !is_nan(x) {
+                present[count] = x;
+                count += 1;
+            }
+        }
+        return direct_present::<KURTOSIS>(&present[..count], normalized, minimum, budget);
     }
     direct_rows::<KURTOSIS, FINITE>(rows, normalized, minimum, budget)
 }
 
 pub(super) fn direct_present<const KURTOSIS: bool>(
-    rows: &[f64], normalized: &mut Vec<f64>, minimum: usize, budget: &SpillBudget,
+    rows: &[f64], normalized: &mut [f64], minimum: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     direct_rows::<KURTOSIS, false>(rows, normalized, minimum, budget)
 }
 
 fn direct_rows<const KURTOSIS: bool, const FINITE: bool>(
-    rows: &[f64], normalized: &mut Vec<f64>, minimum: usize, budget: &SpillBudget,
+    rows: &[f64], normalized: &mut [f64], minimum: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     if rows.len() < minimum || (!FINITE && rows.iter().any(|x| x.is_infinite())) {
         return Ok(f64::NAN);
@@ -49,20 +52,29 @@ fn direct_rows<const KURTOSIS: bool, const FINITE: bool>(
         Ok((m2 / n, higher / n))
     };
     let read = |m2, higher| read_kurt(n, m2, higher);
-    moments::try_scale_free(rows, powers, read, || recover_kurt_direct(rows, normalized, powers, read))
+    moments::try_scale_free(rows, powers, read, || recover_kurt_direct(rows, normalized, budget, powers, read))
 }
 
 /// Read the fourth moments again from the rows scaled into the reusable buffer.
 #[cold]
 #[inline(never)]
 fn recover_kurt_direct(
-    rows: &[f64], normalized: &mut Vec<f64>,
+    rows: &[f64], normalized: &mut [f64], budget: &SpillBudget,
     powers: impl Fn(&[f64]) -> Result<(f64, f64), SpillExhausted>, read: impl Fn(f64, f64) -> f64,
 ) -> Result<f64, SpillExhausted> {
-    normalized.clear();
-    normalized.extend_from_slice(rows);
-    moments::scale_in_place(normalized);
-    let (m2, higher) = powers(normalized)?;
+    if normalized.len() >= rows.len() {
+        let dst = &mut normalized[..rows.len()];
+        dst.copy_from_slice(rows);
+        moments::scale_in_place(dst);
+        let (m2, higher) = powers(dst)?;
+        return Ok(read(m2, higher));
+    }
+    let mut scratch = volas_numeric::SpillVec::try_with_capacity(rows.len(), budget)?;
+    for &x in rows {
+        scratch.try_push(x)?;
+    }
+    moments::scale_in_place(scratch.as_mut_slice());
+    let (m2, higher) = powers(scratch.as_slice())?;
     Ok(read(m2, higher))
 }
 
@@ -70,16 +82,16 @@ pub(super) fn slide_into<const KURTOSIS: bool, const FINITE: bool>(
     data: &[f64],
     window: usize,
     minimum: usize,
-    mut out: Vec<f64>,
-    mut present: Vec<f64>,
-    mut normalized: Vec<f64>,
+    out: &mut [f64],
+    present: &mut [f64],
+    normalized: &mut [f64],
     budget: &SpillBudget,
-) -> Result<Vec<f64>, SpillExhausted> {
+) -> Result<(), SpillExhausted> {
     if window.min(data.len()) <= DIRECT_ROWS {
         for i in 0..data.len() {
-            out.push(direct::<KURTOSIS, FINITE>(&data[win_start(i, window)..=i], &mut present, &mut normalized, minimum, budget)?);
+            out[i] = direct::<KURTOSIS, FINITE>(&data[win_start(i, window)..=i], present, normalized, minimum, budget)?;
         }
-        return Ok(out);
+        return Ok(());
     }
 
     let mut sums = SlidingPowerState::with_budget(budget);
@@ -89,14 +101,13 @@ pub(super) fn slide_into<const KURTOSIS: bool, const FINITE: bool>(
         }
         sums.try_update::<KURTOSIS>(value, true)?;
         let start = win_start(i, window);
-        let value = if sums.count() < minimum {
+        out[i] = if sums.count() < minimum {
             f64::NAN
         } else if i - start < DIRECT_ROWS || !sums.can_slide::<KURTOSIS>() {
-            direct::<KURTOSIS, FINITE>(&data[start..=i], &mut present, &mut normalized, minimum, budget)?
+            direct::<KURTOSIS, FINITE>(&data[start..=i], present, normalized, minimum, budget)?
         } else {
             sums.try_read::<KURTOSIS>()?
         };
-        out.push(value);
     }
-    Ok(out)
+    Ok(())
 }

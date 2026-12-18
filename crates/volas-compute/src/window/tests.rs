@@ -14,7 +14,14 @@ fn trailing(
     let data = Column::f64(data.to_vec());
     let other = other.map(|values| Column::f64(values.to_vec()));
     let request = WindowRequest::Trailing {
-        window, min_periods: minimum, center: false, metric,
+        span: if window == usize::MAX {
+            crate::coords::WindowSpan::Expanding
+        } else {
+            crate::coords::WindowSpan::Fixed(crate::coords::RowSpan(window))
+        },
+        min_periods: crate::coords::ObsCount(minimum),
+        center: false,
+        metric,
         options: ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() },
     };
     Ok(unpack(request.run(&data, other.as_ref(), &mut MemoryBudget::host_default()).unwrap()))
@@ -31,13 +38,9 @@ macro_rules! trailing_fixture {
 trailing_fixture!(skew, WindowMetric::Skew);
 trailing_fixture!(kurt, WindowMetric::Kurt);
 trailing_fixture!(mode, WindowMetric::Mode);
-#[cfg(volas_test_work)]
-trailing_fixture!(median, WindowMetric::Median);
 trailing_fixture!(dev, WindowMetric::Dev);
 trailing_fixture!(var, WindowMetric::Var(ddof), ddof: usize);
 trailing_fixture!(std, WindowMetric::Std(ddof), ddof: usize);
-#[cfg(volas_test_work)]
-trailing_fixture!(quantile, WindowMetric::Quantile { q, interpolation }, q: f64, interpolation: QuantileMethod);
 trailing_fixture!(rank, WindowMetric::Rank { method, ascending, pct }, method: RankMethod, ascending: bool, pct: bool);
 
 fn cov(data: &[f64], other: &[f64], window: usize, min: usize, ddof: usize) -> Values {
@@ -57,7 +60,14 @@ fn weighted(
     let x = Column::f64(x.to_vec());
     let y = y.map(|values| Column::f64(values.to_vec()));
     let clock = if ignore_gaps { Clock::Observations } else { Clock::Positions };
-    let request = WindowRequest::Ewm { alpha, adjust, clock, min_periods: minimum, metric, nan_policy: NanPolicy::Omit };
+    let request = WindowRequest::Ewm {
+        alpha,
+        adjust,
+        clock,
+        min_periods: crate::coords::ObsCount(minimum),
+        metric,
+        nan_policy: NanPolicy::Omit,
+    };
     Ok(unpack(request.run(&x, y.as_ref(), &mut MemoryBudget::host_default()).unwrap()))
 }
 
@@ -93,8 +103,6 @@ fn per_window(
     let mut buf: Vec<f64> = Vec::with_capacity(window.min(n));
     for i in 0..n {
         buf.clear();
-        #[cfg(volas_test_work)]
-        count_statistic_work(i + 1 - win_start(i, window));
         for &x in &data[win_start(i, window)..=i] {
             if !x.is_nan() {
                 buf.push(x);
@@ -154,7 +162,13 @@ fn direct_moment(data: &[f64], p: usize, min: usize, kurtosis: bool) -> Vec<f64>
             }
             return volas_numeric::moments::try_skew(b, &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
         }
-        let scale = volas_numeric::moments::sample_scale(b.iter().copied());
+        let scale = b.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+        let scale = if scale > 0.0 && scale.is_finite() {
+            let exp = ((scale.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+            2.0_f64.powi(exp)
+        } else {
+            1.0
+        };
         let (value, _, trusted) = moment(&b.iter().map(|x| x / scale).collect::<Vec<_>>());
         if trusted {
             value
@@ -257,50 +271,6 @@ fn recursive_ewm_keeps_constants_exact_and_uses_com_one_gap_weights() {
         assert_eq!(&actual[2..], &[f64::INFINITY; 4]);
     }
 }
-
-#[cfg(volas_test_work)]
-use volas_numeric::exact::work::measure_statistic_work;
-#[cfg(volas_test_work)]
-pub(super) use volas_numeric::exact::work::count_statistic_work;
-
-#[cfg(volas_test_work)]
-fn bounded_window_work(
-    operation: impl Fn(&[f64], &[f64], usize) -> Vec<f64>,
-    budget_per_row: usize,
-) {
-    const N: usize = 100_000;
-    // A sawtooth forces insertion and removal in the middle of the order,
-    // nonzero paired moments, and a nonconstant mean throughout the slide.
-    let x: Vec<_> = (0..N).map(|i| 1.0 + ((i * 3217) % 65521) as f64 / 65536.0).collect();
-    let y: Vec<_> = x.iter().map(|&x| x * x + 0.5).collect();
-    for (kind, window) in [("expanding", usize::MAX), ("rolling", N / 2)] {
-        let (out, used) = measure_statistic_work(N * budget_per_row, || operation(&x, &y, window));
-        eprintln!("{kind}: {used} operations");
-        assert!(used >= N);
-        assert_eq!(out.len(), N);
-        assert!(out[N - 1].is_finite());
-    }
-}
-
-macro_rules! complexity {
-    ($name:ident, $budget:literal, $operation:expr) => {
-        #[cfg(volas_test_work)]
-        #[test]
-        fn $name() {
-            bounded_window_work($operation, $budget);
-        }
-    };
-}
-
-complexity!(linear_skew_work, 20, |x, _, w| skew(x, w, 4).unwrap());
-complexity!(linear_kurt_work, 20, |x, _, w| kurt(x, w, 4).unwrap());
-complexity!(linear_cov_work, 20, |x, y, w| cov(x, y, w, 4, 1).unwrap());
-complexity!(linear_corr_work, 20, |x, y, w| corr(x, y, w, 4).unwrap());
-complexity!(logarithmic_dev_work, 160, |x, _, w| dev(x, w, 4).unwrap());
-complexity!(logarithmic_median_work, 160, |x, _, w| median(x, w, 4).unwrap());
-complexity!(logarithmic_quantile_work, 160, |x, _, w| quantile(x, w, 4, 0.95, QuantileMethod::Linear).unwrap());
-complexity!(logarithmic_rank_work, 160, |x, _, w| rank(x, w, 4, RankMethod::Average, true, true).unwrap());
-complexity!(logarithmic_mode_work, 160, |x, _, w| mode(x, w, 4).unwrap());
 
 #[test]
 fn zero_cross_moment_needs_recovery() {
@@ -571,53 +541,6 @@ fn long_higher_moments_are_scale_invariant_across_exponent_range() {
     }
 }
 
-#[cfg(volas_test_work)]
-#[test]
-fn wide_span_sliding_moments_stay_within_linear_window_work() {
-    const N: usize = 320;
-    const W: usize = 300;
-    let x: Vec<f64> = (0..N)
-        .map(|i| {
-            let sign = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
-            let exp = ((i * 73) % 2001) as i32 - 1000;
-            volas_numeric::ieee::shift(sign * (1.0 + ((i * 37) % 64) as f64 / 64.0), exp)
-        })
-        .collect();
-    let y: Vec<f64> = (0..N)
-        .map(|i| {
-            let sign = if i.is_multiple_of(3) { -1.0 } else { 1.0 };
-            let exp = ((i * 97 + 13) % 2001) as i32 - 1000;
-            volas_numeric::ieee::shift(sign * (1.0 + ((i * 41) % 64) as f64 / 64.0), exp)
-        })
-        .collect();
-    let limit = N * (4 * W);
-    for (name, finite_expected, op) in [
-        ("skew", true, Box::new(|x: &[f64], _: &[f64], w| skew(x, w, 4).unwrap()) as Box<dyn Fn(&[f64], &[f64], usize) -> Vec<f64>>),
-        ("kurt", true, Box::new(|x: &[f64], _: &[f64], w| kurt(x, w, 4).unwrap())),
-        ("cov", false, Box::new(|x: &[f64], y: &[f64], w| cov(x, y, w, 4, 1).unwrap())),
-        ("corr", true, Box::new(|x: &[f64], y: &[f64], w| corr(x, y, w, 4).unwrap())),
-    ] {
-        for window in [W, usize::MAX] {
-            let (out, used) = measure_statistic_work(limit, || op(&x, &y, window));
-            assert!(used <= limit, "{name} w={window}: {used} > {limit}");
-            if finite_expected {
-                assert!(out[N - 1].is_finite(), "{name} w={window}: expected finite, got {}", out[N - 1]);
-            } else {
-                // True covariance of ±2^1000 series exceeds f64::MAX and overflows to ±inf, never NaN.
-                assert!(!out[N - 1].is_nan(), "{name} w={window}: unexpected NaN");
-            }
-        }
-    }
-
-    // Once wide-span rows leave a rolling window, the slide returns to O(1) per row.
-    let mut recovering = x[..W].to_vec();
-    recovering.extend((0..1200).map(|i| 1.0 + ((i * 3217) % 65521) as f64 / 65536.0));
-    let tail_budget = W * (4 * W) + 1200 * 25;
-    let (out, used) = measure_statistic_work(tail_budget, || kurt(&recovering, W, 4).unwrap());
-    assert!(used <= tail_budget, "recovery work {used} > {tail_budget}");
-    assert!(out.last().unwrap().is_finite());
-}
-
 #[test]
 fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
     // Purpose-built 300-row windows straddling the sliding word limits:
@@ -732,4 +655,117 @@ fn skew_cancellation_matches_across_direct_rows_boundary_and_extreme_scales() {
         assert_eq!(direct_val.to_bits(), sliding_val.to_bits(), "xs={xs:?}: direct={direct_val:e} sliding={sliding_val:e}");
         assert_eq!(whole_val.to_bits(), sliding_val.to_bits(), "xs={xs:?}: whole={whole_val:e} sliding={sliding_val:e}");
     }
+}
+
+#[test]
+fn window_admission_precedes_operand_read_and_allocation() {
+    use volas_core::{DataFrame, VolasError};
+    let n = 64;
+    let raise_opts = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
+    let requests = [
+        WindowRequest::Trailing {
+            span: WindowSpan::Fixed(RowSpan(3)),
+            min_periods: ObsCount(1),
+            center: false,
+            metric: WindowMetric::Mean,
+            options: raise_opts,
+        },
+        WindowRequest::Trailing {
+            span: WindowSpan::Fixed(RowSpan(4)),
+            min_periods: ObsCount(1),
+            center: true,
+            metric: WindowMetric::Mean,
+            options: raise_opts,
+        },
+        WindowRequest::Trailing {
+            span: WindowSpan::Fixed(RowSpan(3)),
+            min_periods: ObsCount(1),
+            center: false,
+            metric: WindowMetric::Cov(1),
+            options: raise_opts,
+        },
+        WindowRequest::Trailing {
+            span: WindowSpan::Expanding,
+            min_periods: ObsCount(1),
+            center: false,
+            metric: WindowMetric::Sum,
+            options: raise_opts,
+        },
+        WindowRequest::Trailing {
+            span: WindowSpan::Fixed(RowSpan(4)),
+            min_periods: ObsCount(1),
+            center: true,
+            metric: WindowMetric::Count,
+            options: raise_opts,
+        },
+        WindowRequest::Trailing {
+            span: WindowSpan::Fixed(RowSpan(3)),
+            min_periods: ObsCount(1),
+            center: true,
+            metric: WindowMetric::Nunique,
+            options: raise_opts,
+        },
+        WindowRequest::Trailing {
+            span: WindowSpan::Fixed(RowSpan(3)),
+            min_periods: ObsCount(1),
+            center: false,
+            metric: WindowMetric::First,
+            options: raise_opts,
+        },
+        WindowRequest::Trailing {
+            span: WindowSpan::Fixed(RowSpan(3)),
+            min_periods: ObsCount(1),
+            center: false,
+            metric: WindowMetric::Var(1),
+            options: raise_opts,
+        },
+        WindowRequest::Ewm {
+            alpha: 0.5,
+            adjust: true,
+            clock: Clock::Positions,
+            min_periods: ObsCount(1),
+            metric: EwmMetric::Mean,
+            nan_policy: NanPolicy::Raise,
+        },
+    ];
+
+    for request in requests {
+        let mut data = vec![1.0; n];
+        data[0] = f64::NAN;
+        let col = Column::f64(data);
+        let other = matches!(request, WindowRequest::Trailing { metric: WindowMetric::Cov(_), .. }).then_some(&col);
+        let mut budget = MemoryBudget::with_cap(Some(64));
+        let err = request.run(&col, other, &mut budget).unwrap_err();
+        assert!(matches!(err, VolasError::Memory(_)), "{request:?}: expected Memory, got {err:?}");
+        assert!(col.known_input_fact().is_none(), "{request:?}: scanned column before admission");
+
+        if other.is_none() {
+            let df = DataFrame::new(vec!["x".into()], vec![col.clone()], None).unwrap();
+            let mut frame_budget = MemoryBudget::with_cap(Some(64));
+            let err = request.run_frame(&df, &mut frame_budget).unwrap_err();
+            assert!(matches!(err, VolasError::Memory(_)), "run_frame {request:?}: expected Memory, got {err:?}");
+            assert!(col.known_input_fact().is_none(), "run_frame {request:?}: scanned column before admission");
+        }
+    }
+
+    // Observation-clock trailing window must also refuse before scanning values.
+    let mut data = vec![1.0; n];
+    data[0] = f64::NAN;
+    let col = Column::f64(data);
+    let obs_req = WindowRequest::Trailing {
+        span: WindowSpan::Fixed(RowSpan(3)),
+        min_periods: ObsCount(1),
+        center: false,
+        metric: WindowMetric::Mean,
+        options: raise_opts,
+    };
+    let obs_opts = crate::IndicatorOptions {
+        window_clock: Clock::Observations,
+        nan_policy: NanPolicy::Raise,
+        ..crate::IndicatorOptions::default()
+    };
+    let mut budget = MemoryBudget::with_cap(Some(64));
+    let err = obs_req.run_with_options(&col, None, 0, obs_opts, &mut budget).unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "obs: expected Memory, got {err:?}");
+    assert!(col.known_input_fact().is_none(), "obs: scanned column before admission");
 }

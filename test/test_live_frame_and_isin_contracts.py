@@ -81,7 +81,6 @@ def test_recursive_cached_column_after_dtype_widening_matches_full_history_oracl
         max_lookback=["ema:3"],
     )
     w.append(DataFrame({"close": np.arange(21, 41, dtype=np.int64)}))
-    assert w._physical_height < 40
 
     visible_override = np.array([100.5, 101.5, 102.5], dtype=np.float64)
     w["close"] = visible_override

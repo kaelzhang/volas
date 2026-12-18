@@ -9,19 +9,19 @@
 use volas_core::materialization::AdmittedWorkspace;
 use crate::missing;
 
-fn reserve_output(n: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
-    workspace.alloc_vec(n, 0)
+fn reserve_output(n: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<(Vec<f64>, volas_core::materialization::AllocationOwner)> {
+    Ok(workspace.vec(n)?.into_parts())
 }
 
 /// Aroon Up with an admitted workspace.
-pub(crate) fn aroon_up_in(high: &[f64], low: &[f64], period: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
-    if high.len() != low.len() { return Ok(Vec::new()); }
+pub(crate) fn aroon_up_in(high: &[f64], low: &[f64], period: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    if high.len() != low.len() { return workspace.vec(0); }
     aroon_line::<true>(high, period, false, workspace)
 }
 
 /// Aroon Down with an admitted workspace.
-pub(crate) fn aroon_down_in(high: &[f64], low: &[f64], period: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
-    if high.len() != low.len() { return Ok(Vec::new()); }
+pub(crate) fn aroon_down_in(high: &[f64], low: &[f64], period: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    if high.len() != low.len() { return workspace.vec(0); }
     aroon_line::<false>(low, period, false, workspace)
 }
 
@@ -55,21 +55,21 @@ const SHORT_PERIOD: usize = 16;
 
 fn aroon_line<const UP: bool>(
     series: &[f64], period: usize, complete: bool, workspace: &AdmittedWorkspace,
-) -> volas_core::Result<Vec<f64>> {
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     let n = series.len();
-    let reserved = reserve_output(n, workspace)?;
+    let mut out = crate::buf::alloc_filled(workspace, n, f64::NAN)?;
     if period == 0 || period >= n {
-        // SAFETY: `warm == n`, so every slot is initialized.
-        return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
+        return Ok(out);
     }
     if period >= NARROW
         && (n > SHORT_SERIES || period > SHORT_PERIOD)
         && (complete || !missing::any_nan(series))
     {
-        return aroon_blocks::<UP>(series, period, reserved, workspace);
+        aroon_blocks_into::<UP>(series, period, out.as_mut_slice(), workspace)?;
+        return Ok(out);
     }
-    let mut out = aroon_tracker::<UP>(series, period, reserved);
-    if !complete { missing::blank_windows(&mut out, series, period + 1); }
+    aroon_tracker_into::<UP>(series, period, out.as_mut_slice());
+    if !complete { missing::blank_windows(out.as_mut_slice(), series, period + 1); }
     Ok(out)
 }
 
@@ -78,15 +78,14 @@ fn aroon_line<const UP: bool>(
 /// so its extreme is the later of two running extremes — the previous block's
 /// from the window's first bar to the block's end, and this block's up to today.
 /// Both are selected, never branched on, and each bar is read twice.
-fn aroon_blocks<const UP: bool>(
-    series: &[f64], period: usize, mut out: Vec<f64>, workspace: &AdmittedWorkspace,
-) -> volas_core::Result<Vec<f64>> {
+fn aroon_blocks_into<const UP: bool>(
+    series: &[f64], period: usize, out: &mut [f64], workspace: &AdmittedWorkspace,
+) -> volas_core::Result<()> {
     let width = period + 1;
     let factor = 100.0 / period as f64;
     let pf = period as f64;
     // What every clean price takes over from: the extreme of no bar at all.
     let never = if UP { f64::NEG_INFINITY } else { f64::INFINITY };
-    out.resize(period, f64::NAN);
     let mut blocks = series.chunks(width);
     // `period < n`: the first block is a whole window, the only one inside it.
     let mut previous = blocks.next().unwrap_or_default();
@@ -95,11 +94,11 @@ fn aroon_blocks<const UP: bool>(
         at = if takes::<UP>(value, extreme) { j } else { at };
         extreme = further::<UP>(extreme, value);
     }
-    out.push(factor * (pf - (period - at) as f64));
+    out[period] = factor * (pf - (period - at) as f64);
+    let mut write_at = period + 1;
     // `tail[j]`: the extreme of the previous block from its bar `j` to its end, with
     // its row. `tail[width]` is the empty rest of a block: no bar, beaten by any.
-    let live = out.capacity() as u128 * size_of::<f64>() as u128;
-    let mut tail = workspace.alloc_vec(width + 1, live)?;
+    let (mut tail, _tail_owner) = workspace.vec(width + 1)?.into_parts();
     tail.resize(width + 1, (never, 0usize));
     let mut base = 0usize;
     for block in blocks {
@@ -111,29 +110,29 @@ fn aroon_blocks<const UP: bool>(
         }
         base += width;
         let (mut at, mut extreme) = (0usize, never);
-        out.extend(block.iter().zip(&tail[1..]).enumerate().map(|(j, (&value, &(before, before_at)))| {
+        for (j, (&value, &(before, before_at))) in block.iter().zip(&tail[1..]).enumerate() {
             let today = base + j;
             at = if takes::<UP>(value, extreme) { today } else { at };
             extreme = further::<UP>(extreme, value);
             // The later of two equal extremes is this block's.
             let row = if takes::<UP>(extreme, before) { at } else { before_at };
-            factor * (pf - (today - row) as f64)
-        }));
+            out[write_at] = factor * (pf - (today - row) as f64);
+            write_at += 1;
+        }
         previous = block;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// TA-Lib's tracker, for narrow windows and for prices that hold a missing bar:
 /// keep the extreme while it is inside the window, find it again by a rescan
 /// once it has left. An incoming bar updates both the value and its position
 /// only when it takes over; no independent minimum or maximum is needed.
-fn aroon_tracker<const UP: bool>(series: &[f64], period: usize, reserved: Vec<f64>) -> Vec<f64> {
+fn aroon_tracker_into<const UP: bool>(series: &[f64], period: usize, out: &mut [f64]) {
     let factor = 100.0 / period as f64;
-    let mut out = crate::buf::OutBuf::from_reserved(reserved, series.len(), period);
-    let values = out.writable(period..series.len());
+    let values = &mut out[period..series.len()];
     let (mut at, mut extreme) = aroon_rescan::<UP>(&series[..=period]);
-    values[0].write(factor * at as f64);
+    values[0] = factor * at as f64;
     for (offset, (slot, &value)) in values[1..].iter_mut().zip(&series[period + 1..]).enumerate() {
         let trailing = offset + 1;
         let today = trailing + period;
@@ -144,10 +143,8 @@ fn aroon_tracker<const UP: bool>(series: &[f64], period: usize, reserved: Vec<f6
             let (found, value) = aroon_rescan::<UP>(&series[trailing..=today]);
             (at, extreme) = (trailing + found, value);
         }
-        slot.write(factor * (at - trailing) as f64);
+        *slot = factor * (at - trailing) as f64;
     }
-    // SAFETY: every slot in `period..series.len()` was written above.
-    unsafe { out.finish() }
 }
 
 /// The latest position of the extreme in `window`, and its value: the scan
@@ -180,7 +177,7 @@ fn aroonosc_core(
         return Ok(Vec::new());
     }
     let n = high.len();
-    let reserved = reserve_output(n, workspace)?;
+    let (reserved, _reserved_owner) = reserve_output(n, workspace)?;
     if period == 0 || period >= n {
         // SAFETY: `warm == n`, so every slot is initialized.
         return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });

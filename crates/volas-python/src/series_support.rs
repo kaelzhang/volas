@@ -256,10 +256,13 @@ impl Rhs {
 fn array_operand_in(
     s: &Series, other: &Bound<'_, PyAny>, scope: &mut volas_core::BudgetScope<'_>,
 ) -> PyResult<Option<Column>> {
-    if !crate::array_like::is_array(other)? {
+    if !crate::array_detect::is_array(other)? {
         return Ok(None);
     }
-    let values = scope.transient(|budget| pyany_to_column_named_in(other, None, None, budget))?;
+    let values = {
+        let mut budget = scope.scope();
+        pyany_to_column_named_in(other, None, None, &mut budget)?
+    };
     scope.charge_persistent(values.len(), values.allocated_bytes(), "Series array operand")
         .map_err(pyerr)?;
     if values.len() != s.len() {
@@ -391,8 +394,12 @@ pub(crate) fn compare_datetime_text(
                 .map_err(pyerr)
         }
         volas_core::datetime::TextInstantCmp::Const(value) => {
-            budget.check_transient(col.len(), col.len() as u128, "comparison result").map_err(pyerr)?;
-            let values = volas_core::repeat_rows(value, col.len(), "comparison result").map_err(pyerr)?;
+            let _guard = budget.workspace("comparison result").reserve(col.len(), col.len() as u128).map_err(pyerr)?;
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(col.len())
+                .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "comparison result")))?;
+            values.resize(col.len(), value);
             Column::bool_with(values, col.validity().clone()).map_err(pyerr)
         }
     }
@@ -442,18 +449,21 @@ impl BoolMask {
         const ROLE: &str = "boolean selection";
         if !writing {
             if let Self::Column { data, scratch } = self {
-                return budget.transient(|scope| {
-                    scope.charge_persistent(data.len(), *scratch, ROLE)?;
-                    data.true_positions(scope)
-                }).map_err(pyerr);
+                let mut scope = budget.scope();
+                scope.charge_persistent(data.len(), *scratch, ROLE).map_err(pyerr)?;
+                return data.true_positions(&mut scope).map_err(pyerr);
             }
         }
         let bits = self.write_values()?;
         let scratch = self.scratch_bytes();
         let hits = bits.iter().filter(|&&bit| bit).count();
-        budget.check_transient(hits, hits as u128 * size_of::<usize>() as u128 + scratch, ROLE)
+        let _guard = budget.workspace(ROLE)
+            .reserve(hits, hits as u128 * size_of::<usize>() as u128 + scratch)
             .map_err(pyerr)?;
-        let mut positions = volas_core::reserve_rows(hits, ROLE).map_err(pyerr)?;
+        let mut positions = Vec::new();
+        positions
+            .try_reserve_exact(hits)
+            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, ROLE)))?;
         positions.extend(
             bits.iter()
                 .enumerate()
@@ -474,7 +484,7 @@ pub(crate) fn bool_mask_key<'a>(
     if key.is_instance_of::<PyString>() || key.is_instance_of::<PySlice>() {
         return Ok(None);
     }
-    if let Some(r) = crate::array_like::rank(key)? {
+    if let Some(r) = crate::array_detect::rank(key)? {
         if r >= 2 {
             return Err(crate::errors::type_err(format!(
                 "a {r}-D {} is not a one-dimensional selector",
@@ -485,7 +495,10 @@ pub(crate) fn bool_mask_key<'a>(
     if let Some(s) = borrowed::<PySeries>(key)? {
         return Ok(match s.inner.data().view() {
             ColumnView::Bool(..) => {
-                budget.transient(|scope| require_aligned(labels(scope)?.as_ref(), s.inner.index()))?;
+                {
+                    let mut scope = budget.scope();
+                    require_aligned(labels(&mut scope)?.as_ref(), s.inner.index())?;
+                }
                 Some(BoolMask::Column { data: s.inner.data().clone(), scratch: 0 })
             }
             _ => None,
@@ -498,7 +511,8 @@ pub(crate) fn bool_mask_key<'a>(
         }
         use numpy::PyUntypedArrayMethods;
         let len = key.cast::<numpy::PyArray1<bool>>()?.len();
-        budget.check_transient(len, len as u128 * size_of::<bool>() as u128, "NumPy values")
+        let _guard = budget.workspace("NumPy values")
+            .reserve(len, len as u128 * size_of::<bool>() as u128)
             .map_err(pyerr)?;
         return Ok(crate::numpy_input::numpy_bools(key)?.map(BoolMask::Plain));
     }
@@ -614,7 +628,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 "fill must be {expected}, not {name}"
             ))))
         };
-        if crate::array_like::is_array(value)? {
+        if crate::array_detect::is_array(value)? {
             return Err(invalid()?);
         }
         let kind = if scalar.is_text() {

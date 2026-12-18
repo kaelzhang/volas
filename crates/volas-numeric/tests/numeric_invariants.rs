@@ -261,8 +261,8 @@ fn quotient_sum_checks_budget_before_cloning_expansion_ratio() {
     let tiny = SpillBudget::new(1);
     let mut q = QuotientSum::default();
     assert!(q.try_add_weighted_expansion_ratio_in(&num, &den, Wide::of(1.0), &tiny).is_err());
-    assert_eq!(tiny.live_bytes(), 0);
-    assert_eq!(tiny.peak_bytes(), 0);
+    assert_eq!(tiny.report().live_bytes, 0);
+    assert_eq!(tiny.report().peak_bytes, 0);
 }
 
 #[test]

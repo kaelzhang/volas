@@ -1,4 +1,4 @@
-use crate::column_kernel::gain_loss::GainLossCodec;
+use crate::resume::gain_loss::GainLossCodec;
 use crate::indicators as prod;
 use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, workspace};
 use crate::raw::indicators::test_support::{budget, col, prop_options, values};

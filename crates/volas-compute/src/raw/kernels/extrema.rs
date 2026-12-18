@@ -81,13 +81,13 @@ fn van_herk_in(
     reduce: impl Fn(f64, f64) -> f64,
     ident: f64,
     workspace: &volas_core::materialization::AdmittedWorkspace,
-    live: u128,
+    _live: u128,
 ) -> volas_core::Result<()> {
     let n = src.len();
     if period == 0 || period > n {
         return Ok(());
     }
-    let mut suffix = workspace.alloc_vec(period, live)?;
+    let (mut suffix, _suffix_owner) = workspace.vec(period)?.into_parts();
     suffix.resize(period, ident);
     let mut previous = &src[..period];
     let first = previous.iter().copied().fold(ident, &reduce);
@@ -126,22 +126,18 @@ pub(crate) fn rolling_max_min_in(
     low: &[f64],
     period: usize,
     workspace: &volas_core::materialization::AdmittedWorkspace,
-    live: u128,
+    _live: u128,
 ) -> volas_core::Result<(Vec<f64>, Vec<f64>)> {
     let n = high.len();
     if n != low.len() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let mut hh = workspace.alloc_vec(n, live)?;
-    let hh_live = live.saturating_add(hh.capacity() as u128 * size_of::<f64>() as u128);
-    let mut ll = workspace.alloc_vec(n, hh_live)?;
-    hh.resize(n, f64::NAN);
-    ll.resize(n, f64::NAN);
+    let (mut hh, _hh_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let (mut ll, _ll_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
     if period == 0 || period > n {
         return Ok((hh, ll));
     }
-    let both_live = hh_live.saturating_add(ll.capacity() as u128 * size_of::<f64>() as u128);
-    let mut suffix = workspace.alloc_vec(period, both_live)?;
+    let (mut suffix, _suffix_owner) = workspace.vec(period)?.into_parts();
     suffix.resize(period, (f64::NEG_INFINITY, f64::INFINITY));
     rolling_max_min_into(high, low, period, &mut hh, &mut ll, &mut suffix);
     Ok((hh, ll))
@@ -223,15 +219,13 @@ fn rolling_extremum_in(
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
-    let mut result = workspace.alloc_vec(n, 0)?;
-    result.resize(n, f64::NAN);
+    let (mut result, _result_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
     if period == 0 || period > n {
         return Ok(result);
     }
-    let live = result.capacity() as u128 * std::mem::size_of::<f64>() as u128;
     let src = data;
     let dst = &mut result;
-    van_herk_in(src, period, dst, reduce, ident, workspace, live)?;
+    van_herk_in(src, period, dst, reduce, ident, workspace, 0)?;
     missing::blank_windows(dst, src, period);
     Ok(result)
 }
@@ -257,16 +251,10 @@ pub(crate) fn rolling_max_in(
 /// Length of the trailing run of equal finite values, capped at the window.
 #[inline(always)]
 pub(crate) fn flat_run_length(data: &[f64], row: usize, previous: usize, period: usize) -> usize {
-    #[cfg(all(test, volas_test_work))]
-    volas_numeric::exact::work::count_statistic_work(1);
     let value = data[row];
     if !value.is_finite() {
         0
-    } else if previous != 0 && row > 0 && {
-        #[cfg(all(test, volas_test_work))]
-        volas_numeric::exact::work::count_statistic_work(1);
-        value.to_bits() == data[row - 1].to_bits()
-    } {
+    } else if previous != 0 && row > 0 && value.to_bits() == data[row - 1].to_bits() {
         previous.saturating_add(1).min(period)
     } else {
         1

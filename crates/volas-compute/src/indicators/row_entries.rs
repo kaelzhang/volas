@@ -99,7 +99,7 @@ macro_rules! momentum {
             data: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
         ) -> Result<Column> {
             let kernel = IndicatorKernel::LaggedMomentum { period, metric: Momentum::$metric };
-            IndicatorCodec::new(kernel, options)?.column(&[data], 0, budget)
+            IndicatorCodec::new(kernel, options)?.column(&[data], PhysicalRow(0), budget)
         }
     };
 }
@@ -120,7 +120,7 @@ pub fn change(
 pub fn tr(
     high: &Column, low: &Column, close: &Column, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    IndicatorCodec::new(IndicatorKernel::TrueRange, options)?.column(&[high, low, close], 0, budget)
+    IndicatorCodec::new(IndicatorKernel::TrueRange, options)?.column(&[high, low, close], PhysicalRow(0), budget)
 }
 
 pub fn cdp(
@@ -164,7 +164,7 @@ pub fn generic_ma(
     validate_period(period)?;
     let stage = raw::MaStage::new(period, matype)
         .ok_or_else(|| VolasError::Value("unknown moving average type".into()))?;
-    IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), options)?.column(&[data], origin, budget)
+    IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), options)?.column(&[data], PhysicalRow(origin), budget)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -188,18 +188,12 @@ pub fn ichimoku(
         IchimokuLine::Kijun => midprice(high, low, kijun, origin, options, budget),
         IchimokuLine::Chikou => pointwise([close], origin, options, budget, |[close]| close),
         IchimokuLine::SenkouA | IchimokuLine::SenkouB => {
-            let (period, lines, suffix_period) = match line {
-                IchimokuLine::SenkouA => (tenkan.max(kijun), 4, kijun),
-                _ => (senkou_b, 2, senkou_b),
+            let period = match line {
+                IchimokuLine::SenkouA => tenkan.max(kijun),
+                _ => senkou_b,
             };
             let lookback = warmup(period).saturating_add(kijun);
             batch::evaluate_with_support([high, low], lookback, [&[(kijun, lookback)]; 2], origin, options, budget, |[high, low], workspace| {
-                let suffix = if suffix_period <= high.len() {
-                    suffix_period as u128 * size_of::<(f64, f64)>() as u128
-                } else {
-                    0
-                };
-                workspace.check(high.len(), crate::raw::KernelWorkset::values(high.len()).peak_bytes * lines + suffix)?;
                 // These two lines do not use the close.
                 raw::ichimoku_with_workspace(high, low, high, tenkan, kijun, senkou_b, line, false, &workspace)
             })
@@ -284,7 +278,7 @@ fn kdj(
     line: KdjLine, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     let kernel = IndicatorKernel::Kdj { period_rsv, period_k, period_d, init, line };
-    IndicatorCodec::new(kernel, options)?.column(&inputs, 0, budget)
+    IndicatorCodec::new(kernel, options)?.column(&inputs, PhysicalRow(0), budget)
 }
 
 /// Compare consecutive observations (or positions under `Clock::Positions`) and apply
@@ -301,7 +295,7 @@ pub fn increase_from(
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     let kernel = IndicatorKernel::Increase { repeat, direction };
-    IndicatorCodec::new(kernel, options)?.column(&[data], origin, budget)
+    IndicatorCodec::new(kernel, options)?.column(&[data], PhysicalRow(origin), budget)
 }
 
 /// Apply Kleene AND to the last `period` truth values of a numeric or boolean column.
@@ -314,7 +308,7 @@ pub fn repeat(
     let scope = budget.scope();
     let workspace = scope.workspace("repeat output");
     let mut values = workspace.vec(rows)?;
-    let mut validity = crate::column_kernel::AdmittedValidity::new(rows, &workspace)?;
+    let mut validity = crate::buf::AdmittedValidity::new(rows, &workspace)?;
 
     let (mut observed, mut last_false, mut last_unknown) = (0usize, None, None);
     for row in 0..rows {
@@ -329,7 +323,7 @@ pub fn repeat(
         validity.push(out.is_some());
     }
     let validity = validity.finish(&workspace)?;
-    let result = crate::column_kernel::bool_column_from_admitted(values, validity, &workspace)?;
+    let result = crate::buf::bool_column_from_admitted(values, validity, &workspace)?;
     scope.commit();
     Ok(result)
 }

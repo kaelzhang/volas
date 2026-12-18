@@ -570,7 +570,6 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
 }
 
 /// Enumerable canonical outputs, including Compute's candle pattern registry.
-#[doc(hidden)]
 pub fn canonical_outputs() -> impl Iterator<Item = (&'static str, Option<&'static str>)> {
     const GROUPS: &[(&[&str], &[Option<&str>])] = command_outputs!(output_groups, name, sub);
     GROUPS.iter().flat_map(|(names, outputs)| {

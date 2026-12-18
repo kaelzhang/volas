@@ -28,18 +28,7 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let groups = RowGroups::single(positions, bars.height()).map_err(|(_, e)| e)?;
-        let offsets = positions
-            .first()
-            .zip(positions.last())
-            .map(|(&first, &last)| [first, last + 1]);
-        let current = FrameFold::new_with_offsets(
-            bars,
-            groups,
-            offsets.as_ref().map(|o| o.as_slice()),
-            spec,
-            None,
-            budget,
-        )?;
+        let current = FrameFold::new(bars, groups, spec, None, budget)?;
         Ok(Self {
             bars,
             positions,
@@ -48,8 +37,10 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         })
     }
 
-    pub(crate) fn estimated_bytes(&self) -> u128 {
-        self.current.estimated_bytes()
+    pub(crate) fn output_bytes(&self, spec: &AggSpec) -> u128 {
+        self.current
+            .output_bytes()
+            .saturating_add(CheckpointFold::seed_bytes(self.bars, self.positions, spec))
     }
 
     pub(crate) fn execute(
@@ -59,9 +50,17 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         check_i64: Option<&mut CheckI64<'_>>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<RunningAggregate, FrameFoldError> {
-        let index = self.index.execute(self.bars.index().name(), tz, budget)?;
-        let current = self.current.execute(index, budget, check_i64)?;
-        let checkpoint = CheckpointFold::seed(self.bars, self.positions, spec, budget)?;
+        let mut scope = budget.scope();
+        scope.admit_peak_and_commit(
+            self.bars.width(),
+            self.output_bytes(spec),
+            0,
+            crate::fold_plan::ROLE,
+        )?;
+        let index = self.index.execute(self.bars.index().name(), tz, &mut scope)?;
+        let current = self.current.execute(index, &mut scope, check_i64)?;
+        let checkpoint = CheckpointFold::seed(self.bars, self.positions, spec, &mut scope)?;
+        scope.commit();
         Ok(RunningAggregate { current, checkpoint })
     }
 }
@@ -86,7 +85,7 @@ impl RunningAggregate {
         check_i64: Option<&mut CheckI64<'_>>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, FrameFoldError> {
-        let key = [period_key(bars, tf, tz)?];
+        let key = [period_key(bars, tf, tz)?.0];
         let mut scope = budget.scope();
         let positions = row_positions(bars.height(), &mut scope)?;
         let plan = RunningAggregatePlan::new(bars, positions.as_slice(), &key, spec, &mut scope)?;

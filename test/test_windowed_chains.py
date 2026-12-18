@@ -58,7 +58,6 @@ def test_declared_chain_events(d, tf, gaps):
         if i % 11 == 0:
             w.iat[1, 0] = 0.; u.iat[len(u)-2, 0] = 0.
             equal(w[d], u.exec(d, dtype='float64')[-3:])
-    assert w._physical_height < 2 * (3 + __import__('volas').directive_lookback(d))
 
 
 @pytest.mark.parametrize('command', CATCHUP_COMMANDS)
@@ -157,7 +156,6 @@ def test_clean_windowed_finite_mavp_restarts_dormant_stages_after_compaction(mat
     assert w.ready
     state = w.__reduce__()[1][0]
     assert state['version'] == 9 and isinstance(state['continuation'], bytes)
-    assert w._physical_height < pos
 
 
 def test_sliced_weighted_psychological_line_keeps_its_observation_history():

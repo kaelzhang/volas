@@ -1,14 +1,69 @@
 //! Window positions and present-row counts for native column kernels.
 
-use std::collections::HashMap;
-
 use volas_core::{NanPolicy, Scalar};
 use volas_core::column::reduce::reduction_special;
+use volas_core::missing::JointCellFact;
 
+use crate::buf::{AdmittedValidity, bool_column_from_admitted, f64_column_from_admitted};
+use crate::missing::{column_facts, ObservationPlan};
+use super::preflight::{gather_output_bytes, nunique_structural_bytes, owner_overhead};
 use super::{
-    AdmittedWorkspace, Column, KernelRow, ReductionOptions, Result,
-    classify_row, distinct_bytes, distinct_capacity,
+    AdmittedWorkspace, Column, KernelRow, ReductionOptions, Result, WindowMetric,
+    classify_row, distinct_buckets,
 };
+
+#[derive(Default)]
+pub(super) struct Samples {
+    pub(super) present: usize,
+    pub(super) gaps: usize,
+    pub(super) nans: usize,
+    positive_infinity: usize,
+    negative_infinity: usize,
+}
+
+impl Samples {
+    pub(super) fn update(&mut self, inputs: &[&Column], rows: &ObservationPlan, row: usize, entering: bool) {
+        self.update_class(column_facts(inputs, row), rows.row(row) != KernelRow::Gap, entering);
+    }
+
+    fn update_class(&mut self, class: JointCellFact, present: bool, entering: bool) {
+        let update = |count: &mut usize| {
+            if entering { *count += 1; } else { *count -= 1; }
+        };
+        if class == JointCellFact::Na {
+            update(&mut self.gaps);
+        } else if present {
+            update(&mut self.present);
+            match class {
+                JointCellFact::Nan => update(&mut self.nans),
+                JointCellFact::PositiveInfinity => update(&mut self.positive_infinity),
+                JointCellFact::NegativeInfinity => update(&mut self.negative_infinity),
+                JointCellFact::MixedInfinity => {
+                    update(&mut self.positive_infinity);
+                    update(&mut self.negative_infinity);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn read(&self, metric: WindowMetric, finite: f64) -> f64 {
+        use WindowMetric::*;
+        if matches!(metric, Rank { .. }) {
+            return finite;
+        }
+        match (self.positive_infinity != 0, self.negative_infinity != 0) {
+            (false, false) => finite,
+            (pos, neg) => match metric {
+                Sum | Mean if pos && neg => f64::NAN,
+                Sum | Mean if pos => f64::INFINITY,
+                Sum | Mean => f64::NEG_INFINITY,
+                Min | Max | Median | Quantile { .. } | Mode | Rank { .. } => finite,
+                _ => f64::NAN,
+            },
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct PresenceRows<P> {
@@ -130,28 +185,45 @@ pub(super) fn distinct_values(source: &Column, window: usize, forward: usize, mi
     options: ReductionOptions, workspace: &AdmittedWorkspace,
 ) -> Result<Column> {
     let rows = source.len();
-    let capacity = distinct_capacity(rows, window);
-    workspace.check(rows, distinct_bytes(capacity))?;
-    let mut counts = HashMap::new();
-    counts.try_reserve(capacity).map_err(|_| volas_core::materialization::reservation_error(capacity, "window rows"))?;
     let observed = |row| classify_row(&[source], row, options.nan_policy) != KernelRow::Gap;
-    let get = |row| (row < rows && observed(row)).then(|| source.get_f64(row));
-    let mut raw_out = workspace.alloc_vec(rows, 0)?;
-    super::super::nunique_into(rows + forward, window, forward, get, &mut raw_out, counts);
-    let actual = column_presence(source, window, forward);
-    let selected = PresenceRows::new(rows, window, forward, observed);
-    let mut validity = crate::column_kernel::AdmittedValidity::new(rows, workspace)?;
-    for (value, (actual, selected)) in raw_out.iter_mut().zip(actual.zip(selected)) {
+    let is_present = |actual: Presence, selected: Presence| {
         // An explicitly ready empty window has a distinct count of zero.
         let empty = selected.count == 0 && minimum == 0 && options.min_count <= 1;
-        let present = (empty || selected.count >= minimum.max(options.min_count))
-            && (options.skipna || actual.count == actual.covered);
+        (empty || selected.count >= minimum.max(options.min_count))
+            && (options.skipna || actual.count == actual.covered)
+    };
+    let mut saw_valid = false;
+    let mut has_interior_null = false;
+    for (actual, selected) in column_presence(source, window, forward)
+        .zip(PresenceRows::new(rows, window, forward, observed))
+    {
+        if is_present(actual, selected) {
+            saw_valid = true;
+        } else if saw_valid {
+            has_interior_null = true;
+            break;
+        }
+    }
+    let preflight = nunique_structural_bytes(rows, window, has_interior_null, owner_overhead());
+    if preflight > 0 {
+        drop(workspace.reserve(rows, preflight)?);
+    }
+    let buckets = distinct_buckets(rows, window);
+    let mut counts = super::super::DistinctCounts::new(buckets, workspace)?;
+    let get = |row| (row < rows && observed(row)).then(|| source.get_f64(row));
+    let mut out = workspace.vec::<i64>(rows)?;
+    super::super::nunique_into(rows + forward, window, forward, get, &mut out, &mut counts, workspace)?;
+    drop(counts);
+    let actual = column_presence(source, window, forward);
+    let selected = PresenceRows::new(rows, window, forward, observed);
+    let mut validity = AdmittedValidity::new(rows, workspace)?;
+    for (value, (actual, selected)) in out.as_mut_slice().iter_mut().zip(actual.zip(selected)) {
+        let present = is_present(actual, selected);
         if !present {
             *value = 0;
         }
         validity.push(present);
     }
-    let out = workspace.adopt_vec(raw_out)?;
     let validity = validity.finish(workspace)?;
     let buffer = volas_core::Buffer::from_admitted(out, workspace)?;
     Column::from_i64_buffer(buffer, validity)
@@ -164,7 +236,20 @@ pub(super) fn optional_gather_in_workspace(
 ) -> Result<Column> {
     use volas_core::{Buffer, DType, StrBuffer};
     let len = positions.len();
-    let mut valid = crate::column_kernel::AdmittedValidity::new(len, workspace)?;
+    let mut saw_valid = false;
+    let has_interior_null = positions.clone().any(|pos| {
+        if pos.is_some_and(|i| source.is_valid(i)) {
+            saw_valid = true;
+            false
+        } else {
+            saw_valid
+        }
+    });
+    let preflight = gather_output_bytes(source, has_interior_null, owner_overhead());
+    if preflight > 0 {
+        drop(workspace.reserve(len, preflight)?);
+    }
+    let mut valid = AdmittedValidity::new(len, workspace)?;
     match source.dtype() {
         DType::F64 => {
             let mut values = workspace.vec::<f64>(len)?;
@@ -178,7 +263,7 @@ pub(super) fn optional_gather_in_workspace(
                 }
             }
             let validity = valid.finish(workspace)?;
-            crate::column_kernel::f64_column_from_admitted(values, validity, workspace)
+            f64_column_from_admitted(values, validity, workspace)
         }
         DType::F32 => {
             let mut values = workspace.vec::<f32>(len)?;
@@ -244,7 +329,7 @@ pub(super) fn optional_gather_in_workspace(
                 }
             }
             let validity = valid.finish(workspace)?;
-            crate::column_kernel::bool_column_from_admitted(values, validity, workspace)
+            bool_column_from_admitted(values, validity, workspace)
         }
         DType::Datetime => {
             let src = source.as_datetime().expect("Datetime column");

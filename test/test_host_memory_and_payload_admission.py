@@ -39,10 +39,11 @@ def run(fn):
 
 
 def _rss_bytes(pid: int) -> int:
-    out = subprocess.run(
-        ["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True
-    ).stdout.split()
-    return int(out[0]) * 1024 if out else 0
+    out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True)
+    text = out.strip()
+    if not text.isdigit():
+        raise RuntimeError(f"unexpected ps output: {out!r}")
+    return int(text) * 1024
 
 
 def _run_guarded(body: str, *, rss_limit_mib: int = 512, timeout: float = 60.0) -> tuple[str, int]:
@@ -58,7 +59,25 @@ def _run_guarded(body: str, *, rss_limit_mib: int = 512, timeout: float = 60.0) 
     deadline = time.monotonic() + timeout
     peak = 0
     while child.poll() is None:
-        peak = max(peak, _rss_bytes(child.pid))
+        try:
+            rss = _rss_bytes(child.pid)
+        except (subprocess.CalledProcessError, RuntimeError) as exc:
+            if child.poll() is not None:
+                break
+            child.kill()
+            child.communicate(timeout=5)
+            pytest.fail(
+                f"cannot measure child RSS (ps unavailable: {exc}): "
+                "refusing to run an unbounded admission probe"
+            )
+        except OSError as exc:
+            child.kill()
+            child.communicate(timeout=5)
+            pytest.fail(
+                f"cannot measure child RSS (ps unavailable: {exc}): "
+                "refusing to run an unbounded admission probe"
+            )
+        peak = max(peak, rss)
         if peak > limit or time.monotonic() > deadline:
             child.kill()
             child.communicate()

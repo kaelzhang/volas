@@ -20,12 +20,11 @@ pub mod types;
 pub use bind::{bind_command, bind_dataframe, bind_form, bind_frame, bind_frame_resolved, check_bare, uses_command_shadow};
 pub use exec::{execute, execute_in};
 pub use live::{
-    bind_live_frame, namespace, BoundRejection, BoundedError, ContinuationBytes,
-    ContinuationError, FrameEdit, LiveConflict, LiveFrame, RefreshOutcome, RowSelection,
-    ServiceError,
+    bind_live_frame, namespace, AbsRange, AbsRow, BoundRejection, BoundedError, BoundedLookback,
+    BoundedOptions, ContinuationBytes, ContinuationError, ContinuationIndexKind, DirectiveError,
+    FrameEdit, LiveConflict, LiveFrame, PhysRow, RefreshOutcome, RowSelection, ServiceError,
+    VisRow, VisibleView,
 };
-#[doc(hidden)]
-pub use live::{BoundedLookback, BoundedOptions};
 pub use parser::{canonical_data_name, parse, parse_cst};
 pub use spec::is_bare_command;
 pub use stringify::{stringify, Render};

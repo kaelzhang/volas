@@ -135,7 +135,9 @@ fn owned_basics() {
     assert_eq!(b.as_slice(), &[1.0, 2.0, 3.0]);
     assert_eq!(&*b, &[1.0, 2.0, 3.0]); // Deref
     assert!(Buffer::<f64>::from_vec(vec![]).is_empty());
-    assert_eq!(Buffer::from(vec![1.0]).into_vec(), vec![1.0]); // From + into_vec (no copy)
+    let budget = crate::MemoryBudget::host_default();
+    let ws = budget.workspace("owned_basics");
+    assert_eq!(Buffer::from(vec![1.0]).into_admitted_vec(&ws).unwrap().as_slice(), &[1.0]);
     assert_eq!(format!("{:?}", b), "[1.0, 2.0, 3.0]"); // Debug
     assert_eq!(b, b.clone()); // Clone + PartialEq (Owned)
 }
@@ -171,12 +173,15 @@ fn borrowed_write_materialises_cow() {
 }
 
 #[test]
-fn borrowed_into_vec_copies() {
-    assert_eq!(borrowed(vec![7.0, 8.0]).into_vec(), vec![7.0, 8.0]);
-    // owned-but-shared into_vec clones (try_unwrap fails)
+fn borrowed_into_admitted_vec_copies() {
+    let budget = crate::MemoryBudget::host_default();
+    let ws = budget.workspace("borrowed_copy");
+    assert_eq!(borrowed(vec![7.0, 8.0]).into_admitted_vec(&ws).unwrap().as_slice(), &[7.0, 8.0]);
+    // owned-but-shared into_admitted_vec clones (try_unwrap fails)
     let a = Buffer::from_vec(vec![5.0]);
     let _alias = a.clone();
-    assert_eq!(a.into_vec(), vec![5.0]);
+    assert_eq!(a.into_admitted_vec(&ws).unwrap().as_slice(), &[5.0]);
+    assert_eq!(budget.report().committed_bytes, 0);
 }
 
 // --- the NaN fact: a stale `false` would hide a missing row, so every write

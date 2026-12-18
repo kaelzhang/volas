@@ -203,7 +203,7 @@ fn ht_resume_declines_on_short_state() {
 fn dcperiod_single_row_matches_the_batch_resume_state() {
     use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, workspace};
     use crate::{IndicatorCodec, IndicatorKernel};
-    use crate::{Clock, IndicatorOptions};
+    use crate::IndicatorOptions;
     let kernel = IndicatorKernel::Hilbert { line: HilbertLine::DcPeriod, second: false };
     let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions::default()).unwrap();
     let ws = workspace();
@@ -216,8 +216,7 @@ fn dcperiod_single_row_matches_the_batch_resume_state() {
         assert_eq!(value.to_bits(), out[0].to_bits());
         assert_bits(&next, &expected, "single-row state");
         assert!(resume_one(kernel.clone(), &[&prices], 0, row + 1, &state).is_err());
-        let mut short = [0.0; 1];
-        assert!(codec.advance_scalar_words(&state, &mut short, row, &[Some(prices[row])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
+        assert!(codec.restore(&[0.0], &ws).is_err());
     }
 }
 

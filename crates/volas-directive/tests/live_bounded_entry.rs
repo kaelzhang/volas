@@ -33,7 +33,13 @@ fn bounded_window_keeps_visible_rows_and_exact_refreshed_ma_values() {
     )
     .unwrap();
 
-    assert_eq!(live.logical_range(), (0, 4));
+    assert_eq!(
+        (
+            live.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0),
+            live.visible_view().height(),
+        ),
+        (0, 4)
+    );
     assert!(live.is_computed("ma:3"));
     assert!(!live.has_stale_computed());
 
@@ -58,7 +64,9 @@ fn bounded_window_keeps_visible_rows_and_exact_refreshed_ma_values() {
     assert!(!live.has_stale_computed());
     assert!(live.is_warmed());
 
-    let (start, len) = live.logical_range();
+    let view = live.visible_view();
+    let len = view.height();
+    let start = view.resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
     assert_eq!(len, 4);
     assert_eq!(
         f64_slice(live.frame(), "close", start, len),
@@ -85,7 +93,9 @@ fn bounded_compacts_initial_frame_past_drop_bound() {
 
     assert!(live.origin() > 0);
     assert!(live.height() < 14);
-    let (start, len) = live.logical_range();
+    let view = live.visible_view();
+    let len = view.height();
+    let start = view.resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
     assert_eq!(len, 4);
     assert_eq!(
         f64_slice(live.frame(), "close", start, len),
@@ -297,13 +307,13 @@ fn evaluated_output_remains_funded_until_presentation_returns() {
             let column = series.data();
             assert_eq!(column.as_f64().unwrap(), &[3.0, 5.0, 9.0, 17.0]);
             assert!(scope.committed() >= before + 4 * 8);
-            scope.check_transient(4, scope.remaining() + 1, "result presentation")
+            scope.workspace("result presentation").reserve(4, scope.remaining() + 1).map(|_| ())
         },
     );
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert_eq!(budget.committed(), before);
     assert_eq!(live.frame().column("close").unwrap().as_f64().unwrap(), &[2.0, 4.0, 8.0, 16.0]);
-    let len = live.with_series(
+    let (len, _) = live.with_series(
         "close+1", Some(Default::default()), &mut budget,
         map_err,
         |series, _| {
@@ -327,7 +337,13 @@ fn hidden_history_cast_refusal_preserves_the_memory_diagnostic_and_rows() {
     )
     .unwrap();
     let original = live.frame().column("close").unwrap().storage_identity();
-    assert_eq!(live.logical_range(), (128, 2));
+    assert_eq!(
+        (
+            live.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0),
+            live.visible_view().height(),
+        ),
+        (128, 2)
+    );
     let mut tiny = MemoryBudget::with_cap(Some(1));
     let result = live.assign_column("close", Column::f32(vec![2.0, 3.0]), &mut tiny);
     assert!(matches!(&result, Err(ServiceError::Core(VolasError::Memory(_)))), "{result:?}");

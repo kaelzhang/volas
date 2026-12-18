@@ -137,7 +137,7 @@ fn sma_seeded_in(
     step: Seeded,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
-    let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN)?;
     if period == 0 {
         return Ok(out);
     }
@@ -192,18 +192,18 @@ pub(crate) fn ema_step(period: usize) -> Seeded {
 }
 
 #[inline]
-pub(crate) fn ema_diff_seeded_in(
+pub(crate) fn ema_diff_seeded_admitted(
     data: &[f64],
     fast: usize,
     slow: usize,
     workspace: &volas_core::materialization::AdmittedWorkspace,
-) -> volas_core::Result<Vec<f64>> {
-    let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
-    ema_diff_into::<false>(data, fast, slow, &mut out);
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    let mut out = crate::buf::alloc_filled(workspace, data.len(), f64::NAN)?;
+    ema_diff_into::<false>(data, fast, slow, out.as_mut_slice());
     // an overflow stays in an EMA for good: the last difference tells it
-    if !out.last().is_none_or(|v| v.is_finite()) {
-        out.fill(f64::NAN);
-        ema_diff_tested_into(data, fast, slow, &mut out);
+    if !out.as_slice().last().is_none_or(|v| v.is_finite()) {
+        out.as_mut_slice().fill(f64::NAN);
+        ema_diff_tested_into(data, fast, slow, out.as_mut_slice());
     }
     Ok(out)
 }
@@ -477,11 +477,10 @@ pub(crate) fn ema_cascade_in<const S: usize>(
     data: &[f64],
     period: usize,
     workspace: &volas_core::materialization::AdmittedWorkspace,
-    resident: u128,
+    _resident: u128,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
-    let mut out = workspace.alloc_vec(n, resident)?;
-    out.resize(n, f64::NAN);
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
     let k = smoothing::ema_k(period);
     let step = |prev: f64, x: f64| smoothing::ema(prev, x, k);
     let Some((lookback, mut e)) = cascade_warmup_f64::<S>(data, period, false, step) else {
@@ -501,11 +500,10 @@ pub(crate) fn ewma_with_init_in(
     period: usize,
     init: f64,
     workspace: &volas_core::materialization::AdmittedWorkspace,
-    resident: u128,
+    _resident: u128,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
-    let mut result = workspace.alloc_vec(n, resident)?;
-    result.resize(n, f64::NAN);
+    let (mut result, _result_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
     if data.is_empty() || period == 0 {
         return Ok(result); // a zero period has no weight
     }

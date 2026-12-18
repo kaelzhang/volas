@@ -148,61 +148,13 @@ impl Default for SortOptions {
 }
 
 use crate::missing::float_key;
-
-/// A dtype-preserving binary arithmetic op for [`Column::binary`] (pandas
-/// `+ - *`). True division is always float, so it is [`Column::div`], not here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BinOp {
-    /// Addition.
-    Add,
-    /// Subtraction.
-    Sub,
-    /// Multiplication.
-    Mul,
-}
-
-/// A three-valued logical op for [`Column::logical`] (pandas `&` / `|` / `^` on
-/// bool columns, Kleene semantics).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BoolOp {
-    /// Logical AND (a present `false` short-circuits to `false`).
-    And,
-    /// Logical OR (a present `true` short-circuits to `true`).
-    Or,
-    /// Logical XOR (missing if either operand is missing).
-    Xor,
-}
-
-/// An element-wise comparison op for [`Column::compare`] (pandas `== != < <= > >=`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CmpOp { Eq, Ne, Lt, Le, Gt, Ge }
-
-impl CmpOp {
-    /// IEEE comparison of valid inputs. Only `!=` holds when their order is undefined.
-    #[inline]
-    fn matches_optional(self, o: Option<Ordering>) -> bool { o.map_or(self == CmpOp::Ne, |o| self.matches(o)) }
-
-    /// Whether `ordering` (the result of comparing two **present** values)
-    /// satisfies this op.
-    pub fn matches(self, o: Ordering) -> bool {
-        match self {
-            CmpOp::Eq => o == Ordering::Equal,
-            CmpOp::Ne => o != Ordering::Equal,
-            CmpOp::Lt => o == Ordering::Less,
-            CmpOp::Le => o != Ordering::Greater,
-            CmpOp::Gt => o == Ordering::Greater,
-            CmpOp::Ge => o != Ordering::Less,
-        }
-    }
-}
+pub use crate::ops::{ArithOp, BinOp, BoolOp, ClipBound, CmpOp, UnaryOp};
 
 mod view;
 pub use view::ColumnView;
 mod build;
 mod cast;
 pub use cast::{explicit_infinity, CastTarget, DatetimeParseErrors};
-mod text_price;
-pub use text_price::{text_cast_price, TextCastCell, TextCastPrice};
 #[doc(hidden)]
 pub mod fold;
 pub use fold::CombineOp;
@@ -228,7 +180,7 @@ pub use order::DuplicateKeep;
 pub mod reduce;
 pub mod selection;
 mod transform;
-pub use transform::{neg_numeric, ClipBound};
+pub use transform::neg_numeric;
 mod admitted;
 pub use admitted::Operand;
 mod replace;
@@ -411,7 +363,7 @@ impl Column {
 
     #[doc(hidden)]
     pub fn isnan_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
-        self.admitted(ColumnOp::IsIn, budget, |col| {
+        self.admitted(budget, |col| {
             Ok(Column::bool(stats::collect_rows(
                 (0..col.len()).map(|row| col.valid_float_at(row).is_some_and(f64::is_nan)),
             )?))
@@ -420,7 +372,7 @@ impl Column {
 
     #[doc(hidden)]
     pub fn isfinite_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
-        self.admitted(ColumnOp::IsIn, budget, |col| {
+        self.admitted(budget, |col| {
             Ok(Column::bool(stats::collect_rows(
                 (0..col.len())
                     .map(|row| col.is_valid_in_bounds(row) && col.valid_float_at(row).is_none_or(f64::is_finite)),
@@ -491,9 +443,13 @@ impl Column {
     /// Returns [`VolasError::Memory`] if the mask cannot be admitted or reserved.
     pub fn validity_mask(&self, present: bool) -> Result<Vec<bool>> {
         let validity = &self.validity;
-        let mut out = crate::reserve_rows(self.len(), "column validity mask")?;
-        out.extend((0..self.len()).map(|i| validity.is_valid_in_bounds(i) == present));
-        Ok(out)
+        let budget = MemoryBudget::host_default();
+        let ws = budget.workspace("column validity mask");
+        let mut out = ws.vec::<bool>(self.len())?;
+        for i in 0..self.len() {
+            out.try_push(validity.is_valid_in_bounds(i) == present, &ws)?;
+        }
+        Ok(out.into_parts().0)
     }
 
     /// Read cell `i` of an integer-like column (int / bool / datetime) as its exact
@@ -561,21 +517,17 @@ impl Column {
     /// Returns [`VolasError::PrecisionLoss`] if a valid integer or datetime value cannot be
     /// represented exactly in `f64`, or [`VolasError::Memory`] if allocation fails.
     pub fn to_f64_vec(&self) -> Result<Vec<f64>> {
-        self.admit_f64_copy()?;
         self.export_f64(0..self.len(), None, export::CollectF64)?
-    }
-
-    /// Admit a row-sized float64 copy of this column against the host.
-    fn admit_f64_copy(&self) -> Result<()> {
-        crate::admit_bytes(self.len(), (self.len() as u128).saturating_mul(8), "float64 values")
     }
 
     fn project_f64_vec(&self) -> Result<Vec<f64>> {
         match &self.data {
             ColumnValues::F64(v) if !self.validity.has_nulls() => {
-                let mut out = crate::reserve_rows(v.len(), "float64 values")?;
-                out.extend_from_slice(v);
-                Ok(out)
+                let budget = MemoryBudget::host_default();
+                let ws = budget.workspace("float64 values");
+                let mut out = ws.vec::<f64>(v.len())?;
+                out.try_extend_from_slice(v, &ws)?;
+                Ok(out.into_parts().0)
             }
             _ => self.project_f64(0..self.len(), export::CollectF64),
         }
@@ -589,7 +541,6 @@ impl Column {
     /// int32 / bool / float inputs always fit; missing cells read as `NaN`.
     #[doc(hidden)]
     pub fn to_f64_domain(&self, op: &str) -> Result<Vec<f64>> {
-        self.admit_f64_copy()?;
         self.check_f64_domain(op)?;
         self.project_f64_vec()
     }
@@ -637,9 +588,11 @@ impl Column {
     fn as_i64_vec(&self) -> Result<Vec<i64>> {
         match &self.data {
             ColumnValues::I64(v) => {
-                let mut out = crate::reserve_rows(v.len(), "column values")?;
-                out.extend_from_slice(v);
-                Ok(out)
+                let budget = MemoryBudget::host_default();
+                let ws = budget.workspace("column values");
+                let mut out = ws.vec::<i64>(v.len())?;
+                out.try_extend_from_slice(v, &ws)?;
+                Ok(out.into_parts().0)
             }
             _ => {
                 let floats = self.project_f64_vec()?;
@@ -659,9 +612,11 @@ impl Column {
     fn as_i32_vec(&self) -> Result<Vec<i32>> {
         match &self.data {
             ColumnValues::I32(v) => {
-                let mut out = crate::reserve_rows(v.len(), "column values")?;
-                out.extend_from_slice(v);
-                Ok(out)
+                let budget = MemoryBudget::host_default();
+                let ws = budget.workspace("column values");
+                let mut out = ws.vec::<i32>(v.len())?;
+                out.try_extend_from_slice(v, &ws)?;
+                Ok(out.into_parts().0)
             }
             ColumnValues::Bool(v) => stats::collect_rows(v.iter().map(|&b| b as i32)),
             _ => {
@@ -696,7 +651,7 @@ mod kernels;
 pub(crate) use kernels::shift_source;
 use kernels::{
     append_validity, binary_kernel, bool_running, clip_value, clip_vec, float_output, group_by,
-    ifloordiv, present, shift_fill, widen_i64,
+    ifloordiv, present, shift_fill,
 };
 pub use kernels::{compare_numeric, kleene};
 
@@ -748,10 +703,32 @@ pub use calendar::{DatetimeField, DatetimeName, DatetimePredicate};
 pub(crate) mod capacity;
 pub use capacity::{na_storage_bytes, sum_column_bytes, ColumnIdentity};
 
-pub mod plan;
-pub use plan::{
-    plan_astype_unbuilt, plan_cast_unbuilt, plan_column_op, AdmittedColumnOps, ArithOp, ColumnOp,
-    ColumnOpAction, ColumnOpPlan, OperandShape, UnaryOp,
-};
+impl crate::missing::CellFact {
+    pub fn of_scalar(value: Scalar) -> Self {
+        match value {
+            Scalar::NA(_) => Self::Na,
+            Scalar::F64(value) => Self::of_f64(Some(value)),
+            Scalar::F32(value) => Self::of_f64(Some(f64::from(value))),
+            _ => Self::Finite,
+        }
+    }
+}
+
+impl Column {
+    pub fn cell_fact(&self, row: usize) -> Result<crate::missing::CellFact> {
+        crate::bounds::check_pos(row, self.len(), "row")?;
+        Ok(self.cell_fact_in_bounds(row))
+    }
+
+    pub(crate) fn cell_fact_in_bounds(&self, row: usize) -> crate::missing::CellFact {
+        if !self.is_valid_in_bounds(row) {
+            crate::missing::CellFact::Na
+        } else {
+            self.valid_float_at(row).map_or(crate::missing::CellFact::Finite, |value| {
+                crate::missing::CellFact::of_f64(Some(value))
+            })
+        }
+    }
+}
 
 mod storage;

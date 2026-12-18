@@ -7,23 +7,25 @@
 
 #[doc(hidden)]
 pub mod bounds;
+pub use bounds::{admit_rows, MAX_ROWS};
 mod buffer;
+mod coords;
+pub use coords::{ColPos, InstantNs, PhysicalRow};
 #[cfg(test)]
 extern crate self as volas_core;
 
 pub mod materialization;
 pub use materialization::{
-    admit_bytes, grow_hashset_in_budget,
-    grow_hashset_with_base, grow_vec_with_base, hashmap_table_bytes, hashset_table_bytes,
-    hashtable_bytes, repeat_rows, reserve_row_storage, reserve_rows,
-    BudgetScope, MemoryBudget, MemoryReservation,
-    BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
+    AdmittedArc, AdmittedDeque, AdmittedHashMap, AdmittedHashSet, AdmittedString, AdmittedVec,
+    AdmittedWorkspace, AllocationOwner, BudgetScope, MemoryBudget, MemoryReport, MemoryReservation,
 };
 pub mod column;
 pub mod dataframe;
 pub mod datetime;
 mod dtype;
 mod error;
+mod ops;
+pub use ops::{ArithOp, BinOp, BoolOp, ClipBound, CmpOp, RankMethod, UnaryOp};
 mod seeded_hash;
 pub use seeded_hash::{SeededHashBuilder, SeededHashMap, SeededHashSet};
 mod host;
@@ -41,18 +43,13 @@ pub use buffer::{Buffer, Element, Float, NanFact};
 pub use strbuf::{StrBuffer, StrBufferBuilder};
 #[doc(hidden)]
 pub use column::explicit_infinity;
+pub use column::fold::same_fold_value;
 pub use column::{
-    plan_astype_unbuilt, text_cast_price,
-    CastTarget, CellReplacement, ClipBound, DatetimeField, DatetimeName, DatetimeParseErrors,
-    DatetimePredicate, na_storage_bytes, plan_column_op, sum_column_bytes,
-    MembershipInput, MembershipValue,
-    TextCastCell, TextCastPrice,
-    AdmittedColumnOps, ArithOp, BinOp, BoolOp, CmpOp, Column,
-    ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction,
-    ColumnView, CombineOp, FoldPlan, Operand, OperandShape, RowGroups, Scalar,
-    UnaryOp,
+    arith_f64, bitwise_dtype_error, compare_numeric, kleene, neg_numeric, CastTarget, CellKey,
+    CellReplacement, Column, ColumnExport, ColumnIdentity, ColumnView, CombineOp, DatetimeField,
+    DatetimeName, DatetimeParseErrors, DatetimePredicate, FoldPlan, MembershipInput,
+    MembershipValue, Operand, Placement, RowGroups, Scalar, SortOptions,
 };
-pub use column::{arith_f64, bitwise_dtype_error, compare_numeric, kleene, neg_numeric, plan_cast_unbuilt, CellKey, Placement, SortOptions};
 pub use column::reduce::{
     reduce_bool_scalars, reduce_scalars, reduction_special, BoolReduction, NumericFold,
     Reduction, ReductionOptions,
@@ -60,19 +57,14 @@ pub use column::reduce::{
 pub use volas_numeric::QuantileMethod;
 pub use column::selection::Replacement;
 pub use missing::{FloatFacts, FloatNaNMode, NanPolicy};
-pub use stats::RankMethod;
-pub use numeric::{binary_supertype, f16_bits_to_f64, fits, Numeric};
+pub use numeric::{binary_supertype, fits, Numeric};
 pub use validity::{Bitmap, BitmapView, Validity, ValidityBuilder};
-#[doc(hidden)]
-pub use datetime::{TextInstant, TextInstantCmp};
-pub use dataframe::{CellWrite, DataFrame, DuplicateKeep, FrameSlicePlan, SliceMode, StagedCellWrites};
-#[doc(hidden)]
-pub use dataframe::CompactReplacements;
+pub use dataframe::{CellWrite, DataFrame, DuplicateKeep, SliceMode, StagedCellWrites};
 pub use dtype::DType;
-pub use error::{IoFailure, Result, VolasError};
+pub use error::{MemoryFailure, Result, VolasError};
 pub use index::{
-    admit_rows, Index, IndexKind, IntBound, Label, NumericSlice, PeriodGranularity, PeriodRows,
-    RangeLabels, SliceBound, MAX_ROWS,
+    Index, IndexKind, IntBound, Label, NumericSlice, PeriodGranularity, PeriodRows, RangeLabels,
+    SliceBound,
 };
 pub use series::Series;
-pub use tz::{Tz, ZoneRules};
+pub use tz::{read_zone_file, Tz, ZoneReadError, ZoneRules};

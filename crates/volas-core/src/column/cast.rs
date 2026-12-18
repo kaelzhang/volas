@@ -2,24 +2,16 @@
 
 use super::*;
 use crate::{datetime::EpochUnit, FloatNaNMode, Tz};
+pub use crate::datetime::DatetimeParseErrors;
 
-/// How ingestion handles a datetime cell that fails to parse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DatetimeParseErrors {
-    Raise,
-    Coerce,
-}
-
-impl DatetimeParseErrors {
-    fn cell(self, parsed: Result<i64>) -> Result<Option<i64>> {
-        match parsed {
-            Err(VolasError::Value(_) | VolasError::InvalidCastValue(_) | VolasError::PrecisionLoss(_))
-                if self == Self::Coerce =>
-            {
-                Ok(None)
-            }
-            result => result.map(Some),
+fn parse_cell_errors(errors: DatetimeParseErrors, parsed: Result<i64>) -> Result<Option<i64>> {
+    match parsed {
+        Err(VolasError::Value(_) | VolasError::InvalidCastValue(_) | VolasError::PrecisionLoss(_))
+            if errors == DatetimeParseErrors::Coerce =>
+        {
+            Ok(None)
         }
+        result => result.map(Some),
     }
 }
 
@@ -60,15 +52,6 @@ impl CastTarget<'_> {
         }
     }
 
-    /// The storage casting `col` to this target writes, once the cast's dtype rule
-    /// ([`check`](Self::check)) accepted `col`'s dtype — its refusal otherwise: the
-    /// one checked action a column cast, a frame cast and a cast planned before its
-    /// input exists ([`plan_cast_unbuilt`](crate::plan_cast_unbuilt)) share.
-    pub fn action(self, col: &Column) -> Result<ColumnOpAction> {
-        self.check(col.dtype())?;
-        Ok(super::plan::cast_layout(self, col.dtype(), col.len()).for_column(col))
-    }
-
     /// Whether this cast takes a column of `dtype`, decided by the dtype alone — the
     /// rules the cast applies before reading a value ([`DType::check_cast`], the epoch
     /// read of [`DType::check_epoch_cast`]), for a caller to refuse a cast before it
@@ -80,6 +63,33 @@ impl CastTarget<'_> {
             Self::Datetime { .. } | Self::Ingest { .. } if matches!(dtype, DType::Datetime | DType::Utf8) => Ok(()),
             Self::Datetime { .. } => dtype.check_epoch_cast(),
             Self::Ingest { .. } => dtype.check_epoch(EpochConversion::Ingest),
+        }
+    }
+
+    /// Lower-bound output bytes required to cast `column` to `self`, returning
+    /// `0` when the cast shares backing storage zero-copy.
+    pub(crate) fn preflight_bytes(self, column: &Column) -> u128 {
+        let from = column.dtype();
+        let to = self.dtype();
+        if from == to {
+            return 0;
+        }
+        if matches!((self, from), (Self::DType(DType::I64), DType::Datetime)) {
+            return 0;
+        }
+        let rows = column.len() as u128;
+        match to {
+            DType::Utf8 => {
+                let offsets = rows.saturating_add(1).saturating_mul(8);
+                let present = column.len().saturating_sub(column.null_count()) as u128;
+                let min_cell = match from {
+                    DType::Bool => 4,      // "true"
+                    DType::Datetime => 19, // "YYYY-MM-DD HH:MM:SS"
+                    _ => 1,
+                };
+                offsets.saturating_add(present.saturating_mul(min_cell))
+            }
+            dtype => rows.saturating_mul(super::capacity::fixed_elem_bytes(dtype) as u128),
         }
     }
 }
@@ -169,27 +179,36 @@ impl Column {
         self.astype(CastTarget::Datetime { unit })
     }
 
-    fn parse_datetime_cell<'a>(
-        text: &str, format: Option<&'a str>, tz: &Tz, errors: DatetimeParseErrors,
-        parser: &mut Option<datetime::Strptime<'a>>, budget: &MemoryBudget,
+    fn parse_datetime_cell(
+        text: &str, parser: Option<&datetime::Strptime<'_>>, tz: &Tz, errors: DatetimeParseErrors,
+        budget: &MemoryBudget,
     ) -> Result<Option<i64>> {
         if text.trim().is_empty() || datetime::is_nat_text(text) {
             return Ok(None);
         }
-        if let Some(format) = format {
-            if parser.is_none() {
-                *parser = Some(datetime::Strptime::new_in_budget(format, budget)?);
-            }
-            return parser.as_ref().expect("compiled explicit format").parse_in_budget(text, tz, errors, budget);
+        if let Some(parser) = parser {
+            return parser.parse_in_budget(text, tz, errors, budget);
         }
-        errors.cell(datetime::parse_ns_in_tz(text, tz))
+        parse_cell_errors(errors, datetime::parse_ns_in_tz(text, tz))
     }
 
     fn convert_datetime_cells(
         &self, scope: &mut crate::BudgetScope<'_>,
+        role: &'static str,
+        expected_new_missing: bool,
         mut convert: impl FnMut(usize, &MemoryBudget) -> Result<Option<i64>>,
     ) -> Result<Column> {
-        let workspace = scope.workspace("datetime values");
+        let workspace = scope.workspace(role);
+        let peak = super::selection::admitted_peak_bytes(
+            DType::Datetime,
+            self.len(),
+            expected_new_missing,
+            false,
+            0,
+        );
+        if peak > 0 {
+            drop(workspace.reserve(self.len(), peak)?);
+        }
         let mut values = workspace.vec(self.len())?;
         let mut introduced_missing = false;
         for row in 0..self.len() {
@@ -217,15 +236,18 @@ impl Column {
         if dtype == target.dtype() || can_cast_fixed_numeric(dtype, target.dtype()) {
             return self.realize_fixed_cast(target.dtype(), false, budget);
         }
-        let lower = super::plan::cast_layout(target, dtype, self.len()).preflight();
-        budget.check_transient(self.len(), lower.persistent_bytes() + lower.transient_bytes(), target.role())?;
         let mut scope = budget.scope();
         let output = match (target, &self.data) {
             (CastTarget::DType(to), ColumnValues::Str(values)) if to.is_numeric() => {
                 Self::cast_str_to_numeric(values, self.validity(), to, &mut scope)?
             }
             (CastTarget::DType(DType::I64), ColumnValues::Datetime(values)) => {
-                self.admit_storage_in(&mut scope)?;
+                if values.is_borrowed() {
+                    let bytes = (self.len() as u128).saturating_mul(8);
+                    if bytes > 0 {
+                        drop(scope.workspace(target.role()).reserve(self.len(), bytes)?);
+                    }
+                }
                 Column::from_i64_buffer(values.clone(), self.validity.clone())?
             }
             (CastTarget::DType(DType::Utf8), _) => self.cast_utf8_in(&mut scope)?,
@@ -234,23 +256,47 @@ impl Column {
                     CastTarget::Ingest { format, tz, errors, .. } => (format, tz, errors),
                     _ => (None, &Tz::Utc, DatetimeParseErrors::Raise),
                 };
-                let mut parser = None;
-                self.convert_datetime_cells(&mut scope, |row, budget| {
-                    Self::parse_datetime_cell(values.get(row), format, tz, errors, &mut parser, budget)
+                let has_parseable = (0..self.len()).any(|row| {
+                    if !self.is_valid_in_bounds(row) {
+                        return false;
+                    }
+                    let text = values.get(row);
+                    !(text.trim().is_empty() || datetime::is_nat_text(text))
+                });
+                let parser = match format {
+                    Some(fmt) if has_parseable => {
+                        Some(datetime::Strptime::new_in_budget(fmt, &scope.workspace("strptime format tokens"))?)
+                    }
+                    _ => None,
+                };
+                let expected_new_missing = !self.is_empty()
+                    && (errors == DatetimeParseErrors::Coerce
+                        || (0..self.len()).any(|row| {
+                            if !self.is_valid_in_bounds(row) {
+                                return false;
+                            }
+                            let text = values.get(row);
+                            text.trim().is_empty() || datetime::is_nat_text(text)
+                        }));
+                self.convert_datetime_cells(&mut scope, target.role(), expected_new_missing, |row, budget| {
+                    Self::parse_datetime_cell(values.get(row), parser.as_ref(), tz, errors, budget)
                 })?
             }
             (CastTarget::Datetime { unit }, _) => {
-                self.convert_datetime_cells(&mut scope, |row, _| unit.integer_to_ns(self.get_i64(row)).map(Some))?
+                self.convert_datetime_cells(&mut scope, target.role(), false, |row, _| unit.integer_to_ns(self.get_i64(row)).map(Some))?
             }
             (CastTarget::Ingest { unit, errors, nan_to_na, .. }, _) => {
-                self.convert_datetime_cells(&mut scope, |row, _| {
+                let expected_new_missing = !self.is_empty()
+                    && self.dtype().is_float()
+                    && (errors == DatetimeParseErrors::Coerce || nan_to_na == FloatNaNMode::AsNA);
+                self.convert_datetime_cells(&mut scope, target.role(), expected_new_missing, |row, _| {
                     let Some(value) = self.valid_float_at(row) else {
                         return unit.integer_to_ns(self.get_i64(row)).map(Some);
                     };
                     if nan_to_na.is_na(value) {
                         return Ok(None);
                     }
-                    errors.cell(datetime::epoch_float_to_ns(value, unit))
+                    parse_cell_errors(errors, datetime::epoch_float_to_ns(value, unit))
                 })?
             }
             _ => unreachable!("checked cast"),
@@ -296,32 +342,80 @@ impl Column {
     }
 
     fn cast_utf8_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<Column> {
-        let price = self.text_cast_price();
-        let bytes = usize::try_from(price.payload_bytes)
-            .map_err(|_| crate::materialization::capacity_overflow("cast column bytes"))?;
-        let capacity = (super::plan::astype_str_cell_max(self.dtype()) as usize).min(bytes);
-        let needed = super::selection::storage_bytes(DType::Utf8, self.len(), false, price.payload_bytes);
-        scope.check_transient(self.len(), needed, "cast string bytes")?;
+        use std::fmt::Write;
+        struct ByteCounter(usize);
+        impl Write for ByteCounter {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                self.0 = self.0.saturating_add(s.len());
+                Ok(())
+            }
+        }
+        struct AdmittedBytesWriter<'a> {
+            data: &'a mut crate::materialization::AdmittedVec<u8>,
+            ws: &'a crate::materialization::AdmittedWorkspace,
+            err: Option<VolasError>,
+        }
+        impl Write for AdmittedBytesWriter<'_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                if self.err.is_some() {
+                    return Err(std::fmt::Error);
+                }
+                if let Err(err) = self.data.try_extend_from_slice(s.as_bytes(), self.ws) {
+                    self.err = Some(err);
+                    return Err(std::fmt::Error);
+                }
+                Ok(())
+            }
+        }
+        let mut counter = ByteCounter(0);
+        for row in 0..self.len() {
+            if self.is_valid_in_bounds(row) {
+                let _ = match &self.data {
+                    ColumnValues::F64(v) => write!(counter, "{}", v[row]),
+                    ColumnValues::F32(v) => write!(counter, "{}", v[row]),
+                    ColumnValues::I64(v) => write!(counter, "{}", v[row]),
+                    ColumnValues::I32(v) => write!(counter, "{}", v[row]),
+                    ColumnValues::Bool(v) => counter.write_str(if v[row] { "True" } else { "False" }),
+                    ColumnValues::Datetime(v) => datetime::write_ns(&mut counter, v[row]),
+                    ColumnValues::Str(_) => unreachable!("str->str handled earlier"),
+                };
+            }
+        }
         let workspace = scope.workspace("cast string offsets");
-        let mut offsets = workspace.vec(self.len().checked_add(1)
-            .ok_or_else(|| crate::materialization::capacity_overflow("cast string offsets"))?)?;
+        let off_count = self.len().checked_add(1)
+            .ok_or_else(|| crate::materialization::capacity_overflow("cast string offsets"))?;
+        let peak = super::selection::admitted_peak_bytes(
+            DType::Utf8,
+            self.len(),
+            false,
+            false,
+            counter.0 as u128,
+        );
+        drop(workspace.reserve(off_count, peak)?);
+        let mut offsets = workspace.vec(off_count)?;
         offsets.try_push(0, &workspace)?;
         let data_workspace = workspace.with_role("cast string bytes");
-        let mut data = data_workspace.vec(bytes)?;
-        let _scratch_charge = workspace.with_role("cast string cell").reserve(1, capacity as u128)?;
-        let mut scratch = String::new();
-        scratch.try_reserve_exact(capacity)
-            .map_err(|_| crate::materialization::reservation_error(capacity, "cast string cell"))?;
-        self.try_for_each_text_cell(|cell| {
-            scratch.clear();
-            cell.write(&mut scratch);
-            data.try_extend_from_slice(scratch.as_bytes(), &data_workspace)?;
+        let mut data = data_workspace.vec::<u8>(counter.0)?;
+        for row in 0..self.len() {
+            if self.is_valid_in_bounds(row) {
+                let mut writer = AdmittedBytesWriter { data: &mut data, ws: &data_workspace, err: None };
+                let _ = match &self.data {
+                    ColumnValues::F64(v) => write!(writer, "{}", v[row]),
+                    ColumnValues::F32(v) => write!(writer, "{}", v[row]),
+                    ColumnValues::I64(v) => write!(writer, "{}", v[row]),
+                    ColumnValues::I32(v) => write!(writer, "{}", v[row]),
+                    ColumnValues::Bool(v) => writer.write_str(if v[row] { "True" } else { "False" }),
+                    ColumnValues::Datetime(v) => datetime::write_ns(&mut writer, v[row]),
+                    ColumnValues::Str(_) => unreachable!("str->str handled earlier"),
+                };
+                if let Some(err) = writer.err {
+                    return Err(err);
+                }
+            }
             let end = i64::try_from(data.len())
                 .map_err(|_| crate::materialization::capacity_overflow("cast string offsets"))?;
-            offsets.try_push(end, &workspace)
-        })?;
-        drop(scratch);
-        drop(_scratch_charge);
+            offsets.try_push(end, &workspace)?;
+        }
         let strings = StrBuffer::try_from_buffers(
             Buffer::from_admitted(offsets, &workspace)?,
             Buffer::from_admitted(data, &data_workspace)?,
@@ -362,17 +456,10 @@ impl Column {
     }
 
     fn realize_fixed_cast(&self, to: DType, staged: bool, budget: &mut MemoryBudget) -> Result<Column> {
-        let mut scope = budget.scope();
         if self.dtype() == to {
-            if !staged && !scope.is_ephemeral() {
-                self.admit_storage_in(&mut scope)?;
-            }
-            let output = self.clone();
-            scope.commit();
-            return Ok(output);
+            return Ok(self.clone());
         }
-        let needed = super::selection::storage_bytes(to, self.len(), staged && self.has_missing(), 0);
-        scope.check_transient(self.len(), needed, "cast values")?;
+        let mut scope = budget.scope();
         let data = match to {
             DType::F64 => ColumnValues::F64(self.realize_numeric_values(
                 &mut scope, 0.0, ExactTarget::F64, ExactConverted::as_f64,
@@ -405,30 +492,13 @@ impl Column {
         &self, scope: &mut crate::BudgetScope<'_>, missing: T,
         target: ExactTarget, project: impl Fn(ExactConverted) -> T,
     ) -> Result<Buffer<T>> {
-        if scope.is_ephemeral() {
-            let mut values = crate::reserve_rows::<T>(self.len(), "cast values")?;
-            for row in 0..self.len() {
-                let value = if !self.is_valid_in_bounds(row) {
-                    missing
-                } else {
-                    let cell = match &self.data {
-                        ColumnValues::F64(v) => ExactValue::Float(v[row]),
-                        ColumnValues::F32(v) => ExactValue::Float(f64::from(v[row])),
-                        _ => ExactValue::Int(i128::from(self.get_i64(row))),
-                    };
-                    let converted = match (cell, target) {
-                        (ExactValue::Float(value), ExactTarget::Bool) => {
-                            ExactConverted::Bool(crate::numeric::float_to_bool_at(row, value)?)
-                        }
-                        _ => exact_into(cell, target)?,
-                    };
-                    project(converted)
-                };
-                values.push(value);
-            }
-            return Ok(Buffer::from(values));
-        }
         let workspace = scope.workspace("cast values");
+        if !self.is_empty() {
+            let peak = (self.len() as u128)
+                .saturating_mul(std::mem::size_of::<T>() as u128)
+                .saturating_add(Buffer::<T>::VEC_OWNER_BYTES as u128);
+            drop(workspace.reserve(self.len(), peak)?);
+        }
         let mut values = workspace.vec(self.len())?;
         for row in 0..self.len() {
             let value = if !self.is_valid_in_bounds(row) {
@@ -499,6 +569,12 @@ impl Column {
                 bad(i, target)
             }
         };
+        let has_missing = (0..v.len()).any(|i| !val.is_valid_in_bounds(i) || v.get(i).trim().is_empty());
+        let has_present = (0..v.len()).any(|i| val.is_valid_in_bounds(i) && !v.get(i).trim().is_empty());
+        let peak = super::selection::admitted_peak_bytes(to, v.len(), has_missing, has_missing && !has_present, 0);
+        if peak > 0 {
+            drop(scope.workspace("cast values").reserve(v.len(), peak)?);
+        }
         let data = match to {
             DType::F64 => ColumnValues::F64(parse(v, val, scope, |i, text| {
                 let value = text.parse::<f64>().map_err(|_| bad(i, "float64"))?;

@@ -35,7 +35,12 @@ fn check_codec_vs_oracle(
     let codec = IndicatorCodec::new(kernel, opt).unwrap();
     let ws = workspace(8 << 20);
     let n = expected.len();
-    let pass = codec.capture_pass(&refs, 0, 0..n, &[], &ws).unwrap();
+    let pass = codec.prepare_capture(volas_compute::CaptureRequest {
+        input: volas_compute::IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) },
+        rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(n),
+        marks: &[],
+        initial: None,
+    }).unwrap().capture(&ws).unwrap();
     for (row, &want) in expected.iter().enumerate() {
         let got = pass.values.is_valid(row).then(|| pass.values.get_f64(row));
         assert_row_eq(name, "batch", row, got, want);
@@ -246,7 +251,7 @@ fn period_one_identity_oracle_all_kernels() {
                 }
             }
             let rsv_col = IndicatorCodec::new(K::Rsv { period: 1 }, IndicatorOptions::default()).unwrap()
-                .column(&[&col_h, &col_l, &col_c], 0, &mut budget).unwrap();
+                .column(&[&col_h, &col_l, &col_c], volas_core::PhysicalRow(0), &mut budget).unwrap();
             for (row, &want) in rsv.iter().enumerate() {
                 assert_row_eq("rsv(1)", "batch", row, rsv_col.is_valid(row).then(|| rsv_col.get_f64(row)), want);
             }

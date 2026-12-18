@@ -1,14 +1,12 @@
 //! Encoding, validation, and restoration of finite window checkpoints.
-#![allow(dead_code)]
 
 use volas_numeric::state_words::decode_unsigned;
 use super::{COUNTS, SUMMARY, SUMS, JointCellFact, Csum, FixedVariance, ExactMath, FiniteComposition, IndicatorCursor, Kama,
-    Math, Numerator, FixedPairMoments, FixedPowerSums, Reduction, Rolling, Sample, Window, WindowKind, WindowSpec, Words, extrema,
+    Math, Numerator, FixedPowerSums, Reduction, Rolling, Sample, Window, WindowKind, WindowSpec, Words, extrema,
     read_integer, read_u32, write_integer};
 
 // Each link word holds four bytes of the Numeric payload exactly.
 pub(super) const VARIANCE_WORDS: usize = FixedVariance::ENCODED_LEN.div_ceil(4);
-pub(super) const PAIR_MOMENT_WORDS: usize = FixedPairMoments::ENCODED_LEN.div_ceil(4);
 const POWER_PAYLOAD_CAPACITY: usize = 4096;
 
 fn write_payload_bytes(bytes: &[u8], words: &mut [f64]) {
@@ -40,18 +38,6 @@ fn read_variance(words: Words<'_>) -> Option<FixedVariance> {
     let mut bytes = [0; FixedVariance::ENCODED_LEN];
     read_payload_bytes(words, &mut bytes)?;
     FixedVariance::decode(&bytes)
-}
-
-pub(super) fn write_pair_moments(moments: &FixedPairMoments, words: &mut [f64]) {
-    let mut bytes = [0; FixedPairMoments::ENCODED_LEN];
-    assert!(moments.encode(&mut bytes));
-    write_payload_bytes(&bytes, words);
-}
-
-fn read_pair_moments(words: Words<'_>) -> Option<FixedPairMoments> {
-    let mut bytes = [0; FixedPairMoments::ENCODED_LEN];
-    read_payload_bytes(words, &mut bytes)?;
-    FixedPairMoments::decode(&bytes)
 }
 
 pub(super) fn read_powers(words: Words<'_>, kurtosis: bool) -> Option<FixedPowerSums> {
@@ -139,28 +125,6 @@ impl Math {
             _ => return None,
         };
         Some(Csum::from_parts(hi, lo, exact))
-    }
-
-    pub(super) fn from_ring(spec: WindowSpec, width: usize, words: &[f64]) -> Option<Self> {
-        let summary = words.get(..width)?;
-        if summary.len() < spec.auxiliary_offset() { return None; }
-        let at = |i| summary[i];
-        let mut math = Self::read(spec, Words { at: &at, start: 0, len: width })?;
-        let at = |i| words[width + i];
-        let suffix = Words { at: &at, start: 0, len: words.len() - width };
-        if suffix.len != ExactMath::borrowed_words(spec.kind) { return None; }
-        if spec.kind.has_univariate_reduction() {
-            math.exact = ExactMath::Dispersion(read_variance(suffix)?);
-        } else if spec.kind.has_pair_reduction() {
-            math.exact = ExactMath::Pair(read_pair_moments(suffix)?);
-        }
-        Some(math)
-    }
-
-    pub(super) fn from_slice(spec: WindowSpec, words: &[f64]) -> Option<Self> {
-        if words.len() < spec.math_width(None) { return None; }
-        let at = |i| words[i];
-        Self::read(spec, Words { at: &at, start: 0, len: words.len() })
     }
 }
 
@@ -490,7 +454,7 @@ impl Window {
             let first = window.math.seen.checked_sub(window.math.len)
                 .and_then(|start| start.checked_add(1))
                 .ok_or_else(super::invalid_state)?;
-            let read = |_: &extrema::QueueWords<'_, '_>, id| {
+            let read = |_: &extrema::QueueWords<'_>, id| {
                 window.rows.sample(id - first).values[0].unwrap_or(f64::NAN)
             };
             for i in 0..window.math.len {

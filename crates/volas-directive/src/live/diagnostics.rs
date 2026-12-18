@@ -5,9 +5,39 @@ use std::fmt;
 use volas_core::VolasError;
 use volas_time::TimeError;
 
+/// Syntax or binding/validation error for a directive expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectiveError {
+    /// A directive string that could not be tokenized / parsed (annotated with line / column).
+    Parse(String),
+    /// A well-formed directive that failed command, argument, or column binding / validation.
+    Directive(String),
+}
+
+impl DirectiveError {
+    /// The underlying error message without the category prefix.
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::Parse(msg) | Self::Directive(msg) => msg.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for DirectiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(msg) => write!(f, "parse error: {msg}"),
+            Self::Directive(msg) => write!(f, "directive error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for DirectiveError {}
+
 #[derive(Debug)]
 pub enum ServiceError {
     Core(VolasError),
+    Directive(DirectiveError),
     Bound(BoundRejection),
     MissingInput { column: String },
     Conflict(LiveConflict),
@@ -20,6 +50,7 @@ pub enum LiveConflict {
     CachedDirectiveUsesBuiltinCommand { column: String, command: String, cached: Vec<String> },
     AppendIncludesCachedDirectiveColumns { cached: Vec<String>, data: Vec<String> },
     RetainedLabel { label: String },
+    StaleComputed { columns: Vec<String>, cause: &'static str },
 }
 
 #[derive(Debug)]
@@ -37,10 +68,21 @@ impl ServiceError {
             error => Self::Core(error),
         }
     }
+
+    pub(crate) fn map_missing_input(self) -> Self {
+        match self {
+            Self::Core(VolasError::ColumnNotFound(column)) => Self::MissingInput { column },
+            other => other,
+        }
+    }
 }
 
 impl From<VolasError> for ServiceError {
     fn from(error: VolasError) -> Self { Self::Core(error) }
+}
+
+impl From<DirectiveError> for ServiceError {
+    fn from(error: DirectiveError) -> Self { Self::Directive(error) }
 }
 
 impl From<TimeError> for ServiceError {
@@ -55,6 +97,7 @@ impl fmt::Display for ServiceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Core(error) => fmt::Display::fmt(error, f),
+            Self::Directive(error) => fmt::Display::fmt(error, f),
             Self::Bound(error) => fmt::Display::fmt(error, f),
             Self::Time(error) => fmt::Display::fmt(error, f),
             Self::MissingInput { column } => write!(f, "directive error: column {column:?} not found"),
@@ -67,6 +110,9 @@ impl fmt::Display for ServiceError {
                 ),
                 LiveConflict::RetainedLabel { label } => write!(
                     f, "label {label} is already in the retained lookback margin"
+                ),
+                LiveConflict::StaleComputed { columns, cause } => write!(
+                    f, "frame has stale computed directive columns after {cause}: {columns:?}; refresh them before reading or editing, or drop them"
                 ),
             },
             Self::Continuation(error) => match error {
@@ -87,6 +133,7 @@ impl std::error::Error for ServiceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Core(error) => Some(error),
+            Self::Directive(error) => Some(error),
             Self::Time(error) => Some(error),
             _ => None,
         }
@@ -94,7 +141,6 @@ impl std::error::Error for ServiceError {
 }
 
 /// Structured cause of a [`BoundRejection`].
-#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoundRejectionKind {
     WindowLookback { required: usize, kept: usize },
@@ -120,7 +166,6 @@ pub struct BoundRejection {
 
 impl BoundRejectionKind {
     /// The common domain reason, before an entry point adds its calling syntax.
-    #[doc(hidden)]
     pub fn reason(&self) -> std::borrow::Cow<'static, str> {
         match *self {
             Self::WindowLookback { required, kept } => format!(
@@ -161,7 +206,6 @@ impl From<BoundRejection> for VolasError {
 
 /// Structured conflict when a declared directive's canonical column name collides with
 /// a physical data column (either by exact name or shared directive identity).
-#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeclarableConflict {
     pub text: String,
@@ -171,7 +215,6 @@ pub struct DeclarableConflict {
 }
 
 /// How the physical label collides with the declaration.
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeclarableConflictKind {
     ExactName,
@@ -199,7 +242,6 @@ impl From<DeclarableConflict> for VolasError {
 /// Structured domain error returned by bounded-frame construction (`into_bounded` / `bounded_with`),
 /// allowing language bindings to format binding-specific hints while keeping `volas-directive`
 /// language-neutral.
-#[doc(hidden)]
 #[derive(Debug)]
 pub enum BoundedError {
     EmptyDirectives,
@@ -211,12 +253,19 @@ pub enum BoundedError {
     },
     MissingDirectiveDeclaration,
     Core(VolasError),
+    Directive(DirectiveError),
     Service(ServiceError),
 }
 
 impl From<VolasError> for BoundedError {
     fn from(err: VolasError) -> Self {
         Self::Core(err)
+    }
+}
+
+impl From<DirectiveError> for BoundedError {
+    fn from(err: DirectiveError) -> Self {
+        Self::Directive(err)
     }
 }
 
@@ -246,6 +295,7 @@ impl From<BoundedError> for VolasError {
             } => kept_margin_error(&text, kept, required),
             BoundedError::MissingDirectiveDeclaration => missing_directive_declaration(),
             BoundedError::Core(err) | BoundedError::Service(ServiceError::Core(err)) => err,
+            BoundedError::Directive(err) => VolasError::Value(err.to_string()),
             BoundedError::Service(err) => VolasError::Value(err.to_string()),
         }
     }
@@ -264,6 +314,7 @@ impl std::fmt::Display for BoundedError {
             }
             Self::MissingDirectiveDeclaration => f.write_str(&missing_directive_declaration().detail()),
             Self::Core(error) => std::fmt::Display::fmt(error, f),
+            Self::Directive(error) => std::fmt::Display::fmt(error, f),
             Self::Service(error) => std::fmt::Display::fmt(error, f),
         }
     }

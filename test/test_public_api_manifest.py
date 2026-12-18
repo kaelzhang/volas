@@ -61,7 +61,6 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         "copy": "metadata", "equals": "metadata", "rename": "metadata",
         "columns": "metadata", "shape": "metadata", "index": "metadata", "dtypes": "metadata",
         "is_computed": "metadata", "ready": "metadata",
-        "_physical_height": "ignore:windowed-internal (memory-bound test hook)",
         "head": "ordering", "tail": "ordering",
         # get_column is the
         # compute-free safe accessor — df[name] EXECUTES a directive when the

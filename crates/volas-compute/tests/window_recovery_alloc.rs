@@ -168,7 +168,7 @@ fn restoring_a_window_spends_the_request_workspace() {
 #[test]
 fn small_window_plans_track_live_storage() {
     for rows in [64, 256, 1024] {
-        for extreme in [false, true] {
+        let make_pair = |extreme: bool| {
             let x: Vec<f64> = (0..rows).map(|i| {
                 if extreme {
                     match i % 5 {
@@ -183,28 +183,38 @@ fn small_window_plans_track_live_storage() {
                 }
             }).collect();
             let y: Vec<_> = x.iter().rev().copied().collect();
-            let source = Column::f64(x);
-            let other = Column::f64(y);
-            for window in [8, 64, rows.min(300)] {
-                for (name, metric) in [("skew", WindowMetric::Skew), ("kurt", WindowMetric::Kurt),
-                    ("cov", WindowMetric::Cov(1)), ("var", WindowMetric::Var(1))] {
-                    let request = WindowRequest::Trailing { window, min_periods: 4, center: false, metric, options: Default::default() };
-                    let right = matches!(metric, WindowMetric::Cov(_)).then_some(&other);
-                    let quote = request.peak_bytes(&source, right).unwrap() as u64;
-                    let mut low = quote;
-                    let mut high = 1 << 20;
+            (Column::f64(x), Column::f64(y))
+        };
+        let ordinary_pair = make_pair(false);
+        let extreme_pair = make_pair(true);
+        let output_floor = (rows * size_of::<f64>()) as u64;
+        for window in [8, 64, rows.min(300)] {
+            for (name, metric) in [("skew", WindowMetric::Skew), ("kurt", WindowMetric::Kurt),
+                ("cov", WindowMetric::Cov(1)), ("var", WindowMetric::Var(1))] {
+                let request = WindowRequest::Trailing {
+                    span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)),
+                    min_periods: volas_compute::ObsCount(4),
+                    center: false,
+                    metric,
+                    options: Default::default(),
+                };
+                let mut ordinary_admitted = None;
+                for (extreme, (source, other)) in [(false, &ordinary_pair), (true, &extreme_pair)] {
+                    let right = matches!(metric, WindowMetric::Cov(_)).then_some(other);
                     let run = |cap| {
                         let mut budget = MemoryBudget::with_cap(Some(cap));
                         let _ = budget.workspace("warm");
-                        let (output, peak) = measure(|| request.run(&source, right, &mut budget));
+                        let (output, peak) = measure(|| request.run(source, right, &mut budget));
                         if output.is_err() {
                             assert_eq!(budget.committed(), 0);
                         }
                         (output, peak)
                     };
+                    let mut low = output_floor;
+                    let mut high = 1 << 20;
                     let (expected, _) = run(high);
                     let expected = expected.unwrap();
-                    assert!(matches!(run(quote - 1).0, Err(VolasError::Memory(_))));
+                    assert!(matches!(run(output_floor - 1).0, Err(VolasError::Memory(_))));
                     while low < high {
                         let mid = low + (high - low) / 2;
                         match run(mid).0 {
@@ -214,14 +224,20 @@ fn small_window_plans_track_live_storage() {
                         }
                     }
                     assert!(matches!(run(high - 1).0, Err(VolasError::Memory(_))));
-                    if extreme && matches!(metric, WindowMetric::Skew) {
-                        assert!(high > quote, "extreme skewness should need conditional recovery");
+                    if !extreme {
+                        ordinary_admitted = Some(high);
+                    } else if matches!(metric, WindowMetric::Skew) {
+                        assert!(
+                            high > ordinary_admitted.unwrap(),
+                            "extreme skewness should need conditional recovery beyond ordinary peak {}",
+                            ordinary_admitted.unwrap()
+                        );
                     }
                     let (output, measured) = run(high);
                     let admitted = u128::from(high);
-                    eprintln!("rows {rows}, window {window}, {name}, extreme {extreme}: quote {quote}, admitted {admitted}, measured {measured}");
+                    eprintln!("rows {rows}, window {window}, {name}, extreme {extreme}: admitted {admitted}, measured {measured}");
                     assert!(measured <= admitted + 1024 && admitted * 10 <= (measured + 1024) * 11,
-                        "rows {rows}, window {window}, extreme {extreme}, quote {quote}, admitted {admitted}, measured {measured}");
+                        "rows {rows}, window {window}, extreme {extreme}, admitted {admitted}, measured {measured}");
                     check_col_bits(&output.unwrap(), &expected);
                 }
             }

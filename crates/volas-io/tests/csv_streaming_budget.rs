@@ -121,7 +121,7 @@ fn capped_reader_refuses_before_consuming_a_long_quoted_field() {
     let reader = Chunks { bytes: &input, chunk: 1024, delivered: &delivered };
     let mut budget = MemoryBudget::with_cap(Some(64 * 1024));
     let result = read_csv_reader_in(reader, &ReadCsvOptions::default(), plain_selection(), &mut budget);
-    assert!(matches!(result, Err(VolasError::Memory(_))));
+    assert!(matches!(result, Err(volas_io::IoError::Core(VolasError::Memory(_)))));
     assert!((3..256 * 1024).contains(&delivered.get()), "delivered {} bytes", delivered.get());
 }
 
@@ -133,7 +133,7 @@ enum Fixture {
     MissingText,
 }
 
-fn csv_frame(input: &[u8], cap: u64) -> volas_core::Result<DataFrame> {
+fn csv_frame(input: &[u8], cap: u64) -> Result<DataFrame, volas_io::IoError> {
     let mut budget = MemoryBudget::with_cap(Some(cap));
     read_csv_reader_in(input, &ReadCsvOptions::default(), plain_selection(), &mut budget)
 }
@@ -155,11 +155,11 @@ fn csv_working_set_matches_the_measured_allocation_peak() {
             let cap = (lower + upper) / 2;
             match csv_frame(input.as_bytes(), cap) {
                 Ok(_) => upper = cap,
-                Err(VolasError::Memory(_)) => lower = cap,
+                Err(volas_io::IoError::Core(VolasError::Memory(_))) => lower = cap,
                 Err(error) => panic!("unexpected {fixture:?} error: {error}"),
             }
         }
-        assert!(matches!(csv_frame(input.as_bytes(), upper - 1), Err(VolasError::Memory(_))));
+        assert!(matches!(csv_frame(input.as_bytes(), upper - 1), Err(volas_io::IoError::Core(VolasError::Memory(_)))));
         let mut budget = MemoryBudget::with_cap(Some(upper));
         let _ = budget.workspace("warm").reserve(1, 0);
         let (frame, measured) = measure(|| {
@@ -268,7 +268,7 @@ fn wide_records_preserve_blank_headers_and_reject_wrong_field_counts() {
     assert_eq!(&frame.names()[..5], &["Unnamed: 0.1", "Unnamed: 0", "name", "name.1", "name.2"]);
     assert!(matches!(
         csv_frame(b"a,b\r\n1,2\r\n3", 64 * 1024),
-        Err(VolasError::Value(message)) if message.contains("bad CSV record") && message.contains("expected 2")
+        Err(volas_io::IoError::Core(VolasError::Value(message))) if message.contains("bad CSV record") && message.contains("expected 2")
     ));
 }
 
@@ -300,7 +300,7 @@ fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_dete
     let duplicate_input = make_input(&duplicate);
     assert!(matches!(
         read_index(&duplicate_input, CAP),
-        Err(VolasError::Value(ref m)) if m.contains("duplicate labels")
+        Err(volas_io::IoError::Core(VolasError::Value(ref m))) if m.contains("duplicate labels")
     ));
 
     let ordered: Vec<_> = (1..=COUNT as i64).collect();
@@ -315,8 +315,8 @@ fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_dete
     let unordered_input = make_input(&unordered);
     assert!(matches!(
         read_index(&unordered_input, CAP),
-        Err(VolasError::Memory(message)) if message.contains("index label uniqueness table")
-            && message.contains(&CAP.to_string())
+        Err(volas_io::IoError::Core(VolasError::Memory(message))) if message.message.contains("index label uniqueness table")
+            && message.message.contains(&CAP.to_string())
     ));
 
     // A standalone uniqueness table fits under CAP. The decoder's label
@@ -343,8 +343,8 @@ fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_dete
     }
     assert!(matches!(
         read_index(&with_data, INDEX_CAP),
-        Err(VolasError::Memory(message)) if message.contains("index label uniqueness table")
-            && message.contains(&INDEX_CAP.to_string())
+        Err(volas_io::IoError::Core(VolasError::Memory(message))) if message.message.contains("index label uniqueness table")
+            && message.message.contains(&INDEX_CAP.to_string())
     ));
 
     let (frame, peak) = measure(|| read_index(&with_data, ROOMY));
@@ -382,7 +382,7 @@ fn declared_epoch_columns_use_exact_core_unit_conversion() {
         assert!(date.is_valid(0) && !date.is_valid(1));
         assert!(matches!(
             read(&format!("t\n{lossy}\n")),
-            Err(VolasError::PrecisionLoss(_))
+            Err(volas_io::IoError::Core(VolasError::PrecisionLoss(_)))
         ));
     }
 }
@@ -394,7 +394,7 @@ fn datetime_csv_preserves_fractional_precision_errors_at_range_edges() {
         let input = format!("t\n{text}\n");
         assert!(matches!(
             read_csv_reader_in(input.as_bytes(), &ReadCsvOptions::default(), CsvReadSelection { dates: &dates, index: None }, &mut MemoryBudget::host_default()),
-            Err(VolasError::PrecisionLoss(_))
+            Err(volas_io::IoError::Core(VolasError::PrecisionLoss(_)))
         ));
     }
 }
@@ -415,8 +415,8 @@ fn csv_date_text_reports_subnanosecond_precision_before_range() {
                 &mut MemoryBudget::host_default(),
             )
         };
-        assert!(matches!(read(fractional), Err(VolasError::PrecisionLoss(_))), "{fractional}");
-        assert!(matches!(read(whole), Err(VolasError::Overflow(_))), "{whole}");
+        assert!(matches!(read(fractional), Err(volas_io::IoError::Core(VolasError::PrecisionLoss(_)))), "{fractional}");
+        assert!(matches!(read(whole), Err(volas_io::IoError::Core(VolasError::Overflow(_)))), "{whole}");
     }
 }
 
@@ -436,7 +436,7 @@ fn csv_missing_marker_storage_overlaps_record_buffers() {
     assert_eq!(control.column("level").unwrap().as_i64().unwrap(), &[7]);
     assert!(matches!(
         read(&opts, CAP),
-        Err(VolasError::Memory(message)) if message.contains("CSV record storage")
+        Err(volas_io::IoError::Core(VolasError::Memory(message))) if message.message.contains("CSV record storage")
     ));
 
     let (result, peak) = measure(|| read(&opts, 2 * CAP));
@@ -472,14 +472,14 @@ fn csv_path_prepares_fallible_storage_before_opening_or_truncating() {
             REFUSE.set(Some(layout));
             let result = write_csv_path(frame, path, &opts);
             assert_eq!(REFUSE.replace(None), None, "expected the allocation to reach the allocator");
-            assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains(role)));
+            assert!(matches!(result, Err(volas_io::IoError::Core(VolasError::Memory(message))) if message.message.contains(role)));
             assert_eq!(std::fs::read(&existing).unwrap(), b"existing bytes");
             assert!(!absent.exists());
         }
-        assert!(matches!(write_csv_path(frame, &invalid, &opts), Err(VolasError::Io(_))));
+        assert!(matches!(write_csv_path(frame, &invalid, &opts), Err(volas_io::IoError::Io { .. })));
     }
     let mut short = MemoryBudget::with_cap(Some(8191));
-    assert!(matches!(write_csv_path_in(&empty, &invalid, &opts, &mut short), Err(VolasError::Memory(_))));
+    assert!(matches!(write_csv_path_in(&empty, &invalid, &opts, &mut short), Err(volas_io::IoError::Core(VolasError::Memory(_)))));
     assert_eq!(short.committed(), 0);
     let mut exact = MemoryBudget::with_cap(Some(8192));
     write_csv_path_in(&empty, &absent, &opts, &mut exact).unwrap();

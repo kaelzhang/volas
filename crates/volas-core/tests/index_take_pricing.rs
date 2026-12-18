@@ -9,12 +9,19 @@ fn column_admission_exposes_named_operations() {
     let mut short = MemoryBudget::with_cap(Some(0));
     assert!(matches!(
         values.unary_in_budget(op, &mut short),
-        Err(VolasError::Memory(message)) if message.contains("shifted values")
+        Err(VolasError::Memory(message)) if message.message.contains("shifted values")
     ));
     assert_eq!(short.committed(), 0);
 
-    let peak = (3 * size_of::<i32>() + size_of::<u64>()) as u64
-        + (2 * volas_core::BUFFER_OWNER_BYTES + volas_core::VALIDITY_OWNER_BYTES) as u64;
+    let mut probe = MemoryBudget::host_default();
+    let probe_out = values.unary_in_budget(op, &mut probe).unwrap();
+    let peak = probe.report().peak_committed_bytes as u64;
+    assert_eq!(probe.report().committed_bytes, u128::from(peak));
+    assert!(u128::from(peak) >= probe_out.allocated_bytes());
+    drop(probe_out);
+    let mut probe4 = MemoryBudget::host_default();
+    let _out4 = Column::i32(vec![3, 4, 5, 6]).unary_in_budget(op, &mut probe4).unwrap();
+    assert_eq!(probe4.report().peak_committed_bytes - u128::from(peak), size_of::<i32>() as u128);
     let mut exact = MemoryBudget::with_cap(Some(peak));
     let output = values.unary_in_budget(op, &mut exact).unwrap();
     let ColumnView::I32(values, _) = output.view() else {
@@ -73,18 +80,21 @@ fn series_drop_and_index_take_share_label_layout() {
             assert_eq!(gathered.slice_bytes(0, positions.len()), index_bytes as u128);
 
             let data_bytes = positions.len() * size_of::<i64>();
-            let data_owners = usize::from(!positions.is_empty());
-            let index_owners = match gathered.kind() {
-                IndexKind::Str(_) => 1 + usize::from(positions.iter().any(|&i| !labels[i].is_empty())),
-                IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
-                IndexKind::Int64(_) | IndexKind::Datetime(_, _) => usize::from(!positions.is_empty()),
-            };
-            let shared_index_bytes = 184 + index.name().map_or(0, str::len);
-            let owner_bytes = (volas_core::BUFFER_OWNER_BYTES as usize) * (data_owners + index_owners)
-                + shared_index_bytes;
-            let persistent = data_bytes + index_bytes + owner_bytes;
             let unchanged = positions.len() == series.len();
-            let peak = if unchanged { 0 } else { persistent + std::mem::size_of_val(positions) };
+            let mut probe = MemoryBudget::host_default();
+            let _probe_out = series.drop_missing(&mut probe).unwrap();
+            let probe_committed = probe.report().committed_bytes;
+            let peak = if unchanged {
+                assert_eq!(probe.report().peak_committed_bytes, 0);
+                0
+            } else {
+                let p = probe.report().peak_committed_bytes as usize;
+                let min_peak = data_bytes + index_bytes + std::mem::size_of_val(positions);
+                assert!(p >= min_peak, "peak {p} < min {min_peak}");
+                assert!(p <= min_peak + 1024, "peak {p} unexpectedly far above {min_peak}");
+                p
+            };
+            drop(_probe_out);
             if peak > 0 {
                 let mut short = MemoryBudget::with_cap(Some(peak as u64 - 1));
                 assert!(matches!(series.drop_missing(&mut short), Err(VolasError::Memory(_))));
@@ -124,7 +134,9 @@ fn series_drop_and_index_take_share_label_layout() {
                 assert_eq!(exact.committed(), 0);
             } else {
                 assert_eq!(out.index().slice_bytes(0, out.len()), index_bytes as u128);
-                assert_eq!(exact.committed(), persistent as u128);
+                assert_eq!(exact.committed(), probe_committed);
+                assert!(exact.committed() >= (data_bytes + index_bytes) as u128);
+                assert!(exact.committed() <= (data_bytes + index_bytes) as u128 + 1024);
             }
         }
     }

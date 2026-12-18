@@ -1,94 +1,21 @@
-//! Streaming record decoding and allocation accounting for CSV materialization.
+//! Streaming record decoding backed by admitted containers.
 
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::fmt::Write;
 use std::io::{self, Read};
 use std::path::Path;
 
-use volas_core::materialization::{AdmittedVec, AdmittedWorkspace};
-use volas_core::{hashtable_bytes, reserve_row_storage, MemoryBudget, Result, VolasError};
+use volas_core::materialization::{AdmittedString, AdmittedVec, AdmittedWorkspace};
+use volas_core::{Result, VolasError};
+
+use crate::error::IoError;
 
 const CHUNK: usize = 8 * 1024;
-
-pub(super) fn map_bytes<K, V>(count: usize) -> u128 {
-    hashtable_bytes(count, size_of::<(K, V)>())
-}
-
-pub(super) fn vec_bytes<T>(values: &Vec<T>) -> u128 {
-    values.capacity() as u128 * size_of::<T>() as u128
-}
-
-/// Tracks actual capacities separately from any bytes the caller has already
-/// committed to the budget (for example, the Python argument conversions).
-pub(super) struct Live<'a> {
-    pub(super) budget: &'a mut MemoryBudget,
-    pub(super) bytes: u128,
-}
-
-impl Live<'_> {
-    pub(super) fn check(&self, count: usize, extra: u128, role: &'static str) -> Result<()> {
-        let peak = self.bytes.checked_add(extra)
-            .ok_or_else(|| volas_core::materialization::capacity_overflow(role))?;
-        self.budget.check_transient(count, peak, role)
-    }
-
-    pub(super) fn retain(&mut self, count: usize, bytes: u128, role: &'static str) -> Result<()> {
-        self.check(count, bytes, role)?;
-        self.bytes += bytes;
-        Ok(())
-    }
-
-    pub(super) fn reserve<T>(&mut self, values: &mut Vec<T>, target: usize, role: &'static str) -> Result<()> {
-        if target > values.capacity() {
-            // A moving reallocation needs both the old and new buffers.
-            self.check(target, target as u128 * size_of::<T>() as u128, role)?;
-            let old = vec_bytes(values);
-            reserve_row_storage(target - values.len(), role, |n| values.try_reserve_exact(n))?;
-            self.bytes += vec_bytes(values) - old;
-        }
-        Ok(())
-    }
-
-    pub(super) fn vec<T>(&mut self, capacity: usize, role: &'static str) -> Result<Vec<T>> {
-        let mut values = Vec::new();
-        self.reserve(&mut values, capacity, role)?;
-        Ok(values)
-    }
-
-    pub(super) fn string(&mut self, capacity: usize, role: &'static str) -> Result<String> {
-        self.check(capacity, capacity as u128, role)?;
-        let mut text = String::new();
-        reserve_row_storage(capacity, role, |n| text.try_reserve_exact(n))?;
-        self.bytes += text.capacity() as u128;
-        Ok(text)
-    }
-
-    pub(super) fn copy(&mut self, value: &str, role: &'static str) -> Result<String> {
-        let mut text = self.string(value.len(), role)?;
-        text.push_str(value);
-        Ok(text)
-    }
-
-    pub(super) fn release(&mut self, bytes: u128) -> Result<()> {
-        match self.bytes.checked_sub(bytes) {
-            Some(remaining) => {
-                self.bytes = remaining;
-                Ok(())
-            }
-            None => Err(VolasError::Value(format!(
-                "CSV live byte accounting underflow: {} < {bytes}",
-                self.bytes
-            ))),
-        }
-    }
-}
 
 /// The tokenizer's input is bounded independently of the length of a record.
 /// The unescaped row and its field ends are reused until decoding is complete.
 pub(super) struct Records<'a, R> {
     reader: R,
-    path: &'a Path,
+    path: Option<&'a Path>,
     delimiter: u8,
     workspace: AdmittedWorkspace,
     input: AdmittedVec<u8>,
@@ -105,15 +32,18 @@ pub(super) struct Records<'a, R> {
 }
 
 impl<'a, R: Read> Records<'a, R> {
-    pub(super) fn new(reader: R, path: &'a Path, delimiter: u8, live: &Live<'_>) -> Result<Self> {
-        let workspace = live.budget.workspace("CSV record storage");
-        live.check(CHUNK, CHUNK as u128 + 128 + 16 * size_of::<usize>() as u128, "CSV record storage")?;
-        let mut input = workspace.with_role("CSV input bytes").vec(CHUNK)?;
-        let output = workspace.with_role("CSV record bytes").vec(128)?;
-        let ends = workspace.with_role("CSV field ends").vec(16)?;
+    pub(super) fn new(
+        reader: R,
+        path: Option<&'a Path>,
+        delimiter: u8,
+        workspace: AdmittedWorkspace,
+    ) -> std::result::Result<Self, IoError> {
+        let mut input = workspace.vec(CHUNK)?;
         for _ in 0..CHUNK {
             input.try_push(0, &workspace)?;
         }
+        let output = workspace.vec(128)?;
+        let ends = workspace.vec(16)?;
         let mut records = Self {
             reader,
             path,
@@ -134,39 +64,42 @@ impl<'a, R: Read> Records<'a, R> {
         // Buffer the complete BOM candidate even when the stream yields one
         // byte at a time. Only the stream prefix can be a BOM.
         const BOM: &[u8] = b"\xef\xbb\xbf";
-        records.refill(BOM.len(), live)?;
+        records.refill(BOM.len())?;
         if records.input.as_slice()[..records.end].starts_with(BOM) {
             records.start = BOM.len();
         }
         Ok(records)
     }
 
-    fn refill(&mut self, minimum: usize, live: &Live<'_>) -> Result<()> {
-        // A caller-supplied reader may itself allocate on the serving ledger.
-        let _resident = self.workspace.reserve(1, live.bytes)?;
+    fn refill(&mut self, minimum: usize) -> std::result::Result<(), IoError> {
         self.start = 0;
         self.end = 0;
         while !self.eof && self.end < minimum {
             match self.reader.read(&mut self.input.as_mut_slice()[self.end..]) {
                 Ok(0) => self.eof = true,
                 Ok(n) if n <= self.input.len() - self.end => self.end += n,
-                Ok(_) => return Err(VolasError::io(
-                    &io::Error::new(io::ErrorKind::InvalidData, "CSV reader returned more bytes than requested"),
-                    self.path,
-                )),
+                Ok(_) => {
+                    return Err(IoError::io(
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "CSV reader returned more bytes than requested",
+                        ),
+                        self.path.map(Path::to_path_buf),
+                    ));
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(VolasError::io(&error, self.path)),
+                Err(error) => return Err(IoError::io(error, self.path.map(Path::to_path_buf))),
             }
         }
         Ok(())
     }
 
-    fn read_byte(&mut self, live: &Live<'_>) -> Result<Option<u8>> {
+    fn read_byte(&mut self) -> std::result::Result<Option<u8>, IoError> {
         if self.start == self.end {
             if self.eof {
                 return Ok(None);
             }
-            self.refill(1, live)?;
+            self.refill(1)?;
             if self.end == 0 {
                 return Ok(None);
             }
@@ -180,14 +113,13 @@ impl<'a, R: Read> Records<'a, R> {
 
     pub(super) fn next(
         &mut self,
-        live: &Live<'_>,
         context: &'static str,
-    ) -> Result<Option<Record<'_>>> {
+    ) -> std::result::Result<Option<Record<'_>>, IoError> {
         use FieldState::{AfterQuote, Quoted, Start, Unquoted};
 
         // Blank physical lines (including a split CRLF) carry no fields.
         let first = loop {
-            match self.read_byte(live)? {
+            match self.read_byte()? {
                 Some(b'\r' | b'\n') => {}
                 Some(byte) => break byte,
                 None => return Ok(None),
@@ -196,52 +128,91 @@ impl<'a, R: Read> Records<'a, R> {
         self.output_len = 0;
         self.fields = 0;
         self.ordinal += 1;
-        let location = Location { ordinal: self.ordinal, line: self.line };
+        let location = Location {
+            ordinal: self.ordinal,
+            line: self.line,
+        };
         let mut state = Start;
         let mut byte = Some(first);
         loop {
             match (state, byte) {
                 (Quoted, None) => {
-                    return Err(location.error(context, format_args!("unterminated quoted field")));
+                    return Err(
+                        location.error(context, format_args!("unterminated quoted field")).into()
+                    );
                 }
                 (Quoted, Some(b'"')) => state = AfterQuote,
                 (Quoted, Some(value)) => {
-                    write_token(&mut self.output, &mut self.output_len, value, live, &self.workspace, "CSV record bytes")?;
+                    write_token(
+                        &mut self.output,
+                        &mut self.output_len,
+                        value,
+                        &self.workspace,
+                        "CSV record bytes",
+                    )?;
                 }
                 (AfterQuote, Some(b'"')) => {
-                    write_token(&mut self.output, &mut self.output_len, b'"', live, &self.workspace, "CSV record bytes")?;
+                    write_token(
+                        &mut self.output,
+                        &mut self.output_len,
+                        b'"',
+                        &self.workspace,
+                        "CSV record bytes",
+                    )?;
                     state = Quoted;
                 }
                 (_, None | Some(b'\r' | b'\n')) => {
-                    write_token(&mut self.ends, &mut self.fields, self.output_len, live, &self.workspace, "CSV field ends")?;
+                    write_token(
+                        &mut self.ends,
+                        &mut self.fields,
+                        self.output_len,
+                        &self.workspace,
+                        "CSV field ends",
+                    )?;
                     break;
                 }
                 (_, Some(value)) if value == self.delimiter => {
-                    write_token(&mut self.ends, &mut self.fields, self.output_len, live, &self.workspace, "CSV field ends")?;
+                    write_token(
+                        &mut self.ends,
+                        &mut self.fields,
+                        self.output_len,
+                        &self.workspace,
+                        "CSV field ends",
+                    )?;
                     state = Start;
                 }
                 (AfterQuote, Some(_)) => {
-                    return Err(location.error(
-                        context,
-                        format_args!("unexpected byte after closing quote"),
-                    ));
+                    return Err(location
+                        .error(context, format_args!("unexpected byte after closing quote"))
+                        .into());
                 }
                 (Start, Some(b'"')) => state = Quoted,
                 (_, Some(value)) => {
-                    write_token(&mut self.output, &mut self.output_len, value, live, &self.workspace, "CSV record bytes")?;
+                    write_token(
+                        &mut self.output,
+                        &mut self.output_len,
+                        value,
+                        &self.workspace,
+                        "CSV record bytes",
+                    )?;
                     state = Unquoted;
                 }
             }
-            byte = self.read_byte(live)?;
+            byte = self.read_byte()?;
         }
 
         let invalid = || location.error(context, format_args!("invalid UTF-8 in CSV field"));
-        let text = std::str::from_utf8(&self.output.as_slice()[..self.output_len]).map_err(|_| invalid())?;
+        let text = std::str::from_utf8(&self.output.as_slice()[..self.output_len])
+            .map_err(|_| invalid())?;
         let ends = &self.ends.as_slice()[..self.fields];
         if ends.iter().any(|&end| !text.is_char_boundary(end)) {
-            return Err(invalid());
+            return Err(invalid().into());
         }
-        Ok(Some(Record { text, ends, location }))
+        Ok(Some(Record {
+            text,
+            ends,
+            location,
+        }))
     }
 }
 
@@ -257,21 +228,13 @@ fn write_token<T>(
     values: &mut AdmittedVec<T>,
     used: &mut usize,
     value: T,
-    live: &Live<'_>,
     workspace: &AdmittedWorkspace,
     role: &'static str,
 ) -> Result<()> {
     if let Some(slot) = values.as_mut_slice().get_mut(*used) {
         *slot = value;
     } else {
-        if values.len() == values.capacity() {
-            let capacity = values.capacity().checked_mul(2)
-                .ok_or_else(|| volas_core::materialization::capacity_overflow(role))?;
-            let bytes = capacity as u128 * size_of::<T>() as u128;
-            live.check(capacity, bytes, role)?;
-            values.try_reserve_exact(capacity - values.len(), &workspace.with_role(role))?;
-        }
-        values.try_push(value, workspace)?;
+        values.try_push(value, &workspace.with_role(role))?;
     }
     *used += 1;
     Ok(())
@@ -302,7 +265,10 @@ impl<'a> Record<'a> {
     }
 
     pub(super) fn wrong_width(&self, expected: usize) -> VolasError {
-        self.location.error("bad CSV record", format_args!("found {} fields, expected {expected}", self.len()))
+        self.location.error(
+            "bad CSV record",
+            format_args!("found {} fields, expected {expected}", self.len()),
+        )
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &'a str> + 'a {
@@ -321,67 +287,109 @@ fn digits(n: usize) -> usize {
     n.checked_ilog10().map_or(1, |n| n as usize + 1)
 }
 
-pub(super) fn positional_names(count: usize, live: &mut Live) -> Result<Vec<String>> {
-    let mut names = live.vec(count, "CSV header names")?;
+fn push_usize(out: &mut AdmittedString, mut n: usize, ws: &AdmittedWorkspace) -> Result<()> {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let text = std::str::from_utf8(&buf[pos..]).expect("ASCII digits");
+    out.try_push_str(text, ws)
+}
+
+pub(super) fn copy_string(
+    value: &str,
+    ws: &AdmittedWorkspace,
+    role: &'static str,
+) -> Result<AdmittedString> {
+    let text_ws = ws.with_role(role);
+    let mut out = text_ws.string(value.len())?;
+    out.try_push_str(value, &text_ws)?;
+    Ok(out)
+}
+
+pub(super) fn positional_names(
+    count: usize,
+    ws: &AdmittedWorkspace,
+) -> Result<AdmittedVec<AdmittedString>> {
+    let names_ws = ws.with_role("CSV header names");
+    let text_ws = ws.with_role("CSV header text");
+    let mut names = names_ws.vec(count)?;
     for i in 0..count {
-        let mut name = live.string(digits(i), "CSV header text")?;
-        write!(name, "{i}").expect("writing to a string");
-        names.push(name);
+        let mut name = text_ws.string(digits(i))?;
+        push_usize(&mut name, i, &text_ws)?;
+        names.try_push(name, &names_ws)?;
     }
     Ok(names)
 }
 
 /// Disambiguate repeats while leaving each explicit first occurrence in place.
-pub(super) fn column_names(record: &Record<'_>, live: &mut Live) -> Result<(Vec<String>, Vec<bool>)> {
+pub(super) fn column_names(
+    record: &Record<'_>,
+    ws: &AdmittedWorkspace,
+) -> Result<(AdmittedVec<AdmittedString>, AdmittedVec<bool>)> {
     let count = record.len();
-    let mut names = live.vec(count, "CSV header names")?;
-    let mut blanks = live.vec(count, "CSV blank headers")?;
-    live.check(count, map_bytes::<&str, Cell<usize>>(count), "CSV header lookup")?;
-    let mut suffixes = HashMap::new();
-    reserve_row_storage(count, "CSV header lookup", |n| suffixes.try_reserve(n))?;
-    let table_bytes = map_bytes::<&str, Cell<usize>>(suffixes.capacity());
-    live.bytes += table_bytes;
+    let names_ws = ws.with_role("CSV header names");
+    let blanks_ws = ws.with_role("CSV blank headers");
+    let lookup_ws = ws.with_role("CSV header lookup");
+    let text_ws = ws.with_role("CSV header text");
+    let mut names = names_ws.vec(count)?;
+    let mut blanks = blanks_ws.vec(count)?;
+    let mut suffixes = lookup_ws.hash_map::<&str, Cell<usize>>(count)?;
     for name in record.iter().filter(|name| !name.is_empty()) {
-        suffixes.entry(name).or_insert(Cell::new(0));
+        if suffixes.get(name).is_none() {
+            suffixes.try_insert(name, Cell::new(0), &lookup_ws)?;
+        }
     }
-    let duplicate = |name: &str, live: &mut Live| -> Result<Option<String>> {
-        let Some(next) = suffixes.get(name) else { return Ok(None) };
+    let duplicate = |name: &str| -> Result<Option<AdmittedString>> {
+        let Some(next) = suffixes.get(name) else {
+            return Ok(None);
+        };
         let mut suffix = next.get();
         if suffix == 0 {
             next.set(1);
             return Ok(None);
         }
         loop {
-            let mut candidate = live.string(name.len() + 1 + digits(suffix), "CSV header text")?;
-            write!(candidate, "{name}.{suffix}").expect("writing to a string");
+            let mut candidate = text_ws.string(name.len() + 1 + digits(suffix))?;
+            candidate.try_push_str(name, &text_ws)?;
+            candidate.try_push('.', &text_ws)?;
+            push_usize(&mut candidate, suffix, &text_ws)?;
             suffix += 1;
-            if !suffixes.contains_key(candidate.as_str()) {
+            if suffixes.get(candidate.as_str()).is_none() {
                 next.set(suffix);
                 return Ok(Some(candidate));
             }
-            live.release(candidate.capacity() as u128)?;
         }
     };
     for name in record.iter() {
-        blanks.push(name.is_empty());
-        names.push(match duplicate(name, live)? {
-            Some(name) => name,
-            None => live.copy(name, "CSV header text")?,
-        });
+        blanks.try_push(name.is_empty(), &blanks_ws)?;
+        let resolved = match duplicate(name)? {
+            Some(deduped) => deduped,
+            None => copy_string(name, ws, "CSV header text")?,
+        };
+        names.try_push(resolved, &names_ws)?;
     }
     // Assign placeholders only after explicit names, so "Unnamed: N" in the
     // source keeps its spelling and the placeholder takes a free suffix.
-    for (i, name) in names.iter_mut().enumerate().filter(|(_, name)| name.is_empty()) {
-        let mut placeholder = live.string("Unnamed: ".len() + digits(i), "CSV header text")?;
-        write!(placeholder, "Unnamed: {i}").expect("writing to a string");
-        *name = match duplicate(&placeholder, live)? {
-            Some(name) => {
-                live.release(placeholder.capacity() as u128)?;
-                name
-            }
+    for (i, name) in names
+        .as_mut_slice()
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, name)| name.is_empty())
+    {
+        let mut placeholder = text_ws.string("Unnamed: ".len() + digits(i))?;
+        placeholder.try_push_str("Unnamed: ", &text_ws)?;
+        push_usize(&mut placeholder, i, &text_ws)?;
+        *name = match duplicate(placeholder.as_str())? {
+            Some(deduped) => deduped,
             None => placeholder,
         };
     }
-    live.release(table_bytes)?;
     Ok((names, blanks))
 }

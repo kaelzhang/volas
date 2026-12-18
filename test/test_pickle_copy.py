@@ -349,7 +349,6 @@ def test_the_state_states_its_format_and_type():
     assert set(state) == {'format', 'version', 'type', 'index', 'columns', 'continuation'}
     assert isinstance(state['continuation'], bytes) and len(state['continuation']) > 0
     assert [c for c in df.columns if df.is_computed(c)] == ['ema:12', 'atr:14', 'ma:5']
-    assert df._physical_height < 200   # rows were dropped: bounded history is carried
     assert {state_of(v)['type'] for v in (df['close'], df.iloc[0], Timestamp(0))} == {
         'Series', 'Row', 'Timestamp'}
     restored = volas_rs._unpickle(state)
@@ -369,7 +368,6 @@ def test_a_history_checkpoint_and_the_rows_before_the_frame_are_carried():
     df.append(bars(400, 700))
     state = state_of(df)
     assert state['version'] == 9 and isinstance(state['continuation'], bytes)
-    assert df._physical_height < 700
     assert df.is_computed('ema:12') and df.is_computed('obv')
     restored_w = volas_rs._unpickle(state)
     restored_w.fulfill()
@@ -410,7 +408,6 @@ def test_pickle_after_assigning_a_cached_column_as_data(write_cells):
     assert not loaded.is_computed('ma:2')
     assert loaded['ma:2'].to_list() == [20.0, 30.0]
     assert state_of(loaded)['version'] == 9
-    assert loaded._physical_height == 2
 
 
 def test_pickle_after_dropping_a_directive_and_reusing_its_name_as_data():

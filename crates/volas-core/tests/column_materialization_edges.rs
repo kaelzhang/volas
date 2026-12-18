@@ -46,8 +46,12 @@ fn forward_fill_keeps_an_unfilled_leading_string_mask() {
 #[test]
 fn forward_fill_of_a_dense_column_charges_no_output_storage() {
     let column = Column::i32(vec![12]);
-    let op = volas_core::ColumnOp::Unary(volas_core::UnaryOp::FillDir { forward: true });
-    assert_eq!(volas_core::plan_column_op(&column, op).persistent_bytes(), 0);
+    let mut zero = MemoryBudget::with_cap(Some(0));
+    let budgeted = column
+        .unary_in_budget(volas_core::UnaryOp::FillDir { forward: true }, &mut zero)
+        .unwrap();
+    assert_eq!(zero.report().peak_committed_bytes, 0);
+    assert_eq!(budgeted.storage_identity(), column.storage_identity());
     let (out, calls, bytes) = allocation::measure(|| column.fill_dir(true).unwrap());
     assert_eq!(out.storage_identity(), column.storage_identity());
     assert_eq!((calls, bytes), (0, 0));
@@ -102,9 +106,14 @@ fn same_dtype_casts_plan_zero_persistent_and_transient_storage() {
         Column::bool(vec![true]),
     ] {
         let dtype = col.dtype();
-        let op = volas_core::CastTarget::DType(dtype).action(&col).unwrap();
-        assert_eq!((op.persistent_bytes(), op.transient_bytes()), (0, 0));
-        let output = col.astype(volas_core::CastTarget::DType(dtype)).unwrap();
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        col.admit_storage_in(&mut scope).unwrap();
+        scope.commit();
+        let before = budget.report().committed_bytes;
+        let output = col.astype_in_budget(volas_core::CastTarget::DType(dtype), &mut budget).unwrap();
+        assert_eq!(budget.report().committed_bytes, before);
+        assert_eq!(budget.report().peak_committed_bytes, before);
         assert_eq!(output.storage_identity(), col.storage_identity());
     }
 }
@@ -166,7 +175,7 @@ fn string_gather_returns_a_reservation_error_for_refused_payload() {
     let (result, fired) = allocation::refuse_next_layout(5, 1, || fold.execute(&mut budget));
     assert!(fired);
     assert!(
-        matches!(result, Err((0, VolasError::Memory(message))) if message == "cannot reserve 5 string bytes")
+        matches!(result, Err((0, VolasError::Memory(message))) if message.message == "cannot reserve 5 string bytes")
     );
     assert_eq!(budget.committed(), 0);
     assert_eq!(column.str_at(0), Some("é"));
@@ -198,6 +207,6 @@ fn string_reservation_reports_the_actual_offset_count() {
         fold.execute(&mut budget)
     });
     assert!(fired);
-    assert!(matches!(result, Err((0, VolasError::Memory(message))) if message == "cannot reserve 2 string offsets"));
+    assert!(matches!(result, Err((0, VolasError::Memory(message))) if message.message == "cannot reserve 2 string offsets"));
     assert_eq!(budget.committed(), 0);
 }

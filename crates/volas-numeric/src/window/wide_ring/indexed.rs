@@ -2,7 +2,6 @@ use crate::exact::Csum;
 use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::{SpillBudget, SpillExhausted};
 
-use super::super::charge;
 use super::super::shifted::NonFinite;
 
 /// Removable exact expansions for a fixed number of channels. Re-read only the
@@ -82,7 +81,6 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
     }
 
     fn try_update(&mut self, terms: [Option<WideSum>; K], entering: bool) -> Result<(), SpillExhausted> {
-        charge(1);
         for (k, term) in terms.into_iter().enumerate() {
             if let Some(term) = term {
                 self.sums[k].try_add_signed_sum(&term, if entering { 1.0 } else { -1.0 })?;
@@ -96,7 +94,6 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
     }
 
     fn try_update_values(&mut self, terms: [f64; K], entering: bool) -> Result<(), SpillExhausted> {
-        charge(1);
         for (k, value) in terms.into_iter().enumerate() {
             if value.is_finite() {
                 self.sums[k].try_add_bounded(Wide::of(if entering { value } else { -value }))?;

@@ -1,10 +1,36 @@
 //! Timezone file grammar, exact-case lookup, and the Rust named-zone registry.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::error::{Result, VolasError};
 use super::{Tz, ZoneRules};
+
+/// Error returned when reading a timezone file from a zoneinfo directory.
+#[derive(Debug)]
+pub enum ZoneReadError {
+    InvalidKey(String),
+    Io { path: PathBuf, source: std::io::Error },
+}
+
+impl fmt::Display for ZoneReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidKey(msg) => f.write_str(msg),
+            Self::Io { path, source } => write!(f, "io error reading {}: {source}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for ZoneReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidKey(_) => None,
+            Self::Io { source, .. } => Some(source),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Registry {
@@ -45,27 +71,49 @@ fn read(key: &str) -> Result<Arc<ZoneRules>> {
 
 fn read_from(dirs: &[std::path::PathBuf], key: &str) -> Result<Arc<ZoneRules>> {
     for path in dirs {
-        if let Some(ZoneFile { bytes, release }) = read_zone_file(path, key)? {
-            return ZoneRules::load(key, bytes, path.to_string_lossy().into_owned(), release);
+        match read_zone_file(path, key) {
+            Ok(Some(ZoneFile { bytes, release })) => {
+                return ZoneRules::load(key, bytes, path.to_string_lossy().into_owned(), release);
+            }
+            Ok(None) => continue,
+            Err(ZoneReadError::InvalidKey(msg)) => return Err(VolasError::Value(msg)),
+            Err(ZoneReadError::Io { path, source }) => {
+                return Err(VolasError::Value(format!(
+                    "failed to read timezone file {}: {source}",
+                    path.display()
+                )));
+            }
         }
     }
     Err(VolasError::Value(format!("unknown timezone {key:?}")))
 }
 
-fn exact_file(root: &Path, key: &str) -> Option<std::path::PathBuf> {
+fn exact_file(root: &Path, key: &str) -> std::result::Result<Option<PathBuf>, ZoneReadError> {
     let mut current = root.to_path_buf();
     let mut parts = key.split('/').peekable();
     while let Some(part) = parts.next() {
-        let entry = std::fs::read_dir(&current)
-            .ok()?
-            .filter_map(std::result::Result::ok)
-            .find(|entry| entry.file_name() == part)?;
-        current = entry.path();
+        let entries = match std::fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(ZoneReadError::Io { path: current, source: err }),
+        };
+        let mut found = None;
+        for entry in entries {
+            let entry = entry.map_err(|err| ZoneReadError::Io { path: current.clone(), source: err })?;
+            if entry.file_name() == part {
+                found = Some(entry.path());
+                break;
+            }
+        }
+        let Some(next) = found else {
+            return Ok(None);
+        };
+        current = next;
         if parts.peek().is_some() && !current.is_dir() {
-            return None;
+            return Ok(None);
         }
     }
-    current.is_file().then_some(current)
+    Ok(current.is_file().then_some(current))
 }
 
 fn directories(override_path: Option<std::ffi::OsString>) -> Vec<std::path::PathBuf> {
@@ -86,12 +134,17 @@ pub fn parse_release(text: &str) -> Option<&str> {
         .split_whitespace().next()
 }
 
-pub fn read_zone_file(root: &std::path::Path, key: &str) -> Result<Option<ZoneFile>> {
+pub fn read_zone_file(root: &std::path::Path, key: &str) -> std::result::Result<Option<ZoneFile>, ZoneReadError> {
     if !valid_key(key) {
-        return Err(VolasError::Value(format!("invalid timezone key {key:?}")));
+        return Err(ZoneReadError::InvalidKey(format!("invalid timezone key {key:?}")));
     }
-    let Some(bytes) = exact_file(root, key).and_then(|file| std::fs::read(file).ok()) else {
+    let Some(file) = exact_file(root, key)? else {
         return Ok(None);
+    };
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ZoneReadError::Io { path: file, source: err }),
     };
     let release = std::fs::read_to_string(root.join("tzdata.zi")).ok()
         .and_then(|text| parse_release(&text).map(str::to_owned));

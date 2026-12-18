@@ -98,7 +98,7 @@ fn text_periods_share_a_cap_and_retry_after_another_period_drops() {
         );
         match result {
             Ok(period) => holders.push(period),
-            Err(VolasError::Memory(_)) => break,
+            Err(volas_time::TimeError::Core(VolasError::Memory(_))) => break,
             Err(err) => panic!("period {i}: {err}"),
         }
     }
@@ -107,7 +107,7 @@ fn text_periods_share_a_cap_and_retry_after_another_period_drops() {
     let held = budget.committed();
     let filler = budget.workspace("held allocation").reserve(1, budget.remaining()).unwrap();
     let correction = text(&[0], vec![String::new()]);
-    assert!(matches!(active.fold_bar(&correction, 0, &mut budget), Err(VolasError::Memory(_))));
+    assert!(matches!(active.fold_bar(&correction, 0, &mut budget), Err(volas_time::TimeError::Core(VolasError::Memory(_)))));
     assert_eq!(active.bars().unwrap().columns()[0].str_at(0).unwrap().len(), 12_000);
     assert_eq!(budget.committed(), budget.limit());
     drop(filler);

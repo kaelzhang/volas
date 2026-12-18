@@ -1,5 +1,5 @@
+use crate::buf::admit_wide_rings;
 use crate::raw::kernels;
-use crate::admission::admit_wide_rings;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::missing::InputFact;
 use volas_numeric::wide::Wide;
@@ -14,24 +14,12 @@ pub(crate) fn chop_with_workspace(
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let complete = fact.is_some_and(|fact| fact != InputFact::NonFinite);
     let tr = super::super::tr_with_workspace(high, low, close, complete, workspace, 0)?;
-    let tr_bytes = tr.capacity() as u128 * 8;
-    let mut ratios = super::super::sum_internal(&tr, n, workspace, tr_bytes)?;
-    let extrema_live = tr_bytes + ratios.capacity() as u128 * 8;
-    let (hh, ll) = kernels::rolling_max_min_in(&high[..close.len()], &low[..close.len()], n, workspace, extrema_live)?;
+    let mut ratios = super::super::sum_internal(&tr, n, workspace, 0)?;
+    let (hh, ll) = kernels::rolling_max_min_in(&high[..close.len()], &low[..close.len()], n, workspace, 0)?;
     let denom = (n as f64).log10();
     let first = n.min(ratios.len());
-    let live = (tr.capacity() + ratios.capacity() + hh.capacity() + ll.capacity()) as u128 * 8;
     let ready = &mut ratios[first..];
     let extents = hh[first..].iter().zip(&ll[first..]);
-    // In-band prices lie on a 2^-452 grid. A nonzero TR sum is between
-    // 2^-452 and 2^465, and a nonzero width is between 2^-452 and 2^401.
-    // All nonzero finite quotients are normal.
-    if fact == Some(InputFact::WithinBand) {
-        for (total, (&high, &low)) in ready.iter_mut().zip(extents) {
-            *total = 100.0 * (*total / (high - low)).log10() / denom;
-        }
-        return Ok(ratios);
-    }
     // TR starts at row 1. Form and mark quotients in a separate arithmetic
     // pass so the division can vectorize and the ordinary log loop stays plain.
     for (total, (&high, &low)) in ready.iter_mut().zip(extents) {
@@ -44,7 +32,7 @@ pub(crate) fn chop_with_workspace(
         *total = std::hint::select_unpredictable(recover, f64::INFINITY, ratio);
     }
     if volas_core::missing::any_nonfinite(ready) {
-        chop_finish_wide([high, low, close], &tr, [&hh, &ll], n, denom, ready, workspace, live)?;
+        chop_finish_wide([high, low, close], &tr, [&hh, &ll], n, denom, ready, workspace)?;
     } else {
         for ratio in ready {
             *ratio = 100.0 * ratio.log10() / denom;
@@ -58,21 +46,18 @@ pub(crate) fn chop_with_workspace(
 #[allow(clippy::too_many_arguments)]
 fn chop_finish_wide(
     [high, low, close]: [&[f64]; 3], tr: &[f64], [hh, ll]: [&[f64]; 2], n: usize, denom: f64,
-    ratios: &mut [f64], workspace: &AdmittedWorkspace, live: u128,
+    ratios: &mut [f64], workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<()> {
-    let memory = |_| {
-        crate::admission::spill_error(workspace, "choppiness recovery")
-    };
+    let spill = workspace.admit_wide_spill()?;
+    let memory = |_| workspace.over_budget_for_spill("choppiness recovery");
     let width = n.max(1);
-    let mut ranges: Option<SlidingWideSum> = None;
-    let mut fitted: Option<SlidingWideSum> = None;
-    let mut recovery_bytes = 0u128;
+    let mut ranges: Option<SlidingWideSum<'_>> = None;
+    let mut fitted: Option<SlidingWideSum<'_>> = None;
     let scale = volas_numeric::algebra::fit(n.saturating_mul(2));
     for (i, ratio) in (n..).zip(ratios) {
         let log = if ratio.is_infinite() {
             if ranges.is_none() {
-                let ([ring], bytes) = admit_wide_rings::<1>(width, workspace, live + recovery_bytes, "choppiness recovery")?;
-                recovery_bytes += bytes;
+                let [ring] = admit_wide_rings::<1>(width, &spill, workspace, "choppiness recovery")?;
                 ranges = Some(ring);
             }
             let ranges = ranges.as_mut().expect("admitted chop ranges");
@@ -82,8 +67,7 @@ fn chop_finish_wide(
                 plain
             } else {
                 if fitted.is_none() {
-                    let ([ring], bytes) = admit_wide_rings::<1>(width, workspace, live + recovery_bytes, "choppiness recovery")?;
-                    recovery_bytes += bytes;
+                    let [ring] = admit_wide_rings::<1>(width, &spill, workspace, "choppiness recovery")?;
                     fitted = Some(ring);
                 }
                 let fitted = fitted.as_mut().expect("admitted chop fitted");
@@ -112,7 +96,7 @@ mod tests {
         let budget = MemoryBudget::with_cap(Some(64));
         let workspace = budget.workspace("chop test");
         let err = chop_with_workspace(
-            &high, &low, &close, 4, Some(InputFact::WithinBand), &workspace,
+            &high, &low, &close, 4, None, &workspace,
         )
         .expect_err("ratios output buffer must fail admission under a 64-byte workspace");
         assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");

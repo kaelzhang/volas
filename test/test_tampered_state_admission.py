@@ -93,7 +93,6 @@ def test_a_mavp_input_tail_shorter_than_its_widest_stage_reads_is_refused():
     warm = DataFrame({'close': [*CLOSE[:8], *([NA] * (N - 8))], 'p': np.full(N, 10.0)})
     warm[EMA_MAVP]
     bounded = DataFrame(warm, window=5, max_lookback=[EMA_MAVP])
-    assert bounded._physical_height < N
     compacted = state_of(bounded)
     assert volas_rs._unpickle(compacted).equals(bounded)
     for mode in ('flip', 'truncate'):

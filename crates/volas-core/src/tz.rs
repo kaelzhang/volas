@@ -3,7 +3,7 @@
 //! governs localization, calendar fields, rendering and time-frame boundaries.
 
 use std::sync::Arc;
-use std::fmt::Write;
+use std::fmt;
 use crate::datetime::{self, Civil};
 use crate::error::{Result, VolasError};
 
@@ -13,6 +13,7 @@ mod posix;
 mod rules;
 mod tzif;
 pub use cursor::TzCursor;
+pub use database::{read_zone_file, ZoneReadError};
 pub use rules::ZoneRules;
 #[cfg(test)]
 mod tests;
@@ -69,12 +70,24 @@ impl Tz {
     ///
     /// # Errors
     ///
-    /// Returns [`VolasError::Value`] if `s` is empty, an invalid offset, or an unknown/invalid
-    /// IANA timezone name, or [`VolasError::Io`] if loading zoneinfo data fails.
+    /// Returns [`VolasError::Value`] if `s` is empty, an invalid offset, an unknown/invalid
+    /// IANA timezone name, or if loading zoneinfo data fails.
     pub fn parse(s: &str) -> Result<Tz> {
         let s = s.trim();
         if let Some(fixed) = Self::parse_fixed(s) { return fixed; }
         database::load(s)
+    }
+
+    /// Canonicalize a timezone name (`"UTC"`, normalized fixed offset, or validated IANA key).
+    pub fn canonicalize(name: &str) -> Result<String> {
+        let s = name.trim();
+        if let Some(fixed) = Self::parse_fixed(s) {
+            return fixed.map(|tz| tz.name());
+        }
+        if !database::valid_key(s) {
+            return Err(VolasError::Value(format!("invalid timezone key {s:?}")));
+        }
+        Ok(s.to_string())
     }
 
     /// Parse a fixed-zone specification, returning `None` for a named key.
@@ -210,11 +223,19 @@ impl Tz {
     #[doc(hidden)]
     pub fn localize_values(&self, values: &[i64], from: &Tz) -> Result<Vec<i64>> {
         let (mut source, mut target) = (from.cursor(), self.cursor());
-        crate::stats::try_collect(values.len(), values.iter().map(|&ns| {
-            if ns == datetime::NAT { return Ok(ns); }
-            let wall = ns as i128 + source.offset_secs_at(ns) as i128 * 1_000_000_000;
-            target.localize_wall_ns(wall)
-        }))
+        let budget = crate::MemoryBudget::host_default();
+        let ws = budget.workspace("localized datetime values");
+        let mut out = ws.vec::<i64>(values.len())?;
+        for &ns in values {
+            let localized = if ns == datetime::NAT {
+                ns
+            } else {
+                let wall = ns as i128 + source.offset_secs_at(ns) as i128 * 1_000_000_000;
+                target.localize_wall_ns(wall)?
+            };
+            out.try_push(localized, &ws)?;
+        }
+        Ok(out.into_parts().0)
     }
 
     /// Replace civil fields, keeping the side of a fold when the destination
@@ -258,12 +279,12 @@ impl Tz {
 
     /// Write the zone name into an existing text buffer, borrowing named-zone
     /// abbreviations and writing fixed offsets without an intermediate String.
-    pub(crate) fn write_zone_name(&self, ns: i64, out: &mut String) {
+    pub(crate) fn write_zone_name(&self, ns: i64, out: &mut impl fmt::Write) {
         match self {
             Tz::Naive => {},
-            Tz::Utc => out.push_str("UTC"),
-            Tz::Offset(s) => { out.push_str("UTC"); write_offset(*s, ":", out); },
-            Tz::Named(rules) => out.push_str(&rules.reading(ns.div_euclid(1_000_000_000)).abbr),
+            Tz::Utc => { let _ = out.write_str("UTC"); },
+            Tz::Offset(s) => { let _ = out.write_str("UTC"); write_offset(*s, ":", out); },
+            Tz::Named(rules) => { let _ = out.write_str(&rules.reading(ns.div_euclid(1_000_000_000)).abbr); },
         }
     }
 
@@ -473,7 +494,7 @@ pub fn format_offset(secs: i32, sep: &str) -> String {
     out
 }
 
-pub(crate) fn write_offset(secs: i32, sep: &str, out: &mut String) {
+pub(crate) fn write_offset(secs: i32, sep: &str, out: &mut impl fmt::Write) {
     let sign = if secs < 0 { '-' } else { '+' };
     let a = secs.unsigned_abs();
     write!(out, "{sign}{:02}{sep}{:02}", a / 3600, a % 3600 / 60).unwrap();

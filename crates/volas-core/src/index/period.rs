@@ -77,14 +77,15 @@ impl Index {
             if count == 0 {
                 return Err(VolasError::Key(format!("label {text:?} not found")));
             }
-            let mut positions = crate::reserve_rows(count, "datetime label positions")?;
-            positions.extend(
-                slice
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &ns)| (ns >= lo && ns < hi).then_some(i)),
-            );
-            Ok(Some(PeriodRows::Positions(positions)))
+            let budget = crate::MemoryBudget::host_default();
+            let ws = budget.workspace("datetime label positions");
+            let mut positions = ws.vec::<usize>(count)?;
+            for (i, &ns) in slice.iter().enumerate() {
+                if ns >= lo && ns < hi {
+                    positions.try_push(i, &ws)?;
+                }
+            }
+            Ok(Some(PeriodRows::Positions(positions.into_parts().0)))
         }
     }
 }

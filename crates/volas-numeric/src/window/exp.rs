@@ -1,92 +1,13 @@
-use std::collections::VecDeque;
-use std::mem::size_of;
-
-use crate::{SpillBudget, SpillExhausted};
-
-use super::charge;
-
-struct BudgetedDeque<'a, T> {
-    deque: VecDeque<T>,
-    budget: &'a SpillBudget,
-    charged: u128,
-}
-
-impl<'a, T> BudgetedDeque<'a, T> {
-    fn new(budget: &'a SpillBudget) -> Self {
-        Self { deque: VecDeque::new(), budget, charged: 0 }
-    }
-
-    fn clear(&mut self) {
-        self.deque.clear();
-    }
-
-    #[inline]
-    fn front(&self) -> Option<&T> {
-        self.deque.front()
-    }
-
-    #[inline]
-    fn back(&self) -> Option<&T> {
-        self.deque.back()
-    }
-
-    #[inline]
-    fn pop_front(&mut self) -> Option<T> {
-        self.deque.pop_front()
-    }
-
-    #[inline]
-    fn pop_back(&mut self) -> Option<T> {
-        self.deque.pop_back()
-    }
-
-    #[inline]
-    fn try_push_back(&mut self, value: T) -> Result<(), SpillExhausted> {
-        if self.deque.len() == self.deque.capacity() {
-            self.grow()?;
-        }
-        self.deque.push_back(value);
-        Ok(())
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn grow(&mut self) -> Result<(), SpillExhausted> {
-        let next_cap = self.deque.capacity().checked_mul(2).ok_or(SpillExhausted)?.max(4);
-        let next_bytes = next_cap as u128 * size_of::<T>() as u128;
-        let guard = self.budget.hold(next_bytes)?;
-        let mut grown = VecDeque::new();
-        grown.try_reserve_exact(next_cap).map_err(|_| SpillExhausted)?;
-        let actual_bytes = grown.capacity() as u128 * size_of::<T>() as u128;
-        let extra = actual_bytes.saturating_sub(next_bytes);
-        let extra_guard = self.budget.hold(extra)?;
-        grown.extend(self.deque.drain(..));
-        let old = std::mem::replace(&mut self.deque, grown);
-        drop(old);
-        std::mem::forget(guard);
-        std::mem::forget(extra_guard);
-        let old_charged = self.charged;
-        self.charged = actual_bytes;
-        self.budget.release(old_charged);
-        Ok(())
-    }
-}
-
-impl<T> Drop for BudgetedDeque<'_, T> {
-    fn drop(&mut self) {
-        self.deque = VecDeque::new();
-        self.budget.release(self.charged);
-    }
-}
+use crate::{SpillBudget, SpillDeque, SpillExhausted};
 
 /// Monotone maximum of the current finite window.
 pub struct PeakWindow<'a> {
-    deque: BudgetedDeque<'a, (usize, f64)>,
+    deque: SpillDeque<'a, (usize, f64)>,
 }
 
 impl<'a> PeakWindow<'a> {
     pub fn with_budget(budget: &'a SpillBudget) -> Self {
-        Self { deque: BudgetedDeque::new(budget) }
+        Self { deque: SpillDeque::new(budget) }
     }
 
     pub fn try_rebuild(
@@ -96,14 +17,13 @@ impl<'a> PeakWindow<'a> {
         sq: impl Fn(usize) -> f64,
     ) -> Result<(), SpillExhausted> {
         let count = end_inclusive + 1 - start;
-        charge(count);
-        if count <= self.deque.deque.capacity() {
+        if count <= self.deque.capacity() {
             self.deque.clear();
             for j in start..=end_inclusive {
                 self.try_push(j, sq(j)).expect("the whole window fits the existing deque");
             }
         } else {
-            let mut staged = Self::with_budget(self.deque.budget);
+            let mut staged = Self::with_budget(self.deque.budget());
             for j in start..=end_inclusive {
                 staged.try_push(j, sq(j))?;
             }

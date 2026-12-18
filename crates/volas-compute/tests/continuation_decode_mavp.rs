@@ -29,6 +29,31 @@ fn mavp_codec(min_period: usize, max_period: usize, matype: usize) -> IndicatorC
     .expect("valid mavp codec")
 }
 
+fn capture_mavp_state(
+    codec: &IndicatorCodec,
+    prices: &Column,
+    periods: &Column,
+    source: &MavpSource,
+    rows: std::ops::Range<usize>,
+    ws: &volas_core::materialization::AdmittedWorkspace,
+) -> (Column, volas_compute::IndicatorState) {
+    let mut cap = codec
+        .prepare_capture(volas_compute::CaptureRequest {
+            input: IndicatorInput {
+                columns: &[prices, periods],
+                origin: volas_core::PhysicalRow(source.coverage().start),
+            },
+            rows: volas_core::PhysicalRow(rows.start)..volas_core::PhysicalRow(rows.end),
+            marks: &[],
+            initial: None,
+        })
+        .unwrap()
+        .capture(ws)
+        .unwrap();
+    codec.retain_mavp_prefix(&mut cap.end, source, ws).unwrap();
+    (cap.values, cap.end)
+}
+
 #[test]
 fn mavp_forged_unseeded_boundary_stage_and_zero_or_nan_kernel_is_refused() {
     let n = 160;
@@ -40,8 +65,7 @@ fn mavp_forged_unseeded_boundary_stage_and_zero_or_nan_kernel_is_refused() {
         for matype in [1_usize, 3, 4, 6, 7, 8] {
             let codec = mavp_codec(2, 5, matype);
             let source = MavpSource::new(&prices, &periods, 0..n, keep_from).unwrap();
-            let pass = codec.capture_mavp_pass(&source, 0..n, &[], ws).unwrap();
-            let state = codec.restore_mavp(&pass.after, &source, ws).unwrap();
+            let (_, state) = capture_mavp_state(&codec, &prices, &periods, &source, 0..n, ws);
             let record = encode_record(&codec, &state, ws);
             codec
                 .decode_state_with_mavp_source(&record.pack(), Some(&source), ws)
@@ -99,8 +123,7 @@ fn mavp_extreme_period_word_is_refused_without_allocation() {
     // Tight 2 MiB cap guarantees any petabyte allocation would immediately fail with MemoryError.
     with_budget(Some(2 << 20), |ws| {
         let source = MavpSource::new(&prices, &periods, 0..n, 0).unwrap();
-        let pass = codec.capture_mavp_pass(&source, 0..n, &[], ws).unwrap();
-        let state = codec.restore_mavp(&pass.after, &source, ws).unwrap();
+        let (_, state) = capture_mavp_state(&codec, &prices, &periods, &source, 0..n, ws);
         let record = encode_record(&codec, &state, ws);
         codec
             .decode_state_with_mavp_source(&record.pack(), Some(&source), ws)
@@ -127,8 +150,7 @@ fn mavp_out_of_range_fractional_or_nan_period_word_is_refused() {
 
     with_budget(Some(4 << 20), |ws| {
         let source = MavpSource::new(&prices, &periods, 0..n, 0).unwrap();
-        let pass = codec.capture_mavp_pass(&source, 0..n, &[], ws).unwrap();
-        let state = codec.restore_mavp(&pass.after, &source, ws).unwrap();
+        let (_, state) = capture_mavp_state(&codec, &prices, &periods, &source, 0..n, ws);
         let record = encode_record(&codec, &state, ws);
         codec
             .decode_state_with_mavp_source(&record.pack(), Some(&source), ws)
@@ -161,8 +183,7 @@ fn mavp_duplicate_or_out_of_order_lanes_are_refused() {
 
     with_budget(Some(4 << 20), |ws| {
         let source = MavpSource::new(&prices, &periods, 0..n, 0).unwrap();
-        let pass = codec.capture_mavp_pass(&source, 0..n, &[], ws).unwrap();
-        let state = codec.restore_mavp(&pass.after, &source, ws).unwrap();
+        let (_, state) = capture_mavp_state(&codec, &prices, &periods, &source, 0..n, ws);
         let record = encode_record(&codec, &state, ws);
         codec
             .decode_state_with_mavp_source(&record.pack(), Some(&source), ws)
@@ -215,8 +236,7 @@ fn mavp_truncated_packed_stage_words_are_refused() {
         for matype in [0_usize, 1] {
             let codec = mavp_codec(2, 4, matype);
             let source = MavpSource::new(&prices, &periods, 0..n, 20).unwrap();
-            let pass = codec.capture_mavp_pass(&source, 0..n, &[], ws).unwrap();
-            let state = codec.restore_mavp(&pass.after, &source, ws).unwrap();
+            let (_, state) = capture_mavp_state(&codec, &prices, &periods, &source, 0..n, ws);
             let record = encode_record(&codec, &state, ws);
 
             // Untampered record round-trips bit-for-bit.
@@ -245,8 +265,7 @@ fn mavp_trima_delayed_slide_window_overclaim_is_refused() {
 
     with_budget(Some(4 << 20), |ws| {
         let source = MavpSource::new(&prices, &periods, 0..n, 0).unwrap();
-        let pass = codec.capture_mavp_pass(&source, 0..n, &[], ws).unwrap();
-        let state = codec.restore_mavp(&pass.after, &source, ws).unwrap();
+        let (_, state) = capture_mavp_state(&codec, &prices, &periods, &source, 0..n, ws);
         let record = encode_record(&codec, &state, ws);
 
         let (obs_count, lane_start) = mavp_layout(&record.words);
@@ -273,15 +292,15 @@ fn mavp_trima_delayed_slide_window_overclaim_is_refused() {
         let step = codec
             .step(
                 &mut restored,
-                IndicatorInput { columns: &[&full_prices, &full_periods], origin: 0 },
-                n,
+                IndicatorInput { columns: &[&full_prices, &full_periods], origin: volas_core::PhysicalRow(0) },
+                volas_core::PhysicalRow(n),
                 ws,
             )
             .expect("step restored TRIMA");
 
         let full_source = MavpSource::new(&full_prices, &full_periods, 0..n + 1, 0).unwrap();
-        let fresh = codec.capture_mavp_pass(&full_source, 0..n + 1, &[], ws).unwrap();
-        let expected = fresh.values.numeric_scalar_at(n).unwrap();
+        let (fresh_values, _) = capture_mavp_state(&codec, &full_prices, &full_periods, &full_source, 0..n + 1, ws);
+        let expected = fresh_values.numeric_scalar_at(n).unwrap();
         assert_eq!(step, IndicatorStep::Value(expected));
         assert!(matches!(expected, Scalar::F64(v) if v.is_finite()));
     });
@@ -299,8 +318,7 @@ fn mavp_retained_observation_tail_shorter_than_widest_stage_is_refused() {
     with_budget(Some(4 << 20), |ws| {
         // Capture across all rows, then seal keep_from=20 so the 8 unseeded observations are retained.
         let source = MavpSource::new(&prices, &periods, 0..n, 0).unwrap();
-        let pass = codec.capture_mavp_pass(&source, 0..n, &[], ws).unwrap();
-        let mut state = codec.restore_mavp(&pass.after, &source, ws).unwrap();
+        let (_, mut state) = capture_mavp_state(&codec, &prices, &periods, &source, 0..n, ws);
         let compacted_source = source.with_keep_from(20).unwrap();
         codec.retain_mavp_prefix(&mut state, &compacted_source, ws).unwrap();
 
@@ -336,8 +354,7 @@ fn mavp_invalid_complete_count_is_refused() {
 
     with_budget(Some(4 << 20), |ws| {
         let source = MavpSource::new(&prices, &periods, 0..n, 0).unwrap();
-        let pass = codec.capture_mavp_pass(&source, 0..n, &[], ws).unwrap();
-        let state = codec.restore_mavp(&pass.after, &source, ws).unwrap();
+        let (_, state) = capture_mavp_state(&codec, &prices, &periods, &source, 0..n, ws);
         let record = encode_record(&codec, &state, ws);
         codec
             .decode_state_with_mavp_source(&record.pack(), Some(&source), ws)
@@ -369,8 +386,7 @@ fn mavp_warmup_ieee_observations_preserve_bits_and_refuse_out_of_span_coordinate
     with_budget(Some(4 << 20), |ws| {
         // Seal the prefix before period-5 or period-10 seeds (keep_from = 12 -> 4 retained rows).
         let source = MavpSource::new(&prices, &periods, 0..n, 0).unwrap();
-        let pass = codec.capture_mavp_pass(&source, 0..n, &[], ws).unwrap();
-        let mut state = codec.restore_mavp(&pass.after, &source, ws).unwrap();
+        let (_, mut state) = capture_mavp_state(&codec, &prices, &periods, &source, 0..n, ws);
         let compacted_source = source.with_keep_from(n).unwrap();
         codec.retain_mavp_prefix(&mut state, &compacted_source, ws).unwrap();
 
@@ -420,8 +436,7 @@ fn mavp_malformed_selected_stage_decoders_are_refused() {
         // 1. mavp:2,5,0 — invalid window length (-1.0) in selected finite stage.
         let finite_codec = mavp_codec(2, 5, 0);
         let source = MavpSource::new(&prices, &periods, 0..n, 0).unwrap();
-        let pass = finite_codec.capture_mavp_pass(&source, 0..n, &[], ws).unwrap();
-        let state = finite_codec.restore_mavp(&pass.after, &source, ws).unwrap();
+        let (_, state) = capture_mavp_state(&finite_codec, &prices, &periods, &source, 0..n, ws);
         let mut finite_rec = encode_record(&finite_codec, &state, ws);
         finite_codec
             .decode_state_with_mavp_source(&finite_rec.pack(), Some(&source), ws)
@@ -436,8 +451,7 @@ fn mavp_malformed_selected_stage_decoders_are_refused() {
 
         // 2. mavp:2,5,1 — switch to warm-up activity (slot 0 = 0.0) with invalid count (slot 4 = 99.0).
         let rec_codec = mavp_codec(2, 5, 1);
-        let pass = rec_codec.capture_mavp_pass(&source, 0..n, &[], ws).unwrap();
-        let state = rec_codec.restore_mavp(&pass.after, &source, ws).unwrap();
+        let (_, state) = capture_mavp_state(&rec_codec, &prices, &periods, &source, 0..n, ws);
         let mut rec = encode_record(&rec_codec, &state, ws);
         rec_codec
             .decode_state_with_mavp_source(&rec.pack(), Some(&source), ws)

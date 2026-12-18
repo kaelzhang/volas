@@ -298,7 +298,7 @@ fn a_bare_default_resolves_through_the_same_column_precedence() {
     assert!(from_bare.equals(&from_explicit));
     assert!(parse("not_a_column").is_ok());
     assert!(matches!(execute(&plain, &parse("not_a_column").unwrap(), Default::default()),
-        Err(volas_directive::ServiceError::Core(volas_core::VolasError::Directive(_)))));
+        Err(volas_directive::ServiceError::Directive(volas_directive::DirectiveError::Directive(_)))));
 }
 
 #[test]

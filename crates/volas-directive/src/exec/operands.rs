@@ -5,7 +5,8 @@ use std::cell::OnceCell;
 
 use volas_core::{Column, DataFrame, MemoryBudget, Result, SliceMode, VolasError};
 
-use crate::exec::evaluate_node;
+use crate::exec::{evaluate_node, ExecResult};
+use crate::live::DirectiveError;
 use crate::operands::{input_column, operand, require_numeric, Frame};
 use crate::types::{BoundNode, Node};
 
@@ -65,17 +66,17 @@ impl<'a> Operands<'a> {
         Ok(self.df.sliced(window, self.start))
     }
 
-    pub(crate) fn column(&self, slot: usize, default: &str, budget: &mut MemoryBudget) -> Result<Cow<'_, Column>> {
+    pub(crate) fn column(&self, slot: usize, default: &str, budget: &mut MemoryBudget) -> ExecResult<Cow<'_, Column>> {
         let (input, start) = self.input(slot, default, budget)?;
         let end = start + self.len();
         if start == 0 && end == input.len() {
             return Ok(input);
         }
-        crate::exec::slice_operand(&input, start, end, budget).map(Cow::Owned)
+        Ok(Cow::Owned(crate::exec::slice_operand(&input, start, end, budget)?))
     }
 
     /// Resolve a typed operand and the first row of its requested range.
-    pub(crate) fn input(&self, slot: usize, default: &str, budget: &mut MemoryBudget) -> Result<(Cow<'_, Column>, usize)> {
+    pub(crate) fn input(&self, slot: usize, default: &str, budget: &mut MemoryBudget) -> ExecResult<(Cow<'_, Column>, usize)> {
         let (input, start) = match operand(self.series, slot) {
             Some(Node::Data(name)) => (input_column(&self.df, name)?, self.start),
             Some(Node::Name(name)) if self.df.has_column(name) => (input_column(&self.df, name)?, self.start),
@@ -91,13 +92,13 @@ impl<'a> Operands<'a> {
                 return Ok((Cow::Owned(column), 0));
             }
             None if default.is_empty() => {
-                return Err(VolasError::Directive(format!("series argument #{slot} is required")));
+                return Err(DirectiveError::Directive(format!("series argument #{slot} is required")).into());
             }
             None => (input_column(&self.df, default)?, self.start),
         };
         require_numeric(input)?;
         if start.checked_add(self.len()).is_none_or(|end| end > input.len()) {
-            return Err(VolasError::Shape(format!("series argument #{slot} does not cover the requested rows")));
+            return Err(VolasError::Shape(format!("series argument #{slot} does not cover the requested rows")).into());
         }
         Ok((Cow::Borrowed(input), start))
     }

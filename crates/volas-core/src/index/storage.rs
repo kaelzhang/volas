@@ -1,12 +1,9 @@
 //! Label storage capacity and invariants.
 
 use super::*;
-use crate::column::capacity::{
-    buffer_growth_layout, resident_buffer, string_growth_layout, visit_string_allocations,
-    AllocationGrowth, ResidentAllocation,
-};
+use crate::bounds::admit_rows;
 use crate::datetime::NAT;
-use crate::materialization::{capacity_overflow, growth_capacity};
+use crate::materialization::{capacity_overflow, growth_capacity, AdmittedWorkspace};
 
 impl Index {
     /// Byte footprint of materializing `[start, end)` of this index.
@@ -29,17 +26,6 @@ impl Index {
         }
     }
 
-    pub(crate) fn visit_resident_allocations(&self, mut visit: impl FnMut(ResidentAllocation, u128)) {
-        match &self.kind {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => (),
-            IndexKind::Int64(buffer) | IndexKind::Datetime(buffer, _) => {
-                let (id, bytes) = resident_buffer(buffer);
-                visit(id, bytes);
-            }
-            IndexKind::Str(buffer) => visit_string_allocations(buffer, visit),
-        }
-    }
-
     pub(in crate::index) fn materializes_range_for(&self, explicit_integer: bool) -> bool {
         matches!(&self.kind, IndexKind::IntRange(_))
             || (explicit_integer && matches!(&self.kind, IndexKind::Range { .. }))
@@ -58,89 +44,28 @@ impl Index {
         admit_rows(needed)?;
         Ok(growth_capacity(held, needed).min(crate::MAX_ROWS))
     }
-
-    pub(crate) fn visit_frame_growth(
-        &self,
-        incoming: &Index,
-        added: usize,
-        replaces: bool,
-        shared_index: bool,
-        visit: impl FnMut(AllocationGrowth),
-    ) -> Result<()> {
-        let explicit_integer = match &incoming.kind {
-            IndexKind::Int64(_) | IndexKind::IntRange(_) => true,
-            IndexKind::Range { .. } => !incoming.is_unlabelled(),
-            _ => false,
-        };
-        let materializes_range = !(replaces && added == 0)
-            && self.materializes_range_for(explicit_integer);
-        let bytes = match &incoming.kind {
-            IndexKind::Str(labels) if added != 0 => {
-                labels.slice_payload_bytes(usize::from(replaces), incoming.len())
-            }
-            _ => 0,
-        };
-        let bytes = usize::try_from(bytes)
-            .map_err(|_| crate::materialization::capacity_overflow("index growth"))?;
-        let staged = shared_index || match &self.kind {
-            IndexKind::Int64(buf) | IndexKind::Datetime(buf, _) => {
-                added != 0 && !buf.is_reserved_from(buf.len(), added)
-            }
-            _ => self.string_growth_needs_staging(added, bytes)?,
-        };
-        self.visit_growth_allocations(added, bytes, materializes_range, staged, visit)
-    }
-
-    pub(crate) fn visit_growth_allocations(
-        &self,
-        added: usize,
-        str_bytes: usize,
-        materializes_range: bool,
-        cloned: bool,
-        mut visit: impl FnMut(AllocationGrowth),
-    ) -> Result<()> {
-        if added == 0 && !materializes_range {
-            self.visit_resident_allocations(|id, bytes| visit(AllocationGrowth::new(id, bytes, None)));
-            return Ok(());
-        }
-        match &self.kind {
-            IndexKind::Range { .. } if !materializes_range => (),
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
-                let bytes = self.materialized_range_capacity(added)? as u128 * size_of::<i64>() as u128;
-                let empty = ResidentAllocation::Values(crate::buffer::BufferAllocation::RustVec(0));
-                visit(AllocationGrowth::new(empty, 0, Some(bytes)));
-            }
-            IndexKind::Int64(buffer) | IndexKind::Datetime(buffer, _) => {
-                visit(buffer_growth_layout(buffer, buffer.len(), added, cloned)?);
-            }
-            IndexKind::Str(buffer) => {
-                // The label at a replaced row is retained, so only the tail is written.
-                for part in string_growth_layout(buffer, added, str_bytes, false, cloned)? {
-                    visit(part);
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 /// The single label-invariant owner, used by every explicit constructor.
 pub(super) fn validate_labels(kind: &IndexKind, budget: &crate::MemoryBudget) -> Result<LabelOrder> {
+    let ws = budget.workspace("index label uniqueness table");
     match kind {
-        IndexKind::Datetime(labels, _) => {
-            if labels.first() == Some(&NAT) || labels.windows(2).any(|w| w[1] == NAT || w[0] >= w[1]) {
-                return invalid_datetime_labels(labels, budget);
-            }
-            Ok(LabelOrder::ascending(labels.len()))
-        }
-        IndexKind::Int64(labels) => require_unique_labels(labels.as_slice(), "int64", budget),
+        IndexKind::Datetime(labels, _) => validate_datetime_slice_order(labels.as_slice(), &ws),
+        IndexKind::Int64(labels) => require_unique_labels(labels.as_slice(), "int64", &ws),
         IndexKind::IntRange(labels) => Ok(labels.order()),
-        IndexKind::Str(labels) => require_unique_labels(&labels.cells(), "str", budget),
+        IndexKind::Str(labels) => require_unique_labels(&labels.cells(), "str", &ws),
         IndexKind::Range { start, len } => {
             validate_range(*start, *len)?;
             Ok(LabelOrder::ascending(*len))
         }
     }
+}
+
+pub(super) fn validate_datetime_slice_order(labels: &[i64], ws: &AdmittedWorkspace) -> Result<LabelOrder> {
+    if labels.first() == Some(&NAT) || labels.windows(2).any(|w| w[1] == NAT || w[0] >= w[1]) {
+        return invalid_datetime_labels(labels, ws);
+    }
+    Ok(LabelOrder::ascending(labels.len()))
 }
 
 /// The range invariant shared by explicit construction and append plans.
@@ -162,12 +87,12 @@ pub(super) fn range_overflow() -> VolasError { VolasError::Overflow("range index
 /// Detailed failures stay off the valid, single-pass datetime construction path.
 #[cold]
 #[inline(never)]
-fn invalid_datetime_labels(labels: &[i64], budget: &crate::MemoryBudget) -> Result<LabelOrder> {
+fn invalid_datetime_labels(labels: &[i64], ws: &AdmittedWorkspace) -> Result<LabelOrder> {
     if labels.contains(&NAT) {
         return Err(VolasError::Value(
             "a DatetimeIndex must be without NaT; drop or fill the missing index timestamps first".into()));
     }
-    require_unique_labels(labels, "datetime", budget)?;
+    require_unique_labels(labels, "datetime", ws)?;
     Err(datetime_order_error())
 }
 
@@ -195,48 +120,36 @@ pub(super) fn require_no_missing_labels(col: &Column, kind: &str) -> Result<()> 
 /// Label access assumes unique labels (a duplicate-label
 /// index makes `.loc[label]` ill-defined (one row or many?), so it is rejected
 /// at creation — the same creation-time guard as the NA-label rule above.
-fn require_unique_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str,
-    budget: &crate::MemoryBudget,
+pub(super) fn require_unique_labels<R: LabelRun + ?Sized>(
+    labels: &R,
+    kind: &str,
+    ws: &AdmittedWorkspace,
 ) -> Result<LabelOrder> {
     if labels.strictly(true) {
         // The same pass proves uniqueness and order for an increasing index.
         return Ok(LabelOrder { increasing: true, decreasing: labels.count() <= 1 });
     }
-    unique_unordered_labels_in_budget(labels, kind, budget)
-}
-
-#[cfg(test)]
-pub(super) fn unique_unordered_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Result<LabelOrder> {
-    unique_unordered_labels_in_budget(labels, kind, &crate::MemoryBudget::host_default())
+    unique_unordered_labels_in_workspace(labels, kind, ws)
 }
 
 /// Strictly decreasing labels also prove uniqueness without a set. Only
-/// unordered labels need hashing, admitted against `budget` and reserved
-/// fallibly in progressive chunks so early duplicates avoid full preallocation.
+/// unordered labels need hashing, admitted against `ws` via `AdmittedHashSet`.
 #[cold]
 #[inline(never)]
-fn unique_unordered_labels_in_budget<R: LabelRun + ?Sized>(
+fn unique_unordered_labels_in_workspace<R: LabelRun + ?Sized>(
     labels: &R,
     kind: &str,
-    budget: &crate::MemoryBudget,
+    ws: &AdmittedWorkspace,
 ) -> Result<LabelOrder> {
     if labels.strictly(false) {
         return Ok(LabelOrder { increasing: labels.count() <= 1, decreasing: true });
     }
     let total = labels.count();
-    let bytes = crate::materialization::hashtable_bytes(total, size_of::<&R::Label>());
-    budget.check_transient(total, bytes, "index label uniqueness table")?;
-    let mut seen = crate::SeededHashSet::default();
-    crate::grow_hashset_in_budget(budget, &mut seen, total, "index label uniqueness table")?;
+    let table_ws = ws.with_role("index label uniqueness table");
+    let mut seen = table_ws.hash_set::<&R::Label>(0)?;
     for i in 0..total {
         let label = labels.at(i);
-        if seen.len() == seen.capacity() {
-            crate::grow_hashset_in_budget(
-                budget,
-                &mut seen, total, "index label uniqueness table",
-            )?;
-        }
-        if !seen.insert(label) {
+        if !seen.try_insert(label, &table_ws)? {
             return Err(duplicate_label_error(kind));
         }
     }

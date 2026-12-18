@@ -99,7 +99,7 @@ fn exact_division_admits_live_limbs_before_mutation() {
     assert_eq!(before, 0x7e08_8aec_64c5_1610);
     let (success, measured) = measure(before_bytes, || exact.try_step_in(4, term));
     success.unwrap();
-    let peak = step.peak_bytes();
+    let peak = step.report().peak_bytes;
     assert!(peak > before_bytes);
     assert!(measured <= peak && peak * 10 <= measured * 11, "authorized {peak}, measured {measured}");
 
@@ -121,11 +121,11 @@ fn exact_division_admits_live_limbs_before_mutation() {
     let (projected, measured) = measure(exact.resident_bytes(), || exact.try_divided_by_in(&divisor));
     let bits = projected.unwrap().unwrap().to_bits();
     assert_eq!(bits, 0x7e08_8aec_64c5_1610);
-    assert!(measured <= step.peak_bytes());
-    account.set_cap(step.peak_bytes() - 1);
+    assert!(measured <= step.report().peak_bytes);
+    account.set_cap(step.report().peak_bytes - 1);
     let (refused, observed) = measure(retry.resident_bytes(), || retry.try_divided_by_in(&divisor));
     assert_eq!(refused, Err(SpillExhausted));
-    assert!(observed < step.peak_bytes());
+    assert!(observed < step.report().peak_bytes);
     account.set_cap(u128::MAX);
     assert_eq!(bits, retry.try_divided_by_in(&divisor).unwrap().unwrap().to_bits());
 
@@ -161,23 +161,23 @@ fn quotient_window_growth_keeps_the_old_and_new_allocations_debited() {
     first.unwrap();
     assert_eq!(single, initial);
     assert_eq!(window.resident_bytes(), initial);
-    assert_eq!(budget.live_bytes(), initial);
+    assert_eq!(budget.report().live_bytes, initial);
     account.set_cap(growth - 1);
     let (refusal, measured) = measure(initial, || window.try_step_in(1, |_, _| Ok(None)));
     assert_eq!(refusal, Err(SpillExhausted));
     assert!(measured < growth);
-    assert_eq!(budget.live_bytes(), initial);
+    assert_eq!(budget.report().live_bytes, initial);
     account.set_cap(growth);
     budget.reset_peak();
     let (result, measured) = measure(initial, || window.try_step_in(1, |_, _| Ok(None)));
     result.unwrap();
     assert_eq!(measured, growth);
-    assert_eq!(budget.peak_bytes(), growth);
+    assert_eq!(budget.report().peak_bytes, growth);
     assert_eq!(window.resident_bytes(), grown);
-    assert_eq!(budget.live_bytes(), grown);
+    assert_eq!(budget.report().live_bytes, grown);
     assert_eq!(window.try_divided_by_in(WideSum::of(1.0)), Ok(None));
     drop(window);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }
 
 #[test]
@@ -190,12 +190,12 @@ fn allocator_refusal_refunds_the_parent_debit_for_retry() {
     let refused = RecoveryBox::try_new(payload, &budget);
     REFUSE_NEXT.with(|refuse| assert!(!refuse.get()));
     assert!(matches!(refused, Err(SpillExhausted)));
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 
     let owned = RecoveryBox::try_new(payload, &budget).unwrap();
     assert_eq!(*owned, payload);
     drop(owned);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }
 
 #[test]
@@ -224,5 +224,5 @@ fn fixed_and_dynamic_quotients_agree_at_binary64_midpoints() {
     assert_eq!(round_ratio_f64(&carry, &FixedUint::ONE, -54), 1.0);
     assert_eq!(round_ratio_f64(&carry, &FixedUint::ONE, 970), f64::INFINITY);
     assert_eq!(round_ratio_wide(&carry, &FixedUint::ONE, -1454).parts(), (1.0, -1400));
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }

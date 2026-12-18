@@ -80,7 +80,7 @@ pub(crate) fn cog_window(
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<f64> {
     let [num, den] = cog_sums_newest_first(prices.clone(), budget)
-        .map_err(|_| crate::admission::spill_error(workspace, "center of gravity recovery"))?;
+        .map_err(|_| workspace.over_budget_for_spill("center of gravity recovery"))?;
     let (n, d) = (num.value(), den.value());
     if n.is_finite() && d.is_finite() && (d != 0.0 || den.is_exact()) {
         Ok(cog_value(n, d))
@@ -104,7 +104,7 @@ fn cog_recover(
 
     let scale = fit(period) * fit(period);
     let inverse = 1.0 / scale;
-    let memory = |_| crate::admission::spill_error(workspace, "center of gravity recovery");
+    let memory = |_| workspace.over_budget_for_spill("center of gravity recovery");
     if prices.clone().all(|p| (p * scale) * inverse == p) {
         let [num, den] = cog_sums_newest_first(prices.map(|p| p * scale), budget).map_err(memory)?;
         return Ok(cog_value(num.value(), den.value()));
@@ -139,7 +139,7 @@ pub(crate) fn rci_with_workspace(
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
-    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
     if period < 2 || period > n {
         return Ok(out);
     }
@@ -148,10 +148,8 @@ pub(crate) fn rci_with_workspace(
     let p = period as f64;
     let t_mean = (p + 1.0) / 2.0;
     let t_ss: f64 = (1..=period).map(|t| (t as f64 - t_mean).powi(2)).sum();
-    let out_live = out.capacity() as u128 * size_of::<f64>() as u128;
-    let mut idx: Vec<usize> = workspace.alloc_vec(period, out_live)?;
-    let idx_live = out_live + idx.capacity() as u128 * size_of::<usize>() as u128;
-    let mut prank: Vec<f64> = workspace.alloc_vec(period, idx_live)?;
+    let (mut idx, _idx_owner) = workspace.vec::<usize>(period)?.into_parts();
+    let (mut prank, _prank_owner) = workspace.vec::<f64>(period)?.into_parts();
     prank.resize(period, 0.0);
     for i in (period - 1)..n {
         let w = &close[i + 1 - period..=i];
@@ -276,7 +274,7 @@ mod tests {
 
     #[test]
     fn rsi_cmo_resume_and_flat_window_arms() {
-        use crate::column_kernel::gain_loss::GainLossCodec;
+        use crate::resume::gain_loss::GainLossCodec;
         use crate::raw::codec_test_support::{capture_words, resume_batch};
         use crate::IndicatorKernel;
         let close = series(120);

@@ -97,7 +97,6 @@ def test_a_window_keeps_recursive_composites():
     w = volas.DataFrame(seed, window=5, max_lookback=['keltner:5'])
     for i in range(40, N):
         w.append(volas.DataFrame({k: v[i:i + 1] for k, v in COLS.items()}))
-    assert w._physical_height < N - 40
     assert w.is_computed('keltner:5')
     want = volas.DataFrame({k: v[:N] for k, v in COLS.items()}).exec('keltner:5')[-5:]
     assert same_exact(w['keltner:5'].to_numpy(), want)

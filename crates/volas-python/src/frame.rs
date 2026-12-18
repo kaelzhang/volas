@@ -10,9 +10,9 @@ use volas_core::ColumnView;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use volas_core::{
-    CmpOp, Column, DataFrame, DType, Index, IndexKind, MemoryBudget, SliceMode,
+    CmpOp, Column, DataFrame, DType, Index, IndexKind, MemoryBudget,
 };
-use volas_directive::live::LiveFrame;
+use volas_directive::live::{LiveFrame, VisRow, VisibleView};
 
 use crate::cell_scalar::{scalar_to_column, CellScalar};
 use crate::coerce::pyany_to_column;
@@ -39,15 +39,22 @@ pub(crate) fn cells(df: &DataFrame, cols: Vec<Column>) -> PyResult<PyDataFrame> 
 pub(crate) struct Fresh<'a> {
     /// The whole (physical) live frame.
     frame: &'a LiveFrame,
-    /// The visible rows `[start, start + len)`; the whole frame when not windowed.
-    start: usize,
-    len: usize,
+    /// The read-only visible window view published by [`LiveFrame::visible_view`].
+    view: VisibleView<'a>,
 }
 
 impl<'a> Fresh<'a> {
     /// Borrow the whole frame or materialize its visible rows on the caller's ledger.
     pub(crate) fn frame_in(&self, budget: &mut MemoryBudget) -> PyResult<Cow<'a, DataFrame>> {
-        visible_frame_in(self.frame.frame(), self.range(), budget)
+        let physical = self.view.physical_frame();
+        if self.view.height() == physical.height()
+            && (self.view.is_empty()
+                || self.view.resolve_visible_row(VisRow(0)).map(|p| p.0) == Some(0))
+        {
+            Ok(Cow::Borrowed(physical))
+        } else {
+            self.view.slice_frame_in(budget).map(Cow::Owned).map_err(pyerr)
+        }
     }
 
     /// The physical live frame the visible rows are part of (a windowed frame's hidden
@@ -57,35 +64,33 @@ impl<'a> Fresh<'a> {
         self.frame
     }
 
-    /// The visible rows: `(start, len)` in the physical frame.
-    pub(crate) fn range(&self) -> (usize, usize) {
-        (self.start, self.len)
+    /// The read-only visible window view.
+    pub(crate) fn view(&self) -> VisibleView<'a> {
+        self.view
     }
 
-    /// Column `j` as stored with the offset of visible row 0 in it: one cell read in
-    /// O(1), without slicing a windowed frame's visible rows.
-    pub(crate) fn cells(&self, j: usize) -> (&Column, usize) {
-        (&self.frame.frame().columns()[j], self.start)
+    /// The physical row range covered by this visible view.
+    pub(crate) fn phys_range(&self) -> std::ops::Range<usize> {
+        self.view
+            .resolve_visible_slice(VisRow(0), self.view.height())
+            .map(|r| r.start.0..r.end.0)
+            .unwrap_or(0..0)
+    }
+
+    /// Resolve a visible row index to its physical row index.
+    pub(crate) fn resolve_row(&self, vis: usize) -> Option<usize> {
+        self.view.resolve_visible_row(VisRow(vis)).map(|p| p.0)
+    }
+
+    /// Column `j` as stored in the physical frame (for schema/dtype or indexed cell reads
+    /// paired with [`Self::resolve_row`] / [`Self::phys_range`]).
+    pub(crate) fn column(&self, j: usize) -> &'a Column {
+        &self.view.physical_frame().columns()[j]
     }
 
     /// The number of visible rows.
     pub(crate) fn rows(&self) -> usize {
-        self.len
-    }
-}
-
-/// The common materialization boundary for a borrowed row window.
-pub(crate) fn visible_frame_in<'a>(
-    frame: &'a DataFrame,
-    (start, len): (usize, usize),
-    budget: &mut MemoryBudget,
-) -> PyResult<Cow<'a, DataFrame>> {
-    if start == 0 && len == frame.height() {
-        Ok(Cow::Borrowed(frame))
-    } else {
-        frame.slice_rows_in_budget(start, start + len, SliceMode::ReadOnly, budget)
-            .map(Cow::Owned)
-            .map_err(pyerr)
+        self.view.height()
     }
 }
 
@@ -94,15 +99,24 @@ pub(crate) fn visible_frame_in<'a>(
 pub(crate) struct Meta<'a>(&'a PyDataFrame);
 
 impl<'a> Meta<'a> {
-    /// The visible rows: `(start, len)` in the physical frame.
-    pub(crate) fn range(&self) -> (usize, usize) {
-        self.0.logical_range()
+    /// The read-only visible window view.
+    pub(crate) fn view(&self) -> VisibleView<'a> {
+        self.0.inner.visible_view()
+    }
+
+    /// The number of visible rows.
+    pub(crate) fn height(&self) -> usize {
+        self.view().height()
     }
 
     /// The visible rows' labels, where they lie in the frame's index.
     pub(crate) fn labels(&self) -> Labels<'a> {
-        let (start, len) = self.range();
-        Labels::of(self.0.inner.frame().index(), start..start + len)
+        let view = self.view();
+        let phys = view
+            .resolve_visible_slice(VisRow(0), view.height())
+            .map(|r| r.start.0..r.end.0)
+            .unwrap_or(0..0);
+        Labels::of(view.physical_frame().index(), phys)
     }
 }
 
@@ -228,12 +242,6 @@ impl PyDataFrame {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// The logical `[start, len)` row range a windowed frame exposes (the last
-    /// `window` rows); `(0, height)` for an unbounded frame.
-    pub(crate) fn logical_range(&self) -> (usize, usize) {
-        self.inner.logical_range()
-    }
-
     /// THE read gate — the one freshness rule every reader of this frame's values goes
     /// through, and the only way to obtain them: while a cached directive column is stale
     /// (an append or a column write left it to recompute), a read raises instead of
@@ -246,8 +254,7 @@ impl PyDataFrame {
     /// O(cached columns).
     pub(crate) fn read(&self) -> PyResult<Fresh<'_>> {
         self.require_fresh()?;
-        let (start, len) = self.logical_range();
-        Ok(Fresh { frame: &self.inner, start, len })
+        Ok(Fresh { frame: &self.inner, view: self.inner.visible_view() })
     }
 
     /// The freshness rule shared by the read gate and the write paths.
@@ -288,10 +295,9 @@ impl PyDataFrame {
             require_aligned(df.index(), odf.index())?;
             crate::frame_transform::apply_column_op(
                 df,
-                volas_core::ColumnOp::Compare,
                 "compared frame bytes",
                 &mut budget,
-                |pos, a| a.compare(&odf.columns()[pos], op).map_err(pyerr),
+                |pos, a, _| a.compare(&odf.columns()[pos], op).map_err(pyerr),
             )
         } else {
             // a scalar is broadcast and typed per column; a column whose dtype the
@@ -299,10 +305,9 @@ impl PyDataFrame {
             let scalar = CellScalar::of(other)?;
             crate::frame_transform::apply_column_op(
                 df,
-                volas_core::ColumnOp::Compare,
                 "compared frame bytes",
                 &mut budget,
-                |_, c| scalar.compare_column(c, op),
+                |_, c, _| scalar.compare_column(c, op),
             )
         }
     }
@@ -325,10 +330,9 @@ impl PyDataFrame {
         let df = &self.data_view(&mut budget)?;
         crate::frame_transform::apply_column_op(
             df,
-            volas_core::ColumnOp::Unary(volas_core::UnaryOp::FillDir { forward }),
             "filled frame bytes",
             &mut budget,
-            |_, c| c.fill_dir(forward).map_err(pyerr),
+            |_, c, _| c.fill_dir(forward).map_err(pyerr),
         )
     }
 
@@ -378,7 +382,8 @@ impl PyDataFrame {
         for (col, keep, fill) in selections() {
             total_bytes = total_bytes.saturating_add(select_output_bytes(col, keep, fill)?);
         }
-        budget.check_transient(base.height(), total_bytes, "masked frame bytes").map_err(pyerr)?;
+        let _guard = budget.workspace("masked frame bytes").reserve(base.height(), total_bytes).map_err(pyerr)?;
+        drop(_guard);
         let cols = selections().map(|(col, keep, fill)| {
             select_with_budget(col, keep, fill, &mut budget)
         }).collect::<PyResult<Vec<_>>>()?;
@@ -403,7 +408,10 @@ impl PyDataFrame {
         let _directory = budget.workspace(role)
             .reserve(writes.len(), writes.len() as u128 * size_of::<volas_core::CellWrite>() as u128)
             .map_err(pyerr)?;
-        let mut typed = volas_core::reserve_rows(writes.len(), role).map_err(pyerr)?;
+        let mut typed = Vec::new();
+        typed
+            .try_reserve_exact(writes.len())
+            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, role)))?;
         typed.extend(writes.into_iter().map(|(col, rows, values)| volas_core::CellWrite { col, rows, values }));
         let changed = typed.iter().any(|write| !write.rows.is_empty());
         self.inner.write_cells(&typed, budget).map_err(service_pyerr)?;
@@ -420,7 +428,7 @@ impl PyDataFrame {
     pub(crate) fn assign_row_mask(
         &mut self, mask: &[bool], value: &Bound<'_, PyAny>, budget: &mut MemoryBudget,
     ) -> PyResult<()> {
-        let len = self.logical_range().1;
+        let len = self.inner.visible_view().height();
         if mask.len() != len {
             return Err(crate::errors::val_err(format!(
                 "boolean mask length {} != frame height {}",
@@ -430,10 +438,14 @@ impl PyDataFrame {
         }
         let count = mask.iter().filter(|&&m| m).count();
         let mut scope = budget.scope();
-        scope.check_transient(count, count as u128 * size_of::<usize>() as u128, "mask row positions")
-            .map_err(pyerr)?;
-        let mut rows = volas_core::reserve_rows(count, "mask row positions").map_err(pyerr)?;
-        rows.extend(mask.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)));
+        let ws = scope.workspace("mask row positions");
+        let mut rows = ws.vec(count).map_err(pyerr)?;
+        for (i, &m) in mask.iter().enumerate() {
+            if m {
+                rows.try_push(i, &ws).map_err(pyerr)?;
+            }
+        }
+        let (rows, _rows_owner) = rows.into_parts();
         self.assign_columns(crate::frame_index::AssignmentColumns::All, rows, value, &mut scope)
     }
 
@@ -443,7 +455,7 @@ impl PyDataFrame {
     /// numeric / string mask is rejected up front), pairs with the columns by NAME and
     /// with the rows by the one alignment rule.
     pub(crate) fn assign_cell_mask(&mut self, cond: &PyDataFrame, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let len = self.logical_range().1;
+        let len = self.inner.visible_view().height();
         let mut budget = MemoryBudget::host_default();
         let mut scope = budget.scope();
         let cview = cond.data_view(&mut scope)?;
@@ -467,9 +479,10 @@ impl PyDataFrame {
             }
             cview.select(frame.names()).map_err(pyerr)?
         };
-        scope.transient(|budget| {
-            self.meta().labels().index_in(budget)?.require_aligned(cond_df.index()).map_err(pyerr)
-        })?;
+        {
+            let mut check_budget = scope.scope();
+            self.meta().labels().index_in(&mut check_budget)?.require_aligned(cond_df.index()).map_err(pyerr)?;
+        }
         if let Some(cc) = cond_df.columns().iter().find(|c| !matches!(c.view(), ColumnView::Bool(..))) {
             return Err(pyerr(volas_core::VolasError::DType(format!(
                 "df[mask] = v: `mask` must be a boolean frame, got a {} column",
@@ -503,7 +516,9 @@ impl PyDataFrame {
             };
             let col_true = vals.iter().filter(|&&m| m).count();
             if col_true > 0 {
-                let mut rows = volas_core::reserve_rows(col_true, "cell-write positions").map_err(pyerr)?;
+                let mut rows = Vec::new();
+                rows.try_reserve_exact(col_true)
+                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "cell-write positions")))?;
                 rows.extend(vals.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)));
                 writes.push((j, rows, scalar_cache.get(value, col.dtype(), &mut scope)?));
             }
@@ -518,10 +533,9 @@ impl PyDataFrame {
         let df = &self.data_view(&mut budget)?;
         crate::frame_transform::apply_column_op(
             df,
-            volas_core::ColumnOp::Unary(volas_core::UnaryOp::NaMask { present: !want_na }),
             "missing-mask frame bytes",
             &mut budget,
-            |_, c| c.na_mask(!want_na).map_err(pyerr),
+            |_, c, _| c.na_mask(!want_na).map_err(pyerr),
         )
     }
 
@@ -651,9 +665,8 @@ mod tests {
             let mut budget = MemoryBudget::host_default();
             let original = frame.inner.frame();
             let identity = original.columns()[0].storage_identity();
-            let retained = volas_core::DataFrame::allocated_storage_bytes_in_budget(
-            original.columns(), Some(original.index()), &mut volas_core::MemoryBudget::host_default(),
-        ).unwrap();
+            let retained = original.columns().iter().map(Column::allocated_bytes).sum::<u128>()
+                + original.index().allocated_bytes();
             let (result, fired) = crate::entry_budget::refuse_next_layout(
                 32_632, std::mem::align_of::<f64>(), || frame.data_view(&mut budget),
             );
@@ -661,9 +674,11 @@ mod tests {
             assert!(result.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
             assert_eq!(budget.committed(), 0);
             assert_eq!(frame.revision(), 0);
-            assert_eq!(volas_core::DataFrame::allocated_storage_bytes_in_budget(
-            original.columns(), Some(original.index()), &mut volas_core::MemoryBudget::host_default(),
-        ).unwrap(), retained);
+            assert_eq!(
+                original.columns().iter().map(Column::allocated_bytes).sum::<u128>()
+                    + original.index().allocated_bytes(),
+                retained
+            );
             assert_eq!(original.columns()[0].storage_identity(), identity);
             let visible = frame.data_view(&mut budget).unwrap();
             assert_eq!(visible.columns()[0].as_f64().unwrap()[0], 3921.0);

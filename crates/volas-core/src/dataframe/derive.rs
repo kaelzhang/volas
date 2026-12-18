@@ -69,22 +69,6 @@ impl DataFrame {
         ((*self.names).clone(), self.columns.clone())
     }
 
-    /// Cumulative byte footprint of materializing `[start, end)` across all columns
-    /// and the index, accounting for live float `spare` capacity and in-place reuse.
-    #[doc(hidden)]
-    pub fn slice_footprint(&self, start: usize, end: usize, spare: usize, in_place: bool) -> u128 {
-        let col_bytes = if in_place {
-            crate::sum_column_bytes(&self.columns, |c| c.compact_range_bytes(start, end, spare))
-        } else if spare > 0 {
-            crate::sum_column_bytes(&self.columns, |c| {
-                c.slice_with_spare_bytes(start, end, spare)
-            })
-        } else {
-            crate::sum_column_bytes(&self.columns, |c| c.slice_bytes(start, end))
-        };
-        col_bytes.saturating_add(self.index.slice_bytes(start, end))
-    }
-
     /// Contiguous row slice `[start, end)` sharing column and index storage when
     /// covering the full height.
     #[doc(hidden)]
@@ -115,6 +99,14 @@ impl DataFrame {
     ) -> Result<(DataFrame, u128)> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
+        let total_bytes = self
+            .columns
+            .iter()
+            .fold(0u128, |acc, col| acc.saturating_add(col.slice_bytes(start, end)))
+            .saturating_add(self.index.slice_bytes(start, end));
+        if total_bytes > 0 {
+            drop(workspace.with_role("frame slice bytes").reserve(end - start, total_bytes)?);
+        }
         let mut columns = workspace.with_role("frame columns").vec(self.columns.len())?;
         let mut bytes = 0u128;
         for col in &self.columns {
@@ -150,6 +142,13 @@ impl DataFrame {
         end: usize,
         scope: &mut crate::BudgetScope<'_>,
     ) -> Result<(Vec<Column>, crate::materialization::AllocationOwner, Index)> {
+        let total_bytes = columns
+            .iter()
+            .fold(0u128, |acc, col| acc.saturating_add(col.slice_bytes(start, end)))
+            .saturating_add(self.index.slice_bytes(start, end));
+        if total_bytes > 0 {
+            scope.admit_peak_and_commit(end - start, total_bytes, 0, "frame slice bytes")?;
+        }
         let workspace = scope.workspace("frame slice bytes");
         let mut out = workspace.with_role("frame columns").vec(columns.len())?;
         for col in columns {
@@ -227,11 +226,33 @@ impl DataFrame {
         &self, rows: impl ExactSizeIterator<Item = usize> + Clone, index: Index,
         scope: &mut crate::BudgetScope<'_>,
     ) -> Result<Self> {
-        let directory = (self.width() as u128).saturating_mul(size_of::<Column>() as u128);
-        let col_bytes = self.columns.iter().fold(0u128, |sum, column| {
-            sum.saturating_add(column.gather_output_bytes(rows.clone()))
-        });
-        scope.check_transient(rows.len(), col_bytes.saturating_add(directory), "selected frame columns")?;
+        let count = rows.len();
+        let mut last_id: Option<(crate::column::ColumnIdentity, u128)> = None;
+        let mut gather_bytes = 0u128;
+        for col in &self.columns {
+            let id = col.storage_identity();
+            let bytes = match last_id {
+                Some((prev, cached)) if prev == id => cached,
+                _ => {
+                    let computed = match col.dtype() {
+                        crate::DType::Utf8 => {
+                            let payload = rows.clone().fold(0u128, |acc, r| {
+                                acc.saturating_add(col.str_at(r).map_or(0, str::len) as u128)
+                            });
+                            payload.saturating_add((count as u128).saturating_add(1).saturating_mul(8))
+                        }
+                        dtype => (count as u128)
+                            .saturating_mul(crate::column::capacity::fixed_elem_bytes(dtype) as u128),
+                    };
+                    last_id = Some((id, computed));
+                    computed
+                }
+            };
+            gather_bytes = gather_bytes.saturating_add(bytes);
+        }
+        if gather_bytes > 0 {
+            scope.admit_peak_and_commit(count, gather_bytes, 0, "selected frame columns")?;
+        }
         let workspace = scope.workspace("selected frame columns");
         let mut columns = workspace.vec(self.width())?;
         for column in &self.columns {
@@ -300,6 +321,17 @@ impl DataFrame {
             self.require_column_pos(name).map(drop)
         }, &scope)?;
         let whole = start == 0 && end == self.height;
+        if !whole {
+            let total_bytes = names
+                .iter()
+                .fold(0u128, |acc, name| {
+                    acc.saturating_add(self.columns[self.name_to_idx[name]].slice_bytes(start, end))
+                })
+                .saturating_add(self.index.slice_bytes(start, end));
+            if total_bytes > 0 {
+                scope.admit_peak_and_commit(end - start, total_bytes, 0, "projected frame columns")?;
+            }
+        }
         let workspace = scope.workspace("projected frame columns");
         let mut columns = workspace.vec(names.len())?;
         for name in names {
@@ -326,6 +358,10 @@ impl DataFrame {
         &self, candidates: &[MembershipInput<'_>], budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let mut scope = budget.scope();
+        let output_bytes = (self.width() as u128).saturating_mul(self.height as u128);
+        if output_bytes > 0 {
+            scope.admit_peak_and_commit(self.height, output_bytes, 0, "membership result columns")?;
+        }
         let mut lookups: [_; crate::DType::ALL.len()] = std::array::from_fn(|_| None);
         let workspace = scope.workspace("membership result columns");
         let mut columns = workspace.vec(self.width())?;
@@ -397,7 +433,8 @@ impl DataFrame {
     ) -> Result<()> {
         // Narrow casts validate without a heap directory.
         let mut inline = [0; 8];
-        let mut seen = crate::SeededHashSet::default();
+        let ws = budget.workspace("cast positions");
+        let mut seen = None;
         for (i, &(pos, _)) in targets.iter().enumerate() {
             crate::bounds::check_pos(pos, self.width(), "column position")?;
             let new = if i < inline.len() {
@@ -405,14 +442,14 @@ impl DataFrame {
                 inline[i] = pos;
                 new
             } else {
-                if seen.is_empty() {
-                    crate::materialization::grow_hashset_with_base(budget, 0, &mut seen, targets.len(), "cast positions")?;
-                    seen.extend(inline);
+                if seen.is_none() {
+                    let mut set = ws.hash_set::<usize>(targets.len())?;
+                    for &prev in &inline {
+                        set.try_insert(prev, &ws)?;
+                    }
+                    seen = Some(set);
                 }
-                if !seen.contains(&pos) && seen.len() == seen.capacity() {
-                    crate::materialization::grow_hashset_with_base(budget, 0, &mut seen, targets.len(), "cast positions")?;
-                }
-                seen.insert(pos)
+                seen.as_mut().unwrap().try_insert(pos, &ws)?
             };
             if !new {
                 return Err(VolasError::Value(format!("duplicate column position {pos}")));
@@ -430,29 +467,32 @@ impl DataFrame {
         budget: &mut crate::MemoryBudget,
     ) -> Result<DataFrame> {
         self.validate_cast_positions(targets, budget)?;
-        let mut retained = 0u128;
-        let mut scratch = 0u128;
-        let mut last: Option<(crate::column::ColumnIdentity, crate::DType, crate::column::ColumnOpAction)> = None;
         for &(pos, target) in targets {
             target.check(self.columns[pos].dtype())?;
-            let id = self.columns[pos].storage_identity();
-            let action = match last {
-                Some((prev_id, prev_dtype, prev_action))
-                    if prev_id == id && prev_dtype == target.dtype() =>
-                {
-                    prev_action
-                }
-                _ => {
-                    let act = target.action(&self.columns[pos])?;
-                    last = Some((id, target.dtype(), act));
-                    act
-                }
-            };
-            retained = retained.saturating_add(action.persistent_bytes());
-            scratch = scratch.max(action.transient_bytes());
-            budget.check_transient(self.height(), retained.saturating_add(scratch), "cast columns")?;
         }
         let mut scope = budget.scope();
+        let mut last: Option<(crate::column::ColumnIdentity, crate::DType, u128)> = None;
+        let mut cast_bytes = 0u128;
+        for &(pos, target) in targets {
+            let col = &self.columns[pos];
+            let id = col.storage_identity();
+            let bytes = match last {
+                Some((prev_id, prev_dtype, cached))
+                    if prev_id == id && prev_dtype == target.dtype() =>
+                {
+                    cached
+                }
+                _ => {
+                    let computed = target.preflight_bytes(col);
+                    last = Some((id, target.dtype(), computed));
+                    computed
+                }
+            };
+            cast_bytes = cast_bytes.saturating_add(bytes);
+        }
+        if cast_bytes > 0 {
+            scope.admit_peak_and_commit(self.height(), cast_bytes, 0, "cast columns")?;
+        }
         let mut result = self.try_clone_in_budget(&mut scope)?;
         for &(pos, target) in targets {
             result.columns[pos] = self.columns[pos].astype_in_budget(target, &mut scope)?;
@@ -461,47 +501,95 @@ impl DataFrame {
         Ok(result)
     }
 
-    /// Apply one column operation to every column after admitting `op`'s planned
-    /// output for the whole frame at once against `budget`.
+    /// Apply one column operation to every column under `budget`, projecting
+    /// remaining shared-identity columns before allocating them.
     #[doc(hidden)]
     pub fn map_columns<E>(
         &self,
-        op: crate::ColumnOp,
         role: &'static str,
         budget: &mut crate::MemoryBudget,
-        mut apply: impl FnMut(usize, &Column) -> std::result::Result<Column, E>,
+        apply: impl FnMut(usize, &Column, &mut crate::MemoryBudget) -> std::result::Result<Column, E>,
     ) -> Result<std::result::Result<Vec<Column>, E>> {
-        let mut retained = 0u128;
-        let mut scratch = 0u128;
-        for col in self.columns() {
-            let lower = crate::column::plan::scan_lower_bound(col, op)
-                .unwrap_or_else(|| crate::column::plan_column_op(col, op));
-            retained = retained.saturating_add(lower.persistent_bytes());
-            scratch = scratch.max(lower.transient_bytes());
-        }
-        budget.check_transient(self.height(), retained.saturating_add(scratch), role)?;
-        let plan = crate::column::ColumnOpPlan::for_columns(self.columns(), op, role);
+        self.map_columns_with_preflight(role, budget, |_, _| 0, apply)
+    }
+
+    /// Apply one column operation to every column under `budget` after admitting
+    /// the summed `preflight` lower bound across all columns up front.
+    #[doc(hidden)]
+    pub fn map_columns_with_preflight<E>(
+        &self,
+        role: &'static str,
+        budget: &mut crate::MemoryBudget,
+        mut preflight: impl FnMut(usize, &Column) -> u128,
+        mut apply: impl FnMut(usize, &Column, &mut crate::MemoryBudget) -> std::result::Result<Column, E>,
+    ) -> Result<std::result::Result<Vec<Column>, E>> {
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut columns = Vec::with_capacity(self.width());
+        let lower_bytes = self
+            .columns()
+            .iter()
+            .enumerate()
+            .fold(0u128, |acc, (pos, col)| acc.saturating_add(preflight(pos, col)));
+        if lower_bytes > 0 {
+            scope.admit_peak_and_commit(self.height(), lower_bytes, 0, role)?;
+        }
+        let ws = scope.workspace(role);
+        let mut columns = ws.vec::<Column>(self.width())?;
+        let mut group_bytes: Option<crate::materialization::AdmittedHashMap<crate::column::ColumnIdentity, u128>> = None;
+        let mut remaining_projected = 0u128;
         for (pos, col) in self.columns().iter().enumerate() {
-            match apply(pos, col) {
+            match apply(pos, col, &mut scope) {
                 Ok(out) => {
-                    admitted.record_output(pos, col, &out);
-                    columns.push(out);
+                    out.admit_storage_in(&mut scope)?;
+                    let id = col.storage_identity();
+                    if let Some(&per_col) = group_bytes.as_ref().and_then(|map| map.get(&id)) {
+                        remaining_projected = remaining_projected.saturating_sub(per_col);
+                    } else {
+                        let new_bytes = out.new_storage_bytes(col);
+                        if new_bytes > 0 {
+                            let remaining = self.columns()[pos + 1..]
+                                .iter()
+                                .filter(|other| other.storage_identity() == id)
+                                .count();
+                            if remaining > 0 {
+                                remaining_projected = remaining_projected
+                                    .saturating_add((remaining as u128).saturating_mul(new_bytes));
+                                scope.admit_peak_and_commit(
+                                    self.height(),
+                                    remaining_projected,
+                                    0,
+                                    role,
+                                )?;
+                                let map = match &mut group_bytes {
+                                    Some(map) => map,
+                                    None => group_bytes.insert(ws.hash_map(1)?),
+                                };
+                                map.try_insert(id, new_bytes, &ws)?;
+                            }
+                        }
+                    }
+                    columns.try_push(out, &ws)?;
                 }
                 Err(error) => return Ok(Err(error)),
             }
         }
-        admitted.finish();
+        drop(group_bytes);
         scope.commit();
-        Ok(Ok(columns))
+        Ok(Ok(columns.into_parts().0))
     }
 
     /// Linearly interpolate every numeric column under one `budget`.
     #[doc(hidden)]
     pub fn interpolate_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<DataFrame> {
+        for col in self.columns() {
+            col.require_numeric()?;
+        }
         let mut scope = budget.scope();
+        let output_bytes = (self.width() as u128)
+            .saturating_mul(self.height as u128)
+            .saturating_mul(std::mem::size_of::<f64>() as u128);
+        if output_bytes > 0 {
+            scope.admit_peak_and_commit(self.height, output_bytes, 0, "interpolated frame bytes")?;
+        }
         let workspace = scope.workspace("interpolated frame bytes");
         let mut cols = workspace.vec(self.width())?;
         for col in self.columns() {

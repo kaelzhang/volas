@@ -77,7 +77,6 @@ def test_constructor_commits_source_caches_only_after_all_steps(source, override
     assert df.equals(before)
     np.testing.assert_array_equal(df.index, before.index)
     assert df.dtypes == before.dtypes
-    assert df._physical_height == before._physical_height
     assert df.ready == before.ready
     # Compare continued behavior too: a tf source folds into the same open bar,
     # while plain/windowed sources append a new row.

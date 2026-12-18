@@ -5,8 +5,7 @@ use volas_compute::window::{self, WindowMetric, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{
-    Column, DType, MemoryBudget, NanPolicy, Reduction, ReductionOptions,
-    Scalar, Validity, VolasError,
+    Column, MemoryBudget, NanPolicy, Reduction, ReductionOptions, Validity, VolasError,
 };
 
 #[test]
@@ -62,25 +61,41 @@ fn observation_clock_i64_sum_min_max_with_trailing_na_preserves_exact_integers()
     };
     let mut budget = MemoryBudget::host_default();
 
+    let run_exact = |req: WindowRequest, col: &Column, label: &str| {
+        let mut probe = MemoryBudget::with_cap(None);
+        let out = req
+            .run_with_options(col, None, 0, obs, &mut probe)
+            .unwrap_or_else(|e| panic!("run_with_options must allow {label}: {e:?}"));
+        let peak = probe.report().peak_committed_bytes as u64;
+        let mut exact = MemoryBudget::with_cap(Some(peak));
+        let exact_out = req
+            .run_with_options(col, None, 0, obs, &mut exact)
+            .unwrap_or_else(|e| panic!("exact cap ({peak}) must admit {label}: {e:?}"));
+        assert_eq!(exact.report().peak_committed_bytes, peak as u128);
+        assert!(out.equals(&exact_out));
+        let mut tight = MemoryBudget::with_cap(Some(peak - 1));
+        assert!(
+            matches!(req.run_with_options(col, None, 0, obs, &mut tight), Err(VolasError::Memory(_))),
+            "peak - 1 ({}) must refuse {label}",
+            peak - 1
+        );
+        assert_eq!(tight.committed(), 0);
+        out
+    };
+
     let sum_col = Column::i64_with(
         vec![big, -1, 0],
         Validity::from_valid_iter(3, [true, true, false]).unwrap(),
     )
     .unwrap();
     let sum_req = WindowRequest::Trailing {
-        window: 2,
-        min_periods: 2,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(2)),
+        min_periods: volas_compute::ObsCount(2),
         center: false,
         metric: WindowMetric::Sum,
         options: ReductionOptions::default(),
     };
-    let sum_peak = sum_req
-        .peak_bytes_with_options(&sum_col, None, obs)
-        .expect("peak_bytes_with_options must allow I64 Sum with NA");
-    assert!(sum_peak > 0);
-    let sum_out = sum_req
-        .run_with_options(&sum_col, None, 0, obs, &mut budget)
-        .expect("run_with_options must allow I64 Sum with NA");
+    let sum_out = run_exact(sum_req, &sum_col, "I64 Sum with NA");
     assert!(!sum_out.is_valid(0));
     assert!(sum_out.is_valid(1));
     assert_eq!(sum_out.get_f64(1), exact_two_53);
@@ -92,19 +107,13 @@ fn observation_clock_i64_sum_min_max_with_trailing_na_preserves_exact_integers()
     )
     .unwrap();
     let min_req = WindowRequest::Trailing {
-        window: 2,
-        min_periods: 2,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(2)),
+        min_periods: volas_compute::ObsCount(2),
         center: false,
         metric: WindowMetric::Min,
         options: ReductionOptions::default(),
     };
-    let min_peak = min_req
-        .peak_bytes_with_options(&min_col, None, obs)
-        .expect("peak_bytes_with_options must allow I64 Min with NA");
-    assert!(min_peak > 0);
-    let min_out = min_req
-        .run_with_options(&min_col, None, 0, obs, &mut budget)
-        .expect("run_with_options must allow I64 Min with NA");
+    let min_out = run_exact(min_req, &min_col, "I64 Min with NA");
     assert!(!min_out.is_valid(0));
     assert!(min_out.is_valid(1));
     assert_eq!(min_out.get_f64(1), 7.0);
@@ -116,19 +125,13 @@ fn observation_clock_i64_sum_min_max_with_trailing_na_preserves_exact_integers()
     )
     .unwrap();
     let max_req = WindowRequest::Trailing {
-        window: 2,
-        min_periods: 2,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(2)),
+        min_periods: volas_compute::ObsCount(2),
         center: false,
         metric: WindowMetric::Max,
         options: ReductionOptions::default(),
     };
-    let max_peak = max_req
-        .peak_bytes_with_options(&max_col, None, obs)
-        .expect("peak_bytes_with_options must allow I64 Max with NA");
-    assert!(max_peak > 0);
-    let max_out = max_req
-        .run_with_options(&max_col, None, 0, obs, &mut budget)
-        .expect("run_with_options must allow I64 Max with NA");
+    let max_out = run_exact(max_req, &max_col, "I64 Max with NA");
     assert!(!max_out.is_valid(0));
     assert!(max_out.is_valid(1));
     assert_eq!(max_out.get_f64(1), 7.0);
@@ -162,60 +165,67 @@ fn peak_bytes_for_extent_with_options_rejects_unsupported_observation_windows() 
     };
     let options = ReductionOptions::default();
 
+    let sample = Column::f64(vec![1.0; 10]);
+    let mut budget = MemoryBudget::host_default();
+    let mut zero = MemoryBudget::with_cap(Some(0));
+
     let centered = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 1,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(1),
         center: true,
         metric: WindowMetric::Mean,
         options,
     };
     assert!(matches!(
-        centered.peak_bytes_for_extent_with_options(10, DType::F64, None, obs),
+        centered.run_with_options(&sample, None, 0, obs, &mut zero),
         Err(VolasError::Value(_)),
     ));
+    assert_eq!(zero.committed(), 0);
     assert!(centered
-        .peak_bytes_for_extent_with_options(10, DType::F64, None, pos)
+        .run_with_options(&sample, None, 0, pos, &mut budget)
         .is_ok());
 
     let count = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 1,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(1),
         center: false,
         metric: WindowMetric::Count,
         options,
     };
     assert!(matches!(
-        count.peak_bytes_for_extent_with_options(10, DType::F64, None, obs),
+        count.run_with_options(&sample, None, 0, obs, &mut zero),
         Err(VolasError::Value(_)),
     ));
+    assert_eq!(zero.committed(), 0);
     assert!(count
-        .peak_bytes_for_extent_with_options(10, DType::F64, None, pos)
+        .run_with_options(&sample, None, 0, pos, &mut budget)
         .is_ok());
 
     let cov = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 1,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(1),
         center: false,
         metric: WindowMetric::Cov(1),
         options,
     };
     assert!(matches!(
-        cov.peak_bytes_for_extent_with_options(10, DType::F64, Some(DType::F64), obs),
+        cov.run_with_options(&sample, Some(&sample), 0, obs, &mut zero),
         Err(VolasError::Value(_)),
     ));
+    assert_eq!(zero.committed(), 0);
     assert!(cov
-        .peak_bytes_for_extent_with_options(10, DType::F64, Some(DType::F64), pos)
+        .run_with_options(&sample, Some(&sample), 0, pos, &mut budget)
         .is_ok());
 
     let mean = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 1,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(1),
         center: false,
         metric: WindowMetric::Mean,
         options,
     };
     assert!(mean
-        .peak_bytes_for_extent_with_options(10, DType::F64, None, obs)
+        .run_with_options(&sample, None, 0, obs, &mut budget)
         .is_ok());
 }
 
@@ -239,8 +249,8 @@ fn observation_clock_f32_and_i32_sum_gap_matches_gap_free() {
         ..IndicatorOptions::default()
     };
     let sum_req = WindowRequest::Trailing {
-        window: 2,
-        min_periods: 2,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(2)),
+        min_periods: volas_compute::ObsCount(2),
         center: false,
         metric: WindowMetric::Sum,
         options: ReductionOptions::default(),
@@ -286,22 +296,43 @@ fn peak_bytes_for_extent_with_options_matches_peak_bytes_with_options_error_prec
         ..IndicatorOptions::default()
     };
     let first = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 1,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(1),
         center: false,
         metric: WindowMetric::First,
         options: ReductionOptions::default(),
     };
     let text = Column::str(vec!["a".into(), "b".into(), "c".into()]);
-    let err_col = first.peak_bytes_with_options(&text, None, obs).unwrap_err();
-    let err_ext = first.peak_bytes_for_extent_with_options(3, DType::Utf8, None, obs).unwrap_err();
+    let mut zero = MemoryBudget::with_cap(Some(0));
+    let err_col = first.run_with_options(&text, None, 0, obs, &mut zero).unwrap_err();
     assert!(matches!(err_col, VolasError::Value(_)), "expected Value, got {err_col:?}");
-    assert!(matches!(err_ext, VolasError::Value(_)), "expected Value, got {err_ext:?}");
+    assert_eq!(zero.committed(), 0);
+    // Numeric-requiring unsupported observation metric rejects DType before observation-clock check.
+    let count = WindowRequest::Trailing {
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(1),
+        center: false,
+        metric: WindowMetric::Count,
+        options: ReductionOptions::default(),
+    };
+    let err_dtype = count.run_with_options(&text, None, 0, obs, &mut zero).unwrap_err();
+    assert!(matches!(err_dtype, VolasError::DType(_)), "expected DType, got {err_dtype:?}");
+    assert_eq!(zero.committed(), 0);
+    // Parameter validation precedes both operand shape and observation-clock checks.
+    let bad_param = WindowRequest::Trailing {
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(0)),
+        min_periods: volas_compute::ObsCount(1),
+        center: false,
+        metric: WindowMetric::Count,
+        options: ReductionOptions::default(),
+    };
+    let err_param = bad_param.run_with_options(&text, None, 0, obs, &mut zero).unwrap_err();
+    assert!(matches!(err_param, VolasError::Value(ref msg) if msg == "rolling window must be >= 1"), "got {err_param:?}");
 
     // First/Last with NanPolicy::Raise reports real origin + row via single owner.
     let raise_req = WindowRequest::Trailing {
-        window: 2,
-        min_periods: 1,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(2)),
+        min_periods: volas_compute::ObsCount(1),
         center: false,
         metric: WindowMetric::Last,
         options: ReductionOptions {
@@ -337,8 +368,8 @@ fn i64_minmax_near_2_60_preserves_precision_in_window_request_and_rejects_in_rin
     // Production WindowRequest::Trailing preserves I64 precision when the published
     // minimum/maximum is representable in f64 even while 2^60+1 sits in the window.
     let min_req = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 3,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(3),
         center: false,
         metric: WindowMetric::Min,
         options: ReductionOptions::default(),
@@ -354,8 +385,8 @@ fn i64_minmax_near_2_60_preserves_precision_in_window_request_and_rejects_in_rin
     assert_eq!(batch.get_f64(4).to_bits(), 7.0_f64.to_bits());
 
     let max_req = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 3,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(3),
         center: false,
         metric: WindowMetric::Max,
         options: ReductionOptions::default(),
@@ -385,7 +416,16 @@ fn i64_minmax_near_2_60_preserves_precision_in_window_request_and_rejects_in_rin
         .unwrap();
         let col = Column::i64(vec![10, (1i64 << 53) + 1, 20]);
         let err = codec
-            .capture_pass(&[&col], 0, 0..col.len(), &[], &ws)
+            .prepare_capture(volas_compute::CaptureRequest {
+                input: volas_compute::IndicatorInput {
+                    columns: &[&col],
+                    origin: volas_core::PhysicalRow(0),
+                },
+                rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(col.len()),
+                marks: &[],
+                initial: None,
+            })
+            .and_then(|plan| plan.capture(&ws))
             .err()
             .expect("expected PrecisionLoss error");
         assert!(
@@ -415,11 +455,30 @@ fn ring_window_reduction_reports_true_origin_on_nan_raise() {
     // Batch capture with non-zero origin reports true absolute row.
     let prefix = Column::f64(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
     let cap = codec
-        .capture_pass(&[&prefix], 20, 0..prefix.len(), &[], &ws)
+        .prepare_capture(volas_compute::CaptureRequest {
+            input: volas_compute::IndicatorInput {
+                columns: &[&prefix],
+                origin: volas_core::PhysicalRow(20),
+            },
+            rows: volas_core::PhysicalRow(20)..volas_core::PhysicalRow(20 + prefix.len()),
+            marks: &[],
+            initial: None,
+        })
+        .unwrap()
+        .capture(&ws)
         .unwrap();
     let with_nan = Column::f64(vec![6.0, 7.0, f64::NAN, 9.0]);
     let batch_err = codec
-        .capture_pass(&[&with_nan], 25, 0..with_nan.len(), &[], &ws)
+        .prepare_capture(volas_compute::CaptureRequest {
+            input: volas_compute::IndicatorInput {
+                columns: &[&with_nan],
+                origin: volas_core::PhysicalRow(25),
+            },
+            rows: volas_core::PhysicalRow(25)..volas_core::PhysicalRow(25 + with_nan.len()),
+            marks: &[],
+            initial: None,
+        })
+        .and_then(|plan| plan.capture(&ws))
         .err()
         .expect("expected NaN Value error");
     match batch_err {
@@ -428,21 +487,21 @@ fn ring_window_reduction_reports_true_origin_on_nan_raise() {
     }
 
     // Resumed scalar step reports the true absolute row as well.
-    let mut state = codec.restore(&cap.after, &ws).unwrap();
+    let mut words = vec![0.0; cap.end.word_len()];
+    codec.write_words(&cap.end, &mut words).unwrap();
+    let mut state = codec.restore(&words, &ws).unwrap();
+    let step_input = volas_compute::IndicatorInput {
+        columns: &[&with_nan],
+        origin: volas_core::PhysicalRow(25),
+    };
     codec
-        .advance_scalar_row(&mut state, 25, &[Scalar::F64(6.0)], Clock::Observations, &ws)
+        .step(&mut state, step_input, volas_core::PhysicalRow(25), &ws)
         .unwrap();
     codec
-        .advance_scalar_row(&mut state, 26, &[Scalar::F64(7.0)], Clock::Observations, &ws)
+        .step(&mut state, step_input, volas_core::PhysicalRow(26), &ws)
         .unwrap();
     let step_err = codec
-        .advance_scalar_row(
-            &mut state,
-            27,
-            &[Scalar::F64(f64::NAN)],
-            Clock::Observations,
-            &ws,
-        )
+        .step(&mut state, step_input, volas_core::PhysicalRow(27), &ws)
         .unwrap_err();
     match step_err {
         VolasError::Value(msg) => assert_eq!(msg, "NaN in an indicator input at row 27"),
@@ -463,8 +522,8 @@ fn period_above_2_53_and_positions_ring_tail_validation() {
             ..IndicatorOptions::default()
         };
         let req = WindowRequest::Trailing {
-            window: huge_period,
-            min_periods: 1,
+            span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(huge_period)),
+            min_periods: volas_compute::ObsCount(1),
             center: false,
             metric: WindowMetric::Sum,
             options: ReductionOptions::default(),
@@ -497,16 +556,28 @@ fn period_above_2_53_and_positions_ring_tail_validation() {
     )
     .unwrap();
     let cap = codec
-        .capture_pass(&[&prefix], 0, 0..prefix.len(), &[], &ws)
+        .prepare_capture(volas_compute::CaptureRequest {
+            input: volas_compute::IndicatorInput {
+                columns: &[&prefix],
+                origin: volas_core::PhysicalRow(0),
+            },
+            rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(prefix.len()),
+            marks: &[],
+            initial: None,
+        })
+        .unwrap()
+        .capture(&ws)
         .unwrap();
+    let mut after = vec![0.0; cap.end.word_len()];
+    codec.write_words(&cap.end, &mut after).unwrap();
     codec
-        .inspect_words(cap.after.len(), |i| cap.after[i])
+        .inspect_words(after.len(), |i| after[i])
         .unwrap();
-    codec.restore(&cap.after, &ws).unwrap();
+    codec.restore(&after, &ws).unwrap();
 
     // Corrupting the tail (setting an out-of-range row index / NaN sentinel in retained tail)
     // must be rejected by both inspect_words and restore.
-    let mut corrupted = cap.after.clone();
+    let mut corrupted = after.clone();
     let last = corrupted.len() - 1;
     corrupted[last] = f64::NAN;
     assert!(codec.inspect_words(corrupted.len(), |i| corrupted[i]).is_err());

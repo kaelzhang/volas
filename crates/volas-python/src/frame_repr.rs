@@ -107,12 +107,9 @@ impl PyDataFrame {
 }
 
 fn display_columns(count: usize, budget: &mut MemoryBudget) -> PyResult<Vec<usize>> {
-    let mut scope = budget.scope();
-    scope.charge_persistent(count, count as u128 * size_of::<usize>() as u128, "display columns")
-        .map_err(pyerr)?;
-    let positions = volas_core::reserve_rows(count, "display columns").map_err(pyerr)?;
-    scope.commit();
-    Ok(positions)
+    let ws = budget.workspace("display columns");
+    let positions = ws.vec(count).map_err(pyerr)?;
+    Ok(positions.into_parts().0)
 }
 
 /// The empty-frame placeholder (pandas's `Empty DataFrame\nColumns: [...]\n
@@ -132,9 +129,10 @@ pub(crate) fn empty_frame(
     let bytes = prefix.len() + middle.len() + 1 + footer.len() + 2 * col_pos.len().saturating_sub(1)
         + 2 * shown.saturating_sub(1) + if opts.truncate.is_some() { 3 } else { 0 };
     let floor = bytes as u128 + names.clone().map(|name| name.len() as u128).sum::<u128>();
-    budget.check_transient(shown, floor, "rendered text bytes").map_err(pyerr)?;
+    let _floor_guard = budget.workspace("rendered text bytes").reserve(shown, floor).map_err(pyerr)?;
     let bytes = floor + head.clone().chain(tail.clone())
         .map(|i| volas_io::index_label_csv(df.index(), i).len() as u128).sum::<u128>();
+    drop(_floor_guard);
     let mut out = crate::format::admit_rendered_string(shown, bytes, budget)?;
     out.push_str(prefix);
     for (i, name) in names.enumerate() {

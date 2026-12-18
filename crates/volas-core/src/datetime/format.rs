@@ -4,7 +4,9 @@ use std::fmt::Write;
 
 use super::{Civil, NAT};
 use crate::{
+    coords::InstantNs,
     error::{Result, VolasError},
+    materialization::{AdmittedString, AdmittedVec, AdmittedWorkspace},
     tz::Tz,
 };
 
@@ -49,17 +51,27 @@ pub(super) enum Token<'a> {
     Field(Spec),
 }
 
-pub(super) fn tokens_in_budget<'a>(
+pub(super) fn tokens_in_workspace<'a>(
     fmt: &'a str,
-    budget: &crate::MemoryBudget,
-    role: &'static str,
-) -> Result<Option<Vec<Token<'a>>>> {
+    ws: &AdmittedWorkspace,
+) -> Result<Option<AdmittedVec<Token<'a>>>> {
     let mut count = 0;
     if tokenize(fmt, &mut |_| count += 1).is_none() {
         return Ok(None);
     }
-    let mut tokens = budget.workspace(role).alloc_vec(count, 0)?;
-    tokenize(fmt, &mut |token| tokens.push(token)).expect("validated datetime format");
+    let mut tokens = ws.vec::<Token<'a>>(count)?;
+    let mut alloc_err = None;
+    tokenize(fmt, &mut |token| {
+        if alloc_err.is_none() {
+            if let Err(err) = tokens.try_push(token, ws) {
+                alloc_err = Some(err);
+            }
+        }
+    })
+    .expect("validated datetime format");
+    if let Some(err) = alloc_err {
+        return Err(err);
+    }
     Ok(Some(tokens))
 }
 
@@ -278,42 +290,37 @@ fn fixed_field_bytes(spec: Spec) -> usize {
 /// UTC `%s`; all zone fields come from the value's retained rules.
 pub struct Strftime<'a> {
     fmt: &'a str,
-    tokens: Option<Vec<Token<'a>>>,
+    tokens: AdmittedVec<Token<'a>>,
     width: OutputWidth,
 }
 
 impl<'a> Strftime<'a> {
-    pub fn new_in_budget(fmt: &'a str, budget: &crate::MemoryBudget) -> Result<Self> {
-        Ok(Self::compiled(fmt, tokens_in_budget(fmt, budget, "strftime format tokens")?))
-    }
-
-    fn compiled(fmt: &'a str, tokens: Option<Vec<Token<'a>>>) -> Self {
-        let width = tokens
-            .as_deref()
-            .map_or_else(|| OutputWidth::from_tokens(&[]), OutputWidth::from_tokens);
-        Self { fmt, tokens, width }
-    }
-
-    pub(crate) fn token_bytes(&self) -> u128 {
-        self.tokens.as_ref().map_or(0, |tokens| tokens.capacity() as u128 * size_of::<Token<'_>>() as u128)
+    /// Parse and validate `fmt` at construction time. Invalid format strings
+    /// immediately return `Err(VolasError::Value(..))` even if only `NAT` is formatted later.
+    pub fn new_in_budget(fmt: &'a str, ws: &AdmittedWorkspace) -> Result<Self> {
+        let token_ws = ws.with_role("strftime format tokens");
+        let Some(tokens) = tokens_in_workspace(fmt, &token_ws)? else {
+            return Err(VolasError::Value(format!("invalid strftime format {fmt:?}")));
+        };
+        let width = OutputWidth::from_tokens(tokens.as_slice());
+        if width.has_alternate {
+            return Err(VolasError::Value(format!("invalid strftime format {fmt:?}")));
+        }
+        Ok(Self { fmt, tokens, width })
     }
 
     /// Whether every non-NaT instant in any valid zone produces the same byte length.
     #[inline]
     pub fn is_fixed_width(&self) -> bool {
-        self.tokens.is_some() && !self.width.has_alternate && self.width.var_mask == 0
+        !self.width.has_alternate && self.width.var_mask == 0
     }
 
-    /// Exact UTF-8 byte length emitted for `(ns, tz)`, validating the format and
-    /// offset before any allocation.
+    /// Exact UTF-8 byte length emitted for `(ns, tz)`, validating the offset before any allocation.
     pub fn output_bytes(&self, ns: i64, tz: &Tz) -> Result<u128> {
         if ns == NAT {
             return Ok(3);
         }
         let invalid = || VolasError::Value(format!("invalid strftime format {:?}", self.fmt));
-        if self.tokens.is_none() || self.width.has_alternate {
-            return Err(invalid());
-        }
         let off = tz.offset_secs_at(ns);
         if off.unsigned_abs() > crate::tz::MAX_ABS_OFFSET_SECS as u32 {
             return Err(invalid());
@@ -349,30 +356,37 @@ impl<'a> Strftime<'a> {
 
     /// Format one value with the shared compiled vocabulary.
     pub fn format(&self, ns: i64, tz: &Tz) -> Result<String> {
-        self.format_in_budget(ns, tz, &crate::MemoryBudget::host_default())
+        let budget = crate::MemoryBudget::ephemeral_host();
+        let ws = budget.workspace("strftime bytes");
+        self.format_in_workspace(ns, tz, &ws)
     }
 
-    pub(super) fn format_in_budget(&self, ns: i64, tz: &Tz, budget: &crate::MemoryBudget) -> Result<String> {
-        let mut out = String::new();
-        self.format_into_in_budget(ns, tz, &mut out, budget)?;
-        Ok(out)
+    pub(super) fn format_in_workspace(&self, ns: i64, tz: &Tz, ws: &AdmittedWorkspace) -> Result<String> {
+        let mut out = ws.string(0)?;
+        self.format_into(InstantNs(ns), tz, &mut out, ws)?;
+        Ok(out.into_parts().0)
     }
 
-    /// Format one value into a caller-owned scratch string (cleared first), admitting
-    /// its exact byte length against host memory before reserving.
-    pub fn format_into(&self, ns: i64, tz: &Tz, out: &mut String) -> Result<()> {
-        self.format_into_in_budget(ns, tz, out, &crate::MemoryBudget::host_default())
-    }
-
-    fn format_into_in_budget(&self, ns: i64, tz: &Tz, out: &mut String, budget: &crate::MemoryBudget) -> Result<()> {
+    /// Format one value into an admitted scratch string (cleared first), reserving its
+    /// exact byte length against `ws`.
+    pub fn format_into(
+        &self,
+        ns: InstantNs,
+        tz: &Tz,
+        out: &mut AdmittedString,
+        ws: &AdmittedWorkspace,
+    ) -> Result<()> {
         out.clear();
-        let exact = self.output_bytes(ns, tz)?;
-        budget.check_transient(1, self.token_bytes() + exact.max(out.capacity() as u128), "strftime bytes")?;
-        let need = usize::try_from(exact).map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
-        if out.capacity() < need {
-            crate::reserve_row_storage(need, "strftime bytes", |n| out.try_reserve_exact(n))?;
+        let exact = self.output_bytes(ns.0, tz)?;
+        let need = usize::try_from(exact)
+            .map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
+        let str_ws = ws.with_role("strftime bytes");
+        out.try_reserve_exact(need, &str_ws)?;
+        let mut writer = AdmittedWriter { out, ws: &str_ws, err: None };
+        self.write_prepared_to(ns.0, tz, &mut writer);
+        if let Some(err) = writer.err {
+            return Err(err);
         }
-        self.write_prepared(ns, tz, out);
         debug_assert_eq!(out.len() as u128, exact);
         Ok(())
     }
@@ -380,16 +394,19 @@ impl<'a> Strftime<'a> {
     /// Write into scratch sized for the already validated format and instant.
     pub(crate) fn write_prepared(&self, ns: i64, tz: &Tz, out: &mut String) {
         out.clear();
+        self.write_prepared_to(ns, tz, out);
+    }
+
+    fn write_prepared_to(&self, ns: i64, tz: &Tz, out: &mut impl Write) {
         if ns == NAT {
-            out.push_str("NaT");
+            let _ = out.write_str("NaT");
             return;
         }
-        let tokens = self.tokens.as_ref().expect("validated by output_bytes");
         let off = tz.offset_secs_at(ns);
         let wall = tz.wall(ns);
-        for token in tokens {
+        for token in self.tokens.as_slice() {
             match token {
-                Token::Literal(s) | Token::Space(s) => out.push_str(s),
+                Token::Literal(s) | Token::Space(s) => { let _ = out.write_str(s); }
                 Token::Field(spec) => {
                     if let Some((n, width, default_pad)) =
                         number(wall, spec.code, ns.div_euclid(1_000_000_000)).or_else(|| {
@@ -411,24 +428,24 @@ impl<'a> Strftime<'a> {
                     }
                     match spec.code {
                         '+' => {
-                            write!(out, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-                                wall.year(), wall.month(), wall.day(), wall.hour(), wall.minute(), wall.second()).unwrap();
+                            let _ = write!(out, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                                wall.year(), wall.month(), wall.day(), wall.hour(), wall.minute(), wall.second());
                             push_fraction(out, wall.nanosecond());
                             push_offset(out, off, 1);
                         }
-                        'a' => out.push_str(&WEEKDAYS[wall.weekday() as usize][..3]),
-                        'A' => out.push_str(WEEKDAYS[wall.weekday() as usize]),
-                        'b' | 'h' => out.push_str(&MONTHS[wall.month() as usize - 1][..3]),
-                        'B' => out.push_str(MONTHS[wall.month() as usize - 1]),
-                        'p' => out.push_str(if wall.hour() < 12 { "AM" } else { "PM" }),
-                        'P' => out.push_str(if wall.hour() < 12 { "am" } else { "pm" }),
+                        'a' => { let _ = out.write_str(&WEEKDAYS[wall.weekday() as usize][..3]); }
+                        'A' => { let _ = out.write_str(WEEKDAYS[wall.weekday() as usize]); }
+                        'b' | 'h' => { let _ = out.write_str(&MONTHS[wall.month() as usize - 1][..3]); }
+                        'B' => { let _ = out.write_str(MONTHS[wall.month() as usize - 1]); }
+                        'p' => { let _ = out.write_str(if wall.hour() < 12 { "AM" } else { "PM" }); }
+                        'P' => { let _ = out.write_str(if wall.hour() < 12 { "am" } else { "pm" }); }
                         'f' => {
                             let n = wall.nanosecond();
                             if spec.dot && spec.digits == 0 {
                                 push_fraction(out, n);
                             } else {
                                 if spec.dot {
-                                    out.push('.');
+                                    let _ = out.write_char('.');
                                 }
                                 let width = if spec.digits == 0 { 6 } else { spec.digits };
                                 push_number(out, (n / 10u32.pow((9 - width) as u32)) as i64, width, Some('0'));
@@ -442,6 +459,25 @@ impl<'a> Strftime<'a> {
                 }
             }
         }
+    }
+}
+
+struct AdmittedWriter<'a> {
+    out: &'a mut AdmittedString,
+    ws: &'a AdmittedWorkspace,
+    err: Option<VolasError>,
+}
+
+impl Write for AdmittedWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if self.err.is_some() {
+            return Err(std::fmt::Error);
+        }
+        if let Err(err) = self.out.try_push_str(s, self.ws) {
+            self.err = Some(err);
+            return Err(std::fmt::Error);
+        }
+        Ok(())
     }
 }
 
@@ -481,7 +517,7 @@ fn offset_len(off: i32, colons: usize) -> usize {
 
 /// Decimal scratch includes the sign in its width, keeping the original padding
 /// before a negative sign (unlike Rust's sign-aware numeric formatter).
-fn push_number(out: &mut String, n: i64, width: usize, pad: Option<char>) {
+fn push_number(out: &mut impl Write, n: i64, width: usize, pad: Option<char>) {
     let mut scratch = [0u8; 20];
     let mut at = scratch.len();
     let mut value = n.unsigned_abs();
@@ -493,27 +529,29 @@ fn push_number(out: &mut String, n: i64, width: usize, pad: Option<char>) {
     }
     if n < 0 { at -= 1; scratch[at] = b'-'; }
     if let Some(pad) = pad {
-        out.extend(std::iter::repeat_n(pad, width.saturating_sub(scratch.len() - at)));
+        for _ in 0..width.saturating_sub(scratch.len() - at) {
+            let _ = out.write_char(pad);
+        }
     }
-    out.push_str(std::str::from_utf8(&scratch[at..]).unwrap());
+    let _ = out.write_str(std::str::from_utf8(&scratch[at..]).unwrap());
 }
 
-fn push_fraction(out: &mut String, n: u32) {
+fn push_fraction(out: &mut impl Write, n: u32) {
     if n == 0 { return; }
     let width = if n.is_multiple_of(1_000_000) { 3 } else if n.is_multiple_of(1_000) { 6 } else { 9 };
-    out.push('.');
+    let _ = out.write_char('.');
     push_number(out, (n / 10u32.pow(9 - width)) as i64, width as usize, Some('0'));
 }
 
-fn push_offset(out: &mut String, off: i32, colons: usize) {
+fn push_offset(out: &mut impl Write, off: i32, colons: usize) {
     let a = off.unsigned_abs();
-    out.push(if off < 0 { '-' } else { '+' });
+    let _ = out.write_char(if off < 0 { '-' } else { '+' });
     push_number(out, (a / 3_600) as i64, 2, Some('0'));
     if colons == 3 { return; }
-    if colons > 0 { out.push(':'); }
+    if colons > 0 { let _ = out.write_char(':'); }
     push_number(out, (a / 60 % 60) as i64, 2, Some('0'));
     if colons == 2 || !a.is_multiple_of(60) {
-        if colons > 0 { out.push(':'); }
+        if colons > 0 { let _ = out.write_char(':'); }
         push_number(out, (a % 60) as i64, 2, Some('0'));
     }
 }

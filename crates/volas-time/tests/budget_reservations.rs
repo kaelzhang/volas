@@ -145,7 +145,7 @@ fn cumulator_streaming_methods_enforce_tight_memory_budget() {
     let err = cum
         .append(&two_periods, &mut tight)
         .expect_err("append must fail under 64B budget");
-    assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
+    assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "{err:?}");
     assert_eq!(tight.committed(), 0);
     assert!(cum.forming_bar().is_none());
 
@@ -193,7 +193,7 @@ fn forming_bar_refold_rolls_back_budget_on_failure() {
     let err = fb
         .refold(&mut tight)
         .expect_err("refold must fail under tight budget");
-    assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
+    assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "{err:?}");
     assert_eq!(tight.committed(), baseline);
 
     let overflow_bars = i64_bars(&[0, MIN], &[i64::MAX, 1]);
@@ -210,7 +210,7 @@ fn forming_bar_refold_rolls_back_budget_on_failure() {
     let err = overflow_fb
         .refold(&mut generous)
         .expect_err("overflowing refold must return Overflow");
-    assert!(matches!(err, VolasError::Overflow(_)), "{err:?}");
+    assert!(matches!(err, volas_time::TimeError::Core(VolasError::Overflow(_))), "{err:?}");
     assert_eq!(generous.committed(), baseline);
 }
 
@@ -222,12 +222,12 @@ fn forming_bar_out_of_bounds_row_returns_index_error() {
 
     let err_fold = fb.fold_bar(&seed, 1, &mut budget).unwrap_err();
     assert!(
-        matches!(err_fold, VolasError::Index(_)),
+        matches!(err_fold, volas_time::TimeError::Core(VolasError::Index(_))),
         "expected VolasError::Index from fold_bar OOB, got {err_fold:?}"
     );
     let err_roll = fb.rollover(&seed, 5, &mut budget).unwrap_err();
     assert!(
-        matches!(err_roll, VolasError::Index(_)),
+        matches!(err_roll, volas_time::TimeError::Core(VolasError::Index(_))),
         "expected VolasError::Index from rollover OOB, got {err_roll:?}"
     );
     assert!(budget.committed() > 0);
@@ -320,7 +320,7 @@ fn foreign_budget_refusal_preserves_source_and_retry_uses_the_serving_budget() {
     let source_bytes = source.committed();
     let fine = str_bars(&[1], vec![String::new()]);
     let mut foreign = MemoryBudget::with_cap(Some(4096));
-    assert!(matches!(forming.fold_bar(&fine, 0, &mut foreign), Err(VolasError::Memory(_))));
+    assert!(matches!(forming.fold_bar(&fine, 0, &mut foreign), Err(volas_time::TimeError::Core(VolasError::Memory(_)))));
     assert_eq!(foreign.committed(), 0);
     assert_eq!(source.committed(), source_bytes);
     assert_eq!(forming.last_ts(), Some(0));

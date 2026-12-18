@@ -1,13 +1,6 @@
 use super::*;
 
 #[test]
-fn a_view_keeps_the_existing_storage_size() {
-    assert_eq!(std::mem::size_of::<Owner<f64>>(), 2 * std::mem::size_of::<usize>());
-    assert_eq!(std::mem::size_of::<Buffer<i64>>(), 4 * std::mem::size_of::<usize>());
-    assert_eq!(std::mem::size_of::<Buffer<f64>>(), 5 * std::mem::size_of::<usize>());
-}
-
-#[test]
 fn admitted_capacity_is_kept_while_shorter_views_live_and_lost_to_a_longer_one() {
     let mut values = Vec::with_capacity(8);
     values.push(1.0);
@@ -35,46 +28,6 @@ fn admitted_capacity_is_kept_while_shorter_views_live_and_lost_to_a_longer_one()
     alias.append(&[3.]);
     assert_eq!(alias.as_slice(), &[1., 3.]);
     assert_eq!(buffer.as_slice(), &[1., 2.]);
-}
-
-#[test]
-fn exported_weak_owners_cannot_upgrade_after_capacity_admission() {
-    let mut values = Vec::with_capacity(8);
-    values.push(1.0);
-    let mut buffer = Buffer::from_vec(values);
-    let exported = buffer.keepalive().downcast::<Allocation<f64>>().unwrap();
-    let weak = Arc::downgrade(&exported);
-    drop(exported);
-    let pointer = buffer.as_ptr();
-    assert!(buffer.has_tail(1));
-    buffer.try_reserve(8).unwrap();
-    assert!(weak.upgrade().is_none());
-    assert_ne!(buffer.as_ptr(), pointer);
-    assert!(buffer.has_tail(8));
-    buffer.append(&[2.]);
-    assert_eq!(buffer.as_slice(), &[1., 2.]);
-}
-
-#[test]
-fn replacing_a_published_row_reserves_a_copy_while_a_weak_owner_exists() {
-    let mut values = Vec::with_capacity(8);
-    values.push(1.0_f64);
-    let mut buffer = Buffer::from_vec(values);
-    let exported = buffer.keepalive().downcast::<Allocation<f64>>().unwrap();
-    let weak = Arc::downgrade(&exported);
-    drop(exported);
-
-    let bytes = buffer.growth_bytes(0, 0).unwrap();
-    assert!(bytes >= std::mem::size_of::<f64>() as u128);
-    let cap = (bytes + Buffer::<f64>::VEC_OWNER_BYTES as u128) as u64;
-    let mut budget = crate::MemoryBudget::with_cap(Some(cap));
-    let mut scope = budget.scope();
-    buffer.try_reserve_from_funded(0, 0, &mut scope).unwrap();
-    scope.commit();
-    assert!(buffer.is_reserved_from(0, 0));
-    assert!(weak.upgrade().is_none());
-    buffer.put(0, 2.0);
-    assert_eq!(buffer.as_slice(), &[2.0]);
 }
 
 #[test]
@@ -121,20 +74,24 @@ fn slice_with_spare_and_in_place_compaction_reject_overflow_and_shared_views() {
         try_slice(usize::MAX),
         Err(crate::VolasError::Overflow(message)) if message == "cannot reserve buffer slice values: capacity overflow"
     ));
+    let host = u128::from(crate::host_memory());
     let over_host = (crate::host_memory() / 8 + 2) as usize;
     assert!(matches!(
         try_slice(over_host),
-        Err(crate::VolasError::Memory(m)) if m.contains("physical memory")
+        Err(crate::VolasError::Memory(failure))
+            if !failure.explicit_cap
+                && failure.limit_bytes == host
+                && failure.requested_bytes > host
     ));
     assert!(!buffer.can_compact_in_place(0, 2, usize::MAX));
     assert!(buffer.can_compact_in_place(2, 4, 2));
     assert!(!buffer.can_compact_in_place(2, 4, 1));
     assert!(!buffer.can_compact_in_place(2, 4, 3));
 
-    // A weak owner blocks in-place compaction just like a strong clone.
-    let exported = buffer.keepalive().downcast::<Allocation<f64>>().unwrap();
-    let _weak = Arc::downgrade(&exported);
-    drop(exported);
+    // A held keepalive blocks in-place compaction just like a clone.
+    let exported = buffer.keepalive();
     assert!(!buffer.is_sole_owner());
     assert!(!buffer.can_compact_in_place(2, 4, 2));
+    drop(exported);
+    assert!(buffer.is_sole_owner());
 }

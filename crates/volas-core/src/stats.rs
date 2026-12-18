@@ -6,14 +6,15 @@ use volas_numeric::{exact::SliceSum, product::ScaledProduct};
 
 use crate::dtype::DType;
 use crate::error::Result;
-use crate::materialization::{reserve_row_storage, MemoryBudget};
+use crate::materialization::MemoryBudget;
 use crate::numeric::{overflow, Numeric};
+pub use crate::ops::RankMethod;
 
 /// Cumulative sum over dense values (propagating present `NaN`); an integer
 /// overflow is an error.
 pub fn cumsum<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
     if T::DTYPE.is_float() {
-        return float_cumsum(v, &MemoryBudget::host_default());
+        return float_cumsum(v, &MemoryBudget::ephemeral_host());
     }
     running(v, T::ZERO, T::checked_add, "cumsum")
 }
@@ -35,18 +36,24 @@ fn running<T: Numeric>(
 /// Collect `n` fallible values into an exactly sized buffer (a `Result` collect
 /// cannot see the length, so it would grow its buffer by doubling).
 pub(crate) fn try_collect<T>(n: usize, items: impl Iterator<Item = Result<T>>) -> Result<Vec<T>> {
-    let mut out = crate::reserve_rows(n, "column values")?;
+    let budget = MemoryBudget::ephemeral_host();
+    let ws = budget.workspace("column values");
+    let mut out = ws.vec::<T>(n)?;
     for item in items {
-        out.push(item?);
+        out.try_push(item?, &ws)?;
     }
-    Ok(out)
+    Ok(out.into_parts().0)
 }
 
 /// Collect exact-size values into a fallibly reserved buffer.
 pub(crate) fn collect_rows<T>(items: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>> {
-    let mut out = crate::reserve_rows(items.len(), "column values")?;
-    out.extend(items);
-    Ok(out)
+    let budget = MemoryBudget::ephemeral_host();
+    let ws = budget.workspace("column values");
+    let mut out = ws.vec::<T>(items.len())?;
+    for item in items {
+        out.try_push(item, &ws)?;
+    }
+    Ok(out.into_parts().0)
 }
 
 /// Cumulative maximum over dense values (propagating present `NaN`), dtype-preserving.
@@ -101,16 +108,17 @@ pub(crate) fn sum_scratch_bytes(dtype: DType, rows: usize) -> u128 {
 }
 
 fn float_cumsum<T: Numeric>(v: &[T], budget: &MemoryBudget) -> Result<Vec<T>> {
-    let mut out = Vec::new();
     let rows = v.len();
     if rows == 0 {
-        return Ok(out);
+        return Ok(Vec::new());
     }
-    let bytes = (rows as u128).saturating_mul(size_of::<T>() as u128);
-    budget.check_transient(rows, bytes.saturating_add(sum_scratch_bytes(T::DTYPE, rows)), "floating cumsum bytes")?;
-    reserve_row_storage(rows, "floating cumsum rows", |n| out.try_reserve_exact(n))?;
-    out.extend(float_running(v, SliceSum::default(), SliceSum::add, sum_value::<T>));
-    Ok(out)
+    let ws = budget.workspace("floating cumsum rows");
+    let _scratch = ws.reserve(1, sum_scratch_bytes(T::DTYPE, rows))?;
+    let mut out = ws.vec::<T>(rows)?;
+    for item in float_running(v, SliceSum::default(), SliceSum::add, sum_value::<T>) {
+        out.try_push(item, &ws)?;
+    }
+    Ok(out.into_parts().0)
 }
 
 fn float_running<'a, T: Numeric, A: 'a>(
@@ -133,21 +141,6 @@ fn product_value<T: Numeric>(product: &ScaledProduct) -> f64 {
     if T::DTYPE == DType::F32 { f64::from(product.total_f32()) } else { product.total() }
 }
 
-/// How tied values share ranks (pandas `rank(method=)`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RankMethod {
-    /// Mean of the tied positions (pandas default).
-    Average,
-    /// Lowest tied position.
-    Min,
-    /// Highest tied position.
-    Max,
-    /// Distinct, in order of appearance.
-    First,
-    /// Ties share one rank; the next group is +1 (no gaps).
-    Dense,
-}
-
 /// Order-based rank over `n` positions, driven by an `is_valid` predicate and a
 /// total `cmp` over present positions — so the one rank algorithm (tie handling,
 /// `pct`) serves every ordered dtype (numeric by value, `str` lexically,
@@ -161,28 +154,38 @@ pub fn rank_by(
     ascending: bool,
     pct: bool,
 ) -> Result<Vec<f64>> {
-    let mut idx: Vec<usize> = crate::reserve_rows(n, "rank index")?;
-    idx.extend((0..n).filter(|&i| is_valid(i)));
+    let budget = MemoryBudget::ephemeral_host();
+    let idx_ws = budget.workspace("rank index");
+    let mut idx = idx_ws.vec::<usize>(n)?;
+    for i in (0..n).filter(|&i| is_valid(i)) {
+        idx.try_push(i, &idx_ws)?;
+    }
     let cnt = idx.len();
     // Sort surviving positions by value (stable, so `First` keeps input order).
-    idx.sort_unstable_by(|&a, &b| {
+    idx.as_mut_slice().sort_unstable_by(|&a, &b| {
         let order = cmp(a, b);
         let order = if ascending { order } else { order.reverse() };
         order.then_with(|| a.cmp(&b))
     });
 
-    let mut out = crate::repeat_rows(f64::NAN, n, "rank values")?;
+    let out_ws = budget.workspace("rank values");
+    let mut out = out_ws.vec::<f64>(n)?;
+    for _ in 0..n {
+        out.try_push(f64::NAN, &out_ws)?;
+    }
+    let idx_slice = idx.as_slice();
+    let out_slice = out.as_mut_slice();
     let mut dense_rank = 0.0;
     let mut i = 0;
-    while i < idx.len() {
+    while i < idx_slice.len() {
         // [i, j) is a run of tied values (equal regardless of sort direction).
         let mut j = i + 1;
-        while j < idx.len() && cmp(idx[j], idx[i]) == Ordering::Equal {
+        while j < idx_slice.len() && cmp(idx_slice[j], idx_slice[i]) == Ordering::Equal {
             j += 1;
         }
         dense_rank += 1.0;
-        for (k, &pos) in idx[i..j].iter().enumerate() {
-            out[pos] = match method {
+        for (k, &pos) in idx_slice[i..j].iter().enumerate() {
+            out_slice[pos] = match method {
                 RankMethod::Average => (i + j + 1) as f64 / 2.0, // mean of 1-based [i+1, j]
                 RankMethod::Min => (i + 1) as f64,
                 RankMethod::Max => j as f64,
@@ -199,13 +202,13 @@ pub fn rank_by(
         } else {
             cnt as f64
         };
-        for x in out.iter_mut() {
+        for x in out_slice.iter_mut() {
             if !x.is_nan() {
                 *x /= denom;
             }
         }
     }
-    Ok(out)
+    Ok(out.into_parts().0)
 }
 
 #[cfg(test)]
@@ -242,7 +245,7 @@ mod tests {
 
     #[test]
     fn floating_sum_and_cumsum_admit_the_co_resident_peak() {
-        use crate::{column::ColumnOpPlan, Column, ColumnOp, UnaryOp, VolasError};
+        use crate::{Buffer, Column, UnaryOp, VolasError};
 
         let separated: Vec<_> = (0..17).map(|i| 2f64.powi(60 * i)).collect();
         let huge = 2f64.powi(1023);
@@ -250,27 +253,26 @@ mod tests {
             let input = Column::f64(values.clone());
             let before = input.clone();
             let scratch = size_of::<SliceSum>() as u64;
-            let output = (values.len() * size_of::<f64>()) as u64 + crate::BUFFER_OWNER_BYTES as u64;
+            let vec_bytes = (values.len() * size_of::<f64>()) as u64;
+            let output = vec_bytes + Buffer::<f64>::VEC_OWNER_BYTES as u64;
             let cap = |bytes| MemoryBudget::with_cap(Some(bytes));
-            let plan = || ColumnOpPlan::for_columns(std::slice::from_ref(&input), ColumnOp::Unary(UnaryOp::CumSum), "cumsum");
 
-            assert_eq!(plan().peak_bytes(), u128::from(scratch + output));
-            let mut too_small = cap(scratch + output - 1);
-            {
-                let mut scope = too_small.scope();
-                assert!(matches!(plan().admit(&mut scope), Err(VolasError::Memory(_))));
-            }
-            assert!(matches!(float_cumsum(&values, &cap(scratch + (values.len() * size_of::<f64>()) as u64 - 1)), Err(VolasError::Memory(_))));
+            let short_vec = cap(scratch + vec_bytes - 1);
+            assert!(matches!(float_cumsum(&values, &short_vec), Err(VolasError::Memory(_))));
+            assert_eq!(short_vec.committed(), 0);
+            let exact_vec = cap(scratch + vec_bytes);
+            assert_eq!(float_cumsum(&values, &exact_vec).unwrap()[values.len() - 1], expected);
+            assert_eq!(exact_vec.committed(), 0);
+
+            let mut too_small = cap(output - 1);
+            assert!(matches!(
+                input.unary_in_budget(UnaryOp::CumSum, &mut too_small),
+                Err(VolasError::Memory(_))
+            ));
             assert_eq!(too_small.committed(), 0);
 
-            let mut exact = cap(scratch + output);
-            let mut scope = exact.scope();
-            let mut admitted = plan().admit(&mut scope).unwrap();
-            let result = Column::f64(float_cumsum(&values, &cap(scratch + output)).unwrap());
-            admitted.record_output(0, &input, &result);
-            admitted.finish();
-            result.admit_storage_in(&mut scope).unwrap();
-            scope.commit();
+            let mut exact = cap(output);
+            let result = input.unary_in_budget(UnaryOp::CumSum, &mut exact).unwrap();
             assert_eq!(exact.committed(), u128::from(output));
             assert_eq!(result.get_f64(values.len() - 1), expected);
             assert_eq!(before.to_f64_vec(), input.to_f64_vec());

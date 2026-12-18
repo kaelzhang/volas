@@ -105,7 +105,7 @@ impl LiveFrame {
         let directive = if directive.frame_bound {
             directive
         } else {
-            super::bind_live_frame(self, &directive).map_err(ServiceError::execution)?
+            super::bind_live_frame(self, &directive)?
         };
         if since > self.origin || values.len() != self.frame.height() {
             return Err(VolasError::Shape("computed values do not cover the frame".into()).into());

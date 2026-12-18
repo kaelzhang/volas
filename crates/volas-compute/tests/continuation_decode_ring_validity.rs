@@ -159,7 +159,7 @@ fn ring_validity_words_and_nan_payload_round_trip_bit_exactly_and_continue() {
     let prefix_close = build_close_column(PREFIX_LEN);
     let mut reference_budget = MemoryBudget::with_cap(None);
     let reference = codec
-        .column(&[&full_close], 0, &mut reference_budget)
+        .column(&[&full_close], volas_core::PhysicalRow(0), &mut reference_budget)
         .expect("reference full ma:40 column");
 
     with_budget(None, |ws| {
@@ -186,10 +186,10 @@ fn ring_validity_words_and_nan_payload_round_trip_bit_exactly_and_continue() {
                 "end_row={end_row}: custom NaN payload lost across decode/encode round-trip",
             );
 
-            let input = IndicatorInput { columns: &[&full_close], origin: 0 };
+            let input = IndicatorInput { columns: &[&full_close], origin: volas_core::PhysicalRow(0) };
             for row in end_row..TOTAL_LEN {
                 let step = codec
-                    .step(&mut decoded, input, row, ws)
+                    .step(&mut decoded, input, volas_core::PhysicalRow(row), ws)
                     .expect("step after ring decode");
                 match step {
                     IndicatorStep::Value(actual) => {

@@ -121,7 +121,7 @@ fn stale_checkpoint_uses_original_dtype_key_and_refuses_foreign_directive_key() 
     live.refresh_cached(Some("ema:3"), &mut budget).unwrap();
 
     // Overwrite `close` with int64 7s -> stale_by_write = true, checkpoint still keyed on float64.
-    let vis = live.logical_range().1;
+    let vis = live.visible_view().height();
     live.assign_column("close", Column::i64(vec![7; vis]), &mut budget)
         .unwrap();
     let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
@@ -132,7 +132,9 @@ fn stale_checkpoint_uses_original_dtype_key_and_refuses_foreign_directive_key() 
     // Positive: original stale checkpoint restores and refreshes to exact EMA values.
     let mut restored = LiveFrame::restore(data.clone(), enc.as_bytes(), &mut budget).unwrap();
     restored.refresh_cached(Some("ema:3"), &mut budget).unwrap();
-    let (start, len) = restored.logical_range();
+    let view = restored.visible_view();
+    let len = view.height();
+    let start = view.resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
     let visible = restored
         .frame()
         .column("ema:3")

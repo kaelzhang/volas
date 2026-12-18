@@ -11,29 +11,29 @@ use crate::window::WindowMetric;
 pub fn sma(
     data: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    crate::resume::params::validate_period(period)?;
+    crate::params::validate_period(period)?;
     let stage = crate::raw::indicators::MaStage::new(period, 0)
         .ok_or_else(|| volas_core::VolasError::Value("unknown moving average type".into()))?;
-    IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), options)?.column(&[data], origin, budget)
+    IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), options)?.column(&[data], volas_core::PhysicalRow(origin), budget)
 }
 
 pub fn wilder(
     data: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    IndicatorCodec::new(IndicatorKernel::Smoothing(SmoothingCodec::wilder(period)), options)?.column(&[data], 0, budget)
+    IndicatorCodec::new(IndicatorKernel::Smoothing(SmoothingCodec::wilder(period)), options)?.column(&[data], volas_core::PhysicalRow(0), budget)
 }
 
 pub fn ema_seeded(
     data: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    IndicatorCodec::new(IndicatorKernel::Smoothing(SmoothingCodec::ema(period)), options)?.column(&[data], 0, budget)
+    IndicatorCodec::new(IndicatorKernel::Smoothing(SmoothingCodec::ema(period)), options)?.column(&[data], volas_core::PhysicalRow(0), budget)
 }
 
 pub fn ema_diff_seeded(
     data: &Column, fast: usize, slow: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::Macd { fast, slow, signal: None, histogram: false }, options)?
-        .column(&[data], 0, budget)
+        .column(&[data], volas_core::PhysicalRow(0), budget)
 }
 
 pub fn ewma_with_init(

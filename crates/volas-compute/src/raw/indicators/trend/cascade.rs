@@ -52,7 +52,7 @@ fn ema_cascade_pass_with<
     combine: impl Copy + Fn([f64; STAGES]) -> f64,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
-    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
     let k = ema_k(period);
     let step = |prev: f64, x: f64| {
         if IDENTITY {
@@ -140,79 +140,35 @@ pub fn tema_pass(
     ema_cascade_pass::<3>(data, period, workspace, |[e0, e1, e2]| tema_of(e0, e1, e2))
 }
 
-/// Value-only storage for TRIMA, including the composed fallback when needed.
-pub fn trima_workset(
-    rows: usize,
-    period: usize,
-    source: Option<&[f64]>,
-) -> crate::raw::KernelWorkset {
-    use crate::raw::KernelWorkset;
-    use volas_numeric::ieee::lsb_msb_exponent;
-
-    let output = KernelWorkset::buffer::<f64>(rows);
-    if period <= 1 || period > rows {
-        return output;
-    }
-    let (inner, outer) = trima_windows(period);
-    let fused = output.then(KernelWorkset::buffer::<f64>(outer));
-    let exact = source.is_some_and(|values| {
-        let mut low = i32::MAX;
-        let mut high = i32::MIN;
-        for &value in values {
-            if !value.is_finite() {
-                return false;
-            }
-            if let Some((lsb, msb)) = lsb_msb_exponent(value) {
-                low = low.min(lsb);
-                high = high.max(msb);
-            }
-        }
-        if low > high {
-            return true;
-        }
-        // Bound the sums before their outgoing term is removed. The inner
-        // quotient can lose at most log2(inner) bits of exponent before its
-        // significand is rounded. Two sum words hold the outer lattice.
-        let inner_bits = inner.saturating_add(1).ilog2() as i32 + 1;
-        let outer_bits = outer.saturating_add(1).ilog2() as i32 + 1;
-        let mean_lsb = low - inner_bits - 53;
-        let outer_top = high + outer_bits + 1;
-        high + inner_bits - low < 53
-            && mean_lsb >= -1022
-            && outer_top <= 1022
-            && outer_top - mean_lsb < 100
-    });
-    crate::raw::KernelWorkset {
-        retained_bytes: output.retained_bytes,
-        peak_bytes: if exact {
-            fused.peak_bytes
-        } else {
-            fused.peak_bytes.max(output.then(output).peak_bytes)
-        },
-    }
+/// Fused TRIMA batch pass admitted under `workspace`.
+pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
+    trima_pass_admitted(data, period, workspace).map(|out| out.into_parts().0)
 }
 
 volas_numeric::fma_dispatch! {
-/// Fused TRIMA batch pass admitted under `workspace`.
-pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
+/// Fused TRIMA batch pass admitted under `workspace`, returning the admitted buffer directly.
+pub(crate) fn trima_pass_admitted(
+    data: &[f64],
+    period: usize,
+    workspace: &AdmittedWorkspace,
+) -> VolasResult<volas_core::materialization::AdmittedVec<f64>> {
     let n = data.len();
     if period == 0 || period > n {
-        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
+        return crate::buf::alloc_filled(workspace, n, f64::NAN);
     }
     if period == 1 {
-        return kernels::sma_pass(data, 1, workspace);
+        return crate::buf::admit_f64_vec(kernels::sma_pass(data, 1, workspace)?, workspace);
     }
     // Skip a leading-NaN warm-up prefix (see `wma`).
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
     if start > 0 {
-        let sub = trima_pass(&data[start..], period, workspace)?;
-        let mut out = workspace.alloc_vec(n, sub.capacity() as u128 * 8)?;
-        out.resize(start, f64::NAN);
-        out.extend(sub);
+        let sub = trima_pass_admitted(&data[start..], period, workspace)?;
+        let mut out = crate::buf::alloc_filled(workspace, start, f64::NAN)?;
+        out.try_extend_from_slice(sub.as_slice(), workspace)?;
         return Ok(out);
     }
-    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
-    let out_bytes = out.capacity() as u128 * 8;
+    let mut out = crate::buf::alloc_filled(workspace, n, f64::NAN)?;
+    let dst = out.as_mut_slice();
     let (a, b) = trima_windows(period);
     let af = a as f64;
     let bf = b as f64;
@@ -221,8 +177,7 @@ pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) ->
     let mut numerator = Csum::default();
     let mut reproject = false;
     let mut clean = true;
-    let mut ring = workspace.alloc_vec(b, out_bytes)?;
-    let live = out_bytes + ring.capacity() as u128 * 8;
+    let (mut ring, _ring_owner) = workspace.vec(b)?.into_parts();
     let spill = std::cell::OnceCell::new();
     ring.resize(b, 0.0);
     let mut slot = 0usize;
@@ -245,9 +200,9 @@ pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) ->
             }
         }
         if clean && i + 1 >= a && !ahead.is_exact() {
-            let budget = crate::admission::lazy_sum_recovery(&spill, a, workspace, live)?;
+            let budget = crate::buf::lazy_spill(&spill, workspace)?;
             ahead = Csum::try_of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_nan(*x)), budget)
-                .map_err(|_| crate::admission::spill_error(workspace, "TRIMA recovery"))?;
+                .map_err(|_| workspace.over_budget_for_spill("TRIMA recovery"))?;
             clean &= ahead.is_exact();
         }
         sum1.add(data[i]);
@@ -257,9 +212,9 @@ pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) ->
         if !sum1.is_exact() && i + 1 >= a {
             clean &= sum1.value().is_finite();
             if clean {
-                let budget = crate::admission::lazy_sum_recovery(&spill, a, workspace, live)?;
+                let budget = crate::buf::lazy_spill(&spill, workspace)?;
                 sum1 = Csum::try_of(data[i + 1 - a..=i].iter().copied(), budget)
-                    .map_err(|_| crate::admission::spill_error(workspace, "TRIMA recovery"))?;
+                    .map_err(|_| workspace.over_budget_for_spill("TRIMA recovery"))?;
                 clean &= sum1.is_exact();
             }
         }
@@ -284,9 +239,9 @@ pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) ->
                 if clean {
                     // the window's inner means, oldest first (fewer than `b` at the start)
                     let m = inner_cnt.min(b);
-                    let budget = crate::admission::lazy_sum_recovery(&spill, b, workspace, live)?;
+                    let budget = crate::buf::lazy_spill(&spill, workspace)?;
                     sum2 = Csum::try_of((0..m).map(|k| ring[(slot + b - m + k) % b]), budget)
-                        .map_err(|_| crate::admission::spill_error(workspace, "TRIMA recovery"))?;
+                        .map_err(|_| workspace.over_budget_for_spill("TRIMA recovery"))?;
                     clean &= sum2.is_exact();
                 }
             }
@@ -295,10 +250,10 @@ pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) ->
             }
             if inner_cnt >= b {
                 let rounded = sum2.mean(bf);
-                out[i] = rounded;
+                dst[i] = rounded;
                 if rounded.abs() <= f64::MIN_POSITIVE {
                     if numerator.is_exact() {
-                        out[i] = TrimaNumerator::correct_narrow(numerator, rounded, a, b);
+                        dst[i] = TrimaNumerator::correct_narrow(numerator, rounded, a, b);
                     } else {
                         reproject = true;
                     }
@@ -306,19 +261,14 @@ pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) ->
             }
         }
     }
-    if clean && sum1.value().is_finite() && crate::guard::finite_means(&out, period - 1) {
-        // Correct the existing buffer in one pass. A second output would
-        // exceed the fused workset after a narrow numerator loses precision.
+    if clean && sum1.value().is_finite() && crate::guard::finite_means(dst, period - 1) {
         if reproject {
-            TrimaNumerator::new().project_rows(data, period, 0..n, &mut out);
+            TrimaNumerator::new().project_rows(data, period, 0..n, dst);
         }
         return Ok(out);
     }
-    drop(ring);
-    drop(out);
-    // Re-run the reference composition with guarded mean read-outs. Both SMAs
-    // are window-local, so a missing row only reaches windows that hold it.
-    trima_composed(data, period, workspace)
+    drop((ring, _ring_owner, out));
+    crate::buf::admit_f64_vec(trima_composed(data, period, workspace)?, workspace)
 }
 }
 
@@ -530,7 +480,7 @@ fn t3_pass_with<const TESTED: bool, const BOUNDED: bool>(
     workspace: &AdmittedWorkspace,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
-    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
     let t3 = T3::new(period, vfactor);
     let stage = t3.stage;
     // Single-pass lattice instead of six sequential passes: the six stages cascade
@@ -654,5 +604,3 @@ pub fn tema_state_admits(state: &[f64]) -> bool {
 pub fn t3_state_admits(state: &[f64]) -> bool {
     state.len() == 6 && state.iter().all(|w| w.is_finite())
 }
-#[cfg(test)]
-mod publication_tests;

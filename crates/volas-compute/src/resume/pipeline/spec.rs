@@ -2,13 +2,13 @@
 
 use std::ops::Range;
 
-use super::{LOCAL, MAX_STAGES, PipelineSpec, PipelineStage, Projection, local_cursor};
+use super::{LOCAL, PipelineSpec, PipelineStage, Projection, classify, local_cursor};
 use crate::missing::{KernelClock, validate_inputs_at};
 use crate::resume::activity::{RowInput, read_deferred};
 use crate::resume::ring::{WindowKind, WindowSpec};
-use crate::resume::{AdmittedWorkspace, GainLossCodec, HilbertActivity, IndicatorCursor,
+use crate::resume::{GainLossCodec, IndicatorCursor,
     IndicatorKernel, IndicatorOptions, KdjLine, MaStage, Result, StageSpec, Words, capacity_error,
-    classify, invalid_state, write_optional_row};
+    invalid_state};
 use volas_core::Column;
 use volas_numeric::wide::Wide;
 
@@ -181,82 +181,6 @@ impl PipelineSpec {
 
     pub(in crate::resume) fn can_finish_from_scalar_tail(self) -> bool {
         matches!(self, Self::Stochastic { rsi_period: Some(_), stages: [None, None], .. })
-    }
-
-    pub(in crate::resume) fn finish_from_scalar_tail(
-        self, cursor: IndicatorCursor, absolute: usize, input: RowInput<'_>, options: IndicatorOptions,
-        (mut current, mut next): (&[f64], &mut [f64]), workspace: &AdmittedWorkspace,
-    ) -> Result<(bool, Option<f64>)> {
-        self.advance(input, options, |_, stage, values| {
-            let width = LOCAL + stage.for_prefix(cursor.range().len()).word_len()?;
-            let next_width = LOCAL + stage.for_prefix(absolute + 1 - cursor.history_start).word_len()?;
-            let source;
-            (source, current) = current.split_at(width);
-            let destination;
-            (destination, next) = std::mem::take(&mut next).split_at_mut(next_width);
-            let local = local_cursor(cursor, source[..LOCAL].try_into().expect("local cursor width"))
-                .expect("owned local cursor");
-            let last = if values[0].is_some() { Some(absolute) } else { local.last_observation };
-            write_optional_row(last, &mut destination[..LOCAL]);
-            if let StageSpec::Window(window) = stage {
-                let at = |i| source[LOCAL + i];
-                let words = Words { at: &at, start: 0, len: width - LOCAL };
-                Ok(window.finish_scalar(
-                    local, absolute, values[0], options.window_clock, (words, &mut destination[LOCAL..]), workspace,
-                )?)
-            } else {
-                crate::resume::borrowed::advance_stage(stage, local, absolute, values,
-                    options.recursive_clock, options.nan_policy, &source[LOCAL..], &mut destination[LOCAL..])
-            }
-        })
-        .map_err(crate::resume::StepError::into_volas_error)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::resume) fn advance_words(
-        self,
-        cursor: IndicatorCursor,
-        absolute: usize,
-        input: RowInput<'_>,
-        options: IndicatorOptions,
-        current: &[f64],
-        candidate: &mut [f64],
-        workspace: &AdmittedWorkspace,
-    ) -> crate::resume::StepResult<(bool, Option<f64>)> {
-        const WORDS: usize = MAX_STAGES * (LOCAL + HilbertActivity::MAX_WORDS);
-        let mut scratch = [0.0; WORDS];
-        let staged = &mut scratch[..current.len()];
-        let mut offset = 0;
-        let result = self.advance(input, options, |_, spec, values| {
-            let width = LOCAL + spec.word_len()?;
-            let source = &current[offset..offset + width];
-            let destination = &mut staged[offset..offset + width];
-            let local = local_cursor(
-                cursor,
-                source[..LOCAL].try_into().expect("stage cursor width"),
-            )
-            .ok_or_else(invalid_state)?;
-            let last = if values.iter().all(Option::is_some) {
-                Some(absolute)
-            } else {
-                local.last_observation
-            };
-            write_optional_row(last, &mut destination[..LOCAL]);
-            offset += width;
-            crate::resume::borrowed::advance_stage(
-                spec,
-                local,
-                absolute,
-                values,
-                options.recursive_clock,
-                options.nan_policy,
-                &source[LOCAL..],
-                &mut destination[LOCAL..],
-            )
-        })?;
-        workspace.check(1, 0)?;
-        candidate.copy_from_slice(staged);
-        Ok(result)
     }
 
     pub(in crate::resume) fn sizes(self, rows: usize) -> Result<(usize, u128)> {

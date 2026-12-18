@@ -96,7 +96,11 @@ fn omitted_rows_do_not_pin_every_source_generation_between_observations() {
         let physical = frame.frame().try_clone_in_budget(&mut budget).unwrap();
         let restored = LiveFrame::restore(physical, snapshot.as_bytes(), &mut budget).unwrap();
         assert_eq!(restored.origin(), frame.origin());
-        assert_eq!(restored.logical_range(), frame.logical_range());
+        assert_eq!(restored.visible_view().height(), frame.visible_view().height());
+        assert_eq!(
+            restored.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)),
+            frame.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)),
+        );
         drop(snapshot);
         frame = restored;
         frame.append_rows(&data(&[Some(11.0)], &[0.0]), &mut budget).unwrap();

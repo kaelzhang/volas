@@ -6,7 +6,8 @@ use volas_numeric::algebra::{doubled_minus_midpoint, ratio_product};
 use volas_numeric::ieee::near_decay;
 use volas_numeric::scale::{Magnitude, ScalePower};
 
-use super::{IndicatorCursor, SmoothingCodec, Stage, Words, classify};
+use super::pipeline::classify;
+use super::{IndicatorCursor, SmoothingCodec, Stage, Words};
 
 #[derive(Clone, Copy)]
 pub(super) struct Momentum {

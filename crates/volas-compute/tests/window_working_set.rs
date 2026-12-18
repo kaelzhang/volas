@@ -77,7 +77,9 @@ fn measure<T>(work: impl FnOnce() -> T) -> (T, u128) {
 fn check(
     request: WindowRequest, x: &Column, y: Option<&Column>, expected: &[f64], dtype: DType,
 ) {
-    let peak = request.peak_bytes(x, y).unwrap();
+    let mut probe = MemoryBudget::with_cap(None);
+    let _ = request.run(x, y, &mut probe).unwrap();
+    let peak = probe.report().peak_committed_bytes;
     let cap = u64::try_from(peak).unwrap();
     let mut short = MemoryBudget::with_cap(Some(cap - 1));
     let (refused, refusal_peak) = measure(|| request.run(x, y, &mut short));
@@ -131,7 +133,13 @@ fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
         ),
     ];
     for (metric, expected, dtype) in unpaired {
-        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric, options: opts };
+        let request = WindowRequest::Trailing {
+            span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)),
+            min_periods: volas_compute::ObsCount(minimum),
+            center: false,
+            metric,
+            options: opts,
+        };
         check(request, &x, None, &expected.unwrap().to_f64_vec().unwrap(), dtype);
     }
     for (metric, last) in [(First, false), (Last, true)] {
@@ -147,7 +155,13 @@ fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
                 idx.map_or(f64::NAN, |i| values[i])
             })
             .collect::<Vec<_>>();
-        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric, options: opts };
+        let request = WindowRequest::Trailing {
+            span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)),
+            min_periods: volas_compute::ObsCount(minimum),
+            center: false,
+            metric,
+            options: opts,
+        };
         check(request, &x, None, &expected, DType::F64);
     }
     let pairs = [
@@ -155,7 +169,13 @@ fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
         (Corr, w::corr(&x, &y, window, minimum, opts, &mut budget)),
     ];
     for (metric, expected) in pairs {
-        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric, options: opts };
+        let request = WindowRequest::Trailing {
+            span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)),
+            min_periods: volas_compute::ObsCount(minimum),
+            center: false,
+            metric,
+            options: opts,
+        };
         check(request, &x, Some(&y), &expected.unwrap().to_f64_vec().unwrap(), DType::F64);
     }
 
@@ -170,7 +190,9 @@ fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
         expected.push(rank as f64);
     }
     let request = WindowRequest::Trailing {
-        window: N, center: true, min_periods: minimum,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(N)),
+        center: true,
+        min_periods: volas_compute::ObsCount(minimum),
         metric: Rank { method: volas_core::RankMethod::Average, ascending: true, pct: false }, options: opts,
     };
     check(request, &x, None, &expected, DType::F64);
@@ -178,7 +200,13 @@ fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
         (Median, w::median(&x, usize::MAX, minimum, opts, &mut budget), DType::F64),
         (Nunique, w::nunique(&x, usize::MAX, minimum, opts, &mut budget), DType::I64),
     ] {
-        let request = WindowRequest::Trailing { window: usize::MAX, min_periods: minimum, center: false, metric, options: opts };
+        let request = WindowRequest::Trailing {
+            span: volas_compute::WindowSpan::Expanding,
+            min_periods: volas_compute::ObsCount(minimum),
+            center: false,
+            metric,
+            options: opts,
+        };
         check(request, &x, None, &expected.unwrap().to_f64_vec().unwrap(), dtype);
     }
 }
@@ -202,7 +230,7 @@ fn ewm_admits_an_output_and_only_the_needed_conversions() {
         (EwmMetric::Corr, Some(&y), w::ewm_corr(&y, &y, alpha, true, Clock::Observations, minimum, NanPolicy::Propagate, &mut budget)),
     ];
     for (metric, other, expected) in metrics {
-        let request = WindowRequest::Ewm { alpha, adjust: true, clock: Clock::Observations, nan_policy: NanPolicy::Propagate, min_periods: minimum, metric };
+        let request = WindowRequest::Ewm { alpha, adjust: true, clock: Clock::Observations, nan_policy: NanPolicy::Propagate, min_periods: volas_compute::ObsCount(minimum), metric };
         check(request, &x, other, &expected.unwrap().to_f64_vec().unwrap(), DType::F64);
     }
 }
@@ -213,9 +241,11 @@ fn frame_admission_counts_all_results_before_materializing_a_column() {
     let source = Column::f64((0..rows).map(|i| i as f64).collect());
     let frame = DataFrame::new(vec!["x".into(), "y".into()], vec![source.clone(), source.clone()], None).unwrap();
     let request = WindowRequest::Trailing {
-        window: usize::MAX, min_periods: 1, center: false, metric: WindowMetric::Median, options: ReductionOptions::default(),
+        span: volas_compute::WindowSpan::Expanding, min_periods: volas_compute::ObsCount(1), center: false, metric: WindowMetric::Median, options: ReductionOptions::default(),
     };
-    let single = request.peak_bytes(&source, None).unwrap() as u64;
+    let mut probe = MemoryBudget::with_cap(None);
+    let _ = request.run(&source, None, &mut probe).unwrap();
+    let single = probe.report().peak_committed_bytes as u64;
     let mut budget = MemoryBudget::with_cap(Some(single));
     let (refusal, allocated) = measure(|| request.run_frame(&frame, &mut budget));
     assert!(matches!(refusal, Err(VolasError::Memory(_))));
@@ -236,9 +266,11 @@ fn centered_frame_admits_the_typed_workset_of_unclassified_floats() {
         Column::f64(values)
     };
     let request = WindowRequest::Trailing {
-        window: 3, min_periods: 3, center: true, metric: WindowMetric::Mean, options: ReductionOptions::default(),
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(3), center: true, metric: WindowMetric::Mean, options: ReductionOptions::default(),
     };
-    let cap = request.peak_bytes(&input(), None).unwrap() as u64 + 1024;
+    let mut probe = MemoryBudget::with_cap(None);
+    let _ = request.run(&input(), None, &mut probe).unwrap();
+    let cap = probe.report().peak_committed_bytes as u64 + 1024;
     let source = input();
     assert!(source.known_input_fact().is_none());
     let frame = DataFrame::new(vec!["x".into()], vec![source], None).unwrap();
@@ -269,8 +301,16 @@ fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
         (Cov(1), Some(&other), w::cov(&source, &other, window, minimum, 1, opts, &mut budget)),
         (Corr, Some(&other), w::corr(&source, &other, window, minimum, opts, &mut budget)),
     ] {
-        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric, options: opts };
-        let quote = request.peak_bytes(&source, right).unwrap() as u64;
+        let request = WindowRequest::Trailing {
+            span: volas_compute::WindowSpan::Expanding,
+            min_periods: volas_compute::ObsCount(minimum),
+            center: false,
+            metric,
+            options: opts,
+        };
+        let mut probe = MemoryBudget::with_cap(None);
+        let _ = request.run(&source, right, &mut probe).unwrap();
+        let quote = probe.report().peak_committed_bytes as u64;
         let attempt = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
             let (output, measured) = measure(|| request.run(&source, right, &mut budget));
@@ -336,15 +376,25 @@ fn sem_borrowed_sliding_reduction_uses_zero_extra_workspace() {
     let source = Column::f64_with(values, validity).unwrap();
     let options = ReductionOptions { min_count: PERIOD, ..Default::default() };
     let sem = WindowRequest::Trailing {
-        window: PERIOD, min_periods: PERIOD, center: false,
-        metric: WindowMetric::Sem(1), options,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(PERIOD)),
+        min_periods: volas_compute::ObsCount(PERIOD),
+        center: false,
+        metric: WindowMetric::Sem(1),
+        options,
     };
     let output_only = WindowRequest::Trailing {
-        window: PERIOD, min_periods: PERIOD, center: false,
-        metric: WindowMetric::Count, options,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(PERIOD)),
+        min_periods: volas_compute::ObsCount(PERIOD),
+        center: false,
+        metric: WindowMetric::Count,
+        options,
     };
-    let guessed = output_only.peak_bytes(&source, None).unwrap();
-    let actual = sem.peak_bytes(&source, None).unwrap();
+    let mut probe_out = MemoryBudget::with_cap(None);
+    let _ = output_only.run(&source, None, &mut probe_out).unwrap();
+    let guessed = probe_out.report().peak_committed_bytes;
+    let mut probe_sem = MemoryBudget::with_cap(None);
+    let _ = sem.run(&source, None, &mut probe_sem).unwrap();
+    let actual = probe_sem.report().peak_committed_bytes;
     assert_eq!(actual, guessed, "ordinary SEM over an F64 column needs zero workspace beyond output");
     let cap = u64::try_from(actual).unwrap();
     let (refused, refusal_peak) = measure(|| sem.run(&source, None, &mut MemoryBudget::with_cap(Some(cap - 1))));

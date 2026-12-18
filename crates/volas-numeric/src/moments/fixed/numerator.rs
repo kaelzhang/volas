@@ -169,15 +169,7 @@ impl FixedNumerator {
     pub fn try_expansion<'a>(
         &self, budget: &'a SpillBudget,
     ) -> std::result::Result<WideExpansion<'a>, SpillExhausted> {
-        let value = self.signed_int();
-        let sign = if value.negative { -1.0 } else { 1.0 };
-        let mut sum = WideExpansion::with_budget(budget);
-        for (i, &word) in value.magnitude.0.iter().enumerate().filter(|&(_, &word)| word != 0) {
-            let exponent = Self::BINARY_UNITS + 64 * i as i64;
-            sum.try_add_bounded(Wide::new(sign * f64::from(word as u32), exponent))?;
-            sum.try_add_bounded(Wide::new(sign * f64::from((word >> 32) as u32), exponent + 32))?;
-        }
-        Ok(sum)
+        super::try_fixed_int_expansion(&self.signed_int(), Self::BINARY_UNITS, budget)
     }
 
     pub fn encode(&self, out: &mut [u8]) -> bool {

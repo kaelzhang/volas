@@ -15,8 +15,8 @@ use crate::series_support::{col_to_series, require_aligned};
 
 use pyo3::prelude::*;
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowRequest};
+use volas_compute::{Clock, ObsCount, RowSpan, WindowSpan};
 use volas_core::{MemoryBudget, NanPolicy, QuantileMethod, RankMethod, ReductionOptions, Series};
-use volas_compute::Clock;
 
 /// Single owner of `rolling(window, min_periods, center, skipna, min_count, nan_policy)`
 /// argument validation shared by `Series.rolling` and `DataFrame.rolling`.
@@ -71,7 +71,7 @@ impl EwmSpec {
             adjust: self.adjust,
             clock: self.clock,
             nan_policy: self.nan_policy,
-            min_periods: self.min_periods,
+            min_periods: ObsCount(self.min_periods),
             metric,
         }
     }
@@ -116,11 +116,7 @@ pub(crate) fn parse_interpolation(spec: &str) -> PyResult<QuantileMethod> {
 }
 
 pub(crate) fn parse_window_rank_method(method: &str) -> PyResult<RankMethod> {
-    let parsed = crate::series_transform::parse_rank_method(method).ok_or_else(|| {
-        crate::errors::val_err(format!(
-            "rank method must be 'average', 'min' or 'max', got {method:?}"
-        ))
-    })?;
+    let parsed = RankMethod::from_name(method).map_err(pyerr)?;
     w::validate_rank(parsed).map_err(pyerr)?;
     Ok(parsed)
 }
@@ -136,9 +132,14 @@ pub(crate) struct WinSpec {
 
 impl WinSpec {
     pub(crate) fn request(&self, metric: WindowMetric) -> WindowRequest {
+        let span = if self.window == usize::MAX {
+            WindowSpan::Expanding
+        } else {
+            WindowSpan::Fixed(RowSpan(self.window))
+        };
         WindowRequest::Trailing {
-            window: self.window,
-            min_periods: self.min_periods,
+            span,
+            min_periods: ObsCount(self.min_periods),
             center: self.center,
             metric,
             options: self.options,

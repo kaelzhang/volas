@@ -333,11 +333,35 @@ while high - low > 8:
 print(high, col.to_numpy().dtype)
 '''
 
+ARROW_PRECISION = r'''
+import numpy as np, pandas as pd, pyarrow as pa, volas
+host, n, k = {host}, {rows}, {extra}
+{unreadable}
+def measure(col):
+    def admitted(spare):
+        try:
+            volas.DataFrame({{"f": Unreadable((host - spare) // 8), "a": col}})
+        except MemoryError:
+            return False
+        except TypeError:
+            return True
+        raise AssertionError("the filler is never built")
+    low, high = 0, 1 << 20
+    while high - low > 8:
+        mid = (low + high) // 2 // 8 * 8
+        low, high = (low, mid) if admitted(mid) else (mid, high)
+    assert admitted(high) and not admitted(high - 8)
+    return high
+dense = pd.Series(pd.array(np.arange(n, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32())))
+grown = pd.Series(pd.array(np.arange(n + k, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32())))
+nullable = pd.Series(pd.array(pa.array(np.arange(n, dtype=np.float32), mask=np.arange(n) == 0), dtype=pd.ArrowDtype(pa.float32())))
+print(measure(dense), measure(grown), measure(nullable), dense.to_numpy().dtype)
+'''
+
 BITMAP = ((PRECISION_ROWS + 63) // 64) * 8
 GATHER = PRECISION_ROWS * 2 * calcsize('P')  # Option<usize> for each output row
 F32 = 4 * PRECISION_ROWS
 I64 = 8 * PRECISION_ROWS
-ARROW_INPUT_DESCRIPTOR = 192  # one retained chunk, including its schema and alignment padding
 
 
 @pytest.mark.parametrize(('values', 'peak', 'produced'), [
@@ -345,8 +369,9 @@ ARROW_INPUT_DESCRIPTOR = 192  # one retained chunk, including its schema and ali
     ('pd.arrays.SparseArray(np.zeros(n, bool))', 2 * PRECISION_ROWS + BITMAP, 'bool'),
     # A categorical keeps its three native category cells and gathers into a nullable column.
     ('pd.Categorical(np.arange(n, dtype=np.float32) % 3)', GATHER + F32 + BITMAP + 3 * 4, 'float32'),
-    # A dense Arrow backing shares its input. Its descriptor and the F32 output coexist.
-    ('pd.array(np.arange(n, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32()))', F32 + ARROW_INPUT_DESCRIPTOR, 'float32'),
+    # A dense Arrow backing shares its input; its fixed descriptor size is internal,
+    # so the contract pins payload lower bounds, null-only bitmap pricing, and per-row scaling.
+    ('pd.array(np.arange(n, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32()))', None, 'float32'),
     ('pd.arrays.SparseArray(np.zeros(n, np.int8))', 2 * I64 + BITMAP, 'int64'),
     ('pd.Categorical(np.arange(n, dtype=np.int8) % 3)', GATHER + I64 + BITMAP + 3 * 8, 'int8'),
     # With a missing fill, the packed sparse values, their i32 indices, and the result
@@ -354,6 +379,19 @@ ARROW_INPUT_DESCRIPTOR = 192  # one retained chunk, including its schema and ali
     ('pd.arrays.SparseArray(np.zeros(n, np.float32))', GATHER + 2 * (F32 + BITMAP) + 4 * PRECISION_ROWS, 'float32'),
 ], ids=['sparse-bool', 'categorical-float32', 'arrow-float32', 'sparse-int8', 'categorical-int8', 'sparse-float32'])
 def test_an_extension_column_is_priced_at_the_widest_layout_pandas_may_produce_for_its_dtype(values, peak, produced):
+    if peak is None:
+        extra = 512
+        probe = ARROW_PRECISION.format(
+            host=_host_memory_bytes(), rows=PRECISION_ROWS, extra=extra, unreadable=UNREADABLE,
+        )
+        dense_peak, grown_peak, nullable_peak, dtype = run_probe(probe).split()
+        dense_peak, grown_peak, nullable_peak = int(dense_peak), int(grown_peak), int(nullable_peak)
+        assert dtype == produced
+        assert dense_peak >= F32
+        assert nullable_peak >= F32 + BITMAP
+        assert nullable_peak - dense_peak == BITMAP
+        assert grown_peak - dense_peak == extra * 4
+        return
     probe = PRECISION.format(host=_host_memory_bytes(), rows=PRECISION_ROWS, values=values, unreadable=UNREADABLE)
     quoted = (peak + 7) // 8 * 8  # the filler changes in whole int64 rows
     assert run_probe(probe).split() == [str(quoted), produced]

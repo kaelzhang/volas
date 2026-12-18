@@ -11,6 +11,20 @@ pub enum DuplicateKeep {
     None,
 }
 
+impl DuplicateKeep {
+    /// Parse a canonical duplicate-keep mode (`"first"`, `"last"`, or `"none"`).
+    pub fn from_name(name: &str) -> Result<Self> {
+        match name {
+            "first" => Ok(Self::First),
+            "last" => Ok(Self::Last),
+            "none" => Ok(Self::None),
+            _ => Err(VolasError::Value(format!(
+                "keep must be 'first', 'last', or 'none', got {name:?}"
+            ))),
+        }
+    }
+}
+
 impl CellKey<'_> {
     /// Normalize grouping keys for exact comparisons across numeric storage widths.
     pub(super) fn comparable(self) -> Self {
@@ -57,12 +71,12 @@ impl Column {
     #[doc(hidden)]
     pub fn unique_indices_in_budget(&self, budget: &MemoryBudget) -> Result<Vec<usize>> {
         let records = self.group_records_in_budget(budget)?;
-        let bytes = records.capacity() as u128 * size_of::<(usize, usize, bool)>() as u128
-            + records.len() as u128 * size_of::<usize>() as u128;
-        budget.check_transient(records.len(), bytes, "unique value positions")?;
-        let mut out = crate::reserve_rows(records.len(), "unique value positions")?;
-        out.extend(records.into_iter().map(|(first, _, _)| first));
-        Ok(out)
+        let ws = budget.workspace("unique value positions");
+        let mut out = ws.vec::<usize>(records.len())?;
+        for (first, _, _) in records {
+            out.try_push(first, &ws)?;
+        }
+        Ok(out.into_parts().0)
     }
 
     /// Distinct-value group records `(first_index, count, is_na)` in order of first
@@ -453,53 +467,35 @@ fn mark_duplicates_typed<K: Eq + std::hash::Hash + Copy>(
     budget: &MemoryBudget,
     key_at: impl Fn(usize) -> K,
 ) -> Result<()> {
+    let ws = budget.workspace("duplicate value set");
     match keep {
         DuplicateKeep::First => {
-            let mut seen = crate::SeededHashSet::<K>::default();
+            let mut seen = ws.hash_set::<K>(0)?;
             for (i, slot) in out.iter_mut().enumerate().take(n) {
                 let k = key_at(i);
-                if seen.contains(&k) {
+                if !seen.try_insert(k, &ws)? {
                     *slot = true;
-                } else {
-                    if seen.len() == seen.capacity() {
-                        crate::grow_hashset_in_budget(budget, &mut seen, n, "duplicate value set")?;
-                    }
-                    seen.insert(k);
                 }
             }
         }
         DuplicateKeep::Last => {
-            let mut seen = crate::SeededHashSet::<K>::default();
+            let mut seen = ws.hash_set::<K>(0)?;
             for i in (0..n).rev() {
                 let k = key_at(i);
-                if seen.contains(&k) {
+                if !seen.try_insert(k, &ws)? {
                     out[i] = true;
-                } else {
-                    if seen.len() == seen.capacity() {
-                        crate::grow_hashset_in_budget(budget, &mut seen, n, "duplicate value set")?;
-                    }
-                    seen.insert(k);
                 }
             }
         }
         DuplicateKeep::None => {
-            let mut first = crate::SeededHashMap::<K, usize>::default();
+            let mut first = ws.hash_map::<K, usize>(0)?;
             for i in 0..n {
                 let k = key_at(i);
                 if let Some(&prev) = first.get(&k) {
                     out[prev] = true;
                     out[i] = true;
                 } else {
-                    if first.len() == first.capacity() {
-                        crate::materialization::grow_hashmap_with_base(
-                            budget,
-                            0,
-                            &mut first,
-                            n,
-                            "duplicate value set",
-                        )?;
-                    }
-                    first.insert(k, i);
+                    first.try_insert(k, i, &ws)?;
                 }
             }
         }
@@ -512,16 +508,13 @@ fn is_unique_typed<K: Eq + std::hash::Hash + Copy>(
     budget: &MemoryBudget,
     key_at: impl Fn(usize) -> K,
 ) -> Result<bool> {
-    let mut seen = crate::SeededHashSet::<K>::default();
+    let ws = budget.workspace("unique value set");
+    let mut seen = ws.hash_set::<K>(0)?;
     for i in 0..n {
         let k = key_at(i);
-        if seen.contains(&k) {
+        if !seen.try_insert(k, &ws)? {
             return Ok(false);
         }
-        if seen.len() == seen.capacity() {
-            crate::grow_hashset_in_budget(budget, &mut seen, n, "unique value set")?;
-        }
-        seen.insert(k);
     }
     Ok(true)
 }

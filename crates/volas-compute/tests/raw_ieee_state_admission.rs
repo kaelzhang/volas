@@ -88,7 +88,7 @@ fn directional_family_raw_ieee_states_resume() {
         let codec = IndicatorCodec::new(IndicatorKernel::Directional { line, period: 2 }, options)
             .expect(name);
         let mut budget = MemoryBudget::with_cap(None);
-        let full = codec.column(&inputs, 0, &mut budget).expect(name);
+        let full = codec.column(&inputs, volas_core::PhysicalRow(0), &mut budget).expect(name);
         let head_cols: Vec<Column> = inputs
             .iter()
             .map(|col| col.slice(0, from).unwrap())
@@ -104,8 +104,12 @@ fn directional_family_raw_ieee_states_resume() {
             let mut words = vec![0.0; captured.word_len()];
             codec.write_words(&captured, &mut words).expect(name);
             let mut next = vec![SENTINEL; words.len()];
-            match codec.advance_scalar_words(&words, &mut next, from, &row_vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
-            {
+            let step_res = codec.restore(&words, &ws).and_then(|mut s| {
+                let out = codec.advance_row(&mut s, from, &row_vals, Clock::Observations, &ws)?;
+                codec.write_words(&s, &mut next)?;
+                Ok(out)
+            });
+            match step_res {
                 Ok(StepOutcome::Value(got)) => {
                     let want = full.is_valid(from).then(|| full.get_f64(from));
                     assert_bits_opt(got, want, name);
@@ -127,17 +131,13 @@ fn directional_family_raw_ieee_states_resume() {
                     codec.restore(&forged, &budget.workspace("indicator checkpoint")).is_err(),
                     "{name}: forged header {bad} must fail restore"
                 );
+                let bad_res = codec.restore(&forged, &ws).and_then(|mut s| {
+                    let out = codec.advance_row(&mut s, from, &row_vals, Clock::Observations, &ws)?;
+                    codec.write_words(&s, &mut cand)?;
+                    Ok(out)
+                });
                 assert!(
-                    codec
-                        .advance_scalar_words(
-                            &forged,
-                            &mut cand,
-                            from,
-                            &row_vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
-                            Clock::Observations,
-                            &ws
-                        )
-                        .is_err(),
+                    bad_res.is_err(),
                     "{name}: forged header {bad} must fail advance_words"
                 );
                 assert_untouched(&cand, name);

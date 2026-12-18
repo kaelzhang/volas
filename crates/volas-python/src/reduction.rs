@@ -112,7 +112,7 @@ pub(crate) fn over(of: Of, name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) ->
 }
 
 pub(crate) fn nan_policy(value: &str) -> PyResult<volas_core::NanPolicy> {
-    volas_core::NanPolicy::parse(value).map_err(pyerr)
+    volas_core::NanPolicy::from_name(value).map_err(pyerr)
 }
 
 pub(crate) fn options(

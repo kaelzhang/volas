@@ -2,15 +2,12 @@
 
 pub(crate) mod classify;
 mod ewm;
-#[cfg(any(test, volas_test_work))]
-mod layout_work;
 mod moments;
 mod operation;
 mod order;
 mod pair;
 mod params;
 mod range;
-pub(crate) mod scratch;
 mod sliding_reduction;
 pub use ewm::EwmMetric;
 pub use operation::{WindowMetric, WindowRequest};
@@ -19,15 +16,24 @@ pub(crate) use params::WindowError;
 pub use params::{
     resolve_alpha, validate_alpha, validate_quantile, validate_rank, validate_window,
 };
+use volas_core::materialization::{AdmittedDeque, AdmittedVec, AdmittedWorkspace};
 use volas_core::{Column, MemoryBudget, NanPolicy, RankMethod, ReductionOptions};
 use volas_numeric::QuantileMethod;
-use crate::Clock;
+use crate::{Clock, ObsCount, RowSpan, WindowSpan};
 
-use std::collections::HashMap;
 use volas_numeric::exact::Center;
 use volas_numeric::exact::Csum;
 use volas_numeric::moments::{Dispersion, FixedVariance};
 use volas_numeric::{SpillBudget, SpillExhausted};
+
+#[inline]
+fn window_span(window: usize) -> WindowSpan {
+    if window == usize::MAX {
+        WindowSpan::Expanding
+    } else {
+        WindowSpan::Fixed(RowSpan(window))
+    }
+}
 
 /// The trailing window over `i`: `[start, i]`.
 #[inline]
@@ -53,10 +59,10 @@ fn present_sums_at<const K: usize>(
     min_periods: usize,
     (terms, recovery_terms): (impl Fn(f64) -> [f64; K], impl Fn(f64) -> [f64; K]),
     mut read: impl FnMut(usize, &[Csum; K], usize) -> Result<Option<f64>, SpillExhausted>,
-    finish: impl FnOnce(usize, &mut Vec<f64>) -> Result<(), SpillExhausted>,
-    mut out: Vec<f64>,
+    finish: impl FnOnce(usize, &mut [f64]) -> Result<(), SpillExhausted>,
+    out: &mut [f64],
     budget: &SpillBudget,
-) -> Result<Vec<f64>, SpillExhausted> {
+) -> Result<(), SpillExhausted> {
     let (len, at) = data;
     let rolling = window != usize::MAX;
     let mut sums = [Csum::default(); K];
@@ -86,32 +92,32 @@ fn present_sums_at<const K: usize>(
                 budget,
             )?;
             if !sums.iter().all(Csum::is_exact) {
-                finish(i, &mut out)?;
-                return Ok(out);
+                finish(i, out)?;
+                return Ok(());
             }
         }
         if count >= min_periods {
             match read(i, &sums, count)? {
-                Some(v) => out.push(v),
+                Some(v) => out[i] = v,
                 None => {
-                    finish(i, &mut out)?;
-                    return Ok(out);
+                    finish(i, out)?;
+                    return Ok(());
                 }
             }
         } else {
-            out.push(f64::NAN);
+            out[i] = f64::NAN;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn sum_into(
     data: &[f64],
     window: usize,
     min_periods: usize,
-    out: Vec<f64>,
+    out: &mut [f64],
     budget: &SpillBudget,
-) -> Result<Vec<f64>, SpillExhausted> {
+) -> Result<(), SpillExhausted> {
     present_sums_at(
         (data.len(), |row| data[row]),
         window,
@@ -126,8 +132,8 @@ fn sum_into(
 
 volas_numeric::fma_dispatch! {
 fn mean_into(
-    data: &[f64], window: usize, min_periods: usize, out: Vec<f64>, budget: &SpillBudget,
-) -> Result<Vec<f64>, SpillExhausted> {
+    data: &[f64], window: usize, min_periods: usize, out: &mut [f64], budget: &SpillBudget,
+) -> Result<(), SpillExhausted> {
     present_sums_at(
         (data.len(), |row| data[row]),
         window,
@@ -152,11 +158,12 @@ fn extremum(
     window: usize,
     min_periods: usize,
     is_min: bool,
-    mut out: Vec<f64>,
-    mut deque: std::collections::VecDeque<usize>,
-) -> Vec<f64> {
+    out: &mut [f64],
+    deque: &mut AdmittedDeque<usize>,
+    workspace: &AdmittedWorkspace,
+) -> volas_core::Result<()> {
     let n = data.len();
-    out.resize(n, f64::NAN);
+    out.fill(f64::NAN);
     let better = |a: f64, b: f64| if is_min { a <= b } else { a >= b };
     let mut nobs = 0usize;
     for i in 0..n {
@@ -177,7 +184,7 @@ fn extremum(
                     break;
                 }
             }
-            deque.push_back(i);
+            deque.try_push_back(i, workspace)?;
         }
         if nobs >= min_periods.max(1) {
             if let Some(&front) = deque.front() {
@@ -185,7 +192,7 @@ fn extremum(
             }
         }
     }
-    out
+    Ok(())
 }
 
 // --- dispersion / moments -----------------------------------------------------
@@ -205,12 +212,12 @@ fn try_window_center(rows: &[f64], budget: &SpillBudget) -> Result<Center, Spill
 /// Read dispersion from the exact state of the selected finite sample.
 fn present_var(
     (len, at): (usize, impl Fn(usize) -> f64), window: usize, min_periods: usize,
-    ddof: usize, kind: Dispersion, mut out: Vec<f64>,
-) -> Vec<f64> {
+    ddof: usize, kind: Dispersion, out: &mut [f64],
+) {
     let mut moments = FixedVariance::new();
     let mut count = 0;
     let mut infinite = 0;
-    for row in 0..len {
+    for (row, slot) in out.iter_mut().take(len).enumerate() {
         if row >= window {
             let old = at(row - window);
             if old.is_finite() {
@@ -232,9 +239,8 @@ fn present_var(
         } else {
             None
         };
-        out.push(value.unwrap_or(f64::NAN));
+        *slot = value.unwrap_or(f64::NAN);
     }
-    out
 }
 
 #[inline(always)]
@@ -245,7 +251,7 @@ fn abs_dev(rows: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
         return range::abs_dev_of(rows, budget);
     }
     let center = Center::from_sum(total.words(), count);
-    match crate::raw::kernels::certified_absolute_deviations(
+    match volas_numeric::certified_absolute_deviations(
         rows.iter().copied(),
         center,
         Some(total),
@@ -281,32 +287,108 @@ fn rank_value(s: &order::Order<'_>, x: f64, method: RankMethod, ascending: bool,
     }
 }
 
+/// Fixed-size open-addressed frequency table with backward-shift deletion
+/// (zero tombstones, zero rehashing, deterministic memory footprint).
+struct DistinctCounts {
+    slots: AdmittedVec<(u64, usize)>,
+    mask: usize,
+    len: usize,
+}
+
+impl DistinctCounts {
+    fn new(buckets: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Self> {
+        let mut slots = workspace.vec::<(u64, usize)>(buckets)?;
+        for _ in 0..buckets {
+            slots.try_push((0, 0), workspace)?;
+        }
+        Ok(Self {
+            slots,
+            mask: buckets.saturating_sub(1),
+            len: 0,
+        })
+    }
+
+    #[inline]
+    fn hash(key: u64, mask: usize) -> usize {
+        let mut h = key ^ (key >> 30);
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((h ^ (h >> 31)) as usize) & mask
+    }
+
+    #[inline]
+    fn increment(&mut self, key: u64) {
+        let slots = self.slots.as_mut_slice();
+        let mut idx = Self::hash(key, self.mask);
+        loop {
+            let slot = &mut slots[idx];
+            if slot.1 == 0 {
+                *slot = (key, 1);
+                self.len += 1;
+                return;
+            }
+            if slot.0 == key {
+                slot.1 += 1;
+                return;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn decrement(&mut self, key: u64) {
+        let slots = self.slots.as_mut_slice();
+        let mut idx = Self::hash(key, self.mask);
+        loop {
+            let slot = &mut slots[idx];
+            debug_assert!(slot.1 != 0, "leaving value was inserted");
+            if slot.0 == key {
+                slot.1 -= 1;
+                if slot.1 == 0 {
+                    self.len -= 1;
+                    let mut hole = idx;
+                    let mut next = (hole + 1) & self.mask;
+                    while slots[next].1 != 0 {
+                        let ideal = Self::hash(slots[next].0, self.mask);
+                        let dist_hole = hole.wrapping_sub(ideal) & self.mask;
+                        let dist_next = next.wrapping_sub(ideal) & self.mask;
+                        if dist_hole < dist_next {
+                            slots[hole] = slots[next];
+                            hole = next;
+                        }
+                        next = (next + 1) & self.mask;
+                    }
+                    slots[hole] = (0, 0);
+                }
+                return;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
 fn nunique_into(
     rows: usize,
     window: usize,
     forward: usize,
     get: impl Fn(usize) -> Option<f64>,
-    out: &mut Vec<i64>,
-    mut counts: HashMap<u64, usize>,
-) {
+    out: &mut AdmittedVec<i64>,
+    counts: &mut DistinctCounts,
+    workspace: &AdmittedWorkspace,
+) -> volas_core::Result<()> {
     for i in 0..rows {
         if let Some(leaving) = i.checked_sub(window).and_then(&get) {
-            let k = volas_core::missing::float_key(leaving);
-            let c = counts.get_mut(&k).expect("leaving value was inserted");
-            *c -= 1;
-            if *c == 0 {
-                counts.remove(&k);
-            }
+            counts.decrement(volas_core::missing::float_key(leaving));
         }
         if let Some(value) = get(i) {
-            *counts
-                .entry(volas_core::missing::float_key(value))
-                .or_insert(0) += 1;
+            counts.increment(volas_core::missing::float_key(value));
         }
         if i >= forward {
-            out.push(counts.len() as i64);
+            out.try_push(counts.len as i64, workspace)?;
         }
     }
+    Ok(())
 }
 
 macro_rules! trailing {
@@ -322,8 +404,14 @@ macro_rules! trailing {
             data: &Column, window: usize, min_periods: usize, $($arg: $ty,)*
             options: ReductionOptions, budget: &mut MemoryBudget,
         ) -> volas_core::Result<Column> {
-            WindowRequest::Trailing { window, min_periods, center: false, metric: $metric, options }
-                .run(data, None, budget)
+            WindowRequest::Trailing {
+                span: window_span(window),
+                min_periods: ObsCount(min_periods),
+                center: false,
+                metric: $metric,
+                options,
+            }
+            .run(data, None, budget)
         }
     };
 }
@@ -342,8 +430,8 @@ pub fn count(
     budget: &mut MemoryBudget,
 ) -> volas_core::Result<Column> {
     WindowRequest::Trailing {
-        window,
-        min_periods,
+        span: window_span(window),
+        min_periods: ObsCount(min_periods),
         center,
         metric: WindowMetric::Count,
         options: ReductionOptions {
@@ -386,8 +474,8 @@ pub fn cov(
     budget: &mut MemoryBudget,
 ) -> volas_core::Result<Column> {
     WindowRequest::Trailing {
-        window,
-        min_periods,
+        span: window_span(window),
+        min_periods: ObsCount(min_periods),
         center: false,
         metric: WindowMetric::Cov(ddof),
         options,
@@ -410,8 +498,8 @@ pub fn corr(
     budget: &mut MemoryBudget,
 ) -> volas_core::Result<Column> {
     WindowRequest::Trailing {
-        window,
-        min_periods,
+        span: window_span(window),
+        min_periods: ObsCount(min_periods),
         center: false,
         metric: WindowMetric::Corr,
         options,
@@ -432,8 +520,15 @@ macro_rules! ewm_request {
             $data: &Column, alpha: f64, adjust: bool, clock: Clock, $($bias: bool,)*
             min_periods: usize, nan_policy: NanPolicy, budget: &mut MemoryBudget,
         ) -> volas_core::Result<Column> {
-            WindowRequest::Ewm { alpha, adjust, clock, min_periods, metric: $metric, nan_policy }
-                .run($data, None, budget)
+            WindowRequest::Ewm {
+                alpha,
+                adjust,
+                clock,
+                min_periods: ObsCount(min_periods),
+                metric: $metric,
+                nan_policy,
+            }
+            .run($data, None, budget)
         }
     };
 }
@@ -464,7 +559,7 @@ pub fn ewm_cov(
         alpha,
         adjust,
         clock,
-        min_periods,
+        min_periods: ObsCount(min_periods),
         metric: EwmMetric::Cov { bias },
         nan_policy,
     }
@@ -492,7 +587,7 @@ pub fn ewm_corr(
         alpha,
         adjust,
         clock,
-        min_periods,
+        min_periods: ObsCount(min_periods),
         metric: EwmMetric::Corr,
         nan_policy,
     }
@@ -517,7 +612,7 @@ pub fn ewm_sum(
         alpha,
         adjust: true,
         clock,
-        min_periods,
+        min_periods: ObsCount(min_periods),
         metric: EwmMetric::Sum,
         nan_policy,
     }

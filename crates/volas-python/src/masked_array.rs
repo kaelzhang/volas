@@ -168,7 +168,10 @@ impl<'py> MaskedArrayPlan<'py> {
             && array.get_type().is(&ma.getattr("MaskedArray")?)
             && array.getattr("_mask")?.is(&ma.getattr("nomask")?)
         {
-            volas_core::admit_bytes(rows, peak, "NumPy values").map_err(pyerr)?;
+            let _ = MemoryBudget::host_default()
+                .workspace("NumPy values")
+                .reserve(rows, peak)
+                .map_err(pyerr)?;
             let data = base_ndarray(v)?.cast_into::<PyUntypedArray>()?;
             let price = object_array_bytes(&data, mode)?;
             price
@@ -206,7 +209,10 @@ impl<'py> MaskedArrayPlan<'py> {
     pub(crate) fn admit_single(&self) -> PyResult<()> {
         let budget = self.budget();
         if budget.peak > 0 {
-            volas_core::admit_bytes(budget.rows, budget.peak, "NumPy values").map_err(pyerr)?;
+            let _ = MemoryBudget::host_default()
+                .workspace("NumPy values")
+                .reserve(budget.rows, budget.peak)
+                .map_err(pyerr)?;
         }
         Ok(())
     }
@@ -223,8 +229,9 @@ impl<'py> MaskedArrayPlan<'py> {
         self.admit_single()?;
         self.check_source()?;
         let plan = self.budget();
-        budget
-            .check_transient(plan.rows, plan.peak, NUMPY_MASKED)
+        let _ = budget
+            .workspace(NUMPY_MASKED)
+            .reserve(plan.rows, plan.peak)
             .map_err(pyerr)?;
         match self.layout {
             MaskedLayout::Cells => {
@@ -256,7 +263,10 @@ impl<'py> MaskedArrayPlan<'py> {
         self.contract.check_array(&data)?;
         let dtype = data.dtype();
         let sentinel = crate::array_like::NaSentinel::from_attr(dtype.as_any(), "na_object")?;
-        let mut cells = volas_core::reserve_rows(rows, "unmasked NumPy values").map_err(pyerr)?;
+        let mut cells = Vec::new();
+        cells
+            .try_reserve_exact(rows)
+            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "unmasked NumPy values")))?;
         let py = self.v.py();
         let mut held = (rows as u128).saturating_mul(2 + LIST_SLOT as u128);
         for (row, masked) in missing.into_iter().enumerate() {
@@ -277,13 +287,11 @@ impl<'py> MaskedArrayPlan<'py> {
             };
             let cell = crate::cell_scalar::held_cell(cell, |bytes, payload| {
                 held = held.saturating_add(bytes).saturating_add(payload);
-                budget
-                    .check_transient(
-                        rows,
-                        held.saturating_add(self.contract.budget().retained),
-                        NUMPY_MASKED,
-                    )
-                    .map_err(pyerr)
+                let _ = budget
+                    .workspace(NUMPY_MASKED)
+                    .reserve(rows, held.saturating_add(self.contract.budget().retained))
+                    .map_err(pyerr)?;
+                Ok(())
             })?;
             cells.push(cell);
         }
@@ -565,8 +573,9 @@ fn read_direct(
     }
     let is_masked = |i: usize| -> bool { m_reader.get(i) != 0 };
     let bytes = |nullable| fixed_bytes(dtype, len, nullable);
-    budget
-        .check_transient(len, bytes(false), "column values")
+    let _ = budget
+        .workspace("column values")
+        .reserve(len, bytes(false))
         .map_err(pyerr)?;
     let instant = |i| d_reader.read_u64(i) as i64;
     let present = (0..len).map(|i| {
@@ -589,20 +598,25 @@ fn read_direct(
         }
     });
     let validity = if present.clone().any(|valid| !valid) {
-        budget
-            .check_transient(len, bytes(true), "column values")
+        let _ = budget
+            .workspace("column values")
+            .reserve(len, bytes(true))
             .map_err(pyerr)?;
         Validity::from_valid_iter(len, present).map_err(pyerr)?
     } else {
         Validity::dense()
     };
-    let reserve = |n: usize| -> PyResult<Vec<i64>> {
-        volas_core::reserve_rows(n, "NumPy values").map_err(pyerr)
-    };
+    fn reserve_vec<T>(n: usize) -> PyResult<Vec<T>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(n)
+            .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "NumPy values")))?;
+        Ok(out)
+    }
+    let reserve = reserve_vec::<i64>;
 
     match layout {
         DirectLayout::Float64 => {
-            let mut out = volas_core::reserve_rows::<f64>(len, "NumPy values").map_err(pyerr)?;
+            let mut out = reserve_vec::<f64>(len)?;
             for i in 0..len {
                 out.push(if validity.is_valid(i) {
                     f64::from_bits(d_reader.read_u64(i))
@@ -613,7 +627,7 @@ fn read_direct(
             Column::f64_with(out, validity).map_err(pyerr)
         }
         DirectLayout::Float32 => {
-            let mut out = volas_core::reserve_rows::<f32>(len, "NumPy values").map_err(pyerr)?;
+            let mut out = reserve_vec::<f32>(len)?;
             for i in 0..len {
                 out.push(if validity.is_valid(i) {
                     f32::from_bits(d_reader.read_u32(i))
@@ -624,7 +638,7 @@ fn read_direct(
             Column::f32_with(out, validity).map_err(pyerr)
         }
         DirectLayout::Float16 => {
-            let mut out = volas_core::reserve_rows::<f64>(len, "NumPy values").map_err(pyerr)?;
+            let mut out = reserve_vec::<f64>(len)?;
             for i in 0..len {
                 out.push(if validity.is_valid(i) {
                     volas_core::numeric::f16_bits_to_f64(d_reader.read_u16(i))
@@ -646,7 +660,7 @@ fn read_direct(
             Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
         }
         DirectLayout::Int32 => {
-            let mut out = volas_core::reserve_rows::<i32>(len, "NumPy values").map_err(pyerr)?;
+            let mut out = reserve_vec::<i32>(len)?;
             for i in 0..len {
                 out.push(if is_masked(i) {
                     0
@@ -724,7 +738,7 @@ fn read_direct(
             Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
         }
         DirectLayout::Bool => {
-            let mut out = volas_core::reserve_rows::<bool>(len, "NumPy values").map_err(pyerr)?;
+            let mut out = reserve_vec::<bool>(len)?;
             for i in 0..len {
                 out.push(!is_masked(i) && d_reader.read_u8(i) != 0);
             }

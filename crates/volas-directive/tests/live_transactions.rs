@@ -119,7 +119,7 @@ fn bounded_compaction_and_equivalent_contiguous_selections_continue_the_same_his
         live.refresh_cached(None, &mut budget).unwrap();
     }
     assert!(live.origin() > 0);
-    let (_, len) = live.logical_range();
+    let len = live.visible_view().height();
     assert_eq!(len, 3);
     let reference = execute(&data(0, 24), &parse(request).unwrap(), Default::default()).unwrap();
     for selection in [

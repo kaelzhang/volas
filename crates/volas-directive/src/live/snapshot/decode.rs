@@ -15,7 +15,9 @@ use super::super::window::WindowState;
 use super::super::{
     Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, ComputedMeta, ServiceError,
 };
-use super::{binding_err, column_digest, history_err, malformed};
+use super::{
+    binding_err, column_digest, history_err, malformed, ContinuationIndexKind,
+};
 
 pub(super) struct DecodedCoords {
     pub(super) origin: usize,
@@ -28,7 +30,7 @@ pub(super) fn preflight_frame_binding(
     bytes: &[u8],
     expected_height: usize,
     columns: &[(&str, DType)],
-    expected_index_kind: u8,
+    expected_index_kind: ContinuationIndexKind,
     expected_index_name: Option<&str>,
     expected_index_tz: Option<&str>,
 ) -> std::result::Result<(), ServiceError> {
@@ -50,12 +52,15 @@ pub(super) fn preflight_frame_binding(
             return Err(binding_err(actual_name.to_owned()));
         }
     }
-    let idx_tag = read_u8(&mut cursor).map_err(|_| malformed())?;
+    let idx_kind = read_u8(&mut cursor)
+        .ok()
+        .and_then(ContinuationIndexKind::from_tag)
+        .ok_or_else(malformed)?;
     let idx_name = read_opt_str(&mut cursor).map_err(|_| malformed())?;
-    if idx_name != expected_index_name || idx_tag != expected_index_kind {
+    if idx_name != expected_index_name || idx_kind != expected_index_kind {
         return Err(binding_err(""));
     }
-    if idx_tag == 3 {
+    if idx_kind == ContinuationIndexKind::Datetime {
         let tz_name = read_str(&mut cursor).map_err(|_| malformed())?;
         if Some(tz_name) != expected_index_tz {
             return Err(binding_err(""));
@@ -99,23 +104,22 @@ pub(super) fn validate_frame_binding(
         }
     }
     let _ = budget;
-    let idx_tag = read_u8(&mut cursor).map_err(|_| malformed())?;
+    let idx_kind = read_u8(&mut cursor)
+        .ok()
+        .and_then(ContinuationIndexKind::from_tag)
+        .ok_or_else(malformed)?;
     let idx_name = read_opt_str(&mut cursor).map_err(|_| malformed())?;
     let actual_index = data.index();
-    if idx_name != actual_index.name() {
+    if idx_name != actual_index.name()
+        || idx_kind != ContinuationIndexKind::from_index_kind(actual_index.kind())
+    {
         return Err(binding_err(""));
     }
-    match (idx_tag, actual_index.kind()) {
-        (0, IndexKind::Range { .. } | IndexKind::IntRange(_))
-        | (1, IndexKind::Int64(_))
-        | (2, IndexKind::Str(_)) => {}
-        (3, IndexKind::Datetime(_, tz)) => {
-            let tz_name = read_str(&mut cursor).map_err(|_| malformed())?;
-            if tz_name != tz.name() {
-                return Err(binding_err(""));
-            }
+    if let IndexKind::Datetime(_, tz) = actual_index.kind() {
+        let tz_name = read_str(&mut cursor).map_err(|_| malformed())?;
+        if tz_name != tz.name() {
+            return Err(binding_err(""));
         }
-        _ => return Err(binding_err("")),
     }
     if !cursor.is_empty() {
         return Err(malformed());
@@ -211,9 +215,10 @@ pub(super) fn decode_lead_columns(
         return Err(malformed());
     }
     if lead_rows > 0 && cols.is_empty() {
-        budget.check_transient(
+        budget.scope().admit_peak_and_commit(
             lead_rows,
             (lead_rows as u128).saturating_mul(8),
+            0,
             "lead rows",
         )?;
         return Ok(Some(Lead::new(cols, lead_rows)));
@@ -252,7 +257,6 @@ pub(super) fn decode_computed_entries(
 
     let mut out: SeededHashMap<Arc<str>, ComputedMeta> = SeededHashMap::default();
     let mut scope = budget.scope();
-    let workspace = scope.workspace("restored computed anchors");
 
     for _ in 0..count {
         let entry_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
@@ -294,7 +298,7 @@ pub(super) fn decode_computed_entries(
         if crate::stringify(&directive) != name {
             return Err(binding_err(name));
         }
-        if let Some(expected_dtype) = expected_output_dtype(directive.node(), data) {
+        if let Some(expected_dtype) = crate::element::node_output_dtype(directive.node(), data) {
             let actual_dtype = data.column(name).map_err(|_| binding_err(name))?.dtype();
             let neg_stale_ok = stale_by_write
                 && matches!(
@@ -379,32 +383,8 @@ pub(super) fn decode_computed_entries(
             &mut scope,
         )?;
         let anchor_count = read_usize(&mut ec).map_err(|_| malformed())?;
-        let mut anchors_vec = Vec::with_capacity(anchor_count.min(256));
-        let mut prev_at: Option<usize> = None;
-        for _ in 0..anchor_count {
-            let cp_bytes = read_slice(&mut ec).map_err(|_| malformed())?;
-            let cp = decode_checkpoint(
-                cp_bytes,
-                &directive,
-                reach,
-                options,
-                &binding_key,
-                since,
-                stale_by_write,
-                source_history,
-                expected_computed,
-                lead,
-                origin,
-                height,
-                name,
-                decode_frame,
-                &mut scope,
-            )?;
-            if prev_at.is_some_and(|p| cp.at <= p) {
-                return Err(history_err(name));
-            }
-            prev_at = Some(cp.at);
-            anchors_vec.push(cp);
+        if anchor_count != 0 {
+            return Err(malformed());
         }
         let lost = decode_opt_error(&mut ec)?;
         if !ec.is_empty() {
@@ -426,7 +406,7 @@ pub(super) fn decode_computed_entries(
         meta.attach_endpoints(state, state_before_last);
         meta.checkpoint = checkpoint.map(Arc::new);
         meta.pending = pending.map(Arc::new);
-        meta.anchors = Anchors::from_checkpoints(anchors_vec, &workspace)?;
+        meta.anchors = Anchors::default();
         meta.lost = lost;
         out.insert(Arc::from(name), meta);
     }
@@ -524,7 +504,10 @@ fn decode_opt_endpoint(
         return Err(history_err(name));
     }
     let state = CarriedState::decode(directive, options, s_bytes, Some(frame), budget)
-        .map_err(|_| history_err(name))?;
+        .map_err(|err| match err {
+            VolasError::Memory(_) => ServiceError::Core(err),
+            _ => history_err(name),
+        })?;
     if state.next_row() != expected_end {
         return Err(history_err(name));
     }
@@ -610,7 +593,10 @@ fn decode_checkpoint(
     let cp = if is_stateful {
         let s_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
         let state = CarriedState::decode(directive, options, s_bytes, Some(frame), budget)
-            .map_err(|_| history_err(name))?;
+            .map_err(|err| match err {
+                VolasError::Memory(_) => ServiceError::Core(err),
+                _ => history_err(name),
+            })?;
         Checkpoint::with_state(binding, Arc::new(state)).map_err(|_| history_err(name))?
     } else {
         let carries_state = crate::exec_resume::states::can_carry(directive, options);
@@ -682,51 +668,23 @@ fn decode_checkpoint(
     Ok(cp)
 }
 
-fn expected_output_dtype(node: &crate::types::BoundNode, data: &DataFrame) -> Option<DType> {
-    use crate::types::{Node, Number, Op, UnaryOp};
-    match node {
-        Node::Data(col) | Node::Name(col) => data.column(col).ok().map(Column::dtype),
-        Node::Scalar(Number::Int(_)) => Some(DType::I64),
-        Node::Scalar(Number::Float(_)) => Some(DType::F64),
-        Node::Command(cmd) => Some(cmd.args.spec.output_dtype()),
-        Node::Unary { op: UnaryOp::Not, .. } => Some(DType::Bool),
-        Node::Unary { op: UnaryOp::Neg, operand } => {
-            let inner = expected_output_dtype(operand, data)?;
-            Some(if inner.is_float() { DType::F64 } else { DType::I64 })
-        }
-        Node::Binary { op, .. } => match op {
-            Op::Add | Op::Sub | Op::Mul | Op::Div => Some(DType::F64),
-            Op::Lt
-            | Op::Le
-            | Op::Eq
-            | Op::Ne
-            | Op::Ge
-            | Op::Gt
-            | Op::CrossUp
-            | Op::CrossDown
-            | Op::Cross
-            | Op::And
-            | Op::Or
-            | Op::Xor => Some(DType::Bool),
-        },
-    }
-}
-
-fn decode_opt_error(cursor: &mut &[u8]) -> std::result::Result<Option<VolasError>, ServiceError> {
+fn decode_opt_error(
+    cursor: &mut &[u8],
+) -> std::result::Result<Option<super::super::LostError>, ServiceError> {
     if !read_bool(cursor).map_err(|_| malformed())? {
         return Ok(None);
     }
     let tag = read_u8(cursor).map_err(|_| malformed())?;
     let msg = read_str(cursor).map_err(|_| malformed())?.to_owned();
     let err = match tag {
-        1 => VolasError::Value(msg),
-        2 => VolasError::DType(msg),
-        3 => VolasError::Shape(msg),
-        4 => VolasError::Index(msg),
-        5 => VolasError::Directive(msg),
-        6 => VolasError::Overflow(msg),
-        7 => VolasError::PrecisionLoss(msg),
-        8 => VolasError::ColumnNotFound(msg),
+        1 => super::super::LostError::Core(VolasError::Value(msg)),
+        2 => super::super::LostError::Core(VolasError::DType(msg)),
+        3 => super::super::LostError::Core(VolasError::Shape(msg)),
+        4 => super::super::LostError::Core(VolasError::Index(msg)),
+        5 => super::super::LostError::Directive(msg),
+        6 => super::super::LostError::Core(VolasError::Overflow(msg)),
+        7 => super::super::LostError::Core(VolasError::PrecisionLoss(msg)),
+        8 => super::super::LostError::Core(VolasError::ColumnNotFound(msg)),
         _ => return Err(malformed()),
     };
     Ok(Some(err))

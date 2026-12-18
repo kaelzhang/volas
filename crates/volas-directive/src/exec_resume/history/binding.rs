@@ -109,7 +109,8 @@ pub(crate) fn checkpoint_key(
     let node = if node.frame_bound {
         node
     } else {
-        bound = crate::bind::bind_frame(node, &|name| source_dtype(name).is_some())?;
+        bound = crate::bind::bind_frame(node, &|name| source_dtype(name).is_some())
+            .map_err(|e| volas_core::VolasError::Value(e.to_string()))?;
         &bound
     };
     let mut key = String::new();

@@ -17,7 +17,7 @@ pub(crate) use limbs::{
 
 use crate::ieee::shift;
 use crate::wide::{Wide, WideExpansion, WideSum};
-use crate::{SpillBudget, SpillExhausted};
+use crate::{SpillBudget, SpillExhausted, SpillVec};
 use limbs::{centered_ratio_limbs, sum_limb_ratios, Dyadic, LimbRatio};
 use std::cmp::Ordering;
 
@@ -118,7 +118,7 @@ impl ExactTerm<'_> {
 #[derive(Debug, Default)]
 pub struct QuotientSum<'a> {
     special: f64,
-    terms: Option<limbs::Buffer<'a, ExactTerm<'a>>>,
+    terms: Option<SpillVec<'a, ExactTerm<'a>>>,
     boxes: Option<crate::partials::Charge<'a>>,
 }
 
@@ -200,15 +200,15 @@ impl<'a> QuotientSum<'a> {
         }
         let new_box = (boxed_bytes != 0).then(|| budget.hold(boxed_bytes)).transpose()?;
         if let Some(terms) = self.terms.as_mut().filter(|terms| terms.len() < terms.capacity()) {
-            terms.push(term()?);
+            terms.push_reserved(term()?);
         } else {
             let target = self.terms().len().checked_add(1).ok_or(SpillExhausted)?;
-            let mut replacement = limbs::Buffer::new(budget, target)?;
+            let mut replacement = SpillVec::try_with_capacity(target, budget)?;
             let term = term()?;
             if let Some(old) = &mut self.terms {
-                replacement.append(old);
+                replacement.append_reserved(old);
             }
-            replacement.push(term);
+            replacement.push_reserved(term);
             self.terms = Some(replacement);
         }
         if let Some(new_box) = new_box {
@@ -326,9 +326,9 @@ impl<'a> QuotientSum<'a> {
         if neg_div {
             divisor.negate_in_place();
         }
-        let mut ratios = limbs::Buffer::new(budget, self.terms().len())?;
+        let mut ratios = SpillVec::try_with_capacity(self.terms().len(), budget)?;
         for term in self.terms() {
-            ratios.push(term.try_limb_ratio(budget)?);
+            ratios.push_reserved(term.try_limb_ratio(budget)?);
         }
         let total = sum_limb_ratios(&ratios, budget)?;
         drop(ratios);
@@ -337,9 +337,9 @@ impl<'a> QuotientSum<'a> {
     }
 
     fn try_exact_sign(&self, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
-        let mut ratios = limbs::Buffer::new(budget, self.terms().len())?;
+        let mut ratios = SpillVec::try_with_capacity(self.terms().len(), budget)?;
         for term in self.terms() {
-            ratios.push(term.try_limb_ratio(budget)?);
+            ratios.push_reserved(term.try_limb_ratio(budget)?);
         }
         let total = sum_limb_ratios(&ratios, budget)?;
         Ok(total.sign_f64())
@@ -502,8 +502,8 @@ impl<'a> CenteredQuotientSums<'a> {
         budget: &SpillBudget,
     ) -> Result<f64, SpillExhausted> {
         let hint = pairs.size_hint().0;
-        let mut xs_exact = limbs::Buffer::new(budget, hint)?;
-        let mut ys_exact = limbs::Buffer::new(budget, hint)?;
+        let mut xs_exact = SpillVec::try_with_capacity(hint, budget)?;
+        let mut ys_exact = SpillVec::try_with_capacity(hint, budget)?;
         for (qx, qy) in pairs {
             xs_exact.try_push(qx.try_to_limb_ratio(budget)?)?;
             ys_exact.try_push(qy.try_to_limb_ratio(budget)?)?;
@@ -521,7 +521,7 @@ pub fn centered_quotient_ratio(
     pairs: impl Iterator<Item = (Quotient, Quotient)>,
     budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
-    let mut collected = limbs::Buffer::new(budget, pairs.size_hint().0)?;
+    let mut collected = SpillVec::try_with_capacity(pairs.size_hint().0, budget)?;
     for pair in pairs {
         collected.try_push(pair)?;
     }

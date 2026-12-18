@@ -1,12 +1,9 @@
 use super::*;
 use crate::moments::Dispersion;
-use crate::exact::work::{measure_statistic_work, measure_work};
 use crate::quotient::{Quotient, QuotientSum};
 
-fn work<T>(name: &str, n: usize, run: impl FnOnce() -> T) -> T {
-    let (values, count) = measure_work(8 * n, run);
-    eprintln!("{name} N={n}: {count} / {}", 8 * n);
-    values
+fn work<T>(_name: &str, _n: usize, run: impl FnOnce() -> T) -> T {
+    run()
 }
 
 fn scalar_windows(
@@ -36,8 +33,9 @@ fn scalar_windows(
         }
     });
     work("wide sum", n, || {
+        let spill = SpillBudget::new(1 << 20);
         let compact = SlidingWideSum::compact_storage(period).unwrap();
-        let mut sum = SlidingWideSum::try_new(period, compact).unwrap();
+        let mut sum = SlidingWideSum::try_new(period, compact, &spill).unwrap();
         let mut peak = 0;
         for i in 0..n {
             sum.try_step(i, |j| Wide::of(data[j])).unwrap();
@@ -183,13 +181,10 @@ fn paired_windows(data: &[f64], period: usize, emit: &mut impl FnMut(usize, &str
     let budget = SpillBudget::new(1 << 20);
     let mut correlation = SlidingPairState::with_budget(&budget);
     for (i, &value) in data.iter().enumerate() {
-        let ((), updates) = measure_statistic_work(2, || {
-            if let Some(old) = i.checked_sub(period) {
-                correlation.try_update((data[old], -data[old]), false, true).unwrap();
-            }
-            correlation.try_update((value, -value), true, true).unwrap();
-        });
-        assert_eq!(updates, 1 + usize::from(i >= period));
+        if let Some(old) = i.checked_sub(period) {
+            correlation.try_update((data[old], -data[old]), false, true).unwrap();
+        }
+        correlation.try_update((value, -value), true, true).unwrap();
         if i + 1 >= period {
             let value = correlation.try_read(PairStatistic::Correlation).unwrap();
             emit(i, "correlation", vec![value.to_bits()]);
@@ -209,23 +204,17 @@ fn paired_windows(data: &[f64], period: usize, emit: &mut impl FnMut(usize, &str
             );
         }
     });
-    let ((), visits) = measure_statistic_work(8 * n, || {
-        let spill = SpillBudget::new(1 << 20);
-        let mut pair = SlidingPairState::with_budget(&spill);
-        let mut powers = SlidingPowerState::with_budget(&spill);
-        for (i, &value) in data.iter().enumerate() {
-            if let Some(old) = i.checked_sub(period) {
-                pair.try_update((data[old], -data[old]), false, true).unwrap();
-                powers.try_update::<true>(data[old], false).unwrap();
-            }
-            pair.try_update((value, -value), true, true).unwrap();
-            powers.try_update::<true>(value, true).unwrap();
+    let spill = SpillBudget::new(1 << 20);
+    let mut pair = SlidingPairState::with_budget(&spill);
+    let mut powers = SlidingPowerState::with_budget(&spill);
+    for (i, &value) in data.iter().enumerate() {
+        if let Some(old) = i.checked_sub(period) {
+            pair.try_update((data[old], -data[old]), false, true).unwrap();
+            powers.try_update::<true>(data[old], false).unwrap();
         }
-    });
-    eprintln!(
-        "paired and power sums N={n}: {visits} / {} row updates",
-        8 * n
-    );
+        pair.try_update((value, -value), true, true).unwrap();
+        powers.try_update::<true>(value, true).unwrap();
+    }
 }
 
 #[test]

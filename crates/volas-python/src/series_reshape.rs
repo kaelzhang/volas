@@ -58,8 +58,10 @@ impl PySeries {
         };
         py.detach(|| {
             let mut budget = MemoryBudget::host_default();
-            let order = budget.transient(|scope| self.inner.data().argsort_in_budget(options, scope))
-                .map_err(pyerr)?;
+            let order = {
+                let mut scope = budget.scope();
+                self.inner.data().argsort_in_budget(options, &mut scope).map_err(pyerr)?
+            };
             select_series_in(&self.inner, RowSel::Positions(order), &mut budget)
         })
     }
@@ -143,18 +145,13 @@ impl PySeries {
                 let ColumnView::I64(c, _) = counts.view() else {
                     unreachable!("value_counts returns i64 counts"); // LCOV_EXCL_LINE
                 };
-                let mut scope = budget.scope();
-                scope
-                    .charge_persistent(
-                        c.len(),
-                        (c.len() as u128).saturating_mul(std::mem::size_of::<f64>() as u128),
-                        "normalized value counts",
-                    )
-                    .map_err(pyerr)?;
-                let mut out = volas_core::reserve_rows(c.len(), "normalized value counts").map_err(pyerr)?;
-                out.extend(c.iter().map(|&n| n as f64 / total));
-                scope.commit();
-                Column::f64(out)
+                let ws = budget.workspace("normalized value counts");
+                let mut out = ws.vec(c.len()).map_err(pyerr)?;
+                for &n in c.iter() {
+                    out.try_push(n as f64 / total, &ws).map_err(pyerr)?;
+                }
+                let (out_vec, _owner) = out.into_parts();
+                Column::f64(out_vec)
             } else {
                 counts
             };
@@ -208,13 +205,14 @@ impl PySeries {
         let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
             let mut budget = MemoryBudget::host_default();
-            let rows = budget.transient(|scope| {
-                let dup = self.inner.data().duplicated(dup_keep, scope).map_err(pyerr)?;
+            let rows = {
+                let mut scope = budget.scope();
+                let dup = self.inner.data().duplicated(dup_keep, &mut scope).map_err(pyerr)?;
                 let ColumnView::Bool(flags, _) = dup.view() else {
                     unreachable!("Column::duplicated returns a bool column");
                 };
-                filtered_rows(self.inner.len(), |row| !flags[row], scope)
-            })?;
+                filtered_rows(self.inner.len(), |row| !flags[row], &scope)?
+            };
             select_series_in(&self.inner, rows, &mut budget)
         })
     }

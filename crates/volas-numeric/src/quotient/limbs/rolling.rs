@@ -1,8 +1,8 @@
 use crate::wide::Wide;
-use crate::{SpillBudget, SpillExhausted};
+use crate::{SpillBudget, SpillExhausted, SpillVec};
 
 use super::super::Dyadic;
-use super::{cmp, cmp_shifted, copy, div_rem, exact_div, mul, shl, storage, Buffer, LimbRatio};
+use super::{cmp, cmp_shifted, copy, div_rem, exact_div, mul, shl, storage, LimbRatio};
 
 /// Sorted multiset of odd denominator factors shared by rolling rational totals.
 #[derive(Debug, Default)]
@@ -16,8 +16,8 @@ pub(crate) struct FactorPlan<'b> {
     drop_factor: bool,
     add_needed: bool,
     add_factor: bool,
-    staged_key: Option<Buffer<'b, u64>>,
-    staged_entries: Option<Buffer<'b, (Vec<u64>, usize)>>,
+    staged_key: Option<SpillVec<'b, u64>>,
+    staged_entries: Option<SpillVec<'b, (Vec<u64>, usize)>>,
 }
 
 impl FactorPlan<'_> {
@@ -58,7 +58,7 @@ impl FactorTable {
         };
         let staged_entries = if add_factor && !drop_factor && self.entries.len() == self.entries.capacity() {
             let next_cap = self.entries.capacity().checked_mul(2).ok_or(SpillExhausted)?.max(4);
-            Some(Buffer::<(Vec<u64>, usize)>::new(budget, next_cap)?)
+            Some(SpillVec::<(Vec<u64>, usize)>::try_with_capacity(next_cap, budget)?)
         } else {
             None
         };
@@ -76,7 +76,7 @@ impl FactorTable {
         if let Some(mut table) = plan.staged_entries {
             let old_cap = self.entries.capacity();
             for entry in self.entries.drain(..) {
-                table.push(entry);
+                table.push_reserved(entry);
             }
             let (vec, bytes) = take_buffer(table, keep_charged);
             self.entries = vec;
@@ -110,7 +110,7 @@ impl FactorTable {
     }
 }
 
-fn take_buffer<T>(buf: Buffer<'_, T>, keep_charged: bool) -> (Vec<T>, u128) {
+fn take_buffer<T>(buf: SpillVec<'_, T>, keep_charged: bool) -> (Vec<T>, u128) {
     if keep_charged {
         buf.into_vec_charged()
     } else {
@@ -158,12 +158,12 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
             *target = (words, *negative, *exponent);
             cloned.charged += bytes;
         }
-        let mut entries = Buffer::new(self.budget, self.factors.entries.len())?;
+        let mut entries = SpillVec::try_with_capacity(self.factors.entries.len(), self.budget)?;
         for (key, count) in &self.factors.entries {
             let (key, bytes) = copy(self.budget, key)?.into_vec_charged();
             cloned.charged += bytes;
             cloned.factors.key_bytes += bytes;
-            entries.push((key, *count));
+            entries.push_reserved((key, *count));
         }
         let (entries, bytes) = entries.into_vec_charged();
         cloned.factors.entries = entries;

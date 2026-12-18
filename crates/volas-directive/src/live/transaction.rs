@@ -2,12 +2,21 @@
 
 use volas_core::MemoryBudget;
 
+use super::coords::{AbsRow, PhysRow};
 use super::publish::CacheChange;
 use super::{LiveFrame, ServiceError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RefreshOutcome {
     pub changed: bool,
+}
+
+pub(super) enum InPlaceOutcome {
+    Stepped {
+        outcome: RefreshOutcome,
+        prev_anchors: Option<super::Anchors>,
+    },
+    FallbackToTransaction,
 }
 
 /// Exclusive staging transaction over a [`LiveFrame`]. All mutations and memory
@@ -75,16 +84,19 @@ impl LiveFrame {
         &mut self,
         name: &str,
         budget: &mut MemoryBudget,
-    ) -> std::result::Result<Option<RefreshOutcome>, ServiceError> {
+    ) -> std::result::Result<InPlaceOutcome, ServiceError> {
         let height = self.height();
         let Some(pos) = self.frame.column_pos(name) else {
-            return Ok(None);
+            return Ok(InPlaceOutcome::FallbackToTransaction);
         };
         let Some(meta) = self.computed.get(name) else {
-            return Ok(None);
+            return Ok(InPlaceOutcome::FallbackToTransaction);
         };
         if meta.valid_rows >= height {
-            return Ok(Some(RefreshOutcome { changed: false }));
+            return Ok(InPlaceOutcome::Stepped {
+                outcome: RefreshOutcome { changed: false },
+                prev_anchors: None,
+            });
         }
         if meta.valid_rows + 1 != height
             || meta.valid_rows == 0
@@ -92,22 +104,64 @@ impl LiveFrame {
             || self.lead.is_some()
             || budget.remaining() < 65_536
         {
-            return Ok(None);
+            return Ok(InPlaceOutcome::FallbackToTransaction);
         }
-        let resume_abs = self.origin + meta.valid_rows;
-        let end = self.origin + height;
+        let origin = AbsRow(self.origin);
+        let resume_abs = AbsRow(origin.as_usize() + meta.valid_rows);
+        let end = AbsRow(origin.as_usize() + height);
         let (Some(ep), Some(ep_b)) = (meta.state.as_ref(), meta.state_binding.as_ref()) else {
-            return Ok(None);
+            return Ok(InPlaceOutcome::FallbackToTransaction);
         };
         if ep.has_mavp_covered()
-            || ep_b.covered.end != resume_abs
-            || ep.next_row() != resume_abs
+            || ep_b.covered.end != resume_abs.as_usize()
+            || ep.next_row() != resume_abs.as_usize()
             || !self.source_view().proves_binding(ep_b)
         {
-            return Ok(None);
+            return Ok(InPlaceOutcome::FallbackToTransaction);
         }
         let schedule = crate::exec_resume::plan::AnchorSchedule::new(&meta.directive);
-        let record_anchor = meta.reach.history.recursive() && schedule.contains(meta.since, resume_abs);
+        let record_anchor =
+            meta.reach.history.recursive() && schedule.contains(meta.since, resume_abs.as_usize());
+        let next_anchors = if record_anchor {
+            let mut cb = ep_b.clone();
+            cb.phase = super::CheckpointPhase::Closed;
+            let Ok(cp) = super::Checkpoint::with_state(cb, std::sync::Arc::clone(ep)) else {
+                return Ok(InPlaceOutcome::FallbackToTransaction);
+            };
+            let ws = budget.workspace("step anchor");
+            let Ok(mut staged) = meta.anchors.fork_in(&ws) else {
+                return Ok(InPlaceOutcome::FallbackToTransaction);
+            };
+            if staged.merge_in(vec![cp], &ws).is_err() {
+                return Ok(InPlaceOutcome::FallbackToTransaction);
+            }
+            Some(staged)
+        } else {
+            None
+        };
+        // Prepare the next endpoint binding with full generation-span proof before mutating
+        // any column storage; fall back only if growing the span vector fails.
+        let required_gens = self.source.spans().len();
+        let covered_start = ep_b.covered.start;
+        let mut next_binding = {
+            let meta_mut = self.computed.get_mut(name).expect("checked");
+            meta_mut
+                .spare_binding
+                .take()
+                .unwrap_or_else(|| meta_mut.state_binding.as_ref().expect("checked").clone())
+        };
+        next_binding.generations.clear();
+        if next_binding.generations.try_reserve(required_gens).is_err() {
+            if self.computed.get(name).expect("checked").spare_binding.is_none() {
+                self.computed.get_mut(name).expect("checked").spare_binding = Some(next_binding);
+            }
+            return Ok(InPlaceOutcome::FallbackToTransaction);
+        }
+        next_binding.covered = covered_start..end.as_usize();
+        next_binding.phase = super::CheckpointPhase::Forming;
+        next_binding
+            .generations
+            .extend(self.source.spans().iter().cloned());
         // Reuse `spare_state` in place (zero allocation) when available and unique,
         // otherwise fork `ep` so the column itself still steps in place without copying.
         let mut step_arc = {
@@ -130,7 +184,7 @@ impl LiveFrame {
                     let ws = budget.workspace("step state fork");
                     let ep_ref = self.computed.get(name).expect("checked").state.as_ref().expect("checked");
                     let Ok(forked) = ep_ref.fork(&ws) else {
-                        return Ok(None);
+                        return Ok(InPlaceOutcome::FallbackToTransaction);
                     };
                     std::sync::Arc::new(forked)
                 }
@@ -147,61 +201,47 @@ impl LiveFrame {
             resume_abs,
             budget,
         )
-        .map_err(ServiceError::execution)?;
+        .map_err(ServiceError::map_missing_input)?;
         let Some(scalar) = stepped else {
-            if self.computed.get(name).expect("checked").spare_state.is_none() {
-                self.computed.get_mut(name).expect("checked").spare_state = Some(step_arc);
+            let meta_mut = self.computed.get_mut(name).expect("checked");
+            if meta_mut.spare_state.is_none() {
+                meta_mut.spare_state = Some(step_arc);
             }
-            return Ok(None);
+            if meta_mut.spare_binding.is_none() {
+                meta_mut.spare_binding = Some(next_binding);
+            }
+            return Ok(InPlaceOutcome::FallbackToTransaction);
         };
+        let last_phys = PhysRow(height - 1);
         let written = self
             .frame
             .column_mut(pos)
-            .is_some_and(|col| col.try_set_scalar_in_place(height - 1, scalar));
+            .is_some_and(|col| col.try_set_scalar_in_place(last_phys.as_usize(), scalar));
         if !written {
-            if self.computed.get(name).expect("checked").spare_state.is_none() {
-                self.computed.get_mut(name).expect("checked").spare_state = Some(step_arc);
+            let meta_mut = self.computed.get_mut(name).expect("checked");
+            if meta_mut.spare_state.is_none() {
+                meta_mut.spare_state = Some(step_arc);
             }
-            return Ok(None);
+            if meta_mut.spare_binding.is_none() {
+                meta_mut.spare_binding = Some(next_binding);
+            }
+            return Ok(InPlaceOutcome::FallbackToTransaction);
         }
-        let anchor_cp = if record_anchor {
-            let meta_ro = self.computed.get(name).expect("checked");
-            meta_ro.state.as_ref().zip(meta_ro.state_binding.as_ref()).and_then(|(st, b)| {
-                let mut cb = b.clone();
-                cb.phase = super::CheckpointPhase::Closed;
-                super::Checkpoint::with_state(cb, std::sync::Arc::clone(st)).ok()
-            })
-        } else {
-            None
-        };
         let meta_mut = self.computed.get_mut(name).expect("checked");
         let prev_state = meta_mut.state.replace(step_arc);
-        let prev_binding = meta_mut.state_binding.take();
-        let mut next_binding = meta_mut.spare_binding.take().or_else(|| prev_binding.clone()).expect("checked");
-        if let Some(pb) = &prev_binding {
-            next_binding.covered = pb.covered.start..end;
-            next_binding.phase = super::CheckpointPhase::Forming;
-            next_binding.generations.clear();
-            if let Some(last) = self.source.spans().last() {
-                if next_binding.generations.capacity() >= self.source.spans().len() {
-                    next_binding.generations.extend(self.source.spans().iter().cloned());
-                } else {
-                    next_binding.generations.push(last.clone());
-                }
-            }
-        }
-        meta_mut.state_binding = Some(next_binding);
+        let prev_binding = meta_mut.state_binding.replace(next_binding);
+        let prev_anchors = next_anchors
+            .map(|staged| std::mem::replace(&mut meta_mut.anchors, staged));
         if !matches!(scalar, volas_core::Scalar::NA(_)) && meta_mut.first_present.is_none() {
-            meta_mut.set_first_present(Some(resume_abs));
-        }
-        if let Some(cp) = anchor_cp {
-            let ws = budget.workspace("step anchor");
-            let _ = meta_mut.anchors.merge_in(vec![cp], &ws);
+            meta_mut.set_first_present(Some(resume_abs.as_usize()));
         }
         meta_mut.state_before_last = prev_state;
         meta_mut.state_before_last_binding = prev_binding;
         meta_mut.valid_rows = height;
-        Ok(Some(RefreshOutcome { changed: true }))
+        Ok(InPlaceOutcome::Stepped {
+            outcome: RefreshOutcome { changed: true },
+            prev_anchors,
+        })
     }
 
     pub fn refresh_cached(
@@ -210,7 +250,9 @@ impl LiveFrame {
         budget: &mut MemoryBudget,
     ) -> std::result::Result<RefreshOutcome, ServiceError> {
         if let Some(name) = only {
-            if let Some(outcome) = self.try_step_single_row_in_place(name, budget)? {
+            if let InPlaceOutcome::Stepped { outcome, .. } =
+                self.try_step_single_row_in_place(name, budget)?
+            {
                 return Ok(outcome);
             }
         }

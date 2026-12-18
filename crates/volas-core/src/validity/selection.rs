@@ -1,9 +1,8 @@
 //! Row selection for validity masks.
 
-use std::sync::{Arc, OnceLock};
-
 use crate::buffer::Buffer;
 use crate::error::{Result, VolasError};
+use crate::materialization::AdmittedArc;
 
 use super::{present_bits, words_for, Bitmap, MissingPrefix, Validity, ValidityStorage};
 
@@ -42,20 +41,8 @@ impl Validity {
             return Ok(Self::missing_prefix(len, nulls));
         }
         let full = Buffer::from_admitted(words, workspace)?;
-        let bytes = Bitmap::SHARED_BYTES as u128;
-        let reservation = workspace.with_role("validity owner").reserve(1, bytes)?;
-        let charge = crate::buffer::StorageCharge::owned(reservation.into_owner(bytes)?);
-        let bitmap = Bitmap {
-            full,
-            charge,
-            last: 0,
-            len,
-            nulls,
-            fact_version: OnceLock::new(),
-            prepared: false,
-            keep_capacity: false,
-        };
-        Ok(Self(ValidityStorage::Packed(Arc::new(bitmap))))
+        let bitmap = Bitmap::into_admitted_arc(full, 0, len, nulls, false, false, workspace)?;
+        Ok(Self(ValidityStorage::Packed(bitmap)))
     }
 
     pub(crate) fn from_flags_workspace(
@@ -66,7 +53,7 @@ impl Validity {
     }
 
     pub(crate) fn from_flags_workspace_with(
-        mut flags: impl ExactSizeIterator<Item = bool> + Clone,
+        flags: impl ExactSizeIterator<Item = bool> + Clone,
         prepared: bool,
         workspace: &crate::materialization::AdmittedWorkspace,
     ) -> Result<Self> {
@@ -80,30 +67,8 @@ impl Validity {
                 return Ok(Self::missing_prefix(len, nulls));
             }
         }
-        let words_ws = workspace.with_role("validity words");
-        let count = words_for(len);
-        let mut words = words_ws.vec(count)?;
-        for _ in 0..count {
-            let word = flags.by_ref().take(64).enumerate().fold(0u64, |word, (bit, valid)| {
-                word | (u64::from(valid) << bit)
-            });
-            words.try_push(word, &words_ws)?;
-        }
-        let full = Buffer::from_admitted(words, &words_ws)?;
-        let bytes = Bitmap::SHARED_BYTES as u128;
-        let reservation = workspace.with_role("validity owner").reserve(1, bytes)?;
-        let charge = crate::buffer::StorageCharge::owned(reservation.into_owner(bytes)?);
-        let bitmap = Bitmap {
-            full,
-            charge,
-            last: 0,
-            len,
-            nulls,
-            fact_version: OnceLock::new(),
-            prepared,
-            keep_capacity: false,
-        };
-        Ok(Self(ValidityStorage::Packed(Arc::new(bitmap))))
+        let bitmap = Bitmap::build_funded_arc(flags, nulls, words_for(len), prepared, workspace)?;
+        Ok(Self(ValidityStorage::Packed(bitmap)))
     }
     /// Encode missing cells in an owned export buffer, preserving all valid values.
     ///
@@ -148,13 +113,6 @@ impl Validity {
     pub(crate) fn allocated_bytes(&self) -> u128 {
         self.packed().map_or(0, |bitmap| {
             bitmap.full.allocated_bytes() + bitmap.tail_bytes()
-        })
-    }
-
-    /// Physical owners of the inline word and the heap-backed full words.
-    pub(crate) fn resident_words(&self) -> Option<(usize, &Buffer<u64>, u128, bool)> {
-        self.packed().map(|bitmap| {
-            (Arc::as_ptr(bitmap) as usize, &bitmap.full, bitmap.tail_bytes(), Arc::strong_count(bitmap) > 1)
         })
     }
 
@@ -227,26 +185,14 @@ impl Validity {
             .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
         let full_capacity = words_for(total).saturating_sub(1);
         let workspace = scope.workspace("validity words");
-        let bytes = Bitmap::SHARED_BYTES as u128;
-        let owner = workspace.with_role("validity owner").reserve(1, bytes)?.into_owner(bytes)?;
-        let charge = crate::buffer::StorageCharge::owned(owner);
-        let mut bm = if full_capacity == 0 {
+        let (full, last, nulls) = if full_capacity == 0 {
             let last = match self.bitmap() {
                 None => u64::MAX.checked_shr((64 - len) as u32).unwrap_or(0),
                 Some(bm) => (start..end)
                     .enumerate()
                     .fold(0, |word, (bit, row)| word | (u64::from(bm.get(row)) << bit)),
             };
-            Bitmap {
-                full: Buffer::empty(),
-                charge,
-                last,
-                len,
-                nulls: len - last.count_ones() as usize,
-                fact_version: OnceLock::new(),
-                prepared: false,
-                keep_capacity: true,
-            }
+            (Buffer::empty(), last, len - last.count_ones() as usize)
         } else {
             let mut words = workspace.vec(full_capacity + 1)?;
             let word_count = words_for(len);
@@ -272,21 +218,11 @@ impl Validity {
                     words.try_push(word, &workspace)?;
                 }
             }
-            let full = Buffer::from_admitted(words, &workspace)?;
-            Bitmap {
-                full,
-                charge,
-                last: 0,
-                len,
-                nulls,
-                fact_version: OnceLock::new(),
-                prepared: false,
-                keep_capacity: true,
-            }
+            (Buffer::from_admitted(words, &workspace)?, 0, nulls)
         };
-        bm.split_tail();
-        bm.keep_capacity = true;
-        Ok(Self(ValidityStorage::Packed(Arc::new(bm))))
+        let mut bitmap = Bitmap::into_admitted_arc(full, last, len, nulls, false, true, &workspace)?;
+        AdmittedArc::get_mut(&mut bitmap).expect("new bitmap").split_tail();
+        Ok(Self(ValidityStorage::Packed(bitmap)))
     }
 }
 

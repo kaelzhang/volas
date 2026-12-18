@@ -258,7 +258,7 @@ fn bounded_execution_preserves_native_booleans_and_float_precision_errors() {
     }
     for name in ["style.doji", "minmax.min:2", "repeat:1@(minmax.min:2)",
         "mike.strongr:3", "ichimoku.tenkan:3,5,8"] {
-        let result = budget.transient(|scope| live.evaluate_visible_in(name, None, opts, scope));
+        let result = { let mut scope = budget.scope(); live.evaluate_visible_in(name, None, opts, &mut scope) };
         let Err(ServiceError::Core(VolasError::PrecisionLoss(message))) = result else {
             panic!("{name}: {result:?}");
         };
@@ -290,7 +290,7 @@ fn bounded_admission_checks_indicator_dtypes_before_integer_rows() {
             let Err(ServiceError::Core(VolasError::DType(batch))) = execute(&source, &parse(name).unwrap(), opts) else {
                 panic!("{name} must reject its text input");
             };
-            let result = budget.transient(|scope| live.evaluate_visible_in(name, None, opts, scope));
+            let result = { let mut scope = budget.scope(); live.evaluate_visible_in(name, None, opts, &mut scope) };
             assert!(matches!(result, Err(ServiceError::Core(VolasError::DType(ref bounded))) if *bounded == batch),
                 "{name} with close={close}: {result:?}");
         }
@@ -320,7 +320,7 @@ fn retained_lookback_stays_funded_during_nested_suffix_proof() {
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
     assert_eq!(tight.committed(), 0);
     let mut ample = MemoryBudget::with_cap(Some(300_000));
-    let col = live.with_series(expression, Some(opts), &mut ample, |e| e, |series, _| Ok(series.data().clone())).unwrap();
+    let (col, _) = live.with_series(expression, Some(opts), &mut ample, |e| e, |series, _| Ok(series.data().clone())).unwrap();
     assert_eq!(col.len(), 3);
     for row in 0..3 {
         assert_value(&col, row, Some(3.0));

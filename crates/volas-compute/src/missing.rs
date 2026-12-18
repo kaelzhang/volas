@@ -6,9 +6,15 @@ use volas_core::Validity;
 use crate::IndicatorOptions;
 use std::ops::Range;
 
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::{AdmittedVec, AdmittedWorkspace};
 use volas_core::missing::{CellFact, JointCellFact, joint_cell_fact};
 use volas_core::{Column, NanPolicy, Result, VolasError};
+
+/// Whether a generated range advances the observation-clock ATR under Omit.
+#[inline]
+pub(crate) fn range_participates(range: f64) -> bool {
+    !range.is_nan()
+}
 
 #[inline(always)]
 pub(crate) fn is_nan(value: f64) -> bool { value.is_nan() }
@@ -58,8 +64,8 @@ pub(crate) enum ObservationRows<'a> {
 pub(crate) struct ObservationPlan {
     rows: Range<usize>,
     participating: Range<usize>,
-    selected: Option<Vec<usize>>,
-    classes: Vec<KernelRow>,
+    selected: Option<AdmittedVec<usize>>,
+    classes: Option<AdmittedVec<KernelRow>>,
 }
 
 pub(crate) fn validate_inputs(
@@ -78,7 +84,7 @@ pub(crate) fn validate_inputs_at(
     clock: KernelClock,
     policy: NanPolicy,
 ) -> Result<()> {
-    if let KernelClock::Window { span } = clock { crate::resume::params::validate_period(span)?; }
+    if let KernelClock::Window { span } = clock { crate::params::validate_period(span)?; }
     validate_numeric_shapes(inputs, rows, origin)?;
     validate_f64_inputs_in_range(inputs, rows.clone(), origin)?;
     if policy == NanPolicy::Raise {
@@ -90,7 +96,6 @@ pub(crate) fn validate_inputs_at(
 }
 
 /// Admit exactly representable Int64 operands over the declared physical rows.
-#[doc(hidden)]
 pub fn validate_f64_inputs_in_range(inputs: &[&Column], rows: Range<usize>, origin: usize) -> Result<()> {
     if rows.start > rows.end || inputs.iter().any(|input| rows.end > input.len()) {
         return Err(VolasError::Shape("operand lengths or observation range differ".into()));
@@ -102,8 +107,6 @@ pub fn validate_f64_inputs_in_range(inputs: &[&Column], rows: Range<usize>, orig
             continue;
         }
         for row in rows.clone() {
-            #[cfg(volas_test_work)]
-            crate::resume::work::count_f64_input_row();
             if input.is_valid(row) {
                 validate_integer(values[row]).map_err(|error| input_error_at_row(error, origin + row))?;
             }
@@ -160,7 +163,6 @@ const ROW_SUFFIX: &str = " at row ";
 pub(crate) const NAN_INPUT_MESSAGE: &str = "NaN in an indicator input";
 
 /// Attach the row where a numeric input or derived value was first read.
-#[doc(hidden)]
 pub fn input_error_at_row(error: VolasError, row: usize) -> VolasError {
     if !is_row_input_error(&error) {
         return error;
@@ -244,6 +246,15 @@ impl ObservationPlan {
         workspace: &AdmittedWorkspace,
         classify: impl Fn(usize) -> KernelRow,
     ) -> Result<Self> {
+        Self::classify_with_preflight(rows, workspace, |_, _| 0, classify)
+    }
+
+    pub(crate) fn classify_with_preflight(
+        rows: Range<usize>,
+        workspace: &AdmittedWorkspace,
+        extra_bytes: impl FnOnce(bool, bool) -> u128,
+        classify: impl Fn(usize) -> KernelRow,
+    ) -> Result<Self> {
         let mut count = 0usize;
         let mut participating = rows.end..rows.end;
         let mut all_values = true;
@@ -258,47 +269,63 @@ impl ObservationPlan {
                 participating.end = absolute + 1;
             }
         }
-        let mut classes = Vec::new();
-        if !all_values {
-            classes = workspace.alloc_vec(rows.len(), 0)?;
-            classes.extend(rows.clone().map(classify));
+        let dense_participating = count == participating.len();
+        let classes_bytes = if all_values {
+            0
+        } else {
+            (rows.len() as u128).saturating_mul(size_of::<KernelRow>() as u128)
+        };
+        let selected_bytes = if dense_participating {
+            0
+        } else {
+            (count as u128).saturating_mul(size_of::<usize>() as u128)
+        };
+        let extra = extra_bytes(all_values, dense_participating);
+        let preflight = classes_bytes
+            .saturating_add(selected_bytes)
+            .saturating_add(extra);
+        if preflight > 0 {
+            drop(workspace.reserve(rows.len(), preflight)?);
         }
-        let selected = if count == participating.len() {
+        let classes = if all_values {
             None
         } else {
-            let mut selected = workspace.alloc_vec(count, classes.capacity() as u128 * size_of::<KernelRow>() as u128)?;
-            selected.extend(classes.iter().enumerate().filter_map(|(offset, class)| {
-                (*class != KernelRow::Gap).then_some(rows.start + offset)
-            }));
+            let mut classes = workspace.vec(rows.len())?;
+            for row in rows.clone() {
+                classes.try_push(classify(row), workspace)?;
+            }
+            Some(classes)
+        };
+        let selected = if dense_participating {
+            None
+        } else {
+            let mut selected = workspace.vec(count)?;
+            if let Some(classes) = &classes {
+                for (offset, class) in classes.as_slice().iter().enumerate() {
+                    if *class != KernelRow::Gap {
+                        selected.try_push(rows.start + offset, workspace)?;
+                    }
+                }
+            }
             Some(selected)
         };
         Ok(Self { rows, participating, selected, classes })
     }
 
-    pub(crate) fn scratch_bytes(rows: usize) -> u128 {
-        rows as u128 * (size_of::<KernelRow>() + size_of::<usize>()) as u128
-    }
-
-    pub(crate) fn allocated_bytes(&self) -> u128 {
-        let selected = self.selected.as_ref().map_or(0, Vec::capacity);
-        self.classes.capacity() as u128 * size_of::<KernelRow>() as u128
-            + selected as u128 * size_of::<usize>() as u128
-    }
-
     pub(crate) fn row(&self, absolute: usize) -> KernelRow {
         if !self.rows.contains(&absolute) {
             KernelRow::Gap
-        } else if self.classes.is_empty() {
-            KernelRow::Value
+        } else if let Some(classes) = &self.classes {
+            classes.as_slice()[absolute - self.rows.start]
         } else {
-            self.classes[absolute - self.rows.start]
+            KernelRow::Value
         }
     }
 
     pub(crate) fn observations(&self) -> ObservationRows<'_> {
-        self.selected.as_deref().map_or_else(
+        self.selected.as_ref().map_or_else(
             || ObservationRows::Dense(self.participating.clone()),
-            ObservationRows::Selected,
+            |selected| ObservationRows::Selected(selected.as_slice()),
         )
     }
 
@@ -306,16 +333,6 @@ impl ObservationPlan {
         match self.observations() {
             ObservationRows::Dense(rows) => absolute.min(rows.end).saturating_sub(rows.start),
             ObservationRows::Selected(rows) => rows.partition_point(|&row| row < absolute),
-        }
-    }
-}
-
-/// Gather participating `f64` observations from `column` into `out`.
-pub(crate) fn gather_f64_into(column: &Column, rows: ObservationRows<'_>, out: &mut Vec<f64>) {
-    match rows {
-        ObservationRows::Dense(positions) => out.extend(positions.map(|row| column.get_f64(row))),
-        ObservationRows::Selected(positions) => {
-            out.extend(positions.iter().map(|&row| column.get_f64(row)))
         }
     }
 }
@@ -328,7 +345,7 @@ pub(crate) fn scatter_f64_column(
     workspace: &AdmittedWorkspace,
 ) -> Result<Column> {
     let mut values = workspace.vec(len)?;
-    let mut validity = crate::column_kernel::AdmittedValidity::new(len, workspace)?;
+    let mut validity = crate::buf::AdmittedValidity::new(len, workspace)?;
     let mut obs = 0usize;
     for row in 0..len {
         if obs < positions.len() && positions[obs] == row {
@@ -342,7 +359,7 @@ pub(crate) fn scatter_f64_column(
         }
     }
     let validity = validity.finish(workspace)?;
-    crate::column_kernel::f64_column_from_admitted(values, validity, workspace)
+    crate::buf::f64_column_from_admitted(values, validity, workspace)
 }
 
 /// Whether every input has the same length — the shape a multi-input kernel that reads
@@ -455,7 +472,7 @@ mod tests {
             }
             let len = self.rows.len();
             let mut output = workspace.vec(len)?;
-            let mut out_validity = crate::column_kernel::AdmittedValidity::new(len, workspace)?;
+            let mut out_validity = crate::buf::AdmittedValidity::new(len, workspace)?;
             let mut observed = 0;
             for absolute in self.rows.clone() {
                 if self.row(absolute) != KernelRow::Gap {
@@ -469,7 +486,7 @@ mod tests {
                 }
             }
             let out_validity = out_validity.finish(workspace)?;
-            crate::column_kernel::f64_column_from_admitted(output, out_validity, workspace)
+            crate::buf::f64_column_from_admitted(output, out_validity, workspace)
         }
     }
 

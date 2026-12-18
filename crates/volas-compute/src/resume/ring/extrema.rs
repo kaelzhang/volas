@@ -1,8 +1,6 @@
 //! The monotone deque stored with a rolling minimum or maximum checkpoint.
-#![allow(dead_code)]
 
 use volas_numeric::state_words::decode_unsigned;
-use crate::ring::RingStep;
 
 use super::{Clock, Math, Reduction, Result, Sample, WindowKind, WindowSpec, Words};
 
@@ -29,19 +27,16 @@ impl WindowKind {
     }
 }
 
-pub(super) enum QueueWords<'a, 'ring> {
+pub(super) enum QueueWords<'a> {
     Slice(&'a mut [f64]),
     Growing(&'a mut Vec<f64>),
-    Ring { ring: &'a mut RingStep<'ring>, node: usize, offset: usize },
 }
 
-impl QueueWords<'_, '_> {
+impl QueueWords<'_> {
     pub(super) fn read(&self, word: usize) -> f64 {
         match self {
             Self::Slice(words) => words[word],
             Self::Growing(words) => words[word],
-            Self::Ring { ring, node, offset } => ring.kernel_word(*node, *offset + word)
-                .expect("validated extrema kernel layout and staged row"),
         }
     }
 
@@ -61,7 +56,6 @@ impl QueueWords<'_, '_> {
                 }
                 Ok(())
             }
-            Self::Ring { ring, node, offset } => ring.set_kernel_word(*node, *offset + word, value),
         }
     }
 
@@ -84,15 +78,6 @@ impl QueueWords<'_, '_> {
     pub(super) fn replace_single_index(&mut self, row: usize) {
         debug_assert_eq!(self.read(1), 1.0);
         self.write(2 + self.read(0) as usize, row as f64).expect("owned scalar queue");
-    }
-
-    pub(super) fn prior_scalar(&self, back: usize) -> f64 {
-        self.prior_slot(back).expect("the queue points to a retained scalar")
-    }
-
-    pub(super) fn prior_slot(&self, back: usize) -> Option<f64> {
-        let Self::Ring { ring, node, .. } = self else { unreachable!("borrowed scalar queue"); };
-        ring.prior_value(*node, 0, back).expect("the queue points to a retained row")
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -8,7 +8,7 @@ use numpy::{
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyList, PyRange, PyString, PyTuple, PyType};
 use volas_core::{
-    CastTarget, Column, DType, FloatNaNMode, TextCastPrice,
+    CastTarget, Column, DType, FloatNaNMode,
 };
 
 use crate::array_like::{Materializes, NumpyKind};
@@ -30,6 +30,13 @@ pub(crate) fn fixed_bytes(dtype: DType, rows: usize, nullable: bool) -> u128 {
     (rows as u128).saturating_mul(elem).saturating_add(validity)
 }
 
+/// Exact UTF-8 payload and missingness for a readable column cast to `str`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextCastPrice {
+    pub(crate) payload_bytes: u128,
+    pub(crate) has_missing: bool,
+}
+
 /// Inspected memory footprint of one planned column or index input.
 #[derive(Clone, Copy)]
 pub(crate) struct ColumnBudget {
@@ -48,8 +55,7 @@ pub(crate) struct ColumnBudget {
     pub(crate) materializes: Materializes,
     /// `true` when the input shares an existing `volas.Series` buffer.
     pub(crate) borrowed: bool,
-    /// The exact text a cast of the column to `str` writes, when its values were read
-    /// ([`super::PyColumnPlan::read_text_price`]); `None` prices the cast at its upper bound.
+    /// Exact text cast price when readable values were inspected for a `str` cast.
     pub(crate) text: Option<TextCastPrice>,
 }
 
@@ -314,14 +320,6 @@ impl<'py> PlannedSource<'py> {
         self.budget.text = Some(price);
     }
 
-    /// Replace the retained text floor with a checked, readable input's payload.
-    pub(crate) fn price_text_column(&mut self, bytes: u128) {
-        let scratch = self.budget.peak.saturating_sub(self.budget.retained);
-        self.budget.retained = bytes;
-        self.budget.peak = scratch.saturating_add(bytes);
-        self.text = Some(bytes);
-    }
-
     /// Use the serving ledger for this source’s interpreter allocations.
     pub(crate) fn within(self, budget: &volas_core::MemoryBudget) -> Self {
         Self {
@@ -505,7 +503,8 @@ pub(crate) trait ColumnPlan: Sized {
         role: &'static str,
     ) -> PyResult<Column> {
         let price = self.budget();
-        budget.check_transient(price.rows, price.peak, role).map_err(pyerr)?;
+        let _guard = budget.workspace(role).reserve(price.rows, price.peak).map_err(pyerr)?;
+        drop(_guard);
         self.build(budget, column_name)
     }
 

@@ -2,12 +2,10 @@
 //! candlestick patterns, and `repeat`/`style`.
 
 use super::*;
-use volas_core::{MemoryBudget, Result, VolasError};
+use volas_core::{Column, MemoryBudget, QuantileMethod, RankMethod};
 use crate::types::ArgValue;
 use volas_compute::window::{WindowMetric, WindowRequest};
-use volas_core::{Column, RankMethod};
-use volas_compute::Clock;
-use volas_core::QuantileMethod;
+use volas_compute::{Clock, ObsCount, RowSpan, WindowSpan};
 
 /// Bind the same metric for both the working plan and the rolling kernel.
 fn window_metric(name: &str, args: &[ArgValue]) -> Option<(WindowMetric, usize)> {
@@ -31,41 +29,44 @@ fn window_metric(name: &str, args: &[ArgValue]) -> Option<(WindowMetric, usize)>
 pub(crate) fn window_request(name: &str, args: &[ArgValue], options: IndicatorOptions) -> Option<WindowRequest> {
     let (metric, period) = window_metric(name, args)?;
     Some(WindowRequest::Trailing {
-        window: period, min_periods: period, center: false, metric,
+        span: WindowSpan::Fixed(RowSpan(period)),
+        min_periods: ObsCount(period),
+        center: false,
+        metric,
         options: volas_core::ReductionOptions {
             skipna: true, min_count: period, nan_policy: options.nan_policy,
         },
     })
 }
 
-pub(crate) fn validate_clocks(cmd: &crate::exec_resume::BoundCommand<'_>, options: IndicatorOptions) -> Result<()> {
+pub(crate) fn validate_clocks(cmd: &crate::exec_resume::BoundCommand<'_>, options: IndicatorOptions) -> ExecResult<()> {
     if options.recursive_clock == Clock::Positions
         && crate::exec_resume::recurrence::kernel(cmd)?
             .is_some_and(|kernel| !kernel.supports_recursive_position_clock())
     {
-        return Err(VolasError::Directive(format!("'{}' does not support recursive_clock=positions", cmd.name)));
+        return Err(DirectiveError::Directive(format!("'{}' does not support recursive_clock=positions", cmd.name)).into());
     }
     Ok(())
 }
 
-pub(super) fn window(ops: &Operands<'_>, request: WindowRequest, budget: &mut MemoryBudget) -> Result<Column> {
+pub(super) fn window(ops: &Operands<'_>, request: WindowRequest, budget: &mut MemoryBudget) -> ExecResult<Column> {
     let close = ops.column(0, "close", budget)?;
-    request.run_with_options(&close, None, ops.origin(), ops.frame().options(), budget)
+    Ok(request.run_with_options(&close, None, ops.origin(), ops.frame().options(), budget)?)
 }
 
-pub(super) fn style(ops: &Operands<'_>, bullish: bool, budget: &mut MemoryBudget) -> Result<Column> {
+pub(super) fn style(ops: &Operands<'_>, bullish: bool, budget: &mut MemoryBudget) -> ExecResult<Column> {
     let open = ops.column(0, "open", budget)?;
     let close = ops.column(1, "close", budget)?;
     let op = if bullish { crate::types::Op::Gt } else { crate::types::Op::Lt };
-    crate::element::binary_column(op, &close, &open, ops.origin(), budget)
+    Ok(crate::element::binary_column(op, &close, &open, ops.origin(), budget)?)
 }
 
-pub(super) fn repeat(ops: &Operands<'_>, period: usize, budget: &mut MemoryBudget) -> Result<Column> {
+pub(super) fn repeat(ops: &Operands<'_>, period: usize, budget: &mut MemoryBudget) -> ExecResult<Column> {
     let column = ops.column(0, "", budget)?;
-    volas_compute::indicators::repeat(&column, period, budget)
+    Ok(volas_compute::indicators::repeat(&column, period, budget)?)
 }
 
-pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue], budget: &mut MemoryBudget) -> Result<Column> {
+pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue], budget: &mut MemoryBudget) -> ExecResult<Column> {
     use volas_compute::indicators::{CandleColumnPattern, candle_column_pattern};
 
     let (pattern, _) = candle_column_pattern(pattern).expect("candle pattern validated by command binding");
@@ -76,12 +77,12 @@ pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue], budge
     let close = ops.column(3, "close", budget)?;
     let origin = ops.origin();
     let options = ops.frame().options();
-    match pattern {
-        CandleColumnPattern::Plain(kernel) => kernel(&open, &high, &low, &close, origin, options, budget),
+    Ok(match pattern {
+        CandleColumnPattern::Plain(kernel) => kernel(&open, &high, &low, &close, origin, options, budget)?,
         CandleColumnPattern::Penetration { f, .. } => {
-            f(&open, &high, &low, &close, arg_f64(args, 0), origin, options, budget)
+            f(&open, &high, &low, &close, arg_f64(args, 0), origin, options, budget)?
         }
-    }
+    })
 }
 
 #[cfg(test)]

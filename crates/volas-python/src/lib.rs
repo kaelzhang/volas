@@ -15,6 +15,18 @@ mod entry_budget;
 #[cfg(test)]
 mod adapter_contract_tests;
 
+#[cfg(test)]
+pub(crate) fn ensure_test_volas_rs(py: Python<'_>) -> PyResult<()> {
+    let modules = py.import("sys")?.getattr("modules")?;
+    if !modules.contains("volas_rs")? {
+        let module = pyo3::types::PyModule::new(py, "volas_rs")?;
+        volas_rs(&module)?;
+        modules.set_item("volas_rs", &module)?;
+    }
+    Ok(())
+}
+
+mod array_detect;
 mod array_like;
 mod arrow;
 mod cell_scalar;
@@ -72,7 +84,7 @@ mod timeframe;
 mod timezone;
 mod window;
 
-use errors::{directive_value_err, pyerr};
+use errors::{directive_pyerr, directive_value_err, pyerr};
 use frame::PyDataFrame;
 use frame_index::{DataFrameAt, DataFrameILoc, DataFrameIat, DataFrameLoc};
 use frame_row::PyRow;
@@ -122,8 +134,8 @@ fn directive_stringify(directive: &str) -> PyResult<String> {
     // an absent required one left absent, so a valid but argument-incomplete form like
     // `donchian.upper` still canonicalizes to its name; an unknown command / sub-command
     // or a bare sub-requiring name is rejected.
-    let node = volas_directive::parse_cst(directive).map_err(pyerr)?;
-    let form = volas_directive::bind_form(&node).map_err(pyerr)?;
+    let node = volas_directive::parse_cst(directive).map_err(directive_pyerr)?;
+    let form = volas_directive::bind_form(&node).map_err(directive_pyerr)?;
     Ok(volas_directive::stringify(&form))
 }
 
@@ -138,9 +150,9 @@ fn directive_lookback(directive: &str) -> PyResult<usize> {
     // `parse` binds + validates, so a bad directive (e.g. `ma:0`) is rejected here
     // rather than yielding a "plausible" warm-up window that feeds a scheduler /
     // cache before execution fails.
-    let node = parse(directive).map_err(pyerr)?;
+    let node = parse(directive).map_err(directive_pyerr)?;
     // Frame-blind: reject an unknown command / sub-command or a bare sub-requiring name.
-    volas_directive::check_bare(&node).map_err(pyerr)?;
+    volas_directive::check_bare(&node).map_err(directive_pyerr)?;
     Ok(volas_directive::lookback::lookback(&node))
 }
 
@@ -162,7 +174,7 @@ fn _directive_facts<'py>(
     let columns = crate::sequence::optional_argument_strings(columns, "columns", "column labels")?;
     use volas_directive::spec::{History, Resume};
     use volas_directive::types::Node;
-    let node = parse(directive).map_err(pyerr)?;
+    let node = parse(directive).map_err(directive_pyerr)?;
     if let Some(columns) = columns {
         // Harness inventory facts use the same binding owner as execution. A physical
         // directive label is data at every nesting level, with no command warm-up.
@@ -176,7 +188,7 @@ fn _directive_facts<'py>(
         let bound = volas_directive::bind_frame_resolved(&node, &|name| {
             by_identity.get(name).map(|&col| col.to_string())
         })
-        .map_err(pyerr)?;
+        .map_err(directive_pyerr)?;
         let reach = volas_directive::lookback::reach(&bound);
         let class = reach.history.class();
         let facts = pyo3::types::PyDict::new(py);
@@ -195,7 +207,7 @@ fn _directive_facts<'py>(
     }
     let node = match node.node() {
         Node::Name(name) => {
-            std::rc::Rc::new(volas_directive::bind_command(name, None, &[], &[]).map_err(pyerr)?)
+            std::rc::Rc::new(volas_directive::bind_command(name, None, &[], &[]).map_err(directive_pyerr)?)
         }
         _ => node,
     };
@@ -301,6 +313,7 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(to_datetime, m)?)?;
     m.add_function(wrap_pyfunction!(timezone::tz_database, m)?)?;
     m.add_function(wrap_pyfunction!(timezone::_read_tzpath, m)?)?;
+    m.add_function(wrap_pyfunction!(timezone::_canonicalize_tz, m)?)?;
     m.add_function(wrap_pyfunction!(directive_stringify, m)?)?;
     m.add_function(wrap_pyfunction!(directive_lookback, m)?)?;
     m.add_function(wrap_pyfunction!(_directive_facts, m)?)?;

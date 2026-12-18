@@ -13,8 +13,6 @@ use crate::exact::Csum;
 use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
-use super::charge;
-
 #[derive(Clone, Copy, Default)]
 pub(super) struct Infinities {
     positive: usize,
@@ -56,11 +54,6 @@ impl NonFinite {
     #[inline(always)]
     pub(super) fn sub(&mut self, value: f64) {
         if value.is_nan() { self.nan -= 1; } else { self.infinities.account(value, false); }
-    }
-
-    #[cfg(test)]
-    pub(super) fn counts(self) -> [usize; 3] {
-        [self.nan, self.infinities.positive, self.infinities.negative]
     }
 
     #[inline(always)]
@@ -151,7 +144,6 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
             update(&mut sums, entering, true);
         }
         if self.active {
-            charge(1);
             self.update_wide(sums, leaving, entering)?;
             return Ok(self.read_wide());
         }
@@ -187,16 +179,13 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
         row_terms: impl Fn(usize) -> Option<[f64; K]>,
     ) -> Result<Option<[Csum; K]>, SpillExhausted> {
         let mut sums = [Csum::default(); K];
-        let mut visited = 0usize;
         for j in range.clone() {
-            visited += 1;
             if let Some(t) = row_terms(j) {
                 for (s, x) in sums.iter_mut().zip(t) {
                     s.add(x);
                 }
             }
         }
-        charge(visited);
         let sums = sums.map(Csum::canonical);
         if sums.iter().all(Csum::is_exact) {
             self.active = false;
@@ -218,9 +207,7 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
         let mut wide: [WideExpansion<'a>; K] =
             std::array::from_fn(|_| WideExpansion::with_budget(self.budget));
         let mut nonfinite = [NonFinite::default(); K];
-        let mut visited = 0usize;
         for j in range {
-            visited += 1;
             if let Some(t) = row_terms(j) {
                 for (k, &v) in t.iter().enumerate() {
                     if v.is_finite() {
@@ -231,7 +218,6 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
                 }
             }
         }
-        charge(visited);
         for w in &mut wide {
             w.compress();
         }

@@ -6,8 +6,6 @@ use volas_compute::{IndicatorCodec, IndicatorKernel};
 use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
 use volas_core::Column;
 use volas_compute::{Clock, IndicatorOptions};
-#[cfg(volas_test_work)]
-use volas_numeric::exact::work::measure_work;
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
     let cap = u64::try_from(bytes).ok();
@@ -68,16 +66,15 @@ fn dpo_resumes_overflowing_sums_without_rescanning() {
 
     let budget = MemoryBudget::with_cap(None);
     let mut state = codec.restore(&words, &budget.workspace("indicator checkpoint")).expect("decode");
-    let ((), used) = measure_work(8 * N, || {
-        for row in W..N {
-            let StepOutcome::Value(Some(value)) = codec
-                .advance_row(&mut state, row, &[Some(f64::MAX)], Clock::Observations, &ws)
-                .expect("advance_row")
-            else {
-                panic!("expected DPO value at row {row}");
-            };
-            assert_eq!(value.to_bits(), 0.0_f64.to_bits());
-        }
-    });
-    eprintln!("DPO resume: {used}");
+    for row in W..N {
+        let StepOutcome::Value(Some(value)) = codec
+            .advance_row(&mut state, row, &[Some(f64::MAX)], Clock::Observations, &ws)
+            .expect("advance_row")
+        else {
+            panic!("expected DPO value at row {row}");
+        };
+        assert_eq!(value.to_bits(), 0.0_f64.to_bits());
+    }
+    drop(state);
+    assert_eq!(budget.report().committed_bytes, 0);
 }

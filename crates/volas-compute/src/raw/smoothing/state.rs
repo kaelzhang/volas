@@ -22,7 +22,7 @@ pub(crate) fn ema_values(data: &[f64], period: usize, workspace: &AdmittedWorksp
     if period <= 1 {
         return ema_short(data, period, workspace);
     }
-    let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN)?;
     let Some((row, seed)) = sma_seed(data, period) else {
         return Ok(out);
     };
@@ -66,7 +66,7 @@ fn ema_block(mut previous: f64, factor: f64, data: &[f64], output: &mut [f64]) -
 
 #[inline(never)]
 fn ema_short(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
-    let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
+    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN)?;
     if period == 1 {
         for (slot, &price) in out.iter_mut().zip(data) {
             *slot = ema_identity(price);

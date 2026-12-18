@@ -9,7 +9,7 @@ use forming_bar::{capture_batch, capture_checked, restore_raw_period};
 use volas_core::{
     datetime, Column, DataFrame, Index, IndexKind, MemoryBudget, ReductionOptions, Tz, VolasError,
 };
-use volas_time::{aggregate_period, cumulate, CombineOp, AggSpec, Cumulator, FormingBar, TimeFrame};
+use volas_time::{aggregate_period, cumulate, CombineOp, AggSpec, Cumulator, FormingBar, TimeError, TimeFrame};
 
 const TF: TimeFrame = TimeFrame::Min5;
 
@@ -35,7 +35,7 @@ fn range_f64_frame(name: &str, rows: usize) -> DataFrame {
     DataFrame::new(vec![name.into()], vec![Column::f64(vec![1.0; rows])], None).unwrap()
 }
 
-fn assert_same_error(case: &str, empty_res: Result<(), VolasError>, non_empty_res: Result<(), VolasError>) {
+fn assert_same_error<E: std::fmt::Debug + PartialEq>(case: &str, empty_res: Result<(), E>, non_empty_res: Result<(), E>) {
     let empty_err = empty_res.unwrap_err_or_panic(case, "empty");
     let non_empty_err = non_empty_res.unwrap_err_or_panic(case, "non-empty");
     assert_eq!(
@@ -44,12 +44,12 @@ fn assert_same_error(case: &str, empty_res: Result<(), VolasError>, non_empty_re
     );
 }
 
-trait UnwrapErrCase {
-    fn unwrap_err_or_panic(self, case: &str, kind: &str) -> VolasError;
+trait UnwrapErrCase<E> {
+    fn unwrap_err_or_panic(self, case: &str, kind: &str) -> E;
 }
 
-impl<T> UnwrapErrCase for Result<T, VolasError> {
-    fn unwrap_err_or_panic(self, case: &str, kind: &str) -> VolasError {
+impl<T, E> UnwrapErrCase<E> for Result<T, E> {
+    fn unwrap_err_or_panic(self, case: &str, kind: &str) -> E {
         match self {
             Ok(_) => panic!("{case}: expected {kind} input to fail, but it succeeded"),
             Err(e) => e,
@@ -107,8 +107,8 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
     // 2. AggSpec::check
     assert_same_error(
         "AggSpec::check(utf8 volume)",
-        spec.check(&empty_utf8_vol).map_err(Into::into),
-        spec.check(&one_utf8_vol).map_err(Into::into),
+        spec.check(&empty_utf8_vol),
+        spec.check(&one_utf8_vol),
     );
 
     // 3. Cumulator::from_frame & cumulate
@@ -185,16 +185,16 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
     assert_same_error(
         "FormingBar::seeded(utf8 volume)",
         FormingBar::seeded(TF, spec.clone(), &empty_utf8_vol, &mut MemoryBudget::host_default())
-            .map(|_| ()).map_err(VolasError::from),
+            .map(|_| ()),
         FormingBar::seeded(TF, spec.clone(), &on_grid_utf8, &mut MemoryBudget::host_default())
-            .map(|_| ()).map_err(VolasError::from),
+            .map(|_| ()),
     );
     assert_same_error(
         "FormingBar::seeded(range index)",
         FormingBar::seeded(TF, spec.clone(), &empty_range, &mut MemoryBudget::host_default())
-            .map(|_| ()).map_err(VolasError::from),
+            .map(|_| ()),
         FormingBar::seeded(TF, spec.clone(), &one_range, &mut MemoryBudget::host_default())
-            .map(|_| ()).map_err(VolasError::from),
+            .map(|_| ()),
     );
     assert_same_error(
         "FormingBar::reseeded(utf8 volume)",
@@ -303,14 +303,14 @@ fn seeding_rejects_invalid_empty_raw_schemas() {
     let err = restore_raw_period(TF, spec.clone(), &bad_dtype_seed, &mut MemoryBudget::host_default())
         .err()
         .expect("utf8 volume empty_raw_seed must be rejected");
-    assert!(matches!(err, VolasError::DType(_)), "expected DType, got {err:?}");
+    assert!(matches!(err, TimeError::Core(VolasError::DType(_))), "expected DType, got {err:?}");
 
     // Non-DatetimeIndex on empty_raw_seed -> DType
     let bad_index_seed = range_f64_frame("volume", 0);
     let err = restore_raw_period(TF, spec.clone(), &bad_index_seed, &mut MemoryBudget::host_default())
         .err()
         .expect("range-indexed empty_raw_seed must be rejected");
-    assert!(matches!(err, VolasError::DType(_)), "expected DType, got {err:?}");
+    assert!(matches!(err, TimeError::Core(VolasError::DType(_))), "expected DType, got {err:?}");
 
 }
 
@@ -327,10 +327,10 @@ fn rust_aggregation_entries_reject_explicit_unknown_columns() {
         let rows = frame(labels);
         let spec = AggSpec::new(CombineOp::Replace, [("volum".to_owned(), CombineOp::Sum)]);
         assert!(matches!(Cumulator::from_frame(&rows, TF, spec.clone()),
-            Err(VolasError::Value(message)) if message.contains("\"volum\"")));
+            Err(TimeError::MissingOverrideColumn { ref column }) if column == "volum"));
         let mut budget = MemoryBudget::host_default();
         assert!(matches!(restore_raw_period(TF, spec, &rows, &mut budget),
-            Err(VolasError::Value(message)) if message.contains("\"volum\"")));
+            Err(TimeError::MissingOverrideColumn { ref column }) if column == "volum"));
         assert_eq!(budget.committed(), 0);
     }
     let only_volume = frame(&[0]);
@@ -343,7 +343,7 @@ fn an_explicit_override_for_an_absent_column_is_rejected_at_every_time_entry() {
     for (name, agg) in [("typo", CombineOp::Max), ("open", CombineOp::Keep)] {
         let mut spec = AggSpec::ohlcv();
         spec.set(name, agg);
-        let expected = VolasError::Value(format!("aggregation spec: column {name:?} is not in the input frame"));
+        let expected = TimeError::MissingOverrideColumn { column: name.to_string() };
         for stamps in [&[][..], &[0_i64][..]] {
             let frame = f64_frame("close", stamps, Tz::Utc);
             let mut budget = MemoryBudget::host_default();
@@ -396,7 +396,7 @@ fn bound_append_pads_omitted_overrides_and_casts_before_aggregation() {
         let extra = f64_frame("extra", &[4], Tz::Utc);
         assert!(matches!(
             cum.append(&extra, &mut budget),
-            Err(VolasError::Value(message)) if message.contains("not in the target frame")
+            Err(TimeError::Core(VolasError::Value(message))) if message.contains("not in the target frame")
         ));
         assert_eq!(budget.committed(), before);
         assert_eq!(cum.forming_bar().unwrap().last_ts(), Some(3));
@@ -427,7 +427,7 @@ fn empty_bound_append_validates_without_padding_a_missing_column() {
     let narrow = f64_frame("close", &[], Tz::Utc);
     assert!(matches!(
         cum.append(&narrow, &mut zero),
-        Err(VolasError::Value(message)) if message == "the data frame to be appended is empty"
+        Err(TimeError::Core(VolasError::Value(message))) if message == "the data frame to be appended is empty"
     ));
     assert_eq!(zero.committed(), 0);
     assert!(cum.forming_bar().unwrap().empty_raw_seed().unwrap().equals(&raw));
@@ -473,7 +473,7 @@ fn resent_rows_clear_omitted_columns_and_reject_additional_columns() {
         let before = held.clone();
         let committed = budget.committed();
         let extra = f64_frame("extra", &[2], Tz::Utc);
-        assert!(matches!(forming.fold_bar(&extra, 0, &mut budget), Err(VolasError::Value(message))
+        assert!(matches!(forming.fold_bar(&extra, 0, &mut budget), Err(TimeError::Core(VolasError::Value(message)))
             if message.contains("not in the target frame")));
         assert!(forming.bars().unwrap().equals(&before));
         assert_eq!(budget.committed(), committed);

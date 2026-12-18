@@ -20,7 +20,6 @@ def test_packed_mavp_pickle_restores_dormant_periods_for_a_window_consumer(matyp
     frame = DataFrame(full.iloc[:28], window=1, max_lookback=[name])
     state = frame.__reduce__()[1][0]
     assert state["version"] == 9 and isinstance(state["continuation"], bytes)
-    assert frame._physical_height < 28
 
     restored = pickle.loads(pickle.dumps(frame))
     assert restored.__reduce__()[1][0]["continuation"] == state["continuation"]

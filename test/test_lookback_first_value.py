@@ -95,6 +95,5 @@ def test_kdj_publishes_on_the_first_bar_with_a_separate_retention_margin(directi
 
     bounded = volas.DataFrame(data, window=5, max_lookback=[directive])
     assert bounded.ready
-    assert bounded._physical_height == 32
     assert bounded.index.tolist() == [415, 416, 417, 418, 419]
     assert bounded[directive].isna().to_list() == [False] * 5

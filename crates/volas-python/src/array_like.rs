@@ -10,9 +10,7 @@ use numpy::npyffi::{get_type_object, NpyTypes, PY_ARRAY_API};
 use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
-
-use crate::series::PySeries;
+use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple};
 
 /// `2^63` as `f64` — exact power of two in every binary floating-point format
 /// (binary64, 80-bit extended, IEEE binary128, double-double).
@@ -194,28 +192,6 @@ impl DeferredError<'_> {
     }
 }
 
-/// Whether `v` is an array of values rather than one value: a list, a tuple, a
-/// `Series`, or anything of one or more dimensions ([`rank`]: an `ndarray`, a pandas
-/// object); a Python / NumPy scalar and a 0-d array are one value. Never decided by
-/// whether the value converts to a number (NumPy converts a one-element array).
-pub(crate) fn is_array(v: &Bound<'_, PyAny>) -> PyResult<bool> {
-    if v.is_exact_instance_of::<PyFloat>()
-        || v.is_exact_instance_of::<PyInt>()
-        || v.is_exact_instance_of::<PyBool>()
-        || v.is_instance_of::<PyString>()
-        || v.is_none()
-    {
-        return Ok(false); // the live bar cells: no attribute lookup
-    }
-    if v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>() || v.is_instance_of::<PySeries>() {
-        return Ok(true);
-    }
-    if crate::sequence::is_binary_scalar(v) {
-        return Ok(false);
-    }
-    Ok(rank(v)?.is_some_and(|n| n >= 1))
-}
-
 /// Resolve an optional interop dependency only if the caller has loaded it.
 pub(crate) fn loaded_module<'py>(py: Python<'py>, name: &str) -> PyResult<Option<Bound<'py, PyModule>>> {
     let modules = py.import("sys")?.getattr("modules")?;
@@ -223,35 +199,9 @@ pub(crate) fn loaded_module<'py>(py: Python<'py>, name: &str) -> PyResult<Option
     if loaded.is_none() { Ok(None) } else { Ok(Some(loaded.cast_into()?)) }
 }
 
-/// The number of dimensions of `v`: a NumPy array's own rank, 0 for a NumPy scalar,
-/// 2 for `volas.DataFrame`, 1 for `volas.Series`, or another array-like's `ndim`,
-/// tuple `shape`, or `__array__()` result; `None` for plain Python scalars, built-in
-/// sequences, binary buffers, and objects exposing none of those.
-pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
-    if v.is_exact_instance_of::<PyList>()
-        || v.is_exact_instance_of::<PyTuple>()
-        || v.is_exact_instance_of::<pyo3::types::PyRange>()
-        || v.is_exact_instance_of::<PyFloat>()
-        || v.is_exact_instance_of::<PyInt>()
-        || v.is_exact_instance_of::<PyBool>()
-        || v.is_instance_of::<PyString>()
-        || v.is_none()
-        || crate::sequence::is_binary_scalar(v)
-    {
-        return Ok(None);
-    }
-    if let Ok(array) = v.cast::<PyUntypedArray>() {
-        return Ok(Some(array.ndim()));
-    }
-    if is_numpy_scalar(v) {
-        return Ok(Some(0));
-    }
-    if v.is_instance_of::<crate::frame::PyDataFrame>() {
-        return Ok(Some(2));
-    }
-    if v.is_instance_of::<PySeries>() {
-        return Ok(Some(1));
-    }
+/// Leaf protocol detection for `ndim` and integer-tuple `shape` attributes.
+/// Does not inspect `volas.DataFrame` / `volas.Series` or call `__array__()`.
+pub(crate) fn protocol_rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
     if let Some(ndim) = v.getattr_opt("ndim")? {
         if ndim.is_instance_of::<PyBool>() {
             return Err(crate::errors::type_err("ndim must be a non-negative integer"));
@@ -266,19 +216,6 @@ pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
             {
                 return Ok(Some(dims.len()));
             }
-        }
-    }
-    if let Some(array_fn) = v.getattr_opt("__array__")? {
-        if !array_fn.is_none() && array_fn.is_callable() {
-            crate::sequence::admit_cells(crate::sequence::declared_cells(v)?, 8, "NumPy values")?;
-            let arr = array_fn.call0()?;
-            if let Ok(array) = arr.cast::<PyUntypedArray>() {
-                return Ok(Some(array.ndim()));
-            }
-            return Err(crate::errors::type_err(format!(
-                "__array__() must return a numpy.ndarray, got {}",
-                arr.get_type().name()?
-            )));
         }
     }
     Ok(None)
@@ -453,31 +390,12 @@ pub(crate) fn dtype_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<NumpyKind>> {
     dtype_attr_kind(&dtype)
 }
 
-fn dtype_attr_kind(dtype: &Bound<'_, PyAny>) -> PyResult<Option<NumpyKind>> {
+pub(crate) fn dtype_attr_kind(dtype: &Bound<'_, PyAny>) -> PyResult<Option<NumpyKind>> {
     let Some(kind) = dtype.getattr_opt("kind")? else { return Ok(None) };
     Ok(match kind.cast::<PyString>().ok().map(|kind| kind.to_str().map(str::as_bytes)).transpose()? {
         Some(&[kind]) => Some(NumpyKind::of(kind)),
         _ => None,
     })
-}
-
-/// Whether a declared dtype holds unsigned 64-bit integers, including pandas
-/// nullable integers and Arrow dictionary values.
-pub(crate) fn is_uint64_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<bool> {
-    if let Ok(descr) = dtype.cast::<PyArrayDescr>() {
-        return Ok(NumpyKind::of_dtype(descr) == NumpyKind::Unsigned && descr.itemsize() == 8);
-    }
-    if dtype_attr_kind(dtype)? == Some(NumpyKind::Unsigned) {
-        if let Some(itemsize) = dtype.getattr_opt("itemsize")? {
-            if itemsize.cast::<PyInt>().is_ok_and(|n| matches!(py_int_range(n), PyIntRange::Exact(8))) {
-                return Ok(true);
-            }
-        }
-    }
-    if let Some(pa_dt) = dtype.getattr_opt("pyarrow_dtype")? {
-        return Ok(crate::arrow::arrow_probe_schema(&pa_dt)?.is_some_and(volas_arrow::ColumnSchema::is_uint64));
-    }
-    Ok(false)
 }
 
 /// Whether `v` is a NumPy scalar (`numpy.generic`), checked against NumPy's own type —
@@ -502,7 +420,7 @@ pub(crate) fn numpy_scalar_item<'py>(value: &Bound<'py, PyAny>) -> PyResult<Boun
 /// unmasked zero-dimensional signed or unsigned integer NumPy arrays. Callers reject
 /// masked scalars before calling this helper.
 pub(crate) fn label_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyInt>>> {
-    if crate::convert::is_bool_scalar(key) {
+    if key.is_instance_of::<PyBool>() {
         return Ok(None);
     }
     if let Ok(integer) = key.cast::<PyInt>() {
@@ -654,7 +572,7 @@ impl Materializes {
 
     pub(crate) fn array_like(v: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
         use volas_core::DType;
-        if rank(v)?.is_some_and(|rank| rank != 1) {
+        if crate::array_detect::rank(v)?.is_some_and(|rank| rank != 1) {
             return Ok(None);
         }
         let Some(kind) = dtype_kind(v)? else { return Ok(None) };

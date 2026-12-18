@@ -72,7 +72,7 @@ pub fn mama_pass(
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let n = price.len();
-    let values = workspace.alloc_vec(n, 0)?;
+    let (values, _values_owner) = workspace.vec(n)?.into_parts();
     let mut out = crate::buf::OutBuf::from_reserved(values, n, LB_PERIOD);
     if n <= PERIOD_START {
         // SAFETY: `n <= LB_PERIOD`, so `warm == n` and all slots are initialized.
@@ -166,17 +166,9 @@ impl TrendMode {
     }
 }
 
-/// The whole `HT_TRENDMODE` recurrence — core, [`DcPhase`], [`ITrend`] and
-/// [`TrendMode`] — stepped one bar at a time by the full compute, the final state and
-/// the resume alike. Serialised as core ‖ `DcPhase` ‖ `ITrend` ‖
+/// The whole `HT_TRENDMODE` recurrence state layout — core ‖ `DcPhase` ‖ `ITrend` ‖
 /// `[days_in_trend, prev_phase, sine, lead]`.
-#[allow(dead_code)]
-pub(crate) struct TrendModeRun {
-    core: HtCoreState,
-    dc: DcPhase,
-    itrend: ITrend,
-    mode: TrendMode,
-}
+pub(crate) struct TrendModeRun;
 
 impl TrendModeRun {
     pub(crate) const STATE_LEN: usize = CORE_STATE_LEN + DCPHASE_STATE_LEN + ITrend::STATE_LEN + TrendMode::STATE_LEN;

@@ -47,10 +47,11 @@ impl PyDataFrame {
             return this.assign_cell_mask(&cond, value);
         }
         let mut budget = MemoryBudget::host_default();
-        if let Some(mask) = budget.transient(|scope| {
-            bool_mask_key(key, scope, |scope| this.meta().labels().index_in(scope))
-        })? {
-            if mask.len() != this.logical_range().1 {
+        if let Some(mask) = {
+            let mut scope = budget.scope();
+            bool_mask_key(key, &mut scope, |scope| this.meta().labels().index_in(scope))?
+        } {
+            if mask.len() != this.inner.visible_view().height() {
                 return Err(crate::errors::val_err(
                     "boolean mask must match the frame height",
                 ));
@@ -77,7 +78,7 @@ impl PyDataFrame {
             series.inner.data().clone()
         } else {
             let existing = this.inner.frame().column(name).ok().map(Column::dtype);
-            let rows = this.logical_range().1;
+            let rows = this.inner.visible_view().height();
             match CellScalar::broadcast_column_in(value, rows, existing, &mut operation)? {
                 Some(values) => values,
                 None => crate::coerce::pyany_to_column_named_in(value, None, Some(name), &mut operation)?,
@@ -114,10 +115,11 @@ impl PyDataFrame {
         // when unbounded).
         // boolean mask (Series or numpy)
         let mut budget = MemoryBudget::host_default();
-        if let Some(mask) = budget.transient(|scope| {
-            bool_mask_key(key, scope, |scope| this.meta().labels().index_in(scope))
-        })? {
-            let height = this.logical_range().1;
+        if let Some(mask) = {
+            let mut scope = budget.scope();
+            bool_mask_key(key, &mut scope, |scope| this.meta().labels().index_in(scope))?
+        } {
+            let height = this.inner.visible_view().height();
             if mask.len() != height
                 && (key.is_instance_of::<pyo3::types::PyList>()
                     || key.is_instance_of::<pyo3::types::PyTuple>())
@@ -348,12 +350,10 @@ impl PyDataFrame {
         budget: &mut MemoryBudget,
         present: impl FnOnce(&volas_core::Series) -> PyResult<T>,
     ) -> PyResult<T> {
-        let width = self.inner.frame().width();
-        let stale = self.inner.stale_computed_names().count();
-        let result = self.inner.with_series(
+        let (result, changed) = self.inner.with_series(
             name, None, budget, service_pyerr, |series, _| present(series),
         )?;
-        if self.inner.frame().width() != width || self.inner.stale_computed_names().count() != stale {
+        if changed {
             self.record_write();
         }
         Ok(result)
@@ -394,17 +394,19 @@ impl PyDataFrame {
         budget: &mut MemoryBudget,
     ) -> PyResult<Self> {
         let mut scope = budget.scope();
-        let _names = scope.workspace("Python projection selectors")
-            .reserve(list.len(), list.len() as u128 * size_of::<&str>() as u128).map_err(pyerr)?;
-        let mut names = volas_core::reserve_rows(list.len(), "Python projection selectors").map_err(pyerr)?;
-        names.extend(list.iter().map(String::as_str));
-        let width = self.inner.frame().width();
-        let stale = self.inner.stale_computed_names().count();
-        for name in &names {
-            self.inner.with_series(name, options, &mut scope, service_pyerr, |_, _| Ok(()))?;
+        let ws = scope.workspace("Python projection selectors");
+        let mut names = ws.vec(list.len()).map_err(pyerr)?;
+        for name in list {
+            names.try_push(name.as_str(), &ws).map_err(pyerr)?;
         }
-        let next = self.inner.project_columns(&names, &mut scope).map_err(service_pyerr)?;
-        if self.inner.frame().width() != width || self.inner.stale_computed_names().count() != stale {
+        let mut changed = false;
+        for &name in names.as_slice() {
+            let (_, step_changed) =
+                self.inner.with_series(name, options, &mut scope, service_pyerr, |_, _| Ok(()))?;
+            changed |= step_changed;
+        }
+        let next = self.inner.project_columns(names.as_slice(), &mut scope).map_err(service_pyerr)?;
+        if changed {
             self.record_write();
         }
         scope.commit();

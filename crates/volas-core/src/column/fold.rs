@@ -5,7 +5,7 @@ use crate::column::reduce::{classify, reduction_special, NumericFold, Reduction 
 use crate::materialization::{AdmittedVec, AdmittedWorkspace};
 use super::groups::FoldStorage;
 
-pub(crate) fn same_fold_value(left: FoldValue<'_>, right: FoldValue<'_>) -> bool {
+pub fn same_fold_value(left: FoldValue<'_>, right: FoldValue<'_>) -> bool {
     match (left, right) {
         (FoldValue::Missing, FoldValue::Missing) => true,
         (FoldValue::Number(Scalar::F32(a)), FoldValue::Number(Scalar::F32(b))) => a.to_bits() == b.to_bits(),
@@ -306,7 +306,8 @@ fn reduce_cells<'a>(
     if let Some(operation) = op.numeric_reduction().filter(|_| dtype.is_numeric()) {
         use super::reduce::{sum_workspace, FoldAccumulator};
         let mut sum = volas_numeric::exact::SliceSum::default();
-        budget.check_transient(1, sum_workspace(dtype, operation), "exact reduction accumulator")?;
+        let ws = budget.workspace("exact reduction accumulator");
+        let _acc_guard = ws.reserve(1, sum_workspace(dtype, operation))?;
         let mut fold = FoldAccumulator::temporary(dtype, operation, options, &mut sum)?;
         while let Some(cell) = next_cell(budget) {
             fold.push(numeric_value(dtype, cell?), budget)?;

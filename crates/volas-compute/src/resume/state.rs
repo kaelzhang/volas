@@ -8,7 +8,7 @@ use super::activity::RowInput;
 use super::pipeline::{self, PipelineSpec};
 use super::ring::WindowKind;
 use super::{
-    borrowed, invalid_state, smoothing, wire, Body, IndicatorCursor, IndicatorKernel,
+    invalid_state, smoothing, wire, Body, IndicatorCursor, IndicatorKernel,
     IndicatorState, StageSpec, StageState, StepResult, HEADER,
 };
 
@@ -133,7 +133,8 @@ impl IndicatorState {
             return;
         }
         if let Some(codec) = self.kernel.smoothing() {
-            let Body::Stage(StageState::Smooth(stages)) = &self.body else { unreachable!("smoothing stage") };
+            let Body::Stage(stage) = &self.body else { unreachable!("smoothing stage") };
+            let StageState::Smooth(stages) = &**stage else { unreachable!("smoothing stage") };
             smoothing::write(codec, self.options, self.cursor, &stages[0], words);
             return;
         }
@@ -166,7 +167,7 @@ impl Body {
         absolute: usize, clock: Clock, options: IndicatorOptions, cursor: IndicatorCursor,
         workspace: &AdmittedWorkspace,
     ) -> StepResult<Option<f64>> {
-        let Self::Bank { stages, candidates } = self else { unreachable!("stage bank") };
+        let Self::Bank { stages, candidates, .. } = self else { unreachable!("stage bank") };
         let options = IndicatorOptions { recursive_clock: clock, ..options };
         if matches!(specs, StageSpecs::Ppo(_)) && options.nan_policy != NanPolicy::Raise {
             if let [StageState::Smooth(fast), StageState::Smooth(slow)] = stages.as_mut_slice() {
@@ -174,8 +175,8 @@ impl Body {
                 // Once the price is admitted, neither cascade can reject a
                 // generated NaN under these policies.
                 let input = volas_numeric::wide::Wide::of(value);
-                let a = borrowed::advance_smooth(fast, specs.at(0), absolute, input, clock, options.nan_policy)?;
-                let b = borrowed::advance_smooth(slow, specs.at(1), absolute, input, clock, options.nan_policy)?;
+                let a = pipeline::advance_smooth(fast, specs.at(0), absolute, input, clock, options.nan_policy)?;
+                let b = pipeline::advance_smooth(slow, specs.at(1), absolute, input, clock, options.nan_policy)?;
                 return Ok(a.zip(b).map(|(a, b)| a.percentage(b)));
             }
         }

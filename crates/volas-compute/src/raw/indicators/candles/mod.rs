@@ -42,22 +42,18 @@ const PRICE_FLOOR: f64 = f64::from_bits((1023 - 950) << 52);
 
 pub(super) struct CandleMem<'a> {
     workspace: &'a AdmittedWorkspace,
-    live: u128,
+    owners: Vec<volas_core::materialization::AllocationOwner>,
 }
 
 impl<'a> CandleMem<'a> {
-    fn new(workspace: &'a AdmittedWorkspace, live: u128) -> Self {
-        Self { workspace, live }
+    fn new(workspace: &'a AdmittedWorkspace) -> Self {
+        Self { workspace, owners: Vec::new() }
     }
 
     fn alloc<T>(&mut self, len: usize) -> volas_core::Result<Vec<T>> {
-        let buf = self.workspace.alloc_vec(len, self.live)?;
-        self.live = self.live.saturating_add(buf.capacity() as u128 * size_of::<T>() as u128);
+        let (buf, owner) = self.workspace.vec(len)?.into_parts();
+        self.owners.push(owner);
         Ok(buf)
-    }
-
-    fn release(&mut self, bytes: u128) {
-        self.live = self.live.saturating_sub(bytes);
     }
 
     fn workspace(&self) -> AdmittedWorkspace {
@@ -65,8 +61,8 @@ impl<'a> CandleMem<'a> {
     }
 }
 
-fn reserve_output(n: usize, workspace: &AdmittedWorkspace, live: u128) -> volas_core::Result<Vec<f64>> {
-    workspace.alloc_vec(n, live)
+fn reserve_output(n: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<(Vec<f64>, volas_core::materialization::AllocationOwner)> {
+    Ok(workspace.vec(n)?.into_parts())
 }
 
 #[inline]
@@ -104,7 +100,7 @@ fn check_range(
 ) -> volas_core::Result<Vec<f64>> {
     let n = bars[3].len();
     if origin.checked_add(n).is_none() {
-        let reserved = reserve_output(n, workspace, 0)?;
+        let (reserved, _owner) = reserve_output(n, workspace)?;
         // SAFETY: `warm == n`, so every slot is initialized.
         return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
     }
@@ -113,13 +109,12 @@ fn check_range(
         price != 0.0 && price.is_finite() && !band.contains(&price)
     })).peekable();
     if n <= reach || risks.peek().is_none() {
-        let mut mem = CandleMem::new(workspace, 0);
+        let mut mem = CandleMem::new(workspace);
         let reserved = mem.alloc::<f64>(n)?;
         return plain(bars, origin, reserved, &mut mem);
     }
-    let mut out = reserve_output(n, workspace, 0)?;
+    let (mut out, _out_owner) = reserve_output(n, workspace)?;
     out.resize(reach, f64::NAN);
-    let out_live = out.capacity() as u128 * size_of::<f64>() as u128;
     let mut next = reach;
     let slice = |start, end| bars.map(|x| &x[start..end]);
     while let Some(first) = risks.next() {
@@ -131,14 +126,14 @@ fn check_range(
         }
         if next < start {
             let start_of_slice = next - reach;
-            let mut mem = CandleMem::new(workspace, out_live);
+            let mut mem = CandleMem::new(workspace);
             let reserved = mem.alloc::<f64>(start - start_of_slice)?;
             let ordinary = plain(slice(start_of_slice, start), origin + start_of_slice, reserved, &mut mem)?;
             out.extend_from_slice(&ordinary[reach..]);
         }
         let start_of_slice = start - reach;
         let slice_len = end - start_of_slice;
-        let mut mem = CandleMem::new(workspace, out_live);
+        let mut mem = CandleMem::new(workspace);
         let raw_slices = slice(start_of_slice, end);
         let mut extended = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         for (dst, src) in extended.iter_mut().zip(raw_slices) {
@@ -153,7 +148,7 @@ fn check_range(
     }
     if next < n {
         let start_of_slice = next - reach;
-        let mut mem = CandleMem::new(workspace, out_live);
+        let mut mem = CandleMem::new(workspace);
         let reserved = mem.alloc::<f64>(n - start_of_slice)?;
         let tail = plain(slice(start_of_slice, n), origin + start_of_slice, reserved, &mut mem)?;
         out.extend_from_slice(&tail[reach..]);
@@ -470,9 +465,9 @@ fn range_mean_for[const R: u8]::[R](
     out.resize(p - 1, f64::NAN);
     let spill = std::cell::OnceCell::new();
     let mut sum = {
-        let budget = crate::admission::lazy_sum_recovery(&spill, p, mem.workspace, mem.live)?;
+        let budget = crate::buf::lazy_spill(&spill, mem.workspace)?;
         Csum::try_of((0..p).map(r), budget)
-            .map_err(|_| crate::admission::spill_error(mem.workspace, "candle range sum"))?
+            .map_err(|_| mem.workspace.over_budget_for_spill("candle range sum"))?
     };
     let mut clean = sum.value().is_finite();
     if clean {
@@ -487,9 +482,9 @@ fn range_mean_for[const R: u8]::[R](
                 if !clean {
                     break;
                 }
-                let budget = crate::admission::lazy_sum_recovery(&spill, p, mem.workspace, mem.live)?;
+                let budget = crate::buf::lazy_spill(&spill, mem.workspace)?;
                 sum = Csum::try_of((i + 1 - p..=i).map(r), budget)
-                    .map_err(|_| crate::admission::spill_error(mem.workspace, "candle range sum"))?;
+                    .map_err(|_| mem.workspace.over_budget_for_spill("candle range sum"))?;
             }
             out.push(sum.mean(pf));
         }
@@ -497,16 +492,11 @@ fn range_mean_for[const R: u8]::[R](
     if clean && sum.value().is_finite() {
         return Ok(out);
     }
-    let out_bytes = out.capacity() as u128 * size_of::<f64>() as u128;
     drop(out);
-    mem.release(out_bytes);
     let mut ranges = mem.alloc::<f64>(n)?;
     ranges.extend((0..n).map(r));
     let sma = kernels::sma_internal_pass(&ranges, p, &mem.workspace())?;
-    let ranges_bytes = ranges.capacity() as u128 * size_of::<f64>() as u128;
     drop(ranges);
-    mem.release(ranges_bytes);
-    mem.live = mem.live.saturating_add(sma.capacity() as u128 * size_of::<f64>() as u128);
     Ok(sma)
 }
 }
@@ -751,7 +741,7 @@ mod tests {
                 high[i] = [f64::NAN, f64::INFINITY, -f64::MAX][i % 3];
             }
             let ws = crate::raw::codec_test_support::workspace();
-            let mut mem = CandleMem::new(&ws, 0);
+            let mut mem = CandleMem::new(&ws);
             let series = candle_average_series(NEAR, &o, &high, &l, &c, 17, &mut mem).unwrap();
             let sparse = (NEAR.avg_period..c.len())
                 .map(|i| candle_average_at(NEAR, &o, &high, &l, &c, i))
@@ -772,7 +762,7 @@ mod tests {
             for s in [BODY_LONG, BODY_DOJI, SHADOW_SHORT, SHADOW_LONG, NEAR] {
                 let r: Vec<f64> = (0..n).map(|i| range_at(s.range, &o, &h, &l, &c, i)).collect();
                 let ws = crate::raw::codec_test_support::workspace();
-            let mut mem = CandleMem::new(&ws, 0);
+            let mut mem = CandleMem::new(&ws);
                 let series = candle_average_series(s, &o, &h, &l, &c, 0, &mut mem).unwrap();
                 for (i, v) in series.iter().enumerate() {
                     if i < s.avg_period {
@@ -791,7 +781,7 @@ mod tests {
                     for start in [7, 13, 20] {
                         let tail = |x: &[f64]| x[start..].to_vec();
                         let ws = crate::raw::codec_test_support::workspace();
-            let mut mem = CandleMem::new(&ws, 0);
+            let mut mem = CandleMem::new(&ws);
                         let part = candle_average_series(s, &tail(&o), &tail(&h), &tail(&l), &tail(&c), start, &mut mem).unwrap();
                         let settled = start + 2 * s.avg_period.max(1) + 1;
                         assert_eq!(bits(&part[settled - start..]), bits(&series[settled..]), "start {start}");
@@ -810,7 +800,7 @@ mod tests {
         let [o, h, l, c] = ohlc(80);
         let run = |o: &[f64], h: &[f64], l: &[f64], c: &[f64]| {
             let ws = crate::raw::codec_test_support::workspace();
-            let mut mem = CandleMem::new(&ws, 0);
+            let mut mem = CandleMem::new(&ws);
             [
                 admit_candles(each_bar_avg([BODY_DOJI], 10, o, h, l, c, 0, Vec::with_capacity(c.len()), &mut mem, |i, a| realbody(o, c, i) - a[0]).unwrap(), o, h, l, c, 10),
                 admit_candles(each_bar_avg2([BODY_LONG, SHADOW_SHORT], 11, o, h, l, c, 0, Vec::with_capacity(c.len()), &mut mem, |_, a, b| a[0] + b[1]).unwrap(), o, h, l, c, 11),

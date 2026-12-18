@@ -1,5 +1,5 @@
-use volas::time::{AggSpec, CombineOp, Cumulator, FoldOutcome, FormingBar};
-use volas::{Column, DataFrame, Index, IndexKind, MemoryBudget, ReductionOptions, Tz};
+use volas::time::{AggSpec, Cumulator, FoldOutcome, FormingBar};
+use volas::{Column, CombineOp, DataFrame, Index, IndexKind, MemoryBudget, ReductionOptions, Tz};
 
 #[test]
 fn rejected_append_cannot_publish_an_extended_index() {

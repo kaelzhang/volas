@@ -1,90 +1,113 @@
 //! Classify raw CSV tokens and retain the parsed values of the winning dtype.
 
-use std::collections::HashSet;
 use std::io::Write;
 
-use volas_core::numeric::i64_to_f64_exact;
-use volas_core::{
-    explicit_infinity, Column, FloatNaNMode, Result, StrBuffer, StrBufferBuilder, Validity,
-    BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
+use volas_core::materialization::{
+    capacity_overflow, AdmittedHashSet, AdmittedVec, AdmittedWorkspace, AllocationOwner,
 };
+use volas_core::numeric::i64_to_f64_exact;
+use volas_core::{explicit_infinity, Buffer, Column, FloatNaNMode, Result, StrBuffer, Validity};
 
-use crate::records::{vec_bytes, Live};
+/// Budget-admitted missing-value vocabulary (both hash table and string heap storage).
+pub(super) struct NaVocabulary {
+    tokens: AdmittedHashSet<String>,
+    _owners: AdmittedVec<AllocationOwner>,
+}
+
+impl NaVocabulary {
+    pub(super) fn new(
+        tokens: AdmittedHashSet<String>,
+        owners: AdmittedVec<AllocationOwner>,
+    ) -> Self {
+        Self {
+            tokens,
+            _owners: owners,
+        }
+    }
+
+    pub(super) fn contains(&self, cell: &str) -> bool {
+        self.tokens.contains(cell)
+    }
+}
 
 enum Candidate {
     Pending,
-    Int { values: Result<Vec<i64>>, float_exact: bool },
-    Float(Result<Vec<f64>>),
-    Bool(Result<Vec<bool>>),
+    Int {
+        values: Result<AdmittedVec<i64>>,
+        float_exact: bool,
+    },
+    Float(Result<AdmittedVec<f64>>),
+    Bool(Result<AdmittedVec<bool>>),
     Text,
 }
 
 impl Candidate {
-    fn push_missing(&mut self) {
+    fn push_missing(&mut self, ws: &AdmittedWorkspace) {
         match self {
-            Self::Int { values, .. } => push_parsed(values, 0),
-            Self::Float(values) => push_parsed(values, 0.0),
-            Self::Bool(values) => push_parsed(values, false),
+            Self::Int { values, .. } => push_parsed(values, 0, ws),
+            Self::Float(values) => push_parsed(values, 0.0, ws),
+            Self::Bool(values) => push_parsed(values, false, ws),
             Self::Pending | Self::Text => {}
         }
     }
 }
 
 fn candidate_values<T: Copy>(
-    live: &mut Live, n: usize, leading_missing: usize, missing: T, role: &'static str,
-) -> Result<Vec<T>> {
-    let mut values = live.vec(n, role)?;
-    values.resize(leading_missing, missing);
+    ws: &AdmittedWorkspace,
+    n: usize,
+    leading_missing: usize,
+    missing: T,
+    role: &'static str,
+) -> Result<AdmittedVec<T>> {
+    let role_ws = ws.with_role(role);
+    let mut values = role_ws.vec(n)?;
+    for _ in 0..leading_missing {
+        values.try_push(missing, &role_ws)?;
+    }
     Ok(values)
 }
 
-fn push_parsed<T>(values: &mut Result<Vec<T>>, value: T) {
-    if let Ok(values) = values {
-        values.push(value);
+fn push_parsed<T>(values: &mut Result<AdmittedVec<T>>, value: T, ws: &AdmittedWorkspace) {
+    if let Ok(vec) = values {
+        if let Err(err) = vec.try_push(value, ws) {
+            *values = Err(err);
+        }
     }
 }
 
-fn discard<T>(values: Result<Vec<T>>, live: &mut Live) -> Result<Candidate> {
-    if let Ok(values) = values {
-        let bytes = vec_bytes(&values);
-        drop(values);
-        live.release(bytes)?;
-    }
-    Ok(Candidate::Text)
-}
-
-fn promote_integers(mut values: Vec<i64>, cells: &StrBuffer, na: &HashSet<String>) -> Vec<f64> {
-    for (i, word) in values.iter_mut().enumerate() {
-        let value = if *word != 0 {
-            *word as f64
+fn promote_integers(
+    values: AdmittedVec<i64>,
+    cells: &StrBuffer,
+    na: &NaVocabulary,
+    ws: &AdmittedWorkspace,
+) -> Result<AdmittedVec<f64>> {
+    let count = values.len();
+    let capacity = values.capacity();
+    drop(values);
+    let float_ws = ws.with_role("CSV float values");
+    let mut out = float_ws.vec::<f64>(capacity)?;
+    for i in 0..count {
+        let cell = cells.get(i);
+        let value = if token_is_missing(cell, na) {
+            0.0
         } else {
-            let cell = cells.get(i);
-            if token_is_missing(cell, na) {
-                0.0
-            } else if cell.trim_start().starts_with('-') {
-                -0.0
-            } else {
-                0.0
-            }
+            parse_float(cell.trim()).expect("prefix integer parses as float64")
         };
-        *word = value.to_bits() as i64;
+        out.try_push(value, &float_ws)?;
     }
-    const {
-        assert!(size_of::<i64>() == size_of::<f64>());
-        assert!(align_of::<i64>() == align_of::<f64>());
-    }
-    let (ptr, len, capacity) = values.into_raw_parts();
-    // SAFETY: each initialized word holds f64 bits. The equal size and alignment
-    // preserve the allocation layout, and the new vector takes sole ownership.
-    unsafe { Vec::from_raw_parts(ptr.cast::<f64>(), len, capacity) }
+    Ok(out)
 }
 
 /// Match a decoded field before trimming it for numeric, boolean or date parsing.
-pub(super) fn token_is_missing(cell: &str, na: &HashSet<String>) -> bool {
+pub(super) fn token_is_missing(cell: &str, na: &NaVocabulary) -> bool {
     cell.is_empty() || na.contains(cell)
 }
 
-fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> Result<(Candidate, bool, usize)> {
+fn classify(
+    cells: &StrBuffer,
+    na: &NaVocabulary,
+    ws: &AdmittedWorkspace,
+) -> (Candidate, bool, usize) {
     let n = cells.len();
     let mut candidate = Candidate::Pending;
     let mut missing = false;
@@ -94,7 +117,7 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> Result<
         if token_is_missing(cell, na) {
             missing = true;
             dropped_bytes += cell.len();
-            candidate.push_missing();
+            candidate.push_missing(ws);
             continue;
         }
         let token = cell.trim();
@@ -104,22 +127,27 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> Result<
                 if let Some(value) = parse_integer(token) {
                     let mut values = match candidate {
                         Candidate::Int { values, .. } => values,
-                        _ => candidate_values(live, n, i, 0, "CSV integer values"),
+                        _ => candidate_values(ws, n, i, 0, "CSV integer values"),
                     };
-                    push_parsed(&mut values, value);
-                    Candidate::Int { values, float_exact: prefix_exact && i64_to_f64_exact(value).is_some() }
+                    push_parsed(&mut values, value, &ws.with_role("CSV integer values"));
+                    Candidate::Int {
+                        values,
+                        float_exact: prefix_exact && i64_to_f64_exact(value).is_some(),
+                    }
                 } else if let Some(value) = prefix_exact.then(|| parse_float(token)).flatten() {
                     let mut values = match candidate {
-                        Candidate::Int { values, .. } => values.map(|values| promote_integers(values, cells, na)),
-                        _ => candidate_values(live, n, i, 0.0, "CSV float values"),
+                        Candidate::Int { values, .. } => {
+                            values.and_then(|v| promote_integers(v, cells, na, ws))
+                        }
+                        _ => candidate_values(ws, n, i, 0.0, "CSV float values"),
                     };
-                    push_parsed(&mut values, value);
+                    push_parsed(&mut values, value, &ws.with_role("CSV float values"));
                     Candidate::Float(values)
-                } else if let Candidate::Int { values, .. } = candidate {
-                    discard(values, live)?
+                } else if let Candidate::Int { .. } = candidate {
+                    Candidate::Text
                 } else if let Some(value) = boolean_token(token) {
-                    let mut values = candidate_values(live, n, i, false, "CSV boolean values");
-                    push_parsed(&mut values, value);
+                    let mut values = candidate_values(ws, n, i, false, "CSV boolean values");
+                    push_parsed(&mut values, value, &ws.with_role("CSV boolean values"));
                     Candidate::Bool(values)
                 } else {
                     Candidate::Text
@@ -127,22 +155,22 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> Result<
             }
             Candidate::Float(mut values) => match parse_float(token) {
                 Some(value) => {
-                    push_parsed(&mut values, value);
+                    push_parsed(&mut values, value, &ws.with_role("CSV float values"));
                     Candidate::Float(values)
                 }
-                None => discard(values, live)?,
+                None => Candidate::Text,
             },
             Candidate::Bool(mut values) => match boolean_token(token) {
                 Some(value) => {
-                    push_parsed(&mut values, value);
+                    push_parsed(&mut values, value, &ws.with_role("CSV boolean values"));
                     Candidate::Bool(values)
                 }
-                None => discard(values, live)?,
+                None => Candidate::Text,
             },
             Candidate::Text => Candidate::Text,
         };
     }
-    Ok((candidate, missing, dropped_bytes))
+    (candidate, missing, dropped_bytes)
 }
 
 fn boolean_token(t: &str) -> Option<bool> {
@@ -187,22 +215,52 @@ pub(super) fn parse_float(t: &str) -> Option<f64> {
     (&exact[..len] == magnitude.as_bytes()).then_some(x)
 }
 
-fn token_validity(cells: &StrBuffer, na: &HashSet<String>, missing: bool, live: &mut Live) -> Result<Validity> {
-    input_validity(cells.len(), missing, live, cells.iter().map(|cell| !token_is_missing(cell, na)))
+fn token_validity(
+    cells: &StrBuffer,
+    na: &NaVocabulary,
+    missing: bool,
+    ws: &AdmittedWorkspace,
+) -> Result<Validity> {
+    input_validity(
+        cells.len(),
+        missing,
+        ws,
+        cells.iter().map(|cell| !token_is_missing(cell, na)),
+    )
 }
 
-pub(super) fn input_validity(n: usize, missing: bool, live: &mut Live, bits: impl Iterator<Item = bool>) -> Result<Validity> {
+pub(super) fn input_validity(
+    n: usize,
+    missing: bool,
+    ws: &AdmittedWorkspace,
+    bits: impl Iterator<Item = bool>,
+) -> Result<Validity> {
     if !missing {
         return Ok(Validity::dense());
     }
-    let bytes =
-        n.div_ceil(64) as u128 * size_of::<u64>() as u128 + BUFFER_OWNER_BYTES + VALIDITY_OWNER_BYTES;
-    live.retain(n, bytes, "CSV validity")?;
-    Validity::from_valid_iter(n, bits)
+    let word_count = n.div_ceil(64);
+    let validity_ws = ws.with_role("CSV validity");
+    let mut words = validity_ws.vec::<u64>(word_count)?;
+    for _ in 0..word_count {
+        words.try_push(0, &validity_ws)?;
+    }
+    let slice = words.as_mut_slice();
+    for (i, is_valid) in bits.enumerate() {
+        if i >= n {
+            break;
+        }
+        if is_valid {
+            slice[i / 64] |= 1u64 << (i % 64);
+        }
+    }
+    Validity::from_admitted_words(words, n, &validity_ws)
 }
 
 pub(super) fn infer_column_in_budget(
-    cells: StrBuffer, na: &HashSet<String>, mode: FloatNaNMode, live: &mut Live, raw_bytes: u128,
+    cells: StrBuffer,
+    na: &NaVocabulary,
+    mode: FloatNaNMode,
+    ws: &AdmittedWorkspace,
 ) -> Result<Column> {
     let n = cells.len();
     if n == 0 {
@@ -210,52 +268,68 @@ pub(super) fn infer_column_in_budget(
     }
     // A refused candidate retains its error while classification continues.
     // Text can still use the original buffer within the same budget.
-    let (candidate, missing, dropped_bytes) = classify(&cells, na, live)?;
-    let column = match candidate {
+    let (candidate, missing, dropped_bytes) = classify(&cells, na, ws);
+    match candidate {
         Candidate::Int { values, .. } => {
             let values = values?;
-            let valid = token_validity(&cells, na, missing, live)?;
-            live.retain(1, BUFFER_OWNER_BYTES, "CSV integer buffer owner")?;
-            Column::i64_with(values, valid)?
+            let valid = token_validity(&cells, na, missing, ws)?;
+            let buf = Buffer::from_admitted(values, &ws.with_role("CSV integer values"))?;
+            Column::from_i64_buffer(buf, valid)
         }
         Candidate::Float(values) => {
             let values = values?;
-            let present = || cells.iter().zip(&values).map(|(cell, &x)| {
-                !token_is_missing(cell, na) && !mode.is_na(x)
-            });
-            let needs_mask = missing || (mode == FloatNaNMode::AsNA && present().any(|valid| !valid));
-            let valid = input_validity(n, needs_mask, live, present())?;
-            live.retain(1, BUFFER_OWNER_BYTES, "CSV float buffer owner")?;
-            Column::f64_with(values, valid)?
+            let present = || {
+                cells
+                    .iter()
+                    .zip(values.as_slice())
+                    .map(|(cell, &x)| !token_is_missing(cell, na) && !mode.is_na(x))
+            };
+            let needs_mask =
+                missing || (mode == FloatNaNMode::AsNA && present().any(|valid| !valid));
+            let valid = input_validity(n, needs_mask, ws, present())?;
+            let buf = Buffer::from_admitted(values, &ws.with_role("CSV float values"))?;
+            Column::from_f64_buffer(buf, valid)
         }
         Candidate::Pending => {
-            let valid = token_validity(&cells, na, missing, live)?;
-            let values = candidate_values(live, n, n, 0.0, "CSV float values")?;
-            live.retain(1, BUFFER_OWNER_BYTES, "CSV float buffer owner")?;
-            Column::f64_with(values, valid)?
+            let valid = token_validity(&cells, na, missing, ws)?;
+            let values = candidate_values(ws, n, n, 0.0, "CSV float values")?;
+            let buf = Buffer::from_admitted(values, &ws.with_role("CSV float values"))?;
+            Column::from_f64_buffer(buf, valid)
         }
         Candidate::Bool(values) => {
             let values = values?;
-            let valid = token_validity(&cells, na, missing, live)?;
-            live.retain(1, BUFFER_OWNER_BYTES, "CSV boolean buffer owner")?;
-            Column::bool_with(values, valid)?
+            let valid = token_validity(&cells, na, missing, ws)?;
+            let buf = Buffer::from_admitted(values, &ws.with_role("CSV boolean values"))?;
+            Column::from_bool_buffer(buf, valid)
         }
         Candidate::Text => {
-            let valid = token_validity(&cells, na, missing, live)?;
+            let valid = token_validity(&cells, na, missing, ws)?;
             if dropped_bytes == 0 {
                 return Column::from_str_buffer(cells, valid);
             }
             let payload = cells.buffers().1.len() - dropped_bytes;
-            let bytes = (n as u128 + 1) * size_of::<i64>() as u128 + payload as u128 + 2 * BUFFER_OWNER_BYTES;
-            live.retain(n, bytes, "CSV rewritten text")?;
-            let mut rewritten = StrBufferBuilder::try_with_capacities(n, payload)?;
+            let offset_ws = ws.with_role("CSV rewritten offsets");
+            let data_ws = ws.with_role("CSV rewritten text");
+            let offsets_len = n
+                .checked_add(1)
+                .ok_or_else(|| capacity_overflow("CSV rewritten offsets"))?;
+            let mut offsets = offset_ws.vec::<i64>(offsets_len)?;
+            offsets.try_push(0, &offset_ws)?;
+            let mut data = data_ws.vec::<u8>(payload)?;
             for (i, cell) in cells.iter().enumerate() {
-                rewritten.push(if valid.is_valid(i) { cell } else { "" });
+                if valid.is_valid(i) {
+                    data.try_extend_from_slice(cell.as_bytes(), &data_ws)?;
+                }
+                let offset = i64::try_from(data.len())
+                    .map_err(|_| capacity_overflow("CSV rewritten offsets"))?;
+                offsets.try_push(offset, &offset_ws)?;
             }
-            Column::from_str_buffer(rewritten.finish(), valid)?
+            let str_buf = StrBuffer::try_from_buffers(
+                Buffer::from_admitted(offsets, &offset_ws)?,
+                Buffer::from_admitted(data, &data_ws)?,
+                &valid,
+            )?;
+            Column::from_str_buffer(str_buf, valid)
         }
-    };
-    drop(cells);
-    live.release(raw_bytes)?;
-    Ok(column)
+    }
 }

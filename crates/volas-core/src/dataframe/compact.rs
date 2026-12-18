@@ -27,13 +27,18 @@ impl DataFrame {
             return self.try_clone_in_budget(budget);
         }
         let spare = if mode == SliceMode::LiveAppend { kept } else { 0 };
-        let directory = (self.width() as u128).saturating_mul(size_of::<Column>() as u128);
-        let col_index_bytes = self.slice_footprint(start, end, spare, false);
-        budget.check_transient(kept, col_index_bytes.saturating_add(directory), "frame slice bytes")?;
 
         let use_float_slab = mode == SliceMode::ReadOnly && kept > 0 && self.width() > 1
             && self.columns.iter().all(|c| c.dtype() == DType::F64 && !c.has_missing());
         let mut scope = budget.scope();
+        let slice_bytes = self
+            .columns
+            .iter()
+            .fold(0u128, |acc, col| acc.saturating_add(col.slice_with_spare_bytes(start, end, spare)))
+            .saturating_add(self.index.slice_bytes(start, end));
+        if slice_bytes > 0 {
+            scope.admit_peak_and_commit(kept, slice_bytes, 0, "frame slice bytes")?;
+        }
         let workspace = scope.workspace("frame slice columns");
         let mut columns = workspace.vec(self.width())?;
         if use_float_slab {
@@ -87,7 +92,21 @@ impl DataFrame {
         reserve_live_bitmap: impl Fn(usize) -> bool,
         scope: &mut crate::BudgetScope<'_>,
     ) -> Result<(crate::Index, CompactReplacements)> {
-        crate::bounds::check_range(start, end, self.height, "compact slice")?;
+        let kept = crate::bounds::check_range(start, end, self.height, "compact slice")?;
+        let preflight_bytes = self
+            .columns
+            .iter()
+            .enumerate()
+            .fold(self.index.slice_bytes(start, end), |acc, (pos, column)| {
+                if can_reuse(pos) && column.can_compact_in_place(start, end, spare) {
+                    acc
+                } else {
+                    acc.saturating_add(column.slice_with_spare_bytes(start, end, spare))
+                }
+            });
+        if preflight_bytes > 0 {
+            scope.admit_peak_and_commit(kept, preflight_bytes, 0, "compact slice")?;
+        }
         let index = self.index.try_slice_in(start, end, scope)?;
         let mut replacements = CompactReplacements::new();
         for (pos, column) in self.columns.iter().enumerate() {
@@ -178,7 +197,8 @@ impl CompactReplacements {
             }
             Self::Inline { len, items } => {
                 let mut vec = Vec::new();
-                crate::reserve_row_storage(*len + 1, "compacted columns", |n| vec.try_reserve(n))?;
+                vec.try_reserve(*len + 1)
+                    .map_err(|_| crate::materialization::reservation_error(*len + 1, "compacted columns"))?;
                 for slot in items.iter_mut().take(*len) {
                     if let Some(item) = slot.take() {
                         vec.push(item);
@@ -189,7 +209,8 @@ impl CompactReplacements {
                 Ok(())
             }
             Self::Heap(vec) => {
-                crate::reserve_row_storage(1, "compacted columns", |n| vec.try_reserve(n))?;
+                vec.try_reserve(1)
+                    .map_err(|_| crate::materialization::reservation_error(1, "compacted columns"))?;
                 vec.push((pos, col));
                 Ok(())
             }

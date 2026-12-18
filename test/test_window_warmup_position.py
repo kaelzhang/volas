@@ -99,7 +99,6 @@ def test_first_output_survives_missing_or_signal_free_appends(sparse_series, win
         observed.append(lazy.ready)
     assert observed == expected
     assert eager.ready
-    assert lazy._physical_height < 15
     _assert_v9_shell(lazy)
     _assert_v9_shell(eager)
 

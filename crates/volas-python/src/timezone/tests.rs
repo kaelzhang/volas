@@ -10,6 +10,7 @@ fn concurrent_first_use_returns_the_stored_arc() {
     const KEY: &str = "America/New_York";
     crate::entry_budget::initialize();
     let controller = Python::attach(|py| {
+        crate::ensure_test_volas_rs(py).unwrap();
         let source = CString::new(r#"
 import threading
 from volas import _timezone
@@ -65,6 +66,7 @@ _timezone._resolve = resolve
 fn non_canonical_case_aliases_do_not_grow_cache() {
     crate::entry_budget::initialize();
     Python::attach(|py| {
+        crate::ensure_test_volas_rs(py).unwrap();
         let before = CACHE.get_or_init(Mutex::default).lock_py_attached(py)
             .unwrap_or_else(|error| error.into_inner()).len();
         for alias in ["america/new_york", "AMERICA/NEW_YORK", "America/new_york", "utc"] {

@@ -1,6 +1,6 @@
 //! Shared source extraction for Series and frame membership.
 
-use numpy::{PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyFrozenSet, PyInt, PyList, PyModule, PyRange, PySet, PyString};
 use volas_core::{
@@ -144,7 +144,7 @@ fn source<'py>(values: &Bound<'py, PyAny>) -> PyResult<Source<'py>> {
                 }
                 return Ok(Source::Arrow(exported));
             }
-            if crate::array_like::is_uint64_dtype(&dtype)? {
+            if is_uint64_dtype(&dtype)? {
                 return Ok(items(crate::pandas::pandas_array(values)?, false, FloatNaNMode::AsNA));
             }
             if dtype.cast::<numpy::PyArrayDescr>().is_ok_and(|descr| NumpyKind::of_dtype(descr) == NumpyKind::Object) {
@@ -159,13 +159,13 @@ fn source<'py>(values: &Bound<'py, PyAny>) -> PyResult<Source<'py>> {
     if values.hasattr("__arrow_c_array__")? || crate::arrow::chunked_array_module(values)?.is_some() {
         return Ok(Source::Arrow(values.clone()));
     }
-    let rank = crate::array_like::rank(values)?;
+    let rank = crate::array_detect::rank(values)?;
     if rank.is_some_and(|rank| rank != 1) {
         return Err(isin_values_type_error(values));
     }
     if let Ok(array) = values.cast::<PyUntypedArray>() {
         let dtype = array.dtype();
-        if crate::array_like::is_uint64_dtype(dtype.as_any())? {
+        if is_uint64_dtype(dtype.as_any())? {
             return Ok(items(values.clone(), false, preserve));
         }
         if NumpyKind::of_dtype(&dtype) == NumpyKind::Object {
@@ -174,7 +174,7 @@ fn source<'py>(values: &Bound<'py, PyAny>) -> PyResult<Source<'py>> {
         return Ok(Source::Column);
     }
     if values.is_instance_of::<PyRange>()
-        || values.getattr_opt("dtype")?.as_ref().map(crate::array_like::is_uint64_dtype).transpose()?.unwrap_or(false)
+        || values.getattr_opt("dtype")?.as_ref().map(is_uint64_dtype).transpose()?.unwrap_or(false)
     {
         return Ok(items(values.clone(), false, preserve));
     }
@@ -184,6 +184,27 @@ fn source<'py>(values: &Bound<'py, PyAny>) -> PyResult<Source<'py>> {
         Some(_) => Ok(Source::Column),
         None => Err(isin_values_type_error(values)),
     }
+}
+
+/// Whether a declared dtype holds unsigned 64-bit integers, including pandas
+/// nullable integers and Arrow dictionary values.
+fn is_uint64_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if let Ok(descr) = dtype.cast::<numpy::PyArrayDescr>() {
+        return Ok(NumpyKind::of_dtype(descr) == NumpyKind::Unsigned && descr.itemsize() == 8);
+    }
+    if crate::array_like::dtype_attr_kind(dtype)? == Some(NumpyKind::Unsigned) {
+        if let Some(itemsize) = dtype.getattr_opt("itemsize")? {
+            if itemsize.cast::<pyo3::types::PyInt>().is_ok_and(|n| {
+                matches!(crate::array_like::py_int_range(n), crate::array_like::PyIntRange::Exact(8))
+            }) {
+                return Ok(true);
+            }
+        }
+    }
+    if let Some(pa_dt) = dtype.getattr_opt("pyarrow_dtype")? {
+        return Ok(crate::arrow::arrow_probe_schema(&pa_dt)?.is_some_and(volas_arrow::ColumnSchema::is_uint64));
+    }
+    Ok(false)
 }
 
 fn preflight_text_bytes<'py>(
@@ -261,7 +282,10 @@ fn wide_integer(value: &Bound<'_, PyInt>, workspace: &volas_core::materializatio
     let abs = ty.getattr("__abs__")?.call1((value,))?;
     let bytes = ty.getattr("to_bytes")?.call1((abs, len, "little"))?;
     let bytes = bytes.cast::<PyBytes>()?.as_bytes();
-    let mut magnitude = volas_core::reserve_rows(len, VALUES).map_err(pyerr)?;
+    let mut magnitude = Vec::new();
+    magnitude
+        .try_reserve_exact(len)
+        .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, VALUES)))?;
     magnitude.extend_from_slice(bytes);
     Ok(Probe::Integer { negative, magnitude, _credit: credit })
 }

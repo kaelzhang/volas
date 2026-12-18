@@ -4,9 +4,10 @@ use std::ops::Range;
 
 use volas_compute::resume::{HistoryNeed, IndicatorStep};
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, MemoryBudget, Result, VolasError};
+use volas_core::{Column, MemoryBudget, VolasError};
 
 use crate::exec::operands::Operands;
+use crate::exec::ExecResult;
 use crate::live::state_buffer::CarriedState;
 use crate::operands::Frame;
 use crate::types::{Ast, Continuation};
@@ -24,7 +25,7 @@ fn all_commands_have_codec(node: &crate::types::BoundNode, options: IndicatorOpt
     use crate::types::Node;
     match node {
         Node::Data(_) | Node::Scalar(_) => true,
-        Node::Name(_) => super::as_command(node).is_none_or(|cmd| {
+        Node::Name(_) => crate::bind::as_command(node).is_none_or(|cmd| {
             super::recurrence::typed_codec(&super::bound(&cmd), options)
                 .is_ok_and(|codec| codec.is_some())
         }),
@@ -80,7 +81,7 @@ pub(crate) fn capture_directive(
     marks: &[usize],
     initial: Option<&CarriedState>,
     budget: &mut MemoryBudget,
-) -> Result<CapturedDirective> {
+) -> ExecResult<CapturedDirective> {
     frame.check_computed_positions()?;
     crate::exec::validate_clocks(frame.data(), frame.options(), node.node())?;
 
@@ -138,7 +139,7 @@ pub(crate) fn capture_directive(
                 None => None,
                 Some(CarriedState::Single(s)) => Some(s),
                 Some(CarriedState::Chain(_)) => {
-                    return Err(VolasError::Value("initial state kind mismatch".into()));
+                    return Err(VolasError::Value("initial state kind mismatch".into()).into());
                 }
             };
             let ops = Operands::new(frame, &cmd.series);
@@ -185,7 +186,7 @@ pub(crate) fn capture_directive(
                 None => None,
                 Some(CarriedState::Chain(c)) => Some(c),
                 Some(CarriedState::Single(_)) => {
-                    return Err(VolasError::Value("initial state kind mismatch".into()));
+                    return Err(VolasError::Value("initial state kind mismatch".into()).into());
                 }
             };
             let (values, end_chain, raw_marks) =
@@ -230,28 +231,29 @@ pub(crate) fn step_directive(
     state: &mut CarriedState,
     row: usize,
     budget: &mut MemoryBudget,
-) -> Result<IndicatorStep> {
+) -> ExecResult<IndicatorStep> {
     match (node.continuation(), state) {
         (Continuation::Own(cmd), CarriedState::Single(inner)) => {
             let ops = Operands::new(frame, &cmd.series);
-            super::recurrence::step_command(&ops, &super::bound(cmd), inner, row, budget)?
-                .ok_or_else(|| VolasError::Value("indicator lacks codec".into()))
+            Ok(super::recurrence::step_command(&ops, &super::bound(cmd), inner, row, budget)?
+                .ok_or_else(|| VolasError::Value("indicator lacks codec".into()))?)
         }
         (Continuation::Chain(_), CarriedState::Chain(inner)) => {
             super::chain::step_chain(frame, node, inner, row, budget)
         }
-        _ => Err(VolasError::Value("carried state kind does not match directive".into())),
+        _ => Err(VolasError::Value("carried state kind does not match directive".into()).into()),
     }
 }
 
 /// Query Compute's required history for `node` at absolute `row` with optional `state`.
+/// Both single-command and chained directives delegate to [`IndicatorCodec::required_history`].
 pub(crate) fn required_history(
     frame: Frame<'_>,
     node: &Ast,
     row: usize,
     state: Option<&CarriedState>,
     budget: &mut MemoryBudget,
-) -> Result<Option<HistoryNeed>> {
+) -> ExecResult<Option<HistoryNeed>> {
     match (node.continuation(), state) {
         (Continuation::Own(cmd), None) => {
             let ops = Operands::new(frame, &cmd.series);
@@ -267,6 +269,12 @@ pub(crate) fn required_history(
                 budget,
             )
         }
+        (Continuation::Chain(_), None) => {
+            super::chain::required_history_chain(frame, node, row, None, budget)
+        }
+        (Continuation::Chain(_), Some(CarriedState::Chain(inner))) => {
+            super::chain::required_history_chain(frame, node, row, Some(inner), budget)
+        }
         _ => Ok(None),
     }
 }
@@ -278,7 +286,7 @@ pub(crate) fn retain_mavp_prefix(
     state: &mut CarriedState,
     keep_from: usize,
     budget: &mut MemoryBudget,
-) -> Result<()> {
+) -> ExecResult<()> {
     if !state.has_mavp_covered() {
         return Ok(());
     }

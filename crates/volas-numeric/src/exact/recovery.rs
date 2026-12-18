@@ -1,7 +1,5 @@
 //! Heap-backed exact recovery and its live spill charge.
 
-#[cfg(any(test, volas_test_work))]
-use super::work;
 use super::ExactExpansion;
 use crate::partials::{Charge, try_box};
 use crate::wide::Wide;
@@ -47,8 +45,6 @@ impl<'a> ExactExpansion<'a> {
     ) -> Result<f64, SpillExhausted> {
         let mut sum = Self::with_budget(budget);
         for value in rows {
-            #[cfg(any(test, volas_test_work))]
-            work::count_work(1);
             sum.try_add_wide_product(Wide::of(1.0), Wide::of(value))?;
         }
         sum.try_divided_by(Wide::of(divisor))
@@ -61,7 +57,7 @@ fn native_overflow_box_stays_charged_until_drop() {
     let mut measured = ExactExpansion::with_budget(&probe);
     measured.try_add(f64::MAX).unwrap();
     measured.try_add(f64::MAX).unwrap();
-    let box_bytes = probe.live_bytes();
+    let box_bytes = probe.report().live_bytes;
     assert!(box_bytes > 0);
     drop(measured);
     let (budget, account) = crate::partials::spill_account::allowance(box_bytes - 1);
@@ -72,12 +68,12 @@ fn native_overflow_box_stays_charged_until_drop() {
         sum.try_csum_words().unwrap().0.to_bits(),
         f64::MAX.to_bits()
     );
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 
     account.set_cap(box_bytes);
     sum.try_add(f64::MAX).unwrap();
-    assert_eq!(budget.live_bytes(), box_bytes);
-    assert_eq!(budget.peak_bytes(), box_bytes);
+    assert_eq!(budget.report().live_bytes, box_bytes);
+    assert_eq!(budget.report().peak_bytes, box_bytes);
     drop(sum);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.report().live_bytes, 0);
 }

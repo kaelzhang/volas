@@ -10,7 +10,7 @@
 
 use numpy::{PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString, PyType};
+use pyo3::types::{PyDict, PyType};
 use volas_core::{Column, DType, FloatNaNMode, MemoryBudget};
 
 use crate::array_like::{Materializes, NumpyKind};
@@ -123,35 +123,6 @@ impl<'py> PandasColumnPlan<'py> {
         Self::inspect(&PandasInspectCtx::new(&pd)?, obj, is_index, mode, budget).map(Some)
     }
 
-    /// A Python-backed nullable string array returns an existing scalar through
-    /// indexing. Count it without asking for its private buffer or building an array.
-    pub(crate) fn read_text_price(&mut self) -> PyResult<()> {
-        let PandasRead::DirectText { array_type } = &self.read else {
-            return Ok(());
-        };
-        let array = pandas_array(&self.obj)?;
-        if !array.get_type().is(array_type) {
-            return Ok(());
-        }
-        let rows = self.contract.rows();
-        if array.len()? != rows {
-            return Ok(());
-        }
-        let mut utf8 = crate::sequence::Utf8Counter::default();
-        let mut payload = 0u128;
-        let mut missing = false;
-        for row in 0..rows {
-            let cell = array.get_item(row)?;
-            if let Ok(text) = cell.cast::<PyString>() {
-                payload = payload.saturating_add(utf8.count(text)? as u128);
-            } else {
-                missing = true;
-            }
-        }
-        self.contract.price_text_column(crate::sequence::str_column_bytes(rows, payload, missing));
-        Ok(())
-    }
-
     fn inspect(
         ctx: &PandasInspectCtx<'py>, obj: &Bound<'py, PyAny>, is_index: bool, mode: Option<FloatNaNMode>,
         budget: &MemoryBudget,
@@ -240,7 +211,7 @@ impl<'py> PandasColumnPlan<'py> {
                     other => fixed_bytes(other, len, false),
                 })
             };
-            budget.check_transient(len, declared_min, "column values").map_err(pyerr)?;
+            let _ = budget.workspace("column values").reserve(len, declared_min).map_err(pyerr)?;
             let values = pandas_array(obj)?.call_method0("__arrow_array__")?;
             let actual_type = values.getattr("type")?;
             let changed_dtype = match arrow_type {
@@ -471,15 +442,26 @@ impl ColumnPlan for PandasColumnPlan<'_> {
         let budget = &self.contract.budget();
         match &self.read {
             PandasRead::Arrow { .. } | PandasRead::Datetime | PandasRead::ToNumpy => {
-                volas_core::admit_bytes(budget.rows, budget.peak, "NumPy values").map_err(pyerr)
+                let _ = MemoryBudget::host_default()
+                    .workspace("NumPy values")
+                    .reserve(budget.rows, budget.peak)
+                    .map_err(pyerr)?;
+                Ok(())
             }
             PandasRead::DirectMasked { .. } | PandasRead::DirectText { .. } | PandasRead::Categorical { .. } | PandasRead::SparseMissing { .. } => {
-                volas_core::admit_bytes(budget.rows, budget.peak, "column values").map_err(pyerr)
+                let _ = MemoryBudget::host_default()
+                    .workspace("column values")
+                    .reserve(budget.rows, budget.peak)
+                    .map_err(pyerr)?;
+                Ok(())
             }
             PandasRead::PublicList { declared, .. } | PandasRead::ObjectList { declared, .. } => {
                 admit_cells(*declared, LIST_SLOT, "column values")?;
                 if let Some(n) = *declared {
-                    volas_core::admit_bytes(n, budget.peak, "column values").map_err(pyerr)?;
+                    let _ = MemoryBudget::host_default()
+                        .workspace("column values")
+                        .reserve(n, budget.peak)
+                        .map_err(pyerr)?;
                 }
                 Ok(())
             }
@@ -506,7 +488,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
         if !matches!(self.read, PandasRead::DirectMasked { .. }) {
             self.admit_single()?;
             let plan = self.contract.budget();
-            budget.check_transient(plan.rows, plan.peak, self.contract.source()).map_err(pyerr)?;
+            let _ = budget.workspace(self.contract.source()).reserve(plan.rows, plan.peak).map_err(pyerr)?;
         }
         let contract = self.contract.within(budget).with_column_name(column_name);
         let planned = Some(&contract);
@@ -593,7 +575,11 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 if values.ndim() != 1 || values.len() != count || indices.len() != count {
                     return Err(crate::errors::val_err("sparse values and indices have different lengths"));
                 }
-                let mut positions = volas_core::repeat_rows(None, rows, "sparse positions").map_err(pyerr)?;
+                let mut positions: Vec<Option<usize>> = Vec::new();
+                positions
+                    .try_reserve_exact(rows)
+                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "sparse positions")))?;
+                positions.resize(rows, None);
                 let mut place = |at: usize, row: i32| -> PyResult<()> {
                     let row = usize::try_from(row).ok().and_then(|row| positions.get_mut(row))
                         .ok_or_else(|| crate::errors::val_err("sparse index is outside the column"))?;
@@ -644,7 +630,10 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 let cells = cells.cast::<numpy::PyArray1<Py<PyAny>>>()?;
                 let py = self.obj.py();
                 let sentinel = crate::array_like::NaSentinel::from_attr(&self.dtype, "na_value")?;
-                let mut cells_vec = volas_core::reserve_rows(contract.rows(), "pandas string cells").map_err(pyerr)?;
+                let mut cells_vec = Vec::new();
+                cells_vec
+                    .try_reserve_exact(contract.rows())
+                    .map_err(|_| pyerr(volas_core::materialization::reservation_error(0, "pandas string cells")))?;
                 for i in 0..contract.rows() {
                     let cell = cells.get_owned([i]).ok_or_else(|| {
                         crate::errors::val_err("pandas string values changed length during conversion")
@@ -738,7 +727,7 @@ fn public_nullable_column(
     contract.check_rows(declared_cells(obj)?.unwrap_or(0))?;
     let scratch = public_list_scratch(dtype, rows, public_mask);
     let peak = contract.budget().retained.saturating_add(scratch);
-    budget.check_transient(rows, peak, "column values").map_err(pyerr)?;
+    let _ = budget.workspace("column values").reserve(rows, peak).map_err(pyerr)?;
     // The scalar list and flags remain live during admission of the typed output.
     let _scratch = budget.workspace("column values").reserve(rows, public_list_slots(rows, public_mask)).map_err(pyerr)?;
     let mask = if public_mask { Some(read_public_mask(obj, &contract)?) } else { None };

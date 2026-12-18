@@ -79,7 +79,7 @@ fn incremental_string_fold_refuses_a_checkpoint_reservation_before_publication()
     // Tight budget refuses the fold before publishing or mutating FormingBar state.
     let mut tight = MemoryBudget::with_cap(Some(1));
     let err = fb.fold_bar(&next_bar, 0, &mut tight).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "got {err:?}");
+    assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "got {err:?}");
     assert_eq!(fb.bars().unwrap().height(), 1);
     assert_eq!(
         fb.bars().unwrap().columns()[0].str_at(0),
@@ -124,7 +124,7 @@ fn admitted_append_and_forming_fold_preserve_state_on_budget_refusal() {
     // Refused budget leaves FormingBar completely unchanged.
     let mut tight = MemoryBudget::with_cap(Some(8));
     let err = fb.fold_bar(&next, 0, &mut tight).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "got {err:?}");
+    assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "got {err:?}");
     assert!(fb.bars().unwrap().equals(&before_bars));
 
     // Retry with host budget succeeds atomically.

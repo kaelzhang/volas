@@ -3,7 +3,7 @@
 //! `src/raw/indicators/parameter_guards_tests.rs`.
 
 use volas_compute::window::{self as w, WindowMetric, WindowRequest};
-use volas_core::{Column, DType, MemoryBudget, NanPolicy, RankMethod, ReductionOptions, VolasError};
+use volas_core::{Column, MemoryBudget, NanPolicy, RankMethod, ReductionOptions, VolasError};
 use volas_numeric::QuantileMethod;
 use volas_compute::Clock;
 
@@ -12,7 +12,6 @@ const MIN_PERIODS_ERR: &str = "min_periods must be <= window";
 const ALPHA_ERR: &str = "ewm alpha must satisfy 0 < alpha <= 1";
 const QUANTILE_ERR: &str = "quantile q must be in [0, 1]";
 const SHAPE_ERR: &str = "window inputs must have equal lengths";
-const PADDING_ERR: &str = "cannot reserve centered window: capacity overflow";
 
 fn assert_error<T: std::fmt::Debug>(result: Result<T, VolasError>, expected: &str) {
     let error = result.unwrap_err();
@@ -194,8 +193,8 @@ fn every_rolling_entry_rejects_zero_and_impossible_min_periods() {
                     &mut budget,
                 ),
                 WindowRequest::Trailing {
-                    window: p,
-                    min_periods: min,
+                    span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(p)),
+                    min_periods: volas_compute::ObsCount(min),
                     center: true,
                     metric: WindowMetric::Rank {
                         method: RankMethod::Average,
@@ -208,8 +207,8 @@ fn every_rolling_entry_rejects_zero_and_impossible_min_periods() {
                 w::cov(&data, &data, p, min, 1, options, &mut budget),
                 w::corr(&data, &data, p, min, options, &mut budget),
                 WindowRequest::Trailing {
-                    window: p,
-                    min_periods: min,
+                    span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(p)),
+                    min_periods: volas_compute::ObsCount(min),
                     center: false,
                     metric: WindowMetric::First,
                     options,
@@ -265,7 +264,7 @@ fn pairwise_entries_reject_unequal_lengths() {
 fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
     let mut budget = MemoryBudget::host_default();
     let options = ReductionOptions::default();
-    let empty = Column::f64(vec![]);
+    let sample = Column::f64(vec![1.0, 2.0, 3.0]);
     assert_error(
         w::validate_rank(RankMethod::First),
         "rank method must be 'average', 'min' or 'max', got \"first\"",
@@ -274,10 +273,14 @@ fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
         w::validate_rank(RankMethod::Dense),
         "rank method must be 'average', 'min' or 'max', got \"dense\"",
     );
+    // Note: `peak_bytes_for_extent(usize::MAX, ...)` was removed in AR2-01/AR2-15;
+    // `params::padded_len` overflow is unreachable for any real `Column` because
+    // `source.len() <= isize::MAX` and `forward <= source.len()`, so `len + forward <= usize::MAX - 1`.
     for method in [RankMethod::Min, RankMethod::Max] {
+        w::validate_rank(method).unwrap();
         let request = WindowRequest::Trailing {
-            window: 3,
-            min_periods: 1,
+            span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+            min_periods: volas_compute::ObsCount(1),
             center: true,
             metric: WindowMetric::Rank {
                 method,
@@ -286,14 +289,12 @@ fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
             },
             options,
         };
-        assert!(matches!(
-            request.peak_bytes_for_extent(usize::MAX, DType::F64, None),
-            Err(VolasError::Overflow(message)) if message == PADDING_ERR
-        ));
+        assert_eq!(request.run(&sample, None, &mut budget).unwrap().len(), 3);
     }
+    w::validate_rank(RankMethod::Average).unwrap();
     let request = WindowRequest::Trailing {
-        window: 2,
-        min_periods: 1,
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(2)),
+        min_periods: volas_compute::ObsCount(1),
         center: true,
         metric: WindowMetric::Rank {
             method: RankMethod::Average,
@@ -302,7 +303,7 @@ fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
         },
         options,
     };
-    assert!(request.run(&empty, None, &mut budget).unwrap().is_empty());
+    assert_eq!(request.run(&sample, None, &mut budget).unwrap().len(), 3);
 }
 
 #[test]
@@ -310,13 +311,6 @@ fn errors_are_typed_and_display_the_public_contract() {
     let mut budget = MemoryBudget::host_default();
     let full = Column::f64(vec![1.]);
     let empty = Column::f64(vec![]);
-    let padding_request = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 1,
-        center: true,
-        metric: WindowMetric::Sum,
-        options: ReductionOptions::default(),
-    };
     for err in [
         w::validate_window(0, 0).unwrap_err(),
         w::validate_window(1, 2).unwrap_err(),
@@ -330,9 +324,12 @@ fn errors_are_typed_and_display_the_public_contract() {
         let typed: &dyn std::error::Error = &err;
         assert!(!typed.to_string().is_empty());
     }
-    let error = padding_request.peak_bytes_for_extent(usize::MAX, DType::F64, None).unwrap_err();
-    assert!(matches!(&error, VolasError::Overflow(message) if message == PADDING_ERR));
-    assert_eq!((&error as &dyn std::error::Error).to_string(), format!("overflow: {PADDING_ERR}"));
+    let error = Column::na_of(volas_core::DType::F64, usize::MAX).unwrap_err();
+    let VolasError::Overflow(ref message) = error else {
+        panic!("expected VolasError::Overflow, got {error:?}");
+    };
+    assert!(message.contains("capacity overflow"), "{message}");
+    assert_eq!((&error as &dyn std::error::Error).to_string(), format!("overflow: {message}"));
 }
 
 #[test]

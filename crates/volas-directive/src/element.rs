@@ -44,15 +44,15 @@ impl Value {
     }
 }
 
-pub(crate) fn unary(op: UnaryOp, value: Value) -> Result<Value> {
-    Ok(match op {
-        UnaryOp::Not => Value::Bool(value.truth().map(|truth| !truth)),
-        UnaryOp::Neg => Value::from_scalar(neg_numeric(value.scalar())?),
-    })
-}
-
 fn compare(lhs: Value, rhs: Value, op: CmpOp) -> Option<bool> {
     compare_numeric(lhs.scalar(), rhs.scalar(), op).expect("numeric directive operands")
+}
+
+pub(crate) fn unary(op: UnaryOp, value: Value) -> Result<Value> {
+    match op {
+        UnaryOp::Neg => neg_numeric(value.scalar()).map(Value::from_scalar),
+        UnaryOp::Not => Ok(Value::Bool(value.truth().map(|truth| !truth))),
+    }
 }
 
 pub(crate) fn binary(op: Op, lhs: Value, rhs: Value, previous: Option<(Value, Value)>) -> Result<Value> {
@@ -87,6 +87,41 @@ pub(crate) fn binary(op: Op, lhs: Value, rhs: Value, previous: Option<(Value, Va
 
 pub(crate) fn at(column: &Column, row: usize) -> Option<Value> {
     column.numeric_scalar_at(row).ok().map(Value::from_scalar)
+}
+
+/// Infer the expected output [`DType`] of a bound directive node against `data`.
+/// Delegates command output dtypes to [`crate::spec::CommandSpec::output_dtype`].
+pub(crate) fn node_output_dtype(
+    node: &crate::types::BoundNode,
+    data: &volas_core::DataFrame,
+) -> Option<DType> {
+    use crate::types::{Node, Number};
+    match node {
+        Node::Data(col) | Node::Name(col) => data.column(col).ok().map(Column::dtype),
+        Node::Scalar(Number::Int(_)) => Some(DType::I64),
+        Node::Scalar(Number::Float(_)) => Some(DType::F64),
+        Node::Command(cmd) => Some(cmd.args.spec.output_dtype()),
+        Node::Unary { op: UnaryOp::Not, .. } => Some(DType::Bool),
+        Node::Unary { op: UnaryOp::Neg, operand } => {
+            let inner = node_output_dtype(operand, data)?;
+            Some(if inner.is_float() { DType::F64 } else { DType::I64 })
+        }
+        Node::Binary { op, .. } => match op {
+            Op::Add | Op::Sub | Op::Mul | Op::Div => Some(DType::F64),
+            Op::Lt
+            | Op::Le
+            | Op::Eq
+            | Op::Ne
+            | Op::Ge
+            | Op::Gt
+            | Op::CrossUp
+            | Op::CrossDown
+            | Op::Cross
+            | Op::And
+            | Op::Or
+            | Op::Xor => Some(DType::Bool),
+        },
+    }
 }
 
 fn collect_fixed<T: Element>(

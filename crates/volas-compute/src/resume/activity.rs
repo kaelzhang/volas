@@ -6,9 +6,9 @@ use super::{
     AdmittedWorkspace, IndicatorCursor, IndicatorKernel, IndicatorOptions,
     Result, SmoothingCodec, Stage, Words,
 };
-use crate::column_kernel::gain_loss::GainLossActivity;
-pub(crate) use crate::column_kernel::row_input::{read_deferred, Deferred, RowInput};
-use crate::column_kernel::{
+use super::gain_loss::GainLossActivity;
+pub(crate) use super::row_input::{read_deferred, Deferred, RowInput};
+use super::{
     hilbert::HilbertActivity, volatility_channel::ChannelActivity, volume::CumulativeActivity,
 };
 use crate::raw::indicators::{Parabolic, ParabolicSpec};
@@ -199,7 +199,7 @@ impl Activity {
                     return Ok((false, None));
                 };
                 let mut next = **stages;
-                let output = super::borrowed::advance_cascade(
+                let output = super::pipeline::advance_cascade(
                     &mut next,
                     absolute,
                     volas_numeric::wide::Wide::of(value),

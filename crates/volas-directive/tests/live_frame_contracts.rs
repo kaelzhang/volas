@@ -2,7 +2,7 @@
 //! `attach_forming_bar`, `FrameEdit::Localize`, and NA vs NaN preservation.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, Validity, VolasError};
+use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, Validity};
 use volas_directive::{bind_live_frame, parse, FrameEdit, LiveFrame, RowSelection, ServiceError};
 use volas_time::{AggSpec, TimeFrame};
 
@@ -24,7 +24,7 @@ fn with_series_inherits_cached_options_when_none_and_enforces_explicit_options()
     live.install_computed("ma:2", ast, non_default, &mut budget).unwrap();
 
     // `None` inherits the cached column's non-default options.
-    let val = live
+    let (val, _) = live
         .with_series("ma:2", None, &mut budget, |e| e.to_string(), |s, _| {
             Ok(s.data().get_f64(3))
         })
@@ -41,7 +41,7 @@ fn with_series_inherits_cached_options_when_none_and_enforces_explicit_options()
             |_, _| Ok(()),
         )
         .unwrap_err();
-    assert!(matches!(err, ServiceError::Core(VolasError::Directive(_))));
+    assert!(matches!(err, ServiceError::Directive(volas_directive::DirectiveError::Directive(_))));
 }
 
 #[test]

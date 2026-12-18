@@ -4,11 +4,13 @@ use std::sync::Arc;
 
 use volas_compute::resume::IndicatorStep;
 use volas_compute::IndicatorOptions;
-use volas_core::{Buffer, Column, DType, MemoryBudget, Result, Scalar, Validity, VolasError};
+use volas_core::{Column, MemoryBudget, Result, Scalar, VolasError};
 
+use crate::exec::ExecResult;
 use crate::exec_resume::history;
 use crate::exec_resume::plan::AnchorSchedule;
 use crate::exec_resume::states;
+use crate::live::coords::AbsRow;
 use crate::live::publish::{CacheAdvance, CacheChange, CacheInstall, CacheRebind};
 use crate::live::state_buffer::CarriedState;
 use crate::live::{CheckpointBinding, CheckpointPhase, LiveFrame, ServiceError};
@@ -22,17 +24,6 @@ pub(crate) fn error_allows_retained_restart(error: &VolasError) -> bool {
     !matches!(error, VolasError::Memory(_) | VolasError::Overflow(_))
 }
 
-fn has_scalar_operand(node: &crate::types::BoundNode) -> bool {
-    use crate::types::Node;
-    match node {
-        Node::Scalar(_) => true,
-        Node::Data(_) | Node::Name(_) => false,
-        Node::Unary { operand, .. } => has_scalar_operand(operand),
-        Node::Binary { left, right, .. } => has_scalar_operand(left) || has_scalar_operand(right),
-        Node::Command(cmd) => cmd.series.iter().any(has_scalar_operand),
-    }
-}
-
 /// Prepare a [`CacheInstall`] for a newly requested bound directive column.
 pub(crate) fn prepare_install_change(
     live: &LiveFrame,
@@ -40,9 +31,7 @@ pub(crate) fn prepare_install_change(
     options: IndicatorOptions,
     budget: &mut MemoryBudget,
 ) -> std::result::Result<CacheInstall, ServiceError> {
-    let bound = crate::live::bind_for_live(live, directive)
-        .map_err(ServiceError::execution)?
-        .into_owned();
+    let bound = crate::live::bind_for_live(live, directive)?.into_owned();
     let reach = crate::lookback::reach(&bound);
     let binding_key = live.source_view().key_for(&bound).map_err(ServiceError::execution)?;
     let origin = live.origin();
@@ -76,13 +65,7 @@ pub(crate) fn prepare_install_change(
     };
     let eval_height = end - eval_origin;
     frame.check_computed_positions().map_err(ServiceError::execution)?;
-    let min_cols = 1u128 + u128::from(has_scalar_operand(bound.node()));
-    let output_bytes = (eval_height as u128)
-        .saturating_mul(size_of::<f64>() as u128)
-        .saturating_mul(min_cols);
-    scope
-        .check_transient(eval_height, output_bytes, "directive output")
-        .map_err(ServiceError::execution)?;
+    crate::exec::preflight_directive_output(frame.data(), bound.node(), eval_height, &mut scope)?;
     let schedule = AnchorSchedule::new(&bound);
     let marks = if reach.history.recursive() && eval_height > 0 {
         schedule
@@ -94,12 +77,16 @@ pub(crate) fn prepare_install_change(
 
     let captured = match states::capture_directive(frame, &bound, eval_origin..end, &marks, None, &mut scope) {
         Ok(captured) => captured,
-        Err(err)
+        Err(ServiceError::Core(err))
             if error_allows_retained_restart(&err)
                 && !reach.history.recursive()
                 && live.window().is_some() =>
         {
-            let restart_rel = live.logical_range().0.saturating_sub(reach.lookback);
+            let restart_rel = live
+                .visible_view()
+                .phys_start()
+                .as_usize()
+                .saturating_sub(reach.lookback);
             if restart_rel == 0 || restart_rel >= height {
                 return Err(ServiceError::execution(err));
             }
@@ -122,7 +109,7 @@ pub(crate) fn prepare_install_change(
                 None,
                 &mut scope,
             )
-            .map_err(ServiceError::execution)?;
+            .map_err(ServiceError::map_missing_input)?;
             let values = volas_core::Column::join_segments_in(
                 &[
                     volas_core::column::ColumnSegment::Missing(restart_rel),
@@ -143,7 +130,7 @@ pub(crate) fn prepare_install_change(
                 anchors: Vec::new(),
             });
         }
-        Err(err) => return Err(ServiceError::execution(err)),
+        Err(err) => return Err(err.map_missing_input()),
     };
 
     let values = if lead_rows > 0 {
@@ -202,7 +189,7 @@ pub(crate) fn prepare_refresh_change(
     let meta = live.require_computed(name)?;
     if let Some(lost) = &meta.lost {
         if meta.reach.history.recursive() {
-            return Err(ServiceError::Core(lost.clone()));
+            return Err(lost.to_service_error());
         }
     }
     let height = live.height();
@@ -253,10 +240,10 @@ pub(crate) fn prepare_refresh_change(
                     let workspace = scope.workspace("live step fork");
                     let mut next_state = endpoint.fork(&workspace)?;
                     match states::step_directive(frame, &meta.directive, &mut next_state, resume_abs, &mut scope)
-                        .map_err(ServiceError::execution)?
+                        .map_err(ServiceError::map_missing_input)?
                     {
                         IndicatorStep::Value(scalar) => {
-                            let tail = single_scalar_column(scalar, &mut scope)?;
+                            let tail = crate::exec_resume::scalar_to_unit_column(scalar, &mut scope)?;
                             let (state, state_before_last) = bind_endpoints(
                                 frame,
                                 &meta.directive,
@@ -305,13 +292,12 @@ pub(crate) fn prepare_refresh_change(
 
                 // Multi-row capture continuation from endpoint state.
                 frame.check_computed_positions().map_err(ServiceError::execution)?;
-                let min_cols = 1u128 + u128::from(has_scalar_operand(meta.directive.node()));
-                let output_bytes = ((end - resume_abs) as u128)
-                    .saturating_mul(size_of::<f64>() as u128)
-                    .saturating_mul(min_cols);
-                scope
-                    .check_transient(end - resume_abs, output_bytes, "directive output")
-                    .map_err(ServiceError::execution)?;
+                crate::exec::preflight_directive_output(
+                    frame.data(),
+                    meta.directive.node(),
+                    stale_rows,
+                    &mut scope,
+                )?;
                 let schedule = AnchorSchedule::new(&meta.directive);
                 let marks = if meta.reach.history.recursive() {
                     schedule
@@ -328,7 +314,7 @@ pub(crate) fn prepare_refresh_change(
                     Some(endpoint),
                     &mut scope,
                 )
-                .map_err(ServiceError::execution)?;
+                .map_err(ServiceError::map_missing_input)?;
                 let before = if stale_rows == 1 {
                     let workspace = scope.workspace("penultimate endpoint");
                     Some(endpoint.fork(&workspace)?)
@@ -398,7 +384,7 @@ pub(crate) fn prepare_refresh_change(
     let nearest = if meta.lost.is_none() {
         replay_history
             .nearest_in(rows_frame, origin.saturating_add(meta.valid_rows).saturating_sub(1), &mut scope)
-            .map_err(ServiceError::execution)?
+            .map_err(ServiceError::map_missing_input)?
     } else {
         None
     };
@@ -414,6 +400,18 @@ pub(crate) fn prepare_refresh_change(
             let tail_rel = cp_end - rows_origin;
             let tail_len = end - cp_end;
             let total_len = raw_len + tail_len;
+            let mut replay_bytes = 0u128;
+            for (cname, raw_col) in cp.raw.iter() {
+                let tail_col = rows_df.column(cname)?;
+                let bytes = crate::live::join_segments_bytes(&[
+                    volas_core::column::ColumnSegment::Slice(raw_col, 0..raw_len),
+                    volas_core::column::ColumnSegment::Slice(tail_col, tail_rel..tail_rel + tail_len),
+                ])?;
+                replay_bytes = replay_bytes.saturating_add(bytes);
+            }
+            if replay_bytes > 0 {
+                scope.admit_peak_and_commit(total_len, replay_bytes, 0, "raw checkpoint replay frame")?;
+            }
             let workspace = scope.workspace("raw checkpoint replay frame");
             let mut col_names = workspace.vec::<String>(cp.raw.len())?;
             let mut col_data = workspace.vec::<Column>(cp.raw.len())?;
@@ -440,7 +438,7 @@ pub(crate) fn prepare_refresh_change(
                 .with_source(Some(live.source_view()))
                 .with_options(options);
             let evaluated = crate::exec::execute_frame_in(replay_frame, &meta.directive, &mut scope)
-                .map_err(ServiceError::execution)?;
+                .map_err(ServiceError::map_missing_input)?;
             let (from, tail) = if cp_end <= origin {
                 let skip = raw_len + (origin - cp_end);
                 (0, crate::exec::slice_operand(&evaluated, skip, skip + height, &mut scope)?)
@@ -448,8 +446,7 @@ pub(crate) fn prepare_refresh_change(
                 let skip = raw_len;
                 (cp_end - origin, crate::exec::slice_operand(&evaluated, skip, skip + tail_len, &mut scope)?)
             };
-            scope.commit();
-            return if needs_rebind {
+            let change = if needs_rebind {
                 let full_values = if from == 0 && tail.len() == height {
                     tail
                 } else {
@@ -459,10 +456,10 @@ pub(crate) fn prepare_refresh_change(
                             volas_core::column::ColumnSegment::Slice(existing, 0..from),
                             volas_core::column::ColumnSegment::Slice(&tail, 0..tail.len()),
                         ],
-                        budget,
+                        &mut scope,
                     )?
                 };
-                Ok(Some(CacheChange::Rebind(CacheRebind {
+                CacheChange::Rebind(CacheRebind {
                     previous_binding_key: Arc::clone(&meta.binding_key),
                     new_binding_key: current_key,
                     values: full_values,
@@ -472,9 +469,9 @@ pub(crate) fn prepare_refresh_change(
                     anchors: Vec::new(),
                     checkpoint: meta.checkpoint.clone(),
                     pending: None,
-                })))
+                })
             } else {
-                Ok(Some(CacheChange::Advance(CacheAdvance {
+                CacheChange::Advance(CacheAdvance {
                     from,
                     tail,
                     binding_key: current_key,
@@ -484,8 +481,10 @@ pub(crate) fn prepare_refresh_change(
                     anchors: Vec::new(),
                     pending: None,
                     replace_anchors: false,
-                })))
+                })
             };
+            scope.commit();
+            return Ok(Some(change));
         }
     }
 
@@ -501,13 +500,12 @@ pub(crate) fn prepare_refresh_change(
 
     rows_frame.check_computed_positions().map_err(ServiceError::execution)?;
     let capture_rows = end.saturating_sub(capture_start);
-    let min_cols = 1u128 + u128::from(has_scalar_operand(meta.directive.node()));
-    let output_bytes = (capture_rows as u128)
-        .saturating_mul(size_of::<f64>() as u128)
-        .saturating_mul(min_cols);
-    scope
-        .check_transient(capture_rows, output_bytes, "directive output")
-        .map_err(ServiceError::execution)?;
+    crate::exec::preflight_directive_output(
+        rows_df,
+        meta.directive.node(),
+        capture_rows,
+        &mut scope,
+    )?;
     let schedule = AnchorSchedule::new(&meta.directive);
     let marks = if meta.reach.history.recursive() && end > capture_start {
         schedule
@@ -526,12 +524,16 @@ pub(crate) fn prepare_refresh_change(
         &mut scope,
     ) {
         Ok(captured) => captured,
-        Err(err)
+        Err(ServiceError::Core(err))
             if error_allows_retained_restart(&err)
                 && !meta.reach.history.recursive()
                 && live.window().is_some() =>
         {
-            let restart_rel = live.logical_range().0.saturating_sub(meta.reach.lookback);
+            let restart_rel = live
+                .visible_view()
+                .phys_start()
+                .as_usize()
+                .saturating_sub(meta.reach.lookback);
             if restart_rel == 0 || restart_rel >= height {
                 return Err(ServiceError::execution(err));
             }
@@ -554,7 +556,7 @@ pub(crate) fn prepare_refresh_change(
                 None,
                 &mut scope,
             )
-            .map_err(ServiceError::execution)?;
+            .map_err(ServiceError::map_missing_input)?;
             let values = volas_core::Column::join_segments_in(
                 &[
                     volas_core::column::ColumnSegment::Missing(restart_rel),
@@ -575,7 +577,7 @@ pub(crate) fn prepare_refresh_change(
                 pending: None,
             })));
         }
-        Err(err) => return Err(ServiceError::execution(err)),
+        Err(err) => return Err(err.map_missing_input()),
     };
 
     // Slice the captured values down to the frame's physical rows `origin..end` (or `from..height`).
@@ -617,8 +619,7 @@ pub(crate) fn prepare_refresh_change(
         );
     }
 
-    scope.commit();
-    if needs_rebind || meta.lost.is_some() {
+    let change = if needs_rebind || meta.lost.is_some() {
         let full_values = if from == 0 && tail.len() == height {
             tail
         } else {
@@ -628,10 +629,10 @@ pub(crate) fn prepare_refresh_change(
                     volas_core::column::ColumnSegment::Slice(existing, 0..from),
                     volas_core::column::ColumnSegment::Slice(&tail, 0..tail.len()),
                 ],
-                budget,
+                &mut scope,
             )?
         };
-        Ok(Some(CacheChange::Rebind(CacheRebind {
+        CacheChange::Rebind(CacheRebind {
             previous_binding_key: Arc::clone(&meta.binding_key),
             new_binding_key: current_key,
             values: full_values,
@@ -641,9 +642,9 @@ pub(crate) fn prepare_refresh_change(
             anchors,
             checkpoint: None,
             pending: None,
-        })))
+        })
     } else {
-        Ok(Some(CacheChange::Advance(CacheAdvance {
+        CacheChange::Advance(CacheAdvance {
             from,
             tail,
             binding_key: current_key,
@@ -653,8 +654,10 @@ pub(crate) fn prepare_refresh_change(
             anchors,
             pending: None,
             replace_anchors: from == 0,
-        })))
-    }
+        })
+    };
+    scope.commit();
+    Ok(Some(change))
 }
 
 #[allow(clippy::type_complexity)]
@@ -691,19 +694,21 @@ fn bind_endpoints(
     Ok((after, before))
 }
 
-/// Evaluate a single-row scalar step in place with zero heap allocations when all
-/// operands are pointwise expressions over frame columns and stage outputs.
+/// Evaluate a single-row scalar step in place without allocating intermediate columns
+/// for single commands or zero-lookback chains.
 pub(crate) fn step_scalar_in_place(
     frame: Frame<'_>,
     node: &Ast,
     state: &mut CarriedState,
-    row: usize,
+    row: AbsRow,
     budget: &mut MemoryBudget,
-) -> Result<Option<Scalar>> {
+) -> ExecResult<Option<Scalar>> {
     use crate::element::{binary, unary, Value};
     use crate::types::{BoundNode, Continuation, Node, Number};
     use volas_compute::resume::StepOutcome;
+    use volas_core::DType;
 
+    let row = row.as_usize();
     let Some(rel_row) = row.checked_sub(frame.origin()).filter(|&r| r < frame.height()) else {
         return Ok(None);
     };
@@ -713,7 +718,7 @@ pub(crate) fn step_scalar_in_place(
         node: &BoundNode,
         rel_row: usize,
         slots: &[Scalar],
-    ) -> Result<Option<Value>> {
+    ) -> ExecResult<Option<Value>> {
         match node {
             Node::Scalar(Number::Int(v)) => Ok(Some(Value::Int(*v))),
             Node::Scalar(Number::Float(v)) => Ok(Some(Value::Float(*v))),
@@ -733,7 +738,7 @@ pub(crate) fn step_scalar_in_place(
                 let Some(v) = eval_node_scalar(frame, operand, rel_row, slots)? else {
                     return Ok(None);
                 };
-                unary(*op, v).map(Some)
+                Ok(Some(unary(*op, v)?))
             }
             Node::Binary { left, op, right } => {
                 if op.lookback() != 0 {
@@ -745,12 +750,19 @@ pub(crate) fn step_scalar_in_place(
                 let Some(r) = eval_node_scalar(frame, right, rel_row, slots)? else {
                     return Ok(None);
                 };
-                binary(*op, l, r, None).map(Some)
+                Ok(Some(binary(*op, l, r, None)?))
             }
             _ => Ok(None),
         }
     }
 
+    fn zero_workspace() -> &'static volas_core::materialization::AdmittedWorkspace {
+        use std::sync::OnceLock;
+        static ZERO: OnceLock<volas_core::materialization::AdmittedWorkspace> = OnceLock::new();
+        ZERO.get_or_init(|| MemoryBudget::with_cap(Some(0)).workspace("in-place scalar step"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn step_cmd_scalar(
         frame: Frame<'_>,
         cmd: &crate::types::Command<crate::types::Bound>,
@@ -758,8 +770,9 @@ pub(crate) fn step_scalar_in_place(
         row: usize,
         rel_row: usize,
         slots: &[Scalar],
-        workspace: &volas_core::materialization::AdmittedWorkspace,
-    ) -> Result<Option<Scalar>> {
+        budget: &MemoryBudget,
+        real_ws: &mut Option<volas_core::materialization::AdmittedWorkspace>,
+    ) -> ExecResult<Option<Scalar>> {
         let Some((codec, clock)) =
             crate::exec_resume::recurrence::typed_codec(&crate::exec_resume::bound(cmd), frame.options())?
         else {
@@ -785,7 +798,20 @@ pub(crate) fn step_scalar_in_place(
             };
             *scalar_slot = val;
         }
-        match codec.advance_scalar_row(state, row, &scalars[..n_inputs], clock, workspace)? {
+        let outcome = match codec.advance_scalar_row(
+            state,
+            row,
+            &scalars[..n_inputs],
+            clock,
+            zero_workspace(),
+        ) {
+            Err(VolasError::Memory(_)) if budget.remaining() > 0 => {
+                let ws = real_ws.get_or_insert_with(|| budget.workspace("in-place scalar step"));
+                codec.advance_scalar_row(state, row, &scalars[..n_inputs], clock, ws)?
+            }
+            other => other?,
+        };
+        match outcome {
             StepOutcome::Value(opt) => {
                 let s = match codec.output_dtype() {
                     DType::Bool => opt.map_or(Scalar::NA(DType::Bool), |w| Scalar::Bool(w != 0.0)),
@@ -797,13 +823,10 @@ pub(crate) fn step_scalar_in_place(
         }
     }
 
-    let workspace = volas_core::materialization::AdmittedWorkspace::host_inline(
-        "in-place scalar step",
-        budget.remaining(),
-    );
+    let mut real_ws = None;
     match (node.continuation(), state) {
         (Continuation::Own(cmd), CarriedState::Single(inner)) => {
-            step_cmd_scalar(frame, cmd, inner, row, rel_row, &[], &workspace)
+            step_cmd_scalar(frame, cmd, inner, row, rel_row, &[], budget, &mut real_ws)
         }
         (Continuation::Chain(plan), CarriedState::Chain(chain)) => {
             if crate::lookback::lookback_node(&plan.top) != 0
@@ -829,7 +852,8 @@ pub(crate) fn step_scalar_in_place(
                     row,
                     rel_row,
                     &stage_scalars[..idx],
-                    &workspace,
+                    budget,
+                    &mut real_ws,
                 )?
                 else {
                     return Ok(None);
@@ -855,8 +879,9 @@ pub(crate) fn step_scalar_in_place(
     }
 }
 
-fn empty_tail_column(dtype: DType) -> Column {
+fn empty_tail_column(dtype: volas_core::DType) -> Column {
     use std::sync::OnceLock;
+    use volas_core::DType;
     static EMPTY_F64: OnceLock<Column> = OnceLock::new();
     static EMPTY_F32: OnceLock<Column> = OnceLock::new();
     static EMPTY_I64: OnceLock<Column> = OnceLock::new();
@@ -870,68 +895,4 @@ fn empty_tail_column(dtype: DType) -> Column {
         DType::Bool => EMPTY_BOOL.get_or_init(|| Column::bool(Vec::new())).clone(),
         _ => Column::f64(Vec::new()),
     }
-}
-
-fn single_scalar_column(scalar: Scalar, budget: &mut MemoryBudget) -> Result<Column> {
-    let scope = budget.scope();
-    let workspace = scope.workspace("step scalar column");
-    let col = match scalar {
-        Scalar::F64(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_f64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
-        }
-        Scalar::Bool(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_bool_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
-        }
-        Scalar::I64(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_i64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
-        }
-        Scalar::F32(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_f32_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
-        }
-        Scalar::I32(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_i32_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
-        }
-        Scalar::NA(DType::Bool) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(false, &workspace)?;
-            let mut words = workspace.vec(1)?;
-            words.try_push(0u64, &workspace)?;
-            Column::from_bool_buffer(
-                Buffer::from_admitted(vec, &workspace)?,
-                Validity::from_admitted_words(words, 1, &workspace)?,
-            )?
-        }
-        Scalar::NA(DType::I64) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(0i64, &workspace)?;
-            let mut words = workspace.vec(1)?;
-            words.try_push(0u64, &workspace)?;
-            Column::from_i64_buffer(
-                Buffer::from_admitted(vec, &workspace)?,
-                Validity::from_admitted_words(words, 1, &workspace)?,
-            )?
-        }
-        Scalar::NA(_) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(0.0f64, &workspace)?;
-            let mut words = workspace.vec(1)?;
-            words.try_push(0u64, &workspace)?;
-            Column::from_f64_buffer(
-                Buffer::from_admitted(vec, &workspace)?,
-                Validity::from_admitted_words(words, 1, &workspace)?,
-            )?
-        }
-    };
-    scope.commit();
-    Ok(col)
 }

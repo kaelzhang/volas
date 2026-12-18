@@ -9,10 +9,11 @@ use volas_compute::resume::{
     IndicatorState, IndicatorStep,
 };
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, MemoryBudget, Reduction, Result, VolasError};
+use volas_core::{Column, MemoryBudget, PhysicalRow, Reduction, Result, VolasError};
 
 use crate::exec::operands::Operands;
-use crate::exec::{arg_f64, arg_usize};
+use crate::exec::{arg_f64, arg_usize, ExecResult};
+use crate::live::ServiceError;
 
 pub(crate) fn sum_kernel(period: usize) -> IndicatorKernel {
     IndicatorKernel::WindowReduction {
@@ -415,16 +416,28 @@ impl<'a> TypedInputs<'a> {
         ops: &'a Operands<'_>,
         cmd: &super::BoundCommand<'_>,
         budget: &mut MemoryBudget,
-    ) -> Result<Self> {
-        // Reserve the upcoming output column's bytes up front so that an operand
-        // broadcast plus output exceeding the budget refuses before materializing
-        // gigabytes of operand rows.
-        let output_bytes = (ops.len() as u128).saturating_mul(size_of::<f64>() as u128);
+    ) -> ExecResult<Self> {
         let mut resolve_scope = budget.scope();
-        let _output_guard = resolve_scope
-            .workspace("directive output")
-            .reserve(ops.len(), output_bytes)?;
         let names = cmd.spec.series;
+        let distinct_scalars = (0..names.len())
+            .filter(|&slot| {
+                crate::operands::repeated_literal(cmd.series, slot).is_none()
+                    && matches!(
+                        crate::operands::operand(cmd.series, slot),
+                        Some(crate::types::Node::Scalar(_))
+                    )
+            })
+            .count();
+        if distinct_scalars > 0 && ops.len() > 0 {
+            let out_elem: u128 = match cmd.spec.output_dtype() {
+                volas_core::DType::Bool => 1,
+                volas_core::DType::F32 | volas_core::DType::I32 => 4,
+                _ => 8,
+            };
+            let working = (ops.len() as u128)
+                .saturating_mul((distinct_scalars as u128).saturating_mul(8).saturating_add(out_elem));
+            resolve_scope.admit_peak_and_commit(ops.len(), working, 0, "literal values")?;
+        }
         let mut columns: [Option<(Cow<'_, Column>, usize)>; crate::operands::SLOTS] =
             std::array::from_fn(|_| None);
         for (slot, name) in names.iter().enumerate() {
@@ -450,7 +463,6 @@ impl<'a> TypedInputs<'a> {
                 *offset = 0;
             }
         }
-        drop(_output_guard);
         resolve_scope.commit();
         Ok(inputs)
     }
@@ -492,7 +504,7 @@ pub(crate) fn typed_values(
     ops: &Operands<'_>,
     cmd: &super::BoundCommand<'_>,
     budget: &mut MemoryBudget,
-) -> Result<Option<Column>> {
+) -> ExecResult<Option<Column>> {
     let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else {
         return Ok(None);
     };
@@ -500,7 +512,11 @@ pub(crate) fn typed_values(
     let (origin, rows) = inputs.capture_range(ops).expect("aligned capture range");
     let cols = inputs.columns();
     if rows.start == origin && rows.end == origin + cols[0].len() {
-        return codec.column(&cols[..inputs.len()], origin, budget).map(Some);
+        return Ok(Some(codec.column(
+            &cols[..inputs.len()],
+            PhysicalRow(origin),
+            budget,
+        )?));
     }
     let scope = budget.scope();
     let workspace = scope.workspace("indicator column");
@@ -508,9 +524,9 @@ pub(crate) fn typed_values(
         .prepare_capture(CaptureRequest {
             input: IndicatorInput {
                 columns: &cols[..inputs.len()],
-                origin,
+                origin: PhysicalRow(origin),
             },
-            rows,
+            rows: PhysicalRow(rows.start)..PhysicalRow(rows.end),
             marks: &[],
             initial: None,
         })?
@@ -527,7 +543,7 @@ pub(crate) fn capture_command(
     marks: &[usize],
     initial: Option<&IndicatorState>,
     budget: &mut MemoryBudget,
-) -> Result<Option<IndicatorCapture>> {
+) -> ExecResult<Option<IndicatorCapture>> {
     let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else {
         return Ok(None);
     };
@@ -536,17 +552,22 @@ pub(crate) fn capture_command(
     let cols = inputs.columns();
     let scope = budget.scope();
     let workspace = scope.workspace("indicator capture");
+    let mut phys_marks = workspace.vec::<PhysicalRow>(marks.len())?;
+    for &m in marks {
+        phys_marks.try_push(PhysicalRow(m), &workspace)?;
+    }
     let capture = codec
         .prepare_capture(CaptureRequest {
             input: IndicatorInput {
                 columns: &cols[..inputs.len()],
-                origin,
+                origin: PhysicalRow(origin),
             },
-            rows,
-            marks,
+            rows: PhysicalRow(rows.start)..PhysicalRow(rows.end),
+            marks: phys_marks.as_slice(),
             initial,
         })?
         .capture(&workspace)?;
+    drop(phys_marks);
     scope.commit();
     Ok(Some(capture))
 }
@@ -558,7 +579,7 @@ pub(crate) fn step_command(
     state: &mut IndicatorState,
     row: usize,
     budget: &mut MemoryBudget,
-) -> Result<Option<IndicatorStep>> {
+) -> ExecResult<Option<IndicatorStep>> {
     let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else {
         return Ok(None);
     };
@@ -571,9 +592,9 @@ pub(crate) fn step_command(
         state,
         IndicatorInput {
             columns: &cols[..inputs.len()],
-            origin,
+            origin: PhysicalRow(origin),
         },
-        row,
+        PhysicalRow(row),
         &workspace,
     )?;
     scope.commit();
@@ -587,23 +608,21 @@ pub(crate) fn required_history_command(
     row: usize,
     state: Option<&IndicatorState>,
     budget: &mut MemoryBudget,
-) -> Result<Option<HistoryNeed>> {
+) -> ExecResult<Option<HistoryNeed>> {
     let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else {
         return Ok(None);
     };
     let inputs = TypedInputs::resolve(ops, cmd, budget)?;
     let (origin, _) = inputs.capture_range(ops).expect("aligned capture range");
     let cols = inputs.columns();
-    codec
-        .required_history(
-            IndicatorInput {
-                columns: &cols[..inputs.len()],
-                origin,
-            },
-            row,
-            state,
-        )
-        .map(Some)
+    Ok(Some(codec.required_history(
+        IndicatorInput {
+            columns: &cols[..inputs.len()],
+            origin: PhysicalRow(origin),
+        },
+        PhysicalRow(row),
+        state,
+    )?))
 }
 
 /// Retain covered MAVP prices up to `keep_from` before raw rows are evicted.
@@ -613,7 +632,7 @@ pub(crate) fn retain_mavp_command(
     state: &mut IndicatorState,
     keep_from: usize,
     budget: &mut MemoryBudget,
-) -> Result<()> {
+) -> ExecResult<()> {
     if !state.is_mavp_covered() {
         return Ok(());
     }
@@ -631,4 +650,42 @@ pub(crate) fn retain_mavp_command(
     codec.retain_mavp_prefix(state, &source, &workspace)?;
     scope.commit();
     Ok(())
+}
+
+/// Decode a serialized `IndicatorState`, assembling any `MavpSource` directly in
+/// `exec_resume::recurrence` and propagating errors cleanly (including `VolasError::Memory`).
+pub(crate) fn decode_state_command(
+    cmd: &super::BoundCommand<'_>,
+    options: IndicatorOptions,
+    payload: &[u8],
+    frame: Option<crate::operands::Frame<'_>>,
+    budget: &mut MemoryBudget,
+) -> Result<(IndicatorCodec, IndicatorState)> {
+    let Some((codec, _)) = typed_codec(cmd, options)? else {
+        return Err(VolasError::Value("directive has no indicator codec".into()));
+    };
+    let mut scope = budget.scope();
+    let state = if cmd.name == "mavp" {
+        if let Some(frame) = frame {
+            let ops = Operands::new(frame, cmd.series);
+            let inputs = TypedInputs::resolve(&ops, cmd, &mut scope).map_err(|err| match err {
+                ServiceError::Core(core) => core,
+                other => VolasError::Value(other.to_string()),
+            })?;
+            let (origin, range) = inputs.capture_range(&ops).expect("aligned capture range");
+            let cols = inputs.columns();
+            let source =
+                volas_compute::resume::MavpSource::new(cols[0], cols[1], origin..range.end, origin)?;
+            let ws = scope.workspace("decoded carried state");
+            codec.decode_state_with_mavp_source(payload, Some(&source), &ws)?
+        } else {
+            let ws = scope.workspace("decoded carried state");
+            codec.decode_state_with_mavp_source(payload, None, &ws)?
+        }
+    } else {
+        let ws = scope.workspace("decoded carried state");
+        codec.decode_state_with_mavp_source(payload, None, &ws)?
+    };
+    scope.commit();
+    Ok((codec, state))
 }

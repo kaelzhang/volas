@@ -15,8 +15,16 @@ impl Column {
         if !self.is_valid(0) {
             return Column::na_of(self.dtype(), count);
         }
+        let budget = MemoryBudget::host_default();
+        let ws = budget.workspace("broadcast values");
         macro_rules! values {
-            ($buf:ident) => { crate::repeat_rows($buf[0], count, "broadcast values")? };
+            ($buf:ident) => {{
+                let mut out = ws.vec(count)?;
+                for _ in 0..count {
+                    out.try_push($buf[0], &ws)?;
+                }
+                out.into_parts().0
+            }};
         }
         Ok(match &self.data {
             ColumnValues::F64(v) => Column::f64(values!(v)),
@@ -123,20 +131,23 @@ impl Column {
     pub fn str_from_options(cells: impl IntoIterator<Item = Option<String>>) -> Column {
         let cells = cells.into_iter();
         let mut builder = crate::StrBufferBuilder::with_capacity(cells.size_hint().0);
-        let mut valid = crate::reserve_rows(cells.size_hint().0, "column validity")
+        let budget = MemoryBudget::host_default();
+        let ws = budget.workspace("column validity");
+        let mut valid = ws.vec::<bool>(cells.size_hint().0)
             .expect("validity buffer for materialized values");
         for cell in cells {
             match cell {
                 Some(s) => {
-                    valid.push(true);
+                    valid.try_push(true, &ws).expect("validity buffer for materialized values");
                     builder.push(&s);
                 }
                 None => {
-                    valid.push(false);
+                    valid.try_push(false, &ws).expect("validity buffer for materialized values");
                     builder.push("");
                 }
             }
         }
+        let valid = valid.into_parts().0;
         let validity = Validity::from_valid_iter(valid.len(), valid).expect("validity bitmap for materialized values");
         Column { data: ColumnValues::Str(builder.finish()), validity }
     }
@@ -239,6 +250,22 @@ impl Column {
     }
 
     pub(crate) fn na_of_funded(dtype: DType, len: usize, scope: &mut crate::BudgetScope<'_>) -> Result<Column> {
+        let value_bytes = match dtype {
+            DType::Utf8 => len.checked_add(1).and_then(|n| n.checked_mul(8)),
+            DType::F64 | DType::I64 | DType::Datetime => len.checked_mul(8),
+            DType::F32 | DType::I32 => len.checked_mul(4),
+            DType::Bool => Some(len),
+        }
+        .ok_or_else(|| crate::materialization::capacity_overflow("missing column values"))?;
+        let validity_bytes = crate::validity::words_for(len)
+            .checked_mul(8)
+            .ok_or_else(|| crate::materialization::capacity_overflow("missing column values"))?;
+        let combined = value_bytes
+            .checked_add(validity_bytes)
+            .ok_or_else(|| crate::materialization::capacity_overflow("missing column values"))?;
+        if combined > 0 {
+            scope.admit_peak_and_commit(len, combined as u128, 0, "missing column values")?;
+        }
         fn values<T: crate::Element>(len: usize, value: T, scope: &mut crate::BudgetScope<'_>) -> Result<Buffer<T>> {
             let workspace = scope.workspace("missing column values");
             let mut values = workspace.vec(len)?;
@@ -271,12 +298,17 @@ where
 {
     let cells = cells.into_iter();
     let rows = cells.size_hint().0;
-    let mut values = crate::reserve_rows(rows, "column values")?;
-    let mut valid = crate::reserve_rows(rows, "column validity")?;
+    let budget = MemoryBudget::host_default();
+    let val_ws = budget.workspace("column values");
+    let flag_ws = budget.workspace("column validity");
+    let mut values = val_ws.vec::<T>(rows)?;
+    let mut valid = flag_ws.vec::<bool>(rows)?;
     for cell in cells {
-        valid.push(cell.is_some());
-        values.push(cell.unwrap_or_else(|| placeholder.clone()));
+        valid.try_push(cell.is_some(), &flag_ws)?;
+        values.try_push(cell.unwrap_or_else(|| placeholder.clone()), &val_ws)?;
     }
+    let values = values.into_parts().0;
+    let valid = valid.into_parts().0;
     let validity = Validity::from_valid_iter(values.len(), valid)?;
     Ok((values, validity))
 }

@@ -267,7 +267,7 @@ fn invalid_live_and_bulk_input_leave_every_snapshot_unchanged() {
         volume(&[6], vec![f64::NAN], &[true]),
         volume(&[7, 10, 11], vec![40., 50., f64::NAN], &[true; 3]),
     ] {
-        assert!(matches!(live.append(&invalid, &mut budget), Err(VolasError::Value(_))));
+        assert!(matches!(live.append(&invalid, &mut budget), Err(volas_time::TimeError::Core(VolasError::Value(_)))));
         assert_same_values(&live.frame(&mut budget).unwrap(), &before);
         assert_same_values(live.forming_bar().unwrap().bars().unwrap(), &before_raw);
     }
@@ -284,7 +284,7 @@ fn forming_fold_checks_every_column_before_publication() {
     let spec = AggSpec::ohlcv().with_reduction_options(options);
     let mut budget = MemoryBudget::host_default();
     let mut forming = FormingBar::from_bars(original.clone(), FRAME, spec, &mut budget).unwrap();
-    assert!(matches!(forming.fold_bar(&incoming, 0, &mut budget), Err(VolasError::Value(_))));
+    assert!(matches!(forming.fold_bar(&incoming, 0, &mut budget), Err(volas_time::TimeError::Core(VolasError::Value(_)))));
     assert_same_values(forming.bars().unwrap(), &original);
     assert_same_values(&forming.refold(&mut budget).unwrap(), &original);
 }
@@ -313,7 +313,7 @@ fn raw_source_directory_reservation_shares_the_fold_budget() {
 
     let mut tight = MemoryBudget::with_cap(Some(0));
     let error = forming.fold_bar(&next, 0, &mut tight).unwrap_err();
-    assert!(matches!(error, VolasError::Memory(_)), "{error:?}");
+    assert!(matches!(error, volas_time::TimeError::Core(VolasError::Memory(_))), "{error:?}");
     assert_eq!(tight.committed(), 0);
     assert_eq!(forming.bars().unwrap().height(), 1);
 
@@ -343,7 +343,7 @@ fn forming_fold_continues_below_threshold_with_the_raw_participation() {
         assert!(forming.refold(&mut budget).unwrap().columns().iter().all(|col| !col.is_valid(0)));
 
         let rejected = forming.fold_bar(&raw, 1, &mut MemoryBudget::with_cap(Some(0)));
-        assert!(matches!(rejected, Err(VolasError::Memory(_))));
+        assert!(matches!(rejected, Err(volas_time::TimeError::Core(VolasError::Memory(_)))));
         assert_eq!(forming.bars().unwrap().height(), 1);
         assert!(forming.refold(&mut budget).unwrap().columns().iter().all(|col| !col.is_valid(0)));
 
@@ -569,7 +569,7 @@ fn failed_displayed_fold_preserves_raw_current_previous_and_target() {
     let invalid = bars(&[1], vec![
         ("first", Column::f64(vec![20.])), ("second", Column::f64(vec![f64::NAN])),
     ]);
-    assert!(matches!(forming.fold_bar(&invalid, 0, &mut budget), Err(VolasError::Value(_))));
+    assert!(matches!(forming.fold_bar(&invalid, 0, &mut budget), Err(volas_time::TimeError::Core(VolasError::Value(_)))));
     assert_same_values(&forming.refold(&mut budget).unwrap(), &snapshot);
     assert_same_values(forming.bars().unwrap(), &initial);
 
@@ -631,7 +631,7 @@ fn grouped_and_batch_folds_apply_availability_before_nan_raise() {
             assert_same_values(&live.frame(&mut budget).unwrap(), &literal);
             if options.skipna {
                 input.append(&volume(&[6], vec![4.], &[true])).unwrap();
-                assert!(matches!(cumulate(&input, FRAME, &AggSpec::new(agg, []).with_reduction_options(options)), Err(VolasError::Value(_))));
+                assert!(matches!(cumulate(&input, FRAME, &AggSpec::new(agg, []).with_reduction_options(options)), Err(volas_time::TimeError::Core(VolasError::Value(_)))));
                 let rows = [vec![0, 1], vec![2, 3]];
                 assert!(matches!(
                     reduce_groups(&input.columns()[0], agg, options, &rows),
@@ -662,7 +662,7 @@ fn a_finite_tick_that_qualifies_a_pending_nan_refuses_without_publishing() {
         let snapshot = live.frame(&mut budget).unwrap();
         assert_same_values(&snapshot, &before);
         let committed = budget.committed();
-        assert!(matches!(live.append(&finite, &mut budget), Err(VolasError::Value(message))
+        assert!(matches!(live.append(&finite, &mut budget), Err(volas_time::TimeError::Core(VolasError::Value(message)))
             if message == "reduction input contains NaN"));
         assert_eq!(budget.committed(), committed);
         assert_eq!(live.forming_bar().unwrap().last_ts(), Some(5 * MINUTE));
@@ -767,7 +767,7 @@ fn checkpoint_free_append_and_resend_gate_nan_at_the_published_minimum() {
                 let out = state.fold_bar(&incoming, 0, &mut ledger);
                 let eligible = if minute == 0 { 1 } else { 2 };
                 if min_count <= eligible {
-                    assert!(matches!(out, Err(VolasError::Value(_))));
+                    assert!(matches!(out, Err(volas_time::TimeError::Core(VolasError::Value(_)))));
                     assert_eq!(ledger.committed(), before);
                     assert_eq!(state.bars().unwrap().height(), 1);
                     assert!(state.bars().unwrap().columns()[0].is_valid(0));

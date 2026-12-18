@@ -221,6 +221,27 @@ pub struct FoldPlan<'g, 'c> {
 }
 
 impl FoldPlan<'_, '_> {
+    /// Lower-bound byte footprint of materializing this column's fold output.
+    #[doc(hidden)]
+    pub fn output_bytes(&self) -> u128 {
+        let output = self.op.result_dtype(self.source.dtype());
+        let cap = &self.capacity;
+        match output {
+            DType::Utf8 => {
+                let offsets = (cap.rows as u128)
+                    .saturating_add(cap.spare_rows as u128)
+                    .saturating_add(1)
+                    .saturating_mul(std::mem::size_of::<i64>() as u128);
+                cap.payload_bytes
+                    .saturating_add(cap.spare_bytes)
+                    .saturating_add(offsets)
+            }
+            DType::Bool => cap.rows as u128,
+            DType::F32 | DType::I32 => (cap.rows as u128).saturating_mul(4),
+            DType::F64 | DType::I64 | DType::Datetime => (cap.rows as u128).saturating_mul(8),
+        }
+    }
+
     /// Execute the operation and fund its output on `budget`.
     pub fn execute(self, budget: &mut MemoryBudget) -> GroupResult<Column> {
         let Self { groups, source, op, options, capacity } = self;

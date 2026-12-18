@@ -13,8 +13,8 @@ import pytest
 import volas
 from test.test_string_materialization_admission import (
     RSS_LIMIT_BYTES,
-    _child_rss_bytes,
     _host_memory_bytes,
+    _sample_child_rss_or_fail,
 )
 
 
@@ -57,7 +57,9 @@ def _run_child(body: str, rss_limit: int = RSS_LIMIT_BYTES) -> tuple[int, str, s
     max_observed = 0
     deadline = time.monotonic() + 30.0
     while proc.poll() is None:
-        rss = _child_rss_bytes(proc.pid)
+        rss = _sample_child_rss_or_fail(proc)
+        if rss is None:
+            break
         if rss > max_observed:
             max_observed = rss
         if rss > rss_limit:

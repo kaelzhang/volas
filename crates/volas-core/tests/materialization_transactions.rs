@@ -174,7 +174,7 @@ fn numeric_spill_and_ordinary_growth_compete_for_the_same_peak() {
     let control = SpillBudget::new(1 << 16);
     let mut reference = WideExpansion::with_budget(&control);
     add_words(&mut reference).unwrap();
-    let spill = control.live_bytes();
+    let spill = control.report().live_bytes;
     assert!(spill > 0);
 
     let mut probe = MemoryBudget::host_default();
@@ -199,7 +199,7 @@ fn numeric_spill_and_ordinary_growth_compete_for_the_same_peak() {
     {
         let mut denied = WideExpansion::with_budget(&spill_budget);
         assert_eq!(add_words(&mut denied), Err(SpillExhausted));
-        assert_eq!(spill_budget.live_bytes(), 0);
+        assert_eq!(spill_budget.report().live_bytes, 0);
         assert_eq!(scope.committed(), spill_header + 8);
     }
     drop(blocker);

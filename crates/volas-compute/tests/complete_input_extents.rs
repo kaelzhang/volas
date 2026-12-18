@@ -73,21 +73,40 @@ fn typed_observation_rejects_unaligned_extents_before_reading_operands() {
         let volume = Column::f64(volume.to_vec());
         let inputs = [&real, &volume];
         let mut budget = MemoryBudget::host_default();
-        assert!(matches!(codec.column(&inputs, 0, &mut budget), Err(VolasError::Shape(_))));
+        assert!(matches!(codec.column(&inputs, volas_core::PhysicalRow(0), &mut budget), Err(VolasError::Shape(_))));
         assert_eq!(budget.committed(), 0);
         assert!(matches!(codec.capture(&inputs, 0, 0..real.len(), &workspace), Err(VolasError::Shape(_))));
-        assert!(matches!(codec.capture_pass(&inputs, 0, 0..real.len(), &[FROM], &workspace), Err(VolasError::Shape(_))));
+        assert!(matches!(
+            codec.prepare_capture(volas_compute::CaptureRequest {
+                input: volas_compute::IndicatorInput { columns: &inputs, origin: volas_core::PhysicalRow(0) },
+                rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(real.len()),
+                marks: &[volas_core::PhysicalRow(FROM)],
+                initial: None,
+            }),
+            Err(VolasError::Shape(_))
+        ));
     });
 
-    let state = codec.start(0, &workspace).unwrap();
-    let mut words = vec![0.0; state.word_len()];
-    codec.write_words(&state, &mut words).unwrap();
-    let mut candidate = vec![42.0; words.len()];
-    for operands in [&[None][..], &[Some(REAL[0])][..]] {
+    let mut state = codec.start(0, &workspace).unwrap();
+    let mut before = vec![0.0; state.word_len()];
+    codec.write_words(&state, &mut before).unwrap();
+    let one_na = Column::na_of(volas_core::DType::F64, 1).unwrap();
+    let one_val = Column::f64(vec![REAL[0]]);
+    for col in [&one_na, &one_val] {
         assert!(matches!(
-            codec.advance_scalar_words(&words, &mut candidate, 0, &(operands).iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &workspace),
+            codec.step(
+                &mut state,
+                volas_compute::IndicatorInput { columns: &[col], origin: volas_core::PhysicalRow(0) },
+                volas_core::PhysicalRow(0),
+                &workspace,
+            ),
             Err(VolasError::Shape(_)),
         ));
-        assert!(candidate.iter().all(|&word| word == 42.0));
+        let mut after = vec![42.0; before.len()];
+        codec.write_words(&state, &mut after).unwrap();
+        assert_eq!(
+            after.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+            before.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+        );
     }
 }

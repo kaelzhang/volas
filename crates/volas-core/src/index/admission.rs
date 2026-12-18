@@ -7,10 +7,11 @@ pub(crate) use growth::PreparedIndex;
 
 fn index_reservation_error(error: VolasError, rows: usize, role: &str) -> VolasError {
     match error {
-        VolasError::Memory(message)
-            if message.contains("memory budget") || message.contains("physical memory") =>
+        VolasError::Memory(mut failure)
+            if failure.message.contains("memory budget") || failure.message.contains("physical memory") =>
         {
-            VolasError::Memory(message.replace("column growth", role))
+            failure.message = failure.message.replace("column growth", role);
+            VolasError::Memory(failure)
         }
         VolasError::Memory(_) => crate::materialization::reservation_error(rows, role),
         other => other,
@@ -312,15 +313,10 @@ fn has_duplicate_positions(idx: &[usize], domain: usize, budget: &crate::MemoryB
         return Ok(false);
     }
     let role = "index selection positions";
-    let total = idx.len();
-    budget.check_transient(total, crate::hashset_table_bytes::<usize>(total), role)?;
-    let mut seen = crate::SeededHashSet::default();
-    crate::grow_hashset_in_budget(budget, &mut seen, total, role)?;
+    let ws = budget.workspace(role);
+    let mut seen = ws.hash_set::<usize>(0)?;
     for &i in idx {
-        if seen.len() == seen.capacity() {
-            crate::grow_hashset_in_budget(budget, &mut seen, total, role)?;
-        }
-        if !seen.insert(i) {
+        if !seen.try_insert(i, &ws)? {
             return Ok(true);
         }
     }
@@ -342,7 +338,7 @@ mod tests {
         let refused = crate::materialization::reservation_error(2, "buffer values");
         assert_eq!(
             index_reservation_error(refused, 2, "datetime index labels"),
-            VolasError::Memory("cannot reserve 2 datetime index labels".into()),
+            VolasError::memory_failure("cannot reserve 2 datetime index labels", false, 0, 0),
         );
     }
 }
